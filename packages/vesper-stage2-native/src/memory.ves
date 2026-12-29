@@ -1,7 +1,8 @@
 //! Transfers between native values and their packed word-cell layout.
 use @vesper-std/sugar::guard;
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, w};
-use @vesper/native-backend::scalar::{CONSTANT, FLOAT_LOAD, LOAD, NO_VALUE};
+use @vesper/native-backend::scalar::{ADD, CONSTANT, FLOAT_LOAD, LOAD, NO_VALUE};
+use @vesper/native-backend::x86_64::QWORD_BITS;
 use @vesper/place-ir::{InstRow, Op};
 use @vesper/place-ir-lower::lower::L;
 use self::abi::{
@@ -19,12 +20,30 @@ use self::abi::{
     scalar_kind,
 };
 use self::native::{Function, HOME_BYTES, product_field};
+use self::region_collections::SEQ_DESCRIPTOR_BYTES;
 
 pub const DATA_FIELD_COUNT: u64 = 1;
 pub const DATA_HEADER_WORDS: u64 = 2;
 pub const DATA_FIELD_WORDS: u64 = 2;
 
+pub enum ProductStorage: _ {
+    Ordinary = 0,
+    Argument = 1,
+    ResultBuffer = 2,
+}
+
 pub fn store_fields(in fields: ChunkSeq[u64], address: u64, block: u64, inout m: Function) -> bool {
+    store_product_words(in fields, address, block, ProductStorage::Ordinary, inout m)
+}
+
+pub fn store_product_words(
+    in fields: ChunkSeq[u64],
+    address: u64,
+    block: u64,
+    storage: u8,
+    inout m: Function,
+) -> bool {
+    let mut next = fields.len() *% HOME_BYTES;
     for index in 0..fields.len() {
         let field = fields.try_get(index).unwrap_or(NO_VALUE);
         let kind = if field == NO_VALUE {
@@ -40,7 +59,21 @@ pub fn store_fields(in fields: ChunkSeq[u64], address: u64, block: u64, inout m:
         if value == NO_VALUE {
             return false;
         }
-        m.store_addressed(address, value, kind, index *% HOME_BYTES);
+        // Only call arguments can borrow this frame's descriptors.
+        // An ordinary word slot (e.g. a region box) has no space for a
+        // descriptor and can outlive this activation.
+        let word = if kind != ScalarKind::RegionSequence || storage == ProductStorage::Argument {
+            value
+        } else if storage == ProductStorage::ResultBuffer {
+            let offset = m.record(CONSTANT, next, 0, 0);
+            let copy_at = m.record(ADD, address, offset, QWORD_BITS);
+            m.move_region_sequence(copy_at, value);
+            next = add(next, SEQ_DESCRIPTOR_BYTES);
+            copy_at
+        } else {
+            return false;
+        };
+        m.store_addressed(address, word, kind, index *% HOME_BYTES);
     }
     true
 }

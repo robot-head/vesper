@@ -1,0 +1,222 @@
+// The operation and operands encoded by a MakeTiled pool label. The
+// evaluator and code generators use the same names and numeric tags.
+use @vesper/check-data::names::Names;
+use @vesper/check-data::util::{add, inc};
+
+const NONE32: u32 = 4294967295;
+pub const TL_NEW: u64 = 1;
+pub const TL_WITH_CAPACITY: u64 = 2;
+pub const TL_WITH_REGION: u64 = 3;
+pub const TL_LEN: u64 = 4;
+pub const TL_TILE_COUNT: u64 = 5;
+pub const TL_PUSH: u64 = 6;
+pub const TL_GET: u64 = 7;
+pub const TL_SET: u64 = 8;
+pub const TL_COL_GET: u64 = 9;
+pub const TL_COL_SET: u64 = 10;
+pub const TL_LOAD_TILE_VEC: u64 = 11;
+pub const TL_TILE_ACTIVE_MASK: u64 = 12;
+
+const DECIMAL_BASE: u64 = 10;
+const QUOTE_BYTE: u8 = 34;
+const SPACE_BYTE: u8 = 32;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
+// The operation names that start a label, and the keys of its values.
+const NEW_OP: Str = "New";
+const WITH_CAPACITY_OP: Str = "WithCapacity";
+const WITH_REGION_OP: Str = "WithRegion";
+const LEN_OP: Str = "Len";
+const TILE_COUNT_OP: Str = "TileCount";
+const PUSH_OP: Str = "Push";
+const GET_OP: Str = "Get";
+const SET_OP: Str = "Set";
+const COL_GET_OP: Str = "ColGet";
+const COL_SET_OP: Str = "ColSet";
+const LOAD_TILE_VEC_OP: Str = "LoadTileVec";
+const TILE_ACTIVE_MASK_OP: Str = "TileActiveMask";
+const ADT_KEY: Str = "adt: \"";
+const FIELD_KEY: Str = "field: \"";
+const REGION_KEY: Str = "region_label: \"";
+const WIDTH_KEY: Str = "tile_width: ";
+
+fn starts_at(in text: Slice[u8], at: u64, in part: Slice[u8]) -> bool {
+    if add(at, part.len()) > text.len() {
+        return false;
+    }
+    for i in 0..part.len() {
+        if text.try_get(add(at, i)) != part.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The offset past the first `key` in `text`, or past the end.
+fn after(in text: Slice[u8], in key: Slice[u8]) -> u64 {
+    for at in 0..text.len() {
+        if starts_at(in text, at, in key) {
+            return add(at, key.len());
+        }
+    }
+    inc(text.len())
+}
+
+// Whether the label is the operation `op`: the name, alone or followed by
+// its values.
+fn is_op(in text: Slice[u8], in op: Str) -> bool {
+    let name = op.as_bytes();
+    starts_at(in text, 0, in name)
+        && (text.len() == name.len() || text.try_get(name.len()) == Option::Some(SPACE_BYTE))
+}
+
+fn operation(in text: Slice[u8]) -> u64 {
+    if is_op(in text, in NEW_OP) {
+        TL_NEW
+    } else if is_op(in text, in WITH_CAPACITY_OP) {
+        TL_WITH_CAPACITY
+    } else if is_op(in text, in WITH_REGION_OP) {
+        TL_WITH_REGION
+    } else if is_op(in text, in LEN_OP) {
+        TL_LEN
+    } else if is_op(in text, in TILE_COUNT_OP) {
+        TL_TILE_COUNT
+    } else if is_op(in text, in PUSH_OP) {
+        TL_PUSH
+    } else if is_op(in text, in GET_OP) {
+        TL_GET
+    } else if is_op(in text, in SET_OP) {
+        TL_SET
+    } else if is_op(in text, in COL_GET_OP) {
+        TL_COL_GET
+    } else if is_op(in text, in COL_SET_OP) {
+        TL_COL_SET
+    } else if is_op(in text, in LOAD_TILE_VEC_OP) {
+        TL_LOAD_TILE_VEC
+    } else if is_op(in text, in TILE_ACTIVE_MASK_OP) {
+        TL_TILE_ACTIVE_MASK
+    } else {
+        0
+    }
+}
+
+// The symbol of the quoted name after `key`, or NONE32.
+fn quoted_name(in names: Names, in text: Slice[u8], in key: Str) -> u32 {
+    let start = after(in text, in key.as_bytes());
+    let mut name = ChunkSeq::new[u8]();
+    for at in start..text.len() {
+        let byte = text.try_get(at).unwrap_or(QUOTE_BYTE);
+        if byte == QUOTE_BYTE {
+            return names.lookup(in name.as_slice());
+        }
+        name.push(byte);
+    }
+    NONE32
+}
+
+// The decimal number after `key`, or 0.
+fn number_after(in text: Slice[u8], in key: Str) -> u64 {
+    let start = after(in text, in key.as_bytes());
+    let mut value: u64 = 0;
+    for at in start..text.len() {
+        let byte = text.try_get(at).unwrap_or(SPACE_BYTE);
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            break;
+        }
+        value = value *% DECIMAL_BASE +% widen_u64(byte -% DIGIT_ZERO);
+    }
+    value
+}
+
+pub copy struct TileOp {
+    kind: u64,
+    adt: u32,
+    column: u32,
+    region: u32,
+    width: u64,
+}
+
+pub fn tile_op(in names: Names, label: u32) -> TileOp {
+    let mut buffer = ChunkSeq::new[u8]();
+    names.write(label, inout buffer);
+    let text = buffer.as_slice();
+    let kind = operation(in text);
+    TileOp {
+        kind,
+        adt: if kind == TL_LEN || kind == TL_TILE_COUNT {
+            NONE32
+        } else {
+            quoted_name(in names, in text, in ADT_KEY)
+        },
+        column: if kind == TL_COL_GET
+            || kind == TL_COL_SET
+            || kind == TL_LOAD_TILE_VEC
+            || kind == TL_TILE_ACTIVE_MASK
+        {
+            quoted_name(in names, in text, in FIELD_KEY)
+        } else {
+            NONE32
+        },
+        region: if kind == TL_WITH_REGION {
+            quoted_name(in names, in text, in REGION_KEY)
+        } else {
+            NONE32
+        },
+        width: if kind == TL_TILE_COUNT {
+            number_after(in text, in WIDTH_KEY)
+        } else {
+            0
+        },
+    }
+}
+
+// Columns of the same tile start on separate cache lines. A row in the
+// cold slab reserves whole words, including one for a zero-sized value.
+pub const COLUMN_ALIGN_BYTES: u64 = 64;
+pub const COLD_WORD_BYTES: u64 = 8;
+pub const SIDE_ALIGN_BYTES: u64 = 4096;
+
+pub copy struct TileLayout {
+    width: u64,
+    hot_bytes: u64,
+    cold_bytes: u64,
+}
+
+impl TileLayout {
+    // The offset of the next column in its hot tile or cold row.
+    pub fn column(inout self.{cold_bytes, hot_bytes, width}, hot: bool, bytes: u64) -> u64 {
+        if hot {
+            let start = self.hot_bytes;
+            let mask = COLUMN_ALIGN_BYTES -% 1;
+            self.hot_bytes = (start +% (bytes *% self.width) +% mask) & ~mask;
+            start
+        } else {
+            let start = self.cold_bytes;
+            let mask = COLD_WORD_BYTES -% 1;
+            let size = if bytes == 0 {
+                COLD_WORD_BYTES
+            } else {
+                (bytes +% mask) & ~mask
+            };
+            self.cold_bytes = start +% size;
+            start
+        }
+    }
+
+    pub fn row_charge(in self) -> u64 {
+        // All legal widths divide the cache line exactly.
+        let hot = wrapping_shr_u64(self.hot_bytes, tile_shift(self.width));
+        let total = hot +% self.cold_bytes;
+        if total < COLD_WORD_BYTES {
+            COLD_WORD_BYTES
+        } else {
+            total
+        }
+    }
+}
+
+// The number of low index bits that select a lane within a tile.
+pub fn tile_shift(width: u64) -> u32 {
+    count_ones_u64(width -% 1)
+}

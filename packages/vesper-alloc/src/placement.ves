@@ -133,18 +133,30 @@ fn place_spare_or_fresh(
     commit_placement(inout b, cur, start, size)
 }
 
-// Rewinds to the watermark `serial`. `Fault::Linear(count)` leaves
-// everything unchanged. Returns the number of queued actions.
+// The storage book can discard a whole suffix, including younger marks.
 pub fn book_rewind(inout b: Book, serial: u64) -> Result[u64, Fault] {
     let pos = find_mark(in b, serial);
-    if pos == MAX_U64 {
+    rewind_at(inout b, pos, serial)
+}
+
+// A lexical region owns a linear token for each outstanding watermark.
+// Rewinding past a younger token would silently invalidate that token.
+pub fn region_rewind(inout b: Book, serial: u64) -> Result[u64, Fault] {
+    if b.marks.is_empty() {
         return Result::Err(Fault::Stale);
     }
-    let record = if let Option::Some(m) = b.marks.try_get(pos) {
-        m
-    } else {
+    let pos = dec(b.marks.len());
+    rewind_at(inout b, pos, serial)
+}
+
+// Check the token and all linear obligations before queuing finalizers.
+fn rewind_at(inout b: Book, pos: u64, serial: u64) -> Result[u64, Fault] {
+    let Option::Some(record) = b.marks.try_get(pos) else {
         return Result::Err(Fault::Stale);
     };
+    if record.serial != serial {
+        return Result::Err(Fault::Stale);
+    }
     let floor = record.slot_len;
     let mut count: u64 = 0;
     if b.live_linear != 0 {

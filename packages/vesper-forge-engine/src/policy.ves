@@ -5,21 +5,26 @@ use @vesper-std/sugar::guard;
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     Ast,
+    EX_BINARY,
+    EX_CALL,
+    EX_UNARY,
     EffectNode,
     EffectsNode,
     GenericNode,
     TYPE_NAMED,
-    TYPE_TUPLE,
     list_at,
     list_len,
     none,
     type_at,
 };
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::merge::items_with_aliases;
 use @vesper/check-collect::name_text;
-use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, Vars};
-use @vesper/check-data::world::{bounds_new, mode_of};
+use @vesper/check-core-typing::relations::{compatible, unresolved};
+use @vesper/check-data::input::Ctx;
+use @vesper/check-data::names::{PULSE_CANCEL, PULSE_TIMER};
+use @vesper/check-data::types::{TyMode, TyPass, Vars, substitute};
+use @vesper/check-data::world::{Bounds, SpanRow, bounds_new, mode_of, sort_span_rows};
 use @vesper/check-diagnostics::{
     CheckedFields,
     MARKER_ARG_END,
@@ -28,13 +33,19 @@ use @vesper/check-diagnostics::{
     MARKER_PASS,
     MARKER_WIDTH,
 };
+use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{checked_before_markers, lowered_with_calls};
 use @vesper/check-lower-input::ircheck::call_vars;
 use @vesper/check-lower-input::markers::marker_fields;
-use @vesper/place-ir::Op;
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_at, k_fn, k_impl, k_struct, k_upper};
+use @vesper/front::lex::{lex_raw, token_end, trivia_kind};
+use @vesper/front::util::w32;
+use @vesper/check-lower-input::section::ty;
+use @vesper/place-ir::{Op, Program};
 use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
 use self::authority::{NAME_OVERFLOW, NAME_RUNTIME, READ_PASS};
-use self::classify::MAX_DEPTH;
 use self::expand::NONE;
 use self::report::{SUGAR_CODE_DEFINITION, SUGAR_CODE_USE, WORD_BYTES};
 use self::scope::bytes_equal;
@@ -46,7 +57,28 @@ const FLOOR_SINK: u64 = 4;
 const FAIL_NAME: Str = "Fail";
 // The built-in raise, which no declared effect lists as its operation.
 const RAISE_CALL: Str = "Fail::raise";
-const ROOT_LEVEL: u64 = 0;
+// `ExprNode.kind` of an index, a `?` and an assignment.
+const EX_INDEX: u8 = 8;
+const EX_TRY: u8 = 9;
+const EX_ASSIGN: u8 = 12;
+
+// The spans of the calls of the standard timer that a rule of its own module
+// wrote. The timer handles `Cancel` for the closure it takes, so the rule does
+// not introduce that effect at its use.
+struct TimerCalls {
+    spans: ChunkSeq[ForgeRange],
+}
+
+impl TimerCalls {
+    fn cover(in self, start: u64, end: u64) -> bool {
+        for span in self.spans {
+            if contains(span, start, end) {
+                return true;
+            }
+        }
+        false
+    }
+}
 
 pub struct PolicyErrors {
     pub count: u64,
@@ -95,55 +127,42 @@ fn emitted(in region: ForgeRegion) -> Ast {
     lower_source(in text.as_str()).ast
 }
 
-fn same_type(in a: Ast, i: u32, in b: Ast, j: u32, depth: u64) -> bool {
-    if depth > MAX_DEPTH {
-        return false;
-    }
-    let x = type_at(in a, i);
-    let y = type_at(in b, j);
-    if x.kind != y.kind {
-        return false;
-    }
-    if x.kind == TYPE_NAMED {
-        if !bytes_equal(in name_text(in a, x.a).as_bytes(), in name_text(in b, y.a).as_bytes()) {
-            return false;
-        }
-        return same_args(in a, x.b, in b, y.b, depth +% 1);
-    }
-    x.kind == TYPE_TUPLE && same_args(in a, x.a, in b, y.a, depth +% 1)
+// The type of node `node` of `a`, with the type arguments `vars` of a call.
+fn called_type(inout ctx: Ctx, in a: Ast, node: u32, in vars: Vars) -> u32 {
+    let written = ty(inout ctx, in a, node);
+    substitute(inout ctx.types, written, in vars)
 }
 
-fn same_args(in a: Ast, xs: u32, in b: Ast, ys: u32, depth: u64) -> bool {
-    let n = list_len(in a, xs);
-    if n != list_len(in b, ys) {
+// Whether type `node` of the row `allowed` is the checked type `actual`, by the
+// rule that compares effect arguments in the checker.
+fn row_type_matches(inout ctx: Ctx, in allowed: Ast, node: u32, actual: u32) -> bool {
+    if actual == none() || unresolved(in ctx.types, actual) {
         return false;
     }
-    for i in 0..n {
-        if !same_type(in a, list_at(in a, xs, i), in b, list_at(in b, ys, i), depth) {
-            return false;
-        }
-    }
-    true
+    let expected = ty(inout ctx, in allowed, node);
+    compatible(in ctx.types, ctx.world.k, expected, actual)
 }
 
-fn permits(
+// Whether the row `allowed` has the effect `actual` that a called function
+// declares, at the type arguments `vars` of the call.
+fn permits_called(
+    inout ctx: Ctx,
     in allowed: Ast,
-    in name: Slice[u8],
-    in actual: Ast,
-    label: u32,
-    args: u32,
-    in implicit: Str,
+    in a: Ast,
+    actual: EffectNode,
+    in vars: Vars,
 ) -> bool {
+    let name = name_text(in a, actual.name);
     for k in 0..allowed.effect_nodes.len() {
         if let Option::Some(e) = allowed.effect_nodes.at(k) {
-            if !bytes_equal(in name_text(in allowed, e.name).as_bytes(), in name) {
+            if !bytes_equal(in name_text(in allowed, e.name).as_bytes(), in name.as_bytes()) {
                 continue;
             }
             if e.label != none()
-                && (label == none()
+                && (actual.label == none()
                     || !bytes_equal(
                         in name_text(in allowed, e.label).as_bytes(),
-                        in name_text(in actual, label).as_bytes(),
+                        in name_text(in a, actual.label).as_bytes(),
                     ))
             {
                 continue;
@@ -152,20 +171,47 @@ fn permits(
             if arity == 0 {
                 return true;
             }
-            if !implicit.is_empty() {
-                if arity == 1 {
-                    let ty = type_at(in allowed, list_at(in allowed, e.args, 0));
-                    if ty.kind == TYPE_NAMED
-                        && bytes_equal(
-                            in name_text(in allowed, ty.a).as_bytes(),
-                            in implicit.as_bytes(),
-                        )
-                    {
-                        return true;
-                    }
-                }
-            } else if args != none() && same_args(in allowed, e.args, in actual, args, ROOT_LEVEL) {
+            if actual.args == none() || list_len(in a, actual.args) != arity {
+                continue;
+            }
+            let mut valid = true;
+            for i in 0..arity {
+                let declared = called_type(inout ctx, in a, list_at(in a, actual.args, i), in vars);
+                let node = list_at(in allowed, e.args, i);
+                valid = valid && row_type_matches(inout ctx, in allowed, node, declared);
+            }
+            if valid {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the row `allowed` has the effect `name` with no argument, or with the
+// one argument `implicit` when that is not empty.
+fn permits(in allowed: Ast, in name: Slice[u8], in implicit: Str) -> bool {
+    for k in 0..allowed.effect_nodes.len() {
+        if let Option::Some(e) = allowed.effect_nodes.at(k) {
+            if e.label != none()
+                || !bytes_equal(in name_text(in allowed, e.name).as_bytes(), in name)
+            {
+                continue;
+            }
+            let arity = list_len(in allowed, e.args);
+            if arity == 0 {
+                return true;
+            }
+            if !implicit.is_empty() && arity == 1 {
+                let ty = type_at(in allowed, list_at(in allowed, e.args, 0));
+                if ty.kind == TYPE_NAMED
+                    && bytes_equal(
+                        in name_text(in allowed, ty.a).as_bytes(),
+                        in implicit.as_bytes(),
+                    )
+                {
+                    return true;
+                }
             }
         }
     }
@@ -177,14 +223,14 @@ fn require_effect(
     in region: ForgeRegion,
     in allowed: Ast,
     in name: Slice[u8],
-    in actual: Ast,
-    label: u32,
-    args: u32,
     in implicit: Str,
 ) {
-    if permits(in allowed, in name, in actual, label, args, in implicit) {
-        return;
+    if !permits(in allowed, in name, in implicit) {
+        refuse_effect(inout issues, in region, in name);
     }
+}
+
+fn refuse_effect(inout issues: PolicyErrors, in region: ForgeRegion, in name: Slice[u8]) {
     let mut msg = ChunkSeq::new[u8]();
     msg.extend(in "sugar rule introduces effect '".as_bytes());
     msg.extend(in name);
@@ -196,51 +242,6 @@ fn require_effect(
         in msg.as_slice(),
         in "effect introduced by this rule",
     );
-}
-
-// Effect arguments on an operation are usually inferred. Compare the
-// actual substitution from the checked call site to the emitted row,
-// including the full structure of tuple and nested named arguments.
-fn argument_matches(
-    in row: Ast,
-    node: u32,
-    in types: Types,
-    in names: Names,
-    ty: u32,
-    depth: u64,
-) -> bool {
-    if ty == none() || depth > MAX_DEPTH {
-        return false;
-    }
-    let expected = type_at(in row, node);
-    let mut children = none();
-    if expected.kind == TYPE_NAMED && types.kind(ty) == TyKind::Named {
-        let name = name_text(in row, expected.a);
-        if names.lookup(in name.as_bytes()) != types.name(ty) {
-            return false;
-        }
-        children = expected.b;
-    } else if expected.kind == TYPE_TUPLE && types.kind(ty) == TyKind::Tuple {
-        children = expected.a;
-    } else {
-        return false;
-    }
-    if types.arity(ty) != list_len(in row, children) {
-        return false;
-    }
-    for i in 0..types.arity(ty) {
-        if !argument_matches(
-            in row,
-            list_at(in row, children, i),
-            in types,
-            in names,
-            types.arg(ty, i),
-            depth +% 1,
-        ) {
-            return false;
-        }
-    }
-    true
 }
 
 // Whether the row `allowed` lists an unlabelled `Fail`, of any payload.
@@ -257,13 +258,15 @@ fn declares_fail(in allowed: Ast) -> bool {
     false
 }
 
+// Whether the row `row` has the effect `owner` at the type arguments that the
+// checked call `vars` gives its parameters `params`. The arguments of an
+// operation's effect are usually inferred.
 fn permits_instance(
+    inout ctx: Ctx,
     in row: Ast,
     in owner: Slice[u8],
     in a: Ast,
     params: u32,
-    in types: Types,
-    in names: Names,
     in vars: Vars,
 ) -> bool {
     let arity = list_len(in a, params);
@@ -281,15 +284,9 @@ fn permits_instance(
                 guard let Option::Some(param) = a.generics.get(idx_from_raw[GenericNode](id)) else {
                     return false;
                 };
-                let symbol = names.lookup(in name_text(in a, param.name).as_bytes());
-                if !argument_matches(
-                    in row,
-                    list_at(in row, e.args, j),
-                    in types,
-                    in names,
-                    vars.get(symbol),
-                    ROOT_LEVEL,
-                ) {
+                let symbol = ctx.names.lookup(in name_text(in a, param.name).as_bytes());
+                let node = list_at(in row, e.args, j);
+                if !row_type_matches(inout ctx, in row, node, vars.get(symbol)) {
                     valid = false;
                     break;
                 }
@@ -304,12 +301,12 @@ fn permits_instance(
 
 fn call_effects(
     inout issues: PolicyErrors,
+    inout ctx: Ctx,
     in region: ForgeRegion,
     in allowed: Ast,
     in a: Ast,
     in callee: Slice[u8],
-    in types: Types,
-    in names: Names,
+    timed: bool,
     in vars: Vars,
 ) {
     for i in 0..a.fns.len() {
@@ -321,17 +318,10 @@ fn call_effects(
                 for j in 0..list_len(in a, row.instances) {
                     let id = list_at(in a, row.instances, j);
                     if let Option::Some(e) = a.effect_nodes.get(idx_from_raw[EffectNode](id)) {
-                        let name = name_text(in a, e.name);
-                        require_effect(
-                            inout issues,
-                            in region,
-                            in allowed,
-                            in name.as_bytes(),
-                            in a,
-                            e.label,
-                            e.args,
-                            in "",
-                        );
+                        if !permits_called(inout ctx, in allowed, in a, e, in vars) {
+                            let name = name_text(in a, e.name);
+                            refuse_effect(inout issues, in region, in name.as_bytes());
+                        }
                     }
                 }
             }
@@ -344,16 +334,7 @@ fn call_effects(
         // The payload's type is not written at the call, so any `Fail` the row
         // declares covers it.
         if !declares_fail(in allowed) {
-            require_effect(
-                inout issues,
-                in region,
-                in allowed,
-                in FAIL_NAME.as_bytes(),
-                in a,
-                none(),
-                none(),
-                in "",
-            );
+            require_effect(inout issues, in region, in allowed, in FAIL_NAME.as_bytes(), in "");
         }
         return;
     }
@@ -367,29 +348,22 @@ fn call_effects(
                 && bytes_equal(in callee[0..n], in name.as_bytes())
                 && bytes_equal(in callee[n..end], in "::".as_bytes())
             {
+                if timed && bytes_equal(in name.as_bytes(), in PULSE_CANCEL.as_bytes()) {
+                    return;
+                }
                 if list_len(in a, decl.generics) != 0
                     && permits_instance(
+                        inout ctx,
                         in allowed,
                         in name.as_bytes(),
                         in a,
                         decl.generics,
-                        in types,
-                        in names,
                         in vars,
                     )
                 {
                     return;
                 }
-                require_effect(
-                    inout issues,
-                    in region,
-                    in allowed,
-                    in name.as_bytes(),
-                    in a,
-                    none(),
-                    none(),
-                    in "",
-                );
+                require_effect(inout issues, in region, in allowed, in name.as_bytes(), in "");
                 return;
             }
         }
@@ -452,6 +426,86 @@ fn check_read(inout issues: PolicyErrors, in region: ForgeRegion, start: u64, en
     }
 }
 
+// Whether the significant token `j` of `sig` begins a declaration or type the
+// policy check cannot lower. Most of these words are contextual, so the token
+// beside each one decides.
+fn beyond_policy(in bytes: Slice[u8], in tokens: Tokens, in sig: Slice[u64], j: u64) -> bool {
+    let i = sig.try_get(j).unwrap_or(0);
+    let start = w32(in tokens.start, i);
+    let end = token_end(in tokens, i);
+    if end > bytes.len() || start > end {
+        return false;
+    }
+    let word = bytes[start..end];
+    let before = if j == 0 {
+        0
+    } else {
+        kind_of(in tokens, sig.try_get(j -% 1))
+    };
+    let after = kind_of(in tokens, sig.try_get(j +% 1));
+    bytes_equal(in word, in "impl".as_bytes()) && kind_of(in tokens, Option::Some(i)) == k_impl()
+        || (bytes_equal(in word, in "trait".as_bytes())
+            || bytes_equal(in word, in "dyn".as_bytes()))
+            && after == k_upper()
+        || bytes_equal(in word, in "gen".as_bytes()) && after == k_fn()
+        || bytes_equal(in word, in "wire".as_bytes()) && after == k_struct()
+        || bytes_equal(in word, in "derive".as_bytes()) && before == k_at()
+}
+
+// The kind of the token `at`, or 0 past either end.
+fn kind_of(in tokens: Tokens, at: Option[u64]) -> u8 {
+    match at {
+        Option::Some(i) => tokens.kind.try_get(i).unwrap_or(0),
+        Option::None => 0,
+    }
+}
+
+// An error at the first sugar use of `text` that names the feature which keeps
+// the rule's effects and access from being checked. None when `text` shows no
+// such feature. `text` is the expansion, so the feature's line in the user's
+// file is not known here.
+fn unchecked_policy(in text: Str, in regions: Slice[ForgeRegion]) -> Option[PolicyErrors] {
+    let bytes = text.as_bytes();
+    let mut diags = diags_new();
+    let tokens = lex_raw(in bytes, inout diags);
+    let mut sig = ChunkSeq::new[u64]();
+    for i in 0..tokens.kind.len() {
+        if !trivia_kind(kind_of(in tokens, Option::Some(i))) {
+            sig.push(i);
+        }
+    }
+    for j in 0..sig.len() {
+        if !beyond_policy(in bytes, in tokens, in sig.as_slice(), j) {
+            continue;
+        }
+        let i = sig.try_get(j).unwrap_or(0);
+        for region in regions {
+            if region.span.start == NONE {
+                continue;
+            }
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(
+                in "the effects and access of a sugar cannot yet be checked in a single file that uses `"
+                    .as_bytes()
+            );
+            message.extend(in bytes[w32(in tokens.start, i)..token_end(in tokens, i)]);
+            message.extend(in "`; put the sugar in another module of a package".as_bytes());
+            let mut issues = PolicyErrors { count: 0, fields: ChunkSeq::new[u8]() };
+            word(inout issues.fields, 0);
+            error(
+                inout issues,
+                in region,
+                in SUGAR_CODE_USE,
+                in message.as_slice(),
+                in "the sugar used here",
+            );
+            issues.fields.try_write_u64_le(0, issues.count);
+            return Option::Some(issues);
+        }
+    }
+    Option::None
+}
+
 // Policy errors name the original invocation and rule. Other errors
 // still need the expansion source map.
 pub fn checked_regions(
@@ -464,7 +518,19 @@ pub fn checked_regions(
     match checked_before_markers(in text, in a, inout markers) {
         CheckedFields::Fields(count, fields) => {
             if count == 0 && !regions.is_empty() {
-                match check_policy(in text, in a, in regions.as_slice(), in markers.as_slice()) {
+                let no_timer = ChunkSeq::new[ForgeRange]();
+                let mut rows = ChunkSeq::new[Ast]();
+                for region in regions {
+                    rows.push(emitted(in region));
+                }
+                match check_policy(
+                    in text,
+                    in a,
+                    in regions.as_slice(),
+                    in rows.as_slice(),
+                    in markers.as_slice(),
+                    in no_timer.as_slice(),
+                ) {
                     Option::Some(errors) => {
                         if errors.count != 0 {
                             original = true;
@@ -472,9 +538,20 @@ pub fn checked_regions(
                         }
                     },
                     Option::None => {
-                        let mut why = ChunkSeq::new[u8]();
-                        why.extend(in "could not lower sugar policy obligations".as_bytes());
-                        return CheckedFields::Declined(why);
+                        // Say what stops the check, where the source shows it.
+                        match unchecked_policy(in text, in regions.as_slice()) {
+                            Option::Some(errors) => {
+                                original = true;
+                                return CheckedFields::Fields(errors.count, errors.fields);
+                            },
+                            Option::None => {
+                                let mut why = ChunkSeq::new[u8]();
+                                why.extend(
+                                    in "could not lower sugar policy obligations".as_bytes()
+                                );
+                                return CheckedFields::Declined(why);
+                            },
+                        }
                     },
                 }
             }
@@ -489,11 +566,275 @@ pub fn checked_regions(
     }
 }
 
+fn in_region(in held: Slice[SpanRow], at: u64, region: u64) -> bool {
+    match held.try_get(at) {
+        Option::Some(row) => row.start == region,
+        Option::None => false,
+    }
+}
+
+// The policy errors of a checked package, whose merged module is `a` and whose
+// spans index `text`. `rows` has the `emits` row of each region, with its names
+// as the module spells them. `timer` has the texts of the module that
+// `timer_declaration` finds, as expanded and as written. None when no rule can
+// break its policy, or when the package does not lower.
+pub fn package_policy(
+    in text: Str,
+    in a: Ast,
+    in regions: ChunkSeq[ForgeRegion],
+    in rows: ChunkSeq[Ast],
+    in timer: Slice[ForgeRange],
+) -> Option[PolicyErrors] {
+    if !introduces_operation(in a, in regions.as_slice()) {
+        return Option::None;
+    }
+    let no_markers = ChunkSeq::new[u64]();
+    let errors = check_policy(
+        in text,
+        in a,
+        in regions.as_slice(),
+        in rows.as_slice(),
+        in no_markers.as_slice(),
+        in timer,
+    )?;
+    if errors.count == 0 {
+        Option::None
+    } else {
+        Option::Some(errors)
+    }
+}
+
+// Where the module of the standard timer declares its effect `Cancel`.
+pub fn timer_declaration(in a: Ast) -> Option[u64] {
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(decl) = a.effect_decls.at(i) {
+            if bytes_equal(in name_text(in a, decl.name).as_bytes(), in PULSE_CANCEL.as_bytes()) {
+                return Option::Some(widen_u64(decl.start));
+            }
+        }
+    }
+    Option::None
+}
+
+// The timer calls among the instructions `held` of a region.
+fn timer_calls(
+    in ctx: Ctx,
+    in program: Program,
+    in region: ForgeRegion,
+    in held: Slice[SpanRow],
+    in timer: Slice[ForgeRange],
+) -> TimerCalls {
+    let mut calls = TimerCalls { spans: ChunkSeq::new[ForgeRange]() };
+    let mut authored = false;
+    for text in timer {
+        authored = authored || contains(text, region.rule.start, region.rule.end);
+    }
+    if !authored {
+        return calls;
+    }
+    for own in held {
+        let inst = program.inst(own.end);
+        if inst.op == Op::Call
+            && introduced(in region, inst.s0, inst.s1)
+            && ctx.names.spells(wrapping_u32(program.op(inst.a)), in PULSE_TIMER.as_bytes())
+        {
+            calls.spans.push(ForgeRange { start: inst.s0, end: inst.s1, pass: 0 });
+        }
+    }
+    calls
+}
+
+// Whether a rule could be refused: it wrote a call, an index or an operator
+// that can fail, or it takes a place of the caller.
+fn introduces_operation(in a: Ast, in regions: Slice[ForgeRegion]) -> bool {
+    for region in regions {
+        if region.span.start != NONE && !region.places.is_empty() {
+            return true;
+        }
+    }
+    // The operators that neither call a function nor fail.
+    let mut total: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    note_operator(in a, "!", inout total);
+    note_operator(in a, "==", inout total);
+    note_operator(in a, "!=", inout total);
+    note_operator(in a, "<", inout total);
+    note_operator(in a, "<=", inout total);
+    note_operator(in a, ">", inout total);
+    note_operator(in a, ">=", inout total);
+    note_operator(in a, "&&", inout total);
+    note_operator(in a, "||", inout total);
+    let index = region_index(in regions);
+    for i in 0..a.exprs.len() {
+        guard let Option::Some(e) = a.exprs.at(i) else {
+            continue;
+        };
+        let operates = e.kind == EX_CALL
+            || e.kind == EX_INDEX
+            || e.kind == EX_TRY
+            || e.kind == EX_ASSIGN
+            || (e.kind == EX_UNARY || e.kind == EX_BINARY) && !holds(in total.as_slice(), e.a);
+        if !operates {
+            continue;
+        }
+        let start = widen_u64(e.start);
+        let end = widen_u64(e.end);
+        let mut k = index.rows_from(start);
+        while k > 0 && index.reaches(k -% 1, end) {
+            k = k -% 1;
+            let r = index.region(k);
+            if let Option::Some(region) = regions.try_get(r) {
+                if introduced(in region, start, end) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn note_operator(in a: Ast, operator: Str, inout found: ChunkSeq[u32]) {
+    if let Option::Some(symbol) = a.names.lookup(in operator) {
+        found.push(symbol.id());
+    }
+}
+
+fn holds(in ids: Slice[u32], id: u32) -> bool {
+    for other in ids {
+        if other == id {
+            return true;
+        }
+    }
+    false
+}
+
+// The regions in the order of their spans. `reach` is the furthest end among a
+// region and those before it, so a walk back from a position stops at the last
+// region that can hold it.
+struct RegionIndex {
+    rows: ChunkSeq[SpanRow],
+    reach: ChunkSeq[u64],
+}
+
+fn region_index(in regions: Slice[ForgeRegion]) -> RegionIndex {
+    let mut rows: ChunkSeq[SpanRow] = ChunkSeq::new[SpanRow]();
+    let mut r: u32 = 0;
+    for region in regions {
+        if region.span.start != NONE {
+            rows.push(SpanRow { start: region.span.start, end: region.span.end, ty: r });
+        }
+        r = r +% 1;
+    }
+    sort_span_rows(inout rows);
+    let mut reach: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut furthest: u64 = 0;
+    for row in rows {
+        if row.end > furthest {
+            furthest = row.end;
+        }
+        reach.push(furthest);
+    }
+    RegionIndex { rows, reach }
+}
+
+impl RegionIndex {
+    // The number of rows that start at or before `start`.
+    fn rows_from(in self, start: u64) -> u64 {
+        let mut low: u64 = 0;
+        let mut high = self.rows.len();
+        while low < high {
+            let middle = low +% ((high -% low) / 2);
+            let before = match self.rows.try_get(middle) {
+                Option::Some(row) => row.start <= start,
+                Option::None => false,
+            };
+            if before {
+                low = middle +% 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
+    // Whether row `k` or one before it ends at or after `end`.
+    fn reaches(in self, k: u64, end: u64) -> bool {
+        self.reach.try_get(k).unwrap_or(0) >= end
+    }
+
+    fn region(in self, k: u64) -> u64 {
+        match self.rows.try_get(k) {
+            Option::Some(row) => widen_u64(row.ty),
+            Option::None => NONE,
+        }
+    }
+}
+
+// The instructions each region holds, as (region, instruction) rows in order.
+fn held_instructions(in program: Program, in regions: Slice[ForgeRegion]) -> ChunkSeq[SpanRow] {
+    let index = region_index(in regions);
+    let mut held: ChunkSeq[SpanRow] = ChunkSeq::new[SpanRow]();
+    for i in 0..program.insts.len() {
+        let inst = program.inst(i);
+        let mut k = index.rows_from(inst.s0);
+        while k > 0 && index.reaches(k -% 1, inst.s1) {
+            k = k -% 1;
+            let r = index.region(k);
+            if let Option::Some(region) = regions.try_get(r) {
+                if contains(region.span, inst.s0, inst.s1) {
+                    held.push(SpanRow { start: r, end: i, ty: 0 });
+                }
+            }
+        }
+    }
+    sort_span_rows(inout held);
+    held
+}
+
+// The policy errors of the module `ast`. Its type aliases, and those the rows
+// name, are expanded first, so two spellings of one type agree.
 fn check_policy(
     in text: Str,
     in ast: Ast,
     in regions: Slice[ForgeRegion],
+    in rows: Slice[Ast],
     in markers: Slice[u64],
+    in timer: Slice[ForgeRange],
+) -> Option[PolicyErrors] {
+    if ast.type_aliases.len() == 0 {
+        return check_plain_policy(in text, in ast, in regions, in rows, in markers, in timer);
+    }
+    match expand_type_aliases(in ast) {
+        AliasExpansion::AliasExpanded(plain) => {
+            let mut plain_rows: ChunkSeq[Ast] = ChunkSeq::new[Ast]();
+            for row in rows {
+                match expand_type_aliases(in items_with_aliases(in row, in ast)) {
+                    AliasExpansion::AliasExpanded(expanded) => plain_rows.push(sink expanded),
+                    AliasExpansion::AliasRejected(_) => return Option::None,
+                    AliasExpansion::AliasUnmodeled => return Option::None,
+                }
+            }
+            check_plain_policy(
+                in text,
+                in plain,
+                in regions,
+                in plain_rows.as_slice(),
+                in markers,
+                in timer,
+            )
+        },
+        AliasExpansion::AliasRejected(_) => Option::None,
+        AliasExpansion::AliasUnmodeled => Option::None,
+    }
+}
+
+// `check_policy` of a module without type aliases.
+fn check_plain_policy(
+    in text: Str,
+    in ast: Ast,
+    in regions: Slice[ForgeRegion],
+    in rows: Slice[Ast],
+    in markers: Slice[u64],
+    in timer: Slice[ForgeRange],
 ) -> Option[PolicyErrors] {
     let mut issues = PolicyErrors { count: 0, fields: ChunkSeq::new[u8]() };
     word(inout issues.fields, 0);
@@ -501,98 +842,128 @@ fn check_policy(
     let mut calls = ChunkSeq::new[u64]();
     let mut l = lowered_with_calls(in text, in ast, inout code, inout calls)?;
     let bounds = bounds_new();
+    let held = held_instructions(in l.program, in regions);
+    let mut next: u64 = 0;
+    let mut r: u64 = 0;
     for region in regions {
-        if region.span.start == NONE {
-            continue;
+        let first = next;
+        while in_region(in held.as_slice(), next, r) {
+            next = next +% 1;
         }
-        for j in 0..markers.len() / MARKER_WIDTH {
-            let at = j *% MARKER_WIDTH;
-            let start = markers.try_get(at +% MARKER_ARG_START).unwrap_or(NONE);
-            let end = markers.try_get(at +% MARKER_ARG_END).unwrap_or(NONE);
-            if contains(region.span, start, end) {
-                let mode = markers.try_get(at +% MARKER_PASS).unwrap_or(NONE);
-                let pass = if mode == MARKER_INOUT {
-                    FLOOR_INOUT
-                } else {
-                    FLOOR_SINK
-                };
-                check_read(inout issues, in region, start, end, pass);
-            }
-        }
-        let allowed = emitted(in region);
-        for i in 0..l.program.insts.len() {
-            let inst = l.program.inst(i);
-            if !contains(region.span, inst.s0, inst.s1) {
-                continue;
-            }
-            if inst.op == Op::Read {
-                let access = wrapping_u8(l.program.op(inst.a +% READ_PASS));
-                let pass = if access == TyPass::Inout {
-                    FLOOR_INOUT
-                } else if access == TyPass::Sink
-                    && mode_of(in l.ctx.types, in l.ctx.names, in l.ctx.world, inst.ty, in bounds)
-                        != TyMode::Copy
-                {
-                    FLOOR_SINK
-                } else {
-                    FLOOR_IN
-                };
-                let mut marked = false;
-                for j in 0..markers.len() / MARKER_WIDTH {
-                    let offset = (j *% MARKER_WIDTH) +% MARKER_ARG_START;
-                    if markers.try_get(offset) == Option::Some(inst.s0) {
-                        marked = true;
-                        break;
-                    }
-                }
-                if !marked {
-                    check_read(inout issues, in region, inst.s0, inst.s1, pass);
-                }
-            }
-            if !introduced(in region, inst.s0, inst.s1) {
-                continue;
-            }
-            if inst.op == Op::Call {
-                let mut name = ChunkSeq::new[u8]();
-                l.ctx.names.write(wrapping_u32(l.program.op(inst.a)), inout name);
-                let vars = call_vars(in calls, inst.s0, inst.s1);
-                call_effects(
+        if region.span.start != NONE {
+            if let Option::Some(allowed) = rows.try_get(r) {
+                check_region(
                     inout issues,
+                    inout l.ctx,
+                    in l.program,
+                    in ast,
                     in region,
                     in allowed,
-                    in ast,
-                    in name.as_slice(),
-                    in l.ctx.types,
-                    in l.ctx.names,
-                    in vars,
-                );
-            }
-            if l.ctx.world.may_overflow(inst.s0, inst.s1) {
-                require_effect(
-                    inout issues,
-                    in region,
-                    in allowed,
-                    in FAIL_NAME.as_bytes(),
-                    in ast,
-                    none(),
-                    none(),
-                    in NAME_OVERFLOW,
-                );
-            }
-            if l.ctx.world.is_partial(inst.s0, inst.s1) {
-                require_effect(
-                    inout issues,
-                    in region,
-                    in allowed,
-                    in FAIL_NAME.as_bytes(),
-                    in ast,
-                    none(),
-                    none(),
-                    in NAME_RUNTIME,
+                    in held.as_slice()[first..next],
+                    in calls,
+                    in markers,
+                    in bounds,
+                    in timer,
                 );
             }
         }
+        r = r +% 1;
     }
     issues.fields.try_write_u64_le(0, issues.count);
     Option::Some(issues)
+}
+
+// Checks one region: `held` has its instructions (`held_instructions`), and
+// `allowed` the row its rule may use.
+fn check_region(
+    inout issues: PolicyErrors,
+    inout ctx: Ctx,
+    in program: Program,
+    in ast: Ast,
+    in region: ForgeRegion,
+    in allowed: Ast,
+    in held: Slice[SpanRow],
+    in calls: ChunkSeq[u64],
+    in markers: Slice[u64],
+    in bounds: Bounds,
+    in timer: Slice[ForgeRange],
+) {
+    let timers = timer_calls(in ctx, in program, in region, in held, in timer);
+    for j in 0..markers.len() / MARKER_WIDTH {
+        let at = j *% MARKER_WIDTH;
+        let start = markers.try_get(at +% MARKER_ARG_START).unwrap_or(NONE);
+        let end = markers.try_get(at +% MARKER_ARG_END).unwrap_or(NONE);
+        if contains(region.span, start, end) {
+            let mode = markers.try_get(at +% MARKER_PASS).unwrap_or(NONE);
+            let pass = if mode == MARKER_INOUT {
+                FLOOR_INOUT
+            } else {
+                FLOOR_SINK
+            };
+            check_read(inout issues, in region, start, end, pass);
+        }
+    }
+    for own in held {
+        let inst = program.inst(own.end);
+        if inst.op == Op::Read {
+            let access = wrapping_u8(program.op(inst.a +% READ_PASS));
+            let pass = if access == TyPass::Inout {
+                FLOOR_INOUT
+            } else if access == TyPass::Sink
+                && mode_of(in ctx.types, in ctx.names, in ctx.world, inst.ty, in bounds)
+                    != TyMode::Copy
+            {
+                FLOOR_SINK
+            } else {
+                FLOOR_IN
+            };
+            let mut marked = false;
+            for j in 0..markers.len() / MARKER_WIDTH {
+                let offset = (j *% MARKER_WIDTH) +% MARKER_ARG_START;
+                if markers.try_get(offset) == Option::Some(inst.s0) {
+                    marked = true;
+                    break;
+                }
+            }
+            if !marked {
+                check_read(inout issues, in region, inst.s0, inst.s1, pass);
+            }
+        }
+        if !introduced(in region, inst.s0, inst.s1) {
+            continue;
+        }
+        if inst.op == Op::Call {
+            let mut name = ChunkSeq::new[u8]();
+            ctx.names.write(wrapping_u32(program.op(inst.a)), inout name);
+            let vars = call_vars(in calls, inst.s0, inst.s1);
+            call_effects(
+                inout issues,
+                inout ctx,
+                in region,
+                in allowed,
+                in ast,
+                in name.as_slice(),
+                timers.cover(inst.s0, inst.s1),
+                in vars,
+            );
+        }
+        if ctx.world.may_overflow(inst.s0, inst.s1) {
+            require_effect(
+                inout issues,
+                in region,
+                in allowed,
+                in FAIL_NAME.as_bytes(),
+                in NAME_OVERFLOW,
+            );
+        }
+        if ctx.world.is_partial(inst.s0, inst.s1) {
+            require_effect(
+                inout issues,
+                in region,
+                in allowed,
+                in FAIL_NAME.as_bytes(),
+                in NAME_RUNTIME,
+            );
+        }
+    }
 }

@@ -401,7 +401,6 @@ use self::lazy::{
     forced_by,
     forced_in_place,
     forces_a_copy,
-    forces_first,
     forcing_variant,
     push_unreachable_arms,
 };
@@ -541,6 +540,8 @@ pub struct L {
     // The capability labels in scope: those the enclosing function's and
     // closures' rows name, and those of the handlers around.
     labels: ChunkSeq[u32],
+    // The rows each method with type parameters of its own added.
+    method_rows: ChunkSeq[ItemRows],
     aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
@@ -3369,7 +3370,7 @@ fn quotient_decl(inout l: L, public: bool) -> u32 {
         if !at_method(in l) {
             break;
         }
-        let f = method(inout l, gs);
+        let f = method(inout l, gs, true);
         if attributes != 0 {
             has_attributes = true;
             let mut method = fn_at(in l, f);
@@ -3444,9 +3445,12 @@ fn impl_decl(inout l: L, start: u64) -> u32 {
                 bump(inout l);
             }
             let f = generator_method(inout l, start, t, gs, bounds);
+            if offset == 0 {
+                l.ast.private_methods.push(f);
+            }
             push(inout l, f);
         } else if at_method(in l) {
-            let f = method(inout l, gs);
+            let f = method(inout l, gs, true);
             push(inout l, f);
         } else {
             break;
@@ -3873,7 +3877,9 @@ fn at_method(in l: L) -> bool {
         || (at(in l, k_at()) && at_word(in l, 1, w_fip()))
 }
 
-fn method(inout l: L, impl_generics: u32) -> u32 {
+// A method of an `impl` or of a trait. An `inherent` one without `pub` is
+// private to its package.
+fn method(inout l: L, impl_generics: u32, inherent: bool) -> u32 {
     let mut realtime = false;
     let start = cur_start(in l);
     let mut fip = false;
@@ -3897,12 +3903,18 @@ fn method(inout l: L, impl_generics: u32) -> u32 {
     }
     let previous = l.inline_generics;
     l.inline_generics = impl_generics;
+    let before = rows_mark(in l);
     let f = function(inout l, false, fip);
+    let after = rows_mark(in l);
+    note_method_rows(inout l.method_rows, before, after);
     l.inline_generics = previous;
     if realtime {
         realtime_callback(inout l, f, start);
     } else if public || fip || inspect {
         set_fn_start(inout l, f, start);
+    }
+    if inherent && !public {
+        l.ast.private_methods.push(f);
     }
     f
 }
@@ -4981,7 +4993,6 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     let mut spines: u64 = 0;
     // The `!` child's parameter index and name.
     let mut spine_index = NO_SPINE;
-    let mut spine_name = none();
     loop {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
@@ -4995,7 +5006,6 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
         if spine {
             spines = inc(spines);
             spine_index = (mark(in l) -% parameters) / LAZY_PARAMETER_WORDS;
-            spine_name = name;
             check_spine(inout l, owner, t, bang, l.last);
         }
         val_declare(inout l, name, t, false, none(), false);
@@ -5050,12 +5060,7 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     }
     let params = list_from(inout l, param_mark);
     l.stk.truncate(parameters);
-    let first = if spine_index != NO_SPINE && forces_first(in l, value, spine_name) {
-        spine_index
-    } else {
-        NO_SPINE
-    };
-    describe_row(inout l, owner, variant, params, first);
+    describe_row(inout l, owner, variant, spine_index);
     let statements = mark(in l);
     let stmts = list_from(inout l, statements);
     let block = mk(inout l, EX_BLOCK, arrow, end, stmts, value, none());
@@ -5180,7 +5185,16 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
             i = inc(i);
         }
         rows.push(
-            LazyRow { owner, variant, path: none(), fields, delayed, params: 0, spine: NO_SPINE },
+            LazyRow {
+                owner,
+                variant,
+                path: none(),
+                fields,
+                delayed,
+                spine: NO_SPINE,
+                condition: Option::None,
+                split: false,
+            },
         );
         any = any || delayed;
         if significant_kind(in l, i) == k_comma() {
@@ -5194,17 +5208,7 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
         if let Option::Some(row) = rows.try_get(j) {
             // Interned only here, so that no other module's names move.
             let path = join_names(inout l, owner, in "::", row.variant);
-            l.lazy_rows.push(
-                LazyRow {
-                    owner,
-                    variant: row.variant,
-                    path,
-                    fields: row.fields,
-                    delayed: row.delayed,
-                    params: row.params,
-                    spine: row.spine,
-                },
-            );
+            l.lazy_rows.push(LazyRow { path, ..row });
         }
     }
     let mode = if copied { MODE_COPY } else { MODE_AFFINE };
@@ -5215,6 +5219,7 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
             generics: 0,
             declared: false,
             boxed: false,
+            refills: false,
             placed: false,
             placed_box: false,
         },
@@ -7185,7 +7190,10 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
             push(inout l, a.raw());
         } else if at(in l, k_fn()) {
             let bm = l.ast.m_bounds.len();
+            let before = rows_mark(in l);
             let f = function(inout l, true, false);
+            let after = rows_mark(in l);
+            note_method_rows(inout l.method_rows, before, after);
             later.push(f);
             unsupported_owned(inout l, bm);
         }
@@ -7297,7 +7305,7 @@ fn conformance_rest(
             push(inout l, a.raw());
         } else if at_method(in l) {
             let bm = l.ast.m_bounds.len();
-            let f = method(inout l, gs);
+            let f = method(inout l, gs, false);
             later.push(f);
             unsupported_owned(inout l, bm);
         }
@@ -8565,6 +8573,8 @@ fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u3
 // the same handler as a call.
 const SCOPED_CALLEE: Str = "Region::scoped";
 const SCOPED_EXACT_CALLEE: Str = "Region::scoped_exact";
+const KIB_METHOD: Str = "kib";
+const KIB_BYTES: u64 = 1024;
 const MAX_REGION_CAPACITY: u64 = 1073741824;
 const CLOSURE_EXPR_KIND: u8 = 15;
 const DECIMAL_ZERO_BYTE: u8 = 48;
@@ -8625,22 +8635,57 @@ fn type_arg_capacity(in l: L, ty_id: u32) -> u64 {
     0
 }
 
-fn expr_arg_capacity(in l: L, arg_id: u32) -> u64 {
-    if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
-        let e = ex(in l, arg.expr);
-        if e.kind == EX_LITERAL {
-            let v = lit_at(in l.ast, e.a);
-            if v.kind == LIT_INT
-                && !v.neg
-                && v.hi == 0
-                && v.bits > 0
-                && v.bits <= MAX_REGION_CAPACITY
-            {
-                return v.bits;
-            }
+fn capacity_expr(in l: L, expr: u32) -> u64 {
+    let mut e = ex(in l, expr);
+    let mut scale = 1u64;
+    // The scoped form also accepts a literal count of KiB. Keep the
+    // conversion local to the capacity argument and check before scaling.
+    if e.kind == EX_CALL && list_len(in l.ast, e.b) == 0 && list_len(in l.ast, e.c) == 0 {
+        let field = ex(in l, e.a);
+        if field.kind == EX_FIELD && l.ast.names.symbol_eq(symbol_from_id(field.b), in KIB_METHOD) {
+            e = ex(in l, unwrap_receiver_marker(in l, field.a));
+            scale = KIB_BYTES;
+        }
+    }
+    if e.kind == EX_LITERAL {
+        let v = lit_at(in l.ast, e.a);
+        if v.kind == LIT_INT && !v.neg && v.hi == 0 && v.bits <= MAX_REGION_CAPACITY / scale {
+            return v.bits *% scale;
         }
     }
     0
+}
+
+// Both surface forms introduce the same lexical capability, including
+// the return clause that carries its capacity to the checked backends.
+fn region_handler(inout l: L, start: u64, end: u64, label: u32, marker: u32, body: u32) -> u32 {
+    let ret = identity_return(inout l, marker, body, false, l.s.ret);
+    let cm = mark(in l);
+    push(inout l, ret);
+    let clauses = list_from(inout l, cm);
+    let rg = l.s.region;
+    let eff_node = effect_node(inout l, label, rg, 0);
+    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
+}
+
+fn scoped_body(inout l: L, start: u64, end: u64, capacity: u64, closure_arg: u32) -> Option[u32] {
+    let arg = l.ast.args.get(idx_from_raw[ArgNode](closure_arg))?;
+    let mut clos = ex(in l, arg.expr);
+    if clos.kind == EX_BINARY && clos.a == l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id() {
+        clos = ex(in l, clos.b);
+    }
+    if clos.kind != CLOSURE_EXPR_KIND || list_len(in l.ast, clos.a) != 1 {
+        return Option::None;
+    }
+    let param = l.ast.params.get(idx_from_raw[ParamNode](list_at(in l.ast, clos.a, 0)))?;
+    let body_expr = ex(in l, clos.e);
+    let body = if body_expr.kind == EX_BLOCK {
+        clos.e
+    } else {
+        mk(inout l, EX_BLOCK, w(body_expr.start), w(body_expr.end), 0, clos.e, none())
+    };
+    let marker = generated_binder(inout l, in REGION_CAPACITY_PREFIX, capacity);
+    Option::Some(region_handler(inout l, start, end, param.name, marker, body))
 }
 
 fn mk_call_or_scoped_region(
@@ -8662,69 +8707,50 @@ fn mk_call_or_scoped_region(
             return mk5(inout l, EX_CALL, start, end, callee, types, args, FORWARDED_CAP, none());
         }
     }
-    if target.kind == EX_NAME
-        && (l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_CALLEE)
-            || l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_EXACT_CALLEE))
+    // An integer on its own in brackets parses as an index. Only
+    // Region::scoped_exact[N](...) takes that index as a byte count.
+    let head = if target.kind == EX_INDEX {
+        ex(in l, target.a)
+    } else {
+        target
+    };
+    let exact = head.kind == EX_NAME
+        && l.ast.names.symbol_eq(symbol_from_id(head.a), in SCOPED_EXACT_CALLEE);
+    if exact
+        || (target.kind == EX_NAME
+            && l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_CALLEE))
     {
-        let mut cap_bytes: u64 = 0;
-        let mut closure_arg = none();
-        if list_len(in l.ast, types) == 1 && list_len(in l.ast, call_args) == 1 {
-            cap_bytes = type_arg_capacity(in l, list_at(in l.ast, types, 0));
-            closure_arg = list_at(in l.ast, call_args, 0);
-        } else if list_len(in l.ast, types) == 0 && list_len(in l.ast, call_args) == 2 {
-            cap_bytes = expr_arg_capacity(in l, list_at(in l.ast, call_args, 0));
-            closure_arg = list_at(in l.ast, call_args, 1);
-        }
-        if cap_bytes > 0 && closure_arg != none() {
-            if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](closure_arg)) {
-                let mut clos = ex(in l, arg.expr);
-                if clos.kind == EX_BINARY
-                    && clos.a == l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id()
-                {
-                    clos = ex(in l, clos.b);
-                }
-                if clos.kind == CLOSURE_EXPR_KIND && list_len(in l.ast, clos.a) == 1 {
-                    if let Option::Some(param) = l.ast.params
-                        .get(idx_from_raw[ParamNode](list_at(in l.ast, clos.a, 0)))
-                    {
-                        let body_expr = ex(in l, clos.e);
-                        let body = if body_expr.kind == EX_BLOCK {
-                            clos.e
-                        } else {
-                            mk(
-                                inout l,
-                                EX_BLOCK,
-                                w(body_expr.start),
-                                w(body_expr.end),
-                                0,
-                                clos.e,
-                                none(),
-                            )
-                        };
-                        l.buf.clear();
-                        l.buf.push_str(in REGION_CAPACITY_PREFIX);
-                        push_decimal(inout l.buf, cap_bytes);
-                        let marker = intern_buf(inout l);
-                        let ret = identity_return(inout l, marker, body, false, l.s.ret);
-                        let cm = mark(in l);
-                        push(inout l, ret);
-                        let clauses = list_from(inout l, cm);
-                        let rg = l.s.region;
-                        let eff_node = effect_node(inout l, param.name, rg, 0);
-                        return mk5(
-                            inout l,
-                            HANDLER_EXPR_KIND,
-                            start,
-                            end,
-                            eff_node,
-                            none(),
-                            none(),
-                            body,
-                            clauses,
-                        );
-                    }
-                }
+        let nt = list_len(in l.ast, types);
+        let na = list_len(in l.ast, call_args);
+        let mut capacity = 0u64;
+        if target.kind == EX_INDEX && nt == 0 && na == 1 {
+            capacity = capacity_expr(in l, target.b);
+        } else if target.kind == EX_NAME && nt == 1 && na == 1 {
+            capacity = type_arg_capacity(in l, list_at(in l.ast, types, 0));
+        } else if target.kind == EX_NAME && nt == 0 && na == 2 {
+            let first = list_at(in l.ast, call_args, 0);
+            if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](first)) {
+                capacity = capacity_expr(in l, arg.expr);
             }
+        }
+        if capacity == 0 {
+            declaration_error(
+                inout l,
+                start,
+                end,
+                in "region capacity must be between 1 byte and 1 GiB",
+            );
+        } else {
+            let closure_arg = list_at(in l.ast, call_args, na -% 1);
+            if let Option::Some(body) = scoped_body(inout l, start, end, capacity, closure_arg) {
+                return body;
+            }
+            declaration_error(
+                inout l,
+                start,
+                end,
+                in "expected a region body with one capability parameter",
+            );
         }
     }
     if let Option::Some(receiver) = wire_view_receiver(inout l, callee, target, types, call_args) {
@@ -8780,25 +8806,20 @@ fn region(inout l: L) -> u32 {
         if at(in l, k_int()) {
             let li = literal(inout l);
             let v = lit_at(in l.ast, li);
-            if v.kind == 1 && !v.neg && v.hi == 0 && v.bits > 0 && v.bits <= 1073741824 {
+            if v.kind == LIT_INT
+                && !v.neg
+                && v.hi == 0
+                && v.bits > 0
+                && v.bits <= MAX_REGION_CAPACITY
+            {
                 capacity = v.bits;
             }
         }
         expect(inout l, k_r_paren());
-        l.buf.clear();
-        l.buf.push_str(in REGION_CAPACITY_PREFIX);
-        push_decimal(inout l.buf, capacity);
-        marker = intern_buf(inout l);
+        marker = generated_binder(inout l, in REGION_CAPACITY_PREFIX, capacity);
     }
     let body = block(inout l);
-    let end = l.last;
-    let ret = identity_return(inout l, marker, body, false, l.s.ret);
-    let cm = mark(in l);
-    push(inout l, ret);
-    let clauses = list_from(inout l, cm);
-    let rg = l.s.region;
-    let eff_node = effect_node(inout l, label, rg, 0);
-    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
+    region_handler(inout l, start, l.last, label, marker, body)
 }
 
 fn cast_operand(inout l: L, k: u8, lhs: u32) -> u32 {
@@ -10344,6 +10365,7 @@ fn lower_permanent(
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -10894,6 +10916,7 @@ fn lower_core_bytes_limited(
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -10917,7 +10940,9 @@ fn lower_core_bytes_limited(
         return l;
     }
     run(inout l);
-    if l.desync == 0 && l.p.d.code.is_empty() {
+    // A package's import names must be resolved before an instance can
+    // find its declaration. Its caller may live in a different file.
+    if constant_lowering == ConstantLowering::Standalone && l.desync == 0 && l.p.d.code.is_empty() {
         let _ = specialize_regions(inout l.ast);
     }
     l
@@ -11020,6 +11045,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -11092,6 +11118,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -11110,6 +11137,195 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
         lazy_forced: ChunkSeq::new[ForcedMatch](),
+    }
+}
+
+// The arena rows one item with type parameters added.
+copy struct ItemRows {
+    generics_from: u64,
+    generics_to: u64,
+    types_from: u64,
+    types_to: u64,
+    bounds_from: u64,
+    bounds_to: u64,
+    exprs_from: u64,
+    exprs_to: u64,
+}
+
+// What follows a type parameter's name to make it a name of its own. No
+// source name holds it.
+const SHADOWING_PARAM_MARK: Str = "'";
+const PATH_SEPARATOR: Str = "::";
+// Where a projection's argument list names the member.
+const PROJECTION_MEMBER: u64 = 2;
+
+// Where the arenas that renaming a type parameter reads end now.
+fn rows_mark(in l: L) -> ItemRows {
+    let generics = l.ast.generics.len();
+    let types = l.ast.types.len();
+    let bounds = l.ast.bounds.len();
+    let exprs = l.ast.exprs.len();
+    ItemRows {
+        generics_from: generics,
+        generics_to: generics,
+        types_from: types,
+        types_to: types,
+        bounds_from: bounds,
+        bounds_to: bounds,
+        exprs_from: exprs,
+        exprs_to: exprs,
+    }
+}
+
+// Notes the rows a method with type parameters of its own added between the
+// marks `before` and `after`.
+fn note_method_rows(inout methods: ChunkSeq[ItemRows], before: ItemRows, after: ItemRows) {
+    if after.generics_from == before.generics_from {
+        return;
+    }
+    let mut rows = before;
+    rows.generics_to = after.generics_from;
+    rows.types_to = after.types_from;
+    rows.bounds_to = after.bounds_from;
+    rows.exprs_to = after.exprs_from;
+    methods.push(rows);
+}
+
+// A method's type parameter is in scope in that method only, so the item's own
+// rows end where its first method's parameters start.
+fn item_noting_params(inout l: L, inout noted: ChunkSeq[ItemRows]) {
+    let mut rows = rows_mark(in l);
+    let first_method = l.method_rows.len();
+    item(inout l);
+    if l.ast.generics.len() == rows.generics_from {
+        return;
+    }
+    let mut header_end = l.ast.generics.len();
+    for i in first_method..l.method_rows.len() {
+        if let Option::Some(method) = l.method_rows.try_get(i) {
+            if method.generics_from < header_end {
+                header_end = method.generics_from;
+            }
+        }
+    }
+    rows.generics_to = header_end;
+    rows.types_to = l.ast.types.len();
+    rows.bounds_to = l.ast.bounds.len();
+    rows.exprs_to = l.ast.exprs.len();
+    noted.push(rows);
+    for i in first_method..l.method_rows.len() {
+        if let Option::Some(method) = l.method_rows.try_get(i) {
+            noted.push(method);
+        }
+    }
+}
+
+// A type parameter named like a struct or enum of the module shadows it
+// inside its item. Types are told apart by name, so the parameter and each
+// use of it take a name of their own.
+fn shadow_declared_types(inout l: L, in noted: Slice[ItemRows]) {
+    for i in 0..noted.len() {
+        let Option::Some(rows) = noted.try_get(i) else {
+            continue;
+        };
+        for g in rows.generics_from..rows.generics_to {
+            let Option::Some(generic) = l.ast.generics.get(idx_from_raw[GenericNode](n32(g))) else {
+                continue;
+            };
+            if generic.row || !declares_type(in l, generic.name) {
+                continue;
+            }
+            let mark = l.ast.names.intern(in SHADOWING_PARAM_MARK).id();
+            let alias = join_names(inout l, generic.name, in "", mark);
+            rename_type_param(inout l, rows, generic.name, alias);
+        }
+    }
+}
+
+fn declares_type(in l: L, name: u32) -> bool {
+    for i in 0..l.ast.adts.len() {
+        if let Option::Some(adt) = l.ast.adts.get(idx_from_raw[AdtNode](n32(i))) {
+            if adt.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rename_type_param(inout l: L, rows: ItemRows, name: u32, alias: u32) {
+    for g in rows.generics_from..rows.generics_to {
+        let id = idx_from_raw[GenericNode](n32(g));
+        if let Option::Some(generic) = l.ast.generics.get(id) {
+            if generic.name == name {
+                l.ast.generics
+                    .set(id, GenericNode { name: alias, bound: generic.bound, row: generic.row });
+            }
+        }
+    }
+    // The last argument of a projection names a member of the trait, which
+    // keeps its name.
+    let mut members = ChunkSeq::new[u32]();
+    for t in rows.types_from..rows.types_to {
+        if let Option::Some(node) = l.ast.types.get(idx_from_raw[TypeNode](n32(t))) {
+            if node.kind == TYPE_NAMED && node.a == l.s.projection {
+                members.push(list_at(in l.ast, node.b, PROJECTION_MEMBER));
+            }
+        }
+    }
+    for t in rows.types_from..rows.types_to {
+        let id = idx_from_raw[TypeNode](n32(t));
+        let mut member = false;
+        for m in 0..members.len() {
+            member = member || w(u32_at(in members, m)) == t;
+        }
+        if member {
+            continue;
+        }
+        if let Option::Some(node) = l.ast.types.get(id) {
+            if node.kind == TYPE_NAMED && node.a == name {
+                let mut renamed = node;
+                renamed.a = alias;
+                l.ast.types.set(id, renamed);
+            }
+        }
+    }
+    for b in rows.bounds_from..rows.bounds_to {
+        let id = idx_from_raw[BoundNode](n32(b));
+        if let Option::Some(bound) = l.ast.bounds.get(id) {
+            if bound.param == name {
+                let mut renamed = bound;
+                renamed.param = alias;
+                l.ast.bounds.set(id, renamed);
+            }
+        }
+    }
+    // `T::item` names the parameter at the head of the path.
+    let mut head = String::new();
+    l.ast.names.resolve_into(symbol_from_id(name), inout head);
+    head.push_str(in PATH_SEPARATOR);
+    let mut path = String::new();
+    for e in rows.exprs_from..rows.exprs_to {
+        let id = idx_from_raw[ExprNode](n32(e));
+        let Option::Some(node) = l.ast.exprs.get(id) else {
+            continue;
+        };
+        // A call names its callee through an `EX_NAME` node of its own.
+        if node.kind != EX_NAME {
+            continue;
+        }
+        if !branch_name_has_prefix(in l, node.a, in head.as_str()) {
+            continue;
+        }
+        path.clear();
+        l.ast.names.resolve_into(symbol_from_id(node.a), inout path);
+        l.buf.clear();
+        push_name(inout l, alias);
+        l.buf.push_str(in PATH_SEPARATOR);
+        l.buf.push_str(in path.as_str()[head.len()..path.len()]);
+        let mut renamed = node;
+        renamed.a = intern_buf(inout l);
+        l.ast.exprs.set(id, renamed);
     }
 }
 
@@ -11175,6 +11391,7 @@ fn run(inout l: L) {
     if !l.p.surface {
         scan_lazy_enums(inout l);
     }
+    let mut generic_items: ChunkSeq[ItemRows] = ChunkSeq::new[ItemRows]();
     loop {
         if at(in l, k_eof()) {
             break;
@@ -11189,7 +11406,7 @@ fn run(inout l: L) {
                 let before = l.pos;
                 let first_fn = l.ast.fns.len();
                 let first_expr = l.ast.exprs.len();
-                item(inout l);
+                item_noting_params(inout l, inout generic_items);
                 mark_ghost_tests(inout l, first_fn, first_expr);
                 if l.pos == before {
                     bump(inout l);
@@ -11199,12 +11416,13 @@ fn run(inout l: L) {
             continue;
         }
         let before = l.pos;
-        item(inout l);
+        item_noting_params(inout l, inout generic_items);
         if l.pos == before {
             bump(inout l);
         }
     }
     if !l.p.surface {
+        shadow_declared_types(inout l, in generic_items.as_slice());
         lower_simd_views(inout l);
         expand(inout l);
         // Package resolution binds a value enum's name itself (`bind_group`):

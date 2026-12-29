@@ -67,12 +67,11 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | Job | What it runs |
 | --- | --- |
 | Test all targets | Build-file sync check, Cranelift dependency checks, `aspect ci check-sh7-compiler`, and every Bazel test except the tags the other jobs own |
-| Self-host differentials | Tests tagged `self_host` |
 | Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, `aspect acceptance test-stage2-fixed-point`, `aspect acceptance test-stage2-runner --seed` and `aspect acceptance test-native-objects` |
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
 | Lean replay 2 | The other half of `aspect ci test-lean-replay` |
-| Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source` |
+| Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source`; a failed check does not skip the ones after it |
 | Dispatch native checks | Starts Platforms for a same-repository pull request after acceptance passes |
 
 The test jobs run `aspect ci bazel-tests` with `--test_summary=short`, which

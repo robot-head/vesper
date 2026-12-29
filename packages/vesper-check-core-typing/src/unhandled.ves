@@ -52,6 +52,9 @@ const NEWLINE: u8 = 10;
 // to exprs.ves).
 const FAIL_NAME: Str = "Fail";
 const UNHANDLED_FAIL: Str = "E0401 unhandled effect 'Fail'; add it to the effect row or install a lexical handler";
+// A constant has no effect row to add `Fail` to.
+const CONSTANT_OVERFLOWS: Str = "E0401 this constant's initializer can overflow its type or shift too far";
+const CONSTANT_FAILS: Str = "E0401 this constant's initializer can divide by zero or index out of bounds";
 const MISMATCH_PLAIN: Str = "E0400 effect '$n' type arguments do not match its lexical capability";
 // The failures of a row that declares `Fail` of another error name the one
 // it lacks.
@@ -192,7 +195,8 @@ pub fn unhandled_at(inout ck: Ck, request: Inst, start: u64, end: u64) {
         put_row(inout ck, request.name);
         return;
     }
-    if plain {
+    // The label of a closure's latent effect is the checker's own.
+    if plain || is_latent_request(in ck, request.label) {
         fail(inout ck, UNHANDLED_PLAIN, w(request.name), 0, 0, start, end);
     } else {
         fail(inout ck, UNHANDLED_LATENT, w(request.name), w(request.label -% 1), 0, start, end);
@@ -808,12 +812,18 @@ pub fn failure_here(inout ck: Ck, ex: Ex) {
             && !rewritten(in ck, ex.start)
             && !followed(in followed_spans(in ck), ex.start, ex.end)
         {
-            let message = if !declares_other_fail(in ck, error) {
+            let message = if declares_other_fail(in ck, error) {
+                if partial {
+                    UNHANDLED_RUNTIME_ERROR
+                } else {
+                    UNHANDLED_ARITH_OVERFLOW
+                }
+            } else if !ck.fsig(ck.current).constant {
                 UNHANDLED_FAIL
             } else if partial {
-                UNHANDLED_RUNTIME_ERROR
+                CONSTANT_FAILS
             } else {
-                UNHANDLED_ARITH_OVERFLOW
+                CONSTANT_OVERFLOWS
             };
             report_error(inout ck, message, ex.start, ex.end);
         }
@@ -860,14 +870,23 @@ pub fn failure_rows(inout ck: Ck, in partial: ChunkSeq[u64], in overflow: ChunkS
             }
             match ops.try_get(i) {
                 Option::Some(op) => {
-                    let message = if !op.other_fail {
-                        UNHANDLED_PLAIN
-                    } else if op.overflow {
-                        UNHANDLED_ARITH_OVERFLOW
+                    if !op.other_fail && ck.fsig(ck.current).constant {
+                        let message = if op.overflow {
+                            CONSTANT_OVERFLOWS
+                        } else {
+                            CONSTANT_FAILS
+                        };
+                        report_error(inout ck, message, op.start, op.end);
                     } else {
-                        UNHANDLED_RUNTIME_ERROR
-                    };
-                    fail(inout ck, message, w(fail_name), 0, 0, op.start, op.end);
+                        let message = if !op.other_fail {
+                            UNHANDLED_PLAIN
+                        } else if op.overflow {
+                            UNHANDLED_ARITH_OVERFLOW
+                        } else {
+                            UNHANDLED_RUNTIME_ERROR
+                        };
+                        fail(inout ck, message, w(fail_name), 0, 0, op.start, op.end);
+                    }
                 },
                 Option::None => {},
             }

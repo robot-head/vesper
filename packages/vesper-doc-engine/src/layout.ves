@@ -1,0 +1,420 @@
+// A wire ruler covers a record once. Tiled storage has two address
+// spaces. Hot offsets describe one tile and cold offsets describe one
+// row. Both come directly from the layout used for TiledSeq lowering.
+use @vesper/ast::{Ast, ast_clone_in_heap, list_at, list_len, lower_wire_fields, none};
+use @vesper/check-collect::name_text;
+use @vesper/check-data::input::Ctx;
+use @vesper/check-data::names::Names;
+use @vesper/check-lower-input::editor_facts_of;
+use @vesper/doc::visual::{BITS_PER_BYTE, CACHE_LINE_BYTES, ENDIAN_NATIVE};
+use @vesper/place-ir-lower::tiled_native::tiled_layout;
+use self::emit::{JSON_COMMA, put, put_json_string, put_number};
+use self::types::{intern, span};
+use self::walk::{adt_node, field_node, variant_node};
+
+pub const WIRE: u8 = 0;
+pub const HOT: u8 = 1;
+pub const COLD: u8 = 2;
+const WORD_BYTES: u64 = 8;
+const MAX_LINE: u64 = 65535;
+const MAX_WIDTH: u64 = 4294967295;
+// The file of a ruler whose declaration is in a dependency.
+const NO_FILE: u64 = 18446744073709551615;
+// Package rulers are listed in two passes: wire records, then tiled slabs.
+const WIRE_PASS: u64 = 0;
+const RULER_PASSES: u64 = 2;
+
+// A ruler owns a single string table. Field descriptors remain plain
+// values across the walk, renderer, and hover boundary.
+pub copy struct FieldSpan {
+    start: u64,
+    end: u64,
+    offset: u64,
+    bytes: u64,
+    endian: u64,
+}
+
+pub struct Ruler {
+    adt: u32,
+    kind: u8,
+    lanes: u64,
+    bytes: u64,
+    alignment: u64,
+    names: ChunkSeq[u8],
+    fields: ChunkSeq[FieldSpan],
+}
+
+// These are the representability conditions of CodexWireFieldSpan.
+// An explicit ZeroPad is a real field. Only a hot slab can have gaps
+// between columns, where lowering aligns the next column to a cache line.
+pub fn valid(in r: Ruler) -> bool {
+    let mut end = 0u64;
+    let mut name_bytes = 0u64;
+    for i in 0..r.fields.len() {
+        let Option::Some(f) = r.fields.try_get(i) else {
+            return false;
+        };
+        if f.start != name_bytes || f.start > f.end || f.end > r.names.len() {
+            return false;
+        }
+        name_bytes = f.end;
+        let next = f.offset +% f.bytes;
+        if name_bytes > @vesper/doc::codex::MAX_OUTPUT_BYTES
+            || f.offset / CACHE_LINE_BYTES > MAX_LINE
+            || f.bytes > MAX_WIDTH
+            || (r.kind != HOT && !self::laws::packed_span(end, f.offset, next, r.bytes))
+            || (r.kind == HOT
+                && (f.offset < end || next > r.bytes || f.offset % CACHE_LINE_BYTES != 0))
+        {
+            return false;
+        }
+        end = next;
+    }
+    name_bytes == r.names.len() && (r.kind == HOT || end == r.bytes)
+}
+
+pub fn slab(adt: u32, kind: u8, lanes: u64, bytes: u64, alignment: u64) -> Ruler {
+    Ruler {
+        adt,
+        kind,
+        lanes,
+        bytes,
+        alignment,
+        names: ChunkSeq::new[u8](),
+        fields: ChunkSeq::new[FieldSpan](),
+    }
+}
+
+pub fn append(
+    inout r.{names, fields}: Ruler,
+    in name: Slice[u8],
+    offset: u64,
+    bytes: u64,
+    endian: u64,
+) {
+    let start = r.names.len();
+    r.names.extend(in name);
+    let end = r.names.len();
+    r.fields.push(FieldSpan { start, end, offset, bytes, endian });
+}
+
+fn columns(
+    inout result: ChunkSeq[Ruler],
+    in a: Ast,
+    id: u32,
+    in names: Names,
+    inout ctx.{types, world}: Ctx,
+) -> Option[bool] {
+    let decl = adt_node(in a, id);
+    let sym = names.lookup(in name_text(in a, decl.name).as_bytes());
+    let index = ctx.world.lookup(sym);
+    if index == none() {
+        return Option::None;
+    }
+    let layout = tiled_layout(inout ctx, index)?;
+    let mut hot = slab(id, HOT, layout.width, layout.stride, CACHE_LINE_BYTES);
+    let mut cold = slab(id, COLD, layout.width, layout.cold_words *% WORD_BYTES, WORD_BYTES);
+    let row = variant_node(in a, list_at(in a, decl.variants, 0));
+    if list_len(in a, row.fields) != layout.columns.len()
+        || layout.width != widen_u64(decl.tile_width)
+    {
+        return Option::None;
+    }
+    for i in 0..layout.columns.len() {
+        let c = layout.columns.try_get(i)?;
+        let field = field_node(in a, list_at(in a, row.fields, i));
+        let name = name_text(in a, field.name);
+        if names.lookup(in name.as_bytes()) != c.name {
+            return Option::None;
+        }
+        let offset = if c.hot {
+            c.offset
+        } else {
+            c.offset *% WORD_BYTES
+        };
+        let bytes = if c.hot {
+            c.size *% layout.width
+        } else {
+            c.size *% WORD_BYTES
+        };
+        if c.hot {
+            append(inout hot, in name.as_bytes(), offset, bytes, ENDIAN_NATIVE);
+        } else {
+            append(inout cold, in name.as_bytes(), offset, bytes, ENDIAN_NATIVE);
+        }
+    }
+    if !valid(in hot) || !valid(in cold) {
+        return Option::None;
+    }
+    if !hot.fields.is_empty() {
+        result.push(sink hot);
+    }
+    if !cold.fields.is_empty() {
+        result.push(sink cold);
+    }
+    Option::Some(true)
+}
+
+// Rulers computed on a package's assembled program, where every field type
+// is in scope. `files[i]` and `starts[i]` place the declaration of `rulers[i]`.
+pub struct PackageLayouts {
+    files: ChunkSeq[u64],
+    starts: ChunkSeq[u64],
+    rulers: ChunkSeq[Ruler],
+}
+
+pub fn no_layouts() -> PackageLayouts {
+    PackageLayouts {
+        files: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        rulers: ChunkSeq::new[Ruler](),
+    }
+}
+
+// `a` is the assembled program of `source`, whose root file `i` begins at
+// `offsets[i]`; the root files end at `end`.
+pub fn package_layouts(
+    in a: Ast,
+    in source: Slice[u8],
+    in offsets: Slice[u64],
+    end: u64,
+) -> Option[PackageLayouts] {
+    let mut adts = ChunkSeq::new[u32]();
+    for id in self::types::sorted_adts(in a).as_slice() {
+        let n = adt_node(in a, id);
+        // A dependency's wire records can be fields of the package's own.
+        if n.wire || (n.tiled && widen_u64(n.start) < end) {
+            adts.push(id);
+        }
+    }
+    let mut found = no_layouts();
+    if adts.is_empty() {
+        return Option::Some(found);
+    }
+    let none_known = no_layouts();
+    found.rulers = checked(in a, in source, in adts.as_slice(), in none_known, 0)?;
+    for i in 0..found.rulers.len() {
+        let mut file = NO_FILE;
+        let mut start = 0u64;
+        if let Option::Some(r) = found.rulers.try_get(i) {
+            let at = widen_u64(adt_node(in a, r.adt).start);
+            for k in 0..offsets.len() {
+                let from = offsets[k];
+                if from <= at && at < end {
+                    file = k;
+                    start = at -% from;
+                }
+            }
+        }
+        found.files.push(file);
+        found.starts.push(start);
+    }
+    Option::Some(found)
+}
+
+fn copy_ruler(in r: Ruler, adt: u32) -> Ruler {
+    let mut result = slab(adt, r.kind, r.lanes, r.bytes, r.alignment);
+    result.names.extend(in r.names.as_slice());
+    result.fields.extend(in r.fields.as_slice());
+    result
+}
+
+// The package's rulers for `adts` of root file `file`, wire rulers first, or
+// None when one of those declarations has none.
+fn known(
+    in a: Ast,
+    in adts: Slice[u32],
+    in layouts: PackageLayouts,
+    file: u64,
+) -> Option[ChunkSeq[Ruler]] {
+    let mut result = ChunkSeq::new[Ruler]();
+    for pass in 0..RULER_PASSES {
+        for id in adts {
+            let n = adt_node(in a, id);
+            if !n.wire && !n.tiled {
+                continue;
+            }
+            let mut seen = false;
+            for i in 0..layouts.rulers.len() {
+                if layouts.files.try_get(i).unwrap_or(NO_FILE) != file
+                    || layouts.starts.try_get(i).unwrap_or(0) != widen_u64(n.start)
+                {
+                    continue;
+                }
+                seen = true;
+                if let Option::Some(r) = layouts.rulers.try_get(i) {
+                    if (r.kind == WIRE) == (pass == WIRE_PASS) {
+                        result.push(sink copy_ruler(in r, id));
+                    }
+                }
+            }
+            if !seen {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(result)
+}
+
+pub fn checked(
+    in a: Ast,
+    in source: Slice[u8],
+    in adts: Slice[u32],
+    in layouts: PackageLayouts,
+    file: u64,
+) -> Option[ChunkSeq[Ruler]] {
+    if !layouts.rulers.is_empty() {
+        if let Option::Some(found) = known(in a, in adts, in layouts, file) {
+            return Option::Some(found);
+        }
+    }
+    let mut result = ChunkSeq::new[Ruler]();
+    let mut wire = false;
+    let mut tiled = false;
+    for id in adts {
+        let n = adt_node(in a, id);
+        wire = wire || n.wire;
+        tiled = tiled || n.tiled;
+    }
+    if wire {
+        let _ = self::wire::source_layouts(in a, in adts, inout result)?;
+    }
+    if tiled {
+        let mut module = ast_clone_in_heap(in a);
+        lower_wire_fields(inout module);
+        let text = String::from_utf8(in source)?;
+        let mut code = 0u64;
+        let mut facts = editor_facts_of(in text.as_str(), in module, inout code)?;
+        for id in adts {
+            if adt_node(in a, id).tiled {
+                let _ = columns(
+                    inout result,
+                    in a,
+                    id,
+                    in facts.ctx.names,
+                    inout facts.ctx.{types, world},
+                )?;
+            }
+        }
+    }
+    Option::Some(result)
+}
+
+fn slab_info(inout o: ChunkSeq[u8], in r: Ruler) {
+    if r.kind == WIRE && r.adt != none() {
+        put(inout o, in ",\"bit_width\":");
+        put_number(inout o, r.bytes *% BITS_PER_BYTE);
+    }
+    if r.kind != WIRE {
+        put(inout o, in ",\"tile_width\":");
+        put_number(inout o, r.lanes);
+        put(
+            inout o,
+            in if r.kind == HOT {
+                ",\"slab\":\"hot\""
+            } else {
+                ",\"slab\":\"cold\""
+            },
+        );
+    }
+    put(inout o, in ",\"bytes\":");
+    put_number(inout o, r.bytes);
+    put(inout o, in ",\"alignment\":");
+    put_number(inout o, r.alignment);
+}
+
+pub fn diagram(
+    inout o: ChunkSeq[u8],
+    inout symbols: ChunkSeq[u8],
+    in name: Slice[u8],
+    in r: Ruler,
+) {
+    if !o.is_empty() {
+        o.push(JSON_COMMA);
+    }
+    put(inout o, in "{\"name\":");
+    put_json_string(inout o, in name);
+    put(
+        inout o,
+        in if r.kind == WIRE {
+            ",\"source\":\"wire\""
+        } else {
+            ",\"source\":\"tiled\""
+        },
+    );
+    slab_info(inout o, in r);
+    put(inout o, in ",\"spans\":[");
+    for i in 0..r.fields.len() {
+        if let Option::Some(f) = r.fields.try_get(i) {
+            if i != 0 {
+                o.push(JSON_COMMA);
+            }
+            let sym = intern(inout symbols, in r.names[f.start..f.end]);
+            span(
+                inout o,
+                f.offset,
+                f.bytes,
+                f.endian,
+                r.kind == HOT,
+                sym,
+                r.kind == WIRE,
+                r.adt != none(),
+            );
+        }
+    }
+    put(inout o, in "]}");
+}
+
+pub fn type_layout(inout o: ChunkSeq[u8], in rulers: ChunkSeq[Ruler], id: u32, tiled: bool) {
+    put(inout o, in ",\"layout\":{\"status\":\"Available\",\"kind\":");
+    put(
+        inout o,
+        in if tiled {
+            "\"tiled\",\"slabs\":["
+        } else {
+            "\"wire\""
+        },
+    );
+    let mut first = true;
+    for i in 0..rulers.len() {
+        if let Option::Some(r) = rulers.try_get(i) {
+            if id != r.adt {
+                continue;
+            }
+            if !first {
+                o.push(JSON_COMMA);
+            }
+            first = false;
+            if tiled {
+                put(inout o, in "{\"unit\":");
+                put(inout o, in if r.kind == HOT { "\"tile\"" } else { "\"row\"" });
+            }
+            slab_info(inout o, in r);
+            put(inout o, in ",\"fields\":[");
+            for j in 0..r.fields.len() {
+                if let Option::Some(f) = r.fields.try_get(j) {
+                    if j != 0 {
+                        o.push(JSON_COMMA);
+                    }
+                    put(inout o, in "{\"name\":");
+                    put_json_string(inout o, in r.names[f.start..f.end]);
+                    put(inout o, in ",\"offset\":");
+                    put_number(inout o, f.offset);
+                    put(inout o, in ",\"bytes\":");
+                    put_number(inout o, f.bytes);
+                    if r.kind == WIRE {
+                        put(inout o, in ",\"bit_offset\":");
+                        put_number(inout o, f.offset *% BITS_PER_BYTE);
+                        put(inout o, in ",\"bit_width\":");
+                        put_number(inout o, f.bytes *% BITS_PER_BYTE);
+                    }
+                    put(inout o, in ",\"endian_tag\":");
+                    put_number(inout o, f.endian);
+                    put(inout o, in "}");
+                }
+            }
+            put(inout o, in if tiled { "]}" } else { "]" });
+        }
+    }
+    put(inout o, in if tiled { "]}}" } else { "}}" });
+}

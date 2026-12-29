@@ -6,10 +6,8 @@ $root = if ($env:PLATFORM_WORKSPACE) { Resolve-Path -LiteralPath $env:PLATFORM_W
 Push-Location $root
 try {
     if (!$env:VESPER_PORT_COMPILER) {
-        & cargo build --locked --bin vesper
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-        $env:VESPER_PORT_COMPILER = (Resolve-Path (Join-Path $target 'debug/vesper.exe')).Path
+        [Console]::Error.WriteLine('Set VESPER_PORT_COMPILER to the vesper.exe whose export ABI to test.')
+        exit 2
     }
 
     $planPath = 'scripts/port-abi-plan.json'

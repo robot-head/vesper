@@ -100,17 +100,16 @@ it is neither an upper nor a lower bound on the total encoded size.
 
 ## Finite binary64 JSON
 
-Number nodes convert to the correctly rounded binary64 through Clinger's exact
-fast path, then Eisel–Lemire over the 128-bit power-of-five table in
-`src/pow5.ves`, then a slow exact path when Eisel–Lemire cannot decide. IEEE rounding, subnormals and
-underflow to correctly signed zero are supported. Overflow to infinity is a
-`Number` error at the token start. A failed cursor conversion preserves its
-position for retry or raw forwarding.
+`number_decode(text, pow5)` converts the text of a JSON number, with
+`number_pow5()` as its power-of-five table (`src/pow5.ves`). It returns the bits
+and the `path` that settled them: 0 when the text is not a JSON number, 1 for
+Clinger's exact fast path, 2 for Eisel–Lemire, and `NUMBER_UNDECIDED` when
+neither can decide. An undecided result holds no number, so the caller passes
+the same text to `number_exact`, which rounds it by comparing big integers.
 
-The float limits default to 4,096 number bytes and 32 Mi logical work units,
-with hard caps of 65,536 bytes and 128 Mi units. Conversion prepays checked
-`bytes² + 512` work. A valid, very large JSON number may stay raw-forwardable
-even when conversion to `f64` refuses it.
+Bits are correctly rounded, with subnormals and underflow to correctly signed
+zero. A number too large for binary64 comes out as infinity, which the caller
+refuses. Neither function limits the length of the text.
 
 Encoding rejects every NaN and both infinities during the preflight, before
 any output byte changes. Finite numbers format into a 512-byte buffer with the

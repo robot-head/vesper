@@ -80,6 +80,10 @@ const MAX_ALONE_MODULES: u64 = 64;
 
 // No module, or one outside those searched.
 const NO_MODULE: u64 = 18446744073709551615;
+// The function added to a document to read a field of a type it names.
+const PROBE_HEAD: Str = "\nfn vesper_probe(in vesper_probe_value: ";
+const PROBE_BODY: Str = ") -> () {\n    vesper_probe_value.";
+const PROBE_TAIL: Str = "\n}\n";
 
 // What a module keeps in `MemberSearch.pool`, in order.
 const KEY_PART: u64 = 0;
@@ -537,7 +541,9 @@ fn plan_site(
         return;
     }
     if site.kind == SITE_ACCESS {
-        if (field && called && !job.callable) || (method && !called) || variant {
+        // A `[` indexes or slices a field as often as it gives a method its
+        // types, so the resolver tells those apart.
+        if (field && next == TK_L_PAREN && !job.callable) || (method && !called) || variant {
             return;
         }
         ask(inout job, module, normal, from, ASK_MEMBER, from, to);
@@ -590,7 +596,10 @@ fn plan_site(
         } else {
             site.qualifier
         };
-        if q != NO_TOKEN_INDEX && may_name_owner(in job, in scan, in text, q) {
+        if q
+            != NO_TOKEN_INDEX
+            // A search for a dependency's field does not know the owner's name.
+        && (job.module == NO_MODULE || may_name_owner(in job, in scan, in text, q)) {
             if job.module == NO_MODULE {
                 ask(inout job, module, normal, from, ASK_MEMBER, from, to);
             } else {
@@ -941,6 +950,44 @@ fn module_keyed(in job: MemberSearch, in key: Slice[u8]) -> u64 {
     NO_MODULE
 }
 
+// The field named at `from..to` of the requested document in a literal or
+// pattern of a dependency's type, whose text is not searched. Asks for the
+// field by a read of it on a value of that type, added to the document.
+fn ask_labelled_field(inout job: MemberSearch, normal: u64, from: u64, to: u64) {
+    let text = copied(in job, 0, TEXT_PART);
+    let key = copied(in job, 0, KEY_PART);
+    let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+        return;
+    };
+    let Option::Some(site) = members_site(
+        in scan,
+        in text.as_slice(),
+        token_at(in scan, from),
+    ) else {
+        return;
+    };
+    if site.kind != SITE_LABEL && site.kind != SITE_SHORTHAND {
+        return;
+    }
+    let mut first = site.qualifier;
+    while first >= 2 && kind_of(in scan, first -% 1) == TK_COLON_COLON {
+        first = first -% 2;
+    }
+    let path_from = token_start_of(in scan, first);
+    let path_to = at_u64(in scan.end.as_slice(), site.qualifier);
+    let (first_byte, last_byte) = text_of(in job, normal);
+    let mut probe = ChunkSeq::new[u8]();
+    probe.extend(in job.texts.as_slice()[first_byte..last_byte]);
+    probe.extend(in PROBE_HEAD.as_bytes());
+    probe.extend(in text.as_slice()[path_from..path_to]);
+    probe.extend(in PROBE_BODY.as_bytes());
+    let at = probe.len();
+    probe.extend(in job.name.as_slice());
+    probe.extend(in PROBE_TAIL.as_bytes());
+    let id = add_text(inout job, in probe.as_slice());
+    ask(inout job, 0, id, at, ASK_TARGET, from, to);
+}
+
 // The answer to query `q`: whether the resolver found a declaration, the key of
 // its module and where its name starts.
 pub fn member_search_answer(
@@ -960,7 +1007,10 @@ pub fn member_search_answer(
         }
         let home = module_keyed(in job, in key);
         if what == ASK_TARGET_OWNER {
-            if home != NO_MODULE && target_in_owner(inout job, home, start) {
+            if home == NO_MODULE {
+                let normal = job.q_text.try_get(q).unwrap_or(0);
+                ask_labelled_field(inout job, normal, from, to);
+            } else if target_in_owner(inout job, home, start) {
                 plan(inout job);
             }
             return;
@@ -1013,7 +1063,10 @@ fn guessed_kind(in job: MemberSearch) -> u64 {
     let next = kind_of(in scan, job.cursor +% 1);
     if kind_of(in scan, job.cursor) == TK_UPPER {
         MEMBER_VARIANT
-    } else if next == TK_L_PAREN || next == TK_L_BRACKET {
+    } else if next == TK_L_PAREN
+        || (next == TK_L_BRACKET
+            && kind_of(in scan, members_closing(in scan, job.cursor +% 1) +% 1) == TK_L_PAREN)
+    {
         MEMBER_METHOD
     } else {
         MEMBER_FIELD

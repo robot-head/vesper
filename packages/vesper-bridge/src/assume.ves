@@ -74,7 +74,7 @@ pub copy enum Reason {
     NoneSlice,
     Null,
     Misaligned,
-    OutOfBounds,
+    ArgumentOutOfBounds,
     EmptySlice,
     EmptyBuffer,
     OptionSlice,
@@ -95,7 +95,7 @@ pub fn reason_text(reason: Reason) -> Str {
         Reason::NoneSlice => "None: a null pointer with length 0",
         Reason::Null => "null",
         Reason::Misaligned => "misaligned",
-        Reason::OutOfBounds => "out of bounds",
+        Reason::ArgumentOutOfBounds => "out of bounds",
         Reason::EmptySlice => "empty slice",
         Reason::EmptyBuffer => "empty buffer",
         Reason::OptionSlice => "Option[CSlice] admits null",
@@ -337,6 +337,42 @@ fn push_declared(
     declared.push(DeclaredAssumption { position, parameter, assumption, checkability });
 }
 
+fn declare_memory(
+    inout declared: ChunkSeq[DeclaredAssumption],
+    at: Position,
+    name: Span,
+    address: Assumption,
+) {
+    let before = Checkability::BeforeCall;
+    push_declared(inout declared, at, name, address, before);
+    push_declared(inout declared, at, name, Assumption::Aligned, before);
+    push_declared(inout declared, at, name, Assumption::InBounds, before);
+    push_declared(inout declared, at, name, Assumption::Disjoint, before);
+}
+
+// A borrowed byte slice and a borrowed pointee differ only in the
+// extent the guard must cover.
+fn declare_loan(
+    inout declared: ChunkSeq[DeclaredAssumption],
+    at: Position,
+    name: Span,
+    extent: Assumption,
+    returns_pointer: bool,
+) {
+    declare_memory(inout declared, at, name, Assumption::NonNull);
+    push_declared(inout declared, at, name, extent, Checkability::WithGuard);
+    if returns_pointer {
+        push_declared(
+            inout declared,
+            at,
+            name,
+            Assumption::NoCaptureViaReturn,
+            Checkability::AfterReturn,
+        );
+    }
+    push_declared(inout declared, at, name, Assumption::NoRetention, Checkability::Unverifiable);
+}
+
 // Every assumption this signature makes, and when each can be checked.
 pub fn assumptions(in library: Library, f: Function) -> ChunkSeq[DeclaredAssumption] {
     let mut declared: ChunkSeq[DeclaredAssumption] = ChunkSeq::new[DeclaredAssumption]();
@@ -363,85 +399,28 @@ pub fn assumptions(in library: Library, f: Function) -> ChunkSeq[DeclaredAssumpt
             ParameterType::ByValue(_) =>
                 push_declared(inout declared, at, name, Assumption::ValidBits, before),
             ParameterType::ByHandle { name: _, access: _ } => {
-                push_declared(inout declared, at, name, Assumption::ValidBits, before);
-                match mapping_element(in library, f, p.ty) {
-                    Option::Some(_) => {
-                        push_declared(inout declared, at, name, Assumption::Aligned, before);
-                        push_declared(inout declared, at, name, Assumption::InBounds, before);
-                        push_declared(inout declared, at, name, Assumption::Disjoint, before);
-                    },
-                    Option::None => (),
+                if mapping_element(in library, f, p.ty).is_some() {
+                    declare_memory(inout declared, at, name, Assumption::ValidBits);
+                } else {
+                    push_declared(inout declared, at, name, Assumption::ValidBits, before);
                 }
             },
             // Memory C may keep: Vesper's own sequence, valid until the program releases it.
-            ParameterType::ByPinned { element: _, access: _ } => {
-                push_declared(inout declared, at, name, Assumption::ValidBits, before);
-                push_declared(inout declared, at, name, Assumption::Aligned, before);
-                push_declared(inout declared, at, name, Assumption::InBounds, before);
-                push_declared(inout declared, at, name, Assumption::Disjoint, before);
-            },
-            ParameterType::BySlice { element: _, access: _, nullable: _ } => {
+            ParameterType::ByPinned { element: _, access: _ } =>
+                declare_memory(inout declared, at, name, Assumption::ValidBits),
+            ParameterType::BySlice { element: _, access: _, nullable: _ } =>
+                declare_loan(inout declared, at, name, Assumption::WithinLength, returns_pointer),
+            ParameterType::ByPointer { pointee: _, access: _, nullable: _ } =>
+                declare_loan(inout declared, at, name, Assumption::SingleElement, returns_pointer),
+            // A trampoline or a fresh NUL-terminated copy is non-null.
+            // Only a callback declared with retain may outlive this call.
+            _ => {
+                let retained = match p.ty {
+                    ParameterType::ByCallback { callback: _, retain } => retain,
+                    _ => false,
+                };
                 push_declared(inout declared, at, name, Assumption::NonNull, before);
-                push_declared(inout declared, at, name, Assumption::Aligned, before);
-                push_declared(inout declared, at, name, Assumption::InBounds, before);
-                push_declared(inout declared, at, name, Assumption::Disjoint, before);
-                push_declared(
-                    inout declared,
-                    at,
-                    name,
-                    Assumption::WithinLength,
-                    Checkability::WithGuard,
-                );
-                if returns_pointer {
-                    push_declared(
-                        inout declared,
-                        at,
-                        name,
-                        Assumption::NoCaptureViaReturn,
-                        Checkability::AfterReturn,
-                    );
-                }
-                push_declared(
-                    inout declared,
-                    at,
-                    name,
-                    Assumption::NoRetention,
-                    Checkability::Unverifiable,
-                );
-            },
-            ParameterType::ByPointer { pointee: _, access: _, nullable: _ } => {
-                push_declared(inout declared, at, name, Assumption::NonNull, before);
-                push_declared(inout declared, at, name, Assumption::Aligned, before);
-                push_declared(inout declared, at, name, Assumption::InBounds, before);
-                push_declared(inout declared, at, name, Assumption::Disjoint, before);
-                push_declared(
-                    inout declared,
-                    at,
-                    name,
-                    Assumption::SingleElement,
-                    Checkability::WithGuard,
-                );
-                if returns_pointer {
-                    push_declared(
-                        inout declared,
-                        at,
-                        name,
-                        Assumption::NoCaptureViaReturn,
-                        Checkability::AfterReturn,
-                    );
-                }
-                push_declared(
-                    inout declared,
-                    at,
-                    name,
-                    Assumption::NoRetention,
-                    Checkability::Unverifiable,
-                );
-            },
-            // A compiler-generated trampoline: never `NULL`. A `retain` pointer may be kept.
-            ParameterType::ByCallback { callback: _, retain } => {
-                push_declared(inout declared, at, name, Assumption::NonNull, before);
-                if !retain {
+                if !retained {
                     push_declared(
                         inout declared,
                         at,
@@ -450,17 +429,6 @@ pub fn assumptions(in library: Library, f: Function) -> ChunkSeq[DeclaredAssumpt
                         Checkability::Unverifiable,
                     );
                 }
-            },
-            // The callee reads a fresh NUL-terminated copy, never the caller's memory.
-            _ => {
-                push_declared(inout declared, at, name, Assumption::NonNull, before);
-                push_declared(
-                    inout declared,
-                    at,
-                    name,
-                    Assumption::NoRetention,
-                    Checkability::Unverifiable,
-                );
             },
         }
     }
@@ -595,7 +563,13 @@ fn check_foreign_buffer(
     let bytes = length *% element_bytes;
     if !fits || (bytes != 0 && address > MAX_U64 -% (bytes -% 1)) {
         record(inout checks, at, name, Assumption::InBounds, overflow);
-        record(inout checks, at, name, Assumption::Disjoint, not_applicable(Reason::OutOfBounds));
+        record(
+            inout checks,
+            at,
+            name,
+            Assumption::Disjoint,
+            not_applicable(Reason::ArgumentOutOfBounds),
+        );
     } else if bytes == 0 {
         record(inout checks, at, name, Assumption::InBounds, Outcome::Held);
         record(inout checks, at, name, Assumption::Disjoint, not_applicable(Reason::EmptyBuffer));
@@ -666,7 +640,7 @@ fn check_slice(
             nonnull,
             Outcome::Held,
             Outcome::Violated(error),
-            not_applicable(Reason::OutOfBounds),
+            not_applicable(Reason::ArgumentOutOfBounds),
         );
     } else if bytes == 0 {
         record_four(
@@ -737,7 +711,7 @@ fn check_pointer(
             nonnull,
             Outcome::Held,
             Outcome::Violated(ValidationError::PointerRangeOverflow),
-            not_applicable(Reason::OutOfBounds),
+            not_applicable(Reason::ArgumentOutOfBounds),
         );
     } else {
         let borrow = Borrow {
