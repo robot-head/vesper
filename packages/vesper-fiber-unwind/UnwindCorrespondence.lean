@@ -10,7 +10,8 @@ namespace VesperProofs.EvidenceUnwind.Reader
 
 set_option autoImplicit false
 
-open Vesper.HandlerEvidence FiberUnwind.Vesper
+open Vesper.HandlerEvidence
+open FiberUnwind.Vesper hiding Row
 
 -- Tags in packages/vesper-fiber-unwind/src/abi.ves.
 def tag : TargetABI → UInt64

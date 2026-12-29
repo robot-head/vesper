@@ -20,6 +20,7 @@ def view (sp top cell : Nat) (regs : List UInt64) (mem : Nat → UInt64) : View
   | .spill addr => if readable sp top cell addr then some (mem addr) else none
 
 inductive Rule where
+  | unavailable
   | same
   | register (source : Nat)
   | offset (belowCfa : Nat)
@@ -32,6 +33,7 @@ def source (sp : Nat) (r : Row) : Location → Option Location
   | .spill a => some (.spill a)
   | .reg i =>
     match r.rule i with
+    | .unavailable => none
     | .same => some (.reg i)
     | .register other => some (.reg other)
     | .offset n =>

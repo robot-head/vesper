@@ -1,0 +1,147 @@
+"""Read DWARF row operations from the native unwinder for the manuscript.
+
+Preserve the complete register-rule choice, including rules outside the
+allocation proof. The CFA projection specializes frame_register to SP and
+returns None on the other paths. A rejected projection is not a failed walk.
+"""
+
+_SOURCE = "packages/vesper-fiber-unwind/src/"
+_CFI = _SOURCE + "cfi.ves"
+_CURSOR = _SOURCE + "cursor.ves"
+_EXPR = _SOURCE + "expr.ves"
+_WALK = _SOURCE + "walk.ves"
+ROW_INPUTS = [_CFI, _CURSOR, _EXPR, _WALK, ".aspect/lib/unwind-rows.axl"]
+
+_CONSTANTS = [
+    "pub const CFA_REGISTER:",
+    "const ROW_CFA_KIND:",
+    "const ROW_CFA_REGISTER:",
+    "const ROW_CFA_OFFSET:",
+    "pub const RULE_UNDEFINED:",
+    "pub const RULE_SAME_VALUE:",
+    "pub const RULE_OFFSET:",
+    "pub const RULE_VALUE_OFFSET:",
+    "pub const RULE_REGISTER:",
+    "pub const RULE_EXPRESSION:",
+    "pub const RULE_VALUE_EXPRESSION:",
+    "const ROW_RULES:",
+    "const RULE_WORDS:",
+]
+_READ = [
+    "pub struct Row {",
+    "fn word(",
+    "pub fn row_cfa_kind(",
+    "pub fn row_cfa_register(",
+    "pub fn row_cfa_offset(",
+    "pub fn row_rule(",
+]
+_WRITE = ["fn set_word(", "fn set_rule(", "fn restore_rule(", "fn row_new("]
+
+_GUARD = "    if "
+_INVALID = """ {
+        return Result::Err(unwind_error(ERROR_BAD_CFA, frame, cfa));
+    }
+    Result::Ok(())
+}"""
+_OTHER_BASE = "    let index = register_index(abi, number)?;"
+_BASE_RULE = "    let rule = row_cfa_kind(in row);"
+_OTHER_RULE = "    } else if rule == CFA_EXPRESSION {"
+_ASSIGN = "        cfa = match frame_register(abi, cursor.sp, in cursor.registers, register) {"
+_NO_VALUE = "            Option::None => return Result::Err(unwind_error(ERROR_UNSUPPORTED, frame, register)),"
+_SUCCESS = "            Option::Some(value) => "
+_INITIAL = "    let mut cfa = 0u64;\n"
+
+# Retain the order of the comparisons, the base register test and the
+# wrapping addition. Replace the two error exits by false and None.
+def _project(guard, base, walk):
+    condition, invalid, rest = guard.partition("\n")[2].partition(_INVALID)
+    if not invalid or rest or not condition.startswith(_GUARD) or "\n" in condition:
+        return ""
+    if condition.count("stack.top") != 1:
+        return ""
+    first, other, _ = base.partition("\n")[2].partition(_OTHER_BASE)
+    if not other or not first.endswith("        return Option::Some(sp);\n    }\n"):
+        return ""
+    _, kind, body = walk.partition(_BASE_RULE)
+    branch, expression, _ = body.partition(_OTHER_RULE)
+    if not kind or not expression or not all([branch.count(s) == 1 for s in [_INITIAL, _ASSIGN, _SUCCESS, _NO_VALUE]]):
+        return ""
+    branch = branch.replace(_INITIAL, "").replace(_ASSIGN, "        return match from_sp(abi, sp, register) {")
+    branch = branch.replace(_NO_VALUE, "            Option::None => Option::None,")
+    before, _, rhs = branch.partition(_SUCCESS)
+    value, comma, after = rhs.partition(",\n")
+    if not comma or "\n" in value:
+        return ""
+    return ("fn advances(sp: u64, top: u64, cfa: u64) -> bool {\n" +
+            condition.replace("stack.top", "top") + " {\n        return false;\n    }\n    true\n}\n\n" +
+            "fn from_sp(abi: u64, sp: u64, number: u64) -> Option[u64] {\n" + first +
+            "    Option::None\n}\n\n" +
+            "fn stack_cfa(in row: Row, abi: u64, sp: u64) -> Option[u64] {\n" + kind + before +
+            _SUCCESS + "Option::Some(" + value + "),\n" + after + "    }\n    Option::None\n}")
+
+# Guard the interface to the cursor. Each column must read the original
+# callee and write to a fresh caller bank, even when two columns swap.
+_READ_CALLEE = "        Recovery::CalleeRegister(source) => Result::Ok(current(in cursor, source)),"
+_SET = "                    register_set(inout registers, slot, value.low, value.high);"
+_DISPATCH = """    match recovery(in row, slot, number, cfa) {
+        Recovery::Unavailable => Result::Ok(unknown()),
+""" + _READ_CALLEE + """
+        Recovery::Memory(address) => load_value(in stack, address, width, cursor.index),
+        Recovery::CfaValue(word) => Result::Ok(scalar(word)),"""
+_PARALLEL = """    match check_cfa(in stack, cursor.sp, cfa, frame) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    let mut registers = registers_new(register_count(abi));
+    for slot in 0..register_count(abi) {
+        let Option::Some(number) = register_number(abi, slot) else {
+            continue;
+        };
+        let width = register_bytes(abi, slot);
+        match recover(in section, in row, slot, number, width, cfa, in cursor, in stack) {
+            Result::Ok(value) => {
+                if value.known {
+""" + _SET + """
+                }
+            },
+            Result::Err(error) => return Result::Err(error),
+        }
+    }"""
+
+def _reader(walk, cursor, expr, piece):
+    if walk.count(_DISPATCH) != 1 or walk.count(_PARALLEL) != 1:
+        return ""
+    guard = piece(cursor, "pub fn check_cfa(")
+    base = piece(expr, "pub fn frame_register(")
+    return _project(guard, base, walk)
+
+def unwind_rows(read, piece):
+    cfi = read(_CFI)
+    walk = read(_WALK)
+    projected = _reader(walk, read(_CURSOR), read(_EXPR), piece)
+    if not projected:
+        fail("Could not project the DWARF register rules and stack pointer guard")
+    return "\n\n".join([
+        "\n".join([piece(cfi, head) for head in _CONSTANTS]),
+        "\n\n".join([piece(cfi, head) for head in _READ + _WRITE]),
+        piece(walk, "copy enum Recovery {"),
+        piece(walk, "fn recovery("),
+        projected,
+    ]) + "\n"
+
+def test_unwind_rows(read, piece):
+    walk = read(_WALK)
+    cursor = read(_CURSOR)
+    expr = read(_EXPR)
+    unwind_rows(read, piece)
+    for fragment in [_READ_CALLEE, _SET, _ASSIGN, _NO_VALUE]:
+        if _reader(walk.replace(fragment, ""), cursor, expr, piece):
+            fail("Accepted a missing register recovery step " + fragment)
+    if _reader(walk, cursor, expr.replace("return Option::Some(sp);", "return Option::Some(0);"), piece):
+        fail("Accepted a different base register value")
+    guard = _reader(walk, cursor.replace("cfa <= sp", "cfa < sp"), expr, piece)
+    if "cfa < sp" not in guard:
+        fail("The extraction lost the progress test")
+    cfa = _reader(walk.replace("value +% row_cfa_offset", "value -% row_cfa_offset"), cursor, expr, piece)
+    if "value -% row_cfa_offset" not in cfa:
+        fail("The extraction lost the frame address calculation")

@@ -13,6 +13,8 @@ load("./logos-sweep.axl", "ARENA_CLIF_REPORT", "ARENA_CLIF_SYNTAX", "ARENA_PROOF
 load("./model-audit.axl", "audit_artifacts")
 load("./lib/lexer-loop.axl", "LEXER_BYTE_TABLE", "LOOP_INPUTS", "LOOP_REPORTS", "lexer_loop")
 load("./lib/string-view.axl", "SLICE_SOURCES", "string_view", "test_string_view")
+load("./lib/parked-stack.axl", "PARK_INPUTS", "parked_stack", "test_parked_stack")
+load("./lib/unwind-rows.axl", "ROW_INPUTS", "test_unwind_rows", "unwind_rows")
 
 _PARTS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
 _CHAPTER_COUNTS = [7, 5, 5, 9, 5, 8, 5]
@@ -282,6 +284,8 @@ _EVIDENCE_PROOFS = [
 _NESTED = "VesperProofs.NestedAllocation."
 _UNWIND = "VesperProofs.EvidenceUnwind."
 _READER = _UNWIND + "Reader."
+_PARK = _READER + "Park."
+_ROW_READER = _READER + "CFI."
 _READER_PROOF = "UnwindCorrespondence"
 _READER_EXTRACTION = "UnwindExtracted"
 _READER_SOURCE = "packages/vesper-fiber-unwind/"
@@ -291,7 +295,11 @@ _READER_STACK = _READER_SOURCE + "src/stack.ves"
 _READER_READ = "stack_read"
 # The report lists cyclic definitions and their callers in name order.
 _READER_BLOCKS = {
+    "capture_plan": list(range(11)),
+    "fiber_stack": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11],
     _READER_INDEX: [0, 1, 2, 3, 4, 5, 6, 8],
+    "row_new": list(range(9)),
+    "scheduler_stack": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12],
     _READER_READ: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 23, 24, 25],
 }
 _READER_PARTIALS = sorted([
@@ -546,6 +554,7 @@ _DECISION_FAMILIES = {
     "InferenceCorrespondence": "packages/vesper-sundance/InferenceCorrespondence.lean",
 }
 _HELPERS = {
+    _READER_PROOF: [_READER_SOURCE + "ParkedStack.lean", _READER_SOURCE + "CfiRows.lean"],
     _DECISION_PROOF: [path for name, path in _DECISION_FAMILIES.items() if name != _DECISION_PROOF],
     "CutCorrespondence": [
         "packages/vesper-stage2/proofs/LoanProjection.lean",
@@ -13175,10 +13184,13 @@ def _reader_source(abi, stack):
     return abi + body
 
 def _reader_input(ctx, root, artifacts, source):
-    abi = ctx.std.fs.read_to_string(root + "/" + source)
-    stack = ctx.std.fs.read_to_string(root + "/" + _READER_STACK)
+    read = lambda path: ctx.std.fs.read_to_string(root + "/" + path)
+    abi = read(source)
+    stack = read(_READER_STACK)
+    copies = parked_stack(read, abi, stack, read(_FIBER_SOURCE), read(_WINDOWS_STACK), read(_STACK_SOURCE), read(_FIBER_SYS))
+    rows = unwind_rows(read, _declaration_piece)
     path = _READER_EXTRACTION + ".ves"
-    ctx.std.fs.write(artifacts + "/" + path, _reader_source(abi, stack))
+    ctx.std.fs.write(artifacts + "/" + path, "\n\n".join([_reader_source(abi, stack).rstrip(), copies.rstrip(), rows]))
     return path
 
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
@@ -14185,6 +14197,9 @@ def _test(ctx):
         _require(not _method_bindings(resolver.replace(original, changed)), "Accepted changed resolver binding " + changed)
     _test_resume(ctx, ctx.std.env.aspect_root_dir())
     test_string_view(ctx, ctx.std.env.aspect_root_dir())
+    read = lambda path: ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + path)
+    test_parked_stack(read, read(_FIBER_SOURCE), read(_WINDOWS_STACK), read(_STACK_SOURCE), read(_FIBER_SYS))
+    test_unwind_rows(read, _declaration_piece)
     _test_outline()
     _report_controls()
     # Catch dependencies filed under a different module before extraction.
@@ -20636,6 +20651,184 @@ _CIRCUIT = "Vesper.CircuitTranslation."
 
 _DEPENDENCIES = {
     _READER_PROOF: {
+        _PARK + "schedule_size": [_PARK + "schedule", _PARK + "pairAt"],
+        _PARK + "schedule_get": [_PARK + "schedule", _PARK + "pairAt", _PARK + "schedule_size"],
+        _PARK + "capture_addresses": [
+            _PARK + "captureFuel", _PARK + "plan", _PARK + "schedule", _PARK + "count",
+            "FiberUnwind.Vesper.capture_plan$fuel", "FiberUnwind.Vesper.$block_capture_plan_7$fuel",
+        ],
+        _PARK + "copy_exact": [
+            _PARK + "Separate", _PARK + "applyPlan", _PARK + "transfer", _PARK + "plan", _PARK + "pairAt",
+        ],
+        _PARK + "extent": ["FiberUnwind.Vesper.captured_extent"],
+        _PARK + "address": ["FiberUnwind.Vesper.captured_address"],
+        _PARK + "pack_size": [_PARK + "pack", _PARK + "lowByte"],
+        _PARK + "unpack": [_PARK + "pack", _PARK + "pack_size", _READER + "littleEndian", _READER + "byteRadix"],
+        _PARK + "append_word": [_PARK + "Encoded", _PARK + "unpack", _PARK + "pack_size", _READER + "littleEndian"],
+        _PARK + "empty_stack": [
+            _PARK + "schedulerFuel", "FiberUnwind.Vesper.scheduler_stack$fuel",
+            "FiberUnwind.Vesper.fiber_scheduler_extent",
+        ],
+        _PARK + "scheduler_copy": [
+            _PARK + "Words", _PARK + "append_word", _READER + "Copied", "FiberUnwind.Vesper.scheduler_stack$fuel",
+            "FiberUnwind.Vesper.$block_scheduler_stack_8$fuel", "FiberUnwind.Vesper.fiber_scheduler_extent",
+            "FiberUnwind.Vesper.fiber_scheduler_word", "FiberUnwind.Vesper.stack_new",
+        ],
+        _PARK + "capture_bound": [_PARK + "count", _PARK + "capacity"],
+        _PARK + "no_snapshot": [
+            _PARK + "extent", _PARK + "empty_stack", _PARK + "snapshot", "FiberUnwind.Vesper.captured_extent",
+            "FiberUnwind.Vesper.scheduler_stack$fuel",
+        ],
+        _PARK + "observed_words": [
+            _PARK + "address", _PARK + "extent", _PARK + "copy_exact", _PARK + "Words", _PARK + "snapshot",
+            _PARK + "savedWords", "FiberUnwind.Vesper.captured_extent", "FiberUnwind.Vesper.captured_address",
+        ],
+        _PARK + "captured_view": [
+            _PARK + "capture_addresses", _PARK + "capture_bound", _PARK + "observed_words", _PARK + "scheduler_copy",
+            _READER + "copied_view", "FiberUnwind.Vesper.capture_plan$fuel",
+            "FiberUnwind.Vesper.scheduler_stack$fuel", "FiberUnwind.Vesper.stack_read$fuel",
+            "FiberUnwind.Vesper.captured_address",
+        ],
+        _PARK + "saved_bounds": [_PARK + "ValidRange", "FiberUnwind.Vesper.saved_extent"],
+        _PARK + "parked_range": [
+            _PARK + "saved_bounds", _PARK + "parkedPhase", "FiberUnwind.Vesper.parked_extent",
+            "FiberUnwind.Vesper.saved_extent",
+        ],
+        _PARK + "read_count": ["FiberUnwind.Vesper.read_complete"],
+        _PARK + "copy_status_ok": ["FiberUnwind.Vesper.copy_status"],
+        _PARK + "saved_length": [_PARK + "ValidRange"],
+        _PARK + "copy_allowed": [
+            _PARK + "parked_range", _PARK + "saved_length", _PARK + "copy_status_ok",
+            "FiberUnwind.Vesper.parked_extent", "FiberUnwind.Vesper.copy_status",
+        ],
+        _PARK + "windows_copy": [
+            _PARK + "copy_allowed", _PARK + "read_count", "FiberUnwind.Vesper.read_complete",
+            "FiberUnwind.Vesper.copy_status",
+        ],
+        _PARK + "fiber_copy": [
+            _PARK + "fiberFuel", _PARK + "fillLoop", "FiberUnwind.Vesper.fiber_stack$fuel",
+            "FiberUnwind.Vesper.$block_fiber_stack_5$fuel", "FiberUnwind.Vesper.copy_status",
+            "FiberUnwind.Vesper.stack_new",
+        ],
+        _PARK + "fiber_result": [
+            _PARK + "fiber_copy", _PARK + "parked_range", _PARK + "readFiber", _PARK + "saved_length",
+            "FiberUnwind.Vesper.fiber_stack$fuel", "FiberUnwind.Vesper.stack_new",
+        ],
+        _PARK + "windows_failure": [
+            _PARK + "fiber_result", _PARK + "read_count", "FiberUnwind.Vesper.read_complete",
+            "FiberUnwind.Vesper.fiber_stack$fuel",
+        ],
+        _PARK + "copy_bytes": [_PARK + "ByteCopy", _PARK + "valueAt", _READER + "littleEndian"],
+        _PARK + "native_words": [
+            _PARK + "copy_bytes", _PARK + "Encoded", _PARK + "wordMemory", _READER + "littleEndian_bound",
+        ],
+        _PARK + "fiber_view": [
+            _PARK + "fiber_result", _PARK + "copy_allowed", _PARK + "native_words", _PARK + "ByteCopy",
+            _READER + "copied_view", "FiberUnwind.Vesper.fiber_stack$fuel", "FiberUnwind.Vesper.stack_read$fuel",
+            "FiberUnwind.Vesper.parked_extent",
+        ],
+        _ROW_READER + "sysv_initial": [
+            _ROW_READER + "initialized", _ROW_READER + "defaultRules", _ROW_READER + "initFuel", _READER + "tag",
+            "FiberUnwind.Vesper.row_new$fuel", "FiberUnwind.Vesper.row_rule",
+        ],
+        _ROW_READER + "arm_initial": [
+            _ROW_READER + "initialized", _ROW_READER + "defaultRules", _ROW_READER + "initFuel", _READER + "tag",
+            "FiberUnwind.Vesper.row_new$fuel", "FiberUnwind.Vesper.row_rule",
+        ],
+        _ROW_READER + "win_initial": [
+            _ROW_READER + "initialized", _ROW_READER + "defaultRules", _ROW_READER + "initFuel", _READER + "tag",
+            "FiberUnwind.Vesper.row_new$fuel", "FiberUnwind.Vesper.row_rule",
+        ],
+        _ROW_READER + "read_written": ["FiberUnwind.Vesper.word", "FiberUnwind.Vesper.set_word"],
+        _ROW_READER + "read_other": ["FiberUnwind.Vesper.word", "FiberUnwind.Vesper.set_word"],
+        _ROW_READER + "write_size": ["FiberUnwind.Vesper.set_word", "FiberUnwind.Vesper.Row.words"],
+        _ROW_READER + "read_column": [
+            _ROW_READER + "point", "FiberUnwind.Vesper.word", "FiberUnwind.Vesper.row_rule",
+        ],
+        _ROW_READER + "write_column": [
+            _ROW_READER + "point", "FiberUnwind.Vesper.set_word", "FiberUnwind.Vesper.set_rule",
+        ],
+        _ROW_READER + "dropped": ["FiberUnwind.Vesper.set_rule"],
+        _ROW_READER + "within": [
+            _ROW_READER + "Fits", _ROW_READER + "point", _ROW_READER + "headerWords", _ROW_READER + "ruleWords",
+        ],
+        _ROW_READER + "read_back": [
+            _ROW_READER + "within", _ROW_READER + "read_other", _ROW_READER + "read_written",
+            _ROW_READER + "write_size", _ROW_READER + "write_column", _ROW_READER + "read_column",
+        ],
+        _ROW_READER + "other_column": [
+            _ROW_READER + "within", _ROW_READER + "read_other", _ROW_READER + "write_column",
+            _ROW_READER + "read_column",
+        ],
+        _ROW_READER + "restored": [
+            _ROW_READER + "read_back", "FiberUnwind.Vesper.restore_rule", "FiberUnwind.Vesper.row_rule",
+        ],
+        _ROW_READER + "rule_meaning": [
+            _ROW_READER + "interpret", "FiberUnwind.Vesper.recovery", "FiberUnwind.Vesper.row_rule",
+        ],
+        _ROW_READER + "explicit_rule": [
+            _ROW_READER + "read_back", _ROW_READER + "rule_meaning", "FiberUnwind.Vesper.set_rule",
+            "FiberUnwind.Vesper.recovery",
+        ],
+        _ROW_READER + "undefined": [
+            _ROW_READER + "explicit_rule", _ROW_READER + "unavailable", _ROW_READER + "sameValue",
+        ],
+        _ROW_READER + "from_stack": [
+            "FiberUnwind.Vesper.stack_cfa", "FiberUnwind.Vesper.from_sp", "FiberUnwind.Vesper.row_cfa_offset",
+            "FiberUnwind.Vesper.row_cfa_register", "FiberUnwind.Vesper.stack_register",
+        ],
+        _ROW_READER + "forward": ["FiberUnwind.Vesper.advances"],
+        _ROW_READER + "growing": [
+            _ROW_READER + "from_stack", _ROW_READER + "forward", "FiberUnwind.Vesper.row_cfa_offset",
+        ],
+        _ROW_READER + "general_columns": [
+            _ROW_READER + "roundTrip", _ROW_READER + "generalSlot", _ROW_READER + "destination",
+            _ROW_READER + "origin", _READER + "column", "FiberUnwind.Vesper.register_index$fuel",
+            "FiberUnwind.Vesper.register_number",
+        ],
+        _ROW_READER + "inverse": [
+            _ROW_READER + "general_columns", _ROW_READER + "origin", _ROW_READER + "destination",
+        ],
+        _ROW_READER + "read_rule": [
+            _ROW_READER + "inverse", _ROW_READER + "route", _ROW_READER + "decodeRule", _ROW_READER + "rule_meaning",
+            _UNWIND + "source", "FiberUnwind.Vesper.recovery",
+        ],
+        _ROW_READER + "packed_trace": [
+            _ROW_READER + "read_rule", _ROW_READER + "forward", _UNWIND + "trace", _ROW_READER + "rowsFrom",
+            _ROW_READER + "locate", "FiberUnwind.Vesper.stack_cfa",
+        ],
+        _ROW_READER + "parallel": [
+            _ROW_READER + "walkRows", _ROW_READER + "locate", _ROW_READER + "route", "FiberUnwind.Vesper.advances",
+        ],
+        _ROW_READER + "packed_walk": [
+            _ROW_READER + "packed_trace", _ROW_READER + "parallel", _UNWIND + "trace_exact", _UNWIND + "unwind",
+            _ROW_READER + "walkRows",
+        ],
+        _ROW_READER + "locations": [
+            _ROW_READER + "packed_trace", _ROW_READER + "packed_walk", _ROW_READER + "storage",
+            _UNWIND + "Checked.physical", _UNWIND + "Checked.Correct", _ROW_READER + "Correct",
+        ],
+        _ROW_READER + "arm_rows": [
+            _ROW_READER + "locations", _READER + "arm_table", _ROW_READER + "accepts", _READER + "Reads",
+        ],
+        _ROW_READER + "sysv_rows": [
+            _ROW_READER + "locations", _READER + "sysv_table", _ROW_READER + "accepts", _READER + "Reads",
+        ],
+        _ROW_READER + "win_rows": [
+            _ROW_READER + "locations", _READER + "win_table", _ROW_READER + "accepts", _READER + "Reads",
+        ],
+        _ROW_READER + "same_cfa": [
+            _ROW_READER + "within", _ROW_READER + "write_column", _ROW_READER + "read_other",
+            _ROW_READER + "from_stack", "FiberUnwind.Vesper.row_cfa_kind",
+        ],
+        _ROW_READER + "registers": [
+            _ROW_READER + "same_cfa", _ROW_READER + "explicit_rule", _ROW_READER + "inverse",
+            _ROW_READER + "changed", _ROW_READER + "route", _ROW_READER + "walkRows",
+        ],
+        _ROW_READER + "frame_spill": [
+            _ROW_READER + "same_cfa", _ROW_READER + "explicit_rule", _ROW_READER + "changed", _ROW_READER + "route",
+            _ROW_READER + "walkRows",
+        ],
         _READER + "littleEndian_bound": [_READER + "littleEndian", _READER + "byteRadix"],
         _READER + "read_bytes": [
             _READER + "canRead", _READER + "littleEndian", "FiberUnwind.Vesper.stack_read$fuel",
@@ -26482,7 +26675,7 @@ def _bootstrap_sources(ctx, root):
     for name, spec in _GENERATED.items():
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
         if spec.module == _READER_EXTRACTION:
-            sources += [_READER_STACK]
+            sources += [_READER_STACK, _FIBER_SOURCE, _WINDOWS_STACK, _STACK_SOURCE, _FIBER_SYS] + PARK_INPUTS + ROW_INPUTS
         if name == _QUEUE_PROOF:
             sources += [_URING_SOURCE, "lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
                                                _FIBER_SOURCE, _SWITCH_SOURCE, _STACK_SOURCE]

@@ -185,10 +185,23 @@ System V x86-64 and Win64 switch proofs check the listed general-register
 identities, spill bounds and aliases together. On a complete, aligned
 copy of the stack, the extracted byte reader recovers the words used for
 register and spill lookups. The nested example recovers both handler
-identities. The Win64 proof leaves the values of floating-point, vector
-and thread state abstract. Deriving the table and rows from each
-generated call site, decoding the metadata and proving that the runtime
-copies the parked bytes faithfully remain open. The native prototype
+identities. For the scheduler stack, `captured_view` derives the copy
+premise from the park loop's ordered word transfers and the reader's
+byte loop. The result covers only the whole words in the first 256 KiB
+of the saved range. It assumes separate live mappings, successful word
+accesses and a stable parked handle. For the fiber itself, `fiber_view`
+derives the word view from a byte-for-byte transfer and `windows_failure`
+rules out using a partial read.
+
+For supplied DWARF rows based on the stack pointer, the [row
+proofs](../../packages/vesper-fiber-unwind/CfiRows.lean) derive the
+general-register and spill lookup from the packed rules. An expression
+or a computed value supplies no physical location for this check.
+The Win64 result uses the switch layout and leaves floating-point, vector
+and thread state abstract. Deriving the table at every generated call,
+selecting and executing the unwind program for each return address,
+decoding PE and compact unwind data, and verifying the foreign copies
+and handle lifetime on both stacks remain open. The native prototype
 needs a parking clock at each required depth.
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
