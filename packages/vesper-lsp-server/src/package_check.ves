@@ -146,7 +146,7 @@ pub struct PackageChecks {
     // values. Their documents get one-file answers without waiting.
     declined: ChunkSeq[u8],
     // What each open document shows from a check: the text the check read,
-    // then each diagnostic and its related locations (`shown_rows`).
+    // then each diagnostic and its related locations (`put_diagnostic`).
     shown: ChunkSeq[u8],
     // Each open document as the running check started (`open_buffers`).
     running_input: ChunkSeq[u8],
@@ -1713,9 +1713,12 @@ fn put_head(inout r#out: ChunkSeq[u8], in doc: Doc, diagnostic: Node, flags: u64
     put(inout r#out, in ",\"range\":");
 }
 
-// One report diagnostic of the document `uri` as an LSP diagnostic.
+// Open documents keep the same ranges and JSON fragments for later edits.
+// Copy each fragment from the output before writing the surrounding fields.
 fn put_diagnostic(
     inout r#out: ChunkSeq[u8],
+    inout record: ChunkSeq[u8],
+    remember: bool,
     in doc: Doc,
     diagnostic: Node,
     in uri: Slice[u8],
@@ -1723,22 +1726,34 @@ fn put_diagnostic(
     in starts: Slice[u64],
     flags: u64,
 ) {
+    let head = r#out.len();
     put_head(inout r#out, in doc, diagnostic, flags);
-    put_range(
-        inout r#out,
-        span_range(in doc, field(in doc, diagnostic, in "span"), in text, in starts),
-    );
+    let primary = span_range(in doc, field(in doc, diagnostic, in "span"), in text, in starts);
     let related = field(in doc, diagnostic, in "related");
-    if items(in doc, related) != 0 && (flags & PUBLICATION_RELATED) != 0 {
+    let labels = if (flags & PUBLICATION_RELATED) != 0 {
+        items(in doc, related)
+    } else {
+        0
+    };
+    if remember {
+        put_part(inout record, primary, in r#out[head..r#out.len()]);
+        put_word_le(inout record, labels);
+    }
+    put_range(inout r#out, primary);
+    if labels != 0 {
         put(inout r#out, in ",\"relatedInformation\":[");
-        for i in 0..items(in doc, related) {
+        for i in 0..labels {
             let label = item(in doc, related, i);
             if i != 0 {
                 put(inout r#out, in ",");
             }
             let range = span_range(in doc, field(in doc, label, in "span"), in text, in starts);
             put_related_start(inout r#out, range, in uri);
+            let message = r#out.len();
             put_member(inout r#out, in doc, field(in doc, label, in "message"));
+            if remember {
+                put_part(inout record, range, in r#out[message..r#out.len()]);
+            }
             put(inout r#out, in "}");
         }
         put(inout r#out, in "]");
@@ -1750,6 +1765,8 @@ fn put_diagnostic(
 // many there are.
 fn put_diagnostics(
     inout r#out: ChunkSeq[u8],
+    inout record: ChunkSeq[u8],
+    remember: bool,
     in doc: Doc,
     in paths: Slice[u8],
     in path: Slice[u8],
@@ -1770,8 +1787,14 @@ fn put_diagnostics(
             if count != 0 {
                 put(inout r#out, in ",");
             }
+            if remember && count == 0 {
+                put_word_le(inout record, text.len());
+                record.extend(in text);
+            }
             put_diagnostic(
                 inout r#out,
+                inout record,
+                remember,
                 in doc,
                 item(in doc, list, i),
                 in uri,
@@ -1785,61 +1808,6 @@ fn put_diagnostics(
     }
     put(inout r#out, in "]");
     count
-}
-
-// The `shown` record of the report's diagnostics of `path`.
-@allow(demote_alloc_to_region)
-fn shown_rows(
-    in doc: Doc,
-    in paths: Slice[u8],
-    in path: Slice[u8],
-    in text: Slice[u8],
-    flags: u64,
-) -> ChunkSeq[u8] {
-    let starts = line_starts(in text);
-    let list = root(in doc);
-    let mut record = ChunkSeq::new[u8]();
-    put_word_le(inout record, text.len());
-    record.extend(in text);
-    let mut count: u64 = 0;
-    let mut at: u64 = 0;
-    let mut index = ChunkSeq::new[u8]();
-    let mut named = ChunkSeq::new[u8]();
-    let mut i: u64 = 0;
-    while book_next(in paths, inout at, inout index, inout named) {
-        if named.as_slice().eq(in path) && count < MAX_FILE_DIAGNOSTICS {
-            let diagnostic = item(in doc, list, i);
-            let span = field(in doc, diagnostic, in "span");
-            let mut head = ChunkSeq::new[u8]();
-            put_head(inout head, in doc, diagnostic, flags);
-            put_part(
-                inout record,
-                span_range(in doc, span, in text, in starts.as_slice()),
-                in head.as_slice(),
-            );
-            let related = field(in doc, diagnostic, in "related");
-            let labels = if (flags & PUBLICATION_RELATED) != 0 {
-                items(in doc, related)
-            } else {
-                0
-            };
-            put_word_le(inout record, labels);
-            for j in 0..labels {
-                let label = item(in doc, related, j);
-                let mut message = ChunkSeq::new[u8]();
-                put_member(inout message, in doc, field(in doc, label, in "message"));
-                let label_span = field(in doc, label, in "span");
-                put_part(
-                    inout record,
-                    span_range(in doc, label_span, in text, in starts.as_slice()),
-                    in message.as_slice(),
-                );
-            }
-            count = count +% 1;
-        }
-        i = i +% 1;
-    }
-    record
 }
 
 // Publishes what the finished check of `root_dir` reported.
@@ -1944,8 +1912,11 @@ fn finish(
             continue;
         }
         let mut params = ChunkSeq::new[u8]();
+        let mut rows = ChunkSeq::new[u8]();
         let count = put_diagnostics(
             inout params,
+            inout rows,
+            true,
             in doc,
             in paths.as_slice(),
             in path.as_slice(),
@@ -1956,13 +1927,6 @@ fn finish(
         if count == 0 {
             mirror_forget(inout checks.shown, in uri.as_slice());
         } else {
-            let rows = shown_rows(
-                in doc,
-                in paths.as_slice(),
-                in path.as_slice(),
-                in text.as_slice(),
-                flags,
-            );
             mirror_set(inout checks.shown, in uri.as_slice(), in rows.as_slice());
         }
         if count == 0 && clean {
@@ -2018,8 +1982,11 @@ fn finish(
             }
         };
         let mut params = ChunkSeq::new[u8]();
+        let mut unused = ChunkSeq::new[u8]();
         let _count = put_diagnostics(
             inout params,
+            inout unused,
+            false,
             in doc,
             in paths.as_slice(),
             in path.as_slice(),
@@ -2038,6 +2005,44 @@ fn finish(
 }
 
 test {
+    fn test_publication_keeps_ranges_and_escaped_related_text() -> bool {
+        let doc = parse(
+            in "[{\"code\":\"E\",\"message\":\"m\",\"span\":{\"start\":0,\"end\":1},\"related\":[{\"message\":\"a\\\"b\",\"span\":{\"start\":2,\"end\":3}}]}]"
+                .as_bytes()
+        );
+        let mut paths = ChunkSeq::new[u8]();
+        let path = "a.ves".as_bytes();
+        mirror_set(inout paths, in "0".as_bytes(), in path);
+        let mut params = ChunkSeq::new[u8]();
+        let mut rows = ChunkSeq::new[u8]();
+        let count = put_diagnostics(
+            inout params,
+            inout rows,
+            true,
+            in doc,
+            in paths.as_slice(),
+            in path,
+            in "file:///a.ves".as_bytes(),
+            in "a\nb".as_bytes(),
+            PUBLICATION_RELATED,
+        );
+        let mut expected = ChunkSeq::new[u8]();
+        put_word_le(inout expected, 3);
+        put(inout expected, in "a\nb");
+        put_part(
+            inout expected,
+            LineRange { start_line: 0, start_column: 0, end_line: 0, end_column: 1 },
+            in "{\"code\":\"E\",\"message\":\"m\",\"range\":".as_bytes(),
+        );
+        put_word_le(inout expected, 1);
+        put_part(
+            inout expected,
+            LineRange { start_line: 1, start_column: 0, end_line: 1, end_column: 1 },
+            in "\"a\\\"b\"".as_bytes(),
+        );
+        count == 1 && rows.as_slice().eq(in expected.as_slice())
+    }
+
     fn test_library_files() -> bool {
         library_file(in "file:///a/host.vsys".as_bytes())
             && library_file(in "file:///a/kernels.vasm".as_bytes())
