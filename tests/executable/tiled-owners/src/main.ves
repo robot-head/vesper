@@ -1,0 +1,130 @@
+// An owned descriptor moves as one handle. A vector loaded from it owns
+// a snapshot, including the zero-filled lanes of a partial tile.
+tiled(16) copy struct Row {
+    hot code: u8,
+    cold id: u64,
+}
+
+tiled(8) copy struct Entry {
+    hot key: u64,
+    cold value: u64,
+}
+
+// The final row crosses a 64 KiB boundary in both columns. Only
+// the initialized rows count against the region's logical capacity.
+const LAST_ROW: u64 = 8192;
+const REGION_BYTES: u64 = 131088;
+
+fn zero_keys[P: IsaProfile, r: Region](
+    in rows.{key}: TiledSeq[Entry, r],
+) -> (u64, u64) eff [Isa[P], r: Region] {
+    let mut hits = 0u64;
+    for i in 0..rows.tile_count() {
+        let valid = rows.tile_active_mask[P, key](i);
+        let keys = rows.load_tile_vec[P, key](i);
+        let equal = keys.simd_eq(VVec::splat[P, u64](0));
+        hits = hits +% equal.and(valid).count_ones();
+    }
+    (hits, r.used())
+}
+
+fn columns() -> bool eff [] {
+    region r(131088) {
+        let mut rows = TiledSeq::with_region[Entry](in r, 1);
+        for i in 0..=LAST_ROW {
+            rows.push(Entry { key: i, value: i +% 1 });
+        }
+        // The projected parameter reads the same ledger as its caller.
+        // Neither the mask nor the vector snapshots consume region space.
+        let before = r.used();
+        let scanned = if Isa::supported[Avx512]() {
+            let (hits, used) = zero_keys[Avx512, r: Region](in rows);
+            hits == 1 && used == before
+        } else {
+            true
+        };
+        scanned
+            && before == REGION_BYTES
+            && rows.len() == LAST_ROW +% 1
+            && r.used() == REGION_BYTES
+            && rows.get(0).value == 1
+            && rows.col_get[@key](LAST_ROW) == LAST_ROW
+            && rows.col_get[@value](LAST_ROW) == LAST_ROW +% 1
+    }
+}
+
+struct Batch {
+    rows: TiledSeq[Row],
+}
+
+fn one(id: u64) -> TiledSeq[Row] {
+    let mut rows = TiledSeq::new[Row]();
+    rows.push(Row { code: 7, id });
+    rows
+}
+
+fn put(inout rows: TiledSeq[Row], n: u64) {
+    let fresh = one(rows.get(0).id +% n);
+    if n != 0 {
+        rows = fresh;
+    }
+}
+
+fn finish(sink rows: TiledSeq[Row]) -> u64 {
+    let batch = Batch { rows };
+    batch.rows.get(0).id
+}
+
+// The last tile is partial. Padding must never count as a zero key.
+fn matches[P: IsaProfile](in rows.{code}: TiledSeq[Row], key: u8) -> u64 eff [Isa[P]] {
+    let mut hits = 0u64;
+    for i in 0..rows.tile_count() {
+        let valid = rows.tile_active_mask[P, code](i);
+        let values = rows.load_tile_vec[P, code](i);
+        let mask = values.simd_eq(VVec::splat[P, u8](key)).and(valid);
+        hits = hits +% mask.count_ones();
+    }
+    hits
+}
+
+fn snapshot() -> bool eff [Isa[Baseline128]] {
+    let mut rows = one(77);
+    let old = rows.load_tile_vec[Baseline128, @code](0);
+    let valid = rows.tile_active_mask[Baseline128, @code](0);
+    rows.col_set[@code](0, 3);
+    for i in 0..113 {
+        rows.push(Row { code: 2, id: i });
+    }
+    let zero = Vec::eq(old, Vec::splat[u8, 16](0));
+    let full = rows.tile_active_mask[Baseline128, @code](0);
+    let last = rows.tile_active_mask[Baseline128, @code](7);
+    Vec::reduce_add(old) == 7
+        && Mask::count(zero) == 15
+        && Mask::count(valid) == 1
+        && Mask::count(full) == 16
+        && Mask::count(last) == 2
+        && Mask::count(Mask::and(valid, zero)) == 0
+        && rows.col_get[@id](17) == 16
+        && matches[Baseline128](in rows, 2) == 113
+        && matches[Baseline128](in rows, 0) == 0
+}
+
+fn main() -> u64 {
+    let mut rows = one(1);
+    for i in 0..6 {
+        put(inout rows, i);
+    }
+    let owner = rows;
+    if finish(sink owner) != 16 || one(33).len() +% one(32).get(0).id != 33 {
+        return 1;
+    }
+    if Isa::supported[Baseline128]() {
+        if !snapshot() {
+            return 2;
+        }
+    }
+    if !columns() {
+        return 3;
+    }
+    0
+}

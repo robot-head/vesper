@@ -1,0 +1,120 @@
+use @vesper-std/fs::{IoError, create_dir_all, is_file_path, kind_file, read, read_string, write};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+use self::support::{Context, folder, has, join, output, status};
+
+const ROOT: Str = "[package]\nname = \"@example/shop\"\nversion = \"1.0.0\"\nedition = \"2026\"\ncapability_ceiling = []\n\n[dependencies]\n\"@example/ledger\" = { version = \"^1.0\", path = \"ledger\" }\n";
+const LIB: Str = "use @example/ledger::amount as charge;\n\n/// Returns the order total from [charge].\npub fn total() -> u64 eff [] {\n    charge()\n}\n";
+const LINK: Str = "../../deps/@example/ledger/files/src/lib.ves.html#vesper-doc-function-616d6f756e74";
+const UNIMPORTED: Str = "use @example/ledger::amount as charge;\n/// See [amount].\npub fn total() -> u64 { charge() }\n";
+// A dependency's public trait and its members are link targets.
+const TRAIT_SOURCE: Str = "pub trait Source { fn next(in self) -> u64; }\n";
+const TRAIT_LINK: Str = "use @example/ledger::{Source};\n\n/// Reads a [Source] and [Source::next].\npub fn read[S: Source](in s: S) -> u64 { s.next() }\n";
+const ALLOCATING: Str = "pub fn amount() -> u64 { let mut s = ChunkSeq::new[u64](); s.push(1); s.len() }\n";
+const AS_JSON: Str = "doc\t.\t--json";
+const FIRST_PAGE: Str = "target/doc/files/src/lib.ves.html";
+const DEP: Str = "[package]\nname = \"@example/ledger\"\nversion = \"1.0.0\"\nedition = \"2026\"\ncapability_ceiling = []\n";
+const VALUE: Str = "/// The ledger value.\npub fn amount() -> u64 eff [] {\n    42\n}\n";
+const MAIN: Str = "target/doc/index.html";
+const LEDGER: Str = "target/doc/deps/@example/ledger";
+const SOURCE: Str = "ledger/src/lib.ves";
+const PAGE: Str = "target/doc/deps/@example/ledger/files/src/lib.ves.html";
+const STORE: Str = ".store/objects/v1/artifact/blob";
+const DOCUMENT: Str = "doc\t.\t--doc-store\t.store";
+const CYCLE: Str = "\n[dependencies]\n\"@example/shop\" = { version = \"^1.0\", path = \"..\" }\n";
+
+fn damage(in root: Str, in data: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let base = join(in root, in STORE);
+    let files = walk(in base.as_str());
+    for i in 0..entry_count(in files) {
+        if entry_kind(in files, i) != kind_file() {
+            continue;
+        }
+        let Option::Some(path) = entry_path(in files, i) else {
+            return false;
+        };
+        let object = join(in base.as_str(), in path.as_str());
+        if read(in object.as_str()).as_slice().eq(in data.as_bytes()) {
+            write(in object.as_str(), in "damaged".as_bytes());
+            return true;
+        }
+    }
+    false
+}
+
+pub fn cache(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "local-dependency");
+    let root = dir.as_str();
+    create_dir_all(in join(in root, in "src").as_str());
+    create_dir_all(in join(in root, in "ledger/src").as_str());
+    write(in join(in root, in "Loom.toml").as_str(), in ROOT.as_bytes());
+    let library = join(in root, in "src/lib.ves");
+    write(in library.as_str(), in UNIMPORTED.as_bytes());
+    let manifest = join(in root, in "ledger/Loom.toml");
+    let mut cyclic = String::new();
+    cyclic.push_str(in DEP);
+    cyclic.push_str(in CYCLE);
+    write(in manifest.as_str(), in cyclic.as_bytes());
+    let source = join(in root, in SOURCE);
+    write(in source.as_str(), in VALUE.as_bytes());
+    if !has(in output(in cx, in root, in AS_JSON, false).as_str(), in "cyclic") {
+        return false;
+    }
+    write(in manifest.as_str(), in DEP.as_bytes());
+    if !has(in output(in cx, in root, in AS_JSON, false).as_str(), in "intra-doc link unknown") {
+        return false;
+    }
+    write(in source.as_str(), in ALLOCATING.as_bytes());
+    if !has(in output(in cx, in root, in AS_JSON, false).as_str(), in "E0700") {
+        return false;
+    }
+    write(in source.as_str(), in TRAIT_SOURCE.as_bytes());
+    write(in library.as_str(), in TRAIT_LINK.as_bytes());
+    if !status(in cx, in root, in AS_JSON, true) {
+        return false;
+    }
+    write(in source.as_str(), in VALUE.as_bytes());
+    write(in library.as_str(), in LIB.as_bytes());
+    if !status(in cx, in root, in DOCUMENT, true) {
+        return false;
+    }
+    let page = join(in root, in PAGE);
+    let index = join(in root, in MAIN);
+    let first = read_string(in page.as_str());
+    let overview = read_string(in index.as_str());
+    let home = read_string(in join(in root, in FIRST_PAGE).as_str());
+    let child = join(in root, in LEDGER);
+    if !has(in overview.as_str(), in "href=\"./deps/@example/ledger/index.html\"")
+        || !has(in first.as_str(), in "The ledger value.")
+        || !has(in home.as_str(), in LINK)
+        || !has(in first.as_str(), in "id=\"vesper-doc-function-616d6f756e74\"")
+        || !is_file_path(in join(in child.as_str(), in "search.js").as_bytes())
+        || !is_file_path(in join(in child.as_str(), in "search-index.json").as_bytes())
+        || !status(in cx, in root, in DOCUMENT, true)
+        || read_string(in page.as_str()).as_str() != first.as_str()
+    {
+        return false;
+    }
+    write(
+        in source.as_str(),
+        in "/// New balance.\npub fn amount() -> u64 eff [] { 7 }\n".as_bytes(),
+    );
+    if !status(in cx, in root, in DOCUMENT, true) {
+        return false;
+    }
+    let changed = read_string(in page.as_str());
+    if !has(in changed.as_str(), in "New balance.") || first.as_str() == changed.as_str() {
+        return false;
+    }
+    // Never replace a hand-edited page. Restoring it permits refresh.
+    write(in index.as_str(), in "mine".as_bytes());
+    if !status(in cx, in root, in DOCUMENT, false)
+        || read_string(in index.as_str()).as_str() != "mine"
+    {
+        return false;
+    }
+    write(in index.as_str(), in overview.as_bytes());
+    status(in cx, in root, in DOCUMENT, true)
+        && damage(in root, in changed.as_str())
+        && status(in cx, in root, in DOCUMENT, false)
+        && read_string(in page.as_str()).as_str() == changed.as_str()
+}

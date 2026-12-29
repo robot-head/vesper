@@ -40,6 +40,7 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::region_calls::region_instance_shift;
 use @vesper/ast::wire_views::{
     names_wire_view,
     names_xdp_context,
@@ -1912,16 +1913,27 @@ const BLANK_PAGE_BYTES: u64 = 4096;
 
 pub fn injected_module(
     in source: Str,
+    in a: Ast,
     in tail: Str,
     sink spans: ChunkSeq[u32],
     property: bool,
 ) -> ModuleBuiltins {
-    let length = source.len() +% 1;
+    // A package is specialized before the prelude is added. Each region
+    // instance already owns a range of synthetic source positions. Leave
+    // it intact so the trait resolver cannot attribute a call in that
+    // range to a builtin function with overlapping spans.
+    let mut length = source.len() +% 1;
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if widen_u64(f.end) >= length && region_instance_shift(in a, f) != 0 {
+                length = widen_u64(f.end) +% 1;
+            }
+        }
+    }
     let capacity = length +% tail.len();
     let mut text = String::with_capacity(capacity);
     text.push_str(in source);
     text.push_str(in "\n");
-    text.push_str(in tail);
     let mut padded = String::with_capacity(capacity);
     if length >= BLANK_PAGE_BYTES {
         let mut page = String::with_capacity(BLANK_PAGE_BYTES);
@@ -1936,6 +1948,8 @@ pub fn injected_module(
         padded.push_str(in BLANK_BLOCK);
     }
     padded.push_str(in BLANK_BLOCK[0..(length -% padded.len())]);
+    text.push_str(in padded[text.len()..length]);
+    text.push_str(in tail);
     padded.push_str(in tail);
     ModuleBuiltins::Injected(ModuleInjection {
         text,
@@ -2028,7 +2042,7 @@ pub fn builtins_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     if telemetry {
         tail.push_str(in telemetrable_prelude());
     }
-    injected_module(in source, in tail.as_str(), sink spans, property)
+    injected_module(in source, in a, in tail.as_str(), sink spans, property)
 }
 
 // The items of `a` but for its requests for a builtin conformance: the
@@ -2108,7 +2122,7 @@ fn implicit_in_module(in source: Str, in a: Ast) -> ModuleBuiltins {
     if items.is_empty() {
         return ModuleBuiltins::NotInjected;
     }
-    injected_module(in source, in items.as_str(), sink ChunkSeq::new[u32](), false)
+    injected_module(in source, in a, in items.as_str(), sink ChunkSeq::new[u32](), false)
 }
 
 // ---------------------------------------------------------------- lowering

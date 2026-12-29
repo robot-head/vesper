@@ -1,0 +1,93 @@
+//! Disjoint mutable access to two dense entries of a FlatTable.
+use self::flat_table::{FlatTable, flat_table_new};
+
+// Split at the later position. The two views cannot overlap and the
+// callback receives the loans in key order even when j comes first.
+fn lend_halves[V: mod affine, R, e: eff](
+    inout left: Slice[V],
+    inout right: Slice[V],
+    index: u64,
+    reverse: bool,
+    f: fn(inout V, inout V) -> R eff [e],
+) -> Option[R] eff [e] {
+    match left.try_get_mut(index) {
+        Option::Some(a) => match right.try_get_mut(0) {
+            Option::Some(b) => {
+                if reverse {
+                    Option::Some(f(inout b, inout a))
+                } else {
+                    Option::Some(f(inout a, inout b))
+                }
+            },
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn lend_pair[V: mod affine, R, e: eff](
+    inout values: ChunkSeq[V],
+    i: u64,
+    j: u64,
+    f: fn(inout V, inout V) -> R eff [e],
+) -> Option[R] eff [e] {
+    let n = values.len();
+    if i == j || i >= n || j >= n {
+        return Option::None;
+    }
+    let cut = if i < j { j } else { i };
+    let index = if i < j { i } else { j };
+    lend_halves(inout values[0..cut], inout values[cut..n], index, i > j, f)
+}
+
+impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
+    // Lend two values in the caller's key order. Resolve both keys before
+    // taking either loan, including when removal has moved a dense entry.
+    // A miss or two keys naming the same entry leaves the table untouched.
+    pub fn get_disjoint_mut[R, e: eff](
+        inout self,
+        first: K,
+        second: K,
+        f: fn(inout V, inout V) -> R eff [e],
+    ) -> Option[R] eff [e] {
+        let i = self.position(first);
+        let j = self.position(second);
+        lend_pair(inout self.vals, i, j, f)
+    }
+}
+
+test {
+    fn test_disjoint_updates_in_key_order() -> bool {
+        let mut table = flat_table_new[u64, u64]();
+        for key in 0..40 {
+            table.insert(key, key);
+        }
+        table.remove(1);
+        let change = |inout a: u64, inout b: u64| {
+            a = a +% 1;
+            b = b +% 2;
+            a
+        };
+        table.get_disjoint_mut(39, 39, change) == Option::None
+            && table.get_disjoint_mut(39, 1, change) == Option::None
+            && table.get_disjoint_mut(1, 2, change) == Option::None
+            && table.get_disjoint_mut(2, 39, change) == Option::Some(3)
+            && table.get(39) == Option::Some(41)
+            && table.get(2) == Option::Some(3)
+            && table.len() == 39
+    }
+
+    fn test_disjoint_affine_values() -> bool {
+        let mut table = flat_table_new[u64, ChunkSeq[u64]]();
+        table.insert(9, ChunkSeq::new[u64]());
+        table.insert(2, ChunkSeq::new[u64]());
+        let changed = table.get_disjoint_mut(9, 2, |inout a, inout b| {
+            a.push(17);
+            b.push(23);
+            true
+        });
+        changed == Option::Some(true)
+            && table.with_ref(9, |in a| a.try_get(0)) == Option::Some(Option::Some(17))
+            && table.with_ref(2, |in b| b.try_get(0)) == Option::Some(Option::Some(23))
+    }
+}

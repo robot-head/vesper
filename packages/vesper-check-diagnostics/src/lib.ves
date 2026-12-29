@@ -74,6 +74,7 @@ use @vesper/ast::{
     needs_model_brands,
     none,
     symbol_eq,
+    symbol_has_prefix,
 };
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
@@ -157,6 +158,7 @@ use @vesper/check-core-typing::exprs::{
     REGION_CALL_COUNT,
     REGION_CALL_HEADER,
     SpanIndex,
+    actual_arg,
     answered_diagnostic,
     answered_function,
     check_exprs,
@@ -191,11 +193,13 @@ use @vesper/check-core-typing::vectors::is_vector_intrinsic;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{
+    ALLOC_EFFECT,
     GENERATOR_FRAME_PREFIX,
     GENERATOR_OWNED_METHOD_FRAME_PREFIX,
     HELP_NODE_ID,
     HELP_REGION_STORAGE,
     HELP_WATERMARK,
+    LAZY_BODY_PREFIX,
     NODE_ID_NAME,
     Names,
     SEQUENCE_IS_EMPTY,
@@ -337,6 +341,7 @@ use self::source_contracts::{
     Decision,
     erase_ensures,
     erase_signatures,
+    erase_updates,
     verify_contracts,
     verify_whole_module,
 };
@@ -2203,7 +2208,7 @@ fn rewrites_element_paths(in ck: Ck) -> bool {
                 return true;
             }
         } else if ex.kind == E_ASSIGN {
-            if element_bottom(in ck, ex.x) != BOTTOM_NONE {
+            if element_bottom(in ck, ex.x) != BOTTOM_NONE && !failed_target(in ck, ex.x) {
                 return true;
             }
         } else if ex.kind == E_CALL {
@@ -2223,6 +2228,18 @@ fn rewrites_element_paths(in ck: Ck) -> bool {
         }
     }
     false
+}
+
+// Whether core typing reported errors and gave the target of a write no
+// type, as for a field its struct does not have: nothing is rewritten, and
+// the errors are the answer. The count of errors is that of one run of
+// functions; the rows are those of the module.
+fn failed_target(in ck: Ck, target: u32) -> bool {
+    if ck.r#out.is_empty() {
+        return false;
+    }
+    let ty = ex_type(in ck, target);
+    ty == NONE32 || ty == ck.ctx.types.infer
 }
 
 // A chain through an element whose base core typing left unsettled: the
@@ -4828,6 +4845,22 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     d.rows.push(row);
 }
 
+// The line and column of byte `at`, for a report printed without an excerpt.
+fn push_place(inout message: ChunkSeq[u8], in source: Slice[u8], at: u64) {
+    let mut line: u64 = 1;
+    let mut line_start: u64 = 0;
+    for i in 0..at {
+        if source.try_get(i) == Option::Some(NEWLINE) {
+            line = line +% 1;
+            line_start = i +% 1;
+        }
+    }
+    message.extend(in " at line ".as_bytes());
+    push_decimal(inout message, line);
+    message.extend(in ", column ".as_bytes());
+    push_decimal(inout message, at -% line_start +% 1);
+}
+
 // Preserve the verifier failure unless the independent checker identifies
 // a contract violation. In particular, private projections need typed fields.
 pub fn rejected_contract_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8]] {
@@ -4863,6 +4896,9 @@ fn rejected_row(in source: Str, in a: Ast, types: bool) -> Option[ChunkSeq[u8]] 
             message.extend(in details.text.as_slice()[row.code_a..row.code_b]);
             message.extend(in " ".as_bytes());
             message.extend(in details.text.as_slice()[row.msg_a..row.msg_b]);
+            if row.end > row.start && row.start < source.len() {
+                push_place(inout message, in source.as_bytes(), row.start);
+            }
             return Option::Some(message);
         }
     }
@@ -5200,6 +5236,7 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
                 injection.user_len,
                 inout d,
             );
+            remap_region_rows(in a, injection.user_len, inout d);
             if reason.is_empty() && builtin_rows(in d, injection.user_len) {
                 return reason_text(in REASON_BUILTIN_SPAN);
             }
@@ -5501,7 +5538,14 @@ fn region_argument_error(inout d.{rels, rows, text}: Diags, in a: Ast, error: Re
 
 fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
     let reason = checked_module(in source, in a, standalone, inout d);
-    if diagnostic_past_source(in d, source.len()) {
+    remap_region_rows(in a, source.len(), inout d);
+    reason
+}
+
+// Region specializations carry synthetic spans past the last source item.
+// Translate them before deciding whether a label belongs to the prelude.
+fn remap_region_rows(in a: Ast, user_len: u64, inout d: Diags) {
+    if builtin_rows(in d, user_len) {
         let mut changed = false;
         for i in 0..d.rows.len() {
             let mut row = diag_at(in d.rows.as_slice(), i);
@@ -5525,7 +5569,6 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
             d.rows = kept;
         }
     }
-    reason
 }
 
 // The shape pass over `a`, its type aliases expanded first where it has tensor
@@ -6311,6 +6354,24 @@ fn checked_modal(
 // The package backend owns its runtime projection. Require a complete clean
 // proof check here before it is allowed to remove any source obligations.
 pub fn checked_ghost_proof(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
+    // As `checked_indexed`: index typestate is followed once, then erased for
+    // the gates, which do not read a parameter's change of index.
+    match typestate(in a) {
+        Typestate::TypestateErased(erased) =>
+            checked_ghost_contracts(in source, in erased, inout detail),
+        Typestate::TypestateViolation(start, _) => {
+            detail.extend(in gate_code(GateReason::GhostIndex).as_bytes());
+            detail.extend(in ": ".as_bytes());
+            detail.extend(in gate_message(GateReason::GhostIndex).as_bytes());
+            detail.extend(in " at byte ".as_bytes());
+            push_decimal(inout detail, start);
+            false
+        },
+        _ => checked_ghost_contracts(in source, in a, inout detail),
+    }
+}
+
+fn checked_ghost_contracts(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
     // Match checked_core's order. In particular, clock forcing in a ghost
     // binding violates the clock contract before the generic effect gate.
     // Elaborate a copy so the runtime projection still sees source names.
@@ -6349,6 +6410,18 @@ pub fn check_package_modes(in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
     true
 }
 
+// `module` with the contracts that ghost code cannot owe erased to the types
+// the checker reads. This proof types the module, and a module that keeps any
+// other refinement is declined.
+fn updates_erased(in original: Ast, sink module: Ast) -> Ast {
+    if !spells_contract(in module) {
+        return module;
+    }
+    let mut erased = ast_clone_in_heap(in module);
+    erase_updates(in original, in module, inout erased);
+    erased
+}
+
 fn checked_ghost_projection(in source: Str, in a: Ast, inout detail: ChunkSeq[u8]) -> bool {
     let mut d = diags_new();
     let mut gate: Option[GateDiagnostic] = Option::None;
@@ -6358,7 +6431,15 @@ fn checked_ghost_projection(in source: Str, in a: Ast, inout detail: ChunkSeq[u8
         }
         return false;
     }
-    let proof = project(in a, source.len(), false);
+    let projected = project(in a, source.len(), false);
+    // As the ordinary check does (`checked_gated`), type storage bound without
+    // a value through the destination rewrite, and then a `~>` update as the
+    // storage it starts from. A module the rewrite declines is typed as it is.
+    let proof = match destinations(in projected) {
+        Destinations::OutChecked(lowered) => updates_erased(in a, sink lowered),
+        Destinations::OutAbsent => updates_erased(in a, sink projected),
+        _ => projected,
+    };
     // A generic bound on `Eq`, `Ord` or `Hash` needs the builtin prelude, as
     // in the package check (`checked_package`).
     let reason = match builtins_in_module(in source, in proof) {
@@ -7087,7 +7168,7 @@ const TILE_LOAD_WORDS: u64 = 4;
 const DOT: u8 = 46;
 const COLD_LOAD_CODE: Str = "E1505";
 const COLD_LOAD_START: Str = "cannot SIMD-load cold field '";
-const COLD_LOAD_END: Str = "' via load_tile_vec; cold fields live in the side slab";
+const COLD_LOAD_END: Str = "' because cold fields live in the side slab";
 const TILED_NEW: Str = "TiledSeq::new";
 const TILED_CAPACITY: Str = "TiledSeq::with_capacity";
 const TILED_PUSH: Str = "TiledSeq::push";
@@ -7118,7 +7199,7 @@ fn zero_alloc_candidate(in src: Slice[u8], in tokens: Tokens) -> bool {
     false
 }
 
-fn zero_alloc_tests(in source: Str) -> ChunkSeq[u64] {
+pub fn zero_alloc_tests(in source: Str) -> ChunkSeq[u64] {
     let mut starts = ChunkSeq::new[u64]();
     let src = source.as_bytes();
     if !contains_text(in src, in ZERO_ALLOC_ATTR) {
@@ -7273,15 +7354,19 @@ fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}:
         if f.body == none() {
             continue;
         }
-        let mut forbidden = false;
+        let mut forbidden = f.fip;
         for start in starts.as_slice() {
             forbidden = forbidden || start == w(f.start);
         }
         if let Option::Some(row) = a.effects.at(w(f.effects)) {
+            let mut realtime = false;
+            let mut alloc = false;
             for j in 0..list_len(in a, row.instances) {
                 let effect = effect_at(in a, list_at(in a, row.instances, j));
-                forbidden = forbidden || effect.name == symbol(in a, REALTIME_EFFECT);
+                realtime = realtime || effect.name == symbol(in a, REALTIME_EFFECT);
+                alloc = alloc || effect.name == symbol(in a, ALLOC_EFFECT);
             }
+            forbidden = forbidden || (realtime && !alloc);
         }
         if !forbidden {
             continue;
@@ -7526,6 +7611,13 @@ fn capped_starts(in a: Ast, in ranges: Slice[u64]) -> ChunkSeq[u64] {
 
 fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     let mut starts = zero_alloc_tests(in source);
+    // A generated lazy body has no written function header. Its
+    // allocation budget also covers the functions it calls.
+    for f in a.fns.items.as_slice() {
+        if symbol_has_prefix(in a, f.name, LAZY_BODY_PREFIX) {
+            starts.push(w(f.start));
+        }
+    }
     let src = source.as_bytes();
     let texts = empty_row_texts(in src);
     if texts.is_empty() {
@@ -8576,7 +8668,19 @@ fn vector_method_sites(in ck: Ck) -> ChunkSeq[u64] {
             let mask = node.name == known.mask
                 || ck.ctx.names.spells(node.name, in MASK_TYPE.as_bytes());
             sites.push(if mask { 1 } else { 0 });
-            sites.push(if profile { 1 } else { 0 });
+            // A fixed register, such as one a tile load answers, takes the
+            // profile operation when an operand is a profile register.
+            let mut register = profile;
+            for k in 0..widen_u64(ex.n) {
+                if register {
+                    break;
+                }
+                let arg_ty = ex_type(in ck, actual_arg(in ck, ex, k).expr);
+                if arg_ty != NONE32 {
+                    register = profile_vector(in ck.ctx.names, ck.ctx.types.node(arg_ty).name);
+                }
+            }
+            sites.push(if register { 1 } else { 0 });
         }
     }
     sites
@@ -10631,6 +10735,7 @@ pub fn wire_view_merged(in text: Str, sink a: Ast) -> Ast {
     let own_end = text.len() -% items.len() -% 1;
     let ModuleBuiltins::Injected(injection) = injected_module(
         in text[0..own_end],
+        in a,
         in items.as_str(),
         sink ChunkSeq::new[u32](),
         false,
@@ -10760,6 +10865,7 @@ fn checked_package_injected(
                 injection.user_len,
                 inout d,
             );
+            remap_region_rows(in a, injection.user_len, inout d);
             if reason.is_empty() && builtin_rows(in d, injection.user_len) {
                 return reason_text(in REASON_BUILTIN_SPAN);
             }
@@ -10991,6 +11097,14 @@ test {
             DeferredFields::Complete(CheckedFields::Fields(count, _)) => count == 0,
             _ => false,
         }
+    }
+
+    // The generated instance starts just past main, where the Hash prelude
+    // would otherwise place its first functions.
+    fn test_region_instance_keeps_its_trait_scope() -> bool {
+        clean_through_ownership(
+            in "copy struct Entry[K: mod copy, V: mod copy] { key: K, value: V } fn find[r: Region, K: mod copy + Eq + Hash, V: mod copy](in data: RegionSeq[r,Entry[K,V]], key: K) -> Option[V] { for i in 0..data.len() { let Option::Some(e) = data.try_get(i) else { break; }; if e.key.hash() == key.hash() && e.key == key { return Option::Some(e.value); } } Option::None } fn main() -> u64 { region w(1024) { let mut data = w.seq[Entry[u64,u64]](); data.push(Entry { key: 12u64, value: 42u64 }); find[w: Region,u64,u64](in data, 12u64).unwrap_or(0) } }"
+        )
     }
 
     fn test_nested_owned_match_can_shadow_a_borrowed_binding() -> bool {

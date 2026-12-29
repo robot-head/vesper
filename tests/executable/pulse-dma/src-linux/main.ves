@@ -1,0 +1,125 @@
+//! Exercise the bounds even on hosts without registered huge pages.
+//! On a provisioned host one page carries both sides of a pipe transfer.
+use @vesper-test/pulse-native-files::{close_file, pipe_holding};
+use @vesper/pulse::{
+    Operation,
+    URING_CURRENT_OFFSET,
+    URING_MAX_PAGES,
+    UringDriver,
+    io_error_invalid_entries,
+    io_error_queue_full,
+    io_error_unsupported,
+    uring_driver_close,
+    uring_driver_dma_key,
+    uring_driver_fixed_available,
+    uring_driver_new_dma,
+    uring_driver_pending,
+    uring_driver_poll,
+    uring_driver_submit,
+};
+use self::borrow::{check_preparation, loan_write};
+use self::ranges::range_checks;
+
+const MAX_ERRNO: u32 = 4095;
+const BYTES: Str = "page";
+const TOKEN: u64 = 7;
+
+fn refused(pages: u32) -> bool eff [Ffi[PulseSys]] {
+    match uring_driver_new_dma(pages) {
+        Result::Err(e) => e == io_error_invalid_entries(),
+        Result::Ok(driver) => {
+            let mut d = driver;
+            let _ = uring_driver_close(inout d);
+            false
+        },
+    }
+}
+
+fn transfer(inout d: UringDriver, file: u64, op: Operation, in buf: Str) -> bool
+    eff [Ffi[PulseSys]] {
+    let fd = wrapping_i32(wrapping_u32(file));
+    let Result::Ok(id) = uring_driver_submit(
+        inout d,
+        fd,
+        op,
+        in buf.as_bytes(),
+        URING_CURRENT_OFFSET,
+        TOKEN,
+    ) else {
+        return false;
+    };
+    if uring_driver_fixed_available(in d) != 0 {
+        return false;
+    }
+    // The next request must fail before touching the kernel or allocating
+    // a substitute buffer. The pending request still owns the one page.
+    let Result::Err(e) = uring_driver_submit(
+        inout d,
+        fd,
+        op,
+        in buf.as_bytes(),
+        URING_CURRENT_OFFSET,
+        TOKEN,
+    ) else {
+        return false;
+    };
+    if e != io_error_queue_full() || uring_driver_pending(in d) != 1 {
+        return false;
+    }
+    let done = uring_driver_poll(inout d, true);
+    let Some(row) = done.completions.try_get(0) else {
+        return false;
+    };
+    if done.error != 0
+        || done.completions.len() != 1
+        || !row.ok
+        || row.token != TOKEN
+        || row.id.bits != id.bits
+        || row.bytes != BYTES.len()
+        || done.data.len() != BYTES.len()
+        || uring_driver_fixed_available(in d) != 1
+    {
+        return false;
+    }
+    for i in 0..BYTES.len() {
+        if done.data.try_get(i) != BYTES.as_bytes().try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn dma_checks() -> bool eff [Ffi[KernelFiles], Ffi[PulseSys]] {
+    if !refused(0) || !refused(URING_MAX_PAGES +% 1) {
+        return false;
+    }
+    let driver = match uring_driver_new_dma(1) {
+        Result::Ok(driver) => driver,
+        // io_uring, hugetlb, memlock limits and protection keys are host
+        // facilities. A host refusal has an errno or the feature error.
+        Result::Err(e) => return (e > 0 && e <= MAX_ERRNO) || e == io_error_unsupported(),
+    };
+    let ends = pipe_holding(in "".as_bytes());
+    let (returned, written) = if ends.read != 0 && ends.write != 0 {
+        loan_write(sink driver, wrapping_i32(wrapping_u32(ends.write)))
+    } else {
+        (driver, false)
+    };
+    let mut d = returned;
+    let ok = written
+        && uring_driver_dma_key(in d).unwrap_or(0) > 0
+        && transfer(inout d, ends.read, Operation::Read, in "....")
+        && transfer(inout d, ends.write, Operation::Write, in BYTES)
+        && transfer(inout d, ends.read, Operation::Read, in "....");
+    close_file(ends.write);
+    close_file(ends.read);
+    uring_driver_close(inout d) == 0 && uring_driver_dma_key(in d) == Option::None && ok
+}
+
+pub fn main() -> u64 eff [Ffi[KernelFiles], Ffi[PulseSys]] {
+    if range_checks() && check_preparation() && dma_checks() {
+        0
+    } else {
+        1
+    }
+}

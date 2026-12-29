@@ -43,6 +43,13 @@ pub use self::net_host::{with_blocking_pulse_net, with_pulse_net};
 pub use self::storage_host::with_pulse_storage;
 
 pub use self::sys::pulse_sys::{EBADF_ERR, F_GETFL, c_close, fcntl};
+pub use @vesper/alloc-dma::{
+    URING_CURRENT_OFFSET,
+    URING_MAX_PAGES,
+    URING_PAGE_BYTES,
+    uring_dma_fits,
+};
+use @vesper/alloc-dma::{can_lend_page, page_plan, pages_drained};
 use @vesper/ffi::OsError;
 use self::sys::pulse_sys::{
     CPU_SET_BYTES,
@@ -114,9 +121,13 @@ use self::sys::pulse_sys::{
     get_word,
     malloc,
     memalign,
+    memset,
     mmap,
     munmap,
     pipe2,
+    pkey_alloc,
+    pkey_free,
+    pkey_mprotect,
     pread,
     pthread_attr_destroy,
     pthread_attr_init,
@@ -2466,8 +2477,6 @@ pub fn io_error_buffer_too_long() -> u32 { 1000008 }
 // bytes within the file offsets `i64` holds.
 pub fn io_error_not_page_read() -> u32 { 1000009 }
 
-const MAX_FILE_OFFSET: u64 = 0x7fff_ffff_ffff_ffff;
-
 // A request the kernel owns: `buf` is its allocation of `max(len, 1)`
 // bytes.
 copy struct UringRequest {
@@ -2521,12 +2530,19 @@ pub struct UringDriver {
     cancellations: ChunkSeq[u64],
     cancel_requested: ChunkSeq[u64],
     eventfd: i32,
-    fixed_base: u64,
+    fixed: DmaSlab,
     fixed_free: ChunkSeq[u64],
-    // The registered 2 MiB pages of a page driver, at `fixed_base`; 0 for a
-    // driver with the small slab.
-    pages: u64,
 }
+
+// One contiguous registration per ring. A small slab has no huge pages.
+// The protected driver gives all pages a single shared I/O domain key.
+struct DmaSlab {
+    base: u64,
+    pages: u64,
+    key: i32,
+}
+
+const DEFAULT_KEY: i32 = 0;
 
 // One registered iovec per worker ring. Subranges all use buf_index
 // zero. A low memlock limit or an older kernel can refuse registration.
@@ -2534,12 +2550,6 @@ const FIXED_SLOTS: u64 = 4;
 const FIXED_SLOT_BYTES: u64 = 4096;
 const DIRECT_IO_SECTOR_BYTES: u64 = 512;
 
-// A page driver reads into registered 2 MiB hugetlb pages, one per read in
-// flight, and reports the OS error when the host cannot provide them.
-pub const URING_PAGE_BYTES: u64 = 2_097_152;
-pub const URING_MAX_PAGES: u32 = 256;
-// Each page's read and its cancellation.
-const URING_ENTRIES_PER_PAGE: u32 = 2;
 const MAP_PRIVATE_ANONYMOUS: i32 = 0x22;
 const MAP_HUGETLB: i32 = 0x40000;
 // The page size's base-2 logarithm, 21, in `MAP_HUGE_SHIFT` (26).
@@ -2595,9 +2605,95 @@ pub fn uring_driver_fixed_available(in d: UringDriver) -> u64 {
     d.fixed_free.len()
 }
 
-fn uring_release_buffer(inout d.{fixed_base, fixed_free, pages}: UringDriver, buf: u64)
+// The key number is local to the process. Callers use it to set the
+// permissions of Domain 1 while lending a buffer to a foreign library.
+pub fn uring_driver_dma_key(in d: UringDriver) -> Option[i32] {
+    if d.fixed.key == DEFAULT_KEY {
+        Option::None
+    } else {
+        Option::Some(d.fixed.key)
+    }
+}
+
+/// Owner of a Bridge call's registered byte slice. The driver moves
+/// with the page. Neither submission nor close can race a foreign loan.
+pub linear struct DmaPage {
+    driver: UringDriver,
+    length: u64,
+}
+
+fn loan_ready(in d: UringDriver, len: u64) -> bool {
+    d.fixed.base != 0
+        && can_lend_page(d.fixed.pages, d.fixed_free.len(), d.requests.len(), d.fixed.key, len)
+        && d.fixed_free.try_get(0) == Option::Some(d.fixed.base)
+}
+
+/// A refused loan returns its driver untouched. Clear every byte the
+/// protection key makes accessible, including the tail outside the slice.
+pub fn uring_lend_dma(sink driver: UringDriver, in bytes: Slice[u8]) -> Result[DmaPage, UringDriver]
     eff [Ffi[PulseSys]] {
-    if d.fixed_base != 0 && (buf -% d.fixed_base) < uring_region_bytes(d.pages) {
+    let length = bytes.len();
+    if !loan_ready(in driver, length) {
+        return Result::Err(driver);
+    }
+    let _ = memset(driver.fixed.base, 0, URING_PAGE_BYTES);
+    let _ = put_bytes(driver.fixed.base, in bytes);
+    Result::Ok(DmaPage { driver, length })
+}
+
+impl DmaPage {
+    /// Only for a nocapture CSlice[u8] argument for the life of this loan.
+    pub fn address(in self) -> u64 {
+        self.driver.fixed.base
+    }
+
+    pub fn len(in self) -> u64 {
+        self.length
+    }
+
+    pub fn key(in self) -> i32 {
+        self.driver.fixed.key
+    }
+
+    pub fn copy_to(in self, inout bytes: Slice[u8]) -> bool eff [Ffi[PulseSys]] {
+        if bytes.len() != self.length {
+            return false;
+        }
+        let _ = get_bytes(self.driver.fixed.base, inout bytes);
+        true
+    }
+
+    pub fn release(sink self) -> UringDriver {
+        let DmaPage { driver, length: _ } = self;
+        driver
+    }
+
+    /// Pass the very same page to WRITE_FIXED without copying it back
+    /// through an ordinary buffer. Both outcomes return the driver.
+    pub fn submit_write(
+        sink self,
+        fd: i32,
+        offset: u64,
+        token: u64,
+    ) -> (UringDriver, Result[RequestId, u32]) eff [Ffi[PulseSys]] {
+        let DmaPage { driver, length } = self;
+        let mut d = driver;
+        let issued = uring_submit_buffer(
+            inout d,
+            fd,
+            Operation::Write,
+            in "".as_bytes(),
+            Option::Some(length),
+            offset,
+            token,
+        );
+        (d, issued)
+    }
+}
+
+fn uring_release_buffer(inout d.{fixed.base, fixed.pages, fixed_free}: UringDriver, buf: u64)
+    eff [Ffi[PulseSys]] {
+    if d.fixed.base != 0 && (buf -% d.fixed.base) < uring_region_bytes(d.fixed.pages) {
         d.fixed_free.push(buf);
     } else {
         let _ = free(buf);
@@ -2681,7 +2777,7 @@ pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[Pulse
         Result::Ok(d) => d,
         Result::Err(e) => return Result::Err(e),
     };
-    d.fixed_base = uring_register_slab(d.fd, inout d.fixed_free);
+    d.fixed.base = uring_register_slab(d.fd, inout d.fixed_free);
     Result::Ok(d)
 }
 
@@ -2689,15 +2785,56 @@ pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[Pulse
 // own registered 2 MiB hugetlb page, or `Err` with the error: the host must
 // reserve the pages and allow them to be locked.
 pub fn uring_driver_new_pages(pages: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
-    if pages == 0 || pages > URING_MAX_PAGES {
-        return Result::Err(io_error_invalid_entries());
+    registered_pages(pages, false)
+}
+
+// Domain 1 for network and storage I/O. Require huge pages, a hardware
+// protection key and fixed-buffer registration before accepting work.
+// On any failure report the OS error without falling back to the heap.
+pub fn uring_driver_new_dma(pages: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
+    registered_pages(pages, true)
+}
+
+fn protect_dma(base: u64, bytes: u64) -> Result[i32, u32] eff [Ffi[PulseSys]] {
+    let (key, e) = int_outcome(pkey_alloc(0, 0));
+    if key < 0 {
+        return Result::Err(e);
     }
-    let mut d = match uring_ring_new(pages *% URING_ENTRIES_PER_PAGE) {
+    if key == DEFAULT_KEY {
+        return Result::Err(io_error_unsupported());
+    }
+    let (rc, problem) = int_outcome(pkey_mprotect(base, bytes, PROT_READ_WRITE, key));
+    if rc < 0 {
+        let _ = pkey_free(key);
+        return Result::Err(problem);
+    }
+    Result::Ok(key)
+}
+
+fn release_pages(inout slab: DmaSlab) eff [Ffi[PulseSys]] {
+    let (rc, _) = int_outcome(munmap(slab.base, uring_region_bytes(slab.pages)));
+    // Releasing a key while any mapping still uses it would give that
+    // mapping to the next domain which receives the key.
+    if rc == 0 {
+        slab.base = 0;
+        slab.pages = 0;
+        if slab.key != DEFAULT_KEY {
+            let _ = pkey_free(slab.key);
+            slab.key = DEFAULT_KEY;
+        }
+    }
+}
+
+fn registered_pages(pages: u32, protected: bool) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
+    let Some(plan) = page_plan(pages) else {
+        return Result::Err(io_error_invalid_entries());
+    };
+    let mut d = match uring_ring_new(plan.entries) {
         Result::Ok(d) => d,
         Result::Err(e) => return Result::Err(e),
     };
     let count = widen_u64(pages);
-    let bytes = uring_region_bytes(count);
+    let bytes = plan.bytes;
     let (base, e) = address_outcome(mmap(
         0,
         bytes,
@@ -2710,14 +2847,26 @@ pub fn uring_driver_new_pages(pages: u32) -> Result[UringDriver, u32] eff [Ffi[P
         let _ = uring_driver_close(inout d);
         return Result::Err(e);
     }
+    let key = if protected {
+        match protect_dma(base, bytes) {
+            Result::Ok(key) => key,
+            Result::Err(problem) => {
+                uring_unmap(base, bytes);
+                let _ = uring_driver_close(inout d);
+                return Result::Err(problem);
+            },
+        }
+    } else {
+        DEFAULT_KEY
+    };
+    let mut slab = DmaSlab { base, pages: count, key };
     let refused = uring_register_region(d.fd, base, bytes);
     if refused != 0 {
         let _ = uring_driver_close(inout d);
-        uring_unmap(base, bytes);
+        release_pages(inout slab);
         return Result::Err(refused);
     }
-    d.fixed_base = base;
-    d.pages = count;
+    d.fixed = slab;
     for page in 0..count {
         d.fixed_free.push(base +% (page *% URING_PAGE_BYTES));
     }
@@ -2832,9 +2981,8 @@ fn uring_ring_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] 
         cancellations: ChunkSeq::new[u64](),
         cancel_requested: ChunkSeq::new[u64](),
         eventfd: -1,
-        fixed_base: 0,
+        fixed: DmaSlab { base: 0, pages: 0, key: DEFAULT_KEY },
         fixed_free: ChunkSeq::new[u64](),
-        pages: 0,
     })
 }
 
@@ -2952,7 +3100,24 @@ pub fn uring_driver_submit(
     offset: u64,
     token: u64,
 ) -> Result[RequestId, u32] eff [Ffi[PulseSys]] {
-    let len = buffer.len();
+    uring_submit_buffer(inout d, fd, op, in buffer, Option::None, offset, token)
+}
+
+// A resident length is supplied only by a consumed DmaPage. Recheck
+// the page before popping it, so no substitute buffer is ever submitted.
+fn uring_submit_buffer(
+    inout d: UringDriver,
+    fd: i32,
+    op: Operation,
+    in buffer: Slice[u8],
+    resident: Option[u64],
+    offset: u64,
+    token: u64,
+) -> Result[RequestId, u32] eff [Ffi[PulseSys]] {
+    let len = resident.unwrap_or(buffer.len());
+    if resident.is_some() && (is_read(op) || !loan_ready(in d, len)) {
+        return Result::Err(io_error_invalid_length());
+    }
     if len > 4294967295 {
         return Result::Err(io_error_buffer_too_long());
     }
@@ -2968,11 +3133,16 @@ pub fn uring_driver_submit(
     if d.next >= uring_cancel_bit() {
         return Result::Err(io_error_ids_exhausted());
     }
-    let paged = d.pages != 0;
-    if paged
-        && (!is_read(op) || len == 0 || len > URING_PAGE_BYTES || offset > MAX_FILE_OFFSET -% len)
-    {
-        return Result::Err(io_error_not_page_read());
+    let paged = d.fixed.pages != 0;
+    if paged {
+        let fits = uring_dma_fits(len, offset);
+        if d.fixed.key == DEFAULT_KEY {
+            if !fits || !is_read(op) || offset == URING_CURRENT_OFFSET {
+                return Result::Err(io_error_not_page_read());
+            }
+        } else if !fits {
+            return Result::Err(io_error_invalid_length());
+        }
     }
     let fixed = if paged || (len > 0 && len <= FIXED_SLOT_BYTES) {
         d.fixed_free.pop().unwrap_or(0)
@@ -2993,7 +3163,7 @@ pub fn uring_driver_submit(
     if buf == 0 {
         return Result::Err(ENOMEM_ERR);
     }
-    if len > 0 {
+    if len > 0 && resident.is_none() {
         let _ = put_bytes(buf, in buffer);
     }
     let id = RequestId { bits: d.next };
@@ -3313,12 +3483,11 @@ pub fn uring_driver_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
     let _ = c_close(d.fd);
     // The last terminal CQE returns the last slot. Never free a slab
     // containing even one subrange the kernel could still access.
-    if d.pages != 0 && d.fixed_free.len() == d.pages {
-        uring_unmap(d.fixed_base, uring_region_bytes(d.pages));
-        d.fixed_base = 0;
-    } else if d.pages == 0 && d.fixed_base != 0 && d.fixed_free.len() == FIXED_SLOTS {
-        let _ = free(d.fixed_base);
-        d.fixed_base = 0;
+    if d.fixed.base != 0 && pages_drained(d.fixed.pages, d.fixed_free.len(), kept) {
+        release_pages(inout d.fixed);
+    } else if d.fixed.pages == 0 && d.fixed.base != 0 && d.fixed_free.len() == FIXED_SLOTS {
+        let _ = free(d.fixed.base);
+        d.fixed.base = 0;
     }
     kept
 }

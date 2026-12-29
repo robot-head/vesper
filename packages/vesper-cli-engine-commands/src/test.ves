@@ -1,8 +1,9 @@
-// `vesper test`: CLI option parsing, validation, and `--help` in Vesper,
-// delegating doctest (`src/doctest_commands.rs`) and unit/mutation test
-// execution (`src/test_runner.rs`) to `@vesper/driver-engines::test_run`.
+// `vesper test` validates the command line here. The Stage 2 driver
+// dispatches the packed options to @vesper/test-engine, including the
+// shared Codex doctest evaluator.
 use @vesper/driver-engines::{test_run};
 use @vesper-std/env::{os, os_windows, var_bytes};
+use @vesper-std/fs::{IoError, read_path};
 use @vesper/cli-commands::{
     DECLINE_WHY_VARIABLE,
     PrintFailed,
@@ -11,6 +12,7 @@ use @vesper/cli-commands::{
     arg,
     byte_at,
     fail,
+    join,
     json_key,
     json_string,
     lossy,
@@ -18,13 +20,28 @@ use @vesper/cli-commands::{
     stderr_stream,
     stdout_stream,
 };
-use @vesper/cli-commands::verification_store::test_verdict_dir;
+use @vesper/cli-commands::verification_store::unit_test_verdict_dir;
 use @vesper/driver::{Args, args_count, eq};
+use @vesper/loom-sources::manifest::declares_codegen;
+
+// Whether `path` is a package directory whose manifest has `[[codegen]]`.
+pub fn codegen_package(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let manifest = join(in path, in "Loom.toml".as_bytes(), os() == os_windows());
+    handle Fail[IoError] in {
+        let bytes = read_path(in manifest.as_slice());
+        declares_codegen(in bytes.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
 
 // The option the engine takes after the user's own: the directory of the
 // verdict cache (absent under `--no-cache` or without a home directory).
 const CACHE_DIR_OPTION: Str = "--cache-dir";
 
+// The byte an option starts with.
+const OPTION_DASH: u8 = 45;
 // What `--engines all` says, as no engine but the evaluator runs a test (#6606).
 const ENGINES_NOTE: Str = "vesper test: --engines all runs the evaluator only; the JIT runs and object checks are not implemented (#6606)\n";
 
@@ -33,9 +50,9 @@ const RIGHT_BRACE: u8 = 125;
 const LINE_FEED: u8 = 10;
 
 // The forms of the command that run, shared by `--help` and the usage error.
-const SYNOPSIS: Str = "vesper test --doc FILE [--json]\n       vesper test <FILE|DIR> [--filter <PAT>] [--fuel <N>] [--engines all|unit] [--no-cache] [--fail-not-run] [--json]\n       vesper test FILE --mutate [--filter <PAT>] [--mutant-offset <N>] [--max-mutants <N>] [--fuel <N>] [--json]\n       vesper test --sim FILE [--entry NAME] [--seed N] [--workers N] [--compare] [--replay IDS]";
+const SYNOPSIS: Str = "vesper test --doc [FILE|DIR] [--json]\n       vesper test <FILE|DIR> [--filter <PAT>] [--fuel <N>] [--engines all|unit] [--no-cache] [--fail-not-run] [--json]\n       vesper test FILE --mutate [--filter <PAT>] [--mutant-offset <N>] [--max-mutants <N>] [--fuel <N>] [--json]\n       vesper test --sim FILE [--entry NAME] [--seed N] [--workers N] [--compare] [--replay IDS]";
 
-const HELP_BODY: Str = "\n\nSimulation tests\n  Explore checked source fibers with DPOR. A failure prints a replay command.\n  See `vesper test --sim --help` for bounds and replay options.\n\nUnit tests (`vesper test <FILE|DIR>`):\n  Run `test_*` functions, `@test` functions, and named `@case(label(args))` rows on the evaluator.\n  For a package directory or a file under its `src/`, resolve imports using `Loom.toml`. A file runs\n  its own tests; a package directory runs tests in every source module. Dependencies provide ordinary\n  declarations. A run that passes may hold tests reported `NOT RUN`; `--fail-not-run` makes it fail.\n\nMutation tests (`vesper test FILE --mutate`):\n  Replay the tests of one file against mutations of it. The file is outside a package and has no\n  `@case` rows.\n\nDoctests (`vesper test --doc FILE`):\n  Extract the doc-comment examples of one `.ves` file, check them, and run the supported ones on the\n  evaluator. compile_fail(E...) must match the exact example diagnostics; base errors and unsupported\n  execution never count as success. This is not an OS sandbox or a hard deadline.\n";
+const HELP_BODY: Str = "\n\nSimulation tests\n  Explore checked source fibers with DPOR. A failure prints a replay command.\n  See `vesper test --sim --help` for bounds and replay options.\n\nUnit tests (`vesper test <FILE|DIR>`):\n  Run `test_*` functions, `@test` functions, and named `@case(label(args))` rows on the evaluator.\n  For a package directory or a file under its `src/`, resolve imports using `Loom.toml`. A file runs\n  its own tests; a package directory runs tests in every source module. Dependencies provide ordinary\n  declarations. A run that passes may hold tests reported `NOT RUN`; `--fail-not-run` makes it fail.\n\nMutation tests (`vesper test FILE --mutate`):\n  Replay the tests of one file against mutations of it. The file is outside a package and has no\n  `@case` rows.\n\nDoctests (`vesper test --doc [FILE|DIR]`):\n  Check each doc-comment example against its original module, including linear obligations.\n  Runnable entries share one checked package program and execute twice on the in-memory evaluator.\n  With no path or a directory, discover the nearest Loom.toml or walk the selected directory.\n  Discovery skips hidden, target/, bazel-* and nested package directories and ignores symlinks.\n  Files without examples are listed. A package with no examples fails.\n  compile_fail(E...) requires the exact code on every diagnostic in the example.\n  Use `vesper,sim(seed=N,clock,net,disk)` to select virtual devices. An example can also use\n  `SimPulse::run_seeded(seed, start_ns, || { ... })` with literal numbers and declared devices.\n  The second run replays the first journal. Examples receive no host filesystem, network or foreign bindings.\n  Source, checking and execution budgets apply.\n";
 
 fn print_test_help() eff [Ffi[StdFs], Fail[PrintFailed]] {
     print(stdout_stream(), in "Usage: ".as_bytes());
@@ -217,6 +234,61 @@ fn run_doctest_cli(in args: Args, n: u64, has_json: bool) -> i64
 
 pub fn run_test(in args: Args) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+    test_command(in args, in "".as_bytes(), false)
+}
+
+// The exit status of a `test` command line it refuses, after reporting why,
+// and 0 for one it runs.
+pub fn check_test_options(in args: Args) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+    test_command(in args, in "".as_bytes(), true)
+}
+
+// The package directory with `[[codegen]]` steps that `args` tests, whose
+// generated modules the caller hands to `run_test_with`.
+pub fn codegen_test_package(in args: Args) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let n = args_count(in args);
+    if any_help(in args, n) || any_flag(in args, n, in "--doc") {
+        return Option::None;
+    }
+    let mut i: u64 = 1;
+    while i < n {
+        let arg_buf = arg(in args, i);
+        let arg_text = arg_buf.as_slice();
+        if takes_value(in arg_text) {
+            i = i +% 1;
+        } else if !arg_text.is_empty() && byte_at(in arg_text, 0) != OPTION_DASH {
+            if !codegen_package(in arg_text) {
+                return Option::None;
+            }
+            return Option::Some(arg_buf);
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+// Whether `vesper test` takes a value after the option `name`.
+fn takes_value(in name: Slice[u8]) -> bool {
+    eq(in name, in "--mutate-dependency")
+        || eq(in name, in "--link-search")
+        || eq(in name, in "--engines")
+        || eq(in name, in "--filter")
+        || eq(in name, in "--max-mutants")
+        || eq(in name, in "--mutant-offset")
+        || eq(in name, in "--fuel")
+}
+
+// `vesper test` with `engine_options`, packed options the engine takes after
+// the user's own.
+pub fn run_test_with(in args: Args, in engine_options: Slice[u8]) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+    test_command(in args, in engine_options, false)
+}
+
+// `check_only` stops once the command line is accepted.
+fn test_command(in args: Args, in engine_options: Slice[u8], check_only: bool) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
     let n = args_count(in args);
     if any_help(in args, n) {
         print_test_help();
@@ -346,7 +418,7 @@ pub fn run_test(in args: Args) -> i64
             if parsed == 0 {
                 return fail_test(has_json, in "--fuel must be positive".as_bytes());
             }
-        } else if (arg_text.is_empty() || byte_at(in arg_text, 0) != 45) && !has_path {
+        } else if (arg_text.is_empty() || byte_at(in arg_text, 0) != OPTION_DASH) && !has_path {
             has_path = true;
         } else {
             return fail_usage(has_json);
@@ -371,9 +443,12 @@ pub fn run_test(in args: Args) -> i64
     if !has_path {
         return fail_usage(has_json);
     }
+    if check_only {
+        return 0;
+    }
     let mut packed = pack_args(in args, n);
     if !no_cache {
-        if let Option::Some(dir) = test_verdict_dir(os() == os_windows()) {
+        if let Option::Some(dir) = unit_test_verdict_dir(os() == os_windows()) {
             packed.extend(in CACHE_DIR_OPTION.as_bytes());
             packed.push(0);
             packed.extend(in dir.as_slice());
@@ -389,6 +464,7 @@ pub fn run_test(in args: Args) -> i64
     if engines_all {
         print(stderr_stream(), in ENGINES_NOTE.as_bytes());
     }
+    packed.extend(in engine_options);
     let err = test_run(in packed.as_slice());
     if err.is_empty() {
         return 0;

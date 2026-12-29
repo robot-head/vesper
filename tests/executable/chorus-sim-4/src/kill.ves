@@ -27,14 +27,16 @@ use @vesper/chorus-durable::{
     same_state,
 };
 use self::files::wipe;
+use self::scratch::{make_scratch, remove_scratch, run_id, scratch_path};
 use self::states::{mutate, same_entry, vote_word};
 
-// Set in the child's environment; its parameters are in `PARAMS_PATH`.
+// Set in the child's environment to the parent's run id, which names the files they share.
 const CHILD_ENV: Str = "VESPER_CHORUS_SIM_KILL_CHILD";
-const KILL_DIR: Str = "/tmp/vesper-chorus-sim-4-kill";
-const PARAMS_PATH: Str = "/tmp/vesper-chorus-sim-4-kill-params";
-// One byte for each thing the child has done, appended as it happens.
-const REPORT_PATH: Str = "/tmp/vesper-chorus-sim-4-kill-report";
+// In the run's directory: the log, the child's parameters and one byte for each
+// thing the child has done, appended as it happens.
+const KILL_DIR: Str = "/kill";
+const PARAMS_PATH: Str = "/kill-params";
+const REPORT_PATH: Str = "/kill-report";
 
 // The report's bytes: a state is about to be persisted, it has been synced,
 // it has been written without its sync and the child waits to be killed.
@@ -90,11 +92,11 @@ fn overwrite(in path: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     }
 }
 
-fn report(what: u8) -> bool eff [Ffi[StdFs]] {
+fn report(in path: Str, what: u8) -> bool eff [Ffi[StdFs]] {
     let mut one = ChunkSeq::new[u8]();
     one.push(what);
     handle Fail[IoError] in {
-        append_path(in REPORT_PATH.as_bytes(), in one.as_slice());
+        append_path(in path.as_bytes(), in one.as_slice());
         true
     } with {
         return v => v,
@@ -122,18 +124,24 @@ fn word_at(in bytes: Slice[u8], at: u64) -> u64 {
 
 // Persists random states drawn from the seed until it is killed, or writes
 // the state of step `pause_at` without its sync and waits.
-pub fn run_child() -> u64 eff [Ffi[durable_os], Ffi[StdProcess], Ffi[StdFs]] {
-    let params = contents(in PARAMS_PATH);
+pub fn run_child() -> u64 eff [Ffi[durable_os], Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    let Option::Some(run) = var_bytes(in CHILD_ENV) else {
+        return CHILD_FAILED;
+    };
+    let directory = scratch_path(in run.as_slice(), in KILL_DIR);
+    let reported = scratch_path(in run.as_slice(), in REPORT_PATH);
+    let params_path = scratch_path(in run.as_slice(), in PARAMS_PATH);
+    let params = contents(in params_path.as_str());
     let mut rng = word_at(in params.as_slice(), 0);
     let pause_at = word_at(in params.as_slice(), PARAM_BYTES);
-    let mut log = match open(in KILL_DIR.as_bytes()) {
+    let mut log = match open(in directory.as_bytes()) {
         Result::Ok(o) => o.log,
         Result::Err(_) => return CHILD_FAILED,
     };
     let mut state = clone_state(in log.persisted);
     for step in 0..CHILD_MAX_STEPS {
         let target = mutate(inout rng, in state);
-        if !report(REPORT_TARGET) {
+        if !report(in reported.as_str(), REPORT_TARGET) {
             return CHILD_FAILED;
         }
         if step == pause_at {
@@ -141,7 +149,7 @@ pub fn run_child() -> u64 eff [Ffi[durable_os], Ffi[StdProcess], Ffi[StdFs]] {
                 Result::Ok(_) => {},
                 Result::Err(_) => return CHILD_FAILED,
             }
-            if !report(REPORT_PAUSED) {
+            if !report(in reported.as_str(), REPORT_PAUSED) {
                 return CHILD_FAILED;
             }
             // The parent holds the other end of standard input and writes
@@ -155,7 +163,7 @@ pub fn run_child() -> u64 eff [Ffi[durable_os], Ffi[StdProcess], Ffi[StdFs]] {
             Result::Ok(_) => {},
             Result::Err(_) => return CHILD_FAILED,
         }
-        if !report(REPORT_SYNCED) {
+        if !report(in reported.as_str(), REPORT_SYNCED) {
             return CHILD_FAILED;
         }
         state = target;
@@ -176,7 +184,7 @@ fn count_of(in bytes: Slice[u8], what: u8) -> u64 {
 // Starts the child and kills it when its report says so: once it has paused,
 // or with no pause once it has synced `stop` states. False if the child did
 // not get there or did not die of the signal.
-fn start_and_kill(mid_write: bool, stop: u64) -> bool
+fn start_and_kill(in run: Slice[u8], mid_write: bool, stop: u64) -> bool
     eff [Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
     let exe = handle Fail[IoError] in {
         current_exe_bytes()
@@ -184,13 +192,18 @@ fn start_and_kill(mid_write: bool, stop: u64) -> bool
         return v => v,
         raise(e, _) => ChunkSeq::new[u8](),
     };
+    let id = match String::from_utf8(in run) {
+        Option::Some(id) => id,
+        Option::None => return false,
+    };
     let mut command = command_path(in exe.as_slice());
-    env(inout command, in CHILD_ENV, in "1");
+    env(inout command, in CHILD_ENV, in id.as_str());
     let _ = pipe_input(inout command);
     let mut child = match spawn(sink command) {
         Result::Ok(c) => c,
         Result::Err(_) => return false,
     };
+    let reported = scratch_path(in run, in REPORT_PATH);
     let mut reached = false;
     for _ in 0..MAX_POLLS {
         match child.wait_timeout(POLL_MILLIS) {
@@ -198,7 +211,7 @@ fn start_and_kill(mid_write: bool, stop: u64) -> bool
             // It ended by itself, or cannot be waited for.
             _ => break,
         }
-        let done = contents(in REPORT_PATH);
+        let done = contents(in reported.as_str());
         reached = if mid_write {
             count_of(in done.as_slice(), REPORT_SYNCED) >= stop
         } else {
@@ -249,9 +262,12 @@ fn partway(in old: PersistentState, in new: PersistentState, in got: PersistentS
 
 // One life of a child on the directory: it persists, is killed and the log it
 // leaves is recovered.
-fn life(seed: u64, mid_write: bool) -> bool
+fn life(in run: Slice[u8], seed: u64, mid_write: bool) -> bool
     eff [Ffi[durable_os], Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
-    let start = match open(in KILL_DIR.as_bytes()) {
+    let directory = scratch_path(in run, in KILL_DIR);
+    let reported = scratch_path(in run, in REPORT_PATH);
+    let params_path = scratch_path(in run, in PARAMS_PATH);
+    let start = match open(in directory.as_bytes()) {
         Result::Ok(o) => clone_state(in o.log.persisted),
         Result::Err(_) => return false,
     };
@@ -261,16 +277,16 @@ fn life(seed: u64, mid_write: bool) -> bool
     push_word(inout params, seed);
     push_word(inout params, if mid_write { NO_PAUSE } else { stop });
     let none = ChunkSeq::new[u8]();
-    if !overwrite(in PARAMS_PATH, in params.as_slice())
-        || !overwrite(in REPORT_PATH, in none.as_slice())
+    if !overwrite(in params_path.as_str(), in params.as_slice())
+        || !overwrite(in reported.as_str(), in none.as_slice())
     {
         return false;
     }
-    if !start_and_kill(mid_write, stop) {
+    if !start_and_kill(in run, mid_write, stop) {
         return false;
     }
     // The states the child drew, from the same seed and start.
-    let done = contents(in REPORT_PATH);
+    let done = contents(in reported.as_str());
     let targets = count_of(in done.as_slice(), REPORT_TARGET);
     let synced = count_of(in done.as_slice(), REPORT_SYNCED);
     if targets < synced || targets > synced +% 1 {
@@ -287,7 +303,7 @@ fn life(seed: u64, mid_write: bool) -> bool
     } else {
         clone_state(in last)
     };
-    match open(in KILL_DIR.as_bytes()) {
+    match open(in directory.as_bytes()) {
         Result::Ok(o) =>
             same_state(in o.log.persisted, in last)
                 || same_state(in o.log.persisted, in writing)
@@ -298,15 +314,21 @@ fn life(seed: u64, mid_write: bool) -> bool
 
 pub fn a_killed_process_recovers_its_synced_state() -> bool
     eff [Ffi[durable_os], Ffi[StdProcess], Ffi[StdEnv], Ffi[StdFs]] {
+    let run = run_id();
+    let directory = scratch_path(in run.as_slice(), in KILL_DIR);
+    if !make_scratch(in run.as_slice()) {
+        return false;
+    }
     for seed in 0..DIRECTORIES {
-        if !wipe(in KILL_DIR) {
+        if !wipe(in directory.as_str()) {
             return false;
         }
         for turn in 0..LIVES {
-            if !life(seed *% SEEDS_PER_DIRECTORY +% turn, turn == MID_WRITE_LIFE) {
+            let drawn = seed *% SEEDS_PER_DIRECTORY +% turn;
+            if !life(in run.as_slice(), drawn, turn == MID_WRITE_LIFE) {
                 return false;
             }
         }
     }
-    true
+    remove_scratch(in run.as_slice())
 }

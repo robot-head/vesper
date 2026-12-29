@@ -54,7 +54,6 @@ use @vesper/front::lex::{lex_raw, token_end};
 use @vesper/front::util::w32;
 use self::util::{
     HEX_LETTER_BASE,
-    HEX_PREFIX_BYTES,
     HEX_UPPER_LETTER_BASE,
     NOT_A_DIGIT,
     PAIR_WORDS,
@@ -246,13 +245,32 @@ pub fn preflight(in input: Slice[u8]) -> ChunkSeq[u64] {
 
 // ---------------------------------------------------------------- sim specs
 
-// `u64::from_str_radix(text, radix)` of the bytes of `digits` (an optional
-// `+` and then at least one digit): (ok, value).
-fn parse_u64(in digits: ChunkSeq[u8], start: u64, radix: u64) -> (bool, u64) {
-    let n = digits.len();
-    let mut i = start;
-    if i < n && u8_at(in digits, i) == PLUS {
+const HEX_RADIX: u64 = 16;
+const DECIMAL_RADIX: u64 = 10;
+
+fn skip_separators(in src: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    while i < src.len() && byte(in src, i) == UNDERSCORE {
         i = inc(i);
+    }
+    i
+}
+
+// Both sim(seed=...) and the run_seeded expression accept underscores
+// in decimal and hexadecimal literals, with checked u64 arithmetic.
+pub fn literal_u64(in src: Slice[u8]) -> (bool, u64) {
+    let n = src.len();
+    let mut i = skip_separators(in src, 0);
+    let mut radix = DECIMAL_RADIX;
+    if i < n && byte(in src, i) == DIGIT_ZERO {
+        let prefix = skip_separators(in src, inc(i));
+        if prefix < n && byte(in src, prefix) == LOWER_X {
+            radix = HEX_RADIX;
+            i = skip_separators(in src, inc(prefix));
+        }
+    }
+    if i < n && byte(in src, i) == PLUS {
+        i = skip_separators(in src, inc(i));
     }
     if i >= n {
         return (false, 0);
@@ -262,13 +280,13 @@ fn parse_u64(in digits: ChunkSeq[u8], start: u64, radix: u64) -> (bool, u64) {
         if i >= n {
             break;
         }
-        let cur_byte = u8_at(in digits, i);
+        let cur_byte = byte(in src, i);
         let mut digit_value: u64 = NOT_A_DIGIT;
         if is_digit(cur_byte) {
             digit_value = sub(widen_u64(cur_byte), widen_u64(DIGIT_ZERO));
-        } else if radix == 16 && cur_byte >= LOWER_A && cur_byte <= LOWER_F {
+        } else if radix == HEX_RADIX && cur_byte >= LOWER_A && cur_byte <= LOWER_F {
             digit_value = sub(widen_u64(cur_byte), widen_u64(HEX_LETTER_BASE));
-        } else if radix == 16 && cur_byte >= UPPER_A && cur_byte <= UPPER_F {
+        } else if radix == HEX_RADIX && cur_byte >= UPPER_A && cur_byte <= UPPER_F {
             digit_value = sub(widen_u64(cur_byte), widen_u64(HEX_UPPER_LETTER_BASE));
         }
         if digit_value >= radix {
@@ -290,7 +308,7 @@ fn parse_u64(in digits: ChunkSeq[u8], start: u64, radix: u64) -> (bool, u64) {
                 return (false, 0);
             }
         }
-        i = inc(i);
+        i = skip_separators(in src, inc(i));
     }
     (true, value)
 }
@@ -338,25 +356,7 @@ fn parse_sim(in src: Slice[u8], start: u64, end: u64, inout msg: ChunkSeq[u8]) -
                 sim_error(inout msg, in "duplicate seed");
                 return (false, 0, 0);
             }
-            let mut digits = ChunkSeq::new[u8]();
-            digits.resize(text_end -% value_start, 0);
-            let mut kept: u64 = 0;
-            for i in value_start..text_end {
-                let cur_byte = byte(in src, i);
-                if cur_byte != UNDERSCORE {
-                    let _ = digits.try_set(kept, cur_byte);
-                    kept = inc(kept);
-                }
-            }
-            digits.truncate(kept);
-            let hex = digits.len() >= HEX_PREFIX_BYTES
-                && u8_at(in digits, 0) == DIGIT_ZERO
-                && u8_at(in digits, 1) == LOWER_X;
-            let (ok, value) = if hex {
-                parse_u64(in digits, HEX_PREFIX_BYTES, 16)
-            } else {
-                parse_u64(in digits, 0, 10)
-            };
+            let (ok, value) = literal_u64(in src[value_start..text_end]);
             if !ok {
                 sim_error_part(
                     inout msg,

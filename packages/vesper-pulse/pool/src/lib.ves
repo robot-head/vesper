@@ -44,6 +44,8 @@
 //! counted in `abandoned`, and runnable fibers that could not run are returned
 //! in `stranded`.
 
+use @vesper/alloc::shard::{REMOTE_BATCH, slab_stride};
+use @vesper/alloc::slab::{SHARDED_FREE_REMOTE_FLUSH, SLAB_BYTES, sharded_free_route};
 use @vesper/pulse::{
     DriverKind,
     FiberId,
@@ -75,6 +77,7 @@ use @vesper/pulse-pool-sys::{
     pool_get,
     pool_lock,
     pool_lock_init,
+    pool_map_slab,
     pool_os_cancel,
     pool_os_cancel_all,
     pool_os_close,
@@ -87,6 +90,7 @@ use @vesper/pulse-pool-sys::{
     pool_put,
     pool_sleep_us,
     pool_unlock,
+    pool_unmap_slab,
     pool_wake_open,
     pool_wake_signal,
 };
@@ -156,6 +160,9 @@ const H_INJECTOR: u64 = 24;
 const H_DONE_LIST: u64 = 27;
 const H_FAILED_LIST: u64 = 30;
 const H_TRACE_LIST: u64 = 33;
+const H_STRIDE: u64 = 36;
+const H_SEALED: u64 = 37;
+const H_RECORDS: u64 = 38;
 
 // Words of one worker's block.
 const W_STATE: u64 = 0;
@@ -173,6 +180,7 @@ const W_PARKS: u64 = 15;
 const W_CORE: u64 = 16;
 const W_ABANDONED: u64 = 17;
 const W_FLIGHT: u64 = 18;
+const W_RECORDS: u64 = W_FLIGHT + 1;
 
 const STATE_RUNNING: u64 = 0;
 const STATE_PARKED_CV: u64 = 1;
@@ -181,8 +189,11 @@ const STATE_PARKED_DRIVER: u64 = 2;
 // Words of a fiber record. Word 0 of every queued node is the next node.
 const R_NEXT: u64 = 0;
 const R_ID: u64 = 1;
-/// 0 for a portable fiber, else the pinned worker plus one.
-const R_HOME: u64 = 2;
+/// The allocating worker plus one (zero for the injector), tagged in the
+/// low bit when this worker is also the pinned home. Steals preserve it.
+const R_OWNER: u64 = 2;
+const PINNED: u64 = 1;
+const OWNER_SHIFT: u64 = 1;
 const R_KIND: u64 = 3;
 const R_HANDLE: u64 = 4;
 const R_OK: u64 = 5;
@@ -194,7 +205,7 @@ const R_STATE: u64 = 10;
 // The neighbours on the list of records whose requests one worker's driver holds.
 const R_FLIGHT_PREV: u64 = 18;
 const R_FLIGHT_NEXT: u64 = 19;
-const RECORD_BYTES: u64 = 160;
+const RECORD_BYTES: u64 = (R_FLIGHT_NEXT + 1) * WORD;
 
 // Words of a queue, whose nodes are linked through `R_NEXT`.
 const Q_HEAD: u64 = 0;
@@ -606,7 +617,7 @@ fn finish_locked(base: u64, n: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
 /// drained.
 fn reserve_locked(base: u64) -> bool eff [Ffi[PoolSys]] {
     // A run is done with fibers still live when its last worker retired.
-    if hget(base, H_DESTROYED) != 0 || hget(base, H_DONE) != 0 {
+    if hget(base, H_DESTROYED) != 0 || hget(base, H_DONE) != 0 || hget(base, H_SEALED) != 0 {
         return false;
     }
     let live = hget(base, H_LIVE);
@@ -617,12 +628,166 @@ fn reserve_locked(base: u64) -> bool eff [Ffi[PoolSys]] {
     true
 }
 
-fn new_record(base: u64, home: u64, in fiber: PoolContinuation) -> u64 eff [Ffi[PoolSys]] {
+// --- fiber record slabs -------------------------------------------------
+
+// One Strata size class for the pool's fiber records. Each worker owns a
+// shard, as does the injector. The pool lock already protects publication
+// and retirement. No pointer into a Vesper collection crosses a thread.
+//
+// A slab stores its predecessor in the first word. A free record carries
+// its own next link. The remote list occupies a separate cache line and
+// splices into the local stack in constant time, including a partial batch
+// on demand. The page chain survives a worker retiring before its thieves.
+
+// Three local words, at most seven words of padding and three remote
+// words fit the worker table's thirteen spare words. The injector uses
+// the same layout inside the pool header.
+const S_LINE: u64 = 64;
+const S_PAD: u64 = S_LINE - 1;
+const S_PAGE: u64 = 0;
+const S_FREE: u64 = 1;
+const S_LIVE: u64 = 2;
+const S_LOCAL_BYTES: u64 = (S_LIVE + 1) * WORD;
+const S_REMOTE: u64 = 0;
+const S_TAIL: u64 = 1;
+const S_PENDING: u64 = 2;
+// Slab header. A free slot also uses its first word as a link.
+const S_LINK: u64 = 0;
+const S_NEXT: u64 = 1;
+const S_PAYLOAD: u64 = (S_NEXT + 1) * WORD;
+
+fn record_shard(heap: u64, owner: u64) -> u64 {
+    if owner == 0 {
+        header_at(heap, H_RECORDS)
+    } else {
+        worker_at(heap, owner -% 1, W_RECORDS)
+    }
+}
+
+fn record_inbox(s: u64) -> u64 {
+    (s +% S_LOCAL_BYTES +% S_PAD) & (0 -% S_LINE)
+}
+
+fn record_drain(s: u64) eff [Ffi[PoolSys]] {
+    let remote = record_inbox(s);
+    let first = nget(remote, S_REMOTE);
+    if first != 0 {
+        nput(nget(remote, S_TAIL), S_LINK, nget(s, S_FREE));
+        nput(s, S_FREE, first);
+        nput(remote, S_REMOTE, 0);
+        nput(remote, S_TAIL, 0);
+        nput(remote, S_PENDING, 0);
+    }
+}
+
+fn record_fresh(s: u64, stride: u64) -> u64 eff [Ffi[PoolSys]] {
+    let mut page = nget(s, S_PAGE);
+    let mut offset = if page == 0 { 0 } else { nget(page, S_NEXT) };
+    if page == 0 || offset > SLAB_BYTES -% stride {
+        let next = pool_map_slab(SLAB_BYTES);
+        if next == 0 {
+            return 0;
+        }
+        nput(next, S_LINK, page);
+        nput(s, S_PAGE, next);
+        page = next;
+        offset = S_PAYLOAD;
+    }
+    nput(page, S_NEXT, offset +% stride);
+    page +% offset
+}
+
+fn take_record(heap: u64, owner: u64) -> u64 eff [Ffi[PoolSys]] {
+    let s = record_shard(heap, owner);
+    if nget(s, S_FREE) == 0 {
+        record_drain(s);
+    }
+    let slot = nget(s, S_FREE);
+    let record = if slot == 0 {
+        record_fresh(s, hget(heap, H_STRIDE))
+    } else {
+        nput(s, S_FREE, nget(slot, S_LINK));
+        // Clear I/O state and queue links before exposing a new fiber.
+        nput(slot, S_LINK, 0);
+        for word in R_HANDLE..R_STATE {
+            nput(slot, word, 0);
+        }
+        slot
+    };
+    if record != 0 {
+        nput(s, S_LIVE, nget(s, S_LIVE) +% 1);
+    }
+    record
+}
+
+fn discard_pages(s: u64) eff [Ffi[PoolSys]] {
+    let mut page = nget(s, S_PAGE);
+    while page != 0 {
+        let next = nget(page, S_LINK);
+        pool_unmap_slab(page, SLAB_BYTES);
+        page = next;
+    }
+    nput(s, S_PAGE, 0);
+    let remote = record_inbox(s);
+    nput(s, S_FREE, 0);
+    nput(remote, S_REMOTE, 0);
+    nput(remote, S_TAIL, 0);
+    nput(remote, S_PENDING, 0);
+}
+
+fn return_record(heap: u64, owner: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
+    let s = record_shard(heap, owner);
+    let live = nget(s, S_LIVE) -% 1;
+    nput(s, S_LIVE, live);
+    if live == 0 && hget(heap, H_SEALED) != 0 {
+        discard_pages(s);
+    } else if owner == worker {
+        nput(record, S_LINK, nget(s, S_FREE));
+        nput(s, S_FREE, record);
+    } else {
+        let remote = record_inbox(s);
+        let count = nget(remote, S_PENDING) +% 1;
+        if count == 1 {
+            nput(remote, S_TAIL, record);
+        }
+        nput(record, S_LINK, nget(remote, S_REMOTE));
+        nput(remote, S_REMOTE, record);
+        nput(remote, S_PENDING, count);
+        if sharded_free_route(heap, heap, worker, owner, count, REMOTE_BATCH)
+            == SHARDED_FREE_REMOTE_FLUSH
+        {
+            record_drain(s);
+        }
+    }
+}
+
+/// A driver may still hold a record. Delay freeing that shard until its
+/// last record is returned. Repeated closes see an empty page chain.
+fn close_records(heap: u64, workers: u64) eff [Ffi[PoolSys]] {
+    hput(heap, H_SEALED, 1);
+    for owner in 0..workers +% 1 {
+        let s = record_shard(heap, owner);
+        if nget(s, S_LIVE) == 0 {
+            discard_pages(s);
+        }
+    }
+}
+
+fn new_record(base: u64, owner: u64, pinned: bool, in fiber: PoolContinuation) -> u64
+    eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let record = take_record(base, owner);
+    if record == 0 {
+        // Close admission and release the live slot without publishing a
+        // null record. Existing fibers can still run to completion.
+        hput(base, H_SEALED, 1);
+        hput(base, H_OPEN, 0);
+        finish_locked(base, 1);
+        return 0;
+    }
     let id = hget(base, H_NEXT_ID);
     hput(base, H_NEXT_ID, id +% 1);
-    let record = pool_alloc(RECORD_BYTES);
     nput(record, R_ID, id);
-    nput(record, R_HOME, home);
+    nput(record, R_OWNER, (owner << OWNER_SHIFT) | flag(pinned));
     nput(record, R_KIND, KIND_START);
     store_state(record, in fiber);
     record
@@ -677,12 +842,13 @@ fn read_bytes(address: u64, len: u64) -> ChunkSeq[u8] eff [Ffi[PoolSys]] {
     bytes
 }
 
-fn free_record(record: u64) eff [Ffi[PoolSys]] {
+fn free_record(base: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
     let buffer = nget(record, R_BUFFER);
     if buffer != 0 {
         pool_free(buffer);
     }
-    pool_free(record);
+    let owner = nget(record, R_OWNER) >> OWNER_SHIFT;
+    return_record(base, owner, worker, record);
 }
 
 // The records whose requests a worker's driver holds. Only that worker touches
@@ -718,15 +884,15 @@ fn flight_free(base: u64, worker: u64) eff [Ffi[PoolSys]] {
             break;
         }
         flight_remove(base, worker, record);
-        free_record(record);
+        free_record(base, worker +% 1, record);
     }
 }
 
 /// Queue a runnable record on its home, or on `worker`.
 fn place_locked(base: u64, worker: u64, record: u64) eff [Ffi[PoolSys]] {
-    let home = nget(record, R_HOME);
-    if home != 0 {
-        queue_push(pinned_queue(base, home -% 1), record);
+    let owner = nget(record, R_OWNER);
+    if (owner & PINNED) != 0 {
+        queue_push(pinned_queue(base, (owner >> OWNER_SHIFT) -% 1), record);
     } else {
         queue_push(local_queue(base, worker), record);
     }
@@ -739,7 +905,15 @@ pub fn pool_new(config: PoolConfig) -> Result[Pool, PoolError] eff [Ffi[PoolSys]
     if n == 0 || n > max_workers() {
         return Result::Err(PoolError::InvalidWorkers(n));
     }
+    let stride = slab_stride(RECORD_BYTES, WORD);
+    if stride == 0 {
+        return Result::Err(PoolError::PoolClosed);
+    }
     let base = pool_alloc(WORKERS_AT +% n *% WORKER_BYTES);
+    if base == 0 {
+        return Result::Err(PoolError::PoolClosed);
+    }
+    hput(base, H_STRIDE, stride);
     pool_lock_init(base +% MUTEX_AT);
     pool_cond_init(base +% PARK_AT);
     pool_cond_init(base +% START_AT);
@@ -760,7 +934,7 @@ pub fn pool_spawner(pool: Pool) -> PoolSpawner {
 /// The spawner's worker plus one, or 0 for a spawner of no worker or of one
 /// that has retired, whose LIFO slot nothing would ever run. The lock is held.
 fn running_worker(base: u64, spawner: PoolSpawner) -> u64 eff [Ffi[PoolSys]] {
-    if spawner.worker == 0 {
+    if spawner.worker == 0 || spawner.worker > hget(base, H_WORKERS) {
         return 0;
     }
     if wget(base, spawner.worker -% 1, W_GONE) != 0 {
@@ -780,9 +954,13 @@ pub fn pool_spawn(spawner: PoolSpawner, in fiber: PoolContinuation) -> Result[Fi
         unlock(base);
         return Result::Err(PoolError::PoolClosed);
     }
-    let record = new_record(base, 0, in fiber);
-    let id = nget(record, R_ID);
     let home = running_worker(base, spawner);
+    let record = new_record(base, home, false, in fiber);
+    if record == 0 {
+        unlock(base);
+        return Result::Err(PoolError::PoolClosed);
+    }
+    let id = nget(record, R_ID);
     if home != 0 {
         let worker = home -% 1;
         // Publish at once, so a sibling can run the child before the parent yields.
@@ -822,7 +1000,11 @@ pub fn pool_spawn_pinned(
         unlock(base);
         return Result::Err(PoolError::PoolClosed);
     }
-    let record = new_record(base, worker +% 1, in fiber);
+    let record = new_record(base, worker +% 1, true, in fiber);
+    if record == 0 {
+        unlock(base);
+        return Result::Err(PoolError::PoolClosed);
+    }
     let id = nget(record, R_ID);
     queue_push(pinned_queue(base, worker), record);
     wake_worker(base, worker);
@@ -877,7 +1059,9 @@ pub fn pool_parked(pool: Pool) -> u64 eff [Ffi[PoolSys]] {
 /// Keep the pool alive while it has no fiber, until `pool_close_open`.
 pub fn pool_hold_open(pool: Pool) eff [Ffi[PoolSys]] {
     lock(pool.base);
-    hput(pool.base, H_OPEN, 1);
+    if hget(pool.base, H_SEALED) == 0 {
+        hput(pool.base, H_OPEN, 1);
+    }
     unlock(pool.base);
 }
 
@@ -1654,10 +1838,10 @@ pub fn pool_turn(inout w: PoolWorker) -> PoolTurn eff [Ffi[PoolSys], Ffi[PulseSy
 }
 
 /// Keep the record's result when the pool keeps results, and free it.
-fn retire(base: u64, record: u64, list: u64, in bytes: Slice[u8])
+fn retire(base: u64, worker: u64, record: u64, list: u64, in bytes: Slice[u8])
     eff [Ffi[PoolSys], Ffi[PulseSys]] {
     let id = nget(record, R_ID);
-    free_record(record);
+    free_record(base, worker +% 1, record);
     if hget(base, H_KEEP) != 0 {
         let node = pool_alloc(RESULT_BYTES);
         nput(node, N_ID, id);
@@ -1743,12 +1927,12 @@ pub fn pool_settle(
     match step {
         PoolStep::PoolComplete(value) => {
             lock(base);
-            retire(base, task, H_DONE_LIST, in value);
+            retire(base, w.index, task, H_DONE_LIST, in value);
             unlock(base);
         }
         PoolStep::PoolFail(error) => {
             lock(base);
-            retire(base, task, H_FAILED_LIST, in error);
+            retire(base, w.index, task, H_FAILED_LIST, in error);
             unlock(base);
         }
         PoolStep::PoolYield(next) => {
@@ -1807,7 +1991,9 @@ fn close_worker(inout w: PoolWorker) eff [Ffi[PoolSys], Ffi[PulseSys]] {
         }
     }
     driver_close(inout w);
+    lock(base);
     flight_free(base, w.index);
+    unlock(base);
     if w.has_reader {
         pool_close(w.reader);
         w.has_reader = false;
@@ -1983,7 +2169,7 @@ fn drain_stranded(base: u64) -> ChunkSeq[PoolStrandedFiber] eff [Ffi[PoolSys]] {
             }
         };
         stranded.push(PoolStrandedFiber { id: item.id, fiber: load_state(item.start), event });
-        free_record(item.start);
+        free_record(base, 0, item.start);
     }
     stranded
 }
@@ -2053,6 +2239,9 @@ fn report(base: u64, sorted: bool) -> PoolReport eff [Ffi[PoolSys]] {
     let errno = wrapping_u32(hget(base, H_ERROR_CODE));
     hput(base, H_ERROR_SET, 0);
     let stranded = drain_stranded(base);
+    if hget(base, H_DONE) != 0 {
+        close_records(base, hget(base, H_WORKERS));
+    }
     let outcome = if failed || stranded.len() > 0 {
         PoolOutcome::PoolDriverFailed
     } else {
@@ -2086,8 +2275,9 @@ pub fn pool_destroy(pool: Pool) -> u64 eff [Ffi[PoolSys]] {
     lock(base);
     let records = queued_records(base);
     for i in 0..records.len() {
-        free_record(records.try_get(i).unwrap_or(0));
+        free_record(base, 0, records.try_get(i).unwrap_or(0));
     }
+    close_records(base, hget(base, H_WORKERS));
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let _ = drain_results(base, H_DONE_LIST, inout data);
     let _ = drain_results(base, H_FAILED_LIST, inout data);
