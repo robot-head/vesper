@@ -31,6 +31,7 @@ use @vesper/fiber-stack::{
     scrub,
     stack_guarantee_bytes,
     store,
+    try_copy_out,
     zero,
 };
 use self::{fiber_main, first_frame, park, swap_stacks};
@@ -295,7 +296,7 @@ fn read_half(address: u64) -> u64 eff [Ffi[FiberSys]] {
     read_word(address) & HALF_MASK
 }
 
-fn next_serial(inout fibers: Fibers) -> u64 {
+fn next_serial(inout fibers.{serial}: Fibers) -> u64 {
     fibers.serial = fibers.serial +% 1;
     fibers.serial
 }
@@ -361,7 +362,8 @@ fn is_default_len(len: u64, page: u64) -> bool {
 // The kept stack at `at`, when it has the size `plan` takes. Every other kept
 // stack that overlaps the range `plan` takes there is released, so that the
 // range can be reserved.
-fn claim_range(inout fibers: Fibers, plan: Stack, at: u64) -> Option[Stack] eff [Ffi[FiberSys]] {
+fn claim_range(inout fibers.{idle}: Fibers, plan: Stack, at: u64) -> Option[Stack]
+    eff [Ffi[FiberSys]] {
     let end = at +% plan.map_len;
     let mut kept = ChunkSeq::new[Stack]();
     let mut claimed: Option[Stack] = Option::None;
@@ -385,7 +387,7 @@ fn claim_range(inout fibers: Fibers, plan: Stack, at: u64) -> Option[Stack] eff 
 
 // The stack of a new fiber: a kept one that serves `plan` at `at`, or a
 // reservation.
-fn place_stack(inout fibers: Fibers, plan: Stack, at: u64, page: u64) -> Result[Stack, u64]
+fn place_stack(inout fibers.{idle}: Fibers, plan: Stack, at: u64, page: u64) -> Result[Stack, u64]
     eff [Ffi[FiberSys]] {
     let kept = if at != 0 {
         claim_range(inout fibers, plan, at)
@@ -406,7 +408,7 @@ pub fn fibers_idle_stacks(in fibers: Fibers) -> u64 {
 }
 
 /// Release the stacks kept for later fibers.
-pub fn fibers_close(inout fibers: Fibers) eff [Ffi[FiberSys]] {
+pub fn fibers_close(inout fibers.{idle}: Fibers) eff [Ffi[FiberSys]] {
     loop {
         match fibers.idle.pop() {
             Option::Some(stack) => release(stack.map, stack.map_len),
@@ -418,7 +420,8 @@ pub fn fibers_close(inout fibers: Fibers) eff [Ffi[FiberSys]] {
 /// An address free to hold a fixed stack of `stack_bytes` (0 is the default
 /// size), or 0. Another mapping may take it before it is used: then making
 /// the fiber fails.
-pub fn fiber_free_fixed_base(inout fibers: Fibers, stack_bytes: u64) -> u64 eff [Ffi[FiberSys]] {
+pub fn fiber_free_fixed_base(inout fibers.{error}: Fibers, stack_bytes: u64) -> u64
+    eff [Ffi[FiberSys]] {
     let page = page_bytes();
     let probe = match stack_plan(stack_bytes, page) {
         Result::Ok(plan) => reserve_stack(plan, 0, page),
@@ -672,7 +675,7 @@ pub fn fiber_create(
 
 // Keep a default-size stack the system placed for a later fiber, its context
 // page and usable bytes zeroed, and release any other.
-fn release_stack(inout fibers: Fibers, record: Record) eff [Ffi[FiberSys]] {
+fn release_stack(inout fibers.{idle}: Fibers, record: Record) eff [Ffi[FiberSys]] {
     capture_release(record.ctx);
     let page = page_bytes();
     let keep = !record.fixed
@@ -697,8 +700,13 @@ fn release_stack(inout fibers: Fibers, record: Record) eff [Ffi[FiberSys]] {
 
 /// Switch onto the fiber's stack until it parks or exits, answering its park
 /// with `kind`, `value` and `identity`.
-fn run(inout fibers: Fibers, record: Record, kind: u64, value: u64, identity: u64) -> u64
-    eff [Ffi[FiberSys], Ffi[Switch]] {
+fn run(
+    inout fibers.{idle, records}: Fibers,
+    record: Record,
+    kind: u64,
+    value: u64,
+    identity: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
     let ctx = record.ctx;
     write_word(ctx +% AT_RESUME, kind);
     write_word(ctx +% AT_RESUME_VALUE, value);
@@ -928,19 +936,38 @@ pub fn fiber_word(in fibers: Fibers, handle: u64, which: u64) -> u64 eff [Ffi[Fi
     }
 }
 
-/// Copy a parked fiber's saved stack, `[saved_sp, stack top)`, into `buf`,
-/// which must have exactly that length. Returns `OK` or `EINVAL`.
-pub fn fiber_stack_read(in fibers: Fibers, handle: u64, inout buf: Slice[u8]) -> u64
-    eff [Ffi[FiberSys]] {
+// A parked stack has a switch frame. A wrapped top is less than the base
+// and therefore cannot pass both bounds.
+fn saved_extent(base: u64, size: u64, saved_sp: u64) -> (u64, u64) {
+    let top = base +% size;
+    if saved_sp == 0 || saved_sp < base || saved_sp >= top {
+        return (0, 0);
+    }
+    (saved_sp, top -% saved_sp)
+}
+
+/// The saved stack pointer and byte length, both zero without a valid park.
+/// Check the range before using the length to allocate a copy.
+pub fn fiber_stack_extent(in fibers: Fibers, handle: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
     let record = record_of(in fibers, handle);
     if record.phase != PHASE_PARKED {
+        return (0, 0);
+    }
+    saved_extent(record.stack_base, record.stack_len, read_word(record.ctx +% AT_SAVED_SP))
+}
+
+/// Copy a parked fiber's saved stack, `[saved_sp, stack top)`, into `buf`,
+/// which must have exactly that length. Only use the bytes on `OK`.
+/// An invalid range or a failed copy returns `EINVAL`.
+pub fn fiber_stack_read(in fibers: Fibers, handle: u64, inout buf: Slice[u8]) -> u64
+    eff [Ffi[FiberSys]] {
+    let (saved_sp, length) = fiber_stack_extent(in fibers, handle);
+    if length == 0 || buf.len() != length {
         return EINVAL;
     }
-    let saved_sp = read_word(record.ctx +% AT_SAVED_SP);
-    if buf.len() != record.stack_base +% record.stack_len -% saved_sp {
+    if !try_copy_out(saved_sp, inout buf) {
         return EINVAL;
     }
-    copy_out(saved_sp, inout buf);
     OK
 }
 
