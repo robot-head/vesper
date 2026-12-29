@@ -495,14 +495,51 @@ fn fits_record(in l: L, ty: u32) -> bool {
     (unit || scalar_type(in l, node.r)) && row.n == 0 && row.tail == 0
 }
 
+// Whether the closure literal at `literal`, bound in `block` of `f`, holds no
+// handler: `f` neither takes one of the literal's effects from its caller nor
+// handles one around the `let`. Its effects are then handled where it is
+// called or passed.
+fn holds_no_handler(in l: L, f: FnR, literal: u64, block: u64) -> bool {
+    let ex = l.ast.ex(literal);
+    let ty = l.ctx.world.expr_type(ex.s0, ex.s1);
+    if ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Fn {
+        return false;
+    }
+    let row = l.ctx.types.row(l.ctx.types.node(ty).r2);
+    if row.tail != 0 {
+        return false;
+    }
+    let held = l.ctx.types.row(f.effects);
+    let nodes = nodes_of(in l, f.body);
+    for i in 0..w(row.n) {
+        let effect = l.ctx.types.effect_at(add(w(row.a), i));
+        for j in 0..w(held.n) {
+            if l.ctx.types.effect_at(add(w(held.a), j)).name == effect.name {
+                return false;
+            }
+        }
+        for n in 0..nodes.len() {
+            let node = l.ast.ex(u64_at(in nodes, n));
+            if node.kind == X_HANDLE
+                && l.ast.handler(node.a).eff_name == effect.name
+                && has_node(in nodes_of(in l, u64_at(in nodes, n)), block)
+            {
+                return false;
+            }
+        }
+    }
+    row.n != 0
+}
+
 // Whether the call at `id` runs under the handlers of the `let` in `block`:
-// no `handle` or closure holds the call without holding the block.
-fn same_handlers(in l: L, f: FnR, block: u64, id: u64) -> bool {
+// no `handle` or closure holds the call without holding the block. With
+// `unheld`, for a closure that holds no handler, only a closure separates them.
+fn same_handlers(in l: L, f: FnR, block: u64, id: u64, unheld: bool) -> bool {
     let nodes = nodes_of(in l, f.body);
     for n in 0..nodes.len() {
         let outer = u64_at(in nodes, n);
         let kind = l.ast.ex(outer).kind;
-        if kind != X_HANDLE && kind != X_CLOSURE {
+        if kind != X_CLOSURE && (kind != X_HANDLE || unheld) {
             continue;
         }
         let inside = nodes_of(in l, outer);
@@ -2355,7 +2392,13 @@ fn specialize_argument(
     // the same local. It captures the same values: none of them is written
     // (`hold_written_captures`).
     if statement.block != NONE64
-        && (!same_handlers(in l, from, statement.block, id)
+        && (!same_handlers(
+            in l,
+            from,
+            statement.block,
+            id,
+            holds_no_handler(in l, from, statement.literal, statement.block),
+        )
             || captures_rebound(inout l, value, in all_bindings(in l, from)))
     {
         return;
@@ -2916,12 +2959,13 @@ fn lift_called_closure(inout l: L, from: FnR, closure: NamedClosure, in locals: 
     if l.ctx.types.row(row).n == 0 || !row_within(in l, row, from.effects) {
         return;
     }
+    let unheld = holds_no_handler(in l, from, closure.literal, statement.block);
     let mut calls = ChunkSeq::new[u64]();
     for n in 0..nodes.len() {
         let id = u64_at(in nodes, n);
         let node = l.ast.ex(id);
         if node.kind == X_CALL && names_param(in l, node.a, closure.name) {
-            if !same_handlers(in l, from, statement.block, id) {
+            if !same_handlers(in l, from, statement.block, id, unheld) {
                 return;
             }
             calls.push(id);
@@ -3000,12 +3044,18 @@ pub fn specialize_closures(inout l: L) {
                 specialize_argument(inout l, f, id, k, in locals, in closures.as_slice(), false);
             }
         }
-        // A closure built into some of the calls that take it, and still only
-        // called here, is lifted: a closure left around a call keeps a handler
-        // from being rewritten into functions.
+        // A closure that is only called here is lifted when it was built into
+        // some of the calls that take it, since a closure left around a call
+        // keeps a handler from being rewritten into functions, or when it
+        // holds no handler, since a handler around a call of it is not one the
+        // `let` runs under.
         for i in 0..closures.len() {
             if let Option::Some(closure) = closures.try_get(i) {
-                if reads_of(in l, f.body, closure.name) < u64_at(in reads, i) {
+                let statement = let_of_name(in l, in nodes, closure.name, X_CLOSURE);
+                if reads_of(in l, f.body, closure.name) < u64_at(in reads, i)
+                    || statement.block != NONE64
+                        && holds_no_handler(in l, f, closure.literal, statement.block)
+                {
                     lift_called_closure(inout l, f, closure, in locals);
                 }
             }
