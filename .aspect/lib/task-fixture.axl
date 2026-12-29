@@ -2,6 +2,14 @@
 
 load("./process.axl", "check", "command", "exit_code", "scratch_dir")
 
+# The task files in `.aspect` that every fixture keeps beside the ones it names.
+_ALWAYS_KEPT = ["version.axl"]
+# The task file that defines `tool-fixture`, the task a mock tool runs.
+_MOCK_TASKS = ["native-cli-test.axl"]
+_LOAD_PREFIX = 'load("'
+# More than the task files of the tree; stops a cycle of loads from looping.
+_MAX_LOADS = 4096
+
 def equal(actual, expected):
     if actual != expected:
         fail("Expected %r, got %r" % (expected, actual))
@@ -10,13 +18,56 @@ def contains(needle, haystack):
     if needle not in haystack:
         fail("Missing %r in %r" % (needle, haystack))
 
-def fixture_workspace(ctx, prefix):
+def _loaded_path(directory, target):
+    parts = directory.split("/") if directory else []
+    for part in target.split("/"):
+        if part == "..":
+            parts = parts[:-1]
+        elif part not in ["", "."]:
+            parts.append(part)
+    return "/".join(parts)
+
+def _load_closure(ctx, directory, files):
+    """The files of `directory` that `files` are, and those they load."""
+    seen = {}
+    pending = list(files)
+    for _ in range(_MAX_LOADS):
+        if not pending:
+            break
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen[name] = True
+        for line in ctx.std.fs.read_to_string(directory + "/" + name).splitlines():
+            if line.startswith(_LOAD_PREFIX):
+                target = line.removeprefix(_LOAD_PREFIX).partition('"')[0]
+                if not target.startswith("@"):
+                    pending.append(_loaded_path(name.rpartition("/")[0], target))
+    return seen
+
+def _copy_tasks(ctx, source, root, tasks):
+    """Copy `.aspect` to `root`. Every Aspect invocation in a workspace loads
+    every task file at the top of `.aspect`, so keep only those that `tasks`
+    need. None keeps them all."""
+    check(ctx, "cp", ["-R", source + "/.aspect", root + "/.aspect"], root)
+    if tasks == None:
+        return
+    kept = _load_closure(ctx, source + "/.aspect", tasks + _ALWAYS_KEPT)
+    for entry in ctx.std.fs.read_dir(root + "/.aspect"):
+        name = entry.path.rpartition("/")[2]
+        if entry.is_file and name.endswith(".axl") and name not in kept:
+            ctx.std.fs.remove_file(root + "/.aspect/" + name)
+
+def fixture_workspace(ctx, prefix, tasks = None):
+    """A scratch workspace holding the repository's tasks. `tasks` names the
+    `.aspect` files whose tasks the test runs there."""
     source = ctx.std.env.aspect_root_dir()
-    root = scratch_dir(ctx, prefix) + "/workspace with spaces"
+    scratch = scratch_dir(ctx, prefix)
+    root = scratch + "/workspace with spaces"
     cwd = root + "/nested directory"
     ctx.std.fs.create_dir_all(cwd)
-    check(ctx, "cp", ["-R", source + "/.aspect", root + "/.aspect"], root)
-    return struct(source = source, root = root, cwd = cwd)
+    _copy_tasks(ctx, source, root, tasks)
+    return struct(source = source, root = root, cwd = cwd, mocks = scratch + "/mock tools")
 
 def write_fixture(ctx, path, data):
     ctx.std.fs.create_dir_all(path.rpartition("/")[0])
@@ -36,9 +87,14 @@ def fixture_launcher(ctx, workspace, variant, names):
     check(ctx, "cc", ["-std=c11", workspace.source + "/.aspect/fixtures/tool-launcher.c", "-o", launcher], workspace.root)
     for name in names:
         check(ctx, "ln", ["-s", launcher, bin_dir + "/" + name], workspace.root)
+    if not ctx.std.fs.exists(workspace.mocks):
+        ctx.std.fs.create_dir_all(workspace.mocks)
+        ctx.std.fs.write(workspace.mocks + "/MODULE.bazel", "")
+        _copy_tasks(ctx, workspace.source, workspace.mocks, _MOCK_TASKS)
     return {
         "VESPER_FIXTURE_ASPECT": ctx.std.env.current_exe(),
         "VESPER_FIXTURE_SOURCE": workspace.source,
+        "VESPER_FIXTURE_MOCKS": workspace.mocks,
         "VESPER_FIXTURE_CASE": variant,
         "VESPER_FIXTURE_LAUNCHER": launcher,
         "VESPER_FIXTURE_PATH": ctx.std.env.var("PATH"),

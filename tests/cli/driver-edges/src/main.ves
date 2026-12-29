@@ -11,6 +11,7 @@ use @vesper-std/io::{
     IoError,
     Process,
     Stdio,
+    create_dir_all,
     is_dir_path,
     is_file_path,
     read,
@@ -52,6 +53,35 @@ const DISABLED: Str = "0";
 const SOURCE: Str = "main.ves";
 const PROGRAM: Str = "fn main() -> i64 { 42 }";
 const OBJECT: Str = "main.o";
+// A single-file SIMD kernel takes a closure with a profile-dependent
+// register parameter. Object emission must specialize both together.
+const REGISTER_CALLBACK: Str = "tests/run/vector/register_callback.ves";
+const REGISTER_OBJECT: Str = "register-callback.o";
+const REGISTER_RESULT: Str = "0\n";
+const REGISTER_KERNEL: Str = "kernel";
+const JIT: Str = "jit";
+const RUN: Str = "run";
+const KIND_IR: Str = "ir";
+const KIND_HIR: Str = "hir";
+const REGISTER_PACKAGE: Str = "registers";
+const REGISTER_SOURCE: Str = "tests/run/vector/profile_helpers.ves";
+const REGISTER_MANIFEST: Str = "[package]\nname = \"@test/registers\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const REGISTER_INSTANCE: Str = "count$isa$";
+const ENTRY: Str = "--entry";
+const JIT_ARGUMENTS: Str = "vesper: JIT entry must take no arguments\n";
+// A fixed profile in an unrelated helper leaves ordinary lexical
+// callbacks on the entry lowering path.
+const SHADOWED_CALLBACK: Str = "tests/run/closure_params/locals_shadow_functions.ves";
+const SHADOWED_OBJECT: Str = "shadowed-callback.o";
+const AARCH64: Str = "aarch64-unknown-linux-gnu";
+// 33,000 words are 264,000 bytes of stack, over AArch64's 262,144.
+const FRAME_SOURCE: Str = "frame.ves";
+const FRAME_PROGRAM: Str = "fn main() -> u64 { let mut a: [u64; 33000] = [0; 33000]; for i in 0..33000 { a[i] = i; } a[32954] & 63 }";
+const FRAME_REFUSAL: Str = "an AArch64 frame holds at most 262144";
+// The effect declaration sends `emit` to the entry lowerer, which refuses
+// the checked addition over an array.
+const EFFECT_SOURCE: Str = "effect.ves";
+const EFFECT_PROGRAM: Str = "effect Unused { fn ask(x: u64) -> u64; }\nfn main() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut s: u64 = 0; for x in a { s = s +% x; } s }";
 pub const BUILD: Str = "build";
 pub const TARGET: Str = "--target";
 pub const WASM: Str = "wasm32-wasip2";
@@ -170,16 +200,130 @@ fn emit_object(in compiler: Str, in dir: Str, in source: Str, in dest: Str, succ
         && starts_with(in output.stderr_bytes.as_slice(), in ERROR_PREFIX.as_bytes())
 }
 
-fn objects(in compiler: Str, in dir: Str, in source: Str) -> bool eff [Fs, Process, Fail[IoError]] {
-    let object = join(in dir, in OBJECT);
-    if !emit_object(in compiler, in dir, in source, in object.as_str(), true) {
+copy enum RegisterCheck {
+    JitMain,
+    JitKernel,
+    Run,
+    Hir,
+    Ir,
+}
+
+// The package and single-source paths must preserve the concrete ISA
+// kernels. Selecting the callback kernel itself checks the JIT arity error.
+fn registers(in compiler: Str, in repo: Str, in source: Str, check: RegisterCheck) -> bool
+    eff [Process] {
+    let mut spec = match command(in compiler, in repo) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    let action = match check {
+        RegisterCheck::JitMain => JIT,
+        RegisterCheck::JitKernel => JIT,
+        RegisterCheck::Run => RUN,
+        RegisterCheck::Hir => EMIT,
+        RegisterCheck::Ir => EMIT,
+    };
+    let format = if check == RegisterCheck::Hir {
+        KIND_HIR
+    } else {
+        KIND_IR
+    };
+    let kernel = check == RegisterCheck::JitKernel;
+    if !arg(inout spec, in action)
+        || !arg(inout spec, in source)
+        || (action == EMIT && (!arg(inout spec, in EMIT_FLAG) || !arg(inout spec, in format)))
+        || (kernel && (!arg(inout spec, in ENTRY) || !arg(inout spec, in REGISTER_KERNEL)))
+    {
+        discard(sink spec);
         return false;
     }
-    let bytes = read(in object.as_str());
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    if kernel {
+        return exited(in output, REFUSED)
+            && output.stdout_bytes.is_empty()
+            && output.stderr_bytes.as_slice().eq(in JIT_ARGUMENTS.as_bytes());
+    }
+    if !exited(in output, 0) || !output.stderr_bytes.is_empty() {
+        return false;
+    }
+    if action == EMIT {
+        return find(in output.stdout_bytes.as_slice(), in REGISTER_INSTANCE.as_bytes()).is_some();
+    }
+    output.stdout_bytes.as_slice().eq(in REGISTER_RESULT.as_bytes())
+}
+
+fn register_package(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Fs, Process, Fail[IoError]] {
+    let package_dir = join(in dir, in REGISTER_PACKAGE);
+    let src = join(in package_dir.as_str(), in "src");
+    create_dir_all(in src.as_str());
+    let manifest = join(in package_dir.as_str(), in "Loom.toml");
+    write(in manifest.as_str(), in REGISTER_MANIFEST.as_bytes());
+    let source = join(in src.as_str(), in SOURCE);
+    let content = read(in join(in repo, in REGISTER_SOURCE).as_str());
+    write(in source.as_str(), in content.as_slice());
+    registers(in compiler, in repo, in package_dir.as_str(), RegisterCheck::Run)
+        && registers(in compiler, in repo, in package_dir.as_str(), RegisterCheck::Hir)
+        && registers(in compiler, in repo, in package_dir.as_str(), RegisterCheck::Ir)
+        && registers(in compiler, in repo, in source.as_str(), RegisterCheck::Hir)
+        && registers(in compiler, in repo, in source.as_str(), RegisterCheck::Ir)
+}
+
+fn elf_object(in compiler: Str, in dir: Str, in source: Str, in object: Str) -> bool
+    eff [Fs, Process, Fail[IoError]] {
+    if !emit_object(in compiler, in dir, in source, in object, true) {
+        return false;
+    }
+    let bytes = read(in object);
     starts_with(in bytes.as_slice(), in ELF.as_bytes())
+}
+
+fn objects(in compiler: Str, in dir: Str, in source: Str) -> bool eff [Fs, Process, Fail[IoError]] {
+    let object = join(in dir, in OBJECT);
+    elf_object(in compiler, in dir, in source, in object.as_str())
         && emit_object(in compiler, in dir, in source, in dir, false)
         && is_file_path(in object.as_bytes())
         && is_dir_path(in dir.as_bytes())
+}
+
+fn refused_entry_object(in compiler: Str, in dir: Str) -> bool eff [Fs, Process, Fail[IoError]] {
+    let source = join(in dir, in EFFECT_SOURCE);
+    write(in source.as_str(), in EFFECT_PROGRAM.as_bytes());
+    let object = join(in dir, in OBJECT);
+    emit_object(in compiler, in dir, in source.as_str(), in object.as_str(), true)
+}
+
+// An AArch64 object for a function whose locals pass the frame limit is
+// refused with that limit.
+fn over_frame_limit(in compiler: Str, in dir: Str) -> bool eff [Fs, Process, Fail[IoError]] {
+    let source = join(in dir, in FRAME_SOURCE);
+    write(in source.as_str(), in FRAME_PROGRAM.as_bytes());
+    let object = join(in dir, in OBJECT);
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    if !arg(inout spec, in EMIT)
+        || !arg(inout spec, in EMIT_FLAG)
+        || !arg(inout spec, in KIND_OBJECT)
+        || !arg(inout spec, in TARGET)
+        || !arg(inout spec, in AARCH64)
+        || !arg(inout spec, in OUTPUT)
+        || !arg(inout spec, in object.as_str())
+        || !arg(inout spec, in source.as_str())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    exited(in output, REFUSED)
+        && find(in output.stderr_bytes.as_slice(), in FRAME_REFUSAL.as_bytes()).is_some()
 }
 
 fn full_stdout(in compiler: Str, in dir: Str, in flag: Str, emit: bool) -> bool eff [Process] {
@@ -221,13 +365,23 @@ fn driver_edges(in compiler: Str, in repo: Str, in dir: Str) -> bool
     if !staged_file(in compiler, in dir, in source.as_str()) {
         return false;
     }
-    if !self::exports::export_constants(in compiler, in dir) {
+    if !self::exports::export_constants(in compiler, in dir)
+        || !registers(in compiler, in repo, in REGISTER_CALLBACK, RegisterCheck::JitMain)
+        || !registers(in compiler, in repo, in REGISTER_CALLBACK, RegisterCheck::JitKernel)
+        || !register_package(in compiler, in repo, in dir)
+    {
         return false;
     }
     if os() != os_linux() {
         return true;
     }
+    let register = join(in dir, in REGISTER_OBJECT);
+    let shadowed = join(in dir, in SHADOWED_OBJECT);
     objects(in compiler, in dir, in source.as_str())
+        && elf_object(in compiler, in repo, in REGISTER_CALLBACK, in register.as_str())
+        && elf_object(in compiler, in repo, in SHADOWED_CALLBACK, in shadowed.as_str())
+        && refused_entry_object(in compiler, in dir)
+        && over_frame_limit(in compiler, in dir)
         && full_stdout(in compiler, in repo, in "", true)
         && full_stdout(in compiler, in dir, in "", false)
         && full_stdout(in compiler, in dir, in HELP, false)

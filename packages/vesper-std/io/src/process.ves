@@ -668,6 +668,23 @@ pub fn mock_process_spawned_count(in mock: MockProcess) -> u64 {
     mock.spawned
 }
 
+fn exceeds_limit(in raw: Slice[u8], mode: u32, limit: u64) -> bool {
+    mode == MODE_CAPTURE && limit > 0 && raw.len() > limit
+}
+
+// What a command's settings leave of a stream: nothing unless it is
+// captured, and at most `limit` bytes when the limit is not zero.
+fn mock_captured(sink raw: ChunkSeq[u8], mode: u32, limit: u64) -> ChunkSeq[u8] {
+    if mode != MODE_CAPTURE {
+        return ChunkSeq::new[u8]();
+    }
+    let mut kept = raw;
+    if limit > 0 && kept.len() > limit {
+        kept.truncate(limit);
+    }
+    kept
+}
+
 fn mock_spawn(inout mock: MockProcess, sink cmd: ProcCommand) -> Result[ProcChild, IoError] {
     let parts = command_into_parts(sink cmd);
     if parts.has_nul {
@@ -690,27 +707,10 @@ fn mock_spawn(inout mock: MockProcess, sink cmd: ProcCommand) -> Result[ProcChil
             (r.exit_code, copy_bytes(in r.stdout.as_slice()), copy_bytes(in r.stderr.as_slice())),
         Option::None => return Result::Err(io_error(program_not_found(), 0)),
     };
-    let mut out_bytes = if parts.stdout == MODE_CAPTURE {
-        raw_out
-    } else {
-        ChunkSeq::new[u8]()
-    };
-    let mut err_bytes = if parts.stderr == MODE_CAPTURE {
-        raw_err
-    } else {
-        ChunkSeq::new[u8]()
-    };
-    let mut truncated = false;
-    if parts.limit > 0 {
-        if out_bytes.len() > parts.limit {
-            out_bytes.truncate(parts.limit);
-            truncated = true;
-        }
-        if err_bytes.len() > parts.limit {
-            err_bytes.truncate(parts.limit);
-            truncated = true;
-        }
-    }
+    let truncated = exceeds_limit(in raw_out.as_slice(), parts.stdout, parts.limit)
+        || exceeds_limit(in raw_err.as_slice(), parts.stderr, parts.limit);
+    let out_bytes = mock_captured(sink raw_out, parts.stdout, parts.limit);
+    let err_bytes = mock_captured(sink raw_err, parts.stderr, parts.limit);
     let pid = mock.next_pid;
     mock.next_pid = mock.next_pid +% 1;
     mock.spawned = mock.spawned +% 1;
@@ -954,10 +954,12 @@ fn mock_run_pipeline(
                 if !success(st) {
                     return Result::Err(PipelineError::PipelineStageFailed(idx, st));
                 }
+                let raw_out = copy_bytes(in rule.stdout.as_slice());
+                let raw_err = copy_bytes(in rule.stderr.as_slice());
                 last_out = Output {
                     status: st,
-                    stdout: copy_bytes(in rule.stdout.as_slice()),
-                    stderr: copy_bytes(in rule.stderr.as_slice()),
+                    stdout: mock_captured(sink raw_out, parts.stdout, parts.limit),
+                    stderr: mock_captured(sink raw_err, parts.stderr, parts.limit),
                 };
             }
         }

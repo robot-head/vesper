@@ -30,6 +30,7 @@ use self::native::{Function, HOME_SLOT};
 use self::sequence::{DATA_OFFSET, length, sequence_argument};
 
 const WIDE_PREFIX: Str = "Wide(Wide { bytes: ";
+const PROVED_PREFIX: Str = "Hoisted(";
 const READ_ARGUMENTS: u64 = 2;
 const WRITE_ARGUMENTS: u64 = 3;
 const BYTE_LOCATION: u64 = 1;
@@ -45,6 +46,7 @@ pub copy struct WideAccess {
     big: bool,
     write: bool,
     total: bool,
+    proved: bool,
 }
 
 fn append_flag(inout text: ChunkSeq[u8], value: bool) {
@@ -57,6 +59,9 @@ fn append_flag(inout text: ChunkSeq[u8], value: bool) {
 
 fn spells_access(in low: L, label: u32, access: WideAccess) -> bool {
     let mut text = ChunkSeq::new[u8]();
+    if access.proved {
+        text.extend(in PROVED_PREFIX.as_bytes());
+    }
     text.extend(in WIDE_PREFIX.as_bytes());
     text.push(wrapping_u8(access.width) +% ASCII_ZERO);
     text.extend(in ", big: ".as_bytes());
@@ -66,6 +71,9 @@ fn spells_access(in low: L, label: u32, access: WideAccess) -> bool {
     text.extend(in ", total: ".as_bytes());
     append_flag(inout text, access.total);
     text.extend(in " })".as_bytes());
+    if access.proved {
+        text.push(b')');
+    }
     low.ctx.names.spells(label, in text.as_slice())
 }
 
@@ -78,8 +86,9 @@ pub fn wide_access(in low: L, inst: InstRow) -> Option[WideAccess] {
         return Option::None;
     }
     let pool = low.program.pool_row(low.program.op(inst.a));
+    let proved = low.ctx.names.has_prefix(pool.label, in PROVED_PREFIX.as_bytes());
     if pool.kind != PoolKind::MakeSeq
-        || !low.ctx.names.has_prefix(pool.label, in WIDE_PREFIX.as_bytes())
+        || (!proved && !low.ctx.names.has_prefix(pool.label, in WIDE_PREFIX.as_bytes()))
     {
         return Option::None;
     }
@@ -90,7 +99,7 @@ pub fn wide_access(in low: L, inst: InstRow) -> Option[WideAccess] {
     {
         return Option::None;
     }
-    let prefix = WIDE_PREFIX.len();
+    let prefix = WIDE_PREFIX.len() +% if proved { PROVED_PREFIX.len() } else { 0 };
     let digit = low.ctx.names.byte(pool.label, prefix);
     let width = widen_u64(digit -% ASCII_ZERO);
     let kind = if width == WIDTH_16 {
@@ -104,7 +113,14 @@ pub fn wide_access(in low: L, inst: InstRow) -> Option[WideAccess] {
     };
     for big in 0..2 {
         for total in 0..2 {
-            let access = WideAccess { width, kind, big: big != 0, write, total: total != 0 };
+            let access = WideAccess {
+                width,
+                kind,
+                big: big != 0,
+                write,
+                total: total != 0,
+                proved,
+            };
             if spells_access(in low, pool.label, access) {
                 return Option::Some(access);
             }
@@ -149,14 +165,20 @@ impl Function {
         };
         // Do not form index + width in the guard. An out-of-range offset or a
         // short buffer must not turn an unsigned wrap into a valid access.
-        let fits_start = self.record(COMPARE, index, len, UNSIGNED_LESS_EQUAL);
-        let remaining = self.record(SUB, len, index, QWORD_BITS);
-        let width = self.record(CONSTANT, access.width, 0, 0);
-        let fits_span = self.record(COMPARE, remaining, width, UNSIGNED_GREATER_EQUAL);
-        let fits = self.record(AND, fits_start, fits_span, QWORD_BITS);
+        let fits = if access.proved {
+            self.record(CONSTANT, 1, 0, 0)
+        } else {
+            let fits_start = self.record(COMPARE, index, len, UNSIGNED_LESS_EQUAL);
+            let remaining = self.record(SUB, len, index, QWORD_BITS);
+            let width = self.record(CONSTANT, access.width, 0, 0);
+            let fits_span = self.record(COMPARE, remaining, width, UNSIGNED_GREATER_EQUAL);
+            self.record(AND, fits_start, fits_span, QWORD_BITS)
+        };
         let result = scalar_kind(in low, inst.ty);
         let bits = abi_width(access.kind);
-        let safe = if access.total {
+        let safe = if access.proved {
+            address
+        } else if access.total {
             let offset = match self.sequence.try_scratch {
                 Option::Some(v) => v,
                 Option::None => return NO_VALUE,

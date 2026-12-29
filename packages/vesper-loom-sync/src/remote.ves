@@ -1,7 +1,7 @@
 // The three static trees a registry serves: the sparse index, the TUF
 // metadata under it and the transparency log.
 use self::text::{about, about_bytes, copy_of, hex, join, join_text, put_decimal, unhex};
-use @vesper-std/fs::{IoError, create_dir_all_path, read_path_limit, replace_path};
+use @vesper-std/fs::{IoError, create_dir_all_path, read_path_limit, replace_path, write_stderr};
 use @vesper/crypto::{CryptoError, HashAlg, hash};
 use @vesper/loom-fetch::{Limits, NOT_FOUND_STATUS, OK_STATUS, Roots, Url, fetch_cached, parse_url};
 use @vesper/loom-registry::{RegistryKeys, same_bytes};
@@ -29,14 +29,22 @@ use @vesper/loom-tuf::{
     Request,
     Source,
     Store,
+    Tree,
     TufError,
+    Turn,
     ck_decode,
     default_limits,
+    new_tree,
     parse_base_url,
+    source_keep,
     source_network,
     source_trust,
     store_create,
     store_open,
+    store_resume,
+    store_turn,
+    store_turn_end,
+    tree_copy,
     update,
 };
 
@@ -162,6 +170,49 @@ const REGISTRY_METADATA_BYTES: u64 = 268435456;
 // The trusted state kept between runs holds every role's name and version.
 const REGISTRY_CHECKPOINT_BYTES: u64 = 67108864;
 
+// What the calls of one run share: the versioned metadata downloaded so far,
+// and whether the run has said that it waits.
+pub struct Run {
+    pub kept: Tree,
+    pub waited: bool,
+}
+
+pub fn new_run() -> Run {
+    Run { kept: new_tree(), waited: false }
+}
+
+// What a fetch says once when another holds the metadata it wants to update.
+const WAITING: Str = "vesper: waiting for another fetch to finish\n";
+
+// The turn at the store in `directory`, waiting for a fetch that holds it.
+fn turn_at(in directory: Slice[u8], inout waited: bool) -> Result[Turn, ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    let free = match store_turn(in directory, false) {
+        Result::Ok(turn) => turn,
+        Result::Err(error) =>
+            return Result::Err(
+                about_bytes(in directory, in error.message.as_slice()),
+            ),
+    };
+    if let Option::Some(turn) = free {
+        return Result::Ok(turn);
+    }
+    if !waited {
+        waited = true;
+        handle Fail[IoError] in {
+            write_stderr(in WAITING.as_bytes());
+        } with {
+            return v => v,
+            raise(_, _) => (),
+        }
+    }
+    match store_turn(in directory, true) {
+        Result::Ok(Option::Some(turn)) => Result::Ok(turn),
+        Result::Ok(Option::None) => Result::Err(about(in directory, in "cannot take the lock")),
+        Result::Err(error) => Result::Err(about_bytes(in directory, in error.message.as_slice())),
+    }
+}
+
 // The store that keeps the repository's trusted metadata, made on first use.
 fn open_store(in directory: Slice[u8]) -> Result[Store, ChunkSeq[u8]]
     eff [Ffi[StdFs], Ffi[TufSys]] {
@@ -169,27 +220,67 @@ fn open_store(in directory: Slice[u8]) -> Result[Store, ChunkSeq[u8]]
         Result::Ok(store) => Result::Ok(store),
         Result::Err(absent) => match store_create(in directory) {
             Result::Ok(store) => Result::Ok(store),
-            Result::Err(_) => Result::Err(about_bytes(in directory, in absent.message.as_slice())),
+            // The directory is there with nothing committed to it: a first
+            // fetch that failed left it.
+            Result::Err(_) => match store_resume(in directory) {
+                Result::Ok(store) => Result::Ok(store),
+                Result::Err(_) => Result::Err(
+                    about_bytes(in directory, in absent.message.as_slice()),
+                ),
+            },
         },
     }
 }
 
+// Why the target `name` of the repository at `index` cannot be had. The error
+// may be of any metadata file on the way to it, so it is not the target's own.
+fn unverified(in index: Slice[u8], in name: Slice[u8], in why: Slice[u8]) -> ChunkSeq[u8] {
+    let mut what = copy_of(in "cannot verify ".as_bytes());
+    what.extend(in name);
+    let detail = about_bytes(in what.as_slice(), in why);
+    about_bytes(in index, in detail.as_slice())
+}
+
 // The target `name` of the repository at `index`, verified against the
 // pinned root and the newest metadata, which `state` remembers so that an
-// older repository is refused.
+// older repository is refused. `run` is shared by the calls of one run. Calls
+// of several processes on one `state` take turns.
 pub fn signed_target(
     in index: Slice[u8],
     in root: Slice[u8],
     in name: Slice[u8],
     in roots: Roots,
     in state: Slice[u8],
+    inout run: Run,
+) -> Result[Signed, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
+    let directory = join_text(in state, in TUF_DIRECTORY);
+    let turn = turn_at(in directory.as_slice(), inout run.waited)?;
+    let signed = verified_target(
+        in index,
+        in root,
+        in name,
+        in roots,
+        in directory.as_slice(),
+        inout run.kept,
+    );
+    store_turn_end(turn);
+    signed
+}
+
+fn verified_target(
+    in index: Slice[u8],
+    in root: Slice[u8],
+    in name: Slice[u8],
+    in roots: Roots,
+    in directory: Slice[u8],
+    inout kept: Tree,
 ) -> Result[Signed, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let metadata = base_of(in index, in TUF_DIRECTORY)?;
     let targets = base_of(in index, in TUF_TARGETS)?;
     let mut source = source_network(sink metadata, sink targets, CONNECT_MS, IO_MS);
     source_trust(inout source, sink roots_copy(in roots));
-    let directory = join_text(in state, in TUF_DIRECTORY);
-    let store = open_store(in directory.as_slice())?;
+    source_keep(inout source, tree_copy(in kept));
+    let store = open_store(in directory)?;
     let mut limits = default_limits();
     limits.delegations_on_demand = true;
     limits.roles = REGISTRY_ROLES;
@@ -206,8 +297,9 @@ pub fn signed_target(
         has_previous: false,
         limits,
     };
-    let subject = join(in index, in name);
-    match update(in request, inout source, sink store) {
+    let updated = update(in request, inout source, sink store);
+    kept = tree_copy(in source.kept);
+    match updated {
         Result::Ok(verified) => {
             match ck_decode(in verified.checkpoint.as_slice(), limits.checkpoint_bytes) {
                 Result::Ok(columns) => Result::Ok(
@@ -217,12 +309,12 @@ pub fn signed_target(
                     },
                 ),
                 Result::Err(error) => Result::Err(
-                    about_bytes(in subject.as_slice(), in error.message.as_slice()),
+                    unverified(in index, in name, in error.message.as_slice()),
                 ),
             }
         },
         Result::Err(error) => Result::Err(
-            about_bytes(in subject.as_slice(), in error.message.as_slice()),
+            unverified(in index, in name, in error.message.as_slice()),
         ),
     }
 }

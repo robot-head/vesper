@@ -1,7 +1,8 @@
 // The declaration that a name in a document refers to, where the syntax alone
 // tells: a binding or item at its own declaration, a type, a variant of
 // `Enum::Variant`, and a field of a struct literal or pattern. Which field or
-// method `value.name` refers to takes types, so it is not answered.
+// method `value.name` refers to takes the receiver's type, which
+// `receiver_type` reads from the checker's facts.
 use @vesper/front::kinds::{
     k_colon,
     k_colon_colon,
@@ -18,9 +19,12 @@ use @vesper/front::kinds::{
 };
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start, trivia_kind};
+use self::hover::{Facts, binding_at, binding_type, recorded_type, type_name};
 use self::nav::{Ix, KIND_ENUM, KIND_INTERFACE, KIND_STRUCT, node_target, u32_at, u8_at, w};
 
 const NONE: u64 = 18446744073709551615;
+// An expression the checker gave no type.
+const NO_TYPE: u32 = 4294967295;
 
 // The significant tokens of the document.
 struct Words {
@@ -164,18 +168,80 @@ fn brace_around(in words: Words, at: u64) -> u64 {
     NONE
 }
 
+// The token that holds the byte `at`, or NONE.
+fn token_at(in words: Words, at: u64) -> u64 {
+    for k in 0..words.kinds.len() {
+        if start_at(in words, k) <= at && at < end_at(in words, k) {
+            return k;
+        }
+    }
+    NONE
+}
+
+// The token of the name at the byte `at` when it follows a `.`, as a field or
+// method does, or NONE.
+fn member_token(in words: Words, at: u64) -> u64 {
+    let i = token_at(in words, at);
+    if i == NONE
+        || i < 2
+        || !name_kind(kind_at(in words, i))
+        || kind_at(in words, i -% 1) != k_dot()
+    {
+        NONE
+    } else {
+        i
+    }
+}
+
+// Whether the name at the byte `at` follows a `.`.
+pub fn member_cursor(in index: Ix, at: u64) -> bool {
+    let words = words(in index.src.as_bytes());
+    member_token(in words, at) != NONE
+}
+
+// The name of the type the checker gave the receiver of `value.name` at the
+// byte `at`, appended to `r#out`: false when it recorded no nominal type.
+pub fn receiver_type(in index: Ix, in facts: Facts, at: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    let words = words(in index.src.as_bytes());
+    let i = member_token(in words, at);
+    if i == NONE {
+        return false;
+    }
+    // The longest expression that ends where the receiver does.
+    let end = end_at(in words, i -% 2);
+    let mut start = NONE;
+    let mut node = NONE;
+    for n in 0..index.node_start.len() {
+        if w(u32_at(in index.node_end, n)) == end && w(u32_at(in index.node_start, n)) < start {
+            node = n;
+            start = w(u32_at(in index.node_start, n));
+        }
+    }
+    if node == NONE {
+        return false;
+    }
+    let mut ty = recorded_type(in facts, start, end);
+    if ty == NO_TYPE {
+        // A name used only as a field's receiver has its binding's type.
+        let target = u32_at(in index.node_target_start, node);
+        let bound = if target == 0 {
+            0
+        } else {
+            binding_at(in index, w(target -% 1))
+        };
+        if bound != 0 {
+            ty = binding_type(in index, in facts, bound -% 1);
+        }
+    }
+    ty != NO_TYPE && type_name(in facts, ty, inout r#out)
+}
+
 // The declaration that the name at the byte `at` refers to, as its span
 // `start << 32 | end` plus 1, or 0 when the syntax does not tell.
 pub fn declared_at(in index: Ix, at: u64) -> u64 {
     let text = index.src.as_bytes();
     let words = words(in text);
-    let mut i = NONE;
-    for k in 0..words.kinds.len() {
-        if start_at(in words, k) <= at && at < end_at(in words, k) {
-            i = k;
-            break;
-        }
-    }
+    let i = token_at(in words, at);
     if i == NONE || !name_kind(kind_at(in words, i)) {
         return 0;
     }
