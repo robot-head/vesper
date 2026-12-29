@@ -1563,6 +1563,24 @@ fn thread_state(inout l.{ast, ctx.names}: L, id: u64, state: Capture) {
     let _ = l.ast.exs.try_set(id, block);
 }
 
+// Makes the stateless handler at `id`, whose performs all call clause
+// functions, the block that binds the handled body's value to the pattern of
+// the `return` clause around the clause's body.
+fn drop_handler(inout l.{ast}: L, id: u64) {
+    let handler = l.ast.ex(id);
+    let h = l.ast.handler(handler.a);
+    let clause = l.ast.clause(h.return_clause);
+    if clause.pattern_count != 1 {
+        return;
+    }
+    let mut items = ChunkSeq::new[u64]();
+    items.push(LET_STATEMENT);
+    items.push(l.ast.x(clause.pattern_start));
+    items.push(h.body);
+    let block = block_of(inout l.ast, handler, in items, clause.body);
+    let _ = l.ast.exs.try_set(id, block);
+}
+
 // Whether every expression that names the function `fi` calls it, in the
 // handled body `root` or in a `reached` function.
 fn called_only_from(
@@ -1684,10 +1702,8 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
     }
     // An operation's `inout` argument is lent to the clause, which a clause
     // function does and a clause expanded at the perform does not.
-    if !calls_itself
-        && !lends(in l, index)
-        && !expands_widely(inout l, h.body, in locals, effect.name)
-    {
+    let lent = lends(in l, index);
+    if !calls_itself && !lent && !expands_widely(inout l, h.body, in locals, effect.name) {
         return;
     }
     // A function that holds a handler is rewritten where it is, so only the
@@ -1804,8 +1820,8 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
             Option::None => {},
         }
     }
-    // A stateful handler is removed, so its body's performs call the clause
-    // functions too.
+    // A stateful handler is removed, and a lending one has no perform that
+    // could be expanded, so the body's performs call the clause functions too.
     let_through_without(inout l, h.body, effect.name, at);
     retarget(
         inout l,
@@ -1814,12 +1830,14 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
         in handled,
         in reached,
         in captures.as_slice(),
-        h.has_state,
+        h.has_state || lent,
     );
     if h.has_state {
         if let Option::Some(state) = captures.try_get(STATE_CAPTURE -% 1) {
             thread_state(inout l, id, state);
         }
+    } else if lent && raised == NONE32 {
+        drop_handler(inout l, id);
     }
     if raised != NONE32 {
         type_raises_under(inout l, h, in reached.as_slice());
