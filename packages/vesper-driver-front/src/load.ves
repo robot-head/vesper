@@ -102,7 +102,7 @@ use @vesper/vsys::module_dump::describe_refusal;
 use @vesper/vsys::module_error::ModuleError;
 use @vesper/vsys::module_parse::declares_sys_module;
 use @vesper/vsys::module_source::{SysMount, mount_of};
-use @vesper/vsys::module_target::{SysTarget, target_of as sys_target};
+use @vesper/vsys::module_target::{SysOs, SysTarget, target_of as sys_target};
 use self::VERIFICATION_FAILED;
 // `include_str` calls, expanded as the loader reads a module.
 use self::host::{HostSession};
@@ -618,13 +618,30 @@ fn refused_file(
     in written: Slice[u8],
     in why: Slice[u8],
 ) {
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    message.extend(in field);
-    message.extend(in " '".as_bytes());
-    message.extend(in written);
-    message.extend(in "': ".as_bytes());
-    message.extend(in why);
-    manifest_error(inout l, in shown, INVALID_PACKAGE, in message.as_slice());
+    refused_file_at(inout l, in shown, in field, in written, Option::None, in why);
+}
+
+fn refused_file_at(
+    inout l.{manifest_errors, manifest_json, manifest_text}: Ld,
+    in shown: Slice[u8],
+    in field: Slice[u8],
+    in written: Slice[u8],
+    line: Option[u64],
+    in why: Slice[u8],
+) {
+    let file = manifest_shown(in shown);
+    let start = begin_file_error(inout l.manifest_text, INVALID_PACKAGE);
+    l.manifest_text.extend(in field);
+    l.manifest_text.extend(in " '".as_bytes());
+    l.manifest_text.extend(in written);
+    l.manifest_text.extend(in "': ".as_bytes());
+    if let Option::Some(number) = line {
+        l.manifest_text.extend(in "line ".as_bytes());
+        put_line(inout l.manifest_text, number);
+        l.manifest_text.extend(in ": ".as_bytes());
+    }
+    l.manifest_text.extend(in why);
+    end_file_error(inout l, in file.as_slice(), INVALID_PACKAGE, start);
 }
 
 // The first pinned layout of the `.vasm` file `source` that differs from its
@@ -683,8 +700,14 @@ fn library_text(
         }
     }
     if !lowered.ok {
-        let why = line_message(lowered.line, in lowered.message.as_slice());
-        refused_file(inout l, in shown, in field.as_bytes(), in written, in why.as_slice());
+        refused_file_at(
+            inout l,
+            in shown,
+            in field.as_bytes(),
+            in written,
+            Option::Some(lowered.line),
+            in lowered.message.as_slice(),
+        );
         return false;
     }
     if selected && l.tests {
@@ -701,15 +724,6 @@ fn library_text(
     }
     library = lowered.library;
     true
-}
-
-fn line_message(line: u64, in detail: Slice[u8]) -> ChunkSeq[u8] {
-    let mut why = ChunkSeq::new[u8]();
-    why.extend(in "line ".as_bytes());
-    put_line(inout why, line);
-    why.extend(in ": ".as_bytes());
-    why.extend(in detail);
-    why
 }
 
 fn put_line(inout o: ChunkSeq[u8], value: u64) {
@@ -754,12 +768,33 @@ fn file_error(
     in code: Str,
     in message: Slice[u8],
 ) {
-    l.manifest_errors = l.manifest_errors +% 1;
-    append_file_error(inout l.manifest_json, in file, in code.as_bytes(), in message);
-    l.manifest_text.extend(in "error[".as_bytes());
-    l.manifest_text.extend(in code.as_bytes());
-    l.manifest_text.extend(in "]: ".as_bytes());
+    let start = begin_file_error(inout l.manifest_text, code);
     l.manifest_text.extend(in message);
+    end_file_error(inout l, in file, code, start);
+}
+
+// Compose the message once in the human-readable output and borrow just
+// its bytes for the length-prefixed diagnostic stream.
+fn begin_file_error(inout text: ChunkSeq[u8], in code: Str) -> u64 {
+    text.extend(in "error[".as_bytes());
+    text.extend(in code.as_bytes());
+    text.extend(in "]: ".as_bytes());
+    text.len()
+}
+
+fn end_file_error(
+    inout l.{manifest_errors, manifest_json, manifest_text}: Ld,
+    in file: Slice[u8],
+    in code: Str,
+    start: u64,
+) {
+    l.manifest_errors = l.manifest_errors +% 1;
+    append_file_error(
+        inout l.manifest_json,
+        in file,
+        in code.as_bytes(),
+        in l.manifest_text[start..l.manifest_text.len()],
+    );
     l.manifest_text.extend(in " (".as_bytes());
     l.manifest_text.extend(in file);
     l.manifest_text.extend(in ")\n".as_bytes());
@@ -1447,7 +1482,7 @@ const STATIC_YES: u64 = 2;
 
 // Whether the mounted library `library` links statically; with `names`, its
 // type names go to package `pkg`'s foreign types.
-fn library_types(inout l: Ld, in library: Slice[u8], pkg: u64, names: bool) -> bool {
+fn library_types(inout l.{foreign, t}: Ld, in library: Slice[u8], pkg: u64, names: bool) -> bool {
     let Option::Some(facts) = mounted_facts(in library) else {
         return false;
     };
@@ -1493,6 +1528,18 @@ const WORD_PATH: u64 = 2;
 const WORD_VISIBILITY: u64 = 4;
 const WORD_ISOLATION: u64 = 6;
 const WASI_TRIPLE: Str = "wasm32-wasip2";
+
+// WASI mounts have their own target even when the compiler itself runs as
+// a component and has no native descriptor. Use the same selection as src/.
+fn sys_module_target(wasi: bool, host: u64) -> Option[SysTarget] {
+    if wasi {
+        sys_target(in WASI_TRIPLE)
+    } else if host == no_target() {
+        Option::None
+    } else {
+        sys_target(in target_triple(host))
+    }
+}
 
 // The range of `m.pool` that words `at` and `at + 1` of `m.modules` name.
 fn module_text(in m: LoadedManifest, at: u64) -> ChunkSeq[u8] {
@@ -1879,17 +1926,12 @@ fn mount_sys_modules(
             refused_file(inout l, in shown, in field.as_slice(), in ps, in message);
             continue;
         }
-        if l.host == no_target() {
-            continue;
-        }
-        let triple = if l.wasi {
-            WASI_TRIPLE
-        } else {
-            target_triple(l.host)
-        };
-        let target = match sys_target(triple) {
+        let target = match sys_module_target(l.wasi, l.host) {
             Option::Some(t) => t,
             Option::None => {
+                if !l.wasi && l.host == no_target() {
+                    continue;
+                }
                 let message = NO_MODULE_TARGET.as_bytes();
                 refused_file(inout l, in shown, in field.as_slice(), in ps, in message);
                 continue;
@@ -4977,16 +5019,15 @@ fn has_module(in modules: ChunkSeq[u64], m: u64) -> bool {
     false
 }
 
-// This is the exact source of the selected module before sugar expansion.
-// Require the authored bytes from this exact load. The diagnostic-only
-// include map never authorizes a contract, sugar or edit overlay.
+// Require the authored bytes from this exact load. Includes run before
+// sugar expansion. Their diagnostic-only map never authorizes an overlay.
 fn lint_source_matches_at(in l: Ld, in g: Sg, m: u64, in expected: Slice[u8]) -> bool {
     if m >= l.mods.len() / MODULE {
         return false;
     }
     let r = w(in g.row_of.as_slice(), m);
     if !l.lint_includes.is_empty() {
-        return r == NO_ROW && eq(in l.lint_authored.as_slice(), in expected);
+        return m == l.lint_module && eq(in l.lint_authored.as_slice(), in expected);
     }
     if r != NO_ROW {
         return same_text(
@@ -5124,10 +5165,11 @@ fn possible_reexport(in text: Slice[u8]) -> bool {
 fn catalog_has_reverse_surface(inout catalog: Ld, in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let selected = target_source_directory(in catalog, in dir);
     let source_dir = join(in dir, in selected.as_slice(), catalog.windows);
-    let mut paths = ChunkSeq::new[u8]();
-    let mut path_ends = ChunkSeq::new[u64]();
-    let mut rels = ChunkSeq::new[u8]();
-    let mut rel_ends = ChunkSeq::new[u64]();
+    // The package walk can reuse these buffers if the probe finds sugar.
+    let mut paths = take_vector[u8](inout catalog.work.bytes);
+    let mut path_ends = take_vector[u64](inout catalog.work.words);
+    let mut rels = take_vector[u8](inout catalog.work.bytes);
+    let mut rel_ends = take_vector[u64](inout catalog.work.words);
     walk(
         inout catalog,
         in source_dir.as_slice(),
@@ -5138,54 +5180,69 @@ fn catalog_has_reverse_surface(inout catalog: Ld, in dir: Slice[u8]) -> bool eff
         inout rels,
         inout rel_ends,
     );
-    if catalog.failed {
+    let mut found = false;
+    if !catalog.failed {
+        let mut start: u64 = 0;
+        for end in path_ends.as_slice() {
+            // Only the verdict escapes. Release the source, tokens and
+            // reverse patterns before looking at the next module.
+            let scratch = stage2_heap_mark();
+            found = file_has_reverse_surface(in paths[start..end], catalog.max_src);
+            stage2_heap_reset(scratch);
+            if found {
+                break;
+            }
+            start = end;
+        }
+    }
+    return_vector[u64](inout catalog.work.words, sink rel_ends);
+    return_vector[u8](inout catalog.work.bytes, sink rels);
+    return_vector[u64](inout catalog.work.words, sink path_ends);
+    return_vector[u8](inout catalog.work.bytes, sink paths);
+    found
+}
+
+fn file_has_reverse_surface(in path: Slice[u8], max_src: u64) -> bool eff [Ffi[StdFs]] {
+    let source = handle Fail[IoError] in {
+        read_path_limit(in path, inc(max_src))
+    } with {
+        return text => text,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if source.is_empty() || source.len() > max_src {
         return false;
     }
-    let mut start: u64 = 0;
-    for i in 0..path_ends.len() {
-        let end = w(in path_ends.as_slice(), i);
-        let source = handle Fail[IoError] in {
-            read_path_limit(in paths[start..end], inc(catalog.max_src))
-        } with {
-            return text => text,
-            raise(_e, _) => ChunkSeq::new[u8](),
-        };
-        start = end;
-        if source.is_empty() || source.len() > catalog.max_src {
-            continue;
-        }
-        // A re-export can contain comments or arbitrary trivia between
-        // pub and use. Inspect actual import spans before loading its graph.
-        if !contains(in source.as_slice(), in "sugar".as_bytes())
-            && !possible_reexport(in source.as_slice())
-        {
-            continue;
-        }
-        if let Option::Some(surface) = inspect_module_sugars(in source, false) {
-            for edge in surface.imports.as_slice() {
-                let keyword = "pub".as_bytes();
-                let keyword_end = edge.start +% keyword.len();
-                if keyword_end <= edge.target_start
-                    && eq(in source[edge.start..keyword_end], in keyword)
-                    && b(in source.as_slice(), edge.target_start) == PACKAGE_SCOPE_MARKER
-                {
-                    return true;
-                }
+    // A re-export can contain comments or arbitrary trivia between
+    // pub and use. Inspect actual import spans before loading its graph.
+    if !contains(in source.as_slice(), in "sugar".as_bytes())
+        && !possible_reexport(in source.as_slice())
+    {
+        return false;
+    }
+    if let Option::Some(surface) = inspect_module_sugars(in source, false) {
+        for edge in surface.imports.as_slice() {
+            let keyword = "pub".as_bytes();
+            let keyword_end = edge.start +% keyword.len();
+            if keyword_end <= edge.target_start
+                && eq(in source[edge.start..keyword_end], in keyword)
+                && b(in source.as_slice(), edge.target_start) == PACKAGE_SCOPE_MARKER
+            {
+                return true;
             }
-            for d in 0..surface.declarations.len() {
-                let decl = match surface.declarations.try_get(d) {
-                    Option::Some(value) => value,
-                    Option::None => continue,
-                };
-                if decl.public {
-                    let declaration = copy(
-                        in source.as_slice(),
-                        decl.declaration_start,
-                        decl.declaration_end,
-                    );
-                    if reverse_declaration_checked_candidate_supported(in declaration) {
-                        return true;
-                    }
+        }
+        for d in 0..surface.declarations.len() {
+            let decl = match surface.declarations.try_get(d) {
+                Option::Some(value) => value,
+                Option::None => continue,
+            };
+            if decl.public {
+                let declaration = copy(
+                    in source.as_slice(),
+                    decl.declaration_start,
+                    decl.declaration_end,
+                );
+                if reverse_declaration_checked_candidate_supported(in declaration) {
+                    return true;
                 }
             }
         }
@@ -5204,6 +5261,7 @@ fn append_lint_catalog(
     in caller_helpers: ChunkSeq[SugarHelperPath],
     inout result.{candidates}: LintSugarGraph,
 ) eff [Ffi[StdFs]] {
+    let scratch = stage2_heap_mark();
     let os = copy(in l.os.as_slice(), 0, l.os.len());
     let mut catalog = new_ld(l.wasi, false, sink os, l.windows);
     catalog.host = l.host;
@@ -5213,6 +5271,8 @@ fn append_lint_catalog(
     catalog.standard_root_known = true;
     catalog.standard_root.extend(in l.standard_root.as_slice());
     if !catalog_has_reverse_surface(inout catalog, in dir) {
+        // No graph has reached the host session or the caller yet.
+        stage2_heap_reset(scratch);
         return;
     }
     let shown = if l.windows {
@@ -5257,17 +5317,64 @@ fn append_lint_catalog(
     if !has_sugar {
         return;
     }
+    // Host session updates from loading the package must survive. Only
+    // the exported candidates escape the two assemblies below.
+    let base = stage2_heap_mark();
+    let mut fresh = ChunkSeq::new[PackageSugarCandidate]();
+    collect_catalog_exports(
+        sink catalog,
+        in name,
+        dev_version.is_empty(),
+        in caller_helpers,
+        inout fresh,
+    );
+    let kept = compact_catalog_exports(base, sink fresh);
+    if result.candidates.is_empty() {
+        result.candidates = kept;
+    } else {
+        push_candidates(inout result.candidates, in kept);
+    }
+}
+
+fn compact_catalog_exports(
+    base: u64,
+    sink fresh: ChunkSeq[PackageSugarCandidate],
+) -> ChunkSeq[PackageSugarCandidate] {
+    if base == NO_HEAP_MARK {
+        return fresh;
+    }
+    let top = stage2_heap_mark();
+    let mut high = ChunkSeq::with_capacity[PackageSugarCandidate](fresh.len());
+    push_candidates(inout high, in fresh);
+    let need = stage2_heap_mark() -% top;
+    if need > (top -% base) {
+        return high;
+    }
+    // Both deep copies allocate exactly the same storage. The second
+    // finishes below the first, including nested helper alias paths.
+    stage2_heap_reset(base);
+    let mut kept = ChunkSeq::with_capacity[PackageSugarCandidate](high.len());
+    push_candidates(inout kept, in high);
+    kept
+}
+
+fn collect_catalog_exports(
+    sink loaded: Ld,
+    in name: Slice[u8],
+    standard: bool,
+    in caller_helpers: ChunkSeq[SugarHelperPath],
+    inout candidates: ChunkSeq[PackageSugarCandidate],
+) {
+    let mut catalog = loaded;
     let graph = assembly_input(in catalog);
-    let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), NO_TESTS_PACKAGE);
-    let failed = assembly_failed_modules(in assembly);
+    let failed = unparsed_modules(in graph.as_slice());
     let mut sugars = sugar_graph(catalog.mods.len() / MODULE);
     let expanded = match expand_graph_sugar(inout catalog, in failed, inout sugars) {
         Option::Some((expanded, _, _)) => expanded,
         Option::None => return,
     };
-    if !expanded.is_empty() {
-        assembly = assembly_begin_tests_bytes(in expanded.as_slice(), NO_TESTS_PACKAGE);
-    }
+    let bytes = if expanded.is_empty() { graph } else { expanded };
+    let mut assembly = assembly_begin_tests_bytes(in bytes.as_slice(), NO_TESTS_PACKAGE);
     if assembly_parse_errors(in assembly) != 0 {
         return;
     }
@@ -5298,16 +5405,16 @@ fn append_lint_catalog(
             in declaration,
             in caller_helpers,
         );
-        result.candidates.push(PackageSugarCandidate {
+        candidates.push(PackageSugarCandidate {
             name: copy(in sugar, 0, sugar.len()),
             declaration,
             import_path: path,
-            tier: if dev_version.is_empty() {
+            tier: if standard {
                 PackageSugarTier::StdPrelude
             } else {
                 PackageSugarTier::DevDep
             },
-            standard: dev_version.is_empty(),
+            standard,
             helper_aliases: aliases,
         });
     }
@@ -5503,6 +5610,48 @@ fn discover_dev_catalog(
     }
 }
 
+// A unit-test load combines the test items and the production module. An
+// edge added for the former cannot satisfy an import in the latter. Check
+// actual use targets with test items erased, including grouped imports and
+// public re-exports, before making that edge visible to sugar resolution.
+fn production_imports(in bytes: Slice[u8], in name: Slice[u8]) -> bool {
+    if !contains(in bytes, in name) {
+        return false;
+    }
+    let source = copy(in bytes, 0, bytes.len());
+    let Option::Some(surface) = inspect_module_sugars(in source, false) else {
+        return true;
+    };
+    for span in surface.imports.as_slice() {
+        let end = span.target_start +% name.len();
+        if end <= span.end
+            && eq(in bytes[span.target_start..end], in name)
+            && (end == span.end || !standard_name_byte(b(in bytes, end)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn conflicts_with_production(in l: Ld, in name: Slice[u8]) -> bool {
+    for module in 0..l.mods.len() / MODULE {
+        if !module_tests(in l, module) {
+            continue;
+        }
+        let file = file_of(in l, module);
+        let start = file_field(in l, file, FILE_TEXT);
+        let end = file_field(in l, file, FILE_TEXT_END);
+        let scratch = stage2_heap_mark();
+        let conflict = production_imports(in l.t[start..end], in name);
+        stage2_heap_reset(scratch);
+        if conflict {
+            return true;
+        }
+    }
+    false
+}
+
 // Add only explicit direct development edges, only to an active test
 // load. The production loader never sees these packages or their imports.
 fn load_dev_edges(inout s: HostSession, inout l: Ld, in root_dir: Slice[u8]) -> bool
@@ -5511,6 +5660,9 @@ fn load_dev_edges(inout s: HostSession, inout l: Ld, in root_dir: Slice[u8]) -> 
         return false;
     };
     for dep in deps.as_slice() {
+        if conflicts_with_production(in l, in dep.name.as_slice()) {
+            return false;
+        }
         let dir = dep.dir.as_slice();
         let shown = if l.windows {
             win_to_zero(in dir)
@@ -5536,6 +5688,18 @@ fn load_dev_edges(inout s: HostSession, inout l: Ld, in root_dir: Slice[u8]) -> 
     true
 }
 
+// is_lint_suite establishes the canonical parent. Open its final component
+// through the package root the caller supplied. A relative WASI mount can
+// read that spelling even when the canonical absolute path is not preopened.
+fn suite_source_path(in root: Slice[u8], in file: Slice[u8], windows: bool,) -> ChunkSeq[u8] {
+    let mut name = file.len();
+    while name != 0 && !is_sep(b(in file, name -% 1), windows) {
+        name = name -% 1;
+    }
+    let dir = join(in root, in "tests".as_bytes(), windows);
+    join(in dir.as_slice(), in file[name..file.len()], windows)
+}
+
 // Build the same visibility boundary as a loose Anvil consumer. The
 // host is a dependency, never the owner of the suite's declarations.
 fn load_suite(
@@ -5546,7 +5710,8 @@ fn load_suite(
     in file: Slice[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let budget = l.lint_source_budget;
-    let source = read_text_with_budget(inout l, in file, budget);
+    let path = suite_source_path(in root, in file, l.windows);
+    let source = read_text_with_budget(inout l, in path.as_slice(), budget);
     if l.failed {
         return false;
     }
@@ -5618,21 +5783,27 @@ fn lint_graph_at(
     // including per-target .vsys imports and statically linked objects.
     // Their presence alone neither uses nor invalidates a host capability.
     result.manifest.extend(in l.lint_manifest.as_slice());
-    if !l.lint_includes.is_empty() {
-        let file = file_of(in l, caller);
-        result.included_text = tx(
-            in l,
-            file_field(in l, file, FILE_TEXT),
-            file_field(in l, file, FILE_TEXT_END),
-        );
+    let caller_row = w(in g.row_of.as_slice(), caller);
+    if caller == l.lint_module && !l.lint_includes.is_empty() {
+        // The include sites address the input to sugar expansion. Its
+        // original row survives even when the file owns an expansion.
+        result.included_text = if caller_row == NO_ROW {
+            tx(in l, file_field(in l, file, FILE_TEXT), file_field(in l, file, FILE_TEXT_END),)
+        } else {
+            tx(in l, sm_field(in g, caller_row, SM_TEXT), sm_field(in g, caller_row, SM_TEXT_END),)
+        };
         result.include_sites.extend(in l.lint_includes.as_slice());
     }
     if g.decls.is_empty() {
         return Option::Some(result);
     }
     let horizon = assembly_sugar_horizon(inout assembly, wrapping_u32(caller));
-    let caller_row = w(in g.row_of.as_slice(), caller);
     if caller_row != NO_ROW {
+        // Keep the map of this checked expansion. A later lint round can
+        // still inspect copied source after an earlier fold changed offsets.
+        if let Option::Some(rows) = g.maps.try_get(caller_row) {
+            result.sugar_map.extend(in rows.as_slice());
+        }
         let first = sm_field(in g, caller_row, SM_FIRST_DECL);
         let count = sm_field(in g, caller_row, SM_DECLS);
         for d in first..(first +% count) {
@@ -5886,6 +6057,62 @@ pub fn editor_sys_triple() -> Str {
 }
 
 test {
+    fn test_suite_keeps_the_package_mount_for_reads() -> bool {
+        let file = "/demo/tests/one.ves".as_bytes();
+        let path = suite_source_path(in "demo".as_bytes(), in file, false);
+        let absolute = suite_source_path(in "/demo".as_bytes(), in file, false);
+        path.as_slice().eq(in "demo/tests/one.ves".as_bytes()) && absolute.as_slice().eq(in file)
+    }
+
+    fn test_development_edge_cannot_satisfy_a_production_use() -> bool {
+        let name = "@demo/dev".as_bytes();
+        let tests = "use @demo/dev-extra::other; // use @demo/dev::run;\ntest { use @demo/dev::run; fn t() { run(); } }";
+        !production_imports(in tests.as_bytes(), in name)
+            && production_imports(in "use @demo/dev::run as once;".as_bytes(), in name)
+            && production_imports(
+                in "pub /* API */ use @demo/dev::{run, stop};".as_bytes(),
+                in name
+            )
+    }
+
+    fn test_manifest_message_and_stream_share_the_complete_refusal() -> bool {
+        let mut file = new_ld(false, false, ChunkSeq::new[u8](), false);
+        let mut expected = new_ld(false, false, ChunkSeq::new[u8](), false);
+        let path = "pkg".as_bytes();
+        let field = "module".as_bytes();
+        let name = "lib.ves".as_bytes();
+        let why = "invalid token".as_bytes();
+        refused_file(inout file, in path, in field, in name, in why);
+        refused_file_at(inout file, in path, in field, in name, Option::Some(123), in why);
+        manifest_error(
+            inout expected,
+            in path,
+            INVALID_PACKAGE,
+            in "module 'lib.ves': invalid token".as_bytes()
+        );
+        manifest_error(
+            inout expected,
+            in path,
+            INVALID_PACKAGE,
+            in "module 'lib.ves': line 123: invalid token".as_bytes()
+        );
+        file.manifest_errors == 2
+            && file.manifest_text.as_slice().eq(in expected.manifest_text.as_slice())
+            && file.manifest_json.as_slice().eq(in expected.manifest_json.as_slice())
+    }
+
+    fn test_wasi_mount_does_not_require_a_native_host_descriptor() -> bool {
+        let host = selected_vsys_target(no_target(), true, true, in WASI_TRIPLE.as_bytes());
+        let mounted = match sys_module_target(true, host) {
+            Option::Some(target) => target.os == SysOs::YoWasip2,
+            Option::None => false,
+        };
+        mounted && match sys_module_target(false, host) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
     fn test_descriptor_target_matches_source_and_bridge() -> bool {
         let empty = "".as_bytes();
         let macos = "aarch64-apple-darwin".as_bytes();
@@ -5895,7 +6122,7 @@ test {
             && eq(in target_triple(explicit).as_bytes(), in macos)
             && selected_vsys_target(3, false, false, in empty) == 3
             && selected_vsys_target(no_target(), false, false, in empty) == no_target()
-            && selected_vsys_target(no_target(), true, true, in "wasm32-wasip2".as_bytes())
+            && selected_vsys_target(no_target(), true, true, in WASI_TRIPLE.as_bytes())
                 == no_target()
     }
 }
@@ -6810,8 +7037,9 @@ fn read_graph_internal(
     } else {
         let _ = package(inout s, inout l, in input, in shown.as_slice());
     }
+    // Unit execution and lint replay must resolve the same test imports.
+    // The lint source budget does not determine dependency visibility.
     if include_tests
-        && source_budget != 0
         && !l.failed
         && l.manifest_errors == 0
         && !load_dev_edges(inout s, inout l, in input)
@@ -6930,7 +7158,7 @@ struct ModuleSugars {
 
 pub struct LintPackageSugarCatalog {
     modules: ChunkSeq[ModuleSugars],
-    std_candidates: ChunkSeq[PackageSugarCandidate],
+    shared_candidates: ChunkSeq[PackageSugarCandidate],
 }
 
 fn normalize_catalog_display_path(in path: Slice[u8]) -> ChunkSeq[u8] {
@@ -7042,9 +7270,13 @@ pub fn load_lint_package_sugar_catalog(
         return Option::None;
     }
     load_standard_root(inout l);
-    let mut std_graph = empty_lint_sugar_graph();
+    let mut shared = empty_lint_sugar_graph();
     let empty_helpers = ChunkSeq::new[SugarHelperPath]();
-    discover_standard_catalog(inout s, in l, in empty_helpers, inout std_graph);
+    discover_standard_catalog(inout s, in l, in empty_helpers, inout shared);
+    // The indexed report uses the same development catalog as per-file
+    // replay. These candidates retain their DevDep tier: only the active
+    // test planner can consider them. No production edge is added here.
+    discover_dev_catalog(inout s, in l, in root, in empty_helpers, inout shared);
     let mut modules = ChunkSeq::new[ModuleSugars]();
     for m in 0..l.mods.len() / MODULE {
         let f = file_of(in l, m);
@@ -7057,7 +7289,7 @@ pub fn load_lint_package_sugar_catalog(
             modules.push(module_sugars(in l, in sugars, inout assembly, m, sink path));
         }
     }
-    Option::Some(LintPackageSugarCatalog { modules, std_candidates: std_graph.candidates })
+    Option::Some(LintPackageSugarCatalog { modules, shared_candidates: shared.candidates })
 }
 
 fn module_sugars(
@@ -7114,11 +7346,11 @@ pub fn copy_lint_package_sugar_catalog(
             candidates,
         });
     }
-    let mut std_candidates = ChunkSeq::with_capacity[PackageSugarCandidate](
-        catalog.std_candidates.len()
+    let mut shared_candidates = ChunkSeq::with_capacity[PackageSugarCandidate](
+        catalog.shared_candidates.len()
     );
-    push_candidates(inout std_candidates, in catalog.std_candidates);
-    LintPackageSugarCatalog { modules, std_candidates }
+    push_candidates(inout shared_candidates, in catalog.shared_candidates);
+    LintPackageSugarCatalog { modules, shared_candidates }
 }
 
 const STAGE2_OVERRIDE_SEGMENT: Str = "/stage2-override/";
@@ -7162,6 +7394,6 @@ pub fn module_lint_sugar_graph(
     {
         return Option::None;
     }
-    push_candidates(inout result.candidates, in catalog.std_candidates);
+    push_candidates(inout result.candidates, in catalog.shared_candidates);
     Option::Some(result)
 }

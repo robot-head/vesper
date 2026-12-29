@@ -3002,7 +3002,7 @@ fn loans_overlap_across(
     let mut base_a: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut base_b: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     // An interval view (`s.f[lo..hi]`) loans its base place plus a segment
-    // (`seq_view_place`), and a whole sequence view (`s.f.as_slice()`) loans
+    // (`seq_view_place`), and a whole view (`s.f.as_slice()`, `s.f.as_str()`) loans
     // the field it is called on: another field path of the binding stays free.
     let root_a = field_chain(
         in ck,
@@ -5644,12 +5644,32 @@ fn loop_spans(in ck: Ck, e: u32) -> u64 {
 // Whether no path the projection `pi` declares overlaps the field place
 // `place`: a binding lent to such a parameter keeps `place` to the caller.
 fn lends_elsewhere(in ck: Ck, in proj: Projections, pi: u64, place: u32) -> bool {
-    let mut fields = ChunkSeq::new[u32]();
-    if field_chain(in ck, place, inout fields) == NONE32 || fields.is_empty() {
+    let Option::Some(parameter) = proj.params.try_get(pi) else {
+        return false;
+    };
+    if parameter.count == 0 || field_root(in ck, place) == NONE32 || ck.ex_kind(place) != E_FIELD {
         return false;
     }
-    for k in 0..path_count(in proj, pi) {
-        if overlaps(in declared_path(in proj, pi, k), in fields) {
+    // Walk back to the root, comparing only the shared depth with
+    // each declared path. A prefix in either direction overlaps.
+    let depth = field_depth(in ck, place);
+    for k in 0..parameter.count {
+        let Option::Some(path) = proj.paths.try_get(parameter.first +% k) else {
+            return false;
+        };
+        let mut at = place;
+        let mut i = depth;
+        let mut apart = false;
+        while i > 0 {
+            i = i -% 1;
+            let field = ck.ex(at);
+            if i < path.len && field.y != u32_at(in proj.syms, path.at +% i) {
+                apart = true;
+                break;
+            }
+            at = field.x;
+        }
+        if !apart {
             return false;
         }
     }
@@ -5723,7 +5743,12 @@ fn scalar_copy_argument(inout ck: Ck, in uses: NameUses, call: Ex, root: u32, us
 // loop's body (E0301): the loop holds the place until it leaves. A sugared
 // `inout` element path lends its sequence to the rest of its call the same way.
 // An assignment through one holds its value already.
-fn element_loop_findings(inout ck: Ck, in uses: NameUses, inout found: ChunkSeq[FailUnwind]) {
+fn element_loop_findings(
+    inout ck: Ck,
+    in proj: Projections,
+    in uses: NameUses,
+    inout found: ChunkSeq[FailUnwind]
+) {
     let mut lent = take_vector[u32](inout ck.work.ids);
     let mut path = take_vector[u32](inout ck.work.ids);
     for i in 0..ck.exs.len() {
@@ -5774,8 +5799,11 @@ fn element_loop_findings(inout ck: Ck, in uses: NameUses, inout found: ChunkSeq[
             let at = mention_place(in ck, used);
             path.clear();
             place_of(in ck, at, inout path);
-            // A disjoint field of the binding is no access of the place.
-            if !paths_overlap(in path, in lent) {
+            // A call can borrow a disjoint field by projecting the
+            // whole argument, just as in a try_get_mut arm.
+            if !paths_overlap(in path, in lent)
+                || (at == used && passed_elsewhere(in ck, in proj, place, used))
+            {
                 continue;
             }
             let span = ck.ex(at);
@@ -6300,11 +6328,10 @@ fn names_binding_overlapping(
 // Whether the field paths `a` and `b` of one binding part below their first
 // field (`x.state.src` and `x.state.maps`), neither a prefix of the other.
 fn separate_fields(in ck: Ck, a: u32, b: u32) -> bool {
-    let mut left = ChunkSeq::new[u32]();
-    let mut right = ChunkSeq::new[u32]();
-    field_chain(in ck, a, inout left) != NONE32
-        && field_chain(in ck, b, inout right) != NONE32
-        && !paths_overlap(in left, in right)
+    // An unknown root alone is never evidence of separation.
+    field_root(in ck, a) != NONE32
+        && field_root(in ck, b) != NONE32
+        && overlapping_root(in ck, a, b) == NONE32
 }
 
 // Whether a closure inside `start..end` captures the binding named `root`. A
@@ -8984,7 +9011,7 @@ pub fn maybe_ownership_error(
     // Projections of parameters (E0300, E0304). The use maps are built once
     // for every projected parameter.
     let uses = name_uses(in ck);
-    element_loop_findings(inout ck, in uses, inout unwinds);
+    element_loop_findings(inout ck, in proj, in uses, inout unwinds);
     let mut selectors = take_vector[u64](inout ck.work.words);
     let mut projected = false;
     for i in 0..ck.params.len() {

@@ -29,12 +29,13 @@ const BINARY_WORDS: u64 = 3;
 const LITERAL_WORDS: u64 = 3;
 const UNARY_WORDS: u64 = 2;
 const WIDEN_U64: Str = "widen_u64";
-const CALL_WORDS: u64 = 8;
 const CALL_ARG: u64 = 3;
-const CALL_TYPE_COUNT: u64 = 6;
-const CALL_CAPABILITY: u64 = 7;
 const CALL_HEADER_WORDS: u64 = 4;
 const ARGUMENT_WORDS: u64 = 4;
+const RAISE_WORDS: u64 = CALL_HEADER_WORDS + ARGUMENT_WORDS;
+const RAISE_TYPES: u64 = RAISE_WORDS - 1;
+const RAISE_TYPE_COUNT: u64 = RAISE_TYPES - 1;
+const RAISE_OPERATION: Str = "Fail::raise";
 const ARGUMENT_VALUE: u64 = 1;
 const ARGUMENT_ROOT: u64 = 2;
 const ARGUMENT_PATH: u64 = 3;
@@ -339,6 +340,52 @@ fn result_match_target(in l: L, at: u64, count: u64, ok: bool) -> Option[u64] {
 
 fn word_type(in l: L, ty: u32) -> bool {
     self::place_word::typed_width(in l, widen_u64(ty)) == WORD_BITS
+}
+
+// A standard errdefer expansion catches and re-raises an unlabelled
+// Fail. Lowering can record its inferred error type before the capability
+// word. Check that instance against the handler or escaping effect.
+fn unlabelled_raise(
+    in l: L,
+    in src: Slice[u8],
+    in layout: Layout,
+    inst: InstRow,
+    caught: bool
+) -> bool {
+    let at = inst.a;
+    let count = at +% RAISE_TYPE_COUNT;
+    if inst.op != Op::Call
+        || (inst.n != RAISE_WORDS && inst.n != RAISE_WORDS +% 1)
+        || l.program.tag(at) != Tag::Name
+        || !l.ctx.names.spells(wrapping_u32(l.program.op(at)), in RAISE_OPERATION.as_bytes())
+        || l.program.tag(at +% 1) != Tag::Raw
+        || l.program.op(at +% 1) != 1
+        || l.program.tag(at +% CALL_ARG) != Tag::Value
+        || l.program.tag(count) != Tag::Raw
+        || l.program.op(count) != inst.n -% RAISE_WORDS
+    {
+        return false;
+    }
+    let types = at +% RAISE_TYPES;
+    let capability = types +% l.program.op(count);
+    if l.program.tag(capability) != Tag::OptName || l.program.op(capability) != 0 {
+        return false;
+    }
+    if inst.n == RAISE_WORDS {
+        return true;
+    }
+    let ty = l.program.op(types);
+    if l.program.tag(types) != Tag::Type || ty >= l.ctx.types.nodes.len() {
+        return false;
+    }
+    if caught || layout.scalar_error {
+        return word_type(in l, wrapping_u32(ty));
+    }
+    let Option::Some(marker) = layout.marker else {
+        return false;
+    };
+    let node = l.ctx.types.node(wrapping_u32(ty));
+    node.kind == TyKind::Named && node.n == 0 && named(in l, widen_u64(node.name), in src, marker)
 }
 
 fn never_type(in l: L, ty: u32) -> bool {
@@ -1405,13 +1452,7 @@ fn walk(
                 result: Value::Unit,
             });
             Value::Unit
-        } else if inst.op == Op::Call
-            && inst.n == CALL_WORDS
-            && l.ctx.names.spells(wrapping_u32(root), in "Fail::raise".as_bytes())
-            && l.program.op(first) == 1
-            && l.program.op(at +% CALL_TYPE_COUNT) == 0
-            && l.program.op(at +% CALL_CAPABILITY) == 0
-        {
+        } else if unlabelled_raise(in l, in src, in layout, inst, cursor.caught) {
             let error = match register(in state, l.program.op(at +% CALL_ARG)) {
                 Value::Marker => {
                     if layout.scalar_error || cursor.caught {
@@ -1700,4 +1741,24 @@ pub fn check_with_receipts(
             result: ResultKind::ReturnsUnit,
         },
     )
+}
+
+test {
+    fn test_scalar_failure_keeps_the_payload_and_the_exceptional_frame() -> bool {
+        let ok = "fn step(inout value:u64, x:u64)->Unit eff [Fail[u64]] ensures value==x try_ensures Fail[u64](code) => value==x && code==x {value=x; if 0 < x { Fail::raise(x); } }";
+        let bad = "fn step(inout value:u64, x:u64)->Unit eff [Fail[u64]] ensures value==x try_ensures Fail[u64](code) => value==x && code==0 {value=x; if 0 < x { Fail::raise(x); } }";
+        let mismatch = "fn step(inout value:u64, x:u64)->Unit eff [Fail[u64]] ensures value==x try_ensures Fail[u32](code) => value==x && code==x {value=x; if 0 < x { Fail::raise(x); } }";
+        self::check_boolean_file(in ok, self::DEFAULT_SEARCH_BUDGET) == VERIFIED
+            && self::check_boolean_file(in bad, self::DEFAULT_SEARCH_BUDGET)
+                == @vesper/coma::contract::REFUTED
+            && self::check_boolean_file(in mismatch, self::DEFAULT_SEARCH_BUDGET) == INVALID
+    }
+
+    fn test_marker_failure_preserves_writes() -> bool {
+        let ok = "copy struct Cell { value:u64 } copy struct Fault {} fn keep(inout c:Cell, x:u64)->Unit eff [Fail[Fault]] ensures c.value==x try_ensures Fail[Fault](_) => c.value==x {c.value=x; if 0 < x { Fail::raise(Fault {}); } }";
+        let bad = "copy struct Cell { value:u64 } copy struct Fault {} fn keep(inout c:Cell, x:u64)->Unit eff [Fail[Fault]] ensures c.value==x try_ensures Fail[Fault](_) => c.value==0 {c.value=x; if 0 < x { Fail::raise(Fault {}); } }";
+        self::check_boolean_file(in ok, self::DEFAULT_SEARCH_BUDGET) == VERIFIED
+            && self::check_boolean_file(in bad, self::DEFAULT_SEARCH_BUDGET)
+                == @vesper/coma::contract::REFUTED
+    }
 }

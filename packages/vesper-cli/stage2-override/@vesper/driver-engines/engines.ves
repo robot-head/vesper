@@ -52,6 +52,7 @@ use @vesper/lint-engine::{
     GeneratedSnapshot,
     LintDocument,
     MAX_SOURCE_BYTES,
+    ModuleRules,
     PolicyOrigin,
     SOURCE_LIMIT,
     anonymous_policy,
@@ -63,12 +64,13 @@ use @vesper/lint-engine::{
     lint_preflight_refusal,
     lint_prepare_manifest,
     lint_prepare_mapped_policy,
-    lint_prepare_module,
     lint_prepare_target_policy,
     lint_refusal,
     lint_report_limit,
     lint_verified_contracts_with_origin,
-    lint_wants_includes,
+    module_policy,
+    module_rules,
+    policy_origin,
     read_generated_ranges,
 };
 use @vesper/lint-engine::preflight::{preflight_verdict, standalone_graph_budget};
@@ -151,6 +153,7 @@ use @vesper/lsp-session::{
     sys_import_site,
     sys_module_request,
 };
+use @vesper/lsp-session::actions::checked_lexical_sugar;
 use @vesper/lsp::uri::{LOCAL_URI, local_uri_path, push_local_uri};
 use @vesper/stage2::{lint_override_dir, lint_override_fragment};
 use @vesper/test-engine::run_unit_tests;
@@ -167,7 +170,7 @@ use self::lint_package::{
     UNKNOWN_PERMISSIONS,
     batch_buffers,
     batch_layout,
-    clean_open_suite,
+    clean_open_module,
     compiler_paths,
     compiler_report,
     empty_compiler_graph,
@@ -431,11 +434,7 @@ pub fn lint_run(
             let full = join(in cwd.as_slice(), in name, windows);
             lossy(in full.as_slice())
         };
-        PolicyOrigin {
-            path: absolute,
-            explicit: has_config,
-            digest: blake3_hex(in config_text.as_bytes()),
-        }
+        policy_origin(sink absolute, has_config, sink blake3_hex(in config_text.as_bytes()))
     } else {
         anonymous_policy()
     };
@@ -677,10 +676,9 @@ pub fn lint_run(
                     in config_path.as_slice(),
                 ),
         };
-        if !lint_candidate_formats(in run.candidate.as_slice(), MAX_SOURCE_BYTES)
-            && (expected_expansion.is_empty()
-                || !lint_candidate_formats(in expected_expansion.as_slice(), MAX_SOURCE_BYTES))
-        {
+        // The expansion is evidence for the checker. Stylus must accept
+        // the authored surface that will be published.
+        if !lint_candidate_formats(in run.candidate.as_slice(), MAX_SOURCE_BYTES) {
             return lint_invalid(
                 json,
                 in "autofix candidate failed formatter verification",
@@ -788,17 +786,18 @@ copy struct ReportSize {
 
 fn read_batch_report(
     policy_only: bool,
+    rules: ModuleRules,
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
     in path: Slice[u8],
     json: bool,
     in config: Str,
-    in origin: PolicyOrigin,
+    in parent_policy: PolicyOrigin,
     in paths: Slice[u8],
     offset: u64,
     compiler_path: bool,
-    inout compiler: CompilerGraph,
+    in compiler: CompilerGraph,
     in batch: BatchBuffers,
     in retry: CompilerRetry,
     ordinal: u64,
@@ -814,6 +813,7 @@ fn read_batch_report(
     if refusal.found {
         return Result::Err(refusal.error);
     }
+    let origin = file_origin(in parent_policy, rules, in root, windows, in path, in source);
     let mut requested = false;
     // A read-only report plans no rewrite.
     let mut rewrites = false;
@@ -840,7 +840,7 @@ fn read_batch_report(
             in origin,
             in paths,
             offset,
-            inout compiler,
+            in compiler,
             false,
             false,
             batch.authority_complete,
@@ -1002,6 +1002,7 @@ fn normalize_batch_path(in raw: Slice[u8], windows: bool) -> ChunkSeq[u8] {
 
 fn lint_report_rounds(
     policy_only: bool,
+    rules: ModuleRules,
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
@@ -1012,7 +1013,7 @@ fn lint_report_rounds(
     in paths: Slice[u8],
     at: u64,
     compiler_path: bool,
-    inout compiler: CompilerGraph,
+    in compiler: CompilerGraph,
     inout buffers: BatchBuffers,
     inout retry: CompilerRetry,
     i: u64,
@@ -1022,6 +1023,7 @@ fn lint_report_rounds(
     while report.retry {
         report = match read_batch_report(
             policy_only,
+            rules,
             in root,
             in target,
             windows,
@@ -1032,7 +1034,7 @@ fn lint_report_rounds(
             in paths,
             at,
             compiler_path,
-            inout compiler,
+            in compiler,
             in buffers,
             in retry,
             i,
@@ -1067,9 +1069,10 @@ fn lint_compiler_fix_file(
     json: bool,
     in path: Slice[u8],
     in config_text: Str,
-    in origin: PolicyOrigin,
+    in parent_policy: PolicyOrigin,
+    rules: ModuleRules,
     in paths: Slice[u8],
-    inout compiler: CompilerGraph,
+    in compiler: CompilerGraph,
     semver_safe: bool,
     i: u64,
     inout at: u64,
@@ -1098,6 +1101,14 @@ fn lint_compiler_fix_file(
     if refusal.found {
         return lint_bytes(in refusal.error.as_slice());
     }
+    let origin = file_origin(
+        in parent_policy,
+        rules,
+        in root,
+        windows,
+        in path,
+        in original.bytes.as_slice(),
+    );
     let mut rewrites = false;
     let plan = compiler_report(
         in root,
@@ -1109,7 +1120,7 @@ fn lint_compiler_fix_file(
         in origin,
         in paths,
         at,
-        inout compiler,
+        in compiler,
         true,
         semver_safe,
         false,
@@ -1182,15 +1193,14 @@ fn lint_compiler_fix_file(
 // One source file of an ordinary or cross-module package autofix: plan it
 // and queue its edit. A non-empty result is the error to report.
 fn lint_fix_file(
-    has_sugar: bool,
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
     in path: Slice[u8],
     json: bool,
     in config_text: Str,
-    in origin: PolicyOrigin,
-    fix: bool,
+    in parent_policy: PolicyOrigin,
+    rules: ModuleRules,
     semver_safe: bool,
     cross_module: bool,
     i: u64,
@@ -1215,8 +1225,15 @@ fn lint_fix_file(
     if refusal.found {
         return lint_bytes(in refusal.error.as_slice());
     }
+    let origin = file_origin(
+        in parent_policy,
+        rules,
+        in root,
+        windows,
+        in path,
+        in original.bytes.as_slice(),
+    );
     if !lint_buffered_plan(
-        has_sugar,
         in root,
         in target,
         windows,
@@ -1225,7 +1242,6 @@ fn lint_fix_file(
         json,
         in config_text,
         in origin,
-        fix,
         semver_safe,
         file_readonly(original.id) != Option::None,
         inout buffers,
@@ -1253,6 +1269,7 @@ fn lint_fix_file(
         text.extend(in buffers.report.as_slice());
         reports.push(BatchReport {
             path: label,
+            origin,
             text,
             layout,
             denied: buffers.denied,
@@ -1282,14 +1299,11 @@ fn lint_fix_file(
         partial_files = partial_files +% 1;
     }
     append_batch_report(inout details, in path, in buffers.report.as_slice(), json, i);
-    if fix
-        && !buffers.candidate.is_empty()
+    if !buffers.candidate.is_empty()
         && !same(in original.bytes.as_slice(), in buffers.candidate.as_slice())
     {
         let scratch = stage2_heap_mark();
-        let formats = lint_candidate_formats(in buffers.candidate.as_slice(), MAX_SOURCE_BYTES)
-            || (!buffers.expansion.is_empty()
-                && lint_candidate_formats(in buffers.expansion.as_slice(), MAX_SOURCE_BYTES));
+        let formats = lint_candidate_formats(in buffers.candidate.as_slice(), MAX_SOURCE_BYTES);
         stage2_heap_reset(scratch);
         if !formats {
             return lint_message(in "autofix candidate failed formatter verification");
@@ -1440,14 +1454,12 @@ fn lint_batch(
             inout buffers,
         );
         kind = match retry {
-            PackagePaths::LintPathsSugar | PackagePaths::LintPathsOrdinary =>
-                PackagePaths::LintPathsCompiler,
+            PackagePaths::LintPathsOrdinary => PackagePaths::LintPathsCompiler,
             _ => retry,
         };
     }
-    let has_sugar = match kind {
-        PackagePaths::LintPathsCompiler | PackagePaths::LintPathsOrdinary => false,
-        PackagePaths::LintPathsSugar => true,
+    match kind {
+        PackagePaths::LintPathsCompiler | PackagePaths::LintPathsOrdinary => {},
         PackagePaths::LintPathsLoadFailed if !buffers.error.is_empty() =>
             return lint_invalid_bytes(json, in buffers.error.as_slice(), true, in config_path),
         PackagePaths::LintPathsAssemblyFailed =>
@@ -1551,6 +1563,7 @@ fn lint_batch(
     let mut denied = false;
     let mut partial_files: u64 = 0;
     let mut retry = empty_retry(!fix && kind != PackagePaths::LintPathsCompiler);
+    let rules = module_rules(in config_text, !policy_only && selected.is_empty());
     // Prefer one shared lowering, including for a single module with
     // specialized methods or synthetic prelude functions. Keep the ordinary
     // checker available for graphs outside the compiler projection subset.
@@ -1624,8 +1637,9 @@ fn lint_batch(
                 in path,
                 in config_text,
                 in origin,
+                rules,
                 in paths.as_slice(),
-                inout compiler,
+                in compiler,
                 semver_safe,
                 i,
                 inout at,
@@ -1644,8 +1658,13 @@ fn lint_batch(
         }
         if !fix {
             let compiler_path = kind == PackagePaths::LintPathsCompiler;
+            // A loose suite has an empty range in the production index.
+            // Check its own consumer graph, with its own test dependencies.
+            let indexed = compiler_path
+                && paths.as_slice().try_read_u64_le(at +% LINT_WORD_BYTES) != Option::Some(0);
             let report = match lint_report_rounds(
                 policy_only,
+                rules,
                 in root,
                 in target,
                 windows,
@@ -1655,8 +1674,8 @@ fn lint_batch(
                 in origin,
                 in paths.as_slice(),
                 at,
-                compiler_path,
-                inout compiler,
+                indexed,
+                in compiler,
                 inout buffers,
                 inout retry,
                 i,
@@ -1695,7 +1714,6 @@ fn lint_batch(
             continue;
         }
         let failure = lint_fix_file(
-            has_sugar,
             in root,
             in target,
             windows,
@@ -1703,7 +1721,7 @@ fn lint_batch(
             json,
             in config_text,
             in origin,
-            fix,
+            rules,
             semver_safe,
             cross_module,
             i,
@@ -1738,7 +1756,6 @@ fn lint_batch(
                 inout reports,
                 json,
                 in config_text,
-                in origin,
                 semver_safe,
                 in unused.as_slice(),
                 buffers.authority_complete,
@@ -1774,9 +1791,10 @@ fn lint_batch(
                     continue;
                 }
                 let scratch = stage2_heap_mark();
-                let formats = lint_candidate_formats(in edit.candidate.as_slice(), MAX_SOURCE_BYTES)
-                    || (!edit.expansion.is_empty()
-                        && lint_candidate_formats(in edit.expansion.as_slice(), MAX_SOURCE_BYTES));
+                let formats = lint_candidate_formats(
+                    in edit.candidate.as_slice(),
+                    MAX_SOURCE_BYTES
+                );
                 stage2_heap_reset(scratch);
                 if !formats {
                     return lint_invalid(
@@ -1801,20 +1819,6 @@ fn lint_batch(
         if !run.stdout.is_empty() {
             denied = denied || run.denied;
             append_batch_report(inout details, in manifest, in run.stdout.as_slice(), json, count);
-        }
-        if selected.is_empty()
-            && lint_module_paths(
-                in root,
-                in paths.as_slice(),
-                kind == PackagePaths::LintPathsCompiler,
-                windows,
-                json,
-                in config_text,
-                in origin,
-                inout details,
-            )
-        {
-            denied = true;
         }
     }
     if !edits.is_empty() {
@@ -1891,89 +1895,32 @@ fn doubled_root(in root: Slice[u8], in path: Slice[u8], windows: bool) -> bool {
         && path.try_get(1) == Option::Some(SLASH)
 }
 
-// What the packed paths say about where each module sits, appended to the
-// report. True when one of them is denied.
-fn lint_module_paths(
+// A package has one report per path. File checks see the same bytes as
+// the source checks, and the loader measures includes only on request.
+fn file_origin(
+    in parent_policy: PolicyOrigin,
+    rules: ModuleRules,
     in root: Slice[u8],
-    in paths: Slice[u8],
-    compiler_ranges: bool,
     windows: bool,
-    json: bool,
-    in config: Str,
-    in origin: PolicyOrigin,
-    inout details: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
-    let count = paths.try_read_u64_le(0).unwrap_or(0);
-    let mut at = LINT_WORD_BYTES;
-    let mut denied = false;
-    let measures = lint_wants_includes(in config);
-    for i in 0..count {
-        let size = paths.try_read_u64_le(at).unwrap_or(0);
-        let start = at +% LINT_WORD_BYTES;
-        at = start +% size;
-        if is_generated(in paths[start..at]) {
-            if compiler_ranges {
-                at = at +% COMPILER_RANGE_BYTES;
-            }
-            continue;
-        }
-        let skip = doubled_root(in root, in paths[start..at], windows);
-        let path = normalize_batch_path(
-            in paths[
-                if skip {
-                    start +% 1
-                } else {
-                    start
-                }
-                ..at
-            ],
-            windows,
-        );
-        if compiler_ranges {
-            at = at +% COMPILER_RANGE_BYTES;
-        }
-        match read_lint_file(in path.as_slice(), false) {
-            Result::Ok(file) => {
-                let mut sites = ChunkSeq::new[u64]();
-                let mut expanded = ChunkSeq::new[u8]();
-                if measures {
-                    let included = expand_includes_mapped(
-                        in root,
-                        in file.bytes.as_slice(),
-                        windows,
-                        true,
-                        inout sites,
-                    );
-                    if let IncludeText::IncludesExpanded(text) = included {
-                        expanded = text;
-                    }
-                }
-                let run = lint_prepare_module(
-                    in path.as_slice(),
-                    in file.bytes.as_slice(),
-                    in expanded.as_slice(),
-                    in sites.as_slice(),
-                    json,
-                    in config,
-                    in origin,
-                );
-                if !run.stdout.is_empty() {
-                    denied = denied || run.denied;
-                    // Past the manifest's place in the list.
-                    let place = count +% 1 +% i;
-                    append_batch_report(
-                        inout details,
-                        in path.as_slice(),
-                        in run.stdout.as_slice(),
-                        json,
-                        place,
-                    );
-                }
-            },
-            Result::Err(_) => {},
+    in path: Slice[u8],
+    in source: Slice[u8],
+) -> PolicyOrigin eff [Ffi[StdFs]] {
+    let mut sites = ChunkSeq::new[u64]();
+    let mut expanded = ChunkSeq::new[u8]();
+    if rules.includes {
+        let included = expand_includes_mapped(in root, in source, windows, true, inout sites);
+        if let IncludeText::IncludesExpanded(text) = included {
+            expanded = text;
         }
     }
-    denied
+    module_policy(
+        in parent_policy,
+        rules,
+        in path,
+        in source,
+        in expanded.as_slice(),
+        in sites.as_slice(),
+    )
 }
 
 const SLASH: u8 = 47;
@@ -2437,24 +2384,26 @@ pub fn lsp_recovery_mirror(
     recovery_mirror(ready, in old, in text, inout next)
 }
 
-fn clean_suite_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+// A checked package overlay or local expansion may clear the raw parser's
+// errors. Neither is a source of offsets for the standalone symbol cache.
+fn clean_editor_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let Option::Some(path) = local_uri_path(in uri) else {
-        return false;
+        let prefix = LOCAL_URI.as_bytes();
+        return (uri.len() < prefix.len() || !uri[0..prefix.len()].eq(in prefix))
+            && checked_lexical_sugar(in source);
     };
     let windows = path.try_get(1) == Option::Some(COLON);
     let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) else {
         return false;
     };
     if manifest.is_empty() {
-        return false;
+        return checked_lexical_sugar(in source);
     }
     let mut missing = false;
     let root = parent(in manifest.as_slice(), windows, inout missing);
-    !missing && clean_open_suite(in root.as_slice(), in path.as_slice(), windows, in source)
+    !missing && clean_open_module(in root.as_slice(), in path.as_slice(), windows, in source)
 }
 
-// Keep filesystem access out of the pure session replay. A package lookup
-// that fails verification must never fall back to an isolated lexical fix.
 // A package as the editor names it: the URI of its directory and its
 // manifest's text.
 struct EditorPackage {
@@ -3523,12 +3472,14 @@ fn sys_project_definition(
     false
 }
 
+// Keep filesystem access out of the pure session replay. A package lookup
+// that fails verification must never fall back to an isolated lexical fix.
 pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (u64, ChunkSeq[u8])
     eff [Ffi[StdFs]] {
     let mut result = ChunkSeq::new[u8]();
     if let Option::Some(snapshot) = package_notification(in body, in docs) {
         let mark = stage2_heap_mark();
-        let clean = clean_suite_snapshot(in snapshot.uri.as_slice(), in snapshot.text.as_slice());
+        let clean = clean_editor_snapshot(in snapshot.uri.as_slice(), in snapshot.text.as_slice());
         stage2_heap_reset(mark);
         if !clean {
             return (Answer::AnsDeclined, result);

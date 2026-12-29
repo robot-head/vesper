@@ -2993,8 +2993,8 @@ fn lending_pact_methods(inout ck.{ctx.names}: Ck, in a: Ast) -> ChunkSeq[u32] {
 }
 
 fn contains_name(in names: Slice[u32], name: u32) -> bool {
-    for i in 0..names.len() {
-        if names.try_get(i).unwrap_or(NONE32) == name {
+    for candidate in names {
+        if candidate == name {
             return true;
         }
     }
@@ -8225,11 +8225,14 @@ fn resolved_run(
         // The run that asked, and the session that answered it, are garbage
         // once the answers are in: only they and the later runs sit above
         // `base`.
+        let refused = ck.ceiling_refused;
+        free_superseded_run(base, inout answers, inout texts, inout only);
+        // Even an empty sequence has a heap header on Stage 2. Allocate
+        // it after the rewind so the next typing run cannot overwrite its
+        // length before the package checker asks a second round of queries.
         if base != NO_HEAP_MARK {
             session_words = ChunkSeq::new[u64]();
         }
-        let refused = ck.ceiling_refused;
-        free_superseded_run(base, inout answers, inout texts, inout only);
         let (next, _) = typed_run_with_budgets(
             in bytes,
             in answers,
@@ -9875,11 +9878,9 @@ fn row_starts(in d.{rows}: Diags) -> ChunkSeq[u64] {
 // part of the module holds: any finding but a move of a `Str` or `Slice`
 // view, which owns nothing and which `str-slice` leaves to the world check.
 fn owning_finding(in ck: Ck, in unwinds: Slice[FailUnwind]) -> bool {
-    for i in 0..unwinds.len() {
-        if let Option::Some(u) = unwinds.try_get(i) {
-            if u.kind != FINDING_BORROWED_MOVE || !spans_view(in ck, u.start, u.end) {
-                return true;
-            }
+    for u in unwinds {
+        if u.kind != FINDING_BORROWED_MOVE || !spans_view(in ck, u.start, u.end) {
+            return true;
         }
     }
     false
@@ -11116,6 +11117,55 @@ test {
             )
     }
 
+    // An L0101 repair frees the other fields even when the argument
+    // viewing one of them precedes the exclusive loan.
+    fn test_projection_lends_only_disjoint_sibling_text_views() -> bool {
+        clean_through_ownership(
+            in "struct B { index: u64, config: String } fn tick(inout b.{index}: B, in name: Str) { b.index = name.len(); } fn run(inout b: B) { tick(inout b, in b.config.as_str()); }"
+        )
+            && clean_through_ownership(
+                in "struct B { index: u64, config: String } fn tick(in bytes: Slice[u8], inout index: u64) { index = bytes.len(); } fn run(inout b: B) { tick(in b.config.as_bytes(), inout b.index); }"
+            )
+            && !clean_through_ownership(
+                in "struct B { index: u64, config: String } fn tick(inout b.{index, config}: B, in name: Str) { b.index = name.len(); } fn run(inout b: B) { tick(inout b, in b.config.as_str()); }"
+            )
+            && !clean_through_ownership(
+                in "struct B { index: u64, config: String } fn tick(in bytes: Slice[u8], inout config: String) { config.clear(); } fn run(inout b: B) { tick(in b.config.as_bytes(), inout b.config); }"
+            )
+    }
+
+    fn test_narrowed_caller_can_lend_a_sibling_in_an_element_loop() -> bool {
+        clean_through_ownership(
+            in "struct State { xs: ChunkSeq[u64], n: u64 } struct Job { state: State } fn add(inout j.{state.n}: Job) { j.state.n = j.state.n +% 1; } fn scan(inout j: Job) { for x in inout j.state.xs { add(inout j); x = 1; } }"
+        )
+            && has_single_error(
+                in "struct State { xs: ChunkSeq[u64], n: u64 } struct Job { state: State } fn add(inout j.{state.n, state.xs}: Job) { j.state.xs.clear(); } fn scan(inout j: Job) { for x in inout j.state.xs { add(inout j); x = 1; } }",
+                in "E0301",
+            )
+            && has_single_error(
+                in "struct State { xs: ChunkSeq[u64], n: u64 } struct Job { state: State } fn add(inout j.{state}: Job) { j.state.xs.clear(); } fn scan(inout j: Job) { for x in inout j.state.xs { add(inout j); x = 1; } }",
+                in "E0301",
+            )
+    }
+
+    fn test_moving_one_leaf_still_blocks_its_ancestors_and_descendants() -> bool {
+        clean_through_ownership(
+            in "struct S { a: String, b: String } struct Job { s: S } fn take(sink a: String) {} fn f(sink j: Job) -> u64 { take(sink j.s.a); j.s.b.len() }"
+        )
+            && has_single_error(
+                in "struct S { a: String, b: String } struct Job { s: S } fn take(sink a: String) {} fn f(sink j: Job) -> u64 { take(sink j.s.a); j.s.a.len() }",
+                in "E0303",
+            )
+            && has_single_error(
+                in "struct S { a: String, b: String } struct Job { s: S } fn take(sink a: String) {} fn read(in s: S) {} fn f(sink j: Job) { take(sink j.s.a); read(in j.s); }",
+                in "E0303",
+            )
+            && has_single_error(
+                in "struct S { a: String, b: String } struct Job { s: S } fn take(sink s: S) {} fn f(sink j: Job) -> u64 { take(sink j.s); j.s.a.len() }",
+                in "E0303",
+            )
+    }
+
     fn test_linear_field_interval_borrows_storage() -> bool {
         clean_through_ownership(
             in "linear struct Store { bytes: ChunkSeq[u8] } fn read(inout store: Store, end: u64) -> u64 { let view = store.bytes[0..end]; view.len() }"
@@ -11171,6 +11221,32 @@ test {
         }
         let row = diag_at(in details.rows.as_slice(), 0);
         details.text.as_slice()[row.code_a..row.code_b].eq(in code.as_bytes())
+    }
+
+    fn first_unknown_row(in source: Str, in name: Str) -> bool {
+        let mut details = diags_new();
+        let reason = checked(in source, inout details);
+        if !reason.is_empty() || details.rows.len() != 1 {
+            return false;
+        }
+        let row = diag_at(in details.rows.as_slice(), 0);
+        details.text.as_slice()[row.code_a..row.code_b].eq(in CODE_UNKNOWN_TYPE.as_bytes())
+            && source.as_bytes()[row.start..row.end].eq(in name.as_bytes())
+    }
+
+    fn test_let_row_errors_preserve_function_and_signature_order() -> bool {
+        first_unknown_row(
+            in "copy struct Value[T] { inner: T }\nfn first() -> u64 { let x: Value[bad_let] = Value { inner: 7 }; 0 }\nfn later(x: Value[bad_param]) -> u64 { 0 }",
+            in "bad_let",
+        )
+            && first_unknown_row(
+                in "copy struct Value[T] { inner: T }\nfn first(x: Value[bad_param]) -> u64 { let y: Value[bad_let] = Value { inner: 3 }; 0 }",
+                in "bad_param",
+            )
+            && first_unknown_row(
+                in "copy struct Value[T] { inner: T }\nfn first() -> u64 { let x: Value[u64] = Value { inner: 7 }; let y: Value[bad_first] = Value { inner: 8 }; let z: Value[bad_last] = Value { inner: 9 }; 0 }",
+                in "bad_first",
+            )
     }
 
     fn test_atomic_byte_load_rejects_invalid_orders() -> bool {

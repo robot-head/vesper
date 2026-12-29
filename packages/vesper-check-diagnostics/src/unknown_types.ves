@@ -50,7 +50,7 @@ use @vesper/check-core-typing::methods::is_str;
 use @vesper/check-core-typing::regions::region_declared;
 use @vesper/check-core-typing::str_results::str_results_except;
 use @vesper/check-data::types::TyKind;
-use @vesper/check-data::util::{n32, u32_at};
+use @vesper/check-data::util::{n32, stage2_heap_mark, stage2_heap_reset, u32_at};
 use @vesper/check-data::world::{REGION_GENERIC_BOUND, constructor};
 use self::callbacks::printable_type;
 use self::effects::{
@@ -1303,9 +1303,9 @@ fn is_trait_requirement(in a: Ast, index: u64) -> bool {
     false
 }
 
-// A plain `Str` is legal as the whole type of an `in` parameter or as a
-// function result returning only static text (`strings::check_world`, E1530).
-pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
+// Reject malformed signatures. For valid ones, record whether any body
+// returns `Str` and which bound stubs have no body to check.
+fn str_signatures(in a: Ast, in ck: Ck) -> Option[(bool, ChunkSeq[u32])] {
     let mut has_result = false;
     // The signatures of the bound stubs that return `Str`.
     let mut declared = ChunkSeq::new[u32]();
@@ -1317,14 +1317,14 @@ pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
             declared.push(fn_signature(in a, in ck, f));
         } else if returns_str && !is_trait_requirement(in a, i) {
             if list_len(in a, n.b) != 0 || is_effect_op(in a, i) {
-                return false;
+                return Option::None;
             }
             let idx = fn_signature(in a, in ck, f);
             if idx == NONE32
                 || ck.fsig(idx).effect != NONE32
                 || !is_str(in ck, ck.fsig(idx).result)
             {
-                return false;
+                return Option::None;
             }
             has_result = true;
         }
@@ -1335,18 +1335,34 @@ pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
                 && ck_name(in a, in ck, pn.a) == ck.ctx.world.k.str_
                 && (is_effect_op(in a, i) || param.pass != PARAM_IN || list_len(in a, pn.b) != 0)
             {
-                return false;
+                return Option::None;
             }
         }
     }
-    if !str_placements_sound(in ck) {
-        return false;
-    }
-    if !has_result {
-        return true;
-    }
-    let results = str_results_except(in ck, in declared.as_slice());
-    !results.unknown && results.rows.is_empty()
+    Option::Some((has_result, declared))
+}
+
+// A plain `Str` is legal as the whole type of an `in` parameter or as a
+// function result returning only static text (`strings::check_world`, E1530).
+pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
+    // The signature list and body walk are local to this graph check. Only
+    // a boolean crosses into the caller, including on early failure.
+    let mark = stage2_heap_mark();
+    let sound = match str_signatures(in a, in ck) {
+        Option::None => false,
+        Option::Some((has_result, declared)) => {
+            if !str_placements_sound(in ck) {
+                false
+            } else if !has_result {
+                true
+            } else {
+                let results = str_results_except(in ck, in declared.as_slice());
+                !results.unknown && results.rows.is_empty()
+            }
+        },
+    };
+    stage2_heap_reset(mark);
+    sound
 }
 
 // A lower-case name no declaration has, written where a generic takes a type:
@@ -1487,18 +1503,23 @@ fn in_a_dropped_function(in a: Ast, in dropped: Slice[bool], start: u32, end: u3
     false
 }
 
-// The annotated `let`s of the module, in statement order, that write an
-// undeclared row as a type argument. Found once, so each function looks only
-// at these and not at every statement.
-fn lets_writing_rows(in a: Ast, in ck: Ck) -> ChunkSeq[u32] {
-    let mut lets = ChunkSeq::new[u32]();
+// The checked module resolves row arguments uniformly across functions.
+// Inspect each annotation once during graph replay. Keep failures
+// in statement order so overlapping and generated spans retain their order.
+fn unresolved_let_rows(in a: Ast, in ck: Ck) -> ChunkSeq[RowAsType] {
+    let mut rows = ChunkSeq::new[RowAsType]();
     for i in 0..a.stmts.len() {
         let st = stmt_node(in a, wrapping_u32(i));
-        if st.kind == STMT_LET && row_in_type(in a, in ck, st.ty) != none() {
-            lets.push(wrapping_u32(i));
+        if st.kind != STMT_LET || !type_written(in a, st.ty) {
+            continue;
+        }
+        let name = row_in_type(in a, in ck, st.ty);
+        if name != none() {
+            let value = expr_at(in a, st.value);
+            rows.push(RowAsType { name, start: widen_u64(value.start), end: widen_u64(value.end) });
         }
     }
-    lets
+    rows
 }
 
 // The first name a signature, field, `let` annotation or handler head writes
@@ -1529,7 +1550,7 @@ pub fn row_as_type_argument(in a: Ast, in ck: Ck) -> Option[RowAsType] {
             }
         }
     }
-    let writing = lets_writing_rows(in a, in ck);
+    let lets = unresolved_let_rows(in a, in ck);
     for i in 0..a.fns.len() {
         if dropped.try_get(i).unwrap_or(false) {
             continue;
@@ -1544,11 +1565,9 @@ pub fn row_as_type_argument(in a: Ast, in ck: Ck) -> Option[RowAsType] {
             found = row_in_type(in a, in ck, param.ty);
         }
         if found == none() {
-            for l in 0..writing.len() {
-                let st = stmt_node(in a, writing.try_get(l).unwrap_or(0));
-                let value = expr_at(in a, st.value);
-                if value.start >= f.start && value.end <= f.end {
-                    found = row_in_type(in a, in ck, st.ty);
+            for site in lets.as_slice() {
+                if site.start >= widen_u64(f.start) && site.end <= widen_u64(f.end) {
+                    found = site.name;
                     break;
                 }
             }
