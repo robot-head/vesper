@@ -42,8 +42,8 @@ use @vesper/ast::{
 };
 use @vesper/check-collect::name_text;
 use @vesper/check-core-typing::exprs::{first_span, index_spans};
-use @vesper/check-data::util::u64_at;
 use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_count, slot_row};
+use @vesper/check-data::util::u64_at;
 
 const EX_STRUCT: u8 = 4;
 const EX_ASSIGN: u8 = 12;
@@ -615,6 +615,87 @@ fn field_binding(inout a: Ast, adapter: u32, field: u32) -> u32 {
     a.names.intern(in text.as_str()).id()
 }
 
+// Every expression that can be a name during adaptation. A field can
+// become a name, and each rewrite keeps the original expression's span.
+struct UseSites {
+    scanned: bool,
+    ids: ChunkSeq[u32],
+    latest_start: ChunkSeq[u32],
+    earliest_end: ChunkSeq[u32],
+}
+
+fn empty_uses() -> UseSites {
+    UseSites {
+        scanned: false,
+        ids: ChunkSeq::new[u32](),
+        latest_start: ChunkSeq::new[u32](),
+        earliest_end: ChunkSeq::new[u32](),
+    }
+}
+
+// Keep expression order even for spans out of source order. A prefix
+// maximum and suffix minimum let a query skip only proven misses.
+fn index_uses(in a: Ast, inout uses.{earliest_end, ids, latest_start}: UseSites) {
+    let mut latest: u32 = 0;
+    for i in 0..a.exprs.len() {
+        let id = wrapping_u32(i);
+        let Option::Some(node) = a.exprs.at(i) else {
+            continue;
+        };
+        if node.kind == EX_NAME || node.kind == EX_FIELD {
+            if node.start > latest {
+                latest = node.start;
+            }
+            uses.ids.push(id);
+            uses.latest_start.push(latest);
+            uses.earliest_end.push(node.end);
+        }
+    }
+    let mut earliest = none();
+    for offset in 0..uses.ids.len() {
+        let i = uses.ids.len() -% 1 -% offset;
+        let end = word(in uses.earliest_end.as_slice(), i);
+        if end < earliest {
+            earliest = end;
+        }
+        let _ = uses.earliest_end.try_set(i, earliest);
+    }
+}
+
+fn first_use(in starts: Slice[u32], start: u32) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = starts.len();
+    while low < high {
+        let middle = low +% (high -% low) / 2;
+        if word(in starts, middle) < start {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_adapter_uses_include_rewritten_fields_in_expression_order() -> bool {
+        let a = lower_source(in "fn f() { a.b; c; } fn g() { d; }").ast;
+        let mut uses = empty_uses();
+        index_uses(in a, inout uses);
+        if uses.ids.len() != 4 {
+            return false;
+        }
+        let field = expr_at(in a, word(in uses.ids.as_slice(), 1));
+        let last = expr_at(in a, word(in uses.ids.as_slice(), 3));
+        field.kind == EX_FIELD
+            && first_use(in uses.latest_start.as_slice(), field.start) == 0
+            && first_use(in uses.latest_start.as_slice(), last.start) == 3
+            && first_use(in uses.latest_start.as_slice(), last.end) == 4
+            && word(in uses.earliest_end.as_slice(), 1) == field.end
+    }
+}
+
 // Rewrites the `let` statement `stmt` of `f`, when it binds an adapter.
 // Returns whether it did; a use that lets the callback leave is a finding.
 fn adapt(
@@ -623,6 +704,7 @@ fn adapt(
     id: u32,
     inout findings: Findings,
     inout bindings: Bindings,
+    inout uses: UseSites,
 ) -> bool {
     let stmt = stmt_at(in a, id);
     let pat = pat_at(in a, stmt.pat);
@@ -658,9 +740,31 @@ fn adapt(
     let mut reads = ChunkSeq::new[u32]();
     let mut fields = ChunkSeq::new[u32]();
     let before = findings.rows.len();
-    for i in 0..a.exprs.len() {
-        let use_id = wrapping_u32(i);
-        let node = expr_at(in a, use_id);
+    // The first adapter only needs a scan. Build the index when another
+    // adapter needs the same walk, after any rewrites by the first one.
+    let indexed = uses.scanned;
+    if indexed && uses.ids.is_empty() {
+        index_uses(in a, inout uses);
+    }
+    uses.scanned = true;
+    let first = first_use(in uses.latest_start.as_slice(), value.end);
+    let limit = if indexed {
+        uses.ids.len()
+    } else {
+        a.exprs.len()
+    };
+    for i in first..limit {
+        let use_id = if indexed {
+            if word(in uses.earliest_end.as_slice(), i) > scope.end {
+                break;
+            }
+            word(in uses.ids.as_slice(), i)
+        } else {
+            wrapping_u32(i)
+        };
+        let Option::Some(node) = a.exprs.at(widen_u64(use_id)) else {
+            continue;
+        };
         if node.kind != EX_NAME
             || node.a != adapter
             || node.start < value.end
@@ -863,12 +967,13 @@ pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
     let mut findings = new_findings();
     let mut changed = false;
     let mut bindings = empty_bindings();
+    let mut uses = empty_uses();
     for i in 0..groups.len() {
         let Option::Some(group) = groups.try_get(i) else {
             continue;
         };
         for id in group.statements.as_slice() {
-            if adapt(inout module, group.function, id, inout findings, inout bindings) {
+            if adapt(inout module, group.function, id, inout findings, inout bindings, inout uses) {
                 changed = true;
             }
         }
