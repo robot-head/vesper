@@ -244,6 +244,7 @@ use self::sys::win32::{
     close_handle,
     create_event_w,
     free_library,
+    get_environment_variable_a,
     get_proc_address,
     get_tick_count64,
     load_bytes,
@@ -1942,10 +1943,20 @@ const COMMAND_LIST_COPY: i32 = 3;
 const COMMAND_QUEUE_PRIORITY_NORMAL: i32 = 0;
 const COMMAND_QUEUE_FLAG_NONE: i32 = 0;
 const DEFAULT_NODE_MASK: u32 = 0;
-// How long one wait for GPU or storage work lasts before it is given up and the
-// objects in use are kept. Long dispatches, big loads and software adapters
-// need tens of seconds; a hung GPU is reset by Windows well before this.
-const QUEUE_COMPLETION_TIMEOUT_MS: u64 = 60000;
+// How long, in milliseconds, one wait for GPU or storage work lasts before it
+// is given up and the objects in use are kept, unless `WAIT_LIMIT_VARIABLE`
+// sets another limit. Long dispatches, big loads and software adapters need
+// tens of seconds; a hung GPU is reset by Windows well before this.
+const DEFAULT_WAIT_LIMIT_MS: u64 = 60000;
+// The environment variable that sets the limit: a count of milliseconds, of at
+// most seven digits.
+const WAIT_LIMIT_VARIABLE: Str = "VESPER_IGNIS_GPU_WAIT_MS";
+// One word holds the value's digits and the closing NUL.
+const WAIT_LIMIT_TEXT_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+const ASCII_ZERO: u64 = 48;
+const ASCII_NINE: u64 = 57;
+const DECIMAL_BASE: u64 = 10;
 const CROSS_QUEUE_COPY_PRODUCER: u32 = 1;
 const CROSS_QUEUE_COPY_CONSUMER: u32 = 0;
 const CROSS_QUEUE_POLL_INTERVAL_MS: u32 = 1;
@@ -2001,7 +2012,39 @@ fn queue_fence_method(queue: u64, slot: u64) -> Option[QueueFenceOperation] eff 
     QueueFenceOperation::from_raw(method)
 }
 
+// The limit that the first `length` bytes of `text` spell, lowest byte first, or
+// the default where they are not a whole number above 0. An unset variable has
+// length 0, and a value too long for the word reports the room it needs.
+fn parsed_wait_limit(text: u64, length: u64) -> u64 {
+    if length >= WAIT_LIMIT_TEXT_BYTES {
+        return DEFAULT_WAIT_LIMIT_MS;
+    }
+    let mut rest = text;
+    let mut limit: u64 = 0;
+    for _ in 0..length {
+        let byte = rest % BYTE_VALUES;
+        rest = rest / BYTE_VALUES;
+        if byte < ASCII_ZERO || byte > ASCII_NINE {
+            return DEFAULT_WAIT_LIMIT_MS;
+        }
+        limit = limit *% DECIMAL_BASE +% (byte -% ASCII_ZERO);
+    }
+    if limit == 0 {
+        return DEFAULT_WAIT_LIMIT_MS;
+    }
+    limit
+}
+
+fn wait_limit_ms() -> u64 eff [Ffi[IgnisWin32]] {
+    let name = c_name(WAIT_LIMIT_VARIABLE);
+    let mut text = 0;
+    let size = wrapping_u32(WAIT_LIMIT_TEXT_BYTES);
+    let length = get_environment_variable_a(in name, inout text, size);
+    parsed_wait_limit(text, widen_u64(length))
+}
+
 fn await_probe_fence(fence: u64, value: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let limit = wait_limit_ms();
     let started = get_tick_count64();
     loop {
         match completed_value(fence) {
@@ -2014,7 +2057,7 @@ fn await_probe_fence(fence: u64, value: u64) -> Result[u64, FenceProbeError] eff
                 return Result::Err(FenceProbeError::DeviceRemoved),
             Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
         }
-        if (get_tick_count64() -% started) >= QUEUE_COMPLETION_TIMEOUT_MS {
+        if (get_tick_count64() -% started) >= limit {
             return Result::Err(FenceProbeError::QueueCompletionTimeout);
         }
         sleep(CROSS_QUEUE_POLL_INTERVAL_MS);
@@ -4268,7 +4311,7 @@ fn await_graph_fence_packet(
         inout dispatcher,
         GRAPH_FENCE_COMPLETION_KEY,
         token,
-        wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS),
+        wrapping_u32(wait_limit_ms()),
     ) {
         Result::Ok(Option::Some(packet)) => {
             let _ = iocp_close_event_watch(sink watch, true);
@@ -7932,8 +7975,9 @@ fn finish_observed_storage_buffer(
 fn await_storage_pair_first(
     inout dispatcher: IocpDispatcher,
     inout scheduler.{in_flight, ready, ready_head}: SchedulerState,
-) -> Result[(u64, Result[Unit, FenceProbeError]), FenceProbeError] eff [Ffi[PulseSys]] {
-    match iocp_dispatch_poll_next(inout dispatcher, wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS)) {
+) -> Result[(u64, Result[Unit, FenceProbeError]), FenceProbeError]
+    eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    match iocp_dispatch_poll_next(inout dispatcher, wrapping_u32(wait_limit_ms())) {
         Result::Ok(Option::Some(packet)) if packet.key == STORAGE_COMPLETION_KEY => {
             scheduler_enqueue_io(
                 inout scheduler,
@@ -7963,6 +8007,7 @@ fn await_storage_packet(
     inout scheduler.{in_flight, ready, ready_head}: SchedulerState,
     generation: u64,
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let limit = wait_limit_ms();
     let started = get_tick_count64();
     let mut timeout_ms = 0;
     loop {
@@ -7985,10 +8030,10 @@ fn await_storage_packet(
             Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
         }
         let elapsed = get_tick_count64() -% started;
-        if elapsed >= QUEUE_COMPLETION_TIMEOUT_MS {
+        if elapsed >= limit {
             return Result::Err(FenceProbeError::QueueCompletionTimeout);
         }
-        timeout_ms = wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS -% elapsed);
+        timeout_ms = wrapping_u32(limit -% elapsed);
     }
 }
 
