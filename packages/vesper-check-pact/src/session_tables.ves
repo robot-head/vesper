@@ -4,6 +4,7 @@
 
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_count, slot_row};
 use @vesper/check-data::types::{TyKind, TyMode};
 
 const M_AFFINE: u8 = TyMode::Affine;
@@ -47,7 +48,97 @@ pub const ORIGIN_CHUNK_SEQ: u8 = 4;
 const CHUNK_SEQ_TYPE: Str = "ChunkSeq";
 const CHUNK_SEQ_PARAM: Str = "T";
 
+// A secondary index into the final table order. The same symbol may
+// occur in different packages. Check both columns at every candidate.
+struct NameRows {
+    heads: RowSlots,
+    next: RowSlots,
+}
+
+fn empty_name_rows() -> NameRows {
+    NameRows { heads: empty_slots(0), next: empty_slots(0) }
+}
+
+fn index_names(in names: Slice[u32]) -> NameRows {
+    if names.len() <= 1 {
+        return empty_name_rows();
+    }
+    let mut capacity: u64 = 1;
+    while capacity < names.len() {
+        capacity = capacity +% capacity;
+    }
+    let mut rows = NameRows { heads: empty_slots(capacity), next: empty_slots(names.len()) };
+    for offset in 0..names.len() {
+        let i = names.len() -% 1 -% offset;
+        let key = w(names.try_get(i).unwrap_or(0)) & (capacity -% 1);
+        if let Option::Some(previous) = slot_row(in rows.heads, key) {
+            set_slot(inout rows.next, i, previous);
+        }
+        set_slot(inout rows.heads, key, i);
+    }
+    rows
+}
+
+// Rigid labelled slots follow the source effects. Only the indexed prefix
+// participates in resolution by name.
+fn named_row(
+    in rows: NameRows,
+    in names: Slice[u32],
+    in packages: Slice[u64],
+    count: u64,
+    pkg: u64,
+    name: u32,
+) -> Option[u64] {
+    let capacity = slot_count(in rows.heads);
+    if capacity == 0 || slot_count(in rows.next) != count {
+        for i in 0..count {
+            if packages.try_get(i).unwrap_or(0) == pkg && names.try_get(i).unwrap_or(0) == name {
+                return Option::Some(i);
+            }
+        }
+        return Option::None;
+    }
+    let mut row = slot_row(in rows.heads, w(name) & (capacity -% 1));
+    while let Option::Some(i) = row {
+        if names.try_get(i) == Option::Some(name) && packages.try_get(i) == Option::Some(pkg) {
+            return row;
+        }
+        row = slot_row(in rows.next, i);
+    }
+    Option::None
+}
+
+test {
+    fn test_table_lookups_keep_package_order_and_exclude_effect_slots() -> bool {
+        let mut tables = empty_tables();
+        for name in [1, 5, 1, 1] {
+            tables.ty_name.push(name);
+            tables.ef_name.push(name);
+        }
+        for pkg in [0, 1, 1, 1] {
+            tables.ty_pkg.push(pkg);
+            tables.ef_pkg.push(pkg);
+        }
+        tables.source_effect_count = tables.ef_name.len();
+        let first = find_type_in_pkg(in tables, 1, 1);
+        tables.type_rows = index_names(in tables.ty_name.as_slice());
+        tables.effect_rows = index_names(in tables.ef_name.as_slice());
+        tables.ef_name.push(9);
+        tables.ef_pkg.push(1);
+        first == Option::Some(2)
+            && find_type_in_pkg(in tables, 1, 1) == first
+            && find_type_in_pkg(in tables, 0, 1) == Option::Some(0)
+            && find_type_in_pkg(in tables, 1, 5) == Option::Some(1)
+            && find_type_in_pkg(in tables, 1, 9) == Option::None
+            && resolve_effect_id(in tables, 1, 1) == first
+            && resolve_effect_id(in tables, 2, 1) == Option::Some(0)
+            && resolve_effect_id(in tables, 1, 9) == Option::None
+    }
+}
+
 pub struct Tables {
+    type_rows: NameRows,
+    effect_rows: NameRows,
     pub builtin_pkg: u64,
     pub local_pkg: u64,
     pub pkg0_str: u32,
@@ -123,6 +214,8 @@ impl Tables {
 
 pub fn empty_tables() -> Tables {
     Tables {
+        type_rows: empty_name_rows(),
+        effect_rows: empty_name_rows(),
         builtin_pkg: 0,
         local_pkg: 1,
         pkg0_str: 0,
@@ -683,6 +776,7 @@ pub fn build_tables(
     }
 
     tables.source_effect_count = tables.ef_name.len();
+    tables.effect_rows = index_names(in tables.ef_name.as_slice());
     collect_effect_slots(inout ctx, in decls, inout tables);
 
     // 3. Collect and sort pending `types`.
@@ -957,6 +1051,7 @@ pub fn build_tables(
         }
     }
 
+    tables.type_rows = index_names(in tables.ty_name.as_slice());
     tables
 }
 
@@ -990,12 +1085,14 @@ fn sort_u32_pairs(in names: Names, inout syms: ChunkSeq[u32], inout vals: ChunkS
 
 // Lookup helpers.
 pub fn find_type_in_pkg(in tables: Tables, pkg: u64, name: u32) -> Option[u64] {
-    for i in 0..tables.ty_name.len() {
-        if u64_at(in tables.ty_pkg, i) == pkg && u32_at(in tables.ty_name, i) == name {
-            return Option::Some(i);
-        }
-    }
-    Option::None
+    named_row(
+        in tables.type_rows,
+        in tables.ty_name.as_slice(),
+        in tables.ty_pkg.as_slice(),
+        tables.ty_name.len(),
+        pkg,
+        name,
+    )
 }
 
 pub fn resolve_type_id(
@@ -1011,7 +1108,7 @@ pub fn resolve_type_id(
         return Option::Some(tables.unit_ctor_id);
     }
     let hit = find_type_in_pkg(in tables, site_pkg, name);
-    if hit.is_some() {
+    if hit.is_some() || site_pkg == tables.builtin_pkg {
         return hit;
     }
     find_type_in_pkg(in tables, tables.builtin_pkg, name)
@@ -1113,19 +1210,14 @@ pub fn resolve_effect_slot(in tables: Tables, label: u32, effect: u64) -> Option
 }
 
 pub fn resolve_effect_id(in tables: Tables, site_pkg: u64, name: u32) -> Option[u64] {
-    for i in 0..tables.source_effect_count {
-        if u64_at(in tables.ef_pkg, i) == site_pkg && u32_at(in tables.ef_name, i) == name {
-            return Option::Some(i);
-        }
+    let names = tables.ef_name.as_slice();
+    let packages = tables.ef_pkg.as_slice();
+    let count = tables.source_effect_count;
+    let hit = named_row(in tables.effect_rows, in names, in packages, count, site_pkg, name);
+    if hit.is_some() || site_pkg == tables.builtin_pkg {
+        return hit;
     }
-    for i in 0..tables.source_effect_count {
-        if u64_at(in tables.ef_pkg, i) == tables.builtin_pkg
-            && u32_at(in tables.ef_name, i) == name
-        {
-            return Option::Some(i);
-        }
-    }
-    Option::None
+    named_row(in tables.effect_rows, in names, in packages, count, tables.builtin_pkg, name)
 }
 
 pub fn resolve_trait_id(in tables: Tables, name: u32) -> Option[u64] {
