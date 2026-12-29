@@ -15,8 +15,8 @@
 // `DEBOUNCE_MILLIS`. A check that gives no answer leaves the open documents
 // with their one-file answers.
 //
-// While a check is due, an open document's diagnostics on the lines an edit
-// replaced are withdrawn, and those below them move with their lines.
+// While a check is due, editing the primary or a related location
+// withdraws a diagnostic. Unaffected diagnostics move with their lines.
 //
 // An edit of only white space and comments (trivia.ves) starts no check while
 // none is waiting or running: the last check's diagnostics move with their
@@ -683,10 +683,9 @@ fn same_line(
     a[a_start..line_end(in a, in a_starts, i)].eq(in b[b_start..line_end(in b, in b_starts, j)])
 }
 
-// Publishes what is still shown for `uri` after an edit: the diagnostics
-// above the replaced lines stay, those below move with their lines, and
-// those on them go. Publishes nothing when no check reported the document or
-// its text is what the check read.
+// Publish the diagnostics whose primary and related locations survive
+// the edit. Lines below the change move with their text. Publish nothing
+// when no check reported the document or its text is what the check read.
 @allow(demote_alloc_to_region)
 fn withdraw_edited(
     inout shown: ChunkSeq[u8],
@@ -818,22 +817,36 @@ fn show_moved(
         let mut related = ChunkSeq::new[u8]();
         let mut related_rows = ChunkSeq::new[u8]();
         let mut related_count: u64 = 0;
+        let mut edited_label = false;
         for _ in 0..labels {
             let mut message_at: u64 = 0;
             let mut message_end: u64 = 0;
             let label = read_part(in bytes, inout from, inout message_at, inout message_end);
+            // A label may be the reason for the error, such as the
+            // earlier move in a use-after-move report. Consume all
+            // labels even after one invalidates the diagnostic.
+            if edited_label {
+                continue;
+            }
             let Option::Some(range) = moved_range(label, in moves, in old, in text) else {
+                edited_label = true;
                 continue;
             };
+            let message = bytes[message_at..message_end];
+            put_part(inout related_rows, range, in message);
+            if message.is_empty() {
+                continue;
+            }
             if related_count != 0 {
                 put(inout related, in ",");
             }
-            let message = bytes[message_at..message_end];
             put_related_start(inout related, range, in uri);
             related.extend(in message);
             put(inout related, in "}");
-            put_part(inout related_rows, range, in message);
             related_count = related_count +% 1;
+        }
+        if edited_label {
+            continue;
         }
         let Option::Some(range) = moved_range(primary, in moves, in old, in text) else {
             continue;
@@ -851,7 +864,7 @@ fn show_moved(
         }
         put(inout params, in DIAGNOSTIC_TAIL);
         put_part(inout kept, range, in head);
-        put_word_le(inout kept, related_count);
+        put_word_le(inout kept, labels);
         kept.extend(in related_rows.as_slice());
         count = count +% 1;
     }
@@ -2025,16 +2038,17 @@ fn shown_rows(
                 in head.as_slice(),
             );
             let related = field(in doc, diagnostic, in "related");
-            let labels = if (flags & PUBLICATION_RELATED) != 0 {
-                items(in doc, related)
-            } else {
-                0
-            };
+            // Retain each range for edit tracking. An empty payload
+            // means the client does not receive related information.
+            // Even an empty JSON string has two quote bytes.
+            let labels = items(in doc, related);
             put_word_le(inout record, labels);
             for j in 0..labels {
                 let label = item(in doc, related, j);
                 let mut message = ChunkSeq::new[u8]();
-                put_member(inout message, in doc, field(in doc, label, in "message"));
+                if (flags & PUBLICATION_RELATED) != 0 {
+                    put_member(inout message, in doc, field(in doc, label, in "message"));
+                }
                 let label_span = field(in doc, label, in "span");
                 put_part(
                     inout record,
