@@ -1175,6 +1175,9 @@ pub struct Ck {
     // The pass of the element view `match` whose scrutinee is being
     // checked, or NO_ELEMENT_VIEW (`Checker::element_view`).
     element_view: u8,
+    // Diagnostics consume the type and call tables directly. The standalone
+    // typing task also needs the R, T, K and H text rows.
+    pub emit_type_rows: bool,
     r#out: ChunkSeq[u8],
     // The function being checked returns `Str`: string literals are static
     // text (`Checker::static_text`).
@@ -1435,6 +1438,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         bound_closure: ck.bound_closure,
         lent_bodies: copy_seq[u64](in ck.lent_bodies),
         element_view: ck.element_view,
+        emit_type_rows: ck.emit_type_rows,
         r#out: copy_seq[u8](in ck.r#out),
         static_text: ck.static_text,
         fn_result: ck.fn_result,
@@ -1929,6 +1933,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         bound_closure: NONE64,
         lent_bodies: ChunkSeq::new[u64](),
         element_view: NO_ELEMENT_VIEW,
+        emit_type_rows: true,
         r#out: ChunkSeq::new[u8](),
         static_text: false,
         fn_result: NONE32,
@@ -14192,24 +14197,9 @@ fn record_call(inout ck.{fn_call_vars, fn_calls}: Ck, start: u64, end: u64, in v
     }
 }
 
-// The `K` rows of the checked function's calls (`start end`, then a tab
-// before each variable's name and its type), which also join the round's
-// calls.
-fn write_calls(
-    inout ck.{
-        box_coercions,
-        call_vars,
-        calls,
-        markers,
-        r#out,
-        ctx.names,
-        ctx.types,
-        fn_box_coercions,
-        fn_call_vars,
-        fn_calls,
-        fn_markers
-    }: Ck
-) {
+// The K rows of the checked function's calls: start and end, then a tab
+// before each variable's name and its type.
+fn write_call_rows(inout ck.{r#out, ctx.names, ctx.types, fn_call_vars, fn_calls}: Ck) {
     let mut at: u64 = 0;
     for r in 0..ck.fn_calls.len() / CALL_ROW_WIDTH {
         let row = r *% CALL_ROW_WIDTH;
@@ -14230,6 +14220,21 @@ fn write_calls(
         ck.r#out.push(10);
         at = add(at, count *% CALL_VAR_WIDTH);
     }
+}
+
+// The function's calls join the round's tables even without text output.
+fn record_function_calls(
+    inout ck.{
+        box_coercions,
+        call_vars,
+        calls,
+        fn_box_coercions,
+        fn_call_vars,
+        fn_calls,
+        fn_markers,
+        markers
+    }: Ck,
+) {
     for i in 0..ck.fn_calls.len() {
         let v = u64_at(in ck.fn_calls, i);
         ck.calls.push(v);
@@ -14402,9 +14407,8 @@ fn run_body_once(
 }
 
 // `Checker::function_body` for the expression types: the parameters bound,
-// the body checked against the declared result. Writes `F start end`, the
-// function's result `R type` (`Checker::results`) and a `T start end type`
-// row per recorded expression, or `S start end`.
+// the body checked against the declared result. Writes `F start end` for
+// a checked function, or `S start end` for a skipped one.
 pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32, first: u32) {
     let sig_index = fn_index(in ck, fname);
     ck.current = sig_index;
@@ -14547,6 +14551,20 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     ck.checked_spans.push(start);
     ck.checked_spans.push(end);
     ck.checked_spans.push(widen_u64(sig_index));
+    if ck.emit_type_rows {
+        write_type_rows(inout ck, first, body);
+    }
+    write_ops(inout ck);
+    if ck.emit_type_rows {
+        write_call_rows(inout ck);
+    }
+    record_function_calls(inout ck);
+    // The rows above name the kinds of this function's literals.
+    ck.ctx.types.clear_literal_default();
+}
+
+// The function's result `R type` and a `T start end type` per expression.
+fn write_type_rows(inout ck: Ck, first: u32, body: u32) {
     if ck.fn_actual != NONE32 {
         put(inout ck.r#out, "R ");
         debug_type(in ck.ctx.types, in ck.ctx.names, ck.fn_actual, inout ck.r#out);
@@ -14577,10 +14595,6 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         debug_type(in ck.ctx.types, in ck.ctx.names, ty, inout ck.r#out);
         ck.r#out.push(10);
     }
-    write_ops(inout ck);
-    write_calls(inout ck);
-    // The rows above name the kinds of this function's literals.
-    ck.ctx.types.clear_literal_default();
 }
 
 // The task: the function table, then each checked function (name, span,
@@ -14819,7 +14833,9 @@ pub fn check_exprs_with_budgets(
     }
     ck.checked_index = index_spans(in ck.checked_spans, CHECKED_SPAN_WIDTH);
     index_uses(inout ck);
-    write_rows(inout ck);
+    if ck.emit_type_rows {
+        write_rows(inout ck);
+    }
 }
 
 test {

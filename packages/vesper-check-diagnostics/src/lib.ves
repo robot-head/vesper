@@ -2119,12 +2119,15 @@ fn view_rewrite_first(in ck: Ck) -> bool {
     !ck.early_try
 }
 
+const SUGAR_CALL_CODE: Str = "E0143";
+const SUGAR_RULE_CODE: Str = "E0144";
+
 // Whether the reference checker rewrites the `?` core typing recorded: a view rewrite comes
 // first, and E0143/E0144 end the check before it.
 fn option_try_rewritable(in ck: Ck) -> bool {
     !ck.view_rewrite
-        && !has_word(in ck.r#out.as_slice(), "E0143")
-        && !has_word(in ck.r#out.as_slice(), "E0144")
+        && !has_word(in ck.r#out.as_slice(), in SUGAR_CALL_CODE)
+        && !has_word(in ck.r#out.as_slice(), in SUGAR_RULE_CODE)
 }
 
 // The first span past every function and typed expression of `a`, the
@@ -7693,6 +7696,11 @@ fn typed_run_with_budgets(
     let input_types = ctx.types.nodes.len();
     let mut ck = ck_new(sink ctx);
     ck.check_rewind_moves = true;
+    // The diagnostics path reads types, calls and handler rows from their
+    // tables. Keep their text if a name could also spell a code searched
+    // for by `option_try_rewritable` anywhere in the output.
+    ck.emit_type_rows = contains_text(in ck.ctx.names.text.as_slice(), in SUGAR_CALL_CODE)
+        || contains_text(in ck.ctx.names.text.as_slice(), in SUGAR_RULE_CODE);
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
     ck.element_scout = elements;
@@ -11282,6 +11290,41 @@ test {
         }
         let row = diag_at(in details.rows.as_slice(), 0);
         details.text.as_slice()[row.code_a..row.code_b].eq(in code.as_bytes())
+    }
+
+    fn type_row_output(in source: Str, expected: bool) -> bool {
+        let a = lower_source(in source).ast;
+        let words = checked_typing_input_words_of(in source, in a);
+        if u64_at(in words, 0) != STREAM_BUILT {
+            return false;
+        }
+        let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+        let answers = ChunkSeq::new[u64]();
+        let texts = ChunkSeq::new[u8]();
+        let (ck, _) = typed_run(in bytes, in answers, in texts, false);
+        !ck.ex_types.is_empty()
+            && !ck.checked_functions.is_empty()
+            && contains_text(in ck.r#out.as_slice(), in "F ")
+            && contains_text(in ck.r#out.as_slice(), in "\nT ") == expected
+    }
+
+    fn test_diagnostic_types_stay_in_tables_except_for_code_spellings() -> bool {
+        let mut details = diags_new();
+        let reason = checked(in "fn id(x: u64) -> bool { x }", inout details);
+        if !reason.is_empty() || details.rows.len() != 2 {
+            return false;
+        }
+        let expr = diag_at(in details.rows.as_slice(), 0);
+        let block = diag_at(in details.rows.as_slice(), 1);
+        code_is(in details, expr, in TYPE_MISMATCH_CODE)
+            && expr.start == 24
+            && expr.end == 25
+            && code_is(in details, block, in TYPE_MISMATCH_CODE)
+            && block.start == 22
+            && block.end == 27
+            && type_row_output(in "fn id(x: u64) -> u64 { x }", false)
+            && type_row_output(in "copy struct E0143 {} fn id(x: E0143) -> E0143 { x }", true)
+            && type_row_output(in "copy struct E0144 {} fn id(x: E0144) -> E0144 { x }", true)
     }
 
     fn test_atomic_byte_load_rejects_invalid_orders() -> bool {
