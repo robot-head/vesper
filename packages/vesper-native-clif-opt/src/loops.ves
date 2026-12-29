@@ -57,8 +57,22 @@ use @vesper/clif::codes::{
     TY_I8X16,
     TY_OTHER,
 };
-use super::{layout_blocks, layout_insts};
-use super::branches::{Cfg, Dom, block_insts_into, cfg_of, dom_of, pred_hi, pred_lo, values_into};
+use super::{layout_blocks, layout_blocks_into, layout_insts};
+use super::branches::{
+    Cfg,
+    CycleWork,
+    Dom,
+    Loops,
+    block_insts_into,
+    cycle_cfg_dom,
+    cycle_work_new,
+    dom_empty,
+    has_cycle_with,
+    loops_empty,
+    pred_hi,
+    pred_lo,
+    values_into,
+};
 use super::cleanup::common;
 
 // "No rank": a block not reachable from the entry.
@@ -218,50 +232,78 @@ fn has_two_shareable_loads(in f: Func) -> bool {
 // more than once is loaded once, at the top of the members' nearest
 // common dominator, and the others become aliases of it.
 pub fn share_invariant_loads(inout f: Func) {
+    let mut cw = cycle_work_new();
+    share_invariant_loads_with(inout f, inout cw);
+}
+
+pub fn share_invariant_loads_with(
+    inout f: Func,
+    inout cw.{
+        cfg,
+        cfg_blk,
+        cfg_dst,
+        cfg_fill,
+        cfg_inst,
+        cfg_terms,
+        cfg_valid,
+        dom,
+        dom_po,
+        dom_seen,
+        dom_valid,
+        dom_walk,
+        rank
+    }: CycleWork,
+) {
     if f.first_block() == NONE {
         return;
     }
     if !has_two_shareable_loads(in f) {
         return;
     }
-    let cfg = cfg_of(in f);
-    let dom = dom_of(in f, in cfg);
+    cycle_cfg_dom(in f, inout cw);
     let mut rank = ChunkSeq::new[u64]();
-    rank.resize(f.nblocks(), NO_RANK);
-    let np = dom.post.len();
-    for k in 0..np {
-        let b = u32_at(in dom.post, k);
-        let ok = rank.try_set(w(b), (np -% 1) -% k);
-    }
+    swap(inout rank, inout cw.rank);
+    ranks_into(in f, in cw.dom, inout rank);
     let mut member = ChunkSeq::new[u8]();
     member.resize(f.ninsts(), 0);
+    let mut insts = ChunkSeq::new[u32]();
+    let mut blocks = ChunkSeq::new[u32]();
+    let mut k1 = ChunkSeq::new[u64]();
+    let mut k2 = ChunkSeq::new[u64]();
     loop {
-        let all = layout_insts(in f);
-        let mut insts = ChunkSeq::new[u32]();
-        let mut blocks = ChunkSeq::new[u32]();
-        let mut k1 = ChunkSeq::new[u64]();
-        let mut k2 = ChunkSeq::new[u64]();
-        for q in 0..all.len() {
-            let inst = u32_at(in all, q);
-            if f.op(inst) != OP_LOAD {
-                continue;
+        insts.clear();
+        blocks.clear();
+        k1.clear();
+        k2.clear();
+        let mut wb = f.first_block();
+        loop {
+            if wb == NONE {
+                break;
             }
-            let row = f.inst(w(inst));
-            if (row.mem & SHAREABLE) != SHAREABLE
-                || g64(in rank.as_slice(), w(row.block)) == NO_RANK
-            {
-                continue;
+            let mut inst = f.first_inst(wb);
+            loop {
+                if inst == NONE {
+                    break;
+                }
+                if f.op(inst) == OP_LOAD {
+                    let row = f.inst(w(inst));
+                    if (row.mem & SHAREABLE) == SHAREABLE
+                        && g64(in rank.as_slice(), w(row.block)) != NO_RANK
+                    {
+                        let tr = type_rank(f.value_type(f.result(inst, 0)));
+                        if tr != TY_OTHER {
+                            let addr = w(f.resolve(f.arg(inst, LOAD_ADDR_ARG)));
+                            let off = (row.off & LOW_32) ^ I32_SIGN;
+                            insts.push(inst);
+                            blocks.push(row.block);
+                            k1.push((addr << SHIFT_32) | off);
+                            k2.push((tr << TYPE_RANK_SHIFT) | (row.mem & M_REGION_MASK));
+                        }
+                    }
+                }
+                inst = f.next_inst(inst);
             }
-            let tr = type_rank(f.value_type(f.result(inst, 0)));
-            if tr == TY_OTHER {
-                continue;
-            }
-            let addr = w(f.resolve(f.arg(inst, LOAD_ADDR_ARG)));
-            let off = (row.off & LOW_32) ^ I32_SIGN;
-            insts.push(inst);
-            blocks.push(row.block);
-            k1.push((addr << SHIFT_32) | off);
-            k2.push((tr << TYPE_RANK_SHIFT) | (row.mem & M_REGION_MASK));
+            wb = f.next_block(wb);
         }
         let order = sort_keys(in k1, in k2);
         let n = order.len();
@@ -288,7 +330,7 @@ pub fn share_invariant_loads(inout f: Func) {
             if (hi -% lo) >= 2 {
                 share(
                     inout f,
-                    in dom,
+                    in cw.dom,
                     in rank,
                     inout member,
                     in order,
@@ -305,6 +347,7 @@ pub fn share_invariant_loads(inout f: Func) {
             break;
         }
     }
+    swap(inout cw.rank, inout rank);
 }
 
 // One group `order[lo..hi]` of loads of the same word.
@@ -367,14 +410,19 @@ const ARG_A: u64 = 0;
 const ARG_B: u64 = 1;
 
 // The ranks (reverse postorder numbers) of the reachable blocks.
-pub fn ranks(in f: Func, in dom: Dom) -> ChunkSeq[u64] {
-    let mut rank = ChunkSeq::new[u64]();
+pub fn ranks_into(in f: Func, in dom: Dom, inout rank: ChunkSeq[u64]) {
+    rank.clear();
     rank.resize(f.nblocks(), NO_RANK);
     let np = dom.post.len();
     for k in 0..np {
         let b = u32_at(in dom.post, k);
         let ok = rank.try_set(w(b), (np -% 1) -% k);
     }
+}
+
+pub fn ranks(in f: Func, in dom: Dom) -> ChunkSeq[u64] {
+    let mut rank = ChunkSeq::new[u64]();
+    ranks_into(in f, in dom, inout rank);
     rank
 }
 
@@ -397,14 +445,6 @@ pub fn dominates(in dom: Dom, in rank: ChunkSeq[u64], a: u32, b: u32) -> bool {
     }
 }
 
-// `LoopAnalysis`: loops by number, with their headers and parents, and
-// each block's innermost loop (NONE for none).
-pub struct Loops {
-    header: ChunkSeq[u32],
-    parent: ChunkSeq[u32],
-    innermost: ChunkSeq[u32],
-}
-
 // The block of predecessor branch `k` of the CFG.
 pub fn pred_block(in f: Func, in cfg: Cfg, k: u64) -> u32 {
     f.inst(w(u32_at(in cfg.inst, k))).block
@@ -413,12 +453,16 @@ pub fn pred_block(in f: Func, in cfg: Cfg, k: u64) -> u32 {
 // `LoopAnalysis::compute`: headers in reverse postorder (a block that
 // dominates one of its predecessors), then each loop's blocks found
 // backwards from its back edges, the last loop first.
-pub fn loops_of(in f: Func, in cfg: Cfg, in dom: Dom, in rank: ChunkSeq[u64]) -> Loops {
-    let mut l = Loops {
-        header: ChunkSeq::new[u32](),
-        parent: ChunkSeq::new[u32](),
-        innermost: ChunkSeq::new[u32](),
-    };
+pub fn loops_of_into(
+    in f: Func,
+    in cfg: Cfg,
+    in dom: Dom,
+    in rank: ChunkSeq[u64],
+    inout l: Loops,
+) {
+    l.header.clear();
+    l.parent.clear();
+    l.innermost.clear();
     l.innermost.resize(f.nblocks(), NONE);
     let np = dom.post.len();
     for k in 0..np {
@@ -482,6 +526,11 @@ pub fn loops_of(in f: Func, in cfg: Cfg, in dom: Dom, in rank: ChunkSeq[u64]) ->
             }
         }
     }
+}
+
+pub fn loops_of(in f: Func, in cfg: Cfg, in dom: Dom, in rank: ChunkSeq[u64]) -> Loops {
+    let mut l = loops_empty();
+    loops_of_into(in f, in cfg, in dom, in rank, inout l);
     l
 }
 
@@ -538,16 +587,30 @@ pub fn loops_found(in f: Func, in l: Loops) -> ChunkSeq[u32] {
     found
 }
 
-// The loops in the order `hoist_loop_invariants` visits them: deepest
-// first, ties in the order the layout's blocks first name them.
-fn loop_order(in f: Func, in l: Loops) -> ChunkSeq[u32] {
+// Writes loops in the order `hoist_loop_invariants` visits them: deepest
+// first, ties in the order `blocks` first names them.
+fn loop_order_into(
+    in l: Loops,
+    in blocks: ChunkSeq[u32],
+    inout seen: ChunkSeq[u8],
+    inout found: ChunkSeq[u32],
+    inout depth: ChunkSeq[u64],
+    inout r#out: ChunkSeq[u32],
+) {
     let nl = l.header.len();
-    let mut seen = ChunkSeq::new[u8]();
+    r#out.clear();
+    if nl == 0 {
+        return;
+    }
+    if nl == 1 {
+        r#out.push(0);
+        return;
+    }
+    seen.clear();
     seen.resize(nl, 0);
-    let mut found = ChunkSeq::new[u32]();
-    let mut depth = ChunkSeq::new[u64]();
+    found.clear();
+    depth.clear();
     let mut deepest: u64 = 0;
-    let blocks = layout_blocks(in f);
     for q in 0..blocks.len() {
         let mut cur = u32_at(in l.innermost, w(u32_at(in blocks, q)));
         loop {
@@ -574,7 +637,6 @@ fn loop_order(in f: Func, in l: Loops) -> ChunkSeq[u32] {
             cur = u32_at(in l.parent, w(cur));
         }
     }
-    let mut r#out = ChunkSeq::new[u32]();
     for r in 0..inc(deepest) {
         let d = deepest -% r;
         for k in 0..found.len() {
@@ -583,7 +645,6 @@ fn loop_order(in f: Func, in l: Loops) -> ChunkSeq[u32] {
             }
         }
     }
-    r#out
 }
 
 fn is_hoist_load(op: u64) -> bool {
@@ -773,26 +834,57 @@ fn reassociate(inout f: Func, in h: Hoist, lp: u32, preheader: u32, inst: u32) -
 // invariant offsets and scales are reassociated out of address
 // arithmetic so that they hoist too.
 pub fn hoist_loop_invariants(inout f: Func) {
-    if f.first_block() == NONE {
+    let mut cw = cycle_work_new();
+    hoist_loop_invariants_with(inout f, inout cw);
+}
+
+pub fn hoist_loop_invariants_with(inout f: Func, inout cw: CycleWork) {
+    if f.first_block() == NONE || !has_cycle_with(in f, inout cw) {
         return;
     }
-    let cfg = cfg_of(in f);
-    let dom = dom_of(in f, in cfg);
-    let rank = ranks(in f, in dom);
-    let loops = loops_of(in f, in cfg, in dom, in rank);
-    let order = loop_order(in f, in loops);
-    let h = Hoist { dom, rank, loops };
-    let blocks = layout_blocks(in f);
+    cycle_cfg_dom(in f, inout cw);
+    let mut dom = dom_empty();
+    swap(inout dom, inout cw.dom);
+    let mut rank = ChunkSeq::new[u64]();
+    swap(inout rank, inout cw.rank);
+    ranks_into(in f, in dom, inout rank);
+    let mut loops = loops_empty();
+    swap(inout loops, inout cw.loops);
+    loops_of_into(in f, in cw.cfg, in dom, in rank, inout loops);
+    if loops.header.is_empty() {
+        swap(inout cw.dom, inout dom);
+        swap(inout cw.rank, inout rank);
+        swap(inout cw.loops, inout loops);
+        return;
+    }
+    let mut blocks = ChunkSeq::new[u32]();
+    swap(inout blocks, inout cw.loop_all_blocks);
+    layout_blocks_into(in f, inout blocks);
+    let mut order = ChunkSeq::new[u32]();
+    swap(inout order, inout cw.loop_order);
+    loop_order_into(
+        in loops,
+        in blocks,
+        inout cw.loop_seen,
+        inout cw.loop_found,
+        inout cw.loop_depth,
+        inout order,
+    );
+    let mut h = Hoist { dom, rank, loops };
     let mut outside = ChunkSeq::new[u32]();
+    swap(inout outside, inout cw.loop_outside);
     let mut loop_blocks = ChunkSeq::new[u32]();
+    swap(inout loop_blocks, inout cw.loop_blocks);
     let mut vals = ChunkSeq::new[u32]();
+    swap(inout vals, inout cw.loop_vals);
     let mut body = ChunkSeq::new[u32]();
+    swap(inout body, inout cw.loop_body);
     for o in 0..order.len() {
         let lp = u32_at(in order, o);
         let header = u32_at(in h.loops.header, w(lp));
         outside.clear();
-        for p in pred_lo(in cfg, header)..pred_hi(in cfg, header) {
-            let pb = pred_block(in f, in cfg, p);
+        for p in pred_lo(in cw.cfg, header)..pred_hi(in cw.cfg, header) {
+            let pb = pred_block(in f, in cw.cfg, p);
             if !in_loop(in h.loops, pb, lp) && !has(in outside, pb) {
                 outside.push(pb);
             }
@@ -863,4 +955,13 @@ pub fn hoist_loop_invariants(inout f: Func) {
             }
         }
     }
+    swap(inout cw.loop_body, inout body);
+    swap(inout cw.loop_vals, inout vals);
+    swap(inout cw.loop_blocks, inout loop_blocks);
+    swap(inout cw.loop_outside, inout outside);
+    swap(inout cw.loop_order, inout order);
+    swap(inout cw.loop_all_blocks, inout blocks);
+    swap(inout cw.dom, inout h.dom);
+    swap(inout cw.rank, inout h.rank);
+    swap(inout cw.loops, inout h.loops);
 }
