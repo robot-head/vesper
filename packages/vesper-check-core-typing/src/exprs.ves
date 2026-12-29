@@ -7743,23 +7743,58 @@ fn alloc_edge(
     ck.alloc_edges.push(end);
 }
 
-fn propagate_realtime_allocations(inout ck: Ck) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        let mut k: u64 = 0;
-        while k < ck.alloc_edges.len() {
-            let caller = u64_at(in ck.alloc_edges, k);
-            let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
-            if ck.allocating.try_get(callee) == Option::Some(true)
-                && ck.allocating.try_get(caller) == Option::Some(false)
-            {
-                let _ = ck.allocating.try_set(caller, true);
-                changed = true;
+// The first sweep handles direct calls and every chain already in
+// callee-first order. Only callers marked during that sweep can still
+// change an earlier edge. Walk their reverse edges once per new fact.
+fn propagate_growth(inout ck.{allocating, alloc_edges}: Ck) {
+    let mut pending = ChunkSeq::new[u64]();
+    let mut deferred = false;
+    let mut k: u64 = 0;
+    while k < ck.alloc_edges.len() {
+        let caller = u64_at(in ck.alloc_edges, k);
+        let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
+        if ck.allocating.try_get(callee) != Option::Some(true) {
+            deferred = true;
+        } else if ck.allocating.try_get(caller) == Option::Some(false) {
+            let _ = ck.allocating.try_set(caller, true);
+            // Until an edge is deferred there is nothing to revisit.
+            if deferred {
+                pending.push(caller);
             }
-            k = k +% ALLOC_EDGE_WORDS;
+        }
+        k = k +% ALLOC_EDGE_WORDS;
+    }
+    if pending.is_empty() {
+        return;
+    }
+
+    // Each head and link is a word offset in alloc_edges. Retain those
+    // edges in source order for the diagnostic pass.
+    let mut heads = ChunkSeq::new[u64]();
+    heads.resize(ck.allocating.len(), NONE64);
+    let mut links = ChunkSeq::with_capacity[u64](ck.alloc_edges.len() / ALLOC_EDGE_WORDS);
+    k = 0;
+    while k < ck.alloc_edges.len() {
+        let callee = u64_at(in ck.alloc_edges, k +% ALLOC_EDGE_CALLEE);
+        links.push(heads.try_get(callee).unwrap_or(NONE64));
+        let _ = heads.try_set(callee, k);
+        k = k +% ALLOC_EDGE_WORDS;
+    }
+    while let Option::Some(callee) = pending.pop() {
+        let mut edge = u64_at(in heads, callee);
+        while edge != NONE64 {
+            let caller = u64_at(in ck.alloc_edges, edge);
+            if ck.allocating.try_get(caller) == Option::Some(false) {
+                let _ = ck.allocating.try_set(caller, true);
+                pending.push(caller);
+            }
+            edge = u64_at(in links, edge / ALLOC_EDGE_WORDS);
         }
     }
+}
+
+fn propagate_realtime_allocations(inout ck: Ck) {
+    propagate_growth(inout ck);
     let mut k: u64 = 0;
     while k < ck.alloc_edges.len() {
         let caller = u64_at(in ck.alloc_edges, k);
@@ -14281,6 +14316,35 @@ pub fn check_exprs_with_budgets(
 
 test {
     use @vesper/check-data::input::{ctx_new};
+
+    fn test_growth_reaches_callers_once_across_cycles_and_duplicates() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        ck.allocating.resize(8, false);
+        // A chain in caller-first order, with a cycle between 1 and 2.
+        for i in 0..4 {
+            ck.current = n32(i);
+            alloc_edge(inout ck, n32(i +% 1), i, i +% 1);
+        }
+        ck.current = 2;
+        alloc_edge(inout ck, 1, 4, 5);
+        alloc_edge(inout ck, 3, 5, 6);
+        // A separate cycle and an isolated node have no seed.
+        ck.current = 5;
+        alloc_edge(inout ck, 6, 6, 7);
+        ck.current = 6;
+        alloc_edge(inout ck, 5, 7, 8);
+        let _ = ck.allocating.try_set(4, true);
+        propagate_growth(inout ck);
+        for i in 0..8 {
+            if ck.allocating.try_get(i) != Option::Some(i < 5) {
+                return false;
+            }
+        }
+        // Reporting still sees every original edge and span.
+        ck.alloc_edges.len() == 8 *% ALLOC_EDGE_WORDS
+            && u64_at(in ck.alloc_edges, ALLOC_EDGE_CALLEE) == 1
+            && u64_at(in ck.alloc_edges, 5 *% ALLOC_EDGE_WORDS +% ALLOC_EDGE_START) == 5
+    }
 
     fn test_place_roots_distinguish_fields_and_indexed_ownership() -> bool {
         let mut ck = ck_new(sink ctx_new());
