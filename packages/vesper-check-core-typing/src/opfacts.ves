@@ -2760,9 +2760,68 @@ fn sort_spans(in spans: ChunkSeq[u64], inout order: ChunkSeq[u64]) -> ChunkSeq[u
     r#out
 }
 
+// Calls and conversions that can fail have marks. These are the other
+// operations where ev_kind can record a failure, including a nested
+// array index on an assignment target.
+fn may_record_failure(kind: u8, op: u32) -> bool {
+    if kind == E_ARRAY_WRITE || (kind == E_INDEX && op == 0) {
+        return true;
+    }
+    if kind == E_UNARY {
+        return op == U_NEG;
+    }
+    if kind != E_BINARY && kind != E_ASSIGN {
+        return false;
+    }
+    op == B_ADD
+        || op == B_SUB
+        || op == B_MUL
+        || op == B_DIV
+        || op == B_REM
+        || op == B_SHL
+        || op == B_SHR
+}
+
+// read_expr appends the children before their parent. A scan over the
+// body's own rows therefore includes the operands of every expression.
+fn needs_facts(in ck: Ck) -> bool {
+    if !ck.facts.marks.is_empty() {
+        return true;
+    }
+    for i in w(ck.body_first)..ck.body_end {
+        let e = ck.ex(n32(i));
+        if may_record_failure(e.kind, e.y) {
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    fn test_failure_candidates_include_checked_operators_and_array_places() -> bool {
+        may_record_failure(E_UNARY, U_NEG)
+            && may_record_failure(E_BINARY, B_ADD)
+            && may_record_failure(E_BINARY, B_DIV)
+            && may_record_failure(E_ASSIGN, B_REM)
+            && may_record_failure(E_ASSIGN, B_SHR)
+            && may_record_failure(E_INDEX, 0)
+            && may_record_failure(E_ARRAY_WRITE, 0)
+            && !may_record_failure(E_INDEX, 1)
+            && !may_record_failure(E_BINARY, B_LE)
+            && !may_record_failure(E_ASSIGN, B_WRAP_ADD)
+            && !may_record_failure(E_BINARY, B_WRAP_SHL)
+    }
+}
+
 // Walks the checked `body` of the function whose parameters are
 // `fsig(params)` and keeps its failing operations in `ck.facts`.
 fn record_ops(inout ck: Ck, body: u32, params: u32) {
+    if !needs_facts(in ck) {
+        ck.facts.partial.clear();
+        ck.facts.overflow.clear();
+        ck.facts.body = body;
+        return;
+    }
     let mut fw = Fw {
         buffers: ChunkSeq::new[ChunkSeq[u32]](),
         env: ChunkSeq::new[FB](),
