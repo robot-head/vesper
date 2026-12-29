@@ -28,7 +28,7 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{find_byte, stage2_heap_mark, stage2_heap_reset};
 use self::codes::{
     COLON,
     I_ADT,
@@ -215,22 +215,28 @@ fn use_name(inout u.{names}: Uses, in a: Ast, sym: u32) {
     if sym == none() {
         return;
     }
-    let mut s = String::new();
-    let ok = a.names.resolve_into(symbol_from_id(sym), inout s);
-    let b = s.as_bytes();
-    let n = b.len();
-    let mut from: u64 = 0;
-    let mut i: u64 = 0;
-    loop {
-        if (i +% 1) >= n {
+    let name = symbol_from_id(sym);
+    let (start, end) = a.names.span(name);
+    let text = a.names.text.as_bytes();
+    let mut from = start;
+    let mut at = start;
+    while at < end {
+        at = find_byte(in text, at, end, COLON);
+        if end -% at < PATH_SEPARATOR_LEN {
             break;
         }
-        if b.try_get(i) == Option::Some(COLON) && b.try_get(i +% 1) == Option::Some(COLON) {
-            from = i +% PATH_SEPARATOR_LEN;
+        if text.try_get(at +% 1) == Option::Some(COLON) {
+            from = at +% PATH_SEPARATOR_LEN;
         }
-        i = i +% 1;
+        at = at +% 1;
     }
-    let sym2 = u.names.intern(in s[from..n]);
+    // A whole symbol already has a hash. Only a path's last segment
+    // needs to be hashed separately.
+    if from == start {
+        let _ = u.names.intern_symbol_of(in a.names, name);
+    } else {
+        let _ = u.names.intern_span_of(in a.names, name, from -% start, end -% start);
+    }
 }
 
 fn visit_list(in a: Ast, list: u32, inout u: Uses) {
@@ -282,9 +288,7 @@ fn visit(in a: Ast, e: u32, inout u: Uses) {
     } else if k == X_FIELD {
         let sym = x.b;
         if sym != none() {
-            let mut s = String::new();
-            let ok = a.names.resolve_into(symbol_from_id(sym), inout s);
-            let s2 = u.names.intern(in s.as_str());
+            let _ = u.names.intern_symbol_of(in a.names, symbol_from_id(sym));
         }
         visit(in a, x.a, inout u);
     } else if k == X_INDEX {
@@ -438,6 +442,27 @@ fn word(in s: Slice[u32], i: u64) -> u32 {
     match s.try_get(i) {
         Option::Some(v) => v,
         Option::None => 0,
+    }
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_used_names_keep_whole_symbols_and_last_path_segments() -> bool {
+        let mut a = lower_source(in "").ast;
+        let mut u = uses_of(in a);
+        let whole = a.names.intern(in "single:colon").id();
+        let path = a.names.intern(in "outer::inner::λ").id();
+        let trailing = a.names.intern(in "Scope::").id();
+        use_name(inout u, in a, whole);
+        use_name(inout u, in a, path);
+        use_name(inout u, in a, trailing);
+        use_name(inout u, in a, none());
+        u.names.len() == 3
+            && used(in u, in "single:colon")
+            && used(in u, in "λ")
+            && used(in u, in "")
+            && !used(in u, in "inner")
     }
 }
 
