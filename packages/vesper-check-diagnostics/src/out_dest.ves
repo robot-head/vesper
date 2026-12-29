@@ -603,6 +603,9 @@ struct Layout {
     limit: ChunkSeq[u64],
     linear: ChunkSeq[u64],
     leaves: u64,
+    // The leaves whose type this module does not declare, and that type.
+    foreign: ChunkSeq[u64],
+    foreign_types: ChunkSeq[u32],
 }
 
 // Preorder gives each place a contiguous half-open range of leaves.
@@ -615,6 +618,7 @@ fn layout(
     parent: u32,
     depth: u64,
     inout tree: Layout,
+    in shapes: ChunkSeq[StructShape],
 ) -> Option[u64] {
     if depth > DEPTH_LIMIT || tree.names.len() >= MAX_LAYOUT_NODES {
         return Option::None;
@@ -641,7 +645,15 @@ fn layout(
     if fixed != none64() {
         let element = list_at(in a, shape.b, 0);
         for k in 0..fixed {
-            let _ = layout(in a, ELEMENT_BASE +% n32(k), element, n32(id), depth +% 1, inout tree)?;
+            let _ = layout(
+                in a,
+                ELEMENT_BASE +% n32(k),
+                element,
+                n32(id),
+                depth +% 1,
+                inout tree,
+                in shapes,
+            )?;
         }
         tree.limit.try_set(id, tree.leaves);
         return Option::Some(tree.leaves);
@@ -657,6 +669,7 @@ fn layout(
                 n32(id),
                 depth +% 1,
                 inout tree,
+                in shapes,
             )?;
         }
         if tree.leaves == start {
@@ -696,10 +709,33 @@ fn layout(
                         child_ty = list_at(in a, args, gi);
                     }
                 }
-                let _ = layout(in a, child.name, child_ty, n32(id), depth +% 1, inout tree)?;
+                let _ = layout(
+                    in a,
+                    child.name,
+                    child_ty,
+                    n32(id),
+                    depth +% 1,
+                    inout tree,
+                    in shapes,
+                )?;
             }
         }
         break;
+    }
+    // A struct another module declares.
+    if tree.leaves == start {
+        let mut known = false;
+        for shape in shapes {
+            if symbol_eq(in a, type_id, in shape.name.as_str()) {
+                splice_node(in a, in shape, 0, id, depth, inout tree, in shapes)?;
+                known = true;
+                break;
+            }
+        }
+        if !known {
+            tree.foreign.push(id);
+            tree.foreign_types.push(type_id);
+        }
     }
     // Opaque types and type parameters can be written as a whole.
     if tree.leaves == start {
@@ -2178,6 +2214,8 @@ fn empty_layout() -> Layout {
         first: ChunkSeq::new[u64](),
         limit: ChunkSeq::new[u64](),
         linear: ChunkSeq::new[u64](),
+        foreign: ChunkSeq::new[u64](),
+        foreign_types: ChunkSeq::new[u32](),
         leaves: 0,
     }
 }
@@ -2217,6 +2255,7 @@ fn local_destinations(
     inout proven: ChunkSeq[u32],
     inout boundary: bool,
     in structs: ChunkSeq[String],
+    in shapes: ChunkSeq[StructShape],
 ) -> Option[Destinations] {
     for bi in 0..a.exprs.len() {
         let block = expr_at(in a, n32(bi));
@@ -2256,7 +2295,7 @@ fn local_destinations(
             }
             let mut tree = empty_layout();
             tree.local = true;
-            let full = match layout(in a, pat.a, stmt.ty, none(), 0, inout tree) {
+            let full = match layout(in a, pat.a, stmt.ty, none(), 0, inout tree, in shapes) {
                 Option::Some(n) => n,
                 Option::None => return Option::Some(Destinations::OutUnsupported),
             };
@@ -2370,6 +2409,185 @@ fn proven_destination(in a: Ast, id: u32, in proven: Slice[u32]) -> bool {
     false
 }
 
+// One place of a struct another module declares, as that module's layout has
+// it; `parent` indexes `StructShape.nodes`.
+pub copy struct ShapeNode {
+    // The element number of a tuple or array element, or `none()` for a
+    // named field.
+    element: u32,
+    parent: u64,
+    linear: bool,
+}
+
+// The places of a struct without type parameters, the root first.
+pub struct StructShape {
+    name: String,
+    nodes: ChunkSeq[ShapeNode],
+    // By node: the field's name, empty for the root and an element.
+    fields: ChunkSeq[String],
+    // By node: the type whose own shape lays it out, for a leaf of a type the
+    // declaring module imports, else empty.
+    types: ChunkSeq[String],
+}
+
+// Lays the places under node `node` of `shape` below the node `id` of `tree`,
+// which stands for it.
+fn splice_node(
+    in a: Ast,
+    in shape: StructShape,
+    node: u64,
+    id: u64,
+    depth: u64,
+    inout tree: Layout,
+    in shapes: ChunkSeq[StructShape],
+) -> Option[u64] {
+    if depth > DEPTH_LIMIT || tree.names.len() >= MAX_LAYOUT_NODES {
+        return Option::None;
+    }
+    if shape.nodes.try_get(node)?.linear {
+        tree.linear.push(id);
+    }
+    let start = tree.leaves;
+    let mut at: u64 = 0;
+    for inner in shape.types {
+        if at == node && !inner.is_empty() {
+            for other in shapes {
+                if other.name.as_str().as_bytes().eq(in inner.as_str().as_bytes()) {
+                    splice_node(in a, in other, 0, id, depth +% 1, inout tree, in shapes)?;
+                    break;
+                }
+            }
+        }
+        at = at +% 1;
+    }
+    let mut child: u64 = 0;
+    for field in shape.fields {
+        let row = shape.nodes.try_get(child)?;
+        let index = child;
+        child = child +% 1;
+        if index == 0 || row.parent != node {
+            continue;
+        }
+        // A field this module never names takes no access from it.
+        let name = if row.element != none() {
+            row.element
+        } else {
+            match a.names.lookup(in field.as_str()) {
+                Option::Some(sym) => sym.id(),
+                Option::None => none(),
+            }
+        };
+        let place = tree.names.len();
+        tree.names.push(name);
+        tree.parents.push(n32(id));
+        tree.first.push(tree.leaves);
+        tree.limit.push(tree.leaves);
+        let _ = splice_node(in a, in shape, index, place, depth +% 1, inout tree, in shapes)?;
+    }
+    // A place with nothing under it is one leaf.
+    if tree.leaves == start {
+        if node != 0 {
+            tree.leaves = tree.leaves +% 1;
+        }
+    }
+    if node != 0 {
+        tree.limit.try_set(id, tree.leaves);
+    }
+    Option::Some(tree.leaves)
+}
+
+// The shape of the struct `adt` of `a`, when its fields lay out.
+fn struct_shape(in a: Ast, adt: AdtNode) -> Option[StructShape] {
+    let Option::Some(variant) = a.variants
+        .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0))) else {
+        return Option::None;
+    };
+    let mut tree = empty_layout();
+    tree.names.push(adt.name);
+    tree.parents.push(none());
+    tree.first.push(0);
+    tree.limit.push(0);
+    if adt.mode == LINEAR {
+        tree.linear.push(0);
+    }
+    let unknown = ChunkSeq::new[StructShape]();
+    for k in 0..list_len(in a, variant.fields) {
+        let child = a.fields.get(idx_from_raw[FieldNode](list_at(in a, variant.fields, k)))?;
+        let _ = layout(in a, child.name, child.ty, 0, 1, inout tree, in unknown)?;
+    }
+    let mut nodes = ChunkSeq::new[ShapeNode]();
+    let mut fields = ChunkSeq::new[String]();
+    let mut types = ChunkSeq::new[String]();
+    for i in 0..tree.names.len() {
+        let name = tree.names.try_get(i)?;
+        let element = i != 0 && name >= ELEMENT_BASE && name != none();
+        let mut linear = false;
+        for place in tree.linear {
+            if place == i {
+                linear = true;
+            }
+        }
+        if element || name == none() || i == 0 {
+            fields.push(String::new());
+        } else {
+            fields.push(name_text(in a, name));
+        }
+        let mut inner = none();
+        let mut at: u64 = 0;
+        for place in tree.foreign {
+            if place == i {
+                inner = tree.foreign_types.try_get(at)?;
+            }
+            at = at +% 1;
+        }
+        if inner == none() {
+            types.push(String::new());
+        } else {
+            types.push(name_text(in a, inner));
+        }
+        nodes.push(
+            ShapeNode {
+                element: if element { name } else { none() },
+                parent: if i == 0 {
+                    0
+                } else {
+                    widen_u64(tree.parents.try_get(i)?)
+                },
+                linear,
+            },
+        );
+    }
+    Option::Some(StructShape { name: name_text(in a, adt.name), nodes, fields, types })
+}
+
+// Records the places of the structs of `a`, which another module's `out`
+// writes may name; true when any was new.
+pub fn collect_struct_shapes(in a: Ast, inout formals.{shapes}: DestinationFormals) -> bool {
+    let mut added = false;
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.is_enum || list_len(in a, adt.generics) != 0 || named(in a, adt.name, BOX_TYPE) {
+                continue;
+            }
+            let mut known = false;
+            for old in formals.shapes {
+                if symbol_eq(in a, adt.name, in old.name.as_str()) {
+                    known = true;
+                }
+            }
+            if known {
+                continue;
+            }
+            let Option::Some(shape) = struct_shape(in a, adt) else {
+                continue;
+            };
+            formals.shapes.push(sink shape);
+            added = true;
+        }
+    }
+    added
+}
+
 // Assembled modules have already resolved imports and aliases, but each
 // module still interns its own symbols. Preserve the resolved spellings
 // until both caller and callee have been checked against the same modes.
@@ -2383,6 +2601,7 @@ pub struct DestinationFormals {
     // The structs without type parameters that any module declares and
     // whose storage the schema lays out (`storable`).
     structs: ChunkSeq[String],
+    shapes: ChunkSeq[StructShape],
 }
 
 pub fn destination_formals() -> DestinationFormals {
@@ -2393,6 +2612,7 @@ pub fn destination_formals() -> DestinationFormals {
         selects: ChunkSeq::new[bool](),
         fixed: ChunkSeq::new[bool](),
         structs: ChunkSeq::new[String](),
+        shapes: ChunkSeq::new[StructShape](),
     }
 }
 
@@ -2819,6 +3039,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             inout proven,
             inout boundary,
             in formals.structs,
+            in formals.shapes,
         ) {
             return problem;
         }
@@ -2854,7 +3075,15 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                     } else {
                         p.ty
                     };
-                    let full = match layout(in a, p.name, spelled, none(), 0, inout tree) {
+                    let full = match layout(
+                        in a,
+                        p.name,
+                        spelled,
+                        none(),
+                        0,
+                        inout tree,
+                        in formals.shapes,
+                    ) {
                         Option::Some(n) => n,
                         Option::None => return Destinations::OutUnsupported,
                     };
