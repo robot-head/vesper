@@ -302,6 +302,7 @@ use self::dyn_lower::{
     FnStage,
     ForwardFailure,
     forward_failures,
+    has_dyn_type,
     lower_dyn_module,
     lower_fn_module,
 };
@@ -936,6 +937,9 @@ struct Diags {
     // carries the rows before them and `world_pending` names the reason the
     // chain would otherwise decline.
     defer_world: bool,
+    // The caller lowers pass 2's module: the trait calls of a module with
+    // conformances are instances' even where no function is bounded.
+    instances: bool,
     // Only a caller that runs the native ownership pass on this same graph
     // can defer an unsupported ownership walk after core typing.
     native_ownership: bool,
@@ -978,6 +982,7 @@ fn diags_new() -> Diags {
         types_only: false,
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
+        instances: false,
         native_ownership: false,
         skip_generator_moves: false,
         generator_move: false,
@@ -6801,7 +6806,7 @@ fn checked_lowered(
         }
     }
     // Plain conformances are `impl` blocks of their types for core typing.
-    if standalone && !builtins {
+    if standalone && !builtins && !d.instances {
         let base = stage2_heap_mark();
         match plain_conformance_module(in source, in a) {
             Option::Some(built) => {
@@ -9774,6 +9779,7 @@ fn typed_checks(
                 };
                 let mut next = diags_new();
                 next.defer_world = d.defer_world;
+                next.instances = d.instances;
                 next.native_ownership = d.native_ownership;
                 next.skip_generator_moves = d.skip_generator_moves;
                 next.tensor_lowered = d.tensor_lowered;
@@ -9827,7 +9833,8 @@ fn typed_checks(
         && !second
         && (!original.m_bounds.is_empty()
             || !ck.box_coercions.is_empty()
-            || has_bounded_conformance(in original))
+            || has_bounded_conformance(in original)
+            || (d.instances && !original.confs.is_empty()))
     {
         // The first pass's diagnostics are the module's (`fail` before pass
         // 2) when they are at the source; a clean first pass leaves pass 2.
@@ -10592,6 +10599,22 @@ pub fn vector_graph_fields(in source: Str, in a: Ast) -> DeferredFields {
 pub fn checked_fields_of_deferred(in source: Str, in a: Ast) -> DeferredFields {
     let mut d = diags_new();
     d.defer_world = true;
+    let reason = checked_package(in source, in a, inout d);
+    deferred_of(sink reason, sink d)
+}
+
+// Whether `a` writes a `dyn` type anywhere.
+pub fn writes_dyn_type(in a: Ast) -> bool {
+    has_dyn_type(in a)
+}
+
+// `checked_fields_of_deferred`, answering pass 2's module for every module
+// with conformances: the methods their trait calls reach are its `impl$`
+// functions.
+pub fn checked_fields_of_instances(in source: Str, in a: Ast) -> DeferredFields {
+    let mut d = diags_new();
+    d.defer_world = true;
+    d.instances = true;
     let reason = checked_package(in source, in a, inout d);
     deferred_of(sink reason, sink d)
 }
