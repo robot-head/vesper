@@ -8675,16 +8675,89 @@ fn first_run(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    second: bool,
+    vectors: bool,
     in capped: Slice[u64],
 ) -> (FirstAnswers, Option[(Ck, u64)]) {
+    let base = stage2_heap_mark();
     let mut scratch = diags_new();
     scratch.capped.extend(in capped);
     match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
         FirstRun::Built(ck, input_types) => {
+            if base != NO_HEAP_MARK {
+                return marked_run(base, in source, in a, second, vectors, sink ck, input_types);
+            }
             let answers = run_answers(in source, in a, in ck);
             (answers, Option::Some((ck, input_types)))
         },
-        FirstRun::Finished(_) => (no_answers(true), Option::None),
+        FirstRun::Finished(_) => {
+            free_stage_garbage(base);
+            (no_answers(true), Option::None)
+        },
+    }
+}
+
+// A marked heap can fit one typing run. Keep it for the final check if it
+// answers all the scouts. Otherwise carry just the rewrite (or its small
+// inputs) across the reset before another typing run starts.
+fn marked_run(
+    base: u64,
+    in source: Str,
+    in a: Ast,
+    second: bool,
+    vectors: bool,
+    sink ck: Ck,
+    input_types: u64,
+) -> (FirstAnswers, Option[(Ck, u64)]) {
+    if ck.ceiling_refused {
+        // A capped run cannot answer for the uncapped scouts.
+        stage2_heap_reset(base);
+        return (no_answers(false), Option::None);
+    }
+    if vectors {
+        let sites = vector_method_sites(in ck);
+        if !sites.is_empty() {
+            if let Option::Some(rewritten) = vector_method_module(in a, in sites) {
+                let module = module_above_garbage(base, sink rewritten);
+                let mut saved = no_answers(true);
+                saved.vectors = Option::Some(module);
+                return (saved, Option::None);
+            }
+        }
+    }
+    if second {
+        return (no_answers(true), Option::Some((ck, input_types)));
+    }
+    if !ck.option_tries.is_empty() && has_try(in a) {
+        let tries = try_words(in a, in ck);
+        if u64_at(in tries, 0) == SCOUT_REWRITE {
+            let words = compact_words(base, in tries);
+            let mut saved = no_answers(true);
+            saved.tries = words;
+            return (saved, Option::None);
+        }
+    }
+    // Only the two remaining scouts inspect the typing rows.
+    let updates = !ck.struct_updates.is_empty() && has_struct_update(in a);
+    let elements = has_element_chain(in a);
+    if !updates && !elements {
+        return (no_answers(true), Option::Some((ck, input_types)));
+    }
+    let mut rows = diags_new();
+    let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout rows);
+    let clean = skipped == NONE64 && rows.rows.is_empty();
+    let again = (updates && clean) || (elements && !skips_again(in a, skipped));
+    if again {
+        stage2_heap_reset(base);
+    }
+    let mut saved = no_answers(true);
+    saved.updates = updates;
+    saved.clean = clean;
+    saved.skipped = skipped;
+    if again {
+        (saved, Option::None)
+    } else {
+        (saved, Option::Some((ck, input_types)))
     }
 }
 
@@ -8863,11 +8936,23 @@ fn first_step(
     loops_after: u64,
     inout d.{capped, rels, rows, synthetic_from, text}: Diags,
 ) -> FirstStep {
-    let asks = may_call_vector_methods(in a)
-        || (!second && (has_try(in a) || has_struct_update(in a)));
-    // A heap that frees by a mark can't hold the first run beside the next.
-    let (answers, kept) = if asks && stage2_heap_mark() == NO_HEAP_MARK {
-        first_run(in source, in a, plain, in original, resolving, in d.capped.as_slice())
+    // On a marked heap a struct update alone would discard the shared
+    // run before the rewrite. Let its own scout do that work once.
+    let vectors = may_call_vector_methods(in a);
+    let asks = vectors
+        || (!second
+            && (has_try(in a) || (stage2_heap_mark() == NO_HEAP_MARK && has_struct_update(in a))));
+    let (answers, kept) = if asks {
+        first_run(
+            in source,
+            in a,
+            plain,
+            in original,
+            resolving,
+            second,
+            vectors,
+            in d.capped.as_slice(),
+        )
     } else {
         (no_answers(false), Option::None)
     };
