@@ -1,29 +1,243 @@
 # Chapter 1 validation
 
-**Owner review required.** The [review table](REVIEW-STATUS.md) lists the open obligations for the [Typst manuscript](content.typ). The PDF passes the layout and evidence matrix checks. The standalone WAL checks cover a transaction with a single slot. The linked allocator checks cover the exported leaf. Neither establishes general compiler refinement.
+**Owner review required.** The [review table](REVIEW-STATUS.md) distinguishes the claims about the [manuscript](content.typ), the executable examples, the Lean models and the compiler. The linked allocator check covers a particular export. The log writer uses one slot and a definite flush outcome.
 
-## Reproducing the checks
+## Build inputs
 
-Run from the repository root. Uppercase arguments denote paths to the named tools or artifacts. Use a single source tree for the compiler, generated modules and publication. Keep the original and optimized outputs for comparison.
+Run the commands from the repository root. Uppercase names stand for paths. Keep the executable, component, extracted modules and PDF from the same source tree. The [manuscript guide](README.md) lists the tools and the [Bazel guide](../bazel.md) describes the stages.
+
+- Use Lean 4.37.1 and Typst 0.15.1. Set `WASMTIME_BIN` to the pinned Wasmtime executable for checks that take a component.
+- `bazel build //:stage2_compiler //:cli_wasm` supplies the Stage 2 builder (`STAGE2.wasm`), the uncomposed CLI (`CORE.wasm`) and the composed CLI (`CLI.wasm`). The native `VESPER` command comes from `bazel build //:vesper_shipped_compiler`.
+- Produce the WAL core artifact (`CANDIDATE.wasm`) with `WASMTIME run --dir . --env VESPER_STAGE2_CORE=1 STAGE2.wasm examples/wal CANDIDATE.wasm`. Use the generated file as input to the independent rebuild.
+- Build the PDF from `docs/manuscript/main.typ` with the pinned fonts as described in the [manuscript guide](README.md#rebuild).
+
+## Transaction and borrowing
+
+Run `VESPER run examples/wal`. A zero result requires seven independent checks and two tests that reuse the broker and storage. A successful append followed by a bad checksum must leave the count at 5, the index at 1 and the recycled payload at 2. A flush failure one increment below the maximum must preserve that last increment for a successful retry. Both tests check the release after each call and finish with both observation flags set.
 
 | Command | Evidence required |
 | --- | --- |
-| `bazel build //:cli_wasm //:port_builder //:vesper_shipped_compiler` | A composed CLI, a Stage 2 builder and the shipped native executable. |
-| `aspect manuscript test` | Structural checks on the evidence tasks. |
-| `WASMTIME run --dir . CLI.wasm test packages/vesper-check-diagnostics --filter test_method_ --json` | The package tests cover receiver selection and argument crossings. This package run remains unverified. Independently, `aspect manuscript chapter-one` runs eighty-five controls on the generated `ModalRows.ves` for owner matching, duplicate order, missing rows, list bounds, absent names, expression defaults, nested field lookup, initialization, wrapper decoding, scoped binder membership, capsule payloads, recursive occurrence checks, field facts, conflicting child annotations, graph reads and nominal types including `RegionSeq`, plus multibyte, empty, final and absent names. The dispatch controls check the returned identifier, receiver count, indirect value and visitor state for typed and untyped receivers, absent places, method misses, ordinary names and capsule operations. The argument controls check both diagnostic spans, the first error, generic receivers, ordered moves, foreign calls and exclusive access. Binding controls check receiver offsets, paired and declared parameters, fallback rows, marker mismatches, erased receivers and ghost context. The binding and local read cases check absent rows, usage bits, capture, borrowing, order, exclusive access and ghost effects. Generated guard and usage scans check empty and populated stacks, moved and captured bindings, borrowing and missing obligations. `intern_spelling` checks each registered insertion and `spelling_view` ties the byte range to the slice instructions. It audits `method_row_exact` and `method_signature` for arbitrary input tables under the stated spelling and width assumptions. Four pairs of source checks exercise typed receivers, `self`, fields of `self` and fields of generic wrappers. Each rejects a pinned argument at the unqualified parameter with E1596 on the argument. The receiver proofs cover arbitrary finite field paths including field initialization and substitution in binder order, and the enclosing implementation search. |
 | `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only nested_projections_through_an_inferred_callback` | Both projections checked. Disjoint returns 42 and overlapping fails with E0301. |
 | `WASMTIME run --dir . CLI.wasm check examples/rejected/error_unwind.ves --json` | One E0402 on the abortable call while `tx` is live. |
-| `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_one_wal_exits_preserve_ownership` | The WAL executable returns zero and unwinding past the owner fails with E0402. |
+| `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_one_wal_exits_preserve_ownership` | The WAL executable returns zero. Unwinding past the owner fails with E0402. Retrying with the moved batch fails with E0303. |
+| `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only stage2_checks_explicit_argument_modes` | A shared read of an affine payload permits a later move or drop. Moving a borrowed affine or linear record to a sink fails with E0305, including through `inout`. Replacing the batch in place and consuming the old value returns 42. The copyable control also returns 42. A second move through a one-argument sink fails with E0303. So does a read after a move on just one of the two incoming paths. |
 | `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only result_propagation_stops_at_the_matching_handler` | All three cases checked. The outer ticket yields 42, the lost local gives E0402 and the skipped move gives E0309. |
 | `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only fail_effect_calls_preserve_the_enclosing_obligations` | Four cases check the borrowed owner, skipped move and two ways of losing a local ticket. |
-| `aspect manuscript grammar-evidence -- LEAN` | Verify the 731 grammar rules, 78,358 decisions and 250 traces, including escrow and negative controls. Replay the 37 theorem roots. |
+| `aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN CANDIDATE.wasm` | Compare the WAL core byte for byte, compare the listing with its source, and replay the CRC, single-call, seven-case and repeated-call proofs. |
+| `aspect manuscript wal-native -- WASMTIME CLI.wasm AARCH64_GCC QEMU` | Run the original and nine variants, each negating one required check. Both optimization modes on Linux x86-64 and emulated AArch64 must return zero for the original and one for each variant. Set `WAL_ARM_SYSROOT` to the cross sysroot. |
+
+The WAL audit compares `append_batch`, `append_or_fail` and `append_caught` with §1.4. The single-call theorem covers every payload, tag, count and flush input. `emitted_monadic` checks synchronization before return or failure in a lawful monad. `emitted_client` checks what each exit sees when a handler saves that frame and updates its captured state.
+
+The history theorems summarize all finite lists of requests. In particular, `emitted_capacity` compares the list of successful writes with a prediction using just the inputs and the available increments. A fresh build and a successful run establish the behavior of the tested executable on those cases. The proof about the extracted functions has its own assumptions.
+
+## Compiler and proof checks
+
+| Command | Evidence required |
+| --- | --- |
+| `aspect manuscript test` | Structural checks on the evidence tasks. |
+| `WASMTIME run --dir . CLI.wasm test packages/vesper-check-diagnostics --filter test_method_ --json` | The package tests cover receiver selection and argument crossings. The [generated controls](#receivers-and-binders) exercise the extracted tables separately. |
+| `aspect manuscript grammar-evidence -- LEAN` | Check 735 grammar rules, 78,699 decisions and 250 traces, including escrow and negative controls. Replay the 37 theorem roots. |
 | `WASMTIME run --dir . CLI.wasm test packages/vesper-loom-calculus/src/solve.ves --json` | All 34 solver tests pass, including `test_visit_queue`, where the snapshot contains two live edges after three edge writes. The Chapter 1 audit checks `scheduled_graph` and `scheduled_snapshot` for arbitrary valid inputs. |
 | `aspect manuscript arena-evidence -- tests/fixtures/lean_extract/arena/allocate_once.ves LEAN WASMTIME CLI.wasm` | Check both linked allocator symbols against the original and optimized extractions. General lowering and dynamic requests require the Chapter 1 gate and the additional proof in item 10. |
-| `aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN CANDIDATE.wasm` | Byte equality for the WAL core, source and listing correspondence, and kernel replay. |
-| `aspect manuscript wal-native -- WASMTIME CLI.wasm AARCH64_GCC QEMU` | Plain and optimized Linux binaries and negative controls. Set `WAL_ARM_SYSROOT` to the cross sysroot. AArch64 execution here uses emulation. |
-| `bazel build //:cli_wasm //:port_builder //:exe_builder` then `aspect manuscript release-builders -- WASMTIME bazel-bin` | Rebuild generations A, B and C from the seed, check B and C byte for byte, and compare A and B with the Bazel stages. A and C must each reproduce the CLI core, executable builder and port builder from Bazel. The task compares the WebAssembly builders. The native executable needs a separate check. |
-| `aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN CANDIDATE.wasm CORE.wasm WAC` | A compiler fixed point, matched CLI core and composition, and the WAL comparison across generations. The extraction comparison includes `LookupExtract.lean`. The modal proofs import the parser through this separate lookup module without importing the arena definitions. |
-| `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER` | Fresh extractions, exact dependency checks, kernel replay and permitted axioms for the evidence matrix. The `graph_resources` audit requires `finish_widths` and `decodedLocal` for local array lengths, `binding_spill_sources`, `prior_address` and `finish_addresses` for spill eligibility and live definitions and `SlotGrowth.chain` for the slot budget. `graph_locals_budget` requires `initial_resources` and the emitted loop. `graph_prefix` requires that budget, `graph_exact`, `packed_homes`, `prefix_scope` and the generated prefix fuel definition. `deferred_resolver` connects the generated SSA read to the parameter search and result pop. `queued_definition` checks the pending list and the installed value. `queue_begin` and `queue_shape` cover arbitrary predecessor counts. `remove_param` covers all generated branches and `shifted_entries` checks the affected span. The regression removes a middle parameter in a relocated list, checks both new indices and the neighboring list, then removes the last parameter and tries an invalid value. `lookup_common` checks the scan from lookup entry through `finish_same` for a common resolved value. `queue_complete` connects scheduling to lookup and parameter removal for present definitions. `queue_missing` covers empty and self-only predecessor lists. The control seals eight scalar and vector reads without predecessors, checks constant reuse against a last-byte mismatch and checks zero insertion before a self jump. `queue_conflict` connects differing resolved inputs to the edge traversal. The diamond control seals three pending variables, checks elimination of the common parameter, verifies both retained indices and both argument lists after relocation, and seals again. The source block control checks partial status, empty pending and addition lists, stable instruction count on resealing, rejection at the block count and no further changes after failure. The state machine control feeds two equal inputs through an alias and a trailing self edge, then checks the saved result and all three call stacks. The control also feeds a sentinel and one other predecessor value, checks the saved result, block and type, then resolves an alias through that parameter. The control queues zero and two predecessors on the same stack and checks the saved prefix, finish arguments and reversed instruction order. `append_params` covers all three pool layouts. The regression interrupts a two-parameter list with another block, then checks relocation and a contiguous append. `deferred_spill` requires the generated variable read, parameter append, builder writeback, entry capacity proofs and spill tail. The control checks both operands of the spill store, repeated reads of the queued parameter and resolution to the original value after sealing. It reads consecutive mixed and empty packets and checks the cursor, names and stack-slot count. Wiring mutations discard the block count, change the pointer type or omit a fresh-table swap. `restore_room` uses the SSA insertion and builder growth bounds to derive capacity for the tail. Reused variables pass through `reuse_input` and `local_spill_sources`. For fresh spills `row_ready` requires `fresh_input`, which uses the register initializer’s SSA write and a bound on the widest slot. `graph_placement` checks the machine header and both successful layout paths against all descriptors appended by the local loop. The image checks cover both control-flow restarts, preferred and declined candidates, ties, the linear fallback and Windows argument tags. Mutations that shorten the saved prefix or overwrite a slot are rejected. The native frame controls check both optimization modes, mixed slot widths, alignment padding, the first non-slot record, exact and insufficient x86 limits, and malformed alignment on both targets. They check second-word displacement, one-byte overrun rejection, the x86 zero, short and full immediate cases, and Arm adjustments below, at and above one page. Reservation cases include exact and rejected x86 limits, shifted caller saves, a Darwin frame record, late Arm spills, an unpromoted home and Arm frame overflow. Scalar and vector spill tests check exact capacity, rejection of incomplete pairs and excess requests, reuse at expiry and final page rounding. The frame controls compare 205 word writes per optimization mode on empty, short and fitting arrays, including unaligned indices and the maximum unsigned offset. They check a nonempty append and an Arm prefix patch with a preserved suffix. Frame checks exercise both x86 calling conventions, spill rejection and reuse at lifetime boundaries, register and callee masks, and Arm argument capacity and overlap rejection. The continuation controls check both optimization modes, zero through multiple call results, local aliasing and shadowing across packet boundaries, tree and empty-tree boundaries, one-word and two-word spill stores, signed and unsigned widening, low-word reduction, optimized and unoptimized narrowing, and slot refusal after builder failure. The modal audit checks the emitted base, prefix and reaper comparisons. Nested slice tests cover two projected operands, both conflicting join arms, adjacent views and an empty one-past suffix. Positive cases return 42 and emit an AArch64 object. Both frontends reject overlap with E0301. |
+| `aspect manuscript check-proofs -- --lean LEAN --typst TYPST --vesper CLI.wasm` | Extract and compile every cited proof. Report all failures and skipped importers together. |
+| `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER` | Extract the Chapter 1 matrix, check required dependencies, replay the kernel, check the permitted axioms and run the native artifact auditor. |
 | `aspect manuscript check-draft -- WASMTIME CLI.wasm LEAN TYPST PDF` | Checks the PDF against its sources and replays the evidence matrix in the Lean kernel. The report counts distinct matrix theorems and audited Lean modules across all chapters. |
+
+For the scheduler, check both multiplicity and identity. `scheduled_balance` counts even two admitted reads with equal data. After a cancellation, a matching completion and a repeated completion for the same ID, the first completion transfers one holding to the queue and the repeat transfers none. `unique_delivery` assumes a key unique across admissions. A worker that yields again can appear in several admissions, so its worker ID alone need not qualify.
+
+The Appendix A.1 citations under `DecisionCorrespondence` share one extraction. To find a proof, use the subject of the claim.
+
+| Subject | Proof source |
+| --- | --- |
+| Loans, permissions, stack placement and handles | [DecisionCorrespondence](../../packages/vesper-lean-extract/proofs/DecisionCorrespondence.lean) |
+| Digits, token spans and literal ranges | [LiteralTokens](../../packages/vesper-lean-extract/proofs/LiteralTokens.lean) |
+| Calls and handler exits | [MonadicCalls](../../packages/vesper-lean-extract/proofs/MonadicCalls.lean) |
+| Refinement candidates and convergence | [InferenceCorrespondence](../../packages/vesper-sundance/InferenceCorrespondence.lean) |
+
+Each file imports `DecisionExtracted` directly. The gate locates each cited theorem in exactly one file, then replays that module with its own imports. A missing theorem, a duplicate definition or a required dependency absent from the proof fails the check.
+
+### Calls and cancellation
+
+Consider a client that calls a function, saves the returned fields and then waits for a reply. If the wait records a cancellation, the handler sees the saved fields and the cancellation. The client’s next call never runs. `Monadic.interrupted` permits the wait itself to have effects. The simpler `discarded_suffix` covers an exit that only returns a frame and an error.
+
+Check three boundaries in `lower_direct`.
+
+- The input decoder distinguishes malformed program trees from valid calls that produce no answer at the selected fuel. A successful call carries its mutable outputs and observed call trace.
+- A recursive step must be monotone, its wrapper must unfold by that step, and the companion must return a value at the stated fuel. The target can use more fuel.
+- The generated `liftAction` and bind operate over a lawful base monad. `clients_iff` uses a pair of handlers that return the frame and chosen exit to recover the direct result, including residual effects.
+
+The program trees and actions are supplied. The proof does not reconstruct them from Vesper source or establish that every recursive computation terminates.
+
+### Integer literals
+
+The Chapter 1 gate extracts the number scanner from `lex.ves` and the word decoder from `parse.ves` with their helpers in `packages/vesper-front/src`. It compares the optimized and unoptimized programs and reports. Six entries and their partial blocks have an exact omission list. The number and float suffix entries contain their blocks in a single fuel companion. Every other omitted block has a separate one.
+
+`Literal.number_span` starts at an in-bounds digit and assumes that the number routine returns a plain integer. It proves the span and checks all 256 possible byte values against the four digit masks. A separator can start a hexadecimal body. Compare `0x___` with `0x_0`. Both scan as integers, but only the latter contains a digit after the prefix. For either body, `Literal.word_exact` bounds the word decoder by nine steps per source byte plus four for entry and exit.
+
+For the polynomial, `7` and `0x07` give the same value. The decimal maximum `18446744073709551615` fits in a word. For `18_446_744_073_709_551_616`, the last multiplication fits and the last addition overflows. This sends the parser to the wide decoder. The [boundary test](../../tests/wasm-probes/package-io/chapter_one_integer_boundaries/literals.probe) checks token kinds, offsets, suffixes and floats, then exercises the actual decoders up to the largest 128-bit value and one beyond it.
+
+```sh
+aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_one_integer_boundaries
+```
+
+### Receivers and binders
+
+Consider a block that introduces a second `batch`, then an unrelated `count`. In `Access.registered_block`, take the outer table to contain the first `batch` and supply the two new rows in that order. The spelling selects the inner `batch` even though `count` is the last row. `Access.last_read` checks the selected slot, immutable alias, read result, state change and restrictions. Closing the block restores the outer name table. It does not undo moves. `Access.nested_names` checks two successive closes at their saved lengths.
+
+`aspect manuscript chapter-one` checks the generated `ModalRows.ves` for owner matching, duplicate order, missing rows, list bounds, absent names, expression defaults, nested field lookup, initialization, wrapper decoding, scoped binder membership, capsule payloads, recursive occurrence checks, field facts, conflicting child annotations, graph reads and nominal types including `RegionSeq`, plus multibyte, empty, final and absent names.
+
+The dispatch controls check the returned identifier, receiver count, indirect value and visitor state for typed and untyped receivers, absent places, method misses, ordinary names and capsule operations. The argument controls check both diagnostic spans, the first error, generic receivers, ordered moves, foreign calls and exclusive access. Binding controls check receiver offsets, paired and declared parameters, fallback rows, marker mismatches, erased receivers and ghost context.
+
+The binding and local read cases check absent rows, usage bits, capture, borrowing, order, exclusive access and ghost effects. Generated guard and usage scans check empty and populated stacks, moved and captured bindings, borrowing and missing obligations. `intern_spelling` checks each registered insertion and `spelling_view` ties the byte range to the slice instructions. The task audits `method_row_exact` and `method_signature` for arbitrary input tables under the stated spelling and width assumptions.
+
+Four pairs of source checks exercise typed receivers, `self`, fields of `self` and fields of generic wrappers. Each rejects a pinned argument at the unqualified parameter with E1596 on the argument. The receiver proofs cover arbitrary finite field paths including field initialization and substitution in binder order, and the enclosing implementation search.
+
+### Loan and ownership checks
+
+The modal audit checks the emitted base, prefix and reaper comparisons. Nested slice tests cover two projected operands, both conflicting join arms, adjacent views and an empty one-past suffix. Positive cases return 42 and emit an AArch64 object. Both frontends reject overlap with E0301.
+
+In `fission.ves`, `capture_parameter` saves the previous capture count and passes it to `capture_place` for every origin. The gate checks these calls and extracts `reap_conflict`. The scan itself is a model. `Suspension.alternative` checks the difference between two possible sources of one parameter and two simultaneous parameters. For `Suspension.all_choices`, the frozen loans must already be safe, each resolved owner must be registered, and the place comparison must detect overlapping byte ranges of the same owner when both places are known. The extracted test treats a missing place conservatively.
+
+For typed loans, check that `typed_field_call` depends on path resolution, packing and the checked call. Check that `typed_exchange` uses the typing derivation and the heap update.
+
+The branch proof `branch_uses_exact` uses the extracted `use_whole`, `join_states` and `state_debt` on one tracked owner. Both arms have to admit the same suffix of accesses. The element scan applies the use and debt checks separately to each registered element. Exact consumption also needs the frame balance and the empty-debt check at possible exits.
+
+### Proof-only arguments
+
+Run `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only ghost-interleaved`. The positive case encodes the retained values 4, 2 and 4 as the digits of 424. It changes both proof arguments, repeats the call and returns 42 if both answers agree with 424. Substituting a ghost binding for the last runtime value must fail with E1597.
+
+In `GhostCorrespondence`, `retained_arguments` preserves the order and multiplicity of keys. For `same_traces` and `same_streams`, both call graphs must pass their totality walks, the scheduled sites must be checked roots and each pair of arguments must agree on erasure. The runtime step relation and retained inputs must match across programs. The budget in `bounded_schedule` applies separately at each call, including repeated calls in a loop.
+
+### Bounded inference
+
+Run `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_one_inference_boundaries`. Four relations fit when the candidate limit is four. At three the checker stores only the first three and declines the inference. With a single round available, an unchanged pass converges. Removing a candidate in that pass requires another round, so the same limit gives an unknown verdict. A second pass that touches only a dead position and an out-of-range index makes no change.
+
+The loop checker sets a limit of 128 candidates and uses the Sundance default of 65 rounds. Fitting the list alone cannot guarantee convergence. `Sundance.greatest` requires a complete list, more rounds than candidates and exact answers. `Sundance.reached_circuit` needs only sound positive answers for an accepted run, the interpretation of the loop and valid wires for each candidate. Its scan models query evaluation and calls the extracted storage and control functions. The solver still has to justify those answers.
+
+### Host effects
+
+For the [callback example](REVIEW-STATUS.md#effects-reached-through-a-callback), the Chapter 1 audit checks `propagation_paths` against the modeled `effectStep`. Check that the fixed point and ceiling results use `effect_summary_exact`, including its graph closure hypothesis. The extracted `missing_caps` test covers a different direction. It checks that a callee carries the capabilities required by the caller.
+
+## Lowering and machine frames
+
+The [arena review](REVIEW-STATUS.md#arena-lowering) states which hypotheses the controls exercise.
+
+### Graph builder and SSA
+
+The Chapter 1 gate runs `nested_read_probe` with and without optimization. The entry block branches to a loop or to a join. The loop branches back to itself or to the same join. All three blocks are sealed before the first read at the join.
+
+| Variable | Expected result |
+| --- | --- |
+| Defined at entry | The join saves the entry value while it resolves the loop. The self-edge finds the parameter recorded before the nested read. Both the loop and the join resolve to the entry value. |
+| Missing at entry | The entry inserts one zero. A repeated read resolves to that instruction without starting another search. No temporary parameter, call, result or status update remains pending. |
+
+`fresh_readable` uses the definition table before the miss. The self-edge needs no earlier definition. For general nesting, `resolution_run` checks each step against a finite derivation. `builder_nested` uses one derivation per pending variable with the function and table left by the preceding read.
+
+The `graph_resources` audit requires `finish_widths` and `decodedLocal` for local array lengths, `binding_spill_sources`, `prior_address` and `finish_addresses` for spill eligibility and live definitions and `SlotGrowth.chain` for the slot budget. `graph_locals_budget` requires `initial_resources` and the emitted loop. `graph_prefix` requires that budget, `graph_exact`, `packed_homes`, `prefix_scope` and the generated prefix fuel definition.
+
+`deferred_resolver` connects the generated SSA read to the parameter search and result pop. `queued_definition` checks the pending list and the installed value. `queue_begin` and `queue_shape` cover arbitrary predecessor counts. `remove_param` covers all generated branches and `shifted_entries` checks the affected span. The regression removes a middle parameter in a relocated list, checks both new indices and the neighboring list, then removes the last parameter and tries an invalid value.
+
+`lookup_common` checks the scan from lookup entry through `finish_same` for a common resolved value. `queue_complete` connects scheduling to lookup and parameter removal for present definitions. `queue_missing` covers empty and self-only predecessor lists. The control seals eight scalar and vector reads without predecessors, checks constant reuse against a last-byte mismatch and checks zero insertion before a self jump.
+
+`queue_conflict` connects differing resolved inputs to the edge traversal. The diamond control seals three pending variables, checks elimination of the common parameter, verifies both retained indices and both argument lists after relocation, and seals again. The source block control checks partial status, empty pending and addition lists, stable instruction count on resealing, rejection at the block count and no further changes after failure.
+
+The state machine control feeds two equal inputs through an alias and a trailing self edge, then checks the saved result and all three call stacks. The control also feeds a sentinel and one other predecessor value, checks the saved result, block and type, then resolves an alias through that parameter. The control queues zero and two predecessors on the same stack and checks the saved prefix, finish arguments and reversed instruction order. `append_params` covers all three pool layouts. The regression interrupts a two-parameter list with another block, then checks relocation and a contiguous append.
+
+### Fiber reservations
+
+For a 4 KiB page and a request for 16 KiB, Linux and macOS reserve six pages. The context occupies the first, the guard the second and the stack the remaining four. Windows reserves eleven pages for the same request. It places a 20 KiB overflow reserve between the context and guard. A request for 16 KiB plus one byte takes one more usable page on each platform.
+
+The gate extracts both variants of `stack_plan`, the platform guard definitions and the arithmetic in `reserve_stack`. It reads the Windows page constant from `packages/vesper-fiber-stack/sys/fiber.vsys`. `MappedStack.offsets` checks the subtractions used to locate the guard and size the reserve, as well as the addition at the stack top. The proof assumes a page-aligned mapping separate from the scheduler stack whose end fits in a word.
+
+### Handler frames
+
+`EvidenceUnwind.Checked.equal_words` uses two caller registers that both need identity 7 from the inner handler. With a canonical frame address of 96, offsets 16 and 8 select separate words at 80 and 88. Both words may contain 7. Repeating offset 8 fails even though each lookup alone still gives 7. The other controls cover an unaligned word, overlap with the switch’s publication cell, the outer identity, a frame that makes no progress and an invalid register.
+
+`Arm.allocation_table`, `SysV.allocation_table` and `Win64.allocation_table` check every entry against a single switch execution. The check maps register indices to ABI numbers, restricts spills to complete aligned live words and traces the supplied unwind rows. It assumes the switch’s entry conditions. The compiler’s choice of entries and decoding of the rows remain separate obligations.
+
+The [unwinder](../../packages/vesper-fiber-unwind/src/abi.ves) indexes those registers by DWARF column. For example, on x86-64 the instruction encoding of RBP is 5, but its DWARF column is 6. The extracted `register_index` finds slot 1 for that column on both x86 targets. The saved word is at byte 48 on System V and byte 272 on Win64. Using column 5 instead would select RDI on Windows.
+
+The [readback proofs](../../packages/vesper-fiber-unwind/UnwindCorrespondence.lean) check both directions of the register lookup, the width and the offset of all 25 general registers across the three layouts. They give the search five units of fuel per general register. The switch images supply the words at those offsets. `arm_handler`, `sysv_handler` and `win_handler` recover the requested installation at either park in the nested example. These results assume that the stack copy supplies the same words as the saved image.
+
+`Reader.header` also checks the word reads at the start of the [stack walk](../../packages/vesper-fiber-unwind/src/walk.ves). Count the return address, each general register and each preserved vector word. System V reads 7 words, AArch64 reads 20 and Win64 reads 29. The Win64 count includes both halves of ten XMM registers.
+
+Each offset is word aligned, the words are disjoint and the last byte of each word lies inside the switch frame. The walk checks that adding the frame size to the saved stack pointer does not wrap, the copy contains the frame and its end is at or below the stack top. Under those three conditions the address and the index into the copy both fit, including the end of the last word. The proof uses the extracted layout functions and models the walk’s reads. It assumes the bytes in the copy are faithful.
+
+For Win64, the gate cross-compiles the fiber probe, links the COFF object with LLD and checks the section, link map and bytes through the padding before `first_frame`. The [decoder](../../tests/fixtures/lean_extract/evidence_win.proofs.lean) checks the instructions surrounding both general-register banks and decodes the two sets of moves independently. The publication cell must lie outside both frames. The live spill area starts above the return address and the four home slots.
+
+Replacing the return with a no-op fails decoding. Changing the first save from R15 to R14 still decodes, but the saved identity differs when those registers hold distinct values. The proof checks address bounds and alignment. It assumes that memory and Windows thread storage are accessible and that the control restores and return do not fault.
+
+### Spill and frame layout
+
+`deferred_spill` requires the generated variable read, parameter append, builder writeback, entry capacity proofs and spill tail. The control checks both operands of the spill store, repeated reads of the queued parameter and resolution to the original value after sealing. It reads consecutive mixed and empty packets and checks the cursor, names and stack-slot count. Wiring mutations discard the block count, change the pointer type or omit a fresh-table swap.
+
+`restore_room` uses the SSA insertion and builder growth bounds to derive capacity for the tail. Reused variables pass through `reuse_input` and `local_spill_sources`. For fresh spills `row_ready` requires `fresh_input`, which uses the register initializer’s SSA write and a bound on the widest slot.
+
+`graph_placement` checks the machine header and both successful layout paths against all descriptors appended by the local loop. The image checks cover both control-flow restarts, preferred and declined candidates, ties, the linear fallback and Windows argument tags. Mutations that shorten the saved prefix or overwrite a slot are rejected.
+
+### Native instructions
+
+The native frame controls check both optimization modes, mixed slot widths, alignment padding, the first non-slot record, exact and insufficient x86 limits, and malformed alignment on both targets. They check second-word displacement, one-byte overrun rejection, the x86 zero, short and full immediate cases, and Arm adjustments below, at and above one page. Reservation cases include exact and rejected x86 limits, shifted caller saves, a Darwin frame record, late Arm spills, an unpromoted home and Arm frame overflow. Scalar and vector spill tests check exact capacity, rejection of incomplete pairs and excess requests, reuse at expiry and final page rounding.
+
+The frame controls compare 205 word writes per optimization mode on empty, short and fitting arrays, including unaligned indices and the maximum unsigned offset. They check a nonempty append and an Arm prefix patch with a preserved suffix. Frame checks exercise both x86 calling conventions, spill rejection and reuse at lifetime boundaries, register and callee masks, and Arm argument capacity and overlap rejection.
+
+The continuation controls check both optimization modes, zero through multiple call results, local aliasing and shadowing across packet boundaries, tree and empty-tree boundaries, one-word and two-word spill stores, signed and unsigned widening, low-word reduction, optimized and unoptimized narrowing, and slot refusal after builder failure.
+
+### Matching exports
+
+The old manifest, `old.json`, has two exports. For `f`, ten is a ceiling. For `g`, ten is an exact cost.
+
+```json
+{
+  "exports": [
+    {"name":"f","signature":"x64/C/f","fields":"a,b","model":"V1",
+     "size":16,"alignment":8,"bound":10,"exact":false,"offsets":[0,8]},
+    {"name":"g","signature":"x64/C/g","fields":"a,b","model":"V1",
+     "size":16,"alignment":8,"bound":10,"exact":true,"offsets":[0,8]}
+  ]
+}
+```
+
+The new manifest, `new.json`, reorders the names, adds `h` and lowers the ceiling to nine.
+
+```json
+{
+  "exports": [
+    {"name":"g","signature":"x64/C/g","fields":"a,b","model":"V1",
+     "size":16,"alignment":8,"bound":10,"exact":true,"offsets":[0,8]},
+    {"name":"h","signature":"x64/C/h","fields":"a,b","model":"V1",
+     "size":16,"alignment":8,"bound":10,"exact":false,"offsets":[0,8]},
+    {"name":"f","signature":"x64/C/f","fields":"a,b","model":"V1",
+     "size":16,"alignment":8,"bound":9,"exact":false,"offsets":[0,8]}
+  ]
+}
+```
+
+Run `vesper semver old.json new.json --abi --json`. The expected report is `{"compatible":true,"diagnostics":[]}`. Comparing `old.json` with itself gives the same answer.
+
+Make one edit to a fresh copy of `new.json` for each negative test. Each report has `"compatible":false` and a diagnostic with code `E0720`.
+
+| Change to the candidate | Diagnostic names |
+| --- | --- |
+| Remove `f`, leaving `g` and `h` | `f` |
+| Remove `g` | `g` |
+| Raise the ceiling for `f` to 11 | `f` |
+| Lower the exact cost of `g` to 9 | `g` |
+| Change the offsets of `f` to `[0, 4]` | `f` |
+| Change the model of `f` to `V2` | `f` |
+| Append a second copy of `f` | `<candidate>` because decoding rejects the duplicate name |
+
+`Catalogue.by_name_exact` checks the first matching name against every old entry after decoding. `paired_exact` connects the per-entry decision to the extracted offset loop. A client that addresses slot 0 needs a different guarantee. In the reordered list it finds `g` where it expects `f`. `upgrade_exact` checks each old position with supplied layout metadata. `lookups` and `slot_client` cover repeated lookups and the client’s cost premise.
+
+## Rebuilding the release
+
+| Command | Evidence required |
+| --- | --- |
+| `bazel build //:cli_wasm //:port_builder //:exe_builder` then `aspect manuscript release-builders -- WASMTIME bazel-bin` | Rebuild generations A, B and C from the seed, check B and C byte for byte, and compare A and B with the Bazel stages. A and C must each reproduce the CLI core, executable builder and port builder from Bazel. The task compares the WebAssembly builders. The native executable needs a separate check. |
+| `aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN CANDIDATE.wasm CORE.wasm WAC` | A compiler fixed point, a matched CLI core and a replay with the recomposed CLI. Every generated Lean file and supporting report, including `LookupExtract.lean`, must match the supplied CLI's output byte for byte. Generations A and C must each reproduce the WAL candidate. |
+
+For example, a plan requests both an executable builder and a port builder. Two copies of the executable builder cannot fill both entries, even when both copies have the expected bytes. `BootstrapDdc.Release.coverage` requires a distinct key for each requested build. The order of the replies is immaterial. A key must include every input that affects the recipe.
+
+`Release.all_builds` propagates agreement from A and C to every self-build from A onward under one deterministic recipe. `Release.executable` additionally requires an independent faithful computation, optimization witnesses and backend correctness. The tests in `aspect manuscript test` reject duplicate labels and paths, omitted or extra entries, and a changed report next to an unchanged Lean module.
 
 The release check also requires the publication checks in the [manuscript guide](README.md). Compare the scope of each theorem with the claim in Appendix A.1. A declaration inventory alone cannot establish correspondence to executable code.

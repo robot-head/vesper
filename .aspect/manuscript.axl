@@ -4,7 +4,7 @@ load("@std//hash.axl", "sha256")
 load("./lib/block-names.axl", "block_keys", "block_renames", "rename_blocks")
 load("./lib/html-fixture.axl", "fragment_attribute", "tags")
 load("./lib/kernel-replay.axl", "AUDIT_SCHEMA_VERSION", "AUDIT_THEOREM_LIMIT", "theorem_batches", "STANDARD_AXIOMS", "kernel_replay", "validate_report")
-load("./lib/lean-modules.axl", "LEAN_JOB_RESERVE_MIB", "LEAN_SINGLE_THREAD_FLAG", "MIB_PER_LEAN_JOB", "lean_modules", "lean_order", "lean_source_args", "run_lean_dag")
+load("./lib/lean-modules.axl", "LEAN_JOB_RESERVE_MIB", "LEAN_SINGLE_THREAD_FLAG", "MIB_PER_LEAN_JOB", "lean_file_imports", "lean_modules", "lean_order", "lean_source_args", "run_lean_dag")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "check", "command", "memory_capped_workers", "root_path", "run_pool_spooled", "scratch_dir")
@@ -147,15 +147,22 @@ _WAL_PROOF = "WalCorrespondence"
 _WAL_EXTRACTION = "WalExtracted"
 _WAL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in [
     "emitted_append",
+    "emitted_monadic",
+    "emitted_client",
     "emitted_handler",
+    "emitted_caught",
     "emitted_examples",
+    "emitted_history",
+    "emitted_accounting",
+    "emitted_capacity",
+    "emitted_retry",
 ]]
 
 def _wal_listing(source):
     start = "fn append_batch("
     _, found, tail = source.partition(start)
     body, end, _ = tail.partition("fn exercise(")
-    _require(found and end and "fn append_or_fail(" in body, "Missing Chapter 1 transaction functions")
+    _require(found and end and "fn append_or_fail(" in body and "fn append_caught(" in body, "Missing Chapter 1 transaction functions")
     return (start + body).strip()
 
 _STATE_MODULE = "StateExports"
@@ -262,9 +269,22 @@ _CAST_PROOFS = "ArenaCastProofs"
 _PRESERVATION_PROOFS = "ArenaPreservationProofs"
 _EVIDENCE_PROOFS = [
     "tests/fixtures/lean_extract/evidence.proofs.lean",
+    "tests/fixtures/lean_extract/evidence_win.proofs.lean",
     "tests/fixtures/lean_extract/NestedAllocation.lean",
 ]
 _NESTED = "VesperProofs.NestedAllocation."
+_UNWIND = "VesperProofs.EvidenceUnwind."
+_READER = _UNWIND + "Reader."
+_READER_PROOF = "UnwindCorrespondence"
+_READER_EXTRACTION = "UnwindExtracted"
+_READER_SOURCE = "packages/vesper-fiber-unwind/"
+_READER_REPORT = _READER_EXTRACTION + ".report"
+_READER_INDEX = "register_index"
+_READER_BLOCKS = [0, 1, 2, 3, 4, 5, 6, 8]
+_READER_PARTIALS = ["$block_" + _READER_INDEX + "_" + str(i) for i in _READER_BLOCKS] + [_READER_INDEX]
+_READER_TOTALITY = [_READER_INDEX + ": fuel"]
+_WIN = _UNWIND + "Win64."
+_ALLOCATION = _UNWIND + "Checked."
 _EVIDENCE_MODEL = "HandlerEvidence"
 # Keep each proof family and its complete import closure within the native
 # audit snapshot limit. All families use the same emitted optimizer.
@@ -460,6 +480,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaMissingValue.lean",
         "packages/vesper-egraph/proofs/ArenaPredEdges.lean",
         "packages/vesper-egraph/proofs/ArenaBlockSeal.lean",
+        "packages/vesper-egraph/proofs/ArenaNested.lean",
         "packages/vesper-egraph/proofs/ArenaFramePlacement.lean",
         "packages/vesper-egraph/proofs/ArenaFrameImages.lean",
         "packages/vesper-egraph/proofs/ArenaFrameBase.lean",
@@ -483,7 +504,17 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaGraphTraversal.lean",
     ],
 }
+# These proofs share one extraction. Separate modules keep unrelated models
+# out of each native kernel replay, which has a five-minute time limit.
+_DECISION_PROOF = "DecisionCorrespondence"
+_DECISION_FAMILIES = {
+    _DECISION_PROOF: "packages/vesper-lean-extract/proofs/DecisionCorrespondence.lean",
+    "MonadicCalls": "packages/vesper-lean-extract/proofs/MonadicCalls.lean",
+    "LiteralTokens": "packages/vesper-lean-extract/proofs/LiteralTokens.lean",
+    "InferenceCorrespondence": "packages/vesper-sundance/InferenceCorrespondence.lean",
+}
 _HELPERS = {
+    _DECISION_PROOF: [path for name, path in _DECISION_FAMILIES.items() if name != _DECISION_PROOF],
     "CutCorrespondence": [
         "packages/vesper-stage2/proofs/LoanProjection.lean",
         "packages/vesper-stage2/proofs/LoanPrefix.lean",
@@ -528,6 +559,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalArgument.lean",
         "packages/vesper-check-diagnostics/ModalAccess.lean",
         "packages/vesper-check-diagnostics/ModalUsage.lean",
+        "packages/vesper-check-diagnostics/ModalScope.lean",
     ],
     _ARENA_MODULE_NAME: [path for paths in _ARENA_PROOFS.values() for path in paths],
 }
@@ -541,6 +573,8 @@ _ESCROW_SOURCE = _PULSE_NATIVE + "escrow.ves"
 _FIBER_SOURCE = "packages/vesper-fiber-abi/src/fibers.ves"
 _SWITCH_SOURCE = "packages/vesper-fiber-abi/asm/switch.vasm"
 _STACK_SOURCE = "packages/vesper-fiber-stack/src/lib.ves"
+_WINDOWS_STACK = "packages/vesper-fiber-stack/src-windows/lib.ves"
+_FIBER_SYS = "packages/vesper-fiber-stack/sys/fiber.vsys"
 # The `fiber_main` routines of the assembly file, one for each ABI.
 _FIBER_MAIN_TARGETS = ["arch = x86_64, abi = sysv", "arch = x86_64, abi = win64", "arch = aarch64, abi = aapcs64"]
 # The context offsets the task-exit model reads by field name.
@@ -584,6 +618,31 @@ _LOOM = "Vesper.LoomCorrespondence."
 _EXCHANGE_MODULE = "ExchangeExtracted"
 _EXCHANGE = "Vesper.Exchange."
 _DECISION_MODULE = "DecisionExtracted"
+_SUNDANCE_REFINEMENT = "packages/vesper-sundance/src/refine.ves"
+_SOURCE_PROOF = "packages/vesper-check-diagnostics/src/source_proof.ves"
+_DECISION_REPORT = _DECISION_MODULE + ".report"
+# The lexer and word decoder share a report. The emitter fuses two CFGs
+# into their entry points. Every other block needs its own fuel companion.
+_FLOAT_SUFFIX = "float_suffix_end"
+_NUMBER_TOKEN = "number"
+_DECISION_BLOCKS = {
+    _FLOAT_SUFFIX: range(7),
+    "integer_suffix_end": [
+        0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 26, 27, 28,
+    ],
+    "integer_word": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15],
+    _NUMBER_TOKEN: range(43),
+    "word_at": [0, 1, 2, 3, 4, 5, 6, 8, 9, 10],
+    "word_slow": range(5),
+}
+_DECISION_OWNERS = {
+    "$block_" + owner + "_" + str(i): owner
+    for owner, blocks in _DECISION_BLOCKS.items()
+    for i in blocks
+}
+_DECISION_FUSED = {n: owner for n, owner in _DECISION_OWNERS.items() if owner in [_FLOAT_SUFFIX, _NUMBER_TOKEN]}
+_DECISION_PARTIALS = sorted(_DECISION_BLOCKS.keys() + _DECISION_OWNERS.keys())
+_DECISION_TOTALITY = [name + ": fuel" for name in sorted(_DECISION_BLOCKS.keys())]
 
 _GENERATED = {
     "Exchange": struct(
@@ -608,6 +667,10 @@ _GENERATED = {
     ),
     "Fission": struct(source = FISSION_SOURCE, module = "FissionLinked", proof = "tests/fixtures/lean_extract/Fission.lean"),
     _STATE_MODULE: struct(source = STATE_FIXTURE, module = "StateExtracted", proof = STATE_PROOF),
+    _READER_PROOF: struct(
+        source = _READER_SOURCE + "src/abi.ves", module = _READER_EXTRACTION,
+        proof = _READER_SOURCE + _READER_PROOF + ".lean",
+    ),
     _WAL_PROOF: struct(source = _WAL_SOURCE, module = _WAL_EXTRACTION, proof = "examples/wal/WalCorrespondence.lean"),
     _ARENA_MODULE_NAME: struct(
         source = _ARENA_SOURCE, module = "ArenaExtracted",
@@ -641,9 +704,9 @@ _GENERATED = {
         source = "packages/vesper-forge-runner/kernels/src/limits.ves", module = _FORGE_MODULE,
         proof = "packages/vesper-forge-runner/proofs/ForgeCorrespondence.lean",
     ),
-    "DecisionCorrespondence": struct(
+    _DECISION_PROOF: struct(
         source = "packages/vesper-check-diagnostics/src/fission_views.ves", module = _DECISION_MODULE,
-        proof = "packages/vesper-lean-extract/proofs/DecisionCorrespondence.lean",
+        proof = _DECISION_FAMILIES[_DECISION_PROOF],
     ),
 }
 
@@ -3923,6 +3986,12 @@ def _proof_report(report, executable, names, expected_totality, fused = {}):
 
 def _arena_proof_report(report, executable):
     return _proof_report(report, executable, _ARENA_LOOPS, _ARENA_TOTALITY, _SPEC_FUSED)
+
+def _decision_proof_report(report, executable):
+    return _proof_report(report, executable, _DECISION_PARTIALS, _DECISION_TOTALITY, _DECISION_FUSED)
+
+def _reader_proof_report(report, executable):
+    return _proof_report(report, executable, _READER_PARTIALS, _READER_TOTALITY)
 
 def _loan_proof_report(report, executable):
     return _proof_report(report, executable, _LOAN_LOOPS, _LOAN_TOTALITY)
@@ -9928,8 +9997,51 @@ fn constructor_probe() -> bool {
     true
 }
 
+// A sealed join reads its own two predecessors. Reading the loop block
+// schedules a nested lookup while the join still has a value on the stack.
+fn nested_read_probe() -> bool {
+    let abi = ChunkSeq::new[AbiParam]();
+    let args = ChunkSeq::new[u32]();
+    let sig = SigData { cc: 0, p0: 0, pn: 0, r0: 0, rn: 0 };
+    let mut b = new_builder(sig, in abi.as_slice());
+    let start = b.create_block();
+    let cycle = b.create_block();
+    let done = b.create_block();
+    b.position = start;
+    let input_word = b.append_block_param(start, TyCode::I64);
+    let assigned = b.declare_var(TyCode::I64);
+    let missing = b.declare_var(TyCode::I64);
+    b.def_var(assigned, input_word);
+    let condition = b.icmp(cc_of(1), input_word, input_word);
+    b.brif(condition, cycle, in args.as_slice(), done, in args.as_slice());
+    b.position = cycle;
+    b.brif(condition, cycle, in args.as_slice(), done, in args.as_slice());
+    b.seal_block(start);
+    b.seal_block(cycle);
+    b.seal_block(done);
+    b.position = done;
+    if !b.ok() || b.ssa.npreds(cycle) != 2 || b.ssa.npreds(done) != 2 { return false; }
+    let known = b.use_var(assigned);
+    if known != input_word || b.f.resolve(b.ssa.get_def(assigned, cycle)) != input_word
+        || b.f.resolve(b.ssa.get_def(assigned, done)) != input_word { return false; }
+    // With no definition at entry the source inserts one zero. The cached
+    // alias on a second read must resolve to the very same instruction.
+    let before = b.f.insts.len();
+    let zero = b.use_var(missing);
+    let first = b.f.first_inst(start);
+    if zero == invalid() || b.f.inst(first).cat != Cat::Iconst || b.f.inst(first).imm != 0
+        || zero != b.f.result(first, 0) || b.f.insts.len() != before +% 1 { return false; }
+    let generation = b.ssa.generation;
+    let again = b.use_var(missing);
+    b.ok() && b.f.resolve(again) == zero && b.ssa.generation == generation
+        && b.f.nparams(cycle) == 0 && b.f.nparams(done) == 0 && b.f.nparams(start) == 1
+        && b.ssa.call_kind.len() == 0 && b.ssa.call_a.len() == 0 && b.ssa.call_b.len() == 0
+        && b.ssa.results.len() == 0 && b.ssa.added.len() == 0 && b.f.insts.len() == before +% 1
+}
+
 fn main() -> u64 {
     if !constructor_probe() { return 129; }
+    if !nested_read_probe() { return 203; }
     if !producer_probe() { return 114; }
     if !record_probe() { return 118; }
     let mut names = ChunkSeq::new[u64]();
@@ -12869,12 +12981,12 @@ _DECISION_DECLARATIONS = [
     ]),
     ("packages/vesper-cranelift-native/src/func.ves", ["pub const NONE: u32 = "]),
     ("packages/vesper-cranelift-native/src/ssa.ves", ["copy struct Phi {", "fn no_phi(", "fn phi_join("]),
-    ("packages/vesper-fiber-abi/src/fibers.ves", [
+    (_FIBER_SOURCE, [
         "pub const DEFAULT_STACK_BYTES: u64 = ", "const MIN_STACK_PAGES: u64 = ", "const MAX_BYTES: u64 = ",
         "pub const ERROR_TOO_BIG: u64 = ", "pub const ERROR_STACK_TOO_SMALL: u64 = ", "const CONTEXT_BYTES: u64 = ",
         "copy struct Stack {", "fn stack_plan(",
     ]),
-    ("packages/vesper-fiber-stack/src/lib.ves", ["pub fn guard_bytes("]),
+    (_STACK_SOURCE, ["pub fn guard_bytes("]),
     ("packages/vesper-warp-wheel/src/types.ves", ["pub copy enum HandleError {"]),
     ("packages/vesper-warp-wheel/src/util.ves", ["pub fn nil(", "pub fn at("]),
     ("packages/vesper-warp-wheel/src/wheel.ves", ["pub fn ix(", "pub struct WheelCore {"]),
@@ -12887,12 +12999,55 @@ _DECISION_DECLARATIONS = [
         "pub const WORD: u64 = ", "const STACK_ALIGNMENT: u64 = ", "const SAVED_REGISTERS: u64 = ",
         "fn aligned(", "fn home(",
     ]),
+    ("packages/vesper-front/src/util.ves", [
+        "pub fn inc(", "pub fn add(", "pub fn byte(", "pub fn hex_value(", "pub fn integer_radix(",
+    ]),
+    ("packages/vesper-front/src/parse.ves", ["fn integer_start("]),
+    ("packages/vesper-front/src/kinds.ves", [
+        "pub fn k_int(", "pub fn k_suffixed_int(", "pub fn k_float(", "pub fn k_suffixed_float(",
+    ]),
+    ("packages/vesper-front/src/util.ves", [
+        "pub fn word_at(", "fn word_slow(", "pub fn integer_suffix_end(", "pub fn float_suffix_end(",
+    ]),
+    ("packages/vesper-front/src/lex.ves", [
+        "fn is_digit(", "fn run_end(", "fn digit_class(", "const SEPARATOR_CLASS: u64 = ",
+        "fn scan_digits(", "fn prefixed_digits(", "fn exponent(", "fn number(",
+    ]),
+    ("packages/vesper-front/src/parse.ves", ["pub fn integer_word("]),
+    (_SUNDANCE_REFINEMENT, [
+        "pub const VALID: u64 = ", "pub const INVALID: u64 = ", "pub const UNKNOWN: u64 = ",
+        "pub const WHY_NONE: u64 = ", "pub const WHY_QUALIFIER_LIMIT: u64 = ",
+        "pub const WHY_ROUND_LIMIT: u64 = ", "pub const DEFAULT_MAX_QUALIFIERS: u64 = ",
+        "pub const DEFAULT_MAX_ROUNDS: u64 = ", "pub struct Limits {", "pub struct Outcome {",
+        "fn outcome(", "pub fn admits(", "pub const SHAPE_LE_CONST: u64 = ",
+        "pub const SHAPE_GE_CONST: u64 = ", "pub const SHAPE_EQ_CONST: u64 = ",
+        "pub const SHAPE_LE_VAR: u64 = ", "pub const SHAPE_LT_VAR: u64 = ",
+        "pub const SHAPE_EQ_VAR: u64 = ", "pub const SHAPE_NE_VAR: u64 = ",
+        "pub const SHAPE_FLAG_SET: u64 = ", "pub const SHAPE_FLAG_CLEAR: u64 = ",
+        "pub struct Candidates {", "pub fn candidates(", "pub fn candidate_count(", "pub fn add_shape(",
+        "pub fn add_relations(", "pub fn add_flag(", "pub const INFERRING: u64 = ",
+        "pub const CONVERGED: u64 = ", "pub const GAVE_UP: u64 = ", "pub struct Inference {",
+        "pub fn inference(", "pub fn is_alive(", "pub fn retire(", "pub fn next_round(",
+        "pub fn conclude(",
+    ]),
 ]
 _DECISION_WHEEL = "packages/vesper-warp-wheel/src/wheel.ves"
 _DECISION_METHODS = ["    fn check(", "    fn release("]
 
 # The production calls that make the extracted functions the ones that decide.
 _DECISION_CALLS = [
+    (_SOURCE_PROOF, "let mut inf = @vesper/sundance::refine::inference(in cands, in limits);"),
+    (_SOURCE_PROOF, "let entry_dbg = @vesper/sundance::refine::retire_unproved_under("),
+    (_SOURCE_PROOF, "while @vesper/sundance::refine::next_round(inout inf, in limits) {"),
+    (_SOURCE_PROOF, "if !@vesper/sundance::refine::admits(@vesper/sundance::refine::conclude(in inf)) {"),
+    (_SUNDANCE_REFINEMENT, "if !is_alive(in inf, i) {"),
+    (_SUNDANCE_REFINEMENT, "if !proved {\n            retire(inout inf, i);"),
+    (_SUNDANCE_REFINEMENT, "Option::Some(q) => admits(check_under(inout ctx, in fs, reach, in q, in limits)),"),
+    ("packages/vesper-check-diagnostics/src/fission.ves", "let before = captures.len();\n    let source = view_of(in p, q.name);"),
+    ("packages/vesper-check-diagnostics/src/fission.ves", "for i in 0..before {\n        if let Option::Some(prior) = captures.try_get(i) {"),
+    ("packages/vesper-check-diagnostics/src/fission.ves", "&& !capture_place(in a, inout captures, before, q, source)"),
+    ("packages/vesper-check-diagnostics/src/fission.ves", "&& !capture_place(in a, inout captures, before, q, row.place)"),
+    ("packages/vesper-check-diagnostics/src/fission.ves", "captures.len() > before"),
     ("packages/vesper-check-diagnostics/src/fission.ves", "reap_conflict(current, prior, none(), reap_places(in a, place, prior.place))"),
     ("packages/vesper-check-diagnostics/src/fission.ves", "reap_ranges(first.lo, first.hi, second.lo, second.hi)"),
     ("packages/vesper-check-diagnostics/src/fission.ves", "parent_bound(start, lo)"),
@@ -12900,8 +13055,16 @@ _DECISION_CALLS = [
     ("packages/vesper-check-core-typing/src/ints.ves", "fits_width(int_bits(known, kind), int_unsigned(known, kind), value)"),
     ("packages/vesper-check-effects/src/walker.ves", "let missing = missing_caps(walk.caps, carried);"),
     ("packages/vesper-cranelift-native/src/ssa.ves", "phi = phi_join(phi, v, sentinel);"),
-    ("packages/vesper-fiber-abi/src/fibers.ves", "let reserved = match stack_plan(stack_bytes, page) {"),
+    (_FIBER_SOURCE, "let reserved = match stack_plan(stack_bytes, page) {"),
+    (_FIBER_SOURCE, "write_word(first +% AT_FRAME_GUARANTEE, stack_guarantee_bytes());"),
+    (_FIBER_SOURCE, "Result::Ok(Stack { map, map_len: plan.map_len, base, len: plan.len })"),
+    (_STACK_SOURCE, "mprotect(map +% map_len -% len, len, PROT_READ_WRITE)"),
+    (_WINDOWS_STACK, "let usable_at = map +% map_len -% len;"),
+    (_WINDOWS_STACK, "map +% page,\n        usable_at -% page -% map -% page,"),
+    (_WINDOWS_STACK, "usable_at -% page,\n        page,\n        MEM_COMMIT,\n        PAGE_READWRITE | PAGE_GUARD,"),
     ("packages/vesper-warp-wheel/src/wheel_api.ves", "match w.check(index, generation) {\n        Option::Some(e) => Option::Some(e),"),
+    ("packages/vesper-front/src/lex.ves", "if class == 5 {\n        return number(in b, at);"),
+    ("packages/vesper-front/src/parse.ves", "integer_word(in p.src.as_slice(), tstart(in p, i), tend(in p, i))"),
     ("packages/vesper-front/src/parse.ves", "let high = wrapping_u64(magnitude >> 64);"),
     ("packages/vesper-front/src/parse.ves", "suffixed_magnitude_fits(bits, signed, negated, high, wrapping_u64(magnitude))"),
     ("packages/vesper-cranelift-native/src/bare.ves", "self.outgoing +% home(self.homes.try_get(w(v)).unwrap_or(v))"),
@@ -12924,6 +13087,25 @@ def _declaration_piece(text, head):
     _require(close, "Unterminated declaration " + head)
     return first + "\n" + body + "\n" + indent + "}"
 
+# Both targets compile the same planner. Give the Windows guard and its
+# copy of the planner distinct names in this single extraction unit.
+def _stack_decisions(read):
+    fibers = read(_FIBER_SOURCE)
+    windows = read(_WINDOWS_STACK)
+    guard = _declaration_piece(windows, "pub fn guard_bytes(")
+    plan = _declaration_piece(fibers, "fn stack_plan(")
+    plan = _arena_bind(plan, "fn stack_plan(", "fn windows_stack_plan(")
+    base = _declaration_piece(fibers, "    let base = map +% plan.map_len -% plan.len;")
+    return [
+        _declaration_piece(read(_FIBER_SYS), "    const PAGE_BYTES: u64 = ").strip(),
+        _declaration_piece(windows, "pub fn page_bytes("),
+        _declaration_piece(windows, "const OVERFLOW_RESERVE_BYTES: u64 = "),
+        _declaration_piece(windows, "pub fn stack_guarantee_bytes("),
+        _arena_bind(guard, "fn guard_bytes(", "fn windows_guard_bytes("),
+        _arena_bind(plan, "guard_bytes(page)", "windows_guard_bytes(page)"),
+        "pub fn stack_usable_base(map: u64, plan: Stack) -> u64 {\n" + base + "\n    base\n}",
+    ]
+
 def _decision_input(ctx, root, artifacts, source):
     read = lambda path: ctx.std.fs.read_to_string(root + "/" + path)
     for path, call in _DECISION_CALLS:
@@ -12932,6 +13114,7 @@ def _decision_input(ctx, root, artifacts, source):
     for path, heads in _DECISION_DECLARATIONS:
         text = read(path)
         parts.extend([_declaration_piece(text, head) for head in heads])
+    parts.extend(_stack_decisions(read))
     wheel = read(_DECISION_WHEEL)
     parts.append("impl WheelCore {")
     parts.extend([_declaration_piece(wheel, head) for head in _DECISION_METHODS])
@@ -12987,16 +13170,28 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     prefix = ["run", "--dir", ".", vesper] if wasmtime else []
     argv = prefix + ["emit", "--emit", "lean", source]
     generated = _emit(ctx, tool, argv, directory)
-    if spec.module == _DECISION_MODULE:
-        original = _emit(ctx, tool, argv + ["--no-opt"], directory)
-        _require(original == generated, "Extraction changed after optimization for " + source)
-    if spec.module in [_EXCHANGE_MODULE, _LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE, _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE, _QUEUE_MODULE]:
+    if spec.module in [
+        _DECISION_MODULE, _EXCHANGE_MODULE, _LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE,
+        _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE, _QUEUE_MODULE,
+        _READER_EXTRACTION,
+    ]:
         original = _emit(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
         report_args = prefix + ["emit", "--emit", "lean-report", source]
         report = _emit(ctx, tool, report_args, directory)
         unoptimized = _emit(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Reports differ after optimization for " + source)
+        if spec.module == _READER_EXTRACTION:
+            proof = _reader_proof_report(report, generated)
+            ctx.std.fs.write(artifacts + "/" + _READER_REPORT, report)
+            # StateExports imports its own extraction in namespace Vesper.
+            header = "import «Std»\n"
+            _require(proof.startswith(header), "Missing unwinder import")
+            return header + "\nnamespace FiberUnwind\n" + proof[len(header):] + "\nend FiberUnwind\n"
+        if spec.module == _DECISION_MODULE:
+            proof = _decision_proof_report(report, generated)
+            ctx.std.fs.write(artifacts + "/" + _DECISION_REPORT, report)
+            return proof
         if spec.module == _EXCHANGE_MODULE:
             return _exchange_module(report, generated)
         if spec.module == _QUEUE_MODULE:
@@ -13065,20 +13260,31 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
 
 def _proof_owners(families, names):
     cited = {name: True for name in names}
-    _require(len(cited) == len(names), "Duplicate arena audit request")
+    _require(len(cited) == len(names), "Duplicate theorem in audit request")
     owners = {}
     for module, parts in families.items():
         for source in parts:
             for item in lean_headers(source):
                 if item.kind in ["theorem", "lemma"] and item.qualified in cited:
-                    _require(item.qualified not in owners, "Duplicate arena theorem " + item.qualified)
+                    _require(item.qualified not in owners, "Duplicate proof owner for " + item.qualified)
                     owners[item.qualified] = module
     batches = {module: [] for module in families}
     for name in names:
-        _require(name in owners, "Missing arena theorem " + name)
+        _require(name in owners, "Missing proof owner for " + name)
         batches[owners[name]].append(name)
-    _require(all(batches.values()), "Uncited arena proof family")
+    _require(all(batches.values()), "Uncited proof family")
     return batches
+
+def _decision_proofs(ctx, root, modules, names):
+    sources = {}
+    for name, path in _DECISION_FAMILIES.items():
+        tree, _, relative = (root + "/" + path).rpartition("/")
+        _require(name not in modules and relative == name + ".lean", "Invalid decision module " + name)
+        imports = lean_file_imports(ctx, tree + "/" + relative)
+        _require(_DECISION_MODULE in imports, "Missing extraction in " + name)
+        modules[name] = struct(tree = tree, relative = relative, imports = imports)
+        sources[name] = [ctx.std.fs.read_to_string(tree + "/" + relative)]
+    return _proof_owners(sources, names)
 
 # Keep proofs that connect to the optimizer downstream of the shared
 # interner and parser facts. Native replay copies every transitive import.
@@ -13141,6 +13347,9 @@ def _generated_module(ctx, root, vesper, wasmtime, artifacts, modules, audits, n
     _require(generated.strip(), "Empty extraction for " + spec.source)
     ctx.std.fs.write(artifacts + "/" + spec.module + ".lean", generated)
     modules[spec.module] = struct(tree = artifacts, relative = spec.module + ".lean", imports = [])
+    if name == _DECISION_PROOF:
+        audits.update(_decision_proofs(ctx, root, modules, audits[name]))
+        return
     if name == _STATE_MODULE:
         imports = [spec.module, _EVIDENCE_MODEL]
         parts = ["import " + item for item in imports]
@@ -13207,7 +13416,7 @@ def _audit_sources(ctx, root, audits, lean, vesper):
     prefix = capture(ctx, lean, ["--print-prefix"], root).strip()
     ctx.std.fs.copy(root + "/" + _AUDIT, artifact_root + "/Audit.lean")
     audit_workers = memory_capped_workers(ctx, root, _MIB_PER_AUDIT_JOB, _AUDIT_JOB_RESERVE_MIB)
-    for module in _GENERATED | _ARENA_PROOFS:
+    for module in _GENERATED | _ARENA_PROOFS | _DECISION_FAMILIES:
         _kernel_replay(ctx, artifact_root, lean, prefix, module, audits[module], audit_workers)
     _native_audit(ctx, root, artifact_root, modules, audits, lean, vesper)
 
@@ -13729,6 +13938,8 @@ def _report_checks(names, totality, project, nullary = [], fused = {}):
 
 def _report_controls():
     _report_checks(_ARENA_LOOPS, _ARENA_TOTALITY, _arena_proof_report, fused = _SPEC_FUSED)
+    _report_checks(_DECISION_PARTIALS, _DECISION_TOTALITY, _decision_proof_report, fused = _DECISION_FUSED)
+    _report_checks(_READER_PARTIALS, _READER_TOTALITY, _reader_proof_report)
     _report_checks(_CHECK_LOOPS, _CHECK_TOTALITY, _checker_proof_report, [_BOUNDS_REVERSED, _BOUNDS_UNDERFLOW])
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
     _report_checks(_ELEMENT_LOOPS, _ELEMENT_TOTALITY, _write_proof_report, [_SLOT_EMPTY], fused = _ELEMENT_FUSED)
@@ -13870,6 +14081,10 @@ def _test(ctx):
         for name in _GENERATED if _DEPENDENCIES[name]
     ]
     _matrix_theorems(ctx, ctx.std.env.aspect_root_dir(), registered, {})
+    decisions = {}
+    _decision_proofs(ctx, ctx.std.env.aspect_root_dir(), decisions, _DEPENDENCIES[_DECISION_PROOF].keys())
+    for name, module in decisions.items():
+        _require(not [dep for dep in module.imports if dep in decisions], "Cross-family decision import in " + name)
     limit = AUDIT_THEOREM_LIMIT
     names = ["Example.item%d" % i for i in range(2 * limit + 1)]
     for size in [1, limit - 1, limit, limit + 1, 2 * limit, len(names)]:
@@ -13923,6 +14138,8 @@ def _test(ctx):
     _require(_VESPER_FENCE + indexer + "\n```" in manuscript, "§32.3 must reproduce the running indexer")
     work = scratch_dir(ctx, "vesper-manuscript-tests-")
     _test_release_match(ctx, work)
+    files = _extraction_inventory([spec.module for spec in _GENERATED.values()], _EXTRACTION_FILES)
+    _require(files.get(_WAL_EXTRACTION) == _WAL_EXTRACTION + ".lean", "Missing transaction extraction")
     inputs = _bootstrap_sources(ctx, root)
     for path in [_SANDBOX_POLICY, _LOOM_CONFIG, _DECISION_WHEEL, _LAZY_SOURCE, _BLOCK_TABLE]:
         _require(path in inputs, "Missing bootstrap source " + path)
@@ -14021,7 +14238,14 @@ _WAL_ENTRY = "vesper:program/entry@0.1.0#main"
 _WAL_RECEIPT_VERSION = 1
 _WAL_MODEL = "WalSafety"
 _AUDIT = "tools/proof-audit/Audit.lean"
-_WAL_MODEL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in ["crc_correspondence", "append_contract"]]
+_WAL_MODEL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in [
+    "crc_correspondence",
+    "append_contract",
+    "history_accounting",
+    "history_capacity",
+    "history_observations",
+    "history_after_failure",
+]]
 _FIELD_MOVES = "Vesper.MetatheoryUnified.FieldMoves."
 _LL_PROOFS = "Vesper.GrammarNonMalleability.LL."
 _GRAMMAR = _LL_PROOFS + "Certificate."
@@ -15034,6 +15258,55 @@ _RESUME_DEPS = {
     _TEMPORARY + "source_ready": [_TEMPORARY + "source_reads", _TEMPORARY + "CanSeal"],
     _TEMPORARY + "seal_source": [
         _TEMPORARY + "source_ready", _TEMPORARY + "seal_builder", _RESUME_EMITTED + "Builder::seal_block" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "sealed_step": [
+        _TEMPORARY + "Defined.frame", _TEMPORARY + "scheduled",
+        _RESUME_EMITTED + "$block_Ssa::find_var_1" + _ARENA_FUEL,
+        _RESUME_EMITTED + "$block_Ssa::find_var_15" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "fresh_search": [
+        _TEMPORARY + "sealed_step", _TEMPORARY + "deferred_search", _TEMPORARY + "define_read",
+        _TEMPORARY + "append_params", _TEMPORARY + "queue_begin", _RESUME_EMITTED + "Ssa::find_var" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "fresh_lookup": [
+        _TEMPORARY + "fresh_search", _TEMPORARY + "remote_path", _TEMPORARY + "cache_done",
+        _RESUME_EMITTED + "Ssa::use_var_nonlocal" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "machine_nonlocal": [
+        _TEMPORARY + "pop_call", _TEMPORARY + "Machine",
+        _RESUME_EMITTED + "$block_Ssa::run_state_machine_13" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "fresh_readable": [
+        _TEMPORARY + "Defined.frame", _TEMPORARY + "Readable", _TEMPORARY + "incoming", _TEMPORARY + "edgeKey",
+        _TEMPORARY + "stack_read", _TEMPORARY + "Defined.keeps",
+    ],
+    _TEMPORARY + "sealed_read": [
+        _TEMPORARY + "fresh_lookup", _TEMPORARY + "fresh_readable", _TEMPORARY + "resolve_incoming",
+        _TEMPORARY + "queue_begin", _RESUME_EMITTED + "Ssa::use_var" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "sealed_source_read": [
+        _TEMPORARY + "sealed_read", _TEMPORARY + "no_incoming", _TEMPORARY + "linkAlias", _TEMPORARY + "missingValue",
+    ],
+    _TEMPORARY + "resolution_run": [
+        _TEMPORARY + "Resolution", _TEMPORARY + "remote_lookup", _TEMPORARY + "machine_nonlocal",
+        _TEMPORARY + "machine_read", _TEMPORARY + "machine_finish", _TEMPORARY + "fresh_lookup",
+        _TEMPORARY + "lookup_result", _TEMPORARY + "pop_local",
+    ],
+    _TEMPORARY + "resolve_nested": [
+        _TEMPORARY + "resolution_run", _TEMPORARY + "queue_begin",
+        _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "pending_reads": [
+        _TEMPORARY + "resolve_nested", _TEMPORARY + "PendingReads", _TEMPORARY + "pool_index",
+        _RESUME_EMITTED + "$block_Ssa::seal_one_block_8" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "seal_nested": [
+        _TEMPORARY + "pending_reads", _TEMPORARY + "startSeal", _RESUME_EMITTED + "Ssa::seal_one_block" + _ARENA_FUEL,
+        _RESUME_EMITTED + "Ssa::seal_block" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "builder_nested": [
+        _TEMPORARY + "seal_nested", _TEMPORARY + "after_added", _TEMPORARY + "checkedDest",
+        _RESUME_EMITTED + "Builder::seal_block" + _ARENA_FUEL,
     ],
     _TEMPORARY + "queue_shape": [
         _TEMPORARY + "pendingCalls", _TEMPORARY + "lookupCall", _RESUME_EMITTED + "Ssa::pred",
@@ -20242,8 +20515,67 @@ _LOOKUP_DEPS = {
 }
 
 _DECISION = "Vesper.DecisionCorrespondence."
+_MONADIC = _DECISION + "Monadic."
+_WRAPPER = "Vesper.ExtractorSoundness.FuelWrapper."
+_INFERENCE = _DECISION + "Sundance."
+_QUAL = "Vesper.QualifierInference."
+_RELEASE = "Vesper.BootstrapDdc.Release."
+_CIRCUIT = "Vesper.CircuitTranslation."
 
 _DEPENDENCIES = {
+    _READER_PROOF: {
+        _READER + "header": [
+            "FiberUnwind.Vesper.known_abi", "FiberUnwind.Vesper.general_count",
+            "FiberUnwind.Vesper.switch_frame_bytes", "FiberUnwind.Vesper.return_offset",
+            _READER + "WordLayout", _READER + "Covered", _READER + "InCopy", _READER + "frameWords",
+            "FiberUnwind.Vesper.register_count", "FiberUnwind.Vesper.saved_offset", "FiberUnwind.Vesper.register_bytes",
+        ],
+        _READER + "arm_layout": [
+            _READER + "offsets", _READER + "column", "Vesper.HandlerEvidence.calleeSaved",
+            "FiberUnwind.Vesper.register_index$fuel", "FiberUnwind.Vesper.general_count",
+            "FiberUnwind.Vesper.register_number", "FiberUnwind.Vesper.register_bytes",
+            "FiberUnwind.Vesper.saved_offset",
+        ],
+        _READER + "arm_readback": [
+            _READER + "header", _READER + "arm_layout", _READER + "readback", _UNWIND + "Arm.parked",
+        ],
+        _READER + "arm_table": [
+            _READER + "arm_readback", _UNWIND + "Arm.allocation_table", _UNWIND + "Checked.accepts_exact",
+        ],
+        _READER + "arm_handler": [
+            _READER + "arm_readback", _NESTED + "Arm.saved_identity", _NESTED + "captured",
+        ],
+        _READER + "sysv_layout": [
+            _READER + "offsets", _READER + "column", "Vesper.HandlerEvidence.calleeSaved",
+            "FiberUnwind.Vesper.register_index$fuel", "FiberUnwind.Vesper.general_count",
+            "FiberUnwind.Vesper.register_number", "FiberUnwind.Vesper.register_bytes",
+            "FiberUnwind.Vesper.saved_offset",
+        ],
+        _READER + "sysv_readback": [
+            _READER + "header", _READER + "sysv_layout", _READER + "readback", _UNWIND + "SysV.parked",
+        ],
+        _READER + "sysv_table": [
+            _READER + "sysv_readback", _UNWIND + "SysV.allocation_table", _UNWIND + "Checked.accepts_exact",
+        ],
+        _READER + "sysv_handler": [
+            _READER + "sysv_readback", _NESTED + "SysV.saved_identity", _NESTED + "captured",
+        ],
+        _READER + "win_layout": [
+            _READER + "offsets", _READER + "column", "Vesper.HandlerEvidence.calleeSaved",
+            "FiberUnwind.Vesper.register_index$fuel", "FiberUnwind.Vesper.general_count",
+            "FiberUnwind.Vesper.register_number", "FiberUnwind.Vesper.register_bytes",
+            "FiberUnwind.Vesper.saved_offset",
+        ],
+        _READER + "win_readback": [
+            _READER + "header", _READER + "win_layout", _READER + "readback", _UNWIND + "Win64.parked",
+        ],
+        _READER + "win_table": [
+            _READER + "win_readback", _UNWIND + "Win64.allocation_table", _UNWIND + "Checked.accepts_exact",
+        ],
+        _READER + "win_handler": [
+            _READER + "win_readback", _NESTED + "Win64.saved_identity", _NESTED + "captured",
+        ],
+    },
     _QUEUE_PROOF: {
         _TASK_EXIT + "project_holder": [_TASK_EXIT + "active", _WORKER + "project", _WORKER + "run"],
         _TASK_EXIT + "available": [_TASK_EXIT + "project_holder"],
@@ -20298,6 +20630,11 @@ _DEPENDENCIES = {
         _QUEUE + "terminal_owner": [_QUEUE + "production_take", _QUEUE + "take_owned", _QUEUE + "take_once", _QUEUE + "taken_read", _QUEUE + "issue"],
         _QUEUE + "stale_completion": [_QUEUE + "drive", _QUEUE + "reject_mismatch", _QUEUE + "issue"],
         _QUEUE + "retired_id": [_QUEUE + "issue_retired", _QUEUE + "issue_valid", _QUEUE + "drive"],
+        _QUEUE + "issue_balance": [_QUEUE + "production_take", _QUEUE + "issue", _QUEUE + "take_iff", _QUEUE + "admitted", _QUEUE + "pending"],
+        _QUEUE + "drive_balance": [_QUEUE + "drive", _QUEUE + "issue_balance"],
+        _QUEUE + "fifo_balance": [_QUEUE + "fifo", _QUEUE + "reference", _QUEUE + "delivered", _QUEUE + "enqueued"],
+        _QUEUE + "scheduled_balance": [_QUEUE + "ready_history", _QUEUE + "fifo_balance", _QUEUE + "drive_balance", _QUEUE + "Models"],
+        _QUEUE + "unique_delivery": [_QUEUE + "scheduled_balance", _QUEUE + "Holding"],
         _QUEUE + "start_tracking": [_QUEUE + "Tracks"],
         _QUEUE + "free_disjoint": [_QUEUE + "Tracks.vacant", _QUEUE + "Tracks.present"],
         _QUEUE + "remove_slot": [_QUEUE + "free_disjoint", _QUEUE + "Slab.remove"],
@@ -21917,6 +22254,34 @@ _DEPENDENCIES = {
             _EXPORT + name for name in ["offsets", "identity_exact", "layout_exact", "offsets_injective", "Complete", "describe"]
         ] + ["Vesper.ExportBlocks.openE", "Vesper.export_compatible$fuel", "Vesper.ReleaseContract.Compatible"],
         _EXPORT + "checked_client": [_EXPORT + "comparison", "Vesper.ReleaseContract.client_transport"],
+        _EXPORT + "Catalogue.paired_exact": [_EXPORT + "comparison", "Vesper.export_compatible$fuel"],
+        _EXPORT + "Catalogue.by_name_exact": [_EXPORT + "Catalogue.paired_exact", _EXPORT + "Catalogue.byName"],
+        _EXPORT + "Catalogue.named_match": [_EXPORT + "Catalogue.by_name_exact", _EXPORT + "Catalogue.byName"],
+        _EXPORT + "Catalogue.named_chain": [
+            _EXPORT + "Catalogue.named_match", _EXPORT + "Catalogue.by_name_exact", "Vesper.ReleaseContract.upgrade_chain",
+        ],
+        _EXPORT + "Catalogue.named_client": [_EXPORT + "Catalogue.named_match", "Vesper.ReleaseContract.client_transport"],
+        _EXPORT + "Catalogue.named_rejection": [_EXPORT + "Catalogue.named_match", "Vesper.ReleaseContract.Compatible"],
+        _EXPORT + "Catalogue.accepts_exact": [
+            _EXPORT + "Catalogue.paired_exact", _EXPORT + "Catalogue.metadata", "Vesper.export_compatible$fuel",
+            "Vesper.ReleaseContract.AuthenticatedCompatible", "Vesper.ReleaseContract.Attested",
+        ],
+        _EXPORT + "Catalogue.same_slot": [_EXPORT + "Catalogue.accepts_exact", _EXPORT + "Catalogue.upgrade"],
+        _EXPORT + "Catalogue.upgrade_exact": [_EXPORT + "Catalogue.same_slot", _EXPORT + "Catalogue.accepts_exact"],
+        _EXPORT + "Catalogue.compose": [
+            _EXPORT + "Catalogue.upgrade_exact", _EXPORT + "Catalogue.same_slot", "Vesper.ReleaseContract.authenticated_upgrade_chain",
+        ],
+        _EXPORT + "Catalogue.ordered_signatures": [
+            _EXPORT + "Catalogue.accepts_exact", "Vesper.ReleaseContract.authenticated_compatible_sound",
+        ],
+        _EXPORT + "Catalogue.table_preserved": [
+            _EXPORT + "Catalogue.ordered_signatures", "Vesper.ReleaseContract.ordered_table_hashes",
+        ],
+        _EXPORT + "Catalogue.lookups": [_EXPORT + "Catalogue.table_preserved", "Vesper.ReleaseContract.table_transport"],
+        _EXPORT + "Catalogue.slot_client": [
+            _EXPORT + "Catalogue.same_slot", "Vesper.ReleaseContract.passing_mode_preserved",
+            "Vesper.ReleaseContract.authenticated_client_transport", "Vesper.ReleaseContract.authenticated_compatible_sound",
+        ],
     },
     "BracketCorrespondence": {
         _BRACKET + "wire_spellings": ["Vesper.wire_spelling", _BRACKET + "packed", _BRACKET + "wireNames"],
@@ -22076,6 +22441,24 @@ _DEPENDENCIES = {
         _NESTED + "captured": [_NESTED + "encoded"],
         _NESTED + "Arm.saved_identity": [_NESTED + "captured", "VesperProofs.EvidenceUnwind.Arm.image"],
         _NESTED + "SysV.saved_identity": [_NESTED + "captured", "VesperProofs.EvidenceUnwind.SysV.image"],
+        _NESTED + "Win64.saved_identity": [_NESTED + "captured", _WIN + "image"],
+        _WIN + "decoded": [_WIN + "decode", "switch_win_code", _WIN + "layout"],
+        _WIN + "separated": [_WIN + "layout", "Vesper.HandlerEvidence.calleeSaved"],
+        _WIN + "access_bounds": [_WIN + "FrameBounds", _WIN + "Valid", _WIN + "separated"],
+        _WIN + "outside": [_WIN + "saved", _WIN + "separated", _WIN + "written"],
+        _WIN + "store": [_WIN + "saved", _WIN + "separated", _WIN + "written"],
+        _WIN + "target": [_WIN + "outside", _WIN + "Valid"],
+        _WIN + "registers": [_WIN + "store", _WIN + "target", _WIN + "readFrame", _WIN + "restore"],
+        _WIN + "switch_correct": [
+            _WIN + "decoded", _WIN + "registers", _WIN + "outside", _WIN + "target", "switch_win_code",
+        ],
+        _WIN + "image": [_WIN + "switch_correct", _WIN + "parked", _WIN + "running"],
+        _WIN + "lexical_park": [_WIN + "image", "VesperProofs.EvidenceUnwind.lexical_unwind"],
+        _WIN + "allocation_table": [
+            _WIN + "image", "VesperProofs.EvidenceUnwind.Checked.accepts_exact", "switch_win_code",
+        ],
+        _WIN + "missing_return": [_WIN + "decode", "switch_win_code"],
+        _WIN + "wrong_store": [_WIN + "decode", _WIN + "execute", "switch_win_code", _WIN + "general"],
         "VesperProofs.EvidenceUnwind.lexical_unwind": [
             "Vesper.HandlerEvidence.depth_in_bounds", "Vesper.HandlerEvidence.lexical_load",
             "VesperProofs.EvidenceUnwind.trace_exact",
@@ -22087,6 +22470,28 @@ _DEPENDENCIES = {
         ],
         "VesperProofs.EvidenceUnwind.SysV.lexical_park": [
             "VesperProofs.EvidenceUnwind.SysV.image", "VesperProofs.EvidenceUnwind.lexical_unwind",
+        ],
+        _ALLOCATION + "matches_exact": [
+            "Vesper.HandlerEvidence.lexical_load", _UNWIND + "trace_exact", _ALLOCATION + "matchesEntry",
+        ],
+        _ALLOCATION + "read_location": [
+            _UNWIND + "view", _UNWIND + "readable", "Vesper.HandlerEvidence.calleeSaved", _ALLOCATION + "address",
+        ],
+        _ALLOCATION + "apart": [
+            "Vesper.HandlerEvidence.aligned_distinct_spills_disjoint", "Vesper.HandlerEvidence.NonAliasing",
+        ],
+        _ALLOCATION + "accepts_exact": [
+            _ALLOCATION + "matches_exact", _ALLOCATION + "read_location", _ALLOCATION + "apart",
+            _UNWIND + "trace_exact", "Vesper.HandlerEvidence.nonAliasing_nodup",
+        ],
+        _ALLOCATION + "equal_words": [
+            _ALLOCATION + "accepts", _ALLOCATION + "physical", _UNWIND + "view", _UNWIND + "trace",
+        ],
+        _UNWIND + "Arm.allocation_table": [
+            _UNWIND + "Arm.image", _ALLOCATION + "accepts_exact", "switch_code",
+        ],
+        _UNWIND + "SysV.allocation_table": [
+            _UNWIND + "SysV.image", _ALLOCATION + "accepts_exact", "switch_x86_code",
         ],
         "VesperProofs.FiberSwitch.decoded_switch": ["switch_code"],
         "VesperProofs.FiberSwitch.switch_refines": [
@@ -22135,8 +22540,45 @@ _DEPENDENCIES = {
     },
     _WAL_PROOF: {
         "Vesper.WalSafety.SingleSlot.emitted_append": ["Vesper.append_batch", "Vesper.validate_crc", "Vesper.WalSafety.SingleSlot.append"],
-        "Vesper.WalSafety.SingleSlot.emitted_handler": ["Vesper.append_or_fail", "Vesper.append_batch", "Vesper.WalSafety.SingleSlot.append"],
-        "Vesper.WalSafety.SingleSlot.emitted_examples": ["Vesper.main", "Vesper.exercise", "Vesper.append_or_fail"],
+        "Vesper.WalSafety.SingleSlot.emitted_monadic": [
+            "Vesper.append_or_fail", "Vesper.WalSafety.SingleSlot.emitted_append",
+            "Vesper.Effect_Fail.raise", "Vesper.WalSafety.SingleSlot.append",
+        ],
+        "Vesper.WalSafety.SingleSlot.emitted_client": [
+            "Vesper.HandlerCPS", "Vesper.WalSafety.SingleSlot.emitted_monadic",
+        ],
+        "Vesper.WalSafety.SingleSlot.emitted_handler": [
+            "Vesper.WalSafety.SingleSlot.emitted_client", "Vesper.append_or_fail",
+            "Vesper.append_batch", "Vesper.WalSafety.SingleSlot.append",
+        ],
+        "Vesper.WalSafety.SingleSlot.emitted_caught": [
+            "Vesper.append_caught", "Vesper.WalSafety.SingleSlot.emitted_handler",
+        ],
+        "Vesper.WalSafety.SingleSlot.emitted_examples": [
+            "Vesper.main", "Vesper.exercise", "Vesper.exercise_history", "Vesper.exercise_retry",
+            "Vesper.closed", "Vesper.append_caught", "Vesper.append_or_fail",
+        ],
+        "Vesper.WalSafety.SingleSlot.emitted_history": [
+            "Vesper.WalSafety.SingleSlot.emitted_caught",
+            "Vesper.WalSafety.SingleSlot.handleRequests",
+            "Vesper.WalSafety.SingleSlot.history",
+            "Vesper.append_caught",
+        ],
+        "Vesper.WalSafety.SingleSlot.emitted_accounting": [
+            "Vesper.WalSafety.SingleSlot.emitted_history",
+            "Vesper.WalSafety.SingleSlot.history_accounting",
+            "Vesper.WalSafety.SingleSlot.history_observations",
+        ],
+        "Vesper.WalSafety.SingleSlot.emitted_capacity": [
+            "Vesper.WalSafety.SingleSlot.emitted_history",
+            "Vesper.WalSafety.SingleSlot.history_accounting",
+            "Vesper.WalSafety.SingleSlot.history_capacity",
+            "Vesper.WalSafety.SingleSlot.append_contract",
+        ],
+        "Vesper.WalSafety.SingleSlot.emitted_retry": [
+            "Vesper.WalSafety.SingleSlot.emitted_history",
+            "Vesper.WalSafety.SingleSlot.history_after_failure",
+        ],
     },
     _ARENA_MODULE_NAME: _ARENA_ARM_DEPS | _ARENA_FLAT_DEPS | _ARENA_CLIF_DEPS | _RESUME_DEPS | _LOOKUP_DEPS | _SOLVER_DEPS | {
         _ARENA + "length_exact": ["Vesper.arena_length", _ARENA + "index_widen"],
@@ -23094,6 +23536,22 @@ _DEPENDENCIES = {
             _UPDATE + "swap_permission", "Vesper.TypedPlaceRefinements.own_swap_operational_step",
             "Vesper.TypedPlaceRefinements.frame_swap_matches_lens", "Vesper.TypedPlaceRefinements.swap_preserves_every_identity",
         ],
+        _UPDATE + "owned_path": [
+            _UPDATE + "treeEnvironment", _UPDATE + "verifyPath", "Vesper.StrongUpdate.Graph.OwnedTree.field_owned",
+        ],
+        _UPDATE + "represented_path": [_UPDATE + "owned_path", "Vesper.TypedPlaceRefinements.represents_walk_exists"],
+        _UPDATE + "pack_rows_actuals": [_UPDATE + "packRows"],
+        _UPDATE + "pack_rows_stored": [_UPDATE + "pathPool", _UPDATE + "storedRows", _UPDATE + "packRows"],
+        _UPDATE + "resolve_fields": [_UPDATE + "represented_path", "Vesper.TypedPlaceRefinements.read_full_local"],
+        _UPDATE + "field_permissions": [_UPDATE + "path_prefix", "Vesper.Metatheory.Places.AllCompat"],
+        _UPDATE + "typed_field_call": [
+            _UPDATE + "resolve_fields", _UPDATE + "field_permissions", _UPDATE + "pack_rows_stored",
+            _UPDATE + "pack_rows_actuals", _UPDATE + "checked_call", _UPDATE + "pooled_loans",
+        ],
+        _UPDATE + "typed_exchange": [
+            _UPDATE + "represented_path", _UPDATE + "pack_rows_stored", _UPDATE + "checked_heap_swap",
+            "Vesper.TypedPlaceRefinements.typed_swap_paths", "Vesper.TypedPlaceRefinements.exchange_paths",
+        ],
     },
     "ElementCorrespondence": {
         _VIEW + "guard_emission": ["Vesper.emit_index_guard", "Vesper.emit_interval_guard"],
@@ -23295,6 +23753,14 @@ _DEPENDENCIES = {
         _GHOST + "drain": [_GHOST + "expand_progress", _GHOST + "expand_decreases"],
         _GHOST + "no_silent_divergence": [_GHOST + "scheduled_budget", _GHOST + "budget_accessible"],
         _GHOST + "trace_equivalence": [_GHOST + "drain", _GHOST + "arguments", _GHOST + "scheduled_budget"],
+        _GHOST + "retained_arguments": [_GHOST + "arguments", _GHOST + "aligned", "Vesper.runtime_slot"],
+        _GHOST + "same_arguments": [_GHOST + "retained_arguments", _GHOST + "SameRuntime.inputs"],
+        _GHOST + "same_traces": [_GHOST + "trace_equivalence", _GHOST + "same_arguments", _GHOST + "SameRuntime.step"],
+        _GHOST + "prefix_budget": [_GHOST + "Expansions", _GHOST + "expand_decreases"],
+        _GHOST + "finish_expansions": [_GHOST + "expand_progress", _GHOST + "expand_decreases"],
+        _GHOST + "bounded_schedule": [_GHOST + "scheduled_budget", _GHOST + "prefix_budget", _GHOST + "finish_expansions"],
+        _GHOST + "stream_equivalence": [_GHOST + "SourceStream", _GHOST + "bounded_schedule", _GHOST + "arguments"],
+        _GHOST + "same_streams": [_GHOST + "stream_equivalence", _GHOST + "same_arguments", _GHOST + "SameRuntime.step"],
     },
     "CutCorrespondence": {
         _CUT + "comparisons": ["Vesper.cut_edges"],
@@ -23492,6 +23958,18 @@ _DEPENDENCIES = {
         _LINEAR + "debt_exact": ["Vesper.state_debt"],
         _LINEAR + "whole_exact": ["Vesper.use_whole"],
         _LINEAR + "whole_exhaustion": [_LINEAR + "uses_exact", _LINEAR + "whole_exact", "Vesper.state_debt", "Vesper.use_whole"],
+        _LINEAR + "branch_uses_exact": [
+            _LINEAR + "uses_exact", _LINEAR + "scanUses", "Vesper.state_debt",
+            "Vesper.use_whole", "Vesper.join_states",
+        ],
+        _LINEAR + "element_scan_exact": [
+            _LINEAR + "elementScan", _LINEAR + "whole_exact", "Vesper.state_debt", "Vesper.use_whole",
+            "Vesper.LinearExhaustionBridge.liveDebt",
+        ],
+        _LINEAR + "elements_exhausted": [
+            _LINEAR + "element_scan_exact", "Vesper.LinearExhaustionBridge.liveDebt_balance",
+            "Vesper.LinearExhaustionBridge.boundary_empty",
+        ],
         _LINEAR + "split_reused": [_LINEAR + "whole_exact"],
         _LINEAR + "exit_exact": ["Vesper.incompatible_exit"],
         _LINEAR + "join_exact": ["Vesper.join_states"],
@@ -23674,6 +24152,13 @@ _DEPENDENCIES = {
         _MODAL + "branch_bytes": [
             _MODAL + "located_bytes", _MODAL + "escrow_branch_exact", _MODAL + "prefix_ranges",
             _MODAL + "DirectResult", "Vesper.matching_origin",
+        ],
+        _MODAL + "common_stem": [_MODAL + "ReadsStem", _MODAL + "SharedBase"],
+        _MODAL + "origin_location": [_MODAL + "path_location", _MODAL + "OriginAccess", "Vesper.ScopedMemory.SliceByte"],
+        _MODAL + "joined_independent": [_MODAL + "origin_location", _MODAL + "branch_bytes", _MODAL + "common_stem"],
+        _MODAL + "reschedule_origins": [
+            _MODAL + "joined_independent", "Vesper.ScopedMemory.Workers.reschedule_access",
+            "Vesper.ScopedMemory.Workers.schedule_independent",
         ],
         _MODAL + "parent_exact": ["Vesper.parent_bound"],
         _MODAL + "chain_exact": [_MODAL + "parentChain", _MODAL + "parent_exact"],
@@ -23917,6 +24402,19 @@ _DEPENDENCIES = {
         ],
         _MODAL_ACCESS + "local_access": [
             _MODAL_ACCESS + "read_exact", _MODAL_ACCESS + "guard_membership", _MODAL_ACCESS + "consume_exact",
+        ],
+        _MODAL_ACCESS + "enter_shape": [
+            _MODAL_ACCESS + "bind_exact", _MODAL + "binding_installed", "Vesper.local_bind", "Vesper.record_alias",
+        ],
+        _MODAL_ACCESS + "leave_names": [_MODAL_ACCESS + "enter_shape", _MODAL + "scope_restored", "Vesper.end_locals"],
+        _MODAL_ACCESS + "nested_names": [_MODAL_ACCESS + "leave_names", _MODAL_ACCESS + "enter_shape"],
+        _MODAL_ACCESS + "last_read": [
+            _MODAL_ACCESS + "local_access", _MODAL_ACCESS + "restriction_read", _MODAL + "target_local",
+            _MODAL + "name_target_exact", "Vesper.binding_alias",
+        ],
+        _MODAL_ACCESS + "registered_block": [
+            _INTER + "registered_step", _GRAPH_RUN + "text_unique", _GRAPH_RUN + "spelling_at",
+            _MODAL_ACCESS + "last_read", _MODAL_ACCESS + "leave_names",
         ],
         _MODAL + "field_value_loop": [
             _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
@@ -25207,13 +25705,112 @@ _DEPENDENCIES = {
             "Vesper.AnvilIntegrationSafety.editor_boundary_zero_authority",
         ],
     },
-    "DecisionCorrespondence": {
+    "BootstrapDdc": {
+        _RELEASE + "compare_iff": [_RELEASE + "compare"],
+        _RELEASE + "coverage": [_RELEASE + "compare_iff"],
+        _RELEASE + "stable": [_RELEASE + "generation"],
+        _RELEASE + "all_builds": [_RELEASE + "stable", _RELEASE + "coverage"],
+        _RELEASE + "executable": [
+            _RELEASE + "coverage", "Vesper.BootstrapDdc.two_build_bytes",
+            "Vesper.BootstrapDdc.end_to_end_verified_codegen_simulation",
+        ],
+    },
+    "QualifierInference": {
+        _QUAL + "constant_bits": [_QUAL + "constantBits", _CIRCUIT + "negate_eval", _CIRCUIT + "evalWord"],
+        _QUAL + "Realizes.invert": [_CIRCUIT + "negate_eval", _CIRCUIT + "negate_valid"],
+        _QUAL + "comparisons": [
+            _CIRCUIT + "unsignedLess_eval", _CIRCUIT + "equal_eval", _CIRCUIT + "anyDiff_spec",
+            _CIRCUIT + "unsignedLessAux_spec", _QUAL + "Realizes.invert",
+        ],
+        _QUAL + "constant_comparison": [
+            _QUAL + "constant_bits", _QUAL + "comparisons", _CIRCUIT + "falsity_eval", _CIRCUIT + "evalWord_extends",
+        ],
+        _QUAL + "instantiate_all": [
+            _QUAL + "constant_comparison", _QUAL + "comparisons", _QUAL + "instantiateCircuit", _QUAL + "evalCandidate",
+        ],
+        _QUAL + "Inputs.extend": [_CIRCUIT + "evalWord_extends", _CIRCUIT + "evalLit_extends"],
+        _QUAL + "family": [_QUAL + "instantiate_all", _QUAL + "Inputs.extend", _CIRCUIT + "evalLit_extends"],
+        _QUAL + "instantiateCircuit_ltVar_sound": [_QUAL + "instantiate_all"],
+    },
+    "CapabilityEffects": {
+        "CapabilityEffects.propagation_paths": ["CapabilityEffects.propagate", "CapabilityEffects.effectStep"],
+        "CapabilityEffects.effect_summary_exact": ["CapabilityEffects.propagation_paths", "CapabilityEffects.ClosedOn"],
+        "CapabilityEffects.propagation_fixed": ["CapabilityEffects.effect_summary_exact"],
+        "CapabilityEffects.propagation_least": ["CapabilityEffects.effect_summary_exact", "CapabilityEffects.withinHostCeiling"],
+        "CapabilityEffects.host_ceiling_iff": ["CapabilityEffects.effect_summary_exact", "CapabilityEffects.withinHostCeiling"],
+        "CapabilityEffects.rejected_effect_path": ["CapabilityEffects.host_ceiling_iff", "CapabilityEffects.EffectPath"],
+    },
+    _DECISION_PROOF: {
+        _MONADIC + "input_exact": [
+            _MONADIC + "Invocation.compiled", "Vesper.ExtractorSoundness.invocation_checked",
+            "Vesper.Generator.OwnedIR.decodeProgram",
+        ],
+        _MONADIC + "recursive_call": [
+            _WRAPPER + "runFuel_agrees_with_fixpoint", _WRAPPER + "runFuel_mono",
+        ],
+        _MONADIC + "lower_sequence": [_MONADIC + "lower", _MONADIC + "sequence", "Vesper.instMonadHandlerCPS"],
+        _MONADIC + "lifted_sequence": [
+            "Vesper.liftAction", "Vesper.EffectPlaces.liftCPS_bind", "Vesper.EffectPlaces.liftCPS_pure",
+        ],
+        _MONADIC + "lower_direct": [
+            _MONADIC + "input_exact", _MONADIC + "recursive_call", "Vesper.liftAction", "Vesper.instMonadHandlerCPS",
+            _MONADIC + "direct", _MONADIC + "lower",
+        ],
+        _MONADIC + "observe": [_MONADIC + "lower_direct", _MONADIC + "finish"],
+        _MONADIC + "clients_iff": [_MONADIC + "observe", _MONADIC + "lower_direct"],
+        _MONADIC + "interrupted": [_MONADIC + "lower_direct", _MONADIC + "lower_sequence"],
+        _MONADIC + "discarded_suffix": [_MONADIC + "interrupted"],
+        _INFERENCE + "initial": ["Vesper.inference", _QUAL + "initInference", _INFERENCE + "decode"],
+        _INFERENCE + "accepted": ["Vesper.admits", "Vesper.conclude", _QUAL + "conclude"],
+        _INFERENCE + "next": ["Vesper.next_round", _INFERENCE + "decode", _INFERENCE + "bounds"],
+        _INFERENCE + "read_bit": ["Vesper.is_alive", _INFERENCE + "decode"],
+        _INFERENCE + "retire_bit": ["Vesper.retire", "Vesper.is_alive", _INFERENCE + "decode"],
+        _INFERENCE + "sweep_suffix": [
+            _INFERENCE + "read_bit", _INFERENCE + "retire_bit", _QUAL + "retirePass",
+        ],
+        _INFERENCE + "sweep_all": [_INFERENCE + "sweep_suffix"],
+        _INFERENCE + "round_sequence": [
+            _INFERENCE + "sweep_all", _INFERENCE + "next", _QUAL + "retirePass_length", _QUAL + "runRounds",
+        ],
+        _INFERENCE + "entry": [_INFERENCE + "sweep_all", _INFERENCE + "initial"],
+        _INFERENCE + "drive_exact": [
+            _INFERENCE + "entry", _INFERENCE + "round_sequence", _QUAL + "runInference",
+        ],
+        _INFERENCE + "admission": [
+            _INFERENCE + "accepted", _INFERENCE + "drive_exact", _QUAL + "truncated_gives_up",
+        ],
+        _INFERENCE + "invariant": [_INFERENCE + "admission", _QUAL + "converged_inductive_sound"],
+        _INFERENCE + "greatest": [
+            _INFERENCE + "drive_exact", _QUAL + "converged_greatest_when_exact", _QUAL + "inference_terminates_bounded",
+        ],
+        _INFERENCE + "push": ["Vesper.add_shape", _INFERENCE + "packed"],
+        _INFERENCE + "collect_prefix": [_INFERENCE + "push", "Vesper.candidates"],
+        _INFERENCE + "count": [_INFERENCE + "collect_prefix", "Vesper.candidate_count"],
+        _INFERENCE + "admitted_list": [
+            _INFERENCE + "collect_prefix", _INFERENCE + "invariant", _QUAL + "aliveCandidates_sublist",
+        ],
+        _INFERENCE + "reached_circuit": [
+            _INFERENCE + "admitted_list", _QUAL + "family", _QUAL + "instantiate_all",
+        ],
         _DECISION + "ranges_overlap_iff": ["Vesper.ranges_overlap"],
         _DECISION + "separate_of_no_overlap": ["Vesper.ranges_overlap"],
         _DECISION + "possible_overlap_finds_shared_byte": ["Vesper.possible_overlap"],
         _DECISION + "reap_ranges_finds_shared_byte": ["Vesper.reap_ranges"],
         _DECISION + "parent_bound_exact": ["Vesper.parent_bound"],
         _DECISION + "unreported_captures_compatible": ["Vesper.reap_conflict", "Vesper.ranges_overlap"],
+        _DECISION + "Suspension.safe_pair": [
+            _DECISION + "unreported_captures_compatible", _DECISION + "Suspension.Covers", "Vesper.reap_conflict",
+        ],
+        _DECISION + "Suspension.selection_exists": [_DECISION + "Suspension.check", _DECISION + "Suspension.Select"],
+        _DECISION + "Suspension.alternative": [_DECISION + "Suspension.check", "Vesper.reap_conflict"],
+        _DECISION + "Suspension.admitted": [
+            _DECISION + "Suspension.safe_pair", _DECISION + "Suspension.Matches",
+            "Vesper.ContinuationFissionWorkers.admitSuspension",
+        ],
+        _DECISION + "Suspension.all_choices": [
+            _DECISION + "Suspension.admitted", _DECISION + "Suspension.selection_exists",
+            "Vesper.ContinuationFissionWorkers.accepted_suspension_alias_free",
+        ],
         _DECISION + "join_argument_keeps": ["Vesper.join_argument"],
         _DECISION + "joinArguments_covers": ["Vesper.join_argument"],
         _DECISION + "admitted_join_admits_parts": ["Vesper.join_argument", "Vesper.crossing_conflict"],
@@ -25223,12 +25820,74 @@ _DEPENDENCIES = {
         _DECISION + "join_predecessors_collapses": ["Vesper.phi_join"],
         _DECISION + "stack_plan_layout": ["Vesper.stack_plan"],
         _DECISION + "stack_plan_admits_frame": ["Vesper.stack_plan"],
+        _DECISION + "MappedStack.windows_parameters": [
+            "Vesper.page_bytes", "Vesper.stack_guarantee_bytes", "Vesper.windows_guard_bytes",
+        ],
+        _DECISION + "MappedStack.windows_plan": [
+            "Vesper.stack_plan", "Vesper.windows_stack_plan", "Vesper.windows_guard_bytes",
+            "Vesper.guard_bytes", _DECISION + "MappedStack.addReserve",
+        ],
+        _DECISION + "MappedStack.windows_layout": [
+            _DECISION + "MappedStack.windows_parameters", _DECISION + "MappedStack.windows_plan",
+            _DECISION + "stack_plan_layout",
+        ],
+        _DECISION + "MappedStack.place": [
+            "Vesper.stack_usable_base", "Vesper.RuntimeFrames.admitTargetFrame", _DECISION + "MappedStack.frame",
+        ],
+        _DECISION + "MappedStack.unix_frame": [_DECISION + "MappedStack.place", _DECISION + "stack_plan_layout"],
+        _DECISION + "MappedStack.windows_frame": [
+            _DECISION + "MappedStack.place", _DECISION + "MappedStack.windows_layout",
+        ],
+        _DECISION + "MappedStack.offsets": [_DECISION + "MappedStack.Placed", "Vesper.stack_usable_base"],
         _DECISION + "released_handle_is_stale": ["Vesper.WheelCore::check", "Vesper.WheelCore::release"],
         _DECISION + "other_generation_is_stale": ["Vesper.WheelCore::check"],
         _DECISION + "release_advances_generation": ["Vesper.WheelCore::release"],
         _DECISION + "release_keeps_other_handles": ["Vesper.WheelCore::check", "Vesper.WheelCore::release"],
         _DECISION + "suffixed_literal_fits_iff_in_range": ["Vesper.suffixed_magnitude_fits"],
         _DECISION + "suffixed_literal_matches_checker": ["Vesper.suffixed_magnitude_fits", "Vesper.fits_width"],
+        _DECISION + "Literal.hex_value_exact": ["Vesper.hex_value", _DECISION + "Literal.digit"],
+        _DECISION + "Literal.integer_radix_exact": ["Vesper.integer_radix", _DECISION + "Literal.radix"],
+        _DECISION + "Literal.prefix_exact": ["Vesper.integer_start", "Vesper.byte", _DECISION + "Literal.integer_radix_exact"],
+        _DECISION + "Literal.number_stop": [
+            "Vesper.number$fuel", "Vesper.scan_digits", "Vesper.prefixed_digits", "Vesper.float_suffix_end$fuel",
+            "Vesper.integer_suffix_end$fuel", "Vesper.k_int",
+        ],
+        _DECISION + "Literal.run_end_exact": [
+            "Vesper.run_end", _DECISION + "Literal.FirstOutside", _DECISION + "Literal.classHit",
+        ],
+        _DECISION + "Literal.mask_exact": [
+            _DECISION + "Literal.classHit", _DECISION + "Literal.allowed", _DECISION + "Literal.digit",
+            "Vesper.digit_class",
+        ],
+        _DECISION + "Literal.prefixed_run": [
+            "Vesper.prefixed_digits", "Vesper.integer_radix", _DECISION + "Literal.run_end_exact",
+            _DECISION + "Literal.mask_exact", _DECISION + "Literal.integer_radix_exact",
+        ],
+        _DECISION + "Literal.number_span": [
+            _DECISION + "Literal.number_stop", _DECISION + "Literal.prefixed_run", _DECISION + "Literal.run_end_exact",
+            _DECISION + "Literal.mask_exact", _DECISION + "Literal.first", _DECISION + "Literal.baseOf",
+            "Vesper.is_digit",
+        ],
+        _DECISION + "Literal.token_word_iff": [
+            _DECISION + "Literal.number_span", _DECISION + "Literal.word_success_iff",
+        ],
+        _DECISION + "Literal.token_width": [
+            _DECISION + "Literal.number_span", _DECISION + "Literal.decoded_width", "Vesper.fits_width",
+        ],
+        _DECISION + "Literal.separator_cases": [
+            "Vesper.number$fuel", "Vesper.integer_word$fuel", "Vesper.k_int",
+        ],
+        _DECISION + "Literal.word_exact": [
+            "Vesper.integer_word$fuel", "Vesper.checked_add_u64", "Vesper.checked_mul_u64",
+            "Vesper.ExtractorSoundness.UnsignedArithmetic.wideMultiply64_words",
+            _DECISION + "Literal.prefix_exact", _DECISION + "Literal.hex_value_exact",
+        ],
+        _DECISION + "Literal.word_success_iff": [_DECISION + "Literal.word_exact", _DECISION + "Literal.number"],
+        _DECISION + "Literal.decoded_width": [
+            _DECISION + "Literal.word_success_iff", _DECISION + "suffixed_literal_matches_checker",
+            _DECISION + "suffixed_literal_fits_iff_in_range", "Vesper.fits_width",
+        ],
+        _DECISION + "Literal.wal_numerals": [_DECISION + "Literal.number", _DECISION + "Literal.value", _DECISION + "Literal.baseOf"],
         _DECISION + "aligned_eq_alignUp": ["Vesper.aligned"],
         _DECISION + "value_homes_satisfy_scope_invariant": ["Vesper.home"],
         _DECISION + "frame_holds_slots_and_saved_registers": ["Vesper.aligned"],
@@ -25242,9 +25901,9 @@ def _file_hash(ctx, path):
     return digest.hexdigest()
 
 def _kernel_replay(ctx, work, lean, prefix, module, names, workers = 1):
-    if module in _ARENA_PROOFS:
+    if module in _ARENA_PROOFS or module in _DECISION_FAMILIES:
         # _compile_sources requires the entire dependency map before partitioning.
-        required = _DEPENDENCIES[_ARENA_MODULE_NAME]
+        required = _DEPENDENCIES[_ARENA_MODULE_NAME if module in _ARENA_PROOFS else _DECISION_PROOF]
         return kernel_replay(ctx, work, lean, prefix, module, names, {n: required[n] for n in names if n in required}, workers)
     return kernel_replay(ctx, work, lean, prefix, module, names, _DEPENDENCIES.get(module, {}), workers)
 
@@ -25326,24 +25985,47 @@ _CHAPTER_INPUTS = _MANUSCRIPT_TOOLS + ["VESPER"]
 _CHAPTER_USAGE = "aspect manuscript chapter-one -- " + " ".join(_CHAPTER_INPUTS)
 
 _EXTRACTION_FILES = [
+    _READER_REPORT,
     _ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT,
+    _DECISION_REPORT,
     _LOOKUP_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT,
 ] + LOOP_REPORTS
 
-def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
+# Use one inventory for the kernel inputs and the supplied CLI. Two labels
+# must never share a path, even if the contents happen to agree.
+def _extraction_inventory(modules, reports):
+    files = {module: module + ".lean" for module in modules}
+    files.update({report: report for report in reports})
+    _require(files and len(files) == len(modules) + len(reports), "Missing or repeated extraction label")
+    _require(len({file: True for file in files.values()}) == len(files), "Repeated extraction path")
+    return files
+
+def _extraction_snapshot(ctx, work, files, retain):
+    if retain:
+        _require(not ctx.std.fs.exists(retain), "Extraction directory exists: " + retain)
+        ctx.std.fs.create_dir_all(retain)
+    hashes = {}
+    for label, file in files.items():
+        path = work + "/" + file
+        hashes[label] = _file_hash(ctx, path)
+        if retain:
+            ctx.std.fs.copy(path, retain + "/" + file)
+    return hashes
+
+def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None, retain = None):
     _check_resume(ctx, root)
     work, modules, audits = _compile_sources(ctx, root, audits, lean, cli, wasmtime)
     ctx.std.fs.copy(root + "/" + _AUDIT, work + "/Audit.lean")
     prefix = capture(ctx, lean, ["--print-prefix"], work).strip()
     axioms = {}
+    workers = memory_capped_workers(ctx, root, _MIB_PER_AUDIT_JOB, _AUDIT_JOB_RESERVE_MIB)
     for name, theorems in audits.items():
-        axioms.update(_kernel_replay(ctx, work, lean, prefix, name, theorems))
+        axioms.update(_kernel_replay(ctx, work, lean, prefix, name, theorems, workers))
     if native:
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
-    hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    for report in _EXTRACTION_FILES:
-        hashes[report] = _file_hash(ctx, work + "/" + report)
+    files = _extraction_inventory([spec.module for spec in _GENERATED.values()], _EXTRACTION_FILES)
+    hashes = _extraction_snapshot(ctx, work, files, retain)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
         "cli_sha256": _file_hash(ctx, cli), "auditor_sha256": _file_hash(ctx, work + "/Audit.lean"),
@@ -25407,6 +26089,8 @@ _WAL_CASES = [
     "exercise(max_count(), 0, true, 1)",
     "exercise(max_count(), 7, true, 2)",
     "exercise(max_count() -% 1, 7, false, 0)",
+    "exercise_history(4)",
+    "exercise_retry(max_count() -% 1)",
 ]
 
 def _wal_native(ctx):
@@ -25508,6 +26192,15 @@ def _release_match(ctx, work, supplied, rebuilt):
     capture(ctx, "cmp", [supplied, rebuilt], work)
     return digest
 
+def _match_extractions(ctx, supplied, retained, files, recorded):
+    _require(sorted(files.keys()) == sorted(recorded.keys()), "Incomplete or unexpected extraction inventory")
+    hashes = {}
+    for label, file in files.items():
+        digest = _release_match(ctx, supplied, supplied + "/" + file, retained + "/" + file)
+        _require(recorded[label] == digest, "Changed kernel input: " + file)
+        hashes[file] = digest
+    return hashes
+
 def _test_release_match(ctx, work):
     supplied, rebuilt = work + "/supplied", work + "/rebuilt"
     ctx.std.fs.write(rebuilt, "abc")
@@ -25518,6 +26211,24 @@ def _test_release_match(ctx, work):
         _require(error != None and supplied in str(error), "Accepted absent or changed release input")
     ctx.std.fs.copy(rebuilt, supplied)
     _require(_release_match(ctx, work, supplied, rebuilt) == _file_hash(ctx, rebuilt), "Incorrect release digest")
+    for modules, reports in [([], []), (["A", "A"], []), (["A"], ["A"]), (["A"], ["A.lean"])]:
+        error, _ = catch(_extraction_inventory, modules, reports)
+        _require(error != None, "Accepted empty or repeated extraction")
+    files = _extraction_inventory(["A"], ["B.report"])
+    retained = work + "/retained"
+    for file in files.values():
+        ctx.std.fs.write(work + "/" + file, file)
+    recorded = _extraction_snapshot(ctx, work, files, retained)
+    verified = _match_extractions(ctx, work, retained, files, recorded)
+    _require(verified == {"A.lean": recorded["A"], "B.report": recorded["B.report"]}, "Wrong extraction labels")
+    for bad in [{"A": recorded["A"]}, recorded | {"extra": "a"}, recorded | {"A": recorded["B.report"]}]:
+        error, _ = catch(_match_extractions, ctx, work, retained, files, bad)
+        _require(error != None, "Accepted a missing, unexpected or changed extraction")
+    error, _ = catch(_extraction_snapshot, ctx, work, files, retained)
+    _require(error != None, "Overwrote the replayed extractions")
+    ctx.std.fs.write(work + "/B.report", "C.report")
+    error, _ = catch(_match_extractions, ctx, work, retained, files, recorded)
+    _require(error != None, "Accepted a changed report with an unchanged module")
 
 def _release_builders(ctx):
     if len(ctx.args.tool_args) != len(_RELEASE_INPUTS):
@@ -25564,7 +26275,7 @@ def _bootstrap_sources(ctx, root):
                                  _CHECK_UTIL, _CHECK_LOWER_INPUT, _CHECK_TYPES_SOURCE, _CHECK_WORLD_SOURCE] + SLICE_SOURCES + _RESUME_SOURCES + _FRAME_INPUTS + [_SEQ_COMMON, _NUMBERS]
             sources += [_LAZY_SOURCE, _BLOCK_TABLE]
         if spec.module == _DECISION_MODULE:
-            sources += _DECISION_FILES + [_DECISION_WHEEL]
+            sources += _DECISION_FILES + [_DECISION_WHEEL, _FIBER_SYS]
             sources += [path for path, _ in _DECISION_DECLARATIONS + _DECISION_CALLS]
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
@@ -25602,16 +26313,19 @@ def _bootstrap_sources(ctx, root):
 
 _BOOTSTRAP_REPLAY = "bootstrap-replay"
 _REPLAY_INPUTS = ["WASMTIME", "RECOMPOSED.wasm", "LEAN"]
-_REPLAY_USAGE = "aspect manuscript " + _BOOTSTRAP_REPLAY + " -- " + " ".join(_REPLAY_INPUTS)
+_REPLAY_USAGE = "aspect manuscript " + _BOOTSTRAP_REPLAY + " -- " + " ".join(_REPLAY_INPUTS) + " [EXTRACTIONS_DIR]"
 
 def _bootstrap_replay(ctx):
-    if len(ctx.args.tool_args) != len(_REPLAY_INPUTS):
+    args = ctx.args.tool_args
+    n = len(_REPLAY_INPUTS)
+    if len(args) not in [n, n + 1]:
         ctx.std.process.exit(2, _REPLAY_USAGE)
     root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
-    wasmtime, cli, lean = [root_path(cwd, value) for value in ctx.args.tool_args]
+    wasmtime, cli, lean = [root_path(cwd, value) for value in args[:n]]
+    retain = root_path(cwd, args[n]) if len(args) > n else None
     audits = {name: _DEPENDENCIES[name].keys() for name in _GENERATED}
     audits[_WAL_MODEL] = _WAL_MODEL_THEOREMS
-    replay = _standalone_audit(ctx, root, audits, lean, cli, wasmtime)
+    replay = _standalone_audit(ctx, root, audits, lean, cli, wasmtime, retain = retain)
     ctx.std.io.stdout.write(json.encode(replay) + "\n")
     return 0
 
@@ -25653,27 +26367,22 @@ def _bootstrap_evidence(ctx):
         hashes[key] = _file_hash(ctx, path)
     # Replay the bridges against the extractor built with C. The supplied
     # CLI must reproduce each of the exact files that Lean checked.
-    # Release the extracted sources and Lean reports before extracting
-    # again. Holding both sets in one Aspect heap exceeds 16 GiB.
-    argv = ["manuscript", _BOOTSTRAP_REPLAY, "--", wasmtime, composed, lean]
+    # Keep the checked files on disk. Holding both sets of sources and
+    # reports in one Aspect heap exceeds 16 GiB.
+    retained = chain + "/replayed"
+    argv = ["manuscript", _BOOTSTRAP_REPLAY, "--", wasmtime, composed, lean, retained]
     replay = json.decode(capture(ctx, ctx.std.env.current_exe(), argv, root))
     _require(replay["cli_sha256"] == hashes["recomposed.wasm"], "Replayed a different CLI")
     _require(replay["theorems"] == len(replay["axioms"]) and replay["theorems"], "Incomplete kernel replay")
-    extracted = {}
+    files = _extraction_inventory([spec.module for spec in _GENERATED.values()], _EXTRACTION_FILES)
     for spec in _GENERATED.values():
         supplied = _extraction(ctx, root, cli, wasmtime, chain, spec)
         _require(supplied.strip(), "Empty extraction for " + spec.source)
-        path = chain + "/" + spec.module + ".lean"
-        ctx.std.fs.write(path, supplied)
-        extracted[spec.module] = _file_hash(ctx, path)
-        hashes[spec.module + ".lean"] = extracted[spec.module]
-    for report in _EXTRACTION_FILES:
-        extracted[report] = _file_hash(ctx, chain + "/" + report)
-        hashes[report] = extracted[report]
-    _check_inputs(replay["extraction_sha256"], extracted)
+        ctx.std.fs.write(chain + "/" + files[spec.module], supplied)
+    hashes.update(_match_extractions(ctx, chain, retained, files, replay["extraction_sha256"]))
     for key, path in inputs.items():
         _require(hashes[key] == _file_hash(ctx, path), "Changed extractor input: " + key)
-    # The independently compiled A and the fixed point must both reproduce
+    # The seed-built A and the fixed point must both reproduce
     # the supplied executable, even if the frozen seed is out of date.
     return _check_wal(ctx, root, wasmtime, stage, cli, lean, candidate, chain, hashes, replay)
 
@@ -25716,6 +26425,7 @@ def _check_wal(ctx, root, wasmtime, stage, cli, lean, candidate, chain, generati
     capture(ctx, wasmtime, run + ["--env", "VESPER_STAGE2_CORE=1", stage, "examples/wal", _WAL_CANDIDATE], work)
     binary = guest + "/" + _WAL_CANDIDATE
     _require(ctx.std.fs.exists(binary) and _file_hash(ctx, binary) == hashes["candidate"], "WAL executable differs from a fresh build")
+    capture(ctx, "cmp", [binary, candidate], work)
     result = capture(ctx, wasmtime, ["run", "--invoke", _WAL_ENTRY, binary], work)
     _require(result.strip() == "0", "WAL executable failed its transaction cases")
     generated = capture(ctx, wasmtime, run + [cli, "emit", "--emit", "lean", _WAL_SOURCE], work)
