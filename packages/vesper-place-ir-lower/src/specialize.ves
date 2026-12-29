@@ -64,7 +64,9 @@ use self::lower::{
     closure_written_names,
     collecting_names_new,
     expression_nodes,
+    free_names_new,
     free_pattern,
+    outer_reads,
     scalar_literal,
     shadowed_at,
 };
@@ -1193,14 +1195,60 @@ fn spells_lifted(in l: L, name: u32) -> bool {
     false
 }
 
+// Whether the call at `id`, one of `nodes`, is inside a closure literal that is
+// itself passed to a function holding a handler, as in a chain of wrappers
+// `with_a(|| with_b(|| body()))`.
+fn inside_wrapper(in l: L, in nodes: ChunkSeq[u64], id: u64, in locals: ChunkSeq[u32]) -> bool {
+    for n in 0..nodes.len() {
+        let call = l.ast.ex(u64_at(in nodes, n));
+        if call.kind != X_CALL {
+            continue;
+        }
+        let callee = direct_callee(in l, call, in locals);
+        if callee == NONE64 || !holds_handler_body(in l, callee) {
+            continue;
+        }
+        for k in 0..call.n {
+            let value = l.ast.ex(call_arg_value(in l, call, k));
+            if value.kind == X_CLOSURE && has_node(in nodes_of(in l, value.c), id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn holds_handler_body(in l: L, fi: u64) -> bool {
+    let f = l.ast.function(fi);
+    if !f.has_body || f.body == NONE64 {
+        return false;
+    }
+    let nodes = nodes_of(in l, f.body);
+    for n in 0..nodes.len() {
+        if l.ast.ex(u64_at(in nodes, n)).kind == X_HANDLE {
+            return true;
+        }
+    }
+    false
+}
+
 // The effect function `fi` handles around its calls of parameter `k`, when the
 // closure whose body is at `root` has to be built into that handler for the
 // handler to be rewritten (`handler_copies`): it reaches a function that calls
 // itself and performs the effect, which cannot expand, or expanding it would
-// copy too much, or it holds a closure already built into another handler.
-// Else NONE. `fi` is taken only when it is named once, so that it can be
-// rewritten for that one closure, and only calls the parameter.
-fn threaded_effect(inout l: L, fi: u64, k: u64, root: u64, in locals: ChunkSeq[u32]) -> u32 {
+// copy too much, or it holds a closure already built into another handler, or
+// the call is one link of a chain of wrappers (`chained`), which is rewritten
+// only when each link is built. Else NONE. `fi` is taken only when it is named
+// once, so that it can be rewritten for that one closure, and only calls the
+// parameter.
+fn threaded_effect(
+    inout l: L,
+    fi: u64,
+    k: u64,
+    root: u64,
+    in locals: ChunkSeq[u32],
+    chained: bool,
+) -> u32 {
     let f = l.ast.function(fi);
     if !f.has_body || f.constant || f.body == NONE64 {
         return NONE32;
@@ -1243,7 +1291,8 @@ fn threaded_effect(inout l: L, fi: u64, k: u64, root: u64, in locals: ChunkSeq[u
             return NONE32;
         }
     }
-    if reaches_recursion(inout l, root, in locals, effect)
+    if chained
+        || reaches_recursion(inout l, root, in locals, effect)
         || expands_widely(inout l, root, in locals, effect)
         || calls_built(in l, root, in locals)
     {
@@ -1253,20 +1302,17 @@ fn threaded_effect(inout l: L, fi: u64, k: u64, root: u64, in locals: ChunkSeq[u
     }
 }
 
-// How many expressions of the program's functions name `name`.
+// How many expressions of the program's functions name `name`, not counting
+// a parameter or local of the same name.
 pub fn times_named(in l: L, name: u32) -> u64 {
+    let mut state = free_names_new();
     let mut count: u64 = 0;
     for fi in 0..l.ast.fns.len() {
         let f = l.ast.function(fi);
         if !f.has_body || f.body == NONE64 {
             continue;
         }
-        let nodes = nodes_of(in l, f.body);
-        for n in 0..nodes.len() {
-            if names_param(in l, u64_at(in nodes, n), name) {
-                count = inc(count);
-            }
-        }
+        count = add(count, outer_reads(in l.ast, inout state, f, name));
     }
     count
 }
@@ -1954,7 +2000,8 @@ fn specialize_argument(
     let f = l.ast.function(callee);
     let param = l.ast.param(add(f.param_start, k));
     let lent = param.pass == TyPass::In && lent_function_type(in l.ctx.types, param.ty);
-    let threaded = threaded_effect(inout l, callee, k, literal.c, in locals);
+    let chained = inside_wrapper(in l, in nodes_of(in l, from.body), id, in locals);
+    let threaded = threaded_effect(inout l, callee, k, literal.c, in locals, chained);
     // A closure written as the argument of an `inout` parameter is called
     // nowhere else, so it may be taken as a `sink` one while it writes nothing.
     let single = threaded != NONE32
