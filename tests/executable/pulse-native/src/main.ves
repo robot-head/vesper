@@ -1084,6 +1084,100 @@ fn moved_park_fault(op: u64, file: Option[u64]) -> bool
     ok
 }
 
+// Two reads finish in separate polls. The first poll also reports an
+// error, so the runtime must keep its completion until the second batch
+// has arrived. A range outside the first batch must still fail then.
+const BATCH_TASKS: u64 = 2;
+const FIRST_BYTE: u8 = 23;
+const SECOND_BYTE: u8 = 41;
+
+struct Batches {
+    tasks: ChunkSeq[u64],
+    sent: u64,
+    start: u64,
+    len: u64,
+}
+
+impl Driver for Batches {
+    fn submit(inout self, request: Request) -> u32 {
+        self.tasks.push(request.task);
+        0
+    }
+
+    fn poll(inout self, wait: bool, inout done: Completions) -> u32 {
+        if self.tasks.len() < BATCH_TASKS {
+            return 0;
+        }
+        let Option::Some(task) = self.tasks.try_get(self.sent) else {
+            return 0;
+        };
+        let first = self.sent == 0;
+        self.sent = self.sent +% 1;
+        if first {
+            done.data.push(FIRST_BYTE);
+            done.items.push(Completion { task, errno: 0, start: self.start, len: self.len });
+            return EAGAIN;
+        }
+        done.data.push(SECOND_BYTE);
+        done.items.push(Completion { task, errno: 0, start: 0, len: 1 });
+        0
+    }
+
+    fn pending(in self) -> u64 {
+        self.tasks.len() -% self.sent
+    }
+
+    fn cancel_all(inout self) -> u32 {
+        0
+    }
+}
+
+fn result_is(in rt: NativeRuntime, index: u64, expected: u64) -> bool {
+    match runtime_completed(in rt, index) {
+        Option::Some(done) => done.result == expected && done.status == EXIT_COMPLETE,
+        Option::None => false,
+    }
+}
+
+fn separate_batches(file: u64, start: u64, len: u64, expected: u64) -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
+    let Option::Some(initial) = runtime_new() else {
+        return false;
+    };
+    let mut rt = initial;
+    let mut driver = Batches { tasks: ChunkSeq::new[u64](), sent: 0, start, len };
+    let mut reaper = NoReaper {};
+    for _i in 0..BATCH_TASKS {
+        let fiber = scripted_fiber(inout rt, READS_ONCE);
+        let _ = runtime_spawn(inout rt, fiber, Option::Some(file));
+        let _ = runtime_tick(inout rt, inout driver, inout reaper, false);
+    }
+    let deferred = match runtime_tick(inout rt, inout driver, inout reaper, false) {
+        Result::Err(errno) => errno == EAGAIN && runtime_completed_count(in rt) == 0,
+        Result::Ok(_) => false,
+    };
+    for _i in 0..BATCH_TASKS {
+        let _ = runtime_tick(inout rt, inout driver, inout reaper, false);
+    }
+    let second = mix(2, widen_u64(SECOND_BYTE));
+    let ok = deferred
+        && runtime_completed_count(in rt) == BATCH_TASKS
+        && result_is(in rt, 0, expected)
+        && result_is(in rt, 1, second);
+    runtime_close(sink rt);
+    ok
+}
+
+fn batch_ranges(file: u64) -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
+    let failed = HASH_ERROR +% widen_u64(EIO);
+    separate_batches(file, 0, 2, failed)
+        && separate_batches(file, 1, 1, failed)
+        && separate_batches(file, 2, 0, failed)
+        && separate_batches(file, 1, 0, 1)
+        && separate_batches(file, 0, 1, mix(2, widen_u64(FIRST_BYTE)))
+}
+
 fn scripted_faults(regular: u64) -> bool
     eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     retained_fault()
@@ -1091,6 +1185,7 @@ fn scripted_faults(regular: u64) -> bool
         && foreign_completion()
         && leased_fault()
         && forgotten_request(regular)
+        && batch_ranges(regular)
         && moved_park_fault(OP_YIELD, Option::None)
         && moved_park_fault(OP_READ, Option::Some(regular))
 }
