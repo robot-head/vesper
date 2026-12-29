@@ -22,12 +22,12 @@ use self::module_eval::{
 use self::module_interface::{ASCII_HYPHEN, check_interfaces};
 use self::module_ir::{
     MAX_CHAIN,
-    SYS_NONE,
     SysAlias,
     SysErrorContract,
     SysExprKind,
     SysFun,
     SysGroup,
+    SysHome,
     SysInt,
     SysLengthUnit,
     SysLinkKind,
@@ -77,7 +77,7 @@ use self::module_target::{SysArch, SysTarget, resolve_scalar};
 use self::module_wasm::is_wit_interface;
 
 const WORD_BITS: u64 = 64;
-const ALL_ONES: u64 = 18446744073709551615;
+const MAX_WORD: u64 = 18446744073709551615;
 // An interface id is 32 hexadecimal digits in groups of 8, 4, 4, 4 and 12.
 const IID_BYTES: u64 = 36;
 const IID_FIRST_HYPHEN: u64 = 8;
@@ -202,7 +202,7 @@ fn check_names(in ir: SysModuleIr) eff [Fail[ModuleError]] {
     for i in 0..ir.funs.len() {
         let item = fun_at(in ir, i);
         check_function_name(in ir, item.name, item.span);
-        if item.group == SYS_NONE {
+        if item.group == SysHome::YhModule {
             declare(in ir, inout values, item.name, item.span);
         }
     }
@@ -409,7 +409,7 @@ fn evaluate_sentinels(inout e: Evaluator, range: SysRange, width: SysWidth)
     let unsigned = SysWidth { bits: width.bits, signed: false };
     for i in range.start..(range.start +% range.count) {
         let mut sentinel = sentinel_at(in e.ir, i);
-        let value = evaluate(inout e, sentinel.expr, width, SYS_NONE);
+        let value = evaluate(inout e, sentinel.expr, width, Option::None);
         if !fits(value, signed) && !fits(value, unsigned) {
             return refuse(SysRefusal::YrConstRange, expr_at(in e.ir, sentinel.expr).span);
         }
@@ -429,7 +429,7 @@ fn evaluate_declarations(inout e: Evaluator) eff [Fail[ModuleError]] {
     for i in 0..e.ir.resources.len() {
         let item = resource_at(in e.ir, i);
         // An interface's only invalid value, 0, is not an expression.
-        if item.interface != SYS_NONE {
+        if item.interface.is_some() {
             continue;
         }
         let width = if item.mapping {
@@ -705,8 +705,9 @@ fn length_parameter(in ir: SysModuleIr, range: SysRange, name: SysName, span: Sy
 fn is_userdata(in ir: SysModuleIr, range: SysRange, index: u64) -> bool {
     for i in range.start..(range.start +% range.count) {
         let param = param_at(in ir, i);
-        if param.userdata_param != SYS_NONE && range.start +% param.userdata_param == index {
-            return true;
+        match param.userdata_param {
+            Option::Some(context) if range.start +% context == index => return true,
+            _ => (),
         }
     }
     false
@@ -717,8 +718,9 @@ fn is_userdata(in ir: SysModuleIr, range: SysRange, index: u64) -> bool {
 fn is_destroy(in ir: SysModuleIr, range: SysRange, notify: u64) -> bool {
     for i in range.start..(range.start +% range.count) {
         let param = param_at(in ir, i);
-        if param.destroy_param != SYS_NONE && range.start +% param.destroy_param == notify {
-            return true;
+        match param.destroy_param {
+            Option::Some(freed) if range.start +% freed == notify => return true,
+            _ => (),
         }
     }
     false
@@ -770,7 +772,7 @@ fn check_parameters(inout ir: SysModuleIr, range: SysRange, signature: bool)
             if !callback || context == i || is_userdata(in ir, range, context) {
                 return refuse(SysRefusal::YrUserdataCoupling, param.span);
             }
-            param.userdata_param = context -% range.start;
+            param.userdata_param = Option::Some(context -% range.start);
             let _ = ir.params.try_set(i, param);
         }
     }
@@ -788,7 +790,7 @@ fn check_parameters(inout ir: SysModuleIr, range: SysRange, signature: bool)
             };
             // C keeps the callback until it frees the context, so the callback
             // has a context, is `retain` and is not `@once`.
-            if param.userdata_param == SYS_NONE
+            if param.userdata_param.is_none()
                 || param.mode != SysMode::YmRetain
                 || param.once
                 || is_userdata(in ir, range, notify)
@@ -797,7 +799,7 @@ fn check_parameters(inout ir: SysModuleIr, range: SysRange, signature: bool)
             {
                 return refuse(SysRefusal::YrUserdataCoupling, param.span);
             }
-            param.destroy_param = notify -% range.start;
+            param.destroy_param = Option::Some(notify -% range.start);
             let _ = ir.params.try_set(i, param);
         }
     }
@@ -814,7 +816,7 @@ fn check_parameters(inout ir: SysModuleIr, range: SysRange, signature: bool)
         }
         if slice {
             let index = length_parameter(in ir, range, param.length_name, param.span);
-            param.length_param = index -% range.start;
+            param.length_param = Option::Some(index -% range.start);
         }
         let kind = type_at(in ir, param.ty).kind;
         if param.retains
@@ -836,7 +838,7 @@ fn check_parameters(inout ir: SysModuleIr, range: SysRange, signature: bool)
                 return refuse(SysRefusal::YrMisplacedAttribute, param.span);
             }
             let index = length_parameter(in ir, range, param.map_length_name, param.span);
-            param.map_length_param = index -% range.start;
+            param.map_length_param = Option::Some(index -% range.start);
         }
         let _ = ir.params.try_set(i, param);
     }
@@ -1080,45 +1082,47 @@ fn check_contract(in e: Evaluator, fun: SysFun) eff [Fail[ModuleError]] {
     if conditional {
         // A result that is not `Unit` may name the word C returns only to read
         // it as an integer of the same width: `raw = isize` for a `usize`.
-        if fun.when == SYS_NONE
-            || (fun.raw != SYS_NONE && !unit && !same_width(in e, fun.raw, result))
-        {
-            return refuse(SysRefusal::YrErrorContractForm, span);
-        }
+        let resized = match fun.raw {
+            Option::Some(raw) => !unit && !same_width(in e, raw, result),
+            Option::None => false,
+        };
+        let when = match fun.when {
+            Option::Some(when) if !resized => when,
+            _ => return refuse(SysRefusal::YrErrorContractForm, span),
+        };
         check_predicate(
             in e.ir,
-            fun.when,
+            when,
             SysName { start: 0, end: 0 },
             fun.params,
             fun.contract == SysErrorContract::YeErrno,
         );
-        if unit && fun.raw == SYS_NONE && reads_result(in e.ir, fun.when) {
+        if unit && fun.raw.is_none() && reads_result(in e.ir, when) {
             return refuse(SysRefusal::YrErrorContractForm, span);
         }
         // The predicate reads the word as `raw` names it, or else as the result.
-        let word = if fun.raw != SYS_NONE {
-            type_at(in e.ir, fun.raw)
-        } else {
-            result
+        let word = match fun.raw {
+            Option::Some(raw) => type_at(in e.ir, raw),
+            Option::None => result,
         };
         if word.kind == SysTypeKind::YtInteger
             && !width_of(in e, word.scalar).signed
-            && tests_for_negative(in e.ir, fun.when)
+            && tests_for_negative(in e.ir, when)
         {
             return refuse(SysRefusal::YrUnsignedErrorTest, span);
         }
-        if tests_presence(in e.ir, fun.when) && result.kind != SysTypeKind::YtOption {
+        if tests_presence(in e.ir, when) && result.kind != SysTypeKind::YtOption {
             return refuse(SysRefusal::YrErrorContractForm, span);
         }
-        if fun.raw != SYS_NONE {
-            let raw = type_at(in e.ir, fun.raw);
+        if let Option::Some(raw) = fun.raw {
+            let raw = type_at(in e.ir, raw);
             if raw.kind != SysTypeKind::YtInteger && raw.kind != SysTypeKind::YtCBool32 {
                 return refuse(SysRefusal::YrErrorContractForm, span);
             }
         }
         return ();
     }
-    if fun.when != SYS_NONE || fun.raw != SYS_NONE {
+    if fun.when.is_some() || fun.raw.is_some() {
         return refuse(SysRefusal::YrErrorContractForm, span);
     }
     if fun.contract == SysErrorContract::YeDirectErrno && !unit {
@@ -1241,7 +1245,7 @@ fn check_refinement(in e: Evaluator, ty: u64) eff [Fail[ModuleError]] {
     let mut bounds: ChunkSeq[Bound] = ChunkSeq::new();
     read_bounds(in e.ir, refined.value, refined.name, width, inout bounds);
     let mut low: u64 = 0;
-    let mut high = ALL_ONES;
+    let mut high = MAX_WORD;
     if width.signed {
         let half = wrapping_shl_u64(1, wrapping_u32(width.bits -% 1));
         low = SIGN_BIT -% half;
@@ -1273,7 +1277,7 @@ fn check_refinement(in e: Evaluator, ty: u64) eff [Fail[ModuleError]] {
             SysExprKind::YxLe => if key < high {
                 high = key;
             },
-            SysExprKind::YxGt => if key == ALL_ONES {
+            SysExprKind::YxGt => if key == MAX_WORD {
                 empty = true;
             } else if key +% 1 > low {
                 low = key +% 1;
@@ -1347,7 +1351,7 @@ fn check_functions(inout e: Evaluator) eff [Fail[ModuleError]] {
 
 // Whether `fun` consumes resource `resource` and takes nothing else.
 fn finalizes(in ir: SysModuleIr, fun: SysFun, resource: u64) -> bool {
-    if fun.params.count != 1 || fun.variadic_from != SYS_NONE {
+    if fun.params.count != 1 || fun.variadic_from.is_some() {
         return false;
     }
     let param = param_at(in ir, fun.params.start);
@@ -1363,14 +1367,14 @@ fn check_drops(inout ir: SysModuleIr) eff [Fail[ModuleError]] {
         }
         for f in 0..ir.funs.len() {
             let fun = fun_at(in ir, f);
-            if fun.group == SYS_NONE
+            if fun.group == SysHome::YhModule
                 && same_name(in ir, fun.name, resource.drop_name)
                 && finalizes(in ir, fun, i)
             {
-                resource.drop_fn = f;
+                resource.drop_fn = Option::Some(f);
             }
         }
-        if resource.drop_fn == SYS_NONE {
+        if resource.drop_fn.is_none() {
             return refuse_name(SysRefusal::YrDropFunction, resource.span, resource.drop_name);
         }
         let _ = ir.resources.try_set(i, resource);
@@ -1420,7 +1424,7 @@ fn resolve_bases(inout ir: SysModuleIr) eff [Fail[ModuleError]] {
                             group.base_name,
                         );
                     }
-                    group.base = base;
+                    group.base = Option::Some(base);
                 },
                 Option::None =>
                     return refuse_name(SysRefusal::YrUnknownName, group.span, group.base_name),
@@ -1432,7 +1436,8 @@ fn resolve_bases(inout ir: SysModuleIr) eff [Fail[ModuleError]] {
 
 // The slots of `group` and its bases, refusing a base chain that loops.
 // How many methods of `group` and its bases are in `slot`.
-fn slot_uses(in ir: SysModuleIr, group: SysGroup, slot: u64) -> u64 eff [Fail[ModuleError]] {
+fn slot_uses(in ir: SysModuleIr, group: SysGroup, slot: Option[u64]) -> u64
+    eff [Fail[ModuleError]] {
     let mut uses: u64 = 0;
     let mut current = group;
     for _ in 0..MAX_CHAIN {
@@ -1442,10 +1447,10 @@ fn slot_uses(in ir: SysModuleIr, group: SysGroup, slot: u64) -> u64 eff [Fail[Mo
                 uses = uses +% 1;
             }
         }
-        if current.base == SYS_NONE {
+        let Option::Some(base) = current.base else {
             return uses;
-        }
-        current = group_at(in ir, current.base);
+        };
+        current = group_at(in ir, base);
     }
     refuse_name(SysRefusal::YrInterfaceBase, group.span, group.name)
 }
@@ -1470,10 +1475,10 @@ fn check_groups(inout e: Evaluator) eff [Fail[ModuleError]] {
         let range = group.methods;
         for m in range.start..(range.start +% range.count) {
             let mut fun = fun_at(in e.ir, m);
-            if fun.slot_expr == SYS_NONE {
+            let Option::Some(slot_expr) = fun.slot_expr else {
                 return refuse_name(SysRefusal::YrInterfaceSlot, fun.span, fun.name);
-            }
-            fun.slot = evaluate_count(inout e, fun.slot_expr);
+            };
+            fun.slot = Option::Some(evaluate_count(inout e, slot_expr));
             let _ = e.ir.funs.try_set(m, fun);
         }
     }
