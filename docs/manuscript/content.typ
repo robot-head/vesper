@@ -12916,7 +12916,16 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     font: "DejaVu Sans Mono", size: 7.5pt, hyphenate: false,
     name.replace("_", "_\u{200b}").replace(".", ".\u{200b}"),
   ))
-  grid(columns: (22pt, 1fr), label, citations.join(linebreak()))
+  if chapter == 1 {
+    text(weight: "bold", size: 8pt, module)
+    if ns != "Vesper." + module {
+      text(fill: _muted, size: 7.5pt, " · " + ns.replace(".", ".\u{200b}"))
+    }
+    linebreak()
+    citations.join(linebreak())
+  } else {
+    grid(columns: (22pt, 1fr), label, citations.join(linebreak()))
+  }
 }
 #let _core = _matrix-citations.with("A.2", "MetatheoryAppendix", "Vesper.Metatheory")
 #let _modal = _matrix-citations.with("A.3", "VesperUnifiedTypeTheory", "Vesper.UnifiedTypeTheory")
@@ -13034,11 +13043,11 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
 
 *Evidence for Chapter 1.* The following results have separate hypotheses. In particular, a byte trace must account for every machine access, and the lease model assumes a driver that implements its transition rules. The publication check also extracts the transaction from source and replays its correspondence proof.
 
-#let _evidence(module, ..names) = [
-  #text(weight: "bold", size: 8pt, module)
-  #linebreak()
-  #_matrix-citations("", module, "Vesper." + module, chapter: 1, ..names.pos())
-]
+The first column gives the module in bold, followed by the Lean namespace when it differs from `Vesper.<module>`. For example, look up `issued_cps` in `QueueCorrespondence` under the full name `Vesper.ScheduledHandlers.issued_cps`.
+
+#let _evidence(module, ..names) = _matrix-citations(
+  "", module, "Vesper." + module, chapter: 1, ..names.pos(),
+)
 
 #table(
   columns: (46%, 54%),
