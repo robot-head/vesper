@@ -247,6 +247,61 @@ pub enum IoEnd {
     IoFailed(IoError),
 }
 
+const WORD_BYTES: u64 = 8;
+const HIGH_BITS: u64 = 9259542123273814144;
+const NON_ASCII: u8 = 128;
+
+// Skip a complete ASCII prefix without building a String. The first byte
+// with its high bit set must start a scalar, so the usual UTF-8 check can
+// start there even when the scalar straddles two words.
+pub fn valid_text(in bytes: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while bytes.len() -% at >= WORD_BYTES {
+        if (bytes.try_read_u64_le(at).unwrap_or(HIGH_BITS) & HIGH_BITS) != 0 {
+            break;
+        }
+        at = at +% WORD_BYTES;
+    }
+    while at < bytes.len() && bytes.try_get(at).unwrap_or(NON_ASCII) < NON_ASCII {
+        at = at +% 1;
+    }
+    if at == bytes.len() {
+        return true;
+    }
+    match String::from_utf8(in bytes[at..bytes.len()]) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+test {
+    fn test_utf8_after_ascii_prefix() -> bool {
+        let mut data = ChunkSeq::new[u8]();
+        for i in 0..24 {
+            if !valid_text(in data.as_slice()) {
+                return false;
+            }
+            data.push(195);
+            if valid_text(in data.as_slice()) {
+                return false;
+            }
+            data.push(169);
+            if !valid_text(in data.as_slice()) {
+                return false;
+            }
+            data.truncate(i);
+            data.push(255);
+            data.extend(in "abcdefgh".as_bytes());
+            if valid_text(in data.as_slice()) {
+                return false;
+            }
+            data.truncate(i);
+            data.push(97);
+        }
+        true
+    }
+}
+
 // The UTF-8 text of the file at `path`, or `None` and `fs::read_to_string`'s
 // error in `why` (an I/O error, or bytes that are not UTF-8).
 fn read_utf8(in path: Slice[u8], inout why: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
@@ -266,12 +321,11 @@ fn read_utf8(in path: Slice[u8], inout why: ChunkSeq[u8]) -> Option[ChunkSeq[u8]
             return Option::None;
         },
     }
-    match String::from_utf8(in bytes.as_slice()) {
-        Option::Some(_) => Option::Some(bytes),
-        Option::None => {
-            why.extend(in NOT_UTF8.as_bytes());
-            Option::None
-        },
+    if valid_text(in bytes.as_slice()) {
+        Option::Some(bytes)
+    } else {
+        why.extend(in NOT_UTF8.as_bytes());
+        Option::None
     }
 }
 
