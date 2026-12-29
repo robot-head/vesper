@@ -355,6 +355,7 @@ use self::{
     pat_at,
     set_generic_default_effects,
     set_generic_default_type,
+    stmt_at,
     type_at,
     type_name,
 };
@@ -9723,7 +9724,8 @@ fn array_literal(inout l: L, start: u64) -> u32 {
             }
             let mut n = array_length(inout l);
             expect(inout l, k_r_bracket());
-            if saturating_mul_u64(expr_leaves(in l.ast, value), n) > max_array_length() {
+            let leaves = array_leaves(in l.ast, value, max_array_length());
+            if saturating_mul_u64(leaves, n) > max_array_length() {
                 n = 0;
             }
             let end = l.last;
@@ -9740,18 +9742,50 @@ fn array_literal(inout l: L, start: u64) -> u32 {
     mk(inout l, EX_TUPLE, start, end, values, ARRAY_LITERAL, none())
 }
 
-fn expr_leaves(in a: Ast, e: u32) -> u64 {
+// The scalar elements `e` gives an array: those of each element of a tuple or
+// array literal, and 1 for anything else. A `[x; n]` of an `x` with an effect
+// is a block that binds `x` once and writes its name `n` times. Counting
+// stops past `limit`, so it takes time by the limit, not by the elements.
+pub fn array_leaves(in a: Ast, e: u32, limit: u64) -> u64 {
     let n = expr_at(in a, e);
-    if n.kind == 3 {
+    if n.kind == EX_TUPLE {
         let mut sum: u64 = 0;
         for i in 0..list_len(in a, n.a) {
-            sum = saturating_add_u64(sum, expr_leaves(in a, list_at(in a, n.a, i)));
+            sum = saturating_add_u64(sum, array_leaves(in a, list_at(in a, n.a, i), limit));
+            if sum > limit {
+                break;
+            }
         }
         if sum == 0 { 1 } else { sum }
-    } else if n.kind == 5 && n.b != none() {
-        expr_leaves(in a, n.b)
+    } else if n.kind == EX_BLOCK && n.b != none() {
+        let value = repeated_value(in a, n);
+        if value == none() {
+            array_leaves(in a, n.b, limit)
+        } else {
+            let copies = list_len(in a, expr_at(in a, n.b).a);
+            saturating_mul_u64(array_leaves(in a, value, limit), copies)
+        }
     } else {
         1
+    }
+}
+
+// The `x` that the block `block` repeats, or none when it is not a `[x; n]`.
+pub fn repeated_value(in a: Ast, block: ExprNode) -> u32 {
+    let tail = expr_at(in a, block.b);
+    if tail.kind != EX_TUPLE
+        || (tail.b != ARRAY_REPEAT && tail.b != ARRAY_REPEAT_NAMED)
+        || list_len(in a, block.a) != 1
+        || list_len(in a, tail.a) == 0
+    {
+        return none();
+    }
+    let binding = stmt_at(in a, list_at(in a, block.a, 0));
+    let first = expr_at(in a, list_at(in a, tail.a, 0));
+    if first.kind == EX_NAME && pat_at(in a, binding.pat).a == first.a {
+        binding.value
+    } else {
+        none()
     }
 }
 
@@ -11863,13 +11897,18 @@ fn expand_constant_repeats(inout l: L) {
         let declaration = constant_at(in l, i);
         lit_of.try_set(w(declaration.name), declaration.literal);
     }
+    // The constant that sized each repeat, by expression id.
+    let mut sized = ChunkSeq::new[u32]();
+    sized.resize(l.ast.exprs.len(), none());
     let mut remaining = ARRAY_EXPANSION_LIMIT;
     // An inner literal has a smaller id than the one that holds it.
     for id in 0..l.ast.exprs.len() {
         let mut node = ex(in l, n32(id));
         if node.kind != EX_TUPLE || node.b != ARRAY_REPEAT_NAMED {
+            refuse_oversized_repeat(inout l, node, n32(id), in sized.as_slice());
             continue;
         }
+        sized.try_set(id, node.c);
         let literal = match lit_of.try_get(w(node.c)) {
             Option::Some(found) => found,
             Option::None => none(),
@@ -11883,7 +11922,8 @@ fn expand_constant_repeats(inout l: L) {
         }
         let length = value.bits;
         let element = list_at(in l.ast, node.a, 0);
-        let elements = saturating_mul_u64(expr_leaves(in l.ast, element), length);
+        let leaves = array_leaves(in l.ast, element, max_array_length());
+        let elements = saturating_mul_u64(leaves, length);
         if length > max_array_length() || elements > max_array_length() || length > remaining {
             continue;
         }
@@ -11896,6 +11936,60 @@ fn expand_constant_repeats(inout l: L) {
         node.b = ARRAY_REPEAT;
         node.c = none();
         l.ast.exprs.set(idx_from_raw[ExprNode](n32(id)), node);
+    }
+}
+
+// A `[x; n]` whose `x` holds constant-length repeats was sized before they
+// were: past the element limit it goes back to one copy, marked as the repeat
+// of an unusable length, which the checker reports (E0221).
+fn refuse_oversized_repeat(inout l: L, node: ExprNode, id: u32, in sized: Slice[u32]) {
+    let repeat = if node.kind == EX_TUPLE && node.b == ARRAY_REPEAT {
+        id
+    } else if node.kind == EX_BLOCK && node.b != none() {
+        if repeated_value(in l.ast, node) == none() {
+            return;
+        }
+        node.b
+    } else {
+        return;
+    };
+    if array_leaves(in l.ast, id, max_array_length()) <= max_array_length() {
+        return;
+    }
+    let length = inner_length(in l, id, in sized);
+    if length == none() {
+        return;
+    }
+    let mut copies = ex(in l, repeat);
+    let m = mark(in l);
+    push(inout l, list_at(in l.ast, copies.a, 0));
+    copies.a = list_from(inout l, m);
+    copies.b = ARRAY_REPEAT_NAMED;
+    copies.c = length;
+    l.ast.exprs.set(idx_from_raw[ExprNode](repeat), copies);
+}
+
+// The constant that sizes the outermost sized repeat at or inside `e`, or
+// none.
+fn inner_length(in l: L, e: u32, in sized: Slice[u32]) -> u32 {
+    let n = ex(in l, e);
+    let own = sized.try_get(w(e)).unwrap_or(none());
+    if own != none() {
+        own
+    } else if n.kind == EX_TUPLE && list_len(in l.ast, n.a) != 0 {
+        inner_length(in l, list_at(in l.ast, n.a, 0), in sized)
+    } else if n.kind == EX_BLOCK && n.b != none() {
+        let tail = sized.try_get(w(n.b)).unwrap_or(none());
+        let value = repeated_value(in l.ast, n);
+        if tail != none() {
+            tail
+        } else if value != none() {
+            inner_length(in l, value, in sized)
+        } else {
+            inner_length(in l, n.b, in sized)
+        }
+    } else {
+        none()
     }
 }
 
