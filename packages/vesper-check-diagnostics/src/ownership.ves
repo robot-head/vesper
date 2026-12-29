@@ -408,15 +408,8 @@ const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const VTABLE_TAG_SEP_LEN: u64 = 2;
 
-// Whether the symbol `name` is the vtable stub of the trait method `method`
-// (`vtable$Trait$method`): a call on a boxed object resolves to it.
-fn names_vtable_method(in ck: Ck, name: u32, method: u32) -> bool {
-    let raw_size = ck.ctx.names.size(name);
-    let suffix = ck.ctx.names.size(method);
-    if !ck.ctx.names.has_prefix(name, in VTABLE_STUB_PREFIX.as_bytes()) {
-        return false;
-    }
-    let mut size = raw_size;
+// End of a vtable method name before any numeric disambiguator.
+fn vtable_end(in ck: Ck, name: u32, raw_size: u64) -> u64 {
     let mut digits = raw_size;
     while digits > VTABLE_STUB_PREFIX.len() {
         let ch = ck.ctx.names.byte(name, digits -% 1);
@@ -431,8 +424,19 @@ fn names_vtable_method(in ck: Ck, name: u32, method: u32) -> bool {
         && ck.ctx.names.byte(name, digits -% 1) == VTABLE_SEPARATOR
         && ck.ctx.names.byte(name, digits -% VTABLE_TAG_SEP_LEN) == VTABLE_SEPARATOR
     {
-        size = digits -% VTABLE_TAG_SEP_LEN;
+        return digits -% VTABLE_TAG_SEP_LEN;
     }
+    raw_size
+}
+
+// Whether the symbol `name` is the vtable stub of the trait method `method`
+// (`vtable$Trait$method`): a call on a boxed object resolves to it.
+fn names_vtable_method(in ck: Ck, name: u32, method: u32) -> bool {
+    if !ck.ctx.names.has_prefix(name, in VTABLE_STUB_PREFIX.as_bytes()) {
+        return false;
+    }
+    let suffix = ck.ctx.names.size(method);
+    let size = vtable_end(in ck, name, ck.ctx.names.size(name));
     if size <= VTABLE_STUB_PREFIX.len() +% suffix +% 1 {
         return false;
     }
@@ -626,6 +630,53 @@ fn object_method_writes(in ck: Ck, trait_name: u32, method: u32) -> bool {
     false
 }
 
+// A match ends at the last byte of the name or just before a vtable
+// tag. Index both bytes so even a name with a literal tag can match
+// directly. The full name check still decides which functions to keep.
+const METHOD_ENDS_PER_FN: u64 = 2;
+
+fn append_candidates(inout ck: Ck, method: u32) {
+    let size = ck.ctx.names.size(method);
+    if size == 0 {
+        for f in 0..ck.fns.len() {
+            if method_candidate(in ck, wrapping_u32(f), method) {
+                ck.method_candidates.push(wrapping_u32(f));
+            }
+        }
+        return;
+    }
+    for f in ck.method_ends.len() / METHOD_ENDS_PER_FN..ck.fns.len() {
+        let name = ck.fsig(wrapping_u32(f)).name;
+        let raw = ck.ctx.names.size(name);
+        let last = if raw == 0 {
+            0
+        } else {
+            ck.ctx.names.byte(name, raw -% 1)
+        };
+        let end = vtable_end(in ck, name, raw);
+        ck.method_ends.push(last);
+        ck.method_ends.push(
+            if end == raw {
+                last
+            } else {
+                ck.ctx.names.byte(name, end -% 1)
+            }
+        );
+    }
+    let last = ck.ctx.names.byte(method, size -% 1);
+    let mut at: u64 = 0;
+    while at < ck.method_ends.len() {
+        let Option::Some(offset) = ck.method_ends[at..ck.method_ends.len()].find_byte(last) else {
+            break;
+        };
+        let f = (at +% offset) / METHOD_ENDS_PER_FN;
+        if method_candidate(in ck, wrapping_u32(f), method) {
+            ck.method_candidates.push(wrapping_u32(f));
+        }
+        at = (f +% 1) *% METHOD_ENDS_PER_FN;
+    }
+}
+
 // Include vtable candidates here. Callers that only consider direct
 // methods must additionally check names_method on the returned subset.
 pub fn method_range(inout ck: Ck, method: u32) -> MethodRange {
@@ -641,11 +692,7 @@ pub fn method_range(inout ck: Ck, method: u32) -> MethodRange {
         .unwrap_or(MethodRange { first: NONE64, end: NONE64 });
     if range.first == NONE64 {
         range.first = ck.method_candidates.len();
-        for f in 0..ck.fns.len() {
-            if method_candidate(in ck, wrapping_u32(f), method) {
-                ck.method_candidates.push(wrapping_u32(f));
-            }
-        }
+        append_candidates(inout ck, method);
         range.end = ck.method_candidates.len();
         let _ = ck.method_ranges.try_set(key, range);
     }
@@ -10055,6 +10102,35 @@ pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
 test {
     use @vesper/check-data::input::{ctx_new};
     use @vesper/check-core-typing::exprs::{ck_new};
+
+    fn test_method_filter_retains_tagged_stubs_and_signature_order() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let mut sig = ck.fsig(NONE32);
+        sig.name = ck.ctx.names.intern(in "A::read".as_bytes());
+        ck.fns.push(sig);
+        sig.name = ck.ctx.names.intern(in "B::load".as_bytes());
+        ck.fns.push(sig);
+        sig.name = ck.ctx.names.intern(in "vtable$Stream$read$$123".as_bytes());
+        ck.fns.push(sig);
+        sig.name = ck.ctx.names.intern(in "C::read".as_bytes());
+        ck.fns.push(sig);
+        let read = ck.ctx.names.intern(in "read".as_bytes());
+        let load = ck.ctx.names.intern(in "load".as_bytes());
+        let range = method_range(inout ck, read);
+        let other = method_range(inout ck, load);
+        let cached = method_range(inout ck, read);
+        range.first == 0
+            && range.end == 3
+            && other.first == 3
+            && other.end == 4
+            && cached.first == range.first
+            && cached.end == range.end
+            && ck.method_candidates.as_slice().len() == 4
+            && u32_at(in ck.method_candidates, 0) == 0
+            && u32_at(in ck.method_candidates, 1) == 2
+            && u32_at(in ck.method_candidates, 2) == 3
+            && u32_at(in ck.method_candidates, 3) == 1
+    }
 
     fn test_name_uses_keep_duplicate_spans_and_ignore_non_names() -> bool {
         let mut ck = ck_new(sink ctx_new());
