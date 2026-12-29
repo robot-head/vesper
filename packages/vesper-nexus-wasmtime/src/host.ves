@@ -2,7 +2,20 @@
 // The table rules are `@vesper/nexus`'s; a component host differs from the
 // interpreter only in that Wasmtime keeps the guest's handles, so a resource
 // arrives as the slot index it was made with.
-use @vesper/nexus::{CONSUME, CTOR, DROP, LEND, PEEK, RAW, RESOURCE, TAG, UNLEND, blob_image_call};
+use @vesper/nexus::{
+    CONSUME,
+    CTOR,
+    DROP,
+    LEND,
+    PEEK,
+    RAW,
+    RESOURCE,
+    TAG,
+    UNLEND,
+    blob_image_call,
+    blob_image_resource,
+    blob_image_ticket,
+};
 use @vesper/wasmtime::{
     HostResource,
     ValueKind,
@@ -19,12 +32,13 @@ use @vesper/wasmtime::{
     wasmtime_component_resource_type_new_host,
 };
 use self::state::{
-    lends,
-    put_lends,
-    put_resources,
+    lend_table,
+    load_row,
+    next_free,
+    put_row,
     record_rejection,
     record_trap,
-    resources,
+    resource_table,
     tenant,
 };
 
@@ -47,21 +61,20 @@ copy struct Served {
 
 // Runs one table operation for the tenant that is running.
 fn serve(state: u64, kind: u64, arg: u64) -> Served eff [Ffi[WasmtimeMemory]] {
-    let mut slots = resources(state);
-    let mut tickets = if kind == LEND || kind == UNLEND {
-        lends(state)
-    } else {
-        ChunkSeq::new[u64]()
-    };
-    let outcome = blob_image_call(
-        kind,
-        arg,
-        tenant(state),
-        inout slots.as_slice_mut(),
-        inout tickets.as_slice_mut(),
-    );
-    put_resources(state, in slots.as_slice());
-    put_lends(state, in tickets.as_slice());
+    // Only the slot the operation touches in each table is read and written,
+    // so a call costs the same however much of the table is in use.
+    let lends = lend_table(state);
+    let lend_free = next_free(state, lends);
+    let ticket = load_row(state, lends, blob_image_ticket(kind, arg, lend_free.index), lend_free);
+    let resources = resource_table(state);
+    let free = next_free(state, resources);
+    let index = blob_image_resource(kind, arg, free.index, ticket.slot);
+    let resource = load_row(state, resources, index, free);
+    let mut new_resource = resource;
+    let mut new_ticket = ticket;
+    let outcome = blob_image_call(kind, arg, tenant(state), inout new_resource, inout new_ticket);
+    put_row(state, resources, resource, new_resource);
+    put_row(state, lends, ticket, new_ticket);
     if outcome.rejected {
         record_rejection(state, in outcome.rejection);
     }

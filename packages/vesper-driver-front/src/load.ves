@@ -865,6 +865,11 @@ fn trusted_pins(in text: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
 // `RAW_SHARED_CAPABILITY` (`E0825`).
 pub const SHARED_HANDOFF_REFUSAL: Str = "E0825 `Shared::into_raw` and `Shared::from_raw` are restricted to `@vesper-std/sync` and packages whose Loom.toml `capability_ceiling` lists `SyncRaw`";
 const SHARED_HANDOFF_PACKAGE: Str = "@vesper-std/sync";
+
+pub fn heap_capped(in manifest: Slice[u8]) -> bool {
+    ceiling_lists(in manifest, in HEAP_CAPABILITY) == Option::Some(false)
+}
+
 fn shared_handoff_admitted(in name: Slice[u8], in manifest: Slice[u8]) -> bool {
     eq(in name, in SHARED_HANDOFF_PACKAGE.as_bytes())
         || ceiling_lists(in manifest, in RAW_SHARED_CAPABILITY) == Option::Some(true)
@@ -1534,10 +1539,14 @@ fn add_module(
     let (ss, se) = keep(inout l, in first);
     l.segs.push(ss);
     l.segs.push(se);
-    if !second.is_empty() {
-        let (ns, ne) = keep(inout l, in second);
+    // `second` may itself be a path of several segments.
+    let mut start: u64 = 0;
+    while start < second.len() {
+        let end = segment_end(in second, start);
+        let (ns, ne) = keep(inout l, in second[start..end]);
         l.segs.push(ns);
         l.segs.push(ne);
+        start = end +% MODULE_SEPARATOR.len();
     }
     let (ds, de) = keep(inout l, in shown_file);
     let (ts, te) = keep(inout l, in text);
@@ -1560,6 +1569,68 @@ fn add_module(
     l.mods.push(nf);
     l.mods.push(first_seg);
     l.mods.push((l.segs.len() / RANGE) -% first_seg);
+}
+
+// An overlay whose path starts with this prefix is a module a `[[codegen]]`
+// step generated: the rest of the path is its module path, such as
+// `gen::rpc`, and it is added to the root package.
+pub const GENERATED_OVERLAY_PREFIX: Str = "$generated/";
+const SOURCE_SUFFIX: Str = ".ves";
+
+// The index of the separator that ends the segment of `path` at `start`, or
+// the length of `path`.
+fn segment_end(in path: Slice[u8], start: u64) -> u64 {
+    let mut at = start;
+    while at < path.len() {
+        let after = at +% MODULE_SEPARATOR.len();
+        if after <= path.len() && eq(in path[at..after], in MODULE_SEPARATOR.as_bytes()) {
+            return at;
+        }
+        at = at +% 1;
+    }
+    at
+}
+
+// The generated modules among the overlays, as modules of the root package.
+fn add_generated_modules(inout l: Ld) {
+    let mut paths = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    let width = GENERATED_OVERLAY_PREFIX.len();
+    for i in 0..l.overlays.len() {
+        if let Option::Some(edit) = l.overlays.try_get(i) {
+            let path = edit.path.as_slice();
+            if path.len() > width && eq(in path[0..width], in GENERATED_OVERLAY_PREFIX.as_bytes()) {
+                paths.push(copy(in path, 0, path.len()));
+                texts.push(copy(in edit.text.as_slice(), 0, edit.text.len()));
+            }
+        }
+    }
+    for i in 0..paths.len() {
+        if let Option::Some(path) = paths.try_get(i) {
+            if let Option::Some(text) = texts.try_get(i) {
+                let module = path[width..path.len()];
+                let end = segment_end(in module, 0);
+                let after = end +% MODULE_SEPARATOR.len();
+                let rest = if after < module.len() {
+                    after
+                } else {
+                    module.len()
+                };
+                let mut shown = ChunkSeq::new[u8]();
+                shown.extend(in path.as_slice());
+                shown.extend(in SOURCE_SUFFIX.as_bytes());
+                add_module(
+                    inout l,
+                    ROOT_PACKAGE,
+                    in module[0..end],
+                    in module[rest..module.len()],
+                    in shown.as_slice(),
+                    in text.as_slice(),
+                    false,
+                );
+            }
+        }
+    }
 }
 
 // `[embed]` (§11.3): each entry names a constant of the package's module
@@ -2354,7 +2425,7 @@ const NO_STANDARD_PACKAGE: Str = ": no standard package of that name is installe
 const NO_SUITE_REGISTRY: Str = " has no `path`, and a lint suite reads no registry";
 
 // Where a dependency is read from.
-struct DependencySource {
+pub struct DependencySource {
     dir: ChunkSeq[u8],
     shown: ChunkSeq[u8],
     // How an error about it spells the directory.
@@ -2413,6 +2484,57 @@ fn path_source(
             registry: false,
             standard: false,
         },
+    )
+}
+
+// Documentation and package loading share resolution, including how a
+// published manifest's author's path is ignored. A single resolver keeps
+// the lock selection and standard package catalog stable across the graph.
+pub struct DependencyResolver {
+    loader: Ld,
+}
+
+pub fn dependency_resolver(in root: Slice[u8]) -> DependencyResolver {
+    let mut loader = new_ld(false, false, sink ChunkSeq::new[u8](), os() == os_windows());
+    record_root(inout loader, in root, in root);
+    loader.standard_anchor.extend(in root);
+    DependencyResolver { loader }
+}
+
+fn dependency_source(
+    inout l: Ld,
+    in dir: Slice[u8],
+    in shown: Slice[u8],
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+    has_path: bool,
+    in path: Slice[u8],
+) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if has_path && !l.in_registry {
+        path_source(in l, in dir, in shown, in name, in path)
+    } else {
+        registry_source(inout l, in name, in requirement)
+    }
+}
+
+pub fn resolve_dependency(
+    inout resolver: DependencyResolver,
+    in dir: Slice[u8],
+    registry: bool,
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+    has_path: bool,
+    in path: Slice[u8],
+) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    resolver.loader.in_registry = registry;
+    dependency_source(
+        inout resolver.loader,
+        in dir,
+        in dir,
+        in name,
+        in requirement,
+        has_path,
+        in path,
     )
 }
 
@@ -2684,7 +2806,7 @@ fn package_with_buffers(
     };
     let index = np;
     let handoff = shared_handoff_admitted(in name, in manifest_text.as_slice());
-    if ceiling_lists(in manifest_text.as_slice(), in HEAP_CAPABILITY) == Option::Some(false) {
+    if heap_capped(in manifest_text.as_slice()) {
         l.capped_pkgs.push(index);
     }
     l.manifests.push(
@@ -2991,6 +3113,9 @@ fn package_with_buffers(
         if l.failed {
             return 0;
         }
+    }
+    if index == ROOT_PACKAGE {
+        add_generated_modules(inout l);
     }
     let end_module = l.mods.len() / MODULE;
     // `[package] vsys`, which is refused, then `[package] vasm`.
@@ -3337,11 +3462,15 @@ fn package_with_buffers(
         let path_seq = copy(in ms, ps, pe);
         let requirement = ms[qs..qe];
         // A registry package's own `path`s name its author's directories.
-        let source = if has_path && !l.in_registry {
-            path_source(in l, in dir, in nshown.as_slice(), in dep_name, in path_seq.as_slice())
-        } else {
-            registry_source(inout l, in dep_name, in requirement)
-        };
+        let source = dependency_source(
+            inout l,
+            in dir,
+            in nshown.as_slice(),
+            in dep_name,
+            in requirement,
+            has_path,
+            in path_seq.as_slice(),
+        );
         let source = match source {
             Result::Ok(source) => source,
             Result::Err(why) => {
@@ -4642,11 +4771,50 @@ fn rebase_sugar_files(inout l: Ld, inout g: Sg) {
     }
 }
 
+// The regions block of `sm` row `r` after its module number. `authors`
+// receives, per region, the offset in `o` of its author's module number.
+fn put_region_block(
+    inout o: ChunkSeq[u8],
+    in l: Ld,
+    in g: Sg,
+    r: u64,
+    inout authors: ChunkSeq[u64],
+) {
+    let t = l.t.as_slice();
+    let count = sm_field(in g, r, SM_REGIONS);
+    put_str(inout o, in t[sm_field(in g, r, SM_PREFIX)..sm_field(in g, r, SM_PREFIX_END)]);
+    put(inout o, count);
+    let first = sm_field(in g, r, SM_FIRST_REGION);
+    for k in first..(first +% count) {
+        put(inout o, row_field(in g.regions, RG, k, 0));
+        put(inout o, row_field(in g.regions, RG, k, RG_END));
+        authors.push(o.len());
+        put(inout o, row_field(in g.regions, RG, k, RG_AUTHOR));
+        let holes = row_field(in g.regions, RG, k, RG_HOLES);
+        put(inout o, holes);
+        let h = row_field(in g.regions, RG, k, RG_FIRST_HOLE);
+        for j in h..(h +% holes) {
+            put(inout o, w(in g.holes.as_slice(), j *% HOLE));
+            put(inout o, w(in g.holes.as_slice(), inc(j *% HOLE)));
+        }
+        let text = t[sm_field(in g, r, SM_EXPANDED)..sm_field(in g, r, SM_EXPANDED_END)];
+        let spans = g.holes.as_slice()[(h *% HOLE)..((h +% holes) *% HOLE)];
+        let names = hole_names(in text, in spans);
+        put(inout o, names.len() / 2);
+        for n in 0..(names.len() / 2) {
+            let start = w(in names.as_slice(), n *% 2);
+            let end = w(in names.as_slice(), inc(n *% 2));
+            put_str(inout o, in text[start..end]);
+        }
+    }
+    // No synthetic helper aliases.
+    put(inout o, 0);
+}
+
 // The assembler's input for the expanded graph (`Loading::
 // sugar_assembly_input`): the sugar declarations, no source maps, an empty
 // policy and the regions suffix.
 fn sugar_assembly_input(in l: Ld, in g: Sg) -> ChunkSeq[u8] {
-    let t = l.t.as_slice();
     let mut o = assembly_envelope(in l, in ChunkSeq::new[u64]());
     put_sugar_declarations(inout o, in l, in g);
     put(inout o, 0);
@@ -4658,38 +4826,13 @@ fn sugar_assembly_input(in l: Ld, in g: Sg) -> ChunkSeq[u8] {
         }
     }
     put(inout o, n);
+    let mut authors = ChunkSeq::new[u64]();
     for r in 0..g.sm.len() / SM {
-        let count = sm_field(in g, r, SM_REGIONS);
-        if count == 0 {
+        if sm_field(in g, r, SM_REGIONS) == 0 {
             continue;
         }
         put(inout o, sm_field(in g, r, 0));
-        put_str(inout o, in t[sm_field(in g, r, SM_PREFIX)..sm_field(in g, r, SM_PREFIX_END)]);
-        put(inout o, count);
-        let first = sm_field(in g, r, SM_FIRST_REGION);
-        for k in first..(first +% count) {
-            put(inout o, row_field(in g.regions, RG, k, 0));
-            put(inout o, row_field(in g.regions, RG, k, RG_END));
-            put(inout o, row_field(in g.regions, RG, k, RG_AUTHOR));
-            let holes = row_field(in g.regions, RG, k, RG_HOLES);
-            put(inout o, holes);
-            let h = row_field(in g.regions, RG, k, RG_FIRST_HOLE);
-            for j in h..(h +% holes) {
-                put(inout o, w(in g.holes.as_slice(), j *% HOLE));
-                put(inout o, w(in g.holes.as_slice(), inc(j *% HOLE)));
-            }
-            let text = t[sm_field(in g, r, SM_EXPANDED)..sm_field(in g, r, SM_EXPANDED_END)];
-            let spans = g.holes.as_slice()[(h *% HOLE)..((h +% holes) *% HOLE)];
-            let names = hole_names(in text, in spans);
-            put(inout o, names.len() / 2);
-            for n in 0..(names.len() / 2) {
-                let start = w(in names.as_slice(), n *% 2);
-                let end = w(in names.as_slice(), inc(n *% 2));
-                put_str(inout o, in text[start..end]);
-            }
-        }
-        // No synthetic helper aliases.
-        put(inout o, 0);
+        put_region_block(inout o, in l, in g, r, inout authors);
     }
     o
 }
@@ -5905,6 +6048,136 @@ pub fn closure_inputs(inout s: HostSession, in input: Slice[u8]) -> Option[Chunk
     Option::Some(o)
 }
 
+// A sugar a module of a package graph declares.
+pub struct SugarDeclaration {
+    // The text of the declaring module, expanded when it uses sugar.
+    pub module_text: ChunkSeq[u8],
+    pub name: ChunkSeq[u8],
+    pub public: u64,
+}
+
+// The regions an expansion wrote in one module, as the assembler reads them.
+pub struct SugarRegions {
+    // The module's expanded text.
+    pub module_text: ChunkSeq[u8],
+    // The block after its module number, and in it the offset of each
+    // region's author's module number, with that module's text.
+    pub body: ChunkSeq[u8],
+    pub author_at: ChunkSeq[u64],
+    pub author_texts: ChunkSeq[ChunkSeq[u8]],
+}
+
+// What a reader of a package graph's own sources needs about its sugar.
+pub struct SugarExpansions {
+    // Pairs of entries: a sugared module's text as written, then expanded.
+    pub pairs: ChunkSeq[ChunkSeq[u8]],
+    pub declarations: ChunkSeq[SugarDeclaration],
+    pub regions: ChunkSeq[SugarRegions],
+}
+
+pub fn no_sugar_expansions() -> SugarExpansions {
+    SugarExpansions {
+        pairs: ChunkSeq::new[ChunkSeq[u8]](),
+        declarations: ChunkSeq::new[SugarDeclaration](),
+        regions: ChunkSeq::new[SugarRegions](),
+    }
+}
+
+fn copied(in l: Ld, from: u64, to: u64) -> ChunkSeq[u8] {
+    let text = l.t.as_slice()[from..to];
+    copy(in text, 0, text.len())
+}
+
+// The text module `m` is checked with.
+fn checked_text(in l: Ld, m: u64) -> ChunkSeq[u8] {
+    let f = file_of(in l, m);
+    copied(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END))
+}
+
+// The regions of every expanded module that has any.
+fn collect_regions(inout found: ChunkSeq[SugarRegions], in l: Ld, in g: Sg) {
+    for r in 0..g.sm.len() / SM {
+        let count = sm_field(in g, r, SM_REGIONS);
+        if count == 0 {
+            continue;
+        }
+        let mut body = ChunkSeq::new[u8]();
+        let mut author_at = ChunkSeq::new[u64]();
+        put_region_block(inout body, in l, in g, r, inout author_at);
+        let mut author_texts = ChunkSeq::new[ChunkSeq[u8]]();
+        let first = sm_field(in g, r, SM_FIRST_REGION);
+        for k in first..(first +% count) {
+            author_texts.push(checked_text(in l, row_field(in g.regions, RG, k, RG_AUTHOR)));
+        }
+        found.push(SugarRegions {
+            module_text: checked_text(in l, sm_field(in g, r, 0)),
+            body,
+            author_at,
+            author_texts,
+        });
+    }
+}
+
+// The sugar of the package graph at `root`. Empty when the graph has none or
+// does not load.
+pub fn sugar_expansions(inout s: HostSession, in root: Slice[u8]) -> SugarExpansions
+    eff [Ffi[StdFs]] {
+    let mut result = no_sugar_expansions();
+    let os_bytes = match source_os(false, in "".as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => return result,
+    };
+    let mut l = new_ld(false, false, sink os_bytes, false);
+    l.host = selected_vsys_target(l.host, os() == OS_WASM, false, in "".as_bytes());
+    s.set_vsys_target(
+        if l.host == no_target() {
+            REFERENCE_VSYS_TARGET
+        } else {
+            l.host
+        }
+    );
+    let shown = unix_zero(in root);
+    let _ = package(inout s, inout l, in root, in shown.as_slice());
+    if l.failed || l.manifest_errors != 0 {
+        return result;
+    }
+    let graph = assembly_input(in l);
+    let assembly = assembly_begin_tests_bytes(in graph.as_slice(), NO_TESTS_PACKAGE);
+    if assembly_parse_errors(in assembly) == 0 {
+        return result;
+    }
+    let failed = assembly_failed_modules(in assembly);
+    let mut sugars = sugar_graph(l.mods.len() / MODULE);
+    if expand_graph_sugar(inout l, in failed, inout sugars).is_none() {
+        return result;
+    }
+    for r in 0..sugars.sm.len() / SM {
+        result.pairs.push(copied(
+            in l,
+            sm_field(in sugars, r, SM_TEXT),
+            sm_field(in sugars, r, SM_TEXT_END),
+        ));
+        result.pairs.push(copied(
+            in l,
+            sm_field(in sugars, r, SM_EXPANDED),
+            sm_field(in sugars, r, SM_EXPANDED_END),
+        ));
+    }
+    collect_regions(inout result.regions, in l, in sugars);
+    for d in 0..sugars.decls.len() / DECL {
+        result.declarations.push(SugarDeclaration {
+            module_text: checked_text(in l, decl_field(in sugars, d, 0)),
+            name: copied(
+                in l,
+                decl_field(in sugars, d, DECL_NAME),
+                decl_field(in sugars, d, DECL_NAME_END),
+            ),
+            public: decl_field(in sugars, d, DECL_PUBLIC),
+        });
+    }
+    result
+}
+
 // The driver's read of a package graph.
 pub enum GraphRead {
     // The assembler's input, begun, and its modules' expanded sugar
@@ -6720,6 +6993,7 @@ pub fn load_lint_package_sugar_catalog(
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
+    sink overlays: ChunkSeq[SourceOverlay],
 ) -> Option[LintPackageSugarCatalog] eff [Ffi[StdFs]] {
     let has_target = !target.is_empty();
     let os_bytes = source_os(has_target, in target)?;
@@ -6734,6 +7008,7 @@ pub fn load_lint_package_sugar_catalog(
         }
     );
     l.freestanding = has_target && is_freestanding(in target);
+    l.overlays = overlays;
     let shown = if l.windows {
         win_to_zero(in root)
     } else {

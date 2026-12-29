@@ -4,6 +4,7 @@ use @vesper/cranelift-native::api::{
     DataId,
     FuncId,
     Module,
+    SigId,
     Value,
     Var,
     append_block_param,
@@ -18,11 +19,13 @@ use @vesper/cranelift-native::api::{
     declare_var,
     def_var,
     import_data,
+    import_signature,
     ins_band,
     ins_band_imm,
     ins_bor,
     ins_brif,
     ins_brif0,
+    ins_call_indirect,
     ins_iadd,
     ins_iadd_imm,
     ins_icmp,
@@ -41,6 +44,7 @@ use @vesper/cranelift-native::api::{
     ins_symbol_value,
     ins_trap,
     ins_umax,
+    ins_umin,
     ins_ushr_imm,
     mem_trusted,
     module_get_function,
@@ -52,24 +56,24 @@ use @vesper/cranelift-native::api::{
     vals2,
     vals3,
 };
-use self::alloc_stats::{
-    alloc_stats_allocated,
-    alloc_stats_freed,
-    alloc_stats_freed_if_set,
-    alloc_stats_of,
-    alloc_stats_reallocated,
-};
+use @vesper/place-ir::region_calls::RegionCall;
 use self::region_ops::{
+    REGION_FUNCTIONS,
+    RegionFunction,
     SEQ_ALIGNMENT,
     SEQ_CAPACITY,
     SEQ_DATA,
     SEQ_EXACT,
     SEQ_FALLIBLE,
     SEQ_LENGTH,
-    SEQ_MAX_ALIGNMENT,
-    SEQ_RESERVE_NAME,
     SEQ_STRIDE,
+    TABLE_HEADER_WORDS,
+    TABLE_LENGTH,
+    TABLE_VIEW,
+    region_function,
+    region_function_params,
 };
+use self::region_pages::{PageFunctions, define_pages, obtain_pages, recycle_pages, release_pages};
 use self::rt::{
     no_vals,
     rt_call,
@@ -84,30 +88,23 @@ use self::rt::{
     rt_sig,
     rt_text,
 };
-// The region runtime of AOT executables (src/regions/aot_runtime.rs),
-// transliterated function by function: `define` declares the libc imports
-// and the fault messages and defines the four helpers and the thirteen
-// `vesper_region_*` entry points as local functions of the module.
-//
-// Original record offsets and handle encoding are preserved. The new
-// trailing word owns the backing allocation, including alignment slack.
-
+// The region runtime defines local functions in the executable's module.
+// Each range has a base and an accessible-byte count. Slot and
+// checkpoint storage grow independently. The small record belongs to
+// the opening function's stack frame and is lent to nested calls.
 const R_BASE: i32 = 0;
-const R_CAP: i32 = 8;
-const R_CURSOR: i32 = 16;
-const R_SLOTS: i32 = 24;
-const R_NSLOTS: i32 = 32;
-const R_SLOTCAP: i32 = 40;
-const R_MARKS: i32 = 48;
-const R_NMARKS: i32 = 56;
-const R_MARKCAP: i32 = 64;
-const R_SERIAL: i32 = 72;
-// R_BASE is aligned into the allocation owned by R_RAW.
-const R_RAW: i32 = 80;
-const R_RECORD: i64 = 88;
+pub const R_CAP: i32 = 16;
+const R_CURSOR: i32 = 24;
+const R_SLOTS: i32 = 32;
+const R_NSLOTS: i32 = 48;
+const R_MARKS: i32 = 56;
+const R_NMARKS: i32 = 72;
+const R_SERIAL: i32 = 80;
+const R_DROP_HEAD: i32 = 88;
+const R_LINEAR_COUNT: i32 = 96;
+pub const REGION_RECORD_BYTES: u32 = 104;
 const WORD_BYTES: i64 = 8;
 const WORD_MASK: i64 = WORD_BYTES - 1;
-const ALIGNMENT_SLACK: i64 = SEQ_MAX_ALIGNMENT - 1;
 const MAX_SEQUENCE_LENGTH: i64 = 4294967295;
 
 const S_START: i32 = 0;
@@ -115,23 +112,28 @@ const S_LEN: i32 = 8;
 const S_PRIOR: i32 = 16;
 const S_SERIAL: i32 = 24;
 const S_LIVE: i32 = 32;
+// Read only for slots linked from R_DROP_HEAD.
+const S_DROP: i32 = 40;
+const S_PREV: i32 = 48;
 const LIVE: i64 = 1;
 const LINEAR: i64 = 2;
-const S_SLOT: i64 = 40;
+const S_SLOT: i64 = 56;
 
 const M_SERIAL: i32 = 0;
 const M_SLOTS: i32 = 8;
 const M_CURSOR: i32 = 16;
 const M_MARK: i64 = 24;
 
-const INDEX_BITS: i64 = 21;
-// (1 << INDEX_BITS) - 1
-const INDEX_MASK: i64 = 2097151;
-// 1 << (63 - INDEX_BITS)
-const MAX_SERIAL: i64 = 4398046511104;
-// crate::regions::store::{MAX_ALLOCATIONS, MAX_CHECKPOINTS}
+// Slots are zero based. Reserve a full 43 bits above the slot for the
+// one-based serial, including the last valid value, 2^42.
+const INDEX_BITS: i64 = 20;
 const MAX_ALLOCATIONS: i64 = 1048576;
+const INDEX_MASK: i64 = MAX_ALLOCATIONS - 1;
+const MAX_SERIAL: i64 = 4398046511104;
 const MAX_CHECKPOINTS: i64 = 256;
+// A checked handle uses at most 63 bits. Only a table entry may set
+// its high bit, to keep a rekeyed slot vacant until a matching insert.
+const VACANT_BIT: i64 = -9223372036854775808;
 
 // Exit status of an executable after a region fault.
 pub const REGION_FAULT_STATUS: i64 = 70;
@@ -174,71 +176,12 @@ enum RegionHelper: _ {
     Reclaim = 101,
     Resolve = 102,
     FindMark = 103,
+    Destroy = 104,
 }
 
-// Keep the declaration order of aot_runtime::FUNCTIONS. The function
-// numbers also determine the IDs of later declarations in the object.
-enum RegionFunction: _ {
-    Open = 0,
-    Close = 1,
-    Alloc = 2,
-    AllocLinear = 3,
-    Load = 4,
-    Store = 5,
-    Release = 6,
-    Rekey = 7,
-    Checkpoint = 8,
-    Rewind = 9,
-    Commit = 10,
-    Used = 11,
-    SequenceReserve = 12,
-}
-
-const REGION_FUNCTIONS: u32 = 13;
-fn region_function_name(i: u32) -> Str {
-    if i == RegionFunction::Open {
-        "vesper_region_open"
-    } else if i == RegionFunction::Close {
-        "vesper_region_close"
-    } else if i == RegionFunction::Alloc {
-        "vesper_region_alloc"
-    } else if i == RegionFunction::AllocLinear {
-        "vesper_region_alloc_linear"
-    } else if i == RegionFunction::Load {
-        "vesper_region_load"
-    } else if i == RegionFunction::Store {
-        "vesper_region_store"
-    } else if i == RegionFunction::Release {
-        "vesper_region_release"
-    } else if i == RegionFunction::Rekey {
-        "vesper_region_rekey"
-    } else if i == RegionFunction::Checkpoint {
-        "vesper_region_checkpoint"
-    } else if i == RegionFunction::Rewind {
-        "vesper_region_rewind"
-    } else if i == RegionFunction::Commit {
-        "vesper_region_commit"
-    } else if i == RegionFunction::SequenceReserve {
-        SEQ_RESERVE_NAME
-    } else {
-        "vesper_region_used"
-    }
-}
-
-fn region_function_params(i: u32) -> u32 {
-    if i == RegionFunction::Open
-        || i == RegionFunction::Close
-        || i == RegionFunction::Checkpoint
-        || i == RegionFunction::Used
-    {
-        1
-    } else if i == RegionFunction::Load {
-        3
-    } else if i == RegionFunction::Store || i == RegionFunction::SequenceReserve {
-        4
-    } else {
-        2
-    }
+copy struct PendingOwner {
+    source: Value,
+    callback: Value,
 }
 
 copy struct FaultMessage {
@@ -248,11 +191,7 @@ copy struct FaultMessage {
 }
 
 struct RegionImports {
-    // The cumulative counters of `build --lib --alloc-stats`, when declared.
-    stats: Option[DataId],
-    malloc: FuncId,
-    realloc: FuncId,
-    free: FuncId,
+    vm: PageFunctions,
     memset: FuncId,
     memmove: FuncId,
     write: FuncId,
@@ -261,6 +200,8 @@ struct RegionImports {
     reclaim: FuncId,
     resolve: FuncId,
     find_mark: FuncId,
+    destroy: FuncId,
+    drop_sig: SigId,
 }
 
 // Defines every runtime function in `module` (`define`). The caller checks that
@@ -285,11 +226,11 @@ pub fn define_region_runtime(inout module: Module) -> bool {
             None => return false,
         }
     }
+    let Some(vm) = define_pages(inout module) else {
+        return false;
+    };
     let imports = RegionImports {
-        stats: alloc_stats_of(in module),
-        malloc: rt_import(inout module, in "malloc".as_bytes(), 1, true),
-        realloc: rt_import(inout module, in "realloc".as_bytes(), 2, true),
-        free: rt_import(inout module, in "free".as_bytes(), 1, false),
+        vm,
         memset: rt_import(inout module, in "memset".as_bytes(), 3, true),
         memmove: rt_import(inout module, in "memmove".as_bytes(), 3, true),
         write: rt_import(inout module, in "write".as_bytes(), 3, true),
@@ -298,6 +239,8 @@ pub fn define_region_runtime(inout module: Module) -> bool {
         reclaim: rt_local(inout module, in "vesper_region_reclaim".as_bytes(), 1, false),
         resolve: rt_local(inout module, in "vesper_region_resolve".as_bytes(), 2, true),
         find_mark: rt_local(inout module, in "vesper_region_find_mark".as_bytes(), 2, true),
+        destroy: rt_local(inout module, in "vesper_region_destroy".as_bytes(), 1, false),
+        drop_sig: rt_sig(inout module, 1, false),
     };
     if !rg_fault_body(inout module, in imports, inout messages) {
         return false;
@@ -311,9 +254,12 @@ pub fn define_region_runtime(inout module: Module) -> bool {
     if !region_emit(inout module, in imports, imports.find_mark, 2, true, RegionHelper::FindMark) {
         return false;
     }
+    if !region_emit(inout module, in imports, imports.destroy, 1, false, RegionHelper::Destroy) {
+        return false;
+    }
     for i in 0..REGION_FUNCTIONS {
         let params = region_function_params(i);
-        let id = rt_local(inout module, in region_function_name(i).as_bytes(), params, true);
+        let id = region_function(inout module, i);
         if !region_emit(inout module, in imports, id, params, true, i) {
             return false;
         }
@@ -358,17 +304,42 @@ fn region_emit(
         rg_resolve_body(inout builder, in module, in imports, param0, param1);
     } else if which == RegionHelper::FindMark {
         rg_find_mark_body(inout builder, in module, in imports, param0, param1);
+    } else if which == RegionHelper::Destroy {
+        rg_destroy(inout builder, in module, in imports, param0);
     } else if which == RegionFunction::Open {
-        rg_open(inout builder, in module, in imports, param0);
+        rg_open(inout builder, param0, param1);
     } else if which == RegionFunction::Close {
         rg_close(inout builder, in module, in imports, param0);
-    } else if which == RegionFunction::Alloc || which == RegionFunction::AllocLinear {
-        let state = if which == RegionFunction::AllocLinear {
+    } else if which == RegionFunction::Alloc
+        || which == RegionFunction::Charge
+        || which == RegionFunction::AllocLinear
+        || which == RegionFunction::AllocOwned
+        || which == RegionFunction::AllocLinearOwned
+    {
+        let state = if which == RegionFunction::AllocLinear
+            || which == RegionFunction::AllocLinearOwned
+        {
             LINEAR
         } else {
             LIVE
         };
-        rg_alloc(inout builder, in module, in imports, param0, param1, state);
+        let owner = if which == RegionFunction::AllocOwned
+            || which == RegionFunction::AllocLinearOwned
+        {
+            Some(PendingOwner { source: param2, callback: param3 })
+        } else {
+            None
+        };
+        rg_alloc(
+            inout builder,
+            in module,
+            in imports,
+            param0,
+            param1,
+            state,
+            owner,
+            which == RegionFunction::Charge,
+        );
     } else if which == RegionFunction::Load {
         rg_load_word(inout builder, in module, in imports, param0, param1, param2);
     } else if which == RegionFunction::Store {
@@ -376,7 +347,12 @@ fn region_emit(
     } else if which == RegionFunction::Release {
         rg_release(inout builder, in module, in imports, param0, param1);
     } else if which == RegionFunction::Rekey {
-        rg_rekey(inout builder, in module, in imports, param0, param1);
+        let fresh = rg_rekey(inout builder, in module, in imports, param0, param1);
+        rg_ret(inout builder, fresh);
+    } else if which == RegionFunction::Entries {
+        rg_entries(inout builder, in module, in imports, param0, param1, param2, param3);
+    } else if which == RegionFunction::Item {
+        rg_item(inout builder, in module, in imports, param0, param1, param2, param3);
     } else if which == RegionFunction::Checkpoint {
         rg_checkpoint(inout builder, in module, in imports, param0);
     } else if which == RegionFunction::Rewind {
@@ -414,6 +390,7 @@ fn rg_fault_if(
     inout builder.{raw}: Builder,
     in module: Module,
     in imports: RegionImports,
+    record: Value,
     cond: Value,
     fault: i64,
 ) {
@@ -422,9 +399,7 @@ fn rg_fault_if(
     ins_brif0(inout builder, cond, fault_block, ok_block);
     switch_to_block(inout builder, fault_block);
     let fault_arg = rt_k(inout builder, fault);
-    let args = vals1(fault_arg);
-    rt_call(inout builder, in module, imports.fault, in args.as_slice());
-    ins_trap(inout builder, trap_user(REGION_TRAP));
+    rg_abort(inout builder, in module, in imports, record, fault_arg);
     switch_to_block(inout builder, ok_block);
 }
 
@@ -432,11 +407,12 @@ fn rg_fault_if_zero(
     inout builder.{raw}: Builder,
     in module: Module,
     in imports: RegionImports,
+    record: Value,
     value: Value,
     fault: i64,
 ) {
     let is_zero = ins_icmp_imm(inout builder, cc_eq(), value, 0);
-    rg_fault_if(inout builder, in module, in imports, is_zero, fault);
+    rg_fault_if(inout builder, in module, in imports, record, is_zero, fault);
 }
 
 // `vesper_region_fault(message index)`: write, exit.
@@ -500,63 +476,13 @@ fn rg_var(inout builder.{raw}: Builder, init: Value) -> Var {
     var
 }
 
-// Grows the array at `ptr_off`/`len_off`/`cap_off` of `record` so that one
-// more `entry_bytes`-byte element fits; returns the array base.
-fn rg_reserve(
-    inout builder.{raw}: Builder,
-    in module: Module,
-    in imports: RegionImports,
-    record: Value,
-    ptr_off: i32,
-    len_off: i32,
-    cap_off: i32,
-    entry_bytes: i64,
-    failed: Option[Block],
-) -> Value {
-    let len = rg_ld(inout builder, record, len_off);
-    let cap = rg_ld(inout builder, record, cap_off);
-    let full = ins_icmp(inout builder, cc_uge(), len, cap);
-    let grow = create_block(inout builder);
-    let done = create_block(inout builder);
-    ins_brif0(inout builder, full, grow, done);
-    switch_to_block(inout builder, grow);
-    let doubled = ins_ishl_imm(inout builder, cap, 1);
-    let sixteen = rt_k(inout builder, 16);
-    let new_cap = ins_umax(inout builder, doubled, sixteen);
-    let bytes = ins_imul_imm(inout builder, new_cap, entry_bytes);
-    let old_base = rg_ld(inout builder, record, ptr_off);
-    let args = vals2(old_base, bytes);
-    let new_base = rt_call1(inout builder, in module, imports.realloc, in args.as_slice());
-    alloc_stats_reallocated(inout builder, in module, imports.stats, bytes);
-    match failed {
-        Some(block) => {
-            let missing = ins_icmp_imm(inout builder, cc_eq(), new_base, 0);
-            rg_step(inout builder, block, missing);
-        },
-        None => rg_fault_if_zero(inout builder, in module, in imports, new_base, F_MEMORY),
-    }
-    rg_st(inout builder, new_base, record, ptr_off);
-    rg_st(inout builder, new_cap, record, cap_off);
-    ins_jump0(inout builder, done);
-    switch_to_block(inout builder, done);
-    rg_ld(inout builder, record, ptr_off)
-}
-
-fn rg_open(
-    inout builder.{raw}: Builder,
-    in module: Module,
-    in imports: RegionImports,
-    capacity: Value,
-) {
-    let size = rt_k(inout builder, R_RECORD);
-    let args = vals1(size);
-    let rec = rt_call1(inout builder, in module, imports.malloc, in args.as_slice());
-    alloc_stats_allocated(inout builder, in module, imports.stats, size);
-    rg_fault_if_zero(inout builder, in module, in imports, rec, F_MEMORY);
+fn rg_open(inout builder.{raw}: Builder, capacity: Value, rec: Value) {
     let zero = rt_k(inout builder, 0);
-    // Every word of the record, offsets 0..R_RECORD step 8.
-    for word in 0..(R_RECORD / WORD_BYTES) {
-        rg_st(inout builder, zero, rec, wrapping_i32(word *% WORD_BYTES));
+    // Clear the record on every entry, including a loop back edge.
+    let mut offset = 0u64;
+    while offset < widen_u64(REGION_RECORD_BYTES) {
+        rg_st(inout builder, zero, rec, wrapping_i32(offset));
+        offset = offset +% wrapping_u64(WORD_BYTES);
     }
     rg_st(inout builder, capacity, rec, R_CAP);
     let one = rt_k(inout builder, 1);
@@ -579,7 +505,8 @@ fn rg_check_discard(
     let head = create_block(inout builder);
     let step = create_block(inout builder);
     let done = create_block(inout builder);
-    ins_jump0(inout builder, head);
+    let linear = rg_ld(inout builder, record, R_LINEAR_COUNT);
+    ins_brif0(inout builder, linear, head, done);
     switch_to_block(inout builder, head);
     let i = use_var(inout builder, cursor);
     let more = ins_icmp(inout builder, cc_ult(), i, end);
@@ -589,9 +516,57 @@ fn rg_check_discard(
     let entry = ins_iadd(inout builder, slots, off);
     let state = rg_ld(inout builder, entry, S_LIVE);
     let pending = ins_icmp_imm(inout builder, cc_eq(), state, LINEAR);
-    rg_fault_if(inout builder, in module, in imports, pending, F_LINEAR);
+    rg_fault_if(inout builder, in module, in imports, record, pending, F_LINEAR);
     let next = ins_iadd_imm(inout builder, i, 1);
     def_var(inout builder, cursor, next);
+    ins_jump0(inout builder, head);
+    switch_to_block(inout builder, done);
+}
+
+fn rg_drop_owner(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    owner: PendingOwner,
+) {
+    let sig = import_signature(inout builder, in module, imports.drop_sig);
+    let args = vals1(owner.source);
+    ins_call_indirect(inout builder, sig, owner.callback, in args.as_slice());
+}
+
+// Detach before invoking each finalizer. A taken slot below another
+// allocation or a checkpoint stays in the chain until it is reclaimed.
+fn rg_drain(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+    floor: Value,
+) {
+    let slots = rg_ld(inout builder, record, R_SLOTS);
+    let base = rg_ld(inout builder, record, R_BASE);
+    let head = create_block(inout builder);
+    let pop = create_block(inout builder);
+    let release = create_block(inout builder);
+    let done = create_block(inout builder);
+    ins_jump0(inout builder, head);
+    switch_to_block(inout builder, head);
+    let index = rg_ld(inout builder, record, R_DROP_HEAD);
+    let more = ins_icmp(inout builder, cc_ugt(), index, floor);
+    ins_brif0(inout builder, more, pop, done);
+    switch_to_block(inout builder, pop);
+    let last = ins_iadd_imm(inout builder, index, -1);
+    let off = ins_imul_imm(inout builder, last, S_SLOT);
+    let entry = ins_iadd(inout builder, slots, off);
+    let prior = rg_ld(inout builder, entry, S_PREV);
+    rg_st(inout builder, prior, record, R_DROP_HEAD);
+    let live = rg_ld(inout builder, entry, S_LIVE);
+    ins_brif0(inout builder, live, release, head);
+    switch_to_block(inout builder, release);
+    let start = rg_ld(inout builder, entry, S_START);
+    let source = ins_iadd(inout builder, base, start);
+    let callback = rg_ld(inout builder, entry, S_DROP);
+    rg_drop_owner(inout builder, in module, in imports, PendingOwner { source, callback });
     ins_jump0(inout builder, head);
     switch_to_block(inout builder, done);
 }
@@ -609,100 +584,95 @@ fn rg_close(
     switch_to_block(inout builder, close);
     let zero = rt_k(inout builder, 0);
     rg_check_discard(inout builder, in module, in imports, record, zero);
-    for i in 0..3 {
-        let off: i32 = if i == 0 {
-            R_RAW
-        } else if i == 1 {
-            R_SLOTS
-        } else {
-            R_MARKS
-        };
-        let array = rg_ld(inout builder, record, off);
-        let args = vals1(array);
-        rt_call(inout builder, in module, imports.free, in args.as_slice());
-        alloc_stats_freed_if_set(inout builder, in module, imports.stats, array);
-    }
     let args = vals1(record);
-    rt_call(inout builder, in module, imports.free, in args.as_slice());
-    alloc_stats_freed(inout builder, in module, imports.stats);
+    rt_call(inout builder, in module, imports.destroy, in args.as_slice());
     ins_jump0(inout builder, done);
     switch_to_block(inout builder, done);
     rg_ret0(inout builder);
 }
 
-fn rg_publish_backing(inout builder.{raw}: Builder, record: Value, raw: Value) {
-    let padded = ins_iadd_imm(inout builder, raw, ALIGNMENT_SLACK);
-    let aligned = ins_band_imm(inout builder, padded, -SEQ_MAX_ALIGNMENT);
-    rg_st(inout builder, raw, record, R_RAW);
-    rg_st(inout builder, aligned, record, R_BASE);
+// Used after checking a normal exit, or on the terminal fault path.
+fn rg_destroy(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+) {
+    let zero = rt_k(inout builder, 0);
+    rg_drain(inout builder, in module, in imports, record, zero);
+    let base = rg_ld(inout builder, record, R_BASE);
+    let cap = rg_ld(inout builder, record, R_CAP);
+    release_pages(inout builder, in module, imports.vm, base, cap);
+    let slots = rg_ld(inout builder, record, R_SLOTS);
+    let limit = rg_slot_bytes(inout builder, cap);
+    release_pages(inout builder, in module, imports.vm, slots, limit);
+    let marks = rg_ld(inout builder, record, R_MARKS);
+    let mark_bytes = rt_k(inout builder, M_MARK *% MAX_CHECKPOINTS);
+    release_pages(inout builder, in module, imports.vm, marks, mark_bytes);
+    let nothing = no_vals();
+    ins_return(inout builder, in nothing.as_slice());
 }
 
-// The first allocation can need both the backing and the slot table.
-// Hold the raw pointer privately until realloc has succeeded. No operation
-// after a successful realloc can reject the reservation.
+// Every fresh slot consumes at least a byte. A zero-stride sequence
+// consumes neither a slot nor payload storage.
+fn rg_slot_bytes(inout builder.{raw}: Builder, cap: Value) -> Value {
+    let limit = rt_k(inout builder, MAX_ALLOCATIONS);
+    let slots = ins_umin(inout builder, cap, limit);
+    ins_imul_imm(inout builder, slots, S_SLOT)
+}
+
+// Both ranges must be accessible before advancing any logical state.
+// A successfully obtained range stays owned by the region if obtaining
+// the other one fails. It can be used by a later, smaller reservation.
 fn rg_obtain_slots(
     inout builder.{raw}: Builder,
     in module: Module,
     in imports: RegionImports,
     record: Value,
+    end: Value,
     failed: Block,
 ) -> Value {
-    let zero = rt_k(inout builder, 0);
-    let pending = rg_var(inout builder, zero);
-    let base = rg_ld(inout builder, record, R_BASE);
-    let table = create_block(inout builder);
-    let existing = ins_icmp_imm(inout builder, cc_ne(), base, 0);
-    rg_step(inout builder, table, existing);
     let cap = rg_ld(inout builder, record, R_CAP);
-    let size = ins_iadd_imm(inout builder, cap, ALIGNMENT_SLACK);
-    let args = vals1(size);
-    let raw = rt_call1(inout builder, in module, imports.malloc, in args.as_slice());
-    alloc_stats_allocated(inout builder, in module, imports.stats, size);
-    let missing = ins_icmp_imm(inout builder, cc_eq(), raw, 0);
-    rg_step(inout builder, failed, missing);
-    def_var(inout builder, pending, raw);
-    ins_jump0(inout builder, table);
-    switch_to_block(inout builder, table);
-    let scratch = use_var(inout builder, pending);
-    let cleanup = create_block(inout builder);
-    let slots = rg_reserve(
-        inout builder,
-        in module,
-        in imports,
-        record,
-        R_SLOTS,
-        R_NSLOTS,
-        R_SLOTCAP,
-        S_SLOT,
-        Some(cleanup),
-    );
-    let ready = create_block(inout builder);
-    let unchanged = ins_icmp_imm(inout builder, cc_eq(), scratch, 0);
-    rg_step(inout builder, ready, unchanged);
-    rg_publish_backing(inout builder, record, scratch);
-    ins_jump0(inout builder, ready);
-    switch_to_block(inout builder, cleanup);
-    let empty = ins_icmp_imm(inout builder, cc_eq(), scratch, 0);
-    rg_step(inout builder, failed, empty);
-    let args = vals1(scratch);
-    rt_call(inout builder, in module, imports.free, in args.as_slice());
-    alloc_stats_freed(inout builder, in module, imports.stats);
-    ins_jump0(inout builder, failed);
-    switch_to_block(inout builder, ready);
-    slots
+    let _base = obtain_pages(inout builder, in module, imports.vm, record, cap, end, failed);
+    let limit = rg_slot_bytes(inout builder, cap);
+    let count = rg_ld(inout builder, record, R_NSLOTS);
+    let next = ins_iadd_imm(inout builder, count, 1);
+    let bytes = ins_imul_imm(inout builder, next, S_SLOT);
+    let slots = ins_iadd_imm(inout builder, record, widen_i64(R_SLOTS));
+    obtain_pages(inout builder, in module, imports.vm, slots, limit, bytes, failed)
 }
 
 fn rg_reject_reserve(
     inout builder.{raw}: Builder,
     in module: Module,
     in imports: RegionImports,
+    record: Value,
     policy: Value,
     fault: i64,
 ) {
     let fallible = ins_band_imm(inout builder, policy, SEQ_FALLIBLE);
-    let fatal = ins_icmp_imm(inout builder, cc_eq(), fallible, 0);
-    rg_fault_if(inout builder, in module, in imports, fatal, fault);
+    let reject = create_block(inout builder);
+    let fatal = create_block(inout builder);
+    ins_brif0(inout builder, fallible, reject, fatal);
+    switch_to_block(inout builder, fatal);
+    let reason = rt_k(inout builder, fault);
+    rg_abort(inout builder, in module, in imports, record, reason);
+    switch_to_block(inout builder, reject);
     rg_ret0(inout builder);
+}
+
+fn rg_abort(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+    reason: Value,
+) {
+    let args = vals1(record);
+    rt_call(inout builder, in module, imports.destroy, in args.as_slice());
+    let args = vals1(reason);
+    rt_call(inout builder, in module, imports.fault, in args.as_slice());
+    ins_trap(inout builder, trap_user(REGION_TRAP));
 }
 
 // Only a buffer at the cursor with no intervening checkpoint may
@@ -793,6 +763,7 @@ fn rg_sequence_reserve(
     let off = ins_imul_imm(inout builder, last, S_SLOT);
     let entry = ins_iadd(inout builder, slots, off);
     let end = ins_iadd(inout builder, start, bytes);
+    let _base = obtain_pages(inout builder, in module, imports.vm, record, bound, end, memory);
     rg_st(inout builder, bytes, entry, S_LEN);
     rg_st(inout builder, end, record, R_CURSOR);
     ins_jump0(inout builder, publish);
@@ -801,7 +772,7 @@ fn rg_sequence_reserve(
     let full = ins_icmp_imm(inout builder, cc_uge(), count, MAX_ALLOCATIONS);
     rg_step(inout builder, metadata, full);
     let serial = rg_ld(inout builder, record, R_SERIAL);
-    let full = ins_icmp_imm(inout builder, cc_uge(), serial, MAX_SERIAL);
+    let full = ins_icmp_imm(inout builder, cc_ugt(), serial, MAX_SERIAL);
     rg_step(inout builder, metadata, full);
     let alignment = rg_ld(inout builder, desc, SEQ_ALIGNMENT);
     let mask = ins_iadd_imm(inout builder, alignment, -1);
@@ -814,7 +785,8 @@ fn rg_sequence_reserve(
     let room = ins_isub(inout builder, bound, start);
     let full = ins_icmp(inout builder, cc_ugt(), bytes, room);
     rg_step(inout builder, exhausted, full);
-    let slots = rg_obtain_slots(inout builder, in module, in imports, record, memory);
+    let end = ins_iadd(inout builder, start, bytes);
+    let slots = rg_obtain_slots(inout builder, in module, in imports, record, end, memory);
     let off = ins_imul_imm(inout builder, count, S_SLOT);
     let entry = ins_iadd(inout builder, slots, off);
     let base = rg_ld(inout builder, record, R_BASE);
@@ -827,7 +799,6 @@ fn rg_sequence_reserve(
     rt_call1(inout builder, in module, imports.memmove, in args.as_slice());
     ins_jump0(inout builder, commit);
     switch_to_block(inout builder, commit);
-    let end = ins_iadd(inout builder, start, bytes);
     let state = rt_k(inout builder, LIVE);
     let next_count = ins_iadd_imm(inout builder, count, 1);
     let next_serial = ins_iadd_imm(inout builder, serial, 1);
@@ -848,11 +819,11 @@ fn rg_sequence_reserve(
     let one = rt_k(inout builder, 1);
     rg_ret(inout builder, one);
     switch_to_block(inout builder, exhausted);
-    rg_reject_reserve(inout builder, in module, in imports, policy, F_EXHAUSTED);
+    rg_reject_reserve(inout builder, in module, in imports, record, policy, F_EXHAUSTED);
     switch_to_block(inout builder, metadata);
-    rg_reject_reserve(inout builder, in module, in imports, policy, F_ALLOCATIONS);
+    rg_reject_reserve(inout builder, in module, in imports, record, policy, F_ALLOCATIONS);
     switch_to_block(inout builder, memory);
-    rg_reject_reserve(inout builder, in module, in imports, policy, F_MEMORY);
+    rg_reject_reserve(inout builder, in module, in imports, record, policy, F_MEMORY);
 }
 
 fn rg_alloc(
@@ -862,18 +833,23 @@ fn rg_alloc(
     record: Value,
     size: Value,
     state: i64,
+    owner: Option[PendingOwner],
+    charge_only: bool,
 ) {
     // slot_bytes: round up to whole words, at least one.
     let plus = ins_iadd_imm(inout builder, size, WORD_MASK);
     let rounded = ins_band_imm(inout builder, plus, -WORD_BYTES);
     let eight = rt_k(inout builder, WORD_BYTES);
     let size = ins_umax(inout builder, rounded, eight);
+    let failed = create_block(inout builder);
+    let limit = rt_k(inout builder, F_ALLOCATIONS);
+    let reason = rg_var(inout builder, limit);
     let slot_count = rg_ld(inout builder, record, R_NSLOTS);
     let exceeded = ins_icmp_imm(inout builder, cc_uge(), slot_count, MAX_ALLOCATIONS);
-    rg_fault_if(inout builder, in module, in imports, exceeded, F_ALLOCATIONS);
+    rg_step(inout builder, failed, exceeded);
     let serial = rg_ld(inout builder, record, R_SERIAL);
-    let exceeded = ins_icmp_imm(inout builder, cc_uge(), serial, MAX_SERIAL);
-    rg_fault_if(inout builder, in module, in imports, exceeded, F_ALLOCATIONS);
+    let exceeded = ins_icmp_imm(inout builder, cc_ugt(), serial, MAX_SERIAL);
+    rg_step(inout builder, failed, exceeded);
     let cap = rg_ld(inout builder, record, R_CAP);
     let cursor = rg_ld(inout builder, record, R_CURSOR);
     // Fits when cursor + size <= capacity (both below 2^31, no overflow).
@@ -881,34 +857,60 @@ fn rg_alloc(
     let start = ins_band_imm(inout builder, padded, -WORD_BYTES);
     let end = ins_iadd(inout builder, start, size);
     let exceeded = ins_icmp(inout builder, cc_ugt(), end, cap);
-    rg_fault_if(inout builder, in module, in imports, exceeded, F_EXHAUSTED);
-    let memory = create_block(inout builder);
-    let slots = rg_obtain_slots(inout builder, in module, in imports, record, memory);
+    let exhausted = rt_k(inout builder, F_EXHAUSTED);
+    def_var(inout builder, reason, exhausted);
+    rg_step(inout builder, failed, exceeded);
+    let memory = rt_k(inout builder, F_MEMORY);
+    def_var(inout builder, reason, memory);
+    let slots = rg_obtain_slots(inout builder, in module, in imports, record, end, failed);
     let off = ins_imul_imm(inout builder, slot_count, S_SLOT);
     let entry = ins_iadd(inout builder, slots, off);
     rg_st(inout builder, start, entry, S_START);
     rg_st(inout builder, size, entry, S_LEN);
     rg_st(inout builder, cursor, entry, S_PRIOR);
     rg_st(inout builder, serial, entry, S_SERIAL);
+    if state == LINEAR {
+        let count = rg_ld(inout builder, record, R_LINEAR_COUNT);
+        let next = ins_iadd_imm(inout builder, count, 1);
+        rg_st(inout builder, next, record, R_LINEAR_COUNT);
+    }
     let state = rt_k(inout builder, state);
     rg_st(inout builder, state, entry, S_LIVE);
     let base = rg_ld(inout builder, record, R_BASE);
     let payload = ins_iadd(inout builder, base, start);
-    let zero = rt_k(inout builder, 0);
-    let args = vals3(payload, zero, size);
-    rt_call1(inout builder, in module, imports.memset, in args.as_slice());
-    rg_st(inout builder, end, record, R_CURSOR);
     let new_count = ins_iadd_imm(inout builder, slot_count, 1);
+    match owner {
+        Some(pending) => {
+            let args = vals3(payload, pending.source, size);
+            rt_call1(inout builder, in module, imports.memmove, in args.as_slice());
+            let head = rg_ld(inout builder, record, R_DROP_HEAD);
+            rg_st(inout builder, head, entry, S_PREV);
+            rg_st(inout builder, pending.callback, entry, S_DROP);
+            rg_st(inout builder, new_count, record, R_DROP_HEAD);
+        },
+        None => {
+            // A tiled charge has its own aligned storage. Account for the
+            // slot without faulting in another copy of the same bytes.
+            if !charge_only {
+                let zero = rt_k(inout builder, 0);
+                let args = vals3(payload, zero, size);
+                rt_call1(inout builder, in module, imports.memset, in args.as_slice());
+            }
+        },
+    }
+    rg_st(inout builder, end, record, R_CURSOR);
     rg_st(inout builder, new_count, record, R_NSLOTS);
     let next_serial = ins_iadd_imm(inout builder, serial, 1);
     rg_st(inout builder, next_serial, record, R_SERIAL);
     let high = ins_ishl_imm(inout builder, serial, INDEX_BITS);
     let handle = ins_bor(inout builder, high, slot_count);
     rg_ret(inout builder, handle);
-    switch_to_block(inout builder, memory);
-    let args = vals1(rt_k(inout builder, F_MEMORY));
-    rt_call(inout builder, in module, imports.fault, in args.as_slice());
-    ins_trap(inout builder, trap_user(REGION_TRAP));
+    switch_to_block(inout builder, failed);
+    if let Some(pending) = owner {
+        rg_drop_owner(inout builder, in module, in imports, pending);
+    }
+    let fault = use_var(inout builder, reason);
+    rg_abort(inout builder, in module, in imports, record, fault);
 }
 
 // `vesper_region_resolve(record, handle)`: the live slot entry or a fault.
@@ -923,15 +925,15 @@ fn rg_resolve_body(
     let serial = ins_ushr_imm(inout builder, handle, INDEX_BITS);
     let slot_count = rg_ld(inout builder, record, R_NSLOTS);
     let stale = ins_icmp(inout builder, cc_uge(), index, slot_count);
-    rg_fault_if(inout builder, in module, in imports, stale, F_STALE);
+    rg_fault_if(inout builder, in module, in imports, record, stale, F_STALE);
     let slots = rg_ld(inout builder, record, R_SLOTS);
     let off = ins_imul_imm(inout builder, index, S_SLOT);
     let entry = ins_iadd(inout builder, slots, off);
     let entry_serial = rg_ld(inout builder, entry, S_SERIAL);
     let stale = ins_icmp(inout builder, cc_ne(), entry_serial, serial);
-    rg_fault_if(inout builder, in module, in imports, stale, F_STALE);
+    rg_fault_if(inout builder, in module, in imports, record, stale, F_STALE);
     let live = rg_ld(inout builder, entry, S_LIVE);
-    rg_fault_if_zero(inout builder, in module, in imports, live, F_STALE);
+    rg_fault_if_zero(inout builder, in module, in imports, record, live, F_STALE);
     rg_ret(inout builder, entry);
 }
 
@@ -949,7 +951,7 @@ fn rg_word(
     let len = rg_ld(inout builder, entry, S_LEN);
     let words = ins_ushr_imm(inout builder, len, 3);
     let out_of_bounds = ins_icmp(inout builder, cc_uge(), index, words);
-    rg_fault_if(inout builder, in module, in imports, out_of_bounds, F_BOUNDS);
+    rg_fault_if(inout builder, in module, in imports, record, out_of_bounds, F_BOUNDS);
     let start = rg_ld(inout builder, entry, S_START);
     let base = rg_ld(inout builder, record, R_BASE);
     let at = ins_iadd(inout builder, base, start);
@@ -991,19 +993,115 @@ fn rg_rekey(
     in imports: RegionImports,
     record: Value,
     handle: Value,
-) {
+) -> Value {
     let args = vals2(record, handle);
     let entry = rt_call1(inout builder, in module, imports.resolve, in args.as_slice());
     let serial = rg_ld(inout builder, record, R_SERIAL);
-    let exhausted = ins_icmp_imm(inout builder, cc_uge(), serial, MAX_SERIAL);
-    rg_fault_if(inout builder, in module, in imports, exhausted, F_ALLOCATIONS);
+    let exhausted = ins_icmp_imm(inout builder, cc_ugt(), serial, MAX_SERIAL);
+    rg_fault_if(inout builder, in module, in imports, record, exhausted, F_ALLOCATIONS);
     rg_st(inout builder, serial, entry, S_SERIAL);
     let next = ins_iadd_imm(inout builder, serial, 1);
     rg_st(inout builder, next, record, R_SERIAL);
     let index = ins_band_imm(inout builder, handle, INDEX_MASK);
     let high = ins_ishl_imm(inout builder, serial, INDEX_BITS);
-    let fresh = ins_bor(inout builder, high, index);
+    ins_bor(inout builder, high, index)
+}
+
+// A full collection has its entries immediately after the two-word
+// header. Views store the first entry's address. Only the slot ledger
+// can move, so borrowed views stay valid as that ledger grows.
+fn rg_table(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+    handle: Value,
+) -> (Value, Value) {
+    let index = rt_k(inout builder, wrapping_i64(TABLE_LENGTH));
+    let table = rg_word(inout builder, in module, in imports, record, handle, index);
+    let count = rg_ld(inout builder, table, 0);
+    let view = rg_ld(inout builder, table, wrapping_i32(TABLE_VIEW) *% wrapping_i32(WORD_BYTES));
+    let direct = ins_icmp_imm(inout builder, cc_eq(), view, 0);
+    let inline = ins_iadd_imm(inout builder, table, wrapping_i64(TABLE_HEADER_WORDS) *% WORD_BYTES);
+    let entries = ins_select(inout builder, direct, inline, view);
+    (count, entries)
+}
+
+fn rg_entries(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+    table: Value,
+    start: Value,
+    length: Value,
+) {
+    let (count, entries) = rg_table(inout builder, in module, in imports, record, table);
+    let outside = ins_icmp(inout builder, cc_ugt(), start, count);
+    let left = ins_isub(inout builder, count, start);
+    let too_long = ins_icmp(inout builder, cc_ugt(), length, left);
+    let bad = ins_bor(inout builder, outside, too_long);
+    rg_fault_if(inout builder, in module, in imports, record, bad, F_BOUNDS);
+    let bytes = ins_imul_imm(inout builder, start, WORD_BYTES);
+    let first = ins_iadd(inout builder, entries, bytes);
+    rg_ret(inout builder, first);
+}
+
+// A SlotArena's cells are consecutive ledger entries immediately after
+// the table. A key must land in this interval and match the entire live
+// handle, including its serial. A slice uses only positional operations.
+fn rg_item(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: RegionImports,
+    record: Value,
+    table: Value,
+    operand: Value,
+    mode: Value,
+) {
+    let (count, entries) = rg_table(inout builder, in module, in imports, record, table);
+    let lookup = ins_icmp_imm(inout builder, cc_eq(), mode, widen_i64(RegionCall::Lookup));
+    let remove = ins_icmp_imm(inout builder, cc_eq(), mode, widen_i64(RegionCall::Remove));
+    let insert = ins_icmp_imm(inout builder, cc_eq(), mode, widen_i64(RegionCall::Insert));
+    let keyed = ins_bor(inout builder, lookup, remove);
+    let parent = ins_band_imm(inout builder, table, INDEX_MASK);
+    let first = ins_iadd_imm(inout builder, parent, 1);
+    let slot = ins_band_imm(inout builder, operand, INDEX_MASK);
+    let position = ins_isub(inout builder, slot, first);
+    let index = ins_select(inout builder, keyed, position, operand);
+    let outside = ins_icmp(inout builder, cc_uge(), index, count);
+    rg_fault_if(inout builder, in module, in imports, record, outside, F_BOUNDS);
+    let offset = ins_imul_imm(inout builder, index, WORD_BYTES);
+    let entry = ins_iadd(inout builder, entries, offset);
+    let raw = rg_ld(inout builder, entry, 0);
+    let flag = ins_band_imm(inout builder, raw, VACANT_BIT);
+    let vacant = ins_icmp_imm(inout builder, cc_ne(), flag, 0);
+    let wrong_state = ins_icmp(inout builder, cc_ne(), vacant, insert);
+    let expected = ins_select(inout builder, keyed, operand, raw);
+    let mismatch = ins_icmp(inout builder, cc_ne(), expected, raw);
+    let stale = ins_bor(inout builder, wrong_state, mismatch);
+    rg_fault_if(inout builder, in module, in imports, record, stale, F_STALE);
+    let retire = create_block(inout builder);
+    let other = create_block(inout builder);
+    ins_brif0(inout builder, remove, retire, other);
+    switch_to_block(inout builder, retire);
+    // Return the new handle only to the immediate payload load. Old
+    // aliases are stale before control returns to the source program.
+    let fresh = rg_rekey(inout builder, in module, in imports, record, raw);
+    let bit = rt_k(inout builder, VACANT_BIT);
+    let retired = ins_bor(inout builder, fresh, bit);
+    rg_st(inout builder, retired, entry, 0);
     rg_ret(inout builder, fresh);
+    switch_to_block(inout builder, other);
+    let publish = create_block(inout builder);
+    let read = create_block(inout builder);
+    ins_brif0(inout builder, insert, publish, read);
+    switch_to_block(inout builder, publish);
+    let handle = ins_isub(inout builder, raw, flag);
+    rg_st(inout builder, handle, entry, 0);
+    rg_ret(inout builder, handle);
+    switch_to_block(inout builder, read);
+    rg_ret(inout builder, raw);
 }
 
 fn rg_release(
@@ -1016,6 +1114,12 @@ fn rg_release(
     let args = vals2(record, handle);
     let entry = rt_call1(inout builder, in module, imports.resolve, in args.as_slice());
     let zero = rt_k(inout builder, 0);
+    let state = rg_ld(inout builder, entry, S_LIVE);
+    let linear = ins_icmp_imm(inout builder, cc_eq(), state, LINEAR);
+    let count = rg_ld(inout builder, record, R_LINEAR_COUNT);
+    let one_less = ins_iadd_imm(inout builder, count, -1);
+    let next = ins_select(inout builder, linear, one_less, count);
+    rg_st(inout builder, next, record, R_LINEAR_COUNT);
     rg_st(inout builder, zero, entry, S_LIVE);
     let reclaim_args = vals1(record);
     rt_call(inout builder, in module, imports.reclaim, in reclaim_args.as_slice());
@@ -1081,6 +1185,14 @@ fn rg_reclaim_body(inout builder.{raw}: Builder, record: Value) {
     let cursor = rg_ld(inout builder, record, R_CURSOR);
     let not_tip = ins_icmp(inout builder, cc_ne(), cursor, end);
     rg_step(inout builder, done, not_tip);
+    let drops = rg_ld(inout builder, record, R_DROP_HEAD);
+    let unlinked = create_block(inout builder);
+    let ordinary = ins_icmp(inout builder, cc_ne(), drops, slot_count);
+    rg_step(inout builder, unlinked, ordinary);
+    let prev = rg_ld(inout builder, entry, S_PREV);
+    rg_st(inout builder, prev, record, R_DROP_HEAD);
+    ins_jump0(inout builder, unlinked);
+    switch_to_block(inout builder, unlinked);
     rg_st(inout builder, last, record, R_NSLOTS);
     let prior = rg_ld(inout builder, entry, S_PRIOR);
     rg_st(inout builder, prior, record, R_CURSOR);
@@ -1098,21 +1210,16 @@ fn rg_checkpoint(
 ) {
     let mark_count = rg_ld(inout builder, record, R_NMARKS);
     let too_many = ins_icmp_imm(inout builder, cc_uge(), mark_count, MAX_CHECKPOINTS);
-    rg_fault_if(inout builder, in module, in imports, too_many, F_CHECKPOINTS);
-    let marks = rg_reserve(
-        inout builder,
-        in module,
-        in imports,
-        record,
-        R_MARKS,
-        R_NMARKS,
-        R_MARKCAP,
-        M_MARK,
-        None,
-    );
+    rg_fault_if(inout builder, in module, in imports, record, too_many, F_CHECKPOINTS);
+    let serial = rg_ld(inout builder, record, R_SERIAL);
+    let exhausted = ins_icmp_imm(inout builder, cc_ugt(), serial, MAX_SERIAL);
+    rg_fault_if(inout builder, in module, in imports, record, exhausted, F_ALLOCATIONS);
+    let failed = create_block(inout builder);
+    let pair = ins_iadd_imm(inout builder, record, widen_i64(R_MARKS));
+    let limit = rt_k(inout builder, M_MARK *% MAX_CHECKPOINTS);
+    let marks = obtain_pages(inout builder, in module, imports.vm, pair, limit, limit, failed);
     let off = ins_imul_imm(inout builder, mark_count, M_MARK);
     let entry = ins_iadd(inout builder, marks, off);
-    let serial = rg_ld(inout builder, record, R_SERIAL);
     rg_st(inout builder, serial, entry, M_SERIAL);
     let slot_count = rg_ld(inout builder, record, R_NSLOTS);
     rg_st(inout builder, slot_count, entry, M_SLOTS);
@@ -1123,6 +1230,9 @@ fn rg_checkpoint(
     let next_serial = ins_iadd_imm(inout builder, serial, 1);
     rg_st(inout builder, next_serial, record, R_SERIAL);
     rg_ret(inout builder, serial);
+    switch_to_block(inout builder, failed);
+    let reason = rt_k(inout builder, F_MEMORY);
+    rg_abort(inout builder, in module, in imports, record, reason);
 }
 
 // `vesper_region_find_mark(record, serial)`: the newest watermark position
@@ -1140,7 +1250,7 @@ fn rg_find_mark_body(
     ins_jump0(inout builder, head);
     switch_to_block(inout builder, head);
     let remaining = use_var(inout builder, pos_var);
-    rg_fault_if_zero(inout builder, in module, in imports, remaining, F_STALE);
+    rg_fault_if_zero(inout builder, in module, in imports, record, remaining, F_STALE);
     let pos = ins_iadd_imm(inout builder, remaining, -1);
     def_var(inout builder, pos_var, pos);
     let marks = rg_ld(inout builder, record, R_MARKS);
@@ -1167,12 +1277,25 @@ fn rg_rewind(
     record: Value,
     serial: Value,
 ) {
-    let args = vals2(record, serial);
-    let pos = rt_call1(inout builder, in module, imports.find_mark, in args.as_slice());
+    let count = rg_ld(inout builder, record, R_NMARKS);
+    rg_fault_if_zero(inout builder, in module, in imports, record, count, F_STALE);
+    let pos = ins_iadd_imm(inout builder, count, -1);
     let entry = rg_mark_at(inout builder, record, pos);
+    let newest = rg_ld(inout builder, entry, M_SERIAL);
+    let mismatch = ins_icmp(inout builder, cc_ne(), newest, serial);
+    rg_fault_if(inout builder, in module, in imports, record, mismatch, F_STALE);
     let slots = rg_ld(inout builder, entry, M_SLOTS);
     let cursor = rg_ld(inout builder, entry, M_CURSOR);
     rg_check_discard(inout builder, in module, in imports, record, slots);
+    rg_drain(inout builder, in module, in imports, record, slots);
+    let base = rg_ld(inout builder, record, R_BASE);
+    let used = rg_ld(inout builder, record, R_CURSOR);
+    recycle_pages(inout builder, in module, imports.vm, base, cursor, used);
+    let ledger = rg_ld(inout builder, record, R_SLOTS);
+    let count = rg_ld(inout builder, record, R_NSLOTS);
+    let keep = ins_imul_imm(inout builder, slots, S_SLOT);
+    let bytes = ins_imul_imm(inout builder, count, S_SLOT);
+    recycle_pages(inout builder, in module, imports.vm, ledger, keep, bytes);
     rg_st(inout builder, pos, record, R_NMARKS);
     rg_st(inout builder, slots, record, R_NSLOTS);
     rg_st(inout builder, cursor, record, R_CURSOR);

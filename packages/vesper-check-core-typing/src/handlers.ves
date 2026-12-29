@@ -10,10 +10,13 @@ use self::exprs::{
     BARRIER_REGION,
     Bind,
     Ck,
+    E_FIELD,
+    E_NAME,
     EffDecl,
     Ex,
     FLOOR_BODY,
     FLOOR_CLAUSE,
+    FLOOR_REGION,
     HANDLER_CONTINUATION,
     HANDLER_ROW_CARRIER,
     HandlerObs,
@@ -32,6 +35,8 @@ use self::exprs::{
     handler_observing,
     holds_wide,
     inc32w,
+    int_kind,
+    integer,
     is_capability_effect,
     is_named,
     join,
@@ -43,6 +48,7 @@ use self::exprs::{
     put_u64,
     region_block,
     same_inst_args,
+    settle_literals,
 };
 use self::methods::is_qualified;
 use self::moves::handler_outer;
@@ -490,7 +496,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let floor = ck.loop_floor;
     let floor_kind = ck.floor_kind;
     ck.loop_floor = ck.loops.len();
-    ck.floor_kind = FLOOR_BODY;
+    ck.floor_kind = if region { FLOOR_REGION } else { FLOOR_BODY };
     ck.handlers = inc(ck.handlers);
     let arg_start = n32(ck.inst_args.len());
     for i in 0..w(ex.m) {
@@ -580,6 +586,8 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         returned
     };
+    // An operation clause has settled the integer type a literal left open.
+    let mut settled = false;
     let mut vars = vars_new();
     let mut zip_len = w(decl.generic_count);
     if w(ex.m) < zip_len {
@@ -739,20 +747,49 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 }
             }
         }
-        let actual = expr_expected(inout ck, clause.body, r#out);
+        // A literal result takes the integer kind of the first clause that has
+        // one, as the arms of a `match` do. Until then a clause sees only what
+        // the handler's own context expects.
+        let open = ck.ctx.types.kind(r#out) == TyKind::Lit;
+        let goal = if open { expected } else { r#out };
+        let actual = expr_expected(inout ck, clause.body, goal);
         ck.env.truncate(env_mark);
         if ck.skip {
             return hole;
         }
-        expect_type(inout ck, r#out, actual, body_ex.start, body_ex.end);
-        if unresolved(in ck.ctx.types, r#out) {
-            r#out = join(inout ck, r#out, actual, body_ex.start, body_ex.end);
+        // A `return` clause that gives a literal leaves the type open: an
+        // operation clause with an integer type of its own settles it. The
+        // literals typed before it are fitted to that type after the clauses,
+        // where one outside its range is reported on the literal.
+        if settles_literal(in ck, r#out, actual, clause.body) {
+            r#out = actual;
+            settled = true;
+        } else {
+            expect_type(inout ck, r#out, actual, body_ex.start, body_ex.end);
+            if open || unresolved(in ck.ctx.types, r#out) {
+                r#out = join(inout ck, r#out, actual, body_ex.start, body_ex.end);
+            }
         }
         if holds_wide(in ck, r#out) {
             constrain_literals(inout ck, clause.body, r#out);
+            if open {
+                constrain_literals(inout ck, clause_at(in ck, w(ex.a)).body, r#out);
+            }
         }
         return_vector[u32](inout ck.work.ids, sink ts);
         return_vector[u8](inout ck.work.bytes, sink passes);
+    }
+    // The clauses may have settled a type the `return` clause left open. The
+    // literals of every clause then have to fit it, those typed before the
+    // settling clause too.
+    if holds_wide(in ck, r#out) {
+        constrain_literals(inout ck, ret.body, r#out);
+    }
+    if settled {
+        settle_literals(inout ck, ret.body, r#out);
+        for c in 1..w(ex.n) {
+            settle_literals(inout ck, clause_at(in ck, add(w(ex.a), c)).body, r#out);
+        }
     }
     for i in 0..w(decl.op_count) {
         if region {
@@ -788,6 +825,28 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let checked_result = r#out;
     return_vector[u32](inout ck.work.ids, sink seen);
     checked_result
+}
+
+// Whether a clause of type `actual` settles the integer type that `open`, a
+// literal, leaves to it. A literal clause takes `open`'s default type, which
+// settles nothing: an integer type other than that default is the clause's
+// own, and so is the type of a name or a field.
+fn settles_literal(in ck: Ck, open: u32, actual: u32, body: u32) -> bool {
+    let node = ck.ctx.types.node(actual);
+    if ck.ctx.types.kind(open) != TyKind::Lit
+        || node.kind != TyKind::Named
+        || !integer(in ck, actual)
+    {
+        return false;
+    }
+    let kind = ck.ex(body).kind;
+    if kind == E_NAME || kind == E_FIELD {
+        return true;
+    }
+    match int_kind(in ck, open) {
+        Option::Some(fallback) => fallback != node.name,
+        Option::None => false,
+    }
 }
 
 // Whether a clause pattern is irrefutable for `ty`.

@@ -1,5 +1,6 @@
-// Two limits of @vesper/nexus that the recorded calls of tests/executable/nexus-run-* do not
-// reach: the largest recorded scheduler plan, and the last generation of a WIT resource slot.
+// Limits of @vesper/nexus that the recorded calls of tests/executable/nexus-run-* do not reach:
+// the largest recorded scheduler plan, the last generation of a WIT resource slot and the
+// largest module.
 // The exit status is 0, or names the first check that fails.
 use @vesper/nexus::{
     PluginEvent,
@@ -12,6 +13,7 @@ use @vesper/nexus::{
     wasm_instantiate,
     wasm_progress,
     wasm_run_plan,
+    wasm_validate_core,
 };
 
 // The most offers one plan may hold, the job every offer names, and the notification values.
@@ -43,6 +45,27 @@ const FAIL_OVERSIZED: u64 = 2;
 const FAIL_AT_LIMIT: u64 = 3;
 const FAIL_GENERATIONS: u64 = 4;
 const FAIL_WIDE_GENERATION: u64 = 5;
+
+// The statuses of a malformed module and of one past a limit, and the module limits.
+const STATUS_VALID: u64 = 0;
+const STATUS_RESOURCE: u64 = 8;
+const MODULE_IMPORTS: u64 = 32;
+const MODULE_FUNCTIONS: u64 = 1024;
+const MODULE_EXPORTS: u64 = 1024;
+const FAIL_IMPORTS: u64 = 6;
+const FAIL_FUNCTIONS: u64 = 7;
+const FAIL_EXPORTS: u64 = 8;
+
+// The binary module header, its section numbers and the opcode that ends a body.
+const HEADER: Str = "\0asm\x01\0\0\0";
+const SECTION_TYPE: u8 = 1;
+const SECTION_IMPORT: u8 = 2;
+const SECTION_FUNCTION: u8 = 3;
+const SECTION_EXPORT: u8 = 7;
+const SECTION_CODE: u8 = 10;
+const FUNCTION_TYPE: u8 = 0x60;
+const END: u8 = 0x0b;
+const LEB_BASE: u64 = 128;
 
 const NO_EVENT: PluginEvent = PluginEvent {
     job: 0,
@@ -236,7 +259,89 @@ fn generation_limit() -> u64 {
     0
 }
 
+fn leb(inout dst: ChunkSeq[u8], value: u64) decreases value {
+    if value < LEB_BASE {
+        dst.push(wrapping_u8(value));
+    } else {
+        dst.push(wrapping_u8(value % LEB_BASE +% LEB_BASE));
+        leb(inout dst, value / LEB_BASE);
+    }
+}
+
+// A section `id` that starts with the number of `items`.
+fn section(inout dst: ChunkSeq[u8], id: u8, count: u64, in items: ChunkSeq[u8]) {
+    let mut body = ChunkSeq::new[u8]();
+    leb(inout body, count);
+    body.extend(in items.as_slice());
+    dst.push(id);
+    leb(inout dst, body.len());
+    dst.extend(in body.as_slice());
+}
+
+// A module of `imports` imported and `functions` defined functions, all `() -> ()`.
+fn module_of(imports: u64, functions: u64) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    dst.extend(in HEADER.as_bytes());
+    let mut types = ChunkSeq::new[u8]();
+    types.push(FUNCTION_TYPE);
+    types.push(0);
+    types.push(0);
+    section(inout dst, SECTION_TYPE, 1, in types);
+    let mut imported = ChunkSeq::new[u8]();
+    for i in 0..imports {
+        // Module `e`, name `f`, a function of type 0.
+        imported.extend(in "\x01e\x01f\0\0".as_bytes());
+    }
+    section(inout dst, SECTION_IMPORT, imports, in imported);
+    let mut declared = ChunkSeq::new[u8]();
+    let mut bodies = ChunkSeq::new[u8]();
+    for i in 0..functions {
+        declared.push(0);
+        // Two bytes: no locals, then the end.
+        bodies.push(2);
+        bodies.push(0);
+        bodies.push(END);
+    }
+    section(inout dst, SECTION_FUNCTION, functions, in declared);
+    section(inout dst, SECTION_CODE, functions, in bodies);
+    dst
+}
+
+// A module that declares `exports` exports, cut off after the count.
+fn exporting(exports: u64) -> ChunkSeq[u8] {
+    let mut dst = ChunkSeq::new[u8]();
+    dst.extend(in HEADER.as_bytes());
+    let none = ChunkSeq::new[u8]();
+    section(inout dst, SECTION_EXPORT, exports, in none);
+    dst
+}
+
+fn status_of(in bytes: ChunkSeq[u8]) -> u64 {
+    wasm_validate_core(in bytes.as_slice())
+}
+
+fn module_limits() -> u64 {
+    if status_of(in module_of(MODULE_IMPORTS, 1)) != STATUS_VALID
+        || status_of(in module_of(MODULE_IMPORTS + 1, 1)) != STATUS_RESOURCE
+    {
+        return FAIL_IMPORTS;
+    }
+    if status_of(in module_of(0, MODULE_FUNCTIONS)) != STATUS_VALID
+        || status_of(in module_of(0, MODULE_FUNCTIONS + 1)) != STATUS_RESOURCE
+    {
+        return FAIL_FUNCTIONS;
+    }
+    if status_of(in exporting(MODULE_EXPORTS + 1)) != STATUS_RESOURCE {
+        return FAIL_EXPORTS;
+    }
+    0
+}
+
 pub fn main() -> u64 {
+    let module = module_limits();
+    if module != 0 {
+        return module;
+    }
     let table = generation_limit();
     if table != 0 {
         return table;

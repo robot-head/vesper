@@ -2106,6 +2106,26 @@ fn encode(i: u64, total: u64, in leaf: ChunkSeq[u8]) -> ChunkSeq[u8] {
     text
 }
 
+// Whether `start..end` of `src` has a capitalized name, as a constructor, a
+// struct literal and an associated function do. Such a value can need the
+// function's result type to be checked. Any other keeps the short exit, which
+// the reverse matcher reads back.
+fn names_a_type(in src: ChunkSeq[u8], start: u64, end: u64) -> bool {
+    let mut in_name = false;
+    for i in start..end {
+        let byte = b8(in src, i);
+        let upper = byte >= b'A' && byte <= b'Z';
+        if upper && !in_name {
+            return true;
+        }
+        in_name = upper
+            || byte >= b'a' && byte <= b'z'
+            || byte >= b'0' && byte <= b'9'
+            || byte == b'_';
+    }
+    false
+}
+
 // `rewrite(r, edits, max)`.
 fn rewrite(
     inout rendered.{holes, origins, places, scratch.words, text}: Rd,
@@ -2669,6 +2689,25 @@ pub fn lower(
     return_vector[u8](inout rendered.scratch.bytes, sink head);
     let mut hash = take_vector[u8](inout rendered.scratch.bytes);
     hash.push(35);
+    // A value that leaves takes the function's result type where it leaves. The
+    // dispatch after the loop cannot infer it from a constructor.
+    let mut typed_open = ChunkSeq::new[u8]();
+    let mut typed_close = ChunkSeq::new[u8]();
+    let typed = !relay_return && amb.result_is_source && exit_known(in kinds, X_RETURN) != NONE;
+    if typed {
+        let mut exit_name = ChunkSeq::new[u8]();
+        cat_seq(inout exit_name, in mark);
+        cat(inout exit_name, in "exit");
+        cat(inout typed_open, in "{ let ");
+        cat_seq(inout typed_open, in exit_name);
+        cat(inout typed_open, in ": ");
+        cat_seq(inout typed_open, in amb.result);
+        cat(inout typed_open, in " = ");
+        cat(inout typed_close, in "; break ");
+        let encoded = encode(exit_known(in kinds, X_RETURN), kind_count, in exit_name);
+        cat_seq(inout typed_close, in encoded);
+        cat(inout typed_close, in " }");
+    }
     // How a `?` leaves: the text before and after the value it returns with.
     let mut leave = ChunkSeq::new[u8]();
     let mut left_off = ChunkSeq::new[u8]();
@@ -2677,18 +2716,8 @@ pub fn lower(
         cat(inout leave, in ".leave(");
         cat(inout left_off, in ")");
     } else if !returning.is_empty() {
-        let mut exit_name = ChunkSeq::new[u8]();
-        cat_seq(inout exit_name, in mark);
-        cat(inout exit_name, in "exit");
-        cat(inout leave, in "{ let ");
-        cat_seq(inout leave, in exit_name);
-        cat(inout leave, in ": ");
-        cat_seq(inout leave, in amb.result);
-        cat(inout leave, in " = ");
-        cat(inout left_off, in "; break ");
-        let encoded = encode(exit_known(in kinds, X_RETURN), kind_count, in exit_name);
-        cat_seq(inout left_off, in encoded);
-        cat(inout left_off, in " }");
+        cat_seq(inout leave, in typed_open);
+        cat_seq(inout left_off, in typed_close);
     }
     for row in 0..returning.len() {
         let question = w64(in returning, row);
@@ -2758,10 +2787,18 @@ pub fn lower(
         let exit = j_at(in ctl, j, JUMP_EXIT);
         let mut left = take_vector[u8](inout rendered.scratch.bytes);
         let mut right = take_vector[u8](inout rendered.scratch.bytes);
+        let jump_value = j_at(in ctl, j, JUMP_VALUE);
         if relay_return && exit == X_RETURN {
             cat_seq(inout left, in label);
             cat(inout left, in ".leave(");
             cat(inout right, in ")");
+        } else if typed
+            && exit == X_RETURN
+            && jump_value != NONE
+            && names_a_type(in body, jump_value, j_at(in ctl, j, JUMP_END))
+        {
+            cat_seq(inout left, in typed_open);
+            cat_seq(inout right, in typed_close);
         } else {
             let index = exit_known(in kinds, exit);
             let encoded = encode(index, kind_count, in hash);
@@ -2781,7 +2818,6 @@ pub fn lower(
         }
         let jump_start = add(body_start, j_at(in ctl, j, JUMP_START));
         let jump_end = add(body_start, j_at(in ctl, j, JUMP_END));
-        let jump_value = j_at(in ctl, j, JUMP_VALUE);
         if jump_value != NONE {
             push_change(
                 inout edits,

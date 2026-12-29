@@ -2,6 +2,7 @@ use @vesper-std/sugar::guard;
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/check-data::util::{
+    ORIGIN_AT_SEPARATOR,
     heap_profile_text,
     le_word_at,
     return_vector,
@@ -24,7 +25,13 @@ use @vesper/codegen-scalar-emit::body::{
     emit_body_words_why,
 };
 use @vesper/codegen-scalar::box_drops::has_box_schedule;
-use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
+use @vesper/codegen-scalar::refusals::{
+    WHY_HEADER_HOIST,
+    WHY_NO_GRAPH,
+    push_why,
+    why_of,
+    why_source_at,
+};
 use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new};
 use @vesper/codegen-seq-emit::runtime_args;
 use @vesper/cranelift-native::api::{
@@ -34,6 +41,7 @@ use @vesper/cranelift-native::api::{
     Module,
     Packets,
     SigId,
+    Value,
     append_block_params_for_function_params,
     apply_edits,
     arch_aarch64,
@@ -64,6 +72,7 @@ use @vesper/cranelift-native::api::{
     has_fork_marks,
     ins_load,
     ins_stack_addr,
+    ins_uextend,
     invalid,
     isa_triple_arch,
     keep_packets,
@@ -82,7 +91,10 @@ use @vesper/cranelift-native::api::{
     seal_all_blocks,
     set_srcloc,
     switch_to_block,
+    ty_i16,
+    ty_i32,
     ty_i64,
+    ty_i8,
     value_type,
     words_shapes,
     words_simd,
@@ -90,7 +102,9 @@ use @vesper/cranelift-native::api::{
 use @vesper/cranelift-native::module::Encoder;
 use @vesper/lanes::{map as lanes_map, map_with as lanes_map_with};
 use @vesper/library-ir::{
+    MISSING_SLOT_DIAGNOSTIC,
     Status as IrStatus,
+    UNUSED_SLOT_DIAGNOSTIC,
     Walk,
     library_hoist_released,
     library_inline_apply,
@@ -124,6 +138,7 @@ use self::assembly::{clear_macho_flags, define_library_routines};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
 use self::coverage::{Plan, emit_definition, start_coverage};
 use self::declare::{
+    BYTE_WIDTH,
     Declared,
     Exports,
     NEWLINE,
@@ -131,6 +146,7 @@ use self::declare::{
     RESULT_BUFFER,
     RESULT_SRET,
     RESULT_WORDS,
+    SHORT_WIDTH,
     copy_declared,
     declare_capability,
     declare_executable,
@@ -138,6 +154,7 @@ use self::declare::{
     declared_new,
     exports_new,
     param_load_ty,
+    param_load_width,
 };
 use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
 pub use self::freestanding::{FreestandingEntry, freestanding_entry};
@@ -387,6 +404,16 @@ fn push_instance_name(inout err: ChunkSeq[u8], in d: Declared, index: u64) {
     err.extend(in NAME_CLOSE.as_bytes());
 }
 
+// After a refused definition's name, the byte its refused instruction starts
+// at, when its reason `why` holds one.
+fn append_refused_at(inout origin: ChunkSeq[u8], why: u64) {
+    let at = why_source_at(why);
+    if at != 0 {
+        origin.push(ORIGIN_AT_SEPARATOR);
+        push_dec(inout origin, at);
+    }
+}
+
 fn append_origin(inout origin: ChunkSeq[u8], in d: Declared, index: u64) {
     if index >= d.name_at.len() {
         return;
@@ -589,7 +616,7 @@ fn define_one(
         }
         let loaded = word != PARAM_VALUE && at < source_end(in d, index);
         if loaded {
-            let value = ins_load(inout b, param_load_ty(word), PLAIN_LOAD, v, 0);
+            let value = param_load(inout b, v, word);
             let value_ty = value_type(inout b, value);
             let var = declare_var(inout b, value_ty);
             def_var(inout b, var, value);
@@ -2797,8 +2824,14 @@ fn walk_refusal(status: u64, in detail: Slice[u8]) -> ChunkSeq[u8] {
 
 pub fn walk_error(status: u64) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    message.extend(in NO_WALK_PROGRAM.as_bytes());
-    push_dec(inout message, status);
+    if status == IrStatus::MissingSlot {
+        message.extend(in MISSING_SLOT_DIAGNOSTIC.as_bytes());
+    } else if status == IrStatus::UnusedSlot {
+        message.extend(in UNUSED_SLOT_DIAGNOSTIC.as_bytes());
+    } else {
+        message.extend(in NO_WALK_PROGRAM.as_bytes());
+        push_dec(inout message, status);
+    }
     message
 }
 
@@ -2870,6 +2903,25 @@ fn source_end(in d: Declared, index: u64) -> u64 {
 // The memory flags of a load through an `inout` parameter's address
 // (`MemFlags::new()`).
 const PLAIN_LOAD: u32 = 0;
+
+// An `inout` scalar's value at entry, loaded through its address `v`: a
+// packed one is read in its own bytes and zero-extended.
+fn param_load(inout b.{raw}: Builder, v: Value, word: u64) -> Value {
+    let ty = param_load_ty(word);
+    let width = param_load_width(word);
+    if width == 0 {
+        return ins_load(inout b, ty, PLAIN_LOAD, v, 0);
+    }
+    let narrow = if width == BYTE_WIDTH {
+        ty_i8()
+    } else if width == SHORT_WIDTH {
+        ty_i16()
+    } else {
+        ty_i32()
+    };
+    let held = ins_load(inout b, narrow, PLAIN_LOAD, v, 0);
+    ins_uextend(inout b, ty, held)
+}
 
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
@@ -3844,6 +3896,7 @@ pub fn define_into(
             if !err.is_empty() {
                 if refused == 0 {
                     append_origin(inout origin, in d, step);
+                    append_refused_at(inout origin, plans.why.try_get(step).unwrap_or(0));
                 }
                 failures = 1;
             }

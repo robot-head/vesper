@@ -1,0 +1,327 @@
+use @vesper/serde::{Kind, Limits, doc_new};
+use @vesper/serde::index::tok;
+use self::{JsonBudget, decoded_string, parsed};
+
+const ROOT: u64 = 0;
+const SPACE: u8 = 32;
+const COMMA: u8 = 44;
+const NEWLINE: u8 = 10;
+const EXTENSION_PREFIX: Str = "x-";
+
+// The annotation keywords.
+const DESCRIPTION: Str = "description";
+const TITLE: Str = "title";
+const EXAMPLE: Str = "example";
+const EXAMPLES: Str = "examples";
+const DEPRECATED: Str = "deprecated";
+const EXTERNAL_DOCS: Str = "externalDocs";
+const COMMENT: Str = "$comment";
+
+// Keywords whose value holds schemas.
+const PROPERTIES: Str = "properties";
+const PATTERN_PROPERTIES: Str = "patternProperties";
+const DEFINITIONS: Str = "$defs";
+const ITEMS: Str = "items";
+const ADDITIONAL_PROPERTIES: Str = "additionalProperties";
+const NOT: Str = "not";
+const ALL_OF: Str = "allOf";
+const ANY_OF: Str = "anyOf";
+const ONE_OF: Str = "oneOf";
+const PREFIX_ITEMS: Str = "prefixItems";
+
+// Members of a document that hold schemas, and maps whose keys are names the
+// author chose.
+const SCHEMA_KEY: Str = "schema";
+const PAYLOAD: Str = "payload";
+const SCHEMAS: Str = "schemas";
+const COMPONENTS_KEY: Str = "components";
+const PATHS: Str = "paths";
+const CHANNELS: Str = "channels";
+const OPERATIONS: Str = "operations";
+const MESSAGES: Str = "messages";
+const RESPONSES: Str = "responses";
+const PARAMETERS: Str = "parameters";
+const HEADERS: Str = "headers";
+const CONTENT: Str = "content";
+
+// What the walk expects at a value.
+const DOCUMENT: u8 = 0;
+const SCHEMA: u8 = 1;
+const SCHEMA_MAP: u8 = 2;
+const SCHEMA_LIST: u8 = 3;
+const DATA: u8 = 4;
+const NAME_MAP: u8 = 5;
+const COMPONENTS: u8 = 6;
+
+fn is(in key: Slice[u8], in word: Str) -> bool {
+    key.eq(in word.as_bytes())
+}
+
+// Keywords that describe a schema and never constrain a value.
+fn is_annotation(in key: Slice[u8]) -> bool {
+    is(in key, in DESCRIPTION)
+        || is(in key, in TITLE)
+        || is(in key, in EXAMPLE)
+        || is(in key, in EXAMPLES)
+        || is(in key, in DEPRECATED)
+        || is(in key, in EXTERNAL_DOCS)
+        || is(in key, in COMMENT)
+}
+
+fn schema_member(in key: Slice[u8]) -> u8 {
+    if is(in key, in PROPERTIES)
+        || is(in key, in PATTERN_PROPERTIES)
+        || is(in key, in DEFINITIONS)
+    {
+        SCHEMA_MAP
+    } else if is(in key, in ITEMS)
+        || is(in key, in ADDITIONAL_PROPERTIES)
+        || is(in key, in NOT)
+        // A multi-format schema object holds its schema under `schema`.
+    || is(in key, in SCHEMA_KEY) {
+        SCHEMA
+    } else if is(in key, in ALL_OF)
+        || is(in key, in ANY_OF)
+        || is(in key, in ONE_OF)
+        || is(in key, in PREFIX_ITEMS)
+    {
+        SCHEMA_LIST
+    } else {
+        DATA
+    }
+}
+
+// Outside a schema: where the schemas of an OpenAPI or AsyncAPI document are.
+fn document_member(in key: Slice[u8]) -> u8 {
+    if is(in key, in SCHEMA_KEY) || is(in key, in PAYLOAD) {
+        SCHEMA
+    } else if is(in key, in SCHEMAS) {
+        SCHEMA_MAP
+    } else if is(in key, in COMPONENTS_KEY) {
+        COMPONENTS
+    } else if is(in key, in PATHS)
+        || is(in key, in CHANNELS)
+        || is(in key, in OPERATIONS)
+        || is(in key, in MESSAGES)
+        || is(in key, in RESPONSES)
+        || is(in key, in PARAMETERS)
+        || is(in key, in HEADERS)
+        || is(in key, in CONTENT)
+    {
+        NAME_MAP
+    } else if is(in key, in EXAMPLE) || is(in key, in EXAMPLES) || begins_extension(in key) {
+        DATA
+    } else {
+        DOCUMENT
+    }
+}
+
+// The maps of `components`: each is keyed by the author's names.
+fn component_map(in key: Slice[u8]) -> u8 {
+    if is(in key, in SCHEMAS) {
+        SCHEMA_MAP
+    } else if is(in key, in EXAMPLES) || begins_extension(in key) {
+        DATA
+    } else {
+        NAME_MAP
+    }
+}
+
+// What a member named `key` holds, in a value the walk expects to be `role`.
+fn member_role(role: u8, in key: Slice[u8]) -> u8 {
+    if role == SCHEMA_MAP {
+        SCHEMA
+    } else if role == SCHEMA {
+        schema_member(in key)
+    } else if role == COMPONENTS {
+        component_map(in key)
+    } else if role == NAME_MAP {
+        DOCUMENT
+    } else {
+        document_member(in key)
+    }
+}
+
+fn begins_extension(in key: Slice[u8]) -> bool {
+    let prefix = EXTENSION_PREFIX.as_bytes();
+    key.len() >= prefix.len() && key[0..prefix.len()].eq(in prefix)
+}
+
+// Write spaces over a member, keeping its line breaks so that source maps
+// still count the same lines.
+fn blank(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
+    for at in start..end {
+        if bytes.try_get(at) != Option::Some(NEWLINE) {
+            let _ = bytes.try_set(at, SPACE);
+        }
+    }
+}
+
+// Blank the comma between two members, keeping every other byte.
+fn blank_comma(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
+    for at in start..end {
+        if bytes.try_get(at) == Option::Some(COMMA) {
+            let _ = bytes.try_set(at, SPACE);
+        }
+    }
+}
+
+// The document with every annotation keyword of every schema written over with
+// spaces, so that the code generators ignore them. Offsets do not change, so
+// source ranges and source maps still refer to the original. `None` when the
+// document is not JSON within the budget.
+pub fn blank_annotations(in input: Slice[u8], budget: JsonBudget) -> Option[ChunkSeq[u8]] {
+    let limits = Limits {
+        max_input_bytes: budget.max_input_bytes,
+        max_depth: budget.max_depth,
+        max_tokens: budget.max_tokens,
+        max_string_bytes: budget.max_string_bytes,
+        max_total_string_bytes: budget.max_total_string_bytes,
+        max_work: budget.max_work,
+        max_index_bytes: budget.max_index_bytes,
+    };
+    let mut doc = doc_new();
+    if !parsed(inout doc, in input, limits) {
+        return Option::None;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    output.extend(in input);
+    // Values still to visit, with what each is expected to be.
+    let mut pending = ChunkSeq::new[u64]();
+    let mut expected = ChunkSeq::new[u8]();
+    pending.push(ROOT);
+    expected.push(DOCUMENT);
+    let mut next: u64 = 0;
+    loop {
+        if next >= pending.len() {
+            break;
+        }
+        let index = pending.try_get(next)?;
+        let role = expected.try_get(next)?;
+        next = next +% 1;
+        let value = tok(in doc.tokens, index);
+        match value.kind {
+            Kind::Array => {
+                if role == SCHEMA_LIST || role == DOCUMENT || role == NAME_MAP {
+                    let item_role = if role == SCHEMA_LIST {
+                        SCHEMA
+                    } else {
+                        DOCUMENT
+                    };
+                    let mut item = index +% 1;
+                    loop {
+                        if item >= value.next {
+                            break;
+                        }
+                        pending.push(item);
+                        expected.push(item_role);
+                        item = tok(in doc.tokens, item).next;
+                    }
+                }
+            },
+            Kind::Object => {
+                if role != DATA && role != SCHEMA_LIST {
+                    let mut kept = false;
+                    let mut previous_end: u64 = 0;
+                    let mut key = index +% 1;
+                    loop {
+                        if key >= value.next {
+                            break;
+                        }
+                        let name = decoded_string(in doc, in input, key)?;
+                        let child = key +% 1;
+                        let key_start = tok(in doc.tokens, key).start;
+                        let child_end = tok(in doc.tokens, child).end;
+                        let removed = role == SCHEMA && is_annotation(in name.as_slice());
+                        if previous_end != 0 && (removed || !kept) {
+                            blank_comma(inout output, previous_end, key_start);
+                        }
+                        if removed {
+                            blank(inout output, key_start, child_end);
+                        } else {
+                            kept = true;
+                            pending.push(child);
+                            expected.push(member_role(role, in name.as_slice()));
+                        }
+                        previous_end = child_end;
+                        key = tok(in doc.tokens, child).next;
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    Option::Some(output)
+}
+
+test {
+    const TEST_INPUT_BYTES: u64 = 4096;
+    const TEST_TOKENS: u64 = 256;
+    const TEST_DEPTH: u64 = 32;
+    const TEST_WORK: u64 = 65536;
+
+    fn blanked(in text: Str) -> ChunkSeq[u8] {
+        let budget = JsonBudget {
+            max_input_bytes: TEST_INPUT_BYTES,
+            max_depth: TEST_DEPTH,
+            max_tokens: TEST_TOKENS,
+            max_string_bytes: TEST_INPUT_BYTES,
+            max_total_string_bytes: TEST_INPUT_BYTES,
+            max_work: TEST_WORK,
+            max_index_bytes: TEST_WORK,
+        };
+        match blank_annotations(in text.as_bytes(), budget) {
+            Option::Some(output) => output,
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    // Offsets are unchanged, and without its spaces the output is the
+    // document that was asked for.
+    fn blanks_to(in text: Str, in compact: Str) -> bool {
+        let output = blanked(in text);
+        let mut squeezed = ChunkSeq::new[u8]();
+        for byte in output.as_slice() {
+            if byte != SPACE {
+                squeezed.push(byte);
+            }
+        }
+        output.len() == text.len() && squeezed.as_slice().eq(in compact.as_bytes())
+    }
+
+    fn test_first_middle_and_last_annotations_leave_valid_members() -> bool {
+        blanks_to(
+            in "{\"schema\":{\"title\":\"a\",\"type\":\"b\",\"example\":1,\"enum\":[2],\"description\":\"c\"}}",
+            in "{\"schema\":{\"type\":\"b\",\"enum\":[2]}}",
+        )
+    }
+
+    fn test_a_schema_of_annotations_becomes_empty() -> bool {
+        blanks_to(in "{\"schema\":{\"title\":\"a\",\"description\":\"b\"}}", in "{\"schema\":{}}")
+    }
+
+    fn test_line_breaks_stay_where_they_are() -> bool {
+        let output = blanked(in "{\"schema\":{\"examples\":[1,\n2],\n\"type\":\"b\"}}");
+        let expected = "{\"schema\":{              \n   \n\"type\":\"b\"}}";
+        output.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_component_names_do_not_hide_their_schemas() -> bool {
+        blanks_to(
+            in "{\"components\":{\"messages\":{\"example\":{\"payload\":{\"title\":\"a\"}},\"x-event\":{\"payload\":{\"schemaFormat\":\"f\",\"schema\":{\"title\":\"b\"}}}}}}",
+            in "{\"components\":{\"messages\":{\"example\":{\"payload\":{}},\"x-event\":{\"payload\":{\"schemaFormat\":\"f\",\"schema\":{}}}}}}",
+        )
+    }
+
+    fn test_property_names_and_data_values_are_kept() -> bool {
+        let text = "{\"schema\":{\"properties\":{\"title\":{\"type\":\"string\"}},\"const\":{\"description\":\"d\"}},\"info\":{\"title\":\"t\"}}";
+        blanked(in text).as_slice().eq(in text.as_bytes())
+    }
+
+    fn test_components_and_nested_schemas_are_reached() -> bool {
+        blanks_to(
+            in "{\"components\":{\"schemas\":{\"example\":{\"items\":{\"title\":\"a\",\"type\":\"b\"},\"oneOf\":[{\"title\":\"c\"}]}}}}",
+            in "{\"components\":{\"schemas\":{\"example\":{\"items\":{\"type\":\"b\"},\"oneOf\":[{}]}}}}",
+        )
+    }
+}

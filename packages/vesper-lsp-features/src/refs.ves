@@ -17,18 +17,24 @@ use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_affine,
+    k_at_at,
     k_copy,
     k_eff,
     k_effect,
+    k_enum,
     k_escrow,
+    k_fn,
     k_handle,
     k_linear,
+    k_plus,
     k_reap,
     k_self_kw,
     k_state,
+    k_struct,
     k_with,
 };
 use @vesper/front::lex::{lex, token_end, token_start};
+use @vesper/front::parse::mode_axis_bit_at;
 use @vesper/span::{Position, Range};
 use self::extract::{UTF8_CONTINUATION, UTF8_CONTINUATION_MASK};
 use self::json::{CLOSE_BRACE, ITEM_SEPARATOR, put, put_range, put_string};
@@ -95,8 +101,27 @@ pub const ROOT_MODULE: Str = "";
 // The constructor name of the pattern the parser makes of `a | b`.
 const OR_PATTERN: Str = "$or_pattern";
 // What a raw identifier starts with. `r#name` and `name` are the same name.
-const RAW_PREFIX: Str = "r#";
+pub const RAW_PREFIX: Str = "r#";
 const PATH_SEPARATOR: Str = "::";
+// The words that start or end a declaration, compared as text.
+pub const EFFECT_WORD: Str = "effect";
+pub const ENUM_WORD: Str = "enum";
+pub const FN_WORD: Str = "fn";
+pub const FOR_WORD: Str = "for";
+pub const IMPL_WORD: Str = "impl";
+pub const INTERFACE_WORD: Str = "interface";
+pub const PUB_WORD: Str = "pub";
+pub const STRUCT_WORD: Str = "struct";
+pub const TRAIT_WORD: Str = "trait";
+const CONST_WORD: Str = "const";
+const TEST_WORD: Str = "test";
+const TYPE_WORD: Str = "type";
+// Words the parser reads ahead of a declaration beside the usage modes: `open
+// enum`, `gen fn` and `copy quotient`, and the `mod` of a bound.
+const OPEN_WORD: Str = "open";
+const GEN_WORD: Str = "gen";
+const QUOTIENT_WORD: Str = "quotient";
+const MOD_WORD: Str = "mod";
 // Starts the path of an item of another package.
 const PACKAGE_SIGIL: Str = "@";
 
@@ -138,6 +163,8 @@ pub struct Scan {
     // alternative that declares it.
     alias_token: ChunkSeq[u64],
     alias_of: ChunkSeq[u64],
+    // The tokens that declare generic parameters.
+    generic_token: ChunkSeq[u64],
 }
 
 // The name a cursor stands on.
@@ -279,7 +306,13 @@ fn named_within(in scan: Scan, in src: Slice[u8], from: u64, to: u64, in text: S
     NO_TOKEN_INDEX
 }
 
-fn add_tokens(inout scan.{end, kind, role, start}: Scan, in tokens: Tokens) {
+// `modes` gets one entry for each token kept: whether it spells a usage mode.
+fn add_tokens(
+    inout scan.{end, kind, role, start}: Scan,
+    in src: Slice[u8],
+    in tokens: Tokens,
+    inout modes: ChunkSeq[bool],
+) {
     for i in 0..tokens.kind.len() {
         let kind = tokens.kind.try_get(i).unwrap_or(TK_EOF);
         if kind == TK_WHITESPACE
@@ -293,6 +326,9 @@ fn add_tokens(inout scan.{end, kind, role, start}: Scan, in tokens: Tokens) {
         scan.start.push(token_start(in tokens, i));
         scan.end.push(token_end(in tokens, i));
         scan.role.push(ROLE_PLAIN);
+        // Only a word can spell a mode.
+        let word = kind == TK_LOWER || contextual(kind);
+        modes.push(word && mode_axis_bit_at(in src, in tokens, i) != 0);
     }
 }
 
@@ -341,16 +377,71 @@ fn keyword_at(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
     }
 }
 
+// Whether token `i` is one of the usage modes `modes` marks.
+fn mode_at(in modes: Slice[bool], i: u64) -> bool {
+    modes.try_get(i) == Option::Some(true)
+}
+
+// Whether the word at token `i` qualifies a declaration, a bound or a type, so
+// that it names nothing: `linear + portable struct S`, `[T: copy]`, `u64 @@
+// affine`, `open enum`, `gen fn`.
+fn qualifies(in scan: Scan, in src: Slice[u8], in modes: Slice[bool], i: u64) -> bool {
+    let lower = kind_of(in scan, i) == TK_LOWER;
+    if lower && spells(in scan, in src, i, in OPEN_WORD.as_bytes()) {
+        let mut next = i +% 1;
+        while mode_at(in modes, next) {
+            next = next +% 1;
+        }
+        return kind_of(in scan, next) == k_enum();
+    }
+    if lower && spells(in scan, in src, i, in GEN_WORD.as_bytes()) {
+        return kind_of(in scan, i +% 1) == k_fn();
+    }
+    if !mode_at(in modes, i) {
+        return false;
+    }
+    let mut last = i;
+    while kind_of(in scan, last +% 1) == k_plus() && mode_at(in modes, last +% 2) {
+        last = last +% 2;
+    }
+    let next = kind_of(in scan, last +% 1);
+    if next == k_struct()
+        || next == k_enum()
+        || next == k_effect()
+        || next == k_fn()
+        || spells(in scan, in src, last +% 1, in QUOTIENT_WORD.as_bytes())
+    {
+        return true;
+    }
+    // Back over the other bounds to what introduces them.
+    let mut first = i;
+    while first >= 2 && kind_of(in scan, first -% 1) == k_plus() {
+        first = first -% 2;
+    }
+    if first != 0 && spells(in scan, in src, first -% 1, in MOD_WORD.as_bytes()) {
+        first = first -% 1;
+    }
+    before(in scan, first) == k_at_at()
+        || (first >= 2
+            && kind_of(in scan, first -% 1) == TK_COLON
+            && kind_of(in scan, first -% 2) == TK_UPPER)
+}
+
 // Gives the contextual words and `self` that the source uses as names the kind
-// of a name.
-fn name_contextual(inout scan: Scan, in src: Slice[u8]) {
+// of a name, and the words that qualify a declaration the kind of a keyword.
+fn name_contextual(inout scan: Scan, in src: Slice[u8], in modes: Slice[bool]) {
     for i in 0..scan.kind.len() {
         let kind = kind_of(in scan, i);
+        let mode = qualifies(in scan, in src, in modes, i);
+        if mode && kind == TK_LOWER {
+            scan.kind.try_set(i, k_copy());
+            continue;
+        }
         let named = if kind == k_self_kw() {
             // `self::` starts a path.
             kind_of(in scan, i +% 1) != TK_COLON_COLON
         } else {
-            contextual(kind) && !keyword_at(in scan, in src, i)
+            contextual(kind) && !mode && !keyword_at(in scan, in src, i)
         };
         if named {
             scan.kind.try_set(i, TK_LOWER);
@@ -359,14 +450,14 @@ fn name_contextual(inout scan: Scan, in src: Slice[u8]) {
 }
 
 fn declares_item(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
-    spells(in scan, in src, i, in "fn".as_bytes())
-        || spells(in scan, in src, i, in "struct".as_bytes())
-        || spells(in scan, in src, i, in "enum".as_bytes())
-        || spells(in scan, in src, i, in "effect".as_bytes())
-        || spells(in scan, in src, i, in "trait".as_bytes())
-        || spells(in scan, in src, i, in "interface".as_bytes())
-        || spells(in scan, in src, i, in "type".as_bytes())
-        || spells(in scan, in src, i, in "const".as_bytes())
+    spells(in scan, in src, i, in FN_WORD.as_bytes())
+        || spells(in scan, in src, i, in STRUCT_WORD.as_bytes())
+        || spells(in scan, in src, i, in ENUM_WORD.as_bytes())
+        || spells(in scan, in src, i, in EFFECT_WORD.as_bytes())
+        || spells(in scan, in src, i, in TRAIT_WORD.as_bytes())
+        || spells(in scan, in src, i, in INTERFACE_WORD.as_bytes())
+        || spells(in scan, in src, i, in TYPE_WORD.as_bytes())
+        || spells(in scan, in src, i, in CONST_WORD.as_bytes())
 }
 
 // Reads the `use` declaration that starts at token `i`, records the names it
@@ -453,6 +544,8 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
     // The brace depth that ends the open projection, else NO_TOKEN_INDEX.
     let mut projection = NO_TOKEN_INDEX;
     let mut in_enum = false;
+    // In a `test` block, whose items may import names.
+    let mut in_test = false;
     let mut i: u64 = 0;
     loop {
         if i >= scan.kind.len() {
@@ -462,7 +555,8 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
         if projection != NO_TOKEN_INDEX {
             scan.role.try_set(i, ROLE_PROJECTION);
         }
-        if braces == 0 && spells(in scan, in src, i, in "use".as_bytes()) {
+        let item_level = braces == 0 || (in_test && braces == 1);
+        if item_level && spells(in scan, in src, i, in "use".as_bytes()) {
             let public = i != 0 && spells(in scan, in src, i -% 1, in "pub".as_bytes());
             scan.role.try_set(i, ROLE_USE);
             i = read_use(inout scan, in src, i, public);
@@ -472,6 +566,9 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
             if before(in scan, i) == TK_DOT && projection == NO_TOKEN_INDEX {
                 projection = braces;
             }
+            if braces == 0 && i != 0 && spells(in scan, in src, i -% 1, in TEST_WORD.as_bytes()) {
+                in_test = true;
+            }
             braces = braces +% 1;
         } else if kind == TK_R_BRACE {
             braces = braces -| 1;
@@ -480,6 +577,7 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
             }
             if braces == 0 {
                 in_enum = false;
+                in_test = false;
             }
         } else if kind == TK_L_PAREN {
             parens = parens +% 1;
@@ -493,6 +591,9 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
                     in_enum = true;
                 }
             } else if braces != 0 && spells(in scan, in src, previous, in "fn".as_bytes()) {
+                scan.role.try_set(i, ROLE_MEMBER);
+            } else if !item_level && spells(in scan, in src, previous, in TYPE_WORD.as_bytes()) {
+                // An associated type of a trait or `impl`.
                 scan.role.try_set(i, ROLE_MEMBER);
             } else if in_enum && braces == 1 && parens == 0 {
                 let separator = before(in scan, i);
@@ -648,6 +749,7 @@ fn bind_generics(
             );
         }
         bind(inout scan, token, at_u64(in scan.start.as_slice(), token), to);
+        scan.generic_token.push(token);
     }
 }
 
@@ -711,6 +813,7 @@ fn bind_bracketed(inout scan: Scan, open: u64) {
             entry = true;
         } else if entry && identifier(in scan, k) {
             bind(inout scan, k, at_u64(in scan.start.as_slice(), k), to);
+            scan.generic_token.push(k);
             entry = false;
         }
     }
@@ -855,10 +958,12 @@ pub fn refs_scan(in text: Str, in module: Slice[u8]) -> Scan {
         module: ChunkSeq::new[u8](),
         alias_token: ChunkSeq::new[u64](),
         alias_of: ChunkSeq::new[u64](),
+        generic_token: ChunkSeq::new[u64](),
     };
     scan.module.extend(in module);
-    add_tokens(inout scan, in tokens);
-    name_contextual(inout scan, in src);
+    let mut modes = ChunkSeq::new[bool]();
+    add_tokens(inout scan, in src, in tokens, inout modes);
+    name_contextual(inout scan, in src, in modes.as_slice());
     assign_roles(inout scan, in src);
     bind_item_generics(inout scan, in src);
     let lowered = lower_source_tests(in text, false);
@@ -1003,6 +1108,16 @@ pub fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> u64 {
 // among them.
 pub fn refs_is_local(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
     local_of(in scan, in src, i) != NO_TOKEN_INDEX
+}
+
+// Whether token `token` declares a generic parameter.
+pub fn refs_is_generic(in scan: Scan, token: u64) -> bool {
+    for k in 0..scan.generic_token.len() {
+        if at_u64(in scan.generic_token.as_slice(), k) == token {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the module declares the item `name` at its top level.
@@ -1747,6 +1862,22 @@ test {
         }
         // The variant and its pattern, then the generic and its two uses.
         bindings == 3 && others == 2
+    }
+
+    fn test_a_test_block_may_import() -> bool {
+        let text = "test {\n    use self::ops::{f};\n\n    fn test_x() -> bool {\n        f()\n    }\n}\n";
+        uses_at(in text, 27) == 2 && uses_at(in text, 66) == 2
+    }
+
+    fn test_an_associated_type_is_no_item() -> bool {
+        let text = "struct Item {}\n\ntrait Source {\n    type Item;\n}\n";
+        uses_at(in text, 7) == 1
+    }
+
+    fn test_a_modifier_is_no_use_of_an_item() -> bool {
+        let text = "fn copy() -> () {}\n\ncopy struct A {}\n\nlinear + copy struct B {}\n\nfn f[T: copy](x: T @@ copy, g: copy fn()) -> () {}\n\nfn h() -> () {\n    copy()\n}\n";
+        // The declaration and the call.
+        uses_at(in text, 3) == 2
     }
 
     fn test_raw_identifiers_are_the_same_name() -> bool {

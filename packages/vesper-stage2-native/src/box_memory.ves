@@ -12,9 +12,10 @@ use @vesper/native-backend::scalar::{
     NO_VALUE,
     TRAP_VALUE,
 };
-use @vesper/place-ir::{FnRow, InstRow};
+use @vesper/place-ir::{FnRow, InstRow, Op};
 use @vesper/place-ir-lower::lower::L;
-use self::box_flow::new_box;
+use @vesper/place-ir::box_slots::{BoxDestination, call_destination};
+use self::box_flow::box_destination;
 use self::call_graph::{ARGUMENT_VALUE, CallGraph, NativeImport, call_argument};
 use self::owned_box::{BoxOwnership, box_ownership, box_payload, take_binding};
 pub use self::owned_box::{box_name};
@@ -22,6 +23,7 @@ use self::abi::{
     MAX_RESULT_CELLS,
     ScalarKind,
     abi_width,
+    enum_field_cells,
     is_aggregate,
     is_float,
     is_private_sequence,
@@ -47,6 +49,67 @@ pub copy struct BoxRuntime {
     exit: u64,
 }
 
+// The verified credit refers to the Bind result. Keep its source SSA
+// pointer live until the rebuild, including across a conditional branch.
+pub copy struct ReuseCell {
+    bind: u64,
+    ty: u32,
+    source: u64,
+}
+
+fn cell_for(in cells: Slice[ReuseCell], bind: u64) -> Option[ReuseCell] {
+    for i in 0..cells.len() {
+        if let Option::Some(cell) = cells.try_get(i) {
+            if cell.bind == bind {
+                return Option::Some(cell);
+            }
+        }
+    }
+    Option::None
+}
+
+fn route(in low: L, row: FnRow, inst: InstRow) -> BoxDestination {
+    if inst.op == Op::Fip {
+        box_destination(in low, inst)
+    } else {
+        call_destination(in low.program, row, w(inst.dest))
+    }
+}
+
+pub fn plan_cell(in low: L, row: FnRow, inst: InstRow, inout cells: ChunkSeq[ReuseCell]) -> bool {
+    let bind = match route(in low, row, inst) {
+        BoxDestination::ReuseCellAt(credit) => {
+            if credit.index != 0 {
+                return false;
+            }
+            credit.bind
+        },
+        BoxDestination::InvalidCell => return false,
+        _ => return true,
+    };
+    if let Option::Some(cell) = cell_for(in cells.as_slice(), bind) {
+        return cell.ty == inst.ty;
+    }
+    cells.push(ReuseCell { bind, ty: inst.ty, source: NO_VALUE });
+    true
+}
+
+pub fn plan_rebuild(
+    in low: L,
+    row: FnRow,
+    inst: InstRow,
+    block: u64,
+    inout m.{box_cells, home_bytes, values}: Function,
+) -> bool {
+    guard let BoxDestination::ReuseCellAt(credit) = route(in low, row, inst) else {
+        return true;
+    };
+    guard let Option::Some(cell) = cell_for(in m.box_cells.as_slice(), credit.bind) else {
+        return false;
+    };
+    cell.source != NO_VALUE && m.use_in(cell.source, block)
+}
+
 fn unary_call(target: u64, value: u64, result: u8, inout m: Function) {
     let mut args = CallArguments::new();
     args.push(value, 0, inout m);
@@ -68,23 +131,63 @@ pub fn allocate_cells(count: u64, runtime: BoxRuntime, inout m: Function) -> u64
     address
 }
 
-pub fn allocate(in low: L, source: u64, block: u64, runtime: BoxRuntime, inout m: Function) -> u64 {
-    let mut fields = take_vector[u64](inout m.work.words);
-    if !product_cells(in low, source, inout m, inout fields)
-        || fields.is_empty()
-        || fields.len() > MAX_RESULT_CELLS
-    {
-        return NO_VALUE;
+fn cell_address(
+    count: u64,
+    destination: BoxDestination,
+    block: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) -> u64 {
+    match destination {
+        BoxDestination::FreshCell => {
+            let calloc = graph.discover_import(NativeImport::Calloc);
+            let exit = graph.discover_import(NativeImport::Exit);
+            if calloc == NO_VALUE || exit == NO_VALUE {
+                return NO_VALUE;
+            }
+            allocate_cells(count, BoxRuntime { calloc, exit }, inout m)
+        },
+        BoxDestination::ForwardCell => if m.box_output != NO_VALUE {
+            m.load_cell(m.box_output, ScalarKind::U64)
+        } else {
+            NO_VALUE
+        },
+        BoxDestination::ReuseCellAt(credit) => {
+            guard let Option::Some(cell) = cell_for(in m.box_cells.as_slice(), credit.bind) else {
+                return NO_VALUE;
+            };
+            if credit.index == 0 && cell.source != NO_VALUE {
+                m.read(cell.source, block)
+            } else {
+                NO_VALUE
+            }
+        },
+        BoxDestination::InvalidCell => NO_VALUE,
     }
-    let address = allocate_cells(fields.len(), runtime, inout m);
-    let stored = store_fields(in fields, address, block, inout m);
-    return_vector(inout m.work.words, sink fields);
-    if stored { address } else { NO_VALUE }
 }
 
-pub fn take(in low: L, source: u64, dest: u64, block: u64, free: u64, inout m: Function) -> bool {
+pub fn call_cell(
+    in low: L,
+    row: FnRow,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) -> u64 {
+    guard let Option::Some(payload) = box_payload(in low, inst.ty) else {
+        return NO_VALUE;
+    };
+    let count = enum_field_cells(in low, payload);
+    if count == 0 || count > MAX_RESULT_CELLS {
+        return NO_VALUE;
+    }
+    let destination = call_destination(in low.program, row, w(inst.dest));
+    cell_address(count, destination, block, inout m, inout graph)
+}
+
+fn take(in low: L, source: u64, dest: u64, block: u64, free: u64, inout m: Function) -> bool {
     let address = m.read(source, block);
-    if address == NO_VALUE || free == NO_VALUE {
+    if address == NO_VALUE {
         return false;
     }
     let kind = m.value_kind(dest);
@@ -103,7 +206,9 @@ pub fn take(in low: L, source: u64, dest: u64, block: u64, free: u64, inout m: F
             return false;
         }
     }
-    unary_call(free, address, ScalarKind::Unit, inout m);
+    if free != NO_VALUE {
+        unary_call(free, address, ScalarKind::Unit, inout m);
+    }
     true
 }
 
@@ -115,6 +220,7 @@ pub fn plan_take(
     inout m.{
         arguments,
         bindings,
+        box_cells,
         kinds,
         product_indices,
         products,
@@ -142,6 +248,18 @@ pub fn plan_take(
     guard let Option::Some(payload) = box_payload(in low, ty) else {
         return false;
     };
+    for i in 0..m.box_cells.len() {
+        if let Option::Some(cell) = m.box_cells.try_get(i) {
+            if cell.bind == w(inst.dest) {
+                if ty != cell.ty || cell.source != NO_VALUE {
+                    return false;
+                }
+                let source = add(m.arguments, low.program.op(inst.a));
+                let stored = ReuseCell { bind: cell.bind, ty, source };
+                let _ = m.box_cells.try_set(i, stored);
+            }
+        }
+    }
     let kind = self::abi::scalar_kind(in low, payload);
     let value = m.values.len();
     if kind == ScalarKind::Unsupported
@@ -177,8 +295,11 @@ pub fn lower_take(
     if dest == NO_VALUE {
         return false;
     }
+    if cell_for(in m.box_cells.as_slice(), w(inst.dest)).is_some() {
+        return take(in low, source, dest, block, NO_VALUE, inout m);
+    }
     let free = graph.discover_import(NativeImport::Free);
-    take(in low, source, dest, block, free, inout m)
+    free != NO_VALUE && take(in low, source, dest, block, free, inout m)
 }
 
 pub fn lower_create(
@@ -194,8 +315,7 @@ pub fn lower_create(
     let id = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
     let source = add(m.arguments, id);
     let kind = scalar_kind(in low, payload);
-    if !new_box(in low, inst)
-        || box_ownership(in low, payload) == BoxOwnership::Unknown
+    if box_ownership(in low, payload) == BoxOwnership::Unknown
         || kind == ScalarKind::Function
         || m.value_kind(source) != kind
     {
@@ -209,11 +329,21 @@ pub fn lower_create(
             Option::None => return false,
         };
     }
-    let allocator = graph.discover_import(NativeImport::Calloc);
-    let exit = graph.discover_import(NativeImport::Exit);
-    if allocator == NO_VALUE || exit == NO_VALUE {
+    let mut fields = take_vector[u64](inout m.work.words);
+    if !product_cells(in low, source, inout m, inout fields)
+        || fields.is_empty()
+        || fields.len() > MAX_RESULT_CELLS
+    {
         return false;
     }
-    let address = allocate(in low, source, block, BoxRuntime { calloc: allocator, exit }, inout m);
-    address != NO_VALUE && m.define(add(m.arguments, w(inst.dest)), block, address)
+    let destination = box_destination(in low, inst);
+    if let BoxDestination::ForwardCell = destination {
+        if fields.len() != enum_field_cells(in low, payload) {
+            return false;
+        }
+    }
+    let address = cell_address(fields.len(), destination, block, inout m, inout graph);
+    let stored = address != NO_VALUE && store_fields(in fields, address, block, inout m);
+    return_vector(inout m.work.words, sink fields);
+    stored && m.define(add(m.arguments, w(inst.dest)), block, address)
 }
