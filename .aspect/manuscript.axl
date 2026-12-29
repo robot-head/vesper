@@ -508,6 +508,7 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalMethods.lean",
         "packages/vesper-check-diagnostics/ModalReceiver.lean",
         "packages/vesper-check-diagnostics/ModalImplOwner.lean",
+        "packages/vesper-check-diagnostics/ModalIndex.lean",
         "packages/vesper-check-diagnostics/ModalFieldType.lean",
         "packages/vesper-check-diagnostics/ModalProjection.lean",
         "packages/vesper-check-diagnostics/ModalFieldValue.lean",
@@ -520,7 +521,6 @@ _HELPERS = {
         "packages/vesper-check-diagnostics/ModalOccurrences.lean",
         "packages/vesper-check-diagnostics/ModalMentions.lean",
         "packages/vesper-check-diagnostics/ModalGraphRun.lean",
-        "packages/vesper-check-diagnostics/ModalIndex.lean",
         "packages/vesper-check-diagnostics/ModalNominal.lean",
         "packages/vesper-check-diagnostics/ModalSpelling.lean",
         "packages/vesper-check-diagnostics/ModalDispatch.lean",
@@ -777,6 +777,8 @@ _FIELD_TESTS = """test {
         let mut fields = ChunkSeq::new[FieldNode]();
         let mut lists = ChunkSeq::new[ListRef]();
         let mut pool = ChunkSeq::new[u32]();
+        let aliases = ChunkSeq::new[TypeAliasNode]();
+        let graph = ChunkSeq::new[u64]();
         adts.push(AdtNode { name: 2, mode: 0, generics: 0, variants: 0, is_enum: true, tiled: false, tile_width: 0, wire: false, start: 0, end: 0 });
         variants.push(VariantNode { name: 3, fields: 1, named: true });
         variants.push(VariantNode { name: 4, fields: 2, named: true });
@@ -794,9 +796,10 @@ _FIELD_TESTS = """test {
         pool.push(1);
         if value {
             return field_value(in adts, in variants, in fields, in lists, in pool, 99,
-                in probe_typed, in probe_bits, owner, key).bits;
+                in aliases, 12, in graph, in probe_typed, in probe_bits, owner, key).bits;
         }
-        widen_u64(field_type(in adts, in variants, in fields, in lists, in pool, 99, owner, key))
+        widen_u64(field_type(in adts, in variants, in fields, in lists, in pool, 99,
+            in aliases, 12, in graph, owner, key))
     }
 
     fn test_method_field_order() -> bool { field_probe(2, 6, false) == 7 }
@@ -959,7 +962,7 @@ _FIELD_TESTS = """test {
             graph.push(MODE_PINNED_BIT);
             graph.push(MODE_CONTENDED_BIT);
         }
-        nominal(in adts, in aliases, 99, 1, in probe_spelling, in graph, name)
+        nominal(in adts, in aliases, 12, 99, 1, in probe_spelling, in graph, name)
     }
 
     fn test_method_region_sequence() -> bool { nominal_probe(2, false) == (EXTERNAL | MODE_PINNED_BIT) }
@@ -1438,11 +1441,11 @@ def _receiver_source(ctx, root, ast, resolver):
     place = _arena_bind(place, "place(in a, in g, in s, expr_at(in a,", "place(in expr_at, in project_field, in locals, apply_expr_at(in expr_at,")
     place = _arena_bind(place, "project_field(in a, in g,", "apply_project_field(in project_field,")
     owner = _checker_piece(resolver, "fn self_owner(", "pub fn resolve(")
-    owner = _arena_bind(owner, "fn self_owner(in a: Ast,", "pub fn self_owner(in expr_at: fn(u32) -> ExprNode, in impl_owner: fn(u32) -> u32, in field_type: fn(u32, u32) -> u32, in type_name: fn(u32) -> u32, self_name: u32, missing: u32,")
+    owner = _arena_bind(owner, "fn self_owner(in a: Ast, in g: ChunkSeq[u64],", "pub fn self_owner(in expr_at: fn(u32) -> ExprNode, in impl_owner: fn(u32) -> u32, in field_type: fn(u32, u32) -> u32, in type_name: fn(u32) -> u32, self_name: u32, missing: u32,")
     owner = _arena_bind(owner, "symbol(in a, SELF_NAME)", "self_name")
     owner = _arena_bind(owner, "impl_owner(in a,", "apply_symbol(in impl_owner,")
-    owner = _arena_bind(owner, "self_owner(in a, owner, expr_at(in a,", "self_owner(in expr_at, in impl_owner, in field_type, in type_name, self_name, missing, owner, apply_expr_at(in expr_at,")
-    owner = _arena_bind(owner, "field_type(in a,", "apply_field_type(in field_type,")
+    owner = _arena_bind(owner, "self_owner(in a, in g, owner, expr_at(in a,", "self_owner(in expr_at, in impl_owner, in field_type, in type_name, self_name, missing, owner, apply_expr_at(in expr_at,")
+    owner = _arena_bind(owner, "field_type(in a, in g,", "apply_field_type(in field_type,")
     owner = _arena_bind(owner, "type_name(in a,", "apply_symbol(in type_name,")
     dispatch = _checker_piece(resolver, "pub fn resolve(", "pub fn check_arguments(")
     start = "if target.kind == EX_FIELD {\n        let x = expr_at(in a, target.a);\n        if let Option::Some(value) = place(in a, in g, in s, x) {\n"
@@ -1450,7 +1453,7 @@ def _receiver_source(ctx, root, ast, resolver):
     before, found, tail = dispatch.partition(start)
     body, closed, _ = tail.partition(stop)
     _require(found and closed and before.endswith("let mut indirect = plain(0);\n    "), "Missing receiver branch")
-    body = _arena_bind(body, "self_owner(in a, s.owner, x)", "apply_owner(in fallback, x)")
+    body = _arena_bind(body, "self_owner(in a, in g, s.owner, x)", "apply_owner(in fallback, x)")
     body = _arena_bind(body, "method(in a, owner, target.b)", "apply_field_type(in method, owner, target.b)")
     parts = []
     for tag in _RECEIVER_TAGS:
@@ -1548,22 +1551,34 @@ def _modal_fields(ctx, root, ast):
     plain = _checker_piece(state, "pub fn plain(", "// Generic binders shadow")
     plain = _arena_bind(plain, "plain(bits: u64)", "plain(missing: u32, bits: u64)")
     parts.append(plain.replace("none()", "missing"))
-    read_type = _checker_piece(patterns, "pub fn field_type(", "pub fn generic_field(")
-    read_value = _checker_piece(patterns, "pub fn field_value(", "// A field whose declared")
-    read_value = _arena_bind(read_value, "in g: ChunkSeq[u64],", "in type_value: fn(u32) -> Value, in type_bits: fn(u32) -> u64,")
-    read_value = _arena_bind(read_value, "typed(in a, in g,", "apply_type(in type_value,")
-    read_value = _arena_bind(read_value, "annotation(in a,", "apply_bits(in type_bits,")
+    declared = _checker_piece(patterns, "fn declared_field(", "fn annotated(")
+    declared = _arena_bind(declared, "in a: Ast, in g: ChunkSeq[u64],", _FIELD_TABLES)
+    declared = _arena_bind(declared, "first_adt(in a, in g,", "first_adt(in adts, in aliases, name_count, in graph,")
+    declared = _arena_bind(declared, "a.adts.len()", "adts.len()")
+    for name, table in [("adt_node", "adts"), ("variant_node", "variants"), ("field_node", "fields")]:
+        declared = _arena_bind(declared, name + "(in a,", name + "(in " + table + ", missing,")
+    declared = declared.replace("list_len(in a,", "list_len(in lists,")
+    declared = declared.replace("list_at(in a,", "list_at(in lists, in pool, missing,")
+    queries = "in type_value: fn(u32) -> Value, in type_bits: fn(u32) -> u64,"
+    annotated = _checker_piece(patterns, "fn annotated(", "pub fn field_value(")
+    annotated = _arena_bind(annotated, "in a: Ast, in g: ChunkSeq[u64],", queries)
+    annotated = _arena_bind(annotated, "typed(in a, in g,", "apply_type(in type_value,")
+    annotated = _arena_bind(annotated, "annotation(in a,", "apply_bits(in type_bits,")
+    read_type = _checker_piece(patterns, "pub fn field_type(", "// A field that mentions")
+    read_type = _arena_bind(read_type, "in a: Ast, in g: ChunkSeq[u64],", _FIELD_TABLES)
+    read_type = _arena_bind(read_type, "declared_field(in a, in g,", "declared_field(" + _FIELD_ACTUALS)
+    read_type = _arena_bind(read_type, "none()", "missing")
+    read_value = _checker_piece(patterns, "pub fn field_value(", "pub fn field_type(")
+    read_value = _arena_bind(read_value, "in a: Ast, in g: ChunkSeq[u64],", _FIELD_TABLES + " " + queries)
+    read_value = _arena_bind(read_value, "declared_field(in a, in g,", "declared_field(" + _FIELD_ACTUALS)
+    read_value = _arena_bind(read_value, "annotated(in a, in g,", "annotated(in type_value, in type_bits,")
     read_value = _arena_bind(read_value, "plain(EXTERNAL)", "plain(missing, EXTERNAL)")
-    parts.extend([_field_read(_arena_bind(read_type, "none()", "missing")), _field_read(read_value)])
+    parts.extend([declared, annotated, read_type, read_value])
     return "\n\n".join(parts)
 
-def _field_read(scan):
-    scan = _arena_bind(scan, "in a: Ast,", "in adts: ChunkSeq[AdtNode], in variants: ChunkSeq[VariantNode], in fields: ChunkSeq[FieldNode], in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32,")
-    scan = _arena_bind(scan, "a.adts.len()", "adts.len()")
-    for name, table in [("adt_node", "adts"), ("variant_node", "variants"), ("field_node", "fields")]:
-        scan = _arena_bind(scan, name + "(in a,", name + "(in " + table + ", missing,")
-    scan = scan.replace("list_len(in a,", "list_len(in lists,")
-    return scan.replace("list_at(in a,", "list_at(in lists, in pool, missing,")
+# The rows and the name index that the declaration scan reads.
+_FIELD_TABLES = "in adts: ChunkSeq[AdtNode], in variants: ChunkSeq[VariantNode], in fields: ChunkSeq[FieldNode], in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32, in aliases: ChunkSeq[TypeAliasNode], name_count: u64, in graph: ChunkSeq[u64],"
+_FIELD_ACTUALS = "in adts, in variants, in fields, in lists, in pool, missing, in aliases, name_count, in graph,"
 
 _MODAL_BINDERS = "packages/vesper-check-diagnostics/src/index_binders.ves"
 # The scalar reads of one ADT row that `adt_generics` scans with.
@@ -1763,7 +1778,7 @@ _MODAL_REGION_NAMES = [
 
 # The loops of `index_names` and the blocks its extraction has.
 _NAME_INDEX = "index_names"
-_NAME_INDEX_BLOCKS = 42
+_NAME_INDEX_BLOCKS = 59
 _NAME_TABLE_CONSTANTS = ["NO_ROW", "NAME_TABLES", "FUNCTION_TABLE", "NOMINAL_TABLE", "CONSTRUCTOR_TABLE"]
 _DECLARATION_ROWS = "in adts: ChunkSeq[AdtNode], in aliases: ChunkSeq[TypeAliasNode]"
 _DECLARATION_ARGS = "in adts, in aliases"
@@ -1782,9 +1797,15 @@ def _name_table_input(graph):
     indexed = _arena_bind(indexed, "in a: Ast", _DECLARATION_ROWS)
     indexed = _arena_bind(indexed, "graph_rows(in a)", "graph_rows(" + _DECLARATION_ARGS + ")")
     read = _checker_piece(graph, "fn table_row(", "const NAME_TABLES:")
-    read = _arena_bind(read, "in a: Ast", _DECLARATION_ROWS)
-    _require(read.count("graph_rows(in a)") == 2, "Changed name table read")
-    read = read.replace("graph_rows(in a)", "graph_rows(" + _DECLARATION_ARGS + ")")
+    read = _arena_bind(read, "in a: Ast", _DECLARATION_ROWS + ", name_count: u64")
+    read = _arena_bind(read, "a.names.len()", "name_count")
+    read = _arena_bind(read, "graph_rows(in a)", "graph_rows(" + _DECLARATION_ARGS + ")")
+    first = _checker_piece(graph, "pub fn first_adt(", "// The type parameters of the first ADT")
+    first = _arena_bind(first, "in a: Ast", _DECLARATION_ROWS + ", name_count: u64")
+    first = _arena_bind(first, "indexed(in a, in graph)", "indexed(" + _DECLARATION_ARGS + ", in graph)")
+    first = _arena_bind(first, "table_row(in a, in graph,", "table_row(" + _DECLARATION_ARGS + ", name_count, in graph,")
+    _require(first.count("a.adts.len()") == 2, "Changed field owner start")
+    first = first.replace("a.adts.len()", "adts.len()")
     alias = _checker_piece(graph, "fn alias_name_at(", "// The top-level function `name` names")
     alias = _arena_bind(alias, "in a: Ast,", "in aliases: ChunkSeq[TypeAliasNode], missing: u32,")
     alias = _arena_bind(alias, "a.type_aliases.items.try_get(i)", "aliases.try_get(i)")
@@ -1793,9 +1814,15 @@ def _name_table_input(graph):
     # A loop with a reader parameter has no checked CFG, so what the loops
     # read besides the AST rows arrives as arrays: each item's function, each
     # function's name and each variant's spelling behind its path.
-    body = _checker_piece(graph, "pub fn index_names(", "const CONSTRUCTOR_SEPARATOR:")
-    body = _arena_bind(body, "pub fn index_names(in a: Ast, inout graph: ChunkSeq[u64]) {", "pub fn index_names(\n    " + _DECLARATION_ROWS + ", in variants: ChunkSeq[VariantNode],\n    in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32, names: u64,\n    in declared: ChunkSeq[u32], in function_names: ChunkSeq[u32], in spelled_names: ChunkSeq[u32],\n    inout graph: ChunkSeq[u64],\n) {")
+    body = _checker_piece(graph, "pub fn index_names(", "// Same first match as enclosing_impl.")
+    body = _arena_bind(body, "pub fn index_names(in a: Ast, inout graph: ChunkSeq[u64]) {", "pub fn index_names(\n    " + _DECLARATION_ROWS + ", in variants: ChunkSeq[VariantNode],\n    in lists: ChunkSeq[ListRef], in pool: ChunkSeq[u32], missing: u32, names: u64,\n    in declared: ChunkSeq[u32], in function_names: ChunkSeq[u32], in spelled_names: ChunkSeq[u32],\n    in impls: ChunkSeq[ImplNode], fns: u64,\n    inout graph: ChunkSeq[u64],\n) {")
     body = _arena_bind(body, "    let names = a.names.len();\n", "")
+    body = _arena_bind(body, "owners +% a.fns.len()", "owners +% fns")
+    body = _arena_bind(body, "id < a.fns.len()", "id < fns")
+    body = _arena_bind(body, "0..a.impls.len()", "0..impls.len()")
+    body = _arena_bind(body, "a.impls.at(i)", "impls.try_get(i)")
+    body = _arena_bind(body, "list_len(in a, block.methods)", "list_len(in lists, block.methods)")
+    body = _arena_bind(body, "list_at(in a, block.methods, j)", "list_at(in lists, in pool, missing, block.methods, j)")
     body = _arena_bind(body, "0..a.m_items.len()", "0..declared.len()")
     body = _arena_bind(body, "function_index_at(in a, i)", "word_or(in declared, i, missing)")
     body = _arena_bind(body, "fn_node(in a, index).name", "word_or(in function_names, widen_u64(index), missing)")
@@ -1825,7 +1852,7 @@ def _name_table_input(graph):
         name, _, value = constant.removeprefix("const ").removesuffix(";").partition(": u64 = ")
         note = note.replace(name, value)
         body = body.replace(name, value)
-    parts.extend([rows, indexed, read, alias, note, body])
+    parts.extend([rows, indexed, read, first, alias, note, body])
     return parts
 
 def _nominal_input(ctx, root):
@@ -1851,13 +1878,13 @@ def _nominal_input(ctx, root):
         "fn apply_name(in f: fn(u32) -> String, id: u32) -> String { f(id) }",
     ])
     body = _checker_piece(graph, "pub fn nominal(", "pub fn facts(")
-    args = "in adts: ChunkSeq[AdtNode], in aliases: ChunkSeq[TypeAliasNode], missing: u32, capsule: u32, in spell: fn(u32) -> String,"
+    args = "in adts: ChunkSeq[AdtNode], in aliases: ChunkSeq[TypeAliasNode], name_count: u64, missing: u32, capsule: u32, in spell: fn(u32) -> String,"
     body = _arena_bind(body, "in a: Ast,", args)
     body = _arena_bind(body, "none()", "missing")
     body = _arena_bind(body, "symbol(in a, CAPSULE)", "capsule")
     body = _arena_bind(body, "in a.adts.items, in a.type_aliases.items,", "in adts, in aliases,")
     body = _arena_bind(body, "indexed(in a, in graph)", "indexed(" + _DECLARATION_ARGS + ", in graph)")
-    body = _arena_bind(body, "table_row(in a, in graph,", "table_row(" + _DECLARATION_ARGS + ", in graph,")
+    body = _arena_bind(body, "table_row(in a, in graph,", "table_row(" + _DECLARATION_ARGS + ", name_count, in graph,")
     parts.extend(_name_table_input(graph))
     # The lean extractor represents both String and its whole Str view as String.
     spelling = "let text = name_text(in a, name);\n    let n = text.as_str();"
@@ -1921,14 +1948,14 @@ def _dispatch_input(ctx, root, resolver):
     body = _arena_bind(body, "expr_at(in a, e.a)", "read(e.a)")
     body = _arena_bind(body, "expr_at(in a, target.a)", "read(target.a)")
     body = _arena_bind(body, "place(in a, in g, in s, x)", "project(x)")
-    body = _arena_bind(body, "self_owner(in a, s.owner, x)", "fallback(x)")
+    body = _arena_bind(body, "self_owner(in a, in g, s.owner, x)", "fallback(x)")
     body = _arena_bind(body, "method(in a, owner, target.b)", "lookup(owner, target.b)")
     body = _arena_bind(body, "associated(in a, target.a)", "associated(target.a)")
     body = body.replace("none()", "missing")
     body = _arena_bind(body, "plain(0)", "plain(missing, 0)")
     body = _arena_bind(body, "visit(in a, in g, inout s,", "step(inout s,")
     source = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
-    call = _checker_piece(source, "pub fn call(", "    let (node, outer, adopted) = callee_fn(in a, id);")
+    call = _checker_piece(source, "pub fn call(", "    let (node, outer, adopted) = callee_fn(in a, in g, id);")
     head = "pub fn call(\n    in a: Ast,\n    in g: ChunkSeq[u64],\n    inout s: Flow,\n    site: u32,"
     call = _arena_bind(call, head, args.replace("resolve[S]", "dispatch_call[S]") + "\n    seal_name: u32,\n    open_name: u32,")
     # The expected result is read after dispatch, during argument inference.
@@ -3098,35 +3125,36 @@ _SLICE_COMPARISON_BLOCKS = {
     _SLICE_REAP: list(range(7)) + list(range(8, 11)),
 }
 
-_FIELD_TYPE_READ = "field_type"
-_FIELD_SCAN_BLOCK = "$block_" + _FIELD_TYPE_READ + "_"
-_FIELD_SCAN_HIT = _FIELD_SCAN_BLOCK + "13"
+_FIELD_SCAN = "declared_field"
+_FIELD_SCAN_BLOCK = "$block_" + _FIELD_SCAN + "_"
+_FIELD_SCAN_HIT = _FIELD_SCAN_BLOCK + "14"
 _FIELD_SCAN_END = _FIELD_SCAN_BLOCK + "3"
 _FIELD_SCAN_ADTS = _FIELD_SCAN_BLOCK + "1"
 _FIELD_SCAN_OWNER = _FIELD_SCAN_BLOCK + "2"
-_FIELD_SCAN_MATCH = _FIELD_SCAN_BLOCK + "4"
-_FIELD_SCAN_SKIP = _FIELD_SCAN_BLOCK + "5"
-_FIELD_SCAN_MORE = _FIELD_SCAN_BLOCK + "6"
-_FIELD_SCAN_VARIANTS = _FIELD_SCAN_BLOCK + "7"
-_FIELD_SCAN_VARIANT = _FIELD_SCAN_BLOCK + "8"
-_FIELD_SCAN_NEXT = _FIELD_SCAN_BLOCK + "9"
-_FIELD_SCAN_FIELDS = _FIELD_SCAN_BLOCK + "10"
-_FIELD_SCAN_FIELD = _FIELD_SCAN_BLOCK + "11"
-_FIELD_SCAN_ADVANCE = _FIELD_SCAN_BLOCK + "12"
-_FIELD_SCAN_MISS = _FIELD_SCAN_BLOCK + "14"
-_FIELD_SCAN_BUMP = _FIELD_SCAN_BLOCK + "15"
-_FIELD_SCAN_INC_FIELD = _FIELD_SCAN_BLOCK + "17"
-_FIELD_SCAN_INC_VARIANT = _FIELD_SCAN_BLOCK + "18"
-_FIELD_SCAN_INC_ADT = _FIELD_SCAN_BLOCK + "19"
+_FIELD_SCAN_OTHER = _FIELD_SCAN_BLOCK + "4"
+_FIELD_SCAN_MATCH = _FIELD_SCAN_BLOCK + "5"
+_FIELD_SCAN_ENTER = _FIELD_SCAN_BLOCK + "6"
+_FIELD_SCAN_VARIANTS = _FIELD_SCAN_BLOCK + "8"
+_FIELD_SCAN_VARIANT = _FIELD_SCAN_BLOCK + "9"
+_FIELD_SCAN_NEXT = _FIELD_SCAN_BLOCK + "10"
+_FIELD_SCAN_FIELDS = _FIELD_SCAN_BLOCK + "11"
+_FIELD_SCAN_FIELD = _FIELD_SCAN_BLOCK + "12"
+_FIELD_SCAN_ADVANCE = _FIELD_SCAN_BLOCK + "13"
+_FIELD_SCAN_MISS = _FIELD_SCAN_BLOCK + "15"
+_FIELD_SCAN_BUMP = _FIELD_SCAN_BLOCK + "16"
+_FIELD_SCAN_INC_FIELD = _FIELD_SCAN_BLOCK + "18"
+_FIELD_SCAN_INC_VARIANT = _FIELD_SCAN_BLOCK + "19"
+_FIELD_SCAN_MORE = _FIELD_SCAN_BLOCK + "20"
+_FIELD_SCAN_INC_ADT = _FIELD_SCAN_BLOCK + "21"
 _FIELD_SCAN_START = _FIELD_SCAN_BLOCK + "0"
 _FIELD_SCAN_EDGES = {
     _FIELD_SCAN_HIT: [],
     _FIELD_SCAN_END: [],
     _FIELD_SCAN_ADTS: [_FIELD_SCAN_OWNER, _FIELD_SCAN_END],
-    _FIELD_SCAN_OWNER: [_FIELD_SCAN_MATCH, _FIELD_SCAN_SKIP],
-    _FIELD_SCAN_MATCH: [_FIELD_SCAN_VARIANTS],
-    _FIELD_SCAN_SKIP: [_FIELD_SCAN_MORE],
-    _FIELD_SCAN_MORE: [_FIELD_SCAN_INC_ADT],
+    _FIELD_SCAN_OWNER: [_FIELD_SCAN_OTHER, _FIELD_SCAN_MATCH],
+    _FIELD_SCAN_OTHER: [_FIELD_SCAN_MORE],
+    _FIELD_SCAN_MATCH: [_FIELD_SCAN_ENTER],
+    _FIELD_SCAN_ENTER: [_FIELD_SCAN_VARIANTS],
     _FIELD_SCAN_VARIANTS: [_FIELD_SCAN_VARIANT, _FIELD_SCAN_NEXT],
     _FIELD_SCAN_VARIANT: [_FIELD_SCAN_FIELDS],
     _FIELD_SCAN_NEXT: [_FIELD_SCAN_MORE],
@@ -3137,9 +3165,10 @@ _FIELD_SCAN_EDGES = {
     _FIELD_SCAN_BUMP: [_FIELD_SCAN_INC_FIELD],
     _FIELD_SCAN_INC_FIELD: [_FIELD_SCAN_FIELDS],
     _FIELD_SCAN_INC_VARIANT: [_FIELD_SCAN_VARIANTS],
+    _FIELD_SCAN_MORE: [_FIELD_SCAN_INC_ADT],
     _FIELD_SCAN_INC_ADT: [_FIELD_SCAN_ADTS],
     _FIELD_SCAN_START: [_FIELD_SCAN_ADTS],
-    _FIELD_TYPE_READ: [_FIELD_SCAN_START],
+    _FIELD_SCAN: [_FIELD_SCAN_START],
 }
 _FIELD_NODE_TYPE = "«FieldNode»"
 _FIELD_ADT_TYPE = "«AdtNode»"
@@ -3147,32 +3176,44 @@ _FIELD_VARIANT_TYPE = "«VariantNode»"
 _FIELD_ADTS = "(_root_.«Array» " + _FIELD_ADT_TYPE + ")"
 _FIELD_VARIANTS = "(_root_.«Array» " + _FIELD_VARIANT_TYPE + ")"
 _FIELD_ROWS = "(_root_.«Array» " + _FIELD_NODE_TYPE + ")"
+_FIELD_ALIASES = "(_root_.«Array» «TypeAliasNode»)"
+_FIELD_FOUND = "(_root_.«Option» (" + _BODY_INDEX + " × " + _BODY_INDEX + "))"
+# What the loops read once the start of the scan is known.
 _FIELD_ARGS = [_FIELD_ADTS, _BODY_INDEX, _FIELD_ROWS, _IMPL_LISTS, _BODY_INDEX, _BODY_INDEX, _IMPL_POOL, _FIELD_VARIANTS]
 _VARIANT_ARGS = _IMPL_INDICES + _IMPL_INDICES + [_FIELD_ADT_TYPE] + _FIELD_ARGS
 
 def _field_signature(name):
-    if name == _FIELD_TYPE_READ:
-        return [_FIELD_ADTS, _FIELD_VARIANTS, _FIELD_ROWS, _IMPL_LISTS, _IMPL_POOL, _BODY_INDEX, _BODY_INDEX, _BODY_INDEX], _BODY_INDEX
+    if name == _FIELD_SCAN:
+        return [_FIELD_ADTS, _FIELD_VARIANTS, _FIELD_ROWS, _IMPL_LISTS, _IMPL_POOL, _BODY_INDEX,
+                _FIELD_ALIASES, _TABLE_WORD, _TABLE_WORDS_TYPE, _BODY_INDEX, _BODY_INDEX], _FIELD_FOUND
     if name == _FIELD_SCAN_START:
-        return _FIELD_ARGS, _BODY_INDEX
+        return [_FIELD_ADTS, _FIELD_ALIASES, _BODY_INDEX, _FIELD_ROWS, _TABLE_WORDS_TYPE, _IMPL_LISTS,
+                _BODY_INDEX, _TABLE_WORD, _BODY_INDEX, _IMPL_POOL, _FIELD_VARIANTS], _FIELD_FOUND
     if name == _FIELD_SCAN_END:
-        return [_BODY_INDEX], _BODY_INDEX
+        return [], _FIELD_FOUND
     if name == _FIELD_SCAN_HIT:
-        return [_FIELD_NODE_TYPE], _BODY_INDEX
-    if name == _FIELD_SCAN_MATCH:
-        return _IMPL_INDICES + [_FIELD_ADT_TYPE] + _FIELD_ARGS, _BODY_INDEX
+        return [_FIELD_ADT_TYPE, _FIELD_NODE_TYPE], _FIELD_FOUND
+    if name in [_FIELD_SCAN_MATCH, _FIELD_SCAN_ENTER]:
+        return _IMPL_INDICES + [_FIELD_ADT_TYPE] + _FIELD_ARGS, _FIELD_FOUND
     if name in [_FIELD_SCAN_VARIANTS, _FIELD_SCAN_VARIANT, _FIELD_SCAN_ADVANCE, _FIELD_SCAN_INC_VARIANT]:
-        return _VARIANT_ARGS, _BODY_INDEX
+        return _VARIANT_ARGS, _FIELD_FOUND
     if name in [_FIELD_SCAN_FIELDS, _FIELD_SCAN_FIELD, _FIELD_SCAN_MISS, _FIELD_SCAN_BUMP, _FIELD_SCAN_INC_FIELD]:
-        return _IMPL_INDICES + _IMPL_INDICES + _IMPL_INDICES + [_FIELD_ADT_TYPE, _FIELD_VARIANT_TYPE] + _FIELD_ARGS, _BODY_INDEX
-    return _IMPL_INDICES + _FIELD_ARGS, _BODY_INDEX
+        return _IMPL_INDICES + _IMPL_INDICES + _IMPL_INDICES + [_FIELD_ADT_TYPE, _FIELD_VARIANT_TYPE] + _FIELD_ARGS, _FIELD_FOUND
+    return _IMPL_INDICES + _FIELD_ARGS, _FIELD_FOUND
+
+# The declared type and the value of a field both read the scan's answer, so
+# the report omits their blocks with it.
+# The blocks of the type reader share its own fuel companion.
+_FIELD_TYPE_READ = "field_type"
+_FIELD_READERS = [_FIELD_TYPE_READ, "field_value"]
+_FIELD_READER_BLOCKS = 4
 
 def _field_blocks(generated):
-    formals = ["adts", "variants", "fields", "lists", "pool", "missing", "owner", "field"]
-    actuals = ["adts", "field", "fields", "lists", "missing", "owner", "pool", "variants"]
+    formals = ["adts", "variants", "fields", "lists", "pool", "missing", "aliases", "name_count", "graph", "owner", "field"]
+    actuals = sorted(formals)
     simple = [_FIELD_SCAN_END, _FIELD_SCAN_HIT, _FIELD_SCAN_START]
-    return _open_blocks(generated, _FIELD_SCAN_EDGES, simple, [_FIELD_TYPE_READ],
-                        _field_signature, {_FIELD_TYPE_READ: (formals, actuals)})
+    return _open_blocks(generated, _FIELD_SCAN_EDGES, simple, [_FIELD_SCAN],
+                        _field_signature, {_FIELD_SCAN: (formals, actuals)})
 
 _GENERIC_SCAN = "adt_generics"
 _GENERIC_SCAN_BLOCK = "$block_" + _GENERIC_SCAN + "_"
@@ -3286,34 +3327,6 @@ def _project_blocks(generated):
     actuals = ["base_type", "facts", "field_value", "key", "lists", "mentions", "missing", "owner", "params_for", "pool", "rows", "typed", "types"]
     bindings = {_GENERIC_SCAN: (header, header), _PROJECT_SCAN: (formals, actuals)}
     return _open_blocks(generated, _PROJECTION_EDGES, _PROJECTION_SIMPLE, _PROJECTION_ENTRIES, _projection_signature, bindings)
-
-_FIELD_VALUE_READ = "field_value"
-_FIELD_VALUE_EDGES = {
-    name.replace(_FIELD_TYPE_READ, _FIELD_VALUE_READ): [
-        target.replace(_FIELD_TYPE_READ, _FIELD_VALUE_READ) for target in targets
-    ]
-    for name, targets in _FIELD_SCAN_EDGES.items()
-}
-
-def _value_signature(name):
-    original = name.replace(_FIELD_VALUE_READ, _FIELD_TYPE_READ)
-    params, _ = _field_signature(original)
-    if original == _FIELD_TYPE_READ:
-        params = [_FIELD_ADTS, _FIELD_VARIANTS, _FIELD_ROWS, _IMPL_LISTS, _IMPL_POOL,
-                  _BODY_INDEX, _PROJECTION_TYPED, _PROJECTION_BITS, _BODY_INDEX, _BODY_INDEX]
-    elif original == _FIELD_SCAN_HIT:
-        params = [_FIELD_NODE_TYPE, _PROJECTION_BITS, _PROJECTION_TYPED]
-    elif original != _FIELD_SCAN_END:
-        _require(params[-1] == _FIELD_VARIANTS, "Changed field scan arguments")
-        params = params[:-1] + [_PROJECTION_BITS, _PROJECTION_TYPED, _FIELD_VARIANTS]
-    return params, _RECV_VALUE_TYPE
-
-def _value_blocks(generated):
-    formals = ["adts", "variants", "fields", "lists", "pool", "missing", "type_value", "type_bits", "owner", "field"]
-    actuals = sorted(formals)
-    simple = [name.replace(_FIELD_TYPE_READ, _FIELD_VALUE_READ) for name in [_FIELD_SCAN_END, _FIELD_SCAN_HIT, _FIELD_SCAN_START]]
-    return _open_blocks(generated, _FIELD_VALUE_EDGES, simple, [_FIELD_VALUE_READ],
-                        _value_signature, {_FIELD_VALUE_READ: (formals, actuals)})
 
 _BASE_QUERY = "base_type"
 _MARK_QUERY = "annotation"
@@ -3690,7 +3703,9 @@ def _local_blocks(generated):
 def _slice_module(report, generated):
     names = _FIELD_SCAN_EDGES.keys() + _IMPL_EDGES.keys() + _RECEIVER_EDGES.keys() + _SLICE_EDGES.keys()
     names.extend(_PROJECTION_EDGES.keys())
-    names.extend(_FIELD_VALUE_EDGES.keys())
+    for reader in _FIELD_READERS:
+        names.append(reader)
+        names.extend(["$block_" + reader + "_" + str(index) for index in range(_FIELD_READER_BLOCKS)])
     names.extend(_QUERY_EDGES.keys())
     names.extend(_SCOPE_EDGES.keys())
     names.extend(_MENTION_EDGES.keys())
@@ -3704,10 +3719,11 @@ def _slice_module(report, generated):
         names.extend(["$block_" + owner + "_" + str(index) for index in blocks])
     entries = _PROJECTION_ENTRIES + _QUERY_ENTRIES + _STRING_LOOPS + _RECEIVER_ENTRIES
     entries.extend(_LOCAL_QUERIES)
-    entries.extend([_FACT_QUERY, _MENTIONS, _SCOPE_QUERY, _IMPL_OWNER, _FIELD_TYPE_READ, _FIELD_VALUE_READ, _NAME_INDEX])
+    entries.extend([_FACT_QUERY, _MENTIONS, _SCOPE_QUERY, _IMPL_OWNER, _FIELD_SCAN, _NAME_INDEX] + _FIELD_READERS)
     fuel = [owner + ": fuel" for owner in sorted(entries + _SLICE_COMPARISON_BLOCKS.keys() + [_SLICE_SCAN])]
     fused = {name: _BASE_QUERY for name in _QUERY_EDGES if name.startswith(_BASE_BLOCK)}
     fused.update(_STRING_FUSED)
+    fused.update({"$block_" + _FIELD_TYPE_READ + "_" + str(index): _FIELD_TYPE_READ for index in range(_FIELD_READER_BLOCKS)})
     proof = _proof_report(report, generated, sorted(names), fuel, fused)
     receiver = _open_blocks(generated, _RECEIVER_EDGES, _RECEIVER_SIMPLE, _RECEIVER_ENTRIES,
                             _receiver_signature, _RECEIVER_BINDINGS, recursive = True)
@@ -3717,7 +3733,7 @@ def _slice_module(report, generated):
                              _slice_signature, {_SLICE_SCAN: (entries, initial)})
     queries = _open_blocks(generated, _QUERY_EDGES, [_BASE_PLAIN, _BASE_END, _MARK_END], _QUERY_ENTRIES,
                            _query_signature, _QUERY_PLACEMENT, recursive = True)
-    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), _value_blocks(generated), queries, _scope_blocks(generated), _mention_blocks(generated), _fact_blocks(generated), _local_blocks(generated), equations])
+    return "\n".join([proof, receiver, _impl_blocks(generated), _field_blocks(generated), _project_blocks(generated), queries, _scope_blocks(generated), _mention_blocks(generated), _fact_blocks(generated), _local_blocks(generated), equations])
 
 def _arena_signature(name):
     if name == _PLAN_INIT:
@@ -24009,21 +24025,9 @@ _DEPENDENCIES = {
         _MODAL_ACCESS + "local_access": [
             _MODAL_ACCESS + "read_exact", _MODAL_ACCESS + "guard_membership", _MODAL_ACCESS + "consume_exact",
         ],
-        _MODAL + "field_value_loop": [
-            _MODAL + "valueFieldSteps", _MODAL + "declaredField", _MODAL + "initialField",
-            "Vesper.$block_field_value_10$fuel", "Vesper.TableEquations.open_$block_field_value_13",
-        ],
-        _MODAL + "variant_value_loop": [
-            _MODAL + "valueVariantSteps", _MODAL + "variantField", _MODAL + "field_value_loop",
-            "Vesper.$block_field_value_7$fuel", "Vesper.TableEquations.open_$block_field_value_8",
-        ],
-        _MODAL + "adt_value_loop": [
-            _MODAL + "valueAdtSteps", _MODAL + "valueFieldDeclaration", _MODAL + "variant_value_loop",
-            _MODAL + "absentField", "Vesper.plain", "Vesper.$block_field_value_1$fuel",
-            "Vesper.TableEquations.open_$block_field_value_2",
-        ],
         _MODAL + "field_value_exact": [
-            _MODAL + "adt_value_loop", "Vesper.field_value$fuel", "Vesper.TableEquations.open_field_value",
+            _MODAL + "declared_field_exact", _MODAL + "valueFieldDeclaration", _MODAL + "annotated_initial",
+            _MODAL + "plain_absent", "Vesper.field_value$fuel", "Vesper.annotated", "Vesper.plain",
         ],
         _MODAL + "field_initialization": [
             _MODAL + "field_value_exact", _MODAL + "fieldDeclaration", _MODAL + "initialField",
@@ -24056,18 +24060,26 @@ _DEPENDENCIES = {
         ],
         _MODAL + "field_loop": [
             _MODAL + "fieldSteps", _MODAL + "declaredField", "Vesper.field_node", "Vesper.list_at",
-            "Vesper.$block_field_type_10$fuel", "Vesper.TableEquations.open_$block_field_type_11",
+            "Vesper.$block_declared_field_11$fuel", "Vesper.TableEquations.open_$block_declared_field_12",
         ],
         _MODAL + "variant_loop": [
             _MODAL + "variantSteps", _MODAL + "variantField", _MODAL + "field_loop", "Vesper.variant_node",
-            "Vesper.$block_field_type_7$fuel", "Vesper.TableEquations.open_$block_field_type_8",
+            "Vesper.$block_declared_field_8$fuel", "Vesper.TableEquations.open_$block_declared_field_9",
         ],
         _MODAL + "adt_field_loop": [
-            _MODAL + "adtSteps", _MODAL + "fieldDeclaration", _MODAL + "variant_loop", "Vesper.adt_node",
-            "Vesper.$block_field_type_1$fuel", "Vesper.TableEquations.open_$block_field_type_2",
+            _MODAL + "adtSteps", _MODAL + "declaredRow", _MODAL + "variant_loop", "Vesper.adt_node",
+            "Vesper.$block_declared_field_1$fuel", "Vesper.TableEquations.open_$block_declared_field_2",
+        ],
+        _MODAL + "first_adt_skips": [
+            _MODAL + "first_adt_value", _MODAL + "adt_node_row", _MODAL + "nominal_row_exact", _MODAL + "row_scan",
+            _MODAL + "NameTables.Holds", "Vesper.first_adt", "Vesper.table_row", "Vesper.indexed",
+        ],
+        _MODAL + "declared_field_exact": [
+            _MODAL + "adt_field_loop", _MODAL + "first_adt_skips", _MODAL + "declared_row_skips",
+            "Vesper.declared_field$fuel", "Vesper.TableEquations.open_declared_field",
         ],
         _MODAL + "field_type_exact": [
-            _MODAL + "adt_field_loop", "Vesper.field_type$fuel", "Vesper.TableEquations.open_field_type",
+            _MODAL + "declared_field_exact", _MODAL + "fieldDeclaration", "Vesper.field_type$fuel",
         ],
         _MODAL + "receiver_expr_exact": ["Vesper.receiver_expr", "Vesper.read_expr", _MODAL + "missingExpr"],
         _MODAL + "receiver_variant_exact": ["Vesper.variant_node"],
