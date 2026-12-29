@@ -8,6 +8,11 @@ use self::util::{g32, g64, g8, inc, shl_u64, shr_u64};
 
 // Bodies, constraints and colours are u32 indices.
 const U32_MAX: u64 = 0xffffffff;
+// The colours of a body's mask, one bit each.
+pub const MAX_COLORS: u64 = 64;
+// The `colors` entry of a constraint that found no free colour: it gets a
+// layer of its own after the colours, so layers still never share a body.
+const SERIAL_COLOR: u8 = 64;
 
 fn raise_coloring(e: ColoringError) -> u64 eff [Fail[ColoringError]] {
     Fail::raise(e);
@@ -15,15 +20,18 @@ fn raise_coloring(e: ColoringError) -> u64 eff [Fail[ColoringError]] {
 }
 
 // Buckets the visiting order by colour (`used` colours), keeping visiting
-// order inside each colour: `offsets[0..=used]` and `sorted[0..n]`.
+// order inside each colour, then gives each of the `serial` constraints
+// without a colour a layer of its own: `offsets[0..=layers]` and
+// `sorted[0..n]`. Returns the layer count.
 fn bucket(
     in order: Slice[u32],
     in colors: Slice[u8],
     n: u64,
     used: u64,
+    serial: u64,
     inout offsets: Slice[u32],
     inout sorted: Slice[u32],
-) {
+) -> u64 {
     let mut len: u64 = 0;
     for color in 0..used {
         offsets.try_set(color, wrapping_u32(len));
@@ -35,7 +43,20 @@ fn bucket(
             }
         }
     }
-    offsets.try_set(used, wrapping_u32(len));
+    let mut layers = used;
+    if serial > 0 {
+        for k in 0..n {
+            let i = g32(in order, k);
+            if g8(in colors, widen_u64(i)) == SERIAL_COLOR {
+                offsets.try_set(layers, wrapping_u32(len));
+                sorted.try_set(len, i);
+                len = inc(len);
+                layers = inc(layers);
+            }
+        }
+    }
+    offsets.try_set(layers, wrapping_u32(len));
+    layers
 }
 
 // Digits of the visiting-order radix sort.
@@ -186,6 +207,7 @@ pub fn color_pairs(
     }
     sort_order(inout keys, inout order, n, bodies, inout sorted);
     let mut used: u64 = 0;
+    let mut serial: u64 = 0;
     for k in 0..n {
         let i = g32(in order, k);
         let wi = widen_u64(i);
@@ -197,7 +219,15 @@ pub fn color_pairs(
         }
         let free = ~busy;
         if free == 0 {
-            return raise_coloring(ColoringError::TooManyColors { constraint: wrapping_usize(wi) });
+            // A layer of its own takes one more offset.
+            if offsets.len() <= MAX_COLORS +% serial +% 1 {
+                return raise_coloring(ColoringError::TooManyColors {
+                    constraint: wrapping_usize(wi),
+                });
+            }
+            serial = inc(serial);
+            colors.try_set(wi, SERIAL_COLOR);
+            continue;
         }
         let color = widen_u64(trailing_zeros_u64(free));
         let bit = shl_u64(1, wrapping_u32(color));
@@ -210,8 +240,7 @@ pub fn color_pairs(
             used = inc(color);
         }
     }
-    bucket(in order, in colors, n, used, inout offsets, inout sorted);
-    used
+    bucket(in order, in colors, n, used, serial, inout offsets, inout sorted)
 }
 
 // MultiColorer::color: constraint `i` touches
@@ -282,6 +311,7 @@ pub fn color_sets(
     }
     sort_order(inout keys, inout order, count, n, inout sorted);
     let mut used: u64 = 0;
+    let mut serial: u64 = 0;
     for k in 0..count {
         let i = widen_u64(g32(in order, k));
         let lo = widen_u64(g32(in offs, i));
@@ -292,7 +322,15 @@ pub fn color_sets(
         }
         let free = ~busy;
         if free == 0 {
-            return raise_coloring(ColoringError::TooManyColors { constraint: wrapping_usize(i) });
+            // A layer of its own takes one more offset.
+            if offsets.len() <= MAX_COLORS +% serial +% 1 {
+                return raise_coloring(ColoringError::TooManyColors {
+                    constraint: wrapping_usize(i),
+                });
+            }
+            serial = inc(serial);
+            colors.try_set(i, SERIAL_COLOR);
+            continue;
         }
         let color = widen_u64(trailing_zeros_u64(free));
         let bit = shl_u64(1, wrapping_u32(color));
@@ -305,6 +343,81 @@ pub fn color_sets(
             used = inc(color);
         }
     }
-    bucket(in order, in colors, count, used, inout offsets, inout sorted);
-    used
+    bucket(in order, in colors, count, used, serial, inout offsets, inout sorted)
+}
+
+test {
+    // More constraints on one body than there are colours, as a floor under
+    // many crates has.
+    const HUB_CONSTRAINTS: u64 = 70;
+
+    // Colours the hub, `(0, i + 1)` for each constraint `i`, with room for
+    // `offset_slots` layer offsets. Returns the layer count, or the constraint
+    // TooManyColors names plus `TOO_MANY`.
+    const TOO_MANY: u64 = 1000;
+
+    fn color_hub(
+        offset_slots: u64,
+        inout offsets: ChunkSeq[u32],
+        inout sorted: ChunkSeq[u32],
+    ) -> u64 {
+        let mut a = ChunkSeq::new[u32]();
+        let mut b = ChunkSeq::new[u64]();
+        for i in 0..HUB_CONSTRAINTS {
+            a.push(0);
+            b.push(i +% 1);
+        }
+        let mut masks = ChunkSeq::new[u64]();
+        masks.resize(HUB_CONSTRAINTS +% 1, 0);
+        let mut keys = ChunkSeq::new[u64]();
+        keys.resize(2 *% HUB_CONSTRAINTS, 0);
+        let mut order = ChunkSeq::new[u32]();
+        order.resize(HUB_CONSTRAINTS, 0);
+        let mut colors = ChunkSeq::new[u8]();
+        colors.resize(HUB_CONSTRAINTS, 0);
+        offsets.resize(offset_slots, 0);
+        sorted.resize(HUB_CONSTRAINTS, 0);
+        handle Fail[ColoringError] in {
+            color_pairs(
+                in a.as_slice(),
+                in b.as_slice(),
+                HUB_CONSTRAINTS,
+                inout masks.as_slice_mut(),
+                inout keys.as_slice_mut(),
+                inout order.as_slice_mut(),
+                inout colors.as_slice_mut(),
+                inout offsets.as_slice_mut(),
+                inout sorted.as_slice_mut(),
+            )
+        } with {
+            return v => v,
+            raise(e, k) => match e {
+                ColoringError::TooManyColors { constraint } => TOO_MANY +% widen_u64(constraint),
+                _ => 0,
+            },
+        }
+    }
+
+    fn test_a_body_past_the_colours_gets_single_constraint_layers() -> bool {
+        let mut offsets = ChunkSeq::new[u32]();
+        let mut sorted = ChunkSeq::new[u32]();
+        let layers = color_hub(MAX_COLORS +% 1 +% HUB_CONSTRAINTS, inout offsets, inout sorted);
+        let mut each_alone = true;
+        for i in 0..HUB_CONSTRAINTS {
+            if widen_u64(g32(in offsets.as_slice(), i)) != i
+                || widen_u64(g32(in sorted.as_slice(), i)) != i
+            {
+                each_alone = false;
+            }
+        }
+        layers == HUB_CONSTRAINTS
+            && widen_u64(g32(in offsets.as_slice(), layers)) == HUB_CONSTRAINTS
+            && each_alone
+    }
+
+    fn test_no_room_for_those_layers_is_too_many_colours() -> bool {
+        let mut offsets = ChunkSeq::new[u32]();
+        let mut sorted = ChunkSeq::new[u32]();
+        color_hub(MAX_COLORS +% 1, inout offsets, inout sorted) == TOO_MANY +% MAX_COLORS
+    }
 }

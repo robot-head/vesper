@@ -39,13 +39,13 @@ use self::claim_types::{
     ENCLAVE_FLAG_DEBUG_DISABLED,
     ENCLAVE_FLAG_SMT_MITIGATED,
     GuestRuntimeClaims,
+    SnpTcbVersion,
     SupplyChainEvidence,
     TcbStatus,
     TeeArch,
     claims_from_runtime,
     ct_eq,
     report_data,
-    snp_tcb_from_u64,
 };
 use self::error::AttestError;
 use self::roots::{AmdProduct, AmdSigningKey, amd_ark, amd_intermediate, pinned_der};
@@ -136,8 +136,13 @@ fn cpuid_byte(in r: SnpReport, i: u64) -> u64 {
 // Check the Vesper report-data binding of a signature-verified report and
 // normalize it. SNP has no runtime measurement registers, so the
 // supply-chain digests are bound by report data only.
-pub fn snp_vesper_claims(in report: SnpReport, in runtime: GuestRuntimeClaims) -> AttestationClaims
-    eff [Fail[AttestError], Ffi[Crypto]] {
+// `product` is the processor the report's certificate names, which fixes the
+// order of its TCB version.
+pub fn snp_vesper_claims(
+    in report: SnpReport,
+    product: AmdProduct,
+    in runtime: GuestRuntimeClaims,
+) -> AttestationClaims eff [Fail[AttestError], Ffi[Crypto]] {
     let expected = report_data(in runtime);
     if !ct_eq(in report.report_data.as_slice(), in expected.as_slice()) {
         Fail::raise(AttestError::AeBindingMismatch(WHAT_SNP_REPORT_DATA));
@@ -149,7 +154,14 @@ pub fn snp_vesper_claims(in report: SnpReport, in runtime: GuestRuntimeClaims) -
     if (report.policy & SNP_POLICY_SMT) == 0 {
         flags = flags | ENCLAVE_FLAG_SMT_MITIGATED;
     }
-    let tcb = snp_tcb_from_u64(report.reported_tcb);
+    let decoded = amd_tcb_decode(product, report.reported_tcb);
+    let tcb = SnpTcbVersion {
+        fmc: widen_u64(decoded.fmc.unwrap_or(0)),
+        bootloader: widen_u64(decoded.bootloader),
+        tee: widen_u64(decoded.tee),
+        snp: widen_u64(decoded.snp),
+        microcode: widen_u64(decoded.microcode),
+    };
     let mut claims = claims_from_runtime(
         TeeArch::ArchSnp,
         (tcb.tee) | (tcb.snp << 8),
@@ -163,11 +175,36 @@ pub fn snp_vesper_claims(in report: SnpReport, in runtime: GuestRuntimeClaims) -
     claims
 }
 
+// Whether the certificate `der` names the product `product`.
+fn names_product(in der: Slice[u8], product: AmdProduct) -> bool {
+    handle Fail[AttestError] in {
+        let certificate = parse_amd_cert_extensions(in der, product);
+        true
+    } with {
+        return named => named,
+        raise(_, _) => false,
+    }
+}
+
+// The product that the certificate `der` names. A certificate that names none
+// of them is read as the last, which gives its error.
+fn certificate_product(in der: Slice[u8]) -> AmdProduct {
+    if names_product(in der, AmdProduct::ProductMilan) {
+        AmdProduct::ProductMilan
+    } else if names_product(in der, AmdProduct::ProductGenoa) {
+        AmdProduct::ProductGenoa
+    } else {
+        AmdProduct::ProductTurin
+    }
+}
+
 // Verify an SEV-SNP report end to end and normalize it. `vcek_chain` is
 // `[VCEK, ASK]` (DER); the ARK is the configured `root`. Checks: chain to
-// `root` at `now_ns`; VCEK P-384 signature over bytes `0..0x2A0`; report
-// data equals the Vesper binding of `runtime`. Not checked: VLEK-signed
-// reports (rejected), AMD KDS TCB collateral and CRLs; use
+// `root` at `now_ns`; the VCEK's TCB equals the report's `REPORTED_TCB` and
+// its hwID the report's `CHIP_ID`, so a report from a host that masks the chip
+// ID is refused; VCEK P-384 signature over bytes `0..0x2A0`; report data
+// equals the Vesper binding of `runtime`. Not checked: VLEK-signed reports
+// (rejected), AMD KDS TCB collateral and CRLs; use
 // `verify_snp_report_with_collateral`.
 pub fn verify_snp_report(
     in bytes: Slice[u8],
@@ -194,6 +231,10 @@ pub fn verify_snp_report(
         der_list_push(inout rest, in cert.as_slice());
     }
     let vcek = verify_chain(in leaf.as_slice(), in rest, in root, now_ns, Curve::CurveP384);
+    let product = certificate_product(in leaf.as_slice());
+    let certificate = parse_amd_cert_extensions(in leaf.as_slice(), product);
+    check_report_product(in report, product);
+    check_certificate_binding(in report, product, AmdSigningKey::KeyVcek, in certificate);
     let signed = snp_signed_bytes(in report);
     ec_verify_fixed(
         in vcek,
@@ -201,7 +242,7 @@ pub fn verify_snp_report(
         in report.signature_r_s.as_slice(),
         WHAT_SNP_REPORT_VCEK,
     );
-    snp_vesper_claims(in report, in runtime)
+    snp_vesper_claims(in report, product, in runtime)
 }
 
 // The collateral of a KDS `cert_chain` response (`ASK` or `ASVK`, then
@@ -434,7 +475,7 @@ pub fn verify_snp_report_with_collateral(
     in runtime: GuestRuntimeClaims,
 ) -> (AttestationClaims, VerifiedSnpReport) eff [Fail[AttestError], Ffi[Crypto]] {
     let verified = verify_snp_collateral(in bytes, sink collateral, in root, now_ns, baseline);
-    let claims = snp_vesper_claims(in verified.report, in runtime);
+    let claims = snp_vesper_claims(in verified.report, verified.product, in runtime);
     (claims, verified)
 }
 

@@ -2,7 +2,8 @@
 // tests/fixtures/library_type_error, which import a `.vsys` library. `unmatched` returns a foreign
 // call's `Result` where its payload is expected: every command must fail and name the two types.
 // `matched` is the same program with the `Result` matched: `check`, `build` and `run` succeed, and
-// its executable exits 0.
+// its executable exits 0. The library of tests/fixtures/library_effect_error allocates under an
+// empty effect row: `check` and `build --lib` must both refuse it.
 use @vesper-std/env::{var};
 use @vesper-std/fs::{IoError, write_stderr};
 use @vesper-test/blackbox::{
@@ -29,6 +30,9 @@ const CAPTURE_BYTES: u64 = 1048576;
 const UNMATCHED_PACKAGE: Str = "/tests/fixtures/library_type_error/unmatched";
 const MATCHED_PACKAGE: Str = "/tests/fixtures/library_type_error/matched";
 const EXECUTABLE_FILE: Str = "/exe";
+const EFFECT_PACKAGE: Str = "/tests/fixtures/library_effect_error";
+const LIBRARY_FILE: Str = "/lib.o";
+const LIBRARY_FLAG: Str = "--lib";
 const CHECK_COMMAND: Str = "check";
 const BUILD_COMMAND: Str = "build";
 const RUN_COMMAND: Str = "run";
@@ -36,10 +40,12 @@ const JIT_COMMAND: Str = "jit";
 const OUTPUT_FLAG: Str = "-o";
 // The diagnostic the unmatched package must get.
 const EXPECTED_ERROR: Str = "expected u64, found Result[u64, ForeignInvalid]";
+// The diagnostic the library with the effect violation must get.
+const EFFECT_ERROR: Str = "unhandled effect 'Alloc'";
 const EXIT_PASSED: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 
-// What a run answered: its exit code, and whether its error output names the two types.
+// What a run answered: its exit code, and whether its error output holds the expected text.
 copy struct Answer {
     code: i64,
     named: bool,
@@ -78,13 +84,16 @@ fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [F
     }
 }
 
-// Runs `program` in `dir` with the arguments given, the empty ones left out.
+// Runs `program` in `dir` with the arguments given, the empty ones left out, and looks for
+// `expected` in its error output.
 fn answer(
     in program: Str,
     in dir: Str,
     in first: Str,
     in second: Str,
     in output: Str,
+    in flag: Str,
+    in expected: Str,
 ) -> Option[Answer] eff [Ffi[StdEnv], Ffi[StdProcess]] {
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in program, in dir, limits) {
@@ -102,6 +111,9 @@ fn answer(
         good = good && add_arg(inout spec, in OUTPUT_FLAG) == Result::Ok(());
         good = good && add_arg(inout spec, in output) == Result::Ok(());
     }
+    if !flag.as_bytes().is_empty() {
+        good = good && add_arg(inout spec, in flag) == Result::Ok(());
+    }
     if !good {
         discard(sink spec);
         return Option::None;
@@ -112,7 +124,7 @@ fn answer(
     };
     match captured.completion {
         Completion::Exited(status) => if status.exited {
-            let named = contains(in captured.stderr_bytes.as_slice(), in EXPECTED_ERROR.as_bytes());
+            let named = contains(in captured.stderr_bytes.as_slice(), in expected.as_bytes());
             Option::Some(Answer { code: status.code, named })
         } else {
             Option::None
@@ -158,7 +170,15 @@ fn cases(in compiler: Str, in repo: Str, in dir: Str) -> u64
     let mut executable = String::new();
     executable.push_str(in dir);
     executable.push_str(in EXECUTABLE_FILE);
-    let checked = answer(in compiler, in dir, in CHECK_COMMAND, in unmatched.as_str(), in "");
+    let checked = answer(
+        in compiler,
+        in dir,
+        in CHECK_COMMAND,
+        in unmatched.as_str(),
+        in "",
+        in "",
+        in EXPECTED_ERROR,
+    );
     let mut failures = expect(rejected(in checked), in "check of the unmatched call");
     let built = answer(
         in compiler,
@@ -166,15 +186,49 @@ fn cases(in compiler: Str, in repo: Str, in dir: Str) -> u64
         in BUILD_COMMAND,
         in unmatched.as_str(),
         in executable.as_str(),
+        in "",
+        in EXPECTED_ERROR,
     );
     failures = failures +% expect(rejected(in built), in "build of the unmatched call");
-    let ran = answer(in compiler, in dir, in RUN_COMMAND, in unmatched.as_str(), in "");
+    let ran = answer(
+        in compiler,
+        in dir,
+        in RUN_COMMAND,
+        in unmatched.as_str(),
+        in "",
+        in "",
+        in EXPECTED_ERROR,
+    );
     failures = failures +% expect(rejected(in ran), in "run of the unmatched call");
-    let jitted = answer(in compiler, in dir, in JIT_COMMAND, in unmatched.as_str(), in "");
+    let jitted = answer(
+        in compiler,
+        in dir,
+        in JIT_COMMAND,
+        in unmatched.as_str(),
+        in "",
+        in "",
+        in EXPECTED_ERROR,
+    );
     failures = failures +% expect(rejected(in jitted), in "jit of the unmatched call");
-    let checked = answer(in compiler, in dir, in CHECK_COMMAND, in matched.as_str(), in "");
+    let checked = answer(
+        in compiler,
+        in dir,
+        in CHECK_COMMAND,
+        in matched.as_str(),
+        in "",
+        in "",
+        in EXPECTED_ERROR,
+    );
     failures = failures +% expect(succeeded(in checked), in "check of the matched call");
-    let ran = answer(in compiler, in dir, in RUN_COMMAND, in matched.as_str(), in "");
+    let ran = answer(
+        in compiler,
+        in dir,
+        in RUN_COMMAND,
+        in matched.as_str(),
+        in "",
+        in "",
+        in EXPECTED_ERROR,
+    );
     failures = failures +% expect(succeeded(in ran), in "run of the matched call");
     let built = answer(
         in compiler,
@@ -182,10 +236,52 @@ fn cases(in compiler: Str, in repo: Str, in dir: Str) -> u64
         in BUILD_COMMAND,
         in matched.as_str(),
         in executable.as_str(),
+        in "",
+        in EXPECTED_ERROR,
     );
     failures = failures +% expect(succeeded(in built), in "build of the matched call");
-    let ran = answer(in executable.as_str(), in dir, in "", in "", in "");
-    failures +% expect(succeeded(in ran), in "the matched program's exit")
+    let ran = answer(
+        in executable.as_str(),
+        in dir,
+        in "",
+        in "",
+        in "",
+        in "",
+        in EXPECTED_ERROR,
+    );
+    failures = failures +% expect(succeeded(in ran), in "the matched program's exit");
+    failures +% effect_cases(in compiler, in repo, in dir)
+}
+
+// An effect violation in a library: `check` and `build --lib` both refuse it.
+fn effect_cases(in compiler: Str, in repo: Str, in dir: Str) -> u64
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut package = String::new();
+    package.push_str(in repo);
+    package.push_str(in EFFECT_PACKAGE);
+    let mut object = String::new();
+    object.push_str(in dir);
+    object.push_str(in LIBRARY_FILE);
+    let checked = answer(
+        in compiler,
+        in dir,
+        in CHECK_COMMAND,
+        in package.as_str(),
+        in "",
+        in "",
+        in EFFECT_ERROR,
+    );
+    let failures = expect(rejected(in checked), in "check of the library's effect row");
+    let built = answer(
+        in compiler,
+        in dir,
+        in BUILD_COMMAND,
+        in package.as_str(),
+        in object.as_str(),
+        in LIBRARY_FLAG,
+        in EFFECT_ERROR,
+    );
+    failures +% expect(rejected(in built), in "library build of the library's effect row")
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {

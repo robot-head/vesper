@@ -1,0 +1,243 @@
+// What the server makes of an HTTP/2 stream: its request in the form a handler
+// takes, and the handler's response as HPACK fields.
+
+use @vesper/prism-hpack::encoder::{hpack_write_field, hpack_write_status};
+use @vesper/prism-http1::connection::ConnectionLimits;
+use @vesper/prism-http1::decoder::{
+    Request,
+    request_assembled,
+    request_head_field,
+    request_head_new,
+};
+use @vesper/prism-http1::response::{Encoded, Response, response_check, response_encode_chunked};
+use @vesper/prism-http2-connection::{
+    Http2Connection,
+    Http2Limits,
+    Http2Request,
+    http2_field,
+    http2_field_count,
+    http2_respond,
+    http2_start,
+};
+use @vesper/prism-response::{ResponseContext, ResponseLimits};
+use @vesper/prism-response-wire::{carries_length, push_decimal};
+
+// `:method`, `:scheme`, `:authority` and `:path`, which the limit on a
+// request's header fields does not count.
+const PSEUDO_FIELDS: u64 = 4;
+const HOST_FIELD: Str = "host";
+const COOKIE_FIELD: Str = "cookie";
+// What joins the `cookie` fields of one request (RFC 9113 section 8.2.3).
+const COOKIE_SEPARATOR: Str = "; ";
+const LENGTH_FIELD: Str = "content-length";
+// Fields of one connection, which HTTP/2 does not carry.
+const KEEP_ALIVE_FIELD: Str = "keep-alive";
+const PROXY_CONNECTION_FIELD: Str = "proxy-connection";
+const FIRST_CAPITAL: u8 = 65;
+const LAST_CAPITAL: u8 = 90;
+// 'a' - 'A'.
+const CASE_OFFSET: u8 = 32;
+
+// The HTTP/1.1 limits on a request, held by an HTTP/2 connection.
+pub fn h2_limits(limits: ConnectionLimits, max_streams: u64) -> Http2Limits {
+    Http2Limits {
+        max_streams,
+        max_header_bytes: limits.request.max_head_bytes,
+        max_fields: limits.request.max_headers +% PSEUDO_FIELDS,
+        max_body_bytes: limits.request.max_body_bytes,
+        max_buffered_bytes: limits.request.max_buffered_bytes,
+    }
+}
+
+// The request of a stream. `:authority` becomes `Host`, and the `cookie`
+// fields become one.
+pub fn h2_request(sink request: Http2Request) -> Request {
+    let parts = request.parts;
+    let method = parts.method;
+    let path = parts.path;
+    let mut head = request_head_new(
+        in request.bytes[method.lo..method.hi],
+        in request.bytes[path.lo..path.hi],
+    );
+    let mut named = false;
+    if let Option::Some(authority) = parts.authority {
+        let from = authority.lo;
+        let to = authority.hi;
+        request_head_field(inout head, in HOST_FIELD.as_bytes(), in request.bytes[from..to]);
+        named = true;
+    }
+    let mut cookies = ChunkSeq::new[u8]();
+    for i in parts.pseudo..http2_field_count(in request) {
+        let (lo, mid, hi) = http2_field(in request, i);
+        let cookie = request.bytes[lo..mid].eq(in COOKIE_FIELD.as_bytes());
+        let host = request.bytes[lo..mid].eq(in HOST_FIELD.as_bytes());
+        if cookie {
+            if !cookies.is_empty() {
+                cookies.extend(in COOKIE_SEPARATOR.as_bytes());
+            }
+            cookies.extend(in request.bytes[mid..hi]);
+        } else if !(host && named) {
+            request_head_field(inout head, in request.bytes[lo..mid], in request.bytes[mid..hi]);
+        }
+    }
+    if !cookies.is_empty() {
+        request_head_field(inout head, in COOKIE_FIELD.as_bytes(), in cookies.as_slice());
+    }
+    let Http2Request { stream: _, bytes: _, spans: _, parts: _, body } = request;
+    request_assembled(sink head, sink body)
+}
+
+pub fn lowercase(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut lower = ChunkSeq::new[u8]();
+    for byte in name {
+        if byte >= FIRST_CAPITAL && byte <= LAST_CAPITAL {
+            lower.push(byte +% CASE_OFFSET);
+        } else {
+            lower.push(byte);
+        }
+    }
+    lower
+}
+
+pub fn of_connection(in name: Slice[u8]) -> bool {
+    name.eq(in KEEP_ALIVE_FIELD.as_bytes()) || name.eq(in PROXY_CONNECTION_FIELD.as_bytes())
+}
+
+// Where field `i` of a response buffer starts.
+pub fn start_of(in ends: Slice[u64], i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        ends.try_get(i -% 1).unwrap_or(0)
+    }
+}
+
+fn length_field(inout block: ChunkSeq[u8], length: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    push_decimal(inout digits, length);
+    hpack_write_field(inout block, in LENGTH_FIELD.as_bytes(), in digits.as_slice());
+}
+
+// The status and fields of `response`, as an HPACK block.
+fn response_fields(in response: Response) -> ChunkSeq[u8] {
+    let mut block = ChunkSeq::new[u8]();
+    hpack_write_status(inout block, response.status);
+    for i in 0..response.name_ends.len() {
+        let name_lo = start_of(in response.name_ends.as_slice(), i);
+        let name_hi = response.name_ends.try_get(i).unwrap_or(0);
+        let value_lo = start_of(in response.value_ends.as_slice(), i);
+        let value_hi = response.value_ends.try_get(i).unwrap_or(0);
+        let name = lowercase(in response.names[name_lo..name_hi]);
+        if !of_connection(in name.as_slice()) {
+            hpack_write_field(
+                inout block,
+                in name.as_slice(),
+                in response.values[value_lo..value_hi],
+            );
+        }
+    }
+    block
+}
+
+// Answer `stream` with the head of `response`, whose body follows unless the
+// request was a `HEAD` one. False, with nothing queued, if HTTP does not allow
+// a response with this head and a body.
+pub fn h2_start(
+    inout connection
+        .{
+            buffered,
+            credit,
+            failed,
+            output,
+            peer_frame,
+            sent,
+            streams,
+            table_dropped
+        }: Http2Connection,
+    stream: u32,
+    in response: Response,
+    head: bool,
+    limits: ResponseLimits,
+) -> bool {
+    // The HTTP/1.1 head is made only for its checks.
+    match response_encode_chunked(in response, ResponseContext::Ordinary, false, limits) {
+        Encoded::EncodedBytes(_) => {},
+        Encoded::EncodeRefused(_) => return false,
+    }
+    let block = response_fields(in response);
+    if head {
+        let none = ChunkSeq::new[u8]();
+        http2_respond(inout connection, stream, in block.as_slice(), in none.as_slice())
+    } else {
+        http2_start(inout connection, stream, in block.as_slice())
+    }
+}
+
+// Answer `stream` with `response`, whose request was a `HEAD` one if `head`.
+// False, with nothing queued, if HTTP does not allow the response.
+pub fn h2_reply(
+    inout connection
+        .{
+            buffered,
+            credit,
+            failed,
+            output,
+            peer_frame,
+            sent,
+            streams,
+            table_dropped
+        }: Http2Connection,
+    stream: u32,
+    in response: Response,
+    head: bool,
+    limits: ResponseLimits,
+) -> bool {
+    let context = if head {
+        ResponseContext::Head
+    } else {
+        ResponseContext::Ordinary
+    };
+    if response_check(in response, context, limits).is_some() {
+        return false;
+    }
+    let mut block = response_fields(in response);
+    let sized = carries_length(response.status);
+    if sized {
+        length_field(inout block, response.body.len());
+    }
+    if sized && !head {
+        let _ = http2_respond(
+            inout connection,
+            stream,
+            in block.as_slice(),
+            in response.body.as_slice(),
+        );
+    } else {
+        let none = ChunkSeq::new[u8]();
+        let _ = http2_respond(inout connection, stream, in block.as_slice(), in none.as_slice());
+    }
+    true
+}
+
+// Answer `stream` with an empty `status`: the server's own reply.
+pub fn h2_refuse(
+    inout connection
+        .{
+            buffered,
+            credit,
+            failed,
+            output,
+            peer_frame,
+            sent,
+            streams,
+            table_dropped
+        }: Http2Connection,
+    stream: u32,
+    status: u64,
+) {
+    let mut block = ChunkSeq::new[u8]();
+    hpack_write_status(inout block, status);
+    length_field(inout block, 0);
+    let none = ChunkSeq::new[u8]();
+    let _ = http2_respond(inout connection, stream, in block.as_slice(), in none.as_slice());
+}

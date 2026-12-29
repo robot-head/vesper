@@ -1,0 +1,264 @@
+// The `expect_error` tests of a package. Each such function fails to check,
+// or to load, so the package is loaded and run with all of them blanked, and
+// each test is checked by loading it once more with only its own function
+// left in.
+
+use @vesper-std/sugar::guard;
+use @vesper/ast::Ast;
+use @vesper/cli-commands::join;
+use @vesper/driver-front::load::SourceOverlay;
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{lex_raw, token_count, token_start};
+use @vesper/test-runner::source::{Expanded, discover_input, expand_cases, function_of};
+use self::evaluate::parse_tests;
+use self::source::{CASE_MARKER, Source, read_source, source_display, source_path, walk_below};
+use self::tests::{
+    Discovery,
+    KIND_NEGATIVE,
+    ROW_ITEM,
+    ROW_KIND,
+    ROW_WORDS,
+    discover_unit,
+    function_name,
+};
+
+const SOURCE_DIRECTORY: Str = "src";
+const SOURCE_DIRECTORY_PREFIX: Str = "src/";
+// What a source with an `expect_error` test holds.
+const EXPECT_ERROR: Str = "expect_error";
+const NEWLINE_BYTE: u8 = 10;
+const SPACE_BYTE: u8 = 32;
+const OPEN_PAREN_BYTE: u8 = 40;
+const CLOSE_PAREN_BYTE: u8 = 41;
+const SEMICOLON_BYTE: u8 = 59;
+const OPEN_BRACKET_BYTE: u8 = 91;
+const CLOSE_BRACKET_BYTE: u8 = 93;
+const OPEN_BRACE_BYTE: u8 = 123;
+const CLOSE_BRACE_BYTE: u8 = 125;
+
+// A source file of a package that declares `expect_error` tests.
+pub struct NegativeFile {
+    // The file below the package root.
+    pub display: ChunkSeq[u8],
+    // Its text as written.
+    pub text: String,
+    // The module items of its `expect_error` functions.
+    pub items: ChunkSeq[u64],
+}
+
+// The files under the `src` directory of the package at `root` that declare
+// `expect_error` tests.
+pub fn negative_files(in root: Slice[u8]) -> ChunkSeq[NegativeFile] eff [Ffi[StdFs]] {
+    let mut files = ChunkSeq::new[NegativeFile]();
+    let sources = join(in root, in SOURCE_DIRECTORY.as_bytes(), false);
+    let found = walk_below(in sources.as_slice());
+    for k in 0..found.ends.len() {
+        let full = source_path(in sources.as_slice(), in found, k);
+        guard let Source::SourceText(text) = read_source(in full.as_slice()) else {
+            continue;
+        };
+        if !mentions(in text.as_str().as_bytes(), in EXPECT_ERROR.as_bytes()) {
+            continue;
+        }
+        let items = negative_items(in text.as_str());
+        if items.is_empty() {
+            continue;
+        }
+        let mut display = ChunkSeq::new[u8]();
+        display.extend(in SOURCE_DIRECTORY_PREFIX.as_bytes());
+        display.extend(in source_display(in found, k).as_slice());
+        files.push(NegativeFile { display, text, items });
+    }
+    files
+}
+
+// The module items of the `expect_error` functions of `text`. A source whose
+// tests this engine does not read has none: its run says why.
+fn negative_items(in text: Str) -> ChunkSeq[u64] {
+    // Discovery reads a source with `@case` rows through their wrappers, which
+    // follow the text and so leave its items where they are.
+    if mentions(in text.as_bytes(), in CASE_MARKER.as_bytes()) {
+        let initial = parse_tests(in text);
+        if let Expanded::CasesDone(cases) = expand_cases(in text.as_bytes(), in initial) {
+            if let Option::Some(wrapped) = String::from_utf8(in cases.text.as_slice()) {
+                return discovered_negatives(
+                    in text,
+                    in wrapped.as_str(),
+                    in cases.rows.as_slice(),
+                    in cases.texts.as_slice(),
+                );
+            }
+        }
+    }
+    let no_rows = ChunkSeq::new[u64]();
+    let no_names = ChunkSeq::new[u8]();
+    discovered_negatives(in text, in text, in no_rows.as_slice(), in no_names.as_slice())
+}
+
+// The `expect_error` items that discovery finds in `text`, which is `source`
+// with the wrappers of its `case_rows`.
+fn discovered_negatives(
+    in source: Str,
+    in text: Str,
+    in case_rows: Slice[u64],
+    in case_names: Slice[u8],
+) -> ChunkSeq[u64] {
+    let ast = parse_tests(in text);
+    let input = discover_input(in source.as_bytes(), in ast, in case_rows, in case_names);
+    let mut items = ChunkSeq::new[u64]();
+    if let Discovery::FoundUnit(_, rows, _) = discover_unit(in input.as_slice(), in ast) {
+        for t in 0..(rows.len() / ROW_WORDS) {
+            let at = t *% ROW_WORDS;
+            if rows.try_get(at +% ROW_KIND).unwrap_or(0) == KIND_NEGATIVE {
+                items.push(rows.try_get(at +% ROW_ITEM).unwrap_or(0));
+            }
+        }
+    }
+    items
+}
+
+// The text of `file` with its `expect_error` functions blanked, except the
+// one named `keep` when there is one.
+pub fn blanked_text(in file: NegativeFile, in keep: Slice[u8]) -> ChunkSeq[u8] {
+    let ast = parse_tests(in file.text.as_str());
+    let mut drop = ChunkSeq::new[u64]();
+    for index in file.items.as_slice() {
+        if keep.is_empty() || !same_bytes(in function_name(in ast, index).as_slice(), in keep) {
+            drop.push(index);
+        }
+    }
+    without_items(in file.text.as_str().as_bytes(), in ast, in drop.as_slice())
+}
+
+// The source overlays that blank the `expect_error` functions of `files`,
+// below `root`: all of them, but the function `keep` of the file `display`
+// when `keep` names one.
+pub fn blanked_overlays(
+    in root: Slice[u8],
+    in files: Slice[NegativeFile],
+    in display: Slice[u8],
+    in keep: Slice[u8],
+) -> ChunkSeq[SourceOverlay] {
+    let none = ChunkSeq::new[u8]();
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    for i in 0..files.len() {
+        if let Option::Some(file) = files.try_get(i) {
+            let kept = if same_bytes(in file.display.as_slice(), in display) {
+                keep
+            } else {
+                none.as_slice()
+            };
+            overlays.push(
+                SourceOverlay {
+                    path: join(in root, in file.display.as_slice(), false),
+                    text: blanked_text(in file, in kept),
+                },
+            );
+        }
+    }
+    overlays
+}
+
+// The text of the file `display` of `files` with only its function `keep`
+// left in; empty when `files` holds no such file.
+pub fn kept_alone(
+    in files: Slice[NegativeFile],
+    in display: Slice[u8],
+    in keep: Slice[u8],
+) -> ChunkSeq[u8] {
+    for i in 0..files.len() {
+        if let Option::Some(file) = files.try_get(i) {
+            if same_bytes(in file.display.as_slice(), in display) {
+                return blanked_text(in file, in keep);
+            }
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The file of `files` shown as `display`.
+pub fn negative_file_at(in files: Slice[NegativeFile], in display: Slice[u8]) -> Option[u64] {
+    for i in 0..files.len() {
+        if let Option::Some(file) = files.try_get(i) {
+            if same_bytes(in file.display.as_slice(), in display) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// `text` with each function item of `drop` blanked, its attributes too, so
+// what is left keeps its lines and offsets.
+pub fn without_items(in text: Slice[u8], in a: Ast, in drop: Slice[u64]) -> ChunkSeq[u8] {
+    let mut kept = ChunkSeq::new[u8]();
+    kept.extend(in text);
+    if drop.is_empty() {
+        return kept;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in text, inout diagnostics);
+    for index in drop {
+        guard let Option::Some(item) = function_of(in a, index) else {
+            continue;
+        };
+        let from = attributes_start(in text, in tokens, widen_u64(item.start));
+        for i in from..widen_u64(item.end) {
+            if text.try_get(i).unwrap_or(NEWLINE_BYTE) != NEWLINE_BYTE {
+                let _ = kept.try_set(i, SPACE_BYTE);
+            }
+        }
+    }
+    kept
+}
+
+// Where the function that starts at `at` begins with its attributes: after the
+// last `{`, `}` or `;` before it that no parentheses or brackets hold. What
+// lies between is its attributes and comments, on its line or above it.
+fn attributes_start(in text: Slice[u8], in tokens: Tokens, at: u64) -> u64 {
+    let mut from: u64 = 0;
+    let mut depth: u64 = 0;
+    for i in 0..token_count(in tokens) {
+        let start = token_start(in tokens, i);
+        if start >= at {
+            break;
+        }
+        // A string or comment token starts with its quote or slash.
+        let first = text.try_get(start).unwrap_or(NEWLINE_BYTE);
+        if first == OPEN_PAREN_BYTE || first == OPEN_BRACKET_BYTE {
+            depth = depth +% 1;
+        } else if (first == CLOSE_PAREN_BYTE || first == CLOSE_BRACKET_BYTE) && depth > 0 {
+            depth = depth -% 1;
+        } else if depth == 0
+            && (first == OPEN_BRACE_BYTE || first == CLOSE_BRACE_BYTE || first == SEMICOLON_BYTE)
+        {
+            from = start +% 1;
+        }
+    }
+    from
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn mentions(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for start in 0..(hay.len() -% needle.len() +% 1) {
+        if same_bytes(in hay[start..(start +% needle.len())], in needle) {
+            return true;
+        }
+    }
+    false
+}

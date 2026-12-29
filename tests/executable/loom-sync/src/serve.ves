@@ -55,6 +55,8 @@ pub const GROWN_LOG: u64 = 6;
 // The source archive of @acme/fmt 1.1.0 is another package's, or not there.
 pub const WRONG_ARCHIVE: u64 = 7;
 pub const MISSING_ARCHIVE: u64 = 8;
+// Each versioned metadata file is there for one request only.
+pub const METADATA_ONCE: u64 = 9;
 
 const INDEX_FMT: Str = "/index/@acme/fmt/records.ndjson";
 const INDEX_STR: Str = "/index/@acme/str/records.ndjson";
@@ -316,19 +318,61 @@ fn reply_with(fd: i32, in body: Slice[u8]) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[H
     os_close(fd);
 }
 
-fn serve_one(listener: i32, mode: u64) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+// Whether the line `path` is among the lines of `seen`, adding it when not.
+fn seen_before(inout seen: ChunkSeq[u8], in path: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..seen.len() {
+        if seen.try_get(i) == Option::Some(BYTE_NEWLINE) {
+            let mut same = i -% start == path.len();
+            for k in 0..path.len() {
+                same = same && seen.try_get(start +% k) == path.try_get(k);
+            }
+            if same {
+                return true;
+            }
+            start = i +% 1;
+        }
+    }
+    seen.extend(in path);
+    seen.push(BYTE_NEWLINE);
+    false
+}
+
+// The list of paths already served, one to a line, before the first.
+fn nothing_seen() -> ChunkSeq[u8] {
+    ChunkSeq::new[u8]()
+}
+
+fn versioned(in path: Slice[u8]) -> bool {
+    is(in path, in SNAPSHOT)
+        || is(in path, in TARGETS)
+        || is(in path, in ROLE_MIRROR)
+        || is(in path, in ROLE_FMT)
+        || is(in path, in ROLE_STR)
+}
+
+fn serve_one(listener: i32, mode: u64, inout seen: ChunkSeq[u8])
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
     let mut request = ChunkSeq::new[u8]();
     let fd = read_request(listener, inout request);
     if fd < 0 {
         return;
     }
     let path = request_path(in request.as_slice());
-    let body = file(in path.as_slice(), mode);
+    let taken = mode == METADATA_ONCE
+        && versioned(in path.as_slice())
+        && seen_before(inout seen, in path.as_slice());
+    let body = if taken {
+        ChunkSeq::new[u8]()
+    } else {
+        file(in path.as_slice(), mode)
+    };
     reply_with(fd, in body.as_slice());
 }
 
-// `serve_one` for the files of `registry`.
-fn serve_registry(listener: i32, in registry: TestRegistry)
+// `serve_one` for the files of `registry`, with `held_back` in place of
+// @acme/str's index when it is not empty.
+fn serve_registry(listener: i32, in registry: TestRegistry, in held_back: Slice[u8])
     eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
     let mut request = ChunkSeq::new[u8]();
     let fd = read_request(listener, inout request);
@@ -337,7 +381,13 @@ fn serve_registry(listener: i32, in registry: TestRegistry)
     }
     let path = request_path(in request.as_slice());
     let name = file_path(in path.as_slice());
-    let body = registry_file(in registry, in name.as_slice());
+    let body = if !held_back.is_empty() && is(in path.as_slice(), in INDEX_STR) {
+        let mut old = ChunkSeq::new[u8]();
+        old.extend(in held_back);
+        old
+    } else {
+        registry_file(in registry, in name.as_slice())
+    };
     reply_with(fd, in body.as_slice());
 }
 
@@ -376,8 +426,9 @@ pub fn start_server(listener: Listener, mode: u64) -> i32
     let pid = fork();
     if pid == 0 {
         let _ = alarm(SERVER_SECONDS);
+        let mut seen = nothing_seen();
         loop {
-            serve_one(listener.fd, mode);
+            serve_one(listener.fd, mode, inout seen);
         }
     }
     pid
@@ -392,14 +443,18 @@ pub fn stop_server(pid: i32) eff [Ffi[HostTest]] {
     let _ = waitpid(pid, inout status, 0);
 }
 
-// `start_server` for the files of `registry` as they stand.
-pub fn start_registry_server(listener: Listener, in registry: TestRegistry) -> i32
-    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
+// `start_server` for the files of `registry` as they stand, but with
+// `held_back`, an older copy of @acme/str's index, when it is not empty.
+pub fn start_registry_server(
+    listener: Listener,
+    in registry: TestRegistry,
+    in held_back: Slice[u8],
+) -> i32 eff [Ffi[StdFs], Ffi[FetchSys], Ffi[HostTest]] {
     let pid = fork();
     if pid == 0 {
         let _ = alarm(SERVER_SECONDS);
         loop {
-            serve_registry(listener.fd, in registry);
+            serve_registry(listener.fd, in registry, in held_back);
         }
     }
     pid

@@ -1,0 +1,60 @@
+// output: 0
+const PAST_END: u64 = 18446744073709551615;
+
+fn transfer(in src: AlignedSlice[i16, 64], inout dst: AlignedSlice[i16, 64]) -> bool
+    eff [Isa[Baseline128], Fail[RuntimeError]] {
+    // The view has an alignment hint. The element at index one need
+    // not be aligned to a vector boundary.
+    let full = Vec::load[i16, 8](in src, 1);
+    Vec::store(inout dst, 1, full);
+    let tail = Vec::load_masked[i16, 8](in src, 7);
+    Vec::store_masked(inout dst, 7, tail.wrapping_add(Vec::splat[i16, 8](3)));
+    Vec::store_masked(inout dst, PAST_END, full);
+    let empty = Vec::load_masked[i16, 8](in src, PAST_END);
+    tail.extract(2) == 0 && empty.reduce_xor() == 0
+}
+
+fn rejected(inout dst: AlignedSlice[i16, 64], at: u64) -> bool eff [Isa[Baseline128]] {
+    handle Fail[RuntimeError] in {
+        Vec::store(inout dst, at, Vec::splat[i16, 8](99));
+        false
+    } with {
+        return x => x,
+        raise(e, k) => match e {
+            RuntimeError::IndexOutOfBounds => true,
+            RuntimeError::DivisionByZero => false,
+        },
+    }
+}
+
+fn main() -> u64 {
+    let mut src = ChunkSeq::new[i16]();
+    for x in [0, -1, 2, -3, 4, -5, 6, -7, 8] {
+        src.push(x);
+    }
+    let mut dst = ChunkSeq::new[i16]();
+    dst.resize(src.len(), 77);
+    if Isa::supported[Baseline128]() {
+        let ok = handle Fail[RuntimeError] in {
+            transfer(in src.as_slice(), inout dst.as_slice_mut())
+        } with {
+            return x => x,
+            raise(e, k) => false,
+        };
+        if !ok
+            || !rejected(inout dst.as_slice_mut(), 2)
+            || !rejected(inout dst.as_slice_mut(), PAST_END)
+        {
+            return 1;
+        }
+        // Both failing stores leave the entire destination intact.
+        let mut i: u64 = 0;
+        for x in [77, -1, 2, -3, 4, -5, 6, -4, 11] {
+            if dst.try_get(i) != Option::Some(x) {
+                return 2;
+            }
+            i = i +% 1;
+        }
+    }
+    0
+}

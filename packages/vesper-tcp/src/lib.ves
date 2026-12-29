@@ -1,0 +1,406 @@
+// Nonblocking TCP over the C library: listen, accept, wait and move bytes.
+
+// Why a socket call stopped. `errno` is the C library's.
+use @vesper/ffi::{OsError};
+use self::sys::tcp_net::{
+    AF_INET,
+    AF_INET6,
+    BoundAddress,
+    CLOCK_MONOTONIC,
+    CLOCK_REALTIME,
+    EAGAIN,
+    EINPROGRESS,
+    EINTR,
+    F_SETFL,
+    INET6_HEAD,
+    INET_HEAD,
+    IPPROTO_TCP,
+    MSG_DONTWAIT_NOSIGNAL,
+    MSG_PEEK_DONTWAIT,
+    O_NONBLOCK,
+    POLLERR,
+    POLLHUP,
+    POLLIN,
+    POLLOUT,
+    SHUT_WR,
+    SOCK_STREAM,
+    SOL_SOCKET,
+    SO_ERROR,
+    SO_REUSEADDR,
+    TCP_NODELAY,
+    TimeSpec,
+    accept,
+    bind,
+    clock_gettime,
+    close,
+    connect,
+    fcntl,
+    getsockname,
+    getsockopt,
+    listen,
+    ntohs,
+    poll,
+    recv,
+    send,
+    setsockopt,
+    shutdown,
+    socket,
+};
+
+pub copy enum NetError {
+    NetIo {
+        errno: u32,
+    },
+    NetClosed,
+    NetTimeout,
+}
+
+// An IPv4 or IPv6 address in host order, the first word alone for IPv4.
+pub copy struct Address {
+    pub ipv6: bool,
+    pub port: u16,
+    pub scope_id: u32,
+    pub first: u32,
+    pub second: u32,
+    pub third: u32,
+    pub fourth: u32,
+}
+
+const LOOPBACK_V4: u32 = 2130706433;
+
+// 127.0.0.1 on `port`.
+pub fn loopback(port: u16) -> Address {
+    Address { ipv6: false, port, scope_id: 0, first: LOOPBACK_V4, second: 0, third: 0, fourth: 0 }
+}
+
+// A listening socket and the port the kernel gave it.
+pub copy struct Listener {
+    pub fd: i32,
+    pub port: u16,
+}
+
+const BACKLOG: i32 = 128;
+const ENABLE: i32 = 1;
+const OPTION_BYTES: u32 = 4;
+const V4_BYTES: u32 = 16;
+const V6_BYTES: u32 = 28;
+const PORT_AT: u64 = 2;
+const V4_ADDRESS_AT: u64 = 4;
+const V6_ADDRESS_AT: u64 = 8;
+const V6_SCOPE_AT: u64 = 24;
+const WORD_BYTES: u64 = 4;
+const BYTE_BITS: u32 = 8;
+const LOW_WORD: u64 = 4294967295;
+const EVENTS_SHIFT: u32 = 32;
+const RETURNED_SHIFT: u32 = 48;
+const PORT_BITS: u32 = 16;
+
+fn byte_of(value: u32, index: u32) -> u8 {
+    wrapping_u8(widen_u64(wrapping_shr_u32(value, index *% BYTE_BITS)))
+}
+
+// Write `value` big-endian at `at`.
+fn put_word(inout dst: ChunkSeq[u8], at: u64, value: u32) {
+    let _ = dst.try_set(at, byte_of(value, 3));
+    let _ = dst.try_set(at +% 1, byte_of(value, 2));
+    let _ = dst.try_set(at +% 2, byte_of(value, 1));
+    let _ = dst.try_set(at +% 3, byte_of(value, 0));
+}
+
+fn put_le16(inout dst: ChunkSeq[u8], at: u64, value: u16) {
+    let wide = widen_u64(value);
+    let _ = dst.try_set(at, wrapping_u8(wide));
+    let _ = dst.try_set(at +% 1, wrapping_u8(wide >> BYTE_BITS));
+}
+
+fn put_le32(inout dst: ChunkSeq[u8], at: u64, value: u32) {
+    for i in 0..WORD_BYTES {
+        let _ = dst.try_set(at +% i, byte_of(value, wrapping_u32(i)));
+    }
+}
+
+fn sockaddr(in address: Address) -> ChunkSeq[u8] {
+    let mut raw = ChunkSeq::new[u8]();
+    let size: u32 = if address.ipv6 { V6_BYTES } else { V4_BYTES };
+    raw.resize(widen_u64(size), 0);
+    let head = if address.ipv6 { INET6_HEAD } else { INET_HEAD };
+    put_le16(inout raw, 0, head);
+    let port = widen_u64(address.port);
+    let _ = raw.try_set(PORT_AT, wrapping_u8(port >> BYTE_BITS));
+    let _ = raw.try_set(PORT_AT +% 1, wrapping_u8(port));
+    if address.ipv6 {
+        put_word(inout raw, V6_ADDRESS_AT, address.first);
+        put_word(inout raw, V6_ADDRESS_AT +% WORD_BYTES, address.second);
+        put_word(inout raw, V6_ADDRESS_AT +% WORD_BYTES *% 2, address.third);
+        put_word(inout raw, V6_ADDRESS_AT +% WORD_BYTES *% 3, address.fourth);
+        put_le32(inout raw, V6_SCOPE_AT, address.scope_id);
+    } else {
+        put_word(inout raw, V4_ADDRESS_AT, address.first);
+    }
+    raw
+}
+
+pub fn socket_close_fd(fd: i32) eff [Ffi[TcpNet]] {
+    if fd >= 0 {
+        let _ = close(fd);
+    }
+}
+
+// Send nothing more. The peer reads what was already sent and then the end of
+// the stream.
+pub fn socket_shutdown_send(fd: i32) eff [Ffi[TcpNet]] {
+    let _ = shutdown(fd, SHUT_WR);
+}
+
+// Listen on `address`. Port zero takes a free one.
+pub fn socket_listen(in address: Address) -> Result[Listener, NetError] eff [Ffi[TcpNet]] {
+    let family = if address.ipv6 { AF_INET6 } else { AF_INET };
+    let (fd, code) = int_outcome(socket(wrapping_i32(widen_u64(family)), SOCK_STREAM, 0));
+    if fd < 0 {
+        return Result::Err(NetError::NetIo { errno: code });
+    }
+    // So that `accept` never waits for the next client.
+    let (flagged, flag_code) = int_outcome(fcntl(fd, F_SETFL, O_NONBLOCK));
+    if flagged < 0 {
+        socket_close_fd(fd);
+        return Result::Err(NetError::NetIo { errno: flag_code });
+    }
+    let enable = ENABLE;
+    let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, in enable, OPTION_BYTES);
+    let raw = sockaddr(in address);
+    let (bound, bind_code) = int_outcome(bind(fd, in raw.as_slice()));
+    if bound < 0 {
+        socket_close_fd(fd);
+        return Result::Err(NetError::NetIo { errno: bind_code });
+    }
+    let (listening, listen_code) = int_outcome(listen(fd, BACKLOG));
+    if listening < 0 {
+        socket_close_fd(fd);
+        return Result::Err(NetError::NetIo { errno: listen_code });
+    }
+    let mut have = BoundAddress { head: 0, first: 0, second: 0, third: 0 };
+    let mut size: u32 = V6_BYTES;
+    let (named, name_code) = int_outcome(getsockname(fd, inout have, inout size));
+    if named < 0 {
+        socket_close_fd(fd);
+        return Result::Err(NetError::NetIo { errno: name_code });
+    }
+    // Both families keep the port, in network order, after the family.
+    let port = ntohs(wrapping_u16(have.head >> PORT_BITS));
+    Result::Ok(Listener { fd, port })
+}
+
+// The next pending connection. Call it once the listener is readable.
+pub fn socket_accept(listener: i32) -> Result[i32, NetError] eff [Ffi[TcpNet]] {
+    let (fd, code) = int_outcome(accept(listener, 0, 0));
+    if fd < 0 {
+        return Result::Err(NetError::NetIo { errno: code });
+    }
+    let enable = ENABLE;
+    let _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES);
+    Result::Ok(fd)
+}
+
+// Connect within `timeout_ms`.
+pub fn socket_connect(in address: Address, timeout_ms: i32) -> Result[i32, NetError]
+    eff [Ffi[TcpNet]] {
+    let family = if address.ipv6 { AF_INET6 } else { AF_INET };
+    let (fd, code) = int_outcome(socket(wrapping_i32(widen_u64(family)), SOCK_STREAM, 0));
+    if fd < 0 {
+        return Result::Err(NetError::NetIo { errno: code });
+    }
+    let (flagged, flag_code) = int_outcome(fcntl(fd, F_SETFL, O_NONBLOCK));
+    if flagged < 0 {
+        socket_close_fd(fd);
+        return Result::Err(NetError::NetIo { errno: flag_code });
+    }
+    let raw = sockaddr(in address);
+    let (done, connect_code) = int_outcome(connect(fd, in raw.as_slice()));
+    if done < 0 {
+        if connect_code != EINPROGRESS && connect_code != EINTR {
+            socket_close_fd(fd);
+            return Result::Err(NetError::NetIo { errno: connect_code });
+        }
+        match connect_settled(fd, timeout_ms) {
+            Result::Ok(_) => {},
+            Result::Err(error) => {
+                socket_close_fd(fd);
+                return Result::Err(error);
+            },
+        }
+    }
+    let enable = ENABLE;
+    let _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in enable, OPTION_BYTES);
+    Result::Ok(fd)
+}
+
+// Wait for a pending connect and read how it ended.
+fn connect_settled(fd: i32, timeout_ms: i32) -> Result[(), NetError] eff [Ffi[TcpNet]] {
+    let mut set = wait_set();
+    let at = wait_add(inout set, fd, false, true);
+    match wait_poll(inout set, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    if returned(in set, at) == 0 {
+        return Result::Err(NetError::NetTimeout);
+    }
+    let mut pending: i32 = 0;
+    let mut size: u32 = OPTION_BYTES;
+    let (asked, code) = int_outcome(getsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_ERROR,
+        inout pending,
+        inout size,
+    ));
+    if asked < 0 {
+        return Result::Err(NetError::NetIo { errno: code });
+    }
+    if pending != 0 {
+        return Result::Err(NetError::NetIo {
+            errno: wrapping_u32(widen_u64(wrapping_u32(pending))),
+        });
+    }
+    Result::Ok(())
+}
+
+const MILLIS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MILLI: u64 = 1000000;
+
+// Milliseconds on a monotonic clock, zero if the clock fails.
+pub fn socket_now_ms() -> u64 eff [Ffi[TcpNet]] {
+    let mut ts = TimeSpec { sec: 0, nsec: 0 };
+    let (read, _) = int_outcome(clock_gettime(CLOCK_MONOTONIC, inout ts));
+    if read != 0 {
+        return 0;
+    }
+    ts.sec *% MILLIS_PER_SECOND +% ts.nsec / NANOS_PER_MILLI
+}
+
+// Seconds since the Unix epoch, for certificate validity. Zero if the clock
+// cannot be read.
+pub fn socket_now_secs() -> u64 eff [Ffi[TcpNet]] {
+    let mut ts = TimeSpec { sec: 0, nsec: 0 };
+    let (read, _) = int_outcome(clock_gettime(CLOCK_REALTIME, inout ts));
+    if read != 0 {
+        return 0;
+    }
+    ts.sec
+}
+
+// What one wait asks of its descriptors and what came back, a
+// `struct pollfd` to the word: the descriptor, the events and the events
+// returned.
+pub struct WaitSet {
+    items: ChunkSeq[u64],
+}
+
+pub fn wait_set() -> WaitSet {
+    WaitSet { items: ChunkSeq::new[u64]() }
+}
+
+pub fn wait_clear(inout set.{items}: WaitSet) {
+    set.items.clear();
+}
+
+// Watch `fd` for input when `reading`, and for room to write when `writing`.
+// The result is the descriptor's place in the set.
+pub fn wait_add(inout set.{items}: WaitSet, fd: i32, reading: bool, writing: bool) -> u64 {
+    let mut events: u16 = 0;
+    if reading {
+        events = events | POLLIN;
+    }
+    if writing {
+        events = events | POLLOUT;
+    }
+    let number = widen_u64(wrapping_u32(fd)) & LOW_WORD;
+    set.items.push(number | widen_u64(events) << EVENTS_SHIFT);
+    set.items.len() -% 1
+}
+
+// Wait up to `timeout_ms` for any descriptor. A signal ends the wait early.
+pub fn wait_poll(inout set.{items}: WaitSet, timeout_ms: i32) -> Result[(), NetError]
+    eff [Ffi[TcpNet]] {
+    let (ready, code) = int_outcome(poll(inout set.items.as_slice_mut(), timeout_ms));
+    if ready < 0 && code != EINTR {
+        return Result::Err(NetError::NetIo { errno: code });
+    }
+    Result::Ok(())
+}
+
+fn returned(in set: WaitSet, index: u64) -> u16 {
+    wrapping_u16(set.items.try_get(index).unwrap_or(0) >> RETURNED_SHIFT)
+}
+
+// A read would not block: input, a hangup or an error is waiting.
+pub fn wait_readable(in set: WaitSet, index: u64) -> bool {
+    (returned(in set, index) & (POLLIN | POLLHUP | POLLERR)) != 0
+}
+
+// Append what has arrived, at most `limit` bytes. Nothing arrived is `Ok`.
+pub fn socket_receive(fd: i32, inout dst: ChunkSeq[u8], limit: u64) -> Result[(), NetError]
+    eff [Ffi[TcpNet]] {
+    let at = dst.len();
+    dst.resize(at +% limit, 0);
+    let (n, code) = word_outcome(recv(
+        fd,
+        inout dst.as_slice_mut()[at..at +% limit],
+        MSG_DONTWAIT_NOSIGNAL,
+    ));
+    if n < 0 {
+        dst.truncate(at);
+        if code == EAGAIN || code == EINTR {
+            return Result::Ok(());
+        }
+        return Result::Err(NetError::NetIo { errno: code });
+    }
+    dst.truncate(at +% wrapping_u64(n));
+    if n == 0 {
+        return Result::Err(NetError::NetClosed);
+    }
+    Result::Ok(())
+}
+
+// Whether the peer has closed or reset the connection, taking no input. False
+// while input it sent is unread.
+pub fn socket_peer_gone(fd: i32) -> bool eff [Ffi[TcpNet]] {
+    let mut next = ChunkSeq::new[u8]();
+    next.resize(1, 0);
+    let (n, code) = word_outcome(recv(fd, inout next.as_slice_mut(), MSG_PEEK_DONTWAIT));
+    n == 0 || (n < 0 && code != EAGAIN && code != EINTR)
+}
+
+// Send from `data` starting at `sent` what the socket takes without blocking.
+pub fn socket_transmit(fd: i32, in data: Slice[u8], inout sent: u64) -> Result[(), NetError]
+    eff [Ffi[TcpNet]] {
+    while sent < data.len() {
+        let (n, code) = word_outcome(send(fd, in data[sent..data.len()], MSG_DONTWAIT_NOSIGNAL));
+        if n < 0 {
+            if code == EAGAIN || code == EINTR {
+                break;
+            }
+            return Result::Err(NetError::NetIo { errno: code });
+        }
+        sent = sent +% wrapping_u64(n);
+    }
+    Result::Ok(())
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}
+
+// A call's answer and error code as C gives them: the value and 0, or the
+// failure value and the code.
+fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
+    match outcome {
+        Result::Ok(value) => (value, 0),
+        Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
+    }
+}

@@ -49,6 +49,33 @@ pub fn measure_aarch64(in ctx: Cx, at: u64, len: u64) -> Measured {
     arm_frame(in ctx.code.as_slice(), at, len)
 }
 
+// What the prologue of emitted function `func` does to the stack. The
+// architecture is x86-64 or AArch64.
+fn measure(in ctx: Cx, func: u64) -> Measured {
+    let at = fw(in ctx, func, F_CODE_AT);
+    let len = fw(in ctx, func, F_CODE_LEN);
+    if ctx.arch == ARCH_X86_64 {
+        measure_x86_64(in ctx, at, len)
+    } else {
+        measure_aarch64(in ctx, at, len)
+    }
+}
+
+// The stack one activation takes: the return address, the frame record, the
+// saved registers and the space below them.
+fn frame_bytes(measured: Measured) -> u64 {
+    (measured.call_push +% measured.frame_record) +% (measured.clobber +% measured.sp_sub)
+}
+
+// The stack bytes of emitted function `func`, read from its machine code, or 0
+// on an architecture whose prologues this package does not decode.
+pub fn emitted_frame_bytes(in ctx: Cx, func: u64) -> u64 {
+    if ctx.isa_err || ctx.arch > ARCH_AARCH64 {
+        return 0;
+    }
+    frame_bytes(measure(in ctx, func))
+}
+
 // A call edge's dedup key: the caller times this, plus the callee.
 const EDGE_KEY_CALLER: u64 = 4294967296;
 
@@ -124,16 +151,8 @@ pub fn measure_emitted(inout ctx: Cx) -> StackGraph {
             ctx.failed = true;
             return graph;
         }
-        let at = fw(in ctx, i, F_CODE_AT);
-        let len = fw(in ctx, i, F_CODE_LEN);
-        let mut measured = Measured { call_push: 0, frame_record: 0, clobber: 0, sp_sub: 0 };
-        if ctx.arch == ARCH_X86_64 {
-            measured = measure_x86_64(in ctx, at, len);
-        } else {
-            measured = measure_aarch64(in ctx, at, len);
-        }
-        let total = (measured.call_push +% measured.frame_record)
-            +% (measured.clobber +% measured.sp_sub);
+        let measured = measure(in ctx, i);
+        let total = frame_bytes(measured);
         let minimum = (fw(in ctx, i, F_FRAME_SIZE) +% measured.frame_record) +% measured.call_push;
         if total > U32_MAX || minimum > U32_MAX {
             put(inout ctx.error_text, "stack verifier: frame of '");
