@@ -607,6 +607,144 @@ theorem exchange_paths (tree : OwnedTree Slot h) (root : tree.root s = some base
   · exact fun pre => apart (.inr ((index_prefix q p).mp pre))
   · exact fun pre => apart (.inl ((index_prefix p q).mp pre))
 
+/-- At a pair, reads follow the two field edges. At a leaf the node
+must hold the value selected by the source path. A product can move
+without materializing fresh copies of all its ancestors. -/
+def LeafView (represent : Val → StrongUpdate.Graph.Node) (heap : StrongUpdate.Graph.Store)
+    (addr : Nat) (value : TypedValue root) : Prop :=
+  ∀ path leaf, root.at path = some leaf → (∀ bit rest, leaf.at (bit :: rest) = none) →
+    ∃ target, StoreWalk heap addr (pathIndices path) target ∧
+      heap target = some (represent (value.val.at path))
+
+theorem represented_leaves {represent : Val → StrongUpdate.Graph.Node} {v : TypedValue root}
+    (rep : RepresentsVal represent h base v.val) : LeafView represent h base v := by
+  intro path leaf valid _
+  obtain ⟨addr, walk, _, read⟩ := represents_walk_exists rep v.property valid
+  exact ⟨addr, walk, read⟩
+
+private theorem walk_append {p q : List Nat} (first : StoreWalk h base p i)
+    (last : StoreWalk h i q j) : StoreWalk h base (p ++ q) j := by
+  induction first with
+  | refl => exact last
+  | step hit edge _ ih => exact .step hit edge (ih last)
+
+private theorem walk_suffix {p q : List Nat} (start : StoreWalk h base p i)
+    (full : StoreWalk h base (p ++ q) j) : StoreWalk h i q j := by
+  induction start with
+  | refl => exact full
+  | step hit edge _ ih =>
+    cases full with
+    | step other arc tail =>
+      rw [hit] at other
+      cases other
+      rw [edge] at arc
+      cases arc
+      exact ih tail
+
+-- A proper descendant of the source cannot be either exchanged node.
+-- The first edge travels with the node. The suffix stays in place.
+private theorem moved_read (tree : OwnedTree Slot h) (owner : tree.root s = some base)
+    {p q rest : List Nat} {k : Nat}
+    (src : StoreWalk h base p i) (dst : StoreWalk h base q j)
+    (apart : ¬ p <+: q) (placed : StoreWalk after base q j)
+    (moved : after j = h i) (frame : ∀ a, a ≠ i → a ≠ j → after a = h a)
+    (read : StoreWalk h base (p ++ rest) k) :
+    ∃ a, StoreWalk after base (q ++ rest) a ∧ after a = h k := by
+  cases walk_suffix src read with
+  | refl => exact ⟨j, by simpa using placed, moved⟩
+  | @step _ child target key node tail hit edge down =>
+    have kept {a suffix} (part : StoreWalk h child suffix a) : after a = h a := by
+      have path := extend_walk (extend_walk (.root owner) src) (.step hit edge part)
+      apply frame
+      · intro eq
+        subst a
+        have loop := (owned_tree_walk_unique tree path (extend_walk (.root owner) src)).2
+        have lengths := congrArg List.length loop
+        simp at lengths
+      · intro eq
+        subst a
+        have joined := (owned_tree_walk_unique tree path (extend_walk (.root owner) dst)).2
+        simp only [List.nil_append] at joined
+        exact apart ⟨key :: suffix, joined⟩
+    exact ⟨_, walk_append placed (.step (moved.trans hit) edge
+      (preserve_walk down (fun _ _ _ _ _ shorter => kept shorter))), kept down⟩
+
+private theorem outside_leaf {path p : Path} {leaf : Ty}
+    (atLeaf : root.at path = some leaf) (terminal : ∀ bit rest, leaf.at (bit :: rest) = none)
+    (valid : root.at p = some field) (outside : ¬ Pre p path) : ¬ Ovl p path := by
+  rintro (inside | parent)
+  · exact outside inside
+  obtain ⟨rest, rfl⟩ := pre_exists parent
+  cases rest with
+  | nil => exact outside (by simpa using pre_refl path)
+  | cons b tail => simp [ty_at_append, atLeaf, terminal] at valid
+
+/-- Every typed leaf still resolves after exchanging two disjoint fields.
+For a product field this includes all of its descendants, even when the
+two fields occur at different depths. -/
+theorem exchange_leaves (tree : OwnedTree Slot h) (owner : tree.root s = some base)
+    {p q : Path} (validP : root.at p = some field) (validQ : root.at q = some field)
+    (apart : ¬ Ovl p q) (before : TypedValue root)
+    {represent : Val → StrongUpdate.Graph.Node}
+    (view : LeafView represent h base before)
+    (l : StoreWalk h base (pathIndices p) i) (r : StoreWalk h base (pathIndices q) j)
+    (left : after i = h j) (right : after j = h i)
+    (other : ∀ k, k ≠ i → k ≠ j → after k = h k) :
+    LeafView represent after base (swapValues p q validP validQ before) := by
+  obtain ⟨_, _, lp, rq⟩ := exchange_paths tree owner l r apart left right other
+  have pair := (paired_lens_lawful p q validP validQ apart).1 before
+    ((valueLens q validQ).1 before, (valueLens p validP).1 before)
+  let swapped := swapValues p q validP validQ before
+  have fst : swapped.val.at p = before.val.at q := congrArg (fun z => z.1.val) pair
+  have snd : swapped.val.at q = before.val.at p := congrArg (fun z => z.2.val) pair
+  intro path leaf valid terminal
+  change ∃ k, StoreWalk after base (pathIndices path) k ∧
+    after k = some (represent (swapped.val.at path))
+  by_cases underP : Pre p path
+  · obtain ⟨rest, rfl⟩ := pre_exists underP
+    have atQ : root.at (q ++ rest) = some leaf := by
+      simpa [ty_at_append, validP, validQ] using valid
+    obtain ⟨k, walk, old⟩ := view _ _ atQ terminal
+    have disjoint : ¬ pathIndices q <+: pathIndices p :=
+      fun pre => apart (.inr ((index_prefix q p).mp pre))
+    rw [at_append, fst, ← at_append]
+    simp only [pathIndices, List.map_append] at walk ⊢
+    obtain ⟨a, steps, moved⟩ := moved_read tree owner r l disjoint lp left
+      (fun k a b => other k b a) walk
+    exact ⟨a, steps, moved.trans old⟩
+  by_cases underQ : Pre q path
+  · obtain ⟨rest, rfl⟩ := pre_exists underQ
+    have atP : root.at (p ++ rest) = some leaf := by
+      simpa [ty_at_append, validP, validQ] using valid
+    obtain ⟨k, walk, old⟩ := view _ _ atP terminal
+    have disjoint : ¬ pathIndices p <+: pathIndices q :=
+      fun pre => apart (.inl ((index_prefix p q).mp pre))
+    rw [at_append, snd, ← at_append]
+    simp only [pathIndices, List.map_append] at walk ⊢
+    obtain ⟨a, steps, moved⟩ := moved_read tree owner l r disjoint rq right other walk
+    exact ⟨a, steps, moved.trans old⟩
+  have outsideP := outside_leaf valid terminal validP underP
+  have outsideQ := outside_leaf valid terminal validQ underQ
+  obtain ⟨k, walk, old⟩ := view _ _ valid terminal
+  have kept {front : List Nat} {a : Nat} (pre : front <+: pathIndices path)
+      (here : StoreWalk h base front a) : after a = h a := by
+    have ne {u : Path} {b : Nat} (different : ¬ Pre u path)
+        (there : StoreWalk h base (pathIndices u) b) : a ≠ b := by
+      intro eq
+      subst b
+      have same := (owned_tree_walk_unique tree (extend_walk (.root owner) here)
+        (extend_walk (.root owner) there)).2
+      simp only [List.nil_append] at same
+      exact different ((index_prefix u path).mp (same ▸ pre))
+    exact other a (ne underP l) (ne underQ r)
+  refine ⟨k, preserve_walk walk ?_, ?_⟩
+  · intro front key tail a parts here
+    exact kept ⟨key :: tail, parts.symm⟩ here
+  · rw [kept (List.prefix_refl _) walk, old]
+    change _ = some (represent (((before.val.set p (before.val.at q)).set q
+      (before.val.at p)).at path))
+    rw [at_set_disj _ _ outsideQ, at_set_disj _ _ outsideP]
+
 end
 
 end Vesper.TypedPlaceRefinements
@@ -646,3 +784,5 @@ end Vesper.TypedPlaceRefinements
 #print axioms Vesper.TypedPlaceRefinements.represents_walk_exists
 #print axioms Vesper.TypedPlaceRefinements.represents_swap_preserved
 #print axioms Vesper.TypedPlaceRefinements.dependent_exchange_accurate_and_represented
+#print axioms Vesper.TypedPlaceRefinements.represented_leaves
+#print axioms Vesper.TypedPlaceRefinements.exchange_leaves

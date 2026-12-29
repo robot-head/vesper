@@ -989,6 +989,33 @@ theorem typed_field_call {h : StrongUpdate.Graph.Store} (tree : OwnedTree UInt64
     rw [pack_rows_actuals] at result
     exact result
 
+/-- The postcondition for an exchange of two writable projections.
+The final heap represents each observed leaf, including descendants
+of exchanged products. -/
+def ExchangeContract {h : StrongUpdate.Graph.Store} (tree : OwnedTree UInt64 h)
+    (slot : UInt64) (p q : Path) (ps qs : Version)
+    {root : Ty} (P : TypedValue root → Prop) (before : TypedValue root) (next : Nat)
+    (represent : Val → Node) (base : Nat) (rel : Relation) : Prop :=
+    ∃ (field : Ty) (validP : root.at p = some field) (validQ : root.at q = some field)
+      (i j : Nat),
+      let xs : List Actual := [⟨swapLoan slot p ps ps, i, otherValue 1⟩,
+        ⟨swapLoan slot q qs qs, j, otherValue 0⟩]
+      let after := publish h (arguments h xs)
+      let value := swapValues p q validP validQ before
+      i ≠ j ∧ certified (treeEnvironment tree) h (pathPool xs) (packRows 0 xs) = true ∧
+      (∃ rebuilt : OwnedTree UInt64 after, rebuilt.root = tree.root ∧
+        verifyPath (treeEnvironment rebuilt) after ⟨slot, pathWords p⟩ = some (i, true) ∧
+        verifyPath (treeEnvironment rebuilt) after ⟨slot, pathWords q⟩ = some (j, true) ∧
+        LeafView represent after base value) ∧
+      (Valid rel after ↔ Obligations rel h xs) ∧
+      after i = some (represent (value.val.at p)) ∧
+      after j = some (represent (value.val.at q)) ∧
+      (∀ k, k ≠ i → k ≠ j → after k = h k) ∧
+      RefinementPlaces.Post (pairedLens p q validP validQ)
+        (fun w => ((valueLens q validQ).1 w, (valueLens p validP).1 w)) P value ∧
+      (∀ resource, value.val.cnt resource ≤ 1 ∧
+        value.val.cnt resource = before.val.cnt resource) ∧ value.val.allLt next
+
 /-- Two writable projections of the same local. The addresses, the common
 type, the checker's decisions and the result of publication all come from
 the typed swap and the representation of the original root. -/
@@ -1003,24 +1030,7 @@ theorem typed_exchange {h : StrongUpdate.Graph.Store} (tree : OwnedTree UInt64 h
     {base : Nat} (localRoot : tree.root slot = some base)
     (rep : RepresentsVal represent h base before.val)
     (rel : Relation) (valid : Valid rel h) :
-    ∃ (field : Ty) (validP : root.at p = some field) (validQ : root.at q = some field)
-      (i j : Nat),
-      let xs : List Actual := [⟨swapLoan slot p ps ps, i, otherValue 1⟩,
-        ⟨swapLoan slot q qs qs, j, otherValue 0⟩]
-      let after := publish h (arguments h xs)
-      let value := swapValues p q validP validQ before
-      i ≠ j ∧ certified (treeEnvironment tree) h (pathPool xs) (packRows 0 xs) = true ∧
-      (∃ rebuilt : OwnedTree UInt64 after, rebuilt.root = tree.root ∧
-        verifyPath (treeEnvironment rebuilt) after ⟨slot, pathWords p⟩ = some (i, true) ∧
-        verifyPath (treeEnvironment rebuilt) after ⟨slot, pathWords q⟩ = some (j, true)) ∧
-      (Valid rel after ↔ Obligations rel h xs) ∧
-      after i = some (represent (value.val.at p)) ∧
-      after j = some (represent (value.val.at q)) ∧
-      (∀ k, k ≠ i → k ≠ j → after k = h k) ∧
-      RefinementPlaces.Post (pairedLens p q validP validQ)
-        (fun w => ((valueLens q validQ).1 w, (valueLens p validP).1 w)) P value ∧
-      (∀ resource, value.val.cnt resource ≤ 1 ∧
-        value.val.cnt resource = before.val.cnt resource) ∧ value.val.allLt next := by
+    ExchangeContract tree slot p q ps qs P before next represent base rel := by
   obtain ⟨field, validP, validQ, apart⟩ := typed_swap_paths full typed
   obtain ⟨i, left, walkP, _, initP⟩ := represented_path tree localRoot rep before.property validP
   obtain ⟨j, right, walkQ, _, initQ⟩ := represented_path tree localRoot rep before.property validQ
@@ -1056,6 +1066,43 @@ theorem typed_exchange {h : StrongUpdate.Graph.Store} (tree : OwnedTree UInt64 h
     obtain ⟨rebuilt, roots, nextP, nextQ⟩ :=
       exchange_paths tree localRoot walkP walkQ apart writeP writeQ frame
     have start : rebuilt.root slot = some base := roots ▸ localRoot
-    exact ⟨rebuilt, roots, owned_path rebuilt start p nextP, owned_path rebuilt start q nextQ⟩
+    have leaves := exchange_leaves tree localRoot validP validQ apart before
+      (represented_leaves rep) walkP walkQ writeP writeQ frame
+    exact ⟨rebuilt, roots, owned_path rebuilt start p nextP, owned_path rebuilt start q nextQ,
+      leaves⟩
+
+/-- Specialize the dependent exchange contract to an actual call in the
+place calculus. The signature and argument checks supply writable,
+separate paths of equal type. The contract specifies the callee's effect.
+The signature alone does not determine the callee's implementation. -/
+theorem exchange_call {h : StrongUpdate.Graph.Store} (tree : OwnedTree UInt64 h)
+    {program : Prog} {G G' : Pcg} {slot : UInt64} {p q : Path} {root : Ty}
+    (full : G.own[slot.toNat]? = some (.full root))
+    {f : Nat} {callee : Fn} {field : Ty}
+    (lookup : program[f]? = some callee)
+    (signature : callee.bors = [(.mut, field), (.mut, field)])
+    (typed : TyS program G (.call f [] [⟨.own slot.toNat, p⟩, ⟨.own slot.toNat, q⟩]) G')
+    (ps qs : Version) (fits : p.length + q.length < UInt64.size)
+    (P : TypedValue root → Prop) (before : TypedValue root) (pre : P before)
+    (unique : ∀ resource, before.val.cnt resource ≤ 1) {next : Nat}
+    (fresh : before.val.allLt next) (represent : Val → Node)
+    {base : Nat} (localRoot : tree.root slot = some base)
+    (rep : RepresentsVal represent h base before.val)
+    (rel : Relation) (valid : Valid rel h) :
+    ExchangeContract tree slot p q ps qs P before next represent base rel := by
+  cases typed with
+  | call found _ reads compatible =>
+    rw [lookup] at found
+    cases found
+    rw [signature] at reads compatible
+    obtain ⟨left, writable, right, _⟩ := reads
+    have separate : (Metatheory.Places.Place.mk (.own slot.toNat) p).Disj
+        ⟨.own slot.toNat, q⟩ := by
+      have pair := compatible.1 (false, ⟨.own slot.toNat, q⟩) (by simp)
+      exact pair.resolve_left (fun bad => Bool.false_ne_true bad.1)
+    have swap : TyS program G (.swap ⟨.own slot.toNat, p⟩ ⟨.own slot.toNat, q⟩) G :=
+      .swap (writable rfl) left right separate
+    exact typed_exchange tree full swap ps qs fits P before pre unique fresh
+      represent localRoot rep rel valid
 
 end Vesper.UpdateCorrespondence

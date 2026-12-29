@@ -129,7 +129,21 @@ The modal audit checks the emitted base, prefix and reaper comparisons. Nested s
 
 In `fission.ves`, `capture_parameter` saves the previous capture count and passes it to `capture_place` for every origin. The gate checks these calls and extracts `reap_conflict`. The scan itself is a model. `Suspension.alternative` checks the difference between two possible sources of one parameter and two simultaneous parameters. For `Suspension.all_choices`, the frozen loans must already be safe, each resolved owner must be registered, and the place comparison must detect overlapping byte ranges of the same owner when both places are known. The extracted test treats a missing place conservatively.
 
-For typed loans, check that `typed_field_call` depends on path resolution, packing and the checked call. Check that `typed_exchange` uses the typing derivation and the heap update.
+### Exchanging nested fields
+
+Consider a local with shape `(A, (middle, B))`. Both `A` and `B` hold a count and a linear handle. An exchange takes mutable loans of `A` and `B`. The stored addresses of those two slots stay fixed. Their edges to the counts and handles move with the values.
+
+| Read after the exchange | Value before the exchange |
+| --- | --- |
+| First slot’s count | Last slot’s count |
+| First slot’s handle | Last slot’s handle |
+| Middle field | Middle field |
+| Last slot’s count | First slot’s count |
+| Last slot’s handle | First slot’s handle |
+
+In [`UpdateCorrespondence`](../../packages/vesper-check-diagnostics/UpdateCorrespondence.lean), `typed_field_call` checks resolution and path packing. For `exchange_call`, use the two paths `[false]` and `[true, true]` into the same local. The call requires two mutable parameters of equal type. Repeating the first path violates `AllCompat`. Choosing the parent of the last slot and the last slot together also violates it.
+
+Check that the kernel report for `typed_exchange` includes [`exchange_leaves`](../../lean/TypedPlaceRefinements.lean). A read below a moved product follows its first edge into the other subtree. Every subsequent edge still points at the same child. Outside both subtrees the path and value stay fixed. The proof covers any depth and assumes an owned tree representing the original value. It specifies the exchange a callee must perform.
 
 The branch proof `branch_uses_exact` uses the extracted `use_whole`, `join_states` and `state_debt` on one tracked owner. Both arms have to admit the same suffix of accesses. The element scan applies the use and debt checks separately to each registered element. Exact consumption also needs the frame balance and the empty-debt check at possible exits.
 

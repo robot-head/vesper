@@ -217,10 +217,12 @@ and exhausted search budgets give `unknown`.
 **Strong updates.** For calls that borrow static product projections of
 fully initialized locals, `UpdateCorrespondence` derives the packed rows,
 authorized walks, addresses and snapshots from typing and an owned heap
-representation. A typed exchange determines both replacement values,
-preserves the ownership tree and keeps both paths accessible at their
-original addresses. This assumes stable versions, a path pool that fits
-in a word and a representation of the original locals. Deriving those facts from the
+representation. For two mutable arguments of the same type within one
+local, `exchange_call` derives permission from the typed call. The exchange
+preserves the ownership tree and both slot addresses. Every leaf reads
+the value specified by the swap, even across products at different depths.
+The proof assumes stable versions, a path pool that fits in a word and
+a representation of the original locals. Deriving those facts from the
 checker, covering reborrows and mixed calls with moves, and proving a
 callee satisfies its dependent obligations remain open.
 
