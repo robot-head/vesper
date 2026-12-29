@@ -8091,6 +8091,68 @@ fn one_clause(in ck: Ck, handler: Ex, a: Ex, b: Ex) -> bool {
     false
 }
 
+// Two or more moves of a whole binding can make every later use a
+// conflict. Prove the same facts as pair_blocked for the entire suffix
+// before dropping the pairwise checks.
+fn ordered_conflicts(in ck: Ck, in places: ChunkSeq[u32], first: u32, from: u64) -> bool {
+    let moved = ck.ex(first);
+    let last = ck.ex(u32_at(in places, places.len() -% 1));
+    let Option::Some((lo, hi)) = checked_function_around(in ck, moved.start, moved.end) else {
+        return false;
+    };
+    // exclusive tests the arms directly. Even generated arms whose spans
+    // escape their parent must have no chance to separate these uses.
+    let mut inside = ck.inside(lo, hi);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
+        let id = wrapping_u32(i);
+        let kind = ck.ex_kind(id);
+        if kind == E_MATCH || (kind == E_IF && ck.ex(id).z != NONE32) {
+            return false;
+        }
+    }
+    // With non-overlapping spans a call that contains two uses contains
+    // two adjacent ones. A shared if runs all the uses in order.
+    let mut current = moved;
+    let mut k = from;
+    loop {
+        if current.end <= current.start {
+            return false;
+        }
+        let mut link = ck.first_around(current.start);
+        loop {
+            let id = ck.next_around(inout link, current.start, current.end);
+            if id == NONE32 {
+                break;
+            }
+            let around = ck.ex(id);
+            if around.kind == E_CALL {
+                if k < places.len() && ck.ex_end(u32_at(in places, k)) <= around.end {
+                    return false;
+                }
+            } else if branching(around)
+                && !(around.kind == E_IF && within(moved, around) && within(last, around))
+            {
+                return false;
+            }
+        }
+        if k == places.len() {
+            return true;
+        }
+        let next = ck.ex(u32_at(in places, k));
+        if next.start < current.end {
+            return false;
+        }
+        let Option::Some((start, end)) = checked_function_around(in ck, next.start, next.end) else {
+            return false;
+        };
+        if start != lo || end != hi {
+            return false;
+        }
+        current = next;
+        k = k +% 1;
+    }
+}
+
 // The straight-line use after a move (E0303), when that is all the moves of
 // the binding at `e`'s site conflict with: every use of the binding or of a
 // place of it (`b.f`), in source order, in one run of the function (no
@@ -8222,6 +8284,7 @@ fn affine_findings(
     // that become causes of a later conflict.
     let mut moves: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut causes: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    let mut all_conflict = false;
     let mut later: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
     for k in 0..ordered.len() {
         let u = u32_at(in ordered, k);
@@ -8248,16 +8311,21 @@ fn affine_findings(
             }
         }
         let mut hits: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-        for j in 0..moves.len() {
-            let m = u32_at(in moves, j);
-            let mut moved_path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-            place_of(in ck, m, inout moved_path);
-            if paths_overlap(in moved_path, in path) {
-                hits.push(m);
-            }
-            return_vector[u32](inout ck.work.ids, sink moved_path);
+        if !projected && takes && moves.len() == 1 && k +% 1 < places.len() {
+            all_conflict = ordered_conflicts(in ck, in places, u32_at(in moves, 0), k);
         }
-        if hits.is_empty() {
+        if !all_conflict {
+            for j in 0..moves.len() {
+                let m = u32_at(in moves, j);
+                let mut moved_path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+                place_of(in ck, m, inout moved_path);
+                if paths_overlap(in moved_path, in path) {
+                    hits.push(m);
+                }
+                return_vector[u32](inout ck.work.ids, sink moved_path);
+            }
+        }
+        if !all_conflict && hits.is_empty() {
             if marked(in scrutinees, place) && place != e {
                 return false;
             }
