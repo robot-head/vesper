@@ -13,7 +13,7 @@ import { tryCallBuiltinPath, tryCallBuiltinMethod } from './vesper-builtins.js';
 
 export function extractDeclarations(ast) {
   const decls = {
-    structs: [], enums: [], quotients: [], traits: [], effects: [],
+    structs: [], enums: [], aliases: [], quotients: [], traits: [], effects: [],
     functions: [], sugars: ast.sugarDecls || [], verifyNotes: ast.verifyNotes || [],
   };
   for (const it of ast.items) {
@@ -23,6 +23,8 @@ export function extractDeclarations(ast) {
         fields: it.fields.map(f => ({ name: f.name, ty: f.ty, isGhost: f.isGhost, lane: f.lane })),
         line: it.line,
       });
+    } else if (it.kind === 'type_alias') {
+      decls.aliases.push({ name: it.name, generics: it.generics, target: it.target, line: it.line });
     } else if (it.kind === 'enum') {
       decls.enums.push({
         name: it.name, generics: it.generics, mode: it.mode, reprType: it.reprType, isRepr: it.isRepr,
