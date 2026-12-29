@@ -165,6 +165,10 @@ Run `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_o
 
 The loop checker sets a limit of 128 candidates and uses the Sundance default of 65 rounds. Fitting the list alone cannot guarantee convergence. `Sundance.greatest` requires a complete list, more rounds than candidates and exact answers. `Sundance.reached_circuit` needs only sound positive answers for an accepted run, the interpretation of the loop and valid wires for each candidate. Its scan models query evaluation and calls the extracted storage and control functions. The solver still has to justify those answers.
 
+Run `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only symbolic-source-contracts` for the [source prover](../../tests/wasm-probes/compiler-packages/symbolic-source-contracts.probe). A counter starting at zero that steps by two while below `n` cannot promise to return `n`. For `n = 1` it exits at two. For a counter that promises a positive result, `n = 0` exposes the failure before the first iteration.
+
+An invariant alone can also suggest a false counterexample. When the bound is three and the step is two, the counter visits zero, two and four. The guard is still true at two and the counter never visits three. The checker replays the function from entry with the remaining proof budget, joining only exits after zero or one iteration. A failing path can refute the contract. If all short exits pass, or none exists, the search leaves the original uncertainty in place and exports no arithmetic facts.
+
 ### Host effects
 
 The [callback example](REVIEW-STATUS.md#effects-reached-through-a-callback) asks which permissions an entry needs when the host can call back into the guest. Use [wasm-tools 1.264.0](https://github.com/bytecodealliance/wasm-tools/releases/tag/v1.264.0) for `WASM_TOOLS`.

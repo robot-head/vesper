@@ -199,6 +199,12 @@ The scan supplies the tag numbering and the result of each query. Proving
 that the checker generates the right queries from source and that its
 solver justifies each positive verdict remains open.
 
+A scalar `while` invariant can admit a state the program never visits.
+If a counterexample depends on that approximation, the source prover
+[checks short executions](VALIDATION.md#bounded-inference) from the entry
+state. It can miss failures that require several trips through the loop.
+The search can report a failed proof but cannot establish a contract.
+
 The refinement solver covers less than the logic of Section 4.5
 ([#9907](https://github.com/robot-head/vesper/issues/9907)). A `u128` or
 `i128` term adds, subtracts, compares and applies bitwise operators, and a
