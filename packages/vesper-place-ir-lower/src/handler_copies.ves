@@ -557,11 +557,12 @@ fn method_needs_handler(inout l: L, method: u32) -> bool {
     false
 }
 
-// How the clause `clause` of the operation `op` leaves, of a handler that has
-// state when `stateful`. It is taken when it performs no effect that needs a
-// handler and either ends every path in one resumption, using its continuation
-// nowhere else, or does not use it.
-fn leaves(inout l: L, clause: Cl, op: Eop, stateful: bool) -> Leaves {
+// How the clause `clause` of the operation `op` leaves, of a handler of the
+// effect `own` that has state when `stateful`. It is taken when it performs no
+// operation of `own` and calls no method that needs a handler, and either ends
+// every path in one resumption, using its continuation nowhere else, or does
+// not use it.
+fn leaves(inout l: L, clause: Cl, op: Eop, own: u32, stateful: bool) -> Leaves {
     let extra = if stateful { STATE_RESUME_ARITY } else { 1 };
     if clause.pattern_count != add(op.param_count, extra) {
         return Leaves::Otherwise;
@@ -615,11 +616,17 @@ fn leaves(inout l: L, clause: Cl, op: Eop, stateful: bool) -> Leaves {
         if name == k {
             continue;
         }
-        let function = l.ast.fn_index(name);
-        if function != NONE64 && handled_effects(in l, l.ast.function(function).effects) {
+        let mut performed = ChunkSeq::new[u32]();
+        performed_by(inout l, name, inout performed);
+        if has_name(in performed, own) {
             return Leaves::Otherwise;
         }
-        if operation_name(inout l, name) {
+        // An open row may perform anything, and a `Fail` or `Cancel`
+        // operation leaves the clause.
+        let function = l.ast.fn_index(name);
+        let open = function != NONE64
+            && l.ctx.types.row(l.ast.function(function).effects).tail != 0;
+        if open || (performed.is_empty() && operation_name(inout l, name)) {
             return Leaves::Otherwise;
         }
     }
@@ -1961,7 +1968,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
             return;
         }
         let mut aborts = NONE32;
-        match leaves(inout l, l.ast.clause(found), op, h.has_state) {
+        match leaves(inout l, l.ast.clause(found), op, h.eff_name, h.has_state) {
             Leaves::ResumesLast => {},
             Leaves::NeverResumes => {
                 if h.has_state {
@@ -2132,6 +2139,39 @@ fn drop_unreached(inout l: L, exports_all: bool) {
 // any function, so none is removed.
 pub fn copy_handled_recursion(inout l: L, exports_all: bool) {
     drop_unreached(inout l, exports_all);
+    // A handler whose clause performs another effect goes first: the functions
+    // its rewrite writes declare that effect, which the handler of it then
+    // reaches.
+    copy_handlers(inout l, exports_all, true);
+    copy_handlers(inout l, exports_all, false);
+}
+
+// Whether a clause of the handler at `id` calls what performs an effect that
+// needs a handler.
+fn forwards(inout l: L, id: u64) -> bool {
+    let h = l.ast.handler(l.ast.ex(id).a);
+    let mut performed = ChunkSeq::new[u32]();
+    for i in 0..h.op_count {
+        let nodes = nodes_of(in l, l.ast.clause(add(inc(h.return_clause), i)).body);
+        for n in 0..nodes.len() {
+            let node = l.ast.ex(u64_at(in nodes, n));
+            if node.kind == X_CALL && l.ast.ex(node.a).kind == X_NAME {
+                let callee = l.ast.ex(node.a);
+                performed_by(inout l, n32(callee.a), inout performed);
+            }
+        }
+    }
+    for i in 0..performed.len() {
+        if needs_handler(in l, u32_at(in performed, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Rewrites the handlers whose clauses perform an effect when `forwarding`,
+// and the others when not.
+fn copy_handlers(inout l: L, exports_all: bool, forwarding: bool) {
     // A rewrite adds functions, which hold the handlers it moved.
     let mut fi: u64 = 0;
     while fi < l.ast.fns.len() {
@@ -2143,7 +2183,7 @@ pub fn copy_handled_recursion(inout l: L, exports_all: bool) {
         let nodes = nodes_of(in l, f.body);
         for n in 0..nodes.len() {
             let id = u64_at(in nodes, n);
-            if l.ast.ex(id).kind == X_HANDLE {
+            if l.ast.ex(id).kind == X_HANDLE && forwards(inout l, id) == forwarding {
                 copy_under(inout l, f, id, in nodes, exports_all);
             }
         }
