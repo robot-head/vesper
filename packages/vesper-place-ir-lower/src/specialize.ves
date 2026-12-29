@@ -1863,7 +1863,7 @@ fn call_performing_by_name(inout l: L, f: FnR, in locals: ChunkSeq[u32]) {
         if !called_only(in l, in nodes, name) {
             continue;
         }
-        let statement = let_of_name(in l, in nodes, name);
+        let statement = let_of_name(in l, in nodes, name, X_NAME);
         if statement.block == NONE64 {
             continue;
         }
@@ -1895,8 +1895,9 @@ fn call_performing_by_name(inout l: L, f: FnR, in locals: ChunkSeq[u32]) {
     }
 }
 
-// The `let` among `nodes` that binds `name` alone to another name.
-fn let_of_name(in l: L, in nodes: ChunkSeq[u64], name: u32) -> Bound {
+// The `let` among `nodes` that binds `name` alone to an expression of kind
+// `kind`.
+fn let_of_name(in l: L, in nodes: ChunkSeq[u64], name: u32, kind: u8) -> Bound {
     let mut found = Bound { block: NONE64, item: 0, literal: NONE64 };
     for n in 0..nodes.len() {
         let id = u64_at(in nodes, n);
@@ -1907,7 +1908,7 @@ fn let_of_name(in l: L, in nodes: ChunkSeq[u64], name: u32) -> Bound {
         for i in 0..node.n {
             let item = add(node.a, i *% 3);
             let value = l.ast.x(add(item, 2));
-            if l.ast.x(item) != LET_ITEM || l.ast.ex(value).kind != X_NAME {
+            if l.ast.x(item) != LET_ITEM || l.ast.ex(value).kind != kind {
                 continue;
             }
             let mut state = collecting_names_new();
@@ -1921,8 +1922,9 @@ fn let_of_name(in l: L, in nodes: ChunkSeq[u64], name: u32) -> Bound {
 }
 
 // Passes the performing function `named`, argument `k` of the call at `id`,
-// by calling it in a copy of the callee that takes no such parameter. The one
-// caller of a callee that holds a handler takes the callee itself.
+// by calling it in a copy of the callee that takes no such parameter, and in a
+// copy of each function the callee passes it on to. The one caller of a callee
+// that holds a handler takes the callee itself.
 fn specialize_named(inout l: L, id: u64, k: u64, named: u32, in locals: ChunkSeq[u32]) {
     if !performing_function(in l, named) {
         return;
@@ -1939,8 +1941,16 @@ fn specialize_named(inout l: L, id: u64, k: u64, named: u32, in locals: ChunkSeq
     let param = l.ast.param(add(f.param_start, k));
     let held = param.name;
     let nodes = nodes_of(in l, f.body);
-    if names_a_label(in l, param.ty) || !called_only(in l, in nodes, held) {
+    if names_a_label(in l, param.ty) {
         return;
+    }
+    // The callee calls the parameter, or passes it on to itself or to another
+    // function that does, as a recursive one does.
+    if !called_only(in l, in nodes, held) {
+        let mut seen = ChunkSeq::new[Visit]();
+        if !forwards_only(inout l, callee, k, inout seen) {
+            return;
+        }
     }
     let mut holds = false;
     for n in 0..nodes.len() {
@@ -2713,6 +2723,93 @@ fn rewrite_bound_closures(inout l: L, f: FnR) {
     }
 }
 
+// Whether function `fi` calls itself.
+fn calls_itself(in l: L, fi: u64, in locals: ChunkSeq[u32]) -> bool {
+    let nodes = nodes_of(in l, l.ast.function(fi).body);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind == X_CALL && direct_callee(in l, node, in locals) == fi {
+            return true;
+        }
+    }
+    false
+}
+
+// Lifts each closure a recursive function binds and only calls, when it
+// performs an effect, into a function that takes the closure's captures: a
+// closure left around a call keeps a handler around the recursion from being
+// rewritten into functions.
+fn lift_called_closures(inout l: L, fi: u64, in locals: ChunkSeq[u32]) {
+    if !calls_itself(in l, fi, in locals) {
+        return;
+    }
+    let from = l.ast.function(fi);
+    let nodes = nodes_of(in l, from.body);
+    let closures = named_closures(in l, in nodes);
+    for i in 0..closures.len() {
+        if let Option::Some(closure) = closures.try_get(i) {
+            lift_called_closure(inout l, from, closure, in locals);
+        }
+    }
+}
+
+fn lift_called_closure(inout l: L, from: FnR, closure: NamedClosure, in locals: ChunkSeq[u32]) {
+    let mut bindings: u64 = 0;
+    for i in 0..locals.len() {
+        if u32_at(in locals, i) == closure.name {
+            bindings = inc(bindings);
+        }
+    }
+    let nodes = nodes_of(in l, from.body);
+    if bindings != 1 || !called_only(in l, in nodes, closure.name) {
+        return;
+    }
+    let statement = let_of_name(in l, in nodes, closure.name, X_CLOSURE);
+    let literal = l.ast.ex(closure.literal);
+    let ty = l.ctx.world.expr_type(literal.s0, literal.s1);
+    if statement.block == NONE64 || ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Fn {
+        return;
+    }
+    let row = l.ctx.types.node(ty).r2;
+    if l.ctx.types.row(row).n == 0 || !row_within(in l, row, from.effects) {
+        return;
+    }
+    let mut calls = ChunkSeq::new[u64]();
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if node.kind == X_CALL && names_param(in l, node.a, closure.name) {
+            if !same_handlers(in l, from, statement.block, id) {
+                return;
+            }
+            calls.push(id);
+        }
+    }
+    let mut captures = ChunkSeq::new[Capture]();
+    if !closure_captures_of(inout l, from, closure.literal, true, in locals, inout captures) {
+        return;
+    }
+    let target = Target {
+        literal: closure.literal,
+        ty,
+        lifted: lifted_name(inout l, literal),
+        captures,
+        made: ChunkSeq::new[Made](),
+    };
+    lift(inout l.ast, in l.ctx.types, in target, from);
+    for i in 0..calls.len() {
+        call_with_captures(
+            inout l.ast,
+            u64_at(in calls, i),
+            NONE64,
+            in target.captures.as_slice(),
+            false,
+            target.lifted,
+        );
+    }
+    remove_statement(inout l.ast, statement.block, statement.item);
+}
+
 // Rewrites the calls of the source functions that pass a closure literal their
 // callee cannot expand.
 pub fn specialize_closures(inout l: L) {
@@ -2734,6 +2831,7 @@ pub fn specialize_closures(inout l: L) {
         }
         let locals = bound_names(in l, f);
         call_performing_by_name(inout l, f, in locals);
+        lift_called_closures(inout l, fi, in locals);
         let nodes = nodes_of(in l, f.body);
         let closures = named_closures(in l, in nodes);
         // Innermost first: a rewritten call inside a closure adds to what that
