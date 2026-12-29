@@ -510,6 +510,9 @@ fn start_node_at(inout p.{ev}: P, at: u64, kind: u32) {
     p.ev.try_set(at, Event::NodeStartBase +% kind);
 }
 
+// The levels `binary_operand`, `postfix` and `primary` count on the way to an operand.
+const OPERAND_PARSER_DEPTH: u64 = 3;
+
 fn enter(inout p: P) -> bool {
     if p.halted {
         return false;
@@ -3539,7 +3542,16 @@ fn trait_decl(inout p: P) {
                 if at_word(in p, 0, w_mod()) {
                     bump(inout p);
                 }
-                if !mode(inout p) || at(in p, k_plus()) {
+                // `migrate` reads an older `mod` bound on another axis, such as `mod lifo`.
+                let axis = !is_mode_kind(kind(in p))
+                    && mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0)) != 0;
+                if axis {
+                    trivia(inout p);
+                    start_node(inout p, NodeKind::GenericModeAxis);
+                    bump(inout p);
+                    finish_node(inout p);
+                }
+                if !axis && !mode(inout p) || at(in p, k_plus()) {
                     err(
                         inout p,
                         in "an associated type declares one usage bound, as in `type Out: copy`",
@@ -4301,7 +4313,7 @@ fn for_expr(inout p: P) -> Ex {
     if eat(inout p, k_inout()) {
         let old = p.no_struct;
         p.no_struct = true;
-        let place = postfix(inout p, false);
+        let place = place_operand(inout p);
         p.no_struct = old;
         if place.k != x_name() && (place.k != x_field() || place.path == 0) {
             generator_diagnostic(
@@ -5029,6 +5041,18 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
     lhs
 }
 
+// A place that `postfix` reads alone counts the level of `binary_operand` too, so
+// every route to `primary_inner` has counted `OPERAND_PARSER_DEPTH` levels.
+fn place_operand(inout p: P) -> Ex {
+    let previous = p.depth;
+    if !enter(inout p) {
+        return placeholder(in p);
+    }
+    let e = postfix(inout p, false);
+    p.depth = previous;
+    e
+}
+
 fn postfix(inout p: P, pipe: bool) -> Ex {
     let previous = p.depth;
     if !enter(inout p) {
@@ -5594,12 +5618,19 @@ fn primary_inner(inout p: P) -> Ex {
     if at_lint_attr(in p, 0) || k == k_l_brace() {
         return block(inout p);
     }
-    // `a && if b { x } else { y }`, `a || match v { .. }`: an operand.
-    if k == k_if() {
-        return if_expr(inout p);
-    }
-    if k == k_match() {
-        return match_expr(inout p);
+    // `a && if b { x } else { y }`, `a || match v { .. }`, `let a = match v { .. }`: an operand.
+    if k == k_if() || k == k_match() {
+        // The operand parsers on the way here don't count as nesting, so an
+        // operand nests as deeply as a statement does.
+        let counted = p.depth;
+        p.depth = p.depth -% OPERAND_PARSER_DEPTH;
+        let e = if k == k_if() {
+            if_expr(inout p)
+        } else {
+            match_expr(inout p)
+        };
+        p.depth = counted;
+        return e;
     }
     err(inout p, in "expected expression");
     let k = kind(in p);
@@ -7050,7 +7081,7 @@ fn sugar_heads(inout p: P) -> u32 {
             bump(inout p);
             let old = p.no_struct;
             p.no_struct = true;
-            h = hmax(h, postfix(inout p, false).h);
+            h = hmax(h, place_operand(inout p).h);
             p.no_struct = old;
         } else if k == k_l_paren() {
             bump(inout p);
