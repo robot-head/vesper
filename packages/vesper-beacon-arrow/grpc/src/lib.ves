@@ -63,7 +63,6 @@ use self::protocol::{
     STATUS_OK_INDEX,
     STREAM_STEP,
     TE_TRAILERS,
-    UNSET,
     ZERO,
     ZERO_TABLE,
     ZERO_TABLE_DISABLE_PUSH,
@@ -444,8 +443,8 @@ pub struct Call {
     started: bool,
     half_closed: bool,
     response: bool,
-    status: u64,
-    last_stream: u64,
+    status: Option[u64],
+    last_stream: Option[u64],
     error: u64,
     // A request of the selected stream did not expand.
     spoiled: bool,
@@ -530,8 +529,8 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         started: false,
         half_closed: false,
         response: false,
-        status: UNSET,
-        last_stream: UNSET,
+        status: Option::None,
+        last_stream: Option::None,
         error: OK,
         spoiled: false,
         multiplex: false,
@@ -671,7 +670,7 @@ fn start_request(
     if c.server || c.error != OK || c.started {
         return BAD_STATE;
     }
-    if c.last_stream != UNSET {
+    if c.last_stream.is_some() {
         return RECONNECT;
     }
     if !c.ready || !c.permit {
@@ -757,7 +756,7 @@ pub fn call_reopen(
         || !c.started
         || !c.half_closed
         || c.offset != c.unsent.len()
-        || c.status == UNSET
+        || c.status.is_none()
         || !c.reader.ended
         || c.body.try_get(0) != Option::None
     {
@@ -768,7 +767,7 @@ pub fn call_reopen(
     if c.pending.try_get(0) != Option::None {
         return STREAM_CLOSED;
     }
-    if c.last_stream != UNSET || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP {
+    if c.last_stream.is_some() || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP {
         return RECONNECT;
     }
     if c.consumed > 0 {
@@ -796,7 +795,7 @@ pub fn call_reopen(
     c.outbound = IDENTITY;
     c.inbound = IDENTITY;
     c.accepts = 0;
-    c.status = UNSET;
+    c.status = Option::None;
     OK
 }
 
@@ -824,7 +823,7 @@ pub fn call_send(
     if c.error != OK
         || !c.started
         || c.half_closed
-        || c.status != UNSET
+        || c.status.is_some()
         || (c.server && (!c.reply_started || last))
     {
         return BAD_STATE;
@@ -864,7 +863,7 @@ pub fn call_batch(
     in bytes: Slice[u8],
     window: u64,
 ) -> u64 {
-    if c.server || !c.started || c.half_closed || c.error != OK || c.status != UNSET {
+    if c.server || !c.started || c.half_closed || c.error != OK || c.status.is_some() {
         return BAD_STATE;
     }
     let limit = if window == 0 { 1 } else { window };
@@ -917,7 +916,7 @@ pub fn call_half_close(
         unsent
     }: Call
 ) -> u64 {
-    if c.server || !c.started || c.half_closed || c.error != OK || c.status != UNSET {
+    if c.server || !c.started || c.half_closed || c.error != OK || c.status.is_some() {
         return BAD_STATE;
     }
     if c.offset == c.unsent.len() {
@@ -987,7 +986,7 @@ fn acknowledge(
         if c.error != OK {
             return c.error;
         }
-        return if c.status == UNSET {
+        return if c.status.is_none() {
             WAIT_STATUS
         } else {
             STREAM_CLOSED
@@ -1144,7 +1143,7 @@ pub fn call_drain(
         append_http2_window_update(inout wire, c.reader.stream_id, c.stream_consumed);
         c.stream_consumed = 0;
     }
-    if c.offset < c.unsent.len() && c.connection > 0 && c.credit > 0 && c.status == UNSET {
+    if c.offset < c.unsent.len() && c.connection > 0 && c.credit > 0 && c.status.is_none() {
         let room = smaller(c.connection, wrapping_u64(c.credit));
         let n = smaller(smaller(c.max_payload, room), c.unsent.len() -% c.offset);
         let end = c.offset +% n;
@@ -1169,8 +1168,10 @@ pub fn call_compression(
     if c.error != OK || c.reply_started || (!c.server && c.started) || (c.server && !c.response) {
         return BAD_STATE;
     }
-    let id = codec(in name);
-    if id == UNSET || (c.server && id != IDENTITY && (c.accepts & id) == 0) {
+    let Option::Some(id) = codec(in name) else {
+        return BAD_HEADERS;
+    };
+    if c.server && id != IDENTITY && (c.accepts & id) == 0 {
         return BAD_HEADERS;
     }
     c.outbound = id;
@@ -1386,10 +1387,10 @@ pub fn call_export_response(
     if c.error != OK {
         return c.error;
     }
-    if c.status == UNSET {
+    if c.status.is_none() {
         return WAIT_STATUS;
     }
-    if c.status != OK {
+    if c.status != Option::Some(OK) {
         // A failed RPC supersedes provisional DATA. Release it so the
         // connection can be reused while status and reason remain visible.
         c.body.clear();
@@ -1428,7 +1429,7 @@ pub struct Exchange {
     clear: bool,
     streams_opened: u64,
     batch_id: u64,
-    status_code: u64,
+    status_code: Option[u64],
     status_message: ChunkSeq[u8],
 }
 
@@ -1447,7 +1448,7 @@ pub fn exchange_new(service: Service, max_message: u64, timeout_ns: u64) -> Exch
         clear: false,
         streams_opened: 0,
         batch_id: 0,
-        status_code: UNSET,
+        status_code: Option::None,
         status_message: ChunkSeq::new[u8](),
     }
 }
@@ -1465,8 +1466,10 @@ pub fn exchange_configure(
     if x.call.started || x.retired {
         return BAD_STATE;
     }
-    let coding = codec(in compression);
-    if coding == UNSET || !valid(in authority) {
+    let Option::Some(coding) = codec(in compression) else {
+        return BAD_HEADERS;
+    };
+    if !valid(in authority) {
         return BAD_HEADERS;
     }
     if x.service != Service::ArrowLogs
@@ -1608,7 +1611,7 @@ fn submit_request(
     if x.authority.try_get(0) == Option::None {
         return BAD_STATE;
     }
-    if x.call.status != UNSET {
+    if x.call.status.is_some() {
         x.retired = true;
         return RECONNECT;
     }
@@ -1643,7 +1646,7 @@ fn submit_request(
     if queued == OK {
         x.waiting = true;
         x.batch_id = x.call.pending.try_get(0).unwrap_or(0);
-        x.status_code = UNSET;
+        x.status_code = Option::None;
         x.status_message.clear();
     } else if queued != WAIT_CREDIT {
         x.retired = true;
@@ -1692,15 +1695,15 @@ pub fn exchange_poll(
     x.waiting = false;
     if result != OK {
         x.retired = true;
-        if result == STREAM_CLOSED && x.call.status != OK && x.call.status != UNSET {
+        if result == STREAM_CLOSED && x.call.status.is_some() && x.call.status != Option::Some(OK) {
             return RPC_ERROR;
         }
         return result;
     }
-    x.status_code = widen_u64(wrapping_u32(code));
+    x.status_code = Option::Some(widen_u64(wrapping_u32(code)));
     x.status_message.extend(in x.call.message[start..end]);
-    x.retired = x.status_code != OK
-        || x.call.status != UNSET
+    x.retired = x.status_code != Option::Some(OK)
+        || x.call.status.is_some()
         || x.call.body.try_get(0) != Option::None;
     OK
 }
@@ -1793,9 +1796,9 @@ pub fn exchange_flush(
 }
 
 pub fn exchange_retryable(in x: Exchange) -> bool {
-    x.status_code == wrapping_u64(RESOURCE_EXHAUSTED)
-        || x.status_code == wrapping_u64(UNAVAILABLE)
-        || x.status_code == DEADLINE_EXCEEDED
+    x.status_code == Option::Some(wrapping_u64(RESOURCE_EXHAUSTED))
+        || x.status_code == Option::Some(wrapping_u64(UNAVAILABLE))
+        || x.status_code == Option::Some(DEADLINE_EXCEEDED)
 }
 
 // Call only after replacing the underlying TLS connection. Preserve the last
@@ -1983,7 +1986,7 @@ fn finish(
         at = end;
     }
     c.reset_table = false;
-    c.status = status;
+    c.status = Option::Some(status);
     c.half_closed = true;
     OK
 }
@@ -2134,8 +2137,8 @@ pub fn call_replying(in c: Call) -> bool {
     c.reply_started
 }
 
-// The stream's gRPC status once trailers arrive or are queued, else `UNSET`.
-pub fn call_grpc_status(in c: Call) -> u64 {
+// The stream's gRPC status once trailers arrive or are queued.
+pub fn call_grpc_status(in c: Call) -> Option[u64] {
     c.status
 }
 
@@ -2144,7 +2147,7 @@ pub fn call_flushed(in c: Call) -> bool {
     c.offset == c.unsent.len() && c.control.is_empty()
 }
 
-pub fn exchange_status_code(in x: Exchange) -> u64 {
+pub fn exchange_status_code(in x: Exchange) -> Option[u64] {
     x.status_code
 }
 
@@ -2160,10 +2163,10 @@ pub fn exchange_retired(in x: Exchange) -> bool {
 
 // The status the peer ended the stream with, when it is not OK.
 pub fn exchange_refusal(in x: Exchange) -> Option[u64] {
-    if x.call.status == OK || x.call.status == UNSET {
+    if x.call.status == Option::Some(OK) {
         Option::None
     } else {
-        Option::Some(x.call.status)
+        x.call.status
     }
 }
 
