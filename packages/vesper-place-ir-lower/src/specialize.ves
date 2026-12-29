@@ -345,8 +345,11 @@ fn forwards_only(inout l: L, fi: u64, k: u64, inout seen: ChunkSeq[Visit]) -> bo
         if node.kind != X_CALL {
             continue;
         }
+        // A copy rewrites one use in a call, so a second one would be left
+        // naming the parameter it drops.
+        let mut here: u64 = 0;
         if names_param(in l, node.a, param.name) {
-            followed = inc(followed);
+            here = inc(here);
         }
         let inner = direct_callee(in l, node, in locals);
         for j in 0..node.n {
@@ -354,9 +357,13 @@ fn forwards_only(inout l: L, fi: u64, k: u64, inout seen: ChunkSeq[Visit]) -> bo
                 if inner == NONE64 || !forwards_only(inout l, inner, j, inout seen) {
                     return false;
                 }
-                followed = inc(followed);
+                here = inc(here);
             }
         }
+        if here > 1 {
+            return false;
+        }
+        followed = add(followed, here);
     }
     uses == followed
 }
@@ -2107,6 +2114,33 @@ fn forwarded_under_handler(in l: L, fi: u64, k: u64) -> (u64, u64, u32) {
     none
 }
 
+// Whether the closure body at `body` reads, without capturing it, a name that
+// `bound` holds: moved where those names are bound, it would read them instead.
+fn reads_shadowed(
+    in l: L,
+    body: u64,
+    in captures: Slice[Capture],
+    in bound: ChunkSeq[u32],
+) -> bool {
+    let nodes = nodes_of(in l, body);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_NAME || !has_name(in bound, n32(node.a)) {
+            continue;
+        }
+        let mut captured = false;
+        for i in 0..captures.len() {
+            if let Option::Some(capture) = captures.try_get(i) {
+                captured = captured || capture.name == n32(node.a);
+            }
+        }
+        if !captured {
+            return true;
+        }
+    }
+    false
+}
+
 // Moves the closure literal at `value`, argument `k` of the call at `id`, into
 // its callee when the callee only passes it on, under a handler, to a function
 // that takes it into a handler of its own: the callee is expanded nowhere else,
@@ -2138,6 +2172,9 @@ fn pass_on(
     }
     let mut captures = ChunkSeq::new[Capture]();
     if !closure_captures_of(inout l, from, value, lent, in locals, inout captures) {
+        return false;
+    }
+    if reads_shadowed(in l, literal.c, in captures.as_slice(), in bound) {
         return false;
     }
     let ty = l.ctx.world.expr_type(literal.s0, literal.s1);
@@ -2835,7 +2872,9 @@ fn lift_called_closure(inout l: L, from: FnR, closure: NamedClosure, in locals: 
         }
     }
     let mut captures = ChunkSeq::new[Capture]();
-    if !closure_captures_of(inout l, from, closure.literal, true, in locals, inout captures) {
+    // A closure in a handler clause captures what the clause binds too.
+    let held = all_bindings(in l, from);
+    if !closure_captures_of(inout l, from, closure.literal, true, in held, inout captures) {
         return;
     }
     let target = Target {

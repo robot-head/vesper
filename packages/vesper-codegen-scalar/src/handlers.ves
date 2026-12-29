@@ -1421,7 +1421,7 @@ impl Gen {
         // function's while the graph is planned, so its reads move them as the
         // walk does.
         let mut owned: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if !self.body_drop_slots(f, in h, inout owned) {
+        if !self.body_drop_slots(fi, in h, inout owned) {
             owned.clear();
         }
         // A handled body or clause shares its captures with its function, and a
@@ -1619,6 +1619,61 @@ impl Gen {
     fn handler_moves_at(in self, i: InstRow) -> u64 {
         let aliases = self.program.op(add(i.a, HANDLE_ALIASES));
         add(add(i.a, inc(HANDLE_ALIASES)), aliases *% PAIR_WORDS)
+    }
+
+    // The locals of graph `gi` that a sink read moves in a clause of one of
+    // its handlers. A clause works on a copy of a capture, so the local's
+    // drop slot stays full and must not free what the clause consumed. With
+    // `all`, the moves of the graph's own reads and closures count too.
+    pub fn handler_clause_moves(inout self, gi: u64, all: bool, inout names: ChunkSeq[u64]) {
+        if gi == NO_GRAPH || gi >= self.program.fn_count() {
+            return;
+        }
+        let f = self.program.function(gi);
+        let mut hk: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let i = self.program.inst(x);
+                if all && i.op == Op::Read && self.program.op(add(i.a, 2)) == PASS_SINK {
+                    names.push(self.program.op(i.a));
+                }
+                if all && i.op == Op::Closure {
+                    let mut taken: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    if self.body_closure_owned(f, x, inout taken) {
+                        names.extend(in taken.as_slice());
+                    }
+                }
+                if i.op != Op::Handle {
+                    continue;
+                }
+                let r = self.handler_row(gi, hk);
+                hk = inc(hk);
+                if r == NONE64 {
+                    continue;
+                }
+                let h = self.handler(r);
+                let mut moved: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                self.handler_clause_moves(h.body, all, inout moved);
+                self.handler_clause_moves(h.ret_graph, true, inout moved);
+                for j in 0..h.op_n {
+                    let graph = self.handler_op(add(h.op_a, j)).graph;
+                    self.handler_clause_moves(graph, true, inout moved);
+                }
+                let na = self.program.op(add(i.a, HANDLE_ALIASES));
+                for m in 0..moved.len() {
+                    let mut outer = u64_at(in moved, m);
+                    for k in 0..na {
+                        let at = add(add(i.a, inc(HANDLE_ALIASES)), k *% PAIR_WORDS);
+                        if self.program.op(at) == u64_at(in moved, m) {
+                            outer = self.program.op(inc(at));
+                        }
+                    }
+                    names.push(outer);
+                }
+            }
+        }
     }
 
     // `Op::Handle` (#2657): `INST_HANDLE`'s words after its header. The

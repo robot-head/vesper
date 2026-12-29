@@ -1581,26 +1581,61 @@ fn drop_handler(inout l.{ast}: L, id: u64) {
     let _ = l.ast.exs.try_set(id, block);
 }
 
-// Whether every expression that names the function `fi` calls it, in the
-// handled body `root` or in a `reached` function.
+// For each `reached` function, whether its original goes: every expression
+// that names it calls it, in the handled body `root` or in a function whose
+// original goes too. A method stays, and so, under `exports_all`, does a
+// function no rewrite requires to move.
 fn called_only_from(
     in l: L,
     root: u64,
     in locals: ChunkSeq[u32],
     in reached: Slice[Reached],
-    fi: u64,
-) -> bool {
-    let nodes = nodes_of(in l, root);
-    let mut calls = calls_of(in l, in nodes, in locals, fi);
+    exports_all: bool,
+) -> ChunkSeq[bool] {
+    let mut leaving = ChunkSeq::new[bool]();
+    let mut named = ChunkSeq::new[u64]();
     for i in 0..reached.len() {
+        let mut may = false;
+        let mut times: u64 = 0;
         if let Option::Some(row) = reached.try_get(i) {
-            let g = l.ast.function(row.function);
-            let inner = bound_names(in l, g);
-            let body = nodes_of(in l, g.body);
-            calls = add(calls, calls_of(in l, in body, in inner, fi));
+            let name = l.ast.function(row.function).name;
+            may = row.moved || (!exports_all && !method_name(in l, name));
+            times = times_named(in l, name);
+        }
+        leaving.push(may);
+        named.push(times);
+    }
+    let nodes = nodes_of(in l, root);
+    // A function that stays takes its callees' originals with it.
+    let mut settled = false;
+    while !settled {
+        settled = true;
+        for i in 0..reached.len() {
+            guard let Option::Some(row) = reached.try_get(i) else {
+                continue;
+            };
+            if leaving.try_get(i) != Option::Some(true) {
+                continue;
+            }
+            let mut calls = calls_of(in l, in nodes, in locals, row.function);
+            for j in 0..reached.len() {
+                if leaving.try_get(j) != Option::Some(true) {
+                    continue;
+                }
+                if let Option::Some(caller) = reached.try_get(j) {
+                    let g = l.ast.function(caller.function);
+                    let inner = bound_names(in l, g);
+                    let body = nodes_of(in l, g.body);
+                    calls = add(calls, calls_of(in l, in body, in inner, row.function));
+                }
+            }
+            if calls != u64_at(in named, i) {
+                let _set = leaving.try_set(i, false);
+                settled = false;
+            }
         }
     }
-    calls == times_named(in l, l.ast.function(fi).name)
+    leaving
 }
 
 // How many calls among `nodes` name the function `fi`.
@@ -1632,7 +1667,7 @@ fn lends(in l: L, index: u64) -> bool {
 // Rewrites the handler at `id`, in function `from`, when a function it reaches
 // calls itself or expands widely, or an operation lends an argument, and every
 // part of it has a shape the rewrite takes.
-fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
+fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_all: bool) {
     let at = l.ast.ex(id);
     let h = l.ast.handler(at.a);
     if h.label != 0 || h.arg_ty_count != 0 || h.move_count != 0 {
@@ -1710,20 +1745,15 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
     // calls rewritten here may name it. Any other function that only they name
     // is moved too: an original left behind still names what it calls, which
     // keeps a later handler from rewriting those. A method stays, since a
-    // vtable may name it.
+    // vtable may name it, and so does every function a library may export.
+    let leaving = called_only_from(in l, h.body, in locals, in reached.as_slice(), exports_all);
     for i in 0..reached.len() {
         if let Option::Some(row) = reached.try_get(i) {
-            let only = called_only_from(
-                in l,
-                h.body,
-                in locals,
-                in reached.as_slice(),
-                row.function,
-            );
+            let only = leaving.try_get(i) == Option::Some(true);
             if row.moved && !only {
                 return;
             }
-            if only && !row.moved && !method_name(in l, l.ast.function(row.function).name) {
+            if only && !row.moved {
                 let _set = reached.try_set(
                     i,
                     Reached { function: row.function, name: row.name, moved: true },
@@ -1850,8 +1880,12 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
 // the program runs names: none is reached from `main`, the constants, the
 // methods or the synthesized functions, the last two counting as reached since
 // a call or a vtable names them by type. Such a function is never compiled, and its calls would keep a handler
-// from being rewritten. A library has no `main`, and keeps every function.
-fn drop_unreached(inout l: L) {
+// from being rewritten. A library (`exports_all`), or a program with no `main`,
+// keeps every function.
+fn drop_unreached(inout l: L, exports_all: bool) {
+    if exports_all {
+        return;
+    }
     let entry = l.ctx.names.lookup(in ENTRY_NAME.as_bytes());
     if entry == NONE32 || l.ast.fn_index(entry) == NONE64 {
         return;
@@ -1905,8 +1939,10 @@ fn drop_unreached(inout l: L) {
 
 // Rewrites the handlers of the source functions whose handled bodies reach a
 // recursive function.
-pub fn copy_handled_recursion(inout l: L) {
-    drop_unreached(inout l);
+// With `exports_all`, a library build, a caller outside the program may name
+// any function, so none is removed.
+pub fn copy_handled_recursion(inout l: L, exports_all: bool) {
+    drop_unreached(inout l, exports_all);
     // A rewrite adds functions, which hold the handlers it moved.
     let mut fi: u64 = 0;
     while fi < l.ast.fns.len() {
@@ -1919,7 +1955,7 @@ pub fn copy_handled_recursion(inout l: L) {
         for n in 0..nodes.len() {
             let id = u64_at(in nodes, n);
             if l.ast.ex(id).kind == X_HANDLE {
-                copy_under(inout l, f, id, in nodes);
+                copy_under(inout l, f, id, in nodes, exports_all);
             }
         }
     }
