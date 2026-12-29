@@ -76,11 +76,11 @@ use super::run::{
 
 const EXTRACT_SCHEMA: Str = "vesper.verify-extract/1";
 const MODEL_FILE: Str = "VesperExtract.lean";
-const MODEL_ARTIFACT: Str = "VesperExtract.olean";
+pub const MODEL_ARTIFACT: Str = "VesperExtract.olean";
 // The artifact name kept when the extraction stores nothing.
 const NO_ARTIFACT: Str = "";
-const MODEL_NAME: Str = "VesperExtract";
-const WITNESS_THEOREM: Str = "VesperVerify.model_verified";
+pub const MODEL_NAME: Str = "VesperExtract";
+pub const WITNESS_THEOREM: Str = "VesperVerify.model_verified";
 const WITNESS_SOURCE: Str = "\nnamespace VesperVerify\ntheorem model_verified : True := trivial\nend VesperVerify\n";
 const PROOF_MARKER: Str = "-- proof";
 const OMITTED_MARKER: Str = "-- omitted";
@@ -515,6 +515,10 @@ pub struct Certificate {
     pub bundle: ChunkSeq[u8],
     pub artifact: ChunkSeq[u8],
     pub options: Strs,
+    pub audit: ChunkSeq[u8],
+    pub model_bytes: u64,
+    pub proofs_bytes: u64,
+    pub for_codex: bool,
     pub json: bool,
 }
 
@@ -524,8 +528,39 @@ pub fn certificate_new() -> Certificate {
         bundle: ChunkSeq::new[u8](),
         artifact: ChunkSeq::new[u8](),
         options: strs_new(),
+        audit: ChunkSeq::new[u8](),
+        model_bytes: 0,
+        proofs_bytes: 0,
+        for_codex: false,
         json: false,
     }
+}
+
+// The ordered field list is shared with Codex when it checks the receipt.
+pub fn certificate_options(
+    in allowed: Strs,
+    in model_hash: Slice[u8],
+    in version: Slice[u8],
+    in proofs_hash: Slice[u8],
+    in source_hash: Slice[u8],
+    in theorems: Strs,
+) -> Strs {
+    let mut options = strs_new();
+    let policy = csv(in allowed);
+    let selected = csv(in theorems);
+    push(inout options, in "allowed_axioms".as_bytes());
+    push(inout options, in policy.as_slice());
+    push(inout options, in "lean_model_blake3".as_bytes());
+    push(inout options, in model_hash);
+    push(inout options, in "lean_version".as_bytes());
+    push(inout options, in version);
+    push(inout options, in "proofs_blake3".as_bytes());
+    push(inout options, in proofs_hash);
+    push(inout options, in "source_blake3".as_bytes());
+    push(inout options, in source_hash);
+    push(inout options, in "theorems".as_bytes());
+    push(inout options, in selected.as_slice());
+    options
 }
 
 fn csv(in names: Strs) -> ChunkSeq[u8] {
@@ -757,7 +792,16 @@ fn in_stage(
     };
     let mut a = Au { failed: false, err: ChunkSeq::new[u8]() };
     let storing = !o.store.is_empty();
-    let retain = if storing { MODEL_ARTIFACT } else { NO_ARTIFACT };
+    // The internal compilation witness says nothing about a documented
+    // function. Only publish full models with selected proofs to Codex.
+    cert.for_codex = cert.for_codex
+        && count(in sec.omitted) == 0
+        && (o.has_proofs || count(in o.theorems) != 0 || count(in o.cp_keys) != 0);
+    let retain = if storing || cert.for_codex {
+        MODEL_ARTIFACT
+    } else {
+        NO_ARTIFACT
+    };
     let audited = audit_retaining(inout a, in options, id(), in retain, inout cert.artifact);
     if a.failed {
         f = failure(KERNEL, in a.err.as_slice());
@@ -772,28 +816,25 @@ fn in_stage(
     } else {
         ChunkSeq::new[u8]()
     };
-    if storing {
+    if storing || cert.for_codex {
         if cert.artifact.is_empty() {
             f = failure_str(STORE, in "missing audited .olean artifact");
             return none;
         }
-        cert.json = o.json;
+        cert.json = storing && o.json;
         cert.path = seq(in o.store.as_slice());
         cert.bundle = seq(in bundle.as_slice());
-        let allowed = csv(in options.allowed);
-        let selected = csv(in options.theorems);
-        push(inout cert.options, in "allowed_axioms".as_bytes());
-        push(inout cert.options, in allowed.as_slice());
-        push(inout cert.options, in "lean_model_blake3".as_bytes());
-        push(inout cert.options, in model_hash.as_slice());
-        push(inout cert.options, in "lean_version".as_bytes());
-        push(inout cert.options, in audited.version.as_slice());
-        push(inout cert.options, in "proofs_blake3".as_bytes());
-        push(inout cert.options, in proofs_hash.as_slice());
-        push(inout cert.options, in "source_blake3".as_bytes());
-        push(inout cert.options, in source_hash.as_slice());
-        push(inout cert.options, in "theorems".as_bytes());
-        push(inout cert.options, in selected.as_slice());
+        cert.audit = seq(in audited.json.as_slice());
+        cert.model_bytes = extracted.len();
+        cert.proofs_bytes = proofs_text.len();
+        cert.options = certificate_options(
+            in options.allowed,
+            in model_hash.as_slice(),
+            in audited.version.as_slice(),
+            in proofs_hash.as_slice(),
+            in source_hash.as_slice(),
+            in options.theorems,
+        );
     }
     if o.emit_lean {
         let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();

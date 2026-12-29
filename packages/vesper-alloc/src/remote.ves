@@ -1,0 +1,145 @@
+//! Remote frees for worker-owned slabs. Each source worker has one
+//! bounded mailbox per destination. Only the destination touches its
+//! free lists. A producer keeps the entire batch when posting fails.
+use self::records::MAX_U64;
+use self::shard::{REMOTE_BATCH, ShardSlab, SlabKey};
+use self::slab::SHARDED_MAX_SHARDS;
+
+const EMPTY: u64 = 0;
+const BUSY: u64 = MAX_U64;
+const KEY_WORDS: u64 = 2;
+const CACHE_LINE_WORDS: u64 = 8;
+// Leave a whole line from the last key to the next worker's control
+// word. Adjacent writers never share a line, even for an unaligned base.
+const MAILBOX_WORDS: u64 = CACHE_LINE_WORDS + REMOTE_BATCH * KEY_WORDS;
+
+pub struct SlabInbox {
+    heap: u64,
+    owner: u64,
+    workers: u64,
+    words: ChunkSeq[Atomic[u64]],
+}
+
+pub copy struct Returned {
+    released: u64,
+    rejected: u64,
+}
+
+pub fn slab_inbox(in slab: ShardSlab, workers: u64) -> Option[SlabInbox] {
+    if slab.owner >= workers || workers > SHARDED_MAX_SHARDS {
+        return Option::None;
+    }
+    let length = workers *% MAILBOX_WORDS;
+    let mut words = ChunkSeq::with_capacity[Atomic[u64]](length);
+    for _ in 0..length {
+        words.push(Atomic::new(EMPTY));
+    }
+    Option::Some(SlabInbox { heap: slab.heap, owner: slab.owner, workers, words })
+}
+
+impl SlabInbox {
+    fn claim(in self, base: u64, expected: u64) -> bool {
+        match self.words.try_get(base) {
+            Option::None => false,
+            Option::Some(state) =>
+                match state.compare_exchange(
+                    expected,
+                    BUSY,
+                    MemoryOrder::Acquire,
+                    MemoryOrder::Relaxed,
+                )
+            {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            },
+        }
+    }
+
+    fn publish(in self, base: u64, count: u64) {
+        if let Option::Some(state) = self.words.try_get(base) {
+            state.store(count, MemoryOrder::Release);
+        }
+    }
+
+    fn put(in self, at: u64, word: u64) {
+        if let Option::Some(cell) = self.words.try_get(at) {
+            cell.store(word, MemoryOrder::Relaxed);
+        }
+    }
+
+    fn word(in self, at: u64) -> u64 {
+        match self.words.try_get(at) {
+            Option::Some(cell) => cell.load(MemoryOrder::Relaxed),
+            Option::None => EMPTY,
+        }
+    }
+
+    /// Transfer up to one batch without waiting for the destination.
+    /// Once published, keys must not be used again by the source worker.
+    pub fn post(in self, worker: u64, in keys: Slice[SlabKey]) -> bool {
+        if worker == self.owner
+            || worker >= self.workers
+            || keys.is_empty()
+            || keys.len() > REMOTE_BATCH
+        {
+            return false;
+        }
+        let base = worker *% MAILBOX_WORDS;
+        if !self.claim(base, EMPTY) {
+            return false;
+        }
+        let mut at = base +% 1;
+        for i in 0..keys.len() {
+            let Option::Some(key) = keys.try_get(i) else {
+                self.publish(base, EMPTY);
+                return false;
+            };
+            if key.owner != self.owner || key.heap != self.heap {
+                self.publish(base, EMPTY);
+                return false;
+            }
+            self.put(at, key.slot);
+            self.put(at +% 1, key.generation);
+            at = at +% KEY_WORDS;
+        }
+        // The count publishes the entire batch. No partially written
+        // key can be observed, even on a failed or concurrent post.
+        self.publish(base, keys.len());
+        true
+    }
+
+    /// Drain each worker at most once. Recheck generation at the owner
+    /// before following a key so a delayed duplicate cannot free a reuse.
+    pub fn receive(in self, inout slab: ShardSlab) -> Option[Returned] {
+        if slab.heap != self.heap || slab.owner != self.owner {
+            return Option::None;
+        }
+        let mut released: u64 = 0;
+        let mut rejected: u64 = 0;
+        for worker in 0..self.workers {
+            let base = worker *% MAILBOX_WORDS;
+            let count = self.word(base);
+            if count == EMPTY || count > REMOTE_BATCH || !self.claim(base, count) {
+                continue;
+            }
+            let mut at = base +% 1;
+            for _ in 0..count {
+                let key = SlabKey {
+                    heap: self.heap,
+                    owner: self.owner,
+                    slot: self.word(at),
+                    generation: self.word(at +% 1),
+                };
+                if slab.free(worker, key) {
+                    released = released +% 1;
+                } else {
+                    rejected = rejected +% 1;
+                }
+                at = at +% KEY_WORDS;
+            }
+            self.publish(base, EMPTY);
+        }
+        let _ = slab.drain_remote();
+        Option::Some(Returned { released, rejected })
+    }
+}

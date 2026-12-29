@@ -13,6 +13,7 @@ use @vesper-std/sugar::guard;
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/ast::{Ast, FnNode, list_at, list_len, none, type_at, type_name};
 use @vesper/ast::lower::lower_source;
+use @vesper/check-data::util::ORIGIN_AT_SEPARATOR;
 use @vesper/chroma-kit::ansi::{DiagnosticSpan, color_diagnostic_mapped};
 use @vesper/diagnostics::{Caps, Failure, Res, Sizes, Totals, prepare_check, terminal};
 use @vesper/driver::remap_diagnostics_stream;
@@ -57,12 +58,10 @@ pub fn source_has_pub_fn(in source: Str) -> bool {
 // The spelling of a tensor type.
 const TENSOR_TYPE: Str = "Tensor[";
 
-// The package checker resolves erased receivers and the lifetime of a
-// borrowed sequence inside another collection. Avoid reparsing other files.
-pub fn source_needs_package_checker(in source: Slice[u8], wasm: bool) -> bool {
-    if !(wasm && has_bytes(in source, in "ChunkSeq".as_bytes()))
-        && !(has_bytes(in source, in "dyn".as_bytes())
-            && has_bytes(in source, in "Stream".as_bytes()))
+// The package checker resolves erased receivers, so a verified build of
+// erased streams leaves its check to it. Avoid reparsing other files.
+pub fn source_needs_package_checker(in source: Slice[u8]) -> bool {
+    if !(has_bytes(in source, in "dyn".as_bytes()) && has_bytes(in source, in "Stream".as_bytes()))
     {
         return false;
     }
@@ -70,31 +69,7 @@ pub fn source_needs_package_checker(in source: Slice[u8], wasm: bool) -> bool {
         return false;
     };
     let lowered = lower_source(in text.as_str());
-    lowered.p.d.code.is_empty()
-        && (needs_stream_checker(in lowered.ast) || wasm && has_nested_sequence(in lowered.ast))
-}
-
-fn has_nested_sequence(in ast: Ast) -> bool {
-    if let Option::Some(seq) = ast.names.lookup(in "ChunkSeq") {
-        let slice = match ast.names.lookup(in "Slice") {
-            Option::Some(s) => s.id(),
-            Option::None => none(),
-        };
-        for i in 0..ast.params.len() {
-            if let Option::Some(param) = ast.params.at(i) {
-                let outer = type_name(in ast, param.ty);
-                if outer != none() && (outer == seq.id() || outer == slice) {
-                    let args = type_at(in ast, param.ty).b;
-                    if list_len(in ast, args) == 1
-                        && type_name(in ast, list_at(in ast, args, 0)) == seq.id()
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    lowered.p.d.code.is_empty() && needs_stream_checker(in lowered.ast)
 }
 
 pub fn needs_stream_checker(in ast: Ast) -> bool {
@@ -849,6 +824,18 @@ pub fn report_function_failure(
     dawn: bool,
 ) -> ChunkSeq[u8] {
     let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // The name, then optionally a 0 and the byte of the refused instruction.
+    let mut name_len = function_name.len();
+    let mut at: u64 = 0;
+    for k in 0..function_name.len() {
+        let byte = function_name.try_get(k).unwrap_or(0);
+        if name_len < function_name.len() {
+            at = (at *% DECIMAL_RADIX) +% widen_u64(byte -% DIGIT_ZERO);
+        } else if byte == ORIGIN_AT_SEPARATOR {
+            name_len = k;
+        }
+    }
+    let function_name = function_name[0..name_len];
     if function_name.is_empty() || source.len() > HARD_SOURCE_BYTES {
         return fields;
     }
@@ -871,7 +858,11 @@ pub fn report_function_failure(
                 if origin < source.len() {
                     return fields;
                 }
-                origin = widen_u64(function.start);
+                origin = if at > widen_u64(function.start) && at < widen_u64(function.end) {
+                    at
+                } else {
+                    widen_u64(function.start)
+                };
             }
         }
     }

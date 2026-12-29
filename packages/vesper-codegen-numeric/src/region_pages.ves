@@ -1,0 +1,389 @@
+//! Virtual storage for a native region. The payload, slots and marks
+//! each grow inside a fixed reservation. Only their used prefixes are
+//! accessible. The Vesper compiler can run on a different OS.
+use @vesper/cranelift-native::api::{
+    Block,
+    Builder,
+    FuncId,
+    Module,
+    Value,
+    append_block_param,
+    block_param,
+    builder_new,
+    call_conv_default,
+    cc_eq,
+    cc_ne,
+    cc_uge,
+    cc_ult,
+    create_block,
+    declare_function,
+    ins_band_imm,
+    ins_brif0,
+    ins_iadd,
+    ins_iadd_imm,
+    ins_icmp,
+    ins_icmp_imm,
+    ins_iconst,
+    ins_isub,
+    ins_jump,
+    ins_jump0,
+    ins_load,
+    ins_return1,
+    ins_store,
+    ins_umin,
+    linkage_import,
+    mem_trusted,
+    sig_new,
+    sig_param,
+    sig_return,
+    switch_to_block,
+    ty_i32,
+    ty_i64,
+    vals1,
+    vals2,
+    vals3,
+};
+use @vesper/cranelift-native::module::{FORMAT_COFF, FORMAT_MACHO};
+use @vesper/place-ir::region_pages::{
+    DARWIN_MADV_FREE,
+    DARWIN_PRIVATE_ANON,
+    GUARD,
+    LINUX_MADV_FREE,
+    LINUX_PRIVATE_ANON_NORESERVE,
+    MAP_FAILED,
+    MEM_COMMIT,
+    MEM_RELEASE,
+    MEM_RESERVE,
+    MEM_RESET,
+    NO_FILE,
+    PAGE_NOACCESS,
+    PAGE_READWRITE,
+    PROT_NONE,
+    PROT_READ_WRITE,
+};
+use self::rt::{rt_call, rt_call1, rt_entry, rt_finish, rt_k, rt_local, rt_sig, vals4};
+
+// Each range in a region record is a (base, accessible bytes) pair.
+// The growth granule is also a multiple of every supported page size.
+const BASE: i32 = 0;
+const ACCESSIBLE: i32 = 8;
+
+const GROW_PARAMS: u32 = 3;
+const ADDRESS: u32 = 0;
+const LIMIT: u32 = 1;
+const REQUIRED: u32 = 2;
+
+pub copy struct PageFunctions {
+    windows: bool,
+    darwin: bool,
+    reserve: FuncId,
+    protect: FuncId,
+    release: FuncId,
+    advise: FuncId,
+    grow: FuncId,
+}
+
+// The OS calls all start with an address and length. The remaining
+// parameters are C ints, followed only for mmap by the file offset.
+// Match the signatures of @vesper/vm-sys in modules using both paths.
+fn system_function(
+    inout m.{config.cc, raw}: Module,
+    in name: Str,
+    ints: u32,
+    offset: bool,
+    address: bool,
+) -> FuncId {
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
+    sig_param(inout m, sig, ty_i64());
+    for _ in 0..ints {
+        sig_param(inout m, sig, ty_i32());
+    }
+    if offset {
+        sig_param(inout m, sig, ty_i64());
+    }
+    sig_return(inout m, sig, if address { ty_i64() } else { ty_i32() });
+    declare_function(inout m, in name.as_bytes(), linkage_import(), sig)
+}
+
+pub fn page_functions(inout m.{config.cc, config.format, raw}: Module) -> PageFunctions {
+    let windows = m.config.format == FORMAT_COFF;
+    let darwin = m.config.format == FORMAT_MACHO;
+    let grow = rt_local(inout m, in "vesper_region_grow_pages".as_bytes(), GROW_PARAMS, true);
+    if windows {
+        let alloc = system_function(inout m, in "VirtualAlloc", 2, false, true);
+        let release = system_function(inout m, in "VirtualFree", 1, false, false);
+        PageFunctions {
+            windows,
+            darwin,
+            reserve: alloc,
+            protect: alloc,
+            release,
+            advise: alloc,
+            grow,
+        }
+    } else {
+        let reserve = system_function(inout m, in "mmap", 3, true, true);
+        let protect = system_function(inout m, in "mprotect", 1, false, false);
+        let release = system_function(inout m, in "munmap", 0, false, false);
+        let advise = system_function(inout m, in "madvise", 1, false, false);
+        PageFunctions { windows, darwin, reserve, protect, release, advise, grow }
+    }
+}
+
+pub fn define_pages(inout m: Module) -> Option[PageFunctions] {
+    let functions = page_functions(inout m);
+    let sig = rt_sig(inout m, GROW_PARAMS, true);
+    let mut b = match builder_new(in m, sig) {
+        Some(b) => b,
+        None => return None,
+    };
+    let entry = rt_entry(inout b, false);
+    let pair = block_param(inout b, entry, ADDRESS);
+    let bytes = block_param(inout b, entry, LIMIT);
+    let need = block_param(inout b, entry, REQUIRED);
+    grow_pages(inout b, in m, functions, pair, bytes, need);
+    if !rt_finish(inout m, functions.grow, sink b) {
+        return None;
+    }
+    Some(functions)
+}
+
+fn flag(inout b.{raw}: Builder, value: u64) -> Value {
+    ins_iconst(inout b, ty_i32(), wrapping_i64(value))
+}
+
+fn reserve(
+    inout b.{raw}: Builder,
+    in m: Module,
+    vm: PageFunctions,
+    bytes: Value,
+    failed: Block,
+) -> Value {
+    let zero = rt_k(inout b, 0);
+    let total = ins_iadd_imm(inout b, bytes, wrapping_i64(GUARD +% GUARD));
+    let raw = if vm.windows {
+        let flags = flag(inout b, MEM_RESERVE);
+        let prot = flag(inout b, PAGE_NOACCESS);
+        let args = vals4(zero, total, flags, prot);
+        rt_call1(inout b, in m, vm.reserve, in args.as_slice())
+    } else {
+        let prot = flag(inout b, PROT_NONE);
+        let flags = flag(
+            inout b,
+            if vm.darwin {
+                DARWIN_PRIVATE_ANON
+            } else {
+                LINUX_PRIVATE_ANON_NORESERVE
+            },
+        );
+        let fd = flag(inout b, NO_FILE);
+        let mut args = vals4(zero, total, prot, flags);
+        args.push(fd.id);
+        args.push(zero.id);
+        rt_call1(inout b, in m, vm.reserve, in args.as_slice())
+    };
+    let invalid = if vm.windows {
+        0
+    } else {
+        wrapping_i64(MAP_FAILED)
+    };
+    let bad = ins_icmp_imm(inout b, cc_eq(), raw, invalid);
+    let ready = create_block(inout b);
+    ins_brif0(inout b, bad, failed, ready);
+    switch_to_block(inout b, ready);
+    ins_iadd_imm(inout b, raw, wrapping_i64(GUARD))
+}
+
+fn unmap(inout b.{raw}: Builder, in m: Module, vm: PageFunctions, base: Value, bytes: Value) {
+    let raw = ins_iadd_imm(inout b, base, wrapping_i64(0 -% GUARD));
+    if vm.windows {
+        let zero = rt_k(inout b, 0);
+        let flags = flag(inout b, MEM_RELEASE);
+        let args = vals3(raw, zero, flags);
+        rt_call(inout b, in m, vm.release, in args.as_slice());
+    } else {
+        let total = ins_iadd_imm(inout b, bytes, wrapping_i64(GUARD +% GUARD));
+        let args = vals2(raw, total);
+        rt_call(inout b, in m, vm.release, in args.as_slice());
+    }
+}
+
+fn protect(
+    inout b.{raw}: Builder,
+    in m: Module,
+    vm: PageFunctions,
+    base: Value,
+    len: Value,
+) -> Value {
+    if vm.windows {
+        let commit = flag(inout b, MEM_COMMIT);
+        let prot = flag(inout b, PAGE_READWRITE);
+        let args = vals4(base, len, commit, prot);
+        let result = rt_call1(inout b, in m, vm.protect, in args.as_slice());
+        ins_icmp(inout b, cc_ne(), base, result)
+    } else {
+        let prot = flag(inout b, PROT_READ_WRITE);
+        let args = vals3(base, len, prot);
+        let result = rt_call1(inout b, in m, vm.protect, in args.as_slice());
+        ins_icmp_imm(inout b, cc_ne(), result, 0)
+    }
+}
+
+// A tiled descriptor sits in the first granule of a single mapping.
+// The hot and cold ranges that follow grow independently in that mapping.
+pub fn reserve_header(
+    inout b.{raw}: Builder,
+    in m: Module,
+    vm: PageFunctions,
+    total: Value,
+    failed: Block,
+) -> Value {
+    let base = reserve(inout b, in m, vm, total, failed);
+    let size = rt_k(inout b, wrapping_i64(GUARD));
+    let bad = protect(inout b, in m, vm, base, size);
+    let rollback = create_block(inout b);
+    let ready = create_block(inout b);
+    ins_brif0(inout b, bad, rollback, ready);
+    switch_to_block(inout b, rollback);
+    unmap(inout b, in m, vm, base, total);
+    ins_jump0(inout b, failed);
+    switch_to_block(inout b, ready);
+    base
+}
+
+pub fn round_up(inout b.{raw}: Builder, n: Value) -> Value {
+    let end = ins_iadd_imm(inout b, n, wrapping_i64(GUARD) -% 1);
+    ins_band_imm(inout b, end, wrapping_i64(0 -% GUARD))
+}
+
+// Grow a prefix of a reservation without moving existing storage.
+// A first commit failure releases the reservation. No later failure
+// changes the base or the previously committed prefix.
+fn grow_pages(
+    inout b.{raw}: Builder,
+    in m: Module,
+    vm: PageFunctions,
+    pair: Value,
+    limit: Value,
+    need: Value,
+) {
+    let old = ins_load(inout b, ty_i64(), mem_trusted(), pair, BASE);
+    let high = ins_load(inout b, ty_i64(), mem_trusted(), pair, ACCESSIBLE);
+    let mapped = create_block(inout b);
+    let fresh = create_block(inout b);
+    let failed = create_block(inout b);
+    let rollback = create_block(inout b);
+    let success = create_block(inout b);
+    append_block_param(inout b, mapped, ty_i64());
+    let previous = vals1(old);
+    let init = create_block(inout b);
+    ins_brif0(inout b, old, init, fresh);
+    switch_to_block(inout b, init);
+    ins_jump(inout b, mapped, in previous.as_slice());
+    switch_to_block(inout b, fresh);
+    let first = reserve(inout b, in m, vm, limit, failed);
+    let next = vals1(first);
+    ins_jump(inout b, mapped, in next.as_slice());
+    switch_to_block(inout b, mapped);
+    let base = block_param(inout b, mapped, 0);
+    let rounded = round_up(inout b, need);
+    let end = ins_umin(inout b, limit, rounded);
+    let start = ins_iadd(inout b, base, high);
+    let size = ins_isub(inout b, end, high);
+    let bad = protect(inout b, in m, vm, start, size);
+    ins_brif0(inout b, bad, rollback, success);
+    switch_to_block(inout b, rollback);
+    let free = create_block(inout b);
+    ins_brif0(inout b, old, failed, free);
+    switch_to_block(inout b, free);
+    unmap(inout b, in m, vm, base, limit);
+    ins_jump0(inout b, failed);
+    switch_to_block(inout b, failed);
+    let zero = rt_k(inout b, 0);
+    ins_return1(inout b, zero);
+    switch_to_block(inout b, success);
+    ins_store(inout b, mem_trusted(), base, pair, BASE);
+    ins_store(inout b, mem_trusted(), end, pair, ACCESSIBLE);
+    ins_return1(inout b, base);
+}
+
+// The caller checks 0 < need <= limit. Keep the common path free
+// of system calls, including when only the tip length changes.
+pub fn obtain_pages(
+    inout b.{raw}: Builder,
+    in m: Module,
+    vm: PageFunctions,
+    pair: Value,
+    limit: Value,
+    need: Value,
+    failed: Block,
+) -> Value {
+    let grow = create_block(inout b);
+    let ready = create_block(inout b);
+    let high = ins_load(inout b, ty_i64(), mem_trusted(), pair, ACCESSIBLE);
+    let fits = ins_icmp(inout b, cc_uge(), high, need);
+    ins_brif0(inout b, fits, ready, grow);
+    switch_to_block(inout b, grow);
+    let args = vals3(pair, limit, need);
+    let result = rt_call1(inout b, in m, vm.grow, in args.as_slice());
+    ins_brif0(inout b, result, ready, failed);
+    switch_to_block(inout b, ready);
+    ins_load(inout b, ty_i64(), mem_trusted(), pair, BASE)
+}
+
+pub fn release_pages(
+    inout b.{raw}: Builder,
+    in m: Module,
+    vm: PageFunctions,
+    base: Value,
+    limit: Value,
+) {
+    let release = create_block(inout b);
+    let done = create_block(inout b);
+    ins_brif0(inout b, base, release, done);
+    switch_to_block(inout b, release);
+    unmap(inout b, in m, vm, base, limit);
+    ins_jump0(inout b, done);
+    switch_to_block(inout b, done);
+}
+
+// A rewind may recycle only pages wholly beyond the surviving prefix.
+// The allocation stays accessible. Neither advice guarantees zeroes,
+// so a later ordinary allocation must still initialize its contents.
+pub fn recycle_pages(
+    inout b.{raw}: Builder,
+    in m: Module,
+    vm: PageFunctions,
+    base: Value,
+    keep: Value,
+    used: Value,
+) {
+    let discard = create_block(inout b);
+    let done = create_block(inout b);
+    let first = round_up(inout b, keep);
+    let more = ins_icmp(inout b, cc_ult(), first, used);
+    ins_brif0(inout b, more, discard, done);
+    switch_to_block(inout b, discard);
+    let ptr = ins_iadd(inout b, base, first);
+    let bytes = ins_isub(inout b, used, first);
+    if vm.windows {
+        let reset = flag(inout b, MEM_RESET);
+        let prot = flag(inout b, PAGE_NOACCESS);
+        let args = vals4(ptr, bytes, reset, prot);
+        rt_call(inout b, in m, vm.advise, in args.as_slice());
+    } else {
+        let advice = flag(
+            inout b,
+            if vm.darwin {
+                DARWIN_MADV_FREE
+            } else {
+                LINUX_MADV_FREE
+            },
+        );
+        let args = vals3(ptr, bytes, advice);
+        rt_call(inout b, in m, vm.advise, in args.as_slice());
+    }
+    ins_jump0(inout b, done);
+    switch_to_block(inout b, done);
+}

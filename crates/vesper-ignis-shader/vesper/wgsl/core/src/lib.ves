@@ -22,6 +22,7 @@ pub use self::spirv::{
 use self::spirv::{
     ACQUIRE_RELEASE_WORKGROUP,
     BOOL,
+    BUILTIN,
     COMPUTE,
     F2,
     F4,
@@ -29,6 +30,8 @@ use self::spirv::{
     FRAGMENT,
     FUNCTION,
     I2,
+    INPUT,
+    LOCAL_INDEX,
     LOCAL_SIZE,
     OP_BRANCH,
     OP_BRANCH_CONDITIONAL,
@@ -37,6 +40,7 @@ use self::spirv::{
     OP_CONSTANT_NULL,
     OP_CONSTRUCT,
     OP_CONTROL_BARRIER,
+    OP_DECORATE,
     OP_ENTRY_POINT,
     OP_EXECUTION_MODE,
     OP_FNEGATE,
@@ -44,8 +48,10 @@ use self::spirv::{
     OP_FUNCTION_END,
     OP_FUNCTION_PARAMETER,
     OP_IADD,
+    OP_IEQUAL,
     OP_IMAGE_WRITE,
     OP_LABEL,
+    OP_LOAD,
     OP_LOGICAL_AND,
     OP_LOGICAL_OR,
     OP_LOOP_MERGE,
@@ -86,10 +92,12 @@ use self::interface::{
     MAX_NESTING,
     OPEN_BLOCK,
     Role,
+    SHARED_RECORD_WORDS,
     Value,
     count,
     declare,
     fresh,
+    global,
     input,
     literal,
     structure,
@@ -125,6 +133,44 @@ fn label(inout c.{body, block_id, terminated}: Compiler, id: u32) {
     op1(inout c.body, OP_LABEL, id);
     c.block_id = id;
     c.terminated = false;
+}
+
+fn group_barrier(inout c.{body, bound, declarations}: Compiler) {
+    let scope = literal(inout c, UINT, SCOPE_GROUP);
+    let semantics = literal(inout c, UINT, ACQUIRE_RELEASE_WORKGROUP);
+    op3(inout c.body, OP_CONTROL_BARRIER, scope.id, scope.id, semantics.id);
+}
+
+// WGSL starts workgroup memory at zero, which Vulkan 1.2 does not: the first
+// invocation stores zeros and the workgroup waits for it.
+fn zero_shared(
+    inout c.{block_id, body, bound, declarations, local_index, shared, terminated}: Compiler
+) {
+    let index = fresh(inout c.bound);
+    op3(inout c.body, OP_LOAD, UINT, index, c.local_index);
+    let zero = literal(inout c, UINT, 0);
+    let first = fresh(inout c.bound);
+    op4(inout c.body, OP_IEQUAL, BOOL, first, index, zero.id);
+    let clear = fresh(inout c.bound);
+    let done = fresh(inout c.bound);
+    op2(inout c.body, OP_SELECTION_MERGE, done, 0);
+    op3(inout c.body, OP_BRANCH_CONDITIONAL, first, clear, done);
+    label(inout c, clear);
+    let mut at: u64 = 0;
+    while at < c.shared.len() {
+        match (c.shared.try_get(at), c.shared.try_get(at +% 1)) {
+            (Option::Some(variable), Option::Some(ty)) => {
+                let value = fresh(inout c.bound);
+                op2(inout c.declarations, OP_CONSTANT_NULL, ty, value);
+                op2(inout c.body, OP_STORE, variable, value);
+            }
+            _ => {}
+        }
+        at = at +% SHARED_RECORD_WORDS;
+    }
+    branch(inout c, done);
+    label(inout c, done);
+    group_barrier(inout c);
 }
 
 fn append_words(inout bytes: ChunkSeq[u8], in words: Slice[u32]) {
@@ -529,9 +575,7 @@ impl Compiler {
                 self.lex.expect(in "(");
                 self.lex.expect(in ")");
                 self.lex.expect(in ";");
-                let scope = literal(inout self, UINT, SCOPE_GROUP);
-                let semantics = literal(inout self, UINT, ACQUIRE_RELEASE_WORKGROUP);
-                op3(inout self.body, OP_CONTROL_BARRIER, scope.id, scope.id, semantics.id);
+                group_barrier(inout self);
             } else {
                 self.assignment();
                 self.lex.expect(in ";");
@@ -589,6 +633,13 @@ impl Compiler {
                 break;
             }
         }
+        let zeroes = stage == COMPUTE && entry && self.shared.len() > 0;
+        if zeroes && self.local_index == 0 {
+            let id = global(inout self, INPUT, UINT);
+            op3(inout self.annotations, OP_DECORATE, id, BUILTIN, LOCAL_INDEX);
+            self.inputs.push(id);
+            self.local_index = id;
+        }
         if entry {
             require(!self.entry);
             self.entry = stage != VERTEX;
@@ -620,6 +671,9 @@ impl Compiler {
         op1(inout self.functions, OP_LABEL, first);
         self.block_id = first;
         self.terminated = false;
+        if zeroes {
+            zero_shared(inout self);
+        }
         let positive_viewport = self.flip_y;
         self.flip_y = positive_viewport && entry && stage == VERTEX;
         self.block(0);

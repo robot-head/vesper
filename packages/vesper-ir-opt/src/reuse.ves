@@ -162,13 +162,16 @@ pub struct Reuse {
     // per new pool row: bind dest, slot index, size
     payloads: ChunkSeq[u64],
     matched: u64,
+    // A normal return or one side of a join would drop a consumed
+    // allocation. The executable verifier rejects such a reuse plan.
+    discarded: bool,
     // 0, or 3 with `error` the fact's error index
     status: u8,
     error: u64,
 }
 
 pub fn reuse_new() -> Reuse {
-    Reuse { payloads: ChunkSeq::new[u64](), matched: 0, status: 0, error: 0 }
+    Reuse { payloads: ChunkSeq::new[u64](), matched: 0, discarded: false, status: 0, error: 0 }
 }
 
 pub const S_FIP_ERROR: u8 = 3;
@@ -501,6 +504,8 @@ fn reuse_function(
         work.exit_caller.push(0);
     }
     let mut calls = read_call_slots(in p, f);
+    let mut returned = false;
+    let mut returned_in_caller = false;
     work.joins.clear();
     work.incoming.clear();
     work.ranks.clear();
@@ -541,6 +546,17 @@ fn reuse_function(
             }
         } else if work.active.len() > 1 {
             join(inout work, in work.exits, b, inout next_join);
+            // A join keeps the intersection of matching slots. Losing
+            // even one slot on a live predecessor would require a free.
+            let first = u64_of(in work.active.as_slice(), 0);
+            let caller = u8_of(in work.exit_caller.as_slice(), first);
+            for pred in work.active.as_slice() {
+                if range_at(in work.exits.as_slice(), pred).len != work.live.len()
+                    || u8_of(in work.exit_caller.as_slice(), pred) != caller
+                {
+                    r#out.discarded = true;
+                }
+            }
         }
         let mut caller_used = false;
         for k in 0..work.active.len() {
@@ -638,6 +654,13 @@ fn reuse_function(
                     }
                 }
             }
+        }
+        if bk.term == Term::Return {
+            if !work.live.is_empty() || (returned && caller_used != returned_in_caller) {
+                r#out.discarded = true;
+            }
+            returned = true;
+            returned_in_caller = caller_used;
         }
         for k in 0..work.touched.len() {
             work.ranks.try_set(u64_of(in work.touched.as_slice(), k), 0);

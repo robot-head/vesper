@@ -19,6 +19,8 @@ use @vesper/check-data::world::{
 use self::exprs::{
     Arg,
     Ck,
+    E_CALL,
+    E_NAME,
     Ex,
     ISA_EFFECT,
     actual_arg,
@@ -97,6 +99,7 @@ const VEC_SPACE: Str = "Vec::";
 const MASK_SPACE: Str = "Mask::";
 const ISA_SPACE: Str = "Isa::";
 const VVEC_SPACE: Str = "VVec::";
+const VVEC_TYPE: Str = "VVec";
 const VMASK_SPACE: Str = "VMask::";
 
 // `Kind`.
@@ -591,15 +594,18 @@ fn shape_new(in ck: Ck, elem: u32, lanes: u64) -> Shape {
     }
 }
 
-// The `Vec[elem, lanes]` type of one tile of a column, or NONE32 when the
-// width is no vector width.
-pub fn tile_vector(inout ck: Ck, elem: u32, lanes: u64) -> u32 {
+// The vector or active mask of one tile, or NONE32 for an invalid width.
+pub fn tile_vector(inout ck: Ck, elem: u32, lanes: u64, mask: bool, expected: u32) -> u32 {
     let shape = shape_new(in ck, elem, lanes);
     if shape.lanes == 0 {
-        NONE32
-    } else {
-        shape_type(inout ck, shape, KIND_VEC)
+        return NONE32;
     }
+    let kind = if mask { KIND_MASK } else { KIND_VEC };
+    let target = shape_of(in ck, expected, kind);
+    if target.elem == elem && target.lanes == lanes {
+        return expected;
+    }
+    shape_type(inout ck, shape, kind)
 }
 
 // `count.parse::<u16>()` of a type argument symbol, or NONE32 as u64.
@@ -645,7 +651,7 @@ fn shape_of(in ck: Ck, ty: u32, kind: u8) -> Shape {
     }
     let node = ck.ctx.types.node(ty);
     if profile_vector(in ck.ctx.names, node.name) {
-        if (kind == KIND_VEC) != ck.ctx.names.spells(node.name, in "VVec".as_bytes()) {
+        if (kind == KIND_VEC) != ck.ctx.names.spells(node.name, in VVEC_TYPE.as_bytes()) {
             return no_shape();
         }
         return profile_shape(
@@ -723,6 +729,76 @@ fn put_decimal(inout r#out: ChunkSeq[u8], value: u64) {
     r#out.push(wrapping_u8(add(value % DECIMAL, widen_u64(DIGIT_0))));
 }
 
+// A tile is exactly one fixed-width register. Its profile operation
+// uses the corresponding fixed ISA, never a scalable vector length.
+fn register_shape(inout ck.{ctx.names, ctx.world.k}: Ck, s: Shape) -> Shape {
+    let bits = w(ck.ctx.world.k.elem_bits(s.elem)) *% s.lanes;
+    let profile = if bits == BITS_128 {
+        ck.ctx.names.intern(in PROFILE_BASELINE128.as_bytes())
+    } else if bits == BITS_256 {
+        ck.ctx.names.intern(in PROFILE_AVX2.as_bytes())
+    } else {
+        ck.ctx.names.intern(in PROFILE_AVX512.as_bytes())
+    };
+    Shape { profile, ..s }
+}
+
+// Other register operands may also come straight from a tile. Neither
+// an element conversion nor a change in the number of lanes is implicit.
+fn same_register(in ck: Ck, goal: u32, actual: u32) -> bool {
+    let name = ck.ctx.types.name(actual);
+    if name != ck.ctx.world.k.vec && name != ck.ctx.world.k.mask {
+        return false;
+    }
+    let kind = if name == ck.ctx.world.k.vec {
+        KIND_VEC
+    } else {
+        KIND_MASK
+    };
+    let src = shape_of(in ck, actual, kind);
+    let dst = shape_of(in ck, goal, kind);
+    src.lanes != 0 && dst.profile != NONE32 && dst.elem == src.elem && dst.lanes == src.lanes
+}
+
+// A place already has its own type. Keep that type when its physical
+// shape agrees with the profile operand, including in the expression
+// table the backend uses for the load.
+fn register_goal(inout ck: Ck, profiled: bool, goal: u32, arg: u32) -> u32 {
+    if profiled && profile_vector(in ck.ctx.names, ck.ctx.types.name(goal)) {
+        let ty = peek_type(inout ck, arg);
+        if same_register(in ck, goal, ty) {
+            return ty;
+        }
+    }
+    goal
+}
+
+// Whether `e` calls a profile operation by its path, so it makes a profile
+// register although it has no type to peek at before it is checked.
+fn builds_register(in ck: Ck, e: u32) -> bool {
+    let call = ck.ex(e);
+    if call.kind != E_CALL {
+        return false;
+    }
+    let callee = ck.ex(call.x);
+    if callee.kind != E_NAME {
+        return false;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    ck.ctx.names.write(callee.x, inout path);
+    let profile = profile_prefix(in path);
+    if !(has_prefix(in path, VVEC_SPACE) || has_prefix(in path, VMASK_SPACE))
+        && text_len(in profile) == 0
+    {
+        return false;
+    }
+    let family = lookup_intrinsic(in ck, callee.x).family;
+    takes_shape_arguments(family)
+        || family == F_BINARY
+        || family == F_COMPARE
+        || family == F_MASK_BINARY
+}
+
 // The method call `ex` of a vector or mask `receiver_ty`, typed as
 // the path call of the operation with the receiver first (`v.simd_eq(w)` is
 // `VVec::simd_eq(v, w)`), or NONE32 when the type has no such operation.
@@ -742,8 +818,20 @@ pub fn profile_method(inout ck: Ck, ex: Ex, callee: Ex, receiver_ty: u32, expect
     if operation.as_bytes().is_empty() {
         return NONE32;
     }
+    // A fixed register, such as one a tile load answers, takes the profile
+    // operation when an operand is a profile register.
+    let mut register = profile;
+    for i in 0..w(ex.n) {
+        if register {
+            break;
+        }
+        let written = actual_arg(in ck, ex, i);
+        let ty = peek_type(inout ck, written.expr);
+        register = profile_vector(in ck.ctx.names, ck.ctx.types.name(ty))
+            || builds_register(in ck, written.expr);
+    }
     let mut path = ChunkSeq::new[u8]();
-    if profile {
+    if register {
         path.extend(in @vesper/check-data::vector_methods::REGISTER_PREFIX.as_bytes());
     }
     path.extend(in operation.as_bytes());
@@ -1042,12 +1130,13 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
             hole
         };
         let first = actual_arg(in ck, ex, 0);
-        let t = expr_expected(inout ck, first.expr, goal);
+        let hint = register_goal(inout ck, profiled, goal, first.expr);
+        let t = expr_expected(inout ck, first.expr, hint);
         if ck.skip {
             return hole;
         }
         let operand_shape = shape_of(in ck, t, operand_kind);
-        if operand_shape.lanes == 0 || (operand_shape.profile != NONE32) != profiled {
+        if operand_shape.lanes == 0 || (operand_shape.profile != NONE32 && !profiled) {
             if t != hole {
                 let first_ex = ck.ex(first.expr);
                 if operand_kind == KIND_MASK {
@@ -1074,7 +1163,11 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
             }
             return fallback(inout ck, ex, 1);
         }
-        shape = operand_shape;
+        shape = if profiled && operand_shape.profile == NONE32 {
+            register_shape(inout ck, operand_shape)
+        } else {
+            operand_shape
+        };
         rest = 1;
     }
     if shape.profile != NONE32
@@ -1244,8 +1337,8 @@ pub fn vector_call(inout ck: Ck, ex: Ex, name: u32, expected: u32) -> u32 {
         0
     };
     for i in rest..w(ex.n) {
-        let goal = u32_at(in operands, i);
         let arg = actual_arg(in ck, ex, i);
+        let goal = register_goal(inout ck, profiled, u32_at(in operands, i), arg.expr);
         let t = expr_expected(inout ck, arg.expr, goal);
         if ck.skip {
             return hole;

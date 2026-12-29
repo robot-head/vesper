@@ -74,7 +74,7 @@ def _platform_workflow_checks_identity_and_plans_before_test_lanes(h):
     _equal(historical_tests["run"], "aspect ci platform-tests")
     _contains("hashFiles('.aspect/workflow-policy-test.axl') == ''", historical_tests["if"])
     _equal(h.platforms["jobs"]["complete"]["steps"][-1]["run"], "aspect ci complete-platform-validation")
-    for name in ("sha", "profile", "groups"):
+    for name in ("sha", "profile", "native"):
         _equal(plan["outputs"][name],
                          "${{ steps.plan.outputs." + name + " || steps.legacy_plan.outputs." + name + " }}")
 
@@ -599,7 +599,18 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
     _equal(seed["gate"]["concurrency"], {"group": "ci-gate-${{ inputs.sha }}", "cancel-in-progress": False})
     _contains("|| github.event.workflow_run.head_sha }}", gate["concurrency"]["group"])
     _equal(seed["gate"]["steps"][-1]["run"], "aspect ci gate")
-    _contains('load("./ci-gate.axl", "GATE_CONTEXT")', h.read(".aspect/release-validation.axl"))
+    _contains('load("./ci-gate.axl", "GATE_CONTEXT", "RUN_COMPLETED", "RUN_SUCCEEDED", "STATE_SUCCESS")', h.read(".aspect/release-validation.axl"))
+
+_AFTER_PREBUILD = "${{ !cancelled() && steps.prebuild.outcome == 'success' }}"
+_SCHEDULED_AFTER_PREBUILD = "${{ !cancelled() && steps.prebuild.outcome == 'success' && github.event_name == 'schedule' }}"
+
+def _acceptance_checks_run_after_one_fails(h):
+    steps = h.workflow("linux-checks.yml")["jobs"]["native-and-acceptance-scripts"]["steps"]
+    prebuild = [index for index, step in enumerate(steps) if step.get("id") == "prebuild"]
+    _equal(len(prebuild), 1)
+    for step in steps[prebuild[0] + 1:]:
+        only_scheduled = step.get("run", "") == "aspect acceptance test-packages"
+        _equal(step.get("if", ""), _SCHEDULED_AFTER_PREBUILD if only_scheduled else _AFTER_PREBUILD)
 
 def _native_platform_checks_start_from_the_acceptance_job(h):
     jobs = h.workflow("linux-checks.yml")["jobs"]
@@ -806,6 +817,90 @@ def _anvil_workflow_requires_live_oci(h):
         _contains(tool, packages)
     _equal(steps[regression]["env"]["ANVIL_BUSYBOX_STATIC"], "/usr/bin/busybox")
 
+def _segment_matches(pattern, segment):
+    parts = pattern.split("*")
+    if len(parts) == 1:
+        return pattern == segment
+    if not segment.startswith(parts[0]):
+        return False
+    at = len(parts[0])
+    for part in parts[1:-1]:
+        found = segment.find(part, at)
+        if found < 0:
+            return False
+        at = found + len(part)
+    return segment.endswith(parts[-1]) and len(segment) - len(parts[-1]) >= at
+
+def _path_matches(pattern, path):
+    """Whether a workflow path filter selects `path`: `*` stays in a directory, `**` does not."""
+    segments = path.split("/")
+    reached = {0: True}
+    for part in pattern.split("/"):
+        matched = {}
+        for at in reached:
+            if part == "**":
+                for after in range(at, len(segments) + 1):
+                    matched[after] = True
+            elif at < len(segments) and _segment_matches(part, segments[at]):
+                matched[at + 1] = True
+        reached = matched
+    return len(segments) in reached
+
+def _relative_links(text):
+    """The targets of a Markdown text's links to other files, code left out."""
+    targets = []
+    fenced = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        prose = "".join([part for index, part in enumerate(line.split("`")) if index % 2 == 0])
+        for after in prose.split("](")[1:]:
+            target = after.partition(")")[0].strip().partition(" ")[0].lstrip("<").rstrip(">")
+            target = target.partition("#")[0].partition("?")[0]
+            if target and ":" not in target:
+                targets.append(target)
+    return targets
+
+def _resolve_link(source, target):
+    parts = [] if target.startswith("/") else source.split("/")[:-1]
+    for part in target.split("/"):
+        if part == "..":
+            parts = parts[:-1]
+        elif part not in ["", "."]:
+            parts.append(part)
+    return "/".join(parts)
+
+def _workflow_filters_and_links_name_tracked_files(h):
+    tracked = [path for path in capture(h.ctx, "git", ["ls-files", "-z"], h.root).split("\x00") if path]
+    known = {}
+    for path in tracked:
+        parts = path.split("/")
+        for depth in range(len(parts) + 1):
+            known["/".join(parts[:depth])] = True
+    stale = []
+    for path in tracked:
+        if not path.startswith(".github/workflows/"):
+            continue
+        events = h.yaml(path).get("on")
+        if type(events) != "dict":
+            continue
+        for event, filters in events.items():
+            if type(filters) != "dict":
+                continue
+            for pattern in filters.get("paths", []):
+                wanted = pattern.lstrip("!")
+                if wanted not in known and not any([_path_matches(wanted, other) for other in tracked]):
+                    stale.append("%s: the %s filter %s matches no file" % (path, event, pattern))
+    for path in tracked:
+        if path.endswith(".md"):
+            for target in _relative_links(h.read(path)):
+                if _resolve_link(path, target) not in known:
+                    stale.append("%s: broken link %s" % (path, target))
+    _require(not stale, "Stale references:\n" + "\n".join(stale))
+
 def _run(ctx):
     root = ctx.std.env.aspect_root_dir()
     yq = ctx.std.process.which("yq")
@@ -834,6 +929,7 @@ def _run(ctx):
         check(ctx, ctx.std.env.current_exe(), ["ci", "tests", suite], root)
     for test in [
         _catalog,
+        _workflow_filters_and_links_name_tracked_files,
         _automation_entry_points,
         _platform_workflow_checks_identity_and_plans_before_test_lanes,
         _required_check_names_and_events_are_preserved,
@@ -853,6 +949,7 @@ def _run(ctx):
         _linux_check_budgets_fit_a_github_runner,
         _ci_gate_sums_up_every_result_for_branch_protection,
         _every_run_waits_for_manual_approval,
+        _acceptance_checks_run_after_one_fails,
         _native_platform_checks_start_from_the_acceptance_job,
         _dedup_retains_distinct_features_and_moves_stdio_checks,
         _release_is_read_only_full_validation_before_ready,

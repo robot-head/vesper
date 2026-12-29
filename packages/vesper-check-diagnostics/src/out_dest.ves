@@ -441,7 +441,8 @@ fn index_selected(in a: Ast, id: u32, name: u32, len: u64, in picked: ChunkSeq[u
 }
 
 // The first use of the parameter `name` in `body` that reaches outside
-// `picked`: anything but its length and an index or interval within them.
+// `picked`: anything but its length and an index or interval within them. A
+// use of a local of the same name is not one.
 fn use_outside(
     in a: Ast,
     body: ExprNode,
@@ -475,6 +476,7 @@ fn use_outside(
             && e.start >= body.start
             && e.end <= body.end
             && !holds(in approved.as_slice(), i)
+            && !rebound(in a, e, body.start, body.end)
         {
             return Option::Some(n32(i));
         }
@@ -603,6 +605,9 @@ struct Layout {
     limit: ChunkSeq[u64],
     linear: ChunkSeq[u64],
     leaves: u64,
+    // The leaves whose type this module does not declare, and that type.
+    foreign: ChunkSeq[u64],
+    foreign_types: ChunkSeq[u32],
 }
 
 // Preorder gives each place a contiguous half-open range of leaves.
@@ -615,6 +620,7 @@ fn layout(
     parent: u32,
     depth: u64,
     inout tree: Layout,
+    in shapes: ChunkSeq[StructShape],
 ) -> Option[u64] {
     if depth > DEPTH_LIMIT || tree.names.len() >= MAX_LAYOUT_NODES {
         return Option::None;
@@ -641,7 +647,15 @@ fn layout(
     if fixed != none64() {
         let element = list_at(in a, shape.b, 0);
         for k in 0..fixed {
-            let _ = layout(in a, ELEMENT_BASE +% n32(k), element, n32(id), depth +% 1, inout tree)?;
+            let _ = layout(
+                in a,
+                ELEMENT_BASE +% n32(k),
+                element,
+                n32(id),
+                depth +% 1,
+                inout tree,
+                in shapes,
+            )?;
         }
         tree.limit.try_set(id, tree.leaves);
         return Option::Some(tree.leaves);
@@ -657,6 +671,7 @@ fn layout(
                 n32(id),
                 depth +% 1,
                 inout tree,
+                in shapes,
             )?;
         }
         if tree.leaves == start {
@@ -696,10 +711,33 @@ fn layout(
                         child_ty = list_at(in a, args, gi);
                     }
                 }
-                let _ = layout(in a, child.name, child_ty, n32(id), depth +% 1, inout tree)?;
+                let _ = layout(
+                    in a,
+                    child.name,
+                    child_ty,
+                    n32(id),
+                    depth +% 1,
+                    inout tree,
+                    in shapes,
+                )?;
             }
         }
         break;
+    }
+    // A struct another module declares.
+    if tree.leaves == start {
+        let mut known = false;
+        for shape in shapes {
+            if symbol_eq(in a, type_id, in shape.name.as_str()) {
+                splice_node(in a, in shape, 0, id, depth, inout tree, in shapes)?;
+                known = true;
+                break;
+            }
+        }
+        if !known {
+            tree.foreign.push(id);
+            tree.foreign_types.push(type_id);
+        }
     }
     // Opaque types and type parameters can be written as a whole.
     if tree.leaves == start {
@@ -1405,7 +1443,7 @@ fn owns_linear(in tree: Layout, in writes: Writes) -> bool {
 
 // An effect row is abortable if any installed capability can discard
 // its continuation. An open row has no guarantee of linear resumption.
-fn abortable(in a: Ast, effects: u32, in handled: ChunkSeq[u32]) -> bool {
+fn abortable(in a: Ast, effects: u32, in handled: ChunkSeq[Caught]) -> bool {
     if effects == none() {
         return false;
     }
@@ -1422,16 +1460,7 @@ fn abortable(in a: Ast, effects: u32, in handled: ChunkSeq[u32]) -> bool {
             Option::Some(value) => value,
             Option::None => return true,
         };
-        let mut linear = false;
-        for k in 0..a.effect_decls.len() {
-            if let Option::Some(decl) = a.effect_decls.at(k) {
-                if decl.name == e.name {
-                    linear = decl.linear;
-                    break;
-                }
-            }
-        }
-        if !linear && !holds_name(in handled, e.name) {
+        if !linear_effect(in a, e.name) && !catches(in handled, e.label, e.name) {
             return true;
         }
     }
@@ -1443,10 +1472,63 @@ copy struct Exit {
     never: bool,
 }
 
-fn holds_name(in names: ChunkSeq[u32], name: u32) -> bool {
-    for known in names.as_slice() {
-        if known == name {
+// An effect that a handler handles, and the name that the handler gives its
+// capability, or none.
+copy struct Caught {
+    label: u32,
+    effect: u32,
+}
+
+// Whether one of the handlers `handled` handles the effect `effect`. A named
+// capability is that of the handler with its name, and an operation without a
+// name is the innermost handler's.
+fn catches(in handled: ChunkSeq[Caught], label: u32, effect: u32) -> bool {
+    for one in handled.as_slice() {
+        if one.effect == effect && (label == none() || one.label == label) {
             return true;
+        }
+    }
+    false
+}
+
+// Whether every handler of the effect `name` resumes once.
+fn linear_effect(in a: Ast, name: u32) -> bool {
+    for k in 0..a.effect_decls.len() {
+        if let Option::Some(decl) = a.effect_decls.at(k) {
+            if decl.name == name {
+                return decl.linear;
+            }
+        }
+    }
+    false
+}
+
+// Whether the call of `callee` performs an operation of a capability that the
+// function around it takes, `capability.operation(..)`, and no handler in the
+// expression has that name. A local with the name hides the capability.
+fn performs_named(in a: Ast, callee: ExprNode, in handled: ChunkSeq[Caught]) -> bool {
+    if callee.kind != EX_FIELD {
+        return false;
+    }
+    let receiver = expr_at(in a, callee.a);
+    if receiver.kind != EX_NAME {
+        return false;
+    }
+    let Option::Some(f) = function_around(in a, callee) else {
+        return false;
+    };
+    let Option::Some(row) = a.effects.get(idx_from_raw[EffectsNode](f.effects)) else {
+        return false;
+    };
+    for i in 0..list_len(in a, row.instances) {
+        let id = idx_from_raw[EffectNode](list_at(in a, row.instances, i));
+        if let Option::Some(e) = a.effect_nodes.get(id) {
+            if e.label == receiver.a
+                && !linear_effect(in a, e.name)
+                && !catches(in handled, e.label, e.name)
+            {
+                return !bound_locally(in a, receiver);
+            }
         }
     }
     false
@@ -1454,7 +1536,10 @@ fn holds_name(in names: ChunkSeq[u32], name: u32) -> bool {
 
 // How a call of `callee` can leave the expression around it, whose own handlers
 // handle the effects `handled`.
-fn call_exit(in a: Ast, callee: ExprNode, in handled: ChunkSeq[u32]) -> Exit {
+fn call_exit(in a: Ast, callee: ExprNode, in handled: ChunkSeq[Caught]) -> Exit {
+    if performs_named(in a, callee, in handled) {
+        return Exit { abortable: true, never: false };
+    }
     if callee.kind == EX_NAME {
         if named(in a, callee.a, RAISE) {
             return Exit { abortable: !holds_fail(in a, in handled), never: true };
@@ -1481,7 +1566,7 @@ fn call_exit(in a: Ast, callee: ExprNode, in handled: ChunkSeq[u32]) -> Exit {
                         if named(in a, callee.a, path.as_str()) {
                             let ret = type_name(in a, op.result);
                             return Exit {
-                                abortable: !decl.linear && !holds_name(in handled, decl.name),
+                                abortable: !decl.linear && !catches(in handled, none(), decl.name),
                                 never: ret != none() && named(in a, ret, NEVER_TYPE),
                             };
                         }
@@ -1493,16 +1578,24 @@ fn call_exit(in a: Ast, callee: ExprNode, in handled: ChunkSeq[u32]) -> Exit {
     Exit { abortable: false, never: false }
 }
 
-// Whether the function around `e` can raise `Fail`, so that a `?` unwinds.
-fn raises_fail(in a: Ast, e: ExprNode) -> bool {
+// The function whose body holds `e`.
+fn function_around(in a: Ast, e: ExprNode) -> Option[FnNode] {
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             if f.body != none() && f.start <= e.start && e.end <= f.end {
-                return abortable(in a, f.effects, in ChunkSeq::new[u32]());
+                return Option::Some(f);
             }
         }
     }
-    false
+    Option::None
+}
+
+// Whether the function around `e` can raise `Fail`, so that a `?` unwinds.
+fn raises_fail(in a: Ast, e: ExprNode) -> bool {
+    match function_around(in a, e) {
+        Option::Some(f) => abortable(in a, f.effects, in ChunkSeq::new[Caught]()),
+        Option::None => false,
+    }
 }
 
 // Whether the destination's name occurs inside expression `id`.
@@ -1680,7 +1773,7 @@ copy struct Unwritten {
 // An effect that a handler in the expression handles, and the next handler around
 // that one, as in `Unwritten`.
 copy struct Handled {
-    effect: u32,
+    caught: Caught,
     around: u64,
 }
 
@@ -1697,7 +1790,7 @@ fn walk_unwritten(
     let mut pending = ChunkSeq::new[Unwritten]();
     pending.push(Unwritten { id, looped: false, handler: 0 });
     let mut handlers = ChunkSeq::new[Handled]();
-    let mut handled = ChunkSeq::new[u32]();
+    let mut handled = ChunkSeq::new[Caught]();
     let mut kids = ChunkSeq::new[u32]();
     while let Option::Some(at) = pending.pop() {
         if at.id == none() {
@@ -1753,9 +1846,8 @@ fn walk_unwritten(
             let mut next = inner;
             next.id = child;
             if e.kind == HANDLE && child == e.d {
-                let effect = handled_effect(in a, e);
-                if effect != none() {
-                    handlers.push(Handled { effect, around: at.handler });
+                if let Option::Some(caught) = handled_effect(in a, e) {
+                    handlers.push(Handled { caught, around: at.handler });
                     next.handler = handlers.len();
                 }
             }
@@ -1766,14 +1858,14 @@ fn walk_unwritten(
 }
 
 // The effects that the handlers from `innermost` outwards handle.
-fn handled_effects(in handlers: Slice[Handled], innermost: u64, inout handled: ChunkSeq[u32]) {
+fn handled_effects(in handlers: Slice[Handled], innermost: u64, inout handled: ChunkSeq[Caught]) {
     handled.clear();
     let mut at = innermost;
     while at != 0 {
         let Option::Some(one) = handlers.try_get(at -% 1) else {
             return;
         };
-        handled.push(one.effect);
+        handled.push(one.caught);
         at = one.around;
     }
 }
@@ -1801,17 +1893,18 @@ fn dead_operand(in a: Ast, e: ExprNode) -> u32 {
 
 // The effect that the `handle` `e` handles whole, or none. Another instance of an
 // effect with arguments may run past the handler, except of `Fail`.
-fn handled_effect(in a: Ast, e: ExprNode) -> u32 {
+fn handled_effect(in a: Ast, e: ExprNode) -> Option[Caught] {
     match a.effect_nodes.get(idx_from_raw[EffectNode](e.a)) {
         Option::Some(effect) if list_len(in a, effect.args) == 0
-            || named(in a, effect.name, FAIL_EFFECT) => effect.name,
-        _ => none(),
+            || named(in a, effect.name, FAIL_EFFECT) =>
+            Option::Some(Caught { label: effect.label, effect: effect.name }),
+        _ => Option::None,
     }
 }
 
-fn holds_fail(in a: Ast, in effects: ChunkSeq[u32]) -> bool {
-    for name in effects.as_slice() {
-        if named(in a, name, FAIL_EFFECT) {
+fn holds_fail(in a: Ast, in handled: ChunkSeq[Caught]) -> bool {
+    for one in handled.as_slice() {
+        if named(in a, one.effect, FAIL_EFFECT) {
             return true;
         }
     }
@@ -1967,7 +2060,7 @@ fn walk(
                 }
             }
         }
-        let exit = call_exit(in a, callee, in ChunkSeq::new[u32]());
+        let exit = call_exit(in a, callee, in ChunkSeq::new[Caught]());
         if exit.abortable && owns_linear(in tree, in writes) {
             writes.unwind = id;
             return Option::None;
@@ -2123,6 +2216,8 @@ fn empty_layout() -> Layout {
         first: ChunkSeq::new[u64](),
         limit: ChunkSeq::new[u64](),
         linear: ChunkSeq::new[u64](),
+        foreign: ChunkSeq::new[u64](),
+        foreign_types: ChunkSeq::new[u32](),
         leaves: 0,
     }
 }
@@ -2162,6 +2257,7 @@ fn local_destinations(
     inout proven: ChunkSeq[u32],
     inout boundary: bool,
     in structs: ChunkSeq[String],
+    in shapes: ChunkSeq[StructShape],
 ) -> Option[Destinations] {
     for bi in 0..a.exprs.len() {
         let block = expr_at(in a, n32(bi));
@@ -2201,7 +2297,7 @@ fn local_destinations(
             }
             let mut tree = empty_layout();
             tree.local = true;
-            let full = match layout(in a, pat.a, stmt.ty, none(), 0, inout tree) {
+            let full = match layout(in a, pat.a, stmt.ty, none(), 0, inout tree, in shapes) {
                 Option::Some(n) => n,
                 Option::None => return Option::Some(Destinations::OutUnsupported),
             };
@@ -2315,6 +2411,185 @@ fn proven_destination(in a: Ast, id: u32, in proven: Slice[u32]) -> bool {
     false
 }
 
+// One place of a struct another module declares, as that module's layout has
+// it; `parent` indexes `StructShape.nodes`.
+pub copy struct ShapeNode {
+    // The element number of a tuple or array element, or `none()` for a
+    // named field.
+    element: u32,
+    parent: u64,
+    linear: bool,
+}
+
+// The places of a struct without type parameters, the root first.
+pub struct StructShape {
+    name: String,
+    nodes: ChunkSeq[ShapeNode],
+    // By node: the field's name, empty for the root and an element.
+    fields: ChunkSeq[String],
+    // By node: the type whose own shape lays it out, for a leaf of a type the
+    // declaring module imports, else empty.
+    types: ChunkSeq[String],
+}
+
+// Lays the places under node `node` of `shape` below the node `id` of `tree`,
+// which stands for it.
+fn splice_node(
+    in a: Ast,
+    in shape: StructShape,
+    node: u64,
+    id: u64,
+    depth: u64,
+    inout tree: Layout,
+    in shapes: ChunkSeq[StructShape],
+) -> Option[u64] {
+    if depth > DEPTH_LIMIT || tree.names.len() >= MAX_LAYOUT_NODES {
+        return Option::None;
+    }
+    if shape.nodes.try_get(node)?.linear {
+        tree.linear.push(id);
+    }
+    let start = tree.leaves;
+    let mut at: u64 = 0;
+    for inner in shape.types {
+        if at == node && !inner.is_empty() {
+            for other in shapes {
+                if other.name.as_str().as_bytes().eq(in inner.as_str().as_bytes()) {
+                    splice_node(in a, in other, 0, id, depth +% 1, inout tree, in shapes)?;
+                    break;
+                }
+            }
+        }
+        at = at +% 1;
+    }
+    let mut child: u64 = 0;
+    for field in shape.fields {
+        let row = shape.nodes.try_get(child)?;
+        let index = child;
+        child = child +% 1;
+        if index == 0 || row.parent != node {
+            continue;
+        }
+        // A field this module never names takes no access from it.
+        let name = if row.element != none() {
+            row.element
+        } else {
+            match a.names.lookup(in field.as_str()) {
+                Option::Some(sym) => sym.id(),
+                Option::None => none(),
+            }
+        };
+        let place = tree.names.len();
+        tree.names.push(name);
+        tree.parents.push(n32(id));
+        tree.first.push(tree.leaves);
+        tree.limit.push(tree.leaves);
+        let _ = splice_node(in a, in shape, index, place, depth +% 1, inout tree, in shapes)?;
+    }
+    // A place with nothing under it is one leaf.
+    if tree.leaves == start {
+        if node != 0 {
+            tree.leaves = tree.leaves +% 1;
+        }
+    }
+    if node != 0 {
+        tree.limit.try_set(id, tree.leaves);
+    }
+    Option::Some(tree.leaves)
+}
+
+// The shape of the struct `adt` of `a`, when its fields lay out.
+fn struct_shape(in a: Ast, adt: AdtNode) -> Option[StructShape] {
+    let Option::Some(variant) = a.variants
+        .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0))) else {
+        return Option::None;
+    };
+    let mut tree = empty_layout();
+    tree.names.push(adt.name);
+    tree.parents.push(none());
+    tree.first.push(0);
+    tree.limit.push(0);
+    if adt.mode == LINEAR {
+        tree.linear.push(0);
+    }
+    let unknown = ChunkSeq::new[StructShape]();
+    for k in 0..list_len(in a, variant.fields) {
+        let child = a.fields.get(idx_from_raw[FieldNode](list_at(in a, variant.fields, k)))?;
+        let _ = layout(in a, child.name, child.ty, 0, 1, inout tree, in unknown)?;
+    }
+    let mut nodes = ChunkSeq::new[ShapeNode]();
+    let mut fields = ChunkSeq::new[String]();
+    let mut types = ChunkSeq::new[String]();
+    for i in 0..tree.names.len() {
+        let name = tree.names.try_get(i)?;
+        let element = i != 0 && name >= ELEMENT_BASE && name != none();
+        let mut linear = false;
+        for place in tree.linear {
+            if place == i {
+                linear = true;
+            }
+        }
+        if element || name == none() || i == 0 {
+            fields.push(String::new());
+        } else {
+            fields.push(name_text(in a, name));
+        }
+        let mut inner = none();
+        let mut at: u64 = 0;
+        for place in tree.foreign {
+            if place == i {
+                inner = tree.foreign_types.try_get(at)?;
+            }
+            at = at +% 1;
+        }
+        if inner == none() {
+            types.push(String::new());
+        } else {
+            types.push(name_text(in a, inner));
+        }
+        nodes.push(
+            ShapeNode {
+                element: if element { name } else { none() },
+                parent: if i == 0 {
+                    0
+                } else {
+                    widen_u64(tree.parents.try_get(i)?)
+                },
+                linear,
+            },
+        );
+    }
+    Option::Some(StructShape { name: name_text(in a, adt.name), nodes, fields, types })
+}
+
+// Records the places of the structs of `a`, which another module's `out`
+// writes may name; true when any was new.
+pub fn collect_struct_shapes(in a: Ast, inout formals.{shapes}: DestinationFormals) -> bool {
+    let mut added = false;
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.is_enum || list_len(in a, adt.generics) != 0 || named(in a, adt.name, BOX_TYPE) {
+                continue;
+            }
+            let mut known = false;
+            for old in formals.shapes {
+                if symbol_eq(in a, adt.name, in old.name.as_str()) {
+                    known = true;
+                }
+            }
+            if known {
+                continue;
+            }
+            let Option::Some(shape) = struct_shape(in a, adt) else {
+                continue;
+            };
+            formals.shapes.push(sink shape);
+            added = true;
+        }
+    }
+    added
+}
+
 // Assembled modules have already resolved imports and aliases, but each
 // module still interns its own symbols. Preserve the resolved spellings
 // until both caller and callee have been checked against the same modes.
@@ -2328,6 +2603,7 @@ pub struct DestinationFormals {
     // The structs without type parameters that any module declares and
     // whose storage the schema lays out (`storable`).
     structs: ChunkSeq[String],
+    shapes: ChunkSeq[StructShape],
 }
 
 pub fn destination_formals() -> DestinationFormals {
@@ -2338,6 +2614,7 @@ pub fn destination_formals() -> DestinationFormals {
         selects: ChunkSeq::new[bool](),
         fixed: ChunkSeq::new[bool](),
         structs: ChunkSeq::new[String](),
+        shapes: ChunkSeq::new[StructShape](),
     }
 }
 
@@ -2462,6 +2739,9 @@ fn local_callable(in a: Ast, name: ExprNode) -> bool {
     false
 }
 
+// A source offset past every node.
+const NO_END: u32 = 4294967295;
+
 pub const STORAGE_REQUIRED: Str = "out requires fresh storage or an out parameter";
 
 // Unresolved roots and unsupported kinds of places still require the
@@ -2471,15 +2751,28 @@ fn bound_destination(in a: Ast, id: u32) -> bool {
     while root.kind == EX_FIELD || root.kind == INDEX {
         root = expr_at(in a, root.a);
     }
+    bound_locally(in a, root)
+}
+
+// Whether the name `root` is that of a parameter or of a binding whose scope
+// holds it.
+fn bound_locally(in a: Ast, root: ExprNode) -> bool {
     if root.kind != EX_NAME {
         return false;
     }
-    if local_callable(in a, root) {
-        return true;
-    }
+    local_callable(in a, root) || rebound(in a, root, 0, NO_END)
+}
+
+// Whether a pattern or closure parameter inside `from..to` binds the name
+// `root` uses where `root` stands.
+fn rebound(in a: Ast, root: ExprNode, from: u32, to: u32) -> bool {
     for bi in 0..a.exprs.len() {
         let block = expr_at(in a, n32(bi));
-        if root.start < block.start || root.end > block.end {
+        if root.start < block.start
+            || root.end > block.end
+            || block.start < from
+            || block.end > to
+        {
             continue;
         }
         if block.kind == CLOSURE
@@ -2758,6 +3051,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             inout proven,
             inout boundary,
             in formals.structs,
+            in formals.shapes,
         ) {
             return problem;
         }
@@ -2793,7 +3087,15 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                     } else {
                         p.ty
                     };
-                    let full = match layout(in a, p.name, spelled, none(), 0, inout tree) {
+                    let full = match layout(
+                        in a,
+                        p.name,
+                        spelled,
+                        none(),
+                        0,
+                        inout tree,
+                        in formals.shapes,
+                    ) {
                         Option::Some(n) => n,
                         Option::None => return Destinations::OutUnsupported,
                     };

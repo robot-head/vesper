@@ -103,13 +103,13 @@ const MAX_CHECKPOINTS: u64 = 256;
 const UNSUPPORTED_PAYLOAD_SITE: u64 = 641;
 
 impl L {
-    fn trap_if(inout self.{cur_fn.code.bytes, cur_fn.code.count}) {
+    pub fn trap_if(inout self.{cur_fn.code.bytes, cur_fn.code.count}) {
         self.cur_fn.code.open(OP_IF);
         self.cur_fn.code.op(OP_UNREACHABLE);
         self.cur_fn.code.op(OP_END);
     }
 
-    fn region_word(
+    pub fn region_word(
         inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.locals, cur_fn.param_count},
         value: u64,
     ) -> u32 {
@@ -119,7 +119,7 @@ impl L {
         local
     }
 
-    fn region_field(
+    pub fn region_field(
         inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count},
         ptr: u32,
         offset: u64,
@@ -306,7 +306,7 @@ impl L {
         slot
     }
 
-    fn region_snapshot(inout self, value: u32, ty: u32) -> u32 eff [Fail[WErr]] {
+    pub fn region_snapshot(inout self, value: u32, ty: u32) -> u32 eff [Fail[WErr]] {
         let node = self.ctx.types.node(ty);
         if node.kind == TyKind::Named && self.ctx.known.region_handle(node.name) {
             return value;
@@ -341,6 +341,15 @@ impl L {
         state: u32,
         charge: u64,
     ) -> u32 {
+        let amount = self.region_word(charge);
+        self.charge_region_bytes(state, amount)
+    }
+
+    fn charge_region_bytes(
+        inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        state: u32,
+        amount: u32,
+    ) -> u32 {
         // A preceding byte buffer can leave the logical cursor unaligned.
         // Include padding in the slot's charge so a take restores the cursor.
         let bytes = self.local();
@@ -349,10 +358,14 @@ impl L {
         self.cur_fn.code.op(OP_I64_SUB);
         self.cur_fn.code.u64_const(WORD_MASK);
         self.cur_fn.code.op(OP_I64_AND);
-        self.cur_fn.code.u64_const(charge);
+        self.cur_fn.code.get(amount);
         self.cur_fn.code.op(OP_I64_ADD);
         self.cur_fn.code.set(bytes);
         let used = self.adjust_region(state, STATE_USED, bytes, OP_I64_ADD);
+        self.cur_fn.code.get(used);
+        self.cur_fn.code.get(bytes);
+        self.cur_fn.code.op(OP_I64_LT_U);
+        self.trap_if();
         self.cur_fn.code.get(used);
         self.load(state, STATE_LIMIT);
         self.cur_fn.code.op(OP_I64_GT_U);
@@ -553,9 +566,9 @@ impl L {
         self.load(top, SLOT_KIND);
         self.cur_fn.code.u64_const(MARK);
         self.cur_fn.code.op(OP_I64_EQ);
-        self.cur_fn.code.open(OP_IF);
-        let _ = self.adjust_region(state, STATE_MARKS, one, OP_I64_SUB);
-        self.cur_fn.code.op(OP_END);
+        // A live mark above the requested one still owns its suffix.
+        // A committed mark has kind MOVED and can be discarded.
+        self.trap_if();
         self.pop_region_entry(state, top, one, zero);
         self.cur_fn.code.br(0);
         self.cur_fn.code.op(OP_END);
@@ -915,21 +928,40 @@ impl L {
         ok
     }
 
-    pub fn region_operation(
-        inout self,
-        op: u32,
-        label: u32,
-        result_type: u32,
-        first_type: u32,
-        in args: ChunkSeq[u32],
-    ) -> Option[u32] eff [Fail[WErr]] {
+    // Like the evaluator, each additional reservation consumes a whole
+    // number of words and a serial on the enclosing region's timeline.
+    pub fn charge_tiled_region(
+        inout self.{
+            alloc,
+            cur_fn.code,
+            cur_fn.inline_heap,
+            cur_fn.locals,
+            cur_fn.param_count,
+            region_free
+        },
+        state: u32,
+        amount: u32,
+    ) {
+        let rounded = self.local();
+        self.cur_fn.code.get(amount);
+        self.cur_fn.code.u64_const(WORD_MASK);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.u64_const(~WORD_MASK);
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.set(rounded);
+        let bytes = self.charge_region_bytes(state, rounded);
+        let zero = self.region_word(0);
+        let _ = self.region_slot(state, BUFFER, zero, bytes);
+    }
+
+    pub fn active_region_state(inout self, label: u32) -> u32 {
         if self.region_free == NONE32 || label == NONE32 {
-            return Option::None;
+            return NONE32;
         }
         let key = prefixed_key(inout self.ctx, true, label);
         let evidence = self.env_global(key);
         if evidence == NONE32 {
-            return Option::None;
+            return NONE32;
         }
         let frame = self.local();
         self.cur_fn.code.global_get(evidence);
@@ -941,6 +973,21 @@ impl L {
         self.cur_fn.code.tee(state);
         self.cur_fn.code.op(OP_I64_EQZ);
         self.trap_if();
+        state
+    }
+
+    pub fn region_operation(
+        inout self,
+        op: u32,
+        label: u32,
+        result_type: u32,
+        first_type: u32,
+        in args: ChunkSeq[u32],
+    ) -> Option[u32] eff [Fail[WErr]] {
+        let state = self.active_region_state(label);
+        if state == NONE32 {
+            return Option::None;
+        }
         let arity = args.len();
         if (self.ctx.names.spells(op, in SLICE_OP.as_bytes())
             || self.ctx.names.spells(op, in SLOTS_OP.as_bytes()))

@@ -38,17 +38,18 @@ def exprTail (r : ExpressionCalls) (p : P) (k : UInt8) :=
   else r.binary p 0
 
 theorem expr_tail (r : ExpressionCalls) (p : P) (k : UInt8) :
-    «$block_parse_expr_inner_62» k r.at_sugar_phrase r.at_yield r.binary r.closure r.jump_expr p
+    «$block_parse_expr_inner_68» k r.at_sugar_phrase r.at_yield r.binary r.closure r.jump_expr p
       r.sugar_phrase r.yield_expr =
       finishedExpr (exprTail r p k) := by
   simp only [exprTail, invoke_at_yield, «$block_invoke_at_yield_0», invoke_at_sugar_phrase,
-    «$block_invoke_at_sugar_phrase_0», «$block_parse_expr_inner_62», «$block_parse_expr_inner_63»,
-    «$block_parse_expr_inner_64», «$block_parse_expr_inner_65», «$block_parse_expr_inner_66»,
-    «$block_parse_expr_inner_67», «$block_parse_expr_inner_68», «$block_parse_expr_inner_69»,
-    «$block_parse_expr_inner_70», «$block_parse_expr_inner_71», «$block_parse_expr_inner_72»,
-    «$block_parse_expr_inner_73», «$block_parse_expr_inner_74», «$block_parse_expr_inner_75»,
-    «$block_parse_expr_inner_76», «$block_parse_expr_inner_77», «$block_parse_expr_inner_78»,
-    «$block_parse_expr_inner_79», «$block_parse_expr_inner_80», «$block_parse_expr_inner_81», Id.run, pure]
+    «$block_invoke_at_sugar_phrase_0», 
+    «$block_parse_expr_inner_68», «$block_parse_expr_inner_69», «$block_parse_expr_inner_70»,
+    «$block_parse_expr_inner_71», «$block_parse_expr_inner_72», «$block_parse_expr_inner_73»,
+    «$block_parse_expr_inner_74», «$block_parse_expr_inner_75», «$block_parse_expr_inner_76»,
+    «$block_parse_expr_inner_77», «$block_parse_expr_inner_78», «$block_parse_expr_inner_79»,
+    «$block_parse_expr_inner_80», «$block_parse_expr_inner_81», «$block_parse_expr_inner_82»,
+    «$block_parse_expr_inner_83», «$block_parse_expr_inner_84», «$block_parse_expr_inner_85»,
+    «$block_parse_expr_inner_86», «$block_parse_expr_inner_87», Id.run, pure]
   split
   · rfl
   split
@@ -67,15 +68,15 @@ def exprJump (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :=
   else exprTail r p k
 
 theorem expr_jump (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :
-    «$block_parse_expr_inner_47» k w cur r.at_sugar_phrase r.at_yield r.binary r.bump r.closure
+    «$block_parse_expr_inner_53» k w cur r.at_sugar_phrase r.at_yield r.binary r.bump r.closure
       r.jump_expr p r.sugar_phrase r.yield_expr =
       finishedExpr (exprJump r p k w cur) := by
-  simp only [exprJump, «$block_parse_expr_inner_47», «$block_parse_expr_inner_48»,
-    «$block_parse_expr_inner_49», «$block_parse_expr_inner_50», «$block_parse_expr_inner_51»,
-    «$block_parse_expr_inner_52», «$block_parse_expr_inner_53», «$block_parse_expr_inner_54»,
-    «$block_parse_expr_inner_55», «$block_parse_expr_inner_56», «$block_parse_expr_inner_57»,
-    «$block_parse_expr_inner_58», «$block_parse_expr_inner_59», «$block_parse_expr_inner_60»,
-    «$block_parse_expr_inner_61», expr_tail, Id.run, pure]
+  simp only [exprJump, «$block_parse_expr_inner_53», «$block_parse_expr_inner_54», «$block_parse_expr_inner_55»,
+    «$block_parse_expr_inner_56», «$block_parse_expr_inner_57», «$block_parse_expr_inner_58»,
+    «$block_parse_expr_inner_59», «$block_parse_expr_inner_60», «$block_parse_expr_inner_61»,
+    «$block_parse_expr_inner_62», «$block_parse_expr_inner_63», «$block_parse_expr_inner_64»,
+    «$block_parse_expr_inner_65», «$block_parse_expr_inner_66», «$block_parse_expr_inner_67»,
+    expr_tail, Id.run, pure]
   cases hb : (w == w_break) <;> cases hc : (w == w_continue) <;>
     cases free : (!bound p (tsym p cur)) <;>
     simp only [Bool.false_eq_true, ite_false, ite_true, Bool.false_and, Bool.true_and]
@@ -88,57 +89,64 @@ def exprCycle (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :=
   else exprJump r p k w cur
 
 theorem expr_cycle (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :
-    «$block_parse_expr_inner_29» k w cur r.at_sugar_phrase r.at_yield r.binary r.bump r.closure
+    «$block_parse_expr_inner_35» k w cur r.at_sugar_phrase r.at_yield r.binary r.bump r.closure
       r.core_while r.for_expr r.for_header r.jump_expr r.loop_expr p r.sugar_phrase r.while_expr
       r.yield_expr =
       finishedExpr (exprCycle r p k w cur) := by
-  simp only [exprCycle, «$block_parse_expr_inner_29», «$block_parse_expr_inner_30»,
-    «$block_parse_expr_inner_31», «$block_parse_expr_inner_32», «$block_parse_expr_inner_33»,
-    «$block_parse_expr_inner_34», «$block_parse_expr_inner_35», «$block_parse_expr_inner_36»,
-    «$block_parse_expr_inner_37», «$block_parse_expr_inner_38», «$block_parse_expr_inner_39»,
-    «$block_parse_expr_inner_40», «$block_parse_expr_inner_41», «$block_parse_expr_inner_42»,
-    «$block_parse_expr_inner_43», «$block_parse_expr_inner_44», «$block_parse_expr_inner_45»,
-    «$block_parse_expr_inner_46», expr_jump, invoke_core_while, «$block_invoke_core_while_0»,
+  simp only [exprCycle, «$block_parse_expr_inner_35», «$block_parse_expr_inner_36», «$block_parse_expr_inner_37»,
+    «$block_parse_expr_inner_38», «$block_parse_expr_inner_39», «$block_parse_expr_inner_40»,
+    «$block_parse_expr_inner_41», «$block_parse_expr_inner_42», «$block_parse_expr_inner_43»,
+    «$block_parse_expr_inner_44», «$block_parse_expr_inner_45», «$block_parse_expr_inner_46»,
+    «$block_parse_expr_inner_47», «$block_parse_expr_inner_48», «$block_parse_expr_inner_49»,
+    «$block_parse_expr_inner_50», «$block_parse_expr_inner_51», «$block_parse_expr_inner_52»,
+    expr_jump, invoke_core_while, «$block_invoke_core_while_0»,
     invoke_for_header, «$block_invoke_for_header_0», Id.run, pure]
   cases loop : (w == w_loop) <;> cases iter : (w == w_while) <;> cases each : (w == w_for) <;>
     simp only [Bool.false_eq_true, ite_false, ite_true, Bool.false_and, Bool.true_and]
   all_goals repeat' first | rfl | split
   all_goals simp_all only [ite_true] <;> rfl
 
-def exprRegion (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :=
+def exprRegion (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) (statement : Bool) :=
   if w == w_region && nth p 1 == k_lower && (nth p 2 == k_l_brace || nth p 2 == k_l_paren) then
     r.region p
-  else if k == k_match then r.«match_expr» p
-  else if k == k_if then r.if_expr p
+  else if k == k_match && statement then r.«match_expr» p
+  else if k == k_if && statement then r.if_expr p
   else exprCycle r p k w cur
 
-theorem expr_region (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :
-    «$block_parse_expr_inner_11» k w cur r.at_sugar_phrase r.at_yield r.binary r.bump r.closure
-      r.core_while r.for_expr r.for_header r.if_expr r.jump_expr r.loop_expr r.«match_expr» p r.region
-      r.sugar_phrase r.while_expr r.yield_expr =
-      finishedExpr (exprRegion r p k w cur) := by
-  simp only [exprRegion, «$block_parse_expr_inner_11», «$block_parse_expr_inner_12»,
-    «$block_parse_expr_inner_13», «$block_parse_expr_inner_14», «$block_parse_expr_inner_15»,
-    «$block_parse_expr_inner_16», «$block_parse_expr_inner_17», «$block_parse_expr_inner_18»,
-    «$block_parse_expr_inner_19», «$block_parse_expr_inner_20», «$block_parse_expr_inner_21»,
-    «$block_parse_expr_inner_22», «$block_parse_expr_inner_23», «$block_parse_expr_inner_24»,
-    «$block_parse_expr_inner_25», «$block_parse_expr_inner_26», «$block_parse_expr_inner_27»,
-    «$block_parse_expr_inner_28», expr_cycle, Id.run, pure]
+theorem expr_region (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) (statement : Bool) :
+    «$block_parse_expr_inner_11» k w statement cur r.at_sugar_phrase r.at_yield r.binary r.bump
+      r.closure r.core_while r.for_expr r.for_header r.if_expr r.jump_expr r.loop_expr r.«match_expr» p
+      r.region r.sugar_phrase r.while_expr r.yield_expr =
+      finishedExpr (exprRegion r p k w cur statement) := by
+  simp only [exprRegion, «$block_parse_expr_inner_11», «$block_parse_expr_inner_12», «$block_parse_expr_inner_13»,
+    «$block_parse_expr_inner_14», «$block_parse_expr_inner_15», «$block_parse_expr_inner_16»,
+    «$block_parse_expr_inner_17», «$block_parse_expr_inner_18», «$block_parse_expr_inner_19»,
+    «$block_parse_expr_inner_20», «$block_parse_expr_inner_21», «$block_parse_expr_inner_22»,
+    «$block_parse_expr_inner_23», «$block_parse_expr_inner_24», «$block_parse_expr_inner_25»,
+    «$block_parse_expr_inner_26», «$block_parse_expr_inner_27», «$block_parse_expr_inner_28»,
+    «$block_parse_expr_inner_29», «$block_parse_expr_inner_30», «$block_parse_expr_inner_31»,
+    «$block_parse_expr_inner_32», «$block_parse_expr_inner_33», «$block_parse_expr_inner_34»,
+    expr_cycle, Id.run, pure]
   cases hit : (w == w_region) <;> cases lower : (nth p 1 == k_lower) <;>
-    cases brace : (nth p 2 == k_l_brace) <;>
+    cases brace : (nth p 2 == k_l_brace) <;> cases statement <;>
     simp only [Bool.false_eq_true, ite_false, ite_true, Bool.false_and, Bool.true_and,
-      Bool.true_or, Bool.false_or]
+      Bool.and_false, Bool.and_true, Bool.true_or, Bool.false_or]
   all_goals repeat' first | rfl | split
 
+def exprHead (r : ExpressionCalls) (q : P) (k w : UInt8) (cur : UInt64) (statement : Bool) :=
+  if k == k_handle && r.handle_starts q then
+    let out := r.handle_expr {q with in_generator := false}
+    (out.1, {out.2 with in_generator := q.in_generator})
+  else if r.scoped_model_starts q then
+    let after := (r.bump (r.bump q).2).2
+    let out := r.block (r.scoped_item_name after).2
+    ({out.1 with start := narrow (parse_cur_start q)}, out.2)
+  else exprRegion r q k w cur statement
+
+/-- The expression parser reads whether it heads a statement once, and clears
+    it for the expressions inside. -/
 def exprFirst (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :=
-  if k == k_handle && r.handle_starts p then
-    let out := r.handle_expr {p with in_generator := false}
-    (out.1, {out.2 with in_generator := p.in_generator})
-  else if r.scoped_model_starts p then
-    let q := (r.bump (r.bump p).2).2
-    let out := r.block (r.scoped_item_name q).2
-    ({out.1 with start := narrow (parse_cur_start p)}, out.2)
-  else exprRegion r p k w cur
+  exprHead r {p with statement_head := false} k w cur p.statement_head
 
 theorem expr_first (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :
     «$block_parse_expr_inner_3» k cur r.at_sugar_phrase r.at_yield r.binary r.block r.bump r.closure
@@ -146,7 +154,7 @@ theorem expr_first (r : ExpressionCalls) (p : P) (k w : UInt8) (cur : UInt64) :
       r.«match_expr» p r.region r.scoped_item_name r.scoped_model_starts r.sugar_phrase r.while_expr
       r.yield_expr w =
       finishedExpr (exprFirst r p k w cur) := by
-  simp only [exprFirst, «$block_parse_expr_inner_3», «$block_parse_expr_inner_4»,
+  simp only [exprFirst, exprHead, «$block_parse_expr_inner_3», «$block_parse_expr_inner_4»,
     «$block_parse_expr_inner_5», «$block_parse_expr_inner_6», «$block_parse_expr_inner_7»,
     «$block_parse_expr_inner_8», «$block_parse_expr_inner_10», expr_region, invoke_handle_starts,
     «$block_invoke_handle_starts_0», invoke_scoped_model_starts, «$block_invoke_scoped_model_starts_0»,
@@ -235,7 +243,7 @@ theorem jump_frame {r : ExpressionCalls} (ok : DispatchFrames r) (p : P) (k w : 
   · exact tail_frame ok p k
 
 theorem region_frame {r : ExpressionCalls} (ok : DispatchFrames r) (p : P) (k w : UInt8)
-    (cur : UInt64) : ExprFrame p (exprRegion r p k w cur).2 := by
+    (cur : UInt64) (statement : Bool) : ExprFrame p (exprRegion r p k w cur statement).2 := by
   unfold exprRegion
   split
   · exact ok.region p
@@ -252,17 +260,22 @@ theorem region_frame {r : ExpressionCalls} (ok : DispatchFrames r) (p : P) (k w 
   · exact ok.iter p
   · exact jump_frame ok p k w cur
 
+theorem head_frame {r : ExpressionCalls} (ok : DispatchFrames r) (q : P) (k w : UInt8)
+    (cur : UInt64) (statement : Bool) : ExprFrame q (exprHead r q k w cur statement).2 := by
+  unfold exprHead
+  split
+  · let v := { q with in_generator := false }
+    have begin : ExprFrame q v := frame_fields rfl rfl rfl rfl rfl rfl
+    exact frame_chain (frame_chain begin (ok.handle v)) (frame_fields rfl rfl rfl rfl rfl rfl)
+  split
+  · exact frame_chain (ok.bump q) (frame_chain (ok.bump _)
+      (frame_chain (ok.item _) (ok.block _)))
+  · exact region_frame ok q k w cur statement
+
 theorem first_frame {r : ExpressionCalls} (ok : DispatchFrames r) (p : P) (k w : UInt8)
     (cur : UInt64) : ExprFrame p (exprFirst r p k w cur).2 := by
-  unfold exprFirst
-  split
-  · let q := { p with in_generator := false }
-    have begin : ExprFrame p q := frame_fields rfl rfl rfl rfl rfl rfl
-    exact frame_chain (frame_chain begin (ok.handle q)) (frame_fields rfl rfl rfl rfl rfl rfl)
-  split
-  · exact frame_chain (ok.bump p) (frame_chain (ok.bump _)
-      (frame_chain (ok.item _) (ok.block _)))
-  · exact region_frame ok p k w cur
+  have cleared : ExprFrame p {p with statement_head := false} := frame_fields rfl rfl rfl rfl rfl rfl
+  exact frame_chain cleared (head_frame ok _ _ _ _ _)
 
 theorem dispatch_frame {r : ExpressionCalls} (ok : DispatchFrames r) : ExprVariant (emitExpr r) := by
   intro p

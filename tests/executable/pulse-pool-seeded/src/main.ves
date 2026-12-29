@@ -19,7 +19,9 @@ use @vesper/pulse-pool::{
     PoolStep,
     PoolTurn,
     pool_cancel,
+    pool_close_open,
     pool_destroy,
+    pool_hold_open,
     pool_new,
     pool_seeded,
     pool_seeded_end,
@@ -52,6 +54,11 @@ const RADIX: u64 = 10;
 const SEEDS_RETIRED: u64 = 32;
 const EXIT_LENGTH_DIFFERS: u64 = 1;
 const EXIT_BYTES_DIFFER: u64 = 2;
+const EXIT_SLAB_REUSE: u64 = 3;
+// More than one 64 KiB slab of records. Eight remote batches and one
+// unbatched return exercise both paths back to the injector.
+const BURST: u64 = 513;
+const FULL_BATCHES: u64 = BURST - 1;
 
 fn fiber_of(tag: u64, yields: u64) -> PoolContinuation {
     PoolContinuation { w0: tag, w1: yields, w2: 0, w3: 0, w4: 0, w5: KIND_FIBER, w6: 0, w7: 0 }
@@ -489,8 +496,86 @@ fn transcript() -> ChunkSeq[u8] eff [Ffi[PoolSys], Ffi[PulseSys]] {
     buf
 }
 
-/// 0 when the pool's seeded runs match the recording.
+// Finish a burst of I/O and remember the slots in retirement order. A
+// second burst from the same injector consumes the full batches first,
+// then drains the last partial batch. No state of the old I/O survives.
+fn record_reuse(pool: Pool) -> bool eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    // The sequence doubles to 1024 u64 slots for the last return.
+    Region::scoped(8 .kib(), |cap scratch| {
+        let spawner = pool_spawner(pool);
+        pool_hold_open(pool);
+        let drivers = loop_drivers(1, 1, false);
+        let mut run = pool_seeded(pool, in drivers.as_slice());
+        let mut slots = scratch.seq[u64]();
+        let mut seen: u64 = 0;
+        let mut ok = true;
+        for burst in 0..2 {
+            for tag in 0..BURST {
+                let _ = pool_spawn(spawner, in fiber_of(tag, 0));
+            }
+            if burst != 0 {
+                pool_close_open(pool);
+            }
+            loop {
+                match pool_seeded_turn(inout run) {
+                    PoolTurn::PoolStop => break,
+                    PoolTurn::PoolResume(turn) => {
+                        let task = turn.task;
+                        let started = match turn.event {
+                            PoolEvent::PoolStarted => true,
+                            _ => false,
+                        };
+                        let step = if burst == 0 && started {
+                            PoolStep::PoolIo(PoolRequest {
+                                file: 1,
+                                write: true,
+                                offset: 0,
+                                buffer: bytes1(1),
+                                then: turn.fiber,
+                            })
+                        } else {
+                            if burst == 0 {
+                                slots.push(task);
+                            } else {
+                                let tag = turn.fiber.w0;
+                                let index = if tag < FULL_BATCHES {
+                                    FULL_BATCHES -% 1 -% tag
+                                } else {
+                                    tag
+                                };
+                                ok = ok
+                                    && started
+                                    && slots.try_get(index).unwrap_or(0) == task
+                                    && turn.buffer.is_empty()
+                                    && turn.file == 0
+                                    && !turn.ok
+                                    && turn.bytes == 0
+                                    && turn.errno == 0;
+                                seen = seen +% 1;
+                            }
+                            PoolStep::PoolComplete(ChunkSeq::new[u8]())
+                        };
+                        pool_seeded_settle(inout run, task, sink step);
+                    }
+                }
+            }
+        }
+        let _ = pool_seeded_end(inout run);
+        let left = pool_destroy(pool);
+        ok && left == 0 && slots.len() == BURST && seen == BURST
+    })
+}
+
+/// 0 when the pool's seeded runs match the recording and its slots recycle.
 pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    match pool_new(config_of(1, 1, false, false)) {
+        Result::Ok(pool) => {
+            if !record_reuse(pool) {
+                return EXIT_SLAB_REUSE;
+            }
+        }
+        Result::Err(_) => return EXIT_SLAB_REUSE,
+    }
     let recorded = include_str("data/seeded.golden");
     let expected = recorded.as_bytes();
     let actual = transcript();
