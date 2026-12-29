@@ -1256,6 +1256,9 @@ pub struct State {
     moved: ChunkSeq[u64],
     values: ChunkSeq[ValS],
     loans: ChunkSeq[Loan],
+    // No value below this index holds an active loan. The loans array
+    // itself can still hold the places of loans that have ended.
+    loan_floor: u64,
 }
 
 pub fn state_new() -> State {
@@ -1264,6 +1267,7 @@ pub fn state_new() -> State {
         moved: ChunkSeq::new[u64](),
         values: ChunkSeq::new[ValS](),
         loans: ChunkSeq::new[Loan](),
+        loan_floor: 0,
     }
 }
 
@@ -1288,6 +1292,7 @@ impl State {
         self.moved.clear();
         self.values.clear();
         self.loans.clear();
+        self.loan_floor = 0;
     }
 
     pub fn slot_at(in self, i: u64) -> SlotS {
@@ -1307,6 +1312,15 @@ impl State {
     fn has_loan(in self, i: u64) -> bool {
         let val = self.val_at(i);
         val.loan_pass != NO_LOAN_PASS && !val.consumed
+    }
+
+    // Appending higher ids and consuming or releasing values can only
+    // advance this cursor. A replacement or insertion can move it back.
+    fn first_loan(inout self) -> u64 {
+        while self.loan_floor < self.values.len() && !self.has_loan(self.loan_floor) {
+            self.loan_floor = self.loan_floor +% 1;
+        }
+        self.loan_floor
     }
 
     // Return a scalar so temporary ValS records die at each comparison.
@@ -1423,7 +1437,7 @@ impl State {
         }
         let found = self.find_val(val.id);
         if found < 9223372036854775808 {
-            let ok = self.values.try_set(found, val);
+            self.set_val_at(found, val);
         } else {
             let pos = found & 9223372036854775807;
             self.values.push(val);
@@ -1435,11 +1449,14 @@ impl State {
                 let ok = self.values.try_set(i, self.val_at(i -% 1));
                 i = i -% 1;
             }
-            let ok = self.values.try_set(pos, val);
+            self.set_val_at(pos, val);
         }
     }
 
-    pub fn set_val_at(inout self.{values}, i: u64, val: ValS) {
+    pub fn set_val_at(inout self.{loan_floor, values}, i: u64, val: ValS) {
+        if i < self.loan_floor && !val.consumed && val.loan_pass != NO_LOAN_PASS {
+            self.loan_floor = i;
+        }
         let ok = self.values.try_set(i, val);
     }
 
@@ -1826,6 +1843,45 @@ impl Pool {
         );
         state.loans
             .extend(in self.loans[record.loan_start..add(record.loan_start, record.loan_count)]);
+    }
+}
+
+test {
+    fn test_first_loan_tracks_replacements_insertions_and_releases() -> bool {
+        let mut state = state_new();
+        let mut val = NOVAL;
+        val.id = 2;
+        state.put_val(val);
+        val.id = 4;
+        val.loan_pass = TyPass::In;
+        state.put_val(val);
+        if state.first_loan() != 1 {
+            return false;
+        }
+        val.consumed = true;
+        state.set_val_at(1, val);
+        if state.first_loan() != 2 {
+            return false;
+        }
+        val.id = 2;
+        val.consumed = false;
+        state.put_val(val);
+        if state.first_loan() != 0 {
+            return false;
+        }
+        val.loan_pass = NO_LOAN_PASS;
+        state.put_val(val);
+        if state.first_loan() != 2 {
+            return false;
+        }
+        val.id = 3;
+        val.loan_pass = TyPass::Inout;
+        state.put_val(val);
+        if state.first_loan() != 1 {
+            return false;
+        }
+        state.clear();
+        state.first_loan() == 0
     }
 }
 
@@ -2794,7 +2850,8 @@ impl Flow {
         let exclusive = pass == TyPass::Inout
             || (pass == TyPass::Sink && place_mode != TyMode::Copy);
         if !state.loans.is_empty() {
-            for vi in 0.. state.values.len() {
+            let first = state.first_loan();
+            for vi in first.. state.values.len() {
                 if !state.has_loan(vi) {
                     continue;
                 }
@@ -3932,6 +3989,7 @@ impl Flow {
         self.merged_values.extend(in r#out.values[kept..r#out.values.len()]);
         r#out.values.truncate(0);
         r#out.values.extend(in self.merged_values.as_slice());
+        r#out.loan_floor = 0;
         changed
     }
 
