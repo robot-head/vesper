@@ -30,9 +30,13 @@
 // raise it encloses is given its error's type, which finds its handler. A
 // `Fail[T]` among them would be caught there, so it keeps the handler as it is.
 //
+// The same rewrite serves a handler with an operation that takes an argument
+// `inout`: the clause function takes it `inout`, so the clause writes the
+// caller's value.
+//
 // The rewrite runs on the checked AST before lowering. It leaves a handler as
-// it is when no function it reaches calls itself, and when a clause or a
-// function has a shape the rewrite does not take.
+// it is when none of its reasons applies, and when a clause or a function has a
+// shape the rewrite does not take.
 
 use @vesper-std/sugar::guard;
 use @vesper/check-data::types::{EffNode, TyKind, TyPass, default_type};
@@ -51,6 +55,8 @@ use self::ast::{
     FnR,
     Hd,
     LET_STATEMENT,
+    PATTERN_FIELD_VALUE_OFFSET,
+    PATTERN_FIELD_WORDS,
     PT_MUTABLE,
     Pm,
     Pt,
@@ -85,6 +91,7 @@ use self::specialize::{
     has_name,
     has_node,
     name_ex,
+    names_bound_in,
     needs_handler,
     nodes_of,
     performs,
@@ -129,6 +136,9 @@ const STATE_CAPTURE: u64 = 1;
 const UPDATE_SPAN_WIDTH: u64 = 2;
 const CLAUSE_SPAN_WIDTH: u64 = 3;
 const CAUGHT_NAME: Str = "$caught";
+// The span width of the parameter a field is read from: empty, where no
+// expression's span is.
+const BASE_SPAN_WIDTH: u64 = 0;
 // A synthesized handler's two clauses have no source. Their spans start where
 // the handler does, inside its keyword, where no expression's span does.
 const RETURN_SPAN_WIDTH: u64 = 1;
@@ -558,7 +568,12 @@ fn leaves(inout l: L, clause: Cl, op: Eop, stateful: bool) -> Leaves {
     }
     for i in 0..clause.pattern_count {
         let pattern = l.ast.pt(l.ast.x(add(clause.pattern_start, i)));
-        if pattern.kind != Pat::Bind && pattern.kind != Pat::Wild {
+        if pattern.kind == Pat::Bind || pattern.kind == Pat::Wild {
+            continue;
+        }
+        if i >= op.param_count
+            || !names_fields(inout l, pattern, l.ast.param(add(op.param_start, i)).ty, clause.body)
+        {
             return Leaves::Otherwise;
         }
     }
@@ -617,6 +632,89 @@ fn leaves(inout l: L, clause: Cl, op: Eop, stateful: bool) -> Leaves {
     } else {
         Leaves::Otherwise
     }
+}
+
+// Whether `pattern` names fields of an argument of type `ty`, which a clause
+// function reads and writes through its parameter: a `copy` struct, each field
+// named or discarded, and no name of one bound again or called in `body`.
+fn names_fields(inout l: L, pattern: Pt, ty: u32, body: u64) -> bool {
+    if pattern.kind != Pat::Constructor
+        || l.ctx.types.kind(ty) != TyKind::Named
+        || l.ctx.types.name(ty) != n32(pattern.a)
+    {
+        return false;
+    }
+    let bounds = bounds_new();
+    if !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds) {
+        return false;
+    }
+    let rebound = names_bound_in(in l, body);
+    let nodes = nodes_of(in l, body);
+    for i in 0..pattern.n {
+        let field = field_pattern(in l, pattern, i);
+        if field.kind == Pat::Wild {
+            continue;
+        }
+        if field.kind != Pat::Bind || has_name(in rebound, n32(field.a)) {
+            return false;
+        }
+        for n in 0..nodes.len() {
+            let node = l.ast.ex(u64_at(in nodes, n));
+            if node.kind != X_CALL {
+                continue;
+            }
+            let callee = l.ast.ex(node.a);
+            if callee.kind == X_NAME && n32(callee.a) == n32(field.a) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// The pattern of field `i` of the constructor pattern `pattern`.
+fn field_pattern(in l: L, pattern: Pt, i: u64) -> Pt {
+    let at = add(pattern.b, add(i *% PATTERN_FIELD_WORDS, PATTERN_FIELD_VALUE_OFFSET));
+    l.ast.pt(l.ast.px(at))
+}
+
+// Makes each read and write in `body` of a name the constructor pattern
+// `pattern` binds one of that field of the parameter `param`.
+fn read_fields(inout l: L, pattern: Pt, param: u32, body: u64) {
+    let nodes = nodes_of(in l, body);
+    for i in 0..pattern.n {
+        let field = field_pattern(in l, pattern, i);
+        if field.kind != Pat::Bind {
+            continue;
+        }
+        let label = l.ast.px(add(pattern.b, i *% PATTERN_FIELD_WORDS));
+        for n in 0..nodes.len() {
+            let id = u64_at(in nodes, n);
+            let node = l.ast.ex(id);
+            if node.kind != X_NAME || n32(node.a) != n32(field.a) {
+                continue;
+            }
+            // The parameter's name has no type of its own at this span.
+            let base = l.ast.exs.len();
+            let mut whole = untyped(node, BASE_SPAN_WIDTH);
+            whole.a = w(param);
+            l.ast.exs.push(whole);
+            let mut read = node;
+            read.kind = X_FIELD;
+            read.a = base;
+            read.b = label;
+            let _set = l.ast.exs.try_set(id, read);
+        }
+    }
+}
+
+// The name of the parameter `i` of a clause function whose pattern binds no
+// name for all of it.
+fn unbound_name(inout l: L, i: u64) -> u32 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in UNBOUND_PREFIX.as_bytes());
+    push_decimal(inout bytes, i);
+    spelled(inout l, in bytes)
 }
 
 // The locals of `f` that the clauses of `h` read, which the copies pass on, or
@@ -1009,10 +1107,17 @@ fn clause_body(inout l: L, row: Handled, cell: u64) -> u64 {
     if row.aborts == NONE32 {
         return_values(inout l, body, n32(resume.a), cell);
     }
+    let op = l.ast.eop(row.op);
+    for i in 0..op.param_count {
+        let pattern = l.ast.pt(l.ast.x(add(clause.pattern_start, i)));
+        if pattern.kind == Pat::Constructor {
+            let param = unbound_name(inout l, i);
+            read_fields(inout l, pattern, param, body);
+        }
+    }
     if cell == NONE64 {
         return body;
     }
-    let op = l.ast.eop(row.op);
     let pattern = l.ast.x(add(clause.pattern_start, op.param_count));
     if l.ast.pt(pattern).kind != Pat::Bind {
         return body;
@@ -1048,10 +1153,7 @@ fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Captu
         param.name = if pattern.kind == Pat::Bind {
             n32(pattern.a)
         } else {
-            let mut bytes = ChunkSeq::new[u8]();
-            bytes.extend(in UNBOUND_PREFIX.as_bytes());
-            push_decimal(inout bytes, i);
-            spelled(inout l, in bytes)
+            unbound_name(inout l, i)
         };
         params.push(param);
     }
@@ -1495,8 +1597,23 @@ fn calls_of(in l: L, in nodes: ChunkSeq[u64], in locals: ChunkSeq[u32], fi: u64)
     count
 }
 
+// Whether an operation of the effect at `index` takes a parameter `inout`.
+fn lends(in l: L, index: u64) -> bool {
+    let effect = l.ast.effect_decl(index);
+    for i in 0.. effect.op_count {
+        let op = l.ast.eop(add(effect.op_start, i));
+        for p in 0..op.param_count {
+            if l.ast.param(add(op.param_start, p)).pass == TyPass::Inout {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Rewrites the handler at `id`, in function `from`, when a function it reaches
-// calls itself and every part of it has a shape the rewrite takes.
+// calls itself or expands widely, or an operation lends an argument, and every
+// part of it has a shape the rewrite takes.
 fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
     let at = l.ast.ex(id);
     let h = l.ast.handler(at.a);
@@ -1565,7 +1682,12 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
             calls_itself = recursive(inout l, row.function);
         }
     }
-    if !calls_itself && !expands_widely(inout l, h.body, in locals, effect.name) {
+    // An operation's `inout` argument is lent to the clause, which a clause
+    // function does and a clause expanded at the perform does not.
+    if !calls_itself
+        && !lends(in l, index)
+        && !expands_widely(inout l, h.body, in locals, effect.name)
+    {
         return;
     }
     // A function that holds a handler is rewritten where it is, so only the
