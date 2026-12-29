@@ -131,3 +131,61 @@ pub fn book_next(
     value.extend(in book[start..at]);
     true
 }
+
+// Each key and value is a length-prefixed part. Advance to its end only
+// when the whole part is available, including a possibly empty payload.
+pub fn book_part(in book: Slice[u8], inout at: u64) -> Option[(u64, u64)] {
+    let size = book.try_read_u64_le(at)?;
+    let first = at +% WORD_BYTES;
+    if size > book.len() -% first {
+        return Option::None;
+    }
+    at = first +% size;
+    Option::Some((first, at))
+}
+
+// The document store and its input snapshot each have unique keys.
+// While they agree, advance through the snapshot in store order. On
+// the first mismatch a close and reopen may have reordered the rows.
+// Look up that key and every remaining key independently.
+pub fn next_input(in book: Slice[u8], in key: Slice[u8], inout at: u64) -> Option[(u64, u64)] {
+    if at < book.len() {
+        let (first, past) = book_part(in book, inout at)?;
+        if book[first..past].eq(in key) {
+            return book_part(in book, inout at);
+        }
+        at = book.len();
+    }
+    let entry = find(in book, in key);
+    if entry.found {
+        Option::Some((entry.start, entry.end))
+    } else {
+        Option::None
+    }
+}
+
+test {
+    fn test_input_order_falls_back_to_lookup_after_a_reopen() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        mirror_set(inout input, in "a".as_bytes(), in "one".as_bytes());
+        mirror_set(inout input, in "b".as_bytes(), in "two".as_bytes());
+        mirror_set(inout input, in "c".as_bytes(), in "".as_bytes());
+        let bytes = input.as_slice();
+        let mut at: u64 = 0;
+        let Option::Some((a, end_a)) = next_input(in bytes, in "a".as_bytes(), inout at) else {
+            return false;
+        };
+        if at != end_a || !bytes[a..end_a].eq(in "one".as_bytes()) {
+            return false;
+        }
+        let Option::Some((c, end_c)) = next_input(in bytes, in "c".as_bytes(), inout at) else {
+            return false;
+        };
+        let Option::Some((b, end_b)) = next_input(in bytes, in "b".as_bytes(), inout at) else {
+            return false;
+        };
+        c == end_c
+            && bytes[b..end_b].eq(in "two".as_bytes())
+            && next_input(in bytes, in "absent".as_bytes(), inout at).is_none()
+    }
+}
