@@ -1852,6 +1852,51 @@ fn put_diagnostic(
     put(inout r#out, in DIAGNOSTIC_TAIL);
 }
 
+// One length-prefixed path per diagnostic, in report order. Its position
+// is its index in the JSON array, so no key or replacement search is needed.
+fn next_report_path(in paths: Slice[u8], inout at: u64) -> (u64, u64) {
+    let length = take_word(in paths, inout at);
+    let start = at;
+    at = at +% length;
+    (start, at)
+}
+
+test {
+    fn test_report_paths_preserve_interleaved_diagnostic_indices() -> bool {
+        let mut paths = ChunkSeq::new[u8]();
+        let target = "src/a.ves".as_bytes();
+        let other = "src/other.ves".as_bytes();
+        put_word_le(inout paths, target.len());
+        paths.extend(in target);
+        put_word_le(inout paths, other.len());
+        paths.extend(in other);
+        put_word_le(inout paths, target.len());
+        paths.extend(in target);
+        let source = "[{\"message\":\"first\"},{\"message\":\"other\"},{\"message\":\"last\"}]";
+        let doc = parse(in source.as_bytes());
+        let mut params = ChunkSeq::new[u8]();
+        let empty = "".as_bytes();
+        let count = put_diagnostics(
+            inout params,
+            in doc,
+            in paths.as_slice(),
+            in target,
+            in empty,
+            in empty,
+            0,
+        );
+        put(inout params, in "}");
+        let result = parse(in params.as_slice());
+        let list = field(in result, root(in result), in "diagnostics");
+        let first = field(in result, item(in result, list, 0), in "message");
+        let last = field(in result, item(in result, list, 1), in "message");
+        count == 2
+            && items(in result, list) == 2
+            && @vesper/json-doc::json::str_is(in result, first, in "first".as_bytes())
+            && @vesper/json-doc::json::str_is(in result, last, in "last".as_bytes())
+    }
+}
+
 // The `diagnostics` member for the report's diagnostics of `path`, and how
 // many there are.
 fn put_diagnostics(
@@ -1869,12 +1914,11 @@ fn put_diagnostics(
     let list = root(in doc);
     let mut count: u64 = 0;
     put(inout r#out, in "{\"diagnostics\":[");
-    let mut at: u64 = 0;
-    let mut index = ChunkSeq::new[u8]();
-    let mut named = ChunkSeq::new[u8]();
     let mut i: u64 = 0;
-    while book_next(in paths, inout at, inout index, inout named) {
-        if named.as_slice().eq(in path) && count < MAX_FILE_DIAGNOSTICS {
+    let mut at: u64 = 0;
+    while at < paths.len() && count < MAX_FILE_DIAGNOSTICS {
+        let (first, past) = next_report_path(in paths, inout at);
+        if paths[first..past].eq(in path) {
             if count != 0 {
                 put(inout r#out, in ",");
             } else {
@@ -1912,12 +1956,11 @@ fn shown_rows(
     put_word_le(inout record, text.len());
     record.extend(in text);
     let mut count: u64 = 0;
-    let mut at: u64 = 0;
-    let mut index = ChunkSeq::new[u8]();
-    let mut named = ChunkSeq::new[u8]();
     let mut i: u64 = 0;
-    while book_next(in paths, inout at, inout index, inout named) {
-        if named.as_slice().eq(in path) && count < MAX_FILE_DIAGNOSTICS {
+    let mut at: u64 = 0;
+    while at < paths.len() && count < MAX_FILE_DIAGNOSTICS {
+        let (first, past) = next_report_path(in paths, inout at);
+        if paths[first..past].eq(in path) {
             let diagnostic = item(in doc, list, i);
             let span = field(in doc, diagnostic, in "span");
             let mut head = ChunkSeq::new[u8]();
@@ -2006,7 +2049,8 @@ fn finish(
     } else {
         copy_of(in root_dir)
     };
-    // Each diagnostic's file, as a record under its number.
+    // Each diagnostic's path at its index in the report. Different
+    // diagnostics of the same file retain their publication order.
     let mut paths = ChunkSeq::new[u8]();
     let checked_from = physical_root(in base.as_slice());
     for i in 0..items(in doc, list) {
@@ -2018,9 +2062,8 @@ fn finish(
         } else {
             reported_path(in base.as_slice(), in checked_from.as_slice(), in name.as_slice())
         };
-        let mut number = ChunkSeq::new[u8]();
-        put_u64(inout number, i);
-        mirror_set(inout paths, in number.as_slice(), in path.as_slice());
+        put_word_le(inout paths, path.len());
+        paths.extend(in path.as_slice());
     }
     let members = open_members(in docs, in loose);
     // The files answered so far, by path, and the URIs they were given.
@@ -2105,25 +2148,25 @@ fn finish(
     }
     // The files no editor holds, read from disk.
     let mut at: u64 = 0;
-    let mut number = ChunkSeq::new[u8]();
-    let mut path = ChunkSeq::new[u8]();
-    while book_next(in paths.as_slice(), inout at, inout number, inout path) {
-        if book_has(in seen.as_slice(), in path.as_slice()) {
+    while at < paths.len() {
+        let (first, past) = next_report_path(in paths.as_slice(), inout at);
+        let path = paths[first..past];
+        if book_has(in seen.as_slice(), in path) {
             continue;
         }
         let mut uri = ChunkSeq::new[u8]();
-        push_local_uri(inout uri, in path.as_slice());
-        mirror_set(inout seen, in path.as_slice(), in uri.as_slice());
+        push_local_uri(inout uri, in path);
+        mirror_set(inout seen, in path, in uri.as_slice());
         // The check read the buffer of a document that holds the file through
         // a link, so the report's offsets are into that buffer.
         let mut holder = ChunkSeq::new[u8]();
         let mut buffer = ChunkSeq::new[u8]();
-        let held = member_root(in linked.as_slice(), in path.as_slice(), inout holder)
+        let held = member_root(in linked.as_slice(), in path, inout holder)
             && open_document(in docs, in holder.as_slice(), inout buffer).is_some();
         let text = if held {
             buffer
         } else {
-            match disk_text(in path.as_slice()) {
+            match disk_text(in path) {
                 Option::Some(bytes) => bytes,
                 Option::None => ChunkSeq::new[u8](),
             }
@@ -2133,7 +2176,7 @@ fn finish(
             inout params,
             in doc,
             in paths.as_slice(),
-            in path.as_slice(),
+            in path,
             in uri.as_slice(),
             in text.as_slice(),
             flags,
