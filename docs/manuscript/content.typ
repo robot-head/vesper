@@ -11171,7 +11171,7 @@ A handler asks about its client and its time through the response it holds. `res
 
 `@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams.
 
-`@vesper/prism-region` (`packages/vesper-prism-region`) gives a handler a region for each request. The program implements `RequestHandler` for its state, whose `handle` has the region `req`, and serves it through a function of one line that calls `answer_in_region`. The region holds 64 KiB and is freed when the call returns; taking more from it is a region fault, which ends the program. Natively it builds on x86-64 Linux. A handler with a foreign capability (`Ffi[..]`) of its own does not build natively through `answer_in_region` (#link("https://github.com/robot-head/vesper/issues/11473")[issue 11473]); such a program opens the region in that function itself.
+`@vesper/prism-region` (`packages/vesper-prism-region`) gives a handler a region for each request. The program implements `RequestHandler` for its state, whose `handle` has the region `req`, and serves it through a function of one line that calls `answer_in_region`. The region holds 64 KiB and is freed when the call returns; taking more from it is a region fault, which ends the program. Natively it builds on x86-64 Linux.
 
 The `Cancel` effect is not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
 
