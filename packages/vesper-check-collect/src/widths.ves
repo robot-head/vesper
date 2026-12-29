@@ -42,6 +42,7 @@ const SIGNED_DISTANCE: u8 = 5;
 
 // A builtin's family: the byte-order prefixes (kinds of 16 bits or more),
 // the bit builtins and the checked ones, and none.
+const MUL_WIDE: Str = "mul_wide";
 const F_NONE: u8 = 0;
 const F_TO_LE: u8 = 1;
 const F_TO_BE: u8 = 2;
@@ -240,7 +241,7 @@ fn family(in b: Slice[u8]) -> (u8, u8) {
 // module's own function may not take (`World::collect`).
 pub fn reserved_width_name(in name: Str) -> bool {
     let b = name.as_bytes();
-    if same(in b, 0, "mul_wide") {
+    if same(in b, 0, MUL_WIDE) {
         return true;
     }
     let (f, k) = family(in b);
@@ -623,6 +624,31 @@ fn w_fn_name(in a: Ast, i: u32) -> u32 {
 // names and does not define as a function, in name order, one per line;
 // a 64-bit `checked_mul` brings in `mul_wide` (`integer_widths::prelude`).
 pub fn width_source(in u: Uses, in module: Ast) -> String {
+    // Only builtins can emit a declaration. Collect them before sorting or
+    // copying the module's function names, and keep the original byte order
+    // among the declarations that contribute to the generated spans.
+    let mut names = interner_new();
+    let mut wide = false;
+    for i in 0..u.names.len() {
+        let sym = symbol_from_id(wrapping_u32(i));
+        let (start, end) = u.names.span(sym);
+        let text = u.names.text.as_bytes()[start..end];
+        let (f, k) = family(in text);
+        if f == F_NONE && !same(in text, 0, MUL_WIDE) {
+            continue;
+        }
+        if f == F_CHECKED_MUL && kind_bits(k) == U64_BITS {
+            wide = true;
+        }
+        let _ = names.intern_symbol_of(in u.names, sym);
+    }
+    if wide {
+        let _ = names.intern(in MUL_WIDE);
+    }
+    let mut r#out = String::new();
+    if names.len() == 0 {
+        return r#out;
+    }
     let mut defined = interner_new();
     for i in 0..module.m_items.len() {
         let it = match module.m_items.try_get(i) {
@@ -630,27 +656,10 @@ pub fn width_source(in u: Uses, in module: Ast) -> String {
             Option::None => ItemNode { kind: 0, node: none() },
         };
         if it.kind == I_FN {
-            let mut t = String::new();
-            let ok = module.names
-                .resolve_into(symbol_from_id(w_fn_name(in module, it.node)), inout t);
-            let s = defined.intern(in t.as_str());
+            let sym = symbol_from_id(w_fn_name(in module, it.node));
+            let _ = defined.intern_symbol_of(in module.names, sym);
         }
     }
-    let mut names = interner_new();
-    let mut wide = false;
-    for i in 0..u.names.len() {
-        let mut t = String::new();
-        let ok = u.names.resolve_into(symbol_from_id(wrapping_u32(i)), inout t);
-        let (f, k) = family(in t.as_bytes());
-        if f == F_CHECKED_MUL && kind_bits(k) == U64_BITS {
-            wide = true;
-        }
-        let s = names.intern(in t.as_str());
-    }
-    if wide {
-        let s = names.intern(in "mul_wide");
-    }
-    let mut r#out = String::new();
     let order = sorted_symbols(in names);
     for i in 0..order.len() {
         let id = order.try_get(i).unwrap_or(0);
@@ -667,7 +676,7 @@ pub fn width_source(in u: Uses, in module: Ast) -> String {
         let start = r#out.len();
         if f >= F_TO_LE && f <= F_FROM_BE {
             byte_order_source(inout r#out, t.as_str(), f, k);
-        } else if same(in t.as_bytes(), 0, "mul_wide") {
+        } else if same(in t.as_bytes(), 0, MUL_WIDE) {
             wide_source(inout r#out);
         } else if f >= F_LEADING_ZEROS && f <= F_WRAPPING_NEG {
             bit_source(inout r#out, t.as_str(), f, k);
@@ -679,4 +688,29 @@ pub fn width_source(in u: Uses, in module: Ast) -> String {
         }
     }
     r#out
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+    use self::prelude::uses_of;
+
+    fn width_text(in source: Str) -> String {
+        let a = lower_source(in source).ast;
+        let u = uses_of(in a);
+        width_source(in u, in a)
+    }
+
+    fn test_width_prelude_keeps_order_and_implicit_wide_multiply() -> bool {
+        let implicit = width_text(
+            in "fn f() { unrelated(); checked_mul_u64(1, 2); count_ones_u32(1); }"
+        );
+        let explicit = width_text(
+            in "fn f() { count_ones_u32(1); mul_wide(1, 2); checked_mul_u64(1, 2); }"
+        );
+        let suppressed = width_text(in "fn mul_wide() {} fn f() { mul_wide(); unrelated(); }");
+        !implicit.is_empty()
+            && implicit.as_bytes().eq(in explicit.as_bytes())
+            && suppressed.is_empty()
+            && width_text(in "fn f() { ordinary(); }").is_empty()
+    }
 }
