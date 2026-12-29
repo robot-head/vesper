@@ -1430,6 +1430,147 @@ theorem retired_id (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
     obtain ⟨wf,next,_⟩ := issue_valid tags t w old i
     exact ih _ wf next (issue_retired tags t w id gone i)
 
+/-!
+A submitted read keeps its owner and data in the driver until a
+matching completion moves them to the ready queue. A refused read
+goes straight to the queue. A cancellation changes the wake, and a
+take hands the same resources to the resuming worker. Count actual
+values with multiplicity, without assuming distinct data or owners.
+-/
+
+abbrev Holding (α σ β : Type) := Task σ β × Option α
+
+def Ready.resources : Ready α → Option α
+  | .spawn | .yielded => none
+  | .io data .. => some data
+
+def holding (v : NativeEvent α σ β) : Holding α σ β := (v.1, v.2.1.resources)
+
+def admitted (tags : Operation → UInt32) : Input α σ β → List (Holding α σ β)
+  | .spawn scope owner => [(⟨scope, none, owner⟩, none)]
+  | .yieldNow task =>
+    if task.pending = some (tags .yieldOp) then [(task, none)] else []
+  | .submit task data | .refused task data .. =>
+    if task.pending = some (tags .readOp) then [(task, some data)] else []
+  | .terminal .. | .cancel | .take => []
+
+def enqueued : Action α (Task σ β) → List (Holding α σ β)
+  | .put t r => [(t, r.resources)]
+  | .cancel | .take => []
+
+def pending (t : Table α σ β) : List (Holding α σ β) :=
+  t.requests.map fun r => (r.task, some r.resources)
+
+def delivered (answers : List (Answer α (Task σ β))) : List (Holding α σ β) :=
+  answers.filterMap (Option.map holding)
+
+private theorem remove_found {xs : List γ} {p : γ → Bool} {x : γ}
+    (found : xs.find? p = some x) : xs.Perm (x :: xs.eraseP p) := by
+  induction xs with
+  | nil => cases found
+  | cons y ys ih =>
+    by_cases hit : p y = true
+    · rw [List.find?_cons_of_pos hit] at found
+      rw [List.eraseP_cons_of_pos hit, Option.some.inj found]
+    · rw [List.find?_cons_of_neg hit] at found
+      rw [List.eraseP_cons_of_neg hit]
+      exact ((ih found).cons _).trans (.swap ..)
+
+theorem issue_balance (tags : Operation → UInt32) (t : Table α σ β)
+    (input : Input α σ β) :
+    let step := issue tags t input
+    (pending t ++ admitted tags input).Perm (step.1.flatMap enqueued ++ pending step.2) := by
+  cases input with
+  | spawn | cancel | take => simp [admitted, issue, enqueued, Ready.resources]
+  | yieldNow task =>
+    by_cases valid : task.pending = some (tags .yieldOp) <;>
+      simp [admitted, issue, valid, enqueued, Ready.resources]
+  | submit task data =>
+    by_cases valid : task.pending = some (tags .readOp)
+    · by_cases room : t.next < cancelBit <;>
+        simp [admitted, issue, valid, Table.insert, room, pending, enqueued, Report.ready,
+          Ready.resources]
+    · simp [admitted, issue, valid]
+  | refused task data code tookId =>
+    by_cases valid : task.pending = some (tags .readOp) <;> cases tookId <;>
+      simp [admitted, issue, valid, pending, burn_requests, enqueued, Report.ready, Ready.resources]
+  | terminal id result =>
+    cases taken : takeRequest t id with
+    | none => simp [admitted, issue, production_take, taken]
+    | some item =>
+      obtain ⟨r, next⟩ := item
+      have h := (take_iff t id r next).mp taken
+      have removed := (remove_found h.1).map (fun a => (a.task, some a.resources))
+      cases result <;> simpa [admitted, issue, production_take, taken, enqueued,
+        Report.ready, Ready.resources, pending, h.2] using removed
+
+theorem drive_balance (tags : Operation → UInt32) (t : Table α σ β)
+    (inputs : List (Input α σ β)) :
+    let result := drive tags t inputs
+    (pending t ++ inputs.flatMap (admitted tags)).Perm
+      (result.1.flatMap enqueued ++ pending result.2) := by
+  induction inputs generalizing t with
+  | nil => simp [drive]
+  | cons i inputs ih =>
+    have head := (issue_balance tags t i).append_right (inputs.flatMap (admitted tags))
+    have tail := (ih (issue tags t i).2).append_left ((issue tags t i).1.flatMap enqueued)
+    simp only [List.append_assoc] at head
+    simpa only [drive, List.flatMap_cons, List.flatMap_append, List.append_assoc] using
+      head.trans tail
+
+/-- Cancellation preserves the order and identity of ready holdings. -/
+theorem fifo_balance (xs : List (NativeEvent α σ β)) (actions : Issued α σ β) :
+    let result := fifo xs actions
+    xs.map holding ++ actions.flatMap enqueued =
+      delivered result.1 ++ result.2.map holding := by
+  induction actions generalizing xs with
+  | nil => simp [fifo, delivered]
+  | cons a actions ih =>
+    cases a with
+    | put task r =>
+      simpa [fifo, reference, enqueued, delivered, holding] using ih (xs ++ [(task,r,false)])
+    | cancel =>
+      have keep : (@holding α σ β) ∘ wrap = holding := rfl
+      simpa [fifo, reference, enqueued, delivered, List.map_map, keep] using ih (xs.map wrap)
+    | take =>
+      cases xs with
+      | nil => simpa [fifo, reference, enqueued, delivered] using ih []
+      | cons x xs =>
+        simpa [fifo, reference, enqueued, delivered] using
+          congrArg (List.cons (holding x)) (ih xs)
+
+/-- For every representable prefix, each admitted task with its scope,
+pending operation, owner and any I/O data is accounted for in the
+replies, the live queue or the driver's remaining requests. -/
+theorem scheduled_balance (tags : Operation → UInt32) (inputs : List (Input α σ β))
+    (rest : Residual) (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩
+      (drive tags Table.initial inputs).1) :
+    ∃ answers final waiting,
+      run rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1 =
+        some (answers, final) ∧ Models final waiting ∧
+      (inputs.flatMap (admitted tags)).Perm
+        (delivered answers ++ waiting.map holding ++ pending (drive tags Table.initial inputs).2) := by
+  obtain ⟨final, ran, model⟩ := ready_history rest _ fits
+  refine ⟨_, _, _, ran, model, ?_⟩
+  have eq := fifo_balance [] (drive tags Table.initial inputs).1
+  simp only [List.map_nil, List.nil_append] at eq
+  rw [← eq]
+  exact drive_balance tags Table.initial inputs
+
+/-- An identity distinct at admission cannot be delivered twice or
+simultaneously appear in a reply and the remaining queue or driver. -/
+theorem unique_delivery (tags : Operation → UInt32) (inputs : List (Input α σ β))
+    (rest : Residual) (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩
+      (drive tags Table.initial inputs).1)
+    (key : Holding α σ β → κ) (unique : ((inputs.flatMap (admitted tags)).map key).Nodup) :
+    ∃ answers final waiting,
+      run rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1 =
+        some (answers, final) ∧ Models final waiting ∧
+      ((delivered answers ++ waiting.map holding ++ pending (drive tags Table.initial inputs).2).map
+        key).Nodup := by
+  obtain ⟨answers, final, waiting, ran, model, balance⟩ := scheduled_balance tags inputs rest fits
+  exact ⟨answers, final, waiting, ran, model, (balance.map key).nodup unique⟩
+
 end Vesper.QueueCorrespondence
 
 namespace Vesper.TaskExit
