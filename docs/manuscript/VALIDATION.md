@@ -30,6 +30,21 @@ The WAL audit compares `append_batch`, `append_or_fail` and `append_caught` with
 
 The history theorems summarize all finite lists of requests. In particular, `emitted_capacity` compares the list of successful writes with a prediction using just the inputs and the available increments. A fresh build and a successful run establish the behavior of the tested executable on those cases. The proof about the extracted functions has its own assumptions.
 
+### Checking the WAL outcomes independently
+
+For a check independent of the checksum implementation, append eight zero bits to each payload byte. Divide that bit string by the polynomial `0x107` using XOR for subtraction. The low byte of the remainder is the expected tag. For payload `0x01`, the expected tag is `0x07`.
+
+Call `append_caught` with every payload and tag pair, both flush outcomes and three starting counts — zero, the maximum minus one and the maximum. Start each call with an idle store and a fresh batch. The 393,216 calls partition as follows.
+
+| First applicable condition | Result | Calls |
+| --- | --- | ---: |
+| Tag differs from the remainder | `BadCrc` | 391,680 |
+| Count is at the maximum | `Overflow` | 512 |
+| Flush fails | `Flush` | 512 |
+| Flush succeeds | Configured slot | 512 |
+
+Check that the transaction closes on every exit. Each error recycles the payload and preserves the index and count. Each success publishes the payload and adds one. For each of the 256 payloads, also start two increments below the maximum and submit two fresh, valid batches with identical bytes. Two successful flushes must consume both increments.
+
 ## Compiler and proof checks
 
 | Command | Evidence required |
@@ -157,11 +172,15 @@ The gate extracts both variants of `stack_plan`, the platform guard definitions 
 
 The [unwinder](../../packages/vesper-fiber-unwind/src/abi.ves) indexes those registers by DWARF column. For example, on x86-64 the instruction encoding of RBP is 5, but its DWARF column is 6. The extracted `register_index` finds slot 1 for that column on both x86 targets. The saved word is at byte 48 on System V and byte 272 on Win64. Using column 5 instead would select RDI on Windows.
 
-The [readback proofs](../../packages/vesper-fiber-unwind/UnwindCorrespondence.lean) check both directions of the register lookup, the width and the offset of all 25 general registers across the three layouts. They give the search five units of fuel per general register. The switch images supply the words at those offsets. `arm_handler`, `sysv_handler` and `win_handler` recover the requested installation at either park in the nested example. These results assume that the stack copy supplies the same words as the saved image.
+The [readback proofs](../../packages/vesper-fiber-unwind/UnwindCorrespondence.lean) check both directions of the register lookup, the width and the offset of all 25 general registers across the three layouts. They give the search five units of fuel per general register.
 
-`Reader.header` also checks the word reads at the start of the [stack walk](../../packages/vesper-fiber-unwind/src/walk.ves). Count the return address, each general register and each preserved vector word. System V reads 7 words, AArch64 reads 20 and Win64 reads 29. The Win64 count includes both halves of ten XMM registers.
+`Reader.header` checks the word reads at the start of the [stack walk](../../packages/vesper-fiber-unwind/src/walk.ves). Count the return address, each general register and each preserved vector word. System V reads 7 words, AArch64 reads 20 and Win64 reads 29. The Win64 count includes both halves of ten XMM registers.
 
-Each offset is word aligned, the words are disjoint and the last byte of each word lies inside the switch frame. The walk checks that adding the frame size to the saved stack pointer does not wrap, the copy contains the frame and its end is at or below the stack top. Under those three conditions the address and the index into the copy both fit, including the end of the last word. The proof uses the extracted layout functions and models the walk’s reads. It assumes the bytes in the copy are faithful.
+Each offset is word aligned and the words are disjoint. The walk checks that adding the frame size to the saved stack pointer does not wrap, the copy contains the frame and its end is at or below the stack top. `header_words` uses those guards to justify every word read, including its last byte.
+
+The gate extracts [`stack_read`](../../packages/vesper-fiber-unwind/src/stack.ves) alongside the layout functions. The reader has 14 blocks on the way to its loop, three per byte and two to finish. With 40 units of fuel, `read_failure` rejects exactly the requests that fail a width, address or copy bound. For every accepted request, `read_bytes` returns the little-endian sum of the bytes in range. For example, bytes `01 02` in increasing address order give 513. A two-byte read with only one byte left fails.
+
+`copied_view` compares the lookup of every register and eligible spill with the saved image. It assumes an aligned stack pointer and a complete copy whose bytes encode the parked machine’s words. With this premise, `arm_handler`, `sysv_handler` and `win_handler` recover the selected installation at either park in the nested example. The copying operation and decoding of caller metadata remain outside the proof.
 
 For Win64, the gate cross-compiles the fiber probe, links the COFF object with LLD and checks the section, link map and bytes through the padding before `first_frame`. The [decoder](../../tests/fixtures/lean_extract/evidence_win.proofs.lean) checks the instructions surrounding both general-register banks and decodes the two sets of moves independently. The publication cell must lie outside both frames. The live spill area starts above the return address and the four home slots.
 

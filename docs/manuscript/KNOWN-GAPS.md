@@ -178,13 +178,14 @@ of source handlers into that model is open. Source grade inference, full
 dependent-heap calls and integration with linear handler state are open.
 For a supplied allocation table and decoded unwind rows, the AArch64,
 System V x86-64 and Win64 switch proofs check the listed general-register
-identities, spill bounds and aliases together. The extracted register and
-offset calculations recover both handler identities of the nested example
-from the saved words. The Win64 proof leaves the values of floating-point,
-vector and thread state abstract. Deriving the table and rows from each
-generated call site, decoding the unwind metadata and connecting stack
-copies to the word view remain open. The native prototype needs a parking
-clock at each required depth.
+identities, spill bounds and aliases together. On a complete, aligned
+copy of the stack, the extracted byte reader recovers the words used for
+register and spill lookups. The nested example recovers both handler
+identities. The Win64 proof leaves the values of floating-point, vector
+and thread state abstract. Deriving the table and rows from each
+generated call site, decoding the metadata and proving that the runtime
+copies the parked bytes faithfully remain open. The native prototype
+needs a parking clock at each required depth.
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. The proof uses its extracted

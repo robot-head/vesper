@@ -280,9 +280,19 @@ _READER_EXTRACTION = "UnwindExtracted"
 _READER_SOURCE = "packages/vesper-fiber-unwind/"
 _READER_REPORT = _READER_EXTRACTION + ".report"
 _READER_INDEX = "register_index"
-_READER_BLOCKS = [0, 1, 2, 3, 4, 5, 6, 8]
-_READER_PARTIALS = ["$block_" + _READER_INDEX + "_" + str(i) for i in _READER_BLOCKS] + [_READER_INDEX]
-_READER_TOTALITY = [_READER_INDEX + ": fuel"]
+_READER_STACK = _READER_SOURCE + "src/stack.ves"
+_READER_READ = "stack_read"
+# The report lists cyclic definitions and their callers in name order.
+_READER_BLOCKS = {
+    _READER_INDEX: [0, 1, 2, 3, 4, 5, 6, 8],
+    _READER_READ: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 18, 19, 20, 22, 23, 24, 25],
+}
+_READER_PARTIALS = sorted([
+    "$block_" + name + "_" + str(i)
+    for name, blocks in _READER_BLOCKS.items()
+    for i in blocks
+]) + _READER_BLOCKS.keys()
+_READER_TOTALITY = [name + ": fuel" for name in _READER_BLOCKS]
 _WIN = _UNWIND + "Win64."
 _ALLOCATION = _UNWIND + "Checked."
 _EVIDENCE_MODEL = "HandlerEvidence"
@@ -13132,6 +13142,21 @@ def _emit(ctx, tool, args, directory):
         fail("%s %s failed" % (tool, " ".join(args)))
     return result.stdout
 
+# Single-file extraction needs the declaration of WORD_BYTES in scope.
+# Keep both modules intact apart from stack.ves's comments and import.
+def _reader_source(abi, stack):
+    comments, imported, body = stack.partition("use self::abi::WORD_BYTES;")
+    only_docs = all([not line.strip() or line.startswith("//!") for line in comments.splitlines()])
+    _require(imported and only_docs, "Unexpected stack reader import")
+    return abi + body
+
+def _reader_input(ctx, root, artifacts, source):
+    abi = ctx.std.fs.read_to_string(root + "/" + source)
+    stack = ctx.std.fs.read_to_string(root + "/" + _READER_STACK)
+    path = _READER_EXTRACTION + ".ves"
+    ctx.std.fs.write(artifacts + "/" + path, _reader_source(abi, stack))
+    return path
+
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
         return fission_exports(ctx, root, vesper, artifacts, wasmtime)
@@ -13166,6 +13191,9 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         directory = artifacts
     elif spec.module == _DECISION_MODULE:
         source = _decision_input(ctx, root, artifacts, source)
+        directory = artifacts
+    elif spec.module == _READER_EXTRACTION:
+        source = _reader_input(ctx, root, artifacts, source)
         directory = artifacts
     prefix = ["run", "--dir", ".", vesper] if wasmtime else []
     argv = prefix + ["emit", "--emit", "lean", source]
@@ -20524,6 +20552,23 @@ _CIRCUIT = "Vesper.CircuitTranslation."
 
 _DEPENDENCIES = {
     _READER_PROOF: {
+        _READER + "littleEndian_bound": [_READER + "littleEndian", _READER + "byteRadix"],
+        _READER + "read_bytes": [
+            _READER + "canRead", _READER + "littleEndian", "FiberUnwind.Vesper.stack_read$fuel",
+            "FiberUnwind.Vesper.$block_stack_read_23$fuel", "FiberUnwind.Vesper.Option::unwrap_or",
+        ],
+        _READER + "read_failure": [
+            _READER + "canRead", _READER + "read_bytes", "FiberUnwind.Vesper.stack_read$fuel",
+        ],
+        _READER + "word_at": [_READER + "InCopy", _READER + "read_bytes", _READER + "littleEndian_bound"],
+        _READER + "header_words": [
+            _READER + "word_at", _READER + "header", _READER + "frameWords", "FiberUnwind.Vesper.stack_read$fuel",
+        ],
+        _READER + "copied_view": [
+            _READER + "fromStack", _READER + "readback", _READER + "Copied", _READER + "word_at",
+            _READER + "fetch", _READER + "arm_layout", _READER + "sysv_layout", _READER + "win_layout",
+            _UNWIND + "readable",
+        ],
         _READER + "header": [
             "FiberUnwind.Vesper.known_abi", "FiberUnwind.Vesper.general_count",
             "FiberUnwind.Vesper.switch_frame_bytes", "FiberUnwind.Vesper.return_offset",
@@ -20540,9 +20585,11 @@ _DEPENDENCIES = {
             _READER + "header", _READER + "arm_layout", _READER + "readback", _UNWIND + "Arm.parked",
         ],
         _READER + "arm_table": [
+            _READER + "copied_view", _READER + "Reads",
             _READER + "arm_readback", _UNWIND + "Arm.allocation_table", _UNWIND + "Checked.accepts_exact",
         ],
         _READER + "arm_handler": [
+            _READER + "copied_view", _READER + "Reads",
             _READER + "arm_readback", _NESTED + "Arm.saved_identity", _NESTED + "captured",
         ],
         _READER + "sysv_layout": [
@@ -20555,9 +20602,11 @@ _DEPENDENCIES = {
             _READER + "header", _READER + "sysv_layout", _READER + "readback", _UNWIND + "SysV.parked",
         ],
         _READER + "sysv_table": [
+            _READER + "copied_view", _READER + "Reads",
             _READER + "sysv_readback", _UNWIND + "SysV.allocation_table", _UNWIND + "Checked.accepts_exact",
         ],
         _READER + "sysv_handler": [
+            _READER + "copied_view", _READER + "Reads",
             _READER + "sysv_readback", _NESTED + "SysV.saved_identity", _NESTED + "captured",
         ],
         _READER + "win_layout": [
@@ -20570,9 +20619,11 @@ _DEPENDENCIES = {
             _READER + "header", _READER + "win_layout", _READER + "readback", _UNWIND + "Win64.parked",
         ],
         _READER + "win_table": [
+            _READER + "copied_view", _READER + "Reads",
             _READER + "win_readback", _UNWIND + "Win64.allocation_table", _UNWIND + "Checked.accepts_exact",
         ],
         _READER + "win_handler": [
+            _READER + "copied_view", _READER + "Reads",
             _READER + "win_readback", _NESTED + "Win64.saved_identity", _NESTED + "captured",
         ],
     },
@@ -26263,6 +26314,8 @@ def _bootstrap_sources(ctx, root):
     inputs = {}
     for name, spec in _GENERATED.items():
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
+        if spec.module == _READER_EXTRACTION:
+            sources += [_READER_STACK]
         if name == _QUEUE_PROOF:
             sources += [_URING_SOURCE, "lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
                                                _FIBER_SOURCE, _SWITCH_SOURCE, _STACK_SOURCE]
