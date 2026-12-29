@@ -89,8 +89,9 @@ aspect manuscript verify -- --typst /path/to/typst --lean /path/to/lean --vesper
 ```
 
 `check-layout` checks the published PDF against the source and reports
-page, bookmark, link and listing counts. Only full verification runs the
-Lean kernel audit.
+page, bookmark, link and listing counts. `verify` also runs the Lean kernel
+audit. The [Chapter 1 checks](VALIDATION.md#compiler-and-proof-checks)
+include a separate audit for the chapter’s evidence table.
 
 The published PDF lives in Git LFS. Run `git lfs install` once per clone before you
 commit it, and `git lfs pull` before `check-layout`. CI refuses a PDF that is

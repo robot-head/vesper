@@ -13368,12 +13368,52 @@ def _compile_arena_inputs(ctx, root, artifacts, modules, spec, proof, audits):
         modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = imports)
     return _proof_owners(families, audits[_ARENA_MODULE_NAME])
 
+_EXTRACT_TASK = "extract-module"
+_EXTRACT_ARGS = ["PROOF", "DIRECTORY", "VESPER"]
+_EXTRACT_USAGE = "aspect manuscript " + _EXTRACT_TASK + " -- " + " ".join(_EXTRACT_ARGS) + " [WASMTIME]"
+
+def _extract_module(ctx):
+    args = ctx.args.tool_args
+    if len(args) not in [len(_EXTRACT_ARGS), len(_EXTRACT_ARGS) + 1]:
+        ctx.std.process.exit(2, _EXTRACT_USAGE)
+    name, directory, tool = args[:len(_EXTRACT_ARGS)]
+    _require(name in _GENERATED, "Unknown correspondence proof " + name)
+    root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
+    artifacts = root_path(cwd, directory)
+    spec = _GENERATED[name]
+    target = artifacts + "/" + spec.module + ".lean"
+    _require(not ctx.std.fs.exists(target), "Extraction already exists: " + target)
+    ctx.std.fs.create_dir_all(artifacts)
+    wasmtime = args[-1] if len(args) > len(_EXTRACT_ARGS) else None
+    if wasmtime and ("/" in wasmtime or "\\" in wasmtime):
+        wasmtime = root_path(cwd, wasmtime)
+    vesper = root_path(cwd, tool) if wasmtime or "/" in tool or "\\" in tool else tool
+    generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec)
+    _require(generated.strip(), "Empty extraction for " + spec.source)
+    ctx.std.fs.write(target, generated)
+    return 0
+
+extract_module = task(
+    kind = _EXTRACT_TASK, group = ["manuscript"],
+    summary = "Extract one correspondence proof's Lean inputs and reports",
+    implementation = _extract_module, args = {"tool_args": args.trailing_var_args(description = _EXTRACT_USAGE)},
+)
+
+# The reports and their intermediate strings occupy several GiB. Release
+# each extractor's heap before loading the next one or starting Lean.
+# The parent owns the fresh directory and retains every checked file.
+def _stage_module(ctx, root, vesper, wasmtime, artifacts, name):
+    args = ["manuscript", _EXTRACT_TASK, "--", name, artifacts, vesper]
+    if wasmtime:
+        args.append(wasmtime)
+    _emit(ctx, ctx.std.env.current_exe(), args, root)
+    path = artifacts + "/" + _GENERATED[name].module + ".lean"
+    _require(ctx.std.fs.exists(path) and ctx.std.fs.metadata(path).size, "Missing extraction for " + name)
+
 # Extract one generated module and set up the proofs that import it.
 def _generated_module(ctx, root, vesper, wasmtime, artifacts, modules, audits, name):
     spec = _GENERATED[name]
-    generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec)
-    _require(generated.strip(), "Empty extraction for " + spec.source)
-    ctx.std.fs.write(artifacts + "/" + spec.module + ".lean", generated)
+    _stage_module(ctx, root, vesper, wasmtime, artifacts, name)
     modules[spec.module] = struct(tree = artifacts, relative = spec.module + ".lean", imports = [])
     if name == _DECISION_PROOF:
         audits.update(_decision_proofs(ctx, root, modules, audits[name]))
@@ -26428,10 +26468,8 @@ def _bootstrap_evidence(ctx):
     _require(replay["cli_sha256"] == hashes["recomposed.wasm"], "Replayed a different CLI")
     _require(replay["theorems"] == len(replay["axioms"]) and replay["theorems"], "Incomplete kernel replay")
     files = _extraction_inventory([spec.module for spec in _GENERATED.values()], _EXTRACTION_FILES)
-    for spec in _GENERATED.values():
-        supplied = _extraction(ctx, root, cli, wasmtime, chain, spec)
-        _require(supplied.strip(), "Empty extraction for " + spec.source)
-        ctx.std.fs.write(chain + "/" + files[spec.module], supplied)
+    for name in _GENERATED:
+        _stage_module(ctx, root, cli, wasmtime, chain, name)
     hashes.update(_match_extractions(ctx, chain, retained, files, replay["extraction_sha256"]))
     for key, path in inputs.items():
         _require(hashes[key] == _file_hash(ctx, path), "Changed extractor input: " + key)

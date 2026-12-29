@@ -166,6 +166,13 @@ The gate extracts both variants of `stack_plan`, the platform guard definitions 
 
 ### Handler frames
 
+To inspect the inputs to the byte-reader proofs, run
+`aspect manuscript extract-module -- UnwindCorrespondence DIRECTORY CLI.wasm WASMTIME`
+with a fresh output directory. Compare `UnwindExtracted.ves` with the ABI and stack
+sources. The report contains both the executable extraction and the proof module.
+The Chapter 1 audit compiles the latter from `UnwindExtracted.lean` and replays its
+proofs along with the linked switch checks.
+
 `EvidenceUnwind.Checked.equal_words` uses two caller registers that both need identity 7 from the inner handler. With a canonical frame address of 96, offsets 16 and 8 select separate words at 80 and 88. Both words may contain 7. Repeating offset 8 fails even though each lookup alone still gives 7. The other controls cover an unaligned word, overlap with the switch’s publication cell, the outer identity, a frame that makes no progress and an invalid register.
 
 `Arm.allocation_table`, `SysV.allocation_table` and `Win64.allocation_table` check every entry against a single switch execution. The check maps register indices to ABI numbers, restricts spills to complete aligned live words and traces the supplied unwind rows. It assumes the switch’s entry conditions. The compiler’s choice of entries and decoding of the rows remain separate obligations.
