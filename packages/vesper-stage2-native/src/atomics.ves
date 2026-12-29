@@ -35,7 +35,6 @@ const MEMORY_ORDER_LOAD: u64 = 1;
 const MEMORY_ORDER_ADD: u64 = 2;
 const ATOMIC_OPERAND_ADD: u64 = 1;
 const MAX_LOCAL_ATOMICS: u64 = 16;
-const UNBOUND_ATOMIC: u32 = 4294967295;
 const BORROWED_ATOMIC: u64 = MAX_LOCAL_ATOMICS;
 const MEMORY_ORDER_TYPE: Str = "MemoryOrder";
 const RELAXED: Str = "MemoryOrder::Relaxed";
@@ -46,7 +45,7 @@ const SEQ_CST: Str = "MemoryOrder::SeqCst";
 
 copy struct Cell {
     constructor: u32,
-    owner: u32,
+    owner: Option[u32],
 }
 
 copy struct CellValue {
@@ -81,7 +80,7 @@ fn value_cell(in values: Slice[CellValue], id: u64) -> u64 {
 fn binding_cell(in cells: Slice[Cell], owner: u32) -> u64 {
     for i in 0..cells.len() {
         if let Option::Some(cell) = cells.try_get(i) {
-            if cell.owner == owner {
+            if cell.owner == Option::Some(owner) {
                 return i;
             }
         }
@@ -133,12 +132,12 @@ pub fn plan_atomic_frame(
         return Option::Some(AtomicFrame { cells, bytes: 0 });
     }
     let mut values = ChunkSeq::new[CellValue]();
-    let mut publish = UNBOUND_ATOMIC;
-    let mut constructor = UNBOUND_ATOMIC;
+    let mut publish: Option[u32] = Option::None;
+    let mut constructor: Option[u32] = Option::None;
     if role == WorkerRole::Owner {
         if let Option::Some(bound) = worker {
-            publish = bound.plan.job_value;
-            constructor = bound.plan.atomic_constructor;
+            publish = Option::Some(bound.plan.job_value);
+            constructor = Option::Some(bound.plan.atomic_constructor);
         }
     }
     for block in row.b0..add(row.b0, row.bc) {
@@ -147,7 +146,7 @@ pub fn plan_atomic_frame(
             let inst = low.program.inst(i);
             let op = atomic_operation(in low, inst);
             if op == AtomicBuiltin::New {
-                if (block != row.b0 && inst.dest != constructor)
+                if (block != row.b0 && constructor != Option::Some(inst.dest))
                     || cells.len() >= MAX_LOCAL_ATOMICS
                     || call_arity(in low, inst) != 1
                     || scalar_kind(in low, inst.ty) != ScalarKind::AtomicWord
@@ -155,7 +154,7 @@ pub fn plan_atomic_frame(
                     return Option::None;
                 }
                 values.push(CellValue { value: w(inst.dest), cell: cells.len() });
-                cells.push(Cell { constructor: inst.dest, owner: UNBOUND_ATOMIC });
+                cells.push(Cell { constructor: inst.dest, owner: Option::None });
             } else if scalar_kind(in low, inst.ty) == ScalarKind::AtomicWord {
                 if let Option::Some(bound) = worker {
                     let root = if role == WorkerRole::Owner {
@@ -220,8 +219,11 @@ pub fn plan_atomic_frame(
                 if cell == NO_VALUE || at == receiver {
                     continue;
                 }
-                if inst.op == Op::Data && inst.dest == publish && value == w(constructor) {
-                    continue;
+                if inst.op == Op::Data && publish == Option::Some(inst.dest) {
+                    match constructor {
+                        Option::Some(built) if value == w(built) => continue,
+                        _ => (),
+                    }
                 }
                 if inst.op != Op::Bind
                     || at != inst.a
@@ -230,9 +232,10 @@ pub fn plan_atomic_frame(
                     return Option::None;
                 }
                 let owner = n32(low.program.op(add(inst.a, BIND_NAME)));
-                let old = cells.try_get(cell)
-                    .unwrap_or(Cell { constructor: UNBOUND_ATOMIC, owner: UNBOUND_ATOMIC });
-                if old.owner != UNBOUND_ATOMIC
+                let Option::Some(old) = cells.try_get(cell) else {
+                    return Option::None;
+                };
+                if old.owner.is_some()
                     || w(old.constructor) != value
                     || binding_cell(in cells.as_slice(), owner) != NO_VALUE
                 {
