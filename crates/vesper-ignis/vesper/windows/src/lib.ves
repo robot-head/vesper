@@ -470,12 +470,15 @@ fn read_pointer(address: u64) -> Option[u64] eff [Ffi[IgnisWin32]] {
 }
 
 // Read only ABI-defined slots on live interfaces returned by D3D12.
-fn vtable_method(object: u64, slot: u64) -> Option[u64] eff [Ffi[IgnisWin32]] {
+fn vtable_method(object: u64, slot: u64) -> Option[usize] eff [Ffi[IgnisWin32]] {
     let table = match read_pointer(object) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    read_pointer(table +% slot *% POINTER_BYTES)
+    match read_pointer(table +% slot *% POINTER_BYTES) {
+        Option::Some(method) => Option::Some(wrapping_usize(method)),
+        Option::None => Option::None,
+    }
 }
 
 // Takes over the COM reference at `word`: dropping the result releases it.
@@ -541,7 +544,7 @@ fn release_listed(sink owned: ChunkSeq[IUnknown]) eff [Ffi[IgnisWin32]] {}
 
 // Gives up the references without releasing them, for objects the GPU may
 // still use.
-fn abandon_listed(inout owned: ChunkSeq[IUnknown]) eff [Ffi[IgnisWin32]] {
+fn abandon_listed(inout owned: ChunkSeq[IUnknown]) {
     loop {
         match owned.pop() {
             Option::Some(object) => abandon_object(sink object),
@@ -2653,15 +2656,13 @@ fn run_bound_buffer_copy_graph(
                         }
                     }
                 }
-                objects.resources.push(keep_object(
-                    inout objects.owned,
-                    sink create_committed_resource(
-                        device,
-                        HEAP_DEFAULT,
-                        RESOURCE_STATE_COMMON,
-                        in desc,
-                    )?,
-                ));
+                let created_resource = create_committed_resource(
+                    device,
+                    HEAP_DEFAULT,
+                    RESOURCE_STATE_COMMON,
+                    in desc,
+                )?;
+                objects.resources.push(keep_object(inout objects.owned, sink created_resource));
                 continue;
             }
             let (heap, state) = match resource.allocation {
@@ -2684,10 +2685,8 @@ fn run_bound_buffer_copy_graph(
             if let BufferGraphAllocation::BufferGraphUnordered = resource.allocation {
                 desc.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             }
-            let buffer = keep_object(
-                inout objects.owned,
-                sink create_committed_resource(device, heap, state, in desc)?,
-            );
+            let created_resource = create_committed_resource(device, heap, state, in desc)?;
+            let buffer = keep_object(inout objects.owned, sink created_resource);
             objects.resources.push(buffer);
             if let BufferGraphAllocation::BufferGraphUpload(word) = resource.allocation {
                 let _ = transfer_cpu_word(buffer, true, word)?;
@@ -2862,11 +2861,10 @@ fn record_buffer_graph_barriers(
         {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
         }
-        let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
-        let list = keep_object(
-            inout objects.owned,
-            sink create_list(device, allocator, kind, enhanced, false)?,
-        );
+        let created_allocator = create_allocator(device, kind)?;
+        let allocator = keep_object(inout objects.owned, sink created_allocator);
+        let created_list = create_list(device, allocator, kind, enhanced, false)?;
+        let list = keep_object(inout objects.owned, sink created_list);
         let binding = RecordedList { queue: batch.queue, list };
         objects.lists.push(binding);
         let end = batch.first +% batch.count;
@@ -3029,11 +3027,10 @@ fn run_scoped_buffer_graph(
                 Option::Some(queue) => queue.kind,
                 Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
             };
-            let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
-            list = keep_object(
-                inout objects.owned,
-                sink create_list(device, allocator, kind, true, true)?,
-            );
+            let created_allocator = create_allocator(device, kind)?;
+            let allocator = keep_object(inout objects.owned, sink created_allocator);
+            let created_list = create_list(device, allocator, kind, true, true)?;
+            list = keep_object(inout objects.owned, sink created_list);
             let binding = objects.lists.len();
             objects.lists.push(RecordedList { queue: current_queue, list });
             grouped.push(CopyPlanCommand {
@@ -3146,10 +3143,12 @@ fn record_scoped_buffer_graph_barrier(
                 full,
             )?;
             part.sync_after = BARRIER_SYNC_NONE;
-            let fence = keep_object(
-                inout objects.owned,
-                sink create_fence_with_flags(device, 0, FENCE_ALLOW_COMMAND_LIST_BARRIERS)?,
-            );
+            let created_fence = create_fence_with_flags(
+                device,
+                0,
+                FENCE_ALLOW_COMMAND_LIST_BARRIERS,
+            )?;
+            let fence = keep_object(inout objects.owned, sink created_fence);
             open.try_set((open.len() -% 1), OpenBufferGraphSplit { queue: 0, barrier, fence });
             record_graph_fence_barrier(list, in part, fence, true)
         },
@@ -3465,11 +3464,10 @@ fn record_buffer_graph_compute(
         Option::Some(pipeline) => pipeline,
         Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
-    let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
-    let list = keep_object(
-        inout objects.owned,
-        sink create_list(device, allocator, kind, false, false)?,
-    );
+    let created_allocator = create_allocator(device, kind)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
+    let created_list = create_list(device, allocator, kind, false, false)?;
+    let list = keep_object(inout objects.owned, sink created_list);
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let output = objects.resources.try_get(index).unwrap_or(0);
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
@@ -3607,21 +3605,15 @@ fn prepare_render_target_pass(
     };
     let resource = objects.resources.try_get(index).unwrap_or(0);
     view.call(device, resource, in desc, handle);
-    let allocator = keep_object(
-        inout objects.owned,
-        sink create_allocator(device, COMMAND_LIST_DIRECT)?,
-    );
+    let created_allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
     let list = if mesh {
         let iid = mesh_work_graph_list_iid();
-        keep_object(
-            inout objects.owned,
-            sink create_list_with_iid(device, allocator, COMMAND_LIST_DIRECT, in iid)?,
-        )
+        let created_list = create_list_with_iid(device, allocator, COMMAND_LIST_DIRECT, in iid)?;
+        keep_object(inout objects.owned, sink created_list)
     } else {
-        keep_object(
-            inout objects.owned,
-            sink create_list(device, allocator, COMMAND_LIST_DIRECT, false, false)?,
-        )
+        let created_list = create_list(device, allocator, COMMAND_LIST_DIRECT, false, false)?;
+        keep_object(inout objects.owned, sink created_list)
     };
     objects.lists.push(RecordedList { queue, list });
     Result::Ok((list, handle))
@@ -3827,14 +3819,13 @@ fn record_buffer_graph_texture(
         ) => RESOURCE_STATE_COPY_SOURCE,
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
-    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
+    let created_allocator = create_allocator(device, queue.kind)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
     // Copy queues keep textures in COMMON and cannot record layout transitions.
     let transition = !planned && queue.kind != COMMAND_LIST_COPY;
     let enhanced = transition && !objects.force_legacy_barriers && query_enhanced_barriers(device)?;
-    let list = keep_object(
-        inout objects.owned,
-        sink create_list(device, allocator, queue.kind, enhanced, false)?,
-    );
+    let created_list = create_list(device, allocator, queue.kind, enhanced, false)?;
+    let list = keep_object(inout objects.owned, sink created_list);
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let method = match vtable_method(list, LIST_COPY_TEXTURE_REGION_SLOT) {
         Option::Some(pointer) => CopyTextureRegion::from_raw(pointer),
@@ -3924,11 +3915,10 @@ fn record_buffer_graph_pass(
         Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
     let region = buffer_graph_region(in objects.resources.as_slice(), in resources, pass)?;
-    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
-    let list = keep_object(
-        inout objects.owned,
-        sink create_list(device, allocator, queue.kind, false, false)?,
-    );
+    let created_allocator = create_allocator(device, queue.kind)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
+    let created_list = create_list(device, allocator, queue.kind, false, false)?;
+    let list = keep_object(inout objects.owned, sink created_list);
     objects.lists.push(RecordedList { queue: pass.queue, list });
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
     write_buffer_copy_region(list, region)?;
@@ -7715,7 +7705,8 @@ fn storage_create_status(factory: u64) -> Result[u64, StorageNativeError] eff [F
     Result::Ok(array)
 }
 
-fn storage_method(queue: u64, slot: u64) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+fn storage_method(queue: u64, slot: u64) -> Result[usize, StorageNativeError]
+    eff [Ffi[IgnisWin32]] {
     match vtable_method(queue, slot) {
         Option::Some(method) => Result::Ok(method),
         Option::None => Result::Err(StorageNativeError::InvalidStorageInterface),
@@ -9707,7 +9698,7 @@ fn set_storage_heap_indices(list: u64, indices: HeapIndices) -> Result[Unit, Fen
     }
 }
 
-fn compute_method(object: u64, slot: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+fn compute_method(object: u64, slot: u64) -> Result[usize, FenceProbeError] eff [Ffi[IgnisWin32]] {
     match vtable_method(object, slot) {
         Option::Some(method) => Result::Ok(method),
         Option::None => Result::Err(FenceProbeError::InvalidInterface),
@@ -11111,7 +11102,7 @@ fn storage_pool_consumer_submitted(
 }
 
 fn fail_storage_pool_submit(
-    inout pool: StorageBufferPool,
+    inout pool.{leases, slots}: StorageBufferPool,
     index: u64,
     generation: u64,
     error: StorageNativeError,
@@ -11343,7 +11334,7 @@ fn release_storage_pool_slot(
 /// Abandons a request when its original pool cannot be recovered. The native
 /// event and allocation remain reserved because the request may still signal them.
 pub fn quarantine_storage_pool_readback(sink request: PendingStoragePoolReadback)
-    eff [Ffi[PulseSys]] {
+    eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let PendingStoragePoolReadback {
         port: _,
         slot: _,
@@ -12034,7 +12025,8 @@ fn reserve_texture_descriptors(
         if graph_descriptor_ceiling(index) <= widen_u64(STORAGE_SHADER_DESCRIPTOR_COUNT) {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
         }
-        let fence = keep_object(inout session.fences, sink create_fence(session.device, 0)?);
+        let created_fence = create_fence(session.device, 0)?;
+        let fence = keep_object(inout session.fences, sink created_fence);
         session.pairs.push(DescriptorRetirement { fence, generation: 0 });
     }
     let Option::Some(previous) = session.pairs.try_get(index) else {
@@ -13398,7 +13390,7 @@ fn dxc_target(stage: DxcStage) -> Result[u64, DxcError] eff [Ffi[IgnisWin32]] {
     }
 }
 
-fn dxc_method(object: u64, slot: u64) -> Result[u64, DxcError] eff [Ffi[IgnisWin32]] {
+fn dxc_method(object: u64, slot: u64) -> Result[usize, DxcError] eff [Ffi[IgnisWin32]] {
     match vtable_method(object, slot) {
         Option::Some(method) => Result::Ok(method),
         Option::None => Result::Err(DxcError::DxcInvalidInterface),
@@ -15817,7 +15809,7 @@ pub linear struct NativeWorkGraph {
     mesh_record_limit: u32,
 }
 
-fn work_graph_method(object: u64, slot: u64) -> Result[u64, ShaderDeliveryError]
+fn work_graph_method(object: u64, slot: u64) -> Result[usize, ShaderDeliveryError]
     eff [Ffi[IgnisWin32]] {
     match vtable_method(object, slot) {
         Option::Some(method) => Result::Ok(method),
@@ -17762,11 +17754,10 @@ fn record_buffer_graph_raygen(
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     };
     let iid = command_list4_iid();
-    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
-    let list = keep_object(
-        inout objects.owned,
-        sink create_list_with_iid(device, allocator, queue.kind, in iid)?,
-    );
+    let created_allocator = create_allocator(device, queue.kind)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
+    let created_list = create_list_with_iid(device, allocator, queue.kind, in iid)?;
+    let list = keep_object(inout objects.owned, sink created_list);
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let output = objects.resources.try_get(index).unwrap_or(0);
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
