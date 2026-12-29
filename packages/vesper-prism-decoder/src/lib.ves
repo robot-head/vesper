@@ -83,6 +83,10 @@ pub struct Head {
     content_length: u64,
     is_head: bool,
     close: bool,
+    // Whether the request is HTTP/1.0.
+    http10: bool,
+    // Whether the client waits for `100 Continue` before it sends the body.
+    continues: bool,
 }
 
 pub struct DecoderCore {
@@ -100,6 +104,11 @@ pub struct DecoderCore {
     // 7.8). It is refused otherwise.
     allow_upgrade: bool,
 }
+
+const VERSION_1_0: Str = "HTTP/1.0";
+const VERSION_1_1: Str = "HTTP/1.1";
+const CONTINUE_EXPECTATION: Str = "100-continue";
+const HOST_NAME: Str = "host";
 
 copy enum Scan {
     Found(u64),
@@ -122,6 +131,8 @@ fn empty_head() -> Head {
         content_length: 0,
         is_head: false,
         close: false,
+        http10: false,
+        continues: false,
     }
 }
 
@@ -147,8 +158,8 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
     if m_hi == 0 || !all_token(in h, 0, m_hi) || t_hi == t_lo || v_hi < line_hi {
         return bad(Error::InvalidRequestLine);
     }
-    // HTTP/1.0 is refused, with 505.
-    if !eq_lit(in h, v_lo, v_hi, "HTTP/1.1", false) {
+    let http10 = eq_lit(in h, v_lo, v_hi, VERSION_1_0, false);
+    if !http10 && !eq_lit(in h, v_lo, v_hi, VERSION_1_1, false) {
         return bad(Error::UnsupportedHttpVersion);
     }
     if named(in h, 0, m_hi, "CONNECT") {
@@ -194,7 +205,10 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
         value_ends: ChunkSeq::with_capacity[u64](16),
         content_length: 0,
         is_head: false,
-        close: false,
+        // An HTTP/1.0 connection closes after its one response.
+        close: http10,
+        http10,
+        continues: false,
     };
     push_range(inout head.method, in h, 0, m_hi);
     head.is_head = eq_lit(in h, 0, m_hi, "HEAD", false);
@@ -261,7 +275,13 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
         } else if name_len == 7 && named(in h, at, colon, "upgrade") {
             upgrade = true;
         } else if name_len == 6 && named(in h, at, colon, "expect") {
-            expectation = true;
+            if eq_lit(in h, v.lo, v.hi, CONTINUE_EXPECTATION, true) {
+                // A client of HTTP/1.0 is owed no interim response (RFC 9110
+                // section 10.1.1).
+                head.continues = !http10;
+            } else {
+                expectation = true;
+            }
         } else if name_len == 10 && named(in h, at, colon, "connection") {
             let flags = connection_options(in h, v.lo, v.hi);
             if flags >= 4 {
@@ -277,7 +297,19 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
         at = inc(end);
     }
     if !host {
-        return bad(Error::MissingHost);
+        if !http10 {
+            return bad(Error::MissingHost);
+        }
+        // Without a `Host` field, an absolute target still names its host.
+        if let Option::Some(a) = authority {
+            if count == limits.max_headers {
+                return bad(Error::HeaderCountLimit);
+            }
+            head.names.extend(in HOST_NAME.as_bytes());
+            head.name_ends.push(head.names.len());
+            push_range(inout head.values, in h, a.lo, a.hi);
+            head.value_ends.push(head.values.len());
+        }
     }
     if transfer_coding && has_length {
         return bad(Error::AmbiguousFraming);
@@ -285,10 +317,11 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
     if transfer_coding {
         return bad(Error::UnsupportedTransferCoding);
     }
-    if upgrade && !allow_upgrade {
+    // An HTTP/1.0 request cannot switch protocols, so its ask is ignored (RFC
+    // 9110 section 7.8).
+    if upgrade && !allow_upgrade && !http10 {
         return bad(Error::UnsupportedUpgrade);
     }
-    // `Expect: 100-continue` is refused with 417, so no body is waited for.
     if expectation {
         return bad(Error::UnsupportedExpectation);
     }
@@ -339,6 +372,16 @@ pub fn decoder_core_admit(
 
 pub fn decoder_core_allow_upgrade(inout d.{allow_upgrade}: DecoderCore) {
     d.allow_upgrade = true;
+}
+
+// Whether the client of the request now arriving waits for `100 Continue`.
+// Answers true once, and only while the body is incomplete.
+pub fn decoder_core_take_continue(inout d.{head, pending}: DecoderCore) -> bool {
+    let waits = d.pending && d.head.continues;
+    if waits {
+        d.head.continues = false;
+    }
+    waits
 }
 
 pub fn decoder_core_end_input(inout d.{ended}: DecoderCore) {
