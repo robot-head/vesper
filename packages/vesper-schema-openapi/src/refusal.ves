@@ -1,0 +1,555 @@
+// Why `emit_operation` refused a document. Nothing here changes what is
+// generated: it repeats the generator's steps and names the first that fails.
+use @vesper-codegen/schema-json::{
+    JsonBudget,
+    SourceRange,
+    lookup_checked,
+    parsed,
+    parser_limits,
+    resolve_fragment,
+};
+use @vesper-codegen/schema-json::openapi::{
+    Operation,
+    StatusPattern,
+    merged_operation_parameters,
+    operations,
+    path_parameters_match,
+    response_statuses_with_references,
+};
+use @vesper-codegen/schema-json::openapi_emit::preserves_scalar_parameter_schema;
+use @vesper-codegen/schema-json::openapi_security::{OperationSecurity, security_requirement};
+use @vesper-codegen/schema-json::schema_emit::identifier;
+use @vesper-codegen/schema-json::schema_origins::{append_fragment_token, decode_string_range};
+use @vesper-codegen/schema-json::typed_codec::{emit_boolean_record_codec, emit_typed_patch_codec};
+use @vesper-std/fmt::write_u64;
+use @vesper/serde::{Kind, doc_new};
+use @vesper/serde::index::tok;
+use self::operation::{
+    OpenApiMedia,
+    OpenApiPayload,
+    OperationLimits,
+    media_type,
+    payload,
+    supported_reply,
+};
+use self::protocol::payload_codec;
+
+const ROOT: u64 = 0;
+const REQUEST_BODY: Str = "requestBody";
+const CALLBACKS: Str = "callbacks";
+const PROPERTIES: Str = "properties";
+const PROBE_PREFIX: Str = "{\"type\":\"object\",\"properties\":{";
+const PROBE_SUFFIX: Str = "}}";
+const PROBE_NAME: Str = "Probe";
+const REASON_SEPARATOR: Str = ": ";
+
+fn reason(in at: Slice[u8], in suffix: Str, in why: Str) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in at);
+    r#out.extend(in suffix.as_bytes());
+    r#out.extend(in REASON_SEPARATOR.as_bytes());
+    r#out.extend(in why.as_bytes());
+    r#out
+}
+
+fn about_name(in at: Slice[u8], in before: Str, in name: Slice[u8], in after: Str) -> ChunkSeq[u8] {
+    let mut r#out = reason(in at, in "/parameters", in before);
+    r#out.extend(in name);
+    r#out.extend(in after.as_bytes());
+    r#out
+}
+
+pub fn refusal_reason(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: OperationLimits,
+) -> ChunkSeq[u8] {
+    if !identifier(in name) {
+        return reason(in pointer, in "", in "the operation name is not a Vesper identifier");
+    }
+    let candidates = match operations(
+        in input,
+        budget,
+        limits.paths,
+        limits.members,
+        limits.operations,
+    ) {
+        Option::Some(value) => value,
+        Option::None =>
+            return reason(
+                in "#/paths".as_bytes(),
+                in "",
+                in "an entry cannot be read: every operation needs a unique `operationId`, and a path item cannot use `$ref`",
+            ),
+    };
+    let selected = resolve_fragment(
+        in input,
+        in pointer,
+        budget,
+        limits.reference_bytes,
+        limits.pointer_steps,
+    );
+    if let Option::Some(selected) = selected {
+        for candidate in candidates.as_slice() {
+            if candidate.object.start == selected.start && candidate.object.end == selected.end {
+                return operation_reason(in input, in pointer, in name, candidate, budget, limits);
+            }
+        }
+    }
+    reason(in pointer, in "", in "there is no operation here")
+}
+
+fn operation_reason(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    in name: Slice[u8],
+    operation: Operation,
+    budget: JsonBudget,
+    limits: OperationLimits,
+) -> ChunkSeq[u8] {
+    match security_requirement(in input, operation, budget) {
+        Option::Some(OperationSecurity::AnonymousAccess) => (),
+        _ =>
+            return reason(
+                in pointer,
+                in "",
+                in "operations with a security requirement are not supported",
+            ),
+    }
+    let source = input[operation.object.start..operation.object.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget)) {
+        return reason(in pointer, in "", in "the operation is too large to read");
+    }
+    let (_, callbacks) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in CALLBACKS.as_bytes(),
+        budget.max_work,
+    );
+    if callbacks != Option::None {
+        return reason(in pointer, in "/callbacks", in "callbacks are not supported");
+    }
+    let (_, request_body) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in REQUEST_BODY.as_bytes(),
+        budget.max_work,
+    );
+    let mut request: Option[OpenApiPayload] = Option::None;
+    if let Option::Some(value) = request_body {
+        let token = tok(in doc.tokens, value);
+        let range = SourceRange {
+            start: operation.object.start +% token.start,
+            end: operation.object.start +% token.end,
+        };
+        request = match payload(in input, range, Option::Some(operation.method), budget, limits) {
+            Option::Some(found) => found,
+            Option::None =>
+                return reason(
+                    in pointer,
+                    in "/requestBody",
+                    in "it needs exactly one media type, `application/json`, `application/problem+json` or (on PATCH) `application/merge-patch+json`, with a `schema`, and no `headers` or `links`",
+                ),
+        };
+    }
+    let statuses = match response_statuses_with_references(
+        in input,
+        operation.responses,
+        budget,
+        limits.responses,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return reason(in pointer, in "/responses", in "a response cannot be read"),
+    };
+    for response in statuses.as_slice() {
+        let status = match response.pattern {
+            StatusPattern::Exact(value) => value,
+            _ =>
+                return reason(
+                    in pointer,
+                    in "/responses",
+                    in "`default` and status ranges such as `2XX` are not supported",
+                ),
+        };
+        let body = match payload(in input, response.value, Option::None, budget, limits) {
+            Option::Some(value) => value,
+            Option::None =>
+                return response_reason(
+                    in pointer,
+                    status,
+                    in "",
+                    in "a response body needs exactly one media type, `application/json` or `application/problem+json`, with a `schema`, and no `headers` or `links`",
+                ),
+        };
+        if !supported_reply(status, body != Option::None) {
+            return response_reason(
+                in pointer,
+                status,
+                in "",
+                in "this status cannot be returned, or cannot carry a body",
+            );
+        }
+    }
+    if let Option::Some(why) = parameter_reason(in input, in pointer, operation, budget, limits) {
+        return why;
+    }
+    if let Option::Some(found) = request {
+        if !generates(in input, found, in name, budget, limits) {
+            let mut at = ChunkSeq::new[u8]();
+            at.extend(in pointer);
+            at.extend(in "/requestBody".as_bytes());
+            return schema_reason(in input, in at.as_slice(), found, budget, limits);
+        }
+    }
+    for response in statuses.as_slice() {
+        let status = match response.pattern {
+            StatusPattern::Exact(value) => value,
+            _ => continue,
+        };
+        if let Option::Some(Option::Some(found)) = payload(
+            in input,
+            response.value,
+            Option::None,
+            budget,
+            limits,
+        ) {
+            if !found.standard_problem && !generates(in input, found, in name, budget, limits) {
+                let at = response_pointer(in pointer, status);
+                return schema_reason(in input, in at.as_slice(), found, budget, limits);
+            }
+        }
+    }
+    reason(
+        in pointer,
+        in "",
+        in "a part of this operation is outside the supported subset, or the generated source is too large",
+    )
+}
+
+fn generates(
+    in input: Slice[u8],
+    found: OpenApiPayload,
+    in name: Slice[u8],
+    budget: JsonBudget,
+    limits: OperationLimits,
+) -> bool {
+    match payload_codec(in input, found, in name, budget, limits) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn response_pointer(in pointer: Slice[u8], status: u64) -> ChunkSeq[u8] {
+    let mut at = ChunkSeq::new[u8]();
+    at.extend(in pointer);
+    at.extend(in "/responses/".as_bytes());
+    write_u64(inout at, status);
+    at
+}
+
+fn response_reason(
+    in pointer: Slice[u8],
+    status: u64,
+    in suffix: Str,
+    in why: Str,
+) -> ChunkSeq[u8] {
+    let at = response_pointer(in pointer, status);
+    reason(in at.as_slice(), in suffix, in why)
+}
+
+fn parameter_reason(
+    in input: Slice[u8],
+    in pointer: Slice[u8],
+    operation: Operation,
+    budget: JsonBudget,
+    limits: OperationLimits,
+) -> Option[ChunkSeq[u8]] {
+    let params = match merged_operation_parameters(in input, operation, budget, limits.parameters) {
+        Option::Some(value) => value,
+        Option::None =>
+            return Option::Some(
+                reason(
+                    in pointer,
+                    in "/parameters",
+                    in "a parameter cannot be read: each needs `name`, `in` and `schema`, in the default style",
+                ),
+            ),
+    };
+    for param in params.as_slice() {
+        let name = decode_string_range(in input, param.name, budget)?;
+        if !identifier(in name.as_slice()) {
+            return Option::Some(
+                about_name(
+                    in pointer,
+                    in "`",
+                    in name.as_slice(),
+                    in "` cannot be a parameter name: only letters, digits and underscores are supported",
+                ),
+            );
+        }
+        if !preserves_scalar_parameter_schema(
+            in input,
+            param.schema,
+            in input,
+            param.schema,
+            budget,
+        ) {
+            return Option::Some(
+                about_name(
+                    in pointer,
+                    in "the schema of `",
+                    in name.as_slice(),
+                    in "` is not supported: a parameter is a boolean, an integer or a string",
+                ),
+            );
+        }
+    }
+    if !path_parameters_match(in input, operation, budget, limits.parameters) {
+        return Option::Some(
+            reason(
+                in pointer,
+                in "/parameters",
+                in "the path parameters do not match the path template",
+            ),
+        );
+    }
+    Option::None
+}
+
+fn schema_reason(
+    in input: Slice[u8],
+    in body: Slice[u8],
+    found: OpenApiPayload,
+    budget: JsonBudget,
+    limits: OperationLimits,
+) -> ChunkSeq[u8] {
+    let mut at = ChunkSeq::new[u8]();
+    at.extend(in body);
+    at.extend(in "/content/".as_bytes());
+    append_fragment_token(inout at, in media_type(found.media).as_bytes());
+    at.extend(in "/schema".as_bytes());
+    let patch = found.media == OpenApiMedia::OpenApiMergePatchJson;
+    if let Option::Some(property) = refused_property(
+        in input,
+        found.schema,
+        patch,
+        budget,
+        limits,
+    ) {
+        at.extend(in "/properties/".as_bytes());
+        append_fragment_token(inout at, in property.as_slice());
+        return reason(
+            in at.as_slice(),
+            in "",
+            in "this property is not supported: the properties of a generated record are booleans",
+        );
+    }
+    reason(
+        in at.as_slice(),
+        in "",
+        in "this schema is not supported: it has to be an object of boolean properties, a `oneOf` with a discriminator, an `allOf` of such objects, or an array of scalars with `maxItems`",
+    )
+}
+
+fn made(in codec: Option[ChunkSeq[u8]]) -> bool {
+    match codec {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// The first property of an object schema that no record can hold, found by
+// generating a record of that property alone.
+fn refused_property(
+    in input: Slice[u8],
+    schema: SourceRange,
+    patch: bool,
+    budget: JsonBudget,
+    limits: OperationLimits,
+) -> Option[ChunkSeq[u8]] {
+    let source = input[schema.start..schema.end];
+    let mut doc = doc_new();
+    if !parsed(inout doc, in source, parser_limits(budget))
+        || tok(in doc.tokens, ROOT).kind != Kind::Object
+    {
+        return Option::None;
+    }
+    let (_, found) = lookup_checked(
+        in doc,
+        in source,
+        ROOT,
+        in PROPERTIES.as_bytes(),
+        budget.max_work,
+    );
+    let properties = found?;
+    let object = tok(in doc.tokens, properties);
+    if object.kind != Kind::Object {
+        return Option::None;
+    }
+    let mut key = properties +% 1;
+    loop {
+        if key >= object.next {
+            break;
+        }
+        let value = key +% 1;
+        let mut probe = ChunkSeq::new[u8]();
+        probe.extend(in PROBE_PREFIX.as_bytes());
+        probe.extend(in source[tok(in doc.tokens, key).start..tok(in doc.tokens, value).end]);
+        probe.extend(in PROBE_SUFFIX.as_bytes());
+        let range = SourceRange { start: 0, end: probe.len() };
+        let codec = if patch {
+            emit_typed_patch_codec(
+                in probe.as_slice(),
+                range,
+                in PROBE_NAME.as_bytes(),
+                budget,
+                limits.fields,
+                limits.output_bytes,
+            )
+        } else {
+            emit_boolean_record_codec(
+                in probe.as_slice(),
+                range,
+                in PROBE_NAME.as_bytes(),
+                budget,
+                limits.fields,
+                limits.output_bytes,
+            )
+        };
+        if !made(in codec) {
+            return decode_string_range(
+                in source,
+                SourceRange {
+                    start: tok(in doc.tokens, key).start,
+                    end: tok(in doc.tokens, key).end,
+                },
+                budget,
+            );
+        }
+        key = tok(in doc.tokens, value).next;
+    }
+    Option::None
+}
+
+test {
+    use @vesper-codegen/schema-json::annotations::blank_annotations;
+    use self::protocol::emit_operation;
+
+    const TEST_POINTER: Str = "#/paths/~1items/post";
+    const TEST_NAME: Str = "Store";
+
+    fn limits_for_test() -> OperationLimits {
+        OperationLimits {
+            paths: 8,
+            members: 16,
+            operations: 8,
+            parameters: 8,
+            responses: 8,
+            reference_bytes: 256,
+            pointer_steps: 16,
+            fields: 16,
+            output_bytes: 65536,
+        }
+    }
+
+    fn budget_for_test() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 4096,
+            max_depth: 32,
+            max_tokens: 256,
+            max_string_bytes: 256,
+            max_total_string_bytes: 2048,
+            max_work: 65536,
+            max_index_bytes: 65536,
+        }
+    }
+
+    // A document with one operation that has this request schema and these
+    // further members.
+    fn document(in schema: Str, in members: Str) -> ChunkSeq[u8] {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(
+            in "{\"openapi\":\"3.1.0\",\"paths\":{\"/items\":{\"post\":{\"operationId\":\"save\",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":"
+                .as_bytes()
+        );
+        text.extend(in schema.as_bytes());
+        text.extend(in "}}},\"responses\":{\"204\":{\"description\":\"ok\"}}".as_bytes());
+        text.extend(in members.as_bytes());
+        text.extend(in "}}}}".as_bytes());
+        text
+    }
+
+    fn generates_from(in text: Slice[u8]) -> bool {
+        match emit_operation(
+            in text,
+            in TEST_POINTER.as_bytes(),
+            in TEST_NAME.as_bytes(),
+            budget_for_test(),
+            limits_for_test(),
+        ) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn refused_because(in schema: Str, in members: Str, in expected: Str) -> bool {
+        let text = document(in schema, in members);
+        let why = refusal_reason(
+            in text.as_slice(),
+            in TEST_POINTER.as_bytes(),
+            in TEST_NAME.as_bytes(),
+            budget_for_test(),
+            limits_for_test(),
+        );
+        !generates_from(in text.as_slice()) && why.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_descriptions_do_not_refuse_a_schema() -> bool {
+        let text = document(
+            in "{\"type\":\"object\",\"title\":\"t\",\"properties\":{\"ready\":{\"type\":\"boolean\",\"description\":\"d\"}},\"required\":[\"ready\"]}",
+            in "",
+        );
+        match blank_annotations(in text.as_slice(), budget_for_test()) {
+            Option::Some(plain) =>
+                !generates_from(in text.as_slice()) && generates_from(in plain.as_slice()),
+            Option::None => false,
+        }
+    }
+
+    fn test_names_a_property_no_record_can_hold() -> bool {
+        refused_because(
+            in "{\"type\":\"object\",\"properties\":{\"ready\":{\"type\":\"boolean\"},\"count\":{\"type\":\"integer\"}}}",
+            in "",
+            in "#/paths/~1items/post/requestBody/content/application~1json/schema/properties/count: this property is not supported: the properties of a generated record are booleans",
+        )
+    }
+
+    fn test_names_the_schema_of_an_unbounded_array() -> bool {
+        refused_because(
+            in "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}",
+            in "",
+            in "#/paths/~1items/post/requestBody/content/application~1json/schema: this schema is not supported: it has to be an object of boolean properties, a `oneOf` with a discriminator, an `allOf` of such objects, or an array of scalars with `maxItems`",
+        )
+    }
+
+    fn test_names_a_header_that_cannot_be_a_field() -> bool {
+        refused_because(
+            in "{\"type\":\"object\",\"properties\":{\"ready\":{\"type\":\"boolean\"}}}",
+            in ",\"parameters\":[{\"name\":\"X-Request-Id\",\"in\":\"header\",\"schema\":{\"type\":\"string\"}}]",
+            in "#/paths/~1items/post/parameters: `X-Request-Id` cannot be a parameter name: only letters, digits and underscores are supported",
+        )
+    }
+
+    fn test_names_callbacks() -> bool {
+        refused_because(
+            in "{\"type\":\"object\",\"properties\":{\"ready\":{\"type\":\"boolean\"}}}",
+            in ",\"callbacks\":{}",
+            in "#/paths/~1items/post/callbacks: callbacks are not supported",
+        )
+    }
+}

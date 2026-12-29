@@ -1,0 +1,213 @@
+// A hover is a projection of the checked source. It has no filesystem
+// effects, proof-store access, native compilation or HTML rendering.
+use @vesper-std/sugar::guard;
+use @vesper/ast::{Ast, list_at, list_len, none};
+use @vesper/ast::lower::lower_source;
+use @vesper/check-collect::{name_text, nominal_mode};
+use @vesper/doc::visual::{BITS_PER_BYTE, CACHE_LINE_BYTES, endian_label, record_hex};
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::lex_raw;
+use self::docs::docs_before;
+use self::emit::{put, put_number};
+use self::layout::{HOT, Ruler, WIRE, checked, no_layouts};
+use self::report::{MODE_LINEAR, capabilities, row_names, signature, sorted_functions, stack_budget};
+use self::types::{adt_name, intern, sorted_adts, symbol_table};
+use self::walk::{adt_node, fn_node, param_node};
+
+const MAX_HOVER_BYTES: u64 = 16384;
+
+fn layout(inout text: ChunkSeq[u8], inout symbols: ChunkSeq[u8], in r: Ruler) {
+    if r.kind == WIRE {
+        put(inout text, in "\nWire header · ");
+        put_number(inout text, r.bytes *% BITS_PER_BYTE);
+        put(inout text, in " bits · ");
+    } else {
+        put(inout text, in "\nTiled(");
+        put_number(inout text, r.lanes);
+        put(
+            inout text,
+            in if r.kind == HOT {
+                ") hot columns per tile · "
+            } else {
+                ") cold fields per row · "
+            },
+        );
+    }
+    put_number(inout text, r.bytes);
+    put(inout text, in " bytes");
+    for i in 0..r.fields.len() {
+        if text.len() > MAX_HOVER_BYTES {
+            return;
+        }
+        guard let Option::Some(f) = r.fields.try_get(i) else {
+            return;
+        };
+        put(inout text, in "\n  ");
+        text.extend(in r.names[f.start..f.end]);
+        put(inout text, in " · bytes ");
+        put_number(inout text, f.offset);
+        put(inout text, in "..");
+        put_number(inout text, f.offset +% f.bytes);
+        if r.kind == WIRE {
+            put(inout text, in " · bit ");
+            put_number(inout text, f.offset *% BITS_PER_BYTE);
+            put(inout text, in " · ");
+            put(inout text, in endian_label(f.endian));
+        }
+        put(inout text, in " · cache line ");
+        put_number(inout text, f.offset / CACHE_LINE_BYTES);
+        if f.bytes != 0
+            && f.offset / CACHE_LINE_BYTES != (f.offset +% f.bytes -% 1) / CACHE_LINE_BYTES
+        {
+            put(inout text, in "–");
+            put_number(inout text, (f.offset +% f.bytes -% 1) / CACHE_LINE_BYTES);
+        }
+        put(inout text, in "\n    ");
+        let sym = intern(inout symbols, in r.names[f.start..f.end]);
+        record_hex(inout text, f.offset, f.bytes, f.endian, if r.kind == HOT { 1 } else { 0 }, sym);
+    }
+}
+
+fn function(
+    inout text: ChunkSeq[u8],
+    in a: Ast,
+    id: u32,
+    in source: Slice[u8],
+    in tokens: Tokens,
+    full: bool,
+) {
+    let f = fn_node(in a, id);
+    let docs = docs_before(in source, in tokens, widen_u64(f.start));
+    let mut projected = false;
+    for j in 0..list_len(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, j));
+        if list_len(in a, p.projections) != 0 {
+            projected = true;
+        }
+    }
+    let names = row_names(in a, id);
+    let caps = capabilities(in a, in source, id, in names.as_slice());
+    if !full && docs.is_empty() && names.is_empty() && !projected && !caps.zero_alloc {
+        return;
+    }
+    if full || projected {
+        let name = name_text(in a, f.name);
+        let display = signature(in a, id, none(), in name.as_bytes());
+        text.extend(in display.as_slice());
+    }
+    if caps.open {
+        put(inout text, in "\nOpen effect row");
+    }
+    if caps.pure {
+        put(inout text, in "\nPure");
+    }
+    if caps.zero_alloc {
+        put(inout text, in "\nZero-Alloc");
+    }
+    if caps.linear {
+        put(inout text, in "\nUncancellable Linear I/O");
+    }
+    if caps.fail || caps.cancel {
+        put(
+            inout text,
+            in "\nAbortable Checkpoint — discharge live linear obligations before calling",
+        );
+    }
+    if caps.constant_time {
+        put(inout text, in "\nConstant-Time Verified");
+    }
+    if caps.realtime {
+        put(inout text, in "\nRealtime");
+        if let Option::Some(budget) = stack_budget(in source, f) {
+            put(inout text, in " · declared stack budget ");
+            put_number(inout text, budget);
+            put(inout text, in " B");
+        }
+        put(inout text, in " · request a target-specific stack bound with vesper doc --wcsd-stack");
+    }
+    if full && !docs.is_empty() {
+        put(inout text, in "\n");
+        text.extend(in docs.as_slice());
+    }
+}
+
+// The navigation index resolves declarations, calls and documentation
+// links to the start of the same AST declaration.
+
+pub fn describe(in source: Slice[u8], at: u64, full: bool) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if at >= source.len() || source.len() > self::MAX_SOURCE_BYTES {
+        return text;
+    }
+    guard let Option::Some(input) = String::from_utf8(in source) else {
+        return text;
+    };
+    let lower = lower_source(in input.as_str());
+    if !lower.p.d.code.is_empty() || lower.desync != 0 {
+        return text;
+    }
+    let mut d = diags_new();
+    let t = lex_raw(in source, inout d);
+    let world = self::contracts::world(in lower.ast);
+    let a = self::contracts::contracts(in lower.ast, in world, inout text);
+    text.clear();
+    let adts = sorted_adts(in a);
+    let functions = sorted_functions(in a);
+    for id in adts.as_slice() {
+        let decl = adt_node(in a, id);
+        let name = adt_name(in a, id);
+        if at != widen_u64(decl.start) {
+            continue;
+        }
+        let linear = nominal_mode(in world, in a, id, in name.as_str()) == MODE_LINEAR;
+        let docs = docs_before(in source, in t, widen_u64(decl.start));
+        if !decl.wire && !decl.tiled && !linear && docs.is_empty() {
+            return text;
+        }
+        if full {
+            text.extend(in name.as_bytes());
+        }
+        if full && !docs.is_empty() {
+            put(inout text, in "\n");
+            text.extend(in docs.as_slice());
+        }
+        if decl.wire || decl.tiled {
+            let none_known = no_layouts();
+            if let Option::Some(rulers) = checked(
+                in a,
+                in source,
+                in adts.as_slice(),
+                in none_known,
+                0,
+            ) {
+                let mut symbols = symbol_table(in a, in adts, in "".as_bytes());
+                for i in 0..rulers.len() {
+                    if let Option::Some(r) = rulers.try_get(i) {
+                        if r.adt == id {
+                            layout(inout text, inout symbols, in r);
+                        }
+                    }
+                }
+            }
+        }
+        if linear {
+            let graph = self::states::graph(in world, in a, in adts, in functions, in source, in t);
+            self::states::hover(inout text, in graph, decl.name);
+        }
+        break;
+    }
+    if text.is_empty() {
+        for id in functions.as_slice() {
+            let f = fn_node(in a, id);
+            if at == widen_u64(f.start) {
+                function(inout text, in a, id, in source, in t, full);
+                break;
+            }
+        }
+    }
+    if text.len() > MAX_HOVER_BYTES {
+        text.clear();
+    }
+    text
+}

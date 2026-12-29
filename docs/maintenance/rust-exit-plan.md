@@ -65,7 +65,7 @@ request.
    are argument arrays. Use an object with `argv` and `env` for
    command-specific variables, `cargo_target` and `args` for paths relative to
    Cargo's target directory, or `sequence` for commands that run in order and
-   stop at the first failure. `scripts/ci/flip-gate/bench-pmu-window.json` is a
+   stop at the first failure. `scripts/ci/flip-gate/sh7-backend.json` is a
    worked example.
 2. **ABBA.** Either point `rust` and `vesper` at two commands that run the same
    workload once, and the gate alternates them Rust, Vesper, Vesper, Rust for
@@ -85,6 +85,3 @@ request.
 5. **Flip.** On PASS, make Vesper the only build and delete the Rust, replace
    the Rust tests, and update the crate's STATUS in
    `.aspect/rust-census.axl`.
-
-How a crate carries its Vesper port and how the Rust tests move is in
-[porting a crate](porting-a-crate.md).

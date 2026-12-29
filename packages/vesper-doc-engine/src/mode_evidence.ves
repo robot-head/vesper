@@ -1,0 +1,204 @@
+// Compile [K-Adt] to the offline matcher's ordinary head + prerequisites
+// representation. A reserved package keeps these judgments disjoint from
+// every user-declared impl and named model.
+use @vesper/ast::{Ast, TypeNode, TYPE_FUNCTION, TYPE_NAMED, ast_new, list_at, list_len, none};
+use @vesper/check-collect::{
+    Collected,
+    Entry,
+    SRC_ATOMICS,
+    SRC_FLOATS,
+    SRC_MODULE,
+    SRC_OPTION,
+    SRC_REGION,
+    SRC_SECRET,
+    SRC_STRINGS,
+    SRC_WIDTH,
+    closed_type_mode,
+    entry_at,
+    key_text,
+    sorted_keys,
+};
+use @vesper/check-data::names::{NODE_ID_NAME, REGION_BOX_NAME, REGION_SEQ_NAME, SLICE_TYPE_NAME};
+use self::emit::{JSON_COMMA, put, put_json_string, put_number};
+use self::report::{MODE_AFFINE, MODE_COPY, MODE_LINEAR, generic_node, mode_text, put_symbol};
+use self::walk::adt_node;
+
+// As in Pact's tuple evidence, the empty product is the unit type.
+const MAX_TUPLE: u64 = 12;
+const REGION_ARGS: u64 = 2;
+const HEAD: Str = ",\"package\":\"$mode\",\"args\":[]";
+const SEQ: Str = "ChunkSeq";
+const TILED: Str = "TiledSeq";
+
+pub copy struct Modes {
+    copying: bool,
+    owning: bool,
+}
+
+pub fn collect(inout modes: Modes, in a: Ast, gens: u32) {
+    for i in 0..list_len(in a, gens) {
+        let g = generic_node(in a, list_at(in a, gens, i));
+        if !g.row {
+            modes.copying = modes.copying || g.bound == MODE_COPY;
+            modes.owning = modes.owning || g.bound == MODE_AFFINE;
+        }
+    }
+}
+
+fn reference(inout o: ChunkSeq[u8], bound: u8) {
+    put(inout o, in ",\"trait\":");
+    put_json_string(inout o, in mode_text(bound).as_bytes());
+    put(inout o, in HEAD);
+}
+
+pub fn requirements(inout o: ChunkSeq[u8], in a: Ast, gens: u32, start: u64) {
+    for i in 0..list_len(in a, gens) {
+        let g = generic_node(in a, list_at(in a, gens, i));
+        if g.row || g.bound == MODE_LINEAR {
+            continue;
+        }
+        if o.len() != start {
+            o.push(JSON_COMMA);
+        }
+        put(inout o, in "{\"param\":");
+        put_symbol(inout o, in a, g.name);
+        reference(inout o, g.bound);
+        put(inout o, in "}");
+    }
+}
+
+fn arity(in a: Ast, node: u32) -> u64 {
+    list_len(in a, adt_node(in a, node).generics)
+}
+
+fn parameters(in w: Collected, e: Entry) -> u64 {
+    if e.node == none() {
+        return 1; // Box[T] has no source declaration.
+    }
+    if e.src == SRC_MODULE {
+        return arity(in w.s.module, e.node);
+    }
+    if e.src == SRC_OPTION {
+        return arity(in w.s.option, e.node);
+    }
+    if e.src == SRC_STRINGS {
+        return arity(in w.s.strings, e.node);
+    }
+    if e.src == SRC_WIDTH {
+        return arity(in w.s.width, e.node);
+    }
+    if e.src == SRC_ATOMICS {
+        return arity(in w.s.atomics, e.node);
+    }
+    if e.src == SRC_FLOATS {
+        return arity(in w.s.floats, e.node);
+    }
+    if e.src == SRC_SECRET {
+        return arity(in w.s.secret, e.node);
+    }
+    if e.src == SRC_REGION {
+        return arity(in w.s.region, e.node);
+    }
+    arity(in w.s.base, e.node)
+}
+
+// The mode of a constructor is a join of its base and the argument
+// modes of its stored fields. Probe one axis at a time with closed
+// function types whose modes are explicit. Unused (phantom) arguments
+// introduce no obligation, even through nested type constructors.
+fn probe(in w: Collected, in name: Str, n: u64, axis: u64) -> u8 {
+    let mut a = ast_new();
+    let sym = a.names.intern(in name).id();
+    let mark = a.list_mark();
+    for i in 0..n {
+        let m = if i == axis { MODE_LINEAR } else { MODE_COPY };
+        let arg = a.types.alloc(TypeNode { kind: TYPE_FUNCTION, a: 0, b: 0, c: 0, d: widen_u32(m) })
+            .raw();
+        a.list_word(arg);
+    }
+    let args = a.finish_list(mark);
+    let t = a.types.alloc(TypeNode { kind: TYPE_NAMED, a: sym, b: args, c: 0, d: 0 }).raw();
+    closed_type_mode(in w, in a, t)
+}
+
+fn instance(inout o: ChunkSeq[u8], start: u64, in w: Collected, bound: u8, in name: Str, n: u64) {
+    let tuple = name.is_empty();
+    if !tuple && probe(in w, in name, n, n) > bound {
+        return;
+    }
+    if o.len() != start {
+        o.push(JSON_COMMA);
+    }
+    put(inout o, in "{\"self\":{");
+    if tuple {
+        put(inout o, in "\"tuple\":{\"items\":[");
+    } else {
+        put(inout o, in "\"named\":{\"name\":");
+        put_json_string(inout o, in name.as_bytes());
+        put(inout o, in ",\"args\":[");
+    }
+    for i in 0..n {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        put(inout o, in "{\"var\":{\"name\":\"");
+        put_number(inout o, i);
+        put(inout o, in "\"}}");
+    }
+    put(inout o, in "]}}");
+    reference(inout o, bound);
+    put(inout o, in ",\"bounds\":[");
+    let first = o.len();
+    for i in 0..n {
+        if !tuple && probe(in w, in name, n, i) <= bound {
+            continue;
+        }
+        if o.len() != first {
+            o.push(JSON_COMMA);
+        }
+        put(inout o, in "{\"param\":\"");
+        put_number(inout o, i);
+        put(inout o, in "\"");
+        reference(inout o, bound);
+        put(inout o, in "}");
+    }
+    put(inout o, in "]}");
+}
+
+pub fn builtin(
+    inout o: ChunkSeq[u8],
+    start: u64,
+    in w: Collected,
+    bound: u8,
+    in name: Str,
+    n: u64,
+) {
+    if w.c.adts.keys.lookup(in name).is_none() {
+        instance(inout o, start, in w, bound, in name, n);
+    }
+}
+
+pub fn constructors(inout o: ChunkSeq[u8], start: u64, in w: Collected, bound: u8) {
+    builtin(inout o, start, in w, bound, in "f32", 0);
+    builtin(inout o, start, in w, bound, in "f64", 0);
+    builtin(inout o, start, in w, bound, in "Never", 0);
+    builtin(inout o, start, in w, bound, in NODE_ID_NAME, REGION_ARGS);
+    builtin(inout o, start, in w, bound, in REGION_BOX_NAME, REGION_ARGS);
+    if bound == MODE_AFFINE {
+        builtin(inout o, start, in w, bound, in "String", 0);
+        builtin(inout o, start, in w, bound, in "Str", 0);
+        builtin(inout o, start, in w, bound, in SLICE_TYPE_NAME, 1);
+        builtin(inout o, start, in w, bound, in SEQ, 1);
+        builtin(inout o, start, in w, bound, in TILED, 1);
+        builtin(inout o, start, in w, bound, in REGION_SEQ_NAME, REGION_ARGS);
+    }
+    for i in 0..(MAX_TUPLE +% 1) {
+        instance(inout o, start, in w, bound, in "", i);
+    }
+    let order = sorted_keys(in w.c.adts);
+    for id in order.as_slice() {
+        let name = key_text(in w.c.adts, id);
+        let n = parameters(in w, entry_at(in w.c.adts, id));
+        instance(inout o, start, in w, bound, in name.as_str(), n);
+    }
+}

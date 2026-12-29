@@ -7,6 +7,7 @@
 // complete declarations are proposed instead. JSON objects are written
 // with sorted keys, as serde_json writes `json!` maps.
 use @vesper/fmt::{
+    Diff,
     FmtFail,
     diff_lines,
     fail_code,
@@ -87,6 +88,7 @@ const DIGEST_BYTES: u64 = 32;
 // JSON punctuation bytes.
 const QUOTE: u8 = 34;
 const COMMA: u8 = 44;
+const CLOSE_PAREN: u8 = 41;
 const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const CLOSE_BRACE: u8 = 125;
@@ -151,8 +153,24 @@ fn skip_space(in bytes: Slice[u8], at: u64, end: u64) -> u64 {
     i
 }
 
+// The next byte of `bytes` from `at` that `same_without_space` compares: past
+// whitespace, and past a comma that only closes a list.
+fn compared(in bytes: Slice[u8], at: u64, end: u64) -> u64 {
+    let i = skip_space(in bytes, at, end);
+    if i >= end || bytes.try_get(i) != Option::Some(COMMA) {
+        return i;
+    }
+    let next = skip_space(in bytes, i +% 1, end);
+    let after = bytes.try_get(next).unwrap_or(0);
+    if next < end && (after == CLOSE_PAREN || after == CLOSE_BRACKET || after == CLOSE_BRACE) {
+        next
+    } else {
+        i
+    }
+}
+
 // Whether the bytes `a_from..a_to` of `a` and `b_from..b_to` of `b` are the
-// same once whitespace is left out.
+// same once whitespace and trailing commas are left out.
 fn same_without_space(
     in a: Slice[u8],
     a_from: u64,
@@ -161,14 +179,14 @@ fn same_without_space(
     b_from: u64,
     b_to: u64,
 ) -> bool {
-    let mut i = skip_space(in a, a_from, a_to);
-    let mut j = skip_space(in b, b_from, b_to);
+    let mut i = compared(in a, a_from, a_to);
+    let mut j = compared(in b, b_from, b_to);
     while i < a_to && j < b_to {
         if a.try_get(i) != b.try_get(j) {
             return false;
         }
-        i = skip_space(in a, i +% 1, a_to);
-        j = skip_space(in b, j +% 1, b_to);
+        i = compared(in a, i +% 1, a_to);
+        j = compared(in b, j +% 1, b_to);
     }
     i >= a_to && j >= b_to
 }
@@ -595,10 +613,28 @@ fn offset_err(e: SpanError) -> Result[u64, SpanError] {
     Result::Err(e)
 }
 
+// Whether `sel` takes hunk `k`. A line diff can pair a line with an equal one
+// elsewhere, so one hunk may add a token that another hunk removes: a
+// selection takes only the hunks that keep their tokens by themselves.
+fn taken(in old: Slice[u8], in new: Slice[u8], in diff: Diff, sel: Selection, k: u64) -> bool {
+    let from = hunk_old_start(in diff, k);
+    let to = hunk_old_end(in diff, k);
+    !sel.on
+        || (selected(sel, from, to)
+            && same_without_space(
+                in old,
+                from,
+                to,
+                in new,
+                hunk_new_start(in diff, k),
+                hunk_new_end(in diff, k),
+            ))
+}
+
 // The edits that turn `text` into `new`, hunk by hunk over the lines that
-// differ (one edit from the first hunk to the last when there are more than
-// `MAX_FORMAT_EDITS`), and only those that touch `sel`. False with the error
-// written to `o` when a range is invalid.
+// differ and that `sel` takes (one edit from the first of them to the last
+// when there are more than `MAX_FORMAT_EDITS`). False with the error written
+// to `o` when a range is invalid.
 fn minimal_edits(
     inout o: ChunkSeq[u8],
     inout e: Edits,
@@ -609,32 +645,23 @@ fn minimal_edits(
 ) -> bool {
     let old_bytes = text.as_bytes();
     let diff = diff_lines(in old_bytes, in new);
-    let n = hunk_count(in diff);
-    let merged = n > MAX_FORMAT_EDITS;
-    let count = if merged { 1 } else { n };
-    for k in 0..count {
-        let last = if merged { n -% 1 } else { k };
+    let mut kept = ChunkSeq::new[u64]();
+    for k in 0..hunk_count(in diff) {
+        if taken(in old_bytes, in new, in diff, sel, k) {
+            kept.push(k);
+        }
+    }
+    let merged = kept.len() > MAX_FORMAT_EDITS;
+    let count = if merged { 1 } else { kept.len() };
+    for i in 0..count {
+        let k = kept.try_get(i).unwrap_or(0);
+        let last = if merged {
+            kept.try_get(kept.len() -% 1).unwrap_or(0)
+        } else {
+            k
+        };
         let from = hunk_old_start(in diff, k);
         let to = hunk_old_end(in diff, last);
-        if !selected(sel, from, to) {
-            continue;
-        }
-        // A line diff can pair a line with an equal one elsewhere, so one
-        // hunk may add a token that another hunk removes. A selection takes
-        // only the hunks that keep their tokens by themselves.
-        if sel.on
-            && !merged
-            && !same_without_space(
-                in old_bytes,
-                from,
-                to,
-                in new,
-                hunk_new_start(in diff, k),
-                hunk_new_end(in diff, k),
-            )
-        {
-            continue;
-        }
         match doc_range(in text, in d, from, to) {
             Result::Ok(range) => e.ranges.push(range),
             Result::Err(err) => {

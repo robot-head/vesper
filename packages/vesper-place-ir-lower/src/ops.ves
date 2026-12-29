@@ -11,6 +11,7 @@ use @vesper/check-data::names::{
     GENERATOR_STATE_FIELD,
     Names,
     SEQUENCE_IS_EMPTY,
+    TILE_ACTIVE_MASK,
     sequence_empty_name,
 };
 use @vesper/check-data::types::{
@@ -45,6 +46,7 @@ use @vesper/check-data::world::{
     vector_lanes,
 };
 use @vesper/place-ir::codes::Lit;
+use @vesper/place-ir::region_calls::{RESERVE_EXACT_OP, TRY_RESERVE_EXACT_OP};
 use self::ast::{Ast, Ex, FnR, X_CALL};
 
 const NONE32: u32 = 4294967295;
@@ -958,11 +960,11 @@ const SVE_TAG: u64 = 65534;
 const RVV_TAG: u64 = 65533;
 const LANE_FIELD_BITS: u32 = 16;
 
-// The label of `Vec::from` with `lanes` lanes of the element type `elem`
+// The label of `Mask::active` with `lanes` lanes of the element type `elem`
 // (`elem_from_type`).
-pub fn vector_from_label(inout names: Names, elem: u8, lanes: u64) -> u32 {
+pub fn active_mask_label(inout names: Names, elem: u8, lanes: u64) -> u32 {
     let mut text = ChunkSeq::new[u8]();
-    put_str(inout text, "Lanes { intrinsic: From, shape: ");
+    put_str(inout text, "Lanes { intrinsic: Active, shape: ");
     put_shape(inout text, elem, lanes);
     put_str(inout text, ", constants: [] }");
     names.intern(in text.as_slice())
@@ -1819,9 +1821,9 @@ pub fn resolve_seq_call_with_receiver(
             return SeqRes {
                 matched: true,
                 label: if fallible {
-                    sym_str(inout ctx, "TryReserveExact")
+                    sym_str(inout ctx, TRY_RESERVE_EXACT_OP)
                 } else {
-                    sym_str(inout ctx, "ReserveExact")
+                    sym_str(inout ctx, RESERVE_EXACT_OP)
                 },
                 has_receiver: true,
                 receiver_pass: TyPass::Inout,
@@ -2336,7 +2338,8 @@ pub fn resolve_tiled(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32, receiver: u
             is_receiver_first: true,
         };
     }
-    if slice_suffix(in ctx.names, name, op_start, "load_tile_vec") {
+    let mask = slice_suffix(in ctx.names, name, op_start, TILE_ACTIVE_MASK);
+    if mask || slice_suffix(in ctx.names, name, op_start, "load_tile_vec") {
         let field = load_vec_col_name(in ctx.types, in ast, ex, receiver == NONE64);
         if field == NONE32 || adt_row.vn == 0 {
             return no_tiled();
@@ -2352,7 +2355,11 @@ pub fn resolve_tiled(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32, receiver: u
             return no_tiled();
         }
         let mut label_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_str(inout label_text, "LoadTileVec { adt: ");
+        if mask {
+            put_str(inout label_text, "TileActiveMask { adt: ");
+        } else {
+            put_str(inout label_text, "LoadTileVec { adt: ");
+        }
         put_quoted(inout label_text, in ctx.names, adt_row.name);
         put_str(inout label_text, ", field: ");
         put_quoted(inout label_text, in ctx.names, field);
@@ -2586,6 +2593,25 @@ fn canonical_vector_path(inout ctx: Ctx, name: u32, sep: u64) -> u32 {
         text.push(ctx.names.byte(name, i));
     }
     ctx.names.intern(in text.as_slice())
+}
+
+// The checked evaluator retains profile paths and types. Stage 2
+// specializes them before building Place IR. Share the operation name
+// in both paths so a tile comparison uses the same lane instructions.
+pub fn profile_operation(inout names: Names, sym: u32, mask: bool, method: u32) -> u32 {
+    let path = vector_method(in names, mask, method);
+    if !path.as_bytes().is_empty() {
+        return names.intern(in path.as_bytes());
+    }
+    if names.spells(sym, in "VVec::lanes".as_bytes()) {
+        return names.intern(in "Mask::count".as_bytes());
+    }
+    // The remaining operations differ by the leading V alone.
+    let mut buf = ChunkSeq::new[u8]();
+    for i in 1..names.size(sym) {
+        buf.push(names.byte(sym, i));
+    }
+    names.intern(in buf.as_slice())
 }
 
 pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes {

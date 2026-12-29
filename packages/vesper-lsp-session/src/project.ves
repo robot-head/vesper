@@ -4,6 +4,8 @@
 // which can read files, loads each module the resolution asks for and runs it
 // again.
 use @vesper/lsp::{decoded, new_doc};
+use @vesper/lsp-features::json::{put, put_string};
+use @vesper/lsp-features::links::ident_byte;
 use @vesper/lsp::commands::method_is;
 use @vesper/span::Position;
 use @vesper/vsys::module_ir::SysSpan;
@@ -45,22 +47,55 @@ const SOURCE_SUFFIX: Str = ".ves";
 const DIRECTORY_MODULE: Str = "/mod";
 const LIBRARY_STEM: Str = "lib";
 const PROGRAM_STEM: Str = "main";
+// The bytes a declaration's header is cut at.
+const LINE_FEED: u8 = 10;
+const TAB_BYTE: u8 = 9;
+const BLANK: u8 = 32;
+const BANG: u8 = 33;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const MEMBER_END: u8 = 44;
+const SOLIDUS: u8 = 47;
+const STATEMENT_END: u8 = 59;
+const LESS: u8 = 60;
+const EQUALS: u8 = 61;
+const GREATER: u8 = 62;
+const OPEN_SQUARE: u8 = 91;
+const CLOSE_SQUARE: u8 = 93;
+const OPEN_CURLY: u8 = 123;
+const CLOSE_CURLY: u8 = 125;
+// What a written type follows: `name: T` and `-> T`.
+const TYPE_COLON: u8 = 58;
+const HYPHEN: u8 = 45;
+const ARROW_BYTES: u64 = 2;
+// The words that start a clause of a function's header, which a later line may
+// hold.
+const EFFECTS_CLAUSE: Str = "eff";
+const WHERE_CLAUSE: Str = "where";
+const ENSURES_CLAUSE: Str = "ensures";
+const DECREASES_CLAUSE: Str = "decreases";
+// A hover around the JSON string of a declaration's header.
+const HOVER_HEAD: Str = "{\"contents\":{\"kind\":\"plaintext\",\"value\":";
+const HOVER_TAIL: Str = "}}";
 
 // A `textDocument/definition` request over an open `.ves` document.
 pub struct DefinitionSite {
     pub uri: ChunkSeq[u8],
     pub text: ChunkSeq[u8],
     pub position: Position,
+    // A hover request, else a definition request.
+    pub hover: bool,
 }
 
-// The definition request in `body` over the open documents `docs`, when it is
-// for a document that is not a `sys module`.
+// The definition or hover request in `body` over the open documents `docs`,
+// when it is for a document that is not a `sys module`.
 pub fn definition_site(in body: Slice[u8], in docs: Slice[u8]) -> Option[DefinitionSite] {
     let mut doc = new_doc();
     let env = parse_request(inout doc, in body)?;
     let mut method = ChunkSeq::new[u8]();
     decoded(in doc, in body, env.method, inout method);
-    if !method_is(in method.as_slice(), in "textDocument/definition") {
+    let hover = method_is(in method.as_slice(), in "textDocument/hover");
+    if !hover && !method_is(in method.as_slice(), in "textDocument/definition") {
         return Option::None;
     }
     let mut uri = ChunkSeq::new[u8]();
@@ -75,7 +110,7 @@ pub fn definition_site(in body: Slice[u8], in docs: Slice[u8]) -> Option[Definit
     let position = request_position(in doc, in body, env.params, inout unused)?;
     let mut text = ChunkSeq::new[u8]();
     text.extend(in docs[open.text_at..(open.text_at +% open.text_len)]);
-    Option::Some(DefinitionSite { uri, text, position })
+    Option::Some(DefinitionSite { uri, text, position, hover })
 }
 
 // The modules loaded for one request. Module 0 is the requesting document.
@@ -387,7 +422,7 @@ fn ancestor(inout path: ChunkSeq[u8], levels: u64) -> bool {
                 keep = i -% 1;
             }
         }
-        path.truncate(narrow_usize(keep));
+        path.truncate(keep);
     }
     true
 }
@@ -575,14 +610,18 @@ fn declaration_end(in module: Module, list_end: u64) -> u64 {
     closing(in module, body)
 }
 
+// In `fn name[T]` and `struct Name[T]`, how many tokens after the keyword the
+// type parameter list opens.
+const KEYWORD_BEFORE_PARAMETERS: u64 = 2;
+
 // Whether `name` is a type parameter of a declaration around token `at`:
 // `[T, ..]` after the name of a declaration, or after `impl`.
 fn generic_parameter(in module: Module, at: u64, in name: Slice[u8]) -> bool {
     for i in 0..at {
         let list = if is(in module, i, in "impl") {
             i +% 1
-        } else if declaring_word(in module, i) {
-            i +% 2
+        } else if declaring_word(in module, i) && word_at(in module, i +% 1) {
+            i +% KEYWORD_BEFORE_PARAMETERS
         } else {
             NONE
         };
@@ -639,9 +678,18 @@ fn written_type(inout project: Project, in module: Module, at: u64, depth: u64) 
     type_named(inout project, module.id, in name.as_slice(), depth)
 }
 
+// The word that makes a function a generator.
+const GENERATOR_WORD: Str = "gen";
+// In `gen fn name`, how many tokens before the name `gen` is written.
+const GEN_BEFORE_NAME: u64 = 2;
+
 // The token after `->` in the declaration of the function at `decl` of
-// `module`, or NONE.
+// `module`, or NONE. A generator writes what it yields there, not what a call
+// of it returns.
 fn result_at(in module: Module, decl: u64) -> u64 {
+    if decl >= GEN_BEFORE_NAME && is(in module, decl -% GEN_BEFORE_NAME, in GENERATOR_WORD) {
+        return NONE;
+    }
     let mut at = decl +% 1;
     if is(in module, at, in "[") {
         at = closing(in module, at) +% 1;
@@ -686,8 +734,16 @@ fn wrapped_return_type(inout project: Project, in decl: Decl, depth: u64) -> Dec
 }
 
 // The method `name` in an `impl` block of the module `id` for the type `owner`
-// names.
-fn method_in(in project: Project, id: u64, in owner: Slice[u8], in name: Slice[u8]) -> Decl {
+// names `owner_name`. With `foreign`, the type `owner` is declared elsewhere, and
+// the block's target must resolve to that declaration in `id`.
+fn method_in(
+    inout project: Project,
+    id: u64,
+    in owner: Decl,
+    in owner_name: Slice[u8],
+    foreign: bool,
+    in name: Slice[u8],
+) -> Decl {
     let module = open_module(in project, id);
     for i in 0..module.tokens.len() {
         if !is(in module, i, in "impl") {
@@ -699,7 +755,13 @@ fn method_in(in project: Project, id: u64, in owner: Slice[u8], in name: Slice[u
             continue;
         }
         let written = name_at(in module, target);
-        if !written.as_slice().eq(in owner) {
+        let matches = if foreign {
+            let meant = type_named(inout project, id, in written.as_slice(), 0);
+            meant.module == owner.module && meant.token == owner.token
+        } else {
+            written.as_slice().eq(in owner_name)
+        };
+        if !matches {
             continue;
         }
         let close = closing(in module, open);
@@ -763,18 +825,33 @@ fn called(in module: Module, at: u64) -> bool {
 
 // The member `name` of the type declared at `owner`: a method first when it
 // is `called`, searched in the type's module and then in the document.
-fn member(in project: Project, in owner: Decl, in name: Slice[u8], is_called: bool) -> Decl {
+fn member(inout project: Project, in owner: Decl, in name: Slice[u8], is_called: bool) -> Decl {
     if !found(in owner) {
         return no_decl();
     }
     let module = open_module(in project, owner.module);
     let type_name = name_at(in module, owner.token);
     if is_called {
-        let own = method_in(in project, owner.module, in type_name.as_slice(), in name);
+        let own = method_in(
+            inout project,
+            owner.module,
+            in owner,
+            in type_name.as_slice(),
+            false,
+            in name,
+        );
         if found(in own) {
             return own;
         }
-        let local = method_in(in project, 0, in type_name.as_slice(), in name);
+        let foreign = owner.module != 0;
+        let local = method_in(
+            inout project,
+            0,
+            in owner,
+            in type_name.as_slice(),
+            foreign,
+            in name,
+        );
         if found(in local) {
             return local;
         }
@@ -883,8 +960,14 @@ fn binds_at(in module: Module, i: u64) -> bool {
         return false;
     }
     let before = i -% 1;
-    if is(in module, before, in "let")
-        || (is(in module, before, in "mut") && before > 0 && is(in module, before -% 1, in "let"))
+    // In `let Point { .. }` and `let Some(x)` the name after `let` names a type
+    // or a variant.
+    let patterned = is(in module, i +% 1, in "{")
+        || is(in module, i +% 1, in "(")
+        || is(in module, i +% 1, in COLON_COLON);
+    let introduced = is(in module, before, in "let")
+        || (is(in module, before, in "mut") && before > 0 && is(in module, before -% 1, in "let"));
+    if (introduced && !patterned)
         || (is(in module, before, in "for") && is(in module, i +% 1, in "in"))
     {
         return true;
@@ -998,7 +1081,8 @@ fn local_binding(in document: Module, at: u64) -> u64 {
             past_arm = true;
         } else if is(in document, i, in "=>") && depth == 0 && past_arm {
             i = arm_start(in document, i);
-        } else if is(in document, i, in "fn") {
+        } else if is(in document, i, in "fn") && !is(in document, i +% 1, in "(") {
+            // `fn(..)` writes a type; `fn name` starts the enclosing function.
             return NONE;
         } else if word_at(in document, i) {
             let other = name_at(in document, i);
@@ -1045,12 +1129,17 @@ fn called_function(inout project: Project, in document: Module, last: u64, depth
     let name = name_at(in document, callee);
     if callee >= 2 && is(in document, callee -% 1, in ".") {
         let owner = expression_type(inout project, in document, callee -% 2, depth +% 1);
-        return member(in project, in owner, in name.as_slice(), true);
+        return member(inout project, in owner, in name.as_slice(), true);
     }
     if callee >= 2 && is(in document, callee -% 1, in COLON_COLON) {
         let type_name = name_at(in document, callee -% 2);
         let owner = type_named(inout project, 0, in type_name.as_slice(), depth);
-        return member(in project, in owner, in name.as_slice(), true);
+        return member(inout project, in owner, in name.as_slice(), true);
+    }
+    // A parameter or local of that name is what is called, and what it returns
+    // is not followed.
+    if local_binding(in document, callee) != NONE {
+        return no_decl();
     }
     item(inout project, 0, in name.as_slice(), depth)
 }
@@ -1099,7 +1188,7 @@ fn expression_type(inout project: Project, in document: Module, last: u64, depth
             return no_decl();
         }
         let owner = expression_type(inout project, in document, before -% 1, depth +% 1);
-        let field = member(in project, in owner, in name.as_slice(), false);
+        let field = member(inout project, in owner, in name.as_slice(), false);
         if !found(in field) {
             return no_decl();
         }
@@ -1163,7 +1252,7 @@ fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
     }
     if before != NONE && before > 0 && is(in document, before, in ".") {
         let owner = expression_type(inout project, in document, before -% 1, 0);
-        return member(in project, in owner, in name.as_slice(), called(in document, at));
+        return member(inout project, in owner, in name.as_slice(), called(in document, at));
     }
     if before != NONE && before > 0 && is(in document, before, in COLON_COLON) {
         let qualifier = name_at(in document, before -% 1);
@@ -1172,7 +1261,7 @@ fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
                 return no_decl();
             }
             let owner = type_named(inout project, 0, in qualifier.as_slice(), 0);
-            return member(in project, in owner, in name.as_slice(), true);
+            return member(inout project, in owner, in name.as_slice(), true);
         }
         // A module brought in by a `use`.
         let Option::Some(path) = bound_path(
@@ -1196,7 +1285,7 @@ fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
             let type_name = name_at(in document, open -% 1);
             let owner = type_named(inout project, 0, in type_name.as_slice(), 0);
             if found(in owner) {
-                return member(in project, in owner, in name.as_slice(), false);
+                return member(inout project, in owner, in name.as_slice(), false);
             }
         }
     }
@@ -1280,6 +1369,185 @@ pub fn project_definition(
     }
 }
 
+// Where the declaration named by token `name` of `module`, at byte `at`, begins:
+// past the `{`, `}`, `;` or `,` before it on its line, or at the line's
+// indentation.
+fn header_start(in module: Module, name: u64, at: u64) -> u64 {
+    let text = module.text.as_slice();
+    let mut from = at;
+    while from > 0 && text.try_get(from -% 1) != Option::Some(LINE_FEED) {
+        from = from -% 1;
+    }
+    while text.try_get(from) == Option::Some(BLANK)
+        || text.try_get(from) == Option::Some(TAB_BYTE)
+    {
+        from = from +% 1;
+    }
+    let mut i = name;
+    while i > 0 && start_of(in module, i -% 1) >= from {
+        let before = i -% 1;
+        if is(in module, before, in "{")
+            || is(in module, before, in "}")
+            || is(in module, before, in ";")
+            || is(in module, before, in ",")
+        {
+            return start_of(in module, i);
+        }
+        i = before;
+    }
+    from
+}
+
+// Whether a type is written at the `{` at byte `at`: it follows `->` or `:`.
+fn writes_type(in text: Slice[u8], at: u64) -> bool {
+    let mut i = at;
+    while i > 0 && text.try_get(i -% 1).unwrap_or(0) <= BLANK {
+        i = i -% 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let last = text.try_get(i -% 1).unwrap_or(0);
+    last == TYPE_COLON
+        || (last == GREATER
+            && i >= ARROW_BYTES
+            && text.try_get(i -% ARROW_BYTES) == Option::Some(HYPHEN))
+}
+
+// The byte of the `}` that closes the `{` at byte `open`, or the last byte.
+fn curly_end(in text: Slice[u8], open: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = open;
+    while i < text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == OPEN_CURLY {
+            depth = depth +% 1;
+        } else if c == CLOSE_CURLY {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i +% 1;
+    }
+    i
+}
+
+// Whether a header goes on past the line end at byte `at`: the next code is
+// `->` or starts a clause.
+fn goes_on(in text: Slice[u8], at: u64) -> bool {
+    let mut i = at;
+    while i < text.len() && text.try_get(i).unwrap_or(0) <= BLANK {
+        i = i +% 1;
+    }
+    if text.try_get(i) == Option::Some(HYPHEN) {
+        return text.try_get(i +% 1) == Option::Some(GREATER);
+    }
+    let mut end = i;
+    while end < text.len() && ident_byte(text.try_get(end).unwrap_or(0)) {
+        end = end +% 1;
+    }
+    let word = text[i..end];
+    word.eq(in EFFECTS_CLAUSE.as_bytes())
+        || word.eq(in WHERE_CLAUSE.as_bytes())
+        || word.eq(in ENSURES_CLAUSE.as_bytes())
+        || word.eq(in DECREASES_CLAUSE.as_bytes())
+}
+
+// Where the declaration's header from `from` ends, `name_end` being past its
+// name: before a body, an initializer, a comment or the next member, and
+// never inside brackets. The braces of a refinement type, after `->` or `:`,
+// belong to the header.
+fn header_end(in text: Slice[u8], from: u64, name_end: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = from;
+    while i < text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        let next = text.try_get(i +% 1).unwrap_or(0);
+        if c == OPEN_PAREN || c == OPEN_SQUARE {
+            depth = depth +% 1;
+        } else if c == CLOSE_PAREN || c == CLOSE_SQUARE {
+            if depth == 0 {
+                break;
+            }
+            depth = depth -% 1;
+        } else if c == OPEN_CURLY && depth == 0 && i >= name_end && writes_type(in text, i) {
+            i = curly_end(in text, i);
+        } else if depth == 0 && i >= name_end {
+            let before = if i == 0 {
+                0
+            } else {
+                text.try_get(i -% 1).unwrap_or(0)
+            };
+            let assigns = c == EQUALS
+                && next != EQUALS
+                && next != GREATER
+                && before != EQUALS
+                && before != GREATER
+                && before != LESS
+                && before != BANG;
+            let comment = c == SOLIDUS && next == SOLIDUS;
+            if assigns
+                || comment
+                || c == OPEN_CURLY
+                || c == STATEMENT_END
+                || c == MEMBER_END
+                || (c == LINE_FEED && !goes_on(in text, i))
+            {
+                break;
+            }
+        }
+        i = i +% 1;
+    }
+    while i > from && text.try_get(i -% 1).unwrap_or(0) <= BLANK {
+        i = i -% 1;
+    }
+    i
+}
+
+// The hover of `decl`: the header of its declaration.
+fn put_hover(in project: Project, in decl: Decl, inout result: ChunkSeq[u8]) -> bool {
+    if !found(in decl) {
+        return false;
+    }
+    let home = open_module(in project, decl.module);
+    let Option::Some(span) = home.tokens.try_get(decl.token) else {
+        return false;
+    };
+    let text = home.text.as_slice();
+    let from = header_start(in home, decl.token, span.start);
+    let to = header_end(in text, from, span.end);
+    result.truncate(0);
+    put(inout result, in HOVER_HEAD);
+    put_string(inout result, in text[from..to]);
+    put(inout result, in HOVER_TAIL);
+    true
+}
+
+// The hover of the declaration that the name at `position` of the document
+// refers to, written to `result`, with the statuses of `project_definition`.
+pub fn project_hover(
+    inout project: Project,
+    position: Position,
+    inout result: ChunkSeq[u8],
+) -> u64 {
+    project.needs = false;
+    let document = open_module(in project, 0);
+    let cursor = token_holding(in document, position);
+    if cursor == NONE || !word_at(in document, cursor) {
+        return PROJECT_NONE;
+    }
+    let decl = resolve(inout project, in document, cursor);
+    if project.needs {
+        return PROJECT_NEEDS;
+    }
+    if put_hover(in project, in decl, inout result) {
+        PROJECT_FOUND
+    } else {
+        PROJECT_NONE
+    }
+}
+
 // The declaration that the name at `position` of the document refers to, for a
 // caller that compares names: the URI of its module and the byte span of the
 // declared name there. The statuses are those of `project_definition`.
@@ -1333,6 +1601,6 @@ pub fn typed_member_definition(
     }
     let owner = type_named(inout project, 0, in type_name, 0);
     let name = name_at(in document, cursor);
-    let decl = member(in project, in owner, in name.as_slice(), called(in document, cursor));
+    let decl = member(inout project, in owner, in name.as_slice(), called(in document, cursor));
     put_declaration(in project, in decl, inout result)
 }

@@ -6,15 +6,27 @@ use @vesper-codegen/scheduler::{RunDirectories, ScheduleError};
 use @vesper-codegen/stage2::{LoweredSchema, SchemaHandoffError};
 use @vesper-std/env::var;
 use @vesper-std/fmt::write_u64;
-use @vesper-std/fs::{IoError, process_id};
+use @vesper-std/fs::{IoError, exists, process_id};
 use @vesper-std/sugar::guard;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
-use @vesper/driver::{Options, has, package_diagnostics_json, slot_input, slot_target};
+use @vesper/driver::{
+    Options,
+    args_new,
+    args_push,
+    has,
+    package_diagnostics_json,
+    parse,
+    parsed_ok,
+    slot_input,
+    slot_target,
+};
 use @vesper/driver-front::{
+    GENERATED_MODULE_OPTION,
     check_schema_inputs,
     error,
     overlays_saved,
     print,
+    push_generated_overlay,
     stdout_stream,
     value,
 };
@@ -24,6 +36,7 @@ use @vesper/exe-builder::object::{park_front_error, park_lowered_request_optimiz
 use @vesper/export-build::{foreign_sources, target_os};
 use self::single::scratch_directory;
 use super::build::host_triple;
+use super::vsys::TARGET_OPTION;
 
 const CONTEXT_ENV: Str = "VESPER_LOOM_BUILD_CONTEXT";
 const WORKSPACE_PREFIX: Str = "/vesper-schema-";
@@ -34,6 +47,11 @@ const CODE_PREFIX: Str = "E";
 const SHORT_SEPARATOR: Str = " ";
 const UNSUPPORTED_TARGET: Str = "unsupported target for schema generation";
 const CHECK_FAILED: i64 = 1;
+// The command whose options a schema package's inputs are checked under.
+const CHECK_COMMAND: Str = "check";
+// What ends a packed option or value, and the module path inside a value.
+const OPTION_END: u8 = 0;
+const VALUE_LINE_END: u8 = 10;
 const NO_HEAP_MARK: u64 = 0;
 
 const MAX_DOCUMENT_BYTES: u64 = 1048576;
@@ -52,6 +70,7 @@ const UNLOCKED_STEP: Str = "invalid schema invocation or unpinned generator at s
 const RUNNER_FAILED: Str = "schema runner failed at step ";
 const LOWERING_FAILED: Str = "could not mount the generated schema modules";
 const CLEANUP_FAILED: Str = "could not remove the schema codegen workspace";
+const WORKSPACE_LEFT: Str = "; note: could not remove the schema codegen workspace ";
 
 fn problem(in detail: Str) -> ChunkSeq[u8] {
     let mut message = ChunkSeq::new[u8]();
@@ -73,7 +92,6 @@ fn schedule_error(reason: ScheduleError) -> ChunkSeq[u8] {
         ScheduleError::RunnerStart(index, _)
         | ScheduleError::RunnerWait(index, _)
         | ScheduleError::RunnerExit(index, _) => step_problem(in RUNNER_FAILED, index),
-        ScheduleError::ScheduleCleanup(_) => problem(in CLEANUP_FAILED),
         _ => problem(in SCHEDULE_FAILED),
     }
 }
@@ -156,7 +174,14 @@ fn lower_generated(
         Result::Err(error) => Result::Err(match error {
             SchemaBuildError::SchemaManifestRead(_) | SchemaBuildError::SchemaManifestPlan =>
                 problem(in PLAN_FAILED),
-            SchemaBuildError::SchemaScheduleFailed(reason) => schedule_error(reason),
+            SchemaBuildError::SchemaScheduleFailed(reason) => {
+                let mut message = schedule_error(reason);
+                if exists(in directories.workspace.as_str()) {
+                    message.extend(in WORKSPACE_LEFT.as_bytes());
+                    message.extend(in directories.workspace.as_str().as_bytes());
+                }
+                message
+            },
             SchemaBuildError::SchemaLoweringFailed(
                 SchemaHandoffError::SchemaCompilerDiagnostic(text),
                 _,
@@ -232,6 +257,107 @@ pub fn check_schema_package(in session: HostSession, in o: Options) -> i64
             CHECK_FAILED
         },
     }
+}
+
+// One module a package's `[[codegen]]` steps generate.
+struct Generated {
+    module: ChunkSeq[u8],
+    source: ChunkSeq[u8],
+}
+
+// The generated modules of the package `o` names, checked as `check` checks
+// it. A refusal is printed and answered with its exit status.
+fn generated(in o: Options) -> Result[ChunkSeq[Generated], i64]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let status = check_schema_inputs(in o);
+    if status != 0 {
+        return Result::Err(status);
+    }
+    let target = value(in o, slot_target());
+    guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
+        return Result::Err(error(in UNSUPPORTED_TARGET.as_bytes()));
+    };
+    let triple = if has(in o, slot_target()) {
+        target
+    } else {
+        host_triple()
+    };
+    let root = value(in o, slot_input());
+    match lower_generated(in root.as_slice(), in os.as_slice(), in triple.as_slice()) {
+        Result::Ok(lowered) => {
+            let mut found = ChunkSeq::new[Generated]();
+            for mount in lowered.mounts {
+                let mut module = ChunkSeq::new[u8]();
+                module.extend(in mount.module.as_bytes());
+                let mut source = ChunkSeq::new[u8]();
+                source.extend(in mount.source.as_bytes());
+                found.push(sink Generated { module, source });
+            }
+            Result::Ok(found)
+        },
+        Result::Err(message) => Result::Err(error(in message.as_slice())),
+    }
+}
+
+// The records that mount `found` as modules of the package.
+fn overlay_records(in found: Slice[Generated]) -> ChunkSeq[u8] {
+    let mut records = ChunkSeq::new[u8]();
+    for one in found {
+        push_generated_overlay(inout records, in one.module.as_slice(), in one.source.as_slice());
+    }
+    records
+}
+
+// The records that mount the generated modules of the package `o` runs.
+pub fn generated_overlays(in o: Options) -> Result[ChunkSeq[u8], i64]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let found = generated(in o)?;
+    Result::Ok(overlay_records(in found.as_slice()))
+}
+
+// The generated modules of the package directory `root`, for a command that
+// reads its own options. `target` is its `--target` value, empty for the host.
+fn generated_in(in root: Slice[u8], in target: Slice[u8]) -> Result[ChunkSeq[Generated], i64]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut args = args_new();
+    args_push(inout args, in CHECK_COMMAND.as_bytes());
+    args_push(inout args, in root);
+    if !target.is_empty() {
+        args_push(inout args, in TARGET_OPTION.as_bytes());
+        args_push(inout args, in target);
+    }
+    let parsed = parse(in args);
+    if parsed.status != parsed_ok() {
+        return Result::Err(error(in ROOT_INVALID.as_bytes()));
+    }
+    generated(in parsed.options)
+}
+
+// The records that mount the generated modules `vesper lint` reads in the
+// package directory `root` for `target`, empty for the host.
+pub fn generated_lint_overlays(
+    in root: Slice[u8],
+    in target: Slice[u8],
+) -> Result[ChunkSeq[u8], i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let found = generated_in(in root, in target)?;
+    Result::Ok(overlay_records(in found.as_slice()))
+}
+
+// The `vesper test` options that mount the generated modules of the package
+// directory `root`.
+pub fn generated_test_options(in root: Slice[u8]) -> Result[ChunkSeq[u8], i64]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let found = generated_in(in root, in "".as_bytes())?;
+    let mut packed = ChunkSeq::new[u8]();
+    for one in found {
+        packed.extend(in GENERATED_MODULE_OPTION.as_bytes());
+        packed.push(OPTION_END);
+        packed.extend(in one.module.as_slice());
+        packed.push(VALUE_LINE_END);
+        packed.extend(in one.source.as_slice());
+        packed.push(OPTION_END);
+    }
+    Result::Ok(packed)
 }
 
 pub fn park_schema_request(

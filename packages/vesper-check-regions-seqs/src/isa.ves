@@ -49,9 +49,11 @@ use @vesper/ast::simd::{
     stored_register,
     vector_lane_bits,
 };
+use @vesper/check-data::names::{TILE_ACTIVE_MASK, TILE_ACTIVE_MASK_PATH};
 use @vesper/check-data::util::{WorkVectors, push_decimal, return_vector, take_vector, work_vectors};
 use @vesper/check-data::vector_methods::{MASK_PREFIX, VECTOR_PREFIX};
 
+const TILE_LOAD_VEC: Str = "load_tile_vec";
 const NONE: u32 = 4294967295;
 const NO_TY: u32 = 4294967295;
 
@@ -297,6 +299,8 @@ pub struct I {
     slice_name: u32,
     load_tile_vec_path: u32,
     load_tile_vec_name: u32,
+    tile_mask_path: u32,
+    tile_mask_name: u32,
 }
 
 fn i_new(inout ast.{names}: Ast) -> I {
@@ -338,7 +342,9 @@ fn i_new(inout ast.{names}: Ast) -> I {
         chunk_seq_name: ast.names.intern(in "ChunkSeq").id(),
         slice_name: ast.names.intern(in "Slice").id(),
         load_tile_vec_path: ast.names.intern(in "TiledSeq::load_tile_vec").id(),
-        load_tile_vec_name: ast.names.intern(in "load_tile_vec").id(),
+        load_tile_vec_name: ast.names.intern(in TILE_LOAD_VEC).id(),
+        tile_mask_path: ast.names.intern(in TILE_ACTIVE_MASK_PATH).id(),
+        tile_mask_name: ast.names.intern(in TILE_ACTIVE_MASK).id(),
     };
     // Type 0 is Other.
     let no_items: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -1421,17 +1427,25 @@ fn calling(in ast: Ast, name: u32) -> ChunkSeq[u8] {
     what
 }
 
-// `load_tile_vec`'s explicit profile and result width.
-fn load_tile_vec(
+// A tile load and its mask require the same profile and result width.
+fn tile_operation(
     in ast: Ast,
     inout walk: I,
+    mask: bool,
     profile: u8,
     call: ExprNode,
     in available: ChunkSeq[u8],
 ) {
+    let operation = if mask {
+        TILE_ACTIVE_MASK
+    } else {
+        TILE_LOAD_VEC
+    };
     if profile != 0 {
         let mut what: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        what.extend(in "calling 'load_tile_vec[".as_bytes());
+        what.extend(in "calling '".as_bytes());
+        what.extend(in operation.as_bytes());
+        what.extend(in "[".as_bytes());
         profile_name(profile, inout what);
         what.extend(in ", ...]'".as_bytes());
         require(inout walk, profile, in available, in what, call.start, call.end);
@@ -1439,7 +1453,7 @@ fn load_tile_vec(
     let bits = shape_of(in ast, in walk, walk.recorded(call.start, call.end));
     if bits != 0 {
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        name.extend(in "load_tile_vec".as_bytes());
+        name.extend(in operation.as_bytes());
         vector_width(inout walk, bits, in available, in name, call.start, call.end);
     }
 }
@@ -1577,7 +1591,7 @@ fn expr_with_buffers(
                         }
                     }
                 }
-            } else if callee_name == walk.load_tile_vec_path {
+            } else if callee_name == walk.load_tile_vec_path || callee_name == walk.tile_mask_path {
                 let type_arg_count = list_len(in ast, node.b);
                 let profile = if type_arg_count == 3 {
                     type_arg_profile(in ast, node.b, 1)
@@ -1586,7 +1600,8 @@ fn expr_with_buffers(
                 } else {
                     0
                 };
-                load_tile_vec(in ast, inout walk, profile, node, in available);
+                let mask = callee_name == walk.tile_mask_path;
+                tile_operation(in ast, inout walk, mask, profile, node, in available);
             } else if func != 0 {
                 register_call(in ast, inout walk, callee_name, node);
                 schedule_dispatched(inout walk, func -% 1, in available);
@@ -1622,13 +1637,14 @@ fn expr_with_buffers(
                     expr_at(in ast, callee.a).start,
                     expr_at(in ast, callee.a).end,
                 );
-                if callee.b == walk.load_tile_vec_name && is_tiled_seq(in walk, base_ty) {
+                let mask = callee.b == walk.tile_mask_name;
+                if (callee.b == walk.load_tile_vec_name || mask) && is_tiled_seq(in walk, base_ty) {
                     let profile = if list_len(in ast, node.b) == 2 {
                         type_arg_profile(in ast, node.b, 0)
                     } else {
                         0
                     };
-                    load_tile_vec(in ast, inout walk, profile, node, in available);
+                    tile_operation(in ast, inout walk, mask, profile, node, in available);
                 } else {
                     name.clear();
                     if walk.kind(base_ty) == TK_NAMED {

@@ -105,6 +105,7 @@ use self::scalar::{
     FLOAT_SUB,
     FLOAT_TO_BITS,
     FLOAT_TO_SIGNED_SAT,
+    FLOAT_TO_UNSIGNED_SAT,
     FLOAT_TRUNC,
     FUNCTION_GOT,
     FUNNEL_RIGHT,
@@ -129,6 +130,7 @@ use self::scalar::{
     OR_IMMEDIATE,
     OR_NOT,
     OVERFLOW_FLAG,
+    PIN_VMCTX,
     POPULATION_COUNT,
     READ_FRAME_POINTER,
     RECORD_WORDS,
@@ -261,6 +263,7 @@ use self::scalar::{
     indirect_call,
     is_atomic_cas,
     is_atomic_update,
+    is_branch_return,
     is_call,
     is_checked_arithmetic,
     is_conditional_trap,
@@ -292,6 +295,8 @@ use self::scalar::{
     valid_vector_widen,
     vector_float_width,
     vector_value,
+    vmctx_access,
+    vmctx_offset,
     word_at,
 };
 use self::x86_64::{
@@ -336,6 +341,17 @@ const SECOND_SCRATCH: u32 = 17;
 const FP_LEFT: u32 = 16;
 const FP_RIGHT: u32 = 17;
 const FP_ADDEND: u32 = 18;
+// A scalar float may live in a vector register instead of a general one. Its
+// location is the register's number above this base, which no spill slot and
+// no rematerialized constant reaches.
+const FLOAT_HELD: u32 = 1 << 24;
+const REGISTER_NUMBERS: u32 = 32;
+// v19 to v29 hold scalar floats. v0 to v7 carry arguments, v16 to v18 are the
+// scalar temporaries, and v30 and v31 the vector ones.
+const SCALAR_FLOAT_MASK: u32 = 0x3ff80000;
+// The register bank of a load or store.
+const GENERAL_BANK: u32 = 0;
+const SIMD_FP_BANK: u32 = 0x04000000;
 // v0-v7 hold incoming scalar arguments only until the entry records read them.
 // v8-v15 preserve only 64 bits in AAPCS64, and v16-v18 serve scalar operations.
 const VECTOR_REGISTER_MASK: u32 = 0x3ff800ff;
@@ -349,6 +365,7 @@ const VECTOR_HOME_END: u32 = 30;
 // x18 is reserved on Darwin. Keep x29 available for a frame pointer.
 const FIRST_CALLEE_REGISTER: u32 = 19;
 const CALLEE_REGISTERS: u64 = 10;
+const VMCTX_REGISTER: u32 = 28;
 const CALLS_FOR_SAVED_ARGUMENTS: u64 = 2;
 const FIRST_RESULT: u32 = 0;
 const SECOND_RESULT: u32 = 1;
@@ -563,6 +580,9 @@ const FMUL: u32 = 0x1e200800;
 const FDIV: u32 = 0x1e201800;
 const FSQRT: u32 = 0x1e21c000;
 const FCMP: u32 = 0x1e202000;
+const FMOV_REGISTER: u32 = 0x1e204000;
+const FNEG: u32 = 0x1e214000;
+const FABS: u32 = 0x1e20c000;
 const FMIN: u32 = 0x1e205800;
 const FMAX: u32 = 0x1e204800;
 const FMADD: u32 = 0x1f000000;
@@ -665,6 +685,7 @@ copy struct SavedRegisters {
     first: u32,
     offset: u64,
     frame_record: u64,
+    vmctx: u64,
 }
 
 copy struct HomeCell {
@@ -685,6 +706,14 @@ copy struct AddressFold {
     base: u64,
     index: u64,
     displacement: u64,
+}
+
+// The vector registers that hold a record's float operands, or UNASSIGNED
+// where an operand is in a general register.
+copy struct FloatOperands {
+    left: u32,
+    right: u32,
+    third: u32,
 }
 
 copy enum Allocation {
@@ -1149,6 +1178,7 @@ fn preserve_vector_homes(
                 home.register,
                 base +% home.offset,
                 if restoring { LINK_REGISTER } else { SCRATCH },
+                GENERAL_BANK,
             );
         }
     }
@@ -1199,7 +1229,19 @@ fn memory(
     data: u32,
     displacement: u64,
 ) {
-    memory_through(inout r#out, load, width, address, data, displacement, SCRATCH);
+    memory_through(inout r#out, load, width, address, data, displacement, SCRATCH, GENERAL_BANK);
+}
+
+// `memory` with a float register as the data.
+fn float_memory(
+    inout r#out: ChunkSeq[u8],
+    load: bool,
+    width: u64,
+    address: u32,
+    data: u32,
+    displacement: u64,
+) {
+    memory_through(inout r#out, load, width, address, data, displacement, SCRATCH, SIMD_FP_BANK);
 }
 
 // `memory`, building an offset an immediate cannot hold in `offset_register`
@@ -1212,6 +1254,7 @@ fn memory_through(
     data: u32,
     displacement: u64,
     offset_register: u32,
+    bank: u32,
 ) {
     let bytes = width / BYTE_BITS;
     let scale = trailing_zeros_u64(bytes);
@@ -1220,7 +1263,7 @@ fn memory_through(
     } else {
         sh(scale, MEMORY_SIZE_SHIFT)
     };
-    let opcode = size | (if load { MEMORY_LOAD } else { 0 });
+    let opcode = size | bank | (if load { MEMORY_LOAD } else { 0 });
     let offset = widen_i64(wrapping_i32(displacement));
     match memory_immediate(bytes, scale, offset) {
         Option::Some(addressing) => {
@@ -1653,9 +1696,10 @@ fn indexed_memory(
     address: u32,
     data: u32,
     index: u32,
+    bank: u32,
 ) {
     let size = sh(trailing_zeros_u64(width / BYTE_BITS), MEMORY_SIZE_SHIFT);
-    let opcode = MEMORY_REGISTER | size | (if load { MEMORY_LOAD } else { 0 });
+    let opcode = MEMORY_REGISTER | size | bank | (if load { MEMORY_LOAD } else { 0 });
     rrr(inout r#out, opcode, data, address, index);
 }
 
@@ -2531,9 +2575,11 @@ fn emit_float_alu(
     lhs: u32,
     rhs: u32,
     straight: bool,
+    in held: FloatOperands,
+    float_dest: u32,
 ) {
-    // Keep the bits in the ordinary allocator. The FP temporaries never live
-    // across an instruction boundary, spill, or call.
+    // An operand in a general register moves into an FP temporary, which never
+    // lives across an instruction boundary, spill, or call.
     let compare = is_float_compare(r.op);
     let double = if compare {
         r.op == FLOAT_COMPARE64
@@ -2546,9 +2592,19 @@ fn emit_float_alu(
     // The operation before may have just moved this value out of the left
     // FP temporary, which then still holds it.
     let result_move = FMOV_TO_GP | move_width | sh(FP_LEFT, RN_SHIFT) | lhs;
-    if !(straight && ends_with_instruction(in r#out.as_slice(), result_move)) {
-        push32(inout r#out, to_fp | sh(lhs, RN_SHIFT) | FP_LEFT);
-    }
+    let left = if held.left != UNASSIGNED {
+        held.left
+    } else {
+        if !(straight && ends_with_instruction(in r#out.as_slice(), result_move)) {
+            push32(inout r#out, to_fp | sh(lhs, RN_SHIFT) | FP_LEFT);
+        }
+        FP_LEFT
+    };
+    let target = if float_dest != UNASSIGNED {
+        float_dest
+    } else {
+        FP_LEFT
+    };
     let unary = match r.op {
         FLOAT_SQRT => FSQRT,
         FLOAT_CEIL => FRINTP,
@@ -2558,11 +2614,11 @@ fn emit_float_alu(
         _ => 0,
     };
     if unary != 0 {
-        push32(inout r#out, unary | precision | sh(FP_LEFT, RN_SHIFT) | FP_LEFT);
+        push32(inout r#out, unary | precision | sh(left, RN_SHIFT) | target);
     } else {
-        push32(inout r#out, to_fp | sh(rhs, RN_SHIFT) | FP_RIGHT);
+        let right = float_source(inout r#out, held.right, rhs, FP_RIGHT, to_fp & move_width);
         if compare {
-            rrr(inout r#out, FCMP | precision, 0, FP_LEFT, FP_RIGHT);
+            rrr(inout r#out, FCMP | precision, 0, left, right);
             emit_float_predicate(inout r#out, r.extra, dest);
             return;
         }
@@ -2574,30 +2630,41 @@ fn emit_float_alu(
             FLOAT_MAX => FMAX,
             _ => FDIV,
         };
-        rrr(inout r#out, op | precision, FP_LEFT, FP_LEFT, FP_RIGHT);
+        rrr(inout r#out, op | precision, target, left, right);
     }
-    push32(inout r#out, FMOV_TO_GP | move_width | sh(FP_LEFT, RN_SHIFT) | dest);
+    if float_dest == UNASSIGNED {
+        push32(inout r#out, FMOV_TO_GP | move_width | sh(FP_LEFT, RN_SHIFT) | dest);
+    }
 }
 
-fn emit_fma(inout r#out: ChunkSeq[u8], op: u64, dest: u32, lhs: u32, rhs: u32, third: u32) {
+fn emit_fma(
+    inout r#out: ChunkSeq[u8],
+    op: u64,
+    dest: u32,
+    lhs: u32,
+    rhs: u32,
+    third: u32,
+    in held: FloatOperands,
+    float_dest: u32,
+) {
     let precision = if op == FLOAT_FMA64 { FP_DOUBLE } else { 0 };
     let move_width = if op == FLOAT_FMA64 {
         FP_DOUBLE | REG64
     } else {
         0
     };
-    let to_fp = FMOV_FROM_GP | move_width;
-    push32(inout r#out, to_fp | sh(lhs, RN_SHIFT) | FP_LEFT);
-    push32(inout r#out, to_fp | sh(rhs, RN_SHIFT) | FP_RIGHT);
-    push32(inout r#out, to_fp | sh(third, RN_SHIFT) | FP_ADDEND);
-    rrr(
-        inout r#out,
-        FMADD | precision | sh(FP_ADDEND, ACCUMULATOR_SHIFT),
-        FP_LEFT,
-        FP_LEFT,
-        FP_RIGHT,
-    );
-    push32(inout r#out, FMOV_TO_GP | move_width | sh(FP_LEFT, RN_SHIFT) | dest);
+    let left = float_source(inout r#out, held.left, lhs, FP_LEFT, move_width);
+    let right = float_source(inout r#out, held.right, rhs, FP_RIGHT, move_width);
+    let addend = float_source(inout r#out, held.third, third, FP_ADDEND, move_width);
+    let target = if float_dest != UNASSIGNED {
+        float_dest
+    } else {
+        FP_LEFT
+    };
+    rrr(inout r#out, FMADD | precision | sh(addend, ACCUMULATOR_SHIFT), target, left, right);
+    if float_dest == UNASSIGNED {
+        push32(inout r#out, FMOV_TO_GP | move_width | sh(FP_LEFT, RN_SHIFT) | dest);
+    }
 }
 
 fn emit_float_instruction(
@@ -2608,16 +2675,53 @@ fn emit_float_instruction(
     rhs: u32,
     third: u32,
     straight: bool,
+    in held: FloatOperands,
+    float_dest: u32,
 ) {
     if r.op == FLOAT_ARGUMENT {
-        let width = if r.extra == QWORD_BITS {
-            FP_DOUBLE | REG64
+        if float_dest != UNASSIGNED {
+            let op = FMOV_REGISTER | float_precision(r.extra);
+            push32(inout r#out, op | sh(wrapping_u32(r.left), RN_SHIFT) | float_dest);
         } else {
-            0
-        };
-        push32(inout r#out, FMOV_TO_GP | width | sh(wrapping_u32(r.left), RN_SHIFT) | dest);
+            let width = float_move_width(r.extra);
+            push32(inout r#out, FMOV_TO_GP | width | sh(wrapping_u32(r.left), RN_SHIFT) | dest);
+        }
     } else if r.op == FLOAT_CONSTANT {
-        immediate(inout r#out, dest, low_bits(r.left, r.extra));
+        let bits = low_bits(r.left, r.extra);
+        if float_dest != UNASSIGNED {
+            let source = if bits == 0 {
+                ZERO
+            } else {
+                immediate(inout r#out, SCRATCH, bits);
+                SCRATCH
+            };
+            let _ = float_source(
+                inout r#out,
+                UNASSIGNED,
+                source,
+                float_dest,
+                float_move_width(r.extra),
+            );
+        } else {
+            immediate(inout r#out, dest, bits);
+        }
+    } else if r.op == BITS_TO_FLOAT && float_dest != UNASSIGNED {
+        let _ = float_source(inout r#out, UNASSIGNED, lhs, float_dest, float_move_width(r.extra));
+    } else if (r.op == FLOAT_NEG || r.op == FLOAT_ABS)
+        && (float_dest != UNASSIGNED || held.left != UNASSIGNED)
+    {
+        let move_width = float_move_width(r.extra);
+        let source = float_source(inout r#out, held.left, lhs, FP_LEFT, move_width);
+        let target = if float_dest != UNASSIGNED {
+            float_dest
+        } else {
+            FP_LEFT
+        };
+        let op = if r.op == FLOAT_NEG { FNEG } else { FABS };
+        push32(inout r#out, op | float_precision(r.extra) | sh(source, RN_SHIFT) | target);
+        if float_dest == UNASSIGNED {
+            push32(inout r#out, FMOV_TO_GP | move_width | sh(FP_LEFT, RN_SHIFT) | dest);
+        }
     } else if r.op == BITS_TO_FLOAT || r.op == FLOAT_TO_BITS {
         if dest != lhs || r.extra == DWORD_BITS {
             rrr(inout r#out, ORR_REG & scalar_opcode_mask(r.extra), dest, ZERO, lhs);
@@ -2645,22 +2749,38 @@ fn emit_float_instruction(
         }
         bitfield(inout r#out, BFM, dest, SCRATCH, (0 -% sign) & SHIFT_MASK, 0);
     } else if r.op == FLOAT_LOAD {
-        memory(inout r#out, true, r.extra, lhs, dest, r.right);
+        if float_dest != UNASSIGNED {
+            float_memory(inout r#out, true, r.extra, lhs, float_dest, r.right);
+        } else {
+            memory(inout r#out, true, r.extra, lhs, dest, r.right);
+        }
     } else if r.op == FLOAT_SELECT {
         rrr(inout r#out, SUBS_REG, ZERO, lhs, ZERO);
         rrr(inout r#out, CSEL | sh(NE, CONDITION_SHIFT), dest, rhs, third);
     } else if is_float_conversion(r.op) {
-        emit_float_conversion(inout r#out, in r, dest, lhs);
+        emit_float_conversion(inout r#out, in r, dest, lhs, held.left, float_dest);
     } else if is_float_to_integer(r.op) {
-        emit_float_to_integer(inout r#out, in r, dest, lhs);
+        emit_float_to_integer(inout r#out, in r, dest, lhs, held.left);
     } else if is_float_fma(r.op) {
-        emit_fma(inout r#out, r.op, dest, lhs, rhs, third);
+        emit_fma(inout r#out, r.op, dest, lhs, rhs, third, in held, float_dest);
     } else {
-        emit_float_alu(inout r#out, in r, dest, lhs, rhs, straight);
+        emit_float_alu(inout r#out, in r, dest, lhs, rhs, straight, in held, float_dest);
     }
 }
 
-fn emit_float_conversion(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, lhs: u32) {
+fn emit_float_conversion(
+    inout r#out: ChunkSeq[u8],
+    in r: Record,
+    dest: u32,
+    lhs: u32,
+    held: u32,
+    float_dest: u32,
+) {
+    let target = if float_dest != UNASSIGNED {
+        float_dest
+    } else {
+        FP_LEFT
+    };
     let precision = if r.extra == QWORD_BITS { FP_DOUBLE } else { 0 };
     let result_width = if r.extra == QWORD_BITS { REG64 } else { 0 };
     if r.op == FLOAT_PROMOTE || r.op == FLOAT_DEMOTE {
@@ -2669,13 +2789,13 @@ fn emit_float_conversion(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, lhs
         } else {
             0
         };
-        push32(inout r#out, FMOV_FROM_GP | source_width | sh(lhs, RN_SHIFT) | FP_LEFT);
+        let source = float_source(inout r#out, held, lhs, FP_LEFT, source_width);
         let op = if r.op == FLOAT_PROMOTE {
             FCVT_TO_DOUBLE
         } else {
             FCVT_TO_SINGLE
         };
-        push32(inout r#out, op | sh(FP_LEFT, RN_SHIFT) | FP_LEFT);
+        push32(inout r#out, op | sh(source, RN_SHIFT) | target);
     } else {
         let signed = r.op == SIGNED_TO_FLOAT;
         let source_width = if r.right == QWORD_BITS { REG64 } else { 0 };
@@ -2686,20 +2806,22 @@ fn emit_float_conversion(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, lhs
             source = SCRATCH;
         }
         let op = if signed { SCVTF } else { UCVTF };
-        push32(inout r#out, op | source_width | precision | sh(source, RN_SHIFT) | FP_LEFT);
+        push32(inout r#out, op | source_width | precision | sh(source, RN_SHIFT) | target);
     }
-    push32(inout r#out, FMOV_TO_GP | result_width | precision | sh(FP_LEFT, RN_SHIFT) | dest);
+    if float_dest == UNASSIGNED {
+        push32(inout r#out, FMOV_TO_GP | result_width | precision | sh(FP_LEFT, RN_SHIFT) | dest);
+    }
 }
 
-fn emit_float_to_integer(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, lhs: u32) {
+fn emit_float_to_integer(inout r#out: ChunkSeq[u8], in r: Record, dest: u32, lhs: u32, held: u32) {
     let signed = r.op == FLOAT_TO_SIGNED_SAT;
     let precision = if r.right == QWORD_BITS { FP_DOUBLE } else { 0 };
     let move_width = if r.right == QWORD_BITS { REG64 } else { 0 };
     let result_width = if r.extra == QWORD_BITS { REG64 } else { 0 };
-    push32(inout r#out, FMOV_FROM_GP | move_width | precision | sh(lhs, RN_SHIFT) | FP_LEFT);
+    let source = float_source(inout r#out, held, lhs, FP_LEFT, move_width | precision);
     let op = if signed { FCVTZS } else { FCVTZU };
     // The architectural conversion saturates to its register width and maps NaN to zero.
-    push32(inout r#out, op | result_width | precision | sh(FP_LEFT, RN_SHIFT) | dest);
+    push32(inout r#out, op | result_width | precision | sh(source, RN_SHIFT) | dest);
     if r.extra < DWORD_BITS {
         let width = if signed { r.extra -% 1 } else { r.extra };
         let max = low_bits(~0, width);
@@ -2903,6 +3025,7 @@ fn emit_instruction(
     rhs: u32,
     third: u32,
     straight: bool,
+    in held: FloatOperands,
 ) {
     if r.op == CONSTANT {
         immediate(inout r#out, dest, r.left);
@@ -2913,7 +3036,17 @@ fn emit_instruction(
     } else if r.op == VECTOR_HIGH_BITS {
         vector_high_bits(inout r#out, dest, lhs, r.extra);
     } else if float_opcode(r.op) {
-        emit_float_instruction(inout r#out, in r, dest, lhs, rhs, third, straight);
+        emit_float_instruction(
+            inout r#out,
+            in r,
+            dest,
+            lhs,
+            rhs,
+            third,
+            straight,
+            in held,
+            UNASSIGNED,
+        );
     } else if r.op >= LEADING_ZEROS && r.op <= LEADING_SIGN_BITS {
         emit_bit_operation(inout r#out, in r, dest, lhs);
     } else if r.op >= ROTATE_RIGHT && r.op <= ROTATE_LEFT_REGISTER {
@@ -3095,6 +3228,115 @@ fn location(in locations: Slice[u32], id: u64) -> u32 {
     locations.try_get(id).unwrap_or(UNASSIGNED)
 }
 
+// The vector register that `location` names, or UNASSIGNED.
+fn float_register(location: u32) -> u32 {
+    if location >= FLOAT_HELD && location < FLOAT_HELD +% REGISTER_NUMBERS {
+        location -% FLOAT_HELD
+    } else {
+        UNASSIGNED
+    }
+}
+
+// The register of cell `cell` among the float homes `cells`, which take the
+// registers of `available` in order, or UNASSIGNED.
+fn float_home(cell: u32, cells: u32, available: u32) -> u32 {
+    if cell >= wrapping_u32(HOME_REGISTERS) || (cells & sh(1, cell)) == 0 {
+        return UNASSIGNED;
+    }
+    let mut free = available;
+    for other in 0..widen_u64(cell) {
+        if (cells & sh(1, wrapping_u32(other))) != 0 {
+            free = free & (free -% 1);
+        }
+    }
+    if free == 0 {
+        UNASSIGNED
+    } else {
+        trailing_zeros_u64(widen_u64(free))
+    }
+}
+
+// A float operand's register: `held` if it has one, else `scratch` after a
+// move from `general`.
+fn float_source(
+    inout r#out: ChunkSeq[u8],
+    held: u32,
+    general: u32,
+    scratch: u32,
+    move_width: u32,
+) -> u32 {
+    if held != UNASSIGNED {
+        held
+    } else {
+        push32(inout r#out, FMOV_FROM_GP | move_width | sh(general, RN_SHIFT) | scratch);
+        scratch
+    }
+}
+
+// The bits that make an FMOV between register files move `width` bits.
+fn float_move_width(width: u64) -> u32 {
+    if width == QWORD_BITS {
+        FP_DOUBLE | REG64
+    } else {
+        0
+    }
+}
+
+fn float_precision(width: u64) -> u32 {
+    if width == QWORD_BITS { FP_DOUBLE } else { 0 }
+}
+
+// The float operations that read a float operand straight from its register.
+fn reads_float_registers(op: u64) -> bool {
+    (op >= FLOAT_ADD && op <= FLOAT_COMPARE64)
+        || (op >= FLOAT_CEIL && op <= FLOAT_FMA64)
+        || (op >= FLOAT_TO_SIGNED_SAT && op <= FLOAT_TO_UNSIGNED_SAT)
+        || op == FLOAT_PROMOTE
+        || op == FLOAT_DEMOTE
+}
+
+// Whether `op` takes its float operands from float registers where they are
+// in them. Any other reader needs the value in a general register.
+fn takes_float_registers(op: u64) -> bool {
+    reads_float_registers(op)
+        || op == FLOAT_STORE32
+        || op == FLOAT_STORE64
+        || op == FLOAT_STACK_STORE32
+        || op == FLOAT_STACK_STORE64
+        || call_argument(op)
+        || is_branch_return(op)
+}
+
+// The float results that are written straight into a float register.
+fn writes_float_register(op: u64) -> bool {
+    op == FLOAT_ARGUMENT
+        || op == FLOAT_CONSTANT
+        || (op >= FLOAT_ADD && op <= FLOAT_ABS)
+        || op == FLOAT_LOAD
+        || op == FLOAT_STACK_LOAD
+        || op == BITS_TO_FLOAT
+        || op == SIGNED_TO_FLOAT
+        || op == UNSIGNED_TO_FLOAT
+        || op == FLOAT_PROMOTE
+        || op == FLOAT_DEMOTE
+        || (op >= FLOAT_CEIL && op <= FLOAT_FMA64)
+}
+
+fn expire_float(
+    vector_used: u32,
+    in ends: ChunkSeq[u64],
+    value: u64,
+    current: u64,
+    assigned: u32,
+) -> u32 {
+    let register = float_register(assigned);
+    if register != UNASSIGNED {
+        expire(vector_used, in ends, value, current, register)
+    } else {
+        vector_used
+    }
+}
+
 fn expire(used: u32, in ends: ChunkSeq[u64], value: u64, current: u64, assigned: u32) -> u32 {
     if assigned < UNASSIGNED && last_read(in ends.as_slice(), value) == current {
         used & ~sh(1, assigned)
@@ -3199,7 +3441,11 @@ fn rematerialized_constant(in r: Record) -> Option[u32] {
 }
 
 fn materialize(inout output: ChunkSeq[u8], assigned: u32, scratch: u32, frame_bytes: u64) -> u32 {
-    if assigned >= SPILL_BASE {
+    let held = float_register(assigned);
+    if held != UNASSIGNED {
+        push32(inout output, FMOV_TO_GP | FP_DOUBLE | REG64 | sh(held, RN_SHIFT) | scratch);
+        scratch
+    } else if assigned >= SPILL_BASE {
         if assigned == REMATERIALIZED_ZERO {
             // Register 31 encodes SP in address and some arithmetic operands.
             rrr(inout output, ORR_REG, scratch, ZERO, ZERO);
@@ -3265,10 +3511,15 @@ fn emit_return(
     link_slot: u64,
     in callee: SavedRegisters,
     inout restores: ChunkSeq[u64],
+    low_float: u32,
 ) {
     if float_return {
         // The low lane holds the result for both scalar float widths.
-        push32(inout output, (FMOV_FROM_GP | FP_DOUBLE | REG64) | sh(low, RN_SHIFT));
+        if low_float != UNASSIGNED {
+            push32(inout output, FMOV_REGISTER | FP_DOUBLE | sh(low_float, RN_SHIFT));
+        } else {
+            push32(inout output, (FMOV_FROM_GP | FP_DOUBLE | REG64) | sh(low, RN_SHIFT));
+        }
         if high != UNASSIGNED && high != FIRST_RESULT {
             rrr(inout output, ORR_REG, FIRST_RESULT, ZERO, high);
         }
@@ -3341,6 +3592,30 @@ fn frame_registers_with_events(
     inout events.{enabled, words}: FrameEvents,
     offset_register: u32,
 ) {
+    // The region pointer lives in x28, leaving the private frame word
+    // available for the caller's x28. Even a leaf has this word, and
+    // saving it here avoids reserving unused slots for x19 through x27.
+    if saved.vmctx != NO_VALUE {
+        memory_through(
+            inout r#out,
+            load,
+            QWORD_BITS,
+            SP,
+            VMCTX_REGISTER,
+            saved.vmctx,
+            offset_register,
+            GENERAL_BANK,
+        );
+        if record {
+            cfi_event(
+                inout events,
+                EVENT_SAVE,
+                r#out.len(),
+                widen_u64(VMCTX_REGISTER),
+                saved.vmctx,
+            );
+        }
+    }
     let mut remaining = saved.mask;
     loop {
         if remaining == 0 {
@@ -3378,7 +3653,16 @@ fn frame_registers_with_events(
                 );
             }
         } else {
-            memory_through(inout r#out, load, QWORD_BITS, SP, first, offset, offset_register);
+            memory_through(
+                inout r#out,
+                load,
+                QWORD_BITS,
+                SP,
+                first,
+                offset,
+                offset_register,
+                GENERAL_BANK,
+            );
         }
         if record {
             cfi_event(inout events, EVENT_SAVE, r#out.len(), widen_u64(first), offset);
@@ -3512,7 +3796,13 @@ fn emit_call(
     let save_base = call_save_slot(frame_bytes, 0);
     frame_registers(
         inout r#out,
-        in SavedRegisters { mask: save, first: 0, offset: save_base, frame_record: NO_VALUE },
+        in SavedRegisters {
+            mask: save,
+            first: 0,
+            offset: save_base,
+            frame_record: NO_VALUE,
+            vmctx: NO_VALUE,
+        },
         false,
         SCRATCH,
     );
@@ -3533,11 +3823,19 @@ fn emit_call(
         if source == UNASSIGNED {
             return Option::None;
         }
-        let reg = materialize(inout r#out, source, SCRATCH, frame_bytes);
-        push32(
-            inout r#out,
-            FMOV_FROM_GP | FP_DOUBLE | REG64 | sh(reg, RN_SHIFT) | wrapping_u32(arg),
-        );
+        let held = float_register(source);
+        if held != UNASSIGNED {
+            push32(
+                inout r#out,
+                FMOV_REGISTER | FP_DOUBLE | sh(held, RN_SHIFT) | wrapping_u32(arg),
+            );
+        } else {
+            let reg = materialize(inout r#out, source, SCRATCH, frame_bytes);
+            push32(
+                inout r#out,
+                FMOV_FROM_GP | FP_DOUBLE | REG64 | sh(reg, RN_SHIFT) | wrapping_u32(arg),
+            );
+        }
     }
     let target = if indirect_call(record.extra) {
         let source = location(in locations.as_slice(), record.left);
@@ -3619,7 +3917,13 @@ fn emit_call(
     // immediate's reach is addressed through the link register.
     frame_registers(
         inout r#out,
-        in SavedRegisters { mask: used, first: 0, offset: save_base, frame_record: NO_VALUE },
+        in SavedRegisters {
+            mask: used,
+            first: 0,
+            offset: save_base,
+            frame_record: NO_VALUE,
+            vmctx: NO_VALUE,
+        },
         true,
         LINK_REGISTER,
     );
@@ -3909,7 +4213,7 @@ fn encode_pass(
     if words.len() < HEADER_WORDS {
         return r#out;
     }
-    let args = word_at(in words, ARGUMENT_COUNT);
+    let args = word_at(in words, ARGUMENT_COUNT) & ~PIN_VMCTX;
     let result = word_at(in words, RETURN_VALUE);
     let body = words.len() -% HEADER_WORDS;
     let count = body / RECORD_WORDS;
@@ -4000,6 +4304,8 @@ fn encode_pass(
     };
     let mut home_candidates: u32 = 0;
     let mut unpromotable_homes: u32 = 0;
+    // Cells that something other than a float access reads or writes.
+    let mut integer_cells: u32 = 0;
     let mut home_cells = ChunkSeq::new[HomeCell]();
     work.home_aliases.clear();
     work.vector_homes.clear();
@@ -4009,7 +4315,8 @@ fn encode_pass(
             home_cells.push(HomeCell { width: 0, next_store: values });
         }
     }
-    let mut frame_used = false;
+    let vmctx = vmctx_offset(in words);
+    let mut frame_used = vmctx != NO_VALUE;
     let mut ends = ChunkSeq::with_capacity[u64](values);
     ends.resize(values, NEVER_READ);
     if result != NO_VALUE {
@@ -4018,6 +4325,11 @@ fn encode_pass(
     if second != NO_VALUE {
         let _ = ends.try_set(second, values);
     }
+    // The values some record reads from a general register. A float among them
+    // stays in one: moving it over at the reader would need a scratch register,
+    // and outside spill mode those the operands use may hold live values.
+    let mut general_reads = ChunkSeq::with_capacity[bool](values);
+    general_reads.resize(values, false);
     let mut live_values = if result != NO_VALUE { 1 } else { 0 };
     if second != NO_VALUE && second != result {
         live_values = live_values +% 1;
@@ -4232,6 +4544,12 @@ fn encode_pass(
                                     unpromotable_homes = unpromotable_homes | bit;
                                 }
                                 home_candidates = home_candidates | bit;
+                                if r.op != FLOAT_STACK_LOAD
+                                    && r.op != FLOAT_STACK_STORE32
+                                    && r.op != FLOAT_STACK_STORE64
+                                {
+                                    integer_cells = integer_cells | bit;
+                                }
                                 let next_store = if store { value } else { previous.next_store };
                                 if store || previous.width == 0 {
                                     let _ = home_cells
@@ -4315,6 +4633,17 @@ fn encode_pass(
             let _ = ends.try_set(r.extra, value);
             live_values = live_values +% 1;
         }
+        if !takes_float_registers(r.op) {
+            if n >= 1 {
+                let _ = general_reads.try_set(left, true);
+            }
+            if n >= 2 {
+                let _ = general_reads.try_set(r.right, true);
+            }
+            if n == 3 {
+                let _ = general_reads.try_set(r.extra, true);
+            }
+        }
     }
     if depth != 0 || pending_arguments != 0 || needs_call_pair || needs_checked {
         return r#out;
@@ -4353,11 +4682,17 @@ fn encode_pass(
             }
         }
     }
+    // Keep x28 out of both temporary and home allocation.
+    let available_saved = if vmctx == NO_VALUE {
+        CALLEE_REGISTERS
+    } else {
+        CALLEE_REGISTERS -% 1
+    };
     let callee_count = if use_callee_registers && has_calls {
-        if max_live_across_calls < CALLEE_REGISTERS {
+        if max_live_across_calls < available_saved {
             max_live_across_calls
         } else {
-            CALLEE_REGISTERS
+            available_saved
         }
     } else {
         0
@@ -4365,7 +4700,7 @@ fn encode_pass(
     // Keep the registers used by temporaries live across calls available.
     let (home_first, home_limit) = if has_calls {
         let remaining = if use_callee_registers {
-            CALLEE_REGISTERS -% callee_count
+            available_saved -% callee_count
         } else {
             0
         };
@@ -4374,13 +4709,33 @@ fn encode_pass(
         (wrapping_u32(ARGUMENT_REGISTERS), HOME_REGISTERS)
     };
     let home_range = sh(1, wrapping_u32(home_limit)) -% 1;
-    let homes = home_candidates & ~unpromotable_homes & home_range;
-    let home_mask = sh(homes, home_first);
     let vector_home_mask = if unpromotable_homes == ~0 {
         0
     } else {
         assign_vector_homes(inout work.vector_homes, home_candidates)
     };
+    // A cell only floats use keeps its value in a float register. A call would
+    // have to save it, so a function with calls keeps general register homes.
+    let float_available = SCALAR_FLOAT_MASK & ~vector_home_mask;
+    let float_candidates = if has_calls {
+        0
+    } else {
+        home_candidates & ~unpromotable_homes & ~integer_cells
+    };
+    let mut float_cells: u32 = 0;
+    let mut float_home_mask: u32 = 0;
+    for cell in 0..HOME_REGISTERS {
+        let k = wrapping_u32(cell);
+        let register = float_home(k, float_candidates, float_available);
+        if register != UNASSIGNED {
+            float_cells = float_cells | sh(1, k);
+            float_home_mask = float_home_mask | sh(1, register);
+        }
+    }
+    // A float home takes neither a general register nor a frame slot.
+    home_candidates = home_candidates & ~float_cells;
+    let homes = home_candidates & ~unpromotable_homes & home_range;
+    let home_mask = sh(homes, home_first);
     let mut vector_homes_in_memory = false;
     for k in 0..work.vector_homes.len() {
         vector_homes_in_memory = vector_homes_in_memory
@@ -4421,6 +4776,11 @@ fn encode_pass(
         first: FIRST_CALLEE_REGISTER,
         offset: local_bytes,
         frame_record,
+        vmctx: if vmctx == NO_VALUE {
+            NO_VALUE
+        } else {
+            outgoing_bytes +% vmctx
+        },
     };
     let call_base = if frame_record != NO_VALUE {
         frame_record +% STACK_ALIGNMENT
@@ -4613,13 +4973,9 @@ fn encode_pass(
             let start = index -% r.right;
             for arg in 0..r.right {
                 let source = read_record(in words, start +% arg).left;
-                used = expire(
-                    used,
-                    in ends,
-                    source,
-                    value,
-                    location(in work.locations.as_slice(), source),
-                );
+                let held = location(in work.locations.as_slice(), source);
+                used = expire(used, in ends, source, value, held);
+                vector_used = expire_float(vector_used, in ends, source, value, held);
             }
             if indirect_call(r.extra) {
                 used = expire(
@@ -4742,16 +5098,19 @@ fn encode_pass(
             vector_used = expire(vector_used, in ends, r.left, value, left);
         } else if n >= 1 {
             used = expire(used, in ends, r.left, value, left);
+            vector_used = expire_float(vector_used, in ends, r.left, value, left);
         }
         if vector_right {
             vector_used = expire(vector_used, in ends, r.right, value, right);
         } else if n >= 2 {
             used = expire(used, in ends, r.right, value, right);
+            vector_used = expire_float(vector_used, in ends, r.right, value, right);
         }
         if is_vector_float_fma(r.op) {
             vector_used = expire(vector_used, in ends, r.extra, value, extra);
         } else if n == 3 {
             used = expire(used, in ends, r.extra, value, extra);
+            vector_used = expire_float(vector_used, in ends, r.extra, value, extra);
         }
         if vector && (is_vector_result(r.op) || r.op == VECTOR_STORE) {
             let lhs = if vector_left {
@@ -4782,7 +5141,10 @@ fn encode_pass(
                     continue;
                 }
             }
-            let available = VECTOR_REGISTER_MASK & ~vector_used & ~vector_home_mask;
+            let available = VECTOR_REGISTER_MASK
+                & ~vector_used
+                & ~vector_home_mask
+                & ~float_home_mask;
             let assigned = if !live {
                 UNASSIGNED
             } else if available != 0 && last <= next_call {
@@ -4930,39 +5292,100 @@ fn encode_pass(
                     rrr(inout r#out, VECTOR_OR_REG, home, source, source);
                 }
             } else if is_stack_store(r.op) {
-                let source = store_source(inout r#out, left, SPILL_LEFT, frame_bytes);
-                let displacement = outgoing_bytes
-                    +% stack_displacement(in frame, in r).unwrap_or(0);
-                let home = if homes != 0 {
-                    home_register(home_first, home_cell(in r, home_slot), homes)
+                let held = float_register(left);
+                let cell = home_cell(in r, home_slot);
+                let float_cell = float_home(cell, float_cells, float_available);
+                let displaced = outgoing_bytes +% stack_displacement(in frame, in r).unwrap_or(0);
+                let home = if vmctx_access(in r, vmctx) {
+                    VMCTX_REGISTER
+                } else if homes != 0 {
+                    home_register(home_first, cell, homes)
                 } else {
                     UNASSIGNED
                 };
-                if home != UNASSIGNED {
-                    write_home(inout r#out, home, source, stored);
+                if float_cell != UNASSIGNED {
+                    if held == UNASSIGNED {
+                        let source = store_source(inout r#out, left, SPILL_LEFT, frame_bytes);
+                        let _ = float_source(
+                            inout r#out,
+                            UNASSIGNED,
+                            source,
+                            float_cell,
+                            float_move_width(stored),
+                        );
+                    } else if held != float_cell {
+                        let op = FMOV_REGISTER | float_precision(stored);
+                        push32(inout r#out, op | sh(held, RN_SHIFT) | float_cell);
+                    }
+                } else if held != UNASSIGNED && home == UNASSIGNED {
+                    float_memory(inout r#out, false, stored, SP, held, displaced);
+                } else if held != UNASSIGNED {
+                    let width = float_move_width(stored);
+                    push32(inout r#out, FMOV_TO_GP | width | sh(held, RN_SHIFT) | home);
                 } else {
-                    memory(inout r#out, false, stored, SP, source, displacement);
+                    let source = store_source(inout r#out, left, SPILL_LEFT, frame_bytes);
+                    if home != UNASSIGNED {
+                        write_home(inout r#out, home, source, stored);
+                    } else {
+                        memory(inout r#out, false, stored, SP, source, displaced);
+                    }
                 }
             } else {
                 let address = materialize(inout r#out, left, SPILL_LEFT, frame_bytes);
-                let source = store_source(inout r#out, right, SPILL_RIGHT, frame_bytes);
+                let held = float_register(right);
+                let (source, bank) = if held != UNASSIGNED {
+                    (held, SIMD_FP_BANK)
+                } else {
+                    (store_source(inout r#out, right, SPILL_RIGHT, frame_bytes), GENERAL_BANK)
+                };
                 if index_location != UNASSIGNED {
                     let offset = materialize(inout r#out, index_location, SPILL_THIRD, frame_bytes);
-                    indexed_memory(inout r#out, false, stored, address, source, offset);
+                    indexed_memory(inout r#out, false, stored, address, source, offset, bank);
                 } else {
-                    memory(inout r#out, false, stored, address, source, r.extra);
+                    memory_through(
+                        inout r#out,
+                        false,
+                        stored,
+                        address,
+                        source,
+                        r.extra,
+                        SCRATCH,
+                        bank,
+                    );
                 }
             }
             work.locations.push(UNASSIGNED);
             continue;
         }
+        let native = reads_float_registers(r.op);
+        let held = if native {
+            FloatOperands {
+                left: float_register(left),
+                right: float_register(right),
+                third: float_register(extra),
+            }
+        } else {
+            FloatOperands { left: UNASSIGNED, right: UNASSIGNED, third: UNASSIGNED }
+        };
+        // A returned float moves to its result register from where it is.
+        let returned = if float_return && is_branch_return(r.op) {
+            float_register(left)
+        } else {
+            UNASSIGNED
+        };
         let mut lhs = if vector_left {
             materialize_vector(inout r#out, left, VECTOR_LEFT, frame_bytes)
+        } else if held.left != UNASSIGNED || returned != UNASSIGNED {
+            UNASSIGNED
         } else {
             materialize(inout r#out, left, SPILL_LEFT, frame_bytes)
         };
-        let mut rhs = materialize(inout r#out, right, SPILL_RIGHT, frame_bytes);
-        let third = if consumes_carry(r.op) {
+        let mut rhs = if held.right != UNASSIGNED {
+            UNASSIGNED
+        } else {
+            materialize(inout r#out, right, SPILL_RIGHT, frame_bytes)
+        };
+        let third = if consumes_carry(r.op) || held.third != UNASSIGNED {
             UNASSIGNED
         } else {
             materialize(inout r#out, extra, SPILL_THIRD, frame_bytes)
@@ -5061,6 +5484,7 @@ fn encode_pass(
                     link_slot,
                     in callee,
                     inout work.restores,
+                    returned,
                 );
             }
             if r.op == EARLY_RETURN {
@@ -5117,18 +5541,74 @@ fn encode_pass(
                 continue;
             }
         }
-        let home = if homes != 0 && is_stack_load(r.op) {
+        let float_cell = if r.op == FLOAT_STACK_LOAD {
+            float_home(home_cell(in r, home_slot), float_cells, float_available)
+        } else {
+            UNASSIGNED
+        };
+        let home = if vmctx_access(in r, vmctx) {
+            VMCTX_REGISTER
+        } else if float_cell != UNASSIGNED {
+            FLOAT_HELD +% float_cell
+        } else if homes != 0 && is_stack_load(r.op) {
             home_register(home_first, home_cell(in r, home_slot), homes)
         } else {
             UNASSIGNED
         };
+        let general = general_reads.try_get(value).unwrap_or(false);
         if index == next_alias {
             remaining_aliases = remaining_aliases -% 1;
             next_alias = work.home_aliases.try_get(remaining_aliases -% 1).unwrap_or(count);
-            if home != UNASSIGNED {
+            if home != UNASSIGNED && !(general && float_cell != UNASSIGNED) {
                 work.locations.push(home);
                 continue;
             }
+        }
+        // A float that no call separates from its last use stays in a float
+        // register while one is free.
+        let float_free = VECTOR_REGISTER_MASK
+            & SCALAR_FLOAT_MASK
+            & ~vector_used
+            & ~vector_home_mask
+            & ~float_home_mask;
+        if writes_float_register(r.op) && live && !general && last <= next_call && float_free != 0 {
+            let register = trailing_zeros_u64(widen_u64(float_free));
+            vector_used = vector_used | sh(1, register);
+            work.locations.push(FLOAT_HELD +% register);
+            if r.op == FLOAT_STACK_LOAD {
+                if float_cell != UNASSIGNED {
+                    let op = FMOV_REGISTER | float_precision(r.extra);
+                    push32(inout r#out, op | sh(float_cell, RN_SHIFT) | register);
+                } else if home != UNASSIGNED {
+                    let _ = float_source(
+                        inout r#out,
+                        UNASSIGNED,
+                        home,
+                        register,
+                        float_move_width(r.extra),
+                    );
+                } else {
+                    let displaced = outgoing_bytes
+                        +% stack_displacement(in frame, in r).unwrap_or(0);
+                    float_memory(inout r#out, true, r.extra, SP, register, displaced);
+                }
+            } else if r.op == FLOAT_LOAD && index_location != UNASSIGNED {
+                let offset = materialize(inout r#out, index_location, SPILL_THIRD, frame_bytes);
+                indexed_memory(inout r#out, true, r.extra, lhs, register, offset, SIMD_FP_BANK);
+            } else {
+                emit_float_instruction(
+                    inout r#out,
+                    in r,
+                    UNASSIGNED,
+                    lhs,
+                    rhs,
+                    third,
+                    false,
+                    in held,
+                    register,
+                );
+            }
+            continue;
         }
         // A failed store retries with the original operands.
         let atomic_operands = if atomic_rmw {
@@ -5248,6 +5728,9 @@ fn encode_pass(
             let displacement = outgoing_bytes +% stack_displacement(in frame, in r).unwrap_or(0);
             if r.op == STACK_ADDRESS {
                 stack_offset_address(inout r#out, dest, displacement);
+            } else if float_cell != UNASSIGNED {
+                let width = float_move_width(r.extra);
+                push32(inout r#out, FMOV_TO_GP | width | sh(float_cell, RN_SHIFT) | dest);
             } else if home != UNASSIGNED {
                 rrr(inout r#out, ORR_REG, dest, ZERO, home);
             } else {
@@ -5255,7 +5738,7 @@ fn encode_pass(
             }
         } else if index_location != UNASSIGNED {
             let offset = materialize(inout r#out, index_location, SPILL_THIRD, frame_bytes);
-            indexed_memory(inout r#out, true, r.extra, lhs, dest, offset);
+            indexed_memory(inout r#out, true, r.extra, lhs, dest, offset, GENERAL_BANK);
         } else {
             match flags_for_next {
                 Option::Some(cc) => {
@@ -5272,6 +5755,7 @@ fn encode_pass(
                     rhs,
                     third,
                     labeled_at != r#out.len(),
+                    in held,
                 ),
             };
         }
@@ -5321,12 +5805,17 @@ fn encode_pass(
     } else if terminal_trap {
         push32(inout r#out, TRAP_INSTRUCTION);
     } else if !terminal_call {
-        let low = materialize(
-            inout r#out,
-            location(in work.locations.as_slice(), result),
-            SPILL_LEFT,
-            frame_bytes,
-        );
+        let result_location = location(in work.locations.as_slice(), result);
+        let returned = if float_return {
+            float_register(result_location)
+        } else {
+            UNASSIGNED
+        };
+        let low = if returned != UNASSIGNED {
+            UNASSIGNED
+        } else {
+            materialize(inout r#out, result_location, SPILL_LEFT, frame_bytes)
+        };
         let high = materialize(
             inout r#out,
             location(in work.locations.as_slice(), second),
@@ -5343,6 +5832,7 @@ fn encode_pass(
             link_slot,
             in callee,
             inout work.restores,
+            returned,
         );
     }
     if spill_mode {

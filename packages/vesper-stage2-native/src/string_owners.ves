@@ -33,6 +33,15 @@ use self::call_graph::{
 use self::literal_views::LiteralViews;
 use self::native::{ARGUMENT_PATH, BIND_NAME, BIND_PATTERN, Function, HOME_SLOT};
 use self::patterns::LITERAL_WORDS;
+use self::region::{
+    REGION_BOX_TYPE_ARGUMENTS,
+    RegionOp,
+    RegionPlan,
+    box_payload,
+    region_call,
+    region_receiver,
+};
+use self::region_drops::RegionDrops;
 use self::sequence::sequence_argument;
 use self::sequence_append::reads;
 use self::sequence_cfg::{SequenceCfg, sequence_cfg};
@@ -46,6 +55,7 @@ const MAX_WORD: u64 = 18446744073709551615;
 const RECEIVER: u64 = 0;
 const OPERAND: u64 = 1;
 const NO_PASS: u8 = 255;
+const STRING_NEW: Str = "String::new";
 const CLEAR: Str = "Str(Clear)";
 const PUSH_STR: Str = "Str(PushStr)";
 const PUSH_CHAR: Str = "Str(PushChar)";
@@ -79,6 +89,7 @@ pub struct StringOwners {
     reads: ChunkSeq[OwnerRead],
     home: u64,
     release: u64,
+    repeats: bool,
 }
 
 fn direct_target(in low: L, inst: InstRow) -> Option[FnR] {
@@ -103,6 +114,22 @@ fn direct_target(in low: L, inst: InstRow) -> Option[FnR] {
 
 fn string_literal(in low: L, inst: InstRow) -> bool {
     inst.op == Op::Const && inst.n == LITERAL_WORDS && low.program.op(inst.a) == Lit::String
+}
+
+pub fn string_new(in low: L, inst: InstRow) -> bool {
+    if inst.op != Op::Call || !owned_string(in low, inst.ty) || call_arity(in low, inst) != 0 {
+        return false;
+    }
+    let name = n32(low.program.op(inst.a));
+    low.ast.fn_index(name) >= low.ast.fns.len()
+        && low.ctx.names.spells(name, in STRING_NEW.as_bytes())
+}
+
+pub fn string_box(in low: L, ty: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    node.name == low.ctx.world.k.region_box
+        && node.n == REGION_BOX_TYPE_ARGUMENTS
+        && owned_string(in low, box_payload(in low, ty))
 }
 
 pub fn string_operation(in low: L, inst: InstRow) -> u8 {
@@ -209,10 +236,15 @@ impl StringOwners {
         }
     }
 
-    fn available(in self, dest: u32, block: u64, instruction: u64, in cfg: SequenceCfg) -> bool {
+    fn available(
+        in self,
+        dest: u32,
+        block: u64,
+        instruction: u64,
+        in cfg: Option[SequenceCfg],
+    ) -> bool {
         if let Option::Some(read) = self.loan(dest) {
-            return cfg.dominates(read.block, block)
-                && (read.block != block || read.instruction < instruction);
+            return precedes(in cfg, read.block, read.instruction, block, instruction);
         }
         let slot = self.slot(dest);
         if slot == NO_VALUE {
@@ -221,8 +253,7 @@ impl StringOwners {
         guard let Option::Some(descriptor) = self.slots.try_get(slot) else {
             return false;
         };
-        cfg.dominates(descriptor.block, block)
-            && (descriptor.block != block || descriptor.instruction < instruction)
+        precedes(in cfg, descriptor.block, descriptor.instruction, block, instruction)
     }
 
     pub fn bound(in self, name: u32) -> bool {
@@ -303,6 +334,12 @@ impl StringOwners {
         if inst.op == Op::Bind {
             return at == inst.a && self.slot(id) != NO_VALUE;
         }
+        if inst.op == Op::Call && string_box(in low, inst.ty) {
+            let arg = call_argument(inst.a, RECEIVER);
+            return at == add(arg, ARGUMENT_VALUE)
+                && low.program.op(arg) == widen_u64(TyPass::Sink)
+                && self.returns(id);
+        }
         let pass = match self.loan(id) {
             Option::Some(read) => read.pass,
             Option::None => TyPass::In,
@@ -336,11 +373,26 @@ impl StringOwners {
     }
 }
 
+// A repeated slot may be recycled only after all reads of the previous
+// iteration. Without an acyclic graph, require the owner, its loans and
+// their uses to stay in one block, in definition order.
+fn precedes(in cfg: Option[SequenceCfg], source: u64, start: u64, block: u64, at: u64) -> bool {
+    if source == block {
+        return start < at;
+    }
+    match cfg {
+        Option::Some(graph) => graph.dominates(source, block),
+        Option::None => false,
+    }
+}
+
 pub fn plan_string_owners(
     in low: L,
     f: FnR,
     row: FnRow,
     in views: LiteralViews,
+    in region: RegionPlan,
+    inout drops.{sites, text}: RegionDrops,
 ) -> Option[StringOwners] {
     if !owned_string(in low, f.result)
         && (owned_type(in low, f.result) || contains_string_layout(in low, f.result))
@@ -358,6 +410,24 @@ pub fn plan_string_owners(
         let block = low.program.block(add(row.b0, index));
         for i in block.i0..add(block.i0, block.ic) {
             let inst = low.program.inst(i);
+            if string_box(in low, inst.ty) {
+                // A borrowed region can outlive this frame. An owning
+                // frame keeps its drop list until the last rewind or exit.
+                if inst.op == Op::Read {
+                    continue;
+                }
+                if region_call(in low, inst, in region.scope) != RegionOp::Box
+                    || region_receiver(in low, inst, in region.scope) != region.scope.capability
+                    || (!region.shared && !region.sequences && region.slot(inst).is_none())
+                {
+                    return Option::None;
+                }
+                if !region.taken(inst.a) {
+                    drops.sites.push(inst.a);
+                    drops.text = true;
+                }
+                continue;
+            }
             if !owned_string(in low, inst.ty)
                 && (owned_type(in low, inst.ty) || contains_string_layout(in low, inst.ty))
             {
@@ -378,7 +448,14 @@ pub fn plan_string_owners(
                             inst.ty == target.result && target.effects == low.ctx.types.empty_row,
                         Option::None => false,
                     };
-                    if inst.fallible != 0 || (!call && !string_literal(in low, inst)) {
+                    let taken = region_call(in low, inst, in region.scope) == RegionOp::Take
+                        && region.change(inst).is_some();
+                    if inst.fallible != 0
+                        || (!call
+                            && !taken
+                            && !string_literal(in low, inst)
+                            && !string_new(in low, inst))
+                    {
                         return Option::None;
                     }
                     owners.slots.push(OwnerSlot {
@@ -394,9 +471,11 @@ pub fn plan_string_owners(
     if owners.slots.is_empty() {
         return Option::Some(owners);
     }
-    guard let Option::Some(cfg) = sequence_cfg(in low, row) else {
+    let cfg = sequence_cfg(in low, row);
+    owners.repeats = cfg.is_none();
+    if owners.repeats && region.scope.capability == 0 {
         return Option::None;
-    };
+    }
     for index in 0..row.bc {
         let block = low.program.block(add(row.b0, index));
         for i in block.i0..add(block.i0, block.ic) {
@@ -450,6 +529,7 @@ pub fn empty_string_owners() -> StringOwners {
         reads: ChunkSeq::new[OwnerRead](),
         home: 0,
         release: NO_VALUE,
+        repeats: false,
     }
 }
 
@@ -502,6 +582,17 @@ impl Function {
             let owner = self.record(STACK_ADDRESS, HOME_SLOT, offset, 0);
             self.clear_string_header(owner);
         }
+    }
+
+    // A constructor site can run again on a loop back edge. The previous
+    // buffer may be live, or a move may already have cleared its header.
+    pub fn reset_string_owner(inout self, owner: u64) {
+        if !self.string_owners.repeats {
+            return;
+        }
+        let release = self.string_owners.release;
+        let _ = runtime(release, owner, NO_VALUE, NO_VALUE, ScalarKind::Unit, inout self);
+        self.clear_string_header(owner);
     }
 
     pub fn cleanup_strings(inout self) {

@@ -1,0 +1,75 @@
+use @vesper-std/fs::{IoError, create_dir_all, read_string, write};
+use @vesper/json-doc::json::{Doc, field, item, items, root, str_is};
+use self::json::equals;
+use self::support::{Context, folder, has, join, report, status, string};
+
+const COMMAND: Str = "doc\tcurrent\t--baseline\tprior\t--json";
+const RENDER: Str = "doc\tcurrent\t--baseline\tprior\t--doc-store\t.store";
+const INDEX: Str = "current/target/doc/index.html";
+const ORIGINAL: Str = "pub fn amount() -> u64 eff [] { 1 }\n";
+const BODY: Str = "/// Updated documentation.\npub fn amount() -> u64 eff [] { 2 }\n";
+const RETYPED: Str = "pub fn amount() -> bool eff [] { false }\n";
+const MIF: Str = "mif:blake3:";
+
+fn package(in dir: Str, in version: Str, in source: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut manifest = String::new();
+    manifest.push_str(in "[package]\nname = \"@example/ledger\"\nversion = \"");
+    manifest.push_str(in version);
+    manifest.push_str(in "\"\nedition = \"2026\"\ncapability_ceiling = []\n");
+    create_dir_all(in join(in dir, in "src").as_str());
+    write(in join(in dir, in "Loom.toml").as_str(), in manifest.as_bytes());
+    write(in join(in dir, in "src/lib.ves").as_str(), in source.as_bytes());
+}
+
+fn matches(in d: Doc, breaking: bool, in accepted: Str) -> bool {
+    let r = field(in d, root(in d), in "semver");
+    let old = string(in d, field(in d, r, in "old_mif"));
+    let new = string(in d, field(in d, r, in "new_mif"));
+    let comparison = field(in d, r, in "comparison");
+    let issues = field(in d, comparison, in "issues");
+    let bump = if breaking { "major" } else { "patch" };
+    has(in old.as_str(), in MIF)
+        && has(in new.as_str(), in MIF)
+        && (old.as_str() != new.as_str()) == breaking
+        && str_is(in d, field(in d, r, in "required_bump"), in bump.as_bytes())
+        && equals(in d, field(in d, r, in "accepted"), in accepted)
+        && if breaking
+    {
+        items(in d, issues) == 1
+            && str_is(in d, field(in d, item(in d, issues, 0), in "rule"), in "SV-Fn".as_bytes())
+    } else {
+        items(in d, issues) == 0
+    }
+}
+
+fn page(in cx: Context, in dir: Str, in decision: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !status(in cx, in dir, in RENDER, true) {
+        return false;
+    }
+    let html = read_string(in join(in dir, in INDEX).as_str());
+    has(in html.as_str(), in "Required bump <strong>major</strong>")
+        && has(in html.as_str(), in decision)
+        && has(in html.as_str(), in "@example/ledger::fn::amount")
+        && has(in html.as_str(), in "return type is incompatible")
+        && has(in html.as_str(), in MIF)
+}
+
+pub fn versions(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "versions");
+    let candidate = join(in dir.as_str(), in "current");
+    package(in join(in dir.as_str(), in "prior").as_str(), in "1.0.0", in ORIGINAL);
+    package(in candidate.as_str(), in "1.0.1", in BODY);
+    if !matches(in report(in cx, in dir.as_str(), in COMMAND, true), false, in "true") {
+        return false;
+    }
+    package(in candidate.as_str(), in "1.0.1", in RETYPED);
+    if !matches(in report(in cx, in dir.as_str(), in COMMAND, true), true, in "false")
+        || !page(in cx, in dir.as_str(), in "Release rejected")
+    {
+        return false;
+    }
+    package(in candidate.as_str(), in "2.0.0", in RETYPED);
+    matches(in report(in cx, in dir.as_str(), in COMMAND, true), true, in "true")
+        && page(in cx, in dir.as_str(), in "Release accepted")
+}

@@ -5,6 +5,8 @@ use @vesper-codegen/json-guest::{
     file_limits,
     publish_operation_source,
     read_schema_document,
+    report,
+    without_annotations,
 };
 use @vesper-codegen/schema-json::Family;
 use @vesper-codegen/schema-json::openapi::{HttpMethod, operations};
@@ -15,6 +17,7 @@ use @vesper-codegen/schema-json::schema_origins::{
 };
 use self::operation::{OperationLimits, is_operation_pointer};
 use self::protocol::emit_operation;
+use self::refusal::refusal_reason;
 
 const ENTRY: Str = "compile-oas31";
 const INFER_OPERATION_ARGUMENT: Str = "types,prism-server";
@@ -25,6 +28,8 @@ const MAX_PATH_MEMBERS: u64 = 256;
 const MAX_OPERATIONS: u64 = 128;
 const MAX_PARAMETERS: u64 = 64;
 const MAX_RESPONSES: u64 = 32;
+const UNREADABLE_DOCUMENT: Str = "the input is not a readable OpenAPI 3.1 document (at most 65536 bytes of JSON; OpenAPI 3.0 is not supported)";
+const NOT_ONE_OPERATION: Str = "without a chosen operation the document must have exactly one";
 
 fn method_token(method: HttpMethod) -> Str {
     match method {
@@ -78,12 +83,18 @@ pub fn loom_step(in entry: String, in source: String, in pointer: String, in nam
     }
     let input = match read_schema_document(Family::OpenApi31, in source) {
         Option::Some(value) => value,
-        Option::None => return STEP_FAILURE,
+        Option::None => {
+            report(in UNREADABLE_DOCUMENT.as_bytes());
+            return STEP_FAILURE;
+        },
     };
     if infer {
         let (pointer, name) = match infer_selection(in input.as_slice()) {
             Option::Some(value) => value,
-            Option::None => return STEP_FAILURE,
+            Option::None => {
+                report(in NOT_ONE_OPERATION.as_bytes());
+                return STEP_FAILURE;
+            },
         };
         compile_operation(
             in input.as_slice(),
@@ -119,9 +130,17 @@ fn compile_operation(
         fields: bounds.max_fields,
         output_bytes: bounds.max_total_output_bytes,
     };
-    let output = match emit_operation(in input, in pointer, in name, budget(), limits) {
+    let plain = match without_annotations(in input) {
         Option::Some(value) => value,
         Option::None => return STEP_FAILURE,
+    };
+    let output = match emit_operation(in plain.as_slice(), in pointer, in name, budget(), limits) {
+        Option::Some(value) => value,
+        Option::None => {
+            let why = refusal_reason(in plain.as_slice(), in pointer, in name, budget(), limits);
+            report(in why.as_slice());
+            return STEP_FAILURE;
+        },
     };
     publish_operation_source(in input, in source, in pointer, sink output)
 }

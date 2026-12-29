@@ -1,4 +1,4 @@
-//! Proven half-open loans for private native word-slice descriptors.
+//! Proven half-open loans for private native slice descriptors.
 use @vesper-std/sugar::guard;
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{add, inc, n32, w};
@@ -6,7 +6,7 @@ use @vesper/native-backend::scalar::NO_VALUE;
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, Tag};
 use @vesper/place-ir-lower::ast::FnR;
 use @vesper/place-ir-lower::lower::L;
-use self::abi::{ScalarKind, scalar_kind};
+use self::abi::{ScalarKind, is_private_slice, scalar_kind};
 use self::call_graph::{
     ARGUMENT_ROOT,
     ARGUMENT_VALUE,
@@ -380,7 +380,7 @@ pub fn disjoint_view_call(
             return false;
         }
         let kind = scalar_kind(in low, p.ty);
-        if kind != ScalarKind::WordSlice {
+        if !is_private_slice(kind) {
             if p.pass == TyPass::Inout
                 || kind == ScalarKind::WordSequence
                 || kind == ScalarKind::Function
@@ -398,10 +398,18 @@ pub fn disjoint_view_call(
         let value = n32(low.program.op(add(at, ARGUMENT_VALUE)));
         let root = argument_root(in low, at);
         let loan = if root == n32(NO_VALUE) {
-            guard let Option::Some(range) = range_at(in frame.subslices, value) else {
+            if let Option::Some(range) = range_at(in frame.subslices, value) {
+                CallLoan { owner: range.owner, range: Option::Some(range.range), writable }
+            } else if let Option::Some(owner) = frame.region_view_owner(value) {
+                // The caller checks the dynamic bounds before this call.
+                // Keep the whole owner borrowed without a range proof.
+                if owner == 0 {
+                    return false;
+                }
+                CallLoan { owner: n32(owner -% 1), range: Option::None, writable }
+            } else {
                 return false;
-            };
-            CallLoan { owner: range.owner, range: Option::Some(range.range), writable }
+            }
         } else {
             let mut formal = false;
             for j in 0..caller.param_count {

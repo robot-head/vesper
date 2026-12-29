@@ -43,7 +43,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::simd::vector_builtin;
 use @vesper/check-collect::{has_generator, name_text};
-use @vesper/check-data::names::GENERATOR_STREAM_PACKAGE;
+use @vesper/check-data::names::{GENERATOR_STREAM_PACKAGE, LAZY_FORCING_VARIANT};
 
 // `item_kind`s of `ItemNode`.
 pub const ITEM_ADT: u8 = 1;
@@ -101,6 +101,7 @@ const RESULT_TYPE_ARGS: u64 = 2;
 // The name `occurrences` counts as a generic variable in a module with no
 // generics.
 const SELF_TYPE: Str = "Self";
+const BOX_TYPE: Str = "Box";
 
 pub fn item_node(in a: Ast, i: u32) -> ItemNode {
     a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
@@ -419,6 +420,7 @@ fn row_occurrences(
 // of type nodes visited, shared by every visit, and the recursion check.
 struct Expansion {
     work: WorkVectors,
+    lazy_links: bool,
     remaining: u64,
     adt_names: ChunkSeq[u32],
     adt_nodes: ChunkSeq[u32],
@@ -434,8 +436,42 @@ fn adt_index(in x: Expansion, name: u32) -> u64 {
     x.adt_names.len()
 }
 
+// Lowering a lazy enum adds a private forcing variant. A built-in
+// Box[Stream[T]] inside Stream[T] points to another cell of the same
+// layout. Its type arguments still count against the traversal budget.
+// A different instantiation can grow at each step and is not a link.
+fn lazy_link(in a: Ast, owner: AdtNode, args: u32) -> bool {
+    if !owner.is_enum || list_len(in a, args) != list_len(in a, owner.generics) {
+        return false;
+    }
+    for i in 0..list_len(in a, args) {
+        let parameter = a.generics.get_or(
+            idx_from_raw[GenericNode](list_at(in a, owner.generics, i)),
+            GenericNode { name: none(), bound: 0, row: false },
+        );
+        let actual = type_at(in a, list_at(in a, args, i));
+        if actual.kind != TYPE_NAMED
+            || actual.a != parameter.name
+            || list_len(in a, actual.b) != 0
+        {
+            return false;
+        }
+    }
+    for i in 0..list_len(in a, owner.variants) {
+        let variant = variant_node(in a, list_at(in a, owner.variants, i));
+        if is_name(in a, variant.name, in LAZY_FORCING_VARIANT) {
+            return true;
+        }
+    }
+    false
+}
+
 // `Expansion::visit`: `SURFACE_ADMITTED` or the refusal.
 fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> u64 {
+    visit_child(in a, inout x, t, depth, false)
+}
+
+fn visit_child(in a: Ast, inout x: Expansion, t: u32, depth: u64, boxed: bool) -> u64 {
     if x.remaining == 0 {
         return SURFACE_BUDGET;
     }
@@ -445,22 +481,29 @@ fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> u64 {
     }
     let n = type_at(in a, t);
     if n.kind == TYPE_NAMED {
+        let at = adt_index(in x, n.a);
+        let indirect = x.lazy_links
+            && at == x.adt_names.len()
+            && list_len(in a, n.b) == 1
+            && is_name(in a, n.a, in BOX_TYPE);
         for i in 0..list_len(in a, n.b) {
-            let r = visit_type(in a, inout x, list_at(in a, n.b, i), depth +% 1);
+            let r = visit_child(in a, inout x, list_at(in a, n.b, i), depth +% 1, indirect);
             if r != SURFACE_ADMITTED {
                 return r;
             }
         }
-        let at = adt_index(in x, n.a);
         if at < x.adt_names.len() {
             let sym = x.adt_names.try_get(at).unwrap_or(none());
+            let adt = adt_node(in a, x.adt_nodes.try_get(at).unwrap_or(none()));
             for k in 0..x.path.len() {
                 if x.path.try_get(k).unwrap_or(none()) == sym {
+                    if boxed && k +% 1 == x.path.len() && lazy_link(in a, adt, n.b) {
+                        return SURFACE_ADMITTED;
+                    }
                     return SURFACE_RECURSIVE;
                 }
             }
             x.path.push(sym);
-            let adt = adt_node(in a, x.adt_nodes.try_get(at).unwrap_or(none()));
             for v in 0..list_len(in a, adt.variants) {
                 let variant = variant_node(in a, list_at(in a, adt.variants, v));
                 for f in 0..list_len(in a, variant.fields) {
@@ -979,7 +1022,7 @@ fn visit_trait_args(in a: Ast, inout x: Expansion, reference: u32) -> u64 {
 // and inferred Result constructors. The checker resolves these before
 // facts are collected. Retain the hard surface and type-depth limits.
 pub fn lint_engine_surface(in a: Ast) -> u64 {
-    let verdict = lint_surface_verdict(in a);
+    let verdict = surface_verdict(in a, false, true);
     if (verdict == SURFACE_GENERIC_IMPL || verdict == SURFACE_TUPLE || verdict == SURFACE_RESULT)
         && has_generator(in a)
     {
@@ -993,13 +1036,13 @@ pub fn lint_engine_surface(in a: Ast) -> u64 {
 // `SURFACE_UNKNOWN` for a module with forms this walk does not model (uses,
 // aliases, constants, bounds, models, repeated type names).
 pub fn lint_surface_verdict(in a: Ast) -> u64 {
-    surface_verdict(in a, false)
+    surface_verdict(in a, false, false)
 }
 
 // Once typing has resolved constant initializers, their synthetic function
 // IDs are excluded from runtime facts. Charge their declarations and types
 // against the same surface budgets as the rest of the module.
-fn surface_verdict(in a: Ast, typed: bool) -> u64 {
+fn surface_verdict(in a: Ast, typed: bool, lazy_links: bool) -> u64 {
     if a.m_items.len() > MAX_ITEMS {
         return SURFACE_ITEM_LIMIT;
     }
@@ -1011,6 +1054,7 @@ fn surface_verdict(in a: Ast, typed: bool) -> u64 {
     }
     let mut x = Expansion {
         work: work_vectors(),
+        lazy_links,
         remaining: MAX_NOMINAL_VISITS,
         adt_names: ChunkSeq::new[u32](),
         adt_nodes: ChunkSeq::new[u32](),
@@ -1207,7 +1251,7 @@ fn text_less(in x: Slice[u8], in y: Slice[u8]) -> bool {
 // by the parser forward to the inherent methods already in the fact set.
 // The checker still validates the whole module and the function inventory.
 pub fn lint_surface_ok(in a: Ast) -> bool {
-    if surface_verdict(in a, true) != SURFACE_ADMITTED {
+    if surface_verdict(in a, true, false) != SURFACE_ADMITTED {
         return false;
     }
     lint_structure_ok(in a)
