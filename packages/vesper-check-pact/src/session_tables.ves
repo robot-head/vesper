@@ -536,14 +536,80 @@ test {
     }
 }
 
-fn local_item_span(in decls: Decls, is_adt: bool, name: u32) -> (u64, u64) {
+// Index only modules that would scan the declaration list more than
+// once. Building backwards keeps the first declaration of a repeated name.
+fn local_effect_rows(in decls: Decls, in local: Slice[bool], count: u64) -> RowSlots {
+    let mut seen = false;
+    for here in local {
+        if here {
+            if seen {
+                let mut rows = empty_slots(count);
+                for offset in 0..decls.items.len() {
+                    let i = decls.items.len() -% 1 -% offset;
+                    let item = decls.item(i);
+                    if !item.adt {
+                        set_slot(inout rows, w(item.name), i);
+                    }
+                }
+                return rows;
+            }
+            seen = true;
+        }
+    }
+    empty_slots(0)
+}
+
+fn local_effect_span(in decls: Decls, in rows: RowSlots, name: u32) -> (u64, u64) {
+    if w(name) < slot_count(in rows) {
+        if let Option::Some(i) = slot_row(in rows, w(name)) {
+            let item = decls.item(i);
+            return (item.span_start, item.span_end);
+        }
+        return (0, 0);
+    }
+    // A single local effect or a symbol outside the interner.
     for i in 0..decls.items.len() {
         let item = decls.item(i);
-        if item.adt == is_adt && item.name == name {
+        if !item.adt && item.name == name {
             return (item.span_start, item.span_end);
         }
     }
     (0, 0)
+}
+
+test {
+    use self::decl::{ItemRow, decls_new};
+
+    fn test_local_effect_spans_keep_the_first_non_type_row() -> bool {
+        let mut decls = decls_new();
+        for i in 0..3 {
+            decls.items.push(ItemRow {
+                adt: i == 0,
+                name: 1,
+                span_start: i,
+                span_end: i +% 5,
+                member_start: 0,
+                member_count: 0,
+            });
+        }
+        let mut local = ChunkSeq::new[bool]();
+        local.push(true);
+        local.push(false);
+        let single = local_effect_rows(in decls, in local.as_slice(), 3);
+        local.push(true);
+        let several = local_effect_rows(in decls, in local.as_slice(), 3);
+        let (a, b) = local_effect_span(in decls, in single, 1);
+        let (c, d) = local_effect_span(in decls, in several, 1);
+        let (e, f) = local_effect_span(in decls, in several, 2);
+        slot_count(in single) == 0
+            && slot_count(in several) == 3
+            && a == 1
+            && b == 6
+            && c == a
+            && d == b
+            && e == 0
+            && f == 0
+    }
 }
 
 // Builds `Tables`, deriving constructor mode schemes and checking Phase 1 names.
@@ -795,6 +861,7 @@ pub fn build_tables(
         effects.push(TableEntry { pkg, name: u32_at(in meta.eff_name, i), slot: i });
     }
     sort_entries(in ctx.names, inout effects);
+    let effect_rows = local_effect_rows(in decls, in meta.eff_local.as_slice(), ctx.names.len());
     for entry in effects.as_slice() {
         let eff_idx = entry.slot;
         let is_local = is_eff_local(in meta, eff_idx);
@@ -802,7 +869,7 @@ pub fn build_tables(
         tables.ef_pkg.push(entry.pkg);
         tables.ef_name.push(eff_name);
         if is_local {
-            let (span_start, span_end) = local_item_span(in decls, false, eff_name);
+            let (span_start, span_end) = local_effect_span(in decls, in effect_rows, eff_name);
             tables.ef_span_start.push(span_start);
             tables.ef_span_end.push(span_end);
         } else {
