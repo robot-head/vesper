@@ -6145,25 +6145,66 @@ pub fn exclusive(in ck: Ck, a: Ex, b: Ex) -> bool {
         if around.start < scope || around.end > scope_end {
             continue;
         }
-        if around.kind == E_IF && around.z != NONE32 {
-            let then = ck.ex(around.y);
-            let other = ck.ex(around.z);
-            if within(a, then) && within(b, other) || within(a, other) && within(b, then) {
-                return true;
+        if different_arms(in ck, around, a, b) {
+            return true;
+        }
+    }
+    false
+}
+
+fn different_arms(in ck: Ck, around: Ex, a: Ex, b: Ex) -> bool {
+    if around.kind == E_IF && around.z != NONE32 {
+        let then = ck.ex(around.y);
+        let other = ck.ex(around.z);
+        if within(a, then) && within(b, other) || within(a, other) && within(b, then) {
+            return true;
+        }
+    } else if around.kind == E_MATCH {
+        for j in 0..widen_u64(around.n) {
+            let first = ck.ex(ck.arm(widen_u64(around.a) +% j).body);
+            if !within(a, first) {
+                continue;
             }
-        } else if around.kind == E_MATCH {
-            for j in 0..widen_u64(around.n) {
-                let first = ck.ex(ck.arm(widen_u64(around.a) +% j).body);
-                if !within(a, first) {
-                    continue;
-                }
-                for k in 0..widen_u64(around.n) {
-                    let second = ck.ex(ck.arm(widen_u64(around.a) +% k).body);
-                    if k != j && within(b, second) {
-                        return true;
-                    }
+            for k in 0..widen_u64(around.n) {
+                let second = ck.ex(ck.arm(widen_u64(around.a) +% k).body);
+                if k != j && within(b, second) {
+                    return true;
                 }
             }
+        }
+    }
+    false
+}
+
+// Many pairs of uses of a binding share the same enclosing function.
+// Remember its alternatives for just this binding. Generated spans can
+// put the next move in a different function, so check both bounds.
+struct Alternatives {
+    ready: bool,
+    start: u64,
+    end: u64,
+    ids: ChunkSeq[u32],
+}
+
+fn affine_exclusive(in ck: Ck, a: Ex, b: Ex, inout choices: Alternatives) -> bool {
+    let (start, end) = checked_function_around(in ck, a.start, a.end).unwrap_or((0, NONE64));
+    if !choices.ready || choices.start != start || choices.end != end {
+        choices.ready = true;
+        choices.start = start;
+        choices.end = end;
+        choices.ids.clear();
+        let mut inside = ck.inside(start, end);
+        while let Option::Some(i) = ck.step_inside(inout inside) {
+            let id = wrapping_u32(i);
+            let kind = ck.ex_kind(id);
+            if (kind == E_IF && ck.ex(id).z != NONE32) || (kind == E_MATCH && ck.ex(id).n > 1) {
+                choices.ids.push(id);
+            }
+        }
+    }
+    for id in choices.ids.as_slice() {
+        if different_arms(in ck, ck.ex(id), a, b) {
+            return true;
         }
     }
     false
@@ -8010,8 +8051,9 @@ fn pair_blocked(
     reach: u64,
     root: u32,
     site: u64,
+    inout choices: Alternatives,
 ) -> bool {
-    if exclusive(in ck, moved, use_ex) {
+    if affine_exclusive(in ck, moved, use_ex, inout choices) {
         return true;
     }
     for i in 0..ck.exs.len() {
@@ -8222,6 +8264,7 @@ fn affine_findings(
     // that become causes of a later conflict.
     let mut moves: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut causes: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    let mut choices = Alternatives { ready: false, start: 0, end: 0, ids: ChunkSeq::new[u32]() };
     let mut later: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
     for k in 0..ordered.len() {
         let u = u32_at(in ordered, k);
@@ -8284,7 +8327,7 @@ fn affine_findings(
             let moved = ck.ex(m);
             let reach = reach_end(in ck, m, scope_end);
             if use_ex.start < moved.end
-                || pair_blocked(in ck, scope, moved, use_ex, reach, root, site)
+                || pair_blocked(in ck, scope, moved, use_ex, reach, root, site, inout choices)
             {
                 return false;
             }
