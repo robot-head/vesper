@@ -8091,6 +8091,29 @@ fn one_clause(in ck: Ck, handler: Ex, a: Ex, b: Ex) -> bool {
     false
 }
 
+fn order_affine_uses(in ck: Ck, in uses: ChunkSeq[u32], inout ordered: ChunkSeq[u32]) {
+    // Walk the occurrence chain backwards to restore expression order.
+    // A use usually appends. Shift only later spans, keeping generated
+    // expressions with the same start in their original order.
+    for k in 0..uses.len() {
+        let u = u32_at(in uses, uses.len() -% 1 -% k);
+        let start = ck.ex_start(u);
+        let mut at = ordered.len();
+        ordered.push(u);
+        while at > 0 {
+            let previous = u32_at(in ordered, at -% 1);
+            if ck.ex_start(previous) <= start {
+                break;
+            }
+            let _ = ordered.try_set(at, previous);
+            at = at -% 1;
+        }
+        if at != k {
+            let _ = ordered.try_set(at, u);
+        }
+    }
+}
+
 // The straight-line use after a move (E0303), when that is all the moves of
 // the binding at `e`'s site conflict with: every use of the binding or of a
 // place of it (`b.f`), in source order, in one run of the function (no
@@ -8140,35 +8163,7 @@ fn affine_findings(
         next = id_at(in ck.name_previous, widen_u64(use_id));
     }
     let mut ordered: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-    for _ in 0..uses.len() {
-        let mut best = NONE32;
-        for k in 0..uses.len() {
-            let u = match uses.try_get(k) {
-                Option::Some(x) => x,
-                Option::None => continue,
-            };
-            let mut taken = false;
-            for j in 0..ordered.len() {
-                match ordered.try_get(j) {
-                    Option::Some(x) => {
-                        if x == u {
-                            taken = true;
-                        }
-                    },
-                    Option::None => {},
-                }
-            }
-            // The occurrence chain runs backwards. Preserve the original
-            // expression order when generated spans coincide.
-            if !taken && (best == NONE32 || ck.ex_start(u) <= ck.ex_start(best)) {
-                best = u;
-            }
-        }
-        if best == NONE32 {
-            break;
-        }
-        ordered.push(best);
-    }
+    order_affine_uses(in ck, in uses, inout ordered);
     // The place each use names, and whether any is a projection.
     let mut places: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut projected = false;
@@ -9965,6 +9960,41 @@ pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
 test {
     use @vesper/check-data::input::{ctx_new};
     use @vesper/check-core-typing::exprs::{ck_new};
+
+    fn test_affine_uses_keep_expression_order_at_equal_starts() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let mut ex = Ex {
+            kind: E_NAME,
+            start: 13,
+            end: 14,
+            x: NONE32,
+            y: 0,
+            z: NONE32,
+            a: 0,
+            b: 0,
+            m: 0,
+            n: 0,
+            neg: false,
+            mag: 0,
+            hi: 0,
+        };
+        ck.exs.push(ex);
+        ex.start = 3;
+        ex.end = 4;
+        ck.exs.push(ex);
+        ex.end = 8;
+        ck.exs.push(ex);
+        let mut uses = ChunkSeq::new[u32]();
+        uses.push(2);
+        uses.push(1);
+        uses.push(0);
+        let mut ordered = ChunkSeq::new[u32]();
+        order_affine_uses(in ck, in uses, inout ordered);
+        ordered.len() == 3
+            && u32_at(in ordered, 0) == 1
+            && u32_at(in ordered, 1) == 2
+            && u32_at(in ordered, 2) == 0
+    }
 
     fn test_name_uses_keep_duplicate_spans_and_ignore_non_names() -> bool {
         let mut ck = ck_new(sink ctx_new());
