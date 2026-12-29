@@ -6,8 +6,8 @@
 //
 // - E0302: an owned linear binding is still live where its scope ends, at
 //   a `return`, or where a `break` or `continue` leaves its scope;
-// - E0303: a moved linear binding is used again (including by the next
-//   iteration of the loop that moved it);
+// - E0303: a moved linear or affine binding is used again (including by
+//   the next iteration of the loop that moved it);
 // - E0309: the branches of an `if` or `match` leave a linear binding
 //   consumed on some paths and live on others.
 // - E0402: a Result ?, Fail operation or declared Fail effect can abandon
@@ -275,6 +275,8 @@ pub enum LinearCode: _ {
     BorrowedTemporary = 26,
     // E0305: a move of an element a `for` loop only lends.
     BorrowedElement = 27,
+    // E0305: a move through a shared or exclusive record borrow.
+    BorrowedPlace = 28,
 }
 
 copy struct Lb {
@@ -800,13 +802,25 @@ fn pop_to(inout lc: Lc, mark: u64) {
     lc.env.truncate(mark);
 }
 
+// An affine record can leave scope live, but a sink still takes it, even
+// on a path where the callee returns Err. Keep the linear handle filter
+// small and look up the declaration directly for these bindings.
+fn affine_declaration(in c.{world}: Ctx, name: u32) -> bool {
+    let index = c.world.lookup(name);
+    index != NONE32 && c.world.adt(index).mode == TyMode::Affine
+}
+
+fn tracked_record(in c.{types, world}: Ctx, in lc.{handles}: Lc, ty: u32) -> bool {
+    ty != NONE32
+        && c.types.kind(ty) == TyKind::Named
+        && (has_name(in lc.handles.as_slice(), c.types.name(ty))
+            || affine_declaration(in c, c.types.name(ty)))
+}
+
 fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u64) {
     let region = lc.region_active && ty != NONE32 && has_region(in c.types, c.world.k, ty);
     let strict_linear = strict_linear_resource(in c, inout lc, ty);
-    let named_record = owned
-        && ty != NONE32
-        && c.types.kind(ty) == TyKind::Named
-        && has_name(in lc.handles.as_slice(), c.types.name(ty));
+    let named_record = owned && tracked_record(in c, in lc, ty);
     let boxed = c.world.box_active
         && ty != NONE32
         && c.types.kind(ty) == TyKind::Named
@@ -998,7 +1012,7 @@ fn consumes_linear_item_pattern(inout c: Ctx, inout lc: Lc, in a: Ast, pid: u64,
 }
 
 // A use of binding `name`: a move when `moving`, else a borrow.
-fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
+fn use_name(in c: Ctx, inout lc: Lc, name: u32, moving: bool, e: Ex) {
     let i = find(in lc, name);
     if i == NONE64 {
         return;
@@ -1021,6 +1035,18 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
     }
     if moving && b.strict_linear && !b.owned {
         report_stream_move(inout lc, e);
+        return;
+    }
+    // A borrowed parameter has no local obligation to discharge. Only
+    // resolve the instantiated record mode if the body tries to move it.
+    if moving
+        && !b.owned
+        && tracked_record(in c, in lc, b.ty)
+        && mode_of(in c.types, in c.names, in c.world, b.ty, in lc.bounds) != TyMode::Copy
+    {
+        b.s0 = e.s0;
+        b.s1 = e.s1;
+        report(inout lc, LinearCode::BorrowedPlace, b);
         return;
     }
     if moving && b.stream && outside_handler_scope(in lc, i) {
@@ -2521,7 +2547,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         }
     }
     if k == X_NAME {
-        use_name(inout lc, n32(e.a), moving, e);
+        use_name(in c, inout lc, n32(e.a), moving, e);
     } else if k == X_TUPLE {
         if e.b == SCOPED_PAIR {
             scope_loans(inout c, inout lc, in a, a.x(e.a), a.x(inc(e.a)));
@@ -5751,7 +5777,7 @@ fn walk_lent_closure(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, pass: u8, t
             // A name the body writes is borrowed `inout` for the call (§4.2).
             let exclusive = name_in(in written, name);
             check_scoped_loan_root(inout lc, name, closure);
-            use_name(inout lc, name, false, closure);
+            use_name(in c, inout lc, name, false, closure);
             // Lend the places the body uses (`p.a`, not all of `p`), so
             // closures over disjoint fields can run side by side. Check
             // them all before adding any: they never conflict with each
@@ -6398,7 +6424,7 @@ fn walk_owned_closure(inout c: Ctx, inout lc: Lc, in a: Ast, expr: Ex) -> bool {
                 report(inout lc, LinearCode::CaptureMode, b);
                 return true;
             }
-            use_name(inout lc, name, true, expr);
+            use_name(in c, inout lc, name, true, expr);
             captured.push(b);
         } else if is_linear(in c, in lc, b.ty) && !b.owned {
             report(inout lc, LinearCode::CaptureMode, b);
@@ -7125,6 +7151,13 @@ fn prepare_linear(
             }
         }
         if !guarded && !propagation_exits && !argument_loans {
+            // A single `sink` argument can move an owned record without
+            // creating an argument loan or a linear obligation.
+            for i in 0..c.world.adts.len() {
+                if c.world.adt(n32(i)).mode == TyMode::Affine {
+                    return (has_linear_handler, true, propagation_exits);
+                }
+            }
             return (has_linear_handler, false, false);
         }
     }
@@ -7216,6 +7249,10 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::BorrowedElement {
         r#out.extend(in "E0305: cannot move borrowed loop element '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::BorrowedPlace {
+        r#out.extend(in "E0305: cannot move borrowed value '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::MovedPlace {
