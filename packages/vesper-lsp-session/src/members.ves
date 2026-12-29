@@ -78,8 +78,6 @@ const MAX_MEMBER_QUERIES: u64 = 4096;
 // The most imports the resolver asks for on behalf of a document on its own.
 const MAX_ALONE_MODULES: u64 = 64;
 
-// No module, or one outside those searched.
-const NO_MODULE: u64 = 18446744073709551615;
 // The function added to a document to read a field of a type it names.
 const PROBE_HEAD: Str = "\nfn vesper_probe(in vesper_probe_value: ";
 const PROBE_BODY: Str = ") -> () {\n    vesper_probe_value.";
@@ -123,10 +121,10 @@ pub struct MemberSearch {
     include_declaration: bool,
     // The token under the cursor in the requested document.
     cursor: u64,
-    // The declaration: its module among those searched, or NO_MODULE with its
-    // key in `key`, and where its name starts.
+    // The declaration: its module among those searched, if it is one of them,
+    // else its key in `key`; and where its name starts.
     key: ChunkSeq[u8],
-    module: u64,
+    module: Option[u64],
     start: u64,
     end: u64,
     owner_start: u64,
@@ -236,7 +234,7 @@ pub fn member_search_new(
         include_declaration: selection.include_declaration,
         cursor: token,
         key: ChunkSeq::new[u8](),
-        module: NO_MODULE,
+        module: Option::None,
         start: 0,
         end: 0,
         owner_start: 0,
@@ -497,7 +495,7 @@ fn plan_projection(
         } else if target
             != NO_TOKEN_INDEX
             // A search from here does not know the owner yet.
-        && (job.module == NO_MODULE || may_name_owner(in job, in scan, in text, target)) {
+        && (job.module == Option::None || may_name_owner(in job, in scan, in text, target)) {
             ask(inout job, module, normal, token_start_of(in scan, target), ASK_OWNER, from, to);
         }
         return;
@@ -573,7 +571,7 @@ fn plan_site(
                     from,
                     to,
                 );
-            } else if module == job.module {
+            } else if job.module == Option::Some(module) {
                 hit(inout job, module, from, to);
             } else {
                 // The type of that name here may be another one.
@@ -599,8 +597,8 @@ fn plan_site(
         if q
             != NO_TOKEN_INDEX
             // A search for a dependency's field does not know the owner's name.
-        && (job.module == NO_MODULE || may_name_owner(in job, in scan, in text, q)) {
-            if job.module == NO_MODULE {
+        && (job.module == Option::None || may_name_owner(in job, in scan, in text, q)) {
+            if job.module == Option::None {
                 ask(inout job, module, normal, from, ASK_MEMBER, from, to);
             } else {
                 ask(inout job, module, normal, token_start_of(in scan, q), ASK_OWNER, from, to);
@@ -608,7 +606,7 @@ fn plan_site(
         }
     } else if site.kind == SITE_BARE && variant {
         plan_bare(inout job, module, in scan, in text, normal, i);
-    } else if site.kind == SITE_BARE && field && module == job.module {
+    } else if site.kind == SITE_BARE && field && job.module == Option::Some(module) {
         // A refinement of the struct may name its field alone.
         let decl = token_at(in scan, job.start);
         let body = members_enclosing(in scan, decl);
@@ -658,7 +656,7 @@ fn plan_bare(
         }
         return;
     }
-    if module == job.module {
+    if job.module == Option::Some(module) {
         hit(inout job, module, from, to);
         return;
     }
@@ -728,7 +726,7 @@ fn take_target(
     let Option::Some(member) = members_declared(in scan, in text, i) else {
         return false;
     };
-    job.module = module;
+    job.module = Option::Some(module);
     job.start = token_start_of(in scan, i);
     job.end = at_u64(in scan.end.as_slice(), i);
     job.kind = member.kind;
@@ -803,7 +801,7 @@ fn target_in_owner(inout job: MemberSearch, module: u64, start: u64) -> bool {
 
 // The one variant of the name that the modules declare.
 fn target_variant(inout job: MemberSearch) -> bool {
-    let mut declared = NO_MODULE;
+    let mut declared: u64 = 0;
     let mut token: u64 = 0;
     let mut count: u64 = 0;
     for module in 0..module_count(in job) {
@@ -844,8 +842,8 @@ fn target_variant(inout job: MemberSearch) -> bool {
 // The declaration is known: plans every module's queries.
 fn plan(inout job: MemberSearch) {
     job.planned = true;
-    if job.module != NO_MODULE {
-        hit(inout job, job.module, job.start, job.end);
+    if let Option::Some(module) = job.module {
+        hit(inout job, module, job.start, job.end);
     }
     for module in 0..module_count(in job) {
         plan_module(inout job, module);
@@ -939,15 +937,15 @@ pub fn member_search_query(
     }
 }
 
-// The module searched whose key is `key`, or NO_MODULE.
-fn module_keyed(in job: MemberSearch, in key: Slice[u8]) -> u64 {
+// The module searched whose key is `key`.
+fn module_keyed(in job: MemberSearch, in key: Slice[u8]) -> Option[u64] {
     for module in 0..module_count(in job) {
         let (from, to) = part(in job, module, KEY_PART);
         if job.pool.as_slice()[from..to].eq(in key) {
-            return module;
+            return Option::Some(module);
         }
     }
-    NO_MODULE
+    Option::None
 }
 
 // The field named at `from..to` of the requested document in a literal or
@@ -1007,15 +1005,20 @@ pub fn member_search_answer(
         }
         let home = module_keyed(in job, in key);
         if what == ASK_TARGET_OWNER {
-            if home == NO_MODULE {
-                let normal = job.q_text.try_get(q).unwrap_or(0);
-                ask_labelled_field(inout job, normal, from, to);
-            } else if target_in_owner(inout job, home, start) {
-                plan(inout job);
+            match home {
+                Option::Some(home) => {
+                    if target_in_owner(inout job, home, start) {
+                        plan(inout job);
+                    }
+                },
+                Option::None => {
+                    let normal = job.q_text.try_get(q).unwrap_or(0);
+                    ask_labelled_field(inout job, normal, from, to);
+                },
             }
             return;
         }
-        if home != NO_MODULE {
+        if let Option::Some(home) = home {
             let text = copied(in job, home, TEXT_PART);
             if let Option::Some(scan) = scan_of(in text.as_slice(), in key) {
                 let i = token_at(in scan, start);
@@ -1040,7 +1043,7 @@ pub fn member_search_answer(
     let wanted = if owner { job.owner_start } else { job.start };
     let mut same = found && start == wanted;
     if same {
-        same = if job.module == NO_MODULE {
+        same = if job.module == Option::None {
             job.key.as_slice().eq(in key)
         } else {
             module_keyed(in job, in key) == job.module
@@ -1162,7 +1165,7 @@ pub fn member_search_references(in job: MemberSearch, inout result: ChunkSeq[u8]
             let start = from.try_get(k).unwrap_or(0);
             spans.start.push(start);
             spans.end.push(to.try_get(k).unwrap_or(0));
-            spans.declares.push(module == job.module && start == job.start);
+            spans.declares.push(job.module == Option::Some(module) && start == job.start);
             spans.alias.push(false);
         }
         let uri = copied(in job, module, URI_PART);
@@ -1298,7 +1301,7 @@ fn members_alone(inout job: MemberSearch) {
     member_search_start(inout job);
     let mut uri = ChunkSeq::new[u8]();
     let mut text = ChunkSeq::new[u8]();
-    let mut id: u64 = NO_MODULE;
+    let mut id: u64 = 0;
     let mut q: u64 = 0;
     while q < member_search_count(in job) {
         let position = member_search_query(in job, q, inout uri, inout text, inout id);
