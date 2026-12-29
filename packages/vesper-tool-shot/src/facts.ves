@@ -7,9 +7,32 @@ use @vesper/chroma-kit::compiler::{
     temp_path,
     write_text,
 };
-use @vesper/chroma-kit::mini::{field, first, is_string, is_true, next, read_string};
-use @vesper/chroma-kit::model::{Highlight, TIER_LOSSLESS, no_fallback, tier0_highlight};
-use @vesper/chroma-kit::tier1::{MAX_BYTES, Outcome, highlight_with, outcome_at, over_budget_reason};
+use @vesper/chroma-kit::mini::{
+    array_first,
+    array_next,
+    field,
+    first,
+    is_null,
+    is_string,
+    is_true,
+    next,
+    read_string,
+};
+use @vesper/chroma-kit::model::{
+    FALLBACK_BUDGET,
+    Highlight,
+    TIER_LOSSLESS,
+    no_fallback,
+    tier0_highlight,
+};
+use @vesper/chroma-kit::tier1::{
+    MAX_BYTES,
+    OPTION_ANNOTATIONS,
+    Outcome,
+    decorate_with,
+    outcome_at,
+    over_budget_reason,
+};
 use @vesper/shot-core::callouts::{
     Knowledge,
     Pins,
@@ -18,6 +41,7 @@ use @vesper/shot-core::callouts::{
     knowledge_empty,
     pins_empty,
     resolve_callouts,
+    span_index,
     spans_of,
 };
 use @vesper/shot-core::directives::ShotDocument;
@@ -35,7 +59,6 @@ const OPTION_DOCTEST: Str = "--doctest";
 const OPTION_SPAN: Str = "--span";
 const DOCTEST_EXTENSION: Str = "ves";
 const VERIFY_PREFIX: Str = "--verify: ";
-const HIGHLIGHT_PREFIX: Str = "highlight: ";
 const FENCE_REFUSAL: Str = "--verify: a code fence inside the example";
 const NO_DOCTEST: Str = "shot facts: no doctest verdict";
 const NO_CHROMA: Str = "shot facts: no chroma facts";
@@ -54,22 +77,10 @@ const DOT: u8 = 46;
 const FENCE_LEN: u64 = 3;
 const HIGHLIGHTED_ERROR_TOKENS: Str = "highlight: the classifier took too many tokens";
 
-// What the spans of the highlighted card say: where each token ends, its
-// class, and whether it carries Tier 1 facts.
+// Both the card shaper and the HTML renderer use the same decorated snapshot.
 pub struct HighlightedCard {
     pub spans: Spans,
-    pub live: ChunkSeq[bool],
-}
-
-pub fn highlighted_empty() -> HighlightedCard {
-    HighlightedCard {
-        spans: Spans {
-            starts: ChunkSeq::new[u64](),
-            ends: ChunkSeq::new[u64](),
-            classes: ChunkSeq::new[u64](),
-        },
-        live: ChunkSeq::new[bool](),
-    }
+    pub highlight: Highlight,
 }
 
 fn byte(in b: Slice[u8], at: u64) -> u8 {
@@ -179,6 +190,7 @@ fn ask(
     inout failure: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut extra: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    extra.extend(in OPTION_ANNOTATIONS.as_bytes());
     let mut wrapped_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if verify {
         let mut wrapped: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -194,15 +206,14 @@ fn ask(
             },
             Option::None => (),
         }
+        extra.push(OPTION_SEPARATOR);
         extra.extend(in OPTION_DOCTEST.as_bytes());
         extra.push(OPTION_SEPARATOR);
         extra.extend(in wrapped_path.as_slice());
     }
     let mut i: u64 = 0;
     while i < starts.len() {
-        if !extra.is_empty() {
-            extra.push(OPTION_SEPARATOR);
-        }
+        extra.push(OPTION_SEPARATOR);
         extra.extend(in OPTION_SPAN.as_bytes());
         extra.push(OPTION_SEPARATOR);
         push_decimal(inout extra, at_u64(in starts, i));
@@ -226,8 +237,8 @@ fn ask(
         Option::None => {
             if verify {
                 failure.extend(in VERIFY_PREFIX.as_bytes());
+                failure.extend(in reason.as_slice());
             }
-            failure.extend(in reason.as_slice());
             Option::None
         },
         Option::Some(a) => {
@@ -239,8 +250,7 @@ fn ask(
     }
 }
 
-// Records the compiler's `answers` for the asked spans (a reply that is not
-// a string is no answer; extra queries without a reply are not recorded).
+// One reply per query. Only an explicit null denotes a missing answer.
 fn read_answers(
     in answer: Slice[u8],
     in asked_starts: ChunkSeq[u64],
@@ -250,11 +260,14 @@ fn read_answers(
     let Option::Some(list) = field(in answer, 0, in FIELD_ANSWERS) else {
         return false;
     };
-    let mut at = first(in answer, list);
+    let Option::Some(initial) = array_first(in answer, list) else {
+        return false;
+    };
+    let mut at = initial;
     let mut i: u64 = 0;
     while let Option::Some(item) = at {
         if i >= asked_starts.len() {
-            break;
+            return false;
         }
         k.asked_starts.push(at_u64(in asked_starts, i));
         k.asked_ends.push(at_u64(in asked_ends, i));
@@ -263,26 +276,88 @@ fn read_answers(
             k.reply_at.push(k.reply_text.len());
             read_string(in answer, item, inout k.reply_text);
             k.reply_end.push(k.reply_text.len());
-        } else {
+        } else if is_null(in answer, item) {
             k.reply_has.push(0);
             k.reply_at.push(k.reply_text.len());
             k.reply_end.push(k.reply_text.len());
+        } else {
+            return false;
         }
-        at = next(in answer, item);
+        let Option::Some(following) = array_next(in answer, item) else {
+            return false;
+        };
+        at = following;
         i = i +% 1;
     }
-    true
+    i == asked_starts.len()
 }
 
-fn copy_hovers(
+// Copy only the requested rows. On a use of a linear binding the shared
+// hover points back to its mint. Prefer the local answer when one exists,
+// then fall back to that mint for a source-mapped sugar occurrence.
+fn query_hovers(
     in h: Highlight,
-    inout k.{hover_ends, hover_starts, hover_text, hover_title_at, hover_title_end}: Knowledge,
+    in spans: Spans,
+    inout k.{
+        asked_ends,
+        asked_starts,
+        hover_ends,
+        hover_starts,
+        hover_text,
+        hover_title_at,
+        hover_title_end,
+        reply_has
+    }: Knowledge,
 ) {
-    k.hover_starts.extend(in h.hover_start.as_slice());
-    k.hover_ends.extend(in h.hover_end.as_slice());
-    k.hover_title_at.extend(in h.title_start.as_slice());
-    k.hover_title_end.extend(in h.title_end.as_slice());
-    k.hover_text.extend(in h.texts.as_slice());
+    for a in 0..k.asked_starts.len() {
+        let start = at_u64(in k.asked_starts, a);
+        let end = at_u64(in k.asked_ends, a);
+        let token = span_index(in spans, start);
+        if h.starts.try_get(token) != Option::Some(start)
+            || h.ends.try_get(token) != Option::Some(end)
+        {
+            continue;
+        }
+        let Option::Some(row) = h.hovers.try_get(token).unwrap_or(Option::None) else {
+            continue;
+        };
+        let exact = h.hover_start.try_get(row) == Option::Some(start)
+            && h.hover_end.try_get(row) == Option::Some(end);
+        if !exact && at_u64(in k.reply_has, a) != 0 {
+            continue;
+        }
+        let from = at_u64(in h.title_start, row);
+        let to = at_u64(in h.title_end, row);
+        k.hover_starts.push(start);
+        k.hover_ends.push(end);
+        k.hover_title_at.push(k.hover_text.len());
+        k.hover_text.extend(in h.texts[from..to]);
+        k.hover_title_end.push(k.hover_text.len());
+    }
+}
+
+// A verification failure takes precedence over an invalid card annotation.
+fn report_problem(
+    in doc: ShotDocument,
+    verify: bool,
+    in detail: Slice[u8],
+    inout failure: ChunkSeq[u8],
+) eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if verify {
+        let none = ChunkSeq::new[u64]();
+        let mut reason = ChunkSeq::new[u8]();
+        let Option::Some(_) = ask(
+            inout reason,
+            in doc,
+            true,
+            in none,
+            in none,
+            inout failure,
+        ) else {
+            return;
+        };
+    }
+    failure.extend(in detail);
 }
 
 // Tier 0/Tier 1 highlighting of the displayed text and the callout pins.
@@ -290,15 +365,14 @@ fn copy_hovers(
 pub fn highlight_and_pins(
     in doc: ShotDocument,
     verify: bool,
-    inout card: HighlightedCard,
     inout pins: Pins,
     inout failure: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> Option[HighlightedCard] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let display = match String::from_utf8(in doc.display.as_slice()) {
         Option::Some(s) => s,
         Option::None => {
             failure.extend(in HIGHLIGHTED_ERROR_TOKENS.as_bytes());
-            return false;
+            return Option::None;
         },
     };
     // `--verify` reports first, as it ran before highlighting.
@@ -309,83 +383,86 @@ pub fn highlight_and_pins(
         reason: ChunkSeq::new[u8](),
     };
 
-    let mut collected = false;
-    let tier0 = tier0_highlight(in display.as_str(), TIER_LOSSLESS, sink no_fallback());
-    match tier0 {
-        Option::None => work.error.extend(in HIGHLIGHTED_ERROR_TOKENS.as_bytes()),
-        Option::Some(t) => {
-            let spans = spans_of(in t);
-            let mut scratch = pins_empty();
-            collected = resolve_callouts(
-                in doc,
-                in spans,
-                in knowledge_empty(),
-                true,
-                inout work.starts,
-                inout work.ends,
-                inout scratch,
-                inout work.error,
-            );
+    let mut highlighted = match tier0_highlight(
+        in display.as_str(),
+        TIER_LOSSLESS,
+        sink no_fallback(),
+    ) {
+        Option::Some(t) => t,
+        Option::None => {
+            report_problem(in doc, verify, in HIGHLIGHTED_ERROR_TOKENS.as_bytes(), inout failure);
+            return Option::None;
         },
+    };
+    let mut spans = spans_of(in highlighted);
+    let mut scratch = pins_empty();
+    if !resolve_callouts(
+        in doc,
+        in spans,
+        in knowledge_empty(),
+        true,
+        inout work.starts,
+        inout work.ends,
+        inout scratch,
+        inout work.error,
+    ) {
+        report_problem(in doc, verify, in work.error.as_slice(), inout failure);
+        return Option::None;
     }
-    if !collected {
-        if verify {
-            let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
-            match ask(inout work.reason, in doc, true, in none, in none, inout failure) {
-                Option::None => return false,
-                Option::Some(_) => (),
-            }
-        }
-        failure.extend(in work.error.as_slice());
-        return false;
-    }
-    let answer = match ask(
+    let answer = ask(
         inout work.reason,
         in doc,
         verify,
         in work.starts,
         in work.ends,
         inout failure,
-    ) {
-        Option::Some(a) => a,
-        Option::None => return false,
-    };
-    let bytes = answer.as_slice();
-    let mut outcome = Outcome::Unavailable(over_budget_reason());
-    if doc.display.len() <= MAX_BYTES {
-        let Option::Some(chroma) = field(in bytes, 0, in FIELD_CHROMA) else {
-            failure.extend(in NO_CHROMA.as_bytes());
-            return false;
-        };
-        outcome = outcome_at(in bytes, chroma);
-    }
-    work.error.clear();
-    let highlighted = match highlight_with(in display.as_str(), sink outcome, inout work.error) {
-        Option::Some(h) => h,
-        Option::None => {
-            failure.extend(in HIGHLIGHT_PREFIX.as_bytes());
-            failure.extend(in work.error.as_slice());
-            return false;
-        },
-    };
+    );
     let mut k = knowledge_empty();
-    if !read_answers(in bytes, in work.starts, in work.ends, inout k) {
-        failure.extend(in NO_ANSWERS.as_bytes());
-        return false;
+    match answer {
+        Option::None => {
+            if verify {
+                return Option::None;
+            }
+            // A sketch may not have a checkable world. Keep syntax and
+            // explicit annotations. An unanswered query without author
+            // text is still rejected by resolve_callouts below.
+            highlighted.fallback.kind = FALLBACK_BUDGET;
+            highlighted.fallback.message = work.reason;
+        },
+        Option::Some(a) => {
+            let bytes = a.as_slice();
+            let outcome = if doc.display.len() > MAX_BYTES {
+                Outcome::Unavailable(over_budget_reason())
+            } else {
+                let Option::Some(chroma) = field(in bytes, 0, in FIELD_CHROMA) else {
+                    failure.extend(in NO_CHROMA.as_bytes());
+                    return Option::None;
+                };
+                outcome_at(in bytes, chroma)
+            };
+            if !read_answers(in bytes, in work.starts, in work.ends, inout k) {
+                failure.extend(in NO_ANSWERS.as_bytes());
+                return Option::None;
+            }
+            decorate_with(in display.as_str(), inout highlighted, sink outcome);
+            spans.classes.clear();
+            spans.classes.extend(in highlighted.classes.as_slice());
+            query_hovers(in highlighted, in spans, inout k);
+        },
     }
-    copy_hovers(in highlighted, inout k);
-    card.spans = spans_of(in highlighted);
-    card.live.extend(in highlighted.live.as_slice());
     work.starts.clear();
     work.ends.clear();
-    resolve_callouts(
+    if !resolve_callouts(
         in doc,
-        in card.spans,
+        in spans,
         in k,
         false,
         inout work.starts,
         inout work.ends,
         inout pins,
         inout failure,
-    )
+    ) {
+        return Option::None;
+    }
+    Option::Some(HighlightedCard { spans, highlight: highlighted })
 }

@@ -1,10 +1,9 @@
 // Foreign (`.vsys`) calls in the native walk's body plans (#2751): an
 // `Op::Call` of an operation of an imported library's `Ffi$Lib` effect is
-// `Codegen::foreign_perform` (src/ffi_lowering/native.rs), a direct call of
+// `Codegen::foreign_perform`, a direct call of
 // the C symbol. The library plan stays on the walk's side, so the facts
 // after the handler facts name each foreign operation the program calls,
-// its C symbol and its form (tests/common/foreign_facts.rs,
-// `ffi_lowering::plan_probe::body_call`).
+// its C symbol and its form.
 //
 // The plan covers direct calls whose parameters are scalars, `bool`s,
 // handles and slices and whose result is `Unit`, a scalar or a nullable
@@ -22,14 +21,14 @@
 // on the stack after zero words that fill the integer registers (the first
 // variadic parameter's form is marked, `PARAM_VARIADIC_FIRST`). Other
 // pointers, wire structs, a callback type's variadic call on an Apple target
-// and validated results stay on the walk.
+// and validated results are refused.
 
 use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::row_slots::{
     RowSlots,
     empty_slots,
-    push_slot,
+    resize_slots,
     set_slot,
     slot_count,
     slot_row,
@@ -45,6 +44,8 @@ use super::body::{Header, LANE_I64, LANE_PRODUCT};
 
 // The section's first word, "FOREIGNS" in ASCII (`FOREIGN_FACTS`).
 pub const FOREIGN_FACTS: u64 = 6002813733352656710;
+const FOREIGN_PAD_MASK: u64 = 7;
+const FOREIGN_MIN_EXISTING_NAMES: u64 = 1;
 const NONE64: u64 = 18446744073709551615;
 const NONE32: u32 = 4294967295;
 // The variant names `foreign_result` builds an `Option` from.
@@ -324,6 +325,11 @@ fn read_text(inout reader: Reader, in bytes: Slice[u8], inout names: Names) -> u
     name
 }
 
+fn skip_text(inout reader: Reader, in bytes: Slice[u8]) {
+    let len = reader.word(in bytes);
+    reader.pos = reader.pos +% (((len +% FOREIGN_PAD_MASK) / WORD_BYTES) *% WORD_BYTES);
+}
+
 // The facts at the reader, or none (the reader left where it was) when the
 // next word does not start them.
 pub fn read_foreign_facts(
@@ -338,15 +344,32 @@ pub fn read_foreign_facts(
         return facts;
     }
     let rows = reader.word(in bytes);
-    for k in 0..rows {
-        let callee_sym = read_text(inout reader, in bytes, inout names);
+    let filter_existing = names.len() > FOREIGN_MIN_EXISTING_NAMES;
+    for _k in 0..rows {
+        let clen = reader.word(in bytes);
+        let cstart = reader.pos;
+        let cend = cstart +% clen;
+        reader.pos = cstart +% (((clen +% FOREIGN_PAD_MASK) / WORD_BYTES) *% WORD_BYTES);
+        let callee_sym = if filter_existing {
+            let looked = names.lookup(in bytes[cstart..cend]);
+            if looked == NONE32 {
+                skip_text(inout reader, in bytes);
+                let n = reader.word(in bytes);
+                reader.pos = reader.pos +% (n *% WORD_BYTES);
+                continue;
+            }
+            looked
+        } else {
+            names.intern(in bytes[cstart..cend])
+        };
+        let row_idx = facts.callee.len();
         facts.callee.push(callee_sym);
         let idx = widen_u64(callee_sym);
-        while slot_count(in facts.by_name) <= idx {
-            push_slot(inout facts.by_name);
+        if slot_count(in facts.by_name) <= idx {
+            resize_slots(inout facts.by_name, names.len());
         }
         if slot_row(in facts.by_name, idx).is_none() {
-            set_slot(inout facts.by_name, idx, k);
+            set_slot(inout facts.by_name, idx, row_idx);
         }
         facts.symbol.push(read_text(inout reader, in bytes, inout names));
         let n = reader.word(in bytes);

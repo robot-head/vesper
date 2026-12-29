@@ -40,6 +40,7 @@ use self::image::{
     image_height,
     image_width,
 };
+use self::serials::{SerialMap, serial_get, serial_map, serial_set};
 use self::sys::aura_glib::{
     g_async_queue_new,
     g_async_queue_push,
@@ -503,23 +504,23 @@ pub linear struct Gtk {
     poisoned: bool,
     // Per widget serial: the GtkWidget, its Aura kind, and the handler id
     // of its Changed registration (0 when none).
-    widget: ChunkSeq[u64],
+    widget: SerialMap,
     // Per widget serial: a calloc'd cell GLib clears when the widget is
     // finalized (the weak pointer), so a live widget is a non-NULL cell.
-    weak_cell: ChunkSeq[u64],
-    kind: ChunkSeq[u64],
-    changed_id: ChunkSeq[u64],
+    weak_cell: SerialMap,
+    kind: SerialMap,
+    changed_id: SerialMap,
     // Per slot serial: the widget serial and property it is bound to.
-    slot_widget: ChunkSeq[u64],
-    slot_property: ChunkSeq[u64],
+    slot_widget: SerialMap,
+    slot_property: SerialMap,
     // Per subscription serial: the object a handler was connected to (the
     // widget, or the focus controller), the handler id, the widget serial,
     // the Aura event and how it was connected.
-    sub_object: ChunkSeq[u64],
-    sub_id: ChunkSeq[u64],
-    sub_widget: ChunkSeq[u64],
-    sub_event: ChunkSeq[u64],
-    sub_handle: ChunkSeq[u64],
+    sub_object: SerialMap,
+    sub_id: SerialMap,
+    sub_widget: SerialMap,
+    sub_event: SerialMap,
+    sub_handle: SerialMap,
     // Signals collected from the queue, each with the text the entry held
     // when it was collected: the subscription (0 once disconnected), where
     // its text starts and its length.
@@ -540,9 +541,12 @@ pub linear struct Gtk {
     deco_len: ChunkSeq[u64],
     deco_text: ChunkSeq[u8],
     // Per widget serial: the classes last applied (start, length in `applied_text`).
-    applied_start: ChunkSeq[u64],
-    applied_len: ChunkSeq[u64],
+    applied_start: SerialMap,
+    applied_len: SerialMap,
     applied_text: ChunkSeq[u8],
+    // How many bytes of `applied_text` and `deco_text` nothing points at.
+    applied_unused: u64,
+    deco_unused: u64,
     // The text of the event `next_event` returned last.
     event_text_bytes: ChunkSeq[u8],
     // The window asked to close since `take_close` last looked.
@@ -603,15 +607,7 @@ fn flag(on: bool) -> i32 {
 }
 
 fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i) != b.try_get(i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 // ---- opening and closing ----------------------------------------------------
@@ -650,17 +646,17 @@ pub fn open(session: u64, in limits: Slice[u64]) -> Result[Gtk, UiFault]
         shadow: recorder_new(in limits),
         patch: ChunkSeq::new[u64](),
         poisoned: false,
-        widget: ChunkSeq::new[u64](),
-        weak_cell: ChunkSeq::new[u64](),
-        kind: ChunkSeq::new[u64](),
-        changed_id: ChunkSeq::new[u64](),
-        slot_widget: ChunkSeq::new[u64](),
-        slot_property: ChunkSeq::new[u64](),
-        sub_object: ChunkSeq::new[u64](),
-        sub_id: ChunkSeq::new[u64](),
-        sub_widget: ChunkSeq::new[u64](),
-        sub_event: ChunkSeq::new[u64](),
-        sub_handle: ChunkSeq::new[u64](),
+        widget: serial_map(),
+        weak_cell: serial_map(),
+        kind: serial_map(),
+        changed_id: serial_map(),
+        slot_widget: serial_map(),
+        slot_property: serial_map(),
+        sub_object: serial_map(),
+        sub_id: serial_map(),
+        sub_widget: serial_map(),
+        sub_event: serial_map(),
+        sub_handle: serial_map(),
         pend_sub: ChunkSeq::new[u64](),
         pend_start: ChunkSeq::new[u64](),
         pend_len: ChunkSeq::new[u64](),
@@ -674,9 +670,11 @@ pub fn open(session: u64, in limits: Slice[u64]) -> Result[Gtk, UiFault]
         deco_start: ChunkSeq::new[u64](),
         deco_len: ChunkSeq::new[u64](),
         deco_text: ChunkSeq::new[u8](),
-        applied_start: ChunkSeq::new[u64](),
-        applied_len: ChunkSeq::new[u64](),
+        applied_start: serial_map(),
+        applied_len: serial_map(),
         applied_text: ChunkSeq::new[u8](),
+        applied_unused: 0,
+        deco_unused: 0,
         event_text_bytes: ChunkSeq::new[u8](),
         close_requested: false,
         close_coalesced: 0,
@@ -749,6 +747,8 @@ pub fn close(sink ui: Gtk) -> TeardownReport
         applied_start,
         applied_len,
         applied_text,
+        applied_unused,
+        deco_unused,
         event_text_bytes,
         close_requested,
         close_coalesced,
@@ -780,8 +780,8 @@ pub fn close(sink ui: Gtk) -> TeardownReport
     drop_providers(window, in css_providers.as_slice());
     // Release the reference this backend holds on every widget it created and
     // did not destroy (each is owned by `widget` through g_object_ref_sink).
-    for i in 0..widget.len() {
-        let w = word(in widget.as_slice(), i);
+    for i in 0..widget.values.len() {
+        let w = word(in widget.values.as_slice(), i);
         if w != NULL {
             g_object_unref(w);
         }
@@ -802,7 +802,8 @@ pub fn close(sink ui: Gtk) -> TeardownReport
     for d in 0..dead_queue.len() {
         free_list_queue(word(in dead_queue.as_slice(), d), word(in dead_block.as_slice(), d));
     }
-    let alive = (count_alive(in weak_cell.as_slice())) +% (count_alive(in isl_weak.as_slice()));
+    let alive = (count_alive(in weak_cell.values.as_slice()))
+        +% (count_alive(in isl_weak.as_slice()));
     for i in 0..isl_weak.len() {
         let cell = word(in isl_weak.as_slice(), i);
         if cell != NULL {
@@ -814,8 +815,8 @@ pub fn close(sink ui: Gtk) -> TeardownReport
         }
     }
     // A widget that outlived the window must not write into a freed cell.
-    for i in 0..weak_cell.len() {
-        let cell = word(in weak_cell.as_slice(), i);
+    for i in 0..weak_cell.values.len() {
+        let cell = word(in weak_cell.values.as_slice(), i);
         if cell != NULL {
             let w = g_atomic_pointer_get(cell);
             if w != NULL {
@@ -825,6 +826,28 @@ pub fn close(sink ui: Gtk) -> TeardownReport
         }
     }
     TeardownReport { created, still_alive: alive }
+}
+
+// How many entries the tables kept by Aura serial hold.
+pub fn tracked_entries(in ui: Gtk) -> u64 {
+    ui.widget.values.len()
+        +% ui.weak_cell.values.len()
+        +% ui.kind.values.len()
+        +% ui.changed_id.values.len()
+        +% ui.slot_widget.values.len()
+        +% ui.slot_property.values.len()
+        +% ui.sub_object.values.len()
+        +% ui.sub_id.values.len()
+        +% ui.sub_widget.values.len()
+        +% ui.sub_event.values.len()
+        +% ui.sub_handle.values.len()
+        +% ui.applied_start.values.len()
+        +% ui.applied_len.values.len()
+}
+
+// How many bytes of class names are stored.
+pub fn class_bytes(in ui: Gtk) -> u64 {
+    ui.applied_text.len() +% ui.deco_text.len()
 }
 
 // How many cells still hold a widget.
@@ -874,7 +897,7 @@ pub fn pump(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
 
 // How many GTK widgets this backend created are alive right now.
 pub fn live_widgets(in ui: Gtk) -> u64 eff [Ffi[AuraGlib]] {
-    (count_alive(in ui.weak_cell.as_slice())) +% (count_alive(in ui.isl_weak.as_slice()))
+    (count_alive(in ui.weak_cell.values.as_slice())) +% (count_alive(in ui.isl_weak.as_slice()))
 }
 
 // ---- patches ------------------------------------------------------------------
@@ -1005,8 +1028,8 @@ fn set_property(
     value: (u64, u64, u64, u64),
     in text: Slice[u8],
 ) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
-    let w = word(in ui.widget.as_slice(), serial);
-    let kind = word(in ui.kind.as_slice(), serial);
+    let w = serial_get(in ui.widget, serial);
+    let kind = serial_get(in ui.kind, serial);
     if w == NULL {
         return false;
     }
@@ -1082,7 +1105,7 @@ fn set_property(
         let cursor = gtk_editable_get_position(w);
         // A programmatic value is not a user edit: block this widget's Changed
         // registration while setting it.
-        let id = word(in ui.changed_id.as_slice(), serial);
+        let id = serial_get(in ui.changed_id, serial);
         if id != 0 {
             g_signal_handler_block(w, id);
         }
@@ -1122,13 +1145,13 @@ fn record_subscription(
     event: u64,
     handle: u64,
 ) {
-    put(inout ui.sub_object, subscription, object);
-    put(inout ui.sub_id, subscription, id);
-    put(inout ui.sub_widget, subscription, serial);
-    put(inout ui.sub_event, subscription, event);
-    put(inout ui.sub_handle, subscription, handle);
+    serial_set(inout ui.sub_object, subscription, object);
+    serial_set(inout ui.sub_id, subscription, id);
+    serial_set(inout ui.sub_widget, subscription, serial);
+    serial_set(inout ui.sub_event, subscription, event);
+    serial_set(inout ui.sub_handle, subscription, handle);
     if event == EVENT_CHANGED && handle == HANDLE_SIGNAL {
-        put(inout ui.changed_id, serial, id);
+        serial_set(inout ui.changed_id, serial, id);
     }
 }
 
@@ -1153,8 +1176,8 @@ fn connect(
     event: u64,
     subscription: u64,
 ) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
-    let w = word(in ui.widget.as_slice(), serial);
-    let kind = word(in ui.kind.as_slice(), serial);
+    let w = serial_get(in ui.widget, serial);
+    let kind = serial_get(in ui.kind, serial);
     if w == NULL {
         return false;
     }
@@ -1226,6 +1249,38 @@ fn nth_child(parent: u64, index: u64) -> u64 eff [Ffi[AuraGtk]] {
     }
 }
 
+// Drop what is kept for the destroyed widget `serial`. A widget that is still
+// referenced elsewhere keeps its cell, so `close` counts it.
+fn forget_widget(
+    inout ui.{
+        applied_len,
+        applied_start,
+        applied_text,
+        applied_unused,
+        changed_id,
+        kind,
+        weak_cell
+    }: Gtk,
+    serial: u64,
+) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let cell = serial_get(in ui.weak_cell, serial);
+    if cell != NULL && g_atomic_pointer_get(cell) == NULL {
+        free(cell);
+        serial_set(inout ui.weak_cell, serial, NULL);
+    }
+    ui.applied_unused = ui.applied_unused +% serial_get(in ui.applied_len, serial);
+    serial_set(inout ui.applied_len, serial, 0);
+    serial_set(inout ui.applied_start, serial, 0);
+    serial_set(inout ui.changed_id, serial, 0);
+    serial_set(inout ui.kind, serial, 0);
+    repack_applied(
+        in ui.applied_len,
+        inout ui.applied_start,
+        inout ui.applied_text,
+        inout ui.applied_unused,
+    );
+}
+
 // Apply one accepted op to GTK. False when GTK and the shadow disagree.
 fn replay(
     inout ui: Gtk,
@@ -1236,7 +1291,7 @@ fn replay(
 ) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     if o.tag == OP_SET_ROOT {
         let child = if o.a == ROOT_PRESENT {
-            word(in ui.widget.as_slice(), o.b)
+            serial_get(in ui.widget, o.b)
         } else {
             NULL
         };
@@ -1256,14 +1311,14 @@ fn replay(
         let cell = calloc(1, WEAK_CELL_BYTES);
         g_atomic_pointer_set(cell, w);
         g_object_add_weak_pointer(w, cell);
-        put(inout ui.weak_cell, o.a, cell);
+        serial_set(inout ui.weak_cell, o.a, cell);
         ui.created = ui.created +% 1;
-        put(inout ui.widget, o.a, w);
-        put(inout ui.kind, o.a, o.b);
+        serial_set(inout ui.widget, o.a, w);
+        serial_set(inout ui.kind, o.a, o.b);
         return true;
     }
     if o.tag == OP_DESTROY {
-        let w = word(in ui.widget.as_slice(), o.a);
+        let w = serial_get(in ui.widget, o.a);
         if w == NULL || gtk_widget_get_parent(w) != NULL {
             return false;
         }
@@ -1271,20 +1326,21 @@ fn replay(
         if let Option::Some(hosted) = spec_in(in ui, o.a) {
             detach_list(inout ui, hosted);
         }
-        put(inout ui.widget, o.a, NULL);
+        serial_set(inout ui.widget, o.a, NULL);
         // Dropping the last reference finalizes the GTK widget.
         g_object_unref(w);
+        forget_widget(inout ui, o.a);
         return true;
     }
     if o.tag == OP_BIND_SLOT {
-        put(inout ui.slot_widget, o.c, o.a);
-        put(inout ui.slot_property, o.c, o.b);
+        serial_set(inout ui.slot_widget, o.c, o.a);
+        serial_set(inout ui.slot_property, o.c, o.b);
         let value = value_of(in words, in offsets.as_slice(), o.d, o.b);
         return set_property(in ui, o.a, o.b, true, value, in text);
     }
     if o.tag == OP_SET_SLOT {
-        let serial = word(in ui.slot_widget.as_slice(), o.a);
-        let property = word(in ui.slot_property.as_slice(), o.a);
+        let serial = serial_get(in ui.slot_widget, o.a);
+        let property = serial_get(in ui.slot_property, o.a);
         if serial == 0 {
             return false;
         }
@@ -1292,26 +1348,27 @@ fn replay(
         return set_property(in ui, serial, property, true, value, in text);
     }
     if o.tag == OP_UNBIND_SLOT {
-        put(inout ui.slot_widget, o.c, 0);
+        serial_set(inout ui.slot_widget, o.c, 0);
+        serial_set(inout ui.slot_property, o.c, 0);
         return set_property(in ui, o.a, o.b, false, (TAG_BOOL, 0, 0, 0), in text);
     }
     if o.tag == OP_SUBSCRIBE {
         return connect(inout ui, o.a, o.b, o.d);
     }
     if o.tag == OP_DISCONNECT {
-        let object = word(in ui.sub_object.as_slice(), o.a);
+        let object = serial_get(in ui.sub_object, o.a);
         if object == NULL {
             return false;
         }
-        let id = word(in ui.sub_id.as_slice(), o.a);
-        let serial = word(in ui.sub_widget.as_slice(), o.a);
-        if word(in ui.sub_handle.as_slice(), o.a) == HANDLE_FOCUS {
-            let w = word(in ui.widget.as_slice(), serial);
+        let id = serial_get(in ui.sub_id, o.a);
+        let serial = serial_get(in ui.sub_widget, o.a);
+        if serial_get(in ui.sub_handle, o.a) == HANDLE_FOCUS {
+            let w = serial_get(in ui.widget, serial);
             gtk_widget_remove_controller(w, object);
         } else {
             g_signal_handler_disconnect(object, id);
-            if id == word(in ui.changed_id.as_slice(), serial) {
-                put(inout ui.changed_id, serial, 0);
+            if id == serial_get(in ui.changed_id, serial) {
+                serial_set(inout ui.changed_id, serial, 0);
             }
         }
         // A signal emitted before the disconnect belongs to this subscription
@@ -1319,12 +1376,16 @@ fn replay(
         // inherit it.
         collect(inout ui);
         forget_pending(inout ui, o.a);
-        put(inout ui.sub_object, o.a, NULL);
+        serial_set(inout ui.sub_object, o.a, NULL);
+        serial_set(inout ui.sub_id, o.a, 0);
+        serial_set(inout ui.sub_widget, o.a, 0);
+        serial_set(inout ui.sub_event, o.a, 0);
+        serial_set(inout ui.sub_handle, o.a, 0);
         return true;
     }
     if o.tag == OP_REMOVE_CHILD {
-        let parent = word(in ui.widget.as_slice(), o.a);
-        let child = word(in ui.widget.as_slice(), o.b);
+        let parent = serial_get(in ui.widget, o.a);
+        let child = serial_get(in ui.widget, o.b);
         if parent == NULL || child == NULL || nth_child(parent, o.c) != child {
             return false;
         }
@@ -1332,8 +1393,8 @@ fn replay(
         return true;
     }
     if o.tag == OP_INSERT_CHILD {
-        let parent = word(in ui.widget.as_slice(), o.a);
-        let child = word(in ui.widget.as_slice(), o.b);
+        let parent = serial_get(in ui.widget, o.a);
+        let child = serial_get(in ui.widget, o.b);
         if parent == NULL || child == NULL || gtk_widget_get_parent(child) != NULL {
             return false;
         }
@@ -1349,8 +1410,8 @@ fn replay(
         return true;
     }
     // MoveChild { parent: a, child: b, from: c, to: d }.
-    let parent = word(in ui.widget.as_slice(), o.a);
-    let child = word(in ui.widget.as_slice(), o.b);
+    let parent = serial_get(in ui.widget, o.a);
+    let child = serial_get(in ui.widget, o.b);
     if parent == NULL || child == NULL || nth_child(parent, o.c) != child {
         return false;
     }
@@ -1469,8 +1530,8 @@ fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
             continue;
         }
         let start = ui.pend_text.len();
-        if word(in ui.sub_event.as_slice(), subscription) == EVENT_CHANGED {
-            let w = word(in ui.widget.as_slice(), word(in ui.sub_widget.as_slice(), subscription));
+        if serial_get(in ui.sub_event, subscription) == EVENT_CHANGED {
+            let w = serial_get(in ui.widget, serial_get(in ui.sub_widget, subscription));
             if let Option::Some(t) = gtk_editable_get_text(w) {
                 ui.pend_text.extend(in t.bytes.as_slice()[0..t.bytes.len() -% 1]);
             }
@@ -2051,8 +2112,8 @@ fn sync_lists(
             detach_list(inout ui, s);
         }
         if word(in ui.sp_serial.as_slice(), s) == 0 && serial != 0 {
-            let w = word(in ui.widget.as_slice(), serial);
-            if w != NULL && word(in ui.kind.as_slice(), serial) == KIND_CONTAINER {
+            let w = serial_get(in ui.widget, serial);
+            if w != NULL && serial_get(in ui.kind, serial) == KIND_CONTAINER {
                 let _ = attach_list(inout ui, s, serial, w);
             }
         }
@@ -2095,14 +2156,14 @@ pub fn set_virtual_list(inout ui: Gtk, key: u64, rows: u64) -> Result[Unit, UiFa
     }
     let found = spec_of(in ui, key);
     if let Option::Some(serial) = reconciler_widget(in ui.core, key) {
-        if word(in ui.kind.as_slice(), serial) != KIND_CONTAINER {
+        if serial_get(in ui.kind, serial) != KIND_CONTAINER {
             return Result::Err(UiFault::StyleMismatch);
         }
         let hosted = match found {
             Option::Some(spec) => word(in ui.sp_serial.as_slice(), spec) == serial,
             Option::None => false,
         };
-        if !hosted && gtk_widget_get_first_child(word(in ui.widget.as_slice(), serial)) != NULL {
+        if !hosted && gtk_widget_get_first_child(serial_get(in ui.widget, serial)) != NULL {
             return Result::Err(UiFault::StyleMismatch);
         }
     }
@@ -2302,12 +2363,12 @@ fn forget_pending(inout ui.{pend_sub, pend_head}: Gtk, subscription: u64) {
     }
 }
 
-// The live subscription connected on `object` (its serials start at 1), or 0.
+// The live subscription connected on `object`, or 0.
 fn subscription_of(in ui: Gtk, object: u64) -> u64 {
-    let objects = ui.sub_object.as_slice();
-    for s in 1..objects.len() {
-        if word(in objects, s) == object {
-            return s;
+    let objects = ui.sub_object.values.as_slice();
+    for i in 0..objects.len() {
+        if word(in objects, i) == object {
+            return word(in ui.sub_object.serials.as_slice(), i);
         }
     }
     NULL
@@ -2331,7 +2392,7 @@ pub fn next_event(inout ui: Gtk) -> Option[UiEvent] eff [Ffi[AuraGtk], Ffi[AuraG
         ui.pend_head = at +% 1;
         let subscription = word(in ui.pend_sub.as_slice(), at);
         // A subscription disconnected after its signal was collected is stale.
-        if subscription == NULL || word(in ui.sub_object.as_slice(), subscription) == NULL {
+        if subscription == NULL || serial_get(in ui.sub_object, subscription) == NULL {
             continue;
         }
         match recorder_dispatch(in ui.shadow, ui.session, subscription) {
@@ -2370,11 +2431,11 @@ pub fn event_text(in ui: Gtk, inout buf: ChunkSeq[u8]) -> u64 {
 pub fn click(inout ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
     match reconciler_widget(in ui.core, key) {
         Option::Some(serial) => {
-            if word(in ui.kind.as_slice(), serial) != KIND_BUTTON {
+            if serial_get(in ui.kind, serial) != KIND_BUTTON {
                 return false;
             }
             // What a user click ends in: the button emits `clicked`.
-            let w = word(in ui.widget.as_slice(), serial);
+            let w = serial_get(in ui.widget, serial);
             let emitted = match c_str(in SIGNAL_CLICKED.as_bytes()) {
                 Option::Some(signal) => {
                     g_signal_emit_by_name(w, in signal);
@@ -2395,10 +2456,10 @@ pub fn type_text(inout ui: Gtk, key: u64, in text: Slice[u8]) -> bool
     eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
     match reconciler_widget(in ui.core, key) {
         Option::Some(serial) => {
-            if word(in ui.kind.as_slice(), serial) != KIND_INPUT {
+            if serial_get(in ui.kind, serial) != KIND_INPUT {
                 return false;
             }
-            let w = word(in ui.widget.as_slice(), serial);
+            let w = serial_get(in ui.widget, serial);
             let ok = set_text(w, in text);
             gtk_editable_set_position(w, CURSOR_END);
             collect(inout ui);
@@ -2413,10 +2474,10 @@ pub fn type_text(inout ui: Gtk, key: u64, in text: Slice[u8]) -> bool
 pub fn cursor_position(in ui: Gtk, key: u64) -> Option[u64] eff [Ffi[AuraGtk]] {
     match reconciler_widget(in ui.core, key) {
         Option::Some(serial) => {
-            if word(in ui.kind.as_slice(), serial) != KIND_INPUT {
+            if serial_get(in ui.kind, serial) != KIND_INPUT {
                 return Option::None;
             }
-            let w = word(in ui.widget.as_slice(), serial);
+            let w = serial_get(in ui.widget, serial);
             Option::Some(wrapping_u64(widen_i64(gtk_editable_get_position(w))))
         },
         Option::None => Option::None,
@@ -2429,7 +2490,7 @@ pub fn cursor_position(in ui: Gtk, key: u64) -> Option[u64] eff [Ffi[AuraGtk]] {
 pub fn focus_widget(inout ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
     match reconciler_widget(in ui.core, key) {
         Option::Some(serial) => {
-            let w = word(in ui.widget.as_slice(), serial);
+            let w = serial_get(in ui.widget, serial);
             let grabbed = gtk_widget_grab_focus(w) != GBOOLEAN_FALSE;
             collect(inout ui);
             grabbed
@@ -2525,15 +2586,7 @@ fn class_valid(in name: Slice[u8]) -> bool {
 }
 
 fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() };
-    for i in 0..n {
-        let x = word_byte(in a, i);
-        let y = word_byte(in b, i);
-        if x != y {
-            return x < y;
-        }
-    }
-    a.len() < b.len()
+    a.cmp(in b) < 0
 }
 
 fn word_byte(in b: Slice[u8], i: u64) -> u8 {
@@ -2631,7 +2684,7 @@ pub fn set_style(
     if layout.kind != LAYOUT_NONE {
         match reconciler_widget(in ui.core, key) {
             Option::Some(serial) => {
-                if word(in ui.kind.as_slice(), serial) != KIND_CONTAINER {
+                if serial_get(in ui.kind, serial) != KIND_CONTAINER {
                     return Result::Err(UiFault::StyleMismatch);
                 }
             },
@@ -2648,6 +2701,8 @@ pub fn set_style(
         if same_bytes(in old, in normalized.as_slice()) {
             start = old_at;
             reuse = true;
+        } else {
+            ui.deco_unused = ui.deco_unused +% old_len;
         }
     }
     if !reuse {
@@ -2672,6 +2727,7 @@ pub fn set_style(
         put(inout ui.deco_start, at, start);
         put(inout ui.deco_len, at, normalized.len());
     }
+    repack_decorations(inout ui);
     if at < ui.deco_key.len() {
         redecorate(inout ui);
     }
@@ -2707,12 +2763,12 @@ fn redecorate(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
             Option::Some(s) => s,
             Option::None => continue,
         };
-        let w = word(in ui.widget.as_slice(), serial);
+        let w = serial_get(in ui.widget, serial);
         if w == NULL {
             continue;
         }
         apply_classes(inout ui, serial, w, d);
-        if word(in ui.kind.as_slice(), serial) == KIND_CONTAINER {
+        if serial_get(in ui.kind, serial) == KIND_CONTAINER {
             install_layout(w, in ui, d);
             relayout(w, in ui, d);
         }
@@ -2722,7 +2778,15 @@ fn redecorate(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
 // Make `w` carry exactly the decoration's classes: remove the ones applied
 // before that are gone, add the current ones.
 fn apply_classes(
-    inout ui.{applied_len, applied_start, applied_text, deco_len, deco_start, deco_text}: Gtk,
+    inout ui.{
+        applied_len,
+        applied_start,
+        applied_text,
+        applied_unused,
+        deco_len,
+        deco_start,
+        deco_text
+    }: Gtk,
     serial: u64,
     w: u64,
     d: u64,
@@ -2730,16 +2794,75 @@ fn apply_classes(
     let want_at = word(in ui.deco_start.as_slice(), d);
     let want_len = word(in ui.deco_len.as_slice(), d);
     let want_end = want_at +% want_len;
-    let had_at = word(in ui.applied_start.as_slice(), serial);
-    let had_len = word(in ui.applied_len.as_slice(), serial);
+    let had_at = serial_get(in ui.applied_start, serial);
+    let had_len = serial_get(in ui.applied_len, serial);
     let had_end = had_at +% had_len;
     if !update_classes(w, in ui.applied_text[had_at..had_end], in ui.deco_text[want_at..want_end]) {
         return;
     }
-    let start = ui.applied_text.len();
+    // No classes start at 0: repacking moves only the ranges that hold bytes,
+    // and an empty range must stay inside the shorter text.
+    let start = if want_len == 0 {
+        0
+    } else {
+        ui.applied_text.len()
+    };
     ui.applied_text.extend(in ui.deco_text[want_at..want_end]);
-    put(inout ui.applied_start, serial, start);
-    put(inout ui.applied_len, serial, want_len);
+    serial_set(inout ui.applied_start, serial, start);
+    serial_set(inout ui.applied_len, serial, want_len);
+    ui.applied_unused = ui.applied_unused +% had_len;
+    repack_applied(
+        in ui.applied_len,
+        inout ui.applied_start,
+        inout ui.applied_text,
+        inout ui.applied_unused,
+    );
+}
+
+// Rewrite the applied class names without the unused bytes, once they are more
+// than half of what is stored.
+fn repack_applied(
+    in lengths: SerialMap,
+    inout starts: SerialMap,
+    inout text: ChunkSeq[u8],
+    inout unused: u64,
+) {
+    if unused <= text.len() / 2 {
+        return;
+    }
+    let mut packed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..lengths.values.len() {
+        let len = word(in lengths.values.as_slice(), i);
+        if len == 0 {
+            continue;
+        }
+        let serial = word(in lengths.serials.as_slice(), i);
+        let at = serial_get(in starts, serial);
+        let start = packed.len();
+        packed.extend(in text[at..(at +% len)]);
+        serial_set(inout starts, serial, start);
+    }
+    text.clear();
+    text.extend(in packed.as_slice());
+    unused = 0;
+}
+
+// The same for the class names of the stored decorations.
+fn repack_decorations(inout ui.{deco_key, deco_len, deco_start, deco_text, deco_unused}: Gtk) {
+    if ui.deco_unused <= ui.deco_text.len() / 2 {
+        return;
+    }
+    let mut packed: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for d in 0..ui.deco_key.len() {
+        let at = word(in ui.deco_start.as_slice(), d);
+        let len = word(in ui.deco_len.as_slice(), d);
+        let start = packed.len();
+        packed.extend(in ui.deco_text[at..(at +% len)]);
+        put(inout ui.deco_start, d, start);
+    }
+    ui.deco_text.clear();
+    ui.deco_text.extend(in packed.as_slice());
+    ui.deco_unused = 0;
 }
 
 fn update_classes(w: u64, in had: Slice[u8], in want: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
@@ -2754,17 +2877,7 @@ fn update_classes(w: u64, in had: Slice[u8], in want: Slice[u8]) -> bool eff [Ff
 
 // The two byte ranges hold the same bytes.
 fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut at: u64 = 0;
-    while at < a.len() {
-        if word_byte(in a, at) != word_byte(in b, at) {
-            return false;
-        }
-        at = at +% 1;
-    }
-    true
+    a.eq(in b)
 }
 
 // Add (or, with `add` false, remove) each class of `names` on `w`, skipping
@@ -2967,10 +3080,12 @@ pub fn audit(in ui: Gtk, in words: Slice[u64], in text: Slice[u8]) -> bool
     eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
     let count = word(in words, TREE_COUNT);
     let root = match reconciler_widget(in ui.core, word(in words, TREE_ROOT)) {
-        Option::Some(w) => word(in ui.widget.as_slice(), w),
+        Option::Some(w) => serial_get(in ui.widget, w),
         Option::None => return false,
     };
-    if gtk_window_get_child(ui.window) != root || count_alive(in ui.weak_cell.as_slice()) != count {
+    if gtk_window_get_child(ui.window) != root
+        || count_alive(in ui.weak_cell.values.as_slice()) != count
+    {
         return false;
     }
     let offsets = node_offsets(in words);
@@ -2980,7 +3095,7 @@ pub fn audit(in ui: Gtk, in words: Slice[u64], in text: Slice[u8]) -> bool
             Option::Some(s) => s,
             Option::None => return false,
         };
-        let w = word(in ui.widget.as_slice(), serial);
+        let w = serial_get(in ui.widget, serial);
         let kind = word(in words, at +% NODE_KIND);
         if w == NULL || !type_matches(w, kind) {
             return false;
@@ -3015,7 +3130,7 @@ pub fn audit(in ui: Gtk, in words: Slice[u64], in text: Slice[u8]) -> bool
         let mut child = gtk_widget_get_first_child(w);
         for k in 0..kids {
             let expected = match reconciler_widget(in ui.core, word(in words, first +% k)) {
-                Option::Some(c) => word(in ui.widget.as_slice(), c),
+                Option::Some(c) => serial_get(in ui.widget, c),
                 Option::None => return false,
             };
             if child == NULL || child != expected {
@@ -3047,7 +3162,7 @@ fn decorations_audit(in ui: Gtk) -> bool eff [Ffi[AuraGtk]] {
             Option::Some(s) => s,
             Option::None => continue,
         };
-        let w = word(in ui.widget.as_slice(), serial);
+        let w = serial_get(in ui.widget, serial);
         let at = word(in ui.deco_start.as_slice(), d);
         let classes = ui.deco_text[at..(at +% (word(in ui.deco_len.as_slice(), d)))];
         if !has_classes(w, in classes) {

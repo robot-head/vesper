@@ -1,0 +1,96 @@
+// Where each leased frame is, so a lease is found without walking the frames.
+// A chained hash table over frame numbers, one bucket per frame: `heads` holds
+// the first frame of each bucket and `links` the next frame of the same bucket.
+// The frame table keeps the leases themselves.
+use @vesper/warp-xdp-codec::datagram::UNAVAILABLE as NONE;
+use self::{Frame, Lease};
+
+// Multipliers of the SplitMix64 finalizer, which spreads owners and packet
+// numbers that differ in few bits over the buckets.
+const OWNER_MIX: u64 = 0x9e3779b97f4a7c15;
+const PACKET_MIX: u64 = 0xbf58476d1ce4e5b9;
+const MIX_SHIFT: u32 = 31;
+
+pub struct LeaseIndex {
+    heads: ChunkSeq[u64],
+    links: ChunkSeq[u64],
+}
+
+fn unlinked(count: u64) -> ChunkSeq[u64] {
+    let mut entries = ChunkSeq::new[u64]();
+    entries.resize(count, NONE);
+    entries
+}
+
+pub fn lease_index(frames: u64) -> LeaseIndex {
+    LeaseIndex { heads: unlinked(frames), links: unlinked(frames) }
+}
+
+pub fn lease_of(state: Frame) -> Option[Lease] {
+    match state {
+        Frame::LeasedTx(id) => Option::Some(id),
+        Frame::Retained(id) => Option::Some(id),
+        _ => Option::None,
+    }
+}
+
+fn bucket(in index: LeaseIndex, lease: Lease) -> u64 {
+    let mixed = (lease.owner *% OWNER_MIX ^ lease.pn) *% PACKET_MIX;
+    let buckets = index.heads.len();
+    if buckets == 0 {
+        return 0;
+    }
+    (mixed ^ (mixed >> MIX_SHIFT)) % buckets
+}
+
+fn first(in index: LeaseIndex, slot: u64) -> u64 {
+    index.heads.try_get(slot).unwrap_or(NONE)
+}
+
+fn after(in index: LeaseIndex, i: u64) -> u64 {
+    index.links.try_get(i).unwrap_or(NONE)
+}
+
+// The frame that holds `lease`, or NONE.
+pub fn leased_frame(in index: LeaseIndex, in frames: ChunkSeq[Frame], lease: Lease) -> u64 {
+    let mut at = first(in index, bucket(in index, lease));
+    for _ in 0..index.links.len() {
+        if at == NONE
+            || lease_of(frames.try_get(at).unwrap_or(Frame::IdleFrame)) == Option::Some(lease)
+        {
+            return at;
+        }
+        at = after(in index, at);
+    }
+    at
+}
+
+// `i` must hold no other lease.
+pub fn add_lease(inout index: LeaseIndex, lease: Lease, i: u64) {
+    let slot = bucket(in index, lease);
+    let head = first(in index, slot);
+    index.links.try_set(i, head);
+    index.heads.try_set(slot, i);
+}
+
+// Unlinks frame `i`, which was added under `lease`.
+pub fn drop_lease(inout index: LeaseIndex, lease: Lease, i: u64) {
+    let slot = bucket(in index, lease);
+    let next = after(in index, i);
+    let mut at = first(in index, slot);
+    if at == i {
+        index.heads.try_set(slot, next);
+        return;
+    }
+    for _ in 0..index.links.len() {
+        if at == NONE {
+            return;
+        }
+        let following = after(in index, at);
+        if following == i {
+            index.links.try_set(at, next);
+            return;
+        }
+        at = following;
+    }
+}

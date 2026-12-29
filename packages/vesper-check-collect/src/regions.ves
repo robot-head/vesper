@@ -111,6 +111,35 @@ use @vesper/check-data::names::{
 };
 use self::boxes::{is, param_type};
 
+const REGION_EFFECT: Str = "Region";
+const TILED_SEQUENCE: Str = "TiledSeq";
+
+// A positive signature, block or expression check needs at least one
+// of these exact symbols. The full walk decides how a symbol is used.
+fn may_use_region(in a: Ast) -> bool {
+    if a.names.lookup(in REGION_BOX_NAME).is_some()
+        || a.names.lookup(in REGION_REF_NAME).is_some()
+        || a.names.lookup(in REGION_SLICE_NAME).is_some()
+        || a.names.lookup(in REGION_SEQ_NAME).is_some()
+        || a.names.lookup(in SLOT_ARENA_NAME).is_some()
+        || a.names.lookup(in NODE_ID_NAME).is_some()
+        || a.names.lookup(in WATERMARK_NAME).is_some()
+        || a.names.lookup(in TILED_SEQUENCE).is_some()
+    {
+        return true;
+    }
+    // Lowering interns Region even for a module with no effects.
+    let Option::Some(region) = a.names.lookup(in REGION_EFFECT) else {
+        return false;
+    };
+    for i in 0..a.effect_nodes.len() {
+        if r_effect(in a, wrapping_u32(i)).name == region.id() {
+            return true;
+        }
+    }
+    false
+}
+
 fn handle_name(in a: Ast, sym: u32) -> bool {
     is(in a, sym, REGION_BOX_NAME)
         || is(in a, sym, REGION_REF_NAME)
@@ -130,7 +159,7 @@ fn effects_use(in a: Ast, e: u32) -> bool {
         .get_or(idx_from_raw[EffectsNode](e), EffectsNode { instances: 0, tail: none() });
     for i in 0..list_len(in a, n.instances) {
         let x = r_effect(in a, list_at(in a, n.instances, i));
-        if is(in a, x.name, "Region") || types_use(in a, x.args) {
+        if is(in a, x.name, REGION_EFFECT) || types_use(in a, x.args) {
             return true;
         }
     }
@@ -154,7 +183,7 @@ fn type_uses(in a: Ast, t: u32) -> bool {
     let n = type_at(in a, t);
     if n.kind == T_NAMED {
         handle_name(in a, n.a)
-            || (is(in a, n.a, "TiledSeq") && list_len(in a, n.b) == 2)
+            || (is(in a, n.a, TILED_SEQUENCE) && list_len(in a, n.b) == 2)
             || types_use(in a, n.b)
     } else if n.kind == T_TUPLE {
         types_use(in a, n.a)
@@ -271,7 +300,7 @@ fn region_marker(in a: Ast, sym: u32) -> bool {
 // region marker.
 pub fn region_block(in a: Ast, e: u32) -> bool {
     let x = expr_at(in a, e);
-    if !is(in a, r_effect(in a, x.a).name, "Region") || list_len(in a, x.e) == 0 {
+    if !is(in a, r_effect(in a, x.a).name, REGION_EFFECT) || list_len(in a, x.e) == 0 {
         return false;
     }
     let ret = a.clauses.get_or(
@@ -297,7 +326,7 @@ fn any_expr(mode: u8, in a: Ast, e: u32) -> bool {
     let x = expr_at(in a, e);
     let k = x.kind;
     if k == X_HANDLE {
-        if mode == USES_EXPR && is(in a, r_effect(in a, x.a).name, "Region") {
+        if mode == USES_EXPR && is(in a, r_effect(in a, x.a).name, REGION_EFFECT) {
             return true;
         }
         if mode == USES_SYNTAX && region_block(in a, e) {
@@ -422,6 +451,9 @@ fn function_uses(in a: Ast, f: u32) -> bool {
 }
 
 pub fn signature_uses_region(in a: Ast) -> bool {
+    if !may_use_region(in a) {
+        return false;
+    }
     for i in 0..a.fns.len() {
         if signature_uses(in a, r_fn(in a, wrapping_u32(i))) {
             return true;
@@ -459,10 +491,13 @@ fn item_at(in a: Ast, i: u64) -> ItemNode {
 
 // `regions::needs_prelude`.
 pub fn needs_region(in a: Ast) -> bool {
+    if !may_use_region(in a) {
+        return false;
+    }
     let mut declares = false;
     for i in 0..a.m_items.len() {
         let it = item_at(in a, i);
-        if it.kind == I_EFFECT && is(in a, r_effect_decl(in a, it.node).name, "Region") {
+        if it.kind == I_EFFECT && is(in a, r_effect_decl(in a, it.node).name, REGION_EFFECT) {
             declares = true;
         }
     }
@@ -534,6 +569,25 @@ pub fn needs_region(in a: Ast) -> bool {
         }
     }
     false
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_region_gate_preserves_handle_types_and_tiled_arity() -> bool {
+        let ordinary = lower_source(in "fn f(x: u64) -> u64 { x }").ast;
+        let called = lower_source(in "fn Region() {}").ast;
+        let field = lower_source(in "struct Holder { value: Option[RegionRef[r, u64]] }").ast;
+        let single = lower_source(in "fn f(x: TiledSeq[u64]) {}").ast;
+        let tiled = lower_source(in "fn f(x: TiledSeq[u64, u32]) {}").ast;
+        let region = lower_source(in "fn f() eff [Region] {}").ast;
+        !may_use_region(in ordinary)
+            && !needs_region(in called)
+            && needs_region(in field)
+            && !needs_region(in single)
+            && needs_region(in tiled)
+            && signature_uses_region(in region)
+    }
 }
 
 // The world's Region effect is built in when its operation order matches.

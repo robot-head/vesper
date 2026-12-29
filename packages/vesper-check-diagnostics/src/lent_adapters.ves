@@ -21,6 +21,7 @@ use @vesper/ast::{
     FieldNode,
     FnNode,
     GenericNode,
+    PAT_CONSTRUCTOR,
     ParamNode,
     PatNode,
     SUBSET_REFINEMENT_TYPE_NAME,
@@ -41,12 +42,19 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/check-collect::name_text;
+use @vesper/check-core-typing::exprs::{first_span, index_spans};
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_count, slot_row};
+use @vesper/check-data::util::u64_at;
+use self::pact_ast::type_mentions_sym;
 
 const EX_STRUCT: u8 = 4;
 const EX_ASSIGN: u8 = 12;
 const EX_CLOSURE: u8 = 15;
 const STMT_LET: u8 = 1;
+const PAT_WILD: u8 = 1;
 const PAT_BIND: u8 = 2;
+// `PatNode::c` of a constructor pattern that names its fields.
+const NAMED_FIELDS: u32 = 1;
 const TYPE_FUNCTION: u8 = 3;
 // The usage mode of a `copy fn` type and of a `copy struct`.
 const MODE_COPY: u8 = 0;
@@ -77,20 +85,20 @@ struct Literal {
     lent: ChunkSeq[u32],
 }
 
-fn word(in words: ChunkSeq[u32], i: u64) -> u32 {
+fn word(in words: Slice[u32], i: u64) -> u32 {
     words.try_get(i).unwrap_or(none())
 }
 
 fn holds(in words: ChunkSeq[u32], value: u32) -> bool {
     for i in 0..words.len() {
-        if word(in words, i) == value {
+        if word(in words.as_slice(), i) == value {
             return true;
         }
     }
     false
 }
 
-fn set_expr(inout a: Ast, id: u32, node: ExprNode) {
+fn set_expr(inout a.{exprs}: Ast, id: u32, node: ExprNode) {
     let stored = a.exprs.set(idx_from_raw[ExprNode](id), node);
 }
 
@@ -113,41 +121,134 @@ fn param_at(in a: Ast, id: u32) -> ParamNode {
     )
 }
 
+fn lent_callback(in a: Ast, param: ParamNode) -> bool {
+    if param.pass == PASS_SINK {
+        return false;
+    }
+    let ty = type_at(in a, param.ty);
+    ty.kind == TYPE_FUNCTION && ty.d != widen_u32(MODE_COPY)
+}
+
 // The lent callback parameter `name` of `f`, or NONE.
 fn callback_param(in a: Ast, f: FnNode, name: u32) -> u32 {
     for i in 0..list_len(in a, f.params) {
         let id = list_at(in a, f.params, i);
         let param = param_at(in a, id);
-        if param.name == name && param.pass != PASS_SINK {
-            let ty = type_at(in a, param.ty);
-            if ty.kind == TYPE_FUNCTION && ty.d != widen_u32(MODE_COPY) {
-                return id;
-            }
+        if param.name == name && lent_callback(in a, param) {
+            return id;
         }
     }
     none()
 }
 
-// Whether `f` binds `name` `count` times, by a pattern or a closure parameter.
-fn bound_times(in a: Ast, f: FnNode, name: u32, count: u64) -> bool {
-    let mut found: u64 = 0;
-    for i in 0..a.pats.len() {
-        let pat = pat_at(in a, wrapping_u32(i));
-        if pat.kind == PAT_BIND && pat.a == name && pat.start >= f.start && pat.end <= f.end {
-            found = found +% 1;
-        }
-    }
-    for i in 0..a.exprs.len() {
-        let node = expr_at(in a, wrapping_u32(i));
-        if node.kind == EX_CLOSURE && inside(node, f) {
-            for k in 0..list_len(in a, node.a) {
-                if param_at(in a, list_at(in a, node.a, k)).name == name {
-                    found = found +% 1;
+copy struct Binding {
+    name: u32,
+    start: u32,
+    end: u32,
+    previous: Option[u64],
+}
+
+struct Bindings {
+    heads: RowSlots,
+    rows: ChunkSeq[Binding],
+    patterns: u64,
+}
+
+fn empty_bindings() -> Bindings {
+    Bindings { heads: empty_slots(0), rows: ChunkSeq::new[Binding](), patterns: 0 }
+}
+
+// The last slot collects incomplete names and symbols added by rewrites.
+// Compare the actual name as well as its bucket.
+fn binding_slot(in bindings: Bindings, name: u32) -> u64 {
+    let id = widen_u64(name);
+    let extra = slot_count(in bindings.heads) -% 1;
+    if id < extra { id } else { extra }
+}
+
+fn add_binding(inout bindings: Bindings, name: u32, start: u32, end: u32) {
+    let bucket = binding_slot(in bindings, name);
+    let previous = slot_row(in bindings.heads, bucket);
+    set_slot(inout bindings.heads, bucket, bindings.rows.len());
+    bindings.rows.push(Binding { name, start, end, previous });
+}
+
+// Closures keep their parameters and spans throughout adaptation. A
+// retained field can add a pattern, so collect each new tail on demand.
+fn collect_bindings(in a: Ast, inout bindings: Bindings) {
+    if slot_count(in bindings.heads) == 0 {
+        bindings.heads = empty_slots(a.names.len() +% 1);
+        for i in 0..a.exprs.len() {
+            let node = expr_at(in a, wrapping_u32(i));
+            if node.kind == EX_CLOSURE {
+                for k in 0..list_len(in a, node.a) {
+                    let param = param_at(in a, list_at(in a, node.a, k));
+                    add_binding(inout bindings, param.name, node.start, node.end);
                 }
             }
         }
     }
+    for i in bindings.patterns..a.pats.len() {
+        let pat = pat_at(in a, wrapping_u32(i));
+        if pat.kind == PAT_BIND {
+            add_binding(inout bindings, pat.a, pat.start, pat.end);
+        }
+    }
+    bindings.patterns = a.pats.len();
+}
+
+// Whether `f` binds `name` `count` times, by a pattern or a closure parameter.
+fn bound_times(in a: Ast, f: FnNode, name: u32, count: u64, inout bindings: Bindings) -> bool {
+    collect_bindings(in a, inout bindings);
+    let mut found: u64 = 0;
+    let mut row = slot_row(in bindings.heads, binding_slot(in bindings, name));
+    while let Option::Some(i) = row {
+        let Option::Some(binding) = bindings.rows.try_get(i) else {
+            return false;
+        };
+        if binding.name == name && binding.start >= f.start && binding.end <= f.end {
+            found = found +% 1;
+            if found > count {
+                return false;
+            }
+        }
+        row = binding.previous;
+    }
     found == count
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_adapter_bindings_count_closure_shadows_and_new_patterns() -> bool {
+        let mut a = lower_source(in "fn f() { let c = |x: u64| x; } fn g() { let x = 1; }").ast;
+        let Option::Some(f) = a.fns.at(0) else {
+            return false;
+        };
+        let Option::Some(g) = a.fns.at(1) else {
+            return false;
+        };
+        let x = a.names.intern(in "x").id();
+        let mut bindings = empty_bindings();
+        if !bound_times(in a, f, x, 1, inout bindings)
+            || !bound_times(in a, g, x, 1, inout bindings)
+        {
+            return false;
+        }
+        let kept = a.names.intern(in "adapter'kept").id();
+        let _ = a.pats.alloc(PatNode {
+            kind: PAT_BIND,
+            start: f.start,
+            end: f.end,
+            a: kept,
+            b: none(),
+            c: none(),
+        });
+        bound_times(in a, f, kept, 1, inout bindings)
+            && bound_times(in a, g, kept, 0, inout bindings)
+            && bound_times(in a, f, none(), 0, inout bindings)
+            && bound_times(in a, f, x, 1, inout bindings)
+    }
 }
 
 // The struct `name`, unless it is an enum, copy, linear or laid out by hand.
@@ -314,7 +415,13 @@ fn inferred_field(inout a: Ast, adt: AdtNode, ty: u32) -> u32 {
 
 // The literal `value` of `adt`, when it gives each field once and holds a
 // lent callback of `f` in a field of a parameter's type.
-fn adapter_literal(in a: Ast, f: FnNode, adt: AdtNode, value: ExprNode) -> Option[Literal] {
+fn adapter_literal(
+    in a: Ast,
+    f: FnNode,
+    adt: AdtNode,
+    value: ExprNode,
+    inout bindings: Bindings,
+) -> Option[Literal] {
     let count = list_len(in a, value.b) / LITERAL_FIELD_WORDS;
     if count != field_count(in a, adt) {
         return Option::None;
@@ -338,16 +445,23 @@ fn adapter_literal(in a: Ast, f: FnNode, adt: AdtNode, value: ExprNode) -> Optio
         let given = expr_at(in a, id);
         let held = given.kind == EX_NAME
             && callback_param(in a, f, given.a) != none()
-            && bound_times(in a, f, given.a, 0)
+            && bound_times(in a, f, given.a, 0, inout bindings)
             && parameter_position(in a, adt, declared).is_some();
         literal.lent.push(if held { given.a } else { none() });
     }
     for i in 0..literal.lent.len() {
-        if word(in literal.lent, i) != none() {
+        if word(in literal.lent.as_slice(), i) != none() {
             return Option::Some(literal);
         }
     }
     Option::None
+}
+
+// Whether a `let` whose type is `annotation` was written with one: it has none
+// otherwise, or one to infer.
+fn annotated(in a: Ast, annotation: u32) -> bool {
+    let kind = type_at(in a, annotation).kind;
+    annotation != none() && kind != 0 && kind != TYPE_INFER
 }
 
 // The types of the fields that are kept, from the `let`'s annotation: NONE
@@ -362,8 +476,7 @@ fn kept_types(
 ) -> Option[ChunkSeq[u32]] {
     let mut types = ChunkSeq::new[u32]();
     let written = type_at(in a, annotation);
-    // A `let` without a type has none, or one to infer.
-    let annotated = annotation != none() && written.kind != 0 && written.kind != TYPE_INFER;
+    let annotated = annotated(in a, annotation);
     if annotated
         && (written.kind != TYPE_NAMED
             || written.a != adt.name
@@ -372,12 +485,15 @@ fn kept_types(
         return Option::None;
     }
     for i in 0..literal.names.len() {
-        let declared = word(in literal.types, i);
+        let declared = word(in literal.types.as_slice(), i);
         let position = parameter_position(in a, adt, declared);
         let mut ty = none();
-        if word(in literal.lent, i) != none() {
+        if word(in literal.lent.as_slice(), i) != none() {
             if annotated {
-                let callback = param_at(in a, callback_param(in a, f, word(in literal.lent, i)));
+                let callback = param_at(
+                    in a,
+                    callback_param(in a, f, word(in literal.lent.as_slice(), i)),
+                );
                 let argument = list_at(in a, written.b, position.unwrap_or(0));
                 if !ast_types_equal(in a, argument, callback.ty) {
                     return Option::None;
@@ -401,6 +517,80 @@ fn kept_types(
     Option::Some(types)
 }
 
+// Whether two kept fields have types that name one parameter of `adt`, so that
+// the value of each must fit the other's. Not when a kept field names the
+// parameter of a callback's type.
+fn related_fields(in a: Ast, adt: AdtNode, in literal: Literal) -> bool {
+    let mut related = false;
+    for g in 0..list_len(in a, adt.generics) {
+        let id = idx_from_raw[GenericNode](list_at(in a, adt.generics, g));
+        let Option::Some(generic) = a.generics.get(id) else {
+            continue;
+        };
+        let mut kept: u64 = 0;
+        let mut held = false;
+        for i in 0..literal.names.len() {
+            if !type_mentions_sym(in a, word(in literal.types, i), generic.name) {
+                continue;
+            }
+            if word(in literal.lent, i) == none() {
+                kept = kept +% 1;
+            } else {
+                held = true;
+            }
+        }
+        if held && kept != 0 {
+            return false;
+        }
+        related = related || kept > 1;
+    }
+    related
+}
+
+// The pattern that takes the kept fields out of the literal `value` of `adt`,
+// whose callbacks are replaced by unit.
+fn fields_pattern(
+    inout a: Ast,
+    adt: AdtNode,
+    adapter: PatNode,
+    value: ExprNode,
+    in literal: Literal,
+) -> u32 {
+    let mut fields = ChunkSeq::new[u32]();
+    for i in 0..literal.names.len() {
+        let name = word(in literal.names, i);
+        let at = expr_at(in a, word(in literal.values, i));
+        let mut field = PatNode {
+            kind: PAT_WILD,
+            start: at.start,
+            end: at.end,
+            a: none(),
+            b: adapter.b,
+            c: adapter.c,
+        };
+        if word(in literal.lent, i) == none() {
+            field.kind = PAT_BIND;
+            field.a = field_binding(inout a, adapter.a, name);
+        }
+        fields.push(name);
+        fields.push(a.pats.alloc(field).raw());
+    }
+    let mark = a.list_mark();
+    for part in fields.as_slice() {
+        a.list_word(part);
+    }
+    let list = a.finish_list(mark);
+    a.pats.alloc(PatNode {
+        kind: PAT_CONSTRUCTOR,
+        start: value.start,
+        end: value.end,
+        a: adt.name,
+        b: list,
+        c: NAMED_FIELDS,
+    })
+        .raw()
+}
+
 // The block whose statements hold `stmt`, or NONE.
 fn block_of(in a: Ast, stmt: u32) -> u32 {
     for i in 0..a.exprs.len() {
@@ -416,9 +606,47 @@ fn block_of(in a: Ast, stmt: u32) -> u32 {
     none()
 }
 
-// The field read whose record is the expression `id`, or NONE.
-fn field_of(in a: Ast, id: u32) -> u32 {
-    for i in 0..a.exprs.len() {
+// A module's escape findings and the two lookups each use needs. Build
+// them only if a candidate adapter has a use.
+struct Findings {
+    rows: ChunkSeq[u64],
+    fields: ChunkSeq[u32],
+    writes: ChunkSeq[bool],
+}
+
+fn new_findings() -> Findings {
+    Findings {
+        rows: ChunkSeq::new[u64](),
+        fields: ChunkSeq::new[u32](),
+        writes: ChunkSeq::new[bool](),
+    }
+}
+
+fn index_accesses(in a: Ast, inout findings.{fields, writes}: Findings) {
+    let count = a.exprs.len();
+    findings.fields.resize(count, none());
+    findings.writes.resize(count, false);
+    // The first field in arena order is the one field_of selects.
+    for back in 0..count {
+        let i = count -% 1 -% back;
+        let node = expr_at(in a, wrapping_u32(i));
+        if node.kind == EX_FIELD {
+            let _ = findings.fields.try_set(widen_u64(node.a), wrapping_u32(i));
+        } else if node.kind == EX_ASSIGN {
+            let _ = findings.writes.try_set(widen_u64(node.b), true);
+        }
+    }
+}
+
+// Adaptation never adds field reads or changes assignment targets. A
+// field may have become a name, so if a record was shared, continue the
+// search after the replaced field.
+fn field_of(in a: Ast, in findings: Findings, id: u32) -> u32 {
+    let first = findings.fields.try_get(widen_u64(id)).unwrap_or(none());
+    if first == none() || expr_at(in a, first).kind == EX_FIELD {
+        return first;
+    }
+    for i in (widen_u64(first) +% 1)..a.exprs.len() {
         let node = expr_at(in a, wrapping_u32(i));
         if node.kind == EX_FIELD && node.a == id {
             return wrapping_u32(i);
@@ -427,27 +655,30 @@ fn field_of(in a: Ast, id: u32) -> u32 {
     none()
 }
 
-fn assigned(in a: Ast, place: u32) -> bool {
-    for i in 0..a.exprs.len() {
-        let node = expr_at(in a, wrapping_u32(i));
-        if node.kind == EX_ASSIGN && node.b == place {
-            return true;
-        }
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_adapter_field_accesses_preserve_chains_and_escapes() -> bool {
+        let src = "struct Hold[F] { cb: F } fn chain(g: fn()) { let a = Hold { cb: g }; let b = Hold { cb: a.cb }; (b.cb)(); (a.cb)(); } fn bad(h: fn()) { let mut c = Hold { cb: h }; c.cb = h; let d = c; }";
+        let a = lower_source(in src).ast;
+        let Option::Some(result) = lent_adapter_module(in a) else {
+            return false;
+        };
+        result.findings.len() == 2 *% FINDING_WORDS
     }
-    false
 }
 
 // Whether a method of `adt` has the name of a field that holds a callback,
 // so `w.f(..)` would be the method.
 fn method_named(in a: Ast, adt: AdtNode, in literal: Literal) -> bool {
     for i in 0..literal.names.len() {
-        if word(in literal.lent, i) == none() {
+        if word(in literal.lent.as_slice(), i) == none() {
             continue;
         }
         let mut text = String::new();
         text.push_str(in name_text(in a, adt.name).as_str());
         text.push_str(in "::");
-        text.push_str(in name_text(in a, word(in literal.names, i)).as_str());
+        text.push_str(in name_text(in a, word(in literal.names.as_slice(), i)).as_str());
         if let Option::Some(method) = a.names.lookup(in text.as_str()) {
             for k in 0..a.fns.len() {
                 if let Option::Some(f) = a.fns.at(k) {
@@ -469,9 +700,97 @@ fn field_binding(inout a: Ast, adapter: u32, field: u32) -> u32 {
     a.names.intern(in text.as_str()).id()
 }
 
+// Every expression that can be a name during adaptation. A field can
+// become a name, and each rewrite keeps the original expression's span.
+struct UseSites {
+    scanned: bool,
+    ids: ChunkSeq[u32],
+    latest_start: ChunkSeq[u32],
+    earliest_end: ChunkSeq[u32],
+}
+
+fn empty_uses() -> UseSites {
+    UseSites {
+        scanned: false,
+        ids: ChunkSeq::new[u32](),
+        latest_start: ChunkSeq::new[u32](),
+        earliest_end: ChunkSeq::new[u32](),
+    }
+}
+
+// Keep expression order even for spans out of source order. A prefix
+// maximum and suffix minimum let a query skip only proven misses.
+fn index_uses(in a: Ast, inout uses.{earliest_end, ids, latest_start}: UseSites) {
+    let mut latest: u32 = 0;
+    for i in 0..a.exprs.len() {
+        let id = wrapping_u32(i);
+        let Option::Some(node) = a.exprs.at(i) else {
+            continue;
+        };
+        if node.kind == EX_NAME || node.kind == EX_FIELD {
+            if node.start > latest {
+                latest = node.start;
+            }
+            uses.ids.push(id);
+            uses.latest_start.push(latest);
+            uses.earliest_end.push(node.end);
+        }
+    }
+    let mut earliest = none();
+    for offset in 0..uses.ids.len() {
+        let i = uses.ids.len() -% 1 -% offset;
+        let end = word(in uses.earliest_end.as_slice(), i);
+        if end < earliest {
+            earliest = end;
+        }
+        let _ = uses.earliest_end.try_set(i, earliest);
+    }
+}
+
+fn first_use(in starts: Slice[u32], start: u32) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = starts.len();
+    while low < high {
+        let middle = low +% (high -% low) / 2;
+        if word(in starts, middle) < start {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_adapter_uses_include_rewritten_fields_in_expression_order() -> bool {
+        let a = lower_source(in "fn f() { a.b; c; } fn g() { d; }").ast;
+        let mut uses = empty_uses();
+        index_uses(in a, inout uses);
+        if uses.ids.len() != 4 {
+            return false;
+        }
+        let field = expr_at(in a, word(in uses.ids.as_slice(), 1));
+        let last = expr_at(in a, word(in uses.ids.as_slice(), 3));
+        field.kind == EX_FIELD
+            && first_use(in uses.latest_start.as_slice(), field.start) == 0
+            && first_use(in uses.latest_start.as_slice(), last.start) == 3
+            && first_use(in uses.latest_start.as_slice(), last.end) == 4
+            && word(in uses.earliest_end.as_slice(), 1) == field.end
+    }
+}
+
 // Rewrites the `let` statement `stmt` of `f`, when it binds an adapter.
 // Returns whether it did; a use that lets the callback leave is a finding.
-fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> bool {
+fn adapt(
+    inout a: Ast,
+    f: FnNode,
+    id: u32,
+    inout findings: Findings,
+    inout bindings: Bindings,
+    inout uses: UseSites,
+) -> bool {
     let stmt = stmt_at(in a, id);
     let pat = pat_at(in a, stmt.pat);
     let value = expr_at(in a, stmt.value);
@@ -486,26 +805,54 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         Option::Some(found) => found,
         Option::None => return false,
     };
-    let literal = match adapter_literal(in a, f, adt, value) {
+    let literal = match adapter_literal(in a, f, adt, value, inout bindings) {
         Option::Some(found) => found,
         Option::None => return false,
     };
     let adapter = pat.a;
     let block = block_of(in a, id);
-    if block == none() || !bound_times(in a, f, adapter, 1) || method_named(in a, adt, in literal) {
+    if block == none()
+        || !bound_times(in a, f, adapter, 1, inout bindings)
+        || method_named(in a, adt, in literal)
+    {
         return false;
     }
     let Option::Some(types) = kept_types(inout a, f, adt, stmt.ty, in literal) else {
         return false;
     };
+    // Fields that share a parameter keep the literal, which holds them to one
+    // type. A written type already gives each its own.
+    let whole = related_fields(in a, adt, in literal) && !annotated(in a, stmt.ty);
     let scope = expr_at(in a, block);
     // Each use of the adapter: the field read and the field's position.
     let mut reads = ChunkSeq::new[u32]();
     let mut fields = ChunkSeq::new[u32]();
-    let before = findings.len();
-    for i in 0..a.exprs.len() {
-        let use_id = wrapping_u32(i);
-        let node = expr_at(in a, use_id);
+    let before = findings.rows.len();
+    // The first adapter only needs a scan. Build the index when another
+    // adapter needs the same walk, after any rewrites by the first one.
+    let indexed = uses.scanned;
+    if indexed && uses.ids.is_empty() {
+        index_uses(in a, inout uses);
+    }
+    uses.scanned = true;
+    let first = first_use(in uses.latest_start.as_slice(), value.end);
+    let limit = if indexed {
+        uses.ids.len()
+    } else {
+        a.exprs.len()
+    };
+    for i in first..limit {
+        let use_id = if indexed {
+            if word(in uses.earliest_end.as_slice(), i) > scope.end {
+                break;
+            }
+            word(in uses.ids.as_slice(), i)
+        } else {
+            wrapping_u32(i)
+        };
+        let Option::Some(node) = a.exprs.at(widen_u64(use_id)) else {
+            continue;
+        };
         if node.kind != EX_NAME
             || node.a != adapter
             || node.start < value.end
@@ -513,12 +860,15 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         {
             continue;
         }
-        let read = field_of(in a, use_id);
+        if findings.fields.is_empty() {
+            index_accesses(in a, inout findings);
+        }
+        let read = field_of(in a, in findings, use_id);
         let mut position = none();
         if read != none() {
             let field = expr_at(in a, read).b;
             for k in 0..literal.names.len() {
-                if word(in literal.names, k) == field {
+                if word(in literal.names.as_slice(), k) == field {
                     position = wrapping_u32(k);
                 }
             }
@@ -526,16 +876,16 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         let mut leaves = position == none();
         let mut held = none();
         if !leaves {
-            held = word(in literal.lent, widen_u64(position));
-            leaves = held != none() && assigned(in a, read);
+            held = word(in literal.lent.as_slice(), widen_u64(position));
+            leaves = held != none() && findings.writes.try_get(widen_u64(read)).unwrap_or(false);
         }
         if leaves {
-            findings.push(widen_u64(node.start));
-            findings.push(widen_u64(node.end));
-            findings.push(widen_u64(adapter));
+            findings.rows.push(widen_u64(node.start));
+            findings.rows.push(widen_u64(node.end));
+            findings.rows.push(widen_u64(adapter));
             for k in 0..literal.lent.len() {
-                if word(in literal.lent, k) != none() {
-                    findings.push(widen_u64(word(in literal.lent, k)));
+                if word(in literal.lent.as_slice(), k) != none() {
+                    findings.rows.push(widen_u64(word(in literal.lent.as_slice(), k)));
                     break;
                 }
             }
@@ -544,16 +894,16 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         reads.push(read);
         fields.push(position);
     }
-    if findings.len() != before {
+    if findings.rows.len() != before {
         return false;
     }
     for i in 0..reads.len() {
-        let read = word(in reads, i);
-        let position = widen_u64(word(in fields, i));
+        let read = word(in reads.as_slice(), i);
+        let position = widen_u64(word(in fields.as_slice(), i));
         let place = expr_at(in a, read);
-        let mut name = word(in literal.lent, position);
+        let mut name = word(in literal.lent.as_slice(), position);
         if name == none() {
-            name = field_binding(inout a, adapter, word(in literal.names, position));
+            name = field_binding(inout a, adapter, word(in literal.names.as_slice(), position));
         }
         let mut named = expr_at(in a, place.a);
         named.a = name;
@@ -569,13 +919,19 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
             kept.push(other);
             continue;
         }
+        if whole {
+            let mut taken = stmt;
+            taken.pat = fields_pattern(inout a, adt, pat, value, in literal);
+            kept.push(a.stmts.alloc(taken).raw());
+            continue;
+        }
         for i in 0..literal.names.len() {
-            if word(in literal.lent, i) != none() {
+            if word(in literal.lent.as_slice(), i) != none() {
                 continue;
             }
-            let given = word(in literal.values, i);
+            let given = word(in literal.values.as_slice(), i);
             let at = expr_at(in a, given);
-            let name = field_binding(inout a, adapter, word(in literal.names, i));
+            let name = field_binding(inout a, adapter, word(in literal.names.as_slice(), i));
             let bound = a.pats.alloc(PatNode {
                 kind: PAT_BIND,
                 start: at.start,
@@ -590,7 +946,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
                     StmtNode {
                         kind: STMT_LET,
                         pat: bound,
-                        ty: word(in types, i),
+                        ty: word(in types.as_slice(), i),
                         value: given,
                         mutable: stmt.mutable,
                     },
@@ -600,20 +956,23 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         }
     }
     for i in 0..kept.len() {
-        a.list_word(word(in kept, i));
+        a.list_word(word(in kept.as_slice(), i));
     }
     let mut body = scope;
     body.a = a.finish_list(mark);
     set_expr(inout a, block, body);
-    // Nothing reads the literal or the callbacks it held any more.
+    // Nothing reads the callbacks that the literal held any more, or the literal
+    // itself unless its fields are taken out of it.
     for i in 0..literal.lent.len() {
-        if word(in literal.lent, i) != none() {
-            let given = word(in literal.values, i);
+        if word(in literal.lent.as_slice(), i) != none() {
+            let given = word(in literal.values.as_slice(), i);
             let at = expr_at(in a, given);
             set_expr(inout a, given, unit(at));
         }
     }
-    set_expr(inout a, stmt.value, unit(value));
+    if !whole {
+        set_expr(inout a, stmt.value, unit(value));
+    }
     let mut gone = stmt;
     gone.kind = 0;
     let dropped = a.stmts.set(idx_from_raw[StmtNode](id), gone);
@@ -634,36 +993,113 @@ fn unit(node: ExprNode) -> ExprNode {
     }
 }
 
+const SPAN_WIDTH: u64 = 2;
+const END_OF_CHAIN: u64 = 18446744073709551615;
+
+struct AdapterSites {
+    function: FnNode,
+    statements: ChunkSeq[u32],
+}
+
+// Rewriting a field read can expose a callback in a later literal, but
+// never creates a struct literal at an existing statement. Keep all such
+// lets in statement order for each enclosing function that lends.
+fn adapter_sites(in a: Ast) -> ChunkSeq[AdapterSites] {
+    let mut groups = ChunkSeq::new[AdapterSites]();
+    let mut spans = ChunkSeq::new[u64]();
+    for f in a.fns.items.as_slice() {
+        for i in 0..list_len(in a, f.params) {
+            let p = param_at(in a, list_at(in a, f.params, i));
+            if lent_callback(in a, p) {
+                groups.push(AdapterSites { function: f, statements: ChunkSeq::new[u32]() });
+                spans.push(widen_u64(f.start));
+                // Index the inclusive end too, for an empty span at f.end.
+                spans.push(widen_u64(f.end) +% 1);
+                break;
+            }
+        }
+    }
+    if groups.is_empty() {
+        return groups;
+    }
+    let index = index_spans(in spans, SPAN_WIDTH);
+    let mut any = false;
+    for i in 0..a.stmts.len() {
+        let id = wrapping_u32(i);
+        let stmt = stmt_at(in a, id);
+        if stmt.kind != STMT_LET || pat_at(in a, stmt.pat).kind != PAT_BIND {
+            continue;
+        }
+        let value = expr_at(in a, stmt.value);
+        if value.kind != EX_STRUCT {
+            continue;
+        }
+        let mut link = first_span(in index, widen_u64(value.start));
+        while link != END_OF_CHAIN {
+            let owner = u64_at(in index.offsets, link) / SPAN_WIDTH;
+            link = u64_at(in index.links, link);
+            if let Option::Some(group) = groups.try_get_mut(owner) {
+                if inside(value, group.function) {
+                    group.statements.push(id);
+                    any = true;
+                }
+            }
+        }
+    }
+    if any {
+        groups
+    } else {
+        ChunkSeq::new[AdapterSites]()
+    }
+}
+
 // `a` with each adapter of a lent callback written as the callback and the
 // other fields' bindings. None when `a` holds no such adapter.
 pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
+    let groups = adapter_sites(in a);
+    if groups.is_empty() {
+        return Option::None;
+    }
     let mut module = ast_clone_in_heap(in a);
-    let mut findings = ChunkSeq::new[u64]();
+    let mut findings = new_findings();
     let mut changed = false;
-    for k in 0..a.fns.len() {
-        let f = match a.fns.at(k) {
-            Option::Some(found) => found,
-            Option::None => continue,
-        };
-        let mut lends = false;
-        for i in 0..list_len(in a, f.params) {
-            if callback_param(in a, f, param_at(in a, list_at(in a, f.params, i)).name) != none() {
-                lends = true;
-            }
-        }
-        if !lends {
-            continue;
-        }
-        // In statement order, so an adapter over another adapter's callback
-        // follows it.
-        for i in 0..a.stmts.len() {
-            if adapt(inout module, f, wrapping_u32(i), inout findings) {
+    let mut bindings = empty_bindings();
+    let mut uses = empty_uses();
+    for group in groups.as_slice() {
+        for id in group.statements.as_slice() {
+            if adapt(inout module, group.function, id, inout findings, inout bindings, inout uses) {
                 changed = true;
             }
         }
     }
-    if !changed && findings.is_empty() {
+    if !changed && findings.rows.is_empty() {
         return Option::None;
     }
+    let Findings { rows: findings, fields: _, writes: _ } = findings;
     Option::Some(Adaptation { module, findings })
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_adapter_sites_keep_chains_in_their_own_function() -> bool {
+        let src = "struct Hold[F] { f: F } fn first(g: fn()) { let a = Hold { f: g }; let b = Hold { f: a.f }; (b.f)(); } fn plain() { let d = Hold { f: 1 }; } fn last(h: fn()) { let c = Hold { f: h }; (c.f)(); }";
+        let a = lower_source(in src).ast;
+        let groups = adapter_sites(in a);
+        let Option::Some(first) = groups.try_get(0) else {
+            return false;
+        };
+        let Option::Some(last) = groups.try_get(1) else {
+            return false;
+        };
+        let Option::Some(adapted) = lent_adapter_module(in a) else {
+            return false;
+        };
+        groups.len() == 2
+            && first.statements.len() == 2
+            && word(in first.statements.as_slice(), 0) < word(in first.statements.as_slice(), 1)
+            && last.statements.len() == 1
+            && word(in first.statements.as_slice(), 1) < word(in last.statements.as_slice(), 0)
+            && adapted.findings.is_empty()
+    }
 }

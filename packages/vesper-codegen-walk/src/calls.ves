@@ -984,6 +984,13 @@ const JUMP_ARGS_AT: u64 = 2;
 // to the join it is the parameter of passes one, or a callee returns such a
 // choice (@vesper/codegen-scalar `closure_choices`, which the planner
 // expands).
+fn op_s(in ops_s: Slice[u64], i: u64) -> u64 {
+    match ops_s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
 fn chosen_closure(
     in d: Calls,
     in p: Program,
@@ -1001,6 +1008,7 @@ fn chosen_closure(
     if static_function(in d, in p, in t, f, in defs, in locals, v) != 0 {
         return true;
     }
+    let ops_s = p.ops.as_slice();
     let ii = defs.maker(in p, f, v);
     if ii != NO_INST {
         let inst = p.inst(ii);
@@ -1022,7 +1030,7 @@ fn chosen_closure(
                         g,
                         in defs,
                         in none,
-                        p.op(row.ta),
+                        op_s(in ops_s, row.ta),
                         inc(depth),
                     ) {
                         return false;
@@ -1032,27 +1040,34 @@ fn chosen_closure(
             }
             return found;
         }
-        if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
+        if inst.op != Op::Read || p.path(op_s(in ops_s, inc(inst.a))).n != 0 {
             return false;
         }
-        let once = defs.once(in p, f, p.op(inst.a));
+        let once = defs.once(in p, f, op_s(in ops_s, inst.a));
         return once != NONE64
             && chosen_closure(in d, in p, in t, f, in defs, in locals, once, inc(depth));
     }
+    let blocks_s = p.blocks.as_slice();
     for bi in 0..f.bc {
-        let ha = p.block(add(f.b0, bi)).ha;
-        let params = add(add(ha, 3), p.op(inc(ha)) *% 2);
-        for k in 0..p.op(params) {
-            if p.op(add(inc(params), k)) != v {
+        let ha = match blocks_s.try_get(add(f.b0, bi)) {
+            Option::Some(r) => r.ha,
+            Option::None => continue,
+        };
+        let params = add(add(ha, 3), op_s(in ops_s, inc(ha)) *% 2);
+        for k in 0..op_s(in ops_s, params) {
+            if op_s(in ops_s, add(inc(params), k)) != v {
                 continue;
             }
             let mut found = false;
             for from in 0..f.bc {
-                let row = p.block(add(f.b0, from));
-                if row.term != Term::Jump || p.op(row.ta) != bi {
+                let row = match blocks_s.try_get(add(f.b0, from)) {
+                    Option::Some(r) => r,
+                    Option::None => continue,
+                };
+                if row.term != Term::Jump || op_s(in ops_s, row.ta) != bi {
                     continue;
                 }
-                let passed = p.op(add(add(row.ta, JUMP_ARGS_AT), k));
+                let passed = op_s(in ops_s, add(add(row.ta, JUMP_ARGS_AT), k));
                 if !chosen_closure(in d, in p, in t, f, in defs, in locals, passed, inc(depth)) {
                     return false;
                 }
@@ -1237,7 +1252,7 @@ fn inline_call_word(
     if !specialized(inout t, in names, in wd, k, in f) {
         return NO_CALLEE;
     }
-    let handler_inline = handler_inline_row(in t, in names, k, f.row);
+    let handler_inline = handler_inline_row(in t, in names, in wd, k, f.row);
     let fn_inline = inline_function_param(inout t, in names, in wd, k, in f);
     // The parameters of a callee expanded for its row, `Fail` beside `Isa[..]`
     // included, may stay in the caller's storage.
@@ -1577,7 +1592,14 @@ fn plain_call(
     let subst = vars.vars();
     let mut inst = ivars_new();
     let site = d.call_row(s0, s1);
-    for j in 0..w(site.pair_count) {
+    // A callee without generics, such as a copy that took the function that
+    // was its effect row, has none for the row to bind.
+    let pairs = if info.generic_count == 0 {
+        0
+    } else {
+        w(site.pair_count)
+    };
+    for j in 0..pairs {
         let at = add(w(site.pair_start), j);
         let ty = substitute(inout t, d.pair_ty(at), in subst);
         inst.insert(in names, d.pair_key(at), ty);
@@ -1911,8 +1933,8 @@ fn value_word(
 
 // `Codegen::dyn_call_word` of src/dyn_trait/native.rs: the callee word of a
 // call of vtable stub `callee`: `DYN_CALL` and its slot when the body hook
-// can emit the call (a boxed receiver, scalar `in` arguments and a scalar
-// result, no handler effect), with `DYN_SINK` for a receiver passed `sink`,
+// can emit the call (a boxed receiver, `in` arguments that are scalars or
+// plain or owning aggregates, a scalar or aggregate result, no handler effect), with `DYN_SINK` for a receiver passed `sink`,
 // and `FAIL_CALL` and `STATUS_CALL` for a method that only fails, as a
 // direct call of a `fail_only` callee has them.
 fn dyn_call_word(
@@ -1974,7 +1996,8 @@ fn dyn_call_word(
                 flags |= DYN_SINK;
             }
         } else if pass != PASS_IN
-            || !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
+            || (!scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
+                && !by_value_aggregate(inout ls, inout t, inout names, in wd, k, b, param, PASS_IN))
         {
             return NO_CALLEE;
         }

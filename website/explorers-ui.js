@@ -1,7 +1,7 @@
 // Interactive Workbenches: Hygienic Macro Stepper, Multi-Target SIMD Compiler Explorer & Arena/Layout Lab.
 import { traceProgram } from './vesper-trace.js';
 import { lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from './compiler-explorer.js';
-import { computeStructLayout, renderArenaByteSlab, renderStructByteBar } from './layout-explorer.js';
+import { computeStructLayout, describeLayout, renderArenaByteSlab, renderStructByteBar } from './layout-explorer.js';
 import { MACRO_PRESETS, SIMD_PRESET, mountProjectionExplorer, mountEffectRouterExplorer } from './explorers-extra.js';
 
 const TRANSPORT_PATHS = {
@@ -411,24 +411,25 @@ function mountMemoryArenaExplorer(host) {
 
   const LAYOUT_PRESETS = [
     {
-      label: '1. Standard aligned struct (24 B, 10 B pad)',
+      label: '1. Struct of scalars (32 B)',
       source: 'struct PacketMeta { flag: u8, seq: u64, tag: u8, crc: u32 }',
       st: { name: 'PacketMeta', mode: 'copy', tiled: null, fields: [
         { name: 'flag', ty: 'u8' }, { name: 'seq', ty: 'u64' }, { name: 'tag', ty: 'u8' }, { name: 'crc', ty: 'u32' },
       ] },
-      note: 'Natural alignment inserts 7 B before `seq: u64` and 3 B before `crc: u32` -> 24 B total (2 structs per 64 B L1 line).',
+      note: 'Every scalar field takes 8 B, so there is no padding and field order does not change the size (2 structs per 64 B L1 line).',
     },
     {
-      label: '2. Reordered dense fields (16 B, 2 B pad)',
-      source: 'struct PacketDense { seq: u64, crc: u32, flag: u8, tag: u8 }',
-      st: { name: 'PacketDense', mode: 'copy', tiled: null, fields: [
-        { name: 'seq', ty: 'u64' }, { name: 'crc', ty: 'u32' }, { name: 'flag', ty: 'u8' }, { name: 'tag', ty: 'u8' },
+      label: '2. Nested struct (40 B)',
+      source: 'struct Inner { x: u64, y: u64 } struct Outer { a: u8, b: u32, c: Inner, d: bool }',
+      st: { name: 'Outer', mode: 'copy', tiled: null, fields: [
+        { name: 'a', ty: 'u8' }, { name: 'b', ty: 'u32' }, { name: 'c', ty: 'Inner' }, { name: 'd', ty: 'bool' },
       ] },
-      note: 'Ordering 8 B -> 4 B -> 1 B -> 1 B shrinks the same fields from 24 B to 16 B (4 structs per 64 B L1 line, 2x cache density).',
+      decls: { structs: [{ name: 'Inner', fields: [{ name: 'x', ty: 'u64' }, { name: 'y', ty: 'u64' }] }] },
+      note: 'A nested struct is stored inline at its own size: `c: Inner` takes 16 B.',
     },
     {
-      label: '3. wire copy struct header (14 B, 0 pad)',
-      source: 'wire copy struct WireFrame { flag: u8, seq: u64be, tag: u8, crc: u32be }',
+      label: '3. wire struct header (14 B, packed)',
+      source: 'wire struct WireFrame { flag: u8, seq: u64be, tag: u8, crc: u32be }',
       st: { name: 'WireFrame', mode: 'copy', tiled: null, fields: [
         { name: 'flag', ty: 'u8' }, { name: 'seq', ty: 'u64be' }, { name: 'tag', ty: 'u8' }, { name: 'crc', ty: 'u32be' },
       ] },
@@ -567,10 +568,10 @@ function mountMemoryArenaExplorer(host) {
       lTabs.append(b);
     });
     const curL = LAYOUT_PRESETS[layoutIdx];
-    const computed = computeStructLayout(curL.st, curL.source);
+    const computed = computeStructLayout(curL.st, curL.source, curL.decls);
     layCard.append(
       lTabs,
-      el('code', 'dbg-fn-name', `${curL.source}  // ${computed.totalSize} B, align ${computed.align} B, pad ${computed.totalPadding} B, ${computed.perCacheLine} / 64 B L1`),
+      el('code', 'dbg-fn-name', `${curL.source}  // ${describeLayout(computed)}`),
       renderStructByteBar(computed),
       rich('div', 'dbg-subtle', curL.note),
     );

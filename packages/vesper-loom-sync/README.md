@@ -24,7 +24,9 @@ downloads grows with the registry: about 80 MB at that size.
 The state directory holds one directory per pinned root, with the trusted TUF
 metadata and the last accepted log head, and a `cache` of tagged HTTP answers.
 The client refuses metadata older than what it holds, and a log that is shorter
-than the remembered head or does not extend it.
+than the remembered head or does not extend it. One run downloads each metadata
+file and log tile once, and reads the metadata again if another run has stored
+newer metadata meanwhile.
 
 ## Test
 

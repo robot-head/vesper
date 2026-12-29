@@ -30,11 +30,13 @@ use @vesper/ast::{
     ItemNode,
     MODE_SPEC_TYPE_NAME,
     ModelUseNode,
+    PRIVATE_METHOD_MARK,
     UseNode,
     VariantNode,
     drop_private_foreign_methods,
     drop_private_methods,
     expr_at,
+    is_private_method,
     list_at,
     list_len,
     none as ast_none,
@@ -851,7 +853,7 @@ fn generic_scopes(inout loader: St, in ast: Ast) {
             generic_names(inout loader, in ast, func.generics);
             let name = tr(inout loader, in ast, func.name);
             scope_put(inout loader, name, first);
-        } else if item_row.kind == 4 {
+        } else if item_row.kind == IMPL_ITEM {
             let impl_node = ast.impls.get_or(
                 idx_from_raw[ImplNode](item_row.node),
                 ImplNode { ty: ast_none(), generics: 0, methods: 0 },
@@ -983,7 +985,42 @@ fn enter_regions(
     }
 }
 
-// The `ItemNode` kinds of a trait and a conformance.
+// Lists the module's private methods, marked, with the program's public
+// names, so a package interface leaves them out.
+fn mark_private_methods(inout loader: St, in ast: Ast) {
+    for i in 0..ast.m_items.len() {
+        let row = item_at(in ast, at32(in ast.m_items, i));
+        if row.kind != IMPL_ITEM {
+            continue;
+        }
+        let block = ast.impls.get_or(
+            idx_from_raw[ImplNode](row.node),
+            ImplNode { ty: ast_none(), generics: 0, methods: 0 },
+        );
+        let owner_name = ast_type_name(in ast, block.ty);
+        if owner_name == ast_none() {
+            continue;
+        }
+        for k in 0..list_len(in ast, block.methods) {
+            let id = list_at(in ast, block.methods, k);
+            if !is_private_method(in ast, id) {
+                continue;
+            }
+            let mut key = String::new();
+            key.push_str(in PRIVATE_METHOD_MARK);
+            let type_sym = tr(inout loader, in ast, owner_name);
+            push_sym(in loader, type_sym, inout key);
+            key.push_str(in "::");
+            let method_name = tr(inout loader, in ast, fn_at(in ast, id).name);
+            push_sym(in loader, method_name, inout key);
+            let marked = intern_str(inout loader, in key);
+            loader.root_public.push(marked);
+        }
+    }
+}
+
+// The `ItemNode` kinds of an inherent `impl`, a trait and a conformance.
+const IMPL_ITEM: u8 = 4;
 const TRAIT_ITEM: u8 = 5;
 const CONFORMANCE_ITEM: u8 = 6;
 
@@ -1160,6 +1197,8 @@ fn assemble_module_bytes_with_buffers(
             Option::None => {},
         }
     }
+    // Before the root package forgets which of its methods are private.
+    mark_private_methods(inout loader, in ast);
     // `m_public` does not list traits or named models; a package's interface
     // names its public ones. They are renamed by now.
     if in_root_package(in loader) || is_generated(in loader, loader.cur_module) {

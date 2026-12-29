@@ -19,8 +19,16 @@ use @vesper/codegen-scalar-emit::HANDLED;
 use @vesper/codegen-scalar-emit::body::{
     DECLINE_BOX_FREESTANDING,
     DECLINE_EMPTY_HEADER_FREESTANDING,
+    DECLINE_EMPTY_HEADER_JIT,
+    DECLINE_EMPTY_HEADER_NO_RUNTIME,
     DECLINE_FREES_FREESTANDING,
+    DECLINE_FREES_NO_RUNTIME,
     DECLINE_GROWS_FREESTANDING,
+    DECLINE_GROWS_NO_RUNTIME,
+    DECLINE_INLINE_CALL,
+    DECLINE_NO_CALLEE,
+    DECLINE_RETURNED_WORDS,
+    DECLINE_TMC,
     NESTED_CALLS_SHIFT,
     emit_body_words_why,
 };
@@ -32,7 +40,7 @@ use @vesper/codegen-scalar::refusals::{
     why_of,
     why_source_at,
 };
-use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new};
+use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new, view_cache_symbols};
 use @vesper/codegen-seq-emit::runtime_args;
 use @vesper/cranelift-native::api::{
     Builder,
@@ -278,10 +286,18 @@ const NOT_PLAIN: Str = "the body hook's plain gate refuses a definition: ";
 const NO_WALK_PROGRAM: Str = "the library IR pipeline refused the program: status ";
 const NO_CALL_WORDS: Str = "the walk's program has no call words for a definition: ";
 const NO_BUILDER: Str = "the function builder could not be made";
-const DECLINED_BODY: Str = "the body hook declined a definition: ";
-// Follows the name: which `DECLINE_*` check of the emitter declined (0: the
-// body error or none).
-const DECLINED_WHY: Str = ": emit check ";
+const DECLINED_BODY: Str = "the native build does not support this definition yet: ";
+// Follows the name and what is unsupported: the emitter's `DECLINE_*` check,
+// or for a body error the plan word it stopped at, for a bug report.
+const CHECK_OPEN: Str = " (emit check ";
+const CHECK_CLOSE: Str = ")";
+// What each `DECLINE_*` check stands for.
+const RETURN_UNSUPPORTED: Str = "the way it returns its value";
+const NO_CODE_FOR_CALL: Str = "it calls something the native build has no code for";
+const EXPANSION_UNSUPPORTED: Str = "one of its calls cannot be expanded in place";
+const LOOP_UNSUPPORTED: Str = "its recursion cannot be turned into a loop";
+const RUNTIME_MISSING: Str = "it needs the sequence runtime, which this build does not provide";
+const OPERATION_UNSUPPORTED: Str = "one of its operations";
 // Precedes the definition the emitter declined for reaching a runtime a
 // freestanding image lacks.
 const NEEDS_HEAP: Str = "a freestanding image has no heap, and a definition needs one: ";
@@ -300,7 +316,7 @@ const NO_POINTER_TYPE: u32 = 0;
 const NO_PLAN: u64 = 18446744073709551615;
 // A body plan entry's function and word count, before its words.
 const PLAN_HEADER_WORDS: u64 = 2;
-const NO_BODY_PLAN: Str = "no body plan for a definition: ";
+const NO_BODY_PLAN: Str = "the native build does not support this definition yet: ";
 // An executable's error ends with `<refused> of <count> definitions refused`.
 const REFUSED_OF: Str = " of ";
 const REFUSED_TAIL: Str = " definitions refused";
@@ -315,6 +331,32 @@ fn needs_heap(why: u64) -> bool {
         || why == DECLINE_BOX_FREESTANDING
         || why == DECLINE_GROWS_FREESTANDING
         || why == DECLINE_FREES_FREESTANDING
+}
+
+// What the emitter declined, after the definition's name.
+fn push_declined(inout err: ChunkSeq[u8], why: u64) {
+    let what = if why == DECLINE_RETURNED_WORDS {
+        RETURN_UNSUPPORTED
+    } else if why == DECLINE_NO_CALLEE {
+        NO_CODE_FOR_CALL
+    } else if why == DECLINE_INLINE_CALL {
+        EXPANSION_UNSUPPORTED
+    } else if why == DECLINE_TMC {
+        LOOP_UNSUPPORTED
+    } else if why == DECLINE_EMPTY_HEADER_JIT
+        || why == DECLINE_EMPTY_HEADER_NO_RUNTIME
+        || why == DECLINE_GROWS_NO_RUNTIME
+        || why == DECLINE_FREES_NO_RUNTIME
+    {
+        RUNTIME_MISSING
+    } else {
+        OPERATION_UNSUPPORTED
+    };
+    err.extend(in WHY_SEPARATOR.as_bytes());
+    err.extend(in what.as_bytes());
+    err.extend(in CHECK_OPEN.as_bytes());
+    push_dec(inout err, why);
+    err.extend(in CHECK_CLOSE.as_bytes());
 }
 
 pub struct Reader {
@@ -716,8 +758,7 @@ fn define_one(
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
         if !heap {
-            err.extend(in DECLINED_WHY.as_bytes());
-            push_dec(inout err, why);
+            push_declined(inout err, why);
         }
         return err;
     }
@@ -1913,7 +1954,15 @@ fn plans_from_prepared(
                 && at64(in instance_view_at, i) != NO_INSTANCE_PLAN;
             if d.optimize && plan != NO_PLAN && !own_views {
                 view = views.len();
-                let hoist = graph_views_cached(inout c, in p, inout vcache, j, inout views);
+                let vsymbols = view_cache_symbols(in vcache);
+                let hoist = graph_views_cached(
+                    inout c,
+                    in p,
+                    inout vcache,
+                    vsymbols,
+                    j,
+                    inout views,
+                );
                 if hoist != HOIST_NONE {
                     plan = NO_PLAN;
                     view = NO_PLAN;

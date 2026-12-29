@@ -38,10 +38,13 @@ const COMPUTED_FILE: Str = "computed.ves";
 const COMPUTED: Str = "const WIDE: u64 = 2u64;\nconst NARROW: u32 = 3u32;\nconst FLIPPED: u32 = ~NARROW;\nconst LESS: bool = 1 < 2;\nconst PAIR: (u8, u64) = (4u8, WIDE);\nfn main() -> u64 {\n    let (a, b) = PAIR;\n    if LESS && FLIPPED == 4294967292u32 {\n        WIDE +% widen_u64(NARROW) +% widen_u64(a) +% b\n    } else {\n        0\n    }\n}\n";
 const COMPUTED_STATUS: i64 = 11;
 
-// A region too small for the bookkeeping the native build keeps in it.
+// A region whose slice needs more than the bound. It builds, and the program
+// faults where it passes the bound, as `vesper run` does.
 const SHORT_FILE: Str = "short.ves";
 const SHORT: Str = "fn main() -> u64 {\n    region r(24) {\n        let a = r.slice(5u64);\n        r.get(r.at(a, 0u64))\n    }\n}\n";
-const SHORT_REFUSAL: Str = "declared with 24 bytes is too small: the native build needs 32 bytes";
+const SHORT_FAULT: Str = "region bound exhausted";
+// The exit status of a native fault.
+const FAULT_STATUS: i64 = 70;
 
 fn contains(in text: Slice[u8], in part: Str) -> bool {
     let bytes = part.as_bytes();
@@ -97,37 +100,6 @@ fn builds(in compiler: Str, in dir: Str, in name: Str, in text: Str, wasm: bool)
     true
 }
 
-// Whether the host build of `name`, holding `text`, is refused with `reason`.
-fn refused(in compiler: Str, in dir: Str, in name: Str, in text: Str, in reason: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let source = join(in dir, in name);
-    write(in source.as_str(), in text.as_bytes());
-    let output = join(in dir, in NATIVE_OUTPUT);
-    let mut spec = match command(in compiler, in dir) {
-        Option::Some(spec) => spec,
-        Option::None => return false,
-    };
-    let tools = match var(in PATH_VARIABLE) {
-        Option::Some(value) => value,
-        Option::None => String::new(),
-    };
-    if set_env(inout spec, in PATH_VARIABLE, in tools.as_str()) != Result::Ok(())
-        || !arg(inout spec, in BUILD)
-        || !arg(inout spec, in OUTPUT)
-        || !arg(inout spec, in output.as_str())
-        || !arg(inout spec, in source.as_str())
-    {
-        discard(sink spec);
-        return false;
-    }
-    match run(sink spec) {
-        Result::Ok(result) => {
-            !exited(in result, 0) && contains(in result.stderr_bytes.as_slice(), in reason)
-        }
-        Result::Err(_) => false,
-    }
-}
-
 fn native(in compiler: Str, in dir: Str, in name: Str, in text: Str, status: i64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     if !builds(in compiler, in dir, in name, in text, false) {
@@ -144,6 +116,27 @@ fn native(in compiler: Str, in dir: Str, in name: Str, in text: Str, status: i64
     }
 }
 
+// Whether `name`, holding `text`, builds and the program stops with the fault
+// `reason`.
+fn faults(in compiler: Str, in dir: Str, in name: Str, in text: Str, in reason: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !builds(in compiler, in dir, in name, in text, false) {
+        return false;
+    }
+    let program = join(in dir, in NATIVE_OUTPUT);
+    let spec = match command(in program.as_str(), in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    match run(sink spec) {
+        Result::Ok(result) => {
+            exited(in result, FAULT_STATUS)
+                && contains(in result.stderr_bytes.as_slice(), in reason)
+        }
+        Result::Err(_) => false,
+    }
+}
+
 pub fn backends(in compiler: Str, in dir: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     native(in compiler, in dir, in BOXED_FILE, in BOXED, BOXED_STATUS)
@@ -153,5 +146,5 @@ pub fn backends(in compiler: Str, in dir: Str) -> bool
         && builds(in compiler, in dir, in LENT_FILE, in LENT, true)
         && native(in compiler, in dir, in COMPUTED_FILE, in COMPUTED, COMPUTED_STATUS)
         && builds(in compiler, in dir, in COMPUTED_FILE, in COMPUTED, true)
-        && refused(in compiler, in dir, in SHORT_FILE, in SHORT, in SHORT_REFUSAL)
+        && faults(in compiler, in dir, in SHORT_FILE, in SHORT, in SHORT_FAULT)
 }

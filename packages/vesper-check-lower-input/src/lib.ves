@@ -49,7 +49,6 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
-    AdtNode,
     AssocBindNode,
     AssocDeclNode,
     Ast,
@@ -132,6 +131,7 @@ use @vesper/check-data::util::{
     return_vector,
     stage2_heap_mark,
     stage2_heap_reset,
+    stream_bytes as le_bytes,
     take_vector,
 };
 use @vesper/check-data::world::{SpanRow, find_span};
@@ -177,6 +177,7 @@ use @vesper/check-diagnostics::out_dest::output_probe;
 use @vesper/check-diagnostics::pact_ast::INSTANCE_INFIX;
 use @vesper/check-diagnostics::profiles::{has_simd_bound, may_call_vector_methods};
 use @vesper/check-diagnostics::source_contracts::{Decision, erase_contracts, verify_contracts};
+use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/front::measure::{MEASURE_TOKEN_WORDS, loop_measure_tokens, measure_tokens};
 use @vesper/check-diagnostics::linear::{
     FailUnwind,
@@ -269,7 +270,8 @@ use self::atomics::{
     ir_section,
     preludes,
 };
-use self::chroma::collect_chroma;
+use self::chroma::{Access, collect_chroma, place_access};
+use self::chroma_origins::{Origins, plain_source};
 use self::consts::{const_diagnostics, member_rows};
 use self::editor_budget::{TypeWork, editor_type_work};
 use self::editor_lens::{editor_hover_rows, editor_lens_words, to_bytes};
@@ -428,18 +430,6 @@ fn status(code: u64) -> ChunkSeq[u64] {
 
 fn word_at(in s: Slice[u64], i: u64) -> u64 {
     s.try_get(i).unwrap_or(0)
-}
-
-// Little-endian bytes of `words` from index `from`.
-fn le_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::with_capacity[u8](words.len() *% WORD_BYTES);
-    for i in from..words.len() {
-        let v = word_at(in words.as_slice(), i);
-        for b in 0..WORD_BYTES {
-            r#out.push(wrapping_u8(wrapping_shr_u64(v, wrapping_u32(b) *% BYTE_BITS) & BYTE_MASK));
-        }
-    }
-    r#out
 }
 
 // The lowering input of `source` after `PRODUCED`, or a decline code.
@@ -1551,33 +1541,72 @@ pub fn editor_type_at(in f: EditorFacts, start: u64, end: u64) -> u32 {
     }
 }
 
-// The `"facts"` object of `vesper tool-facts chroma` (src/highlight_facts.rs)
-// for the module `a` parsed from `source`, or None with the decline code in
-// `code` (the checker declines it, or a declared type is not spelled yet).
+// The original tool-facts table contains only binding hovers. Keep
+// its indices stable for clients that do not request annotations.
+pub fn editor_binding_facts(in source: Str, in a: Ast, inout code: u64) -> Option[ChunkSeq[u8]] {
+    chroma_for_ast(in source, in a, inout code, sink plain_source(), false)
+}
+
+// Editors and Chroma request the checked projection and effect rows too.
 pub fn editor_chroma_facts(in source: Str, in a: Ast, inout code: u64) -> Option[ChunkSeq[u8]] {
-    // A `wire struct` only asks for the layout check the diagnostics already
-    // ran; the typed world declines it as an elaboration, so type the module
-    // without the flag (it changes no expression type, only the tensor
-    // prelude's effects `check::check` adds to the world: `wire`).
-    let mut plain = ast_clone_in_heap(in a);
-    let mut wire = false;
-    for k in 0..plain.adts.len() {
-        match plain.adts.at(k) {
-            Option::Some(adt) => {
-                wire = wire || adt.wire;
-                let mut unwired = adt;
-                unwired.wire = false;
-                let _ = plain.adts.set(idx_from_raw[AdtNode](wrapping_u32(k)), unwired);
-            },
-            Option::None => {},
-        }
+    editor_chroma_mapped(in source, in a, inout code, sink plain_source())
+}
+
+// The checked text and AST use expanded coordinates. Map only at the
+// boundary where the collector publishes facts to editors and renderers.
+pub fn editor_chroma_mapped(
+    in source: Str,
+    in a: Ast,
+    inout code: u64,
+    sink origins: Origins,
+) -> Option[ChunkSeq[u8]] {
+    // Expand transparent aliases with the checker's own pass. Preserve the
+    // source ranges and use the expanded types for both HIR and PCG.
+    if a.type_aliases.len() != 0 {
+        let AliasExpansion::AliasExpanded(expanded) = expand_type_aliases(in a) else {
+            code = DECLINED_WORLD;
+            return Option::None;
+        };
+        return chroma_for_ast(in source, in expanded, inout code, sink origins, true);
     }
-    let t = match typed_of(in source, in plain, inout code) {
+    chroma_for_ast(in source, in a, inout code, sink origins, true)
+}
+
+fn chroma_for_ast(
+    in source: Str,
+    in a: Ast,
+    inout code: u64,
+    sink origins: Origins,
+    annotations: bool,
+) -> Option[ChunkSeq[u8]] {
+    // Wire-only field types (including explicit endian integers, byte
+    // arrays and padding) live in the tensor elaborator. Check its core
+    // module, then use the authored AST to locate declarations and fields.
+    let (typed, wire) = match elaborate_module(in a) {
+        TensorStage::TensorLowered(lowered) =>
+            (typed_of(in source, in lowered.ast, inout code), true),
+        TensorStage::TensorDiagnosed(_) => {
+            code = DECLINED_WORLD;
+            return Option::None;
+        },
+        _ => (typed_of(in source, in a, inout code), false),
+    };
+    let mut t = match typed {
         Option::Some(t) => t,
         Option::None => typed_with_builtins(in source, inout code)?,
     };
+    // Reuse this typed world for lowering. Some editor snapshots have
+    // complete HIR types even though their bodies cannot be lowered. Keep
+    // those hovers, leaving terminal consumption unknown in that case.
+    let mut lowering_code = PRODUCED;
+    let mut reads = ChunkSeq::new[Access]();
+    if annotations {
+        if let Option::Some(l) = lowered_world(inout t, false, false, inout lowering_code) {
+            reads = place_access(in l.program, source.len());
+        }
+    }
     let ck = t.ck;
-    match collect_chroma(in source, in a, sink ck, wire) {
+    match collect_chroma(in source, in a, sink ck, wire, sink origins, sink reads, annotations) {
         Option::Some(facts) => Option::Some(facts),
         Option::None => {
             code = DECLINED_WORLD;
@@ -1588,12 +1617,13 @@ pub fn editor_chroma_facts(in source: Str, in a: Ast, inout code: u64) -> Option
 
 // The typed world of a clean `source` the builtin `Eq`/`Ord`/`Hash` prelude is
 // appended to (a name or string of it asks `builtin_traits::wanted` for the
-// items): the module the front end typed holds the source's own items first,
-// so the spans of the source index it. None for any other module.
+// items). Pass two can append specialized functions as well. The prefix
+// must still match byte for byte. The collector walks the authored AST and
+// looks up expressions by source span, excluding those appended bodies.
 fn typed_with_builtins(in source: Str, inout code: u64) -> Option[Typed] {
     match checked_fields_deferred(in source) {
         DeferredFields::CleanModule(m) => {
-            if m.second || m.tensor || m.injected || !text_extends(in m.text.as_str(), in source) {
+            if m.tensor || m.injected || !text_extends(in m.text.as_str(), in source) {
                 return Option::None;
             }
             code = PRODUCED;
