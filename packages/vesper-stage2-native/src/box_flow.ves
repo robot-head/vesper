@@ -7,11 +7,15 @@ use @vesper/native-backend::x86_64::QWORD_BITS;
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Op, Pat, PoolKind, Tag, Term};
 use @vesper/place-ir-lower::ast::FnR;
 use @vesper/place-ir-lower::lower::L;
+use @vesper/place-ir::box_slots::{BOX_IN_CALLER, BOX_NEW, BoxDestination, box_credit};
 use self::abi::product_adt;
 use self::call_graph::{
     ARGUMENT_VALUE,
     BRANCH_FALSE,
     BRANCH_TRUE,
+    HANDLE_ALIASES,
+    HANDLE_FIRST_ALIAS,
+    HANDLE_POOL,
     JUMP_ARGUMENT,
     JUMP_ARGUMENT_COUNT,
     PLAIN_READ_WORDS,
@@ -21,7 +25,9 @@ use self::call_graph::{
     block_parameter,
     call_argument,
     call_arity,
+    handler_body,
 };
+use self::closure::ALIAS_WORDS;
 use self::native::{BIND_PATTERN, READ_PASS, value_types_count_at};
 use self::owned_box::{
     BoxOwnership,
@@ -33,10 +39,18 @@ use self::owned_box::{
     variant_owned_bindings,
 };
 use self::patterns::match_arm;
+use self::region::{
+    RegionOp,
+    RegionPlan,
+    box_payload as region_payload,
+    region_call,
+    region_receiver,
+    region_scope,
+};
+use self::region_timeline::discardable_payload;
 
 const MATCH_ARM_COUNT: u64 = 1;
 const MATCH_FIRST_ARM: u64 = 2;
-const NEW_BOX_OPERATION: Str = "BoxNew";
 const NEW_BOX_ARGUMENTS: u64 = 1;
 const NEW_BOX_OPERANDS: u64 = 6;
 
@@ -149,14 +163,34 @@ fn fn_target(in low: L, name: u32) -> Option[FnR] {
     Option::Some(callee)
 }
 
-pub fn new_box(in low: L, inst: InstRow) -> bool {
+pub fn box_destination(in low: L, inst: InstRow) -> BoxDestination {
     if inst.n != NEW_BOX_OPERANDS || low.program.op(inc(inst.a)) != NEW_BOX_ARGUMENTS {
-        return false;
+        return BoxDestination::InvalidCell;
     }
     let pool = low.program.pool_row(low.program.op(inst.a));
-    pool.kind == PoolKind::MakeFip
-        && low.ctx.names.spells(pool.label, in NEW_BOX_OPERATION.as_bytes())
-        && low.program.op(call_argument(inst.a, 0)) == widen_u64(TyPass::Sink)
+    if pool.kind != PoolKind::MakeFip
+        || low.program.op(call_argument(inst.a, 0)) != widen_u64(TyPass::Sink)
+    {
+        return BoxDestination::InvalidCell;
+    }
+    if low.ctx.names.spells(pool.label, in BOX_NEW.as_bytes()) {
+        return BoxDestination::FreshCell;
+    }
+    if low.ctx.names.spells(pool.label, in BOX_IN_CALLER.as_bytes()) {
+        return BoxDestination::ForwardCell;
+    }
+    match box_credit(in low.ctx.names, pool.label) {
+        Option::Some(key) => BoxDestination::ReuseCellAt(key),
+        Option::None => BoxDestination::InvalidCell,
+    }
+}
+
+// Tail modulo constructor lowering can only replace a fresh allocation.
+pub fn new_box(in low: L, inst: InstRow) -> bool {
+    match box_destination(in low, inst) {
+        BoxDestination::FreshCell => true,
+        _ => false,
+    }
 }
 
 fn bind_value(in low: L, inst: InstRow, inout flow: Flow, inout state: Owners) -> bool {
@@ -197,7 +231,81 @@ fn bind_value(in low: L, inst: InstRow, inout flow: Flow, inout state: Owners) -
     true
 }
 
-fn step(in low: L, inst: InstRow, inout flow: Flow, inout state: Owners) -> bool {
+// A local region call cannot retain a heap owner except through box.
+// Require the exact owner transfer and only install a free for a leaf
+// cell. Nested ownership needs its own destructor.
+fn region_step(
+    in low: L,
+    inst: InstRow,
+    op: u8,
+    in region: RegionPlan,
+    in flow: Flow,
+    inout state.{values}: Owners,
+    inout drops: ChunkSeq[u64],
+) -> bool {
+    let dest = w(inst.dest);
+    if op == RegionOp::Unsupported || inst.fallible != 0 {
+        return false;
+    }
+    if op == RegionOp::Take && flow.slot(dest) != 0 {
+        return region.change(inst).is_some()
+            && box_payload(in low, inst.ty).is_some()
+            && low.program.op(call_argument(inst.a, 0)) == widen_u64(TyPass::Sink)
+            && flow.define(dest, inout state);
+    }
+    if flow.slot(dest) != 0 {
+        return false;
+    }
+    for at in inst.a..add(inst.a, inst.n) {
+        if low.program.tag(at) != Tag::Value || flow.slot(low.program.op(at)) == 0 {
+            continue;
+        }
+        let arg = call_argument(inst.a, 0);
+        let value = low.program.op(at);
+        if op != RegionOp::Box
+            || region_receiver(in low, inst, in region.scope) != region.scope.capability
+            || low.ctx.types.name(inst.ty) != low.ctx.world.k.region_box
+            || at != add(arg, ARGUMENT_VALUE)
+            || low.program.op(arg) != widen_u64(TyPass::Sink)
+            || (!region.shared && !region.sequences && region.slot(inst).is_none())
+        {
+            return false;
+        }
+        let ty = region_payload(in low, inst.ty);
+        guard let Option::Some(inner) = box_payload(in low, ty) else {
+            return false;
+        };
+        if flow.types.try_get(value) != Option::Some(ty)
+            || box_ownership(in low, inner) != BoxOwnership::Plain
+            || !discardable_payload(in low, inner)
+            || !flow.move_value(value, inout state)
+        {
+            return false;
+        }
+        if !region.taken(inst.a) {
+            drops.push(inst.a);
+        }
+    }
+    true
+}
+
+fn plain_captures(in low: L, f: FnR) -> bool {
+    for i in 0..f.param_count {
+        if box_ownership(in low, low.ast.param(add(f.param_start, i)).ty) != BoxOwnership::Plain {
+            return false;
+        }
+    }
+    true
+}
+
+fn step(
+    in low: L,
+    inst: InstRow,
+    in region: RegionPlan,
+    inout flow: Flow,
+    inout state: Owners,
+    inout drops: ChunkSeq[u64],
+) -> bool {
     let dest = w(inst.dest);
     let result = flow.slot(dest) != 0;
     if inst.op == Op::Bind {
@@ -222,14 +330,50 @@ fn step(in low: L, inst: InstRow, inout flow: Flow, inout state: Owners) -> bool
         state.locals = state.locals ^ bit;
         return flow.define(dest, inout state);
     }
+    if inst.op == Op::Handle
+        && state.empty()
+        && inst.fallible == 0
+        && inst.n >= inc(HANDLE_FIRST_ALIAS)
+        && low.program.op(inst.a) == 0
+    {
+        let aliases = low.program.op(add(inst.a, HANDLE_ALIASES));
+        let moves = add(HANDLE_FIRST_ALIAS, aliases *% ALIAS_WORDS);
+        if inst.n != inc(moves) || low.program.op(add(inst.a, moves)) != 0 {
+            return false;
+        }
+        // Captures of plain values carry no owners across the boundary.
+        // Verify the lifted body independently, like a direct call, and
+        // let lower_region_handle check the return clause.
+        let pool = low.program.op(add(inst.a, HANDLE_POOL));
+        for i in 0..low.ast.hds.len() {
+            let h = low.ast.handler(i);
+            if h.pool == pool {
+                let body = handler_body(in low, inst);
+                return region_scope(in low, h).is_some()
+                    && body != NO_VALUE
+                    && low.ast.function(body).result == inst.ty
+                    && plain_captures(in low, low.ast.function(body))
+                    && flow.types.try_get(dest) == Option::Some(inst.ty)
+                    && flow.define(dest, inout state);
+            }
+        }
+        return false;
+    }
     if inst.op == Op::Fip {
-        if !result || !new_box(in low, inst) {
+        if !result {
+            return false;
+        }
+        if let BoxDestination::InvalidCell = box_destination(in low, inst) {
             return false;
         }
         let id = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
         return flow.move_value(id, inout state) && flow.define(dest, inout state);
     }
     if inst.op == Op::Call {
+        let op = region_call(in low, inst, in region.scope);
+        if op != RegionOp::Other {
+            return region_step(in low, inst, op, in region, in flow, inout state, inout drops);
+        }
         let count = call_arity(in low, inst);
         if count == NO_VALUE {
             return state.empty() && !result;
@@ -388,7 +532,14 @@ fn edges(in low: L, row: FnRow, b: BlockRow, inout flow: Flow, inout state: Owne
 }
 
 /// `types` is indexed by the function's Place IR value IDs from its header.
-fn exact_box_flow(in low: L, f: FnR, row: FnRow, sink types: ChunkSeq[u32]) -> bool {
+fn exact_box_flow(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    in region: RegionPlan,
+    sink types: ChunkSeq[u32],
+    inout drops: ChunkSeq[u64],
+) -> bool {
     let mut flow = Flow {
         pattern_stack: ChunkSeq::new[u64](),
         bindings: ChunkSeq::new[u32](),
@@ -432,7 +583,10 @@ fn exact_box_flow(in low: L, f: FnR, row: FnRow, sink types: ChunkSeq[u32]) -> b
         }
         return true;
     }
-    if f.effects != low.ctx.types.empty_row || f.ext_count != 0 || row.bc == 0 {
+    if f.effects != low.ctx.types.empty_row
+        || (f.ext_count != 0 && (region.scope.capability == 0 || !plain_captures(in low, f)))
+        || row.bc == 0
+    {
         return false;
     }
     flow.entries.resize(row.bc, Option::None);
@@ -447,7 +601,7 @@ fn exact_box_flow(in low: L, f: FnR, row: FnRow, sink types: ChunkSeq[u32]) -> b
         };
         for i in b.i0..add(b.i0, b.ic) {
             let inst = low.program.inst(i);
-            if !step(in low, inst, inout flow, inout state) {
+            if !step(in low, inst, in region, inout flow, inout state, inout drops) {
                 return false;
             }
         }
@@ -462,7 +616,13 @@ const MISSING_VALUE_TYPE: u32 = 4294967295;
 const VALUE_TYPE_WORDS: u64 = 2;
 const MAX_VALUE_ID: u64 = 65536;
 
-pub fn box_function_supported(in low: L, f: FnR, row: FnRow) -> bool {
+pub fn box_function_supported(
+    in low: L,
+    f: FnR,
+    row: FnRow,
+    in region: RegionPlan,
+    inout drops: ChunkSeq[u64],
+) -> bool {
     if !low.ctx.world.box_active {
         return true;
     }
@@ -488,7 +648,7 @@ pub fn box_function_supported(in low: L, f: FnR, row: FnRow) -> bool {
         }
         let _ = types.try_set(value, n32(low.program.op(inc(at))));
     }
-    exact_box_flow(in low, f, row, sink types)
+    exact_box_flow(in low, f, row, in region, sink types, inout drops)
 }
 
 pub fn box_entry_supported(in low: L, f: FnR) -> bool {

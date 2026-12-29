@@ -1,0 +1,433 @@
+// The types that the arguments of a generic call show before any of them is
+// checked. An unsuffixed integer literal has no type of its own, so a call that
+// holds one first takes its type parameters from the values that do: locals and
+// calls such as `byte(1)`, also inside a tuple, a constructor, a branch or the
+// result of a closure. A value whose type is not plain to see shows nothing.
+use @vesper/ast::ARRAY_LITERAL;
+use @vesper/check-core-typing::fact_domain::contains_name;
+use @vesper/check-core-typing::relations::{compatible, infer, unresolved};
+use @vesper/check-data::types::{TyKind, Vars, substitute, vars_new};
+use @vesper/check-data::util::{n32, u64_at, w};
+use @vesper/place-ir-lower::ast::{Ast, Ex, FnR, X_CALL};
+use self::traits::{ProjectionSite, fn_of, normalize_associated};
+use self::typecheck::{
+    NONE32,
+    NONE64,
+    Tc,
+    X_BLOCK,
+    X_CLOSURE,
+    X_IF,
+    X_NAME,
+    X_TUPLE,
+    call_arg_expr,
+    ctor_info,
+    is_int_lit_expr,
+    lookup_ctor_callee,
+    lookup_var,
+    open_names,
+    retype_span,
+    span_ty,
+};
+
+// Whether a value that `eid` can give, or an argument it gives it, is an
+// integer literal.
+pub fn mentions_literal(in tc: Tc, in a: Ast, eid: u64) -> bool {
+    if eid == NONE64 {
+        return false;
+    }
+    if is_int_lit_expr(in tc, in a, eid) {
+        return true;
+    }
+    let e = a.ex(eid);
+    if e.kind == X_BLOCK {
+        return mentions_literal(in tc, in a, e.b);
+    }
+    if e.kind == X_IF {
+        return mentions_literal(in tc, in a, e.b) || mentions_literal(in tc, in a, e.c);
+    }
+    if e.kind == X_CLOSURE {
+        return mentions_literal(in tc, in a, e.c);
+    }
+    if e.kind != X_CALL && e.kind != X_TUPLE {
+        return false;
+    }
+    for i in 0..e.n {
+        if mentions_literal(in tc, in a, part(in a, e, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// Element `i` of a tuple or argument `i` of a call.
+fn part(in a: Ast, e: Ex, i: u64) -> u64 {
+    if e.kind == X_CALL {
+        call_arg_expr(in a, e, i)
+    } else {
+        u64_at(in a.xs, e.a +% i)
+    }
+}
+
+// Binds the type parameters `gnames` in `vars` that `eid`, a value for a place
+// of type `formal`, shows. `hidden` holds the names that closures around `eid`
+// bind, whose types are not known yet.
+pub fn bind_evident(
+    inout tc: Tc,
+    in a: Ast,
+    formal: u32,
+    eid: u64,
+    in gnames: ChunkSeq[u32],
+    in hidden: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    if eid == NONE64 {
+        return;
+    }
+    let e = a.ex(eid);
+    if e.kind == X_BLOCK {
+        if e.n == 0 {
+            bind_evident(inout tc, in a, formal, e.b, in gnames, in hidden, inout vars);
+        }
+        return;
+    }
+    if e.kind == X_IF {
+        bind_evident(inout tc, in a, formal, e.b, in gnames, in hidden, inout vars);
+        bind_evident(inout tc, in a, formal, e.c, in gnames, in hidden, inout vars);
+        return;
+    }
+    let place = tc.types.node(formal);
+    if e.kind == X_CLOSURE {
+        if place.kind == TyKind::Fn {
+            let mut inner = ChunkSeq::new[u32]();
+            inner.extend(in hidden.as_slice());
+            for i in 0..e.n {
+                inner.push(a.param(e.b +% i).name);
+            }
+            bind_evident(inout tc, in a, place.r, e.c, in gnames, in inner, inout vars);
+        }
+        return;
+    }
+    if place.kind == TyKind::Tuple && e.kind == X_TUPLE && w(place.n) == e.n {
+        for i in 0..e.n {
+            let element = tc.types.arg(formal, i);
+            bind_evident(
+                inout tc,
+                in a,
+                element,
+                part(in a, e, i),
+                in gnames,
+                in hidden,
+                inout vars,
+            );
+        }
+        return;
+    }
+    if place.kind == TyKind::Named && place.n != 0 && e.kind == X_CALL {
+        let name = constructor_name(in tc, in a, e, in hidden);
+        if name != NONE32 {
+            let (adt, variant, fields) = ctor_info(inout tc, name, formal);
+            if adt != NONE32 && tc.world.adt(adt).name == place.name {
+                bind_fields(
+                    inout tc,
+                    in a,
+                    e,
+                    variant,
+                    in fields,
+                    in gnames,
+                    in hidden,
+                    inout vars,
+                );
+                return;
+            }
+        }
+    }
+    let shown = evident_type(inout tc, in a, eid, in hidden);
+    if shown != NONE32 {
+        infer(inout tc.types, tc.world.k, formal, shown, in gnames, inout vars);
+    }
+}
+
+// `bind_evident` of the arguments of the constructor call `e`, for a place
+// whose type arguments are `fields`.
+fn bind_fields(
+    inout tc: Tc,
+    in a: Ast,
+    e: Ex,
+    variant: u64,
+    in fields: Vars,
+    in gnames: ChunkSeq[u32],
+    in hidden: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    let v = tc.world.variant(variant);
+    for i in 0..e.n {
+        if i < w(v.fc) {
+            let declared = tc.world.field(w(v.fa) +% i).ty;
+            let formal = substitute(inout tc.types, declared, in fields);
+            bind_evident(
+                inout tc,
+                in a,
+                formal,
+                part(in a, e, i),
+                in gnames,
+                in hidden,
+                inout vars,
+            );
+        }
+    }
+}
+
+// The name that the call `e` calls when it can be a constructor's.
+fn constructor_name(in tc: Tc, in a: Ast, e: Ex, in hidden: ChunkSeq[u32]) -> u32 {
+    let name = lookup_ctor_callee(in tc, in a, e);
+    if name == NONE32 || contains_name(in hidden, name) || fn_of(in a, name).is_some() {
+        NONE32
+    } else {
+        name
+    }
+}
+
+// The type of `eid` where it is plain without checking it, or NONE32.
+fn evident_type(inout tc: Tc, in a: Ast, eid: u64, in hidden: ChunkSeq[u32]) -> u32 {
+    if eid == NONE64 || is_int_lit_expr(in tc, in a, eid) {
+        return NONE32;
+    }
+    let e = a.ex(eid);
+    if e.kind == X_NAME {
+        let name = n32(e.a);
+        if contains_name(in hidden, name) {
+            return NONE32;
+        }
+        return settled(in tc, lookup_var(in tc, name));
+    }
+    if e.kind == X_BLOCK {
+        return if e.n == 0 {
+            evident_type(inout tc, in a, e.b, in hidden)
+        } else {
+            NONE32
+        };
+    }
+    if e.kind == X_IF {
+        let first = evident_type(inout tc, in a, e.b, in hidden);
+        return if first != NONE32 {
+            first
+        } else {
+            evident_type(inout tc, in a, e.c, in hidden)
+        };
+    }
+    if e.kind == X_TUPLE && e.n != 0 && e.b != widen_u64(ARRAY_LITERAL) {
+        let mut elements = ChunkSeq::new[u32]();
+        for i in 0..e.n {
+            let element = evident_type(inout tc, in a, part(in a, e, i), in hidden);
+            if element == NONE32 {
+                return NONE32;
+            }
+            elements.push(element);
+        }
+        return tc.types.tuple(in elements);
+    }
+    // A call with type arguments is typed by them, before any literal.
+    if e.kind != X_CALL || e.m != 0 {
+        return NONE32;
+    }
+    let name = lookup_ctor_callee(in tc, in a, e);
+    if name == NONE32 || contains_name(in hidden, name) {
+        return NONE32;
+    }
+    match fn_of(in a, name) {
+        Option::Some(f) => evident_result(inout tc, in a, e, f, in hidden),
+        Option::None => evident_construction(inout tc, in a, e, name, in hidden),
+    }
+}
+
+// The type `ty` where nothing in it is still open, or NONE32.
+fn settled(in tc: Tc, ty: u32) -> u32 {
+    if ty == NONE32 || unresolved(in tc.types, ty) {
+        return NONE32;
+    }
+    let kind = tc.types.kind(ty);
+    if kind == TyKind::Named || kind == TyKind::Tuple {
+        ty
+    } else {
+        NONE32
+    }
+}
+
+// The result type of the call `e` of `f`, where its arguments show it.
+fn evident_result(inout tc: Tc, in a: Ast, e: Ex, f: FnR, in hidden: ChunkSeq[u32]) -> u32 {
+    if f.generic_count == 0 {
+        return settled(in tc, f.result);
+    }
+    let gnames = generic_names(in a, f);
+    let mut vars = vars_new();
+    for i in 0..e.n {
+        if i < f.param_count {
+            let formal = a.param(f.param_start +% i).ty;
+            bind_evident(
+                inout tc,
+                in a,
+                formal,
+                part(in a, e, i),
+                in gnames,
+                in hidden,
+                inout vars,
+            );
+        }
+    }
+    let mut open = ChunkSeq::new[u32]();
+    open_names(in tc.types, f.result, in gnames, in vars, inout open);
+    if !open.is_empty() {
+        return NONE32;
+    }
+    let result = substitute(inout tc.types, f.result, in vars);
+    let site = ProjectionSite { span: e.s0, conf: NONE64, owner_fn: tc.cur_fn };
+    let normal = normalize_associated(in tc.tr, in tc.names, inout tc.types, result, site);
+    settled(in tc, normal)
+}
+
+// The type that the constructor call `e` of `name` makes, where its arguments
+// show it.
+fn evident_construction(
+    inout tc: Tc,
+    in a: Ast,
+    e: Ex,
+    name: u32,
+    in hidden: ChunkSeq[u32],
+) -> u32 {
+    let (adt, variant, declared) = ctor_info(inout tc, name, tc.infer_ty);
+    if adt == NONE32 {
+        return NONE32;
+    }
+    let record = tc.world.adt(adt);
+    let mut gnames = ChunkSeq::new[u32]();
+    for i in 0..w(record.gn) {
+        gnames.push(tc.world.generic(w(record.ga) +% i).name);
+    }
+    let mut vars = vars_new();
+    bind_fields(inout tc, in a, e, variant, in declared, in gnames, in hidden, inout vars);
+    let mut arguments = ChunkSeq::new[u32]();
+    for generic in gnames {
+        let bound = vars.get(generic);
+        if bound == NONE32 {
+            return NONE32;
+        }
+        arguments.push(bound);
+    }
+    tc.types.named(record.name, in arguments)
+}
+
+// Gives the value `eid`, which was typed while part of its type was open, the
+// type `target` that the rest of the call settled: `Result::Ok(1)` shows no
+// error type, and a closure that returns `Option::None` no payload.
+pub fn settle_open(inout tc: Tc, in a: Ast, eid: u64, target: u32) {
+    if eid == NONE64 || unresolved(in tc.types, target) {
+        return;
+    }
+    let e = a.ex(eid);
+    let actual = span_ty(in tc, e.s0, e.s1);
+    if actual == NONE32
+        || !unresolved(in tc.types, actual)
+        || !compatible(in tc.types, tc.world.k, target, actual)
+    {
+        return;
+    }
+    if e.kind == X_CLOSURE {
+        settle_open_closure(inout tc, in a, e, actual, target);
+        return;
+    }
+    if e.kind == X_BLOCK {
+        settle_open(inout tc, in a, e.b, target);
+    } else if e.kind == X_IF {
+        settle_open(inout tc, in a, e.b, target);
+        settle_open(inout tc, in a, e.c, target);
+    } else if e.kind == X_TUPLE {
+        for i in 0..e.n {
+            if i < tc.types.arity(target) {
+                let element = tc.types.arg(target, i);
+                settle_open(inout tc, in a, part(in a, e, i), element);
+            }
+        }
+    } else if e.kind == X_CALL {
+        settle_open_call(inout tc, in a, e, target);
+    } else if e.kind != X_NAME || lookup_var(in tc, n32(e.a)) != NONE32 {
+        return;
+    }
+    retype_span(inout tc, e.s0, e.s1, target);
+}
+
+fn settle_open_call(inout tc: Tc, in a: Ast, e: Ex, target: u32) {
+    let name = lookup_ctor_callee(in tc, in a, e);
+    if name == NONE32 {
+        return;
+    }
+    if let Option::Some(f) = fn_of(in a, name) {
+        let gnames = generic_names(in a, f);
+        let mut vars = vars_new();
+        infer(inout tc.types, tc.world.k, f.result, target, in gnames, inout vars);
+        for i in 0..e.n {
+            if i < f.param_count {
+                let formal = a.param(f.param_start +% i).ty;
+                let mut open = ChunkSeq::new[u32]();
+                open_names(in tc.types, formal, in gnames, in vars, inout open);
+                if open.is_empty() {
+                    let settled = substitute(inout tc.types, formal, in vars);
+                    settle_open(inout tc, in a, part(in a, e, i), settled);
+                }
+            }
+        }
+        return;
+    }
+    let (adt, variant, fields) = ctor_info(inout tc, name, target);
+    if adt == NONE32 {
+        return;
+    }
+    let v = tc.world.variant(variant);
+    for i in 0..e.n {
+        if i < w(v.fc) {
+            let declared = tc.world.field(w(v.fa) +% i).ty;
+            let settled = substitute(inout tc.types, declared, in fields);
+            settle_open(inout tc, in a, part(in a, e, i), settled);
+        }
+    }
+    let callee = a.ex(e.a);
+    retype_span(inout tc, callee.s0, callee.s1, target);
+}
+
+// A closure keeps its own mode and effects.
+fn settle_open_closure(inout tc: Tc, in a: Ast, e: Ex, actual: u32, target: u32) {
+    let own = tc.types.node(actual);
+    let result = tc.types.node(target).r;
+    let mut params = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    for i in 0..tc.types.arity(actual) {
+        let written = tc.types.arg(actual, i);
+        params.push(
+            if unresolved(in tc.types, written) {
+                tc.types.arg(target, i)
+            } else {
+                written
+            }
+        );
+        passes.push(tc.types.param_pass(actual, i));
+    }
+    settle_open(inout tc, in a, e.c, result);
+    let settled = tc.types.mk_with(
+        TyKind::Fn,
+        own.mode,
+        0,
+        in params,
+        in passes,
+        result,
+        own.r2,
+        0,
+    );
+    retype_span(inout tc, e.s0, e.s1, settled);
+}
+
+pub fn generic_names(in a: Ast, f: FnR) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..f.generic_count {
+        names.push(a.generic(f.generic_start +% i).name);
+    }
+    names
+}

@@ -7,6 +7,7 @@
 // (run_words.rs `tiled_row`).
 
 use @vesper-std/sugar::guard;
+use @vesper/alloc::records::mul_bytes;
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at};
 use self::arith::{K_I32, K_I64, K_U16, K_U32, K_U64, K_U8, is_signed};
 use self::machine::{
@@ -22,6 +23,7 @@ use self::machine::{
     T_TUPLE,
     Val,
     agg,
+    bool_val,
     fail,
     find_labelled,
     item,
@@ -44,18 +46,20 @@ use self::machine::{
 use self::regions::{region_charge, region_ensure_open, region_is_open};
 use self::vector::{U32_MASK, U8_MASK, VE_F32, VE_F64, VE_I64, VE_U32, VE_U8, push_lane};
 
-// The `TiledOp`s of a tiled site's code word (run_words.rs `TILED_*`).
-pub const TL_NEW: u64 = 1;
-pub const TL_WITH_CAPACITY: u64 = 2;
-pub const TL_WITH_REGION: u64 = 3;
-pub const TL_LEN: u64 = 4;
-pub const TL_TILE_COUNT: u64 = 5;
-pub const TL_PUSH: u64 = 6;
-pub const TL_GET: u64 = 7;
-pub const TL_SET: u64 = 8;
-pub const TL_COL_GET: u64 = 9;
-pub const TL_COL_SET: u64 = 10;
-pub const TL_LOAD_TILE_VEC: u64 = 11;
+pub use @vesper/place-ir::tile_ops::{
+    TL_NEW,
+    TL_WITH_CAPACITY,
+    TL_WITH_REGION,
+    TL_LEN,
+    TL_TILE_COUNT,
+    TL_PUSH,
+    TL_GET,
+    TL_SET,
+    TL_COL_GET,
+    TL_COL_SET,
+    TL_LOAD_TILE_VEC,
+    TL_TILE_ACTIVE_MASK,
+};
 
 // The supported tile widths (`tiled::SUPPORTED_WIDTHS`).
 const TILE_WIDTH_8: u64 = 8;
@@ -181,7 +185,10 @@ fn charge(inout machine: M, seq: u64, needed: u64) {
         fail(inout machine, "tiled sequence region is no longer active");
         return;
     }
-    let target = needed *% ts.row_charge;
+    guard let Option::Some(target) = mul_bytes(needed, ts.row_charge) else {
+        fail(inout machine, "tiled sequence capacity exceeds the address space");
+        return;
+    };
     if target > ts.charged {
         region_charge(inout machine, ts.region, target -% ts.charged);
         if machine.failed {
@@ -291,8 +298,8 @@ pub fn tiled_op(inout machine: M, at: u64) -> Val {
     }
     let len = sq_at(in machine, seq).len;
     let view = Sl { seq, start: 0, len };
-    if code == TL_LOAD_TILE_VEC {
-        return load_tile_vec(inout machine, at, seq, arg1);
+    if code == TL_LOAD_TILE_VEC || code == TL_TILE_ACTIVE_MASK {
+        return load_tile_vec(inout machine, at, seq, arg1, code == TL_TILE_ACTIVE_MASK);
     }
     if code == TL_LEN {
         ensure_active(inout machine, seq);
@@ -439,8 +446,9 @@ fn tile_lane(
     0
 }
 
-// `TiledOp::LoadTileVec`: the lanes of one tile of a hot column as a vector.
-fn load_tile_vec(inout machine: M, at: u64, seq: u64, tile: Val) -> Val {
+// Mask and data share bounds. The mask depends only on row count and
+// never touches the payload, including any padded tail lanes.
+fn load_tile_vec(inout machine: M, at: u64, seq: u64, tile: Val, mask: bool) -> Val {
     let tile_index = tiled_usize(inout machine, tile, "tile_idx");
     if machine.failed {
         return unit();
@@ -453,19 +461,30 @@ fn load_tile_vec(inout machine: M, at: u64, seq: u64, tile: Val) -> Val {
     let width = site_word(in machine, add(at, TS_WIDTH));
     let tile_total = tile_count(len, width);
     if tile_index >= tile_total {
-        fail(inout machine, "TiledSeq::load_tile_vec tile index ");
+        if mask {
+            fail(inout machine, "TiledSeq::tile_active_mask tile index ");
+        } else {
+            fail(inout machine, "TiledSeq::load_tile_vec tile index ");
+        }
         push_decimal(inout machine.message, tile_index);
         put(inout machine.message, " out of bounds (tile_count ");
         push_decimal(inout machine.message, tile_total);
         put(inout machine.message, ")");
         return unit();
     }
+    let base = tile_index *% width;
+    let kid_start = machine.kids.len();
+    if mask {
+        let remaining = len -% base;
+        for lane in 0..width {
+            push_kid(inout machine, 0, bool_val(lane < remaining));
+        }
+        return make(inout machine, T_TUPLE, 0, kid_start);
+    }
     let elem = site_word(in machine, add(at, TS_ELEM));
     let is_bool = site_word(in machine, add(at, TS_BOOL)) != 0;
     let column = n32(site_word(in machine, add(at, TS_FIELD)) -% 1);
     let view = Sl { seq, start: 0, len };
-    let base = tile_index *% width;
-    let kid_start = machine.kids.len();
     let lane_type = if is_bool { VE_U8 } else { elem };
     for lane in 0..width {
         let row_index = add(base, lane);

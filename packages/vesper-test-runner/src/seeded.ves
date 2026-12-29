@@ -1,0 +1,215 @@
+// The seeded form is an outer doctest scope, not a host call. Keep its
+// entire body at the original byte offsets for normal resolution, PCG
+// checking and diagnostics. Never rewrite subexpressions or declarations.
+use @vesper-std/bytes::ascii::{CLOSE_PAREN, NEWLINE, OPEN_BRACE, OPEN_PAREN, SPACE};
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{
+    k_colon_colon,
+    k_comma,
+    k_dot,
+    k_eof,
+    k_int,
+    k_l_brace,
+    k_l_paren,
+    k_lower,
+    k_or,
+    k_pipe,
+    k_r_brace,
+    k_r_paren,
+    k_semi,
+};
+use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kind};
+use self::doctest::literal_u64;
+use self::util::push_decimal;
+
+pub const SIMPULSE: Str = "SimPulse";
+pub const REGION: Str = "Region";
+const RUN: Str = "run_seeded";
+const SCOPED: Str = "scoped";
+const KIB: Str = "kib";
+const CAPABILITY: Str = "cap";
+const REGION_PREFIX: Str = "region ";
+const KIB_BYTES: u64 = 1024;
+
+pub copy struct Scope {
+    seed: u64,
+    start_ns: u64,
+    scoped: bool,
+}
+
+// Token cursors always point at the next nontrivia token.
+fn skip(in t: Tokens, inout at: u64) {
+    while trivia_kind(token_kind(in t, at)) {
+        at = at +% 1;
+    }
+}
+
+fn eat(in t: Tokens, inout at: u64, kind: u8) -> bool {
+    if token_kind(in t, at) != kind {
+        return false;
+    }
+    at = at +% 1;
+    skip(in t, inout at);
+    true
+}
+
+fn word(in src: Slice[u8], in t: Tokens, inout at: u64, in name: Str) -> bool {
+    if !src[token_start(in t, at)..token_end(in t, at)].eq(in name.as_bytes()) {
+        return false;
+    }
+    at = at +% 1;
+    skip(in t, inout at);
+    true
+}
+
+fn value(in src: Slice[u8], in t: Tokens, inout at: u64) -> Option[u64] {
+    let i = at;
+    if !eat(in t, inout at, k_int()) {
+        return Option::None;
+    }
+    let (ok, n) = literal_u64(in src[token_start(in t, i)..token_end(in t, i)]);
+    if ok { Option::Some(n) } else { Option::None }
+}
+
+fn method(in src: Slice[u8], in t: Tokens, inout at: u64, in name: Str) -> bool {
+    eat(in t, inout at, k_colon_colon())
+        && word(in src, in t, inout at, in name)
+        && eat(in t, inout at, k_l_paren())
+}
+
+// Region::scoped(64.kib(), |cap arena| { ... }) uses the language's
+// lexical region construct. Its ordinary parser checks the capacity.
+fn region_header(in src: Slice[u8], in t: Tokens, inout at: u64) -> Option[ChunkSeq[u8]] {
+    if !method(in src, in t, inout at, in SCOPED) {
+        return Option::None;
+    }
+    let mut capacity = value(in src, in t, inout at)?;
+    if eat(in t, inout at, k_dot()) {
+        if !word(in src, in t, inout at, in KIB)
+            || !eat(in t, inout at, k_l_paren())
+            || !eat(in t, inout at, k_r_paren())
+        {
+            return Option::None;
+        }
+        capacity = checked_mul_u64(capacity, KIB_BYTES)?;
+    }
+    if !eat(in t, inout at, k_comma())
+        || !eat(in t, inout at, k_pipe())
+        || !word(in src, in t, inout at, in CAPABILITY)
+    {
+        return Option::None;
+    }
+    let label = at;
+    if !eat(in t, inout at, k_lower())
+        || !eat(in t, inout at, k_pipe())
+        || !eat(in t, inout at, k_l_brace())
+    {
+        return Option::None;
+    }
+    let mut header = ChunkSeq::new[u8]();
+    header.extend(in REGION_PREFIX.as_bytes());
+    header.extend(in src[token_start(in t, label)..token_end(in t, label)]);
+    header.push(OPEN_PAREN);
+    push_decimal(inout header, capacity);
+    header.push(CLOSE_PAREN);
+    header.push(SPACE);
+    header.push(OPEN_BRACE);
+    Option::Some(header)
+}
+
+fn body_end(in t: Tokens, inout at: u64) -> Option[u64] {
+    let mut depth = 0u64;
+    while at < t.kind.len() {
+        let kind = token_kind(in t, at);
+        if kind == k_l_brace() {
+            depth = depth +% 1;
+        } else if kind == k_r_brace() {
+            if depth == 0 {
+                return Option::None;
+            }
+            depth = depth -% 1;
+            if depth == 0 {
+                let end = token_end(in t, at);
+                at = at +% 1;
+                skip(in t, inout at);
+                return Option::Some(end);
+            }
+        }
+        at = at +% 1;
+    }
+    Option::None
+}
+
+fn blank(inout src: ChunkSeq[u8], from: u64, to: u64) {
+    for i in from..to {
+        if src.try_get(i).unwrap_or(NEWLINE) != NEWLINE {
+            let _ = src.try_set(i, SPACE);
+        }
+    }
+}
+
+pub fn elaborate(inout src: ChunkSeq[u8]) -> Option[Scope] {
+    let mut ds = diags_new();
+    let t = lex_raw(in src.as_slice(), inout ds);
+    if !ds.code.is_empty() {
+        return Option::None;
+    }
+    let mut at = 0u64;
+    skip(in t, inout at);
+    let first = token_start(in t, at);
+    let nested = word(in src.as_slice(), in t, inout at, in REGION);
+    let header = if nested {
+        region_header(in src.as_slice(), in t, inout at)?
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    if !word(in src.as_slice(), in t, inout at, in SIMPULSE)
+        || !method(in src.as_slice(), in t, inout at, in RUN)
+    {
+        return Option::None;
+    }
+    let seed = value(in src.as_slice(), in t, inout at)?;
+    if !eat(in t, inout at, k_comma()) {
+        return Option::None;
+    }
+    let start_ns = value(in src.as_slice(), in t, inout at)?;
+    if !eat(in t, inout at, k_comma())
+        || !eat(in t, inout at, k_or())
+        || token_kind(in t, at) != k_l_brace()
+    {
+        return Option::None;
+    }
+    let body = token_start(in t, at);
+    let end = body_end(in t, inout at)?;
+    if !eat(in t, inout at, k_r_paren()) {
+        return Option::None;
+    }
+    let _ = eat(in t, inout at, k_semi());
+    let close = token_start(in t, at);
+    if nested {
+        if !eat(in t, inout at, k_r_brace()) || !eat(in t, inout at, k_r_paren()) {
+            return Option::None;
+        }
+        let _ = eat(in t, inout at, k_semi());
+    }
+    if token_kind(in t, at) != k_eof() || first +% header.len() > body {
+        return Option::None;
+    }
+    // Do not split a generated identifier across physical comment lines.
+    for i in first..(first +% header.len()) {
+        if src.try_get(i).unwrap_or(NEWLINE) == NEWLINE {
+            return Option::None;
+        }
+    }
+    blank(inout src, first, body);
+    for i in 0..header.len() {
+        let _ = src.try_set(first +% i, header.try_get(i).unwrap_or(SPACE));
+    }
+    blank(inout src, end, close);
+    if nested {
+        let len = src.len();
+        blank(inout src, close +% 1, len);
+    }
+    Option::Some(Scope { seed, start_ns, scoped: nested })
+}

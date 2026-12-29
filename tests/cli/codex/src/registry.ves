@@ -1,0 +1,91 @@
+// A cache hit must not bypass Loom's verification of a locked release.
+// Use the archive from the offline resolver suite without fetching anything.
+use @vesper-std/bytes::lit::parse_hex_str;
+use @vesper-std/fs::{
+    IoError,
+    create_dir_all,
+    create_dir_all_path,
+    is_file_path,
+    read_string,
+    write,
+    write_path,
+};
+use @vesper/loom-sources::{root_releases, selected_release, source_archive, source_tree};
+use @vesper/loom-vpkg::{VpkgError, unpack_into};
+use self::support::{Context, folder, from_bytes, has, join, output, status};
+
+const MANIFEST: Str = "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = []\n[dependencies]\n\"@acme/str\" = { version = \"^1.0.0\" }\n";
+const SOURCE: Str = "use @acme/str::str_revision;\n/// See [str_revision].\npub fn revision() -> u64 { str_revision() }\n";
+const FIXTURES: Str = "tests/executable/loom-sync/data";
+const ARCHIVE: Str = "str-1.0.0.vpkg.hex";
+const PACKAGE: Str = "@acme/str";
+const REQUIREMENT: Str = "^1.0.0";
+const AS_JSON: Str = "doc\t.\t--json";
+const DOCUMENT: Str = "doc\t.\t--doc-store\t.store";
+const PAGE: Str = "target/doc/deps/@acme/str/files/src/lib.ves.html";
+const LINK: Str = "../../deps/@acme/str/files/src/lib.ves.html#vesper-doc-function-7374725f7265766973696f6e";
+
+fn install(in dir: Str, in fixtures: Str) -> String eff [Ffi[StdFs], Fail[IoError]] {
+    let Result::Ok(releases) = root_releases(in dir.as_bytes()) else {
+        return String::new();
+    };
+    let Result::Ok(pin) = selected_release(
+        in releases.as_slice(),
+        in PACKAGE.as_bytes(),
+        in REQUIREMENT.as_bytes(),
+    ) else {
+        return String::new();
+    };
+    let archive = source_archive(in dir.as_bytes(), in pin.digest.as_slice());
+    let path = source_tree(in dir.as_bytes(), in pin.digest.as_slice());
+    let raw = read_string(in join(in fixtures, in ARCHIVE).as_str());
+    if raw.is_empty() {
+        return String::new();
+    }
+    // The file has one hex line with a trailing newline.
+    let hex = from_bytes(in raw.as_bytes()[0..(raw.len() -% 1)]);
+    let Option::Some(bytes) = parse_hex_str(in hex.as_str()) else {
+        return String::new();
+    };
+    create_dir_all_path(in path.as_slice()[0..(path.len() -% pin.digest.len())]);
+    write_path(in archive.as_slice(), in bytes.as_slice());
+    let tree = from_bytes(in path.as_slice());
+    handle Fail[VpkgError] in {
+        unpack_into(in bytes.as_slice(), in tree.as_str());
+        tree
+    } with {
+        return p => p,
+        raise(_, _) => String::new(),
+    }
+}
+
+pub fn registry(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "locked");
+    let root = dir.as_str();
+    let fixtures = join(in cx.repo.as_str(), in FIXTURES);
+    let lock = read_string(in join(in fixtures.as_str(), in "Loom.lock").as_str());
+    create_dir_all(in join(in root, in "src").as_str());
+    write(in join(in root, in "Loom.toml").as_str(), in MANIFEST.as_bytes());
+    write(in join(in root, in "Loom.lock").as_str(), in lock.as_bytes());
+    write(in join(in root, in "src/lib.ves").as_str(), in SOURCE.as_bytes());
+    if !has(in output(in cx, in root, in AS_JSON, false).as_str(), in "not fetched") {
+        return false;
+    }
+    let tree = install(in root, in fixtures.as_str());
+    if tree.is_empty()
+        || !status(in cx, in root, in DOCUMENT, true)
+        || !is_file_path(in join(in root, in PAGE).as_bytes())
+    {
+        return false;
+    }
+    let page = join(in root, in "target/doc/files/src/lib.ves.html");
+    let first = read_string(in page.as_str());
+    if !has(in first.as_str(), in LINK) {
+        return false;
+    }
+    let source = join(in tree.as_str(), in "src/lib.ves");
+    write(in source.as_str(), in "pub fn str_revision() -> u64 { 0 }\n".as_bytes());
+    has(in output(in cx, in root, in AS_JSON, false).as_str(), in "Loom.lock records")
+        && status(in cx, in root, in DOCUMENT, false)
+        && read_string(in page.as_str()).as_str() == first.as_str()
+}

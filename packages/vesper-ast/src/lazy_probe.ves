@@ -1,0 +1,529 @@
+//! A decision about the first force, for prefixes that cannot be
+//! skipped on the way down a lazy spine. Evaluate a scalar prefix in
+//! source order. A trap or divergence happens before reversing the link.
+//! On return the pure body can repeat that prefix on its original fields.
+//! The probe has no access to the child or any other owned payload.
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::inc;
+use self::{
+    Ast,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    EX_UNARY,
+    ExprNode,
+    FnNode,
+    GHOST_ARG_OPERATOR,
+    LIT_BOOL,
+    LIT_INT,
+    LIT_WIDE_INT,
+    StmtNode,
+    arg_at,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    param_at,
+    pat_at,
+    stmt_at,
+};
+use self::contracts::spells;
+use self::generators::{
+    EX_ASSIGN,
+    EX_MATCH,
+    EX_RETURN,
+    EX_STRUCT,
+    PAT_BIND,
+    PAT_LITERAL,
+    PAT_WILD,
+    STMT_EXPR,
+    STMT_LET,
+};
+use self::lazy::{NO_SPINE, SpineGuard};
+use self::lazy_demand::{
+    first_force,
+    first_operand,
+    forces,
+    parameter_index,
+    scalar_parameter,
+    scalar_type,
+    short_circuit,
+    simple,
+    unboxed,
+};
+use self::lower::{L, fn_at, let_stmt, list_from, lit, mark, mk, mkp, n32, push, w};
+use self::refined_values::AND;
+
+// Limit both the depth inspected and the extra code in a drive arm.
+const PROBE_NODES: u64 = 128;
+
+struct Probe {
+    remaining: u64,
+    params: u32,
+    locals: ChunkSeq[u32],
+}
+
+fn local(in p: Probe, name: u32) -> bool {
+    for i in 0..p.locals.len() {
+        if p.locals.try_get(i) == Option::Some(name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Only a direct reference to a declaration in this module. A local or
+// parameter of the same name might hold a function that ignores the box.
+fn direct(in l: L, e: ExprNode, params: u32, in p: Probe) -> Option[FnNode] {
+    let callee = expr_at(in l.ast, e.a);
+    if callee.kind != EX_NAME
+        || local(in p, callee.a)
+        || parameter_index(in l.ast, params, callee.a) != NO_SPINE
+    {
+        return Option::None;
+    }
+    for i in 0..l.ast.fns.len() {
+        let f = fn_at(in l, n32(i));
+        if f.name == callee.a && list_len(in l.ast, f.params) == list_len(in l.ast, e.c) {
+            return Option::Some(f);
+        }
+    }
+    Option::None
+}
+
+// Test a direct helper at the point where it takes the child. The
+// helper's scalar arguments stay in caller order with their declared
+// types. A nested test sees its own parameters and locals only.
+fn forwarded(inout l: L, e: ExprNode, name: u32, inout p: Probe) -> u32 {
+    let Option::Some(f) = direct(in l, e, p.params, in p) else {
+        return none();
+    };
+    if f.body == none() {
+        return none();
+    }
+    let mut moved = none();
+    let mut slot = NO_SPINE;
+    for j in 0..list_len(in l.ast, e.c) {
+        let arg = arg_at(in l.ast, list_at(in l.ast, e.c, j));
+        let value = expr_at(in l.ast, arg.expr);
+        let param = param_at(in l.ast, list_at(in l.ast, f.params, j));
+        if value.kind == EX_NAME && value.a == name && param.pass == TyPass::Sink {
+            moved = param.name;
+            slot = j;
+            break;
+        }
+    }
+    if moved == none() || p.remaining == 0 {
+        return none();
+    }
+    for j in 0..list_len(in l.ast, e.c) {
+        if j == slot {
+            continue;
+        }
+        let arg = arg_at(in l.ast, list_at(in l.ast, e.c, j));
+        let param = param_at(in l.ast, list_at(in l.ast, f.params, j));
+        if param.pass != TyPass::In && param.pass != TyPass::Sink {
+            return none();
+        }
+        if scalar_type(in l.ast, param.ty) {
+            if !scalar(in l, arg.expr, inout p) {
+                return none();
+            }
+        } else if !simple(in l.ast, arg.expr, none()) {
+            // The decision cannot read another owned payload. Leave
+            // its move in the body and never skip its computation.
+            return none();
+        }
+    }
+    let (first, guard) = first_force(in l, f.body, f.params, moved, slot);
+    let test = if let Option::Some(g) = guard {
+        if g.when_true {
+            g.test
+        } else {
+            let yes = truth(inout l, e, true);
+            choice(inout l, e, g.test, none(), yes)
+        }
+    } else if first != NO_SPINE {
+        truth(inout l, e, true)
+    } else {
+        let mut nested = Probe {
+            remaining: p.remaining,
+            params: f.params,
+            locals: ChunkSeq::new[u32](),
+        };
+        let result = decision(inout l, f.body, moved, inout nested);
+        p.remaining = nested.remaining;
+        result
+    };
+    if test == none() {
+        return none();
+    }
+    let base = mark(in l);
+    for j in 0..list_len(in l.ast, e.c) {
+        let param = param_at(in l.ast, list_at(in l.ast, f.params, j));
+        if j != slot && scalar_type(in l.ast, param.ty) {
+            let arg = arg_at(in l.ast, list_at(in l.ast, e.c, j));
+            let pat = mkp(inout l, PAT_BIND, w(e.start), w(e.end), param.name, none(), none());
+            let stmt = let_stmt(inout l, pat, param.ty, arg.expr, false);
+            push(inout l, stmt);
+        }
+    }
+    // Only a temporary decision block carries the parameter list in c.
+    // guard_test gives the bindings fresh names when it builds the driver.
+    let stmts = list_from(inout l, base);
+    mk(inout l, EX_BLOCK, w(e.start), w(e.end), stmts, test, f.params)
+}
+
+// Only direct calls with primitive arguments and results. Calls in a
+// lazy body must pass the body's effect and allocation checks. Inout,
+// indirect calls and generic instantiations stay in the body.
+fn scalar_call(in l: L, e: ExprNode, in p: Probe) -> bool {
+    let Option::Some(f) = direct(in l, e, p.params, in p) else {
+        return false;
+    };
+    if list_len(in l.ast, f.generics) != 0 || !scalar_type(in l.ast, f.result) {
+        return false;
+    }
+    for j in 0..list_len(in l.ast, f.params) {
+        let param = param_at(in l.ast, list_at(in l.ast, f.params, j));
+        let arg = arg_at(in l.ast, list_at(in l.ast, e.c, j));
+        if param.pass != TyPass::In
+            || (arg.explicit && arg.pass != TyPass::In)
+            || !scalar_type(in l.ast, param.ty)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Validate the initializer in the old scope. A newly bound scalar may
+// shadow a payload or earlier local. Only these locals may be assigned.
+fn scalar_statement(in l: L, stmt: StmtNode, inout p: Probe) -> bool {
+    if stmt.kind == STMT_LET {
+        let pat = pat_at(in l.ast, stmt.pat);
+        if (pat.kind != PAT_BIND && pat.kind != PAT_WILD) || !scalar(in l, stmt.value, inout p) {
+            return false;
+        }
+        if pat.kind == PAT_BIND {
+            p.locals.push(pat.a);
+        }
+        return true;
+    }
+    if stmt.kind != STMT_EXPR {
+        return false;
+    }
+    let value = expr_at(in l.ast, stmt.value);
+    if value.kind == EX_ASSIGN {
+        let place = expr_at(in l.ast, value.b);
+        return place.kind == EX_NAME && local(in p, place.a) && scalar(in l, value.c, inout p);
+    }
+    scalar(in l, stmt.value, inout p)
+}
+
+fn scalar_block(in l: L, e: ExprNode, inout p: Probe) -> bool {
+    let depth = p.locals.len();
+    for i in 0..list_len(in l.ast, e.a) {
+        let stmt = stmt_at(in l.ast, list_at(in l.ast, e.a, i));
+        if !scalar_statement(in l, stmt, inout p) {
+            p.locals.truncate(depth);
+            return false;
+        }
+    }
+    let result = scalar(in l, e.b, inout p);
+    p.locals.truncate(depth);
+    result
+}
+
+fn scalar(in l: L, id: u32, inout p: Probe) -> bool {
+    if p.remaining == 0 || id == none() {
+        return false;
+    }
+    p.remaining = p.remaining -% 1;
+    let e = expr_at(in l.ast, id);
+    match e.kind {
+        EX_LITERAL => {
+            let k = lit_at(in l.ast, e.a).kind;
+            k == LIT_BOOL || k == LIT_INT || k == LIT_WIDE_INT
+        },
+        EX_NAME => local(in p, e.a) || scalar_parameter(in l.ast, p.params, e.a),
+        EX_UNARY => !spells(in l.ast, e.a, in GHOST_ARG_OPERATOR) && scalar(in l, e.b, inout p),
+        EX_BINARY => scalar(in l, e.b, inout p) && scalar(in l, e.c, inout p),
+        EX_BLOCK => e.c == none() && scalar_block(in l, e, inout p),
+        EX_IF =>
+            scalar(in l, e.a, inout p) && scalar(in l, e.b, inout p) && scalar(in l, e.c, inout p),
+        EX_MATCH => {
+            if e.c != none() || !scalar(in l, e.a, inout p) {
+                return false;
+            }
+            let mut i = 0u64;
+            while inc(i) < list_len(in l.ast, e.b) {
+                let pat = pat_at(in l.ast, list_at(in l.ast, e.b, i));
+                if (pat.kind != PAT_LITERAL && pat.kind != PAT_WILD)
+                    || !scalar(in l, list_at(in l.ast, e.b, inc(i)), inout p)
+                {
+                    return false;
+                }
+                i = inc(inc(i));
+            }
+            true
+        },
+        EX_CALL => {
+            if !scalar_call(in l, e, in p) {
+                return false;
+            }
+            for i in 0..list_len(in l.ast, e.c) {
+                let arg = arg_at(in l.ast, list_at(in l.ast, e.c, i));
+                if !scalar(in l, arg.expr, inout p) {
+                    return false;
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn truth(inout l: L, e: ExprNode, yes: bool) -> u32 {
+    let bit = lit(inout l, LIT_BOOL, false, if yes { 1 } else { 0 });
+    mk(inout l, EX_LITERAL, w(e.start), w(e.end), bit, none(), none())
+}
+
+fn choice(inout l: L, e: ExprNode, test: u32, yes: u32, no: u32) -> u32 {
+    if yes == none() && no == none() {
+        return none();
+    }
+    let take = if yes == none() {
+        truth(inout l, e, false)
+    } else {
+        yes
+    };
+    let skip = if no == none() {
+        truth(inout l, e, false)
+    } else {
+        no
+    };
+    mk(inout l, EX_IF, w(e.start), w(e.end), test, take, skip)
+}
+
+// Return a Boolean expression, or none if we cannot identify a demand.
+// Temporary nodes describe only the decision. The driver gives the
+// expression its own spans when it copies it into the descent arm.
+fn decision(inout l: L, id: u32, name: u32, inout p: Probe) -> u32 {
+    if id == none() || p.remaining == 0 {
+        return none();
+    }
+    p.remaining = p.remaining -% 1;
+    let e = expr_at(in l.ast, id);
+    match e.kind {
+        EX_MATCH if forces(in l.ast, e, name) => truth(inout l, e, true),
+        EX_MATCH => match_test(inout l, e, name, inout p),
+        EX_BLOCK => block_test(inout l, e, 0, name, inout p),
+        EX_IF => {
+            if !scalar(in l, e.a, inout p) {
+                return decision(inout l, e.a, name, inout p);
+            }
+            let yes = decision(inout l, e.b, name, inout p);
+            let no = decision(inout l, e.c, name, inout p);
+            choice(inout l, e, e.a, yes, no)
+        },
+        EX_BINARY => {
+            if short_circuit(in l.ast, e.a) && scalar(in l, e.b, inout p) {
+                let test = decision(inout l, e.c, name, inout p);
+                if spells(in l.ast, e.a, in AND) {
+                    choice(inout l, e, e.b, test, none())
+                } else {
+                    choice(inout l, e, e.b, none(), test)
+                }
+            } else if !short_circuit(in l.ast, e.a) && simple(in l.ast, e.b, none()) {
+                decision(inout l, e.c, name, inout p)
+            } else {
+                decision(inout l, e.b, name, inout p)
+            }
+        },
+        EX_TUPLE | EX_STRUCT | EX_CALL => {
+            if e.kind == EX_CALL {
+                let test = forwarded(inout l, e, name, inout p);
+                if test != none() {
+                    return test;
+                }
+            }
+            let first = first_operand(in l.ast, e);
+            if first < id {
+                decision(inout l, first, name, inout p)
+            } else {
+                none()
+            }
+        },
+        EX_FIELD | EX_RETURN => decision(inout l, e.a, name, inout p),
+        EX_UNARY if !spells(in l.ast, e.a, in GHOST_ARG_OPERATOR) =>
+            decision(inout l, e.b, name, inout p),
+        _ => none(),
+    }
+}
+
+// Scalar patterns have no bindings. Test the scrutinee once and keep
+// source arm order, including an arm that skips the child altogether.
+fn match_test(inout l: L, e: ExprNode, name: u32, inout p: Probe) -> u32 {
+    if e.c != none() || !scalar(in l, e.a, inout p) {
+        return none();
+    }
+    let base = mark(in l);
+    let mut found = false;
+    let mut i = 0u64;
+    while inc(i) < list_len(in l.ast, e.b) {
+        let id = list_at(in l.ast, e.b, i);
+        let kind = pat_at(in l.ast, id).kind;
+        if (kind != PAT_LITERAL && kind != PAT_WILD) || p.remaining == 0 {
+            l.stk.truncate(base);
+            return none();
+        }
+        let body = list_at(in l.ast, e.b, inc(i));
+        let test = decision(inout l, body, name, inout p);
+        found = found || test != none();
+        let value = if test == none() {
+            truth(inout l, e, false)
+        } else {
+            test
+        };
+        push(inout l, id);
+        push(inout l, value);
+        i = inc(inc(i));
+    }
+    if !found {
+        l.stk.truncate(base);
+        return none();
+    }
+    let arms = list_from(inout l, base);
+    mk(inout l, EX_MATCH, w(e.start), w(e.end), e.a, arms, none())
+}
+
+fn returns(in a: Ast, id: u32) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_BLOCK {
+        return e.kind == EX_RETURN;
+    }
+    if list_len(in a, e.a) == 0 {
+        return e.b != none() && expr_at(in a, e.b).kind == EX_RETURN;
+    }
+    let stmt = stmt_at(in a, list_at(in a, e.a, 0));
+    stmt.kind == STMT_EXPR && expr_at(in a, stmt.value).kind == EX_RETURN
+}
+
+fn block_test(inout l: L, e: ExprNode, start: u64, name: u32, inout p: Probe) -> u32 {
+    let depth = p.locals.len();
+    let base = mark(in l);
+    let value = block_path(inout l, e, start, name, inout p);
+    p.locals.truncate(depth);
+    if value == none() || mark(in l) == base {
+        l.stk.truncate(base);
+        return value;
+    }
+    let statements = list_from(inout l, base);
+    mk(inout l, EX_BLOCK, w(e.start), w(e.end), statements, value, none())
+}
+
+// A return in a let initializer bypasses both the binding and the rest
+// of the block. Only the other arm supplies a scalar to the suffix.
+fn let_branch(
+    inout l: L,
+    block: ExprNode,
+    index: u64,
+    branch: u32,
+    name: u32,
+    inout p: Probe,
+) -> u32 {
+    if returns(in l.ast, branch) {
+        return decision(inout l, branch, name, inout p);
+    }
+    let depth = p.locals.len();
+    let stmt = stmt_at(in l.ast, list_at(in l.ast, block.a, index));
+    if !scalar_statement(in l, StmtNode { value: branch, ..stmt }, inout p) {
+        return decision(inout l, branch, name, inout p);
+    }
+    let suffix = block_test(inout l, block, inc(index), name, inout p);
+    p.locals.truncate(depth);
+    if suffix == none() {
+        return none();
+    }
+    let entry = let_stmt(inout l, stmt.pat, stmt.ty, branch, stmt.mutable);
+    let base = mark(in l);
+    push(inout l, entry);
+    let statements = list_from(inout l, base);
+    mk(inout l, EX_BLOCK, w(block.start), w(block.end), statements, suffix, none())
+}
+
+fn block_path(inout l: L, e: ExprNode, start: u64, name: u32, inout p: Probe) -> u32 {
+    let mut child = name;
+    for i in start..list_len(in l.ast, e.a) {
+        let entry = list_at(in l.ast, e.a, i);
+        let stmt = stmt_at(in l.ast, entry);
+        let v = expr_at(in l.ast, stmt.value);
+        if stmt.kind == STMT_LET {
+            let pat = pat_at(in l.ast, stmt.pat);
+            let payload = unboxed(in l.ast, stmt.pat, stmt.value, child);
+            if payload != none()
+                && !local(in p, payload)
+                && (payload == child || parameter_index(in l.ast, p.params, payload) == NO_SPINE)
+            {
+                child = payload;
+                continue;
+            }
+            if pat.kind == PAT_BIND {
+                if pat.a == child {
+                    return none();
+                }
+                if v.kind == EX_NAME && v.a == child {
+                    if local(in p, pat.a)
+                        || parameter_index(in l.ast, p.params, pat.a) != NO_SPINE
+                    {
+                        return none();
+                    }
+                    child = pat.a;
+                    continue;
+                }
+            } else if pat.kind != PAT_WILD {
+                return none();
+            }
+            if v.kind == EX_IF
+                && v.c != none()
+                && (returns(in l.ast, v.b) || returns(in l.ast, v.c))
+                && scalar(in l, v.a, inout p)
+            {
+                let yes = let_branch(inout l, e, i, v.b, child, inout p);
+                let no = let_branch(inout l, e, i, v.c, child, inout p);
+                return choice(inout l, v, v.a, yes, no);
+            }
+        } else if stmt.kind == STMT_EXPR
+            && v.kind == EX_IF
+            && v.c == none()
+            && returns(in l.ast, v.b)
+            && scalar(in l, v.a, inout p)
+        {
+            let yes = decision(inout l, v.b, child, inout p);
+            let no = block_test(inout l, e, inc(i), child, inout p);
+            return choice(inout l, v, v.a, yes, no);
+        }
+        if !scalar_statement(in l, stmt, inout p) {
+            return decision(inout l, stmt.value, child, inout p);
+        }
+        push(inout l, entry);
+    }
+    decision(inout l, e.b, child, inout p)
+}
+
+pub fn scalar_demand(inout l: L, body: u32, params: u32, child: u32) -> Option[SpineGuard] {
+    let mut p = Probe { remaining: PROBE_NODES, params, locals: ChunkSeq::new[u32]() };
+    let test = decision(inout l, body, child, inout p);
+    if test == none() {
+        Option::None
+    } else {
+        Option::Some(SpineGuard { params, test, when_true: true })
+    }
+}

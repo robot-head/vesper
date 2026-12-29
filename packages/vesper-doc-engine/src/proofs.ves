@@ -1,9 +1,13 @@
 // The evidence index is built only from validated local audit reports.
 // Certificate links never participate in determining the verdict.
 use @vesper-std/sugar::guard;
-use @vesper-std/bytes::ascii::{CLOSE_PAREN, NEWLINE, SPACE};
-use @vesper/cli-commands::doc_audit::{MAX_AUDIT, parse_audit};
+use @vesper-std/bytes::ascii::{BACKTICK, CLOSE_PAREN, COLON, DOT, NEWLINE, SPACE, TILDE};
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper/cli-commands::doc_audit::{Audit, MAX_AUDIT, parse_audit};
+use @vesper/cli-commands::doc_extract::{WITNESS_THEOREM, lookup};
 use @vesper/cli-commands::doc_store::{Downloads, bounded, certificates, downloads};
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::lex_raw;
 use @vesper/proof-audit::name_valid;
 use @vesper/proof-audit::strs::{
     Strs,
@@ -12,18 +16,22 @@ use @vesper/proof-audit::strs::{
     count,
     end,
     get,
-    index_of,
     push,
+    same,
     same_str,
     start,
     strs_new,
 };
 use self::Request;
+use self::docs::{DOC_ITEM, scan_docs, text_start};
 use self::emit::{JSON_COMMA, put, put_json_string};
 
 const MAX_REPORTS: u64 = 16;
 const MAX_ANCHORS: u64 = 64;
 const PREFIX: Str = "@proof(";
+const FENCE_WIDTH: u64 = 3;
+const ALL_FILES: u64 = 0;
+const CORRUPT: Str = "invalid or inconsistent verified extraction in the .olean store";
 pub const UNVERIFIED: Str = "unverified";
 pub const AUDITED: Str = "audited";
 pub const PROVED: Str = "proved";
@@ -37,11 +45,14 @@ pub struct Proofs {
     assumptions: ChunkSeq[u8],
     owners: ChunkSeq[u64],
     links: Strs,
+    scopes: ChunkSeq[u64],
+    models: Strs,
+    specs: Strs,
 }
 
 pub fn empty_proofs() -> Proofs {
     Proofs {
-        files: downloads(false),
+        files: downloads(),
         modules: ChunkSeq::new[u8](),
         certificates: ChunkSeq::new[u8](),
         names: strs_new(),
@@ -49,11 +60,13 @@ pub fn empty_proofs() -> Proofs {
         assumptions: ChunkSeq::new[u8](),
         owners: ChunkSeq::new[u64](),
         links: strs_new(),
+        scopes: ChunkSeq::new[u64](),
+        models: strs_new(),
+        specs: strs_new(),
     }
 }
 
 pub fn load(in req: Request, inout proofs: Proofs) -> Str eff [Ffi[StdFs]] {
-    proofs.files.enabled = !req.bundle.is_empty();
     if count(in req.audits) > MAX_REPORTS {
         return "at most 16 --proof-audit reports";
     }
@@ -65,47 +78,192 @@ pub fn load(in req: Request, inout proofs: Proofs) -> Str eff [Ffi[StdFs]] {
         guard let Option::Some(a) = parse_audit(in bytes.as_slice()) else {
             return "invalid or inconsistent proof audit report";
         };
-        if i != 0 {
-            proofs.modules.push(JSON_COMMA);
-        }
-        put_json_string(inout proofs.modules, in a.module.as_slice());
         let mut links = ChunkSeq::new[u8]();
-        if !req.store.is_empty() {
-            if !certificates(
+        if !req.store.is_empty()
+            && !certificates(
                 in a,
                 in bytes.as_slice(),
                 in req.store.as_slice(),
                 in req.root.as_slice(),
+                !req.bundle.is_empty(),
                 inout proofs.files,
                 inout links,
-            ) {
-                return "cannot link certificate: audit was not accepted and replayed, store invalid, or .olean bytes differ from the audited size/BLAKE3";
-            }
-            if !links.is_empty() && !proofs.certificates.is_empty() {
-                proofs.certificates.push(JSON_COMMA);
-            }
-            proofs.certificates.extend(in links.as_slice());
+            )
+        {
+            return "cannot link certificate: audit was not accepted and replayed, store invalid, or .olean bytes differ from the audited size/BLAKE3";
         }
-        push(inout proofs.links, in links.as_slice());
-        if a.eligible {
-            for k in 0..count(in a.names) {
-                let name = get(in a.names, k);
-                if contains(in proofs.names, in name.as_slice()) {
-                    return "ambiguous audited theorem";
+        let error = register(
+            inout proofs,
+            in a,
+            in links.as_slice(),
+            ALL_FILES,
+            in "".as_bytes(),
+            in "".as_bytes(),
+        );
+        if !error.is_empty() {
+            return error;
+        }
+    }
+    ""
+}
+
+fn theorem(in proofs: Proofs, scope: u64, in name: Slice[u8]) -> Option[u64] {
+    for i in 0..count(in proofs.names) {
+        let owner = proofs.owners.try_get(i)?;
+        let file = proofs.scopes.try_get(owner)?;
+        if (file == ALL_FILES || file == scope)
+            && same(
+                in proofs.names.bytes[start(in proofs.names, i)..end(in proofs.names, i)],
+                in name,
+            )
+        {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn register(
+    inout proofs: Proofs,
+    in a: Audit,
+    in links: Slice[u8],
+    scope: u64,
+    in model: Slice[u8],
+    in specs: Slice[u8],
+) -> Str {
+    let owner = count(in proofs.links);
+    if owner >= MAX_REPORTS
+        || model.len() +% specs.len() +% proofs.models.bytes.len() +% proofs.specs.bytes.len()
+            > MAX_AUDIT
+    {
+        return "proof evidence budget exceeded";
+    }
+    if owner != 0 {
+        proofs.modules.push(JSON_COMMA);
+    }
+    put_json_string(inout proofs.modules, in a.module.as_slice());
+    if !links.is_empty() && !proofs.certificates.is_empty() {
+        proofs.certificates.push(JSON_COMMA);
+    }
+    proofs.certificates.extend(in links);
+    push(inout proofs.links, in links);
+    proofs.scopes.push(scope);
+    push(inout proofs.models, in model);
+    push(inout proofs.specs, in specs);
+    if a.eligible {
+        for k in 0..count(in a.names) {
+            let name = get(in a.names, k);
+            // An extraction with contract bindings can also contain the
+            // internal compilation witness. It proves no item property.
+            if scope != ALL_FILES && same_str(in name.as_slice(), in WITNESS_THEOREM) {
+                continue;
+            }
+            let e = get(in a.evidence, k);
+            if let Option::Some(index) = theorem(in proofs, scope, in name.as_slice()) {
+                // Independent runs may select overlapping sets of proofs.
+                // Coalesce only identical evidence for the identical model
+                // and proof source. Conflicting claims remain ambiguous.
+                let previous = proofs.owners.try_get(index).unwrap_or(owner);
+                if scope != ALL_FILES
+                    && same(in get(in proofs.evidence, index).as_slice(), in e.as_slice())
+                    && same(in get(in proofs.models, previous).as_slice(), in model)
+                    && same(in get(in proofs.specs, previous).as_slice(), in specs)
+                {
+                    continue;
                 }
-                let e = get(in a.evidence, k);
-                push(inout proofs.names, in name.as_slice());
-                push(inout proofs.evidence, in e.as_slice());
-                proofs.assumptions.push(a.assumptions.try_get(k).unwrap_or(1));
-                proofs.owners.push(i);
+                return "ambiguous audited theorem";
+            }
+            push(inout proofs.names, in name.as_slice());
+            push(inout proofs.evidence, in e.as_slice());
+            proofs.assumptions.push(a.assumptions.try_get(k).unwrap_or(1));
+            proofs.owners.push(owner);
+        }
+    }
+    ""
+}
+
+// The lexer distinguishes comments from examples embedded in source strings.
+// A candidate requests retention. Only a validated item anchor can use it.
+pub fn requests_certificate(in source: Slice[u8]) -> bool {
+    if find(in source, in PREFIX.as_bytes()).is_none() {
+        return false;
+    }
+    let mut d = diags_new();
+    let t = lex_raw(in source, inout d);
+    let scan = scan_docs(in source, in t);
+    for i in 0..scan.kind.len() {
+        if scan.kind.try_get(i) != Option::Some(DOC_ITEM) {
+            continue;
+        }
+        let from = widen_u64(scan.from.try_get(i).unwrap_or(0));
+        let to = widen_u64(scan.to.try_get(i).unwrap_or(0));
+        let mut at = text_start(in source, from, to);
+        while at < to && byte(in source, at) <= SPACE {
+            at = at +% 1;
+        }
+        if starts_with(in source[at..to], in PREFIX.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// An extracted theorem is available only in the exact file the kernel run used.
+pub fn extracted(in req: Request, in source: Slice[u8], file: u64, inout proofs: Proofs) -> Str
+    eff [Ffi[StdFs]] {
+    if req.store.is_empty() || count(in req.audits) != 0 {
+        return "";
+    }
+    if !requests_certificate(in source) {
+        return "";
+    }
+    guard let Option::Some(records) = lookup(
+        in req.store.as_slice(),
+        in source,
+        !req.bundle.is_empty(),
+        inout proofs.files,
+    ) else {
+        return CORRUPT;
+    };
+    for i in 0..records.len() {
+        if let Option::Some(record) = records.try_get(i) {
+            let error = register(
+                inout proofs,
+                in record.audit,
+                in record.links.as_slice(),
+                file +% 1,
+                in record.model.as_slice(),
+                in record.specs.as_slice(),
+            );
+            if !error.is_empty() {
+                return error;
             }
         }
     }
     ""
 }
 
+// Vesper qualification in a comment and Lean qualification in an audit
+// designate the same theorem. Preserve the stricter component grammar.
+fn qualified(in raw: Slice[u8]) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    let mut at = 0u64;
+    while at < raw.len() {
+        if byte(in raw, at) == COLON && byte(in raw, at +% 1) == COLON {
+            name.push(DOT);
+            at = at +% 1;
+        } else {
+            name.push(byte(in raw, at));
+        }
+        at = at +% 1;
+    }
+    name
+}
+
 fn anchors(in docs: Slice[u8], inout names: Strs) -> bool {
     let mut start = 0u64;
+    let mut fence = 0u8;
+    let mut width = 0u64;
     for i in 0..(docs.len() +% 1) {
         if i < docs.len() && byte(in docs, i) != NEWLINE {
             continue;
@@ -119,6 +277,24 @@ fn anchors(in docs: Slice[u8], inout names: Strs) -> bool {
         while from < to && byte(in docs, to -% 1) <= SPACE {
             to = to -% 1;
         }
+        let delimiter = byte(in docs, from);
+        if delimiter == BACKTICK || delimiter == TILDE {
+            let mut last = from;
+            while last < to && byte(in docs, last) == delimiter {
+                last = last +% 1;
+            }
+            if fence == delimiter && last == to && last -% from >= width {
+                fence = 0;
+                continue;
+            }
+            if fence == 0 && last -% from >= FENCE_WIDTH {
+                fence = delimiter;
+                width = last -% from;
+            }
+        }
+        if fence != 0 {
+            continue;
+        }
         for at in from..to {
             let after = at +% PREFIX.len();
             if after > to || !same_str(in docs[at..after], in PREFIX) {
@@ -128,7 +304,8 @@ fn anchors(in docs: Slice[u8], inout names: Strs) -> bool {
             if at != from || after >= close || byte(in docs, close) != CLOSE_PAREN {
                 return false;
             }
-            let name = docs[after..close];
+            let normalized = qualified(in docs[after..close]);
+            let name = normalized.as_slice();
             if !name_valid(in name) {
                 return false;
             }
@@ -164,6 +341,7 @@ fn relative_links(inout o: ChunkSeq[u8], in links: Slice[u8], in prefix: Slice[u
 pub fn badge(
     inout o: ChunkSeq[u8],
     in proofs: Proofs,
+    file: u64,
     in prefix: Slice[u8],
     in item: Slice[u8],
     in kind: Str,
@@ -201,7 +379,7 @@ pub fn badge(
         if !reason.is_empty() {
             continue;
         }
-        let k = match index_of(in proofs.names, in name.as_slice()) {
+        let k = match theorem(in proofs, file +% 1, in name.as_slice()) {
             Option::Some(v) => v,
             Option::None => {
                 put(inout reason, in "theorem ");
@@ -271,6 +449,28 @@ pub fn badge(
             }
         }
     }
-    put(inout o, in "]}");
+    put(inout o, in "]");
+    if verified && !proofs.models.bytes.is_empty() {
+        put(inout o, in ",\"verified_models\":[");
+        let mut first = true;
+        for i in 0..used.len() {
+            if used.try_get(i).unwrap_or(0) == 0
+                || proofs.scopes.try_get(i) == Option::Some(ALL_FILES)
+            {
+                continue;
+            }
+            if !first {
+                o.push(JSON_COMMA);
+            }
+            first = false;
+            put(inout o, in "{\"Funs.lean\":");
+            put_json_string(inout o, in get(in proofs.models, i).as_slice());
+            put(inout o, in ",\"Specs.lean\":");
+            put_json_string(inout o, in get(in proofs.specs, i).as_slice());
+            put(inout o, in "}");
+        }
+        put(inout o, in "]");
+    }
+    put(inout o, in "}");
     o.len() <= MAX_AUDIT
 }

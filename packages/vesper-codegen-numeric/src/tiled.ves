@@ -47,14 +47,39 @@ use @vesper/cranelift-native::api::{
     vals2,
     vals3,
 };
-use @vesper/place-ir::tiled::{TILED_RT_COUNT, TILED_RT_LANE_LOAD, tiled_runtime_name};
+use @vesper/place-ir::region_pages::GUARD;
+use @vesper/place-ir::tile_ops::{COLUMN_ALIGN_BYTES, SIDE_ALIGN_BYTES};
+use @vesper/place-ir::tiled::{
+    TILED_RT_COLD_LOAD,
+    TILED_RT_COLD_STORE,
+    TILED_RT_COUNT,
+    TILED_RT_HOT_LOAD,
+    TILED_RT_HOT_STORE,
+    TILED_RT_LEN,
+    TILED_RT_NEW,
+    TILED_RT_PUSH_BEGIN,
+    TILED_RT_RELEASE,
+    TILED_RT_ROWS_LEFT,
+    TILED_RT_TILE_COL_PTR,
+    TILED_RT_TILE_COUNT,
+    tiled_runtime_name,
+};
 use self::alloc_stats::{
     alloc_stats_allocated,
     alloc_stats_freed,
+    alloc_stats_freed_if_set,
     alloc_stats_of,
-    alloc_stats_reallocated,
 };
-use self::regions::define_region_runtime;
+use self::region_ops::{RegionFunction, region_function};
+use self::region_pages::{
+    PageFunctions,
+    obtain_pages,
+    page_functions,
+    release_pages,
+    reserve_header,
+    round_up,
+};
+use self::regions::{R_CAP, define_region_runtime};
 use self::rt::{
     no_vals,
     rt_call,
@@ -69,10 +94,12 @@ use self::rt::{
     rt_sig,
     rt_text,
 };
-// The TiledSeq runtime of AOT executables (src/tiled/aot_runtime.rs),
-// transliterated function by function: nine `vesper_tiled_*` entry points
-// and three helpers as local functions of the module, over libc and the
-// region runtime's `vesper_region_alloc` (regions.ves, defined first).
+
+// Native TiledSeq entry points and their internal helpers. Keep helper
+// identifiers outside the public table of runtime names.
+const TL_FAULT: u32 = 100;
+const TL_CHARGE: u32 = 101;
+const TL_GROW: u32 = 102;
 
 // The sequence record: field offsets and size in bytes.
 const T_W: i32 = 0;
@@ -80,14 +107,21 @@ const T_STRIDE: i32 = 8;
 const T_COLD_W: i32 = 16;
 const T_LEN: i32 = 24;
 const T_CAP: i32 = 32;
-const T_HOT_RAW: i32 = 40;
-const T_HOT_PTR: i32 = 48;
+// A heap column owns its original unaligned pointer. The same word
+// following a region column's pointer records its accessible prefix.
+const T_HOT_PTR: i32 = 40;
+const T_HOT_RAW: i32 = 48;
 const T_COLD_PTR: i32 = 56;
-const T_REGION_ID: i32 = 64;
-const T_CHARGED: i32 = 72;
-const T_ROW_CHARGE: i32 = 80;
-const T_HOT_BYTES: i32 = 88;
-const T_RECORD_BYTES: i64 = 96;
+const T_COLD_RAW: i32 = 64;
+const T_REGION_ID: i32 = 72;
+const T_CHARGED: i32 = 80;
+const T_ROW_CHARGE: i32 = 88;
+const T_HOT_BYTES: i32 = 96;
+const T_RECORD_BYTES: i64 = 104;
+// Only present on a region record.
+const T_HOT_LIMIT: i32 = 104;
+const T_COLD_LIMIT: i32 = 112;
+const T_MAPPING_BYTES: i32 = 120;
 
 // Exit status of an executable after a tiled fault.
 pub const TILED_FAULT_STATUS: i64 = 71;
@@ -114,13 +148,13 @@ struct TiledImports {
     // The cumulative counters of `build --lib --alloc-stats`, when declared.
     stats: Option[DataId],
     malloc: FuncId,
-    realloc: FuncId,
     free: FuncId,
     memset: FuncId,
     memmove: FuncId,
     write: FuncId,
     exit: FuncId,
-    region_alloc: FuncId,
+    region_charge: FuncId,
+    vm: PageFunctions,
     fault: FuncId,
     ensure_tiles: FuncId,
     charge_region: FuncId,
@@ -128,8 +162,7 @@ struct TiledImports {
     lengths: ChunkSeq[i64],
 }
 
-// `define` after the region runtime: `region_alloc` is its
-// `vesper_region_alloc`, which a second declaration of the same name finds.
+// The region runtime also defines the shared page growth helper.
 pub fn define_tiled_runtime(inout module: Module) -> bool {
     match module_get_function(in module, in "vesper_tiled_fault".as_bytes()) {
         Some(_) => return true,
@@ -151,30 +184,30 @@ pub fn define_tiled_runtime(inout module: Module) -> bool {
             None => return false,
         }
     }
-    let region_alloc = rt_local(inout module, in "vesper_region_alloc".as_bytes(), 2, true);
+    let region_charge = region_function(inout module, RegionFunction::Charge);
     let imports = TiledImports {
         stats: alloc_stats_of(in module),
         malloc: rt_import(inout module, in "malloc".as_bytes(), 1, true),
-        realloc: rt_import(inout module, in "realloc".as_bytes(), 2, true),
         free: rt_import(inout module, in "free".as_bytes(), 1, false),
         memset: rt_import(inout module, in "memset".as_bytes(), 3, true),
         memmove: rt_import(inout module, in "memmove".as_bytes(), 3, true),
         write: rt_import(inout module, in "write".as_bytes(), 3, true),
         exit: rt_import(inout module, in "exit".as_bytes(), 1, false),
-        region_alloc,
+        region_charge,
+        vm: page_functions(inout module),
         fault: rt_local(inout module, in "vesper_tiled_fault".as_bytes(), 1, false),
         ensure_tiles: rt_local(inout module, in "vesper_tiled_ensure_tiles".as_bytes(), 2, false),
         charge_region: rt_local(inout module, in "vesper_tiled_charge_region".as_bytes(), 2, false),
         messages,
         lengths,
     };
-    if !tl_compile(inout module, in imports, imports.fault, 1, false, 100) {
+    if !tl_compile(inout module, in imports, imports.fault, 1, false, TL_FAULT) {
         return false;
     }
-    if !tl_compile(inout module, in imports, imports.charge_region, 2, false, 101) {
+    if !tl_compile(inout module, in imports, imports.charge_region, 2, false, TL_CHARGE) {
         return false;
     }
-    if !tl_compile(inout module, in imports, imports.ensure_tiles, 2, false, 102) {
+    if !tl_compile(inout module, in imports, imports.ensure_tiles, 2, false, TL_GROW) {
         return false;
     }
     for i in 0..TILED_RT_COUNT {
@@ -188,20 +221,20 @@ pub fn define_tiled_runtime(inout module: Module) -> bool {
 }
 
 fn tiled_function_params(i: u32) -> u32 {
-    if i == 0 || i == 5 || i == TILED_RT_LANE_LOAD {
+    if i == TILED_RT_NEW || i == TILED_RT_HOT_STORE {
         5
-    } else if i == 4 || i == 7 {
+    } else if i == TILED_RT_HOT_LOAD || i == TILED_RT_COLD_STORE {
         4
-    } else if i == 6 || i == 8 {
+    } else if i == TILED_RT_COLD_LOAD || i == TILED_RT_TILE_COL_PTR {
         3
+    } else if i == TILED_RT_ROWS_LEFT {
+        2
     } else {
         1
     }
 }
 
-// `compile`: a fresh function whose entry block is sealed at once; `which`
-// is a `TILED_RT_*` for the entry points and 100-102 for the fault,
-// charge and ensure helpers.
+// One fresh function per runtime operation, with its entry block sealed.
 fn tl_compile(
     inout module: Module,
     in imports: TiledImports,
@@ -237,35 +270,40 @@ fn tl_compile(
     } else {
         param0
     };
-    if which == 100 {
+    if which == TL_FAULT {
         tl_fault(inout builder, in module, in imports, param0);
-    } else if which == 101 {
+    } else if which == TL_CHARGE {
         tl_charge_region(inout builder, in module, in imports, param0, param1);
-    } else if which == 102 {
+    } else if which == TL_GROW {
         tl_ensure_tiles(inout builder, in module, in imports, param0, param1);
-    } else if which == 0 {
+    } else if which == TILED_RT_NEW {
         tl_new(inout builder, in module, in imports, param0, param1, param2, param3, param4);
-    } else if which == 1 {
+    } else if which == TILED_RT_LEN {
         tl_len(inout builder, in module, in imports, param0);
-    } else if which == 2 {
+    } else if which == TILED_RT_TILE_COUNT {
         tl_tile_count(inout builder, in module, in imports, param0);
-    } else if which == 3 {
+    } else if which == TILED_RT_PUSH_BEGIN {
         tl_push_begin(inout builder, in module, in imports, param0);
-    } else if which == 4 {
+    } else if which == TILED_RT_HOT_LOAD {
         tl_hot_load(inout builder, in module, in imports, param0, param1, param2, param3);
-    } else if which == 5 {
+    } else if which == TILED_RT_HOT_STORE {
         tl_hot_store(inout builder, in module, in imports, param0, param1, param2, param3, param4);
-    } else if which == 6 {
+    } else if which == TILED_RT_COLD_LOAD {
         let ptr = tl_cold_ptr(inout builder, in module, in imports, param0, param1, param2);
         let word = tl_ld(inout builder, ptr, 0);
         ins_return1(inout builder, word);
-    } else if which == 7 {
+    } else if which == TILED_RT_COLD_STORE {
         let ptr = tl_cold_ptr(inout builder, in module, in imports, param0, param1, param2);
         ins_store(inout builder, 0, param3, ptr, 0);
         let zero = rt_k(inout builder, 0);
         ins_return1(inout builder, zero);
-    } else if which == TILED_RT_LANE_LOAD {
-        tl_lane_load(inout builder, in module, in imports, param0, param1, param2, param3, param4);
+    } else if which == TILED_RT_RELEASE {
+        tl_release(inout builder, in module, in imports, param0);
+    } else if which == TILED_RT_ROWS_LEFT {
+        let (width, len) = tl_check_tile(inout builder, in module, in imports, param0, param1);
+        let start = ins_imul(inout builder, param1, width);
+        let left = ins_isub(inout builder, len, start);
+        ins_return1(inout builder, left);
     } else {
         let ptr = tl_tile_col_ptr(inout builder, in module, in imports, param0, param1, param2);
         ins_return1(inout builder, ptr);
@@ -378,23 +416,124 @@ fn tl_checked_mul(
     ins_imul(inout builder, lhs, rhs)
 }
 
-// `checked_add_imm_or_fault` for `imm` = 63, the one use.
-fn tl_checked_add63(
+// Reserve room for the alignment prefix before changing either pointer.
+// An aligned address is for reads and writes. Only the raw pointer is freed.
+fn tl_grow_column(
     inout builder.{raw}: Builder,
     in module: Module,
     in imports: TiledImports,
-    lhs: Value,
-    fault: i64,
-) -> Value {
-    // (u64::MAX - 63) as i64
-    let overflow = ins_icmp_imm(inout builder, cc_ugt(), lhs, -64);
+    seq: Value,
+    raw_offset: i32,
+    data_offset: i32,
+    alignment: u64,
+    bytes: Value,
+    old_bytes: Value,
+) {
+    let id = tl_ld(inout builder, seq, T_REGION_ID);
+    let mapped = create_block(inout builder);
+    let heap = create_block(inout builder);
+    let done = create_block(inout builder);
+    ins_brif0(inout builder, id, mapped, heap);
+    switch_to_block(inout builder, mapped);
+    let limit_offset = if data_offset == T_HOT_PTR {
+        T_HOT_LIMIT
+    } else {
+        T_COLD_LIMIT
+    };
+    let limit = tl_ld(inout builder, seq, limit_offset);
+    let overflow = ins_icmp(inout builder, cc_ugt(), bytes, limit);
+    let failed = create_block(inout builder);
+    let grow = create_block(inout builder);
+    ins_brif0(inout builder, overflow, failed, grow);
+    switch_to_block(inout builder, grow);
+    let pair = ins_iadd_imm(inout builder, seq, widen_i64(data_offset));
+    // Fresh anonymous pages start at zero, including every unused lane.
+    // Neither column ever moves or shrinks.
+    let _ = obtain_pages(inout builder, in module, imports.vm, pair, limit, bytes, failed);
+    ins_jump0(inout builder, done);
+    switch_to_block(inout builder, failed);
+    tl_trigger_fault(inout builder, in module, in imports, TF_MEMORY);
+    switch_to_block(inout builder, heap);
+    let mask = wrapping_i64(0 -% alignment);
+    let padding = wrapping_i64(alignment -% 1);
+    let overflow = ins_icmp_imm(inout builder, cc_ugt(), bytes, mask);
     let fail_blk = create_block(inout builder);
     let ok_blk = create_block(inout builder);
     ins_brif0(inout builder, overflow, fail_blk, ok_blk);
     switch_to_block(inout builder, fail_blk);
-    tl_trigger_fault(inout builder, in module, in imports, fault);
+    tl_trigger_fault(inout builder, in module, in imports, TF_MEMORY);
     switch_to_block(inout builder, ok_blk);
-    ins_iadd_imm(inout builder, lhs, 63)
+
+    let allocated = ins_iadd_imm(inout builder, bytes, padding);
+    let request = vals1(allocated);
+    let raw = rt_call1(inout builder, in module, imports.malloc, in request.as_slice());
+    alloc_stats_allocated(inout builder, in module, imports.stats, allocated);
+    tl_check_non_null(inout builder, in module, in imports, raw, TF_MEMORY);
+    let last = ins_iadd_imm(inout builder, raw, padding);
+    let boundary = rt_k(inout builder, mask);
+    let data = ins_band(inout builder, last, boundary);
+    let old_raw = tl_ld(inout builder, seq, raw_offset);
+    let present = ins_icmp_imm(inout builder, cc_ne(), old_raw, 0);
+    let copy = create_block(inout builder);
+    let finish = create_block(inout builder);
+    ins_brif0(inout builder, present, copy, finish);
+    switch_to_block(inout builder, copy);
+    let old = tl_ld(inout builder, seq, data_offset);
+    let move_args = vals3(data, old, old_bytes);
+    rt_call(inout builder, in module, imports.memmove, in move_args.as_slice());
+    let free_args = vals1(old_raw);
+    rt_call(inout builder, in module, imports.free, in free_args.as_slice());
+    alloc_stats_freed(inout builder, in module, imports.stats);
+    ins_jump0(inout builder, finish);
+    switch_to_block(inout builder, finish);
+
+    // The unused lanes of the last tile must read as zero.
+    let tail = ins_iadd(inout builder, data, old_bytes);
+    let extra = ins_isub(inout builder, bytes, old_bytes);
+    let zero = rt_k(inout builder, 0);
+    let clear = vals3(tail, zero, extra);
+    rt_call(inout builder, in module, imports.memset, in clear.as_slice());
+    tl_st(inout builder, raw, seq, raw_offset);
+    tl_st(inout builder, data, seq, data_offset);
+    ins_jump0(inout builder, done);
+    switch_to_block(inout builder, done);
+}
+
+fn tl_release(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    in imports: TiledImports,
+    seq: Value,
+) {
+    let present = ins_icmp_imm(inout builder, cc_ne(), seq, 0);
+    let release = create_block(inout builder);
+    let done = create_block(inout builder);
+    ins_brif0(inout builder, present, release, done);
+    switch_to_block(inout builder, release);
+    let id = tl_ld(inout builder, seq, T_REGION_ID);
+    let mapped = create_block(inout builder);
+    let heap = create_block(inout builder);
+    ins_brif0(inout builder, id, mapped, heap);
+    switch_to_block(inout builder, mapped);
+    let total = tl_ld(inout builder, seq, T_MAPPING_BYTES);
+    release_pages(inout builder, in module, imports.vm, seq, total);
+    ins_jump0(inout builder, done);
+    switch_to_block(inout builder, heap);
+    let hot = tl_ld(inout builder, seq, T_HOT_RAW);
+    let cold = tl_ld(inout builder, seq, T_COLD_RAW);
+    let hot_args = vals1(hot);
+    let cold_args = vals1(cold);
+    let owner_args = vals1(seq);
+    rt_call(inout builder, in module, imports.free, in hot_args.as_slice());
+    rt_call(inout builder, in module, imports.free, in cold_args.as_slice());
+    rt_call(inout builder, in module, imports.free, in owner_args.as_slice());
+    alloc_stats_freed_if_set(inout builder, in module, imports.stats, hot);
+    alloc_stats_freed_if_set(inout builder, in module, imports.stats, cold);
+    alloc_stats_freed(inout builder, in module, imports.stats);
+    ins_jump0(inout builder, done);
+    switch_to_block(inout builder, done);
+    let zero = rt_k(inout builder, 0);
+    ins_return1(inout builder, zero);
 }
 
 fn tl_checked_shl3(
@@ -458,7 +597,7 @@ fn tl_charge_region(
     switch_to_block(inout builder, do_alloc);
     let delta = ins_isub(inout builder, target, charged);
     let args = vals2(region_id, delta);
-    rt_call(inout builder, in module, imports.region_alloc, in args.as_slice());
+    rt_call(inout builder, in module, imports.region_charge, in args.as_slice());
     tl_st(inout builder, target, seq, T_CHARGED);
     ins_jump0(inout builder, done);
     switch_to_block(inout builder, done);
@@ -488,7 +627,11 @@ fn tl_ensure_tiles(
     let shifted = ins_ishl_imm(inout builder, base_cap, 1);
     let doubled = ins_select(inout builder, can_double, shifted, needed);
     let use_doubled = ins_icmp(inout builder, cc_uge(), doubled, needed);
-    let new_tiles = ins_select(inout builder, use_doubled, doubled, needed);
+    let heap_tiles = ins_select(inout builder, use_doubled, doubled, needed);
+    // VM growth rounds up to whole granules within a fixed reservation.
+    let id = tl_ld(inout builder, seq, T_REGION_ID);
+    let mapped = ins_icmp_imm(inout builder, cc_ne(), id, 0);
+    let new_tiles = ins_select(inout builder, mapped, needed, heap_tiles);
 
     let stride = tl_ld(inout builder, seq, T_STRIDE);
     let new_hot_bytes = tl_checked_mul(
@@ -499,43 +642,18 @@ fn tl_ensure_tiles(
         stride,
         TF_MEMORY,
     );
-    let alloc_bytes = tl_checked_add63(
+    let old_bytes = tl_ld(inout builder, seq, T_HOT_BYTES);
+    tl_grow_column(
         inout builder,
         in module,
         in imports,
+        seq,
+        T_HOT_RAW,
+        T_HOT_PTR,
+        COLUMN_ALIGN_BYTES,
         new_hot_bytes,
-        TF_MEMORY,
+        old_bytes,
     );
-    let malloc_args = vals1(alloc_bytes);
-    let new_raw = rt_call1(inout builder, in module, imports.malloc, in malloc_args.as_slice());
-    alloc_stats_allocated(inout builder, in module, imports.stats, alloc_bytes);
-    tl_check_non_null(inout builder, in module, in imports, new_raw, TF_MEMORY);
-    let zero = rt_k(inout builder, 0);
-    let memset_args = vals3(new_raw, zero, alloc_bytes);
-    rt_call(inout builder, in module, imports.memset, in memset_args.as_slice());
-
-    let raw_plus = ins_iadd_imm(inout builder, new_raw, 63);
-    let mask = rt_k(inout builder, -64);
-    let new_aligned = ins_band(inout builder, raw_plus, mask);
-
-    let old_raw = tl_ld(inout builder, seq, T_HOT_RAW);
-    let old_aligned = tl_ld(inout builder, seq, T_HOT_PTR);
-    let old_bytes = tl_ld(inout builder, seq, T_HOT_BYTES);
-    let has_old = ins_icmp_imm(inout builder, cc_ne(), old_raw, 0);
-    let copy_old = create_block(inout builder);
-    let after_copy = create_block(inout builder);
-    ins_brif0(inout builder, has_old, copy_old, after_copy);
-    switch_to_block(inout builder, copy_old);
-    let memmove_args = vals3(new_aligned, old_aligned, old_bytes);
-    rt_call(inout builder, in module, imports.memmove, in memmove_args.as_slice());
-    let free_args = vals1(old_raw);
-    rt_call(inout builder, in module, imports.free, in free_args.as_slice());
-    alloc_stats_freed(inout builder, in module, imports.stats);
-    ins_jump0(inout builder, after_copy);
-    switch_to_block(inout builder, after_copy);
-
-    tl_st(inout builder, new_raw, seq, T_HOT_RAW);
-    tl_st(inout builder, new_aligned, seq, T_HOT_PTR);
     tl_st(inout builder, new_hot_bytes, seq, T_HOT_BYTES);
 
     let width = tl_ld(inout builder, seq, T_W);
@@ -571,16 +689,17 @@ fn tl_ensure_tiles(
         new_cold_words,
         TF_MEMORY,
     );
-    let old_cold = tl_ld(inout builder, seq, T_COLD_PTR);
-    let realloc_args = vals2(old_cold, new_cold_bytes);
-    let new_cold = rt_call1(inout builder, in module, imports.realloc, in realloc_args.as_slice());
-    alloc_stats_reallocated(inout builder, in module, imports.stats, new_cold_bytes);
-    tl_check_non_null(inout builder, in module, in imports, new_cold, TF_MEMORY);
-    let tail = ins_iadd(inout builder, new_cold, old_cold_bytes);
-    let delta_cold = ins_isub(inout builder, new_cold_bytes, old_cold_bytes);
-    let tail_args = vals3(tail, zero, delta_cold);
-    rt_call(inout builder, in module, imports.memset, in tail_args.as_slice());
-    tl_st(inout builder, new_cold, seq, T_COLD_PTR);
+    tl_grow_column(
+        inout builder,
+        in module,
+        in imports,
+        seq,
+        T_COLD_RAW,
+        T_COLD_PTR,
+        SIDE_ALIGN_BYTES,
+        new_cold_bytes,
+        old_cold_bytes,
+    );
     ins_jump0(inout builder, finish);
 
     switch_to_block(inout builder, finish);
@@ -608,15 +727,6 @@ fn tl_new(
     tl_trigger_fault(inout builder, in module, in imports, TF_INVALID);
     switch_to_block(inout builder, ok_blk);
 
-    let record_size = rt_k(inout builder, T_RECORD_BYTES);
-    let malloc_args = vals1(record_size);
-    let seq = rt_call1(inout builder, in module, imports.malloc, in malloc_args.as_slice());
-    alloc_stats_allocated(inout builder, in module, imports.stats, record_size);
-    tl_check_non_null(inout builder, in module, in imports, seq, TF_MEMORY);
-    let zero = rt_k(inout builder, 0);
-    let memset_args = vals3(seq, zero, record_size);
-    rt_call(inout builder, in module, imports.memset, in memset_args.as_slice());
-
     let width_minus_1 = ins_iadd_imm(inout builder, width, -1);
     let numerator = ins_iadd(inout builder, stride, width_minus_1);
     let hot_per_row = ins_udiv(inout builder, numerator, width);
@@ -625,6 +735,54 @@ fn tl_new(
     let eight = rt_k(inout builder, 8);
     let at_least_8 = ins_icmp_imm(inout builder, cc_uge(), sum, 8);
     let row_charge = ins_select(inout builder, at_least_8, sum, eight);
+
+    let mapped = create_block(inout builder);
+    let heap = create_block(inout builder);
+    let ready = create_block(inout builder);
+    append_block_param(inout builder, ready, ty_i64());
+    ins_brif0(inout builder, region_id, mapped, heap);
+    switch_to_block(inout builder, mapped);
+    // Even when another owner releases its slots, this owner can never
+    // fit more than floor(capacity / row_charge) rows. Allow for one
+    // partial tile at the end of each column. Width and stride come from
+    // the checked layout. The region capacity is below 2^31 bytes.
+    let capacity = tl_ld(inout builder, region_id, R_CAP);
+    let rows = ins_udiv(inout builder, capacity, row_charge);
+    let tiles = tl_safe_div_ceil(inout builder, rows, width);
+    let hot = ins_imul(inout builder, tiles, stride);
+    let hot_limit = round_up(inout builder, hot);
+    let cold_rows = ins_imul(inout builder, tiles, width);
+    let cold = ins_imul(inout builder, cold_rows, cold_bytes);
+    let cold_limit = round_up(inout builder, cold);
+    let columns = ins_iadd(inout builder, hot_limit, cold_limit);
+    let total = ins_iadd_imm(inout builder, columns, wrapping_i64(GUARD));
+    let failed = create_block(inout builder);
+    let base = reserve_header(inout builder, in module, imports.vm, total, failed);
+    let hot_ptr = ins_iadd_imm(inout builder, base, wrapping_i64(GUARD));
+    let cold_ptr = ins_iadd(inout builder, hot_ptr, hot_limit);
+    tl_st(inout builder, hot_ptr, base, T_HOT_PTR);
+    tl_st(inout builder, cold_ptr, base, T_COLD_PTR);
+    tl_st(inout builder, hot_limit, base, T_HOT_LIMIT);
+    tl_st(inout builder, cold_limit, base, T_COLD_LIMIT);
+    tl_st(inout builder, total, base, T_MAPPING_BYTES);
+    let mapped_args = vals1(base);
+    ins_jump(inout builder, ready, in mapped_args.as_slice());
+    switch_to_block(inout builder, failed);
+    tl_trigger_fault(inout builder, in module, in imports, TF_MEMORY);
+
+    switch_to_block(inout builder, heap);
+    let record_size = rt_k(inout builder, T_RECORD_BYTES);
+    let malloc_args = vals1(record_size);
+    let seq = rt_call1(inout builder, in module, imports.malloc, in malloc_args.as_slice());
+    alloc_stats_allocated(inout builder, in module, imports.stats, record_size);
+    tl_check_non_null(inout builder, in module, in imports, seq, TF_MEMORY);
+    let zero = rt_k(inout builder, 0);
+    let memset_args = vals3(seq, zero, record_size);
+    rt_call(inout builder, in module, imports.memset, in memset_args.as_slice());
+    let heap_args = vals1(seq);
+    ins_jump(inout builder, ready, in heap_args.as_slice());
+    switch_to_block(inout builder, ready);
+    let seq = block_param(inout builder, ready, 0);
 
     tl_st(inout builder, width, seq, T_W);
     tl_st(inout builder, stride, seq, T_STRIDE);
@@ -822,14 +980,15 @@ fn tl_cold_ptr(
     ins_iadd(inout builder, cold_ptr, byte_off)
 }
 
-fn tl_tile_col_ptr(
+// Both a mask and a column snapshot require an existing tile, even if
+// the snapshot would read only cleared bytes in the reserved buffer.
+fn tl_check_tile(
     inout builder.{raw}: Builder,
     in module: Module,
     in imports: TiledImports,
     seq: Value,
     tile_idx: Value,
-    col_off: Value,
-) -> Value {
+) -> (Value, Value) {
     tl_check_non_null(inout builder, in module, in imports, seq, TF_INVALID);
     let len = tl_ld(inout builder, seq, T_LEN);
     let width = tl_ld(inout builder, seq, T_W);
@@ -841,28 +1000,21 @@ fn tl_tile_col_ptr(
     switch_to_block(inout builder, fail_blk);
     tl_trigger_fault(inout builder, in module, in imports, TF_BOUNDS);
     switch_to_block(inout builder, ok_blk);
-
-    let stride = tl_ld(inout builder, seq, T_STRIDE);
-    let tile_off = ins_imul(inout builder, tile_idx, stride);
-    let off = ins_iadd(inout builder, tile_off, col_off);
-    let hot_ptr = tl_ld(inout builder, seq, T_HOT_PTR);
-    ins_iadd(inout builder, hot_ptr, off)
+    (width, len)
 }
 
-// Lane `lane` of a column's tile: zero for a lane past the last row, since a
-// tile is cleared when it is allocated.
-fn tl_lane_load(
+fn tl_tile_col_ptr(
     inout builder.{raw}: Builder,
     in module: Module,
     in imports: TiledImports,
     seq: Value,
     tile_idx: Value,
     col_off: Value,
-    elem_bytes: Value,
-    lane: Value,
-) {
-    let column = tl_tile_col_ptr(inout builder, in module, in imports, seq, tile_idx, col_off);
-    let lane_off = ins_imul(inout builder, lane, elem_bytes);
-    let ptr = ins_iadd(inout builder, column, lane_off);
-    tl_return_elem(inout builder, ptr, elem_bytes);
+) -> Value {
+    let _ = tl_check_tile(inout builder, in module, in imports, seq, tile_idx);
+    let stride = tl_ld(inout builder, seq, T_STRIDE);
+    let tile_off = ins_imul(inout builder, tile_idx, stride);
+    let off = ins_iadd(inout builder, tile_off, col_off);
+    let hot_ptr = tl_ld(inout builder, seq, T_HOT_PTR);
+    ins_iadd(inout builder, hot_ptr, off)
 }

@@ -1,0 +1,130 @@
+//! Schedule one cursor update per uninterrupted run of boxes. The
+//! per-block window is discarded on every control-flow edge.
+use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/egraph::region_bumps::RegionBumps;
+use @vesper/native-backend::scalar::NO_VALUE;
+use @vesper/place-ir::{InstRow, Op, Pat};
+use @vesper/place-ir-lower::lower::L;
+use self::abi::{ScalarKind, conversion_spells, is_integer, scalar_kind};
+use self::call_graph::{PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS};
+use self::native::{BIND_NAME, BIND_PATTERN, WIDEN_CONVERSION_PREFIX};
+use self::region::{
+    MAX_REGION_CHARGE,
+    REGION_WORD_BYTES,
+    RegionOp,
+    RegionScope,
+    allocation_bytes,
+    box_payload,
+    region_call,
+    region_receiver,
+};
+use self::region_timeline::discardable_payload;
+use self::string_owners::string_box;
+
+pub copy struct BoxRun {
+    end: u64,
+    last: u64,
+    offset: u64,
+    address: u64,
+}
+
+pub copy struct Reservation {
+    bytes: u64,
+    records: u64,
+    offset: u64,
+}
+
+// No user calls, projected reads, pattern tests, or observation of the
+// region state can occur between the first reservation and its last use.
+fn transparent(in low: L, inst: InstRow) -> bool {
+    match inst.op {
+        Op::Const | Op::Unit | Op::Tuple | Op::Data => discardable_payload(in low, inst.ty),
+        Op::Unary =>
+            is_integer(scalar_kind(in low, inst.ty))
+                && conversion_spells(
+                    in low,
+                    n32(low.program.op(inst.a)),
+                    low.ctx.types.name(inst.ty),
+                    in WIDEN_CONVERSION_PREFIX.as_bytes(),
+                ),
+        Op::Bind =>
+            inst.n == inc(BIND_NAME) && low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Bind,
+        Op::Read =>
+            inst.n == PLAIN_READ_WORDS
+                && low.program.op(add(inst.a, READ_PROJECTIONS)) == 0
+                && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0,
+        _ => false,
+    }
+}
+
+impl BoxRun {
+    pub fn new(end: u64) -> BoxRun {
+        BoxRun { end, last: 0, offset: 0, address: NO_VALUE }
+    }
+
+    pub fn reserve(
+        inout self.{end, last, offset},
+        in low: L,
+        in scope: RegionScope,
+        site: u64,
+        inst: InstRow,
+        receiver: u32,
+        size: u64,
+    ) -> Reservation {
+        if site <= self.last && self.offset != 0 {
+            let offset = self.offset;
+            self.offset = add(offset, size);
+            return Reservation { bytes: 0, records: 0, offset };
+        }
+        self.last = site;
+        self.offset = size;
+        let start = RegionBumps::start(
+            w(receiver),
+            inst.tin,
+            REGION_WORD_BYTES,
+            MAX_REGION_CHARGE,
+        );
+        if inst.fallible != 0
+            || inst.has_token == 0
+            || low.ctx.types.name(inst.ty) != low.ctx.world.k.region_box
+        {
+            return Reservation { bytes: size, records: 1, offset: 0 };
+        }
+        let mut run = match start.append(w(receiver), inst.tin, inst.tout, size) {
+            Option::Some(first) => first,
+            Option::None => return Reservation { bytes: size, records: 1, offset: 0 },
+        };
+        for i in inc(site)..self.end {
+            let next = low.program.inst(i);
+            if next.fallible != 0 {
+                break;
+            }
+            if transparent(in low, next) {
+                if next.has_token != 0 && !run.pass_token(next.tin, next.tout) {
+                    break;
+                }
+                continue;
+            }
+            if next.has_token == 0
+                || region_call(in low, next, in scope) != RegionOp::Box
+                || low.ctx.types.name(next.ty) != low.ctx.world.k.region_box
+            {
+                break;
+            }
+            // A sink must register its finalizer before a failing
+            // capacity check. Do not hoist that check past the transfer.
+            if scalar_kind(in low, box_payload(in low, next.ty)) == ScalarKind::OwnedBox
+                || string_box(in low, next.ty)
+            {
+                break;
+            }
+            let label = region_receiver(in low, next, in scope);
+            run = match run.append(w(label), next.tin, next.tout, allocation_bytes(in low, next)) {
+                Option::Some(extended) => extended,
+                Option::None => break,
+            };
+            self.last = i;
+        }
+        Reservation { bytes: run.bytes, records: run.records, offset: 0 }
+    }
+}

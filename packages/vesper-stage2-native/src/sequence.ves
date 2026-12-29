@@ -43,6 +43,7 @@ use self::abi::{
     is_aggregate,
     is_float,
     is_private_sequence,
+    is_private_slice,
     is_stack_sequence,
     is_wide,
     product_adt,
@@ -83,6 +84,7 @@ use self::native::{
     plan_value,
 };
 use self::patterns::LITERAL_WORDS;
+use self::region::{RegionPlan, sequence_box};
 use self::region_collections::{SEQ_DATA, SEQ_LENGTH, grow_sequence, guard};
 use self::sequence_acyclic_builder::ephemeral_owner;
 use self::sequence_append::{append_call_budget, append_kernel};
@@ -169,8 +171,8 @@ pub copy struct SequenceArgument {
     path: u64,
 }
 
-pub copy struct StackSequence {
-    owner: u32,
+pub struct StackSequence {
+    owners: ChunkSeq[u32],
     layout: SequenceLayout,
     finish: Option[u32],
     element: ElementLayout,
@@ -202,7 +204,7 @@ pub struct SequenceFrame {
 copy struct ViewSlot {
     dest: u32,
     offset: u64,
-    region: bool,
+    region_owner: Option[u64],
     range: Option[StaticRange],
 }
 
@@ -320,9 +322,13 @@ impl SequenceFrame {
     }
 
     pub fn is_region_view(in self, dest: u32) -> bool {
+        self.region_view_owner(dest).is_some()
+    }
+
+    pub fn region_view_owner(in self, dest: u32) -> Option[u64] {
         match self.view(dest) {
-            Option::Some(slot) => slot.region,
-            Option::None => false,
+            Option::Some(slot) => slot.region_owner,
+            Option::None => Option::None,
         }
     }
 
@@ -402,6 +408,7 @@ pub fn plan_sequence_frame(
     in low: L,
     f: FnR,
     row: FnRow,
+    in region: RegionPlan,
     builder_symbol: bool,
     hosted_constructor: Option[u32],
 ) -> Option[SequenceFrame] {
@@ -421,6 +428,11 @@ pub fn plan_sequence_frame(
     for i in 0..f.param_count {
         let p = low.ast.param(add(f.param_start, i));
         let kind = scalar_kind(in low, p.ty);
+        // Tiled loans pass their stable descriptor directly. They have
+        // neither a stack buffer nor a ChunkSeq append kernel.
+        if kind == ScalarKind::TileSequence {
+            continue;
+        }
         if kind == ScalarKind::FixedSequence {
             if p.pass == TyPass::Inout {
                 let valid = match element_layout(in low, p.ty) {
@@ -450,7 +462,7 @@ pub fn plan_sequence_frame(
         shared_word_slice = shared_word_slice
             || (kind == ScalarKind::WordSlice && p.pass == TyPass::In);
         if is_private_sequence(kind) {
-            if p.pass == TyPass::Inout && scalar_kind(in low, p.ty) == ScalarKind::WordSlice {
+            if p.pass == TyPass::Inout && is_private_slice(kind) {
                 if !mutable_slice_loan(in low, f, row, p.name, p.ty, inout values) {
                     return Option::None;
                 }
@@ -575,10 +587,29 @@ pub fn plan_sequence_frame(
                             if !frame_fits(frame.bytes, VIEW_STORAGE_BYTES) {
                                 return Option::None;
                             }
+                            // A region tests bounds at execution. For two
+                            // views of the same owner, prove disjointness
+                            // from their endpoints independently of length.
+                            if kind == Option::Some(SequenceOp::SubSlice) && arg.root != 0 {
+                                let lengths = ChunkSeq::new[KnownLength]();
+                                if let Option::Some(range) = proven_range(
+                                    in low,
+                                    block,
+                                    i,
+                                    inst,
+                                    in lengths,
+                                ) {
+                                    checked_ranges.push(CertifiedRange {
+                                        dest: inst.dest,
+                                        owner: n32(arg.root -% 1),
+                                        range,
+                                    });
+                                }
+                            }
                             frame.views.push(ViewSlot {
                                 dest: inst.dest,
                                 offset: frame.bytes,
-                                region: true,
+                                region_owner: Option::Some(arg.root),
                                 range: Option::None,
                             });
                             frame.bytes = add(frame.bytes, VIEW_STORAGE_BYTES);
@@ -605,8 +636,12 @@ pub fn plan_sequence_frame(
                 } else {
                     Option::None
                 };
-                frame.views
-                    .push(ViewSlot { dest: inst.dest, offset: frame.bytes, region: false, range });
+                frame.views.push(ViewSlot {
+                    dest: inst.dest,
+                    offset: frame.bytes,
+                    region_owner: Option::None,
+                    range,
+                });
                 frame.bytes = add(frame.bytes, VIEW_STORAGE_BYTES);
                 continue;
             }
@@ -622,6 +657,7 @@ pub fn plan_sequence_frame(
                 in low,
                 row,
                 i,
+                in region,
                 in frame.nested,
                 inout checked_ranges,
             ) {
@@ -631,13 +667,15 @@ pub fn plan_sequence_frame(
             if !frame_fits(frame.bytes, allocation.layout.bytes) {
                 return Option::None;
             }
-            frame.slots.push(SequenceSlot {
-                constructor: inst.dest,
-                owner: allocation.owner,
-                offset: frame.bytes,
-                finish: allocation.finish,
-                element: allocation.element,
-            });
+            for owner in allocation.owners {
+                frame.slots.push(SequenceSlot {
+                    constructor: inst.dest,
+                    owner,
+                    offset: frame.bytes,
+                    finish: allocation.finish,
+                    element: allocation.element,
+                });
+            }
             frame.bytes = add(frame.bytes, allocation.layout.bytes);
         }
     }
@@ -1376,6 +1414,17 @@ fn owner_step(
     if state.finish.is_some() || state.moved {
         return Option::None;
     }
+    if !state.linear && sequence_box(in low, inst) {
+        let at = call_argument(inst.a, 0);
+        if low.program.op(at) != TyPass::Sink
+            || !includes_value(in state.values.as_slice(), low.program.op(add(at, ARGUMENT_VALUE)))
+            || low.program.path(low.program.op(add(at, ARGUMENT_PATH))).n != 0
+        {
+            return Option::None;
+        }
+        state.moved = true;
+        return Option::Some(minimum);
+    }
     for i in 0..nested.len() {
         if let Option::Some(transfer) = nested.try_get(i) {
             if transfer.child == state.name && transfer.push == inst.dest {
@@ -1554,10 +1603,69 @@ fn predecessor_minimum(in cfg: SequenceCfg, b: u64, in lower: Slice[u64]) -> u64
     if min == NO_VALUE { 0 } else { min }
 }
 
+// Trace all reads before accepting a move. The source and each binding
+// recovered with take designate the same stack buffer, whose capacity
+// must cover pushes through every one of those names.
+fn collect_owner_reads(
+    in low: L,
+    row: FnRow,
+    in cfg: SequenceCfg,
+    origin: u64,
+    binding_at: u64,
+    inout state.{name, ty, values}: OwnerState,
+) -> bool {
+    let owner = state.name;
+    for i in 0..cfg.order.len() {
+        let b = cfg.order.try_get(i).unwrap_or(0);
+        let block = low.program.block(add(row.b0, b));
+        for j in block.i0..add(block.i0, block.ic) {
+            let inst = low.program.inst(j);
+            if inst.op == Op::Read && low.program.op(inst.a) == w(owner) {
+                let pass = low.program.op(add(inst.a, READ_PASS));
+                if !cfg.dominates(origin, b)
+                    || (b == origin && j <= binding_at)
+                    || !(pass == TyPass::In || pass == TyPass::Inout || pass == TyPass::Sink)
+                    || !owner_read(in low, inst, state.ty, wrapping_u8(pass))
+                {
+                    return false;
+                }
+                state.values.push(w(inst.dest));
+            }
+        }
+    }
+    true
+}
+
+// Only the timeline knows which allocation a take consumes. The same
+// byte offset can name several different boxes between rewinds.
+fn taken_owner(
+    in low: L,
+    in region: RegionPlan,
+    block: BlockRow,
+    at: u64,
+    inst: InstRow,
+    boxed: u64,
+) -> Option[u32] {
+    if boxed == NO_VALUE || inst.op != Op::Call || inc(at) >= add(block.i0, block.ic) {
+        return Option::None;
+    }
+    let change = region.change(inst)?;
+    if change.origin != boxed {
+        return Option::None;
+    }
+    let owner = binding(in low, low.program.inst(inc(at)), inst.dest);
+    if owner == n32(NO_VALUE) {
+        Option::None
+    } else {
+        Option::Some(owner)
+    }
+}
+
 pub fn plan_stack_sequence(
     in low: L,
     row: FnRow,
     constructor_at: u64,
+    in region: RegionPlan,
     in nested: ChunkSeq[NestedRow],
     inout ranges: ChunkSeq[CertifiedRange],
 ) -> Option[StackSequence] {
@@ -1599,16 +1707,10 @@ pub fn plan_stack_sequence(
         _ => return Option::None,
     };
     let binding_at = inc(constructor_at);
-    let binding = low.program.inst(binding_at);
-    if binding.op != Op::Bind
-        || binding.n != inc(BIND_NAME)
-        || low.program.op(binding.a) != w(ctor.dest)
-        || low.program.op(add(binding.a, BIND_PATTERN)) != Pat::Bind
-        || low.program.tag(add(binding.a, BIND_NAME)) != Tag::Name
-    {
+    let owner = binding(in low, low.program.inst(binding_at), ctor.dest);
+    if owner == n32(NO_VALUE) {
         return Option::None;
     }
-    let owner = n32(low.program.op(add(binding.a, BIND_NAME)));
     let limit = inline_limit(element.stride)?;
     let mut state = OwnerState {
         name: owner,
@@ -1622,24 +1724,13 @@ pub fn plan_stack_sequence(
         moved: false,
     };
     state.values.push(w(ctor.dest));
-    for i in 0..cfg.order.len() {
-        let b = cfg.order.try_get(i).unwrap_or(0);
-        let block = low.program.block(add(row.b0, b));
-        for j in block.i0..add(block.i0, block.ic) {
-            let inst = low.program.inst(j);
-            if inst.op == Op::Read && low.program.op(inst.a) == w(owner) {
-                let pass = low.program.op(add(inst.a, READ_PASS));
-                if !cfg.dominates(origin, b)
-                    || (b == origin && j <= binding_at)
-                    || !(pass == TyPass::In || pass == TyPass::Inout || pass == TyPass::Sink)
-                    || !owner_read(in low, inst, ctor.ty, wrapping_u8(pass))
-                {
-                    return Option::None;
-                }
-                state.values.push(w(inst.dest));
-            }
-        }
+    let mut owners = ChunkSeq::new[u32]();
+    owners.push(owner);
+    if !collect_owner_reads(in low, row, in cfg, origin, binding_at, inout state) {
+        return Option::None;
     }
+    let mut boxed = NO_VALUE;
+    let mut rebound = NO_VALUE;
     let mut lower = ChunkSeq::new[u64]();
     lower.resize(row.bc, 0);
     for i in 0..cfg.order.len() {
@@ -1653,7 +1744,7 @@ pub fn plan_stack_sequence(
         };
         for j in block.i0..add(block.i0, block.ic) {
             let inst = low.program.inst(j);
-            if b == origin && (j == constructor_at || j == binding_at) {
+            if j == rebound || (b == origin && (j == constructor_at || j == binding_at)) {
                 continue;
             }
             if !dominated || (b == origin && j < constructor_at) {
@@ -1662,12 +1753,26 @@ pub fn plan_stack_sequence(
                 }
                 continue;
             }
-            if inst.op == Op::Read && low.program.op(inst.a) == w(owner) {
+            if let Option::Some(name) = taken_owner(in low, in region, block, j, inst, boxed) {
+                rebound = inc(j);
+                state.name = name;
+                state.moved = false;
+                boxed = NO_VALUE;
+                owners.push(name);
+                if inst.ty != ctor.ty
+                    || !collect_owner_reads(in low, row, in cfg, b, rebound, inout state)
+                {
+                    return Option::None;
+                }
+                continue;
+            }
+            if inst.op == Op::Read && low.program.op(inst.a) == w(state.name) {
                 if state.finish.is_some() || state.moved {
                     return Option::None;
                 }
                 continue;
             }
+            let moved = state.moved;
             minimum = match owner_step(
                 in low,
                 row,
@@ -1682,9 +1787,12 @@ pub fn plan_stack_sequence(
                 Option::Some(next) => next,
                 Option::None => return Option::None,
             };
+            if !moved && state.moved && sequence_box(in low, inst) {
+                boxed = inst.a;
+            }
         }
         for at in block.ta..add(block.ta, block.tn) {
-            if owner_reference(in low, at, owner, in state.values) {
+            if owner_reference(in low, at, state.name, in state.values) {
                 return Option::None;
             }
         }
@@ -1700,7 +1808,7 @@ pub fn plan_stack_sequence(
     };
     match inline_layout(capacity, element.stride) {
         Option::Some(layout) =>
-            Option::Some(StackSequence { owner, layout, finish: state.finish, element }),
+            Option::Some(StackSequence { owners, layout, finish: state.finish, element }),
         Option::None => Option::None,
     }
 }

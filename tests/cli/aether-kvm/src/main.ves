@@ -7,7 +7,7 @@
 // Live guests need /dev/kvm and userfaultfd needs the kernel's permission. A mode that reports itself unavailable
 // is skipped, unless VESPER_AETHER_REQUIRE_KVM, VESPER_REQUIRE_UFFD or VESPER_AETHER_REQUIRE_DEMAND is set.
 use @vesper-std/env::{var};
-use @vesper-std/fs::{IoError, read_path, write_path, write_stderr};
+use @vesper-std/fs::{IoError, read_path, write_path, write_stderr, write_stdout};
 use @vesper-test/blackbox::{
     CommandSpec,
     Completion,
@@ -348,9 +348,29 @@ fn answered(in reply: Reply, in expected: Slice[u8]) -> bool {
     reply.status == STATUS_OK && same(in reply.bytes.as_slice(), in expected)
 }
 
-// Whether a mode that reports itself unavailable, with no reply, may be skipped.
-fn skipped(in reply: Reply, require: bool) -> bool {
-    reply.status == STATUS_UNAVAILABLE && reply.bytes.len() == 0 && !require
+// Says on standard output, which the replay task shows even when the replay passes, that a check did
+// not run here, and why.
+fn note_skip(in what: Str) eff [Ffi[StdFs]] {
+    let mut note = ChunkSeq::new[u8]();
+    note.extend(in "aether-kvm: skipped, unavailable on this machine: ".as_bytes());
+    note.extend(in what.as_bytes());
+    note.extend(in "\n".as_bytes());
+    handle Fail[IoError] in {
+        write_stdout(in note.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// Whether a mode that reports itself unavailable, with no reply, may be skipped; a skip is
+// printed with `what`.
+fn skipped(in reply: Reply, require: bool, in what: Str) -> bool eff [Ffi[StdFs]] {
+    let skip = reply.status == STATUS_UNAVAILABLE && reply.bytes.len() == 0 && !require;
+    if skip {
+        note_skip(in what);
+    }
+    skip
 }
 
 fn push_hex(inout text: ChunkSeq[u8], value: u8) {
@@ -538,6 +558,7 @@ fn live_queries(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[St
     let block = invoke(in harness, in "--host|block");
     let replayed = invoke(in harness, in "--replay-host|block");
     if probe.status == STATUS_UNAVAILABLE && !required(in REQUIRE_KVM_VARIABLE) {
+        note_skip(in "live KVM queries");
         let mut refusal = copied(in probe.bytes.as_slice());
         refusal.try_set(QUERY_OFFSET, QUERY_PORT);
         expect(
@@ -756,7 +777,9 @@ fn image(inout harness: Harness, in name: Str, in elf: Slice[u8], in cmdline: St
     for mode in ["--load-uffd-pvh", "--load-copy-pvh"] {
         let restore = load_arguments(in mode, in file.as_str(), in cmdline, in size);
         let restored = invoke(in harness, in restore.as_str());
-        if plain.status == STATUS_OK && skipped(in restored, required(in REQUIRE_UFFD_VARIABLE)) {
+        if plain.status == STATUS_OK
+            && skipped(in restored, required(in REQUIRE_UFFD_VARIABLE), in "a userfaultfd restore")
+        {
             say(in "skipped a userfaultfd load\n".as_bytes());
         } else {
             expect(
@@ -818,7 +841,7 @@ fn images(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]]
     refused(inout harness, in odd.as_str(), in "huge pages over an odd size");
     let arguments = load_arguments(in "--load-huge-pvh", in good.as_str(), in "", in "2");
     let huge = invoke(in harness, in arguments.as_str());
-    if !skipped(in huge, false) {
+    if !skipped(in huge, false, in "a huge page restore") {
         compare(inout harness, in "ram 2", huge.status, in huge.bytes.as_slice());
         harness.visited = harness.visited -% 1;
     }
@@ -911,7 +934,7 @@ fn prefetched(inout harness: Harness, in file: Str, in set: Slice[u8], in loaded
     for mode in ["--load-uffd-pvh", "--load-copy-pvh"] {
         let arguments = hot_arguments(in "--hotset", in hot.as_str(), in mode, in file, in "");
         let warm = invoke(in harness, in arguments.as_str());
-        if skipped(in warm, required(in REQUIRE_UFFD_VARIABLE)) {
+        if skipped(in warm, required(in REQUIRE_UFFD_VARIABLE), in "a warm restore") {
             say(in "skipped a prefetch\n".as_bytes());
         } else {
             expect(inout harness, answered(in warm, in loaded), in "a prefetched load");
@@ -938,7 +961,7 @@ fn rejected_hotset(inout harness: Harness, in file: Str, in set: Slice[u8])
 fn live(inout harness: Harness, in arguments: Str, in expected: Slice[u8], in require: Str)
     eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let reply = invoke(in harness, in arguments);
-    if !skipped(in reply, required(in require)) {
+    if !skipped(in reply, required(in require), in arguments) {
         expect(inout harness, answered(in reply, in expected), in arguments);
     }
 }
@@ -974,7 +997,7 @@ fn guests(inout harness: Harness) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]]
     // The replayed demand restores need only userfaultfd.
     for mode in ["--replay-demand-uffd-pvh", "--replay-demand-copy-pvh"] {
         let replay = invoke(in harness, in mode);
-        if skipped(in replay, required(in REQUIRE_UFFD_VARIABLE)) {
+        if skipped(in replay, required(in REQUIRE_UFFD_VARIABLE), in "a replayed demand restore") {
             say(in "skipped a replayed demand restore\n".as_bytes());
         } else {
             expect(inout harness, replay.status == STATUS_OK && replay.bytes.len() == 0, in mode);
@@ -1208,7 +1231,7 @@ fn recording(
     let mut name = joined(in "record ", in mode);
     name.push_str(in " ");
     name.push_str(in case);
-    if skipped(in reply, required(in REQUIRE_UFFD_VARIABLE)) {
+    if skipped(in reply, required(in REQUIRE_UFFD_VARIABLE), in "a userfaultfd mode") {
         harness.visited = harness.visited +% 1;
         say(in "skipped a fault recording\n".as_bytes());
         return;

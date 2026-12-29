@@ -94,6 +94,7 @@ use @vesper/check-lower-input::{
     tensor_module_of,
 };
 use @vesper/check-lower-input::wire::before_optimization;
+use @vesper/check-names-packages::load::{NO_ALLOC_MODULE, module_owner_word};
 use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
@@ -112,6 +113,7 @@ use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/ffi-drops::generate::has_drop_functions;
 use @vesper/ffi-rewrite::{BridgeError, BridgeLowered, bridge_declined, bridge_lower, decline_name};
+use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
@@ -150,6 +152,7 @@ use @vesper/ast::contracts::{
 };
 use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::ast_merge;
+use @vesper/ast::region_calls::specialize_regions;
 use @vesper/ast::wire_views::{names_wire_view, wire_view_items};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/check-data::util::copy_seq;
@@ -159,7 +162,7 @@ use @vesper/driver::{
     localize_diagnostics_stream,
     package_diagnostics_json,
 };
-use @vesper/forge-engine::policy::checked_regions;
+use @vesper/forge-engine::policy::{checked_regions, package_policy, timer_declaration};
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
@@ -192,6 +195,7 @@ use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::{interface_projections, source_interface};
 use super::interface_contract::{destination_slots, headers, restore_destinations};
 use super::ir::{IrStatus, emit_checked_ir_json, optimize_program};
+use super::orphans::{PackageFiles, first_orphan, package_files};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
@@ -826,6 +830,8 @@ const SUGAR_PLACE_SPAN_WORDS: u64 = 2;
 const SUGAR_PASS_BASE: u64 = 1;
 const SUGAR_NO_EMITS: u64 = 0;
 const SUGAR_SPAN_WORDS: u64 = 4;
+// The module that stands for the row of a sugar without `emits`.
+const NO_EMITS_ROW: Str = "fn row() {}";
 
 // Whether the session's module holds a generator (`has_generator`); a
 // source that does not parse or is not text counts as one, so it declines.
@@ -1083,6 +1089,34 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
     } else {
         s.original.as_slice()
     };
+    let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
+    export_package_interface(
+        in text.as_str(),
+        sink parsed,
+        in package,
+        in s.root_public.as_slice(),
+        in s.pairs.as_slice(),
+        capped,
+        in original,
+        s.packaged,
+    )
+}
+
+// Emit and Codex consume the same checked, assembled module. In particular
+// marks for unsupported declarations and the source names of re-exports
+// must survive a version comparison, just as in the published interface.
+// `original` is the source as written, before verification erased its
+// clauses, and `public_only` keeps the exports to `publics`.
+pub fn export_package_interface(
+    in text: Str,
+    sink parsed: Ast,
+    in package: Slice[u8],
+    in publics: Slice[u8],
+    in pairs: Slice[u8],
+    capped: bool,
+    in original: Slice[u8],
+    public_only: bool,
+) -> Option[ChunkSeq[u8]] {
     let slots = destination_slots(in parsed);
     let mut marks = ChunkSeq::new[u8]();
     let parsed = if parsed.type_aliases.len() == 0 {
@@ -1099,14 +1133,13 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
         Option::Some(surface) => headers(in surface, in parsed, in original, in text.as_bytes()),
         Option::None => headers(in parsed, in parsed, in original, in text.as_bytes()),
     };
-    let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
     if parsed.traits.len() != 0
         || parsed.effect_decls.len() != 0
         || parsed.confs.len() != 0
         || !parsed.constants.is_empty()
         || has_mode_spec(in parsed)
     {
-        let bounded = heap_bounded(in text.as_str(), in parsed, capped);
+        let bounded = heap_bounded(in text, in parsed, capped);
         // A written type can omit trailing arguments too. Expand them
         // before recording the signature. Keep the synthetic brand types
         // out of the projected module's count of source declarations.
@@ -1118,27 +1151,27 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
             source_exports(inout marks, in parsed, in bounded.as_slice());
         }
     }
-    let parsed = project_interface(sink parsed, in text.as_str())?;
-    let mut parsed = interface_items(in text.as_str(), sink parsed);
+    let parsed = project_interface(sink parsed, in text)?;
+    let mut parsed = interface_items(in text, sink parsed);
     restore_destinations(inout parsed, in slots.as_slice());
     // Elaboration appends type nodes for model identities. Their uses
     // belong to the contract only where a public declaration names one.
     let source_adts = parsed.adts.len();
     elaborate_model_brands(inout parsed);
-    let bounded = heap_bounded(in text.as_str(), in parsed, capped);
+    let bounded = heap_bounded(in text, in parsed, capped);
     projected_exports(inout marks, in parsed, in bounded.as_slice());
     let (d, origins) = interface_input(sink parsed, source_adts)?;
     let w = world_of(sink d);
     let input = interface_stream(in w, in package);
     let joined = source_interface(
         in input.as_slice(),
-        in s.root_public.as_slice(),
+        in publics,
         in marks.as_slice(),
-        s.packaged,
+        public_only,
         sink contracts,
         sink origins,
     );
-    Option::Some(written_names(in joined.as_slice(), in package, in s.pairs.as_slice()))
+    Option::Some(written_names(in joined.as_slice(), in package, in pairs))
 }
 
 // A shell can omit its yield type. Type borrowed streams in place.
@@ -2245,7 +2278,28 @@ fn hole_module(in s: HostSession) -> Option[(String, Ast)] {
     }
 }
 
+// Optimization never makes a program unsupported: a run which declines the
+// rewritten module before evaluating it is repeated with the module as written.
 fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
+    eff [Ffi[StdFs]] {
+    let answer = run_program_once(inout s, print, pure, observe);
+    // An evaluation which declines has `RUN_DECLINED_PREFIX` instead, and is
+    // not repeated: its effects already happened.
+    // The text of a run that printed its answer may still hold an earlier
+    // decline, so the status is checked too.
+    if !s.ast_optimize
+        || answer != PASS_FAILED
+        || !starts_with_prefix(in s.text.as_slice(), in NOT_YET.as_bytes())
+    {
+        return answer;
+    }
+    s.ast_optimize = false;
+    let written = run_program_once(inout s, print, pure, observe);
+    s.ast_optimize = true;
+    written
+}
+
+fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
     eff [Ffi[StdFs]] {
     let elaborated = if pure {
         Option::None
@@ -2490,6 +2544,10 @@ impl HostSession {
     pub fn keep_original(inout self.{original}, in source: Slice[u8]) {
         self.original.clear();
         self.original.extend(in source);
+    }
+
+    pub fn matches_original(in self.{original}, in source: Slice[u8]) -> bool {
+        self.original.as_slice().eq(in source)
     }
 
     pub fn parsed(inout self.{source, words}, in words: Slice[u64], in source: Slice[u8]) -> i64 {
@@ -2881,7 +2939,7 @@ pub fn dh_root_files(in s: HostSession) -> ChunkSeq[u8] {
     let mut count: u64 = 0;
     put_u64(inout names, 0);
     for _ in 0..modules {
-        let package = read_word(in input, inout at);
+        let package = module_owner_word(read_word(in input, inout at));
         let segments = read_word(in input, inout at);
         for _ in 0..segments {
             let _ = read_range(in input, inout at);
@@ -3273,7 +3331,7 @@ fn graph_text_for(
     put_u64(inout compiler, 0);
     let mut count: u64 = 0;
     for module in 0..modules {
-        let package = read_word(in input, inout at);
+        let package = module_owner_word(read_word(in input, inout at));
         let segments = read_word(in input, inout at);
         for _ in 0..segments {
             let _ = read_range(in input, inout at);
@@ -3612,6 +3670,7 @@ fn check_package(
         graph,
         include_tests,
         retry_package_check,
+        sugar,
         typer_check
     }: HostSession
 ) -> i64 {
@@ -3620,7 +3679,180 @@ fn check_package(
     }
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     let capped = capped_ranges(in s.graph.as_slice());
-    check_joined_package(inout s, in joined.as_slice(), in capped)
+    let answer = check_joined_package(inout s, in joined.as_slice(), in capped);
+    if answer == PASS_DONE && s.count == 0 {
+        check_package_rules(inout s, sink joined);
+    }
+    answer
+}
+
+// The rules that hold between the packages and files of a graph whose check is
+// clean: where an implementation may stand, and what a sugar may do at its use.
+fn check_package_rules(
+    inout s.{count, fields, merged, graph, sugar}: HostSession,
+    sink joined: ChunkSeq[u8],
+) {
+    let found = match s.merged.try_get(0) {
+        Option::Some(merged) => package_rule_errors(
+            in merged,
+            in s.graph.as_slice(),
+            in s.sugar.as_slice(),
+            sink joined,
+        ),
+        Option::None => Option::None,
+    };
+    if let Option::Some((count, fields)) = found {
+        s.count = count;
+        s.fields = fields;
+    }
+}
+
+// The number of errors of those rules and their fields, or None.
+fn package_rule_errors(
+    in merged: Ast,
+    in graph: Slice[u8],
+    in sugar: Slice[u8],
+    sink joined: ChunkSeq[u8],
+) -> Option[(u64, ChunkSeq[u8])] {
+    let files = graph_package_files(in graph);
+    if let Option::Some(orphan) = first_orphan(in merged, in files) {
+        let fields = diagnostic_fields(
+            in orphan.code.as_bytes(),
+            in orphan.message.as_slice(),
+            orphan.start,
+            orphan.end,
+            false,
+            in "".as_bytes(),
+        );
+        return Option::Some((ONE_DIAGNOSTIC, fields));
+    }
+    if sugar.is_empty() {
+        return Option::None;
+    }
+    let text = String::from_utf8(in joined.as_slice())?;
+    let (regions, rows) = package_regions(in sugar);
+    let timer = match timer_declaration(in merged) {
+        Option::Some(at) => module_texts(in graph, at),
+        Option::None => ChunkSeq::new[ForgeRange](),
+    };
+    let errors = package_policy(
+        in text.as_str(),
+        in merged,
+        in regions,
+        in rows,
+        in timer.as_slice(),
+    )?;
+    Option::Some((errors.count, errors.fields))
+}
+
+// A file of the joined source: its bytes there, and its display in the stream
+// of `GraphText::DiagnosticFiles`.
+copy struct DisplayedText {
+    start: u64,
+    end: u64,
+    display_start: u64,
+    display_end: u64,
+}
+
+// The texts of the file that holds the byte `at` of the joined source. A file
+// whose sugar the loader expanded has two under one display: as expanded and
+// as written.
+fn module_texts(in graph: Slice[u8], at: u64) -> ChunkSeq[ForgeRange] {
+    let stream = graph_text(in graph, GraphText::DiagnosticFiles);
+    let bytes = stream.as_slice();
+    let mut files: ChunkSeq[DisplayedText] = ChunkSeq::new[DisplayedText]();
+    let mut pos: u64 = 0;
+    let mut home: Option[DisplayedText] = Option::None;
+    let count = read_word(in bytes, inout pos);
+    for _ in 0..count {
+        let start = read_word(in bytes, inout pos);
+        let display = read_word(in bytes, inout pos);
+        let display_start = pos;
+        pos = pos +% display;
+        let length = read_word(in bytes, inout pos);
+        pos = pos +% length;
+        let file = DisplayedText {
+            start,
+            end: start +% length,
+            display_start,
+            display_end: display_start +% display,
+        };
+        if at >= file.start && at < file.end {
+            home = Option::Some(file);
+        }
+        files.push(file);
+    }
+    let mut texts: ChunkSeq[ForgeRange] = ChunkSeq::new[ForgeRange]();
+    if let Option::Some(own) = home {
+        for file in files {
+            if bytes[file.display_start..file.display_end].eq(
+                in bytes[own.display_start..own.display_end],
+            ) {
+                texts.push(ForgeRange { start: file.start, end: file.end, pass: 0 });
+            }
+        }
+    }
+    texts
+}
+
+// The sugar regions the session keeps (`assembled_sugar`), and the `emits` row
+// of each: a module whose only function has the row.
+fn package_regions(in sugar: Slice[u8]) -> (ChunkSeq[ForgeRegion], ChunkSeq[Ast]) {
+    let mut regions: ChunkSeq[ForgeRegion] = ChunkSeq::new[ForgeRegion]();
+    let mut rows: ChunkSeq[Ast] = ChunkSeq::new[Ast]();
+    let mut r = word_reader();
+    let count = r.word(in sugar);
+    for _ in 0..count {
+        let span = region_range(inout r, in sugar);
+        let mut holes: ChunkSeq[ForgeRange] = ChunkSeq::new[ForgeRange]();
+        let hole_count = r.word(in sugar);
+        for _ in 0..hole_count {
+            holes.push(region_range(inout r, in sugar));
+        }
+        let mut places: ChunkSeq[ForgeRange] = ChunkSeq::new[ForgeRange]();
+        let place_count = r.word(in sugar);
+        for _ in 0..place_count {
+            let mut place = region_range(inout r, in sugar);
+            place.pass = r.word(in sugar) +% SUGAR_PASS_BASE;
+            places.push(place);
+        }
+        if r.word(in sugar) == SUGAR_NO_EMITS {
+            rows.push(lower_source(in NO_EMITS_ROW).ast);
+        } else {
+            rows.push(read_ast_words(inout r, in sugar));
+        }
+        let call = region_range(inout r, in sugar);
+        let rule = region_range(inout r, in sugar);
+        regions.push(
+            ForgeRegion { span, holes, places, emits: ChunkSeq::new[u8](), call, rule },
+        );
+    }
+    (regions, rows)
+}
+
+fn region_range(inout r: WordReader, in bytes: Slice[u8]) -> ForgeRange {
+    let start = r.word(in bytes);
+    let end = r.word(in bytes);
+    ForgeRange { start, end, pass: 0 }
+}
+
+// The files the graph's modules name, with their packages.
+fn graph_package_files(in graph: Slice[u8]) -> PackageFiles {
+    let bytes = graph_text(in graph, GraphText::PackageRanges);
+    let mut files = package_files();
+    let mut file: u64 = 0;
+    while file +% PACKAGE_RANGE_WORDS <= bytes.len() / WORD_BYTES {
+        let package = word_at(in bytes.as_slice(), file);
+        if package != NO_PACKAGE {
+            files.push(
+                package,
+                word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD),
+                word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD),
+            );
+        }
+        file = file +% PACKAGE_RANGE_WORDS;
+    }
+    files
 }
 
 fn check_joined_package(
@@ -4764,6 +4996,9 @@ impl HostSession {
         let (regions, sugar) = assembled_sugar(inout r, in bytes);
         let mut merged = ast_merge(in asts);
         seal_open_enums(inout merged.open_enums, in merged.adts, in graph);
+        // Resolve calls through imports in the joined name space. On an
+        // invalid substitution the checker diagnoses the original call.
+        let _ = specialize_regions(inout merged);
         let public = r.word(in bytes);
         for _ in 0..public {
             let (start, end) = read_range(in bytes, inout r.pos);
@@ -4964,7 +5199,12 @@ test {
         put_u64(inout graph, 3);
         put_u64(inout graph, 4);
         for i in 0..4 {
-            put_u64(inout graph, if i == 0 { 0 } else { 1 });
+            let flags = if i == 0 {
+                NO_ALLOC_MODULE
+            } else {
+                NO_ALLOC_MODULE | 1
+            };
+            put_u64(inout graph, flags);
             put_u64(inout graph, 0);
             put_u64(inout graph, i);
             graph_test_bytes(inout graph, in "module");

@@ -668,25 +668,40 @@ fn host_udp_recv_from(fd: i32, inout dst: Slice[u8]) -> Result[(u64, SocketAddr)
 const MAX_POLL_I32_MS: i64 = 2147483647;
 const UDP_RECV_TRUNC_FLAG: i32 = 32;
 
+// The milliseconds still to pass of a `limit_ms` wait that began at `started`.
+fn wait_left(started: u64, limit_ms: i64) -> i32 eff [HostPulse] {
+    let elapsed = monotonic_ms() -% started;
+    let limit = wrapping_u64(limit_ms);
+    if elapsed >= limit {
+        0
+    } else {
+        wrapping_i32(limit -% elapsed)
+    }
+}
+
+// Whether `fd` becomes ready within `timeout_ms`, or ever when it is negative.
 fn poll_fd_timeout(fd: i32, events: u16, timeout_ms: i64) -> Result[bool, IoError] eff [HostPulse] {
     if fd < 0 {
         return Result::Err(io_error(invalid_input(), 0));
     }
-    let clamped = if timeout_ms > MAX_POLL_I32_MS {
-        wrapping_i32(MAX_POLL_I32_MS)
-    } else if timeout_ms < 0 {
-        -1
+    let capped = if timeout_ms > MAX_POLL_I32_MS {
+        MAX_POLL_I32_MS
     } else {
-        wrapping_i32(timeout_ms)
+        timeout_ms
     };
+    let started = monotonic_ms();
+    let mut wait = if capped < 0 { -1 } else { wrapping_i32(capped) };
     loop {
         let mut pfd = PulsePollFd { fd, events, revents: 0 };
-        match poll(inout pfd, 1, clamped) {
+        match poll(inout pfd, 1, wait) {
             Result::Ok(ready) => return Result::Ok(ready > 0),
             Result::Err(e) => {
                 let code = os_err_code(e);
                 if code != EINTR_ERR {
                     return Result::Err(map_linux_errno(code));
+                }
+                if capped > 0 {
+                    wait = wait_left(started, capped);
                 }
             },
         }

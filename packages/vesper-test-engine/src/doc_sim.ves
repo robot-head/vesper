@@ -1,0 +1,509 @@
+// Chapter 20. The evaluator has no host bindings. Only the devices named
+// by this fence can stop it for a reply. Each run owns a fresh machine,
+// kernel, inbox and disk. The second kernel must consume the first journal.
+use @vesper-std/bytes::ascii::NUL;
+use @vesper/ast::{
+    Ast,
+    TYPE_NAMED,
+    adt_at,
+    effect_decl_at,
+    fn_node_at,
+    item_at,
+    list_at,
+    list_len,
+    param_at,
+    type_at,
+};
+use @vesper/ast::lower::lower_source;
+use @vesper/editor-guard::nodes::{ITEM_ADT, ITEM_EFFECT};
+use @vesper/run::{
+    ASSERTION_FAILED,
+    K_U64,
+    M,
+    RUN_OK,
+    STOP_CALL,
+    STOP_DONE,
+    int_val,
+    name_of,
+    resume_operation,
+    task_assertion,
+    task_begin,
+    task_continue,
+    task_result,
+    task_start,
+};
+use @vesper/simpulse::{
+    Ev,
+    Kernel,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_new,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_out_at,
+    kernel_out_len,
+    kernel_replay,
+    kernel_schedule_io,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_unconsumed,
+};
+use @vesper/test-runner::doctest::{device_clock, device_disk, device_net};
+use @vesper/test-runner::seeded::{REGION, SIMPULSE, Scope};
+use @vesper/test-runner::source::name_bytes;
+use @vesper/test-runner::words::{put_flag, put_text, put_word};
+use super::evaluate::{ERR_PREFIX, starts_with};
+use super::property::{Rng, rng_below_inclusive};
+
+pub copy struct Simulation {
+    active: bool,
+    seed: u64,
+    devices: u64,
+    start_ns: u64,
+}
+
+pub struct Execution {
+    passed: bool,
+    message: ChunkSeq[u8],
+    runs: u64,
+    work: u64,
+    events: u64,
+    now_ns: u64,
+}
+
+const CLOCK: Str = "Clock";
+const NET: Str = "Net";
+const DISK: Str = "Disk";
+const NOW: Str = "now";
+const SLEEP: Str = "sleep";
+const SEND: Str = "send";
+const RECV: Str = "recv";
+const WRITE: Str = "write";
+const READ: Str = "read";
+const FLUSH: Str = "flush";
+const VALUE_TYPE: Str = "u64";
+const KERNEL_OK: u64 = 0;
+const TASK_NONE: u64 = 0;
+const MAX_CALLS: u64 = 4096;
+const MAX_JITTER_NS: u64 = 99;
+const DISK_LATENCY_NS: u64 = 10;
+const BASE_LATENCY_NS: u64 = 1;
+const KEY_VALUE_ARGS: u64 = 2;
+const RUNS: u64 = 2;
+// How the evaluator shows a returned `false`, and how a failing return is
+// reported.
+const RETURNED_FALSE: Str = "false";
+const RETURNED_FALSE_MESSAGE: Str = "assertion failed: example returned false";
+const RETURNED_ERR_MESSAGE: Str = "example returned ";
+const REPLAY_ERROR: Str = "SimPulse journal or outcome differed on replay";
+const DEVICE_ERROR: Str = "unsupported SimPulse operation, signature or device limit";
+const MISSING_ASSERTION: Str = "doctest assertion could not be lowered";
+const FAILED_ASSERTION: Str = "doctest assertion failed";
+
+fn is_value(in a: Ast, id: u32) -> bool {
+    let t = type_at(in a, id);
+    t.kind == TYPE_NAMED
+        && list_len(in a, t.b) == 0
+        && name_bytes(in a, t.a).as_slice().eq(in VALUE_TYPE.as_bytes())
+}
+
+fn device_mask(in name: Slice[u8]) -> u64 {
+    if name.eq(in CLOCK.as_bytes()) {
+        device_clock()
+    } else if name.eq(in NET.as_bytes()) {
+        device_net()
+    } else if name.eq(in DISK.as_bytes()) {
+        device_disk()
+    } else {
+        0
+    }
+}
+
+// An inline run_seeded scope virtualizes only devices declared in the module.
+pub fn scoped_simulation(in source: Slice[u8], scope: Scope) -> Option[Simulation] {
+    let text = String::from_utf8(in source)?;
+    let a = lower_source(in text.as_str()).ast;
+    // A declaration or import with the same name belongs to the package.
+    if a.names.lookup_view(in SIMPULSE.as_bytes()).is_some() {
+        return Option::None;
+    }
+    // Lowering interns Region even when there is no user declaration.
+    let mut devices = 0u64;
+    for id in a.m_items.as_slice() {
+        let item = item_at(in a, widen_u64(id));
+        if item.kind == ITEM_EFFECT {
+            let decl = effect_decl_at(in a, item.node);
+            let name = name_bytes(in a, decl.name);
+            if scope.scoped && name.as_slice().eq(in REGION.as_bytes()) {
+                return Option::None;
+            }
+            devices = devices | device_mask(in name.as_slice());
+        } else if scope.scoped
+            && item.kind == ITEM_ADT
+            && name_bytes(in a, adt_at(in a, item.node).name).as_slice().eq(in REGION.as_bytes())
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(Simulation { active: true, seed: scope.seed, devices, start_ns: scope.start_ns })
+}
+
+// The evaluator suspends with argument values but no return-type tag.
+// Reject a mismatched declaration before supplying an untyped reply.
+pub fn signatures(in a: Ast, devices: u64) -> bool {
+    if devices == 0 {
+        return true;
+    }
+    for id in a.m_items.as_slice() {
+        let item = item_at(in a, widen_u64(id));
+        if item.kind != ITEM_EFFECT {
+            continue;
+        }
+        let eff_decl = effect_decl_at(in a, item.node);
+        let enabled = device_mask(in name_bytes(in a, eff_decl.name).as_slice()) & devices;
+        if enabled == 0 {
+            continue;
+        }
+        if !eff_decl.linear || list_len(in a, eff_decl.generics) != 0 {
+            return false;
+        }
+        for i in 0..list_len(in a, eff_decl.ops) {
+            let f = fn_node_at(in a, list_at(in a, eff_decl.ops, i));
+            if !is_value(in a, f.result) || list_len(in a, f.generics) != 0 {
+                return false;
+            }
+            for j in 0..list_len(in a, f.params) {
+                let p = param_at(in a, list_at(in a, f.params, j));
+                if !is_value(in a, p.ty) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn device(inout buf: ChunkSeq[u8], in name: Str, wrapped: bool, in prefix: Slice[u8]) {
+    if wrapped {
+        put_text(inout buf, in name.as_bytes());
+    } else {
+        buf.extend(in prefix);
+        buf.extend(in name.as_bytes());
+        buf.push(NUL);
+    }
+}
+
+fn effects(inout buf: ChunkSeq[u8], devices: u64, wrapped: bool, in prefix: Slice[u8]) {
+    let clock = (devices & device_clock()) != 0;
+    let net = (devices & device_net()) != 0;
+    let disk = (devices & device_disk()) != 0;
+    if wrapped {
+        let mut count = 0u64;
+        if clock {
+            count = count +% 1;
+        }
+        if net {
+            count = count +% 1;
+        }
+        if disk {
+            count = count +% 1;
+        }
+        put_word(inout buf, count);
+    }
+    if clock {
+        device(inout buf, in CLOCK, wrapped, in prefix);
+    }
+    if net {
+        device(inout buf, in NET, wrapped, in prefix);
+    }
+    if disk {
+        device(inout buf, in DISK, wrapped, in prefix);
+    }
+}
+
+pub fn wrapper_effects(inout buf: ChunkSeq[u8], devices: u64) {
+    put_flag(inout buf, devices != 0);
+    if devices != 0 {
+        effects(inout buf, devices, true, in "".as_bytes());
+    }
+}
+
+copy struct Cell {
+    key: u64,
+    value: u64,
+    consumed: bool,
+}
+
+struct Host {
+    kernel: Kernel,
+    journal: ChunkSeq[Ev],
+    task: u64,
+    rng: Rng,
+    inbox: ChunkSeq[Cell],
+    disk: ChunkSeq[Cell],
+    flushed: u64,
+}
+
+// The kernel exposes the events of its last operation only.
+fn record(inout h.{journal, kernel}: Host, code: u64) -> bool {
+    if code != KERNEL_OK {
+        return false;
+    }
+    for i in 0..kernel_out_len(in h.kernel) {
+        h.journal.push(kernel_out_at(in h.kernel, i));
+    }
+    true
+}
+
+fn dispatch(inout h.{journal, kernel, task}: Host) -> bool {
+    let next = kernel_next_task(inout h.kernel);
+    record(inout h, next.code) && next.task == h.task && !next.cancel
+}
+
+fn delay(
+    inout h.{journal, kernel, task}: Host,
+    ns: u64,
+    device_id: u64,
+    value: u64,
+) -> Option[u64] {
+    let task = h.task;
+    let parked = kernel_schedule_io(inout h.kernel, task, true, ns, device_id, value);
+    if !record(inout h, parked.code) {
+        return Option::None;
+    }
+    let next = kernel_next_task(inout h.kernel);
+    if !record(inout h, next.code)
+        || next.task != task
+        || next.cancel
+        || next.wc != parked.value
+        || next.wrk != device_id
+        || next.wrv != value
+    {
+        return Option::None;
+    }
+    Option::Some(next.wrv)
+}
+
+fn matches(in m: M, in prefix: Slice[u8], in name: Str) -> bool {
+    if m.foreign_effect == name_of(in m, in name.as_bytes()) {
+        return true;
+    }
+    if prefix.is_empty() {
+        return false;
+    }
+    let mut qualified = ChunkSeq::new[u8]();
+    qualified.extend(in prefix);
+    qualified.extend(in name.as_bytes());
+    m.foreign_effect == name_of(in m, in qualified.as_slice())
+}
+
+fn argument(in m: M, i: u64) -> Option[u64] {
+    let v = m.arg_vals.try_get(i)?;
+    if v.tag != K_U64 {
+        return Option::None;
+    }
+    Option::Some(v.payload)
+}
+
+fn operation(inout h: Host, in m: M, in prefix: Slice[u8]) -> Option[u64] {
+    let op = m.foreign_op;
+    let n = m.arg_vals.len();
+    if matches(in m, in prefix, in CLOCK) {
+        if op == name_of(in m, in NOW.as_bytes()) && n == 0 {
+            return Option::Some(kernel_now_ns(in h.kernel));
+        }
+        if op == name_of(in m, in SLEEP.as_bytes()) && n == 1 {
+            let duration = argument(in m, 0)?;
+            let task = h.task;
+            let parked = kernel_sleep(inout h.kernel, task, true, duration);
+            if record(inout h, parked.code) && dispatch(inout h) {
+                return Option::Some(kernel_now_ns(in h.kernel));
+            }
+        }
+    } else if matches(in m, in prefix, in NET) && n == KEY_VALUE_ARGS {
+        let port = argument(in m, 0)?;
+        let value = argument(in m, 1)?;
+        let latency = BASE_LATENCY_NS +% rng_below_inclusive(inout h.rng, MAX_JITTER_NS);
+        if op == name_of(in m, in SEND.as_bytes()) {
+            h.inbox.push(Cell { key: port, value, consumed: false });
+            return delay(inout h, latency, device_net(), 1);
+        }
+        if op == name_of(in m, in RECV.as_bytes()) {
+            if latency <= value {
+                for i in 0..h.inbox.len() {
+                    let mut cell = h.inbox.try_get(i)?;
+                    if !cell.consumed && cell.key == port {
+                        cell.consumed = true;
+                        let _ = h.inbox.try_set(i, cell);
+                        return delay(inout h, latency, device_net(), cell.value);
+                    }
+                }
+            }
+            return delay(inout h, value, device_net(), 0);
+        }
+    } else if matches(in m, in prefix, in DISK) {
+        if op == name_of(in m, in WRITE.as_bytes()) && n == KEY_VALUE_ARGS {
+            let key = argument(in m, 0)?;
+            let value = argument(in m, 1)?;
+            h.disk.push(Cell { key, value, consumed: false });
+            return delay(inout h, DISK_LATENCY_NS, device_disk(), 1);
+        }
+        if op == name_of(in m, in READ.as_bytes()) && n == 1 {
+            let key = argument(in m, 0)?;
+            let mut i = h.disk.len();
+            while i > 0 {
+                i = i -% 1;
+                let cell = h.disk.try_get(i)?;
+                if cell.key == key {
+                    return delay(inout h, DISK_LATENCY_NS, device_disk(), cell.value);
+                }
+            }
+            return delay(inout h, DISK_LATENCY_NS, device_disk(), 0);
+        }
+        if op == name_of(in m, in FLUSH.as_bytes()) && n == 0 {
+            let pending = h.disk.len() -% h.flushed;
+            h.flushed = h.disk.len();
+            return delay(inout h, DISK_LATENCY_NS, device_disk(), pending);
+        }
+    }
+    Option::None
+}
+
+fn failure(inout answer.{message, passed}: Execution, in why: Str) {
+    answer.passed = false;
+    answer.message.clear();
+    answer.message.extend(in why.as_bytes());
+}
+
+pub fn execute(
+    in ir: Slice[u8],
+    in prefix: Slice[u8],
+    spec: Simulation,
+    in marker: Slice[u8],
+) -> Execution {
+    let mut names = ChunkSeq::new[u8]();
+    effects(inout names, spec.devices, false, in "".as_bytes());
+    if !prefix.is_empty() {
+        effects(inout names, spec.devices, false, in prefix);
+    }
+    let mut answer = Execution {
+        passed: false,
+        message: ChunkSeq::new[u8](),
+        runs: 0,
+        work: 0,
+        events: 0,
+        now_ns: 0,
+    };
+    let mut recorded = ChunkSeq::new[Ev]();
+    for pass in 0..RUNS {
+        let mut h = Host {
+            kernel: if pass == 0 {
+                kernel_new(spec.seed)
+            } else {
+                kernel_replay(spec.seed, in recorded.as_slice())
+            },
+            journal: ChunkSeq::new[Ev](),
+            task: TASK_NONE,
+            rng: Rng { word: spec.seed },
+            inbox: ChunkSeq::new[Cell](),
+            disk: ChunkSeq::new[Cell](),
+            flushed: 0,
+        };
+        if spec.active {
+            let token = kernel_spawn(inout h.kernel);
+            h.task = token.value;
+            if !record(inout h, token.code) || !dispatch(inout h) {
+                failure(inout answer, in REPLAY_ERROR);
+                return answer;
+            }
+            if spec.start_ns != 0 {
+                let task = h.task;
+                let parked = kernel_sleep(inout h.kernel, task, true, spec.start_ns);
+                if !record(inout h, parked.code) || !dispatch(inout h) {
+                    failure(inout answer, in REPLAY_ERROR);
+                    return answer;
+                }
+            }
+        }
+        let mut machine = task_begin(in ir, in names.as_slice());
+        if !marker.is_empty() && !task_assertion(inout machine, in marker) {
+            failure(inout answer, in MISSING_ASSERTION);
+            return answer;
+        }
+        let fuel = machine.fuel;
+        let mut status = task_start(inout machine);
+        answer.runs = answer.runs +% 1;
+        let mut calls = 0u64;
+        while status == STOP_CALL {
+            calls = calls +% 1;
+            if calls > MAX_CALLS {
+                failure(inout answer, in DEVICE_ERROR);
+                return answer;
+            }
+            let value = match operation(inout h, in machine, in prefix) {
+                Option::Some(v) => v,
+                Option::None => {
+                    failure(inout answer, in DEVICE_ERROR);
+                    return answer;
+                },
+            };
+            resume_operation(inout machine, int_val(K_U64, widen_i128(value)));
+            status = task_continue(inout machine);
+        }
+        let used = fuel -% machine.fuel;
+        if used > answer.work {
+            answer.work = used;
+        }
+        if status != STOP_DONE {
+            if !marker.is_empty() && machine.message.as_slice().eq(in ASSERTION_FAILED.as_bytes()) {
+                failure(inout answer, in FAILED_ASSERTION);
+                return answer;
+            }
+            failure(inout answer, in "evaluator execution failed: ");
+            answer.message.extend(in machine.message.as_slice());
+            return answer;
+        }
+        let result = task_result(inout machine);
+        if result.status != RUN_OK {
+            failure(inout answer, in "evaluator result failed: ");
+            answer.message.extend(in result.message.as_slice());
+            return answer;
+        }
+        if spec.active {
+            let task = h.task;
+            let done = kernel_finish(inout h.kernel, task, true);
+            if !record(inout h, done.code)
+                || !kernel_is_complete(in h.kernel)
+                || kernel_unconsumed(in h.kernel) != 0
+            {
+                failure(inout answer, in REPLAY_ERROR);
+                return answer;
+            }
+        }
+        if pass == 0 {
+            answer.message = result.message;
+            answer.events = h.journal.len();
+            answer.now_ns = kernel_now_ns(in h.kernel);
+            recorded = h.journal;
+        } else if !answer.message.as_slice().eq(in result.message.as_slice())
+            || answer.now_ns != kernel_now_ns(in h.kernel)
+        {
+            failure(inout answer, in REPLAY_ERROR);
+            return answer;
+        }
+    }
+    // An example that returns `false` or `Err` fails, as a `@test` does.
+    if answer.message.as_slice().eq(in RETURNED_FALSE.as_bytes()) {
+        failure(inout answer, in RETURNED_FALSE_MESSAGE);
+        return answer;
+    }
+    if starts_with(in answer.message.as_slice(), in ERR_PREFIX) {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in RETURNED_ERR_MESSAGE.as_bytes());
+        message.extend(in answer.message.as_slice());
+        answer.message = message;
+        return answer;
+    }
+    answer.passed = true;
+    answer
+}

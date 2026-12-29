@@ -42,3 +42,12 @@ before they modify memory. This is not a general C ABI layout engine.
 boundary reports, layouts and identifier checks recorded in `data/*.golden`, and runs the view,
 artifact and refinement cases. It does not compile C, so a layout probe's output and a library's
 ABI are compared with recorded answers, not with a C compiler.
+
+## Registered buffers on Linux
+
+A prepared call can carry a linear `@vesper/pulse` `DmaPage` as its owner.
+Both `PreparedCall` and `CallFailure` return the page. A call that lends it
+as a `nocapture` `CSlice[u8]` uses the page's address and length for a
+`RawSlice`. The host must enforce the protection key permissions while
+the library runs. See [registered I/O](../vesper-alloc/README.md#registered-io)
+for submission and release.

@@ -44,6 +44,7 @@ use @vesper/check-data::world::{
     Variant,
     bounds_new,
     constructor,
+    is_copy_type,
     mode_of,
 };
 use @vesper/span::{
@@ -75,9 +76,13 @@ use self::proof_types::{effect_at, effects_at, ty_at};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
-// The completion tier of a candidate the frame allows: a struct field, or a
-// method that needs no badge.
+// The completion tiers, best first: a method that consumes a live linear
+// value; a candidate the frame allows, a struct field or a method that needs no
+// badge; one the frame blocks; and one past the capability ceiling.
+const TIER_DISCHARGES: u8 = 0;
 const TIER_FRAME_COMPATIBLE: u8 = 1;
+const TIER_BLOCKED: u8 = 2;
+const TIER_OVER_CEILING: u8 = 3;
 // `constructor` packs an ADT's index above a variant's, each in half a word.
 const CTOR_ADT_SHIFT: u32 = 32;
 const CTOR_VARIANT_MASK: u64 = 4294967295;
@@ -133,6 +138,8 @@ const CT_TUPLE: u8 = 2;
 const CT_FN: u8 = 3;
 const LINEAR: u8 = 2;
 
+const PASS_IN: u8 = 0;
+const PASS_INOUT: u8 = 1;
 const PASS_SINK: u8 = 2;
 
 pub fn g32(in column: Slice[u32], i: u64) -> u32 {
@@ -189,6 +196,8 @@ struct Ow {
     binding_ty: ChunkSeq[u32],
     binding_linear: ChunkSeq[u8],
     binding_owned: ChunkSeq[u8],
+    // Set for an `in` parameter.
+    binding_shared: ChunkSeq[u8],
     binding_scope_start: ChunkSeq[u64],
     binding_scope_end: ChunkSeq[u64],
     // First and last event + 1 (0: none).
@@ -240,6 +249,7 @@ fn ow_new() -> Ow {
         binding_ty: ChunkSeq::new[u32](),
         binding_linear: ChunkSeq::new[u8](),
         binding_owned: ChunkSeq::new[u8](),
+        binding_shared: ChunkSeq::new[u8](),
         binding_scope_start: ChunkSeq::new[u64](),
         binding_scope_end: ChunkSeq::new[u64](),
         binding_first_event: ChunkSeq::new[u32](),
@@ -277,6 +287,7 @@ fn ow_clear(
         binding_origin_end,
         binding_origin_start,
         binding_owned,
+        binding_shared,
         binding_scope_end,
         binding_scope_start,
         binding_ty,
@@ -312,6 +323,7 @@ fn ow_clear(
     walker.binding_ty.clear();
     walker.binding_linear.clear();
     walker.binding_owned.clear();
+    walker.binding_shared.clear();
     walker.binding_scope_start.clear();
     walker.binding_scope_end.clear();
     walker.binding_first_event.clear();
@@ -520,6 +532,7 @@ fn bind(
         binding_origin_end,
         binding_origin_start,
         binding_owned,
+        binding_shared,
         binding_scope_end,
         binding_scope_start,
         binding_ty,
@@ -549,12 +562,18 @@ fn bind(
     walker.binding_ty.push(ty);
     walker.binding_linear.push(if linear { 1 } else { 0 });
     walker.binding_owned.push(if owned { 1 } else { 0 });
+    walker.binding_shared.push(0);
     walker.binding_scope_start.push(scope_start);
     walker.binding_scope_end.push(scope_end);
     walker.binding_first_event.push(0);
     walker.binding_last_event.push(0);
     walker.scope.push(index);
     true
+}
+
+// Records that the binding made last is an `in` parameter.
+fn mark_shared(inout walker.{binding_shared}: Ow) {
+    let _ = walker.binding_shared.try_set(walker.binding_shared.len() -% 1, 1);
 }
 
 // The innermost binding of `name` in scope, or NONE.
@@ -1308,6 +1327,9 @@ fn expr(
             ) {
                 return false;
             }
+            if param.pass == PASS_IN {
+                mark_shared(inout walker);
+            }
         }
         if !expr(inout walker, inout ctx, in ast, in callees, node.e, true) {
             return false;
@@ -1413,6 +1435,9 @@ fn visit(
             w(body.end),
         ) {
             return false;
+        }
+        if param.pass == PASS_IN {
+            mark_shared(inout walker);
         }
     }
     if !expr(inout walker, inout ctx, in ast, in callees, fn_node.body, true) {
@@ -2358,11 +2383,11 @@ fn ranked_new() -> Ranked {
 }
 
 fn put_tier(inout r#out: ChunkSeq[u8], tier: u8) {
-    if tier == 0 {
+    if tier == TIER_DISCHARGES {
         put(inout r#out, in "discharges_live_linear");
-    } else if tier == 1 {
+    } else if tier == TIER_FRAME_COMPATIBLE {
         put(inout r#out, in "valid_frame_compatible");
-    } else if tier == 2 {
+    } else if tier == TIER_BLOCKED {
         put(inout r#out, in "blocked_by_frame");
     } else {
         put(inout r#out, in "exceeds_capability_ceiling");
@@ -2414,6 +2439,7 @@ fn rank_members(
             others.push(live_binding);
         }
     }
+    let copied = is_copy_type(in ctx.types, in ctx.names, in ctx.world, ty, bounds_new());
     // Candidates: tier, label, detail and badge (pooled text).
     for fn_index in 0..sigs.fn_name_at.len() {
         let name_at = names_at +% g64(in sigs.fn_name_at.as_slice(), fn_index);
@@ -2424,11 +2450,11 @@ fn rank_members(
         if !same_bytes(in prefix.as_slice(), in bytes, name_at, prefix_len) {
             continue;
         }
-        let r#sink = g8(
+        let receiver_pass = g8(
             in callees.passes.as_slice(),
             w(g32(in callees.fn_pass_start.as_slice(), fn_index)),
-        )
-            == PASS_SINK;
+        );
+        let r#sink = receiver_pass == PASS_SINK;
         let label_at = ranked.pool.len();
         put_blob(inout ranked.pool, in bytes, name_at +% prefix_len, len -% prefix_len);
         let start = ranked.pool.len();
@@ -2463,12 +2489,22 @@ fn rank_members(
                 }
             }
             if any {
-                tier = 3;
+                tier = TIER_OVER_CEILING;
                 badged = true;
                 put(inout ranked.pool, in "exceeds Loom.toml capability ceiling: ");
                 put_bytes(inout ranked.pool, in outside.as_slice());
             }
             return_vector[u8](inout work.bytes, sink outside);
+        }
+        // An `in` parameter can be neither changed nor, unless it is copied,
+        // given away.
+        if !badged
+            && g8(in walker.binding_shared.as_slice(), binding) != 0
+            && (receiver_pass == PASS_INOUT || (r#sink && !copied))
+        {
+            tier = TIER_BLOCKED;
+            badged = true;
+            put(inout ranked.pool, in "blocked: the receiver is an `in` parameter");
         }
         if !badged {
             // The first abortable (non-linear) effect.
@@ -2488,7 +2524,7 @@ fn rank_members(
             }
             let stranded_receiver = receiver_live && !r#sink;
             if abortable != NONE64 && (stranded_receiver || others.len() > 0) {
-                tier = 2;
+                tier = TIER_BLOCKED;
                 badged = true;
                 put(inout ranked.pool, in "blocked: abortable effect ");
                 put_blob(
@@ -2511,7 +2547,7 @@ fn rank_members(
                 }
                 put(inout ranked.pool, in " is a live linear value");
             } else if receiver_live && r#sink {
-                tier = 0;
+                tier = TIER_DISCHARGES;
                 badged = true;
                 put(inout ranked.pool, in "discharges linear obligation");
             }
@@ -3627,7 +3663,7 @@ fn completion(
         r#out.push(wrapping_u8(48 +% (sort_index / 10 % 10)));
         r#out.push(wrapping_u8(48 +% (sort_index % 10)));
         r#out.push(34);
-        if tier >= 2 {
+        if tier >= TIER_BLOCKED {
             put(inout r#out, in ",\"tags\":[1]");
         }
         r#out.push(125);
