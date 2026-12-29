@@ -1,5 +1,6 @@
 // Render actual cards in an empty scratch directory. Compare cache keys
 // and bytes pairwise, and inspect the SVG for query and font decisions.
+use self::html::HTML_CASES;
 use @vesper-std/bytes::views::find;
 use @vesper-std/env::{arg, arg_count, var};
 use @vesper-std/fs::{IoError, exists, metadata, read, write, write_stderr};
@@ -38,6 +39,11 @@ const SOURCE: Str = "card.vsp";
 const OUTPUT: Str = "-o";
 const JSON: Str = "--json";
 const COUNT: u64 = 36;
+const KEY_HTML: Str = "html";
+const KEY_SNIPPET: Str = "snippet";
+const KEY_FORMAT: Str = "format";
+const RECORD_END: Str = "\n";
+
 const FIXTURE_ARG: u64 = 1;
 const MAX_ARGS: u64 = 2;
 const FAILED: u64 = 1;
@@ -288,10 +294,13 @@ fn render(
     if result.truncated || !answer.exited {
         return false;
     }
+    let html = field(in d, id, in KEY_HTML);
+    let snippet = location(in dir, in string(in d, html).as_str());
     if is_true(in d, field(in d, id, in KEY_REFUSED)) {
         let error = field(in d, id, in KEY_ERROR);
         return answer.code != 0
             && !exists(in output.as_str())
+            && (html.is_none() || !exists(in snippet.as_str()))
             && (!is_true(in d, field(in d, id, in KEY_VERIFY_ERROR))
                 || find(in result.stderr_bytes.as_slice(), in NO_RENDER.as_bytes()) != Option::None)
             && (error.is_none()
@@ -302,10 +311,52 @@ fn render(
         write_stderr(in result.stderr_bytes.as_slice());
         return false;
     }
-    report_matches(in d, id, in result.stdout_bytes.as_slice(), inout previous)
+    let records = result.stdout_bytes.as_slice();
+    if html.is_some() {
+        let Option::Some(end) = find(in records, in RECORD_END.as_bytes()) else {
+            return false;
+        };
+        let second = records[(end +% 1)..records.len()];
+        let parsed = parse(in second);
+        if failed(in parsed)
+            || !str_is(
+                in parsed,
+                field(in parsed, root(in parsed), in KEY_FORMAT),
+                in KEY_HTML.as_bytes(),
+            )
+            || !report_matches(in d, id, in records[0..end], inout previous)
+        {
+            return false;
+        }
+        let mut other = String::new();
+        let expected = field(in d, id, in KEY_SNIPPET);
+        let secondary = if expected.is_none() { id } else { expected };
+        return exists(in snippet.as_str())
+            && report_matches(in d, secondary, in second, inout other)
+            && (expected.is_none() || inspect(in d, expected, in dir, in snippet.as_str()))
+            && previous.as_str() != other.as_str()
+            && inspect(in d, id, in dir, in output.as_str());
+    }
+    report_matches(in d, id, in records, inout previous)
         && inspect(in d, id, in dir, in output.as_str())
         && (!is_true(in d, field(in d, id, in KEY_TIMING))
             || measured(in result.stdout_bytes.as_slice(), in output.as_str()))
+}
+
+fn run_case(
+    in d: Doc,
+    id: Node,
+    in compiler: Str,
+    in repo: Str,
+    in dir: Str,
+    in search: Str,
+    inout previous: String,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let matched = render(in d, id, in compiler, in repo, in dir, in search, inout previous);
+    if !matched {
+        write_stderr(in string(in d, field(in d, id, in KEY_LABEL)).as_bytes());
+    }
+    matched
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
@@ -339,25 +390,44 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         Option::Some(_) => true,
         Option::None => false,
     };
-    for i in 0..COUNT {
-        let id = item(in d, root(in d), i);
-        if manual && !is_true(in d, field(in d, id, in KEY_TIMING)) {
+    let web = parse(in HTML_CASES.as_bytes());
+    if failed(in web) || items(in web, root(in web)) == 0 {
+        let _ = close(sink scratch);
+        return FAILED;
+    }
+    let total = COUNT +% items(in web, root(in web));
+    for i in 0..total {
+        let website = i >= COUNT;
+        let id = if website {
+            item(in web, root(in web), i -% COUNT)
+        } else {
+            item(in d, root(in d), i)
+        };
+        if manual && (website || !is_true(in d, field(in d, id, in KEY_TIMING))) {
             continue;
         }
         let ok = handle Fail[IoError] in {
-            let matched = render(
-                in d,
-                id,
-                in compiler.as_str(),
-                in repo.as_str(),
-                in dir.as_str(),
-                in search.as_str(),
-                inout previous,
-            );
-            if !matched {
-                write_stderr(in string(in d, field(in d, id, in KEY_LABEL)).as_bytes());
+            if website {
+                run_case(
+                    in web,
+                    id,
+                    in compiler.as_str(),
+                    in repo.as_str(),
+                    in dir.as_str(),
+                    in search.as_str(),
+                    inout previous,
+                )
+            } else {
+                run_case(
+                    in d,
+                    id,
+                    in compiler.as_str(),
+                    in repo.as_str(),
+                    in dir.as_str(),
+                    in search.as_str(),
+                    inout previous,
+                )
             }
-            matched
         } with {
             return v => v,
             raise(_, _) => false,

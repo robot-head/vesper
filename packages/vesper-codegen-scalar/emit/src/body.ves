@@ -30,6 +30,7 @@ use @vesper/codegen-numeric::vector::{
 };
 use @vesper/codegen-numeric::x86::x86_supported;
 use @vesper/codegen-seq::{
+    CAPTURE_SHARED,
     RUNTIME_DROP_RANGE,
     SEQ_CHUNK_LAST,
     SEQ_CLEAR_DROP,
@@ -315,7 +316,7 @@ use super::wide::{
 // The `body` hook's emission (#2094, parts 6a-6c of #1509): a whole scalar
 // function's body on the lent builder, from @vesper/codegen-scalar's body
 // plan (`codegen_scalar_body_plan`), in the order `Codegen::ir_graph_at`
-// (src/native.rs) makes its builder calls, so the CLIF is the Rust walk's.
+// makes its builder calls.
 //
 // A request's arguments are `[optimize, status, locations, n, n parameter
 // variables, m, m callees, the function's plan words]`: the optimizer
@@ -930,7 +931,7 @@ const TABLE_ALIGN: u64 = 8;
 const STRING_ALIGNMENT: u64 = 1;
 // A literal byte's position within its word.
 const LITERAL_WORD_MASK: u64 = 7;
-// The header words (src/strings/native.rs, src/seq/native.rs): a
+// The header words: a
 // string's `{len, cap, data}`, a slice view's `{handle, start, len}`, a
 // sequence header's data pointer.
 const STR_LEN: i32 = 0;
@@ -1021,7 +1022,7 @@ const STRING_HEADER_WORDS: u64 = 3;
 const INST_READ_MOVED: u64 = 82;
 const INST_DROP_TEMP: u64 = 83;
 const RUNTIME_FREES: u64 = 4;
-// `emit_drop_glue`'s sequence free (src/seq/native.rs).
+// `emit_drop_glue`'s sequence free.
 const SEQ_FREE: Str = "vesper_seq_free";
 // `dispatch_trap`'s code at the end of a handler's return dispatch.
 const DISPATCH_TRAP: u32 = 4;
@@ -1807,6 +1808,17 @@ const LAST_ERROR_SYMBOL: Str = "GetLastError";
 const FOREIGN_BITS_MASK: u64 = 255;
 const FOREIGN_SIGNED: u64 = 256;
 const WORD_BYTES_64: u64 = 8;
+// The fewest elements of an aggregate value stored by a loop, not one by one.
+const FILL_MIN_ELEMENTS: u64 = 32;
+// A data field's words: its offset, how it is read and how it is stored.
+const DATA_FIELD_WORDS: u64 = 3;
+const DATA_FIELD_READ: u64 = 1;
+const DATA_FIELD_STORE: u64 = 2;
+// `store_at`'s width of a value stored whole.
+const WHOLE_WORD: u64 = 0;
+// The words of a data value between its size and its fields, besides the
+// zeroed words: their count, the tag and the tag's bytes.
+const DATA_HEAD_WORDS: u64 = 3;
 const HALF_BITS: u64 = 16;
 const QUARTER_BITS: u64 = 32;
 
@@ -2951,6 +2963,78 @@ fn copy_narrow_range(
     switch_to_block(inout b, done);
 }
 
+// Stores at `count` addresses from `first`, `stride` bytes apart: the low
+// `width` bytes of `value`, or when `bytes` is not 0 a copy of the `bytes` at
+// the address `value`.
+fn fill_range(
+    inout b.{raw}: Builder,
+    value: Value,
+    first: Value,
+    count: u64,
+    stride: u64,
+    width: u64,
+    bytes: u64,
+) {
+    let head = create_block(inout b);
+    let body = create_block(inout b);
+    let done = create_block(inout b);
+    let at = append_block_param(inout b, head, ty_i64());
+    let end = ins_iadd_imm(inout b, first, wrapping_i64(count *% stride));
+    let start = vals1(first);
+    ins_jump(inout b, head, in start.as_slice());
+    switch_to_block(inout b, head);
+    let more = ins_icmp(inout b, cc_ult(), at, end);
+    ins_brif0(inout b, more, body, done);
+    switch_to_block(inout b, body);
+    if bytes != 0 {
+        copy_bytes(inout b, value, at, bytes);
+    } else {
+        store_at(inout b, at, value, width);
+    }
+    let next = vals1(ins_iadd_imm(inout b, at, wrapping_i64(stride)));
+    ins_jump(inout b, head, in next.as_slice());
+    switch_to_block(inout b, done);
+}
+
+// The distance between `count` offsets, every `step` words of `words` from
+// `at`, that rise evenly: 0 when they do not, or are too few to fill by loop.
+fn even_stride(in words: Slice[u64], at: u64, step: u64, count: u64) -> u64 {
+    if count < FILL_MIN_ELEMENTS {
+        return 0;
+    }
+    let first = at64(in words, at);
+    let second = at64(in words, at +% step);
+    if second <= first {
+        return 0;
+    }
+    let stride = second -% first;
+    for k in 2..count {
+        if at64(in words, at +% k *% step) != first +% k *% stride {
+            return 0;
+        }
+    }
+    stride
+}
+
+// `even_stride` of `count` data fields at `at`, when they also store one
+// operand the same way, as `[x; N]` does.
+fn repeated_stride(in words: Slice[u64], at: u64, in ops: Slice[u64], count: u64) -> u64 {
+    let stride = even_stride(in words, at, DATA_FIELD_WORDS, count);
+    if stride == 0 {
+        return 0;
+    }
+    for k in 1..count {
+        let field = at +% k *% DATA_FIELD_WORDS;
+        if at64(in ops, k) != at64(in ops, 0)
+            || at64(in words, field +% DATA_FIELD_READ) != at64(in words, at +% DATA_FIELD_READ)
+            || at64(in words, field +% DATA_FIELD_STORE) != at64(in words, at +% DATA_FIELD_STORE)
+        {
+            return 0;
+        }
+    }
+    stride
+}
+
 // The function's emission state.
 // A mutable view of a fixed array's narrow elements: the view reads and
 // writes `buf_ptr`, a packed copy, and `lo..hi` of it goes back to the array.
@@ -3808,9 +3892,6 @@ impl Body {
         let mut args = checkout(inout self.free_ids);
         for k in 0..n {
             let read = w.next();
-            if read != 0 {
-                return Value { id: invalid() };
-            }
             let tv = Var { id: at32(in temps.as_slice(), k) };
             args.push(body_operand(inout b, tv, read, self.optimize).id);
         }
@@ -5881,20 +5962,20 @@ impl Body {
                 return raw;
             }
         }
-        // The headers of the consumed mappings are Vesper's: freed after
-        // the call.
-        for mapping in work.released.as_slice() {
-            let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
-            work.args.clear();
-            work.args.push(mapping.header.id);
-            let _ = ins_call(inout b, free, in work.args.as_slice());
-        }
         // The OS error code, read right after the call.
         let code = if errno != FOREIGN_ERRNO_NONE {
             self.os_error(inout b, inout m, errno)
         } else {
             Value { id: invalid() }
         };
+        // The headers of the consumed mappings are Vesper's: freed after
+        // the call, once the code is read: `free` may set `errno`.
+        for mapping in work.released.as_slice() {
+            let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
+            work.args.clear();
+            work.args.push(mapping.header.id);
+            let _ = ins_call(inout b, free, in work.args.as_slice());
+        }
         for argument in work.packed.as_slice() {
             restore_u32_wire(inout b, argument.native, argument.buffer, argument.bytes);
         }
@@ -11910,8 +11991,13 @@ impl Body {
             // zeroing of the words no field writes whole, and each field
             // read back, coerced and stored at its offset.
             let size = w.next();
+            // A value repeated at evenly spaced offsets is stored by a loop,
+            // so that a large array is not an instruction for each element.
+            let fields_at = w.at +% at64(in w.args.as_slice(), w.at) +% DATA_HEAD_WORDS;
+            let apart = repeated_stride(in w.args.as_slice(), fields_at, in ops.as_slice(), n);
+            let filled = apart != 0 && !self.is_placed(at64(in ops.as_slice(), 0));
             let mut temps = checkout(inout self.free_ids);
-            for k in 0..n {
+            for k in 0..(if filled { 1 } else { n }) {
                 temps.push(temp(inout b, self.value(at64(in ops.as_slice(), k))).id);
             }
             // A step's constructor is written at the cursor, whatever the
@@ -11927,11 +12013,26 @@ impl Body {
                 self.storage(inout b, in m, size)
             };
             let nz = w.next();
-            for k in 0..nz {
-                let offset = w.next();
+            let zeroed_apart = if filled {
+                even_stride(in w.args.as_slice(), w.at, 1, nz)
+            } else {
+                0
+            };
+            if zeroed_apart != 0 {
+                let from = w.next();
+                let _ = w.skip_shape(nz -% 1);
                 if self.optimize {
                     let zero = ins_iconst(inout b, ty_i64(), 0);
-                    ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
+                    let first = ins_iadd_imm(inout b, ptr, wrapping_i64(from));
+                    fill_range(inout b, zero, first, nz, zeroed_apart, WHOLE_WORD, 0);
+                }
+            } else {
+                for k in 0..nz {
+                    let offset = w.next();
+                    if self.optimize {
+                        let zero = ins_iconst(inout b, ty_i64(), 0);
+                        ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
+                    }
                 }
             }
             // An enum's tag (#2654).
@@ -11941,7 +12042,7 @@ impl Body {
                 let word = ins_iconst(inout b, ty_i64(), wrapping_i64(tag));
                 store_tag(inout b, word, ptr, tag_bytes);
             }
-            for k in 0..n {
+            for k in 0..(if filled { 1 } else { n }) {
                 let offset = w.next();
                 let read = w.next();
                 let store = w.next();
@@ -11965,11 +12066,22 @@ impl Body {
                 let field = ins_iadd_imm(inout b, ptr, wrapping_i64(offset));
                 if store >= STORE_AGGREGATE {
                     let fsize = store -% STORE_AGGREGATE;
-                    copy_bytes(inout b, value, field, fsize);
+                    if filled {
+                        fill_range(inout b, value, field, n, apart, 0, fsize);
+                    } else {
+                        copy_bytes(inout b, value, field, fsize);
+                    }
                 } else {
                     let stored = body_coerce(inout b, value, mem_code(store), self.optimize);
-                    store_at(inout b, field, stored, mem_width(store));
+                    if filled {
+                        fill_range(inout b, stored, field, n, apart, mem_width(store), 0);
+                    } else {
+                        store_at(inout b, field, stored, mem_width(store));
+                    }
                 }
+            }
+            if filled {
+                let _ = w.skip_shape((n -% 1) *% DATA_FIELD_WORDS);
             }
             if kind == INST_PINNED_DATA {
                 // `data_into` registers the pinned buffer's range once the
@@ -13303,8 +13415,13 @@ impl Body {
     ) {
         for k in 0..names.len() {
             let slot = at64(in slots.as_slice(), k);
-            let src = self.use_slot(inout b, slot);
             let size = at64(in self.scapture_size.as_slice(), slot);
+            if size >= CAPTURE_SHARED {
+                out_names.push(at64(in names.as_slice(), k));
+                out_slots.push(slot);
+                continue;
+            }
+            let src = self.use_slot(inout b, slot);
             let v = if size == 0 {
                 src
             } else {
@@ -16190,7 +16307,7 @@ pub fn emit_session_body_words_why(
             return DECLINED;
         }
     }
-    let record = if nfail != 0 {
+    let record = if nfail != 0 && !session.active {
         let var = Var { id: wrapping_u32(w.arg(ARG_PARAMS +% np)) };
         use_var(inout b, var)
     } else {
@@ -16213,7 +16330,11 @@ pub fn emit_session_body_words_why(
         session,
     );
     if (runtime & RUNTIME_CALLER) != 0 {
-        let index = if nfail != 0 { np -% 1 } else { np };
+        let index = if nfail != 0 && !session.active {
+            np -% 1
+        } else {
+            np
+        };
         if index == 0 {
             return BODY_ERROR;
         }

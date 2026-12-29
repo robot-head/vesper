@@ -11,8 +11,7 @@ theorem allocate_exact {α : Type} (a : Arena α) (x : α) :
 
 theorem read_expr_exact (a : Expressions) (i : UInt32) :
     read_expr a i = a.items[i.toNat]?.getD ⟨0,0,0,0,0,0,0,0⟩ := by
-  simp only [read_expr, «$block_read_expr_0», «Arena::get_or», «$block_Arena::get_or_0»,
-    idx_from_raw, «$block_idx_from_raw_0», Id.run]
+  simp only [read_expr, «$block_read_expr_0», «Arena::at», «$block_Arena::at_0», Id.run]
   have same : (UInt64.ofInt (Int.ofNat i.toNat)).toNat = i.toNat := wide_exact _
   simp only [pure, same]
   cases a.items[i.toNat]? <;> rfl

@@ -65,7 +65,7 @@ use @vesper/clif::codes::{
     V_PARAM,
     V_RESULT,
 };
-use self::graph::{Graph, graph};
+use self::graph::{Graph, GraphWork, graph_into, graph_work_new};
 
 const MAX_REGIONS_PER_FN: u64 = 16;
 const MAX_SHARED_TERMINALS: u64 = 4;
@@ -217,9 +217,15 @@ pub struct Region {
 }
 
 // `is_fast_return_arm`: whether `start` reaches a return cleanly.
-fn fast_return_arm(in f: Func, in g: Graph, start: u32) -> bool {
-    let mut seen = ChunkSeq::new[u32]();
-    let mut queue = ChunkSeq::new[u32]();
+fn fast_return_arm(
+    in f: Func,
+    in g: Graph,
+    start: u32,
+    inout seen: ChunkSeq[u32],
+    inout queue: ChunkSeq[u32],
+) -> bool {
+    seen.clear();
+    queue.clear();
     queue.push(start);
     let blks_s = f.blks.as_slice();
     let insts_s = f.insts.as_slice();
@@ -287,7 +293,14 @@ fn fast_return_arm(in f: Func, in g: Graph, start: u32) -> bool {
 }
 
 // `classify_root`: the kind, 0 for none.
-fn classify_root(in f: Func, in g: Graph, entry: u32, root: u32) -> u64 {
+fn classify_root(
+    in f: Func,
+    in g: Graph,
+    entry: u32,
+    root: u32,
+    inout seen: ChunkSeq[u32],
+    inout queue: ChunkSeq[u32],
+) -> u64 {
     if f.blk(w(root)).cold {
         return K_EXPLICIT;
     }
@@ -327,7 +340,7 @@ fn classify_root(in f: Func, in g: Graph, entry: u32, root: u32) -> u64 {
     if lp != NONE && g.header(lp) != pred && g.innermost(fast) == lp {
         return K_LOOP_EXIT;
     }
-    if g.innermost(fast) == NONE && fast_return_arm(in f, in g, fast) {
+    if g.innermost(fast) == NONE && fast_return_arm(in f, in g, fast, inout seen, inout queue) {
         return K_ASYM;
     }
     0
@@ -405,19 +418,22 @@ fn block_supported(
     }
 }
 
-// `build_closed_region`.
-fn closed_region(
+fn closed_region_with(
     in f: Func,
     in g: Graph,
     root: u32,
     inout r.{first_trap, has_return, max_live_ins, owned, root, shared}: Region,
+    inout bfs_seen: ChunkSeq[u64],
+    inout bfs_queue: ChunkSeq[u32],
 ) -> bool {
-    if !g.close_region_blocks(
+    if !g.close_region_blocks_with(
         root,
         f.nblocks(),
         MAX_SHARED_TERMINALS,
         inout r.owned,
         inout r.shared,
+        inout bfs_seen,
+        inout bfs_queue,
     ) {
         return false;
     }
@@ -548,7 +564,13 @@ fn slots(
 }
 
 // `region_worth_outlining`: whether it is (and `r.max_live_ins`).
-fn worth(in f: Func, in g: Graph, inout r: Region) -> bool {
+fn worth(
+    in f: Func,
+    in g: Graph,
+    inout r: Region,
+    inout region_slots: ChunkSeq[u32],
+    inout outside: ChunkSeq[u32],
+) -> bool {
     let mut calls: u64 = 0;
     let mut non_term: u64 = 0;
     let mut has_loop = false;
@@ -612,8 +634,6 @@ fn worth(in f: Func, in g: Graph, inout r: Region) -> bool {
             i = row.next;
         }
     }
-    let mut region_slots = ChunkSeq::new[u32]();
-    let mut outside = ChunkSeq::new[u32]();
     slots(in f, in r, inout region_slots, inout outside);
     let mut exclusive: u64 = 0;
     for k in 0..region_slots.len() {
@@ -654,20 +674,79 @@ fn empty_region() -> Region {
     }
 }
 
-// Whether `root` of `kind` closes a region worth outlining. `closed_region`
-// and `worth` take `inout r`, which Stage 2 never reclaims: everything they
-// allocate (the BFS tables of every root tried) stayed in the heap until the
-// pass ended, so a function with thousands of blocks exhausted the builder's
-// heap (#4703). This function has no `inout` parameter, so Stage 2 resets
-// the heap when it returns, and its region is a scratch one.
-fn candidate_fits(in f: Func, in g: Graph, root: u32, kind: u64) -> bool {
-    let mut scratch = empty_region();
-    scratch.kind = kind;
-    closed_region(in f, in g, root, inout scratch) && worth(in f, in g, inout scratch)
+pub struct OutlineWork {
+    gw: GraphWork,
+    stubs: ChunkSeq[u32],
+    region: Region,
+    cand_seen: ChunkSeq[u32],
+    cand_queue: ChunkSeq[u32],
+    bfs_seen: ChunkSeq[u64],
+    bfs_queue: ChunkSeq[u32],
+    ext_region: ChunkSeq[u32],
+    ext_region_slots: ChunkSeq[u32],
+    ext_outside: ChunkSeq[u32],
+    ext_shared_slots: ChunkSeq[u32],
+    ext_exclusive_slots: ChunkSeq[u32],
+    ext_live_ins: ChunkSeq[u32],
+    ext_live_seen: ChunkSeq[u32],
+    ext_remat_v: ChunkSeq[u32],
+    ext_remat_i: ChunkSeq[u32],
+    ext_remat_seen: ChunkSeq[u32],
+    ext_uses: ChunkSeq[u32],
+    ext_rest: ChunkSeq[u32],
+    ext_args: ChunkSeq[u32],
+    rpo_seen: ChunkSeq[u32],
+    rpo_post: ChunkSeq[u32],
+    rpo_sb: ChunkSeq[u32],
+    rpo_sk: ChunkSeq[u64],
+    rpo_order: ChunkSeq[u32],
 }
 
-// `find_candidate`: whether one is found (into `r`).
-fn find_candidate(in f: Func, in g: Graph, in stubs: ChunkSeq[u32], inout r: Region) -> bool {
+pub fn outline_work_new() -> OutlineWork {
+    OutlineWork {
+        gw: graph_work_new(),
+        stubs: ChunkSeq::new[u32](),
+        region: empty_region(),
+        cand_seen: ChunkSeq::new[u32](),
+        cand_queue: ChunkSeq::new[u32](),
+        bfs_seen: ChunkSeq::new[u64](),
+        bfs_queue: ChunkSeq::new[u32](),
+        ext_region: ChunkSeq::new[u32](),
+        ext_region_slots: ChunkSeq::new[u32](),
+        ext_outside: ChunkSeq::new[u32](),
+        ext_shared_slots: ChunkSeq::new[u32](),
+        ext_exclusive_slots: ChunkSeq::new[u32](),
+        ext_live_ins: ChunkSeq::new[u32](),
+        ext_live_seen: ChunkSeq::new[u32](),
+        ext_remat_v: ChunkSeq::new[u32](),
+        ext_remat_i: ChunkSeq::new[u32](),
+        ext_remat_seen: ChunkSeq::new[u32](),
+        ext_uses: ChunkSeq::new[u32](),
+        ext_rest: ChunkSeq::new[u32](),
+        ext_args: ChunkSeq::new[u32](),
+        rpo_seen: ChunkSeq::new[u32](),
+        rpo_post: ChunkSeq::new[u32](),
+        rpo_sb: ChunkSeq::new[u32](),
+        rpo_sk: ChunkSeq::new[u64](),
+        rpo_order: ChunkSeq::new[u32](),
+    }
+}
+
+// `find_candidate`: whether one is found (into `work.region`).
+fn find_candidate_with(
+    in f: Func,
+    inout work.{
+        bfs_queue,
+        bfs_seen,
+        cand_queue,
+        cand_seen,
+        ext_outside,
+        ext_region_slots,
+        gw.g,
+        region,
+        stubs
+    }: OutlineWork,
+) -> bool {
     let entry = f.first_block();
     if entry == NONE {
         return false;
@@ -678,17 +757,38 @@ fn find_candidate(in f: Func, in g: Graph, in stubs: ChunkSeq[u32], inout r: Reg
             break;
         }
         if root != entry
-            && !has(in stubs.as_slice(), root)
-            && g.reachable(root)
-            && g.innermost(root) == NONE
+            && !has(in work.stubs.as_slice(), root)
+            && work.gw.g.reachable(root)
+            && work.gw.g.innermost(root) == NONE
         {
-            let kind = classify_root(in f, in g, entry, root);
-            if kind != 0 && candidate_fits(in f, in g, root, kind) {
-                // The scratch run measured it; build the region itself.
-                r.kind = kind;
-                let closed = closed_region(in f, in g, root, inout r);
-                let weighed = worth(in f, in g, inout r);
-                return closed && weighed;
+            let kind = classify_root(
+                in f,
+                in work.gw.g,
+                entry,
+                root,
+                inout work.cand_seen,
+                inout work.cand_queue,
+            );
+            if kind != 0 {
+                work.region.kind = kind;
+                if closed_region_with(
+                    in f,
+                    in work.gw.g,
+                    root,
+                    inout work.region,
+                    inout work.bfs_seen,
+                    inout work.bfs_queue,
+                )
+                    && worth(
+                        in f,
+                        in work.gw.g,
+                        inout work.region,
+                        inout work.ext_region_slots,
+                        inout work.ext_outside,
+                    )
+                {
+                    return true;
+                }
             }
         }
         root = f.next_block(root);
@@ -711,13 +811,21 @@ fn defined_inside(in f: Func, v: u32, root: u32, in region: ChunkSeq[u32]) -> bo
     }
 }
 
-// `rpo_order` from `root` within `region`.
-fn rpo(in f: Func, in g: Graph, root: u32, in region: ChunkSeq[u32]) -> ChunkSeq[u32] {
-    let mut seen = ChunkSeq::new[u32]();
-    let mut post = ChunkSeq::new[u32]();
-    // An explicit stack of (block, next successor index).
-    let mut sb = ChunkSeq::new[u32]();
-    let mut sk = ChunkSeq::new[u64]();
+// `rpo_order` from `root` within `region`, writing into `order`.
+fn rpo_into(
+    in g: Graph,
+    root: u32,
+    in region: ChunkSeq[u32],
+    inout seen: ChunkSeq[u32],
+    inout post: ChunkSeq[u32],
+    inout sb: ChunkSeq[u32],
+    inout sk: ChunkSeq[u64],
+    inout order: ChunkSeq[u32],
+) {
+    seen.clear();
+    post.clear();
+    sb.clear();
+    sk.clear();
     // Each visited block is pushed once. The root may lie outside the supplied region.
     sk.resize(inc(region.len()), 0);
     let a = insert(inout seen, root);
@@ -747,13 +855,12 @@ fn rpo(in f: Func, in g: Graph, root: u32, in region: ChunkSeq[u32]) -> ChunkSeq
             let _ = sk.try_set(n, 0);
         }
     }
-    let mut r#out = seen;
-    r#out.clear();
+    order.clear();
     let np = post.len();
+    order.reserve(np);
     for q in 0..np {
-        r#out.push(u32_at(in post, (np -% 1) -% q));
+        order.push(u32_at(in post, (np -% 1) -% q));
     }
-    r#out
 }
 
 fn push_list(inout r#out: ChunkSeq[u64], in s: ChunkSeq[u32]) {
@@ -766,61 +873,84 @@ fn push_list(inout r#out: ChunkSeq[u64], in s: ChunkSeq[u32]) {
 // The analysis half of `extract_region`: writes E_OUTLINE and changes the
 // tables as the stub does, or writes E_SKIP when the region is refused
 // (`Ok(None)`). Whether it outlined.
-fn extract(inout f: Func, in g: Graph, in r: Region, idx: u64) -> bool {
-    let root = r.root;
-    let mut region = ChunkSeq::new[u32]();
-    region.extend(in r.owned.as_slice());
-    for k in 0..r.shared.len() {
-        let a = insert(inout region, u32_at(in r.shared, k));
+fn extract_with(
+    inout f: Func,
+    inout work.{
+        ext_args,
+        ext_exclusive_slots,
+        ext_live_ins,
+        ext_live_seen,
+        ext_outside,
+        ext_region,
+        ext_region_slots,
+        ext_remat_i,
+        ext_remat_seen,
+        ext_remat_v,
+        ext_rest,
+        ext_shared_slots,
+        ext_uses,
+        gw.g,
+        region,
+        rpo_order,
+        rpo_post,
+        rpo_sb,
+        rpo_seen,
+        rpo_sk
+    }: OutlineWork,
+    idx: u64,
+) -> bool {
+    let root = work.region.root;
+    work.ext_region.clear();
+    work.ext_region.extend(in work.region.owned.as_slice());
+    for k in 0..work.region.shared.len() {
+        let a = insert(inout work.ext_region, u32_at(in work.region.shared, k));
     }
-    let mut region_slots = ChunkSeq::new[u32]();
-    let mut outside = ChunkSeq::new[u32]();
-    slots(in f, in r, inout region_slots, inout outside);
-    let mut shared_slots = ChunkSeq::new[u32]();
-    let mut exclusive_slots = ChunkSeq::new[u32]();
-    for k in 0..region_slots.len() {
-        let ss = u32_at(in region_slots, k);
-        if has(in outside.as_slice(), ss) {
-            shared_slots.push(ss);
+    slots(in f, in work.region, inout work.ext_region_slots, inout work.ext_outside);
+    work.ext_shared_slots.clear();
+    work.ext_exclusive_slots.clear();
+    for k in 0..work.ext_region_slots.len() {
+        let ss = u32_at(in work.ext_region_slots, k);
+        if has(in work.ext_outside.as_slice(), ss) {
+            work.ext_shared_slots.push(ss);
         } else {
-            exclusive_slots.push(ss);
+            work.ext_exclusive_slots.push(ss);
         }
     }
-    let mut live_ins = ChunkSeq::new[u32]();
-    let mut live_seen = ChunkSeq::new[u32]();
-    let mut remat_v = ChunkSeq::new[u32]();
-    let mut remat_i = ChunkSeq::new[u32]();
-    let mut remat_seen = ChunkSeq::new[u32]();
-    let mut uses = ChunkSeq::new[u32]();
-    for q in 0..region.len() {
-        let b = u32_at(in region, q);
+    work.ext_live_ins.clear();
+    work.ext_live_seen.clear();
+    work.ext_remat_v.clear();
+    work.ext_remat_i.clear();
+    work.ext_remat_seen.clear();
+    work.ext_uses.clear();
+    for q in 0..work.ext_region.len() {
+        let b = u32_at(in work.ext_region, q);
         let mut i = f.first_inst(b);
         loop {
             if i == NONE {
                 break;
             }
-            uses.clear();
+            work.ext_uses.clear();
             for a in 0..f.nargs(i) {
-                uses.push(f.arg(i, a));
+                work.ext_uses.push(f.arg(i, a));
             }
             for d in 0..f.ndests(i) {
                 for a in 0..f.dest_nargs(i, d) {
                     let v = f.dest_arg(i, d, a);
                     if v != NONE {
-                        uses.push(v);
+                        work.ext_uses.push(v);
                     }
                 }
             }
-            for u in 0..uses.len() {
-                let v = f.resolve(u32_at(in uses, u));
-                if defined_inside(in f, v, root, in region) {
+            for u in 0..work.ext_uses.len() {
+                let v = f.resolve(u32_at(in work.ext_uses, u));
+                if defined_inside(in f, v, root, in work.ext_region) {
                     continue;
                 }
                 let di = f.def_inst(v);
                 if di != NONE && f.def_num(v) == 0 && can_remat(in f, di) {
-                    if insert(inout remat_seen, v) {
-                        remat_v.push(v);
-                        remat_i.push(di);
+                    if insert(inout work.ext_remat_seen, v) {
+                        work.ext_remat_v.push(v);
+                        work.ext_remat_i.push(di);
                     }
                     continue;
                 }
@@ -828,62 +958,75 @@ fn extract(inout f: Func, in g: Graph, in r: Region, idx: u64) -> bool {
                     f.r#out.push(E_SKIP);
                     return false;
                 }
-                if insert(inout live_seen, v) {
-                    live_ins.push(v);
+                if insert(inout work.ext_live_seen, v) {
+                    work.ext_live_ins.push(v);
                 }
             }
             i = f.next_inst(i);
         }
     }
-    if (live_ins.len() +% shared_slots.len()) > r.max_live_ins {
+    if (work.ext_live_ins.len() +% work.ext_shared_slots.len()) > work.region.max_live_ins {
         f.r#out.push(E_SKIP);
         return false;
     }
-    let order = rpo(in f, in g, root, in region);
+    rpo_into(
+        in work.gw.g,
+        root,
+        in work.ext_region,
+        inout work.rpo_seen,
+        inout work.rpo_post,
+        inout work.rpo_sb,
+        inout work.rpo_sk,
+        inout work.rpo_order,
+    );
     // The op.
     f.r#out.push(E_OUTLINE);
     f.r#out.push(idx);
     f.r#out.push(w(root));
-    push_list(inout f.r#out, in r.owned);
-    push_list(inout f.r#out, in r.shared);
-    f.r#out.push(if r.has_return { 1 } else { 0 });
-    f.r#out.push(r.first_trap);
-    push_list(inout f.r#out, in live_ins);
-    f.r#out.push(remat_v.len());
-    for k in 0..remat_v.len() {
-        f.r#out.push(w(u32_at(in remat_v, k)));
-        f.r#out.push(w(u32_at(in remat_i, k)));
+    push_list(inout f.r#out, in work.region.owned);
+    push_list(inout f.r#out, in work.region.shared);
+    f.r#out.push(if work.region.has_return { 1 } else { 0 });
+    f.r#out.push(work.region.first_trap);
+    push_list(inout f.r#out, in work.ext_live_ins);
+    f.r#out.push(work.ext_remat_v.len());
+    for k in 0..work.ext_remat_v.len() {
+        f.r#out.push(w(u32_at(in work.ext_remat_v, k)));
+        f.r#out.push(w(u32_at(in work.ext_remat_i, k)));
     }
-    push_list(inout f.r#out, in shared_slots);
-    push_list(inout f.r#out, in exclusive_slots);
-    let mut rest = ChunkSeq::new[u32]();
-    for k in 0..order.len() {
-        let b = u32_at(in order, k);
+    push_list(inout f.r#out, in work.ext_shared_slots);
+    push_list(inout f.r#out, in work.ext_exclusive_slots);
+    work.ext_rest.clear();
+    for k in 0..work.rpo_order.len() {
+        let b = u32_at(in work.rpo_order, k);
         if b != root {
-            rest.push(b);
+            work.ext_rest.push(b);
         }
     }
-    push_list(inout f.r#out, in rest);
+    push_list(inout f.r#out, in work.ext_rest);
     // The stub: root's instructions go, then a `stack_addr` of each shared
     // slot, the call, and a return of its results or a trap.
     f.clear_block(root);
-    let mut args = ChunkSeq::new[u32]();
-    args.extend(in live_ins.as_slice());
-    for k in 0..shared_slots.len() {
-        let v = f.stub_stack_addr(root, u32_at(in shared_slots, k));
-        args.push(v);
+    work.ext_args.clear();
+    work.ext_args.extend(in work.ext_live_ins.as_slice());
+    for k in 0..work.ext_shared_slots.len() {
+        let v = f.stub_stack_addr(root, u32_at(in work.ext_shared_slots, k));
+        work.ext_args.push(v);
     }
-    let call = f.stub_call(root, in args, r.has_return);
-    if r.has_return {
+    let call = f.stub_call(root, in work.ext_args, work.region.has_return);
+    if work.region.has_return {
         f.stub_return(root, call);
     } else {
         // `TrapCode::unwrap_user(1)` is the byte 1.
-        let code = if r.first_trap == 0 { 1 } else { r.first_trap };
+        let code = if work.region.first_trap == 0 {
+            1
+        } else {
+            work.region.first_trap
+        };
         f.stub_trap(root, code);
     }
     f.set_cold(root);
-    for k in 0..r.owned.len() {
-        let b = u32_at(in r.owned, k);
+    for k in 0..work.region.owned.len() {
+        let b = u32_at(in work.region.owned, k);
         if b != root {
             f.clear_block(b);
             f.remove_block(b);
@@ -905,8 +1048,8 @@ pub fn outline_script(in words: Slice[u8]) -> ChunkSeq[u64] {
     outline_func(inout f)
 }
 
-// `outline_script` on tables the caller made.
-pub fn outline_func(inout f: Func) -> ChunkSeq[u64] {
+// `outline_script` on tables the caller made, reusing `work` across calls.
+pub fn outline_func_with(inout f: Func, inout work: OutlineWork) -> ChunkSeq[u64] {
     let mut nlayout: u64 = 0;
     let mut b = f.first_block();
     loop {
@@ -917,17 +1060,25 @@ pub fn outline_func(inout f: Func) -> ChunkSeq[u64] {
         b = f.next_block(b);
     }
     if nlayout >= 3 && !f.no_outline {
-        let mut stubs = ChunkSeq::new[u32]();
-        let mut r = empty_region();
+        work.stubs.clear();
+        let mut need_graph = true;
         for idx in 0..MAX_REGIONS_PER_FN {
-            // The round's graph: `extract` reads the tables before it edits them.
-            let g = graph(in f);
-            if !find_candidate(in f, in g, in stubs, inout r) {
+            if need_graph {
+                graph_into(in f, inout work.gw);
+            }
+            if !find_candidate_with(in f, inout work) {
                 break;
             }
-            let did = extract(inout f, in g, in r, idx);
-            let a = insert(inout stubs, r.root);
+            let did = extract_with(inout f, inout work, idx);
+            need_graph = did;
+            let a = insert(inout work.stubs, work.region.root);
         }
     }
     f.script()
+}
+
+// `outline_script` on tables the caller made.
+pub fn outline_func(inout f: Func) -> ChunkSeq[u64] {
+    let mut work = outline_work_new();
+    outline_func_with(inout f, inout work)
 }

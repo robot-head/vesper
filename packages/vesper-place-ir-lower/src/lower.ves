@@ -136,7 +136,7 @@ use self::ast::{
     lent_function_type,
     lowered_pass,
 };
-use self::handler_copies::{qualified, row_without};
+use self::handler_copies::{qualified, raises, row_without};
 use self::handler_heads::distribute_handler_clauses;
 use self::lower_parts::{LoopNames, empty_loops};
 use self::ops::{
@@ -174,7 +174,7 @@ use self::scalar_abort::{
     scalar_abort_for,
     scalar_abort_row,
 };
-use self::specialize::copy_field_captures;
+use self::specialize::{FAIL_NAME, copy_field_captures};
 use self::tiled_native::{
     TiledColumn,
     TiledLayout,
@@ -216,6 +216,8 @@ const LOW32: u64 = 4294967295;
 // A packed parameter range (`callee_params`): the first parameter's index above
 // this many bits, the parameter count in the low `LOW32`.
 const PARAM_RANGE_START_SHIFT: u32 = 32;
+// Where the symbol sits in the (symbol << 32) words of free names.
+const FREE_SYMBOL_SHIFT: u32 = 32;
 const AS_SLICE_LABEL: Str = "AsSlice";
 const AS_SLICE_METHOD: Str = "as_slice";
 // The hidden `let $for{n}_seq = iterable` Rust binds before a `for`; its slot sorts among the
@@ -227,6 +229,8 @@ const HIDDEN_ELEMENT_SUFFIX: Str = "_x";
 // module's last span, which the calls-input comparison reads by order.
 pub const HIDDEN_FOR_BASE: u64 = 4611686018427387904;
 const HIDDEN_PREFIX: Str = "$for";
+// The name of a `sink` argument a clause pattern discards, before its position.
+const DISCARDED_PREFIX: Str = "$discarded";
 // The pass of an `Arg` that is not a whole view (no real pass has this value).
 const NO_VIEW_PASS: u8 = 255;
 const TRY_GET_METHOD: Str = "try_get";
@@ -538,6 +542,8 @@ pub struct L {
     scope_ends: bool,
     // The function being lowered is `Pulse::scope` itself.
     scope_body: bool,
+    // The index of the function being lowered.
+    function_index: u64,
     // A native build lowers `TiledSeq` operations to calls of the tiled
     // runtime.
     native_tiled: bool,
@@ -675,6 +681,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         scope_marks: false,
         scope_ends: false,
         scope_body: false,
+        function_index: 0,
         native_tiled: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
@@ -2177,13 +2184,49 @@ fn indexes_element(inout l: L, ex: Ex) -> bool {
     placed
 }
 
+// The `Index` of the fixed array row the slice `e` is taken of, at an index
+// known only when the program runs, or NONE64. The row has no place of its
+// own, so the array lends it. Of several such indexes the one nearest the root
+// is answered, and the others are found when the anchor is lowered again.
+fn computed_row(in l: L, e: u64) -> u64 {
+    let top = l.ast.ex(e);
+    if top.kind != X_INDEX || !is_range_index(in l, top) {
+        return NONE64;
+    }
+    let mut cur = e;
+    let mut found = NONE64;
+    loop {
+        let ex = l.ast.ex(cur);
+        if ex.kind == X_INDEX && is_range_index(in l, ex) {
+            // A slice of a slice reaches the same storage.
+        } else if ex.kind == X_INDEX && is_tuple_typed(in l, l.ast.ex(ex.a)) {
+            if !is_literal_element(in l, ex) {
+                found = cur;
+            }
+        } else if ex.kind != X_FIELD {
+            break;
+        }
+        cur = ex.a;
+    }
+    if l.ast.ex(cur).kind == X_NAME {
+        found
+    } else {
+        NONE64
+    }
+}
+
 // The element `Index` the argument `e`, passed as `pass`, borrows through, or
-// NONE64. Native code also lends a whole element passed `inout`, `xs[i]`
-// itself, so that the callee writes the sequence's element, not a copy.
+// NONE64. Native code also lends, for `inout`, a whole element, `xs[i]`
+// itself, and the row of a fixed array under a slice, so that the callee
+// writes the element, not a copy.
 fn argument_bottom(inout l: L, e: u64, pass: u8) -> u64 {
     let site = element_bottom(inout l, e);
     if site != NONE64 || pass != TyPass::Inout || !l.native_scalar_handlers {
         return site;
+    }
+    let row = computed_row(in l, e);
+    if row != NONE64 {
+        return row;
     }
     let ex = l.ast.ex(e);
     if ex.kind == X_INDEX
@@ -2388,6 +2431,56 @@ fn element_operands(in l: L, ex: Ex) -> ChunkSeq[u64] {
     operands
 }
 
+// Whether the function being lowered declares `Fail[RuntimeError]`.
+fn declares_index_failure(inout l: L) -> bool {
+    let row = function_effect_row(in l, l.function_index);
+    if row == NONE32 {
+        return false;
+    }
+    let fail = intern(inout l.ctx, FAIL_NAME);
+    let error = intern(inout l.ctx, RUNTIME_ERROR_TYPE);
+    let ty = l.ctx.types.named0(error);
+    raises(in l, row, fail, ty)
+}
+
+// Raises `IndexOutOfBounds` at the span of `at`.
+fn raise_index_error(inout l: L, at: Ex) {
+    let error_type = intern(inout l.ctx, RUNTIME_ERROR_TYPE);
+    let error_ty = l.ctx.types.named0(error_type);
+    let error_ctor = intern(inout l.ctx, INDEX_ERROR_CTOR);
+    let data_at = l.operands.len();
+    put(inout l, w(error_ctor), Tag::Name);
+    put(inout l, 0, Tag::Raw);
+    let error = emit_at(inout l, Op::Data, data_at, at.s0, at.s1, error_ty);
+    let never = l.ctx.types.named0(l.ctx.world.k.never);
+    let raise = intern(inout l.ctx, RAISE_OPERATION);
+    let mut raise_args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+    raise_args.push(Arg { pass: TyPass::Sink, value: error, root: 0, path: 0 });
+    let call_at = l.operands.len();
+    put(inout l, w(raise), Tag::Name);
+    put_args(inout l, in raise_args.as_slice());
+    put(inout l, 1, Tag::Raw);
+    put(inout l, w(error_ty), Tag::Type);
+    put(inout l, 0, Tag::OptName);
+    let _raised = emit_at(inout l, Op::Call, call_at, at.s0, at.s1, never);
+}
+
+// Takes the empty slice just past the end of `view`, `len` elements of
+// `elem_ty`, which faults.
+fn fault_past_end(inout l: L, view: u32, len: u64, elem_ty: u32, pos: u64) {
+    let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+    let past_at = l.operands.len();
+    put_literal(inout l, Lit::Int, len +% 1, 0);
+    let past = emit_at(inout l, Op::Const, past_at, pos, pos, u64_ty);
+    let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+    args.push(Arg { pass: TyPass::In, value: view, root: 0, path: 0 });
+    args.push(Arg { pass: TyPass::Sink, value: past, root: 0, path: 0 });
+    args.push(Arg { pass: TyPass::Sink, value: past, root: 0, path: 0 });
+    let slice = intern(inout l.ctx, SLICE_TYPE_NAME);
+    let slice_ty = l.ctx.types.named1(slice, elem_ty);
+    let _ = seq_at(inout l, l.seq_subslice_sym, in args, pos, slice_ty);
+}
+
 // The anchor `id` (the assignment or call `ex`) lowered inside the view of
 // the element `site` it borrows through:
 // `match base.try_get_mut(index) { Some($elem) => <anchor on $elem>,
@@ -2440,7 +2533,17 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
         }
     }
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
-    args.push(argument(inout l, at.a, TyPass::In, 0, 0));
+    let fixed = l.ctx.types.kind(base_ty) == TyKind::Tuple;
+    let mut whole = NONE32;
+    if fixed {
+        // A fixed array lends a row through a view of the whole of it.
+        let u64_ty = l.ctx.types.named0(l.ctx.world.k.u64_);
+        let len = l.ctx.types.arity(base_ty);
+        whole = lending_array_view(inout l, at.a, len, elem_ty, at.s0, u64_ty);
+        args.push(Arg { pass: TyPass::In, value: whole, root: 0, path: 0 });
+    } else {
+        args.push(argument(inout l, at.a, TyPass::In, 0, 0));
+    }
     args.push(argument(inout l, at.b, TyPass::Sink, 0, 0));
     let label = intern(inout l.ctx, TRY_GET_LABEL);
     let pool_id = pool_entry(inout l, PoolKind::MakeSeq, label);
@@ -2508,24 +2611,14 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
 
     // Past the end the element raises as `xs[i]` does.
     l.cur_block = none_block;
-    let error_type = intern(inout l.ctx, RUNTIME_ERROR_TYPE);
-    let error_ty = l.ctx.types.named0(error_type);
-    let error_ctor = intern(inout l.ctx, INDEX_ERROR_CTOR);
-    let data_at = l.operands.len();
-    put(inout l, w(error_ctor), Tag::Name);
-    put(inout l, 0, Tag::Raw);
-    let error = emit_at(inout l, Op::Data, data_at, at.s0, at.s1, error_ty);
-    let never = l.ctx.types.named0(l.ctx.world.k.never);
-    let raise = intern(inout l.ctx, RAISE_OPERATION);
-    let mut raise_args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
-    raise_args.push(Arg { pass: TyPass::Sink, value: error, root: 0, path: 0 });
-    let call_at = l.operands.len();
-    put(inout l, w(raise), Tag::Name);
-    put_args(inout l, in raise_args.as_slice());
-    put(inout l, 1, Tag::Raw);
-    put(inout l, w(error_ty), Tag::Type);
-    put(inout l, 0, Tag::OptName);
-    let _raised = emit_at(inout l, Op::Call, call_at, at.s0, at.s1, never);
+    if fixed && !declares_index_failure(inout l) {
+        // The checker counts no failure for a lent row, so a function which
+        // raises none faults, as it does for a slice out of bounds.
+        let len = l.ctx.types.arity(base_ty);
+        fault_past_end(inout l, whole, len, elem_ty, at.s0);
+    } else {
+        raise_index_error(inout l, at);
+    }
     set_term(inout l, l.cur_block, Term::Unreachable, l.operands.len());
     let dead = after_jump(inout l, at);
     jump(inout l, l.cur_block, join, dead);
@@ -3904,7 +3997,7 @@ fn unary_call(inout l: L, ex: Ex, op: u32, operand: u64) -> u32 {
 }
 
 // "{a}::{b}" of two symbols' spellings, as bytes.
-fn path_text(in l: L, qual: u32, member: u32, inout r#out: ChunkSeq[u8]) {
+pub fn path_text(in l: L, qual: u32, member: u32, inout r#out: ChunkSeq[u8]) {
     name_bytes(in l, qual, inout r#out);
     r#out.push(58);
     r#out.push(58);
@@ -5152,9 +5245,17 @@ fn element_step(in l: L, loop_: Ex) -> Option[ElementStep] {
     Option::Some(ElementStep { step: loop_.a, call: step.a, source, source_ty })
 }
 
-// A whole view of the array place `source`, which the loop's elements are
-// lent from.
-fn array_loop_view(inout l: L, source: u64, len: u64, elem_ty: u32, pos: u64, u64_ty: u32) -> u32 {
+const SLICE_TYPE_NAME: Str = "Slice";
+
+// A whole view of the array place `source`, which its elements are lent from.
+fn lending_array_view(
+    inout l: L,
+    source: u64,
+    len: u64,
+    elem_ty: u32,
+    pos: u64,
+    u64_ty: u32,
+) -> u32 {
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
     args.push(argument(inout l, source, TyPass::Inout, 0, 0));
     let zero_at = l.operands.len();
@@ -5165,7 +5266,7 @@ fn array_loop_view(inout l: L, source: u64, len: u64, elem_ty: u32, pos: u64, u6
     put_literal(inout l, Lit::Int, len, 0);
     let end = emit_at(inout l, Op::Const, end_at, pos, pos, u64_ty);
     args.push(Arg { pass: TyPass::Sink, value: end, root: 0, path: 0 });
-    let slice = intern(inout l.ctx, "Slice");
+    let slice = intern(inout l.ctx, SLICE_TYPE_NAME);
     let slice_ty = l.ctx.types.named1(slice, elem_ty);
     seq_at(inout l, l.seq_subslice_sym, in args, pos, slice_ty)
 }
@@ -5198,7 +5299,7 @@ fn lower_element_loop(inout l: L, loop_: Ex, each: ElementStep) -> u32 {
     // Wasm copies the array for the view, so one view serves every step.
     let shared_view = if array && l.array_blocks_shared {
         let len = l.ctx.types.arity(each.source_ty);
-        Option::Some(array_loop_view(inout l, each.source, len, elem_ty, pos, u64_ty))
+        Option::Some(lending_array_view(inout l, each.source, len, elem_ty, pos, u64_ty))
     } else {
         Option::None
     };
@@ -5211,7 +5312,7 @@ fn lower_element_loop(inout l: L, loop_: Ex, each: ElementStep) -> u32 {
         let len = l.ctx.types.arity(each.source_ty);
         let view = match shared_view {
             Option::Some(view) => view,
-            Option::None => array_loop_view(inout l, each.source, len, elem_ty, pos, u64_ty),
+            Option::None => lending_array_view(inout l, each.source, len, elem_ty, pos, u64_ty),
         };
         Arg { pass: TyPass::In, value: view, root: 0, path: 0 }
     } else {
@@ -6127,7 +6228,7 @@ pub fn free_pattern(in a: Ast, inout state: FreeNames, pattern_id: u64) {
 
 fn free_use(in state: FreeNames, sym: u32, inout r#out: ChunkSeq[u64]) {
     if !state.collect_nodes && u32_at(in state.bound, w(sym)) == 0 {
-        r#out.push(wrapping_shl_u64(w(sym), 32));
+        r#out.push(wrapping_shl_u64(w(sym), FREE_SYMBOL_SHIFT));
     }
 }
 
@@ -6256,7 +6357,7 @@ pub fn sorted_names(in names: Names, inout words: ChunkSeq[u64]) -> ChunkSeq[u32
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut last = NONE32;
     for i in 0..words.len() {
-        let sym = n32(wrapping_shr_u64(u64_at(in words, i), 32));
+        let sym = n32(wrapping_shr_u64(u64_at(in words, i), FREE_SYMBOL_SHIFT));
         if sym != last {
             r#out.push(sym);
             last = sym;
@@ -6325,6 +6426,20 @@ fn pm_at(in params: Slice[Pm], i: u64) -> Pm {
         Option::Some(param) => param,
         Option::None => Pm { name: 0, pass: 0, proj_start: 0, proj_count: 0, ty: 0, s0: 0, s1: 0 },
     }
+}
+
+// Names the argument at `position` that the pattern `pattern_id` discards.
+fn name_discarded(inout l: L, pattern_id: u64, position: u64) {
+    let mut pattern = l.ast.pt(pattern_id);
+    if pattern.kind != Pat::Wild {
+        return;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in DISCARDED_PREFIX.as_bytes());
+    push_decimal(inout bytes, position);
+    pattern.kind = Pat::Bind;
+    pattern.a = w(intern_bytes(inout l, in bytes));
+    let _ = l.ast.pts.try_set(pattern_id, pattern);
 }
 
 // `pattern_params`: the bindings of pattern `pattern_id` at type `ty`.
@@ -6502,6 +6617,25 @@ pub fn closure_free_names(
     free_walk(in a, inout state, closure.c, inout raw);
     free_unbind(inout state, mark);
     (sorted_names(in names, inout raw), !state.saw_foreign)
+}
+
+// How often the body of `f` reads `name` as a name bound outside `f`. A
+// parameter or local of the same name is not such a read.
+pub fn outer_reads(in a: Ast, inout state: FreeNames, f: FnR, name: u32) -> u64 {
+    let mark = state.bound_trail.len();
+    let mut raw = ChunkSeq::new[u64]();
+    for i in 0..f.param_count {
+        free_bind(inout state, a.param(add(f.param_start, i)).name);
+    }
+    free_walk(in a, inout state, f.body, inout raw);
+    free_unbind(inout state, mark);
+    let mut count: u64 = 0;
+    for i in 0..raw.len() {
+        if n32(wrapping_shr_u64(u64_at(in raw, i), FREE_SYMBOL_SHIFT)) == name {
+            count = inc(count);
+        }
+    }
+    count
 }
 
 // The root name of a place expression (`s`, `s.f`, `s[i].f`), or NONE32.
@@ -6938,11 +7072,11 @@ fn prepare_handler(inout l: L, ex: Ex) {
     // The body is typed with no expected type, so a constructor there can
     // leave a type argument open (`Result::Ok(x)`, whose error type only the
     // clauses name). A `return` clause that passes the value on makes the
-    // body's type the handler's, which fills it. A body that always raises has
-    // type `Never`, which no graph returns: its `return` clause never runs, so
-    // its graph declares the handler's type where the clause passes the value
-    // on, else the unit.
-    let body_type = if is_never(in l, recorded_body) {
+    // body's type the handler's, which fills it. A body that never returns has
+    // type `Never`, or none, which no graph returns: its `return` clause never
+    // runs, so its graph declares the handler's type where the clause passes
+    // the value on, else the unit.
+    let body_type = if recorded_body == l.ctx.types.infer || is_never(in l, recorded_body) {
         if returns_body_value(in l, handler_row) {
             output
         } else {
@@ -10400,6 +10534,7 @@ pub fn lower_fn(inout l: L, func_index: u64) {
     reset(inout l);
     let func = l.ast.function(func_index);
     l.owner = func.owner;
+    l.function_index = func_index;
     l.scope_body = l.ctx.names.has_prefix(func.name, in PULSE_SCOPE.as_bytes());
     l.fn_param_start = func.param_start;
     l.fn_param_count = func.param_count;
@@ -10568,6 +10703,7 @@ fn dummy_low() -> L {
         scope_marks: false,
         scope_ends: false,
         scope_body: false,
+        function_index: 0,
         native_tiled: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
@@ -10663,6 +10799,7 @@ fn rebuild_low(
         scope_marks,
         scope_ends,
         scope_body,
+        function_index,
         native_tiled,
         native_effect_row_limit,
         verification_region_labels: _verification_region_labels,
@@ -10755,6 +10892,7 @@ fn rebuild_low(
         scope_marks,
         scope_ends,
         scope_body,
+        function_index,
         native_tiled,
         native_effect_row_limit,
         verification_region_labels: ChunkSeq::new[u32](),
@@ -10918,12 +11056,50 @@ fn lower_defined_fn(inout l: L, index: u64) {
     }
 }
 
+// A clause owns its `sink` arguments, so one a `_` discards gets a name to be
+// freed by. Every handler is named before a function is lowered: lowering frees
+// the heap it works in after each batch, and a write to the source made there
+// is lost with it.
+fn name_discarded_sinks(inout l: L) {
+    for h in 0..l.ast.hds.len() {
+        let Option::Some(handler) = l.ast.hds.try_get(h) else {
+            break;
+        };
+        let eff_index = l.ast.effect_index(handler.eff_name);
+        if eff_index == NONE64 {
+            continue;
+        }
+        let eff_decl = l.ast.effect_decl(eff_index);
+        for j in 0..handler.op_count {
+            let clause = l.ast.clause(add(inc(handler.return_clause), j));
+            for k in 0..eff_decl.op_count {
+                let op_sig = l.ast.eop(add(eff_decl.op_start, k));
+                if op_sig.name != clause.name {
+                    continue;
+                }
+                for i in 0..min_u64(clause.pattern_count, op_sig.param_count) {
+                    if l.ast.param(add(op_sig.param_start, i)).pass == TyPass::Sink {
+                        let pattern_id = l.ast.x(add(clause.pattern_start, i));
+                        name_discarded(inout l, pattern_id, i);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 // Lowers every function, after writing out the source forms that lowering does
 // not read: named pattern rests and handlers with several heads. A caller that
 // has already written them out, as the native build has, finds none.
 pub fn lower_all(inout l: L) {
     expand_pattern_rests(inout l);
     distribute_handler_clauses(inout l.ast, inout l.ctx.names);
+    // The Wasm backend passes a clause the arguments its patterns bind in the
+    // source, so only native code names one.
+    if l.native_scalar_handlers {
+        name_discarded_sinks(inout l);
+    }
     copy_field_captures(inout l);
     if l.native_word_regions {
         prepare_region_parameters(inout l);

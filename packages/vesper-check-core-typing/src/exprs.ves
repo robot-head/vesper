@@ -24,7 +24,7 @@ use @vesper/check-data::id_slots::{
     push_id,
     set_id,
 };
-use @vesper/check-data::input::{Ctx, Reader, ctx_clone_in_heap};
+use @vesper/check-data::input::{Ctx, Reader, ctx_clone_in_heap, next_word};
 use @vesper/check-data::names::{
     DIV_EFFECT,
     GENERATOR_EXHAUST_METHOD,
@@ -210,6 +210,7 @@ use self::unhandled::{
     undeclared,
     unhandled,
     unhandled_at,
+    unhandled_try,
     unported_argument,
 };
 use self::vectors::{profile_method, vector_call};
@@ -310,7 +311,7 @@ const RELABEL_RENAME: u8 = 1;
 
 // Expression kinds (the harness encoder's `E_*`).
 const E_OTHER: u8 = 0;
-const E_INT: u8 = 1;
+pub const E_INT: u8 = 1;
 const E_FLOAT: u8 = 2;
 const E_BOOL: u8 = 3;
 // The value of an `E_BOOL` expression (`ex.x`).
@@ -917,6 +918,8 @@ pub struct Ck {
     // Ownership queries signatures repeatedly after the world is complete.
     method_ranges: ChunkSeq[MethodRange],
     method_candidates: ChunkSeq[u32],
+    // Last bytes of the direct and vtable method spellings, by function.
+    method_ends: ChunkSeq[u8],
     // Effect operations (`Eff::op`), by symbol, as indices into `fns`.
     op_by_name: ChunkSeq[u32],
     // The names a pattern with an error left unbound or untyped.
@@ -1109,6 +1112,9 @@ pub struct Ck {
     // next (`element_paths`): those forms are typed in place, to record the
     // types the rewrite needs, instead of skipping the function.
     pub element_scout: bool,
+    // A place whose typing can differ between the ordinary and element
+    // runs. Keep this across retries, even if this body is skipped.
+    pub element_place_seen: bool,
     // The start of the `s[i]` argument lent to an `in` parameter being
     // checked (`Usage::Borrow(In)`), or NONE64.
     pub lent_element: u64,
@@ -1175,6 +1181,9 @@ pub struct Ck {
     // The pass of the element view `match` whose scrutinee is being
     // checked, or NO_ELEMENT_VIEW (`Checker::element_view`).
     element_view: u8,
+    // Diagnostics consume the type and call tables directly. The standalone
+    // typing task also needs the R, T, K and H text rows.
+    pub emit_type_rows: bool,
     r#out: ChunkSeq[u8],
     // The function being checked returns `Str`: string literals are static
     // text (`Checker::static_text`).
@@ -1189,7 +1198,14 @@ pub struct Ck {
     // Diagnostics of the function being checked, and whether it has an
     // open literal binding (`LiteralTyping::open`).
     errors: u64,
+    // The last type mismatch reported: where, and the two types.
+    mismatch_start: u64,
+    mismatch_expected: u32,
+    mismatch_actual: u32,
     open_literal: bool,
+    // A handler left a literal's kind to its uses, which only a probe run
+    // collects, whether or not the function has an error.
+    handler_literal: bool,
     // Whether the function has an unsuffixed literal that its context gives
     // no kind where it is written.
     free_literal: bool,
@@ -1331,6 +1347,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         unique_by_name: copy_seq[u32](in ck.unique_by_name),
         method_ranges: method_range_rows_clone(in ck.method_ranges.as_slice()),
         method_candidates: copy_seq[u32](in ck.method_candidates),
+        method_ends: copy_seq[u8](in ck.method_ends),
         op_by_name: copy_seq[u32](in ck.op_by_name),
         lost_names: copy_seq[LostName](in ck.lost_names),
         insts: inst_rows_clone(in ck.insts.as_slice()),
@@ -1407,6 +1424,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         lent_loop: ck.lent_loop,
         skip: ck.skip,
         element_scout: ck.element_scout,
+        element_place_seen: ck.element_place_seen,
         lent_element: ck.lent_element,
         lent_field: ck.lent_field,
         frames: frame_rows_clone(in ck.frames.as_slice()),
@@ -1435,13 +1453,18 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         bound_closure: ck.bound_closure,
         lent_bodies: copy_seq[u64](in ck.lent_bodies),
         element_view: ck.element_view,
+        emit_type_rows: ck.emit_type_rows,
         r#out: copy_seq[u8](in ck.r#out),
         static_text: ck.static_text,
         fn_result: ck.fn_result,
         returned: ck.returned,
         fn_actual: ck.fn_actual,
         errors: ck.errors,
+        mismatch_start: ck.mismatch_start,
+        mismatch_expected: ck.mismatch_expected,
+        mismatch_actual: ck.mismatch_actual,
         open_literal: ck.open_literal,
+        handler_literal: ck.handler_literal,
         free_literal: ck.free_literal,
         inline_failures: ck.inline_failures,
         lt_open: copy_seq[u32](in ck.lt_open),
@@ -1825,6 +1848,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         unique_by_name: ChunkSeq::new[u32](),
         method_ranges: ChunkSeq::new[MethodRange](),
         method_candidates: ChunkSeq::new[u32](),
+        method_ends: ChunkSeq::new[u8](),
         op_by_name: ChunkSeq::new[u32](),
         lost_names: ChunkSeq::new[LostName](),
         insts: ChunkSeq::new[Inst](),
@@ -1901,6 +1925,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         lent_loop: false,
         skip: false,
         element_scout: false,
+        element_place_seen: false,
         lent_element: NONE64,
         lent_field: NONE64,
         frames: ChunkSeq::new[Frame](),
@@ -1929,13 +1954,18 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         bound_closure: NONE64,
         lent_bodies: ChunkSeq::new[u64](),
         element_view: NO_ELEMENT_VIEW,
+        emit_type_rows: true,
         r#out: ChunkSeq::new[u8](),
         static_text: false,
         fn_result: NONE32,
         returned: NONE32,
         fn_actual: NONE32,
         errors: 0,
+        mismatch_start: NONE64,
+        mismatch_expected: NONE32,
+        mismatch_actual: NONE32,
         open_literal: false,
+        handler_literal: false,
         free_literal: false,
         inline_failures: false,
         lt_open: ChunkSeq::new[u32](),
@@ -1997,29 +2027,27 @@ fn rules_out(bounds: ExprBounds, lo: u64, hi: u64, enclosing: bool) -> bool {
 // Widens the bounds at `at` of `rows` to hold `ex`, adding them when `ex` is
 // the first expression there.
 fn widen_bounds(inout rows: ChunkSeq[ExprBounds], at: u64, in ex: Ex) {
-    if let Option::Some(bounds) = rows.try_get(at) {
-        let mut updated = bounds;
-        if ex.start < updated.min_start {
-            updated.min_start = ex.start;
+    if let Option::Some(bounds) = rows.try_get_mut(at) {
+        if ex.start < bounds.min_start {
+            bounds.min_start = ex.start;
         }
-        if ex.end > updated.max_end {
-            updated.max_end = ex.end;
+        if ex.end > bounds.max_end {
+            bounds.max_end = ex.end;
         }
-        if ex.start > updated.max_start {
-            updated.max_start = ex.start;
+        if ex.start > bounds.max_start {
+            bounds.max_start = ex.start;
         }
-        if ex.end < updated.min_end {
-            updated.min_end = ex.end;
+        if ex.end < bounds.min_end {
+            bounds.min_end = ex.end;
         }
-        let _ = rows.try_set(at, updated);
-    } else {
-        rows.push(ExprBounds {
-            min_start: ex.start,
-            max_end: ex.end,
-            max_start: ex.start,
-            min_end: ex.end,
-        });
+        return;
     }
+    rows.push(ExprBounds {
+        min_start: ex.start,
+        max_end: ex.end,
+        max_start: ex.start,
+        min_end: ex.end,
+    });
 }
 
 // ----- decoding --------------------------------------------------------------
@@ -2562,6 +2590,37 @@ fn index_pages(in exs: Slice[Ex]) -> ExprPages {
     pages
 }
 
+// The reader needs expression IDs and span bounds immediately. The type
+// and ownership tables are only read once all bodies have been decoded.
+fn append_node(inout ck.{ex_bounds, ex_runs, exs}: Ck, ex: Ex) -> u32 {
+    let id = n32(ck.exs.len());
+    widen_bounds(inout ck.ex_bounds, w(id) / EXPR_BLOCK_SIZE, in ex);
+    widen_bounds(inout ck.ex_runs, w(id) / EXPR_RUN_SIZE, in ex);
+    ck.exs.push(ex);
+    id
+}
+
+fn initialize_facts(
+    inout ck.{
+        exs,
+        ex_types,
+        field_base_types,
+        frozen_facts,
+        labeled_ops,
+        ex_sites,
+        shared_view_args
+    }: Ck,
+) {
+    let count = ck.exs.len();
+    ck.ex_types.resize(count, NONE32);
+    grow_ids(inout ck.field_base_types, count);
+    ck.frozen_facts.resize(count, FROZEN_UNKNOWN);
+    grow_ids(inout ck.labeled_ops, count);
+    ck.ex_sites.resize(count, NONE64);
+    ck.shared_view_args.resize(count, false);
+}
+
+// Synthetic expressions added during checking need their own slots now.
 pub fn push_ex(
     inout ck.{
         ex_bounds,
@@ -2576,10 +2635,7 @@ pub fn push_ex(
     }: Ck,
     ex: Ex,
 ) -> u32 {
-    let id = n32(ck.exs.len());
-    widen_bounds(inout ck.ex_bounds, w(id) / EXPR_BLOCK_SIZE, in ex);
-    widen_bounds(inout ck.ex_runs, w(id) / EXPR_RUN_SIZE, in ex);
-    ck.exs.push(ex);
+    let id = append_node(inout ck, ex);
     ck.ex_types.push(NONE32);
     push_id(inout ck.field_base_types, Option::None);
     ck.frozen_facts.push(FROZEN_UNKNOWN);
@@ -2665,10 +2721,12 @@ fn expand_rest(
 }
 
 // One pattern (the harness's `encode_pattern`), into `pats` and `pat_extras`.
-fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
-    let kind = wrapping_u8(reader.word(in bytes));
-    let start = reader.word(in bytes);
-    let end = reader.word(in bytes);
+// The recursive readers advance a byte position. Updating Reader.pos for
+// each word would allocate a new Reader in the Stage 2 heap.
+fn read_xpat(inout pos: u64, in bytes: Slice[u8], inout ck: Ck) -> u32 {
+    let kind = wrapping_u8(next_word(inout pos, in bytes));
+    let start = next_word(inout pos, in bytes);
+    let end = next_word(inout pos, in bytes);
     let mut extra = PatX {
         start,
         end,
@@ -2684,42 +2742,42 @@ fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
     let mut kids: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut kid_names: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     if kind == P_BIND {
-        extra.name = sym(in ck.ctx, reader.word(in bytes));
+        extra.name = sym(in ck.ctx, next_word(inout pos, in bytes));
     } else if kind == P_LIT {
-        extra.lit_kind = wrapping_u8(reader.word(in bytes));
+        extra.lit_kind = wrapping_u8(next_word(inout pos, in bytes));
         if extra.lit_kind == LIT_INT || extra.lit_kind == LIT_WIDE_INT {
-            extra.neg = reader.word(in bytes) != 0;
-            extra.mag = reader.word(in bytes);
+            extra.neg = next_word(inout pos, in bytes) != 0;
+            extra.mag = next_word(inout pos, in bytes);
             if extra.lit_kind == LIT_WIDE_INT {
                 extra.lit_kind = LIT_INT;
-                extra.hi = reader.word(in bytes);
+                extra.hi = next_word(inout pos, in bytes);
             }
         } else if extra.lit_kind == LIT_TYPED_INT || extra.lit_kind == LIT_TYPED_FLOAT {
-            extra.name = sym(in ck.ctx, reader.word(in bytes));
+            extra.name = sym(in ck.ctx, next_word(inout pos, in bytes));
             if extra.lit_kind == LIT_TYPED_INT {
-                extra.neg = reader.word(in bytes) != 0;
-                extra.mag = reader.word(in bytes);
-                extra.hi = reader.word(in bytes);
+                extra.neg = next_word(inout pos, in bytes) != 0;
+                extra.mag = next_word(inout pos, in bytes);
+                extra.hi = next_word(inout pos, in bytes);
             }
         }
     } else if kind == P_TUPLE {
-        let kid_count = reader.word(in bytes);
+        let kid_count = next_word(inout pos, in bytes);
         for i in 0..kid_count {
-            let kid = read_xpat(inout reader, in bytes, inout ck);
+            let kid = read_xpat(inout pos, in bytes, inout ck);
             kids.push(kid);
         }
     } else if kind == P_RANGE {
-        extra.inclusive = reader.word(in bytes) != 0;
-        kids.push(read_xpat(inout reader, in bytes, inout ck));
-        kids.push(read_xpat(inout reader, in bytes, inout ck));
+        extra.inclusive = next_word(inout pos, in bytes) != 0;
+        kids.push(read_xpat(inout pos, in bytes, inout ck));
+        kids.push(read_xpat(inout pos, in bytes, inout ck));
     } else if kind == P_CTOR {
-        extra.name = sym(in ck.ctx, reader.word(in bytes));
-        extra.qualifier = qual_word(in ck.ctx, reader.word(in bytes));
-        short_name = sym(in ck.ctx, reader.word(in bytes));
-        let kid_count = reader.word(in bytes);
+        extra.name = sym(in ck.ctx, next_word(inout pos, in bytes));
+        extra.qualifier = qual_word(in ck.ctx, next_word(inout pos, in bytes));
+        short_name = sym(in ck.ctx, next_word(inout pos, in bytes));
+        let kid_count = next_word(inout pos, in bytes);
         for i in 0..kid_count {
-            kid_names.push(sym(in ck.ctx, reader.word(in bytes)));
-            let kid = read_xpat(inout reader, in bytes, inout ck);
+            kid_names.push(sym(in ck.ctx, next_word(inout pos, in bytes)));
+            let kid = read_xpat(inout pos, in bytes, inout ck);
             kids.push(kid);
         }
         let last_name = if kid_count != 0 {
@@ -2739,38 +2797,38 @@ fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
     checked_result
 }
 
-fn read_name(inout reader: Reader, in bytes: Slice[u8], in ctx: Ctx, inout ex.{x, y, z}: Ex) {
-    ex.x = sym(in ctx, reader.word(in bytes));
-    ex.y = qual_word(in ctx, reader.word(in bytes));
-    ex.z = sym(in ctx, reader.word(in bytes));
+fn read_name(inout pos: u64, in bytes: Slice[u8], in ctx: Ctx, inout ex.{x, y, z}: Ex) {
+    ex.x = sym(in ctx, next_word(inout pos, in bytes));
+    ex.y = qual_word(in ctx, next_word(inout pos, in bytes));
+    ex.z = sym(in ctx, next_word(inout pos, in bytes));
 }
 
 // One expression (the harness's `encode_expr`).
-fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
-    let kind = wrapping_u8(reader.word(in bytes));
-    let start = reader.word(in bytes);
-    let end = reader.word(in bytes);
+fn read_expr(inout pos: u64, in bytes: Slice[u8], inout ck: Ck) -> u32 {
+    let kind = wrapping_u8(next_word(inout pos, in bytes));
+    let start = next_word(inout pos, in bytes);
+    let end = next_word(inout pos, in bytes);
     let mut ex = blank(kind, start, end);
     if kind == E_INT || kind == E_WIDE_INT {
-        ex.neg = reader.word(in bytes) != 0;
-        ex.mag = reader.word(in bytes);
+        ex.neg = next_word(inout pos, in bytes) != 0;
+        ex.mag = next_word(inout pos, in bytes);
         if kind == E_WIDE_INT {
             ex.kind = E_INT;
-            ex.hi = reader.word(in bytes);
+            ex.hi = next_word(inout pos, in bytes);
         }
     } else if kind == E_BOOL {
-        ex.x = n32(reader.word(in bytes));
+        ex.x = n32(next_word(inout pos, in bytes));
     } else if kind == E_NAME {
-        read_name(inout reader, in bytes, in ck.ctx, inout ex);
+        read_name(inout pos, in bytes, in ck.ctx, inout ex);
     } else if kind == E_TUPLE || kind == E_ARRAY {
         if kind == E_ARRAY {
             ex.kind = E_TUPLE;
             ex.y = ARRAY_TUPLE;
         }
-        let count = reader.word(in bytes);
+        let count = next_word(inout pos, in bytes);
         let mut kid_ids: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         for i in 0..count {
-            let kid = read_expr(inout reader, in bytes, inout ck);
+            let kid = read_expr(inout pos, in bytes, inout ck);
             kid_ids.push(kid);
         }
         ex.a = n32(ck.kids.len());
@@ -2781,13 +2839,13 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         }
         return_vector[u32](inout ck.work.ids, sink kid_ids);
     } else if kind == E_STRUCT {
-        read_name(inout reader, in bytes, in ck.ctx, inout ex);
-        let count = reader.word(in bytes);
+        read_name(inout pos, in bytes, in ck.ctx, inout ex);
+        let count = next_word(inout pos, in bytes);
         let mut kid_ids: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         let mut field_syms: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         for i in 0..count {
-            field_syms.push(sym(in ck.ctx, reader.word(in bytes)));
-            let kid = read_expr(inout reader, in bytes, inout ck);
+            field_syms.push(sym(in ck.ctx, next_word(inout pos, in bytes)));
+            let kid = read_expr(inout pos, in bytes, inout ck);
             kid_ids.push(kid);
         }
         ex.a = n32(ck.kids.len());
@@ -2799,18 +2857,18 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         return_vector[u32](inout ck.work.ids, sink kid_ids);
         return_vector[u32](inout ck.work.ids, sink field_syms);
     } else if kind == E_BLOCK {
-        let count = reader.word(in bytes);
+        let count = next_word(inout pos, in bytes);
         let mut block_stmts: ChunkSeq[Stmt] = ChunkSeq::new[Stmt]();
         for i in 0..count {
-            let tag = reader.word(in bytes);
+            let tag = next_word(inout pos, in bytes);
             if tag == 0 {
-                let pat = read_xpat(inout reader, in bytes, inout ck);
-                let ty = tyw(in ck.ctx, reader.word(in bytes));
-                let mutable = reader.word(in bytes);
-                let value = read_expr(inout reader, in bytes, inout ck);
+                let pat = read_xpat(inout pos, in bytes, inout ck);
+                let ty = tyw(in ck.ctx, next_word(inout pos, in bytes));
+                let mutable = next_word(inout pos, in bytes);
+                let value = read_expr(inout pos, in bytes, inout ck);
                 block_stmts.push(Stmt { is_let: true, mutable: mutable != 0, pat, ty, value });
             } else {
-                let value = read_expr(inout reader, in bytes, inout ck);
+                let value = read_expr(inout pos, in bytes, inout ck);
                 block_stmts.push(Stmt { is_let: false, mutable: false, pat: 0, ty: 0, value });
             }
         }
@@ -2822,24 +2880,24 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
                 Option::None => {},
             }
         }
-        if reader.word(in bytes) != 0 {
-            ex.x = read_expr(inout reader, in bytes, inout ck);
+        if next_word(inout pos, in bytes) != 0 {
+            ex.x = read_expr(inout pos, in bytes, inout ck);
         }
     } else if kind == E_CALL {
-        ex.y = n32(reader.word(in bytes));
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        let targ_count = reader.word(in bytes);
+        ex.y = n32(next_word(inout pos, in bytes));
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        let targ_count = next_word(inout pos, in bytes);
         ex.b = n32(ck.targs.len());
         ex.m = n32(targ_count);
         for i in 0..targ_count {
-            ck.targs.push(tyw(in ck.ctx, reader.word(in bytes)));
+            ck.targs.push(tyw(in ck.ctx, next_word(inout pos, in bytes)));
         }
-        let count = reader.word(in bytes);
+        let count = next_word(inout pos, in bytes);
         let mut call_args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
         for i in 0..count {
-            let pass = wrapping_u8(reader.word(in bytes));
-            let explicit = reader.word(in bytes) != 0;
-            let arg_ex = read_expr(inout reader, in bytes, inout ck);
+            let pass = wrapping_u8(next_word(inout pos, in bytes));
+            let explicit = next_word(inout pos, in bytes) != 0;
+            let arg_ex = read_expr(inout pos, in bytes, inout ck);
             call_args.push(Arg { pass, explicit, expr: arg_ex });
         }
         ex.a = n32(ck.args.len());
@@ -2852,23 +2910,23 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         }
     } else if kind == E_RETURN {
         // Whether it has a value, then the value.
-        ex.y = n32(reader.word(in bytes));
+        ex.y = n32(next_word(inout pos, in bytes));
         if ex.y != 0 {
-            ex.x = read_expr(inout reader, in bytes, inout ck);
+            ex.x = read_expr(inout pos, in bytes, inout ck);
         }
     } else if kind == E_ARRAY_WRITE {
-        ex.y = n32(reader.word(in bytes));
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        ex.z = read_expr(inout reader, in bytes, inout ck);
+        ex.y = n32(next_word(inout pos, in bytes));
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        ex.z = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_ASSIGN {
         // Preserve a proven initializer separately from the operator.
-        ex.y = n32(reader.word(in bytes));
+        ex.y = n32(next_word(inout pos, in bytes));
         if ex.y == OUT_INITIALIZE {
             ex.b = OUT_INITIALIZE;
             ex.y = 0;
         }
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        ex.z = read_expr(inout reader, in bytes, inout ck);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        ex.z = read_expr(inout pos, in bytes, inout ck);
         let target = ck.ex(ex.x);
         if target.kind == E_INDEX && target.y == 0 {
             // `a[i] op= v` is an element write (`arrays::lower_world`'s form):
@@ -2891,66 +2949,66 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         }
     } else if kind == E_FOR {
         // The pattern, the iterable, the body.
-        ex.y = read_xpat(inout reader, in bytes, inout ck);
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        ex.z = read_expr(inout reader, in bytes, inout ck);
+        ex.y = read_xpat(inout pos, in bytes, inout ck);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        ex.z = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_RANGE {
         // Whether it is inclusive, the start, the end.
-        ex.y = n32(reader.word(in bytes));
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        ex.z = read_expr(inout reader, in bytes, inout ck);
+        ex.y = n32(next_word(inout pos, in bytes));
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        ex.z = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_LOOP {
-        ex.x = read_expr(inout reader, in bytes, inout ck);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_BREAK {
         // Whether it has a value, then the value.
-        ex.y = n32(reader.word(in bytes));
+        ex.y = n32(next_word(inout pos, in bytes));
         if ex.y != 0 {
-            ex.x = read_expr(inout reader, in bytes, inout ck);
+            ex.x = read_expr(inout pos, in bytes, inout ck);
         }
     } else if kind == E_FIELD {
-        ex.y = sym(in ck.ctx, reader.word(in bytes));
-        ex.x = read_expr(inout reader, in bytes, inout ck);
+        ex.y = sym(in ck.ctx, next_word(inout pos, in bytes));
+        ex.x = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_UNARY {
-        ex.y = n32(reader.word(in bytes));
+        ex.y = n32(next_word(inout pos, in bytes));
         if ex.y == U_CONVERT {
-            ex.z = sym(in ck.ctx, reader.word(in bytes));
+            ex.z = sym(in ck.ctx, next_word(inout pos, in bytes));
         }
-        ex.x = read_expr(inout reader, in bytes, inout ck);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_BINARY {
-        ex.y = n32(reader.word(in bytes));
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        ex.z = read_expr(inout reader, in bytes, inout ck);
+        ex.y = n32(next_word(inout pos, in bytes));
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        ex.z = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_IF {
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        ex.y = read_expr(inout reader, in bytes, inout ck);
-        if reader.word(in bytes) != 0 {
-            ex.z = read_expr(inout reader, in bytes, inout ck);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        ex.y = read_expr(inout pos, in bytes, inout ck);
+        if next_word(inout pos, in bytes) != 0 {
+            ex.z = read_expr(inout pos, in bytes, inout ck);
         }
     } else if kind == E_INDEX {
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        ex.y = n32(reader.word(in bytes));
-        ex.z = read_expr(inout reader, in bytes, inout ck);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        ex.y = n32(next_word(inout pos, in bytes));
+        ex.z = read_expr(inout pos, in bytes, inout ck);
         if ex.y != 0 {
-            ex.b = read_expr(inout reader, in bytes, inout ck);
+            ex.b = read_expr(inout pos, in bytes, inout ck);
         }
     } else if kind == E_TRY {
-        ex.x = read_expr(inout reader, in bytes, inout ck);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_CLOSURE {
         let param_start = n32(ck.params.len());
-        let param_count = reader.word(in bytes);
+        let param_count = next_word(inout pos, in bytes);
         for j in 0..param_count {
             let param = ParamSig {
-                pass: wrapping_u8(reader.word(in bytes)),
-                name: sym(in ck.ctx, reader.word(in bytes)),
-                ty: tyw(in ck.ctx, reader.word(in bytes)),
-                projections: n32(reader.word(in bytes)),
-                start: reader.word(in bytes),
-                end: reader.word(in bytes),
+                pass: wrapping_u8(next_word(inout pos, in bytes)),
+                name: sym(in ck.ctx, next_word(inout pos, in bytes)),
+                ty: tyw(in ck.ctx, next_word(inout pos, in bytes)),
+                projections: n32(next_word(inout pos, in bytes)),
+                start: next_word(inout pos, in bytes),
+                end: next_word(inout pos, in bytes),
             };
             ck.params.push(param);
         }
-        ex.m = n32(reader.word(in bytes));
-        let result = tyw(in ck.ctx, reader.word(in bytes));
+        ex.m = n32(next_word(inout pos, in bytes));
+        let result = tyw(in ck.ctx, next_word(inout pos, in bytes));
         let mut sig = FnSig {
             name: 0,
             generic_start: 0,
@@ -2967,53 +3025,53 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             row_tail: 0,
             private: false,
         };
-        read_row(inout reader, in bytes, inout ck, inout sig);
+        read_row(inout pos, in bytes, inout ck, inout sig);
         ex.a = n32(ck.fns.len());
         ck.fns.push(sig);
-        ex.y = n32(reader.word(in bytes));
+        ex.y = n32(next_word(inout pos, in bytes));
         ex.b = n32(ck.closure_free.len());
-        let free_count = reader.word(in bytes);
+        let free_count = next_word(inout pos, in bytes);
         ex.n = n32(free_count);
         for j in 0..free_count {
-            ck.closure_free.push(sym(in ck.ctx, reader.word(in bytes)));
+            ck.closure_free.push(sym(in ck.ctx, next_word(inout pos, in bytes)));
         }
-        ex.x = read_expr(inout reader, in bytes, inout ck);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
     } else if kind == E_HANDLE {
-        ex.y = sym(in ck.ctx, reader.word(in bytes));
-        let targ_count = reader.word(in bytes);
+        ex.y = sym(in ck.ctx, next_word(inout pos, in bytes));
+        let targ_count = next_word(inout pos, in bytes);
         ex.b = n32(ck.targs.len());
         ex.m = n32(targ_count);
         for i in 0..targ_count {
-            ck.targs.push(tyw(in ck.ctx, reader.word(in bytes)));
+            ck.targs.push(tyw(in ck.ctx, next_word(inout pos, in bytes)));
         }
-        let effects_word = reader.word(in bytes);
+        let effects_word = next_word(inout pos, in bytes);
         if effects_word != 0 {
             let row_ty = tyw(in ck.ctx, effects_word -% 1);
             ex.mag = w(inc32w(row_ty)) << HANDLER_ROW_SHIFT;
         }
         // The handler's label (symbol + 1, or 0) follows its type
         // arguments in `targs` (`handler_label`).
-        ck.targs.push(qual_word(in ck.ctx, reader.word(in bytes)));
-        if reader.word(in bytes) != 0 {
-            ex.mag = ex.mag | w(read_xpat(inout reader, in bytes, inout ck));
-            ex.z = read_expr(inout reader, in bytes, inout ck);
+        ck.targs.push(qual_word(in ck.ctx, next_word(inout pos, in bytes)));
+        if next_word(inout pos, in bytes) != 0 {
+            ex.mag = ex.mag | w(read_xpat(inout pos, in bytes, inout ck));
+            ex.z = read_expr(inout pos, in bytes, inout ck);
         }
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        let count = reader.word(in bytes);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        let count = next_word(inout pos, in bytes);
         let mut read_clauses: ChunkSeq[ClauseX] = ChunkSeq::new[ClauseX]();
         for i in 0..count {
-            let name = sym(in ck.ctx, reader.word(in bytes));
-            let pat_count = reader.word(in bytes);
+            let name = sym(in ck.ctx, next_word(inout pos, in bytes));
+            let pat_count = next_word(inout pos, in bytes);
             let mut pats: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
             for j in 0..pat_count {
-                let pat = read_xpat(inout reader, in bytes, inout ck);
+                let pat = read_xpat(inout pos, in bytes, inout ck);
                 pats.push(pat);
             }
             let pat_start = n32(ck.clause_pats.len());
             for j in 0..pat_count {
                 ck.clause_pats.push(u32_at(in pats, j));
             }
-            let body = read_expr(inout reader, in bytes, inout ck);
+            let body = read_expr(inout pos, in bytes, inout ck);
             read_clauses.push(ClauseX { name, pat_start, pat_count: n32(pat_count), body });
             return_vector[u32](inout ck.work.ids, sink pats);
         }
@@ -3026,16 +3084,16 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             }
         }
     } else if kind == E_MATCH {
-        ex.x = read_expr(inout reader, in bytes, inout ck);
-        let count_word = reader.word(in bytes);
+        ex.x = read_expr(inout pos, in bytes, inout ck);
+        let count_word = next_word(inout pos, in bytes);
         let count = count_word & MATCH_COUNT_MASK;
         if (count_word & MATCH_INOUT_COUNT_BIT) != 0 {
             ex.y = MATCH_WRITABLE_FLAG;
         }
         let mut match_arms: ChunkSeq[Arm] = ChunkSeq::new[Arm]();
         for i in 0..count {
-            let pat = read_xpat(inout reader, in bytes, inout ck);
-            let body = read_expr(inout reader, in bytes, inout ck);
+            let pat = read_xpat(inout pos, in bytes, inout ck);
+            let body = read_expr(inout pos, in bytes, inout ck);
             match_arms.push(Arm { pat, body });
         }
         ex.a = n32(ck.arms.len());
@@ -3047,7 +3105,7 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             }
         }
     }
-    let id = push_ex(inout ck, ex);
+    let id = append_node(inout ck, ex);
     if kind == E_HANDLE {
         assign_group(inout ck, id);
     }
@@ -3056,16 +3114,16 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
 
 // One signature of the function table: generics, parameters and result.
 fn read_sig(
-    inout reader: Reader,
+    inout pos: u64,
     in bytes: Slice[u8],
     inout ck.{generic_defaults, generics, params, ctx}: Ck,
     name: u32,
 ) -> FnSig {
     let generic_start = n32(ck.generics.len());
-    let generic_count = reader.word(in bytes);
+    let generic_count = next_word(inout pos, in bytes);
     for j in 0..generic_count {
-        let symbol = sym(in ck.ctx, reader.word(in bytes));
-        let word = reader.word(in bytes);
+        let symbol = sym(in ck.ctx, next_word(inout pos, in bytes));
+        let word = next_word(inout pos, in bytes);
         if let Option::Some(index) = generic_fallback(word) {
             let slot = ck.generics.len();
             grow_ids(inout ck.generic_defaults, slot +% 1);
@@ -3074,24 +3132,24 @@ fn read_sig(
         let generic = Generic {
             name: symbol,
             bound: wrapping_u8(word),
-            row: reader.word(in bytes) != 0,
+            row: next_word(inout pos, in bytes) != 0,
         };
         ck.generics.push(generic);
     }
     let param_start = n32(ck.params.len());
-    let param_count = reader.word(in bytes);
+    let param_count = next_word(inout pos, in bytes);
     for j in 0..param_count {
         let param = ParamSig {
-            pass: wrapping_u8(reader.word(in bytes)),
-            name: sym(in ck.ctx, reader.word(in bytes)),
-            ty: tyw(in ck.ctx, reader.word(in bytes)),
-            projections: n32(reader.word(in bytes)),
-            start: reader.word(in bytes),
-            end: reader.word(in bytes),
+            pass: wrapping_u8(next_word(inout pos, in bytes)),
+            name: sym(in ck.ctx, next_word(inout pos, in bytes)),
+            ty: tyw(in ck.ctx, next_word(inout pos, in bytes)),
+            projections: n32(next_word(inout pos, in bytes)),
+            start: next_word(inout pos, in bytes),
+            end: next_word(inout pos, in bytes),
         };
         ck.params.push(param);
     }
-    let result = tyw(in ck.ctx, reader.word(in bytes));
+    let result = tyw(in ck.ctx, next_word(inout pos, in bytes));
     FnSig {
         name,
         generic_start,
@@ -3113,25 +3171,25 @@ fn read_sig(
 // A declared effect row: its instances (name, label, arguments) into
 // `insts`, then its tail.
 fn read_row(
-    inout reader: Reader,
+    inout pos: u64,
     in bytes: Slice[u8],
     inout ck.{inst_args, insts, ctx}: Ck,
     inout sig.{inst_count, inst_start, row_tail}: FnSig,
 ) {
     sig.inst_start = n32(ck.insts.len());
-    let inst_count = reader.word(in bytes);
+    let inst_count = next_word(inout pos, in bytes);
     for j in 0..inst_count {
-        let inst_name = sym(in ck.ctx, reader.word(in bytes));
-        let label_word = reader.word(in bytes);
+        let inst_name = sym(in ck.ctx, next_word(inout pos, in bytes));
+        let label_word = next_word(inout pos, in bytes);
         let inst_label = if label_word == 0 {
             0
         } else {
             inc32w(sym(in ck.ctx, label_word -% 1))
         };
         let arg_start = n32(ck.inst_args.len());
-        let arg_count = reader.word(in bytes);
+        let arg_count = next_word(inout pos, in bytes);
         for k in 0..arg_count {
-            let arg = tyw(in ck.ctx, reader.word(in bytes));
+            let arg = tyw(in ck.ctx, next_word(inout pos, in bytes));
             ck.inst_args.push(arg);
         }
         ck.insts.push(Inst {
@@ -3142,7 +3200,7 @@ fn read_row(
         });
     }
     sig.inst_count = n32(inst_count);
-    let tail_word = reader.word(in bytes);
+    let tail_word = next_word(inout pos, in bytes);
     sig.row_tail = if tail_word == 0 {
         0
     } else {
@@ -3167,34 +3225,35 @@ pub fn read_fns(
         params
     }: Ck,
 ) {
-    let fn_count = reader.word(in bytes);
+    let mut pos = reader.pos;
+    let fn_count = next_word(inout pos, in bytes);
     for i in 0..fn_count {
-        let name = sym(in ck.ctx, reader.word(in bytes));
-        let mut sig = read_sig(inout reader, in bytes, inout ck, name);
-        let sig_flags = reader.word(in bytes);
+        let name = sym(in ck.ctx, next_word(inout pos, in bytes));
+        let mut sig = read_sig(inout pos, in bytes, inout ck, name);
+        let sig_flags = next_word(inout pos, in bytes);
         sig.effectful = (sig_flags & FN_SIG_EFFECTFUL) != 0;
         sig.constant = (sig_flags & FN_SIG_CONSTANT) != 0;
         sig.private = (sig_flags & FN_SIG_PRIVATE) != 0;
-        read_row(inout reader, in bytes, inout ck, inout sig);
-        sig.inferred = tyw(in ck.ctx, reader.word(in bytes));
+        read_row(inout pos, in bytes, inout ck, inout sig);
+        sig.inferred = tyw(in ck.ctx, next_word(inout pos, in bytes));
         let id = n32(ck.fns.len());
         ck.fns.push(sig);
         set_by_symbol(inout ck.fn_by_name, name, inc32w(id));
     }
-    let effect_count = reader.word(in bytes);
+    let effect_count = next_word(inout pos, in bytes);
     for i in 0..effect_count {
-        let effect = sym(in ck.ctx, reader.word(in bytes));
+        let effect = sym(in ck.ctx, next_word(inout pos, in bytes));
         let generic_start = n32(ck.generics.len());
-        let generic_count = reader.word(in bytes);
+        let generic_count = next_word(inout pos, in bytes);
         for j in 0..generic_count {
             let generic = Generic {
-                name: sym(in ck.ctx, reader.word(in bytes)),
-                bound: wrapping_u8(reader.word(in bytes)),
-                row: reader.word(in bytes) != 0,
+                name: sym(in ck.ctx, next_word(inout pos, in bytes)),
+                bound: wrapping_u8(next_word(inout pos, in bytes)),
+                row: next_word(inout pos, in bytes) != 0,
             };
             ck.generics.push(generic);
         }
-        let op_count = reader.word(in bytes);
+        let op_count = next_word(inout pos, in bytes);
         ck.effect_decls.push(EffDecl {
             name: effect,
             generic_start,
@@ -3203,8 +3262,8 @@ pub fn read_fns(
             op_count: n32(op_count),
         });
         for j in 0..op_count {
-            let name = sym(in ck.ctx, reader.word(in bytes));
-            let mut sig = read_sig(inout reader, in bytes, inout ck, name);
+            let name = sym(in ck.ctx, next_word(inout pos, in bytes));
+            let mut sig = read_sig(inout pos, in bytes, inout ck, name);
             // An operation takes its effect's generics.
             sig.generic_start = generic_start;
             sig.generic_count = n32(generic_count);
@@ -3213,6 +3272,26 @@ pub fn read_fns(
             ck.fns.push(sig);
             set_by_symbol(inout ck.op_by_name, name, inc32w(id));
         }
+    }
+    reader.pos = pos;
+}
+
+test {
+    use @vesper/check-data::input::ctx_new;
+
+    fn test_typing_cursor_stops_at_the_next_section() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        // A prefix, an empty function table, no methods or bodies, then
+        // the first word of the next section.
+        bytes.push(17);
+        let mut reader = Reader { pos: bytes.len() };
+        bytes.resize(33, 0);
+        let next = bytes.len();
+        bytes.resize(41, 0);
+        bytes.try_write_u64_le(next, 117);
+        let mut ck = ck_new(sink ctx_new());
+        check_exprs(inout reader, in bytes.as_slice(), inout ck);
+        reader.pos == next && reader.word(in bytes.as_slice()) == 117
     }
 }
 
@@ -3426,6 +3505,20 @@ pub fn expect_type(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u6
     if !compatible(in ck.ctx.types, ck.ctx.world.k, expected, actual) {
         mismatch(inout ck, expected, actual, start, end);
     }
+}
+
+// Whether the tail of the block `body`, at any depth of blocks, was the
+// last place reported for expecting `expected` and finding `actual`.
+fn reported_at_tail(in ck: Ck, body: Ex, expected: u32, actual: u32) -> bool {
+    if body.kind != E_BLOCK
+        || body.x == NONE32
+        || ck.mismatch_expected != expected
+        || ck.mismatch_actual != actual
+    {
+        return false;
+    }
+    let tail = ck.ex(body.x);
+    ck.mismatch_start == tail.start || reported_at_tail(in ck, tail, expected, actual)
 }
 
 pub fn join(inout ck: Ck, a: u32, b: u32, start: u64, end: u64) -> u32 {
@@ -3825,7 +3918,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
         failure_here(inout ck, ex);
     }
     let ty = instantiate_latent(inout ck, ty, expected);
-    if expected != hole {
+    if expected != hole && !reported_at_tail(in ck, ex, expected, ty) {
         expect_type(inout ck, expected, ty, ex.start, ex.end);
     }
     record(inout ck, e, ty);
@@ -6099,7 +6192,7 @@ fn is_open(in ck: Ck, pat: u32) -> bool {
 }
 
 // The hinted kind of the binding pattern `pat`, or NONE32.
-fn hint_of(in ck: Ck, pat: u32) -> u32 {
+pub fn hint_of(in ck: Ck, pat: u32) -> u32 {
     let pairs = ck.lt_hints.len() / LT_PAIR;
     for i in 0..pairs {
         let at = i *% LT_PAIR;
@@ -6166,7 +6259,10 @@ fn literal_element(in ck: Ck, pat_id: u32) -> u32 {
 // `Checker::literal_use`: in a probe run, a use of an open integer
 // binding reads as a literal (or as the expected integer kind).
 fn literal_use(inout ck: Ck, e: u32, bound: Bind, expected: u32) -> u32 {
-    if !ck.lt_probe || !is_open(in ck, bound.pat) || !integer_named(in ck, bound.ty) {
+    // A `let` binds a literal at its default kind; a handler's state and return
+    // bindings hold the literal itself.
+    let numeric = integer_named(in ck, bound.ty) || ck.ctx.types.kind(bound.ty) == TyKind::Lit;
+    if !ck.lt_probe || !is_open(in ck, bound.pat) || !numeric {
         return bound.ty;
     }
     ck.lt_uses.push(e);
@@ -6270,7 +6366,7 @@ fn settle_hints(inout ck: Ck, in hints: ChunkSeq[u32]) -> ChunkSeq[u32] {
 
 // `LiteralTyping::open_literal_bindings`: whether an unannotated `let`
 // binds a name to an integer literal type (directly or in a tuple).
-fn open_literal_bindings(inout ck: Ck, pat_id: u32, actual: u32) {
+pub fn open_literal_bindings(inout ck: Ck, pat_id: u32, actual: u32) {
     let pat = ck.pats.pat(pat_id);
     let node = ck.ctx.types.node(actual);
     if pat.kind == P_BIND && node.kind == TyKind::Lit {
@@ -6683,7 +6779,9 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else if float_literal_tree(in ck, ex.x) {
         hole
     } else if ck.ctx.types.kind(left_raw) != TyKind::Lit {
-        left_raw
+        // A literal inside a tuple or constructor says nothing about the
+        // other operand's element (`(y, 1) == x`).
+        fill_literals(inout ck, left_raw, hole)
     } else {
         hole
     };
@@ -6727,6 +6825,7 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         common
     };
+    let common = fill_literals(inout ck, common, right_ty);
     // expr_expected already checked both operands against a concrete goal.
     if !total_arithmetic || goal == hole {
         expect_type(inout ck, common, left_ty, left_ex.start, left_ex.end);
@@ -6744,6 +6843,14 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         } else {
             constrain_literals(inout ck, ex.z, common);
         }
+    }
+    // The literals inside either operand take the other's element types
+    // (`(y, 1) == x`, `(a, 1) == (2, b)`).
+    if fill_literals(inout ck, left_ty, hole) != left_ty {
+        constrain_literals(inout ck, ex.x, common);
+    }
+    if fill_literals(inout ck, right_ty, hole) != right_ty {
+        constrain_literals(inout ck, ex.z, common);
     }
     let ordered = op == B_LT || op == B_LE || op == B_GT || op == B_GE;
     if integer_only {
@@ -6795,6 +6902,46 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         common
     }
+}
+
+// `ty` with every literal type inside a tuple or type application replaced by
+// the matching part of `from`, which may be the inference hole.
+fn fill_literals(inout ck: Ck, ty: u32, from: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    let hole = ck.ctx.types.infer;
+    let source = ck.ctx.types.node(from);
+    if node.kind == TyKind::Lit {
+        return if source.kind == TyKind::Lit { ty } else { from };
+    }
+    if (node.kind != TyKind::Tuple && node.kind != TyKind::Named) || node.n == 0 {
+        return ty;
+    }
+    let matches = source.kind == node.kind && source.n == node.n && source.name == node.name;
+    if from != hole && !matches {
+        return ty;
+    }
+    let mut args = take_vector[u32](inout ck.work.ids);
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let part = item(in ck.ctx.types, add(w(node.a), i));
+        let part_from = if from == hole {
+            hole
+        } else {
+            item(in ck.ctx.types, add(w(source.a), i))
+        };
+        let filled = fill_literals(inout ck, part, part_from);
+        changed = changed || filled != part;
+        args.push(filled);
+    }
+    let result = if !changed {
+        ty
+    } else if node.kind == TyKind::Tuple {
+        ck.ctx.types.tuple(in args)
+    } else {
+        ck.ctx.types.named(node.name, in args)
+    };
+    return_vector[u32](inout ck.work.ids, sink args);
+    result
 }
 
 fn if_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
@@ -7855,14 +8002,21 @@ fn lists_alloc(in ck: Ck, sig: FnSig) -> bool {
 // The prelude functions that allocate. Their bodies are outside the module's
 // inference rounds, so a use of one is the allocation.
 fn prelude_allocates(in ck: Ck, name: u32) -> bool {
-    is_qualified(in ck, name, STRING_CAPACITY)
-        || is_qualified(in ck, name, STRING_UTF8)
-        || is_qualified(in ck, name, STRING_CONCAT)
-        || is_qualified(in ck, name, STR_CONCAT)
-        || is_qualified(in ck, name, SHARED_NEW)
-        || is_qualified(in ck, name, APPEND_BUFFER_CAPACITY)
-        || is_qualified(in ck, name, OPEN_HOLE)
-        || is_qualified(in ck, name, TRY_OPEN_HOLE)
+    let size = ck.ctx.names.size(name);
+    alloc_spelling(in ck, name, size, STRING_CAPACITY)
+        || alloc_spelling(in ck, name, size, STRING_UTF8)
+        || alloc_spelling(in ck, name, size, STRING_CONCAT)
+        || alloc_spelling(in ck, name, size, STR_CONCAT)
+        || alloc_spelling(in ck, name, size, SHARED_NEW)
+        || alloc_spelling(in ck, name, size, APPEND_BUFFER_CAPACITY)
+        || alloc_spelling(in ck, name, size, OPEN_HOLE)
+        || alloc_spelling(in ck, name, size, TRY_OPEN_HOLE)
+}
+
+// A missing symbol can match a failed lookup. Otherwise only names of
+// the same length can match, even when the spelling is qualified.
+fn alloc_spelling(in ck: Ck, name: u32, size: u64, in candidate: Str) -> bool {
+    (name == NONE32 || size == candidate.len()) && is_qualified(in ck, name, candidate)
 }
 
 // The current function uses the function `callee`, whose heap growth it
@@ -8741,10 +8895,12 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             constrain_literals(inout ck, ex.x, resolved);
         }
     } else {
-        // Outside closures and observing handlers this only records an
-        // unhandled requirement (`U effect`), as `require_effect` does there.
         set_request(inout ck, ex);
-        require_effect(inout ck, fail);
+        if !provides_fail && ck.frames.is_empty() && !handler_observing(in ck) {
+            unhandled_try(inout ck, fail, error_ty, ret_err, ex.start, ex.end);
+        } else {
+            require_effect(inout ck, fail);
+        }
     }
     if ok != hole {
         return ok;
@@ -10328,6 +10484,19 @@ pub fn element_chain(in ck: Ck, e: u32) -> bool {
     false
 }
 
+// The only difference in how the two runs type a place. Once the first
+// such place is seen, an ordinary run needs no more chain tests.
+pub fn scout_place(inout ck: Ck, e: u32) -> bool {
+    if !ck.element_scout && ck.element_place_seen {
+        return false;
+    }
+    if !element_chain(in ck, e) {
+        return false;
+    }
+    ck.element_place_seen = true;
+    ck.element_scout
+}
+
 // The scout run's assignment through an element (`xs[i].f = v`): the target
 // and the value are typed in place and nothing else is checked; the
 // rewritten module's element view checks the write.
@@ -10701,7 +10870,7 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let root = place_of(in ck, ex.x, inout path);
-    if root == NONE32 && ck.element_scout && element_chain(in ck, ex.x) {
+    if root == NONE32 && scout_place(inout ck, ex.x) {
         return element_assign(inout ck, ex);
     }
     if root == NONE32 && unknown_element_field(inout ck, ex.x) {
@@ -11273,12 +11442,9 @@ fn has_label(in labels: ChunkSeq[u32], label: u32) -> bool {
 // `is_scoped_capability`: a label (symbol + 1) of a function's or a
 // handler's capability.
 fn scoped_label(in ck: Ck, label: u32) -> bool {
-    if label == 0 {
-        return false;
-    }
-    let mut text = ChunkSeq::new[u8]();
-    ck.ctx.names.write(label -% 1, inout text);
-    starts_with(in text, FNCAP_PREFIX) || starts_with(in text, HANDLER_CAP_PREFIX)
+    label != 0
+        && (ck.ctx.names.has_prefix(label -% 1, in FNCAP_PREFIX.as_bytes())
+            || handle_block_label(in ck, label))
 }
 
 // Whether `value_ty` holds a `handle` block's capability that `want` does not
@@ -11286,6 +11452,9 @@ fn scoped_label(in ck: Ck, label: u32) -> bool {
 // capability it captured: a stored function takes the handlers around the
 // call, never those around the place it was written.
 fn erased_handler(inout ck: Ck, want: u32, value_ty: u32) -> bool {
+    if !can_hold_capability(in ck, value_ty) {
+        return false;
+    }
     let mut held: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     bound_capabilities(inout ck, value_ty, inout held);
     let mut found: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
@@ -11304,11 +11473,16 @@ fn erased_handler(inout ck: Ck, want: u32, value_ty: u32) -> bool {
     erased
 }
 
+// Only functions and rows have their own effect labels. A named
+// type or tuple can carry a label only in a type argument.
+fn can_hold_capability(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Fn || node.kind == TyKind::Row || node.n != 0
+}
+
 // Whether the label (symbol + 1) `label` names a `handle` block's capability.
 fn handle_block_label(in ck: Ck, label: u32) -> bool {
-    let mut text = ChunkSeq::new[u8]();
-    ck.ctx.names.write(label -% 1, inout text);
-    starts_with(in text, HANDLER_CAP_PREFIX)
+    label != 0 && ck.ctx.names.has_prefix(label -% 1, in HANDLER_CAP_PREFIX.as_bytes())
 }
 
 // `apply_args`' E0401 for a function argument: how many effects of the argument's
@@ -11386,6 +11560,9 @@ fn matches_at(in text: ChunkSeq[u8], at: u64, in part: Str) -> bool {
 // that the parameter's type (its own labels, and the caller's capability
 // for each effect of the callee's row) does not hold.
 fn erased_capability(inout ck: Ck, sig: FnSig, param_ty: u32, actual: u32) -> bool {
+    if !can_hold_capability(in ck, actual) {
+        return false;
+    }
     let mut held: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     bound_capabilities(inout ck, actual, inout held);
     if held.is_empty() {
@@ -13848,7 +14025,7 @@ fn apply_args_loaned(
                 }
             }
         }
-        if place == NONE32 && ck.element_scout && element_chain(in ck, arg.expr) {
+        if place == NONE32 && scout_place(inout ck, arg.expr) {
             // A path through an element is the place of the element view the
             // rewrite makes of it.
             place = 0;
@@ -14202,24 +14379,9 @@ fn record_call(inout ck.{fn_call_vars, fn_calls}: Ck, start: u64, end: u64, in v
     }
 }
 
-// The `K` rows of the checked function's calls (`start end`, then a tab
-// before each variable's name and its type), which also join the round's
-// calls.
-fn write_calls(
-    inout ck.{
-        box_coercions,
-        call_vars,
-        calls,
-        markers,
-        r#out,
-        ctx.names,
-        ctx.types,
-        fn_box_coercions,
-        fn_call_vars,
-        fn_calls,
-        fn_markers
-    }: Ck
-) {
+// The K rows of the checked function's calls: start and end, then a tab
+// before each variable's name and its type.
+fn write_call_rows(inout ck.{r#out, ctx.names, ctx.types, fn_call_vars, fn_calls}: Ck) {
     let mut at: u64 = 0;
     for r in 0..ck.fn_calls.len() / CALL_ROW_WIDTH {
         let row = r *% CALL_ROW_WIDTH;
@@ -14240,6 +14402,21 @@ fn write_calls(
         ck.r#out.push(10);
         at = add(at, count *% CALL_VAR_WIDTH);
     }
+}
+
+// The function's calls join the round's tables even without text output.
+fn record_function_calls(
+    inout ck.{
+        box_coercions,
+        call_vars,
+        calls,
+        fn_box_coercions,
+        fn_call_vars,
+        fn_calls,
+        fn_markers,
+        markers
+    }: Ck,
+) {
     for i in 0..ck.fn_calls.len() {
         let v = u64_at(in ck.fn_calls, i);
         ck.calls.push(v);
@@ -14336,6 +14513,7 @@ fn run_body_once(
     ck.returned = NONE32;
     ck.errors = 0;
     ck.open_literal = false;
+    ck.handler_literal = false;
     ck.free_literal = false;
     ck.lt_open.truncate(0);
     ck.lt_uses.truncate(0);
@@ -14376,7 +14554,11 @@ fn run_body_once(
     } else {
         join(inout ck, body_actual, ck.returned, body_ex.start, body_ex.end)
     };
-    expect_type(inout ck, sig.result, actual, body_ex.start, body_ex.end);
+    // A tail that already reported this mismatch at its own place is one
+    // mistake, not two.
+    if !reported_at_tail(in ck, body_ex, sig.result, actual) {
+        expect_type(inout ck, sig.result, actual, body_ex.start, body_ex.end);
+    }
     // Constant arrays lower to tuples. As for typed local bindings, keep
     // each accepted integer literal at the declared element type when
     // recording the spans used by the lowering passes.
@@ -14392,8 +14574,7 @@ fn run_body_once(
     } else {
         refine_annotation(inout ck.ctx.types, sig.result, actual)
     };
-    // A run that asked about failing operations before the walk of its
-    // body knew them is checked again.
+    // Retry a provisional answer when the body has failing operations.
     // A function with errors reports its unhandled failing operations in
     // order with them, so it is checked once more.
     let stale = finish_run(inout ck, body, sig_index);
@@ -14413,9 +14594,8 @@ fn run_body_once(
 }
 
 // `Checker::function_body` for the expression types: the parameters bound,
-// the body checked against the declared result. Writes `F start end`, the
-// function's result `R type` (`Checker::results`) and a `T start end type`
-// row per recorded expression, or `S start end`.
+// the body checked against the declared result. Writes `F start end` for
+// a checked function, or `S start end` for a skipped one.
 pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32, first: u32) {
     let sig_index = fn_index(in ck, fname);
     ck.current = sig_index;
@@ -14496,7 +14676,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     // the kinds probe runs find for their uses.
     let mut hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut hinted = false;
-    if !ck.skip && ck.errors != 0 && ck.open_literal {
+    if !ck.skip && (ck.errors != 0 && ck.open_literal || ck.handler_literal) {
         let first_errors = ck.errors;
         for round in 0..PROBE_ROUNDS {
             if !ck.skip {
@@ -14513,7 +14693,10 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
             let mut better = false;
             if !hints.is_empty() {
                 run_body(inout ck, sig_index, body, first, body_mark, in hints, false);
-                better = ck.errors < first_errors;
+                // A handler's hints also apply where nothing was wrong: they
+                // give a literal the width its uses compute in.
+                better = ck.errors < first_errors
+                    || ck.handler_literal && ck.errors <= first_errors;
             }
             hinted = better;
             if !ck.skip && !better {
@@ -14558,6 +14741,20 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     ck.checked_spans.push(start);
     ck.checked_spans.push(end);
     ck.checked_spans.push(widen_u64(sig_index));
+    if ck.emit_type_rows {
+        write_type_rows(inout ck, first, body);
+    }
+    write_ops(inout ck);
+    if ck.emit_type_rows {
+        write_call_rows(inout ck);
+    }
+    record_function_calls(inout ck);
+    // The rows above name the kinds of this function's literals.
+    ck.ctx.types.clear_literal_default();
+}
+
+// The function's result `R type` and a `T start end type` per expression.
+fn write_type_rows(inout ck: Ck, first: u32, body: u32) {
     if ck.fn_actual != NONE32 {
         put(inout ck.r#out, "R ");
         debug_type(in ck.ctx.types, in ck.ctx.names, ck.fn_actual, inout ck.r#out);
@@ -14588,10 +14785,6 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         debug_type(in ck.ctx.types, in ck.ctx.names, ty, inout ck.r#out);
         ck.r#out.push(10);
     }
-    write_ops(inout ck);
-    write_calls(inout ck);
-    // The rows above name the kinds of this function's literals.
-    ck.ctx.types.clear_literal_default();
 }
 
 // The task: the function table, then each checked function (name, span,
@@ -14660,30 +14853,33 @@ pub fn check_exprs_with_budgets(
     in capped: Slice[u64],
 ) {
     read_fns(inout reader, in bytes, inout ck);
-    let method_count = reader.word(in bytes);
+    let mut pos = reader.pos;
+    let method_count = next_word(inout pos, in bytes);
     for i in 0..method_count {
-        let method = sym(in ck.ctx, reader.word(in bytes));
+        let method = sym(in ck.ctx, next_word(inout pos, in bytes));
         ck.trait_methods.push(method);
     }
-    let fn_count = reader.word(in bytes);
+    let fn_count = next_word(inout pos, in bytes);
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut bodies: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut firsts: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..fn_count {
-        names.push(sym(in ck.ctx, reader.word(in bytes)));
-        spans.push(reader.word(in bytes));
-        spans.push(reader.word(in bytes));
+        names.push(sym(in ck.ctx, next_word(inout pos, in bytes)));
+        spans.push(next_word(inout pos, in bytes));
+        spans.push(next_word(inout pos, in bytes));
         firsts.push(n32(ck.exs.len()));
-        let body = read_expr(inout reader, in bytes, inout ck);
+        let body = read_expr(inout pos, in bytes, inout ck);
         bodies.push(body);
         ck.body_ends.push(body);
         note_body(inout ck.facts, u32_at(in names, i), body);
     }
+    reader.pos = pos;
     // `check::check`'s inference loop: every function is checked with the
     // results of the round before (the input's, at first), until no
     // checked function's result changes. Over an input that already holds
     // the checked world's results, one round suffices.
+    initialize_facts(inout ck);
     let out_mark = ck.r#out.len();
     if !zero_alloc.is_empty() || !capped.is_empty() || needs_heap_growth_facts(in ck) {
         ck.allocating.resize(ck.fns.len(), Growth::Empty);
@@ -14830,11 +15026,75 @@ pub fn check_exprs_with_budgets(
     }
     ck.checked_index = index_spans(in ck.checked_spans, CHECKED_SPAN_WIDTH);
     index_uses(inout ck);
-    write_rows(inout ck);
+    if ck.emit_type_rows {
+        write_rows(inout ck);
+    }
 }
 
 test {
     use @vesper/check-data::input::{ctx_new};
+
+    fn test_bounds_keep_both_extremes_after_respan() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let first = push_ex(inout ck, blank(E_NAME, 3, 8));
+        let _ = push_ex(inout ck, blank(E_NAME, 7, 11));
+        respan_ex(inout ck, first, blank(E_NAME, 1, 2));
+        let Option::Some(small) = ck.ex_bounds.try_get(0) else {
+            return false;
+        };
+        let Option::Some(large) = ck.ex_runs.try_get(0) else {
+            return false;
+        };
+        small.min_start == 1
+            && small.max_start == 7
+            && small.min_end == 2
+            && small.max_end == 11
+            && large.min_start == 1
+            && large.max_start == 7
+            && large.min_end == 2
+            && large.max_end == 11
+    }
+
+    fn test_allocating_calls_check_full_names_after_the_length_filter() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let a = ck.ctx.names.intern(in STRING_CONCAT.as_bytes());
+        let b = ck.ctx.names.intern(in TRY_OPEN_HOLE.as_bytes());
+        let other = ck.ctx.names.intern(in "String::concur".as_bytes());
+        let prefix = ck.ctx.names.intern(in "open".as_bytes());
+        prelude_allocates(in ck, a)
+            && prelude_allocates(in ck, b)
+            && !prelude_allocates(in ck, other)
+            && !prelude_allocates(in ck, prefix)
+            && prelude_allocates(in ck, NONE32)
+    }
+
+    fn test_capability_search_keeps_rows_and_nested_types() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let name = ck.ctx.names.intern(in "Holder".as_bytes());
+        let leaf = ck.ctx.types.named0(name);
+        let row = ck.ctx.types.row_type(0);
+        let nested = ck.ctx.types.named1(name, row);
+        let pair = ck.ctx.types.tuple2(leaf, nested);
+        !can_hold_capability(in ck, leaf)
+            && can_hold_capability(in ck, row)
+            && can_hold_capability(in ck, nested)
+            && can_hold_capability(in ck, pair)
+    }
+
+    fn test_scoped_labels_compare_only_their_own_symbol_prefix() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let partial = inc32w(ck.ctx.names.intern(in "$ca".as_bytes()));
+        let adjacent = inc32w(ck.ctx.names.intern(in "p0".as_bytes()));
+        let block = inc32w(ck.ctx.names.intern(in "$cap0".as_bytes()));
+        let function = inc32w(ck.ctx.names.intern(in "$fncap:run".as_bytes()));
+        !scoped_label(in ck, 0)
+            && !scoped_label(in ck, partial)
+            && !scoped_label(in ck, adjacent)
+            && scoped_label(in ck, block)
+            && scoped_label(in ck, function)
+            && handle_block_label(in ck, block)
+            && !handle_block_label(in ck, function)
+    }
 
     fn test_place_roots_distinguish_fields_and_indexed_ownership() -> bool {
         let mut ck = ck_new(sink ctx_new());
@@ -14861,6 +15121,26 @@ test {
             && ex_site(in ck, member) == NONE64
     }
 
+    fn test_decoded_facts_follow_the_expression_ids() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let first = push_ex(inout ck, blank(E_NAME, 0, 1));
+        let _ = ck.ex_types.try_set(w(first), 7);
+        set_id(inout ck.labeled_ops, w(first), 3);
+        let next = append_node(inout ck, blank(E_NAME, 2, 3));
+        initialize_facts(inout ck);
+        let last = push_ex(inout ck, blank(E_NAME, 4, 5));
+        ck.ex_types.try_get(w(first)) == Option::Some(7)
+            && id_at(in ck.labeled_ops, w(first)) == Option::Some(3)
+            && ck.ex_types.try_get(w(next)) == Option::Some(NONE32)
+            && ck.frozen_facts.try_get(w(next)) == Option::Some(FROZEN_UNKNOWN)
+            && ck.shared_view_args.try_get(w(next)) == Option::Some(false)
+            && ck.ex_sites.try_get(w(next)) == Option::Some(NONE64)
+            && id_at(in ck.labeled_ops, w(next)) == Option::None
+            && id_count(in ck.labeled_ops) == ck.exs.len()
+            && id_count(in ck.field_base_types) == ck.exs.len()
+            && ck.ex_types.try_get(w(last)) == Option::Some(NONE32)
+    }
+
     fn test_checked_signature_keeps_enclosing_and_duplicate_ranges() -> bool {
         let mut ck = ck_new(sink ctx_new());
         ck.checked_functions.push(CheckedFunction { start: 28, end: 34, signature: 2, body: 3 });
@@ -14880,6 +15160,26 @@ test {
             && covering_signature(in ck, 28).is_none()
             && covering_signature(in ck, 47) == Option::Some(0)
             && covering_signature(in ck, 48).is_none()
+    }
+
+    fn test_only_a_place_through_an_element_distinguishes_the_scout() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let base = push_ex(inout ck, blank(E_NAME, 0, 1));
+        let mut index = blank(E_INDEX, 0, 4);
+        index.x = base;
+        index.y = 0;
+        let element = push_ex(inout ck, index);
+        let mut field = blank(E_FIELD, 0, 6);
+        field.x = element;
+        let path = push_ex(inout ck, field);
+        if scout_place(inout ck, element) || ck.element_place_seen {
+            return false;
+        }
+        if scout_place(inout ck, path) || !ck.element_place_seen {
+            return false;
+        }
+        ck.element_scout = true;
+        scout_place(inout ck, path) && !scout_place(inout ck, element)
     }
 
     fn test_expression_retries_reset_only_their_body() -> bool {

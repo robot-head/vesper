@@ -24,6 +24,7 @@ use self::encode::{
     build_fun_direct_into,
     type_cache,
 };
+use self::facts::{Facts, facts_empty};
 use self::fun::{
     ACCESS_BITS,
     ACCESS_BLOCK_SHIFT,
@@ -40,18 +41,18 @@ use self::fun::{
     u8_at,
     w,
 };
-use self::graph::{graph, no_cut};
-use self::hoists::{HOIST_NONE, entry_view_rows};
+use self::graph::{Graph, graph_empty, graph_into, no_cut};
+use self::hoists::{HOIST_NONE, entry_view_rows, entry_view_rows_with, entry_view_rows_with_graph};
 use self::plans::{
     BoundRow,
     CountedPlan,
     Lin,
     LoopPlan,
-    compared_list,
-    counted_plan_with_graph,
+    compared_list_with_graph_reuse,
+    counted_plan_with_graph_ec,
     dominated_list_with_graph,
     fail_lin,
-    next_loop_with_graph,
+    next_loop_with_graph_reuse_ec,
     order_list_with_graph,
 };
 use self::rewrite::{
@@ -60,12 +61,14 @@ use self::rewrite::{
     Guards,
     convert_new,
     copy_loop,
-    fresh_new,
+    fresh_empty,
+    fresh_init_into,
     has_access,
     make_unchecked,
     pool_entry,
     prog_inst,
 };
+use self::rules::{EscapeCache, escape_cache_new};
 
 const O_VALUE: u64 = 0;
 const O_LOCAL: u64 = 1;
@@ -82,7 +85,16 @@ fn fun_of(
     in p: Program,
     inout t: Types,
     in names: Names,
-    inout cx.{tc.flags, tc.pool_classes, tc.sym_map}: Ctx2,
+    inout cx.{
+        tc.flags,
+        tc.part,
+        tc.pattern,
+        tc.pool_classes,
+        tc.sym_class,
+        tc.sym_map,
+        tc.touched_syms,
+        tc.wtext,
+    }: Ctx2,
     symbols: TypeSymbols,
     fi: u64,
 ) -> Fun {
@@ -250,15 +262,17 @@ fn out_token(in p: Program, fi: u64, b: u64) -> u64 {
 
 // `clone_loop`: the counted loop `plan` of `f` (function `fi`).
 fn clone_loop(
-    inout work.{words}: WorkVectors,
+    inout work.{bytes, ids, words}: WorkVectors,
     inout p: Program,
     in names: Names,
     in cx: Ctx2,
     fi: u64,
     in f: Fun,
     in plan: CountedPlan,
+    inout fresh: Fresh,
 ) {
-    let mut fresh = fresh_new(in p, fi);
+    let saved_nv = fresh.next_value;
+    let saved_nt = fresh.next_token;
     let fr = p.function(fi);
     let h = f.header;
     let hb = p.block(add(fr.b0, w(h)));
@@ -404,6 +418,10 @@ fn clone_loop(
     }
     // A plan holds at least one guard.
     let Option::Some(last_guard) = previous else {
+        fresh.next_value = saved_nv;
+        fresh.next_token = saved_nt;
+        fresh.vals.clear();
+        fresh.tys.clear();
         return;
     };
     for q in 0..guards.len() {
@@ -436,15 +454,17 @@ fn clone_loop(
 
 // `guard_and_copy` (facts.rs): the compared loop `lp` of `f`.
 fn guard_and_copy(
-    inout work.{words, ids}: WorkVectors,
+    inout work.{bytes, ids, words}: WorkVectors,
     inout p: Program,
     inout names: Names,
     in cx: Ctx2,
     fi: u64,
     in f: Fun,
     in lp: LoopPlan,
+    inout fresh: Fresh,
 ) {
-    let mut fresh = fresh_new(in p, fi);
+    let saved_nv = fresh.next_value;
+    let saved_nt = fresh.next_token;
     let fr = p.function(fi);
     let hb = p.block(add(fr.b0, w(lp.h)));
     let first = p.inst(hb.i0);
@@ -521,6 +541,10 @@ fn guard_and_copy(
     }
     // A plan holds at least one guard.
     let Option::Some(last_guard) = previous else {
+        fresh.next_value = saved_nv;
+        fresh.next_token = saved_nt;
+        fresh.vals.clear();
+        fresh.tys.clear();
         return;
     };
     for q in 0..guards.len() {
@@ -578,8 +602,23 @@ fn hoist_one(
     inout edited: ChunkSeq[u64],
 ) -> u64 {
     let mut f = fun_empty();
+    let mut g = graph_empty();
+    let mut fa = facts_empty();
+    let mut ec = escape_cache_new();
     let mut work = work_vectors();
-    hoist_one_with(inout p, inout t, inout names, inout cx, fi, inout edited, inout f, inout work)
+    hoist_one_with(
+        inout p,
+        inout t,
+        inout names,
+        inout cx,
+        fi,
+        inout edited,
+        inout f,
+        inout g,
+        inout fa,
+        inout ec,
+        inout work,
+    )
 }
 
 fn hoist_one_with(
@@ -590,6 +629,9 @@ fn hoist_one_with(
     fi: u64,
     inout edited: ChunkSeq[u64],
     inout f: Fun,
+    inout g: Graph,
+    inout fa: Facts,
+    inout ec: EscapeCache,
     inout work.{bytes, ids, words}: WorkVectors,
 ) -> u64 {
     if !has_access(in p, in names, inout cx.tc, fi) {
@@ -598,8 +640,10 @@ fn hoist_one_with(
     // The function is built afresh (and graph recomputed) only after a rewrite changed it.
     let symbols = cx.tc.symbols;
     build_fun_direct_into(inout f, in p, inout t, in names, inout cx.tc, symbols, fi);
-    let mut g = graph(in f, in no_cut());
-    let compared = compared_list(in f);
+    ec.ready = false;
+    ec.queries = 0;
+    graph_into(inout g, in f, in no_cut(), inout work);
+    let compared = compared_list_with_graph_reuse(inout fa, inout work, in f, in g);
     if compared.len() > 0 {
         let mut at = take_vector[u64](inout work.words);
         for q in 0..compared.len() {
@@ -610,11 +654,24 @@ fn hoist_one_with(
             );
         }
         make_unchecked(inout p, in names, fi, in at, inout edited);
-        build_fun_direct_into(inout f, in p, inout t, in names, inout cx.tc, symbols, fi);
-        g = graph(in f, in no_cut());
+        let fr = p.function(fi);
+        for q in 0..at.len() {
+            let x = u64_at(in at, q);
+            let b = x >> PAIR_BLOCK_SHIFT;
+            let k = x & PAIR_INST_MASK;
+            let bk = p.block(add(fr.b0, b));
+            let pi = p.inst(add(bk.i0, k));
+            let fi_idx = add(w(f.block(b).i0), k);
+            if let Option::Some(mut ins) = f.insts.try_get(fi_idx) {
+                ins.sub = cx.tc.seq_class_cached(in p, in names, p.op(pi.a));
+                let _ = f.insts.try_set(fi_idx, ins);
+            }
+        }
         return_vector[u64](inout work.words, sink at);
     }
     let ord = order_list_with_graph(inout work, in f, in g);
+    let mut fresh = fresh_empty();
+    let mut fresh_ready = false;
     let mut versioned: u64 = 0;
     for j in 0..ord.hs.len() {
         f.header = u32_at(in ord.hs, j);
@@ -624,12 +681,21 @@ fn hoist_one_with(
         for q in 0..u64_at(in ord.en, j) {
             f.enclosing.push(u32_at(in ord.encl, add(e0, q)));
         }
-        let plan = counted_plan_with_graph(inout work, in f, in g);
+        let plan = counted_plan_with_graph_ec(inout ec, inout work, in f, in g);
         if plan.ok {
-            clone_loop(inout work, inout p, in names, in cx, fi, in f, in plan);
+            if !fresh_ready {
+                fresh_init_into(in p, fi, inout fresh);
+                fresh_ready = true;
+            } else {
+                fresh.vals.clear();
+                fresh.tys.clear();
+            }
+            clone_loop(inout work, inout p, in names, in cx, fi, in f, in plan, inout fresh);
             versioned = inc(versioned);
             build_fun_direct_into(inout f, in p, inout t, in names, inout cx.tc, symbols, fi);
-            g = graph(in f, in no_cut());
+            ec.ready = false;
+            ec.queries = 0;
+            graph_into(inout g, in f, in no_cut(), inout work);
         }
     }
     f.header = 0;
@@ -638,18 +704,34 @@ fn hoist_one_with(
     // Compared loops, one at a time.
     let mut tried = take_vector[u32](inout work.ids);
     loop {
-        let lp = next_loop_with_graph(inout work, in f, in g, inout tried);
+        let lp = next_loop_with_graph_reuse_ec(
+            inout ec,
+            inout fa,
+            inout work,
+            in f,
+            in g,
+            inout tried,
+        );
         if !lp.ok {
             break;
         }
         let base = p.function(fi).bc;
-        guard_and_copy(inout work, inout p, inout names, in cx, fi, in f, in lp);
+        if !fresh_ready {
+            fresh_init_into(in p, fi, inout fresh);
+            fresh_ready = true;
+        } else {
+            fresh.vals.clear();
+            fresh.tys.clear();
+        }
+        guard_and_copy(inout work, inout p, inout names, in cx, fi, in f, in lp, inout fresh);
         for b in base..p.function(fi).bc {
             let new = insert(inout tried, n32(b));
         }
         versioned = inc(versioned);
         build_fun_direct_into(inout f, in p, inout t, in names, inout cx.tc, symbols, fi);
-        g = graph(in f, in no_cut());
+        ec.ready = false;
+        ec.queries = 0;
+        graph_into(inout g, in f, in no_cut(), inout work);
     }
     let dominated = dominated_list_with_graph(inout work, in f, in g);
     if dominated.len() > 0 {
@@ -721,6 +803,8 @@ fn room_low(in p: Program, ends: TableEnds) -> bool {
 // Room for the instructions one visit sets in place; a visit that sets more
 // keeps its heap.
 const EDITED_ROOM: u64 = 65536;
+const PAIR_BLOCK_SHIFT: u32 = 32;
+const PAIR_INST_MASK: u64 = 4294967295;
 
 // Stage 2 copies records on an inout field write. Move the live records
 // together before discarding a visit's temporary graph.
@@ -789,6 +873,9 @@ pub fn hoist_until(
     let mut room = TableEnds { fns: 0, blocks: 0, insts: 0, words: 0, others: 0 };
     let mut edited: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](EDITED_ROOM);
     let mut reusable_fun = fun_empty();
+    let mut reusable_graph = graph_empty();
+    let mut reusable_facts = facts_empty();
+    let mut reusable_ec = escape_cache_new();
     let mut reusable_work = work_vectors();
     for fi in from..n {
         if stage2_heap_mark() != 0 && room_low(in p, room) {
@@ -810,6 +897,9 @@ pub fn hoist_until(
                 fi,
                 inout edited,
                 inout reusable_fun,
+                inout reusable_graph,
+                inout reusable_facts,
+                inout reusable_ec,
                 inout reusable_work,
             )
         } else {
@@ -840,6 +930,7 @@ pub fn hoist_until(
                 retain_visit(inout p, inout c, inout cx);
                 p.rehome(since, fi);
                 p.rehome_insts(in edited);
+                cx.tc.renew_scratch();
             }
         }
         if limit != 0 && stage2_heap_mark() > limit {
@@ -849,39 +940,229 @@ pub fn hoist_until(
     (n, versioned)
 }
 
+// The head of a trailer's fip slot tables. The join slot table holds, for
+// each join, its block and slot count; for each slot, its value, slot and
+// incoming count; and for each incoming edge, its block, value and slot.
+const JOIN_HEAD_WORDS: u64 = 2;
+const JOIN_SLOT_COUNT_AT: u64 = 1;
+const SLOT_HEAD_WORDS: u64 = 3;
+const SLOT_INCOMING_COUNT_AT: u64 = 2;
+const INCOMING_WORDS: u64 = 3;
+
+// Whether the trailer at `ta` lists a call slot, or a join slot for one of the
+// function's first `blocks` blocks.
+fn trailer_has_slots(in p: Program, ta: u64, blocks: u64) -> bool {
+    let ops_s = p.ops.as_slice();
+    if ops_s.try_get(ta).unwrap_or(0) != 0 {
+        return true;
+    }
+    let mut y = ta +% 1;
+    let joins = ops_s.try_get(y).unwrap_or(0);
+    y = y +% 1;
+    for _ in 0..joins {
+        if ops_s.try_get(y).unwrap_or(0) < blocks {
+            return true;
+        }
+        let slots = ops_s.try_get(y +% JOIN_SLOT_COUNT_AT).unwrap_or(0);
+        y = y +% JOIN_HEAD_WORDS;
+        for _ in 0..slots {
+            let incoming = ops_s.try_get(y +% SLOT_INCOMING_COUNT_AT).unwrap_or(0);
+            y = (y +% SLOT_HEAD_WORDS) +% incoming *% INCOMING_WORDS;
+        }
+    }
+    false
+}
+
 // The slice parameters graph `fi` of `p` reads once at entry
 // (`entry_view_rows`), reusing the caller's `TypeCache`.
-pub fn entry_views_cached(
+pub fn entry_views_cached_into(
     in p: Program,
     inout t: Types,
     in names: Names,
-    inout tc.{flags, pool_classes, sym_map}: TypeCache,
+    inout tc.{
+        flags,
+        part,
+        pattern,
+        pool_classes,
+        sym_class,
+        sym_map,
+        touched_syms,
+        wtext
+    }: TypeCache,
     symbols: TypeSymbols,
     fi: u64,
-) -> ChunkSeq[u64] {
-    let mut r#out = ChunkSeq::new[u64]();
+    inout f: Fun,
+    inout work.{bytes, ids, words}: WorkVectors,
+    inout r#out: ChunkSeq[u64],
+) {
+    r#out.clear();
     let fr = p.function(fi);
+    if trailer_has_slots(in p, fr.ta, fr.bc) {
+        r#out.push(1);
+        return;
+    }
+    let blocks_s = p.blocks.as_slice();
+    let insts_s = p.insts.as_slice();
     let mut has_view_read = false;
-    for b in fr.b0..add(fr.b0, fr.bc) {
-        let blk = p.block(b);
-        for k in blk.i0..add(blk.i0, blk.ic) {
-            let inst = p.inst(k);
-            if inst.op == Op::Read {
+    let mut has_seq = false;
+    for b in fr.b0..(fr.b0 +% fr.bc) {
+        let Option::Some(blk) = blocks_s.try_get(b) else {
+            continue;
+        };
+        for k in blk.i0..(blk.i0 +% blk.ic) {
+            let Option::Some(inst) = insts_s.try_get(k) else {
+                continue;
+            };
+            if inst.op == Op::Seq {
+                has_seq = true;
+            } else if !has_view_read && inst.op == Op::Read {
                 let tn = t.node(inst.ty);
                 if tn.kind == TyKind::Named
                     && tn.n == 1
                     && (tn.name == symbols.s_seq || tn.name == symbols.s_slice)
                 {
                     has_view_read = true;
-                    break;
                 }
             }
+            if has_view_read && has_seq {
+                break;
+            }
         }
-        if has_view_read {
+        if has_view_read && has_seq {
             break;
         }
     }
-    if !has_view_read {
+    if !has_view_read || !has_seq {
+        r#out.push(1);
+        return;
+    }
+    build_fun_direct_into(inout f, in p, inout t, in names, inout tc, symbols, fi);
+    r#out.push(1);
+    let why = entry_view_rows_with(inout work, in f, inout r#out);
+    if why != HOIST_NONE {
+        r#out.clear();
+        r#out.push(0);
+        r#out.push(why);
+    }
+}
+
+pub fn entry_views_cached_into_graph(
+    in p: Program,
+    inout t: Types,
+    in names: Names,
+    inout tc.{
+        flags,
+        part,
+        pattern,
+        pool_classes,
+        sym_class,
+        sym_map,
+        touched_syms,
+        wtext
+    }: TypeCache,
+    symbols: TypeSymbols,
+    fi: u64,
+    inout f: Fun,
+    inout g: Graph,
+    inout work.{bytes, ids, words}: WorkVectors,
+    inout r#out: ChunkSeq[u64],
+) {
+    r#out.clear();
+    let fr = p.function(fi);
+    if trailer_has_slots(in p, fr.ta, fr.bc) {
+        r#out.push(1);
+        return;
+    }
+    let blocks_s = p.blocks.as_slice();
+    let insts_s = p.insts.as_slice();
+    let mut has_view_read = false;
+    let mut has_seq = false;
+    for b in fr.b0..(fr.b0 +% fr.bc) {
+        let Option::Some(blk) = blocks_s.try_get(b) else {
+            continue;
+        };
+        for k in blk.i0..(blk.i0 +% blk.ic) {
+            let Option::Some(inst) = insts_s.try_get(k) else {
+                continue;
+            };
+            if inst.op == Op::Seq {
+                has_seq = true;
+            } else if !has_view_read && inst.op == Op::Read {
+                let tn = t.node(inst.ty);
+                if tn.kind == TyKind::Named
+                    && tn.n == 1
+                    && (tn.name == symbols.s_seq || tn.name == symbols.s_slice)
+                {
+                    has_view_read = true;
+                }
+            }
+            if has_view_read && has_seq {
+                break;
+            }
+        }
+        if has_view_read && has_seq {
+            break;
+        }
+    }
+    if !has_view_read || !has_seq {
+        r#out.push(1);
+        return;
+    }
+    build_fun_direct_into(inout f, in p, inout t, in names, inout tc, symbols, fi);
+    r#out.push(1);
+    let why = entry_view_rows_with_graph(inout work, in f, inout g, inout r#out);
+    if why != HOIST_NONE {
+        r#out.clear();
+        r#out.push(0);
+        r#out.push(why);
+    }
+}
+
+pub fn entry_views_cached(
+    in p: Program,
+    inout t: Types,
+    in names: Names,
+    inout tc.{
+        flags,
+        part,
+        pattern,
+        pool_classes,
+        sym_class,
+        sym_map,
+        touched_syms,
+        wtext
+    }: TypeCache,
+    symbols: TypeSymbols,
+    fi: u64,
+) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    let fr = p.function(fi);
+    let mut has_view_read = false;
+    let mut has_seq = false;
+    for b in fr.b0..add(fr.b0, fr.bc) {
+        let blk = p.block(b);
+        for k in blk.i0..add(blk.i0, blk.ic) {
+            let inst = p.inst(k);
+            if inst.op == Op::Seq {
+                has_seq = true;
+            } else if !has_view_read && inst.op == Op::Read {
+                let tn = t.node(inst.ty);
+                if tn.kind == TyKind::Named
+                    && tn.n == 1
+                    && (tn.name == symbols.s_seq || tn.name == symbols.s_slice)
+                {
+                    has_view_read = true;
+                }
+            }
+            if has_view_read && has_seq {
+                break;
+            }
+        }
+        if has_view_read && has_seq {
+            break;
+        }
+    }
+    if !has_view_read || !has_seq {
         r#out.push(1);
         return r#out;
     }

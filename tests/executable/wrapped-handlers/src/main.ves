@@ -1,0 +1,229 @@
+// A program wrapped in a chain of handlers, one per effect, over calls too
+// many to expand. The exit status is the number of the first check that does
+// not hold, or 0.
+
+effect A {
+    fn a() -> u64;
+}
+
+effect B {
+    fn b() -> u64;
+}
+
+effect C {
+    fn c() -> u64;
+}
+
+effect D {
+    fn d() -> u64;
+}
+
+effect Pause {
+    fn pause() -> u64;
+}
+
+effect Ask {
+    fn ask() -> u64;
+}
+
+effect Stop {
+    fn stop() -> u64;
+}
+
+fn with_a[T: mod affine, e: eff](inout task: fn() -> T eff [A, e]) -> T eff [e] {
+    handle A in {
+        task()
+    } with {
+        return v => v,
+        a(resume) => resume(1),
+    }
+}
+
+fn with_b[T: mod affine, e: eff](inout task: fn() -> T eff [B, e]) -> T eff [e] {
+    handle B in {
+        task()
+    } with {
+        return v => v,
+        b(resume) => resume(2),
+    }
+}
+
+fn with_c[T: mod affine, e: eff](inout task: fn() -> T eff [C, e]) -> T eff [e] {
+    handle C in {
+        task()
+    } with {
+        return v => v,
+        c(resume) => resume(3),
+    }
+}
+
+// The innermost handler keeps a state, so it is gone once it is rewritten.
+fn with_d[T: mod affine, e: eff](inout task: fn() -> T eff [D, e]) -> T eff [e] {
+    handle D state n = 0u64 in {
+        task()
+    } with {
+        return (v, _) => v,
+        d(n, resume) => resume(4, n),
+    }
+}
+
+fn f0() -> u64 eff [A, B, C, D] {
+    A::a() +% B::b() +% C::c() +% D::d()
+}
+
+fn f1() -> u64 eff [A, B, C, D] {
+    f0() +% f0() +% f0() +% f0()
+}
+
+fn f2() -> u64 eff [A, B, C, D] {
+    f1() +% f1() +% f1() +% f1()
+}
+
+fn f3() -> u64 eff [A, B, C, D] {
+    f2() +% f2() +% f2() +% f2()
+}
+
+fn f4() -> u64 eff [A, B, C, D] {
+    f3() +% f3() +% f3() +% f3()
+}
+
+fn f5() -> u64 eff [A, B, C, D] {
+    f4() +% f4() +% f4() +% f4()
+}
+
+fn f6() -> u64 eff [A, B, C, D] {
+    f5() +% f5() +% f5() +% f5()
+}
+
+fn f7() -> u64 eff [A, B, C, D] {
+    f6() +% f6() +% f6() +% f6()
+}
+
+// Holds a handler of its own, so it is rewritten where it is.
+fn run() -> u64 eff [A, B, C, D] {
+    handle Stop in {
+        f7() +% Stop::stop()
+    } with {
+        return v => v,
+        stop(resume) => resume(5),
+    }
+}
+
+// A local named as `run` is does not count as a use of the function.
+fn local_of_the_same_name() -> u64 {
+    let run = 1u64;
+    run +% run
+}
+
+// `with_pause` only passes its closure on to `with_ask`, from under a handler
+// of an effect `with_ask` performs.
+fn with_ask[T: mod affine, e: eff](inout task: fn() -> T eff [Ask, e]) -> T eff [Pause, e] {
+    handle Ask in {
+        task()
+    } with {
+        return v => v,
+        ask(resume) => resume(Pause::pause()),
+    }
+}
+
+fn with_pause[T: mod affine, e: eff](inout task: fn() -> T eff [Ask, e]) -> T eff [e] {
+    handle Pause in {
+        with_ask(inout task)
+    } with {
+        return v => v,
+        pause(resume) => resume(40),
+    }
+}
+
+// The same wrapper as `with_ask`, named once: a wrapper is taken for one
+// closure only.
+fn ask_under[T: mod affine, e: eff](inout task: fn() -> T eff [Ask, e]) -> T eff [Pause, e] {
+    handle Ask in {
+        task()
+    } with {
+        return v => v,
+        ask(resume) => resume(Pause::pause()),
+    }
+}
+
+// Calls a generic wrapper from under a handler of an effect it performs.
+fn under_pause(base: u64) -> u64 {
+    handle Pause in {
+        ask_under(|| asked(base))
+    } with {
+        return v => v,
+        pause(resume) => resume(50),
+    }
+}
+
+fn asked(base: u64) -> u64 eff [Ask] {
+    Ask::ask() +% base
+}
+
+effect Tally {
+    fn tally() -> u64;
+}
+
+effect Step {
+    fn step() -> u64;
+}
+
+fn with_tally[T: mod affine, e: eff](inout task: fn() -> T eff [Tally, e]) -> T eff [e] {
+    handle Tally in {
+        task()
+    } with {
+        return v => v,
+        tally(resume) => resume(1),
+    }
+}
+
+fn with_step[T: mod affine, e: eff](inout task: fn() -> T eff [Step, e]) -> T eff [e] {
+    handle Step in {
+        task()
+    } with {
+        return v => v,
+        step(resume) => resume(2),
+    }
+}
+
+// Performs `Tally` under a handler of its own, so it is rewritten where it is.
+fn tallied() -> u64 eff [Tally] {
+    handle Fail[u64] in {
+        Tally::tally()
+    } with {
+        raise(e) => e,
+    }
+}
+
+fn stepped() -> u64 eff [Tally, Step] {
+    Step::step() +% tallied()
+}
+
+// `Step` is rewritten first. A `stepped` left behind by that rewrite would
+// still name `tallied`, and `Tally` could not be rewritten around this.
+fn down(n: u64) -> u64 eff [Tally, Step] {
+    if n == 0 { 0 } else { stepped() +% down(n -% 1) }
+}
+
+// Nothing calls this. It names `tallied` all the same, which is no reason to
+// leave the handler around `down` as it is.
+fn unused() -> u64 eff [Tally] {
+    tallied()
+}
+
+fn main() -> u64 {
+    let base = 2u64;
+    if with_a(|| with_b(|| with_c(|| with_d(|| run())))) != 163845 {
+        1
+    } else if local_of_the_same_name() != 2 {
+        2
+    } else if with_pause(|| asked(base)) != 42 {
+        3
+    } else if under_pause(base) != 52 {
+        4
+    } else if with_tally(|| with_step(|| down(4))) != 12 {
+        5
+    } else {
+        0
+    }
+}
