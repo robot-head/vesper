@@ -189,6 +189,7 @@ use self::closure_types::{
     inferred_total_body,
     total_body_candidate,
 };
+use self::evident_types::{bind_evident, generic_names, mentions_literal};
 use self::expr_marks::{BITS_PER_WORD, mark, mark_words, marked, merge_marks};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
@@ -458,11 +459,28 @@ const LITERAL_RESERVE: u64 = 1024;
 // `fill(start, end, value)`, Rust's `FillRange`; `copy_within` takes as many.
 const SEQ_FILL_RANGE_ARGS: u64 = 3;
 const EQ_METHOD_ARGS: u64 = 1;
-// The ranks `argument_order` types a call's arguments in.
+// The ranks `argument_order` types a call's arguments in. A closure is ready
+// once the parameters without a written type have one from the call.
 const TYPED_ARGUMENT: u64 = 0;
-const LITERAL_ARGUMENT: u64 = 1;
-const CLOSURE_ARGUMENT: u64 = 2;
-const ARGUMENT_RANKS: u64 = 3;
+const READY_CLOSURE: u64 = 1;
+const NEEDED_LITERAL: u64 = 2;
+const WAITING_CLOSURE: u64 = 3;
+const LITERAL_CALL: u64 = 4;
+const LITERAL_ARGUMENT: u64 = 5;
+const UNTYPED_ARGUMENT: u64 = 6;
+const ARGUMENT_RANKS: u64 = 7;
+// The ranks `field_order` types the values of a struct's fields in.
+const FIELD_TYPED: u64 = 0;
+const FIELD_CALL: u64 = 1;
+const FIELD_LITERAL: u64 = 2;
+const FIELD_CLOSURE: u64 = 3;
+const FIELD_UNTYPED: u64 = 4;
+const FIELD_RANKS: u64 = 5;
+// The key of parameter `i` among open bindings is this plus `i`. The keys of
+// patterns, their numbers, are smaller.
+const PARAMETER_KEY: u64 = 4611686018427387904;
+// `Tc.literal_params` has a bit for each of the first parameters of a closure.
+const LITERAL_PARAMS: u64 = 64;
 // `a[i] <<= n` and `a[i] >>= n`.
 const ELEMENT_SHIFT_LEFT: Str = "[]<<=";
 const ELEMENT_SHIFT_RIGHT: Str = "[]>>=";
@@ -617,6 +635,9 @@ pub struct Tc {
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
     sequence_match_subject: u64,
+    // The parameters of the closure that is typed next whose type a literal
+    // argument of the same call gave.
+    literal_params: u64,
     projected_methods: ChunkSeq[u64],
     local_callables: ChunkSeq[u64],
     sugar_generic_start: u64,
@@ -715,6 +736,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         projection_fault: Option::None,
         projection_child: NONE64,
         sequence_match_subject: NONE64,
+        literal_params: 0,
         projected_methods: ChunkSeq::new[u64](),
         local_callables: ChunkSeq::new[u64](),
         sugar_generic_start: 0,
@@ -2029,6 +2051,8 @@ fn type_region_closure_with_buffers(
     let outer_boundary = tc.region_boundary;
     let outer_observed = tc.region_observed;
     let outer_ret = tc.ret_ty;
+    let literal_params = tc.literal_params;
+    tc.literal_params = 0;
     tc.region_closure = true;
     tc.region_in_closure_body = false;
     tc.region_boundary = RegionBoundary::Outside;
@@ -2062,6 +2086,9 @@ fn type_region_closure_with_buffers(
             projected_param: NONE64,
             open: NONE64,
         });
+        if i < LITERAL_PARAMS && (literal_params >> i) & 1 == 1 {
+            open_last(inout tc, PARAMETER_KEY +% e.b +% i);
+        }
     }
     let result = region_annotation(inout tc, n32(a.x(e.x)));
     let goal = if ordinary_signature && tc.types.kind(result) == TyKind::Infer {
@@ -2143,6 +2170,9 @@ fn type_region_closure_with_buffers(
             || (!inferred_copy_body(in tc, in a, e)
                 && !inferred_total_body(inout tc, in a, e, result)))
     {
+        // Preserve the checked result of a callback that supplies the
+        // callee's type argument. Returning the original hole here loses
+        // the substitution before infer sees the actual argument.
         // A callback can supply both a result type and an effect row.
         // An open contextual row is a hole, as in a profile kernel
         // taking a copy fn(T) -> U eff [r]. Leaving r in the argument
@@ -2157,9 +2187,7 @@ fn type_region_closure_with_buffers(
                 row = tc.types.empty_row;
             }
         }
-        if ordinary_signature
-            && (row != signature.r2 || tc.types.kind(signature.r) == TyKind::Infer)
-        {
+        if ordinary_signature && (row != signature.r2 || unresolved(in tc.types, signature.r)) {
             return tc.types.mk_with(
                 TyKind::Fn,
                 signature.mode,
@@ -4675,9 +4703,7 @@ fn check_exclusive_type(inout tc: Tc, pm: Pm, expected: u32, actual: u32, site: 
         && conflicting_arguments(in tc, expected, actual)
     {
         // The place may hold a literal whose kind another run settles.
-        if tc.lit_mismatch.is_none() {
-            tc.lit_mismatch = Option::Some((site.s0, site.s1));
-        }
+        tc.lit_mismatch = Option::Some((site.s0, site.s1));
         tc.passing_mode_fault = Option::Some((site, PassingFault::InvariantArgument, NONE32));
     }
 }
@@ -5130,16 +5156,115 @@ fn bind_literal_parameters(
         }
         if !only.is_empty() {
             infer_closure_annotations(inout tc, in a, f, e, p_off, in only, inout vars);
+            bind_hinted_parameter(in tc, in a, f, e, p_off, name, inout vars);
         }
         return_vector[u32](inout tc.types.work.ids, sink only);
+    }
+}
+
+// Binds the type parameter `name`, which only literal arguments of the call `e`
+// give a type, to the kind that the uses of a closure's parameter of that type
+// settled on.
+fn bind_hinted_parameter(
+    in tc: Tc,
+    in a: Ast,
+    f: FnR,
+    e: Ex,
+    p_off: u64,
+    name: u32,
+    inout vars: Vars,
+) {
+    if vars.get(name) != NONE32 || tc.lit_hints.is_empty() {
+        return;
+    }
+    for ai in 0..e.n {
+        let closure = a.ex(call_arg_expr(in a, e, ai));
+        if closure.kind != X_CLOSURE || ai +% p_off >= f.param_count {
+            continue;
+        }
+        let formal = a.param(f.param_start +% ai +% p_off).ty;
+        for i in 0..closure.n {
+            let hint = lit_hint(in tc, PARAMETER_KEY +% closure.b +% i);
+            if hint != NONE32 && is_type_parameter(in tc.types, tc.types.arg(formal, i), name) {
+                vars.set(name, hint);
+                return;
+            }
+        }
+    }
+}
+
+fn is_type_parameter(in types: Types, ty: u32, name: u32) -> bool {
+    types.kind(ty) == TyKind::Named && types.arity(ty) == 0 && types.name(ty) == name
+}
+
+fn arguments_mention_literal(in tc: Tc, in a: Ast, e: Ex) -> bool {
+    for ai in 0..e.n {
+        if mentions_literal(in tc, in a, call_arg_expr(in a, e, ai)) {
+            return true;
+        }
+    }
+    false
+}
+
+// The parameters of closure argument `ai` of the call `e` whose type is one of
+// the type parameters `defaulted`, as bits.
+fn literal_parameters(
+    in tc: Tc,
+    in a: Ast,
+    closure: Ex,
+    formal: u32,
+    in defaulted: ChunkSeq[u32],
+) -> u64 {
+    let mut found = 0;
+    if closure.kind != X_CLOSURE || tc.types.kind(formal) != TyKind::Fn {
+        return found;
+    }
+    for i in 0..closure.n {
+        if i < LITERAL_PARAMS
+            && i < tc.types.arity(formal)
+            && tc.types.kind(a.param(closure.b +% i).ty) == TyKind::Infer
+        {
+            let ty = tc.types.arg(formal, i);
+            if tc.types.kind(ty) == TyKind::Named
+                && tc.types.arity(ty) == 0
+                && contains_name(in defaulted, tc.types.name(ty))
+            {
+                found = found | (1 << i);
+            }
+        }
+    }
+    found
+}
+
+// In a probe run, the integer type that the body of a closure has where its
+// result is a type parameter that a literal gave the default kind: a use of
+// the closure's parameter of that type.
+fn note_closure_result(inout tc: Tc, in a: Ast, closure: Ex, formal: u32, literal_params: u64) {
+    if !tc.lit_probe || literal_params == 0 || is_int_lit_expr(in tc, in a, closure.c) {
+        return;
+    }
+    let result = tc.types.node(formal).r;
+    let body = a.ex(closure.c);
+    let actual = span_ty(in tc, body.s0, body.s1);
+    for i in 0..closure.n {
+        if i < LITERAL_PARAMS
+            && (literal_params >> i) & 1 == 1
+            && tc.types.arg(formal, i) == result
+            && actual != NONE32
+        {
+            note_lit_use(inout tc, PARAMETER_KEY +% closure.b +% i, actual);
+        }
     }
 }
 
 // The order in which the arguments of the call `e` are typed: as written, or
 // empty for that order. A value with an integer literal for a type parameter
 // that is still open waits for the other arguments, which can give the
-// parameter its integer kind: `max(0, count)` compares in the kind of `count`.
-// A closure comes after the literals, whose types its parameters can take.
+// parameter its integer kind: `max(0, count)` compares in the kind of `count`,
+// and `pick(|| count, 0)` in the kind its closure returns. Only a closure whose
+// own parameters need the literal's type comes after it. A call that is given a
+// literal goes before a bare one, for its result can have a kind of its own. An
+// `Option::None` comes last, to take the type that the others settle.
 fn argument_order(
     inout tc: Tc,
     in a: Ast,
@@ -5160,24 +5285,302 @@ fn argument_order(
             waiting = waiting +% 1;
         }
     }
-    if waiting == 0 || waiting == e.n {
+    if waiting == 0 {
         return order;
     }
-    for rank in 0..ARGUMENT_RANKS {
+    // The type parameters that the arguments ordered so far give a type.
+    let mut bound = ChunkSeq::new[u32]();
+    for _ in 0..e.n {
+        let mut next = NONE64;
+        let mut lowest = ARGUMENT_RANKS;
+        let needed = closure_names(in tc, in a, f, e, p_off, in gnames, in vars, in order);
         for ai in 0..e.n {
-            let own = if a.ex(call_arg_expr(in a, e, ai)).kind == X_CLOSURE {
-                CLOSURE_ARGUMENT
-            } else if literal_for_open_parameter(in tc, in a, f, e, ai, p_off, in gnames, in vars) {
-                LITERAL_ARGUMENT
-            } else {
+            if contains_word(in order.as_slice(), ai) {
+                continue;
+            }
+            let names = argument_names(in tc, in a, f, ai +% p_off, in gnames, in vars);
+            let literal = literal_for_open_parameter(
+                in tc,
+                in a,
+                f,
+                e,
+                ai,
+                p_off,
+                in gnames,
+                in vars,
+            );
+            let rank = if awaits_type(inout tc, in a, call_arg_expr(in a, e, ai)) {
+                UNTYPED_ARGUMENT
+            } else if a.ex(call_arg_expr(in a, e, ai)).kind == X_CLOSURE {
+                let own = closure_parameter_names(in tc, in a, f, e, ai, p_off, in gnames, in vars);
+                if covers_names(in bound, in own.as_slice()) {
+                    READY_CLOSURE
+                } else {
+                    WAITING_CLOSURE
+                }
+            } else if !literal {
                 TYPED_ARGUMENT
+            } else if shares_name(in needed.as_slice(), in names) {
+                NEEDED_LITERAL
+            } else if holds_generic_call(in tc, in a, call_arg_expr(in a, e, ai)) {
+                LITERAL_CALL
+            } else {
+                LITERAL_ARGUMENT
+            };
+            if rank < lowest {
+                lowest = rank;
+                next = ai;
+            }
+        }
+        order.push(next);
+        bound.extend(
+            in argument_names(in tc, in a, f, next +% p_off, in gnames, in vars).as_slice()
+        );
+    }
+    order
+}
+
+// The order in which the values `values` of the fields of a generic struct or
+// variant are typed, for the reason `argument_order` gives.
+fn field_order(inout tc: Tc, in a: Ast, in values: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for rank in 0..FIELD_RANKS {
+        for i in 0..values.len() {
+            let value = u64_at(in values, i);
+            let e = a.ex(value);
+            let own = if awaits_type(inout tc, in a, value) {
+                FIELD_UNTYPED
+            } else if e.kind == X_CLOSURE && untyped_parameter(in tc, in a, e) {
+                FIELD_CLOSURE
+            } else if !holds_literal(in tc, in a, value) {
+                FIELD_TYPED
+            } else if holds_generic_call(in tc, in a, value) {
+                FIELD_CALL
+            } else {
+                FIELD_LITERAL
             };
             if own == rank {
-                order.push(ai);
+                order.push(i);
             }
         }
     }
     order
+}
+
+// Binds the type parameters `generics` of a struct or variant that the `values`
+// of its fields, of the `declared` types, show.
+fn bind_evident_fields(
+    inout tc: Tc,
+    in a: Ast,
+    in values: ChunkSeq[u64],
+    in declared: ChunkSeq[u32],
+    in generics: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    let mut literal = false;
+    for value in values {
+        literal = literal || mentions_literal(in tc, in a, value);
+    }
+    if !literal {
+        return;
+    }
+    let hidden = ChunkSeq::new[u32]();
+    for i in 0..values.len() {
+        let formal = u32_at(in declared, i);
+        if formal != NONE32 {
+            let value = u64_at(in values, i);
+            bind_evident(inout tc, in a, formal, value, in generics, in hidden, inout vars);
+        }
+    }
+}
+
+// The declared type of field `name` of variant `variant`, or NONE32.
+fn declared_field(in tc: Tc, variant: u64, name: u32) -> u32 {
+    let v = tc.world.variant(variant);
+    for i in 0..w(v.fc) {
+        let field = tc.world.field(w(v.fa) +% i);
+        if field.name == name {
+            return field.ty;
+        }
+    }
+    NONE32
+}
+
+// Whether `eid` is or holds a constructor without a payload, such as
+// `Option::None`, whose type arguments only its context has, or is a closure
+// that returns one.
+fn awaits_type(inout tc: Tc, in a: Ast, eid: u64) -> bool {
+    let e = a.ex(eid);
+    if e.kind == X_NAME {
+        let name = n32(e.a);
+        if lookup_var(in tc, name) != NONE32 || find_constant(in a, name).is_some() {
+            return false;
+        }
+        let (adt, variant, _) = ctor_info(inout tc, name, tc.infer_ty);
+        return adt != NONE32 && tc.world.adt(adt).gn != 0 && tc.world.variant(variant).fc == 0;
+    }
+    if e.kind == X_BLOCK {
+        return e.b != NONE64 && awaits_type(inout tc, in a, e.b);
+    }
+    if e.kind == X_CLOSURE {
+        return awaits_type(inout tc, in a, e.c);
+    }
+    if e.kind == X_CALL {
+        let name = lookup_ctor_callee(in tc, in a, e);
+        if name == NONE32 || find_fn(in a, name).is_some() {
+            return false;
+        }
+        let (adt, _, _) = ctor_info(inout tc, name, tc.infer_ty);
+        if adt == NONE32 {
+            return false;
+        }
+    } else if e.kind != X_TUPLE {
+        return false;
+    }
+    for i in 0..e.n {
+        let part = if e.kind == X_CALL {
+            call_arg_expr(in a, e, i)
+        } else {
+            u64_at(in a.xs, e.a +% i)
+        };
+        if awaits_type(inout tc, in a, part) {
+            return true;
+        }
+    }
+    false
+}
+
+fn untyped_parameter(in tc: Tc, in a: Ast, closure: Ex) -> bool {
+    for i in 0..closure.n {
+        if tc.types.kind(a.param(closure.b +% i).ty) == TyKind::Infer {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_word(in words: Slice[u64], word: u64) -> bool {
+    for held in words {
+        if held == word {
+            return true;
+        }
+    }
+    false
+}
+
+fn covers_names(in names: ChunkSeq[u32], in wanted: Slice[u32]) -> bool {
+    for name in wanted {
+        if !contains_name(in names, name) {
+            return false;
+        }
+    }
+    true
+}
+
+fn shares_name(in left: Slice[u32], in right: ChunkSeq[u32]) -> bool {
+    for name in left {
+        if contains_name(in right, name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The type parameters without a type yet that parameter `pi` of `f` names.
+fn argument_names(
+    in tc: Tc,
+    in a: Ast,
+    f: FnR,
+    pi: u64,
+    in gnames: ChunkSeq[u32],
+    in vars: Vars,
+) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    if pi < f.param_count {
+        open_names(in tc.types, a.param(f.param_start +% pi).ty, in gnames, in vars, inout names);
+    }
+    names
+}
+
+pub fn open_names(
+    in types: Types,
+    ty: u32,
+    in gnames: ChunkSeq[u32],
+    in vars: Vars,
+    inout names: ChunkSeq[u32],
+) {
+    let kind = types.kind(ty);
+    if kind == TyKind::Named && types.arity(ty) == 0 {
+        let name = types.name(ty);
+        if vars.get(name) == NONE32 && contains_name(in gnames, name) {
+            names.push(name);
+        }
+        return;
+    }
+    if kind != TyKind::Named && kind != TyKind::Tuple && kind != TyKind::Fn {
+        return;
+    }
+    for i in 0..types.arity(ty) {
+        open_names(in types, types.arg(ty, i), in gnames, in vars, inout names);
+    }
+    if kind == TyKind::Fn {
+        open_names(in types, types.node(ty).r, in gnames, in vars, inout names);
+    }
+}
+
+// The type parameters without a type yet that the parameters of closure
+// argument `ai` take their types from. A written type needs none.
+fn closure_parameter_names(
+    in tc: Tc,
+    in a: Ast,
+    f: FnR,
+    e: Ex,
+    ai: u64,
+    p_off: u64,
+    in gnames: ChunkSeq[u32],
+    in vars: Vars,
+) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    let closure = a.ex(call_arg_expr(in a, e, ai));
+    let pi = ai +% p_off;
+    if pi >= f.param_count {
+        return names;
+    }
+    let formal = a.param(f.param_start +% pi).ty;
+    if tc.types.kind(formal) != TyKind::Fn {
+        return names;
+    }
+    for i in 0..closure.n {
+        if i < tc.types.arity(formal)
+            && tc.types.kind(a.param(closure.b +% i).ty) == TyKind::Infer
+        {
+            open_names(in tc.types, tc.types.arg(formal, i), in gnames, in vars, inout names);
+        }
+    }
+    names
+}
+
+// `closure_parameter_names` of the closure arguments that `order` leaves out.
+fn closure_names(
+    in tc: Tc,
+    in a: Ast,
+    f: FnR,
+    e: Ex,
+    p_off: u64,
+    in gnames: ChunkSeq[u32],
+    in vars: Vars,
+    in order: ChunkSeq[u64],
+) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    for ai in 0..e.n {
+        if a.ex(call_arg_expr(in a, e, ai)).kind == X_CLOSURE
+            && !contains_word(in order.as_slice(), ai)
+        {
+            let own = closure_parameter_names(in tc, in a, f, e, ai, p_off, in gnames, in vars);
+            names.extend(in own.as_slice());
+        }
+    }
+    names
 }
 
 fn literal_for_open_parameter(
@@ -5214,8 +5617,50 @@ fn names_open_parameter(in tc: Tc, ty: u32, in gnames: ChunkSeq[u32], in vars: V
     false
 }
 
+// The function that the call `e` names, if it is no constructor or local.
+fn named_function(in tc: Tc, in a: Ast, e: Ex) -> Option[FnR] {
+    let name = lookup_ctor_callee(in tc, in a, e);
+    if name == NONE32 {
+        Option::None
+    } else {
+        find_fn(in a, name)
+    }
+}
+
+fn returns_own_parameter(in tc: Tc, in a: Ast, f: FnR) -> bool {
+    let gnames = generic_names(in a, f);
+    let vars = vars_new();
+    let mut names = ChunkSeq::new[u32]();
+    open_names(in tc.types, f.result, in gnames, in vars, inout names);
+    !names.is_empty()
+}
+
+// Whether `eid` is or holds a call of a generic function, whose other arguments
+// can give its result a type.
+fn holds_generic_call(in tc: Tc, in a: Ast, eid: u64) -> bool {
+    let e = a.ex(eid);
+    if e.kind != X_TUPLE && e.kind != X_CALL {
+        return false;
+    }
+    if e.kind == X_CALL && named_function(in tc, in a, e).is_some() {
+        return true;
+    }
+    for i in 0..e.n {
+        let part = if e.kind == X_CALL {
+            call_arg_expr(in a, e, i)
+        } else {
+            u64_at(in a.xs, e.a +% i)
+        };
+        if holds_generic_call(in tc, in a, part) {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether `eid` is an integer literal, or a tuple, array or call that holds
-// one: `Option::Some(1)`.
+// one: `Option::Some(1)`. A call whose result has a type of its own, such as
+// `byte(1)`, holds none.
 fn holds_literal(in tc: Tc, in a: Ast, eid: u64) -> bool {
     if is_int_lit_expr(in tc, in a, eid) {
         return true;
@@ -5223,6 +5668,16 @@ fn holds_literal(in tc: Tc, in a: Ast, eid: u64) -> bool {
     let e = a.ex(eid);
     if e.kind != X_TUPLE && e.kind != X_CALL {
         return false;
+    }
+    if e.kind == X_CALL {
+        if e.m != 0 {
+            return false;
+        }
+        if let Option::Some(f) = named_function(in tc, in a, e) {
+            if !returns_own_parameter(in tc, in a, f) {
+                return false;
+            }
+        }
     }
     for i in 0..e.n {
         let part = if e.kind == X_CALL {
@@ -5426,8 +5881,20 @@ fn check_fn_call_with_buffers(
     }
     if infer_remaining {
         bind_literal_parameters(inout tc, in a, f, e, p_off, in gnames, inout vars);
+        if arguments_mention_literal(in tc, in a, e) {
+            let hidden = ChunkSeq::new[u32]();
+            for ai in 0..e.n {
+                if ai +% p_off < f.param_count {
+                    let formal = a.param(f.param_start +% ai +% p_off).ty;
+                    let value = call_arg_expr(in a, e, ai);
+                    bind_evident(inout tc, in a, formal, value, in gnames, in hidden, inout vars);
+                }
+            }
+        }
     }
     let order = argument_order(inout tc, in a, f, e, p_off, infer_remaining, in gnames, in vars);
+    // The type parameters that a literal gave its default kind.
+    let mut defaulted = ChunkSeq::new[u32]();
     if check_projections {
         arg_types.resize(e.n, tc.infer_ty);
     }
@@ -5494,11 +5961,36 @@ fn check_fn_call_with_buffers(
                         certify_sugar_call(inout tc, av);
                     }
                     let handlers = tc.sugar_handler_row;
+                    if infer_remaining
+                        && tc.types.kind(pm.ty) == TyKind::Named
+                        && literal_for_open_parameter(
+                            in tc,
+                            in a,
+                            f,
+                            e,
+                            ai,
+                            p_off,
+                            in gnames,
+                            in vars,
+                        )
+                    {
+                        defaulted.push(tc.types.name(pm.ty));
+                    }
+                    let literal_params = literal_parameters(
+                        in tc,
+                        in a,
+                        argument,
+                        pm.ty,
+                        in defaulted,
+                    );
+                    tc.literal_params = literal_params;
                     if supplied && argument.kind == X_CLOSURE {
                         tc.pulse_child = sugar_operation_span(inout tc, e);
                         tc.sugar_handler_row = child_handlers(inout tc, pm.ty);
                     }
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    tc.literal_params = 0;
+                    note_closure_result(inout tc, in a, argument, pm.ty, literal_params);
                     record_unpack(inout tc, pm, at, argument);
                     tc.pulse_child = parent;
                     tc.timer_scope = previous_timer;
@@ -5889,7 +6381,7 @@ pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8,
 
 // The name a call `e` calls when it is a plain name not bound as a local
 // (a constructor candidate), else NONE32.
-fn lookup_ctor_callee(in tc: Tc, in a: Ast, e: Ex) -> u32 {
+pub fn lookup_ctor_callee(in tc: Tc, in a: Ast, e: Ex) -> u32 {
     match a.exs.try_get(e.a) {
         Option::Some(ce) => {
             if ce.kind == X_NAME && lookup_var(in tc, n32(ce.a)) == NONE32 {
@@ -6812,7 +7304,7 @@ fn literal_elements(in tc: Tc, in a: Ast, e: Ex) -> bool {
     e.n > 0
 }
 
-fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
+pub fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     match a.exs.try_get(eid) {
         Option::Some(ex) => {
             if ex.kind == X_LITERAL {
@@ -7723,7 +8215,22 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
             }
         }
-        for i in 0..e.n {
+        let mut order = ChunkSeq::new[u64]();
+        if !generics.is_empty() {
+            let mut values = ChunkSeq::new[u64]();
+            for i in 0..e.n {
+                values.push(u64_at(in a.xs, e.b +% ((i *% 2) +% 1)));
+            }
+            order = field_order(inout tc, in a, in values);
+            let mut declared = ChunkSeq::new[u32]();
+            for i in 0..e.n {
+                let field = n32(u64_at(in a.xs, e.b +% (i *% 2)));
+                declared.push(declared_field(in tc, vi, field));
+            }
+            bind_evident_fields(inout tc, in a, in values, in declared, in generics, inout vars);
+        }
+        for position in 0..e.n {
+            let i = order.try_get(position).unwrap_or(position);
             let fnm = n32(u64_at(in a.xs, e.b +% (i *% 2)));
             let sub = u64_at(in a.xs, e.b +% ((i *% 2) +% 1));
             if tc.names.spells(fnm, in STRUCT_BASE.as_bytes()) {
@@ -9239,7 +9746,35 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 let swap = is_op(in tc, cname, in SWAP_OPERATION);
                                 let finish = is_op(in tc, cname, in CHUNK_SEQ_FINISH_OPERATION);
                                 let replace = is_replace(in tc, cname);
-                                for ai in 0..e.n {
+                                let mut order = ChunkSeq::new[u64]();
+                                if adt != NONE32 && !gnames.is_empty() {
+                                    let mut values = ChunkSeq::new[u64]();
+                                    for ai in 0..e.n {
+                                        values.push(call_arg_expr(in a, e, ai));
+                                    }
+                                    order = field_order(inout tc, in a, in values);
+                                    let v = tc.world.variant(vi);
+                                    let mut declared = ChunkSeq::new[u32]();
+                                    for ai in 0..e.n {
+                                        declared.push(
+                                            if ai < w(v.fc) {
+                                                tc.world.field(w(v.fa) +% ai).ty
+                                            } else {
+                                                NONE32
+                                            }
+                                        );
+                                    }
+                                    bind_evident_fields(
+                                        inout tc,
+                                        in a,
+                                        in values,
+                                        in declared,
+                                        in gnames,
+                                        inout vars,
+                                    );
+                                }
+                                for position in 0..e.n {
+                                    let ai = order.try_get(position).unwrap_or(position);
                                     let av = call_arg_expr(in a, e, ai);
                                     let mut pt = tc.infer_ty;
                                     let mut fty_raw = tc.infer_ty;
@@ -10416,7 +10951,7 @@ fn check_fn_with_literal_typing(
     // The checker refuses a use whose kind stays wrong. Lowering it would
     // compute in the wrong width.
     if let Option::Some((start, end)) = tc.lit_mismatch {
-        if tc.constant_type_fault.is_none() {
+        if tc.constant_type_fault.is_none() && tc.passing_mode_fault.is_none() {
             tc.constant_type_fault = Option::Some(ConstantTypeFault {
                 start,
                 end,
@@ -10593,6 +11128,7 @@ fn copy_checked_rows(
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
+        literal_params: tc_literal_params,
         projected_methods: tc_projected_methods,
         local_callables: tc_local_callables,
         sugar_generic_start: tc_sugar_generic_start,
@@ -10691,6 +11227,7 @@ fn copy_checked_rows(
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
         sequence_match_subject: tc_sequence_match_subject,
+        literal_params: tc_literal_params,
         projected_methods: tc_projected_methods,
         local_callables: tc_local_callables,
         sugar_generic_start: tc_sugar_generic_start,
