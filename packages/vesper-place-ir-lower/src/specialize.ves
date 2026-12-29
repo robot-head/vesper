@@ -1738,6 +1738,30 @@ fn first_named(in closures: Slice[NamedClosure], name: u32) -> u64 {
 // `kind`, when it is the local's only binding and the body reads the local
 // once. A block of `NONE64` stands for none.
 fn bound_value(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -> Bound {
+    if reads_of(in l, f.body, name) == 1 {
+        only_binding(in l, f, name, in locals, kind)
+    } else {
+        Bound { block: NONE64, item: 0, literal: NONE64 }
+    }
+}
+
+// How many times the expression `root` reads `name`.
+fn reads_of(in l: L, root: u64, name: u32) -> u64 {
+    let nodes = nodes_of(in l, root);
+    let mut reads: u64 = 0;
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind == X_NAME && n32(node.a) == name {
+            reads = inc(reads);
+        }
+    }
+    reads
+}
+
+// The statement of `f` that binds the local `name` to an expression of kind
+// `kind`, when it is the local's only binding. A block of `NONE64` stands for
+// none.
+fn only_binding(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -> Bound {
     let none = Bound { block: NONE64, item: 0, literal: NONE64 };
     let mut bindings: u64 = 0;
     for i in 0..locals.len() {
@@ -1749,14 +1773,10 @@ fn bound_value(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -
         return none;
     }
     let nodes = nodes_of(in l, f.body);
-    let mut uses: u64 = 0;
     let mut found = none;
     for n in 0..nodes.len() {
         let id = u64_at(in nodes, n);
         let node = l.ast.ex(id);
-        if node.kind == X_NAME && n32(node.a) == name {
-            uses = inc(uses);
-        }
         if node.kind != X_BLOCK {
             continue;
         }
@@ -1773,7 +1793,7 @@ fn bound_value(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -
             }
         }
     }
-    if uses == 1 { found } else { none }
+    found
 }
 
 // Whether the expression `id` comes after statement `item` of the block
@@ -2213,13 +2233,34 @@ fn pass_on(
 }
 
 // The name of the function the closure literal `literal` is lifted to.
-fn lifted_name(inout l.{ctx.names}: L, literal: Ex) -> u32 {
+// A new symbol for the lifted body of `literal`, named by its source span.
+// Copies of one literal share a span, so each later one is numbered.
+fn lifted_name(inout l.{ctx.names, ast}: L, literal: Ex) -> u32 {
     let mut lifted = ChunkSeq::new[u8]();
     lifted.extend(in LIFTED_PREFIX.as_bytes());
     push_decimal(inout lifted, literal.s0);
     lifted.push(95);
     push_decimal(inout lifted, literal.s1);
-    intern_text(inout l, in lifted)
+    let mut symbol = intern_text(inout l, in lifted);
+    let mut copy: u64 = 0;
+    while l.ast.fn_index(symbol) != NONE64 {
+        copy = inc(copy);
+        let mut numbered = ChunkSeq::new[u8]();
+        numbered.extend(in lifted.as_slice());
+        numbered.push(95);
+        push_decimal(inout numbered, copy);
+        symbol = intern_text(inout l, in numbered);
+    }
+    symbol
+}
+
+// Whether the type of the closure literal `literal` names an effect.
+fn performing_literal(in l: L, literal: u64) -> bool {
+    let ex = l.ast.ex(literal);
+    let ty = l.ctx.world.expr_type(ex.s0, ex.s1);
+    ty != NONE32
+        && l.ctx.types.kind(ty) == TyKind::Fn
+        && l.ctx.types.row(l.ctx.types.node(ty).r2).n != 0
 }
 
 // Builds the closure passed as argument `k` of the call at `id`, in function
@@ -2242,6 +2283,8 @@ fn specialize_argument(
     let mut value = call_arg_value(in l, node, k);
     let mut statement = Bound { block: NONE64, item: 0, literal: NONE64 };
     let passed = l.ast.ex(value);
+    // Whether other reads of the bound closure keep its `let`.
+    let mut shared = false;
     if passed.kind == X_NAME {
         if !has_name(in locals, n32(passed.a)) {
             specialize_named(inout l, id, k, n32(passed.a), in locals);
@@ -2252,6 +2295,17 @@ fn specialize_argument(
         }
         statement = bound_value(in l, from, n32(passed.a), in locals, X_CLOSURE);
         value = statement.literal;
+        if value == NONE64 {
+            // A closure that performs an effect is built into each callee it
+            // is passed to, from a copy of the literal. The last read takes
+            // the literal itself and drops the `let`.
+            statement = only_binding(in l, from, n32(passed.a), in locals, X_CLOSURE);
+            if statement.literal == NONE64 || !performing_literal(in l, statement.literal) {
+                return;
+            }
+            shared = true;
+            value = copy_tree(inout l.ast, statement.literal, 0);
+        }
     }
     if value == NONE64 {
         return;
@@ -2323,7 +2377,7 @@ fn specialize_argument(
         let _set = l.ast.fns.try_set(at, lifted_function);
         let taker = taken_over(inout l, callee, k, in target, effects);
         call_with_captures(inout l.ast, id, k, in target.captures.as_slice(), false, taker);
-        if statement.block != NONE64 {
+        if statement.block != NONE64 && !shared {
             remove_statement(inout l.ast, statement.block, statement.item);
         }
         return;
@@ -2334,7 +2388,9 @@ fn specialize_argument(
         if statement.block != NONE64 {
             // The native build takes a closure written as the argument.
             pass_literal(inout l.ast, id, k, value);
-            remove_statement(inout l.ast, statement.block, statement.item);
+            if !shared {
+                remove_statement(inout l.ast, statement.block, statement.item);
+            }
         }
         return;
     }
@@ -2348,7 +2404,7 @@ fn specialize_argument(
     lift(inout l.ast, in l.ctx.types, in target, from);
     let copied = specialized(inout l, callee, k, inout target);
     call_with_captures(inout l.ast, id, k, in target.captures.as_slice(), false, copied);
-    if statement.block != NONE64 {
+    if statement.block != NONE64 && !shared {
         remove_statement(inout l.ast, statement.block, statement.item);
     }
 }
