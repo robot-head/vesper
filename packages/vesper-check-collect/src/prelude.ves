@@ -550,12 +550,51 @@ pub fn replaced(in a: Ast, ty: u32, name: u32, in defined: Interner) -> bool {
     }
 }
 
+// Small tables have too few comparisons to amortize building a prefix
+// table and a merge buffer. Insert each new symbol after equal keys.
+const MIN_PREFIX_SORT_SYMBOLS: u64 = 32;
+
+fn sorted_short(in k: Interner) -> ChunkSeq[u32] {
+    let mut ids = ChunkSeq::with_capacity[u32](k.len());
+    for i in 0..k.len() {
+        let id = wrapping_u32(i);
+        let mut lo: u64 = 0;
+        let mut hi = i;
+        while lo < hi {
+            let mid = lo +% ((hi -% lo) / 2);
+            if cmp_suffix(in k, ids.try_get(mid).unwrap_or(0), id, 0) <= 0 {
+                lo = mid +% 1;
+            } else {
+                hi = mid;
+            }
+        }
+        ids.push(id);
+        if lo == i {
+            continue;
+        }
+        let mut at = i;
+        while at > lo {
+            let next = at -% 1;
+            let previous = ids.try_get(next).unwrap_or(0);
+            let _ = ids.try_set(at, previous);
+            at = next;
+        }
+        let _ = ids.try_set(lo, id);
+    }
+    ids
+}
+
 // Merge adjacent sorted runs. Insertion sort shifts the entire table
 // for each new minimum in a package-sized interner.
 pub fn sorted_symbols(in k: Interner) -> ChunkSeq[u32] {
+    if k.len() < MIN_PREFIX_SORT_SYMBOLS {
+        return sorted_short(in k);
+    }
     let mut r#out = ChunkSeq::with_capacity[u32](k.len());
+    let mut prefixes = ChunkSeq::with_capacity[u64](k.len());
     for i in 0..k.len() {
         r#out.push(wrapping_u32(i));
+        prefixes.push(key_prefix(in k, wrapping_u32(i)));
     }
     let mut merged = ChunkSeq::with_capacity[u32](k.len());
     let mut width: u64 = 1;
@@ -579,6 +618,7 @@ pub fn sorted_symbols(in k: Interner) -> ChunkSeq[u32] {
                     || (left < mid
                         && cmp_keys(
                             in k,
+                            in prefixes.as_slice(),
                             r#out.try_get(left).unwrap_or(0),
                             r#out.try_get(right).unwrap_or(0),
                         )
@@ -601,13 +641,39 @@ pub fn sorted_symbols(in k: Interner) -> ChunkSeq[u32] {
     r#out
 }
 
-fn cmp_keys(in k: Interner, x: u32, y: u32) -> i64 {
+// Big-endian prefixes compare in byte order. Pad short strings with
+// zeros and break ties by the suffix and the actual string lengths.
+const PREFIX_BYTES: u64 = 8;
+const BYTE_RADIX: u64 = 256;
+
+fn key_prefix(in k: Interner, id: u32) -> u64 {
+    let (start, end) = k.span(symbol_from_id(id));
+    let mut value: u64 = 0;
+    for i in 0..PREFIX_BYTES {
+        value = value *% BYTE_RADIX;
+        if start +% i < end {
+            value = value +% widen_u64(k.text_byte(start +% i).unwrap_or(0));
+        }
+    }
+    value
+}
+
+fn cmp_keys(in k: Interner, in prefixes: Slice[u64], x: u32, y: u32) -> i64 {
+    let a = prefixes.try_get(widen_u64(x)).unwrap_or(0);
+    let b = prefixes.try_get(widen_u64(y)).unwrap_or(0);
+    if a != b {
+        return if a < b { -1 } else { 1 };
+    }
+    cmp_suffix(in k, x, y, PREFIX_BYTES)
+}
+
+fn cmp_suffix(in k: Interner, x: u32, y: u32, from: u64) -> i64 {
     let (xs, xe) = k.span(symbol_from_id(x));
     let (ys, ye) = k.span(symbol_from_id(y));
     let xl = xe -% xs;
     let yl = ye -% ys;
     let n = if xl < yl { xl } else { yl };
-    for i in 0..n {
+    for i in from..n {
         let a = match k.text_byte(xs +% i) {
             Option::Some(c) => c,
             Option::None => 0,
@@ -626,6 +692,46 @@ fn cmp_keys(in k: Interner, x: u32, y: u32) -> i64 {
         1
     } else {
         0
+    }
+}
+
+test {
+    fn test_sort_resolves_prefix_ties_in_the_merge() -> bool {
+        let mut keys = interner_new();
+        let _ = keys.intern(in "abcdefghβ");
+        let _ = keys.intern(in "abcdefghα");
+        let _ = keys.intern(in "abcdefgh");
+        for i in 0..MIN_PREFIX_SORT_SYMBOLS {
+            let mut text = String::new();
+            text.push_str(in "other_");
+            text.push_char(wrapping_u32(65 +% i));
+            let _ = keys.intern(in text.as_str());
+        }
+        let sorted = sorted_symbols(in keys);
+        sorted.len() == keys.len()
+            && sorted.try_get(0) == Option::Some(2)
+            && sorted.try_get(1) == Option::Some(1)
+            && sorted.try_get(2) == Option::Some(0)
+    }
+
+    fn test_prefix_sort_breaks_ties_after_shared_bytes() -> bool {
+        let mut keys = interner_new();
+        let _ = keys.intern(in "abcdefghβ");
+        let _ = keys.intern(in "a");
+        let _ = keys.intern(in "abcdefgh");
+        let _ = keys.intern(in "");
+        let _ = keys.intern(in "abcdefghα");
+        let _ = keys.intern(in "λ");
+        let _ = keys.intern(in "abc");
+        let sorted = sorted_symbols(in keys);
+        sorted.len() == 7
+            && sorted.try_get(0) == Option::Some(3)
+            && sorted.try_get(1) == Option::Some(1)
+            && sorted.try_get(2) == Option::Some(6)
+            && sorted.try_get(3) == Option::Some(2)
+            && sorted.try_get(4) == Option::Some(4)
+            && sorted.try_get(5) == Option::Some(0)
+            && sorted.try_get(6) == Option::Some(5)
     }
 }
 
