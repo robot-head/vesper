@@ -37,14 +37,13 @@ use self::view::{FnView, block_params_at, class_of, fn_view};
 const C_NEVER: u8 = 2;
 
 // Instruction facts.
-// The kind of an instruction's `@fip` record.
-pub enum FipFact: u8 {
-    Unrecorded = 0,
-    Bind = 1,
-    BindError = 2,
-    Need = 3,
-    NeedError = 4,
-}
+// Instruction facts.
+@allow(adhoc_sentinel_protocol, reason = "record kind word of the facts input")
+pub const F_NONE: u8 = 0;
+pub const F_BIND: u8 = 1;
+pub const F_BIND_ERR: u8 = 2;
+pub const F_NEED: u8 = 3;
+pub const F_NEED_ERR: u8 = 4;
 
 // Call slot kinds (the trailer's words).
 const CS_CALLER: u64 = 0;
@@ -58,7 +57,7 @@ pub struct Facts {
     ret: ChunkSeq[u64],
     // per input instruction row
     kind: ChunkSeq[u8],
-    // FipFact::Bind: slots[a..a+n]; FipFact::Need: a = key; errors: a = error index
+    // F_BIND: slots[a..a+n]; F_NEED: a = key; errors: a = error index
     a: ChunkSeq[u64],
     n: ChunkSeq[u64],
     skey: ChunkSeq[u64],
@@ -74,8 +73,8 @@ fn u8_of(in s: Slice[u8], i: u64) -> u8 {
 }
 
 // active; if active: key count, then per function: fip; if fip: result key
-// (0 or key + 1), instruction count n and n records (kind; FipFact::Bind n,
-// n x (key, size); FipFact::BindError e; FipFact::Need key; FipFact::NeedError e; FipFact::Unrecorded).
+// (0 or key + 1), instruction count n and n records (kind; F_BIND n,
+// n x (key, size); F_BIND_ERR e; F_NEED key; F_NEED_ERR e; F_NONE).
 pub fn read_facts(inout r: Reader, in b: Slice[u8], in p: Program) -> Facts {
     let mut f = Facts {
         active: false,
@@ -94,7 +93,7 @@ pub fn read_facts(inout r: Reader, in b: Slice[u8], in p: Program) -> Facts {
     f.active = true;
     f.keys = r.word(in b);
     let total = p.insts.len();
-    f.kind.resize(total, FipFact::Unrecorded);
+    f.kind.resize(total, F_NONE);
     f.a.resize(total, 0);
     f.n.resize(total, 0);
     for fi in 0..p.fn_count() {
@@ -113,7 +112,7 @@ pub fn read_facts(inout r: Reader, in b: Slice[u8], in p: Program) -> Facts {
             let at = add(base, k);
             let kind = wrapping_u8(r.word(in b));
             f.kind.try_set(at, kind);
-            if kind == FipFact::Bind {
+            if kind == F_BIND {
                 let n = r.word(in b);
                 f.a.try_set(at, f.skey.len());
                 f.n.try_set(at, n);
@@ -121,7 +120,7 @@ pub fn read_facts(inout r: Reader, in b: Slice[u8], in p: Program) -> Facts {
                     f.skey.push(r.word(in b));
                     f.ssize.push(r.word(in b));
                 }
-            } else if kind != FipFact::Unrecorded {
+            } else if kind != F_NONE {
                 f.a.try_set(at, r.word(in b));
             }
         }
@@ -582,12 +581,12 @@ fn reuse_function(
             let kind = u8_of(in facts.kind.as_slice(), src);
             let fa = u64_of(in facts.a.as_slice(), src);
             if i.op == Op::Bind {
-                if kind == FipFact::BindError {
+                if kind == F_BIND_ERR {
                     r#out.status = S_FIP_ERROR;
                     r#out.error = fa;
                     return false;
                 }
-                if kind == FipFact::Bind {
+                if kind == F_BIND {
                     for j in 0..u64_of(in facts.n.as_slice(), src) {
                         let key = u64_of(in facts.skey.as_slice(), add(fa, j));
                         let size = u64_of(in facts.ssize.as_slice(), add(fa, j));
@@ -607,12 +606,12 @@ fn reuse_function(
                 let pool = p.op(i.a);
                 let label = p.pool_row(pool).label;
                 if names.spells(label, in "BoxNew".as_bytes()) {
-                    if kind == FipFact::NeedError {
+                    if kind == F_NEED_ERR {
                         r#out.status = S_FIP_ERROR;
                         r#out.error = fa;
                         return false;
                     }
-                    if kind == FipFact::Need {
+                    if kind == F_NEED {
                         let at = first_with_key(in work.live, fa);
                         if at < work.live.len() {
                             let chosen = remove_at(inout work.live, at);
@@ -631,12 +630,12 @@ fn reuse_function(
                     caller_used = true;
                 }
             } else if i.op == Op::Call {
-                if kind == FipFact::NeedError {
+                if kind == F_NEED_ERR {
                     r#out.status = S_FIP_ERROR;
                     r#out.error = fa;
                     return false;
                 }
-                if kind == FipFact::Need {
+                if kind == F_NEED {
                     let tail = inc(k) == n_inst
                         && flows_to_return(in p, f, b, w(i.dest))
                         && !caller_used
