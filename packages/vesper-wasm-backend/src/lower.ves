@@ -14,6 +14,7 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::world::{bounds_new, is_copy_type};
 use @vesper/library-ir::drops::Table;
 use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
 use @vesper/place-ir::box_slots::{
@@ -432,9 +433,6 @@ copy struct NameSlot {
 }
 
 const SEQ_ARGUMENTS: u64 = 2;
-// The word of a sequence operation's argument that holds its root name,
-// plus one.
-const SEQ_ROOT_AT: u64 = 2;
 // Offsets from the value operand of Bind to the constructor arity and
 // its first subpattern. PATTERN_BIND_SYM is relative to that subpattern.
 const BIND_FIELDS: u64 = 6;
@@ -2974,7 +2972,7 @@ impl L {
             }
             let cell = param.pass == TyPass::Inout
                 || inst.role == R_HANDLER_BODY
-                || i < captures && self.sequence_type(param.ty);
+                || i < captures && self.borrows(param.pass == TyPass::In, param.ty);
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell });
             index = index +% 1;
         }
@@ -5940,7 +5938,7 @@ impl L {
             } else {
                 NONE64
             };
-            let handled = self.handle(id, state_val, at);
+            let handled = self.handle(id, state_val);
             self.set_value(dest_val, handled);
         } else if op == Op::Closure {
             let (pool, aliases_at, n_aliases) = closure_operands(in self.ctx, operands);
@@ -7808,8 +7806,8 @@ impl L {
     // ----- handlers ----------------------------------------------------------
 
     // `handle`: install handler `id` around its body (state value `state_val`,
-    // NONE64: none) and return the handler's output. `at` is the instruction.
-    fn handle(inout self, id: u64, state_val: u64, at: u64) -> u32 eff [Fail[WErr]] {
+    // NONE64: none) and return the handler's output.
+    fn handle(inout self, id: u64, state_val: u64) -> u32 eff [Fail[WErr]] {
         let handler_row = self.plan.handler(id);
         let hfns = self.hfn(id);
         let frame = self.alloc_block(
@@ -7866,7 +7864,7 @@ impl L {
             cells.push(cell);
             cell_slots.push(slot);
         }
-        let borrows = self.store_handler_captures(id, at, frame, inout cells, inout cell_slots);
+        let borrows = self.store_handler_captures(id, frame, inout cells, inout cell_slots);
         let r#out = self.local();
         if handler_row.stack_switching {
             for k in 0..body_args.len() {
@@ -7936,8 +7934,8 @@ impl L {
                 self.writeback_handler_cells(in cells, in cell_slots);
             }
         }
-        // A `return` or `raise` clause, which runs after the body, pushes
-        // to the cell of a sequence it borrows.
+        // A `return` or `raise` clause, which runs after the body, writes
+        // to the cell of a binding it borrows.
         if borrows {
             self.writeback_handler_cells(in cells, in cell_slots);
         }
@@ -7955,7 +7953,6 @@ impl L {
     fn store_handler_captures(
         inout self,
         id: u64,
-        at: u64,
         frame: u32,
         inout cells: ChunkSeq[u32],
         inout cell_slots: ChunkSeq[u32],
@@ -7971,9 +7968,6 @@ impl L {
                 Fail::raise(werr(K_INVALID, 0, 259));
             }
             if !self.borrowed_capture(id, name) {
-                if self.loses_sequence_changes(id, at, name, slot) {
-                    self.refuse_lost_sequence(name);
-                }
                 let val = self.read_name(slot);
                 self.store(frame, off, val);
                 continue;
@@ -8005,19 +7999,19 @@ impl L {
     // Whether a clause of handler `id` borrows the capture `name`.
     fn borrowed_capture(in self, id: u64, name: u32) -> bool {
         let handler_row = self.plan.handler(id);
-        if self.sequence_parameter(handler_row.ret, handler_row.ret_cap_count, name) {
+        if self.borrowed_parameter(handler_row.ret, handler_row.ret_cap_count, name) {
             return true;
         }
         for j in 0..handler_row.clause_count {
             let clause = self.plan.clause(add(handler_row.clause_start, j));
-            if self.sequence_parameter(clause.function, clause.cap_count, name) {
+            if self.borrowed_parameter(clause.function, clause.cap_count, name) {
                 return true;
             }
         }
         false
     }
 
-    fn sequence_parameter(in self, function: u32, captures: u64, name: u32) -> bool {
+    fn borrowed_parameter(in self, function: u32, captures: u64, name: u32) -> bool {
         let info = self.ir_info(function);
         let count = if captures < info.pn {
             captures
@@ -8026,169 +8020,23 @@ impl L {
         };
         for k in 0..count {
             let param = self.ctx.ir.param(add(info.p0, k));
-            if param.name == name && self.sequence_type(param.ty) {
+            if param.name == name && self.borrows(param.pass == TyPass::In, param.ty) {
                 return true;
             }
         }
         false
     }
 
-    // Whether the capture `name` of handler `id`, held by the local `slot`,
-    // is a struct, enum or tuple with a sequence inline that the handler or
-    // its body may change. A clause takes a copy of the value, so it would
-    // miss a growth by the other side, which moves the sequence.
-    fn loses_sequence_changes(inout self, id: u64, at: u64, name: u32, slot: u32) -> bool
-        eff [Fail[WErr]] {
-        let ty = self.capture_type(id, name);
-        if ty == NONE32 {
+    // A clause borrows a capture that is not copy (§5.1): what it or the
+    // handled body changes there is one value, so the clause takes the cell
+    // that holds it, as the handled body does. A capture that passes `in` is
+    // one the clauses only read copy fields of, and they take its value.
+    fn borrows(in self, takes_in: bool, ty: u32) -> bool {
+        if takes_in {
             return false;
         }
-        let mut seen = ChunkSeq::new[u32]();
-        if !self.holds_inline_sequence(ty, inout seen) {
-            return false;
-        }
-        // The code inside the `handle` expression, and its graphs.
-        let span = self.ctx.ir.program.inst(at);
-        for k in 0..self.ctx.ir.program.insts.len() {
-            let inst = self.ctx.ir.program.inst(k);
-            if inst.s0 >= span.s0 && inst.s1 <= span.s1 && self.lends_inout(k, name, slot) {
-                return true;
-            }
-        }
-        let handler_row = self.plan.handler(id);
-        if self.function_lends_inout(handler_row.body, name, slot)
-            || self.function_lends_inout(handler_row.ret, name, slot)
-        {
-            return true;
-        }
-        for j in 0..handler_row.clause_count {
-            let clause = self.plan.clause(add(handler_row.clause_start, j));
-            if self.function_lends_inout(clause.function, name, slot) {
-                return true;
-            }
-        }
-        false
-    }
-
-    // The type of the capture `name` in the clauses of handler `id`.
-    fn capture_type(in self, id: u64, name: u32) -> u32 {
-        let handler_row = self.plan.handler(id);
-        let mut ty = self.parameter_type(handler_row.ret, handler_row.ret_cap_count, name);
-        for j in 0..handler_row.clause_count {
-            if ty != NONE32 {
-                break;
-            }
-            let clause = self.plan.clause(add(handler_row.clause_start, j));
-            ty = self.parameter_type(clause.function, clause.cap_count, name);
-        }
-        ty
-    }
-
-    // The type of the capture parameter `name` among the first `captures`
-    // parameters of `function`, or NONE32.
-    fn parameter_type(in self, function: u32, captures: u64, name: u32) -> u32 {
-        let info = self.ir_info(function);
-        let count = if captures < info.pn {
-            captures
-        } else {
-            info.pn
-        };
-        for k in 0..count {
-            let param = self.ctx.ir.param(add(info.p0, k));
-            if param.name == name {
-                return param.ty;
-            }
-        }
-        NONE32
-    }
-
-    fn holds_inline_sequence(inout self, raw_ty: u32, inout seen: ChunkSeq[u32]) -> bool
-        eff [Fail[WErr]] {
-        let ty = self.ctx.default_ty(raw_ty);
-        if self.sequence_type(ty) {
-            return true;
-        }
-        if contains32(in seen, ty) {
-            return false;
-        }
-        seen.push(ty);
-        let shape = self.ctx.shape(ty);
-        if shape.kind == SH_TUPLE {
-            for i in 0..self.ctx.arity(shape.ty) {
-                if self.holds_inline_sequence(self.ctx.tuple_elem(shape.ty, i), inout seen) {
-                    return true;
-                }
-            }
-        } else if shape.kind == SH_STRUCT || shape.kind == SH_ENUM {
-            let variants = if shape.kind == SH_ENUM {
-                self.ctx.variant_count(shape)
-            } else if self.ctx.variant_count(shape) > 0 {
-                1
-            } else {
-                0
-            };
-            for v in 0..variants {
-                for f in 0..self.ctx.field_count(shape, v) {
-                    let (_, field_ty) = self.ctx.variant_field(shape, v, f);
-                    if self.holds_inline_sequence(field_ty, inout seen) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn function_lends_inout(in self, function: u32, name: u32, slot: u32) -> bool {
-        let found = self.plan.find(function);
-        let index = if found != 0 {
-            self.plan.inst(found -% 1).fn_index
-        } else {
-            self.ctx.ir.find(function) -% 1
-        };
-        let row = self.ctx.ir.program.function(index);
-        for bi in row.b0..add(row.b0, row.bc) {
-            let block = self.ctx.ir.program.block(bi);
-            for k in block.i0..add(block.i0, block.ic) {
-                if self.lends_inout(k, name, slot) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    // Whether instruction `k` reads `name` or `slot` `inout`, or runs a
-    // sequence operation that changes a sequence rooted at one.
-    fn lends_inout(in self, k: u64, name: u32, slot: u32) -> bool {
-        let inst = self.ctx.ir.program.inst(k);
-        let inout_pass = widen_u64(TyPass::Inout);
-        if inst.op == Op::Read {
-            let root = self.ctx.ir.word(inst.a);
-            return (root == widen_u64(name) || root == widen_u64(slot))
-                && self.ctx.ir.word(add(inst.a, READ_PASS_AT)) == inout_pass;
-        }
-        if inst.op != Op::Seq {
-            return false;
-        }
-        for j in 0..self.ctx.ir.word(inc(inst.a)) {
-            let arg = self.seq_arg(inst.a, j);
-            let root = self.ctx.ir.word(add(arg, SEQ_ROOT_AT));
-            if self.ctx.ir.word(arg) == inout_pass
-                && (root == inc(widen_u64(name)) || root == inc(widen_u64(slot)))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    // A clause borrows a `ChunkSeq` it captures (§5.1): growth moves the
-    // sequence, so the clause takes the cell that holds it, as the handled
-    // body does. A `TiledSeq` has a descriptor that stays where it is.
-    fn sequence_type(in self, ty: u32) -> bool {
-        let node = self.ctx.types.node(ty);
-        node.kind == TyKind::Named && node.n == 1 && node.name == self.ctx.syms.chunkseq
+        let bounds = bounds_new();
+        !is_copy_type(in self.ctx.types, in self.ctx.names, in self.ctx.world, ty, in bounds)
     }
 
     fn writeback_handler_cells(inout self, in cells: ChunkSeq[u32], in cell_slots: ChunkSeq[u32])

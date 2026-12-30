@@ -17,7 +17,8 @@ use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{STATE_CELL_PREFIX, TYPE_ID_PREFIX, TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
-use @vesper/codegen-aggregates::{contains_box, type_holds_sequence, type_needs_drop};
+use @vesper/check-data::world::{bounds_new, is_copy_type};
+use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
 use @vesper/codegen-seq::CAPTURE_SHARED;
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, field_binding, is_replace};
 use @vesper/place-ir::codes::{Op, Pat, Term};
@@ -1853,10 +1854,7 @@ impl Gen {
         // in name order. Each aggregate needs a fresh copy of its layout.
         let capture_count = extra.len();
         extra.push(0);
-        // The captured structs and enums that hold sequences: a count, then
-        // each name and its drop tree (`emit_own_empty_sequences`).
-        let mut owners = ChunkSeq::new[u64]();
-        owners.push(0);
+        let bounds = bounds_new();
         for k in r.free_a..add(r.free_a, r.free_n) {
             let name = widen_u64(u32_at(in self.handlers.names, k));
             for j in 0..na {
@@ -1875,12 +1873,21 @@ impl Gen {
                     if l == LANE_PRODUCT && size == 0 {
                         return self.handle_refused(HANDLE_CAPTURE);
                     }
-                    // A state cell is shared, and so is a sequence, which the
-                    // clause borrows (§5.1): a copy of the handle would
-                    // lose the header the first push makes.
+                    let ty = default_type(inout self.ctx.types, t);
+                    // A state cell is shared, and so is a binding that is
+                    // not copy, which the clauses borrow (§5.1) unless they
+                    // only read copy fields of it: what they or the handled
+                    // body change there is one value.
                     let shared = if self.ctx.names
                         .has_prefix(n32(name), in STATE_CELL_PREFIX.as_bytes())
-                        || self.body_seq_type(t)
+                        || self.capture_borrows(r, name)
+                            && !is_copy_type(
+                                in self.ctx.types,
+                                in self.ctx.names,
+                                in self.ctx.world,
+                                ty,
+                                in bounds,
+                            )
                     {
                         CAPTURE_SHARED
                     } else {
@@ -1890,28 +1897,11 @@ impl Gen {
                     extra.push(
                         self.body_kind(t) | wrapping_shl_u64(size | shared, CAPTURE_SIZE_SHIFT)
                     );
-                    // An `in` parameter's sequences cannot grow, and other
-                    // threads may read it.
-                    if l == LANE_PRODUCT
-                        && !self.body_in_parameter(in h, u64_at(in extra, inc(alias)))
-                        && type_holds_sequence(inout self.ctx, t)
-                        && type_needs_drop(inout self.ctx, t)
-                    {
-                        let at = owners.len();
-                        owners.push(name);
-                        owners.push(0);
-                        if !self.body_drop_tree(t, inout owners) {
-                            return self.handle_refused(HANDLE_CAPTURE);
-                        }
-                        let _ = owners.try_set(inc(at), owners.len() -% add(at, PAIR_WORDS));
-                        let _ = owners.try_set(0, inc(u64_at(in owners, 0)));
-                    }
                 }
             }
         }
         let count = (extra.len() -% inc(capture_count)) / PAIR_WORDS;
         let _ = extra.try_set(capture_count, count);
-        extra.extend(in owners.as_slice());
         if !fail {
             return self.handle_effect_graphs(
                 in h,
@@ -2025,6 +2015,35 @@ impl Gen {
         } else {
             NO_LOCAL
         }
+    }
+
+    // Whether the clauses of `r` borrow the capture `name`, if its type is
+    // not copy. Lowering passes a capture they only read copy fields of `in`.
+    fn capture_borrows(in self, r: HandlerRow, name: u64) -> bool {
+        if self.graph_takes_in(r.ret_graph, name) {
+            return false;
+        }
+        for j in 0..r.op_n {
+            if self.graph_takes_in(self.handler_op(add(r.op_a, j)).graph, name) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn graph_takes_in(in self, gi: u64, name: u64) -> bool {
+        if gi == NO_GRAPH || gi >= self.program.fn_count() {
+            return false;
+        }
+        let f = self.program.function(gi);
+        let mut at = inc(f.ha);
+        for _ in 0..self.program.op(f.ha) {
+            if self.program.op(at) == name {
+                return self.program.op(inc(at)) == PASS_IN;
+            }
+            at = add(add(at, HDR_PARAM_FIXED), self.program.op(add(at, HDR_PARAM_PROJECTIONS)));
+        }
+        false
     }
 
     // The rest of `INST_HANDLE_EFFECT`'s words after the captures (#6683):
@@ -3003,17 +3022,6 @@ impl Gen {
 
     // Refuses the `Handle` instruction for `detail` (a `HANDLE_*` reason)
     // unless a nested graph already named a more specific one: false.
-    // Whether local `local` is a parameter passed `in`.
-    fn body_in_parameter(in self, in h: Header, local: u64) -> bool {
-        let name = u64_at(in h.lname, local);
-        for j in 0..h.params.len() {
-            if u64_at(in h.params, j) == name {
-                return u64_at(in h.ppass, j) == PASS_IN;
-            }
-        }
-        false
-    }
-
     fn handle_refused(inout self.{why}, detail: u64) -> bool {
         if self.why == WHY_NONE {
             self.why = why_of(WHY_HANDLE, detail);

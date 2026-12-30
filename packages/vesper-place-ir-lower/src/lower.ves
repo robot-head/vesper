@@ -71,11 +71,13 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{
     Adt,
+    Bounds,
     MAX_SCALAR_ARGUMENTS,
     Variant,
     bounds_new,
     constructor,
     field_step,
+    is_copy_type,
     mode_of,
     set_by_symbol,
 };
@@ -6823,6 +6825,12 @@ pub fn closure_written_names(inout l: L, ex: Ex) -> ChunkSeq[u32] {
     written_roots(inout l, ex.c, true)
 }
 
+// The root names an expression under `root` writes, without the writes to
+// names bound under it.
+pub fn outer_written_names(inout l: L, root: u64) -> ChunkSeq[u32] {
+    written_roots(inout l, root, true)
+}
+
 // Every root name an expression under `root` writes, the names `root` binds
 // among them.
 pub fn all_written_names(inout l: L, root: u64) -> ChunkSeq[u32] {
@@ -6935,13 +6943,129 @@ pub fn clause_free_names(
     known
 }
 
-fn clause_params(inout l: L, clause_id: u64, inout params: ChunkSeq[Pm]) -> bool {
+// The capture parameters of handler clause `clause_id`. A capture in
+// `field_reads` passes `in`; a clause borrows every other one whose type is
+// not copy.
+fn clause_params(
+    inout l: L,
+    clause_id: u64,
+    in field_reads: ChunkSeq[u32],
+    inout params: ChunkSeq[Pm],
+) -> bool {
     let clause = l.ast.clause(clause_id);
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let known = clause_free_names(inout l, clause_id, inout names);
     let body_ex = l.ast.ex(clause.body);
     capture_params(in l, in names, false, body_ex.s0, body_ex.s1, inout params);
+    for i in 0..params.len() {
+        let mut param = pm_at(in params.as_slice(), i);
+        if holds_name(in field_reads, param.name) {
+            param.pass = TyPass::In;
+            let _ = params.try_set(i, param);
+        }
+    }
     known
+}
+
+fn holds_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn holds_expression(in ids: ChunkSeq[u64], id: u64) -> bool {
+    for i in 0..ids.len() {
+        if u64_at(in ids, i) == id {
+            return true;
+        }
+    }
+    false
+}
+
+// The bindings, as name expressions among `nodes`, that a copy field is read
+// from. A method's receiver is not one.
+fn copy_field_bases(in l: L, in nodes: ChunkSeq[u64], in bounds: Bounds) -> ChunkSeq[u64] {
+    let mut callees = ChunkSeq::new[u64]();
+    for i in 0..nodes.len() {
+        let ex = l.ast.ex(u64_at(in nodes, i));
+        if ex.kind == X_CALL {
+            callees.push(ex.a);
+        }
+    }
+    let mut bases = ChunkSeq::new[u64]();
+    for i in 0..nodes.len() {
+        let id = u64_at(in nodes, i);
+        let ex = l.ast.ex(id);
+        if ex.kind != X_FIELD || holds_expression(in callees, id) {
+            continue;
+        }
+        let ty = l.ctx.world.expr_type(ex.s0, ex.s1);
+        if ty == NONE32
+            || !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds)
+        {
+            continue;
+        }
+        let mut base = ex.a;
+        while l.ast.ex(base).kind == X_FIELD {
+            base = l.ast.ex(base).a;
+        }
+        bases.push(base);
+    }
+    bases
+}
+
+// The captures of the handler `h` that every clause uses only to read copy
+// fields. Such a clause reads them as the handler is entered with them
+// (§5.1); any other use of a binding that is not copy borrows it.
+fn field_read_captures(inout l: L, h: Hd, in bounds: Bounds) -> ChunkSeq[u32] {
+    let mut captured = ChunkSeq::new[u32]();
+    let mut used = ChunkSeq::new[u32]();
+    for c in 0..inc(h.op_count) {
+        let clause_id = add(h.return_clause, c);
+        let mut free = ChunkSeq::new[u32]();
+        if !clause_free_names(inout l, clause_id, inout free) {
+            return ChunkSeq::new[u32]();
+        }
+        captured.extend(in free.as_slice());
+        let body = l.ast.clause(clause_id).body;
+        let nodes = match expression_nodes(in l.ast, body) {
+            Option::Some(found) => found,
+            Option::None => return ChunkSeq::new[u32](),
+        };
+        let bases = copy_field_bases(in l, in nodes, in bounds);
+        for i in 0..nodes.len() {
+            let id = u64_at(in nodes, i);
+            let ex = l.ast.ex(id);
+            if ex.kind == X_NAME && !holds_expression(in bases, id) {
+                used.push(n32(ex.a));
+            }
+        }
+        let written = written_roots(inout l, body, true);
+        used.extend(in written.as_slice());
+    }
+    let mut kept = ChunkSeq::new[u32]();
+    for i in 0..captured.len() {
+        let name = u32_at(in captured, i);
+        if !holds_name(in used, name) {
+            kept.push(name);
+        }
+    }
+    kept
+}
+
+// The mode bounds of the generic parameters of the function being lowered.
+fn lowering_bounds(in l: L) -> Bounds {
+    let mut bounds = bounds_new();
+    for i in 0..l.fn_generic_count {
+        let generic = l.ast.generic(add(l.fn_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    bounds
 }
 
 fn nest_clause(
@@ -7142,7 +7266,14 @@ fn prepare_handler(inout l: L, ex: Ex) {
     }
     let ret_type = handler_return_input(inout l.ctx.types, handler_row, body_type, state_type);
     let mut ret_params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
-    let ret_known = clause_params(inout l, handler_row.return_clause, inout ret_params);
+    let bounds = lowering_bounds(in l);
+    let field_reads = field_read_captures(inout l, handler_row, in bounds);
+    let ret_known = clause_params(
+        inout l,
+        handler_row.return_clause,
+        in field_reads,
+        inout ret_params,
+    );
     let ret_clause = l.ast.clause(handler_row.return_clause);
     if ret_clause.pattern_count > 0 {
         pattern_params(
@@ -7180,7 +7311,7 @@ fn prepare_handler(inout l: L, ex: Ex) {
                 output,
             );
             let mut op_params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
-            let op_known = clause_params(inout l, clause_id, inout op_params);
+            let op_known = clause_params(inout l, clause_id, in field_reads, inout op_params);
             for i in 0..min_u64(clause.pattern_count, op_sig.param_count) {
                 let pattern_id = l.ast.x(add(clause.pattern_start, i));
                 let sig_param = l.ast.param(add(op_sig.param_start, i));
