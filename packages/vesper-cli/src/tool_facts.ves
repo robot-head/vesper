@@ -15,9 +15,15 @@
 use @vesper/driver::{Args, args_count, args_new, args_push, eq, parse, parsed_ok};
 use @vesper-std/fs::{IoError, read_path, write_path};
 use @vesper-std/process::monotonic_nanos;
+use @vesper-std/sugar::guard;
 use @vesper/ast::lower::lower_source;
 use @vesper/check-diagnostics::CheckedFields;
-use @vesper/check-lower-input::{checked_all, editor_chroma_facts, editor_hover_of};
+use @vesper/check-lower-input::{
+    checked_all,
+    editor_binding_facts,
+    editor_chroma_facts,
+    editor_hover_of,
+};
 use @vesper/cli-commands::{
     PrintFailed,
     arg,
@@ -53,14 +59,17 @@ use @vesper/driver-front::world::{
 use @vesper/editor-guard::{
     GUARD_UNKNOWN,
     GuardLimits,
+    admits_highlight,
     ast_trip,
-    editor_limits,
+    chroma_trip,
     hard_limits,
     lexical_trip,
     trip_message,
 };
+use @vesper/forge-engine::chroma::{CHROMA_MAX_SOURCE_BYTES, checked_sugar_chroma};
 use @vesper/loom-calculus::lock_graph_focus_error;
 use @vesper/lsp-features::callout_session;
+use @vesper/lsp-features::semantic_tokens::card_analysis_source;
 use self::frontmatter::starts_with;
 use self::fuzz_serve::fuzz_serve;
 use self::tool_facts_bench::bench_facts;
@@ -102,6 +111,7 @@ const OPTION_STEPS: Str = "--steps";
 const OPTION_ASM: Str = "--asm";
 const OPTION_ALLOC_STATS: Str = "--alloc-stats";
 const OPTION_DOCTEST: Str = "--doctest";
+const OPTION_ANNOTATIONS: Str = "--annotations";
 const OPTION_SPAN: Str = "--span";
 const SPAN_SEPARATOR: Str = "..";
 // The command's own arguments follow its name and the kind.
@@ -297,9 +307,8 @@ enum Facts {
 // and check error counts, else every function's effect instances and the
 // interface export under `package`.
 fn publish(in source: ChunkSeq[u8], in package: Slice[u8]) -> Facts eff [Ffi[StdFs], Ffi[StdEnv]] {
-    let source_text = match String::from_utf8(in source.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return Facts::FactsDeclined,
+    guard let Option::Some(source_text) = String::from_utf8(in source.as_slice()) else {
+        return Facts::FactsDeclined;
     };
     let words = parse_for(in source_text.as_str(), false);
     let syntax = diagnostic_count(in words);
@@ -375,9 +384,8 @@ fn refusal(in message: Slice[u8]) -> Facts {
 // resource trace, which the evaluator does not keep.
 fn top(in source: ChunkSeq[u8], in entry: Slice[u8], fuel: u64) -> Facts
     eff [Ffi[StdFs], Ffi[StdProcess]] {
-    let source_text = match String::from_utf8(in source.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return Facts::FactsDeclined,
+    guard let Option::Some(source_text) = String::from_utf8(in source.as_slice()) else {
+        return Facts::FactsDeclined;
     };
     let words = parse_for(in source_text.as_str(), false);
     let syntax = diagnostic_count(in words);
@@ -506,6 +514,7 @@ pub fn run_tool_facts(in args: Args) -> i64
     let mut has_alloc_stats = false;
     let mut doctest_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_doctest = false;
+    let mut annotations = false;
     let mut span_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut span_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut i = ARG_FIRST_OPTION;
@@ -527,6 +536,12 @@ pub fn run_tool_facts(in args: Args) -> i64
             || eq(in name, in OPTION_STEPS)
             || eq(in name, in OPTION_DOCTEST)
             || eq(in name, in OPTION_SPAN);
+        if eq(in name, in OPTION_ANNOTATIONS)
+            && (eq(in kind.as_slice(), in KIND_CHROMA) || eq(in kind.as_slice(), in KIND_SHOT))
+        {
+            annotations = true;
+            continue;
+        }
         if eq(in name, in OPTION_ASM) {
             has_asm = true;
             continue;
@@ -647,7 +662,7 @@ pub fn run_tool_facts(in args: Args) -> i64
             Option::None => Facts::FactsDeclined,
         }
     } else if eq(in kind.as_slice(), in KIND_CHROMA) {
-        chroma(in source)
+        chroma(in source, annotations)
     } else if eq(in kind.as_slice(), in KIND_SHOT) {
         if has_doctest {
             let mut doctest_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -671,11 +686,17 @@ pub fn run_tool_facts(in args: Args) -> i64
                     facts_header(inout doc, in KIND_SHOT);
                     Facts::FactsDocument(doc)
                 } else {
-                    shot(in source, in span_starts, in span_ends, in verdict_json.as_slice())
+                    shot(
+                        in source,
+                        annotations,
+                        in span_starts,
+                        in span_ends,
+                        in verdict_json.as_slice(),
+                    )
                 },
             }
         } else {
-            shot(in source, in span_starts, in span_ends, in "".as_bytes())
+            shot(in source, annotations, in span_starts, in span_ends, in "".as_bytes())
         }
     } else {
         let message = message_of("unknown tool-facts kind '", in kind.as_slice(), "'");
@@ -700,23 +721,18 @@ pub fn run_tool_facts(in args: Args) -> i64
     }
 }
 
-// Chroma's Tier 1 facts of a snippet that does not parse or check: the
-// fallback report (`chroma_facts`) and the
-// checker's answer for each callout span (`hover`). The facts of a snippet
-// that checks need the checker's expression types, which this build does not
-// have, so that answer is not here yet.
-//
-// The guarded front end's hard maximum source size (`CHROMA_LIMITS`).
-const CHROMA_MAX_SOURCE_BYTES: u64 = 262144;
-// Its diagnostic budget: a failure with more is a budget fallback.
+// Chroma and shot share a guarded check and a lossless syntax fallback.
+// The v1 binding table keeps its source window and editor guards. Both
+// renderers request --annotations, which also admits bounded direct
+// generic calls so the instantiated type can supply the binding's mode.
+const BINDING_MAX_SOURCE_BYTES: u64 = 16384;
+// Past the diagnostic limit, the renderers get a budget fallback.
 const CHROMA_MAX_DIAGNOSTICS: u64 = 256;
 // The editor profile's diagnostic budget (`AnalysisLimits::default()`): the
 // hover of a source with more check errors is a resource failure, no answer.
 const EDITOR_MAX_DIAGNOSTICS: u64 = 64;
-// A source this small cannot trip the front end's other budgets (a token is a
-// byte at least, and the lexical budget is 16,384 tokens); a larger one is
-// not answered.
-const CHROMA_SMALL_BYTES: u64 = 16384;
+const CHROMA_NO_FACTS: Str = "semantic analysis unavailable for this source";
+const CHROMA_DIAGNOSTICS_LIMIT: Str = "analysis diagnostic budget exceeded";
 const BUDGET_SOURCE_MESSAGE: Str = "analysis source byte budget exceeded";
 const FALLBACK_SYNTAX: Str = "syntax";
 const FALLBACK_CHECK: Str = "check";
@@ -744,8 +760,9 @@ enum Analysis {
     // A guard of the front end refused the source: its reason.
     AnalysisBudget(ChunkSeq[u8]),
     // The snippet parses and checks clean.
-    AnalysisChecked,
-    // This build does not tell.
+    AnalysisChecked(ChunkSeq[u8]),
+    // Source-mapped, checked facts of a surface sugar example.
+    AnalysisExpanded(ChunkSeq[u8]),
     AnalysisUnanswered,
 }
 
@@ -815,15 +832,35 @@ fn diagnostic_at(in f: Slice[u8], pos: u64) -> Diagnostic {
     }
 }
 
-// The analysis of the checker's diagnostics `count`/`fields`: check errors,
-// or unanswered when there are none (the facts) or too many (a budget
-// fallback of the guarded front end).
-fn found(count: u64, sink fields: ChunkSeq[u8]) -> Analysis {
+fn diagnostics_limit(annotations: bool) -> Analysis {
+    if annotations {
+        Analysis::AnalysisBudget(diagnostic_bytes(in CHROMA_DIAGNOSTICS_LIMIT))
+    } else {
+        Analysis::AnalysisUnanswered
+    }
+}
+
+// Both tables use the same diagnostics. Annotations add projection,
+// effect and layout hovers and use the PCG for terminal consumption.
+fn semantic(in text: Str, annotations: bool) -> Analysis {
+    let CheckedFields::Fields(count, fields) = checked_all(in text) else {
+        return Analysis::AnalysisUnanswered;
+    };
     if count == 0 {
-        return Analysis::AnalysisChecked;
+        let lowered = lower_source(in text);
+        let mut code: u64 = 0;
+        let facts = if annotations {
+            editor_chroma_facts(in text, in lowered.ast, inout code)
+        } else {
+            editor_binding_facts(in text, in lowered.ast, inout code)
+        };
+        return match facts {
+            Option::Some(rows) => Analysis::AnalysisChecked(rows),
+            Option::None => Analysis::AnalysisUnanswered,
+        };
     }
     if count > CHROMA_MAX_DIAGNOSTICS {
-        return Analysis::AnalysisUnanswered;
+        return diagnostics_limit(annotations);
     }
     // The bytes lead with the count `Fields` returns.
     let mut p: u64 = 0;
@@ -833,40 +870,17 @@ fn found(count: u64, sink fields: ChunkSeq[u8]) -> Analysis {
     Analysis::AnalysisSemantic(fields)
 }
 
-// The check errors of `text` from the Vesper checker (the host's check: the
-// front end's diagnostics, then the post-checks when it is clean).
-fn semantic(in text: Str) -> Analysis {
-    match checked_all(in text) {
-        CheckedFields::Fields(count, fields) => found(count, sink fields),
-        CheckedFields::Declined(_) => Analysis::AnalysisUnanswered,
-    }
-}
-
-// The `{"facts":{...}}` object of a snippet that checks clean: Chroma's
-// semantic facts over the Vesper checker's world (chroma.ves of
-// @vesper/check-lower-input), or None when it does not tell.
-fn checked_facts(in source: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
-    let text = match String::from_utf8(in source.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return Option::None,
-    };
-    let lowered = lower_source(in text.as_str());
-    let mut code: u64 = 0;
-    editor_chroma_facts(in text.as_str(), in lowered.ast, inout code)
-}
-
 // The guarded check of a source under `limits`: the lexical
 // guards, the parse, the AST guards and then the check.
-fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits) -> Analysis {
+fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits, annotations: bool) -> Analysis {
     if source.len() > CHROMA_MAX_SOURCE_BYTES {
         return Analysis::AnalysisBudget(diagnostic_bytes(in BUDGET_SOURCE_MESSAGE));
     }
-    if source.len() > CHROMA_SMALL_BYTES {
+    if !annotations && source.len() > BINDING_MAX_SOURCE_BYTES {
         return Analysis::AnalysisUnanswered;
     }
-    let text = match String::from_utf8(in source.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return Analysis::AnalysisUnanswered,
+    guard let Option::Some(text) = String::from_utf8(in source.as_slice()) else {
+        return Analysis::AnalysisUnanswered;
     };
     let lexical = lexical_trip(in text.as_str(), in limits);
     if lexical == GUARD_UNKNOWN {
@@ -877,20 +891,29 @@ fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits) -> Analysis {
     }
     let words = parse_for(in text.as_str(), false);
     let syntax = diagnostic_count(in words);
-    if syntax > CHROMA_MAX_DIAGNOSTICS {
-        return Analysis::AnalysisUnanswered;
-    }
     if syntax != 0 {
+        if annotations {
+            if let Option::Some(facts) = checked_sugar_chroma(in source, in limits) {
+                return Analysis::AnalysisExpanded(facts);
+            }
+        }
+        if syntax > CHROMA_MAX_DIAGNOSTICS {
+            return diagnostics_limit(annotations);
+        }
         return Analysis::AnalysisSyntax(syntax_fields(in words));
     }
-    let guarded = ast_trip(in text.as_str(), in limits);
+    let guarded = if annotations {
+        chroma_trip(in text.as_str(), in limits)
+    } else {
+        ast_trip(in text.as_str(), in limits)
+    };
     if guarded == GUARD_UNKNOWN {
         return Analysis::AnalysisUnanswered;
     }
     if guarded != 0 {
         return Analysis::AnalysisBudget(diagnostic_bytes(in trip_message(guarded)));
     }
-    semantic(in text.as_str())
+    semantic(in text.as_str(), annotations)
 }
 
 // `{"fallback":{...}}`, the first diagnostic's code, message and span under
@@ -918,6 +941,11 @@ fn put_budget_fallback(inout r#out: ChunkSeq[u8], in message: ChunkSeq[u8]) {
     r#out.extend(in ",\"span\":null}}".as_bytes());
 }
 
+fn unavailable_facts(inout r#out: ChunkSeq[u8]) {
+    let message = diagnostic_bytes(in CHROMA_NO_FACTS);
+    put_budget_fallback(inout r#out, in message);
+}
+
 // `put_fallback` for the first of the diagnostics `fields` (their count
 // first).
 fn put_first(inout r#out: ChunkSeq[u8], in kind: Str, in fields: Slice[u8]) {
@@ -934,25 +962,44 @@ fn facts_header(inout r#out: ChunkSeq[u8], in kind: Str) {
     r#out.extend(in "}".as_bytes());
 }
 
-// `vesper tool-facts chroma`: the fallback of a snippet that does not parse
-// or check.
-fn chroma(in source: ChunkSeq[u8]) -> Facts {
-    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    match analyze(in source, in hard_limits()) {
+// Both documents embed exactly the same Chroma table. Ownership of a
+// checked table moves into the response after any callout queries.
+fn chroma_table(sink analysis: Analysis, annotations: bool) -> Option[ChunkSeq[u8]] {
+    let mut document = ChunkSeq::new[u8]();
+    match analysis {
+        Analysis::AnalysisUnanswered => {
+            if !annotations {
+                return Option::None;
+            }
+            unavailable_facts(inout document);
+        },
+        Analysis::AnalysisExpanded(facts) => return Option::Some(facts),
+        Analysis::AnalysisChecked(facts) => return Option::Some(facts),
+        Analysis::AnalysisBudget(message) => put_budget_fallback(inout document, in message),
         Analysis::AnalysisSyntax(fields) => {
             put_first(inout document, in FALLBACK_SYNTAX, in fields.as_slice());
         },
         Analysis::AnalysisSemantic(fields) => {
             put_first(inout document, in FALLBACK_CHECK, in fields.as_slice());
         },
-        Analysis::AnalysisBudget(message) => put_budget_fallback(inout document, in message),
-        Analysis::AnalysisChecked => match checked_facts(in source) {
-            Option::Some(facts) => document.extend(in facts.as_slice()),
-            Option::None => return Facts::FactsDeclined,
-        },
-        Analysis::AnalysisUnanswered => return Facts::FactsDeclined,
     }
-    // The object is closed; the document continues.
+    Option::Some(document)
+}
+
+// `vesper tool-facts chroma` appends the protocol header to this object.
+fn chroma(in source: ChunkSeq[u8], annotations: bool) -> Facts {
+    let analysis = if annotations {
+        match card_analysis_source(in source.as_slice()) {
+            Option::Some(card) => analyze(in card, in hard_limits(), true),
+            Option::None => analyze(in source, in hard_limits(), true),
+        }
+    } else {
+        analyze(in source, in hard_limits(), false)
+    };
+    guard let Option::Some(table) = chroma_table(sink analysis, annotations) else {
+        return Facts::FactsDeclined;
+    };
+    let mut document = table;
     document.truncate(document.len() -% 1);
     facts_header(inout document, in KIND_CHROMA);
     Facts::FactsDocument(document)
@@ -1080,15 +1127,13 @@ fn put_callout_answers(
     in span_ends: ChunkSeq[u64],
     inout answers: ChunkSeq[u8],
 ) -> bool {
-    let text = match String::from_utf8(in source.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return false,
+    guard let Option::Some(text) = String::from_utf8(in source.as_slice()) else {
+        return false;
     };
     let lowered = lower_source(in text.as_str());
     let mut code: u64 = 0;
-    let h = match editor_hover_of(in text.as_str(), lowered.ast, inout code) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(h) = editor_hover_of(in text.as_str(), lowered.ast, inout code) else {
+        return false;
     };
     let ctx = h.ctx;
     callout_session(
@@ -1110,86 +1155,56 @@ fn put_callout_answers(
     true
 }
 
-fn shot_chroma(
+// The editor uses stricter resource limits for hover queries. Check those
+// limits against the same source without repeating the checker or replacing
+// the diagnostics that supplied this card's fallback.
+fn permits_hover(in source: ChunkSeq[u8]) -> bool {
+    guard let Option::Some(text) = String::from_utf8(in source.as_slice()) else {
+        return false;
+    };
+    admits_highlight(in text.as_str())
+}
+
+// Queries are in original coordinates. Expanded examples already carry
+// mapped hover rows, so the editor never sees a span into the expansion.
+fn shot_answers(
     in source: ChunkSeq[u8],
+    in analysis: Analysis,
     in span_starts: ChunkSeq[u64],
     in span_ends: ChunkSeq[u64],
     inout answers: ChunkSeq[u8],
-) -> Option[ChunkSeq[u8]] {
-    let analysis = analyze(in source, in hard_limits());
-    let mut chroma_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+) {
+    if span_starts.is_empty() {
+        return;
+    }
     match analysis {
-        Analysis::AnalysisUnanswered => return Option::None,
-        // The callout answers of a clean snippet are the hover's facts.
-        Analysis::AnalysisChecked => {
-            match checked_facts(in source) {
-                Option::Some(facts) => chroma_json = facts,
-                Option::None => return Option::None,
+        Analysis::AnalysisChecked(_) => {
+            if permits_hover(in source)
+                && put_callout_answers(in source, in span_starts, in span_ends, inout answers)
+            {
+                return;
             }
-            // The hover's own analysis is the editor profile's.
-            match analyze(in source, in editor_limits()) {
-                Analysis::AnalysisBudget(_) => put_null_answers(inout answers, span_starts.len()),
-                Analysis::AnalysisChecked => {
-                    if !put_callout_answers(
-                        in source,
-                        in span_starts,
-                        in span_ends,
-                        inout answers,
-                    ) {
-                        return Option::None;
-                    }
-                },
-                Analysis::AnalysisSyntax(_) => return Option::None,
-                Analysis::AnalysisSemantic(_) => return Option::None,
-                Analysis::AnalysisUnanswered => return Option::None,
-            }
-        },
-        // The hover runs under the editor profile, whose guards refuse
-        // whatever the hard maxima refuse: no answer for any span.
-        Analysis::AnalysisBudget(message) => {
-            put_budget_fallback(inout chroma_json, in message);
-            put_null_answers(inout answers, span_starts.len());
-        },
-        Analysis::AnalysisSyntax(fields) => {
-            put_first(inout chroma_json, in FALLBACK_SYNTAX, in fields.as_slice());
-            put_null_answers(inout answers, span_starts.len());
         },
         Analysis::AnalysisSemantic(fields) => {
-            put_first(inout chroma_json, in FALLBACK_CHECK, in fields.as_slice());
-            // The hover's own analysis is the editor profile's.
-            match analyze(in source, in editor_limits()) {
-                Analysis::AnalysisUnanswered => return Option::None,
-                Analysis::AnalysisChecked => return Option::None,
-                Analysis::AnalysisBudget(_) => put_null_answers(inout answers, span_starts.len()),
-                Analysis::AnalysisSyntax(_) => put_null_answers(inout answers, span_starts.len()),
-                Analysis::AnalysisSemantic(hover_fields) => {
-                    let mut p: u64 = 0;
-                    let count = read_word(in hover_fields.as_slice(), inout p);
-                    if count > EDITOR_MAX_DIAGNOSTICS {
-                        put_null_answers(inout answers, span_starts.len());
-                    } else {
-                        for i in 0..span_starts.len() {
-                            if i != 0 {
-                                answers.extend(in ",".as_bytes());
-                            }
-                            let start = span_starts.try_get(i).unwrap_or(0);
-                            let end = span_ends.try_get(i).unwrap_or(0);
-                            if !put_answer(
-                                inout answers,
-                                in hover_fields.as_slice(),
-                                count,
-                                start,
-                                end,
-                            ) {
-                                answers.extend(in "null".as_bytes());
-                            }
-                        }
+            let mut p: u64 = 0;
+            let count = read_word(in fields.as_slice(), inout p);
+            if count <= EDITOR_MAX_DIAGNOSTICS && permits_hover(in source) {
+                for i in 0..span_starts.len() {
+                    if i != 0 {
+                        answers.extend(in ",".as_bytes());
                     }
-                },
+                    let start = span_starts.try_get(i).unwrap_or(0);
+                    let end = span_ends.try_get(i).unwrap_or(0);
+                    if !put_answer(inout answers, in fields.as_slice(), count, start, end) {
+                        answers.extend(in "null".as_bytes());
+                    }
+                }
+                return;
             }
         },
+        _ => {},
     }
-    Option::Some(chroma_json)
+    put_null_answers(inout answers, span_starts.len());
 }
 
 // `vesper tool-facts shot`: the Chroma facts, the checker's answer for each
@@ -1197,15 +1212,17 @@ fn shot_chroma(
 // verdict when `--doctest` passed.
 fn shot(
     in source: ChunkSeq[u8],
+    annotations: bool,
     in span_starts: ChunkSeq[u64],
     in span_ends: ChunkSeq[u64],
     in doctest_json: Slice[u8],
 ) -> Facts {
     let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
     document.extend(in "{\"answers\":[".as_bytes());
-    let chroma_json = match shot_chroma(in source, in span_starts, in span_ends, inout document) {
-        Option::Some(json) => json,
-        Option::None => return Facts::FactsDeclined,
+    let analysis = analyze(in source, in hard_limits(), annotations);
+    shot_answers(in source, in analysis, in span_starts, in span_ends, inout document);
+    guard let Option::Some(chroma_json) = chroma_table(sink analysis, annotations) else {
+        return Facts::FactsDeclined;
     };
     document.extend(in "],\"chroma\":".as_bytes());
     document.extend(in chroma_json.as_slice());

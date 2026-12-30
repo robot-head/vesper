@@ -8,9 +8,12 @@
 // Front-end diagnostics are extraction failures. Preserve the first
 // diagnostic before the session closes and let @vesper/verify render it.
 use @vesper-std/sugar::guard;
-use @vesper/cli-commands::{PrintFailed, delegate, fail, print, stdout_stream};
+use @vesper/ast::lower::lower_source;
+use @vesper/check-diagnostics::has_source_contracts;
+use @vesper/cli-commands::{PrintFailed, delegate, fail, print, stderr_stream, stdout_stream};
 use @vesper/cli-commands::doc_store::{DEFAULT_STORE, publish_extract};
 use @vesper/cli-commands::proof_audit::audit_args;
+use @vesper/cli-commands::verify::writes_contract;
 use @vesper/cli-engine-commands::doc::requests_certificate;
 use @vesper/driver::{Args, Options, args_count, args_new, args_push, parse, parsed_ok};
 use @vesper/driver-front::{is_failure, load_input, step_emit_lean, step_with, text};
@@ -38,9 +41,23 @@ const SYNTAX_ERRORS: Str = " syntax error(s); first: ";
 const SEMANTIC_ERRORS: Str = " semantic error(s); first: ";
 // `EmitLean`'s request byte for the lowering input and the return code of a
 // session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
-// of @vesper/driver-passes).
+// of @vesper/driver-passes); a module with generators answers
+// `EMIT_LEAN_GENERATOR_RESULT`.
 const EMIT_LEAN_LOWER_INPUT: u8 = 1;
 const EMIT_LEAN_LOWER_RESULT: i64 = 1;
+const EMIT_LEAN_GENERATOR_RESULT: i64 = 2;
+pub const CONTRACTS_DROPPED: Str = "vesper: warning: the Lean model leaves out the source contracts (`requires`, `ensures` and refinement types); an `ensures_f` predicate, with an optional `requires_f`, states one in the model\n";
+
+// Whether `source` writes a source contract, which its Lean model leaves out.
+pub fn drops_contracts(in source: Slice[u8]) -> bool {
+    if writes_contract(in source) {
+        return true;
+    }
+    guard let Option::Some(text) = String::from_utf8(in source) else {
+        return false;
+    };
+    has_source_contracts(in lower_source(in text.as_str()).ast)
+}
 
 enum Reported {
     ExtractReady(ChunkSeq[u8]),
@@ -138,7 +155,7 @@ fn report_in_session(
     }
     let flags: [u8; 1] = [EMIT_LEAN_LOWER_INPUT];
     let r = step_with(inout s, step_emit_lean(), in flags[0..1]);
-    if is_failure(r) || r != EMIT_LEAN_LOWER_RESULT {
+    if is_failure(r) || r != EMIT_LEAN_LOWER_RESULT && r != EMIT_LEAN_GENERATOR_RESULT {
         return Reported::ExtractDeclined;
     }
     let input = text(in s);
@@ -159,8 +176,12 @@ pub fn run_extract(in args: Args) -> i64
     let mut cert = certificate_new();
     cert.for_codex = requests_certificate(in sourced.source.as_slice());
     let mut ran = match front_report(in sourced.path.as_slice(), in sourced.source) {
-        Reported::ExtractReady(report) =>
-            extract_run(in strs, in sourced.source.as_slice(), in report.as_slice(), inout cert),
+        Reported::ExtractReady(report) => {
+            if drops_contracts(in sourced.source.as_slice()) {
+                print(stderr_stream(), in CONTRACTS_DROPPED.as_bytes());
+            }
+            extract_run(in strs, in sourced.source.as_slice(), in report.as_slice(), inout cert)
+        },
         Reported::ExtractRejected(stage, message) =>
             extract_rejection(in strs, stage, in message.as_slice()),
         Reported::ExtractDeclined => return delegate(),

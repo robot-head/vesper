@@ -5,6 +5,7 @@
 // Forms outside the structural schema use their written signature.
 use @vesper-std/fmt::{write_u64};
 use @vesper-std/verify::decimal_bytes;
+use @vesper/ast::PRIVATE_METHOD_MARK;
 use @vesper/ast::generators::INLINE_GENERATOR_PREFIX;
 use @vesper/ast::resource_grades::{MODULE_PULSE, PublishedGrade};
 use @vesper/semver::contract::{
@@ -71,6 +72,8 @@ const FFI_OPEN: Str = "Ffi[";
 const FFI_CLOSE: u8 = b']';
 // The length of the `::` between a package and an export's kind.
 const PATH_LENGTH: u64 = 2;
+// The kind segment of a function's export key.
+const FUNCTION_KIND: Str = "fn";
 
 pub const E_ADT: u64 = 0;
 pub const E_EFFECT: u64 = 1;
@@ -2046,6 +2049,42 @@ fn dependency_declares(
     owner_end < end && is_export(in publics, in prefix, in t, item, owner_end -% item)
 }
 
+// Whether export key `t[s..s + l]` (`<package>::fn::<Type>::<method>`) is a
+// method `publics` marks as private to the package.
+fn private_method(
+    in publics: Slice[u8],
+    in package: Slice[u8],
+    in t: Slice[u8],
+    s: u64,
+    l: u64,
+) -> bool {
+    let head = package.len() +% PATH_LENGTH;
+    if l < head || cmp_bytes(in t, s, package.len(), in package, 0, package.len()) != 0 {
+        return false;
+    }
+    let end = s +% l;
+    let kind_end = colons(in t, s +% head, end);
+    if (kind_end +% PATH_LENGTH) > end
+        || !t[(s +% head)..kind_end].eq(in FUNCTION_KIND.as_bytes())
+    {
+        return false;
+    }
+    let item = kind_end +% PATH_LENGTH;
+    let width = PRIVATE_METHOD_MARK.len();
+    let mut from: u64 = 0;
+    while from < publics.len() {
+        let next = record_end(in publics, from);
+        if (next -% from) == (width +% (end -% item))
+            && publics[from..(from +% width)].eq(in PRIVATE_METHOD_MARK.as_bytes())
+            && cmp_bytes(in publics, from +% width, end -% item, in t, item, end -% item) == 0
+        {
+            return true;
+        }
+        from = next +% 1;
+    }
+    false
+}
+
 // The declaration of export `e` after its key.
 fn put_declaration(
     inout j: J,
@@ -2232,6 +2271,17 @@ fn interface_render(
     let order = map_order(in pool.as_slice(), in starts, in lens);
     for k in 0..order.len() {
         let e = word(in order.as_slice(), k);
+        if public_only
+            && private_method(
+                in publics,
+                in b[x.pkg_start..(x.pkg_start +% x.pkg_len)],
+                in pool.as_slice(),
+                word(in starts.as_slice(), e),
+                word(in lens.as_slice(), e),
+            )
+        {
+            continue;
+        }
         // An added export was chosen as public already.
         if public_only
             && word(in kinds.as_slice(), e) != E_UNREPRESENTED
@@ -2777,7 +2827,7 @@ fn export_keys(
         if !generated && !generator_detail(in b, in frames[0..hidden], s, l) {
             at.push(q);
             starts.push(pool.len());
-            put_id(inout pool, in b, in x, "fn", s, l);
+            put_id(inout pool, in b, in x, FUNCTION_KIND, s, l);
             lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
             kinds.push(E_FUNCTION);
             aux.push(0);
