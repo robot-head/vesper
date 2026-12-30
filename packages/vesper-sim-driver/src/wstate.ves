@@ -219,8 +219,8 @@ pub struct Warp {
     nic_egress: ChunkSeq[u64],
     nic_return: ChunkSeq[u64],
     nic_pto: ChunkSeq[u64],
-    // The datagram ACK path: the link, or NONE for the timer path.
-    nic_ack_link: ChunkSeq[u64],
+    // The datagram ACK path: the link; none takes the timer path.
+    nic_ack_link: ChunkSeq[Option[u64]],
     nic_ack_every: ChunkSeq[u64],
     nic_ack_delay: ChunkSeq[u64],
     nic_ack_ranges: ChunkSeq[u64],
@@ -273,17 +273,31 @@ pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
     a.eq(in b)
 }
 
-fn find_name(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> u64 {
+fn find_name(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> Option[u64] {
     for i in 0..names.len() {
         let known = match names.try_get(i) {
             Option::Some(text) => same(in text.as_slice(), in wanted),
             Option::None => false,
         };
         if known {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
+}
+
+// The index a reference of the scenario names. `validate_warp` has checked
+// that every reference resolves.
+fn declared(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> u64 {
+    find_name(in names, in wanted).unwrap_or(0)
+}
+
+// The datagram ACK link of the NIC `nic`.
+fn ack_link(in links: Slice[Option[u64]], nic: u64) -> Option[u64] {
+    match links.try_get(nic) {
+        Option::Some(link) => link,
+        Option::None => Option::None,
+    }
 }
 
 fn name_of(in names: Slice[ChunkSeq[u8]], i: u64) -> ChunkSeq[u8] {
@@ -320,7 +334,7 @@ pub fn warp_none() -> Warp {
         nic_egress: ChunkSeq::new[u64](),
         nic_return: ChunkSeq::new[u64](),
         nic_pto: ChunkSeq::new[u64](),
-        nic_ack_link: ChunkSeq::new[u64](),
+        nic_ack_link: ChunkSeq::new[Option[u64]](),
         nic_ack_every: ChunkSeq::new[u64](),
         nic_ack_delay: ChunkSeq::new[u64](),
         nic_ack_ranges: ChunkSeq::new[u64](),
@@ -430,8 +444,8 @@ pub fn warp_new(in s: Doc, node: u64, seed: u64) -> Warp {
         let name = text_of(in s, sfield(in s, nic, in "name", POS_NIC_NAME));
         let ingress = text_of(in s, sfield(in s, nic, in "ingress", POS_NIC_INGRESS));
         let egress = text_of(in s, sfield(in s, nic, in "egress", POS_NIC_EGRESS));
-        w.nic_ingress.push(find_name(in w.link_names.as_slice(), in ingress.as_slice()));
-        w.nic_egress.push(find_name(in w.link_names.as_slice(), in egress.as_slice()));
+        w.nic_ingress.push(declared(in w.link_names.as_slice(), in ingress.as_slice()));
+        w.nic_egress.push(declared(in w.link_names.as_slice(), in egress.as_slice()));
         w.nic_return.push(number(in s, sfield(in s, nic, in "ack_return_ns", POS_NIC_ACK_RETURN)));
         w.nic_pto.push(number(in s, sfield(in s, nic, in "pto_ns", POS_NIC_PTO)));
         let ack = sfield(in s, nic, in "ack_path", POS_NIC_ACK_PATH);
@@ -443,7 +457,7 @@ pub fn warp_new(in s: Doc, node: u64, seed: u64) -> Warp {
                 .push(number(in s, sfield(in s, ack, in "max_ack_delay_ns", POS_ACK_DELAY)));
             w.nic_ack_ranges.push(number(in s, sfield(in s, ack, in "max_ranges", POS_ACK_RANGES)));
         } else {
-            w.nic_ack_link.push(NONE);
+            w.nic_ack_link.push(Option::None);
             w.nic_ack_every.push(0);
             w.nic_ack_delay.push(0);
             w.nic_ack_ranges.push(0);
@@ -470,7 +484,7 @@ pub fn warp_new(in s: Doc, node: u64, seed: u64) -> Warp {
         let flow = item(in s, flows, k);
         let name = text_of(in s, sfield(in s, flow, in "name", POS_FLOW_NAME));
         let nic = text_of(in s, sfield(in s, flow, in "nic", POS_FLOW_NIC));
-        w.flow_nic.push(find_name(in w.nic_names.as_slice(), in nic.as_slice()));
+        w.flow_nic.push(declared(in w.nic_names.as_slice(), in nic.as_slice()));
         w.flow_cid.push(number(in s, sfield(in s, flow, in "cid", POS_FLOW_CID)));
         w.flow_start.push(number(in s, sfield(in s, flow, in "start_ns", POS_FLOW_START)));
         w.flow_bursts.push(number(in s, sfield(in s, flow, in "bursts", POS_FLOW_BURSTS)));
@@ -497,7 +511,7 @@ pub fn warp_new(in s: Doc, node: u64, seed: u64) -> Warp {
         // `{"nat_rebind": {flow, addr, port}}`.
         let rebind = field(in s, body, in "nat_rebind");
         let flow = text_of(in s, sfield(in s, rebind, in "flow", POS_REBIND_FLOW));
-        w.event_flow.push(find_name(in w.flow_names.as_slice(), in flow.as_slice()));
+        w.event_flow.push(declared(in w.flow_names.as_slice(), in flow.as_slice()));
         w.event_addr.push(number(in s, sfield(in s, rebind, in "addr", POS_REBIND_ADDR)));
         w.event_port.push(number(in s, sfield(in s, rebind, in "port", POS_REBIND_PORT)));
     }
@@ -555,8 +569,8 @@ fn max_of(a: u64, b: u64) -> u64 {
     if a > b { a } else { b }
 }
 
-// The index of the NIC called `name`, or NONE.
-pub fn warp_nic(in w: Warp, in name: Slice[u8]) -> u64 {
+// The index of the NIC called `name`.
+pub fn warp_nic(in w: Warp, in name: Slice[u8]) -> Option[u64] {
     find_name(in w.nic_names.as_slice(), in name)
 }
 
@@ -982,7 +996,7 @@ fn send_ack_with_buffers(
     inout sent: ChunkSeq[u64],
 ) -> bool {
     let nic = at(in w.flow_nic.as_slice(), flow);
-    let link = at(in w.nic_ack_link.as_slice(), nic);
+    let link = ack_link(in w.nic_ack_link.as_slice(), nic);
     let pkt_num = at(in w.flow_pn.as_slice(), flow);
     if pkt_num > MAX_PACKET_NUMBER {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1034,7 +1048,13 @@ fn send_ack_with_buffers(
     wclose(inout t);
     o.events.push(sink t);
     sent.clear();
-    if !send_on_link(inout w, link, packet, now, now, len, inout sent, inout o) {
+    let carried = match link {
+        Option::Some(link) => {
+            send_on_link(inout w, link, packet, now, now, len, inout sent, inout o)
+        },
+        Option::None => false,
+    };
+    if !carried {
         return false;
     }
     admit(inout w, nic, addr, port, len, in head.as_slice(), flow, in sent.as_slice(), inout o)
@@ -1593,7 +1613,7 @@ fn fire_launch_with_buffers(
     let name = name_of(in w.nic_names.as_slice(), nic);
     let egress = at(in w.nic_egress.as_slice(), nic);
     let ack_return = at(in w.nic_return.as_slice(), nic);
-    let datagram_acks = at(in w.nic_ack_link.as_slice(), nic) != NONE;
+    let datagram_acks = ack_link(in w.nic_ack_link.as_slice(), nic).is_some();
     let packet = w.next_packet;
     w.next_packet = w.next_packet +% 1;
     let mut parked = false;
@@ -2496,7 +2516,7 @@ fn run_on_ack_with_buffers(
 // One source operation on the NIC `nic`.
 pub fn warp_op(
     inout w: Warp,
-    nic: u64,
+    nic: Option[u64],
     action: u64,
     in task: Slice[u8],
     in args: Slice[ChunkSeq[u8]],
@@ -2504,13 +2524,15 @@ pub fn warp_op(
     request: u64,
     inout o.{code, events, message, response, timers, uses_request, work.bytes, work.words}: Out,
 ) {
-    match w.nics.remove(nic) {
-        Option::Some(taken) => {
-            let mut u = taken;
-            run_op(inout w, nic, inout u, action, in task, in args, now, request, inout o);
-            let _ = w.nics.insert(nic, sink u);
-        },
-        Option::None => (),
+    if let Option::Some(nic) = nic {
+        match w.nics.remove(nic) {
+            Option::Some(taken) => {
+                let mut u = taken;
+                run_op(inout w, nic, inout u, action, in task, in args, now, request, inout o);
+                let _ = w.nics.insert(nic, sink u);
+            },
+            Option::None => (),
+        }
     }
     if o.code == STEP_IMMEDIATE || o.code == STEP_PARK {
         conserve(inout w, inout o);
