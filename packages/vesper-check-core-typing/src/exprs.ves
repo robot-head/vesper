@@ -210,6 +210,7 @@ use self::unhandled::{
     undeclared,
     unhandled,
     unhandled_at,
+    unhandled_try,
     unported_argument,
 };
 use self::vectors::{profile_method, vector_call};
@@ -310,7 +311,7 @@ const RELABEL_RENAME: u8 = 1;
 
 // Expression kinds (the harness encoder's `E_*`).
 const E_OTHER: u8 = 0;
-const E_INT: u8 = 1;
+pub const E_INT: u8 = 1;
 const E_FLOAT: u8 = 2;
 const E_BOOL: u8 = 3;
 // The value of an `E_BOOL` expression (`ex.x`).
@@ -1197,7 +1198,14 @@ pub struct Ck {
     // Diagnostics of the function being checked, and whether it has an
     // open literal binding (`LiteralTyping::open`).
     errors: u64,
+    // The last type mismatch reported: where, and the two types.
+    mismatch_start: u64,
+    mismatch_expected: u32,
+    mismatch_actual: u32,
     open_literal: bool,
+    // A handler left a literal's kind to its uses, which only a probe run
+    // collects, whether or not the function has an error.
+    handler_literal: bool,
     // Whether the function has an unsuffixed literal that its context gives
     // no kind where it is written.
     free_literal: bool,
@@ -1452,7 +1460,11 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         returned: ck.returned,
         fn_actual: ck.fn_actual,
         errors: ck.errors,
+        mismatch_start: ck.mismatch_start,
+        mismatch_expected: ck.mismatch_expected,
+        mismatch_actual: ck.mismatch_actual,
         open_literal: ck.open_literal,
+        handler_literal: ck.handler_literal,
         free_literal: ck.free_literal,
         inline_failures: ck.inline_failures,
         lt_open: copy_seq[u32](in ck.lt_open),
@@ -1949,7 +1961,11 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         returned: NONE32,
         fn_actual: NONE32,
         errors: 0,
+        mismatch_start: NONE64,
+        mismatch_expected: NONE32,
+        mismatch_actual: NONE32,
         open_literal: false,
+        handler_literal: false,
         free_literal: false,
         inline_failures: false,
         lt_open: ChunkSeq::new[u32](),
@@ -3491,6 +3507,20 @@ pub fn expect_type(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u6
     }
 }
 
+// Whether the tail of the block `body`, at any depth of blocks, was the
+// last place reported for expecting `expected` and finding `actual`.
+fn reported_at_tail(in ck: Ck, body: Ex, expected: u32, actual: u32) -> bool {
+    if body.kind != E_BLOCK
+        || body.x == NONE32
+        || ck.mismatch_expected != expected
+        || ck.mismatch_actual != actual
+    {
+        return false;
+    }
+    let tail = ck.ex(body.x);
+    ck.mismatch_start == tail.start || reported_at_tail(in ck, tail, expected, actual)
+}
+
 pub fn join(inout ck: Ck, a: u32, b: u32, start: u64, end: u64) -> u32 {
     let mut errors: u64 = 0;
     let known = ck.ctx.world.k;
@@ -3888,7 +3918,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
         failure_here(inout ck, ex);
     }
     let ty = instantiate_latent(inout ck, ty, expected);
-    if expected != hole {
+    if expected != hole && !reported_at_tail(in ck, ex, expected, ty) {
         expect_type(inout ck, expected, ty, ex.start, ex.end);
     }
     record(inout ck, e, ty);
@@ -6162,7 +6192,7 @@ fn is_open(in ck: Ck, pat: u32) -> bool {
 }
 
 // The hinted kind of the binding pattern `pat`, or NONE32.
-fn hint_of(in ck: Ck, pat: u32) -> u32 {
+pub fn hint_of(in ck: Ck, pat: u32) -> u32 {
     let pairs = ck.lt_hints.len() / LT_PAIR;
     for i in 0..pairs {
         let at = i *% LT_PAIR;
@@ -6229,7 +6259,10 @@ fn literal_element(in ck: Ck, pat_id: u32) -> u32 {
 // `Checker::literal_use`: in a probe run, a use of an open integer
 // binding reads as a literal (or as the expected integer kind).
 fn literal_use(inout ck: Ck, e: u32, bound: Bind, expected: u32) -> u32 {
-    if !ck.lt_probe || !is_open(in ck, bound.pat) || !integer_named(in ck, bound.ty) {
+    // A `let` binds a literal at its default kind; a handler's state and return
+    // bindings hold the literal itself.
+    let numeric = integer_named(in ck, bound.ty) || ck.ctx.types.kind(bound.ty) == TyKind::Lit;
+    if !ck.lt_probe || !is_open(in ck, bound.pat) || !numeric {
         return bound.ty;
     }
     ck.lt_uses.push(e);
@@ -6333,7 +6366,7 @@ fn settle_hints(inout ck: Ck, in hints: ChunkSeq[u32]) -> ChunkSeq[u32] {
 
 // `LiteralTyping::open_literal_bindings`: whether an unannotated `let`
 // binds a name to an integer literal type (directly or in a tuple).
-fn open_literal_bindings(inout ck: Ck, pat_id: u32, actual: u32) {
+pub fn open_literal_bindings(inout ck: Ck, pat_id: u32, actual: u32) {
     let pat = ck.pats.pat(pat_id);
     let node = ck.ctx.types.node(actual);
     if pat.kind == P_BIND && node.kind == TyKind::Lit {
@@ -6746,7 +6779,9 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else if float_literal_tree(in ck, ex.x) {
         hole
     } else if ck.ctx.types.kind(left_raw) != TyKind::Lit {
-        left_raw
+        // A literal inside a tuple or constructor says nothing about the
+        // other operand's element (`(y, 1) == x`).
+        fill_literals(inout ck, left_raw, hole)
     } else {
         hole
     };
@@ -6790,6 +6825,7 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         common
     };
+    let common = fill_literals(inout ck, common, right_ty);
     // expr_expected already checked both operands against a concrete goal.
     if !total_arithmetic || goal == hole {
         expect_type(inout ck, common, left_ty, left_ex.start, left_ex.end);
@@ -6807,6 +6843,14 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         } else {
             constrain_literals(inout ck, ex.z, common);
         }
+    }
+    // The literals inside either operand take the other's element types
+    // (`(y, 1) == x`, `(a, 1) == (2, b)`).
+    if fill_literals(inout ck, left_ty, hole) != left_ty {
+        constrain_literals(inout ck, ex.x, common);
+    }
+    if fill_literals(inout ck, right_ty, hole) != right_ty {
+        constrain_literals(inout ck, ex.z, common);
     }
     let ordered = op == B_LT || op == B_LE || op == B_GT || op == B_GE;
     if integer_only {
@@ -6858,6 +6902,46 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         common
     }
+}
+
+// `ty` with every literal type inside a tuple or type application replaced by
+// the matching part of `from`, which may be the inference hole.
+fn fill_literals(inout ck: Ck, ty: u32, from: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    let hole = ck.ctx.types.infer;
+    let source = ck.ctx.types.node(from);
+    if node.kind == TyKind::Lit {
+        return if source.kind == TyKind::Lit { ty } else { from };
+    }
+    if (node.kind != TyKind::Tuple && node.kind != TyKind::Named) || node.n == 0 {
+        return ty;
+    }
+    let matches = source.kind == node.kind && source.n == node.n && source.name == node.name;
+    if from != hole && !matches {
+        return ty;
+    }
+    let mut args = take_vector[u32](inout ck.work.ids);
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let part = item(in ck.ctx.types, add(w(node.a), i));
+        let part_from = if from == hole {
+            hole
+        } else {
+            item(in ck.ctx.types, add(w(source.a), i))
+        };
+        let filled = fill_literals(inout ck, part, part_from);
+        changed = changed || filled != part;
+        args.push(filled);
+    }
+    let result = if !changed {
+        ty
+    } else if node.kind == TyKind::Tuple {
+        ck.ctx.types.tuple(in args)
+    } else {
+        ck.ctx.types.named(node.name, in args)
+    };
+    return_vector[u32](inout ck.work.ids, sink args);
+    result
 }
 
 fn if_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
@@ -8039,15 +8123,25 @@ fn propagate_realtime_allocations(inout ck: Ck) {
     }
 }
 
-fn has_realtime_function(in ck: Ck) -> bool {
+// The same transitive growth facts that enforce Realtime distinguish a
+// redundant explicit Alloc row from one documenting actual heap growth.
+// Whether the checker recorded that `function` may grow the heap. True for a
+// function it has no record of.
+pub fn may_grow_heap(in ck: Ck, function: u32) -> bool {
+    ck.allocating.try_get(w(function)).unwrap_or(Growth::Heap) != Growth::Empty
+}
+
+fn needs_heap_growth_facts(in ck: Ck) -> bool {
     let realtime = ck.ctx.names.lookup(in REALTIME_EFFECT.as_bytes());
-    if realtime == NONE32 {
+    let alloc = ck.ctx.names.lookup(in ALLOC_EFFECT.as_bytes());
+    if realtime == NONE32 && alloc == NONE32 {
         return false;
     }
     for i in 0..ck.fns.len() {
         let sig = ck.fsig(n32(i));
         for j in 0..w(sig.inst_count) {
-            if ck.inst(add(w(sig.inst_start), j)).name == realtime {
+            let name = ck.inst(add(w(sig.inst_start), j)).name;
+            if name == realtime || (name == alloc && is_ambient_alloc(in ck, name)) {
                 return true;
             }
         }
@@ -8801,10 +8895,12 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             constrain_literals(inout ck, ex.x, resolved);
         }
     } else {
-        // Outside closures and observing handlers this only records an
-        // unhandled requirement (`U effect`), as `require_effect` does there.
         set_request(inout ck, ex);
-        require_effect(inout ck, fail);
+        if !provides_fail && ck.frames.is_empty() && !handler_observing(in ck) {
+            unhandled_try(inout ck, fail, error_ty, ret_err, ex.start, ex.end);
+        } else {
+            require_effect(inout ck, fail);
+        }
     }
     if ok != hole {
         return ok;
@@ -14417,6 +14513,7 @@ fn run_body_once(
     ck.returned = NONE32;
     ck.errors = 0;
     ck.open_literal = false;
+    ck.handler_literal = false;
     ck.free_literal = false;
     ck.lt_open.truncate(0);
     ck.lt_uses.truncate(0);
@@ -14457,7 +14554,11 @@ fn run_body_once(
     } else {
         join(inout ck, body_actual, ck.returned, body_ex.start, body_ex.end)
     };
-    expect_type(inout ck, sig.result, actual, body_ex.start, body_ex.end);
+    // A tail that already reported this mismatch at its own place is one
+    // mistake, not two.
+    if !reported_at_tail(in ck, body_ex, sig.result, actual) {
+        expect_type(inout ck, sig.result, actual, body_ex.start, body_ex.end);
+    }
     // Constant arrays lower to tuples. As for typed local bindings, keep
     // each accepted integer literal at the declared element type when
     // recording the spans used by the lowering passes.
@@ -14575,7 +14676,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     // the kinds probe runs find for their uses.
     let mut hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut hinted = false;
-    if !ck.skip && ck.errors != 0 && ck.open_literal {
+    if !ck.skip && (ck.errors != 0 && ck.open_literal || ck.handler_literal) {
         let first_errors = ck.errors;
         for round in 0..PROBE_ROUNDS {
             if !ck.skip {
@@ -14592,7 +14693,10 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
             let mut better = false;
             if !hints.is_empty() {
                 run_body(inout ck, sig_index, body, first, body_mark, in hints, false);
-                better = ck.errors < first_errors;
+                // A handler's hints also apply where nothing was wrong: they
+                // give a literal the width its uses compute in.
+                better = ck.errors < first_errors
+                    || ck.handler_literal && ck.errors <= first_errors;
             }
             hinted = better;
             if !ck.skip && !better {
@@ -14777,7 +14881,7 @@ pub fn check_exprs_with_budgets(
     // the checked world's results, one round suffices.
     initialize_facts(inout ck);
     let out_mark = ck.r#out.len();
-    if !zero_alloc.is_empty() || !capped.is_empty() || has_realtime_function(in ck) {
+    if !zero_alloc.is_empty() || !capped.is_empty() || needs_heap_growth_facts(in ck) {
         ck.allocating.resize(ck.fns.len(), Growth::Empty);
         ck.zero_alloc_fns.resize(ck.fns.len(), false);
         ck.capped_fns.truncate(0);

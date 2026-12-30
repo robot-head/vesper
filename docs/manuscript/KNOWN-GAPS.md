@@ -408,11 +408,8 @@ the full report, and native execution. `CapabilityEffects` models a per-function
 effect graph. The checker tests declared effect rows at each call, and the
 unused-capability lint takes a union over the package.
 
-The resolver can activate an optional dependency, include it in a solution
-and validate a locked feature request. Package checking and native builds
-reject an import of that dependency with `E0111` even when it is selected.
-Also, `@vesper/loom-registry` requests a declared `default` feature when
-admitting one edge. A catalog solve does not request that feature by name
+`@vesper/loom-registry` requests a declared `default` feature when admitting
+one edge. A catalog solve does not request that feature by name
 automatically.
 
 **Scripts and schema generation (Chapter 11).** `ScriptSafety` covers a
@@ -422,10 +419,9 @@ or with programs that parse their own command lines. The standard-library
 script path cannot combine native execution with a script lock. The script
 launcher does not maintain a persistent executable cache.
 
-The schema planner accepts the manifest tables in Section 11.10. The
-ordinary package reader rejects `[build-dependencies]` with `E0115` in both
-`vesper check` and the preliminary check in `vesper build`, before reaching
-the schema driver. The driver expects a host-supplied
+The schema planner accepts the manifest tables in Section 11.10, and
+`vesper check` and `vesper build` run the root package's `[[codegen]]` steps
+through the schema driver. The driver expects a host-supplied
 `VESPER_LOOM_BUILD_CONTEXT` and a runner that accepts
 `run --cache DIR --request FILE --out DIR`. The command
 `vesper-loom-step` runs a component directly or serves the sandbox protocol.

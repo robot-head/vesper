@@ -2024,6 +2024,31 @@ struct Seen {
     // Each expansion's argument modes: `modes[starts[i]..starts[i + 1]]`.
     starts: ChunkSeq[u64],
     modes: ChunkSeq[u8],
+    // The finished ADTs: each is walked once however many paths lead to it.
+    done: ChunkSeq[Finished],
+    // How often the walk has met an expansion it is inside. An answer that
+    // depends on that is only right on this path, so it is not kept.
+    cuts: u64,
+}
+
+// The mode of the ADT `id` (of `Seen::names`) for the argument modes that
+// `modes_key` folds to `key`.
+copy struct Finished {
+    id: u32,
+    key: u64,
+    mode: u8,
+}
+
+// An FNV-1a fold of an expansion's argument modes and their count.
+const MODES_KEY_SEED: u64 = 14695981039346656037;
+const MODES_KEY_PRIME: u64 = 1099511628211;
+
+fn modes_key(in args: ChunkSeq[u8]) -> u64 {
+    let mut key = MODES_KEY_SEED;
+    for i in 0..args.len() {
+        key = (key ^ widen_u64(widen_u8(mode_at(in args.as_slice(), i)))) *% MODES_KEY_PRIME;
+    }
+    key ^ args.len()
 }
 
 fn seen_new() -> Seen {
@@ -2032,6 +2057,8 @@ fn seen_new() -> Seen {
         ids: ChunkSeq::new[u32](),
         starts: ChunkSeq::new[u64](),
         modes: ChunkSeq::new[u8](),
+        done: ChunkSeq::new[Finished](),
+        cuts: 0,
     }
 }
 
@@ -2301,9 +2328,20 @@ fn adt_mode_in(
     inout seen: Seen,
 ) -> u8 {
     let n = adt_node(in a, x);
+    let id = seen.names.intern(in name).id;
+    let key = modes_key(in args);
+    for i in 0..seen.done.len() {
+        if let Option::Some(done) = seen.done.try_get(i) {
+            if done.id == id && done.key == key {
+                return done.mode;
+            }
+        }
+    }
     if seen_enter(inout seen, in name, in args) {
+        seen.cuts = seen.cuts +% 1;
         return n.mode;
     }
+    let cuts = seen.cuts;
     let mut component = bounds_none();
     let gn = list_len(in a, n.generics);
     for i in 0..gn {
@@ -2330,12 +2368,16 @@ fn adt_mode_in(
         }
     }
     seen_leave(inout seen);
+    if seen.cuts == cuts {
+        seen.done.push(Finished { id, key, mode: m });
+    }
     m
 }
 
 // `Box[T]`: affine, its field `T`.
 fn box_mode(in w: Collected, in args: ChunkSeq[u8], inout seen: Seen) -> u8 {
     if seen_enter(inout seen, "Box", in args) {
+        seen.cuts = seen.cuts +% 1;
         return MODE_AFFINE;
     }
     let mut component = bounds_none();
@@ -2444,7 +2486,19 @@ fn gated_name(in a: Ast, sym: u32) -> bool {
     path_head(in a, sym, "Eq")
         || path_head(in a, sym, "Ord")
         || path_head(in a, sym, "Hash")
-        || head_is(in a, sym, "Ordering")
+        || (head_is(in a, sym, NEEDLE_ORDERING) && !declares_type(in a, NEEDLE_ORDERING))
+}
+
+// Whether the module declares a struct or enum `name` of its own, which the
+// name then means instead of a prelude's.
+fn declares_type(in a: Ast, in name: Str) -> bool {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind == I_ADT && name_is(in a, adt_node(in a, it.node).name, name) {
+            return true;
+        }
+    }
+    false
 }
 
 // A name that makes `tensor_types::active` true: the tensor and KV-cache names
@@ -2459,7 +2513,7 @@ fn tensor_gated_name(in a: Ast, sym: u32) -> bool {
         || head_is(in a, sym, "Dims")
         || head_is(in a, sym, "F32")
         || head_is(in a, sym, "Bf16")
-        || head_is(in a, sym, "ByteArray")
+        || (head_is(in a, sym, "ByteArray") && !declares_type(in a, "ByteArray"))
         || head_is(in a, sym, "ZeroPad")
         || head_is(in a, sym, "u16le")
         || head_is(in a, sym, "u32le")
@@ -2534,7 +2588,7 @@ fn names_hold_needle(in a: Ast) -> bool {
         let sym = wrapping_u32(i);
         let t = name_text(in a, sym);
         let b = t.as_bytes();
-        if name_is(in a, sym, NEEDLE_ORDERING)
+        if (name_is(in a, sym, NEEDLE_ORDERING) && !declares_type(in a, NEEDLE_ORDERING))
             || starts_with_text(in b, in NEEDLE_EQ_PATH.as_bytes())
             || starts_with_text(in b, in NEEDLE_ORD_PATH.as_bytes())
             || starts_with_text(in b, in NEEDLE_HASH_PATH.as_bytes())

@@ -1,0 +1,278 @@
+// The single runnable task of a Codex example. The kernel journals
+// scheduling, timers and completions. The device transcript also records
+// arguments, so a replay cannot silently write to a different block or
+// send to a different port while producing the same result.
+use @vesper/simpulse::{
+    Ev,
+    Kernel,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_new,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_out_at,
+    kernel_out_len,
+    kernel_replay,
+    kernel_schedule_io,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_unconsumed,
+};
+
+pub enum DeviceOp: _ {
+    Now,
+    Sleep,
+    Send,
+    Receive,
+    Write,
+    Read,
+    Flush,
+}
+
+const OK: u64 = 0;
+const IO_SUCCESS: u64 = 0;
+const MAX_DEVICE_CALLS: u64 = 4096;
+const LINK_LATENCY_BOUND_NS: u64 = 1000;
+
+copy struct Call {
+    op: u8,
+    a: u64,
+    b: u64,
+    result: u64,
+}
+
+impl Eq for Call {}
+
+pub struct Journal {
+    events: ChunkSeq[Ev],
+    calls: ChunkSeq[Call],
+}
+
+pub fn journal() -> Journal {
+    Journal { events: ChunkSeq::new[Ev](), calls: ChunkSeq::new[Call]() }
+}
+
+copy struct Packet {
+    port: u64,
+    payload: u64,
+    deadline: u64,
+    received: bool,
+}
+
+copy struct Block {
+    address: u64,
+    value: u64,
+    dirty: bool,
+}
+
+pub struct Sandbox {
+    kernel: Kernel,
+    task: u64,
+    // Seed the simulated link's next delivery latency independently of
+    // which packets have already been read.
+    link_phase: u64,
+    events: ChunkSeq[Ev],
+    calls: ChunkSeq[Call],
+    packets: ChunkSeq[Packet],
+    blocks: ChunkSeq[Block],
+}
+
+fn capture(inout s.{kernel, events}: Sandbox) {
+    for i in 0..kernel_out_len(in s.kernel) {
+        s.events.push(kernel_out_at(in s.kernel, i));
+    }
+}
+
+fn dispatch(inout s.{kernel, events, task}: Sandbox) -> bool {
+    let next = kernel_next_task(inout s.kernel);
+    capture(inout s);
+    next.code == OK && next.task == s.task
+}
+
+pub fn start(seed: u64, replay: bool, in expected: Journal) -> Option[Sandbox] {
+    let mut kernel = if replay {
+        kernel_replay(seed, in expected.events.as_slice())
+    } else {
+        kernel_new(seed)
+    };
+    let spawned = kernel_spawn(inout kernel);
+    if spawned.code != OK {
+        return Option::None;
+    }
+    let mut s = Sandbox {
+        kernel,
+        task: spawned.value,
+        link_phase: seed % LINK_LATENCY_BOUND_NS,
+        events: ChunkSeq::new[Ev](),
+        calls: ChunkSeq::new[Call](),
+        packets: ChunkSeq::new[Packet](),
+        blocks: ChunkSeq::new[Block](),
+    };
+    capture(inout s);
+    if !dispatch(inout s) {
+        return Option::None;
+    }
+    Option::Some(s)
+}
+
+pub fn finish(sink sandbox: Sandbox, replay: bool, in expected: Journal) -> Option[Journal] {
+    let mut s = sandbox;
+    let done = kernel_finish(inout s.kernel, s.task, true);
+    if done.code != OK || !kernel_is_complete(in s.kernel) || kernel_unconsumed(in s.kernel) != 0 {
+        return Option::None;
+    }
+    capture(inout s);
+    if replay {
+        if s.calls.len() != expected.calls.len() {
+            return Option::None;
+        }
+        for i in 0..expected.calls.len() {
+            if s.calls.try_get(i)? != expected.calls.try_get(i)? {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(Journal { events: s.events, calls: s.calls })
+}
+
+// Per-port FIFO delivery. The first unconsumed packet remains pending
+// when the virtual timeout expires.
+fn receive(inout packets: ChunkSeq[Packet], now: u64, port: u64, timeout: u64) -> (u64, u64) {
+    for i in 0..packets.len() {
+        let Option::Some(item) = packets.try_get(i) else {
+            continue;
+        };
+        let mut packet = item;
+        if packet.received || packet.port != port {
+            continue;
+        }
+        let delay = if now < packet.deadline {
+            packet.deadline -% now
+        } else {
+            0
+        };
+        if delay > timeout {
+            break;
+        }
+        packet.received = true;
+        packets.try_set(i, packet);
+        return (delay, packet.payload);
+    }
+    (timeout, 0)
+}
+
+fn disk(inout blocks: ChunkSeq[Block], op: u8, address: u64, value: u64) -> u64 {
+    let mut flushed: u64 = 0;
+    for i in 0..blocks.len() {
+        let Option::Some(item) = blocks.try_get(i) else {
+            continue;
+        };
+        let mut block = item;
+        if op == DeviceOp::Flush {
+            if block.dirty {
+                block.dirty = false;
+                blocks.try_set(i, block);
+                flushed = flushed +% 1;
+            }
+        } else if block.address == address {
+            if op == DeviceOp::Read {
+                return block.value;
+            }
+            block.value = value;
+            block.dirty = true;
+            blocks.try_set(i, block);
+            return value;
+        }
+    }
+    if op == DeviceOp::Write {
+        blocks.push(Block { address, value, dirty: true });
+        return value;
+    }
+    flushed
+}
+
+pub fn perform(inout s: Sandbox, op: u8, a: u64, b: u64) -> Option[u64] {
+    if s.calls.len() >= MAX_DEVICE_CALLS {
+        return Option::None;
+    }
+    let now = kernel_now_ns(in s.kernel);
+    let mut delay: u64 = 0;
+    let mut result: u64 = 0;
+    if op == DeviceOp::Now {
+        result = now;
+    } else if op == DeviceOp::Sleep {
+        result = checked_add_u64(now, a)?;
+        delay = a;
+    } else if op == DeviceOp::Send {
+        let latency = 1 +% s.link_phase;
+        let deadline = checked_add_u64(now, latency)?;
+        s.link_phase = latency % LINK_LATENCY_BOUND_NS;
+        s.packets.push(Packet { port: a, payload: b, deadline, received: false });
+        result = deadline;
+    } else if op == DeviceOp::Receive {
+        let (wait, value) = receive(inout s.packets, now, a, b);
+        delay = wait;
+        result = value;
+    } else if op == DeviceOp::Write || op == DeviceOp::Read || op == DeviceOp::Flush {
+        result = disk(inout s.blocks, op, a, b);
+    } else {
+        return Option::None;
+    }
+    if op != DeviceOp::Now {
+        let parked = if op == DeviceOp::Sleep {
+            kernel_sleep(inout s.kernel, s.task, true, delay)
+        } else {
+            kernel_schedule_io(inout s.kernel, s.task, true, delay, IO_SUCCESS, result)
+        };
+        capture(inout s);
+        if parked.code != OK || !dispatch(inout s) {
+            return Option::None;
+        }
+    }
+    s.calls.push(Call { op, a, b, result });
+    Option::Some(result)
+}
+
+test {
+    fn workload(replay: bool, in expected: Journal, port: u64) -> Option[Journal] {
+        let mut s = start(7, replay, in expected)?;
+        if perform(inout s, DeviceOp::Now, 0, 0)? != 0
+            || perform(inout s, DeviceOp::Sleep, 12, 0)? != 12
+            || perform(inout s, DeviceOp::Send, port, 42)? <= 12
+            || perform(inout s, DeviceOp::Receive, port, 0)? != 0
+            || perform(inout s, DeviceOp::Receive, port, 1000)? != 42
+            || perform(inout s, DeviceOp::Write, 3, 100)? != 100
+            || perform(inout s, DeviceOp::Read, 3, 0)? != 100
+            || perform(inout s, DeviceOp::Flush, 0, 0)? != 1
+            || perform(inout s, DeviceOp::Flush, 0, 0)? != 0
+        {
+            return Option::None;
+        }
+        finish(sink s, replay, in expected)
+    }
+
+    fn repeated(in expected: Journal, port: u64) -> bool {
+        match workload(true, in expected, port) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn test_doctest_replay() -> bool {
+        let blank = journal();
+        let Option::Some(recorded) = workload(false, in blank, 2) else {
+            return false;
+        };
+        repeated(in recorded, 2) && !repeated(in recorded, 3) && !repeated(in blank, 2)
+    }
+
+    fn test_doctest_clock_overflow() -> bool {
+        let blank = journal();
+        let Option::Some(initial) = start(8, false, in blank) else {
+            return false;
+        };
+        let mut s = initial;
+        perform(inout s, DeviceOp::Sleep, 1, 0) == Option::Some(1)
+            && perform(inout s, DeviceOp::Sleep, 18446744073709551615, 0).is_none()
+    }
+}

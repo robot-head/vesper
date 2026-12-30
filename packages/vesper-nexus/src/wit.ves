@@ -112,8 +112,6 @@ pub fn append_output(inout dst: ChunkSeq[u8], in part: Slice[u8]) eff [Fail[u64]
     dst.extend(in part);
 }
 
-pub const NONE: u64 = 0xffffffffffffffff;
-
 pub copy struct Token {
     kind: u8,
     text: Cursor,
@@ -123,8 +121,9 @@ pub copy struct Token {
 pub copy struct Member {
     owner: u64,
     inherited: bool,
-    // A package during parsing, then the resolved interface or world.
-    target: u64,
+    // A package during parsing, then the resolved interface or world. Only a
+    // member that names one has it.
+    target: Option[u64],
     kind: u8,
     extension: u8,
     name: Cursor,
@@ -165,11 +164,14 @@ pub struct Document {
     expanded: ChunkSeq[MemberRef],
     hidden_types: ChunkSeq[HiddenType],
     packages: ChunkSeq[PackageName],
+    // The package being parsed.
     current: u64,
+    // Whether the text is a world selector, which belongs to no package.
+    selector: bool,
     tokens: ChunkSeq[Token],
     items: ChunkSeq[Member],
     scopes: ChunkSeq[Scope],
-    selected: u64,
+    selected: Option[u64],
 }
 
 pub fn empty() -> Cursor {
@@ -380,15 +382,15 @@ const UNEXPECTED_EOF: Str = "unexpected end of file";
 const FIRST_SURROGATE: u64 = 0xd800;
 const LAST_SURROGATE: u64 = 0xdfff;
 
-fn hex_digit(x: u8) -> u64 {
+fn hex_digit(x: u8) -> Option[u64] {
     if digit(x) {
-        widen_u64(x -% ZERO)
+        Option::Some(widen_u64(x -% ZERO))
     } else if x >= LOWER_A && x <= LOWER_F {
-        RADIX +% widen_u64(x -% LOWER_A)
+        Option::Some(RADIX +% widen_u64(x -% LOWER_A))
     } else if x >= UPPER_A && x <= UPPER_F {
-        RADIX +% widen_u64(x -% UPPER_A)
+        Option::Some(RADIX +% widen_u64(x -% UPPER_A))
     } else {
-        NONE
+        Option::None
     }
 }
 
@@ -425,11 +427,13 @@ fn invalid_character(in b: Slice[u8], pos: u64, in reason: Str, inout message: C
 }
 
 fn required_hex(in b: Slice[u8], pos: u64, inout message: ChunkSeq[u8]) -> u64 eff [Fail[u64]] {
-    let value = hex_digit(b.try_get(pos).unwrap_or(END));
-    if value == NONE {
-        invalid_character(in b, pos, in "invalid hex digit ", inout message);
+    match hex_digit(b.try_get(pos).unwrap_or(END)) {
+        Option::Some(value) => value,
+        Option::None => {
+            invalid_character(in b, pos, in "invalid hex digit ", inout message);
+            Fail::raise(PARSE)
+        },
     }
-    value
 }
 
 // A Unicode escape names one scalar. Check the bound at each digit so
@@ -450,14 +454,15 @@ fn unicode_escape(in b: Slice[u8], inout pos: u64, inout message: ChunkSeq[u8]) 
         if pos == b.len() {
             reject(inout message, in UNEXPECTED_EOF);
         }
-        if x != UNDERSCORE && hex_digit(x) == NONE {
+        let next = hex_digit(x);
+        if x != UNDERSCORE && next.is_none() {
             if b.try_get(pos -% 1).unwrap_or(END) == UNDERSCORE {
                 reject(inout message, in "trailing underscore in number");
             }
             break;
         }
-        if x != UNDERSCORE {
-            value = value *% HEX +% hex_digit(x);
+        if let Option::Some(next) = next {
+            value = value *% HEX +% next;
             if value > MAX_ESCAPE_VALUE {
                 reject(inout message, in "number is too big to fit in a u32");
             }
@@ -490,13 +495,13 @@ fn escaped_bytes(in b: Slice[u8], inout pos: u64, inout message: ChunkSeq[u8]) -
     eff [Fail[u64]] {
     let mut bytes = ChunkSeq::new[u8]();
     loop {
-        let hi = hex_digit(b.try_get(pos).unwrap_or(END));
+        let hi = required_hex(in b, pos, inout message);
         pos = pos +% 1;
         let lo = required_hex(in b, pos, inout message);
         bytes.push(wrapping_u8(hi *% HEX +% lo));
         pos = pos +% 1;
         if b.try_get(pos).unwrap_or(END) != ESCAPE
-            || hex_digit(b.try_get(pos +% 1).unwrap_or(END)) == NONE
+            || hex_digit(b.try_get(pos +% 1).unwrap_or(END)).is_none()
         {
             break;
         }
@@ -607,7 +612,7 @@ fn string_literal(in b: Slice[u8], inout pos: u64, inout message: ChunkSeq[u8]) 
             pos = pos +% 1;
             decoded = decoded +% 1;
         } else {
-            if hex_digit(code) == NONE {
+            if hex_digit(code).is_none() {
                 invalid_character(in b, pos, in "invalid string escape ", inout message);
             }
             let bytes = escaped_bytes(in b, inout pos, inout message);
@@ -866,6 +871,8 @@ copy struct PackageName {
 
 copy struct Path {
     package: u64,
+    // Whether the text names the package, as `ns:package/name`.
+    qualified: bool,
     name: Cursor,
 }
 
@@ -938,20 +945,20 @@ fn use_path(in b: Slice[u8], inout doc: Document, inout c: Cursor) -> Path eff [
     // Only a slash distinguishes a qualified path from a world label
     // followed by an interface name or a getter/setter.
     if !eat(in doc, inout after, COLON) || token(in doc, after).kind != IDENT {
-        return Path { package: doc.current, name: ns };
+        return Path { package: doc.current, qualified: false, name: ns };
     }
     let mut rest = after;
     rest.pos = rest.pos +% 1;
     if token(in doc, rest).kind != SLASH {
-        return Path { package: doc.current, name: ns };
+        return Path { package: doc.current, qualified: false, name: ns };
     }
     c = after;
     let pkg = ident(in doc, inout c);
     expect(in doc, inout c, SLASH);
     let name = ident(in doc, inout c);
     let id = package_id(in b, inout doc, inout c, ns, pkg, false);
-    check(id != doc.current);
-    Path { package: id, name }
+    check(doc.selector || id != doc.current);
+    Path { package: id, qualified: true, name }
 }
 
 fn package_name(in doc: Document, id: u64) -> PackageName eff [Fail[u64]] {
@@ -961,14 +968,22 @@ fn package_name(in doc: Document, id: u64) -> PackageName eff [Fail[u64]] {
     }
 }
 
-fn scope_id(in b: Slice[u8], in doc: Document, path: Path) -> u64 eff [Fail[u64]] {
+fn scope_id(in b: Slice[u8], in doc: Document, path: Path) -> Option[u64] eff [Fail[u64]] {
     for i in 0..doc.scopes.len() {
         let s = scope(in doc, i);
         if s.package == path.package && same(in b, path.name, s.name) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
+}
+
+// The package or scope `m` names.
+pub fn target_of(m: Member) -> u64 eff [Fail[u64]] {
+    match m.target {
+        Option::Some(target) => target,
+        Option::None => Fail::raise(PARSE),
+    }
 }
 
 copy struct MissingScope {
@@ -1059,7 +1074,7 @@ fn operation(
                 expect(in doc, inout c, SEMI);
                 op.extension = INLINE;
                 op.prefix = path.name;
-                op.target = path.package;
+                op.target = Option::Some(path.package);
                 return add(inout doc, op);
             }
         }
@@ -1157,7 +1172,7 @@ fn resource(
             Member {
                 owner: m.owner,
                 inherited: false,
-                target: NONE,
+                target: Option::None,
                 kind,
                 extension: NORMAL,
                 name,
@@ -1186,7 +1201,7 @@ fn member(
     let mut m = Member {
         owner: doc.scopes.len(),
         inherited: false,
-        target: NONE,
+        target: Option::None,
         kind: FUNCTION,
         extension: NORMAL,
         name: key,
@@ -1203,7 +1218,7 @@ fn member(
         m.kind = USE;
         let path = use_path(in b, inout doc, inout c);
         m.prefix = path.name;
-        m.target = path.package;
+        m.target = Option::Some(path.package);
         expect(in doc, inout c, DOT);
         expect(in doc, inout c, LBRACE);
         if token(in doc, c).kind == RBRACE {
@@ -1263,7 +1278,7 @@ fn member(
         let imported = named(in b, key, in "import");
         let path = use_path(in b, inout doc, inout c);
         m.name = path.name;
-        m.target = path.package;
+        m.target = Option::Some(path.package);
         if eat(in doc, inout c, SEMI) {
             m.kind = if imported { IMPORT } else { EXPORT };
             add(inout doc, m);
@@ -1276,7 +1291,7 @@ fn member(
         m.kind = INCLUDE;
         let path = use_path(in b, inout doc, inout c);
         m.name = path.name;
-        m.target = path.package;
+        m.target = Option::Some(path.package);
         if !eat(in doc, inout c, SEMI) {
             check(named(in b, keyword(in doc, inout c), in "with"));
             expect(in doc, inout c, LBRACE);
@@ -1423,7 +1438,7 @@ fn merge_world(
     directive: Member,
     inout message: ChunkSeq[u8],
 ) eff [Fail[u64]] {
-    let target = directive.target;
+    let target = target_of(directive);
     let range = expansion.ranges.try_get(target).unwrap_or(empty());
     let mut rules = ChunkSeq::new[Rename]();
     let mut changed_types = false;
@@ -1547,25 +1562,28 @@ fn expand_worlds(
         refs: ChunkSeq::new[MemberRef](),
     };
     for i in 0..doc.scopes.len() {
-        expansion.ranges.push(Cursor { pos: NONE, end: NONE });
+        expansion.ranges.push(empty());
     }
     // Repeated plain includes have identical inherited members. The
     // selected world keeps its own owner for generated paths. Hidden
     // types require per-owner validation even in unselected worlds.
-    let mut copies = ChunkSeq::with_capacity[u64](doc.scopes.len());
-    copies.resize(doc.scopes.len(), NONE);
+    let mut copies = ChunkSeq::with_capacity[Option[u64]](doc.scopes.len());
+    copies.resize(doc.scopes.len(), Option::None);
     for i in order {
         let members = scope(in doc, i).members;
-        if i != doc.selected && doc.hidden_types.is_empty() && members.end == members.pos +% 1 {
+        if Option::Some(i) != doc.selected
+            && doc.hidden_types.is_empty()
+            && members.end == members.pos +% 1
+        {
             let m = item(in doc, members.pos);
             if m.kind == INCLUDE && m.body.pos == m.body.end {
-                let prior = copies.try_get(m.target).unwrap_or(NONE);
-                if prior != NONE {
+                let target = target_of(m);
+                if let Option::Some(prior) = copies.try_get(target).unwrap_or(Option::None) {
                     let range = expansion.ranges.try_get(prior).unwrap_or(empty());
                     expansion.ranges.try_set(i, range);
                     continue;
                 }
-                copies.try_set(m.target, i);
+                copies.try_set(target, Option::Some(i));
             }
         }
         expand_scope(in b, inout doc, inout expansion, i, inout message);
@@ -1586,7 +1604,7 @@ fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> u64 eff [
     let mut value: u64 = 0;
     for i in part.pos..part.end {
         let d = widen_u64(b.try_get(i).unwrap_or(ZERO) -% ZERO);
-        check(value <= (NONE -% d) / RADIX);
+        check(value <= (u64::MAX -% d) / RADIX);
         value = value *% RADIX +% d;
     }
     value
@@ -1914,11 +1932,14 @@ fn resolve_uses(
                 duplicate_alias(in b, a.name, inout message);
             }
         }
-        let id = scope_id(in b, in doc, a.path);
-        if id == NONE {
-            let missing = MissingScope { source: a.owner, path: a.path, world: false };
-            missing_scope(in b, in doc, missing, in gated, inout message);
-        }
+        let id = match scope_id(in b, in doc, a.path) {
+            Option::Some(id) => id,
+            Option::None => {
+                let missing = MissingScope { source: a.owner, path: a.path, world: false };
+                missing_scope(in b, in doc, missing, in gated, inout message);
+                Fail::raise(PARSE)
+            },
+        };
         if a.owner != a.path.package {
             // A qualified file-level use names an interface. A
             // dependency world is selected by its full include path.
@@ -1937,7 +1958,7 @@ fn resolve_uses(
         }
         let source = scope(in doc, m.owner).package;
         let name = if uses { m.prefix } else { m.name };
-        let mut path = Path { package: m.target, name };
+        let mut path = Path { package: target_of(m), qualified: false, name };
         if path.package == source {
             for a in aliases {
                 if source == a.owner && same(in b, a.name, name) {
@@ -1950,7 +1971,7 @@ fn resolve_uses(
             edges.push(Edge { source, target: path.package });
         }
         m.target = scope_id(in b, in doc, path);
-        if m.target == NONE {
+        let Option::Some(target) = m.target else {
             // Resolve local names before linking packages, then report
             // missing dependencies before errors in the root package.
             let missing = MissingScope { source, path, world: m.kind == INCLUDE };
@@ -1964,8 +1985,8 @@ fn resolve_uses(
             }
             foreign = Option::Some(missing);
             continue;
-        }
-        let s = scope(in doc, m.target);
+        };
+        let s = scope(in doc, target);
         if s.world != (m.kind == INCLUDE) {
             message.extend(in "name `".as_bytes());
             message.extend(in b[name.pos..name.end]);
@@ -1977,13 +1998,13 @@ fn resolve_uses(
             Fail::raise(PARSE);
         }
         if uses {
-            dependencies.push(Edge { source: m.owner, target: m.target });
+            dependencies.push(Edge { source: m.owner, target });
             m.prefix = s.name;
         } else {
             m.name = s.name;
             if m.kind == INCLUDE {
                 includes = true;
-                dependencies.push(Edge { source: m.owner, target: m.target });
+                dependencies.push(Edge { source: m.owner, target });
             }
         }
         doc.items.try_set(i, m);
@@ -2013,17 +2034,18 @@ fn resolve_uses(
     }
 }
 
-fn document(in b: Slice[u8], current: u64, inout message: ChunkSeq[u8]) -> Document
+fn document(in b: Slice[u8], selector: bool, inout message: ChunkSeq[u8]) -> Document
     eff [Fail[u64]] {
     Document {
         expanded: ChunkSeq::new[MemberRef](),
         hidden_types: ChunkSeq::new[HiddenType](),
         packages: ChunkSeq::new[PackageName](),
-        current,
-        tokens: lex(in b, current == NONE, inout message),
+        current: ROOT_PACKAGE,
+        selector,
+        tokens: lex(in b, selector, inout message),
         items: ChunkSeq::new[Member](),
         scopes: ChunkSeq::new[Scope](),
-        selected: NONE,
+        selected: Option::None,
     }
 }
 
@@ -2035,39 +2057,48 @@ fn select_package(
     in spec: Slice[u8],
     p: PackageName,
     inout message: ChunkSeq[u8],
-) -> u64 eff [Fail[u64]] {
-    let mut fallback = NONE;
-    let mut second = NONE;
+) -> Option[u64] eff [Fail[u64]] {
+    let mut fallback: Option[u64] = Option::None;
+    let mut second: Option[u64] = Option::None;
     for i in 0..doc.packages.len() {
         let candidate = package_name(in doc, i);
         if same_text(in b, candidate.ns, in spec, p.ns)
             && same_text(in b, candidate.name, in spec, p.name)
         {
             if same_text(in b, candidate.version, in spec, p.version) {
-                return i;
+                return Option::Some(i);
             }
             // Resolver package keys sort by semantic version.
-            if fallback == NONE
-                || released(in b, candidate.release, package_name(in doc, fallback).release)
-            {
+            let newest = match fallback {
+                Option::Some(at) =>
+                    released(in b, candidate.release, package_name(in doc, at).release),
+                Option::None => true,
+            };
+            if newest {
                 second = fallback;
-                fallback = i;
-            } else if second == NONE
-                || released(in b, candidate.release, package_name(in doc, second).release)
-            {
-                second = i;
+                fallback = Option::Some(i);
+            } else {
+                let next = match second {
+                    Option::Some(at) =>
+                        released(in b, candidate.release, package_name(in doc, at).release),
+                    Option::None => true,
+                };
+                if next {
+                    second = Option::Some(i);
+                }
             }
         }
     }
-    if fallback == NONE || p.version.pos != p.version.end {
+    let unknown = fallback.is_none() || p.version.pos != p.version.end;
+    if unknown {
         message.extend(in "unknown package `".as_bytes());
         write_name(in spec, p, empty(), inout message);
         message.extend(in "`".as_bytes());
-        return NONE;
+        return Option::None;
     }
-    if second != NONE {
-        let left = package_name(in doc, fallback).version;
-        let right = package_name(in doc, second).version;
+    if let (Option::Some(first), Option::Some(other)) = (fallback, second) {
+        let left = package_name(in doc, first).version;
+        let right = package_name(in doc, other).version;
         message.extend(in "package name `".as_bytes());
         write_name(in spec, p, empty(), inout message);
         message.extend(in "` is available at both versions ".as_bytes());
@@ -2075,7 +2106,7 @@ fn select_package(
         message.extend(in " and ".as_bytes());
         message.extend(in b[right.pos..right.end]);
         message.extend(in " but which is not specified".as_bytes());
-        return NONE;
+        return Option::None;
     }
     fallback
 }
@@ -2129,12 +2160,12 @@ fn select_world(
     in world: Str,
     explicit: bool,
     inout message: ChunkSeq[u8],
-) -> u64 eff [Fail[u64]] {
+) -> Option[u64] eff [Fail[u64]] {
     let spec = world.as_bytes();
     let mut pkg = ROOT_PACKAGE;
     let mut name = empty();
     if explicit || spec.len() >= 1 {
-        let mut reader = document(in spec, NONE, inout message);
+        let mut reader = document(in spec, true, inout message);
         let mut c = Cursor { pos: 0, end: reader.tokens.len() };
         let parsed = handle Fail[u64] in {
             use_path(in spec, inout reader, inout c)
@@ -2146,45 +2177,54 @@ fn select_world(
             Option::Some(value) => value,
             Option::None => {
                 selector_error(in spec, in reader, inout message);
-                return NONE;
+                return Option::None;
             },
         };
         if c.pos != c.end {
             selector_error(in spec, in reader, inout message);
-            return NONE;
+            return Option::None;
         }
-        if path.package != NONE {
-            pkg = select_package(
+        if path.qualified {
+            let found = select_package(
                 in b,
                 in doc,
                 in spec,
                 package_name(in reader, path.package),
                 inout message,
             );
-            if pkg == NONE {
-                return NONE;
-            }
+            let Option::Some(found) = found else {
+                return Option::None;
+            };
+            pkg = found;
         }
         name = path.name;
     }
-    let mut selected = NONE;
+    let mut selected: Option[u64] = Option::None;
     for i in 0..doc.scopes.len() {
         let s = scope(in doc, i);
         if s.world
             && s.package == pkg
             && (name.pos == name.end || same_text(in b, s.name, in spec, name))
         {
-            if selected != NONE {
+            if selected.is_some() {
                 world_error(in b, in doc, pkg, in spec, name, true, inout message);
-                return NONE;
+                return Option::None;
             }
-            selected = i;
+            selected = Option::Some(i);
         }
     }
-    if selected == NONE {
+    if selected.is_none() {
         world_error(in b, in doc, pkg, in spec, name, false, inout message);
     }
     selected
+}
+
+// The world a parsed document selects.
+pub fn selected_world(in doc: Document) -> u64 eff [Fail[u64]] {
+    match doc.selected {
+        Option::Some(world) => world,
+        Option::None => Fail::raise(PARSE),
+    }
 }
 
 pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
@@ -2203,7 +2243,7 @@ pub fn parse_request(
     explicit: bool,
     inout message: ChunkSeq[u8],
 ) -> Document eff [Fail[u64]] {
-    let mut doc = document(in b, ROOT_PACKAGE, inout message);
+    let mut doc = document(in b, false, inout message);
     let mut c = Cursor { pos: 0, end: doc.tokens.len() };
     if c.end == 0 {
         missing_header(inout message);
@@ -2321,7 +2361,7 @@ pub fn parse_request(
             }
         }
         if !enabled {
-            gated.push(Path { package: doc.current, name });
+            gated.push(Path { package: doc.current, qualified: false, name });
             for i in pos..doc.items.len() {
                 let kind = item(in doc, i).kind;
                 if kind <= VARIANT || kind == ALIAS {
@@ -2355,11 +2395,11 @@ pub fn parse_request(
         select_world(in b, in doc, in world, explicit, inout selection)
     } with {
         return id => id,
-        raise(_, _) => NONE,
+        raise(_, _) => Option::None,
     };
     resolve_uses(in b, inout doc, in aliases.as_slice(), in gated.as_slice(), inout message);
     validate_package(in b, in doc, inout message);
-    if doc.selected == NONE {
+    if doc.selected.is_none() {
         swap(inout message, inout selection);
         return Fail::raise(WORLD);
     }
