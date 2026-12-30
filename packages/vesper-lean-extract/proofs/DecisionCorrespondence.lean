@@ -662,7 +662,8 @@ theorem released_handle_is_stale (w : «Vesper».«WheelCore») (index : UInt64)
     have inBounds : index.toNat * 8 + 6 < w.«e».size := by omega
     rw [words, at_setIfInBounds_ne _ _ _ _ (by omega), at_setIfInBounds_ne _ _ _ _ (by omega)]
     simp [«Vesper».«at», Id.run, pure, six, «Vesper».«Option::unwrap_or», inBounds]
-  simp [«Vesper».«WheelCore::check», Id.run, pure, capacity, live, freed]
+  simp [«Vesper».«WheelCore::check», «Vesper».«link_of», «Vesper».«Option::is_some», Id.run, pure,
+    capacity, live, freed]
 
 /-- A handle whose generation is not the entry's is rejected, so a released
 handle stays stale while the entry is reused. -/
