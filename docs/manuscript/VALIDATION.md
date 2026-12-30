@@ -68,6 +68,20 @@ a driver error. A second poll adds another task's byte. The first read
 must still fail with `EIO`. The second task must receive its own byte.
 The `read-crosses-poll` mutation removes the length check at enqueue.
 
+Build the replay with `VESPER build tests/executable/pulse-native -o REPLAY`
+and run `REPLAY`. Exit status 0 covers the five range cases in `batch_ranges`,
+the other scripted faults and [700 recorded sessions](../../tests/executable/pulse-native/data/runtime.golden).
+The range cases include an empty read at the end of a batch and an empty
+read starting past the end. Only the first is valid.
+
+To exercise the [Linux drivers](../../tests/executable/pulse-native-kernel/src/main.ves),
+run `VESPER build tests/executable/pulse-native-kernel -o KERNEL` and then
+`KERNEL`. The test requires writable temporary storage in `/tmp` and access to
+both `io_uring` and `epoll`. It opens each driver separately, reads from a
+file, the null device and a pipe, and cancels a pending read. Exit status 0
+requires both drivers to pass. A host that denies `io_uring` creation fails
+the first check.
+
 [The batch proofs](../../packages/vesper-pulse/ReadyBatches.lean) separate
 three questions. `poll_failure` preserves the events returned alongside a
 driver error. `isolated_read` checks the byte range against the original
@@ -275,7 +289,15 @@ Build [the format test](../../tests/executable/fiber-unwind-formats/src/main.ves
 
 The fiber’s own stack uses a separate byte copy. [`fiber_stack_read`](../../packages/vesper-fiber-abi/src/fibers.ves) checks the parked phase, the saved pointer’s bounds and the exact destination length. The [Windows copy routine](../../packages/vesper-fiber-stack/src-windows/lib.ves) requires [`ReadProcessMemory`](../../packages/vesper-fiber-stack/sys/fiber.vsys) to report success and the full requested byte count. On Unix the caller must supply a readable mapping for `bcopy`. Discard the buffer if `fiber_stack_read` returns `EINVAL`.
 
-`saved_bounds` rejects a wrapped stack top even if the wrapped address lies above zero. `windows_failure` proves that a failed or incomplete transfer yields no stack, whatever the buffer contains. With 3*n* + 8 units of fuel for an *n*-byte destination, `fiber_view` derives the reader’s word view from a byte-for-byte transfer. The foreign operation’s result and its agreement with memory remain assumptions. The [checkpoint reader](../../packages/vesper-chrono-activation/src/lib.ves) now uses one successful copy for both the stack shape and the saved image.
+`saved_bounds` rejects a wrapped stack top even if the wrapped address lies above zero. `windows_failure` proves that a failed or incomplete transfer yields no stack, whatever the buffer contains. With 3*n* + 8 units of fuel for an *n*-byte destination, `fiber_view` derives the reader’s word view from a byte-for-byte transfer. The foreign operation’s result and its agreement with memory remain assumptions. The [checkpoint reader](../../packages/vesper-chrono-activation/src/lib.ves) uses one successful copy for both the stack shape and the saved image.
+
+On Linux, build the [write tracking test](../../packages/vesper-chrono-activation-watch-check/src/main.ves)
+with `VESPER build packages/vesper-chrono-activation-watch-check -o WATCH`
+and run `WATCH`. It checks which stack pages each fiber writes between
+checkpoints. A pass prints `watched activation checkpoint checks passed`
+and exits with status 0. Status 77 means the test skipped the checks because
+it could not collect dirty pages. Check that the kernel and host policy
+allow asynchronous write protection with `userfaultfd`.
 
 Run the [fiber host replay](../../tests/executable/fiber-host/src/main.ves) with `vesper build tests/executable/fiber-host -o HOST` and then `HOST`. The replay checks that a created or exited fiber has no saved bytes. While the fiber is parked, one byte too few or too many must fail. An exact copy must agree byte for byte with independent word loads. The [short-buffer mutation](../../tests/executable/fiber-host/mutants.json) removes the lower length bound and must make the replay fail.
 
