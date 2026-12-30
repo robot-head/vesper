@@ -80,8 +80,9 @@ path alongside real Linux UDP with IPv4 and IPv6.
 ## XDP redirect
 
 `@vesper/warp-xdp-redirect` loads the program that feeds a live socket. Call
-`xdp_redirect_udp(socket.fd, ifindex, queue, port)` with the descriptor and
-the interface index of a bound socket. It creates an `XSKMAP` with one
+`xdp_redirect_udp(fd, ifindex, queue, port)` with the interface index of a
+bound socket and its descriptor, the `fd` inside `Option::Some` of
+`socket.fd` (a replay socket has none). It creates an `XSKMAP` with one
 entry, stores the socket in it, loads an XDP program through `bpf(2)` and
 attaches it to the interface in generic (skb) mode through a BPF link.
 Queue 0 is the only queue it serves. The program redirects unfragmented
