@@ -17,8 +17,9 @@
 // relation table holds the pair of data variables, egglog's
 // `(disjoint p q)`).
 
-use self::ids::{Ids, ids_empty, ids_get, ids_set};
 use self::util::{filled_u32, i64_at, mix, u32_at, u8_at};
+
+const NONE: u32 = 4294967295;
 
 // Pattern node kinds.
 const P_VAR: u8 = 0;
@@ -34,12 +35,10 @@ const I_COMPARE: u32 = 2;
 const B_CONST: u32 = 0;
 const B_BIND: u32 = 1;
 const B_SAME: u32 = 2;
-// What a rule asks of a match before it applies.
-pub enum RuleGuard: u8 {
-    Unguarded = 0,
-    Total = 1,
-    Related = 2,
-}
+// Guards.
+pub const G_NONE: u8 = 0;
+pub const G_TOTAL: u8 = 1;
+pub const G_REL: u8 = 2;
 
 pub struct Rules {
     // Pattern nodes of every side of every rule; children are absolute
@@ -354,14 +353,19 @@ impl Rules {
     // The number of distinct class variables under pattern node `node` not yet
     // bound, and the subtree's e-node count (egg's `free_vars` and
     // `subtree_size`).
-    fn free_and_size(in self, node: u32, in bound: Ids, inout seen: ChunkSeq[u8]) -> (u64, u64) {
+    fn free_and_size(
+        in self,
+        node: u32,
+        in bound: ChunkSeq[u32],
+        inout seen: ChunkSeq[u8],
+    ) -> (u64, u64) {
         if u8_at(in self.pattern_kind, widen_u64(node)) == P_VAR {
             let var = widen_u64(u32_at(in self.pattern_operand, widen_u64(node)));
             if u8_at(in seen, var) != 0 {
                 return (0, 0);
             }
             seen.try_set(var, 1);
-            if ids_get(in bound, var).is_none() {
+            if u32_at(in bound, var) == NONE {
                 return (1, 0);
             }
             return (0, 0);
@@ -419,7 +423,7 @@ impl Rules {
     // either optimizer has two pending nodes at once.
     fn compile(inout self, start: u32, node_count: u32, var_count: u32, data_var_count: u32) {
         let first_instr = wrapping_u32(self.code.len() / 6);
-        let mut bound = ids_empty(widen_u64(var_count));
+        let mut bound = filled_u32(widen_u64(var_count), NONE);
         let mut data_bound: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](widen_u64(data_var_count));
         data_bound.resize(widen_u64(data_var_count), 0);
         let mut queue = CompileQueue {
@@ -430,7 +434,7 @@ impl Rules {
         let mut next_out: u32 = 1;
         // add_todo(root, reg 0)
         if u8_at(in self.pattern_kind, widen_u64(root)) == P_VAR {
-            ids_set(inout bound, widen_u64(u32_at(in self.pattern_operand, widen_u64(root))), 0);
+            bound.try_set(widen_u64(u32_at(in self.pattern_operand, widen_u64(root))), 0);
         } else {
             queue.nodes.push(root);
             queue.registers.push(0);
@@ -503,11 +507,11 @@ impl Rules {
                 let child_reg = r#out +% wrapping_u32(child_slot);
                 if u8_at(in self.pattern_kind, widen_u64(child)) == P_VAR {
                     let var = widen_u64(u32_at(in self.pattern_operand, widen_u64(child)));
-                    match ids_get(in bound, var) {
-                        Option::Some(bound_reg) => {
-                            self.emit(I_COMPARE, child_reg, bound_reg, 0, 0, 0, 0);
-                        },
-                        Option::None => ids_set(inout bound, var, child_reg),
+                    let bound_reg = u32_at(in bound, var);
+                    if bound_reg == NONE {
+                        bound.try_set(var, child_reg);
+                    } else {
+                        self.emit(I_COMPARE, child_reg, bound_reg, 0, 0, 0, 0);
                     }
                 } else {
                     queue.nodes.push(child);
@@ -519,11 +523,9 @@ impl Rules {
         self.prog_start.push(first_instr);
         self.prog_len.push(instr_count);
         self.var_reg_start.push(wrapping_u32(self.var_regs.len()));
-        // A variable the left side skips reads one past the registers, as 0.
         for var in 0..widen_u64(var_count) {
-            self.var_regs.push(ids_get(in bound, var).unwrap_or(next_out));
+            self.var_regs.push(u32_at(in bound, var));
         }
-
         self.reg_count.push(next_out);
     }
 

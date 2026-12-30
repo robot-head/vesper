@@ -16,19 +16,9 @@
 // a block egglog would refuse (a state read before it is defined, or a token
 // defined twice; the e-graph lane's `egraph_memory` check).
 
-use @vesper/check-data::id_slots::{
-    IdSlots,
-    clear_id,
-    empty_ids,
-    grow_ids,
-    id_at,
-    id_count,
-    push_id,
-    set_id,
-};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::TyPass;
-use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, u32_at, w};
+use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, w};
 use @vesper/egraph::{V_BARRIER, V_READ, V_REF, V_START, V_WRITE, memory_arity, memory_rules};
 use @vesper/egraph::graph::{EGraph, egraph_new};
 use @vesper/egraph::rules::Rules;
@@ -39,6 +29,7 @@ use self::view::{
     C_SCALAR,
     FIELD_SEPARATOR,
     FnView,
+    at32,
     block_entry,
     block_params_at,
     class_of,
@@ -48,8 +39,8 @@ use self::view::{
     resolve,
 };
 
+const NONE: u32 = 4294967295;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
-@allow(adhoc_sentinel_protocol, reason = "value of the stage2_heap_mark intrinsic")
 const NO_HEAP_MARK: u64 = 0;
 
 // ir_opt's `(run 12)`.
@@ -58,25 +49,28 @@ const ROUNDS: u64 = 12;
 // egglog refuses a token past this (the e-graph lane's bound).
 const TOKEN_CAP: u64 = 16777216;
 
-// How forwarding a block, or a program, ended.
-pub enum Forwarding: u8 {
-    Forwarded = 0,
-    // "read lacks state evidence"
-    MissingState = 1,
-    // "effect equality saturation: ..." (egglog refuses the block's program)
-    BadState = 2,
-}
+pub const S_OK: u8 = 0;
+// "read lacks state evidence"
+pub const S_NO_TOKEN: u8 = 1;
+// "effect equality saturation: ..." (egglog refuses the block's program)
+pub const S_BAD_STATE: u8 = 2;
 
-fn set_token(inout s: IdSlots, t: u64, id: u32) -> bool {
+fn set_token(inout s: ChunkSeq[u32], t: u64, id: u32) -> bool {
     if t >= TOKEN_CAP {
         return false;
     }
-    grow_ids(inout s, inc(t));
-    if id_at(in s, t).is_some() {
+    if s.len() <= t {
+        s.resize(inc(t), NONE);
+    }
+    if at32(in s, t) != NONE {
         return false;
     }
-    set_id(inout s, t, id);
+    s.try_set(t, id);
     true
+}
+
+fn token(in s: ChunkSeq[u32], t: u64) -> u32 {
+    at32(in s, t)
 }
 
 fn is_scalar(in cls: ChunkSeq[u8], ty: u32) -> bool {
@@ -86,8 +80,8 @@ fn is_scalar(in cls: ChunkSeq[u8], ty: u32) -> bool {
 // The scratch state one function's blocks share.
 pub struct Scratch {
     places: ChunkSeq[u32],
-    isym: IdSlots,
-    tokens: IdSlots,
+    isym: ChunkSeq[u32],
+    tokens: ChunkSeq[u32],
     prior: ChunkSeq[u32],
     qd: ChunkSeq[u32],
     // Per query, how many earlier scalars there were and the type it reads.
@@ -95,21 +89,21 @@ pub struct Scratch {
     qt: ChunkSeq[u32],
     // The first earlier scalar of each type in each class: a list per class
     // of positions in `prior`, and the classes that have one.
-    class_first: IdSlots,
-    class_next: IdSlots,
+    class_first: ChunkSeq[u32],
+    class_next: ChunkSeq[u32],
     classes: ChunkSeq[u32],
     // place texts
     pn: Names,
     buf: ChunkSeq[u8],
     // place symbol -> the block's place index
-    pidx: IdSlots,
+    pidx: ChunkSeq[u32],
     // name symbol -> 1 for the function's locals
     lmark: ChunkSeq[u8],
     // The block's places by the local they start with: the root symbol of
     // each place, the last place of each root and the one before each place.
     roots: ChunkSeq[u32],
-    last_of_root: IdSlots,
-    same_root: IdSlots,
+    last_of_root: ChunkSeq[u32],
+    same_root: ChunkSeq[u32],
 }
 
 pub fn scratch_new(names_len: u64) -> Scratch {
@@ -117,21 +111,21 @@ pub fn scratch_new(names_len: u64) -> Scratch {
     lmark.resize(names_len, 0);
     Scratch {
         places: ChunkSeq::new[u32](),
-        isym: empty_ids(0),
-        tokens: empty_ids(0),
+        isym: ChunkSeq::new[u32](),
+        tokens: ChunkSeq::new[u32](),
         prior: ChunkSeq::new[u32](),
         qd: ChunkSeq::new[u32](),
         qs: ChunkSeq::new[u64](),
         qt: ChunkSeq::new[u32](),
-        class_first: empty_ids(0),
-        class_next: empty_ids(0),
+        class_first: ChunkSeq::new[u32](),
+        class_next: ChunkSeq::new[u32](),
         classes: ChunkSeq::new[u32](),
         pn: names_new(),
         buf: ChunkSeq::new[u8](),
-        pidx: empty_ids(0),
+        pidx: ChunkSeq::new[u32](),
         roots: ChunkSeq::new[u32](),
-        last_of_root: empty_ids(0),
-        same_root: empty_ids(0),
+        last_of_root: ChunkSeq::new[u32](),
+        same_root: ChunkSeq::new[u32](),
         lmark,
     }
 }
@@ -152,13 +146,13 @@ fn forward_block(
     in v: FnView,
     inout sc: Scratch,
     bk: BlockRow,
-    inout aliases: IdSlots,
+    inout aliases: ChunkSeq[u32],
 ) -> (u8, u64) {
     sc.places.clear();
-    sc.isym = empty_ids(0);
+    sc.isym.clear();
     for k in 0..bk.ic {
         let i = p.inst(add(bk.i0, k));
-        let mut s: Option[u32] = Option::None;
+        let mut s: u32 = NONE;
         let mut creates = true;
         if i.op == Op::Read {
             let local = is_local(in sc, n32(p.op(i.a)));
@@ -171,73 +165,58 @@ fn forward_block(
         } else if i.op == Op::Write || i.op == Op::Bind {
             s = place_text(in p, in names, inout sc.pn, inout sc.buf, i);
         }
-        push_id(inout sc.isym, s);
-        match s {
-            Option::Some(place) => if creates {
-                if w(place) >= id_count(in sc.pidx) {
-                    grow_ids(inout sc.pidx, sc.pn.len());
-                }
-                if id_at(in sc.pidx, w(place)).is_none() {
-                    set_id(inout sc.pidx, w(place), n32(sc.places.len()));
-                    sc.places.push(place);
-                }
-            },
-            Option::None => {},
+        sc.isym.push(s);
+        if s != NONE && creates {
+            if w(s) >= sc.pidx.len() {
+                sc.pidx.resize(sc.pn.len(), NONE);
+            }
+            if at32(in sc.pidx, w(s)) == NONE {
+                sc.pidx.try_set(w(s), n32(sc.places.len()));
+                sc.places.push(s);
+            }
         }
     }
     let r = forward_places(in p, in names, in cls, in v, inout sc, bk, inout aliases);
     for k in 0..sc.places.len() {
-        clear_id(inout sc.pidx, w(u32_at(in sc.places, k)));
+        sc.pidx.try_set(w(at32(in sc.places, k)), NONE);
     }
     r
 }
 
-fn place_index(in sc: Scratch, s: Option[u32]) -> Option[u32] {
-    match s {
-        Option::Some(place) => id_at(in sc.pidx, w(place)),
-        Option::None => Option::None,
+fn place_index(in sc: Scratch, s: u32) -> u32 {
+    if s == NONE {
+        return NONE;
     }
+    at32(in sc.pidx, w(s))
 }
 
 // Lists, for each class an earlier scalar is in, the first one of each type.
 fn index_classes(inout sc: Scratch, in g: EGraph, in v: FnView) {
     sc.classes.clear();
-    sc.class_next = empty_ids(0);
+    sc.class_next.clear();
     for k in 0..sc.prior.len() {
-        let c = u32_at(in sc.prior, k);
-        push_id(inout sc.class_next, Option::None);
-        let class = match g.lookup(V_REF, wrapping_i64(w(c)), 0, 0) {
-            Option::Some(found) => found,
-            Option::None => continue,
-        };
-        if first_of_type(in sc, in v, class, v.vtype(w(c))).is_some() {
+        let c = at32(in sc.prior, k);
+        sc.class_next.push(NONE);
+        let class = g.lookup(V_REF, wrapping_i64(w(c)), 0, 0);
+        if class == NONE || first_of_type(in sc, in v, class, v.vtype(w(c))) != NONE {
             continue;
         }
-        grow_ids(inout sc.class_first, inc(w(class)));
-        match id_at(in sc.class_first, w(class)) {
-            Option::Some(next) => set_id(inout sc.class_next, k, next),
-            Option::None => {},
+        if w(class) >= sc.class_first.len() {
+            sc.class_first.resize(inc(w(class)), NONE);
         }
-        set_id(inout sc.class_first, w(class), n32(k));
+        sc.class_next.try_set(k, at32(in sc.class_first, w(class)));
+        sc.class_first.try_set(w(class), n32(k));
         sc.classes.push(class);
     }
 }
 
 // The position in `prior` of the first scalar of type `ty` in `class`.
-fn first_of_type(in sc: Scratch, in v: FnView, class: u32, ty: Option[u32]) -> Option[u32] {
-    let mut next = id_at(in sc.class_first, w(class));
-    loop {
-        match next {
-            Option::Some(j) => {
-                if v.vtype(w(u32_at(in sc.prior, w(j)))) == ty {
-                    break;
-                }
-                next = id_at(in sc.class_next, w(j));
-            },
-            Option::None => break,
-        }
+fn first_of_type(in sc: Scratch, in v: FnView, class: u32, ty: u32) -> u32 {
+    let mut j = at32(in sc.class_first, w(class));
+    while j != NONE && v.vtype(w(at32(in sc.prior, w(j)))) != ty {
+        j = at32(in sc.class_next, w(j));
     }
-    next
+    j
 }
 
 // Tells `rules` which of the block's places do not overlap. Places that start
@@ -249,34 +228,29 @@ fn relate_places(
     inout rules: Rules,
 ) {
     sc.roots.clear();
-    sc.same_root = empty_ids(0);
+    sc.same_root.clear();
     for a in 0..places.len() {
-        let place = u32_at(in places, a);
+        let place = at32(in places, a);
         let root = place_root(inout sc.pn, inout sc.buf, place);
         rules.rel_group_push(root);
         sc.roots.push(root);
-        if w(root) >= id_count(in sc.last_of_root) {
-            grow_ids(inout sc.last_of_root, sc.pn.len());
+        if w(root) >= sc.last_of_root.len() {
+            sc.last_of_root.resize(sc.pn.len(), NONE);
         }
-        let previous = id_at(in sc.last_of_root, w(root));
-        let mut next = previous;
-        loop {
-            match next {
-                Option::Some(b) => {
-                    if !overlaps(in sc.pn, place, u32_at(in places, w(b))) {
-                        rules.rel_add(wrapping_i64(a), wrapping_i64(w(b)));
-                        rules.rel_add(wrapping_i64(w(b)), wrapping_i64(a));
-                    }
-                    next = id_at(in sc.same_root, w(b));
-                },
-                Option::None => break,
+        let previous = at32(in sc.last_of_root, w(root));
+        let mut b = previous;
+        while b != NONE {
+            if !overlaps(in sc.pn, place, at32(in places, w(b))) {
+                rules.rel_add(wrapping_i64(a), wrapping_i64(w(b)));
+                rules.rel_add(wrapping_i64(w(b)), wrapping_i64(a));
             }
+            b = at32(in sc.same_root, w(b));
         }
-        push_id(inout sc.same_root, previous);
-        set_id(inout sc.last_of_root, w(root), n32(a));
+        sc.same_root.push(previous);
+        sc.last_of_root.try_set(w(root), n32(a));
     }
     for a in 0..sc.roots.len() {
-        clear_id(inout sc.last_of_root, w(u32_at(in sc.roots, a)));
+        sc.last_of_root.try_set(w(at32(in sc.roots, a)), NONE);
     }
 }
 
@@ -300,14 +274,14 @@ fn forward_places(
     in v: FnView,
     inout sc: Scratch,
     bk: BlockRow,
-    inout aliases: IdSlots,
+    inout aliases: ChunkSeq[u32],
 ) -> (u8, u64) {
     let mut rules = memory_rules();
     let np = sc.places.len();
     relate_places(inout sc, in sc.places, inout rules);
     let arity = memory_arity();
     let mut g = egraph_new(in arity);
-    sc.tokens = empty_ids(0);
+    sc.tokens.clear();
     let mut bad = false;
     let entry = block_entry(in p, bk);
     let st = g.add(V_START, wrapping_i64(entry), 0, 0);
@@ -319,7 +293,7 @@ fn forward_places(
     let npar = p.op(pa);
     for k in 0..npar {
         let x = n32(p.op(add(inc(pa), k)));
-        if v.value_class(in cls, w(x)) == C_SCALAR {
+        if is_scalar(in cls, v.vtype(w(x))) {
             sc.prior.push(x);
         }
     }
@@ -329,71 +303,57 @@ fn forward_places(
     sc.qt.clear();
     for k in 0..bk.ic {
         let i = p.inst(add(bk.i0, k));
-        let s = id_at(in sc.isym, k);
+        let s = at32(in sc.isym, k);
         if i.op == Op::Read && p.op(add(i.a, 2)) == TyPass::Sink && is_scalar(in cls, i.ty) {
-            match place_index(in sc, s) {
-                Option::Some(pi) => {
-                    if i.has_token == 0 {
-                        return (Forwarding::MissingState, 0);
-                    }
-                    match id_at(in sc.tokens, i.tin) {
-                        Option::Some(t) => {
-                            let x = g.add(V_REF, wrapping_i64(w(i.dest)), 0, 0);
-                            let rd = g.add(V_READ, wrapping_i64(w(pi)), t, 0);
-                            g.union(x, rd);
-                        },
-                        Option::None => {
-                            bad = true;
-                        },
-                    }
-                    sc.qd.push(i.dest);
-                    sc.qs.push(sc.prior.len());
-                    sc.qt.push(i.ty);
-                },
-                Option::None => {},
+            let pi = place_index(in sc, s);
+            if pi != NONE {
+                if i.has_token == 0 {
+                    return (S_NO_TOKEN, 0);
+                }
+                let t = token(in sc.tokens, i.tin);
+                if t == NONE {
+                    bad = true;
+                } else {
+                    let x = g.add(V_REF, wrapping_i64(w(i.dest)), 0, 0);
+                    let rd = g.add(V_READ, wrapping_i64(w(pi)), t, 0);
+                    g.union(x, rd);
+                }
+                sc.qd.push(i.dest);
+                sc.qs.push(sc.prior.len());
+                sc.qt.push(i.ty);
             }
         }
         if i.has_token != 0 && i.tin != i.tout {
-            // (place index, value) of a forwarding write
-            let mut write: Option[(u32, u64)] = Option::None;
+            // (place index, value) of a forwarding write, or NONE
+            let mut wp: u32 = NONE;
+            let mut wv: u64 = 0;
             if i.op == Op::Write {
                 let value = p.op(add(i.a, 2));
                 let is_eq = names.spells(n32(p.op(inc(i.a))), in "=".as_bytes());
-                if is_eq && v.value_class(in cls, value) == C_SCALAR {
-                    match place_index(in sc, s) {
-                        Option::Some(place) => {
-                            write = Option::Some((place, value));
-                        },
-                        Option::None => {},
-                    }
+                if is_eq && is_scalar(in cls, v.vtype(value)) {
+                    wp = place_index(in sc, s);
+                    wv = value;
                 }
             } else if i.op == Op::Bind && p.op(inc(i.a)) == Pat::Bind {
                 let value = p.op(i.a);
-                if v.value_class(in cls, value) == C_SCALAR {
-                    match place_index(in sc, s) {
-                        Option::Some(place) => {
-                            write = Option::Some((place, value));
-                        },
-                        Option::None => {},
-                    }
+                if is_scalar(in cls, v.vtype(value)) {
+                    wp = place_index(in sc, s);
+                    wv = value;
                 }
             }
-            match id_at(in sc.tokens, i.tin) {
-                Option::Some(t) => {
-                    let x = match write {
-                        Option::Some((place, value)) => {
-                            let vr = g.add(V_REF, wrapping_i64(value), 0, 0);
-                            g.add(V_WRITE, wrapping_i64(w(place)), t, vr)
-                        },
-                        Option::None => g.add(V_BARRIER, wrapping_i64(w(i.dest)), t, 0),
-                    };
-                    if !set_token(inout sc.tokens, i.tout, x) {
-                        bad = true;
-                    }
-                },
-                Option::None => {
+            let t = token(in sc.tokens, i.tin);
+            if t == NONE {
+                bad = true;
+            } else {
+                let x = if wp != NONE {
+                    let vr = g.add(V_REF, wrapping_i64(wv), 0, 0);
+                    g.add(V_WRITE, wrapping_i64(w(wp)), t, vr)
+                } else {
+                    g.add(V_BARRIER, wrapping_i64(w(i.dest)), t, 0)
+                };
+                if !set_token(inout sc.tokens, i.tout, x) {
                     bad = true;
-                },
+                }
             }
         }
         if is_scalar(in cls, i.ty) {
@@ -401,44 +361,43 @@ fn forward_places(
         }
     }
     if sc.qd.is_empty() {
-        return (Forwarding::Forwarded, 0);
+        return (S_OK, 0);
     }
     if bad {
-        return (Forwarding::BadState, 0);
+        return (S_BAD_STATE, 0);
     }
     let r = run_rounds(inout g, in rules, ROUNDS);
     index_classes(inout sc, in g, in v);
     let mut count: u64 = 0;
     for q in 0..sc.qd.len() {
-        let dest = u32_at(in sc.qd, q);
-        let root = match g.lookup(V_REF, wrapping_i64(w(dest)), 0, 0) {
-            Option::Some(found) => found,
-            Option::None => continue,
-        };
-
+        let dest = at32(in sc.qd, q);
+        let root = g.lookup(V_REF, wrapping_i64(w(dest)), 0, 0);
+        if root == NONE {
+            continue;
+        }
         let window = sc.qs.try_get(q).unwrap_or(0);
-        match first_of_type(in sc, in v, root, Option::Some(u32_at(in sc.qt, q))) {
-            Option::Some(j) => if w(j) < window {
-                let c = u32_at(in sc.prior, w(j));
-                grow_ids(inout aliases, inc(w(dest)));
-                let to = resolve(in aliases, c);
-                set_id(inout aliases, w(dest), to);
-                count = inc(count);
-            },
-            Option::None => {},
+        let j = first_of_type(in sc, in v, root, at32(in sc.qt, q));
+        if j != NONE && w(j) < window {
+            let c = at32(in sc.prior, w(j));
+            if w(dest) >= aliases.len() {
+                aliases.resize(inc(w(dest)), NONE);
+            }
+            let to = resolve(in aliases, c);
+            aliases.try_set(w(dest), to);
+            count = inc(count);
         }
     }
     for k in 0..sc.classes.len() {
-        clear_id(inout sc.class_first, w(u32_at(in sc.classes, k)));
+        sc.class_first.try_set(w(at32(in sc.classes, k)), NONE);
     }
-    (Forwarding::Forwarded, count)
+    (S_OK, count)
 }
 
 // Drops the replaced reads and resolves every operand and terminator value
 // through the aliases (src/ir_opt.rs `operands`: every value operand but a
 // handler without state). `orig` (instruction row -> input row) is
 // compacted with the rows.
-fn rewrite(inout p: Program, f: FnRow, in aliases: IdSlots, inout orig: ChunkSeq[u64]) {
+fn rewrite(inout p: Program, f: FnRow, in aliases: ChunkSeq[u32], inout orig: ChunkSeq[u64]) {
     for bi in 0..f.bc {
         let b = add(f.b0, bi);
         let bk = p.block(b);
@@ -446,7 +405,7 @@ fn rewrite(inout p: Program, f: FnRow, in aliases: IdSlots, inout orig: ChunkSeq
         for k in 0..bk.ic {
             let at = add(bk.i0, k);
             let i = p.inst(at);
-            if id_at(in aliases, w(i.dest)).is_some() {
+            if at32(in aliases, w(i.dest)) != NONE {
                 continue;
             }
             for j in 0..i.n {
@@ -521,9 +480,10 @@ pub fn forward_program_kept(
         let f = p.function(fi);
         let v = fn_view(in p, f);
         for k in 0..v.locals.len() {
-            sc.lmark.try_set(w(u32_at(in v.locals, k)), 1);
+            sc.lmark.try_set(w(at32(in v.locals, k)), 1);
         }
-        let mut aliases = empty_ids(v.next_value);
+        let mut aliases: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](v.next_value);
+        aliases.resize(v.next_value, NONE);
         let mut found: u64 = 0;
         for bi in 0..f.bc {
             if !kept_block(in keep.as_slice(), add(f.b0, bi)) {
@@ -531,13 +491,13 @@ pub fn forward_program_kept(
             }
             let bk = p.block(add(f.b0, bi));
             let (st, n) = forward_block(in p, in names, in cls, in v, inout sc, bk, inout aliases);
-            if st != Forwarding::Forwarded {
+            if st != S_OK {
                 return (st, 0);
             }
             found = add(found, n);
         }
         for k in 0..v.locals.len() {
-            sc.lmark.try_set(w(u32_at(in v.locals, k)), 0);
+            sc.lmark.try_set(w(at32(in v.locals, k)), 0);
         }
         let before_rewrite = stage2_heap_mark();
         if found != 0 {
@@ -557,25 +517,25 @@ pub fn forward_program_kept(
             stage2_heap_reset(base);
             sc = Scratch {
                 places: ChunkSeq::new[u32](),
-                isym: empty_ids(0),
-                tokens: empty_ids(0),
+                isym: ChunkSeq::new[u32](),
+                tokens: ChunkSeq::new[u32](),
                 prior: ChunkSeq::new[u32](),
                 qd: ChunkSeq::new[u32](),
                 qs: ChunkSeq::new[u64](),
                 qt: ChunkSeq::new[u32](),
-                class_first: empty_ids(0),
-                class_next: empty_ids(0),
+                class_first: ChunkSeq::new[u32](),
+                class_next: ChunkSeq::new[u32](),
                 classes: ChunkSeq::new[u32](),
 
                 pn: names_new(),
                 buf: ChunkSeq::new[u8](),
-                pidx: empty_ids(0),
+                pidx: ChunkSeq::new[u32](),
                 lmark: marks,
                 roots: ChunkSeq::new[u32](),
-                last_of_root: empty_ids(0),
-                same_root: empty_ids(0),
+                last_of_root: ChunkSeq::new[u32](),
+                same_root: ChunkSeq::new[u32](),
             };
         }
     }
-    (Forwarding::Forwarded, total)
+    (S_OK, total)
 }

@@ -23,8 +23,9 @@
 // What is not kept is the iteration order of egg's `classes` hash map:
 // here classes are visited in ascending id order. See the README.
 
-use self::ids::{Ids, ids_get, ids_new, ids_push_empty, ids_set};
 use self::util::{filled_u32, i64_at, mix, u32_at, u64_at, u8_at};
+
+const NONE: u32 = 4294967295;
 
 pub struct EGraph {
     // The language: the arity (0, 1 or 2) of each operator.
@@ -39,12 +40,12 @@ pub struct EGraph {
     // Per class root: its parent list (length, first and last cell) and
     // whether it holds a leaf (an arity-0 e-node).
     parent_len: ChunkSeq[u32],
-    parent_head: Ids,
-    parent_tail: Ids,
+    parent_head: ChunkSeq[u32],
+    parent_tail: ChunkSeq[u32],
     holds_leaf: ChunkSeq[u8],
     // Parent list cells.
     cell_parent: ChunkSeq[u32],
-    cell_next: Ids,
+    cell_next: ChunkSeq[u32],
     // The hash-cons: canonical e-node keys and the id each maps to.
     memo_op: ChunkSeq[u32],
     memo_data: ChunkSeq[i64],
@@ -84,11 +85,11 @@ pub fn egraph_new(in arities: ChunkSeq[u8]) -> EGraph {
         orig_child1: ChunkSeq::new[u32](),
         parent: ChunkSeq::new[u32](),
         parent_len: ChunkSeq::new[u32](),
-        parent_head: ids_new(),
-        parent_tail: ids_new(),
+        parent_head: ChunkSeq::new[u32](),
+        parent_tail: ChunkSeq::new[u32](),
         holds_leaf: ChunkSeq::new[u8](),
         cell_parent: ChunkSeq::new[u32](),
-        cell_next: ids_new(),
+        cell_next: ChunkSeq::new[u32](),
         memo_op: ChunkSeq::new[u32](),
         memo_data: ChunkSeq::new[i64](),
         memo_child0: ChunkSeq::new[u32](),
@@ -283,20 +284,12 @@ impl EGraph {
         u8_at(in self.holds_leaf, widen_u64(root)) != 0
     }
 
-    // The slot of a key, and its key index if the key is there.
-    fn slot_of(
-        in self,
-        hash: u64,
-        op: u32,
-        data: i64,
-        child0: u32,
-        child1: u32,
-    ) -> (u64, Option[u32]) {
+    fn slot_of(in self, hash: u64, op: u32, data: i64, child0: u32, child1: u32) -> (u64, u32) {
         let mut at = hash & self.slot_mask;
         loop {
             let slot = u32_at(in self.slots, at);
             if slot == 0 {
-                return (at, Option::None);
+                return (at, NONE);
             }
             let key = widen_u64(slot -% 1);
             if u64_at(in self.memo_hash, key) == hash
@@ -305,7 +298,7 @@ impl EGraph {
                 && u32_at(in self.memo_child0, key) == child0
                 && u32_at(in self.memo_child1, key) == child1
             {
-                return (at, Option::Some(wrapping_u32(key)));
+                return (at, wrapping_u32(key));
             }
             at = (at +% 1) & self.slot_mask;
         }
@@ -329,35 +322,26 @@ impl EGraph {
         self.slot_mask = mask;
     }
 
-    // The id the hash-cons maps a canonical e-node to, if it maps one.
-    pub fn memo_get(in self, op: u32, data: i64, child0: u32, child1: u32) -> Option[u32] {
+    // The id the hash-cons maps a canonical e-node to, or NONE.
+    pub fn memo_get(in self, op: u32, data: i64, child0: u32, child1: u32) -> u32 {
         let hash = mix(op, data, child0, child1);
         let (_at, key) = self.slot_of(hash, op, data, child0, child1);
-        match key {
-            Option::Some(found) => Option::Some(u32_at(in self.memo_id, widen_u64(found))),
-            Option::None => Option::None,
+        if key == NONE {
+            NONE
+        } else {
+            u32_at(in self.memo_id, widen_u64(key))
         }
     }
 
     // egg's `memo.insert`: maps the key to `id` and returns the id it
-    // mapped to before, if any.
-    fn memo_insert(
-        inout self,
-        op: u32,
-        data: i64,
-        child0: u32,
-        child1: u32,
-        id: u32,
-    ) -> Option[u32] {
+    // mapped to before, or NONE.
+    fn memo_insert(inout self, op: u32, data: i64, child0: u32, child1: u32, id: u32) -> u32 {
         let hash = mix(op, data, child0, child1);
         let (at, key) = self.slot_of(hash, op, data, child0, child1);
-        match key {
-            Option::Some(found) => {
-                let old_id = u32_at(in self.memo_id, widen_u64(found));
-                self.memo_id.try_set(widen_u64(found), id);
-                return Option::Some(old_id);
-            },
-            Option::None => {},
+        if key != NONE {
+            let old_id = u32_at(in self.memo_id, widen_u64(key));
+            self.memo_id.try_set(widen_u64(key), id);
+            return old_id;
         }
         let key_count = self.memo_id.len();
         self.memo_op.push(op);
@@ -370,7 +354,7 @@ impl EGraph {
         if ((key_count +% 1) *% 2) > self.slot_mask {
             self.memo_grow();
         }
-        Option::None
+        NONE
     }
 
     fn push_parent(
@@ -380,13 +364,15 @@ impl EGraph {
     ) {
         let cell = wrapping_u32(self.cell_parent.len());
         self.cell_parent.push(id);
-        ids_push_empty(inout self.cell_next);
+        self.cell_next.push(NONE);
         let root_index = widen_u64(root);
-        match ids_get(in self.parent_tail, root_index) {
-            Option::Some(tail) => ids_set(inout self.cell_next, widen_u64(tail), cell),
-            Option::None => ids_set(inout self.parent_head, root_index, cell),
+        let tail = u32_at(in self.parent_tail, root_index);
+        if tail == NONE {
+            self.parent_head.try_set(root_index, cell);
+        } else {
+            self.cell_next.try_set(widen_u64(tail), cell);
         }
-        ids_set(inout self.parent_tail, root_index, cell);
+        self.parent_tail.try_set(root_index, cell);
         self.parent_len.try_set(root_index, u32_at(in self.parent_len, root_index) +% 1);
     }
 
@@ -406,8 +392,8 @@ impl EGraph {
         self.orig_child0.push(orig_child0);
         self.orig_child1.push(orig_child1);
         self.parent_len.push(0);
-        ids_push_empty(inout self.parent_head);
-        ids_push_empty(inout self.parent_tail);
+        self.parent_head.push(NONE);
+        self.parent_tail.push(NONE);
         let arity = self.arity_of(op);
         if arity == 0 {
             self.holds_leaf.push(1);
@@ -449,10 +435,11 @@ impl EGraph {
         } else {
             0
         };
-        match self.memo_get(op, data, child0, child1) {
-            Option::Some(existing) => existing,
-            Option::None => self.make_class(op, data, child0, child1, orig_child0, orig_child1),
+        let existing = self.memo_get(op, data, child0, child1);
+        if existing != NONE {
+            return existing;
         }
+        self.make_class(op, data, child0, child1, orig_child0, orig_child1)
     }
 
     // egg's `add`: the canonical class of the e-node.
@@ -461,16 +448,14 @@ impl EGraph {
         self.find(id)
     }
 
-    // The canonical class of an e-node, if it is already in the graph (egg's
+    // The canonical class of an e-node already in the graph, or NONE (egg's
     // `lookup`).
-    pub fn lookup(in self, op: u32, data: i64, child0: u32, child1: u32) -> Option[u32] {
+    pub fn lookup(in self, op: u32, data: i64, child0: u32, child1: u32) -> u32 {
         let arity = self.arity_of(op);
         let class0 = if arity >= 1 { self.find(child0) } else { 0 };
         let class1 = if arity >= 2 { self.find(child1) } else { 0 };
-        match self.memo_get(op, data, class0, class1) {
-            Option::Some(id) => Option::Some(self.find(id)),
-            Option::None => Option::None,
-        }
+        let id = self.memo_get(op, data, class0, class1);
+        if id == NONE { NONE } else { self.find(id) }
     }
 
     // egg's `union` (`perform_union`): whether two classes were merged.
@@ -505,33 +490,26 @@ impl EGraph {
         }
         self.parent.try_set(widen_u64(absorbed), kept);
         // pending.extend(class2.parents)
-        let mut next = ids_get(in self.parent_head, widen_u64(absorbed));
+        let mut cell = u32_at(in self.parent_head, widen_u64(absorbed));
         loop {
-            match next {
-                Option::Some(cell) => {
-                    self.pending.push(u32_at(in self.cell_parent, widen_u64(cell)));
-                    next = ids_get(in self.cell_next, widen_u64(cell));
-                },
-                Option::None => break,
+            if cell == NONE {
+                break;
             }
+            self.pending.push(u32_at(in self.cell_parent, widen_u64(cell)));
+            cell = u32_at(in self.cell_next, widen_u64(cell));
         }
         // concat_vecs(class1.parents, class2.parents): class 1 is the longer.
-        match ids_get(in self.parent_head, widen_u64(absorbed)) {
-            Option::Some(absorbed_head) => {
-                match ids_get(in self.parent_tail, widen_u64(kept)) {
-                    Option::Some(kept_tail) =>
-                        ids_set(inout self.cell_next, widen_u64(kept_tail), absorbed_head),
-                    Option::None => ids_set(inout self.parent_head, widen_u64(kept), absorbed_head),
-                }
-                match ids_get(in self.parent_tail, widen_u64(absorbed)) {
-                    Option::Some(absorbed_tail) =>
-                        ids_set(inout self.parent_tail, widen_u64(kept), absorbed_tail),
-                    Option::None => {},
-                }
-            },
-            Option::None => {},
+        let absorbed_head = u32_at(in self.parent_head, widen_u64(absorbed));
+        if absorbed_head != NONE {
+            let kept_tail = u32_at(in self.parent_tail, widen_u64(kept));
+            if kept_tail == NONE {
+                self.parent_head.try_set(widen_u64(kept), absorbed_head);
+            } else {
+                self.cell_next.try_set(widen_u64(kept_tail), absorbed_head);
+            }
+            self.parent_tail
+                .try_set(widen_u64(kept), u32_at(in self.parent_tail, widen_u64(absorbed)));
         }
-
         self.parent_len.try_set(
             widen_u64(kept),
             u32_at(in self.parent_len, widen_u64(kept))
@@ -566,11 +544,9 @@ impl EGraph {
                 0
             };
             let data = self.raw_data(id);
-            match self.memo_insert(op, data, child0, child1, id) {
-                Option::Some(old_id) => if self.union(old_id, id) {
-                    unions = unions +% 1;
-                },
-                Option::None => {},
+            let old_id = self.memo_insert(op, data, child0, child1, id);
+            if old_id != NONE && self.union(old_id, id) {
+                unions = unions +% 1;
             }
         }
         unions
@@ -613,27 +589,18 @@ impl EGraph {
         self.sorted_child0.clear();
         self.sorted_child1.clear();
         self.live_roots.clear();
-        let mut prev_id: Option[u32] = Option::None;
-        let mut prev_root: Option[u32] = Option::None;
+        let mut prev_id: u32 = NONE;
+        let mut prev_root: u32 = NONE;
         for i in 0..id_count {
             let id = u32_at(in order, i);
-            let duplicate = match prev_id {
-                Option::Some(previous) => key_same(in keys, previous, id),
-                Option::None => false,
-            };
-            if duplicate {
+            if prev_id != NONE && key_same(in keys, prev_id, id) {
                 continue;
             }
-            prev_id = Option::Some(id);
+            prev_id = id;
             let root_op = u64_at(in keys.root_op, widen_u64(id));
             let root = wrapping_u32(root_op >> KEY_SHIFT);
-            let new_root = match prev_root {
-                Option::Some(previous) => root != previous,
-                Option::None => true,
-            };
-            if new_root {
-                prev_root = Option::Some(root);
-
+            if root != prev_root {
+                prev_root = root;
                 self.live_roots.push(root);
                 self.class_starts.try_set(widen_u64(root), wrapping_u32(self.sorted_op.len()));
                 self.class_lens.try_set(widen_u64(root), 0);
