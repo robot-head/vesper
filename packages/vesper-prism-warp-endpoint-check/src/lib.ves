@@ -104,6 +104,7 @@ use @vesper/warp-tls::channel::{
 };
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::listener::{DispatchAction, Listener, ListenerError, ListenerSlot};
+use @vesper/warp-tls::mux::{deadline_due, earlier_deadline};
 use @vesper/warp-tls::params::{ParamSpan, TransportParameterError};
 use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
@@ -130,7 +131,6 @@ const NOW_SECS: u64 = 1893456000;
 
 const MTU: u64 = 1200;
 const MS: u64 = 1000000;
-const NEVER_NS: u64 = 18446744073709551615;
 const RETRY_NS: u64 = 500000000;
 const NEW_TOKEN_NS: u64 = 60000000000;
 const RTT_NS: u64 = 10000000;
@@ -612,8 +612,8 @@ fn drop_flight(inout from: Channel, in tls: QuicTls, now: u64) -> u64
         dropped = dropped +% 1;
     }
     confirm_that(dropped > 0);
-    let retry = channel_deadline(in from);
-    confirm_that(retry > now && retry != NEVER_NS);
+    let retry = channel_deadline(in from).unwrap_or(now);
+    confirm_that(retry > now);
     confirm_that(channel_timeout(inout from, retry).packets > 0);
     retry
 }
@@ -857,7 +857,7 @@ fn deliver(
 
 fn expire(inout side.{channel, svc.endpoint}: Side, now: u64)
     eff [Ffi[Crypto], Fail[RecoveryError]] {
-    if scheduled_deadline(in side.channel, in side.svc.endpoint) <= now {
+    if deadline_due(scheduled_deadline(in side.channel, in side.svc.endpoint), now) {
         let _ = scheduled_timeout(inout side.channel, inout side.svc.endpoint, now);
     }
 }
@@ -1147,8 +1147,8 @@ fn handshake(
         dropped = dropped +% 1;
     }
     confirm_that(dropped > 0);
-    let lost = scheduled_deadline(in left, in client_endpoint);
-    confirm_that(lost > now && lost != NEVER_NS);
+    let lost = scheduled_deadline(in left, in client_endpoint).unwrap_or(now);
+    confirm_that(lost > now);
     now = lost;
     confirm_that(scheduled_timeout(inout left, inout client_endpoint, now).packets > 0);
     for _ in 0..HISTORY {
@@ -1187,7 +1187,7 @@ fn handshake(
         )
             > 0
     );
-    now = scheduled_deadline(in right, in server_endpoint);
+    now = scheduled_deadline(in right, in server_endpoint).unwrap_or(now);
     confirm_that(scheduled_timeout(inout right, inout server_endpoint, now).packets > 0);
     for _ in 0..HISTORY {
         let n = scheduled_send(
@@ -1430,12 +1430,9 @@ fn rebind(
     for _ in 0..HISTORY {
         let client_due = scheduled_deadline(in pair.client.channel, in pair.client.svc.endpoint);
         let server_due = scheduled_deadline(in pair.server.channel, in pair.server.svc.endpoint);
-        pair.now = if client_due < server_due {
-            client_due
-        } else {
-            server_due
-        };
-        confirm_that(pair.now != NEVER_NS);
+        let next = earlier_deadline(client_due, server_due);
+        confirm_that(next != Option::None);
+        pair.now = next.unwrap_or(pair.now);
         expire(inout pair.client, pair.now);
         expire(inout pair.server, pair.now);
         for round in 0..ROUNDS {
@@ -1679,12 +1676,9 @@ fn reconnect(
     for _ in 0..HISTORY {
         let server_due = scheduled_deadline(in pair.server.channel, in pair.server.svc.endpoint);
         let client_due = scheduled_deadline(in pair.client.channel, in pair.client.svc.endpoint);
-        let due = if server_due < client_due {
-            server_due
-        } else {
-            client_due
-        };
-        confirm_that(due != NEVER_NS);
+        let next = earlier_deadline(server_due, client_due);
+        confirm_that(next != Option::None);
+        let due = next.unwrap_or(pair.now);
         if pair.now < due {
             pair.now = due;
         }
