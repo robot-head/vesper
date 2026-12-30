@@ -22,7 +22,6 @@ use self::nav::{
     ERR_DOC_LINK_BUDGET,
     ERR_INVALID_LIMITS,
     ERR_INVALID_SPAN,
-    ERR_NONE,
     Ix,
     MAX_SOURCE_BYTES,
     MAX_SYMBOLS,
@@ -41,7 +40,6 @@ use self::nav::{
 };
 
 const NONE: u32 = 4294967295;
-const NOT_FOUND: u64 = 18446744073709551615;
 
 // `size_of` of the Rust values the budgets count (asserted by the test).
 pub const SIZE_SPAN: u64 = 16;
@@ -249,7 +247,7 @@ fn find(
 struct Inv {
     work: u64,
     metadata: u64,
-    err: u64,
+    err: Option[u64],
     // Targets: path bytes in `paths` as (offset, length), kind, selection.
     paths: ChunkSeq[u8],
     path_at: ChunkSeq[u64],
@@ -263,8 +261,8 @@ struct Inv {
 }
 
 fn inv_fail(inout inventory.{err}: Inv, code: u64) -> bool {
-    if inventory.err == ERR_NONE {
-        inventory.err = code;
+    if inventory.err.is_none() {
+        inventory.err = Option::Some(code);
     }
     false
 }
@@ -930,13 +928,13 @@ pub fn facts_from_source(in index: Ix) -> DocFacts {
 
 // `doc_links::target` for a cursor at byte `at` of `index` that has no lexical
 // target: the selection span of the declaration the reference under the
-// cursor names, as `start << 32 | end` + 1, 0 for none, or NOT_FOUND with
-// the error code in `err`.
-pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> u64 {
+// cursor names, as `start << 32 | end` + 1, or 0 for none. `Err` holds the
+// error code of a failed analysis.
+pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64) -> Result[u64, u64] {
     let mut inventory = Inv {
         work: INV_WORK,
         metadata: INV_METADATA,
-        err: ERR_NONE,
+        err: Option::None,
         paths: ChunkSeq::new[u8](),
         path_at: ChunkSeq::new[u64](),
         path_len: ChunkSeq::new[u64](),
@@ -947,17 +945,16 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
         spans_cap: 0,
     };
     if !inv_work(inout inventory, index.tokens.kind.len()) {
-        err = inventory.err;
-        return NOT_FOUND;
+        return Result::Err(inventory.err.unwrap_or(ERR_INVALID_SPAN));
     }
     let i = ending_by(in index, at);
     if i >= index.tokens.kind.len() {
-        return 0;
+        return Result::Ok(0);
     }
     let tok_start = token_start(in index, i);
     let tok_end = token_end(in index.tokens, i);
     if u8_at(in index.tokens.kind, i) != TK_COMMENT || !(tok_start <= at && at < tok_end) {
-        return 0;
+        return Result::Ok(0);
     }
     let bytes = index.src.as_bytes();
     let comment_len = tok_end -% tok_start;
@@ -968,12 +965,11 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
             || (byte(in bytes, tok_start +% 2) == 47
                 && !(comment_len >= 4 && byte(in bytes, tok_start +% 3) == 47)));
     if !is_doc {
-        return 0;
+        return Result::Ok(0);
     }
     let mut link = link_new();
     if !collect(inout link.paths, inout inventory, in index, in facts) {
-        err = inventory.err;
-        return NOT_FOUND;
+        return Result::Err(inventory.err.unwrap_or(ERR_INVALID_SPAN));
     }
     link.paths.clear();
     if !analyze(
@@ -984,18 +980,18 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
         in inventory.path_len,
         in inventory.target_kind,
     ) {
-        err = if link.err == 1 {
-            ERR_DOC_LINK_BUDGET
-        } else if link.err == 2 {
-            ERR_INVALID_LIMITS
-        } else {
-            ERR_INVALID_SPAN
-        };
-        return NOT_FOUND;
+        return Result::Err(
+            if link.err == 1 {
+                ERR_DOC_LINK_BUDGET
+            } else if link.err == 2 {
+                ERR_INVALID_LIMITS
+            } else {
+                ERR_INVALID_SPAN
+            }
+        );
     }
     if !inv_work(inout inventory, link.ref_start.len()) {
-        err = inventory.err;
-        return NOT_FOUND;
+        return Result::Err(inventory.err.unwrap_or(ERR_INVALID_SPAN));
     }
     let mut ref_index: Option[u64] = Option::None;
     for j in 0..link.ref_start.len() {
@@ -1007,7 +1003,7 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
         }
     }
     let Option::Some(ref_index) = ref_index else {
-        return 0;
+        return Result::Ok(0);
     };
     let target = u64_at(in link.ref_target.as_slice(), ref_index);
     let target_at = u64_at(in link.path_at.as_slice(), target);
@@ -1017,8 +1013,7 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
     for j in 0..inventory.path_at.len() {
         let entry_len = u64_at(in inventory.path_len.as_slice(), j);
         if !inv_work(inout inventory, (entry_len +% target_len) +% 1) {
-            err = inventory.err;
-            return NOT_FOUND;
+            return Result::Err(inventory.err.unwrap_or(ERR_INVALID_SPAN));
         }
         if entry_len == target_len && u8_at(in inventory.target_kind, j) == target_kind {
             let entry_at = u64_at(in inventory.path_at.as_slice(), j);
@@ -1033,8 +1028,7 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
             }
             if same {
                 if selected != 0 {
-                    err = ERR_INVALID_SPAN;
-                    return NOT_FOUND;
+                    return Result::Err(ERR_INVALID_SPAN);
                 }
                 selected = (wrapping_shl_u64(
                     u64_at(in inventory.target_sel_start.as_slice(), j),
@@ -1046,8 +1040,7 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
         }
     }
     if selected == 0 {
-        err = ERR_INVALID_SPAN;
-        return NOT_FOUND;
+        return Result::Err(ERR_INVALID_SPAN);
     }
-    selected
+    Result::Ok(selected)
 }
