@@ -12,7 +12,7 @@ pub(crate) mod abi {
     /// Terminal records (`RouterCore::terms`).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Term {
-        pub next: u64,
+        pub next: Option<u64>,
         pub method_lo: u64,
         pub method_hi: u64,
         pub route: u64,
@@ -57,8 +57,6 @@ thread_local! {
 /// What `Resolved::kind` means (see the `packages/vesper-prism-router` package).
 const MATCHED: u64 = 0;
 const METHOD_NOT_ALLOWED: u64 = 1;
-/// The `allowed` entry for the HEAD that a GET route implies.
-const IMPLIED_HEAD: u64 = u64::MAX;
 
 pub struct Router<T> {
     core: binding::RouterCore,
@@ -146,7 +144,7 @@ impl<T> Router<T> {
         let view = resolved.as_ref();
         Ok(match (view.kind(), target) {
             (MATCHED, Target::Origin(origin)) => {
-                let id = view.route() as usize;
+                let id = view.route().expect("a match names its route") as usize;
                 let route = &self.routes[id];
                 let params = route
                     .params
@@ -168,9 +166,10 @@ impl<T> Router<T> {
             (METHOD_NOT_ALLOWED, _) => Resolution::MethodNotAllowed(
                 view.allowed()
                     .iter()
+                    // `None` is the HEAD that a GET route implies.
                     .map(|id| match id {
-                        IMPLIED_HEAD => "HEAD",
-                        id => self.routes[id as usize].method.as_str(),
+                        Some(id) => self.routes[id as usize].method.as_str(),
+                        None => "HEAD",
                     })
                     .collect(),
             ),

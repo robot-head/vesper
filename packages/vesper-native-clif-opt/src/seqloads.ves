@@ -35,18 +35,8 @@ use @vesper/clif::codes::{
     V_PARAM,
 };
 use super::layout_blocks;
-use super::branches::{
-    Cfg,
-    CycleWork,
-    Dom,
-    Loops,
-    cycle_cfg_dom,
-    cycle_work_new,
-    loops_empty,
-    pred_hi,
-    pred_lo,
-};
-use super::loops::{dominates, has, in_loop, loops_of_into, pred_block, ranks_into};
+use super::branches::{Cfg, Dom, cfg_of, dom_of, pred_hi, pred_lo};
+use super::loops::{Loops, dominates, has, in_loop, loops_of, pred_block, ranks};
 
 // A `SeqHeader`'s length and data words, and its word size.
 const SEQ_LEN_OFFSET: u64 = 0;
@@ -218,10 +208,9 @@ fn plain_load_def(in f: Func, v: u32) -> Option[u32] {
 // `collect_verified_seq_handles`.
 fn verified_handles(in f: Func) -> ChunkSeq[u32] {
     let mut handles = ChunkSeq::new[u32]();
-    let mut cur_b = f.lfirst;
-    while cur_b != NONE {
-        let mut inst = f.first_inst(cur_b);
-        cur_b = f.next_block(cur_b);
+    let blocks = layout_blocks(in f);
+    for q in 0..blocks.len() {
+        let mut inst = f.first_inst(u32_at(in blocks, q));
         loop {
             if inst == NONE {
                 break;
@@ -765,14 +754,14 @@ struct Clobbers {
     fields: Fields,
 }
 
-fn clobbers_into(in f: Func, in handles: ChunkSeq[u32], inout c: Clobbers) {
+fn clobbers_of(in f: Func, in handles: ChunkSeq[u32]) -> Clobbers {
     let nb = f.nblocks();
-    c.all.clear();
+    let mut c = Clobbers {
+        all: ChunkSeq::new[u8](),
+        fat: ChunkSeq::new[u64](),
+        fields: no_fields(),
+    };
     c.all.resize(nb, 0);
-    c.fat.clear();
-    c.fat.reserve(nb +% 1);
-    c.fields.p.clear();
-    c.fields.off.clear();
     for b0 in 0..nb {
         c.fat.push(c.fields.p.len());
         let b = n32(b0);
@@ -800,6 +789,7 @@ fn clobbers_into(in f: Func, in handles: ChunkSeq[u32], inout c: Clobbers) {
         }
     }
     c.fat.push(c.fields.p.len());
+    c
 }
 
 // Whether the available load of `(b, o)` survives the writes of every
@@ -857,25 +847,24 @@ fn reuse_round(
     in rank: ChunkSeq[u64],
     in kids: Kids,
     entry: u32,
-    inout g: Groups,
-    inout stack: Frames,
-    inout a: Avail,
-    inout region: ChunkSeq[u32],
-    inout c: Clobbers,
 ) -> bool {
     let mut changed = false;
-    clobbers_into(in f, in handles, inout c);
-    g.len_inst.clear();
-    g.base.clear();
-    g.mem.clear();
-    g.gid.clear();
-    g.load.clear();
-    g.res.clear();
-    stack.block.clear();
-    stack.at.clear();
-    stack.lat.clear();
-    clear_avail(inout stack.pool);
-    clear_avail(inout a);
+    let c = clobbers_of(in f, in handles);
+    let mut g = Groups {
+        len_inst: ChunkSeq::new[u32](),
+        base: ChunkSeq::new[u32](),
+        mem: ChunkSeq::new[u64](),
+        gid: ChunkSeq::new[u64](),
+        load: ChunkSeq::new[u32](),
+        res: ChunkSeq::new[u32](),
+    };
+    let mut stack = Frames {
+        block: ChunkSeq::new[u32](),
+        at: ChunkSeq::new[u64](),
+        lat: ChunkSeq::new[u64](),
+        pool: no_avail(),
+    };
+    let mut a = no_avail();
     push_frame(inout stack, entry, in a);
     loop {
         guard let Option::Some(block) = pop_frame(inout stack, inout a) else {
@@ -889,7 +878,7 @@ fn reuse_round(
                 continue;
             }
             let mut clobber = false;
-            region.clear();
+            let mut region = ChunkSeq::new[u32]();
             add_preds(in f, in cfg, in rank, block, idom, inout region);
             let mut cursor: u64 = 0;
             loop {
@@ -1106,170 +1095,56 @@ struct Kids {
     block: ChunkSeq[u32],
 }
 
-fn kids_of_into(in f: Func, in dom: Dom, inout kids: Kids, inout fill: ChunkSeq[u64]) {
+fn kids_of(in f: Func, in dom: Dom) -> Kids {
     let nb = f.nblocks();
-    let post_s = dom.post.as_slice();
-    let idom_s = dom.idom.as_slice();
-    let np = post_s.len();
-    kids.at.clear();
-    kids.at.resize(inc(nb), 0);
+    let np = dom.post.len();
+    let mut count = ChunkSeq::new[u64]();
+    count.resize(inc(nb), 0);
     for k in 0..np {
-        let b = match post_s.try_get(k) {
-            Option::Some(val) => val,
-            Option::None => NONE
-        };
-        let d = match idom_s.try_get(w(b)) {
-            Option::Some(val) => val,
-            Option::None => NONE
-        };
+        let b = u32_at(in dom.post, k);
+        let d = u32_at(in dom.idom, w(b));
         if d != NONE && d != b {
-            let slot = inc(w(d));
-            let prev = match kids.at.try_get(slot) {
-                Option::Some(val) => val,
-                Option::None => 0
-            };
-            let _ = kids.at.try_set(slot, inc(prev));
+            let ok = count.try_set(inc(w(d)), inc(u64_at(in count, inc(w(d)))));
         }
     }
     for b in 0..nb {
-        let a = match kids.at.try_get(b) {
-            Option::Some(val) => val,
-            Option::None => 0
-        };
-        let c = match kids.at.try_get(inc(b)) {
-            Option::Some(val) => val,
-            Option::None => 0
-        };
-        let _ = kids.at.try_set(inc(b), a +% c);
+        let ok = count.try_set(inc(b), u64_at(in count, b) +% u64_at(in count, inc(b)));
     }
-    fill.clear();
-    fill.extend(in kids.at.as_slice());
-    let total = match kids.at.try_get(nb) {
-        Option::Some(val) => val,
-        Option::None => 0
-    };
-    kids.block.clear();
-    kids.block.resize(total, NONE);
+    let mut kids = Kids { at: ChunkSeq::new[u64](), block: ChunkSeq::new[u32]() };
+    kids.at.extend(in count.as_slice());
+    let mut fill = ChunkSeq::new[u64]();
+    fill.extend(in count.as_slice());
+    kids.block.resize(u64_at(in count, nb), NONE);
     for r in 0..np {
-        let b = match post_s.try_get((np -% 1) -% r) {
-            Option::Some(val) => val,
-            Option::None => NONE
-        };
-        let d = match idom_s.try_get(w(b)) {
-            Option::Some(val) => val,
-            Option::None => NONE
-        };
+        let b = u32_at(in dom.post, (np -% 1) -% r);
+        let d = u32_at(in dom.idom, w(b));
         if d != NONE && d != b {
-            let slot = match fill.try_get(w(d)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            };
-            let _ = kids.block.try_set(slot, b);
-            let _ = fill.try_set(w(d), inc(slot));
+            let slot = u64_at(in fill, w(d));
+            let ok = kids.block.try_set(slot, b);
+            let ok2 = fill.try_set(w(d), inc(slot));
         }
     }
-}
-
-pub struct SeqLoadWork {
-    region: ChunkSeq[u32],
-    groups: Groups,
-    stack: Frames,
-    avail: Avail,
-    clobbers: Clobbers,
-    kids: Kids,
-    kids_fill: ChunkSeq[u64],
-}
-
-pub fn seq_load_work_new() -> SeqLoadWork {
-    SeqLoadWork {
-        region: ChunkSeq::new[u32](),
-        groups: Groups {
-            len_inst: ChunkSeq::new[u32](),
-            base: ChunkSeq::new[u32](),
-            mem: ChunkSeq::new[u64](),
-            gid: ChunkSeq::new[u64](),
-            load: ChunkSeq::new[u32](),
-            res: ChunkSeq::new[u32](),
-        },
-        stack: Frames {
-            block: ChunkSeq::new[u32](),
-            at: ChunkSeq::new[u64](),
-            lat: ChunkSeq::new[u64](),
-            pool: no_avail(),
-        },
-        avail: no_avail(),
-        clobbers: Clobbers {
-            all: ChunkSeq::new[u8](),
-            fat: ChunkSeq::new[u64](),
-            fields: no_fields(),
-        },
-        kids: Kids { at: ChunkSeq::new[u64](), block: ChunkSeq::new[u32]() },
-        kids_fill: ChunkSeq::new[u64](),
-    }
+    kids
 }
 
 // `reuse_seq_header_loads`.
 pub fn reuse_seq_header_loads(inout f: Func) {
-    let mut sw = seq_load_work_new();
-    let mut cw = cycle_work_new();
-    reuse_seq_header_loads_with(inout f, inout sw, inout cw);
-}
-
-pub fn reuse_seq_header_loads_with(
-    inout f: Func,
-    inout sw: SeqLoadWork,
-    inout cw.{
-        cfg,
-        cfg_blk,
-        cfg_dst,
-        cfg_fill,
-        cfg_inst,
-        cfg_terms,
-        cfg_valid,
-        dom,
-        dom_po,
-        dom_seen,
-        dom_valid,
-        dom_walk,
-        loops,
-        rank
-    }: CycleWork,
-) {
     let entry = f.first_block();
     if entry == NONE {
         return;
     }
     let handles = verified_handles(in f);
-    if handles.is_empty() {
-        return;
+    let cfg = cfg_of(in f);
+    let dom = dom_of(in f, in cfg);
+    let rank = ranks(in f, in dom);
+    if !handles.is_empty() {
+        let l = loops_of(in f, in cfg, in dom, in rank);
+        hoist_out_of_loops(inout f, in handles, in cfg, in dom, in rank, in l);
     }
-    cycle_cfg_dom(in f, inout cw);
-    let mut rank = ChunkSeq::new[u64]();
-    swap(inout rank, inout cw.rank);
-    ranks_into(in f, in cw.dom, inout rank);
-    let mut l = loops_empty();
-    swap(inout l, inout cw.loops);
-    loops_of_into(in f, in cw.cfg, in cw.dom, in rank, inout l);
-    hoist_out_of_loops(inout f, in handles, in cw.cfg, in cw.dom, in rank, in l);
-    swap(inout cw.loops, inout l);
-    kids_of_into(in f, in cw.dom, inout sw.kids, inout sw.kids_fill);
+    let kids = kids_of(in f, in dom);
     for _ in 0..MAX_SEQ_REUSE_ROUNDS {
-        if !reuse_round(
-            inout f,
-            in handles,
-            in cw.cfg,
-            in cw.dom,
-            in rank,
-            in sw.kids,
-            entry,
-            inout sw.groups,
-            inout sw.stack,
-            inout sw.avail,
-            inout sw.region,
-            inout sw.clobbers,
-        ) {
+        if !reuse_round(inout f, in handles, in cfg, in dom, in rank, in kids, entry) {
             break;
         }
     }
-    swap(inout cw.rank, inout rank);
 }
