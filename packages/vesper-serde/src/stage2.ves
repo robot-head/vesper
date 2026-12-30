@@ -17,25 +17,20 @@ use self::index::{
     utf8_len,
 };
 
-// `byte` past the end: no byte has this value.
-const NO_BYTE: u64 = 256;
 // The length of `false`, and of `null` and `true`.
 const FALSE_LEN: u64 = 5;
 const NULL_TRUE_LEN: u64 = 4;
 // The container stack's first allocation.
 const STACK_CAPACITY: u64 = 16;
-const U64_MAX: u64 = 0xffffffffffffffff;
 // Used only by the divergence check (build.rs).
 
-fn none() -> u64 { U64_MAX }
-
-// The builder's state (`Builder`). `control` and `truncated` are none()
-// when absent.
+// The builder's state (`Builder`): `control` is the first string control byte
+// and `truncated` the truncation position, if there is one.
 copy struct B {
     len: u64,
     s_len: u64,
-    control: u64,
-    truncated: u64,
+    control: Option[u64],
+    truncated: Option[u64],
     capacity: u64,
     dup: u64,
     string_bytes: u64,
@@ -43,10 +38,19 @@ copy struct B {
     lim: Limits,
 }
 
+// Entry `i` of an index array, for `i` below its length.
 fn s_at(in s: Slice[u32], i: u64) -> u64 {
     match s.try_get(i) {
         Option::Some(offset) => widen_u64(offset),
-        Option::None => none(),
+        Option::None => 0,
+    }
+}
+
+// The escape start `i`, if there are that many.
+fn escape_at(in escapes: Slice[u32], i: u64) -> Option[u64] {
+    match escapes.try_get(i) {
+        Option::Some(offset) => Option::Some(widen_u64(offset)),
+        Option::None => Option::None,
     }
 }
 
@@ -126,29 +130,30 @@ fn check_frontier(in b: B, in t: Slice[u8], in escapes: Slice[u32], stepped: u64
 fn pos(in b: B, in s: Slice[u32], i: u64) -> u64 {
     if i < b.s_len {
         s_at(in s, i)
-    } else if b.truncated != none() {
-        b.truncated
     } else {
-        b.len
+        b.truncated.unwrap_or(b.len)
     }
 }
 
 // Byte at structural `i`, including the first entry cut by truncation;
-// 256 when there is none.
+// zero when there is none.
 fn byte(in b: B, in t: Slice[u8], in s: Slice[u32], i: u64) -> u64 {
     if i < b.s_len {
         at(in t, s_at(in s, i))
-    } else if i == b.s_len && b.truncated != none() {
-        at(in t, b.truncated)
     } else {
-        NO_BYTE
+        match b.truncated {
+            Option::Some(cut) => if i == b.s_len { at(in t, cut) } else { 0 },
+            Option::None => 0,
+        }
     }
 }
 
 // Charge structural `i`'s index entry: it fails exactly at truncation.
 fn entry(in b: B, in t: Slice[u8], in escapes: Slice[u32], i: u64) -> Unit eff [Fail[Error]] {
-    if i >= b.s_len && b.truncated != none() {
-        err(in b, in t, in escapes, ErrorKind::AllocationLimit, b.truncated);
+    if i >= b.s_len {
+        if let Option::Some(cut) = b.truncated {
+            err(in b, in t, in escapes, ErrorKind::AllocationLimit, cut);
+        }
     }
 }
 
@@ -241,21 +246,24 @@ fn string(
     let closed = byte(in b, in t, in s, i1) == Ascii::Quote && i1 < b.s_len;
     let bound = if closed {
         pos(in b, in s, i1)
-    } else if b.truncated != none() {
-        b.truncated
     } else {
-        b.len
+        b.truncated.unwrap_or(b.len)
     };
     let max = b.lim.max_string_bytes;
-    let control = if b.control != none() && b.control > open && b.control < bound {
-        b.control
-    } else {
-        none()
+    let control = match b.control {
+        Option::Some(c) => if c > open && c < bound {
+            Option::Some(c)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
     };
-    let first_escape = s_at(in escapes, b.esc);
-    let no_escape = first_escape == none() || first_escape >= bound;
+    let no_escape = match escape_at(in escapes, b.esc) {
+        Option::Some(first) => first >= bound,
+        Option::None => true,
+    };
     let plain = (bound -% open) -% 1;
-    if closed && control == none() && no_escape && plain <= max {
+    if closed && control == Option::None && no_escape && plain <= max {
         // Common case: a closed string of ordinary bytes within limits.
         return finish_string(inout b, inout toks, in t, in escapes, token, bound, plain, false, i);
     }
@@ -263,18 +271,18 @@ fn string(
     let mut escaped = false;
     let mut here = open +% 1;
     loop {
-        let mut next_escape = none();
+        let mut next_escape: Option[u64] = Option::None;
         loop {
-            let e = s_at(in escapes, b.esc);
-            if e == none() {
-                break;
-            }
+            let e = match escape_at(in escapes, b.esc) {
+                Option::Some(e) => e,
+                Option::None => break,
+            };
             if e < here {
                 // The low half of a pair, already decoded.
                 b.esc = b.esc +% 1;
             } else {
                 if e < bound {
-                    next_escape = e;
+                    next_escape = Option::Some(e);
                 }
                 break;
             }
@@ -290,14 +298,14 @@ fn string(
         if event == bound {
             break;
         }
-        if event == control {
+        if Option::Some(event) == control {
             err(in b, in t, in escapes, ErrorKind::Syntax, event);
         }
         // An escape: its entry is present (it is before any truncation).
         b.esc = b.esc +% 1;
         escaped = true;
         let body = event +% 1;
-        let d = escape_body(in t, body, 2, b.truncated);
+        let d = escape_body(in t, body, 2, b.truncated.unwrap_or(b.len));
         if d.err == 1 {
             fail(in b, in t, in escapes, ErrorKind::Escape, d.at, body);
         } else if d.err == 2 {
@@ -310,8 +318,8 @@ fn string(
         }
     }
     if !closed {
-        if b.truncated != none() {
-            err(in b, in t, in escapes, ErrorKind::AllocationLimit, b.truncated);
+        if let Option::Some(cut) = b.truncated {
+            err(in b, in t, in escapes, ErrorKind::AllocationLimit, cut);
         }
         err(in b, in t, in escapes, ErrorKind::Syntax, b.len);
     }
@@ -319,13 +327,13 @@ fn string(
 }
 
 // The smallest of two optional positions, or `otherwise` when both are none.
-fn min_or(a: u64, c: u64, otherwise: u64) -> u64 {
-    if a == none() && c == none() {
-        otherwise
-    } else if a < c {
-        a
-    } else {
-        c
+fn min_or(a: Option[u64], c: Option[u64], otherwise: u64) -> u64 {
+    match a {
+        Option::Some(a) => match c {
+            Option::Some(c) => if a < c { a } else { c },
+            Option::None => a,
+        },
+        Option::None => c.unwrap_or(otherwise),
     }
 }
 
@@ -351,7 +359,7 @@ fn number(in t: Slice[u8], start: u64, end: u64) -> (u64, bool) {
     if p < end && at(in t, p) == Ascii::Minus {
         p = p +% 1;
     }
-    let first = if p < end { at(in t, p) } else { NO_BYTE };
+    let first = if p < end { at(in t, p) } else { 0 };
     if first == Ascii::Zero {
         p = p +% 1;
     } else if first >= Ascii::One && first <= Ascii::Nine {
@@ -584,7 +592,7 @@ fn document(
             // A value just ended at structural `i`; close finished containers.
             loop {
                 if frames.depth == 0 {
-                    if i == b.s_len && b.truncated == none() {
+                    if i == b.s_len && b.truncated == Option::None {
                         return ();
                     }
                     syntax(in b, in t, in s, in escapes, i);
@@ -642,14 +650,14 @@ pub fn stage2_admit(len: u64, lim: Limits) -> u64 eff [Fail[Error]] {
 
 // `build`: the tape of `input` from its stage 1 index (structurals `s`,
 // escape starts `escapes`, the first string control byte, the truncation
-// position, each none() when absent, and whether a string was left open).
+// position, if there is each, and whether a string was left open).
 pub fn stage2_build(
     inout doc: Doc,
     in input: Slice[u8],
     in s: Slice[u32],
     in escapes: Slice[u32],
-    control: u64,
-    truncated: u64,
+    control: Option[u64],
+    truncated: Option[u64],
     unclosed: bool,
     lim: Limits,
 ) -> Unit eff [Fail[Error]] {
@@ -670,7 +678,11 @@ pub fn stage2_build(
     document(inout b, inout doc.tokens, in input, in s, in escapes);
     // A complete parse consumes every byte exactly once.
     check_frontier(in b, in input, in escapes, n);
-    if truncated != none() || unclosed || (control != none() && control < n) {
+    let control_inside = match control {
+        Option::Some(c) => c < n,
+        Option::None => false,
+    };
+    if truncated != Option::None || unclosed || control_inside {
         // Unreachable for a successful walk; kept as a typed backstop.
         raise(ErrorKind::Syntax, n);
     }

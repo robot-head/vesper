@@ -26,7 +26,6 @@ use @vesper/warp-wheel::util::{
     filled,
     max,
     min,
-    nil,
     saturating_add,
     saturating_mul,
     shl,
@@ -138,20 +137,20 @@ fn model_new(capacity: u64) -> Model {
     }
 }
 
-// The live entry that fires first, or `nil()`.
-fn earliest(in m: Model) -> u64 {
-    let mut best = nil();
+// The live entry that fires first, if any is live.
+fn earliest(in m: Model) -> Option[u64] {
+    let mut best: Option[u64] = Option::None;
     let mut best_deadline: u64 = 0;
     let mut best_order: u64 = 0;
     for i in 0..m.live.len() {
         if at(in m.live.as_slice(), i) == 1 {
             let deadline = at(in m.deadline.as_slice(), i);
             let order = at(in m.order.as_slice(), i);
-            if best == nil()
+            if !best.is_some()
                 || deadline < best_deadline
                 || deadline == best_deadline && order < best_order
             {
-                best = i;
+                best = Option::Some(i);
                 best_deadline = deadline;
                 best_order = order;
             }
@@ -161,13 +160,13 @@ fn earliest(in m: Model) -> u64 {
 }
 
 // The `nth` live entry, counting from 0.
-fn nth_live(in m: Model, nth: u64) -> u64 {
+fn nth_live(in m: Model, nth: u64) -> Option[u64] {
     let mut seen: u64 = 0;
-    let mut found = nil();
+    let mut found: Option[u64] = Option::None;
     for i in 0..m.live.len() {
         if at(in m.live.as_slice(), i) == 1 {
             if seen == nth {
-                found = i;
+                found = Option::Some(i);
             }
             seen = seen +% 1;
         }
@@ -272,7 +271,8 @@ fn held_deadline(in w: WheelCore, index: u64, generation: u64) -> Option[u64] {
 fn step_cancel(inout w: WheelCore, inout m: Model, inout rng: ChunkSeq[u64]) -> u64 {
     let mut code = PASSED;
     if m.count > 0 {
-        let index = nth_live(in m, below(inout rng, m.count));
+        // Fewer than `count` entries are passed over, so one is found.
+        let index = nth_live(in m, below(inout rng, m.count)).unwrap_or(0);
         let generation = at(in m.generation.as_slice(), index);
         let matches = match held_deadline(in w, index, generation) {
             Option::Some(deadline) => deadline == at(in m.deadline.as_slice(), index),
@@ -324,10 +324,16 @@ fn drain_due(inout w: WheelCore, inout m: Model, now_ns: u64) -> u64 {
     let mut more = true;
     while more {
         let want = earliest(in m);
-        let due = want != nil() && at(in m.deadline.as_slice(), want) <= now_ns;
+        let due = match want {
+            Option::Some(entry) => at(in m.deadline.as_slice(), entry) <= now_ns,
+            Option::None => false,
+        };
         match wheel_core_poll(inout w, now_ns) {
             Result::Ok(Option::Some((deadline, index))) => {
-                if !due || index != want || deadline != at(in m.deadline.as_slice(), want) {
+                if !due
+                    || index != want.unwrap_or(index)
+                    || deadline != at(in m.deadline.as_slice(), index)
+                {
                     code = WRONG_FIRED;
                     more = false;
                 } else {
@@ -355,14 +361,15 @@ fn check_shape(in w: WheelCore, in m: Model, now_ns: u64) -> u64 {
     } else {
         let first = earliest(in m);
         match wheel_core_next_wake_hint_ns(in w) {
-            Option::Some(hint) =>
-                if first != nil() && hint <= max(at(in m.deadline.as_slice(), first), now_ns)
-            {
-                PASSED
-            } else {
-                WRONG_HINT
+            Option::Some(hint) => match first {
+                Option::Some(entry) => if hint <= max(at(in m.deadline.as_slice(), entry), now_ns) {
+                    PASSED
+                } else {
+                    WRONG_HINT
+                },
+                Option::None => WRONG_HINT,
             },
-            Option::None => if first == nil() { PASSED } else { WRONG_HINT },
+            Option::None => if first.is_some() { WRONG_HINT } else { PASSED },
         }
     }
 }

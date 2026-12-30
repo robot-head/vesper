@@ -3,6 +3,7 @@
 // extraction. lib.ves exports it as `policy_parse`.
 
 use @vesper-std/sort::unstable::sort;
+use @vesper-std/sugar::guard;
 use self::LintFail;
 use self::checks::{
     CheckedRule,
@@ -16,7 +17,6 @@ use self::checks::{
 use self::restriction::GroupRestriction;
 use self::util::{at, cadd, fail, inc, push_text, put, u32_at, word};
 
-const NONE: u32 = 4294967295;
 const U64_MAX: u64 = 18446744073709551615;
 // End of input for `at`.
 const EOF: u64 = 256;
@@ -272,6 +272,8 @@ const T_LEFT_TABLE: u8 = 6;
 const T_RIGHT_TABLE: u8 = 7;
 const T_COMMA: u8 = 8;
 const T_NEWLINE: u8 = 9;
+// The kind past the last token: not a kind any rule matches.
+const T_END: u8 = 10;
 
 fn atom_stop(c: u64) -> bool {
     c == Ascii::Space
@@ -433,8 +435,7 @@ copy struct Frame {
 fn tok(in t: Slice[u8], i: u64) -> u8 {
     match t.try_get(i) {
         Option::Some(k) => k,
-        // No token: not a kind any rule matches.
-        Option::None => 255,
+        Option::None => T_END,
     }
 }
 
@@ -626,9 +627,10 @@ copy struct TNode {
     implicit: bool,
     dotted: bool,
     // A table or array: its first and last entries and their count; a
-    // string: the range of its decoded bytes in `Toml.text`.
-    first: u32,
-    last: u32,
+    // string: the range of its decoded bytes in `Toml.text`; an integer:
+    // its value in `first`, when it is at most `MAX_INTEGER`.
+    first: Option[u32],
+    last: Option[u32],
     count: u32,
 }
 
@@ -639,7 +641,7 @@ copy struct TEnt {
     klen: u32,
     hash: u64,
     child: u32,
-    next: u32,
+    next: Option[u32],
 }
 
 struct Toml {
@@ -663,15 +665,21 @@ fn terr() eff [Fail[LintFail]] {
 fn node(in t: Toml, id: u32) -> TNode {
     match t.nodes.try_get(widen_u64(id)) {
         Option::Some(n) => n,
-        Option::None =>
-            TNode { kind: 0, implicit: false, dotted: false, first: NONE, last: NONE, count: 0 },
+        Option::None => TNode {
+            kind: 0,
+            implicit: false,
+            dotted: false,
+            first: Option::None,
+            last: Option::None,
+            count: 0,
+        },
     }
 }
 
 fn ent(in t: Toml, id: u32) -> TEnt {
     match t.ents.try_get(widen_u64(id)) {
         Option::Some(e) => e,
-        Option::None => TEnt { kstart: 0, klen: 0, hash: 0, child: NONE, next: NONE },
+        Option::None => TEnt { kstart: 0, klen: 0, hash: 0, child: 0, next: Option::None },
     }
 }
 
@@ -681,7 +689,14 @@ fn set_node(inout t.{nodes}: Toml, id: u32, n: TNode) {
 
 fn new_node(inout t.{nodes}: Toml, kind: u8, implicit: bool, dotted: bool) -> u32 {
     let id = wrapping_u32(t.nodes.len());
-    t.nodes.push(TNode { kind, implicit, dotted, first: NONE, last: NONE, count: 0 });
+    t.nodes.push(TNode {
+        kind,
+        implicit,
+        dotted,
+        first: Option::None,
+        last: Option::None,
+        count: 0,
+    });
     id
 }
 
@@ -698,17 +713,17 @@ fn append(inout t: Toml, c: u32, kstart: u64, klen: u64, hash: u64, child: u32) 
         klen: wrapping_u32(klen),
         hash,
         child,
-        next: NONE,
+        next: Option::None,
     });
     let mut n = node(in t, c);
-    if n.last == NONE {
-        n.first = e;
+    if let Option::Some(last) = n.last {
+        let mut l = ent(in t, last);
+        l.next = Option::Some(e);
+        t.ents.try_set(widen_u64(last), l);
     } else {
-        let mut l = ent(in t, n.last);
-        l.next = e;
-        t.ents.try_set(widen_u64(n.last), l);
+        n.first = Option::Some(e);
     }
-    n.last = e;
+    n.last = Option::Some(e);
     n.count = n.count +% 1;
     set_node(inout t, c, n);
 }
@@ -725,52 +740,49 @@ fn key_eq(in t: Toml, a: u64, alen: u64, b: u64, blen: u64) -> bool {
     true
 }
 
-// The entry of container `c` with the given key, or NONE.
-fn lookup(in t: Toml, c: u32, kstart: u64, klen: u64, hash: u64) -> u32 {
-    let mut e = node(in t, c).first;
-    loop {
-        if e == NONE {
-            break;
-        }
+// The entry of container `c` with the given key.
+fn lookup(in t: Toml, c: u32, kstart: u64, klen: u64, hash: u64) -> Option[u32] {
+    let mut cursor = node(in t, c).first;
+    while let Option::Some(e) = cursor {
         let x = ent(in t, e);
         if x.hash == hash && key_eq(in t, widen_u64(x.kstart), widen_u64(x.klen), kstart, klen) {
-            return e;
+            return cursor;
         }
-        e = x.next;
+        cursor = x.next;
     }
-    NONE
+    Option::None
 }
 
 // Unlinks entry `e` from container `c` (IndexMap `shift_remove`).
 fn unlink(inout t: Toml, c: u32, e: u32) {
     let mut n = node(in t, c);
-    let mut prev = NONE;
+    let mut prev: Option[u32] = Option::None;
     let mut cur = n.first;
     loop {
-        if cur == NONE {
+        guard let Option::Some(found) = cur else {
             return;
-        }
-        if cur == e {
+        };
+        if found == e {
             break;
         }
         prev = cur;
-        cur = ent(in t, cur).next;
+        cur = ent(in t, found).next;
     }
     let next = ent(in t, e).next;
-    if prev == NONE {
-        n.first = next;
-    } else {
-        let mut p = ent(in t, prev);
+    if let Option::Some(before) = prev {
+        let mut p = ent(in t, before);
         p.next = next;
-        t.ents.try_set(widen_u64(prev), p);
+        t.ents.try_set(widen_u64(before), p);
+    } else {
+        n.first = next;
     }
-    if n.last == e {
+    if n.last == Option::Some(e) {
         n.last = prev;
     }
     n.count = n.count -% 1;
     set_node(inout t, c, n);
     let mut x = ent(in t, e);
-    x.next = NONE;
+    x.next = Option::None;
     t.ents.try_set(widen_u64(e), x);
 }
 
@@ -1164,18 +1176,12 @@ fn descend(inout t: Toml, table: u32, n: u64, dotted: bool, inline: bool) -> u32
     let mut c = table;
     for i in 0..n {
         let (ks, kl, h) = part(in t, i);
-        let e = lookup(in t, c, ks, kl, h);
-        if e == NONE {
-            let kind = if inline { N_INLINE } else { N_TABLE };
-            let child = new_node(inout t, kind, true, dotted);
-            append(inout t, c, ks, kl, h, child);
-            c = child;
-        } else {
+        if let Option::Some(e) = lookup(in t, c, ks, kl, h) {
             let child = ent(in t, e).child;
             let x = node(in t, child);
             if !inline && x.kind == N_AOT {
                 // The last table of the array (never empty here).
-                c = ent(in t, x.last).child;
+                c = ent(in t, x.last.unwrap_or(0)).child;
             } else if (inline && x.kind == N_INLINE) || (!inline && x.kind == N_TABLE) {
                 if dotted && !x.implicit {
                     terr();
@@ -1184,6 +1190,11 @@ fn descend(inout t: Toml, table: u32, n: u64, dotted: bool, inline: bool) -> u32
             } else {
                 terr();
             }
+        } else {
+            let kind = if inline { N_INLINE } else { N_TABLE };
+            let child = new_node(inout t, kind, true, dotted);
+            append(inout t, c, ks, kl, h, child);
+            c = child;
         }
     }
     c
@@ -1199,7 +1210,7 @@ fn insert_keyval(inout t: Toml, table: u32, value: u32, inline: bool) eff [Fail[
         terr();
     }
     let (ks, kl, h) = part(in t, parent);
-    if lookup(in t, target, ks, kl, h) != NONE {
+    if lookup(in t, target, ks, kl, h) != Option::None {
         terr();
     }
     append(inout t, target, ks, kl, h, value);
@@ -1225,8 +1236,9 @@ fn number(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
     id
 }
 
-// The value of the unsigned decimal at `from..to`, or `NO_INTEGER`.
-fn decimal_of(in s: Slice[u8], from: u64, to: u64) -> u32 {
+// The value of the unsigned decimal at `from..to`, if it is one of at most
+// `MAX_INTEGER`.
+fn decimal_of(in s: Slice[u8], from: u64, to: u64) -> Option[u32] {
     let mut value: u64 = 0;
     for i in from..to {
         let c = at(in s, i);
@@ -1234,14 +1246,14 @@ fn decimal_of(in s: Slice[u8], from: u64, to: u64) -> u32 {
             continue;
         }
         if !is_digit(c) {
-            return NO_INTEGER;
+            return Option::None;
         }
         value = value *% DECIMAL_RADIX +% widen_u64(c -% Ascii::Zero);
-        if value >= widen_u64(NO_INTEGER) {
-            return NO_INTEGER;
+        if value > MAX_INTEGER {
+            return Option::None;
         }
     }
-    wrapping_u32(value)
+    Option::Some(wrapping_u32(value))
 }
 
 // Exactly `n` digits at the cursor (`unsigned_digits::<n, n>`), their
@@ -1635,7 +1647,7 @@ fn string_value(in s: Slice[u8], inout t: Toml) -> u32 eff [Fail[LintFail]] {
     }
     let id = scalar(inout t, N_STRING);
     let mut n = node(in t, id);
-    n.first = wrapping_u32(start);
+    n.first = Option::Some(wrapping_u32(start));
     n.count = wrapping_u32(t.text.len() -% start);
     set_node(inout t, id, n);
     id
@@ -1763,13 +1775,12 @@ fn std_header(inout t: Toml, root: u32) eff [Fail[LintFail]] {
     let n = path_parts(in t);
     let parent = descend(inout t, root, n -% 1, false, false);
     let (ks, kl, h) = part(in t, n -% 1);
-    let e = lookup(in t, parent, ks, kl, h);
-    if e == NONE {
+    guard let Option::Some(e) = lookup(in t, parent, ks, kl, h) else {
         let table = new_node(inout t, N_TABLE, false, false);
         append(inout t, parent, ks, kl, h, table);
         t.current = table;
         return;
-    }
+    };
     let child = ent(in t, e).child;
     let mut x = node(in t, child);
     if x.kind != N_TABLE || !x.implicit || x.dotted {
@@ -1790,17 +1801,19 @@ fn array_header(inout t: Toml, root: u32) eff [Fail[LintFail]] {
     let n = path_parts(in t);
     let parent = descend(inout t, root, n -% 1, false, false);
     let (ks, kl, h) = part(in t, n -% 1);
-    let e = lookup(in t, parent, ks, kl, h);
-    let aot = if e == NONE {
-        let a = new_node(inout t, N_AOT, false, false);
-        append(inout t, parent, ks, kl, h, a);
-        a
-    } else {
-        let a = ent(in t, e).child;
-        if node(in t, a).kind != N_AOT {
-            terr();
+    let aot = match lookup(in t, parent, ks, kl, h) {
+        Option::None => {
+            let a = new_node(inout t, N_AOT, false, false);
+            append(inout t, parent, ks, kl, h, a);
+            a
+        },
+        Option::Some(e) => {
+            let a = ent(in t, e).child;
+            if node(in t, a).kind != N_AOT {
+                terr();
+            }
+            a
         }
-        a
     };
     let table = new_node(inout t, N_TABLE, false, false);
     append(inout t, aot, 0, 0, 0, table);
@@ -1873,8 +1886,8 @@ fn marker_first(in t: Toml) -> bool {
     let m = "$__toml_private_datetime".as_bytes();
     for id in 0..t.nodes.len() {
         let n = node(in t, wrapping_u32(id));
-        if (n.kind == N_TABLE || n.kind == N_INLINE) && n.first != NONE {
-            let e = ent(in t, n.first);
+        if (n.kind == N_TABLE || n.kind == N_INLINE) && n.first != Option::None {
+            let e = ent(in t, n.first.unwrap_or(0));
             if widen_u64(e.klen) == m.len() {
                 let mut same = true;
                 for i in 0..m.len() {
@@ -1911,11 +1924,8 @@ fn key_lt(in t: Toml, a: u32, b: u32) -> bool {
 // The entries of table `c` in key order, appended to `out`.
 fn sorted_entries(in t: Toml, c: u32, inout r#out: ChunkSeq[u32]) {
     let base = r#out.len();
-    let mut e = node(in t, c).first;
-    loop {
-        if e == NONE {
-            break;
-        }
+    let mut cursor = node(in t, c).first;
+    while let Option::Some(e) = cursor {
         // Insertion into the sorted tail (keys are distinct).
         r#out.push(e);
         let mut j = r#out.len() -% 1;
@@ -1931,7 +1941,7 @@ fn sorted_entries(in t: Toml, c: u32, inout r#out: ChunkSeq[u32]) {
             j = j -% 1;
         }
         r#out.try_set(j, e);
-        e = ent(in t, e).next;
+        cursor = ent(in t, e).next;
     }
 }
 
@@ -2000,15 +2010,12 @@ fn validate_tree(
                     scratch.stack.push(inc(depth));
                 }
             } else {
-                let mut e = x.first;
-                loop {
-                    if e == NONE {
-                        break;
-                    }
+                let mut cursor = x.first;
+                while let Option::Some(e) = cursor {
                     let y = ent(in t, e);
                     scratch.stack.push(widen_u64(y.child));
                     scratch.stack.push(inc(depth));
-                    e = y.next;
+                    cursor = y.next;
                 }
             }
         }
@@ -2085,7 +2092,7 @@ const INCLUDE_LIMIT_KEY: Str = "max-include-file-size";
 const DEFAULT_INCLUDE_LIMIT: u64 = 1000000;
 // The largest integer a node keeps; a longer one, or one not written in
 // decimal, has no value.
-const NO_INTEGER: u32 = 4294967295;
+const MAX_INTEGER: u64 = 4294967294;
 const DECIMAL_RADIX: u64 = 10;
 
 enum Group: _ {
@@ -2437,20 +2444,22 @@ fn text_is(in t: Toml, start: u64, len: u64, in w: Str) -> bool {
     true
 }
 
-// The entry of root-level table `c` with key `w`, or NONE.
-fn get_key(in t: Toml, c: u32, in w: Str) -> u32 {
-    let mut e = node(in t, c).first;
-    loop {
-        if e == NONE {
-            break;
-        }
+// The entry of root-level table `c` with key `w`.
+fn get_key(in t: Toml, c: u32, in w: Str) -> Option[u32] {
+    let mut cursor = node(in t, c).first;
+    while let Option::Some(e) = cursor {
         let x = ent(in t, e);
         if text_is(in t, widen_u64(x.kstart), widen_u64(x.klen), in w) {
-            return e;
+            return cursor;
         }
-        e = x.next;
+        cursor = x.next;
     }
-    NONE
+    Option::None
+}
+
+// Where a string node's decoded bytes start in `Toml.text`.
+fn string_start(n: TNode) -> u64 {
+    widen_u64(n.first.unwrap_or(0))
 }
 
 fn mask_has(mask: u64, lint: u64) -> bool {
@@ -2467,7 +2476,7 @@ fn read_severity(in t: Toml, e: TEnt) -> u64 eff [Fail[LintFail]] {
     if v.kind != N_STRING {
         fail(P_SEVERITY_STRING);
     }
-    let start = widen_u64(v.first);
+    let start = string_start(v);
     let len = widen_u64(v.count);
     for severity in Severity::Allow..inc(Severity::Deny) {
         if text_is(in t, start, len, in severity_name(severity)) {
@@ -2528,9 +2537,9 @@ fn extract_rules(
     let group_entry = if hierarchical {
         get_key(in t, table, in GROUPS_KEY)
     } else {
-        NONE
+        Option::None
     };
-    let extra = if group_entry == NONE { 0 } else { 1 };
+    let extra = if group_entry == Option::None { 0 } else { 1 };
     let checks = if hierarchical {
         CHECK_SETTINGS_LIMIT
     } else {
@@ -2550,7 +2559,7 @@ fn extract_rules(
         charge(inout b, 1);
         let entry = u32_at(in scratch.order, i);
         let e = ent(in t, entry);
-        if entry == group_entry {
+        if Option::Some(entry) == group_entry {
             extract_groups(in t, e, inout b, inout scratch, inout refused);
         } else {
             let severity = read_severity(in t, e);
@@ -2612,11 +2621,11 @@ fn extract_list(
     if value.kind != N_ARRAY || widen_u64(value.count) > LISTED_LIMIT {
         fail(P_SETTINGS);
     }
-    let mut at = value.first;
-    while at != NONE {
+    let mut cursor = value.first;
+    while let Option::Some(index) = cursor {
         charge(inout b, 1);
-        let e = ent(in t, at);
-        at = e.next;
+        let e = ent(in t, index);
+        cursor = e.next;
         let element = node(in t, e.child);
         let path = if element.kind == N_STRING && list != Listed::Renames {
             element
@@ -2626,14 +2635,14 @@ fn extract_list(
             fail(P_SETTINGS);
             element
         };
-        let start = widen_u64(path.first);
+        let start = string_start(path);
         let len = widen_u64(path.count);
         let hash = hash_more(FNV_OFFSET, in t.text.as_slice()[start..(start +% len)]);
         listed.push(listed_mark(list));
         listed.push(hash);
         if list == Listed::Renames {
             let alias = string_member(in t, e.child, in "rename");
-            let from = widen_u64(alias.first);
+            let from = string_start(alias);
             let to = from +% widen_u64(alias.count);
             let joined = hash_more(hash, in RENAMED_AS.as_bytes());
             listed.push(listed_mark(Listed::Aliases));
@@ -2643,10 +2652,13 @@ fn extract_list(
 }
 
 fn string_member(in t: Toml, table: u32, in key: Str) -> TNode eff [Fail[LintFail]] {
-    let found = get_key(in t, table, in key);
-    if found == NONE {
-        fail(P_SETTINGS);
-    }
+    let found = match get_key(in t, table, in key) {
+        Option::Some(e) => e,
+        Option::None => {
+            fail(P_SETTINGS);
+            0
+        }
+    };
     let value = node(in t, ent(in t, found).child);
     if value.kind != N_STRING {
         fail(P_SETTINGS);
@@ -2699,17 +2711,17 @@ fn extract_settings(
     if !is_table(node(in t, table).kind) {
         fail(P_SETTINGS);
     }
-    let mut at = node(in t, table).first;
-    while at != NONE {
-        let e = ent(in t, at);
-        at = e.next;
+    let mut cursor = node(in t, table).first;
+    while let Option::Some(index) = cursor {
+        let e = ent(in t, index);
+        cursor = e.next;
         if entry_is(in t, e, in INCLUDE_LIMIT_KEY) {
             let value = node(in t, e.child);
-            if value.kind != N_INTEGER || value.first == NO_INTEGER {
+            if value.kind != N_INTEGER || value.first == Option::None {
                 fail(P_SETTINGS);
             }
             listed.push(listed_mark(Listed::IncludeLimit));
-            listed.push(widen_u64(value.first));
+            listed.push(widen_u64(value.first.unwrap_or(0)));
             continue;
         }
         let mut list: u64 = 0;
@@ -2787,10 +2799,9 @@ fn extract(
     inout levels: ChunkSeq[u64],
     inout refused: ChunkSeq[u8],
 ) eff [Fail[LintFail]] {
-    let lints = get_key(in t, 0, in "lints");
-    if lints == NONE {
+    guard let Option::Some(lints) = get_key(in t, 0, in "lints") else {
         return;
-    }
+    };
     let lt = ent(in t, lints).child;
     if !is_table(node(in t, lt).kind) {
         fail(P_LINTS_SHAPE);

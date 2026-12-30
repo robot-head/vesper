@@ -60,19 +60,21 @@ pub const VALID: u64 = 0;
 pub const INVALID: u64 = 1;
 pub const UNKNOWN: u64 = 2;
 
-pub const WHY_NONE: u64 = 0;
-// A term the logic does not cover: a wrong sort, width, arity or function.
-pub const WHY_UNSUPPORTED: u64 = 1;
-// The query grew past `Limits::max_gates` or the builder refused a gate.
-pub const WHY_QUERY_TOO_LARGE: u64 = 2;
-// The search spent `Limits::proof_budget` without a verdict.
-pub const WHY_PROOF_BUDGET: u64 = 3;
-// More applications of uninterpreted functions than `Limits::max_applications`.
-pub const WHY_APPLICATION_LIMIT: u64 = 4;
-// More candidate invariants than `Limits::max_qualifiers`.
-pub const WHY_QUALIFIER_LIMIT: u64 = 5;
-// Inference still changed after `Limits::max_rounds` rounds.
-pub const WHY_ROUND_LIMIT: u64 = 6;
+// Why a verdict is `UNKNOWN`.
+pub copy enum UnknownReason {
+    // A term the logic does not cover: a wrong sort, width, arity or function.
+    UnsupportedTerm,
+    // The query grew past `Limits::max_gates` or the builder refused a gate.
+    QueryTooLarge,
+    // The search spent `Limits::proof_budget` without a verdict.
+    ProofBudgetSpent,
+    // More applications of uninterpreted functions than `Limits::max_applications`.
+    ApplicationLimit,
+    // More candidate invariants than `Limits::max_qualifiers`.
+    QualifierLimit,
+    // Inference still changed after `Limits::max_rounds` rounds.
+    RoundLimit,
+}
 
 // A relation chain over three free 64-bit words (`i <= j` and `j < n` imply
 // `i <= j + 1`) needs this much search.
@@ -106,10 +108,11 @@ pub fn default_limits() -> Limits {
 
 pub struct Outcome {
     pub verdict: u64,
-    pub why: u64,
+    // Set when the verdict is `UNKNOWN`.
+    pub why: Option[UnknownReason],
 }
 
-fn outcome(verdict: u64, why: u64) -> Outcome {
+fn outcome(verdict: u64, why: Option[UnknownReason]) -> Outcome {
     Outcome { verdict, why }
 }
 
@@ -392,29 +395,29 @@ fn congruence(inout ctx: Context, in fs: Functions) -> Option[u64] {
 // interpretation of the declared functions? Only a VALID answer is a proof.
 pub fn check(inout ctx: Context, in fs: Functions, in goal: Term, in limits: Limits) -> Outcome {
     if goal.kind != KIND_BOOL {
-        return outcome(UNKNOWN, WHY_UNSUPPORTED);
+        return outcome(UNKNOWN, Option::Some(UnknownReason::UnsupportedTerm));
     }
     if fs.overflowed {
-        return outcome(UNKNOWN, WHY_APPLICATION_LIMIT);
+        return outcome(UNKNOWN, Option::Some(UnknownReason::ApplicationLimit));
     }
     let Option::Some(congruent) = congruence(inout ctx, in fs) else {
-        return outcome(UNKNOWN, WHY_QUERY_TOO_LARGE);
+        return outcome(UNKNOWN, Option::Some(UnknownReason::QueryTooLarge));
     };
     let saved = ctx.assumed;
     let Option::Some(joined) = lit_and(inout ctx, saved, congruent) else {
-        return outcome(UNKNOWN, WHY_QUERY_TOO_LARGE);
+        return outcome(UNKNOWN, Option::Some(UnknownReason::QueryTooLarge));
     };
     ctx.assumed = joined;
     let status = prove_within(inout ctx, in goal, limits.max_gates, limits.proof_budget);
     ctx.assumed = saved;
     if status == PROVED {
-        outcome(VALID, WHY_NONE)
+        outcome(VALID, Option::None)
     } else if status == REFUTED {
-        outcome(INVALID, WHY_NONE)
+        outcome(INVALID, Option::None)
     } else if status == TOO_LARGE {
-        outcome(UNKNOWN, WHY_QUERY_TOO_LARGE)
+        outcome(UNKNOWN, Option::Some(UnknownReason::QueryTooLarge))
     } else {
-        outcome(UNKNOWN, WHY_PROOF_BUDGET)
+        outcome(UNKNOWN, Option::Some(UnknownReason::ProofBudgetSpent))
     }
 }
 
@@ -427,10 +430,10 @@ pub fn check_under(
     in limits: Limits,
 ) -> Outcome {
     let Option::Some(claim) = holds(inout ctx, in goal) else {
-        return outcome(UNKNOWN, WHY_UNSUPPORTED);
+        return outcome(UNKNOWN, Option::Some(UnknownReason::UnsupportedTerm));
     };
     let Option::Some(guarded) = lit_implies(inout ctx, reach, claim) else {
-        return outcome(UNKNOWN, WHY_QUERY_TOO_LARGE);
+        return outcome(UNKNOWN, Option::Some(UnknownReason::QueryTooLarge));
     };
     let wrapped = from_literal(in ctx, guarded, truth(in ctx));
     check(inout ctx, in fs, in wrapped, in limits)
@@ -579,7 +582,7 @@ pub struct Inference {
     rounds: u64,
     changed: bool,
     status: u64,
-    why: u64,
+    why: Option[UnknownReason],
 }
 
 // Start with every candidate alive. A set that `candidates` truncated is
@@ -594,9 +597,9 @@ pub fn inference(in c: Candidates, in limits: Limits) -> Inference {
         changed: true,
         status: if truncated { GAVE_UP } else { INFERRING },
         why: if truncated {
-            WHY_QUALIFIER_LIMIT
+            Option::Some(UnknownReason::QualifierLimit)
         } else {
-            WHY_NONE
+            Option::None
         },
     }
 }
@@ -649,7 +652,7 @@ pub fn next_round(inout inf.{changed, rounds, status, why}: Inference, in limits
     }
     if inf.rounds >= limits.max_rounds {
         inf.status = GAVE_UP;
-        inf.why = WHY_ROUND_LIMIT;
+        inf.why = Option::Some(UnknownReason::RoundLimit);
         return false;
     }
     inf.rounds = inf.rounds +% 1;
@@ -745,7 +748,7 @@ pub fn assume_alive_under(
 // VALID once the rounds converged, UNKNOWN with the exhausted limit before.
 pub fn conclude(in inf: Inference) -> Outcome {
     if inf.status == CONVERGED {
-        outcome(VALID, WHY_NONE)
+        outcome(VALID, Option::None)
     } else {
         outcome(UNKNOWN, inf.why)
     }
@@ -1055,7 +1058,7 @@ test {
         // A tautology is still rejected: the pipeline no longer models `fs`.
         let tautology = rel(inout ctx, Op::TermEq, in fx, in fx);
         let verdict = check(inout ctx, in fs, in tautology, in limits);
-        second && !admits(verdict) && verdict.why == WHY_APPLICATION_LIMIT
+        second && !admits(verdict) && verdict.why == Option::Some(UnknownReason::ApplicationLimit)
     }
 
     fn test_exhausted_work_limits_reject() -> bool {
@@ -1080,9 +1083,9 @@ test {
         let small_verdict = check(inout ctx, in fs, in commutes, in small);
         !admits(starved_verdict)
             && starved_verdict.verdict == UNKNOWN
-            && starved_verdict.why == WHY_PROOF_BUDGET
+            && starved_verdict.why == Option::Some(UnknownReason::ProofBudgetSpent)
             && !admits(small_verdict)
-            && small_verdict.why == WHY_QUERY_TOO_LARGE
+            && small_verdict.why == Option::Some(UnknownReason::QueryTooLarge)
     }
 
     fn test_cheap_claims_are_decided_within_default_limits() -> bool {
@@ -1108,7 +1111,7 @@ test {
         let fs = functions();
         let x = word(inout ctx);
         let verdict = check(inout ctx, in fs, in x, in default_limits());
-        verdict.verdict == UNKNOWN && verdict.why == WHY_UNSUPPORTED
+        verdict.verdict == UNKNOWN && verdict.why == Option::Some(UnknownReason::UnsupportedTerm)
     }
 
     // `i = 0; while i < n { i = i + 1 }`: candidates include bounds on `i`
@@ -1237,7 +1240,7 @@ test {
         candidate_count(in c) == 3
             && !next_round(inout inf, in limits)
             && !admits(verdict)
-            && verdict.why == WHY_QUALIFIER_LIMIT
+            && verdict.why == Option::Some(UnknownReason::QualifierLimit)
     }
 
     fn test_round_limit_rejects_unfinished_inference() -> bool {
@@ -1252,7 +1255,7 @@ test {
         retire(inout inf, 0);
         let more = next_round(inout inf, in limits);
         let verdict = conclude(in inf);
-        !more && !admits(verdict) && verdict.why == WHY_ROUND_LIMIT
+        !more && !admits(verdict) && verdict.why == Option::Some(UnknownReason::RoundLimit)
     }
 
     fn test_candidates_over_ill_sorted_variables_retire() -> bool {

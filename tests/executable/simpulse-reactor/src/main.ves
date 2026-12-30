@@ -43,6 +43,8 @@ const FILE: u64 = 4;
 const WAL: u64 = 5;
 const RING: u32 = 12;
 const TORN_BYTES: u64 = 7;
+// Longer than the one record the log holds when it is read.
+const PROBE_BYTES: u64 = 64;
 
 fn wait(duration: u64) -> bool eff [Async, Clock] {
     let start = Clock::now_ns();
@@ -110,6 +112,30 @@ fn disk_config() -> DiskConfig {
         max_bytes: 1024,
         max_record_bytes: 100,
     }
+}
+
+// A read of the log finds a record that was appended and not flushed.
+fn read_unflushed() -> bool eff [Storage] {
+    let mut payload = String::new();
+    payload.push_str(in BATCH);
+    match Storage::append_wal(WAL, in payload) {
+        Result::Err(_) => false,
+        Result::Ok(_) => match Storage::submit_read(WAL, 0, PROBE_BYTES) {
+            Result::Err(_) => false,
+            Result::Ok(ticket) => match Storage::await_cqe(sink ticket) {
+                Result::Ok(found) => !found.is_empty(),
+                Result::Err(_) => false,
+            },
+        },
+    }
+}
+
+fn test_unflushed_read() -> bool {
+    let Option::Some(disk) = Disk::open(disk_config(), bytes()) else {
+        return false;
+    };
+    let (found, _) = with_storage(sink disk, || read_unflushed());
+    found
 }
 
 pub fn test_disk() -> bool {
@@ -365,7 +391,7 @@ pub fn main() -> u64 {
     if !clock_test() {
         return TIME;
     }
-    if !test_disk() {
+    if !test_disk() || !test_unflushed_read() {
         return DISK;
     }
     if !round_trip() {

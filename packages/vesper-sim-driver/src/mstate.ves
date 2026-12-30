@@ -177,15 +177,19 @@ const RECORD_WORDS: u64 = 3;
 const RECORD_LSN: u64 = 0;
 const RECORD_START: u64 = 1;
 const RECORD_LEN: u64 = 2;
-const DAMAGE_NONE: u8 = 0;
+const DAMAGE_INTACT: u8 = 0;
 const DAMAGE_TORN_HEADER: u8 = 1;
 const DAMAGE_TORN_PAYLOAD: u8 = 2;
 const DAMAGE_BAD_CHECK: u8 = 3;
 const DAMAGE_OUT_OF_ORDER: u8 = 4;
 const DROP_PARTITIONED: u8 = 0;
 const FRAME_HEADER_BYTES: u64 = 20;
-const NO_LSN: u64 = 0;
-const NO_MESSAGE: u64 = 0;
+// The word of a flush timer whose flush succeeds; a failing one holds the
+// failure code plus one.
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "a timer's words are plain numbers; 0 is a flush that succeeds"
+)
 const NO_FAILURE: u64 = 0;
 
 // What an operation did.
@@ -254,7 +258,7 @@ pub struct LogBox {
 pub struct NetBox {
     net: NetState,
     // The in-flight and queued messages: id, destination, payload.
-    ids: ChunkSeq[u64],
+    ids: ChunkSeq[Option[u64]],
     tos: ChunkSeq[u64],
     texts: ChunkSeq[ChunkSeq[u8]],
 }
@@ -447,7 +451,7 @@ fn put_choice(inout t: ChunkSeq[u8], records: u64, torn: u64) {
 
 // The `TailDamage` of a port code, `null` for none.
 fn put_damage(inout t: ChunkSeq[u8], code: u8, expected: u64, found: u64) {
-    if code == DAMAGE_NONE {
+    if code == DAMAGE_INTACT {
         put_text(inout t, in "null");
     } else if code == DAMAGE_TORN_HEADER {
         put_text(inout t, in "\"torn_header\"");
@@ -788,7 +792,7 @@ pub fn model_new(in s: Doc, node: u64) -> Model {
                 in delays.as_slice(),
                 in endpoints.as_slice(),
             ),
-            ids: ChunkSeq::new[u64](),
+            ids: ChunkSeq::new[Option[u64]](),
             tos: ChunkSeq::new[u64](),
             texts: ChunkSeq::new[ChunkSeq[u8]](),
         };
@@ -889,7 +893,7 @@ fn take_net(inout m.{nets}: Model, i: u64) -> NetBox {
             let empty = ChunkSeq::new[u64]();
             NetBox {
                 net: net_state_new(0, 0, 0, 0, in empty.as_slice(), in empty.as_slice()),
-                ids: ChunkSeq::new[u64](),
+                ids: ChunkSeq::new[Option[u64]](),
                 tos: ChunkSeq::new[u64](),
                 texts: ChunkSeq::new[ChunkSeq[u8]](),
             }
@@ -923,16 +927,16 @@ fn target_of_net(in m: Model, net: u64) -> u64 {
     net +% m.log_names.len()
 }
 
-// Count one operation of `op` on `target` and say whether a failure rule
-// fires: the occurrence and the code to fail with, or NO_FAILURE codes.
-fn injected(inout m.{failures}: Model, target: u64, op: u64, inout code: u64) -> u64 {
+// Count one operation of `op` on `target`: the occurrence, and the code to
+// fail with if a failure rule fires.
+fn injected(inout m.{failures}: Model, target: u64, op: u64) -> (u64, Option[u64]) {
     let (occurrence, has_code, rule_code) = sim_failure_table_next(inout m.failures, target, op);
-    if has_code {
-        code = rule_code +% 1;
+    let code = if has_code {
+        Option::Some(rule_code)
     } else {
-        code = NO_FAILURE;
-    }
-    occurrence
+        Option::None
+    };
+    (occurrence, code)
 }
 
 // ---- Operations.
@@ -1111,10 +1115,8 @@ fn op_wal_append_with_buffers(
         o.message.extend(in message.as_slice());
         return;
     }
-    let mut code: u64 = NO_FAILURE;
-    let occurrence = injected(inout m, target_of_log(in m, log), FAIL_APPEND, inout code);
-    if code != NO_FAILURE {
-        let rule_code = code -% 1;
+    let (occurrence, code) = injected(inout m, target_of_log(in m, log), FAIL_APPEND);
+    if let Option::Some(rule_code) = code {
         ev_injected(
             inout o.events,
             in name.as_slice(),
@@ -1187,8 +1189,7 @@ pub fn op_wal_flush(
         }
         return;
     }
-    let mut code: u64 = NO_FAILURE;
-    let occurrence = injected(inout m, target_of_log(in m, log), FAIL_FLUSH, inout code);
+    let (occurrence, code) = injected(inout m, target_of_log(in m, log), FAIL_FLUSH);
     let delay = word(in m.log_delay.as_slice(), log);
     let complete_at = now +% delay;
     if complete_at < now {
@@ -1207,13 +1208,13 @@ pub fn op_wal_flush(
     }
     let lsns = wal_state_in_flight_lsns(in b.wal);
     o.uses_request = true;
-    if code != NO_FAILURE {
+    if let Option::Some(rule_code) = code {
         ev_injected(
             inout o.events,
             in name.as_slice(),
             FAIL_FLUSH,
             occurrence,
-            code -% 1,
+            rule_code,
             in task,
             now,
         );
@@ -1228,7 +1229,11 @@ pub fn op_wal_flush(
     ev_num(inout t, in "at_ns", now);
     ev_close(inout t);
     o.events.push(sink t);
-    push_timer(inout o.timers, TIMER_FLUSH, log, request, generation, epoch, code, complete_at);
+    let fails = match code {
+        Option::Some(rule_code) => rule_code +% 1,
+        Option::None => NO_FAILURE,
+    };
+    push_timer(inout o.timers, TIMER_FLUSH, log, request, generation, epoch, fails, complete_at);
     put_log(inout m, log, sink b);
     o.code = STEP_PARK;
 }
@@ -1257,35 +1262,43 @@ pub fn op_wal_read(
     ev_str(inout t, in "task", in task);
     ev_num(inout t, in "index", index);
     ev_key(inout t, in "lsn");
-    if lsn == NO_LSN {
-        put_text(inout t, in "null");
-    } else {
-        put_decimal(inout t, lsn);
+    match lsn {
+        Option::Some(lsn) => put_decimal(inout t, lsn),
+        Option::None => put_text(inout t, in "null"),
     }
     ev_num(inout t, in "at_ns", now);
     ev_close(inout t);
     o.events.push(sink t);
-    if lsn == NO_LSN {
-        put_text(inout o.response, in "\"None\"");
-    } else {
-        put_text(inout o.response, in "{\"Some\":");
-        o.response.extend(in payload_of(in b, lsn).as_slice());
-        o.response.push(CLOSE_BRACE);
+    match lsn {
+        Option::Some(lsn) => {
+            put_text(inout o.response, in "{\"Some\":");
+            o.response.extend(in payload_of(in b, lsn).as_slice());
+            o.response.push(CLOSE_BRACE);
+        },
+        Option::None => put_text(inout o.response, in "\"None\""),
     }
     put_log(inout m, log, sink b);
     o.code = STEP_IMMEDIATE;
+}
+
+// Whether the `i`th message kept is `id`.
+fn holds_id(in ids: ChunkSeq[Option[u64]], i: u64, id: u64) -> bool {
+    match ids.try_get(i) {
+        Option::Some(Option::Some(kept)) => kept == id,
+        _ => false,
+    }
 }
 
 // The message `id`'s payload, and forget it.
 fn take_message(inout b.{ids, texts}: NetBox, id: u64) -> ChunkSeq[u8] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..b.ids.len() {
-        if word(in b.ids.as_slice(), i) == id && id != NO_MESSAGE {
+        if holds_id(in b.ids, i, id) {
             match b.texts.try_get(i) {
                 Option::Some(t) => text.extend(in t.as_slice()),
                 Option::None => {},
             }
-            let _ = b.ids.try_set(i, NO_MESSAGE);
+            let _ = b.ids.try_set(i, Option::None);
             let _ = b.texts.try_set(i, sink ChunkSeq::new[u8]());
             return text;
         }
@@ -1295,7 +1308,7 @@ fn take_message(inout b.{ids, texts}: NetBox, id: u64) -> ChunkSeq[u8] {
 
 fn message_to(in b: NetBox, id: u64) -> u64 {
     for i in 0..b.ids.len() {
-        if word(in b.ids.as_slice(), i) == id && id != NO_MESSAGE {
+        if holds_id(in b.ids, i, id) {
             return word(in b.tos.as_slice(), i);
         }
     }
@@ -1316,11 +1329,9 @@ pub fn op_net_send(
     inout o.{code, events, message, response, timers}: Out,
 ) {
     let name = net_name(in m, net);
-    let mut code: u64 = NO_FAILURE;
-    let occurrence = injected(inout m, target_of_net(in m, net), FAIL_SEND, inout code);
+    let (occurrence, code) = injected(inout m, target_of_net(in m, net), FAIL_SEND);
     let mut b = take_net(inout m, net);
-    if code != NO_FAILURE {
-        let rule_code = code -% 1;
+    if let Option::Some(rule_code) = code {
         ev_injected(
             inout o.events,
             in name.as_slice(),
@@ -1410,7 +1421,7 @@ pub fn op_net_send(
         },
     }
     if !dropped {
-        b.ids.push(id);
+        b.ids.push(Option::Some(id));
         b.tos.push(to);
         let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
         kept.extend(in message);
@@ -1463,7 +1474,7 @@ pub fn op_net_recv(
     let name = net_name(in m, net);
     let mut b = take_net(inout m, net);
     let taken = net_state_take_queued(inout b.net, endpoint);
-    if taken != NO_MESSAGE {
+    if let Option::Some(taken) = taken {
         let text = take_message(inout b, taken);
         let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
         ev_open(inout t, in "net_taken");

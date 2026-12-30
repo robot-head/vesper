@@ -53,7 +53,29 @@ use self::tree::{Event, NodeKind, build_events, report_into, tree_new};
 use self::util::{add, byte, inc, narrow, shl, u32_at, u64_at, u8_at, w32};
 use self::words::{w_alias, w_fip, w_model, w_pub, w_test, w_tiled, w_trait, w_use};
 
-fn none() -> u64 { 18446744073709551615 }
+// The recovery tables' word for an absent value.
+@allow(adhoc_sentinel_protocol, reason = "the absent word of the recovery tables' rows")
+const ABSENT_WORD: u64 = 18446744073709551615;
+
+@allow(adhoc_sentinel_protocol, reason = "writes the recovery tables' absent word")
+fn row_word(value: Option[u64]) -> u64 {
+    value.unwrap_or(ABSENT_WORD)
+}
+
+@allow(adhoc_sentinel_protocol, reason = "reads the recovery tables' absent word")
+fn row_value(word: u64) -> Option[u64] {
+    if word == ABSENT_WORD {
+        Option::None
+    } else {
+        Option::Some(word)
+    }
+}
+
+// A declaration's first tokens: its kind and the token of its name.
+copy struct Head {
+    kind: u64,
+    name: Option[u64],
+}
 
 // ---------------------------------------------------------------- limits
 
@@ -197,7 +219,7 @@ const DECL_OPAQUE: u64 = 2;
 
 // `prefix`: the declaration kind at token `at` and its name token, else
 // (none, none).
-fn prefix(in t: Tokens, at: u64) -> (u64, u64) {
+fn prefix(in t: Tokens, at: u64) -> Option[Head] {
     let mut i = at;
     if word(in t, i, w_tiled()) && kind_at(in t, next(in t, inc(i))) == k_l_paren() {
         i = inc(next(in t, inc(i)));
@@ -208,7 +230,7 @@ fn prefix(in t: Tokens, at: u64) -> (u64, u64) {
             i = inc(i);
         }
         if kind_at(in t, i) != k_r_paren() {
-            return (none(), none());
+            return Option::None;
         }
         i = next(in t, inc(i));
     }
@@ -229,19 +251,19 @@ fn prefix(in t: Tokens, at: u64) -> (u64, u64) {
         if !saw_fip && is_mode(kind_at(in t, i)) {
             i = next(in t, inc(i));
             if !is_type(kind_at(in t, i)) {
-                return (none(), none());
+                return Option::None;
             }
         }
         let k = kind_at(in t, i);
         if k != k_fn()
             && (saw_fip || (!is_type(k) && !word(in t, i, w_trait()) && !word(in t, i, w_model())))
         {
-            return (none(), none());
+            return Option::None;
         }
     }
     let k = kind_at(in t, i);
     if saw_fip && k != k_fn() {
-        return (none(), none());
+        return Option::None;
     }
     let after = next(in t, inc(i));
     let n = if k == k_effect() && word(in t, after, w_alias()) {
@@ -266,31 +288,32 @@ fn prefix(in t: Tokens, at: u64) -> (u64, u64) {
     } else if word(in t, i, w_use()) {
         (DECL_USE, TokenSentinel::Missing)
     } else {
-        return (none(), none());
+        return Option::None;
     };
     let nk = kind_at(in t, n);
     let name = if name_kind != TokenSentinel::Missing
         && (nk == name_kind || (kind == DECL_FUNCTION && nk == k_self_kw()))
     {
-        n
+        Option::Some(n)
     } else {
-        none()
+        Option::None
     };
-    (kind, name)
+    Option::Some(Head { kind, name })
 }
 
 fn anchor(in t: Tokens, at: u64) -> bool {
-    let (kind, name) = prefix(in t, at);
-    if kind == none() {
-        return false;
+    match prefix(in t, at) {
+        Option::Some(head) => {
+            if head.kind == DECL_IMPL {
+                true
+            } else if head.kind == DECL_USE {
+                word(in t, next(in t, inc(at)), w_model())
+            } else {
+                head.name != Option::None
+            }
+        },
+        Option::None => false,
     }
-    if kind == DECL_IMPL {
-        return true;
-    }
-    if kind == DECL_USE {
-        return word(in t, next(in t, inc(at)), w_model());
-    }
-    name != none()
 }
 
 fn closing(k: u8) -> u8 {
@@ -323,19 +346,19 @@ fn spelled(in b: Slice[u8], in t: Tokens, i: u64, in s: Slice[u8]) -> bool {
 }
 
 // `macro_start`: the opening delimiter of a macro call or quote at `at`,
-// else none.
-fn macro_start(in b: Slice[u8], in t: Tokens, at: u64) -> u64 {
+// if one is there.
+fn macro_start(in b: Slice[u8], in t: Tokens, at: u64) -> Option[u64] {
     let k = kind_at(in t, at);
     if k != k_lower() && k != k_upper() {
-        return none();
+        return Option::None;
     }
     let n = next(in t, inc(at));
     if kind_at(in t, n) == k_bang() {
         let open = next(in t, inc(n));
         if closing(kind_at(in t, open)) != TokenSentinel::Missing {
-            return open;
+            return Option::Some(open);
         }
-        return none();
+        return Option::None;
     }
     if k == k_lower()
         && kind_at(in t, n) == k_l_brace()
@@ -343,12 +366,12 @@ fn macro_start(in b: Slice[u8], in t: Tokens, at: u64) -> u64 {
             || spelled(in b, in t, at, in "quasiquote".as_bytes())
             || spelled(in b, in t, at, in "syntax_quote".as_bytes()))
     {
-        return n;
+        return Option::Some(n);
     }
-    none()
+    Option::None
 }
 
-// `macro_end`: (error, the token after the balanced closer or none).
+// `macro_end`: (error, the token after the balanced closer if it closes).
 fn macro_end(
     in t: Tokens,
     in lim: ChunkSeq[u64],
@@ -356,7 +379,7 @@ fn macro_end(
     limit: u64,
     inout work: u64,
     inout stack: ChunkSeq[u8],
-) -> (u64, u64) {
+) -> (u64, Option[u64]) {
     stack.clear();
     stack.push(closing(kind_at(in t, open)));
     let mut i = inc(open);
@@ -365,13 +388,13 @@ fn macro_end(
             break;
         }
         if !charge(inout work, 1) {
-            return (17, none());
+            return (17, Option::None);
         }
         let k = kind_at(in t, i);
         let c = closing(k);
         if c != TokenSentinel::Missing {
             if stack.len() >= l_depth(in lim) {
-                return (13, none());
+                return (13, Option::None);
             }
             stack.push(c);
         } else if is_closer(k) {
@@ -385,37 +408,42 @@ fn macro_end(
                 stack.truncate(n -% 1);
             }
             if top != k {
-                return (0, none());
+                return (0, Option::None);
             }
             if n == 1 {
-                return (0, inc(i));
+                return (0, Option::Some(inc(i)));
             }
         }
         i = inc(i);
     }
-    (0, none())
+    (0, Option::None)
 }
 
-// The result of `extent`: error, end token, body range (body_start none
-// when there is no body) and whether the extent is uncertain. Macro spans
+// The result of `extent`: error, end token, body range (when there is a
+// body) and whether the extent is uncertain. Macro spans
 // go on `macros` as start/end pairs.
 copy struct Extent {
     err: u64,
     end: u64,
-    body_start: u64,
-    body_end: u64,
+    body_start: Option[u64],
+    body_end: Option[u64],
     uncertain: bool,
 }
 
-fn extent_of(err: u64, end: u64, body_start: u64, body_end: u64, uncertain: bool) -> Extent {
+fn extent_of(
+    err: u64,
+    end: u64,
+    body_start: Option[u64],
+    body_end: u64,
+    uncertain: bool,
+) -> Extent {
     Extent {
         err,
         end,
         body_start,
-        body_end: if body_start == none() {
-            none()
-        } else {
-            body_end
+        body_end: match body_start {
+            Option::Some(_) => Option::Some(body_end),
+            Option::None => Option::None,
         },
         uncertain,
     }
@@ -463,28 +491,28 @@ fn extent(
     }
     let mut i = if kind == DECL_OTHER { start } else { inc(head) };
     stack.clear();
-    let mut body_start = none();
+    let mut body_start: Option[u64] = Option::None;
     let mut uncertain = false;
     loop {
         if i >= eof {
             break;
         }
         if !charge(inout work, 1) {
-            return extent_of(17, 0, none(), 0, false);
+            return extent_of(17, 0, Option::None, 0, false);
         }
         if w32(in t.start, i) >= opaque {
             return extent_of(0, eof, body_start, n, true);
         }
         let open = macro_start(in b, in t, i);
-        if open != none() {
+        if let Option::Some(open) = open {
             let (e, found) = macro_end(in t, in lim, open, eof, inout work, inout macro_stack);
             if e != 0 {
-                return extent_of(e, 0, none(), 0, false);
+                return extent_of(e, 0, Option::None, 0, false);
             }
             let at = w32(in t.start, i);
-            let end = if found == none() { eof } else { found };
+            let end = found.unwrap_or(eof);
             if shl(l_sites(in lim), 1) <= macros.len() {
-                return extent_of(14, 0, none(), 0, false);
+                return extent_of(14, 0, Option::None, 0, false);
             }
             macros.push(at);
             macros.push(token_end(in t, end -% 1));
@@ -495,10 +523,13 @@ fn extent(
             continue;
         }
         let k = kind_at(in t, i);
-        if !trivia_kind(k) && (kind == DECL_FUNCTION || body_start == none()) && anchor(in t, i) {
+        if !trivia_kind(k)
+            && (kind == DECL_FUNCTION || body_start == Option::None)
+            && anchor(in t, i)
+        {
             return extent_of(0, i, body_start, w32(in t.start, i), true);
         }
-        if k == k_l_brace() && body_start == none() {
+        if k == k_l_brace() && body_start == Option::None {
             // The body opens unless the brace follows a `.`.
             let mut prev = i;
             let mut dot = false;
@@ -518,7 +549,7 @@ fn extent(
                     uncertain = true;
                     stack.clear();
                 }
-                body_start = w32(in t.start, i);
+                body_start = Option::Some(w32(in t.start, i));
                 stack.push(k_r_brace());
                 i = inc(i);
                 continue;
@@ -527,21 +558,21 @@ fn extent(
         let c = closing(k);
         if c != TokenSentinel::Missing {
             if stack.len() >= l_depth(in lim) {
-                return extent_of(13, 0, none(), 0, false);
+                return extent_of(13, 0, Option::None, 0, false);
             }
             stack.push(c);
         } else if is_closer(k) {
             let sn = stack.len();
             if sn != 0 && u8_at(in stack, sn -% 1) == k {
                 stack.truncate(sn -% 1);
-                if body_start != none() && sn == 1 {
+                if body_start != Option::None && sn == 1 {
                     return extent_of(0, inc(i), body_start, token_end(in t, i), uncertain);
                 }
             } else {
                 uncertain = true;
             }
-        } else if k == k_semi() && body_start == none() {
-            return extent_of(0, inc(i), none(), 0, uncertain);
+        } else if k == k_semi() && body_start == Option::None {
+            return extent_of(0, inc(i), Option::None, 0, uncertain);
         }
         i = inc(i);
     }
@@ -550,7 +581,7 @@ fn extent(
         i,
         body_start,
         n,
-        !stack.is_empty() || (kind != DECL_OTHER && body_start == none()),
+        !stack.is_empty() || (kind != DECL_OTHER && body_start == Option::None),
     )
 }
 
@@ -685,8 +716,15 @@ fn failed(code: u64) -> Recovered {
 
 // `parse_recovery(source, limits)`.
 // Reuse the delimiter stacks and span buffers across declarations.
+// What `assemble` checks of a declaration beside its row.
+copy struct DeclInfo {
+    name: Option[u64],
+    context: Option[u64],
+    first_node: u64,
+}
+
 struct RecoveryScratch {
-    info: ChunkSeq[u64],
+    info: ChunkSeq[DeclInfo],
     spans: ChunkSeq[u64],
     declaration_stack: ChunkSeq[u8],
     macro_stack: ChunkSeq[u8],
@@ -743,7 +781,7 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
     // is no context) and the first node of the declaration.
     let mut decls = ChunkSeq::new[u64]();
     let mut scratch = RecoveryScratch {
-        info: ChunkSeq::new[u64](),
+        info: ChunkSeq::new[DeclInfo](),
         spans: ChunkSeq::new[u64](),
         declaration_stack: ChunkSeq::new[u8](),
         macro_stack: ChunkSeq::new[u8](),
@@ -772,8 +810,15 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
         if owner >= l_decls(in lim) {
             return failed(15);
         }
-        let (pk, name) = prefix(in t, start);
-        let kind = if pk == none() { DECL_OTHER } else { pk };
+        let head = prefix(in t, start);
+        let kind = match head {
+            Option::Some(head) => head.kind,
+            Option::None => DECL_OTHER,
+        };
+        let name = match head {
+            Option::Some(head) => head.name,
+            Option::None => Option::None,
+        };
         scratch.spans.clear();
         let ext = extent(
             in b,
@@ -800,20 +845,20 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
         let span_start = w32(in t.start, start);
         let span_end = token_end(in t, end -% 1);
         let lexical = span_end > opaque;
-        let has_body = ext.body_start != none();
+        let has_body = ext.body_start != Option::None;
         let test_block = word(in t, start, w_test())
             && kind_at(in t, next(in t, inc(start))) == k_l_brace();
         let opaque_item = lexical
             || !scratch.spans.is_empty()
             || (kind == DECL_OTHER && !test_block)
             || (ext.uncertain && kind != DECL_FUNCTION)
-            || (name == none() && kind != DECL_IMPL && kind != DECL_USE && !test_block);
+            || (name == Option::None && kind != DECL_IMPL && kind != DECL_USE && !test_block);
         let mut status = DECL_RECOVERED;
         let mut header_start = span_start;
-        let mut header_end = if has_body { ext.body_start } else { span_end };
-        let mut green_start = none();
-        let mut green_end = none();
-        let mut context = none();
+        let mut header_end = ext.body_start.unwrap_or(span_end);
+        let mut green_start: Option[u64] = Option::None;
+        let mut green_end: Option[u64] = Option::None;
+        let mut context: Option[u64] = Option::None;
         let mut declared_start = span_start;
         let first_node = nodes;
         if opaque_item {
@@ -868,7 +913,7 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
                 if has_header
                     && u64_at(in p.hdr, 2) == 1
                     && has_body
-                    && ext.body_start == u64_at(in p.hdr, 1)
+                    && ext.body_start == Option::Some(u64_at(in p.hdr, 1))
                 {
                     header_start = u64_at(in p.hdr, 0);
                     header_end = u64_at(in p.hdr, 1);
@@ -883,13 +928,14 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
                 if kind == DECL_FUNCTION && has_header && has_body {
                     if u64_at(in p.hdr, 2) == 1 && u64_at(in p.hdr, 3) == 1 {
                         let rows = u64_at(in p.hdr, 4);
-                        context = add(
+                        let work = add(
                             names_work(in t, in p.hdr_syms, 0, rows),
                             names_work(in t, in p.hdr_syms, rows, p.hdr_syms.len()),
                         );
+                        context = Option::Some(work);
                         names_bytes = add(
                             names_bytes,
-                            add(context, (p.hdr_syms.len()) *% (NAME_HANDLE_BYTES -% 1)),
+                            add(work, (p.hdr_syms.len()) *% (NAME_HANDLE_BYTES -% 1)),
                         );
                     }
                     green_start = ext.body_start;
@@ -950,25 +996,26 @@ pub fn recover(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Recovered {
             );
         }
         decls.push(kind);
-        if name == none() {
-            decls.push(none());
-            decls.push(none());
-        } else {
-            decls.push(w32(in t.start, name));
-            decls.push(token_end(in t, name));
+        match name {
+            Option::Some(name) => {
+                decls.push(w32(in t.start, name));
+                decls.push(token_end(in t, name));
+            },
+            Option::None => {
+                decls.push(ABSENT_WORD);
+                decls.push(ABSENT_WORD);
+            },
         }
         decls.push(declared_start);
         decls.push(span_end);
         decls.push(header_start);
         decls.push(header_end);
-        decls.push(ext.body_start);
-        decls.push(ext.body_end);
-        decls.push(green_start);
-        decls.push(green_end);
+        decls.push(row_word(ext.body_start));
+        decls.push(row_word(ext.body_end));
+        decls.push(row_word(green_start));
+        decls.push(row_word(green_end));
         decls.push(status);
-        scratch.info.push(name);
-        scratch.info.push(context);
-        scratch.info.push(first_node);
+        scratch.info.push(DeclInfo { name, context, first_node });
         cursor = end;
     }
     ev.push(Event::NodeFinish);
@@ -1024,7 +1071,7 @@ pub fn parse_recovery_tables(in source: Str, in lim: ChunkSeq[u64]) -> ChunkSeq[
         }
         let root = u64_at(in sites, add(at, 4));
         if root == 0 {
-            r#out.push(none());
+            r#out.push(ABSENT_WORD);
         } else {
             let r = root -% 1;
             let mark = r#out.len();
@@ -1038,14 +1085,14 @@ pub fn parse_recovery_tables(in source: Str, in lim: ChunkSeq[u64]) -> ChunkSeq[
     r#out
 }
 
-// The work `assemble` spends on the recovery syntax of `b` under `lim`, or
-// `none()` when parsing fails.
-pub fn recovery_assembly(in b: Slice[u8], in lim: ChunkSeq[u64]) -> u64 {
+// The work `assemble` spends on the recovery syntax of `b` under `lim`, when
+// it parses.
+pub fn recovery_assembly(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Option[u64] {
     let r = recover(in b, in lim);
     if r.code != 0 {
-        return none();
+        return Option::None;
     }
-    r.assembled
+    Option::Some(r.assembled)
 }
 
 // The sizes `Session` update charges for the metadata it retains
@@ -1064,11 +1111,11 @@ const RECEIVER_BYTES: u64 = 40;
 const SPAN_BYTES: u64 = 16;
 
 // The work `charge_inventory` charges for the recovery syntax of `b`
-// under `lim`, or `none()` when parsing fails.
-pub fn recovery_inventory(in b: Slice[u8], in lim: ChunkSeq[u64]) -> u64 {
+// under `lim`, when it parses.
+pub fn recovery_inventory(in b: Slice[u8], in lim: ChunkSeq[u64]) -> Option[u64] {
     let mut r = recover(in b, in lim);
     if r.code != 0 {
-        return none();
+        return Option::None;
     }
     let mut total = add((r.decls.len() / DECLARATION_WORDS) *% DECLARATION_BYTES, r.names);
     let diagnostics = r.d.code.len();
@@ -1093,7 +1140,7 @@ pub fn recovery_inventory(in b: Slice[u8], in lim: ChunkSeq[u64]) -> u64 {
             total = add(total, add(RECEIVER_BYTES, projections *% SPAN_BYTES));
         }
     }
-    total
+    Option::Some(total)
 }
 
 // The member tokens read from the receiver root `r` before `limit` (the
@@ -1167,8 +1214,8 @@ fn token_kind_ok(in t: Tokens, i: u64, receiver: bool, projection: bool) -> bool
     !receiver && k == k_upper()
 }
 
-// The token of `t` that spans `start..end`, else none.
-fn token_at(in t: Tokens, start: u64, end: u64) -> u64 {
+// The token of `t` that spans `start..end`, if one does.
+fn token_at(in t: Tokens, start: u64, end: u64) -> Option[u64] {
     // Binary search on the starts.
     let mut lo: u64 = 0;
     let mut hi = last(in t);
@@ -1184,9 +1231,9 @@ fn token_at(in t: Tokens, start: u64, end: u64) -> u64 {
         }
     }
     if lo < last(in t) && w32(in t.start, lo) == start && token_end(in t, lo) == end {
-        lo
+        Option::Some(lo)
     } else {
-        none()
+        Option::None
     }
 }
 
@@ -1200,7 +1247,7 @@ fn assemble(
     in tree: Tree,
     in d: Diags,
     in decls: ChunkSeq[u64],
-    in info: ChunkSeq[u64],
+    in info: ChunkSeq[DeclInfo],
     inout members: ChunkSeq[u64],
     in sites: ChunkSeq[u64],
     inout cost: u64,
@@ -1283,10 +1330,10 @@ fn assemble(
         let span_end = u64_at(in decls, add(at, 4));
         let header_start = u64_at(in decls, add(at, 5));
         let header_end = u64_at(in decls, add(at, 6));
-        let body_start = u64_at(in decls, add(at, 7));
-        let body_end = u64_at(in decls, add(at, 8));
-        let green_start = u64_at(in decls, add(at, 9));
-        let green_end = u64_at(in decls, add(at, 10));
+        let body_start = row_value(u64_at(in decls, add(at, 7)));
+        let body_end = row_value(u64_at(in decls, add(at, 8)));
+        let green_start = row_value(u64_at(in decls, add(at, 9)));
+        let green_end = row_value(u64_at(in decls, add(at, 10)));
         let s = span_check(in b, inout used, max, span_start, span_end);
         if s != 0 {
             return s;
@@ -1299,8 +1346,11 @@ fn assemble(
             return 4;
         }
         previous_end = span_end;
-        let name = u64_at(in info, j *% 3);
-        if name != none() {
+        let declared = match info.try_get(j) {
+            Option::Some(declared) => declared,
+            Option::None => return 4,
+        };
+        if let Option::Some(name) = declared.name {
             let s = span_check(in b, inout used, max, name_start, name_end);
             if s != 0 {
                 return s;
@@ -1318,7 +1368,8 @@ fn assemble(
                 return 18;
             }
         }
-        if body_start != none() {
+        if let Option::Some(body_start) = body_start {
+            let body_end = row_word(body_end);
             let s = span_check(in b, inout used, max, body_start, body_end);
             if s != 0 {
                 return s;
@@ -1327,43 +1378,42 @@ fn assemble(
                 return 4;
             }
         }
-        let context = u64_at(in info, inc(j *% 3));
-        if green_start != none() {
+        let context = declared.context;
+        if let Option::Some(green_start) = green_start {
+            let green_end = row_word(green_end);
             let s = span_check(in b, inout used, max, green_start, green_end);
             if s != 0 {
                 return s;
             }
             // The first node (after the root, in preorder) over the body,
             // a BLOCK when the body has a context.
-            let mut found = none();
-            let mut k = u64_at(in info, add(j *% 3, 2));
+            let mut found: Option[u64] = Option::None;
+            let mut k = declared.first_node;
             loop {
                 if k >= tree.node_kind.len() {
                     break;
                 }
                 if w32(in tree.node_start, k) == green_start
                     && w32(in tree.node_end, k) == green_end
-                    && (context == none() || u8_at(in tree.node_kind, k) == NodeKind::Block)
+                    && (context == Option::None || u8_at(in tree.node_kind, k) == NodeKind::Block)
                 {
-                    found = k;
+                    found = Option::Some(k);
                     break;
                 }
                 k = inc(k);
             }
-            let visited = if found == none() {
-                tree.node_kind.len() -% 1
-            } else {
-                found
-            };
+            let visited = found.unwrap_or(tree.node_kind.len() -% 1);
             if !spend(inout used, visited, max) {
                 return 17;
             }
-            if found == none() {
+            if found == Option::None {
                 return 4;
             }
         }
-        if context != none() && !spend(inout used, context, max) {
-            return 17;
+        if let Option::Some(context) = context {
+            if !spend(inout used, context, max) {
+                return 17;
+            }
         }
     }
     for j in 0..(sites.len() / 5) {
@@ -1407,7 +1457,11 @@ fn assemble(
                     return 17;
                 }
                 let tok = token_at(in t, ps, pe);
-                if tok == none() || !token_kind_ok(in t, tok, true, true) {
+                let allowed = match tok {
+                    Option::Some(tok) => token_kind_ok(in t, tok, true, true),
+                    Option::None => false,
+                };
+                if !allowed {
                     return 4;
                 }
             }

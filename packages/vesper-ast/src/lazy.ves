@@ -173,8 +173,6 @@ const CHILD_NAME: Str = "$lazy_child";
 const REST_NAME: Str = "$lazy_rest";
 const SPLIT_LEFT: Str = "$lazy_split_left";
 const SPLIT_RIGHT: Str = "$lazy_split_right";
-// A lazy variant with no `!` child to force first.
-pub const NO_SPINE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const BODY_SEPARATOR: Str = "$";
 
 // The spans a force call takes at a `match` keyword: its name and itself.
@@ -250,8 +248,8 @@ pub copy struct LazyRow {
     fields: u64,
     // Declared `lazy`, so that it has a body function.
     delayed: bool,
-    // The index of the `!` child the body forces first, or `NO_SPINE`.
-    spine: u64,
+    // The index of the `!` child the body forces first.
+    spine: Option[u64],
     // A scalar test selecting a conditional first force.
     condition: Option[SpineGuard],
     // The body implements the two equations of lazy concatenation.
@@ -315,9 +313,14 @@ fn with_result(inout l: L, body: u32, value: u32) -> u32 {
     result
 }
 
+// The marked child of a row that has one, as the split and spine arms do.
+pub fn forced(row: LazyRow) -> u64 {
+    row.spine.unwrap_or(0)
+}
+
 // Record the marked child's position. Demand analysis runs once all
 // the functions referenced from the body have been parsed.
-pub fn describe_row(inout l.{lazy_rows}: L, owner: u32, variant: u32, spine: u64) {
+pub fn describe_row(inout l.{lazy_rows}: L, owner: u32, variant: u32, spine: Option[u64]) {
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
             if row.owner == owner && row.variant == variant {
@@ -421,19 +424,19 @@ pub fn expand(inout l: L) {
 // marker. A branch that does not rebuild a tail drops the empty cell.
 // Making the swap explicit here lets the allocation checker see that forcing
 // a chain of appends needs no heap, even through a generic function.
-pub fn tail_field(in l: L, owner: u32, variants: u32, box_ty: u32, body: ExprNode) -> u64 {
+pub fn tail_field(in l: L, owner: u32, variants: u32, box_ty: u32, body: ExprNode) -> Option[u64] {
     if body.kind != EX_CALL {
-        return NO_SPINE;
+        return Option::None;
     }
     let result = expr_at(in l.ast, body.a);
     if result.kind != EX_NAME {
-        return NO_SPINE;
+        return Option::None;
     }
     let Option::Some((row, _)) = lazy_row(in l, result.a) else {
-        return NO_SPINE;
+        return Option::None;
     };
     if row.owner != owner || row.path != result.a || row.delayed {
-        return NO_SPINE;
+        return Option::None;
     }
     for i in 0..list_len(in l.ast, variants) {
         let variant = variant_at(in l.ast, list_at(in l.ast, variants, i));
@@ -461,11 +464,11 @@ pub fn tail_field(in l: L, owner: u32, variants: u32, box_ty: u32, body: ExprNod
                 && next.projections == 0
                 && ast_types_equal(in l.ast, field.ty, box_ty)
             {
-                return j;
+                return Option::Some(j);
             }
         }
     }
-    NO_SPINE
+    Option::None
 }
 
 fn turn_cell(inout l: L, turn: u32, link: u32, next: u32, inout at.{start, end}: Spans) -> u32 {
@@ -528,10 +531,13 @@ fn discard_cell(inout l: L, link: u32, release: u32, start: u64, original: u32) 
 fn reuse_tail(inout l: L, index: u64, row: LazyRow, variants: u32, id: u32) -> bool {
     let f = fn_at(in l, id);
     let node = result_expr(in l, f.body);
-    if node.kind != EX_MATCH || row.spine >= list_len(in l.ast, f.params) {
+    if node.kind != EX_MATCH
+        || row.spine == Option::None
+        || forced(row) >= list_len(in l.ast, f.params)
+    {
         return false;
     }
-    let param = param_at(in l.ast, list_at(in l.ast, f.params, row.spine));
+    let param = param_at(in l.ast, list_at(in l.ast, f.params, forced(row)));
     if !demands_match(in l.ast, f.body, f.params, param.name, node) {
         return false;
     }
@@ -559,7 +565,7 @@ fn reuse_tail(inout l: L, index: u64, row: LazyRow, variants: u32, id: u32) -> b
             return false;
         }
         let body = result_expr(in l, list_at(in l.ast, node.b, inc(arm)));
-        refill = refill || tail_field(in l, row.owner, variants, param.ty, body) != NO_SPINE;
+        refill = refill || tail_field(in l, row.owner, variants, param.ty, body) != Option::None;
     }
     if !refill {
         return false;
@@ -586,12 +592,17 @@ fn reuse_tail(inout l: L, index: u64, row: LazyRow, variants: u32, id: u32) -> b
         let inner = list_at(in l.ast, pattern.b, 1);
         let original = list_at(in l.ast, node.b, inc(arm));
         let body = result_expr(in l, original);
-        let index = tail_field(in l, row.owner, variants, param.ty, body);
-        let value = if index == NO_SPINE {
-            discard_cell(inout l, link, release, w(pattern.start), original)
-        } else {
+        let value = if let Option::Some(index) = tail_field(
+            in l,
+            row.owner,
+            variants,
+            param.ty,
+            body,
+        ) {
             let rebuilt = refill_field(inout l, body, index, link, fill);
             with_result(inout l, original, rebuilt)
+        } else {
+            discard_cell(inout l, link, release, w(pattern.start), original)
         };
         push(inout l, inner);
         push(inout l, value);
@@ -624,7 +635,7 @@ fn predicate_steps(inout l: L, written: u64, start: u64) -> u64 {
         let Option::Some(row) = l.lazy_rows.try_get(i) else {
             continue;
         };
-        if row.spine == NO_SPINE {
+        if row.spine == Option::None {
             continue;
         }
         let name = body_name(inout l, row.owner, row.variant);
@@ -633,7 +644,7 @@ fn predicate_steps(inout l: L, written: u64, start: u64) -> u64 {
             if f.name != name {
                 continue;
             }
-            if let Option::Some((test, field)) = predicate_guard(in l.ast, f, row.spine) {
+            if let Option::Some((test, field)) = predicate_guard(in l.ast, f, forced(row)) {
                 end = split_predicate(inout l, i, row, n32(j), test, field, end);
             }
             break;
@@ -704,7 +715,7 @@ fn split_predicate(
     l.ast.fns.set(idx_from_raw[FnNode](id), continuation);
     copy_bounds(inout l, row.owner, name);
     continuation_tag(inout l, row, after, field, ty);
-    let _ = l.lazy_rows.try_set(index, LazyRow { spine: NO_SPINE, ..row });
+    let _ = l.lazy_rows.try_set(index, LazyRow { spine: Option::None, ..row });
     l.lazy_rows.push(LazyRow { variant: after, path, ..row });
     at.end
 }
@@ -810,16 +821,16 @@ fn plan_spines(inout l: L, owner: u32) -> bool {
     }
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
-            if row.owner != owner || row.spine == NO_SPINE {
+            if row.owner != owner || row.spine == Option::None {
                 continue;
             }
             let name = body_name(inout l, row.owner, row.variant);
             for j in 0..l.ast.fns.len() {
                 let f = fn_at(in l, n32(j));
                 if f.name == name {
-                    let child = param_at(in l.ast, list_at(in l.ast, f.params, row.spine)).name;
+                    let child = param_at(in l.ast, list_at(in l.ast, f.params, forced(row))).name;
                     let (first, guard) = first_force(in l, f.body, f.params, child, row.spine);
-                    let condition = if first == NO_SPINE {
+                    let condition = if first == Option::None {
                         scalar_demand(inout l, f.body, f.params, child)
                     } else {
                         guard
@@ -831,7 +842,7 @@ fn plan_spines(inout l: L, owner: u32) -> bool {
                     };
                     let planned = LazyRow { spine, condition, ..row };
                     let _ = l.lazy_rows.try_set(i, planned);
-                    if spine != NO_SPINE && condition.is_none() {
+                    if spine != Option::None && condition.is_none() {
                         used = reuse_tail(inout l, i, planned, variants, n32(j)) || used;
                     }
                     break;
@@ -1005,7 +1016,7 @@ fn marker_pattern(inout l: L, owner: u32, boxed: bool, inout at.{start, end}: Sp
         path,
         fields: 0,
         delayed: false,
-        spine: NO_SPINE,
+        spine: Option::None,
         condition: Option::None,
         split: false,
     };
@@ -1297,7 +1308,7 @@ fn row_pattern(inout l: L, row: LazyRow, inout at.{start, end}: Spans) -> u32 {
 fn has_spine(in l: L, owner: u32) -> bool {
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
-            if row.owner == owner && row.spine != NO_SPINE {
+            if row.owner == owner && row.spine != Option::None {
                 return true;
             }
         }
@@ -1465,10 +1476,9 @@ fn test_name(
             }
         }
     }
-    let index = parameter_index(in l.ast, scope.params, name);
-    if index == NO_SPINE {
+    let Option::Some(index) = parameter_index(in l.ast, scope.params, name) else {
         return name;
-    }
+    };
     if scope.site == none() {
         return payload_name(inout l, index);
     }
@@ -1578,7 +1588,7 @@ fn guard_test(
 fn join_cell(inout l: L, row: LazyRow, left: u32, right: u32, inout at.{start, end}: Spans) -> u32 {
     let a = read(inout l, left, inout at);
     let b = read(inout l, right, inout at);
-    if row.spine == 0 {
+    if row.spine == Option::Some(0) {
         drive_call(inout l, row.path, a, b, inout at)
     } else {
         drive_call(inout l, row.path, b, a, inout at)
@@ -1612,11 +1622,15 @@ fn split_link(
     let left = l.ast.names.intern(in SPLIT_LEFT).id();
     let right = l.ast.names.intern(in SPLIT_RIGHT).id();
     let rest = l.ast.names.intern(in REST_NAME).id();
-    let other = payload_name(inout l, 1 -% row.spine);
+    let other = payload_name(inout l, 1 -% forced(row));
     let fields = mark(in l);
     for i in 0..JOIN_FIELDS {
         let field = decimal_name(inout l, i);
-        let name = if i == row.spine { left } else { right };
+        let name = if Option::Some(i) == row.spine {
+            left
+        } else {
+            right
+        };
         let binding = bind(inout l, name, inout at);
         push(inout l, field);
         push(inout l, binding);
@@ -1661,7 +1675,7 @@ fn spine_arm(
     let statements = mark(in l);
     let link = l.ast.names.intern(in LINK_NAME).id();
     let child = l.ast.names.intern(in CHILD_NAME).id();
-    let spine = payload_name(inout l, row.spine);
+    let spine = payload_name(inout l, forced(row));
     let cell = read(inout l, spine, inout at);
     local_binding(inout l, link, cell, true, inout at);
 
@@ -1673,7 +1687,7 @@ fn spine_arm(
 
     let fields = mark(in l);
     for i in 0..row.fields {
-        let name = if i == row.spine {
+        let name = if Option::Some(i) == row.spine {
             link
         } else {
             payload_name(inout l, i)
@@ -1730,7 +1744,7 @@ fn drive_function(inout l: L, item: LazyEnum, inout at: Spans) {
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
             if row.owner == item.name && row.delayed {
-                if row.spine == NO_SPINE {
+                if row.spine == Option::None {
                     force_arm(inout l, drive, row, pending, inout at);
                 } else {
                     spine_arm(inout l, drive, row, pending, false, inout at);
@@ -1748,7 +1762,7 @@ fn drive_function(inout l: L, item: LazyEnum, inout at: Spans) {
     push(inout l, result);
     for i in 0..l.lazy_rows.len() {
         if let Option::Some(row) = l.lazy_rows.try_get(i) {
-            if row.owner == item.name && row.spine != NO_SPINE {
+            if row.owner == item.name && row.spine != Option::None {
                 spine_arm(inout l, drive, row, other_name, true, inout at);
             }
         }

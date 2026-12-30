@@ -14,8 +14,13 @@
 
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, PREHEADER_VIEW, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader};
-use @vesper/check-data::names::{Names, PULSE_CANCEL};
-use @vesper/check-data::types::{STATE_CELL_PREFIX, TYPE_ID_PREFIX, TyKind, default_type};
+use @vesper/check-data::names::{
+    Names,
+    PULSE_CANCEL,
+    function_region_lookup,
+    region_identity_lookup,
+};
+use @vesper/check-data::types::{EffNode, STATE_CELL_PREFIX, TYPE_ID_PREFIX, TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
 use @vesper/codegen-calls::instances::contains_function;
@@ -132,6 +137,16 @@ const EFFECT_ROW_SHIFT: u32 = 32;
 const EFFECT_NAME_MASK: u64 = 4294967295;
 const EFFECT_ROW_MASK: u64 = 2147483647;
 
+// What the name of a generic function's instance holds (`f$mono$<keys>`).
+const MONO_INSTANCE_MARK: Str = "$mono$";
+// What a capability label starts with (`$cap<start>`, `$fncap:`).
+const CAPABILITY_MARK: Str = "$";
+// The words `callers` keeps for each: a function and the handler stack's
+// depth where it was entered.
+const CALLER_WORDS: u64 = 2;
+// A captured entry's words in `bind_captured`: its index and its handler.
+const TAKEN_WORDS: u64 = 2;
+
 // What stands on the handler stack for a handler a closure does not see: no
 // effect, and no type has this name.
 const MASKED_ENTRY: u64 = 4294967295;
@@ -238,6 +253,8 @@ pub struct HandlerFacts {
     ops: ChunkSeq[HandlerOp],
     pats: ChunkSeq[u64],
     names: ChunkSeq[u32],
+    // per row: where its `handle` expression starts
+    starts: ChunkSeq[u64],
 }
 
 // A nested product travels by its storage address in the enclosing frame.
@@ -256,6 +273,7 @@ pub fn handler_facts_none() -> HandlerFacts {
         ops: ChunkSeq::new[HandlerOp](),
         pats: ChunkSeq::new[u64](),
         names: ChunkSeq::new[u32](),
+        starts: ChunkSeq::new[u64](),
     }
 }
 
@@ -569,6 +587,7 @@ pub fn read_pool_handler_facts(
                     handler_row_none()
                 };
                 facts.rows.push(found);
+                facts.starts.push(i.s0);
                 count = inc(count);
             }
         }
@@ -681,6 +700,15 @@ impl HandlerFacts {
         match self.rows.try_get(r) {
             Option::Some(x) => x,
             Option::None => handler_row_none(),
+        }
+    }
+
+    // Where the `handle` of row `r` starts, or NONE64 where the facts do not
+    // say.
+    fn start_at(in self, r: u64) -> u64 {
+        match self.starts.try_get(r) {
+            Option::Some(x) => x,
+            Option::None => NONE64,
         }
     }
 
@@ -1227,6 +1255,230 @@ impl Gen {
                 self.bindings.push(target);
             }
         }
+    }
+
+    // Binds the labelled entries of the row `effects` of a function being
+    // expanded, as `bind_labels` does. A row argument names the handler in
+    // scope where it is written (manuscript §5.6), and gives the entry a
+    // capability label: `$cap<start>` for that `handle`, or
+    // `$fncap:<function>:<i>` for a capability the function it is written in
+    // holds itself. A handler installed since does not take its place, so
+    // each such entry takes the handler it names, and the handlers above it
+    // that a labelled operation would find first are masked. `saved` is left
+    // empty, or holds the handler stack to give `unmask`. False when the
+    // handler a label names is not to be told, or handlers of more than one
+    // instance of its effect stand, which the masking does not tell apart.
+    pub fn bind_captured(inout self, effects: u32, inout saved: ChunkSeq[u64]) -> bool {
+        let row = self.ctx.types.row(effects);
+        // (the entry's index in the row, the handler it takes) pairs.
+        let mut taken = ChunkSeq::new[u64]();
+        let mut k = widen_u64(row.n);
+        // The last pushed is found first.
+        while k != 0 {
+            k = k -% 1;
+            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+            if eff.label == 0 {
+                continue;
+            }
+            let mut target = self.labelled_handler(eff.name, widen_u64(eff.label));
+            // `Fail` has no entry of this kind, and a `Region` is named by
+            // its label.
+            if target == NONE64
+                && eff.name != self.ops.fail_
+                && eff.name != self.ctx.world.k.region
+                && self.has_handler(eff.name)
+                && self.ctx.names.has_prefix(eff.label -% 1, in CAPABILITY_MARK.as_bytes())
+            {
+                target = self.captured_handler(eff);
+                if target == NONE64 || self.mixes_instances(eff.name) {
+                    return false;
+                }
+                taken.push(k);
+                taken.push(target);
+            }
+            if target != NONE64 {
+                let base = self.hstack.len();
+                self.bindings.push(base);
+                self.bindings.push(widen_u64(eff.name));
+                self.bindings.push(target);
+            }
+        }
+        if taken.is_empty() {
+            return true;
+        }
+        let mut before = ChunkSeq::new[u64]();
+        before.extend(in self.hstack.as_slice());
+        let mut masked = false;
+        let mut at: u64 = 0;
+        while at < taken.len() {
+            let index = u64_at(in taken, at);
+            let target = u64_at(in taken, inc(at));
+            at = add(at, TAKEN_WORDS);
+            let effect = self.ctx.types.effect_at(add(widen_u64(row.a), index)).name;
+            let label = self.entry_label(u64_at(in before, target));
+            // With another entry of the effect in the row, only the handlers
+            // the same label finds stand in the way.
+            let mut alone = true;
+            for j in 0..widen_u64(row.n) {
+                if j != index && self.ctx.types.effect_at(add(widen_u64(row.a), j)).name == effect {
+                    alone = false;
+                }
+            }
+            for j in inc(target)..before.len() {
+                let entry = u64_at(in before, j);
+                if !self.entry_handles(entry, effect) || taken_target(in taken, j) {
+                    continue;
+                }
+                if alone || self.entry_label(entry) == label {
+                    let _ = self.hstack.try_set(j, MASKED_ENTRY);
+                    masked = true;
+                }
+            }
+        }
+        if masked {
+            swap(inout saved, inout before);
+        }
+        true
+    }
+
+    // Whether an entry of the row `effects` has a capability label and an
+    // effect a handler on the stack takes.
+    pub fn captures_handler(in self, effects: u32) -> bool {
+        let row = self.ctx.types.row(effects);
+        for k in 0..widen_u64(row.n) {
+            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+            if eff.label != 0
+                && self.ctx.names.has_prefix(eff.label -% 1, in CAPABILITY_MARK.as_bytes())
+                && self.has_handler(eff.name)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn entry_handles(in self, entry: u64, effect: u32) -> bool {
+        (entry & EFFECT_ENTRY) != 0
+            && self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK).effect == effect
+    }
+
+    fn entry_label(in self, entry: u64) -> u32 {
+        self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK).label
+    }
+
+    fn has_handler(in self, effect: u32) -> bool {
+        for k in 0..self.hstack.len() {
+            if self.entry_handles(u64_at(in self.hstack, k), effect) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether the handlers of `effect` on the stack are not all known to be of
+    // one instance of it.
+    fn mixes_instances(in self, effect: u32) -> bool {
+        for k in 0..self.hstack.len() {
+            let entry = u64_at(in self.hstack, k);
+            if !self.entry_handles(entry, effect) {
+                continue;
+            }
+            let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            if (r.nargs != 0 && r.arg == 0) || self.instances_differ(r) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The depth of the handler the capability label of `eff` names, NONE64
+    // when it is not to be told.
+    fn captured_handler(in self, eff: EffNode) -> u64 {
+        let label = eff.label -% 1;
+        // A `handle`'s: the innermost one installed by that expression.
+        let mut k = self.hstack.len();
+        while k != 0 {
+            k = k -% 1;
+            let entry = u64_at(in self.hstack, k);
+            if !self.entry_handles(entry, eff.name) {
+                continue;
+            }
+            let start = self.handlers.start_at((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+            if start != NONE64 && region_identity_lookup(in self.ctx.names, start) == label {
+                return k;
+            }
+        }
+        // A function's own: the handler its caller had for it when that
+        // caller was entered.
+        let mut at = self.callers.len();
+        while at != 0 {
+            at = at -% CALLER_WORDS;
+            let fi = u64_at(in self.callers, at);
+            let base = u64_at(in self.callers, inc(at));
+            let (own, source) = self.own_capability(fi, label, eff.name);
+            if own {
+                return self.handler_below(eff.name, source, base);
+            }
+        }
+        NONE64
+    }
+
+    // Whether `label` is a capability of the function `fi` for the effect
+    // `effect`, and the source label its row gives it (symbol + 1, or 0).
+    fn own_capability(in self, fi: u64, label: u32, effect: u32) -> (bool, u32) {
+        let f = self.program.function(fi);
+        let mut text = ChunkSeq::new[u8]();
+        self.ctx.names.write(f.name, inout text);
+        let size = instance_base(in text.as_slice());
+        let base = if size == text.len() {
+            f.name
+        } else {
+            self.ctx.names.lookup(in text[0..size])
+        };
+        let row = self.ctx.types.row(function_effects(in self.program, in self.ctx, f));
+        let mut of_effect: u64 = 0;
+        let mut only: u32 = 0;
+        for j in 0..widen_u64(row.n) {
+            let e = self.ctx.types.effect_at(add(widen_u64(row.a), j));
+            if e.name == effect {
+                of_effect = inc(of_effect);
+                only = e.label;
+            }
+        }
+        for j in 0..widen_u64(row.n) {
+            if function_region_lookup(in self.ctx.names, base, j) != label {
+                continue;
+            }
+            // An instance's row is not in the order its label counts.
+            if size != text.len() {
+                return (of_effect == 1, only);
+            }
+            let e = self.ctx.types.effect_at(add(widen_u64(row.a), j));
+            return (e.name == effect, e.label);
+        }
+        (false, 0)
+    }
+
+    // The handler of `effect` for the source label `source` (symbol + 1, or
+    // 0) that a function entered `depth` handlers deep holds: none installed
+    // since takes its place (manuscript §5.6). NONE64 when it is not to be
+    // told.
+    fn handler_below(in self, effect: u32, source: u32, depth: u64) -> u64 {
+        // A capability label of the caller's own caller is not followed.
+        if source != 0 && self.ctx.names.has_prefix(source -% 1, in CAPABILITY_MARK.as_bytes()) {
+            return NONE64;
+        }
+        let mut k = depth;
+        while k != 0 {
+            k = k -% 1;
+            let entry = u64_at(in self.hstack, k);
+            if self.entry_handles(entry, effect)
+                && (source == 0 || self.entry_label(entry) == source)
+            {
+                return k;
+            }
+        }
+        NONE64
     }
 
     // The depth a binding gives an unlabelled operation of `effect` whose
@@ -4119,6 +4371,37 @@ pub fn site_captures(
 ) -> ChunkSeq[u64] {
     let empty = fn_scan_empty();
     site_captures_scan(in program, in inline, in fns, in empty, fi, in env, x, target)
+}
+
+// Whether the (entry, handler) pairs `taken` name the handler at depth `k`.
+fn taken_target(in taken: ChunkSeq[u64], k: u64) -> bool {
+    let mut at: u64 = 1;
+    while at < taken.len() {
+        if u64_at(in taken, at) == k {
+            return true;
+        }
+        at = add(at, TAKEN_WORDS);
+    }
+    false
+}
+
+// The bytes of the function name `text` before a generic instance's mark.
+fn instance_base(in text: Slice[u8]) -> u64 {
+    let mark = MONO_INSTANCE_MARK.as_bytes();
+    let mut i: u64 = 0;
+    while add(i, mark.len()) <= text.len() {
+        let mut found = true;
+        for j in 0..mark.len() {
+            if text.try_get(add(i, j)).unwrap_or(0) != mark.try_get(j).unwrap_or(1) {
+                found = false;
+            }
+        }
+        if found {
+            return i;
+        }
+        i = inc(i);
+    }
+    text.len()
 }
 
 // The decimal number in `text` from `at`, ending at the first other byte;
