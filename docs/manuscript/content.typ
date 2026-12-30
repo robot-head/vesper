@@ -6791,7 +6791,14 @@ The language server is factored across self-hosted Vesper packages (`packages/ve
 
 === 19.1 Canonical Formatting and Substructural Static-Analysis Guarantees
 <ch-18-1>
-Stylus uses the lossless concrete syntax tree to retain comments, blank lines, and attributes while formatting code. The formatter lowers nodes to a Wadler-Lindig / Oppen document algebra, handling unexpanded `sugar` `PhraseSkeleton` clauses, lexically tiered operators, tagged literals (#link(<ch-6-sugar>)[Section 7.5]), `macro { ... }` quotations (#link(<ch-6-4>)[Section 7.4]), and partial IDE buffers without resolving imports or running macro plugins. Its contract requires zero configuration, deterministic output, idempotence (`fmt(fmt(src)) == fmt(src)`), and preservation of the non-trivia token stream and every comment. These formatting obligations are distinct from the LL(2) surface-grammar guarantees in #link(<ch-2>)[Chapter 2].
+Stylus uses the lossless concrete syntax tree to retain comments, blank lines, and attributes while formatting code. The formatter lowers nodes to a Wadler-Lindig / Oppen document algebra, handling unexpanded `sugar` `PhraseSkeleton` clauses, lexically tiered operators, tagged literals (#link(<ch-6-sugar>)[Section 7.5]), `macro { ... }` quotations (#link(<ch-6-4>)[Section 7.4]), and partial IDE buffers without resolving imports or running macro plugins. Its contract requires zero configuration, deterministic output, idempotence (`fmt(fmt(src)) == fmt(src)`), and preservation of every comment. These formatting obligations are distinct from the LL(2) surface-grammar guarantees in #link(<ch-2>)[Chapter 2].
+
+`vesper fmt` changes whitespace and makes two normalizations to the non-trivia token stream:
+
++ *Trailing commas.* A delimited list ends in a comma when it breaks across lines and has none when it fits on one line. A list keeps its commas as written where a comment follows its last element, where it is a parenthesized list of fewer than two elements (`(a,)` is a tuple), and in `match` arms, `eff [...]` rows, index brackets, `Later[k, T]` types and the patterns of `sugar` rules.
++ *Imports.* Module-level `use` statements with no blank line or comment between them form a run. Within a run, statements that import from the same module merge into one, duplicate names are dropped, a single name loses its braces, and names and then modules sort by their bytes. A braced list that does not fit on one line takes one name per line. The formatter does not merge or sort a `pub use`, a `use model`, a statement with a comment directly above it or on its line, or an import inside a `test` block.
+
+`vesper fmt --proof-comments` formats only the `// @verify` clauses, wrapping long expressions inside their comments.
 
 Rust's `cargo clippy` runs on HIR and MIR without modal kinds, disjoint field-tree projections, or lexical effect rows, so it cannot flag over-broad struct borrows, redundant heap authority, or sub-optimal modal bounds. Vesper Lint queries the checked HIR and place-capability state directly to report five substructural systems lints:
 
