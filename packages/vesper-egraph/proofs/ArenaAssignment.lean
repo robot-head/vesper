@@ -1,7 +1,7 @@
 namespace Resumption.Vesper.Scalar
 open ResumeEquations Transfer Temporaries
 
-abbrev HomeLoop := UInt64 → UInt64 → Body → UInt64
+abbrev HomeLoop := UInt64 → UInt64 → Body → Option UInt64
 
 def homeSteps (base : HomeLoop) : Nat → HomeLoop
   | 0 => base
@@ -11,9 +11,9 @@ abbrev homeStride : Nat := 4
 
 -- The field table uses the leading word of each record and stops at
 -- the first matching destination, even if the last row is incomplete.
-def firstHome (table : U) (dest : UInt64) : Nat → Nat → UInt64
-  | 0,_ => absentOffset
-  | n+1,i => if table[i]? = some dest then i.toUInt64 else firstHome table dest n (i+homeStride)
+def firstHome (table : U) (dest : UInt64) : Nat → Nat → Option UInt64
+  | 0,_ => none
+  | n+1,i => if table[i]? = some dest then some i.toUInt64 else firstHome table dest n (i+homeStride)
 
 theorem word_index (s : U) (i x : UInt64) (inside : i.toNat < s.size) :
     (word_at s i = x) = (s[i.toNat]? = some x) := by
@@ -208,7 +208,7 @@ def cacheResult (body : Body) (dest : UInt64) (v : Value) :=
   {body with values := body.values.setIfInBounds dest.toNat v.id}
 
 def permitted (body : Body) (dest : UInt64) : Prop :=
-  homeFor body dest = absentOffset ∨ placement body dest = true
+  homeFor body dest = none ∨ placement body dest = true
 
 structure FitsLookup (body : Body) : Prop where
   fields : homeStride * homeRows body < 2^64
@@ -225,9 +225,13 @@ theorem rejected_field (p : Publication) (body : Body) (b : SessionBuilder)
     Publishes p body b dest post replayed v (false,body,b) := by
   obtain ⟨q,field⟩ := home_exact p.fields body dest fits.fields
   obtain ⟨r,placed⟩ := placed_exact p.placed body dest fits.placed
-  have present : homeFor body dest ≠ absentOffset := fun h => denied (.inl h)
+  have present : homeFor body dest ≠ none := fun h => denied (.inl h)
   have blocked : placement body dest = false :=
     Bool.eq_false_iff.mpr (fun h => denied (.inr h))
+  have found : «Option::is_some» (homeFor body dest) = true := by
+    obtain ⟨_,here⟩ := Option.ne_none_iff_exists'.mp present
+    rw [here]
+    rfl
   refine ⟨q+r+10,?_⟩
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+10 := ⟨k-10,by omega⟩
@@ -235,8 +239,7 @@ theorem rejected_field (p : Publication) (body : Body) (b : SessionBuilder)
     «$block_Body::publish_result_0$fuel»,«$block_Body::publish_result_1$fuel»,
     «$block_Body::publish_result_3$fuel»,(field (m+10) (by omega)).1,(field (m+8) (by omega)).2,
     (placed (m+10) (by omega)).1,(placed (m+7) (by omega)).2,
-    Option.bind_eq_bind,Option.bind_some,bne_iff_ne,← show absentOffset = 18446744073709551615 from rfl,
-    ite_eq_left present,ite_true,blocked,Bool.not_false]
+    Option.bind_eq_bind,Option.bind_some,found,ite_true,blocked,Bool.not_false]
   exact ⟨rfl,rfl⟩
 
 -- General conditional state update, parametrized by the precise post-coercion
@@ -265,21 +268,23 @@ theorem publish_effect (p : Publication) (body : Body) (b : SessionBuilder)
   refine ⟨q+r+t+u+10,?_⟩
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+10 := ⟨k-10,by omega⟩
-  by_cases missed : homeFor body dest = absentOffset
+  by_cases missed : homeFor body dest = none
   case' pos =>
     simp only [publishAt,openPublish,«Body::publish_result$fuel»,
       «$block_Body::publish_result_0$fuel»,«$block_Body::publish_result_2$fuel»,
       «$block_Body::publish_result_3$fuel»,(field (m+10) (by omega)).1,(field (m+8) (by omega)).2,
-      Option.bind_eq_bind,Option.bind_some,bne_iff_ne,← show absentOffset = 18446744073709551615 from rfl,
-      missed,ne_eq,not_true_eq_false,ite_false,Bool.false_eq_true]
+      Option.bind_eq_bind,Option.bind_some,missed,show «Option::is_some» (none : Option UInt64) = false from rfl,ite_false,Bool.false_eq_true]
   case' neg =>
     have grant : placement body dest = true := allowed.resolve_left missed
+    have found : «Option::is_some» (homeFor body dest) = true := by
+      obtain ⟨_,here⟩ := Option.ne_none_iff_exists'.mp missed
+      rw [here]
+      rfl
     simp only [publishAt,openPublish,«Body::publish_result$fuel»,
       «$block_Body::publish_result_0$fuel»,«$block_Body::publish_result_1$fuel»,
       «$block_Body::publish_result_3$fuel»,(field (m+10) (by omega)).1,(field (m+8) (by omega)).2,
       (placed (m+10) (by omega)).1,(placed (m+7) (by omega)).2,Option.bind_eq_bind,Option.bind_some,
-      bne_iff_ne,← show absentOffset = 18446744073709551615 from rfl,
-      ite_eq_left missed,grant,Bool.not_true,Bool.false_eq_true,ite_false]
+      found,ite_true,grant,Bool.not_true,Bool.false_eq_true,ite_false]
   all_goals
     simp only [«$block_Body::publish_result_5$fuel»,«$block_Body::publish_result_6$fuel»,
       (coerced (m+10) (by omega)).1,(coerced (m+4) (by omega)).2,commit_helpers b middle midCtx,Option.bind_eq_bind,Option.bind_some]
