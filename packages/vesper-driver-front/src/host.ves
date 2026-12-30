@@ -333,7 +333,7 @@ pub struct HostSession {
     // a build or run (issue 11892).
     gave_up: bool,
     // The last check gave up, and the typer's acceptance passes it with a
-    // warning (issues 11892 and 11904).
+    // warning (issues 11892, 11904 and 11954).
     unchecked: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
@@ -772,6 +772,38 @@ fn generic_ownership_gap(in a: Ast, in reason: Slice[u8]) -> bool {
         end = end +% 1;
     }
     takes_type_parameter(in a, in reason[from..end])
+}
+
+// The ownership walk has not learned the rules of Pulse's scoped children and
+// of linear values held across a suspension (issue 11954). In a package that
+// depends on Pulse, at any depth, the typer's answer passes any ownership give-up
+// with a warning.
+const PULSE_PACKAGE: Str = "@vesper-std/pulse";
+
+fn pulse_ownership_gap(in graph: Slice[u8], in reason: Slice[u8]) -> bool {
+    starts_with_prefix(in reason, in OWNERSHIP_REASONS.as_bytes())
+        && graph_has_package(in graph, PULSE_PACKAGE)
+}
+
+fn graph_has_package(in graph: Slice[u8], name: Str) -> bool {
+    if graph.is_empty() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    let input = graph[at..at +% input_len];
+    let mut next: u64 = 0;
+    let packages = read_word(in input, inout next);
+    let names = graph_package_names(in input, inout next, packages, GraphText::CompilerModules);
+    for i in 0..packages {
+        let key = i *% GRAPH_NAME_RANGE;
+        let start = names.try_get(key).unwrap_or(0);
+        let end = names.try_get(key +% 1).unwrap_or(0);
+        if reason_is(in input[start..end], name) {
+            return true;
+        }
+    }
+    false
 }
 
 // The one other give-up of a package with libraries the typer always answers:
@@ -3956,6 +3988,7 @@ fn check_joined_package(
         fields,
         text,
         merged,
+        graph,
         retry_package_check,
         typer_check,
         unchecked
@@ -3985,10 +4018,12 @@ fn check_joined_package(
                 Option::Some(merged) => typer_answers_instead(in merged, in reason.as_slice()),
                 Option::None => false,
             };
-            s.unchecked = retry && match s.merged.try_get(0) {
+            let generic = match s.merged.try_get(0) {
                 Option::Some(merged) => generic_ownership_gap(in merged, in reason.as_slice()),
                 Option::None => false,
             };
+            s.unchecked = retry
+                && (generic || pulse_ownership_gap(in s.graph.as_slice(), in reason.as_slice()));
             s.typer_check = excepted
                 || s.unchecked
                 || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
