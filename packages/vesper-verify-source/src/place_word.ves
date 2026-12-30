@@ -67,7 +67,6 @@ use self::word_region::{
     IterationCharge,
     LoopTrace,
     MARK_IDENTITY_WORDS,
-    NO_CHECKPOINT,
     NestedCharge,
     PrefixCharge,
     REGION_WORD_WIDTH,
@@ -111,7 +110,7 @@ const MAX_NESTED_REGION_RANK: u64 = 64;
 const MAX_CHARGED_LOOP_DEPTH: u64 = 3;
 const EXIT_WORDS: u64 = 2;
 const EMPTY_CALL_WORDS: u64 = 4;
-const CALL_ARGUMENT_COUNT: u64 = 1;
+pub const CALL_ARGUMENT_COUNT: u64 = 1;
 const CALL_ARGUMENT_WORDS: u64 = 4;
 const CALL_ARGUMENT_MODE: u64 = 2;
 const CALL_ARGUMENT_VALUE: u64 = 3;
@@ -120,7 +119,7 @@ const CALL_ARGUMENT_PATH: u64 = 5;
 const HEADER_WORDS: u64 = 4;
 const INCOMING_WORDS: u64 = 2;
 const BRANCH_WORDS: u64 = 3;
-const NO_TARGET: u64 = 2;
+const TARGET_IF_NO: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 const DIAMOND_PREDECESSORS: u64 = 2;
 pub copy enum SliceJoins {
@@ -1863,7 +1862,7 @@ fn loop_step(
                     && !body.early_exit
                     && !body.nested_loop
                     && scope.growth == Option::None
-                    && scope.checkpoint == NO_CHECKPOINT
+                    && scope.checkpoint.is_none()
                 {
                     // With no inner loop, each allocation site executes at most
                     // once per paid iteration. Charge the live prefix separately.
@@ -2096,7 +2095,7 @@ fn region_call(
         Action::RegionClose(cap) => {
             match state.regions.pop() {
                 Option::Some(scope) => {
-                    if scope.capability != cap || scope.checkpoint != NO_CHECKPOINT {
+                    if scope.capability != cap || scope.checkpoint.is_some() {
                         return Option::None;
                     }
                 },
@@ -2188,9 +2187,10 @@ fn region_call(
                 saved_post_growth_bytes: scope.post_growth_bytes,
                 first_after_checkpoint: scope.next_box,
             });
-            scope.checkpoint = state.checkpoints.len();
+            let minted = state.checkpoints.len();
+            scope.checkpoint = Option::Some(minted);
             bits.push(scope.identity);
-            bits.push(scope.checkpoint);
+            bits.push(minted);
             if !state.regions.try_set(index, scope) {
                 return Option::None;
             }
@@ -2199,14 +2199,16 @@ fn region_call(
             let (index, previous) = region_scope(in state, cap)?;
             let mut scope = previous;
             let mark = ssa(in state.keys.as_slice(), in state.words.as_slice(), key)?;
-            if scope.checkpoint == NO_CHECKPOINT
-                || mark.len() != MARK_IDENTITY_WORDS
+            let Option::Some(checkpoint) = scope.checkpoint else {
+                return Option::None;
+            };
+            if mark.len() != MARK_IDENTITY_WORDS
                 || mark.try_get(0) != Option::Some(scope.identity)
-                || mark.try_get(1) != Option::Some(scope.checkpoint)
+                || mark.try_get(1) != Option::Some(checkpoint)
             {
                 return Option::None;
             }
-            let saved = state.checkpoints.try_get(scope.checkpoint -% 1)?;
+            let saved = state.checkpoints.try_get(checkpoint -% 1)?;
             if rewind {
                 scope.used = saved.saved_bytes;
                 scope.post_growth_bytes = saved.saved_post_growth_bytes;
@@ -2303,7 +2305,7 @@ fn branch_targets(in l: L, block: BlockRow) -> Option[(u64, u64)] {
         return Option::None;
     }
     let yes = block.ta +% 1;
-    let no = block.ta +% NO_TARGET;
+    let no = block.ta +% TARGET_IF_NO;
     if l.program.tag(yes) != Tag::Block || l.program.tag(no) != Tag::Block {
         return Option::None;
     }

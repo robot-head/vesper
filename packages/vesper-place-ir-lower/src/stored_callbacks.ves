@@ -1,0 +1,907 @@
+// A generator that holds a callback which performs an effect (manuscript §7.3).
+//
+// Native code has no function value for such a callback: a performing function
+// runs inside its caller's handlers. Where a program gives such a generator
+// only top-level functions and closure literals, the frame holds which one it
+// has, with a closure's captures beside it, and the step calls that function
+// by name. The handlers around each step then take what it performs, as they
+// take what any direct call does, so a generator made where a handler for the
+// callback is already in scope is left as it is.
+//
+// The rewrite runs on the checked AST before lowering. It changes a generator
+// only when every construction and every use of the callback has a form it
+// knows, and leaves it as it is otherwise, for code generation to refuse.
+
+use @vesper-std/sugar::guard;
+use @vesper/check-data::names::GENERATOR_FRAME_PREFIX;
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, w};
+use @vesper/check-data::world::{Field, SpanRow};
+use @vesper/place-ir::codes::{Lit, Pat};
+use self::ast::{
+    Ex,
+    FnR,
+    MATCH_ROW_WORDS,
+    Pm,
+    Pt,
+    X_ASSIGN,
+    X_BINARY,
+    X_BLOCK,
+    X_CALL,
+    X_CLOSURE,
+    X_FIELD,
+    X_INDEX,
+    X_LITERAL,
+    X_MATCH,
+    X_NAME,
+    X_STRUCT,
+    X_TUPLE,
+    X_UNARY,
+    call_arg_mode_pass,
+    call_arg_mode_word,
+};
+use self::lower::{L, expression_nodes};
+use self::specialize::{
+    Capture,
+    LET_ITEM,
+    all_bindings,
+    capture_param,
+    copy_tree,
+    has_name,
+    in_scope_at,
+    lift_copied_closure,
+    name_ex,
+    row_with,
+};
+
+const NONE32: u32 = 4294967295;
+const NONE64: u64 = 18446744073709551615;
+// The words of a `let` statement or other block item, and of a call argument
+// or struct field.
+const STATEMENT_WORDS: u64 = 3;
+// The words of a `let` statement that hold its pattern and its value.
+const STATEMENT_PATTERN: u64 = 1;
+const STATEMENT_VALUE: u64 = 2;
+const CALL_PAIR_WORDS: u64 = 2;
+// Between a frame's name and the number of a closure lifted from its callback.
+const LIFTED_INFIX: Str = "$stored";
+
+// One function a frame can hold as its callback.
+struct Callee {
+    function: u32,
+    // The values a lifted closure takes ahead of its arguments, and the frame
+    // field and constructor parameter that carries each.
+    captures: ChunkSeq[Capture],
+    fields: ChunkSeq[u32],
+}
+
+// A frame constructor's callback parameter and the functions given to it.
+struct Slot {
+    constructor: u64,
+    param: u64,
+    // The name of the parameter, which is the frame's field.
+    field: u32,
+    // The frame type.
+    frame: u32,
+    // The functions given to it: a tag is a position here.
+    callees: ChunkSeq[Callee],
+    // The calls of the constructor, with the tag each gives.
+    given: ChunkSeq[u64],
+    tags: ChunkSeq[u64],
+}
+
+// The uses of a callback in one function, all of a known form.
+struct Uses {
+    function: u64,
+    // `let source = frame.source;`: the statement's first word in `xs`.
+    lets: ChunkSeq[u64],
+    // Calls of the local the statement binds.
+    calls: ChunkSeq[u64],
+    // Reads of the local and of the field, to retype.
+    reads: ChunkSeq[u64],
+}
+
+// Whether `ty` is a copyable function type that performs an effect.
+fn performing_callback(in l: L, ty: u32) -> bool {
+    let node = l.ctx.types.node(ty);
+    if node.kind != TyKind::Fn || node.mode != TyMode::Copy {
+        return false;
+    }
+    let row = l.ctx.types.row(node.r2);
+    row.n > 0 || row.tail != 0
+}
+
+fn frame_type(in l: L, ty: u32) -> bool {
+    let node = l.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && l.ctx.names.has_prefix(node.name, in GENERATOR_FRAME_PREFIX.as_bytes())
+}
+
+fn call_value(in l: L, call: Ex, i: u64) -> u64 {
+    l.ast.x(add(call.b, inc(i *% CALL_PAIR_WORDS)))
+}
+
+// Whether `id` names `name`.
+fn names(in l: L, id: u64, name: u32) -> bool {
+    let ex = l.ast.ex(id);
+    ex.kind == X_NAME && n32(ex.a) == name
+}
+
+fn count_of(in bindings: ChunkSeq[u32], name: u32) -> u64 {
+    let mut found: u64 = 0;
+    for i in 0..bindings.len() {
+        if u32_at(in bindings, i) == name {
+            found = inc(found);
+        }
+    }
+    found
+}
+
+// The function `id` names as an argument in a function binding `locals`, or
+// NONE32: a top-level function with a body and no generics of its own.
+fn given_function(in l: L, id: u64, in locals: ChunkSeq[u32]) -> u32 {
+    let ex = l.ast.ex(id);
+    if ex.kind != X_NAME || has_name(in locals, n32(ex.a)) {
+        return NONE32;
+    }
+    let fi = l.ast.fn_index(n32(ex.a));
+    if fi == NONE64 {
+        return NONE32;
+    }
+    let f = l.ast.function(fi);
+    if !f.has_body || f.constant || f.generic_count != 0 {
+        return NONE32;
+    }
+    f.key
+}
+
+// Whether a frame field and a placeholder literal can hold a value of `ty`.
+fn scalar_capture(in l: L, ty: u32) -> bool {
+    let node = l.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.n == 0
+        && (integer_type(in l, node.name) || boolean_type(in l, node.name))
+}
+
+fn integer_type(in l: L, name: u32) -> bool {
+    l.ctx.names.spells(name, in "i8".as_bytes())
+        || l.ctx.names.spells(name, in "i16".as_bytes())
+        || l.ctx.names.spells(name, in "i32".as_bytes())
+        || l.ctx.names.spells(name, in "i64".as_bytes())
+        || l.ctx.names.spells(name, in "u8".as_bytes())
+        || l.ctx.names.spells(name, in "u16".as_bytes())
+        || l.ctx.names.spells(name, in "u32".as_bytes())
+        || l.ctx.names.spells(name, in "u64".as_bytes())
+        || l.ctx.names.spells(name, in "usize".as_bytes())
+}
+
+fn boolean_type(in l: L, name: u32) -> bool {
+    l.ctx.names.spells(name, in "bool".as_bytes())
+}
+
+fn numbered(inout l: L, stem: u32, infix: Str, number: u64) -> u32 {
+    let mut bytes = ChunkSeq::new[u8]();
+    l.ctx.names.write(stem, inout bytes);
+    bytes.extend(in infix.as_bytes());
+    push_decimal(inout bytes, number);
+    l.ctx.names.intern(in bytes.as_slice())
+}
+
+// The tag of the argument at `id` of a call in `from`, adding the function it
+// gives, or NONE64 when the frame cannot hold it.
+fn tag_of(inout l: L, inout slot: Slot, from: FnR, id: u64, in locals: ChunkSeq[u32]) -> u64 {
+    let argument = l.ast.ex(id);
+    if argument.kind != X_CLOSURE {
+        let function = given_function(in l, id, in locals);
+        if function == NONE32 {
+            return NONE64;
+        }
+        for i in 0..slot.callees.len() {
+            if let Option::Some(callee) = slot.callees.try_get(i) {
+                if callee.function == function {
+                    return i;
+                }
+            }
+        }
+        slot.callees.push(
+            Callee { function, captures: ChunkSeq::new[Capture](), fields: ChunkSeq::new[u32]() },
+        );
+        return slot.callees.len() -% 1;
+    }
+    let tag = slot.callees.len();
+    let lifted = numbered(inout l, slot.frame, LIFTED_INFIX, tag);
+    let lifted = numbered(inout l, lifted, "$", slot.param);
+    guard let Option::Some(captures) = lift_copied_closure(
+        inout l,
+        from,
+        id,
+        lifted,
+        in locals,
+    ) else {
+        return NONE64;
+    };
+    let mut fields = ChunkSeq::new[u32]();
+    for i in 0..captures.len() {
+        if let Option::Some(capture) = captures.try_get(i) {
+            // A name bound twice may give the capture the type of the
+            // other binding.
+            if !scalar_capture(in l, capture.ty) || count_of(in locals, capture.name) > 1 {
+                return NONE64;
+            }
+            let mut bytes = ChunkSeq::new[u8]();
+            l.ctx.names.write(lifted, inout bytes);
+            bytes.extend(in "$".as_bytes());
+            l.ctx.names.write(capture.name, inout bytes);
+            fields.push(l.ctx.names.intern(in bytes.as_slice()));
+        }
+    }
+    slot.callees.push(Callee { function: lifted, captures, fields });
+    tag
+}
+
+// Whether the construction at `id` of function `f` stands where a handler for
+// an effect of the row `performed` is in scope. The frame would then have to
+// keep that handler for a step taken under another one, which a tag does not
+// record.
+fn made_under_handler(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, performed: u32) -> bool {
+    let row = l.ctx.types.row(performed);
+    for i in 0..w(row.n) {
+        let effect = l.ctx.types.effect_at(add(w(row.a), i));
+        if in_scope_at(in l, f, in nodes, id, effect.name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether evaluating `id` can change no local.
+fn writes_nothing(in l: L, id: u64) -> bool {
+    guard let Option::Some(nodes) = expression_nodes(in l.ast, id) else {
+        return false;
+    };
+    for n in 0..nodes.len() {
+        let kind = l.ast.ex(u64_at(in nodes, n)).kind;
+        if kind != X_LITERAL
+            && kind != X_NAME
+            && kind != X_FIELD
+            && kind != X_INDEX
+            && kind != X_UNARY
+            && kind != X_BINARY
+            && kind != X_TUPLE
+            && kind != X_STRUCT
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether no argument of `call` after `param` can change a local. A closure's
+// captures are read after the last argument, so a later one that writes a
+// captured local would change what the closure holds.
+fn later_arguments_write_nothing(in l: L, call: Ex, param: u64) -> bool {
+    for i in inc(param)..call.n {
+        if !writes_nothing(in l, call_value(in l, call, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Every construction of the slot's frame, or false when the constructor is
+// used another way or given something the frame cannot hold.
+fn collect_given(inout l: L, inout slot: Slot) -> bool {
+    let constructor = l.ast.function(slot.constructor);
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        if !f.has_body {
+            continue;
+        }
+        guard let Option::Some(nodes) = expression_nodes(in l.ast, f.body) else {
+            return false;
+        };
+        let locals = all_bindings(in l, f);
+        if has_name(in locals, constructor.key) {
+            return false;
+        }
+        let mut called: u64 = 0;
+        let mut named: u64 = 0;
+        for n in 0..nodes.len() {
+            let id = u64_at(in nodes, n);
+            let node = l.ast.ex(id);
+            if node.kind == X_NAME && n32(node.a) == constructor.key {
+                named = inc(named);
+            }
+            // Only the constructor builds the frame.
+            if node.kind == X_STRUCT && n32(node.a) == slot.frame && fi != slot.constructor {
+                return false;
+            }
+            if node.kind != X_CALL || !names(in l, node.a, constructor.key) {
+                continue;
+            }
+            if node.n != constructor.param_count {
+                return false;
+            }
+            called = inc(called);
+            let argument = call_value(in l, node, slot.param);
+            let tag = tag_of(inout l, inout slot, f, argument, in locals);
+            if tag == NONE64 {
+                return false;
+            }
+            let mut function = NONE32;
+            let mut captures: u64 = 0;
+            if let Option::Some(callee) = slot.callees.try_get(tag) {
+                function = callee.function;
+                captures = callee.captures.len();
+            }
+            if captures != 0 && !later_arguments_write_nothing(in l, node, slot.param) {
+                return false;
+            }
+            let performed = l.ast.function(l.ast.fn_index(function)).effects;
+            if made_under_handler(in l, f, in nodes, id, performed) {
+                return false;
+            }
+            slot.given.push(id);
+            slot.tags.push(tag);
+        }
+        if named != called {
+            return false;
+        }
+    }
+    !slot.callees.is_empty()
+}
+
+// Whether `id` reads the slot's field of a frame.
+fn reads_field(in l: L, id: u64, in slot: Slot) -> bool {
+    let ex = l.ast.ex(id);
+    if ex.kind != X_FIELD || n32(ex.b) != slot.field {
+        return false;
+    }
+    let base = l.ast.ex(ex.a);
+    let ty = l.ctx.world.expr_type(base.s0, base.s1);
+    ty != NONE32 && frame_type(in l, ty) && l.ctx.types.node(ty).name == slot.frame
+}
+
+// Whether `call` lends the whole local `owner` for writing, or calls a method
+// on it, which can.
+fn lends_whole(in l: L, call: Ex, owner: u32) -> bool {
+    let callee = l.ast.ex(call.a);
+    if callee.kind == X_FIELD && names(in l, callee.a, owner) {
+        return true;
+    }
+    for i in 0..call.n {
+        let mode = l.ast.x(add(call.b, i *% CALL_PAIR_WORDS));
+        if call_arg_mode_pass(mode) == TyPass::Inout
+            && names(in l, call_value(in l, call, i), owner)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Adds the expressions in the scope of the binding that item `item` of the
+// block `block` makes: the later items and the block's value.
+fn add_scope(in l: L, block: Ex, item: u64, inout scope: ChunkSeq[u64]) -> bool {
+    let mut roots = ChunkSeq::new[u64]();
+    for later in inc(item)..block.n {
+        roots.push(l.ast.x(add(block.a, add(later *% STATEMENT_WORDS, STATEMENT_VALUE))));
+    }
+    if block.b != NONE64 {
+        roots.push(block.b);
+    }
+    for r in 0..roots.len() {
+        guard let Option::Some(nodes) = expression_nodes(in l.ast, u64_at(in roots, r)) else {
+            return false;
+        };
+        for n in 0..nodes.len() {
+            scope.push(u64_at(in nodes, n));
+        }
+    }
+    true
+}
+
+fn contains_expression(in ids: ChunkSeq[u64], id: u64) -> bool {
+    for i in 0..ids.len() {
+        if u64_at(in ids, i) == id {
+            return true;
+        }
+    }
+    false
+}
+
+// The uses of the slot's callback in `f`, or false for a form not known: the
+// field bound by a `let` of its own name or written back from it, and that
+// name called. Every read goes through one local, bound once and never
+// assigned or lent for writing, so a call reads the captures beside the tag it
+// has.
+fn collect_uses(in l: L, f: FnR, in slot: Slot, inout uses: Uses) -> bool {
+    guard let Option::Some(nodes) = expression_nodes(in l.ast, f.body) else {
+        return false;
+    };
+    let mut fields: u64 = 0;
+    let mut known_fields: u64 = 0;
+    // The local the frame is read through.
+    let mut owner = NONE32;
+    // Where the name means the callback: elsewhere it may name a function.
+    let mut scope = ChunkSeq::new[u64]();
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if reads_field(in l, id, in slot) {
+            fields = inc(fields);
+        }
+        if node.kind == X_BLOCK {
+            for i in 0..node.n {
+                let item = add(node.a, i *% STATEMENT_WORDS);
+                let value = l.ast.x(add(item, STATEMENT_VALUE));
+                if l.ast.x(item) != LET_ITEM || !reads_field(in l, value, in slot) {
+                    continue;
+                }
+                let pattern = l.ast.pt(l.ast.x(add(item, STATEMENT_PATTERN)));
+                let base = l.ast.ex(l.ast.ex(value).a);
+                if pattern.kind != Pat::Bind
+                    || n32(pattern.a) != slot.field
+                    || base.kind != X_NAME
+                    || (owner != NONE32 && owner != n32(base.a))
+                {
+                    return false;
+                }
+                owner = n32(base.a);
+                if !add_scope(in l, node, i, inout scope) {
+                    return false;
+                }
+                uses.lets.push(item);
+                uses.reads.push(value);
+                known_fields = inc(known_fields);
+            }
+        }
+    }
+    if fields == 0 {
+        return true;
+    }
+    // Another binding of the name would be called as if it were the callback.
+    let bindings = all_bindings(in l, f);
+    if count_of(in bindings, slot.field) != uses.lets.len()
+        || (owner != NONE32 && count_of(in bindings, owner) > 1)
+    {
+        return false;
+    }
+    let mut mentions: u64 = 0;
+    let mut known: u64 = 0;
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if names(in l, id, slot.field) {
+            if !contains_expression(in scope, id) {
+                return false;
+            }
+            mentions = inc(mentions);
+        }
+        if node.kind == X_CALL && names(in l, node.a, slot.field) {
+            uses.calls.push(id);
+            uses.reads.push(node.a);
+            known = inc(known);
+        }
+        if node.kind == X_ASSIGN && owner != NONE32 && names(in l, node.b, owner) {
+            return false;
+        }
+        if node.kind == X_CALL && owner != NONE32 && lends_whole(in l, node, owner) {
+            return false;
+        }
+        if node.kind == X_ASSIGN && reads_field(in l, node.b, in slot) {
+            if !names(in l, node.c, slot.field)
+                || (owner != NONE32 && !names(in l, l.ast.ex(node.b).a, owner))
+            {
+                return false;
+            }
+            uses.reads.push(node.b);
+            uses.reads.push(node.c);
+            known = inc(known);
+            known_fields = inc(known_fields);
+        }
+    }
+    mentions == known && fields == known_fields
+}
+
+// Gives the expression at `id`, typed as a function, the type `ty`.
+fn retype(inout l: L, id: u64, ty: u32) {
+    let ex = l.ast.ex(id);
+    let at = l.ctx.world.expr_type_index(ex.s0, ex.s1);
+    if let Option::Some(row) = l.ctx.world.expr_types.try_get(at) {
+        if l.ctx.types.kind(row.ty) == TyKind::Fn {
+            let typed = SpanRow { start: row.start, end: row.end, ty };
+            let _ = l.ctx.world.expr_types.try_set(at, typed);
+        }
+    }
+}
+
+// A read of the frame field `field` through `base`, typed as `like`.
+fn field_read(inout l: L, base: u64, field: u32, like: u64) -> u64 {
+    let mut read = l.ast.ex(like);
+    read.kind = X_FIELD;
+    read.a = base;
+    read.b = w(field);
+    read.c = 0;
+    read.n = 0;
+    read.m = 0;
+    read.x = 0;
+    let id = l.ast.exs.len();
+    l.ast.exs.push(read);
+    id
+}
+
+// Turns the call `node` into a call of `callee`, taking a closure's captures
+// from the frame read through `frame`, and its own arguments from a copy when
+// `copy_arguments`.
+fn calling(inout l: L, node: Ex, in callee: Callee, frame: u64, copy_arguments: bool) -> Ex {
+    let mut captured = ChunkSeq::new[u64]();
+    for i in 0..callee.captures.len() {
+        if let Option::Some(capture) = callee.captures.try_get(i) {
+            let base = copy_tree(inout l.ast, frame, 0);
+            captured.push(
+                field_read(inout l, base, u32_at(in callee.fields, i), capture.use_id),
+            );
+        }
+    }
+    let mut given = ChunkSeq::new[u64]();
+    for i in 0..node.n {
+        let value = call_value(in l, node, i);
+        given.push(l.ast.x(add(node.b, i *% CALL_PAIR_WORDS)));
+        given.push(
+            if copy_arguments {
+                copy_tree(inout l.ast, value, 0)
+            } else {
+                value
+            },
+        );
+    }
+    let start = l.ast.xs.len();
+    for i in 0..captured.len() {
+        l.ast.xs.push(call_arg_mode_word(TyPass::In, false));
+        l.ast.xs.push(u64_at(in captured, i));
+    }
+    for i in 0..given.len() {
+        l.ast.xs.push(u64_at(in given, i));
+    }
+    let mut call = node;
+    call.a = name_ex(inout l.ast, callee.function, node.a);
+    call.b = start;
+    call.n = add(captured.len(), node.n);
+    call.x = 0;
+    call
+}
+
+// Replaces the call of the callback at `id` by a call of the function its tag
+// names. `frame` is an expression reading the frame.
+fn call_by_tag(inout l: L, id: u64, in callees: Slice[Callee], frame: u64) {
+    let node = l.ast.ex(id);
+    let count = callees.len();
+    let mut arms = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let last = inc(i) == count;
+        let call = match callees.try_get(i) {
+            Option::Some(callee) => calling(inout l, node, in callee, frame, !last),
+            Option::None => node,
+        };
+        if count == 1 {
+            let _ = l.ast.exs.try_set(id, call);
+            return;
+        }
+        let body = l.ast.exs.len();
+        l.ast.exs.push(call);
+        let pattern = l.ast.pts.len();
+        l.ast.pts.push(
+            Pt {
+                kind: if last { Pat::Wild } else { Pat::Literal },
+                s0: node.s0,
+                s1: node.s1,
+                a: w(Lit::Int),
+                b: if last { 0 } else { i },
+                c: 0,
+                n: 0,
+            },
+        );
+        arms.push(pattern);
+        arms.push(body);
+    }
+    let start = l.ast.xs.len();
+    for i in 0..arms.len() {
+        l.ast.xs.push(u64_at(in arms, i));
+    }
+    let chosen = Ex {
+        kind: X_MATCH,
+        s0: node.s0,
+        s1: node.s1,
+        a: node.a,
+        b: start,
+        c: 0,
+        n: arms.len() / MATCH_ROW_WORDS,
+        m: 0,
+        x: 0,
+    };
+    let _ = l.ast.exs.try_set(id, chosen);
+}
+
+// A literal of the integer or `bool` type of `like`.
+fn literal_ex(inout l: L, like: u64, kind: u8, value: u64) -> u64 {
+    let mut literal = l.ast.ex(like);
+    literal.kind = X_LITERAL;
+    literal.a = widen_u64(kind);
+    literal.b = value;
+    literal.c = 0;
+    literal.n = 0;
+    literal.m = 0;
+    literal.x = 0;
+    let id = l.ast.exs.len();
+    l.ast.exs.push(literal);
+    id
+}
+
+// Appends the fields that carry the closures' captures to the frame and to its
+// constructor, which stores each.
+fn add_capture_fields(inout l: L, in slot: Slot, in body: ChunkSeq[u64]) {
+    let constructor = l.ast.function(slot.constructor);
+    let adt = l.ctx.world.lookup(slot.frame);
+    let row = l.ctx.world.adt(adt);
+    guard let Option::Some(variant) = l.ctx.world.variants.try_get(w(row.va)) else {
+        return;
+    };
+    let field_start = l.ctx.world.fields.len();
+    for i in 0..variant.fc {
+        if let Option::Some(field) = l.ctx.world.fields.try_get(add(w(variant.fa), w(i))) {
+            l.ctx.world.fields.push(field);
+        }
+    }
+    let param_start = l.ast.pms.len();
+    for i in 0..constructor.param_count {
+        let param = l.ast.param(add(constructor.param_start, i));
+        let _ = l.ast.add_param(param);
+    }
+    let mut added: u64 = 0;
+    let mut stored = ChunkSeq::new[u64]();
+    for c in 0..slot.callees.len() {
+        if let Option::Some(callee) = slot.callees.try_get(c) {
+            for i in 0..callee.captures.len() {
+                if let Option::Some(capture) = callee.captures.try_get(i) {
+                    let name = u32_at(in callee.fields, i);
+                    l.ctx.world.fields.push(
+                        Field { name, ty: capture.ty, modality: 0, temperature: 0 },
+                    );
+                    let _ = l.ast.add_param(capture_param(in l, capture, name));
+                    stored.push(w(name));
+                    stored.push(name_ex(inout l.ast, name, capture.use_id));
+                    added = inc(added);
+                }
+            }
+        }
+    }
+    if added == 0 {
+        return;
+    }
+    let mut widened = variant;
+    widened.fa = n32(field_start);
+    widened.fc = n32(add(w(variant.fc), added));
+    let _ = l.ctx.world.variants.try_set(w(row.va), widened);
+    let mut built = constructor;
+    built.param_start = param_start;
+    built.param_count = add(constructor.param_count, added);
+    let _ = l.ast.fns.try_set(slot.constructor, built);
+    for n in 0..body.len() {
+        let id = u64_at(in body, n);
+        let node = l.ast.ex(id);
+        if node.kind != X_STRUCT || n32(node.a) != slot.frame {
+            continue;
+        }
+        let start = l.ast.xs.len();
+        for i in 0..node.n *% CALL_PAIR_WORDS {
+            let word = l.ast.x(add(node.b, i));
+            l.ast.xs.push(word);
+        }
+        for i in 0..stored.len() {
+            l.ast.xs.push(u64_at(in stored, i));
+        }
+        let mut literal = node;
+        literal.b = start;
+        literal.n = add(node.n, added);
+        let _ = l.ast.exs.try_set(id, literal);
+    }
+}
+
+// Gives the constructor call at `id` the tag `tag` in place of the callback,
+// and a value for every capture field: the closure's own, or a placeholder.
+fn construct_with_tag(inout l: L, id: u64, in slot: Slot, tag: u64, tag_type: u32) {
+    let node = l.ast.ex(id);
+    let argument = call_value(in l, node, slot.param);
+    retype(inout l, argument, tag_type);
+    let tagged = literal_ex(inout l, argument, Lit::Int, tag);
+    let mut values = ChunkSeq::new[u64]();
+    for c in 0..slot.callees.len() {
+        if let Option::Some(callee) = slot.callees.try_get(c) {
+            for i in 0..callee.captures.len() {
+                if let Option::Some(capture) = callee.captures.try_get(i) {
+                    let kind = if boolean_type(in l, l.ctx.types.node(capture.ty).name) {
+                        Lit::Bool
+                    } else {
+                        Lit::Int
+                    };
+                    values.push(
+                        if c == tag {
+                            name_ex(inout l.ast, capture.name, capture.use_id)
+                        } else {
+                            literal_ex(inout l, capture.use_id, kind, 0)
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let start = l.ast.xs.len();
+    for i in 0..node.n {
+        let mode = l.ast.x(add(node.b, i *% CALL_PAIR_WORDS));
+        let value = call_value(in l, node, i);
+        l.ast.xs.push(mode);
+        l.ast.xs.push(if i == slot.param { tagged } else { value });
+    }
+    for i in 0..values.len() {
+        l.ast.xs.push(call_arg_mode_word(TyPass::In, false));
+        l.ast.xs.push(u64_at(in values, i));
+    }
+    let mut call = node;
+    call.b = start;
+    call.n = add(node.n, values.len());
+    let _ = l.ast.exs.try_set(id, call);
+}
+
+// Adds what the callbacks perform to the row of function `fi`, which now calls
+// them by name: a row variable alone does not say what a step performs.
+fn perform_callees(inout l: L, fi: u64, in callees: Slice[Callee]) {
+    let mut f = l.ast.function(fi);
+    for i in 0..callees.len() {
+        if let Option::Some(callee) = callees.try_get(i) {
+            let performed = l.ast.function(l.ast.fn_index(callee.function)).effects;
+            f.effects = row_with(inout l, f.effects, performed);
+        }
+    }
+    let _ = l.ast.fns.try_set(fi, f);
+}
+
+// Rewrites one callback parameter of a frame constructor, when every
+// construction and use of it can be.
+fn rewrite_slot(inout l: L, sink slot: Slot, field: u64) {
+    let mut slot = slot;
+    // The uses come first: a lifted closure is a function too, so collecting
+    // the constructions adds to the functions.
+    let written = l.ast.fns.len();
+    let mut all = ChunkSeq::new[Uses]();
+    for fi in 0..written {
+        let f = l.ast.function(fi);
+        if !f.has_body {
+            continue;
+        }
+        let mut uses = Uses {
+            function: fi,
+            lets: ChunkSeq::new[u64](),
+            calls: ChunkSeq::new[u64](),
+            reads: ChunkSeq::new[u64](),
+        };
+        if !collect_uses(in l, f, in slot, inout uses) {
+            return;
+        }
+        all.push(sink uses);
+    }
+    if !collect_given(inout l, inout slot) {
+        return;
+    }
+    let tag_type = l.ctx.types.named0(l.ctx.names.intern(in "u64".as_bytes()));
+    if let Option::Some(row) = l.ctx.world.fields.try_get(field) {
+        let mut tagged = row;
+        tagged.ty = tag_type;
+        let _ = l.ctx.world.fields.try_set(field, tagged);
+    }
+    let constructor = l.ast.function(slot.constructor);
+    let at = add(constructor.param_start, slot.param);
+    let mut param = l.ast.param(at);
+    param.ty = tag_type;
+    let _ = l.ast.pms.try_set(at, param);
+    let body = match expression_nodes(in l.ast, constructor.body) {
+        Option::Some(found) => found,
+        Option::None => ChunkSeq::new[u64](),
+    };
+    for n in 0..body.len() {
+        let id = u64_at(in body, n);
+        if names(in l, id, slot.field) {
+            retype(inout l, id, tag_type);
+        }
+    }
+    add_capture_fields(inout l, in slot, in body);
+    for u in 0..all.len() {
+        if let Option::Some(uses) = all.try_get(u) {
+            let mut frame = NONE64;
+            for i in 0..uses.lets.len() {
+                let item = u64_at(in uses.lets, i);
+                let pattern_at = l.ast.x(add(item, STATEMENT_PATTERN));
+                let mut pattern = l.ast.pt(pattern_at);
+                // A written type is kept on the binding, plus one.
+                if pattern.c != 0 {
+                    pattern.c = inc(w(tag_type));
+                    let _ = l.ast.pts.try_set(pattern_at, pattern);
+                }
+                frame = l.ast.ex(l.ast.x(add(item, STATEMENT_VALUE))).a;
+            }
+            for i in 0..uses.reads.len() {
+                retype(inout l, u64_at(in uses.reads, i), tag_type);
+            }
+            for i in 0..uses.calls.len() {
+                call_by_tag(inout l, u64_at(in uses.calls, i), in slot.callees.as_slice(), frame);
+            }
+            if !uses.calls.is_empty() {
+                perform_callees(inout l, uses.function, in slot.callees.as_slice());
+            }
+        }
+    }
+    for i in 0..slot.given.len() {
+        construct_with_tag(
+            inout l,
+            u64_at(in slot.given, i),
+            in slot,
+            u64_at(in slot.tags, i),
+            tag_type,
+        );
+    }
+}
+
+// The `world.fields` position of the field `name` of the frame type `ty`, or
+// NONE64.
+fn frame_field(in l: L, ty: u32, name: u32) -> u64 {
+    let adt = l.ctx.world.lookup(l.ctx.types.node(ty).name);
+    if adt == NONE32 {
+        return NONE64;
+    }
+    let row = l.ctx.world.adt(adt);
+    if row.is_enum || row.vn == 0 {
+        return NONE64;
+    }
+    if let Option::Some(variant) = l.ctx.world.variants.try_get(w(row.va)) {
+        for i in 0..variant.fc {
+            let at = add(w(variant.fa), w(i));
+            if let Option::Some(field) = l.ctx.world.fields.try_get(at) {
+                if field.name == name {
+                    return at;
+                }
+            }
+        }
+    }
+    NONE64
+}
+
+// Makes every generator frame that can hold which function its performing
+// callback is, hold that.
+pub fn store_callbacks_by_name(inout l: L) {
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        if !f.has_body || !frame_type(in l, f.result) {
+            continue;
+        }
+        for k in 0..f.param_count {
+            let param = l.ast.param(add(f.param_start, k));
+            if !performing_callback(in l, param.ty) {
+                continue;
+            }
+            let field = frame_field(in l, f.result, param.name);
+            if field == NONE64 {
+                continue;
+            }
+            let slot = Slot {
+                constructor: fi,
+                param: k,
+                field: param.name,
+                frame: l.ctx.types.node(f.result).name,
+                callees: ChunkSeq::new[Callee](),
+                given: ChunkSeq::new[u64](),
+                tags: ChunkSeq::new[u64](),
+            };
+            rewrite_slot(inout l, sink slot, field);
+        }
+    }
+}

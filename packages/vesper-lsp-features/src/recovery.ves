@@ -72,14 +72,13 @@ pub const U_REASON: u64 = 0;
 pub const U_START: u64 = 1;
 pub const U_END: u64 = 2;
 
-// `UnavailableReason`, in its order; NO_REASON is "not blocked".
+// `UnavailableReason`, in its order.
 pub const DAMAGED_FUNCTION: u64 = 0;
 pub const OPAQUE_CONTEXT: u64 = 1;
 pub const INCOMPLETE_CONTEXT: u64 = 2;
 pub const UNSUPPORTED_CONTEXT: u64 = 3;
 pub const DUPLICATE_DECLARATION: u64 = 4;
 pub const RESERVED_DECLARATION: u64 = 5;
-pub const NO_REASON: u64 = 255;
 
 // A UTF-8 continuation byte is `0b10xx_xxxx`.
 const UTF8_CONTINUATION_MASK: u8 = 192;
@@ -365,7 +364,8 @@ pub fn recovery_gate(inout o: ChunkSeq[u8], inout u: ChunkSeq[u64], in b: Slice[
         refuse(inout o, in "component_count_limit");
         return;
     }
-    let mut blocked = NO_REASON;
+    // Why no function can be checked on its own, when something blocks them.
+    let mut blocked: Option[u64] = Option::None;
     let mut has_opaque = false;
     let mut opaque_lo: u64 = 0;
     let mut opaque_hi: u64 = 0;
@@ -389,7 +389,7 @@ pub fn recovery_gate(inout o: ChunkSeq[u8], inout u: ChunkSeq[u64], in b: Slice[
         }
         last = d_end;
         if status == STATUS_OPAQUE {
-            blocked = OPAQUE_CONTEXT;
+            blocked = Option::Some(OPAQUE_CONTEXT);
         }
         let has_name = field(in b, decl_at, DECLARATION_WORDS, i, D_HAS_NAME) == 1;
         let n_start = field(in b, decl_at, DECLARATION_WORDS, i, D_NAME_START);
@@ -412,16 +412,16 @@ pub fn recovery_gate(inout o: ChunkSeq[u8], inout u: ChunkSeq[u64], in b: Slice[
                 }
             }
             if seen {
-                blocked = DUPLICATE_DECLARATION;
+                blocked = Option::Some(DUPLICATE_DECLARATION);
             } else {
                 names.try_set(named, i);
                 named = named +% 1;
             }
             if reserved(in b, n_at, n_len) {
-                blocked = RESERVED_DECLARATION;
+                blocked = Option::Some(RESERVED_DECLARATION);
             }
         } else {
-            blocked = OPAQUE_CONTEXT;
+            blocked = Option::Some(OPAQUE_CONTEXT);
         }
         if kind == KIND_FUNCTION {
             if status != STATUS_COMPLETE {
@@ -429,10 +429,10 @@ pub fn recovery_gate(inout o: ChunkSeq[u8], inout u: ChunkSeq[u64], in b: Slice[
             }
         } else if kind == KIND_STRUCT || kind == KIND_ENUM || kind == KIND_EFFECT {
             if status != STATUS_COMPLETE {
-                blocked = INCOMPLETE_CONTEXT;
+                blocked = Option::Some(INCOMPLETE_CONTEXT);
             }
         } else {
-            blocked = UNSUPPORTED_CONTEXT;
+            blocked = Option::Some(UNSUPPORTED_CONTEXT);
         }
     }
     for i in 0..sites {
@@ -448,7 +448,7 @@ pub fn recovery_gate(inout o: ChunkSeq[u8], inout u: ChunkSeq[u64], in b: Slice[
             && field(in b, decl_at, DECLARATION_WORDS, owner, D_KIND) == KIND_FUNCTION
             && field(in b, decl_at, DECLARATION_WORDS, owner, D_STATUS) == STATUS_RECOVERED;
         if opaque || !owned {
-            blocked = OPAQUE_CONTEXT;
+            blocked = Option::Some(OPAQUE_CONTEXT);
             widen(
                 inout has_opaque,
                 inout opaque_lo,
@@ -491,11 +491,11 @@ pub fn recovery_gate(inout o: ChunkSeq[u8], inout u: ChunkSeq[u64], in b: Slice[
             || t_start < field(in b, decl_at, DECLARATION_WORDS, index, D_START)
             || t_end > field(in b, decl_at, DECLARATION_WORDS, index, D_END)
         {
-            blocked = OPAQUE_CONTEXT;
+            blocked = Option::Some(OPAQUE_CONTEXT);
             widen(inout has_opaque, inout opaque_lo, inout opaque_hi, t_start, t_end);
         }
     }
-    if blocked != NO_REASON {
+    if let Option::Some(reason) = blocked {
         put(inout o, in "B");
         for i in 0..declarations {
             let kind = field(in b, decl_at, DECLARATION_WORDS, i, D_KIND);
@@ -503,7 +503,7 @@ pub fn recovery_gate(inout o: ChunkSeq[u8], inout u: ChunkSeq[u64], in b: Slice[
             if kind != KIND_FUNCTION || status == STATUS_COMPLETE {
                 push_unavailable(
                     inout u,
-                    blocked,
+                    reason,
                     field(in b, decl_at, DECLARATION_WORDS, i, D_START),
                     field(in b, decl_at, DECLARATION_WORDS, i, D_END),
                 );
@@ -513,7 +513,7 @@ pub fn recovery_gate(inout o: ChunkSeq[u8], inout u: ChunkSeq[u64], in b: Slice[
             push_unavailable(inout u, OPAQUE_CONTEXT, opaque_lo, opaque_hi);
         }
         if u.is_empty() {
-            push_unavailable(inout u, blocked, 0, src_len);
+            push_unavailable(inout u, reason, 0, src_len);
         }
     } else {
         put(inout o, in "O ");
