@@ -5,7 +5,7 @@
 // Directory-name and URI constraints are not matched: like webpki, a
 // presented name of those forms fails every permitted subtree and matches
 // every excluded one.
-use self::pki_cert::ABSENT;
+use self::pki_cert::DerSpan;
 use self::pki_der::{
     E_BAD_DER,
     E_INVALID_NETWORK_MASK_CONSTRAINT,
@@ -327,12 +327,14 @@ fn check_subtrees(
     kind: u64,
     vs: u64,
     ve: u64,
-    cs: u64,
-    ce: u64,
+    list: Option[DerSpan],
 ) -> u64 {
-    if cs == ABSENT {
-        return E_OK;
-    }
+    let names = match list {
+        Option::Some(names) => names,
+        Option::None => return E_OK,
+    };
+    let cs = names.s;
+    let ce = names.e;
     let permitted = which == SUBTREES_PERMITTED;
     let mut has_match = false;
     let mut has_mismatch = false;
@@ -410,64 +412,60 @@ fn check_presented(
     kind: u64,
     vs: u64,
     ve: u64,
-    ps: u64,
-    pe: u64,
-    xs: u64,
-    xe: u64,
+    permitted: Option[DerSpan],
+    excluded: Option[DerSpan],
 ) -> u64 {
-    let e1 = check_subtrees(in b, inout w, budget, SUBTREES_PERMITTED, kind, vs, ve, ps, pe);
+    let e1 = check_subtrees(in b, inout w, budget, SUBTREES_PERMITTED, kind, vs, ve, permitted);
     if e1 != E_OK {
         return e1;
     }
-    check_subtrees(in b, inout w, budget, SUBTREES_EXCLUDED, kind, vs, ve, xs, xe)
+    check_subtrees(in b, inout w, budget, SUBTREES_EXCLUDED, kind, vs, ve, excluded)
 }
 
 // Splits the value of a nameConstraints extension: `(error, permitted
-// start, end, excluded start, end, rest)`, a start of `ABSENT` for a list
-// that is not there. `rest` is where the lists end: webpki reports bytes
-// left over there only after the names were checked.
-pub fn constraint_lists(in b: Slice[u8], cs: u64, ce: u64) -> (u64, u64, u64, u64, u64, u64) {
+// list, excluded list, rest)`, `None` for a list that is not there. `rest`
+// is where the lists end: webpki reports bytes left over there only after
+// the names were checked.
+pub fn constraint_lists(
+    in b: Slice[u8],
+    cs: u64,
+    ce: u64,
+) -> (u64, Option[DerSpan], Option[DerSpan], u64) {
     let mut p = cs;
-    let mut ps = ABSENT;
-    let mut pe: u64 = 0;
-    let mut xs = ABSENT;
-    let mut xe: u64 = 0;
+    let mut permitted: Option[DerSpan] = Option::None;
+    let mut excluded: Option[DerSpan] = Option::None;
     if p < ce && byte_at(in b, p) == TAG_PERMITTED_SUBTREES {
         let (e1, vs, ve) = expect(in b, p, ce, TAG_PERMITTED_SUBTREES);
         if e1 != E_OK {
-            return (e1, ps, pe, xs, xe, p);
+            return (e1, permitted, excluded, p);
         }
-        ps = vs;
-        pe = ve;
+        permitted = Option::Some(DerSpan { s: vs, e: ve });
         p = ve;
     }
     if p < ce && byte_at(in b, p) == TAG_EXCLUDED_SUBTREES {
         let (e2, vs, ve) = expect(in b, p, ce, TAG_EXCLUDED_SUBTREES);
         if e2 != E_OK {
-            return (e2, ps, pe, xs, xe, p);
+            return (e2, permitted, excluded, p);
         }
-        xs = vs;
-        xe = ve;
+        excluded = Option::Some(DerSpan { s: vs, e: ve });
         p = ve;
     }
-    (E_OK, ps, pe, xs, xe, p)
+    (E_OK, permitted, excluded, p)
 }
 
-// The subjectAltName names `sans..sane` (`sans` absent for none) and the
-// directory name every certificate presents, against the lists.
+// The subjectAltName names `sans` (`None` for none) and the directory name
+// every certificate presents, against the lists.
 pub fn check_certificate(
     in b: Slice[u8],
     inout w: Slice[u64],
     budget: u64,
-    sans: u64,
-    sane: u64,
-    ps: u64,
-    pe: u64,
-    xs: u64,
-    xe: u64,
+    sans: Option[DerSpan],
+    permitted: Option[DerSpan],
+    excluded: Option[DerSpan],
 ) -> u64 {
-    if sans != ABSENT {
-        let mut p = sans;
+    if let Option::Some(names) = sans {
+        let sane = names.e;
+        let mut p = names.s;
         loop {
             if p >= sane {
                 break;
@@ -481,11 +479,11 @@ pub fn check_certificate(
                 return e2;
             }
             p = ve;
-            let r = check_presented(in b, inout w, budget, kind, vs, ve, ps, pe, xs, xe);
+            let r = check_presented(in b, inout w, budget, kind, vs, ve, permitted, excluded);
             if r != E_OK {
                 return r;
             }
         }
     }
-    check_presented(in b, inout w, budget, KIND_DIRECTORY, 0, 0, ps, pe, xs, xe)
+    check_presented(in b, inout w, budget, KIND_DIRECTORY, 0, 0, permitted, excluded)
 }
