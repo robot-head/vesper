@@ -124,7 +124,7 @@ pub const TRUNCATE_SIGNED_BYTE: Str = "wrapping_i8";
 pub const TRUNCATE_SIGNED_HALF: Str = "wrapping_i16";
 pub const LEADING_ZEROS_U64: Str = "leading_zeros_u64";
 const PRE: Str = "requires";
-const POST: Str = "ensures";
+pub const POST: Str = "ensures";
 pub const RESULT_NAME: Str = "result";
 use self::word_effects::{EFFECT_ROW, admitted_row};
 
@@ -330,10 +330,16 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
     let mut has_contract = false;
     // The signature returns nothing: no arrow, or `-> Unit`.
     let mut unit = true;
+    // An Option parameter is read only where a contract states something of it.
+    let mut optional = false;
+    let mut stated = false;
     let mut i = p.pos;
     while i < p.tokens.kind.len() {
         let k = p.tokens.kind.try_get(i).unwrap_or(k_eof());
         if k == k_l_brace() {
+            if optional && !stated {
+                return missing;
+            }
             // Without parameters, the result of a contract or a loop
             // invariant sets the width, and so does a loop's own state in a
             // function that returns nothing.
@@ -382,8 +388,21 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             {
                 has_contract = true;
             }
+            stated = stated
+                || self::boolean_contract::token_spells(in p.tokens, i, in src, in PRE)
+                || self::boolean_contract::token_spells(in p.tokens, i, in src, in POST);
             if colon {
-                let spelling = src[w32(in p.tokens.start, i)..token_end(in p.tokens, i)];
+                let mut at = i;
+                if self::boolean_contract::token_spells(
+                    in p.tokens,
+                    i,
+                    in src,
+                    in self::word_option::OPTION,
+                ) {
+                    optional = true;
+                    at = following(in p.tokens, following(in p.tokens, i));
+                }
+                let spelling = src[w32(in p.tokens.start, at)..token_end(in p.tokens, at)];
                 let next = if spelling.eq(in self::slice_word::SLICE.as_bytes())
                     || spelling.eq(in self::slice_word::CHUNK_SEQ.as_bytes())
                 {
@@ -695,6 +714,7 @@ pub struct WordGraph {
     result_bits: ChunkSeq[u64],
     bound_index: u64,
     payload_name: Option[u32],
+    payload_bits: ChunkSeq[u64],
     bound_guard: u64,
     allow_result: bool,
 }
@@ -756,8 +776,12 @@ fn expression(
         }
         if w.payload_name == Option::Some(sym) {
             advance(inout p);
-            a.extend(in w.result_bits.as_slice());
-            a.truncate(w.width);
+            a.extend(in w.payload_bits.as_slice());
+        } else if index < p.params.len()
+            && (p.option_params & wrapping_shl_u64(1, wrapping_u32(index))) != 0
+        {
+            // An Option parameter is read only by a `match` on it.
+            return Option::None;
         } else if w.allow_result
             && !p.option_result
             && !p.unit_result
@@ -1327,6 +1351,7 @@ fn fresh_graph(width: u64, bits: u64, signed: bool, induction: bool) -> Option[W
         result_bits: ChunkSeq::new[u64](),
         bound_index: bits,
         payload_name: Option::None,
+        payload_bits: ChunkSeq::new[u64](),
         bound_guard: opposite(falsity),
         allow_result: false,
     })
@@ -1613,7 +1638,9 @@ fn verify_with_joins(
     } else {
         p.word_result_width
     };
-    let bits = width *% p.params.len();
+    let mut bits = width *% p.params.len();
+    // The tag of each Option parameter follows the parameter words.
+    bits = bits +% self::word_option::count(p.option_params);
     let mut slice_params: u64 = 0;
     for i in 0..p.sequence_params.len() {
         if p.sequence_params.try_get(i) == Option::Some(true) {
@@ -1624,6 +1651,9 @@ fn verify_with_joins(
         && !p.unit_result
         && (slice_params != 0 || self::boolean_contract::spells(in p, in src, in EFFECT_ROW))
     {
+        return (name, invalid);
+    }
+    if p.option_params != 0 && (slice_params != 0 || proof) {
         return (name, invalid);
     }
     if p.mixed_word_result
@@ -1679,7 +1709,7 @@ fn verify_with_joins(
         let clause_byte = w32(in p.tokens.start, p.pos);
         while kind(in p) != k_l_brace() && kind(in p) != k_eof() {
             if take(inout p, @vesper/front::kinds::k_match()) {
-                if !take_word(inout p, in src, in RESULT_NAME) || !take(inout p, k_l_brace()) {
+                if !take(inout p, k_lower()) || !take(inout p, k_l_brace()) {
                     return (name, invalid);
                 }
                 while kind(in p) != k_r_brace() && kind(in p) != k_eof() {
@@ -1781,6 +1811,9 @@ fn verify_with_joins(
         }
         let reads = self::word_memory::demand(in p, clauses_at, p.pos);
         let has_loop = !loops.is_empty();
+        if has_loop && p.option_params != 0 {
+            return (name, invalid);
+        }
         if loops.len() == 1 {
             match loops.try_get(0) {
                 Option::Some(spec) => {
@@ -1834,6 +1867,17 @@ fn verify_with_joins(
         let mut projected_body: u64 = 0;
         let mut projected_declarations = take_vector[u8](inout p.work.bytes);
         projected_declarations.extend(in declarations);
+        let own = token_sym(in p.tokens, following(in p.tokens, declaration));
+        self::word_calls::include_helpers(
+            inout p,
+            in src,
+            inout projected_declarations,
+            own,
+            body_at,
+            after_body,
+            width,
+            signed,
+        );
         if signed && narrow_word_width(width) {
             self::word_effects::include_signed_leaves(
                 inout p,
@@ -1888,6 +1932,7 @@ fn verify_with_joins(
             inout w.memory,
             in p.sequence_params,
             p.chunk_sequence_params,
+            p.option_params,
             inout slice_joins,
             sink mutable_bindings,
             sink loops,
@@ -1903,6 +1948,7 @@ fn verify_with_joins(
         if (capture == Capture::Requested || has_loop)
             && !signed
             && !p.option_result
+            && p.option_params == 0
             && !p.unit_result
             && replayable_slices
             && w.g.inputs == (if w.bound_index == 0 { 1 } else { w.bound_index })
@@ -1964,10 +2010,8 @@ fn verify_with_joins(
                     w.result_bits.truncate(0);
                     w.result_bits.extend(in outcome.value.as_slice());
                     w.bound_guard = outcome.guard;
-                    let formula = if p.option_result
-                        && kind(in p) == @vesper/front::kinds::k_match()
-                    {
-                        self::word_option::postcondition(inout p, in src, inout w)
+                    let formula = if kind(in p) == @vesper/front::kinds::k_match() {
+                        self::word_option::match_clause(inout p, in src, inout w)
                     } else {
                         condition(inout p, in src, inout w, LOGICAL_IMPLIES, 0, split_and)
                     };
@@ -1994,14 +2038,12 @@ fn verify_with_joins(
                     post_sites.push(PostReplay { token: begin, prior_end: end, split_and });
                 }
             } else {
-                let Option::Some(wire) = condition(
-                    inout p,
-                    in src,
-                    inout w,
-                    LOGICAL_IMPLIES,
-                    0,
-                    split_and,
-                ) else {
+                let formula = if kind(in p) == @vesper/front::kinds::k_match() {
+                    self::word_option::match_clause(inout p, in src, inout w)
+                } else {
+                    condition(inout p, in src, inout w, LOGICAL_IMPLIES, 0, split_and)
+                };
+                let Option::Some(wire) = formula else {
                     return (name, invalid);
                 };
                 requirements.push(wire);
