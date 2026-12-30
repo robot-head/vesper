@@ -2,6 +2,7 @@
 // candidates. Keep the SSA number, type, and span of the result. A producer
 // may disappear only when this consumer is its sole use in the function.
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_row};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{n32, u64_at, w};
 use @vesper/check-data::world::{BASELINE_BITS, BINARY_LANE_ARGS, DOT_GROUP_LANES, vector_lanes};
@@ -32,7 +33,6 @@ use @vesper/place-ir::vector::{
 };
 use self::view::fn_view;
 
-const NO_ROW: u64 = 18446744073709551615;
 const BIND_NAME: u64 = 4;
 const BIND_WORDS: u64 = BIND_NAME + 1;
 const READ_PATH: u64 = 1;
@@ -102,9 +102,9 @@ fn uses_of(in p: Program, f: FnRow, size: u64) -> ChunkSeq[u64] {
     uses
 }
 
-fn definition(in defs: Slice[u64], block: BlockRow, value: u64) -> Option[u64] {
-    let index = defs.try_get(value)?;
-    if index == NO_ROW || index < block.i0 || index >= block.i0 +% block.ic {
+fn definition(in defs: RowSlots, block: BlockRow, value: u64) -> Option[u64] {
+    let index = slot_row(in defs, value)?;
+    if index < block.i0 || index >= block.i0 +% block.ic {
         return Option::None;
     }
     Option::Some(index)
@@ -116,7 +116,10 @@ fn definition(in defs: Slice[u64], block: BlockRow, value: u64) -> Option[u64] {
 // Reuse one symbol table across functions, keyed by the first block.
 copy struct Slot {
     owner: u64,
+    // Where the first mention is, and whether that is an instruction rather
+    // than a terminator.
     first: u64,
+    first_in_row: bool,
     mentions: u64,
 }
 
@@ -125,6 +128,7 @@ fn note_places(
     inout slots: ChunkSeq[Slot],
     owner: u64,
     index: u64,
+    in_row: bool,
     at: u64,
     n: u64,
 ) {
@@ -134,9 +138,10 @@ fn note_places(
         }
         let name = p.op(i);
         if let Option::Some(old) = slots.try_get(name) {
-            let mut slot = Slot { owner, first: index, mentions: 1 };
-            if old.owner == owner {
+            let mut slot = Slot { owner, first: index, first_in_row: in_row, mentions: 1 };
+            if old.mentions != 0 && old.owner == owner {
                 slot.first = old.first;
+                slot.first_in_row = old.first_in_row;
                 slot.mentions = old.mentions +% 1;
             }
             let _ = slots.try_set(name, slot);
@@ -147,7 +152,7 @@ fn note_places(
 fn register_temporary(
     in p: Program,
     in slots: Slice[Slot],
-    in defs: Slice[u64],
+    in defs: RowSlots,
     in uses: ChunkSeq[u64],
     block: BlockRow,
     value: u64,
@@ -164,7 +169,11 @@ fn register_temporary(
     }
     let name = p.op(read.a);
     let slot = slots.try_get(name)?;
-    if slot.mentions != BIND_AND_READ || slot.first < block.i0 || slot.first >= read_at {
+    if slot.mentions != BIND_AND_READ
+        || !slot.first_in_row
+        || slot.first < block.i0
+        || slot.first >= read_at
+    {
         return Option::None;
     }
     let bind = p.inst(slot.first);
@@ -192,7 +201,7 @@ fn register_temporary(
 // f32 -> f64 is exact. Even the product of the two smallest f32
 // subnormals is a normal f64, and 24 + 24 significant bits fit in 53.
 // Other floating products can round before the add and must stay split.
-fn widened(in p: Program, in names: Names, in defs: Slice[u64], b: BlockRow, v: u64) -> bool {
+fn widened(in p: Program, in names: Names, in defs: RowSlots, b: BlockRow, v: u64) -> bool {
     let Option::Some(index) = definition(in defs, b, v) else {
         return false;
     };
@@ -239,7 +248,7 @@ fn swizzle(in p: Program, in names: Names, index: u64, in outer: LaneOp) -> Opti
 fn multiply_add(
     in p: Program,
     in names: Names,
-    in defs: Slice[u64],
+    in defs: RowSlots,
     block: BlockRow,
     index: u64,
     accumulator: u64,
@@ -289,7 +298,7 @@ fn byte_dot(
     in p: Program,
     in names: Names,
     in uses: ChunkSeq[u64],
-    in defs: Slice[u64],
+    in defs: RowSlots,
     block: BlockRow,
     index: u64,
     in sum: LaneOp,
@@ -337,7 +346,7 @@ fn replacement(
     in p: Program,
     in names: Names,
     in uses: ChunkSeq[u64],
-    in defs: Slice[u64],
+    in defs: RowSlots,
     block: BlockRow,
     consumer: InstRow,
 ) -> Option[Rewrite] {
@@ -413,16 +422,15 @@ fn optimize_function(
     let size = fn_view(in p, f).next_value;
     for i in 0..f.bc {
         let block = p.block(f.b0 +% i);
-        note_places(in p, inout slots, f.b0, NO_ROW, block.ta, block.tn);
+        note_places(in p, inout slots, f.b0, 0, false, block.ta, block.tn);
         for j in block.i0..(block.i0 +% block.ic) {
             let row = p.inst(j);
-            note_places(in p, inout slots, f.b0, j, row.a, row.n);
+            note_places(in p, inout slots, f.b0, j, true, row.a, row.n);
         }
     }
     let mut rethread = false;
     let uses = uses_of(in p, f, size);
-    let mut defs = ChunkSeq::new[u64]();
-    defs.resize(size, NO_ROW);
+    let mut defs = empty_slots(size);
     let mut removed = ChunkSeq::new[bool]();
     let mut total: u64 = 0;
     for i in 0..f.bc {
@@ -433,7 +441,7 @@ fn optimize_function(
             let at = block.i0 +% j;
             let row = p.inst(at);
             if row.op == Op::Read {
-                let _ = defs.try_set(w(row.dest), at);
+                set_slot(inout defs, w(row.dest), at);
             }
             if !candidate(row) {
                 continue;
@@ -443,7 +451,7 @@ fn optimize_function(
                     if let Option::Some((source, bind, read)) = register_temporary(
                         in p,
                         in slots.as_slice(),
-                        in defs.as_slice(),
+                        in defs,
                         in uses,
                         block,
                         p.op(arg),
@@ -464,7 +472,7 @@ fn optimize_function(
                 in p,
                 in names,
                 in uses,
-                in defs.as_slice(),
+                in defs,
                 block,
                 row,
             ) {
@@ -478,7 +486,7 @@ fn optimize_function(
                 apply_rewrite(inout p, inout names, at, in change);
                 total = total +% 1;
             }
-            let _ = defs.try_set(w(row.dest), at);
+            set_slot(inout defs, w(row.dest), at);
         }
         if removed.is_empty() {
             continue;
@@ -534,7 +542,8 @@ pub fn optimize_vectors(inout p: Program, inout names: Names) -> u64 {
             let f = p.function(i);
             if vector_block(in p, f) {
                 if slots.is_empty() {
-                    slots.resize(names.len(), Slot { owner: NO_ROW, first: NO_ROW, mentions: 0 });
+                    let unseen = Slot { owner: 0, first: 0, first_in_row: false, mentions: 0 };
+                    slots.resize(names.len(), unseen);
                 }
                 total = total +% optimize_function(inout p, inout names, inout slots, i);
             }
