@@ -520,9 +520,9 @@ pub fn read_pool_handler_facts(
     }
     facts.present = true;
     let n = reader.word(in bytes);
-    let mut keyed: ChunkSeq[HandlerRow] = ChunkSeq::with_capacity[HandlerRow](n);
-    let mut pools: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
-    let mut pool_order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut keyed: ChunkSeq[HandlerRow] = ChunkSeq::new[HandlerRow]();
+    let mut pools: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut pool_order: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for k in 0..n {
         pools.push(reader.word(in bytes));
         pool_order.push(k);
@@ -531,20 +531,15 @@ pub fn read_pool_handler_facts(
     sort_pool_index(inout pools, inout pool_order);
     // The graphs by their names' symbols.
     // Reuse the function counts buffer while resolving graph names.
-    let fn_count = program.fn_count();
-    if fn_count != 0 {
-        let mut max_name: u64 = 0;
-        for fi in 0..fn_count {
-            let name = widen_u64(program.function(fi).name);
-            if name > max_name {
-                max_name = name;
+    for fi in 0..program.fn_count() {
+        let name = widen_u64(program.function(fi).name);
+        loop {
+            if facts.fn_n.len() > name {
+                break;
             }
+            facts.fn_n.push(NO_GRAPH);
         }
-        facts.fn_n.resize(add(max_name, 1), NO_GRAPH);
-        for fi in 0..fn_count {
-            let name = widen_u64(program.function(fi).name);
-            let ok = facts.fn_n.try_set(name, fi);
-        }
+        let ok = facts.fn_n.try_set(name, fi);
     }
     for k in 0..keyed.len() {
         let mut r = keyed.try_get(k).unwrap_or(handler_row_none());
@@ -560,8 +555,7 @@ pub fn read_pool_handler_facts(
         let ok = facts.ops.try_set(j, op);
     }
     facts.fn_n.clear();
-    facts.fn_a.reserve(fn_count);
-    for fi in 0..fn_count {
+    for fi in 0..program.fn_count() {
         facts.fn_a.push(facts.rows.len());
         let f = program.function(fi);
         let mut count: u64 = 0;
@@ -626,14 +620,6 @@ pub struct CallSlots {
     calls: ChunkSeq[u64],
     rows: ChunkSeq[u64],
     bases: ChunkSeq[u64],
-}
-
-pub fn call_slots_empty() -> CallSlots {
-    CallSlots {
-        calls: ChunkSeq::new[u64](),
-        rows: ChunkSeq::new[u64](),
-        bases: ChunkSeq::new[u64](),
-    }
 }
 
 // The prefix of a handled body or clause graph's name.
@@ -810,13 +796,12 @@ impl Gen {
         if depth >= INLINE_DEPTH {
             return 0;
         }
-        let targets = stored_closures_scan(
+        let targets = stored_closures(
             in self.program,
             in self.ctx,
             self.ops.assign,
             in self.inline_by_name,
             in self.fn_by_name,
-            in self.fn_scan,
             fi,
             in env,
             x,
@@ -866,11 +851,10 @@ impl Gen {
             // The calls of the closures an indirect call expands
             // (`native::graph_calls`), under the functions their captures
             // bind, and a call slot for each closure past the first.
-            let targets = indirect_targets_scan(
+            let targets = indirect_targets(
                 in self.program,
                 in self.inline_by_name,
                 in self.fn_by_name,
-                in self.fn_scan,
                 fi,
                 in env,
                 x,
@@ -887,11 +871,10 @@ impl Gen {
                         in self.ctx.names,
                         target -% inc(CLOSURE_TARGET),
                     );
-                    let captures = site_captures_scan(
+                    let captures = site_captures(
                         in self.program,
                         in self.inline_by_name,
                         in self.fn_by_name,
-                        in self.fn_scan,
                         fi,
                         in env,
                         x,
@@ -924,11 +907,10 @@ impl Gen {
                 }
                 return n;
             }
-            let targets = record_closures_scan(
+            let targets = record_closures(
                 in self.program,
                 in self.inline_by_name,
                 in self.fn_by_name,
-                in self.fn_scan,
                 fi,
                 in env,
                 x,
@@ -942,11 +924,10 @@ impl Gen {
         if callee == NONE64 || depth >= INLINE_DEPTH {
             return 0;
         }
-        let inner = inner_env_scan(
+        let inner = inner_env(
             in self.program,
             in self.inline_by_name,
             in self.fn_by_name,
-            in self.fn_scan,
             fi,
             in env,
             x,
@@ -969,10 +950,6 @@ impl Gen {
         self.slots(fi, 0, true)
     }
 
-    pub fn body_call_slots_into(in self, fi: u64, inout s: CallSlots) {
-        self.slots_into(fi, 0, true, inout s);
-    }
-
     // The number of `Op::Call`s of graph `fi` itself.
     fn own_call_count(in self, fi: u64) -> u64 {
         let f = self.program.function(fi);
@@ -991,15 +968,11 @@ impl Gen {
     // The call slots of graph `fi` from `base`; `split` numbers its own
     // calls from 0 and its handlers' nested calls after them.
     fn slots(in self, fi: u64, base: u64, split: bool) -> CallSlots {
-        let mut s = call_slots_empty();
-        self.slots_into(fi, base, split, inout s);
-        s
-    }
-
-    fn slots_into(in self, fi: u64, base: u64, split: bool, inout s: CallSlots) {
-        s.calls.clear();
-        s.rows.clear();
-        s.bases.clear();
+        let mut s = CallSlots {
+            calls: ChunkSeq::new[u64](),
+            rows: ChunkSeq::new[u64](),
+            bases: ChunkSeq::new[u64](),
+        };
         let f = self.program.function(fi);
         let first = self.program.block(f.b0).i0;
         let mut n = if split { self.own_call_count(fi) } else { base };
@@ -1020,11 +993,10 @@ impl Gen {
                     n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
                 } else if split
                     && op == Op::Indirect
-                    && !indirect_targets_scan(
+                    && !indirect_targets(
                         in self.program,
                         in self.inline_by_name,
                         in self.fn_by_name,
-                        in self.fn_scan,
                         fi,
                         in self.fn_env,
                         x,
@@ -1063,6 +1035,7 @@ impl Gen {
                 }
             }
         }
+        s
     }
 
     // The graphs of the closure literals and handlers in graph `fi`, and
@@ -1799,8 +1772,7 @@ impl Gen {
         }
         o.push(h.lname.len());
         let fn_layout = layout(in self.program, f);
-        let mut homed = self.take_words();
-        self.body_homed_into(f, in fn_layout, inout homed);
+        let homed = self.body_homed_with(f, in fn_layout);
         let handler_homes = self.handler_homes(fi);
         for k in 0..h.lname.len() {
             let t = n32(u64_at(in h.lty, k));
@@ -1813,7 +1785,6 @@ impl Gen {
             // level (the `raise` clause's bound error, a struct the handled
             // body binds, #2829).
             if lane == 0 {
-                self.recycle_words(sink homed);
                 return self.handle_refused(HANDLE_NESTED_LOCAL);
             }
             o.push(name);
@@ -1858,7 +1829,6 @@ impl Gen {
                 o.push(kind | regs | drop);
             }
         }
-        self.recycle_words(sink homed);
         o.push(h.vty.len());
         for k in 0..h.vty.len() {
             // A product value (an error raised from this graph, #2657) holds
@@ -1870,10 +1840,7 @@ impl Gen {
             o.push(lane);
         }
         self.mark_region_registers(in h, f, inout o);
-        let mut sealed = self.take_words();
-        let layout_ok = self.body_layout_with_buf(in h, f, in fn_layout, inout o, inout sealed);
-        self.recycle_words(sink sealed);
-        if !layout_ok {
+        if !self.body_layout_with(in h, f, in fn_layout, inout o) {
             return self.handle_refused(HANDLE_NESTED_LAYOUT);
         }
         let slots = self.call_slots(fi, base);
@@ -2697,11 +2664,10 @@ impl Gen {
         }
         let callee = self.inline_site(fi, x, in env);
         if callee != NONE64 {
-            let inner = inner_env_scan(
+            let inner = inner_env(
                 in self.program,
                 in self.inline_by_name,
                 in self.fn_by_name,
-                in self.fn_scan,
                 fi,
                 in env,
                 x,
@@ -2720,11 +2686,10 @@ impl Gen {
         if self.program.inst(x).op != Op::Indirect {
             return false;
         }
-        let targets = indirect_targets_scan(
+        let targets = indirect_targets(
             in self.program,
             in self.inline_by_name,
             in self.fn_by_name,
-            in self.fn_scan,
             fi,
             in env,
             x,
@@ -2737,11 +2702,10 @@ impl Gen {
                     in self.ctx.names,
                     target -% inc(CLOSURE_TARGET),
                 );
-                let captures = site_captures_scan(
+                let captures = site_captures(
                     in self.program,
                     in self.inline_by_name,
                     in self.fn_by_name,
-                    in self.fn_scan,
                     fi,
                     in env,
                     x,
@@ -3113,11 +3077,10 @@ impl Gen {
             if returned == NONE64 {
                 return 0;
             }
-            let inner = inner_env_scan(
+            let inner = inner_env(
                 in self.program,
                 in self.inline_by_name,
                 in self.fn_by_name,
-                in self.fn_scan,
                 fi,
                 in env,
                 at,
@@ -3986,7 +3949,7 @@ fn run_time_closures(
     found
 }
 
-pub fn indirect_targets_scan(
+fn indirect_targets_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -4230,7 +4193,7 @@ fn closure_captures(
     none
 }
 
-pub fn site_captures_scan(
+fn site_captures_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -4390,7 +4353,7 @@ fn site_bound(
     mask
 }
 
-pub fn site_target_scan(
+fn site_target_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -4469,7 +4432,7 @@ fn is_site(
             && !indirect_targets(in program, in inline, in fns, fi, in env, x).is_empty())
 }
 
-pub fn inner_env_scan(
+fn inner_env_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -4697,7 +4660,7 @@ fn indirect_call_insts(
     }
 }
 
-pub fn stored_closures_scan(
+fn stored_closures_scan(
     in program: Program,
     in ctx: Ctx,
     assign: u32,
@@ -4853,7 +4816,7 @@ fn stored_call_insts(
     }
 }
 
-pub fn record_closures_scan(
+fn record_closures_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],

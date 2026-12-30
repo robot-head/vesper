@@ -21,13 +21,6 @@ use @vesper/clif::codes::NONE;
 const BLOCKS_PER_WORD: u64 = 64;
 const EDGES_PER_BLOCK: u64 = 2;
 
-fn clear_seen(inout seen: ChunkSeq[u64], min_word: u64, max_word: u64) {
-    let end_word = max_word +% 1;
-    for index in min_word..end_word {
-        let _ = seen.try_set(index, 0);
-    }
-}
-
 pub struct Graph {
     // per block: its successors, succ[succ_start .. succ_start + succ_count]
     succ_start: ChunkSeq[u32],
@@ -163,29 +156,6 @@ impl Graph {
         inout owned: ChunkSeq[u32],
         inout shared: ChunkSeq[u32],
     ) -> bool {
-        let mut seen = ChunkSeq::new[u64]();
-        let mut queue = ChunkSeq::new[u32]();
-        self.close_region_blocks_with(
-            root,
-            block_count,
-            max_shared,
-            inout owned,
-            inout shared,
-            inout seen,
-            inout queue,
-        )
-    }
-
-    pub fn close_region_blocks_with(
-        in self,
-        root: u32,
-        block_count: u64,
-        max_shared: u64,
-        inout owned: ChunkSeq[u32],
-        inout shared: ChunkSeq[u32],
-        inout seen: ChunkSeq[u64],
-        inout queue: ChunkSeq[u32],
-    ) -> bool {
         owned.clear();
         shared.clear();
         if root == NONE {
@@ -251,10 +221,9 @@ impl Graph {
             rlp = next_lp;
         }
         let words = (block_count +% (BLOCKS_PER_WORD -% 1)) / BLOCKS_PER_WORD;
-        if seen.len() < words {
-            seen.resize(words, 0);
-        }
-        queue.clear();
+        let mut seen = ChunkSeq::with_capacity[u64](words);
+        seen.resize(words, 0);
+        let mut queue = ChunkSeq::new[u32]();
         let start_idx = widen_u64(root) / BLOCKS_PER_WORD;
         let start_bit = wrapping_shl_u64(1, wrapping_u32(widen_u64(root) % BLOCKS_PER_WORD));
         let _ = seen.try_set(start_idx, start_bit);
@@ -291,7 +260,6 @@ impl Graph {
                     s = v;
                 }
                 if b != root && s == root {
-                    clear_seen(inout seen, min_word, max_word);
                     return false;
                 }
                 let s_u = widen_u64(s);
@@ -301,7 +269,6 @@ impl Graph {
                 }
                 let s_owned = pre_root <= s_pre && s_pre < dom_end;
                 if !b_owned && s_owned {
-                    clear_seen(inout seen, min_word, max_word);
                     return false;
                 }
                 let sidx = s_u / BLOCKS_PER_WORD;
@@ -326,7 +293,6 @@ impl Graph {
                         slp = v;
                     }
                     if slp != NONE || shared.len() >= max_shared {
-                        clear_seen(inout seen, min_word, max_word);
                         return false;
                     }
                     insert_sorted_u32(inout shared, s);
@@ -347,7 +313,6 @@ impl Graph {
                             }
                         }
                         if h_rpo == 0 || h_rpo == NONE {
-                            clear_seen(inout seen, min_word, max_word);
                             return false;
                         }
                         let mut h_pre = NONE;
@@ -355,7 +320,6 @@ impl Graph {
                             h_pre = v;
                         }
                         if h_pre < pre_root || h_pre >= dom_end {
-                            clear_seen(inout seen, min_word, max_word);
                             return false;
                         }
                         let mut next_lp = NONE;
@@ -384,7 +348,6 @@ impl Graph {
                             }
                         }
                         if p_rpo == 0 || p_rpo == NONE {
-                            clear_seen(inout seen, min_word, max_word);
                             return false;
                         }
                         let mut p_pre = NONE;
@@ -392,7 +355,6 @@ impl Graph {
                             p_pre = v;
                         }
                         if p_pre < pre_root || p_pre >= dom_end {
-                            clear_seen(inout seen, min_word, max_word);
                             return false;
                         }
                     }
@@ -407,7 +369,6 @@ impl Graph {
                 if let Option::Some(v) = seen.try_get(index) {
                     bits = v;
                 }
-                let _ = seen.try_set(index, 0);
                 let base = wrapping_u32(index *% BLOCKS_PER_WORD);
                 while bits != 0 {
                     let blk = base | trailing_zeros_u64(bits);
@@ -550,135 +511,70 @@ fn intersect(in g: Graph, a: u32, b: u32) -> u32 {
     }
 }
 
-pub struct GraphWork {
-    pub g: Graph,
-    edges: Edges,
-    order: ChunkSeq[u64],
-    counts: ChunkSeq[u32],
-    walk: PostorderWalk,
-    next_free: ChunkSeq[u32],
-    loop_stack: ChunkSeq[u32],
-}
-
-fn graph_empty() -> Graph {
-    Graph {
-        succ_start: ChunkSeq::new[u32](),
-        succ_count: ChunkSeq::new[u32](),
-        succ: ChunkSeq::new[u32](),
-        pred_start: ChunkSeq::new[u32](),
-        pred_count: ChunkSeq::new[u32](),
-        pred_blocks: ChunkSeq::new[u32](),
-        pred_insts: ChunkSeq::new[u32](),
-        entry: NONE,
-        post: ChunkSeq::new[u32](),
-        rpo_num: ChunkSeq::new[u32](),
-        idom: ChunkSeq::new[u32](),
-        dom_pre: ChunkSeq::new[u32](),
-        dom_size: ChunkSeq::new[u32](),
-        loop_of: ChunkSeq::new[u32](),
-        loop_header: ChunkSeq::new[u32](),
-        loop_parent: ChunkSeq::new[u32](),
-    }
-}
-
-pub fn graph_work_new() -> GraphWork {
-    GraphWork {
-        g: graph_empty(),
-        edges: Edges {
-            block: ChunkSeq::new[u32](),
-            inst: ChunkSeq::new[u32](),
-            target: ChunkSeq::new[u32](),
-        },
-        order: ChunkSeq::new[u64](),
-        counts: ChunkSeq::new[u32](),
-        walk: PostorderWalk {
-            visited: ChunkSeq::new[u8](),
-            ev_enter: ChunkSeq::new[u8](),
-            ev_block: ChunkSeq::new[u32](),
-        },
-        next_free: ChunkSeq::new[u32](),
-        loop_stack: ChunkSeq::new[u32](),
-    }
-}
-
-// Rebuilds the CFG, dominator tree, and loop forest of `f` into `work.g`.
-pub fn graph_into(in f: Func, inout work: GraphWork) {
-    let block_count = f.nblocks();
-    work.g.succ_start.clear();
-    work.g.succ_start.resize(block_count, 0);
-    work.g.succ_count.clear();
-    work.g.succ_count.resize(block_count, 0);
-    work.g.succ.clear();
-    work.g.succ.reserve(block_count *% EDGES_PER_BLOCK);
-    work.g.pred_start.clear();
-    work.g.pred_start.resize(block_count, 0);
-    work.g.pred_count.clear();
-    work.g.pred_count.resize(block_count, 0);
-    work.g.pred_blocks.clear();
-    work.g.pred_insts.clear();
-    work.g.entry = f.first_block();
-    work.g.post.clear();
-    work.g.post.reserve(block_count);
-    work.g.rpo_num.clear();
-    work.g.rpo_num.resize(block_count, 0);
-    work.g.idom.clear();
-    work.g.idom.resize(block_count, NONE);
-    work.g.dom_pre.clear();
-    work.g.dom_size.clear();
-    work.g.loop_of.clear();
-    work.g.loop_of.resize(block_count, NONE);
-    work.g.loop_header.clear();
-    work.g.loop_parent.clear();
-    successors_into(inout work.g, inout work.edges, in f);
-    predecessors_into(
-        inout work.g,
-        in work.edges,
-        inout work.order,
-        inout work.counts,
-        block_count,
-    );
-    if work.g.entry == NONE {
-        return;
-    }
-    post_order_into(
-        work.g.entry,
-        in work.g.succ.as_slice(),
-        in work.g.succ_start.as_slice(),
-        in work.g.succ_count.as_slice(),
-        inout work.walk,
-        inout work.g.post,
-        block_count,
-    );
-    let post_len = work.g.post.len();
-    for q in 0..post_len {
-        let mut blk = NONE;
-        if let Option::Some(v) = work.g.post.try_get((post_len -% 1) -% q) {
-            blk = v;
-        }
-        put(inout work.g.rpo_num, widen_u64(blk), wrapping_u32(inc(q)));
-    }
-    dominators(inout work.g);
-    dominator_intervals_into(inout work.g, inout work.next_free, block_count);
-    loop_headers(inout work.g);
-    loop_blocks_into(inout work.g, inout work.loop_stack);
-}
-
 // The graph of `f` as it stands.
 pub fn graph(in f: Func) -> Graph {
-    let mut work = graph_work_new();
-    graph_into(in f, inout work);
-    work.g
+    let block_count = f.nblocks();
+    let mut g = Graph {
+        succ_start: ChunkSeq::with_capacity[u32](block_count),
+        succ_count: ChunkSeq::with_capacity[u32](block_count),
+        succ: ChunkSeq::with_capacity[u32](block_count *% EDGES_PER_BLOCK),
+        pred_start: ChunkSeq::with_capacity[u32](block_count),
+        pred_count: ChunkSeq::with_capacity[u32](block_count),
+        pred_blocks: ChunkSeq::new[u32](),
+        pred_insts: ChunkSeq::new[u32](),
+        entry: f.first_block(),
+        post: ChunkSeq::with_capacity[u32](block_count),
+        rpo_num: ChunkSeq::with_capacity[u32](block_count),
+        idom: ChunkSeq::with_capacity[u32](block_count),
+        dom_pre: ChunkSeq::with_capacity[u32](block_count),
+        dom_size: ChunkSeq::with_capacity[u32](block_count),
+        loop_of: ChunkSeq::with_capacity[u32](block_count),
+        loop_header: ChunkSeq::new[u32](),
+        loop_parent: ChunkSeq::new[u32](),
+    };
+    g.succ_start.resize(block_count, 0);
+    g.succ_count.resize(block_count, 0);
+    g.pred_start.resize(block_count, 0);
+    g.pred_count.resize(block_count, 0);
+    g.rpo_num.resize(block_count, 0);
+    g.idom.resize(block_count, NONE);
+    g.loop_of.resize(block_count, NONE);
+    let edges = successors(inout g, in f);
+    predecessors(inout g, in edges, block_count);
+    if g.entry == NONE {
+        return g;
+    }
+    post_order(
+        g.entry,
+        in g.succ.as_slice(),
+        in g.succ_start.as_slice(),
+        in g.succ_count.as_slice(),
+        inout g.post,
+        block_count,
+    );
+    let post_len = g.post.len();
+    for q in 0..post_len {
+        let mut blk = NONE;
+        if let Option::Some(v) = g.post.try_get((post_len -% 1) -% q) {
+            blk = v;
+        }
+        put(inout g.rpo_num, widen_u64(blk), wrapping_u32(inc(q)));
+    }
+    dominators(inout g);
+    dominator_intervals(inout g, block_count);
+    loop_headers(inout g);
+    loop_blocks(inout g);
+    g
 }
 
 // Each block's successors, and the edges its branches add.
-fn successors_into(inout g.{succ, succ_count, succ_start}: Graph, inout edges: Edges, in f: Func) {
+fn successors(inout g.{succ, succ_count, succ_start}: Graph, in f: Func) -> Edges {
     let est = f.nblocks() *% EDGES_PER_BLOCK;
-    edges.block.clear();
-    edges.block.reserve(est);
-    edges.inst.clear();
-    edges.inst.reserve(est);
-    edges.target.clear();
-    edges.target.reserve(est);
+    let mut edges = Edges {
+        block: ChunkSeq::with_capacity[u32](est),
+        inst: ChunkSeq::with_capacity[u32](est),
+        target: ChunkSeq::with_capacity[u32](est),
+    };
     let blks_s = f.blks.as_slice();
     let insts_s = f.insts.as_slice();
     let dests_s = f.dests.as_slice();
@@ -724,15 +620,14 @@ fn successors_into(inout g.{succ, succ_count, succ_start}: Graph, inout edges: E
         }
         b = blk.next;
     }
+    edges
 }
 
 // Each block's predecessors, by branch number: count them, then place them
 // in order.
-fn predecessors_into(
+fn predecessors(
     inout g.{pred_blocks, pred_count, pred_insts, pred_start}: Graph,
     in edges: Edges,
-    inout order: ChunkSeq[u64],
-    inout counts: ChunkSeq[u32],
     block_count: u64,
 ) {
     let ne = edges.block.len();
@@ -752,15 +647,15 @@ fn predecessors_into(
         }
         prev_inst = cur;
     }
-    order.clear();
+    let mut order = ChunkSeq::new[u64]();
     if !sorted {
-        order.reserve(ne);
+        order = ChunkSeq::with_capacity[u64](ne);
         for k in 0..ne {
             order.push(k);
         }
         sort_by_inst(inout order, in edge_insts);
     }
-    counts.clear();
+    let mut counts = ChunkSeq::with_capacity[u32](block_count);
     counts.resize(block_count, 0);
     for k in 0..ne {
         let mut t = NONE;
@@ -783,12 +678,13 @@ fn predecessors_into(
         }
         start = start +% c;
     }
-    g.pred_blocks.clear();
+    g.pred_blocks = ChunkSeq::with_capacity[u32](ne);
     g.pred_blocks.resize(ne, NONE);
-    g.pred_insts.clear();
+    g.pred_insts = ChunkSeq::with_capacity[u32](ne);
     g.pred_insts.resize(ne, NONE);
-    counts.clear();
-    counts.resize(block_count, 0);
+    let mut placed = counts;
+    placed.clear();
+    placed.resize(block_count, 0);
     for q in 0..ne {
         let mut k = q;
         if !sorted {
@@ -806,7 +702,7 @@ fn predecessors_into(
             ps = v;
         }
         let mut pl: u32 = 0;
-        if let Option::Some(v) = counts.try_get(target) {
+        if let Option::Some(v) = placed.try_get(target) {
             pl = v;
         }
         let slot = widen_u64(ps) +% widen_u64(pl);
@@ -820,11 +716,11 @@ fn predecessors_into(
         }
         put(inout g.pred_blocks, slot, eb);
         put(inout g.pred_insts, slot, ei);
-        put(inout counts, target, pl +% 1);
+        put(inout placed, target, pl +% 1);
     }
     for b in 0..block_count {
         let mut pl: u32 = 0;
-        if let Option::Some(v) = counts.try_get(b) {
+        if let Option::Some(v) = placed.try_get(b) {
             pl = v;
         }
         put(inout g.pred_count, b, pl);
@@ -839,21 +735,20 @@ struct PostorderWalk {
 
 // The spanning-tree DFS from the entry, as a stack of (enter?, block)
 // events: a block is numbered when its exit event pops.
-fn post_order_into(
+fn post_order(
     entry: u32,
     in succ_s: Slice[u32],
     in succ_start_s: Slice[u32],
     in succ_count_s: Slice[u32],
-    inout walk: PostorderWalk,
     inout post: ChunkSeq[u32],
     block_count: u64,
 ) {
-    walk.visited.clear();
+    let mut walk = PostorderWalk {
+        visited: ChunkSeq::with_capacity[u8](block_count),
+        ev_enter: ChunkSeq::with_capacity[u8](block_count),
+        ev_block: ChunkSeq::with_capacity[u32](block_count),
+    };
     walk.visited.resize(block_count, 0);
-    walk.ev_enter.clear();
-    walk.ev_enter.reserve(block_count);
-    walk.ev_block.clear();
-    walk.ev_block.reserve(block_count);
 
     walk.ev_enter.push(1);
     walk.ev_block.push(entry);
@@ -960,12 +855,10 @@ fn dominators(inout g: Graph) {
 // `a`'s range. A block's immediate dominator comes before it in reverse
 // post-order: sizes add up from the last block back, and each block takes
 // the next free number of its dominator's range, past the dominator's own.
-fn dominator_intervals_into(inout g: Graph, inout next_free: ChunkSeq[u32], block_count: u64) {
-    g.dom_pre.clear();
+fn dominator_intervals(inout g: Graph, block_count: u64) {
     g.dom_pre.resize(block_count, 0);
-    g.dom_size.clear();
     g.dom_size.resize(block_count, 0);
-    next_free.clear();
+    let mut next_free = ChunkSeq::with_capacity[u32](block_count);
     next_free.resize(block_count, 0);
     let count = g.post.len();
     for q in 0..count {
@@ -1032,8 +925,8 @@ fn loop_headers(inout g: Graph) {
 // Each loop's blocks and parent, the last loop first: walk back from the
 // header's back edges, claiming blocks in no loop yet and nesting the
 // outermost loop of a claimed block under this one.
-fn loop_blocks_into(inout g: Graph, inout stack: ChunkSeq[u32]) {
-    stack.clear();
+fn loop_blocks(inout g: Graph) {
+    let mut stack = ChunkSeq::new[u32]();
     let mut remaining = g.loop_header.len();
     loop {
         if remaining == 0 {

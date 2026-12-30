@@ -9,12 +9,11 @@ use super::{InstRow, Program};
 use super::codes::{Op, Tag};
 
 const INCOMING_PAIR_WORDS: u64 = 2;
-const HEADER_PAIRS_OFFSET: u64 = 2;
 const HEADER_WORDS_BEFORE_PARAMS: u64 = 3;
 
 // `state_action`: writes, ownership binds, calls and the operations that
 // can fail produce a fresh state token.
-fn state_action(in ops_s: Slice[u64], in names: Names, inst: InstRow) -> bool {
+fn state_action(in p: Program, in names: Names, inst: InstRow) -> bool {
     let op = inst.op;
     if op == Op::Bind
         || op == Op::Write
@@ -35,7 +34,7 @@ fn state_action(in ops_s: Slice[u64], in names: Names, inst: InstRow) -> bool {
     if op != Op::Binary {
         return false;
     }
-    let o = n32(ops_s.try_get(inst.a).unwrap_or(0));
+    let o = n32(p.op(inst.a));
     names.spells(o, in "/".as_bytes())
         || names.spells(o, in "%".as_bytes())
         || names.spells(o, in "<<".as_bytes())
@@ -51,10 +50,8 @@ pub fn thread_tokens(inout p: Program, in names: Names) {
 // function's index, for a caller that compacts the program in between.
 pub fn thread_tokens_until(inout p: Program, in names: Names, from: u64, limit: u64) -> u64 {
     let n = p.fn_count();
-    let mut outgoing: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut incoming: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for fi in from..n {
-        thread_function_into(inout p, in names, fi, inout outgoing, inout incoming);
+        thread_function(inout p, in names, fi);
         if limit != 0 && stage2_heap_mark() > limit {
             return inc(fi);
         }
@@ -65,197 +62,90 @@ pub fn thread_tokens_until(inout p: Program, in names: Names, from: u64, limit: 
 // Rebuild a single function's state chain after a local transformation
 // removes a bind or another instruction that produces a token.
 pub fn thread_function(inout p: Program, in names: Names, fi: u64) {
-    let mut outgoing: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut incoming: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    thread_function_into(inout p, in names, fi, inout outgoing, inout incoming);
-}
-
-fn thread_function_into(
-    inout p: Program,
-    in names: Names,
-    fi: u64,
-    inout outgoing: ChunkSeq[u64],
-    inout incoming: ChunkSeq[u64],
-) {
     let f = p.function(fi);
     let original_ops = p.ops.len();
     let mut next = f.bc;
-    outgoing.clear();
-    outgoing.resize(f.bc, 0);
-    incoming.clear();
+    let mut outgoing: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](f.bc);
+    let mut incoming: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](f.bc);
     incoming.resize(f.bc, 0);
-    let _ = {
-        let blocks_s = p.blocks.as_slice();
-        let ops_s = p.ops.as_slice();
-        let tags_s = p.tags.as_slice();
-        for k in 0..f.bc {
-            let Option::Some(b) = blocks_s.try_get(f.b0 +% k) else {
-                continue;
-            };
-            let mut current = k;
-            for i in b.i0..(b.i0 +% b.ic) {
-                if let Option::Some(row_val) = p.insts.try_get(i) {
-                    let mut row = row_val;
-                    if state_action(in ops_s, in names, row) {
-                        row.has_token = 1;
-                        row.tin = current;
-                        row.tout = next;
-                        current = next;
-                        next = next +% 1;
-                    } else if row.op == Op::Read {
-                        row.has_token = 1;
-                        row.tin = current;
-                        row.tout = current;
-                    } else {
-                        row.has_token = 0;
-                        row.tin = 0;
-                        row.tout = 0;
-                    }
-                    let _ok = p.insts.try_set(i, row);
-                }
-            }
-            let _ = outgoing.try_set(k, current);
-            for j in b.ta..(b.ta +% b.tn) {
-                let tag = match tags_s.try_get(j) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
-                if tag == Tag::Block {
-                    let target = match ops_s.try_get(j) {
-                        Option::Some(v) => v,
-                        Option::None => 0,
-                    };
-                    if target < f.bc {
-                        let prev = match incoming.try_get(target) {
-                            Option::Some(v) => v,
-                            Option::None => 0,
-                        };
-                        let _ok = incoming.try_set(target, prev +% 1);
-                    }
-                }
-            }
-        }
-    };
-    // Rewrite each header in place when it fits; otherwise append to ops/tags.
+    outgoing.resize(f.bc, 0);
     for k in 0..f.bc {
-        let bi = f.b0 +% k;
-        let Option::Some(b) = p.blocks.try_get(bi) else {
-            continue;
-        };
-        let old_ni = match p.ops.try_get(b.ha +% 1) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let params_at = b.ha +% (HEADER_WORDS_BEFORE_PARAMS +% (old_ni *% INCOMING_PAIR_WORDS));
-        let old_end = b.ha +% b.hn;
-        let n = match incoming.try_get(k) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let out_tok = match outgoing.try_get(k) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        if n <= old_ni {
-            let _ok_k = p.ops.try_set(b.ha, k);
-            let _ok_kt = p.tags.try_set(b.ha, Tag::Raw);
-            let _ok_n = p.ops.try_set(b.ha +% 1, n);
-            let _ok_nt = p.tags.try_set(b.ha +% 1, Tag::Raw);
-            let pairs_start = b.ha +% HEADER_PAIRS_OFFSET;
-            let _ok_cur = incoming.try_set(k, pairs_start);
-            for e in 0..n {
-                let p_at = pairs_start +% (e *% INCOMING_PAIR_WORDS);
-                let _ok_pb = p.ops.try_set(p_at, 0);
-                let _ok_pbt = p.tags.try_set(p_at, Tag::Block);
-                let _ok_pt = p.ops.try_set(p_at +% 1, 0);
-                let _ok_ptt = p.tags.try_set(p_at +% 1, Tag::Raw);
+        let b = p.block(add(f.b0, k));
+        let mut current = k;
+        for i in b.i0..add(b.i0, b.ic) {
+            let mut row = p.inst(i);
+            if state_action(in p, in names, row) {
+                row.has_token = 1;
+                row.tin = current;
+                row.tout = next;
+                current = next;
+                next = inc(next);
+            } else if row.op == Op::Read {
+                row.has_token = 1;
+                row.tin = current;
+                row.tout = current;
+            } else {
+                row.has_token = 0;
+                row.tin = 0;
+                row.tout = 0;
             }
-            let out_at = pairs_start +% (n *% INCOMING_PAIR_WORDS);
-            let _ok_o = p.ops.try_set(out_at, out_tok);
-            let _ok_ot = p.tags.try_set(out_at, Tag::Raw);
-            if n < old_ni {
-                let new_params_at = out_at +% 1;
-                let params_len = old_end -% params_at;
-                for j in 0..params_len {
-                    let src = params_at +% j;
-                    let dst = new_params_at +% j;
-                    let x = match p.ops.try_get(src) {
-                        Option::Some(v) => v,
-                        Option::None => 0,
-                    };
-                    let tag = match p.tags.try_get(src) {
-                        Option::Some(v) => v,
-                        Option::None => 0,
-                    };
-                    let _ok_x = p.ops.try_set(dst, x);
-                    let _ok_t = p.tags.try_set(dst, tag);
+            let ok = p.insts.try_set(i, row);
+        }
+        outgoing.try_set(k, current);
+        for j in b.ta..add(b.ta, b.tn) {
+            if p.tag(j) == Tag::Block {
+                let target = p.op(j);
+                if target < f.bc {
+                    let ok = incoming.try_set(target, inc(u64_at(in incoming, target)));
                 }
-                let mut row = b;
-                row.hn = HEADER_WORDS_BEFORE_PARAMS +% ((n *% INCOMING_PAIR_WORDS) +% params_len);
-                let _ok = p.blocks.try_set(bi, row);
             }
-        } else {
-            let start = p.ops.len();
-            p.put(k, Tag::Raw);
-            p.put(n, Tag::Raw);
-            let _ok = incoming.try_set(k, p.ops.len());
-            for e in 0..n {
-                p.put(0, Tag::Block);
-                p.put(0, Tag::Raw);
-            }
-            p.put(out_tok, Tag::Raw);
-            for j in params_at..old_end {
-                let x = match p.ops.try_get(j) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
-                let tag = match p.tags.try_get(j) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
-                p.put(x, tag);
-            }
-            let mut row = b;
-            row.ha = start;
-            row.hn = p.ops.len() -% start;
-            let _ok = p.blocks.try_set(bi, row);
         }
     }
-    // Fill the reserved pairs in source and terminator order, including repeats.
-    let blocks_s3 = p.blocks.as_slice();
-    let tags_s3 = p.tags.as_slice();
+    // Reserve each header's incoming pairs and turn the counts into write cursors.
     for k in 0..f.bc {
-        let Option::Some(b) = blocks_s3.try_get(f.b0 +% k) else {
-            continue;
-        };
-        let token = match outgoing.try_get(k) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        let end = b.ta +% b.tn;
+        let bi = add(f.b0, k);
+        let b = p.block(bi);
+        // old header: entry, ni, ni x (block, token), outgoing, np, params
+        let ni = p.op(inc(b.ha));
+        let params_at = add(b.ha, add(HEADER_WORDS_BEFORE_PARAMS, ni *% INCOMING_PAIR_WORDS));
+        let start = p.ops.len();
+        p.put(k, Tag::Raw);
+        let n = u64_at(in incoming, k);
+        p.put(n, Tag::Raw);
+        let ok = incoming.try_set(k, p.ops.len());
+        for e in 0..n {
+            p.put(0, Tag::Block);
+            p.put(0, Tag::Raw);
+        }
+        p.put(u64_at(in outgoing, k), Tag::Raw);
+        for j in params_at..add(b.ha, b.hn) {
+            let x = p.op(j);
+            let tag = p.tag(j);
+            p.put(x, tag);
+        }
+        let mut row = b;
+        row.ha = start;
+        row.hn = p.ops.len() -% start;
+        let ok = p.blocks.try_set(bi, row);
+    }
+    // Fill the reserved pairs in source and terminator order, including repeats.
+    for k in 0..f.bc {
+        let b = p.block(add(f.b0, k));
+        let token = u64_at(in outgoing, k);
+        let end = add(b.ta, b.tn);
         let term_end = if end < original_ops {
             end
         } else {
             original_ops
         };
         for j in b.ta..term_end {
-            let tag = match tags_s3.try_get(j) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            if tag == Tag::Block {
-                let target = match p.ops.try_get(j) {
-                    Option::Some(v) => v,
-                    Option::None => 0,
-                };
+            if p.tag(j) == Tag::Block {
+                let target = p.op(j);
                 if target < f.bc {
-                    let at = match incoming.try_get(target) {
-                        Option::Some(v) => v,
-                        Option::None => 0,
-                    };
-                    let _source_set = p.ops.try_set(at, k);
-                    let _token_set = p.ops.try_set(at +% 1, token);
-                    let _cursor_set = incoming.try_set(target, at +% INCOMING_PAIR_WORDS);
+                    let at = u64_at(in incoming, target);
+                    let source_set = p.ops.try_set(at, k);
+                    let token_set = p.ops.try_set(inc(at), token);
+                    let cursor_set = incoming.try_set(target, add(at, INCOMING_PAIR_WORDS));
                 }
             }
         }

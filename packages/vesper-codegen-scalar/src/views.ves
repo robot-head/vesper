@@ -2,52 +2,27 @@
 // graph reads once at entry, and the sequence fields of its `in` struct
 // parameters, as the request words `NativeCodegen::entry_views` makes.
 
-use @vesper/bounds-hoist::encode::{TypeCache, TypeSymbols, type_cache};
-use @vesper/bounds-hoist::fun::{Fun, fun_empty};
-use @vesper/bounds-hoist::graph::{Graph, graph_empty};
+use @vesper/bounds-hoist::encode::{TypeCache, type_cache};
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, PREHEADER_VIEW, VIEW_STEPS_MASK, VIEW_STEPS_SHIFT};
-use @vesper/bounds-hoist::pass::{entry_views, entry_views_cached, entry_views_cached_into_graph};
+use @vesper/bounds-hoist::pass::{entry_views, entry_views_cached};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{Types, default_type};
-use @vesper/check-data::util::{
-    WorkVectors,
-    return_vector,
-    stage2_heap_mark,
-    stage2_heap_reset,
-    take_vector,
-    work_vectors,
-};
-use @vesper/check-layout::{L_PRODUCT, Layouts, layout_of, layouts_new};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-layout::{L_PRODUCT, layout_of, layouts_new};
 use @vesper/place-ir::Program;
 use @vesper/place-ir::codes::Op;
 
 pub struct ViewCache {
     tc: TypeCache,
-    f: Fun,
-    g: Graph,
-    work: WorkVectors,
-    rows: ChunkSeq[u64],
-    ls: Layouts,
 }
 
 pub fn view_cache_new(in c: Ctx) -> ViewCache {
-    ViewCache {
-        tc: type_cache(in c.names, in c.types),
-        f: fun_empty(),
-        g: graph_empty(),
-        work: work_vectors(),
-        rows: ChunkSeq::new[u64](),
-        ls: layouts_new(),
-    }
+    ViewCache { tc: type_cache(in c.names, in c.types) }
 }
 
 impl ViewCache {
-    pub fn prepare(
-        inout self.{tc.flags, tc.pool_classes, tc.sym_class, tc.sym_map},
-        in c: Ctx,
-        in p: Program,
-    ) {
+    pub fn prepare(inout self.{tc.flags, tc.pool_classes, tc.sym_map}, in c: Ctx, in p: Program) {
         self.tc.prepare(c.types.size(), c.names.len(), p.pool.len());
     }
 }
@@ -106,17 +81,11 @@ const VIEWS_WHY_AT: u64 = 1;
 // operation. Skip encoding and decoding the graph when none can exist.
 fn has_sequence(in p: Program, fi: u64) -> bool {
     let f = p.function(fi);
-    let blocks_s = p.blocks.as_slice();
-    let insts_s = p.insts.as_slice();
     for bi in f.b0..(f.b0 +% f.bc) {
-        let Option::Some(b) = blocks_s.try_get(bi) else {
-            continue;
-        };
+        let b = p.block(bi);
         for i in b.i0..(b.i0 +% b.ic) {
-            if let Option::Some(inst) = insts_s.try_get(i) {
-                if inst.op == Op::Seq {
-                    return true;
-                }
+            if p.inst(i).op == Op::Seq {
+                return true;
             }
         }
     }
@@ -163,37 +132,10 @@ fn graph_views_from_rows(
     in rows: ChunkSeq[u64],
     inout r#out: ChunkSeq[u64],
 ) -> u64 {
-    let mut ls = layouts_new();
-    graph_views_from_rows_with(inout c, inout ls, in p, fi, in rows, inout r#out)
-}
-
-fn graph_views_from_rows_with(
-    inout c.{names, types, world}: Ctx,
-    inout ls: Layouts,
-    in p: Program,
-    fi: u64,
-    in rows: ChunkSeq[u64],
-    inout r#out: ChunkSeq[u64],
-) -> u64 {
     if at64(in rows.as_slice(), 0) != SET {
         return at64(in rows.as_slice(), VIEWS_WHY_AT);
     }
-    let mut ids = take_vector[u64](inout c.types.work.words);
-    value_ids_into(in p, fi, inout ids);
-    let why = graph_views_from_rows_ids(inout c, inout ls, in p, fi, in rows, in ids, inout r#out);
-    return_vector[u64](inout c.types.work.words, sink ids);
-    why
-}
-
-fn graph_views_from_rows_ids(
-    inout c.{names, types, world}: Ctx,
-    inout ls: Layouts,
-    in p: Program,
-    fi: u64,
-    in rows: ChunkSeq[u64],
-    in ids: ChunkSeq[u64],
-    inout r#out: ChunkSeq[u64],
-) -> u64 {
+    let ids = value_ids(in p, fi);
     let count_at = r#out.len();
     r#out.push(0);
     let mut nviews: u64 = 0;
@@ -240,7 +182,7 @@ fn graph_views_from_rows_ids(
                 return VIEW_UNMAPPED;
             }
             let sym = c.names.lookup(in name.as_slice());
-            let (off, next) = field_of_with(inout c, inout ls, ty, sym);
+            let (off, next) = field_of(inout c, ty, sym);
             if off == NONE64 {
                 return VIEW_UNMAPPED;
             }
@@ -258,31 +200,10 @@ fn graph_views_from_rows_ids(
     HOIST_NONE
 }
 
-pub fn view_cache_symbols(in cache: ViewCache) -> TypeSymbols {
-    cache.tc.symbols
-}
-
 pub fn graph_views_cached(
     inout c.{names, types, world}: Ctx,
     in p: Program,
-    inout cache.{
-        f,
-        g,
-        ls,
-        rows,
-        tc.flags,
-        tc.part,
-        tc.pattern,
-        tc.pool_classes,
-        tc.sym_class,
-        tc.sym_map,
-        tc.touched_syms,
-        tc.wtext,
-        work.bytes,
-        work.ids,
-        work.words,
-    }: ViewCache,
-    symbols: TypeSymbols,
+    inout cache.{tc}: ViewCache,
     fi: u64,
     inout r#out: ChunkSeq[u64],
 ) -> u64 {
@@ -291,26 +212,9 @@ pub fn graph_views_cached(
         return HOIST_NONE;
     }
     if stage2_heap_mark() == NO_HEAP_MARK {
-        entry_views_cached_into_graph(
-            in p,
-            inout c.types,
-            in c.names,
-            inout cache.tc,
-            symbols,
-            fi,
-            inout cache.f,
-            inout cache.g,
-            inout cache.work,
-            inout cache.rows,
-        );
-        return graph_views_from_rows_with(
-            inout c,
-            inout cache.ls,
-            in p,
-            fi,
-            in cache.rows,
-            inout r#out,
-        );
+        let symbols = cache.tc.symbols;
+        let rows = entry_views_cached(in p, inout c.types, in c.names, inout cache.tc, symbols, fi);
+        return graph_views_from_rows(inout c, in p, fi, in rows, inout r#out);
     }
     let rows = entry_views_kept(in p, inout c.types, in c.names, fi);
     graph_views_from_rows(inout c, in p, fi, in rows, inout r#out)
@@ -339,12 +243,8 @@ pub fn graph_views(
 }
 
 // The byte offset and type of field `sym` of struct type `ty`, or NONE64.
-fn field_of_with(
-    inout c.{names, types, world}: Ctx,
-    inout ls: Layouts,
-    ty: u32,
-    sym: u32,
-) -> (u64, u32) {
+fn field_of(inout c.{names, types, world}: Ctx, ty: u32, sym: u32) -> (u64, u32) {
+    let mut ls = layouts_new();
     let d = default_type(inout c.types, ty);
     let l = layout_of(inout ls, inout c.types, inout c.names, in c.world, d);
     if l == NONE32 || ls.node(l).kind != L_PRODUCT {
@@ -362,31 +262,17 @@ fn field_of_with(
 
 // The type of parameter `index` of graph `fi`, or NONE32.
 fn param_type(in p: Program, fi: u64, index: u64) -> u32 {
-    let ops_s = p.ops.as_slice();
     let f = p.function(fi);
     let mut i = f.ha;
-    let np = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0,
-    };
+    let np = p.op(i);
     if index >= np {
         return NONE32;
     }
     i = i +% HEADER_PARAM_COUNT_WORDS;
     for k in 0..np {
-        let nproj = match ops_s.try_get(i +% HEADER_PARAM_PATH_COUNT_AT) {
-            Option::Some(val) => val,
-            Option::None => 0,
-        };
+        let nproj = p.op(i +% HEADER_PARAM_PATH_COUNT_AT);
         if k == index {
-            return wrapping_u32(
-                (
-                    match ops_s.try_get((i +% HEADER_PARAM_TYPE_AT) +% nproj) {
-                        Option::Some(val) => val,
-                        Option::None => 0,
-                    }
-                ),
-            );
+            return wrapping_u32(p.op((i +% HEADER_PARAM_TYPE_AT) +% nproj));
         }
         i = (i +% HEADER_PARAM_WORDS) +% nproj;
     }
@@ -395,109 +281,56 @@ fn param_type(in p: Program, fi: u64, index: u64) -> u32 {
 
 // The value ids of graph `fi`'s header, in its order (the walk's value
 // indexes).
-fn value_ids_into(in p: Program, fi: u64, inout ids: ChunkSeq[u64]) {
-    let ops_s = p.ops.as_slice();
+fn value_ids(in p: Program, fi: u64) -> ChunkSeq[u64] {
     let f = p.function(fi);
     let mut i = f.ha;
-    let np = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0
-    };
+    let np = p.op(i);
     i = i +% HEADER_PARAM_COUNT_WORDS;
     for _ in 0..np {
         // name, pass, path count and paths, type, span start and end
-        let nproj = match ops_s.try_get(i +% HEADER_PARAM_PATH_COUNT_AT) {
-            Option::Some(val) => val,
-            Option::None => 0
-        };
+        let nproj = p.op(i +% HEADER_PARAM_PATH_COUNT_AT);
         i = (i +% HEADER_PARAM_WORDS) +% nproj;
     }
     // result and effects, then the bounds' pairs and the names
     i = i +% HEADER_RESULT_WORDS;
-    let nb = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0
-    };
+    let nb = p.op(i);
     i = (i +% 1) +% (nb *% BOUND_PAIR_WORDS);
-    let nn = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0
-    };
+    let nn = p.op(i);
     i = (i +% 1) +% nn;
-    let nv = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0
-    };
+    let nv = p.op(i);
     i = i +% 1;
-    ids.clear();
-    ids.reserve(nv);
+    let mut ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for _ in 0..nv {
-        ids.push(match ops_s.try_get(i) {
-            Option::Some(val) => val,
-            Option::None => 0
-        });
+        ids.push(p.op(i));
         i = i +% VALUE_WORDS;
     }
+    ids
 }
 
 // The index and type of local `sym` among graph `fi`'s header locals, in
 // its order (the walk's `FunctionIr::locals`, which the plan lists in the
 // same order), or NONE64 and NONE32.
 fn local_of(in p: Program, fi: u64, sym: u32) -> (u64, u32) {
-    let ops_s = p.ops.as_slice();
     let f = p.function(fi);
     let mut i = f.ha;
-    let np = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0,
-    };
+    let np = p.op(i);
     i = i +% HEADER_PARAM_COUNT_WORDS;
     for _ in 0..np {
-        let nproj = match ops_s.try_get(i +% HEADER_PARAM_PATH_COUNT_AT) {
-            Option::Some(val) => val,
-            Option::None => 0,
-        };
+        let nproj = p.op(i +% HEADER_PARAM_PATH_COUNT_AT);
         i = (i +% HEADER_PARAM_WORDS) +% nproj;
     }
     i = i +% HEADER_RESULT_WORDS;
-    let nb = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0,
-    };
+    let nb = p.op(i);
     i = (i +% 1) +% (nb *% BOUND_PAIR_WORDS);
-    let nn = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0,
-    };
+    let nn = p.op(i);
     i = (i +% 1) +% nn;
-    let nv = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0,
-    };
+    let nv = p.op(i);
     i = (i +% 1) +% (nv *% VALUE_WORDS);
-    let nl = match ops_s.try_get(i) {
-        Option::Some(val) => val,
-        Option::None => 0,
-    };
+    let nl = p.op(i);
     i = i +% 1;
-    let sym_w = widen_u64(sym);
     for k in 0..nl {
-        let name = match ops_s.try_get(i) {
-            Option::Some(val) => val,
-            Option::None => 0,
-        };
-        if name == sym_w {
-            return (
-                k,
-                wrapping_u32(
-                    (
-                        match ops_s.try_get(i +% 1) {
-                            Option::Some(val) => val,
-                            Option::None => 0,
-                        }
-                    ),
-                ),
-            );
+        if p.op(i) == widen_u64(sym) {
+            return (k, wrapping_u32(p.op(i +% 1)));
         }
         i = i +% LOCAL_WORDS;
     }
