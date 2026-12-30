@@ -12861,7 +12861,20 @@ impl Body {
             let depth = w.next();
             let index = w.next();
             let lane = w.next();
-            let r#out = self.perform_effect(inout b, inout m, inout w, depth, index, lane, in ops);
+            let mut loans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for _ in 0..w.next() {
+                loans.push(w.next());
+            }
+            let r#out = self.perform_effect(
+                inout b,
+                inout m,
+                inout w,
+                depth,
+                index,
+                lane,
+                in ops,
+                in loans,
+            );
             if is_invalid(r#out) {
                 return false;
             }
@@ -15183,7 +15196,8 @@ impl Body {
     }
 
     // `perform_values` of operation `index` of the handler at `depth`
-    // (#6683) with `ops` its arguments: the handler's captures copied and the
+    // (#6683) with `ops` its arguments taken by value and `loans` the local
+    // each other one lends `inout`: the handler's captures copied and the
     // arguments (then the state) bound to the clause's patterns; the
     // continuation's entry block (the operation's result, then the state's
     // new value) and its control tag; the clause, its result coerced to the
@@ -15198,6 +15212,7 @@ impl Body {
         index: u64,
         lane: u64,
         in ops: ChunkSeq[u64],
+        in loans: ChunkSeq[u64],
     ) -> Value {
         let bad = Value { id: invalid() };
         let mut p = at64(in self.hops_at.as_slice(), depth);
@@ -15209,7 +15224,7 @@ impl Body {
         let cont_name = at64(in self.hop_words.as_slice(), p +% OP_CONT);
         let state_name = at64(in self.hop_words.as_slice(), p +% OP_STATE);
         let nparams = at64(in self.hop_words.as_slice(), p +% OP_PARAMS);
-        if nparams != ops.len() {
+        if nparams != loans.len() {
             return bad;
         }
         let a = at64(in self.hcap_a.as_slice(), depth);
@@ -15231,13 +15246,36 @@ impl Body {
         recycle(inout self.free_words, sink cap_slots);
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
+        let mut taken: u64 = 0;
         for k in 0..nparams {
-            let arg = self.value(at64(in ops.as_slice(), k));
-            self.bind_name(
-                inout b,
-                at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k),
-                arg,
-            );
+            let name = at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k);
+            let local = at64(in loans.as_slice(), k);
+            if local == NONE64 {
+                if taken >= ops.len() {
+                    return bad;
+                }
+                let arg = self.value(at64(in ops.as_slice(), taken));
+                taken = taken +% 1;
+                self.bind_name(inout b, name, arg);
+                continue;
+            }
+            // The clause's name is the caller's local, so the resumed
+            // computation and the clause see each other's writes.
+            if local >= self.locals.len() {
+                return bad;
+            }
+            for j in 0..self.narrow.len() / NARROW_WORDS {
+                if at64(in self.narrow.as_slice(), j *% NARROW_WORDS) == local {
+                    return bad;
+                }
+            }
+            if name != NO_LOCAL {
+                let var = at32(in self.locals.as_slice(), local);
+                let address = at32(in self.addresses.as_slice(), local);
+                let slot = self.new_slot(var, 0, address, true);
+                self.snames.push(name);
+                self.sslots.push(slot);
+            }
         }
         let state = Var { id: at32(in self.hstate.as_slice(), depth) };
         let stateful = state.id != invalid();
