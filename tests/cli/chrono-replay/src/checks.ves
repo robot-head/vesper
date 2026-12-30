@@ -2,7 +2,7 @@ use @vesper-std/bytes::views::{find, starts_with};
 use @vesper-test/blackbox::Captured;
 use self::capture::{Input, Target, run};
 
-const TIMELINE: Str = "--timeline\0--watch\00xab\0--lineage\01\0";
+const TIMELINE: Str = "--details\0--timeline\0--watch\00xab\0--lineage\01\0";
 const BEFORE: Str = "--watch\00xab\0--before\05\0";
 const VERIFIED: Str = "bundle verified: records 1..8 (7 retained, 0 evicted), 1 snapshot(s)";
 const PLAYED: Str = "replayed 7 record(s) from the initial state; transcript ";
@@ -25,18 +25,19 @@ fn has(in output: Captured, in expected: Str) -> bool {
 }
 
 pub fn queries(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
-    let timeline = match run(in t, Input::Valid, in TIMELINE, in "", true) {
-        Option::Some(output) => output,
-        Option::None => return false,
+    let Option::Some(timeline) = run(in t, Input::Valid, in TIMELINE, in "", true) else {
+        return false;
     };
-    let earlier = match run(in t, Input::Valid, in BEFORE, in "", true) {
-        Option::Some(output) => output,
-        Option::None => return false,
+    let Option::Some(earlier) = run(in t, Input::Valid, in BEFORE, in "", true) else {
+        return false;
     };
     has(in timeline, in VERIFIED)
         && has(in timeline, in PLAYED)
         && has(in timeline, in "inout-write")
+        && has(in timeline, in "place 0xab span ")
+        && has(in timeline, in "id 1 Mint")
         && has(in timeline, in " digest ")
+        && has(in timeline, in "transcript only: ")
         && has(in timeline, in WATCH)
         && has(in timeline, in "fiber 2")
         && has(in timeline, in COMPLETE)
@@ -53,13 +54,11 @@ fn accepted(in t: Target, input: Input) -> bool eff [Ffi[StdEnv], Ffi[StdProcess
 }
 
 pub fn repeatable(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
-    let first = match run(in t, Input::Valid, in "", in "", true) {
-        Option::Some(output) => output,
-        Option::None => return false,
+    let Option::Some(first) = run(in t, Input::Valid, in "", in "", true) else {
+        return false;
     };
-    let second = match run(in t, Input::Valid, in "", in "", true) {
-        Option::Some(output) => output,
-        Option::None => return false,
+    let Option::Some(second) = run(in t, Input::Valid, in "", in "", true) else {
+        return false;
     };
     !first.stdout_bytes.is_empty()
         && first.stdout_bytes.len() == second.stdout_bytes.len()
@@ -77,9 +76,8 @@ fn rejects(in t: Target, input: Input, in flags: Str, in expected: Str) -> bool
 }
 
 pub fn integrity(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
-    let leak = match run(in t, Input::Leaked, in "", in "", false) {
-        Option::Some(output) => output,
-        Option::None => return false,
+    let Option::Some(leak) = run(in t, Input::Leaked, in "", in "", false) else {
+        return false;
     };
     rejects(in t, Input::WrongKey, in "", in AUTHENTICATION)
         && rejects(in t, Input::Altered, in "", in AUTHENTICATION)
@@ -88,7 +86,13 @@ pub fn integrity(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
 }
 
 pub fn usage(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
-    rejects(in t, Input::Missing, in "", in "missing bundle")
+    let Option::Some(help) = run(in t, Input::Valid, in "--help-all\0", in "", true) else {
+        return false;
+    };
+    has(in help, in "--reverse-step")
+        && has(in help, in "--reverse-next")
+        && has(in help, in "--details")
+        && rejects(in t, Input::Missing, in "", in "missing bundle")
         && rejects(in t, Input::NoKey, in "", in "replay requires --key")
         && rejects(in t, Input::Valid, in "--dap\0--timeline\0", in "--dap cannot be combined")
         && rejects(in t, Input::ShortKey, in "", in "64 hex digits")
@@ -111,4 +115,27 @@ pub fn invalid(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
         && silent(in t, Input::Valid, in TRUNCATED, in INVALID_REQUEST)
         && silent(in t, Input::Valid, in DUPLICATE, in INVALID_REQUEST)
         && silent(in t, Input::Valid, in EMPTY, in INVALID_REQUEST)
+}
+
+pub fn instructions(in t: Target) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let flags = "--timeline\0--watch\00xab\0--reverse-step\0--reverse-next\0--reverse-step\0";
+    let Option::Some(output) = run(in t, Input::Hardware, in flags, in "", true) else {
+        return false;
+    };
+    has(in output, in "last write before seq 4 at seq 3")
+        && has(in output, in "by fiber 2 span 33")
+        && has(in output, in "tsc=20 inout-write")
+        && has(in output, in "a253b4ee9524e81fcba67ce83b0df80c41dc25bc0c0d5a15ad98b23c83d173f3")
+        && has(in output, in "reverse-step instruction 6 at 0x1006 depth 0 TSC [10, 20)")
+        && has(in output, in "reverse-next instruction 1 at 0x1001")
+        && has(in output, in "reverse-step instruction 0 at 0x1000")
+        && rejects(in t, Input::Valid, in "--reverse-step\0", in "no hardware trace")
+        && rejects(
+            in t,
+            Input::Hardware,
+            in "--before\02\0--reverse-next\0",
+            in "ambiguous hardware",
+        )
+        && rejects(in t, Input::Hardware, in "--dap\0--reverse-next\0", in "--dap cannot")
+        && rejects(in t, Input::Altered, in "--reverse-step\0", in AUTHENTICATION)
 }
