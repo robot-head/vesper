@@ -85,6 +85,7 @@ fn append_site(
     inout b.{calls, entries, expected, gap, lower}: Builder,
     site: InstructionSite,
     branch: Branch,
+    is_pt: bool,
     max_depth: u64,
 ) -> Result[Unit, TraceError] {
     if let Option::Some(expected) = b.expected {
@@ -107,10 +108,17 @@ fn append_site(
         b.expected = branch.to;
         match branch.kind {
             BranchKind::DirectCall | BranchKind::IndirectCall => {
-                if b.calls.len() >= max_depth {
-                    return Result::Err(TraceError::TraceLimit);
+                // An x86 processor keeps no return address for a direct call
+                // to the next instruction, so no return matches it.
+                let reads_ip = is_pt
+                    && branch.kind == BranchKind::DirectCall
+                    && branch.to == Option::Some(site.fallthrough);
+                if !reads_ip {
+                    if b.calls.len() >= max_depth {
+                        return Result::Err(TraceError::TraceLimit);
+                    }
+                    b.calls.push(Call { position, return_to: site.fallthrough });
                 }
-                b.calls.push(Call { position, return_to: site.fallthrough });
             },
             BranchKind::Return { compressed: _ } => {
                 over = Option::None;
@@ -136,6 +144,7 @@ fn apply_transfer(
     inout at: u64,
     branch: Branch,
     index: u64,
+    is_pt: bool,
     max_depth: u64,
 ) -> Result[Unit, TraceError] {
     check_clock(in b, branch)?;
@@ -146,7 +155,7 @@ fn apply_transfer(
         if site.transfer != index {
             break;
         }
-        append_site(inout b, site, branch, max_depth)?;
+        append_site(inout b, site, branch, is_pt, max_depth)?;
         at = at +% 1;
     }
     match branch.kind {
@@ -204,7 +213,7 @@ pub fn index_instructions(
         let Option::Some(branch) = flow.trace.branches.try_get(i) else {
             return Result::Err(TraceError::TraceGap);
         };
-        apply_transfer(inout b, in flow.sites.as_slice(), inout at, branch, i, max_depth)?;
+        apply_transfer(inout b, in flow.sites.as_slice(), inout at, branch, i, is_pt, max_depth)?;
     }
     if b.entries.is_empty() {
         return Result::Err(TraceError::NoEarlierInstruction);
@@ -340,6 +349,61 @@ test {
             Result::Ok(point) => point.address == 10 && point.depth == 0,
             Result::Err(_) => false,
         }
+    }
+
+    // A call from 5 to 20, which calls the next instruction, pops and returns.
+    fn ip_read_flow() -> InstructionFlow {
+        let mut flow = return_flow();
+        flow.trace.branches = ChunkSeq::new();
+        flow.sites = ChunkSeq::new();
+        flow.trace.branches.push(Branch {
+            from: 5,
+            to: Option::Some(20),
+            kind: BranchKind::DirectCall,
+            tsc_lo: Option::Some(100),
+            tsc_hi: Option::None,
+            packet_index: 0,
+        });
+        flow.trace.branches.push(Branch {
+            from: 20,
+            to: Option::Some(21),
+            kind: BranchKind::DirectCall,
+            tsc_lo: Option::Some(100),
+            tsc_hi: Option::None,
+            packet_index: 0,
+        });
+        flow.trace.branches.push(Branch {
+            from: 22,
+            to: Option::Some(6),
+            kind: BranchKind::Return { compressed: true },
+            tsc_lo: Option::Some(100),
+            tsc_hi: Option::None,
+            packet_index: 1,
+        });
+        flow.sites.push(InstructionSite { ip: 5, fallthrough: 6, transfer: 0 });
+        flow.sites.push(InstructionSite { ip: 20, fallthrough: 21, transfer: 1 });
+        flow.sites.push(InstructionSite { ip: 21, fallthrough: 22, transfer: 2 });
+        flow.sites.push(InstructionSite { ip: 22, fallthrough: 23, transfer: 2 });
+        flow.trace.instructions = 4;
+        flow
+    }
+
+    fn test_pt_call_to_the_next_instruction_opens_no_frame() -> bool {
+        let flow = ip_read_flow();
+        let mut history = match index_instructions(in flow, true, 4) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        // Step back over the return to the outer call.
+        match reverse_next(inout history) {
+            Result::Ok(point) => {
+                if point.address != 5 || point.depth != 0 {
+                    return false;
+                }
+            },
+            Result::Err(_) => return false,
+        }
+        true
     }
 
     fn test_open_interval_cannot_precede_a_bounded_block() -> bool {
