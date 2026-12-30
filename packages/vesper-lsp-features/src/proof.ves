@@ -52,7 +52,6 @@ use self::lean::{
     CMP_NE,
     K_BOOL,
     K_I64,
-    K_NONE,
     K_U32,
     K_U64,
     K_U8,
@@ -310,46 +309,57 @@ fn kind_at(
     in ctx: Ctx,
     in symbols: Syms,
     expr_id: u32,
-) -> u8 {
+) -> Option[u8] {
     let node = expr_at(in ast, expr_id);
     let ty = ctx.world
         .expr_type(widen_u64(node.start) -% builder.delta, widen_u64(node.end) -% builder.delta);
     if ty == NONE {
-        return K_NONE;
+        return Option::None;
     }
     let cached = g8(in builder.memo.as_slice(), widen_u64(ty));
     if cached != 0 {
-        return cached -% 1;
+        return Option::Some(cached -% 1);
     }
     let ty_node = ctx.types.node(ty);
-    let mut kind = K_NONE;
+    let mut kind: Option[u8] = Option::None;
     if ty_node.kind == CT_NAMED && ty_node.n == 0 {
         if ctx.names.spells(ty_node.name, in "u8".as_bytes()) {
-            kind = K_U8;
+            kind = Option::Some(K_U8);
         } else if ctx.names.spells(ty_node.name, in "u32".as_bytes()) {
-            kind = K_U32;
+            kind = Option::Some(K_U32);
         } else if ctx.names.spells(ty_node.name, in "u64".as_bytes()) {
-            kind = K_U64;
+            kind = Option::Some(K_U64);
         } else if ctx.names.spells(ty_node.name, in "i64".as_bytes()) {
-            kind = K_I64;
+            kind = Option::Some(K_I64);
         } else if ctx.names.spells(ty_node.name, in "bool".as_bytes())
             || ctx.names.spells(ty_node.name, in "Bool".as_bytes())
         {
-            kind = K_BOOL;
+            kind = Option::Some(K_BOOL);
         } else if ctx.names.spells(ty_node.name, in "Unit".as_bytes()) {
-            kind = K_UNIT;
+            kind = Option::Some(K_UNIT);
         }
     } else if ty_node.kind == CT_TUPLE && ty_node.n == 0 {
-        kind = K_UNIT;
+        kind = Option::Some(K_UNIT);
     }
+    let Option::Some(found) = kind else {
+        return Option::None;
+    };
     loop {
         if builder.memo.len() > widen_u64(ty) {
             break;
         }
         builder.memo.push(0);
     }
-    let ok = builder.memo.try_set(widen_u64(ty), kind +% 1);
+    let ok = builder.memo.try_set(widen_u64(ty), found +% 1);
     kind
+}
+
+// `kind` when it is an integer one.
+fn integer_kind(kind: Option[u8]) -> Option[u8] {
+    let Option::Some(found) = kind else {
+        return Option::None;
+    };
+    if integer(found) { kind } else { Option::None }
 }
 
 // ------------------------------------------------------------ builder
@@ -442,8 +452,8 @@ fn signature(
             return sig_fail(inout builder);
         }
         let ty = param_type(in ast, in symbols, param, owner_ty);
-        let kind = kind_of_type(in ast, in symbols, ty);
-        if kind == K_NONE || kind == K_UNIT {
+        let declared = kind_of_type(in ast, in symbols, ty);
+        if declared.is_none() || declared == Option::Some(K_UNIT) {
             builder.err.clear();
             s(inout builder.err, in "parameter '");
             put_name(inout builder.err, in ast, param.name);
@@ -452,12 +462,13 @@ fn signature(
             s(inout builder.err, in " outside the scalar model");
             return sig_fail(inout builder);
         }
-        kinds.push(kind);
+        kinds.push(declared.unwrap_or(K_UNIT));
     }
     let mut result = K_UNIT;
     if !is_infer(in ast, fn_node.result) {
-        result = kind_of_type(in ast, in symbols, fn_node.result);
-        if result == K_NONE {
+        let declared = kind_of_type(in ast, in symbols, fn_node.result);
+        result = declared.unwrap_or(K_UNIT);
+        if declared.is_none() {
             builder.err.clear();
             s(inout builder.err, in "result type ");
             display(inout builder.err, in ast, in symbols, fn_node.result);
@@ -569,7 +580,7 @@ fn expr(
     in symbols: Syms,
     in fn_table: Wt,
     expr_id: u32,
-    want: u8,
+    want: Option[u8],
 ) -> Option[u32] {
     if !charge(inout builder) {
         return Option::None;
@@ -579,10 +590,11 @@ fn expr(
     if expr_kind == E_LIT {
         let literal = lit_at(in ast, node.a);
         if literal.kind == LIT_INT {
-            let mut kind = kind_at(inout builder, in ast, in ctx, in symbols, expr_id);
-            if !integer(kind) {
-                kind = if integer(want) { want } else { K_I64 };
-            }
+            let own = integer_kind(kind_at(inout builder, in ast, in ctx, in symbols, expr_id));
+            let kind = match own {
+                Option::Some(kind) => kind,
+                Option::None => integer_kind(want).unwrap_or(K_I64),
+            };
             if !fits(kind, literal.neg, literal.hi, literal.bits) {
                 builder.err.clear();
                 s(inout builder.err, in "literal ");
@@ -619,8 +631,11 @@ fn expr(
         let Option::Some(binding) = sc_lookup(in scope, node.a) else {
             return quoted(inout builder, in ast, in "'", node.a, in "' is not a scalar local");
         };
+        // The kind of a variable or a `let` term is read through `kind_of`,
+        // never from the term.
+        let kind = var_kind_of(in builder, binding.var);
         return Option::Some(
-            term(inout builder.terms, TM_VAR, binding.var, 0, 0, K_NONE, 0, 0),
+            term(inout builder.terms, TM_VAR, binding.var, 0, 0, kind, 0, 0),
         );
     }
     if expr_kind == E_BLOCK {
@@ -649,7 +664,7 @@ fn expr(
             in symbols,
             in fn_table,
             node.a,
-            K_BOOL,
+            Option::Some(K_BOOL),
         );
         let cond = cond?;
         let mark = sc_mark(in scope);
@@ -677,7 +692,7 @@ fn expr(
                 in symbols,
                 in fn_table,
                 node.c,
-                kind,
+                Option::Some(kind),
             );
             sc_reset(inout scope, mark);
         } else {
@@ -777,7 +792,7 @@ fn call(
     in fn_table: Wt,
     expr_id: u32,
     node: ExprNode,
-    want: u8,
+    want: Option[u8],
 ) -> Option[u32] {
     let mut text = take_vector[u8](inout builder.work.bytes);
     let result = call_with_buffers(
@@ -805,7 +820,7 @@ fn call_with_buffers(
     in fn_table: Wt,
     expr_id: u32,
     node: ExprNode,
-    want: u8,
+    want: Option[u8],
     inout text: ChunkSeq[u8],
 ) -> Option[u32] {
     let callee = expr_at(in ast, node.a);
@@ -825,29 +840,27 @@ fn call_with_buffers(
     }
     put_name(inout text, in ast, name);
     if starts_with(in text, in "wrapping_") {
-        let op = if rest_is(in text, 9, in "add") {
-            OP_ADD
+        let named = if rest_is(in text, 9, in "add") {
+            Option::Some(OP_ADD)
         } else if rest_is(in text, 9, in "sub") {
-            OP_SUB
+            Option::Some(OP_SUB)
         } else if rest_is(in text, 9, in "mul") {
-            OP_MUL
+            Option::Some(OP_MUL)
         } else {
-            255
+            Option::None
         };
-        if op == 255 {
+        let Option::Some(op) = named else {
             builder.err.clear();
             s(inout builder.err, in "intrinsic '");
             sb(inout builder.err, in text);
             s(inout builder.err, in "' is outside the scalar model");
             return fail(inout builder);
-        }
+        };
         if arg_count != 2 {
             return unsupported(inout builder, in "a wrapping call without two arguments");
         }
-        let mut kind = kind_at(inout builder, in ast, in ctx, in symbols, expr_id);
-        if !integer(kind) {
-            kind = want;
-        }
+        let own = integer_kind(kind_at(inout builder, in ast, in ctx, in symbols, expr_id));
+        let kind = if own.is_some() { own } else { want };
         let lhs_expr = arg_at(in ast, list_at(in ast, node.c, 0)).expr;
         let rhs_expr = arg_at(in ast, list_at(in ast, node.c, 1)).expr;
         let found = operands(
@@ -914,15 +927,14 @@ fn operands(
     in fn_table: Wt,
     lhs_expr: u32,
     rhs_expr: u32,
-    want: u8,
+    want: Option[u8],
 ) -> Option[Operands] {
-    let mut hint = kind_at(inout builder, in ast, in ctx, in symbols, lhs_expr);
-    if hint == K_NONE {
-        hint = kind_at(inout builder, in ast, in ctx, in symbols, rhs_expr);
+    let mut own = kind_at(inout builder, in ast, in ctx, in symbols, lhs_expr);
+    if own.is_none() {
+        own = kind_at(inout builder, in ast, in ctx, in symbols, rhs_expr);
     }
-    if !(integer(hint) || hint == K_BOOL) {
-        hint = want;
-    }
+    let scalar = integer_kind(own).is_some() || own == Option::Some(K_BOOL);
+    let hint = if scalar { own } else { want };
     let mut lhs: Option[u32] = Option::None;
     let mut rhs: Option[u32] = Option::None;
     if is_int_literal(in ast, lhs_expr) && !is_int_literal(in ast, rhs_expr) {
@@ -945,7 +957,7 @@ fn operands(
             in symbols,
             in fn_table,
             lhs_expr,
-            first_kind,
+            Option::Some(first_kind),
         );
     } else {
         lhs = expr(
@@ -967,7 +979,7 @@ fn operands(
             in symbols,
             in fn_table,
             rhs_expr,
-            first_kind,
+            Option::Some(first_kind),
         );
     }
     let lhs = lhs?;
@@ -978,9 +990,6 @@ fn operands(
             inout builder,
             in "operands of different kinds are outside the scalar model",
         );
-        return Option::None;
-    }
-    if lhs_kind == K_NONE {
         return Option::None;
     }
     Option::Some(Operands { lhs, rhs, kind: lhs_kind })
@@ -1020,7 +1029,7 @@ fn binary(
             in symbols,
             in fn_table,
             lhs_expr,
-            K_BOOL,
+            Option::Some(K_BOOL),
         );
         let lhs = lhs?;
         let rhs = expr(
@@ -1031,7 +1040,7 @@ fn binary(
             in symbols,
             in fn_table,
             rhs_expr,
-            K_BOOL,
+            Option::Some(K_BOOL),
         )?;
         if kind_of(in builder.terms, lhs) != K_BOOL || kind_of(in builder.terms, rhs) != K_BOOL {
             return fail_s(inout builder, in "logical operands must be bool");
@@ -1078,7 +1087,7 @@ fn binary(
             in fn_table,
             lhs_expr,
             rhs_expr,
-            K_NONE,
+            Option::None,
         )?;
         let kind = found.kind;
         if kind == K_UNIT || (kind == K_BOOL && cmp != CMP_EQ && cmp != CMP_NE) {
@@ -1102,7 +1111,7 @@ fn binary(
             in fn_table,
             lhs_expr,
             rhs_expr,
-            K_NONE,
+            Option::None,
         )?;
         let kind = found.kind;
         if !integer(kind) {
@@ -1146,7 +1155,7 @@ fn block(
     stmts: u32,
     i: u64,
     tail: u32,
-    want: u8,
+    want: Option[u8],
 ) -> Option[u32] {
     if i >= list_len(in ast, stmts) {
         if tail != NONE {
@@ -1172,10 +1181,10 @@ fn block(
         if pat.kind != P_BIND {
             return fail_s(inout builder, in "a destructuring let is outside the scalar model");
         }
-        let mut declared = K_NONE;
+        let mut declared: Option[u8] = Option::None;
         if !is_infer(in ast, stmt.ty) {
             declared = kind_of_type(in ast, in symbols, stmt.ty);
-            if declared == K_NONE {
+            if declared.is_none() {
                 return fail_s(inout builder, in "a let of non-scalar type");
             }
         }
@@ -1228,7 +1237,7 @@ fn block(
                 in symbols,
                 in fn_table,
                 stmt_expr.c,
-                kind,
+                Option::Some(kind),
             );
             let rhs = rhs?;
             let op = stmt_expr.a;
@@ -1245,12 +1254,12 @@ fn block(
                 } else {
                     OP_MUL
                 };
-                let old_term = term(inout builder.terms, TM_VAR, old_var, 0, 0, K_NONE, 0, 0);
+                let old_term = term(inout builder.terms, TM_VAR, old_var, 0, 0, kind, 0, 0);
                 value = Option::Some(
                     term(inout builder.terms, TM_ARITH, old_term, rhs, 0, kind, arith_op, 1),
                 );
             } else if is_op(op, symbols.y_div_assign) || is_op(op, symbols.y_rem_assign) {
-                let old_term = term(inout builder.terms, TM_VAR, old_var, 0, 0, K_NONE, 0, 0);
+                let old_term = term(inout builder.terms, TM_VAR, old_var, 0, 0, kind, 0, 0);
                 value = Option::Some(
                     term(
                         inout builder.terms,
@@ -1286,7 +1295,7 @@ fn block(
                 in symbols,
                 in fn_table,
                 stmt.value,
-                K_NONE,
+                Option::None,
             );
         }
     }
@@ -1308,7 +1317,7 @@ fn block(
         tail,
         want,
     )?;
-    Option::Some(term(inout builder.terms, TM_LET, var_id, value, body, K_NONE, 0, 0))
+    Option::Some(term(inout builder.terms, TM_LET, var_id, value, body, kind, 0, 0))
 }
 
 fn var_is_param(in builder: B, var_id: u32) -> bool {
@@ -1413,7 +1422,7 @@ fn inline_with_buffers(
             in symbols,
             in fn_table,
             arg.expr,
-            kind,
+            Option::Some(kind),
         )?;
         if kind_of(in builder.terms, arg_value) != kind {
             return quoted(
@@ -1446,7 +1455,7 @@ fn inline_with_buffers(
         in symbols,
         in fn_table,
         sig.body,
-        sig.result,
+        Option::Some(sig.result),
     );
     builder.delta = saved;
     let _ = builder.stack.pop();
@@ -1457,13 +1466,15 @@ fn inline_with_buffers(
             break;
         }
         i = i -% 1;
+        let var_id = g32(in vars.as_slice(), i);
+        let kind = var_kind_of(in builder, var_id);
         result = term(
             inout builder.terms,
             TM_LET,
-            g32(in vars.as_slice(), i),
+            var_id,
             g32(in values.as_slice(), i),
             result,
-            K_NONE,
+            kind,
             0,
             0,
         );
@@ -1515,7 +1526,7 @@ fn model(
         in symbols,
         in fn_table,
         sig.body,
-        sig.result,
+        Option::Some(sig.result),
     );
     let Option::Some(root) = root else {
         r#out.push(69);
