@@ -164,17 +164,12 @@ use self::frames::{copy_frames, scalar_frames};
 use self::gc::{can_compact, compacted};
 use self::observe::{
     Obs,
-    obs_bind_place,
     obs_consume,
     obs_entries,
     obs_entry_kind,
     obs_entry_live,
     obs_mint,
     obs_new,
-    obs_sequence_place,
-    obs_sequence_write,
-    obs_sink,
-    obs_write,
 };
 use self::probe::{PROBE_EQ, record_comparison, record_edge};
 use self::regions::{
@@ -4355,14 +4350,7 @@ fn write_path(inout machine: M, cell: u64, new: Val) {
         if slot.tag == T_TASK_CELL {
             let _ = machine.kids.try_set(slot.payload, updated);
         } else {
-            let ok = machine.cells.try_set(cell, updated);
-            if ok && machine.obs.chrono {
-                if old.tag == T_SEQ && !machine.path.is_empty() {
-                    obs_sequence_write(inout machine.obs, old.payload);
-                } else {
-                    obs_write(inout machine.obs, cell, in machine.path.as_slice());
-                }
-            }
+            let _ = machine.cells.try_set(cell, updated);
         }
     }
 }
@@ -4410,23 +4398,14 @@ fn bind_new(inout machine: M, name: u32, value: Val) {
         let env_entry = entry(in machine, bound_index);
         if env_entry.seg_count == 0 && env_entry.cell >= machine.frame.cell_base {
             let ok = machine.cells.try_set(env_entry.cell, value);
-            if machine.obs.chrono {
-                obs_bind_place(inout machine.obs, env_entry.cell, name);
-            }
             return;
         }
         let cell = machine.cells.len();
-        if machine.obs.chrono {
-            obs_bind_place(inout machine.obs, cell, name);
-        }
         machine.cells.push(value);
         let ok = machine.env.try_set(bound_index, En { name, cell, seg_start: 0, seg_count: 0 });
         return;
     }
     let cell = machine.cells.len();
-    if machine.obs.chrono {
-        obs_bind_place(inout machine.obs, cell, name);
-    }
     machine.cells.push(value);
     machine.env.push(En { name, cell, seg_start: 0, seg_count: 0 });
 }
@@ -4816,12 +4795,9 @@ fn observe_construct(
     inout machine.{
         ctx.types,
         ctx.world,
-        obs.chrono,
         obs.entry_kinds,
         obs.events,
-        obs.history,
         obs.on,
-        obs.span,
         obs.states,
         obs.truncated
     }: M,
@@ -4852,12 +4828,6 @@ fn observe_bind(inout machine: M, at: u64, value: Val) {
         }
     } else if kind == widen_u64(Pat::Constructor) {
         let aggregate = agg(in machine, value);
-        if machine.obs.chrono {
-            // A nested unpack can discharge both a container and its contents.
-            // The Bind instruction points to the scrutinee. Its pattern
-            // carries the location of the actual consuming constructor.
-            machine.obs.span = Option::Some(n32(machine.program.op(inc(at))));
-        }
         obs_consume(inout machine.obs, aggregate.resource);
         let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
         let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
@@ -4882,50 +4852,6 @@ fn observe_bind(inout machine: M, at: u64, value: Val) {
 }
 
 const PASS_SINK: u64 = 2;
-
-// Whether a sunk value can own an obligation: a struct or enum, or a tuple,
-// array or sequence that may hold one.
-fn holds_values(value: Val) -> bool {
-    value.tag == T_DATA || value.tag == T_TUPLE || value.tag == T_SEQ
-}
-
-// Inspect the actual argument at the call boundary. A read used to
-// assemble an argument, or a match on a borrow, is not itself a move.
-fn observe_sink(inout machine: M, value: Val, depth: u64, inout visited: u64) {
-    if !holds_values(value) {
-        return;
-    }
-    if depth > MAX_VALUE_DEPTH || visited >= MAX_VALUE_NODES {
-        machine.obs.truncated = true;
-        return;
-    }
-    visited = inc(visited);
-    if value.tag == T_SEQ {
-        let seq = sq_at(in machine, value.payload);
-        for i in 0..seq.len {
-            let element = seq_element(in machine, seq, i);
-            // A sequence has one element type: a long byte buffer is not
-            // walked and does not use up the node budget.
-            if !holds_values(element) || machine.obs.truncated {
-                return;
-            }
-            observe_sink(inout machine, element, inc(depth), inout visited);
-        }
-        return;
-    }
-    let parent = agg(in machine, value);
-    if value.tag == T_DATA {
-        obs_sink(inout machine.obs, parent.resource);
-    }
-    if parent.kid_count > MAX_VALUE_NODES -% visited {
-        machine.obs.truncated = true;
-        return;
-    }
-    for i in 0..parent.kid_count {
-        let child = kid(in machine, add(parent.kid_start, i));
-        observe_sink(inout machine, child, inc(depth), inout visited);
-    }
-}
 
 // Whether the value `value_id` that a binding of function `func_index`
 // matches is read from a borrowed place (`fip::borrowed_scrutinees`): matched
@@ -5113,30 +5039,6 @@ fn observable_value(in machine: M, value: Val, depth: u64, inout visited: u64) -
 // Whether the observer lost track of a value: it stopped minting at a limit.
 pub fn observed_truncated(in machine: M) -> bool {
     machine.obs.truncated
-}
-
-// Flat triples are private to tool-facts top --chrono. Serialize at
-// the end of the run, outside the evaluator's instruction loop.
-pub fn observed_history(in machine: M) -> ChunkSeq[u8] {
-    let mut bytes = ChunkSeq::new[u8]();
-    if !machine.obs.chrono {
-        return bytes;
-    }
-    bytes.push(OBS_OPEN_ARRAY);
-    for i in 0..machine.obs.history.len() {
-        if let Option::Some(event) = machine.obs.history.try_get(i) {
-            if i != 0 {
-                bytes.push(OBS_COMMA);
-            }
-            push_decimal(inout bytes, event.tag);
-            bytes.push(OBS_COMMA);
-            push_decimal(inout bytes, event.target);
-            bytes.push(OBS_COMMA);
-            push_decimal(inout bytes, w(event.span.unwrap_or(0)));
-        }
-    }
-    bytes.push(OBS_CLOSE_ARRAY);
-    bytes
 }
 
 // The live obligations as a JSON array of `{"kind":..,"serial":..}` objects
@@ -6548,13 +6450,6 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             }
         } else {
             let mut value = val_at(in machine.arg_vals, i);
-            if machine.obs.chrono {
-                obs_bind_place(inout machine.obs, machine.cells.len(), param_row.name);
-                if param_row.pass == PASS_SINK {
-                    let mut visited: u64 = 0;
-                    observe_sink(inout machine, value, 1, inout visited);
-                }
-            }
             // `qualify_value` with the caller's evidence.
             value = bind_evidence(inout machine, value, param_row.ty, true);
             let cell = machine.cells.len();
@@ -6828,15 +6723,6 @@ fn step(inout machine: M) {
     }
     let inst_id = add(block.i0, machine.frame.ip);
     let inst = machine.program.inst(inst_id);
-    if machine.obs.chrono {
-        // Generated writes, such as advancing a lowered range iterator,
-        // have an empty source span. They have no user place to watch.
-        machine.obs.span = if inst.s0 == inst.s1 {
-            Option::None
-        } else {
-            Option::Some(n32(inst.s0))
-        };
-    }
     machine.frame.ip = inc(machine.frame.ip);
     let operand_at = inst.a;
     let op = inst.op;
@@ -6907,14 +6793,6 @@ fn step(inout machine: M) {
                 machine.path.push(machine.program.path_name(path, j));
             }
             result = read_path(inout machine, env_entry.cell);
-            if machine.obs.chrono && result.tag == T_SEQ {
-                obs_sequence_place(
-                    inout machine.obs,
-                    result.payload,
-                    env_entry.cell,
-                    in machine.path.as_slice(),
-                );
-            }
             if machine.program.op(add(operand_at, READ_PASS_AT)) == widen_u64(TyPass::Inout) {
                 pin_place(inout machine, inst.dest, env_entry.cell);
             }
@@ -7163,9 +7041,6 @@ fn step(inout machine: M) {
             return;
         }
         let mut oob = false;
-        if machine.obs.chrono {
-            machine.obs.changed_sequence = Option::None;
-        }
         result = seq_op(inout machine, u64_at(in machine.aux, inst_id), inout oob);
         if machine.failed || machine.declined {
             return;
@@ -7174,11 +7049,6 @@ fn step(inout machine: M) {
             suspend(inout machine, inst.dest, inst.ty);
             raise(inout machine, P_INDEX);
             return;
-        }
-        if machine.obs.chrono {
-            if let Option::Some(changed) = machine.obs.changed_sequence {
-                obs_sequence_write(inout machine.obs, changed);
-            }
         }
     } else if op == Op::Tiled {
         let n = collect_args(inout machine, inc(operand_at));
@@ -7714,9 +7584,7 @@ pub fn finish_entry(inout machine: M) {
     }
     machine.message.clear();
     let value = machine.ret_value;
-    // The Chrono journal records events, not the result, so a result the
-    // observer cannot walk does not make it incomplete.
-    if machine.obs.on && !machine.obs.chrono {
+    if machine.obs.on {
         observe_result(inout machine, value);
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -8017,9 +7885,6 @@ pub fn set_item(inout machine: M, view: Sl, i: u64, value: Val) {
     }
     let at = add(add(seq.at, view.start), i);
     let ok = machine.seq_items.try_set(at, value);
-    if ok && machine.obs.chrono {
-        machine.obs.changed_sequence = Option::Some(view.seq);
-    }
     if let Option::Some(back) = arr_back_of(in machine, view.seq) {
         let mut saved_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
         swap(inout saved_path, inout machine.path);
@@ -8137,17 +8002,11 @@ pub fn push_item(inout machine: M, id: u64, value: Val) {
     }
     let set = machine.seqs
         .try_set(id, Sq { at: sq.at, len: inc(sq.len), cap: sq.cap, buffer: sq.buffer });
-    if set && machine.obs.chrono {
-        machine.obs.changed_sequence = Option::Some(id);
-    }
 }
 
 fn set_len(inout machine: M, id: u64, len: u64) {
     let sq = sq_at(in machine, id);
     let ok = machine.seqs.try_set(id, Sq { at: sq.at, len, cap: sq.cap, buffer: sq.buffer });
-    if ok && sq.len != len && machine.obs.chrono {
-        machine.obs.changed_sequence = Option::Some(id);
-    }
 }
 
 // `index`: an unsigned integer, or a non-negative `i64`.

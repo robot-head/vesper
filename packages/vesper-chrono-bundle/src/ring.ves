@@ -1,15 +1,7 @@
-// Bounded always-on flight recorder (§23.3) with overwrite-oldest semantics.
+// Bounded always-on flight recorder (§31.3) with overwrite-oldest semantics.
 use @vesper-std/hash::blake3::{Blake3, blake3_preallocated};
-use self::redact::{
-    ArenaLayout,
-    RedactionPolicy,
-    SHARD_ID_BYTES,
-    copy_visible,
-    has_pii_fields,
-    visibility,
-};
+use self::bundle::byte_at;
 use super::wire::{
-    EventHeader,
     ObligationRecord,
     decode_event_header,
     digest_bytes,
@@ -21,16 +13,9 @@ use super::wire::{
     obligation_record_bytes,
     op_tag_digest,
     reserved_effect_base,
-    write_event_header,
 };
 
 const MINT_TAG: u8 = 0;
-const MAX_FRAME_BYTES: u64 = 0xffff_ffff;
-const BAD_CONFIG: u32 = 1;
-pub const FLIGHT_RING_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_COMPLETION_BYTES: u64 = 1024 * 1024;
-const CHECKPOINT_SLOTS: u64 = 4;
-const CHECKPOINT_BYTES: u64 = 1024 * 1024;
 
 pub copy struct RecorderConfig {
     pub ring_bytes: u64,
@@ -38,18 +23,6 @@ pub copy struct RecorderConfig {
     pub max_payload: u64,
     pub snapshot_slots: u64,
     pub snapshot_image_bytes: u64,
-}
-
-// Even a ring entirely filled with empty outcomes has a slot per frame.
-// Snapshots and indexing storage are outside the 16 MiB wire ring.
-pub fn production_config() -> RecorderConfig {
-    RecorderConfig {
-        ring_bytes: FLIGHT_RING_BYTES,
-        max_records: FLIGHT_RING_BYTES / header_bytes(),
-        max_payload: MAX_COMPLETION_BYTES,
-        snapshot_slots: CHECKPOINT_SLOTS,
-        snapshot_image_bytes: CHECKPOINT_BYTES,
-    }
 }
 
 pub fn small_config() -> RecorderConfig {
@@ -78,7 +51,6 @@ pub struct FlightEvent {
 }
 
 pub copy struct SnapshotSlot {
-    pub arena: Option[ArenaLayout],
     pub epoch_id: u32,
     pub start_seq: u64,
     pub time_ns: u64,
@@ -121,8 +93,7 @@ fn slot_at(in s: Slice[Slot], i: u64) -> Slot {
 fn snap_slot_at(in s: Slice[SnapshotSlot], i: u64) -> SnapshotSlot {
     match s.try_get(i) {
         Option::Some(v) => v,
-        Option::None =>
-            SnapshotSlot { arena: Option::None, epoch_id: 0, start_seq: 0, time_ns: 0, len: 0 },
+        Option::None => SnapshotSlot { epoch_id: 0, start_seq: 0, time_ns: 0, len: 0 },
     }
 }
 
@@ -131,45 +102,58 @@ fn rem_u64(a: u64, b: u64) -> u64 {
     if b == 0 {
         return 0;
     }
-    let mask = b -% 1;
-    if (b & mask) == 0 { a & mask } else { a % b }
-}
-
-// Both inputs are positions within this ring. Their sum wraps at most
-// once, including when max_records is not a power of two.
-fn advance(head: u64, offset: u64, capacity: u64) -> u64 {
-    let room = capacity -% head;
-    if offset >= room {
-        offset -% room
-    } else {
-        head +% offset
-    }
+    a % b
 }
 
 pub fn new_recorder(config: RecorderConfig) -> Result[FlightRecorder, u32] {
-    if config.max_records == 0
-        || config.ring_bytes > MAX_FRAME_BYTES
-        || config.max_records > MAX_FRAME_BYTES
-        || config.max_payload < digest_bytes()
-        || config.max_payload > MAX_FRAME_BYTES -% header_bytes()
-        || config.ring_bytes < header_bytes() +% config.max_payload
-        || config.snapshot_image_bytes > MAX_FRAME_BYTES
-        || config.snapshot_slots > MAX_FRAME_BYTES
-        || config.snapshot_slots *% config.snapshot_image_bytes > MAX_FRAME_BYTES
-    {
-        return Result::Err(BAD_CONFIG);
+    if config.max_records == 0 {
+        return Result::Err(1);
     }
-    let mut buf = ChunkSeq::new[u8]();
-    buf.resize(config.ring_bytes, 0);
-    let mut slots = ChunkSeq::new[Slot]();
-    slots.resize(config.max_records, Slot { pos: 0, len: 0 });
-    let mut snaps = ChunkSeq::new[SnapshotSlot]();
-    snaps.resize(
-        config.snapshot_slots,
-        SnapshotSlot { arena: Option::None, epoch_id: 0, start_seq: 0, time_ns: 0, len: 0 },
-    );
-    let mut snap_buf = ChunkSeq::new[u8]();
-    snap_buf.resize(config.snapshot_slots *% config.snapshot_image_bytes, 0);
+    let min_payload = digest_bytes();
+    if config.max_payload < min_payload || config.max_payload > 4294967295 {
+        return Result::Err(1);
+    }
+    let record_max = header_bytes() +% config.max_payload;
+    if config.ring_bytes < record_max {
+        return Result::Err(1);
+    }
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new();
+    let mut i: u64 = 0;
+    loop {
+        if i >= config.ring_bytes {
+            break;
+        }
+        buf.push(0);
+        i = i +% 1;
+    }
+    let mut slots: ChunkSeq[Slot] = ChunkSeq::new();
+    let mut s: u64 = 0;
+    loop {
+        if s >= config.max_records {
+            break;
+        }
+        slots.push(Slot { pos: 0, len: 0 });
+        s = s +% 1;
+    }
+    let mut snaps: ChunkSeq[SnapshotSlot] = ChunkSeq::new();
+    let mut k: u64 = 0;
+    loop {
+        if k >= config.snapshot_slots {
+            break;
+        }
+        snaps.push(SnapshotSlot { epoch_id: 0, start_seq: 0, time_ns: 0, len: 0 });
+        k = k +% 1;
+    }
+    let total_snap_bytes = config.snapshot_slots *% config.snapshot_image_bytes;
+    let mut snap_buf: ChunkSeq[u8] = ChunkSeq::new();
+    let mut b: u64 = 0;
+    loop {
+        if b >= total_snap_bytes {
+            break;
+        }
+        snap_buf.push(0);
+        b = b +% 1;
+    }
     Result::Ok(FlightRecorder {
         config,
         buf,
@@ -212,12 +196,32 @@ fn check_effect(effect_id: u16, op_tag: u16) -> u32 {
     0
 }
 
+fn write_u16_at(inout buf: ChunkSeq[u8], off: u64, v: u16) {
+    let w = widen_u64(widen_u32(v));
+    let _ = buf.try_set(off, wrapping_u8(w & 255));
+    let _ = buf.try_set(off +% 1, wrapping_u8(wrapping_shr_u64(w, 8) & 255));
+}
+
 fn write_u32_at(inout buf: ChunkSeq[u8], off: u64, v: u32) {
-    buf.try_write_u32_le(off, v);
+    let w = widen_u64(v);
+    let _ = buf.try_set(off, wrapping_u8(w & 255));
+    let _ = buf.try_set(off +% 1, wrapping_u8(wrapping_shr_u64(w, 8) & 255));
+    let _ = buf.try_set(off +% 2, wrapping_u8(wrapping_shr_u64(w, 16) & 255));
+    let _ = buf.try_set(off +% 3, wrapping_u8(wrapping_shr_u64(w, 24) & 255));
 }
 
 fn write_u64_at(inout buf: ChunkSeq[u8], off: u64, v: u64) {
-    buf.try_write_u64_le(off, v);
+    let mut i: u64 = 0;
+    loop {
+        if i >= 8 {
+            break;
+        }
+        let _ = buf.try_set(
+            (off +% i),
+            wrapping_u8(wrapping_shr_u64(v, wrapping_u32(i *% 8)) & 255),
+        );
+        i = i +% 1;
+    }
 }
 
 // Only reserve after validating the record. Writers fill the contiguous
@@ -272,7 +276,6 @@ fn reserve_record(
     let len = header_bytes() +% payload_len;
     let cap = r.config.ring_bytes;
     let mut pos: u64 = 0;
-    let mut phys: u64 = 0;
     loop {
         if r.slot_len == 0 {
             let rem = rem_u64(r.tail, cap);
@@ -284,18 +287,15 @@ fn reserve_record(
             r.head = aligned;
             r.tail = aligned;
         }
-        phys = rem_u64(r.tail, cap);
+        let phys = rem_u64(r.tail, cap);
         let avail = cap -% phys;
         let gap = if avail < len { avail } else { 0 };
         let need = gap +% len;
         if r.slot_len < r.config.max_records && (cap -% (r.tail -% r.head)) >= need {
             pos = r.tail +% gap;
-            if gap != 0 {
-                phys = 0;
-            }
             break;
         }
-        r.slot_head = advance(r.slot_head, 1, r.config.max_records);
+        r.slot_head = rem_u64(r.slot_head +% 1, r.config.max_records);
         r.slot_len = r.slot_len -% 1;
         r.evicted_records = r.evicted_records +% 1;
         if r.slot_len == 0 {
@@ -304,19 +304,14 @@ fn reserve_record(
             r.head = slot_at(in r.slots.as_slice(), r.slot_head).pos;
         }
     }
-    write_event_header(
-        inout r.buf.as_slice_mut(),
-        phys,
-        EventHeader {
-            lamport_seq: seq,
-            fiber_id,
-            ipt_tsc_anchor: time_ns,
-            effect_id,
-            op_tag,
-            payload_byte_len: wrapping_u32(payload_len),
-        },
-    );
-    let push_idx = advance(r.slot_head, r.slot_len, r.config.max_records);
+    let phys = rem_u64(pos, cap);
+    write_u64_at(inout r.buf, phys, seq);
+    write_u64_at(inout r.buf, phys +% 8, fiber_id);
+    write_u64_at(inout r.buf, phys +% 16, time_ns);
+    write_u16_at(inout r.buf, phys +% 24, effect_id);
+    write_u16_at(inout r.buf, phys +% 26, op_tag);
+    write_u32_at(inout r.buf, phys +% 28, wrapping_u32(payload_len));
+    let push_idx = rem_u64(r.slot_head +% r.slot_len, r.config.max_records);
     let _ = r.slots.try_set(push_idx, Slot { pos, len: wrapping_u32(len) });
     r.slot_len = r.slot_len +% 1;
     r.tail = pos +% len;
@@ -357,7 +352,14 @@ fn append_record(
         Result::Err(code) => return Result::Err(code),
         Result::Ok(value) => value,
     };
-    r.buf.try_copy_from(reservation.payload, in payload);
+    let mut i: u64 = 0;
+    loop {
+        if i >= payload.len() {
+            break;
+        }
+        let _ = r.buf.try_set(reservation.payload +% i, byte_at(in payload, i));
+        i = i +% 1;
+    }
     Result::Ok(reservation.seq)
 }
 
@@ -577,53 +579,6 @@ pub fn mint_obligation(
     }
 }
 
-fn reserve_snapshot(
-    inout r.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_epoch,
-        next_seq,
-        next_snapshot_slot,
-        slot_head,
-        slot_len,
-        slots,
-        snapshots,
-        tail,
-        config.snapshot_image_bytes
-    }: FlightRecorder,
-    time_ns: u64,
-    len: u64,
-) -> Result[(u32, u64), u32] {
-    if r.snapshots.try_get(0) == Option::None || len > r.config.snapshot_image_bytes {
-        return Result::Err(9);
-    }
-    let epoch = r.next_epoch;
-    if epoch == U32_MAX {
-        return Result::Err(8);
-    }
-    match reserve_record(inout r, 0, time_ns, effect_snapshot(), 0, EPOCH_BYTES) {
-        Result::Err(e) => Result::Err(e),
-        Result::Ok(slot) => {
-            write_u32_at(inout r.buf, slot.payload, epoch);
-            let seq = slot.seq;
-            let idx = r.next_snapshot_slot;
-            let _ = r.snapshots.try_set(
-                idx,
-                SnapshotSlot { arena: Option::None, epoch_id: epoch, start_seq: seq, time_ns, len },
-            );
-            let base = idx *% r.config.snapshot_image_bytes;
-            r.next_snapshot_slot = rem_u64(idx +% 1, r.snapshots.len());
-            r.next_epoch = wrapping_u32((widen_u64(epoch) +% 1));
-            Result::Ok((epoch, base))
-        }
-    }
-}
-
 pub fn capture_snapshot(
     inout r.{
         buf,
@@ -647,251 +602,70 @@ pub fn capture_snapshot(
     time_ns: u64,
     in image: Slice[u8],
 ) -> Result[u32, u32] {
-    let (epoch, base) = reserve_snapshot(inout r, time_ns, image.len())?;
-    r.snapshot_buf.try_copy_from(base, in image);
-    Result::Ok(epoch)
-}
-
-// Each epoch occupies exactly one slot until the slot is reused. A raw
-// snapshot resets the layout, so user bytes can never select a decoder.
-pub fn arena_layout(in r: FlightRecorder, epoch: u32) -> Option[ArenaLayout] {
-    if epoch == 0 || r.snapshots.is_empty() {
-        return Option::None;
+    if r.snapshots.try_get(0) == Option::None || image.len() > r.config.snapshot_image_bytes {
+        return Result::Err(9);
     }
-    let index = rem_u64(widen_u64(epoch) -% 1, r.snapshots.len());
-    let item = snap_slot_at(in r.snapshots.as_slice(), index);
-    if item.epoch_id == epoch {
-        item.arena
-    } else {
-        Option::None
+    let epoch = r.next_epoch;
+    if epoch == U32_MAX {
+        return Result::Err(8);
     }
-}
-
-pub fn capture_sharded_snapshot(
-    inout r.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_epoch,
-        next_seq,
-        next_snapshot_slot,
-        slot_head,
-        slot_len,
-        slots,
-        snapshot_buf,
-        snapshots,
-        tail,
-        config.snapshot_image_bytes
-    }: FlightRecorder,
-    time_ns: u64,
-    in image: Slice[u8],
-    layout: ArenaLayout,
-) -> Result[u32, u32] {
-    let stride = SHARD_ID_BYTES +% layout.width;
-    if stride == 0 {
-        return Result::Err(BAD_CONFIG);
-    }
-    if layout.width == 0
-        || layout.width > MAX_FRAME_BYTES
-        || layout.prefix > image.len()
-        || layout.count > (image.len() -% layout.prefix) / stride
-    {
-        return Result::Err(BAD_CONFIG);
-    }
-    let index = r.next_snapshot_slot;
-    let epoch = capture_snapshot(inout r, time_ns, in image)?;
-    if let Option::Some(slot) = r.snapshots.try_get_mut(index) {
-        slot.arena = Option::Some(layout);
-    }
-    Result::Ok(epoch)
-}
-
-// The flight scope retains the same policy through export, which records
-// the excluded ranges in the authenticated redaction table.
-pub fn capture_protected_snapshot(
-    inout r.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_epoch,
-        next_seq,
-        next_snapshot_slot,
-        slot_head,
-        slot_len,
-        slots,
-        snapshot_buf,
-        snapshots,
-        tail,
-        config.snapshot_image_bytes
-    }: FlightRecorder,
-    time_ns: u64,
-    in image: Slice[u8],
-    in policy: RedactionPolicy,
-) -> Result[u32, u32] {
-    let (epoch, base) = reserve_snapshot(inout r, time_ns, image.len())?;
-    let end = base +% image.len();
-    copy_visible(in policy, true, 0, 0, in image, inout r.snapshot_buf[base..end]);
-    Result::Ok(epoch)
-}
-
-pub fn record_protected(
-    inout r.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_seq,
-        slot_head,
-        slot_len,
-        slots,
-        tail
-    }: FlightRecorder,
-    fiber_id: u64,
-    time_ns: u64,
-    effect_id: u16,
-    op_tag: u16,
-    in payload: Slice[u8],
-    in policy: RedactionPolicy,
-) -> Result[u64, u32] {
-    let err = check_effect(effect_id, op_tag);
-    if err != 0 {
-        return Result::Err(err);
-    }
-    record_protected_internal(inout r, fiber_id, time_ns, effect_id, op_tag, in payload, in policy)
-}
-
-// Structural producers use a reserved effect number. They must apply the
-// same exclusions as ordinary completions before admitting the bytes.
-pub fn record_protected_internal(
-    inout r.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_seq,
-        slot_head,
-        slot_len,
-        slots,
-        tail
-    }: FlightRecorder,
-    fiber_id: u64,
-    time_ns: u64,
-    effect_id: u16,
-    op_tag: u16,
-    in payload: Slice[u8],
-    in policy: RedactionPolicy,
-) -> Result[u64, u32] {
-    // This call can run inside a linear service handler. Make both
-    // outcomes explicit so no propagation can abandon its continuation.
-    let slot = match reserve_record(inout r, fiber_id, time_ns, effect_id, op_tag, payload.len()) {
-        Result::Ok(slot) => slot,
-        Result::Err(code) => return Result::Err(code),
-    };
-    if has_pii_fields(in policy) {
-        let end = slot.payload +% payload.len();
-        copy_visible(
-            in policy,
-            false,
-            effect_id,
-            op_tag,
-            in payload,
-            inout r.buf[slot.payload..end],
-        );
-    } else {
-        r.buf.try_copy_from(slot.payload, in payload);
-    }
-    Result::Ok(slot.seq)
-}
-
-pub const WORD_BYTES: u64 = 8;
-const BYTE_BITS: u32 = 8;
-const BYTE_MASK: u64 = 0xff;
-const ALL_BYTES_VISIBLE: u64 = 0xffff_ffff_ffff_ffff;
-
-// Compute once per immutable shard policy. Each byte of the mask
-// corresponds to the same byte of the little-endian outcome.
-pub fn word_mask(in policy: RedactionPolicy, effect_id: u16, op_tag: u16) -> u64 {
-    if has_pii_fields(in policy) {
-        let mut pos: u64 = 0;
-        let mut mask: u64 = 0;
-        while pos < WORD_BYTES {
-            let (visible, end) = visibility(in policy, false, effect_id, op_tag, pos, WORD_BYTES);
-            if visible {
-                for byte in pos..end {
-                    mask = mask | wrapping_shl_u64(BYTE_MASK, wrapping_u32(byte) *% BYTE_BITS);
+    match reserve_record(inout r, 0, time_ns, effect_snapshot(), 0, EPOCH_BYTES) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(slot) => {
+            write_u32_at(inout r.buf, slot.payload, epoch);
+            let seq = slot.seq;
+            let idx = r.next_snapshot_slot;
+            let _ = r.snapshots.try_set(
+                idx,
+                SnapshotSlot { epoch_id: epoch, start_seq: seq, time_ns, len: image.len() },
+            );
+            let base = idx *% r.config.snapshot_image_bytes;
+            let mut i: u64 = 0;
+            loop {
+                if i >= image.len() {
+                    break;
                 }
+                let _ = r.snapshot_buf.try_set(base +% i, byte_at(in image, i));
+                i = i +% 1;
             }
-            pos = end;
+            r.next_snapshot_slot = rem_u64(idx +% 1, r.snapshots.len());
+            r.next_epoch = wrapping_u32((widen_u64(epoch) +% 1));
+            Result::Ok(epoch)
         }
-        return mask;
     }
-    ALL_BYTES_VISIBLE
-}
-
-// The caller applies word_mask before writing. This path is total
-// so it can run with the Pulse Clock continuation live.
-pub fn record_word(
-    inout r.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_seq,
-        slot_head,
-        slot_len,
-        slots,
-        tail
-    }: FlightRecorder,
-    fiber_id: u64,
-    time_ns: u64,
-    effect_id: u16,
-    op_tag: u16,
-    value: u64,
-) -> Result[u64, u32] {
-    let err = check_effect(effect_id, op_tag);
-    if err != 0 {
-        return Result::Err(err);
-    }
-    let slot = match reserve_record(inout r, fiber_id, time_ns, effect_id, op_tag, WORD_BYTES) {
-        Result::Ok(s) => s,
-        Result::Err(e) => return Result::Err(e),
-    };
-    write_u64_at(inout r.buf, slot.payload, value);
-    Result::Ok(slot.seq)
 }
 
 pub fn events(in r: FlightRecorder) -> ChunkSeq[FlightEvent] {
-    let mut r#out = ChunkSeq::with_capacity[FlightEvent](r.slot_len);
+    let mut r#out: ChunkSeq[FlightEvent] = ChunkSeq::new();
     let mut k: u64 = 0;
     loop {
         if k >= r.slot_len {
             break;
         }
-        let slot = slot_at(in r.slots.as_slice(), advance(r.slot_head, k, r.config.max_records));
+        let slot = slot_at(in r.slots.as_slice(), rem_u64(r.slot_head +% k, r.config.max_records));
         let phys = rem_u64(slot.pos, r.config.ring_bytes);
         let slot_len = widen_u64(slot.len);
-        let record = r.buf.as_slice()[phys..phys +% slot_len];
-        match decode_event_header(in record) {
+        let mut rec: ChunkSeq[u8] = ChunkSeq::new();
+        let mut b: u64 = 0;
+        loop {
+            if b >= slot_len {
+                break;
+            }
+            rec.push(byte_at(in r.buf.as_slice(), phys +% b));
+            b = b +% 1;
+        }
+        match decode_event_header(in rec.as_slice()) {
             Option::Some(h) => {
-                let mut payload = ChunkSeq::new[u8]();
-                payload.extend(in record[header_bytes()..slot_len]);
+                let mut payload: ChunkSeq[u8] = ChunkSeq::new();
+                let p_off = header_bytes();
+                let mut i: u64 = 0;
+                loop {
+                    if i >= widen_u64(h.payload_byte_len) {
+                        break;
+                    }
+                    payload.push(byte_at(in rec.as_slice(), p_off +% i));
+                    i = i +% 1;
+                }
                 let digest_bit = op_tag_digest();
                 r#out.push(FlightEvent {
                     lamport_seq: h.lamport_seq,
@@ -927,8 +701,15 @@ pub fn snapshots(in r: FlightRecorder) -> ChunkSeq[SnapshotImage] {
             continue;
         }
         let base = idx *% r.config.snapshot_image_bytes;
-        let mut img = ChunkSeq::new[u8]();
-        img.extend(in r.snapshot_buf.as_slice()[base..base +% s.len]);
+        let mut img: ChunkSeq[u8] = ChunkSeq::new();
+        let mut j: u64 = 0;
+        loop {
+            if j >= s.len {
+                break;
+            }
+            img.push(byte_at(in r.snapshot_buf.as_slice(), base +% j));
+            j = j +% 1;
+        }
         r#out.push(SnapshotImage {
             epoch_id: s.epoch_id,
             start_lamport_seq: s.start_seq,
@@ -938,113 +719,4 @@ pub fn snapshots(in r: FlightRecorder) -> ChunkSeq[SnapshotImage] {
         k = k +% 1;
     }
     r#out
-}
-
-test {
-    use self::redact::{FieldRule, ImageRegion, add_pii_field, add_secret_region, new_policy};
-
-    fn test_exclusions_apply_before_snapshot_and_effect_reach_the_ring() -> bool {
-        let mut config = small_config();
-        config.snapshot_slots = 1;
-        config.snapshot_image_bytes = 8;
-        config.ring_bytes = 128;
-        config.max_payload = 32;
-        config.max_records = 3;
-        let mut ring = match new_recorder(config) {
-            Result::Ok(value) => value,
-            Result::Err(_) => return false,
-        };
-        let mut policy = new_policy();
-        add_secret_region(inout policy, ImageRegion { offset: 1, len: 6 });
-        add_pii_field(inout policy, FieldRule { effect_id: 2, op_tag: 5, offset: 1, len: 6 });
-        let bytes = "AsecretZ".as_bytes();
-        let expected = "A\0\0\0\0\0\0Z".as_bytes();
-        if capture_snapshot(inout ring, 1, in "xxxxxxxx".as_bytes()) != Result::Ok(1)
-            || capture_protected_snapshot(inout ring, 2, in bytes, in policy) != Result::Ok(2)
-            || record_protected(inout ring, 3, 3, 2, 5, in bytes, in policy) != Result::Ok(3)
-            || !ring.snapshot_buf.as_slice().eq(in expected)
-        {
-            return false;
-        }
-        let records = events(in ring);
-        match records.try_get(2) {
-            Option::Some(record) => record.payload.as_slice().eq(in expected),
-            Option::None => false,
-        }
-    }
-
-    fn test_word_mask_matches_protected_copy_across_wrap() -> bool {
-        let mut config = small_config();
-        config.max_records = 2;
-        config.ring_bytes = 80;
-        config.max_payload = 32;
-        let mut ring = match new_recorder(config) {
-            Result::Ok(r) => r,
-            Result::Err(_) => return false,
-        };
-        let mut policy = new_policy();
-        if word_mask(in policy, 3, 0) != ALL_BYTES_VISIBLE {
-            return false;
-        }
-        add_pii_field(inout policy, FieldRule { effect_id: 3, op_tag: 0, offset: 7, len: 9 });
-        add_pii_field(inout policy, FieldRule { effect_id: 3, op_tag: 0, offset: 2, len: 3 });
-        add_pii_field(inout policy, FieldRule { effect_id: 3, op_tag: 0, offset: 1, len: 2 });
-        add_pii_field(inout policy, FieldRule { effect_id: 3, op_tag: 1, offset: 0, len: 8 });
-        let mask = word_mask(in policy, 3, 0);
-        let bytes = "ABCDEFGH".as_bytes();
-        let word = bytes.try_read_u64_le(0).unwrap_or(0);
-        if mask != 0x00ff_ff00_0000_00ff
-            || record_word(inout ring, 2, 1, 3, 0, word) != Result::Ok(1)
-            || record_protected(inout ring, 2, 2, 3, 0, in bytes, in policy) != Result::Ok(2)
-            || record_word(inout ring, 2, 3, 3, 0, word & mask) != Result::Ok(3)
-        {
-            return false;
-        }
-        let retained = events(in ring);
-        for i in 0..retained.len() {
-            match retained.try_get(i) {
-                Option::Some(event) => {
-                    if !event.payload.as_slice().eq(in "A\0\0\0\0FG\0".as_bytes()) {
-                        return false;
-                    }
-                },
-                Option::None => return false,
-            }
-        }
-        retained.len() == 2 && ring.evicted_records == 1
-    }
-
-    fn test_production_and_oversized_geometry() -> bool {
-        let config = production_config();
-        if config.ring_bytes != 16777216
-            || config.max_records *% header_bytes() != config.ring_bytes
-        {
-            return false;
-        }
-        let mut bad = config;
-        bad.snapshot_slots = 0xffff_ffff_ffff_ffff;
-        if !rejected(bad) {
-            return false;
-        }
-        bad = config;
-        bad.snapshot_image_bytes = 0xffff_ffff;
-        if !rejected(bad) {
-            return false;
-        }
-        bad = config;
-        bad.ring_bytes = 0xffff_ffff_ffff_ffff;
-        if !rejected(bad) {
-            return false;
-        }
-        bad = config;
-        bad.max_records = 0xffff_ffff_ffff_ffff;
-        rejected(bad)
-    }
-
-    fn rejected(config: RecorderConfig) -> bool {
-        match new_recorder(config) {
-            Result::Err(code) => code == BAD_CONFIG,
-            Result::Ok(_) => false,
-        }
-    }
 }

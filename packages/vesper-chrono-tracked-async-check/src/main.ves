@@ -5,7 +5,6 @@ use @vesper/chrono-tracked::{
     TrackedCheckpoint,
     TrackedError,
     tracked_base,
-    tracked_epochs,
     tracked_read,
     tracked_release,
     tracked_serviced_faults,
@@ -23,14 +22,9 @@ use @vesper/chrono-tracked-async::{
     async_checkpoint_shared,
     async_close,
     async_restore,
-    async_yield,
     new_async_tracked,
 };
-use @vesper/chrono::arena::{read_arena, restore_at};
-use @vesper/chrono::flight::{Chrono, EvidenceVector, FlightError, new_shard, seal_shard};
-use @vesper/chrono::redact::new_policy;
 use @vesper/chrono::ring::{FlightRecorder, new_recorder, small_config};
-use @vesper/chrono::session::{close_session, open_bundle};
 use self::sys::async_raw_sys::{getpagesize, memset, write};
 
 const STDOUT: i32 = 1;
@@ -262,9 +256,6 @@ fn run() -> i64 eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
     if !epochs_and_replay(size) {
         return 2;
     }
-    if !flight_check() {
-        return 3;
-    }
     0
 }
 
@@ -288,86 +279,4 @@ fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
         Result::Ok(value) => (value, 0),
         Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
     }
-}
-
-const ARENA_LEN: u64 = SHARDS * SHARD;
-const IMAGE_BYTES: u64 = SHARDS * (SHARD + INDEX_BYTES) + HEADER_ALLOWANCE;
-const KEY: Str = "0123456789abcdef0123456789abcdef";
-
-fn yield_pair(inout tracked: AsyncTrackedArena, inout vector: EvidenceVector) -> bool
-    eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
-    let mut epochs = match tracked_epochs(in tracked.arena, IMAGE_BYTES) {
-        Result::Ok(scratch) => scratch,
-        Result::Err(_) => return false,
-    };
-    if !epochs.dump_excluded {
-        return false;
-    }
-    poke(in tracked, 0, 7);
-    if let Result::Err(_) = async_yield(
-        inout tracked,
-        inout epochs,
-        inout vector,
-        1,
-        KEYFRAME_INTERVAL,
-    ) {
-        return false;
-    }
-    poke(in tracked, ARENA_LEN -% 1, 9);
-    if let Result::Err(_) = async_yield(
-        inout tracked,
-        inout epochs,
-        inout vector,
-        2,
-        KEYFRAME_INTERVAL,
-    ) {
-        return false;
-    }
-    tracked.arena.epoch == 2 && epochs.pages.len() == 1
-}
-
-fn record(inout vector: EvidenceVector) -> Result[u64, FlightError]
-    eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
-    let mut tracked = match new_async_tracked(ARENA_LEN, SHARD) {
-        Result::Ok(arena) => arena,
-        Result::Err(_) => return Result::Err(FlightError::InvalidOperation),
-    };
-    let passed = yield_pair(inout tracked, inout vector);
-    async_close(sink tracked);
-    if passed {
-        Result::Ok(2)
-    } else {
-        Result::Err(FlightError::InvalidOperation)
-    }
-}
-
-fn flight_check() -> bool eff [Ffi[TrackedSys], Ffi[WatchSys], Ffi[AsyncRawSys]] {
-    let mut config = small_config();
-    config.snapshot_image_bytes = IMAGE_BYTES;
-    let mut ring = match new_shard(config, new_policy()) {
-        Result::Ok(shard) => shard,
-        Result::Err(_) => return false,
-    };
-    if Chrono::with_evidence(inout ring, record) != Result::Ok(2) {
-        return false;
-    }
-    let data = match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
-        Result::Ok(bytes) => bytes,
-        Result::Err(_) => return false,
-    };
-    let session = match open_bundle(in data.as_slice(), in KEY.as_bytes()) {
-        Result::Ok(s) => s,
-        Result::Err(_) => return false,
-    };
-    let result = match restore_at(in session, 2, ARENA_LEN) {
-        Result::Ok(epoch) => match read_arena(in epoch.arena, 0, ARENA_LEN) {
-            Result::Ok(bytes) =>
-                bytes.try_get(0) == Option::Some(7)
-                    && bytes.try_get(ARENA_LEN -% 1) == Option::Some(9),
-            Result::Err(_) => false,
-        },
-        Result::Err(_) => false,
-    };
-    close_session(sink session);
-    result
 }

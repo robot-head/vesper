@@ -45,8 +45,6 @@ use @vesper/verify-source::{DEFAULT_SEARCH_BUDGET, max_contract_source_bytes};
 use @vesper/verify-source::boolean_contract::{Report, has_contract, ordinary_module};
 use @vesper/verify-source::replay::{Capture, Witness, bit};
 use @vesper/verify-source::trusted::{TrustPolicy, empty as empty_trust, parse_pin};
-use @vesper/verify::chrono::{OPTION as CHRONO_OPTION, SCHEMA as CHRONO_SCHEMA};
-use @vesper/verify::run::run_chrono;
 use super::{
     Ascii,
     PrintFailed,
@@ -83,30 +81,23 @@ const MIN_TIMEOUT_SECONDS: u64 = 1;
 const MAX_TIMEOUT_SECONDS: u64 = 300;
 const DECIMAL_BASE: u64 = 10;
 
-// Identify the requested proof mode even for a rejection in the CLI.
-copy enum ProofMode {
-    FormatModel,
-    ExtractModel,
-    ChronoModel,
-}
-
+// The `"schema"` of a rejection document: `--extract`'s and `--format`'s.
 const EXTRACT_SCHEMA: Str = "vesper.verify-extract/1";
 const FORMAT_SCHEMA: Str = "vesper.format-proof/1";
 
 // The rejection document of a CLI error under `--json`, as
 // `serde_json::json!` prints it (keys sorted) followed by a newline.
-fn print_json_rejection(mode: ProofMode, in message: Slice[u8])
+fn print_json_rejection(has_extract: bool, in message: Slice[u8])
     eff [Ffi[StdFs], Fail[PrintFailed]] {
     let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
     doc.extend(in "{\"message\":".as_bytes());
     put_string(inout doc, in message);
     doc.extend(in ",\"schema\":".as_bytes());
-    let schema = match mode {
-        ProofMode::ExtractModel => EXTRACT_SCHEMA,
-        ProofMode::FormatModel => FORMAT_SCHEMA,
-        ProofMode::ChronoModel => CHRONO_SCHEMA,
-    };
-    put_string(inout doc, in schema.as_bytes());
+    if has_extract {
+        put_string(inout doc, in EXTRACT_SCHEMA.as_bytes());
+    } else {
+        put_string(inout doc, in FORMAT_SCHEMA.as_bytes());
+    }
     doc.extend(in ",\"stage\":\"config\",\"status\":\"rejected\"}\n".as_bytes());
     // `print` replaces ill-formed UTF-8 as `String::from_utf8_lossy` did
     // to the message.
@@ -164,18 +155,17 @@ fn has_help_before_sep(in args: Args, n: u64) -> bool {
     false
 }
 
-fn fail_verify(has_json: bool, mode: ProofMode, in message: Slice[u8]) -> i64
+fn fail_verify(has_json: bool, has_extract: bool, in message: Slice[u8]) -> i64
     eff [Ffi[StdFs], Fail[PrintFailed]] {
     if has_json {
-        print_json_rejection(mode, in message);
+        print_json_rejection(has_extract, in message);
     }
     let mut full: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let prefix = match mode {
-        ProofMode::ExtractModel => "Lean extraction verification failed: ",
-        ProofMode::FormatModel => "formatter model verification failed: ",
-        ProofMode::ChronoModel => "Chrono model verification failed: ",
-    };
-    full.extend(in prefix.as_bytes());
+    if has_extract {
+        full.extend(in "Lean extraction verification failed: ".as_bytes());
+    } else {
+        full.extend(in "formatter model verification failed: ".as_bytes());
+    }
     full.extend(in message);
     fail(in full.as_slice())
 }
@@ -211,15 +201,10 @@ fn allowed_contract_axiom(in name: Slice[u8]) -> bool {
     eq(in name, in "propext") || eq(in name, in "Classical.choice") || eq(in name, in "Quot.sound")
 }
 
-// Both built-in models share the Lean and output options.
-fn run_model_check(in args: Args, n: u64, chrono: bool) -> i64
+// `--format`: the check in @vesper/verify, its report and its error.
+fn run_format_check(in args: Args, n: u64) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Fail[PrintFailed]] {
-    let options = audit_args(in args, n);
-    let ran = if chrono {
-        run_chrono(in options)
-    } else {
-        run_format(in options)
-    };
+    let ran = run_format(in audit_args(in args, n));
     print(stdout_stream(), in ran.r#out.as_slice());
     if ran.failed {
         return fail(in ran.err.as_slice());
@@ -752,29 +737,13 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Fail[PrintFailed]] {
     alias = Option::None;
     let n = args_count(in args);
-    let has_chrono = has_flag_before_sep(in args, n, in CHRONO_OPTION);
     if has_help_before_sep(in args, n) {
-        if has_chrono {
-            print(
-                stdout_stream(),
-                in "Usage: vesper verify --chrono [MODEL.lean] [--json | --emit-lean] [--lean PATH] [--timeout SECONDS]\n\nKernel-check the pinned Chapter 23 model and audit its ten theorems. The default path is lean/ChronoReplay.lean. The proof covers the replay model. Check recordings separately with vesper replay.\n"
-                    .as_bytes(),
-            );
-        } else {
-            print_verify_help();
-        }
+        print_verify_help();
         return 0;
     }
     let has_json = has_flag_before_sep(in args, n, in "--json");
-    let error_mode = if has_chrono {
-        ProofMode::ChronoModel
-    } else if has_flag_before_sep(in args, n, in EXTRACT_OPTION)
-        || has_flag_before_sep(in args, n, in EXTRACT_LEAN_OPTION)
-    {
-        ProofMode::ExtractModel
-    } else {
-        ProofMode::FormatModel
-    };
+    let has_extract = has_flag_before_sep(in args, n, in EXTRACT_OPTION)
+        || has_flag_before_sep(in args, n, in EXTRACT_LEAN_OPTION);
     let arg_count = n -% 1;
     let mut total_bytes: u64 = 0;
     for k in 1..n {
@@ -784,7 +753,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
     if arg_count > MAX_ARGS || total_bytes > MAX_ARG_BYTES {
         return fail_verify(
             has_json,
-            error_mode,
+            has_extract,
             in "verification argument limit exceeded".as_bytes(),
         );
     }
@@ -792,7 +761,6 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
     let mut has_source = false;
     let mut source_index: u64 = 0;
     let mut format = false;
-    let mut chrono = false;
     let mut extract = false;
     let mut has_proofs = false;
     let mut has_theorem = false;
@@ -818,17 +786,9 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
         let arg_buf = arg(in args, i);
         let arg_text = arg_buf.as_slice();
         if !positional {
-            if eq(in arg_text, in CHRONO_OPTION) {
-                if chrono {
-                    return fail_verify(has_json, error_mode, in "duplicate --chrono".as_bytes());
-                }
-                chrono = true;
-                i = i +% 1;
-                continue;
-            }
             if eq(in arg_text, in "--format") {
                 if format {
-                    return fail_verify(has_json, error_mode, in "duplicate --format".as_bytes());
+                    return fail_verify(has_json, has_extract, in "duplicate --format".as_bytes());
                 }
                 format = true;
                 i = i +% 1;
@@ -837,7 +797,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
             let explicit_lean = eq(in arg_text, in EXTRACT_LEAN_OPTION);
             if explicit_lean || eq(in arg_text, in EXTRACT_OPTION) {
                 if extract {
-                    return fail_verify(has_json, error_mode, in "duplicate --extract".as_bytes());
+                    return fail_verify(has_json, has_extract, in "duplicate --extract".as_bytes());
                 }
                 extract = true;
                 if explicit_lean {
@@ -848,13 +808,13 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
             }
             if eq(in arg_text, in "--proofs") {
                 if has_proofs {
-                    return fail_verify(has_json, error_mode, in "duplicate --proofs".as_bytes());
+                    return fail_verify(has_json, has_extract, in "duplicate --proofs".as_bytes());
                 }
                 i = i +% 1;
                 if i >= n {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "--proofs requires a path".as_bytes(),
                     );
                 }
@@ -862,7 +822,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if proofs_buf.as_slice().len() > MAX_PATH_BYTES {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "invalid --proofs path".as_bytes(),
                     );
                 }
@@ -875,7 +835,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if i >= n {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "--theorem requires a name".as_bytes(),
                     );
                 }
@@ -883,7 +843,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 let lean_name = name_buf.as_slice();
                 if !name_valid(in lean_name) {
                     let err = quoted_argument(in "invalid theorem name '", in lean_name);
-                    return fail_verify(has_json, error_mode, in err.as_slice());
+                    return fail_verify(has_json, has_extract, in err.as_slice());
                 }
                 has_theorem = true;
                 i = i +% 1;
@@ -896,7 +856,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
                     err.extend(in arg_text);
                     err.extend(in " requires Function=Theorem".as_bytes());
-                    return fail_verify(has_json, error_mode, in err.as_slice());
+                    return fail_verify(has_json, has_extract, in err.as_slice());
                 }
                 let binding_buf = arg(in args, i);
                 let binding = binding_buf.as_slice();
@@ -911,14 +871,14 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
                     err.extend(in arg_text);
                     err.extend(in " requires Function=Theorem".as_bytes());
-                    return fail_verify(has_json, error_mode, in err.as_slice());
+                    return fail_verify(has_json, has_extract, in err.as_slice());
                 }
                 let func = binding[0..eq_idx];
                 let theorem_name = binding[(eq_idx +% 1)..binding.len()];
                 if !name_valid(in func) || contains_dot(in func) || !name_valid(in theorem_name) {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "invalid contract proof binding".as_bytes(),
                     );
                 }
@@ -932,7 +892,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if duplicate {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "duplicate contract proof binding".as_bytes(),
                     );
                 }
@@ -950,7 +910,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if i >= n {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "--allow-axiom requires a name".as_bytes(),
                     );
                 }
@@ -958,13 +918,13 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 let lean_name = name_buf.as_slice();
                 if !name_valid(in lean_name) {
                     let err = quoted_argument(in "invalid axiom name '", in lean_name);
-                    return fail_verify(has_json, error_mode, in err.as_slice());
+                    return fail_verify(has_json, has_extract, in err.as_slice());
                 }
                 if forbidden_axiom(in lean_name) {
                     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
                     err.extend(in lean_name);
                     err.extend(in " cannot be allowed by the audit policy".as_bytes());
-                    return fail_verify(has_json, error_mode, in err.as_slice());
+                    return fail_verify(has_json, has_extract, in err.as_slice());
                 }
                 if !allowed_contract_axiom(in lean_name) {
                     has_disallowed_contract_axiom = true;
@@ -977,7 +937,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if has_olean_store {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "duplicate --olean-store".as_bytes(),
                     );
                 }
@@ -985,7 +945,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if i >= n {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "--olean-store requires a path".as_bytes(),
                     );
                 }
@@ -994,7 +954,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if store_path.is_empty() || store_path.len() > MAX_PATH_BYTES {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "invalid --olean-store path".as_bytes(),
                     );
                 }
@@ -1055,13 +1015,13 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
             }
             if eq(in arg_text, in "--lean") {
                 if has_lean {
-                    return fail_verify(has_json, error_mode, in "duplicate --lean".as_bytes());
+                    return fail_verify(has_json, has_extract, in "duplicate --lean".as_bytes());
                 }
                 i = i +% 1;
                 if i >= n {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "--lean requires a path".as_bytes(),
                     );
                 }
@@ -1070,7 +1030,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if lean_path.is_empty() || lean_path.len() > MAX_PATH_BYTES {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "invalid Lean executable path".as_bytes(),
                     );
                 }
@@ -1080,13 +1040,13 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
             }
             if eq(in arg_text, in "--timeout") {
                 if has_timeout {
-                    return fail_verify(has_json, error_mode, in "duplicate --timeout".as_bytes());
+                    return fail_verify(has_json, has_extract, in "duplicate --timeout".as_bytes());
                 }
                 i = i +% 1;
                 if i >= n {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "--timeout requires seconds".as_bytes(),
                     );
                 }
@@ -1094,7 +1054,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
                 if !parse_timeout_seconds(in timeout_buf.as_slice()) {
                     return fail_verify(
                         has_json,
-                        error_mode,
+                        has_extract,
                         in "--timeout must be between 1 and 300 seconds".as_bytes(),
                     );
                 }
@@ -1110,7 +1070,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
             if !arg_text.is_empty() && byte_at(in arg_text, 0) == Ascii::Dash {
                 return fail_verify(
                     has_json,
-                    error_mode,
+                    has_extract,
                     in "unknown verification option".as_bytes(),
                 );
             }
@@ -1118,20 +1078,13 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
         if arg_text.len() > MAX_PATH_BYTES || has_source {
             return fail_verify(
                 has_json,
-                error_mode,
+                has_extract,
                 in "verify accepts one bounded source path".as_bytes(),
             );
         }
         has_source = true;
         source_index = i;
         i = i +% 1;
-    }
-    if chrono && (format || extract || has_prepass_ms || stable || !policy.pins.is_empty()) {
-        return fail_verify(
-            has_json,
-            error_mode,
-            in "--chrono requires a separate model verification".as_bytes(),
-        );
     }
     if stable && (format || extract) {
         return fail(in "--check-stability requires native verification".as_bytes());
@@ -1145,11 +1098,11 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
     if format && extract {
         return fail_verify(
             has_json,
-            error_mode,
+            has_extract,
             in "--format and --extract cannot be combined".as_bytes(),
         );
     }
-    if !format && !extract && !chrono {
+    if !format && !extract {
         if !has_source {
             return fail(in "verify requires a source file".as_bytes());
         }
@@ -1167,12 +1120,12 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
         let path = arg(in args, source_index);
         return run_native_check(in path.as_slice(), json, stable, prepass_ms, inout policy);
     }
-    if (format || chrono)
+    if format
         && (has_proofs || has_theorem || has_contract || has_allowed_axiom || has_olean_store)
     {
         return fail_verify(
             has_json,
-            error_mode,
+            has_extract,
             in "--proofs, --theorem, --contract-proof, --contract-witness, --allow-axiom, and --olean-store require --extract"
                 .as_bytes(),
         );
@@ -1180,7 +1133,7 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
     if has_contract && has_disallowed_contract_axiom {
         return fail_verify(
             has_json,
-            error_mode,
+            has_extract,
             in "explicit contract admission only permits propext, Classical.choice, and Quot.sound"
                 .as_bytes(),
         );
@@ -1188,15 +1141,15 @@ pub fn run_verify_with_alias(in args: Args, inout alias: Option[u64]) -> i64
     if json && emit_lean {
         return fail_verify(
             has_json,
-            error_mode,
+            has_extract,
             in "--json and --emit-lean cannot be combined".as_bytes(),
         );
     }
-    if !has_source && !chrono {
-        return fail_verify(has_json, error_mode, in "verify requires a source file".as_bytes());
+    if !has_source {
+        return fail_verify(has_json, has_extract, in "verify requires a source file".as_bytes());
     }
-    if format || chrono {
-        return run_model_check(in args, n, chrono);
+    if format {
+        return run_format_check(in args, n);
     }
     delegate()
 }

@@ -171,12 +171,11 @@ use @vesper/forge-engine::policy::{checked_regions, package_policy, timer_declar
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
-use @vesper/run::{RUN_DECLINED, RUN_ERROR, RUN_OK};
+use @vesper/run::{RUN_DECLINED, RUN_OK};
 use @vesper/run-input::{
     lowered_entry_error,
     lowered_jit_entry_error,
     run_checked,
-    run_checked_chrono,
     run_checked_observed,
 };
 use self::check::{CH_LF, report_text};
@@ -369,8 +368,6 @@ pub struct HostSession {
     // (`dh_run_observed`): the live obligations as a JSON array, and whether
     // it stopped tracking at a limit.
     observed: ChunkSeq[u8],
-    observed_history: ChunkSeq[u8],
-    observed_interrupted: bool,
     observed_truncated: bool,
     // The name a `.vsys` package's check is reported under, when the graph
     // that holds it is gone (`dh_retry_session`).
@@ -420,8 +417,6 @@ pub fn host_session_new() -> HostSession {
         first: ChunkSeq::new[u8](),
         explain: false,
         observed: ChunkSeq::new[u8](),
-        observed_history: ChunkSeq::new[u8](),
-        observed_interrupted: false,
         observed_truncated: false,
         package_name: ChunkSeq::new[u8](),
         overlays: ChunkSeq::new[u8](),
@@ -2076,7 +2071,7 @@ fn public_names(in parsed: Ast) -> ChunkSeq[u8] {
 pub const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, true, false, ObservationMode::Off)
+    run_program_with(inout s, true, false, false)
 }
 
 // Whether `step_run` failed by declining a program with `dyn` objects. The CLI
@@ -2128,25 +2123,20 @@ pub fn dh_writes_objects(in s: HostSession) -> bool {
 // with the answer's text in the session's text, or the pass's failure. The
 // script launcher (`vesper script.ves`) exits with the entry's value.
 pub fn dh_run_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false, false, ObservationMode::Off)
+    run_program_with(inout s, false, false, false)
 }
 
 // `dh_run_value` with the resource observer on: what it saw is `dh_observed`
 // and `dh_observed_truncated` after a run that is `Done`.
 pub fn dh_run_observed(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false, false, ObservationMode::Top)
-}
-
-pub fn dh_run_chrono(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    s.observed_interrupted = false;
-    run_program_with(inout s, false, false, ObservationMode::Chrono)
+    run_program_with(inout s, false, false, true)
 }
 
 // `dh_run_value` of a program whose world the collector gives and leaves no
 // effect unhandled in a signature; any other program is `NOT_YET`. A script
 // with dependencies runs here: its capability ceiling excludes effects.
 pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false, true, ObservationMode::Off)
+    run_program_with(inout s, false, true, false)
 }
 
 // A package can need Pact through an imported conformance or bounded
@@ -2309,15 +2299,9 @@ fn hole_module(in s: HostSession) -> Option[(String, Ast)] {
     }
 }
 
-copy enum ObservationMode {
-    Off,
-    Top,
-    Chrono,
-}
-
 // Optimization never makes a program unsupported: a run which declines the
 // rewritten module before evaluating it is repeated with the module as written.
-fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: ObservationMode) -> i64
+fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
     eff [Ffi[StdFs]] {
     let answer = run_program_once(inout s, print, pure, observe);
     // An evaluation which declines has `RUN_DECLINED_PREFIX` instead, and is
@@ -2336,7 +2320,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: Obse
     written
 }
 
-fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: ObservationMode) -> i64
+fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
     eff [Ffi[StdFs]] {
     let elaborated = if pure {
         Option::None
@@ -2445,18 +2429,10 @@ fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: Obse
             return PASS_FAILED;
         }
     }
-    if observe != ObservationMode::Off {
-        let answer = if observe == ObservationMode::Chrono {
-            run_checked_chrono(inout l, in entry.as_str(), s.fuel)
-        } else {
-            run_checked_observed(in text.as_str(), inout l, in entry.as_str(), s.fuel)
-        };
+    if observe {
+        let answer = run_checked_observed(in text.as_str(), inout l, in entry.as_str(), s.fuel);
         s.observed.clear();
         s.observed.extend(in answer.obligations.as_slice());
-        s.observed_history = answer.history;
-        s.observed_interrupted = observe == ObservationMode::Chrono
-            && answer.status == RUN_ERROR
-            && s.observed_history.len() > "[]".as_bytes().len();
         s.observed_truncated = answer.truncated;
         return finish_run(inout s, print, answer.status, in answer.message.as_slice());
     }
@@ -2560,16 +2536,6 @@ pub fn dh_observed(in s: HostSession) -> ChunkSeq[u8] {
 // Whether the observer of the last observed run stopped tracking at a limit.
 pub fn dh_observed_truncated(in s: HostSession) -> bool {
     s.observed_truncated
-}
-
-// A failed evaluation can leave a nonempty prefix for post-mortem replay.
-// Failures before execution and evaluator declines have no such prefix.
-pub fn dh_observed_interrupted(in s: HostSession) -> bool {
-    s.observed_interrupted
-}
-
-pub fn dh_append_history(in s: HostSession, inout document: ChunkSeq[u8]) {
-    document.extend(in s.observed_history.as_slice());
 }
 
 // The session's text.
@@ -4799,24 +4765,7 @@ fn push_domains(in body: Slice[u8], inout domains: ChunkSeq[ChunkSeq[u8]]) {
 }
 
 // `check_libraries` for `vesper build`.
-pub fn dh_check_libraries(
-    inout s.{
-        refused,
-        retry_package_check,
-        typer_check,
-        explain,
-        text,
-        count,
-        diagnostic_dawn,
-        fields,
-        graph,
-        json,
-        merged,
-        quiet,
-        vsys_target,
-        pairs
-    }: HostSession
-) -> i64 eff [Ffi[StdFs]] {
+pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     check_libraries(inout s, false)
 }
 

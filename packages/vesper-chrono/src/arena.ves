@@ -1,19 +1,7 @@
-// VirtualArena copy-on-write shard checkpoints (§23.1).
-use @vesper-std/hash::blake3::{Blake3, blake3, blake3_preallocated, digest_bytes};
-use @vesper/chrono-arena::{commit_epoch, copy_arena_range, valid_ids};
-use @vesper/chrono-bundle::redact::{
-    ArenaLayout,
-    RedactionPolicy,
-    SHARD_ID_BYTES as ID_BYTES,
-    new_policy,
-    visibility,
-};
-use @vesper/chrono-bundle::ring::capture_sharded_snapshot;
-use self::replay::{ReplayBundle, snapshot_range_redacted};
-use self::session::ReplaySession;
-use self::timeline::nearest_snapshot;
+// VirtualArena copy-on-write shard checkpoints (§31.1 item 2).
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use self::wire::digest_bytes as digest_size;
-use super::ring::FlightRecorder;
+use super::ring::{FlightRecorder, capture_snapshot};
 
 // ArenaError codes:
 // 0 = Ok
@@ -28,25 +16,6 @@ use super::ring::FlightRecorder;
 // 9 = TrailingBytes
 // 10 = RecordError
 // 11 = NoKeyframe
-// 12 = Redacted
-// 13 = SizeLimit
-
-const BAD_GEOMETRY: u32 = 1;
-const MAX_SHARDS: u64 = 0xffff_ffff;
-const INVALID_SHARD: u32 = 8;
-const EPOCH_MISMATCH: u32 = 4;
-const RECORD_ERROR: u32 = 10;
-const NO_KEYFRAME: u32 = 11;
-const REDACTED: u32 = 12;
-const SIZE_LIMIT: u32 = 13;
-const DELTA_MAGIC: u64 = 0x0200_414e_4552_4156; // VARENA, NUL, version 2.
-const EPOCH_AT: u64 = 8;
-const LENGTH_AT: u64 = 16;
-const SHARD_LENGTH_AT: u64 = 24;
-const KEYFRAME_AT: u64 = 28;
-const COUNT_AT: u64 = 32;
-const DELTA_HEADER: u64 = 36;
-const LAST_EPOCH: u64 = 0xffff_ffff_ffff_ffff;
 
 pub use @vesper/chrono-arena::{
     ArenaStats,
@@ -70,7 +39,15 @@ pub use @vesper/chrono-bundle::bundle::{push_u32_le, push_u64_le, read_u32_le, r
 
 pub fn encode_delta(in d: ArenaDelta) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
-    push_u64_le(inout r#out, DELTA_MAGIC);
+    // ARENA_DELTA_MAGIC = b"VARENA\0\x02"
+    r#out.push(86);
+    r#out.push(65);
+    r#out.push(82);
+    r#out.push(69);
+    r#out.push(78);
+    r#out.push(65);
+    r#out.push(0);
+    r#out.push(2);
     push_u64_le(inout r#out, d.epoch);
     push_u64_le(inout r#out, d.len);
     push_u32_le(inout r#out, d.shard_len);
@@ -115,12 +92,20 @@ pub fn body_matches(in bytes: Slice[u8], len: u64) -> bool {
 }
 
 pub fn decode_delta(in bytes: Slice[u8], max_shards: u64) -> Result[ArenaDelta, u32] {
-    let header_len = DELTA_HEADER;
+    let header_len: u64 = 36;
     let digest_len = digest_size();
     if bytes.len() < (header_len +% digest_len) {
         return Result::Err(5);
     }
-    if read_u64_le(in bytes, 0) != DELTA_MAGIC {
+    if byte_at(in bytes, 0) != 86
+        || byte_at(in bytes, 1) != 65
+        || byte_at(in bytes, 2) != 82
+        || byte_at(in bytes, 3) != 69
+        || byte_at(in bytes, 4) != 78
+        || byte_at(in bytes, 5) != 65
+        || byte_at(in bytes, 6) != 0
+        || byte_at(in bytes, 7) != 2
+    {
         return Result::Err(6);
     }
     let body_len = (bytes.len() -% digest_len);
@@ -136,24 +121,24 @@ fn decode_delta_body(
     header_len: u64,
 ) -> Result[ArenaDelta, u32] {
     let body_len = bs.len();
-    let epoch = read_u64_le(in bs, EPOCH_AT);
-    let len = read_u64_le(in bs, LENGTH_AT);
-    let shard_len = read_u32_le(in bs, SHARD_LENGTH_AT);
-    let kf_raw = read_u32_le(in bs, KEYFRAME_AT);
+    let epoch = read_u64_le(in bs, 8);
+    let len = read_u64_le(in bs, 16);
+    let shard_len = read_u32_le(in bs, 24);
+    let kf_raw = read_u32_le(in bs, 28);
     if kf_raw > 1 {
         return Result::Err(6);
     }
     let keyframe = kf_raw == 1;
-    let count = widen_u64(read_u32_le(in bs, COUNT_AT));
+    let count = widen_u64(read_u32_le(in bs, 32));
     let slen = widen_u64(shard_len);
-    if !is_power_of_two(slen) || slen < MIN_SHARD_LEN || slen > MAX_SHARD_LEN || len == 0 {
+    if !is_power_of_two(slen) || slen < 64 || slen > 1048576 || len == 0 {
         return Result::Err(1);
     }
     let total = div_ceil_u64(len, slen);
     if count > max_shards || count > total || (keyframe && count != total) {
         return Result::Err(8);
     }
-    let entry = ID_BYTES +% slen;
+    let entry = 4 +% slen;
     let expected = header_len +% (count *% entry);
     if body_len < expected {
         return Result::Err(5);
@@ -161,17 +146,38 @@ fn decode_delta_body(
     if body_len > expected {
         return Result::Err(9);
     }
-    let mut ids = ChunkSeq::with_capacity[u32](count);
-    for k in 0..count {
-        ids.push(read_u32_le(in bs, header_len +% k *% entry));
-    }
-    if !valid_ids(in ids.as_slice(), total) {
-        return Result::Err(INVALID_SHARD);
-    }
-    let mut sbytes = ChunkSeq::with_capacity[u8](count *% slen);
-    for k in 0..count {
-        let at = header_len +% (k *% entry) +% ID_BYTES;
-        sbytes.extend(in bs[at..at +% slen]);
+    let mut ids: ChunkSeq[u32] = ChunkSeq::new();
+    let mut sbytes: ChunkSeq[u8] = ChunkSeq::new();
+    let mut k: u64 = 0;
+    loop {
+        if k >= count {
+            break;
+        }
+        let at = header_len +% (k *% entry);
+        let idx = read_u32_le(in bs, at);
+        if widen_u64(idx) >= total {
+            return Result::Err(8);
+        }
+        let mut si: u64 = 0;
+        loop {
+            if si >= ids.len() {
+                break;
+            }
+            if u32_at_seq(in ids.as_slice(), si) == idx {
+                return Result::Err(8);
+            }
+            si = si +% 1;
+        }
+        ids.push(idx);
+        let mut j: u64 = 0;
+        loop {
+            if j >= slen {
+                break;
+            }
+            sbytes.push(byte_at(in bs, at +% 4 +% j));
+            j = j +% 1;
+        }
+        k = k +% 1;
     }
     Result::Ok(ArenaDelta { keyframe, epoch, len, shard_len, shard_ids: ids, shard_bytes: sbytes })
 }
@@ -208,16 +214,6 @@ test {
     }
 }
 
-// Both mapped and portable arenas carry logical offsets. The bytes
-// following a shard ID belong to that shard, even in a sparse delta.
-pub fn delta_layout(in delta: ArenaDelta) -> ArenaLayout {
-    ArenaLayout {
-        prefix: DELTA_HEADER,
-        width: widen_u64(delta.shard_len),
-        count: delta.shard_ids.len(),
-    }
-}
-
 pub fn capture_arena_epoch(
     inout recorder.{
         buf,
@@ -243,7 +239,7 @@ pub fn capture_arena_epoch(
     keyframe_every: u64,
 ) -> Result[u32, u32] {
     if keyframe_every == 0 {
-        return Result::Err(NO_KEYFRAME);
+        return Result::Err(11);
     }
     let (_, rem) = div_rem_u64(if cp.epoch == 0 { 0 } else { (cp.epoch -% 1) }, keyframe_every);
     let img = if rem == 0 {
@@ -252,361 +248,8 @@ pub fn capture_arena_epoch(
         checkpoint_delta(in cp)
     };
     let encoded = encode_delta(in img);
-    let layout = delta_layout(in img);
-    match capture_sharded_snapshot(inout recorder, time_ns, in encoded.as_slice(), layout) {
+    match capture_snapshot(inout recorder, time_ns, in encoded.as_slice()) {
         Result::Ok(ep) => Result::Ok(ep),
-        Result::Err(_) => Result::Err(RECORD_ERROR),
-    }
-}
-
-// Reusable per-shard storage. The capture path copies no clean pages
-// between keyframes. It leaves dirty bits set on every failed admission.
-pub struct EpochBuffer {
-    pub bytes: ChunkSeq[u8],
-    hasher: Blake3,
-}
-
-pub fn new_epoch_buffer(capacity: u64) -> EpochBuffer {
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.resize(capacity, 0);
-    EpochBuffer { bytes, hasher: blake3_preallocated() }
-}
-
-pub fn yield_layout(in arena: ShardArena, keyframe_every: u64) -> ArenaLayout {
-    let full = keyframe_every != 0 && arena.epoch % keyframe_every == 0;
-    let count = if full {
-        arena.shard_count
-    } else {
-        arena.dirty_list.len()
-    };
-    ArenaLayout { prefix: DELTA_HEADER, width: arena.shard_len, count }
-}
-
-pub fn encode_yield(
-    in arena: ShardArena,
-    keyframe_every: u64,
-    inout scratch: EpochBuffer,
-) -> Result[u64, u32] {
-    let policy = new_policy();
-    encode_protected_yield(in arena, keyframe_every, inout scratch, in policy)
-}
-
-// The same byte layout and digest cover a portable shard and a locally
-// mapped region. Only the source of a visible byte range differs.
-pub copy struct PageEpoch {
-    pub len: u64,
-    pub width: u64,
-    pub epoch: u64,
-    pub keyframe: bool,
-}
-
-pub copy struct EncodedEpoch {
-    pub len: u64,
-    pub layout: ArenaLayout,
-}
-
-pub fn arena_epoch(in arena: ShardArena, keyframe_every: u64) -> Result[PageEpoch, u32] {
-    if keyframe_every == 0 {
-        return Result::Err(NO_KEYFRAME);
-    }
-    Result::Ok(PageEpoch {
-        len: arena.len,
-        width: arena.shard_len,
-        epoch: arena.epoch,
-        keyframe: arena.epoch % keyframe_every == 0,
-    })
-}
-
-// Construct the wire header and traverse the exact same ranges for
-// portable and mapped arenas. The cursor emits only unmasked reads.
-pub struct PageWriter {
-    full: bool,
-    layout: ArenaLayout,
-    shards: u64,
-    index: u64,
-    at: u64,
-    pos: u64,
-    end: u64,
-}
-
-pub copy struct PageRun {
-    pub offset: u64,
-    pub start: u64,
-    pub end: u64,
-}
-
-pub fn begin_pages(
-    shape: PageEpoch,
-    in dirty: Slice[u32],
-    inout scratch.{bytes}: EpochBuffer,
-) -> Result[PageWriter, u32] {
-    if shape.epoch == LAST_EPOCH {
-        return Result::Err(EPOCH_MISMATCH);
-    }
-    let width = shape.width;
-    if shape.len == 0 || width < MIN_SHARD_LEN || width > MAX_SHARD_LEN || !is_power_of_two(width) {
-        return Result::Err(BAD_GEOMETRY);
-    }
-    let shards = wrapping_shr_u64(shape.len -% 1, trailing_zeros_u64(width)) +% 1;
-    let full = shape.keyframe;
-    let count = if full { shards } else { dirty.len() };
-    if shards > MAX_SHARDS || count > shards {
-        return Result::Err(BAD_GEOMETRY);
-    }
-    let body = DELTA_HEADER +% count *% (ID_BYTES +% width);
-    let size = body +% digest_size();
-    if size > scratch.bytes.len() {
-        return Result::Err(SIZE_LIMIT);
-    }
-    scratch.bytes.try_write_u64_le(0, DELTA_MAGIC);
-    scratch.bytes.try_write_u64_le(EPOCH_AT, shape.epoch +% 1);
-    scratch.bytes.try_write_u64_le(LENGTH_AT, shape.len);
-    scratch.bytes.try_write_u32_le(SHARD_LENGTH_AT, wrapping_u32(width));
-    scratch.bytes.try_write_u32_le(KEYFRAME_AT, if full { 1 } else { 0 });
-    scratch.bytes.try_write_u32_le(COUNT_AT, wrapping_u32(count));
-    let layout = ArenaLayout { prefix: DELTA_HEADER, width, count };
-    Result::Ok(PageWriter { full, layout, shards, index: 0, at: DELTA_HEADER, pos: 0, end: 0 })
-}
-
-// Supply the same dirty set and buffer from begin_pages until completion.
-// Masked runs are overwritten even when reusing an old scratch buffer.
-pub fn next_page_run(
-    inout writer.{at, end, full, index, layout.count, layout.width, pos, shards}: PageWriter,
-    in dirty: Slice[u32],
-    inout scratch.{bytes}: EpochBuffer,
-    in policy: RedactionPolicy,
-) -> Result[Option[PageRun], u32] {
-    loop {
-        if writer.pos == writer.end {
-            if writer.index == writer.layout.count {
-                return Result::Ok(Option::None);
-            }
-            let id = if writer.full {
-                writer.index
-            } else {
-                widen_u64(dirty.try_get(writer.index).unwrap_or(wrapping_u32(MAX_SHARDS)))
-            };
-            if id >= writer.shards || !scratch.bytes.try_write_u32_le(writer.at, wrapping_u32(id)) {
-                return Result::Err(INVALID_SHARD);
-            }
-            writer.index = writer.index +% 1;
-            writer.at = writer.at +% ID_BYTES;
-            writer.pos = id *% writer.layout.width;
-            writer.end = writer.pos +% writer.layout.width;
-        }
-        let pos = writer.pos;
-        let (visible, next) = visibility(in policy, true, 0, 0, pos, writer.end);
-        let start = writer.at;
-        writer.at = start +% (next -% pos);
-        if writer.at > scratch.bytes.len() {
-            return Result::Err(SIZE_LIMIT);
-        }
-        writer.pos = next;
-        if visible {
-            return Result::Ok(Option::Some(PageRun { offset: pos, start, end: writer.at }));
-        }
-        for k in start..writer.at {
-            scratch.bytes.try_set(k, 0);
-        }
-    }
-}
-
-pub fn finish_pages(
-    sink writer: PageWriter,
-    inout scratch: EpochBuffer,
-) -> Result[EncodedEpoch, u32] {
-    let layout = writer.layout;
-    let body = DELTA_HEADER +% layout.count *% (ID_BYTES +% layout.width);
-    let size = body +% digest_size();
-    if body != writer.at || size > scratch.bytes.len() {
-        return Result::Err(SIZE_LIMIT);
-    }
-    scratch.hasher.update(in scratch.bytes[0..body]);
-    if !scratch.hasher.finalize_reset_into(inout scratch.bytes[body..size]) {
-        return Result::Err(SIZE_LIMIT);
-    }
-    Result::Ok(EncodedEpoch { len: size, layout })
-}
-
-pub fn encode_protected_yield(
-    in arena: ShardArena,
-    keyframe_every: u64,
-    inout scratch: EpochBuffer,
-    in policy: RedactionPolicy,
-) -> Result[u64, u32] {
-    let shape = arena_epoch(in arena, keyframe_every)?;
-    let dirty = arena.dirty_list.as_slice();
-    let mut writer = begin_pages(shape, in dirty, inout scratch)?;
-    loop {
-        let next = next_page_run(inout writer, in dirty, inout scratch, in policy)?;
-        let Option::Some(run) = next else {
-            break;
-        };
-        if !copy_arena_range(in arena, run.offset, inout scratch.bytes[run.start..run.end]) {
-            return Result::Err(INVALID_SHARD);
-        }
-    }
-    let encoded = finish_pages(sink writer, inout scratch)?;
-    Result::Ok(encoded.len)
-}
-
-pub fn capture_incremental(
-    inout recorder.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        config.snapshot_image_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_epoch,
-        next_seq,
-        next_snapshot_slot,
-        slot_head,
-        slot_len,
-        slots,
-        snapshot_buf,
-        snapshots,
-        tail
-    }: FlightRecorder,
-    inout arena: ShardArena,
-    time_ns: u64,
-    keyframe_every: u64,
-    inout scratch: EpochBuffer,
-) -> Result[u32, u32] {
-    let len = encode_yield(in arena, keyframe_every, inout scratch)?;
-    let layout = yield_layout(in arena, keyframe_every);
-    match capture_sharded_snapshot(inout recorder, time_ns, in scratch.bytes[0..len], layout) {
-        Result::Ok(epoch) => {
-            commit_epoch(inout arena);
-            Result::Ok(epoch)
-        },
-        Result::Err(_) => Result::Err(RECORD_ERROR),
-    }
-}
-
-pub struct RestoredArena {
-    pub arena: ShardArena,
-    pub snapshot_epoch: u32,
-    pub start_seq: u64,
-}
-
-// Walk back only as far as the closest full image. The keyframe flag
-// chooses the candidate, then decode_delta verifies each digest, shape
-// and set of shard IDs before any bytes are used.
-fn keyframe_at(in bundle: ReplayBundle, last: u64) -> Result[u64, u32] {
-    let end = match bundle.snapshots.try_get(last) {
-        Option::Some(image) => image.epoch_id,
-        Option::None => return Result::Err(NO_KEYFRAME),
-    };
-    let mut at = last;
-    loop {
-        match bundle.snapshots.try_get(at) {
-            Option::Some(image) => {
-                let key = image.image.try_read_u32_le(KEYFRAME_AT) == Option::Some(1);
-                if key || at == 0 {
-                    // Epoch order is authenticated. Inspect the masks once
-                    // for this whole chain, including a hidden keyframe.
-                    if snapshot_range_redacted(
-                        in bundle.redactions.as_slice(),
-                        image.epoch_id,
-                        end,
-                    ) {
-                        return Result::Err(REDACTED);
-                    }
-                    if key {
-                        return Result::Ok(at);
-                    }
-                    return Result::Err(NO_KEYFRAME);
-                }
-            },
-            Option::None => return Result::Err(NO_KEYFRAME),
-        }
-        at = at -% 1;
-    }
-}
-
-fn image_delta(in b: ReplayBundle, at: u64, limit: u64) -> Result[ArenaDelta, u32] {
-    match b.snapshots.try_get(at) {
-        Option::Some(image) => {
-            if image.image.try_read_u64_le(LENGTH_AT).unwrap_or(0) > limit {
-                return Result::Err(SIZE_LIMIT);
-            }
-            let max_shards = div_ceil_u64(limit, MIN_SHARD_LEN);
-            let delta = decode_delta(in image.image.as_slice(), max_shards)?;
-            if delta.epoch == 0 {
-                return Result::Err(EPOCH_MISMATCH);
-            }
-            Result::Ok(delta)
-        },
-        Option::None => Result::Err(NO_KEYFRAME),
-    }
-}
-
-fn install(
-    inout arena.{
-        data,
-        dirty,
-        dirty_list,
-        epoch,
-        len,
-        shard_count,
-        shard_len,
-        shared,
-        stats.checkpoints,
-        stats.shard_copies,
-        stats.shards_dirtied
-    }: ShardArena,
-    in delta: ArenaDelta,
-) -> Result[Unit, u32] {
-    let code = apply_delta(in delta, inout arena);
-    if code != 0 {
-        return Result::Err(code);
-    }
-    commit_epoch(inout arena);
-    Result::Ok(())
-}
-
-// Build a fresh arena so even a bad final delta cannot partially change a
-// live worker. The caller resumes the effect tape immediately after this
-// marker. Snapshot epochs and arena epochs have independent counters.
-pub fn restore_at(
-    in session: ReplaySession,
-    target: u64,
-    max_arena_bytes: u64,
-) -> Result[RestoredArena, u32] {
-    if target >= session.index.bundle.next_seq {
-        return Result::Err(EPOCH_MISMATCH);
-    }
-    let Option::Some(snapshot) = nearest_snapshot(in session.index.timeline, target) else {
-        return Result::Err(NO_KEYFRAME);
-    };
-    restore_indexed(in session.index.bundle, snapshot.arena_cow_offset, max_arena_bytes)
-}
-
-pub fn restore_indexed(
-    in bundle: ReplayBundle,
-    end: u64,
-    max_arena_bytes: u64,
-) -> Result[RestoredArena, u32] {
-    let first = keyframe_at(in bundle, end)?;
-    let key = image_delta(in bundle, first, max_arena_bytes)?;
-    if !key.keyframe {
-        return Result::Err(NO_KEYFRAME);
-    }
-    let mut arena = new_arena(key.len, widen_u64(key.shard_len))?;
-    install(inout arena, in key)?;
-    for i in first +% 1..end +% 1 {
-        let delta = image_delta(in bundle, i, max_arena_bytes)?;
-        install(inout arena, in delta)?;
-    }
-    match bundle.snapshots.try_get(end) {
-        Option::Some(image) => Result::Ok(RestoredArena {
-            arena,
-            snapshot_epoch: image.epoch_id,
-            start_seq: image.start_lamport_seq,
-        }),
-        Option::None => Result::Err(NO_KEYFRAME),
+        Result::Err(_) => Result::Err(10),
     }
 }

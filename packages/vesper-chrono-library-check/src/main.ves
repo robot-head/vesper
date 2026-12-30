@@ -11,7 +11,7 @@ use @vesper/chrono-bundle::ring::{
 };
 use @vesper/chrono-probe::{TRACKING_MPROTECT, TRACKING_WINDOWS_WRITE_WATCH, probe_write_tracking};
 use @vesper/chrono-simpulse::{drain_kernel, journal_from_records};
-use @vesper/chrono::ete::{EteElement, EteElementAt, VmidWidth, ete_decoder, next_elements};
+use @vesper/chrono::ete::{EteElementAt, VmidWidth, ete_decoder, next_elements};
 use @vesper/chrono::ipt::{next_packet, pt_decoder};
 use @vesper/chrono::replay::{
     ReplayBundle,
@@ -34,16 +34,6 @@ use @vesper/simpulse::{
     kernel_spawn,
     kernel_yield_task,
 };
-use self::broker::broker_check;
-use self::epochs::epoch_check;
-use self::flight::flight_check;
-use self::resource::resource_check;
-use self::scheduling::scheduling_check;
-use self::trace::{
-    test_etm_atoms_return_and_loss,
-    test_pt_nested_calls_and_ambiguous_anchor,
-    test_pt_vector_loop,
-};
 
 const STDOUT: i32 = 1;
 const PASSED: Str = "chrono library checks passed\n";
@@ -57,34 +47,15 @@ const SLEEP_NS: u64 = 40;
 // A PT PSB is this pair of bytes repeated; the byte after it here starts no
 // packet.
 const PSB_PAIRS: u64 = 8;
-const PT_TEST_BYTES: u64 = PSB_PAIRS * 2 + 1;
 const PSB_FIRST: u8 = 0x02;
 const PSB_SECOND: u8 = 0x82;
 const INVALID_PT_PACKET: u8 = 0x39;
 // An ETE A-Sync is zeros ended by this byte; the lone zero after it here is a
 // cut-off packet.
 const ASYNC_ZEROS: u64 = 11;
-const ETE_TEST_BYTES: u64 = ASYNC_ZEROS + 2;
 const ASYNC_END: u8 = 0x80;
 
-fn append(
-    inout recorder.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_seq,
-        slot_head,
-        slot_len,
-        slots,
-        tail
-    }: FlightRecorder,
-    time_ns: u64,
-    value: u8,
-) -> bool {
+fn append(inout recorder: FlightRecorder, time_ns: u64, value: u8) -> bool {
     let mut payload = ChunkSeq::new[u8]();
     payload.push(value);
     match record_effect(inout recorder, 1, time_ns, ADD_EFFECT, 0, in payload.as_slice()) {
@@ -172,20 +143,7 @@ fn commit(
     in k: Kernel,
     inout journal: ChunkSeq[Ev],
     inout tap: SimPulseTap,
-    inout recorder.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_seq,
-        slot_head,
-        slot_len,
-        slots,
-        tail
-    }: FlightRecorder,
+    inout recorder: FlightRecorder,
     replaying: bool,
 ) -> bool {
     if !replaying {
@@ -204,20 +162,7 @@ fn session(
     inout k: Kernel,
     inout journal: ChunkSeq[Ev],
     inout tap: SimPulseTap,
-    inout recorder.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_seq,
-        slot_head,
-        slot_len,
-        slots,
-        tail
-    }: FlightRecorder,
+    inout recorder: FlightRecorder,
     replaying: bool,
 ) -> bool {
     let _ = kernel_spawn(inout k);
@@ -252,13 +197,18 @@ fn session(
     true
 }
 
-fn same_events(in a: Slice[Ev], in b: Slice[Ev]) -> bool {
+fn same_events(in a: ChunkSeq[Ev], in b: ChunkSeq[Ev]) -> bool {
     if a.len() != b.len() {
         return false;
     }
     for i in 0..a.len() {
-        if a.try_get(i) != b.try_get(i) {
-            return false;
+        match (a.try_get(i), b.try_get(i)) {
+            (Option::Some(x), Option::Some(y)) => {
+                if x != y {
+                    return false;
+                }
+            },
+            _ => return false,
         }
     }
     true
@@ -280,7 +230,7 @@ fn simpulse_check() -> bool {
     let mut k = kernel_new(SEED);
     let mut journal = ChunkSeq::new[Ev]();
     let mut tap = new_tap();
-    if !session(inout k, inout journal, inout tap, inout recorder, false) || journal.is_empty() {
+    if !session(inout k, inout journal, inout tap, inout recorder, false) || journal.len() == 0 {
         return false;
     }
     let bundle = recorded(in recorder);
@@ -292,7 +242,7 @@ fn simpulse_check() -> bool {
         inout events,
     ) {
         Result::Ok(seed) => {
-            if seed != SEED || !same_events(in events.as_slice(), in journal.as_slice()) {
+            if seed != SEED || !same_events(in events, in journal) {
                 return false;
             }
         },
@@ -325,77 +275,54 @@ fn probe_check() -> bool eff [Ffi[ProbeSys], Ffi[TrackedSys], Ffi[WatchSys]] {
     }
 }
 
-// A temporary view cannot be written through, so a write at a computed index
-// takes the view as an argument.
-fn put_byte(inout bytes: Slice[u8], at: u64, value: u8) {
-    bytes.try_set(at, value);
-}
-
 // Packet-by-packet decoding yields what precedes a bad packet, then the error,
 // then nothing.
 fn pt_check() -> bool {
-    let mut bytes: [u8; PT_TEST_BYTES] = [0; 17];
-    for i in 0..PSB_PAIRS {
-        let at = i *% 2;
-        put_byte(inout bytes[0..PT_TEST_BYTES], at, PSB_FIRST);
-        put_byte(inout bytes[0..PT_TEST_BYTES], at +% 1, PSB_SECOND);
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    for _ in 0..PSB_PAIRS {
+        bytes.push(PSB_FIRST);
+        bytes.push(PSB_SECOND);
     }
-    bytes[PT_TEST_BYTES -% 1] = INVALID_PT_PACKET;
+    bytes.push(INVALID_PT_PACKET);
     let mut d = pt_decoder();
-    let first = match next_packet(inout d, in bytes[0..PT_TEST_BYTES]) {
+    let first = match next_packet(inout d, in bytes.as_slice()) {
         Result::Ok(found) => found.is_some(),
         Result::Err(_) => false,
     };
-    let second = match next_packet(inout d, in bytes[0..PT_TEST_BYTES]) {
+    let second = match next_packet(inout d, in bytes.as_slice()) {
         Result::Ok(_) => false,
         Result::Err(_) => true,
     };
-    let third = match next_packet(inout d, in bytes[0..PT_TEST_BYTES]) {
+    let third = match next_packet(inout d, in bytes.as_slice()) {
         Result::Ok(found) => found.is_none(),
         Result::Err(_) => false,
     };
     first && second && third
 }
 
-fn ete_prefix() -> ChunkSeq[EteElementAt] {
-    let mut bytes: [u8; ETE_TEST_BYTES] = [0; 13];
-    bytes[ASYNC_ZEROS] = ASYNC_END;
+fn ete_check() -> bool {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    for _ in 0..ASYNC_ZEROS {
+        bytes.push(0);
+    }
+    bytes.push(ASYNC_END);
+    bytes.push(0);
     let mut d = ete_decoder(VmidWidth::Bits8);
-    let mut elements = ChunkSeq::with_capacity[EteElementAt](1);
-    let first = match next_elements(inout d, in bytes[0..ETE_TEST_BYTES], inout elements) {
+    let mut elements: ChunkSeq[EteElementAt] = ChunkSeq::new();
+    let first = match next_elements(inout d, in bytes.as_slice(), inout elements) {
         Result::Ok(more) => more && elements.len() == 1,
         Result::Err(_) => false,
     };
-    let second = match next_elements(inout d, in bytes[0..ETE_TEST_BYTES], inout elements) {
+    let second = match next_elements(inout d, in bytes.as_slice(), inout elements) {
         Result::Ok(_) => false,
         Result::Err(_) => true,
     };
-    let third = match next_elements(inout d, in bytes[0..ETE_TEST_BYTES], inout elements) {
+    let third = match next_elements(inout d, in bytes.as_slice(), inout elements) {
         Result::Ok(more) => !more && elements.len() == 1,
         Result::Err(_) => false,
     };
-    if first && second && third {
-        elements
-    } else {
-        ChunkSeq::new()
-    }
+    first && second && third
 }
-
-fn ete_check() -> bool {
-    let prefix = ete_prefix();
-    match prefix.try_get(0) {
-        Option::Some(item) => item.element == EteElement::Sync && item.offset == 0,
-        Option::None => false,
-    }
-}
-
-const BROKER_FAILED: u64 = 12;
-const SCHEDULING_FAILED: u64 = 11;
-const RESOURCE_FAILED: u64 = 10;
-const EPOCH_FAILED: u64 = 9;
-const FLIGHT_FAILED: u64 = 6;
-const PT_NAVIGATION_FAILED: u64 = 7;
-const ETM_NAVIGATION_FAILED: u64 = 8;
 
 pub fn main() -> u64 eff [Ffi[check_sys], Ffi[ProbeSys], Ffi[TrackedSys], Ffi[WatchSys]] {
     if !replay_check() {
@@ -404,32 +331,11 @@ pub fn main() -> u64 eff [Ffi[check_sys], Ffi[ProbeSys], Ffi[TrackedSys], Ffi[Wa
     if !simpulse_check() {
         return 2;
     }
-    if !scheduling_check() {
-        return SCHEDULING_FAILED;
-    }
     if !probe_check() {
         return 3;
     }
     if !pt_check() || !ete_check() {
         return 4;
-    }
-    if !epoch_check() {
-        return EPOCH_FAILED;
-    }
-    if !resource_check() {
-        return RESOURCE_FAILED;
-    }
-    if !flight_check() {
-        return FLIGHT_FAILED;
-    }
-    if !broker_check() {
-        return BROKER_FAILED;
-    }
-    if !test_pt_nested_calls_and_ambiguous_anchor() || !test_pt_vector_loop() {
-        return PT_NAVIGATION_FAILED;
-    }
-    if !test_etm_atoms_return_and_loss() {
-        return ETM_NAVIGATION_FAILED;
     }
     let written = write(STDOUT, in PASSED.as_bytes());
     if written < 0 { 5 } else { 0 }

@@ -14,16 +14,11 @@ use self::sys::chrono_perf_sys::{
     MAP_FAILED,
     MAP_SHARED,
     PERF_EVENT_IOC_DISABLE,
-    PERF_EVENT_IOC_ENABLE,
     PERF_FLAG_FD_CLOEXEC,
     PROT_READ_WRITE,
-    PTRACE_DETACH,
-    PTRACE_O_TRACEEXEC,
-    PTRACE_SEIZE,
     PerfAttr,
     SC_PAGESIZE,
     SYS_PERF_EVENT_OPEN,
-    TRACE_CLOCK_MASK,
     Word,
     get_bytes,
     get_word,
@@ -33,15 +28,12 @@ use self::sys::chrono_perf_sys::{
     linux_munmap,
     linux_open,
     linux_poll,
-    linux_ptrace,
     linux_read,
     linux_waitid,
     perf_event_open,
     put_word,
     ring_fence,
     sysconf,
-    trace_counter,
-    trace_counter_serial,
 };
 
 // `struct perf_event_attr`: its size (PERF_ATTR_SIZE_VER5) and the flag bits
@@ -64,11 +56,7 @@ const AUX_SIZE: u64 = 1080;
 // Data ring record types and the AUX record's truncation flag.
 const PERF_RECORD_LOST: u32 = 2;
 const PERF_RECORD_AUX: u32 = 11;
-const PERF_RECORD_LOST_SAMPLES: u32 = 13;
 const PERF_AUX_FLAG_TRUNCATED: u64 = 1;
-const PERF_AUX_FLAG_PARTIAL: u64 = 4;
-const PERF_AUX_FLAG_COLLISION: u64 = 8;
-const LOSS_FLAGS: u64 = PERF_AUX_FLAG_TRUNCATED | PERF_AUX_FLAG_PARTIAL | PERF_AUX_FLAG_COLLISION;
 // A record header: `type` (u32) at 0, `size` (u16) at bits 48..63 of the
 // first word; the AUX record's flags are the word at byte 24.
 const RECORD_HEADER_BYTES: u64 = 8;
@@ -227,31 +215,6 @@ fn read_named(in name: CStr, inout bytes: ChunkSeq[u8]) -> bool eff [Ffi[chrono_
     }
 }
 
-fn empty_info() -> ChildInfo {
-    ChildInfo {
-        signo: 0,
-        error: 0,
-        code: 0,
-        pad: 0,
-        pid: 0,
-        uid: 0,
-        status: 0,
-        align: 0,
-        utime: 0,
-        stime: 0,
-        tail0: 0,
-        tail1: 0,
-        tail2: 0,
-        tail3: 0,
-        tail4: 0,
-        tail5: 0,
-        tail6: 0,
-        tail7: 0,
-        tail8: 0,
-        tail9: 0,
-    }
-}
-
 // Observe this child only. WNOWAIT leaves status and process ownership
 // with the caller even if the last drain fails. A data-only record can
 // report a lost trace, so do not wait solely for AUX bytes.
@@ -260,7 +223,28 @@ pub fn perf_next(stage: Capture, pid: u32) -> CapturePoll eff [Ffi[chrono_perf_s
         return CapturePoll::WaitError(neg_errno(EINVAL));
     }
     loop {
-        let mut info = empty_info();
+        let mut info = ChildInfo {
+            signo: 0,
+            error: 0,
+            code: 0,
+            pad: 0,
+            pid: 0,
+            uid: 0,
+            status: 0,
+            align: 0,
+            utime: 0,
+            stime: 0,
+            tail0: 0,
+            tail1: 0,
+            tail2: 0,
+            tail3: 0,
+            tail4: 0,
+            tail5: 0,
+            tail6: 0,
+            tail7: 0,
+            tail8: 0,
+            tail9: 0,
+        };
         let (rc, error) = int_outcome(linux_waitid(
             P_PID,
             pid,
@@ -412,18 +396,7 @@ pub fn perf_page_size() -> u64 eff [Ffi[chrono_perf_sys]] {
 // is set by the flags below): the descriptor, or `-errno`.
 pub fn perf_open(event_type: u64, config: u64, user_only: u64, pid: u64) -> i64
     eff [Ffi[chrono_perf_sys]] {
-    open_event(event_type, config, user_only, pid, -1, FLAG_DISABLED | FLAG_ENABLE_ON_EXEC)
-}
-
-fn open_event(
-    event_type: u64,
-    config: u64,
-    user_only: u64,
-    pid: u64,
-    cpu: i64,
-    initial_flags: u64,
-) -> i64 eff [Ffi[chrono_perf_sys]] {
-    let mut flags = initial_flags;
+    let mut flags = FLAG_DISABLED | FLAG_ENABLE_ON_EXEC;
     if user_only != 0 {
         let user_mask = FLAG_EXCLUDE_KERNEL | FLAG_EXCLUDE_HV;
         flags = flags | user_mask;
@@ -452,7 +425,7 @@ fn open_event(
         SYS_PERF_EVENT_OPEN,
         in attr,
         wrapping_i64(pid),
-        cpu,
+        -1,
         -1,
         PERF_FLAG_FD_CLOEXEC,
     ));
@@ -562,13 +535,6 @@ fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[c
     let head = read_word(base +% DATA_HEAD, WORD_BYTES);
     ring_fence();
     let mut at = read_word(base +% DATA_TAIL, WORD_BYTES);
-    // Once the producer laps the status ring we cannot locate its
-    // next header or prove that no loss record was overwritten.
-    if head > at && head -% at > data_size {
-        ring_fence();
-        write_u64(base +% DATA_TAIL, head);
-        return 1;
-    }
     let mut truncated: u64 = 0;
     loop {
         if at >= head || (head -% at) < RECORD_HEADER_BYTES {
@@ -584,14 +550,11 @@ fn perf_data_scan(base: u64, data_offset: u64, data_size: u64) -> u64 eff [Ffi[c
         }
         if kind == PERF_RECORD_AUX && size >= AUX_RECORD_MIN_SIZE {
             let flags = data_u64(base, data_offset, data_size, (at +% AUX_RECORD_FLAGS_AT));
-            if (flags & LOSS_FLAGS) != 0 {
+            if (flags & PERF_AUX_FLAG_TRUNCATED) != 0 {
                 truncated = 1;
             }
         }
         if kind == PERF_RECORD_LOST {
-            truncated = 1;
-        }
-        if kind == PERF_RECORD_LOST_SAMPLES {
             truncated = 1;
         }
         at = at +% size;
@@ -625,206 +588,4 @@ pub fn perf_drain(rings: RingMap, window: AuxWindow, inout dst: Slice[u8]) -> Op
     write_u64(rings.base +% AUX_TAIL, window.head);
     let lost = perf_data_scan(rings.base, rings.data_offset, rings.data_size);
     Option::Some(window.truncated || lost != 0)
-}
-
-// An optional exec rendezvous. The parent starts the trace event with
-// enable_on_exec and requests an exec trap while its child is still
-// waiting for the release line. Detach before the first user instruction.
-// The running worker incurs no ptrace stops.
-const WSTOPPED: i32 = 2;
-const CLD_TRAPPED: i32 = 4;
-const SIGTRAP: i32 = 5;
-const PTRACE_EVENT_EXEC: i32 = 4;
-const EVENT_SHIFT: u32 = 8;
-const EXEC_WAIT_POLLS: u64 = 10000;
-const ECHILD: u32 = 10;
-const EPROTO: u32 = 71;
-const ETIMEDOUT: u32 = 110;
-
-pub linear struct ChildExecGate {
-    pid: u32,
-}
-
-// waitid(P_PID) both checks parentage and refuses an already exited
-// child. Its owner retains the process handle and all exit statuses.
-pub fn watch_child_exec(child: u64) -> Result[ChildExecGate, i64] eff [Ffi[chrono_perf_sys]] {
-    if child == 0 || child > widen_u64(MAX_PID) {
-        return Result::Err(neg_errno(EINVAL));
-    }
-    let pid = wrapping_u32(child);
-    loop {
-        let mut info = empty_info();
-        let (rc, errno) = int_outcome(linux_waitid(
-            P_PID,
-            pid,
-            inout info,
-            WEXITED | WNOWAIT | WNOHANG,
-        ));
-        if rc < 0 {
-            if errno == EINTR {
-                continue;
-            }
-            return Result::Err(neg_errno(errno));
-        }
-        if info.pid != 0 {
-            return Result::Err(neg_errno(ECHILD));
-        }
-        break;
-    }
-    let (rc, errno) = word_outcome(linux_ptrace(
-        PTRACE_SEIZE,
-        wrapping_i32(wrapping_i64(child)),
-        0,
-        PTRACE_O_TRACEEXEC,
-    ));
-    if rc < 0 {
-        return Result::Err(neg_errno(errno));
-    }
-    Result::Ok(ChildExecGate { pid })
-}
-
-// Return 0 only after a confirmed exec and successful detach. On any
-// failure the owner releases the child instead of entering the drain loop.
-pub fn finish_child_exec(sink gate: ChildExecGate, released: bool) -> i64
-    eff [Ffi[chrono_perf_sys]] {
-    let ChildExecGate { pid } = gate;
-    if !released {
-        return neg_errno(EPROTO);
-    }
-    let flags = WEXITED | WSTOPPED | WNOWAIT | WNOHANG;
-    let exec = SIGTRAP | (PTRACE_EVENT_EXEC << EVENT_SHIFT);
-    for _ in 0..EXEC_WAIT_POLLS {
-        let mut info = empty_info();
-        let (rc, errno) = int_outcome(linux_waitid(P_PID, pid, inout info, flags));
-        if rc < 0 {
-            if errno == EINTR {
-                continue;
-            }
-            return neg_errno(errno);
-        }
-        if info.pid == pid {
-            if info.code != CLD_TRAPPED || info.status != exec {
-                return neg_errno(EPROTO);
-            }
-            let (detached, error) = word_outcome(linux_ptrace(
-                PTRACE_DETACH,
-                wrapping_i32(wrapping_i64(widen_u64(pid))),
-                0,
-                0,
-            ));
-            return if detached < 0 { neg_errno(error) } else { 0 };
-        }
-        let (waited, error) = int_outcome(linux_poll(0, 0, DRAIN_PAUSE_MS));
-        if waited < 0 && error != EINTR {
-            return neg_errno(error);
-        }
-    }
-    neg_errno(ETIMEDOUT)
-}
-
-// The anchor and the branch packets must share a clock domain. Never
-// substitute wall time when the trace clock is not available.
-pub fn trace_anchor() -> u64 eff [Ffi[chrono_perf_sys]] {
-    trace_counter() & TRACE_CLOCK_MASK
-}
-
-// Hardware trace anchors for Intel PT processors with RDTSCP and for
-// Arm CoreSight. The ordinary trace_anchor also works on earlier x86 CPUs.
-pub fn hardware_anchor() -> u64 eff [Ffi[chrono_perf_sys]] {
-    trace_counter_serial() & TRACE_CLOCK_MASK
-}
-
-// A running worker owns one event and its two mappings. pid=0 confines
-// this event to the calling thread on the specified shard CPU.
-pub linear struct CoreCapture {
-    stage: Capture,
-    lost: bool,
-}
-
-pub copy enum CoreCaptureError {
-    CoreGeometry,
-    CoreUnsupportedPmu,
-    CoreEvent(i64),
-    CoreMap(i64),
-    CoreControl(i64),
-    CoreBufferTooSmall(u64),
-}
-
-pub copy struct CoreDrain {
-    pub bytes: u64,
-    pub lost: bool,
-}
-
-fn control(stage: Capture, request: u64) -> i64 eff [Ffi[chrono_perf_sys]] {
-    let (rc, error) = int_outcome(linux_ioctl(wrapping_i32(wrapping_i64(stage.fd)), request, 0));
-    if rc < 0 { neg_errno(error) } else { 0 }
-}
-
-pub fn start_core(
-    event_type: u32,
-    config: u64,
-    core: u32,
-    data_pages: u64,
-    aux_pages: u64,
-) -> Result[CoreCapture, CoreCaptureError] eff [Ffi[chrono_perf_sys]] {
-    if core > MAX_PID || !power_of_two(data_pages) || !power_of_two(aux_pages) {
-        return Result::Err(CoreCaptureError::CoreGeometry);
-    }
-    let cpu = wrapping_i64(widen_u64(core));
-    let fd = open_event(widen_u64(event_type), config, 1, 0, cpu, FLAG_DISABLED);
-    let stage = match perf_attach(fd, data_pages, aux_pages) {
-        CaptureStart::Ready(value) => value,
-        CaptureStart::BadGeometry => return Result::Err(CoreCaptureError::CoreGeometry),
-        CaptureStart::OpenFailed(e) => return Result::Err(CoreCaptureError::CoreEvent(e)),
-        CaptureStart::DataFailed(e) | CaptureStart::AuxFailed(e) =>
-            return Result::Err(CoreCaptureError::CoreMap(e)),
-    };
-    let enabled = control(stage, PERF_EVENT_IOC_ENABLE);
-    if enabled < 0 {
-        perf_end(stage);
-        return Result::Err(CoreCaptureError::CoreControl(enabled));
-    }
-    Result::Ok(CoreCapture { stage, lost: false })
-}
-
-// No allocation and no tail advancement for a short destination. A
-// truncation remains visible even after subsequent successful drains.
-fn drain(
-    stage: Capture,
-    prior_loss: bool,
-    inout dest: Slice[u8],
-) -> Result[CoreDrain, CoreCaptureError] eff [Ffi[chrono_perf_sys]] {
-    let window = perf_snapshot(stage.rings);
-    if dest.len() < window.count {
-        return Result::Err(CoreCaptureError::CoreBufferTooSmall(window.count));
-    }
-    match perf_drain(stage.rings, window, inout dest[0..window.count]) {
-        Option::Some(lost) =>
-            Result::Ok(CoreDrain { bytes: window.count, lost: prior_loss || lost }),
-        Option::None => Result::Err(CoreCaptureError::CoreGeometry),
-    }
-}
-
-pub fn drain_core(
-    inout trace.{lost, stage}: CoreCapture,
-    inout dest: Slice[u8],
-) -> Result[CoreDrain, CoreCaptureError] eff [Ffi[chrono_perf_sys]] {
-    let result = drain(trace.stage, trace.lost, inout dest)?;
-    trace.lost = result.lost;
-    Result::Ok(result)
-}
-
-pub fn finish_core(
-    sink trace: CoreCapture,
-    inout dest: Slice[u8],
-) -> Result[CoreDrain, CoreCaptureError] eff [Ffi[chrono_perf_sys]] {
-    let CoreCapture { stage, lost } = trace;
-    let disabled = control(stage, PERF_EVENT_IOC_DISABLE);
-    let result = if disabled < 0 {
-        Result::Err(CoreCaptureError::CoreControl(disabled))
-    } else {
-        drain(stage, lost, inout dest)
-    };
-    perf_end(stage);
-    result
 }

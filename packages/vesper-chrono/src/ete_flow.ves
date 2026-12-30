@@ -65,21 +65,6 @@ pub struct FlowTrace {
     pub stopped_at: Option[u64],
 }
 
-// The disassembler is the authority on instruction boundaries. Keep its
-// addresses only when a debugger requests instruction-level navigation.
-// A site belongs to the transfer that terminates its basic block. A suffix
-// without a confirming transfer remains speculative.
-pub copy struct InstructionSite {
-    pub ip: u64,
-    pub fallthrough: u64,
-    pub transfer: u64,
-}
-
-pub struct InstructionFlow {
-    pub trace: FlowTrace,
-    pub sites: ChunkSeq[InstructionSite],
-}
-
 pub copy enum A64Flow {
     Sequential,
     Direct {
@@ -271,23 +256,35 @@ fn read_insn_u32(in img: CodeImage, ip: u64, element_index: u64) -> Result[u32, 
     if (ip & 3) != 0 {
         return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
     }
-    let Option::Some(b0) = image_read_byte(in img.segments.as_slice(), ip) else {
-        return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
+    let b0 = match image_read_byte(in img.segments.as_slice(), ip) {
+        Option::Some(v) => v,
+        Option::None => {
+            return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
+        }
     };
-    let Option::Some(b1) = image_read_byte(in img.segments.as_slice(), ip +% 1) else {
-        return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
+    let b1 = match image_read_byte(in img.segments.as_slice(), ip +% 1) {
+        Option::Some(v) => v,
+        Option::None => {
+            return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
+        }
     };
-    let Option::Some(b2) = image_read_byte(in img.segments.as_slice(), ip +% 2) else {
-        return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
+    let b2 = match image_read_byte(in img.segments.as_slice(), ip +% 2) {
+        Option::Some(v) => v,
+        Option::None => {
+            return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
+        }
     };
-    let Option::Some(b3) = image_read_byte(in img.segments.as_slice(), ip +% 3) else {
-        return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
+    let b3 = match image_read_byte(in img.segments.as_slice(), ip +% 3) {
+        Option::Some(v) => v,
+        Option::None => {
+            return Result::Err(EteFlowError::IpOutsideImage { ip, element_index });
+        }
     };
     let w = widen_u64(b0) | (widen_u64(b1) << 8) | (widen_u64(b2) << 16) | (widen_u64(b3) << 24);
     Result::Ok(wrapping_u32(w))
 }
 
-copy enum Waiting {
+enum Waiting {
     WaitNothing,
     WaitIndirect {
         from: u64,
@@ -301,8 +298,6 @@ copy enum Waiting {
 struct Walker {
     // Whether `WFI` and `WFE` take an atom.
     wfx: bool,
-    collect: bool,
-    sites: ChunkSeq[InstructionSite],
     max_instructions: u64,
     pc: Option[u64],
     waiting: Waiting,
@@ -324,20 +319,10 @@ pub fn clone_branch_kind(in k: BranchKind) -> BranchKind {
     k
 }
 
-fn walker_step(
-    inout w.{instructions, max_instructions, collect, sites, branches, open}: Walker,
-    ip: u64,
-) -> Result[u64, EteFlowError] {
+fn walker_step(inout w.{instructions, max_instructions}: Walker) -> Result[u64, EteFlowError] {
     w.instructions = w.instructions +% 1;
     if w.instructions > w.max_instructions {
         return Result::Err(EteFlowError::InstructionBudget { limit: w.max_instructions });
-    }
-    if w.collect {
-        w.sites.push(InstructionSite {
-            ip,
-            fallthrough: ip +% A64_INSN_BYTES,
-            transfer: w.branches.len() +% w.open.len(),
-        });
     }
     Result::Ok(0)
 }
@@ -425,7 +410,7 @@ fn is_sequential(in f: A64Flow) -> bool {
 
 // The next instruction from `pc` on that takes an atom.
 fn walk_to_branch(
-    inout w.{instructions, max_instructions, pc, wfx, collect, sites, branches, open}: Walker,
+    inout w.{instructions, max_instructions, pc, wfx}: Walker,
     in img: CodeImage,
     element_index: u64,
 ) -> Result[WalkOut, EteFlowError] {
@@ -438,7 +423,7 @@ fn walk_to_branch(
             Result::Ok(v) => v,
             Result::Err(e) => return Result::Err(e),
         };
-        match walker_step(inout w, ip) {
+        match walker_step(inout w) {
             Result::Ok(_) => {}
             Result::Err(e) => return Result::Err(e),
         }
@@ -464,10 +449,7 @@ fn walker_atom(
         pending_lo,
         ts,
         waiting,
-        wfx,
-        collect,
-        sites,
-        branches
+        wfx
     }: Walker,
     in img: CodeImage,
     executed: bool,
@@ -558,19 +540,7 @@ fn walker_atom(
 }
 
 fn walker_exception(
-    inout w.{
-        instructions,
-        max_instructions,
-        pc,
-        pending_hi,
-        pending_lo,
-        waiting,
-        ts,
-        collect,
-        sites,
-        branches,
-        open
-    }: Walker,
+    inout w.{instructions, max_instructions, pc, pending_hi, pending_lo, waiting, ts}: Walker,
     in img: CodeImage,
     preferred_return: u64,
     i: u64,
@@ -592,7 +562,7 @@ fn walker_exception(
                 };
                 match flow {
                     A64Flow::Sequential => {
-                        match walker_step(inout w, ip) {
+                        match walker_step(inout w) {
                             Result::Ok(_) => {}
                             Result::Err(e) => return Result::Err(e),
                         }
@@ -662,37 +632,6 @@ fn waiting_is_nothing(in w: Waiting) -> bool {
     }
 }
 
-// An executed indirect atom or an exception's preferred return address
-// confirms the preceding instructions even if trace collection stops
-// before the target address arrives. End that block with an unknown
-// destination. Never attach its sites to the next synchronization packet.
-fn finish_pending(
-    inout w.{collect, waiting, pending_lo, pending_hi, open, branches}: Walker,
-    index: u64,
-) {
-    if !w.collect {
-        return;
-    }
-    let (from, kind) = match replace(inout w.waiting, Waiting::WaitNothing) {
-        Waiting::WaitNothing => return,
-        Waiting::WaitException { from } => (from, BranchKind::Far),
-        Waiting::WaitIndirect { from, kind } => (from, kind),
-    };
-    let branch = Branch {
-        from,
-        to: Option::None,
-        kind,
-        tsc_lo: w.pending_lo,
-        tsc_hi: w.pending_hi,
-        packet_index: index,
-    };
-    if w.pending_hi.is_some() {
-        w.branches.push(branch);
-    } else {
-        w.open.push(branch);
-    }
-}
-
 fn process_element(
     inout w: Walker,
     in img: CodeImage,
@@ -716,7 +655,6 @@ fn process_element(
             if w.aarch32 {
                 return Result::Err(EteFlowError::NotA64 { element_index: i });
             }
-            finish_pending(inout w, i);
             walker_exception(inout w, in img, preferred_return, i)
         }
         EteElement::Context(c) => {
@@ -742,19 +680,7 @@ fn process_element(
             w.waiting = Waiting::WaitNothing;
             Result::Ok(0)
         }
-        EteElement::Discard => {
-            // A discard can invalidate speculative atoms. The branch
-            // decoder may resynchronize, but exact instruction history
-            // must not present those atoms as confirmed execution.
-            if w.collect {
-                w.overflows = w.overflows +% 1;
-            }
-            w.pc = Option::None;
-            w.waiting = Waiting::WaitNothing;
-            Result::Ok(0)
-        }
-        EteElement::TraceOn | EteElement::Sync => {
-            finish_pending(inout w, i);
+        EteElement::Discard | EteElement::TraceOn | EteElement::Sync => {
             w.pc = Option::None;
             w.waiting = Waiting::WaitNothing;
             Result::Ok(0)
@@ -768,8 +694,7 @@ pub fn reconstruct(
     in image: CodeImage,
     in limits: FlowLimits,
 ) -> Result[FlowTrace, EteFlowError] {
-    let flow = walk_ete(in elements, in image, in limits, false, false)?;
-    Result::Ok(flow.trace)
+    walk_elements(in elements, in image, in limits, false)
 }
 
 // `reconstruct` for a trace unit that also gives `WFI` and `WFE` an atom
@@ -779,21 +704,17 @@ pub fn reconstruct_wfx_traced(
     in image: CodeImage,
     in limits: FlowLimits,
 ) -> Result[FlowTrace, EteFlowError] {
-    let flow = walk_ete(in elements, in image, in limits, true, false)?;
-    Result::Ok(flow.trace)
+    walk_elements(in elements, in image, in limits, true)
 }
 
-pub fn walk_ete(
+fn walk_elements(
     in elements: Slice[EteElementAt],
     in image: CodeImage,
     in limits: FlowLimits,
     wfx: bool,
-    collect: bool,
-) -> Result[InstructionFlow, EteFlowError] {
+) -> Result[FlowTrace, EteFlowError] {
     let mut w = Walker {
         wfx,
-        collect,
-        sites: ChunkSeq::new(),
         max_instructions: limits.max_instructions,
         pc: Option::None,
         waiting: Waiting::WaitNothing,
@@ -821,20 +742,18 @@ pub fn walk_ete(
         }
         i = i +% 1;
     }
+    flush_open(inout w, Option::None);
     let stopped_at = match w.waiting {
         Waiting::WaitIndirect { from, kind: _ } => Option::Some(from),
         Waiting::WaitException { from } => Option::Some(from),
         Waiting::WaitNothing => w.pc,
     };
-    finish_pending(inout w, i);
-    flush_open(inout w, Option::None);
-    let trace = FlowTrace {
+    Result::Ok(FlowTrace {
         branches: w.branches,
         instructions: w.instructions,
         overflows: w.overflows,
         stopped_at,
-    };
-    Result::Ok(InstructionFlow { trace, sites: w.sites })
+    })
 }
 
 test {

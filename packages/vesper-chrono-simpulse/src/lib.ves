@@ -2,24 +2,11 @@
 // JSON of SimPulse Journal v1, so a replay can compare the event stream and
 // `kernel_replay` can check every transition. The program's external
 // nondeterminism is recorded by the embedder as ordinary effect records.
-use @vesper/chrono::bundle::{default_limits, open_bundle};
-use @vesper/chrono::flight::{
-    ChronoTape,
-    CircularDmaRing,
-    EvidenceVector,
-    FlightError,
-    Site,
-    prepare_tape,
-    scheduler_event,
-    seal_shard,
-};
-use @vesper/chrono::redact::TAG_METADATA;
 use @vesper/chrono::ring::{FlightEvent, FlightRecorder, record_effect_internal};
-use @vesper/chrono::session::{ReplayError, open_verified};
-use @vesper/chrono::simpulse::{SimPulseTap, seed_from_metadata, seed_metadata};
+use @vesper/chrono::simpulse::{SimPulseTap, seed_from_metadata};
 use @vesper/chrono::wire::effect_scheduler;
 use @vesper/json-doc::json::{failed, parse, root};
-use @vesper/simpulse::{Ev, Kernel, kernel_new, kernel_out_at, kernel_out_len, kernel_unconsumed};
+use @vesper/simpulse::{Ev, Kernel, kernel_unconsumed};
 use @vesper/simpulse-journal::{EV_CLOCK_ADVANCE, EV_SLEEP, EV_SUBMIT_IO, put_event, read_event};
 
 pub copy enum SimPulseFault {
@@ -59,20 +46,7 @@ pub fn drain_kernel(
     inout tap: SimPulseTap,
     in k: Kernel,
     in journal: Slice[Ev],
-    inout recorder.{
-        buf,
-        config.max_payload,
-        config.max_records,
-        config.ring_bytes,
-        evicted_records,
-        head,
-        last_time_ns,
-        next_seq,
-        slot_head,
-        slot_len,
-        slots,
-        tail
-    }: FlightRecorder,
+    inout recorder: FlightRecorder,
 ) -> Result[u64, u32] {
     let unconsumed = kernel_unconsumed(in k);
     let committed = if unconsumed > journal.len() {
@@ -84,14 +58,13 @@ pub fn drain_kernel(
         tap.copied = committed;
     }
     let mut recorded: u64 = 0;
-    let mut payload = ChunkSeq::new[u8]();
     while tap.copied < committed {
         let e = match journal.try_get(tap.copied) {
             Option::Some(e) => e,
             Option::None => break,
         };
         let time_ns = time_of(e, tap.last_time_ns);
-        payload.clear();
+        let mut payload = ChunkSeq::new[u8]();
         put_event(inout payload, e);
         match record_effect_internal(
             inout recorder,
@@ -142,93 +115,4 @@ pub fn journal_from_records(
         }
     }
     Result::Ok(seed)
-}
-
-// SimPulse Journal v1's largest event holds four decimal u64s, a
-// result tag and the fixed JSON punctuation and member names.
-const JOURNAL_EVENT_BYTES: u64 = 192;
-
-pub struct FlightKernel {
-    pub kernel: Kernel,
-    seed: u64,
-    payload: ChunkSeq[u8],
-    last_time_ns: u64,
-}
-
-// The recording and replaying kernels both emit their actual decisions.
-// Replay compares each batch against the interleaved Chrono tape instead
-// of retaining a second, separately advancing journal.
-pub fn flight_kernel(seed: u64) -> FlightKernel {
-    FlightKernel {
-        kernel: kernel_new(seed),
-        seed,
-        payload: ChunkSeq::with_capacity[u8](JOURNAL_EVENT_BYTES),
-        last_time_ns: 0,
-    }
-}
-
-// Call after each kernel operation, before the next one clears its batch.
-// No event is retained outside the ring and the staging buffer is reused.
-pub fn commit_kernel(
-    inout worker.{kernel, last_time_ns, payload}: FlightKernel,
-    inout vector: EvidenceVector,
-) -> Result[u64, FlightError] {
-    let count = kernel_out_len(in worker.kernel);
-    for i in 0..count {
-        let event = kernel_out_at(in worker.kernel, i);
-        let anchor = time_of(event, worker.last_time_ns);
-        let site = Site { fiber_id: task_of(event), anchor };
-        worker.payload.clear();
-        put_event(inout worker.payload, event);
-        let _ = scheduler_event(inout vector, site, in worker.payload.as_slice())?;
-        worker.last_time_ns = anchor;
-    }
-    Result::Ok(count)
-}
-
-pub fn seal_kernel(
-    in worker: FlightKernel,
-    in shard: CircularDmaRing,
-    in key: Slice[u8],
-) -> Result[ChunkSeq[u8], FlightError] {
-    let metadata = seed_metadata(worker.seed);
-    seal_shard(in shard, in metadata.as_slice(), in key)
-}
-
-pub copy enum KernelTapeError {
-    BundleError(u32),
-    MetadataUnavailable,
-    ReplayIndex(ReplayError),
-    ReplayTape(FlightError),
-}
-
-// Authenticate the seed and the complete execution together. A simulator
-// starts at its initial state, so it needs every event starting at seq 1.
-pub fn open_kernel_tape(
-    in bytes: Slice[u8],
-    in key: Slice[u8],
-) -> Result[(FlightKernel, ChronoTape), KernelTapeError] {
-    let bundle = match open_bundle(in bytes, in key, default_limits()) {
-        Result::Ok(value) => value,
-        Result::Err(code) => return Result::Err(KernelTapeError::BundleError(code)),
-    };
-    for i in 0..bundle.redactions.len() {
-        if let Option::Some(entry) = bundle.redactions.try_get(i) {
-            if entry.target_tag == TAG_METADATA {
-                return Result::Err(KernelTapeError::MetadataUnavailable);
-            }
-        }
-    }
-    let Option::Some(seed) = seed_from_metadata(in bundle.metadata.as_slice()) else {
-        return Result::Err(KernelTapeError::MetadataUnavailable);
-    };
-    let last = bundle.next_seq -% 1;
-    let session = match open_verified(sink bundle) {
-        Result::Ok(value) => value,
-        Result::Err(reason) => return Result::Err(KernelTapeError::ReplayIndex(reason)),
-    };
-    match prepare_tape(sink session, last, false) {
-        Result::Ok(tape) => Result::Ok((flight_kernel(seed), tape)),
-        Result::Err(reason) => Result::Err(KernelTapeError::ReplayTape(reason)),
-    }
 }

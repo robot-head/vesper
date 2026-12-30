@@ -23,13 +23,11 @@ use @vesper/chrono::{
     DELTA_OK,
     DELTA_SHAPE_MISMATCH,
 };
-use @vesper/chrono-arena::dirty_shards_into;
 use @vesper/chrono-region::{
     REGION_CAPACITY,
     REGION_LIMIT,
     region_arm,
     region_base,
-    region_dont_dump,
     region_faults,
     region_free,
     region_len,
@@ -45,18 +43,8 @@ use @vesper/chrono-region::{
     snapshot_same,
     snapshot_share,
 };
-use @vesper/chrono::arena::{
-    ArenaDelta,
-    EpochBuffer,
-    MAX_SHARD_LEN,
-    MIN_SHARD_LEN,
-    PageEpoch,
-    delta_layout,
-    encode_delta,
-    new_epoch_buffer,
-};
-use @vesper/chrono::flight::{EvidenceVector, FlightError, begin_yield, finish_yield, yield_run};
-use @vesper/chrono::ring::{FlightRecorder, capture_sharded_snapshot};
+use @vesper/chrono::arena::{ArenaDelta, MAX_SHARD_LEN, MIN_SHARD_LEN, encode_delta};
+use @vesper/chrono::ring::{FlightRecorder, capture_snapshot};
 
 const OK: u64 = 0;
 
@@ -709,8 +697,7 @@ pub fn tracked_record_image(
     sink image: ArenaDelta,
 ) -> Result[Captured, CaptureError] {
     let encoded = encode_delta(in image);
-    let layout = delta_layout(in image);
-    match capture_sharded_snapshot(inout recorder, time_ns, in encoded.as_slice(), layout) {
+    match capture_snapshot(inout recorder, time_ns, in encoded.as_slice()) {
         Result::Ok(epoch_id) => Result::Ok(Captured { epoch_id, image }),
         Result::Err(code) => Result::Err(CaptureError::CaptureNotRecorded { image, code }),
     }
@@ -755,133 +742,4 @@ pub fn tracked_capture(
         Result::Ok(image) => tracked_record_image(inout recorder, time_ns, sink image),
         Result::Err(error) => Result::Err(CaptureError::CaptureFailed(error)),
     }
-}
-
-// Flight epochs read directly from the quiescent mapping, in the order
-// of the dirty IDs. A secret page is never read into a temporary delta.
-pub struct TrackedEpochs {
-    region: u64,
-    pub pages: ChunkSeq[u64],
-    ids: ChunkSeq[u32],
-    buffer: EpochBuffer,
-    pub dump_excluded: bool,
-}
-
-pub enum YieldError {
-    YieldTracking(TrackedError),
-    YieldRecording(FlightError),
-}
-
-// Construct alongside the arena, before giving its address to the
-// worker. Linux must accept MADV_DONTDUMP. The portable byte masks
-// apply independently of the availability of a core-dump exclusion.
-pub fn tracked_epochs(in arena: TrackedArena, capacity: u64) -> Result[TrackedEpochs, TrackedError]
-    eff [Ffi[TrackedSys]] {
-    let excluded = match region_dont_dump(arena.region) {
-        Option::Some(status) => {
-            checked(status)?;
-            true
-        },
-        Option::None => false,
-    };
-    let count = pages_in(region_len(arena.region), region_page_size());
-    Result::Ok(TrackedEpochs {
-        region: arena.region,
-        pages: ChunkSeq::with_capacity[u64](count),
-        ids: ChunkSeq::with_capacity[u32](arena.shard_count),
-        buffer: new_epoch_buffer(capacity),
-        dump_excluded: excluded,
-    })
-}
-
-pub fn matches_mapping(in epochs: TrackedEpochs, in arena: TrackedArena) -> bool {
-    epochs.region == arena.region
-}
-
-// Both OS trackers report pages in ascending order. If the kernel
-// already rearmed the mapping and encoding fails, preserve the union of
-// previous and fresh dirty shards until an image is admitted.
-pub fn tracked_pages_yield(
-    inout arena: TrackedArena,
-    inout epochs: TrackedEpochs,
-    inout vector: EvidenceVector,
-    anchor: u64,
-    keyframe_every: u64,
-) -> Result[u64, YieldError] eff [Ffi[TrackedSys]] {
-    if !matches_mapping(in epochs, in arena) {
-        return Result::Err(YieldError::YieldTracking(TrackedError::TrackedShapeMismatch));
-    }
-    let per_shard = pages_in(arena.shard_len, region_page_size());
-    dirty_shards_into(
-        arena.shard_count,
-        per_shard,
-        in arena.pending.as_slice(),
-        in epochs.pages.as_slice(),
-        inout epochs.ids,
-    );
-    swap(inout arena.pending, inout epochs.ids);
-    let keyframe = match tracked_wants_keyframe(in arena, keyframe_every) {
-        Result::Ok(full) => full,
-        Result::Err(e) => return Result::Err(YieldError::YieldTracking(e)),
-    };
-    let shape = PageEpoch { len: arena.len, width: arena.shard_len, epoch: arena.epoch, keyframe };
-    let mut writer = match begin_yield(
-        in vector,
-        shape,
-        in arena.pending.as_slice(),
-        inout epochs.buffer,
-    ) {
-        Result::Ok(w) => w,
-        Result::Err(e) => return Result::Err(YieldError::YieldRecording(e)),
-    };
-    loop {
-        let run = match yield_run(
-            in vector,
-            inout writer,
-            in arena.pending.as_slice(),
-            inout epochs.buffer,
-        ) {
-            Result::Ok(Option::Some(part)) => part,
-            Result::Ok(Option::None) => break,
-            Result::Err(e) => return Result::Err(YieldError::YieldRecording(e)),
-        };
-        let status = region_read(
-            arena.region,
-            run.offset,
-            inout epochs.buffer.bytes[run.start..run.end],
-        );
-        if status != OK {
-            return Result::Err(YieldError::YieldTracking(TrackedError::TrackedOs(status)));
-        }
-    }
-    match finish_yield(inout vector, anchor, sink writer, inout epochs.buffer) {
-        Result::Err(e) => Result::Err(YieldError::YieldRecording(e)),
-        Result::Ok(epoch) => {
-            arena.epoch = arena.epoch +% 1;
-            if arena.has_retained {
-                forget_retained(inout arena);
-            }
-            swap(inout arena.pending, inout epochs.ids);
-            arena.pending.resize(0, 0);
-            Result::Ok(epoch)
-        },
-    }
-}
-
-pub fn tracked_yield(
-    inout arena: TrackedArena,
-    inout epochs: TrackedEpochs,
-    inout vector: EvidenceVector,
-    anchor: u64,
-    keyframe_every: u64,
-) -> Result[u64, YieldError] eff [Ffi[TrackedSys]] {
-    if !matches_mapping(in epochs, in arena) {
-        return Result::Err(YieldError::YieldTracking(TrackedError::TrackedShapeMismatch));
-    }
-    epochs.pages.resize(0, 0);
-    let status = region_take_dirty(arena.region, inout epochs.pages);
-    if status != OK {
-        return Result::Err(YieldError::YieldTracking(TrackedError::TrackedOs(status)));
-    }
-    tracked_pages_yield(inout arena, inout epochs, inout vector, anchor, keyframe_every)
 }

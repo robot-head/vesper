@@ -8,7 +8,6 @@ use @vesper/chrono-tracked::{
     TrackedArena,
     TrackedCheckpoint,
     TrackedError,
-    YieldError,
     new_tracked,
     tracked_apply,
     tracked_base,
@@ -16,7 +15,6 @@ use @vesper/chrono-tracked::{
     tracked_checkpoint,
     tracked_checkpoint_shared,
     tracked_close,
-    tracked_epochs,
     tracked_keyframe,
     tracked_mechanism,
     tracked_read,
@@ -28,7 +26,6 @@ use @vesper/chrono-tracked::{
     tracked_view_delta,
     tracked_view_keyframe,
     tracked_write,
-    tracked_yield,
 };
 use @vesper/chrono::arena::{
     ArenaDelta,
@@ -39,10 +36,7 @@ use @vesper/chrono::arena::{
     encode_delta,
     new_arena,
     read_arena,
-    restore_at,
 };
-use @vesper/chrono::flight::{Chrono, EvidenceVector, FlightError, new_shard, seal_shard};
-use @vesper/chrono::redact::{ImageRegion, add_secret_region, find_subslice, new_policy};
 use @vesper/chrono::ring::{
     FlightRecorder,
     RecorderConfig,
@@ -50,7 +44,6 @@ use @vesper/chrono::ring::{
     new_recorder,
     small_config,
 };
-use @vesper/chrono::session::{close_session, open_bundle};
 use self::sys::raw_sys::{memset, write};
 
 const STDOUT: i32 = 1;
@@ -570,9 +563,6 @@ fn run() -> i64 eff [Ffi[TrackedSys], Ffi[RawSys]] {
     if !shared_checkpoints_keep_old_bytes() {
         return 5;
     }
-    if !mapped_flight(false) || !mapped_flight(true) {
-        return 6;
-    }
     0
 }
 
@@ -596,164 +586,4 @@ fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
         Result::Ok(value) => (value, 0),
         Result::Err(failure) => (-1, wrapping_u32(widen_i64(failure.code))),
     }
-}
-
-const BUNDLE_KEY: Str = "0123456789abcdef0123456789abcdef";
-const MAPPED_BYTES: u64 = 2 * SHARD;
-const ENCODED: u64 = MAPPED_BYTES + HEADER_ALLOWANCE;
-const SECRET_LEN: u64 = 16;
-const FIRST_SECRET: u8 = 0x7b;
-const SECOND_SECRET: u8 = 0x76;
-const OUTSIDE_SECRET: u64 = SHARD + PAGE;
-const REDACTED: u32 = 12;
-
-fn parked(inout arena: TrackedArena, inout vector: EvidenceVector) -> bool
-    eff [Ffi[TrackedSys], Ffi[RawSys]] {
-    let mut first = match tracked_epochs(in arena, ENCODED) {
-        Result::Ok(buffers) => buffers,
-        Result::Err(_) => return false,
-    };
-    let mut short = match tracked_epochs(in arena, 1) {
-        Result::Ok(buffers) => buffers,
-        Result::Err(_) => return false,
-    };
-    // Same geometry, distinct mapping. A mismatch must be reported
-    // before the OS dirty bitmap is sampled or rearmed.
-    let other = match new_tracked(MAPPED_BYTES, SHARD) {
-        Result::Ok(a) => a,
-        Result::Err(_) => return false,
-    };
-    let foreign = tracked_epochs(in other, ENCODED);
-    let mut wrong = match foreign {
-        Result::Ok(buffers) => buffers,
-        Result::Err(_) => {
-            tracked_close(sink other);
-            return false;
-        },
-    };
-    let address = tracked_base(in arena) +% SHARD;
-    poke(in arena, 0, 42);
-    let _ = memset(address, widen_i32(FIRST_SECRET), SECRET_LEN);
-    if let Result::Err(_) = tracked_yield(
-        inout arena,
-        inout first,
-        inout vector,
-        1,
-        KEYFRAME_INTERVAL,
-    ) {
-        tracked_close(sink other);
-        return false;
-    }
-    let _ = memset(address, widen_i32(SECOND_SECRET), SECRET_LEN);
-    poke(in arena, OUTSIDE_SECRET, 65);
-    let mismatch = match tracked_yield(
-        inout arena,
-        inout wrong,
-        inout vector,
-        2,
-        KEYFRAME_INTERVAL,
-    ) {
-        Result::Err(YieldError::YieldTracking(TrackedError::TrackedShapeMismatch)) => true,
-        _ => false,
-    };
-    tracked_close(sink other);
-    if !mismatch || arena.epoch != 1 {
-        return false;
-    }
-    // Taking the dirty set rearms the OS before encoding. A short buffer
-    // cannot lose that set or advance the epoch, even without another store.
-    if let Result::Ok(_) = tracked_yield(
-        inout arena,
-        inout short,
-        inout vector,
-        2,
-        KEYFRAME_INTERVAL,
-    ) {
-        return false;
-    }
-    if arena.epoch != 1 {
-        return false;
-    }
-    if let Result::Err(_) = tracked_yield(
-        inout arena,
-        inout first,
-        inout vector,
-        2,
-        KEYFRAME_INTERVAL,
-    ) {
-        return false;
-    }
-    if let Result::Err(_) = tracked_yield(
-        inout arena,
-        inout first,
-        inout vector,
-        3,
-        KEYFRAME_INTERVAL,
-    ) {
-        return false;
-    }
-    arena.epoch == 3
-}
-
-fn record_mapping(inout vector: EvidenceVector) -> Result[u64, FlightError]
-    eff [Ffi[TrackedSys], Ffi[RawSys]] {
-    let mut arena = match new_tracked(MAPPED_BYTES, SHARD) {
-        Result::Ok(a) => a,
-        Result::Err(_) => return Result::Err(FlightError::InvalidOperation),
-    };
-    let ok = parked(inout arena, inout vector);
-    tracked_close(sink arena);
-    if ok {
-        Result::Ok(3)
-    } else {
-        Result::Err(FlightError::InvalidOperation)
-    }
-}
-
-fn check_shards(in arena: ShardArena) -> bool {
-    match read_arena(in arena, 0, MAPPED_BYTES) {
-        Result::Ok(bytes) =>
-            bytes.try_get(0) == Option::Some(42)
-                && bytes.try_get(SHARD) == Option::Some(SECOND_SECRET)
-                && bytes.try_get(OUTSIDE_SECRET) == Option::Some(65),
-        Result::Err(_) => false,
-    }
-}
-
-fn mapped_flight(hide: bool) -> bool eff [Ffi[TrackedSys], Ffi[RawSys]] {
-    let mut policy = new_policy();
-    if hide {
-        add_secret_region(inout policy, ImageRegion { offset: SHARD, len: PAGE });
-    }
-    let mut config = small_config();
-    config.snapshot_image_bytes = ENCODED;
-    let mut ring = match new_shard(config, sink policy) {
-        Result::Ok(shard) => shard,
-        Result::Err(_) => return false,
-    };
-    if Chrono::with_evidence(inout ring, record_mapping) != Result::Ok(3) {
-        return false;
-    }
-    let data = match seal_shard(in ring, in "".as_bytes(), in BUNDLE_KEY.as_bytes()) {
-        Result::Ok(value) => value,
-        Result::Err(_) => return false,
-    };
-    let a: [u8; SECRET_LEN] = [FIRST_SECRET; 16];
-    let b: [u8; SECRET_LEN] = [SECOND_SECRET; 16];
-    if find_subslice(in data.as_slice(), in a[0..SECRET_LEN], 0).is_some() == hide
-        || find_subslice(in data.as_slice(), in b[0..SECRET_LEN], 0).is_some() == hide
-    {
-        return false;
-    }
-    let session = match open_bundle(in data.as_slice(), in BUNDLE_KEY.as_bytes()) {
-        Result::Ok(verified) => verified,
-        Result::Err(_) => return false,
-    };
-    let count = session.index.bundle.redactions.len();
-    let restored = match restore_at(in session, 3, MAPPED_BYTES) {
-        Result::Ok(image) => !hide && count == 0 && check_shards(in image.arena),
-        Result::Err(code) => hide && count == 2 && code == REDACTED,
-    };
-    close_session(sink session);
-    restored
 }

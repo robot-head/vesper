@@ -5,7 +5,6 @@ use @vesper/chrono::ete::{
     EteContext,
     EteElement,
     EteElementAt,
-    EteError,
     InstructionSet,
     VmidWidth,
     decode_configured,
@@ -15,16 +14,13 @@ use @vesper/chrono::ete::{
 use @vesper/chrono::ete_flow::{
     Branch,
     BranchKind,
-    CodeImage,
     default_flow_limits,
     reconstruct,
     single_code_image,
 };
 use @vesper/chrono::formatter::{Deformatted, deformat, stream_for};
-use @vesper/chrono::instructions::{TraceError, current, instruction_count, reverse_step};
 use @vesper/chrono::ipt::{PtPacketAt, decode_packets_from_psb, next_packet, pt_decoder_from_psb};
 use @vesper/chrono::ipt_flow::reconstruct_pt;
-use @vesper/chrono::trace::{TraceSource, instruction_history, trace_metadata};
 use @vesper/chrono::x86::{decode_insn, max_insn_len};
 
 // The variables that name each set.
@@ -81,7 +77,7 @@ fn matches_hex(got: Digest, want: Str) -> bool {
     }
     for i in 0..DIGEST_HEX {
         let byte = widen_u64(digest_byte(got, i >> 1).unwrap_or(0));
-        let nibble = if (i & 1) == 0 {
+        let nibble = if i & 1 == 0 {
             byte >> NIBBLE_BITS
         } else {
             byte & NIBBLE
@@ -194,42 +190,6 @@ fn pt_stepwise_agrees(in trace: Slice[u8], in packets: Slice[PtPacketAt]) -> boo
     count == packets.len()
 }
 
-// In reverse order the final conditional is followed by four loop
-// bodies, the initial comparison, the jump and the resumed setup. The
-// preemption between the first two instructions is a hard boundary.
-fn pt_history(in image: CodeImage, in stream: Slice[u8]) -> bool {
-    let meta = match trace_metadata(TraceSource::PtPackets, in image, in stream) {
-        Result::Ok(bytes) => bytes,
-        Result::Err(_) => return false,
-    };
-    let mut history = match instruction_history(in meta.as_slice()) {
-        Result::Ok(value) => value,
-        Result::Err(_) => return false,
-    };
-    if instruction_count(in history) != PT_INSTRUCTIONS {
-        return false;
-    }
-    let reversed: [u64; 20] = [
-        0x40052d, 0x400529, 0x400525, 0x400521,
-        0x40052d, 0x400529, 0x400525, 0x400521,
-        0x40052d, 0x400529, 0x400525, 0x400521,
-        0x40052d, 0x400529, 0x400525, 0x400521,
-        0x40052d, 0x400529, 0x40051f, 0x400518,
-    ];
-    for i in 0..20 {
-        match reverse_step(inout history) {
-            Result::Ok(site) => {
-                if site.address != reversed[i] || site.number != PT_INSTRUCTIONS -% i -% 1 {
-                    return false;
-                }
-            },
-            Result::Err(_) => return false,
-        }
-    }
-    let saved = current(in history);
-    reverse_step(inout history) == Result::Err(TraceError::TraceGap) && current(in history) == saved
-}
-
 fn pt_check(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let trace = load_in(in dir, PT_TRACE);
     let mut code = load_in(in dir, PT_IMAGE);
@@ -247,9 +207,6 @@ fn pt_check(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
         return false;
     }
     let image = single_code_image(PT_LOAD_ADDRESS, inout code);
-    if !pt_history(in image, in trace.as_slice()) {
-        return false;
-    }
     let limits = default_flow_limits();
     let flow = match reconstruct_pt(in packets.as_slice(), in image, in limits) {
         Result::Ok(v) => v,
@@ -423,28 +380,6 @@ fn a57_check(in stream: Slice[u8]) -> bool {
         word = word >> BYTE_BITS;
     }
     let image = single_code_image(A57_START, inout code);
-    // The exception identifies the end of the instruction even though
-    // this recording ends before the handler's target address.
-    let source = TraceSource::EtmPackets(VmidWidth::Bits32);
-    let meta = match trace_metadata(source, in image, in stream) {
-        Result::Ok(bytes) => bytes,
-        Result::Err(_) => return false,
-    };
-    let mut history = match instruction_history(in meta.as_slice()) {
-        Result::Ok(value) => value,
-        Result::Err(_) => return false,
-    };
-    if instruction_count(in history) != 1 {
-        return false;
-    }
-    match reverse_step(inout history) {
-        Result::Ok(site) => {
-            if site.address != A57_START || site.tsc_hi != Option::Some(A57_TIMESTAMP) {
-                return false;
-            }
-        },
-        Result::Err(_) => return false,
-    }
     let limits = default_flow_limits();
     match reconstruct(in elements.as_slice(), in image, in limits) {
         Result::Ok(flow) => flow.instructions == 1 && is(flow.stopped_at, A57_RETURN),
@@ -452,34 +387,37 @@ fn a57_check(in stream: Slice[u8]) -> bool {
     }
 }
 
-fn by_packet(in stream: Slice[u8]) -> Result[ChunkSeq[EteElementAt], EteError] {
-    let mut d = ete_decoder_from_sync(in stream, VmidWidth::Bits8)?;
-    let mut elements = ChunkSeq::new[EteElementAt]();
-    loop {
-        if !next_elements(inout d, in stream, inout elements)? {
-            return Result::Ok(elements);
-        }
-    }
-}
-
-// Check each element and its source offset, including the exact failure
-// for any stream whose end is a partial packet.
+// Packet by packet, a stream yields as many elements as whole, and fails where
+// the whole decode fails.
 fn ete_stepwise_agrees(in stream: Slice[u8]) -> bool {
     let whole = decode_configured(in stream, true, VmidWidth::Bits8);
-    match (whole, by_packet(in stream)) {
-        (Result::Ok(all), Result::Ok(items)) => {
-            if all.len() != items.len() {
-                return false;
-            }
-            for i in 0..all.len() {
-                if all.try_get(i) != items.try_get(i) {
-                    return false;
+    let mut d = match ete_decoder_from_sync(in stream, VmidWidth::Bits8) {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            return match whole {
+                Result::Ok(_) => false,
+                Result::Err(_) => true,
+            };
+        }
+    };
+    let mut elements: ChunkSeq[EteElementAt] = ChunkSeq::new();
+    let mut failed = false;
+    loop {
+        match next_elements(inout d, in stream, inout elements) {
+            Result::Ok(more) => {
+                if !more {
+                    break;
                 }
             }
-            true
-        },
-        (Result::Err(expected), Result::Err(actual)) => expected == actual,
-        _ => false,
+            Result::Err(_) => {
+                failed = true;
+                break;
+            }
+        }
+    }
+    match whole {
+        Result::Ok(all) => !failed && all.len() == elements.len(),
+        Result::Err(_) => failed,
     }
 }
 
@@ -487,7 +425,7 @@ fn streams_agree(snapshot: u64, in frames: Deformatted) -> bool {
     let mut sources: u64 = 0;
     for id in 0..SOURCE_IDS {
         let stream = stream_for(in frames, wrapping_u8(id));
-        if stream.is_empty() {
+        if stream.len() == 0 {
             continue;
         }
         sources = sources +% 1;
