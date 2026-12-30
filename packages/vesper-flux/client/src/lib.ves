@@ -751,6 +751,7 @@ pub const ZSTD_ENCODE: u64 = 16;
 pub const EMPTY_BATCH: u64 = 10;
 const NOT_TRANSACTIONAL: u64 = 11;
 const TRANSACTION_OPEN: u64 = 12;
+@allow(adhoc_sentinel_protocol, reason = "client error code")
 const NO_TRANSACTION: u64 = 13;
 const UNREGISTERED: u64 = 14;
 pub const PRODUCE_RESPONSE: u64 = 15;
@@ -782,6 +783,7 @@ pub struct Producer {
     sequences: ChunkSeq[Route],
     topics: ChunkSeq[u8],
     registrations: ChunkSeq[Route],
+    groups: ChunkSeq[Route],
     names: ChunkSeq[u8],
 }
 
@@ -802,6 +804,7 @@ pub fn producer_init(transactional: bool, in txn: Slice[u8], in reply: Slice[u8]
         sequences: ChunkSeq::new[Route](),
         topics: ChunkSeq::new[u8](),
         registrations: ChunkSeq::new[Route](),
+        groups: ChunkSeq::new[Route](),
         names: ChunkSeq::new[u8](),
     }
 }
@@ -821,6 +824,7 @@ pub fn producer_unopened(in txn: Slice[u8]) -> Producer {
         sequences: ChunkSeq::new[Route](),
         topics: ChunkSeq::new[u8](),
         registrations: ChunkSeq::new[Route](),
+        groups: ChunkSeq::new[Route](),
         names: ChunkSeq::new[u8](),
     }
 }
@@ -865,6 +869,7 @@ pub fn producer_begin(inout p: Producer) eff [Fail[KwErr]] {
     }
     p.active = true;
     p.registrations.clear();
+    p.groups.clear();
     p.names.clear();
 }
 
@@ -880,12 +885,20 @@ fn fence(inout p.{fenced}: Producer, error: KwErr) eff [Fail[KwErr]] {
     Fail::raise(error)
 }
 
-// Kafka partitions are nonnegative. A separate key marks a group in
-// the transaction's set of completed coordinator registrations.
-const GROUP_KEY: i64 = -1;
+// The route key of a consumer group: a group has one registration.
+const GROUP_ROUTE: i64 = 0;
 
-fn registered(in p: Producer, in name: Slice[u8], key: i64) -> bool {
-    route(in p.registrations.as_slice(), in p.names.as_slice(), in name, key) != Option::None
+// Whether the transaction has registered `name`: a topic's `partition`, or a
+// consumer group, which has none.
+fn registered(in p: Producer, in name: Slice[u8], partition: Option[i64]) -> bool {
+    match partition {
+        Option::Some(partition) =>
+            route(in p.registrations.as_slice(), in p.names.as_slice(), in name, partition)
+                != Option::None,
+        Option::None =>
+            route(in p.groups.as_slice(), in p.names.as_slice(), in name, GROUP_ROUTE)
+                != Option::None,
+    }
 }
 
 pub fn producer_add_partition(
@@ -899,7 +912,7 @@ pub fn producer_add_partition(
     if partition < 0 {
         Fail::raise(KwErr::InvalidFrame);
     }
-    if !p.transactional || registered(in p, in topic, partition) {
+    if !p.transactional || registered(in p, in topic, Option::Some(partition)) {
         return ChunkSeq::new[u8]();
     }
     kw_req_add_partitions(
@@ -921,7 +934,7 @@ pub fn producer_add_offsets(
     in group: Slice[u8],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     guard(in p, true);
-    if registered(in p, in group, GROUP_KEY) {
+    if registered(in p, in group, Option::None) {
         return ChunkSeq::new[u8]();
     }
     kw_req_add_offsets(
@@ -935,21 +948,30 @@ pub fn producer_add_offsets(
     )
 }
 
-pub fn producer_registered(inout p: Producer, in name: Slice[u8], key: i64, in reply: Slice[u8])
-    eff [Fail[KwErr]] {
+// Records the broker's answer to the registration of a topic's `partition`,
+// or of a consumer group, which has none.
+pub fn producer_registered(
+    inout p: Producer,
+    in name: Slice[u8],
+    partition: Option[i64],
+    in reply: Slice[u8],
+) eff [Fail[KwErr]] {
     guard(in p, true);
     let status: Result[(), KwErr] = handle Fail[KwErr] in {
-        if key == GROUP_KEY {
-            kw_resp_code(in reply);
-        } else {
-            kw_resp_add_partitions(in reply);
-        }
+        match partition {
+            Option::Some(_) => kw_resp_add_partitions(in reply),
+            Option::None => kw_resp_code(in reply),
+        };
     } with {
         return value => Result::Ok(value),
         raise(error, _) => Result::Err(error),
     };
     match status {
-        Result::Ok(_) => remember(inout p.registrations, inout p.names, in name, key, 1),
+        Result::Ok(_) => match partition {
+            Option::Some(partition) =>
+                remember(inout p.registrations, inout p.names, in name, partition, 1),
+            Option::None => remember(inout p.groups, inout p.names, in name, GROUP_ROUTE, 1),
+        },
         Result::Err(error) => fence(inout p, error),
     }
 }
@@ -968,7 +990,7 @@ pub fn producer_prepare(
     if partition < 0 {
         Fail::raise(KwErr::InvalidFrame);
     }
-    if p.transactional && !registered(in p, in topic, partition) {
+    if p.transactional && !registered(in p, in topic, Option::Some(partition)) {
         Fail::raise(KwErr::WireProtocol(UNREGISTERED));
     }
     if count <= 0 {
@@ -1011,7 +1033,9 @@ pub fn producer_deliver(
     )
 }
 
-pub fn producer_ack(inout p.{fenced}: Producer, in reply: Slice[u8], partition: i64) -> i64
+// The base offset the broker gave the batch: none for a duplicate, whose
+// offset the reply does not repeat.
+pub fn producer_ack(inout p.{fenced}: Producer, in reply: Slice[u8], partition: i64) -> Option[i64]
     eff [Fail[KwErr]] {
     let words = kw_resp_produce(in reply, partition);
     if words.try_get(FOUND) != Option::Some(1) {
@@ -1019,7 +1043,7 @@ pub fn producer_ack(inout p.{fenced}: Producer, in reply: Slice[u8], partition: 
     }
     let code = words.try_get(PRODUCE_ERROR).unwrap_or(0);
     if code == DUPLICATE_SEQUENCE {
-        return -1;
+        return Option::None;
     }
     if code != 0 {
         fence(
@@ -1031,13 +1055,13 @@ pub fn producer_ack(inout p.{fenced}: Producer, in reply: Slice[u8], partition: 
             },
         );
     }
-    words.try_get(BASE_OFFSET).unwrap_or(-1)
+    words.try_get(BASE_OFFSET)
 }
 
 pub fn producer_end(inout p: Producer, corr: i64, in cid: Slice[u8], commit: bool) -> ChunkSeq[u8]
     eff [Fail[KwErr]] {
     guard(in p, true);
-    if p.registrations.try_get(0) == Option::None {
+    if p.registrations.try_get(0) == Option::None && p.groups.try_get(0) == Option::None {
         p.active = false;
         return ChunkSeq::new[u8]();
     }
@@ -1611,7 +1635,7 @@ pub fn group_commit(
     in nums: Slice[i64],
 ) -> ChunkSeq[u8] eff [Fail[KwErr]] {
     guard(in p, true);
-    if !registered(in p, in m.group.as_slice(), GROUP_KEY) {
+    if !registered(in p, in m.group.as_slice(), Option::None) {
         Fail::raise(KwErr::WireProtocol(UNREGISTERED));
     }
     if m.lost || m.joining || m.syncing || m.generation < 0 {

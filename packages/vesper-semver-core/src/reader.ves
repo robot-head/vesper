@@ -17,9 +17,6 @@
 use @vesper/tool-kit::{push_decimal, byte_at};
 use self::content::parse_ident;
 
-// A byte that is not there: the end of the input.
-pub const NO_BYTE: u64 = 256;
-
 // serde_json's recursion limit: `remaining_depth` starts here.
 const RECURSION_LIMIT: u64 = 128;
 
@@ -164,14 +161,15 @@ pub fn new_reader(in data: Slice[u8]) -> Reader {
 // ---------------------------------------------------------------------------
 // Bytes and positions.
 
-pub fn byte(in r: Reader, i: u64) -> u64 {
+// The byte at `i`, `None` at the end of the data.
+pub fn byte(in r: Reader, i: u64) -> Option[u64] {
     match r.data.try_get(i) {
-        Option::Some(b) => widen_u64(b),
-        Option::None => NO_BYTE,
+        Option::Some(b) => Option::Some(widen_u64(b)),
+        Option::None => Option::None,
     }
 }
 
-pub fn peek(in r: Reader) -> u64 {
+pub fn peek(in r: Reader) -> Option[u64] {
     byte(in r, r.index)
 }
 
@@ -180,16 +178,19 @@ pub fn eat(inout r.{index}: Reader) {
 }
 
 // `next_char`: the byte at the index, which is then past it.
-pub fn next(inout r: Reader) -> u64 {
+pub fn next(inout r: Reader) -> Option[u64] {
     let b = byte(in r, r.index);
-    if b != NO_BYTE {
+    if b.is_some() {
         r.index = r.index +% 1;
     }
     b
 }
 
-fn is_digit(b: u64) -> bool {
-    b >= DIGIT_0 && b <= DIGIT_9
+fn is_digit(b: Option[u64]) -> bool {
+    match b {
+        Option::Some(b) => b >= DIGIT_0 && b <= DIGIT_9,
+        Option::None => false,
+    }
 }
 
 // The line and column of index `i` (`SliceRead::position_of_index`).
@@ -197,7 +198,7 @@ fn set_position(inout r: Reader, i: u64) {
     let mut line: u64 = 1;
     let mut start: u64 = 0;
     for k in 0..i {
-        if byte(in r, k) == LINE_FEED {
+        if byte(in r, k) == Option::Some(LINE_FEED) {
             line = line +% 1;
             start = k +% 1;
         }
@@ -272,7 +273,7 @@ pub fn split_position(inout r.{column, line, message, positioned}: Reader) {
             break;
         }
         let b = widen_u64(byte_at(in r.message.as_slice(), i -% 1));
-        if !is_digit(b) {
+        if !is_digit(Option::Some(b)) {
             break;
         }
         digits = digits +% 1;
@@ -297,7 +298,7 @@ pub fn split_position(inout r.{column, line, message, positioned}: Reader) {
             break;
         }
         let b = widen_u64(byte_at(in r.message.as_slice(), j -% 1));
-        if !is_digit(b) {
+        if !is_digit(Option::Some(b)) {
             break;
         }
         line_digits = line_digits +% 1;
@@ -360,10 +361,14 @@ pub fn text_is(in r: Reader, off: u64, len: u64, in s: Str) -> bool {
 // Whitespace, identifiers and recursion.
 
 // `parse_whitespace`: skip blanks, then the first other byte (not consumed).
-pub fn parse_whitespace(inout r: Reader) -> u64 {
+pub fn parse_whitespace(inout r: Reader) -> Option[u64] {
     loop {
         let b = peek(in r);
-        if b == SPACE || b == LINE_FEED || b == TAB || b == CARRIAGE_RETURN {
+        if b == Option::Some(SPACE)
+            || b == Option::Some(LINE_FEED)
+            || b == Option::Some(TAB)
+            || b == Option::Some(CARRIAGE_RETURN)
+        {
             eat(inout r);
         } else {
             return b;
@@ -387,18 +392,18 @@ fn leave(inout r.{left}: Reader) {
 // `end_seq` and `end_map`: the closing byte. The errors are positioned.
 pub fn end_seq(inout r: Reader) -> bool {
     let b = parse_whitespace(inout r);
-    if b == RIGHT_BRACKET {
+    if b == Option::Some(RIGHT_BRACKET) {
         eat(inout r);
         return true;
     }
-    if b == COMMA {
+    if b == Option::Some(COMMA) {
         eat(inout r);
-        if parse_whitespace(inout r) == RIGHT_BRACKET {
+        if parse_whitespace(inout r) == Option::Some(RIGHT_BRACKET) {
             return peek_error(inout r, in TRAILING_COMMA);
         }
         return peek_error(inout r, in TRAILING_CHARACTERS);
     }
-    if b == NO_BYTE {
+    if b.is_none() {
         return peek_error(inout r, in EOF_LIST);
     }
     peek_error(inout r, in TRAILING_CHARACTERS)
@@ -406,14 +411,14 @@ pub fn end_seq(inout r: Reader) -> bool {
 
 pub fn end_map(inout r: Reader) -> bool {
     let b = parse_whitespace(inout r);
-    if b == RIGHT_BRACE {
+    if b == Option::Some(RIGHT_BRACE) {
         eat(inout r);
         return true;
     }
-    if b == COMMA {
+    if b == Option::Some(COMMA) {
         return peek_error(inout r, in TRAILING_COMMA);
     }
-    if b == NO_BYTE {
+    if b.is_none() {
         return peek_error(inout r, in EOF_OBJECT);
     }
     peek_error(inout r, in TRAILING_CHARACTERS)
@@ -461,7 +466,7 @@ pub fn end_map_keep(inout r: Reader) -> bool {
 
 // `Deserializer::end`: nothing but blanks may follow the value.
 pub fn end(inout r: Reader) -> bool {
-    if parse_whitespace(inout r) != NO_BYTE {
+    if parse_whitespace(inout r).is_some() {
         return peek_error(inout r, in TRAILING_CHARACTERS);
     }
     true
@@ -474,10 +479,10 @@ pub fn end(inout r: Reader) -> bool {
 // element follows (its first byte is next); `first` is cleared by the first.
 pub fn seq_has_next(inout r: Reader, inout first: bool) -> bool {
     let b = parse_whitespace(inout r);
-    if b == NO_BYTE {
+    if b.is_none() {
         return peek_error(inout r, in EOF_LIST);
     }
-    if b == RIGHT_BRACKET {
+    if b == Option::Some(RIGHT_BRACKET) {
         // No more elements: the caller sees `r.failed` false.
         return false;
     }
@@ -485,13 +490,13 @@ pub fn seq_has_next(inout r: Reader, inout first: bool) -> bool {
         first = false;
         return true;
     }
-    if b == COMMA {
+    if b == Option::Some(COMMA) {
         eat(inout r);
         let after = parse_whitespace(inout r);
-        if after == RIGHT_BRACKET {
+        if after == Option::Some(RIGHT_BRACKET) {
             return peek_error(inout r, in TRAILING_COMMA);
         }
-        if after == NO_BYTE {
+        if after.is_none() {
             return peek_error(inout r, in EOF_VALUE);
         }
         return true;
@@ -503,29 +508,29 @@ pub fn seq_has_next(inout r: Reader, inout first: bool) -> bool {
 // (its opening quote is next).
 pub fn map_has_next(inout r: Reader, inout first: bool) -> bool {
     let b = parse_whitespace(inout r);
-    if b == NO_BYTE {
+    if b.is_none() {
         return peek_error(inout r, in EOF_OBJECT);
     }
-    if b == RIGHT_BRACE {
+    if b == Option::Some(RIGHT_BRACE) {
         return false;
     }
     if first {
         first = false;
-        if b == QUOTE {
+        if b == Option::Some(QUOTE) {
             return true;
         }
         return peek_error(inout r, in KEY_MUST_BE_A_STRING);
     }
-    if b == COMMA {
+    if b == Option::Some(COMMA) {
         eat(inout r);
         let after = parse_whitespace(inout r);
-        if after == QUOTE {
+        if after == Option::Some(QUOTE) {
             return true;
         }
-        if after == RIGHT_BRACE {
+        if after == Option::Some(RIGHT_BRACE) {
             return peek_error(inout r, in TRAILING_COMMA);
         }
-        if after == NO_BYTE {
+        if after.is_none() {
             return peek_error(inout r, in EOF_VALUE);
         }
         return peek_error(inout r, in KEY_MUST_BE_A_STRING);
@@ -536,11 +541,11 @@ pub fn map_has_next(inout r: Reader, inout first: bool) -> bool {
 // `parse_object_colon`.
 pub fn parse_colon(inout r: Reader) -> bool {
     let b = parse_whitespace(inout r);
-    if b == COLON {
+    if b == Option::Some(COLON) {
         eat(inout r);
         return true;
     }
-    if b == NO_BYTE {
+    if b.is_none() {
         return peek_error(inout r, in EOF_OBJECT);
     }
     peek_error(inout r, in EXPECTED_COLON)
@@ -623,38 +628,46 @@ fn continuation(in text: Slice[u8], i: u64, low: u64, high: u64) -> bool {
     }
 }
 
-fn hex_value(b: u64) -> u64 {
+// The value of a hexadecimal digit, `None` for any other byte.
+fn hex_value(b: Option[u64]) -> Option[u64] {
+    let b = match b {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
     if b >= DIGIT_0 && b <= DIGIT_9 {
-        return b -% DIGIT_0;
+        return Option::Some(b -% DIGIT_0);
     }
     if b >= 97 && b <= 102 {
-        return (b -% 97) +% 10;
+        return Option::Some((b -% 97) +% 10);
     }
     if b >= 65 && b <= 70 {
-        return (b -% 65) +% 10;
+        return Option::Some((b -% 65) +% 10);
     }
-    NO_BYTE
+    Option::None
 }
 
-// `decode_hex_escape`: four hex digits; NO_BYTE (with the error set) when
+// `decode_hex_escape`: four hex digits; `None` (with the error set) when
 // there are fewer than four bytes left or one is not a digit.
-fn decode_hex_escape(inout r: Reader) -> u64 {
+fn decode_hex_escape(inout r: Reader) -> Option[u64] {
     let len = r.data.len();
     if (r.index +% 4) > len {
         r.index = len;
         error(inout r, in EOF_STRING);
-        return NO_BYTE;
+        return Option::None;
     }
     let a = hex_value(byte(in r, r.index));
     let b = hex_value(byte(in r, r.index +% 1));
     let c = hex_value(byte(in r, r.index +% 2));
     let d = hex_value(byte(in r, r.index +% 3));
     r.index = r.index +% 4;
-    if a == NO_BYTE || b == NO_BYTE || c == NO_BYTE || d == NO_BYTE {
-        error(inout r, in INVALID_ESCAPE);
-        return NO_BYTE;
+    match (a, b, c, d) {
+        (Option::Some(a), Option::Some(b), Option::Some(c), Option::Some(d)) =>
+            Option::Some((((a *% 4096) +% (b *% 256)) +% ((c *% 16) +% d))),
+        _ => {
+            error(inout r, in INVALID_ESCAPE);
+            Option::None
+        },
     }
-    (((a *% 4096) +% (b *% 256)) +% ((c *% 16) +% d))
 }
 
 // `push_wtf8_codepoint`.
@@ -678,10 +691,10 @@ fn push_codepoint(inout r.{text}: Reader, n: u64) {
 
 // `parse_escape`: the byte after a backslash.
 fn parse_escape(inout r: Reader) -> bool {
-    let ch = next(inout r);
-    if ch == NO_BYTE {
-        return error(inout r, in EOF_STRING);
-    }
+    let ch = match next(inout r) {
+        Option::Some(ch) => ch,
+        Option::None => return error(inout r, in EOF_STRING),
+    };
     if ch == QUOTE || ch == BACKSLASH || ch == SLASH {
         r.text.push(wrapping_u8(ch));
     } else if ch == LOWER_B {
@@ -705,7 +718,10 @@ fn parse_escape(inout r: Reader) -> bool {
 
 // `parse_unicode_escape` with `validate`: surrogates must pair.
 fn parse_unicode_escape(inout r: Reader) -> bool {
-    let n1 = decode_hex_escape(inout r);
+    let n1 = match decode_hex_escape(inout r) {
+        Option::Some(n1) => n1,
+        Option::None => return false,
+    };
     if r.failed {
         return false;
     }
@@ -718,22 +734,25 @@ fn parse_unicode_escape(inout r: Reader) -> bool {
     }
     // A leading surrogate: a trailing one has to follow as `\uXXXX`.
     let b = peek(in r);
-    if b == NO_BYTE {
+    if b.is_none() {
         return error(inout r, in EOF_STRING);
     }
     eat(inout r);
-    if b != BACKSLASH {
+    if b != Option::Some(BACKSLASH) {
         return error(inout r, in UNEXPECTED_END_OF_HEX);
     }
     let u = peek(in r);
-    if u == NO_BYTE {
+    if u.is_none() {
         return error(inout r, in EOF_STRING);
     }
     eat(inout r);
-    if u != LOWER_U {
+    if u != Option::Some(LOWER_U) {
         return error(inout r, in UNEXPECTED_END_OF_HEX);
     }
-    let n2 = decode_hex_escape(inout r);
+    let n2 = match decode_hex_escape(inout r) {
+        Option::Some(n2) => n2,
+        Option::None => return false,
+    };
     if r.failed {
         return false;
     }
@@ -749,25 +768,24 @@ fn parse_unicode_escape(inout r: Reader) -> bool {
 // decoded string is appended to `text`; `str_offset`/`str_length` name it.
 pub fn parse_str(inout r: Reader) -> bool {
     let begin = r.text.len();
-    let len = r.data.len();
     loop {
         // `skip_to_escape`: up to a quote, a backslash or a control byte,
         // copying what is passed.
         loop {
-            if r.index >= len {
-                break;
-            }
-            let b = byte(in r, r.index);
+            let b = match byte(in r, r.index) {
+                Option::Some(b) => b,
+                Option::None => break,
+            };
             if b == QUOTE || b == BACKSLASH || b < FIRST_PRINTABLE {
                 break;
             }
             r.text.push(wrapping_u8(b));
             r.index = r.index +% 1;
         }
-        if r.index >= len {
-            return error(inout r, in EOF_STRING);
-        }
-        let b = byte(in r, r.index);
+        let b = match byte(in r, r.index) {
+            Option::Some(b) => b,
+            Option::None => return error(inout r, in EOF_STRING),
+        };
         if b == QUOTE {
             r.index = r.index +% 1;
             r.str_offset = begin;

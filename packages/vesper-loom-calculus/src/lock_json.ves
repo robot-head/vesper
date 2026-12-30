@@ -140,7 +140,6 @@ const RELEASE_FIELDS: u64 = 10;
 const EMPTY_ARRAY_BYTES: u64 = 2;
 
 // An absent struct field.
-const MISSING: u64 = 18446744073709551615;
 
 // ---------------------------------------------------------- errors
 
@@ -1001,19 +1000,33 @@ fn field_index(in j: J, a: u64, b: u64, k: u64, hint: u64) -> u64 {
     n
 }
 
+copy struct FieldSpan {
+    start: u64,
+    end: u64,
+}
+
 struct StructFields {
-    spans: ChunkSeq[u64],
+    spans: ChunkSeq[Option[FieldSpan]],
     json: ChunkSeq[u8],
+}
+
+fn field_span(in spans: Slice[Option[FieldSpan]], i: u64) -> Option[FieldSpan] {
+    match spans.try_get(i) {
+        Option::Some(span) => span,
+        Option::None => Option::None,
+    }
 }
 
 // The derived `visit_map`, then `end_map`.
 fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
     let count = kcount(k);
-    // Per field: JSON start and end in `j.out`, or MISSING.
-    let mut fields = StructFields { spans: ChunkSeq::new[u64](), json: ChunkSeq::new[u8]() };
-    for i in 0..count {
-        fields.spans.push(MISSING);
-        fields.spans.push(0);
+    // Per field that was read: its JSON in `j.out`.
+    let mut fields = StructFields {
+        spans: ChunkSeq::new[Option[FieldSpan]](),
+        json: ChunkSeq::new[u8](),
+    };
+    for _ in 0..count {
+        fields.spans.push(Option::None);
     }
     // Each field goes out as `"name":value` as it is read, after a `{`, so
     // fields that come in declaration order with nothing to add or drop
@@ -1022,7 +1035,7 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
     let mark = j.r#out.len();
     j.r#out.push(wrapping_u8(Ch::LBrace));
     let mut in_order = true;
-    let mut last = MISSING;
+    let mut last: Option[u64] = Option::None;
     let mut first = true;
     loop {
         let r = next_key(inout j, in t, inout first);
@@ -1037,17 +1050,16 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
         if !ok {
             return map_failed(inout j, in t);
         }
-        let hint = if last == MISSING || (last +% 1) >= count {
-            0
-        } else {
-            last +% 1
+        let hint = match last {
+            Option::Some(l) => if (l +% 1) >= count { 0 } else { l +% 1 },
+            Option::None => 0,
         };
         let f = field_index(in j, a, b, k, hint);
         if f == count {
             unknown_field(inout j, a, b, k);
             return map_failed(inout j, in t);
         }
-        if qw(in fields.spans, f *% 2) != MISSING {
+        if field_span(in fields.spans.as_slice(), f).is_some() {
             j.msg.clear();
             put(inout j.msg, "duplicate field `");
             put(inout j.msg, kfield(k, f));
@@ -1058,13 +1070,13 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
         if !colon(inout j, in t) {
             return map_failed(inout j, in t);
         }
-        if last != MISSING {
+        if let Option::Some(l) = last {
             j.r#out.push(wrapping_u8(Ch::Comma));
-            if f < last {
+            if f < l {
                 in_order = false;
             }
         }
-        last = f;
+        last = Option::Some(f);
         // Field names need no escapes.
         j.r#out.push(wrapping_u8(Ch::Quote));
         j.r#out.extend(in kfield(k, f).as_bytes());
@@ -1074,12 +1086,11 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
         if !value(inout j, in t, ktype(k, f)) {
             return map_failed(inout j, in t);
         }
-        fields.spans.try_set(f *% 2, start);
-        fields.spans.try_set((f *% 2) +% 1, j.r#out.len());
+        fields.spans.try_set(f, Option::Some(FieldSpan { start, end: j.r#out.len() }));
     }
     // Required fields, in declaration order.
     for i in 0..count {
-        if qw(in fields.spans, i *% 2) == MISSING && !absent_ok(k, i) {
+        if field_span(in fields.spans.as_slice(), i).is_none() && !absent_ok(k, i) {
             j.msg.clear();
             put(inout j.msg, "missing field `");
             put(inout j.msg, kfield(k, i));
@@ -1091,12 +1102,13 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
     eat(inout j);
     let mut fast = in_order;
     for i in 0..count {
-        let s = qw(in fields.spans, i *% 2);
-        let e = qw(in fields.spans, (i *% 2) +% 1);
-        if s == MISSING {
-            fast = fast && kskippable(k, i);
-        } else {
-            fast = fast && !kskipped(k, i, in j.r#out[s..e]);
+        match field_span(in fields.spans.as_slice(), i) {
+            Option::Some(at) => {
+                fast = fast && !kskipped(k, i, in j.r#out[at.start..at.end]);
+            },
+            Option::None => {
+                fast = fast && kskippable(k, i);
+            },
         }
     }
     if fast {
@@ -1106,10 +1118,12 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
     fields.json.push(wrapping_u8(Ch::LBrace));
     let mut written = false;
     for i in 0..count {
-        let s = qw(in fields.spans, i *% 2);
-        let e = qw(in fields.spans, (i *% 2) +% 1);
-        let absent = s == MISSING;
-        if (absent && kskippable(k, i)) || (!absent && kskipped(k, i, in j.r#out[s..e])) {
+        let span = field_span(in fields.spans.as_slice(), i);
+        let skip = match span {
+            Option::Some(at) => kskipped(k, i, in j.r#out[at.start..at.end]),
+            Option::None => kskippable(k, i),
+        };
+        if skip {
             continue;
         }
         if written {
@@ -1119,15 +1133,16 @@ fn struct_from_map(inout j: J, in t: Slice[u8], k: u64) -> bool {
         let name = kfield(k, i).as_bytes();
         json_str(inout fields.json, in name, 0, name.len());
         fields.json.push(wrapping_u8(Ch::Colon));
-        if absent {
-            let ty = ktype(k, i);
-            if is_option(ty) {
-                put(inout fields.json, "null");
-            } else {
-                put_kdefault(inout fields.json, ty);
-            }
-        } else {
-            fields.json.extend(in j.r#out[s..e]);
+        match span {
+            Option::Some(at) => fields.json.extend(in j.r#out[at.start..at.end]),
+            Option::None => {
+                let ty = ktype(k, i);
+                if is_option(ty) {
+                    put(inout fields.json, "null");
+                } else {
+                    put_kdefault(inout fields.json, ty);
+                }
+            },
         }
     }
     fields.json.push(wrapping_u8(Ch::RBrace));

@@ -19,17 +19,7 @@ use @vesper/beacon-arrow-ipc::table::{
     TIMESTAMP,
     UTF8,
 };
-use self::model::{
-    ABSENT,
-    DecodeError,
-    Group,
-    Kind,
-    Text,
-    column_error,
-    column_name,
-    error,
-    no_text,
-};
+use self::model::{DecodeError, Group, Kind, Text, column_error, column_name, error, no_text};
 
 const WIDTH_U8: u64 = 1;
 const WIDTH_U16: u64 = 2;
@@ -43,9 +33,6 @@ pub copy struct Cell {
     pub present: bool,
     pub bits: u64,
 }
-
-// A column of a table: its field index, or `NONE_COLUMN`.
-pub const NONE_COLUMN: u64 = 18446744073709551615;
 
 pub fn charge(inout budget: u64, cost: u64) eff [Fail[DecodeError]] {
     if cost > budget {
@@ -66,26 +53,26 @@ pub fn field_of(in table: ColumnTable, column: u64) -> Field eff [Fail[DecodeErr
     }
 }
 
-// The first top-level column called `name`.
-pub fn find(in table: ColumnTable, in text: ChunkSeq[u8], name: u64) -> u64 {
+// The field index of the first top-level column called `name`.
+pub fn find(in table: ColumnTable, in text: ChunkSeq[u8], name: u64) -> Option[u64] {
     for i in 0..table.fields.len() {
         match table.fields.try_get(i) {
             Option::Some(field) => {
                 if field.depth == 1 && named(in table, in text, field, name) {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => break,
         }
     }
-    NONE_COLUMN
+    Option::None
 }
 
 // The first child of the struct column `parent` called `name`.
-pub fn child(in table: ColumnTable, in text: ChunkSeq[u8], parent: u64, name: u64) -> u64 {
+pub fn child(in table: ColumnTable, in text: ChunkSeq[u8], parent: u64, name: u64) -> Option[u64] {
     let depth = match table.fields.try_get(parent) {
         Option::Some(field) => field.depth,
-        Option::None => return NONE_COLUMN,
+        Option::None => return Option::None,
     };
     for i in parent +% 1..table.fields.len() {
         match table.fields.try_get(i) {
@@ -94,22 +81,22 @@ pub fn child(in table: ColumnTable, in text: ChunkSeq[u8], parent: u64, name: u6
                     break;
                 }
                 if field.depth == depth +% 1 && named(in table, in text, field, name) {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => break,
         }
     }
-    NONE_COLUMN
+    Option::None
 }
 
 pub fn need(in table: ColumnTable, in text: ChunkSeq[u8], name: u64) -> u64
     eff [Fail[DecodeError]] {
     let column = find(in table, in text, name);
-    if column == NONE_COLUMN {
+    if column.is_none() {
         Fail::raise(column_error(Kind::MissingColumn, name));
     }
-    column
+    column.unwrap_or(0)
 }
 
 fn wrong_type(name: u64) eff [Fail[DecodeError]] {
@@ -223,14 +210,15 @@ fn matches_want(field: Field, want: Want) -> bool {
 pub fn numbers(
     in table: ColumnTable,
     in text: ChunkSeq[u8],
-    column: u64,
+    column: Option[u64],
     name: u64,
     rows: u64,
     want: Want,
 ) -> ChunkSeq[Cell] eff [Fail[DecodeError]] {
-    if column == NONE_COLUMN {
-        return absent_cells(rows);
-    }
+    let column = match column {
+        Option::Some(column) => column,
+        Option::None => return absent_cells(rows),
+    };
     let field = field_of(in table, column);
     if !plain(field) || !matches_want(field, want) {
         wrong_type(name);
@@ -244,7 +232,7 @@ fn texts_of(in table: ColumnTable, field: Field) -> ChunkSeq[Text] {
         let slot = slot_of(in table, field.first +% row);
         match slot.value_len {
             Option::Some(len) => {
-                texts.push(Text { start: slot.start, len });
+                texts.push(Text { start: slot.start, len: Option::Some(len) });
             },
             Option::None => {
                 texts.push(no_text());
@@ -261,11 +249,17 @@ fn absent_texts(rows: u64) -> ChunkSeq[Text] {
 }
 
 // A fixed-size binary column of `width` bytes.
-pub fn fixed(in table: ColumnTable, column: u64, name: u64, rows: u64, width: u64) -> ChunkSeq[Text]
-    eff [Fail[DecodeError]] {
-    if column == NONE_COLUMN {
-        return absent_texts(rows);
-    }
+pub fn fixed(
+    in table: ColumnTable,
+    column: Option[u64],
+    name: u64,
+    rows: u64,
+    width: u64,
+) -> ChunkSeq[Text] eff [Fail[DecodeError]] {
+    let column = match column {
+        Option::Some(column) => column,
+        Option::None => return absent_texts(rows),
+    };
     let field = field_of(in table, column);
     if !plain(field) || field.tag != FIXED_BINARY || field.width != width {
         wrong_type(name);
@@ -276,14 +270,15 @@ pub fn fixed(in table: ColumnTable, column: u64, name: u64, rows: u64, width: u6
 // Strings from `Utf8` or a dictionary of `Utf8`, each charged per row.
 pub fn strings(
     in table: ColumnTable,
-    column: u64,
+    column: Option[u64],
     name: u64,
     rows: u64,
     inout budget: u64,
 ) -> ChunkSeq[Text] eff [Fail[DecodeError]] {
-    if column == NONE_COLUMN {
-        return absent_texts(rows);
-    }
+    let column = match column {
+        Option::Some(column) => column,
+        Option::None => return absent_texts(rows),
+    };
     let field = field_of(in table, column);
     if field.tag != UTF8
         || (field.dictionary && (field.key_signed || field.key_width > MAX_KEY_WIDTH))
@@ -309,14 +304,15 @@ pub fn strings(
 // Byte strings from `Binary` or a dictionary of it, each charged per row.
 pub fn binaries(
     in table: ColumnTable,
-    column: u64,
+    column: Option[u64],
     name: u64,
     rows: u64,
     inout budget: u64,
 ) -> ChunkSeq[Text] eff [Fail[DecodeError]] {
-    if column == NONE_COLUMN {
-        return absent_texts(rows);
-    }
+    let column = match column {
+        Option::Some(column) => column,
+        Option::None => return absent_texts(rows),
+    };
     let field = field_of(in table, column);
     if !plain(field) || field.tag != BINARY {
         wrong_type(name);
@@ -335,17 +331,20 @@ pub fn binaries(
 pub fn lists(
     in table: ColumnTable,
     in text: ChunkSeq[u8],
-    column: u64,
+    column: Option[u64],
     name: u64,
     rows: u64,
     item: Want,
     inout words: ChunkSeq[u64],
 ) -> ChunkSeq[Group] eff [Fail[DecodeError]] {
     let mut groups = ChunkSeq::new[Group]();
-    if column == NONE_COLUMN {
-        groups.resize(rows, Group { first: 0, count: 0 });
-        return groups;
-    }
+    let column = match column {
+        Option::Some(column) => column,
+        Option::None => {
+            groups.resize(rows, Group { first: 0, count: 0 });
+            return groups;
+        },
+    };
     let field = field_of(in table, column);
     if field.tag != LIST {
         wrong_type(name);
@@ -401,7 +400,11 @@ pub fn require_struct(in table: ColumnTable, column: u64, name: u64) eff [Fail[D
     }
 }
 
-pub fn row_valid(in table: ColumnTable, column: u64, row: u64) -> bool {
+pub fn row_valid(in table: ColumnTable, column: Option[u64], row: u64) -> bool {
+    let column = match column {
+        Option::Some(column) => column,
+        Option::None => return false,
+    };
     match table.fields.try_get(column) {
         Option::Some(field) => slot_of(in table, field.first +% row).value_len.is_some(),
         Option::None => false,

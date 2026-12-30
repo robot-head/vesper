@@ -70,8 +70,8 @@ const SYNC_FAILED: u64 = 2000000;
 const ERRNO_SHIFT: u64 = 4294967296;
 // Linux's EIO.
 const EIO: u64 = 5;
-const NOT_RUN: u64 = 18446744073709551615;
 // The first failed check.
+@allow(adhoc_sentinel_protocol, reason = "a code the program reports")
 const NO_ARGUMENTS: i32 = 1;
 const NOT_LOADED: i32 = 2;
 const UNFAILED: i32 = 3;
@@ -110,7 +110,7 @@ fn watched_sync(
 
 // What one run of the guest showed.
 struct Run {
-    answer: u64,
+    answer: Option[u64],
     calls: u64,
     // The kinds of the first three descriptors synced.
     first: u64,
@@ -119,7 +119,7 @@ struct Run {
 }
 
 fn not_run() -> Run {
-    Run { answer: NOT_RUN, calls: 0, first: 0, second: 0, third: 0 }
+    Run { answer: Option::None, calls: 0, first: 0, second: 0, third: 0 }
 }
 
 fn watch(linker: u64, state: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
@@ -139,22 +139,22 @@ fn watch(linker: u64, state: u64) -> bool eff [Ffi[Wasmtime], Ffi[WasmtimeMemory
     error == 0
 }
 
-fn guest_answer(linker: u64, context: u64, component: u64) -> u64
+fn guest_answer(linker: u64, context: u64, component: u64) -> Option[u64]
     eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
     let instance = match instantiate(linker, context, component) {
         Result::Ok(made) => made,
-        Result::Err(_) => return NOT_RUN,
+        Result::Err(_) => return Option::None,
     };
     let function = match exported_function(context, in instance, ENTRY_INTERFACE, ENTRY_FUNCTION) {
         Option::Some(found) => found,
-        Option::None => return NOT_RUN,
+        Option::None => return Option::None,
     };
     let args = new_values(1);
     let results = new_values(1);
     let answer = if call(context, in function, args, 0, results, 1) == 0 {
-        scalar_of(results)
+        Option::Some(scalar_of(results))
     } else {
-        NOT_RUN
+        Option::None
     };
     delete_values(args, 1);
     delete_values(results, 1);
@@ -233,7 +233,7 @@ fn checks(in wasm: Slice[u8], in directory: Slice[u8]) -> i32
     // A replacement syncs the new file and then its directory; the guest then
     // syncs the directory. The file and the directory are different kinds.
     let clean = run(engine, component, empty, in directory, 0);
-    if clean.answer != 0
+    if clean.answer != Option::Some(0)
         || clean.calls != 3
         || clean.first == clean.second
         || clean.second != clean.third
@@ -241,17 +241,20 @@ fn checks(in wasm: Slice[u8], in directory: Slice[u8]) -> i32
         return UNFAILED;
     }
     let directory_failed = run(engine, component, empty, in directory, 2);
-    if directory_failed.calls != 2
-        || directory_failed.answer < REPLACE_FAILED
-        || directory_failed.answer >= SYNC_FAILED
-    {
+    let replace_reported = match directory_failed.answer {
+        Option::Some(answer) => answer >= REPLACE_FAILED && answer < SYNC_FAILED,
+        Option::None => false,
+    };
+    if directory_failed.calls != 2 || !replace_reported {
         return DIRECTORY_SYNC_UNREPORTED;
     }
     let sync_failed = run(engine, component, empty, in directory, 3);
-    if sync_failed.calls != 3
-        || sync_failed.answer < SYNC_FAILED
-        || (sync_failed.answer -% SYNC_FAILED) / ERRNO_SHIFT != EIO
-    {
+    let sync_reported = match sync_failed.answer {
+        Option::Some(answer) =>
+            answer >= SYNC_FAILED && (answer -% SYNC_FAILED) / ERRNO_SHIFT == EIO,
+        Option::None => false,
+    };
+    if sync_failed.calls != 3 || !sync_reported {
         return SYNC_UNREPORTED;
     }
     wasmtime_component_delete(empty);

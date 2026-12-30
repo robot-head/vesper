@@ -75,12 +75,14 @@ use @vesper/clif::codes::{
     TY_OTHER,
 };
 
-// Kinds (`Kind`): 0 for none.
-const K_NONE: u64 = 0;
-const K_INV: u64 = 1;
-const K_SCALAR: u64 = 2;
-const K_LANE: u64 = 3;
-const K_STORE: u64 = 4;
+// How a value or instruction of the loop behaves from lane to lane.
+copy enum LoopKind {
+    LoopUnkinded,
+    LoopInvariant,
+    LoopScalar,
+    LoopLane,
+    LoopStore,
+}
 
 // Widening stages (`WidenStage`): 0 for none.
 const S_U8: u64 = 1;
@@ -88,9 +90,6 @@ const S_I8: u64 = 2;
 const S_SINT: u64 = 3;
 const S_F32: u64 = 4;
 const S_BITS: u64 = 5;
-
-// The step of a scalar with no known step.
-const NO_STEP: i64 = -9223372036854775808;
 
 fn add(a: u64, b: u64) -> u64 {
     a +% b
@@ -111,7 +110,7 @@ fn u64_of(x: i64) -> u64 {
 // Per-value tables of one plan: a kind and a step, or a widening stage and
 // its scale.
 pub struct Kinds {
-    kind: ChunkSeq[u8],
+    kind: ChunkSeq[LoopKind],
     step: ChunkSeq[i64],
     // whether step is known
     known: ChunkSeq[u8],
@@ -121,13 +120,13 @@ pub struct Kinds {
 
 fn new_kinds(n: u64) -> Kinds {
     let mut k = Kinds {
-        kind: ChunkSeq::new[u8](),
+        kind: ChunkSeq::new[LoopKind](),
         step: ChunkSeq::new[i64](),
         known: ChunkSeq::new[u8](),
         stage: ChunkSeq::new[u8](),
         scale: ChunkSeq::new[u32](),
     };
-    k.kind.resize(n, 0);
+    k.kind.resize(n, LoopKind::LoopUnkinded);
     k.step.resize(n, 0);
     k.known.resize(n, 0);
     k.stage.resize(n, 0);
@@ -136,11 +135,8 @@ fn new_kinds(n: u64) -> Kinds {
 }
 
 impl Kinds {
-    fn get(in self, v: u32) -> u64 {
-        match self.kind.try_get(w(v)) {
-            Option::Some(x) => widen_u64(x),
-            Option::None => K_NONE,
-        }
+    fn get(in self, v: u32) -> LoopKind {
+        self.kind.try_get(w(v)).unwrap_or(LoopKind::LoopUnkinded)
     }
 
     fn known_step(in self, v: u32) -> bool {
@@ -154,8 +150,8 @@ impl Kinds {
         self.step.try_get(w(v)).unwrap_or(0)
     }
 
-    fn set(inout self.{kind, known, step}, v: u32, kind: u64, known: bool, step: i64) {
-        let a = self.kind.try_set(w(v), wrapping_u8(kind));
+    fn set(inout self.{kind, known, step}, v: u32, kind: LoopKind, known: bool, step: i64) {
+        let a = self.kind.try_set(w(v), kind);
         let b = self.known.try_set(w(v), if known { 1 } else { 0 });
         let c = self.step.try_set(w(v), step);
     }
@@ -220,7 +216,7 @@ pub struct Plan {
     bound: u32,
     delta: i64,
     insts: ChunkSeq[u32],
-    kinds: ChunkSeq[u8],
+    kinds: ChunkSeq[LoopKind],
     direction: i64,
     entries: ChunkSeq[u32],
 }
@@ -374,11 +370,11 @@ fn same_direction(direction: i64, step: i64) -> i64 {
 }
 
 // The `s(k)` of `step`: whether the kind has a step (into `out`).
-fn kind_step(kind: u64, known: bool, st: i64, inout r#out: i64) -> bool {
-    if kind == K_INV {
+fn kind_step(kind: LoopKind, known: bool, st: i64, inout r#out: i64) -> bool {
+    if kind == LoopKind::LoopInvariant {
         r#out = 0;
         true
-    } else if kind == K_SCALAR && known {
+    } else if kind == LoopKind::LoopScalar && known {
         r#out = st;
         true
     } else {
@@ -428,13 +424,13 @@ fn step(
             checked_add_i64(a, b)
         } else if op == OP_ISUB {
             checked_sub_i64(a, b)
-        } else if op == OP_IMUL && arg_kinds.kind_at(1) == K_INV {
+        } else if op == OP_IMUL && arg_kinds.kind_at(1) == LoopKind::LoopInvariant {
             let mut c: i64 = 0;
             if !constant(in f, u32_at(in args, 1), inout c) {
                 return false;
             }
             checked_mul_i64(a, c)
-        } else if op == OP_IMUL && arg_kinds.kind_at(0) == K_INV {
+        } else if op == OP_IMUL && arg_kinds.kind_at(0) == LoopKind::LoopInvariant {
             let mut c: i64 = 0;
             if !constant(in f, u32_at(in args, 0), inout c) {
                 return false;
@@ -489,14 +485,14 @@ fn i64_at(in s: Slice[i64], i: u64) -> i64 {
 // One instruction's arguments as `step` sees them: each argument's kind,
 // whether its step is known, and that step, in argument order.
 struct ArgKinds {
-    kinds: ChunkSeq[u64],
+    kinds: ChunkSeq[LoopKind],
     known: ChunkSeq[u8],
     steps: ChunkSeq[i64],
 }
 
 fn arg_kinds_new() -> ArgKinds {
     ArgKinds {
-        kinds: ChunkSeq::new[u64](),
+        kinds: ChunkSeq::new[LoopKind](),
         known: ChunkSeq::new[u8](),
         steps: ChunkSeq::new[i64](),
     }
@@ -510,7 +506,7 @@ impl ArgKinds {
     }
 
     // Appends argument `v` of kind `kind`, with its step from `values`.
-    fn push(inout self, in values: Kinds, v: u32, kind: u64) {
+    fn push(inout self, in values: Kinds, v: u32, kind: LoopKind) {
         self.kinds.push(kind);
         self.known.push(if values.known_step(v) { 1 } else { 0 });
         self.steps.push(values.step_of(v));
@@ -520,8 +516,8 @@ impl ArgKinds {
         self.kinds.len()
     }
 
-    fn kind_at(in self, a: u64) -> u64 {
-        u64_at(in self.kinds, a)
+    fn kind_at(in self, a: u64) -> LoopKind {
+        self.kinds.try_get(a).unwrap_or(LoopKind::LoopUnkinded)
     }
 
     fn known_at(in self, a: u64) -> bool {
@@ -576,19 +572,19 @@ fn looped(b: u32, h: u32, body: u32, latch: u32) -> bool {
     b != NONE && (b == h || b == body || b == latch)
 }
 
-// `kind_of`: the kind of `v` (resolved), K_NONE when it has none (a value
+// `kind_of`: the kind of `v` (resolved), LoopUnkinded when it has none (a value
 // defined in the loop that no kind covers, or one with no block).
-fn kind_of(in f: Func, in k: Kinds, v0: u32, h: u32, body: u32, latch: u32) -> u64 {
+fn kind_of(in f: Func, in k: Kinds, v0: u32, h: u32, body: u32, latch: u32) -> LoopKind {
     let v = f.resolve(v0);
     let x = k.get(v);
-    if x != K_NONE {
+    if x != LoopKind::LoopUnkinded {
         return x;
     }
     let db = f.def_block(v);
     if db == NONE || looped(db, h, body, latch) {
-        K_NONE
+        LoopKind::LoopUnkinded
     } else {
-        K_INV
+        LoopKind::LoopInvariant
     }
 }
 
@@ -748,7 +744,7 @@ fn plan(in f: Func, h: u32, inout p: Plan) -> bool {
     }
     // The body's instructions.
     let mut kinds = new_kinds(f.nvalues());
-    kinds.set(j, K_SCALAR, true, delta);
+    kinds.set(j, LoopKind::LoopScalar, true, delta);
     p.insts.clear();
     p.kinds.clear();
     let mut direction: i64 = 0;
@@ -765,7 +761,7 @@ fn plan(in f: Func, h: u32, inout p: Plan) -> bool {
         for a in 0..f.nargs(i) {
             let v = f.resolve(f.arg(i, a));
             let k = kind_of(in f, in kinds, v, h, body, latch);
-            if k == K_NONE {
+            if k == LoopKind::LoopUnkinded {
                 return false;
             }
             args.push(v);
@@ -774,35 +770,35 @@ fn plan(in f: Func, h: u32, inout p: Plan) -> bool {
         let row = f.inst(w(i));
         let op = row.op;
         let result_count = f.nresults(i);
-        let mut kind = K_NONE;
+        let mut kind = LoopKind::LoopUnkinded;
         let mut known = false;
         let mut scalar_step: i64 = 0;
         if op == OP_LOAD {
             let ty = f.value_type(f.result(i, 0));
-            if arg_kinds.kind_at(0) == K_INV && readonly_can_move(row.mem) {
-                kind = K_INV;
+            if arg_kinds.kind_at(0) == LoopKind::LoopInvariant && readonly_can_move(row.mem) {
+                kind = LoopKind::LoopInvariant;
             } else if ty == TY_I64 && !stores && plain(row.mem) {
-                if arg_kinds.kind_at(0) != K_SCALAR || !arg_kinds.known_at(0) {
+                if arg_kinds.kind_at(0) != LoopKind::LoopScalar || !arg_kinds.known_at(0) {
                     return false;
                 }
                 direction = same_direction(direction, arg_kinds.step_at(0));
                 if direction == 0 {
                     return false;
                 }
-                kind = K_LANE;
+                kind = LoopKind::LoopLane;
             } else {
                 return false;
             }
         } else if op == OP_STORE {
             let ty = f.value_type(u32_at(in args, 0));
-            if arg_kinds.kind_at(1) != K_SCALAR || !arg_kinds.known_at(1) {
+            if arg_kinds.kind_at(1) != LoopKind::LoopScalar || !arg_kinds.known_at(1) {
                 return false;
             }
             let k0 = arg_kinds.kind_at(0);
-            if ty != TY_I64 || !plain(row.mem) || k0 == K_STORE {
+            if ty != TY_I64 || !plain(row.mem) || k0 == LoopKind::LoopStore {
                 return false;
             }
-            if k0 != K_LANE && k0 != K_INV {
+            if k0 != LoopKind::LoopLane && k0 != LoopKind::LoopInvariant {
                 return false;
             }
             direction = same_direction(direction, arg_kinds.step_at(1));
@@ -810,7 +806,7 @@ fn plan(in f: Func, h: u32, inout p: Plan) -> bool {
                 return false;
             }
             stores = true;
-            kind = K_STORE;
+            kind = LoopKind::LoopStore;
         } else {
             if result_count != 1 || !pure(op) {
                 return false;
@@ -820,18 +816,18 @@ fn plan(in f: Func, h: u32, inout p: Plan) -> bool {
             let mut operands_ok = true;
             for a in 0..arg_kinds.len() {
                 let k = arg_kinds.kind_at(a);
-                if k != K_INV {
+                if k != LoopKind::LoopInvariant {
                     all_inv = false;
                 }
-                if k == K_LANE {
+                if k == LoopKind::LoopLane {
                     any_lane = true;
                 }
-                if k != K_LANE && k != K_INV {
+                if k != LoopKind::LoopLane && k != LoopKind::LoopInvariant {
                     operands_ok = false;
                 }
             }
             if all_inv {
-                kind = K_INV;
+                kind = LoopKind::LoopInvariant;
             } else if any_lane {
                 let lane_op = op == OP_IADD
                     || op == OP_ISUB
@@ -841,9 +837,9 @@ fn plan(in f: Func, h: u32, inout p: Plan) -> bool {
                 if !lane_op || !operands_ok || f.value_type(f.result(i, 0)) != TY_I64 {
                     return false;
                 }
-                kind = K_LANE;
+                kind = LoopKind::LoopLane;
             } else {
-                kind = K_SCALAR;
+                kind = LoopKind::LoopScalar;
                 known = step(in f, i, in args, in arg_kinds, inout scalar_step);
             }
         }
@@ -851,7 +847,7 @@ fn plan(in f: Func, h: u32, inout p: Plan) -> bool {
             kinds.set(f.resolve(f.result(i, 0)), kind, known, scalar_step);
         }
         p.insts.push(i);
-        p.kinds.push(wrapping_u8(kind));
+        p.kinds.push(kind);
         i = f.next_inst(i);
     }
     if !stores || direction == 0 {
@@ -871,7 +867,7 @@ fn plan(in f: Func, h: u32, inout p: Plan) -> bool {
             for a in 0..f.nargs(q) {
                 let v = f.resolve(f.arg(q, a));
                 let k = kinds.get(v);
-                if (k == K_LANE || k == K_SCALAR) && v != j {
+                if (k == LoopKind::LoopLane || k == LoopKind::LoopScalar) && v != j {
                     return false;
                 }
             }
@@ -978,12 +974,12 @@ fn addresses(
     stores.clear();
     for q in 0..p.insts.len() {
         let i = u32_at(in p.insts, q);
-        let kind = widen_u64(u8_at(in p.kinds.as_slice(), q));
-        if kind == K_SCALAR {
+        let kind = p.kinds.try_get(q).unwrap_or(LoopKind::LoopUnkinded);
+        if kind == LoopKind::LoopScalar {
             let old = f.resolve(f.result(i, 0));
             let new = copy_inst(inout f, b, i, in m);
             m.put(old, new);
-        } else if kind == K_LANE || kind == K_STORE {
+        } else if kind == LoopKind::LoopLane || kind == LoopKind::LoopStore {
             let op = f.op(i);
             let addr0 = if op == OP_LOAD {
                 f.arg(i, 0)
@@ -999,7 +995,7 @@ fn addresses(
             } else {
                 iadd_imm(inout f, b, addr, off)
             };
-            if kind == K_LANE {
+            if kind == LoopKind::LoopLane {
                 loads.push(e);
             } else {
                 stores.push(e);
@@ -1038,7 +1034,7 @@ fn emit(inout f: Func, in p: Plan) {
     let jv = u32_at(in fr, 3);
     let mut invariants = new_map(f.nvalues());
     for q in 0..p.insts.len() {
-        if widen_u64(u8_at(in p.kinds.as_slice(), q)) == K_INV {
+        if p.kinds.try_get(q) == Option::Some(LoopKind::LoopInvariant) {
             let i = u32_at(in p.insts, q);
             let old = if f.nresults(i) > 0 {
                 f.resolve(f.result(i, 0))
@@ -1103,8 +1099,8 @@ fn emit(inout f: Func, in p: Plan) {
     let mut si: u64 = 0;
     for q in 0..p.insts.len() {
         let i = u32_at(in p.insts, q);
-        let kind = widen_u64(u8_at(in p.kinds.as_slice(), q));
-        if kind == K_LANE {
+        let kind = p.kinds.try_get(q).unwrap_or(LoopKind::LoopUnkinded);
+        if kind == LoopKind::LoopLane {
             let result = f.resolve(f.result(i, 0));
             let op = f.op(i);
             let v = if op == OP_LOAD {
@@ -1117,7 +1113,7 @@ fn emit(inout f: Func, in p: Plan) {
                 bin(inout f, lanes, op, a, b)
             };
             vectors.put(result, v);
-        } else if kind == K_STORE {
+        } else if kind == LoopKind::LoopStore {
             let value = f.arg(i, 0);
             let v = operand(inout f, lanes, in vectors, inout splats, in lane0, value);
             let addr = lower(inout f, p.direction, lanes, u32_at(in stores, si));
@@ -1237,7 +1233,7 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
         return false;
     }
     let mut kinds = new_kinds(f.nvalues());
-    kinds.set(j, K_SCALAR, true, 1);
+    kinds.set(j, LoopKind::LoopScalar, true, 1);
     p.invariants.clear();
     p.scalars.clear();
     let mut src_addr = NONE;
@@ -1264,7 +1260,7 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
                 return false;
             }
             let a0 = u32_at(in args, 0);
-            if kind_of(in f, in kinds, a0, h, body, NONE) != K_SCALAR
+            if kind_of(in f, in kinds, a0, h, body, NONE) != LoopKind::LoopScalar
                 || !kinds.known_step(a0)
                 || kinds.step_of(a0) != 1
             {
@@ -1278,10 +1274,10 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
             continue;
         }
         if op == OP_LOAD {
-            if kind_of(in f, in kinds, u32_at(in args, 0), h, body, NONE) == K_INV
+            if kind_of(in f, in kinds, u32_at(in args, 0), h, body, NONE) == LoopKind::LoopInvariant
                 && readonly_can_move(row.mem)
             {
-                kinds.set(f.resolve(f.result(i, 0)), K_INV, false, 0);
+                kinds.set(f.resolve(f.result(i, 0)), LoopKind::LoopInvariant, false, 0);
                 p.invariants.push(i);
                 i = f.next_inst(i);
                 continue;
@@ -1293,7 +1289,7 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
                 return false;
             }
             let a1 = u32_at(in args, 1);
-            if kind_of(in f, in kinds, a1, h, body, NONE) != K_SCALAR
+            if kind_of(in f, in kinds, a1, h, body, NONE) != LoopKind::LoopScalar
                 || !kinds.known_step(a1)
                 || kinds.step_of(a1) != 4
             {
@@ -1338,7 +1334,7 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
                 && st0 == S_F32
                 && s0 == NONE
                 && args.len() == 2
-                && kind_of(in f, in kinds, a1, h, body, NONE) == K_INV
+                && kind_of(in f, in kinds, a1, h, body, NONE) == LoopKind::LoopInvariant
                 && f.value_type(a1) == TY_F32
             {
                 kinds.set_stage(r, S_F32, a1);
@@ -1355,7 +1351,7 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
         if op == OP_FMUL && args.len() == 2 {
             let a0 = u32_at(in args, 0);
             let a1 = u32_at(in args, 1);
-            if kind_of(in f, in kinds, a0, h, body, NONE) == K_INV
+            if kind_of(in f, in kinds, a0, h, body, NONE) == LoopKind::LoopInvariant
                 && f.value_type(a0) == TY_F32
                 && kinds.stage_of(a1) == S_F32
                 && kinds.scale_of(a1) == NONE
@@ -1370,21 +1366,21 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
         for a in 0..args.len() {
             let v = u32_at(in args, a);
             let k = kind_of(in f, in kinds, v, h, body, NONE);
-            if k == K_NONE {
+            if k == LoopKind::LoopUnkinded {
                 return false;
             }
-            if k != K_INV {
+            if k != LoopKind::LoopInvariant {
                 all_inv = false;
             }
             arg_kinds.push(in kinds, v, k);
         }
         if all_inv {
-            kinds.set(r, K_INV, false, 0);
+            kinds.set(r, LoopKind::LoopInvariant, false, 0);
             p.invariants.push(i);
         } else {
             let mut st: i64 = 0;
             let known = step(in f, i, in args, in arg_kinds, inout st);
-            kinds.set(r, K_SCALAR, known, st);
+            kinds.set(r, LoopKind::LoopScalar, known, st);
             p.scalars.push(i);
         }
         i = f.next_inst(i);
@@ -1399,7 +1395,7 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
         }
         for a in 0..f.nargs(q) {
             let rv = f.resolve(f.arg(q, a));
-            if rv != j && (kinds.get(rv) != K_NONE || kinds.stage_of(rv) != 0) {
+            if rv != j && (kinds.get(rv) != LoopKind::LoopUnkinded || kinds.stage_of(rv) != 0) {
                 return false;
             }
         }
@@ -1418,7 +1414,7 @@ fn plan_widen(in f: Func, h: u32, inout p: WidenPlan) -> bool {
                 }
                 for a in 0..f.nargs(q) {
                     let rv = f.resolve(f.arg(q, a));
-                    if kinds.get(rv) != K_NONE || kinds.stage_of(rv) != 0 {
+                    if kinds.get(rv) != LoopKind::LoopUnkinded || kinds.stage_of(rv) != 0 {
                         return false;
                     }
                 }
@@ -1590,7 +1586,7 @@ pub fn vectorize_func(inout f: Func) -> ChunkSeq[u64] {
             bound: NONE,
             delta: 0,
             insts: ChunkSeq::new[u32](),
-            kinds: ChunkSeq::new[u8](),
+            kinds: ChunkSeq::new[LoopKind](),
             direction: 0,
             entries: ChunkSeq::new[u32](),
         };

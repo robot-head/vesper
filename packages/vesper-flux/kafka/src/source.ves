@@ -126,13 +126,14 @@ const MAX_U64: u64 = 18446744073709551615;
 // The digits of the largest u64.
 const DECIMAL_DIGITS: u64 = 20;
 // Why a record is malformed.
-pub const RECORD_FINE: u64 = 0;
-const NO_VALUE: u64 = 1;
-const WRONG_LENGTH: u64 = 2;
-const WRONG_PARTITION: u64 = 3;
-const WRONG_SCHEMA: u64 = 4;
-const RESERVED_FLAGS: u64 = 5;
-const WRONG_WEIGHT: u64 = 6;
+pub enum RecordFault {
+    FaultNoValue,
+    FaultLength,
+    FaultPartition,
+    FaultSchema,
+    FaultFlags,
+    FaultWeight,
+}
 
 // The Kafka partition of each binding, in the policy's order.
 pub struct Bindings {
@@ -609,10 +610,10 @@ pub fn check_record(
     width: u64,
     i: u64,
     inout words: ChunkSeq[i64],
-) -> u64 {
+) -> Option[RecordFault] {
     words.clear();
     if !records_has_value(in found, k) {
-        return NO_VALUE;
+        return Option::Some(RecordFault::FaultNoValue);
     }
     let value = records_value(in found, k);
     let parsed: Result[ChunkSeq[i64], CdcErr] = handle Fail[CdcErr] in {
@@ -623,7 +624,7 @@ pub fn check_record(
     };
     match parsed {
         Result::Ok(decoded) => words.extend(in decoded.as_slice()),
-        Result::Err(_) => return WRONG_LENGTH,
+        Result::Err(_) => return Option::Some(RecordFault::FaultLength),
     }
     let header = header_of(in words.as_slice());
     let routed: Result[u64, FluxError] = handle Fail[FluxError] in {
@@ -634,16 +635,16 @@ pub fn check_record(
     };
     match routed {
         Result::Ok(binding) => if binding == i {
-            RECORD_FINE
+            Option::None
         } else {
-            WRONG_PARTITION
+            Option::Some(RecordFault::FaultPartition)
         },
-        Result::Err(error) => match error {
-            FluxError::CdcSchemaId => WRONG_SCHEMA,
-            FluxError::CdcReservedFlags => RESERVED_FLAGS,
-            FluxError::CdcBadWeight => WRONG_WEIGHT,
-            _ => WRONG_PARTITION,
-        },
+        Result::Err(error) => Option::Some(match error {
+            FluxError::CdcSchemaId => RecordFault::FaultSchema,
+            FluxError::CdcReservedFlags => RecordFault::FaultFlags,
+            FluxError::CdcBadWeight => RecordFault::FaultWeight,
+            _ => RecordFault::FaultPartition,
+        }),
     }
 }
 
@@ -658,36 +659,26 @@ fn header_of(in words: Slice[i64]) -> CdcHeader {
     }
 }
 
-pub fn malformed(reason: u64) -> KafkaError {
-    if reason == NO_VALUE {
-        KafkaError::KafkaRecordMissing
-    } else if reason == WRONG_LENGTH {
-        KafkaError::KafkaCdc { error: CdcErr::RecordLength }
-    } else if reason == WRONG_SCHEMA {
-        KafkaError::KafkaCdc { error: CdcErr::Schema }
-    } else if reason == RESERVED_FLAGS {
-        KafkaError::KafkaCdc { error: CdcErr::Flags }
-    } else if reason == WRONG_WEIGHT {
-        KafkaError::KafkaCdc { error: CdcErr::Weight }
-    } else {
-        KafkaError::KafkaCdc { error: CdcErr::Partition }
+pub fn malformed(reason: RecordFault) -> KafkaError {
+    match reason {
+        RecordFault::FaultNoValue => KafkaError::KafkaRecordMissing,
+        RecordFault::FaultLength => KafkaError::KafkaCdc { error: CdcErr::RecordLength },
+        RecordFault::FaultSchema => KafkaError::KafkaCdc { error: CdcErr::Schema },
+        RecordFault::FaultFlags => KafkaError::KafkaCdc { error: CdcErr::Flags },
+        RecordFault::FaultWeight => KafkaError::KafkaCdc { error: CdcErr::Weight },
+        RecordFault::FaultPartition => KafkaError::KafkaCdc { error: CdcErr::Partition },
     }
 }
 
 // The dead-letter header text of a malformed record.
-fn reason_text(reason: u64) -> Str {
-    if reason == NO_VALUE {
-        "Cdc(\"record without value\")"
-    } else if reason == WRONG_LENGTH {
-        "Cdc(\"record length\")"
-    } else if reason == WRONG_SCHEMA {
-        "Cdc(\"schema\")"
-    } else if reason == RESERVED_FLAGS {
-        "Cdc(\"reserved flags\")"
-    } else if reason == WRONG_WEIGHT {
-        "Cdc(\"weight\")"
-    } else {
-        "Cdc(\"partition\")"
+fn reason_text(reason: RecordFault) -> Str {
+    match reason {
+        RecordFault::FaultNoValue => "Cdc(\"record without value\")",
+        RecordFault::FaultLength => "Cdc(\"record length\")",
+        RecordFault::FaultSchema => "Cdc(\"schema\")",
+        RecordFault::FaultFlags => "Cdc(\"reserved flags\")",
+        RecordFault::FaultWeight => "Cdc(\"weight\")",
+        RecordFault::FaultPartition => "Cdc(\"partition\")",
     }
 }
 
@@ -726,7 +717,7 @@ fn dead_copy(
     k: u64,
     in topic: Slice[u8],
     partition: i64,
-    reason: u64,
+    reason: RecordFault,
 ) {
     let mut position = ChunkSeq::new[u8]();
     position.extend(in topic);
@@ -840,7 +831,7 @@ fn decode(inout source: KafkaSource, in start: Slice[Position], in ends: Slice[i
             fetched = fetched +% 1;
             charge(inout budget, 1);
             let reason = check_record(in source.policy, in found, k, width, i, inout words);
-            if reason != RECORD_FINE {
+            if let Option::Some(reason) = reason {
                 if source.dead_letter.len() == 0 {
                     Fail::raise(malformed(reason));
                 }
