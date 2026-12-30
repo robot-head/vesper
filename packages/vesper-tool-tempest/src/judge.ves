@@ -33,6 +33,7 @@ use @vesper/json-doc::json::{
 };
 use @vesper-test/tempest::dsg::{Anomaly, ConsistencyModel};
 use @vesper-test/tempest::elle::{MicroOp, Report, Transaction, TxnStatus, analyze};
+use @vesper-test/tempest::maelstrom::{OP_APPEND, OP_READ};
 use @vesper-test/tempest::linear::{
     Completion,
     DEFAULT_WGL_STEP_BUDGET,
@@ -41,6 +42,15 @@ use @vesper-test/tempest::linear::{
     check,
 };
 
+// The values of an event's `type` and `f`.
+const TYPE_INVOKE: Str = "invoke";
+const TYPE_OK: Str = "ok";
+const TYPE_FAIL: Str = "fail";
+const TYPE_INFO: Str = "info";
+const F_READ: Str = "read";
+const F_WRITE: Str = "write";
+const F_CAS: Str = "cas";
+const F_TXN: Str = "txn";
 const LINE_FEED: u8 = 10;
 const COMMA: u8 = 44;
 const RIGHT_BRACKET: u8 = 93;
@@ -128,13 +138,13 @@ fn header(in doc: Doc, line: u64) -> Option[Header] {
         return Option::None;
     };
     let name = field(in doc, event, in "type");
-    let phase = if str_is(in doc, name, in "invoke".as_bytes()) {
+    let phase = if str_is(in doc, name, in TYPE_INVOKE.as_bytes()) {
         Phase::Invoked
-    } else if str_is(in doc, name, in "ok".as_bytes()) {
+    } else if str_is(in doc, name, in TYPE_OK.as_bytes()) {
         Phase::Answered
-    } else if str_is(in doc, name, in "fail".as_bytes()) {
+    } else if str_is(in doc, name, in TYPE_FAIL.as_bytes()) {
         Phase::Refused
-    } else if str_is(in doc, name, in "info".as_bytes()) {
+    } else if str_is(in doc, name, in TYPE_INFO.as_bytes()) {
         Phase::Unanswered
     } else {
         return Option::None;
@@ -247,16 +257,16 @@ fn call_of(in doc: Doc) -> Option[Call] {
     let event = root(in doc);
     let function = field(in doc, event, in "f");
     let value = field(in doc, event, in "value");
-    if str_is(in doc, function, in "read".as_bytes()) {
+    if str_is(in doc, function, in F_READ.as_bytes()) {
         return Option::Some(Call::Load);
     }
-    if str_is(in doc, function, in "write".as_bytes()) {
+    if str_is(in doc, function, in F_WRITE.as_bytes()) {
         let Option::Some(written) = u64_value(in doc, value) else {
             return Option::None;
         };
         return Option::Some(Call::Store(written));
     }
-    if !str_is(in doc, function, in "cas".as_bytes()) || items(in doc, value) != CAS_PARTS {
+    if !str_is(in doc, function, in F_CAS.as_bytes()) || items(in doc, value) != CAS_PARTS {
         return Option::None;
     }
     let Option::Some(from) = u64_value(in doc, item(in doc, value, 0)) else {
@@ -410,6 +420,21 @@ copy struct Open {
     count: u64,
 }
 
+// Whether two transaction operations are the same request.
+fn same_call(asked: MicroOp, answered: MicroOp) -> bool {
+    match asked {
+        MicroOp::Append(key, value) => match answered {
+            MicroOp::Append(other, appended) => key == other && value == appended,
+            _ => false,
+        },
+        MicroOp::Read(key, _, _) => match answered {
+            MicroOp::Read(other, _, _) => key == other,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 struct Lists {
     keys: Keys,
     txns: ChunkSeq[Transaction],
@@ -422,13 +447,9 @@ struct Lists {
 }
 
 impl Lists {
-    // The operations of a `value` list. An invocation's read has no result yet
-    // and is left out; a completed read of null saw an empty list.
-    fn read_ops(
-        inout self.{keys, ops, observed}: Lists,
-        in doc: Doc,
-        completed: bool,
-    ) -> Option[(u64, u64)] {
+    // The operations of a `value` list. A read of null is a read of an empty
+    // list; an invocation's read has no result yet and only names its key.
+    fn read_ops(inout self.{keys, ops, observed}: Lists, in doc: Doc) -> Option[(u64, u64)] {
         let value = field(in doc, root(in doc), in "value");
         if kind(in doc, value) != ARRAY {
             return Option::None;
@@ -444,16 +465,14 @@ impl Lists {
                 return Option::None;
             };
             let third = item(in doc, op, 2);
-            if str_is(in doc, function, in "append".as_bytes()) {
+            if str_is(in doc, function, in OP_APPEND.as_bytes()) {
                 let Option::Some(appended) = u64_value(in doc, third) else {
                     return Option::None;
                 };
                 self.ops.push(MicroOp::Append(key, appended));
-            } else if str_is(in doc, function, in "r".as_bytes()) {
+            } else if str_is(in doc, function, in OP_READ.as_bytes()) {
                 if kind(in doc, third) == NULL {
-                    if completed {
-                        self.ops.push(MicroOp::Read(key, self.observed.len(), 0));
-                    }
+                    self.ops.push(MicroOp::Read(key, self.observed.len(), 0));
                     continue;
                 }
                 if kind(in doc, third) != ARRAY {
@@ -488,7 +507,7 @@ impl Lists {
     // Records one transaction event; false when it does not fit the history.
     fn event(inout self, in doc: Doc, head: Header, line: u64) -> bool {
         let function = field(in doc, root(in doc), in "f");
-        if !str_is(in doc, function, in "txn".as_bytes()) {
+        if !str_is(in doc, function, in F_TXN.as_bytes()) {
             return false;
         }
         let pending = self.open_of(head.process);
@@ -496,7 +515,7 @@ impl Lists {
             if pending.is_some() || head.process > widen_u64(wrapping_u32(head.process)) {
                 return false;
             }
-            let Option::Some((first, count)) = self.read_ops(in doc, false) else {
+            let Option::Some((first, count)) = self.read_ops(in doc) else {
                 return false;
             };
             let start = self.asked.len();
@@ -544,9 +563,12 @@ impl Lists {
         }
         txn.commit_ns = head.time;
         if head.phase == Phase::Answered {
-            let Option::Some((first, count)) = self.read_ops(in doc, true) else {
+            let Option::Some((first, count)) = self.read_ops(in doc) else {
                 return false;
             };
+            if !self.completes(row, first, count) {
+                return false;
+            }
             txn.first_op = first;
             txn.op_count = count;
             self.decisions.try_set(row.txn, TxnStatus::Committed);
@@ -561,12 +583,34 @@ impl Lists {
         self.txns.try_set(row.txn, txn)
     }
 
+    // Whether the completion's operations are the invocation's: the same
+    // functions, keys and appended numbers in order. Only reads may differ.
+    fn completes(in self, row: Open, first: u64, count: u64) -> bool {
+        if count != row.count {
+            return false;
+        }
+        for i in 0..count {
+            let Option::Some(asked) = self.asked.try_get(row.first +% i) else {
+                return false;
+            };
+            let Option::Some(answered) = self.ops.try_get(first +% i) else {
+                return false;
+            };
+            if !same_call(asked, answered) {
+                return false;
+            }
+        }
+        true
+    }
+
     // The appends an invocation asked for, as the transaction's operations.
     fn copy_asked(inout self.{ops, asked}: Lists, row: Open) -> (u64, u64) {
         let first = self.ops.len();
         for i in row.first..(row.first +% row.count) {
             if let Option::Some(op) = self.asked.try_get(i) {
-                self.ops.push(op);
+                if let MicroOp::Append(_, _) = op {
+                    self.ops.push(op);
+                }
             }
         }
         (first, self.ops.len() -% first)
@@ -705,6 +749,21 @@ test {
         let history = "{\"process\":0,\"type\":\"invoke\",\"f\":\"txn\",\"value\":[[\"append\",1,1]],\"time\":1}\n{\"process\":0,\"type\":\"ok\",\"f\":\"txn\",\"value\":[[\"append\",1,1]],\"time\":2}\n{\"process\":1,\"type\":\"invoke\",\"f\":\"txn\",\"value\":[[\"r\",1,null]],\"time\":3}\n{\"process\":1,\"type\":\"ok\",\"f\":\"txn\",\"value\":[[\"r\",1,null]],\"time\":4}\n";
         judge_list_append(in history.as_bytes(), ConsistencyModel::StrictSerializable).outcome
             == Outcome::Broken
+    }
+
+    // @case dropped_append("[]")
+    // @case other_number("[[\"append\",1,2]]")
+    // @case other_key("[[\"append\",2,1]]")
+    fn test_a_completion_must_answer_its_invocation(answered: Str) -> bool {
+        let mut history = ChunkSeq::new[u8]();
+        history.extend(
+            in "{\"process\":0,\"type\":\"invoke\",\"f\":\"txn\",\"value\":[[\"append\",1,1]]}\n{\"process\":0,\"type\":\"ok\",\"f\":\"txn\",\"value\":"
+                .as_bytes(),
+        );
+        history.extend(in answered.as_bytes());
+        history.extend(in "}\n".as_bytes());
+        judge_list_append(in history.as_slice(), ConsistencyModel::Serializable).outcome
+            == Outcome::BadInput
     }
 
     fn test_an_unknown_transaction_leaves_the_verdict_open() -> bool {
