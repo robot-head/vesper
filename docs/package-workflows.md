@@ -384,9 +384,10 @@ admitted component. Packages without steps need no build context.
 
 `vesper test` and `vesper lint` run the steps only for the package directory,
 not for a file inside it. `vesper lint` reports on the authored files and leaves
-out the generated modules. It runs no steps under `--fix` or `--isolated`, so
-`vesper lint --fix` does not apply to a package with steps. `vesper lint` with
-no path runs them when the current directory is the package directory.
+out the generated modules. `vesper lint --fix` repairs the authored files the same
+way and never writes a generated module. `--isolated` runs no steps. `vesper
+lint` with no path runs them when the current directory is the package
+directory.
 
 ### Declare the inputs and the generated module
 

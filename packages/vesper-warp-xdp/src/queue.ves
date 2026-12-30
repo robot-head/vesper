@@ -8,10 +8,9 @@ use @vesper/warp-xdp-codec::{
     ring_bytes,
     write_desc,
     xdp_receive,
-    xdp_slot,
     xdp_transmit,
 };
-use @vesper/warp-xdp-codec::datagram::UNAVAILABLE as NONE;
+use @vesper/warp-xdp-codec::datagram::slot_offset;
 use self::{
     ACQUIRE,
     ENTRIES,
@@ -100,10 +99,10 @@ fn cursor(in ring: XdpRing, layout: Layout, stride: u64, send: bool) -> Option[C
     let consumer = ring.address +% layout.tail;
     let head = load(producer, ACQUIRE);
     let tail = load(consumer, ACQUIRE);
-    let offset = xdp_slot(layout.entries, head, tail, send);
-    if offset == NONE {
-        return Option::None;
-    }
+    let offset = match slot_offset(layout.entries, head, tail, send) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
     let index = offset / DESCRIPTOR_BYTES;
     let slot = ring.address +% layout.slots +% index *% stride;
     let counter = if send { producer } else { consumer };
@@ -134,15 +133,19 @@ pub fn fill(
     true
 }
 
-pub fn completion(in ring: XdpRing, layout: Layout, inout scratch.{entry}: QueueScratch) -> u64
-    eff [Ffi[XdpSys], Ffi[Atomic]] {
+// The next completed or filled frame address, if the queue holds one.
+pub fn completion(
+    in ring: XdpRing,
+    layout: Layout,
+    inout scratch.{entry}: QueueScratch,
+) -> Option[u64] eff [Ffi[XdpSys], Ffi[Atomic]] {
     let at = match cursor(in ring, layout, ADDRESS_STRIDE, false) {
         Option::Some(v) => v,
-        Option::None => return NONE,
+        Option::None => return Option::None,
     };
     bcopy(at.slot, inout scratch.entry[0..ADDRESS_STRIDE]);
     store(at.counter, at.next, RELEASE);
-    scratch.entry.as_slice().try_read_u64_le(0).unwrap_or(NONE)
+    scratch.entry.as_slice().try_read_u64_le(0)
 }
 
 pub fn send(
@@ -229,7 +232,7 @@ pub fn pending(in ring: XdpRing, layout: Layout) -> bool eff [Ffi[Atomic]] {
 }
 
 // The caller recycles the returned frame base even on a dropped packet
-// (length zero). An empty queue or invalid UMEM address returns NONE.
+// (length zero). An empty queue or invalid UMEM address returns no frame.
 pub fn receive(
     in ring: XdpRing,
     layout: Layout,
@@ -239,13 +242,17 @@ pub fn receive(
     inout remote: Slice[u8],
     inout dst: Slice[u8],
     inout scratch.{entry, packet}: QueueScratch,
-) -> (u64, u64) eff [Ffi[XdpSys], Ffi[Atomic]] {
+) -> (Option[u64], u64) eff [Ffi[XdpSys], Ffi[Atomic]] {
     let at = match cursor(in ring, layout, DESCRIPTOR_BYTES, false) {
         Option::Some(v) => v,
-        Option::None => return (NONE, 0),
+        Option::None => return (Option::None, 0),
     };
     bcopy(at.slot, inout scratch.entry.as_slice_mut());
-    let address = scratch.entry.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let address = match scratch.entry.as_slice().try_read_u64_le(0) {
+        Option::Some(v) => v,
+        // The entry is a whole descriptor, so the read cannot fail.
+        Option::None => return (Option::None, 0),
+    };
     let n = widen_u64(scratch.entry.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
     let size = widen_u64(config.frame_size);
     let offset = address & (size -% 1);
@@ -266,7 +273,11 @@ pub fn receive(
         );
     }
     store(at.counter, at.next, RELEASE);
-    let recycle = if valid { base } else { NONE };
+    let recycle = if valid {
+        Option::Some(base)
+    } else {
+        Option::None
+    };
     (recycle, received)
 }
 
@@ -322,12 +333,18 @@ pub fn replay_forward(in source: Socket, in target: Socket) -> bool eff [Ffi[Xdp
     let mut desc = ChunkSeq::new[u8]();
     desc.resize(DESCRIPTOR_BYTES, 0);
     bcopy(tx.slot, inout desc.as_slice_mut());
-    let from = desc.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let from = match desc.as_slice().try_read_u64_le(0) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
     let n = widen_u64(desc.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
     let mut addr = ChunkSeq::new[u8]();
     addr.resize(ADDRESS_STRIDE, 0);
     bcopy(free.slot, inout addr.as_slice_mut());
-    let base = addr.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let base = match addr.as_slice().try_read_u64_le(0) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
     let tx_size = widen_u64(source.config.frame_size);
     let rx_size = widen_u64(target.config.frame_size);
     let tx_offset = widen_u64(source.config.headroom);
@@ -368,9 +385,9 @@ pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSy
     store(ring.address +% layout.head, 0, RELEASE);
     store(ring.address +% layout.tail, 0, RELEASE);
     let mut scratch = queue_scratch(widen_u64(FRAME_SIZE));
-    if completion(in ring, layout, inout scratch) != NONE
+    if completion(in ring, layout, inout scratch).is_some()
         || !fill(in ring, layout, address, memory.length, xdp_defaults(), inout scratch)
-        || completion(in ring, layout, inout scratch) != address
+        || completion(in ring, layout, inout scratch) != Option::Some(address)
         || !send(
             in ring,
             layout,
@@ -399,11 +416,11 @@ pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSy
         inout dst.as_slice_mut(),
         inout scratch,
     );
-    base == address
+    base == Option::Some(address)
         && n == dst.len()
         && equal(in peer.as_slice(), in TEST_LOCAL.as_bytes())
         && equal(in dst.as_slice(), in TEST_BODY.as_bytes())
-        && completion(in ring, layout, inout scratch) == NONE
+        && completion(in ring, layout, inout scratch).is_none()
 }
 
 // Two connection incarnations use the same packet numbers. Keep TX
@@ -513,7 +530,10 @@ fn exercise_raw_frame(inout source: Socket, inout target: Socket) -> bool
     let mut desc = ChunkSeq::new[u8]();
     desc.resize(DESCRIPTOR_BYTES, 0);
     bcopy(at.slot, inout desc.as_slice_mut());
-    let address = desc.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let address = match desc.as_slice().try_read_u64_le(0) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
     let n = widen_u64(desc.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
     if n != frame.len() || address >= target.memory.length || n > target.memory.length -% address {
         return false;

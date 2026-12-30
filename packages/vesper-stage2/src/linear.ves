@@ -42,7 +42,12 @@ use @vesper/check-data::drain::{
     packed_state,
 };
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD, Names};
+use @vesper/check-data::names::{
+    GENERATOR_LOCAL_SLOT_PREFIX,
+    GENERATOR_STATE_FIELD,
+    Names,
+    OUT_INITIALIZE,
+};
 use @vesper/check-data::rebase::{merge_tables, prefix};
 use @vesper/check-data::types::{
     EffNode,
@@ -2612,6 +2617,8 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         let filled = sequence_fill(in c, in lc, in a, e.c);
         walk(inout c, inout lc, in a, e.c, true);
         let target = a.ex(e.b);
+        // A first write to `out` storage replaces no value.
+        let initializes = e.x == widen_u64(OUT_INITIALIZE);
         if target.kind == X_NAME {
             // An assignment gives the binding a new value.
             let i = find(in lc, n32(target.a));
@@ -2620,8 +2627,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             }
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
                 let old = binding(in lc, i);
-                if (!old.owned && (old.strict_linear || is_linear(in c, in lc, old.ty)))
-                    || (old.required && owed(in lc, old.state))
+                if !initializes
+                    && ((!old.owned && (old.strict_linear || is_linear(in c, in lc, old.ty)))
+                        || (old.required && owed(in lc, old.state)))
                 {
                     report(inout lc, LinearCode::Leaked, old);
                 }
@@ -2632,7 +2640,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             let ty = c.world.expr_type(target.s0, target.s1);
             if strict_linear_item(in c, inout lc, ty) {
                 report_stream_control(inout lc, LinearCode::StreamExit, target);
-            } else if ty != lc.never_ty && is_linear(in c, in lc, ty) {
+            } else if !initializes && ty != lc.never_ty && is_linear(in c, in lc, ty) {
                 report_stream_control(inout lc, LinearCode::Discarded, target);
             }
             walk(inout c, inout lc, in a, e.b, false);
@@ -5204,6 +5212,36 @@ fn resumptive_region_operation(in c: Ctx, in a: Ast, row: u32, call: Ex, callee:
     false
 }
 
+// Whether `call` reads as an operation named on a label, such as
+// `outer.ask()`, and every effect that declares such an operation is linear.
+// The handler of a linear effect resumes each request once, so the call
+// abandons nothing.
+fn labelled_linear_operation(in c: Ctx, in a: Ast, call: Ex, callee: Ex) -> bool {
+    if callee.kind != X_FIELD {
+        return false;
+    }
+    let base = a.ex(callee.a);
+    // A label is a name with no type.
+    if base.kind != X_NAME || c.world.expr_type(base.s0, base.s1) != NONE32 {
+        return false;
+    }
+    let mut declared = false;
+    for i in 0..a.effs.len() {
+        let effect = a.effect_decl(i);
+        for j in 0.. effect.op_count {
+            let op = a.eop(add(effect.op_start, j));
+            if op.name != n32(callee.b) || op.param_count != call.n {
+                continue;
+            }
+            if !effect.linear {
+                return false;
+            }
+            declared = true;
+        }
+    }
+    declared
+}
+
 fn names_local_value(in a: Ast, symbol: u32) -> bool {
     for i in 0..a.pts.len() {
         let pattern = a.pt(i);
@@ -5295,14 +5333,14 @@ fn resumptive_expression(
                 inherent_function_name(in c, in a, callee)
             };
             if name == NONE32 {
-                return false;
-            }
-            let func = a.fn_index(name);
-            if func != NONE64 {
+                if !labelled_linear_operation(in c, in a, e, callee) {
+                    return false;
+                }
+            } else if a.fn_index(name) != NONE64 {
                 if !resumptive_function(
                     inout c,
                     in a,
-                    a.function(func),
+                    a.function(a.fn_index(name)),
                     inout checked,
                     depth,
                     handled_row,
@@ -5689,6 +5727,9 @@ fn resumptive_call(
         if let Option::Some((effect, _op)) = find_eop(in a, inout c.names, name) {
             return effect.linear;
         }
+    }
+    if name == NONE32 && labelled_linear_operation(in c, in a, e, callee) {
+        return true;
     }
     if c.types.kind(value_type) == TyKind::Fn {
         return false;

@@ -2,7 +2,15 @@
 // optional dependencies its selected features switch on.
 use @vesper/loom-calculus::lock_json::solution_from_json;
 use @vesper-std/fs::{IoError, error_of, error_text, not_found, read_path_limit};
-use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+use @vesper/loom-calculus::seed_json::{
+    SKind,
+    SNode,
+    SeedDoc,
+    SeedLimits,
+    seed_node,
+    seed_parse,
+    seed_value,
+};
 
 const MAX_JSON_DEPTH: u64 = 16;
 const MAX_LOCK_NODES: u64 = 1048576;
@@ -39,7 +47,8 @@ pub struct Activated {
 fn node(in doc: SeedDoc, i: u64) -> SNode {
     match doc.nodes.try_get(i) {
         Option::Some(n) => n,
-        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+        Option::None =>
+            SNode { kind: SKind::Null, a: 0, b: 0, first: Option::None, next: Option::None },
     }
 }
 
@@ -52,28 +61,27 @@ fn value_of(in doc: SeedDoc, i: u64) -> ChunkSeq[u8] {
     r#out
 }
 
-fn member(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
+fn member(in doc: SeedDoc, obj: Option[u64], in name: Str) -> Option[u64] {
     member_named(in doc, obj, in name.as_bytes())
 }
 
-fn member_named(in doc: SeedDoc, obj: u64, in name: Slice[u8]) -> u64 {
-    let mut key = node(in doc, obj).first;
-    while key != SEED_NONE {
-        let value = node(in doc, key).next;
-        if value_of(in doc, key).as_slice().eq(in name) {
-            return value;
+fn member_named(in doc: SeedDoc, obj: Option[u64], in name: Slice[u8]) -> Option[u64] {
+    let mut key = seed_node(in doc, obj).first;
+    while let Option::Some(key_node) = key {
+        let value = seed_value(in doc, key_node);
+        if value_of(in doc, key_node).as_slice().eq(in name) {
+            return Option::Some(value);
         }
         key = node(in doc, value).next;
     }
-    SEED_NONE
+    Option::None
 }
 
-fn text_member(in doc: SeedDoc, obj: u64, in name: Str) -> ChunkSeq[u8] {
-    let at = member(in doc, obj, in name);
-    if at == SEED_NONE {
-        return ChunkSeq::new[u8]();
+fn text_member(in doc: SeedDoc, obj: Option[u64], in name: Str) -> ChunkSeq[u8] {
+    match member(in doc, obj, in name) {
+        Option::Some(at) => value_of(in doc, at),
+        Option::None => ChunkSeq::new[u8](),
     }
-    value_of(in doc, at)
 }
 
 fn text_of(in s: Str) -> ChunkSeq[u8] {
@@ -99,20 +107,17 @@ pub fn pinned_releases(in json: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[
         return Result::Err(text_of(in NOT_A_LOCKFILE));
     }
     let mut r#out: ChunkSeq[Pinned] = ChunkSeq::new[Pinned]();
-    let list = member(in doc, 0, in KEY_RELEASES);
-    if list == SEED_NONE {
-        return Result::Ok(r#out);
-    }
-    let mut item = node(in doc, list).first;
-    while item != SEED_NONE {
+    let list = member(in doc, Option::Some(0), in KEY_RELEASES);
+    let mut item = seed_node(in doc, list).first;
+    while let Option::Some(item_node) = item {
         r#out.push(
             Pinned {
-                name: text_member(in doc, item, in KEY_NAME),
-                version: text_member(in doc, item, in KEY_VERSION),
-                source_id: text_member(in doc, item, in KEY_SOURCE_ID),
+                name: text_member(in doc, Option::Some(item_node), in KEY_NAME),
+                version: text_member(in doc, Option::Some(item_node), in KEY_VERSION),
+                source_id: text_member(in doc, Option::Some(item_node), in KEY_SOURCE_ID),
             },
         );
-        item = node(in doc, item).next;
+        item = node(in doc, item_node).next;
     }
     Result::Ok(r#out)
 }
@@ -178,50 +183,42 @@ pub fn locked_activations(in lock: Slice[u8]) -> ChunkSeq[Activated] {
     if !doc.ok || node(in doc, 0).kind != SKind::Object {
         return r#out;
     }
-    let list = member(in doc, 0, in KEY_PACKAGES);
-    if list == SEED_NONE {
-        return r#out;
-    }
-    let mut item = node(in doc, list).first;
-    while item != SEED_NONE {
-        add_activations(in doc, item, inout r#out);
-        item = node(in doc, item).next;
+    let list = member(in doc, Option::Some(0), in KEY_PACKAGES);
+    let mut item = seed_node(in doc, list).first;
+    while let Option::Some(item_node) = item {
+        add_activations(in doc, item_node, inout r#out);
+        item = node(in doc, item_node).next;
     }
     r#out
 }
 
 // The optional dependencies one `packages` entry of a lockfile switches on.
 fn add_activations(in doc: SeedDoc, item: u64, inout activations: ChunkSeq[Activated]) {
-    let manifest = member(in doc, item, in KEY_MANIFEST);
-    let selected = member(in doc, item, in KEY_FEATURES);
-    if manifest == SEED_NONE || selected == SEED_NONE {
+    let manifest = member(in doc, Option::Some(item), in KEY_MANIFEST);
+    let selected = member(in doc, Option::Some(item), in KEY_FEATURES);
+    if manifest.is_none() || selected.is_none() {
         return;
     }
     let package = member(in doc, manifest, in KEY_PACKAGE);
     let declared = member(in doc, manifest, in KEY_FEATURES);
-    if package == SEED_NONE || declared == SEED_NONE {
+    if package.is_none() || declared.is_none() {
         return;
     }
-    let mut feature = node(in doc, selected).first;
-    while feature != SEED_NONE {
-        let name = value_of(in doc, feature);
+    let mut feature = seed_node(in doc, selected).first;
+    while let Option::Some(feature_node) = feature {
+        let name = value_of(in doc, feature_node);
         let row = member_named(in doc, declared, in name.as_slice());
-        if row != SEED_NONE {
-            let deps = member(in doc, row, in KEY_DEPS);
-            if deps != SEED_NONE {
-                let mut dependency = node(in doc, deps).first;
-                while dependency != SEED_NONE {
-                    activations.push(
-                        Activated {
-                            package: text_member(in doc, package, in KEY_NAME),
-                            dependency: value_of(in doc, dependency),
-                        },
-                    );
-                    dependency = node(in doc, dependency).next;
-                }
-            }
+        let mut dependency = seed_node(in doc, member(in doc, row, in KEY_DEPS)).first;
+        while let Option::Some(dependency_node) = dependency {
+            activations.push(
+                Activated {
+                    package: text_member(in doc, package, in KEY_NAME),
+                    dependency: value_of(in doc, dependency_node),
+                },
+            );
+            dependency = node(in doc, dependency_node).next;
         }
-        feature = node(in doc, feature).next;
+        feature = node(in doc, feature_node).next;
     }
 }
 

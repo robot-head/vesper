@@ -146,6 +146,7 @@ use @vesper/check-diagnostics::{
     answer_generator_step_queries,
     checked_fields_deferred,
     checked_fields_of_deferred,
+    checked_fields_of_instances,
     checked_graph_markers,
     checked_markers_deferred,
     compact_words,
@@ -168,6 +169,7 @@ use @vesper/check-diagnostics::{
     view_args_first_module,
     view_args_lowering_module,
     with_module,
+    writes_dyn_type,
 };
 use @vesper/check-diagnostics::gate_diagnostic::OUT_CODE;
 use @vesper/check-diagnostics::ghost::project;
@@ -855,11 +857,11 @@ fn lean_projection(in source: Str, in a: Ast, generators: bool) -> ChunkSeq[u64]
     let mut t = match typed_of_kind(in source, in a, generators, inout code) {
         Option::Some(t) => t,
         Option::None => {
-            // Standalone derived Eq/Ord needs the checked instances built
-            // after prelude injection and specialization.
+            // Trait calls, and standalone derived Eq/Ord, need the checked
+            // instances built after prelude injection and specialization.
             if !generators && a.confs.len() != 0 {
-                if let Option::Some(m) = pact_lowering_module(in source, in a) {
-                    if !m.tensor && !m.injected && text_extends(in m.text.as_str(), in source) {
+                if let Option::Some(m) = lean_trait_module(in source, in a) {
+                    if !m.tensor && !m.injected {
                         return lean_lower_input_words_pact(in m);
                     }
                 }
@@ -870,6 +872,32 @@ fn lean_projection(in source: Str, in a: Ast, generators: bool) -> ChunkSeq[u64]
     let mut words = lean_lower_words_typed(inout t);
     append_measures(in source, in a, inout words);
     words
+}
+
+// The module a Lean extraction reads a module with conformances from: the
+// checked instances, appended to `source`, or else pass 2's module, whose
+// methods are the `impl$` functions an `instance` names even where no function
+// is bounded. The extraction has no model of a trait object, so pass 2's
+// module is read only where no `dyn` type is written.
+fn lean_trait_module(in source: Str, in a: Ast) -> Option[InjectedModule] {
+    if let Option::Some(m) = pact_lowering_module(in source, in a) {
+        if text_extends(in m.text.as_str(), in source) {
+            return Option::Some(m);
+        }
+    }
+    if writes_dyn_type(in a) {
+        return Option::None;
+    }
+    match checked_fields_of_instances(in source, in a) {
+        DeferredFields::CleanModule(m) => {
+            if m.second {
+                return Option::Some(m);
+            }
+            Option::None
+        },
+        DeferredFields::Complete(_) => Option::None,
+        DeferredFields::WorldPending(_, _, _) => Option::None,
+    }
 }
 
 // The module the Pact front end ends with for the lowered module `a` of
@@ -6264,7 +6292,7 @@ pub fn lean_lower_input_words_with_traits_of(in source: Str, in a: Ast) -> Chunk
     // An `instance` names its method functions, and only the Pact front end's
     // module holds them under the extracted names.
     if a.confs.len() != 0 {
-        if let Option::Some(m) = pact_lowering_module(in source, in a) {
+        if let Option::Some(m) = lean_trait_module(in source, in a) {
             append_pact_lean_section(in m.original, in m.module, source.len(), inout words);
             return words;
         }

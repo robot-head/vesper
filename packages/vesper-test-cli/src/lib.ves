@@ -33,6 +33,10 @@
 // the recorded answer, the replay says so and fails, and both tokens go. A row
 // whose answer is neither is named with the `a` token of what it got.
 //
+// A result token `u<issue>` marks a row whose recorded answer refuses something the compiler
+// does not do yet, and names the issue that tracks it. A replay fails when a row records such a
+// refusal without the token (or a `d` token), and when a row holds the token without one.
+//
 // The recordings describe x86-64 Linux. On an AArch64 Linux host a row that names no
 // `--target`, and a row that builds or runs a program there, builds for the host: the host's
 // target triple and ELF machine are read as the recorded ones. A row that only emits code for a
@@ -153,6 +157,10 @@ const RESULT_MARKED: u64 = 3;
 const RESULT_MARKED_LAST: u64 = 7;
 const DECLINED_MARK: u8 = 100;
 const ANSWER_MARK: u8 = 97;
+const UNSUPPORTED_MARK: u8 = 117;
+// What a recorded refusal of something the compiler does not do yet says.
+const NOT_SUPPORTED: Str = "not yet supported by vesper";
+const TEST_NOT_AVAILABLE: Str = "`vesper test` is not available yet";
 const OUTPUTS_MARK: u8 = 111;
 // `p` forbids unrecorded deletions. A name after `p` also pins that file's identity
 // and permissions. `r` sets the named file read-only before pinning it.
@@ -1955,23 +1963,94 @@ pub fn selected_compiler(in fallback: Str, in variable: Str) -> String
 }
 
 // Large recordings live on disk. An unreadable recording fails its replay.
-pub fn replay_file(in compiler: Str, in repo: Str, in relative: Str, least: u64) -> bool
+pub fn replay_file(in compiler: Str, in repo: Str, in relative: Str, rows: u64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let mut path = String::new();
     path.push_str(in repo);
     path.push_str(in relative);
     match read_file(in path.as_str()) {
-        Option::Some(data) => replay_all(in compiler, in repo, in data.as_slice(), least),
+        Option::Some(data) => replay_all(in compiler, in repo, in data.as_slice(), rows),
         Option::None => false,
     }
 }
 
-// Replays every row of the golden; false if there are fewer than `least`. A
+// Whether the recorded stdout or stderr of a row refuses something as not supported.
+fn records_refusal(in text: Slice[u8], in ix: Index, c: Call) -> bool {
+    let (a, b) = result_at(in text, in ix, c, RESULT_STDOUT);
+    let (e, f) = result_at(in text, in ix, c, RESULT_STDERR);
+    let printed = decode_bytes(in text[a..b]);
+    let warned = decode_bytes(in text[e..f]);
+    holds(in printed.as_slice(), in NOT_SUPPORTED.as_bytes())
+        || holds(in warned.as_slice(), in NOT_SUPPORTED.as_bytes())
+        || holds(in printed.as_slice(), in TEST_NOT_AVAILABLE.as_bytes())
+        || holds(in warned.as_slice(), in TEST_NOT_AVAILABLE.as_bytes())
+}
+
+// Says on standard error that row `i` (counted from 0) is marked wrongly.
+fn report_mark(i: u64, in problem: Str) eff [Ffi[StdFs]] {
+    let mut note = ChunkSeq::new[u8]();
+    note.extend(in "cli row ".as_bytes());
+    append_decimal(inout note, i);
+    note.extend(in problem.as_bytes());
+    handle Fail[IoError] in {
+        write_stderr(in note.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
+// Whether every row that records a "not supported" refusal names the issue that
+// tracks it (`u<issue>`, or the `d<issue>` of an expected decline), and only
+// such rows hold `u`. Each row that does not is named.
+pub fn refusals_marked(in text: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let ix = index(in text);
+    let mut all_marked = true;
+    for i in 0..call_count(in ix) {
+        let c = call(in ix, i);
+        let (a, b) = marked_result(in text, in ix, c, UNSUPPORTED_MARK);
+        let marked = a < b && parse_decimal(in text[(a +% 1)..b]) != 0;
+        let refusal = records_refusal(in text, in ix, c);
+        if refusal && !marked && declined_issue(in text, in ix, c) == 0 {
+            report_mark(i, in " records a \"not supported\" answer: end it with u<issue>\n");
+            all_marked = false;
+        } else if a < b && !refusal {
+            report_mark(i, in " records no \"not supported\" answer: remove its u token\n");
+            all_marked = false;
+        }
+    }
+    all_marked
+}
+
+// Whether the golden holds exactly `rows` rows, so that a deleted row, or an
+// added one the runner does not count, fails the replay.
+fn holds_rows(in ix: Index, rows: u64) -> bool eff [Ffi[StdFs]] {
+    let found = call_count(in ix);
+    if found == rows {
+        return true;
+    }
+    let mut note = ChunkSeq::new[u8]();
+    note.extend(in "cli golden holds ".as_bytes());
+    append_decimal(inout note, found);
+    note.extend(in " rows, and its runner expects ".as_bytes());
+    append_decimal(inout note, rows);
+    note.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stderr(in note.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+    false
+}
+
+// Replays every row of the golden; false unless it holds exactly `expected`
+// rows and its refusals are marked (`refusals_marked`). A
 // row that differs is named on standard error, to be dropped from the golden
 // (`vesper-glue drop`) when the compiler it was recorded on was not the
 // reason, such as a row that depends on a build cache. A row marked as an
 // expected decline (`d<issue>`) must differ: one that matches is named too.
-pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64) -> bool
+pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], expected: u64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let ix = index(in text);
     let (rows, outcomes) = replay_rows(
@@ -1997,7 +2076,8 @@ pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64
             all_match = false;
         }
     }
-    all_match && call_count(in ix) >= least
+    let marked = refusals_marked(in text);
+    holds_rows(in ix, expected) && marked && all_match
 }
 
 // Replays the rows of a golden of expected declines (#7324): commands that
@@ -2005,8 +2085,8 @@ pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64
 // Every row must still give the answer its `a` token holds; one that now matches is named on standard
 // error, to be moved to the golden of rows that match. A row that could not
 // be run (the scratch directory, its files or the compiler) fails the replay
-// and is named as a row that differs. False if there are fewer than `least` rows.
-pub fn replay_declined(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64) -> bool
+// and is named as a row that differs. False unless the golden holds exactly `expected` rows.
+pub fn replay_declined(in compiler: Str, in repo: Str, in text: Slice[u8], expected: u64) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let ix = index(in text);
     let (rows, outcomes) = replay_rows(
@@ -2030,7 +2110,7 @@ pub fn replay_declined(in compiler: Str, in repo: Str, in text: Slice[u8], least
             all_differ = false;
         }
     }
-    all_differ && call_count(in ix) >= least
+    holds_rows(in ix, expected) && all_differ
 }
 
 // Says on standard error which declined row (counted from 0) now matches.

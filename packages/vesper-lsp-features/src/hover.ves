@@ -76,9 +76,10 @@ const NON_USAGE_MODE_MASK: u64 = MODE_PORTABLE_BIT
     | MODE_UNORDERED_BIT
     | MODE_LIFO_BIT;
 const ALL_MODE_MASK: u64 = MODE_USAGE_MASK | NON_USAGE_MODE_MASK;
+// What `Bounds::get` answers for a name with no bound.
+const UNBOUND_MODE: u8 = 255;
 
 const NONE: u32 = 4294967295;
-const NO_DECLARATION: u64 = 18446744073709551615;
 // The hover text starts with "type: ".
 const TYPE_PREFIX_BYTES: u64 = 6;
 // Between a callout's type and its mode.
@@ -247,18 +248,17 @@ fn mode_name(mode: u8) -> Str {
     }
 }
 
-fn ast_symbol(in ast: Ast, in name: Str) -> u32 {
+fn ast_symbol(in ast: Ast, in name: Str) -> Option[u32] {
     match ast.names.lookup(in name) {
-        Option::Some(s) => s.id(),
-        Option::None => NONE,
+        Option::Some(s) => Option::Some(s.id()),
+        Option::None => Option::None,
     }
 }
 
 fn bound_mode_mask(in ast: Ast, owner: u32, param: u32) -> u64 {
-    let mode_sym = ast_symbol(in ast, in MODE_SPEC_TYPE_NAME);
-    if mode_sym == NONE {
+    let Option::Some(mode_sym) = ast_symbol(in ast, in MODE_SPEC_TYPE_NAME) else {
         return 0;
-    }
+    };
     let mut bits: u64 = 0;
     for i in 0..ast.m_bounds.len() {
         if let Option::Some(b) = ast.bounds.at(w(u32_at(in ast.m_bounds, i))) {
@@ -278,10 +278,9 @@ fn bound_mode_mask(in ast: Ast, owner: u32, param: u32) -> u64 {
 }
 
 fn is_ghost_decl(in ast: Ast, owner: u32) -> bool {
-    let ghost_sym = ast_symbol(in ast, in GHOST_DECL_NAME);
-    if ghost_sym == NONE {
+    let Option::Some(ghost_sym) = ast_symbol(in ast, in GHOST_DECL_NAME) else {
         return false;
-    }
+    };
     for i in 0..ast.m_bounds.len() {
         if let Option::Some(b) = ast.bounds.at(w(u32_at(in ast.m_bounds, i))) {
             if b.owner == owner && b.param == owner {
@@ -537,14 +536,14 @@ fn source_type(inout r#out: Out, in ast: Ast, ty: u32, depth: u64) -> bool {
     if node.kind == AT_NAMED {
         let arg_count = list_len(in ast, node.b);
         let ghost_sym = ast_symbol(in ast, in GHOST_TYPE_NAME);
-        if ghost_sym != NONE && node.a == ghost_sym && arg_count == GHOST_TYPE_ARITY {
+        if ghost_sym == Option::Some(node.a) && arg_count == GHOST_TYPE_ARITY {
             if !t(inout r#out, in "@0 ") {
                 return false;
             }
             return source_type(inout r#out, in ast, list_at(in ast, node.b, 0), child_depth);
         }
         let mode_spec_sym = ast_symbol(in ast, in MODE_SPEC_TYPE_NAME);
-        if mode_spec_sym != NONE && node.a == mode_spec_sym && arg_count == MODE_SPEC_ARITY {
+        if mode_spec_sym == Option::Some(node.a) && arg_count == MODE_SPEC_ARITY {
             if !source_type(inout r#out, in ast, list_at(in ast, node.b, 0), child_depth) {
                 return false;
             }
@@ -697,7 +696,7 @@ fn mode_work(
     in bounds: Bounds,
     inout seen: ChunkSeq[u32],
     depth: u64,
-) -> u8 {
+) -> Option[u8] {
     let mut modes = take_vector[u8](inout facts.ctx.types.work.bytes);
     let result = mode_work_with_buffers(
         inout r#out,
@@ -720,14 +719,14 @@ fn mode_work_with_buffers(
     inout seen: ChunkSeq[u32],
     depth: u64,
     inout modes: ChunkSeq[u8],
-) -> u8 {
+) -> Option[u8] {
     if !charge(inout r#out, depth) {
-        return 255;
+        return Option::None;
     }
     let node = facts.ctx.types.node(ty);
     let child_depth = depth +% 1;
     if node.kind == CT_FN {
-        return node.mode;
+        return Option::Some(node.mode);
     }
     if node.kind == CT_TUPLE {
         let mut mode: u8 = 0;
@@ -739,31 +738,28 @@ fn mode_work_with_buffers(
                 in bounds,
                 inout seen,
                 child_depth,
-            );
-            if arg_mode == 255 {
-                return 255;
-            }
+            )?;
             mode = join(mode, arg_mode);
         }
-        return mode;
+        return Option::Some(mode);
     }
     if node.kind != CT_NAMED {
-        return 0;
+        return Option::Some(0);
     }
     let bound_mode = bounds.get(node.name);
-    if bound_mode != 255 {
-        return bound_mode;
+    if bound_mode != UNBOUND_MODE {
+        return Option::Some(bound_mode);
     }
     let known = facts.ctx.world.k;
     if known.is_scalar(node.name) {
-        return 0;
+        return Option::Some(0);
     }
     if node.name == known.string {
-        return 1;
+        return Option::Some(1);
     }
     let adt_index = facts.ctx.world.lookup(node.name);
     if adt_index == NONE {
-        return 2;
+        return Option::Some(2);
     }
     let adt = facts.ctx.world.adt(adt_index);
     for i in 0..w(node.n) {
@@ -774,14 +770,11 @@ fn mode_work_with_buffers(
             in bounds,
             inout seen,
             child_depth,
-        );
-        if arg_mode == 255 {
-            return 255;
-        }
+        )?;
         modes.push(arg_mode);
     }
     if seen_has(in seen, node.name, in modes) {
-        return adt.mode;
+        return Option::Some(adt.mode);
     }
     let seen_len = seen.len();
     seen.push(node.name);
@@ -811,10 +804,7 @@ fn mode_work_with_buffers(
                 in inner,
                 inout seen,
                 child_depth,
-            );
-            if intrinsic == 255 {
-                return 255;
-            }
+            )?;
             mode = join(
                 mode,
                 if field.modality == 0 {
@@ -826,7 +816,7 @@ fn mode_work_with_buffers(
         }
     }
     seen.truncate(seen_len);
-    mode
+    Option::Some(mode)
 }
 
 fn join(a: u8, b: u8) -> u8 {
@@ -857,14 +847,20 @@ fn seen_has(in seen: ChunkSeq[u32], name: u32, in modes: ChunkSeq[u8]) -> bool {
 }
 
 // `checked_mode`: the generic bounds of function node `fnode`, the mode
-// work, then `World::mode`. 255 when the budget ran out.
-fn checked_mode(inout r#out: Out, inout facts: Facts, in index: Ix, ty: u32, fnode: u32) -> u8 {
+// work, then `World::mode`. None when the budget ran out.
+fn checked_mode(
+    inout r#out: Out,
+    inout facts: Facts,
+    in index: Ix,
+    ty: u32,
+    fnode: u32,
+) -> Option[u8] {
     let node = fn_at(in index.ast, fnode);
     let generic_count = list_len(in index.ast, node.generics);
     let mut bounds = bounds_new();
     for i in 0..generic_count {
         if !charge(inout r#out, 0) {
-            return 255;
+            return Option::None;
         }
     }
     for i in 0..generic_count {
@@ -877,10 +873,12 @@ fn checked_mode(inout r#out: Out, inout facts: Facts, in index: Ix, ty: u32, fno
     let mut seen = take_vector[u32](inout facts.ctx.types.work.ids);
     let mode = mode_work(inout r#out, inout facts, ty, in bounds, inout seen, 0);
     return_vector[u32](inout facts.ctx.types.work.ids, sink seen);
-    if mode == 255 {
-        return 255;
-    }
-    mode_of(in facts.ctx.types, in facts.ctx.names, in facts.ctx.world, ty, in bounds)
+    let Option::Some(_) = mode else {
+        return Option::None;
+    };
+    Option::Some(
+        mode_of(in facts.ctx.types, in facts.ctx.names, in facts.ctx.world, ty, in bounds),
+    )
 }
 
 // ------------------------------------------------- signature
@@ -1002,14 +1000,13 @@ fn signature(inout r#out: Out, in facts: Facts, in index: Ix, fnode: u32) -> boo
     }
     let row = world_function(in index, in facts, fnode);
     let result = if row == 0 {
-        NONE
+        Option::None
     } else {
-        u32_at(in facts.fn_result, row -% 1)
+        typed(u32_at(in facts.fn_result, row -% 1))
     };
-    let printed = if result != NONE {
-        check_type(inout r#out, in facts, result, 0)
-    } else {
-        source_type(inout r#out, in index.ast, node.result, 0)
+    let printed = match result {
+        Option::Some(result) => check_type(inout r#out, in facts, result, 0),
+        Option::None => source_type(inout r#out, in index.ast, node.result, 0),
     };
     if !printed || !t(inout r#out, in " ") {
         return false;
@@ -1077,19 +1074,28 @@ fn docs(
 
 // ------------------------------------------------- hover
 
-// The first declaration whose selection is `s..e`, or all ones.
-fn declaration_at_target(in index: Ix, s: u64, e: u64) -> u64 {
+// The first declaration whose selection is `s..e`.
+fn declaration_at_target(in index: Ix, s: u64, e: u64) -> Option[u64] {
     for i in 0..index.decl_name.len() {
         if w(u32_at(in index.decl_sel_start, i)) == s && w(u32_at(in index.decl_sel_end, i)) == e {
-            return i;
+            return Option::Some(i);
         }
     }
-    NO_DECLARATION
+    Option::None
 }
 
-// The type the checker gave the expression `start..end`, or NONE.
-pub fn recorded_type(in facts: Facts, start: u64, end: u64) -> u32 {
-    facts.ctx.world.expr_type(start, end)
+// A type of the checker's tables, where `NONE` marks the lack of one.
+fn typed(ty: u32) -> Option[u32] {
+    if ty == NONE {
+        Option::None
+    } else {
+        Option::Some(ty)
+    }
+}
+
+// The type the checker gave the expression `start..end`.
+pub fn recorded_type(in facts: Facts, start: u64, end: u64) -> Option[u32] {
+    typed(facts.ctx.world.expr_type(start, end))
 }
 
 // The name of the nominal type `ty`, appended to `r#out`: false for any other.
@@ -1113,12 +1119,12 @@ pub fn binding_at(in index: Ix, at: u64) -> u64 {
 }
 
 // The type the checker's function table gives the parameter node `param` - 1
-// of the function `fnode`, or NONE.
-fn param_type(in index: Ix, in facts: Facts, fnode: u32, param: u32) -> u32 {
+// of the function `fnode`.
+fn param_type(in index: Ix, in facts: Facts, fnode: u32, param: u32) -> Option[u32] {
     let param_node = param_at(in index.ast, param -% 1);
     let row = world_function(in index, in facts, fnode);
     if row == 0 {
-        return NONE;
+        return Option::None;
     }
     let fn_row = row -% 1;
     let first_param = u64_at(in facts.fn_param_start.as_slice(), fn_row);
@@ -1131,44 +1137,46 @@ fn param_type(in index: Ix, in facts: Facts, fnode: u32, param: u32) -> u32 {
         {
             let param_ty = u32_at(in facts.param_ty, param_row);
             return if facts.ctx.types.node(param_ty).kind != TyKind::Infer {
-                param_ty
+                typed(param_ty)
             } else {
-                NONE
+                Option::None
             };
         }
     }
-    NONE
+    Option::None
 }
 
 // The type of the binding `b`: its parameter's, the value's a `let` gives it,
-// or the one the checker gave a use of it. NONE when none is recorded.
-pub fn binding_type(in index: Ix, in facts: Facts, b: u64) -> u32 {
+// or the one the checker gave a use of it.
+pub fn binding_type(in index: Ix, in facts: Facts, b: u64) -> Option[u32] {
     let param = u32_at(in index.bind_param, b);
     if param != 0 {
         let ty = param_type(in index, in facts, u32_at(in index.bind_fn, b), param);
-        if ty != NONE {
+        if let Option::Some(_) = ty {
             return ty;
         }
     }
     let value_end = u32_at(in index.bind_value_end, b);
     if value_end != 0 {
-        let ty = facts.ctx.world.expr_type(w(u32_at(in index.bind_value_start, b)), w(value_end));
-        if ty != NONE {
+        let ty = recorded_type(in facts, w(u32_at(in index.bind_value_start, b)), w(value_end));
+        if let Option::Some(_) = ty {
             return ty;
         }
     }
     let target = u32_at(in index.bind_start, b) +% 1;
     for i in 0..index.node_target_start.len() {
         if u32_at(in index.node_target_start, i) == target {
-            let ty = facts.ctx
-                .world
-                .expr_type(w(u32_at(in index.node_start, i)), w(u32_at(in index.node_end, i)));
-            if ty != NONE {
+            let ty = recorded_type(
+                in facts,
+                w(u32_at(in index.node_start, i)),
+                w(u32_at(in index.node_end, i)),
+            );
+            if let Option::Some(_) = ty {
                 return ty;
             }
         }
     }
-    NONE
+    Option::None
 }
 
 // The answer to one hover request on `index` with facts `facts`, appended to
@@ -1229,12 +1237,12 @@ fn hover_at(
     let mut node_end: u64 = 0;
     let mut fnode = NONE;
     let mut param: u32 = 0;
-    let mut ty = NONE;
+    let mut ty: Option[u32] = Option::None;
     // The declaration it refers to: its name's span + 1, or 0.
     let mut target_tag: u32 = 0;
     let mut target_end_tag: u32 = 0;
     // A function named where no expression has a type, such as a callee.
-    let mut named: u64 = NO_DECLARATION;
+    let mut named: Option[u64] = Option::None;
     if bound != 0 {
         let b = bound -% 1;
         node_start = w(u32_at(in index.bind_start, b));
@@ -1252,11 +1260,11 @@ fn hover_at(
         param = u32_at(in index.node_param, i);
         target_tag = u32_at(in index.node_target_start, i);
         target_end_tag = u32_at(in index.node_target_end, i);
-        ty = facts.ctx.world.expr_type(node_start, node_end);
-        if ty == NONE && param != 0 {
+        ty = recorded_type(in facts, node_start, node_end);
+        if ty == Option::None && param != 0 {
             ty = param_type(in index, in facts, fnode, param);
         }
-        if ty == NONE && target_tag != 0 {
+        if ty == Option::None && target_tag != 0 {
             let b = binding_at(in index, w(target_tag -% 1));
             if b != 0 {
                 ty = binding_type(in index, in facts, b -% 1);
@@ -1266,25 +1274,26 @@ fn hover_at(
                     w(target_tag -% 1),
                     w(target_end_tag -% 1),
                 );
-                if decl != NO_DECLARATION && u32_at(in index.decl_fn, decl) != NONE {
-                    named = decl;
+                if let Option::Some(found) = decl {
+                    if u32_at(in index.decl_fn, found) != NONE {
+                        named = decl;
+                    }
                 }
             }
         }
     }
-    if (bound != 0 || best != 0) && named == NO_DECLARATION {
-        if ty == NONE {
+    if (bound != 0 || best != 0) && named == Option::None {
+        let Option::Some(ty) = ty else {
             put(inout r#out, in "Rnull");
             return ERR_NONE;
-        }
+        };
         if !t(inout hover, in "type: ") || !check_type(inout hover, in facts, ty, 0) {
             return hover.err;
         }
         let type_end = hover.text.len();
-        let mode = checked_mode(inout hover, inout facts, in index, ty, fnode);
-        if mode == 255 {
+        let Option::Some(mode) = checked_mode(inout hover, inout facts, in index, ty, fnode) else {
             return hover.err;
-        }
+        };
         if callout {
             if node_start != exact_start || node_end != exact_end {
                 put(inout r#out, in "Rnull");
@@ -1321,7 +1330,7 @@ fn hover_at(
             let target_start = w(target_tag -% 1);
             let target_end = w(target_end_tag -% 1);
             let decl = declaration_at_target(in index, target_start, target_end);
-            if decl != NO_DECLARATION {
+            if let Option::Some(decl) = decl {
                 let decl_fn = u32_at(in index.decl_fn, decl);
                 if decl_fn != NONE {
                     if !t(inout hover, in "\n")
@@ -1344,17 +1353,21 @@ fn hover_at(
         sel_end = node_end;
     } else {
         let mut found = named;
-        if found == NO_DECLARATION {
+        if found == Option::None {
             for i in 0..index.decl_name.len() {
                 let start = w(u32_at(in index.decl_sel_start, i));
                 let end = w(u32_at(in index.decl_sel_end, i));
                 if start <= at && at < end {
-                    found = i;
+                    found = Option::Some(i);
                     break;
                 }
             }
         }
-        if found == NO_DECLARATION || callout {
+        let Option::Some(found) = found else {
+            put(inout r#out, in "Rnull");
+            return ERR_NONE;
+        };
+        if callout {
             put(inout r#out, in "Rnull");
             return ERR_NONE;
         }
@@ -1392,7 +1405,7 @@ fn hover_at(
         if !docs(inout facts, inout hover, in index, w(u32_at(in index.decl_start, found))) {
             return hover.err;
         }
-        if named == NO_DECLARATION {
+        if named == Option::None {
             sel_start = w(u32_at(in index.decl_sel_start, found));
             sel_end = w(u32_at(in index.decl_sel_end, found));
         } else {
