@@ -30,6 +30,27 @@ The WAL audit compares `append_batch`, `append_or_fail` and `append_caught` with
 
 The history theorems summarize all finite lists of requests. In particular, `emitted_capacity` compares the list of successful writes with a prediction using just the inputs and the available increments. A fresh build and a successful run establish the behavior of the tested executable on those cases. The proof about the extracted functions has its own assumptions.
 
+### Comparing diagnostics
+
+The codes in the probe table come from the Stage 2 builder. To compare them
+with the command-line checker, copy a single-file probe to a file with a
+`.ves` extension and run `VESPER check FILE.ves --json`. Each case below
+exits with status 1. Check the diagnostic too. A refusal without a code
+does not establish that the checker found the ownership error.
+
+| Probe | Stage 2 | `vesper check` |
+| --- | --- | --- |
+| [Failure before an outer move](../../tests/wasm-probes/package-io/fail_effect_calls_preserve_the_enclosing_obligations/fail-skips-move.probe) | E0309 at the join | E0402 at the call that can abort |
+| [Propagation before an outer move](../../tests/wasm-probes/package-io/result_propagation_stops_at_the_matching_handler/caught-skipped-move.probe) | E0309 at the join | E0402 at the `?` expression |
+| [Explicit raise with a live ticket](../../tests/wasm-probes/package-io/fail_effect_calls_preserve_the_enclosing_obligations/raise-orphan.probe) | E0402 | E0402 and E0302 |
+| [Overlapping callback arguments](../../tests/wasm-probes/package-io/nested_projections_through_an_inferred_callback/nested-overlap.probe) | E0301 | Unsupported, no code |
+| [Read after a possible affine move](../../tests/wasm-probes/seed-runner/stage2_checks_explicit_argument_modes/affine-join.probe) | E0303 | Unsupported, no code |
+
+In the first two cases, consuming the ticket after the handler leaves the
+same owner on both paths. The [outer ticket](../../tests/wasm-probes/package-io/result_propagation_stops_at_the_matching_handler/caught-owner.probe)
+and [disjoint callback](../../tests/wasm-probes/package-io/nested_projections_through_an_inferred_callback/nested-forward.probe)
+each return 42 with both Stage 2 and `VESPER run FILE.ves`.
+
 ### Checking the WAL outcomes independently
 
 For a check independent of the checksum implementation, append eight zero bits to each payload byte. Divide that bit string by the polynomial `0x107` using XOR for subtraction. The low byte of the remainder is the expected tag. For payload `0x01`, the expected tag is `0x07`.
