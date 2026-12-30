@@ -739,8 +739,8 @@ fn valid_multiline(in src: Slice[u8], start: u64, end: u64) -> bool {
 
 // The magnitude class of Int token `i` (`_` removed): `M_U64` up to
 // `u64::MAX`, `M_I128` up to `2^127` (`i128::MIN` negated), `M_U128` up to
-// `u128::MAX`, and `M_OUT_OF_RANGE` past it or without digits.
-const M_OUT_OF_RANGE: u8 = 0;
+// `u128::MAX`, and `M_NONE` past it or without digits.
+const M_NONE: u8 = 0;
 const M_U64: u8 = 1;
 const M_I128: u8 = 2;
 const M_U128: u8 = 3;
@@ -784,7 +784,7 @@ fn int_class_range(in p: P, start: u64, end: u64) -> u8 {
         } else {
             M_U128
         },
-        Option::None => M_OUT_OF_RANGE,
+        Option::None => M_NONE,
     }
 }
 
@@ -856,7 +856,7 @@ fn literal(inout p: P) -> (u8, u64) {
     } else if k == k_int() {
         let i = bump(inout p);
         let (ok, v) = int_value(in p, i);
-        if !ok && int_class(in p, i) == M_OUT_OF_RANGE {
+        if !ok && int_class(in p, i) == M_NONE {
             err(inout p, in "integer literal exceeds u128 range");
         }
         (l_int(), v)
@@ -4616,12 +4616,12 @@ fn closure(inout p: P) -> Ex {
 }
 
 fn handler_head(inout p: P, start: u64) -> (u64, u32) {
-    let mut label_start: Option[u64] = Option::None;
-    let mut label_end: Option[u64] = Option::None;
+    let mut label_start = NO_TEXT;
+    let mut label_end = NO_TEXT;
     if (at(in p, k_lower()) || at_contextual_name(in p)) && nth(in p, 1) == k_colon() {
-        label_start = Option::Some(cur_start(in p));
+        label_start = cur_start(in p);
         lower(inout p);
-        label_end = Option::Some(last_end(in p));
+        label_end = last_end(in p);
         expect(inout p, k_colon());
     }
     let name_start = cur_start(in p);
@@ -4635,8 +4635,8 @@ fn handler_head(inout p: P, start: u64) -> (u64, u32) {
     let handler = alias_record(inout p, ALIAS_HANDLE, false, name, start, 0);
     p.handler_marks.push(label_start);
     p.handler_marks.push(label_end);
-    p.handler_marks.push(Option::Some(name_start));
-    p.handler_marks.push(Option::Some(last_end(in p)));
+    p.handler_marks.push(name_start);
+    p.handler_marks.push(last_end(in p));
     type_args(inout p);
     let mut h: u32 = 0;
     if eat(inout p, k_state()) {
@@ -4653,16 +4653,15 @@ fn handler_head(inout p: P, start: u64) -> (u64, u32) {
     (handler, h)
 }
 
+// A source offset that no head label or name can have.
+const NO_TEXT: u64 = 18446744073709551615;
 // Words per handler head in `marks`: label start and end, name start and end.
-// A head without a label has no label words.
 const HEAD_MARK_WORDS: u64 = 4;
-// Words per start and end pair of a handler head.
-const MARK_PAIR_WORDS: u64 = 2;
 const COLON: u8 = 58;
 
 // Whether source `a0..a1` and `b0..b1` spell the same text.
 fn same_text(in p: P, a0: u64, a1: u64, b0: u64, b1: u64) -> bool {
-    if a1 < a0 || b1 < b0 || a1 -% a0 != b1 -% b0 {
+    if a0 == NO_TEXT || b0 == NO_TEXT || a1 < a0 || b1 < b0 || a1 -% a0 != b1 -% b0 {
         return false;
     }
     for i in 0..(a1 -% a0) {
@@ -4681,25 +4680,28 @@ fn check_clause_selector(inout p: P, start: u64, first: u64) {
         return;
     }
     // The last `::` of the name's text.
-    let mut split: Option[u64] = Option::None;
+    let mut split = NO_TEXT;
     let mut i = start;
     while i +% 1 < end {
         if u8_at(in p.src, i) == COLON && u8_at(in p.src, i +% 1) == COLON {
-            split = Option::Some(i);
+            split = i;
             i = i +% 2;
         } else {
             i = i +% 1;
         }
     }
-    let split = match split {
-        Option::Some(at) => at,
-        Option::None => return,
-    };
+    if split == NO_TEXT {
+        return;
+    }
     let mut matching: u64 = 0;
     let mut head = first;
     while head +% HEAD_MARK_WORDS <= p.handler_marks.len() {
-        if mark_spells(in p, head, start, split)
-            || mark_spells(in p, head +% MARK_PAIR_WORDS, start, split)
+        let label_start = w64_at(in p.handler_marks.as_slice(), head);
+        let label_end = w64_at(in p.handler_marks.as_slice(), head +% 1);
+        let name_start = w64_at(in p.handler_marks.as_slice(), head +% 2);
+        let name_end = w64_at(in p.handler_marks.as_slice(), head +% 3);
+        if same_text(in p, start, split, label_start, label_end)
+            || same_text(in p, start, split, name_start, name_end)
         {
             matching = matching +% 1;
         }
@@ -4710,21 +4712,10 @@ fn check_clause_selector(inout p: P, start: u64, first: u64) {
     }
 }
 
-// Whether the label or name whose words start at `at` spells `a0..a1`.
-fn mark_spells(in p: P, at: u64, a0: u64, a1: u64) -> bool {
-    let Option::Some(b0) = mark_at(in p.handler_marks.as_slice(), at) else {
-        return false;
-    };
-    let Option::Some(b1) = mark_at(in p.handler_marks.as_slice(), at +% 1) else {
-        return false;
-    };
-    same_text(in p, a0, a1, b0, b1)
-}
-
-fn mark_at(in marks: Slice[Option[u64]], i: u64) -> Option[u64] {
+fn w64_at(in marks: Slice[u64], i: u64) -> u64 {
     match marks.try_get(i) {
         Option::Some(v) => v,
-        Option::None => Option::None,
+        Option::None => NO_TEXT,
     }
 }
 
@@ -4924,9 +4915,9 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
         bump(inout p);
         let operand = idx(in p, 0);
         let neg_wide_end = if k0 == k_minus() && negated_int_exceeds_i128(in p, operand) {
-            Option::Some(tend(in p, operand))
+            tend(in p, operand)
         } else {
-            Option::None
+            NO_TEXT
         };
         let negated_suffixed = k0 == k_minus() && tk(in p, operand) == k_suffixed_int();
         let outer_deferred = p.deferred_int;
@@ -4943,14 +4934,14 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
         }
         if negated_suffixed && widen_u64(v.end) == tend(in p, operand) {
             // The literal alone: the negation folds into it.
-            if neg_wide_end != Option::None {
+            if neg_wide_end != NO_TEXT {
                 err(inout p, in "integer literal exceeds i128 range when negated");
             } else if !suffixed_int_fits(in p, operand, true) {
                 range_err(inout p, operand);
             }
         } else if negated_suffixed && deferred_misfit {
             range_err(inout p, operand);
-        } else if neg_wide_end == Option::Some(widen_u64(v.end)) {
+        } else if neg_wide_end != NO_TEXT && widen_u64(v.end) == neg_wide_end {
             err(inout p, in "integer literal exceeds i128 range when negated");
         }
         let mut u = if k0 == k_minus() && v.k == x_int() {
@@ -6172,7 +6163,7 @@ fn parse_tokens_new(
     let mut p = P {
         if_frames: ChunkSeq::new[IfFrame](),
         handler_records: ChunkSeq::new[u64](),
-        handler_marks: ChunkSeq::new[Option[u64]](),
+        handler_marks: ChunkSeq::new[u64](),
         recovery_closers: ChunkSeq::new[u8](),
         group_stack: ChunkSeq::new[u64](),
         t,
@@ -6220,7 +6211,7 @@ fn parse_tokens_new(
         before_handler_in: false,
         before_let_else: false,
         statement_head: false,
-        group_end: ChunkSeq::new[Option[u32]](),
+        group_end: ChunkSeq::new[u32](),
         notes: false,
         param_notes: ChunkSeq::new[u64](),
         bounds: 0,
@@ -6425,6 +6416,8 @@ pub fn source_item(inout p: P) -> u64 {
 // declarations and calls (parser/surface_macro.rs). The batch profile never
 // reaches this code: every hook above checks `p.surface` first.
 
+const NO_GROUP: u32 = 4294967295;
+
 // The level of the pipeline operators `|>` and `|?>`.
 const PIPELINE: u64 = 3;
 
@@ -6464,7 +6457,7 @@ fn is_closer(k: u8) -> bool {
 fn compute_group_ends(inout p: P) {
     let n = p.ntok;
     p.group_end.clear();
-    p.group_end.resize(n, Option::None);
+    p.group_end.resize(n, NO_GROUP);
     p.group_stack.clear();
     for i in 0..n {
         let k = tk(in p, i);
@@ -6478,7 +6471,7 @@ fn compute_group_ends(inout p: P) {
             };
             p.group_stack.truncate(p.group_stack.len() -% 1);
             if (top & 255) == widen_u64(k) {
-                p.group_end.try_set(top >> 8, Option::Some(narrow(i)));
+                p.group_end.try_set(top >> 8, narrow(i));
             } else {
                 p.group_stack.clear();
             }
@@ -6486,19 +6479,20 @@ fn compute_group_ends(inout p: P) {
     }
 }
 
-fn group_end_of(in p: P, i: u64) -> Option[u32] {
+fn group_end_of(in p: P, i: u64) -> u32 {
     match p.group_end.try_get(i) {
         Option::Some(v) => v,
-        Option::None => Option::None,
+        Option::None => NO_GROUP,
     }
 }
 
 // `Parser::after_phrase_group`: the first non-trivia token after the group
 // opened at `open`, or None when the group is not closed.
 pub fn after_phrase_group(in p: P, open: u64) -> Option[u64] {
-    let Option::Some(close) = group_end_of(in p, open) else {
+    let close = group_end_of(in p, open);
+    if close == NO_GROUP {
         return Option::None;
-    };
+    }
     let mut j = inc(widen_u64(close));
     loop {
         if j >= p.ntok || !trivia_kind(tk(in p, j)) {
@@ -6722,14 +6716,12 @@ fn macro_delimited_tokens(inout p: P, open: u8) {
         expect(inout p, open);
         return;
     }
-    let close = match group_end_of(in p, idx(in p, 0)) {
-        Option::Some(token) => token,
-        Option::None => {
-            err(inout p, in "unclosed macro delimiter");
-            bump(inout p);
-            return;
-        },
-    };
+    let close = group_end_of(in p, idx(in p, 0));
+    if close == NO_GROUP {
+        err(inout p, in "unclosed macro delimiter");
+        bump(inout p);
+        return;
+    }
     loop {
         if p.pos > widen_u64(close) {
             break;
@@ -6855,9 +6847,7 @@ fn phrase_entry(in p: P, continuation: bool) -> bool {
         let Option::Some(after) = after_phrase_group(in p, next) else {
             return false;
         };
-        if let Option::Some(close) = group_end_of(in p, next) {
-            last = widen_u64(close);
-        }
+        last = widen_u64(group_end_of(in p, next));
         next = after;
     }
     let k = tk(in p, next);
