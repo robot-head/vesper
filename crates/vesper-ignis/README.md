@@ -17,6 +17,13 @@ compute passes, depth-pyramid regions and descriptor roles. See the
   (`@vesper/ignis-shader`, `@vesper/ignis-storage`, `@vesper/ignis-windows` and
   their acceptance packages).
 
+## Waits on Windows
+
+`@vesper/ignis-windows` gives up a wait for GPU or storage work after 60 seconds
+and keeps the objects the work uses. Set the `VESPER_IGNIS_GPU_WAIT_MS`
+environment variable to another number of milliseconds, of at most seven digits,
+to change the limit.
+
 ## Checks
 
 `aspect acceptance test-goldens` replays [`replay/`](replay/): each recorded call

@@ -251,6 +251,187 @@ pub fn file(in registry: TestRegistry, in path: Slice[u8]) -> ChunkSeq[u8] {
     ChunkSeq::new[u8]()
 }
 
+// How many files the registry holds; a path written twice is there twice until
+// `compact`.
+pub fn served_count(in registry: TestRegistry) -> u64 {
+    registry.files.len()
+}
+
+// The path of the file at `at`, empty past the last.
+pub fn served_path(in registry: TestRegistry, at: u64) -> ChunkSeq[u8] {
+    if let Option::Some(served) = registry.files.try_get(at) {
+        return copy_of(in served.path.as_slice());
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The bytes of the file at `at`, empty past the last.
+pub fn served_bytes(in registry: TestRegistry, at: u64) -> ChunkSeq[u8] {
+    if let Option::Some(served) = registry.files.try_get(at) {
+        return copy_of(in served.bytes.as_slice());
+    }
+    ChunkSeq::new[u8]()
+}
+
+const ORDER_BEFORE: u8 = 0;
+const ORDER_SAME: u8 = 1;
+const ORDER_AFTER: u8 = 2;
+
+// The order of two byte strings: `ORDER_BEFORE`, `ORDER_SAME` or `ORDER_AFTER`.
+fn byte_order(in left: Slice[u8], in right: Slice[u8]) -> u8 {
+    let shorter = if left.len() < right.len() {
+        left.len()
+    } else {
+        right.len()
+    };
+    for i in 0..shorter {
+        let a = left.try_get(i).unwrap_or(0);
+        let b = right.try_get(i).unwrap_or(0);
+        if a != b {
+            return if a < b { ORDER_BEFORE } else { ORDER_AFTER };
+        }
+    }
+    if left.len() == right.len() {
+        ORDER_SAME
+    } else if left.len() < right.len() {
+        ORDER_BEFORE
+    } else {
+        ORDER_AFTER
+    }
+}
+
+fn path_order(in files: Slice[Served], left: u64, right: u64) -> u8 {
+    if let Option::Some(a) = files.try_get(left) {
+        if let Option::Some(b) = files.try_get(right) {
+            return byte_order(in a.path.as_slice(), in b.path.as_slice());
+        }
+    }
+    ORDER_SAME
+}
+
+fn index_at(in indices: Slice[u64], at: u64) -> u64 {
+    indices.try_get(at).unwrap_or(0)
+}
+
+// The positions of `files` sorted by path, those of one path in the order they
+// were written: a merge sort.
+fn sorted_by_path(in files: ChunkSeq[Served], inout order: ChunkSeq[u64]) {
+    let count = files.len();
+    for i in 0..count {
+        order.push(i);
+    }
+    let mut merged = no_indices();
+    let mut width: u64 = 1;
+    while width < count {
+        merged.clear();
+        let mut low: u64 = 0;
+        while low < count {
+            let middle = if count -% low > width {
+                low +% width
+            } else {
+                count
+            };
+            let high = if count -% middle > width {
+                middle +% width
+            } else {
+                count
+            };
+            let mut x = low;
+            let mut y = middle;
+            while x < middle || y < high {
+                let left = x < middle
+                    && (y >= high
+                        || path_order(
+                            in files.as_slice(),
+                            index_at(in order.as_slice(), x),
+                            index_at(in order.as_slice(), y),
+                        )
+                            != ORDER_AFTER);
+                if left {
+                    merged.push(index_at(in order.as_slice(), x));
+                    x = x +% 1;
+                } else {
+                    merged.push(index_at(in order.as_slice(), y));
+                    y = y +% 1;
+                }
+            }
+            low = high;
+        }
+        order.clear();
+        for i in 0..merged.len() {
+            order.push(index_at(in merged.as_slice(), i));
+        }
+        width = width +% width;
+    }
+}
+
+fn no_indices() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+
+// Keeps one entry a path, the one written last. Unlike `settle`, it takes no
+// longer for a path to have been written since the last time than to have
+// been there before.
+pub fn compact_files(inout registry.{files, settled}: TestRegistry) {
+    let mut order = no_indices();
+    sorted_by_path(in registry.files, inout order);
+    let mut kept = ChunkSeq::new[bool]();
+    kept.resize(registry.files.len(), false);
+    for i in 0..order.len() {
+        let at = index_at(in order.as_slice(), i);
+        let last = i +% 1 == order.len()
+            || path_order(in registry.files.as_slice(), at, index_at(in order.as_slice(), i +% 1))
+                != ORDER_SAME;
+        if last {
+            let _ = kept.try_set(at, true);
+        }
+    }
+    let mut held = no_files();
+    loop {
+        match registry.files.pop() {
+            Option::Some(served) => held.push(sink served),
+            Option::None => break,
+        }
+    }
+    let mut at: u64 = 0;
+    loop {
+        match held.pop() {
+            Option::Some(served) => {
+                if kept.try_get(at) == Option::Some(true) {
+                    registry.files.push(sink served);
+                }
+                at = at +% 1;
+            },
+            Option::None => break,
+        }
+    }
+    registry.settled = registry.files.len();
+}
+
+// Drops the archives and interfaces that are on disk, where they are read
+// from.
+pub fn drop_stored(inout registry.{files, settled, stored}: TestRegistry) eff [Ffi[StdFs]] {
+    let mut held = no_files();
+    loop {
+        match registry.files.pop() {
+            Option::Some(served) => held.push(sink served),
+            Option::None => break,
+        }
+    }
+    loop {
+        match held.pop() {
+            Option::Some(served) => {
+                let path = served.path.as_slice();
+                if !(is_blob(in path) && kept_on_disk(in registry.stored.as_slice(), in path)) {
+                    registry.files.push(sink served);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    registry.settled = registry.files.len();
+}
+
 // The path of every file the registry serves.
 pub fn served_paths(in registry: TestRegistry) -> ChunkSeq[ChunkSeq[u8]] {
     let mut r#out = ChunkSeq::new[ChunkSeq[u8]]();

@@ -5,7 +5,16 @@
 // `F` row, so a consumer of its diagnostics knows they may be incomplete.
 
 use @vesper/check-data::types::{TyKind, Vars, substitute};
-use @vesper/check-data::util::{add, n32, return_vector, take_vector, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add,
+    n32,
+    push_sort_word,
+    stable_name_order,
+    u32_at,
+    u64_at,
+    u8_at,
+    w,
+};
 use self::exprs::{
     Ck,
     Ex,
@@ -30,6 +39,7 @@ use self::regions::{labeled_region, renamed_label};
 use self::relations::compatible;
 use self::report::{error as report_error, fail};
 
+const NONE32: u32 = 4294967295;
 const ROW_UNHANDLED: Str = "U ";
 // `Checker::valid_effects`' E0400 for an undeclared effect and for an effect
 // given no type arguments.
@@ -52,6 +62,7 @@ const NEWLINE: u8 = 10;
 // to exprs.ves).
 const FAIL_NAME: Str = "Fail";
 const UNHANDLED_FAIL: Str = "E0401 unhandled effect 'Fail'; add it to the effect row or install a lexical handler";
+const TRY_ERROR_DIFFERS: Str = "E0401 unhandled effect 'Fail': '?' raises $t here, and this function returns errors of type $t; convert the error with 'match' or add it to the effect row";
 // A constant has no effect row to add `Fail` to.
 const CONSTANT_OVERFLOWS: Str = "E0401 this constant's initializer can overflow its type or shift too far";
 const CONSTANT_FAILS: Str = "E0401 this constant's initializer can divide by zero or index out of bounds";
@@ -200,6 +211,29 @@ pub fn unhandled_at(inout ck: Ck, request: Inst, start: u64, end: u64) {
         fail(inout ck, UNHANDLED_PLAIN, w(request.name), 0, 0, start, end);
     } else {
         fail(inout ck, UNHANDLED_LATENT, w(request.name), w(request.label -% 1), 0, start, end);
+    }
+}
+
+// The `Fail[error_ty]` a `?` raises in a body with no enclosing closure or
+// handler: no later pass reports it. `ret_err` is the error type of the
+// function's `Result`, or NONE32.
+pub fn unhandled_try(
+    inout ck: Ck,
+    request: Inst,
+    error_ty: u32,
+    ret_err: u32,
+    start: u64,
+    end: u64,
+) {
+    if declared(inout ck, request) || ck.dead != 0 {
+        return;
+    }
+    if sig_is_open_row(in ck, ck.fsig(ck.current)) {
+        put_row(inout ck, request.name);
+    } else if ret_err != NONE32 {
+        fail(inout ck, TRY_ERROR_DIFFERS, w(error_ty), w(ret_err), 0, start, end);
+    } else {
+        fail(inout ck, UNHANDLED_PLAIN, w(request.name), 0, 0, start, end);
     }
 }
 
@@ -846,66 +880,95 @@ pub fn failure_rows(inout ck: Ck, in partial: ChunkSeq[u64], in overflow: ChunkS
     if ops.is_empty() {
         return;
     }
-    // Each operation's rank is how many come before it (a function has few
-    // failing operations, so the quadratic count is fine; equal operations
-    // keep their order).
+    order_ops(inout ops);
     let fail_name = ck.ctx.names.intern(in FAIL_NAME.as_bytes());
-    let mut ranks: ChunkSeq[u64] = take_vector[u64](inout ck.work.words);
-    for i in 0..ops.len() {
-        let mut rank: u64 = 0;
-        for j in 0..ops.len() {
-            if i == j {
-                continue;
-            }
-            if op_before(in ops.as_slice(), j, i) {
-                rank = rank +% 1;
-            }
-        }
-        ranks.push(rank);
-    }
-    for rank in 0..ops.len() {
-        for i in 0..ops.len() {
-            if u64_at(in ranks, i) != rank {
-                continue;
-            }
-            match ops.try_get(i) {
-                Option::Some(op) => {
-                    if !op.other_fail && ck.fsig(ck.current).constant {
-                        let message = if op.overflow {
-                            CONSTANT_OVERFLOWS
-                        } else {
-                            CONSTANT_FAILS
-                        };
-                        report_error(inout ck, message, op.start, op.end);
-                    } else {
-                        let message = if !op.other_fail {
-                            UNHANDLED_PLAIN
-                        } else if op.overflow {
-                            UNHANDLED_ARITH_OVERFLOW
-                        } else {
-                            UNHANDLED_RUNTIME_ERROR
-                        };
-                        fail(inout ck, message, w(fail_name), 0, 0, op.start, op.end);
-                    }
-                },
-                Option::None => {},
-            }
+    for op in ops.as_slice() {
+        if !op.other_fail && ck.fsig(ck.current).constant {
+            let message = if op.overflow {
+                CONSTANT_OVERFLOWS
+            } else {
+                CONSTANT_FAILS
+            };
+            report_error(inout ck, message, op.start, op.end);
+        } else {
+            let message = if !op.other_fail {
+                UNHANDLED_PLAIN
+            } else if op.overflow {
+                UNHANDLED_ARITH_OVERFLOW
+            } else {
+                UNHANDLED_RUNTIME_ERROR
+            };
+            fail(inout ck, message, w(fail_name), 0, 0, op.start, op.end);
         }
     }
-    return_vector[u64](inout ck.work.words, sink ranks);
 }
 
-// Whether the operation `j` is reported before the operation `i`; equal
-// operations by index.
-fn op_before(in ops: Slice[FailingOp], j: u64, i: u64) -> bool {
-    let Option::Some(a) = ops.try_get(j) else {
-        return false;
-    };
-    let Option::Some(b) = ops.try_get(i) else {
-        return false;
-    };
-    if a.end == b.end && a.start == b.start && a.overflow == b.overflow {
-        return j < i;
+// The two lists are often already in walk order. Otherwise sort by end
+// ascending, start descending and failure kind. The stable sort keeps
+// the order of operations equal on all three keys.
+fn order_ops(inout ops: ChunkSeq[FailingOp]) {
+    for i in 1..ops.len() {
+        let Option::Some(prev) = ops.try_get(i -% 1) else {
+            continue;
+        };
+        let Option::Some(next) = ops.try_get(i) else {
+            continue;
+        };
+        if op_first(next, prev) {
+            ops = sorted_ops(in ops.as_slice());
+            return;
+        }
     }
-    op_first(a, b)
+}
+
+fn sorted_ops(in ops: Slice[FailingOp]) -> ChunkSeq[FailingOp] {
+    let mut keys = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::new[u64]();
+    for op in ops {
+        offsets.push(keys.len());
+        push_sort_word(inout keys, op.end);
+        push_sort_word(inout keys, ~op.start);
+        keys.push(if op.overflow { 1 } else { 0 });
+    }
+    offsets.push(keys.len());
+    let order = stable_name_order(in keys.as_slice(), in offsets.as_slice(), ops.len());
+    let mut sorted = ChunkSeq::with_capacity[FailingOp](ops.len());
+    for index in order.as_slice() {
+        if let Option::Some(op) = ops.try_get(index) {
+            sorted.push(op);
+        }
+    }
+    sorted
+}
+
+test {
+    fn test_failure_order_keeps_equal_operations_and_reports_operands_first() -> bool {
+        let outer = FailingOp { start: 2, end: 9, overflow: false, other_fail: false };
+        let child = FailingOp { start: 4, end: 9, overflow: true, other_fail: false };
+        let same = FailingOp { start: 4, end: 9, overflow: true, other_fail: true };
+        let partial = FailingOp { start: 4, end: 9, overflow: false, other_fail: true };
+        let first = FailingOp { start: 0, end: 1, overflow: false, other_fail: false };
+        let mut ops = ChunkSeq::new[FailingOp]();
+        ops.push(outer);
+        ops.push(child);
+        ops.push(same);
+        ops.push(partial);
+        ops.push(first);
+        order_ops(inout ops);
+        order_ops(inout ops);
+        let a = ops.try_get(0).unwrap_or(outer);
+        let b = ops.try_get(1).unwrap_or(outer);
+        let c = ops.try_get(2).unwrap_or(outer);
+        let d = ops.try_get(3).unwrap_or(outer);
+        let e = ops.try_get(4).unwrap_or(first);
+        ops.len() == 5
+            && a.end == 1
+            && b.start == 4
+            && !b.overflow
+            && c.overflow
+            && !c.other_fail
+            && d.overflow
+            && d.other_fail
+            && e.start == 2
+    }
 }

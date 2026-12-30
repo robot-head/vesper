@@ -15,6 +15,7 @@
 // module answers `None`, which declines it as before.
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::{Interner, interner_new};
 use @vesper/ast::{
     AdtNode,
     ArgNode,
@@ -1529,10 +1530,50 @@ pub fn conformance_function_name(
     Option::Some(text)
 }
 
+// Only `conformance_function_name` can supply a match in this lookup.
+fn conformance_name(in text: Slice[u8]) -> bool {
+    let generated = GENERATED_PREFIX.as_bytes();
+    let model = MODEL_PREFIX.as_bytes();
+    (text.len() > generated.len() && text[0..generated.len()].eq(in generated))
+        || (text.len() > model.len() && text[0..model.len()].eq(in model))
+}
+
+test {
+    fn test_only_generated_method_names_can_own_a_conformance() -> bool {
+        conformance_name(in "impl$Pick[T].i64$pick".as_bytes())
+            && conformance_name(in "model$ByX$score".as_bytes())
+            && !conformance_name(in "impl".as_bytes())
+            && !conformance_name(in "model".as_bytes())
+            && !conformance_name(in "plain$impl$Foo".as_bytes())
+            && !conformance_name(in "Boxed::get".as_bytes())
+    }
+}
+
 // The conformance of `a` with parameters whose generated function is named
 // `function`, or `none()` (a scope or a plan reads its generics and where
 // clauses; a plain conformance's function has none).
 pub fn bounded_conformance_of(in a: Ast, in function: String) -> u32 {
+    if !conformance_name(in function.as_bytes()) {
+        return none();
+    }
+    if a.generic_defaults.is_empty() {
+        return bounded_method(in a, in function);
+    }
+    // Each owner sees the same defaults. Only the argument lists and the
+    // types used to form method names need a private, saturated copy.
+    for i in 0..a.confs.len() {
+        if let Option::Some(c) = a.confs.at(i) {
+            if list_len(in a, c.generics) != 0 {
+                let mut scratch = ast_clone_in_heap(in a);
+                saturate_trait_defaults(inout scratch);
+                return bounded_method(in scratch, in function);
+            }
+        }
+    }
+    none()
+}
+
+fn bounded_method(in a: Ast, in function: String) -> u32 {
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
             idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
@@ -1546,37 +1587,6 @@ pub fn bounded_conformance_of(in a: Ast, in function: String) -> u32 {
             continue;
         }
         let r = trait_ref_node_at(in a, c.trait_ref);
-        let saturated_args = if a.generic_defaults.is_empty() {
-            r.args
-        } else {
-            let mut scratch = ast_clone_in_heap(in a);
-            saturate_trait_defaults(inout scratch);
-            let sr = trait_ref_node_at(in scratch, c.trait_ref);
-            if let Option::Some(text) = generated_function_name(
-                in scratch,
-                r.name,
-                sr.args,
-                c.self_ty,
-                fn_at(in scratch, list_at(in scratch, c.methods, 0)).name,
-            ) {
-                let _ = text;
-            }
-            for j in 0..list_len(in scratch, c.methods) {
-                let method = fn_at(in scratch, list_at(in scratch, c.methods, j));
-                if let Option::Some(text) = conformance_function_name(
-                    in scratch,
-                    conf_at(in scratch, item.node),
-                    sr.name,
-                    method.name,
-                ) {
-                    if text == function {
-                        return item.node;
-                    }
-                }
-            }
-            continue;
-        };
-        let _ = saturated_args;
         for j in 0..list_len(in a, c.methods) {
             let method = fn_at(in a, list_at(in a, c.methods, j));
             match conformance_function_name(in a, c, r.name, method.name) {
@@ -1590,6 +1600,114 @@ pub fn bounded_conformance_of(in a: Ast, in function: String) -> u32 {
         }
     }
     none()
+}
+
+test {
+    fn test_bounded_method_after_an_unrelated_owner_uses_the_same_defaults() -> bool {
+        let a = lower_source(
+            in "trait Read[r: eff = []] { fn get(in self) -> u64 eff [r]; } struct X[T] {} struct Y[T] {} impl[T] Read for X[T] { fn get(in self) -> u64 { 1 } } impl[T] Read for Y[T] { fn get(in self) -> u64 { 2 } }"
+        )
+            .ast;
+        if a.confs.len() != 2 || a.generic_defaults.is_empty() {
+            return false;
+        }
+        let mut saturated = ast_clone_in_heap(in a);
+        saturate_trait_defaults(inout saturated);
+        let owner = conf_at(in saturated, 1);
+        let method = fn_at(in saturated, list_at(in saturated, owner.methods, 0));
+        let tr = trait_ref_node_at(in saturated, owner.trait_ref);
+        let Option::Some(name) = conformance_function_name(
+            in saturated,
+            owner,
+            tr.name,
+            method.name,
+        ) else {
+            return false;
+        };
+        bounded_conformance_of(in a, in name) == 1
+    }
+}
+
+// A mono plan asks for the conformance of every function. Symbol IDs
+// here belong to this table, since plan names can come from another AST.
+pub struct MethodOwners {
+    names: Interner,
+    owners: ChunkSeq[u32],
+}
+
+impl MethodOwners {
+    pub fn lookup(in self, in name: Str) -> u32 {
+        if self.owners.is_empty() {
+            return none();
+        }
+        match self.names.lookup(in name) {
+            Option::Some(id) => u32_at(in self.owners, w(id.id())),
+            Option::None => none(),
+        }
+    }
+}
+
+fn index_bounded_methods(in a: Ast, inout table: MethodOwners) {
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
+            ItemNode { kind: 0, node: 0 },
+        );
+        if item.kind != ITEM_CONFORMANCE {
+            continue;
+        }
+        let c = conf_at(in a, item.node);
+        if list_len(in a, c.generics) == 0 {
+            continue;
+        }
+        let r = trait_ref_node_at(in a, c.trait_ref);
+        for j in 0..list_len(in a, c.methods) {
+            let method = fn_at(in a, list_at(in a, c.methods, j));
+            if let Option::Some(text) = conformance_function_name(in a, c, r.name, method.name) {
+                let key = table.names.intern(in text.as_str());
+                // Preserve the first match in module order.
+                if w(key.id()) == table.owners.len() {
+                    table.owners.push(item.node);
+                }
+            }
+        }
+    }
+}
+
+pub fn method_owners(in a: Ast) -> MethodOwners {
+    let mut table = MethodOwners { names: interner_new(), owners: ChunkSeq::new[u32]() };
+    for i in 0..a.confs.len() {
+        let Option::Some(c) = a.confs.at(i) else {
+            continue;
+        };
+        if list_len(in a, c.generics) == 0 {
+            continue;
+        }
+        // Share the same default arguments and model brands as
+        // bounded_conformance_of. Keep the caller's AST unmodified.
+        if a.generic_defaults.is_empty() {
+            index_bounded_methods(in a, inout table);
+        } else {
+            let mut scratch = ast_clone_in_heap(in a);
+            saturate_trait_defaults(inout scratch);
+            index_bounded_methods(in scratch, inout table);
+        }
+        break;
+    }
+    table
+}
+
+test {
+    fn test_method_owners_keep_first_generic_conformance() -> bool {
+        let a = lower_source(
+            in "trait Read { fn get(in self) -> u64; } struct Boxed[T] { value: T } impl[T] Read for Boxed[T] { fn get(in self) -> u64 { 0 } } impl[T] Read for Boxed[T] { fn get(in self) -> u64 { 1 } }",
+        )
+            .ast;
+        let table = method_owners(in a);
+        table.lookup(in "impl$Read.Boxed-0-T-2$get") == 0
+            && table.lookup(in "get") == none()
+            && table.lookup(in "model$Read$get") == none()
+    }
 }
 
 // The name of the stub of `method` of `trait_name` (`stub_name`).
@@ -2216,7 +2334,8 @@ fn effects_mention_sym(in a: Ast, effects: u32, sym: u32) -> bool {
     false
 }
 
-fn type_mentions_sym(in a: Ast, ty: u32, sym: u32) -> bool {
+// Whether the type `ty` names `sym` at any depth.
+pub fn type_mentions_sym(in a: Ast, ty: u32, sym: u32) -> bool {
     if ty == none() {
         return false;
     }
@@ -3466,27 +3585,49 @@ fn adt_start(in a: Ast, index: u64) -> u32 {
     }
 }
 
+// A method name contains the member separator, even when the type or
+// method itself has a qualified spelling.
+fn could_be_method(in wanted: Slice[u8]) -> bool {
+    let marker = MEMBER_SEPARATOR.as_bytes().try_get(0).unwrap_or(0);
+    wanted.find_byte(marker).is_some()
+}
+
+// Check the prefix once per impl. Use the actual head length so a
+// separator within the type name does not split the name too early.
+fn named_method(in a: Ast, imp: ImplNode, in wanted: Slice[u8]) -> Option[u32] {
+    let head = type_name(in a, imp.ty);
+    if head == none() {
+        return Option::None;
+    }
+    let prefix = text_of(in a, head);
+    let end = prefix.as_bytes().len();
+    if !bytes_start_with(in wanted, end, in MEMBER_SEPARATOR)
+        || !wanted[0..end].eq(in prefix.as_bytes())
+    {
+        return Option::None;
+    }
+    let start = end +% MEMBER_SEPARATOR.as_bytes().len();
+    let suffix = wanted[start..wanted.len()];
+    for j in 0..list_len(in a, imp.methods) {
+        let m = list_at(in a, imp.methods, j);
+        if text_of(in a, fn_at(in a, m).name).as_bytes().eq(in suffix) {
+            return Option::Some(m);
+        }
+    }
+    Option::None
+}
+
 fn impl_method_owner(in a: Ast, owner: u32) -> bool {
     let wanted = text_of(in a, owner);
+    if !could_be_method(in wanted.as_bytes()) {
+        return false;
+    }
     for i in 0..a.m_items.len() {
         let item = module_item(in a, i);
-        if item.kind != ITEM_IMPL {
-            continue;
-        }
-        let imp = impl_at(in a, item.node);
-        let head = type_name(in a, imp.ty);
-        if head == none() {
-            continue;
-        }
-        for j in 0..list_len(in a, imp.methods) {
-            let name = impl_method_name(
-                in a,
-                head,
-                fn_at(in a, list_at(in a, imp.methods, j)).name,
-            );
-            if name == wanted {
-                return true;
-            }
+        if item.kind == ITEM_IMPL
+            && named_method(in a, impl_at(in a, item.node), in wanted.as_bytes()).is_some()
+        {
+            return true;
         }
     }
     false
@@ -3745,30 +3886,47 @@ fn contains_sym(in seq: ChunkSeq[u32], sym: u32) -> bool {
 // inherent impl spelled `Type::method`. `none()` when there is none.
 pub fn function_node_named(in a: Ast, name: u32) -> u32 {
     let wanted = name_text(in a, name);
+    let qualified = could_be_method(in wanted.as_bytes());
     for i in 0..a.m_items.len() {
-        let item = a.items.get_or(
-            idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
-            ItemNode { kind: 0, node: 0 },
-        );
+        let item = module_item(in a, i);
         if item.kind == ITEM_FN && fn_at(in a, item.node).name == name {
             return item.node;
         }
-        if item.kind != ITEM_IMPL {
-            continue;
-        }
-        let imp = impl_at(in a, item.node);
-        let head = type_name(in a, imp.ty);
-        if head == none() {
-            continue;
-        }
-        for j in 0..list_len(in a, imp.methods) {
-            let m = list_at(in a, imp.methods, j);
-            if impl_method_name(in a, head, fn_at(in a, m).name) == wanted {
+        if qualified && item.kind == ITEM_IMPL {
+            if let Option::Some(m) = named_method(
+                in a,
+                impl_at(in a, item.node),
+                in wanted.as_bytes(),
+            ) {
                 return m;
             }
         }
     }
     none()
+}
+
+test {
+    fn test_function_lookup_separates_methods_and_plain_functions() -> bool {
+        let src = "struct A { x: u64 } struct Ab { x: u64 } impl A { fn get(in self) -> u64 { self.x } } impl Ab { fn get(in self) -> u64 { self.x } } fn get() -> u64 { 0 }";
+        let mut a = lower_source(in src).ast;
+        let plain = a.names.intern(in "get").id();
+        let one = a.names.intern(in "A::get").id();
+        let two = a.names.intern(in "Ab::get").id();
+        let missing = a.names.intern(in "Ab::ge").id();
+        let f = function_node_named(in a, plain);
+        let g = function_node_named(in a, one);
+        let h = function_node_named(in a, two);
+        f != none()
+            && g != none()
+            && h != none()
+            && f != g
+            && g != h
+            && h != f
+            && !impl_method_owner(in a, plain)
+            && impl_method_owner(in a, two)
+            && !impl_method_owner(in a, missing)
+            && function_node_named(in a, missing) == none()
+    }
 }
 
 // The impl whose methods include function node `f`, or `none()`.

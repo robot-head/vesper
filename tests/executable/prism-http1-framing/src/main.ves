@@ -13,6 +13,7 @@ use @vesper/prism-http1::decoder::{
     decoder_next,
     decoder_push,
     decoder_queued,
+    decoder_take_continue,
     header_count,
     header_find,
     header_name,
@@ -461,7 +462,8 @@ fn check_unsupported() -> bool eff [Fail[Error]] {
         )
         && extra_refused("Upgrade: websocket\r\n", Error::UnsupportedUpgrade)
         && extra_refused("Connection: keep-alive, UpGrAdE\r\n", Error::UnsupportedUpgrade)
-        && extra_refused("Expect: 100-continue\r\n", Error::UnsupportedExpectation)
+        && extra_refused("Expect: 200-ok\r\n", Error::UnsupportedExpectation)
+        && extra_refused("Expect: 100-continue, x\r\n", Error::UnsupportedExpectation)
         && raw_refused(
             "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test\r\n\r\n",
             Error::UnsupportedMethod,
@@ -647,15 +649,13 @@ fn check_request_line() -> bool eff [Fail[Error]] {
         && line_refused("GET\t/ HTTP/1.1", Error::InvalidRequestLine)
         && line_refused("GET /", Error::InvalidRequestLine)
         && line_refused("", Error::InvalidRequestLine)
-        && line_refused("GET / HTTP/1.0", Error::UnsupportedHttpVersion)
+        && line_refused("GET / HTTP/0.9", Error::UnsupportedHttpVersion)
         && line_refused("GET / HTTP/2.0", Error::UnsupportedHttpVersion)
         && line_refused("GET / http/1.1", Error::UnsupportedHttpVersion)
         && line_refused("GET / HTTP/1.10", Error::UnsupportedHttpVersion)
         && target_refused("ftp://a.test/x")
         && target_refused("http:///x")
         && target_refused("http://user@a.test/x")
-        && target_refused("http://a.test//x")
-        && target_refused("//a.test/x")
         && target_refused("*")
         && target_refused("relative")
         && target_refused("/#fragment")
@@ -670,6 +670,8 @@ fn check_request_line() -> bool eff [Fail[Error]] {
             "get",
             "/a%2fb?q=%00&x=1",
         )
+        // An empty first segment is a path like any other (RFC 9112 section 3.2.1).
+    && parses_as("GET //x HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET", "//x")
 }
 
 // Whether `wire` decodes with `target` as its target and `host` as its Host.
@@ -689,6 +691,7 @@ fn check_absolute_form() -> bool eff [Fail[Error]] {
         && routes_to("GET http://a.test?q=/ HTTP/1.1\r\nHost: b\r\n\r\n", "/?q=/", "a.test")
         && routes_to("OPTIONS http://a.test HTTP/1.1\r\nHost: b\r\n\r\n", "*", "a.test")
         && routes_to("GET /x HTTP/1.1\r\nHost: b.test\r\n\r\n", "/x", "b.test")
+        && routes_to("GET http://a.test//x HTTP/1.1\r\nHost: b\r\n\r\n", "//x", "a.test")
 }
 
 // One empty line before a request line is ignored, and one left after the last
@@ -880,6 +883,75 @@ fn check_invalid_limits() -> bool {
         )
 }
 
+// Whether `wire` decodes as a request that closes its connection, with `host`
+// as its field values.
+fn closes_with(in wire: Str, in host: Str) -> bool eff [Fail[Error]] {
+    let bytes = text(wire);
+    if let NextRequest::RequestDecoded(request) = parse(in bytes) {
+        request.head.close && request.head.http10 && is(in request.head.values, host)
+    } else {
+        false
+    }
+}
+
+// HTTP/1.0 needs no Host field, closes after its request, and can neither ask
+// to switch protocols nor wait for `100 Continue`.
+fn check_http10() -> bool eff [Fail[Error]] {
+    let waiting = text(
+        "POST / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n",
+    );
+    closes_with("GET / HTTP/1.0\r\n\r\n", "")
+        && closes_with("GET / HTTP/1.0\r\nHost: a.test\r\n\r\n", "a.test")
+        && closes_with("GET http://a.test/x HTTP/1.0\r\n\r\n", "a.test")
+        && closes_with("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", "keep-alive")
+        && closes_with("GET / HTTP/1.0\r\nUpgrade: websocket\r\n\r\n", "websocket")
+        && still_arriving(in waiting)
+}
+
+// Whether `bytes`, with more input to come, are not yet a whole request.
+fn still_arriving(in bytes: ChunkSeq[u8]) -> bool eff [Fail[Error]] {
+    let mut decoder = decoder_new(limits());
+    push(inout decoder, in bytes)
+        && pending(decoder_next(inout decoder))
+        && !decoder_take_continue(inout decoder)
+}
+
+// `100 Continue` is owed once, while the body of a request that asked for it
+// is still arriving.
+fn check_continue() -> bool eff [Fail[Error]] {
+    let head = text(
+        "POST / HTTP/1.1\r\nHost: a\r\nExpect: 100-Continue\r\nContent-Length: 2\r\n\r\n",
+    );
+    let body = text("ok");
+    let mut decoder = decoder_new(limits());
+    if decoder_take_continue(inout decoder)
+        || !push(inout decoder, in head)
+        || !pending(decoder_next(inout decoder))
+        || !decoder_take_continue(inout decoder)
+        || decoder_take_continue(inout decoder)
+    {
+        return false;
+    }
+    if !push(inout decoder, in body) || !accepted(decoder_next(inout decoder)) {
+        return false;
+    }
+    // A request that arrives whole is owed none, and one that did not ask is
+    // not either.
+    let mut whole = decoder_new(limits());
+    if !push(inout whole, in head)
+        || !push(inout whole, in body)
+        || !accepted(decoder_next(inout whole))
+        || decoder_take_continue(inout whole)
+    {
+        return false;
+    }
+    let plain = text("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\n");
+    let mut other = decoder_new(limits());
+    push(inout other, in plain)
+        && pending(decoder_next(inout other))
+        && !decoder_take_continue(inout other)
+}
+
 fn run() -> u8 eff [Fail[Error]] {
     if !check_binary_request() {
         return 1;
@@ -934,6 +1006,12 @@ fn run() -> u8 eff [Fail[Error]] {
     }
     if !check_empty_line() {
         return 18;
+    }
+    if !check_http10() {
+        return 19;
+    }
+    if !check_continue() {
+        return 20;
     }
     0
 }
