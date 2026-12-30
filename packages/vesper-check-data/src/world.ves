@@ -2260,8 +2260,6 @@ pub fn mode_of(
 // A single traversal stack owns the bindings for all active ADTs. A frame
 // becomes visible only after every argument was resolved in its parent.
 copy struct ModeFrame {
-    name: u32,
-    key: u64,
     first: u64,
     end: u64,
 }
@@ -2271,31 +2269,38 @@ copy struct ModeBinding {
     mode: u8,
 }
 
-// The mode of an ADT this walk has finished with, for one recursion key and
-// stopping mode.
-copy struct ModeDone {
+// An ADT instance this query has met, by name, argument modes and stopping
+// mode, with the mode known for it.
+copy struct ModeNode {
     name: u32,
     key: u64,
     stop: u8,
     mode: u8,
+    // The last round that walked it, and whether that walk is still running.
+    round: u64,
+    open: bool,
 }
 
 struct ModeWalk {
     frames: ChunkSeq[ModeFrame],
     bindings: ChunkSeq[ModeBinding],
-    // The finished ADTs: each is walked once however many places name it.
-    done: ChunkSeq[ModeDone],
-    // How often the walk has met an ADT it is inside. An answer that depends
-    // on that is only right on this path, so it is not kept.
-    cuts: u64,
+    // Each instance is walked once a round, however many places name it.
+    nodes: ChunkSeq[ModeNode],
+    round: u64,
+    // Whether this round asked for the mode of a walk still running, so the
+    // types contain each other, and whether it raised a mode.
+    cyclic: bool,
+    rose: bool,
 }
 
 fn mode_walk() -> ModeWalk {
     ModeWalk {
         frames: ChunkSeq::new[ModeFrame](),
         bindings: ChunkSeq::new[ModeBinding](),
-        done: ChunkSeq::new[ModeDone](),
-        cuts: 0,
+        nodes: ChunkSeq::new[ModeNode](),
+        round: 0,
+        cyclic: false,
+        rose: false,
     }
 }
 
@@ -2320,6 +2325,17 @@ impl ModeWalk {
         }
         UNBOUND_MODE
     }
+
+    fn find(in self, name: u32, key: u64, stop: u8) -> Option[u64] {
+        for i in 0..self.nodes.len() {
+            if let Option::Some(node) = self.nodes.try_get(i) {
+                if node.name == name && node.key == key && node.stop == stop {
+                    return Option::Some(i);
+                }
+            }
+        }
+        Option::None
+    }
 }
 
 pub fn read_mode(
@@ -2329,8 +2345,7 @@ pub fn read_mode(
     ty: u32,
     in bounds: Bounds,
 ) -> u8 {
-    let mut walk = mode_walk();
-    mode_visit(in types, in names, in world, ty, in bounds, TyMode::Linear, inout walk)
+    settled_mode(in types, in names, in world, ty, in bounds, TyMode::Linear)
 }
 
 // Copyability only needs the first non-Copy component. The scratch
@@ -2342,9 +2357,30 @@ pub fn is_copy_type(
     ty: u32,
     in bounds: Bounds,
 ) -> bool {
+    settled_mode(in types, in names, in world, ty, in bounds, TyMode::Affine) == TyMode::Copy
+}
+
+// The mode of `ty`. A type met while its own walk runs answers with what is
+// known of it, so a round that did that and raised a mode is walked again. Modes
+// only rise, so this ends.
+fn settled_mode(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    in bounds: Bounds,
+    stop: u8,
+) -> u8 {
     let mut walk = mode_walk();
-    mode_visit(in types, in names, in world, ty, in bounds, TyMode::Affine, inout walk)
-        == TyMode::Copy
+    loop {
+        walk.round = walk.round +% 1;
+        walk.cyclic = false;
+        walk.rose = false;
+        let mode = mode_visit(in types, in names, in world, ty, in bounds, stop, inout walk);
+        if !(walk.cyclic && walk.rose) {
+            return mode;
+        }
+    }
 }
 
 fn mode_visit(
@@ -2439,7 +2475,7 @@ fn mode_visit(
     let first = walk.bindings.len();
     // Resolve arguments exactly for the recursion key, even when the
     // caller needs only copyability.
-    // The `seen` key `"{n}:{argument_modes:?}"`: the name and the modes.
+    // The instance's key: the argument count and modes.
     let mut key = fold(MODE_HASH_SEED, w(node.n));
     for i in 0..w(node.n) {
         let part_mode = mode_visit(
@@ -2457,27 +2493,37 @@ fn mode_visit(
         }
         key = fold(key, widen_u64(part_mode));
     }
-    for i in 0..walk.frames.len() {
-        if let Option::Some(frame) = walk.frames.try_get(i) {
-            if frame.name == node.name && frame.key == key {
+    let mut node_at = walk.nodes.len();
+    let mut known_mode = adt.mode;
+    if let Option::Some(i) = walk.find(node.name, key, stop) {
+        if let Option::Some(found) = walk.nodes.try_get(i) {
+            if found.round == walk.round {
                 walk.bindings.truncate(first);
-                walk.cuts = walk.cuts +% 1;
-                return adt.mode;
+                if found.open {
+                    walk.cyclic = true;
+                }
+                return found.mode;
             }
+            node_at = i;
+            known_mode = found.mode;
         }
     }
-    for i in 0..walk.done.len() {
-        if let Option::Some(done) = walk.done.try_get(i) {
-            if done.name == node.name && done.key == key && done.stop == stop {
-                walk.bindings.truncate(first);
-                return done.mode;
-            }
-        }
+    let mut entry = ModeNode {
+        name: node.name,
+        key,
+        stop,
+        mode: known_mode,
+        round: walk.round,
+        open: true,
+    };
+    if node_at == walk.nodes.len() {
+        walk.nodes.push(entry);
+    } else {
+        let _ = walk.nodes.try_set(node_at, entry);
     }
-    let cuts = walk.cuts;
     let end = walk.bindings.len();
-    walk.frames.push(ModeFrame { name: node.name, key, first, end });
-    let mut mode = adt.mode;
+    walk.frames.push(ModeFrame { first, end });
+    let mut mode = known_mode;
     for vi in 0..w(adt.vn) {
         if mode >= stop {
             break;
@@ -2498,9 +2544,12 @@ fn mode_visit(
     }
     walk.frames.truncate(walk.frames.len() -% 1);
     walk.bindings.truncate(first);
-    if walk.cuts == cuts {
-        walk.done.push(ModeDone { name: node.name, key, stop, mode });
+    if mode > known_mode {
+        walk.rose = true;
     }
+    entry.mode = mode;
+    entry.open = false;
+    let _ = walk.nodes.try_set(node_at, entry);
     mode
 }
 
