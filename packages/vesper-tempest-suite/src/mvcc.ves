@@ -1,0 +1,242 @@
+// A table per key. Appending inserts one row. Reads take Quarry SSI
+// predicates and see only versions at the transaction's opening snapshot.
+use @vesper-std/sugar::guard;
+use @vesper-test/tempest::dsg::ConsistencyModel;
+use @vesper-test/tempest::elle::{MicroOp, Report, Transaction, TxnStatus, analyze};
+use @vesper-test/tempest::epoch::Owner;
+use @vesper-test/tempest::generator::{ListOp, ListRequest};
+use @vesper-test/tempest::history::{
+    Clients,
+    ERR_CRASH_UNCERTAIN,
+    ERR_TIMEOUT,
+    ERR_TXN_CONFLICT,
+    HistoryEvent,
+    OutcomeKind,
+    Reply,
+    clients,
+};
+use @vesper/quarry-txn::{Cell, ERR_SERIALIZATION, OK, TAG_U64, Txns, txns_new};
+use self::replication::Replicated;
+
+pub const CLIENTS: u64 = 8;
+pub const KEYS: u64 = 4;
+const WRITES_PER_TRANSACTION: u64 = 1;
+const APPEND: u8 = 1;
+const READ: u8 = 2;
+
+copy struct Row {
+    key: u64,
+    value: u64,
+    version: u64,
+}
+
+pub copy struct Job {
+    pub op: ListOp,
+    pub owner: Owner,
+    pub invocation: HistoryEvent,
+    txn: u64,
+    snapshot: u64,
+}
+
+pub struct Workload {
+    table: Txns,
+    rows: ChunkSeq[Row],
+    pub pool: Clients,
+    transactions: ChunkSeq[Transaction],
+    decisions: ChunkSeq[TxnStatus],
+    operations: ChunkSeq[MicroOp],
+    pub observed: ChunkSeq[u64],
+    pub commits: u64,
+}
+
+pub fn workload() -> Workload {
+    Workload {
+        table: txns_new(),
+        rows: ChunkSeq::new[Row](),
+        pool: clients(wrapping_u32(CLIENTS)),
+        transactions: ChunkSeq::new[Transaction](),
+        decisions: ChunkSeq::new[TxnStatus](),
+        operations: ChunkSeq::new[MicroOp](),
+        observed: ChunkSeq::new[u64](),
+        commits: 0,
+    }
+}
+
+impl Workload {
+    pub fn begin(
+        inout self.{pool, table}: Workload,
+        op: ListOp,
+        epoch: u64,
+        now: u64,
+    ) -> Option[Job] {
+        let started = self.table.begin(true, CLIENTS);
+        if started.code != OK {
+            return Option::None;
+        }
+        let (kind, payload) = match op.request {
+            ListRequest::ReadList => {
+                if self.table.siread_table(started.a, op.key).code != OK {
+                    return Option::None;
+                }
+                (READ, 0)
+            },
+            ListRequest::AppendValue(value) => {
+                let mut cells = ChunkSeq::new[Cell]();
+                cells.push(Cell { tag: TAG_U64, word: value, off: 0, len: 0 });
+                let bytes = ChunkSeq::new[u8]();
+                let row = self.table.insert_row(
+                    started.a,
+                    op.key,
+                    in cells.as_slice(),
+                    in bytes.as_slice(),
+                    WRITES_PER_TRANSACTION,
+                );
+                if row.code != OK {
+                    return Option::None;
+                }
+                (APPEND, value)
+            },
+        };
+        guard let Option::Some(invocation) = self.pool
+            .invoke(op.slot, now, kind, op.key, payload) else {
+            return Option::None;
+        };
+        let owner = Owner { node: op.node, epoch, resource: invocation.op_index };
+        Option::Some(Job { op, invocation, txn: started.a, snapshot: started.b, owner })
+    }
+
+    fn record(
+        inout self.{decisions, operations, pool, transactions}: Workload,
+        job: Job,
+        now: u64,
+        decision: TxnStatus,
+        reply: Reply,
+        operation: MicroOp,
+    ) -> Option[HistoryEvent] {
+        let call = job.invocation;
+        if !self.pool.complete(job.op.slot, call.op_index, now, reply) {
+            return Option::None;
+        }
+        self.transactions.push(Transaction {
+            id: call.op_index,
+            process: call.logical_process,
+            invoke_ns: call.virtual_time_ns,
+            commit_ns: now,
+            first_op: self.operations.len(),
+            op_count: 1,
+        });
+        self.decisions.push(decision);
+        self.operations.push(operation);
+        self.pool.events.try_get(self.pool.events.len() -% 1)
+    }
+
+    fn reject(inout self, job: Job, now: u64, outcome: OutcomeKind) -> Option[HistoryEvent] {
+        let operation = match job.op.request {
+            ListRequest::ReadList => MicroOp::Read(job.op.key, 0, 0),
+            ListRequest::AppendValue(value) => MicroOp::Append(job.op.key, value),
+        };
+        self.record(job, now, TxnStatus::Aborted, Reply::Error(outcome), operation)
+    }
+
+    fn read(inout self, job: Job, now: u64, stale: bool) -> Option[HistoryEvent] {
+        let ended = self.table.commit_read_only(job.txn, self.commits);
+        if ended.code == ERR_SERIALIZATION {
+            return self.reject(job, now, OutcomeKind::DefiniteFail(ERR_TXN_CONFLICT));
+        }
+        if ended.code != OK || ended.a != job.snapshot {
+            return Option::None;
+        }
+        let first = self.observed.len();
+        for row in self.rows.as_slice() {
+            if row.key == job.op.key && row.version <= job.snapshot {
+                self.observed.push(row.value);
+            }
+        }
+        if stale && self.observed.len() > first {
+            self.observed.pop();
+        }
+        let count = self.observed.len() -% first;
+        self.record(
+            job,
+            now,
+            TxnStatus::Committed,
+            Reply::Success(count),
+            MicroOp::Read(job.op.key, first, count),
+        )
+    }
+
+    pub fn finish(
+        inout self,
+        inout group: Replicated,
+        job: Job,
+        now: u64,
+        lost: bool,
+    ) -> Option[HistoryEvent] {
+        if lost || !group.accepts(job.op.node) {
+            if self.table.abort(job.txn).code != OK {
+                return Option::None;
+            }
+            let code = if lost {
+                ERR_CRASH_UNCERTAIN
+            } else {
+                ERR_TIMEOUT
+            };
+            return self.reject(job, now, OutcomeKind::IndeterminateInfo(code));
+        }
+        let value = match job.op.request {
+            ListRequest::ReadList => return self.read(job, now, false),
+            ListRequest::AppendValue(v) => v,
+        };
+        let version = self.commits +% 1;
+        let decision = self.table.commit_begin(job.txn, version);
+        if decision.code != OK {
+            self.table.commit_failed(job.txn, true);
+            if decision.code == ERR_SERIALIZATION {
+                return self.reject(job, now, OutcomeKind::DefiniteFail(ERR_TXN_CONFLICT));
+            }
+            return Option::None;
+        }
+        if !group.submit(job.op.node, job.owner.epoch, value, now) {
+            self.table.commit_failed(job.txn, true);
+            return Option::None;
+        }
+        self.table.commit_finish(job.txn, version, version);
+        self.table.refresh_visible(version);
+        self.table.prune();
+        self.commits = version;
+        self.rows.push(Row { key: job.op.key, value, version });
+        self.record(
+            job,
+            now,
+            TxnStatus::Committed,
+            Reply::Success(value),
+            MicroOp::Append(job.op.key, value),
+        )
+    }
+
+    pub fn final_reads(inout self, now: u64, stale: bool) -> bool {
+        if self.table.active_count() != 0 {
+            return false;
+        }
+        for key in 0..KEYS {
+            let op = ListOp { slot: key, node: key, key, request: ListRequest::ReadList };
+            guard let Option::Some(job) = self.begin(op, 0, now) else {
+                return false;
+            };
+            if self.read(job, now, stale).is_none() {
+                return false;
+            }
+        }
+        self.table.active_count() == 0
+    }
+
+    pub fn check_history(in self) -> Report {
+        analyze(
+            ConsistencyModel::StrictSerializable,
+            in self.transactions.as_slice(),
+            in self.decisions.as_slice(),
+            in self.operations.as_slice(),
+            in self.observed.as_slice(),
+        )
+    }
+}
