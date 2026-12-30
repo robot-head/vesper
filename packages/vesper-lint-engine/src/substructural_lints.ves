@@ -596,6 +596,7 @@ fn sink_modes(
     row: FnRow,
     fi: u64,
     inout scratch: ModeScratch,
+    inout work: u64,
     inout found: ChunkSeq[IdiomFinding],
 ) {
     if row.bc == 0 {
@@ -665,7 +666,6 @@ fn sink_modes(
             }
         }
     }
-    let mut work: u64 = 0;
     let views = ChunkSeq::new[u64]();
     let mut at = row.ha +% 1;
     for _i in 0..n {
@@ -901,10 +901,10 @@ fn forwarded_modes(
     in sorted: Slice[u32],
     in facts: LintFacts,
     inout slots: ChunkSeq[u64],
+    inout work: u64,
     inout found: ChunkSeq[IdiomFinding],
 ) {
     let mut formals = ChunkSeq::new[ModeFormal]();
-    let mut work: u64 = 0;
     for fi in 0..sorted.len() {
         let id = sorted.try_get(fi).unwrap_or(none());
         let f = lint_fn_node(in ast, id);
@@ -1411,6 +1411,7 @@ fn redundant_view_copy(
     fi: u64,
     inout roots: ChunkSeq[u64],
     inout reads: ChunkSeq[bool],
+    inout work: u64,
     inout found: ChunkSeq[IdiomFinding],
 ) {
     if row.bc == 0 {
@@ -1420,7 +1421,6 @@ fn redundant_view_copy(
     if block.ic <= COPY_EXTEND {
         return;
     }
-    let mut work: u64 = 0;
     for start in 0..(block.ic -% COPY_EXTEND) {
         if work >= MAX_WORK {
             break;
@@ -4337,6 +4337,7 @@ fn checked_arithmetic_hazard(
     row: FnRow,
     fi: u64,
     inout scratch: HazardScratch,
+    inout work: u64,
     inout found: ChunkSeq[IdiomFinding],
 ) {
     if row.bc == 0 || row.bc > HAZARD_MAX_BLOCKS {
@@ -4344,7 +4345,6 @@ fn checked_arithmetic_hazard(
     }
     let bounds = mode_bounds(in ast, in world, f);
     let fields_at = BIND_KIND +% PAT_FIELDS;
-    let mut work: u64 = 0;
     for b in 0..row.bc {
         let block = world.l.program.block(row.b0 +% b);
         for i in 0..block.ic {
@@ -5795,6 +5795,28 @@ pub fn substructural_findings(
     found
 }
 
+// A clean result is enforceable only when the checked walk actually ran.
+// Keep independent proof budgets independent in the policy report too.
+pub copy struct CheckedCoverage {
+    bodies: bool,
+    modes: bool,
+    views: bool,
+    allocations: bool,
+    hazards: bool,
+    algebra: bool,
+}
+
+impl CheckedCoverage {
+    pub fn covers(in self, code: u64) -> bool {
+        self.bodies
+            && (code != MODE || self.modes)
+            && (code != VIEW_COPY || self.views)
+            && (code != ALLOC_TO_REGION || self.allocations)
+            && (code != CHECKED_ARITH_HAZARD || self.hazards)
+            && (code != CANONICAL || self.algebra)
+    }
+}
+
 pub fn append_structural(
     in ast: Ast,
     in world: LintWorld,
@@ -5804,6 +5826,40 @@ pub fn append_structural(
     in facts: LintFacts,
     inout found: ChunkSeq[IdiomFinding],
 ) {
+    let _ = append_structural_window(
+        in ast,
+        in world,
+        in tokens,
+        in bytes,
+        in sorted,
+        in facts,
+        0,
+        bytes.len(),
+        inout found,
+    );
+}
+
+// Keep the whole graph for caller and forwarding proofs. A specialized
+// dependency without a standalone body is not a gap in this file's walk.
+pub fn append_structural_window(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts,
+    start: u64,
+    end: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) -> CheckedCoverage {
+    let mut complete = CheckedCoverage {
+        bodies: true,
+        modes: true,
+        views: true,
+        allocations: true,
+        hazards: true,
+        algebra: true,
+    };
     let mut symbolic_work: u64 = 0;
     let mut symbolic = SymbolicScratch {
         operands: ChunkSeq::new[u64](),
@@ -5822,20 +5878,64 @@ pub fn append_structural(
     let mut reads = ChunkSeq::new[bool]();
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
-        if f.body == none() {
+        if f.body == none() || widen_u64(f.end) <= start || widen_u64(f.start) >= end {
             continue;
         }
         let row = match row_for(in world, in facts, fi) {
             Option::Some(row) => row,
-            Option::None => continue,
+            Option::None => {
+                complete.bodies = false;
+                continue;
+            },
         };
-        sink_modes(in ast, in world, in tokens, f, row, fi, inout modes, inout found);
+        if row.bc == 0 {
+            complete.bodies = false;
+            continue;
+        }
+        let mut mode_work = 0u64;
+        sink_modes(
+            in ast,
+            in world,
+            in tokens,
+            f,
+            row,
+            fi,
+            inout modes,
+            inout mode_work,
+            inout found,
+        );
+        complete.modes = complete.modes && mode_work < MAX_WORK;
         // Bound the proof for this body. Work in an earlier function
         // must not remove allocation candidates from later declarations.
         let mut allocation_work = 0;
         allocation_to_region(in world, f, row, fi, inout found, inout allocation_work);
-        redundant_view_copy(in world, f, row, fi, inout modes.roots, inout reads, inout found);
-        checked_arithmetic_hazard(in ast, in world, f, row, fi, inout hazards, inout found);
+        complete.allocations = complete.allocations && allocation_work < MAX_WORK;
+        let mut view_work = 0u64;
+        redundant_view_copy(
+            in world,
+            f,
+            row,
+            fi,
+            inout modes.roots,
+            inout reads,
+            inout view_work,
+            inout found,
+        );
+        complete.views = complete.views && view_work < MAX_WORK;
+        let mut hazard_work = 0u64;
+        checked_arithmetic_hazard(
+            in ast,
+            in world,
+            f,
+            row,
+            fi,
+            inout hazards,
+            inout hazard_work,
+            inout found,
+        );
+        complete.hazards = complete.hazards
+            && row.bc <= HAZARD_MAX_BLOCKS
+            && hazard_work < MAX_WORK;
         // Only earlier same-block SSA definitions: no control-flow proof is
         // needed to locate the operands of a reported operation.
         let mut defs = ChunkSeq::new[u64]();
@@ -5873,6 +5973,7 @@ pub fn append_structural(
             }
         }
     }
+    let mut forwarding_work = 0u64;
     forwarded_modes(
         in ast,
         in world,
@@ -5881,8 +5982,12 @@ pub fn append_structural(
         in sorted.as_slice(),
         in facts,
         inout modes.roots,
+        inout forwarding_work,
         inout found,
     );
+    complete.modes = complete.modes && forwarding_work < MAX_WORK;
+    complete.algebra = symbolic_work < MAX_WORK;
+    complete
 }
 
 test {

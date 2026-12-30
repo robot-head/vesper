@@ -349,6 +349,11 @@ const REGISTER_NUMBERS: u32 = 32;
 // v19 to v29 hold scalar floats. v0 to v7 carry arguments, v16 to v18 are the
 // scalar temporaries, and v30 and v31 the vector ones.
 const SCALAR_FLOAT_MASK: u32 = 0x3ff80000;
+// v8 to v15 keep their low 64 bits across a call, so a function with calls
+// holds its float cells there and saves the ones it uses.
+const SAVED_FLOAT_MASK: u32 = 0x0000ff00;
+// DWARF numbers the AArch64 vector registers from here.
+const DWARF_VECTOR_FIRST: u32 = 64;
 // The register bank of a load or store.
 const GENERAL_BANK: u32 = 0;
 const SIMD_FP_BANK: u32 = 0x04000000;
@@ -365,6 +370,8 @@ const VECTOR_HOME_END: u32 = 30;
 // x18 is reserved on Darwin. Keep x29 available for a frame pointer.
 const FIRST_CALLEE_REGISTER: u32 = 19;
 const CALLEE_REGISTERS: u64 = 10;
+// The slots of every general callee-saved register, then of d8 to d15.
+const FLOAT_SAVING_SLOTS: u64 = 18;
 const VMCTX_REGISTER: u32 = 28;
 const CALLS_FOR_SAVED_ARGUMENTS: u64 = 2;
 const FIRST_RESULT: u32 = 0;
@@ -686,6 +693,10 @@ copy struct SavedRegisters {
     offset: u64,
     frame_record: u64,
     vmctx: u64,
+    // The vector registers saved as doubles, at consecutive words from
+    // `float_offset`.
+    floats: u32,
+    float_offset: u64,
 }
 
 copy struct HomeCell {
@@ -3668,6 +3679,30 @@ fn frame_registers_with_events(
             cfi_event(inout events, EVENT_SAVE, r#out.len(), widen_u64(first), offset);
         }
     }
+    let mut floats = saved.floats;
+    let mut float_slot = saved.float_offset;
+    loop {
+        if floats == 0 {
+            break;
+        }
+        let register = trailing_zeros_u64(widen_u64(floats));
+        floats = floats & (floats -% 1);
+        memory_through(
+            inout r#out,
+            load,
+            QWORD_BITS,
+            SP,
+            register,
+            float_slot,
+            offset_register,
+            SIMD_FP_BANK,
+        );
+        if record {
+            let number = widen_u64(DWARF_VECTOR_FIRST +% register);
+            cfi_event(inout events, EVENT_SAVE, r#out.len(), number, float_slot);
+        }
+        float_slot = float_slot +% HOME_WORD_BYTES;
+    }
 }
 
 fn emit_tail_arguments(
@@ -3802,6 +3837,8 @@ fn emit_call(
             offset: save_base,
             frame_record: NO_VALUE,
             vmctx: NO_VALUE,
+            floats: 0,
+            float_offset: 0,
         },
         false,
         SCRATCH,
@@ -3923,6 +3960,8 @@ fn emit_call(
             offset: save_base,
             frame_record: NO_VALUE,
             vmctx: NO_VALUE,
+            floats: 0,
+            float_offset: 0,
         },
         true,
         LINK_REGISTER,
@@ -4714,14 +4753,15 @@ fn encode_pass(
     } else {
         assign_vector_homes(inout work.vector_homes, home_candidates)
     };
-    // A cell only floats use keeps its value in a float register. A call would
-    // have to save it, so a function with calls keeps general register homes.
-    let float_available = SCALAR_FLOAT_MASK & ~vector_home_mask;
-    let float_candidates = if has_calls {
-        0
+    // A cell only floats use keeps its value in a float register.
+    let float_available = if !has_calls {
+        SCALAR_FLOAT_MASK & ~vector_home_mask
+    } else if use_callee_registers {
+        SAVED_FLOAT_MASK
     } else {
-        home_candidates & ~unpromotable_homes & ~integer_cells
+        0
     };
+    let float_candidates = home_candidates & ~unpromotable_homes & ~integer_cells;
     let mut float_cells: u32 = 0;
     let mut float_home_mask: u32 = 0;
     for cell in 0..HOME_REGISTERS {
@@ -4759,10 +4799,18 @@ fn encode_pass(
     if has_calls {
         callee_mask = callee_mask | home_mask;
     }
-    let callee_slots = if callee_mask == 0 {
+    // Saved float homes follow room for every general register, so the area's
+    // slot count has a fixed bound.
+    let saved_floats = if has_calls { float_home_mask } else { 0 };
+    let general_slots = if callee_mask == 0 {
         0
     } else {
         widen_u64((UNASSIGNED -% leading_zeros_u32(callee_mask)) -% FIRST_CALLEE_REGISTER)
+    };
+    let callee_slots = if saved_floats == 0 {
+        general_slots
+    } else {
+        FLOAT_SAVING_SLOTS
     };
     let callee_bytes = align_up(callee_slots *% HOME_WORD_BYTES, STACK_ALIGNMENT);
     let saved_end = local_bytes +% callee_bytes;
@@ -4781,6 +4829,8 @@ fn encode_pass(
         } else {
             outgoing_bytes +% vmctx
         },
+        floats: saved_floats,
+        float_offset: local_bytes +% (CALLEE_REGISTERS *% HOME_WORD_BYTES),
     };
     let call_base = if frame_record != NO_VALUE {
         frame_record +% STACK_ALIGNMENT
@@ -4800,7 +4850,7 @@ fn encode_pass(
         local_bytes
     };
     if frame_bytes > MAX_FRAME_BYTES {
-        if callee_mask != 0 {
+        if callee_slots != 0 {
             retry = Option::Some(Retry::WithoutCalleeRegisters);
         }
         return r#out;
@@ -5174,7 +5224,7 @@ fn encode_pass(
                 match allocate_vector_spill(inout work.spills, frame_bytes, value, last) {
                     Option::Some(spill) => spill,
                     Option::None => {
-                        if callee_mask != 0 {
+                        if callee_slots != 0 {
                             retry = Option::Some(Retry::WithoutCalleeRegisters);
                         }
                         return ChunkSeq::new[u8]();
@@ -5642,7 +5692,7 @@ fn encode_pass(
             match allocate_spill(inout work.spills, frame_bytes, value, last) {
                 Option::Some(spill) => spill,
                 Option::None => {
-                    if callee_mask != 0 {
+                    if callee_slots != 0 {
                         retry = Option::Some(Retry::WithoutCalleeRegisters);
                     }
                     return ChunkSeq::new[u8]();

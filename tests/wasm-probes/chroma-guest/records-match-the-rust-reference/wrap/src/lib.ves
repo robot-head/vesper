@@ -1,6 +1,6 @@
 // Replays data/chroma.golden against the Chroma guest, in this module: the
-// guest's exports are called as functions, and the source is handed to
-// `highlight` at the address of a buffer of this program. Each line of the
+// guest's exports are called as functions, and each source is copied into
+// the buffer from `chroma_alloc`, as a host does. Each line of the
 // golden is `kind|name|field|field`:
 //
 //   full|NAME|SOURCE|RECORDS     the source and every wire record, in hex
@@ -8,7 +8,7 @@
 //                                with an `x` inserted) by record count and digest
 //   error|NAME|SOURCE|CODE       the source and the `chroma_error()` code
 use @vesper/chroma-wasm::{chroma_alloc, chroma_error, chroma_output_ptr, highlight};
-use @vesper-std/wasm::{wasm_memory_address, wasm_memory_copy};
+use @vesper-std/wasm::{wasm_memory_address, wasm_memory_copy, wasm_memory_mark};
 
 const FIELD_SEPARATOR: u8 = 124;
 const LINE_BREAK: u8 = 10;
@@ -109,6 +109,9 @@ fn base_source(in text: Slice[u8]) -> ChunkSeq[u8] {
     let (a, b) = field(in text, 0, line_end(in text, 0), FIELD_THIRD);
     let sample = decode_hex(in text[a..b]);
     let mut bytes = ChunkSeq::with_capacity[u8](SAMPLE_BYTES +% sample.len());
+    if sample.is_empty() {
+        return bytes;
+    }
     while bytes.len() < SAMPLE_BYTES {
         for i in 0..sample.len() {
             bytes.push(byte_at(in sample.as_slice(), i));
@@ -125,7 +128,11 @@ fn base_source(in text: Slice[u8]) -> ChunkSeq[u8] {
 // `base` with an `x` inserted at the `n`th stride, backed to a character.
 fn edit_source(in text: Slice[u8], n: u64) -> ChunkSeq[u8] {
     let base = base_source(in text);
-    let mut at = (n *% EDIT_STRIDE) % base.len();
+    let size = base.len();
+    if size == 0 {
+        return base;
+    }
+    let mut at = (n *% EDIT_STRIDE) % size;
     while (byte_at(in base.as_slice(), at) & CONTINUATION_MASK) == CONTINUATION_BITS {
         at = at -% 1;
     }
@@ -168,7 +175,12 @@ fn check_line(in text: Slice[u8], start: u64, end: u64) -> u64 {
     let (as_, ae) = field(in text, start, end, FIELD_THIRD);
     let (bs, be) = field(in text, start, end, FIELD_FOURTH);
     let kind = byte_at(in text, ks);
-    chroma_alloc(0);
+    let capacity = if kind == KIND_DIGEST {
+        SAMPLE_BYTES +% 1
+    } else {
+        (ae -% as_) / BYTE_HEX_DIGITS
+    };
+    let address = chroma_alloc(wrapping_u32(capacity));
     let source = if kind == KIND_DIGEST {
         if byte_at(in text, ns) == NAME_BASE {
             base_source(in text)
@@ -181,7 +193,16 @@ fn check_line(in text: Slice[u8], start: u64, end: u64) -> u64 {
     } else {
         decode_hex(in text[as_..ae])
     };
-    let address = wasm_memory_address(source.as_slice());
+    if source.len() > capacity {
+        return 1;
+    }
+    if !source.is_empty() {
+        wasm_memory_copy(
+            wasm_memory_address(source.as_slice()),
+            address,
+            wrapping_u32(source.len()),
+        );
+    }
     let count = highlight(address, wrapping_u32(source.len()));
     if kind == KIND_FULL {
         let expected = decode_hex(in text[bs..be]);
@@ -219,6 +240,97 @@ fn check_line(in text: Slice[u8], start: u64, end: u64) -> u64 {
     }
 }
 
+const ERR_NULL: u32 = 1;
+const ERR_UTF8: u32 = 2;
+const ERR_TOO_LARGE: u32 = 3;
+const ERR_OTHER: u32 = 5;
+const TOO_LARGE: u32 = 1048577;
+
+fn refused(address: u32, length: u32, error: u32) -> bool {
+    highlight(address, length) == FAILED && chroma_error() == error && chroma_output_ptr() == 0
+}
+
+const RECORD_START: u64 = 0;
+const RECORD_LENGTH: u64 = 4;
+const RECORD_CLASS: u64 = 8;
+const KEYWORD_CONTROL: u16 = 0;
+const LITERAL_SCALAR: u16 = 13;
+
+// A live editor may briefly have an incomplete last scalar. The host
+// can finish that edit in the same buffer, then read little-endian classes.
+fn complete_edit() -> bool {
+    let text = "gen fn series() { yield 9u64; } // 🦀";
+    let length = wrapping_u32(text.len());
+    let address = chroma_alloc(length);
+    wasm_memory_copy(wasm_memory_address(text.as_bytes()), address, length);
+    if !refused(address, length -% 1, ERR_UTF8) {
+        return false;
+    }
+    let count = highlight(address, length);
+    if count == FAILED || chroma_error() != 0 || chroma_output_ptr() == 0 {
+        return false;
+    }
+    // A host can shorten and restore the text without allocating a new
+    // buffer. Repeating an edit must not accumulate the previous records.
+    let end = wasm_memory_mark();
+    let prefix = wrapping_u32("gen".len());
+    if highlight(address, prefix) != 1
+        || highlight(address, length) != count
+        || wasm_memory_mark() > end
+    {
+        return false;
+    }
+    let records = output_records(count);
+    let mut cursor: u64 = 0;
+    let mut found_gen = false;
+    let mut found_yield = false;
+    let mut found_literal = false;
+    for i in 0..widen_u64(count) {
+        let at = i *% RECORD_BYTES;
+        let start = widen_u64(
+            records.as_slice().try_read_u32_le(at +% RECORD_START).unwrap_or(FAILED)
+        );
+        let size = widen_u64(records.as_slice().try_read_u32_le(at +% RECORD_LENGTH).unwrap_or(0));
+        if start != cursor || size == 0 || start +% size > text.len() {
+            return false;
+        }
+        cursor = start +% size;
+        let word = text.as_bytes()[start..cursor];
+        let class = records.as_slice().try_read_u16_le(at +% RECORD_CLASS);
+        if word.eq(in "gen".as_bytes()) {
+            found_gen = class == Option::Some(KEYWORD_CONTROL);
+        } else if word.eq(in "yield".as_bytes()) {
+            found_yield = class == Option::Some(KEYWORD_CONTROL);
+        } else if word.eq(in "9u64".as_bytes()) {
+            found_literal = class == Option::Some(LITERAL_SCALAR);
+        }
+    }
+    found_gen && found_yield && found_literal && cursor == text.len()
+}
+
+// Exercise the exchange itself as well as the record oracle. A rejected
+// pointer must leave no stale result and a fresh allocation clears the error.
+fn exchange_ok() -> bool {
+    let address = chroma_alloc(1);
+    let source = "x";
+    wasm_memory_copy(wasm_memory_address(source.as_bytes()), address, 1);
+    if highlight(address, 1) != 1 || chroma_output_ptr() == 0 || chroma_error() != 0 {
+        return false;
+    }
+    if !refused(0, 1, ERR_NULL)
+        || !refused(address, 2, ERR_OTHER)
+        || !refused(FAILED, 1, ERR_OTHER)
+        || !refused(address, TOO_LARGE, ERR_TOO_LARGE)
+    {
+        return false;
+    }
+    if chroma_alloc(TOO_LARGE) != 0 || chroma_error() != ERR_TOO_LARGE {
+        return false;
+    }
+    let _ = chroma_alloc(0);
+    chroma_error() == 0 && highlight(0, 0) == 0 && chroma_error() == 0
+}
+
 pub fn main() -> u64 {
     let text = golden().as_bytes();
     chroma_alloc(0);
@@ -231,7 +343,7 @@ pub fn main() -> u64 {
         cases = cases +% 1;
         start = end +% 1;
     }
-    if cases < LEAST_CASES {
+    if cases < LEAST_CASES || !exchange_ok() || !complete_edit() {
         return differ +% 1;
     }
     differ

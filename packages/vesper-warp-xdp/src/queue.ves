@@ -56,6 +56,21 @@ pub copy struct Layout {
     slots: u64,
 }
 
+// Where the queue operations build and read ring entries and frames. It stays
+// with the socket, so a packet allocates nothing.
+pub struct QueueScratch {
+    entry: ChunkSeq[u8],
+    packet: ChunkSeq[u8],
+}
+
+pub fn queue_scratch(frame_size: u64) -> QueueScratch {
+    let mut entry = ChunkSeq::new[u8]();
+    entry.resize(DESCRIPTOR_BYTES, 0);
+    let mut packet = ChunkSeq::new[u8]();
+    packet.resize(frame_size, 0);
+    QueueScratch { entry, packet }
+}
+
 copy struct Cursor {
     slot: u64,
     counter: u64,
@@ -103,6 +118,7 @@ pub fn fill(
     address: u64,
     capacity: u64,
     config: UmemConfig,
+    inout scratch: QueueScratch,
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     let size = widen_u64(config.frame_size);
     if address >= capacity || (address & (size -% 1)) != 0 || size > capacity -% address {
@@ -112,24 +128,21 @@ pub fn fill(
         Option::Some(v) => v,
         Option::None => return false,
     };
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.resize(ADDRESS_STRIDE, 0);
-    set_address(inout bytes.as_slice_mut(), address);
-    let _ = memcpy(at.slot, in bytes.as_slice());
+    set_address(inout scratch.entry.as_slice_mut(), address);
+    let _ = memcpy(at.slot, in scratch.entry[0..ADDRESS_STRIDE]);
     store(at.counter, at.next, RELEASE);
     true
 }
 
-pub fn completion(in ring: XdpRing, layout: Layout) -> u64 eff [Ffi[XdpSys], Ffi[Atomic]] {
+pub fn completion(in ring: XdpRing, layout: Layout, inout scratch.{entry}: QueueScratch) -> u64
+    eff [Ffi[XdpSys], Ffi[Atomic]] {
     let at = match cursor(in ring, layout, ADDRESS_STRIDE, false) {
         Option::Some(v) => v,
         Option::None => return NONE,
     };
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.resize(ADDRESS_STRIDE, 0);
-    bcopy(at.slot, inout bytes.as_slice_mut());
+    bcopy(at.slot, inout scratch.entry[0..ADDRESS_STRIDE]);
     store(at.counter, at.next, RELEASE);
-    bytes.as_slice().try_read_u64_le(0).unwrap_or(NONE)
+    scratch.entry.as_slice().try_read_u64_le(0).unwrap_or(NONE)
 }
 
 pub fn send(
@@ -141,6 +154,7 @@ pub fn send(
     in local: Slice[u8],
     in remote: Slice[u8],
     in body: Slice[u8],
+    inout scratch: QueueScratch,
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     let size = widen_u64(config.frame_size);
     let offset = widen_u64(config.headroom);
@@ -151,14 +165,10 @@ pub fn send(
         Option::Some(v) => v,
         Option::None => return false,
     };
-    let mut data = ChunkSeq::new[u8]();
-    data.resize(size, 0);
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.resize(DESCRIPTOR_BYTES, 0);
     let n = xdp_transmit(
-        inout bytes.as_slice_mut(),
+        inout scratch.entry.as_slice_mut(),
         0,
-        inout data.as_slice_mut(),
+        inout scratch.packet.as_slice_mut(),
         offset,
         size,
         in local,
@@ -169,9 +179,9 @@ pub fn send(
         return false;
     }
     let start = address +% offset;
-    set_address(inout bytes.as_slice_mut(), start);
-    let _ = memcpy(memory.address +% start, in data[offset..offset +% n]);
-    let _ = memcpy(at.slot, in bytes.as_slice());
+    set_address(inout scratch.entry.as_slice_mut(), start);
+    let _ = memcpy(memory.address +% start, in scratch.packet[offset..offset +% n]);
+    let _ = memcpy(at.slot, in scratch.entry.as_slice());
     store(at.counter, at.next, RELEASE);
     true
 }
@@ -186,6 +196,7 @@ pub fn send_frame(
     address: u64,
     config: UmemConfig,
     in frame: Slice[u8],
+    inout scratch: QueueScratch,
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     let size = widen_u64(config.frame_size);
     let offset = widen_u64(config.headroom);
@@ -202,13 +213,11 @@ pub fn send_frame(
         Option::None => return false,
     };
     let start = address +% offset;
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.resize(DESCRIPTOR_BYTES, 0);
-    if !write_desc(inout bytes.as_slice_mut(), 0, start, wrapping_u32(frame.len()), 0) {
+    if !write_desc(inout scratch.entry.as_slice_mut(), 0, start, wrapping_u32(frame.len()), 0) {
         return false;
     }
     let _ = memcpy(memory.address +% start, in frame);
-    let _ = memcpy(at.slot, in bytes.as_slice());
+    let _ = memcpy(at.slot, in scratch.entry.as_slice());
     store(at.counter, at.next, RELEASE);
     true
 }
@@ -229,30 +238,27 @@ pub fn receive(
     in local: Slice[u8],
     inout remote: Slice[u8],
     inout dst: Slice[u8],
+    inout scratch.{entry, packet}: QueueScratch,
 ) -> (u64, u64) eff [Ffi[XdpSys], Ffi[Atomic]] {
     let at = match cursor(in ring, layout, DESCRIPTOR_BYTES, false) {
         Option::Some(v) => v,
         Option::None => return (NONE, 0),
     };
-    let mut bytes = ChunkSeq::new[u8]();
-    bytes.resize(DESCRIPTOR_BYTES, 0);
-    bcopy(at.slot, inout bytes.as_slice_mut());
-    let address = bytes.as_slice().try_read_u64_le(0).unwrap_or(NONE);
-    let n = widen_u64(bytes.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
+    bcopy(at.slot, inout scratch.entry.as_slice_mut());
+    let address = scratch.entry.as_slice().try_read_u64_le(0).unwrap_or(NONE);
+    let n = widen_u64(scratch.entry.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
     let size = widen_u64(config.frame_size);
     let offset = address & (size -% 1);
     let base = address -% offset;
     let mut received: u64 = 0;
     let valid = base < memory.length && size <= memory.length -% base;
     if valid && offset >= widen_u64(config.headroom) && n != 0 && n <= size -% offset {
-        let mut data = ChunkSeq::new[u8]();
-        data.resize(n, 0);
-        bcopy(memory.address +% address, inout data.as_slice_mut());
-        set_address(inout bytes.as_slice_mut(), 0);
+        bcopy(memory.address +% address, inout scratch.packet[0..n]);
+        set_address(inout scratch.entry.as_slice_mut(), 0);
         received = xdp_receive(
-            in bytes.as_slice(),
+            in scratch.entry.as_slice(),
             0,
-            in data.as_slice(),
+            in scratch.packet[0..n],
             size,
             in local,
             inout remote,
@@ -273,15 +279,7 @@ fn size(in data: Slice[u8]) -> u64 {
 }
 
 fn equal(in data: Slice[u8], in expected: Slice[u8]) -> bool {
-    if data.len() != expected.len() {
-        return false;
-    }
-    for i in 0..data.len() {
-        if data.try_get(i) != expected.try_get(i) {
-            return false;
-        }
-    }
-    true
+    data.eq(in expected)
 }
 
 pub fn replay_layout() -> Layout {
@@ -369,9 +367,10 @@ pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSy
     let address = widen_u64(FRAME_SIZE);
     store(ring.address +% layout.head, 0, RELEASE);
     store(ring.address +% layout.tail, 0, RELEASE);
-    if completion(in ring, layout) != NONE
-        || !fill(in ring, layout, address, memory.length, xdp_defaults())
-        || completion(in ring, layout) != address
+    let mut scratch = queue_scratch(widen_u64(FRAME_SIZE));
+    if completion(in ring, layout, inout scratch) != NONE
+        || !fill(in ring, layout, address, memory.length, xdp_defaults(), inout scratch)
+        || completion(in ring, layout, inout scratch) != address
         || !send(
             in ring,
             layout,
@@ -381,6 +380,7 @@ pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSy
             in TEST_LOCAL.as_bytes(),
             in TEST_REMOTE.as_bytes(),
             in TEST_BODY.as_bytes(),
+            inout scratch,
         )
     {
         return false;
@@ -397,12 +397,13 @@ pub fn replay_queue(in ring: XdpRing, in memory: XdpRing) -> bool eff [Ffi[XdpSy
         in TEST_REMOTE.as_bytes(),
         inout peer.as_slice_mut(),
         inout dst.as_slice_mut(),
+        inout scratch,
     );
     base == address
         && n == dst.len()
         && equal(in peer.as_slice(), in TEST_LOCAL.as_bytes())
         && equal(in dst.as_slice(), in TEST_BODY.as_bytes())
-        && completion(in ring, layout) == NONE
+        && completion(in ring, layout, inout scratch) == NONE
 }
 
 // Two connection incarnations use the same packet numbers. Keep TX

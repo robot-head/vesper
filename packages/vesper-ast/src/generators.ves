@@ -9,6 +9,7 @@ use @vesper/check-data::names::{
     GENERATOR_STREAM_PACKAGE,
 };
 use @vesper/check-data::types::{GENERATED_REPLACE_NAME, TyPass};
+use @vesper/front::Diags;
 use @vesper/front::diag::{GENERATOR_BORROW_DIAG, YIELD_CONTEXT_DIAGNOSTIC, diag_push_limit};
 use @vesper/front::kinds::{k_arrow, k_inout};
 use self::{
@@ -254,6 +255,16 @@ const BOX_TYPE: Str = "Box";
 // The type of an expression that does not complete.
 pub const NEVER_TYPE: Str = "Never";
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
+// `GENERATOR_UNSUPPORTED_CODE` as a diagnostic spells it.
+pub const GENERATOR_UNSUPPORTED_TEXT: Str = "E0002";
+// A refused generator's message, and the part that names what was refused.
+const GENERATOR_REFUSED_MESSAGE: Str = "this standalone generator requires supported affine suspension points";
+const LINEAR_REFUSED_MESSAGE: Str = "standalone linear generators require a supported closed step row, copy type parameters and sink-owned linear captures";
+const REFUSED_STATEMENT: Str = "; this statement cannot be compiled in a generator";
+const REFUSED_PARAMETER: Str = "; its frame cannot hold this parameter: `";
+const REFUSED_TYPE_PARAMETER: Str = "; declare `mod copy` or `mod affine` on its type parameter `";
+const REFUSED_LINEAR_TYPE_PARAMETER: Str = "; declare `mod copy` on its type parameter `";
+const REFUSED_NAME_END: Str = "`";
 const GENERATOR_INFER_CODE: u8 = 200;
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
 const RESULT_TYPE_ARGUMENTS: u64 = 2;
@@ -748,6 +759,112 @@ fn inline_capture_arguments(
     (params, args)
 }
 
+// The source span of the part of a generator that is refused; empty when no
+// single part is.
+copy struct GeneratorSite {
+    start: u32,
+    end: u32,
+}
+
+fn no_site() -> GeneratorSite {
+    GeneratorSite { start: 0, end: 0 }
+}
+
+fn generator_statement_site(in l: L, stmt: u32) -> GeneratorSite {
+    let node = generator_statement(in l, stmt);
+    let value = ex(in l, node.value);
+    let start = if node.kind == STMT_LET {
+        pat_at(in l.ast, node.pat).start
+    } else {
+        value.start
+    };
+    GeneratorSite { start, end: value.end }
+}
+
+// The first type parameter a generator frame cannot hold.
+fn refused_type_parameter(in ast: Ast, generics: u32, linear: bool) -> Option[u32] {
+    for i in 0..list_len(in ast, generics) {
+        if let Option::Some(g) = ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, generics, i)))
+        {
+            if !g.row && g.bound != COPY_AST_MODE && (linear || g.bound != AFFINE_AST_MODE) {
+                return Option::Some(g.name);
+            }
+        }
+    }
+    Option::None
+}
+
+// Report a generator that cannot be lowered, at the first part that says why:
+// a type parameter, the parameter `param`, or the statement `statement`.
+fn refuse_generator(
+    in ast: Ast,
+    inout d: Diags,
+    max_diag: u64,
+    constructor: FnNode,
+    linear: bool,
+    param: u32,
+    statement: GeneratorSite,
+) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(
+        in (
+            if linear {
+                LINEAR_REFUSED_MESSAGE
+            } else {
+                GENERATOR_REFUSED_MESSAGE
+            }
+        ).as_bytes()
+    );
+    let mut start = w(constructor.start);
+    // A deferred shell is lowered with no token position of its own.
+    let mut end = w(constructor.end);
+    let mut name = String::new();
+    if let Option::Some(generic) = refused_type_parameter(in ast, constructor.generics, linear) {
+        if ast.names.resolve_into(symbol_from_id(generic), inout name) {
+            message.extend(
+                in (
+                    if linear {
+                        REFUSED_LINEAR_TYPE_PARAMETER
+                    } else {
+                        REFUSED_TYPE_PARAMETER
+                    }
+                ).as_bytes()
+            );
+            let spelled = name.as_str();
+            message.extend(in spelled.as_bytes());
+            message.extend(in REFUSED_NAME_END.as_bytes());
+        }
+    } else if param != none() {
+        if let Option::Some(node) = ast.params.get(idx_from_raw[ParamNode](param)) {
+            if ast.names.resolve_into(symbol_from_id(node.name), inout name) {
+                message.extend(in REFUSED_PARAMETER.as_bytes());
+                let spelled = name.as_str();
+                message.extend(in spelled.as_bytes());
+                message.extend(in REFUSED_NAME_END.as_bytes());
+                // A receiver and an inline capture have no text of their own.
+                if node.end > node.start {
+                    start = w(node.start);
+                    end = w(node.end);
+                }
+            }
+        }
+    } else if statement.end > statement.start && w(statement.start) >= start {
+        // A desugared statement can point outside the generator's text.
+        message.extend(in REFUSED_STATEMENT.as_bytes());
+        start = w(statement.start);
+        end = w(statement.end);
+    }
+    diag_push_limit(
+        inout d,
+        GENERATOR_UNSUPPORTED_CODE,
+        start,
+        end,
+        in message.as_slice(),
+        max_diag,
+    );
+}
+
 fn lower_generator(
     inout l: L,
     id: u32,
@@ -846,7 +963,9 @@ fn lower_generator(
         && !linear && !method
         && constructor.generics == 0
         && body_range.children == l.generator_children.len();
+    let mut refused_param = none();
     for i in 0..list_len(in l.ast, constructor.params) {
+        let held = supported;
         let param = l.ast.params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, constructor.params, i)));
         if let Option::Some(param) = param {
@@ -908,6 +1027,9 @@ fn lower_generator(
                         || branch_owned_parameter(in l.ast, constructor.generics, param));
             }
             deferrable = deferrable && supported;
+        }
+        if held && !supported {
+            refused_param = list_at(in l.ast, constructor.params, i);
         }
     }
     let captures = list_from(inout l, captures);
@@ -1004,6 +1126,7 @@ fn lower_generator(
         || (!linear && (!method || generator_owned_receiver(in l, constructor).is_some())
             && branch_generator_parameters(in l, constructor.params, constructor.generics, true));
     let mut requires_copy_slots = false;
+    let mut refused_statement = no_site();
     let mut steps = generator_steps(
         inout l,
         constructor,
@@ -1014,6 +1137,7 @@ fn lower_generator(
         inout flat,
         inout flat_returns,
         inout requires_copy_slots,
+        inout refused_statement,
     );
     let mut structured = supported
         && (steps.len() != inc(expected) || (!scalar_dispatch && flat_returns != returns));
@@ -1126,6 +1250,13 @@ fn lower_generator(
         // Jumps hidden in an unplanned expression must not target the dispatch
         // loop. Compare against the complete expression walk before emitting it.
         supported = flow.supported && flow.controls == expected +% jumps;
+        refused_statement = if !flow.supported {
+            flow.site
+        } else if !supported {
+            flow.unplanned
+        } else {
+            no_site()
+        };
         steps = flow.steps;
         locals = flow.locals;
     } else if !structured {
@@ -1188,19 +1319,14 @@ fn lower_generator(
                 l.ast.fns.set(idx_from_raw[FnNode](id), constructor);
             }
         }
-        diag_push_limit(
+        refuse_generator(
+            in l.ast,
             inout l.p.d,
-            GENERATOR_UNSUPPORTED_CODE,
-            start,
-            l.last,
-            in (
-                if linear {
-                    "standalone linear generators require a supported closed step row, copy type parameters and sink-owned linear captures"
-                } else {
-                    "this standalone generator requires supported affine suspension points"
-                }
-            ).as_bytes(),
             l.p.max_diag,
+            constructor,
+            linear,
+            refused_param,
+            refused_statement,
         );
         return false;
     }
@@ -2300,7 +2426,7 @@ fn register_generator_locals(
     original: FnNode,
     allow_unknown_dead_locals: bool,
     inout requires_copy_slots: bool,
-) -> bool {
+) -> u32 {
     for i in 0..statements.len() {
         let node = generator_statement(in l, u32_at(in statements, i));
         if node.kind != STMT_LET {
@@ -2338,7 +2464,7 @@ fn register_generator_locals(
                     inout locals,
                 )
             {
-                return false;
+                return u32_at(in statements, i);
             }
             continue;
         }
@@ -2355,11 +2481,11 @@ fn register_generator_locals(
             )
         };
         if pattern.kind != PAT_BIND {
-            return false;
+            return u32_at(in statements, i);
         }
         let local_type = if ty == none() {
             if !allow_unknown_dead_locals || type_at(in l.ast, node.ty).kind != INFERRED_TYPE {
-                return false;
+                return u32_at(in statements, i);
             }
             requires_copy_slots = true;
             node.ty
@@ -2368,7 +2494,7 @@ fn register_generator_locals(
         };
         register_flat_local(inout l, inout locals, local_type, node.mutable, pattern.a);
     }
-    true
+    none()
 }
 
 fn register_flat_local(
@@ -2587,6 +2713,7 @@ fn generator_steps(
     inout supported: bool,
     inout returns: u64,
     inout requires_copy_slots: bool,
+    inout refused: GeneratorSite,
 ) -> ChunkSeq[GeneratorStep] {
     let body = ex(in l, original.body);
     let mut steps = ChunkSeq::new[GeneratorStep]();
@@ -2611,7 +2738,7 @@ fn generator_steps(
                 || !final_yield
                 || type_at(in l.ast, original.result).kind == INFERRED_TYPE;
             if supported && needs_slots {
-                supported = register_generator_locals(
+                let unregistered = register_generator_locals(
                     inout l,
                     in statements,
                     inout locals,
@@ -2619,6 +2746,10 @@ fn generator_steps(
                     allow_unknown_dead_locals,
                     inout requires_copy_slots,
                 );
+                if unregistered != none() {
+                    supported = false;
+                    refused = generator_statement_site(in l, unregistered);
+                }
             }
             steps.push(sink GeneratorStep {
                 statements,
@@ -2661,6 +2792,12 @@ struct GeneratorFlow {
     borrow_symbol: u32,
     controls: u64,
     supported: bool,
+    // The innermost statement being planned, so the one refused once
+    // `supported` is false.
+    site: GeneratorSite,
+    // The first statement that runs a `yield` or a jump it was not planned
+    // around, which leaves `controls` short.
+    unplanned: GeneratorSite,
 }
 
 pub copy struct GeneratorLoop {
@@ -2707,6 +2844,8 @@ fn plan_generator_flow(
         borrow_symbol,
         controls: 0,
         supported: true,
+        site: no_site(),
+        unplanned: no_site(),
     };
     let entry = open_generator_step(inout flow, 0);
     let done = open_generator_step(inout flow, 0);
@@ -2725,9 +2864,14 @@ fn plan_generator_block(
     yield_symbol: u32,
     destination: u64,
 ) {
+    let outer = flow.site;
     let mut pc = entry;
     for i in 0..list_len(in l.ast, block.a) {
+        if !flow.supported {
+            return;
+        }
         let stmt = list_at(in l.ast, block.a, i);
+        flow.site = generator_statement_site(in l, stmt);
         let node = generator_statement(in l, stmt);
         let live = match flow.steps.try_get(pc) {
             Option::Some(step) => step.restore,
@@ -2754,6 +2898,7 @@ fn plan_generator_block(
                 yield_symbol,
                 destination,
             );
+            leave_generator_block(inout flow.site, outer, flow.supported);
             return;
         }
         if node.kind == STMT_LET {
@@ -2874,7 +3019,13 @@ fn plan_generator_block(
             pc = next;
         }
     }
+    if !flow.supported {
+        return;
+    }
     let tail = ex(in l, block.b);
+    if block.b != none() {
+        flow.site = GeneratorSite { start: tail.start, end: tail.end };
+    }
     if destination != 0
         || block.b == none()
         || tail.kind == EX_BLOCK
@@ -2919,6 +3070,7 @@ fn plan_generator_block(
                 yield_symbol,
             );
             close_generator_step(inout flow, finish, GeneratorAction::JumpGenerator(target));
+            leave_generator_block(inout flow.site, outer, flow.supported);
             return;
         }
         let bind = generator_binding(inout l, w(block.start), local, ty, block.b);
@@ -2926,6 +3078,15 @@ fn plan_generator_block(
             step.statements.push(bind);
             step.action = GeneratorAction::JumpGenerator(target);
         }
+    }
+    leave_generator_block(inout flow.site, outer, flow.supported);
+}
+
+// Return to the enclosing statement, unless a statement of the block is
+// refused.
+fn leave_generator_block(inout site: GeneratorSite, outer: GeneratorSite, supported: bool) {
+    if supported {
+        site = outer;
     }
 }
 
@@ -3735,6 +3896,9 @@ fn plan_generator_value(
             step.action = GeneratorAction::YieldGenerator(resume);
         }
     } else {
+        if flow.unplanned.end == 0 && generator_contains_control(in l, in flow, node) {
+            flow.unplanned = flow.site;
+        }
         let stmt = expr_stmt(inout l, value);
         if let Option::Some(step) = flow.steps.try_get_mut(entry) {
             step.statements.push(stmt);
@@ -7905,8 +8069,9 @@ fn generator_number_spans(inout l: L, id: u32, origin: FnNode, inout next: u64) 
 
 // ---------------------------------------------------------------- deferred shells
 
-const GENERATOR_UNSUPPORTED_MESSAGE: Str = "E0002 this standalone generator requires supported affine suspension points";
 pub const GENERATOR_BORROW_CODE: Str = "E0320";
+// For a refusal that raises no diagnostic of its own.
+const GENERATOR_UNSUPPORTED_MESSAGE: Str = "E0002 this standalone generator requires supported affine suspension points";
 const GENERATOR_INFER_MESSAGE: Str = "E0200 cannot infer a common generator item type; add a result type to the generator";
 pub const SHELL_MODE_FIELD: u64 = 0;
 const SHELL_FIRST_FIELD: u64 = 1;
@@ -8082,26 +8247,43 @@ fn load_oracle(inout l: L, in oracle: GeneratorOracle) {
 // Lower every deferred shell of `ast` with the types the probe pass found.
 // The failure text is empty when every shell lowered.
 pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (Ast, ChunkSeq[u8]) {
-    let (lowered, failure, borrow) = lower_shell_set(sink ast, in oracle, false);
-    if borrow.is_none() {
+    let (lowered, failure, located) = lower_shell_set(sink ast, in oracle, false);
+    let Option::Some(at) = located else {
         return (lowered, failure);
-    }
+    };
     let mut detail = ChunkSeq::new[u8]();
-    detail.extend(in GENERATOR_BORROW_CODE.as_bytes());
+    detail.extend(in shell_diagnostic_code(at.diag).as_bytes());
     detail.extend(in " ".as_bytes());
     detail.extend(in failure.as_slice());
     (lowered, detail)
 }
 
+// The code and source span of a diagnostic a deferred shell raises.
+pub copy struct ShellDiagnostic {
+    diag: u8,
+    start: u32,
+    end: u32,
+}
+
+// The code of a shell's diagnostic as it is written.
+pub fn shell_diagnostic_code(diag: u8) -> Str {
+    if diag == GENERATOR_BORROW_DIAG {
+        GENERATOR_BORROW_CODE
+    } else {
+        GENERATOR_UNSUPPORTED_TEXT
+    }
+}
+
 // `lower_deferred_generators` of only the shells that call no other waiting
 // one. The probe pass types a call of a shell as the item it yields, so a
 // shell calling one is left for a later pass over the lowered module.
-// A borrow violation also carries its source span. This is the first
-// point at which the types of inferred register slots can be known.
+// A borrow violation or a refused generator also carries its code and source
+// span, and the text is its message. This is the first point at which the
+// types of inferred slots can be known.
 pub fn lower_ready_generators(
     sink ast: Ast,
     in oracle: GeneratorOracle,
-) -> (Ast, ChunkSeq[u8], Option[(u32, u32)]) {
+) -> (Ast, ChunkSeq[u8], Option[ShellDiagnostic]) {
     lower_shell_set(sink ast, in oracle, true)
 }
 
@@ -8165,7 +8347,7 @@ fn lower_shell_set(
     sink ast: Ast,
     in oracle: GeneratorOracle,
     only_ready: bool,
-) -> (Ast, ChunkSeq[u8], Option[(u32, u32)]) {
+) -> (Ast, ChunkSeq[u8], Option[ShellDiagnostic]) {
     let shells = generator_shells(in ast);
     let ready = if only_ready {
         ready_shells(in ast, in shells)
@@ -8223,14 +8405,14 @@ fn lower_shell_set(
             } else {
                 0
             };
-            if code == GENERATOR_BORROW_DIAG {
+            if code == GENERATOR_BORROW_DIAG || code == GENERATOR_UNSUPPORTED_CODE {
                 let last = l.p.d.code.len() -% 1;
                 let start = u32_at(in l.p.d.start, last);
                 let end = u32_at(in l.p.d.end, last);
                 let at = w(u32_at(in l.p.d.at, last));
                 failure.extend(in l.p.d.text.as_slice()[at..l.p.d.text.len()]);
                 let lowered = replace(inout l.ast, sink ast_new());
-                return (lowered, failure, Option::Some((start, end)));
+                return (lowered, failure, Option::Some(ShellDiagnostic { diag: code, start, end }));
             }
             let message = if code == GENERATOR_INFER_CODE {
                 GENERATOR_INFER_MESSAGE

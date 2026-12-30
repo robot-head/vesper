@@ -118,10 +118,7 @@ pub fn check_rup(
     if !valid_database(in literals, in offsets) {
         return false;
     }
-    let mut work = RatWork {
-        assigned: ChunkSeq::with_capacity[u64](candidate.len() +% hints.len()),
-        resolvent: ChunkSeq::new[u64](),
-    };
+    let mut work = RatWork { assigned: ChunkSeq::new[u64](), resolvent: ChunkSeq::new[u64]() };
     check_rup_validated(
         in literals.as_slice(),
         in offsets.as_slice(),
@@ -188,6 +185,31 @@ fn append_rup_slice(inout db: RupDatabase, in clause: Slice[u64], in hints: Slic
     true
 }
 
+const RUP_LITERAL_RADIX: u64 = 2;
+const RUP_SLOTS_PER_ASSIGNMENT: u64 = 2;
+
+// Both signs of a variable use the same slot. A zero is empty because
+// variable zero is reserved. Check the full variable on every collision.
+fn assignment_slot(in assigned: Slice[u64], lit: u64) -> u64 {
+    let count = assigned.len();
+    if count == 0 {
+        return count;
+    }
+    let variable = lit / RUP_LITERAL_RADIX;
+    let mut at = variable % count;
+    for _ in 0..count {
+        let stored = assigned.try_get(at).unwrap_or(0);
+        if stored == 0 || stored / RUP_LITERAL_RADIX == variable {
+            return at;
+        }
+        at = at +% 1;
+        if at == count {
+            at = 0;
+        }
+    }
+    count
+}
+
 // Internal entry: callers must establish that offsets are valid and every
 // existing database literal is valid. Candidate literals are checked here.
 fn check_rup_validated(
@@ -197,15 +219,20 @@ fn check_rup_validated(
     in hints: Slice[u64],
     inout assigned: ChunkSeq[u64],
 ) -> bool {
+    // Each candidate literal and each hint can add at most one assignment.
+    // Size the table by that bound, even for sparse or very large literals.
+    let bound = candidate.len() +% hints.len();
     assigned.clear();
+    assigned.resize(bound *% RUP_SLOTS_PER_ASSIGNMENT +% 1, 0);
     for lit in candidate {
-        if !literal_valid(lit) || contains(in assigned, lit) {
-            // This restricted checker does not admit tautological candidates.
+        if !literal_valid(lit) {
             return false;
         }
-        let assumed = negate(lit);
-        if !contains(in assigned, assumed) {
-            assigned.push(assumed);
+        let slot = assignment_slot(in assigned.as_slice(), lit);
+        // A duplicate repeats the assumption. Its opposite would make the
+        // candidate tautological, which this checker rejects.
+        if assigned.try_get(slot) == Option::Some(lit) || !assigned.try_set(slot, negate(lit)) {
+            return false;
         }
     }
     for i in 0..hints.len() {
@@ -216,20 +243,30 @@ fn check_rup_validated(
         let start = offsets.try_get(index).unwrap_or(0);
         let end = offsets.try_get(index +% 1).unwrap_or(0);
         let mut unit: Option[u64] = Option::None;
+        let mut unit_slot: u64 = 0;
         for j in start..end {
             let lit = literals.try_get(j).unwrap_or(0);
-            let satisfied = contains(in assigned, lit);
-            let falsified = !satisfied && contains(in assigned, negate(lit));
+            let slot = assignment_slot(in assigned.as_slice(), lit);
+            let Option::Some(stored) = assigned.try_get(slot) else {
+                return false;
+            };
+            let satisfied = stored == lit;
+            let falsified = stored == negate(lit);
             let competing = unit.unwrap_or(lit) != lit;
             if !rup_occurrence_allowed(satisfied, falsified, competing) {
                 return false;
             }
             if !falsified {
                 unit = Option::Some(lit);
+                unit_slot = slot;
             }
         }
         match unit {
-            Option::Some(lit) => assigned.push(lit),
+            Option::Some(lit) => {
+                if !assigned.try_set(unit_slot, lit) {
+                    return false;
+                }
+            },
             Option::None => return (i +% 1) == hints.len(),
         }
     }
@@ -1130,6 +1167,48 @@ test {
         let mut hints = ChunkSeq::new[u64]();
         hints.push(0);
         hints.push(1);
+        !check_rup(in literals, in offsets, in candidate, in hints)
+    }
+
+    fn test_rup_collisions_wrap_and_keep_both_variables() -> bool {
+        // With three hints the table has seven slots. Variables 6 and 13
+        // start at the last slot. The second hint repeats the same unit.
+        let mut literals = ChunkSeq::new[u64]();
+        for lit in [12, 13, 26, 26, 13, 27] {
+            literals.push(lit);
+        }
+        let mut offsets = ChunkSeq::new[u64]();
+        for end in [0, 1, 4, 6] {
+            offsets.push(end);
+        }
+        let candidate = ChunkSeq::new[u64]();
+        let mut hints = ChunkSeq::new[u64]();
+        for index in [0, 1, 2] {
+            hints.push(index);
+        }
+        if !check_rup(in literals, in offsets, in candidate, in hints) {
+            return false;
+        }
+        let _ = literals.try_set(5, 26);
+        !check_rup(in literals, in offsets, in candidate, in hints)
+    }
+
+    fn test_rup_sparse_duplicate_and_opposite_assumptions() -> bool {
+        let largest: u64 = 18446744073709551615;
+        let mut literals = ChunkSeq::new[u64]();
+        literals.push(largest);
+        let mut offsets = ChunkSeq::new[u64]();
+        offsets.push(0);
+        offsets.push(1);
+        let mut hints = ChunkSeq::new[u64]();
+        hints.push(0);
+        let mut candidate = ChunkSeq::new[u64]();
+        candidate.push(largest);
+        candidate.push(largest);
+        if !check_rup(in literals, in offsets, in candidate, in hints) {
+            return false;
+        }
+        candidate.push(negate(largest));
         !check_rup(in literals, in offsets, in candidate, in hints)
     }
 
