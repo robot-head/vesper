@@ -48,6 +48,8 @@ use self::view::{
     resolve,
 };
 
+// The solver's id for no class, what `lookup` answers for an unknown term.
+const NONE: u32 = 4294967295;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 @allow(adhoc_sentinel_protocol, reason = "value of the stage2_heap_mark intrinsic")
 const NO_HEAP_MARK: u64 = 0;
@@ -58,14 +60,11 @@ const ROUNDS: u64 = 12;
 // egglog refuses a token past this (the e-graph lane's bound).
 const TOKEN_CAP: u64 = 16777216;
 
-// How forwarding a block, or a program, ended.
-pub enum Forwarding: u8 {
-    Forwarded = 0,
-    // "read lacks state evidence"
-    MissingState = 1,
-    // "effect equality saturation: ..." (egglog refuses the block's program)
-    BadState = 2,
-}
+pub const S_OK: u8 = 0;
+// "read lacks state evidence"
+pub const S_NO_TOKEN: u8 = 1;
+// "effect equality saturation: ..." (egglog refuses the block's program)
+pub const S_BAD_STATE: u8 = 2;
 
 fn set_token(inout s: IdSlots, t: u64, id: u32) -> bool {
     if t >= TOKEN_CAP {
@@ -206,11 +205,8 @@ fn index_classes(inout sc: Scratch, in g: EGraph, in v: FnView) {
     for k in 0..sc.prior.len() {
         let c = u32_at(in sc.prior, k);
         push_id(inout sc.class_next, Option::None);
-        let class = match g.lookup(V_REF, wrapping_i64(w(c)), 0, 0) {
-            Option::Some(found) => found,
-            Option::None => continue,
-        };
-        if first_of_type(in sc, in v, class, v.vtype(w(c))).is_some() {
+        let class = g.lookup(V_REF, wrapping_i64(w(c)), 0, 0);
+        if class == NONE || first_of_type(in sc, in v, class, v.vtype(w(c))).is_some() {
             continue;
         }
         grow_ids(inout sc.class_first, inc(w(class)));
@@ -334,7 +330,7 @@ fn forward_places(
             match place_index(in sc, s) {
                 Option::Some(pi) => {
                     if i.has_token == 0 {
-                        return (Forwarding::MissingState, 0);
+                        return (S_NO_TOKEN, 0);
                     }
                     match id_at(in sc.tokens, i.tin) {
                         Option::Some(t) => {
@@ -401,21 +397,20 @@ fn forward_places(
         }
     }
     if sc.qd.is_empty() {
-        return (Forwarding::Forwarded, 0);
+        return (S_OK, 0);
     }
     if bad {
-        return (Forwarding::BadState, 0);
+        return (S_BAD_STATE, 0);
     }
     let r = run_rounds(inout g, in rules, ROUNDS);
     index_classes(inout sc, in g, in v);
     let mut count: u64 = 0;
     for q in 0..sc.qd.len() {
         let dest = u32_at(in sc.qd, q);
-        let root = match g.lookup(V_REF, wrapping_i64(w(dest)), 0, 0) {
-            Option::Some(found) => found,
-            Option::None => continue,
-        };
-
+        let root = g.lookup(V_REF, wrapping_i64(w(dest)), 0, 0);
+        if root == NONE {
+            continue;
+        }
         let window = sc.qs.try_get(q).unwrap_or(0);
         match first_of_type(in sc, in v, root, Option::Some(u32_at(in sc.qt, q))) {
             Option::Some(j) => if w(j) < window {
@@ -431,7 +426,7 @@ fn forward_places(
     for k in 0..sc.classes.len() {
         clear_id(inout sc.class_first, w(u32_at(in sc.classes, k)));
     }
-    (Forwarding::Forwarded, count)
+    (S_OK, count)
 }
 
 // Drops the replaced reads and resolves every operand and terminator value
@@ -531,7 +526,7 @@ pub fn forward_program_kept(
             }
             let bk = p.block(add(f.b0, bi));
             let (st, n) = forward_block(in p, in names, in cls, in v, inout sc, bk, inout aliases);
-            if st != Forwarding::Forwarded {
+            if st != S_OK {
                 return (st, 0);
             }
             found = add(found, n);
@@ -577,5 +572,5 @@ pub fn forward_program_kept(
             };
         }
     }
-    (Forwarding::Forwarded, total)
+    (S_OK, total)
 }
