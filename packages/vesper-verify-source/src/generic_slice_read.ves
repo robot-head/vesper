@@ -50,6 +50,8 @@ copy enum Origin {
     Element,
     // A literal of the element type, by value.
     Constant(u64),
+    // A constant the unit declares after the function, by name.
+    MissConstant(u32),
 }
 
 // The element type of a read: a copy type parameter, or a concrete scalar.
@@ -278,7 +280,12 @@ fn arms(
         } else {
             p.pos = saved;
             p.last_end = saved_end;
-            value_origin(inout p, in src, in values, in ty)?
+            // Only a miss may name a constant.
+            if !some && kind(in p) == k_upper() {
+                Origin::MissConstant(symbol(inout p, k_upper())?)
+            } else {
+                value_origin(inout p, in src, in values, in ty)?
+            }
         };
         if some {
             hit = Option::Some(origin);
@@ -418,10 +425,15 @@ fn singleton_read(
     if name == Option::None {
         return Option::Some((hit?, fallback?));
     }
-    // A standalone verification unit may carry the reader's named fallback.
+    let value = declared_literal(inout p, in src, name?, in ty)?;
+    Option::Some((hit?, Origin::Constant(value)))
+}
+
+// A standalone verification unit may carry the reader's named fallback.
+fn declared_literal(inout p: Parser, in src: Slice[u8], name: u32, in ty: Element) -> Option[u64] {
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "const")
-        || symbol(inout p, k_upper()) != name
+        || symbol(inout p, k_upper()) != Option::Some(name)
         || !take_word(inout p, in src, in ":")
         || !element_type(inout p, in ty)
         || !take_word(inout p, in src, in "=")
@@ -432,7 +444,7 @@ fn singleton_read(
     if !take_word(inout p, in src, in ";") {
         return Option::None;
     }
-    Option::Some((hit?, Origin::Constant(value)))
+    Option::Some(value)
 }
 
 // Observe each distinct value origin through the same arbitrary Boolean
@@ -1017,6 +1029,8 @@ pub fn check(
         && !matched
         && (spells(in p, in src, in "if") || spells(in p, in src, in "let"));
     let mut unwrapped = false;
+    // Whether the function's closing brace has been read.
+    let mut closed = singleton;
     let (hit, miss, reading) = if singleton {
         if src[fn_start..fn_end].eq(in "wrapping_add".as_bytes()) {
             return Option::None;
@@ -1032,10 +1046,19 @@ pub fn check(
         if !take_word(inout p, in src, in "{") {
             return Option::None;
         }
-        let (hit, miss) = arms(inout p, in src, in values, in ty)?;
+        let (hit, found) = arms(inout p, in src, in values, in ty)?;
         if !take_word(inout p, in src, in "}") {
             return Option::None;
         }
+        let miss = if let Origin::MissConstant(name) = found {
+            if !take_word(inout p, in src, in "}") {
+                return Option::None;
+            }
+            closed = true;
+            Origin::Constant(declared_literal(inout p, in src, name, in ty)?)
+        } else {
+            found
+        };
         (hit, miss, true)
     } else if ty.concrete && names(in p, slice) {
         advance(inout p);
@@ -1059,7 +1082,7 @@ pub fn check(
         return Option::None;
     };
     return_vector[u32](inout p.work.ids, sink values);
-    if (!singleton && !take_word(inout p, in src, in "}")) || kind(in p) != k_eof() {
+    if (!closed && !take_word(inout p, in src, in "}")) || kind(in p) != k_eof() {
         return Option::None;
     }
     if !all && !src[fn_start..fn_end].eq(in name.as_bytes()) {
