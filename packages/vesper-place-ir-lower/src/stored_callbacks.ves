@@ -25,23 +25,27 @@ use self::ast::{
     Pm,
     Pt,
     X_ASSIGN,
+    X_BINARY,
     X_BLOCK,
     X_CALL,
     X_CLOSURE,
     X_FIELD,
+    X_INDEX,
     X_LITERAL,
     X_MATCH,
     X_NAME,
     X_STRUCT,
+    X_TUPLE,
+    X_UNARY,
     call_arg_mode_word,
 };
 use self::lower::{L, expression_nodes};
 use self::specialize::{
     Capture,
     LET_ITEM,
+    all_bindings,
     capture_param,
     copy_tree,
-    function_bindings,
     has_name,
     in_scope_at,
     lift_copied_closure,
@@ -54,6 +58,9 @@ const NONE64: u64 = 18446744073709551615;
 // The words of a `let` statement or other block item, and of a call argument
 // or struct field.
 const STATEMENT_WORDS: u64 = 3;
+// The words of a `let` statement that hold its pattern and its value.
+const STATEMENT_PATTERN: u64 = 1;
+const STATEMENT_VALUE: u64 = 2;
 const CALL_PAIR_WORDS: u64 = 2;
 // Between a frame's name and the number of a closure lifted from its callback.
 const LIFTED_INFIX: Str = "$stored";
@@ -244,6 +251,40 @@ fn made_under_handler(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, perform
     false
 }
 
+// Whether evaluating `id` can change no local.
+fn writes_nothing(in l: L, id: u64) -> bool {
+    guard let Option::Some(nodes) = expression_nodes(in l.ast, id) else {
+        return false;
+    };
+    for n in 0..nodes.len() {
+        let kind = l.ast.ex(u64_at(in nodes, n)).kind;
+        if kind != X_LITERAL
+            && kind != X_NAME
+            && kind != X_FIELD
+            && kind != X_INDEX
+            && kind != X_UNARY
+            && kind != X_BINARY
+            && kind != X_TUPLE
+            && kind != X_STRUCT
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether no argument of `call` after `param` can change a local. A closure's
+// captures are read after the last argument, so a later one that writes a
+// captured local would change what the closure holds.
+fn later_arguments_write_nothing(in l: L, call: Ex, param: u64) -> bool {
+    for i in inc(param)..call.n {
+        if !writes_nothing(in l, call_value(in l, call, i)) {
+            return false;
+        }
+    }
+    true
+}
+
 // Every construction of the slot's frame, or false when the constructor is
 // used another way or given something the frame cannot hold.
 fn collect_given(inout l: L, inout slot: Slot) -> bool {
@@ -256,7 +297,7 @@ fn collect_given(inout l: L, inout slot: Slot) -> bool {
         guard let Option::Some(nodes) = expression_nodes(in l.ast, f.body) else {
             return false;
         };
-        let locals = function_bindings(in l.ast, f);
+        let locals = all_bindings(in l, f);
         if has_name(in locals, constructor.key) {
             return false;
         }
@@ -285,8 +326,13 @@ fn collect_given(inout l: L, inout slot: Slot) -> bool {
                 return false;
             }
             let mut function = NONE32;
+            let mut captures: u64 = 0;
             if let Option::Some(callee) = slot.callees.try_get(tag) {
                 function = callee.function;
+                captures = callee.captures.len();
+            }
+            if captures != 0 && !later_arguments_write_nothing(in l, node, slot.param) {
+                return false;
             }
             let performed = l.ast.function(l.ast.fn_index(function)).effects;
             if made_under_handler(in l, f, in nodes, id, performed) {
@@ -315,13 +361,16 @@ fn reads_field(in l: L, id: u64, in slot: Slot) -> bool {
 
 // The uses of the slot's callback in `f`, or false for a form not known: the
 // field bound by a `let` of its own name or written back from it, and that
-// name called.
+// name called. Every read goes through one local, bound once and never
+// assigned, so a call reads the captures beside the tag it has.
 fn collect_uses(in l: L, f: FnR, in slot: Slot, inout uses: Uses) -> bool {
     guard let Option::Some(nodes) = expression_nodes(in l.ast, f.body) else {
         return false;
     };
     let mut fields: u64 = 0;
     let mut known_fields: u64 = 0;
+    // The local the frame is read through.
+    let mut owner = NONE32;
     for n in 0..nodes.len() {
         let id = u64_at(in nodes, n);
         let node = l.ast.ex(id);
@@ -331,14 +380,20 @@ fn collect_uses(in l: L, f: FnR, in slot: Slot, inout uses: Uses) -> bool {
         if node.kind == X_BLOCK {
             for i in 0..node.n {
                 let item = add(node.a, i *% STATEMENT_WORDS);
-                let value = l.ast.x(add(item, 2));
+                let value = l.ast.x(add(item, STATEMENT_VALUE));
                 if l.ast.x(item) != LET_ITEM || !reads_field(in l, value, in slot) {
                     continue;
                 }
-                let pattern = l.ast.pt(l.ast.x(inc(item)));
-                if pattern.kind != Pat::Bind || n32(pattern.a) != slot.field {
+                let pattern = l.ast.pt(l.ast.x(add(item, STATEMENT_PATTERN)));
+                let base = l.ast.ex(l.ast.ex(value).a);
+                if pattern.kind != Pat::Bind
+                    || n32(pattern.a) != slot.field
+                    || base.kind != X_NAME
+                    || (owner != NONE32 && owner != n32(base.a))
+                {
                     return false;
                 }
+                owner = n32(base.a);
                 uses.lets.push(item);
                 uses.reads.push(value);
                 known_fields = inc(known_fields);
@@ -349,7 +404,10 @@ fn collect_uses(in l: L, f: FnR, in slot: Slot, inout uses: Uses) -> bool {
         return true;
     }
     // Another binding of the name would be called as if it were the callback.
-    if count_of(in function_bindings(in l.ast, f), slot.field) != uses.lets.len() {
+    let bindings = all_bindings(in l, f);
+    if count_of(in bindings, slot.field) != uses.lets.len()
+        || (owner != NONE32 && count_of(in bindings, owner) > 1)
+    {
         return false;
     }
     let mut mentions: u64 = 0;
@@ -365,8 +423,13 @@ fn collect_uses(in l: L, f: FnR, in slot: Slot, inout uses: Uses) -> bool {
             uses.reads.push(node.a);
             known = inc(known);
         }
+        if node.kind == X_ASSIGN && owner != NONE32 && names(in l, node.b, owner) {
+            return false;
+        }
         if node.kind == X_ASSIGN && reads_field(in l, node.b, in slot) {
-            if !names(in l, node.c, slot.field) {
+            if !names(in l, node.c, slot.field)
+                || (owner != NONE32 && !names(in l, l.ast.ex(node.b).a, owner))
+            {
                 return false;
             }
             uses.reads.push(node.b);
@@ -694,14 +757,14 @@ fn rewrite_slot(inout l: L, sink slot: Slot, field: u64) {
             let mut frame = NONE64;
             for i in 0..uses.lets.len() {
                 let item = u64_at(in uses.lets, i);
-                let pattern_at = l.ast.x(inc(item));
+                let pattern_at = l.ast.x(add(item, STATEMENT_PATTERN));
                 let mut pattern = l.ast.pt(pattern_at);
                 // A written type is kept on the binding, plus one.
                 if pattern.c != 0 {
                     pattern.c = inc(w(tag_type));
                     let _ = l.ast.pts.try_set(pattern_at, pattern);
                 }
-                frame = l.ast.ex(l.ast.x(add(item, 2))).a;
+                frame = l.ast.ex(l.ast.x(add(item, STATEMENT_VALUE))).a;
             }
             for i in 0..uses.reads.len() {
                 retype(inout l, u64_at(in uses.reads, i), tag_type);
