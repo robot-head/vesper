@@ -4,13 +4,19 @@ use self::machine::{CC_APPLE_AARCH64, CC_SYSTEM_V, CC_WINDOWS};
 use self::bare::BareTarget;
 use self::machine_cfg::{
     TARGET_AARCH64,
+    TARGET_AVX10,
+    TARGET_AVX512VBMI,
+    TARGET_AVX512VNNI,
     TARGET_CANONICALIZE_NANS,
+    TARGET_DOTPROD,
     TARGET_FMA,
     TARGET_HARDWARE_FAULTS,
     TARGET_POPCNT,
     TARGET_PSHUFB,
     TARGET_ROUND,
+    TARGET_SSE3,
     TARGET_SSE41,
+    TARGET_SSE42,
     TARGET_X86,
 };
 use self::module::{FORMAT_COFF, FORMAT_ELF, FORMAT_MACHO};
@@ -37,11 +43,22 @@ const EQUALS: u8 = 61;
 const ON: Str = "true";
 const OFF: Str = "false";
 const NAN_CANONICALIZATION: Str = "enable_nan_canonicalization";
+const SSE3: Str = "has_sse3";
 const SSSE3: Str = "has_ssse3";
+const SSE42: Str = "has_sse42";
 const SSE41: Str = "has_sse41";
 const POPCNT: Str = "has_popcnt";
 const AVX: Str = "has_avx";
 const AVX2: Str = "has_avx2";
+const AVX512BW: Str = "has_avx512bw";
+const AVX512DQ: Str = "has_avx512dq";
+const SVE2: Str = "use_sve2";
+const DOTPROD: Str = "has_dotprod";
+const AVX512VBMI: Str = "has_avx512vbmi";
+const AVX512VNNI: Str = "has_avx512vnni";
+const RVV: Str = "has_v";
+const AVX10_256: Str = "has_avx10_256";
+const AVX10_512: Str = "has_avx10_512";
 const AVX512F: Str = "has_avx512f";
 const AVX512VL: Str = "has_avx512vl";
 const FMA: Str = "has_fma";
@@ -63,7 +80,7 @@ const SPLIT_SECTIONS: Str = "vesper_function_sections=true";
 
 // Features that permit additional instructions but currently do not affect
 // selection. Reject unknown flags instead of silently compiling for another ISA.
-const X86_OPTIONAL: Str = "has_sse3 has_sse42 has_bmi1 has_bmi2 has_lzcnt has_cmpxchg16b has_avx512dq has_avx512bitalg has_avx512vbmi";
+const X86_OPTIONAL: Str = "has_bmi1 has_bmi2 has_lzcnt has_cmpxchg16b has_avx512bitalg";
 const ARM_OPTIONAL: Str = "has_lse has_pauth has_fp16";
 const SPACE: u8 = 32;
 
@@ -75,6 +92,10 @@ pub copy struct Config {
     avx: bool,
     avx2: bool,
     fma: bool,
+    avx512bw: bool,
+    avx512dq: bool,
+    sve2: bool,
+    rvv: bool,
     avx512f: bool,
     avx512vl: bool,
     split: bool,
@@ -82,16 +103,7 @@ pub copy struct Config {
 }
 
 fn same(in bytes: Slice[u8], in name: Str) -> bool {
-    let expected = name.as_bytes();
-    if bytes.len() != expected.len() {
-        return false;
-    }
-    for i in 0..bytes.len() {
-        if bytes.try_get(i).unwrap_or(0) != expected.try_get(i).unwrap_or(0) {
-            return false;
-        }
-    }
-    true
+    bytes.eq(in name.as_bytes())
 }
 
 fn optional(in bytes: Slice[u8], in list: Str) -> bool {
@@ -118,7 +130,7 @@ fn optional(in bytes: Slice[u8], in list: Str) -> bool {
 }
 
 fn feature(
-    inout c.{avx, avx2, avx512f, avx512vl, bits, fma, bare}: Config,
+    inout c.{avx, avx2, avx512bw, avx512dq, avx512f, avx512vl, bits, fma, bare, sve2, rvv}: Config,
     in name: Slice[u8],
     enabled: bool,
 ) -> bool {
@@ -127,19 +139,51 @@ fn feature(
     if same(in name, in NAN_CANONICALIZATION) {
         mask = TARGET_CANONICALIZE_NANS;
     } else if c.bare == BareTarget::Rv64Linux {
-        return false;
+        if !same(in name, in RVV) {
+            return false;
+        }
+        c.rvv = enabled;
     } else if !x86 {
-        return optional(in name, in ARM_OPTIONAL);
+        if same(in name, in DOTPROD) {
+            mask = TARGET_DOTPROD;
+        } else if same(in name, in SVE2) {
+            c.sve2 = enabled;
+        } else {
+            return optional(in name, in ARM_OPTIONAL);
+        }
+    } else if same(in name, in SSE3) {
+        mask = TARGET_SSE3;
     } else if same(in name, in SSSE3) {
         mask = TARGET_PSHUFB;
     } else if same(in name, in SSE41) {
         mask = TARGET_SSE41 | TARGET_ROUND;
+    } else if same(in name, in SSE42) {
+        mask = TARGET_SSE42;
     } else if same(in name, in POPCNT) {
         mask = TARGET_POPCNT;
     } else if same(in name, in AVX) {
         c.avx = enabled;
     } else if same(in name, in AVX2) {
         c.avx2 = enabled;
+    } else if same(in name, in AVX512VBMI) {
+        mask = TARGET_AVX512VBMI;
+    } else if same(in name, in AVX512VNNI) {
+        mask = TARGET_AVX512VNNI;
+    } else if same(in name, in AVX10_256) || same(in name, in AVX10_512) {
+        mask = TARGET_AVX10;
+        c.avx2 = enabled;
+        c.fma = enabled;
+        // Only the 512-bit AVX10 variants guarantee full ZMM operations.
+        if same(in name, in AVX10_512) {
+            c.avx512bw = enabled;
+            c.avx512dq = enabled;
+            c.avx512f = enabled;
+            c.avx512vl = enabled;
+        }
+    } else if same(in name, in AVX512BW) {
+        c.avx512bw = enabled;
+    } else if same(in name, in AVX512DQ) {
+        c.avx512dq = enabled;
     } else if same(in name, in AVX512F) {
         c.avx512f = enabled;
     } else if same(in name, in AVX512VL) {
@@ -158,7 +202,22 @@ fn feature(
 }
 
 fn setting(
-    inout c.{avx, avx2, avx512f, avx512vl, bare, bits, fma, split, unwind, format}: Config,
+    inout c.{
+        avx,
+        avx2,
+        avx512bw,
+        avx512dq,
+        avx512f,
+        avx512vl,
+        bare,
+        bits,
+        fma,
+        split,
+        unwind,
+        format,
+        sve2,
+        rvv
+    }: Config,
     in part: Slice[u8],
 ) -> bool {
     if c.bare != BareTarget::Hosted && c.bare != BareTarget::Rv64Linux {
@@ -231,6 +290,10 @@ pub fn config(in triple: Slice[u8], in flags: Slice[u8]) -> Option[Config] {
         avx: false,
         avx2: false,
         fma: false,
+        avx512bw: false,
+        avx512dq: false,
+        rvv: false,
+        sve2: false,
         avx512f: false,
         avx512vl: false,
         split: false,
@@ -279,7 +342,8 @@ pub fn config(in triple: Slice[u8], in flags: Slice[u8]) -> Option[Config] {
             start = i +% 1;
         }
     }
-    if c.fma && c.avx {
+    // AVX2 and the wide AVX10 profiles already require YMM state.
+    if c.fma && (c.avx || c.avx2 || c.avx512f) {
         c.bits = c.bits | TARGET_FMA;
     }
     Option::Some(c)

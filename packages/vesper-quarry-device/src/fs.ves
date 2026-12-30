@@ -41,11 +41,11 @@ const PROBE_FILE: Str = "quarry.direct-probe";
 const DIRECT_ALIGN: u64 = 4096;
 // The byte the `O_DIRECT` probe writes and expects to read back.
 const PROBE_BYTE: u8 = 90;
-const NO_HANDLE: i64 = -1;
 const PROBE_FAILED: Str = "O_DIRECT probe failed: ";
 const OPEN_FAILED: Str = "O_DIRECT open failed: ";
 const ALIGN_FAILED: Str = "could not align a buffer";
 const CUT_OUTSIDE: Str = "cut must fall inside WAL write";
+const RELEASED: Str = "the device is released";
 // The `Display` texts of the errors an armed WAL cut ends a write with.
 const CUT_FRESH: Str = "I/O error: planned WAL cut";
 const CUT_REUSED: Str = "I/O error: planned WAL cut over earlier bytes";
@@ -72,12 +72,18 @@ pub copy enum DirectIo {
     Unavailable,
 }
 
-pub affine struct FsDevice {
+// The handles of an open device.
+pub copy struct Files {
     pub data: i64,
     pub wal: i64,
     pub lock: i64,
-    // A second handle to `quarry.data` opened with `O_DIRECT`, or `-1`.
-    pub direct: i64,
+    // A second handle to `quarry.data` opened with `O_DIRECT`.
+    pub direct: Option[i64],
+}
+
+pub affine struct FsDevice {
+    // `None` once released.
+    pub files: Option[Files],
     pub direct_io: DirectIo,
     pub reason: ChunkSeq[u8],
     // Crash injection (`arm_wal_cut`): the next log write is cut short.
@@ -261,10 +267,7 @@ pub fn open_with(in dir: Slice[u8], mode: DirectMode) -> Result[FsDevice, Device
         },
     };
     let mut device = FsDevice {
-        data,
-        wal,
-        lock,
-        direct: NO_HANDLE,
+        files: Option::Some(Files { data, wal, lock, direct: Option::None }),
         direct_io: DirectIo::Off,
         reason: ChunkSeq::new[u8](),
         cut_armed: false,
@@ -281,7 +284,7 @@ pub fn open_with(in dir: Slice[u8], mode: DirectMode) -> Result[FsDevice, Device
         DirectMode::Off => {},
         _ => match open_direct(in dir) {
             Result::Ok(fd) => {
-                device.direct = fd;
+                device.files = Option::Some(Files { data, wal, lock, direct: Option::Some(fd) });
                 device.direct_io = DirectIo::Active;
             },
             Result::Err(why) => {
@@ -329,70 +332,75 @@ fn sync_names(in dir: Slice[u8], in made: Slice[u64]) -> Result[bool, DeviceErro
         while parent > 0 && !os_is_separator(dir.try_get(parent -% 1).unwrap_or(0)) {
             parent = parent -% 1;
         }
-        // The parent is the path before the last separator (`/` for a
-        // top-level directory); a relative path with none has no parent.
+        // The parent is the path before the last separator: `/` for a
+        // top-level directory, the current directory for a relative path with
+        // none.
         if parent > 1 {
             sync_directory(in dir[0..parent -% 1])?;
         } else if parent == 1 {
             sync_directory(in dir[0..1])?;
+        } else {
+            sync_directory(in ".".as_bytes())?;
         }
     }
     Result::Ok(true)
 }
 
+fn close_files(files: Files) eff [Ffi[QuarryOs]] {
+    if let Option::Some(direct) = files.direct {
+        os_close(direct);
+    }
+    os_close(files.data);
+    os_close(files.wal);
+    os_close(files.lock);
+}
+
 // Releases the files and the lock.
 pub fn close(sink device: FsDevice) eff [Ffi[QuarryOs]] {
-    let FsDevice {
-        data,
-        wal,
-        lock,
-        direct,
-        direct_io: _,
-        reason: _,
-        cut_armed: _,
-        cut_keep: _,
-    } = device;
-    os_close(direct);
-    os_close(data);
-    os_close(wal);
-    os_close(lock);
+    let FsDevice { files, direct_io: _, reason: _, cut_armed: _, cut_keep: _ } = device;
+    if let Option::Some(open) = files {
+        close_files(open);
+    }
 }
 
 // Releases the files and the lock of a device that the caller keeps, to open the
 // directory again into the same place. Until then every request on it fails.
 pub fn release(inout device: FsDevice) eff [Ffi[QuarryOs]] {
-    os_close(device.direct);
-    os_close(device.data);
-    os_close(device.wal);
-    os_close(device.lock);
-    device.direct = NO_HANDLE;
-    device.data = NO_HANDLE;
-    device.wal = NO_HANDLE;
-    device.lock = NO_HANDLE;
+    if let Option::Some(open) = device.files {
+        close_files(open);
+    }
+    device.files = Option::None;
 }
 
-fn file_of(in device: FsDevice, file: FileId) -> i64 {
-    match file {
-        FileId::Data => device.data,
-        FileId::Wal => device.wal,
+fn file_of(in device: FsDevice, file: FileId) -> Result[i64, DeviceError] {
+    match device.files {
+        Option::Some(open) => Result::Ok(match file {
+            FileId::Data => open.data,
+            FileId::Wal => open.wal,
+        }),
+        Option::None => Result::Err(io_text(in RELEASED)),
     }
 }
 
-// Whether the request goes through the `O_DIRECT` handle: the data file,
+// The `O_DIRECT` handle, if the request goes through it: the data file,
 // and a nonzero length and an offset that are multiples of the alignment.
-fn uses_direct(in device: FsDevice, file: FileId, offset: u64, length: u64) -> bool {
-    if device.direct < 0 {
-        return false;
-    }
+fn direct_for(in device: FsDevice, file: FileId, offset: u64, length: u64) -> Option[i64] {
+    let Option::Some(open) = device.files else {
+        return Option::None;
+    };
     let on_data = match file {
         FileId::Data => true,
         FileId::Wal => false,
     };
-    on_data && length > 0 && length % DIRECT_ALIGN == 0 && offset % DIRECT_ALIGN == 0
+    if on_data && length > 0 && length % DIRECT_ALIGN == 0 && offset % DIRECT_ALIGN == 0 {
+        open.direct
+    } else {
+        Option::None
+    }
 }
 
 pub fn len(in device: FsDevice, file: FileId) -> Result[u64, DeviceError] eff [Ffi[QuarryOs]] {
-    match os_length(file_of(in device, file)) {
+    match os_length(file_of(in device, file)?) {
         Result::Ok(length) => Result::Ok(length),
         Result::Err(code) => Result::Err(io_error(in "lseek", code)),
     }
@@ -410,10 +418,10 @@ pub fn read_at(
     inout buf: ChunkSeq[u8],
 ) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
     let count = buf.len();
-    if uses_direct(in device, file, offset, count) {
-        return transferred(os_read_direct(device.direct, offset, inout buf), in "read");
+    if let Option::Some(direct) = direct_for(in device, file, offset, count) {
+        return transferred(os_read_direct(direct, offset, inout buf), in "read");
     }
-    let handle = file_of(in device, file);
+    let handle = file_of(in device, file)?;
     seek(handle, offset)?;
     let mut have: u64 = 0;
     while have < count {
@@ -438,10 +446,10 @@ pub fn write_at(
     if device.cut_armed && is_wal(file) {
         return write_cut(in device, offset, in data);
     }
-    if uses_direct(in device, file, offset, data.len()) {
-        return transferred(os_write_direct(device.direct, offset, in data), in "write");
+    if let Option::Some(direct) = direct_for(in device, file, offset, data.len()) {
+        return transferred(os_write_direct(direct, offset, in data), in "write");
     }
-    write_file(file_of(in device, file), offset, in data)
+    write_file(file_of(in device, file)?, offset, in data)
 }
 
 fn write_file(file: i64, offset: u64, in data: Slice[u8]) -> Result[bool, DeviceError]
@@ -474,8 +482,9 @@ fn write_cut(in device: FsDevice, offset: u64, in data: Slice[u8]) -> Result[boo
         return Result::Err(io_text(in CUT_OUTSIDE));
     }
     let reused = len(in device, FileId::Wal)? > offset +% keep;
-    write_file(device.wal, offset, in data[0..keep])?;
-    sync_file(device.wal)?;
+    let wal = file_of(in device, FileId::Wal)?;
+    write_file(wal, offset, in data[0..keep])?;
+    sync_file(wal)?;
     let text = if reused { CUT_REUSED } else { CUT_FRESH };
     Result::Err(error_of(ErrorKind::Io, in text))
 }
@@ -489,16 +498,7 @@ pub fn arm_wal_cut(inout device.{cut_armed, cut_keep}: FsDevice, keep: u64) {
 }
 
 fn same_text(in message: Slice[u8], in text: Str) -> bool {
-    let want = text.as_bytes();
-    if message.len() != want.len() {
-        return false;
-    }
-    for i in 0..want.len() {
-        if message.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
-            return false;
-        }
-    }
-    true
+    message.eq(in text.as_bytes())
 }
 
 // Whether `message` is the error of an armed cut.
@@ -513,10 +513,10 @@ pub fn wal_cut_reused(in message: Slice[u8]) -> bool {
 
 pub fn set_len(in device: FsDevice, file: FileId, length: u64) -> Result[bool, DeviceError]
     eff [Ffi[QuarryOs]] {
-    done(os_set_len(file_of(in device, file), length), in "ftruncate")
+    done(os_set_len(file_of(in device, file)?, length), in "ftruncate")
 }
 
 // Makes every earlier write and length change of `file` durable.
 pub fn sync(in device: FsDevice, file: FileId) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    sync_file(file_of(in device, file))
+    sync_file(file_of(in device, file)?)
 }

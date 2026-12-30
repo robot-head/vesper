@@ -4,7 +4,10 @@ Vesper packages replay library and command-line tests from golden files.
 Most recordings use the Rust tests at the `rust-compiler-final` tag.
 The provenance header in a recording identifies its source.
 `aspect acceptance test-goldens` runs every replay and checks that each one
-can fail.
+can fail. It also runs `vesper test` on each package under `packages/` that
+declares a `@fuzz_prop` property, so those properties run beside the replays.
+A property's cases cost more fuel than a recorded call, so these packages run
+with the larger limit that `.aspect/goldens.axl` sets for them.
 
 | Kind | Golden | Replayed by |
 | --- | --- | --- |
@@ -47,7 +50,8 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
   golden), or `@<id>`.
 - A token longer than 48 characters is a blob, `@<FNV-1a 64 of the token>`,
   defined once on an `@` line.
-- The words are the export ABI's (see [porting a crate](porting-a-crate.md)),
+- The words are the export ABI's (see the manuscript, "Exporting Vesper
+  Libraries"),
   so a recorded value is exactly what the Rust binding passed to the Vesper
   object.
 
@@ -113,37 +117,24 @@ time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper 
 scenario decode, validation and fiber suites that way, and the `sim-record*` and `sim-replay*` packages
 its 706 record and replay session rows.
 
-## Libraries joined from fragments
-
-The Warp connection-shard, TCP and timing-wheel libraries under
-`packages/vesper-warp-{shard,tcp,wheel}/src` are each written as several files
-that are joined as one text (`vesper fmt` formats a bounded number of tokens
-per file), so the files are no package a replay can depend on. A replay of such
-a library holds:
-
-- `join.txt`, the files to join in order, one repository path a line;
-- `glue/main.ves`, the replay glue, which calls the library's functions and
-  types by name, as if they were in its own file;
-- `mutants.json`, as for any library replay.
-
-`aspect acceptance test-goldens` writes the files of `join.txt` and then
-`glue/main.ves` to `src/main.ves` (a file Git ignores) before each run of the
-package, and again after it restores a mutated file. A change to a listed
-file selects the replay on a pull request.
+## The Warp replays
 
 The Warp replays, `tests/executable/warp-*`, are written by hand instead of
-recorded. Each is built into an executable whose exit status is the number of
-the first check that fails, carries a `data/<name>.live` marker, and lists in
-`mutants.json` edits that must make the program exit non-zero. A file that
-several of them share is named in each `join.txt`
-(`tests/executable/warp-common/splitmix.ves`,
-`tests/executable/warp-tcp-common/peer.ves`).
+recorded. Each depends on `@vesper/warp-shard`, `@vesper/warp-tcp` or
+`@vesper/warp-wheel`, is built into an executable whose exit status is the
+number of the first check that fails, carries a `data/<name>.live` marker, and
+lists in `mutants.json` edits that must make the program exit non-zero. What
+several of them share is a package of its own:
+`tests/executable/warp-common` (the random generator) and
+`tests/executable/warp-tcp-common` (the TCP connection driver).
+`tests/executable/warp-packages` imports several of the Warp packages into one
+program, which builds only while their enum variant names stay distinct.
 
 `aspect acceptance test-warp-alloc` checks that the three warmed libraries
-allocate nothing. It joins each `tests/native/warp-alloc/<name>` the same way,
-builds it as a library with `--alloc-stats`, and links it into the driver
-package beside them, which compares the allocations of a run that only warms up
-with those of a run with many more rounds.
+allocate nothing. It builds each `tests/native/warp-alloc/<name>` as a library
+with `--alloc-stats` and links it into the driver package beside them, which
+compares the allocations of a run that only warms up with those of a run with
+many more rounds.
 
 ## Re-recording the Ignis replay
 
@@ -166,9 +157,12 @@ A replay that no change can fail proves nothing. `mutants.json` beside a
 replay lists edits to the Vesper source: the `file`, a `from` text that occurs
 once, the replacement `to`, and the tests that must then fail (`fails`). An edit to a file that one
 architecture builds, such as `stat-linux-x86_64.vsys`, names it in `arch` (`x86_64` or `aarch64`),
-and other hosts skip it.
-`aspect acceptance test-goldens` applies each edit, runs the named tests, and
-restores the file. A mutant counts as caught only when the failure is a
+and other hosts skip it. An edit to code that runs only on a host with some feature names it in
+`needs` (`huge-pages` or `protection-keys`, or `no-protection-keys` for code that runs only without
+them), and other hosts skip it too.
+`aspect acceptance test-goldens` replays in scratch copies of the repository, one per worker,
+so it never edits the checkout. It applies each edit in a copy, runs the named tests, and
+restores the file there. A mutant counts as caught only when the failure is a
 mismatch, not exhausted fuel. The task kills a build, replay or mutant run that
 does not finish in half an hour and reports it as an error, so a test program
 ends with a failing status when it cannot go on, and never retries without
@@ -209,7 +203,7 @@ The rows are the answers of the Rust standard library's `sin` and `cos`,
 recorded once from the Rust crate.
 
 The reference semantics of the other float intrinsics are Vesper programs, run
-by `vesper test --engines all`: `tests/vesper/float_reference` holds the nine
+by `vesper test`: `tests/vesper/float_reference` holds the nine
 math operations on signed zeros, NaN payloads, infinities and subnormals, the
 single rounding of `fma`, narrowing and widening, the checked and saturating
 float to integer conversions at their bounds, and integers converted with ties
@@ -319,8 +313,9 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
 ## Command-line replays
 
 Most packages under `tests/cli/` hold `data/cli.calls` and a `main` that calls
-`replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
-`@vesper-test/cli` (`packages/vesper-test-cli`). A row holds one invocation
+`replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), rows)` from
+`@vesper-test/cli` (`packages/vesper-test-cli`). `rows` is the exact number of rows in the golden, so
+adding or deleting a row changes it in the same commit. A row holds one invocation
 (the compiler, a C compiler or archiver, or a program the build produced) with
 the files the run wrote. Behaviour that a row cannot hold, such as an answer
 that depends on the host, is checked by a driver that runs the compiler and
@@ -571,8 +566,23 @@ mark them:
   row there to differ, and names a row that starts to match
   (`cli declined row 7 now matches the recording: move it to cli.calls`).
 
+A row of either form also ends with a result token `a<16 hex digits>`, the
+digest of the status, standard output and standard error that the compiler
+gives today. The row fails when the answer changes while still differing from
+the recording, and when the token is missing. The failure prints
+`cli row's answer token: a...`: check the new answer, then put that token in the
+row.
+
 A row that cannot run at all (no scratch directory, fixture files not written,
 compiler not started) is not a decline: it fails the replay.
+
+### Recorded refusals
+
+A row whose recorded answer says `not yet supported by vesper`, or that
+`vesper test` is not available, holds a gap as the right answer. It ends with a
+result token `u<issue>` that names the issue tracking the gap, or with `d<issue>`
+when the compiler answers the row differently. `replay_all` fails when such a row
+has neither token, and when a row holds `u` without such a refusal.
 
 A fixture whose files embed an absolute path cannot replay on another host,
 because the replay restores file contents verbatim and expands `$R` and `$S`
@@ -685,5 +695,10 @@ Make the fields `pub` in the library when the replay must check them.
 With `BASE_SHA` set, as in pull request CI, the task runs a library replay
 only when a file it depends on changed since the merge base: its own package,
 the packages its `Loom.toml` reaches, or `.aspect/goldens.axl`. The
-command-line replays always run. Without `BASE_SHA` every replay runs. Keep
+command-line replays always run. A change to `packages/vesper-cli` or a
+package it reaches also runs a fixed sample of `tests/executable` programs
+(`_COMPILER_SAMPLE`), since no program depends on the compiler that builds it.
+Without `BASE_SHA` every replay runs: every `tests/cli` driver, every package
+with recorded data and every `tests/executable` program, except those in
+`_NOT_REPLAYED`. Keep
 the rows per function low: each replayed row is CI time.

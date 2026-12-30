@@ -48,14 +48,15 @@ theorem arm_outgoing (r : Record) (old limit result : UInt64)
     · cases run; exact UInt64.le_trans (UInt64.not_lt.mp bound) cap
     · cases run; exact init
 
-theorem callee_count (mask : UInt32) : bounded (arm_callee mask) := by
+theorem callee_count (mask floats : UInt32) : bounded (arm_callee mask floats) := by
   have wide (x : UInt32) : bounded (UInt64.ofInt x.toNat) := by
     have bound := x.toNat_lt
     simp [bounded,displacementLimit,UInt32.size,UInt64.ofInt]; omega
   simp [arm_callee,Id.run,pure]
-  split
-  · exact show bounded 0 by decide
-  · exact wide _
+  repeat' split
+  all_goals first
+    | exact wide _
+    | decide
 
 theorem signed_frame_limit (allow : Bool) : (x_limit_for allow).toNat ≤ dispMax := by
   cases allow <;> decide
@@ -266,19 +267,19 @@ theorem arm_call_bound {bytes limit : UInt64} (history : ArmCalls bytes limit) :
   | reset _ ih => rw [argument_limits.1]; exact ⟨ih.1,UInt64.le_refl _⟩
   | push _ r fits step ih => exact arm_outgoing r _ _ _ ih.1 ih.2 fits step
 
-theorem arm_caller (f : ArmLayout) (out limit : UInt64) (mask : UInt32) (calls darwin used : Bool)
+theorem arm_caller (f : ArmLayout) (out limit : UInt64) (mask floats : UInt32) (calls darwin used : Bool)
     (h c : UInt32) (inMemory : Bool) (vectors : UInt32) (u : ArmUse) (live : used = true ∨ h ≠ c)
     (history : ArmCalls out limit)
     (n : Nat) (words : Array UInt64) (records : UInt64)
     (layout : openA (aSteps n) words records = some f)
-    (run : arm_use f out used h c (arm_callee mask) darwin calls inMemory vectors = some u)
+    (run : arm_use f out used h c (arm_callee mask floats) darwin calls inMemory vectors = some u)
     (slots : Array UInt64) (trace : SpillTrace u.bytes slots)
     (entry : UInt64) (base : entry.toNat % spillWordBytes.toNat = 0)
     (space : armLimit ≤ entry) :
     StackRoom entry (arm_spills u.bytes (UInt64.ofNat slots.size)) u.outgoing f.size := by
   have cap := UInt64.le_iff_toNat_le.mp (arm_call_bound history).1
   exact spill_stack f out _ _ _ _ _ _ _ _ u live (Nat.le_trans cap (by decide))
-    (callee_count mask) n words records layout run slots trace entry base space
+    (callee_count mask floats) n words records layout run slots trace entry base space
 
 inductive XCalls : UInt64 → Prop where
   | start : XCalls 0

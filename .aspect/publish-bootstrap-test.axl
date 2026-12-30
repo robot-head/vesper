@@ -1,0 +1,69 @@
+"""Tests for publishing the pinned host compilers."""
+
+load("./lib/process.axl", "scratch_dir")
+load("./publish-bootstrap.axl", "ARCHIVE_SUFFIXES", "asset_problems", "main_contains", "published_problems", "release_plan", "tag_exists")
+
+_SOURCE = "0123456789abcdef0123456789abcdef01234567"
+
+# SHA-256 of the three bytes "abc".
+_ABC = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+def _equal(actual, expected):
+    if actual != expected:
+        fail("expected %r, got %r" % (expected, actual))
+
+def _pins(version = "7", source = _SOURCE, digest = _ABC):
+    return {"version": version, "hosts": {host: {"source": source, "sha256": digest} for host in ARCHIVE_SUFFIXES}}
+
+def _test(ctx: TaskContext) -> int:
+    plan = release_plan(_pins())
+    _equal(plan.tag, "bootstrap-vesper-7")
+    _equal(plan.source, _SOURCE)
+    _equal(sorted(plan.files), [
+        "vesper-bootstrap-7-aarch64-apple-darwin.tar.xz",
+        "vesper-bootstrap-7-x86_64-pc-windows-msvc.zip",
+        "vesper-bootstrap-7-x86_64-unknown-linux-gnu.tar.xz",
+    ])
+
+    # The repository's own pin file has the shape the plan reads.
+    pinned = json.decode(ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/bootstrap/compiler.json"))
+    _equal(release_plan(pinned).tag, "bootstrap-vesper-" + pinned["version"])
+
+    _equal(release_plan(_pins(version = "7; rm")), "the version is not a number")
+    _equal(release_plan(_pins(source = "main")), "the source is not a full commit id")
+    _equal(release_plan(_pins(digest = _ABC[1:])).startswith("no SHA-256 for "), True)
+    two_sources = _pins()
+    two_sources["hosts"]["aarch64-apple-darwin"]["source"] = "f" * 40
+    _equal(release_plan(two_sources), "the hosts name different source commits")
+    one_host_short = _pins()
+    one_host_short["hosts"].pop("aarch64-apple-darwin")
+    _equal(release_plan(one_host_short).startswith("expected one pin for each of "), True)
+
+    directory = scratch_dir(ctx, "vesper-publish-bootstrap-")
+    fs = ctx.std.fs
+    names = sorted(plan.files)
+    _equal(len(asset_problems(ctx, directory, plan.files)), len(names) + 1)
+    for name in names:
+        fs.write(directory + "/" + name, "abc")
+    fs.write(directory + "/notes.md", "notes")
+    _equal(asset_problems(ctx, directory, plan.files), [])
+    fs.write(directory + "/" + names[0], "abd")
+    _equal(asset_problems(ctx, directory, plan.files), [names[0] + " does not have the pinned SHA-256"])
+
+    assets = [{"name": name, "digest": "sha256:" + _ABC} for name in names]
+    _equal(published_problems(assets, plan.files), [])
+    _equal(published_problems(assets[1:], plan.files), [names[0] + " was not published with the pinned SHA-256"])
+
+    _equal([main_contains(status) for status in ["ahead", "identical", "behind", "diverged"]], [True, True, False, False])
+    _equal(tag_exists([{"ref": "refs/tags/bootstrap-vesper-70"}], plan.tag), False)
+    _equal(tag_exists([{"ref": "refs/tags/bootstrap-vesper-7"}], plan.tag), True)
+
+    ctx.std.io.stdout.write("Passed bootstrap release cases\n")
+    return 0
+
+test_publish_bootstrap = task(
+    kind = "publish-bootstrap",
+    group = ["ci", "tests"],
+    summary = "Test publishing the pinned host compilers",
+    implementation = _test,
+)

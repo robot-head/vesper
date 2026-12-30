@@ -1,6 +1,9 @@
-// Run the CLI over each directory of standalone sources. If one unsupported
-// file prevents a directory report, also run every file separately so a
-// refusal cannot mask the results of the remaining evaluator and checker tests.
+// Run the CLI over each directory of standalone sources. A directory with a
+// file the engine refuses (`unsupported`), one that does not parse (`syntax`)
+// or one with a test that fails (`failing`) is run file by file, so none of
+// them can mask the results of the remaining evaluator and checker tests.
+// `check` also reads each refused file with its `test` block opened, and its
+// answer is compared with data/opened.golden.
 use @vesper-std/bytes::views::{ends_with, find};
 use @vesper-std/env::{os, os_windows, var};
 use @vesper-std/fs::{IoError, create_dir_all, exists, kind_dir, read, write, write_stderr};
@@ -39,16 +42,14 @@ const ANNOTATION: Str = "@test";
 // A file without annotations declares its tests as `test_` functions of a `test` block.
 const TEST_FUNCTION: Str = "fn test_";
 const TEST: Str = "test";
-const ENGINE_FLAG: Str = "--engines";
-const ALL: Str = "all";
 const CACHE_FLAG: Str = "--no-cache";
 const FUEL_FLAG: Str = "--fuel";
 const FUEL: Str = "200000000";
 const JSON_FLAG: Str = "--json";
-const FAMILIES: u64 = 108;
+const FAMILIES: u64 = 112;
 const CONVERTED_FAMILIES: u64 = 68;
-const FILE_COUNT: u64 = 1529;
-const TEST_COUNT: u64 = 2371;
+const FILE_COUNT: u64 = 1640;
+const TEST_COUNT: u64 = 2557;
 const FAILED: u64 = 1;
 const CLI_FAILURE: i64 = 1;
 const TIMEOUT_MS: u64 = 180000;
@@ -65,8 +66,25 @@ const TOTAL: Str = "total";
 const TESTS: Str = "tests";
 const FAMILY: Str = "family";
 const UNSUPPORTED: Str = "unsupported";
+const FAILING: Str = "failing";
+// What surrounds the count of failed tests in a failed run's summary.
+const SUMMARY_START: Str = "vesper: ";
+const SUMMARY_END: Str = " test(s) failed (0 file error(s))\n";
 const SYNTAX: Str = "syntax";
 const FILE_ERROR: Str = "vesper: 0 test(s) failed (1 file error(s))\n";
+// Where the refused files are copied with their `test` blocks opened.
+const OPENED: Str = "opened";
+const BLOCK_START: Str = "test {";
+const BLOCK_END: Str = "}";
+const NEWLINE: Str = "\n";
+const CARRIAGE_RETURN: Str = "\r";
+const SPACE: u8 = 32;
+const CHECK: Str = "check";
+const CHECK_DECLINED: Str = "vesper: not yet supported by vesper\n";
+const CODE: Str = "code";
+const ACCEPTED: Str = "accepted";
+const DECLINED: Str = "declined";
+const CODE_SEPARATOR: Str = "+";
 
 fn join(in dir: Str, in name: Str) -> String {
     let mut result = String::new();
@@ -89,14 +107,40 @@ fn same(in doc: Doc, node: Node, in value: Str) -> bool {
     kind(in doc, node) == STRING && doc.pool[a..b].eq(in value.as_bytes())
 }
 
-fn unsupported(in doc: Doc, row: Node, in name: Str) -> bool {
-    let excluded = field(in doc, row, in UNSUPPORTED);
+// Whether the list `key` of the family's row names the file `name`.
+fn listed(in doc: Doc, row: Node, in key: Str, in name: Str) -> bool {
+    let excluded = field(in doc, row, in key);
     for i in 0..items(in doc, excluded) {
         if same(in doc, item(in doc, excluded, i), in name) {
             return true;
         }
     }
     false
+}
+
+// The report of one file with a failing test: `expected` tests, not all passed.
+fn failure_ok(in data: Slice[u8], expected: u64) -> bool {
+    let result = parse(in data);
+    let top = root(in result);
+    let files = field(in result, top, in FILES);
+    if failed(in result)
+        || is_true(in result, field(in result, top, in PASSED))
+        || u64_value(in result, field(in result, top, in TOTAL)) != Option::Some(expected)
+        || kind(in result, files) != ARRAY
+        || items(in result, files) != 1
+    {
+        return false;
+    }
+    let tests = field(in result, item(in result, files, 0), in TESTS);
+    kind(in result, tests) == ARRAY && items(in result, tests) == expected
+}
+
+fn is_failure_summary(in text: Slice[u8]) -> bool {
+    let start = SUMMARY_START.as_bytes().len();
+    let end = SUMMARY_END.as_bytes().len();
+    text.len() > start +% end
+        && text[0..start].eq(in SUMMARY_START.as_bytes())
+        && ends_with(in text, in SUMMARY_END.as_bytes())
 }
 
 fn report_ok(in data: Slice[u8], in doc: Doc, row: Node, expected: u64, single: bool) -> bool {
@@ -164,6 +208,7 @@ fn invoke(
     expected: u64,
     in name: Str,
     refused: bool,
+    failing: bool,
 ) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in suite.compiler.as_str(), in suite.work.as_str(), limits) {
@@ -172,8 +217,6 @@ fn invoke(
     };
     if add_arg(inout spec, in TEST) != Result::Ok(())
         || add_arg(inout spec, in input) != Result::Ok(())
-        || add_arg(inout spec, in ENGINE_FLAG) != Result::Ok(())
-        || add_arg(inout spec, in ALL) != Result::Ok(())
         || add_arg(inout spec, in CACHE_FLAG) != Result::Ok(())
         || add_arg(inout spec, in FUEL_FLAG) != Result::Ok(())
         || add_arg(inout spec, in FUEL) != Result::Ok(())
@@ -204,6 +247,13 @@ fn invoke(
                 if status.code == CLI_FAILURE
                     && stdout.is_empty()
                     && stderr.eq(in UNAVAILABLE.as_bytes())
+                {
+                    return true;
+                }
+            } else if failing {
+                if status.code == CLI_FAILURE
+                    && is_failure_summary(in stderr)
+                    && failure_ok(in stdout, expected)
                 {
                     return true;
                 }
@@ -321,30 +371,44 @@ fn family(in suite: Suite, row: Node) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], F
         return 0;
     }
     let blocked = items(in suite.inventory, field(in suite.inventory, row, in UNSUPPORTED));
-    if !invoke(in suite, in relative.as_str(), row, cases, in "", blocked != 0) {
+    let failures = items(in suite.inventory, field(in suite.inventory, row, in FAILING));
+    let invalid = entries(in suite.inventory, field(in suite.inventory, row, in SYNTAX));
+    // A refused file refuses the directory, whatever else it holds.
+    if (blocked != 0 || (failures == 0 && invalid == 0))
+        && !invoke(in suite, in relative.as_str(), row, cases, in "", blocked != 0, false)
+    {
         return 0;
     }
-    if blocked == 0 {
+    if blocked == 0 && failures == 0 && invalid == 0 {
         return cases;
     }
     let mut seen: u64 = 0;
+    let mut seen_failing: u64 = 0;
     for i in 0..count {
         let file = match string(in suite.inventory, entry_key(in suite.inventory, files, i)) {
             Option::Some(file) => file,
             Option::None => return 0,
         };
         let input = join(in relative.as_str(), in file.as_str());
-        let refused = unsupported(in suite.inventory, row, in file.as_str());
+        let refused = listed(in suite.inventory, row, in UNSUPPORTED, in file.as_str());
+        let failing = listed(in suite.inventory, row, in FAILING, in file.as_str());
         let number = u64_value(in suite.inventory, entry_value(in suite.inventory, files, i))
             .unwrap_or(0);
-        if !invoke(in suite, in input.as_str(), row, number, in file.as_str(), refused) {
+        if !invoke(in suite, in input.as_str(), row, number, in file.as_str(), refused, failing) {
             return 0;
         }
         if refused {
             seen = seen +% 1;
         }
+        if failing {
+            seen_failing = seen_failing +% 1;
+        }
     }
-    if blocked == seen { cases } else { 0 }
+    if blocked == seen && failures == seen_failing {
+        cases
+    } else {
+        0
+    }
 }
 
 fn check(in suite: Suite) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
@@ -383,6 +447,151 @@ fn check(in suite: Suite) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError
     files == FILE_COUNT && tests == TEST_COUNT && converted == CONVERTED_FAMILIES
 }
 
+// The source without the lines that open and close its `test` block and
+// without the block's attributes, so `check` reads the functions inside.
+fn opened_source(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result: ChunkSeq[u8] = ChunkSeq::new();
+    let mut inside = false;
+    let mut start: u64 = 0;
+    while start < source.len() decreases source.len() - start {
+        let end = match find(in source[start..source.len()], in NEWLINE.as_bytes()) {
+            Option::Some(offset) => start +% offset,
+            Option::None => source.len(),
+        };
+        let mut stop = end;
+        if ends_with(in source[start..end], in CARRIAGE_RETURN.as_bytes()) {
+            stop = stop -% 1;
+        }
+        let line = source[start..stop];
+        let mut indent: u64 = 0;
+        while line.try_get(indent) == Option::Some(SPACE) decreases line.len() - indent {
+            indent = indent +% 1;
+        }
+        let attribute = find(in line[indent..line.len()], in ANNOTATION.as_bytes())
+            == Option::Some(0);
+        if line.eq(in BLOCK_START.as_bytes()) {
+            inside = true;
+        } else if inside && line.eq(in BLOCK_END.as_bytes()) {
+            inside = false;
+        } else if !(inside && attribute) {
+            result.extend(in line);
+        }
+        result.extend(in NEWLINE.as_bytes());
+        start = end +% 1;
+    }
+    result
+}
+
+// What `check` answers for one file: `accepted`, `declined` or its diagnostic
+// codes in the order it first reports them. Anything else is empty, which no
+// record matches.
+fn check_answer(in suite: Suite, in input: Str) -> String eff [Ffi[StdProcess]] {
+    let mut answer = String::new();
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in suite.compiler.as_str(), in suite.work.as_str(), limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return answer,
+    };
+    if add_arg(inout spec, in CHECK) != Result::Ok(())
+        || add_arg(inout spec, in input) != Result::Ok(())
+        || add_arg(inout spec, in JSON_FLAG) != Result::Ok(())
+    {
+        discard(sink spec);
+        return answer;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return answer,
+    };
+    let stdout = output.stdout_bytes.as_slice();
+    let stderr = output.stderr_bytes.as_slice();
+    if let Completion::Exited(status) = output.completion {
+        if !status.exited || output.truncated {
+            return answer;
+        }
+        if status.code == 0 {
+            answer.push_str(in ACCEPTED);
+        } else if status.code == CLI_FAILURE
+            && stdout.is_empty()
+            && stderr.eq(in CHECK_DECLINED.as_bytes())
+        {
+            answer.push_str(in DECLINED);
+        } else if status.code == CLI_FAILURE {
+            let report = parse(in stdout);
+            if failed(in report) {
+                return answer;
+            }
+            let top = root(in report);
+            for i in 0..items(in report, top) {
+                let diagnostic = item(in report, top, i);
+                let code = match string(in report, field(in report, diagnostic, in CODE)) {
+                    Option::Some(code) => code,
+                    Option::None => return String::new(),
+                };
+                if find(in answer.as_bytes(), in code.as_bytes()).is_none() {
+                    if !answer.is_empty() {
+                        answer.push_str(in CODE_SEPARATOR);
+                    }
+                    answer.push_str(in code.as_str());
+                }
+            }
+        }
+    }
+    answer
+}
+
+// A refused file passes above whatever it says, so a program that `check` comes
+// to accept, or refuses differently, shows only here. Every mismatch is printed.
+fn opened(in suite: Suite, in record: Doc) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let top = root(in suite.inventory);
+    let recorded = root(in record);
+    if failed(in record) || failed(in suite.inventory) {
+        return false;
+    }
+    let mut refused: u64 = 0;
+    let mut matched = true;
+    for i in 0..items(in suite.inventory, top) {
+        let row = item(in suite.inventory, top, i);
+        let name = match string(in suite.inventory, field(in suite.inventory, row, in FAMILY)) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let blocked = field(in suite.inventory, row, in UNSUPPORTED);
+        let origin = join(in suite.root.as_str(), in name.as_str());
+        let relative = join(in OPENED, in name.as_str());
+        let dir = join(in suite.work.as_str(), in relative.as_str());
+        create_dir_all(in dir.as_str());
+        for j in 0..items(in suite.inventory, blocked) {
+            let file = match string(in suite.inventory, item(in suite.inventory, blocked, j)) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            let path = join(in origin.as_str(), in file.as_str());
+            let source = read(in path.as_str());
+            let text = opened_source(in source.as_slice());
+            let copy_to = join(in dir.as_str(), in file.as_str());
+            write(in copy_to.as_str(), in text.as_slice());
+            let input = join(in relative.as_str(), in file.as_str());
+            let answer = check_answer(in suite, in input.as_str());
+            let key = join(in name.as_str(), in file.as_str());
+            refused = refused +% 1;
+            if !same(in record, field(in record, recorded, in key.as_str()), in answer.as_str()) {
+                write_stderr(in key.as_bytes());
+                write_stderr(in ": `check` answers \"".as_bytes());
+                write_stderr(in answer.as_bytes());
+                write_stderr(in "\", which data/opened.golden does not record\n".as_bytes());
+                matched = false;
+            }
+        }
+    }
+    if refused != entries(in record, recorded) {
+        write_stderr(in "data/opened.golden records a file the suite does not refuse\n".as_bytes());
+        matched = false;
+    }
+    matched
+}
+
 fn reports(in compiler: Str, in repo: Str, in dir: Str) -> bool
     eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut program = String::new();
@@ -395,7 +604,10 @@ fn reports(in compiler: Str, in repo: Str, in dir: Str) -> bool
         work,
         inventory: parse(in include_str("data/families.golden").as_bytes()),
     };
-    check(in suite)
+    let record = parse(in include_str("data/opened.golden").as_bytes());
+    let families = check(in suite);
+    let answers = opened(in suite, in record);
+    families && answers
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {

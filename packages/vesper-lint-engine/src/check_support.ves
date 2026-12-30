@@ -21,13 +21,23 @@ use @vesper/ast::{
     none,
     pat_at,
 };
+use @vesper/ast::lower::lower_surface_source;
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-data::world::{bounds_new, read_mode};
 use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
 use @vesper/front::Tokens;
 use @vesper/front::kinds::{k_block_comment, k_comment, k_whitespace};
 use @vesper/front::lex::token_end;
-use self::idioms::{IdiomFinding, expression_walk, token_at, token_kind, tokens_start, trivia};
+use self::idioms::{
+    IdiomFinding,
+    copy_expr,
+    expression_walk,
+    token_at,
+    token_kind,
+    tokens_start,
+    trivia,
+};
 
 // The first finding variant of these checks. The variants below it belong to
 // the other rule families that share a code.
@@ -64,7 +74,7 @@ pub const U8_BITS: u64 = 8;
 pub const U16_BITS: u64 = 16;
 pub const U32_BITS: u64 = 32;
 pub const U64_BITS: u64 = 64;
-const U128_BITS: u64 = 128;
+pub const U128_BITS: u64 = 128;
 // The item kind of a struct or enum declaration.
 pub const ITEM_ADT: u8 = 1;
 
@@ -139,7 +149,7 @@ pub fn put_range(inout o: ChunkSeq[u8], in bytes: Slice[u8], start: u64, end: u6
 }
 
 pub fn put_expr(inout o: ChunkSeq[u8], in bytes: Slice[u8], e: ExprNode) {
-    put_range(inout o, in bytes, widen_u64(e.start), widen_u64(e.end));
+    copy_expr(inout o, in bytes, e);
 }
 
 // An operand of a new operator: parenthesized unless it binds tighter than
@@ -299,31 +309,83 @@ pub fn mentions(
     count
 }
 
-// Whether the module imports `name` from `path`, as in
-// `use @vesper-std/core::iter::{all, any};`.
-pub fn imports(in tokens: Tokens, in bytes: Slice[u8], in path: Str, in name: Str) -> bool {
-    let mut i: u64 = 0;
-    while i < tokens.start.len() {
-        if token_is(in tokens, in bytes, i, in "use") {
-            let mut j = i;
-            while j < tokens.start.len() && !token_is(in tokens, in bytes, j, in ";") {
-                j = j +% 1;
-            }
-            let lo = tokens_start(in tokens, i);
-            let hi = tokens_start(in tokens, j);
-            if hi <= bytes.len() && lo <= hi {
-                let line = squeeze(in tokens, in bytes, lo, hi);
-                if contains(in line.as_slice(), in path.as_bytes())
-                    && mentions(in tokens, in bytes, lo, hi, in name.as_bytes()) != 0
-                {
-                    return true;
-                }
-            }
-            i = j;
-        }
-        i = i +% 1;
+// A checked package joins modules and can rewrite their use headers.
+// Only imports in the file being edited can make a standard tag available
+// under its original spelling. An alias in a group binds its own name.
+const STANDARD_OWNER: Str = "@vesper-std";
+const CORE_PACKAGE: Str = "@vesper-std/core";
+const FMT_PACKAGE: Str = "@vesper-std/fmt";
+const ITER_MODULE: Str = "iter";
+const ANY_TAG: Str = "any";
+const ALL_TAG: Str = "all";
+const MAX_TAG: Str = "max";
+const FMT_TAG: Str = "fmt";
+
+pub copy struct TagImports {
+    any: bool,
+    all: bool,
+    maximum: bool,
+    fmt: bool,
+}
+
+pub fn module_tags(in authored: Slice[u8]) -> TagImports {
+    // Stage 2 can store a copy struct in the parse arena. Save its
+    // scalar fields before releasing that arena.
+    let scratch = stage2_heap_mark();
+    let parsed = tag_imports(in authored);
+    let any = parsed.any;
+    let all = parsed.all;
+    let maximum = parsed.maximum;
+    let fmt = parsed.fmt;
+    stage2_heap_reset(scratch);
+    TagImports { any, all, maximum, fmt }
+}
+
+fn tag_imports(in bytes: Slice[u8]) -> TagImports {
+    let mut tags = TagImports { any: false, all: false, maximum: false, fmt: false };
+    if !contains(in bytes, in STANDARD_OWNER.as_bytes()) {
+        return tags;
     }
-    false
+    let Option::Some(text) = String::from_utf8(in bytes) else {
+        return tags;
+    };
+    let parsed = lower_surface_source(in text.as_str());
+    if parsed.desync != 0 || !parsed.p.d.code.is_empty() {
+        return tags;
+    }
+    let a = parsed.ast;
+    for i in 0..a.uses.len() {
+        let Option::Some(decl) = a.uses.at(i) else {
+            continue;
+        };
+        if decl.package == none() || decl.supers != 0 {
+            continue;
+        }
+        let path = list_len(in a, decl.path);
+        let iter = path == 1
+            && spells(in a, decl.package, in CORE_PACKAGE)
+            && spells(in a, list_at(in a, decl.path, 0), in ITER_MODULE);
+        let fmt = path == 0 && spells(in a, decl.package, in FMT_PACKAGE);
+        if !iter && !fmt {
+            continue;
+        }
+        for j in 0..list_len(in a, decl.names) {
+            let Option::Some(item) = a.use_names.at(widen_u64(list_at(in a, decl.names, j))) else {
+                continue;
+            };
+            if item.alias != none() && item.alias != item.name {
+                continue;
+            }
+            if fmt {
+                tags.fmt = tags.fmt || spells(in a, item.name, in FMT_TAG);
+            } else {
+                tags.any = tags.any || spells(in a, item.name, in ANY_TAG);
+                tags.all = tags.all || spells(in a, item.name, in ALL_TAG);
+                tags.maximum = tags.maximum || spells(in a, item.name, in MAX_TAG);
+            }
+        }
+    }
+    tags
 }
 
 pub fn statement(in ast: Ast, block: ExprNode, i: u64) -> StmtNode {
@@ -568,8 +630,6 @@ pub fn declares(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8]) -> b
     }
     false
 }
-
-// The width a scalar type name such as `u32` gives, or 0.
 
 // Whether the call `e` only computes a value: a built-in conversion, wrapping
 // or saturating operation, or the length of a sequence or string.

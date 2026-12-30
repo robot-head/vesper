@@ -18,7 +18,7 @@ use @vesper/cli-commands::{
     delegate,
     fail,
     io_error_text,
-    print_panic,
+    print_failed,
     stdout_stream,
     write_stream,
 };
@@ -29,8 +29,11 @@ use @vesper/driver-front::world::world_of;
 use @vesper/json-doc::json::{Doc, STRING, failed, parse, put, put_error, put_string, put_u64};
 use @vesper/json-doc::raw::{field, item, items, kind, put_str_of, root, str_is, u64_value};
 use @vesper/run::{
+    K_I16,
     K_I32,
     K_I64,
+    K_I8,
+    K_U16,
     K_U32,
     K_U64,
     K_U8,
@@ -46,7 +49,14 @@ use @vesper/run::{
 use @vesper/run-input::run_input_bytes;
 use @vesper/run::machine::{T_BOOL, display};
 use @vesper/sim-host::next_line;
-use @vesper/test-engine::{ModuleCheck, ModuleLoad, check_package_module, entry_bytes, load_module};
+use @vesper/test-engine::{
+    ModuleCheck,
+    ModuleLoad,
+    check_package_module,
+    entry_bytes,
+    expanded_module,
+    load_module,
+};
 use @vesper/test-engine::arbitrary::{DRAWN_WRAPPER, PROPERTY_WRAPPER, function_wrappers};
 use @vesper/test-engine::evaluate::parse_tests;
 use @vesper/test-engine::source::{Probe, probe};
@@ -60,6 +70,7 @@ use @vesper/test-engine::tape::{
     tape_program,
 };
 
+use self::fuzz_blocks::{OpenedBlocks, in_block, open_test_blocks};
 use self::fuzz_native::{
     Native,
     RequestBuffers,
@@ -70,6 +81,7 @@ use self::fuzz_native::{
     request_buffers,
 };
 
+const TEST_BLOCKS_REFUSED: Str = ", and the module does not check with its test blocks open (run `vesper test` on it)";
 const PASS_IN: u8 = 0;
 const OPEN_PAREN: u8 = 40;
 const CLOSE_PAREN: u8 = 41;
@@ -116,6 +128,10 @@ const CARRIER_U64: Str = "u64";
 const CARRIER_U32: Str = "u32";
 const CARRIER_U8: Str = "u8";
 const CARRIER_BOOL: Str = "bool";
+const CARRIER_I32: Str = "i32";
+const CARRIER_I16: Str = "i16";
+const CARRIER_I8: Str = "i8";
+const CARRIER_U16: Str = "u16";
 
 fn quoted(in prefix: Str, in text: Slice[u8]) -> ChunkSeq[u8] {
     let mut reply = ChunkSeq::new[u8]();
@@ -183,8 +199,22 @@ fn check_source(inout scratch: ChunkSeq[u8], in source: Str, batch: bool) -> Opt
     }
 }
 
-fn checked_names(inout scratch: ChunkSeq[u8], in home: Home, in source: Str) -> Option[ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+// `opened` is whether the session's module has its test blocks open: the text
+// to check then has its own blocks opened the same way.
+fn checked_names(
+    inout scratch: ChunkSeq[u8],
+    in home: Home,
+    in written: Str,
+    opened: bool,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut text = String::new();
+    text.push_str(in written);
+    if opened {
+        if let Option::Some(blocks) = open_test_blocks(in written.as_bytes()) {
+            text = blocks.text;
+        }
+    }
+    let source = text.as_str();
     let mut reply = check_module(inout scratch, in home, in source)?;
     if !reply.is_empty() {
         return Option::Some(reply);
@@ -240,12 +270,25 @@ fn carrier(in name: Slice[u8]) -> u8 {
         K_U8
     } else if eq(in name, in CARRIER_BOOL) {
         T_BOOL
+    } else if eq(in name, in CARRIER_I32) {
+        K_I32
+    } else if eq(in name, in CARRIER_I16) {
+        K_I16
+    } else if eq(in name, in CARRIER_I8) {
+        K_I8
+    } else if eq(in name, in CARRIER_U16) {
+        K_U16
     } else {
         UNKNOWN_CARRIER
     }
 }
 
 const UNKNOWN_CARRIER: u8 = 255;
+
+// Whether a carrier's word is the two's complement of a signed value.
+fn signed_carrier(tag: u8) -> bool {
+    tag == K_I64 || tag == K_I32 || tag == K_I16 || tag == K_I8
+}
 
 const NO_PACKAGE_NATIVE: Str = "native batch and native coverage take a file that imports no package";
 
@@ -264,7 +307,9 @@ fn standalone() -> Home {
 // module of that package.
 fn home_of(in path: Slice[u8], in source: Str) -> Home eff [Ffi[StdFs]] {
     let parsed = parse_tests(in source);
-    if parsed.m_uses.is_empty() {
+    // A file that imports nothing checks alone. A file whose parse fails here may
+    // hold its package's sugar, which only the package load expands.
+    if parsed.m_uses.is_empty() && diagnostic_count(in parse_for(in source, true)) == 0 {
         return standalone();
     }
     let mut full = ChunkSeq::new[u8]();
@@ -330,9 +375,9 @@ fn package_program(
 
 // The module's text with the property wrappers of `name`, or None when `name`
 // draws nothing.
-fn with_wrappers(in source: Str, in name: Str) -> Option[String] {
-    let ast = parse_tests(in source);
-    let wrappers = function_wrappers(in source.as_bytes(), in ast, in name.as_bytes());
+fn with_wrappers(in source: Str, in expanded: Str, in name: Str) -> Option[String] {
+    let ast = parse_tests(in expanded);
+    let wrappers = function_wrappers(in expanded.as_bytes(), in ast, in name.as_bytes());
     if wrappers.text.is_empty() {
         return Option::None;
     }
@@ -344,15 +389,28 @@ fn with_wrappers(in source: Str, in name: Str) -> Option[String] {
 
 // The answer to `target` for a function that draws from a tape: it takes no
 // carriers.
-fn tape_target(inout scratch: ChunkSeq[u8], in home: Home, in text: Str) -> Option[ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+fn tape_target(
+    inout scratch: ChunkSeq[u8],
+    in home: Home,
+    in text: Str,
+    test: bool,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let reply = check_module(inout scratch, in home, in text)?;
     if !reply.is_empty() {
         return Option::Some(reply);
     }
     let mut answer = ChunkSeq::new[u8]();
-    put(inout answer, in "{\"carriers\":[],\"tape\":true,\"effectful\":true,\"result\":\"\"}");
+    put(inout answer, in "{\"carriers\":[],\"tape\":true,\"effectful\":true,\"result\":\"\"");
+    put_in_test(inout answer, test);
+    put(inout answer, in "}");
     Option::Some(answer)
+}
+
+// Marks a target declared in a test block, whose regression case goes in one.
+fn put_in_test(inout reply: ChunkSeq[u8], test: bool) {
+    if test {
+        put(inout reply, in ",\"test\":true");
+    }
 }
 
 fn target(
@@ -360,6 +418,8 @@ fn target(
     in world: Collected,
     in home: Home,
     in source: Str,
+    in expanded: Str,
+    in blocks: Blocks,
     in name: Str,
     in role: Str,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
@@ -372,15 +432,19 @@ fn target(
         Option::Some(node) => node,
         Option::None => {
             put(inout scratch, in " is not a function of the module");
+            if blocks.refused {
+                put(inout scratch, in TEST_BLOCKS_REFUSED);
+            }
             return Option::Some(error(in scratch.as_slice()));
         },
     };
+    let test = in_block(in blocks.starts, in blocks.ends, widen_u64(f.start));
     if list_len(in world.s.module, f.generics) != 0 {
         put(inout scratch, in " is generic; fuzz a concrete instance");
         return Option::Some(error(in scratch.as_slice()));
     }
-    if let Option::Some(text) = with_wrappers(in source, in name) {
-        return tape_target(inout scratch, in home, in text.as_str());
+    if let Option::Some(text) = with_wrappers(in source, in expanded, in name) {
+        return tape_target(inout scratch, in home, in text.as_str(), test);
     }
     let mut reply = ChunkSeq::new[u8]();
     put(inout reply, in "{\"carriers\":[");
@@ -397,7 +461,7 @@ fn target(
             } else {
                 put(inout scratch, in "' has type ");
                 put(inout scratch, in ty.as_str());
-                put(inout scratch, in "; supported: i64, u64, u32, u8, bool");
+                put(inout scratch, in "; supported: the integer types up to 64 bits and bool");
             }
             return Option::Some(error(in scratch.as_slice()));
         }
@@ -416,6 +480,7 @@ fn target(
     put_bool(inout reply, effectful);
     put(inout reply, in ",\"result\":");
     put_string(inout reply, in type_head(in world.s.module, f.result).as_bytes());
+    put_in_test(inout reply, test);
     put(inout reply, in "}");
     Option::Some(reply)
 }
@@ -475,6 +540,18 @@ fn tail(in world: Collected, in source: Slice[u8], in name: Str) -> ChunkSeq[u8]
     }
 }
 
+// The test blocks the session's module has open. `refused` is set when it has
+// some that stayed closed because the module did not check with them open.
+struct Blocks {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+    refused: bool,
+}
+
+fn no_blocks() -> Blocks {
+    Blocks { starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64](), refused: false }
+}
+
 copy struct Entry {
     node: u32,
     program: u8,
@@ -484,12 +561,17 @@ copy struct Entry {
 
 struct Campaign {
     native: Native,
+    // The module as written, its test blocks open when it checks that way:
+    // what programs are built from.
     source: String,
+    // The same as the loader reads it: what `world` was collected from.
+    expanded: String,
     world: Collected,
     fuel: u64,
     entries: ChunkSeq[Entry],
     programs: ChunkSeq[u8],
     home: Home,
+    blocks: Blocks,
 }
 
 fn string_of(inout scratch: ChunkSeq[u8], in doc: Doc, node: u64) -> Option[String] {
@@ -528,7 +610,7 @@ fn evaluate(
         }
         let v = if tag == T_BOOL {
             bool_val(value != 0)
-        } else if tag == K_I64 {
+        } else if signed_carrier(tag) {
             int_val(tag, widen_i128(wrapping_i64(value)))
         } else {
             int_val(tag, widen_i128(value))
@@ -591,7 +673,7 @@ fn program_for(
 
 // The cached program of the wrapper `kind` of the tape target `name`.
 fn tape_entry(
-    inout session.{entries, programs, fuel, source, home}: Campaign,
+    inout session.{entries, programs, fuel, source, expanded, home}: Campaign,
     in name: Str,
     node: u32,
     kind: u8,
@@ -602,7 +684,7 @@ fn tape_entry(
             return Option::Some(e);
         }
     }
-    let text = with_wrappers(in session.source.as_str(), in name)?;
+    let text = with_wrappers(in session.source.as_str(), in session.expanded.as_str(), in name)?;
     let prefix = if kind == PROGRAM_DRAWN {
         DRAWN_WRAPPER
     } else {
@@ -741,7 +823,7 @@ fn check_batch(
         let value = u64_value(in doc, field(in doc, arg, KEY_VALUE))?;
         if tag == T_BOOL {
             put_bool(inout call, value != 0);
-        } else if tag == K_I64 {
+        } else if signed_carrier(tag) {
             push_signed(inout call, wrapping_i64(value));
         } else {
             put_u64(inout call, value);
@@ -754,7 +836,17 @@ fn check_batch(
 
 fn answer(
     inout work: RequestBuffers,
-    inout session.{entries, fuel, native, programs, source, world, home}: Campaign,
+    inout session.{
+        entries,
+        fuel,
+        native,
+        programs,
+        source,
+        expanded,
+        world,
+        home,
+        blocks,
+    }: Campaign,
     in doc: Doc,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CodegenProgress]] {
     let request = root(in doc);
@@ -767,7 +859,12 @@ fn answer(
         ) else {
             return Option::Some(missing(inout work.scratch, in "text"));
         };
-        return checked_names(inout work.scratch, in session.home, in text.as_str());
+        return checked_names(
+            inout work.scratch,
+            in session.home,
+            in text.as_str(),
+            !session.blocks.starts.is_empty(),
+        );
     }
     if str_is(in doc, op, in OP_COVERAGE_PROTECTED.as_bytes()) {
         return Option::Some(error(in NO_PROTECTED_SHADOW.as_bytes()));
@@ -807,7 +904,7 @@ fn answer(
             inout work,
             inout session.native,
             in session.world,
-            in session.source.as_str(),
+            in session.expanded.as_str(),
             in doc,
             in target_name.as_str(),
             session.fuel,
@@ -832,6 +929,8 @@ fn answer(
             in session.world,
             in session.home,
             in session.source.as_str(),
+            in session.expanded.as_str(),
+            in session.blocks,
             in entry.as_str(),
             in role.as_str(),
         );
@@ -843,7 +942,7 @@ fn answer(
         };
         return Option::Some(tail(
             in session.world,
-            in session.source.as_bytes(),
+            in session.expanded.as_bytes(),
             in entry.as_str(),
         ));
     }
@@ -1006,30 +1105,80 @@ pub fn fuzz_serve(in path: Slice[u8], fuel: u64) -> i64
             return send(sink reply);
         },
     };
-    let home = home_of(in path, in source.as_str());
-    match check_module(inout bytes, in home, in source.as_str()) {
-        Option::Some(reply) => {
-            if !reply.is_empty() {
-                return send(sink reply);
-            }
-        },
-        Option::None => return delegate(),
+    let mut module = source;
+    let mut blocks = no_blocks();
+    let mut open = false;
+    // Where the file checks follows from what it imports, test blocks included.
+    let home = match open_test_blocks(in module.as_str().as_bytes()) {
+        Option::Some(opened) => home_of(in path, in opened.text.as_str()),
+        Option::None => home_of(in path, in module.as_str()),
+    };
+    // The properties of a module live in its test blocks: fuzz the module with
+    // them open when it checks that way, and as written when it does not.
+    if let Option::Some(opened) = open_test_blocks(in module.as_str().as_bytes()) {
+        match check_module(inout bytes, in home, in opened.text.as_str()) {
+            Option::Some(reply) => {
+                if reply.is_empty() {
+                    let OpenedBlocks { text, starts, ends } = opened;
+                    module = text;
+                    blocks.starts = starts;
+                    blocks.ends = ends;
+                    open = true;
+                } else {
+                    blocks.refused = true;
+                }
+            },
+            Option::None => blocks.refused = true,
+        }
     }
-    let world = collected(in source.as_str());
+    if !open {
+        match check_module(inout bytes, in home, in module.as_str()) {
+            Option::Some(reply) => {
+                if !reply.is_empty() {
+                    return send(sink reply);
+                }
+            },
+            Option::None => return delegate(),
+        }
+    }
+    let mut expanded = String::new();
+    expanded.push_str(in module.as_str());
+    // Functions are found in the module as the loader reads it, so that a file
+    // with local sugar has its expansion's declarations and offsets.
+    if !home.root.is_empty() {
+        let loaded = expanded_module(
+            in home.root.as_slice(),
+            in home.path.as_slice(),
+            in "".as_bytes(),
+        );
+        if let Option::Some(text) = loaded {
+            if !open {
+                expanded = text;
+            } else if let Option::Some(opened) = open_test_blocks(in text.as_str().as_bytes()) {
+                let OpenedBlocks { text, starts, ends } = opened;
+                expanded = text;
+                blocks.starts = starts;
+                blocks.ends = ends;
+            }
+        }
+    }
+    let world = collected(in expanded.as_str());
     let mut session = Campaign {
         native: new_native(),
-        source,
+        source: module,
+        expanded,
         world,
         fuel,
         entries: ChunkSeq::new[Entry](),
         programs: ChunkSeq::new[u8](),
         home,
+        blocks,
     };
     let code = handle Fail[PrintFailed] in {
         serve(inout session)
     } with {
         return v => v,
-        raise(failure, _) => print_panic(failure),
+        raise(failure, _) => print_failed(failure),
     };
     finish_native(in session.native);
     code

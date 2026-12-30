@@ -9,15 +9,21 @@ use @vesper/vault::{
     AeadKind,
     AeadSealer,
     LockPolicy,
+    SecretSlab,
     SecretSlot,
+    SlabKey,
     Vault,
     VaultErr,
     sealer_new,
+    sealer_new_from_slab,
+    slab_insert,
+    slab_new,
     slot_from_bytes,
 };
 use self::sys::probe_sys::{close, open, pread};
 
-const SCENARIOS: u64 = 4;
+const SCENARIOS: u64 = 6;
+const SLAB_PLACES: u64 = 2;
 const KEY_BYTES: u64 = 32;
 const MASK: u8 = 165;
 const CHUNK: u64 = 1048576;
@@ -38,8 +44,6 @@ const DIGIT_9: u8 = 57;
 const LOWER_A: u8 = 97;
 const LOWER_F: u8 = 102;
 const SPACE: u8 = 32;
-const NO_SCENARIO: u64 = 99;
-
 fn golden() -> Str {
     include_str("data/wipe.golden")
 }
@@ -274,6 +278,82 @@ fn scenario_4() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto]] {
     held && gone
 }
 
+// The key behind `masked` moved into `slab`.
+fn slab_key_of(inout slab: SecretSlab, in masked: ChunkSeq[u8]) -> Option[SlabKey]
+    eff [Ffi[Crypto]] {
+    let mut key = unmasked(in masked);
+    match slab_insert(inout slab, inout key.as_slice_mut()) {
+        Result::Ok(k) => Option::Some(k),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Shredding one key of a slab removes it and leaves the other.
+fn one_of_two(inout slab: SecretSlab) -> bool
+    eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let first_masked = masked_key();
+    let second_masked = masked_key();
+    let first = match slab_key_of(inout slab, in first_masked) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let second = match slab_key_of(inout slab, in second_masked) {
+        Option::Some(k) => k,
+        Option::None => {
+            let _receipt = Vault::shred_slot(inout slab, sink first);
+            return false;
+        },
+    };
+    let mut ok = occurrences(in first_masked.as_slice()) == Option::Some(1);
+    ok = occurrences(in second_masked.as_slice()) == Option::Some(1) && ok;
+    ok = Vault::shred_slot(inout slab, sink first).verified_zero && ok;
+    ok = none_in(in first_masked) && ok;
+    ok = some_in(in second_masked) && ok;
+    ok = Vault::shred_slot(inout slab, sink second).verified_zero && ok;
+    none_in(in second_masked) && ok
+}
+
+fn scenario_5() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let mut slab = match slab_new(SLAB_PLACES, KEY_BYTES, LockPolicy::BestEffort) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let ok = one_of_two(inout slab);
+    Vault::shred_slab(sink slab).verified_zero && ok
+}
+
+// A sealer made from a slab's key seals, and no copy of the key is left once
+// the sealer is retired and the key shredded.
+fn slab_sealer(inout slab: SecretSlab, alg: AeadKind) -> bool
+    eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let masked = masked_key();
+    let key = match slab_key_of(inout slab, in masked) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let ok = match sealer_new_from_slab(in slab, in key, alg, 0, RECORD_LIMIT) {
+        Result::Ok(sealer) => {
+            let mut sealer = sealer;
+            let sealed = seal_once(inout sealer);
+            sealer.retire().verified_zero && sealed
+        },
+        Result::Err(_) => false,
+    };
+    let held = some_in(in masked);
+    let shredded = Vault::shred_slot(inout slab, sink key).verified_zero;
+    none_in(in masked) && ok && held && shredded
+}
+
+fn scenario_6() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let mut slab = match slab_new(1, KEY_BYTES, LockPolicy::BestEffort) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let aes = slab_sealer(inout slab, AeadKind::VaultAes256Gcm);
+    let chacha = slab_sealer(inout slab, AeadKind::VaultChaCha20Poly1305);
+    Vault::shred_slab(sink slab).verified_zero && aes && chacha
+}
+
 fn scenario(n: u64) -> u64 eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
     let passed = if n == 1 {
         scenario_1()
@@ -281,17 +361,21 @@ fn scenario(n: u64) -> u64 eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]
         scenario_2()
     } else if n == 3 {
         scenario_3()
+    } else if n == 5 {
+        scenario_5()
+    } else if n == 6 {
+        scenario_6()
     } else {
         scenario_4()
     };
     if passed { 1 } else { 0 }
 }
 
-// The value the golden lists for scenario `n`, or 99 when it lists none. A line is the scenario's
+// The value the golden lists for scenario `n`, or `None` when it lists none. A line is the scenario's
 // number, a space and the value.
-fn wanted(n: u64) -> u64 {
+fn wanted(n: u64) -> Option[u64] {
     let text = golden().as_bytes();
-    let mut found: u64 = NO_SCENARIO;
+    let mut found: Option[u64] = Option::None;
     let mut line_start: u64 = 0;
     for i in 0..text.len() {
         if text.try_get(i).unwrap_or(NEWLINE) == NEWLINE {
@@ -309,7 +393,7 @@ fn wanted(n: u64) -> u64 {
                 }
                 let value = text.try_get(i -% 1).unwrap_or(NEWLINE);
                 if num == n {
-                    found = wrapping_u64(value -% DIGIT_0);
+                    found = Option::Some(wrapping_u64(value -% DIGIT_0));
                 }
             }
             line_start = i +% 1;
@@ -322,7 +406,7 @@ fn wanted(n: u64) -> u64 {
 pub fn main() -> u64 eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
     let mut failed: u64 = 0;
     for n in 1..(SCENARIOS +% 1) {
-        if scenario(n) != wanted(n) {
+        if Option::Some(scenario(n)) != wanted(n) {
             failed = failed | wrapping_shl_u64(1, wrapping_u32(n -% 1));
         }
     }

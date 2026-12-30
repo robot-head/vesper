@@ -68,15 +68,15 @@ const SCHEMA_VERSION: u64 = 1;
 const BASIS: Str = "content_identity";
 const SCOPE_OBJECT_ONLY: Str = "object_only";
 
-// The operation of a command, as the codes below.
-const OP_NONE: u8 = 0;
-const OP_PUT_BLOB: u8 = 1;
-const OP_PUT_TREE: u8 = 2;
-const OP_VERIFY: u8 = 3;
-const OP_MATERIALIZE: u8 = 4;
+// The operation of a command.
+copy enum CasOperation {
+    CasPutBlob,
+    CasPutTree,
+    CasVerify,
+    CasMaterialize,
+}
 
 // `--domain`, as the store's tags.
-const TAG_NONE: u8 = 0;
 const TAG_SOURCE: u8 = 1;
 const TAG_INTERFACE: u8 = 2;
 const TAG_ARTIFACT: u8 = 3;
@@ -106,10 +106,10 @@ const DOT: u8 = 46;
 // The command line: the flags and the paths or identities that are not
 // flags.
 struct Options {
-    operation: u8,
+    operation: CasOperation,
     store: ChunkSeq[u8],
     has_store: bool,
-    domain: u8,
+    domain: Option[u8],
     copy: bool,
     json: bool,
     positional: ChunkSeq[u8],
@@ -153,15 +153,26 @@ fn positional(in o: Options, i: u64) -> ChunkSeq[u8] {
     r#out
 }
 
-fn operation_name(op: u8) -> Str {
-    if op == OP_PUT_BLOB {
-        OPERATION_PUT_BLOB
-    } else if op == OP_PUT_TREE {
-        OPERATION_PUT_TREE
-    } else if op == OP_VERIFY {
-        OPERATION_VERIFY
+fn operation_name(op: CasOperation) -> Str {
+    match op {
+        CasOperation::CasPutBlob => OPERATION_PUT_BLOB,
+        CasOperation::CasPutTree => OPERATION_PUT_TREE,
+        CasOperation::CasVerify => OPERATION_VERIFY,
+        CasOperation::CasMaterialize => OPERATION_MATERIALIZE,
+    }
+}
+
+fn operation_of(in name: Slice[u8]) -> Option[CasOperation] {
+    if is(in name, OPERATION_PUT_BLOB) {
+        Option::Some(CasOperation::CasPutBlob)
+    } else if is(in name, OPERATION_PUT_TREE) {
+        Option::Some(CasOperation::CasPutTree)
+    } else if is(in name, OPERATION_VERIFY) {
+        Option::Some(CasOperation::CasVerify)
+    } else if is(in name, OPERATION_MATERIALIZE) {
+        Option::Some(CasOperation::CasMaterialize)
     } else {
-        OPERATION_MATERIALIZE
+        Option::None
     }
 }
 
@@ -202,7 +213,7 @@ fn parse(
                 continue;
             }
             if is(in arg.as_slice(), FLAG_DOMAIN) {
-                if o.domain != TAG_NONE {
+                if o.domain != Option::None {
                     return fail_with(inout o, in "--domain may only be supplied once");
                 }
                 let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -212,11 +223,11 @@ fn parse(
                     i = i +% 1;
                 }
                 if is(in value.as_slice(), DOMAIN_SOURCE) {
-                    o.domain = TAG_SOURCE;
+                    o.domain = Option::Some(TAG_SOURCE);
                 } else if is(in value.as_slice(), DOMAIN_INTERFACE) {
-                    o.domain = TAG_INTERFACE;
+                    o.domain = Option::Some(TAG_INTERFACE);
                 } else if is(in value.as_slice(), DOMAIN_ARTIFACT) {
-                    o.domain = TAG_ARTIFACT;
+                    o.domain = Option::Some(TAG_ARTIFACT);
                 } else {
                     return fail_with(inout o, in "--domain requires source, interface or artifact");
                 }
@@ -528,9 +539,10 @@ fn layout_path(in store: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 // Ingest `path` (`put-blob`: a file; `put-tree`: a directory).
-fn ingest(in o: Options, in root: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+fn ingest(in o: Options, in root: Slice[u8], domain: u8) -> u64
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
     let path = positional(in o, 0);
-    if o.operation == OP_PUT_TREE {
+    if o.operation == CasOperation::CasPutTree {
         let mut err: u64 = 0;
         let source = cfs_canonicalize(in path.as_slice(), inout err);
         if err != 0 {
@@ -542,10 +554,10 @@ fn ingest(in o: Options, in root: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[CasSys]
             return failed_text(in "CAS store must be outside the directory being ingested");
         }
     }
-    let reply = if o.operation == OP_PUT_BLOB {
-        store_put_file(in root, true, o.domain, in path.as_slice())
+    let reply = if o.operation == CasOperation::CasPutBlob {
+        store_put_file(in root, true, domain, in path.as_slice())
     } else {
-        store_ingest_dir(in root, true, o.domain, in path.as_slice())
+        store_ingest_dir(in root, true, domain, in path.as_slice())
     };
     if !is_ok(in reply.as_slice()) {
         return failed_reply(in reply.as_slice());
@@ -633,38 +645,31 @@ fn materialize(in o: Options, in root: Slice[u8], in id: Slice[u8]) -> u64
 }
 
 fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let mut first: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if argument_count(in args) != 0 {
+        let word = argument(in args, 0);
+        first.extend(in word.as_slice());
+    }
+    if is(in first.as_slice(), FLAG_HELP_LONG) || is(in first.as_slice(), FLAG_HELP_SHORT) {
+        return finish(in HELP.as_bytes());
+    }
+    let Option::Some(operation) = operation_of(in first.as_slice()) else {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put_text(inout message, in EXPECTED_OPERATION);
+        put_text(inout message, in HELP);
+        return failed(in message.as_slice());
+    };
     let mut o = Options {
-        operation: OP_NONE,
+        operation,
         store: ChunkSeq::new[u8](),
         has_store: false,
-        domain: TAG_NONE,
+        domain: Option::None,
         copy: false,
         json: false,
         positional: ChunkSeq::new[u8](),
         ends: ChunkSeq::new[u64](),
         error: ChunkSeq::new[u8](),
     };
-    if argument_count(in args) != 0 {
-        let first = argument(in args, 0);
-        if is(in first.as_slice(), FLAG_HELP_LONG) || is(in first.as_slice(), FLAG_HELP_SHORT) {
-            return finish(in HELP.as_bytes());
-        }
-        if is(in first.as_slice(), OPERATION_PUT_BLOB) {
-            o.operation = OP_PUT_BLOB;
-        } else if is(in first.as_slice(), OPERATION_PUT_TREE) {
-            o.operation = OP_PUT_TREE;
-        } else if is(in first.as_slice(), OPERATION_VERIFY) {
-            o.operation = OP_VERIFY;
-        } else if is(in first.as_slice(), OPERATION_MATERIALIZE) {
-            o.operation = OP_MATERIALIZE;
-        }
-    }
-    if o.operation == OP_NONE {
-        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_text(inout message, in EXPECTED_OPERATION);
-        put_text(inout message, in HELP);
-        return failed(in message.as_slice());
-    }
     let parsed = parse(in args, inout o);
     if parsed == PARSED_HELP {
         return finish(in HELP.as_bytes());
@@ -675,15 +680,16 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
     if !o.has_store {
         return failed_text(in "cas requires --store <directory>");
     }
-    let ingestion = o.operation == OP_PUT_BLOB || o.operation == OP_PUT_TREE;
-    if (o.domain != TAG_NONE) != ingestion {
+    let ingestion = o.operation == CasOperation::CasPutBlob
+        || o.operation == CasOperation::CasPutTree;
+    if (o.domain != Option::None) != ingestion {
         return failed_text(in "--domain is required for ingestion and only valid for ingestion");
     }
-    if o.copy && o.operation != OP_MATERIALIZE {
+    if o.copy && o.operation != CasOperation::CasMaterialize {
         return failed_text(in "--copy requires materialize");
     }
     let mut wanted: u64 = 1;
-    if o.operation == OP_MATERIALIZE {
+    if o.operation == CasOperation::CasMaterialize {
         wanted = 2;
     }
     if o.ends.len() != wanted {
@@ -701,7 +707,7 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
             push_debug(inout message, in text.as_slice());
             return failed(in message.as_slice());
         }
-        if o.operation == OP_MATERIALIZE && byte(in id.as_slice(), 1) != KIND_TREE {
+        if o.operation == CasOperation::CasMaterialize && byte(in id.as_slice(), 1) != KIND_TREE {
             return failed_text(in "cas materialize requires a tree identity");
         }
         let layout = layout_path(in o.store.as_slice());
@@ -716,10 +722,10 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
         return failed_reply(in opened.as_slice());
     }
     let root = opened[0..(opened.len() -% 1)];
-    if ingestion {
-        return ingest(in o, in root);
+    if let Option::Some(domain) = o.domain {
+        return ingest(in o, in root, domain);
     }
-    if o.operation == OP_VERIFY {
+    if o.operation == CasOperation::CasVerify {
         return verify(in o, in root, in id.as_slice());
     }
     materialize(in o, in root, in id.as_slice())

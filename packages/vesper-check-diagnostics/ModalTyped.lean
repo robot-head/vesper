@@ -152,8 +152,8 @@ theorem field_bits (k : ScopeResume) (empty : list_len lists missing = 0) :
 
 theorem graph_projection (q : QueryTables) (adts : Array AdtNode)
     (variants : Array VariantNode) (fields : Array FieldNode) (owner : Value)
-    (key : UInt32) (cut : ValueFieldResume) (k : ValueVariantResume)
-    (rest : ValueAdtResume) (scope : ScopeResume) (project : ProjectionResume)
+    (key : UInt32) (cut : FieldResume) (k : VariantResume)
+    (rest : AdtResume) (index : NameTables) (tables : index.Holds adts) (scope : ScopeResume) (project : ProjectionResume)
     (binder : BinderResume) (fits : adts.size < 2 ^ 64)
     (empty : list_len q.lists q.missing = 0) (axis : Axis)
     (root : UInt32) (layers : List Mark)
@@ -165,7 +165,7 @@ theorem graph_projection (q : QueryTables) (adts : Array AdtNode)
       let decode := markRun q (d + extra) a
       let make := fun i => queriedType q.lists q.pool q.missing rows graph occurs i
         q.types capsule peel decode scope
-      let read := fun o f => fieldValueExec adts variants fields q.lists q.pool q.missing o f
+      let read := fun o f => fieldValueExec adts variants fields q.lists q.pool index q.missing o f
         make decode cut k rest
       has (projectionExec q.missing rows q.types q.lists q.pool peel occurs make
         (facts graph q.missing) owner read (fun o => binderExec adts q.missing o binder)
@@ -174,8 +174,8 @@ theorem graph_projection (q : QueryTables) (adts : Array AdtNode)
   refine ⟨d, ?_⟩
   intro extra b a peel decode make read
   apply projection_restriction
-  have init := field_initialization adts variants fields q.lists q.pool q.missing owner.name key
-    make decode cut k rest 0 fits
+  have init := field_initialization adts variants fields q.lists q.pool index q.missing owner.name key
+    make decode cut k rest 0 fits tables
   dsimp only at init
   rw [found] at init
   unfold read

@@ -64,6 +64,7 @@ pub use self::recovery::{
     recovery_gate,
 };
 use @vesper-std/sugar::guard;
+use self::declared::{definition_target, member_cursor, receiver_type};
 use self::hover::{Facts, callout_answer, fact_function, fact_param, facts_new, hover_answer};
 use self::lint_preflight::lint_preflight;
 use self::nav::{
@@ -78,6 +79,8 @@ use self::nav::{
     MAX_DOCUMENTS,
     MAX_QUERY_BYTES,
     MAX_URI_BYTES,
+    PACKED_END_MASK,
+    PACKED_START_SHIFT,
     cursor,
     decl_count,
     decl_kind,
@@ -91,6 +94,7 @@ use self::nav::{
     ix_err,
     ix_span_err,
     node_target,
+    outline_new,
     put_error,
     put_name_string,
     put_source_range,
@@ -307,7 +311,7 @@ pub fn document_symbols_json(
         return false;
     };
     let limits = default_index_limits();
-    let mut index = index_new(sink src_s, in limits);
+    let mut index = outline_new(sink src_s, in limits);
     let mut err_code: u64 = ERR_NONE;
     let mut err_span = SpanError::InvalidLimits;
     symbols_json_body(
@@ -332,7 +336,7 @@ pub fn lsp_document_symbols(in input: Str) -> ChunkSeq[u64] {
     let src_len = word(in bytes, inout reader);
     let uri = text_at(in bytes, reader.pos, uri_len);
     let src = text_at(in bytes, reader.pos +% uri_len, src_len);
-    let mut index = index_new(sink src, in limits);
+    let mut index = outline_new(sink src, in limits);
     let mut r#out = ChunkSeq::new[u8]();
     symbols_answer(inout r#out, inout index, in uri, hierarchical);
     pack(sink r#out)
@@ -386,7 +390,7 @@ fn definition_answer(
         put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
         return;
     }
-    let mut target = node_target(in index, at);
+    let mut target = definition_target(in index, at);
     if target == 0 {
         if !in_doc_comment(in index, at) {
             put(inout r#out, in "Rnull");
@@ -423,7 +427,12 @@ fn definition_answer(
 fn put_location(inout r#out: ChunkSeq[u8], inout index: Ix, span: u64, in uri: Str) -> bool {
     let mark = r#out.len();
     put(inout r#out, in "{\"range\":");
-    if !put_source_range(inout r#out, inout index, span >> 32, span & 4294967295) {
+    if !put_source_range(
+        inout r#out,
+        inout index,
+        wrapping_shr_u64(span, PACKED_START_SHIFT),
+        span & PACKED_END_MASK,
+    ) {
         r#out.truncate(mark);
         return false;
     }
@@ -467,8 +476,13 @@ pub fn definition_json(
     if !cursor(inout index, line, character, inout at) {
         return false;
     }
-    let mut target = node_target(in index, at);
+    let mut target = definition_target(in index, at);
     if target == 0 {
+        // A field or method takes the receiver's type, which the server's
+        // session finds.
+        if member_cursor(in index, at) {
+            return false;
+        }
         if !in_doc_comment(in index, at) {
             put(inout r#out, in "null");
             return true;
@@ -507,7 +521,7 @@ pub fn definition_start(in src: Slice[u8], line: u32, character: u32) -> Option[
     if target == 0 {
         return Option::None;
     }
-    Option::Some((target -% 1) >> 32)
+    Option::Some(wrapping_shr_u64(target -% 1, PACKED_START_SHIFT))
 }
 
 // The error `textDocument/definition` answers for a cursor of a checked
@@ -542,7 +556,7 @@ pub fn definition_error(
         put_error(inout r#out, ix_err(in index), ix_span_err(in index));
         return true;
     }
-    if node_target(in index, at) != 0 || !in_doc_comment(in index, at) {
+    if definition_target(in index, at) != 0 || !in_doc_comment(in index, at) {
         return false;
     }
     let facts = facts_from_source(in index);
@@ -661,7 +675,7 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
         if !uri_ok(in uri) {
             return plain_error(ERR_URI_BYTES);
         }
-        let mut index = index_new(sink src, in limits);
+        let mut index = outline_new(sink src, in limits);
         if ix_err(in index) != ERR_NONE {
             return error(ix_err(in index), ix_span_err(in index));
         }
@@ -718,6 +732,9 @@ pub fn workspace_symbol_docs_ok(n: u64) -> bool {
     n <= MAX_DOCUMENTS
 }
 
+// Appends the symbols of one document that match `query`. A document that
+// cannot be indexed adds none, so it does not cost the others theirs. False
+// when the reply is over its limits.
 pub fn workspace_symbols_doc(
     in uri: Slice[u8],
     in src: Slice[u8],
@@ -728,18 +745,18 @@ pub fn workspace_symbols_doc(
     inout r#out: ChunkSeq[u8],
 ) -> bool {
     guard let Option::Some(uri_s) = String::from_utf8(in uri) else {
-        return false;
+        return true;
     };
     if !uri_ok(in uri_s) {
-        return false;
+        return true;
     }
     guard let Option::Some(src_s) = String::from_utf8(in src) else {
-        return false;
+        return true;
     };
     let limits = default_index_limits();
-    let mut index = index_new(sink src_s, in limits);
+    let mut index = outline_new(sink src_s, in limits);
     if ix_err(in index) != ERR_NONE {
-        return false;
+        return true;
     }
     for i in 0..decl_count(in index) {
         if !ix_contains(in index, i, in query) {
@@ -854,6 +871,39 @@ pub fn lsp_hovers(in input: Str) -> ChunkSeq[u64] {
 // result type and parameter count; per parameter its span, name symbol and
 // type) over the document text `src`, at `line` and `character`. The answer
 // (`R<json>`, `Rnull` or `E<error>`) is appended to `result`.
+// Resolve a Codex hover to its declaration, using the same navigation
+// index and documentation-link fallback as go to definition.
+fn hover_declaration(inout index: Ix, line: u32, character: u32) -> Option[u64] {
+    let mut at = 0u64;
+    if !cursor(inout index, line, character, inout at) {
+        return Option::None;
+    }
+    let mut target = node_target(in index, at);
+    if target == 0 && in_doc_comment(in index, at) {
+        let facts = facts_from_source(in index);
+        let mut err = ERR_NONE;
+        target = doc_target(in index, in facts, at, inout err);
+        if target == 0 || target == NOT_FOUND_TARGET {
+            return Option::None;
+        }
+    }
+    let offset = if target == 0 {
+        at
+    } else {
+        (target -% 1) >> TARGET_START_SHIFT
+    };
+    for i in 0..decl_count(in index) {
+        let (start, end) = decl_selection(in index, i);
+        if start <= offset && offset < end {
+            let (begin, _) = decl_span(in index, i);
+            return Option::Some(begin);
+        }
+    }
+    Option::None
+}
+
+const TARGET_START_SHIFT: u32 = 32;
+
 pub fn hover_session(
     sink src: String,
     sink ctx: Ctx,
@@ -868,6 +918,7 @@ pub fn hover_session(
     in param_ty: ChunkSeq[u32],
     line: u32,
     character: u32,
+    inout declaration: Option[u64],
     inout result: ChunkSeq[u8],
 ) -> u64 {
     let mut facts = facts_new(sink ctx);
@@ -875,10 +926,10 @@ pub fn hover_session(
     for i in 0..fn_name.len() {
         fact_function(
             inout facts,
-            fn_name.try_get(i).unwrap_or(4294967295),
+            fn_name.try_get(i).unwrap_or(MISSING_ID),
             fn_start.try_get(i).unwrap_or(0),
             fn_end.try_get(i).unwrap_or(0),
-            fn_result.try_get(i).unwrap_or(4294967295),
+            fn_result.try_get(i).unwrap_or(MISSING_ID),
         );
         for j in 0..fn_param_count.try_get(i).unwrap_or(0) {
             let at = next +% j;
@@ -886,8 +937,8 @@ pub fn hover_session(
                 inout facts,
                 param_start.try_get(at).unwrap_or(0),
                 param_end.try_get(at).unwrap_or(0),
-                param_name.try_get(at).unwrap_or(4294967295),
-                param_ty.try_get(at).unwrap_or(4294967295),
+                param_name.try_get(at).unwrap_or(MISSING_ID),
+                param_ty.try_get(at).unwrap_or(MISSING_ID),
             );
         }
         next = next +% fn_param_count.try_get(i).unwrap_or(0);
@@ -896,8 +947,72 @@ pub fn hover_session(
     let code = hover_answer(inout result, inout index, inout facts, line, character);
     if code != ERR_NONE {
         put_error_answer(inout result, code, ix_span_err(in index));
+    } else {
+        declaration = hover_declaration(inout index, line, character);
     }
     code
+}
+
+// Whether the cursor at `line` and `character` of `src` names a field or method:
+// a name after a `.`.
+pub fn member_position(in src: Slice[u8], line: u32, character: u32) -> bool {
+    guard let Option::Some(src_s) = String::from_utf8(in src) else {
+        return false;
+    };
+    let mut index = index_new(sink src_s, in default_index_limits());
+    let mut at: u64 = 0;
+    ix_err(in index) == ERR_NONE
+        && cursor(inout index, line, character, inout at)
+        && member_cursor(in index, at)
+}
+
+// The type of the receiver at a `member_position`, over the facts of
+// `hover_session`: its name is appended to `result`, which stays as it is when
+// the checker recorded none.
+pub fn receiver_type_session(
+    sink src: String,
+    sink ctx: Ctx,
+    in fn_name: ChunkSeq[u32],
+    in fn_start: ChunkSeq[u64],
+    in fn_end: ChunkSeq[u64],
+    in fn_result: ChunkSeq[u32],
+    in fn_param_count: ChunkSeq[u64],
+    in param_start: ChunkSeq[u64],
+    in param_end: ChunkSeq[u64],
+    in param_name: ChunkSeq[u32],
+    in param_ty: ChunkSeq[u32],
+    line: u32,
+    character: u32,
+    inout result: ChunkSeq[u8],
+) {
+    let mut index = index_new(sink src, in default_index_limits());
+    let mut at: u64 = 0;
+    if ix_err(in index) != ERR_NONE || !cursor(inout index, line, character, inout at) {
+        return;
+    }
+    let mut facts = facts_new(sink ctx);
+    let mut next: u64 = 0;
+    for i in 0..fn_name.len() {
+        fact_function(
+            inout facts,
+            fn_name.try_get(i).unwrap_or(MISSING_ID),
+            fn_start.try_get(i).unwrap_or(0),
+            fn_end.try_get(i).unwrap_or(0),
+            fn_result.try_get(i).unwrap_or(MISSING_ID),
+        );
+        for j in 0..fn_param_count.try_get(i).unwrap_or(0) {
+            let param = next +% j;
+            fact_param(
+                inout facts,
+                param_start.try_get(param).unwrap_or(0),
+                param_end.try_get(param).unwrap_or(0),
+                param_name.try_get(param).unwrap_or(MISSING_ID),
+                param_ty.try_get(param).unwrap_or(MISSING_ID),
+            );
+        }
+        next = next +% fn_param_count.try_get(i).unwrap_or(0);
+    }
+    let _ = receiver_type(in index, in facts, at, inout result);
 }
 
 // The callout answers of `vesper tool-facts shot` (`callout_answer`) for the
@@ -1178,4 +1293,49 @@ pub fn lsp_selection_refusal(
     let start = Position { line: start_line, character: start_character };
     let end = Position { line: end_line, character: end_character };
     selection_refusal(in src, default_index_limits(), start, end, inout r#out)
+}
+
+test {
+    // How many symbols of kind `kind` the outline of `text` lists.
+    fn outlined(in text: Str, in kind: Str) -> u64 {
+        let mut json = ChunkSeq::new[u8]();
+        let uri = "file:///a.ves".as_bytes();
+        if !document_symbols_json(in uri, in text.as_bytes(), true, inout json) {
+            return 0;
+        }
+        let needle = kind.as_bytes();
+        let mut count: u64 = 0;
+        for i in 0..json.len() {
+            if i +% needle.len() <= json.len() && json[i..(i +% needle.len())].eq(in needle) {
+                count = count +% 1;
+            }
+        }
+        count
+    }
+
+    fn test_outline_reads_raw_identifiers() -> bool {
+        let source = "fn r#match(r#in: u64) -> u64 {\n    let mut r#out = r#in;\n    r#out\n}\nfn plain() {}\n";
+        outlined(in source, in "\"kind\":12,") == 2
+            && outlined(in source, in "\"name\":\"match\"") == 1
+    }
+
+    fn test_outline_reads_no_body() -> bool {
+        // A chain nests deeper than the walk of a body goes.
+        let source = "fn all(a: bool) -> bool {\n    a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a && a\n}\n";
+        outlined(in source, in "\"kind\":12,") == 1
+    }
+
+    fn test_outline_reads_a_long_guard_block() -> bool {
+        let source = "fn first(x: Option[u64]) {\n    guard let Option::Some(v) = x else {\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        g(o);\n        return;\n    };\n}\n";
+        outlined(in source, in "\"kind\":12,") == 1
+    }
+
+    fn test_index_reads_let_else() -> bool {
+        let source = "fn first(x: Option[u64]) -> u64 {\n    let Option::Some(v) = x else {\n        return 0;\n    };\n    v\n}\n";
+        guard let Option::Some(src) = String::from_utf8(in source.as_bytes()) else {
+            return false;
+        };
+        let index = index_new(sink src, in default_index_limits());
+        ix_err(in index) == ERR_NONE
+    }
 }

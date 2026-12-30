@@ -1,7 +1,16 @@
 """Exercise integer formatting and test-plan encoding without temporary buffers."""
 
+load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/process.axl", "capture", "root_path", "scratch_dir")
 
+_PLAN_MANIFEST = """[package]
+name = "@vesper/plan-spec"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+"@vesper-std/fmt" = { version = "^0.1", path = "%s" }
+"""
 _WORD_BITS = 64
 _MODULUS = 1 << _WORD_BITS
 _WORD_MASK = _MODULUS - 1
@@ -141,7 +150,7 @@ def _plan(ctx, cli, work):
     start = source.index("        let code = next_text(inout c);")
     end = source.index("\n    }", start)
     code += "\nfn write_spec(inout c: Cursor, inout specs: ChunkSeq[u8]) {\n" + source[start:end] + "\n}\n"
-    lines = [code]
+    lines = ["use @vesper-std/fmt::fmt;", code]
     main = ["fn main() -> u64 {"]
     fields = ["primary", "", "a message"]
     for mask in range(1 << len(fields)):
@@ -178,9 +187,13 @@ def _plan(ctx, cli, work):
         main.append("    if !check%d() { return %d; }" % (mask, mask + 1))
     lines += main
     lines.append("    0u64\n}")
-    path = work + "/spec.ves"
-    ctx.std.fs.write(path, "\n".join(lines) + "\n")
-    result = capture(ctx, cli, ["run", path], work).strip()
+    # The plan writer uses the `fmt` sugar, which needs a package with that dependency.
+    package = work + "/plan-spec"
+    ctx.std.fs.create_dir_all(package + "/src")
+    fmt_path = ctx.std.env.current_dir() + "/packages/vesper-std/fmt"
+    ctx.std.fs.write(package + "/Loom.toml", _PLAN_MANIFEST % fmt_path)
+    ctx.std.fs.write(package + "/src/lib.ves", "\n".join(lines) + "\n")
+    result = capture(ctx, cli, ["run", package], work).strip()
     if result != "0":
         fail("test plan encoding mismatch for mask %d" % (int(result) - 1))
 
@@ -242,9 +255,10 @@ def _sets(ctx, cli, work):
 
 def _run(ctx):
     args = ctx.args.tool_args
-    if len(args) != 1:
-        fail("pass the native vesper executable")
-    cli = root_path(ctx.std.env.current_dir(), args[0])
+    if len(args) > 1:
+        fail("pass at most one native vesper executable")
+    root = ctx.std.env.current_dir()
+    cli = root_path(root, args[0]) if args else executable(ctx, root, VESPER)
     work = scratch_dir(ctx, "allocation-formatting-")
     _wide(ctx, cli, work)
     _narrow(ctx, cli, work)
@@ -260,5 +274,5 @@ test_allocation_repairs = task(
     group = ["ci"],
     summary = "Compare integer formatters with host text and verify test plan encoding",
     implementation = _run,
-    args = {"tool_args": args.trailing_var_args(description = "Native vesper executable")},
+    args = {"tool_args": args.trailing_var_args(description = "Native vesper executable (default: build it)")},
 )

@@ -58,7 +58,9 @@ use @vesper/ast::{
     expr_at,
     find_local_trait_node,
     generic_default_effects,
+    generic_default_type,
     is_assoc_eq_type,
+    is_private_method,
     list_at,
     list_len,
     lit_at,
@@ -77,7 +79,8 @@ use @vesper/check-collect::{
     Norm,
     Srcs,
     checked_collected_of,
-    collected_of,
+    collected,
+    collected_owned,
     entry_at,
     generator_stream_conformance,
     key_text,
@@ -110,17 +113,20 @@ use @vesper/check-data::names::{
 use @vesper/check-data::util::{
     MATCH_INOUT_COUNT_BIT,
     WorkVectors,
+    push_decimal_text,
     put_text_words,
     return_vector,
     take_vector,
     work_vectors,
 };
-use @vesper/check-data::world::mode_word;
+use @vesper/check-data::world::{generic_word, mode_word};
 use self::closures::closure_free;
 
 const NONE64: u64 = 18446744073709551615;
 // Bit flags on a function signature's effectful word in `tail_section`.
 const FN_SIG_CONSTANT: u64 = 2;
+// A method private to its package.
+const FN_SIG_PRIVATE: u64 = 4;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_OTHER: u64 = 0;
@@ -296,8 +302,9 @@ const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const WRITE_PREFIX_LEN: u64 = 2;
 const COLON: u8 = 58;
-const DIGIT_ZERO: u64 = 48;
-const DECIMAL: u64 = 10;
+const PACKAGE_SEPARATOR: Str = "__";
+const PACKAGED_FRAME: Str = "_1generator_1frame_1";
+const PACKAGED_METHOD_FRAME: Str = "_1generator_1method_1frame_1";
 
 // ---------------------------------------------------------------- the encoder
 
@@ -361,13 +368,6 @@ fn opt_ast_name(inout e.{names}: Enc, in a: Ast, sym: u32) -> u64 {
     } else {
         ast_name(inout e, in a, sym) +% 1
     }
-}
-
-fn push_decimal(inout key: String, v: u64) {
-    if v >= DECIMAL {
-        push_decimal(inout key, v / DECIMAL);
-    }
-    let ok = key.push_char(wrapping_u32(DIGIT_ZERO +% (v % DECIMAL)));
 }
 
 // The index of the type whose words are `words` (its parts already
@@ -459,7 +459,7 @@ fn capability_row(
     label.push_str(in "$fncap:");
     label.push_str(in nm.key.as_str());
     let ok = label.push_char(widen_u32(COLON));
-    push_decimal(inout label, widen_u64(index));
+    push_decimal_text(inout label, widen_u64(index));
     let mut words = take_vector[u64](inout e.vectors.words);
     words.push(TY_ROW);
     words.push(1);
@@ -880,6 +880,31 @@ fn param_words(
     r#out.push(widen_u64(p.end +% shift));
 }
 
+// A function generic can have a default type or a default effect
+// row. Both use the type table used for explicit call arguments.
+fn function_generics(inout e: Enc, in a: Ast, list: u32, in nm: Norm, inout words: ChunkSeq[u64]) {
+    if a.generic_defaults.is_empty() && a.generic_type_defaults.is_empty() {
+        generics(inout e, in a, list, inout words);
+        return;
+    }
+    for i in 0..list_len(in a, list) {
+        let id = list_at(in a, list, i);
+        let g = generic_node(in a, id);
+        let value = generic_default_type(in a, id);
+        let effects = generic_default_effects(in a, id);
+        let fallback = if g.row && effects != none() {
+            Option::Some(declaration_row_type(inout e, in a, effects))
+        } else if !g.row && value != none() {
+            Option::Some(ty(inout e, in a, value, in nm))
+        } else {
+            Option::None
+        };
+        words.push(ast_name(inout e, in a, g.name));
+        words.push(generic_word(g.bound, fallback));
+        words.push(flag(g.row));
+    }
+}
+
 // One function of the table: name, generics (an `impl` block's first),
 // parameters, result, effects, the result again (no inferred results
 // yet).
@@ -904,9 +929,9 @@ fn fn_words(
     }
     r#out.push(count);
     if x.imp != none() {
-        generics(inout e, in a, impl_node(in a, x.imp).generics, inout r#out);
+        function_generics(inout e, in a, impl_node(in a, x.imp).generics, in nm, inout r#out);
     }
-    generics(inout e, in a, n.generics, inout r#out);
+    function_generics(inout e, in a, n.generics, in nm, inout r#out);
     let k = list_len(in a, n.params);
     r#out.push(k);
     for i in 0..k {
@@ -922,14 +947,19 @@ fn fn_words(
     }
     let result = ty(inout e, in a, n.result, in nm);
     r#out.push(result);
+    let private: u64 = if x.imp != none() && is_private_method(in a, x.node) {
+        FN_SIG_PRIVATE
+    } else {
+        0
+    };
     if n.effects == none() {
-        r#out.push(0);
+        r#out.push(private);
         r#out.push(0);
         r#out.push(0);
     } else {
         let effs = effects_node(in a, n.effects);
         let m = list_len(in a, effs.instances);
-        r#out.push(flag(m > 0 || effs.tail != none()));
+        r#out.push(flag(m > 0 || effs.tail != none()) | private);
         r#out.push(m);
         for i in 0..m {
             let inst = effect_node(in a, list_at(in a, effs.instances, i));
@@ -1846,9 +1876,46 @@ fn const_body_entry(inout e: Enc, in s: Srcs, x: Entry, fip: bool, inout r#out: 
 // too, but nothing of the program is in them).
 fn generator_step(in key: Str) -> bool {
     let bytes = key.as_bytes();
-    (has_name_prefix(in bytes, in GENERATOR_FRAME_PREFIX)
-        || has_name_prefix(in bytes, in GENERATOR_OWNED_METHOD_FRAME_PREFIX))
-        && has_name_suffix(in bytes, in GENERATOR_STEP_SUFFIX)
+    if !has_name_suffix(in bytes, in GENERATOR_STEP_SUFFIX) {
+        return false;
+    }
+    if has_name_prefix(in bytes, in GENERATOR_FRAME_PREFIX)
+        || has_name_prefix(in bytes, in GENERATOR_OWNED_METHOD_FRAME_PREFIX)
+    {
+        return true;
+    }
+    // The package graph separates path components with __ and escapes
+    // each underscore in a component as _1. Match the final component
+    // only. A generator in a dependency shares its span with its glue
+    // just as a local generator does.
+    let end = bytes.len() -% GENERATOR_STEP_SUFFIX.len();
+    let separator = PACKAGE_SEPARATOR.as_bytes();
+    let mut local = 0;
+    let mut p = 0;
+    while p +% separator.len() <= end {
+        if bytes[p..p +% separator.len()].eq(in separator) {
+            p = p +% separator.len();
+            local = p;
+        } else {
+            p = p +% 1;
+        }
+    }
+    let part = bytes[local..end];
+    local != 0
+        && (has_name_prefix(in part, in PACKAGED_FRAME)
+            || has_name_prefix(in part, in PACKAGED_METHOD_FRAME))
+}
+
+test {
+    fn test_generator_in_dependency() -> bool {
+        generator_step(in "_generator_frame_items::next")
+            && generator_step(in "example__limits___1generator_1frame_1items::next")
+            && generator_step(in "example__limits__data___1generator_1method_1frame_1values::next")
+            && !generator_step(in "ordinary_generator_frame_items::next")
+            && !generator_step(in "example__limits___1generator_1frame_1items::reset")
+            && !generator_step(in "example__limits__items::next")
+            && !generator_step(in "example___1generator_1frame_1items__state::next")
+    }
 }
 
 fn has_name_suffix(in name: Slice[u8], in suffix: Str) -> bool {
@@ -2505,30 +2572,34 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
     Option::Some(())
 }
 
+// Both Pact streams use the normalized declarations. Collection takes
+// ownership of the copy and keeps it in w.s.module. It can filter function
+// items, which declaration_functions reads from the collected tables.
+// The traits, conformances, ADTs and effects read by declaration_tail stay
+// in module order.
+fn pact_world(in module: Ast) -> Collected {
+    let mut normalized = ast_clone_in_heap(in module);
+    if !module.traits.is_empty() || needs_model_brands(in module) {
+        saturate_trait_defaults(inout normalized);
+    }
+    collected_owned(sink normalized)
+}
+
 // The common context and declaration section read by @vesper/check-pact.
 // The caller supplies the frontend's prepared AST, after any builtin-trait
 // injection or function-object lowering. Encoding declarations does not
 // check function bodies or prove trait dispatch.
-fn encode_pact_declaration_words(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
-    let w = collected_of(in module);
+pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
+    let w = pact_world(in module);
     let mut e = enc_new(false, false, false, false);
     let mut r#out = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout r#out);
     r#out.push(name_of(inout e, in identity));
     declaration_functions(inout e, in w, inout r#out);
-    declaration_tail(inout e, in module, inout r#out)?;
+    declaration_tail(inout e, in w.s.module, inout r#out)?;
     finish(inout e, 0, inout r#out);
 
     Option::Some(r#out)
-}
-
-pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
-    if module.traits.is_empty() && !needs_model_brands(in module) {
-        return encode_pact_declaration_words(in module, in identity);
-    }
-    let mut normalized = ast_clone_in_heap(in module);
-    saturate_trait_defaults(inout normalized);
-    encode_pact_declaration_words(in normalized, in identity)
 }
 
 // `Frontend`'s session limits (`SolverConfig::default`) and the package
@@ -2631,28 +2702,47 @@ fn session_meta_words(
 // The input of a Pact session over `module` (`pact_words::session_input`):
 // the declaration section of `pact_declaration_input_words_of` followed by
 // the session metadata. `None` outside what the declaration encoder reads.
-fn encode_pact_session_words(in module: Ast) -> Option[ChunkSeq[u64]] {
-    let w = collected_of(in module);
-    let prelude = collected_of(in lower_source(in "").ast);
+pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
+    let w = pact_world(in module);
+    let prelude = collected(in "");
     let mut e = enc_new(false, false, false, false);
     let mut r#out = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout r#out);
     r#out.push(name_of(inout e, in STANDALONE_PACT_IDENTITY));
     declaration_functions(inout e, in w, inout r#out);
-    declaration_tail(inout e, in module, inout r#out)?;
+    declaration_tail(inout e, in w.s.module, inout r#out)?;
     session_meta_words(inout e, in w, in prelude, inout r#out);
     finish(inout e, 0, inout r#out);
 
     Option::Some(r#out)
 }
 
-pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
-    if module.traits.is_empty() && !needs_model_brands(in module) {
-        return encode_pact_session_words(in module);
+test {
+    fn test_collected_pact_tail_keeps_normalized_declarations() -> bool {
+        let source = "struct K { v: i64 } trait R { fn r(in self) -> i64; } model M: R for K { fn r(in self) -> i64 { self.v } } fn id(x: u64) -> u64 { x }";
+        let mut a = lower_source(in source).ast;
+        let world = pact_world(in a);
+        saturate_trait_defaults(inout a);
+        let mut first = enc_new(false, false, false, false);
+        let mut second = enc_new(false, false, false, false);
+        let mut before = ChunkSeq::new[u64]();
+        let mut after = ChunkSeq::new[u64]();
+        if declaration_tail(inout first, in a, inout before).is_none()
+            || declaration_tail(inout second, in world.s.module, inout after).is_none()
+            || a.traits.is_empty()
+            || a.confs.is_empty()
+            || before.is_empty()
+            || before.len() != after.len()
+        {
+            return false;
+        }
+        for i in 0..before.len() {
+            if before.try_get(i) != after.try_get(i) {
+                return false;
+            }
+        }
+        true
     }
-    let mut normalized = ast_clone_in_heap(in module);
-    saturate_trait_defaults(inout normalized);
-    encode_pact_session_words(in normalized)
 }
 
 // Standalone counterpart for a source whose traits are already explicit.

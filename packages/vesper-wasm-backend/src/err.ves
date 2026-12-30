@@ -17,7 +17,8 @@ pub const K_NOT_PORTED: u8 = 5;
 
 // Declines and Rust's text (#6639). `wasm_backend_module` (src/lib.ves) renders
 // Rust's text for every decline a checked program reaches; the rest print
-// `the Vesper backend cannot lower this program: <Kind> <Construct> at site N`.
+// `the Vesper backend cannot lower this program: <Kind> <Construct> at site N`,
+// with `in '<function>'` before the site when the refusal names one.
 // Reached and rendered: 194, 250 and 260 (float math intrinsics), 151 (an exit
 // through a handler that captures its continuation), the `IR operation unknown`
 // sequence operations (`sum_be16`, `eq_ignore_ascii_case`,
@@ -122,6 +123,12 @@ pub fn werr(kind: u8, construct: u8, site: u64) -> WErr {
 
 pub fn werr_syms(kind: u8, construct: u8, site: u64, fn_sym: u32, detail_sym: u32) -> WErr {
     WErr { kind, construct, site, fn_sym, detail_sym, scalar: 0 }
+}
+
+// `err`, naming `fn_sym` as its function when it names none.
+pub fn werr_in_function(err: WErr, fn_sym: u32) -> WErr {
+    let named = if err.fn_sym != 0 { err.fn_sym } else { fn_sym };
+    werr_scalar(err.kind, err.construct, err.site, named, err.detail_sym, err.scalar)
 }
 
 // `werr_syms` for a refusal that names the scalar `scalar` of its operand.
@@ -242,41 +249,47 @@ pub fn werr_construct_name(construct: u8) -> Str {
     }
 }
 
+const ASCII_BACKTICK: u8 = 96;
+const ASCII_SPACE: u8 = 32;
+const ASCII_CLOSE_PAREN: u8 = 41;
+
+// The name of `sym`, or its number when `names` does not have it.
+fn push_symbol(sym: u32, in names: Names, inout r#out: ChunkSeq[u8]) {
+    r#out.push(ASCII_BACKTICK);
+    if w(sym) < names.len() {
+        names.write(sym, inout r#out);
+    } else {
+        push_decimal(inout r#out, w(sym));
+    }
+    r#out.push(ASCII_BACKTICK);
+}
+
+// Says what the backend cannot build and in which function. The site is the
+// place in the backend that stopped, for a bug report.
 pub fn format_werr(in err: WErr, in names: Names, fallback_fn: u32, inout r#out: ChunkSeq[u8]) {
-    r#out.extend(in "WErr { kind=".as_bytes());
-    r#out.extend(in werr_kind_name(err.kind).as_bytes());
-    r#out.push(40);
-    push_decimal(inout r#out, widen_u64(err.kind));
-    r#out.extend(in "), ".as_bytes());
     if err.kind == K_UNSUPPORTED {
-        r#out.extend(in "construct=".as_bytes());
+        r#out.extend(in "unsupported ".as_bytes());
         r#out.extend(in werr_construct_name(err.construct).as_bytes());
     } else {
-        r#out.extend(in "detail=".as_bytes());
+        r#out.extend(in "internal error ".as_bytes());
+        r#out.extend(in werr_kind_name(err.kind).as_bytes());
+        r#out.extend(in ", detail ".as_bytes());
         push_decimal(inout r#out, widen_u64(err.construct));
     }
-    r#out.extend(in ", site=".as_bytes());
-    push_decimal(inout r#out, err.site);
+    if err.detail_sym != 0 {
+        r#out.push(ASCII_SPACE);
+        push_symbol(err.detail_sym, in names, inout r#out);
+    }
     let fn_sym = if err.fn_sym != 0 {
         err.fn_sym
     } else {
         fallback_fn
     };
     if fn_sym != 0 {
-        r#out.extend(in ", fn=".as_bytes());
-        if w(fn_sym) < names.len() {
-            names.write(fn_sym, inout r#out);
-        } else {
-            push_decimal(inout r#out, w(fn_sym));
-        }
+        r#out.extend(in " in ".as_bytes());
+        push_symbol(fn_sym, in names, inout r#out);
     }
-    if err.detail_sym != 0 {
-        r#out.extend(in ", sym=".as_bytes());
-        if w(err.detail_sym) < names.len() {
-            names.write(err.detail_sym, inout r#out);
-        } else {
-            push_decimal(inout r#out, w(err.detail_sym));
-        }
-    }
-    r#out.extend(in " }".as_bytes());
+    r#out.extend(in " (site ".as_bytes());
+    push_decimal(inout r#out, err.site);
+    r#out.push(ASCII_CLOSE_PAREN);
 }

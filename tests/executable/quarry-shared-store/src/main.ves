@@ -1,5 +1,6 @@
-// Threads insert and commit rows through one `SharedStore`. The exit status is
-// the number of the first check that does not hold, or 0.
+// Threads insert and commit rows through one `SharedStore`, then one thread
+// commits large transactions. The exit status is the number of the first check
+// that does not hold, or 0.
 use self::sys::store_threads::{pthread_create, pthread_join};
 use @vesper-std/sync::{Park, run_with_os_park};
 use @vesper/quarry-device::{device_of_sim, sim_new};
@@ -19,14 +20,18 @@ use @vesper/quarry-store::{
     limits_default,
     store_begin,
     store_commit,
+    store_create_index,
+    store_delete,
     store_execute_ddl,
     store_insert,
     store_open,
     store_scan,
+    store_update,
 };
 use @vesper/quarry-txn::{Cell, TAG_TEXT, TAG_U64};
 
 // The thread attributes: the defaults.
+@allow(adhoc_sentinel_protocol, reason = "a value the system or runtime call takes")
 const NO_ATTRIBUTES: u64 = 0;
 const WORKERS: u64 = 8;
 const COMMITS: u64 = 25;
@@ -46,6 +51,14 @@ const CHECK_COUNTED: u64 = 6;
 const CHECK_GROUPED: u64 = 7;
 const CHECK_RETURNED: u64 = 8;
 const CHECK_ROWS: u64 = 9;
+const CHECK_LARGE_COMMIT: u64 = 10;
+
+// Rows of the large transactions, each with a note long enough that a page
+// holds few of them: their commits read many pages.
+const LARGE_ROWS: u64 = 240;
+const LARGE_NOTE_BYTES: u64 = 1900;
+const INDEX: Str = "t_id";
+const INDEXED_COLUMN: Str = "id";
 
 struct Job {
     shared: SharedStore,
@@ -158,6 +171,108 @@ fn row_count(inout store: Store) -> u64 eff [Ffi[QuarryOs]] {
     count
 }
 
+fn large_cells(id: u64) -> ChunkSeq[Cell] {
+    let mut cells = ChunkSeq::new[Cell]();
+    cells.push(Cell { tag: TAG_U64, word: id, off: 0, len: 0 });
+    cells.push(Cell { tag: TAG_TEXT, word: 0, off: 0, len: LARGE_NOTE_BYTES });
+    cells
+}
+
+// One transaction inserts many rows, and a second updates half of them,
+// deletes a quarter and leaves a quarter. Each commit writes more rows than
+// the store reads one page at a time.
+fn large_commits_apply() -> bool eff [Ffi[QuarryOs]] {
+    let opened = store_open(sink device_of_sim(sink sim_new()), limits_default(), STORE_ID);
+    let Opened { store, ok, error: _, report: _ } = opened;
+    if !ok {
+        return false;
+    }
+    let mut store = store;
+    let Result::Ok(_) = store_execute_ddl(inout store, in CREATE_TABLE.as_bytes()) else {
+        return false;
+    };
+    let Result::Ok(_) = store_create_index(
+        inout store,
+        in INDEX,
+        in TABLE,
+        in INDEXED_COLUMN,
+    ) else {
+        return false;
+    };
+    let mut note = ChunkSeq::new[u8]();
+    note.resize(LARGE_NOTE_BYTES, 110);
+    let Result::Ok(first) = store_begin(inout store) else {
+        return false;
+    };
+    let mut first = first;
+    for i in 0..LARGE_ROWS {
+        let cells = large_cells(i);
+        let Result::Ok(_) = store_insert(
+            inout store,
+            in first,
+            in TABLE,
+            in cells.as_slice(),
+            in note.as_slice(),
+        ) else {
+            return false;
+        };
+    }
+    let Result::Ok(_) = store_commit(inout store, inout first) else {
+        return false;
+    };
+    let Result::Ok(second) = store_begin(inout store) else {
+        return false;
+    };
+    let mut second = second;
+    // Row ids start at 1. The expected sum is of the ids left afterwards.
+    let mut expected: u64 = 0;
+    for i in 0..LARGE_ROWS {
+        match i % 4 {
+            0 | 2 => {
+                let cells = large_cells(i +% LARGE_ROWS);
+                let Result::Ok(_) = store_update(
+                    inout store,
+                    in second,
+                    in TABLE,
+                    i +% 1,
+                    in cells.as_slice(),
+                    in note.as_slice(),
+                ) else {
+                    return false;
+                };
+                expected = expected +% i +% LARGE_ROWS;
+            },
+            1 => {
+                let Result::Ok(_) = store_delete(inout store, in second, in TABLE, i +% 1) else {
+                    return false;
+                };
+            },
+            _ => expected = expected +% i,
+        }
+    }
+    let Result::Ok(_) = store_commit(inout store, inout second) else {
+        return false;
+    };
+    let Result::Ok(read) = store_begin(inout store) else {
+        return false;
+    };
+    let mut read = read;
+    let Result::Ok(rows) = store_scan(inout store, in read, in TABLE) else {
+        return false;
+    };
+    let mut sum: u64 = 0;
+    for i in 0..rows.ids.len() {
+        let at = i *% rows.width;
+        match rows.cells.as_slice().try_get(at) {
+            Option::Some(cell) => sum = sum +% cell.word,
+            Option::None => return false,
+        }
+    }
+    let count = rows.ids.len();
+    let _ = store_commit(inout store, inout read);
+    count == LARGE_ROWS -% LARGE_ROWS / 4 && sum == expected
+}
+
 fn run() -> u64 eff [Ffi[QuarryOs], Ffi[StoreThreads], Park] {
     let opened = store_open(sink device_of_sim(sink sim_new()), limits_default(), STORE_ID);
     let Opened { store, ok, error: _, report: _ } = opened;
@@ -185,10 +300,12 @@ fn run() -> u64 eff [Ffi[QuarryOs], Ffi[StoreThreads], Park] {
     match shared_store_into_inner(sink shared) {
         Result::Ok(back) => {
             let mut back = back;
-            if row_count(inout back) == WORKERS *% COMMITS {
-                0
-            } else {
+            if row_count(inout back) != WORKERS *% COMMITS {
                 CHECK_ROWS
+            } else if !large_commits_apply() {
+                CHECK_LARGE_COMMIT
+            } else {
+                0
             }
         },
         Result::Err(_) => CHECK_RETURNED,

@@ -18,6 +18,7 @@ use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, TyPass, Types, display};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir-lower::lower::L;
+use self::guard::{MASK_TYPE, VECTOR_TYPE};
 
 // ------------------------------------------------------------ the limits
 
@@ -27,10 +28,12 @@ const MAX_IR_INSTRUCTIONS: u64 = 50000;
 const MAX_IR_BLOCKS: u64 = 4096;
 const MAX_CALL_DEPTH: u64 = 32;
 const MAX_EXECUTION_WORK: u64 = 100000;
+@allow(adhoc_sentinel_protocol, reason = "the name interner's answer for a name it does not hold")
 // `Names::lookup` of a name the table does not hold.
 const NO_SYMBOL: u32 = 4294967295;
 // A function's slot in `Walk::slots`: none yet, else its plan index + 1.
-const NO_SLOT: u64 = 0;
+// The type of `break`, `continue` and `return`.
+const NEVER_TYPE: Str = "Never";
 // The width of `usize` and `isize`.
 const WORD_BITS: u64 = 64;
 
@@ -50,9 +53,8 @@ pub const UNRESOLVED_CALL: u64 = 10;
 pub const UNSUPPORTED_OPERATION: u64 = 11;
 pub const PROJECTED_READ: u64 = 12;
 pub const AGGREGATE_TUPLE: u64 = 13;
-pub const CYCLIC_CFG: u64 = 14;
-pub const WORK_LIMIT: u64 = 15;
-pub const RECURSION: u64 = 16;
+pub const WORK_LIMIT: u64 = 14;
+pub const RECURSION: u64 = 15;
 
 // ------------------------------------------------------- the result kind
 
@@ -146,9 +148,22 @@ pub fn result_kind(in types: Types, in names: Names, ty: u32) -> ResultKind {
     }
 }
 
-// `scalar_value`: an integer literal's type or a batch result.
+// The type of a value or local a kernel may hold: an integer literal's, a
+// batch result, a SIMD register (§14.3), or `Never`, which `break`,
+// `continue` and `return` have.
 fn scalar_value(in types: Types, in names: Names, ty: u32) -> bool {
-    types.kind(ty) == TyKind::Lit || result_kind(in types, in names, ty).class != RESULT_UNSUPPORTED
+    if types.kind(ty) == TyKind::Lit
+        || result_kind(in types, in names, ty).class != RESULT_UNSUPPORTED
+    {
+        return true;
+    }
+    if types.kind(ty) != TyKind::Named {
+        return false;
+    }
+    let name = types.name(ty);
+    names.spells(name, in VECTOR_TYPE.as_bytes())
+        || names.spells(name, in MASK_TYPE.as_bytes())
+        || names.spells(name, in NEVER_TYPE.as_bytes())
 }
 
 // ---------------------------------------------------------------- the plan
@@ -163,7 +178,11 @@ pub struct Plan {
     pub refusal_name: u32,
     pub refusal_type: u32,
     pub defined_functions: u64,
+    // Every block counted once with each call expanded. A looping kernel's
+    // real work is the evaluator's count, which `bench_kernel` puts here.
     pub max_entry_work: u64,
+    // Whether a reached function has a loop.
+    pub loops: bool,
     pub result: ResultKind,
 }
 
@@ -174,6 +193,7 @@ fn refused(code: u64, name: u32, ty: u32) -> Plan {
         refusal_type: ty,
         defined_functions: 0,
         max_entry_work: 0,
+        loops: false,
         result: kind_of(RESULT_UNSUPPORTED, 0),
     }
 }
@@ -184,7 +204,7 @@ struct Walk {
     pending: ChunkSeq[u32],
     blocks: ChunkSeq[u64],
     degrees: ChunkSeq[u64],
-    slots: ChunkSeq[u64],
+    slots: ChunkSeq[Option[u64]],
     function: ChunkSeq[u64],
     own: ChunkSeq[u64],
     calls_at: ChunkSeq[u64],
@@ -192,26 +212,29 @@ struct Walk {
     calls: ChunkSeq[u32],
 }
 
-fn slot(in table: Slice[u64], sym: u32) -> u64 {
-    table.try_get(widen_u64(sym)).unwrap_or(NO_SLOT)
+fn slot(in table: Slice[Option[u64]], sym: u32) -> Option[u64] {
+    match table.try_get(widen_u64(sym)) {
+        Option::Some(entry) => entry,
+        Option::None => Option::None,
+    }
 }
 
-fn set_slot(inout table: ChunkSeq[u64], sym: u32, value: u64) {
+fn set_slot(inout table: ChunkSeq[Option[u64]], sym: u32, value: u64) {
     let at = widen_u64(sym);
     loop {
         if table.len() > at {
             break;
         }
-        table.push(NO_SLOT);
+        table.push(Option::None);
     }
-    let _ = table.try_set(at, value);
+    let _ = table.try_set(at, Option::Some(value));
 }
 
-// Each Program function by name: its index + 1.
-fn functions_by_name(in p: Program) -> ChunkSeq[u64] {
-    let mut table = ChunkSeq::new[u64]();
+// Each Program function's index, by name.
+fn functions_by_name(in p: Program) -> ChunkSeq[Option[u64]] {
+    let mut table = ChunkSeq::new[Option[u64]]();
     for f in 0..p.fn_count() {
-        set_slot(inout table, p.function(f).name, f +% 1);
+        set_slot(inout table, p.function(f).name, f);
     }
     table
 }
@@ -319,7 +342,7 @@ fn path_nonempty(in p: Program, index: u64) -> bool {
 // with the callee of a call pushed for the walk.
 fn instruction_refusal(
     in p: Program,
-    in by_name: ChunkSeq[u64],
+    in by_name: ChunkSeq[Option[u64]],
     inst: InstRow,
     inout todo: ChunkSeq[u32],
     inout calls: ChunkSeq[u32],
@@ -345,7 +368,7 @@ fn instruction_refusal(
         if capability != 0 || types != 0 || inout_arg {
             return refused(EFFECT_CALL, 0, 0);
         }
-        if slot(in by_name.as_slice(), callee) == NO_SLOT {
+        if slot(in by_name.as_slice(), callee).is_none() {
             return refused(UNRESOLVED_CALL, callee, 0);
         }
         calls.push(callee);
@@ -366,7 +389,6 @@ fn instruction_refusal(
         || op == Op::Project
         || op == Op::Index
         || op == Op::Try
-        || op == Op::Vector
         || op == Op::Tiled
         || op == Op::Seq
         || op == Op::Fip
@@ -380,7 +402,7 @@ fn instruction_refusal(
         let projections = p.op(inst.a +% 3);
         if path_nonempty(in p, path)
             || projections != 0
-            || slot(in by_name.as_slice(), root) != NO_SLOT
+            || slot(in by_name.as_slice(), root).is_some()
         {
             return refused(PROJECTED_READ, 0, 0);
         }
@@ -392,7 +414,8 @@ fn instruction_refusal(
     refused(PLANNED, 0, 0)
 }
 
-// `acyclic`: Kahn's walk over the blocks' successor edges.
+// `acyclic`: Kahn's walk over the blocks' successor edges; false when the
+// function has a loop.
 fn acyclic(
     in p: Program,
     row: FnRow,
@@ -453,7 +476,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         pending: ChunkSeq::new[u32](),
         blocks: ChunkSeq::new[u64](),
         degrees: ChunkSeq::new[u64](),
-        slots: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[Option[u64]](),
         function: ChunkSeq::new[u64](),
         own: ChunkSeq::new[u64](),
         calls_at: ChunkSeq::new[u64](),
@@ -463,26 +486,28 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
     walk.pending.push(entry_sym);
     let mut instructions: u64 = 0;
     let mut blocks: u64 = 0;
+    let mut loops = false;
     loop {
         let name = match walk.pending.pop() {
             Option::Some(n) => n,
             Option::None => break,
         };
-        if name != NO_SYMBOL && slot(in walk.slots.as_slice(), name) != NO_SLOT {
+        if name != NO_SYMBOL && slot(in walk.slots.as_slice(), name).is_some() {
             continue;
         }
         if walk.function.len() == MAX_FUNCTIONS {
             return refused(FUNCTION_LIMIT, 0, 0);
         }
-        let index = if name == NO_SYMBOL {
-            NO_SLOT
+        let found = if name == NO_SYMBOL {
+            Option::None
         } else {
             slot(in by_name.as_slice(), name)
         };
-        if index == NO_SLOT {
-            return refused(UNKNOWN_FUNCTION, name, 0);
-        }
-        let row = l.program.function(index -% 1);
+        let index = match found {
+            Option::Some(index) => index,
+            Option::None => return refused(UNKNOWN_FUNCTION, name, 0),
+        };
+        let row = l.program.function(index);
         let header = header_refusal(in l, row, name == entry_sym);
         if header.refusal != PLANNED {
             return header;
@@ -515,18 +540,19 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
                 if r.refusal != PLANNED {
                     return r;
                 }
+                loops = loops || inst.op == Op::Loop;
             }
         }
-        if !acyclic(in l.program, row, inout walk.degrees, inout walk.blocks) {
-            return refused(CYCLIC_CFG, 0, 0);
-        }
-        walk.function.push(index);
+        loops = loops || !acyclic(in l.program, row, inout walk.degrees, inout walk.blocks);
         set_slot(inout walk.slots, name, walk.function.len());
+        walk.function.push(index);
         walk.own.push(cost);
         walk.calls_at.push(calls_at);
         walk.calls_len.push(walk.calls.len() -% calls_at);
     }
-    expanded(sink walk, entry_sym, in l)
+    let mut plan = expanded(sink walk, entry_sym, in l);
+    plan.loops = loops;
+    plan
 }
 
 // The fixpoint over the call graph: each function's cost with its callees'
@@ -553,7 +579,7 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             let mut ready = true;
             for k in at..(at +% len) {
                 let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
-                    -% 1;
+                    .unwrap_or(n);
                 ready = ready && walk.blocks.try_get(callee).unwrap_or(0) != 0;
             }
             if !ready {
@@ -563,7 +589,7 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             let mut deepest: u64 = 1;
             for k in at..(at +% len) {
                 let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
-                    -% 1;
+                    .unwrap_or(n);
                 total = total +% walk.own.try_get(callee).unwrap_or(0);
                 let d = walk.blocks.try_get(callee).unwrap_or(0) +% 1;
                 if d > deepest {
@@ -581,14 +607,15 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             return refused(RECURSION, 0, 0);
         }
     }
-    let entry = slot(in walk.slots.as_slice(), entry_sym) -% 1;
-    let row = l.program.function(walk.function.try_get(entry).unwrap_or(1) -% 1);
+    let entry = slot(in walk.slots.as_slice(), entry_sym).unwrap_or(n);
+    let row = l.program.function(walk.function.try_get(entry).unwrap_or(0));
     Plan {
         refusal: PLANNED,
         refusal_name: 0,
         refusal_type: 0,
         defined_functions: n,
         max_entry_work: walk.own.try_get(entry).unwrap_or(0),
+        loops: false,
         result: entry_result(in l, row),
     }
 }
@@ -637,8 +664,6 @@ pub fn plan_refusal_text(in l: L, in plan: Plan, in entry: Slice[u8], inout r#ou
         r#out.extend(in "native batch projected/function read unsupported".as_bytes());
     } else if code == AGGREGATE_TUPLE {
         r#out.extend(in "native batch aggregate tuple unsupported".as_bytes());
-    } else if code == CYCLIC_CFG {
-        r#out.extend(in "native batch cyclic CFG unsupported".as_bytes());
     } else if code == WORK_LIMIT {
         r#out.extend(in "native batch expanded-work/call-depth limit".as_bytes());
     } else if code == RECURSION {

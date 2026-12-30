@@ -38,12 +38,21 @@ const AFTER_VALIDITY: u64 = 2524608000;
 const ROUNDS: u64 = 8;
 const LARGE: u64 = 100000;
 const BYTE: u64 = 255;
+// A TLS record: its type, a version, then a big-endian length.
+const RECORD_HEADER: u64 = 5;
+const LENGTH_AT: u64 = 3;
+const OCTET_BITS: u64 = 8;
+const ALERT_RECORD: u8 = 21;
+const VERSION_BYTE: u8 = 3;
+const FATAL: u8 = 2;
+const UNRECOGNIZED_NAME: u8 = 112;
 
 // What a failed run of the two ends stopped on.
 const DONE: u64 = 0;
 const SERVER_FAILED: u64 = 1;
 const CLIENT_FAILED: u64 = 2;
 const STALLED: u64 = 3;
+const NOT_ALERTED: u64 = 25;
 // A handshake raised where no check expects one.
 const FAULT: u64 = 30;
 // The server refused the client's certificate.
@@ -241,6 +250,69 @@ fn other_protocol() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
         || !tls_server_closed(in run.server)
     {
         return 2;
+    }
+    0
+}
+
+// What the client makes of `bytes` from its peer.
+fn client_error(inout run: Run, in bytes: Slice[u8]) -> Option[TlsError] eff [Ffi[Crypto]] {
+    let nothing = no_credentials();
+    handle Fail[TlsError] in {
+        let _ = tls_feed_identified(inout run.client, in nothing, in bytes);
+        Option::None
+    } with {
+        return value => value,
+        raise(error, _) => Option::Some(error),
+    }
+}
+
+// A server that gives up on the handshake says so with an alert, in place of
+// its hello or after it.
+fn alerted() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
+    let identity = match server_identity(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    ) {
+        Option::Some(identity) => identity,
+        Option::None => return 1,
+    };
+    // A fatal unrecognized_name alert in the clear.
+    let mut alert = ChunkSeq::new[u8]();
+    alert.push(ALERT_RECORD);
+    alert.push(VERSION_BYTE);
+    alert.push(VERSION_BYTE);
+    alert.push(0);
+    alert.push(2);
+    alert.push(FATAL);
+    alert.push(UNRECOGNIZED_NAME);
+    for after_hello in 0..2 {
+        let mut run = open(
+            in "localhost".as_bytes(),
+            in "h2".as_bytes(),
+            in include_str("data/ca.pem").as_bytes(),
+            NOW,
+            NOW,
+        );
+        if after_hello == 1 {
+            let up = tls_drain(inout run.client);
+            let _ = tls_server_feed(
+                inout run.server,
+                in identity,
+                in "h2".as_bytes(),
+                in up.as_slice(),
+            );
+            // The server's first record is its hello.
+            let down = tls_server_drain(inout run.server);
+            let high = widen_u64(down.try_get(LENGTH_AT).unwrap_or(0));
+            let low = widen_u64(down.try_get(LENGTH_AT +% 1).unwrap_or(0));
+            let end = RECORD_HEADER +% (high << OCTET_BITS | low);
+            if client_error(inout run, in down.as_slice()[0..end]) != Option::None {
+                return 2;
+            }
+        }
+        if client_error(inout run, in alert.as_slice()) != Option::Some(TlsError::PeerAlert) {
+            return 3 +% after_hello;
+        }
     }
     0
 }
@@ -544,6 +616,9 @@ fn checks() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
     }
     if hellos() != 0 {
         return 13;
+    }
+    if alerted() != 0 {
+        return NOT_ALERTED;
     }
     let mutual_result = client_certificates();
     if mutual_result != 0 {

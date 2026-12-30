@@ -1,0 +1,154 @@
+//! Emit the same page operations as @vesper/vm-sys for a native region
+//! too large for the frame. The emitted program has no runtime dependency
+//! on the compiler or on a heap allocator.
+use @vesper/native-backend::scalar::{ADD, AND, COMPARE, CONSTANT, EQUAL, NOT_EQUAL, NO_VALUE, SUB};
+use @vesper/native-backend::x86_64::QWORD_BITS;
+use @vesper/place-ir::region_pages::{
+    DARWIN_PRIVATE_ANON,
+    GUARD,
+    LINUX_PRIVATE_ANON_NORESERVE,
+    MAP_FAILED,
+    MEM_COMMIT,
+    MEM_RELEASE,
+    MEM_RESERVE,
+    NO_FILE,
+    PAGE_NOACCESS,
+    PAGE_READWRITE,
+    PROT_NONE,
+    PROT_READ_WRITE,
+    STATUS_MASK,
+};
+use self::abi::ScalarKind;
+use self::call_abi::CallArguments;
+use self::call_graph::{CallGraph, NativeImport};
+use self::native::{Function, NativeTarget};
+use self::region::{REGION_BACKING_PADDING, REGION_WORD_BYTES};
+use self::region_collections::guard;
+
+const MAX_MAPPING: u64 = 9223372036854775807;
+
+fn constant(value: u64, inout m: Function) -> u64 {
+    m.record(CONSTANT, value, 0, 0)
+}
+
+// The ledger, alignment, columns and guards never increase the logical
+// region bound. Store only the usable pointer in the frame.
+impl Function {
+    // Leave both the alignment gap before the payload and all padded
+    // columns intact. The first drop link needs word alignment too.
+    pub fn mapped_nodes_offset(in self) -> u64 {
+        let end = self.region.scope.capacity +% REGION_BACKING_PADDING +% self.tiles.region_bytes;
+        (end +% REGION_WORD_BYTES -% 1) & (0u64 -% REGION_WORD_BYTES)
+    }
+
+    fn backing_size(in self) -> u64 {
+        self.mapped_nodes_offset() +% self.drops.mapped_bytes
+    }
+
+    pub fn map_region(inout self, target: u8, inout graph.{imports, pending}: CallGraph) -> bool {
+        let bytes = self.backing_size();
+        if bytes < self.tiles.region_bytes || bytes > MAX_MAPPING -% GUARD -% GUARD {
+            return false;
+        }
+        let zero = constant(0, inout self);
+        let total = constant(GUARD +% bytes +% GUARD, inout self);
+        let mut reserve = CallArguments::new();
+        reserve.push(zero, 0, inout self);
+        reserve.push(total, 0, inout self);
+        let windows = self.windows;
+        let alloc = if windows {
+            let flags = constant(MEM_RESERVE, inout self);
+            let prot = constant(PAGE_NOACCESS, inout self);
+            reserve.push(flags, 0, inout self);
+            reserve.push(prot, 0, inout self);
+            graph.discover_import(NativeImport::VirtualAlloc)
+        } else {
+            let darwin = target == NativeTarget::ArmMachO || target == NativeTarget::X86MachO;
+            let flags = if darwin {
+                DARWIN_PRIVATE_ANON
+            } else {
+                LINUX_PRIVATE_ANON_NORESERVE
+            };
+            let prot = constant(PROT_NONE, inout self);
+            let mode = constant(flags, inout self);
+            let fd = constant(NO_FILE, inout self);
+            reserve.push(prot, 0, inout self);
+            reserve.push(mode, 0, inout self);
+            reserve.push(fd, 0, inout self);
+            reserve.push(zero, 0, inout self);
+            graph.discover_import(NativeImport::Mmap)
+        };
+        let mapping = reserve.call(alloc, ScalarKind::U64, false, inout self);
+        if mapping == NO_VALUE {
+            return false;
+        }
+        let error = if windows {
+            zero
+        } else {
+            constant(MAP_FAILED, inout self)
+        };
+        let failed = self.record(COMPARE, mapping, error, EQUAL);
+        guard(failed, inout self, inout graph);
+
+        let offset = constant(GUARD, inout self);
+        let base = self.record(ADD, mapping, offset, QWORD_BITS);
+        let size = constant(bytes, inout self);
+        let mut commit = CallArguments::new();
+        commit.push(base, 0, inout self);
+        commit.push(size, 0, inout self);
+        let failed = if windows {
+            let flags = constant(MEM_COMMIT, inout self);
+            let prot = constant(PAGE_READWRITE, inout self);
+            commit.push(flags, 0, inout self);
+            commit.push(prot, 0, inout self);
+            let ptr = commit.call(alloc, ScalarKind::U64, false, inout self);
+            self.record(COMPARE, ptr, base, NOT_EQUAL)
+        } else {
+            let prot = constant(PROT_READ_WRITE, inout self);
+            commit.push(prot, 0, inout self);
+            let protect = graph.discover_import(NativeImport::Mprotect);
+            let result = commit.call(protect, ScalarKind::I32, false, inout self);
+            let mask = constant(STATUS_MASK, inout self);
+            let status = self.record(AND, result, mask, QWORD_BITS);
+            self.record(COMPARE, status, zero, NOT_EQUAL)
+        };
+        guard(failed, inout self, inout graph);
+        self.store_cell(base, self.region_home, ScalarKind::U64);
+        // Every returning edge, including a forwarded exit, owns this
+        // reservation once both operations have succeeded.
+        self.region_release = graph.discover_import(
+            if windows {
+                NativeImport::VirtualFree
+            } else {
+                NativeImport::Munmap
+            }
+        );
+        true
+    }
+
+    pub fn release_region(inout self) -> bool {
+        if !self.drain_region() {
+            return false;
+        }
+        if self.region_release == NO_VALUE {
+            return true;
+        }
+        let ptr = self.load_cell(self.region_home, ScalarKind::U64);
+        let offset = constant(GUARD, inout self);
+        let mapping = self.record(SUB, ptr, offset, QWORD_BITS);
+        let mut args = CallArguments::new();
+        args.push(mapping, 0, inout self);
+        if self.windows {
+            let zero = constant(0, inout self);
+            let flags = constant(MEM_RELEASE, inout self);
+            args.push(zero, 0, inout self);
+            args.push(flags, 0, inout self);
+        } else {
+            let bytes = self.backing_size();
+            let total = constant(GUARD +% bytes +% GUARD, inout self);
+            args.push(total, 0, inout self);
+        }
+        let release = self.region_release;
+        args.call(release, ScalarKind::Unit, false, inout self) != NO_VALUE
+    }
+}

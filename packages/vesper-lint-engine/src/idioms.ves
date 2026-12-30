@@ -1,6 +1,5 @@
 // Conservative §19.7 checks over the source AST and unoptimized Place IR.
 use @vesper-std/sugar::guard;
-use @vesper-std/sugar::guard;
 use @vesper/ast::{
     ArgNode,
     Ast,
@@ -30,6 +29,7 @@ use @vesper/ast::{
     lit_at,
     none,
 };
+use @vesper/ast::lower::fold_integer_suffix_kind;
 use @vesper/check-data::names::{
     CHECKED_INDEX_MUT,
     RECEIVER_INOUT_MARKER,
@@ -47,10 +47,10 @@ use @vesper/check-lower-input::lint_surface::{
     lint_effects_node,
 };
 use @vesper/front::Tokens;
-use @vesper/front::lex::token_end;
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{lex_raw, token_end};
 
 use @vesper-std/arena::idx_from_raw;
-use @vesper-std/sugar::guard;
 use @vesper/front::kinds::{
     k_amp,
     k_bang,
@@ -63,10 +63,12 @@ use @vesper/front::kinds::{
     k_eq_eq,
     k_if,
     k_int,
+    k_l_brace,
     k_l_paren,
     k_lower,
     k_match,
     k_minus,
+    k_r_brace,
     k_r_paren,
     k_semi,
     k_suffixed_int,
@@ -771,7 +773,8 @@ fn has_duplicate_literal_arms(in ast: Ast, arm_list: u32) -> bool {
             }
             checks = checks +% 1;
             let prior = list_at(in ast, arm_list, (j *% PAIR_WORDS) +% PAIR_VALUE);
-            if same_pure_literal(in ast, current, prior) {
+            // Alternatives of one or-pattern share their body node.
+            if current != prior && same_pure_literal(in ast, current, prior) {
                 return true;
             }
         }
@@ -898,7 +901,12 @@ fn bool_match_polarity(in ast: Ast, arm_list: u32) -> Option[bool] {
 }
 
 pub fn is_zero_literal(in ast: Ast, id: u32) -> bool {
-    let e = expr_at(in ast, id);
+    // An integer suffix lowers to a distinguished unary node. Inspect
+    // only that wrapper, never a user conversion or an arbitrary call.
+    let mut e = expr_at(in ast, id);
+    if e.kind == EX_UNARY && fold_integer_suffix_kind(in ast, id) != Option::None {
+        e = expr_at(in ast, e.b);
+    }
     if e.kind != EX_LITERAL {
         return false;
     }
@@ -1654,7 +1662,8 @@ fn checked_same_place(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
                     return false;
                 }
                 checks = checks +% 1;
-                if same_scalar_tree(in ast, in world, x, unbound_arm(in ast, e.b, j), 0) {
+                let y = unbound_arm(in ast, e.b, j);
+                if x != y && same_scalar_tree(in ast, in world, x, y, 0) {
                     return true;
                 }
             }
@@ -1962,17 +1971,106 @@ pub fn length_zero_replacement(
     Option::Some(sink replacement)
 }
 
+fn blank(in bytes: Slice[u8], at: u64) -> bool {
+    let b = bytes[at..(at +% 1)];
+    b.eq(in " ".as_bytes())
+        || b.eq(in "\n".as_bytes())
+        || b.eq(in "\t".as_bytes())
+        || b.eq(in "\r".as_bytes())
+}
+
+// The span of the expression at `[start, end)` with the parentheses it cuts
+// through. A node's span begins and ends inside the parentheses of its first
+// and last operand, so text copied from the bare span loses the grouping.
+pub fn operand_span(in bytes: Slice[u8], start: u64, end: u64) -> (u64, u64) {
+    if start > end || end > bytes.len() {
+        return (start, end);
+    }
+    let mut unopened: u64 = 0;
+    let mut unclosed: u64 = 0;
+    // The lexer tells a parenthesis from one inside a literal or a comment.
+    let mut diags = diags_new();
+    let tokens = lex_raw(in bytes[start..end], inout diags);
+    for i in 0..tokens.kind.len() {
+        let kind = tokens.kind.try_get(i).unwrap_or(0);
+        if kind == k_l_paren() {
+            unclosed = unclosed +% 1;
+        } else if kind == k_r_paren() {
+            if unclosed == 0 {
+                unopened = unopened +% 1;
+            } else {
+                unclosed = unclosed -% 1;
+            }
+        }
+    }
+    let mut from = start;
+    while unopened > 0 {
+        let mut at = from;
+        while at > 0 && blank(in bytes, at -% 1) {
+            at = at -% 1;
+        }
+        if at == 0 || !bytes[(at -% 1)..at].eq(in "(".as_bytes()) {
+            return (start, end);
+        }
+        from = at -% 1;
+        unopened = unopened -% 1;
+    }
+    let mut to = end;
+    while unclosed > 0 {
+        let mut at = to;
+        while at < bytes.len() && blank(in bytes, at) {
+            at = at +% 1;
+        }
+        if at >= bytes.len() || !bytes[at..(at +% 1)].eq(in ")".as_bytes()) {
+            return (start, end);
+        }
+        to = at +% 1;
+        unclosed = unclosed -% 1;
+    }
+    (from, to)
+}
+
+// Appends the source text of `e` with its own grouping.
+pub fn copy_expr(inout result: ChunkSeq[u8], in bytes: Slice[u8], e: ExprNode) {
+    let (from, to) = operand_span(in bytes, widen_u64(e.start), widen_u64(e.end));
+    if from <= to && to <= bytes.len() {
+        result.extend(in bytes[from..to]);
+    }
+}
+
 fn append_part(
     inout result: ChunkSeq[u8],
     in bytes: Slice[u8],
     item: IdiomFinding,
     e: ExprNode,
 ) -> bool {
-    if widen_u64(e.start) < item.start || e.start >= e.end || widen_u64(e.end) > item.end {
+    let (from, to) = operand_span(in bytes, widen_u64(e.start), widen_u64(e.end));
+    if from < item.start || e.start >= e.end || to > item.end {
         return false;
     }
-    result.extend(in bytes[widen_u64(e.start)..widen_u64(e.end)]);
+    result.extend(in bytes[from..to]);
     true
+}
+
+// Whether the finding starts a statement that is not its block's last, so a
+// block written in its place needs a semicolon.
+fn statement_follows(in tokens: Tokens, finding: IdiomFinding) -> bool {
+    let mut before = token_at(in tokens, finding.start);
+    while before > 0 && trivia(token_kind(in tokens, before -% 1)) {
+        before = before -% 1;
+    }
+    if before > 0 {
+        let opener = token_kind(in tokens, before -% 1);
+        if opener != k_l_brace() && opener != k_r_brace() && opener != k_semi() {
+            return false;
+        }
+    }
+    let mut after = token_at(in tokens, finding.end);
+    while after < tokens.kind.len() && trivia(token_kind(in tokens, after)) {
+        after = after +% 1;
+    }
+    let next = token_kind(in tokens, after);
+    next != k_r_brace() && next != k_semi()
 }
 
 pub fn idiom_boolean_replacement(
@@ -2107,6 +2205,9 @@ pub fn idiom_boolean_replacement(
                 return Option::None;
             }
             result.extend(in " }".as_bytes());
+            if statement_follows(in tokens, finding) {
+                result.extend(in ";".as_bytes());
+            }
         } else if finding.variant == 0 {
             let yes = bool_tail(in ast, e.b)?;
             let no = bool_tail(in ast, e.c)?;
@@ -3299,7 +3400,6 @@ test {
     use @vesper/ast::lower::{lower_source};
     use @vesper/check-lower-input::{lint_facts, lint_sorted_functions, lint_world_of};
     use @vesper/front::diag::{diags_new};
-    use @vesper/front::lex::{lex_raw};
 
     fn run_idioms(in source: Str) -> ChunkSeq[IdiomFinding] {
         let lowered = lower_source(in source);
@@ -3355,15 +3455,7 @@ test {
     }
 
     fn eq_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-        if a.len() != b.len() {
-            return false;
-        }
-        for i in 0..a.len() {
-            if a.try_get(i) != b.try_get(i) {
-                return false;
-            }
-        }
-        true
+        a.eq(in b)
     }
 
     fn boolean_fix_matches(in source: Str, in expected: Str) -> bool {
@@ -3755,6 +3847,47 @@ test {
                 in "fn f(a: u64) -> bool { match a == 1 { true => false, false => true } }",
                 in "(!(a == 1))",
             )
+    }
+
+    // A span starts inside the first operand's parentheses and ends inside the
+    // last's; a rewrite keeps both pairs.
+    fn test_l0621_boolean_fixes_keep_grouping() -> bool {
+        boolean_fix_matches(
+            in "fn f(a: bool, b: bool, c: bool) -> bool { if (a || b) && (c || a) { false } else { true } }",
+            in "(!((a || b) && (c || a)))",
+        )
+            && boolean_fix_matches(
+                in "fn f(a: bool, b: bool, c: bool) -> bool { match (a || b) && c { true => false, false => true } }",
+                in "(!((a || b) && c))",
+            )
+            && boolean_fix_matches(
+                in "fn f(a: bool, b: bool, c: bool) -> bool { if a && (b || c) { return false; } else { return true; } }",
+                in "return !(a && (b || c));",
+            )
+            && boolean_fix_matches(
+                in "fn f(a: bool, b: bool, c: bool) -> u64 { if (a && b) || (b && c) { if c != a { return 1; } } 0 }",
+                in "if ((a && b) || (b && c)) && (c != a) { return 1; }",
+            )
+    }
+
+    fn operand_span_is(in source: Str, start: u64, end: u64, in expected: Str) -> bool {
+        let (from, to) = operand_span(in source.as_bytes(), start, end);
+        source.as_bytes()[from..to].eq(in expected.as_bytes())
+    }
+
+    fn test_operand_span_pairs_parentheses() -> bool {
+        operand_span_is(in "f((a) + (b))", 3, 10, in "(a) + (b)")
+            && operand_span_is(in "f( ( (a) * 2 ) )", 6, 12, in "(a) * 2")
+            && operand_span_is(in "g(x == ')' && y)", 2, 15, in "x == ')' && y")
+            && operand_span_is(in "g(x == \"(\" && y)", 2, 15, in "x == \"(\" && y")
+            && operand_span_is(in "g(r#\"\"(\"# == y)", 2, 14, in "r#\"\"(\"# == y")
+    }
+
+    fn test_l0621_redundant_else_before_a_statement() -> bool {
+        boolean_fix_matches(
+            in "fn f(c: bool) -> u64 { let mut n: u64 = 0; if c { return 1; } else { n = 4; } n }",
+            in "{ if c { return 1; } { n = 4; } };",
+        )
     }
 
     fn test_l0621_single_arm_and_guard() -> bool {

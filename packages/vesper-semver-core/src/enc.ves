@@ -27,12 +27,15 @@ pub enum Class: _ {
     Payload,
     Declaration,
     Interface,
+    Difference,
+    Clause,
+    DefaultArgument,
+    Cost,
+    WorkSpan,
 }
 
 // The header: old root, new root, string count, string table offset.
 const HEADER: u64 = 4;
-// A free slot of a table.
-const EMPTY: u64 = 18446744073709551615;
 // The start size of the string and node tables (a power of two).
 const START_SLOTS: u64 = 64;
 // FNV-1a 64-bit.
@@ -56,14 +59,16 @@ pub struct Enc {
     stack: ChunkSeq[u64],
     // Stack positions holding string ids, ascending.
     marks: ChunkSeq[u64],
-    // The node table: parallel columns, a free slot has `n_at == EMPTY`.
+    // The node table: parallel columns, a free slot has no `n_at`.
     n_hash: ChunkSeq[u64],
-    n_at: ChunkSeq[u64],
+    n_at: ChunkSeq[Option[u64]],
     n_len: ChunkSeq[u64],
     n_class: ChunkSeq[u64],
     n_used: u64,
     // Append-only lists that decoders hand to their builders.
     pub lists: ChunkSeq[u64],
+    // Arity of a reserved prelude declaration during its decoding.
+    pub prelude_arity: u64,
     // The offset the last decoder produced.
     pub result: u64,
 }
@@ -73,15 +78,15 @@ pub fn new_enc() -> Enc {
     for i in 0..HEADER {
         words.push(0);
     }
+    let mut n_at: ChunkSeq[Option[u64]] = ChunkSeq::new[Option[u64]]();
     let mut s_table: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut n_hash: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut n_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut n_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut n_class: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..START_SLOTS {
         s_table.push(0);
+        n_at.push(Option::None);
         n_hash.push(0);
-        n_at.push(EMPTY);
         n_len.push(0);
         n_class.push(0);
     }
@@ -100,6 +105,7 @@ pub fn new_enc() -> Enc {
         n_class,
         n_used: 0,
         lists: ChunkSeq::new[u64](),
+        prelude_arity: 0,
         result: 0,
     }
 }
@@ -189,6 +195,7 @@ pub fn string_less(in e: Enc, a: u64, b: u64) -> bool {
     string_compare(in e, a, b) < 0
 }
 
+@allow(adhoc_sentinel_protocol, reason = "-1 orders the first string before the second")
 // -1, 0 or 1: the byte order of the two strings (`String`'s `Ord`).
 pub fn string_compare(in e: Enc, a: u64, b: u64) -> i64 {
     if a == b {
@@ -271,31 +278,32 @@ fn node_hash(in e: Enc, class: u64, start: u64) -> u64 {
 fn grow_nodes(inout e.{n_at, n_class, n_hash, n_len}: Enc) {
     let size = e.n_at.len() *% 2;
     let mut hash: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut at: ChunkSeq[Option[u64]] = ChunkSeq::new[Option[u64]]();
     let mut len: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut class: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for i in 0..size {
         hash.push(0);
-        at.push(EMPTY);
+        at.push(Option::None);
         len.push(0);
         class.push(0);
     }
     let mask = size -% 1;
     for k in 0..e.n_at.len() {
-        let a = word_at(in e.n_at, k);
-        if a == EMPTY {
-            continue;
-        }
+        let a = match e.n_at.try_get(k) {
+            Option::Some(Option::Some(a)) => a,
+            _ => continue,
+        };
         let h = word_at(in e.n_hash, k);
         let mut i = h & mask;
         loop {
-            if word_at(in at, i) == EMPTY {
-                break;
+            match at.try_get(i) {
+                Option::Some(Option::Some(_)) => (),
+                _ => break,
             }
             i = (i +% 1) & mask;
         }
         let _ = hash.try_set(i, h);
-        let _ = at.try_set(i, a);
+        let _ = at.try_set(i, Option::Some(a));
         let _ = len.try_set(i, word_at(in e.n_len, k));
         let _ = class.try_set(i, word_at(in e.n_class, k));
     }
@@ -314,10 +322,10 @@ pub fn end(inout e: Enc, class: u64, start: u64) -> u64 {
     let mut i = hash & mask;
     let first_mark = mark_start(in e, start);
     loop {
-        let at = word_at(in e.n_at, i);
-        if at == EMPTY {
-            break;
-        }
+        let at = match e.n_at.try_get(i) {
+            Option::Some(Option::Some(at)) => at,
+            _ => break,
+        };
         if word_at(in e.n_hash, i) == hash
             && word_at(in e.n_class, i) == class
             && word_at(in e.n_len, i) == len
@@ -347,7 +355,7 @@ pub fn end(inout e: Enc, class: u64, start: u64) -> u64 {
     }
     e.stack.truncate(start);
     let _ = e.n_hash.try_set(i, hash);
-    let _ = e.n_at.try_set(i, at);
+    let _ = e.n_at.try_set(i, Option::Some(at));
     let _ = e.n_len.try_set(i, len);
     let _ = e.n_class.try_set(i, class);
     e.n_used = e.n_used +% 1;

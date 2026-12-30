@@ -1,0 +1,130 @@
+// Module tail of @vesper/grammar (see lib.ves): the linear remainder of a
+// framed message (manuscript section 33.2).
+use self::{GErr, P2};
+use self::framing::{frame_parts, u24_frame_parts};
+
+// The crate ErrorKind index for bytes left over after a message.
+const TRAILING_BYTES: u64 = 3;
+
+// The bytes of an input that follow one frame. It is linear: its holder
+// asserts that none are left, or takes their bounds to parse the next frame
+// of the same input.
+pub linear struct UnconsumedTail {
+    next_offset: u64,
+    total_len: u64,
+}
+
+impl UnconsumedTail {
+    // Raises TrailingBytes at the first byte left over, with the number of
+    // bytes left in `a`.
+    pub fn assert_exact_eof(sink self) eff [Fail[GErr]] {
+        let UnconsumedTail { next_offset, total_len } = self;
+        if next_offset != total_len {
+            Fail::raise(GErr {
+                kind: TRAILING_BYTES,
+                offset: next_offset,
+                a: total_len -% next_offset,
+                b: 0,
+            });
+        }
+    }
+
+    // The remainder's (start, end) in the input the frame came from.
+    pub fn advance_stream_cursor(sink self) -> P2 {
+        let UnconsumedTail { next_offset, total_len } = self;
+        P2 { a: next_offset, b: total_len }
+    }
+}
+
+// The LEB128-length frame at the start of `input`: its payload's
+// (start, end) and the tail after it.
+pub fn parse_framed(in input: Slice[u8], in lim: Slice[u64]) -> (P2, UnconsumedTail)
+    eff [Fail[GErr]] {
+    let payload = frame_parts(in input, in lim);
+    (payload, UnconsumedTail { next_offset: payload.b, total_len: input.len() })
+}
+
+// The three-byte-length frame at the start of `input`, as `parse_framed`.
+pub fn parse_u24_framed(in input: Slice[u8], in lim: Slice[u64]) -> (P2, UnconsumedTail)
+    eff [Fail[GErr]] {
+    let payload = u24_frame_parts(in input, in lim);
+    (payload, UnconsumedTail { next_offset: payload.b, total_len: input.len() })
+}
+
+test {
+    // max_input_bytes, max_payload_bytes, max_output_bytes, max_work.
+    fn limits() -> [u64; 4] {
+        [64, 32, 64, 64]
+    }
+
+    // 0 for exact end of input, else the number of bytes left over.
+    fn left_over(sink tail: UnconsumedTail) -> u64 {
+        handle Fail[GErr] in {
+            tail.assert_exact_eof();
+            0
+        } with {
+            return value => value,
+            raise(error, _) => error.a,
+        }
+    }
+
+    fn framed_left_over(in input: Slice[u8]) -> u64 eff [Fail[GErr]] {
+        let lim = limits();
+        let (_payload, tail) = parse_framed(in input, in lim[0..4]);
+        left_over(sink tail)
+    }
+
+    fn outcome(in input: Slice[u8]) -> u64 {
+        handle Fail[GErr] in {
+            framed_left_over(in input)
+        } with {
+            return value => value,
+            raise(_, _) => 99,
+        }
+    }
+
+    fn test_exact_frame_has_no_tail() -> bool {
+        let input: [u8; 3] = [2, 7, 8];
+        outcome(in input[0..3]) == 0
+    }
+
+    fn test_extra_bytes_are_refused() -> bool {
+        let input: [u8; 5] = [2, 7, 8, 9, 9];
+        outcome(in input[0..5]) == 2
+    }
+
+    fn pipelined() -> bool eff [Fail[GErr]] {
+        let input: [u8; 4] = [1, 7, 1, 8];
+        let lim = limits();
+        let (first, tail) = parse_framed(in input[0..4], in lim[0..4]);
+        let rest = tail.advance_stream_cursor();
+        let (second, last) = parse_framed(in input[rest.a..rest.b], in lim[0..4]);
+        last.assert_exact_eof();
+        first.a == 1 && first.b == 2 && rest.a == 2 && second.a == 1 && second.b == 2
+    }
+
+    fn test_tail_moves_to_the_next_frame() -> bool {
+        handle Fail[GErr] in {
+            pipelined()
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn u24_left_over(in input: Slice[u8]) -> u64 eff [Fail[GErr]] {
+        let lim = limits();
+        let (_payload, tail) = parse_u24_framed(in input, in lim[0..4]);
+        left_over(sink tail)
+    }
+
+    fn test_u24_frame_tail() -> bool {
+        let input: [u8; 5] = [0, 0, 1, 7, 9];
+        handle Fail[GErr] in {
+            u24_left_over(in input[0..5]) == 1
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+}

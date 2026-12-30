@@ -29,15 +29,20 @@ use @vesper/ast::{
     pat_at,
 };
 use @vesper/ast::lower::{HANDLER_EXPR_KIND, receiver_marker};
+use @vesper/ast::simd::PORTABLE_ELSE;
+use @vesper/check-data::id_slots::id_at;
 use @vesper/check-data::names::{
     CHECKED_INDEX,
     CHECKED_INDEX_MUT,
     GENERATOR_EXHAUST_METHOD,
     HANDLER_HEAD,
+    LAZY_TRAP,
     Names,
     OR_PATTERN,
+    OUT_INITIALIZE,
     PATTERN_REST,
     STRUCT_BASE,
+    WIRE_ACCESS,
 };
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{
@@ -105,7 +110,12 @@ use @vesper/place-ir-lower::handler_heads::{
     operation_owner,
 };
 use @vesper/place-ir-lower::lower::wrapping_op;
-use @vesper/place-ir-lower::ops::{INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, vector_method};
+use @vesper/place-ir-lower::ops::{
+    INTO_STREAM,
+    INVALID_STREAM_DISPATCH,
+    STREAM_NEXT,
+    profile_operation,
+};
 use @vesper/place-ir::codes::{Lit, Pat};
 use self::collect::{
     CollectedProgram,
@@ -143,7 +153,7 @@ use self::traits::{
     split_last_colon,
     thunk_at,
 };
-use self::type_aliases::{Aliases, alias_path, alias_type_or_mark};
+use self::type_aliases::{Aliases, alias_constructor, alias_path, alias_type_or_mark};
 use self::typecheck::{CLOSURE_LET_BOUND, CLOSURE_MODE_FLAGS};
 use self::vector_operand::{VECTOR_PREDICATED_ARGS, VECTOR_SHAPE_ARGS};
 
@@ -486,9 +496,9 @@ fn profile_lanes(
     }
     let bits = profile_bits(in lc.names, profile);
     let width = lc.world.k.elem_bits(lc.types.name(elem));
-    // The generic lint pass runs after checking all concrete instances.
-    // Keep P as a shape variable so Vec[T, P] and Mask[T, P] carry the
-    // receiver type through chained methods. No lane count is invented.
+    // Both instance discovery and lint check generic bodies. Keep P as
+    // a shape variable so a mask stored in a local keeps the same type
+    // as one consumed by the next operation directly.
     if lc.symbolic_lanes
         && lc.inst == 0
         && profile != NONE32
@@ -704,20 +714,11 @@ fn profile_call(
             lc.ir.xs.push(w(elem));
             lc.ir.xs.push(w(lanes));
         }
-        let path = vector_method(in lc.names, mask, op);
-        name = if !path.as_bytes().is_empty() {
-            lc.names.intern(in path.as_bytes())
-        } else if name_eq(in lc.names, sym, in "VVec::lanes") {
+        if name_eq(in lc.names, sym, in "VVec::lanes") {
             m = 0;
             c = 0;
-            lc.names.intern(in "Mask::count".as_bytes())
-        } else {
-            let mut buf = ChunkSeq::new[u8]();
-            for i in 1..lc.names.size(sym) {
-                buf.push(lc.names.byte(sym, i));
-            }
-            lc.names.intern(in buf.as_slice())
-        };
+        }
+        name = profile_operation(inout lc.names, sym, mask, op);
     }
     ce.a = w(name);
     let _ = lc.ir.exs.try_set(callee, ce);
@@ -913,7 +914,8 @@ fn lower_pat(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, pat_id: u32) -> 
         return idx;
     }
     // Pat::Constructor (kind 5)
-    let cname = sym(inout lc, in ast, mod_idx, p.a);
+    let written = sym(inout lc, in ast, mod_idx, p.a);
+    let cname = alias_constructor(in lc.aliases, in lc.types, inout lc.names, written);
     let n = list_len(in ast, p.b) / PATTERN_FIELD_WORDS;
     let mut pairs = take_vector[u64](inout lc.types.work.words);
     for i in 0..n {
@@ -1463,7 +1465,7 @@ fn lower_handler_head(
 
 // Marks the closure literal `value` when the `let` pattern `pattern` binds it
 // to one name.
-fn mark_let_bound(inout lc: LowerCtx, pattern: u64, value: u64) {
+fn mark_let_bound(inout lc.{ir}: LowerCtx, pattern: u64, value: u64) {
     let whole = match lc.ir.pts.try_get(pattern) {
         Option::Some(found) => found.kind == Pat::Bind,
         Option::None => false,
@@ -1575,7 +1577,8 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         return idx;
     }
     if e.kind == 4 {
-        let sname = sym(inout lc, in ast, mod_idx, e.a);
+        let written = sym(inout lc, in ast, mod_idx, e.a);
+        let sname = alias_constructor(in lc.aliases, in lc.types, inout lc.names, written);
         let n = list_len(in ast, e.b) / STRUCT_FIELD_WORDS;
         let mut pairs = take_vector[u64](inout lc.types.work.words);
         for i in 0..n {
@@ -1832,7 +1835,11 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             c: pass,
             n: 0,
             m: 0,
-            x: 0,
+            x: if e.d == WIRE_ACCESS {
+                w(WIRE_ACCESS)
+            } else {
+                0
+            },
         });
         return idx;
     }
@@ -1908,7 +1915,14 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         }
         let k: u8 = if e.kind == 11 { X_BINARY } else { X_ASSIGN };
         let idx = lc.ir.exs.len();
-        lc.ir.exs.push(Ex { kind: k, s0, s1, a: widen_u64(op), b: l, c: r, n: 0, m: 0, x: 0 });
+        // The destination check marks each first write to `out` storage,
+        // which has no prior value for the linearity walk to discard.
+        let marker: u64 = if k == X_ASSIGN && e.d == OUT_INITIALIZE {
+            widen_u64(OUT_INITIALIZE)
+        } else {
+            0
+        };
+        lc.ir.exs.push(Ex { kind: k, s0, s1, a: widen_u64(op), b: l, c: r, n: 0, m: 0, x: marker });
         return idx;
     }
     if e.kind == 13 {
@@ -1916,7 +1930,14 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         let th = lower_expr(inout lc, in ast, mod_idx, e.b);
         let el = lower_expr(inout lc, in ast, mod_idx, e.c);
         let idx = lc.ir.exs.len();
-        lc.ir.exs.push(Ex { kind: X_IF, s0, s1, a: cond, b: th, c: el, n: 0, m: 0, x: 0 });
+        // A SIMD dispatch marks the `if` whose `else` arm calls the portable
+        // kernel, and the checker lends that arm the baseline profile.
+        let marker: u64 = if e.d == PORTABLE_ELSE {
+            widen_u64(PORTABLE_ELSE)
+        } else {
+            0
+        };
+        lc.ir.exs.push(Ex { kind: X_IF, s0, s1, a: cond, b: th, c: el, n: 0, m: 0, x: marker });
         return idx;
     }
     if e.kind == 14 {
@@ -1958,7 +1979,8 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
     if e.kind == 17 {
         let body = lower_expr(inout lc, in ast, mod_idx, e.a);
         let idx = lc.ir.exs.len();
-        lc.ir.exs.push(Ex { kind: X_LOOP, s0, s1, a: body, b: 0, c: 0, n: 0, m: 0, x: 0 });
+        let trap = if e.b == LAZY_TRAP { w(LAZY_TRAP) } else { 0 };
+        lc.ir.exs.push(Ex { kind: X_LOOP, s0, s1, a: body, b: trap, c: 0, n: 0, m: 0, x: 0 });
         return idx;
     }
     if e.kind == 18 {
@@ -2434,14 +2456,14 @@ pub fn build_ir_ast_traits(
     in entry_name: Str,
     profile: bool,
 ) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
-    lower_ir_ast_traits(sink prog, in mods.as_slice(), in entry_name, profile, false)
+    lower_ir_ast_traits(sink prog, in mods.as_slice(), in entry_name, profile)
 }
 
 pub fn build_lint_ir_ast(
     sink prog: CollectedProgram,
     in mods: ChunkSeq[AssembledModule],
 ) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
-    lower_ir_ast_traits(sink prog, in mods.as_slice(), in "", false, true)
+    build_ir_ast_traits(sink prog, in mods, in "", false)
 }
 
 pub struct Decls {
@@ -2464,9 +2486,8 @@ fn lower_ir_ast_traits(
     in mods: Slice[AssembledModule],
     in entry_name: Str,
     profile: bool,
-    symbolic_lanes: bool,
 ) -> (IrAst, Names, Types, World, TraitInfo, bool) eff [Ffi[StdFs]] {
-    let mut state = prepare_ir(sink prog, in mods, profile, symbolic_lanes);
+    let mut state = prepare_ir(sink prog, in mods, profile, true);
     let n = state.decls.fns.len();
     let mut first: u64 = 0;
     while first < n {
@@ -2706,6 +2727,22 @@ pub fn lower_functions(
                 lc.traits.invalid_profile = true;
             }
         }
+        // SimdElem is a closed set of scalar types. Validate even an
+        // instance that forwards the lane without doing any arithmetic.
+        if f.inst != 0 {
+            for bound in lc.traits.lane_bounds.as_slice() {
+                if bound.owner == origin {
+                    let ty = lc.inst_vars.get(bound.param);
+                    if ty == NONE32
+                        || lc.types.kind(ty) != TyKind::Named
+                        || lc.types.arity(ty) != 0
+                        || lc.world.k.elem_bits(lc.types.name(ty)) == 0
+                    {
+                        lc.traits.invalid_profile = true;
+                    }
+                }
+            }
+        }
         lc.inst_off = wrapping_shl_u64(mods.len() +% widen_u64(f.inst), SOURCE_OFFSET_BITS);
         let pa = lc.ir.pms.len();
         for pi in 0..w(f.pn) {
@@ -2747,7 +2784,12 @@ pub fn lower_functions(
         for gi in 0..w(f.gn) {
             match decls.generics.try_get(w(f.ga) +% gi) {
                 Option::Some(gn) => {
-                    lc.ir.gens.push(Gn { name: gn.name, bound: gn.bound, is_row: gn.row });
+                    let default_ty = match id_at(in lc.traits.fn_defaults, w(f.ga) +% gi) {
+                        Option::Some(ty) => profile_type(inout lc, ty),
+                        Option::None => NONE32,
+                    };
+                    lc.ir.gens
+                        .push(Gn { name: gn.name, bound: gn.bound, is_row: gn.row, default_ty });
                 },
                 Option::None => {},
             }
@@ -2775,7 +2817,14 @@ pub fn lower_functions(
         } else {
             span_off(in lc, w(f.mod_idx))
         };
-        lc.ir.fn_spans.push(FnSpan { start: off | w(f.start), end: off | w(f.end) });
+        lc.ir.fn_spans.push(FnSpan {
+            start: off | w(f.start),
+            end: off | w(f.end),
+            first: ex0,
+            past: lc.ir.exs.len(),
+            zero_alloc: false,
+            capped: false,
+        });
         lc.inst = 0;
         let ex1 = lc.ir.exs.len();
         ex_start.push(ex0);
@@ -2848,7 +2897,14 @@ pub fn finish_ir(
         } else {
             span_off(in lc, w(c.mod_idx))
         };
-        lc.ir.fn_spans.push(FnSpan { start: off | w(c.start), end: off | w(c.end) });
+        lc.ir.fn_spans.push(FnSpan {
+            start: off | w(c.start),
+            end: off | w(c.end),
+            first: ex0,
+            past: lc.ir.exs.len(),
+            zero_alloc: false,
+            capped: false,
+        });
         let ex1 = lc.ir.exs.len();
         ex_start.push(ex0);
         ex_end.push(ex1);

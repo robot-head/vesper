@@ -1,6 +1,8 @@
 // Lower selected interfaces to capability rows and the guest's export
 // traits. Operations sharing a resource synthesize one destructor.
 use self::wit::{
+    target_of,
+    selected_world,
     Document,
     Scope,
     Member,
@@ -45,13 +47,11 @@ use self::wit_types::{
     BORROW,
     COPY,
     Claim,
-    EXPORT_SPACE,
     LINEAR,
     Names,
     Origin,
-    TYPE_SPACE,
+    Space,
     UNDEFINED,
-    camel,
     check_claims,
     claim,
     claim_module,
@@ -69,6 +69,7 @@ use self::wit_types::{
     spelling_claim,
     text,
     value_type,
+    vesper_type,
     visible,
 };
 
@@ -150,7 +151,7 @@ fn visit(
             let m = item(in doc, d.next);
             d.next = d.next +% 1;
             if m.kind == USE {
-                child = Option::Some(m.target);
+                child = Option::Some(target_of(m));
                 break;
             }
         }
@@ -185,7 +186,7 @@ pub fn plan(in b: Slice[u8], in doc: Document, selected: u64, inout message: Chu
             if m.extension == INLINE_EXPORT {
                 raw(in b, m.name, inout message);
             } else {
-                qualified(in b, in doc, scope(in doc, m.target), inout message);
+                qualified(in b, in doc, scope(in doc, target_of(m)), inout message);
             }
             text(inout message, in "` transitively depends on an interface in incompatible ways");
             Fail::raise(PARSE)
@@ -227,7 +228,7 @@ fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fa
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == IMPORT || m.kind == EXPORT {
-            let id = m.target;
+            let id = target_of(m);
             let mut d = dependency(in graph.as_slice(), id);
             if m.kind == IMPORT {
                 if d.import_requested {
@@ -252,20 +253,20 @@ fn resolve_plan(in doc: Document, selected: u64) -> Result[Plan, Member] eff [Fa
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == IMPORT {
-            check(visit(in doc, m.target, false, inout graph, inout p));
+            check(visit(in doc, target_of(m), false, inout graph, inout p));
         }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if m.kind == USE {
-            let target = m.target;
+            let target = target_of(m);
             check(visit(in doc, target, false, inout graph, inout p));
         }
     }
     for i in world.members.pos..world.members.end {
         let m = item(in doc, i);
         if (m.extension == INLINE_EXPORT || m.kind == EXPORT)
-            && !visit(in doc, m.target, true, inout graph, inout p)
+            && !visit(in doc, target_of(m), true, inout graph, inout p)
         {
             return Result::Err(m);
         }
@@ -284,9 +285,9 @@ fn ordered_members(
     seen.resize(doc.scopes.len(), false);
     for i in 0..(p.imports.len() +% p.exports.len()) {
         let id = if i < p.imports.len() {
-            p.imports.try_get(i).unwrap_or(doc.selected)
+            p.imports.try_get(i).unwrap_or(selected_world(in doc))
         } else {
-            p.exports.try_get(i -% p.imports.len()).unwrap_or(doc.selected)
+            p.exports.try_get(i -% p.imports.len()).unwrap_or(selected_world(in doc))
         };
         if !seen.try_get(id).unwrap_or(true) {
             seen.try_set(id, true);
@@ -380,9 +381,9 @@ fn resources(
         docs(in b, m.docs, in "", inout p.output);
         text(inout p.output, in "linear struct ");
         let start = p.output.len();
-        camel(in b, m.name, inout p.output);
+        vesper_type(in b, m.name, inout p.output);
         p.claims.current = Origin::Declared(i);
-        claim(inout p.claims, TYPE_SPACE, in p.output[start..p.output.len()]);
+        claim(inout p.claims, Space::TypeSpace, in p.output[start..p.output.len()]);
         text(inout p.output, in " {\n    rep_idx: u32,\n    generation: u32,\n}\n");
         p.modes.try_set(i, LINEAR);
     }
@@ -429,14 +430,14 @@ fn operation(
         p.operation_names.push(spelling_claim(
             inout p.claims,
             Origin::ExportField(p.active),
-            EXPORT_SPACE,
+            Space::ExportSpace,
             in scratch.as_slice(),
         ));
     } else {
         p.operation_names.push(spelling_claim(
             inout p.claims,
             Origin::Operation(p.active),
-            m.owner,
+            Space::OwnerSpace(m.owner),
             in p.output[start..p.output.len()],
         ));
     }
@@ -457,7 +458,7 @@ fn operation(
         snake(in b, m.prefix, true, inout p.output);
         claim_parameter(inout params, inout p.claims, m.prefix, in p.output[pos..p.output.len()]);
         text(inout p.output, in ": ");
-        camel(in b, m.prefix, inout p.output);
+        vesper_type(in b, m.prefix, inout p.output);
         separator = true;
     }
     loop {
@@ -503,7 +504,7 @@ fn operation(
             );
         }
         text(inout p.output, in " -> ");
-        camel(in b, m.prefix, inout p.output);
+        vesper_type(in b, m.prefix, inout p.output);
     } else if eat(in doc, inout c, DASH) {
         expect(in doc, inout c, CLOSE);
         text(inout p.output, in " -> ");
@@ -538,13 +539,13 @@ fn destructor(
     p.operation_names.push(spelling_claim(
         inout p.claims,
         Origin::Destructor(p.active),
-        m.owner,
+        Space::OwnerSpace(m.owner),
         in p.output[start..p.output.len()],
     ));
     text(inout p.output, in "(sink ");
     snake(in b, m.name, true, inout p.output);
     text(inout p.output, in ": ");
-    camel(in b, m.name, inout p.output);
+    vesper_type(in b, m.name, inout p.output);
     text(inout p.output, in ");\n");
 }
 
@@ -588,7 +589,7 @@ fn block(
         text(inout p.output, in "linear effect ");
     }
     let start = p.output.len();
-    camel(in b, s.name, inout p.output);
+    vesper_type(in b, s.name, inout p.output);
     if s.world && !guest {
         text(inout p.output, in "Imports");
     }
@@ -603,7 +604,7 @@ fn block(
     p.block_names.push(spelling_claim(
         inout p.claims,
         origin,
-        TYPE_SPACE,
+        Space::TypeSpace,
         in p.output[start..p.output.len()],
     ));
     if !guest {
@@ -676,7 +677,7 @@ fn lower_declaration(
 }
 
 pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
-    let mut p = match resolve_plan(in doc, doc.selected) {
+    let mut p = match resolve_plan(in doc, selected_world(in doc)) {
         Result::Ok(resolved) => resolved,
         Result::Err(_) => return Fail::raise(PARSE),
     };
@@ -696,7 +697,7 @@ fn order_for_emission(
 }
 
 pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
-    let selected = scope(in doc, doc.selected);
+    let selected = scope(in doc, selected_world(in doc));
     for i in 0..member_count(in doc) {
         p.modes.push(UNDEFINED);
     }
@@ -735,7 +736,7 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
         );
     }
     for i in 0..p.imports.len() {
-        let id = p.imports.try_get(i).unwrap_or(doc.selected);
+        let id = p.imports.try_get(i).unwrap_or(selected_world(in doc));
         let s = scope(in doc, id);
         if has_capability(in doc, in p, s) {
             block(in b, in doc, id, false, inout p, inout scratch);
@@ -745,7 +746,7 @@ pub fn emit(in b: Slice[u8], in doc: Document, inout p: Plan) eff [Fail[u64]] {
         text(inout p.row, in "]");
     }
     for i in 0..p.exports.len() {
-        let id = p.exports.try_get(i).unwrap_or(doc.selected);
+        let id = p.exports.try_get(i).unwrap_or(selected_world(in doc));
         block(in b, in doc, id, true, inout p, inout scratch);
     }
     // Signature errors take priority over generated name collisions.

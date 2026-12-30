@@ -5,12 +5,7 @@
 // syntax; the bytes match LLVM's for the instructions it takes.
 
 use self::emit::{
-    ERROR_DUPLICATE_LABEL,
-    ERROR_EMPTY,
-    ERROR_OUT_OF_RANGE,
-    ERROR_UNKNOWN_INSTRUCTION,
-    ERROR_UNKNOWN_LABEL,
-    NO_LABEL,
+    AsmStatus,
     Output,
     PATCH_ARM64_ADR,
     PATCH_ARM64_IMM19,
@@ -49,9 +44,12 @@ const BYTE_SHIFT: u64 = 8;
 const BYTE_MASK: u64 = 0xff;
 // An AArch64 instruction is four bytes.
 const INSTRUCTION_SHIFT: u32 = 2;
+const PAGE_SHIFT: u32 = 12;
+const PAGE_OFFSET_BITS: u64 = 12;
+const ADD_IMM_SHIFT: u64 = 10;
 
 pub use self::emit::{
-    ERROR_NONE,
+    AsmStatus,
     FIXUP_ARM64_BRANCH,
     FIXUP_ARM64_PAGE,
     FIXUP_ARM64_PAGE_OFFSET,
@@ -69,11 +67,7 @@ pub use self::scan::{
     FLAG_GS,
     FLAG_PRE_INDEX,
     FLAG_RIP,
-    NO_REG,
-    OPERAND_IMM,
-    OPERAND_MEM,
-    OPERAND_REG,
-    OPERAND_SYM,
+    OperandKind,
     Operand,
     no_operand,
     operands,
@@ -83,15 +77,15 @@ pub use self::scan::{
 // Classes of `register_info` identifiers are this far apart.
 const CLASS_STRIDE: u64 = 256;
 
-// The identifier and width in bits of the register `name` of `arch`, or
-// (255, 0) when it names none. A general register's identifier is its
-// number; other classes are offset, so that `d8` and `x8` differ.
-pub fn register_info(arch: u64, in name: Slice[u8]) -> (u64, u64) {
+// The identifier and width in bits of the register `name` of `arch`: no
+// identifier and width 0 when it names none. A general register's identifier
+// is its number; other classes are offset, so that `d8` and `x8` differ.
+pub fn register_info(arch: u64, in name: Slice[u8]) -> (Option[u64], u64) {
     let op = register(arch, in name, 0, name.len());
-    if op.kind == OPERAND_REG {
-        (op.reg +% (op.class *% CLASS_STRIDE), op.bits)
+    if op.kind == OperandKind::Reg {
+        (Option::Some(op.reg +% (op.class *% CLASS_STRIDE)), op.bits)
     } else {
-        (NO_REG, 0)
+        (Option::None, 0)
     }
 }
 
@@ -102,7 +96,7 @@ pub struct Assembled {
     pub labels: ChunkSeq[Label],
     // The offset in `code` of each statement (instruction or label), in order.
     pub offsets: ChunkSeq[u64],
-    // ERROR_NONE, or why `line` (from 1) does not assemble.
+    // An `AsmStatus`: why `line` (from 1) does not assemble.
     pub error: u64,
     pub line: u64,
 }
@@ -195,23 +189,23 @@ fn find_label(
     start: u64,
     end: u64,
     from: u64,
-) -> u64 {
+) -> Option[u64] {
     let direction = at(in source, end -% 1);
     let numeric = is_local_reference(in source, start, end);
     let name_end = if numeric { end -% 1 } else { end };
-    let mut found = NO_LABEL;
+    let mut found: Option[u64] = Option::None;
     for i in 0..labels.len() {
         match labels.try_get(i) {
             Option::Some(label) => {
                 if same_range(in source, start, name_end, label.start, label.end) {
                     if !numeric {
-                        return i;
+                        return Option::Some(i);
                     }
                     if direction == ASCII_LOWER_F && label.statement > from {
-                        return i;
+                        return Option::Some(i);
                     }
                     if direction == ASCII_LOWER_B && label.statement < from {
-                        found = i;
+                        found = Option::Some(i);
                     }
                 }
             },
@@ -221,30 +215,30 @@ fn find_label(
     found
 }
 
-// The label an instruction's symbol operand names, or NO_LABEL.
+// The label an instruction's symbol operand names.
 fn target_label(
     in source: Slice[u8],
     in labels: ChunkSeq[Label],
     in ops: ChunkSeq[Operand],
     statement: u64,
-) -> u64 {
+) -> Option[u64] {
     for i in 0..ops.len() {
         let op = ops.try_get(i).unwrap_or(no_operand());
-        if op.kind == OPERAND_SYM || (op.kind == OPERAND_MEM && op.end != 0) {
+        if op.kind == OperandKind::Sym || (op.kind == OperandKind::Mem && op.end != 0) {
             let label = find_label(in source, in labels, op.start, op.end, statement);
-            if label != NO_LABEL {
+            if label.is_some() {
                 return label;
             }
         }
     }
-    NO_LABEL
+    Option::None
 }
 
 // Whether a symbol operand is a numeric label reference.
 fn names_local(in source: Slice[u8], in ops: ChunkSeq[Operand]) -> bool {
     for i in 0..ops.len() {
         let op = ops.try_get(i).unwrap_or(no_operand());
-        if (op.kind == OPERAND_SYM || (op.kind == OPERAND_MEM && op.end != 0))
+        if (op.kind == OperandKind::Sym || (op.kind == OperandKind::Mem && op.end != 0))
             && is_local_reference(in source, op.start, op.end)
         {
             return true;
@@ -275,6 +269,51 @@ fn or_word(inout code: ChunkSeq[u8], offset: u64, bits: u64) {
     set_bytes(inout code, offset, word | bits, WORD_BYTES);
 }
 
+// Resolve one symbolic fixup in a page-aligned image. All addresses are
+// offsets within that image, so relocation completes before publication.
+pub fn apply_fixup(inout code: ChunkSeq[u8], kind: u64, site: u64, target: u64) -> bool {
+    if site > code.len() || code.len() -% site < WORD_BYTES || target >= code.len() {
+        return false;
+    }
+    if kind == FIXUP_X86_BRANCH || kind == FIXUP_X86_PCREL {
+        let relative = target -% (site +% WORD_BYTES);
+        if !fits_signed(relative, REL32_BITS) {
+            return false;
+        }
+        set_bytes(inout code, site, relative, WORD_BYTES);
+        return true;
+    }
+    if site % WORD_BYTES != 0 {
+        return false;
+    }
+    if kind == FIXUP_ARM64_BRANCH {
+        if target % WORD_BYTES != 0 {
+            return false;
+        }
+        let delta = wrapping_u64(wrapping_shr_i64(wrapping_i64(target -% site), INSTRUCTION_SHIFT));
+        if !fits_signed(delta, IMM26_BITS) {
+            return false;
+        }
+        or_word(inout code, site, low_bits(delta, IMM26_BITS));
+    } else if kind == FIXUP_ARM64_PAGE {
+        let delta = wrapping_shr_u64(target, PAGE_SHIFT) -% wrapping_shr_u64(site, PAGE_SHIFT);
+        if !fits_signed(delta, ADR_BITS) {
+            return false;
+        }
+        let low = low_bits(delta, ADR_LOW_BITS);
+        let high = low_bits(
+            wrapping_shr_u64(delta, wrapping_u32(ADR_LOW_BITS)),
+            ADR_BITS -% ADR_LOW_BITS,
+        );
+        or_word(inout code, site, (low << ADR_LOW_SHIFT) | (high << ADR_HIGH_SHIFT));
+    } else if kind == FIXUP_ARM64_PAGE_OFFSET {
+        or_word(inout code, site, low_bits(target, PAGE_OFFSET_BITS) << ADD_IMM_SHIFT);
+    } else {
+        return false;
+    }
+    true
+}
+
 // Fill in the branches to labels. A one-byte branch that does not reach
 // marks its statement in `long`, and the answer is then false. A branch
 // out of every form's range sets `failed` to its statement.
@@ -282,7 +321,7 @@ fn patch(
     inout r#out: Output,
     in labels: ChunkSeq[Label],
     inout long: ChunkSeq[bool],
-    inout failed: u64,
+    inout failed: Option[u64],
 ) -> bool {
     let mut fits = true;
     for i in 0..r#out.pending.len() {
@@ -305,7 +344,7 @@ fn patch(
         } else if p.patch == PATCH_X86_REL32 {
             let relative = target -% p.end;
             if !fits_signed(relative, REL32_BITS) {
-                failed = p.statement;
+                failed = Option::Some(p.statement);
             }
             set_bytes(inout r#out.code, p.offset, relative, WORD_BYTES);
         } else {
@@ -316,17 +355,17 @@ fn patch(
             );
             if p.patch == PATCH_ARM64_IMM26 {
                 if !fits_signed(words, IMM26_BITS) {
-                    failed = p.statement;
+                    failed = Option::Some(p.statement);
                 }
                 or_word(inout r#out.code, p.offset, low_bits(words, IMM26_BITS));
             } else if p.patch == PATCH_ARM64_IMM19 {
                 if !fits_signed(words, IMM19_BITS) {
-                    failed = p.statement;
+                    failed = Option::Some(p.statement);
                 }
                 or_word(inout r#out.code, p.offset, low_bits(words, IMM19_BITS) << IMM19_SHIFT);
             } else if p.patch == PATCH_ARM64_ADR {
                 if !fits_signed(relative, ADR_BITS) {
-                    failed = p.statement;
+                    failed = Option::Some(p.statement);
                 }
                 let low = low_bits(relative, ADR_LOW_BITS);
                 let shifted = wrapping_shr_u64(relative, wrapping_u32(ADR_LOW_BITS));
@@ -369,9 +408,9 @@ pub fn assemble(arch: u64, in source: Slice[u8]) -> Assembled {
         if is_label(in source, in s) {
             let end = s.end -% 1;
             if !all_digits(in source, s.start, end)
-                && find_label(in source, in labels, s.start, end, i) != NO_LABEL
+                && find_label(in source, in labels, s.start, end, i).is_some()
             {
-                return failure(ERROR_DUPLICATE_LABEL, s.line);
+                return failure(AsmStatus::DuplicateLabel, s.line);
             }
             labels.push(Label { start: s.start, end, statement: i, offset: 0 });
         }
@@ -399,15 +438,15 @@ pub fn assemble(arch: u64, in source: Slice[u8]) -> Assembled {
             let name_end = word_end(in source, s.start, s.end);
             let mut ops = ChunkSeq::new[Operand]();
             if name_end == s.start {
-                return failure(ERROR_UNKNOWN_INSTRUCTION, s.line);
+                return failure(AsmStatus::UnknownInstruction, s.line);
             }
             if !operands(arch, in source, name_end, s.end, inout ops) {
-                return failure(self::emit::ERROR_BAD_OPERANDS, s.line);
+                return failure(AsmStatus::BadOperands, s.line);
             }
             let label = target_label(in source, in labels, in ops, i);
             let local = names_local(in source, in ops);
-            if label == NO_LABEL && local {
-                return failure(ERROR_UNKNOWN_LABEL, s.line);
+            if label.is_none() && local {
+                return failure(AsmStatus::UnknownLabel, s.line);
             }
             let error = if arch == ARCH_X86_64 {
                 self::x86_64::encode(
@@ -423,25 +462,28 @@ pub fn assemble(arch: u64, in source: Slice[u8]) -> Assembled {
             } else {
                 self::aarch64::encode(in source, s.start, name_end, in ops, label, i, inout r#out)
             };
-            if error != ERROR_NONE {
+            if error != AsmStatus::Encoded {
                 return failure(error, s.line);
             }
         }
-        let mut failed = NO_LABEL;
+        let mut failed: Option[u64] = Option::None;
         let fits = patch(inout r#out, in labels, inout long, inout failed);
-        if failed != NO_LABEL {
-            let line = match statements.try_get(failed) {
-                Option::Some(s) => s.line,
-                Option::None => 0,
-            };
-            return failure(ERROR_OUT_OF_RANGE, line);
+        match failed {
+            Option::Some(statement) => {
+                let line = match statements.try_get(statement) {
+                    Option::Some(s) => s.line,
+                    Option::None => 0,
+                };
+                return failure(AsmStatus::OutOfRange, line);
+            },
+            Option::None => {},
         }
         if fits {
             if r#out.code.len() == 0 {
-                return failure(ERROR_EMPTY, 0);
+                return failure(AsmStatus::Empty, 0);
             }
             let Output { code, fixups, pending: _ } = r#out;
-            return Assembled { code, fixups, labels, offsets, error: ERROR_NONE, line: 0 };
+            return Assembled { code, fixups, labels, offsets, error: AsmStatus::Encoded, line: 0 };
         }
     }
 }
@@ -454,7 +496,7 @@ test {
         let arch = if arch_flag { ARCH_X86_64 } else { ARCH_AARCH64 };
         let res = assemble(arch, in raw.as_slice());
         let _ = register_info(arch, in raw.as_slice());
-        if res.error == ERROR_NONE {
+        if res.error == AsmStatus::Encoded {
             !res.code.is_empty()
                 && (arch != ARCH_AARCH64 || (res.code.len() & ASM_WORD_ALIGN_MASK) == 0)
         } else {
@@ -465,9 +507,9 @@ test {
     fn test_assemble_basic_samples() -> bool {
         let ax = assemble(ARCH_X86_64, in "nop\nret\nmov rax, rbx\n".as_bytes());
         let aa = assemble(ARCH_AARCH64, in "nop\nret\nmov x0, x1\n".as_bytes());
-        ax.error == ERROR_NONE
+        ax.error == AsmStatus::Encoded
             && !ax.code.is_empty()
-            && aa.error == ERROR_NONE
+            && aa.error == AsmStatus::Encoded
             && !aa.code.is_empty()
             && (aa.code.len() & ASM_WORD_ALIGN_MASK) == 0
     }

@@ -7,7 +7,8 @@ theorem dispatch_same (r : ExpressionCalls) {a b : BinaryBody} {report : ReportL
     (two : DispatchLinks (attachExpr r v g) b report)
     (p : P) (room : CoreRoom p) (agree : Deeper p a.run b.run) :
     emitExpr (attachExpr r u f) p = emitExpr (attachExpr r v g) p := by
-  let q := openedExpr p
+  -- The dispatch clears the statement flag before it reaches the binary call.
+  let q := {openedExpr p with statement_head := false}
   have same : u = v := by
     funext x
     exact settles_unique _ (one.1 x) (two.1 x)
@@ -17,8 +18,9 @@ theorem dispatch_same (r : ExpressionCalls) {a b : BinaryBody} {report : ReportL
     intro fit
     exact agree (bodyState q) (body_deeper fit) room 0
   rw [expression_dispatch, expression_dispatch]
-  dsimp only [exprFirst, exprRegion, exprCycle, exprJump, exprTail, attachExpr]
-  rw [show f (openedExpr p) 0 = g (openedExpr p) 0 from binary]
+  dsimp only [exprFirst, exprHead, exprRegion, exprCycle, exprJump, exprTail, attachExpr]
+  rw [show f {openedExpr p with statement_head := false} 0 =
+      g {openedExpr p with statement_head := false} 0 from binary]
 
 structure LinkedImports (r : InfixInputs) (post : InnerPostfix) (forms : ExpressionCalls) : Prop where
   error : ErrorHandler r.report r.error

@@ -6,10 +6,12 @@
 // would print through `Type::to_string` (a tuple, a function) is declined.
 
 use @vesper/ast::{Ast, TYPE_INT_LITERAL, TYPE_TUPLE, TypeNode, list_at, list_len, lit_at, type_at};
+use @vesper/ast::wire::{Integer, Order, integer};
 use @vesper/ast::wire_consts::{
     WIRE_CONST,
     WIRE_CONST_CARRIER,
     WIRE_CONST_VALUE,
+    wire_const_type,
     written_wire_const,
 };
 use @vesper/check-data::util::{add, inc, return_vector, take_vector, u32_at, u64_at, u8_at};
@@ -26,18 +28,7 @@ use self::codes::{
     WIRE_MISMATCH,
     WIRE_QUANTIZED,
 };
-use self::kinds::{
-    Cx,
-    adtn,
-    fieldn,
-    is_block,
-    is_wire_integer,
-    item_at,
-    nm,
-    push_diag,
-    set32,
-    variantn,
-};
+use self::kinds::{Cx, adtn, fieldn, is_block, item_at, nm, push_diag, set32, variantn};
 
 // `wire::MAX_WIRE_BYTES`: the largest byte array or padding field.
 const MAX_WIRE_BYTES: u64 = 1048576;
@@ -73,17 +64,11 @@ const FIELD_DECLINED: u8 = 2;
 
 // The `MAX_LAYOUT_DEPTH` of @vesper/bridge, and `WIRE_INTEGER_BITS` (8, 16, 32, 64).
 const MAX_LAYOUT_DEPTH: u64 = 128;
-const BITS_PER_BYTE: u64 = 8;
-const BITS_8: u64 = 8;
-const BITS_16: u64 = 16;
-const BITS_32: u64 = 32;
-const BITS_64: u64 = 64;
-const BITS_128: u64 = 128;
 
 // The messages of `wire::check` and `LayoutError`'s `Display`.
 const MSG_NOT_COPY: Str = "' must be a non-generic copy struct (write `wire struct`)";
 const MSG_FIELD_ERROR: Str = "' field '";
-const MSG_ADMIT: Str = "wire struct fields must admit every bit pattern: fixed-width integers, ByteArray[N], ZeroPad[N] or wire structs, not '";
+const MSG_ADMIT: Str = "wire struct fields must admit every bit pattern: fixed-width integers, WireFlag8, WireTag16, ByteArray[N], ZeroPad[N] or wire structs, not '";
 const MSG_ARG_COUNT: Str = "ByteArray and ZeroPad take one decimal length, as in ByteArray[16]";
 const MSG_RANGE: Str = "byte array length must be 1..=1048576";
 const MSG_NOT_WIRE_FIELD: Str = " is not a wire field type";
@@ -94,7 +79,6 @@ const MSG_DEPTH: Str = "DepthLimit";
 const MSG_COMPLEXITY: Str = "ComplexityLimit";
 const MSG_UNKNOWN_STRUCT: Str = "UnknownStruct(\"";
 const MSG_RECURSIVE: Str = "RecursiveStruct([";
-const MSG_INVALID_WIDTH: Str = "InvalidIntegerWidth(";
 const MSG_UNSUPPORTED_BOOL: Str = "UnsupportedType(\"bool does not admit every bit pattern\")";
 const MSG_OFFSET: Str = "offset ";
 const MSG_ALIGNMENT: Str = " requires alignment ";
@@ -117,6 +101,8 @@ const BOOL_TYPE: Str = "bool";
 // The first letter of a signed integer type.
 const SIGNED_HEAD: u8 = 105;
 const MAX_U64: u64 = 18446744073709551615;
+const BYTE_BITS: u64 = 8;
+const U64_BITS: u64 = 64;
 const MSG_CONST_KIND: Str = "a const field is an integer, ByteArray[N] or ZeroPad[N]";
 const MSG_CONST_INTEGER: Str = "a const integer field takes an integer in the range of '";
 const MSG_CONST_BYTES: Str = "a const ByteArray field takes *b\"...\" of its length";
@@ -131,8 +117,6 @@ copy struct WireField {
     size: u64,
     // Its alignment.
     align: u64,
-    // The integer width in bits, for the width check.
-    bits: u64,
     // The nested wire struct.
     named: u32,
     // Whether it is the `u16le` of a quantized scale.
@@ -145,7 +129,6 @@ fn field_error() -> WireField {
         kind: FIELD_INTEGER,
         size: 0,
         align: 1,
-        bits: 0,
         named: 0,
         scale: false,
     }
@@ -157,69 +140,21 @@ fn field_declined() -> WireField {
         kind: FIELD_INTEGER,
         size: 0,
         align: 1,
-        bits: 0,
         named: 0,
         scale: false,
     }
 }
 
 fn field_ok(kind: u8, size: u64, align: u64) -> WireField {
-    WireField { status: FIELD_OK, kind, size, align, bits: 0, named: 0, scale: false }
+    WireField { status: FIELD_OK, kind, size, align, named: 0, scale: false }
 }
 
-// The width in bytes of the explicit-endian integer `name`: `u16le` is 2.
-fn integer_bytes(in state: St, name: u32) -> u64 {
-    // `[ui](16|32|64)(le|be)`: the first digit tells the width.
-    let first = state.names.byte(name, WIDTH_AT);
-    if first == DIGIT_ONE {
-        return WIDTH_16_BYTES;
-    }
-    if first == DIGIT_THREE {
-        return WIDTH_32_BYTES;
-    }
-    WIDTH_64_BYTES
-}
-
-// Where the width starts in a wire integer name, its first digit and the
-// byte widths of the three widths.
-const WIDTH_AT: u64 = 1;
-const DIGIT_ONE: u8 = 49;
-const DIGIT_THREE: u8 = 51;
-const WIDTH_16_BYTES: u64 = 2;
-const WIDTH_32_BYTES: u64 = 4;
-const WIDTH_64_BYTES: u64 = 8;
-
-// The width in bits of the native integer `name` (the names of
-// `numeric::IntegerKind::from_name`), or 0.
-fn native_bits(in state: St, name: u32) -> u64 {
-    if state.names.spells(name, in "u8".as_bytes())
-        || state.names.spells(name, in "i8".as_bytes())
-    {
-        return BITS_8;
-    }
-    if state.names.spells(name, in "u16".as_bytes())
-        || state.names.spells(name, in "i16".as_bytes())
-    {
-        return BITS_16;
-    }
-    if state.names.spells(name, in "u32".as_bytes())
-        || state.names.spells(name, in "i32".as_bytes())
-    {
-        return BITS_32;
-    }
-    if state.names.spells(name, in "u64".as_bytes())
-        || state.names.spells(name, in "i64".as_bytes())
-        || state.names.spells(name, in "usize".as_bytes())
-        || state.names.spells(name, in "isize".as_bytes())
-    {
-        return BITS_64;
-    }
-    if state.names.spells(name, in "u128".as_bytes())
-        || state.names.spells(name, in "i128".as_bytes())
-    {
-        return BITS_128;
-    }
-    0
+// Native fields impose a padding obligation within the record. Accesses
+// still use the unaligned byte primitives irrespective of the base address.
+fn field_integer(in state: St, name: u32) -> Option[Integer] {
+    let start = state.names.start(name);
+    let end = state.names.end(name);
+    integer(in state.names.text[start..end])
 }
 
 // The outcome of reading the one argument of `ByteArray[N]` or `ZeroPad[N]`.
@@ -360,20 +295,10 @@ fn field_layout(
         return const_layout(in state, in ctx, in ast, ty, inout message);
     }
     if args == 0 {
-        if is_wire_integer(in state, name) {
-            // Explicit-endian integers are byte aligned.
-            let size = integer_bytes(in state, name);
-            let mut field = field_ok(FIELD_INTEGER, size, 1);
-            field.bits = size *% BITS_PER_BYTE;
+        if let Option::Some(t) = field_integer(in state, name) {
+            let align = if t.order == Order::Native { t.bytes } else { 1 };
+            let mut field = field_ok(FIELD_INTEGER, t.bytes, align);
             field.scale = state.names.spells(name, in SCALE_TYPE.as_bytes());
-            return field;
-        }
-        let bits = native_bits(in state, name);
-        if bits != 0 {
-            // A native integer is aligned to its width.
-            let size = bits / BITS_PER_BYTE;
-            let mut field = field_ok(FIELD_INTEGER, size, size);
-            field.bits = bits;
             return field;
         }
         if state.names.spells(name, in BOOL_TYPE.as_bytes()) {
@@ -432,7 +357,7 @@ fn const_layout(
     };
     if field.kind == FIELD_INTEGER {
         if value.kind == TYPE_INT_LITERAL
-            && integer_fits(in state, in ast, carrier, value.a, field.bits)
+            && integer_fits(in state, in ast, carrier, value.a, field.size *% BYTE_BITS)
         {
             return field;
         }
@@ -464,10 +389,10 @@ fn integer_fits(in state: St, in ast: Ast, carrier: u32, literal: u32, bits: u64
     }
     let mut spelled = ChunkSeq::new[u8]();
     state.names.write(nm(in state, type_at(in ast, carrier).a), inout spelled);
-    let largest = if bits >= BITS_64 {
+    let largest = if bits >= U64_BITS {
         MAX_U64
     } else {
-        (1u64 << bits) -% 1
+        wrapping_shl_u64(1, wrapping_u32(bits)) -% 1
     };
     if spelled.try_get(0).unwrap_or(0) != SIGNED_HEAD {
         return !value.neg && value.bits <= largest;
@@ -506,39 +431,67 @@ fn diagnose_const_writes(inout state: St, in ast: Ast) -> bool {
     diagnosed
 }
 
+// For editors, a field's half-open byte range in its declaring wire
+// struct. Both indices are independent of the checker's name interner.
+// Nested fields get their own rows when visiting their declaration.
+pub copy struct WireMember {
+    pub declaration_start: u64,
+    pub index: u64,
+    pub offset: u64,
+    pub end: u64,
+}
+
 // The declarations the layout check reads, in declaration order, with the
 // span of each name (the last declaration's, as `wire::check`'s map keeps).
-struct Layouts {
+pub struct Layouts {
+    sizes: ChunkSeq[u64],
+    offsets: ChunkSeq[u64],
+    value_types: ChunkSeq[u32],
     names: ChunkSeq[u32],
+    // Source names and field types are needed only during interface export.
+    source_names: ChunkSeq[u32],
+    field_types: ChunkSeq[u32],
     first: ChunkSeq[u64],
     count: ChunkSeq[u64],
     field_names: ChunkSeq[u32],
     field_kinds: ChunkSeq[u8],
     field_sizes: ChunkSeq[u64],
     field_aligns: ChunkSeq[u64],
-    field_bits: ChunkSeq[u64],
     field_named: ChunkSeq[u32],
     field_scale: ChunkSeq[bool],
     span_names: ChunkSeq[u32],
     span_starts: ChunkSeq[u64],
     span_ends: ChunkSeq[u64],
+    // Records whose `view_wire` another module of the package writes by hand.
+    decoded: ChunkSeq[u64],
+    // The methods the modules of the package write on those records: the
+    // record of each, and its interned name.
+    method_records: ChunkSeq[u64],
+    method_names: ChunkSeq[u32],
 }
 
-fn layouts_new() -> Layouts {
+pub fn layouts_new() -> Layouts {
     Layouts {
+        sizes: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        value_types: ChunkSeq::new[u32](),
         names: ChunkSeq::new[u32](),
+        source_names: ChunkSeq::new[u32](),
+        field_types: ChunkSeq::new[u32](),
         first: ChunkSeq::new[u64](),
         count: ChunkSeq::new[u64](),
         field_names: ChunkSeq::new[u32](),
         field_kinds: ChunkSeq::new[u8](),
         field_sizes: ChunkSeq::new[u64](),
         field_aligns: ChunkSeq::new[u64](),
-        field_bits: ChunkSeq::new[u64](),
         field_named: ChunkSeq::new[u32](),
         field_scale: ChunkSeq::new[bool](),
         span_names: ChunkSeq::new[u32](),
         span_starts: ChunkSeq::new[u64](),
         span_ends: ChunkSeq::new[u64](),
+        decoded: ChunkSeq::new[u64](),
+        method_records: ChunkSeq::new[u64](),
+        method_names: ChunkSeq::new[u32](),
     }
 }
 
@@ -571,7 +524,7 @@ fn span_row(in l: Layouts, name: u32) -> u64 {
 }
 
 // The declaration of `name`, or none.
-fn declaration(in l: Layouts, name: u32) -> Option[u64] {
+pub fn declaration(in l: Layouts, name: u32) -> Option[u64] {
     for i in 0..l.names.len() {
         if u32_at(in l.names, i) == name {
             return Option::Some(i);
@@ -615,7 +568,83 @@ fn put_padding(inout r#out: ChunkSeq[u8], offset: u64, align: u64) {
     r#out.push(CLOSE_BRACKET_CHAR);
 }
 
-// What `visit` answers: the size and alignment of a layout.
+// A published wire layout names the source declaration and records its
+// fields at byte offsets. Nested fields are recorded in place, even if
+// the nested declaration is private to the package.
+pub struct WireLayout {
+    pub name: u32,
+    pub text: ChunkSeq[u8],
+}
+
+struct LayoutText {
+    quote: Option[u8],
+    text: ChunkSeq[u8],
+}
+
+// Record values after lowering so equivalent literals have one spelling.
+// Length and carrier are part of the layout, even for a fixed field.
+fn record_value(in ast: Ast, node: TypeNode, inout text: ChunkSeq[u8]) {
+    put(inout text, in " = ");
+    if list_len(in ast, node.b) == WIRE_CONST_VALUE {
+        put(inout text, in "ZeroPad::ZERO");
+        return;
+    }
+    let value = type_at(in ast, list_at(in ast, node.b, WIRE_CONST_VALUE));
+    if value.kind == TYPE_INT_LITERAL {
+        let literal = lit_at(in ast, value.a);
+        if literal.neg && literal.bits != 0 {
+            text.push(b'-');
+        }
+        push_size(inout text, literal.bits);
+        return;
+    }
+    text.push(OPEN_BRACKET_CHAR);
+    for i in 0..list_len(in ast, value.a) {
+        let element = type_at(in ast, list_at(in ast, value.a, i));
+        if i > 0 {
+            put(inout text, in ", ");
+        }
+        push_size(inout text, lit_at(in ast, element.a).bits);
+    }
+    text.push(CLOSE_BRACKET_CHAR);
+}
+
+fn record_field(
+    in state: St,
+    in ast: Ast,
+    in l: Layouts,
+    f: u64,
+    offset: u64,
+    quote: u8,
+    inout text: ChunkSeq[u8],
+) {
+    state.names.write(u32_at(in l.field_names, f), inout text);
+    put(inout text, in " @");
+    push_size(inout text, offset);
+    put(inout text, in ": ");
+    text.push(quote);
+    let ty = u32_at(in l.field_types, f);
+    let fixed = wire_const_type(in ast, ty);
+    let carrier = match fixed {
+        Option::Some(node) => list_at(in ast, node.b, WIRE_CONST_CARRIER),
+        Option::None => ty,
+    };
+    state.names.write(nm(in state, type_at(in ast, carrier).a), inout text);
+    text.push(quote);
+    let kind = u8_at(in l.field_kinds, f);
+    if kind == FIELD_BYTES || kind == FIELD_PADDING {
+        text.push(OPEN_BRACKET_CHAR);
+        push_size(inout text, u64_at(in l.field_sizes, f));
+        text.push(CLOSE_BRACKET_CHAR);
+    } else if kind == FIELD_STRUCT {
+        text.push(SPACE);
+    }
+    if let Option::Some(node) = fixed {
+        record_value(in ast, node, inout text);
+    }
+}
+
+// The size and alignment returned by `visit`.
 copy struct Visited {
     ok: bool,
     size: u64,
@@ -630,11 +659,13 @@ fn visit_failed() -> Visited {
 // message in `message`.
 fn visit(
     in state: St,
-    in l: Layouts,
+    in ast: Ast,
+    inout l: Layouts,
     name: u32,
     inout visiting: ChunkSeq[u32],
     inout budget: u64,
     inout message: ChunkSeq[u8],
+    inout record: LayoutText,
 ) -> Visited {
     if seen_name(in visiting, name) {
         put_layout_head(in state, name, 0, false, inout message);
@@ -674,6 +705,9 @@ fn visit(
     let count = u64_at(in l.count, at);
     let mut size: u64 = 0;
     let mut align: u64 = 1;
+    if record.quote.is_some() {
+        put(inout record.text, in "{ ");
+    }
     for k in 0..count {
         let f = add(first, k);
         let field = u32_at(in l.field_names, f);
@@ -690,26 +724,26 @@ fn visit(
                 return visit_failed();
             }
         }
+        if let Option::Some(quote) = record.quote {
+            if k > 0 {
+                put(inout record.text, in ", ");
+            }
+            record_field(in state, in ast, in l, f, size, quote, inout record.text);
+        }
         let kind = u8_at(in l.field_kinds, f);
         let mut field_size = u64_at(in l.field_sizes, f);
         let mut field_align = u64_at(in l.field_aligns, f);
-        if kind == FIELD_INTEGER {
-            let bits = u64_at(in l.field_bits, f);
-            if bits != BITS_8 && bits != BITS_16 && bits != BITS_32 && bits != BITS_64 {
-                put_layout_head(in state, name, field, true, inout message);
-                put(inout message, in MSG_INVALID_WIDTH);
-                push_size(inout message, bits);
-                message.push(CLOSE_PAREN_CHAR);
-                return visit_failed();
-            }
-        } else if kind == FIELD_STRUCT {
+        if kind == FIELD_STRUCT {
+            let nested_name = u32_at(in l.field_named, f);
             let nested = visit(
                 in state,
-                in l,
-                u32_at(in l.field_named, f),
+                in ast,
+                inout l,
+                nested_name,
                 inout visiting,
                 inout budget,
                 inout message,
+                inout record,
             );
             if !nested.ok {
                 return visit_failed();
@@ -726,6 +760,8 @@ fn visit(
             put_padding(inout message, size, field_align);
             return visit_failed();
         }
+        let _ = l.offsets.try_set(f, size);
+        let _ = l.field_sizes.try_set(f, field_size);
         size = add(size, field_size);
         if field_align > align {
             align = field_align;
@@ -736,7 +772,14 @@ fn visit(
         put_padding(inout message, size, align);
         return visit_failed();
     }
+    let _ = l.sizes.try_set(at, size);
     visiting.truncate(visiting.len() -% 1);
+    if record.quote.is_some() {
+        put(inout record.text, in " } size ");
+        push_size(inout record.text, size);
+        put(inout record.text, in " align ");
+        push_size(inout record.text, align);
+    }
     Visited { ok: true, size, align }
 }
 
@@ -778,6 +821,31 @@ fn wire_diag(
     push_diag(inout state, C_WIRE, start, end, in message);
 }
 
+// Runs the layout check and reads each field's range from the cursors the
+// padding and overflow checks used.
+pub fn check_layouts(inout state: St, inout ctx: Cx, in ast: Ast) -> (bool, ChunkSeq[WireMember]) {
+    let mut members = ChunkSeq::new[WireMember]();
+    let mut l = layouts_new();
+    if !check_wires(inout state, inout ctx, in ast, inout l) {
+        return (false, members);
+    }
+    // A diagnosed module has no complete set of offsets.
+    if !state.diag_codes.is_empty() {
+        return (true, members);
+    }
+    for at in 0..l.names.len() {
+        let declaration_start = u64_at(in l.span_starts, span_row(in l, u32_at(in l.names, at)));
+        let first = u64_at(in l.first, at);
+        for k in 0..u64_at(in l.count, at) {
+            let f = add(first, k);
+            let offset = u64_at(in l.offsets, f);
+            let end = add(offset, u64_at(in l.field_sizes, f));
+            members.push(WireMember { declaration_start, index: k, offset, end });
+        }
+    }
+    (true, members)
+}
+
 // `wire::check`: the layout rows of every wire struct, pushed in Rust's order
 // (the field and shape rows in declaration order, then a layout row per name in
 // name order), and `ctx.wire_status` of each struct whose layout it accepts
@@ -785,8 +853,21 @@ fn wire_diag(
 // With a field or shape row, or a duplicate declaration, no struct is kept.
 // False when a field type is one this port cannot print in its message (the
 // caller declines).
-pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
-    let mut l = layouts_new();
+pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast, inout l: Layouts) -> bool {
+    let (complete, _) = record_wires(inout state, inout ctx, in ast, Option::None, inout l);
+    complete
+}
+
+// The checker and exporter use the very same traversal. A supplied
+// quote marks type names for qualification when writing the interface.
+pub fn record_wires(
+    inout state: St,
+    inout ctx: Cx,
+    in ast: Ast,
+    quote: Option[u8],
+    inout l: Layouts,
+) -> (bool, ChunkSeq[WireLayout]) {
+    let mut rows = ChunkSeq::new[WireLayout]();
     let mut diagnosed = diagnose_const_writes(inout state, in ast);
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
@@ -809,6 +890,10 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
             continue;
         }
         l.names.push(name);
+        l.sizes.push(0);
+        if quote.is_some() {
+            l.source_names.push(adt.name);
+        }
         l.first.push(l.field_names.len());
         let mut count: u64 = 0;
         for v in 0..list_len(in ast, adt.variants) {
@@ -819,7 +904,7 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
                 let mut error = take_vector[u8](inout state.vectors.bytes);
                 let layout = field_layout(in state, in ctx, in ast, field.ty, inout error);
                 if layout.status == FIELD_DECLINED {
-                    return false;
+                    return (false, rows);
                 }
                 if layout.status == FIELD_ERROR {
                     let mut message = ChunkSeq::new[u8]();
@@ -835,10 +920,19 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
                 }
                 return_vector[u8](inout state.vectors.bytes, sink error);
                 l.field_names.push(field_name);
+                l.offsets.push(0);
+                // A const field is projected as its carrier.
+                let declared = match wire_const_type(in ast, field.ty) {
+                    Option::Some(constant) => list_at(in ast, constant.b, WIRE_CONST_CARRIER),
+                    Option::None => field.ty,
+                };
+                l.value_types.push(nm(in state, type_at(in ast, declared).a));
+                if quote.is_some() {
+                    l.field_types.push(field.ty);
+                }
                 l.field_kinds.push(layout.kind);
                 l.field_sizes.push(layout.size);
                 l.field_aligns.push(layout.align);
-                l.field_bits.push(layout.bits);
                 l.field_named.push(layout.named);
                 l.field_scale.push(layout.scale);
                 count = inc(count);
@@ -847,7 +941,7 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
         l.count.push(count);
     }
     if diagnosed {
-        return true;
+        return (true, rows);
     }
     // `Registry::new`: the first repeated declaration.
     for i in 0..l.names.len() {
@@ -865,7 +959,7 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
                     in message,
                 );
                 return_vector[u8](inout state.vectors.bytes, sink message);
-                return true;
+                return (true, rows);
             }
         }
     }
@@ -890,7 +984,17 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
         let mut visiting = take_vector[u32](inout state.vectors.ids);
         let mut budget: u64 = LAYOUT_FIELD_BUDGET;
         let mut message = take_vector[u8](inout state.vectors.bytes);
-        let layout = visit(in state, in l, name, inout visiting, inout budget, inout message);
+        let mut record = LayoutText { quote, text: ChunkSeq::new[u8]() };
+        let layout = visit(
+            in state,
+            in ast,
+            inout l,
+            name,
+            inout visiting,
+            inout budget,
+            inout message,
+            inout record,
+        );
         return_vector[u32](inout state.vectors.ids, sink visiting);
         if !layout.ok {
             let row = span_row(in l, name);
@@ -908,6 +1012,10 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
             Option::Some(at) => at,
             Option::None => continue,
         };
+        if quote.is_some() {
+            let LayoutText { quote: _, text } = record;
+            rows.push(sink WireLayout { name: u32_at(in l.source_names, at), text });
+        }
         let first = u64_at(in l.first, at);
         let count = u64_at(in l.count, at);
         let quantized = count == BLOCK_FIELDS
@@ -931,7 +1039,46 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
         }
     }
     return_vector[u32](inout state.vectors.ids, sink order);
-    true
+    (true, rows)
+}
+
+// Offsets are the very cursors used in the padding and overflow checks.
+// Nothing recomputes layout at a projection site.
+pub copy enum Storage {
+    WireScalar(Integer),
+    WireNested(u64),
+    WireBytes,
+    WirePadding,
+}
+
+pub copy struct Projection {
+    offset: u64,
+    size: u64,
+    storage: Storage,
+}
+
+pub fn projection(in state: St, in l: Layouts, record: u64, field: u32) -> Option[Projection] {
+    let first = u64_at(in l.first, record);
+    for i in 0..u64_at(in l.count, record) {
+        let f = add(first, i);
+        if u32_at(in l.field_names, f) != field {
+            continue;
+        }
+        let name = u32_at(in l.value_types, f);
+        let storage = match u8_at(in l.field_kinds, f) {
+            FIELD_STRUCT => Storage::WireNested(declaration(in l, name)?),
+            FIELD_BYTES => Storage::WireBytes,
+            FIELD_PADDING => Storage::WirePadding,
+            FIELD_INTEGER => Storage::WireScalar(field_integer(in state, name)?),
+            _ => return Option::None,
+        };
+        return Option::Some(Projection {
+            offset: u64_at(in l.offsets, f),
+            size: u64_at(in l.field_sizes, f),
+            storage,
+        });
+    }
+    Option::None
 }
 
 fn bool_at(in values: Slice[bool], i: u64) -> bool {

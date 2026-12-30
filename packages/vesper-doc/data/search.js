@@ -13,6 +13,7 @@ function tokens(text) {
     const c = text[i];
     if (/\s/.test(c)) { i++; continue; }
     if (c === "-" && text[i + 1] === ">") { out.push({ arrow: true }); i += 2; }
+    else if (c === ":" && text[i + 1] === ":") { out.push({ sym: "::" }); i += 2; }
     else if ("[](),.{}".includes(c)) { out.push({ sym: c }); i++; }
     else if (/[A-Za-z0-9_]/.test(c)) {
       let j = i;
@@ -30,8 +31,11 @@ function parseQuery(text) {
   const toks = tokens(text);
   if (toks.length === 0) throw new Error("empty query");
   if (!toks.some((t) => t.arrow)) {
-    if (toks.length === 1 && toks[0].word !== undefined) return { name: toks[0].word };
-    throw new Error("a signature query needs '->'; a name query is one word");
+    // One name, `sum` or `Pair::sum`: words with `::` between them.
+    if (toks.length % 2 === 1 &&
+        toks.every((t, k) => (k % 2 === 0 ? t.word !== undefined : t.sym === "::")))
+      return { name: toks.map((t) => (t.word !== undefined ? t.word : t.sym)).join("") };
+    throw new Error("a signature query needs '->'; a name query is one name");
   }
   let at = 0;
   const peek = () => toks[at];

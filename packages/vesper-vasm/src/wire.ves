@@ -45,7 +45,6 @@ const WIDTH_8: u64 = 8;
 const COUNTED_TYPES: Str = "ByteArray ZeroPad";
 // How deep wire structs may nest.
 const MAX_DEPTH: u64 = 8;
-const NOT_FOUND: u64 = 18446744073709551615;
 // The code of the refusal.
 const CODE: Str = " (E0836)";
 
@@ -68,28 +67,11 @@ fn token_at(in toks: ChunkSeq[Token], at: u64) -> Token {
 }
 
 fn spells(in bytes: Slice[u8], in word: Str) -> bool {
-    let want = word.as_bytes();
-    if bytes.len() != want.len() {
-        return false;
-    }
-    for i in 0..want.len() {
-        if byte_at(in bytes, i) != byte_at(in want, i) {
-            return false;
-        }
-    }
-    true
+    bytes.eq(in word.as_bytes())
 }
 
 fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if byte_at(in a, i) != byte_at(in b, i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 fn word_is(in text: Slice[u8], in toks: ChunkSeq[Token], at: u64, in word: Str) -> bool {
@@ -131,8 +113,8 @@ fn integer_width(in name: Slice[u8]) -> u64 {
     }
 }
 
-// The value of a decimal or `0x` literal, or `NOT_FOUND`.
-fn literal(in bytes: Slice[u8]) -> u64 {
+// The value of a decimal or `0x` literal.
+fn literal(in bytes: Slice[u8]) -> Option[u64] {
     let hex = bytes.len() > 2
         && byte_at(in bytes, 0) == ASCII_ZERO
         && byte_at(in bytes, 1) == ASCII_LOWER_X;
@@ -150,11 +132,11 @@ fn literal(in bytes: Slice[u8]) -> u64 {
             widen_u64(c -% ASCII_ZERO)
         };
         if digit >= base {
-            return NOT_FOUND;
+            return Option::None;
         }
         value = (value *% base) +% digit;
     }
-    value
+    Option::Some(value)
 }
 
 // Whether the punctuation at `at` and the one touching it spell `first`
@@ -170,7 +152,7 @@ fn pair_at(in text: Slice[u8], in toks: ChunkSeq[Token], at: u64, first: u8, sec
 }
 
 // The token after the `{` of `wire struct name`, outside block comments.
-fn struct_body(in text: Slice[u8], in toks: ChunkSeq[Token], in name: Slice[u8]) -> u64 {
+fn struct_body(in text: Slice[u8], in toks: ChunkSeq[Token], in name: Slice[u8]) -> Option[u64] {
     let mut comment: u64 = 0;
     for at in 0..toks.len() {
         if pair_at(in text, in toks, at, ASCII_SLASH, ASCII_STAR) {
@@ -184,14 +166,14 @@ fn struct_body(in text: Slice[u8], in toks: ChunkSeq[Token], in name: Slice[u8])
             && word_same(in text, in toks, at +% 2, in name)
             && word_is(in text, in toks, at +% 3, in "{")
         {
-            return at +% 4;
+            return Option::Some(at +% 4);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
-// The value of `const name: .. = N;`, or `NOT_FOUND`.
-fn constant(in text: Slice[u8], in toks: ChunkSeq[Token], in name: Slice[u8]) -> u64 {
+// The value of `const name: .. = N;`.
+fn constant(in text: Slice[u8], in toks: ChunkSeq[Token], in name: Slice[u8]) -> Option[u64] {
     for at in 0..toks.len() {
         if word_is(in text, in toks, at, in "const")
             && word_same(in text, in toks, at +% 1, in name)
@@ -201,7 +183,7 @@ fn constant(in text: Slice[u8], in toks: ChunkSeq[Token], in name: Slice[u8]) ->
             return literal(in text[value.start..value.end]);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 // What a walk of one wire struct found: whether it was read to its end, its
@@ -228,13 +210,18 @@ fn walk(
     depth: u64,
     inout strange: ChunkSeq[u8],
 ) -> Walk {
-    let mut at = struct_body(in text, in toks, in name);
-    if at == NOT_FOUND || depth >= MAX_DEPTH {
+    let body = if depth >= MAX_DEPTH {
+        Option::None
+    } else {
+        struct_body(in text, in toks, in name)
+    };
+    let Option::Some(open) = body else {
         if strange.is_empty() {
             strange.extend(in name);
         }
         return unread();
-    }
+    };
+    let mut at = open;
     let mut r#out = Walk { ok: true, size: 0, found: false, offset: 0, width: 0 };
     loop {
         if word_is(in text, in toks, at, in "pub") {
@@ -256,20 +243,21 @@ fn walk(
         if listed(in ty, in COUNTED_TYPES) {
             let count_token = token_at(in toks, at +% 1);
             let count = text[count_token.start..count_token.end];
-            width = match toks.try_get(at +% 1) {
+            let counted = match toks.try_get(at +% 1) {
                 Option::Some(t) => if t.kind == TOKEN_NUMBER {
                     literal(in count)
                 } else {
                     constant(in text, in toks, in count)
                 },
-                Option::None => NOT_FOUND,
+                Option::None => Option::None,
             };
             // The `[`, the count and the `]`.
             at = at +% 3;
-            if width == NOT_FOUND {
+            let Option::Some(known) = counted else {
                 strange.extend(in count);
                 return unread();
-            }
+            };
+            width = known;
         } else if width == 0 {
             let nested = walk(in text, in toks, in ty, in ty, depth +% 1, inout strange);
             if !nested.ok {
@@ -353,7 +341,7 @@ pub fn difference(
     put_name(inout head, in path);
     put(inout head, in ": ");
     let mut strange = ChunkSeq::new[u8]();
-    if struct_body(in text, in toks, in name) == NOT_FOUND {
+    if struct_body(in text, in toks, in name).is_none() {
         put(inout head, in "the module has no such wire struct");
         put(inout head, in CODE);
         return head;

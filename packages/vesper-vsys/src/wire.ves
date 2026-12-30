@@ -1,5 +1,5 @@
 // Wire struct layout compiler (`.vsys` `wire struct`).
-use self::lexer::{NO_LAYOUT_TRACE, VsysError, err_limit, err_type, fail_vsys, fail_vsys_with};
+use self::lexer::{VsysError, err_limit, err_type, fail_vsys, fail_vsys_with};
 use self::messages::{
     E_BYTE_ARRAY_LENGTH,
     E_LAYOUT_COMPLEXITY,
@@ -64,20 +64,13 @@ pub copy struct WireStructDef {
     pub cost: u64,
     pub span_start: u64,
     pub span_end: u64,
+    // Whether the module that imports the library may declare this struct
+    // itself (`mark_source_struct`).
+    pub source: bool,
 }
 
 fn slice_eq(in lhs: Slice[u8], in rhs: Slice[u8]) -> bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    for i in 0..lhs.len() {
-        let lhs_byte = lhs.try_get(i).unwrap_or(0);
-        let rhs_byte = rhs.try_get(i).unwrap_or(0);
-        if lhs_byte != rhs_byte {
-            return false;
-        }
-    }
-    true
+    lhs.eq(in rhs)
 }
 
 fn find_struct(
@@ -138,10 +131,12 @@ fn cycle_refusal(
     in defs: Slice[WireStructDef],
     in visiting: Slice[u64],
     def: WireStructDef,
-    trace: u64,
+    trace: Option[u64],
 ) -> (u64, u64) eff [Fail[VsysError]] {
     let length = visiting.len() +% 1;
-    if trace == NO_LAYOUT_TRACE || trace >= length {
+    // Without a trace the position is past the path, so no step is named.
+    let at = trace.unwrap_or(length);
+    if at >= length {
         return layout_refusal(
             err_type(),
             root_start,
@@ -154,8 +149,8 @@ fn cycle_refusal(
         );
     }
     let mut named = def;
-    if trace < visiting.len() {
-        let index = visiting.try_get(trace).unwrap_or(0);
+    if at < visiting.len() {
+        let index = visiting.try_get(at).unwrap_or(0);
         named = match defs.try_get(index) {
             Option::Some(w) => w,
             Option::None => def,
@@ -182,7 +177,7 @@ fn visit_struct(
     in arena: Slice[u8],
     inout visiting: ChunkSeq[u64],
     inout budget: u64,
-    trace: u64,
+    trace: Option[u64],
 ) -> (u64, u64) eff [Fail[VsysError]] {
     let Option::Some(def) = defs.try_get(def_index) else {
         return (0, 1);
@@ -376,6 +371,7 @@ fn visit_struct(
         cost: budget_at_entry -% budget,
         span_start: def.span_start,
         span_end: def.span_end,
+        source: def.source,
     };
     defs.try_set(def_index, updated);
     (size, alignment)
@@ -387,7 +383,7 @@ pub fn compile_all(
     inout defs: ChunkSeq[WireStructDef],
     in fields: Slice[WireField],
     in arena: Slice[u8],
-    trace: u64,
+    trace: Option[u64],
     inout visiting: ChunkSeq[u64],
 ) eff [Fail[VsysError]] {
     for i in 0..defs.len() {

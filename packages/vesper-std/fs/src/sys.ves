@@ -216,6 +216,7 @@ pub fn os_file_id(fd: i32, inout err: u64) -> FileId eff [Ffi[StdFs]] {
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "open(2)'s own failure value, passed through")
 fn open_raw(in path: Slice[u8], flags: os::OpenFlags, perm: u32, inout err: u64) -> i32
     eff [Ffi[StdFs]] {
     let file = match c_str(in path) {
@@ -241,13 +242,35 @@ fn open_raw(in path: Slice[u8], flags: os::OpenFlags, perm: u32, inout err: u64)
     }
 }
 
-// Refuse a final symbolic link at the destination in the same open that
+// Whether `path` names the file `file`. A path that cannot be opened for
+// reading is not one that was just read.
+fn is_file(in path: Slice[u8], file: FileId) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let fd = os_open_nofollow(in path, inout err);
+    if fd < 0 {
+        return false;
+    }
+    let found = os_file_id(fd, inout err);
+    os_close(fd);
+    err == 0 && found.dev == file.dev && found.ino == file.ino
+}
+
+// Refuse a destination that is the source, which the truncating open would
+// empty. Refuse a final symbolic link at the destination in the same open that
 // truncates it. Apply the source permissions to that descriptor before
 // writing any data. Return the number of bytes copied and set `err` on failure.
 pub fn os_copy(in from: Slice[u8], in to: Slice[u8], perm: u32, inout err: u64) -> u64
     eff [Ffi[StdFs]] {
     let src = os_open(in from, MODE_READ, inout err);
     if src < 0 {
+        return 0;
+    }
+    let source = os_file_id(src, inout err);
+    if err == 0 && is_file(in to, source) {
+        err = widen_u64(invalid_input());
+    }
+    if err != 0 {
+        os_close(src);
         return 0;
     }
     let flags = open_flags(MODE_TRUNCATE).or(os::OpenFlags::nofollow());

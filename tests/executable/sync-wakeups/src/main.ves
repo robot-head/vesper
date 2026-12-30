@@ -1,0 +1,248 @@
+// Threads that sleep on a lock of `@vesper-std/sync` and must be woken. The
+// exit status is the number of the first check that does not hold, or 0.
+use self::sys::sync_threads::{pthread_create, pthread_join, usleep};
+use @vesper-std/sync::{Park, run_with_os_park};
+use @vesper-std/sync::raw_mutex::RawMutex;
+use @vesper-std/sync::rwlock::RawRwLock;
+use @vesper-std/sync::semaphore::Semaphore;
+
+// The thread attributes: the defaults.
+@allow(adhoc_sentinel_protocol, reason = "a value the system or runtime call takes")
+const NO_ATTRIBUTES: u64 = 0;
+const CHECK_SPAWNED: u64 = 1;
+// An unlock wakes the waiter of its own lock.
+const CHECK_OWN_WAITER: u64 = 2;
+// A released permit reaches a waiter that it is enough for.
+const CHECK_PERMIT: u64 = 3;
+// A lock that a writer slept for and downgraded can be read once free.
+const CHECK_FREE_LOCK: u64 = 4;
+// The 4th and the 148th lock that a program makes share a wait bucket.
+const FIRST_LOCK: u64 = 4;
+const SECOND_LOCK: u64 = 148;
+// Time for a thread to reach its wait and fall asleep.
+const SETTLE_US: u32 = 300000;
+// Time for a woken thread to get through, in two sleeps.
+const PATIENCE_US: u32 = 900000;
+// Spins for which the reader keeps the lock after the writer has queued: long
+// enough for the writer to fall asleep.
+const LONG_HOLD: u64 = 20000000;
+
+struct Locks {
+    first: RawMutex,
+    second: RawMutex,
+    got_first: Atomic[u32],
+}
+
+struct Permits {
+    sem: Semaphore,
+    done: Atomic[u32],
+}
+
+fn patience() eff [Ffi[SyncThreads]] {
+    let _ = usleep(PATIENCE_US);
+    let _ = usleep(PATIENCE_US);
+}
+
+fn take_second(arg: usize) -> usize eff [Ffi[StdSync]] {
+    run_with_os_park(
+        || {
+            let handle: Shared[Locks] = Shared::from_raw(arg);
+            match handle {
+                Shared(l) => {
+                    let t = l.second.acquire();
+                    l.second.unlock(sink t);
+                },
+            }
+        }
+    );
+    0
+}
+
+fn take_first(arg: usize) -> usize eff [Ffi[StdSync]] {
+    run_with_os_park(
+        || {
+            let handle: Shared[Locks] = Shared::from_raw(arg);
+            match handle {
+                Shared(l) => {
+                    let t = l.first.acquire();
+                    l.got_first.store(1u32, MemoryOrder::SeqCst);
+                    l.first.unlock(sink t);
+                },
+            }
+        }
+    );
+    0
+}
+
+// The `n`th lock of a program that has made `made` locks.
+fn nth_lock(made: u64, n: u64) -> RawMutex eff [Park] {
+    for _ in made +% 1..n {
+        let _ = RawMutex::new();
+    }
+    RawMutex::new()
+}
+
+// Runs first: the two locks are numbered from the start of the program.
+fn own_waiter() -> u64 eff [Park, Ffi[SyncThreads]] {
+    let first = nth_lock(0, FIRST_LOCK);
+    let second = nth_lock(FIRST_LOCK, SECOND_LOCK);
+    let shared = Shared::new(Locks { first, second, got_first: Atomic::new(0u32) });
+    let mut thread: u64 = 0;
+    match shared {
+        Shared(l) => {
+            let on_first = l.first.acquire();
+            let on_second = l.second.acquire();
+            let word = Shared::into_raw(sink shared.clone());
+            let mut started = pthread_create(inout thread, NO_ATTRIBUTES, take_second, word) == 0;
+            let _ = usleep(SETTLE_US);
+            let word = Shared::into_raw(sink shared.clone());
+            started = started && pthread_create(inout thread, NO_ATTRIBUTES, take_first, word) == 0;
+            let _ = usleep(SETTLE_US);
+            l.first.unlock(sink on_first);
+            patience();
+            let got = l.got_first.load(MemoryOrder::SeqCst);
+            l.second.unlock(sink on_second);
+            if !started {
+                CHECK_SPAWNED
+            } else if got == 1 {
+                0
+            } else {
+                CHECK_OWN_WAITER
+            }
+        },
+    }
+}
+
+fn take_permits(arg: usize, count: u32) eff [Park] {
+    let handle: Shared[Permits] = Shared::from_raw(arg);
+    match handle {
+        Shared(p) => {
+            let held = p.sem.acquire_many(count);
+            p.sem.release(sink held);
+            let _ = p.done.fetch_add(count, MemoryOrder::SeqCst);
+        },
+    }
+}
+
+fn take_two(arg: usize) -> usize eff [Ffi[StdSync]] {
+    run_with_os_park(|| take_permits(arg, 2));
+    0
+}
+
+fn take_one(arg: usize) -> usize eff [Ffi[StdSync]] {
+    run_with_os_park(|| take_permits(arg, 1));
+    0
+}
+
+// One permit is released while a thread that wants two sleeps ahead of a thread
+// that wants one.
+fn released_permit() -> u64 eff [Park, Ffi[SyncThreads]] {
+    let shared = Shared::new(Permits { sem: Semaphore::new(1), done: Atomic::new(0u32) });
+    let mut thread: u64 = 0;
+    match shared {
+        Shared(p) => {
+            let held = p.sem.acquire();
+            let word = Shared::into_raw(sink shared.clone());
+            let mut started = pthread_create(inout thread, NO_ATTRIBUTES, take_two, word) == 0;
+            let _ = usleep(SETTLE_US);
+            let word = Shared::into_raw(sink shared.clone());
+            started = started && pthread_create(inout thread, NO_ATTRIBUTES, take_one, word) == 0;
+            let _ = usleep(SETTLE_US);
+            p.sem.release(sink held);
+            patience();
+            // The thread that wants one adds 1 when it is through.
+            let done = p.done.load(MemoryOrder::SeqCst);
+            if !started {
+                CHECK_SPAWNED
+            } else if done == 1 {
+                0
+            } else {
+                CHECK_PERMIT
+            }
+        },
+    }
+}
+
+fn write_then_downgrade(arg: usize) eff [Park] {
+    let handle: Shared[RawRwLock] = Shared::from_raw(arg);
+    match handle {
+        Shared(rw) => {
+            let w = rw.acquire_write();
+            let r = rw.downgrade(sink w);
+            rw.unlock_read(sink r);
+        },
+    }
+}
+
+fn writer(arg: usize) -> usize eff [Ffi[StdSync]] {
+    run_with_os_park(|| write_then_downgrade(arg));
+    0
+}
+
+// Wait until the writer has queued: from then on new readers are refused.
+fn await_queued_writer(in rw: RawRwLock) eff [Park] {
+    loop {
+        match rw.try_acquire_read() {
+            Option::Some(extra) => rw.unlock_read(sink extra),
+            Option::None => return,
+        }
+        Park::spin_hint();
+    }
+}
+
+fn can_read(in rw: RawRwLock) -> bool eff [Park] {
+    match rw.try_acquire_read() {
+        Option::Some(t) => {
+            rw.unlock_read(sink t);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+fn free_lock() -> u64 eff [Park, Ffi[SyncThreads]] {
+    let shared = Shared::new(RawRwLock::new());
+    let word = Shared::into_raw(sink shared.clone());
+    let mut thread: u64 = 0;
+    match shared {
+        Shared(rw) => {
+            let held = rw.acquire_read();
+            let started = pthread_create(inout thread, NO_ATTRIBUTES, writer, word) == 0;
+            if started {
+                await_queued_writer(in rw);
+                for _ in 0..LONG_HOLD {
+                    Park::spin_hint();
+                }
+            }
+            rw.unlock_read(sink held);
+            if !started {
+                return CHECK_SPAWNED;
+            }
+        },
+    }
+    let mut result: usize = 0;
+    if pthread_join(thread, inout result) != 0 {
+        return CHECK_SPAWNED;
+    }
+    // The other thread has ended and every ticket is back.
+    let free = match shared {
+        Shared(rw) => can_read(in rw),
+    };
+    if free { 0 } else { CHECK_FREE_LOCK }
+}
+
+fn run() -> u64 eff [Park, Ffi[SyncThreads]] {
+    let woke = own_waiter();
+    if woke != 0 {
+        return woke;
+    }
+    let permit = released_permit();
+    if permit != 0 {
+        return permit;
+    }
+    free_lock()
+}
+
+pub fn main() -> u64 eff [Ffi[StdSync], Ffi[SyncThreads]] {
+    run_with_os_park(|| run())
+}

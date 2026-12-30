@@ -1,0 +1,87 @@
+// A module's properties and test helpers live in its `test { ... }` blocks,
+// which the module's ordinary parse leaves out. Opening a block blanks its
+// `test`, `{` and matching `}`, so what it holds becomes module items at the
+// same offsets and lines, and the fuzzer can name them.
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_l_brace, k_r_brace};
+use @vesper/front::lex::{lex, token_end, token_kind, token_start, token_word, trivia_kind};
+use @vesper/front::words::w_test;
+
+const BLANK: u8 = 32;
+
+// The source with its test blocks open, and where each block's text is.
+pub struct OpenedBlocks {
+    pub text: String,
+    pub starts: ChunkSeq[u64],
+    pub ends: ChunkSeq[u64],
+}
+
+// Whether byte `at` of the source lies in one of the opened blocks.
+pub fn in_block(in starts: ChunkSeq[u64], in ends: ChunkSeq[u64], at: u64) -> bool {
+    for i in 0..starts.len() {
+        if let Option::Some(start) = starts.try_get(i) {
+            if start <= at && at < ends.try_get(i).unwrap_or(0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn blank(inout text: ChunkSeq[u8], start: u64, end: u64) {
+    for i in start..end {
+        text.try_set(i, BLANK);
+    }
+}
+
+// `source` with every module-scope test block open: None when it has none, or
+// when a block does not close.
+pub fn open_test_blocks(in source: Slice[u8]) -> Option[OpenedBlocks] {
+    let mut diagnostics = diags_new();
+    let tokens = lex(in source, inout diagnostics);
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in source);
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut depth: u64 = 0;
+    // The `test` that the next `{` would open a block for.
+    let mut word: Option[u64] = Option::None;
+    // The open block's `test` token, while inside one.
+    let mut opened: Option[u64] = Option::None;
+    for i in 0..tokens.kind.len() {
+        let kind = token_kind(in tokens, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        if kind == k_l_brace() {
+            if depth == 0 {
+                if let Option::Some(test) = word {
+                    opened = word;
+                    blank(inout text, token_start(in tokens, test), token_end(in tokens, test));
+                    blank(inout text, token_start(in tokens, i), token_end(in tokens, i));
+                }
+            }
+            depth = depth +% 1;
+        } else if kind == k_r_brace() && depth != 0 {
+            depth = depth -% 1;
+            if depth == 0 {
+                if let Option::Some(test) = opened {
+                    blank(inout text, token_start(in tokens, i), token_end(in tokens, i));
+                    starts.push(token_start(in tokens, test));
+                    ends.push(token_start(in tokens, i));
+                    opened = Option::None;
+                }
+            }
+        }
+        word = if depth == 0 && token_word(in tokens, i) == w_test() {
+            Option::Some(i)
+        } else {
+            Option::None
+        };
+    }
+    if starts.is_empty() || opened != Option::None {
+        return Option::None;
+    }
+    let text = String::from_utf8(in text.as_slice())?;
+    Option::Some(OpenedBlocks { text, starts, ends })
+}

@@ -35,6 +35,10 @@ const BRIDGE: Str = "bridge";
 const MAPPING: Str = "foreign_memory";
 const ATOMICS: Str = "foreign_atomics";
 const AFFINE: Str = "affine_drops";
+// The sequence cases of `affine_drops`, built and run as a native program: the
+// drop calls have to reach native codegen, which `vesper test` does not use.
+const AFFINE_NATIVE: Str = "affine_drops_native";
+const RESOURCES: Str = "/sys/res.vsys";
 const HANDLES: Str = "handles";
 const EVALUATOR: Str = "evaluator";
 const VERIFIED: Str = "verified";
@@ -56,6 +60,57 @@ const WORKSPACE_ARCHIVE: Str = "workspace_archive = true\n";
 const FFI_PATH: Str = "../../../packages/vesper-ffi";
 const TEST_BLOCK: Str = "\ntest {";
 const ENTRY: Str = "\npub fn main() -> u64 eff [Ffi[Aead]] {\n    paths()\n}\n";
+// Each entry releases exactly the handles its test expects; a failure exits
+// with the number of the entry.
+const SEQUENCES: Str = """
+pub fn main() -> u64 eff [Ffi[Res]] {
+    res_reset();
+    if !ends_once(sequence(), 3, 3) {
+        return 1;
+    }
+    res_reset();
+    if !ends_once(sequence_of_structs(), 2, 2) {
+        return 2;
+    }
+    res_reset();
+    if !ends_once(sequence_popped(), 3, 2) {
+        return 3;
+    }
+    res_reset();
+    if !ends_once(sequence_field(), 6, 2) {
+        return 4;
+    }
+    res_reset();
+    if !ends_once(sequence_finished(), 2, 2) {
+        return 5;
+    }
+    res_reset();
+    if !ends_once(sequence_reassigned(), 2, 3) {
+        return 6;
+    }
+    res_reset();
+    if !ends_once(sequence_of_sequences(), 1, 2) {
+        return 7;
+    }
+    res_reset();
+    if !ends_once(sequence_of_options(), 3, 2) {
+        return 8;
+    }
+    res_reset();
+    if !ends_once(sequence_borrowed(), 105, 1) {
+        return 9;
+    }
+    res_reset();
+    if !ends_once(sequence_exits(), 8, 2) {
+        return 10;
+    }
+    res_reset();
+    if !ends_once(sequence_of_trees(), 1, 2) {
+        return 11;
+    }
+    0
+}
+""";
 const EVALUATE: Str = "\ntest {\n    @test fn receives() -> bool eff [Ffi[Xsk]] { rx_3() == 0 }\n}\n";
 const FUEL: Str = "--fuel";
 const SEAL_FUEL: Str = "2000000000";
@@ -70,7 +125,7 @@ const OBJECT: Str = "fixture.o";
 const FAILED: u64 = 1;
 const TIMEOUT_MS: u64 = 120000;
 const CAPTURE_BYTES: u64 = 1048576;
-const REPORT_AFFINE: Str = "tests: 19 passed, 0 failed";
+const REPORT_AFFINE: Str = "tests: 30 passed, 0 failed";
 const REPORT_HANDLES: Str = "tests: 6 passed, 0 failed";
 const NO_EVALUATOR: Str = "foreign memory";
 const NO_VERIFIED: Str = ".vsys imports";
@@ -130,7 +185,7 @@ fn compile_library(
             "/c/bridge.c"
         } else if name == ATOMICS {
             "/c/ring.c"
-        } else if name == AFFINE {
+        } else if name == AFFINE || name == AFFINE_NATIVE {
             "/c/res.c"
         } else if name == HANDLES {
             "/c/aead.c"
@@ -144,6 +199,8 @@ fn compile_library(
         "libvesper_ringatom.a"
     } else if name == AFFINE {
         "libvesper_res.so"
+    } else if name == AFFINE_NATIVE {
+        "libvesper_res.a"
     } else if name == HANDLES {
         "libvesper_aead.so"
     } else if name == EVALUATOR {
@@ -261,6 +318,30 @@ fn project(in package: Str, in dir: Str, evaluator: bool) -> bool eff [Ffi[StdFs
     true
 }
 
+// A native program over `affine_drops`: its sequence cases and a `main`.
+fn native(in package: Str, in dir: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in append(in dir, in SYSTEM).as_str());
+    create_dir_all(in append(in dir, in SOURCE_DIRECTORY).as_str());
+    let _ = copy(
+        in append(in package, in MANIFEST).as_str(),
+        in append(in dir, in MANIFEST).as_str(),
+    );
+    let _ = copy(
+        in append(in package, in RESOURCES).as_str(),
+        in append(in dir, in RESOURCES).as_str(),
+    );
+    let source = read(in append(in package, in LIBRARY).as_str());
+    let at = match find(in source.as_slice(), in TEST_BLOCK.as_bytes()) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    let mut program = ChunkSeq::new[u8]();
+    portion(inout program, in source.as_slice(), 0, at);
+    extend(inout program, in SEQUENCES.as_bytes());
+    write(in append(in dir, in MAIN).as_str(), in program.as_slice());
+    true
+}
+
 fn accepted(in name: Str, code: i64, in output: Slice[u8], in error: Slice[u8]) -> bool {
     if name == BRIDGE {
         let expected = include_str("data/bridge.stdout");
@@ -268,7 +349,7 @@ fn accepted(in name: Str, code: i64, in output: Slice[u8], in error: Slice[u8]) 
             && output.len() == expected.as_bytes().len()
             && find(in output, in expected.as_bytes()) == Option::Some(0);
     }
-    if name == MAPPING || name == ATOMICS {
+    if name == MAPPING || name == ATOMICS || name == AFFINE_NATIVE {
         return code == 0;
     }
     let mut all = ChunkSeq::new[u8]();
@@ -367,12 +448,21 @@ fn exercise(
     if !backend && !compile_library(in package, in dir, in cc, in ar, in search.as_str(), in name) {
         return false;
     }
+    if name == AFFINE_NATIVE && !native(in package, in dir) {
+        return false;
+    }
     let binary = append(in dir, in OUTPUT);
     let mut spec = match command(in compiler, in dir, in search.as_str()) {
         Option::Some(value) => value,
         Option::None => return false,
     };
-    if !arguments(inout spec, in name, in package, in dir, in binary.as_str()) {
+    // The native cases build the scratch package `native` wrote.
+    let ready = if name == AFFINE_NATIVE {
+        arguments(inout spec, in name, in dir, in dir, in binary.as_str())
+    } else {
+        arguments(inout spec, in name, in package, in dir, in binary.as_str())
+    };
+    if !ready {
         discard(sink spec);
         return false;
     }
@@ -419,6 +509,8 @@ fn selected(in compiler: Str, in repo: Str, in name: Str) -> bool
         || name == AFFINE
     {
         append(in prefix.as_str(), in name)
+    } else if name == AFFINE_NATIVE {
+        append(in prefix.as_str(), in AFFINE)
     } else {
         return false;
     };
@@ -450,6 +542,8 @@ fn controls() -> bool {
         && !accepted(in BRIDGE, 1, in report.as_bytes(), in empty.as_bytes())
         && accepted(in MAPPING, 0, in empty.as_bytes(), in empty.as_bytes())
         && !accepted(in MAPPING, 1, in empty.as_bytes(), in empty.as_bytes())
+        && accepted(in AFFINE_NATIVE, 0, in empty.as_bytes(), in empty.as_bytes())
+        && !accepted(in AFFINE_NATIVE, 1, in empty.as_bytes(), in empty.as_bytes())
         && accepted(in ATOMICS, 0, in empty.as_bytes(), in empty.as_bytes())
         && !accepted(in ATOMICS, 1, in empty.as_bytes(), in empty.as_bytes())
         && accepted(in HANDLES, 0, in REPORT_HANDLES.as_bytes(), in empty.as_bytes())
@@ -481,6 +575,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
         if os() != os_linux()
             && (name.as_str() == HANDLES
                 || name.as_str() == AFFINE
+                || name.as_str() == AFFINE_NATIVE
                 || name.as_str() == BRIDGE
                 || name.as_str() == ATOMICS
                 || name.as_str() == MAPPING)
@@ -495,7 +590,10 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
     if !selected(in compiler.as_str(), in repo.as_str(), in WASM) {
         return FAILED;
     }
-    if os() == os_linux() && !selected(in compiler.as_str(), in repo.as_str(), in MAPPING) {
+    if os() == os_linux()
+        && (!selected(in compiler.as_str(), in repo.as_str(), in MAPPING)
+            || !selected(in compiler.as_str(), in repo.as_str(), in AFFINE_NATIVE))
+    {
         return FAILED;
     }
     0

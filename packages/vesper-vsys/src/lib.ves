@@ -115,15 +115,7 @@ fn u8_at(in bytes: Slice[u8], i: u64) -> u8 {
 }
 
 fn eq_bytes(in lhs: Slice[u8], in rhs: Slice[u8]) -> bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    for i in 0..lhs.len() {
-        if u8_at(in lhs, i) != u8_at(in rhs, i) {
-            return false;
-        }
-    }
-    true
+    lhs.eq(in rhs)
 }
 
 fn lt_bytes(in lhs: Slice[u8], in rhs: Slice[u8]) -> bool {
@@ -1551,6 +1543,7 @@ pub const DESC_SOME: Str = "some";
 pub const DESC_NONE: Str = "none";
 pub const DESC_CALLBACKS: Str = "callbacks";
 pub const DESC_WIRE_STRUCTS: Str = "wire-structs";
+pub const DESC_SOURCE_STRUCTS: Str = "source-structs";
 pub const DESC_INTEGER: Str = "integer";
 pub const DESC_EXTERN_TYPES: Str = "extern-types";
 pub const DESC_LINEAR: Str = "linear";
@@ -1558,6 +1551,35 @@ pub const DESC_AFFINE: Str = "affine";
 pub const DESC_DROP_IMPORTS: Str = "drop-imports";
 pub const DESC_MAPPINGS: Str = "mappings";
 pub const DESC_CONSTS: Str = "consts";
+
+// The names of the wire structs the importing module may declare, after the
+// structs themselves.
+fn encode_source_structs(
+    inout encoder: Encoder,
+    in wires: Slice[WireStructDef],
+    in arena: Slice[u8],
+) eff [Fail[VsysError]] {
+    let mut count: u64 = 0;
+    for i in 0..wires.len() {
+        if let Option::Some(wire) = wires.try_get(i) {
+            if wire.source {
+                count = count +% 1;
+            }
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    put_str(inout encoder, in DESC_SOURCE_STRUCTS);
+    put_count(inout encoder, count);
+    for i in 0..wires.len() {
+        if let Option::Some(wire) = wires.try_get(i) {
+            if wire.source {
+                put_bytes(inout encoder, in arena[wire.name_start..wire.name_end]);
+            }
+        }
+    }
+}
 
 fn encode_val_ty(inout encoder: Encoder, in val_ty: ValTy, in arena: Slice[u8])
     eff [Fail[VsysError]] {
@@ -2077,6 +2099,7 @@ fn parse_wire_struct(
         cost: 0,
         span_start: wire_tok.span_start,
         span_end: closing_end,
+        source: false,
     });
 }
 
@@ -2811,6 +2834,7 @@ fn finish_library(sink library: Library, inout statically: bool) -> ChunkSeq[u8]
             }
         }
     }
+    encode_source_structs(inout encoder, in wires.as_slice(), in parser.arena.as_slice());
     let mut extern_count: u64 = 0;
     let mut any_drop = false;
     let mut any_mapping = false;
@@ -3103,6 +3127,7 @@ fn new_wire(name_start: u64, name_end: u64, field_start: u64) -> WireStructDef {
         cost: 0,
         span_start: 0,
         span_end: 0,
+        source: false,
     }
 }
 
@@ -3111,6 +3136,16 @@ pub fn add_wire_struct(inout library: Library, in name: Slice[u8]) {
     let (name_start, name_end) = keep(inout library, in name);
     let field_start = library.wire_fields.len();
     library.wires.push(new_wire(name_start, name_end, field_start));
+}
+
+// The last wire struct added is one the importing module may declare itself:
+// where it does, its own struct is used and none is generated.
+pub fn mark_source_struct(inout library: Library) {
+    let last = library.wires.len() -% 1;
+    if let Option::Some(mut current) = library.wires.try_get(last) {
+        current.source = true;
+        let _ = library.wires.try_set(last, current);
+    }
 }
 
 fn push_wire_field(inout library: Library, field: WireField) {
@@ -3124,12 +3159,26 @@ fn push_wire_field(inout library: Library, field: WireField) {
 
 // A field of the integer type `scalar`, in the byte order of the target.
 pub fn add_wire_integer(inout library: Library, in name: Slice[u8], in scalar: Slice[u8]) {
+    push_integer_field(inout library, in name, in scalar, endian_native());
+}
+
+// A little-endian field of the integer type `scalar`, at any alignment.
+pub fn add_unaligned_integer(inout library: Library, in name: Slice[u8], in scalar: Slice[u8]) {
+    push_integer_field(inout library, in name, in scalar, endian_le());
+}
+
+fn push_integer_field(
+    inout library: Library,
+    in name: Slice[u8],
+    in scalar: Slice[u8],
+    endian: u8,
+) {
     let (name_start, name_end) = keep(inout library, in name);
     let code = parse_scalar(in scalar);
     let mut field = wire_field(name_start, name_end, 0, 0, wt_int());
     field.signed = scalar_signed(code);
     field.bits = scalar_bits(code);
-    field.endian = endian_native();
+    field.endian = endian;
     push_wire_field(inout library, field);
 }
 

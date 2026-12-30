@@ -8,14 +8,18 @@ use @vesper-std/fs::IoError;
 use @vesper/cli-commands::{PrintFailed, arg, byte_at, fail, print, stdout_stream};
 use @vesper/driver::{Args, args_count, eq};
 use @vesper/driver::guidance::{explain_topic, render_features, render_lint_rules};
-use @vesper/driver::triple::{is_freestanding, is_wasi_target, vsys_target_index};
+use @vesper/driver::triple::{is_freestanding, is_source_target, is_wasi_target, vsys_target_index};
+use self::forge::push_json_str;
+use self::test::codegen_package;
 
 const OPTION_PREFIX: u8 = 45;
+// The package `vesper lint` with no path reports on.
+const CURRENT_DIR: Str = ".";
+const CODEGEN_FAILED: Str = "lint requires the package's [[codegen]] steps to run";
 const MAX_CONFIG_PATH: u64 = 4096;
 const QUOTE: u8 = 39;
 const LINT_DIVERGE_ENV: Str = "VESPER_LINT_DIVERGE";
 const DIVERGE_PARSE_NAME: Str = "parse";
-const DIVERGE_CHECK_NAME: Str = "check";
 const DIVERGE_FORMAT_NAME: Str = "format";
 const DIVERGE_IDEMPOTENCE_NAME: Str = "idempotence";
 const DIVERGE_PARSE_ERR: Str = "autofix rejected: injected parse divergence";
@@ -23,23 +27,165 @@ const DIVERGE_CHECK_ERR: Str = "autofix rejected: injected check divergence";
 const DIVERGE_FORMAT_ERR: Str = "autofix rejected: injected format divergence";
 const DIVERGE_IDEMPOTENCE_ERR: Str = "autofix rejected: injected idempotence divergence";
 
-fn diverge_rejection(in value: Slice[u8]) -> Option[Str] {
-    if value.is_empty() {
-        Option::None
-    } else if eq(in value, in DIVERGE_PARSE_NAME) {
-        Option::Some(DIVERGE_PARSE_ERR)
-    } else if eq(in value, in DIVERGE_CHECK_NAME) {
-        Option::Some(DIVERGE_CHECK_ERR)
-    } else if eq(in value, in DIVERGE_FORMAT_NAME) {
-        Option::Some(DIVERGE_FORMAT_ERR)
-    } else if eq(in value, in DIVERGE_IDEMPOTENCE_NAME) {
-        Option::Some(DIVERGE_IDEMPOTENCE_ERR)
+// The message of the divergence `value` injects, empty when it asks for none.
+fn diverge_rejection(in value: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    if !value.is_empty() {
+        if eq(in value, in DIVERGE_PARSE_NAME) {
+            message.extend(in DIVERGE_PARSE_ERR.as_bytes());
+        } else if eq(in value, in DIVERGE_FORMAT_NAME) {
+            message.extend(in DIVERGE_FORMAT_ERR.as_bytes());
+        } else if eq(in value, in DIVERGE_IDEMPOTENCE_NAME) {
+            message.extend(in DIVERGE_IDEMPOTENCE_ERR.as_bytes());
+        } else {
+            message.extend(in DIVERGE_CHECK_ERR.as_bytes());
+        }
+    }
+    message
+}
+
+const TARGET_CHECK_FAILED: Str = "lint --target requires a package that passes `vesper check --target` for that target";
+
+// A `lint` run that type-checks a target before it lints.
+pub struct TargetedLint {
+    // The file or directory the command names; empty for the current one.
+    pub path: ChunkSeq[u8],
+    pub target: ChunkSeq[u8],
+    pub json: bool,
+}
+
+// What `lint --target` type-checks first, or `None` for a run without that
+// check: no `--target`, an option that answers without linting a package
+// (`--isolated`, `--help`, `--explain` and the like), or a command line that
+// `run_lint` refuses.
+pub fn targeted_lint(in args: Args) -> Option[TargetedLint] {
+    let mut path = ChunkSeq::new[u8]();
+    let mut target = ChunkSeq::new[u8]();
+    let mut json = false;
+    let mut i: u64 = 1;
+    loop {
+        if i >= args_count(in args) {
+            break;
+        }
+        let value = arg(in args, i);
+        let text = value.as_slice();
+        if eq(in text, in "--target") || eq(in text, in "--config") {
+            i = i +% 1;
+            if i >= args_count(in args) || (eq(in text, in "--target") && !target.is_empty()) {
+                return Option::None;
+            }
+            if eq(in text, in "--target") {
+                let triple = arg(in args, i);
+                target.extend(in triple.as_slice());
+            }
+        } else if eq(in text, in "--json") {
+            json = true;
+        } else if !eq(in text, in "--fix") && !eq(in text, in "--semver-safe") {
+            if text.is_empty() || byte_at(in text, 0) == OPTION_PREFIX || !path.is_empty() {
+                return Option::None;
+            }
+            path.extend(in text);
+        }
+        i = i +% 1;
+    }
+    if is_source_target(in target.as_slice()) {
+        Option::Some(TargetedLint { path, target, json })
     } else {
-        Option::Some(DIVERGE_CHECK_ERR)
+        Option::None
     }
 }
 
-pub fn run_lint(in args: Args) -> i64
+// The report of a `lint --target` whose type check fails, after the check's
+// own diagnostics.
+pub fn refuse_targeted_lint(json: bool) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let config = ChunkSeq::new[u8]();
+    emit_invalid(json, in TARGET_CHECK_FAILED.as_bytes(), false, in config.as_slice())
+}
+
+// `types_unchecked` is set when the checker cannot answer for the package under
+// `--target`: the run is then reported as partial.
+// A `lint` of a package directory with `[[codegen]]` steps.
+pub struct CodegenLint {
+    pub root: ChunkSeq[u8],
+    // The `--target` value, empty for the host.
+    pub target: ChunkSeq[u8],
+    pub json: bool,
+}
+
+// The package with `[[codegen]]` steps that `args` lints, whose generated
+// modules the caller hands to `run_lint`. Only a lint of the whole directory
+// reads generated modules, and a command line `run_lint` refuses runs no
+// step.
+pub fn codegen_lint_package(in args: Args) -> Option[CodegenLint] eff [Ffi[StdFs]] {
+    let n = args_count(in args);
+    let mut root = ChunkSeq::new[u8]();
+    let mut has_root = false;
+    let mut target = ChunkSeq::new[u8]();
+    let mut has_config = false;
+    let mut json = false;
+    let mut fix = false;
+    let mut semver_safe = false;
+    let mut i: u64 = 1;
+    while i < n {
+        let arg_buf = arg(in args, i);
+        let arg_text = arg_buf.as_slice();
+        if eq(in arg_text, in "--config") {
+            i = i +% 1;
+            if has_config || i >= n || !is_config_path(in arg(in args, i).as_slice()) {
+                return Option::None;
+            }
+            has_config = true;
+        } else if eq(in arg_text, in "--target") {
+            i = i +% 1;
+            if !target.is_empty() || i >= n {
+                return Option::None;
+            }
+            target = arg(in args, i);
+            if !is_source_target(in target.as_slice()) {
+                return Option::None;
+            }
+        } else if eq(in arg_text, in "--json") {
+            json = true;
+        } else if eq(in arg_text, in "--fix") {
+            fix = true;
+        } else if eq(in arg_text, in "--semver-safe") {
+            semver_safe = true;
+        } else if !has_root && (arg_text.is_empty() || byte_at(in arg_text, 0) != OPTION_PREFIX) {
+            root.extend(in arg_text);
+            has_root = true;
+        } else {
+            return Option::None;
+        }
+        i = i +% 1;
+    }
+    if semver_safe && !fix {
+        return Option::None;
+    }
+    if !has_root {
+        root.extend(in CURRENT_DIR.as_bytes());
+    }
+    if !codegen_package(in root.as_slice()) {
+        return Option::None;
+    }
+    Option::Some(CodegenLint { root, target, json })
+}
+
+// Whether `run_lint` takes `path` as the value of `--config`.
+fn is_config_path(in path: Slice[u8]) -> bool {
+    path.len() <= MAX_CONFIG_PATH && (path.is_empty() || byte_at(in path, 0) != OPTION_PREFIX)
+}
+
+// The `--json` report of a package whose `[[codegen]]` steps did not run,
+// after their own diagnostics.
+pub fn refuse_codegen_lint() -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let config = ChunkSeq::new[u8]();
+    emit_invalid(true, in CODEGEN_FAILED.as_bytes(), false, in config.as_slice())
+}
+
+// `types_unchecked` is set when the checker cannot answer for the package under
+// `--target`: the run is then reported as partial. `generated` holds the records
+// that mount a package's generated modules.
+pub fn run_lint(in args: Args, types_unchecked: bool, in generated: Slice[u8]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
     let n = args_count(in args);
     let mut json = false;
@@ -73,7 +219,7 @@ pub fn run_lint(in args: Args) -> i64
         if eq(in arg_text, in "--help") || eq(in arg_text, in "-h") {
             print(
                 stdout_stream(),
-                in "Usage: vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH] [--target TRIPLE] [--isolated]\n\nCheck actual resolved effects and supported inout field accesses.\nUnused effects (L0102) may be removed only after complete candidate reparse/recheck.\nProjection narrowing (L0101) offers edits for supported signatures after checked replay.\nSugar folds (L0501–L0503) use visible rules and the target's dependency graph.\nWith no path (or a directory), lint every .ves source of the package: the nearest\nLoom.toml at or above the directory (else the directory itself); hidden, target/, bazel-*\nand nested-package directories are skipped, symlinks are not followed and any failed file fails.\n--semver-safe requires --fix and validates exported supported interface compatibility.\nL0102 follows recursive calls and checked handler and callback effects, preserving open row tails.\nInputs: regular UTF-8 files <=256 KiB; token/nesting/work budgets also apply.\nThe nearest package Loom.toml supplies policy; --config overrides discovery.\nAllow suppresses diagnostics and fixes; warn succeeds; remaining deny exits nonzero.\nFuture warn/allow lints are reported unavailable; future deny/plugins fail closed.\n--target selects the package source profile for analysis and autofix replay.\n--isolated analyzes one file without assembling its package. Syntax-only results are partial.\n"
+                in "Usage: vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH] [--target TRIPLE] [--isolated]\n\nCheck actual resolved effects and supported inout field accesses.\nUnused effects (L0102) may be removed only after complete candidate reparse/recheck.\nProjection narrowing (L0101) offers edits for supported signatures after checked replay.\nSugar folds (L0501–L0503) use visible rules and the target's dependency graph.\nWith no path (or a directory), lint every .ves source of the package: the nearest\nLoom.toml at or above the directory (else the directory itself); hidden, target/, bazel-*\nand nested-package directories are skipped, symlinks are not followed and any failed file fails.\n--semver-safe requires --fix and validates exported supported interface compatibility.\nL0102 follows recursive calls and checked handler and callback effects, preserving open row tails.\nInputs: regular UTF-8 files <=256 KiB; token/nesting/work budgets also apply.\nThe nearest package Loom.toml supplies policy; --config overrides discovery.\nAllow suppresses diagnostics and fixes; warn succeeds; remaining deny exits nonzero.\nFuture warn/allow lints are reported unavailable; future deny/plugins fail closed.\n--target selects the package source profile for analysis and autofix replay, and\nfirst checks the package as `vesper check --target` does: a refused package is not\nlinted, and one the checker cannot check yet is reported as partial.\n--isolated analyzes one file without assembling its package. Syntax-only results are partial.\n"
                     .as_bytes(),
             );
             return 0;
@@ -205,11 +351,7 @@ pub fn run_lint(in args: Args) -> i64
         i = i +% 1;
     }
     let target_text = target.as_slice();
-    if !target_text.is_empty()
-        && !is_wasi_target(true, in target_text)
-        && !is_freestanding(in target_text)
-        && vsys_target_index(in target_text).is_none()
-    {
+    if !target_text.is_empty() && !is_source_target(in target_text) {
         return emit_invalid(
             json,
             in "unsupported lint target triple".as_bytes(),
@@ -219,8 +361,9 @@ pub fn run_lint(in args: Args) -> i64
     }
     if fix {
         if let Option::Some(raw) = var_bytes(in LINT_DIVERGE_ENV) {
-            if let Option::Some(message) = diverge_rejection(in raw.as_slice()) {
-                return emit_invalid(json, in message.as_bytes(), has_config, in config.as_slice());
+            let message = diverge_rejection(in raw.as_slice());
+            if !message.is_empty() {
+                return emit_invalid(json, in message.as_slice(), has_config, in config.as_slice());
             }
         }
     }
@@ -235,6 +378,8 @@ pub fn run_lint(in args: Args) -> i64
             json,
             has_config,
             in config.as_slice(),
+            types_unchecked,
+            in generated,
         )
     } with {
         return v => v,
@@ -262,43 +407,4 @@ fn emit_invalid(json: bool, in error: Slice[u8], has_config: bool, in config: Sl
         print(stdout_stream(), in line.as_slice());
     }
     fail(in error)
-}
-
-fn push_json_str(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
-    r#out.push(34);
-    for i in 0..text.len() {
-        let byte = byte_at(in text, i);
-        if byte == 34 {
-            r#out.extend(in "\\\"".as_bytes());
-        } else if byte == 92 {
-            r#out.extend(in "\\\\".as_bytes());
-        } else if byte == 8 {
-            r#out.extend(in "\\b".as_bytes());
-        } else if byte == 12 {
-            r#out.extend(in "\\f".as_bytes());
-        } else if byte == 10 {
-            r#out.extend(in "\\n".as_bytes());
-        } else if byte == 13 {
-            r#out.extend(in "\\r".as_bytes());
-        } else if byte == 9 {
-            r#out.extend(in "\\t".as_bytes());
-        } else if byte < 32 {
-            r#out.extend(in "\\u00".as_bytes());
-            let high_nibble = byte >> 4;
-            let low_nibble = byte & 15;
-            r#out.push(hex_digit(high_nibble));
-            r#out.push(hex_digit(low_nibble));
-        } else {
-            r#out.push(byte);
-        }
-    }
-    r#out.push(34);
-}
-
-fn hex_digit(nibble: u8) -> u8 {
-    if nibble < 10 {
-        48 +% nibble
-    } else {
-        97 +% (nibble -% 10)
-    }
 }

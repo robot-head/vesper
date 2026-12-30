@@ -4,7 +4,7 @@
 //   module consttime) and the branch-free 16-byte tag comparison
 //   (`verify_tag_16_ct`)
 // - §30.1 locked key slots with a wiping exit (`SecretSlot`, `Vault::shred`,
-//   module slot)
+//   module slot), and slabs of many keys (`SecretSlab`, module slab)
 // - §30.3 linear nonce tickets (`AeadSealer`, `NonceTicket`), per-algorithm
 //   record limits, and opening a frame (`open_in_place` with `CiphertextFrame`
 //   and `VerifiedPlaintext`; buffers are zeroized on every failure)
@@ -36,10 +36,21 @@ use @vesper/crypto::{
 };
 use @vesper/vault-cpu::scrub_stack;
 use self::secret::{SecU64, load_sec_u64le};
-use self::slot::{SecretSlot, ShredReceipt, Vault, slot_read};
+use self::slab::{SecretSlab, SlabKey, slab_key_bytes, slab_read};
+use self::slot::{LockPolicy, SecretSlot, ShredReceipt, Vault, slot_from_bytes, slot_read};
 
 pub use self::consttime::{ConstTime, DataTiming};
 pub use self::secret::{SecMask64, SecU32, SecU64, SecU8, ct_select, load_sec_u64le};
+pub use self::slab::{
+    SecretSlab,
+    SlabKey,
+    slab_insert,
+    slab_key_bytes,
+    slab_load_sec_u64le,
+    slab_new,
+    slab_protection,
+    slab_read,
+};
 pub use self::slot::{
     LockPolicy,
     SecretSlot,
@@ -73,7 +84,7 @@ const SEQ_SPACE_LIMIT: u64 = 18446744073709551614;
 const AES256_RECORD_LIMIT: u64 = 23726566;
 const AES256_RECORD_BYTES: u64 = 16384;
 // ChaCha20-Poly1305 reaches no limit before the sequence number wraps.
-const ANY_RECORD_BYTES: u64 = 18446744073709551615;
+const MAX_CHACHA_RECORD_BYTES: u64 = 18446744073709551615;
 const U32_MAX: u32 = 4294967295;
 
 const MLKEM768_EK_LEN: u64 = 1184;
@@ -203,11 +214,12 @@ pub fn alg_record_limit(alg: AeadKind) -> u64 {
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "ChaCha20 has no record limit, so the largest length")
 // The most bytes of associated data and plaintext in one record.
 pub fn alg_record_bytes(alg: AeadKind) -> u64 {
     match alg {
         AeadKind::VaultAes256Gcm => AES256_RECORD_BYTES,
-        AeadKind::VaultChaCha20Poly1305 => ANY_RECORD_BYTES,
+        AeadKind::VaultChaCha20Poly1305 => MAX_CHACHA_RECORD_BYTES,
     }
 }
 
@@ -310,6 +322,26 @@ pub fn sealer_new(
         next_seq: 0,
         limit,
     })
+}
+
+// A sealer for a key held in a slab. The sealer keeps its own locked copy of
+// the key, which retiring it shreds; the slab's key stays where it is.
+pub fn sealer_new_from_slab(
+    in slab: SecretSlab,
+    in key: SlabKey,
+    alg: AeadKind,
+    epoch: u32,
+    limit: u64,
+) -> Result[AeadSealer, VaultErr] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(slab_key_bytes(in slab), 0);
+    if !slab_read(in slab, in key, inout bytes.as_slice_mut()) {
+        return Result::Err[AeadSealer, VaultErr](VaultErr::CipherRejected);
+    }
+    match slot_from_bytes(inout bytes.as_slice_mut(), LockPolicy::BestEffort) {
+        Result::Ok(slot) => sealer_new(sink slot, alg, epoch, limit),
+        Result::Err(_) => Result::Err[AeadSealer, VaultErr](VaultErr::CipherRejected),
+    }
 }
 
 impl AeadSealer {

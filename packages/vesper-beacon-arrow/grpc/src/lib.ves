@@ -1,48 +1,7 @@
 // Sequential bidirectional gRPC calls on one HTTP/2 connection. The I/O
 // owner supplies authenticated TLS plaintext (ALPN h2). All HTTP/2,
 // HPACK and message boundaries are independent of TCP read boundaries.
-use self::protocol::{
-    PREFACE,
-    ZERO_TABLE_DISABLE_PUSH,
-    ZERO_TABLE_ONE_STREAM,
-    STATUS_OK_INDEX,
-    STATUS_NAME,
-    FIRST_STREAM,
-    STREAM_STEP,
-    MAX_FRAME,
-    WINDOW,
-    MAX_MESSAGE,
-    HPACK_ENTRY_OVERHEAD,
-    SETTINGS,
-    SETTING_BYTES,
-    SETTING_ID_BYTES,
-    MAX_CONCURRENT,
-    MAX_STREAMS,
-    push_number,
-    PATH_START,
-    ZERO_TABLE,
-    POST,
-    HTTPS,
-    AUTHORITY_NAME,
-    PATH_NAME,
-    TE_TRAILERS,
-    IDENTITY,
-    ZERO,
-    BASE,
-    STATUS_DIGITS,
-    MAX_STATUS,
-    UNSET,
-    smaller,
-    octet,
-    valid,
-    literal,
-    literal_size,
-    begin_headers,
-    write_mime,
-    replenish,
-    same,
-    LITERAL_NAME,
-};
+use @vesper/prism-hpack::encoder::{hpack_write_string, hpack_write_string_length};
 use @vesper/beacon-arrow::{
     otap_frame_header_parse,
     otap_pb_scan_batch,
@@ -61,21 +20,65 @@ use @vesper/prism-hpack::{
     hpack_zero_decoder,
 };
 use @vesper/prism-http2::{
+    HTTP2_CLIENT_PREFACE,
     HTTP2_CONTINUATION_FRAME,
     HTTP2_DATA_FRAME,
     HTTP2_END_HEADERS,
     HTTP2_END_STREAM,
+    HTTP2_ERROR_CODE_BYTES,
+    HTTP2_GOAWAY_BYTES,
+    HTTP2_GOAWAY_FRAME,
     HTTP2_HEADERS_FRAME,
+    HTTP2_INITIAL_WINDOW,
+    HTTP2_MAX_CONCURRENT_STREAMS,
+    HTTP2_SETTINGS_FRAME,
+    HTTP2_SETTING_BYTES,
+    HTTP2_SETTING_ID_BYTES,
+    HTTP2_STREAM_ID_BYTES,
     HTTP2_STREAM_ID_MASK,
     Http2StreamReader,
     append_http2_frame_header,
+    append_http2_number,
+    append_http2_window_update,
     finish_http2_frame,
 };
 use self::encoding::{codec, encoding_headers, envelope, expand};
+use self::protocol::{
+    AUTHORITY_NAME,
+    BASE,
+    FIRST_STREAM,
+    HPACK_ENTRY_OVERHEAD,
+    HTTPS,
+    IDENTITY,
+    LITERAL_NAME,
+    MAX_FRAME,
+    MAX_MESSAGE,
+    MAX_STATUS,
+    MAX_STREAMS,
+    PATH_NAME,
+    PATH_START,
+    POST,
+    STATUS_DIGITS,
+    STATUS_NAME,
+    STATUS_OK_INDEX,
+    STREAM_STEP,
+    TE_TRAILERS,
+    ZERO,
+    ZERO_TABLE,
+    ZERO_TABLE_DISABLE_PUSH,
+    ZERO_TABLE_ONE_STREAM,
+    begin_headers,
+    octet,
+    same,
+    smaller,
+    valid,
+    write_mime,
+};
 use self::reason::{GRPC_MESSAGE, encode_reason_literal, reason_limit};
 use self::receive::receive;
 use self::streams::Stream;
 pub use self::streams::{
+    call_buffered,
     call_close_stream,
     call_select,
     call_stream_count,
@@ -178,6 +181,10 @@ pub const PAYLOAD_TOO_LARGE: u64 = 20;
 pub const RESERVED: u64 = 0;
 pub const CLOSED: u64 = 1;
 pub const FULL: u64 = 2;
+// HTTP/2 error codes a GOAWAY names.
+const H2_PROTOCOL_ERROR: u64 = 1;
+const H2_FLOW_CONTROL_ERROR: u64 = 3;
+const H2_ENHANCE_YOUR_CALM: u64 = 11;
 const ACCEPTED: i64 = 0;
 const INVALID_ARGUMENT: i64 = 3;
 const RESOURCE_EXHAUSTED: i64 = 8;
@@ -436,9 +443,11 @@ pub struct Call {
     started: bool,
     half_closed: bool,
     response: bool,
-    status: u64,
-    last_stream: u64,
+    status: Option[u64],
+    last_stream: Option[u64],
     error: u64,
+    // A request of the selected stream did not expand.
+    spoiled: bool,
     // Set for a server that takes several streams at once.
     multiplex: bool,
     // The highest identifier a peer's stream has had.
@@ -460,8 +469,8 @@ pub fn call_dynamic(max_message: u64, server: bool) -> Call {
 
 fn initial_settings(inout control: ChunkSeq[u8], in payload: Slice[u8], dynamic: bool) {
     // Omit SETTINGS_HEADER_TABLE_SIZE to retain the initial capacity.
-    let start: u64 = if dynamic { SETTING_BYTES } else { 0 };
-    append_http2_frame_header(inout control, 0, payload.len() -% start, SETTINGS, 0);
+    let start: u64 = if dynamic { HTTP2_SETTING_BYTES } else { 0 };
+    append_http2_frame_header(inout control, 0, payload.len() -% start, HTTP2_SETTINGS_FRAME, 0);
     control.extend(in payload[start..payload.len()]);
 }
 
@@ -470,7 +479,7 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
     if server {
         initial_settings(inout control, in ZERO_TABLE_ONE_STREAM.as_bytes(), dynamic);
     } else {
-        control.extend(in PREFACE.as_bytes());
+        control.extend(in HTTP2_CLIENT_PREFACE.as_bytes());
         initial_settings(inout control, in ZERO_TABLE_DISABLE_PUSH.as_bytes(), dynamic);
     }
     Call {
@@ -509,9 +518,9 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         consumed: 0,
         unsent: ChunkSeq::new[u8](),
         offset: 0,
-        connection: WINDOW,
-        initial: WINDOW,
-        credit: wrapping_i64(WINDOW),
+        connection: HTTP2_INITIAL_WINDOW,
+        initial: HTTP2_INITIAL_WINDOW,
+        credit: wrapping_i64(HTTP2_INITIAL_WINDOW),
         max_payload: MAX_FRAME,
         max_message: smaller(max_message, MAX_MESSAGE),
         settings: false,
@@ -520,9 +529,10 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         started: false,
         half_closed: false,
         response: false,
-        status: UNSET,
-        last_stream: UNSET,
+        status: Option::None,
+        last_stream: Option::None,
         error: OK,
+        spoiled: false,
         multiplex: false,
         highest: 0,
         stream_consumed: 0,
@@ -536,9 +546,9 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
 pub fn call_serve(max_message: u64) -> Call {
     let mut c = connection(max_message, true, true);
     let mut control = ChunkSeq::new[u8]();
-    append_http2_frame_header(inout control, 0, SETTING_BYTES, SETTINGS, 0);
-    push_number(inout control, MAX_CONCURRENT, SETTING_ID_BYTES);
-    push_number(inout control, MAX_STREAMS, SETTING_BYTES -% SETTING_ID_BYTES);
+    append_http2_frame_header(inout control, 0, HTTP2_SETTING_BYTES, HTTP2_SETTINGS_FRAME, 0);
+    append_http2_number(inout control, HTTP2_MAX_CONCURRENT_STREAMS, HTTP2_SETTING_ID_BYTES);
+    append_http2_number(inout control, MAX_STREAMS, HTTP2_SETTING_BYTES -% HTTP2_SETTING_ID_BYTES);
     c.control = control;
     c.multiplex = true;
     c
@@ -660,7 +670,7 @@ fn start_request(
     if c.server || c.error != OK || c.started {
         return BAD_STATE;
     }
-    if c.last_stream != UNSET {
+    if c.last_stream.is_some() {
         return RECONNECT;
     }
     if !c.ready || !c.permit {
@@ -683,17 +693,17 @@ fn start_request(
     c.control.push(POST);
     c.control.push(scheme);
     c.control.push(AUTHORITY_NAME);
-    literal(inout c.control, in authority);
+    hpack_write_string(inout c.control, in authority);
     c.control.push(PATH_NAME);
-    literal(inout c.control, in path);
+    hpack_write_string(inout c.control, in path);
     write_mime(inout c.control, c.can_index, inout indexed);
     c.control.extend(in TE_TRAILERS.as_bytes());
     encoding_headers(inout c.control, c.outbound);
     if token.try_get(0) != Option::None {
         c.control.push(NEVER_INDEXED_LITERAL);
-        literal(inout c.control, in AUTHORIZATION.as_bytes());
+        hpack_write_string(inout c.control, in AUTHORIZATION.as_bytes());
         let prefix = BEARER_PREFIX.as_bytes();
-        literal_size(inout c.control, prefix.len() +% token.len());
+        hpack_write_string_length(inout c.control, prefix.len() +% token.len());
         c.control.extend(in prefix);
         c.control.extend(in token);
     }
@@ -746,7 +756,7 @@ pub fn call_reopen(
         || !c.started
         || !c.half_closed
         || c.offset != c.unsent.len()
-        || c.status == UNSET
+        || c.status.is_none()
         || !c.reader.ended
         || c.body.try_get(0) != Option::None
     {
@@ -757,11 +767,11 @@ pub fn call_reopen(
     if c.pending.try_get(0) != Option::None {
         return STREAM_CLOSED;
     }
-    if c.last_stream != UNSET || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP {
+    if c.last_stream.is_some() || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP {
         return RECONNECT;
     }
     if c.consumed > 0 {
-        replenish(inout c.control, 0, c.consumed);
+        append_http2_window_update(inout c.control, 0, c.consumed);
         c.consumed = 0;
     }
     c.stream_consumed = 0;
@@ -785,8 +795,13 @@ pub fn call_reopen(
     c.outbound = IDENTITY;
     c.inbound = IDENTITY;
     c.accepts = 0;
-    c.status = UNSET;
+    c.status = Option::None;
     OK
+}
+
+// Whether the connection carried a call before the one it holds.
+pub fn call_reopened(in c: Call) -> bool {
+    c.reader.stream_id > FIRST_STREAM
 }
 
 pub fn call_send(
@@ -808,7 +823,7 @@ pub fn call_send(
     if c.error != OK
         || !c.started
         || c.half_closed
-        || c.status != UNSET
+        || c.status.is_some()
         || (c.server && (!c.reply_started || last))
     {
         return BAD_STATE;
@@ -848,7 +863,7 @@ pub fn call_batch(
     in bytes: Slice[u8],
     window: u64,
 ) -> u64 {
-    if c.server || !c.started || c.half_closed || c.error != OK || c.status != UNSET {
+    if c.server || !c.started || c.half_closed || c.error != OK || c.status.is_some() {
         return BAD_STATE;
     }
     let limit = if window == 0 { 1 } else { window };
@@ -901,7 +916,7 @@ pub fn call_half_close(
         unsent
     }: Call
 ) -> u64 {
-    if c.server || !c.started || c.half_closed || c.error != OK || c.status != UNSET {
+    if c.server || !c.started || c.half_closed || c.error != OK || c.status.is_some() {
         return BAD_STATE;
     }
     if c.offset == c.unsent.len() {
@@ -930,6 +945,7 @@ pub fn call_ack(
         message,
         pending,
         server,
+        spoiled,
         started,
         status
     }: Call,
@@ -954,6 +970,7 @@ fn acknowledge(
         message,
         pending,
         server,
+        spoiled,
         started,
         status
     }: Call,
@@ -969,7 +986,7 @@ fn acknowledge(
         if c.error != OK {
             return c.error;
         }
-        return if c.status == UNSET {
+        return if c.status.is_none() {
             WAIT_STATUS
         } else {
             STREAM_CLOSED
@@ -1007,6 +1024,7 @@ pub fn call_wait_ack(
         message,
         pending,
         server,
+        spoiled,
         started,
         status
     }: Call,
@@ -1118,14 +1136,14 @@ pub fn call_drain(
     wire.extend(in c.control.as_slice());
     c.control.clear();
     if c.consumed > 0 {
-        replenish(inout wire, 0, c.consumed);
+        append_http2_window_update(inout wire, 0, c.consumed);
         c.consumed = 0;
     }
     if c.stream_consumed > 0 {
-        replenish(inout wire, c.reader.stream_id, c.stream_consumed);
+        append_http2_window_update(inout wire, c.reader.stream_id, c.stream_consumed);
         c.stream_consumed = 0;
     }
-    if c.offset < c.unsent.len() && c.connection > 0 && c.credit > 0 && c.status == UNSET {
+    if c.offset < c.unsent.len() && c.connection > 0 && c.credit > 0 && c.status.is_none() {
         let room = smaller(c.connection, wrapping_u64(c.credit));
         let n = smaller(smaller(c.max_payload, room), c.unsent.len() -% c.offset);
         let end = c.offset +% n;
@@ -1150,8 +1168,10 @@ pub fn call_compression(
     if c.error != OK || c.reply_started || (!c.server && c.started) || (c.server && !c.response) {
         return BAD_STATE;
     }
-    let id = codec(in name);
-    if id == UNSET || (c.server && id != IDENTITY && (c.accepts & id) == 0) {
+    let Option::Some(id) = codec(in name) else {
+        return BAD_HEADERS;
+    };
+    if c.server && id != IDENTITY && (c.accepts & id) == 0 {
         return BAD_HEADERS;
     }
     c.outbound = id;
@@ -1356,6 +1376,7 @@ pub fn call_export_response(
         max_message,
         message,
         server,
+        spoiled,
         started,
         status
     }: Call
@@ -1366,10 +1387,10 @@ pub fn call_export_response(
     if c.error != OK {
         return c.error;
     }
-    if c.status == UNSET {
+    if c.status.is_none() {
         return WAIT_STATUS;
     }
-    if c.status != OK {
+    if c.status != Option::Some(OK) {
         // A failed RPC supersedes provisional DATA. Release it so the
         // connection can be reused while status and reason remain visible.
         c.body.clear();
@@ -1408,7 +1429,7 @@ pub struct Exchange {
     clear: bool,
     streams_opened: u64,
     batch_id: u64,
-    status_code: u64,
+    status_code: Option[u64],
     status_message: ChunkSeq[u8],
 }
 
@@ -1427,7 +1448,7 @@ pub fn exchange_new(service: Service, max_message: u64, timeout_ns: u64) -> Exch
         clear: false,
         streams_opened: 0,
         batch_id: 0,
-        status_code: UNSET,
+        status_code: Option::None,
         status_message: ChunkSeq::new[u8](),
     }
 }
@@ -1445,8 +1466,10 @@ pub fn exchange_configure(
     if x.call.started || x.retired {
         return BAD_STATE;
     }
-    let coding = codec(in compression);
-    if coding == UNSET || !valid(in authority) {
+    let Option::Some(coding) = codec(in compression) else {
+        return BAD_HEADERS;
+    };
+    if !valid(in authority) {
         return BAD_HEADERS;
     }
     if x.service != Service::ArrowLogs
@@ -1588,7 +1611,7 @@ fn submit_request(
     if x.authority.try_get(0) == Option::None {
         return BAD_STATE;
     }
-    if x.call.status != UNSET {
+    if x.call.status.is_some() {
         x.retired = true;
         return RECONNECT;
     }
@@ -1623,7 +1646,7 @@ fn submit_request(
     if queued == OK {
         x.waiting = true;
         x.batch_id = x.call.pending.try_get(0).unwrap_or(0);
-        x.status_code = UNSET;
+        x.status_code = Option::None;
         x.status_message.clear();
     } else if queued != WAIT_CREDIT {
         x.retired = true;
@@ -1644,6 +1667,7 @@ pub fn exchange_poll(
         call.message,
         call.pending,
         call.server,
+        call.spoiled,
         call.started,
         call.status,
         retired,
@@ -1671,15 +1695,15 @@ pub fn exchange_poll(
     x.waiting = false;
     if result != OK {
         x.retired = true;
-        if result == STREAM_CLOSED && x.call.status != OK && x.call.status != UNSET {
+        if result == STREAM_CLOSED && x.call.status.is_some() && x.call.status != Option::Some(OK) {
             return RPC_ERROR;
         }
         return result;
     }
-    x.status_code = widen_u64(wrapping_u32(code));
+    x.status_code = Option::Some(widen_u64(wrapping_u32(code)));
     x.status_message.extend(in x.call.message[start..end]);
-    x.retired = x.status_code != OK
-        || x.call.status != UNSET
+    x.retired = x.status_code != Option::Some(OK)
+        || x.call.status.is_some()
         || x.call.body.try_get(0) != Option::None;
     OK
 }
@@ -1772,9 +1796,9 @@ pub fn exchange_flush(
 }
 
 pub fn exchange_retryable(in x: Exchange) -> bool {
-    x.status_code == wrapping_u64(RESOURCE_EXHAUSTED)
-        || x.status_code == wrapping_u64(UNAVAILABLE)
-        || x.status_code == DEADLINE_EXCEEDED
+    x.status_code == Option::Some(wrapping_u64(RESOURCE_EXHAUSTED))
+        || x.status_code == Option::Some(wrapping_u64(UNAVAILABLE))
+        || x.status_code == Option::Some(DEADLINE_EXCEEDED)
 }
 
 // Call only after replacing the underlying TLS connection. Preserve the last
@@ -1810,15 +1834,44 @@ pub fn call_unary(inout c: Call, queue_state: u64, elapsed_ns: u64, timeout_ns: 
     if queue_state == FULL && elapsed_ns < timeout_ns {
         return WAIT_ADMISSION;
     }
-    if queue_state != RESERVED && queue_state != CLOSED && queue_state != FULL {
-        return BAD_STATE;
+    if queue_state != RESERVED {
+        return call_refuse(inout c, queue_state);
     }
     let result = call_reply(inout c);
     if result != OK {
         return result;
     }
-    if queue_state == RESERVED {
-        return call_send(inout c, in EMPTY.as_bytes(), false);
+    call_send(inout c, in EMPTY.as_bytes(), false)
+}
+
+// Refuse a unary export because the queue is `FULL` or `CLOSED`. The request
+// need not have been read, so a compressed one is never expanded.
+pub fn call_refuse(
+    inout c.{
+        can_index,
+        control,
+        error,
+        half_closed,
+        indexed,
+        max_payload,
+        offset,
+        outbound,
+        reader.stream_id,
+        reply_started,
+        reset_table,
+        response,
+        server,
+        status,
+        unsent
+    }: Call,
+    queue_state: u64,
+) -> u64 {
+    if queue_state != CLOSED && queue_state != FULL {
+        return BAD_STATE;
+    }
+    let result = call_reply(inout c);
+    if result != OK {
+        return result;
     }
     if queue_state == CLOSED {
         return finish(inout c, wrapping_u64(UNAVAILABLE), in CLOSED_MESSAGE.as_bytes());
@@ -1909,7 +1962,7 @@ fn finish(
             return BAD_MESSAGE;
         }
         block.push(LITERAL_NAME);
-        literal(inout block, in GRPC_MESSAGE.as_bytes());
+        hpack_write_string(inout block, in GRPC_MESSAGE.as_bytes());
         if !encode_reason_literal(inout block, in reason, limit) {
             return OVER_LIMIT;
         }
@@ -1933,7 +1986,7 @@ fn finish(
         at = end;
     }
     c.reset_table = false;
-    c.status = status;
+    c.status = Option::Some(status);
     c.half_closed = true;
     OK
 }
@@ -1967,6 +2020,28 @@ pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
     c.error
 }
 
+// True when a request on the selected stream did not expand, which leaves
+// the stream to be answered with an error.
+pub fn call_spoiled(in c: Call) -> bool {
+    c.spoiled
+}
+
+// The GOAWAY frame that tells the peer why a failed connection closes.
+pub fn call_goaway(in c: Call) -> ChunkSeq[u8] {
+    let code = if c.error == BAD_WINDOW {
+        H2_FLOW_CONTROL_ERROR
+    } else if c.error == OVER_LIMIT {
+        H2_ENHANCE_YOUR_CALM
+    } else {
+        H2_PROTOCOL_ERROR
+    };
+    let mut wire = ChunkSeq::new[u8]();
+    append_http2_frame_header(inout wire, 0, HTTP2_GOAWAY_BYTES, HTTP2_GOAWAY_FRAME, 0);
+    append_http2_number(inout wire, widen_u64(c.highest), HTTP2_STREAM_ID_BYTES);
+    append_http2_number(inout wire, code, HTTP2_ERROR_CODE_BYTES);
+    wire
+}
+
 pub fn call_next(
     inout c.{
         body,
@@ -1977,12 +2052,14 @@ pub fn call_next(
         has_message,
         inbound,
         max_message,
-        message
+        message,
+        server,
+        spoiled
     }: Call
 ) -> bool {
     c.message.clear();
     c.has_message = false;
-    if c.error != OK || c.body.len() -% c.cursor < FRAME_HEADER_BYTES {
+    if c.error != OK || c.spoiled || c.body.len() -% c.cursor < FRAME_HEADER_BYTES {
         return false;
     }
     let mut len: u64 = 0;
@@ -2003,7 +2080,12 @@ pub fn call_next(
         if c.inbound == IDENTITY
             || !expand(inout c.message, in c.body[start..end], c.inbound, c.max_message)
         {
-            c.error = BAD_MESSAGE;
+            // A server fails this stream alone.
+            if c.server {
+                c.spoiled = true;
+            } else {
+                c.error = BAD_MESSAGE;
+            }
             return false;
         }
     } else {
@@ -2055,8 +2137,8 @@ pub fn call_replying(in c: Call) -> bool {
     c.reply_started
 }
 
-// The stream's gRPC status once trailers arrive or are queued, else `UNSET`.
-pub fn call_grpc_status(in c: Call) -> u64 {
+// The stream's gRPC status once trailers arrive or are queued.
+pub fn call_grpc_status(in c: Call) -> Option[u64] {
     c.status
 }
 
@@ -2065,7 +2147,7 @@ pub fn call_flushed(in c: Call) -> bool {
     c.offset == c.unsent.len() && c.control.is_empty()
 }
 
-pub fn exchange_status_code(in x: Exchange) -> u64 {
+pub fn exchange_status_code(in x: Exchange) -> Option[u64] {
     x.status_code
 }
 
@@ -2077,6 +2159,15 @@ pub fn exchange_status_message(in x: Exchange) -> ChunkSeq[u8] {
 
 pub fn exchange_retired(in x: Exchange) -> bool {
     x.retired
+}
+
+// The status the peer ended the stream with, when it is not OK.
+pub fn exchange_refusal(in x: Exchange) -> Option[u64] {
+    if x.call.status == Option::Some(OK) {
+        Option::None
+    } else {
+        x.call.status
+    }
 }
 
 // The client read the server's settings and may open a stream.

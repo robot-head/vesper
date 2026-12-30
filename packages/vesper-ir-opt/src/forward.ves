@@ -21,11 +21,13 @@ use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, w};
 use @vesper/egraph::{V_BARRIER, V_READ, V_REF, V_START, V_WRITE, memory_arity, memory_rules};
 use @vesper/egraph::graph::{EGraph, egraph_new};
+use @vesper/egraph::rules::Rules;
 use @vesper/egraph::run::run_rounds;
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat, Tag};
 use self::view::{
     C_SCALAR,
+    FIELD_SEPARATOR,
     FnView,
     at32,
     block_entry,
@@ -82,8 +84,14 @@ pub struct Scratch {
     tokens: ChunkSeq[u32],
     prior: ChunkSeq[u32],
     qd: ChunkSeq[u32],
+    // Per query, how many earlier scalars there were and the type it reads.
     qs: ChunkSeq[u64],
-    qc: ChunkSeq[u32],
+    qt: ChunkSeq[u32],
+    // The first earlier scalar of each type in each class: a list per class
+    // of positions in `prior`, and the classes that have one.
+    class_first: ChunkSeq[u32],
+    class_next: ChunkSeq[u32],
+    classes: ChunkSeq[u32],
     // place texts
     pn: Names,
     buf: ChunkSeq[u8],
@@ -91,6 +99,11 @@ pub struct Scratch {
     pidx: ChunkSeq[u32],
     // name symbol -> 1 for the function's locals
     lmark: ChunkSeq[u8],
+    // The block's places by the local they start with: the root symbol of
+    // each place, the last place of each root and the one before each place.
+    roots: ChunkSeq[u32],
+    last_of_root: ChunkSeq[u32],
+    same_root: ChunkSeq[u32],
 }
 
 pub fn scratch_new(names_len: u64) -> Scratch {
@@ -103,10 +116,16 @@ pub fn scratch_new(names_len: u64) -> Scratch {
         prior: ChunkSeq::new[u32](),
         qd: ChunkSeq::new[u32](),
         qs: ChunkSeq::new[u64](),
-        qc: ChunkSeq::new[u32](),
+        qt: ChunkSeq::new[u32](),
+        class_first: ChunkSeq::new[u32](),
+        class_next: ChunkSeq::new[u32](),
+        classes: ChunkSeq::new[u32](),
         pn: names_new(),
         buf: ChunkSeq::new[u8](),
         pidx: ChunkSeq::new[u32](),
+        roots: ChunkSeq::new[u32](),
+        last_of_root: ChunkSeq::new[u32](),
+        same_root: ChunkSeq::new[u32](),
         lmark,
     }
 }
@@ -171,6 +190,83 @@ fn place_index(in sc: Scratch, s: u32) -> u32 {
     at32(in sc.pidx, w(s))
 }
 
+// Lists, for each class an earlier scalar is in, the first one of each type.
+fn index_classes(inout sc: Scratch, in g: EGraph, in v: FnView) {
+    sc.classes.clear();
+    sc.class_next.clear();
+    for k in 0..sc.prior.len() {
+        let c = at32(in sc.prior, k);
+        sc.class_next.push(NONE);
+        let class = g.lookup(V_REF, wrapping_i64(w(c)), 0, 0);
+        if class == NONE || first_of_type(in sc, in v, class, v.vtype(w(c))) != NONE {
+            continue;
+        }
+        if w(class) >= sc.class_first.len() {
+            sc.class_first.resize(inc(w(class)), NONE);
+        }
+        sc.class_next.try_set(k, at32(in sc.class_first, w(class)));
+        sc.class_first.try_set(w(class), n32(k));
+        sc.classes.push(class);
+    }
+}
+
+// The position in `prior` of the first scalar of type `ty` in `class`.
+fn first_of_type(in sc: Scratch, in v: FnView, class: u32, ty: u32) -> u32 {
+    let mut j = at32(in sc.class_first, w(class));
+    while j != NONE && v.vtype(w(at32(in sc.prior, w(j)))) != ty {
+        j = at32(in sc.class_next, w(j));
+    }
+    j
+}
+
+// Tells `rules` which of the block's places do not overlap. Places that start
+// with different locals never do, so only the places of one local are
+// compared with each other.
+fn relate_places(
+    inout sc.{buf, last_of_root, pn, roots, same_root}: Scratch,
+    in places: ChunkSeq[u32],
+    inout rules: Rules,
+) {
+    sc.roots.clear();
+    sc.same_root.clear();
+    for a in 0..places.len() {
+        let place = at32(in places, a);
+        let root = place_root(inout sc.pn, inout sc.buf, place);
+        rules.rel_group_push(root);
+        sc.roots.push(root);
+        if w(root) >= sc.last_of_root.len() {
+            sc.last_of_root.resize(sc.pn.len(), NONE);
+        }
+        let previous = at32(in sc.last_of_root, w(root));
+        let mut b = previous;
+        while b != NONE {
+            if !overlaps(in sc.pn, place, at32(in places, w(b))) {
+                rules.rel_add(wrapping_i64(a), wrapping_i64(w(b)));
+                rules.rel_add(wrapping_i64(w(b)), wrapping_i64(a));
+            }
+            b = at32(in sc.same_root, w(b));
+        }
+        sc.same_root.push(previous);
+        sc.last_of_root.try_set(w(root), n32(a));
+    }
+    for a in 0..sc.roots.len() {
+        sc.last_of_root.try_set(w(at32(in sc.roots, a)), NONE);
+    }
+}
+
+// The symbol of the local the place text `s` starts with.
+fn place_root(inout pn: Names, inout buf: ChunkSeq[u8], s: u32) -> u32 {
+    buf.clear();
+    for k in 0..pn.size(s) {
+        let byte = pn.byte(s, k);
+        if byte == FIELD_SEPARATOR {
+            return pn.intern(in buf.as_slice());
+        }
+        buf.push(byte);
+    }
+    s
+}
+
 fn forward_places(
     in p: Program,
     in names: Names,
@@ -182,13 +278,7 @@ fn forward_places(
 ) -> (u8, u64) {
     let mut rules = memory_rules();
     let np = sc.places.len();
-    for a in 0..np {
-        for b in 0..np {
-            if !overlaps(in sc.pn, at32(in sc.places, a), at32(in sc.places, b)) {
-                rules.rel_add(wrapping_i64(a), wrapping_i64(b));
-            }
-        }
-    }
+    relate_places(inout sc, in sc.places, inout rules);
     let arity = memory_arity();
     let mut g = egraph_new(in arity);
     sc.tokens.clear();
@@ -207,10 +297,10 @@ fn forward_places(
             sc.prior.push(x);
         }
     }
-    // queries: dest, candidates[qs[k]..qs[k+1]]
+    // queries: dest, and the scalars before it, prior[..qs[k]], of type qt[k]
     sc.qd.clear();
     sc.qs.clear();
-    sc.qc.clear();
+    sc.qt.clear();
     for k in 0..bk.ic {
         let i = p.inst(add(bk.i0, k));
         let s = at32(in sc.isym, k);
@@ -229,13 +319,8 @@ fn forward_places(
                     g.union(x, rd);
                 }
                 sc.qd.push(i.dest);
-                sc.qs.push(sc.qc.len());
-                for j in 0..sc.prior.len() {
-                    let c = at32(in sc.prior, j);
-                    if v.vtype(w(c)) == i.ty {
-                        sc.qc.push(c);
-                    }
-                }
+                sc.qs.push(sc.prior.len());
+                sc.qt.push(i.ty);
             }
         }
         if i.has_token != 0 && i.tin != i.tout {
@@ -281,8 +366,8 @@ fn forward_places(
     if bad {
         return (S_BAD_STATE, 0);
     }
-    sc.qs.push(sc.qc.len());
     let r = run_rounds(inout g, in rules, ROUNDS);
+    index_classes(inout sc, in g, in v);
     let mut count: u64 = 0;
     for q in 0..sc.qd.len() {
         let dest = at32(in sc.qd, q);
@@ -290,21 +375,20 @@ fn forward_places(
         if root == NONE {
             continue;
         }
-        let lo = sc.qs.try_get(q).unwrap_or(0);
-        let hi = sc.qs.try_get(inc(q)).unwrap_or(0);
-        for j in lo..hi {
-            let c = at32(in sc.qc, j);
-            let x = g.lookup(V_REF, wrapping_i64(w(c)), 0, 0);
-            if x != NONE && x == root {
-                if w(dest) >= aliases.len() {
-                    aliases.resize(inc(w(dest)), NONE);
-                }
-                let to = resolve(in aliases, c);
-                aliases.try_set(w(dest), to);
-                count = inc(count);
-                break;
+        let window = sc.qs.try_get(q).unwrap_or(0);
+        let j = first_of_type(in sc, in v, root, at32(in sc.qt, q));
+        if j != NONE && w(j) < window {
+            let c = at32(in sc.prior, w(j));
+            if w(dest) >= aliases.len() {
+                aliases.resize(inc(w(dest)), NONE);
             }
+            let to = resolve(in aliases, c);
+            aliases.try_set(w(dest), to);
+            count = inc(count);
         }
+    }
+    for k in 0..sc.classes.len() {
+        sc.class_first.try_set(w(at32(in sc.classes, k)), NONE);
     }
     (S_OK, count)
 }
@@ -438,12 +522,18 @@ pub fn forward_program_kept(
                 prior: ChunkSeq::new[u32](),
                 qd: ChunkSeq::new[u32](),
                 qs: ChunkSeq::new[u64](),
-                qc: ChunkSeq::new[u32](),
+                qt: ChunkSeq::new[u32](),
+                class_first: ChunkSeq::new[u32](),
+                class_next: ChunkSeq::new[u32](),
+                classes: ChunkSeq::new[u32](),
 
                 pn: names_new(),
                 buf: ChunkSeq::new[u8](),
                 pidx: ChunkSeq::new[u32](),
                 lmark: marks,
+                roots: ChunkSeq::new[u32](),
+                last_of_root: ChunkSeq::new[u32](),
+                same_root: ChunkSeq::new[u32](),
             };
         }
     }

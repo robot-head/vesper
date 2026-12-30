@@ -130,6 +130,8 @@ const COMMAND_TAB: u8 = 9;
 const COMMAND_PERCENT: u16 = 37;
 const WINDOWS_SYSTEM_DIRECTORY: u8 = 1;
 const DRIVE_SEPARATOR_OFFSET: u64 = 2;
+// The longest pause between two looks at the pipes of a running child.
+const POLL_MILLIS: u64 = 5;
 
 copy enum LaunchKind {
     NativeProgram,
@@ -1720,6 +1722,16 @@ fn finish(inout ch.{h_process, job, stdin_h, waited}: ProcChild) -> Result[ExitS
     status
 }
 
+// Wait up to `millis` before the pipes of a child are looked at again: for its
+// end if it still runs, which cuts the wait short, and plainly if not.
+fn pause(process: u64, ended: bool, millis: u64) eff [Ffi[StdProcess]] {
+    if ended {
+        sleep_millis(wrapping_u32(millis));
+    } else {
+        let _ = wait_for_single_object(process, wrapping_u32(millis));
+    }
+}
+
 pub fn wait(
     inout ch.{
         cut,
@@ -1734,8 +1746,22 @@ pub fn wait(
         limit
     }: ProcChild
 ) -> Result[ExitStatus, IoError] eff [Ffi[StdProcess]] {
+    // A child that reads its input to the end waits for this process to close it.
+    ch.close_input();
     if ch.waited {
         return Result::Err(IoError { kind: invalid_input(), os: 0 });
+    }
+    // Read both streams while both are open: a child blocked on one full pipe
+    // never ends the other. The last one open is read to its end.
+    while ch.stdout_h != 0 && ch.stderr_h != 0 {
+        let (oh, ogot) = pump_pipe(ch.stdout_h, inout ch.stdout_buf, ch.limit, inout ch.cut);
+        ch.stdout_h = oh;
+        let (eh, egot) = pump_pipe(ch.stderr_h, inout ch.stderr_buf, ch.limit, inout ch.cut);
+        ch.stderr_h = eh;
+        if !ogot && !egot {
+            let ended = wait_for_single_object(ch.h_process, 0) == WAIT_OBJECT_0;
+            pause(ch.h_process, ended, POLL_MILLIS);
+        }
     }
     drain_pipe(ch.stdout_h, inout ch.stdout_buf, ch.limit, inout ch.cut);
     ch.stdout_h = 0;
@@ -1751,6 +1777,8 @@ pub fn wait(
 // waited for), or `None` when the time runs out first (the child, and
 // what it wrote so far, stay; wait again, or `kill_tree`). 0 milliseconds
 // only checks. Waiting for a waited child is an `invalid_input()` error.
+// The child's input stays open: call `close_input` first for a child that
+// reads it to the end.
 pub fn wait_timeout(
     inout ch.{
         cut,
@@ -1788,12 +1816,15 @@ pub fn wait_timeout(
         }
         if !ogot && !egot {
             let left = millis -% spent;
-            let slice = if left < 5 { left } else { 5 };
-            if ended {
-                sleep_millis(wrapping_u32(slice));
-            } else {
-                let _ = wait_for_single_object(ch.h_process, wrapping_u32(slice));
-            }
+            pause(
+                ch.h_process,
+                ended,
+                if left < POLL_MILLIS {
+                    left
+                } else {
+                    POLL_MILLIS
+                },
+            );
         }
     }
 }

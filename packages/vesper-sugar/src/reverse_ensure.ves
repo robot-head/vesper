@@ -208,14 +208,16 @@ pub fn ensure_fold(
         return Option::None;
     }
     let test = inc(first);
-    let negated = kind(in tokens, test) == k_bang();
-    if direct && !negated {
+    // Match the template's actual branch order. In the positive template
+    // a leading `!` belongs to the captured condition. Swapping the arms
+    // here would rank an expansion that checked replay cannot reproduce.
+    if direct && kind(in tokens, test) != k_bang() {
         return Option::None;
     }
     let mut condition_start = test;
     let mut condition_end = test;
     let mut then_block = test;
-    if negated {
+    if direct {
         let (lo, hi, block) = negated_condition_bounds(in tokens, inc(test), end)?;
         condition_start = lo;
         condition_end = hi;
@@ -248,7 +250,7 @@ pub fn ensure_fold(
     {
         return Option::None;
     }
-    let (failure, failure_end, tail, tail_end) = if negated {
+    let (failure, failure_end, tail, tail_end) = if direct {
         (then_block, else_token, else_block, end)
     } else {
         (else_block, end, then_block, else_token)
@@ -264,7 +266,7 @@ pub fn ensure_fold(
 }
 
 // A diverging negated conditional can move the enclosing block's
-// following statements into the positive arm of ensure's expansion.
+// following statements into the direct template's else arm.
 pub fn ensure_statement_fold(
     in source: ChunkSeq[u8],
     in tokens: Toks,
@@ -279,7 +281,10 @@ pub fn ensure_statement_fold(
     }
     let (cond_start, cond_end, failure) = negated_condition_bounds(in tokens, condition, end)?;
     let failure_end = tree_end(in tokens, failure);
-    if failure_end >= end || kind(in tokens, failure_end) == k_else() {
+    if failure_end >= end
+        || kind(in tokens, failure_end) == k_else()
+        || kind(in tokens, inc(failure)) == k_let()
+    {
         return Option::None;
     }
     let last = if kind(in tokens, failure_end) == k_semi() {
@@ -306,7 +311,7 @@ pub fn ensure_statement_fold(
         in source[error_lo..error_hi],
         in source[head_end..tail_end],
         tail_end,
-        false,
+        true,
     ))
 }
 
@@ -390,6 +395,18 @@ test {
                 Option::Some(_) => false,
                 Option::None => true,
             },
+        }
+    }
+
+    fn test_ensure_tail_preserves_the_condition_and_branch_order() -> bool {
+        let wrong = bound_ensure(in "{ if !ok { Fail::raise(reason) } else { value } }");
+        if let Option::Some(_) = wrong {
+            return false;
+        }
+        match bound_ensure(in "{ if !ok { value } else { let e = reason; Fail::raise(e) } }") {
+            Option::Some(fold) =>
+                fold.replacement.as_slice().eq(in "ensure !ok else reason; value ".as_bytes()),
+            Option::None => false,
         }
     }
 }

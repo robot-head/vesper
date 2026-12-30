@@ -27,6 +27,19 @@
 //   explains each pair of children one position deeper. Every congruence
 //   edge's children were joined by older edges, so the recursion ends.
 
+use @vesper-std/sugar::guard;
+use self::ids::{
+    Ids,
+    ids_empty,
+    ids_get,
+    ids_grow,
+    ids_len,
+    ids_new,
+    ids_push,
+    ids_set,
+    recycle_rows,
+    take_rows,
+};
 use self::util::{
     Fnv,
     at32,
@@ -42,12 +55,10 @@ use self::util::{
     inc,
     n32,
     recycle_ids,
-    sat_add,
     take_ids,
     w,
 };
 
-pub const NONE: u32 = 4294967295;
 const MAX_COST: u64 = 18446744073709551615;
 
 // S-expression kinds.
@@ -63,17 +74,12 @@ const OP_CTOR: u32 = 2;
 // Sorts: the two base sorts, then the declared ones.
 const S_I64: u32 = 0;
 const S_STRING: u32 = 1;
-const S_ANY: u32 = 4294967294;
 
 // Pattern kinds.
 const P_VAR: u8 = 0;
 const P_INT: u8 = 1;
 const P_STR: u8 = 2;
 const P_APP: u8 = 3;
-
-// Proof-forest justification of a congruence edge (otherwise the
-// application index).
-const J_CONGR: u32 = 4294967295;
 
 // Error codes (the Rust side words them).
 pub enum Code: _ {
@@ -165,6 +171,7 @@ const MAX_STEPS: u64 = 262144;
 
 pub struct Eng {
     free: ChunkSeq[ChunkSeq[u32]],
+    rows: ChunkSeq[Ids],
     fresh: ChunkSeq[u8],
     // The program text, then the keywords and the root name.
     text: ChunkSeq[u8],
@@ -176,9 +183,9 @@ pub struct Eng {
     sx_kind: ChunkSeq[u8],
     sx_start: ChunkSeq[u32],
     sx_len: ChunkSeq[u32],
-    sx_first: ChunkSeq[u32],
-    sx_next: ChunkSeq[u32],
-    sx_last: ChunkSeq[u32],
+    sx_first: Ids,
+    sx_next: Ids,
+    sx_last: Ids,
     sx_count: ChunkSeq[u32],
     // Symbols (byte ranges of `text`), hashed, and what each names.
     sym_start: ChunkSeq[u32],
@@ -186,9 +193,9 @@ pub struct Eng {
     sym_hash: ChunkSeq[u64],
     sym_slots: ChunkSeq[u32],
     sym_mask: u64,
-    sym_sort: ChunkSeq[u32],
-    sym_ctor: ChunkSeq[u32],
-    sym_let: ChunkSeq[u32],
+    sym_sort: Ids,
+    sym_ctor: Ids,
+    sym_let: Ids,
     kw_sort: u32,
     kw_constructor: u32,
     kw_rewrite: u32,
@@ -226,9 +233,10 @@ pub struct Eng {
     // Union-find with class sizes.
     uf: ChunkSeq[u32],
     uf_size: ChunkSeq[u32],
-    // Proof forest.
-    pf_parent: ChunkSeq[u32],
-    pf_just: ChunkSeq[u32],
+    // Proof forest: each id's parent, and the rule application that
+    // justifies the edge to it (none for congruence).
+    pf_parent: Ids,
+    pf_just: Ids,
     // Hash tables of ids (0 empty, else id + 1): original and canonical keys.
     o_slots: ChunkSeq[u32],
     o_mask: u64,
@@ -252,14 +260,14 @@ pub struct Eng {
     // Extraction: per class root.
     best_cost: ChunkSeq[u64],
     best_rank: ChunkSeq[u64],
-    best_node: ChunkSeq[u32],
-    x_slot: ChunkSeq[u32],
+    best_node: Ids,
+    x_slot: Ids,
     x_words: ChunkSeq[u64],
     x_count: u64,
     // Explanations.
     stamp: ChunkSeq[u64],
     token: u64,
-    t_slot: ChunkSeq[u32],
+    t_slot: Ids,
     settled: ChunkSeq[u8],
     t_words: ChunkSeq[u64],
     t_count: u64,
@@ -275,6 +283,7 @@ pub fn eng_new(in program: Str) -> Eng {
     let prog_len = text.len();
     Eng {
         free: ChunkSeq::new[ChunkSeq[u32]](),
+        rows: ChunkSeq::new[Ids](),
         fresh: ChunkSeq::new[u8](),
         text,
         prog_len,
@@ -283,18 +292,18 @@ pub fn eng_new(in program: Str) -> Eng {
         sx_kind: ChunkSeq::new[u8](),
         sx_start: ChunkSeq::new[u32](),
         sx_len: ChunkSeq::new[u32](),
-        sx_first: ChunkSeq::new[u32](),
-        sx_next: ChunkSeq::new[u32](),
-        sx_last: ChunkSeq::new[u32](),
+        sx_first: ids_new(),
+        sx_next: ids_new(),
+        sx_last: ids_new(),
         sx_count: ChunkSeq::new[u32](),
         sym_start: ChunkSeq::new[u32](),
         sym_len: ChunkSeq::new[u32](),
         sym_hash: ChunkSeq::new[u64](),
         sym_slots: filled32(SYM_SLOTS, 0),
         sym_mask: SYM_SLOTS - 1,
-        sym_sort: ChunkSeq::new[u32](),
-        sym_ctor: ChunkSeq::new[u32](),
-        sym_let: ChunkSeq::new[u32](),
+        sym_sort: ids_new(),
+        sym_ctor: ids_new(),
+        sym_let: ids_new(),
         kw_sort: 0,
         kw_constructor: 0,
         kw_rewrite: 0,
@@ -326,8 +335,8 @@ pub fn eng_new(in program: Str) -> Eng {
         n_kids: ChunkSeq::new[u32](),
         uf: ChunkSeq::new[u32](),
         uf_size: ChunkSeq::new[u32](),
-        pf_parent: ChunkSeq::new[u32](),
-        pf_just: ChunkSeq::new[u32](),
+        pf_parent: ids_new(),
+        pf_just: ids_new(),
         o_slots: filled32(NODE_SLOTS, 0),
         o_mask: NODE_SLOTS - 1,
         o_count: 0,
@@ -346,13 +355,13 @@ pub fn eng_new(in program: Str) -> Eng {
         reps: ChunkSeq::new[u32](),
         best_cost: ChunkSeq::new[u64](),
         best_rank: ChunkSeq::new[u64](),
-        best_node: ChunkSeq::new[u32](),
-        x_slot: ChunkSeq::new[u32](),
+        best_node: ids_new(),
+        x_slot: ids_new(),
         x_words: ChunkSeq::new[u64](),
         x_count: 0,
         stamp: ChunkSeq::new[u64](),
         token: 0,
-        t_slot: ChunkSeq::new[u32](),
+        t_slot: ids_new(),
         settled: ChunkSeq::new[u8](),
         t_words: ChunkSeq::new[u64](),
         t_count: 0,
@@ -464,9 +473,9 @@ impl Eng {
         self.sym_start.push(n32(start));
         self.sym_len.push(n32(len));
         self.sym_hash.push(h);
-        self.sym_sort.push(NONE);
-        self.sym_ctor.push(NONE);
-        self.sym_let.push(NONE);
+        ids_push(inout self.sym_sort, Option::None);
+        ids_push(inout self.sym_ctor, Option::None);
+        ids_push(inout self.sym_let, Option::None);
         self.sym_slots.try_set(i, id +% 1);
         if (self.sym_start.len() *% SPARSITY) > self.sym_mask {
             self.sym_grow();
@@ -504,21 +513,19 @@ impl Eng {
         self.sx_kind.push(kind);
         self.sx_start.push(n32(start));
         self.sx_len.push(n32(len));
-        self.sx_first.push(NONE);
-        self.sx_next.push(NONE);
-        self.sx_last.push(NONE);
+        ids_push(inout self.sx_first, Option::None);
+        ids_push(inout self.sx_next, Option::None);
+        ids_push(inout self.sx_last, Option::None);
         self.sx_count.push(0);
         id
     }
 
     fn sx_append(inout self.{sx_count, sx_first, sx_last, sx_next}, parent: u32, child: u32) {
-        let last = at32(in self.sx_last, w(parent));
-        if last == NONE {
-            self.sx_first.try_set(w(parent), child);
-        } else {
-            self.sx_next.try_set(w(last), child);
+        match ids_get(in self.sx_last, w(parent)) {
+            Option::None => ids_set(inout self.sx_first, w(parent), Option::Some(child)),
+            Option::Some(last) => ids_set(inout self.sx_next, w(last), Option::Some(child)),
         }
-        self.sx_last.try_set(w(parent), child);
+        ids_set(inout self.sx_last, w(parent), Option::Some(child));
         let c = at32(in self.sx_count, w(parent));
         self.sx_count.try_set(w(parent), c +% 1);
     }
@@ -617,13 +624,21 @@ impl Eng {
         recycle_ids(inout self.free, sink stack);
     }
 
+    // The first item of list `sx` and the item after `sx`. Callers count a
+    // list's items before they read them, so the default is never an item.
+    fn first_of(in self, sx: u32) -> u32 {
+        ids_get(in self.sx_first, w(sx)).unwrap_or(0)
+    }
+
+    fn next_of(in self, sx: u32) -> u32 {
+        ids_get(in self.sx_next, w(sx)).unwrap_or(0)
+    }
+
+    // Item `k` of list `sx`, for `k` below its item count.
     fn kid(in self, sx: u32, k: u64) -> u32 {
-        let mut c = at32(in self.sx_first, w(sx));
+        let mut c = self.first_of(sx);
         for _i in 0..k {
-            if c == NONE {
-                return NONE;
-            }
-            c = at32(in self.sx_next, w(c));
+            c = self.next_of(c);
         }
         c
     }
@@ -680,14 +695,14 @@ impl Eng {
 
     // ------------------------------------------------------------ commands
 
-    fn sort_of_atom(inout self, sx: u32) -> u32 {
+    fn sort_of_atom(inout self, sx: u32) -> Option[u32] {
         if self.kind(sx) != SX_ATOM {
             self.fail(Code::Sort, self.sx_at(sx));
-            return NONE;
+            return Option::None;
         }
         let s = self.sym_of(sx);
-        let k = at32(in self.sym_sort, w(s));
-        if k == NONE {
+        let k = ids_get(in self.sym_sort, w(s));
+        if k == Option::None {
             self.fail(Code::Sort, self.sx_at(sx));
         }
         k
@@ -700,11 +715,12 @@ impl Eng {
             return;
         }
         let s = self.sym_of(name);
-        if at32(in self.sym_sort, w(s)) != NONE {
+        if ids_get(in self.sym_sort, w(s)) != Option::None {
             self.fail(Code::Dup, self.sx_at(name));
             return;
         }
-        self.sym_sort.try_set(w(s), self.nsorts);
+        let sort = self.nsorts;
+        ids_set(inout self.sym_sort, w(s), Option::Some(sort));
         self.nsorts = self.nsorts +% 1;
     }
 
@@ -739,25 +755,31 @@ impl Eng {
             cost = wrapping_u64(v);
         }
         let s = self.sym_of(name);
-        if at32(in self.sym_ctor, w(s)) != NONE {
+        if ids_get(in self.sym_ctor, w(s)) != Option::None {
             self.fail(Code::Dup, self.sx_at(name));
             return;
         }
         let start = n32(self.c_args.len());
         let na = self.count(args);
-        let mut a = at32(in self.sx_first, w(args));
+        let mut a = self.first_of(args);
         for _i in 0..na {
             let k = self.sort_of_atom(a);
             if self.err != 0 {
                 return;
             }
-            self.c_args.push(k);
-            a = at32(in self.sx_next, w(a));
+            match k {
+                Option::Some(sort) => self.c_args.push(sort),
+                Option::None => return,
+            }
+            a = self.next_of(a);
         }
-        let o = self.sort_of_atom(r#out);
+        let out_sort = self.sort_of_atom(r#out);
         if self.err != 0 {
             return;
         }
+        guard let Option::Some(o) = out_sort else {
+            return;
+        };
         if o == S_I64 || o == S_STRING {
             self.fail(Code::Type, self.sx_at(r#out));
             return;
@@ -768,30 +790,31 @@ impl Eng {
         self.c_cost.push(cost);
         self.c_arg_start.push(start);
         self.c_arg_len.push(n32(na));
-        self.sym_ctor.try_set(w(s), id);
+        ids_set(inout self.sym_ctor, w(s), Option::Some(id));
     }
 
     fn ctor_arg(in self, c: u32, i: u64) -> u32 {
         at32(in self.c_args, w(at32(in self.c_arg_start, w(c))) +% i)
     }
 
-    fn ctor_of(inout self, list: u32) -> u32 {
-        let head = at32(in self.sx_first, w(list));
-        if head == NONE || self.kind(head) != SX_ATOM {
-            self.fail(Code::Ctor, self.sx_at(list));
-            return NONE;
-        }
+    fn ctor_of(inout self, list: u32) -> Option[u32] {
+        let head = match ids_get(in self.sx_first, w(list)) {
+            Option::Some(item) if self.kind(item) == SX_ATOM => item,
+            _ => {
+                self.fail(Code::Ctor, self.sx_at(list));
+                return Option::None;
+            },
+        };
         let s = self.sym_of(head);
-        let c = at32(in self.sym_ctor, w(s));
-        if c == NONE {
+        guard let Option::Some(c) = ids_get(in self.sym_ctor, w(s)) else {
             self.fail(Code::Ctor, self.sx_at(head));
-            return NONE;
-        }
+            return Option::None;
+        };
         if (w(at32(in self.c_arg_len, w(c))) +% 1) != self.count(list) {
             self.fail(Code::Arity, self.sx_at(list));
-            return NONE;
+            return Option::None;
         }
-        c
+        Option::Some(c)
     }
 
     fn node_sort(in self, n: u32) -> u32 {
@@ -806,10 +829,10 @@ impl Eng {
     }
 
     // Builds a binding body as e-nodes; `want` is the sort its position
-    // needs (S_ANY at the top).
-    fn expr(inout self, sx: u32, want: u32) -> u32 {
+    // needs (none at the top).
+    fn expr(inout self, sx: u32, want: Option[u32]) -> Option[u32] {
         let k = self.kind(sx);
-        let mut n: u32 = NONE;
+        let mut n: u32 = 0;
         if k == SX_STR {
             let s = self.sym_of(sx);
             let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -819,46 +842,53 @@ impl Eng {
             if is_int {
                 if over {
                     self.fail(Code::Int, self.sx_at(sx));
-                    return NONE;
+                    return Option::None;
                 }
                 let mut kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
                 n = self.add(OP_INT, v, in kids);
             } else {
                 let s = self.sym_of(sx);
-                n = at32(in self.sym_let, w(s));
-                if n == NONE {
-                    self.fail(Code::Unbound, self.sx_at(sx));
-                    return NONE;
+                match ids_get(in self.sym_let, w(s)) {
+                    Option::Some(bound) => n = bound,
+                    Option::None => {
+                        self.fail(Code::Unbound, self.sx_at(sx));
+                        return Option::None;
+                    },
                 }
             }
         } else {
-            let c = self.ctor_of(sx);
+            guard let Option::Some(c) = self.ctor_of(sx) else {
+                return Option::None;
+            };
             if self.err != 0 {
-                return NONE;
+                return Option::None;
             }
             let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
-            let mut a = at32(in self.sx_next, w(at32(in self.sx_first, w(sx))));
+            let mut a = self.next_of(self.first_of(sx));
             let na = w(at32(in self.c_arg_len, w(c)));
             for i in 0..na {
-                let x = self.expr(a, self.ctor_arg(c, i));
+                let x = self.expr(a, Option::Some(self.ctor_arg(c, i)));
                 if self.err != 0 {
                     recycle_ids(inout self.free, sink kids);
-                    return NONE;
+                    return Option::None;
                 }
-                kids.push(x);
-                a = at32(in self.sx_next, w(a));
+                match x {
+                    Option::Some(kid) => kids.push(kid),
+                    Option::None => {},
+                }
+                a = self.next_of(a);
             }
             n = self.add(OP_CTOR +% c, 0, in kids);
             recycle_ids(inout self.free, sink kids);
         }
         if self.err != 0 {
-            return NONE;
+            return Option::None;
         }
-        if want != S_ANY && self.node_sort(n) != want {
+        if want != Option::None && want != Option::Some(self.node_sort(n)) {
             self.fail(Code::Type, self.sx_at(sx));
-            return NONE;
+            return Option::None;
         }
-        n
+        Option::Some(n)
     }
 
     fn command_let(inout self, cmd: u32) {
@@ -869,15 +899,15 @@ impl Eng {
             return;
         }
         let s = self.sym_of(name);
-        if at32(in self.sym_let, w(s)) != NONE {
+        if ids_get(in self.sym_let, w(s)) != Option::None {
             self.fail(Code::Dup, self.sx_at(name));
             return;
         }
-        let n = self.expr(body, S_ANY);
+        let n = self.expr(body, Option::None);
         if self.err != 0 {
             return;
         }
-        self.sym_let.try_set(w(s), n);
+        ids_set(inout self.sym_let, w(s), n);
     }
 
     fn pat_new(inout self.{p_kind, p_klen, p_kstart, p_val}, kind: u8, val: i64) -> u32 {
@@ -889,16 +919,17 @@ impl Eng {
         id
     }
 
-    // A pattern; returns (pattern, sort). New variables are allowed on the
-    // left side only.
-    fn pat(inout self, sx: u32, want: u32, fresh: bool) -> (u32, u32) {
+    // A pattern; returns (pattern, sort), or none when it has no pattern.
+    // `want` is the sort its position needs (none at the top). New variables
+    // are allowed on the left side only.
+    fn pat(inout self, sx: u32, want: Option[u32], fresh: bool) -> Option[(u32, u32)] {
         let k = self.kind(sx);
         if k == SX_STR {
             let s = self.sym_of(sx);
-            if want != S_ANY && want != S_STRING {
+            if want != Option::None && want != Option::Some(S_STRING) {
                 self.fail(Code::Type, self.sx_at(sx));
             }
-            return (self.pat_new(P_STR, widen_i64(s)), S_STRING);
+            return Option::Some((self.pat_new(P_STR, widen_i64(s)), S_STRING));
         }
         if k == SX_ATOM {
             let (is_int, v, over) = self.int_atom(sx);
@@ -906,15 +937,15 @@ impl Eng {
                 if over {
                     self.fail(Code::Int, self.sx_at(sx));
                 }
-                if want != S_ANY && want != S_I64 {
+                if want != Option::None && want != Option::Some(S_I64) {
                     self.fail(Code::Type, self.sx_at(sx));
                 }
-                return (self.pat_new(P_INT, v), S_I64);
+                return Option::Some((self.pat_new(P_INT, v), S_I64));
             }
-            if want == S_ANY {
+            guard let Option::Some(sort) = want else {
                 self.fail(Code::Lhs, self.sx_at(sx));
-                return (NONE, NONE);
-            }
+                return Option::None;
+            };
             let s = self.sym_of(sx);
             let mut found: u64 = self.v_sym.len();
             for i in 0..self.v_sym.len() {
@@ -925,36 +956,41 @@ impl Eng {
             if found == self.v_sym.len() {
                 if !fresh {
                     self.fail(Code::Var, self.sx_at(sx));
-                    return (NONE, NONE);
+                    return Option::None;
                 }
                 self.v_sym.push(s);
-                self.v_sort.push(want);
-            } else if at32(in self.v_sort, found) != want {
+                self.v_sort.push(sort);
+            } else if at32(in self.v_sort, found) != sort {
                 self.fail(Code::Type, self.sx_at(sx));
-                return (NONE, NONE);
+                return Option::None;
             }
-            return (self.pat_new(P_VAR, wrapping_i64(found)), want);
+            return Option::Some((self.pat_new(P_VAR, wrapping_i64(found)), sort));
         }
-        let c = self.ctor_of(sx);
+        guard let Option::Some(c) = self.ctor_of(sx) else {
+            return Option::None;
+        };
         if self.err != 0 {
-            return (NONE, NONE);
+            return Option::None;
         }
         let r#out = at32(in self.c_out, w(c));
-        if want != S_ANY && want != r#out {
+        if want != Option::None && want != Option::Some(r#out) {
             self.fail(Code::Type, self.sx_at(sx));
-            return (NONE, NONE);
+            return Option::None;
         }
         let na = w(at32(in self.c_arg_len, w(c)));
         let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
-        let mut a = at32(in self.sx_next, w(at32(in self.sx_first, w(sx))));
+        let mut a = self.next_of(self.first_of(sx));
         for i in 0..na {
-            let (p, _s) = self.pat(a, self.ctor_arg(c, i), fresh);
+            let kid = self.pat(a, Option::Some(self.ctor_arg(c, i)), fresh);
             if self.err != 0 {
                 recycle_ids(inout self.free, sink kids);
-                return (NONE, NONE);
+                return Option::None;
             }
-            kids.push(p);
-            a = at32(in self.sx_next, w(a));
+            match kid {
+                Option::Some((p, _s)) => kids.push(p),
+                Option::None => {},
+            }
+            a = self.next_of(a);
         }
         let id = self.pat_new(P_APP, widen_i64(OP_CTOR +% c));
         self.p_kstart.try_set(w(id), n32(self.p_kids.len()));
@@ -963,7 +999,7 @@ impl Eng {
             self.p_kids.push(at32(in kids, i));
         }
         recycle_ids(inout self.free, sink kids);
-        (id, r#out)
+        Option::Some((id, r#out))
     }
 
     fn command_rewrite(inout self, cmd: u32) {
@@ -979,11 +1015,17 @@ impl Eng {
         }
         self.v_sym.clear();
         self.v_sort.clear();
-        let (l, sort) = self.pat(lhs, S_ANY, true);
+        guard let Option::Some(left) = self.pat(lhs, Option::None, true) else {
+            return;
+        };
+        let (l, sort) = left;
         if self.err != 0 {
             return;
         }
-        let (r, _s) = self.pat(rhs, sort, false);
+        guard let Option::Some(right) = self.pat(rhs, Option::Some(sort), false) else {
+            return;
+        };
+        let (r, _s) = right;
         if self.err != 0 {
             return;
         }
@@ -1005,22 +1047,28 @@ impl Eng {
         self.kw_cost = self.intern_extra(in ":cost");
         let i64s = self.intern_extra(in "i64");
         let strs = self.intern_extra(in "String");
-        self.sym_sort.try_set(w(i64s), S_I64);
-        self.sym_sort.try_set(w(strs), S_STRING);
+        ids_set(inout self.sym_sort, w(i64s), Option::Some(S_I64));
+        ids_set(inout self.sym_sort, w(strs), Option::Some(S_STRING));
         self.parse_sx();
         if self.err != 0 {
             return;
         }
-        let mut cmd = at32(in self.sx_first, 0);
+        let mut next = ids_get(in self.sx_first, 0);
         loop {
-            if cmd == NONE || self.err != 0 {
+            if self.err != 0 {
                 break;
             }
-            let head = at32(in self.sx_first, w(cmd));
-            if self.kind(cmd) != SX_LIST || head == NONE || self.kind(head) != SX_ATOM {
-                self.fail(Code::Command, self.sx_at(cmd));
+            guard let Option::Some(cmd) = next else {
                 break;
-            }
+            };
+            let head = match ids_get(in self.sx_first, w(cmd)) {
+                Option::Some(item) if self.kind(cmd) == SX_LIST && self.kind(item) == SX_ATOM =>
+                    item,
+                _ => {
+                    self.fail(Code::Command, self.sx_at(cmd));
+                    break;
+                },
+            };
             let h = self.sym_of(head);
             if h == self.kw_sort {
                 self.command_sort(cmd);
@@ -1033,14 +1081,14 @@ impl Eng {
             } else {
                 self.fail(Code::Command, self.sx_at(cmd));
             }
-            cmd = at32(in self.sx_next, w(cmd));
+            next = ids_get(in self.sx_next, w(cmd));
         }
     }
 
-    // The e-node a binding names, or NONE.
-    pub fn binding(inout self, in name: Str) -> u32 {
+    // The e-node a binding names.
+    pub fn binding(inout self, in name: Str) -> Option[u32] {
         let s = self.intern_extra(in name);
-        at32(in self.sym_let, w(s))
+        ids_get(in self.sym_let, w(s))
     }
 
     // ------------------------------------------------------------ e-graph
@@ -1103,8 +1151,8 @@ impl Eng {
     }
 
     // Probes the original (canon false) or canonical table for an id other
-    // than `n` with `n`'s key: (slot index, found id or NONE).
-    fn probe(in self, n: u32, canon: bool) -> (u64, u32) {
+    // than `n` with `n`'s key: (slot index, the id found).
+    fn probe(in self, n: u32, canon: bool) -> (u64, Option[u32]) {
         let h = self.key_hash(n, canon);
         let mask = if canon { self.k_mask } else { self.o_mask };
         let mut i = h & mask;
@@ -1115,11 +1163,11 @@ impl Eng {
                 at32(in self.o_slots, i)
             };
             if s == 0 {
-                return (i, NONE);
+                return (i, Option::None);
             }
             let id = s -% 1;
             if id != n && self.key_eq(id, n, canon) {
-                return (i, id);
+                return (i, Option::Some(id));
             }
             i = inc(i) & mask;
         }
@@ -1127,7 +1175,7 @@ impl Eng {
 
     fn table_put(inout self, n: u32, canon: bool) {
         let (i, found) = self.probe(n, canon);
-        if found != NONE {
+        if found != Option::None {
             return;
         }
         if canon {
@@ -1216,48 +1264,52 @@ impl Eng {
     pub fn add(inout self, op: u32, data: i64, in kids: ChunkSeq[u32]) -> u32 {
         let id = self.push_node(op, data, in kids);
         let (_i, same) = self.probe(id, false);
-        if same != NONE {
-            self.pop_node(id);
-            return same;
+        match same {
+            Option::Some(existing) => {
+                self.pop_node(id);
+                return existing;
+            },
+            Option::None => {},
         }
         if self.n_op.len() > MAX_NODES {
             self.fail(Code::Nodes, 0);
         }
         self.uf.push(id);
         self.uf_size.push(1);
-        self.pf_parent.push(NONE);
-        self.pf_just.push(0);
+        ids_push(inout self.pf_parent, Option::None);
+        ids_push(inout self.pf_just, Option::None);
         self.table_put(id, false);
         let (_j, e) = self.probe(id, true);
-        if e != NONE {
-            self.union(id, e, J_CONGR);
-        } else {
-            self.table_put(id, true);
+        match e {
+            Option::Some(congruent) => {
+                self.union(id, congruent, Option::None);
+            },
+            Option::None => self.table_put(id, true),
         }
         id
     }
 
     // Re-roots `x`'s proof tree at `x`.
     fn reroot(inout self.{pf_just, pf_parent}, x: u32) {
-        let mut prev: u32 = NONE;
-        let mut prev_j: u32 = 0;
-        let mut cur = x;
+        let mut prev: Option[u32] = Option::None;
+        let mut prev_j: Option[u32] = Option::None;
+        let mut rest = Option::Some(x);
         loop {
-            if cur == NONE {
+            guard let Option::Some(cur) = rest else {
                 break;
-            }
-            let next = at32(in self.pf_parent, w(cur));
-            let nj = at32(in self.pf_just, w(cur));
-            self.pf_parent.try_set(w(cur), prev);
-            self.pf_just.try_set(w(cur), prev_j);
-            prev = cur;
+            };
+            let next = ids_get(in self.pf_parent, w(cur));
+            let nj = ids_get(in self.pf_just, w(cur));
+            ids_set(inout self.pf_parent, w(cur), prev);
+            ids_set(inout self.pf_just, w(cur), prev_j);
+            prev = Option::Some(cur);
             prev_j = nj;
-            cur = next;
+            rest = next;
         }
     }
 
     // Unions the classes of `a` and `b`; false if they were one class.
-    fn union(inout self, a: u32, b: u32, just: u32) -> bool {
+    fn union(inout self, a: u32, b: u32, just: Option[u32]) -> bool {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra == rb {
@@ -1273,8 +1325,8 @@ impl Eng {
             self.uf_size.try_set(w(ra), sa +% sb);
         }
         self.reroot(a);
-        self.pf_parent.try_set(w(a), b);
-        self.pf_just.try_set(w(a), just);
+        ids_set(inout self.pf_parent, w(a), Option::Some(b));
+        ids_set(inout self.pf_just, w(a), just);
         true
     }
 
@@ -1299,13 +1351,16 @@ impl Eng {
             for i in 0..n {
                 let id = n32(i);
                 let (slot, e) = self.probe(id, true);
-                if e == NONE {
-                    self.k_slots.try_set(slot, id +% 1);
-                    self.k_count = inc(self.k_count);
-                    is_rep.try_set(i, 1);
-                } else if self.find(e) != self.find(id) {
-                    self.union(id, e, J_CONGR);
-                    changed = true;
+                match e {
+                    Option::None => {
+                        self.k_slots.try_set(slot, id +% 1);
+                        self.k_count = inc(self.k_count);
+                        is_rep.try_set(i, 1);
+                    },
+                    Option::Some(congruent) => if self.find(congruent) != self.find(id) {
+                        self.union(id, congruent, Option::None);
+                        changed = true;
+                    },
                 }
             }
             if !changed {
@@ -1349,25 +1404,28 @@ impl Eng {
     // ------------------------------------------------------------ e-matching
 
     // Every extension of the substitutions `inp` (rows of `nv` class ids,
-    // NONE unbound) under which pattern `p` matches class `c`.
-    fn match_pat(inout self, p: u32, c: u32, nv: u64, in inp: ChunkSeq[u32]) -> ChunkSeq[u32] {
-        let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    // none where unbound) under which pattern `p` matches class `c`.
+    fn match_pat(inout self, p: u32, c: u32, nv: u64, in inp: Ids) -> Ids {
+        let mut r#out = ids_new();
         let kind = at8(in self.p_kind, w(p));
         let val = ati(in self.p_val, w(p));
         if kind == P_VAR {
             let v = wrapping_u64(val);
             let mut i: u64 = 0;
             loop {
-                if i >= inp.len() {
+                if i >= ids_len(in inp) {
                     break;
                 }
-                let cur = at32(in inp, i +% v);
-                if cur == NONE || self.find(cur) == c {
+                let admits = match ids_get(in inp, i +% v) {
+                    Option::Some(bound) => self.find(bound) == c,
+                    Option::None => true,
+                };
+                if admits {
                     for j in 0..nv {
                         if j == v {
-                            r#out.push(c);
+                            ids_push(inout r#out, Option::Some(c));
                         } else {
-                            r#out.push(at32(in inp, i +% j));
+                            ids_push(inout r#out, ids_get(in inp, i +% j));
                         }
                     }
                 }
@@ -1378,8 +1436,8 @@ impl Eng {
         if kind == P_INT || kind == P_STR {
             let op = if kind == P_INT { OP_INT } else { OP_STR };
             if at32(in self.n_op, w(c)) == op && ati(in self.n_data, w(c)) == val {
-                for i in 0..inp.len() {
-                    r#out.push(at32(in inp, i));
+                for i in 0..ids_len(in inp) {
+                    ids_push(inout r#out, ids_get(in inp, i));
                 }
             }
             return r#out;
@@ -1391,30 +1449,30 @@ impl Eng {
         let cl = w(at32(in self.cl_len, w(c)));
         let mut i: u64 = 0;
         loop {
-            if i >= inp.len() {
+            if i >= ids_len(in inp) {
                 break;
             }
             for j in 0..cl {
                 let m = at32(in self.cl_nodes, cs +% j);
                 if at32(in self.n_op, w(m)) == op && self.klen(m) == pl {
-                    let mut cur: ChunkSeq[u32] = take_ids(inout self.free);
+                    let mut cur = take_rows(inout self.rows);
                     for v in 0..nv {
-                        cur.push(at32(in inp, i +% v));
+                        ids_push(inout cur, ids_get(in inp, i +% v));
                     }
                     for k in 0..pl {
-                        if cur.is_empty() {
+                        if ids_len(in cur) == 0 {
                             break;
                         }
                         let kp = at32(in self.p_kids, pk +% k);
                         let kc = self.find(self.kid_of(m, k));
                         let mut next = self.match_pat(kp, kc, nv, in cur);
                         swap(inout cur, inout next);
-                        recycle_ids(inout self.free, sink next);
+                        recycle_rows(inout self.rows, sink next);
                     }
-                    for x in 0..cur.len() {
-                        r#out.push(at32(in cur, x));
+                    for x in 0..ids_len(in cur) {
+                        ids_push(inout r#out, ids_get(in cur, x));
                     }
-                    recycle_ids(inout self.free, sink cur);
+                    recycle_rows(inout self.rows, sink cur);
                 }
             }
             i = i +% nv;
@@ -1423,12 +1481,12 @@ impl Eng {
     }
 
     // The class of pattern `p` under substitution `sub[at ..]`, if every
-    // e-node of the instance already exists, else NONE.
-    fn lookup_inst(inout self, p: u32, in sub: ChunkSeq[u32], at: u64) -> u32 {
+    // e-node of the instance already exists.
+    fn lookup_inst(inout self, p: u32, in sub: ChunkSeq[u32], at: u64) -> Option[u32] {
         let kind = at8(in self.p_kind, w(p));
         let val = ati(in self.p_val, w(p));
         if kind == P_VAR {
-            return self.find(at32(in sub, at +% wrapping_u64(val)));
+            return Option::Some(self.find(at32(in sub, at +% wrapping_u64(val))));
         }
         let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
         let mut op = OP_INT;
@@ -1440,19 +1498,23 @@ impl Eng {
             data = 0;
             let pk = w(at32(in self.p_kstart, w(p)));
             for k in 0..w(at32(in self.p_klen, w(p))) {
-                let c = self.lookup_inst(at32(in self.p_kids, pk +% k), in sub, at);
-                if c == NONE {
-                    recycle_ids(inout self.free, sink kids);
-                    return NONE;
+                match self.lookup_inst(at32(in self.p_kids, pk +% k), in sub, at) {
+                    Option::Some(c) => kids.push(c),
+                    Option::None => {
+                        recycle_ids(inout self.free, sink kids);
+                        return Option::None;
+                    },
                 }
-                kids.push(c);
             }
         }
         let id = self.push_node(op, data, in kids);
         recycle_ids(inout self.free, sink kids);
         let (_i, e) = self.probe(id, true);
         self.pop_node(id);
-        if e == NONE { NONE } else { self.find(e) }
+        match e {
+            Option::Some(found) => Option::Some(self.find(found)),
+            Option::None => Option::None,
+        }
     }
 
     // Adds the instance of pattern `p` under `sub[at ..]` (variables are
@@ -1496,18 +1558,18 @@ impl Eng {
             let lhs = at32(in self.r_lhs, r);
             for ci in 0..self.roots.len() {
                 let c = at32(in self.roots, ci);
-                let mut start: ChunkSeq[u32] = ChunkSeq::new[u32]();
-                start.resize(width, NONE);
+                let start = ids_empty(width);
                 let subs = self.match_pat(lhs, c, width, in start);
                 let mut i: u64 = 0;
                 loop {
-                    if i >= subs.len() {
+                    if i >= ids_len(in subs) {
                         break;
                     }
                     found.push(n32(r));
                     found.push(c);
                     for v in 0..nv {
-                        found.push(at32(in subs, i +% v));
+                        // A complete match binds every variable.
+                        found.push(ids_get(in subs, i +% v).unwrap_or(0));
                     }
                     i = i +% width;
                 }
@@ -1527,7 +1589,7 @@ impl Eng {
             let at = i +% Found::Subst;
             i = at +% w(at32(in self.r_nv, w(r)));
             let rhs = at32(in self.r_rhs, w(r));
-            if self.lookup_inst(rhs, in found, at) == c {
+            if self.lookup_inst(rhs, in found, at) == Option::Some(c) {
                 self.fresh.push(0);
             } else {
                 self.fresh.push(1);
@@ -1563,7 +1625,7 @@ impl Eng {
             for v in 0..nv {
                 self.a_sub.push(at32(in found, at +% v));
             }
-            if self.union(l, rr, app) {
+            if self.union(l, rr, Option::Some(app)) {
                 unions = inc(unions);
             }
         }
@@ -1616,7 +1678,7 @@ impl Eng {
             if cc == MAX_COST {
                 return (MAX_COST, 0);
             }
-            cost = sat_add(cost, cc);
+            cost = cost +| cc;
             if cr > rank {
                 rank = cr;
             }
@@ -1672,22 +1734,24 @@ impl Eng {
         let n = self.n_op.len();
         self.best_cost = filled64(n, MAX_COST);
         self.best_rank = filled64(n, 0);
-        self.best_node = filled32(n, NONE);
+        self.best_node = ids_empty(n);
         let funcs = self.extraction_order(self.node_sort(root));
         let nc = self.c_sym.len();
-        // Position of each constructor in the order (NONE if unreachable).
-        let mut pos = filled32(nc, NONE);
+        // Position of each constructor in the order (none if unreachable).
+        let mut pos = ids_empty(nc);
         for i in 0..funcs.len() {
-            pos.try_set(w(at32(in funcs, i)), n32(i));
+            ids_set(inout pos, w(at32(in funcs, i)), Option::Some(n32(i)));
         }
         let nf = funcs.len();
         let mut cnt = filled32(inc(nf), 0);
         for i in 0..self.reps.len() {
             let op = at32(in self.n_op, w(at32(in self.reps, i)));
             if op >= OP_CTOR {
-                let p = at32(in pos, w(op -% OP_CTOR));
-                if p != NONE {
-                    cnt.try_set(inc(w(p)), at32(in cnt, inc(w(p))) +% 1);
+                match ids_get(in pos, w(op -% OP_CTOR)) {
+                    Option::Some(p) => {
+                        cnt.try_set(inc(w(p)), at32(in cnt, inc(w(p))) +% 1);
+                    },
+                    Option::None => {},
                 }
             }
         }
@@ -1699,11 +1763,13 @@ impl Eng {
             let id = at32(in self.reps, i);
             let op = at32(in self.n_op, w(id));
             if op >= OP_CTOR {
-                let p = at32(in pos, w(op -% OP_CTOR));
-                if p != NONE {
-                    let at = at32(in cnt, w(p));
-                    order.try_set(w(at), id);
-                    cnt.try_set(w(p), at +% 1);
+                match ids_get(in pos, w(op -% OP_CTOR)) {
+                    Option::Some(p) => {
+                        let at = at32(in cnt, w(p));
+                        order.try_set(w(at), id);
+                        cnt.try_set(w(p), at +% 1);
+                    },
+                    Option::None => {},
                 }
             }
         }
@@ -1731,7 +1797,7 @@ impl Eng {
         for i in 0..order.len() {
             let m = at32(in order, i);
             let c = w(self.find(m));
-            if at32(in self.best_node, c) != NONE {
+            if ids_get(in self.best_node, c) != Option::None {
                 continue;
             }
             let (cost, r) = self.node_cost(m);
@@ -1739,7 +1805,7 @@ impl Eng {
                 && cost == at64(in self.best_cost, c)
                 && at64(in self.best_rank, c) > r
             {
-                self.best_node.try_set(c, m);
+                ids_set(inout self.best_node, c, Option::Some(m));
             }
         }
     }
@@ -1786,12 +1852,12 @@ impl Eng {
     // order); returns the slot.
     // The extracted e-node of class `c`: the literal itself or the chosen
     // e-node.
-    fn chosen(in self, c: u32) -> u32 {
+    fn chosen(in self, c: u32) -> Option[u32] {
         let op = at32(in self.n_op, w(c));
         if op == OP_INT || op == OP_STR {
-            c
+            Option::Some(c)
         } else {
-            at32(in self.best_node, w(c))
+            ids_get(in self.best_node, w(c))
         }
     }
 
@@ -1799,8 +1865,8 @@ impl Eng {
     // order); returns the slot. An explicit stack keeps deep terms off the
     // native stack.
     pub fn emit_extracted(inout self, c: u32) -> u32 {
-        if self.x_slot.is_empty() {
-            self.x_slot = filled32(self.n_op.len(), NONE);
+        if ids_len(in self.x_slot) == 0 {
+            self.x_slot = ids_empty(self.n_op.len());
         }
         let mut stack: ChunkSeq[u32] = take_ids(inout self.free);
         stack.push(c);
@@ -1809,11 +1875,14 @@ impl Eng {
                 break;
             }
             let top = at32(in stack, stack.len() -% 1);
-            if at32(in self.x_slot, w(top)) != NONE {
+            if ids_get(in self.x_slot, w(top)) != Option::None {
                 stack.truncate(stack.len() -% 1);
                 continue;
             }
-            let m = self.chosen(top);
+            // Only classes with an extraction are pushed.
+            guard let Option::Some(m) = self.chosen(top) else {
+                break;
+            };
             let mut ready = true;
             let mut k = self.klen(m);
             loop {
@@ -1822,7 +1891,7 @@ impl Eng {
                 }
                 k = k -% 1;
                 let kc = self.find(self.kid_of(m, k));
-                if at32(in self.x_slot, w(kc)) == NONE {
+                if ids_get(in self.x_slot, w(kc)) == Option::None {
                     stack.push(kc);
                     ready = false;
                 }
@@ -1833,22 +1902,22 @@ impl Eng {
             let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
             for j in 0..self.klen(m) {
                 let kc = self.find(self.kid_of(m, j));
-                kids.push(at32(in self.x_slot, w(kc)));
+                kids.push(ids_get(in self.x_slot, w(kc)).unwrap_or(0));
             }
             self.write_node(true, at32(in self.n_op, w(m)), ati(in self.n_data, w(m)), in kids);
             recycle_ids(inout self.free, sink kids);
             let slot = n32(self.x_count);
             self.x_count = inc(self.x_count);
-            self.x_slot.try_set(w(top), slot);
+            ids_set(inout self.x_slot, w(top), Option::Some(slot));
             stack.truncate(stack.len() -% 1);
         }
         recycle_ids(inout self.free, sink stack);
-        at32(in self.x_slot, w(c))
+        ids_get(in self.x_slot, w(c)).unwrap_or(0)
     }
 
     pub fn has_extraction(in self, c: u32) -> bool {
         let op = at32(in self.n_op, w(c));
-        op == OP_INT || op == OP_STR || at32(in self.best_node, w(c)) != NONE
+        op == OP_INT || op == OP_STR || ids_get(in self.best_node, w(c)) != Option::None
     }
 
     pub fn extracted_words(in self) -> ChunkSeq[u64] {
@@ -1864,8 +1933,8 @@ impl Eng {
     // The witness arena slot of id `n`'s term (children first; an explicit
     // stack keeps deep terms off the native stack).
     fn term_slot(inout self, n: u32) -> u32 {
-        if self.t_slot.len() < self.n_op.len() {
-            self.t_slot.resize(self.n_op.len(), NONE);
+        if ids_len(in self.t_slot) < self.n_op.len() {
+            ids_grow(inout self.t_slot, self.n_op.len());
         }
         let mut stack: ChunkSeq[u32] = take_ids(inout self.free);
         stack.push(n);
@@ -1874,7 +1943,7 @@ impl Eng {
                 break;
             }
             let top = at32(in stack, stack.len() -% 1);
-            if at32(in self.t_slot, w(top)) != NONE {
+            if ids_get(in self.t_slot, w(top)) != Option::None {
                 stack.truncate(stack.len() -% 1);
                 continue;
             }
@@ -1886,7 +1955,7 @@ impl Eng {
                 }
                 k = k -% 1;
                 let kid = self.kid_of(top, k);
-                if at32(in self.t_slot, w(kid)) == NONE {
+                if ids_get(in self.t_slot, w(kid)) == Option::None {
                     stack.push(kid);
                     ready = false;
                 }
@@ -1896,7 +1965,7 @@ impl Eng {
             }
             let mut kids: ChunkSeq[u32] = take_ids(inout self.free);
             for j in 0..self.klen(top) {
-                kids.push(at32(in self.t_slot, w(self.kid_of(top, j))));
+                kids.push(ids_get(in self.t_slot, w(self.kid_of(top, j))).unwrap_or(0));
             }
             self.write_node(
                 false,
@@ -1907,11 +1976,11 @@ impl Eng {
             recycle_ids(inout self.free, sink kids);
             let slot = n32(self.t_count);
             self.t_count = inc(self.t_count);
-            self.t_slot.try_set(w(top), slot);
+            ids_set(inout self.t_slot, w(top), Option::Some(slot));
             stack.truncate(stack.len() -% 1);
         }
         recycle_ids(inout self.free, sink stack);
-        at32(in self.t_slot, w(n))
+        ids_get(in self.t_slot, w(n)).unwrap_or(0)
     }
 
     // One step: rule, direction (0 forward, 1 backward), the path, then the
@@ -1950,21 +2019,21 @@ impl Eng {
     // Crosses the proof-forest edge between `x` and its parent: from `x` to
     // the parent when `up`, else from the parent to `x`.
     fn cross(inout self, x: u32, up: bool) {
-        let px = at32(in self.pf_parent, w(x));
-        let j = at32(in self.pf_just, w(x));
+        guard let Option::Some(px) = ids_get(in self.pf_parent, w(x)) else {
+            return;
+        };
         let src = if up { x } else { px };
         let dst = if up { px } else { x };
-        if j == J_CONGR {
-            for i in 0..self.klen(src) {
+        match ids_get(in self.pf_just, w(x)) {
+            Option::None => for i in 0..self.klen(src) {
                 if self.err != 0 {
                     return;
                 }
                 self.path.push(n32(i));
                 self.explain(self.kid_of(src, i), self.kid_of(dst, i));
                 self.path.truncate(self.path.len() -% 1);
-            }
-        } else {
-            self.emit_step(j, at32(in self.a_l, w(j)) == src);
+            },
+            Option::Some(app) => self.emit_step(app, at32(in self.a_l, w(app)) == src),
         }
     }
 
@@ -1982,11 +2051,10 @@ impl Eng {
         let mut x = a;
         loop {
             self.stamp.try_set(w(x), t);
-            let p = at32(in self.pf_parent, w(x));
-            if p == NONE {
-                break;
+            match ids_get(in self.pf_parent, w(x)) {
+                Option::Some(parent) => x = parent,
+                Option::None => break,
             }
-            x = p;
         }
         let mut down: ChunkSeq[u32] = take_ids(inout self.free);
         let mut y = b;
@@ -1995,7 +2063,10 @@ impl Eng {
                 break;
             }
             down.push(y);
-            y = at32(in self.pf_parent, w(y));
+            match ids_get(in self.pf_parent, w(y)) {
+                Option::Some(parent) => y = parent,
+                Option::None => break,
+            }
         }
         let lca = y;
         let mut u = a;
@@ -2003,7 +2074,9 @@ impl Eng {
             if u == lca || self.err != 0 {
                 break;
             }
-            let p = at32(in self.pf_parent, w(u));
+            guard let Option::Some(p) = ids_get(in self.pf_parent, w(u)) else {
+                break;
+            };
             self.cross(u, true);
             u = p;
         }
@@ -2027,7 +2100,7 @@ impl Eng {
         self.settled = ChunkSeq::with_capacity[u8](n);
         for i in 0..n {
             let id = n32(i);
-            let mut ok = self.chosen(self.find(id)) == id;
+            let mut ok = self.chosen(self.find(id)) == Option::Some(id);
             for k in 0..self.klen(id) {
                 if ok && at8(in self.settled, w(self.kid_of(id, k))) == 0 {
                     ok = false;
@@ -2049,7 +2122,9 @@ impl Eng {
         if op == OP_INT || op == OP_STR {
             return;
         }
-        let e = at32(in self.best_node, w(c));
+        guard let Option::Some(e) = ids_get(in self.best_node, w(c)) else {
+            return;
+        };
         self.explain(n, e);
         for i in 0..self.klen(e) {
             if self.err != 0 {

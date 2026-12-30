@@ -66,6 +66,7 @@ const BAD_RECOVERY: u64 = 4;
 
 // The outcomes the scripts must reach between them.
 const CAMPAIGN_OK: u64 = 0;
+@allow(adhoc_sentinel_protocol, reason = "a code the program reports")
 const CAMPAIGN_NONE: u64 = 1;
 const VOTE_GRANTED: u64 = 2;
 const VOTE_REFUSED: u64 = 3;
@@ -190,6 +191,66 @@ fn misattributed_ack_is_ignored() -> bool {
     replica_acknowledge(inout leader, 1, last, 2, in reply.as_slice())
         && replica_last_flag(in leader)
         && replica_committed(in leader) == 1
+}
+
+// A node holding one entry of term 1.
+fn holding_term_one(id: u64) -> Replica {
+    let mut log = ChunkSeq::new[RaftEntry]();
+    log.push(RaftEntry { term: 1, cmd: 7 });
+    match replica_recover(NODES, id, 0, 1, Option::None, 0, 0, 0, in log.as_slice()) {
+        Result::Ok(r) => r,
+        Result::Err(e) => failed_to_recover(id),
+    }
+}
+
+// Node 0 leads term 2 and hears that node 1 matches it. Node 2 then leads term
+// 3 and replaces node 0's entry. A late reply that carries term 3 must not make
+// node 0 count the old match for the new entry.
+fn former_leader_counts_nothing() -> bool {
+    let mut former = holding_term_one(0);
+    let mut peer = holding_term_one(1);
+    let mut request = ChunkSeq::new[u8]();
+    if !replica_campaign(inout former, 2, inout request)
+        || !replica_vote_on(inout peer, in request.as_slice())
+        || !replica_elect(inout former, 2, 0)
+    {
+        return false;
+    }
+    let mut old_batch = ChunkSeq::new[u8]();
+    if !replica_prepare(inout former, 1, inout old_batch) {
+        return false;
+    }
+    let last = replica_last_index(in former);
+    let mut reply = ChunkSeq::new[u8]();
+    if !replica_append(inout peer, in old_batch.as_slice(), inout reply)
+        || !replica_acknowledge(inout former, 1, last, 1, in reply.as_slice())
+        || !replica_last_flag(in former)
+        || replica_committed(in former) != 0
+    {
+        return false;
+    }
+    let mut next = fresh(2);
+    let mut later = ChunkSeq::new[u8]();
+    if !replica_campaign(inout next, 3, inout later) || !replica_elect(inout next, 2, 2) {
+        return false;
+    }
+    replica_propose(inout next, 9);
+    let mut new_batch = ChunkSeq::new[u8]();
+    let mut taken = ChunkSeq::new[u8]();
+    if !replica_prepare(inout next, 0, inout new_batch)
+        || !replica_append(inout former, in new_batch.as_slice(), inout taken)
+        || replica_term(in former) != 3
+        || replica_log_entry(in former, 0) != (RaftEntry { term: 3, cmd: 9 })
+    {
+        return false;
+    }
+    // Node 1, now in term 3, refuses the old batch.
+    let mut refusal = ChunkSeq::new[u8]();
+    replica_vote_on(inout peer, in later.as_slice())
+        && replica_append(inout peer, in old_batch.as_slice(), inout refusal)
+        && replica_acknowledge(inout former, 1, last, 3, in refusal.as_slice())
+        && !replica_last_flag(in former)
+        && replica_committed(in former) == 0
 }
 
 // What the host of a script holds between steps.
@@ -491,6 +552,7 @@ fn script(seed: u64, inout seen: ChunkSeq[bool]) -> bool {
 const EXIT_RECOVERY_FAILED: u64 = 1;
 const EXIT_MISATTRIBUTED_ACK: u64 = 2;
 const EXIT_SCRIPT_FAILED: u64 = 3;
+const EXIT_FORMER_LEADER_COUNTED: u64 = 4;
 const EXIT_MISSING_OUTCOME_BASE: u64 = 10;
 
 fn main() -> u64 {
@@ -499,6 +561,9 @@ fn main() -> u64 {
     }
     if !misattributed_ack_is_ignored() {
         return EXIT_MISATTRIBUTED_ACK;
+    }
+    if !former_leader_counts_nothing() {
+        return EXIT_FORMER_LEADER_COUNTED;
     }
     let mut seen = ChunkSeq::new[bool]();
     seen.resize(OUTCOMES, false);

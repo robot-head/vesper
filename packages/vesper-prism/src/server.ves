@@ -1,0 +1,1866 @@
+// One thread serves many connections, each over HTTP/1.1 or, for a client that
+// opens with its preface, HTTP/2 without TLS (RFC 9113 section 3.3). Each turn waits for a socket to be
+// ready, reads what arrived, calls the handler for every whole request and
+// writes what the peer will take. The handler runs on that thread, so a slow
+// one delays the other connections.
+//
+// Over HTTP/2 the handler is called once for each stream's request, and the
+// server's own refusals end the stream, not the connection. A response that
+// closes the connection sends GOAWAY, and the streams already open finish.
+//
+// A connection that upgrades to a WebSocket leaves HTTP: its bytes go to a
+// frame reader, and `serve_websocket` calls the program for its messages.
+//
+// A request whose target does not decode gets the server's own 400, and one
+// the HTTP/1.1 decoder refuses gets that status, without reaching the handler.
+// A connection that stops moving bytes, or takes too long over one request, is
+// closed.
+
+use @vesper/prism-connection::ConnectionState;
+use @vesper/prism-http1::connection::{
+    Connection,
+    ConnectionError,
+    ConnectionLimits,
+    Inbound,
+    RequestEvent,
+    RequestId,
+    connection_advance,
+    connection_allow_upgrade,
+    connection_buffered_input,
+    connection_end_input,
+    connection_new,
+    connection_pending_len,
+    connection_pending_output,
+    connection_poll,
+    connection_receive,
+    connection_retained_bytes,
+    connection_state,
+    connection_submit,
+    connection_submit_head,
+    request_id,
+};
+use @vesper/prism-http1::defaults::{default_connection_limits, default_target_limits};
+use @vesper/prism-http1::response::{
+    Encoded,
+    Response,
+    response_close,
+    response_encode,
+    response_new,
+};
+use @vesper/prism-http1::routing::{ParsedRequest, Parsing, parsed_request};
+use @vesper/prism-http2::HTTP2_CLIENT_PREFACE;
+use @vesper/prism-http2-connection::{
+    HTTP2_CANCEL,
+    HTTP2_INTERNAL_ERROR,
+    Http2Connection,
+    Http2Request,
+    http2_compact,
+    http2_connection,
+    http2_end,
+    http2_finished,
+    http2_flush,
+    http2_mid_frame,
+    http2_next_request,
+    http2_oldest_arrival,
+    http2_open_streams,
+    http2_preface_prefix,
+    http2_receive,
+    http2_reset,
+    http2_retained_bytes,
+    http2_send,
+    http2_shutdown,
+    http2_stamp,
+    http2_unframed,
+};
+use @vesper/prism-response::{ResponseContext, ResponseLimits};
+use @vesper/prism-target::{TargetError, TargetLimits};
+use @vesper/prism-websocket::{
+    CLOSE_ABNORMAL,
+    WsFrameKind,
+    WsIncoming,
+    WsReader,
+    ws_buffered,
+    ws_feed,
+    ws_next,
+    ws_reader,
+    ws_write,
+    ws_write_close,
+};
+use @vesper/tcp::{
+    Address,
+    Listener,
+    NetError,
+    WaitSet,
+    socket_accept,
+    socket_close_fd,
+    socket_listen,
+    socket_now_ms,
+    socket_receive,
+    socket_shutdown_send,
+    socket_transmit,
+    wait_add,
+    wait_clear,
+    wait_poll,
+    wait_readable,
+    wait_set,
+};
+use self::http2::{h2_limits, h2_refuse, h2_reply, h2_request, h2_start};
+use self::responder::{
+    HeadersPending,
+    Responder,
+    ResponseSent,
+    SentKind,
+    StreamingBody,
+    responder_new,
+    response_sent_take,
+    streaming_responder_new,
+};
+use self::stream::{BodyEnd, BodyEvent, BodyReply, body_reply_take};
+use self::websocket::{WsEvent, WsReply, WsSession, ws_reply_take, ws_session_new};
+
+const READ_BYTES: u64 = 65536;
+const MAX_CONNECTIONS: u64 = 1024;
+const MAX_STREAMS: u64 = 100;
+const REQUEST_MS: u64 = 30000;
+const IDLE_MS: u64 = 60000;
+const DEADLINE_MS: u64 = 30000;
+// How long a closed connection is read and discarded, so that the peer gets
+// the last response rather than a reset.
+const LINGER_MS: u64 = 2000;
+// How long a client that has ended its side may be sent nothing of a streamed
+// response before it counts as gone.
+const HALF_CLOSED_MS: u64 = 2000;
+// How long the server stops accepting after `accept` fails, as it does when
+// the process is out of descriptors.
+const ACCEPT_BACKOFF_MS: u64 = 100;
+// The longest one turn of `serve` waits, so that timeouts are noticed.
+const SERVE_WAIT_MS: i32 = 100;
+const BAD_REQUEST: u64 = 400;
+const URI_TOO_LONG: u64 = 414;
+const INTERNAL_ERROR: u64 = 500;
+const NOT_IMPLEMENTED: u64 = 501;
+// A silent session is pinged after this fraction of `idle_ms`.
+const PING_FRACTION: u64 = 2;
+// The size line of a chunk is its length in hex.
+const HEX_DIGITS: Str = "0123456789abcdef";
+const HEX_RADIX: u64 = 16;
+const CRLF: Str = "\r\n";
+const LAST_CHUNK: Str = "0\r\n\r\n";
+const LINE_FEED: u8 = 10;
+// The status line and the blank line of a response head.
+const NON_FIELD_LINES: u64 = 2;
+const MAX_MESSAGE_BYTES: u64 = 1048576;
+
+pub copy struct ServerConfig {
+    pub connection: ConnectionLimits,
+    pub target: TargetLimits,
+    pub max_connections: u64,
+    // The most requests an HTTP/2 connection has open at once.
+    pub max_streams: u64,
+    // A request has this long, from its first byte, to arrive whole. 0 is
+    // forever.
+    pub request_ms: u64,
+    // A connection that moves no bytes for this long is closed, as is a
+    // session whose peer is silent that long. 0 is forever.
+    pub idle_ms: u64,
+    // The longest WebSocket message a peer may send, fragments joined.
+    pub max_message_bytes: u64,
+    // `Responder::deadline_passed` answers true this long after the turn that
+    // called the handler began. 0 is never.
+    pub deadline_ms: u64,
+}
+
+pub fn server_config() -> ServerConfig {
+    ServerConfig {
+        connection: default_connection_limits(),
+        target: default_target_limits(),
+        max_connections: MAX_CONNECTIONS,
+        max_streams: MAX_STREAMS,
+        request_ms: REQUEST_MS,
+        idle_ms: IDLE_MS,
+        max_message_bytes: MAX_MESSAGE_BYTES,
+        deadline_ms: DEADLINE_MS,
+    }
+}
+
+pub copy enum ServerError {
+    // The connection limits contradict each other.
+    ServerLimitsInvalid,
+    ServerNet(NetError),
+}
+
+// A connection once it is a WebSocket.
+struct Socket {
+    upgraded: bool,
+    reader: WsReader,
+    // Bytes to send, of which `sent` have left.
+    outbound: ChunkSeq[u8],
+    sent: u64,
+    // Whether the program has been told that the session began, and that it
+    // is over.
+    opened: bool,
+    over: bool,
+    // When the server queued its Close frame, or 0.
+    closed_ms: u64,
+    // Whether the peer's Close frame, or its breaking of the protocol, ended
+    // the exchange.
+    heard_close: bool,
+    // When the peer last sent bytes, and whether it was pinged since.
+    heard_ms: u64,
+    pinged: bool,
+}
+
+struct Client {
+    // Names the connection's session.
+    id: u64,
+    fd: i32,
+    http: Connection,
+    socket: Socket,
+    // Bytes read from the socket, of which the connection has taken `taken`.
+    input: ChunkSeq[u8],
+    taken: u64,
+    // When bytes last moved.
+    active_ms: u64,
+    // When the request that is now arriving started, or 0.
+    partial_ms: u64,
+    peer_ended: bool,
+    // Whether the first bytes have shown which protocol the client speaks.
+    sniffed: bool,
+    // The connection of a client that speaks HTTP/2, else none.
+    h2: ChunkSeq[Http2Connection],
+    // The streamed responses that are not over. HTTP/1.1 has one at most.
+    bodies: ChunkSeq[Body],
+    // Everything is sent and sending is shut: waiting for the peer to close.
+    lingering: bool,
+    dead: bool,
+}
+
+// A session whose connection is gone and whose program has not been told.
+copy struct Ended {
+    id: u64,
+    code: u16,
+}
+
+copy enum BodyPhase {
+    // The program is asked for more.
+    PhaseOpen,
+    // The program has ended it, and HTTP/1.1 is still sending what it wrote.
+    PhaseDraining,
+    // It is over and the program has not been told.
+    PhaseDropped,
+}
+
+// A streamed response.
+copy struct Body {
+    // What `Responder::stream_id` gave the program.
+    request: RequestId,
+    // The HTTP/2 stream it goes on, else 0.
+    stream: u32,
+    phase: BodyPhase,
+    // The last call wrote something, so there may be more to ask for.
+    fed: bool,
+    // Whether an HTTP/1.1 body goes in chunks. For an HTTP/1.0 client it goes
+    // as it is, and the close of the connection ends it.
+    chunked: bool,
+}
+
+// When a handler called in the turn that began at `now` is out of time.
+fn expiry(config: ServerConfig, now: u64) -> u64 {
+    if config.deadline_ms == 0 {
+        0
+    } else {
+        now +% config.deadline_ms
+    }
+}
+
+// What a program's handlers take beyond whole responses.
+copy struct Takes {
+    websockets: bool,
+    bodies: bool,
+}
+
+pub struct Server {
+    listener: Listener,
+    config: ServerConfig,
+    clients: ChunkSeq[Client],
+    // Where the connections wait while each in turn is served.
+    served: ChunkSeq[Client],
+    set: WaitSet,
+    next_id: u64,
+    accept_after_ms: u64,
+    ended: ChunkSeq[Ended],
+    // Streamed responses whose connections are gone and whose program has not
+    // been told.
+    lost: ChunkSeq[RequestId],
+}
+
+fn new_socket(max_message_bytes: u64) -> Socket {
+    Socket {
+        upgraded: false,
+        reader: ws_reader(max_message_bytes),
+        outbound: ChunkSeq::new[u8](),
+        sent: 0,
+        opened: false,
+        over: false,
+        closed_ms: 0,
+        heard_close: false,
+        heard_ms: 0,
+        pinged: false,
+    }
+}
+
+fn unsent(in socket: Socket) -> u64 {
+    socket.outbound.len() -% socket.sent
+}
+
+fn new_connection(id: u64, limits: ConnectionLimits) -> Option[Connection] {
+    handle Fail[ConnectionError] in {
+        let mut connection = connection_new(id, limits);
+        // Whether to switch protocols is the handler's choice; one that does
+        // not answers the request as HTTP.
+        connection_allow_upgrade(inout connection);
+        Option::Some(connection)
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Listen on `address`. Port zero takes a free one, which `server_port` names.
+pub fn server_listen(in address: Address, config: ServerConfig) -> Result[Server, ServerError]
+    eff [Ffi[TcpNet]] {
+    match new_connection(0, config.connection) {
+        Option::Some(_) => {},
+        Option::None => return Result::Err(ServerError::ServerLimitsInvalid),
+    }
+    match socket_listen(in address) {
+        Result::Ok(listener) => Result::Ok(
+            Server {
+                listener,
+                config,
+                clients: ChunkSeq::new[Client](),
+                served: ChunkSeq::new[Client](),
+                set: wait_set(),
+                next_id: 1,
+                accept_after_ms: 0,
+                ended: ChunkSeq::new[Ended](),
+                lost: ChunkSeq::new[RequestId](),
+            },
+        ),
+        Result::Err(error) => Result::Err(ServerError::ServerNet(error)),
+    }
+}
+
+pub fn server_port(in server: Server) -> u16 {
+    server.listener.port
+}
+
+pub fn server_connections(in server: Server) -> u64 {
+    server.clients.len()
+}
+
+// Close the listener and every connection, sent or not.
+pub fn server_close(inout server.{clients, listener}: Server) eff [Ffi[TcpNet]] {
+    loop {
+        match server.clients.pop() {
+            Option::Some(client) => socket_close_fd(client.fd),
+            Option::None => break,
+        }
+    }
+    socket_close_fd(server.listener.fd);
+    server.listener = Listener { fd: -1, port: server.listener.port };
+}
+
+// Serve until waiting on the sockets fails. A handler that upgrades or streams
+// gets a 501: see `serve_websocket` and `serve_streaming`.
+pub fn serve[S, e: eff](
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    loop {
+        match server_step(inout server, inout state, handler, SERVE_WAIT_MS) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+}
+
+// `serve` for a program that takes WebSocket upgrades: `on_event` is called
+// for each thing that happens to a session.
+pub fn serve_websocket[S, e: eff](
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    loop {
+        match server_step_websocket(inout server, inout state, handler, on_event, SERVE_WAIT_MS) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+}
+
+// `serve` for a program that streams response bodies: `on_body` is called for
+// more of each of them.
+pub fn serve_streaming[S, e: eff](
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    loop {
+        match server_step_streaming(inout server, inout state, handler, on_body, SERVE_WAIT_MS) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+}
+
+// `serve` for a program that takes WebSocket upgrades and streams response
+// bodies.
+pub fn serve_all[S, e: eff](
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    loop {
+        match server_step_all(
+            inout server,
+            inout state,
+            handler,
+            on_event,
+            on_body,
+            SERVE_WAIT_MS,
+        ) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+}
+
+// Accept, read, answer and write what can be done without blocking, after
+// waiting up to `timeout_ms` for something to do.
+pub fn server_step[S, e: eff](
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    let takes = Takes { websockets: false, bodies: false };
+    server_turn(inout server, inout state, handler, takes, timeout_ms)
+}
+
+// `server_step`, then the calls the sessions are owed.
+pub fn server_step_websocket[S, e: eff](
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    let takes = Takes { websockets: true, bodies: false };
+    match server_turn(inout server, inout state, handler, takes, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    server_sessions(inout server, inout state, on_event);
+    Result::Ok(())
+}
+
+// `server_step`, then the calls the streamed responses are owed.
+pub fn server_step_streaming[S, e: eff](
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    let takes = Takes { websockets: false, bodies: true };
+    match server_turn(inout server, inout state, handler, takes, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    server_bodies(inout server, inout state, on_body);
+    Result::Ok(())
+}
+
+// `server_step`, then the calls the sessions and the streamed responses are
+// owed.
+pub fn server_step_all[S, e: eff](
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    let takes = Takes { websockets: true, bodies: true };
+    match server_turn(inout server, inout state, handler, takes, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    server_sessions(inout server, inout state, on_event);
+    server_bodies(inout server, inout state, on_body);
+    Result::Ok(())
+}
+
+// Send a message to an open session from outside its own calls. False when
+// there is no such session, or its peer is too far behind to be sent more.
+pub fn server_send_text(
+    inout server.{clients, config.connection.max_outbound_bytes, served}: Server,
+    session: u64,
+    in body: Slice[u8],
+) -> bool eff [Ffi[TcpNet]] {
+    server_send(inout server, session, WsFrameKind::FrameText, in body)
+}
+
+pub fn server_send_binary(
+    inout server.{clients, config.connection.max_outbound_bytes, served}: Server,
+    session: u64,
+    in body: Slice[u8],
+) -> bool eff [Ffi[TcpNet]] {
+    server_send(inout server, session, WsFrameKind::FrameBinary, in body)
+}
+
+fn server_send(
+    inout server.{clients, config.connection.max_outbound_bytes, served}: Server,
+    session: u64,
+    kind: WsFrameKind,
+    in body: Slice[u8],
+) -> bool eff [Ffi[TcpNet]] {
+    let now = socket_now_ms();
+    let mut sent = false;
+    loop {
+        match server.clients.pop() {
+            Option::Some(popped) => {
+                let mut client = popped;
+                if client.id == session
+                    && client.socket.opened
+                    && !client.socket.over
+                    && client.socket.closed_ms == 0
+                    && unsent(in client.socket) < server.config.connection.max_outbound_bytes
+                {
+                    ws_write(inout client.socket.outbound, kind, in body);
+                    client_write(inout client, now);
+                    sent = true;
+                }
+                server.served.push(sink client);
+            },
+            Option::None => break,
+        }
+    }
+    server_restore(inout server);
+    sent
+}
+
+fn server_restore(inout server.{clients, served}: Server) {
+    loop {
+        match server.served.pop() {
+            Option::Some(client) => server.clients.push(sink client),
+            Option::None => break,
+        }
+    }
+}
+
+fn server_turn[S, e: eff](
+    inout server.{
+        accept_after_ms,
+        clients,
+        config,
+        ended,
+        listener,
+        lost,
+        next_id,
+        served,
+        set
+    }: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    takes: Takes,
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    let listener = server.listener;
+    wait_clear(inout server.set);
+    let before = socket_now_ms();
+    let accepting = server.clients.len() < server.config.max_connections
+        && before >= server.accept_after_ms;
+    let listening = wait_add(inout server.set, listener.fd, accepting, false);
+    let count = server.clients.len();
+    for i in 0..count {
+        match server.clients.try_get(i) {
+            Option::Some(client) => {
+                let reading = client_wants_input(in client, server.config);
+                let writing = connection_pending_len(in client.http) > 0
+                    || unsent(in client.socket) > 0
+                    || h2_unsent(in client) > 0
+                    || client_stirs(in client);
+                let _ = wait_add(inout server.set, client.fd, reading, writing);
+            },
+            Option::None => {},
+        }
+    }
+    match wait_poll(inout server.set, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(ServerError::ServerNet(error)),
+    }
+    let now = socket_now_ms();
+    let mut left = count;
+    loop {
+        match server.clients.pop() {
+            Option::Some(popped) => {
+                let mut client = popped;
+                left = left -% 1;
+                let readable = wait_readable(in server.set, listening +% 1 +% left);
+                client_serve(
+                    inout client,
+                    inout state,
+                    handler,
+                    server.config,
+                    takes,
+                    readable,
+                    now,
+                );
+                if client.dead {
+                    socket_close_fd(client.fd);
+                    if client.socket.opened && !client.socket.over {
+                        server.ended.push(Ended { id: client.id, code: CLOSE_ABNORMAL });
+                    }
+                    for body in client.bodies {
+                        if body.phase != BodyPhase::PhaseDraining {
+                            server.lost.push(body.request);
+                        }
+                    }
+                } else {
+                    server.served.push(sink client);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    server_restore(inout server);
+    if accepting && wait_readable(in server.set, listening) {
+        server_accept(inout server, now);
+    }
+    Result::Ok(())
+}
+
+// Whether a connection has work that no byte from its peer will bring up.
+fn client_stirs(in client: Client) -> bool {
+    if client.dead {
+        return true;
+    }
+    for body in client.bodies {
+        if body.fed || body.phase != BodyPhase::PhaseOpen {
+            return true;
+        }
+    }
+    false
+}
+
+// Call the program for a response that is over before it finished.
+fn body_closed[S, e: eff](
+    inout state: S,
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+    request: RequestId,
+) eff [e] {
+    let reply = on_body(inout state, BodyEvent::BodyClosed, sink streaming_responder_new(request));
+    let (_, _) = body_reply_take(sink reply);
+}
+
+// Ask the program for more of each streamed response that can take it.
+fn server_bodies[S, e: eff](
+    inout server.{clients, lost, served}: Server,
+    inout state: S,
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+) eff [Ffi[TcpNet], e] {
+    loop {
+        match server.lost.pop() {
+            Option::Some(request) => body_closed(inout state, on_body, request),
+            Option::None => break,
+        }
+    }
+    let now = socket_now_ms();
+    loop {
+        match server.clients.pop() {
+            Option::Some(popped) => {
+                let mut client = popped;
+                if !client.bodies.is_empty() && !client.dead {
+                    match client.h2.pop() {
+                        Option::Some(connection) => {
+                            let mut h2 = connection;
+                            h2_bodies(inout client, inout h2, inout state, on_body, now);
+                            client.h2.push(sink h2);
+                        },
+                        Option::None => h1_body(inout client, inout state, on_body, now),
+                    }
+                }
+                server.served.push(sink client);
+            },
+            Option::None => break,
+        }
+    }
+    server_restore(inout server);
+}
+
+// A part of a streamed body, in a chunk of its own when the body is chunked.
+fn push_part(inout r#out: ChunkSeq[u8], in part: Slice[u8], chunked: bool) {
+    if chunked {
+        push_chunk(inout r#out, in part);
+    } else {
+        r#out.extend(in part);
+    }
+}
+
+// One chunk of an HTTP/1.1 body (RFC 9112 section 7.1). Nothing for no bytes,
+// which would end the body.
+fn push_chunk(inout r#out: ChunkSeq[u8], in chunk: Slice[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    // The digits of the size, lowest first.
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = chunk.len();
+    loop {
+        digits.push(HEX_DIGITS.as_bytes().try_get(rest % HEX_RADIX).unwrap_or(0));
+        rest = rest / HEX_RADIX;
+        if rest == 0 {
+            break;
+        }
+    }
+    loop {
+        match digits.pop() {
+            Option::Some(digit) => r#out.push(digit),
+            Option::None => break,
+        }
+    }
+    r#out.extend(in CRLF.as_bytes());
+    r#out.extend(in chunk);
+    r#out.extend(in CRLF.as_bytes());
+}
+
+fn h1_body[S, e: eff](
+    inout client.{active_ms, bodies, dead, fd, http, socket.outbound, socket.sent}: Client,
+    inout state: S,
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+    now: u64,
+) eff [Ffi[TcpNet], e] {
+    let Option::Some(held) = client.bodies.try_get(0) else {
+        return;
+    };
+    let mut body = held;
+    match body.phase {
+        BodyPhase::PhaseDraining => return,
+        BodyPhase::PhaseDropped => {
+            body_closed(inout state, on_body, body.request);
+            body.phase = BodyPhase::PhaseDraining;
+        },
+        BodyPhase::PhaseOpen => {
+            // The head and the last part have to leave first.
+            if connection_pending_len(in client.http) > 0
+                || client.socket.sent < client.socket.outbound.len()
+            {
+                return;
+            }
+            let responder = streaming_responder_new(body.request);
+            let reply = on_body(inout state, BodyEvent::BodyWanted, sink responder);
+            let (chunk, end) = body_reply_take(sink reply);
+            match end {
+                BodyEnd::BodyAborted => {
+                    client.dead = true;
+                    body.phase = BodyPhase::PhaseDraining;
+                },
+                BodyEnd::BodyKept => {
+                    push_part(inout client.socket.outbound, in chunk.as_slice(), body.chunked);
+                },
+                BodyEnd::BodyFinished => {
+                    push_part(inout client.socket.outbound, in chunk.as_slice(), body.chunked);
+                    if body.chunked {
+                        client.socket.outbound.extend(in LAST_CHUNK.as_bytes());
+                    }
+                    body.phase = BodyPhase::PhaseDraining;
+                },
+            }
+            body.fed = !chunk.is_empty();
+        },
+    }
+    let _ = client.bodies.try_set(0, body);
+    client_write(inout client, now);
+}
+
+// Forget the body at `i`, moving the last into its place.
+fn body_remove(inout bodies: ChunkSeq[Body], i: u64) {
+    if let Option::Some(last) = bodies.pop() {
+        let _ = bodies.try_set(i, last);
+    }
+}
+
+fn h2_bodies[S, e: eff](
+    inout client.{active_ms, bodies, dead, fd}: Client,
+    inout h2.{buffered, credit, failed, output, peer_frame, sent, streams}: Http2Connection,
+    inout state: S,
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+    now: u64,
+) eff [Ffi[TcpNet], e] {
+    let mut i: u64 = 0;
+    while i < client.bodies.len() {
+        let Option::Some(held) = client.bodies.try_get(i) else {
+            break;
+        };
+        let mut body = held;
+        let unframed = http2_unframed(in h2, body.stream);
+        if body.phase == BodyPhase::PhaseDropped || unframed == Option::None {
+            body_closed(inout state, on_body, body.request);
+            body_remove(inout client.bodies, i);
+            continue;
+        }
+        // What the windows or the socket have not taken holds the next part back.
+        if unframed == Option::Some(0) && h2.sent == h2.output.len() {
+            let responder = streaming_responder_new(body.request);
+            let reply = on_body(inout state, BodyEvent::BodyWanted, sink responder);
+            let (chunk, end) = body_reply_take(sink reply);
+            if end == BodyEnd::BodyAborted {
+                http2_reset(inout h2, body.stream, HTTP2_INTERNAL_ERROR);
+                body_remove(inout client.bodies, i);
+                h2_write(inout client, inout h2, now);
+                continue;
+            }
+            if !chunk.is_empty() {
+                let _ = http2_send(inout h2, body.stream, in chunk.as_slice());
+            }
+            if end == BodyEnd::BodyFinished {
+                http2_end(inout h2, body.stream);
+                body_remove(inout client.bodies, i);
+                h2_write(inout client, inout h2, now);
+                continue;
+            }
+            body.fed = !chunk.is_empty();
+            let _ = client.bodies.try_set(i, body);
+            h2_write(inout client, inout h2, now);
+        } else if body.fed {
+            // A window update or a writable socket brings this one back.
+            body.fed = false;
+            let _ = client.bodies.try_set(i, body);
+        }
+        i = i +% 1;
+    }
+    h2_write(inout client, inout h2, now);
+}
+
+// The bytes of an HTTP/2 connection that the socket has not taken.
+fn h2_unsent(in client: Client) -> u64 {
+    match client.h2.try_get(0) {
+        Option::Some(h2) => h2.output.len() -% h2.sent,
+        Option::None => 0,
+    }
+}
+
+fn client_wants_input(in client: Client, config: ServerConfig) -> bool {
+    if client.peer_ended || (client.sniffed && !client.input.is_empty()) {
+        return false;
+    }
+    if !client.h2.is_empty() {
+        return client.lingering || h2_unsent(in client) < config.connection.max_outbound_bytes;
+    }
+    if !client.socket.upgraded || client.lingering {
+        return true;
+    }
+    ws_buffered(in client.socket.reader) < config.max_message_bytes +% READ_BYTES
+        && (client.socket.closed_ms != 0
+            || unsent(in client.socket) < config.connection.max_outbound_bytes)
+}
+
+fn server_sessions[S, e: eff](
+    inout server.{clients, config, ended, served}: Server,
+    inout state: S,
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+) eff [Ffi[TcpNet], e] {
+    loop {
+        match server.ended.pop() {
+            Option::Some(gone) => {
+                let event = WsEvent::WsClosed(gone.code);
+                let reply = on_event(inout state, in event, sink ws_session_new(gone.id));
+                let _ = ws_reply_take(sink reply);
+            },
+            Option::None => break,
+        }
+    }
+    let now = socket_now_ms();
+    loop {
+        match server.clients.pop() {
+            Option::Some(popped) => {
+                let mut client = popped;
+                if client.socket.upgraded && !client.lingering {
+                    session_run(inout client, inout state, on_event, server.config, now);
+                    client_write(inout client, now);
+                }
+                server.served.push(sink client);
+            },
+            Option::None => break,
+        }
+    }
+    server_restore(inout server);
+}
+
+// Call the program once, and queue what it sends unless the session is over.
+fn session_call[S, e: eff](
+    inout client.{id, socket.closed_ms, socket.outbound, socket.over}: Client,
+    inout state: S,
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    in event: WsEvent,
+    now: u64,
+) eff [e] {
+    let reply = on_event(inout state, in event, sink ws_session_new(client.id));
+    let (frames, close) = ws_reply_take(sink reply);
+    if client.socket.over || client.socket.closed_ms != 0 {
+        return;
+    }
+    client.socket.outbound.extend(in frames.as_slice());
+    if let Option::Some(code) = close {
+        ws_write_close(inout client.socket.outbound, code);
+        client.socket.closed_ms = now;
+    }
+}
+
+// The peer's side of the exchange is over: answer its code if nothing was
+// said yet, and tell the program.
+fn session_heard_close[S, e: eff](
+    inout client.{id, socket.closed_ms, socket.heard_close, socket.outbound, socket.over}: Client,
+    inout state: S,
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    code: u16,
+    now: u64,
+) eff [e] {
+    if client.socket.closed_ms == 0 {
+        ws_write_close(inout client.socket.outbound, code);
+        client.socket.closed_ms = now;
+    }
+    client.socket.heard_close = true;
+    if !client.socket.over {
+        client.socket.over = true;
+        let event = WsEvent::WsClosed(code);
+        session_call(inout client, inout state, on_event, in event, now);
+    }
+}
+
+fn session_run[S, e: eff](
+    inout client.{
+        id,
+        socket.closed_ms,
+        socket.heard_close,
+        socket.opened,
+        socket.outbound,
+        socket.over,
+        socket.reader,
+        socket.sent
+    }: Client,
+    inout state: S,
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    config: ServerConfig,
+    now: u64,
+) eff [e] {
+    if !client.socket.opened {
+        client.socket.opened = true;
+        let event = WsEvent::WsOpened;
+        session_call(inout client, inout state, on_event, in event, now);
+    }
+    // A peer that does not take what it is sent is not read further.
+    while !client.socket.heard_close
+        && (client.socket.closed_ms != 0
+            || client.socket.outbound.len() -% client.socket.sent
+                < config.connection.max_outbound_bytes)
+    {
+        match ws_next(inout client.socket.reader) {
+            WsIncoming::ReadIncomplete => break,
+            WsIncoming::ReadClose(code) =>
+                session_heard_close(inout client, inout state, on_event, code, now),
+            WsIncoming::ReadViolation(code) =>
+                session_heard_close(inout client, inout state, on_event, code, now),
+            WsIncoming::ReadText(body) => {
+                if client.socket.closed_ms == 0 {
+                    let event = WsEvent::WsText(body);
+                    session_call(inout client, inout state, on_event, in event, now);
+                }
+            },
+            WsIncoming::ReadBinary(body) => {
+                if client.socket.closed_ms == 0 {
+                    let event = WsEvent::WsBinary(body);
+                    session_call(inout client, inout state, on_event, in event, now);
+                }
+            },
+            // Answered until the peer's Close (RFC 6455 section 5.5.2), and
+            // after ours only while its queue has room.
+            WsIncoming::ReadPing(body) => {
+                if client.socket.closed_ms == 0
+                    || client.socket.outbound.len() -% client.socket.sent
+                        < config.connection.max_outbound_bytes
+                {
+                    ws_write(
+                        inout client.socket.outbound,
+                        WsFrameKind::FramePong,
+                        in body.as_slice(),
+                    );
+                }
+            },
+            WsIncoming::ReadPong => {},
+        }
+    }
+}
+
+fn server_accept(
+    inout server.{
+        accept_after_ms,
+        clients,
+        config.connection,
+        config.max_message_bytes,
+        listener.fd,
+        next_id
+    }: Server,
+    now: u64,
+) eff [Ffi[TcpNet]] {
+    match socket_accept(server.listener.fd) {
+        Result::Ok(fd) => match new_connection(server.next_id, server.config.connection) {
+            Option::Some(http) => {
+                let id = server.next_id;
+                server.next_id = id +% 1;
+                server.clients.push(
+                    Client {
+                        id,
+                        fd,
+                        http,
+                        socket: new_socket(server.config.max_message_bytes),
+                        input: ChunkSeq::new[u8](),
+                        taken: 0,
+                        active_ms: now,
+                        partial_ms: 0,
+                        peer_ended: false,
+                        sniffed: false,
+                        h2: ChunkSeq::new[Http2Connection](),
+                        bodies: ChunkSeq::new[Body](),
+                        lingering: false,
+                        dead: false,
+                    },
+                );
+            },
+            Option::None => socket_close_fd(fd),
+        },
+        Result::Err(_) => {
+            server.accept_after_ms = now +% ACCEPT_BACKOFF_MS;
+        },
+    }
+}
+
+fn client_serve[S, e: eff](
+    inout client: Client,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    config: ServerConfig,
+    takes: Takes,
+    readable: bool,
+    now: u64,
+) eff [Ffi[TcpNet], e] {
+    if readable {
+        client_read(inout client, now);
+    }
+    client_sniff(inout client, config);
+    if !client.sniffed {
+        client_settle(inout client, config, now);
+        return;
+    }
+    match client.h2.pop() {
+        Option::Some(connection) => {
+            let mut h2 = connection;
+            h2_serve(inout client, inout h2, inout state, handler, config, takes, now);
+            client.h2.push(sink h2);
+            return;
+        },
+        Option::None => {},
+    }
+    if client.socket.upgraded {
+        socket_take(inout client, now);
+    }
+    // Frames, and the chunks of a streamed body, that the socket has not taken.
+    if client.socket.upgraded || !client.bodies.is_empty() {
+        client_write(inout client, now);
+    }
+    client_body_done(inout client);
+    // A full response queue stops the requests behind it, as a streamed one
+    // does; once the socket has taken some, they go on.
+    while !client.socket.upgraded && !client.dead && !client.lingering && client.bodies.is_empty() {
+        let answered = client_answer(inout client, inout state, handler, config, takes, now);
+        client_write(inout client, now);
+        if answered == 0 {
+            break;
+        }
+        client.partial_ms = 0;
+    }
+    client_settle(inout client, config, now);
+}
+
+// An HTTP/1.1 body that has ended and left makes way for the next request.
+fn client_body_done(inout client.{bodies, http, socket.outbound, socket.sent}: Client) {
+    let Option::Some(body) = client.bodies.try_get(0) else {
+        return;
+    };
+    if body.phase == BodyPhase::PhaseDraining
+        && connection_pending_len(in client.http) == 0
+        && client.socket.sent == client.socket.outbound.len()
+    {
+        let _ = client.bodies.pop();
+    }
+}
+
+// HTTP/2 with prior knowledge starts with a preface that no HTTP/1.1 request
+// does. Until there is enough to tell, the input is held.
+fn client_sniff(inout client.{h2, input, peer_ended, sniffed}: Client, config: ServerConfig) {
+    if client.sniffed {
+        return;
+    }
+    if !client.input.is_empty() && http2_preface_prefix(in client.input.as_slice()) {
+        if client.input.len() >= HTTP2_CLIENT_PREFACE.as_bytes().len() {
+            client.h2.push(http2_connection(h2_limits(config.connection, config.max_streams)));
+        } else if !client.peer_ended {
+            return;
+        }
+        client.sniffed = true;
+    } else {
+        client.sniffed = !client.input.is_empty() || client.peer_ended;
+    }
+}
+
+// `client_serve` for a client that speaks HTTP/2.
+fn h2_serve[S, e: eff](
+    inout client.{
+        active_ms,
+        bodies,
+        dead,
+        fd,
+        id,
+        input,
+        lingering,
+        partial_ms,
+        peer_ended,
+        taken
+    }: Client,
+    inout h2: Http2Connection,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    config: ServerConfig,
+    takes: Takes,
+    now: u64,
+) eff [Ffi[TcpNet], e] {
+    if !client.input.is_empty() {
+        http2_receive(inout h2, in client.input.as_slice());
+        client.input.clear();
+        http2_stamp(inout h2, now);
+    }
+    // A full queue stops the requests behind it; once the socket has taken
+    // some, they go on.
+    loop {
+        h2_write(inout client, inout h2, now);
+        let mut opened = ChunkSeq::new[Body]();
+        let answered = h2_answer(
+            inout h2,
+            inout opened,
+            inout state,
+            handler,
+            config,
+            takes,
+            client.id,
+            client.fd,
+            now,
+        );
+        for body in opened {
+            client.bodies.push(body);
+        }
+        h2_write(inout client, inout h2, now);
+        if answered == 0 {
+            break;
+        }
+        client.partial_ms = 0;
+    }
+    h2_settle(inout client, inout h2, config, now);
+}
+
+fn h2_has_room(in h2: Http2Connection, config: ServerConfig) -> bool {
+    http2_retained_bytes(in h2) +% config.connection.response.max_total_bytes
+        <= config.connection.max_outbound_bytes
+}
+
+// Call the handler for the requests that are whole, and answer how many.
+fn h2_answer[S, e: eff](
+    inout h2: Http2Connection,
+    inout bodies: ChunkSeq[Body],
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    config: ServerConfig,
+    takes: Takes,
+    client: u64,
+    peer: i32,
+    now: u64,
+) -> u64 eff [e] {
+    let mut answered: u64 = 0;
+    while h2_has_room(in h2, config) {
+        match http2_next_request(inout h2) {
+            Option::Some(request) => {
+                let streamed = h2_stream(
+                    inout h2,
+                    inout state,
+                    handler,
+                    sink request,
+                    config,
+                    takes,
+                    client,
+                    peer,
+                    now,
+                );
+                if let Option::Some(body) = streamed {
+                    bodies.push(body);
+                }
+                answered = answered +% 1;
+            },
+            Option::None => break,
+        }
+    }
+    answered
+}
+
+fn h2_stream[S, e: eff](
+    inout h2.{
+        buffered,
+        credit,
+        failed,
+        highest,
+        output,
+        peer_frame,
+        sent,
+        shut,
+        shut_at,
+        streams,
+        table_dropped
+    }: Http2Connection,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    sink request: Http2Request,
+    config: ServerConfig,
+    takes: Takes,
+    client: u64,
+    peer: i32,
+    now: u64,
+) -> Option[Body] eff [e] {
+    let stream = request.stream;
+    match parsed_request(sink h2_request(sink request), config.target) {
+        Parsing::ParsedWell(parsed) => {
+            let head = parsed.request.head.is_head;
+            let id = request_id(client, widen_u64(stream));
+            let responder = responder_new(id, Option::Some(peer), expiry(config, now));
+            let sent = handler(inout state, in parsed, sink responder);
+            let (_, response, upgrade, kind) = response_sent_take(sink sent);
+            let streamed = kind == SentKind::SentStreamed;
+            if kind == SentKind::SentAborted {
+                http2_reset(inout h2, stream, HTTP2_CANCEL);
+            } else if !upgrade.is_empty() || (streamed && !takes.bodies) {
+                h2_refuse(inout h2, stream, NOT_IMPLEMENTED);
+            } else if streamed {
+                let started = h2_start(
+                    inout h2,
+                    stream,
+                    in response,
+                    head,
+                    config.connection.response,
+                );
+                if !started {
+                    h2_refuse(inout h2, stream, INTERNAL_ERROR);
+                }
+                if started && response.close {
+                    http2_shutdown(inout h2);
+                }
+                let phase = if started && !head {
+                    BodyPhase::PhaseOpen
+                } else {
+                    BodyPhase::PhaseDropped
+                };
+                return Option::Some(
+                    Body { request: id, stream, phase, fed: false, chunked: false },
+                );
+            } else if !h2_reply(inout h2, stream, in response, head, config.connection.response) {
+                h2_refuse(inout h2, stream, INTERNAL_ERROR);
+            } else if response.close {
+                http2_shutdown(inout h2);
+            }
+        },
+        Parsing::ParsedBadly(_, error) => h2_refuse(inout h2, stream, target_status(error)),
+    }
+    Option::None
+}
+
+// Send what the socket will take, framing more of the bodies as it does.
+fn h2_write(
+    inout client.{active_ms, dead, fd}: Client,
+    inout h2.{buffered, credit, failed, output, peer_frame, sent, streams}: Http2Connection,
+    now: u64,
+) eff [Ffi[TcpNet]] {
+    while !client.dead {
+        http2_flush(inout h2);
+        let before = h2.sent;
+        if before == h2.output.len() {
+            break;
+        }
+        match socket_transmit(client.fd, in h2.output.as_slice(), inout h2.sent) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                client.dead = true;
+            },
+        }
+        let moved = h2.sent != before;
+        let full = h2.sent < h2.output.len();
+        http2_compact(inout h2);
+        if moved {
+            client.active_ms = now;
+        }
+        if full {
+            break;
+        }
+    }
+}
+
+// Close what is finished or too slow.
+fn h2_settle(
+    inout client.{active_ms, dead, fd, input, lingering, partial_ms, peer_ended, taken}: Client,
+    inout h2: Http2Connection,
+    config: ServerConfig,
+    now: u64,
+) eff [Ffi[TcpNet]] {
+    if client.dead {
+        return;
+    }
+    let idle = now -% client.active_ms;
+    if client.lingering {
+        client.dead = client.peer_ended || idle >= LINGER_MS;
+        return;
+    }
+    let drained = h2.sent == h2.output.len();
+    if drained && client.peer_ended {
+        // No window can open for what is still to be sent.
+        client.dead = true;
+        return;
+    }
+    if drained && http2_finished(in h2) {
+        client_linger(inout client, now);
+        return;
+    }
+    let quiet = config.idle_ms != 0 && idle >= config.idle_ms;
+    if quiet {
+        // A peer with nothing open is told that no request of its was lost.
+        if drained && http2_open_streams(in h2) == 0 {
+            http2_shutdown(inout h2);
+            h2_write(inout client, inout h2, now);
+            client_linger(inout client, now);
+        } else {
+            client.dead = true;
+        }
+        return;
+    }
+    // A frame or header block that is part way holds up everything behind it.
+    let arriving = http2_mid_frame(in h2) && h2_has_room(in h2, config);
+    client_time_request(inout client, arriving, config, now);
+    // Each stream's request has its own time, since others finish beside it.
+    let oldest = http2_oldest_arrival(in h2);
+    if config.request_ms != 0 && oldest != 0 && now -% oldest >= config.request_ms {
+        client.dead = true;
+    }
+}
+
+// Close a connection whose request has been arriving for too long.
+fn client_time_request(
+    inout client.{dead, partial_ms}: Client,
+    arriving: bool,
+    config: ServerConfig,
+    now: u64,
+) {
+    if !arriving {
+        client.partial_ms = 0;
+    } else if client.partial_ms == 0 {
+        client.partial_ms = now;
+    } else if config.request_ms != 0 && now -% client.partial_ms >= config.request_ms {
+        client.dead = true;
+    }
+}
+
+// Give the bytes of an upgraded connection to its frame reader.
+fn socket_take(
+    inout client.{input, socket.heard_ms, socket.pinged, socket.reader.input, taken}: Client,
+    now: u64,
+) {
+    if client.input.is_empty() {
+        return;
+    }
+    let from = client.taken;
+    let to = client.input.len();
+    ws_feed(inout client.socket.reader, in client.input[from..to]);
+    client.input.clear();
+    client.taken = 0;
+    client.socket.heard_ms = now;
+    client.socket.pinged = false;
+}
+
+fn client_read(
+    inout client.{
+        active_ms,
+        dead,
+        fd,
+        http.core.input_ended,
+        http.decoder.core.ended,
+        input,
+        lingering,
+        peer_ended,
+        sniffed
+    }: Client,
+    now: u64,
+) eff [Ffi[TcpNet]] {
+    if client.peer_ended || (client.sniffed && !client.input.is_empty()) {
+        return;
+    }
+    match socket_receive(client.fd, inout client.input, READ_BYTES) {
+        Result::Ok(_) => {
+            if client.lingering {
+                client.input.clear();
+            } else if !client.input.is_empty() {
+                client.active_ms = now;
+            }
+        },
+        Result::Err(NetError::NetClosed) => {
+            client.peer_ended = true;
+            connection_end_input(inout client.http);
+        },
+        Result::Err(_) => {
+            client.dead = true;
+        },
+    }
+}
+
+// Give the connection what it has room for.
+fn client_feed(
+    inout client.{
+        dead,
+        http.core.discarded_input,
+        http.core.input_ended,
+        http.core.stop_issuing,
+        http.decoder,
+        http.limits.request.max_buffered_bytes,
+        input,
+        taken
+    }: Client
+) {
+    if client.input.is_empty() {
+        return;
+    }
+    let from = client.taken;
+    let to = client.input.len();
+    match connection_receive(inout client.http, in client.input[from..to]) {
+        Result::Ok(accepted) => {
+            client.taken = client.taken +% accepted;
+            if client.taken == client.input.len() {
+                client.input.clear();
+                client.taken = 0;
+            }
+        },
+        Result::Err(_) => {
+            client.dead = true;
+        },
+    }
+}
+
+// Whether one more response of the largest size would fit the queue.
+fn client_has_room(in client: Client, limits: ConnectionLimits) -> bool {
+    connection_retained_bytes(in client.http) +% limits.response.max_total_bytes
+        <= limits.max_outbound_bytes
+}
+
+// Call the handler for the requests that are whole, and answer how many.
+fn client_answer[S, e: eff](
+    inout client: Client,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    config: ServerConfig,
+    takes: Takes,
+    now: u64,
+) -> u64 eff [e] {
+    let mut answered: u64 = 0;
+    while !client.socket.upgraded && client.bodies.is_empty() {
+        client_feed(inout client);
+        if client.dead || !client_has_room(in client, config.connection) {
+            break;
+        }
+        match connection_poll(inout client.http) {
+            RequestEvent::RequestIssued(inbound) => {
+                request_answer(
+                    inout client,
+                    inout state,
+                    handler,
+                    sink inbound,
+                    config,
+                    takes,
+                    now,
+                );
+                answered = answered +% 1;
+            },
+            _ => break,
+        }
+    }
+    answered
+}
+
+fn request_answer[S, e: eff](
+    inout client.{
+        bodies,
+        dead,
+        fd,
+        http,
+        input,
+        socket.heard_ms,
+        socket.outbound,
+        socket.upgraded,
+        taken
+    }: Client,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    sink inbound: Inbound,
+    config: ServerConfig,
+    takes: Takes,
+    now: u64,
+) eff [e] {
+    let Inbound { id, request } = inbound;
+    match parsed_request(sink request, config.target) {
+        Parsing::ParsedWell(parsed) => {
+            let head = parsed.request.head.is_head;
+            let chunked = !parsed.request.head.http10;
+            let responder = responder_new(id, Option::Some(client.fd), expiry(config, now));
+            let sent = handler(inout state, in parsed, sink responder);
+            let (answered, response, upgrade, kind) = response_sent_take(sink sent);
+            if kind == SentKind::SentAborted {
+                client.dead = true;
+                return;
+            }
+            if !upgrade.is_empty() {
+                client_upgrade(
+                    inout client,
+                    answered,
+                    in response,
+                    sink upgrade,
+                    takes.websockets,
+                    now,
+                );
+                return;
+            }
+            if kind == SentKind::SentStreamed {
+                if takes.bodies {
+                    client_stream(inout client, answered, in response, head, chunked);
+                } else {
+                    client_fail(inout client, id, NOT_IMPLEMENTED);
+                }
+                return;
+            }
+            let refused = connection_submit(inout client.http, answered, in response);
+            if refused.is_some() {
+                client_fail(inout client, id, INTERNAL_ERROR);
+            }
+        },
+        Parsing::ParsedBadly(_, error) => client_fail(inout client, id, target_status(error)),
+    }
+}
+
+// Queue the head of a streamed response. A request for the head alone, and a
+// head HTTP does not allow, end the body at once.
+fn client_stream(
+    inout client.{
+        bodies,
+        dead,
+        http.abandoned,
+        http.core,
+        http.limits.response,
+        http.ready,
+        http.unchunked,
+        http.wire
+    }: Client,
+    id: RequestId,
+    in response: Response,
+    head: bool,
+    chunked: bool,
+) {
+    let refused = connection_submit_head(inout client.http, id, in response).is_some();
+    if refused {
+        client_fail(inout client, id, INTERNAL_ERROR);
+    }
+    let phase = if refused || head {
+        BodyPhase::PhaseDropped
+    } else {
+        BodyPhase::PhaseOpen
+    };
+    client.bodies.push(Body { request: id, stream: 0, phase, fed: false, chunked });
+}
+
+// The status that answers a target that does not decode.
+fn target_status(error: TargetError) -> u64 {
+    match error {
+        TargetError::TargetTooLong => URI_TOO_LONG,
+        _ => BAD_REQUEST,
+    }
+}
+
+// Turn the connection into a WebSocket, sending `upgrade` after the responses
+// still queued. `response` holds the fields the handler added to it.
+fn client_upgrade(
+    inout client.{
+        dead,
+        http,
+        input,
+        socket.heard_ms,
+        socket.outbound,
+        socket.upgraded,
+        taken
+    }: Client,
+    id: RequestId,
+    in response: Response,
+    sink upgrade: ChunkSeq[u8],
+    websockets: bool,
+    now: u64,
+) {
+    if !websockets {
+        client_fail(inout client, id, NOT_IMPLEMENTED);
+        return;
+    }
+    // A client sends no frame before it has the `101`.
+    if connection_buffered_input(in client.http) > 0 || client.taken < client.input.len() {
+        client_fail(inout client, id, BAD_REQUEST);
+        return;
+    }
+    let limits = client.http.limits.response;
+    match response_encode(in response, ResponseContext::Ordinary, false, limits) {
+        Encoded::EncodedBytes(_) if head_fits(in upgrade.as_slice(), limits) => {
+            client.socket.outbound = upgrade;
+            client.socket.upgraded = true;
+            client.socket.heard_ms = now;
+        },
+        _ => client_fail(inout client, id, INTERNAL_ERROR),
+    }
+}
+
+// Whether the response head `head` is within the limits a response is held to.
+fn head_fits(in head: Slice[u8], limits: ResponseLimits) -> bool {
+    let mut lines: u64 = 0;
+    for i in 0..head.len() {
+        if head.try_get(i) == Option::Some(LINE_FEED) {
+            lines = lines +% 1;
+        }
+    }
+    head.len() <= limits.max_head_bytes && lines -% NON_FIELD_LINES <= limits.max_headers
+}
+
+// Answer `id` with an empty `status` and close: the server's own reply.
+fn client_fail(
+    inout client.{
+        dead,
+        http.abandoned,
+        http.core,
+        http.limits.response,
+        http.ready,
+        http.unchunked,
+        http.wire
+    }: Client,
+    id: RequestId,
+    status: u64,
+) {
+    let none = ChunkSeq::new[u8]();
+    let mut response = response_new(status, in none.as_slice());
+    response_close(inout response);
+    if connection_submit(inout client.http, id, in response).is_some() {
+        client.dead = true;
+    }
+}
+
+// Send what the socket will take: first the responses, then the frames.
+fn client_write(
+    inout client.{active_ms, dead, fd, http, socket.outbound, socket.sent}: Client,
+    now: u64,
+) eff [Ffi[TcpNet]] {
+    loop {
+        if client.dead {
+            break;
+        }
+        let pending = connection_pending_output(in client.http);
+        if pending.is_empty() {
+            break;
+        }
+        let mut sent: u64 = 0;
+        match socket_transmit(client.fd, in pending.as_slice(), inout sent) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                client.dead = true;
+            },
+        }
+        if sent == 0 {
+            break;
+        }
+        client.active_ms = now;
+        if connection_advance(inout client.http, sent).is_some() {
+            client.dead = true;
+        }
+        if sent < pending.len() {
+            break;
+        }
+    }
+    if connection_pending_len(in client.http) > 0 {
+        return;
+    }
+    if !client.dead {
+        let before = client.socket.sent;
+        match socket_transmit(
+            client.fd,
+            in client.socket.outbound.as_slice(),
+            inout client.socket.sent,
+        ) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                client.dead = true;
+            },
+        }
+        if client.socket.sent != before {
+            client.active_ms = now;
+        }
+    }
+    if client.socket.sent == client.socket.outbound.len() {
+        client.socket.outbound.clear();
+        client.socket.sent = 0;
+    } else if client.socket.sent >= READ_BYTES {
+        let mut rest = ChunkSeq::new[u8]();
+        let from = client.socket.sent;
+        let to = client.socket.outbound.len();
+        rest.extend(in client.socket.outbound[from..to]);
+        client.socket.outbound = rest;
+        client.socket.sent = 0;
+    }
+}
+
+// Shut sending and wait for the peer to close.
+fn client_linger(inout client.{active_ms, fd, input, lingering, taken}: Client, now: u64)
+    eff [Ffi[TcpNet]] {
+    socket_shutdown_send(client.fd);
+    client.lingering = true;
+    client.active_ms = now;
+    client.input.clear();
+    client.taken = 0;
+}
+
+// Close what is finished or too slow.
+fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[TcpNet]] {
+    if client.dead {
+        return;
+    }
+    let idle = now -% client.active_ms;
+    if client.lingering {
+        client.dead = client.peer_ended || idle >= LINGER_MS;
+        return;
+    }
+    if client.socket.upgraded {
+        socket_settle(inout client, config, now);
+        return;
+    }
+    // A streamed response has only to keep moving. A client that ends its side
+    // may still be reading, so its response goes on while there is something to
+    // send. One that has left looks the same until a send fails.
+    if let Option::Some(body) = client.bodies.try_get(0) {
+        client.partial_ms = 0;
+        let gone = client.peer_ended && idle >= HALF_CLOSED_MS;
+        client.dead = (gone && body.phase == BodyPhase::PhaseOpen)
+            || (config.idle_ms != 0 && idle >= config.idle_ms);
+        return;
+    }
+    if connection_state(in client.http) == ConnectionState::StateClosed
+        && connection_pending_len(in client.http) == 0
+    {
+        if client.peer_ended {
+            client.dead = true;
+        } else {
+            client_linger(inout client, now);
+        }
+        return;
+    }
+    if config.idle_ms != 0 && idle >= config.idle_ms {
+        client.dead = true;
+        return;
+    }
+    // Input the server is not ready for is not the peer's delay. Bytes held to
+    // tell the protocols apart are a request arriving too.
+    let held = !client.sniffed && !client.input.is_empty();
+    let arriving = held
+        || (connection_buffered_input(in client.http) > 0
+            && client_has_room(in client, config.connection));
+    client_time_request(inout client, arriving, config, now);
+}
+
+fn socket_settle(
+    inout client.{active_ms, dead, fd, input, lingering, peer_ended, socket, taken}: Client,
+    config: ServerConfig,
+    now: u64,
+) eff [Ffi[TcpNet]] {
+    if client.peer_ended {
+        client.dead = true;
+        return;
+    }
+    // Once our Close has left, the peer has a while to answer with its own.
+    if client.socket.closed_ms != 0
+        && unsent(in client.socket) == 0
+        && (client.socket.heard_close || now -% client.socket.closed_ms >= LINGER_MS)
+    {
+        client_linger(inout client, now);
+        return;
+    }
+    if config.idle_ms == 0 {
+        return;
+    }
+    let silent = now -% client.socket.heard_ms;
+    if silent >= config.idle_ms {
+        client.dead = true;
+    } else if silent >= config.idle_ms / PING_FRACTION
+        && !client.socket.pinged
+        && client.socket.closed_ms == 0
+    {
+        let none = ChunkSeq::new[u8]();
+        ws_write(inout client.socket.outbound, WsFrameKind::FramePing, in none.as_slice());
+        client.socket.pinged = true;
+    }
+}

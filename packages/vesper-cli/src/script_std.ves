@@ -36,7 +36,10 @@ use @vesper/driver-front::host::{
     host_session_new,
 };
 use @vesper/driver-front::load::{GraphRead, read_graph};
-use super::frontmatter::{Front, contains, starts_with, trim_bounds};
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::k_colon_colon;
+use @vesper/front::lex::{lex, token_end, trivia_kind};
+use super::frontmatter::{Front, starts_with, trim_bounds};
 use super::script_diagnostics::script_package_error;
 use super::script_lock::name_before;
 use super::single::{package_new_with, package_remove, scratch_directory};
@@ -102,10 +105,11 @@ const REQUESTS: Str = " requests ";
 const OUTSIDE_CEILING: Str = " outside its capability ceiling";
 const SCRIPT_MANIFEST: Str = "script manifest";
 const ROW_KEYWORD: Str = "eff";
-const DIRECT_FFI_SYS: Str = "::sys";
-const DIRECT_FFI_FS: Str = "StdFs::";
-const DIRECT_FFI_ENV: Str = "StdEnv::";
-const DIRECT_FFI_PROCESS: Str = "StdProcess::";
+const SYS_MODULE: Str = "sys";
+const STD_FS_LIBRARY: Str = "StdFs";
+const STD_ENV_LIBRARY: Str = "StdEnv";
+const STD_PROCESS_LIBRARY: Str = "StdProcess";
+const RENAME_KEYWORD: Str = "as";
 const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const COMMA: u8 = 44;
@@ -115,7 +119,6 @@ const NEWLINE: u8 = 10;
 const CARRIAGE_RETURN: u8 = 13;
 const MANIFEST_CEILING_OPEN: Str = "capability_ceiling = [";
 const MANIFEST_FORBID_FALSE: Str = "forbid_unsafe_ffi = false\n";
-const MANIFEST_FORBID_TRUE: Str = "forbid_unsafe_ffi = true\n";
 const MANIFEST_PACKAGE: Str = "[package]\nname = \"@script/root\"\nversion = \"0.0.0\"\nedition = \"2026\"\n";
 const MANIFEST_DEPENDENCIES: Str = "\n[dependencies]\n";
 const MANIFEST_CEILING_CLOSE: Str = "]\n";
@@ -144,16 +147,7 @@ fn is_name_byte(c: u8) -> bool {
 }
 
 fn same(in a: Slice[u8], in b: Str) -> bool {
-    let want = b.as_bytes();
-    if a.len() != want.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(1) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b.as_bytes())
 }
 
 // Every `@vesper-std/NAME` of `source`.
@@ -455,15 +449,7 @@ fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
 }
 
 fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 // The end of the NUL-terminated field of `list` that starts at `at`.
@@ -598,6 +584,14 @@ test {
                 )
     }
 
+    fn test_foreign_names_are_found_however_they_are_spelled() -> bool {
+        names_foreign(in "use @vesper-std/fs:: sys::os;".as_bytes())
+            && names_foreign(in "use @vesper-std/fs::{sys as s};".as_bytes())
+            && names_foreign(in "let p = sys // note\n ::os::getpid();".as_bytes())
+            && names_foreign(in "let p = StdFs :: getpid();".as_bytes())
+            && !names_foreign(in "// see fs::sys\nlet text = \"::sys\"; let sys = 1;".as_bytes())
+    }
+
     fn test_std_ceiling_selects_package_then_effect() -> bool {
         let mut front = front_new(front_none());
         front.std_deps.extend(in "@vesper-std/fs\0Ffi[StdFs]\0Alloc\0\0".as_bytes());
@@ -683,16 +677,49 @@ fn is_space(c: u8) -> bool {
     c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN
 }
 
+// Whether `source` names a foreign module or library in a path or a rename,
+// however its tokens are spaced: `fs:: sys`, `sys ::os`, `{ sys as s }`.
+fn names_foreign(in source: Slice[u8]) -> bool {
+    let mut diagnostics = diags_new();
+    let lexed = lex(in source, inout diagnostics);
+    // Whether the last code token was `::`, a `sys` or a foreign library.
+    let mut after_path = false;
+    let mut after_sys = false;
+    let mut after_library = false;
+    for i in 0..lexed.kind.len() {
+        guard let Option::Some(kind) = lexed.kind.try_get(i) else {
+            continue;
+        };
+        if trivia_kind(kind) {
+            continue;
+        }
+        guard let Option::Some(start) = lexed.start.try_get(i) else {
+            continue;
+        };
+        let text = source[widen_u64(start)..token_end(in lexed, i)];
+        let path = kind == k_colon_colon();
+        let rename = same(in text, in RENAME_KEYWORD);
+        if (after_sys && (path || rename)) || (after_library && (path || rename)) {
+            return true;
+        }
+        let sys = same(in text, in SYS_MODULE);
+        if after_path && sys {
+            return true;
+        }
+        after_path = path;
+        after_sys = sys;
+        after_library = same(in text, in STD_FS_LIBRARY)
+            || same(in text, in STD_ENV_LIBRARY)
+            || same(in text, in STD_PROCESS_LIBRARY);
+    }
+    false
+}
+
 // Whether every effect row (`eff [..]`) of `source` names only effects the
 // ceiling allows, and the source makes no direct foreign call (which
 // `forbid_unsafe_ffi` rejects and a library has to declare).
 fn effects_ok(in source: Slice[u8], in ceiling: Slice[u8], forbid: bool) -> bool {
-    if forbid
-        && (contains(in source, in DIRECT_FFI_SYS)
-            || contains(in source, in DIRECT_FFI_FS)
-            || contains(in source, in DIRECT_FFI_ENV)
-            || contains(in source, in DIRECT_FFI_PROCESS))
-    {
+    if forbid && names_foreign(in source) {
         return false;
     }
     let mut i: u64 = 0;
@@ -946,11 +973,10 @@ pub fn run_native(
         Option::Some(line) => manifest.extend(in line.as_slice()),
         Option::None => return Option::None,
     }
-    if forbid {
-        push_str(inout manifest, in MANIFEST_FORBID_TRUE);
-    } else {
-        push_str(inout manifest, in MANIFEST_FORBID_FALSE);
-    }
+    // A script's `forbid_unsafe_ffi` bars it from foreign calls of its own,
+    // which `effects_ok` enforces above. A package's bars every `Ffi` row,
+    // including the standard libraries', so the scratch package allows them.
+    push_str(inout manifest, in MANIFEST_FORBID_FALSE);
     push_str(inout manifest, in MANIFEST_DEPENDENCIES);
     if libraries.cli && !add_dependency(inout manifest, in LIBRARY_CLI) {
         return Option::None;

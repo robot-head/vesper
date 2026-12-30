@@ -441,16 +441,14 @@ struct CaseScratch {
     labels: ChunkSeq[u64],
 }
 
-// Imports can bind a local name without declaring a function. Check the
-// original tokens too, before installing a wrapper in the consumer module.
-fn mentions_entry(in src: Slice[u8], in tokens: Toks, in entry: Slice[u8]) -> bool {
-    for i in 0..tokens.kind.len() {
-        if trivia_kind(u8_at(in tokens.kind, i)) {
-            continue;
-        }
-        let start = u64_at(in tokens.start, i);
-        let end = u64_at(in tokens.end, i);
-        if src[start..end].eq(in entry) {
+// Whether `src` holds `word` anywhere: a `use` may bind it, and `names` may
+// not list it.
+fn mentions(in src: Slice[u8], in word: Slice[u8]) -> bool {
+    if word.len() > src.len() {
+        return false;
+    }
+    for at in 0..inc(sub(src.len(), word.len())) {
+        if same(in src, at, add(at, word.len()), in word, 0, word.len()) {
             return true;
         }
     }
@@ -599,7 +597,7 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
                 entry.extend(in "__vesper_test_case_".as_bytes());
                 push_decimal(inout entry, next_entry);
                 next_entry = inc(next_entry);
-                let mut taken = false;
+                let mut taken = mentions(in src, in entry.as_slice());
                 for j in 0..name_count {
                     let name_start = u64_at(in names, j *% PAIR_WORDS);
                     let name_end = u64_at(in names, inc(j *% PAIR_WORDS));
@@ -607,7 +605,7 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
                         taken = true;
                     }
                 }
-                if !taken && !mentions_entry(in src, in tokens, in entry.as_slice()) {
+                if !taken {
                     break;
                 }
             }
@@ -902,10 +900,9 @@ fn put_test(
     let attr_cases = has_test && test_attr.cases.has;
     let attr_sims = has_test && test_attr.sim_schedules.has;
     let attr_fault = has_test && test_attr.fault_profile.has;
-    let gate = has_test
-        && (test_attr.max_stack.has
-            || test_attr.max_cycles.has
-            || (test_attr.zero_alloc_has && test_attr.zero_alloc));
+    // `zero_alloc` is no gate of the run: the check that loads the file proves
+    // it (E0401).
+    let gate = has_test && (test_attr.max_stack.has || test_attr.max_cycles.has);
     let pins = if has_attrs { fn_attrs.case_count } else { 0 };
     // A case row's wrapper is an explicit unit invocation: no effects.
     let effectful = !is_case;
@@ -931,12 +928,12 @@ fn put_test(
     let drawing = (has_test && test_attr.fuzz)
         || (effectful && has_effect(in input, in effects, item, in "FuzzSource"));
     let has_property = value_params || attr_cases || pins > 0 || drawing;
-    let nondet = has_any(in input, in effects, item, in NONDETERMINISTIC_FFI_EFFECTS);
-    let ambient = has_any(in input, in effects, item, in AMBIENT_IO_EFFECTS);
-    let zero_alloc = gate && test_attr.zero_alloc_has && test_attr.zero_alloc;
+    let nondet = effectful && has_any(in input, in effects, item, in NONDETERMINISTIC_FFI_EFFECTS);
+    let ambient = effectful && has_any(in input, in effects, item, in AMBIENT_IO_EFFECTS);
+    let zero_alloc = has_test && test_attr.zero_alloc_has && test_attr.zero_alloc;
     let max_stack = gate && test_attr.max_stack.has;
     let max_cycles = gate && test_attr.max_cycles.has;
-    let budget_active = max_stack || max_cycles || zero_alloc || const_time || realtime;
+    let budget_active = max_stack || max_cycles || const_time || realtime;
     let mode = if expect {
         MODE_EXPECT_ERROR
     } else if wants_simpulse {
@@ -1126,6 +1123,26 @@ fn put_name_error(in input: Slice[u8], item: Item, in what: Str) -> ChunkSeq[u64
     msg.extend(in "test function '".as_bytes());
     push_range(inout msg, in input, item.name_start, item.name_end);
     msg.extend(in what.as_bytes());
+    put_error(in msg)
+}
+
+fn put_key_error(in input: Slice[u8], item: Item, in key: Slice[u8]) -> ChunkSeq[u64] {
+    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    msg.extend(in "test function '".as_bytes());
+    push_range(inout msg, in input, item.name_start, item.name_end);
+    msg.extend(in "' has an unknown @test argument '".as_bytes());
+    msg.extend(in key);
+    msg.extend(in "'".as_bytes());
+    put_error(in msg)
+}
+
+fn put_value_error(in input: Slice[u8], item: Item, in key: Slice[u8]) -> ChunkSeq[u64] {
+    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    msg.extend(in "test function '".as_bytes());
+    push_range(inout msg, in input, item.name_start, item.name_end);
+    msg.extend(in "': the @test argument '".as_bytes());
+    msg.extend(in key);
+    msg.extend(in "' needs a value of its type".as_bytes());
     put_error(in msg)
 }
 
@@ -1322,14 +1339,21 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
         if !has_real_attr && !legacy && !is_case {
             continue;
         }
-        if has_attrs && fn_attrs.has_test && fn_attrs.test.invalid_option {
-            return put_name_error(in input, item, in "' has an invalid or duplicate test option");
-        }
         if item.is_generic {
             return put_name_error(in input, item, in "' cannot be generic");
         }
         if !item.has_body {
             return put_name_error(in input, item, in "' must have a body");
+        }
+        let unknown = fn_attrs.test.unknown;
+        if has_real_attr && unknown.has {
+            let text = attrs.text.as_slice();
+            return put_key_error(in input, item, in text[unknown.text_start..unknown.text_end]);
+        }
+        let unused = fn_attrs.test.unused;
+        if has_real_attr && unused.has {
+            let text = attrs.text.as_slice();
+            return put_value_error(in input, item, in text[unused.text_start..unused.text_end]);
         }
         // A legacy test name and an attribute select the same signature
         // tiers. Value parameters request property generation.

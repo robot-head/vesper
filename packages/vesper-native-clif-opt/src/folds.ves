@@ -2,6 +2,15 @@
 // #2362): canonicalize_imm_ops, fold_load_store_offsets and cse_dom_pure.
 
 use @vesper-std/sugar::guard;
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    clear_slot,
+    empty_slots,
+    push_slot,
+    resize_slots,
+    set_slot,
+    slot_row,
+};
 use @vesper/clif::{Func, u32_at, w};
 use @vesper/clif::codes::{
     CC_EQ,
@@ -515,17 +524,14 @@ fn pure_key(in f: Func, inst: u32, dest: u32) -> Key {
 // bucket (newest first), and the log positions of the calls that cleared
 // it. An entry counts only after the last clear.
 struct Seen {
-    head: ChunkSeq[u64],
+    head: RowSlots,
     mask: u64,
     keys: ChunkSeq[Key],
     vals: ChunkSeq[u32],
-    next: ChunkSeq[u64],
+    next: RowSlots,
     clears: ChunkSeq[u64],
     work: ChunkSeq[Step],
 }
-
-// No entry: the end of a bucket's chain.
-const NO_ENTRY: u64 = 18446744073709551615;
 
 fn g64_or(in s: Slice[u64], i: u64, default: u64) -> u64 {
     match s.try_get(i) {
@@ -541,9 +547,12 @@ fn seen_find(in s: Seen, k: Key) -> u32 {
     } else {
         g64_or(in s.clears.as_slice(), n -% 1, 0)
     };
-    let mut e = g64_or(in s.head.as_slice(), key_bucket(k, s.mask), NO_ENTRY);
+    let mut link = slot_row(in s.head, key_bucket(k, s.mask));
     loop {
-        if e == NO_ENTRY || e < floor {
+        guard let Option::Some(e) = link else {
+            return NONE;
+        };
+        if e < floor {
             return NONE;
         }
         guard let Option::Some(x) = s.keys.try_get(e) else {
@@ -552,17 +561,20 @@ fn seen_find(in s: Seen, k: Key) -> u32 {
         if same_key(x, k) {
             return u32_at(in s.vals, e);
         }
-        e = g64_or(in s.next.as_slice(), e, NO_ENTRY);
+        link = slot_row(in s.next, e);
     }
 }
 
 fn seen_put(inout s.{head, keys, mask, next, vals}: Seen, k: Key, v: u32) {
     let b = key_bucket(k, s.mask);
     let e = s.keys.len();
-    s.next.push(g64_or(in s.head.as_slice(), b, NO_ENTRY));
+    push_slot(inout s.next);
+    if let Option::Some(previous) = slot_row(in s.head, b) {
+        set_slot(inout s.next, e, previous);
+    }
     s.keys.push(k);
     s.vals.push(v);
-    let ok = s.head.try_set(b, e);
+    set_slot(inout s.head, b, e);
 }
 
 // Back to `mark` entries and `clears` clears.
@@ -576,11 +588,14 @@ fn seen_undo(inout s.{clears, head, keys, mask, next, vals}: Seen, mark: u64, cl
             Option::None => break,
         };
         let v = s.vals.pop();
-        let n = match s.next.pop() {
-            Option::Some(x) => x,
-            Option::None => NO_ENTRY,
-        };
-        let ok = s.head.try_set(key_bucket(k, s.mask), n);
+        // `next` holds one link for each key, so the popped key's is last.
+        let last = s.keys.len();
+        let bucket = key_bucket(k, s.mask);
+        match slot_row(in s.next, last) {
+            Option::Some(below) => set_slot(inout s.head, bucket, below),
+            Option::None => clear_slot(inout s.head, bucket),
+        }
+        resize_slots(inout s.next, last);
     }
     loop {
         if s.clears.len() <= clears {
@@ -621,15 +636,14 @@ pub fn cse_dom_pure(inout f: Func) {
     let kids = dom_kids(in dom, f.nblocks());
     let buckets = seen_buckets(f.ninsts());
     let mut seen = Seen {
-        head: ChunkSeq::new[u64](),
+        head: empty_slots(buckets),
         mask: buckets -% 1,
         keys: ChunkSeq::new[Key](),
         vals: ChunkSeq::new[u32](),
-        next: ChunkSeq::new[u64](),
+        next: empty_slots(0),
         clears: ChunkSeq::new[u64](),
         work: ChunkSeq::with_capacity[Step](dom.post.len()),
     };
-    seen.head.resize(buckets, NO_ENTRY);
     let mut body = ChunkSeq::new[u32]();
 
     seen.work.push(Step { visit: true, block: entry, mark: 0, clears: 0 });

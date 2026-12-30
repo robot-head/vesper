@@ -21,6 +21,7 @@ use @vesper/pulse-pool::{
     pool_destroy,
     pool_hold_open,
     pool_new,
+    pool_parked,
     pool_prepare,
     pool_settle,
     pool_spawn,
@@ -32,9 +33,10 @@ use @vesper/pulse-pool::{
     pool_worker,
     pool_worker_close,
 };
-use self::sys::pool_threads::{PoolPipeEnds, pipe, pthread_create, pthread_join, usleep, write};
+use self::sys::pool_threads::{PoolPipeEnds, pipe, pthread_create, pthread_join, sched_yield, write};
 
 // The thread attributes: the defaults.
+@allow(adhoc_sentinel_protocol, reason = "a value the system or runtime call takes")
 const NO_ATTRIBUTES: u64 = 0;
 const KIND_LOOP: u64 = 0;
 const KIND_PIPE_READER: u64 = 1;
@@ -44,7 +46,9 @@ const KIND_COMPUTE: u64 = 3;
 const WORKER_LOOP: u64 = 0;
 const WORKER_OS: u64 = 1;
 const RING_ENTRIES: u32 = 64;
-const IDLE_PAUSE_US: u32 = 120000;
+// How many times a waiter yields its processor before it gives up: seconds of
+// waiting for something that takes microseconds.
+const WAIT_YIELDS: u64 = 10000000;
 const CANCELLER_YIELDS: u64 = 4;
 const CHILD_YIELDS: u64 = 2;
 /// The error reported for a thread that did not start.
@@ -222,6 +226,16 @@ fn mock() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
     held
 }
 
+/// Waits until `workers` workers are parked with nothing to run.
+fn await_parked(pool: Pool, workers: u64) eff [Ffi[PoolSys], Ffi[PoolThreads]] {
+    for _ in 0..WAIT_YIELDS {
+        if pool_parked(pool) == workers {
+            break;
+        }
+        let _ = sched_yield();
+    }
+}
+
 /// Workers parked in their drivers take fibers spawned from outside.
 fn parked_workers_wake() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThreads]] {
     let pool = match pool_new(config_of(4, true)) {
@@ -231,7 +245,7 @@ fn parked_workers_wake() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[PoolThrea
     pool_hold_open(pool);
     let threads = start(pool, 4, WORKER_OS, Option::None);
     let _ = pool_wait_started(pool);
-    let _ = usleep(IDLE_PAUSE_US);
+    await_parked(pool, 4);
     for t in 0..64 {
         let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_COMPUTE, t, t % 3));
     }

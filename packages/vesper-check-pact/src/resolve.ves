@@ -6,6 +6,7 @@ use @vesper/check-data::pack_text;
 use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{
+    ASSOC_STAND_IN,
     EffNode,
     RowNode,
     TyKind,
@@ -757,7 +758,6 @@ fn sig_contains_projection(in types: Types, syms: Sy, in decls: Decls, sig: Sig)
 
 const STUB_BOUND_SEP: Str = "$$";
 const STUB_WHERE_PREFIX: Str = "$$w";
-const SYNTH_ASSOC_PREFIX: Str = "$assoc$";
 
 fn bound_stub(
     inout sess: PactSession,
@@ -902,8 +902,37 @@ copy struct GenericBound {
     arg_count: u32,
 }
 
-pub fn row_arg_in_env(inout types: Types, in env_params: ChunkSeq[Gen], raw_ty: u32) -> u32 {
+pub fn row_arg_in_env(
+    inout types: Types,
+    syms: Sy,
+    in env_params: ChunkSeq[Gen],
+    raw_ty: u32,
+) -> u32 {
     let node = node_at(in types, raw_ty);
+    // A row written in brackets: each entry is an effect of the row, and a
+    // lone row variable is the row itself.
+    if node.kind == K_NAMED && node.name == syms.bracket {
+        let mut effs = ChunkSeq::new[EffNode]();
+        let mut args = ChunkSeq::new[u32]();
+        for i in 0..w(node.n) {
+            let entry = types.arg(raw_ty, i);
+            let named = node_at(in types, entry);
+            if w(node.n) == 1 && named.n == 0 {
+                for p in 0..env_params.len() {
+                    let g = gen_at(in env_params, p);
+                    if g.row && g.name == named.name {
+                        return row_arg_in_env(inout types, syms, in env_params, entry);
+                    }
+                }
+            }
+            effs.push(EffNode { label: 0, name: named.name, a: n32(args.len()), n: named.n });
+            for j in 0..w(named.n) {
+                args.push(types.arg(entry, j));
+            }
+        }
+        let row_id = types.mk_row(in effs, in args, 0);
+        return types.row_type(row_id);
+    }
     if node.kind == K_NAMED && node.n == 0 {
         for i in 0..env_params.len() {
             let g = gen_at(in env_params, i);
@@ -965,7 +994,7 @@ fn add_gen_bounds(
             } else {
                 let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), pos_idx));
                 let arg_ty = if trait_gen.row {
-                    row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
+                    row_arg_in_env(inout sess.ctx.types, sess.syms, in env_params, raw_ty)
                 } else {
                     raw_ty
                 };
@@ -1067,7 +1096,12 @@ pub fn read_cx_header(
                                 ai,
                             );
                             let arg_ty = if trait_gen.row {
-                                row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
+                                row_arg_in_env(
+                                    inout sess.ctx.types,
+                                    sess.syms,
+                                    in env_params,
+                                    raw_ty,
+                                )
                             } else {
                                 raw_ty
                             };
@@ -1144,7 +1178,7 @@ pub fn read_cx_header(
                             add(w(trait_row.gen_start), pos_idx),
                         );
                         let arg_ty = if trait_gen.row {
-                            row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
+                            row_arg_in_env(inout sess.ctx.types, sess.syms, in env_params, raw_ty)
                         } else {
                             raw_ty
                         };
@@ -1210,7 +1244,7 @@ pub fn select_in_cx(
             let mut ty = targs.try_get(i).unwrap_or(0);
             if i < targs.len() && ty != sess.ctx.types.infer {
                 if param.row {
-                    ty = row_arg_in_env(inout sess.ctx.types, in context.env_params, ty);
+                    ty = row_arg_in_env(inout sess.ctx.types, sess.syms, in context.env_params, ty);
                 }
             } else {
                 let mut text = ChunkSeq::new[u8]();
@@ -1889,21 +1923,12 @@ fn sess_sy_dummy() -> Sy {
         never: NONE32,
         unit: NONE32,
         empty: NONE32,
+        bracket: NONE32,
     }
 }
 
 fn eq_bytes(in lhs: Slice[u8], in rhs: Slice[u8]) -> bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    for i in 0..lhs.len() {
-        let lhs_byte = lhs.try_get(i).unwrap_or(0);
-        let rhs_byte = rhs.try_get(i).unwrap_or(0);
-        if lhs_byte != rhs_byte {
-            return false;
-        }
-    }
-    true
+    lhs.eq(in rhs)
 }
 
 fn stack_contains(in stack: Slice[ChunkSeq[u8]], in what: Slice[u8]) -> bool {
@@ -2310,7 +2335,7 @@ fn normalize_rec(
                                 && same_type(in sess.ctx.types, sess.syms, goal.self_ty, self_ty)
                             {
                                 let mut synth_name = ChunkSeq::new[u8]();
-                                put_str(inout synth_name, in SYNTH_ASSOC_PREFIX);
+                                put_str(inout synth_name, in ASSOC_STAND_IN);
                                 put_sym(inout synth_name, in sess.ctx.names, self_node.name);
                                 synth_name.push(36);
                                 put_sym(inout synth_name, in sess.ctx.names, trait_row.name);

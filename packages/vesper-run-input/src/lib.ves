@@ -16,8 +16,8 @@
 // text.
 
 use @vesper/check-data::input::{Ctx, put_world};
-use @vesper/check-data::names::{Names, TRACE_EFFECT};
-use @vesper/check-data::types::{TyKind, Types, debug_type};
+use @vesper/check-data::names::{ALLOC_EFFECT, Names, TRACE_EFFECT};
+use @vesper/check-data::types::{EffNode, TyKind, Types, debug_type};
 use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::lowered_run_source;
 use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
@@ -578,6 +578,27 @@ fn is_marker_effect(in l: L, name: u32) -> bool {
         && !l.ctx.names.spells(name, in TRACE_EFFECT.as_bytes())
 }
 
+// The builtin `Alloc` has no operations and the process supplies the heap,
+// so no handler is owed for it. A declaration that gives `Alloc` operations
+// makes it an ordinary effect.
+fn is_heap_effect(in l: L, effect: EffNode) -> bool {
+    effect.n == 0
+        && effect.label == 0
+        && l.ctx.names.spells(effect.name, in ALLOC_EFFECT.as_bytes())
+        && l.ast.effect_decl(l.ast.effect_index(effect.name)).op_count == 0
+}
+
+// What to answer for an effect of the entry that stays unhandled. A function,
+// because a check of a package that depends on this one takes no `Str` result
+// that is a local binding.
+fn unhandled_effects(jit: bool) -> Str {
+    if jit {
+        JIT_ENTRY_EFFECTS
+    } else {
+        ENTRY_UNHANDLED_EFFECTS
+    }
+}
+
 fn entry_error(
     in l: L,
     in entry: Str,
@@ -610,16 +631,14 @@ fn entry_error(
             }
         }
         let row = l.ctx.types.row(f.effects);
-        let unhandled = if jit {
-            JIT_ENTRY_EFFECTS
-        } else {
-            ENTRY_UNHANDLED_EFFECTS
-        };
         if row.tail != 0 {
-            return unhandled;
+            return unhandled_effects(jit);
         }
         for j in 0..w(row.n) {
             let effect = l.ctx.types.effect_at(add(w(row.a), j));
+            if is_heap_effect(in l, effect) {
+                continue;
+            }
             // Nothing handles an effect with no operations.
             if effect.n == 0
                 && ((effect.label == 0 && l.ctx.names.spells_static_capability(effect.name))
@@ -628,14 +647,14 @@ fn entry_error(
                 continue;
             }
             if imports.is_empty() {
-                return unhandled;
+                return unhandled_effects(jit);
             }
             if effect.n != 0
                 || effect.label != 0
                 || !l.ctx.names.has_prefix(effect.name, in FOREIGN_PREFIX.as_bytes())
                 || !l.ast.effect_decl(l.ast.effect_index(effect.name)).linear
             {
-                return JIT_ENTRY_EFFECTS;
+                return unhandled_effects(jit);
             }
             let mut supplied = false;
             for k in 0..imports.len() {
@@ -645,7 +664,7 @@ fn entry_error(
                 }
             }
             if !supplied {
-                return JIT_ENTRY_EFFECTS;
+                return unhandled_effects(jit);
             }
             effects.push(effect.name);
         }

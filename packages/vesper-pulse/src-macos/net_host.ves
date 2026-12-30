@@ -1,0 +1,786 @@
+// Default `Ffi[PulseSys]` handler for `@vesper-std/io::Net` (macOS).
+use @vesper-std/core::pulse::Async;
+use @vesper-std/io::{
+    IoError,
+    Net,
+    ShutdownHow,
+    SocketAddr,
+    TcpListener,
+    TcpStream,
+    UdpSocket,
+    addr_family_v4,
+    addr_family_v6,
+    invalid_input,
+    io_error,
+    read_buffer,
+    read_filled,
+    read_filled_datagram,
+    read_filled_from,
+    socket_addr_v4,
+    tcp_listener_consume,
+    tcp_listener_from_token,
+    tcp_stream_consume,
+    tcp_stream_from_token,
+    timed_out,
+    udp_socket_consume,
+    udp_socket_from_token,
+    would_block,
+};
+use self::HostPulse;
+use self::net_addr::{
+    SOCKADDR_V6_LEN,
+    decode_sockaddr,
+    empty_raw_sockaddr,
+    encode_sockaddr,
+    host_resolve,
+};
+use self::storage_host::{map_macos_errno, os_err_code};
+use self::sys::pulse_sys::{
+    AF_INET,
+    AF_INET6,
+    CLOCK_MONOTONIC,
+    EAGAIN_ERR,
+    EINPROGRESS_ERR,
+    EINTR_ERR,
+    FD_CLOEXEC,
+    F_GETFL,
+    F_SETFD,
+    F_SETFL,
+    IPPROTO_TCP,
+    MSG_DONTWAIT_FLAG,
+    O_NONBLOCK,
+    POLLIN_EV,
+    POLLOUT_EV,
+    PulsePollFd,
+    SOCK_DGRAM,
+    SOCK_STREAM,
+    SOL_SOCKET,
+    SO_ERROR,
+    SO_NOSIGPIPE,
+    SO_REUSEADDR,
+    TCP_NODELAY,
+    Timespec,
+    accept,
+    bind,
+    c_close,
+    clock_gettime,
+    connect,
+    fcntl,
+    getpeername,
+    getsockname,
+    getsockopt,
+    listen,
+    poll,
+    recv,
+    recvfrom,
+    send,
+    sendto,
+    setsockopt,
+    shutdown,
+    socket,
+};
+
+const CLOSED_FD: i32 = -1;
+const DEFAULT_BACKLOG: i32 = 128;
+const INT_OPT_LEN: u32 = 4;
+const SHUT_RD_HOW: i32 = 0;
+const SHUT_WR_HOW: i32 = 1;
+const SHUT_RDWR_HOW: i32 = 2;
+const POLL_STEP_MS: i32 = 5;
+
+fn configure_darwin_socket(fd: i32) eff [HostPulse] {
+    let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if let Result::Ok(flags) = fcntl(fd, F_GETFL, 0) {
+        let _ = fcntl(fd, F_SETFL, widen_i64(flags | O_NONBLOCK));
+    }
+    let one: i32 = 1;
+    let _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, in one, INT_OPT_LEN);
+}
+
+const MS_PER_SECOND: u64 = 1000;
+const NANOS_PER_MS: u64 = 1000000;
+
+fn monotonic_ms() -> u64 eff [HostPulse] {
+    let mut now = Timespec { tv_sec: 0, tv_nsec: 0 };
+    let _ = clock_gettime(CLOCK_MONOTONIC, inout now);
+    wrapping_u64(now.tv_sec) *% MS_PER_SECOND +% wrapping_u64(now.tv_nsec) / NANOS_PER_MS
+}
+
+// Yields until `fd` is ready, or fails with `timed_out` once `limit`
+// milliseconds have passed.
+fn wait_fd_ready_within(fd: i32, events: u16, limit: Option[u64]) -> Result[Unit, IoError]
+    eff [HostPulse, Async] {
+    let start = monotonic_ms();
+    loop {
+        Async::yield_now();
+        let mut pfd = PulsePollFd { fd, events, revents: 0 };
+        match poll(inout pfd, 1, POLL_STEP_MS) {
+            Result::Ok(ready) => {
+                if ready > 0 {
+                    return Result::Ok(());
+                }
+            },
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code != EINTR_ERR {
+                    return Result::Err(map_macos_errno(code));
+                }
+            },
+        }
+        if let Option::Some(ms) = limit {
+            if monotonic_ms() -% start >= ms {
+                return Result::Err(io_error(timed_out(), 0));
+            }
+        }
+    }
+}
+
+fn wait_fd_ready(fd: i32, events: u16) -> Result[Unit, IoError] eff [HostPulse, Async] {
+    wait_fd_ready_within(fd, events, Option::None)
+}
+
+struct PulseNetTable {
+    listeners: ChunkSeq[i32],
+    streams: ChunkSeq[i32],
+    udps: ChunkSeq[i32],
+    // Whether each UDP socket answers `would_block` instead of waiting.
+    udp_nonblocking: ChunkSeq[bool],
+}
+
+fn net_table_new() -> PulseNetTable {
+    PulseNetTable {
+        listeners: ChunkSeq::new[i32](),
+        streams: ChunkSeq::new[i32](),
+        udps: ChunkSeq::new[i32](),
+        udp_nonblocking: ChunkSeq::new[bool](),
+    }
+}
+
+fn close_fd_quiet(fd: i32) eff [HostPulse] {
+    if fd >= 0 {
+        let _ = c_close(fd);
+    }
+}
+
+fn net_table_close_all(sink table: PulseNetTable) eff [HostPulse] {
+    let PulseNetTable { listeners, streams, udps, udp_nonblocking: _nonblocking } = table;
+    for i in 0..listeners.len() {
+        close_fd_quiet(listeners.try_get(i).unwrap_or(CLOSED_FD));
+    }
+    for i in 0..streams.len() {
+        close_fd_quiet(streams.try_get(i).unwrap_or(CLOSED_FD));
+    }
+    for i in 0..udps.len() {
+        close_fd_quiet(udps.try_get(i).unwrap_or(CLOSED_FD));
+    }
+}
+
+fn open_nb_socket(addr: SocketAddr, kind: i32) -> Result[i32, IoError] eff [HostPulse] {
+    let domain = if addr.family == addr_family_v6() {
+        AF_INET6
+    } else if addr.family == addr_family_v4() {
+        AF_INET
+    } else {
+        return Result::Err(io_error(invalid_input(), 0));
+    };
+    match socket(domain, kind, 0) {
+        Result::Ok(fd) => {
+            configure_darwin_socket(fd);
+            Result::Ok(fd)
+        },
+        Result::Err(e) => Result::Err(map_macos_errno(os_err_code(e))),
+    }
+}
+
+fn query_fd_addr(fd: i32, peer: bool) -> Result[SocketAddr, IoError] eff [HostPulse] {
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let mut raw = empty_raw_sockaddr();
+    let mut len: u32 = SOCKADDR_V6_LEN;
+    let res = if peer {
+        getpeername(fd, inout raw, inout len)
+    } else {
+        getsockname(fd, inout raw, inout len)
+    };
+    match res {
+        Result::Ok(_) => match decode_sockaddr(in raw) {
+            Option::Some(a) => Result::Ok(a),
+            Option::None => Result::Err(io_error(invalid_input(), 0)),
+        },
+        Result::Err(e) => Result::Err(map_macos_errno(os_err_code(e))),
+    }
+}
+
+fn host_tcp_bind(inout table: PulseNetTable, addr: SocketAddr) -> Result[TcpListener, IoError]
+    eff [HostPulse] {
+    let fd = match open_nb_socket(addr, SOCK_STREAM) {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let one: i32 = 1;
+    let _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, in one, INT_OPT_LEN);
+    let (raw, raw_len) = encode_sockaddr(addr);
+    match bind(fd, in raw, raw_len) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            close_fd_quiet(fd);
+            return Result::Err(map_macos_errno(os_err_code(e)));
+        },
+    }
+    match listen(fd, DEFAULT_BACKLOG) {
+        Result::Ok(_) => {
+            let token = table.listeners.len();
+            table.listeners.push(fd);
+            Result::Ok(tcp_listener_from_token(token))
+        },
+        Result::Err(e) => {
+            close_fd_quiet(fd);
+            Result::Err(map_macos_errno(os_err_code(e)))
+        },
+    }
+}
+
+fn host_tcp_accept(
+    inout table: PulseNetTable,
+    listener: u64,
+) -> Result[(TcpStream, SocketAddr), IoError] eff [HostPulse, Async] {
+    let lfd = table.listeners.try_get(listener).unwrap_or(CLOSED_FD);
+    if lfd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    loop {
+        let mut raw = empty_raw_sockaddr();
+        let mut len: u32 = SOCKADDR_V6_LEN;
+        match accept(lfd, inout raw, inout len) {
+            Result::Ok(cfd) => {
+                configure_darwin_socket(cfd);
+                let peer = decode_sockaddr(in raw).unwrap_or(socket_addr_v4(0, 0, 0, 0, 0));
+                let token = table.streams.len();
+                table.streams.push(cfd);
+                return Result::Ok((tcp_stream_from_token(token), peer));
+            },
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code == EINTR_ERR {
+                    continue;
+                }
+                if code == EAGAIN_ERR {
+                    match wait_fd_ready(lfd, POLLIN_EV) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => return Result::Err(we),
+                    }
+                }
+                return Result::Err(map_macos_errno(code));
+            },
+        }
+    }
+}
+
+fn host_tcp_connect(
+    inout table: PulseNetTable,
+    addr: SocketAddr,
+    limit: Option[u64],
+) -> Result[TcpStream, IoError] eff [HostPulse, Async] {
+    let fd = match open_nb_socket(addr, SOCK_STREAM) {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let (raw, raw_len) = encode_sockaddr(addr);
+    match connect(fd, in raw, raw_len) {
+        Result::Ok(_) => {
+            let token = table.streams.len();
+            table.streams.push(fd);
+            return Result::Ok(tcp_stream_from_token(token));
+        },
+        Result::Err(e) => {
+            let code = os_err_code(e);
+            if code != EINPROGRESS_ERR && code != EINTR_ERR {
+                close_fd_quiet(fd);
+                return Result::Err(map_macos_errno(code));
+            }
+        },
+    }
+    match wait_fd_ready_within(fd, POLLOUT_EV, limit) {
+        Result::Ok(_) => {},
+        Result::Err(we) => {
+            close_fd_quiet(fd);
+            return Result::Err(we);
+        },
+    }
+    let mut so_err: i32 = 0;
+    let mut opt_len: u32 = INT_OPT_LEN;
+    match getsockopt(fd, SOL_SOCKET, SO_ERROR, inout so_err, inout opt_len) {
+        Result::Ok(_) => {
+            if so_err != 0 {
+                close_fd_quiet(fd);
+                return Result::Err(map_macos_errno(wrapping_u32(so_err)));
+            }
+            let token = table.streams.len();
+            table.streams.push(fd);
+            Result::Ok(tcp_stream_from_token(token))
+        },
+        Result::Err(e) => {
+            close_fd_quiet(fd);
+            Result::Err(map_macos_errno(os_err_code(e)))
+        },
+    }
+}
+
+fn host_socket_read(fd: i32, inout dst: Slice[u8]) -> Result[u64, IoError] eff [HostPulse, Async] {
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if dst.is_empty() {
+        return Result::Ok(0);
+    }
+    loop {
+        match recv(fd, inout dst, MSG_DONTWAIT_FLAG) {
+            Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code == EINTR_ERR {
+                    continue;
+                }
+                if code == EAGAIN_ERR {
+                    match wait_fd_ready(fd, POLLIN_EV) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => return Result::Err(we),
+                    }
+                }
+                return Result::Err(map_macos_errno(code));
+            },
+        }
+    }
+}
+
+fn host_socket_write(fd: i32, in src: Slice[u8]) -> Result[u64, IoError] eff [HostPulse, Async] {
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    if src.is_empty() {
+        return Result::Ok(0);
+    }
+    socket_send(fd, in src)
+}
+
+// One `send`, of no bytes too: a datagram may be empty.
+fn socket_send(fd: i32, in src: Slice[u8]) -> Result[u64, IoError] eff [HostPulse, Async] {
+    loop {
+        match send(fd, in src, MSG_DONTWAIT_FLAG) {
+            Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code == EINTR_ERR {
+                    continue;
+                }
+                if code == EAGAIN_ERR {
+                    match wait_fd_ready(fd, POLLOUT_EV) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => return Result::Err(we),
+                    }
+                }
+                return Result::Err(map_macos_errno(code));
+            },
+        }
+    }
+}
+
+fn host_udp_bind(inout table: PulseNetTable, addr: SocketAddr) -> Result[UdpSocket, IoError]
+    eff [HostPulse] {
+    let fd = match open_nb_socket(addr, SOCK_DGRAM) {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let (raw, raw_len) = encode_sockaddr(addr);
+    match bind(fd, in raw, raw_len) {
+        Result::Ok(_) => {
+            let token = table.udps.len();
+            table.udps.push(fd);
+            table.udp_nonblocking.push(false);
+            Result::Ok(udp_socket_from_token(token))
+        },
+        Result::Err(e) => {
+            close_fd_quiet(fd);
+            Result::Err(map_macos_errno(os_err_code(e)))
+        },
+    }
+}
+
+fn host_udp_send_to(fd: i32, in src: Slice[u8], target: SocketAddr) -> Result[u64, IoError]
+    eff [HostPulse, Async] {
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let (raw, raw_len) = encode_sockaddr(target);
+    loop {
+        match sendto(fd, in src, MSG_DONTWAIT_FLAG, in raw, raw_len) {
+            Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code == EINTR_ERR {
+                    continue;
+                }
+                if code == EAGAIN_ERR {
+                    match wait_fd_ready(fd, POLLOUT_EV) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => return Result::Err(we),
+                    }
+                }
+                return Result::Err(map_macos_errno(code));
+            },
+        }
+    }
+}
+
+fn host_udp_recv_from(fd: i32, inout dst: Slice[u8]) -> Result[(u64, SocketAddr), IoError]
+    eff [HostPulse, Async] {
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    loop {
+        let mut raw = empty_raw_sockaddr();
+        let mut len: u32 = SOCKADDR_V6_LEN;
+        match recvfrom(fd, inout dst, MSG_DONTWAIT_FLAG, inout raw, inout len) {
+            Result::Ok(n) => {
+                let from = decode_sockaddr(in raw).unwrap_or(socket_addr_v4(0, 0, 0, 0, 0));
+                return Result::Ok((wrapping_u64(n), from));
+            },
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code == EINTR_ERR {
+                    continue;
+                }
+                if code == EAGAIN_ERR {
+                    match wait_fd_ready(fd, POLLIN_EV) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => return Result::Err(we),
+                    }
+                }
+                return Result::Err(map_macos_errno(code));
+            },
+        }
+    }
+}
+
+const MAX_POLL_I32_MS: i64 = 2147483647;
+
+// The milliseconds still to pass of a `limit_ms` wait that began at `started`.
+fn wait_left(started: u64, limit_ms: i64) -> i32 eff [HostPulse] {
+    let elapsed = monotonic_ms() -% started;
+    let limit = wrapping_u64(limit_ms);
+    if elapsed >= limit {
+        0
+    } else {
+        wrapping_i32(limit -% elapsed)
+    }
+}
+
+// Whether `fd` becomes ready within `timeout_ms`, or ever when it is negative.
+fn poll_fd_timeout(fd: i32, events: u16, timeout_ms: i64) -> Result[bool, IoError] eff [HostPulse] {
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    let capped = if timeout_ms > MAX_POLL_I32_MS {
+        MAX_POLL_I32_MS
+    } else {
+        timeout_ms
+    };
+    let started = monotonic_ms();
+    let mut wait = if capped < 0 { -1 } else { wrapping_i32(capped) };
+    loop {
+        let mut pfd = PulsePollFd { fd, events, revents: 0 };
+        match poll(inout pfd, 1, wait) {
+            Result::Ok(ready) => return Result::Ok(ready > 0),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code != EINTR_ERR {
+                    return Result::Err(map_macos_errno(code));
+                }
+                if capped > 0 {
+                    wait = wait_left(started, capped);
+                }
+            },
+        }
+    }
+}
+
+// No UDP datagram is longer.
+const MAX_DATAGRAM_BYTES: u64 = 65535;
+
+fn host_udp_recv_datagram(fd: i32, inout dst: Slice[u8]) -> Result[(u64, bool, SocketAddr), IoError]
+    eff [HostPulse, Async] {
+    if fd < 0 {
+        return Result::Err(io_error(invalid_input(), 0));
+    }
+    // `recvfrom` answers only what it copied, so take the datagram whole.
+    let mut whole = ChunkSeq::new[u8]();
+    whole.resize(MAX_DATAGRAM_BYTES, 0);
+    loop {
+        let mut raw = empty_raw_sockaddr();
+        let mut len: u32 = SOCKADDR_V6_LEN;
+        match recvfrom(fd, inout whole.as_slice_mut(), 0, inout raw, inout len) {
+            Result::Ok(n) => {
+                let total = wrapping_u64(n);
+                let kept = if total < dst.len() { total } else { dst.len() };
+                for i in 0..kept {
+                    let _ = dst.try_set(i, whole.try_get(i).unwrap_or(0));
+                }
+                let from = decode_sockaddr(in raw).unwrap_or(socket_addr_v4(0, 0, 0, 0, 0));
+                return Result::Ok((total, total > dst.len(), from));
+            },
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code == EINTR_ERR {
+                    continue;
+                }
+                if code == EAGAIN_ERR {
+                    match wait_fd_ready(fd, POLLIN_EV) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => return Result::Err(we),
+                    }
+                }
+                return Result::Err(map_macos_errno(code));
+            },
+        }
+    }
+}
+
+// The addresses of `host`, which must be UTF-8.
+fn resolve_named(in host: Slice[u8], port: u16) -> Result[ChunkSeq[SocketAddr], IoError]
+    eff [HostPulse] {
+    match String::from_utf8(in host) {
+        Option::Some(name) => host_resolve(in name.as_str(), port),
+        Option::None => Result::Err(io_error(invalid_input(), 0)),
+    }
+}
+
+// Whether a nonblocking socket has nothing to receive.
+fn nothing_waits(in table: PulseNetTable, sock: u64, fd: i32) -> bool eff [HostPulse] {
+    if !table.udp_nonblocking.try_get(sock).unwrap_or(false) {
+        return false;
+    }
+    match poll_fd_timeout(fd, POLLIN_EV, 0) {
+        Result::Ok(ready) => !ready,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn with_pulse_net[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Net, e],
+) -> T eff [HostPulse, Async, e] {
+    handle Net state table = net_table_new() in {
+        task()
+    } with {
+        return (value, table) => {
+            net_table_close_all(sink table);
+            value
+        },
+        resolve(host, port, table, resume) =>
+            resume(resolve_named(in host.as_slice(), port), sink table),
+        tcp_bind(addr, table, resume) => {
+            let mut next = table;
+            let res = host_tcp_bind(inout next, addr);
+            resume(sink res, sink next)
+        },
+        tcp_local_addr(listener, table, resume) => {
+            let fd = table.listeners.try_get(listener).unwrap_or(CLOSED_FD);
+            resume(query_fd_addr(fd, false), sink table)
+        },
+        tcp_accept_timeout(listener, ms, table, resume) => {
+            let mut next = table;
+            let lfd = next.listeners.try_get(listener).unwrap_or(CLOSED_FD);
+            let res = match poll_fd_timeout(lfd, POLLIN_EV, ms) {
+                Result::Ok(true) => match host_tcp_accept(inout next, listener) {
+                    Result::Ok(p) => Result::Ok(Option::Some(p)),
+                    Result::Err(e) => Result::Err(e)
+                },
+                Result::Ok(false) => Result::Ok(Option::None),
+                Result::Err(e) => Result::Err(e),
+            };
+            resume(sink res, sink next)
+        },
+        tcp_accept(listener, table, resume) => {
+            let mut next = table;
+            let res = host_tcp_accept(inout next, listener);
+            resume(sink res, sink next)
+        },
+        tcp_close_listener(listener, table, resume) => {
+            let mut next = table;
+            let slot = tcp_listener_consume(sink listener);
+            close_fd_quiet(next.listeners.try_get(slot).unwrap_or(CLOSED_FD));
+            let _ = next.listeners.try_set(slot, CLOSED_FD);
+            resume((), sink next)
+        },
+        tcp_connect_timeout(addr, ms, table, resume) => {
+            let mut next = table;
+            let res = host_tcp_connect(inout next, addr, Option::Some(ms));
+            resume(sink res, sink next)
+        },
+        tcp_listener_poll_readable(listener, ms, table, resume) => {
+            let fd = table.listeners.try_get(listener).unwrap_or(CLOSED_FD);
+            resume(poll_fd_timeout(fd, POLLIN_EV, ms), sink table)
+        },
+        tcp_poll_readable(stream, ms, table, resume) => {
+            let fd = table.streams.try_get(stream).unwrap_or(CLOSED_FD);
+            resume(poll_fd_timeout(fd, POLLIN_EV, ms), sink table)
+        },
+        tcp_poll_writable(stream, ms, table, resume) => {
+            let fd = table.streams.try_get(stream).unwrap_or(CLOSED_FD);
+            resume(poll_fd_timeout(fd, POLLOUT_EV, ms), sink table)
+        },
+        tcp_connect(addr, table, resume) => {
+            let mut next = table;
+            let res = host_tcp_connect(inout next, addr, Option::None);
+            resume(sink res, sink next)
+        },
+        tcp_stream_local_addr(stream, table, resume) => {
+            let fd = table.streams.try_get(stream).unwrap_or(CLOSED_FD);
+            resume(query_fd_addr(fd, false), sink table)
+        },
+        tcp_stream_peer_addr(stream, table, resume) => {
+            let fd = table.streams.try_get(stream).unwrap_or(CLOSED_FD);
+            resume(query_fd_addr(fd, true), sink table)
+        },
+        tcp_read(stream, max, table, resume) => {
+            let mut buf = read_buffer(max);
+            let fd = table.streams.try_get(stream).unwrap_or(CLOSED_FD);
+            let res = host_socket_read(fd, inout buf.as_slice_mut());
+            resume(sink read_filled(sink buf, res), sink table)
+        },
+        tcp_write(stream, src, table, resume) => {
+            let fd = table.streams.try_get(stream).unwrap_or(CLOSED_FD);
+            resume(host_socket_write(fd, in src.as_slice()), sink table)
+        },
+        tcp_set_nodelay(stream, nodelay, table, resume) => {
+            let fd = table.streams.try_get(stream).unwrap_or(CLOSED_FD);
+            let val: i32 = if nodelay { 1 } else { 0 };
+            let res = if fd < 0 {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                match setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, in val, INT_OPT_LEN) {
+                    Result::Ok(_) => Result::Ok(()),
+                    Result::Err(e) => Result::Err(map_macos_errno(os_err_code(e))),
+                }
+            };
+            resume(res, sink table)
+        },
+        tcp_shutdown(stream, how, table, resume) => {
+            let fd = table.streams.try_get(stream).unwrap_or(CLOSED_FD);
+            let mode = match how {
+                ShutdownHow::ShutdownRead => SHUT_RD_HOW,
+                ShutdownHow::ShutdownWrite => SHUT_WR_HOW,
+                ShutdownHow::ShutdownBoth => SHUT_RDWR_HOW,
+            };
+            let res = if fd < 0 {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                match shutdown(fd, mode) {
+                    Result::Ok(_) => Result::Ok(()),
+                    Result::Err(e) => Result::Err(map_macos_errno(os_err_code(e))),
+                }
+            };
+            resume(res, sink table)
+        },
+        tcp_close(stream, table, resume) => {
+            let mut next = table;
+            let slot = tcp_stream_consume(sink stream);
+            close_fd_quiet(next.streams.try_get(slot).unwrap_or(CLOSED_FD));
+            let _ = next.streams.try_set(slot, CLOSED_FD);
+            resume((), sink next)
+        },
+        udp_bind(addr, table, resume) => {
+            let mut next = table;
+            let res = host_udp_bind(inout next, addr);
+            resume(sink res, sink next)
+        },
+        udp_local_addr(sock, table, resume) => {
+            let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
+            resume(query_fd_addr(fd, false), sink table)
+        },
+        udp_connect(sock, peer, table, resume) => {
+            let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
+            let (raw, raw_len) = encode_sockaddr(peer);
+            let res = if fd < 0 {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                match connect(fd, in raw, raw_len) {
+                    Result::Ok(_) => Result::Ok(()),
+                    Result::Err(e) => Result::Err(map_macos_errno(os_err_code(e))),
+                }
+            };
+            resume(res, sink table)
+        },
+        udp_send_to(sock, src, target, table, resume) => {
+            let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
+            resume(host_udp_send_to(fd, in src.as_slice(), target), sink table)
+        },
+        udp_set_nonblocking(sock, nonblocking, table, resume) => {
+            let mut next = table;
+            let _ = next.udp_nonblocking.try_set(sock, nonblocking);
+            resume(Result::Ok(()), sink next)
+        },
+        udp_recv_datagram(sock, max, table, resume) => {
+            let mut buf = read_buffer(max);
+            let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
+            let res = if nothing_waits(in table, sock, fd) {
+                Result::Err(io_error(would_block(), 0))
+            } else {
+                host_udp_recv_datagram(fd, inout buf.as_slice_mut())
+            };
+            resume(sink read_filled_datagram(sink buf, res), sink table)
+        },
+        udp_recv_from(sock, max, table, resume) => {
+            let mut buf = read_buffer(max);
+            let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
+            let res = if nothing_waits(in table, sock, fd) {
+                Result::Err(io_error(would_block(), 0))
+            } else {
+                host_udp_recv_from(fd, inout buf.as_slice_mut())
+            };
+            resume(sink read_filled_from(sink buf, res), sink table)
+        },
+        udp_send(sock, src, table, resume) => {
+            let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
+            let res = if fd < 0 {
+                Result::Err(io_error(invalid_input(), 0))
+            } else {
+                socket_send(fd, in src.as_slice())
+            };
+            resume(res, sink table)
+        },
+        udp_recv(sock, max, table, resume) => {
+            let mut buf = read_buffer(max);
+            let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
+            let res = if nothing_waits(in table, sock, fd) {
+                Result::Err(io_error(would_block(), 0))
+            } else {
+                // A datagram is taken even into an empty buffer, which a
+                // stream read would answer without receiving.
+                match host_udp_recv_from(fd, inout buf.as_slice_mut()) {
+                    Result::Ok((n, _)) => Result::Ok(n),
+                    Result::Err(e) => Result::Err(e),
+                }
+            };
+            resume(sink read_filled(sink buf, res), sink table)
+        },
+        udp_close(sock, table, resume) => {
+            let mut next = table;
+            let slot = udp_socket_consume(sink sock);
+            close_fd_quiet(next.udps.try_get(slot).unwrap_or(CLOSED_FD));
+            let _ = next.udps.try_set(slot, CLOSED_FD);
+            resume((), sink next)
+        },
+    }
+}
+
+pub fn with_blocking_pulse_net[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Net, e],
+) -> T eff [HostPulse, e] {
+    handle Async in {
+        with_pulse_net(inout task)
+    } with {
+        return value => value,
+        yield_now(resume) => resume(()),
+    }
+}

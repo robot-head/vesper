@@ -4,6 +4,7 @@
 // Host `.vsys` handlers live in `@vesper-std/fs`, `@vesper-std/env`,
 // `@vesper-std/process`, `@vesper/pulse`, and `@vesper/quarry-os`.
 
+pub use self::buffers::{read_buffer, read_filled, read_filled_datagram, read_filled_from};
 pub use self::env::{
     Env,
     MemoryEnv,
@@ -306,6 +307,7 @@ pub use self::storage::{
 };
 pub use self::wide::wide_path;
 
+@allow(adhoc_sentinel_protocol, reason = "error kind code")
 const KIND_NOT_FOUND: u32 = 1;
 const KIND_PERMISSION_DENIED: u32 = 2;
 const KIND_ALREADY_EXISTS: u32 = 3;
@@ -320,6 +322,7 @@ const KIND_UNSUPPORTED: u32 = 11;
 const KIND_OUT_OF_MEMORY: u32 = 12;
 const KIND_OTHER: u32 = 13;
 const KIND_BROKEN_PIPE: u32 = 14;
+@allow(adhoc_sentinel_protocol, reason = "error kind code")
 const KIND_PROGRAM_NOT_FOUND: u32 = 15;
 const KIND_WOULD_BLOCK: u32 = 16;
 const KIND_TIMED_OUT: u32 = 17;
@@ -352,6 +355,7 @@ pub copy struct IoError {
 
 impl Eq for IoError {}
 
+@allow(adhoc_sentinel_protocol, reason = "error kind code")
 pub fn not_found() -> u32 { KIND_NOT_FOUND }
 
 pub fn permission_denied() -> u32 {
@@ -386,6 +390,7 @@ pub fn other() -> u32 { KIND_OTHER }
 
 pub fn broken_pipe() -> u32 { KIND_BROKEN_PIPE }
 
+@allow(adhoc_sentinel_protocol, reason = "error kind code")
 pub fn program_not_found() -> u32 {
     KIND_PROGRAM_NOT_FOUND
 }
@@ -589,15 +594,7 @@ pub fn copy_bytes(in src: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 pub fn eq_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 test {
@@ -922,5 +919,132 @@ test {
             },
         );
         ok
+    }
+
+    fn two_truncating_writers() -> bool eff [Fs, Fail[IoError]] {
+        let mut first = match Fs::open_writer(
+            copy_bytes(in "/w".as_bytes()),
+            WriteOpenMode::OpenTruncate,
+        ) {
+            Result::Ok(w) => w,
+            Result::Err(e) => return Fail::raise(e),
+        };
+        let mut second = match Fs::open_writer(
+            copy_bytes(in "/w".as_bytes()),
+            WriteOpenMode::OpenTruncate,
+        ) {
+            Result::Ok(w) => w,
+            Result::Err(e) => {
+                let _ = Fs::close_writer(sink first);
+                return Fail::raise(e);
+            },
+        };
+        let _ = Fs::write_all(file_writer_token(in first), copy_bytes(in "aa".as_bytes()));
+        let _ = Fs::write_all(file_writer_token(in second), copy_bytes(in "b".as_bytes()));
+        let _ = Fs::close_writer(sink first);
+        let _ = Fs::close_writer(sink second);
+        true
+    }
+
+    fn test_memory_fs_writers_keep_their_own_offset() -> bool {
+        let (ok, after) = with_memory_fs(
+            sink memory_fs_new(),
+            || {
+                handle Fail[IoError] in {
+                    two_truncating_writers()
+                } with {
+                    return v => v,
+                    raise(_, _) => false,
+                }
+            },
+        );
+        let bytes_ok = match memory_fs_file_bytes(in after, in "/w") {
+            Option::Some(b) => eq_bytes(in b.as_slice(), in "ba".as_bytes()),
+            Option::None => false,
+        };
+        ok && bytes_ok
+    }
+
+    fn empty_write_past_truncation() -> bool eff [Fs, Fail[IoError]] {
+        let mut first = match Fs::open_writer(
+            copy_bytes(in "/e".as_bytes()),
+            WriteOpenMode::OpenTruncate,
+        ) {
+            Result::Ok(w) => w,
+            Result::Err(e) => return Fail::raise(e),
+        };
+        let _ = Fs::write_all(file_writer_token(in first), copy_bytes(in "aa".as_bytes()));
+        let mut second = match Fs::open_writer(
+            copy_bytes(in "/e".as_bytes()),
+            WriteOpenMode::OpenTruncate,
+        ) {
+            Result::Ok(w) => w,
+            Result::Err(e) => {
+                let _ = Fs::close_writer(sink first);
+                return Fail::raise(e);
+            },
+        };
+        let _ = Fs::write_all(file_writer_token(in first), copy_bytes(in "".as_bytes()));
+        let _ = Fs::close_writer(sink first);
+        let _ = Fs::close_writer(sink second);
+        true
+    }
+
+    fn test_memory_fs_empty_write_keeps_truncation() -> bool {
+        let (ok, after) = with_memory_fs(
+            sink memory_fs_new(),
+            || {
+                handle Fail[IoError] in {
+                    empty_write_past_truncation()
+                } with {
+                    return v => v,
+                    raise(_, _) => false,
+                }
+            },
+        );
+        let empty = match memory_fs_file_bytes(in after, in "/e") {
+            Option::Some(b) => b.is_empty(),
+            Option::None => false,
+        };
+        ok && empty
+    }
+
+    fn read_after_remove() -> bool eff [Storage, Fail[IoError]] {
+        let mut f = match storage_open(in "/db/gone".as_bytes(), storage_open_rw_create()) {
+            Result::Ok(f) => f,
+            Result::Err(e) => return Fail::raise(e),
+        };
+        storage_write_all_at(inout f, 0, in "kept".as_bytes());
+        let _ = storage_remove_entry(in "/db/gone".as_bytes());
+        let _ = storage_sync_data(inout f);
+        let mut buf = ChunkSeq::new[u8]();
+        buf.resize(4, 0);
+        let read = storage_read_at(inout f, 0, inout buf.as_slice_mut());
+        let _ = Storage::close(sink f);
+        match read {
+            Result::Ok(n) => n == 4 && eq_bytes(in buf.as_slice(), in "kept".as_bytes()),
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_memory_storage_keeps_removed_file_for_open_handle() -> bool {
+        let (ok, stored) = with_memory_storage(
+            sink memory_storage_new(),
+            || {
+                handle Fail[IoError] in {
+                    read_after_remove()
+                } with {
+                    return v => v,
+                    raise(_, _) => false,
+                }
+            },
+        );
+        let mut after = stored;
+        memory_storage_simulate_crash(inout after);
+        let stays_gone = match memory_storage_durable_bytes(in after, in "/db/gone") {
+            Option::Some(_) => false,
+            Option::None => true,
+        };
+        ok && stays_gone
     }
 }

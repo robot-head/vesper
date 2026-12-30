@@ -1,0 +1,178 @@
+// The reuse pass names a consumed Box by its Bind result and the
+// preorder index of the Box in that pattern. Joins name fresh results.
+use @vesper/check-data::names::Names;
+use @vesper/check-data::util::{add, inc, push_decimal};
+use @vesper/check-data::world::set_by_symbol;
+use super::{FnRow, Program};
+use super::codes::{Op, PoolKind};
+
+pub const CALL_SLOT_WORDS: u64 = 5;
+pub const FORWARD_SLOT: u64 = 0;
+pub const REUSE_SLOT: u64 = 1;
+pub const CALL_BIND: u64 = 2;
+pub const CALL_INDEX: u64 = 3;
+pub const BOX_IN_CALLER: Str = "BoxNewInCaller";
+pub const BOX_NEW: Str = "BoxNew";
+// The scalar planner and emitter exchange one instruction at a join.
+// A destination precedes the ordinary call or constructor payload. A
+// fresh caller allocation also carries its size.
+pub const INST_BOX_JOIN: u64 = 178;
+pub const RUNTIME_CALLER: u64 = 64;
+pub const BOX_DESTINATION: u64 = 281474976710656;
+pub const JOIN_GROUP_WORDS: u64 = 2;
+pub const JOIN_COUNT: u64 = 2;
+pub const JOIN_HEAD_WORDS: u64 = 3;
+pub const JOIN_INDEX: u64 = 2;
+pub const JOIN_SOURCE_WORDS: u64 = 3;
+pub const REUSE_PREFIX: Str = "BoxReuse { bind_dest: ";
+const REUSE_INDEX: Str = ", slot_index: ";
+const REUSE_SIZE: Str = ", size: ";
+const REUSE_END: Str = " }";
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL_RADIX: u64 = 10;
+const MAX_WORD: u64 = 18446744073709551615;
+
+pub copy struct BoxCredit {
+    bind: u64,
+    index: u64,
+}
+
+pub copy enum BoxDestination {
+    FreshCell,
+    ForwardCell,
+    ReuseCellAt(BoxCredit),
+    InvalidCell,
+}
+
+// The first section of the function trailer maps call results to the
+// destination proved by reuse. Ordinary calls have no such entry.
+pub fn call_destination(in p: Program, f: FnRow, dest: u64) -> BoxDestination {
+    if f.tn == 0 {
+        return BoxDestination::FreshCell;
+    }
+    if f.ta >= p.ops.len()
+        || f.tn > p.ops.len() -% f.ta
+        || p.op(f.ta) > (f.tn -% 1) / CALL_SLOT_WORDS
+    {
+        return BoxDestination::InvalidCell;
+    }
+    for i in 0..p.op(f.ta) {
+        let at = add(inc(f.ta), i *% CALL_SLOT_WORDS);
+        if p.op(at) == dest {
+            return match p.op(inc(at)) {
+                FORWARD_SLOT => BoxDestination::ForwardCell,
+                REUSE_SLOT => BoxDestination::ReuseCellAt(BoxCredit {
+                    bind: p.op(add(at, CALL_BIND)),
+                    index: p.op(add(at, CALL_INDEX)),
+                }),
+                _ => BoxDestination::InvalidCell,
+            };
+        }
+    }
+    BoxDestination::FreshCell
+}
+
+fn part(in names: Names, label: u32, inout pos: u64, in expected: Str) -> bool {
+    let bytes = expected.as_bytes();
+    for i in 0..bytes.len() {
+        if pos >= names.size(label) || bytes.try_get(i) != Option::Some(names.byte(label, pos)) {
+            return false;
+        }
+        pos = inc(pos);
+    }
+    true
+}
+
+fn number(in names: Names, label: u32, inout pos: u64, inout value: u64) -> bool {
+    let start = pos;
+    value = 0;
+    while pos < names.size(label) {
+        let digit = names.byte(label, pos);
+        if digit < DIGIT_ZERO || digit > DIGIT_NINE {
+            break;
+        }
+        let n = widen_u64(digit -% DIGIT_ZERO);
+        if value > (MAX_WORD -% n) / DECIMAL_RADIX {
+            return false;
+        }
+        value = add(value *% DECIMAL_RADIX, n);
+        pos = inc(pos);
+    }
+    start != pos
+}
+
+// The label is also part of the text and JSON representations of Place IR.
+pub fn reuse_label(inout names: Names, credit: BoxCredit, size: u64) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in REUSE_PREFIX.as_bytes());
+    push_decimal(inout text, credit.bind);
+    text.extend(in REUSE_INDEX.as_bytes());
+    push_decimal(inout text, credit.index);
+    text.extend(in REUSE_SIZE.as_bytes());
+    push_decimal(inout text, size);
+    text.extend(in REUSE_END.as_bytes());
+    names.intern(in text.as_slice())
+}
+
+pub fn box_credit(in names: Names, label: u32) -> Option[BoxCredit] {
+    let mut pos: u64 = 0;
+    let mut bind: u64 = 0;
+    let mut index: u64 = 0;
+    let mut size: u64 = 0;
+    if part(in names, label, inout pos, in REUSE_PREFIX)
+        && number(in names, label, inout pos, inout bind)
+        && part(in names, label, inout pos, in REUSE_INDEX)
+        && number(in names, label, inout pos, inout index)
+        && part(in names, label, inout pos, in REUSE_SIZE)
+        && number(in names, label, inout pos, inout size)
+        && part(in names, label, inout pos, in REUSE_END)
+        && pos == names.size(label)
+    {
+        return Option::Some(BoxCredit { bind, index });
+    }
+    Option::None
+}
+
+// A caller destination is a hidden pointer argument of the
+// concrete function. Include functions that forward it along a tail call.
+pub fn box_callers(in p: Program, in names: Names) -> ChunkSeq[u32] {
+    let mut table = ChunkSeq::new[u32]();
+    let mut active = false;
+    for i in 0..p.pool.len() {
+        let row = p.pool_row(i);
+        if (row.kind == PoolKind::MakeFip || row.kind == PoolKind::Fip)
+            && names.spells(row.label, in BOX_IN_CALLER.as_bytes())
+        {
+            active = true;
+            break;
+        }
+    }
+    if !active {
+        return table;
+    }
+    for fi in 0..p.fn_count() {
+        let f = p.function(fi);
+        if f.tn != 0 {
+            for i in 0..p.op(f.ta) {
+                let slot = add(inc(f.ta), i *% CALL_SLOT_WORDS);
+                if p.op(inc(slot)) == FORWARD_SLOT {
+                    set_by_symbol(inout table, f.name, 1);
+                }
+            }
+        }
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            for at in b.i0..add(b.i0, b.ic) {
+                let i = p.inst(at);
+                if i.op == Op::Fip {
+                    let label = p.pool_row(p.op(i.a)).label;
+                    if names.spells(label, in BOX_IN_CALLER.as_bytes()) {
+                        set_by_symbol(inout table, f.name, 1);
+                    }
+                }
+            }
+        }
+    }
+    table
+}

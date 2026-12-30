@@ -1,0 +1,88 @@
+// The assembler computes all offsets and applies all relocations before the
+// first page is installed. A mapping belongs to one evaluation. Its pages
+// are writable while copying and executable only after the copy is complete.
+use @vesper/ffi::c_str;
+use @vesper/vasm::{TARGET_AAPCS64, TARGET_SYSV};
+use @vesper/vasm::image::Image;
+use self::sys::os::{
+    DARWIN,
+    HOST_ARM,
+    MAP_ANONYMOUS,
+    RTLD_DEFAULT,
+    cache_function,
+    mmap,
+    mprotect,
+    munmap,
+    write_bytes,
+};
+
+const MAP_PRIVATE: i32 = 2;
+@allow(adhoc_sentinel_protocol, reason = "the descriptor mmap takes for an anonymous mapping")
+const NO_FILE: i32 = -1;
+const MAP_FAILED: u64 = 18446744073709551615;
+const READ_WRITE: i32 = 3;
+const READ_EXECUTE: i32 = 5;
+const CLEAR_LINUX: Str = "__clear_cache";
+const CLEAR_DARWIN: Str = "sys_icache_invalidate";
+
+pub struct Mapping {
+    address: u64,
+    length: u64,
+    pub base: u64,
+}
+
+pub fn host_target() -> u64 {
+    if HOST_ARM == 0 {
+        TARGET_SYSV
+    } else {
+        TARGET_AAPCS64
+    }
+}
+
+fn synchronize(base: u64, size: u64) -> bool eff [Ffi[RunHost]] {
+    if HOST_ARM == 0 {
+        return true;
+    }
+    let function = if DARWIN == 0 {
+        CLEAR_LINUX
+    } else {
+        CLEAR_DARWIN
+    };
+    let Option::Some(name) = c_str(in function.as_bytes()) else {
+        return false;
+    };
+    let Option::Some(flush) = cache_function(RTLD_DEFAULT, in name) else {
+        return false;
+    };
+    let limit = if DARWIN == 0 { base +% size } else { size };
+    flush.call(base, limit);
+    true
+}
+
+pub fn release(in mapping: Mapping) eff [Ffi[RunHost]] {
+    let _ = munmap(mapping.address, mapping.length);
+}
+
+@allow(adhoc_sentinel_protocol, reason = "MAP_FAILED is mmap's failure value")
+pub fn install(in image: Image) -> Option[Mapping] eff [Ffi[RunHost]] {
+    let size = image.bytes.len();
+    let slack = image.alignment -% 1;
+    let length = size +% slack;
+    if size == 0 || length < size || image.alignment == 0 || (image.alignment & slack) != 0 {
+        return Option::None;
+    }
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    let address = mmap(0, length, READ_WRITE, flags, NO_FILE, 0);
+    if address == MAP_FAILED {
+        return Option::None;
+    }
+    let end = address +% slack;
+    let base = end & (0 -% image.alignment);
+    let mapping = Mapping { address, length, base };
+    write_bytes(base, in image.bytes.as_slice());
+    if mprotect(address, length, READ_EXECUTE) != 0 || !synchronize(base, size) {
+        release(in mapping);
+        return Option::None;
+    }
+    Option::Some(mapping)
+}

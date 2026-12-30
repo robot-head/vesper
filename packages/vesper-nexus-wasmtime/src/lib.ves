@@ -103,19 +103,19 @@ pub use self::trap::{kind_status};
 use self::state::{
     drain_rejections,
     enter,
-    lends,
+    lend_table,
     new_state,
-    put_lends,
-    put_resources,
-    resources,
+    put_used_slots,
+    resource_table,
     trapped,
+    used_slots,
 };
 
 // Wasmtime's own default for a guest's stack.
 const STACK_BYTES: u64 = 524288;
 // A negative limit leaves Wasmtime's default in place.
 const DEFAULT_LIMIT: i64 = -1;
-const NO_DEADLINE: u64 = 18446744073709551615;
+const MAX_DEADLINE: u64 = 18446744073709551615;
 const RETIRED_GUEST: u64 = 18446744073709551615;
 const RUN_EXPORT: Str = "run";
 const RUN_PARAMS: u64 = 2;
@@ -201,7 +201,7 @@ pub fn nexus_cooperative_host(capacity: u64, epoch_ticks: u64) -> NexusHost
 
 pub fn nexus_cooperative_host_with_grants(capacity: u64, epoch_ticks: u64, grants: u64) -> NexusHost
     eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
-    if epoch_ticks == 0 || epoch_ticks == NO_DEADLINE {
+    if epoch_ticks == 0 || epoch_ticks == MAX_DEADLINE {
         return Fail::raise(CONFIG);
     }
     open_host(capacity, Option::Some(epoch_ticks), true, grants)
@@ -301,12 +301,14 @@ fn status_of(state: u64, in message: Slice[u8], otherwise: u64) -> u64 eff [Ffi[
 // Ends the lends and then the resources of `tenant`, and answers how many of
 // each there were.
 fn reclaim_tenant(state: u64, tenant: u64) -> (u64, u64) eff [Ffi[WasmtimeMemory]] {
-    let mut tickets = lends(state);
+    let lends = lend_table(state);
+    let mut tickets = used_slots(state, lends);
     let ended = blob_image_reclaim(inout tickets.as_slice_mut(), tenant);
-    put_lends(state, in tickets.as_slice());
-    let mut slots = resources(state);
+    put_used_slots(state, lends, in tickets.as_slice());
+    let resources = resource_table(state);
+    let mut slots = used_slots(state, resources);
     let freed = blob_image_reclaim(inout slots.as_slice_mut(), tenant);
-    put_resources(state, in slots.as_slice());
+    put_used_slots(state, resources, in slots.as_slice());
     (ended, freed)
 }
 
@@ -376,7 +378,7 @@ pub fn nexus_instantiate(
         wasmtime_store_delete(store);
         return Fail::raise(CONFIG);
     }
-    wasmtime_context_set_epoch_deadline(context, h.epoch_limit.unwrap_or(NO_DEADLINE));
+    wasmtime_context_set_epoch_deadline(context, h.epoch_limit.unwrap_or(MAX_DEADLINE));
     enter(h.state, tenant);
     let instance = match instantiate(h.linker, context, compiled) {
         Result::Ok(made) => made,
@@ -499,8 +501,8 @@ fn run_to_end(context: u64, in function: ComponentFunction, args: u64, results: 
 }
 
 fn summary(state: u64, in guest: Guest) -> PluginState eff [Ffi[WasmtimeMemory]] {
-    let slots = resources(state);
-    let tickets = lends(state);
+    let slots = used_slots(state, resource_table(state));
+    let tickets = used_slots(state, lend_table(state));
     PluginState {
         id: guest.id,
         tenant: guest.tenant,

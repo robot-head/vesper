@@ -1,7 +1,16 @@
-// The registry releases a `Loom.lock` holds: its `releases` rows.
+// The registry releases a `Loom.lock` holds (its `releases` rows), and the
+// optional dependencies its selected features switch on.
 use @vesper/loom-calculus::lock_json::solution_from_json;
 use @vesper-std/fs::{IoError, error_of, error_text, not_found, read_path_limit};
-use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+use @vesper/loom-calculus::seed_json::{
+    SKind,
+    SNode,
+    SeedDoc,
+    SeedLimits,
+    seed_node,
+    seed_parse,
+    seed_value,
+};
 
 const MAX_JSON_DEPTH: u64 = 16;
 const MAX_LOCK_NODES: u64 = 1048576;
@@ -14,6 +23,11 @@ const KEY_RELEASES: Str = "releases";
 const KEY_NAME: Str = "name";
 const KEY_VERSION: Str = "version";
 const KEY_SOURCE_ID: Str = "source_id";
+const KEY_PACKAGES: Str = "packages";
+const KEY_MANIFEST: Str = "manifest";
+const KEY_PACKAGE: Str = "package";
+const KEY_FEATURES: Str = "features";
+const KEY_DEPS: Str = "deps";
 const NOT_A_LOCKFILE: Str = "the lockfile is too large";
 const NO_LOCKFILE: Str = "there is no Loom.lock beside the root manifest; run `vesper fetch` and `vesper resolve`";
 
@@ -24,10 +38,17 @@ pub struct Pinned {
     pub source_id: ChunkSeq[u8],
 }
 
+// An optional dependency that the features a lockfile selects switch on.
+pub struct Activated {
+    pub package: ChunkSeq[u8],
+    pub dependency: ChunkSeq[u8],
+}
+
 fn node(in doc: SeedDoc, i: u64) -> SNode {
     match doc.nodes.try_get(i) {
         Option::Some(n) => n,
-        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+        Option::None =>
+            SNode { kind: SKind::Null, a: 0, b: 0, first: Option::None, next: Option::None },
     }
 }
 
@@ -40,24 +61,27 @@ fn value_of(in doc: SeedDoc, i: u64) -> ChunkSeq[u8] {
     r#out
 }
 
-fn member(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
-    let mut key = node(in doc, obj).first;
-    while key != SEED_NONE {
-        let value = node(in doc, key).next;
-        if value_of(in doc, key).as_slice().eq(in name.as_bytes()) {
-            return value;
+fn member(in doc: SeedDoc, obj: Option[u64], in name: Str) -> Option[u64] {
+    member_named(in doc, obj, in name.as_bytes())
+}
+
+fn member_named(in doc: SeedDoc, obj: Option[u64], in name: Slice[u8]) -> Option[u64] {
+    let mut key = seed_node(in doc, obj).first;
+    while let Option::Some(key_node) = key {
+        let value = seed_value(in doc, key_node);
+        if value_of(in doc, key_node).as_slice().eq(in name) {
+            return Option::Some(value);
         }
         key = node(in doc, value).next;
     }
-    SEED_NONE
+    Option::None
 }
 
-fn text_member(in doc: SeedDoc, obj: u64, in name: Str) -> ChunkSeq[u8] {
-    let at = member(in doc, obj, in name);
-    if at == SEED_NONE {
-        return ChunkSeq::new[u8]();
+fn text_member(in doc: SeedDoc, obj: Option[u64], in name: Str) -> ChunkSeq[u8] {
+    match member(in doc, obj, in name) {
+        Option::Some(at) => value_of(in doc, at),
+        Option::None => ChunkSeq::new[u8](),
     }
-    value_of(in doc, at)
 }
 
 fn text_of(in s: Str) -> ChunkSeq[u8] {
@@ -66,32 +90,34 @@ fn text_of(in s: Str) -> ChunkSeq[u8] {
     r#out
 }
 
-// The `releases` rows of a lockfile in canonical JSON.
-pub fn pinned_releases(in json: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]] {
+// The lockfile in canonical JSON `json`, or a document that is not `ok`.
+fn parse_lock(in json: Slice[u8]) -> SeedDoc {
     let limits = SeedLimits {
         max_depth: MAX_JSON_DEPTH,
         max_nodes: MAX_LOCK_NODES,
         max_string: MAX_JSON_STRING,
     };
-    let doc = seed_parse(in json, limits);
+    seed_parse(in json, limits)
+}
+
+// The `releases` rows of a lockfile in canonical JSON.
+pub fn pinned_releases(in json: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]] {
+    let doc = parse_lock(in json);
     if !doc.ok || node(in doc, 0).kind != SKind::Object {
         return Result::Err(text_of(in NOT_A_LOCKFILE));
     }
     let mut r#out: ChunkSeq[Pinned] = ChunkSeq::new[Pinned]();
-    let list = member(in doc, 0, in KEY_RELEASES);
-    if list == SEED_NONE {
-        return Result::Ok(r#out);
-    }
-    let mut item = node(in doc, list).first;
-    while item != SEED_NONE {
+    let list = member(in doc, Option::Some(0), in KEY_RELEASES);
+    let mut item = seed_node(in doc, list).first;
+    while let Option::Some(item_node) = item {
         r#out.push(
             Pinned {
-                name: text_member(in doc, item, in KEY_NAME),
-                version: text_member(in doc, item, in KEY_VERSION),
-                source_id: text_member(in doc, item, in KEY_SOURCE_ID),
+                name: text_member(in doc, Option::Some(item_node), in KEY_NAME),
+                version: text_member(in doc, Option::Some(item_node), in KEY_VERSION),
+                source_id: text_member(in doc, Option::Some(item_node), in KEY_SOURCE_ID),
             },
         );
-        item = node(in doc, item).next;
+        item = node(in doc, item_node).next;
     }
     Result::Ok(r#out)
 }
@@ -115,9 +141,8 @@ fn read_lock(in path: Slice[u8]) -> (bool, IoError, ChunkSeq[u8]) eff [Ffi[StdFs
     }
 }
 
-// The releases of the `Loom.lock` beside the manifest in `root`.
-pub fn root_releases(in root: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+// The bytes of the `Loom.lock` beside the manifest in `root`.
+fn root_lock(in root: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     path.extend(in root);
     path.extend(in LOCK_FILE.as_bytes());
@@ -134,5 +159,112 @@ pub fn root_releases(in root: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8
     if bytes.len() > MAX_LOCK_BYTES {
         return Result::Err(text_of(in NOT_A_LOCKFILE));
     }
-    locked_releases(in bytes.as_slice())
+    Result::Ok(bytes)
+}
+
+// The releases of the `Loom.lock` beside the manifest in `root`.
+pub fn root_releases(in root: Slice[u8]) -> Result[ChunkSeq[Pinned], ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    match root_lock(in root) {
+        Result::Ok(bytes) => locked_releases(in bytes.as_slice()),
+        Result::Err(why) => Result::Err(why),
+    }
+}
+
+// For each package of the lockfile text `lock`, the `deps` of the features
+// the lockfile selects for it. A lockfile that does not read switches on none.
+pub fn locked_activations(in lock: Slice[u8]) -> ChunkSeq[Activated] {
+    let mut r#out: ChunkSeq[Activated] = ChunkSeq::new[Activated]();
+    let (ok, json) = solution_from_json(in lock);
+    if !ok {
+        return r#out;
+    }
+    let doc = parse_lock(in json.as_slice());
+    if !doc.ok || node(in doc, 0).kind != SKind::Object {
+        return r#out;
+    }
+    let list = member(in doc, Option::Some(0), in KEY_PACKAGES);
+    let mut item = seed_node(in doc, list).first;
+    while let Option::Some(item_node) = item {
+        add_activations(in doc, item_node, inout r#out);
+        item = node(in doc, item_node).next;
+    }
+    r#out
+}
+
+// The optional dependencies one `packages` entry of a lockfile switches on.
+fn add_activations(in doc: SeedDoc, item: u64, inout activations: ChunkSeq[Activated]) {
+    let manifest = member(in doc, Option::Some(item), in KEY_MANIFEST);
+    let selected = member(in doc, Option::Some(item), in KEY_FEATURES);
+    if manifest.is_none() || selected.is_none() {
+        return;
+    }
+    let package = member(in doc, manifest, in KEY_PACKAGE);
+    let declared = member(in doc, manifest, in KEY_FEATURES);
+    if package.is_none() || declared.is_none() {
+        return;
+    }
+    let mut feature = seed_node(in doc, selected).first;
+    while let Option::Some(feature_node) = feature {
+        let name = value_of(in doc, feature_node);
+        let row = member_named(in doc, declared, in name.as_slice());
+        let mut dependency = seed_node(in doc, member(in doc, row, in KEY_DEPS)).first;
+        while let Option::Some(dependency_node) = dependency {
+            activations.push(
+                Activated {
+                    package: text_member(in doc, package, in KEY_NAME),
+                    dependency: value_of(in doc, dependency_node),
+                },
+            );
+            dependency = node(in doc, dependency_node).next;
+        }
+        feature = node(in doc, feature_node).next;
+    }
+}
+
+// The activations of the `Loom.lock` beside the manifest in `root`: none
+// when there is no lockfile.
+pub fn root_activations(in root: Slice[u8]) -> ChunkSeq[Activated] eff [Ffi[StdFs]] {
+    match root_lock(in root) {
+        Result::Ok(bytes) => locked_activations(in bytes.as_slice()),
+        Result::Err(_) => ChunkSeq::new[Activated](),
+    }
+}
+
+// Whether `activations` switches on the dependency `dependency` of `package`.
+pub fn activates(
+    in activations: Slice[Activated],
+    in package: Slice[u8],
+    in dependency: Slice[u8],
+) -> bool {
+    for i in 0..activations.len() {
+        if let Option::Some(row) = activations.try_get(i) {
+            if row.package.as_slice().eq(in package)
+                && row.dependency.as_slice().eq(in dependency)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+test {
+    const APP: Str = "@example/app";
+    const CODEC: Str = "@example/codec";
+    const SELECTED: Str = "{\"schema_version\":1,\"roots\":[{\"name\":\"@example/app\",\"version\":\"=0.1.0\",\"features\":[\"compression\"]}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@example/app\",\"version\":\"0.1.0\",\"edition\":\"2026\",\"capability_ceiling\":[]},\"features\":{\"compression\":{\"enables_effects\":[],\"deps\":[\"@example/codec\"],\"features\":[],\"sys_deps\":[]}},\"dependencies\":{\"@example/codec\":{\"version\":\"^2.0\",\"effects\":[],\"optional\":true,\"features\":[]}}},\"features\":[\"compression\"]}],\"system_packages\":[]}";
+    const UNSELECTED: Str = "{\"schema_version\":1,\"roots\":[{\"name\":\"@example/app\",\"version\":\"=0.1.0\",\"features\":[]}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@example/app\",\"version\":\"0.1.0\",\"edition\":\"2026\",\"capability_ceiling\":[]},\"features\":{\"compression\":{\"enables_effects\":[],\"deps\":[\"@example/codec\"],\"features\":[],\"sys_deps\":[]}},\"dependencies\":{\"@example/codec\":{\"version\":\"^2.0\",\"effects\":[],\"optional\":true,\"features\":[]}}},\"features\":[]}],\"system_packages\":[]}";
+
+    fn switches_on(in lock: Str, in package: Str, in dependency: Str) -> bool {
+        let activations = locked_activations(in lock.as_bytes());
+        activates(in activations.as_slice(), in package.as_bytes(), in dependency.as_bytes())
+    }
+
+    fn test_selected_feature_activates_its_dependencies() -> bool {
+        switches_on(in SELECTED, in APP, in CODEC) && !switches_on(in SELECTED, in CODEC, in CODEC)
+    }
+
+    fn test_unselected_feature_activates_nothing() -> bool {
+        !switches_on(in UNSELECTED, in APP, in CODEC)
+    }
 }

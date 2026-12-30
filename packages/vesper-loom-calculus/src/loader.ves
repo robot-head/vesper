@@ -16,7 +16,7 @@ use self::manifest_toml::manifest_from_toml;
 use self::semver::matches;
 use self::semver_text::{SCmp, SVer, requirement_result, version_result};
 use self::solve::sort_diags;
-use self::util::diag;
+use self::util::{diag, inc};
 
 // A manifest as the package loader reads it. Every range is a pair of
 // offsets into `pool`. `vsys` (the `.vsys` files, then the `.vasm` files)
@@ -68,9 +68,6 @@ pub const DEP_PATH_END: u64 = 7;
 
 // What `at` gives past the end.
 const EOF: u64 = 256;
-// A key the object does not have, and a version or requirement that does
-// not parse: no offset or table index can be this.
-const MISSING: u64 = 18446744073709551615;
 // A path is kept as the start and end of its text.
 const PATH_WORDS: u64 = 2;
 
@@ -167,10 +164,6 @@ fn w(in s: Slice[u64], i: u64) -> u64 {
         Option::Some(v) => v,
         Option::None => 0,
     }
-}
-
-fn inc(x: u64) -> u64 {
-    x +% 1
 }
 
 // ---------------------------------------------------------- JSON
@@ -458,12 +451,12 @@ fn key_name(kind: u64, x: u64) -> Str {
 }
 
 // The value positions of an object's keys: for each key of `kind`, the
-// index of its value, or MISSING when the object has no such key.
-fn fields(in j: Slice[u8], i: u64, kind: u64) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+// index of its value, or none when the object has no such key.
+fn fields(in j: Slice[u8], i: u64, kind: u64) -> ChunkSeq[Option[u64]] {
+    let mut r#out: ChunkSeq[Option[u64]] = ChunkSeq::new[Option[u64]]();
     let n = key_count(kind);
     for _x in 0..n {
-        r#out.push(MISSING);
+        r#out.push(Option::None);
     }
     if at(in j, i) != OPEN_BRACE {
         return r#out;
@@ -486,12 +479,34 @@ fn fields(in j: Slice[u8], i: u64, kind: u64) -> ChunkSeq[u64] {
         k = inc(k);
         for x in 0..n {
             if key_is(in j, key_at, in key_name(kind, x)) {
-                r#out.try_set(x, k);
+                r#out.try_set(x, Option::Some(k));
             }
         }
         k = value_end(in j, k);
     }
     r#out
+}
+
+// The value position of key `x` in a table `fields` made.
+fn field_value(in values: Slice[Option[u64]], x: u64) -> Option[u64] {
+    match values.try_get(x) {
+        Option::Some(v) => v,
+        Option::None => Option::None,
+    }
+}
+
+// Where to read the value of key `x`: for a key the object does not have,
+// the end of `j`, where there is nothing to read.
+fn field_at(in j: Slice[u8], in values: Slice[Option[u64]], x: u64) -> u64 {
+    field_value(in values, x).unwrap_or(j.len())
+}
+
+// Whether there is no value to read: no such key, or `null`.
+fn absent_or_null(in j: Slice[u8], value: Option[u64]) -> bool {
+    match value {
+        Option::Some(i) => is_null(in j, i),
+        Option::None => true,
+    }
 }
 
 // The entries of an object (map) at `i`: (key index, value index) pairs.
@@ -595,12 +610,12 @@ fn set_words(inout e.{body, occ, ok, pool}: Enc, in j: Slice[u8], i: u64) {
     }
 }
 
-// The comparators of requirement text `t`: `Enc::req`, or MISSING when it
+// The comparators of requirement text `t`: `Enc::req`, or none when it
 // does not parse.
-fn requirement(inout e.{nreq, occ, pool, reqs}: Enc, in t: Slice[u8]) -> u64 {
+fn requirement(inout e.{nreq, occ, pool, reqs}: Enc, in t: Slice[u8]) -> Option[u64] {
     let (parsed, cs, _message) = requirement_result(in t, 0, t.len());
     if !parsed {
-        return MISSING;
+        return Option::None;
     }
     let shown = req_display(in t, in cs);
     let text = text_occurrence(inout e, in shown.as_slice());
@@ -622,14 +637,14 @@ fn requirement(inout e.{nreq, occ, pool, reqs}: Enc, in t: Slice[u8]) -> u64 {
         }
     }
     e.nreq = inc(e.nreq);
-    (e.nreq -% 1)
+    Option::Some(e.nreq -% 1)
 }
 
-// `Enc::version` of version text `t`, or MISSING when it does not parse.
-fn version(inout e.{nver, occ, pool, vers}: Enc, in t: Slice[u8]) -> u64 {
+// `Enc::version` of version text `t`, or none when it does not parse.
+fn version(inout e.{nver, occ, pool, vers}: Enc, in t: Slice[u8]) -> Option[u64] {
     let (ok, v, _message) = version_result(in t, 0, t.len());
     if !ok {
-        return MISSING;
+        return Option::None;
     }
     e.vers.push(v.major);
     e.vers.push(v.minor);
@@ -641,7 +656,7 @@ fn version(inout e.{nver, occ, pool, vers}: Enc, in t: Slice[u8]) -> u64 {
     let none = text_occurrence(inout e, in t[0..0]);
     e.vers.push(none);
     e.nver = inc(e.nver);
-    (e.nver -% 1)
+    Option::Some(e.nver -% 1)
 }
 
 // The length of the White_Space character at `s[i]`, or 0.
@@ -723,8 +738,7 @@ fn system_requirement(inout e.{body, nreq, occ, ok, pool, reqs}: Enc, in j: Slic
             b = p;
         }
         let req_text = copy_range(in source, a, b);
-        let r = requirement(inout e, in req_text.as_slice());
-        if r != MISSING {
+        if let Option::Some(r) = requirement(inout e, in req_text.as_slice()) {
             flag(inout e, true);
             let name = text_occurrence(inout e, in src[0..split]);
             word(inout e, name);
@@ -806,9 +820,6 @@ fn paths(inout e.{ok, pool}: Enc, in j: Slice[u8], i: u64) -> ChunkSeq[u64] {
 // The `LoadedManifest.modules` rows of the `[vsys]` object at `i`.
 fn module_rows(inout e.{ok, pool}: Enc, in j: Slice[u8], i: u64) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    if i == MISSING {
-        return r#out;
-    }
     let pairs = entries(in j, i);
     let count = wrapping_shr_u64(pairs.len(), 1);
     for m in 0..count {
@@ -817,12 +828,12 @@ fn module_rows(inout e.{ok, pool}: Enc, in j: Slice[u8], i: u64) -> ChunkSeq[u64
         r#out.push(end);
         let values = fields(in j, w(in pairs.as_slice(), inc(m *% 2)), MODULE);
         for k in 0..MOD_KEYS {
-            let at_value = w(in values.as_slice(), k);
-            if at_value == MISSING || is_null(in j, at_value) {
+            let value = field_value(in values.as_slice(), k);
+            if absent_or_null(in j, value) {
                 r#out.push(0);
                 r#out.push(0);
             } else {
-                let (a, b) = string(inout e, in j, at_value);
+                let (a, b) = string(inout e, in j, field_at(in j, in values.as_slice(), k));
                 r#out.push(a);
                 r#out.push(b);
             }
@@ -841,80 +852,90 @@ pub fn parse_manifest(in text: Slice[u8]) -> LoadedManifest {
     let j = json_seq.as_slice();
     let mut e = new_enc();
     let top = fields(in j, 0, TOP);
-    let pkg = fields(in j, w(in top.as_slice(), TOP_PACKAGE), PACKAGE);
+    let pkg = fields(in j, field_at(in j, in top.as_slice(), TOP_PACKAGE), PACKAGE);
     // name, version, ceiling set, forbid_unsafe_ffi
-    let (name_start, name_end) = string_word(inout e, in j, w(in pkg.as_slice(), PKG_NAME));
-    let (version_start, version_end) = string(inout e, in j, w(in pkg.as_slice(), PKG_VERSION));
+    let (name_start, name_end) = string_word(
+        inout e,
+        in j,
+        field_at(in j, in pkg.as_slice(), PKG_NAME),
+    );
+    let (version_start, version_end) = string(
+        inout e,
+        in j,
+        field_at(in j, in pkg.as_slice(), PKG_VERSION),
+    );
     let version_text = copy_range(in e.pool, version_start, version_end);
     let v = version(inout e, in version_text.as_slice());
-    if v == MISSING {
-        return failed();
+    match v {
+        Option::Some(v) => word(inout e, v),
+        Option::None => {
+            return failed();
+        },
     }
-    word(inout e, v);
     let mut ceiling = ChunkSeq::new[u64]();
-    let caps = elements(in j, w(in pkg.as_slice(), PKG_CEILING));
+    let caps = elements(in j, field_at(in j, in pkg.as_slice(), PKG_CEILING));
     word(inout e, caps.len());
     for k in 0..caps.len() {
         let (start, end) = string_word(inout e, in j, w(in caps.as_slice(), k));
         ceiling.push(start);
         ceiling.push(end);
     }
-    let forbid = boolean(inout e, in j, w(in pkg.as_slice(), PKG_FORBID));
+    let forbid = boolean(inout e, in j, field_at(in j, in pkg.as_slice(), PKG_FORBID));
     flag(inout e, forbid);
     // A `.vasm` file declares a library as a `.vsys` file does.
-    let mut vsys = paths(inout e, in j, w(in pkg.as_slice(), PKG_VSYS));
-    let vasm = paths(inout e, in j, w(in pkg.as_slice(), PKG_VASM));
+    let mut vsys = paths(inout e, in j, field_at(in j, in pkg.as_slice(), PKG_VSYS));
+    let vasm = paths(inout e, in j, field_at(in j, in pkg.as_slice(), PKG_VASM));
     let vsys_files = vsys.len() / PATH_WORDS;
     vsys.extend(in vasm.as_slice());
-    let objects = paths(inout e, in j, w(in pkg.as_slice(), PKG_OBJECTS));
-    let modules = module_rows(inout e, in j, w(in top.as_slice(), TOP_MODULES));
+    let objects = paths(inout e, in j, field_at(in j, in pkg.as_slice(), PKG_OBJECTS));
+    let modules = module_rows(inout e, in j, field_at(in j, in top.as_slice(), TOP_MODULES));
     // features: name, enables_effects, deps, features, sys_deps
-    let feats = entries(in j, w(in top.as_slice(), TOP_FEATURES));
+    let feats = entries(in j, field_at(in j, in top.as_slice(), TOP_FEATURES));
     let nfeat = wrapping_shr_u64(feats.len(), 1);
     word(inout e, nfeat);
     for f in 0..nfeat {
         let _ = string_word(inout e, in j, w(in feats.as_slice(), f *% 2));
         let fv = fields(in j, w(in feats.as_slice(), inc(f *% 2)), FEATURE);
-        set_words(inout e, in j, w(in fv.as_slice(), FEAT_EFFECTS));
-        set_words(inout e, in j, w(in fv.as_slice(), FEAT_DEPS));
-        set_words(inout e, in j, w(in fv.as_slice(), FEAT_FEATURES));
-        let sys = elements(in j, w(in fv.as_slice(), FEAT_SYS));
+        set_words(inout e, in j, field_at(in j, in fv.as_slice(), FEAT_EFFECTS));
+        set_words(inout e, in j, field_at(in j, in fv.as_slice(), FEAT_DEPS));
+        set_words(inout e, in j, field_at(in j, in fv.as_slice(), FEAT_FEATURES));
+        let sys = elements(in j, field_at(in j, in fv.as_slice(), FEAT_SYS));
         word(inout e, sys.len());
         for x in 0..sys.len() {
             system_requirement(inout e, in j, w(in sys.as_slice(), x));
         }
     }
     // dependencies: name, requirement, effects, optional, features
-    let ds = entries(in j, w(in top.as_slice(), TOP_DEPENDENCIES));
+    let ds = entries(in j, field_at(in j, in top.as_slice(), TOP_DEPENDENCIES));
     let ndep = wrapping_shr_u64(ds.len(), 1);
     let mut deps: ChunkSeq[u64] = ChunkSeq::new[u64]();
     word(inout e, ndep);
     for d in 0..ndep {
         let (dn0, dn1) = string_word(inout e, in j, w(in ds.as_slice(), d *% 2));
         let dv = fields(in j, w(in ds.as_slice(), inc(d *% 2)), DEPENDENCY);
-        let (rs, rt) = string(inout e, in j, w(in dv.as_slice(), DEP_VERSION));
+        let (rs, rt) = string(inout e, in j, field_at(in j, in dv.as_slice(), DEP_VERSION));
         let req_text = copy_range(in e.pool, rs, rt);
-        let r = requirement(inout e, in req_text.as_slice());
-        if r == MISSING {
-            return failed();
+        match requirement(inout e, in req_text.as_slice()) {
+            Option::Some(r) => word(inout e, r),
+            Option::None => {
+                return failed();
+            },
         }
-        word(inout e, r);
-        set_words(inout e, in j, w(in dv.as_slice(), DEP_EFFECTS));
-        let optional = boolean(inout e, in j, w(in dv.as_slice(), DEP_OPTIONAL_KEY));
+        set_words(inout e, in j, field_at(in j, in dv.as_slice(), DEP_EFFECTS));
+        let optional = boolean(inout e, in j, field_at(in j, in dv.as_slice(), DEP_OPTIONAL_KEY));
         flag(inout e, optional);
-        set_words(inout e, in j, w(in dv.as_slice(), DEP_FEATURES));
+        set_words(inout e, in j, field_at(in j, in dv.as_slice(), DEP_FEATURES));
         deps.push(dn0);
         deps.push(dn1);
         deps.push(rs);
         deps.push(rt);
         deps.push(if optional { 1 } else { 0 });
-        let path_at = w(in dv.as_slice(), DEP_PATH);
-        if path_at == MISSING || is_null(in j, path_at) {
+        if absent_or_null(in j, field_value(in dv.as_slice(), DEP_PATH)) {
             deps.push(0);
             deps.push(0);
             deps.push(0);
         } else {
-            let (ps, pt) = string(inout e, in j, path_at);
+            let (ps, pt) = string(inout e, in j, field_at(in j, in dv.as_slice(), DEP_PATH));
             deps.push(1);
             deps.push(ps);
             deps.push(pt);
@@ -922,17 +943,17 @@ pub fn parse_manifest(in text: Slice[u8]) -> LoadedManifest {
     }
     // build-sandbox: has_sandbox, [allow_network, script then
     // wasi_read_paths]
-    let sb = w(in top.as_slice(), TOP_SANDBOX);
-    if sb == MISSING || is_null(in j, sb) {
+    let sb = field_at(in j, in top.as_slice(), TOP_SANDBOX);
+    if absent_or_null(in j, field_value(in top.as_slice(), TOP_SANDBOX)) {
         flag(inout e, false);
     } else {
         let sv = fields(in j, sb, SANDBOX);
         flag(inout e, true);
-        let net = boolean(inout e, in j, w(in sv.as_slice(), SB_NETWORK));
+        let net = boolean(inout e, in j, field_at(in j, in sv.as_slice(), SB_NETWORK));
         flag(inout e, net);
-        let script = w(in sv.as_slice(), SB_SCRIPT);
-        let has_script = script != MISSING && !is_null(in j, script);
-        let reads = elements(in j, w(in sv.as_slice(), SB_READS));
+        let script = field_at(in j, in sv.as_slice(), SB_SCRIPT);
+        let has_script = !absent_or_null(in j, field_value(in sv.as_slice(), SB_SCRIPT));
+        let reads = elements(in j, field_at(in j, in sv.as_slice(), SB_READS));
         word(inout e, reads.len() +% (if has_script { 1 } else { 0 }));
         if has_script {
             let _ = string_word(inout e, in j, script);
@@ -986,9 +1007,12 @@ pub fn version_matches(in req: Slice[u8], in version_text: Slice[u8]) -> bool {
     let mut e = new_enc();
     let v = version(inout e, in version_text);
     let r = requirement(inout e, in req);
-    if v == MISSING || r == MISSING {
-        return false;
-    }
+    let (v, r) = match (v, r) {
+        (Option::Some(v), Option::Some(r)) => (v, r),
+        _ => {
+            return false;
+        },
+    };
     let ws = words(in e);
     let mut l = new_l(in ws.as_slice(), in e.pool.as_slice());
     decode_tables(inout l);

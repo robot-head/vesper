@@ -1,12 +1,15 @@
-// Pure-Vesper copy-on-write B+Tree page-file store for Loom CAS.
+// A copy-on-write B+Tree store in a page image, for the metadata tables of a
+// Loom content store. It does no file I/O: the caller keeps the image
+// (`snapshot_bytes`) and gives it back to `open_store`. No package uses it.
 //
 // Layout:
 // - Fixed 4096-byte pages.
 // - Pages 0 and 1 are alternating checksummed superblocks. On open, the valid
 //   superblock with the highest generation wins, so a torn write to the next
 //   superblock leaves the previous committed generation intact.
-// - Data pages start at page 2. Every mutation allocates fresh pages (CoW)
-//   without overwriting committed pages.
+// - Data pages start at page 2. A mutation writes new pages (CoW), never one
+//   that either of the two committed generations reaches. `commit` finds the
+//   other pages again, and they are written before the image grows.
 // - Four independent B+Tree roots back Loom's metadata tables:
 //   DERIVATIONS, MIF_CACHE, OLEAN_CERTS, and LILA_QUORUM.
 
@@ -14,6 +17,7 @@ pub const PAGE_SIZE: u64 = 4096;
 const SUPERBLOCK_A: u64 = 0;
 const SUPERBLOCK_B: u64 = 1;
 const FIRST_DATA_PAGE: u64 = 2;
+@allow(adhoc_sentinel_protocol, reason = "page number stored in the database file")
 const NO_PAGE: u64 = 0;
 const FORMAT_VERSION: u64 = 1;
 
@@ -77,6 +81,8 @@ pub struct PageFileStore {
     root_mif_cache: u64,
     root_olean_certs: u64,
     root_lila_quorum: u64,
+    // Pages that no stored generation reaches.
+    free: ChunkSeq[u64],
 }
 
 copy struct Superblock {
@@ -122,6 +128,7 @@ pub fn new_store() -> PageFileStore {
         root_mif_cache: NO_PAGE,
         root_olean_certs: NO_PAGE,
         root_lila_quorum: NO_PAGE,
+        free: ChunkSeq::new[u64](),
     };
     let _ = commit(inout store);
     store
@@ -145,6 +152,7 @@ pub fn open_store(in bytes: Slice[u8]) -> Option[PageFileStore] {
     // Pages past the committed ones belong to no table, and `alloc_page` adds
     // its page at the end.
     pages.extend(in bytes[0..page_offset(chosen.next_page_id)]);
+    let free = free_pages(in pages.as_slice(), chosen.next_page_id);
     Option::Some(PageFileStore {
         pages,
         generation: chosen.generation,
@@ -153,6 +161,7 @@ pub fn open_store(in bytes: Slice[u8]) -> Option[PageFileStore] {
         root_mif_cache: chosen.root_mif_cache,
         root_olean_certs: chosen.root_olean_certs,
         root_lila_quorum: chosen.root_lila_quorum,
+        free,
     })
 }
 
@@ -250,6 +259,7 @@ pub fn delete(inout store: PageFileStore, table: LoomTable, in key: Slice[u8]) -
 
 pub fn commit(
     inout store.{
+        free,
         generation,
         pages,
         next_page_id,
@@ -280,6 +290,7 @@ pub fn commit(
     let checksum = fnv1a_range(in store.pages.as_slice(), base, SUPER_CHECKSUM_OFF);
     write_u64_at(inout store.pages, base +% SUPER_CHECKSUM_OFF, checksum);
     store.generation = next_gen;
+    store.free = free_pages(in store.pages.as_slice(), store.next_page_id);
     next_gen
 }
 
@@ -378,7 +389,7 @@ fn push_internal_entries(inout r#out: ChunkSeq[InternalEntry], in entries: Slice
 }
 
 fn cow_insert_leaf(
-    inout store.{next_page_id, pages}: PageFileStore,
+    inout store.{free, next_page_id, pages}: PageFileStore,
     base: u64,
     in key: Slice[u8],
     in value: Slice[u8],
@@ -422,7 +433,7 @@ fn cow_insert_leaf(
 // Writes `entries` to as many leaf pages as they need. Returns the first page
 // and appends each further page to `rest` with the least key it holds.
 fn write_leaf_pages(
-    inout store.{next_page_id, pages}: PageFileStore,
+    inout store.{free, next_page_id, pages}: PageFileStore,
     in entries: Slice[LeafEntry],
     inout rest: ChunkSeq[InternalEntry],
 ) -> u64 {
@@ -661,7 +672,7 @@ fn internal_encoded_size(in entries: Slice[InternalEntry]) -> u64 {
 // Returns the first page and appends each further page to `rest` with the
 // least key below it. The key between two pages moves up into `rest`.
 fn write_internal_pages(
-    inout store.{next_page_id, pages}: PageFileStore,
+    inout store.{free, next_page_id, pages}: PageFileStore,
     first_child: u64,
     in entries: Slice[InternalEntry],
     inout rest: ChunkSeq[InternalEntry],
@@ -717,7 +728,7 @@ fn internal_key(in entries: Slice[InternalEntry], index: u64) -> ChunkSeq[u8] {
 }
 
 fn write_leaf_page(
-    inout store.{next_page_id, pages}: PageFileStore,
+    inout store.{free, next_page_id, pages}: PageFileStore,
     in entries: Slice[LeafEntry],
 ) -> u64 {
     let page_id = alloc_page(inout store);
@@ -738,7 +749,7 @@ fn write_leaf_page(
 }
 
 fn write_internal_page(
-    inout store.{next_page_id, pages}: PageFileStore,
+    inout store.{free, next_page_id, pages}: PageFileStore,
     first_child: u64,
     in entries: Slice[InternalEntry],
 ) -> u64 {
@@ -759,11 +770,66 @@ fn write_internal_page(
     page_id
 }
 
-fn alloc_page(inout store.{next_page_id, pages}: PageFileStore) -> u64 {
-    let id = store.next_page_id;
-    append_zero_page(inout store.pages);
-    store.next_page_id = id +% 1;
-    id
+fn alloc_page(inout store.{free, next_page_id, pages}: PageFileStore) -> u64 {
+    match store.free.pop() {
+        Option::Some(id) => {
+            zero_page_at(inout store.pages, page_offset(id));
+            id
+        },
+        Option::None => {
+            let id = store.next_page_id;
+            append_zero_page(inout store.pages);
+            store.next_page_id = id +% 1;
+            id
+        },
+    }
+}
+
+// Marks `page_id` and every page below it.
+fn mark_used(in bytes: Slice[u8], page_id: u64, depth: u64, inout used: ChunkSeq[bool]) {
+    if page_id < FIRST_DATA_PAGE || depth >= MAX_TREE_DEPTH {
+        return;
+    }
+    if used.try_get(page_id) != Option::Some(false) {
+        return;
+    }
+    let _ = used.try_set(page_id, true);
+    let base = page_offset(page_id);
+    if byte_at(in bytes, base) == PAGE_KIND_INTERNAL {
+        let first = read_u64_at(in bytes, base +% INTERNAL_FIRST_CHILD_OFF);
+        mark_used(in bytes, first, depth +% 1, inout used);
+        let entries = decode_internal_entries(in bytes, base);
+        for entry in entries {
+            mark_used(in bytes, entry.child, depth +% 1, inout used);
+        }
+    }
+}
+
+// The data pages below `next_page_id` that neither stored generation reaches,
+// the lowest last.
+fn free_pages(in bytes: Slice[u8], next_page_id: u64) -> ChunkSeq[u64] {
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(next_page_id, false);
+    for slot in 0..SUPERBLOCK_SLOTS {
+        match decode_superblock(in bytes, slot, next_page_id) {
+            Option::Some(held) => {
+                mark_used(in bytes, held.root_derivations, 0, inout used);
+                mark_used(in bytes, held.root_mif_cache, 0, inout used);
+                mark_used(in bytes, held.root_olean_certs, 0, inout used);
+                mark_used(in bytes, held.root_lila_quorum, 0, inout used);
+            },
+            Option::None => {},
+        }
+    }
+    let mut free = ChunkSeq::new[u64]();
+    let mut id = next_page_id;
+    while id > FIRST_DATA_PAGE {
+        id = id -% 1;
+        if used.try_get(id) == Option::Some(false) {
+            free.push(id);
+        }
+    }
+    free
 }
 
 fn decode_superblock(in bytes: Slice[u8], slot: u64, total_pages: u64) -> Option[Superblock] {
@@ -1158,6 +1224,64 @@ test {
         }
     }
 
+    const REWRITES: u64 = 6;
+    // The two superblocks, the two committed leaves and a leaf being written.
+    const REWRITE_PAGES: u64 = 5;
+
+    @test
+    fn test_rewriting_one_key_reuses_pages() -> bool {
+        let mut store = new_store();
+        for i in 0..REWRITES {
+            if !put_one(inout store, i) {
+                return false;
+            }
+            commit(inout store);
+        }
+        page_count(in store) <= REWRITE_PAGES
+            && holds(
+                get(in store, LoomTable::MifCache, in "k".as_bytes()),
+                Option::Some(ModelEntry { seed: REWRITES -% 1, len: 1 }),
+            )
+    }
+
+    // A write that reuses a page takes none from the commit before the last one:
+    // with the newest superblock damaged, it still reads as it was committed.
+    @test
+    fn test_a_reused_page_keeps_the_previous_generation() -> bool {
+        let mut store = new_store();
+        for seed in 0..2 {
+            if !put_one(inout store, seed) {
+                return false;
+            }
+            commit(inout store);
+        }
+        if !put_one(inout store, 2) {
+            return false;
+        }
+        match fall_back(in store) {
+            Option::Some(older) => holds(
+                get(in older, LoomTable::MifCache, in "k".as_bytes()),
+                Option::Some(ModelEntry { seed: 0, len: 1 }),
+            ),
+            Option::None => false,
+        }
+    }
+
+    // Writes a one-byte value made from `seed` under the key "k".
+    fn put_one(inout store: PageFileStore, seed: u64) -> bool {
+        let val = make_val(seed, 1);
+        put(inout store, LoomTable::MifCache, in "k".as_bytes(), in val.as_slice())
+    }
+
+    // The store reopened with its newest superblock damaged.
+    fn fall_back(in store: PageFileStore) -> Option[PageFileStore] {
+        let mut image = snapshot_bytes(in store);
+        let at = page_offset(generation(in store) % SUPERBLOCK_SLOTS) +% SUPER_CHECKSUM_OFF;
+        let byte = image.try_get(at).unwrap_or(0);
+        let _ = image.try_set(at, wrapping_u8(wrapping_add(widen_u64(byte), 1)));
+        open_store(in image.as_slice())
+    }
+
     // One step on a store: a key is a byte repeated, and sizes are in units
     // that make pages overflow within a few steps.
     @derive(Arbitrary)
@@ -1166,6 +1290,8 @@ test {
         Delete(u8),
         Commit,
         Reopen,
+        // Reopen with the newest superblock damaged.
+        Fallback,
     }
 
     const MODEL_KEYS: u64 = 32;
@@ -1209,14 +1335,18 @@ test {
         true
     }
 
-    // Any edits leave a store with the entries of a plain table, and reopening
-    // it goes back to the last commit.
+    // Any edits leave a store with the entries of a plain table. Reopening it
+    // goes back to the last commit, or to the one before when the newest
+    // superblock is damaged, so reused pages take nothing from either.
     @fuzz_prop
     fn prop_a_store_matches_a_table(in edits: ChunkSeq[StoreEdit]) -> bool {
         let mut store = new_store();
         let mut model = ChunkSeq::new[Option[ModelEntry]]();
         model.resize(MODEL_KEYS, Option::None);
         let mut committed = copied(in model);
+        let mut previous = copied(in model);
+        // Whether the image holds a second superblock, for the commit before.
+        let mut has_previous = false;
         for i in 0..edits.len() {
             match edits.try_get(i) {
                 Option::Some(StoreEdit::Put(key, seed, size)) => {
@@ -1254,7 +1384,9 @@ test {
                 },
                 Option::Some(StoreEdit::Commit) => {
                     commit(inout store);
+                    previous = copied(in committed);
                     committed = copied(in model);
+                    has_previous = true;
                 },
                 Option::Some(StoreEdit::Reopen) => {
                     match open_store(in snapshot_bytes(in store).as_slice()) {
@@ -1263,6 +1395,22 @@ test {
                             model = copied(in committed);
                         },
                         Option::None => return false,
+                    }
+                },
+                Option::Some(StoreEdit::Fallback) => {
+                    if has_previous {
+                        match fall_back(in store) {
+                            Option::Some(older) => {
+                                store = older;
+                                model = copied(in previous);
+                                committed = copied(in previous);
+                                has_previous = false;
+                            },
+                            Option::None => return false,
+                        }
+                        if !matches_model(in store, in model) {
+                            return false;
+                        }
                     }
                 },
                 Option::None => {},

@@ -15,7 +15,8 @@ use @vesper/native-backend::x86_64::{BYTE_BITS, DWORD_BITS, QWORD_BITS, WORD_BIT
 use @vesper/place-ir-lower::ast::FnR;
 use @vesper/place-ir-lower::lower::L;
 use self::owned_box::box_payload;
-use self::region::{REGION_BOX_TYPE_ARGUMENTS, REGION_WATERMARK_TYPE_ARGUMENTS};
+use self::region::{REGION_BOX_TYPE_ARGUMENTS, REGION_WATERMARK_TYPE_ARGUMENTS, REGION_WORD_BYTES};
+use self::region_collections::SEQ_DESCRIPTOR_BYTES;
 use self::region_timeline::discardable_payload;
 use self::sequence_append::append_function;
 use self::sequence_drain::drain_function;
@@ -58,10 +59,18 @@ pub enum ScalarKind: _ {
     Vector = 30,
     // A private slice descriptor with the stride supplied by the element type.
     ElementSlice = 31,
+    // A stable descriptor borrowed from the creating frame.
+    TileSequence = 32,
+    // Internal pointer to a descriptor. Return its contents into caller storage.
+    RegionSequence = 33,
 }
 
 pub fn is_private_sequence(kind: u8) -> bool {
-    is_stack_sequence(kind) || kind == ScalarKind::WordSlice || kind == ScalarKind::ElementSlice
+    is_stack_sequence(kind) || is_private_slice(kind) || kind == ScalarKind::TileSequence
+}
+
+pub fn is_private_slice(kind: u8) -> bool {
+    kind == ScalarKind::WordSlice || kind == ScalarKind::ElementSlice
 }
 
 pub fn is_borrowed_bytes(kind: u8) -> bool {
@@ -141,6 +150,8 @@ pub fn abi_width(kind: u8) -> u64 {
         | ScalarKind::WordSequence
         | ScalarKind::WordSlice
         | ScalarKind::ElementSlice
+        | ScalarKind::TileSequence
+        | ScalarKind::RegionSequence
         | ScalarKind::FixedSequence
         | ScalarKind::TextView
         | ScalarKind::ByteSlice
@@ -180,6 +191,9 @@ pub fn scalar_kind(in low: L, ty: u32) -> u8 {
     if named_word_container(in low, ty, node.name) && low.ctx.world.is_atomic_type(node.name) {
         return ScalarKind::AtomicWord;
     }
+    if node.name == low.ctx.world.k.region_seq && node.n == REGION_BOX_TYPE_ARGUMENTS {
+        return ScalarKind::RegionSequence;
+    }
     if (low.ctx.world.k.region_storage(node.name) && node.n == REGION_BOX_TYPE_ARGUMENTS)
         || ((node.name == low.ctx.world.k.watermark || node.name == low.ctx.world.k.node_id)
             && node.n == REGION_WATERMARK_TYPE_ARGUMENTS)
@@ -188,6 +202,9 @@ pub fn scalar_kind(in low: L, ty: u32) -> u8 {
     }
     if box_payload(in low, ty).is_some() {
         return ScalarKind::OwnedBox;
+    }
+    if node.name == low.ctx.world.k.tiled_seq && (node.n == 1 || node.n == 2) {
+        return ScalarKind::TileSequence;
     }
     if node.name == low.ctx.world.k.chunk_seq && node.n == 1 {
         let element = low.ctx.types.arg(ty, 0);
@@ -227,6 +244,10 @@ pub fn scalar_kind(in low: L, ty: u32) -> u8 {
     if node.name == low.ctx.world.k.slice && node.n == 1 {
         let element = primitive_kind(in low, low.ctx.types.name(low.ctx.types.arg(ty, 0)));
         if is_integer(element) || is_float(element) || element == ScalarKind::Bool {
+            return ScalarKind::ElementSlice;
+        }
+        let record = product_adt(in low, low.ctx.types.arg(ty, 0));
+        if !record.is_enum && record.vn == 1 && record.mode == TyMode::Copy {
             return ScalarKind::ElementSlice;
         }
     }
@@ -321,6 +342,42 @@ pub fn worker_layout(in low: L, ty: u32) -> Option[WorkerLayout] {
     Option::Some(layout)
 }
 
+// A cold field may be an inline sum such as Option[Token]. Traverse
+// the concrete payload, rejecting handles that would need a destructor
+// when a row is replaced or a tile is released.
+fn inline_payload(in low: L, ty: u32, depth: u64, inout budget: u64) -> bool {
+    if depth == 0 || budget == 0 {
+        return false;
+    }
+    budget = budget -% 1;
+    let node = low.ctx.types.node(ty);
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    if node.n == 0 && abi_width(primitive_kind(in low, node.name)) != 0 {
+        return true;
+    }
+    let adt = product_adt(in low, ty);
+    if adt.gn != node.n
+        || adt.vn == 0
+        || adt.mode == TyMode::Linear
+        || (adt.span_zero && !adt.is_enum)
+    {
+        return false;
+    }
+    for i in 0..w(adt.vn) {
+        let variant = low.ctx.world.variant(add(w(adt.va), i));
+        for j in 0..w(variant.fc) {
+            let field = low.ctx.world.field(add(w(variant.fa), j));
+            let actual = instantiated_field_type(in low, ty, field.ty);
+            if !inline_payload(in low, actual, depth -% 1, inout budget) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Scalar fields carry no cleanup obligations. Ownership is checked before
 // native lowering, including exact consumption for linear records.
 fn plain_owned_record(in low: L, ty: u32, adt: Adt) -> bool {
@@ -331,9 +388,21 @@ fn plain_owned_record(in low: L, ty: u32, adt: Adt) -> bool {
     if variant.fc == 0 {
         return false;
     }
+    if adt.tile > 1 {
+        let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
+        return inline_payload(in low, ty, MAX_PAYLOAD_NESTING, inout budget);
+    }
     for i in 0..w(variant.fc) {
         let declared = low.ctx.world.field(add(w(variant.fa), i)).ty;
         let field = low.ctx.types.node(instantiated_field_type(in low, ty, declared));
+        // A region owns its payload independently of the record. Only
+        // a sequence descriptor needs a home when the record is returned.
+        if field.kind == TyKind::Named
+            && field.n == REGION_BOX_TYPE_ARGUMENTS
+            && low.ctx.world.k.region_storage(field.name)
+        {
+            continue;
+        }
         if field.kind != TyKind::Named
             || field.n != 0
             || abi_width(primitive_kind(in low, field.name)) == 0
@@ -537,13 +606,17 @@ pub fn enum_field_cells(in low: L, ty: u32) -> u64 {
 }
 
 pub fn contains_string_layout(in low: L, ty: u32) -> bool {
-    let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
-    contains_string_field(in low, ty, MAX_PAYLOAD_NESTING, inout budget)
+    layout_contains(in low, ty, ScalarKind::LocalString)
 }
 
-fn contains_string_field(in low: L, ty: u32, depth: u64, inout budget: u64) -> bool {
+fn layout_contains(in low: L, ty: u32, wanted: u8) -> bool {
+    let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
+    contains_field_kind(in low, ty, wanted, MAX_PAYLOAD_NESTING, inout budget)
+}
+
+fn contains_field_kind(in low: L, ty: u32, wanted: u8, depth: u64, inout budget: u64) -> bool {
     let kind = scalar_kind(in low, ty);
-    if kind == ScalarKind::LocalString {
+    if kind == wanted {
         return true;
     }
     if kind != ScalarKind::Enum && kind != ScalarKind::Tuple && kind != ScalarKind::Struct {
@@ -561,16 +634,17 @@ fn contains_string_field(in low: L, ty: u32, depth: u64, inout budget: u64) -> b
             for j in 0..w(variant.fc) {
                 let field = low.ctx.world.field(add(w(variant.fa), j));
                 let child = instantiated_field_type(in low, ty, field.ty);
-                if contains_string_field(in low, child, next, inout budget) {
+                if contains_field_kind(in low, child, wanted, next, inout budget) {
                     return true;
                 }
             }
         }
     } else {
         for i in 0..product_count(in low, ty) {
-            if contains_string_field(
+            if contains_field_kind(
                 in low,
                 product_field_type(in low, ty, i),
+                wanted,
                 next,
                 inout budget,
             ) {
@@ -579,6 +653,51 @@ fn contains_string_field(in low: L, ty: u32, depth: u64, inout budget: u64) -> b
         }
     }
     false
+}
+
+// Return slots normally contain just the flattened product words. If
+// one word is a frame-local descriptor address, append the descriptor
+// itself and rebase the word to that copy. Each call needs a stable slot.
+pub fn sequence_result_bytes(in low: L, ty: u32) -> Option[u64] {
+    if !is_aggregate(scalar_kind(in low, ty))
+        || !layout_contains(in low, ty, ScalarKind::RegionSequence)
+    {
+        return Option::Some(0);
+    }
+    let mut budget = MAX_PAYLOAD_LAYOUT_NODES;
+    result_bytes(in low, ty, MAX_PAYLOAD_NESTING, inout budget)
+}
+
+fn result_bytes(in low: L, ty: u32, depth: u64, inout budget: u64) -> Option[u64] {
+    if depth == 0 || budget == 0 {
+        return Option::None;
+    }
+    budget = budget -% 1;
+    let kind = scalar_kind(in low, ty);
+    if kind == ScalarKind::RegionSequence {
+        return Option::Some(add(REGION_WORD_BYTES, SEQ_DESCRIPTOR_BYTES));
+    }
+    if !is_aggregate(kind) {
+        return Option::Some(REGION_WORD_BYTES);
+    }
+    let count = product_count(in low, ty);
+    if kind == ScalarKind::Enum || is_wide(kind) {
+        // Raw tagged words do not identify the active owner's offset.
+        if kind == ScalarKind::Enum && layout_contains(in low, ty, ScalarKind::RegionSequence) {
+            return Option::None;
+        }
+        return Option::Some(count *% REGION_WORD_BYTES);
+    }
+    if count == 0 {
+        return Option::Some(REGION_WORD_BYTES);
+    }
+    let mut bytes: u64 = 0;
+    for i in 0..count {
+        let field = product_field_type(in low, ty, i);
+        let size = result_bytes(in low, field, depth -% 1, inout budget)?;
+        bytes = add(bytes, size);
+    }
+    Option::Some(bytes)
 }
 
 fn nested_field_cells(in low: L, ty: u32, depth: u64, inout budget: u64) -> u64 {
@@ -704,6 +823,17 @@ pub fn sysv_shape(in low: L, f: FnR) -> bool {
     sysv_worker_shape(in low, f, Option::None)
 }
 
+// A lifted handler spells an external place as a sink parameter. Its
+// descriptor remains owned by the enclosing function.
+fn external_capture(in low: L, f: FnR, name: u32) -> bool {
+    for i in 0..f.ext_count {
+        if low.ast.ext(add(f.ext_start, i)) == name {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn sysv_worker_shape(in low: L, f: FnR, job: Option[u32]) -> bool {
     let result = scalar_kind(in low, f.result);
     let buffer = has_result_buffer(result);
@@ -713,7 +843,7 @@ pub fn sysv_worker_shape(in low: L, f: FnR, job: Option[u32]) -> bool {
         || f.generic_count != 0
         || arguments > MAX_ARGUMENTS
         || result == ScalarKind::Unsupported
-        || is_private_sequence(result)
+        || (is_private_sequence(result) && result != ScalarKind::TileSequence)
         || is_borrowed_bytes(result)
         || (result == ScalarKind::LocalString && !owned_string_signature(in low, f))
         || word_row_tags(in low, f.result).is_some()
@@ -740,6 +870,12 @@ pub fn sysv_worker_shape(in low: L, f: FnR, job: Option[u32]) -> bool {
             return false;
         }
         let kind = scalar_kind(in low, p.ty);
+        if kind == ScalarKind::TileSequence {
+            if p.pass == TyPass::Sink && !external_capture(in low, f, p.name) {
+                return false;
+            }
+            continue;
+        }
         let byte_loan = p.pass == TyPass::Inout
             && low.ctx.types.name(low.ctx.types.arg(p.ty, 0)) == low.ctx.world.k.u8_;
         if kind == ScalarKind::FixedSequence && !byte_loan {
@@ -758,8 +894,7 @@ pub fn sysv_worker_shape(in low: L, f: FnR, job: Option[u32]) -> bool {
                 && p.pass != TyPass::In
                 && !(kind == ScalarKind::ByteSlice && p.pass == TyPass::Inout))
             || kind == ScalarKind::LocalString
-            || (kind == ScalarKind::WordSlice && p.pass == TyPass::Sink)
-            || (kind == ScalarKind::ElementSlice && p.pass != TyPass::In)
+            || (is_private_slice(kind) && p.pass == TyPass::Sink)
         {
             return false;
         }
@@ -772,16 +907,7 @@ pub fn sysv_worker_shape(in low: L, f: FnR, job: Option[u32]) -> bool {
                     Option::None => return false,
                 };
             } else {
-                if p.pass != TyPass::Sink {
-                    return false;
-                }
-                let mut external = false;
-                for i in 0..f.ext_count {
-                    if low.ast.ext(add(f.ext_start, i)) == p.name {
-                        external = true;
-                    }
-                }
-                if !external {
+                if p.pass != TyPass::Sink || !external_capture(in low, f, p.name) {
                     return false;
                 }
             }
@@ -799,7 +925,10 @@ pub fn sysv_worker_shape(in low: L, f: FnR, job: Option[u32]) -> bool {
 }
 
 pub fn has_result_buffer(kind: u8) -> bool {
-    is_aggregate(kind) || kind == ScalarKind::LocalString
+    is_aggregate(kind)
+        || kind == ScalarKind::LocalString
+        || kind == ScalarKind::TileSequence
+        || kind == ScalarKind::RegionSequence
 }
 
 pub fn argument_value(in low: L, f: FnR, root: u32) -> u64 {

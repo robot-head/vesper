@@ -70,8 +70,16 @@ use @vesper/check-data::names::{
     REGION_DEREF_WORD,
     REGION_REWIND,
     SEQUENCE_IS_EMPTY,
+    TILED_WITH_REGION,
 };
-use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
+use @vesper/check-data::types::{
+    GENERATED_REPLACE_NAME,
+    TyKind,
+    TyMode,
+    TyPass,
+    substitute,
+    vars_new,
+};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{SpanRow, constructor, has_linear_region_payload, sort_span_rows};
 use self::ownership::lent_in_argument;
@@ -195,7 +203,6 @@ pub const PLACE_REPLACE: Str = "replace";
 // The argument of `replace` that moves into the place.
 const REPLACE_VALUE_ARG: u64 = 1;
 pub const PLACE_SWAP: Str = "swap";
-const TILED_WITH_REGION: Str = "TiledSeq::with_region";
 
 // A binding in scope: its name, whether it is linear, whether the
 // function owns it (a `sink` parameter or a binding of an owned value),
@@ -287,6 +294,18 @@ pub const FINDING_PROJECTED_OVERLAP: u8 = 31;
 // A handler clause that moves a binding from outside its `handle`, though the
 // clause can run again or a clause that resumes uses the binding (E0312).
 pub const FINDING_CLAUSE_MOVE: u8 = 32;
+// A handled body that replaces a binding which a clause of its handler names
+// (E0301).
+pub const FINDING_CLAUSE_REPLACED: u8 = 33;
+// A bound view of a value that no binding holds, or a view that a `handle`
+// answers of a value inside it (E1531).
+pub const FINDING_VIEW_ESCAPE: u8 = 34;
+// A handler clause that replaces a binding from outside its `handle` (E0301).
+pub const FINDING_CLAUSE_WRITE: u8 = 35;
+// A change of what other code of the same `handle` borrows while it runs: a
+// clause's of what the handled body borrows across an operation, or any of what
+// a clause borrows across its continuation (E0301).
+pub const FINDING_HANDLED_WRITE: u8 = 36;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
 // place, or moves it.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
@@ -2944,9 +2963,18 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
             by_value = true;
             effectful = false;
         }
+    } else if callee.kind == E_CLOSURE || (callee.kind == E_INDEX && callee.y == 0) {
+        // Evaluate the callee once, before its arguments. Its function type
+        // supplies the parameter passes just as it does for a local call.
+        walk(inout ck, inout st, ex.x, true);
+        fn_ty = ex_type(in ck, ex.x);
+        if fn_ty != NONE32 && ck.ctx.types.kind(fn_ty) == TyKind::Fn {
+            effectful = row_has_abort_or_open(in ck, ck.ctx.types.node(fn_ty).r2);
+        }
     } else if callee.kind == E_NAME {
         // `replace(inout place, value)`: the value moves into the place.
-        replaces = name_is(in ck, callee.x, PLACE_REPLACE);
+        replaces = name_is(in ck, callee.x, PLACE_REPLACE)
+            || name_is(in ck, callee.x, GENERATED_REPLACE_NAME);
         let local = if callee.y == 0 {
             find(in st, callee.x)
         } else {
@@ -3002,6 +3030,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                     || name_is(in ck, callee.x, SEQ_NEW)
                     || name_is(in ck, callee.x, SEQ_WITH_CAPACITY)
                     || name_is(in ck, callee.x, PLACE_REPLACE)
+                    || name_is(in ck, callee.x, GENERATED_REPLACE_NAME)
                     || name_is(in ck, callee.x, PLACE_SWAP)
                 {
                     effectful = false;
@@ -4088,9 +4117,9 @@ fn stream_element(in ck: Ck, start: u64) -> u32 {
     NONE32
 }
 
-// Whether the jump starting at `start` is one core typing refused for crossing
-// an `inout` argument loan. The program is already rejected, so the walk goes
-// on and leaves that diagnostic as the answer.
+// Whether the jump starting at `start` is one core typing refused: it crosses
+// an `inout` argument loan, or has no loop it may leave. The program is already
+// rejected, so the walk goes on and leaves that diagnostic as the answer.
 fn crossed_jump(in ck: Ck, start: u64) -> bool {
     for i in 0..ck.crossed_jumps.len() {
         if ck.crossed_jumps.try_get(i).unwrap_or(NONE64) == start {
@@ -4295,8 +4324,9 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     }
 }
 
-// Whether the closure at `ex` has a `return`, `?` or handler of its own, or a
-// parameter that shadows a binding of the function.
+// Whether the closure at `ex` has a `return`, `?` or user handler of its own,
+// or a parameter that shadows a binding of the function. A lexical region
+// has no continuation or alternate exit. Walk its local obligations.
 fn closure_unfollowed(in ck: Ck, in st: Proof, ex: Ex) -> bool {
     let mut inside = ck.inside(ex.start, ex.end);
     while let Option::Some(i) = ck.step_inside(inout inside) {
@@ -4305,7 +4335,14 @@ fn closure_unfollowed(in ck: Ck, in st: Proof, ex: Ex) -> bool {
             continue;
         }
         let k = inner.kind;
-        if k == E_RETURN || k == E_TRY || k == E_HANDLE {
+        if k == E_RETURN || k == E_TRY {
+            return true;
+        }
+        if k == E_HANDLE
+            && !(inner.y == ck.ctx.world.k.region
+                && region_declared(in ck)
+                && region_block(in ck, inner))
+        {
             return true;
         }
     }
@@ -4424,9 +4461,15 @@ fn declares_operation(in ck: Ck, ex: Ex, op: u32) -> bool {
 // it resume the handled body and so run again. The `return` clause is for no
 // operation, so it has none.
 pub fn clause_resumes(in ck: Ck, ex: Ex, c: u64) -> bool {
+    continuation(in ck, ex, c).is_some()
+}
+
+// The pattern by which clause `c` of the handler `ex` names its continuation,
+// if it does and uses the name.
+pub fn continuation(in ck: Ck, ex: Ex, c: u64) -> Option[u32] {
     let cl = match ck.clauses.try_get(widen_u64(ex.a) +% c) {
         Option::Some(x) => x,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
     // The continuation follows the operation's arguments and the state.
     let mut at = NONE64;
@@ -4441,15 +4484,14 @@ pub fn clause_resumes(in ck: Ck, ex: Ex, c: u64) -> bool {
         }
     }
     if at == NONE64 || at >= widen_u64(cl.pat_count) {
-        return false;
+        return Option::None;
     }
     let pat = u32_at(in ck.clause_pats, widen_u64(cl.pat_start) +% at);
     let body = ck.ex(cl.body);
     match ck.pat_extras.try_get(widen_u64(pat)) {
-        Option::Some(x) => {
-            ck.pats.pat(pat).kind == PAT_BIND && names_inside(in ck, x.name, body.start, body.end)
-        },
-        Option::None => false,
+        Option::Some(x) if ck.pats.pat(pat).kind == PAT_BIND
+            && names_inside(in ck, x.name, body.start, body.end) => Option::Some(pat),
+        _ => Option::None,
     }
 }
 
@@ -4909,7 +4951,16 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
         exhaust_jump(in ck, inout st, 0, ex.start, ex.end);
     } else if k == E_BREAK || k == E_CONTINUE {
-        let leaves_args = st.args != st.loop_args && !crossed_jump(in ck, ex.start);
+        let refused = crossed_jump(in ck, ex.start);
+        // A jump core typing refused at a handled body or outside every loop
+        // has no loop here to check it against.
+        if refused && (st.loop_barred || st.loop_floor == NONE64) {
+            if ex.y != 0 {
+                walk(inout ck, inout st, ex.x, true);
+            }
+            return;
+        }
+        let leaves_args = st.args != st.loop_args && !refused;
         if leaves_args || st.loop_barred || st.loop_floor == NONE64 {
             st.ok = false;
             return;

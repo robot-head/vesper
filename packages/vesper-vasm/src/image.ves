@@ -1,0 +1,142 @@
+// In-process linking of the same verified symbols that object builds emit.
+// All fixups are relative to the start of a page-aligned image. There are
+// no process addresses or executable allocations in the assembler itself.
+use @vesper/asm::apply_fixup;
+use self::bindings::{Imports, no_imports};
+use self::symbols::{Assembly, import_named, name_of, symbol_named};
+
+const PAGE_BYTES: u64 = 4096;
+const MAX_ALIGNMENT: u64 = 32768;
+
+pub struct Image {
+    pub bytes: ChunkSeq[u8],
+    pub alignment: u64,
+    // Each symbol's offset, in source order; one of another target has none.
+    pub offsets: ChunkSeq[Option[u64]],
+}
+
+pub fn empty_image() -> Image {
+    Image {
+        bytes: ChunkSeq::new[u8](),
+        alignment: PAGE_BYTES,
+        offsets: ChunkSeq::new[Option[u64]](),
+    }
+}
+
+fn place(inout image: Image, alignment: u64, in body: Slice[u8]) -> bool {
+    if alignment == 0 || alignment > MAX_ALIGNMENT || (alignment & (alignment -% 1)) != 0 {
+        return false;
+    }
+    if alignment > image.alignment {
+        image.alignment = alignment;
+    }
+    while image.bytes.len() % alignment != 0 {
+        image.bytes.push(0);
+    }
+    image.offsets.push(Option::Some(image.bytes.len()));
+    image.bytes.extend(in body);
+    true
+}
+
+pub fn link_image(in file: Assembly, target: u64) -> Option[Image] {
+    let imports = no_imports();
+    link_imports(in file, target, in "".as_bytes(), in imports)
+}
+
+pub fn link_imports(
+    in file: Assembly,
+    target: u64,
+    in library: Slice[u8],
+    in imports: Imports,
+) -> Option[Image] {
+    let mut image = empty_image();
+    if !file.imports.is_empty() {
+        image.bytes.extend(in imports.native.bytes.as_slice());
+    }
+    let native_end = image.bytes.len();
+    for i in 0..file.symbols.len() {
+        let Option::Some(sym) = file.symbols.try_get(i) else {
+            return Option::None;
+        };
+        if sym.target != target {
+            image.offsets.push(Option::None);
+            continue;
+        }
+        if !place(inout image, sym.align, in file.code[sym.code_start..sym.code_end]) {
+            return Option::None;
+        }
+    }
+    if image.bytes.len() == native_end {
+        return Option::None;
+    }
+    for i in 0..file.references.len() {
+        let Option::Some(reference) = file.references.try_get(i) else {
+            return Option::None;
+        };
+        let Option::Some(owner) = file.symbols.try_get(reference.symbol) else {
+            return Option::None;
+        };
+        if owner.target != target {
+            continue;
+        }
+        let Option::Some(Option::Some(start)) = image.offsets.try_get(reference.symbol) else {
+            return Option::None;
+        };
+        let site = start +% reference.offset;
+        let name = name_of(in file, reference.name_start, reference.name_end);
+        let offset = match symbol_named(in file, target, in name.as_slice()) {
+            Option::Some(destination) => {
+                let Option::Some(Option::Some(at)) = image.offsets.try_get(destination) else {
+                    return Option::None;
+                };
+                at
+            },
+            Option::None => {
+                if import_named(in file, in name.as_slice()).is_none() {
+                    return Option::None;
+                }
+                let Option::Some(binding) = imports.resolve(in library, in name.as_slice()) else {
+                    return Option::None;
+                };
+                if binding >= native_end {
+                    return Option::None;
+                }
+                binding
+            },
+        };
+        if !apply_fixup(inout image.bytes, reference.kind, site, offset) {
+            return Option::None;
+        }
+    }
+    Option::Some(image)
+}
+
+test {
+    use self::{TARGET_AAPCS64, TARGET_SYSV, assemble_file};
+    use self::symbols::symbol_named;
+
+    fn test_image_contains_the_checked_targets_only() -> bool {
+        let input = "module a::m;\ncontract f() -> Unit;\ncontract g() -> Unit;\naddress g_address = g;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> -- jmp g\n}\n@target(arch = x86_64, abi = sysv)\n@align(32)\nroutine g {} {\n>> -- ret\n}\n@target(arch = aarch64, abi = aapcs64)\nroutine f {} {\n>> -- b g\n}\n@target(arch = aarch64, abi = aapcs64)\n@align(32)\nroutine g {} {\n>> -- ret\n}\n";
+        let file = assemble_file(in input.as_bytes());
+        if !file.ok {
+            return false;
+        }
+        let Option::Some(x86) = link_image(in file.assembly, TARGET_SYSV) else {
+            return false;
+        };
+        let Option::Some(arm) = link_image(in file.assembly, TARGET_AAPCS64) else {
+            return false;
+        };
+        let at = symbol_named(in file.assembly, TARGET_AAPCS64, in "g_address".as_bytes())
+            .unwrap_or(0);
+        let accessor = match arm.offsets.try_get(at) {
+            Option::Some(Option::Some(offset)) => offset,
+            _ => 0,
+        };
+        // x86 uses the displacement from the end of the branch. AArch64
+        // uses the distance in instructions and the low 12 bits for ADD.
+        x86.bytes.as_slice().try_read_u32_le(1) == Option::Some(27)
+            && arm.bytes.as_slice().try_read_u32_le(0) == Option::Some(0x14000008)
+            && arm.bytes.as_slice().try_read_u32_le(accessor +% 4) == Option::Some(0x91008000)
+    }
+}

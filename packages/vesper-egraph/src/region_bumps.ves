@@ -1,0 +1,98 @@
+//! Combine adjacent, equally aligned allocations relative to the first
+//! aligned address. The runtime pays the first padding once. The proof
+//! for each later bump must accept its unpadded offset in the same run.
+use self::arena::{ArenaBump, ArenaRequest, check_arena_bump};
+
+pub copy struct RegionBumps {
+    handler: u64,
+    token: u64,
+    alignment: u64,
+    limit: u64,
+    bytes: u64,
+    records: u64,
+}
+
+impl RegionBumps {
+    pub fn start(handler: u64, token: u64, alignment: u64, limit: u64) -> RegionBumps {
+        RegionBumps { handler, token, alignment, limit, bytes: 0, records: 0 }
+    }
+
+    // The caller establishes that the intervening instruction cannot
+    // observe or alter the cursor, fail, or transfer control.
+    pub fn pass_token(inout self.{token}, before: u64, after: u64) -> bool {
+        if self.token != before {
+            return false;
+        }
+        self.token = after;
+        true
+    }
+
+    pub fn append(
+        in self,
+        handler: u64,
+        before: u64,
+        after: u64,
+        bytes: u64,
+    ) -> Option[RegionBumps] {
+        let request = ArenaRequest {
+            handler,
+            token: before,
+            cursor: self.bytes,
+            limit: self.limit,
+            alignment: self.alignment,
+            bytes,
+        };
+        let bump = ArenaBump {
+            handler: self.handler,
+            token: self.token,
+            address: self.bytes,
+            next: self.bytes +% bytes,
+            work: bytes,
+        };
+        if bytes == 0 || !check_arena_bump(in request, in bump) {
+            return Option::None;
+        }
+        // Every record consumes at least one byte, so its count cannot
+        // overflow before the checked sum does.
+        let mut extended = self;
+        extended.bytes = bump.next;
+        extended.records = self.records +% 1;
+        extended.token = after;
+        Option::Some(extended)
+    }
+}
+
+test {
+    @test
+    fn exact_fit_preserves_every_record() -> bool {
+        let start = RegionBumps::start(5, 7, 8, 32);
+        let mut first = start.append(5, 7, 8, 8).unwrap_or(start);
+        if !first.pass_token(8, 9) {
+            return false;
+        }
+        let run = first.append(5, 9, 10, 24).unwrap_or(start);
+        run.append(5, 10, 11, 8).is_none() && run.records == 2 && run.bytes == 32 && run.token == 10
+    }
+
+    @test
+    fn discontinuity_does_not_change_the_run() -> bool {
+        let mut start = RegionBumps::start(5, 7, 8, 32);
+        let run = start.append(5, 7, 8, 7).unwrap_or(start);
+        start.append(6, 7, 8, 8).is_none()
+            && !start.pass_token(8, 9)
+            && start.append(5, 8, 9, 8).is_none()
+            && start.append(5, 7, 8, 0).is_none()
+            && run.append(5, 8, 9, 8).is_none()
+            && run.records == 1
+            && run.bytes == 7
+            && run.token == 8
+    }
+
+    @test
+    fn wrapping_the_end_is_not_a_fit() -> bool {
+        let limit = 0u64 -% 1;
+        let start = RegionBumps::start(1, 0, 8, limit);
+        let run = start.append(1, 0, 1, limit -% 7).unwrap_or(start);
+        run.append(1, 1, 2, 8).is_none() && run.bytes == limit -% 7 && run.records == 1
+    }
+}

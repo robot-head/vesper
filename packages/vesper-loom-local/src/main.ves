@@ -24,10 +24,12 @@
 // key ring and a witness key of its own, under a root signed elsewhere, takes
 // GitHub Actions tokens alone, and is reached through a web server that ends
 // TLS in front of it.
-use self::api::{grant, new_service};
+use self::accounts::grant;
 use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/sugar::guard;
 use @vesper/crypto::{CryptoError, random};
+use @vesper/loom-auth::mint_identity;
+use @vesper/loom-client::{TEST_AUDIENCE, now, say, secure_url, server_url, yanks_at};
 use @vesper/loom-publish::{TestRegistry, root_digest};
 use @vesper/loom-vpkg::{VpkgError, pack_dir};
 use @vesper/tool-kit::{
@@ -42,13 +44,14 @@ use @vesper/tool-kit::{
     report_error,
     same,
 };
-use self::client::{identity, uploads, yanks_at};
-use self::disk::{initialize, load, public_url, root_request, write_public};
-use self::keys::token_seed;
-use self::release::{Outcome, Tools, find_tools, now, release, retract, say};
+use self::api::new_service;
+use self::disk::{initialize, kept_current, public_url, root_request, unloaded, write_public};
+use self::keys::{IDENTITY_ISSUER, identity_seed, token_seed};
+use self::lock::{lock_directory, unlock_directory};
+use self::release::{Outcome, Tools, find_tools, release, retract};
 use self::serve::{listen_local, serve};
 use self::signers::{GITHUB_KEYS_URL, reread, signers};
-use self::site::{secure_url, server_url};
+use self::upload::uploads;
 
 const HELP: Str = "Usage: loom-local init DIR [--kms RING [--root FILE --public-url URL]] | root-request DIR --kms RING\n       loom-local publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N] [--unconfined] [--github-keys FILE|URL]\n       loom-local grant DIR ACCOUNT NAME | login ACCOUNT | upload URL PACKAGE_DIR | yank URL NAME VERSION REASON\n\nA registry kept in DIR. Without --public-url it is a test registry, served to this machine: its keys are fixed and public, so anyone can sign what it signs and sign in to it as anyone.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead, on a test registry alone.\nWith --kms, the daily keys are those in the Google Cloud KMS key ring RING, projects/P/locations/L/keyRings/R, reached through gcloud (VESPER_GCLOUD, or gcloud on PATH).\nA public registry is known by URL, https://HOST. root-request writes DIR/root.request, vesper-loom-root signs it into the root FILE away from the server, and init takes that root. serve listens on 127.0.0.1 for the web server that answers URL.\nupload and yank URL take an identity token from VESPER_ID_TOKEN; URL is https, or http://127.0.0.1:PORT.\nWith --github-keys, the server takes GitHub Actions tokens signed by a key of FILE or URL, and ACCOUNT is the repository, owner/name. A public registry reads GitHub's own unless told otherwise.\n";
 const OPTION_HELP: Str = "--help";
@@ -96,6 +99,24 @@ fn port_of(in text: Slice[u8]) -> u64 {
     if value > MAX_PORT { 0 } else { value }
 }
 
+// Prints an identity token for `account` from the test identity provider.
+fn identity(in account: Slice[u8], inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto]] {
+    let time = now(inout message);
+    if time == 0 {
+        return false;
+    }
+    let mut token = mint_identity(
+        in IDENTITY_ISSUER.as_bytes(),
+        in account,
+        in TEST_AUDIENCE.as_bytes(),
+        time,
+        in identity_seed().as_slice(),
+    );
+    token.extend(in "\n".as_bytes());
+    print(in token.as_slice())
+}
+
 fn publishes(
     in directory: Slice[u8],
     in package: Slice[u8],
@@ -118,10 +139,13 @@ fn publishes(
         return false;
     }
     let mut report = ChunkSeq::new[u8]();
+    let mut loaded = unloaded();
     let outcome = release(
         in directory,
         in archive.as_slice(),
+        in "".as_bytes(),
         in tools,
+        inout loaded,
         inout message,
         inout report,
     );
@@ -143,6 +167,7 @@ fn configuration(in registry: TestRegistry, in url: Slice[u8]) -> ChunkSeq[u8] e
     url_line(inout r#out, in "index_url", in url);
     url_line(inout r#out, in "cas_url", in url);
     url_line(inout r#out, in "tlog_url", in url);
+    url_line(inout r#out, in "api_url", in url);
     r#out.extend(in "tuf_root_sha256 = \"".as_bytes());
     let pin = root_digest(in registry);
     r#out.extend(in pin.as_slice());
@@ -192,12 +217,11 @@ fn serves(
         );
         return false;
     }
-    let mut held = ChunkSeq::new[TestRegistry]();
-    let mut count: u64 = 0;
-    if !load(in directory, inout held, inout count, inout message) {
+    let mut loaded = unloaded();
+    if !kept_current(in directory, inout loaded, inout message) {
         return false;
     }
-    guard let Option::Some(registry) = held.pop() else {
+    guard let Option::Some(registry) = loaded.held.pop() else {
         return false;
     };
     let mut place = ChunkSeq::new[u8]();
@@ -220,11 +244,13 @@ fn serves(
         say(inout message, in "cannot make a token key");
         return false;
     }
-    let listener = listen_local(port);
-    if listener < 0 {
-        say(inout message, in "cannot listen on the port");
-        return false;
-    }
+    let listener = match listen_local(port) {
+        Option::Some(listener) => listener,
+        Option::None => {
+            say(inout message, in "cannot listen on the port");
+            return false;
+        },
+    };
     let mut local = ChunkSeq::new[u8]();
     local.extend(in LOCAL_PREFIX.as_bytes());
     push_decimal(inout local, port);
@@ -244,6 +270,7 @@ fn serves(
     }
     let text = configuration(in registry, in base.as_slice());
     banner.extend(in text.as_slice());
+    loaded.held.push(sink registry);
     // Without the compiler or its confinement the registry is still read.
     let mut tools = Tools { compiler: ChunkSeq::new[u8](), confine: ChunkSeq::new[u8]() };
     let mut unavailable = ChunkSeq::new[u8]();
@@ -260,6 +287,7 @@ fn serves(
         sink unavailable,
         sink keys,
         sink seed,
+        sink loaded,
     );
     serve(listener, in directory, inout service);
     true
@@ -339,6 +367,11 @@ fn initializes(in directory: Slice[u8], sink options: Options, inout message: Ch
     print(in said.as_slice())
 }
 
+fn locked_out(inout message: ChunkSeq[u8]) -> bool {
+    say(inout message, in "cannot lock the directory; is there a registry here?");
+    false
+}
+
 fn refused_usage(inout message: ChunkSeq[u8]) -> bool {
     say(inout message, in "bad arguments; see --help");
     false
@@ -393,7 +426,19 @@ pub fn main() -> u64
         if count == 4 && !unconfined {
             refused_usage(inout message)
         } else {
-            publishes(in directory.as_slice(), in package.as_slice(), !unconfined, inout message)
+            match lock_directory(in directory.as_slice()) {
+                Option::None => locked_out(inout message),
+                Option::Some(held) => {
+                    let published = publishes(
+                        in directory.as_slice(),
+                        in package.as_slice(),
+                        !unconfined,
+                        inout message,
+                    );
+                    unlock_directory(held);
+                    published
+                },
+            }
         }
     } else if same(in command.as_slice(), in COMMAND_UPLOAD.as_bytes()) && count == 3 {
         let package = argument(in args, 2);
@@ -401,19 +446,40 @@ pub fn main() -> u64
     } else if same(in command.as_slice(), in COMMAND_GRANT.as_bytes()) && count == 4 {
         let account = argument(in args, 2);
         let name = argument(in args, 3);
-        grant(in directory.as_slice(), in account.as_slice(), in name.as_slice(), inout message)
+        match lock_directory(in directory.as_slice()) {
+            Option::None => locked_out(inout message),
+            Option::Some(held) => {
+                let granted = grant(
+                    in directory.as_slice(),
+                    in account.as_slice(),
+                    in name.as_slice(),
+                    inout message,
+                );
+                unlock_directory(held);
+                granted
+            },
+        }
     } else if same(in command.as_slice(), in COMMAND_YANK.as_bytes()) && count == 4 {
         let name = argument(in args, 2);
         let version = argument(in args, 3);
         let none = "".as_bytes();
-        retract(
-            in directory.as_slice(),
-            in name.as_slice(),
-            in version.as_slice(),
-            in none,
-            inout message,
-        )
-            == Outcome::ChangeDone
+        match lock_directory(in directory.as_slice()) {
+            Option::None => locked_out(inout message),
+            Option::Some(held) => {
+                let mut loaded = unloaded();
+                let outcome = retract(
+                    in directory.as_slice(),
+                    in name.as_slice(),
+                    in version.as_slice(),
+                    in none,
+                    in none,
+                    inout loaded,
+                    inout message,
+                );
+                unlock_directory(held);
+                outcome == Outcome::ChangeDone
+            },
+        }
     } else if same(in command.as_slice(), in COMMAND_YANK.as_bytes()) && count == 5 {
         let name = argument(in args, 2);
         let version = argument(in args, 3);
@@ -425,6 +491,7 @@ pub fn main() -> u64
             in reason.as_slice(),
             inout message,
         )
+            && print(in "yanked\n".as_bytes())
     } else if same(in command.as_slice(), in COMMAND_SERVE.as_bytes()) {
         let mut port = DEFAULT_PORT;
         let mut confined = true;

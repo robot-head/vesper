@@ -20,7 +20,10 @@
 // followed by four words per field: number, Value index (U32 0 .. Bytes
 // 12, Message 13), then the scalar's 64-bit two's-complement bits, or a
 // byte range (start, length) of the input (decoding) or the arena
-// (encoding). A Message field is followed by the nested message.
+// (encoding). A Message field is followed by the nested message, and the
+// third word of its record is the stream index just past that message. The
+// decoder writes it and the encoder reads it, so a decoded stream is an
+// encoder's input as it stands.
 use self::{GErr};
 use self::common::{add_or, fail, leb_len, max, min, mul_or, put_leb, sw};
 use self::framing::leb_decode;
@@ -43,6 +46,9 @@ const K_BYTES: u64 = 12;
 const K_MESSAGE: u64 = 13;
 // Schema fields and stream fields are four words each.
 const FIELD_WORDS: u64 = 4;
+// The word of a nested message's record that holds the stream index just past
+// that message.
+const RECORD_END: u64 = 2;
 // The Protobuf encoding (protobuf.dev/programming-guides/encoding, and
 // src/protobuf.rs): field numbers are below 2^29 and skip the reserved
 // 19000..=19999; a key is `number << 3 | wire type`.
@@ -67,6 +73,8 @@ const HARD_DEPTH: u64 = 64;
 struct SchemaWalk {
     budget: Pb,
     heights: ChunkSeq[u64],
+    // Messages whose height is being computed.
+    open: ChunkSeq[bool],
 }
 
 // Two's-complement masks for sign extension and ZigZag.
@@ -246,9 +254,14 @@ pub fn validate(in schema: Slice[u64], root: u64, in lim: Slice[u64]) -> Unit ef
     }
     let bytes = mul_or(n, sw(in lim, 10), 10, 0);
     metadata(inout b, bytes);
-    let mut walk = SchemaWalk { budget: b, heights: ChunkSeq::new[u64]() };
+    let mut walk = SchemaWalk {
+        budget: b,
+        heights: ChunkSeq::new[u64](),
+        open: ChunkSeq::new[bool](),
+    };
     for i in 0..n {
         walk.heights.push(0);
+        walk.open.push(false);
     }
     for id in 0..n {
         schema_depth(in schema, inout walk, id, 1);
@@ -263,14 +276,14 @@ fn schema_depth(in schema: Slice[u64], inout walk: SchemaWalk, id: u64, depth: u
     eff [Fail[GErr]] {
     work(inout walk.budget, 1);
     let cached = mget(in walk.heights.as_slice(), id);
-    if cached == ALL_ONES {
+    if (walk.open.try_get(id)).unwrap_or(false) {
         fail(2, id);
     }
     bound(depth, walk.budget.max_depth, 17);
     if cached != 0 {
         return cached;
     }
-    walk.heights.try_set(id, ALL_ONES);
+    walk.open.try_set(id, true);
     let mut height: u64 = 1;
     let count = sw(in schema, msg_rec(in schema, id));
     for i in 0..count {
@@ -284,6 +297,7 @@ fn schema_depth(in schema: Slice[u64], inout walk: SchemaWalk, id: u64, depth: u
     }
     bound(height, walk.budget.max_depth, 17);
     walk.heights.try_set(id, height);
+    walk.open.try_set(id, false);
     height
 }
 
@@ -459,6 +473,7 @@ fn message(
                 push4(inout r#out, number, kind, start, finish -% start);
             } else if kind == K_MESSAGE {
                 let finish = range(in input, inout b, end);
+                let record = r#out.len();
                 push4(inout r#out, number, K_MESSAGE, 0, 0);
                 message(
                     in schema,
@@ -469,6 +484,8 @@ fn message(
                     finish,
                     depth +% 1,
                 );
+                let past = r#out.len();
+                r#out.try_set(record +% RECORD_END, past);
             } else {
                 let v = scalar(in input, inout b, kind, end);
                 push4(inout r#out, number, kind, v, 0);
@@ -675,12 +692,11 @@ fn scan_message(
     size
 }
 
-// The stream offset of the field after the one at `cur`.
 // The record after the field at `cur`: a nested message's record holds
-// the index just past its subtree (src/port.rs), so no walk is needed.
+// the index just past its subtree, so no walk is needed.
 fn next_field(in vals: Slice[u64], cur: u64) -> u64 {
     if w(in vals, cur +% 1) == K_MESSAGE {
-        w(in vals, cur +% 2)
+        w(in vals, cur +% RECORD_END)
     } else {
         cur +% FIELD_WORDS
     }

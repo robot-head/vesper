@@ -6,10 +6,10 @@ use self::arith::remainder;
 use self::layout::{FieldKind, Node, WireLayout, child_named};
 use self::sys::bridge_memory::start_of;
 use self::text::same_bytes;
-use self::types::{BITS_PER_BYTE, CARRIER_BITS, Integer, is_little};
+use self::types::{BITS_PER_BYTE, CARRIER_BITS, Integer, WIDE_BITS, is_little};
 
 const ASCII_DOT: u8 = 46;
-const NO_BYTES: u64 = 0;
+const FIRST_BYTE: u64 = 0;
 
 pub copy struct WireView {
     // Where the record starts in the buffer.
@@ -60,7 +60,7 @@ pub fn view_wire(in layout: WireLayout, in bytes: Slice[u8]) -> Result[WireView,
         );
     }
     if layout.alignment > 1 {
-        let address = start_of(in bytes, NO_BYTES);
+        let address = start_of(in bytes, FIRST_BYTE);
         if remainder(address, layout.alignment) != 0 {
             return Result::Err[WireView, ViewError](
                 ViewError::BufferMisaligned { required: layout.alignment },
@@ -188,18 +188,43 @@ copy struct Slot {
     width: u64,
 }
 
+fn extent_error(view: WireView, actual: u64) -> Option[ViewError] {
+    if view.at > u64::MAX -% view.size {
+        return Option::Some(ViewError::OutOfRange);
+    }
+    let needed = view.at +% view.size;
+    if needed > actual {
+        return Option::Some(ViewError::ShortBuffer { needed, actual });
+    }
+    Option::None
+}
+
 fn integer_slot(
     in layout: WireLayout,
     view: WireView,
     in path: Slice[u8],
+    actual: u64,
+    capacity: u32,
 ) -> Result[Slot, ViewError] {
+    // A dynamic descriptor may be retained after the original slice has
+    // changed. Refuse a shortened buffer before reading or writing any byte.
+    if let Option::Some(e) = extent_error(view, actual) {
+        return Result::Err[Slot, ViewError](e);
+    }
     match locate(in layout, view, in path) {
         Result::Err(e) => Result::Err[Slot, ViewError](e),
         Result::Ok(found) => match found.node.kind {
-            FieldKind::KindInteger(integer) =>
+            FieldKind::KindInteger(integer) => {
+                if widen_u32(integer.bits) > capacity
+                    || found.offset > view.size
+                    || found.node.size > view.size -% found.offset
+                {
+                    return Result::Err[Slot, ViewError](ViewError::OutOfRange);
+                }
                 Result::Ok[Slot, ViewError](
                     Slot { integer, start: view.at +% found.offset, width: found.node.size },
-                ),
+                )
+            },
             _ => Result::Err[Slot, ViewError](ViewError::ExpectedInteger),
         },
     }
@@ -226,7 +251,7 @@ pub fn view_read_u64(
     in bytes: Slice[u8],
     in path: Slice[u8],
 ) -> Result[u64, ViewError] {
-    match integer_slot(in layout, view, in path) {
+    match integer_slot(in layout, view, in path, bytes.len(), CARRIER_BITS) {
         Result::Err(e) => Result::Err[u64, ViewError](e),
         Result::Ok(slot) => if slot.integer.signed {
             Result::Err[u64, ViewError](ViewError::SignednessMismatch)
@@ -242,7 +267,7 @@ pub fn view_read_i64(
     in bytes: Slice[u8],
     in path: Slice[u8],
 ) -> Result[i64, ViewError] {
-    match integer_slot(in layout, view, in path) {
+    match integer_slot(in layout, view, in path, bytes.len(), CARRIER_BITS) {
         Result::Err(e) => Result::Err[i64, ViewError](e),
         Result::Ok(slot) => if slot.integer.signed {
             Result::Ok[i64, ViewError](
@@ -269,7 +294,7 @@ pub fn view_write_u64(
     in path: Slice[u8],
     value: u64,
 ) -> Result[Unit, ViewError] {
-    let slot = match integer_slot(in layout, view, in path) {
+    let slot = match integer_slot(in layout, view, in path, bytes.len(), CARRIER_BITS) {
         Result::Ok(s) => s,
         Result::Err(e) => return Result::Err[Unit, ViewError](e),
     };
@@ -291,7 +316,7 @@ pub fn view_write_i64(
     in path: Slice[u8],
     value: i64,
 ) -> Result[Unit, ViewError] {
-    let slot = match integer_slot(in layout, view, in path) {
+    let slot = match integer_slot(in layout, view, in path, bytes.len(), CARRIER_BITS) {
         Result::Ok(s) => s,
         Result::Err(e) => return Result::Err[Unit, ViewError](e),
     };
@@ -303,6 +328,105 @@ pub fn view_write_i64(
         return Result::Err[Unit, ViewError](ViewError::OutOfRange);
     }
     store(slot, inout bytes, raw);
+    Result::Ok[Unit, ViewError](())
+}
+
+fn load_wide(slot: Slot, in bytes: Slice[u8]) -> u128 {
+    let mut value: u128 = 0;
+    for i in 0..slot.width {
+        let byte = widen_u128(bytes.try_get(slot.start +% i).unwrap_or(0));
+        value = value | wrapping_shl_u128(byte, shift_of(slot.integer, i, slot.width));
+    }
+    value
+}
+
+fn sign_extend_wide(value: u128, bits: u32) -> i128 {
+    let shift = WIDE_BITS -% bits;
+    wrapping_shr_i128(wrapping_i128(wrapping_shl_u128(value, shift)), shift)
+}
+
+pub fn view_read_u128(
+    in layout: WireLayout,
+    view: WireView,
+    in bytes: Slice[u8],
+    in path: Slice[u8],
+) -> Result[u128, ViewError] {
+    match integer_slot(in layout, view, in path, bytes.len(), WIDE_BITS) {
+        Result::Err(e) => Result::Err[u128, ViewError](e),
+        Result::Ok(slot) => if slot.integer.signed {
+            Result::Err[u128, ViewError](ViewError::SignednessMismatch)
+        } else {
+            Result::Ok[u128, ViewError](load_wide(slot, in bytes))
+        },
+    }
+}
+
+pub fn view_read_i128(
+    in layout: WireLayout,
+    view: WireView,
+    in bytes: Slice[u8],
+    in path: Slice[u8],
+) -> Result[i128, ViewError] {
+    match integer_slot(in layout, view, in path, bytes.len(), WIDE_BITS) {
+        Result::Err(e) => Result::Err[i128, ViewError](e),
+        Result::Ok(slot) => if slot.integer.signed {
+            Result::Ok[i128, ViewError](
+                sign_extend_wide(load_wide(slot, in bytes), widen_u32(slot.integer.bits)),
+            )
+        } else {
+            Result::Err[i128, ViewError](ViewError::SignednessMismatch)
+        },
+    }
+}
+
+fn store_wide(slot: Slot, inout bytes: Slice[u8], value: u128) {
+    for i in 0..slot.width {
+        let byte = wrapping_u8(wrapping_shr_u128(value, shift_of(slot.integer, i, slot.width)));
+        let _ = bytes.try_set(slot.start +% i, byte);
+    }
+}
+
+pub fn view_write_u128(
+    in layout: WireLayout,
+    view: WireView,
+    inout bytes: Slice[u8],
+    in path: Slice[u8],
+    value: u128,
+) -> Result[Unit, ViewError] {
+    let slot = match integer_slot(in layout, view, in path, bytes.len(), WIDE_BITS) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err[Unit, ViewError](e),
+    };
+    if slot.integer.signed {
+        return Result::Err[Unit, ViewError](ViewError::SignednessMismatch);
+    }
+    let bits = widen_u32(slot.integer.bits);
+    if bits < WIDE_BITS && wrapping_shr_u128(value, bits) != 0 {
+        return Result::Err[Unit, ViewError](ViewError::OutOfRange);
+    }
+    store_wide(slot, inout bytes, value);
+    Result::Ok[Unit, ViewError](())
+}
+
+pub fn view_write_i128(
+    in layout: WireLayout,
+    view: WireView,
+    inout bytes: Slice[u8],
+    in path: Slice[u8],
+    value: i128,
+) -> Result[Unit, ViewError] {
+    let slot = match integer_slot(in layout, view, in path, bytes.len(), WIDE_BITS) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err[Unit, ViewError](e),
+    };
+    if !slot.integer.signed {
+        return Result::Err[Unit, ViewError](ViewError::SignednessMismatch);
+    }
+    let raw = wrapping_u128(value);
+    if sign_extend_wide(raw, widen_u32(slot.integer.bits)) != value {
+        return Result::Err[Unit, ViewError](ViewError::OutOfRange);
+    }
+    store_wide(slot, inout bytes, raw);
     Result::Ok[Unit, ViewError](())
 }
 
@@ -352,6 +476,9 @@ pub fn view_validate_padding(
     view: WireView,
     in bytes: Slice[u8],
 ) -> Result[Unit, ViewError] {
+    if let Option::Some(e) = extent_error(view, bytes.len()) {
+        return Result::Err[Unit, ViewError](e);
+    }
     match dirty_padding(in layout, view.first, view.count, view.at, in bytes) {
         Option::Some(position) =>
             Result::Err[Unit, ViewError](

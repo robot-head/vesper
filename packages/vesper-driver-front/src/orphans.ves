@@ -1,0 +1,227 @@
+// The orphan rule over a package graph (manuscript 7.3): the package of a
+// canonical implementation declares its trait, or a type the trait is applied to
+// that no type parameter precedes. A generic type covers its arguments, so they
+// do not count. A single file is one package, so only a graph can break the rule.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    Ast,
+    ConfNode,
+    GenericNode,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    find_local_trait_node,
+    list_at,
+    list_len,
+    none,
+    type_at,
+};
+use @vesper/check-collect::name_text;
+use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
+
+const ORPHAN_CODE: Str = "E0605";
+
+// An implementation that breaks the rule.
+pub struct Orphan {
+    pub code: Str,
+    pub message: ChunkSeq[u8],
+    pub start: u64,
+    pub end: u64,
+}
+
+// What the types of an implementation's head say, in order.
+copy enum HeadCover {
+    AllForeign,
+    OwnType,
+    BareParameter,
+    // The type is not known before the module's aliases are expanded.
+    NamesAlias,
+}
+
+// The first implementation that breaks the rule, if one does.
+enum OrphanScan {
+    NoOrphan,
+    OrphanFound(Orphan),
+    AliasInHead,
+}
+
+// A source file of a graph: its package and the bytes it takes.
+copy struct FileSpan {
+    package: u64,
+    start: u64,
+    end: u64,
+}
+
+pub struct PackageFiles {
+    rows: ChunkSeq[FileSpan],
+}
+
+pub fn package_files() -> PackageFiles {
+    PackageFiles { rows: ChunkSeq::new[FileSpan]() }
+}
+
+impl PackageFiles {
+    pub fn push(inout self, package: u64, start: u64, end: u64) {
+        self.rows.push(FileSpan { package, start, end });
+    }
+
+    // The package of the file that holds the byte `at`.
+    fn package_at(in self, at: u32) -> Option[u64] {
+        let byte = widen_u64(at);
+        for i in 0..self.rows.len() {
+            if let Option::Some(file) = self.rows.try_get(i) {
+                if byte >= file.start && byte < file.end {
+                    return Option::Some(file.package);
+                }
+            }
+        }
+        Option::None
+    }
+}
+
+fn names_generic(in a: Ast, generics: u32, name: u32) -> bool {
+    for i in 0..list_len(in a, generics) {
+        if let Option::Some(g) = a.generics
+            .get(idx_from_raw[GenericNode](list_at(in a, generics, i)))
+        {
+            if g.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn names_alias(in a: Ast, name: u32) -> bool {
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            if alias.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn covered_list(
+    in a: Ast,
+    in files: PackageFiles,
+    package: u64,
+    generics: u32,
+    list: u32,
+) -> HeadCover {
+    for i in 0..list_len(in a, list) {
+        let cover = covered(in a, in files, package, generics, list_at(in a, list, i));
+        if cover != HeadCover::AllForeign {
+            return cover;
+        }
+    }
+    HeadCover::AllForeign
+}
+
+// What the type `id` says for an implementation in `package` whose type
+// parameters are `generics`.
+fn covered(in a: Ast, in files: PackageFiles, package: u64, generics: u32, id: u32) -> HeadCover {
+    let node = type_at(in a, id);
+    if node.kind == TYPE_TUPLE {
+        return covered_list(in a, in files, package, generics, node.a);
+    }
+    if node.kind != TYPE_NAMED {
+        return HeadCover::AllForeign;
+    }
+    if list_len(in a, node.b) == 0 && names_generic(in a, generics, node.a) {
+        return HeadCover::BareParameter;
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.name == node.a && files.package_at(adt.start) == Option::Some(package) {
+                return HeadCover::OwnType;
+            }
+        }
+    }
+    if names_alias(in a, node.a) {
+        return HeadCover::NamesAlias;
+    }
+    HeadCover::AllForeign
+}
+
+fn is_orphan(in a: Ast, in files: PackageFiles, conf: ConfNode) -> Option[HeadCover] {
+    // Generated declarations belong to no file of the graph.
+    let package = files.package_at(conf.start)?;
+    let applied = a.trait_refs.at(widen_u64(conf.trait_ref))?;
+    if let Option::Some(declared) = a.traits.at(widen_u64(find_local_trait_node(
+        in a,
+        applied.name,
+    ))) {
+        if files.package_at(declared.start) == Option::Some(package) {
+            return Option::None;
+        }
+    }
+    let own = covered(in a, in files, package, conf.generics, conf.self_ty);
+    let cover = if own == HeadCover::AllForeign {
+        covered_list(in a, in files, package, conf.generics, applied.args)
+    } else {
+        own
+    };
+    if cover == HeadCover::OwnType {
+        Option::None
+    } else {
+        Option::Some(cover)
+    }
+}
+
+// The first canonical implementation of the graph's module `a` that breaks
+// the rule.
+pub fn first_orphan(in a: Ast, in files: PackageFiles) -> Option[Orphan] {
+    match scan(in a, in files) {
+        OrphanScan::NoOrphan => Option::None,
+        OrphanScan::OrphanFound(orphan) => Option::Some(orphan),
+        // Expanding copies the module, so only a head that names an alias
+        // pays for it.
+        OrphanScan::AliasInHead => match expand_type_aliases(in a) {
+            AliasExpansion::AliasExpanded(expanded) => match scan(in expanded, in files) {
+                OrphanScan::OrphanFound(orphan) => Option::Some(orphan),
+                _ => Option::None,
+            },
+            _ => Option::None,
+        },
+    }
+}
+
+fn scan(in a: Ast, in files: PackageFiles) -> OrphanScan {
+    for i in 0..a.confs.len() {
+        let Option::Some(conf) = a.confs.at(i) else {
+            continue;
+        };
+        if conf.model != none() {
+            continue;
+        }
+        let Option::Some(cover) = is_orphan(in a, in files, conf) else {
+            continue;
+        };
+        if cover == HeadCover::NamesAlias {
+            return OrphanScan::AliasInHead;
+        }
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "PACT0101: orphan canonical impl: ".as_bytes());
+        if cover == HeadCover::BareParameter {
+            message.extend(in "a type parameter precedes any type of this package".as_bytes());
+        } else {
+            message.extend(in "neither trait ".as_bytes());
+            if let Option::Some(applied) = a.trait_refs.at(widen_u64(conf.trait_ref)) {
+                message.extend(in name_text(in a, applied.name).as_bytes());
+            }
+            message.extend(
+                in " nor any type it is applied to is defined in this package".as_bytes()
+            );
+        }
+        message.extend(in "; declare a named `model` instead".as_bytes());
+        return OrphanScan::OrphanFound(Orphan {
+            code: ORPHAN_CODE,
+            message,
+            start: widen_u64(conf.start),
+            end: widen_u64(conf.end),
+        });
+    }
+    OrphanScan::NoOrphan
+}

@@ -17,9 +17,10 @@
 // receives and builds the values with `make_tuple` and `make_data`.
 
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at};
-use @vesper/check-data::world::constructor;
+use @vesper/check-data::world::{Variant, constructor};
 use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8};
 use self::machine::{
+    Agg,
     M,
     NONE32,
     NONE64,
@@ -141,16 +142,21 @@ pub fn make_tuple(
     make(inout machine, T_TUPLE, 0, start)
 }
 
-// The value of constructor `ctor` with the fields `names[i]` = `values[i]`,
-// pushed in the constructor's declared order. None when the constructor is
-// unknown or the fields are not exactly its own.
+// The value of constructor `ctor` of the type `named` with the fields
+// `names[i]` = `values[i]`, pushed in the constructor's declared order. A
+// `named` that has no such constructor stands for any type that has one. None
+// when the constructor is unknown or the fields are not exactly its own.
 pub fn make_data(
     inout machine.{heap, kid_names, kids, ctx.world}: M,
+    named: u32,
     ctor: u32,
     in names: ChunkSeq[u32],
     in values: ChunkSeq[Val],
 ) -> Option[Val] {
-    let found = constructor(in machine.ctx.world, NONE32, ctor);
+    let mut found = constructor(in machine.ctx.world, named, ctor);
+    if found == NONE64 {
+        found = constructor(in machine.ctx.world, NONE32, ctor);
+    }
     if found == NONE64 {
         return Option::None;
     }
@@ -313,11 +319,48 @@ fn bits_of(kind: u8) -> u64 {
     }
 }
 
+// The constructor a data value was made with. A value does not carry its
+// type, so this is the first variant of its name that has its fields, or the
+// first of its name when none does.
+fn constructor_of(in machine: M, aggregate: Agg) -> u64 {
+    for i in 0..machine.ctx.world.adts.len() {
+        let adt = machine.ctx.world.adt(n32(i));
+        for j in 0..widen_u64(adt.vn) {
+            let at = add(widen_u64(adt.va), j);
+            let variant = machine.ctx.world.variant(at);
+            if variant.name == aggregate.ctor && has_fields(in machine, variant, aggregate) {
+                return (i *% ADT_SHIFT) +% at;
+            }
+        }
+    }
+    constructor(in machine.ctx.world, NONE32, aggregate.ctor)
+}
+
+// Whether the fields of `aggregate` are exactly those of `variant`.
+fn has_fields(in machine: M, variant: Variant, aggregate: Agg) -> bool {
+    if widen_u64(variant.fc) != aggregate.kid_count {
+        return false;
+    }
+    for f in 0..aggregate.kid_count {
+        let field = machine.ctx.world.field(add(widen_u64(variant.fa), f));
+        let mut held = false;
+        for k in 0..aggregate.kid_count {
+            if u32_at(in machine.kid_names, add(aggregate.kid_start, k)) == field.name {
+                held = true;
+            }
+        }
+        if !held {
+            return false;
+        }
+    }
+    true
+}
+
 // `{"d":[TYPE,CONSTRUCTOR,{FIELD:V...},false]}`, the fields by name.
 fn put_data(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
     let aggregate = agg(in machine, value);
     put(inout r#out, "{\"d\":[");
-    let found = constructor(in machine.ctx.world, NONE32, aggregate.ctor);
+    let found = constructor_of(in machine, aggregate);
     if found == NONE64 {
         put_json_string(inout r#out, in "".as_bytes());
     } else {

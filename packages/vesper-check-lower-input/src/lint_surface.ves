@@ -41,8 +41,10 @@ use @vesper/ast::{
     pat_at,
     type_at,
 };
+use @vesper/ast::lower::lower_source;
+use @vesper/ast::simd::vector_builtin;
 use @vesper/check-collect::{has_generator, name_text};
-use @vesper/check-data::names::GENERATOR_STREAM_PACKAGE;
+use @vesper/check-data::names::{GENERATOR_STREAM_PACKAGE, LAZY_FORCING_VARIANT};
 
 // `item_kind`s of `ItemNode`.
 pub const ITEM_ADT: u8 = 1;
@@ -100,6 +102,7 @@ const RESULT_TYPE_ARGS: u64 = 2;
 // The name `occurrences` counts as a generic variable in a module with no
 // generics.
 const SELF_TYPE: Str = "Self";
+const BOX_TYPE: Str = "Box";
 
 pub fn item_node(in a: Ast, i: u32) -> ItemNode {
     a.items.get_or(idx_from_raw[ItemNode](i), ItemNode { kind: 0, node: none() })
@@ -414,10 +417,20 @@ fn row_occurrences(
     0
 }
 
+// A closed Result annotation reaches block tails, branches and handler
+// clauses. Neither the handled computation nor a call's arguments inherit it.
+copy struct SurfaceExpr {
+    id: u32,
+    expects_result: bool,
+}
+
 // The nominal expansion of `Expansion` in src/tooling/lint.rs: the budget
 // of type nodes visited, shared by every visit, and the recursion check.
 struct Expansion {
     work: WorkVectors,
+    lazy_links: bool,
+    engine: bool,
+    frontier: ChunkSeq[SurfaceExpr],
     remaining: u64,
     adt_names: ChunkSeq[u32],
     adt_nodes: ChunkSeq[u32],
@@ -433,8 +446,42 @@ fn adt_index(in x: Expansion, name: u32) -> u64 {
     x.adt_names.len()
 }
 
+// Lowering a lazy enum adds a private forcing variant. A built-in
+// Box[Stream[T]] inside Stream[T] points to another cell of the same
+// layout. Its type arguments still count against the traversal budget.
+// A different instantiation can grow at each step and is not a link.
+fn lazy_link(in a: Ast, owner: AdtNode, args: u32) -> bool {
+    if !owner.is_enum || list_len(in a, args) != list_len(in a, owner.generics) {
+        return false;
+    }
+    for i in 0..list_len(in a, args) {
+        let parameter = a.generics.get_or(
+            idx_from_raw[GenericNode](list_at(in a, owner.generics, i)),
+            GenericNode { name: none(), bound: 0, row: false },
+        );
+        let actual = type_at(in a, list_at(in a, args, i));
+        if actual.kind != TYPE_NAMED
+            || actual.a != parameter.name
+            || list_len(in a, actual.b) != 0
+        {
+            return false;
+        }
+    }
+    for i in 0..list_len(in a, owner.variants) {
+        let variant = variant_node(in a, list_at(in a, owner.variants, i));
+        if is_name(in a, variant.name, in LAZY_FORCING_VARIANT) {
+            return true;
+        }
+    }
+    false
+}
+
 // `Expansion::visit`: `SURFACE_ADMITTED` or the refusal.
 fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> u64 {
+    visit_child(in a, inout x, t, depth, false)
+}
+
+fn visit_child(in a: Ast, inout x: Expansion, t: u32, depth: u64, boxed: bool) -> u64 {
     if x.remaining == 0 {
         return SURFACE_BUDGET;
     }
@@ -444,22 +491,29 @@ fn visit_type(in a: Ast, inout x: Expansion, t: u32, depth: u64) -> u64 {
     }
     let n = type_at(in a, t);
     if n.kind == TYPE_NAMED {
+        let at = adt_index(in x, n.a);
+        let indirect = x.lazy_links
+            && at == x.adt_names.len()
+            && list_len(in a, n.b) == 1
+            && is_name(in a, n.a, in BOX_TYPE);
         for i in 0..list_len(in a, n.b) {
-            let r = visit_type(in a, inout x, list_at(in a, n.b, i), depth +% 1);
+            let r = visit_child(in a, inout x, list_at(in a, n.b, i), depth +% 1, indirect);
             if r != SURFACE_ADMITTED {
                 return r;
             }
         }
-        let at = adt_index(in x, n.a);
         if at < x.adt_names.len() {
             let sym = x.adt_names.try_get(at).unwrap_or(none());
+            let adt = adt_node(in a, x.adt_nodes.try_get(at).unwrap_or(none()));
             for k in 0..x.path.len() {
                 if x.path.try_get(k).unwrap_or(none()) == sym {
+                    if boxed && k +% 1 == x.path.len() && lazy_link(in a, adt, n.b) {
+                        return SURFACE_ADMITTED;
+                    }
                     return SURFACE_RECURSIVE;
                 }
             }
             x.path.push(sym);
-            let adt = adt_node(in a, x.adt_nodes.try_get(at).unwrap_or(none()));
             for v in 0..list_len(in a, adt.variants) {
                 let variant = variant_node(in a, list_at(in a, adt.variants, v));
                 for f in 0..list_len(in a, variant.fields) {
@@ -521,14 +575,18 @@ fn visit_effect_args(in a: Ast, inout x: Expansion, row: u32, child_depth: u64) 
     SURFACE_ADMITTED
 }
 
+fn qualified_result_ctor(in a: Ast, callee: ExprNode) -> bool {
+    callee.kind == X_NAME
+        && (is_name(in a, callee.a, in "Result::Ok") || is_name(in a, callee.a, in "Result::Err"))
+}
+
 fn is_result_ctor(in a: Ast, callee: ExprNode) -> bool {
     if callee.kind != X_NAME {
         return false;
     }
     is_name(in a, callee.a, in "Ok")
         || is_name(in a, callee.a, in "Err")
-        || is_name(in a, callee.a, in "Result::Ok")
-        || is_name(in a, callee.a, in "Result::Err")
+        || qualified_result_ctor(in a, callee)
 }
 
 // A free function returning Result[A, B] cannot duplicate an inferred
@@ -630,12 +688,44 @@ fn result_position(in a: Ast, root: u32, target: u32, depth: u64, inout x: Expan
     false
 }
 
+// A typed transaction can write Result::Ok(value) in a return or
+// rollback arm. Require a closed, bounded expected type at that exact
+// position. Do not infer one from the syntax of the payload.
+fn closed_result(in a: Ast, in x: Expansion, id: u32) -> bool {
+    let ty = type_at(in a, id);
+    if ty.kind != TYPE_NAMED
+        || !is_name(in a, ty.a, in "Result")
+        || adt_index(in x, ty.a) < x.adt_names.len()
+        || list_len(in a, ty.b) != RESULT_TYPE_ARGS
+    {
+        return false;
+    }
+    for i in 0..RESULT_TYPE_ARGS {
+        let arg = list_at(in a, ty.b, i);
+        let node = type_at(in a, arg);
+        if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+            return false;
+        }
+        let at = adt_index(in x, node.a);
+        if at < x.adt_names.len() {
+            // visit_type checks the complete nominal expansion, including
+            // fields, cycles and the shared depth and size budgets.
+            let adt = adt_node(in a, x.adt_nodes.try_get(at).unwrap_or(none()));
+            if list_len(in a, adt.generics) != 0 {
+                return false;
+            }
+        } else if !interface_type_ok(in a, arg, 0) {
+            return false;
+        }
+    }
+    true
+}
+
 // `Expansion::function` for the function `f` with the generics of its
 // enclosing declaration `outer`: its signature types and its body's
 // expression walk.
 fn visit_function(in a: Ast, inout x: Expansion, f: FnNode, outer: u32) -> u64 {
     let mut variables = take_vector[u32](inout x.work.ids);
-    let mut stack = take_vector[u32](inout x.work.ids);
     let mut types = take_vector[u32](inout x.work.ids);
     let result = visit_function_with_buffers(
         in a,
@@ -643,11 +733,9 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode, outer: u32) -> u64 {
         f,
         outer,
         inout variables,
-        inout stack,
         inout types,
     );
     return_vector[u32](inout x.work.ids, sink types);
-    return_vector[u32](inout x.work.ids, sink stack);
     return_vector[u32](inout x.work.ids, sink variables);
     result
 }
@@ -658,7 +746,6 @@ fn visit_function_with_buffers(
     f: FnNode,
     outer: u32,
     inout variables: ChunkSeq[u32],
-    inout stack: ChunkSeq[u32],
     inout types: ChunkSeq[u32],
 ) -> u64 {
     variables.clear();
@@ -698,7 +785,8 @@ fn visit_function_with_buffers(
     } else {
         none()
     };
-    visit_body(in a, inout x, f.body, in variables, result, bounded, inout stack, inout types)
+    let concrete = x.engine && variables.is_empty() && closed_result(in a, in x, f.result);
+    visit_body(in a, inout x, f.body, in variables, result, bounded, concrete, inout types)
 }
 
 const PAT_BIND: u8 = 2;
@@ -749,16 +837,17 @@ fn visit_body(
     in variables: ChunkSeq[u32],
     result: u32,
     bounded: bool,
-    inout stack: ChunkSeq[u32],
+    concrete: bool,
     inout types: ChunkSeq[u32],
 ) -> u64 {
-    stack.clear();
-    stack.push(body);
+    x.frontier.clear();
+    x.frontier.push(SurfaceExpr { id: body, expects_result: concrete });
     loop {
-        let top = match stack.pop() {
+        let next = match x.frontier.pop() {
             Option::Some(e) => e,
             Option::None => break,
         };
+        let top = next.id;
         if top == none() {
             continue;
         }
@@ -776,7 +865,7 @@ fn visit_body(
                 }
             }
             for i in 0..n {
-                stack.push(list_at(in a, e.a, i));
+                x.frontier.push(SurfaceExpr { id: list_at(in a, e.a, i), expects_result: false });
             }
         } else if e.kind == X_STRUCT {
             let words = list_len(in a, e.b);
@@ -785,7 +874,10 @@ fn visit_body(
                 if k >= words {
                     break;
                 }
-                stack.push(list_at(in a, e.b, k +% PAIR_SECOND));
+                x.frontier.push(SurfaceExpr {
+                    id: list_at(in a, e.b, k +% PAIR_SECOND),
+                    expects_result: false,
+                });
                 k = k +% PAIR_WORDS;
             }
         } else if e.kind == X_BLOCK {
@@ -797,15 +889,20 @@ fn visit_body(
                         return r;
                     }
                 }
-                stack.push(s.value);
+                let expects_result = x.engine
+                    && variables.is_empty()
+                    && s.kind == STMT_LET
+                    && s.ty != none()
+                    && closed_result(in a, in x, s.ty);
+                x.frontier.push(SurfaceExpr { id: s.value, expects_result });
             }
-            stack.push(e.b);
+            x.frontier.push(SurfaceExpr { id: e.b, expects_result: next.expects_result });
         } else if e.kind == X_CALL {
             let callee = expr_at(in a, e.a);
             if is_result_ctor(in a, callee)
-                && !(bounded
-                    && list_len(in a, e.b) == 0
-                    && result_position(in a, body, top, 0, inout x))
+                && !(list_len(in a, e.b) == 0
+                    && ((next.expects_result && qualified_result_ctor(in a, callee))
+                        || (bounded && result_position(in a, body, top, 0, inout x))))
             {
                 if list_len(in a, e.b) != RESULT_TYPE_ARGS {
                     return SURFACE_RESULT;
@@ -823,7 +920,7 @@ fn visit_body(
                     }
                 }
             }
-            stack.push(e.a);
+            x.frontier.push(SurfaceExpr { id: e.a, expects_result: false });
             for i in 0..list_len(in a, e.b) {
                 let r = visit_type(in a, inout x, list_at(in a, e.b, i), 0);
                 if r != SURFACE_ADMITTED {
@@ -835,43 +932,46 @@ fn visit_body(
                     idx_from_raw[ArgNode](list_at(in a, e.c, i)),
                     ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
                 );
-                stack.push(arg.expr);
+                x.frontier.push(SurfaceExpr { id: arg.expr, expects_result: false });
             }
         } else if e.kind == X_FIELD || e.kind == X_TRY {
-            stack.push(e.a);
+            x.frontier.push(SurfaceExpr { id: e.a, expects_result: false });
         } else if e.kind == X_UNARY {
-            stack.push(e.b);
+            x.frontier.push(SurfaceExpr { id: e.b, expects_result: false });
         } else if e.kind == X_INDEX {
-            stack.push(e.a);
-            stack.push(e.b);
+            x.frontier.push(SurfaceExpr { id: e.a, expects_result: false });
+            x.frontier.push(SurfaceExpr { id: e.b, expects_result: false });
         } else if e.kind == X_BINARY || e.kind == X_ASSIGN {
-            stack.push(e.b);
-            stack.push(e.c);
+            x.frontier.push(SurfaceExpr { id: e.b, expects_result: false });
+            x.frontier.push(SurfaceExpr { id: e.c, expects_result: false });
         } else if e.kind == X_IF {
-            stack.push(e.a);
-            stack.push(e.b);
-            stack.push(e.c);
+            x.frontier.push(SurfaceExpr { id: e.a, expects_result: false });
+            x.frontier.push(SurfaceExpr { id: e.b, expects_result: next.expects_result });
+            x.frontier.push(SurfaceExpr { id: e.c, expects_result: next.expects_result });
         } else if e.kind == X_MATCH {
-            stack.push(e.a);
+            x.frontier.push(SurfaceExpr { id: e.a, expects_result: false });
             let words = list_len(in a, e.b);
             let mut k: u64 = 0;
             loop {
                 if k >= words {
                     break;
                 }
-                stack.push(list_at(in a, e.b, k +% PAIR_SECOND));
+                x.frontier.push(SurfaceExpr {
+                    id: list_at(in a, e.b, k +% PAIR_SECOND),
+                    expects_result: next.expects_result,
+                });
                 k = k +% PAIR_WORDS;
             }
         } else if e.kind == X_LOOP {
-            stack.push(e.a);
+            x.frontier.push(SurfaceExpr { id: e.a, expects_result: false });
         } else if e.kind == X_FOR {
-            stack.push(e.b);
-            stack.push(e.c);
+            x.frontier.push(SurfaceExpr { id: e.b, expects_result: false });
+            x.frontier.push(SurfaceExpr { id: e.c, expects_result: false });
         } else if e.kind == X_RANGE {
-            stack.push(e.a);
-            stack.push(e.b);
+            x.frontier.push(SurfaceExpr { id: e.a, expects_result: false });
+            x.frontier.push(SurfaceExpr { id: e.b, expects_result: false });
         } else if e.kind == X_BREAK || e.kind == X_RETURN {
-            stack.push(e.a);
+            x.frontier.push(SurfaceExpr { id: e.a, expects_result: false });
         } else if e.kind == X_CLOSURE {
             for i in 0..list_len(in a, e.a) {
                 let p = lint_param_node(in a, list_at(in a, e.a, i));
@@ -888,7 +988,7 @@ fn visit_body(
             if effects != SURFACE_ADMITTED {
                 return effects;
             }
-            stack.push(e.e);
+            x.frontier.push(SurfaceExpr { id: e.e, expects_result: false });
         } else if e.kind == X_HANDLE {
             let effect = lint_effect_node(in a, e.a);
             for i in 0..list_len(in a, effect.args) {
@@ -898,15 +998,16 @@ fn visit_body(
                 }
             }
             if e.b != none() {
-                stack.push(e.c);
+                x.frontier.push(SurfaceExpr { id: e.c, expects_result: false });
             }
-            stack.push(e.d);
+            x.frontier.push(SurfaceExpr { id: e.d, expects_result: false });
             for i in 0..list_len(in a, e.e) {
                 let clause = a.clauses.get_or(
                     idx_from_raw[ClauseNode](list_at(in a, e.e, i)),
                     ClauseNode { name: none(), pats: none(), body: none() },
                 );
-                stack.push(clause.body);
+                x.frontier
+                    .push(SurfaceExpr { id: clause.body, expects_result: next.expects_result });
             }
         } else if e.kind == X_LITERAL || e.kind == X_NAME || e.kind == X_CONTINUE {} else {
             return SURFACE_UNKNOWN;
@@ -978,7 +1079,7 @@ fn visit_trait_args(in a: Ast, inout x: Expansion, reference: u32) -> u64 {
 // and inferred Result constructors. The checker resolves these before
 // facts are collected. Retain the hard surface and type-depth limits.
 pub fn lint_engine_surface(in a: Ast) -> u64 {
-    let verdict = lint_surface_verdict(in a);
+    let verdict = surface_verdict(in a, false, true, true);
     if (verdict == SURFACE_GENERIC_IMPL || verdict == SURFACE_TUPLE || verdict == SURFACE_RESULT)
         && has_generator(in a)
     {
@@ -992,13 +1093,13 @@ pub fn lint_engine_surface(in a: Ast) -> u64 {
 // `SURFACE_UNKNOWN` for a module with forms this walk does not model (uses,
 // aliases, constants, bounds, models, repeated type names).
 pub fn lint_surface_verdict(in a: Ast) -> u64 {
-    surface_verdict(in a, false)
+    surface_verdict(in a, false, false, false)
 }
 
 // Once typing has resolved constant initializers, their synthetic function
 // IDs are excluded from runtime facts. Charge their declarations and types
 // against the same surface budgets as the rest of the module.
-fn surface_verdict(in a: Ast, typed: bool) -> u64 {
+fn surface_verdict(in a: Ast, typed: bool, lazy_links: bool, engine: bool) -> u64 {
     if a.m_items.len() > MAX_ITEMS {
         return SURFACE_ITEM_LIMIT;
     }
@@ -1010,6 +1111,9 @@ fn surface_verdict(in a: Ast, typed: bool) -> u64 {
     }
     let mut x = Expansion {
         work: work_vectors(),
+        lazy_links,
+        engine,
+        frontier: ChunkSeq::new[SurfaceExpr](),
         remaining: MAX_NOMINAL_VISITS,
         adt_names: ChunkSeq::new[u32](),
         adt_nodes: ChunkSeq::new[u32](),
@@ -1023,6 +1127,11 @@ fn surface_verdict(in a: Ast, typed: bool) -> u64 {
         }
         let adt = adt_node(in a, item.node);
         if adt.generics != none() && list_len(in a, adt.generics) > 1 {
+            // Reserved vector declarations have a source diagnostic.
+            // Let the checker report it before generic ADT inference.
+            if vector_builtin(in a, adt.name) {
+                return SURFACE_UNKNOWN;
+            }
             return SURFACE_MULTI_PARAMETER;
         }
         let mut variables = take_vector[u32](inout x.work.ids);
@@ -1185,15 +1294,7 @@ fn surface_verdict(in a: Ast, typed: bool) -> u64 {
 
 // Whether `x` sorts before `y` as `str` compares (bytewise).
 fn text_less(in x: Slice[u8], in y: Slice[u8]) -> bool {
-    let n = if x.len() < y.len() { x.len() } else { y.len() };
-    for i in 0..n {
-        let p = x.try_get(i).unwrap_or(0);
-        let q = y.try_get(i).unwrap_or(0);
-        if p != q {
-            return p < q;
-        }
-    }
-    x.len() < y.len()
+    x.cmp(in y) < 0
 }
 
 // Whether the parsed module `a` is one the lint facts cover and Rust's
@@ -1201,7 +1302,7 @@ fn text_less(in x: Slice[u8], in y: Slice[u8]) -> bool {
 // by the parser forward to the inherent methods already in the fact set.
 // The checker still validates the whole module and the function inventory.
 pub fn lint_surface_ok(in a: Ast) -> bool {
-    if surface_verdict(in a, true) != SURFACE_ADMITTED {
+    if surface_verdict(in a, true, false, false) != SURFACE_ADMITTED {
         return false;
     }
     lint_structure_ok(in a)
@@ -1211,13 +1312,20 @@ pub fn lint_surface_ok(in a: Ast) -> bool {
 // the shapes the facts cover. `vesper tool-facts lint` has no budgets
 // (`checked_facts` of src/tooling/lint.rs).
 pub fn lint_structure_ok(in a: Ast) -> bool {
-    fact_structure_ok(in a, false)
+    fact_structure_ok(in a, false, false)
 }
 
 // Only the lint engine encodes opaque operations and generated bodies
 // separately. Keep the unbudgeted tool-facts wire contract unchanged.
 pub fn lint_engine_structure_ok(in a: Ast) -> bool {
-    fact_structure_ok(in a, true)
+    fact_structure_ok(in a, true, false)
+}
+
+// A checked graph includes generic methods from imported modules such
+// as Option[T]. The graph encoder resolves each qualified method to a
+// distinct checked signature and encodes both sets of generic bounds.
+pub fn lint_graph_structure_ok(in a: Ast) -> bool {
+    fact_structure_ok(in a, true, true)
 }
 
 // The compiler gives a generator frame's methods the span of the
@@ -1233,7 +1341,7 @@ pub fn generator_frame_impl(in a: Ast, owner: u32) -> bool {
     name_bytes.len() >= prefix.len() && name_bytes[0..prefix.len()].eq(in prefix)
 }
 
-fn fact_structure_ok(in a: Ast, engine: bool) -> bool {
+fn fact_structure_ok(in a: Ast, engine: bool, graph: bool) -> bool {
     for i in 0..a.m_items.len() {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if item.kind == ITEM_ADT || item.kind == ITEM_FUNCTION || item.kind == ITEM_CONSTANT {
@@ -1253,7 +1361,7 @@ fn fact_structure_ok(in a: Ast, engine: bool) -> bool {
             if impl_ty.kind != TYPE_NAMED {
                 return false;
             }
-            if engine && generator_frame_impl(in a, item.node) {
+            if graph || (engine && generator_frame_impl(in a, item.node)) {
                 continue;
             }
             if list_len(in a, impl_ty.b) != 0 {
@@ -1366,4 +1474,31 @@ pub fn declares_no_functions(in a: Ast) -> bool {
         }
     }
     true
+}
+
+test {
+    fn test_transaction_expected_type_reaches_only_result_positions() -> bool {
+        let source = "fn run() -> Result[u64, u64] { let outcome: Result[u64, u64] = handle Fail[u64] in { 1u64 } with { return value => Result::Ok(value), raise(err, _) => Result::Err(err), }; match outcome { Result::Ok(n) => Result::Ok(n), Result::Err(e) => { Result::Err(e) }, } }";
+        let a = lower_source(in source).ast;
+        lint_engine_surface(in a) == SURFACE_ADMITTED
+            && lint_surface_verdict(in a) == SURFACE_RESULT
+    }
+
+    fn test_transaction_nominal_result_types_require_closed_declarations() -> bool {
+        let closed = "struct Receipt { n: u64, } struct Failure { reason: u64, } fn run(ok: bool) -> Result[Receipt, Failure] { if ok { Result::Ok(Receipt { n: 1u64 }) } else { Result::Err(Failure { reason: 1u64 }) } }";
+        let open = "fn run() -> Result[Receipt, u64] { Result::Err(1u64) }";
+        lint_engine_surface(in lower_source(in closed).ast) == SURFACE_ADMITTED
+            && lint_engine_surface(in lower_source(in open).ast) == SURFACE_RESULT
+    }
+
+    fn test_result_context_does_not_cross_arguments_or_initializers() -> bool {
+        let arg = "fn f() -> Result[u64, u64] { consume(Result::Ok(1u64)) }";
+        let local = "fn f() -> Result[u64, u64] { let v = Result::Ok(1u64); v }";
+        let handled = "fn f() -> Result[u64, u64] { handle Fail[u64] in { Result::Ok(1u64) } with { return v => v, raise(err, _) => Result::Err(err), } }";
+        let short = "fn f() -> Result[u64, u64] { Ok(1u64) }";
+        lint_engine_surface(in lower_source(in arg).ast) == SURFACE_RESULT
+            && lint_engine_surface(in lower_source(in local).ast) == SURFACE_RESULT
+            && lint_engine_surface(in lower_source(in handled).ast) == SURFACE_RESULT
+            && lint_engine_surface(in lower_source(in short).ast) == SURFACE_RESULT
+    }
 }

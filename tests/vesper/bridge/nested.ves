@@ -1,0 +1,68 @@
+// The inner record starts on an odd byte. Its two array bytes are not
+// padding, and both views must observe the original payload.
+wire struct Inner {
+    delta: i16le,
+    stamp: u64be,
+    mac: ByteArray[2],
+}
+
+wire struct Frame {
+    flag: WireFlag8,
+    inner: Inner,
+    tag: WireTag16,
+    skip: ZeroPad[2],
+}
+
+fn update(inout buf: ByteSlice) -> Result[u64, WireLayoutError] {
+    let (inout frame, in payload) = buf.split_wire_mut[Frame]()?;
+    frame.flag = 255;
+    frame.inner.delta = (-300).to_le();
+    frame.inner.stamp = 0x0123456789abcdef;
+    frame.tag = 65535;
+    let first = payload.try_get(0).unwrap_or(0);
+    let last = frame.inner.mac.try_get(1).unwrap_or(0);
+    Ok(widen_u64(first) +% widen_u64(last) +% payload.len())
+}
+
+fn inspect(in bytes: ByteSlice) -> bool {
+    match bytes.view_wire[Frame]() {
+        Result::Ok(frame) =>
+            frame.flag == 255
+                && frame.inner.delta.to_native() == -300
+                && frame.inner.stamp.to_native() == 0x0123456789abcdef
+                && frame.tag == 65535,
+        Result::Err(_) => false,
+    }
+}
+
+fn main() -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(20, 42);
+    let _ = bytes.try_set(17, 128);
+    match update(inout bytes.as_slice_mut()) {
+        Result::Ok(checksum) => {
+            if checksum != 173 {
+                return 1;
+            }
+        },
+        Result::Err(_) => return 2,
+    }
+    if !inspect(in bytes.as_slice()) {
+        return 3;
+    }
+    if bytes.try_get(1) != Option::Some(212) || bytes.try_get(2) != Option::Some(254) {
+        return 4;
+    }
+    if bytes.try_get(3) != Option::Some(1) || bytes.try_get(10) != Option::Some(239) {
+        return 5;
+    }
+    if bytes.try_get(15) != Option::Some(42) || bytes.try_get(16) != Option::Some(42) {
+        return 6;
+    }
+    0
+}
+
+test {
+    @test
+    fn borrowed_nested_frame() -> bool { main() == 0 }
+}

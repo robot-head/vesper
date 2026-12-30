@@ -13,13 +13,21 @@ use @vesper/vault::{
     SecU32,
     SecU64,
     SecU8,
+    SecretSlab,
     SecretSlot,
+    SlabKey,
+    SlotError,
     Vault,
     VaultErr,
     ct_select,
     open_in_place,
     opener_open_frame,
     sealer_new,
+    slab_insert,
+    slab_load_sec_u64le,
+    slab_new,
+    slab_protection,
+    slab_read,
     slot_aead,
     slot_from_bytes,
     slot_load_sec_u64le,
@@ -28,7 +36,8 @@ use @vesper/vault::{
 };
 use @vesper/vault-cpu::{dit_enter, dit_is_set, dit_restore, dit_supported};
 
-const SCENARIOS: u64 = 6;
+const SCENARIOS: u64 = 7;
+const SLAB_PLACES: u64 = 3;
 const WORDS: u64 = 8;
 const TAG: u64 = 16;
 const KEY_BYTES: u64 = 32;
@@ -43,7 +52,6 @@ const NEWLINE: u8 = 10;
 const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
 const SPACE: u8 = 32;
-const NO_SCENARIO: u64 = 99;
 // The largest associated data and plaintext of one AES-256-GCM record.
 const AES_RECORD_BYTES: u64 = 16384;
 
@@ -52,6 +60,7 @@ fn golden() -> Str {
 }
 
 // The words the operations are tried on: the ends, and a few in between.
+@allow(adhoc_sentinel_protocol, reason = "a boundary value the test feeds in")
 fn word(i: u64) -> u64 {
     if i == 0 {
         0
@@ -557,6 +566,135 @@ fn all_ones(in s: Slice[u8]) -> bool {
     true
 }
 
+// A key of `len` bytes, all `byte`, in `slab`; the refusal otherwise.
+fn insert(inout slab: SecretSlab, len: u64, byte: u8) -> Result[SlabKey, SlotError]
+    eff [Ffi[Crypto]] {
+    let mut bytes = filled(len, byte);
+    let result = slab_insert(inout slab, inout bytes.as_slice_mut());
+    result
+}
+
+// Whether the key's first byte reads back as `byte`.
+fn holds(in slab: SecretSlab, in key: SlabKey, byte: u8) -> bool eff [Ffi[Crypto]] {
+    let mut back = filled(KEY_BYTES, 0);
+    slab_read(in slab, in key, inout back.as_slice_mut())
+        && back.try_get(0) == Option::Some(byte)
+        && back.try_get(KEY_BYTES -% 1) == Option::Some(byte)
+}
+
+fn word_is_key(in slab: SecretSlab, in key: SlabKey, offset: u64) -> bool eff [Ffi[Crypto]] {
+    match slab_load_sec_u64le(in slab, in key, offset) {
+        Option::Some(w) => same(w, KEY_WORD),
+        Option::None => false,
+    }
+}
+
+fn refusal(sink result: Result[SlabKey, SlotError], want: SlotError, inout slab: SecretSlab) -> bool
+    eff [Ffi[Crypto], Ffi[Cpu]] {
+    match result {
+        Result::Err(e) => e == want,
+        Result::Ok(key) => {
+            let _receipt = Vault::shred_slot(inout slab, sink key);
+            false
+        },
+    }
+}
+
+// Keys go in and come out of their own places, a wrong size, a full slab and
+// another slab's key are refused, and a shredded place is free again.
+fn slab_keys(inout slab: SecretSlab, inout other: SecretSlab) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let first = match insert(inout slab, KEY_BYTES, KEY_BYTE) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    // The source is zeroed by the move in.
+    let mut source = filled(KEY_BYTES, 9);
+    let second = match slab_insert(inout slab, inout source.as_slice_mut()) {
+        Result::Ok(k) => k,
+        Result::Err(_) => {
+            let _receipt = Vault::shred_slot(inout slab, sink first);
+            return false;
+        },
+    };
+    let mut ok = holds(in slab, in first, KEY_BYTE) && holds(in slab, in second, 9);
+    ok = all_zero(in source.as_slice()) && ok;
+    ok = word_is_key(in slab, in first, 0) && ok;
+    ok = word_is_key(in slab, in first, KEY_BYTES -% 8) && ok;
+    ok = !word_is_key(in slab, in first, KEY_BYTES -% 7) && ok;
+    let mut refused = filled(KEY_BYTES -% 1, 1);
+    let short = slab_insert(inout slab, inout refused.as_slice_mut());
+    ok = refusal(sink short, SlotError::SlotSizeMismatch, inout slab) && ok;
+    ok = all_zero(in refused.as_slice()) && ok;
+    // A key is good only for the slab that gave it, also where the other slab
+    // has a key in the same place.
+    let theirs = insert(inout other, KEY_BYTES, 7);
+    ok = !holds(in other, in first, 7) && ok;
+    let gone = Vault::shred_slot(inout slab, sink first);
+    ok = gone.verified_zero && gone.wiped_bytes == KEY_BYTES && ok;
+    ok = holds(in slab, in second, 9) && ok;
+    let third = insert(inout slab, KEY_BYTES, 3);
+    let fourth = insert(inout slab, KEY_BYTES, 4);
+    let fifth = insert(inout slab, KEY_BYTES, 5);
+    ok = refusal(sink fifth, SlotError::SlotSlabFull, inout slab) && ok;
+    let third_ok = match third {
+        Result::Ok(k) => {
+            let fits = holds(in slab, in k, 3);
+            let receipt = Vault::shred_slot(inout other, sink k);
+            !receipt.verified_zero && receipt.wiped_bytes == 0 && fits
+        },
+        Result::Err(_) => false,
+    };
+    ok = third_ok && ok;
+    let fourth_ok = match fourth {
+        Result::Ok(k) => {
+            let fits = holds(in slab, in k, 4);
+            Vault::shred_slot(inout slab, sink k).verified_zero && fits
+        },
+        Result::Err(_) => false,
+    };
+    ok = fourth_ok && ok;
+    let theirs_ok = match theirs {
+        Result::Ok(k) => {
+            let kept = holds(in other, in k, 7);
+            Vault::shred_slot(inout other, sink k).verified_zero && kept
+        },
+        Result::Err(_) => false,
+    };
+    ok = theirs_ok && ok;
+    Vault::shred_slot(inout slab, sink second).verified_zero && ok
+}
+
+fn scenario_7() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let empty = match slab_new(0, KEY_BYTES, LockPolicy::BestEffort) {
+        Result::Ok(slab) => {
+            let _receipt = Vault::shred_slab(sink slab);
+            false
+        },
+        Result::Err(e) => e == SlotError::SlotZeroSize,
+    };
+    let mut slab = match slab_new(SLAB_PLACES, KEY_BYTES, LockPolicy::BestEffort) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let mut other = match slab_new(1, KEY_BYTES, LockPolicy::BestEffort) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            let _receipt = Vault::shred_slab(sink slab);
+            return false;
+        },
+    };
+    let ok = slab_keys(inout slab, inout other);
+    let protection = slab_protection(in slab);
+    let first = Vault::shred_slab(sink slab);
+    let second = Vault::shred_slab(sink other);
+    empty
+        && ok
+        && protection.page_aligned
+        && first.verified_zero
+        && first.wiped_bytes == protection.mapped_bytes
+        && second.verified_zero
+}
+
 fn scenario(n: u64) -> u64 eff [Ffi[Crypto], Ffi[Cpu], Ffi[HwCap]] {
     let passed = if n == 1 {
         scenario_1()
@@ -568,17 +706,19 @@ fn scenario(n: u64) -> u64 eff [Ffi[Crypto], Ffi[Cpu], Ffi[HwCap]] {
         scenario_4()
     } else if n == 5 {
         scenario_5()
+    } else if n == 7 {
+        scenario_7()
     } else {
         scenario_6()
     };
     if passed { 1 } else { 0 }
 }
 
-// The value the golden lists for scenario `n`, or 99 when it lists none. A line is the scenario's
+// The value the golden lists for scenario `n`, or `None` when it lists none. A line is the scenario's
 // number, a space and the value.
-fn wanted(n: u64) -> u64 {
+fn wanted(n: u64) -> Option[u64] {
     let text = golden().as_bytes();
-    let mut found: u64 = NO_SCENARIO;
+    let mut found: Option[u64] = Option::None;
     let mut line_start: u64 = 0;
     for i in 0..text.len() {
         if text.try_get(i).unwrap_or(NEWLINE) == NEWLINE {
@@ -596,7 +736,7 @@ fn wanted(n: u64) -> u64 {
                 }
                 let value = text.try_get(i -% 1).unwrap_or(NEWLINE);
                 if num == n {
-                    found = wrapping_u64(value -% DIGIT_0);
+                    found = Option::Some(wrapping_u64(value -% DIGIT_0));
                 }
             }
             line_start = i +% 1;
@@ -609,7 +749,7 @@ fn wanted(n: u64) -> u64 {
 pub fn main() -> u64 eff [Ffi[Crypto], Ffi[Cpu], Ffi[HwCap]] {
     let mut failed: u64 = 0;
     for n in 1..(SCENARIOS +% 1) {
-        if scenario(n) != wanted(n) {
+        if Option::Some(scenario(n)) != wanted(n) {
             failed = failed | wrapping_shl_u64(1, wrapping_u32(n -% 1));
         }
     }

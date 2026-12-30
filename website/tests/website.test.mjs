@@ -8,7 +8,8 @@ import { compareTour } from './compare-tour.mjs';
 import { createInterpreter, evaluate } from '../tour-wasm.js';
 import { createRunner, formatMode } from '../tour-client.js';
 import { bindFormatting, formattedOffset } from '../editor-format.js';
-import { traceProgram } from '../vesper-trace.js';
+import { extractDeclarations, sameResult, traceProgram } from '../vesper-trace.js';
+import { parseVesper } from '../vesper-parse.js';
 import { hasSimdConstructs, lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from '../compiler-explorer.js';
 import { computeStructLayout } from '../layout-explorer.js';
 import { MACRO_PRESETS, SIMD_PRESET, evaluateProjectionRule } from '../explorers-extra.js';
@@ -692,6 +693,65 @@ test('debugger traces every runnable listing to its documented output and inspec
   assert(inspectedCount >= 20, `Expected >= 20 inspected declaration listings, got ${inspectedCount}`);
 });
 
+test('debugger stops a long loop at its step budget', () => {
+  const trace = traceProgram('fn main() -> u64 { for i in 0..100000000 { } 7 }');
+  assert.equal(trace.ok, false);
+  assert.match(trace.error, /budget exceeded/);
+});
+
+test('the caret stays after the same token when formatting adds a comma', () => {
+  const typed = 'struct P { x: i64, y: i64 }\nfn main() -> i64 { 1 }\n';
+  const formatted = 'struct P {\n    x: i64,\n    y: i64,\n}\nfn main() -> i64 {\n    1\n}\n';
+  const at = formattedOffset(typed, formatted, typed.indexOf('1 }') + 1);
+  assert.equal(at, formatted.indexOf('1\n') + 1);
+  // And when joining a list drops it.
+  const joined = formattedOffset(formatted, typed, formatted.indexOf('1\n') + 1);
+  assert.equal(joined, typed.indexOf('1 }') + 1);
+});
+
+test('debugger scopes, types and fails like the compiler', () => {
+  // Each value is what `vesper run` returns for the program.
+  const cases = [
+    ['fn main() -> i64 { let a = 1; { let a = 2; a }; a }', '1'],
+    ['fn main() -> i64 { let x = 5; let y = if x == 0 { 1 } else { let x = 10; x }; x }', '5'],
+    ['fn main() -> u64 { let s: u8 = 255; widen_u64(s +% 43) }', '42'],
+    ['fn main() -> u64 { handle Fail[ArithOverflow] in { let a: u64 = 3; a - 10 } with { return v => v, raise(e, _) => 99 } }', '99'],
+    ['fn main() -> u64 { let mut h: u64 = 1; for k in 0..50 { h = h *% 31; } h }', '15480328025988079041'],
+    ['fn main() -> i64 { handle Fail[RuntimeError] in { handle Fail[ArithOverflow] in { let z = 0; 1 / z } with { return v => v, raise(e, _) => -1 } } with { return v => v, raise(e, _) => -2 } }', '-2'],
+    ['fn f(v: u16, c: u64) -> u16 { handle Fail[ArithOverflow] in { v << c } with { return r => r, raise(_e, _) => 7 } } fn main() -> u64 { widen_u64(f(1, 16)) }', '7'],
+    ['fn main() -> i64 { let c: u8 = 8; handle Fail[ArithOverflow] in { 1 << c } with { return r => r, raise(_e, _) => 7 } }', '256'],
+    ['fn f(x: f32) -> bool { x + 1.0 == x } fn main() -> bool { let b: f32 = 16777216.0; f(b) }', 'true'],
+    ['fn half(x: i64) -> Result[i64, i64] { if x == 0 { Err(42) } else { Ok(x) } } fn main() -> i64 { handle Fail[i64] in { half(0)? } with { return v => v, raise(e, _) => e } }', '42'],
+    ['fn main() -> i64 { let x = 1; let f = { let x = 2; || x }; f() }', '2'],
+    ['fn main() -> i64 { let mut x = 1; let f = || x; x = 5; f() }', '1'],
+    ['fn main() -> i64 { let x = 1; let f = || x; let x = 2; f() +% x *% 100 }', '201'],
+    ['fn main() -> i64 { handle Fail[Option[i64]] in { Fail::raise(Option::Some(1)) } with { return v => v, raise(e, _) => 42 } }', '42'],
+    ['enum Problem { Bad } type Alias = Problem; type Again = Alias; fn main() -> i64 { handle Fail[Again] in { Fail::raise(Problem::Bad) } with { return v => v, raise(e, _) => 42 } }', '42'],
+    ['fn catch[E: copy](e: E) -> i64 { handle Fail[E] in { Fail::raise(e) } with { return v => v, raise(_e, _) => 42 } } fn main() -> i64 { catch[Option[i64]](Option::Some(1)) }', '42'],
+    ['type R = Result[i64, i64]; fn f() -> R { let x: Result[i64, i64] = Err(42); let y = x?; Ok(y) } fn main() -> i64 { match f() { Ok(v) => v, Err(e) => e +% 1 } }', '43'],
+  ];
+  for (const [program, expected] of cases) {
+    assert.equal(traceProgram(program).output, expected, program);
+  }
+  // Each right side is what `vesper run` prints for the program.
+  const displays = [
+    ['struct P { z: i64, a: i64 } fn main() -> (P, Box[i64]) { (P { z: 1, a: 2 }, Box::new(4)) }', '(P { a: 2, z: 1 }, Box(4))'],
+    ['fn main() -> ChunkSeq[i64] { ChunkSeq::new[i64]() }', '<ChunkSeq len=0>'],
+    ['fn main() -> Str { "a\\0b\\u{1}\\u{a0}é\\x27\\"" }', '"a\\0b\\u{1}\\u{a0}é\'\\""'],
+  ];
+  for (const [program, printed] of displays) {
+    assert(sameResult(traceProgram(program).comparable, printed), program);
+  }
+  // Floats compare as the compiler writes them.
+  const floats = 'fn main() -> (f64, f64, f32, f64, f64) { (1.0, -0.0, 0.1f32, 1000000000000.0 * 1000000000000.0, 0.0000001) }';
+  assert(sameResult(traceProgram(floats).comparable, '(1, -0, 0.1, 1000000000000000000000000, 0.0000001)'));
+  assert(sameResult('Some(1)', 'Option::Some(1)'));
+  assert(!sameResult('"a b"', '"ab"'));
+  assert(!sameResult('"Foo::Bar"', '"Bar"'));
+  assert(sameResult('()', ''));
+  assert(!sameResult('2', '1'));
+});
+
 test('memory inspector tracks linear moves, disjoint projections, @fip reuse, lazy WHNF, regions, and handlers', () => {
   const findListing = (page, name) => listings(page).find(x => x.name === name).program;
 
@@ -793,19 +853,34 @@ test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory
   assert(badges.some(b => b.label === 'Zero-Alloc (eff [])'));
 
   // 3. Static struct & wire byte-layout calculations + [T-CallProj] projection matrix
-  const aligned = computeStructLayout(
-    { name: 'P', mode: 'copy', tiled: null, fields: [{ name: 'a', ty: 'u8' }, { name: 'b', ty: 'u64' }, { name: 'c', ty: 'u8' }, { name: 'd', ty: 'u32' }] },
-    'struct P { a: u8, b: u64, c: u8, d: u32 }',
-  );
-  assert.equal(aligned.totalSize, 24);
-  assert(aligned.totalPadding > 0);
+  // The expected sizes are the ones `vesper doc --json` reports for these declarations.
+  const layoutSource = 'type Id = u32; struct Inner { x: u64, y: u64 } struct S { a: u8, b: u32, c: Inner, d: bool } '
+    + 'struct T { s: String, t: (u8, u64), w: u128, q: ChunkSeq[u8], n: S, r: [u64; 4], f: fn(u64) -> u64 } '
+    + 'enum E { A, B(u8, Inner), C(u64) } struct Holds { e: E, i: Id } struct Z {} struct Boxed { a: u64, b: Box[u64] }';
+  const layoutDecls = extractDeclarations(parseVesper(layoutSource));
+  const layoutOf = name => computeStructLayout(layoutDecls.structs.find(s => s.name === name), layoutSource, layoutDecls);
+  assert.deepEqual(layoutOf('S').fields.map(f => [f.offset, f.size]), [[0, 8], [8, 8], [16, 16], [32, 8]]);
+  assert.deepEqual(['Inner', 'S', 'T', 'Holds', 'Z'].map(name => layoutOf(name).totalSize), [16, 40, 144, 40, 8]);
+  assert.equal(layoutOf('Boxed').totalSize, null);
   const wireLayout = computeStructLayout(
     { name: 'W', mode: 'copy', tiled: null, fields: [{ name: 'a', ty: 'u8' }, { name: 'b', ty: 'u64be' }, { name: 'c', ty: 'u8' }, { name: 'd', ty: 'u32be' }] },
-    'wire copy struct W { a: u8, b: u64be, c: u8, d: u32be }',
+    'wire struct W { a: u8, b: u64be, c: u8, d: u32be }',
   );
   assert.equal(wireLayout.isWire, true);
   assert.equal(wireLayout.totalSize, 14);
-  assert.equal(wireLayout.totalPadding, 0);
+  const wideSource = 'wire struct Wide { a: i16be, b: u16le, c: i32be, d: i32le, e: u128be, f: i128le, g: WireTag16 }';
+  const wideDecls = extractDeclarations(parseVesper(wideSource));
+  assert.equal(computeStructLayout(wideDecls.structs[0], wideSource, wideDecls).totalSize, 46);
+  const alignSource = 'wire struct Word { a: u32 } wire struct Framed { z: ZeroPad[4], w: Word }';
+  const alignDecls = extractDeclarations(parseVesper(alignSource));
+  assert.equal(computeStructLayout(alignDecls.structs[1], alignSource, alignDecls).align, 4);
+  assert.equal(computeStructLayout(wideDecls.structs[0], wideSource, wideDecls).align, 1);
+  // Each struct holds the one before it twice, so the sizes are only found in time when each is found once.
+  const DOUBLINGS = 40;
+  const chain = ['struct D0 { a: u64 }'];
+  for (let i = 1; i <= DOUBLINGS; i++) chain.push(`struct D${i} { a: D${i - 1}, b: D${i - 1} }`);
+  const chainDecls = extractDeclarations(parseVesper(chain.join(' ')));
+  assert.equal(computeStructLayout(chainDecls.structs.at(-1), chain.join(' '), chainDecls).totalSize, 8 * 2 ** DOUBLINGS);
 
   assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, false).ok, true);
   assert.equal(evaluateProjectionRule({ path: 'b.net', pass: 'inout' }, { path: 'b.net.rx', pass: 'in' }, false).code, 'E0301');
