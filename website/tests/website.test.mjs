@@ -610,7 +610,10 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
 
   for (const representative of [
     'pkgs/warp.html',
+    'pkgs/tcp.html',
+    'pkgs/prism.html',
     'pkgs/prism-h3.html',
+    'pkgs/prism-websocket.html',
     'pkgs/quarry-txn.html',
     'pkgs/aether-kvm.html',
     'pkgs/chorus.html',
@@ -620,6 +623,7 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
     'pkgs/aura.html',
     'pkgs/tensor.html',
     'pkgs/crypto.html',
+    'pkgs/grammar.html',
     'pkgs/anvil.html',
     'pkgs/tempest.html',
     'pkgs/doc.html',
@@ -627,6 +631,8 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
     'pkgs/compiler.html',
     'pkgs/lanes.html',
     'pkgs/tool-fetch.html',
+    'pkgs/tool-registry.html',
+    'pkgs/loom-local.html',
     'pkgs/loom-sources.html',
     'pkgs/loom-verify.html',
   ]) {
