@@ -1,12 +1,13 @@
 // A checked package supplies the visible imports and reachable declarations.
 // Prove a proposed binding leaves the old expansion intact before trying a fold.
 use @vesper/front::{Tokens};
-use @vesper/ast::Ast;
+use @vesper/ast::{Ast, list_at, list_len, none};
+use @vesper/ast::lower::lower_source;
 use @vesper/check-data::names::{Names, region_identity_lookup};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, literal_hi};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-data::world::{bounds_new, read_mode};
-use @vesper/check-lower-input::{LintWorld, lint_replay_world_with_target};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes, lint_replay_world_with_target};
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_block_comment,
@@ -25,6 +26,7 @@ use @vesper/front::kinds::{
     k_r_paren,
     k_semi,
     k_upper,
+    k_whitespace,
 };
 use @vesper/front::lex::{
     lex_sugar_raw_with_limits,
@@ -49,9 +51,9 @@ use @vesper/sugar::reverse::{
     ReverseSugarMatch,
     reverse_candidates_bounded,
     reverse_declaration_import_work,
-    reverse_matches_with_imports,
 };
-use self::comprehension::range_sugar_matches;
+use self::comprehension::{normalized_sums, range_sugar_matches};
+use self::ensure_replay::normalized_ensures;
 use self::generated::{GeneratedRange, overlaps_generated};
 use self::preflight::MAX_SOURCE_BYTES;
 use self::scoped::{Scopes, effective_level, read_scopes};
@@ -64,14 +66,19 @@ const STRUCTURAL_IMPORT_WORK: u64 = 536870912;
 const NO_OFFSET: u64 = 18446744073709551615;
 const ALLOW: u64 = 1;
 const LF: u8 = 10;
+const CR: u8 = 13;
+const SPACE: u8 = 32;
+
+// The names in `SugarImportFix.alternatives` are joined by this delimiter and a space.
+pub const ALTERNATIVE_DELIMITER: u8 = b',';
+pub const ALTERNATIVE_SEPARATOR_BYTES: u64 = 2;
+
 const MAX_VISIBLE_HELPER_ALIASES: u64 = 128;
-const STD_SUGAR_UMBRELLA_PREFIX: Str = "@vesper-std/sugar::";
 const OVER_REVERSE_MATCH_LIMIT: u64 = 513;
 const RANK_LEX: u64 = 0;
 const RANK_DIRECT_DEP: u64 = 1;
 const RANK_CURRENT_PKG: u64 = 2;
-const RANK_STD_UMBRELLA: u64 = 3;
-const RANK_STD_CATALOG: u64 = 4;
+const RANK_STD_PRELUDE: u64 = 3;
 
 pub fn lexical_sugar_matches_bounded(
     in source: ChunkSeq[u8],
@@ -126,102 +133,6 @@ pub fn lexical_sugar_matches_bounded(
         }
     }
     matches
-}
-
-// The ordinary checker erases inactive tests. Report their matches
-// separately. Publication additionally requires replay with tests enabled.
-pub fn inactive_sugar_matches(
-    in source: ChunkSeq[u8],
-    in imports: Imports,
-    in candidates: ChunkSeq[PackageSugarCandidate],
-) -> ChunkSeq[ReverseSugarMatch] {
-    let mut result = ChunkSeq::new[ReverseSugarMatch]();
-    let mut enabled = false;
-    for candidate in candidates {
-        if candidate.tier == PackageSugarTier::DevDep {
-            enabled = true;
-            break;
-        }
-    }
-    if !enabled {
-        return result;
-    }
-    let bytes = source.as_slice();
-    let mut diagnostics = diags_new();
-    let tokens = lex_sugar_raw_with_limits(
-        in bytes,
-        inout diagnostics,
-        MAX_SOURCE_BYTES,
-        max_tokens(),
-        max_diagnostics(),
-    );
-    let mut depth: u64 = 0;
-    let mut body_start = NO_OFFSET;
-    let mut remaining = IMPORT_SCAN_BYTES;
-    for i in 0..tokens.kind.len() {
-        let k = kind(in tokens, i);
-        if depth == 0
-            && k == k_lower()
-            && bytes[start(in tokens, i)..token_end(in tokens, i)].eq(in "test".as_bytes())
-        {
-            let open = significant(in tokens, i +% 1);
-            if kind(in tokens, open) == k_l_brace() {
-                body_start = token_end(in tokens, open);
-            }
-        }
-        if k == k_l_brace() {
-            depth = depth +% 1;
-        } else if k == k_r_brace() && depth != 0 {
-            depth = depth -% 1;
-            if depth != 0 || body_start == NO_OFFSET {
-                continue;
-            }
-            let mut body = ChunkSeq::new[u8]();
-            body.extend(in bytes[body_start..start(in tokens, i)]);
-            for candidate in candidates {
-                if candidate.tier != PackageSugarTier::DevDep {
-                    continue;
-                }
-                if !charge_import(inout remaining, body.len(), candidate.declaration.len()) {
-                    return result;
-                }
-                let next = match prospective_import(
-                    in imports,
-                    in candidate.name,
-                    in candidate.declaration,
-                ) {
-                    Option::Some(value) => value,
-                    Option::None => continue,
-                };
-                let mut found = reverse_matches_with_imports(
-                    in body,
-                    in next,
-                    DEFAULT_REVERSE_WORK,
-                );
-                while let Option::Some(item) = found.pop() {
-                    if !item.name.as_slice().eq(in candidate.name.as_slice()) {
-                        continue;
-                    }
-                    let mut hit = item;
-                    hit.start = body_start +% hit.start;
-                    hit.end = body_start +% hit.end;
-                    if import_collision(
-                        in bytes,
-                        in tokens,
-                        in candidate.name.as_slice(),
-                        hit.start,
-                    ) {
-                        continue;
-                    }
-                    hit.name.truncate(0);
-                    hit.name.extend(in candidate.import_path.as_slice());
-                    result.push(sink hit);
-                }
-            }
-            body_start = NO_OFFSET;
-        }
-    }
-    result
 }
 
 fn standard_range_sugar(in candidate: PackageSugarCandidate) -> bool {
@@ -339,6 +250,7 @@ fn add_action(
 
 pub struct SugarImportFix {
     pub test_only: bool,
+    development_import: bool,
     pub start: u64,
     pub end: u64,
     pub rule: u64,
@@ -378,17 +290,7 @@ fn significant(in tokens: Tokens, i: u64) -> u64 {
 }
 
 fn less(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    for i in 0..a.len() {
-        let right = match b.try_get(i) {
-            Option::Some(byte) => byte,
-            Option::None => return false,
-        };
-        let left = a.try_get(i).unwrap_or(0);
-        if left != right {
-            return left < right;
-        }
-    }
-    a.len() < b.len()
+    a.cmp(in b) < 0
 }
 
 copy struct ImportPart {
@@ -518,6 +420,7 @@ fn import_edit(
     in tokens: Tokens,
     in path: Slice[u8],
     in name: Slice[u8],
+    test_only: bool,
 ) -> HeaderEdit {
     let prefix = path[0..(path.len() -% name.len())];
     let mut i = significant(in tokens, 0);
@@ -562,13 +465,30 @@ fn import_edit(
         i = significant(in tokens, next +% 1);
     }
     let mut text = ChunkSeq::new[u8]();
-    if offset != 0 {
+    // A test body's byte zero is immediately after the opening brace.
+    // Keep a test-only use inside that block, at the same indentation as
+    // its items. The original whitespace still precedes the first item.
+    let line = source.try_get(offset) == Option::Some(LF)
+        || source.try_get(offset) == Option::Some(CR);
+    if test_only {
+        if line || offset != 0 {
+            text.extend(in "\n    ".as_bytes());
+        } else {
+            text.push(SPACE);
+        }
+    } else if offset != 0 {
         text.extend(in "\n".as_bytes());
     }
     text.extend(in "use ".as_bytes());
     text.extend(in path);
     text.extend(in ";".as_bytes());
-    if offset == 0 {
+    if test_only && offset == 0 {
+        if line {
+            text.push(LF);
+        } else if kind(in tokens, 0) != k_whitespace() {
+            text.push(SPACE);
+        }
+    } else if offset == 0 {
         text.extend(in "\n\n".as_bytes());
     }
     insert_header(offset, sink text)
@@ -583,6 +503,7 @@ fn import_collision(in bytes: Slice[u8], in tokens: Tokens, in name: Slice[u8], 
     let mut header: u64 = 0;
     let mut function = NO_OFFSET;
     let mut local_depth = NO_OFFSET;
+    let mut in_use = false;
     let raw = "r#".as_bytes();
     for i in 0..tokens.kind.len() {
         let k = kind(in tokens, i);
@@ -591,16 +512,32 @@ fn import_collision(in bytes: Slice[u8], in tokens: Tokens, in name: Slice[u8], 
         }
         let at = start(in tokens, i);
         let end = token_end(in tokens, i);
+        if depth == 0 && function == NO_OFFSET && bytes[at..end].eq(in "use".as_bytes()) {
+            in_use = true;
+        }
+        let after = at +% raw.len();
+        let same_name = bytes[at..end].eq(in name)
+            || (after < end && bytes[at..after].eq(in raw) && bytes[after..end].eq(in name));
+        if in_use {
+            // Only an imported leaf or its alias introduces a name.
+            // In `use @vesper-std/bytes::lit::parse_bytes_str;`, the
+            // package segment `bytes` leaves the tag spelling available.
+            if same_name {
+                let next = kind(in tokens, significant(in tokens, i +% 1));
+                if next == k_comma() || next == k_r_brace() || next == k_semi() || next == k_eof() {
+                    return true;
+                }
+            }
+            in_use = k != k_semi();
+            continue;
+        }
         if function == NO_OFFSET && depth == 0 && k == k_fn() {
             let id = significant(in tokens, i +% 1);
             if kind(in tokens, id) == k_lower() || kind(in tokens, id) == k_upper() {
                 function = token_end(in tokens, id);
             }
         }
-        let after = at +% raw.len();
-        if bytes[at..end].eq(in name)
-            || (after < end && bytes[at..after].eq(in raw) && bytes[after..end].eq(in name))
-        {
+        if same_name {
             if at < function {
                 return true;
             }
@@ -731,7 +668,7 @@ fn candidate_may_match(in source: Slice[u8], in candidate: PackageSugarCandidate
     !found_arm
 }
 
-fn candidate_rank(tier: PackageSugarTier, in import_path: Slice[u8]) -> u64 {
+fn candidate_rank(tier: PackageSugarTier) -> u64 {
     // Eligible dev imports are direct dependencies in the test graph.
     if tier == PackageSugarTier::Lex {
         RANK_LEX
@@ -740,12 +677,7 @@ fn candidate_rank(tier: PackageSugarTier, in import_path: Slice[u8]) -> u64 {
     } else if tier == PackageSugarTier::CurrentPkg {
         RANK_CURRENT_PKG
     } else {
-        let prefix = STD_SUGAR_UMBRELLA_PREFIX.as_bytes();
-        if import_path.len() >= prefix.len() && import_path[0..prefix.len()].eq(in prefix) {
-            RANK_STD_UMBRELLA
-        } else {
-            RANK_STD_CATALOG
-        }
+        RANK_STD_PRELUDE
     }
 }
 
@@ -812,12 +744,110 @@ pub fn plan_import_at(
     last: u64,
     inout over_limit: bool,
 ) -> Option[SugarImportFix] {
+    let plans = plan_imports(
+        in source,
+        in imports,
+        in candidates,
+        in lexical,
+        in scopes,
+        in levels,
+        in excluded,
+        standard_rule,
+        graph_rule,
+        literal_rule,
+        first,
+        last,
+        false,
+        inout over_limit,
+    )?;
+    Option::Some(plans.selected)
+}
+
+// Only the selected fold needs a whole source and expansion. Keep the
+// other sites as diagnostics at their original byte spans.
+pub struct SugarPlans {
+    pub selected: SugarImportFix,
+    pub additional: ChunkSeq[SugarImportFix],
+}
+
+// The production loader erases test blocks. Lower their import items
+// together, using the ordinary use grammar for aliases, groups and trivia.
+// Bind only complete paths present in the checked package's candidate set.
+fn active_test_bindings(
+    in header: Slice[u8],
+    in candidates: Slice[PackageSugarCandidate],
+    sink initial: Imports,
+) -> Option[Imports] {
+    if header.is_empty() {
+        return Option::Some(initial);
+    }
+    let text = String::from_utf8(in header)?;
+    let parsed = lower_source(in text.as_str());
+    if !parsed.p.d.code.is_empty() || parsed.desync != 0 {
+        return Option::None;
+    }
+    let a = parsed.ast;
+    let mut result = initial;
+    for i in 0..a.uses.len() {
+        let decl = a.uses.at(i)?;
+        if decl.supers != 0 {
+            continue;
+        }
+        let mut path = if decl.package == none() {
+            action_bytes(in "self".as_bytes())
+        } else {
+            lint_name_bytes(in a, decl.package)
+        };
+        for j in 0..list_len(in a, decl.path) {
+            let part = lint_name_bytes(in a, list_at(in a, decl.path, j));
+            path.extend(in "::".as_bytes());
+            path.extend(in part.as_slice());
+        }
+        path.extend(in "::".as_bytes());
+        let prefix = path.len();
+        for j in 0..list_len(in a, decl.names) {
+            let item = a.use_names.at(widen_u64(list_at(in a, decl.names, j)))?;
+            let name = lint_name_bytes(in a, item.name);
+            path.truncate(prefix);
+            path.extend(in name.as_slice());
+            for c in candidates {
+                if c.import_path.as_slice().eq(in path.as_slice()) {
+                    let visible = if item.alias == none() {
+                        name
+                    } else {
+                        lint_name_bytes(in a, item.alias)
+                    };
+                    result = prospective_import(in result, in visible, in c.declaration)?;
+                    break;
+                }
+            }
+        }
+    }
+    Option::Some(result)
+}
+
+pub fn plan_imports(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in candidates: ChunkSeq[PackageSugarCandidate],
+    in lexical: ChunkSeq[ReverseSugarMatch],
+    in scopes: Scopes,
+    in levels: Slice[u64],
+    in excluded: Slice[GeneratedRange],
+    standard_rule: u64,
+    graph_rule: u64,
+    literal_rule: u64,
+    first: u64,
+    last: u64,
+    prefer_unique: bool,
+    inout over_limit: bool,
+) -> Option[SugarPlans] {
     // A truncated lexical set cannot be ranked against a weaker import.
     if over_limit {
         return Option::None;
     }
     let mut remaining = IMPORT_SCAN_BYTES;
-    let ordinary = plan_module_import(
+    let production = plan_module_import(
         in source,
         in imports,
         in candidates,
@@ -831,33 +861,37 @@ pub fn plan_import_at(
         first,
         last,
         false,
+        prefer_unique,
         inout remaining,
         inout over_limit,
     );
-    if let Option::Some(plan) = ordinary {
-        return Option::Some(plan);
+    if over_limit {
+        return Option::None;
     }
-    if over_limit
-        || candidates.is_empty()
+    if candidates.is_empty()
         || source.len() > MAX_SOURCE_BYTES
         || !imports.scopes.is_empty()
         || !imports.scope_of.is_empty()
     {
-        return Option::None;
+        return production;
     }
     let bytes = source.as_slice();
     let blocks = test_blocks(in bytes);
     if blocks.is_empty() {
-        return Option::None;
+        return production;
     }
+    let (first_choice, others) = match production {
+        Option::Some(plans) if !prefer_unique => return Option::Some(plans),
+        Option::Some(plans) => (Option::Some(plans.selected), plans.additional),
+        Option::None => (Option::None, ChunkSeq::new[SugarImportFix]()),
+    };
+    let mut chosen = first_choice;
+    let mut additional = others;
     // The active parser splices all top-level test blocks into one
     // module. Account for imports in any of them only during test
     // planning, including imports introduced by a previous round.
     let active = inspect_module_sugars(in source, true)?;
-    let mut local = imports_none();
-    local.text.extend(in imports.text.as_slice());
-    local.rows.extend(in imports.rows.as_slice());
-    local.visible.extend(in imports.visible.as_slice());
+    let mut header = ChunkSeq::new[u8]();
     let mut current: u64 = 0;
     for span in active.imports.as_slice() {
         while current < blocks.len() {
@@ -878,18 +912,16 @@ pub fn plan_import_at(
             over_limit = true;
             return Option::None;
         }
-        for c in candidates {
-            let path = c.import_path.as_slice();
-            let end = span.target_start +% path.len();
-            if !path.is_empty()
-                && (end +% 1) == span.end
-                && bytes[span.target_start..end].eq(in path)
-            {
-                local = prospective_import(in local, in c.name, in c.declaration)?;
-                break;
-            }
-        }
+        header.extend(in bytes[span.start..span.end]);
     }
+    let mut initial = imports_none();
+    initial.text.extend(in imports.text.as_slice());
+    initial.rows.extend(in imports.rows.as_slice());
+    initial.visible.extend(in imports.visible.as_slice());
+    let local = active_test_bindings(in header.as_slice(), in candidates.as_slice(), sink initial)?;
+    // Inactive tests share the package's work and candidate limits. Rank
+    // each block with its actual imports, just like the production body.
+    // An ambiguous production fold cannot hide a unique test-only edit.
     for block in blocks.as_slice() {
         let base = block.first;
         if base >= block.last
@@ -928,6 +960,7 @@ pub fn plan_import_at(
             from,
             last -% base,
             true,
+            prefer_unique,
             inout remaining,
             inout over_limit,
         );
@@ -935,34 +968,120 @@ pub fn plan_import_at(
             return Option::None;
         }
         if let Option::Some(value) = local_plan {
-            let mut plan = value;
-            plan.start = plan.start +% base;
-            plan.end = plan.end +% base;
-            if effective_level(in scopes, in levels, plan.rule, plan.start, plan.end) <= ALLOW {
-                continue;
-            }
-            for index in 0..plan.actions.len() {
-                if let Option::Some(action) = plan.actions.try_get_mut(index) {
-                    action.import_start = action.import_start +% base;
-                    action.import_end = action.import_end +% base;
-                }
-            }
-            let mut updated = action_bytes(in bytes[0..base]);
-            updated.extend(in plan.source.as_slice());
-            updated.extend(in bytes[block.last..bytes.len()]);
-            if updated.len() > MAX_SOURCE_BYTES {
+            let mut plan = value.selected;
+            let mut local_choices = value.additional;
+            shift_test_plan(inout plan, base);
+            if additional.len() +% local_choices.len() +% (if has_plan(in chosen) { 2 } else { 1 })
+                >= OVER_REVERSE_MATCH_LIMIT
+            {
                 over_limit = true;
                 return Option::None;
             }
-            let Option::Some(expansion) = reverse_expansion(in updated, in imports) else {
+            while let Option::Some(other) = local_choices.pop() {
+                let mut next = other;
+                shift_test_plan(inout next, base);
+                if effective_level(in scopes, in levels, next.rule, next.start, next.end) > ALLOW {
+                    additional.push(sink next);
+                }
+            }
+            if effective_level(in scopes, in levels, plan.rule, plan.start, plan.end) <= ALLOW {
                 continue;
-            };
-            plan.source = updated;
-            plan.expansion = expansion;
-            return Option::Some(plan);
+            }
+            if !earlier_plan(in plan, in chosen) {
+                additional.push(advisory(sink plan));
+                continue;
+            }
+            if !plan.ambiguous {
+                let outside = bytes.len() -% (block.last -% base);
+                if plan.source.len() > MAX_SOURCE_BYTES -% outside {
+                    over_limit = true;
+                    return Option::None;
+                }
+                let mut updated = action_bytes(in bytes[0..base]);
+                updated.extend(in plan.source.as_slice());
+                updated.extend(in bytes[block.last..bytes.len()]);
+                let Option::Some(expansion) = reverse_expansion(in updated, in imports) else {
+                    continue;
+                };
+                plan.source = updated;
+                plan.expansion = expansion;
+            }
+            if !prefer_unique {
+                return Option::Some(SugarPlans { selected: plan, additional });
+            }
+            if let Option::Some(prior) = chosen {
+                additional.push(advisory(sink prior));
+            }
+            chosen = Option::Some(plan);
         }
     }
-    Option::None
+    Option::Some(SugarPlans { selected: chosen?, additional })
+}
+
+fn has_plan(in choice: Option[SugarImportFix]) -> bool {
+    match choice {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn earlier_plan(in next: SugarImportFix, in chosen: Option[SugarImportFix]) -> bool {
+    match chosen {
+        Option::None => true,
+        Option::Some(prior) if next.ambiguous != prior.ambiguous => !next.ambiguous,
+        // A production import is lexical in every test on the next pass.
+        // Fold the test's lexical or development binding first so a use
+        // cannot overturn the ranking in the original test graph.
+        Option::Some(prior) if (next.development_import || next.path.is_empty())
+            && !prior.test_only
+            && !prior.path.is_empty()
+            && !next.name.as_slice().eq(in prior.name.as_slice()) => true,
+        Option::Some(prior) =>
+            next.end < prior.end || (next.end == prior.end && next.start > prior.start),
+    }
+}
+
+fn advisory(sink choice: SugarImportFix) -> SugarImportFix {
+    let mut result = choice;
+    result.source = ChunkSeq::new[u8]();
+    result.expansion = ChunkSeq::new[u8]();
+    result
+}
+
+// A synthesized binding enters the lexical tier for every site in its
+// scope. Leave it to Lens if that would pick a winner of an unresolved
+// tie, or bind a test's spelling to a different package.
+pub fn changes_another_choice(
+    in selected: SugarImportFix,
+    in additional: Slice[SugarImportFix],
+) -> bool {
+    if selected.path.is_empty() || selected.ambiguous {
+        return false;
+    }
+    for other in additional {
+        if (selected.test_only && !other.test_only) || (!other.test_only && !other.ambiguous) {
+            continue;
+        }
+        for action in other.actions.as_slice() {
+            if action.name.as_slice().eq(in selected.name.as_slice())
+                && (other.ambiguous || !action.path.as_slice().eq(in selected.path.as_slice()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn shift_test_plan(inout plan.{actions, end, start}: SugarImportFix, base: u64) {
+    plan.start = plan.start +% base;
+    plan.end = plan.end +% base;
+    for index in 0..plan.actions.len() {
+        if let Option::Some(action) = plan.actions.try_get_mut(index) {
+            action.import_start = action.import_start +% base;
+            action.import_end = action.import_end +% base;
+        }
+    }
 }
 
 copy struct TestBlock {
@@ -1034,9 +1153,10 @@ fn plan_module_import(
     first: u64,
     last: u64,
     test_only: bool,
+    prefer_unique: bool,
     inout remaining: u64,
     inout over_limit: bool,
-) -> Option[SugarImportFix] {
+) -> Option[SugarPlans] {
     if source.len() > MAX_SOURCE_BYTES || (candidates.is_empty() && lexical.is_empty()) {
         return Option::None;
     }
@@ -1051,13 +1171,7 @@ fn plan_module_import(
     if tokens.rejected || tokens.limited || !d.code.is_empty() {
         return Option::None;
     }
-    let mut best: Option[SugarImportFix] = Option::None;
-    let mut best_start: u64 = 0;
-    let mut best_end = NO_OFFSET;
-    let mut best_rank = NO_OFFSET;
-    let mut best_savings: u64 = 0;
-    let mut alternatives = ChunkSeq::new[u8]();
-    let mut actions = ChunkSeq::new[SugarAction]();
+    let mut sites = ChunkSeq::new[RankedFold]();
     let empty_header = insert_header(0, ChunkSeq::new[u8]());
     for m in lexical {
         if m.start >= m.end
@@ -1079,80 +1193,34 @@ fn plan_module_import(
         if effective_level(in scopes, in levels, rule, m.start, m.end) <= ALLOW {
             continue;
         }
-        let savings = m.original_cost -% m.replacement_cost;
-        let same_span = m.end == best_end && m.start == best_start;
-        if m.end > best_end
-            || (m.end == best_end && m.start < best_start)
-            || (same_span && savings < best_savings)
-        {
-            continue;
-        }
-        let size = (source.len() -% (m.end -% m.start)) +% m.replacement.len();
-        if size > MAX_SOURCE_BYTES {
-            over_limit = true;
-            continue;
-        }
-        let mut updated = ChunkSeq::with_capacity[u8](size);
-        updated.extend(in source[0..m.start]);
-        updated.extend(in m.replacement.as_slice());
-        updated.extend(in source[m.end..source.len()]);
-        let expansion = match reverse_expansion(in updated, in imports) {
-            Option::Some(value) => value,
-            Option::None => continue,
-        };
-        if same_span && savings == best_savings {
-            if add_action(
-                inout actions,
-                in m.name.as_slice(),
-                in m.replacement.as_slice(),
-                in "".as_bytes(),
-                in empty_header,
-                inout over_limit,
-            ) {
-                if !alternatives.is_empty() {
-                    alternatives.extend(in ", ".as_bytes());
-                }
-                alternatives.extend(in m.name.as_slice());
-            } else if over_limit {
-                return Option::None;
-            }
-            continue;
-        }
-        best_start = m.start;
-        best_end = m.end;
-        best_rank = candidate_rank(PackageSugarTier::Lex, in "".as_bytes());
-        best_savings = savings;
-        alternatives.clear();
-        actions.clear();
-        if !add_action(
-            inout actions,
-            in m.name.as_slice(),
-            in m.replacement.as_slice(),
-            in "".as_bytes(),
+        consider_fold(
+            in source,
+            in imports,
+            in m,
             in empty_header,
+            in "".as_bytes(),
+            NO_OFFSET,
+            RANK_LEX,
+            rule,
+            inout sites,
+            inout remaining,
             inout over_limit,
-        ) {
+        );
+        if over_limit {
             return Option::None;
         }
-        let mut name = ChunkSeq::new[u8]();
-        name.extend(in m.name.as_slice());
-        best = Option::Some(SugarImportFix {
-            test_only,
-            start: m.start,
-            end: m.end,
-            rule,
-            ambiguous: false,
-            name,
-            path: ChunkSeq::new[u8](),
-            alternatives: ChunkSeq::new[u8](),
-            actions: ChunkSeq::new[SugarAction](),
-            source: updated,
-            expansion,
-        });
     }
     let original = match reverse_expansion(in source, in imports) {
         Option::Some(value) => value,
-        Option::None => return finish_plan(sink best, sink alternatives, sink actions),
+        Option::None =>
+            return finish_plans(
+                in source,
+                in imports,
+                in candidates.as_slice(),
+                sink sites,
+                test_only,
+                prefer_unique,
+            ),
     };
     let range_matches = range_sugar_matches(in source);
     // Each prospective binding gets an independent expansion, token arena
@@ -1259,23 +1327,12 @@ fn plan_module_import(
                     if effective_level(in scopes, in levels, rule, m.start, m.end) <= ALLOW {
                         continue;
                     }
-                    let tier = candidate_rank(c.tier, in c.import_path.as_slice());
-                    let savings = m.original_cost -% m.replacement_cost;
-                    // An inner fold finishes before its enclosing fold, or
-                    // starts later when both end at the same block boundary.
-                    let same_span = m.start == best_start && m.end == best_end;
-                    if m.end > best_end
-                        || (m.end == best_end && m.start < best_start)
-                        || (same_span
-                            && (tier > best_rank || (tier == best_rank && savings < best_savings)))
-                    {
-                        continue;
-                    }
                     let header = import_edit(
                         in source.as_slice(),
                         in tokens,
                         in c.import_path.as_slice(),
                         in c.name.as_slice(),
+                        test_only,
                     );
                     if header.offset > header.end
                         || header.end > m.start
@@ -1283,76 +1340,22 @@ fn plan_module_import(
                     {
                         continue;
                     }
-                    let removed = (m.end -% m.start) +% (header.end -% header.offset);
-                    let size = (source.len() -% removed)
-                        +% (header.text.len() +% m.replacement.len());
-                    if size > MAX_SOURCE_BYTES {
-                        over_limit = true;
-                        continue;
-                    }
-                    let mut updated = ChunkSeq::with_capacity[u8](size);
-                    updated.extend(in source[0..header.offset]);
-                    updated.extend(in header.text.as_slice());
-                    updated.extend(in source[header.end..m.start]);
-                    updated.extend(in m.replacement.as_slice());
-                    updated.extend(in source[m.end..source.len()]);
-                    let expansion = match reverse_expansion(in updated, in prospective) {
-                        Option::Some(value) => value,
-                        Option::None => continue,
-                    };
-                    if same_span && tier == best_rank && savings == best_savings {
-                        if !add_action(
-                            inout actions,
-                            in m.name.as_slice(),
-                            in m.replacement.as_slice(),
-                            in c.import_path.as_slice(),
-                            in header,
-                            inout over_limit,
-                        ) {
-                            if over_limit {
-                                return Option::None;
-                            }
-                            continue;
-                        }
-                        if !alternatives.is_empty() {
-                            alternatives.extend(in ", ".as_bytes());
-                        }
-                        alternatives.extend(in c.import_path.as_slice());
-                        continue;
-                    }
-                    best_start = m.start;
-                    best_end = m.end;
-                    best_rank = tier;
-                    best_savings = savings;
-                    alternatives.clear();
-                    actions.clear();
-                    if !add_action(
-                        inout actions,
-                        in m.name.as_slice(),
-                        in m.replacement.as_slice(),
-                        in c.import_path.as_slice(),
+                    consider_fold(
+                        in source,
+                        in prospective,
+                        in m,
                         in header,
+                        in c.import_path.as_slice(),
+                        i,
+                        candidate_rank(c.tier),
+                        rule,
+                        inout sites,
+                        inout remaining,
                         inout over_limit,
-                    ) {
+                    );
+                    if over_limit {
                         return Option::None;
                     }
-                    let mut path = ChunkSeq::new[u8]();
-                    path.extend(in c.import_path.as_slice());
-                    let mut name = ChunkSeq::new[u8]();
-                    name.extend(in m.name.as_slice());
-                    best = Option::Some(SugarImportFix {
-                        test_only,
-                        start: m.start,
-                        end: m.end,
-                        rule,
-                        ambiguous: false,
-                        name,
-                        path,
-                        alternatives: ChunkSeq::new[u8](),
-                        actions: ChunkSeq::new[SugarAction](),
-                        source: updated,
-                        expansion,
-                    });
                 }
             }
             if !matches.is_empty() {
@@ -1361,24 +1364,387 @@ fn plan_module_import(
         }
     }
     stage2_heap_reset(retained);
-    finish_plan(sink best, sink alternatives, sink actions)
+    finish_plans(
+        in source,
+        in imports,
+        in candidates.as_slice(),
+        sink sites,
+        test_only,
+        prefer_unique,
+    )
 }
 
-fn finish_plan(
-    sink best: Option[SugarImportFix],
-    sink alternatives: ChunkSeq[u8],
-    sink actions: ChunkSeq[SugarAction],
-) -> Option[SugarImportFix] {
-    match best {
-        Option::Some(value) => {
-            let mut plan = value;
-            plan.ambiguous = !alternatives.is_empty();
-            plan.alternatives = alternatives;
-            plan.actions = actions;
-            Option::Some(plan)
-        },
-        Option::None => Option::None,
+// Rank every authored span independently. Keep only the small header and
+// call-site edits while searching. A full replacement and its expansion are
+// materialized only for the one site that will be checked in this round.
+struct RankedFold {
+    start: u64,
+    end: u64,
+    rank: u64,
+    savings: u64,
+    rule: u64,
+    candidate: u64,
+    actions: ChunkSeq[SugarAction],
+}
+
+// Return a column only for a line indented entirely with spaces. A fold
+// in the middle of a line has no reliable baseline for a block argument.
+fn indent_at(in bytes: Slice[u8], offset: u64) -> Option[u64] {
+    let mut first = offset;
+    while first > 0 {
+        let b = bytes.try_get(first -% 1)?;
+        if b == LF {
+            break;
+        }
+        if b != SPACE {
+            return Option::None;
+        }
+        first = first -% 1;
     }
+    Option::Some(offset -% first)
+}
+
+// A captured block or statement tail may lose several enclosing braces.
+// Shift its indentation as a unit, through whitespace tokens only. In a
+// block argument, stop at its closing brace so later statements stay put.
+fn fold_layout(
+    in source: Slice[u8],
+    first: u64,
+    last: u64,
+    in text: Slice[u8],
+) -> Option[ChunkSeq[u8]] {
+    let base = indent_at(in source, first)?;
+    if !has_subslice(in text, in "\n".as_bytes()) {
+        return Option::None;
+    }
+    let mut diags = diags_new();
+    let t = lex_sugar_raw_with_limits(
+        in text,
+        inout diags,
+        MAX_SOURCE_BYTES,
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if t.rejected || t.limited || !diags.code.is_empty() {
+        return Option::None;
+    }
+    let mut line = 0u64;
+    while line < t.kind.len() {
+        if kind(in t, line) == k_whitespace()
+            && has_subslice(in text[start(in t, line)..token_end(in t, line)], in "\n".as_bytes())
+        {
+            break;
+        }
+        line = line +% 1;
+    }
+    if line == 0 || line >= t.kind.len() {
+        return Option::None;
+    }
+    let prev = kind(in t, line -% 1);
+    let mut limit = t.kind.len();
+    let original = if prev == k_l_brace() {
+        let mut depth = 1u64;
+        for i in line..t.kind.len() {
+            if kind(in t, i) == k_l_brace() {
+                depth = depth +% 1;
+            } else if kind(in t, i) == k_r_brace() {
+                depth = depth -% 1;
+                if depth == 0 {
+                    limit = i;
+                    break;
+                }
+            }
+        }
+        if depth != 0 {
+            return Option::None;
+        }
+        indent_at(in text, start(in t, limit))?
+    } else if prev == k_semi() {
+        indent_at(in text, token_end(in t, line))?
+    } else {
+        return Option::None;
+    };
+    if original <= base {
+        return Option::None;
+    }
+    let shift = original -% base;
+    let mut result = ChunkSeq::with_capacity[u8](text.len());
+    let mut from = 0u64;
+    for i in line..limit {
+        if kind(in t, i) != k_whitespace() {
+            continue;
+        }
+        let end = token_end(in t, i);
+        if let Option::Some(width) = indent_at(in text, end) {
+            // The enclosing block already supplies the final newline.
+            let mut keep = end;
+            if end == text.len()
+                && (source.try_get(last) == Option::Some(LF)
+                    || source.try_get(last) == Option::Some(CR))
+                && width < end
+            {
+                keep = end -% width -% 1;
+                if keep > 0 && text.try_get(keep -% 1) == Option::Some(CR) {
+                    keep = keep -% 1;
+                }
+            } else if width >= shift {
+                keep = end -% shift;
+            }
+            if keep >= start(in t, i) && keep < end {
+                result.extend(in text[from..keep]);
+                from = end;
+            }
+        }
+    }
+    result.extend(in text[from..text.len()]);
+    Option::Some(result)
+}
+
+fn fold_source(
+    in source: Slice[u8],
+    first: u64,
+    last: u64,
+    in replacement: Slice[u8],
+    header_start: u64,
+    header_end: u64,
+    in header: Slice[u8],
+) -> ChunkSeq[u8] {
+    let size = source.len() -% ((last -% first) +% (header_end -% header_start));
+    let mut updated = ChunkSeq::with_capacity[u8](size +% (header.len() +% replacement.len()));
+    updated.extend(in source[0..header_start]);
+    updated.extend(in header);
+    updated.extend(in source[header_end..first]);
+    updated.extend(in replacement);
+    updated.extend(in source[last..source.len()]);
+    updated
+}
+
+fn consider_fold(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in m: ReverseSugarMatch,
+    in header: HeaderEdit,
+    in path: Slice[u8],
+    candidate: u64,
+    rank: u64,
+    rule: u64,
+    inout sites: ChunkSeq[RankedFold],
+    inout remaining: u64,
+    inout over_limit: bool,
+) {
+    let savings = m.original_cost -% m.replacement_cost;
+    let mut index = sites.len();
+    for i in 0..sites.len() {
+        if let Option::Some(site) = sites.try_get(i) {
+            if site.start == m.start && site.end == m.end {
+                if rank > site.rank || (rank == site.rank && savings < site.savings) {
+                    return;
+                }
+                index = i;
+                break;
+            }
+        }
+    }
+    let size = source.len() -% ((m.end -% m.start) +% (header.end -% header.offset));
+    let inserted = header.text.len() +% m.replacement.len();
+    if inserted > MAX_SOURCE_BYTES
+        || size > MAX_SOURCE_BYTES -% inserted
+        || (size +% inserted) > remaining
+        || (index == sites.len() && (index +% 1) >= OVER_REVERSE_MATCH_LIMIT)
+    {
+        over_limit = true;
+        return;
+    }
+    remaining = remaining -% (size +% inserted);
+    let scratch = stage2_heap_mark();
+    let valid = {
+        let updated = fold_source(
+            in source.as_slice(),
+            m.start,
+            m.end,
+            in m.replacement.as_slice(),
+            header.offset,
+            header.end,
+            in header.text.as_slice(),
+        );
+        match reverse_expansion(in updated, in imports) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    };
+    stage2_heap_reset(scratch);
+    if !valid {
+        return;
+    }
+    if index == sites.len() {
+        sites.push(RankedFold {
+            start: m.start,
+            end: m.end,
+            rank,
+            savings,
+            rule,
+            candidate,
+            actions: ChunkSeq::new[SugarAction](),
+        });
+    }
+    if let Option::Some(site) = sites.try_get_mut(index) {
+        if rank < site.rank || savings > site.savings {
+            site.rank = rank;
+            site.savings = savings;
+            site.rule = rule;
+            site.candidate = candidate;
+            site.actions.clear();
+        }
+        let _ = add_action(
+            inout site.actions,
+            in m.name.as_slice(),
+            in m.replacement.as_slice(),
+            in path,
+            in header,
+            inout over_limit,
+        );
+    }
+}
+
+fn first_fold(in sites: Slice[RankedFold], prefer_unique: bool) -> u64 {
+    let mut best = NO_OFFSET;
+    let mut first: u64 = 0;
+    let mut last = NO_OFFSET;
+    for i in 0..sites.len() {
+        if let Option::Some(site) = sites.try_get(i) {
+            // Do not let a tie block a disjoint site, or let an enclosing
+            // fold consume an inner choice that belongs to the user.
+            if prefer_unique {
+                let mut blocked = site.actions.len() != 1;
+                for other in sites {
+                    if other.actions.len() > 1
+                        && other.start >= site.start
+                        && other.end <= site.end
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    continue;
+                }
+            }
+            if site.end < last || (site.end == last && site.start > first) {
+                first = site.start;
+                last = site.end;
+                best = i;
+            }
+        }
+    }
+    best
+}
+
+fn finish_plans(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in candidates: Slice[PackageSugarCandidate],
+    sink sites: ChunkSeq[RankedFold],
+    test_only: bool,
+    prefer_unique: bool,
+) -> Option[SugarPlans] {
+    if sites.is_empty() {
+        return Option::None;
+    }
+    let chosen = first_fold(in sites.as_slice(), prefer_unique);
+    let selected = if chosen == NO_OFFSET {
+        first_fold(in sites.as_slice(), false)
+    } else {
+        chosen
+    };
+    let mut best: Option[SugarImportFix] = Option::None;
+    let mut additional = ChunkSeq::new[SugarImportFix]();
+    let mut pending = sites;
+    while let Option::Some(popped) = pending.pop() {
+        let mut site = popped;
+        let keep = pending.len() == selected;
+        if !keep && !prefer_unique {
+            continue;
+        }
+        let mut alternatives = ChunkSeq::new[u8]();
+        for i in 1..site.actions.len() {
+            if let Option::Some(other) = site.actions.try_get(i) {
+                if !alternatives.is_empty() {
+                    alternatives.push(ALTERNATIVE_DELIMITER);
+                    alternatives.push(SPACE);
+                }
+                if other.path.is_empty() {
+                    alternatives.extend(in other.name.as_slice());
+                } else {
+                    alternatives.extend(in other.path.as_slice());
+                }
+            }
+        }
+        let mut updated = ChunkSeq::new[u8]();
+        let mut expansion = ChunkSeq::new[u8]();
+        if keep && site.actions.len() == 1 {
+            if let Option::Some(action) = site.actions.try_get_mut(0) {
+                if let Option::Some(layout) = fold_layout(
+                    in source.as_slice(),
+                    site.start,
+                    site.end,
+                    in action.replacement.as_slice(),
+                ) {
+                    action.replacement = layout;
+                }
+            }
+        }
+        let (name, path) = if let Option::Some(action) = site.actions.try_get(0) {
+            if keep && site.actions.len() == 1 {
+                updated = fold_source(
+                    in source.as_slice(),
+                    site.start,
+                    site.end,
+                    in action.replacement.as_slice(),
+                    action.import_start,
+                    action.import_end,
+                    in action.import_text.as_slice(),
+                );
+                expansion = if site.candidate == NO_OFFSET {
+                    reverse_expansion(in updated, in imports)?
+                } else if let Option::Some(c) = candidates.try_get(site.candidate) {
+                    let prospective = prospective_import(in imports, in c.name, in c.declaration)?;
+                    reverse_expansion(in updated, in prospective)?
+                } else {
+                    return Option::None;
+                };
+            }
+            (action_bytes(in action.name.as_slice()), action_bytes(in action.path.as_slice()))
+        } else {
+            return Option::None;
+        };
+        let development_import = test_only
+            && site.candidate != NO_OFFSET
+            && match candidates.try_get(site.candidate)
+        {
+            Option::Some(c) => c.tier == PackageSugarTier::DevDep,
+            Option::None => false,
+        };
+        let plan = SugarImportFix {
+            test_only,
+            development_import,
+            start: site.start,
+            end: site.end,
+            rule: site.rule,
+            ambiguous: site.actions.len() > 1,
+            name,
+            path,
+            alternatives,
+            actions: site.actions,
+            source: updated,
+            expansion,
+        };
+        if keep {
+            best = Option::Some(plan);
+        } else {
+            additional.push(sink plan);
+        }
+    }
+    Option::Some(SugarPlans { selected: best?, additional })
 }
 
 fn prospective_import(
@@ -1424,37 +1790,185 @@ fn reverse_expansion(in source: ChunkSeq[u8], in imports: Imports) -> Option[Chu
 }
 
 test {
-    fn test_dev_rule_is_advisory_in_test_module_only() -> bool {
-        let mut source = ChunkSeq::new[u8]();
-        source.extend(
-            in "fn prod(ok: bool) { if !ok { action(); } } test { fn t(ok: bool) { ".as_bytes()
-        );
-        let expected = source.len();
-        source.extend(in "if !ok { action(); } } }".as_bytes());
-        let mut name = ChunkSeq::new[u8]();
-        name.extend(in "unless".as_bytes());
-        let mut declaration = ChunkSeq::new[u8]();
-        declaration.extend(
-            in "pub sugar unless: stmt { rule (unless $c:expr $b:block) => { if !$c $b } }"
+    fn test_fold_layout_moves_only_whitespace_inside_the_captured_block() -> bool {
+        let source = "\n    old\n}";
+        let call = "guard let Option::Some(x) = read() else {\n            say(\"a    b\"); // keep    this\n            return 0;\n        };\n    use_item(x);";
+        let tail = "ensure ok else err;\r\n        if a {\r\n            ping();\r\n        }\r\n    ";
+        let Option::Some(guarded) = fold_layout(
+            in source.as_bytes(),
+            5,
+            8,
+            in call.as_bytes(),
+        ) else {
+            return false;
+        };
+        let Option::Some(lifted) = fold_layout(
+            in source.as_bytes(),
+            5,
+            8,
+            in tail.as_bytes(),
+        ) else {
+            return false;
+        };
+        guarded.as_slice()
+            .eq(
+                in "guard let Option::Some(x) = read() else {\n        say(\"a    b\"); // keep    this\n        return 0;\n    };\n    use_item(x);"
+                    .as_bytes()
+            )
+            && lifted.as_slice()
+                .eq(in "ensure ok else err;\r\n    if a {\r\n        ping();\r\n    }".as_bytes())
+            && !fold_layout(in "let a = old".as_bytes(), 8, 11, in call.as_bytes()).is_some()
+    }
+
+    fn test_dev_tier_and_production_share_one_complete_report() -> bool {
+        let source = action_bytes(
+            in "fn prod(ok: bool) { if !ok { prod_call(); } } test { fn t(ok: bool) { if !ok { test_call(); } } } test { fn u(ok: bool) { if !ok { other_call(); } } }"
                 .as_bytes()
         );
-        let mut path = ChunkSeq::new[u8]();
-        path.extend(in "@example/helpers::unless".as_bytes());
         let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        candidates.push(unless_candidate(in "self::support::unless", PackageSugarTier::CurrentPkg));
+        candidates.push(unless_candidate(in "@demo/dev::unless", PackageSugarTier::DevDep));
+        let mut policy = ChunkSeq::new[u64]();
+        policy.push(2);
+        let scopes = read_scopes(in source.as_slice(), in policy.as_slice());
+        let mut limited = false;
+        let excluded = ChunkSeq::new[GeneratedRange]();
+        let Option::Some(plans) = plan_imports(
+            in source,
+            in imports_none(),
+            in candidates,
+            in ChunkSeq::new[ReverseSugarMatch](),
+            in scopes,
+            in policy.as_slice(),
+            in excluded.as_slice(),
+            0,
+            0,
+            0,
+            0,
+            source.len(),
+            true,
+            inout limited,
+        ) else {
+            return false;
+        };
+        let plan = plans.selected;
+        let additional = plans.additional;
+        if limited
+            || plan.test_only
+            || plan.ambiguous
+            || additional.len() != 2
+            || !plan.path.as_slice().eq(in "self::support::unless".as_bytes())
+            || !changes_another_choice(in plan, in additional.as_slice())
+        {
+            return false;
+        }
+        for choice in additional.as_slice() {
+            if !choice.test_only
+                || choice.ambiguous
+                || choice.start <= plan.end
+                || !choice.source.is_empty()
+                || !choice.expansion.is_empty()
+                || !choice.path.as_slice().eq(in "@demo/dev::unless".as_bytes())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn mixed_test_plans(in source: ChunkSeq[u8], direct: bool) -> Option[SugarPlans] {
+        let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        let path = if direct {
+            "@demo/util::gate"
+        } else {
+            "self::util::gate"
+        };
         candidates.push(PackageSugarCandidate {
-            name,
-            declaration,
-            import_path: path,
-            tier: PackageSugarTier::DevDep,
+            name: action_bytes(in "gate".as_bytes()),
+            declaration: action_bytes(
+                in "pub sugar gate: stmt { rule (gate $c:expr $b:block) => { if !$c $b } }"
+                    .as_bytes()
+            ),
+            import_path: action_bytes(in path.as_bytes()),
+            tier: if direct {
+                PackageSugarTier::DirectDep
+            } else {
+                PackageSugarTier::CurrentPkg
+            },
             standard: false,
             helper_aliases: ChunkSeq::new[HelperAlias](),
         });
-        let hits = inactive_sugar_matches(in source, in imports_none(), in candidates);
-        hits.len() == 1 && match hits.try_get(0) {
-            Option::Some(hit) =>
-                hit.start == expected
-                    && hit.name.as_slice().eq(in "@example/helpers::unless".as_bytes()),
-            Option::None => false,
+        candidates.push(unless_candidate(in "@demo/dev::unless", PackageSugarTier::DevDep));
+        let mut levels = ChunkSeq::new[u64]();
+        levels.push(2);
+        let scopes = read_scopes(in source.as_slice(), in levels.as_slice());
+        let mut limited = false;
+        let excluded = ChunkSeq::new[GeneratedRange]();
+        plan_imports(
+            in source,
+            in imports_none(),
+            in candidates,
+            in ChunkSeq::new[ReverseSugarMatch](),
+            in scopes,
+            in levels.as_slice(),
+            in excluded.as_slice(),
+            0,
+            0,
+            0,
+            0,
+            source.len(),
+            true,
+            inout limited,
+        )
+    }
+
+    fn test_development_binding_keeps_its_rank_through_replay() -> bool {
+        let source = action_bytes(
+            in "fn f(ok: bool) { if !ok { ping(); } }\n\ntest {\n    fn t(ok: bool) { if !ok { ping(); } }\n}\n"
+                .as_bytes()
+        );
+        let Option::Some(plans) = mixed_test_plans(in source, false) else {
+            return false;
+        };
+        let first = plans.selected;
+        if !first.test_only
+            || !first.development_import
+            || !has_subslice(
+                in first.source.as_slice(),
+                in "test {\n    use @demo/dev::unless;\n\n    fn t(ok: bool) { unless ok { ping(); } }"
+                    .as_bytes(),
+            )
+        {
+            return false;
+        }
+        let Option::Some(rest) = mixed_test_plans(in first.source, false) else {
+            return false;
+        };
+        let second = rest.selected;
+        !second.test_only
+            && second.path.as_slice().eq(in "self::util::gate".as_bytes())
+            && has_subslice(in second.source.as_slice(), in "gate ok { ping(); }".as_bytes())
+            && has_subslice(in second.source.as_slice(), in "unless ok { ping(); }".as_bytes())
+    }
+
+    fn test_production_import_cannot_break_a_test_tie() -> bool {
+        let source = action_bytes(
+            in "fn f(ok: bool) { if !ok { ping(); } } test { fn t(ok: bool) { if !ok { ping(); } } }"
+                .as_bytes()
+        );
+        let Option::Some(plans) = mixed_test_plans(in source, true) else {
+            return false;
+        };
+        let selected = plans.selected;
+        if let Option::Some(tie) = plans.additional.try_get(0) {
+            !selected.test_only
+                && !selected.ambiguous
+                && tie.test_only
+                && tie.ambiguous
+                && tie.actions.len() == 2
+                && changes_another_choice(in selected, in plans.additional.as_slice())
+        } else {
+            false
         }
     }
 
@@ -1485,6 +1999,19 @@ test {
             && collides(in "use @d/x::{unless}; fn f() {}", in "use @d/x::{unless}; fn f() {")
     }
 
+    fn test_import_collision_uses_the_bound_spelling() -> bool {
+        !collides(in "use @d/unless::control::{ready, wait}; fn f() {}", in "")
+            && !collides(in "use @d/x::unless::ready; fn f() {}", in "")
+            && !collides(in "use @d/x::{unless as other}; fn f() {}", in "")
+            && collides(in "use @d/x::unless; fn f() {}", in "")
+            && collides(in "use @d/x::ready as unless; fn f() {}", in "")
+            && collides(in "use @d/x::{ready as r#unless, wait}; fn f() {}", in "")
+            && collides(
+                in "use @d/unless::ready; fn f(unless: bool) {}",
+                in "use @d/unless::ready; fn f(unless: bool) {",
+            )
+    }
+
     fn edited_header(in source: Str) -> ChunkSeq[u8] {
         let mut diagnostics = diags_new();
         let bytes = source.as_bytes();
@@ -1500,6 +2027,7 @@ test {
             in tokens,
             in "@demo/sugar::unless".as_bytes(),
             in "unless".as_bytes(),
+            false,
         );
         let mut updated = ChunkSeq::new[u8]();
         updated.extend(in bytes[0..edit.offset]);
@@ -1618,6 +2146,22 @@ test {
         }
     }
 
+    fn test_selection_inside_a_commented_test_uses_original_byte_offsets() -> bool {
+        let prefix = "test { use @demo/dev::unless as during; fn t(ok: bool) { /* 😀 */ ";
+        let mut source = action_bytes(in prefix.as_bytes());
+        let first = source.len();
+        source.extend(in "if !ok { act(); } } }".as_bytes());
+        let Option::Some(plan) = dev_plan(in source, first, first) else {
+            return false;
+        };
+        plan.test_only
+            && plan.start == first
+            && plan.path.is_empty()
+            && plan.actions.len() == 1
+            && plan.source[0..first].eq(in prefix.as_bytes())
+            && plan.source[first..plan.source.len()].eq(in "during ok { act(); } } }".as_bytes())
+    }
+
     fn test_active_test_blocks_share_but_do_not_export_imports() -> bool {
         let production = action_bytes(in "fn prod(ok: bool) { if !ok { action(); } }".as_bytes());
         let source = action_bytes(
@@ -1631,6 +2175,30 @@ test {
             && plan.path.len() == 0
             && plan.actions.len() == 1
             && plan.start >= production.len()
+    }
+
+    fn test_active_groups_and_aliases_do_not_request_a_second_import() -> bool {
+        for item in [
+            "use @demo/dev::unless as during;",
+            "use @demo/dev::{ /* keep */ unless as during, };",
+        ] {
+            let mut source = action_bytes(in "test { ".as_bytes());
+            source.extend(in item.as_bytes());
+            source.extend(in " } test { fn t(ok: bool) { if !ok { act(); } } }".as_bytes());
+            let Option::Some(plan) = dev_plan(in source, 0, source.len()) else {
+                return false;
+            };
+            if !plan.test_only
+                || !plan.path.is_empty()
+                || plan.ambiguous
+                || !plan.name.as_slice().eq(in "during".as_bytes())
+                || !has_subslice(in plan.source.as_slice(), in item.as_bytes())
+                || !has_subslice(in plan.source.as_slice(), in "during ok { act(); }".as_bytes())
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn test_incomplete_lexical_scan_cannot_promote_an_import() -> bool {
@@ -1693,7 +2261,7 @@ test {
         let lexical = ChunkSeq::new[ReverseSugarMatch]();
         let excluded = ChunkSeq::new[GeneratedRange]();
         let mut limited = false;
-        let plan = match plan_sugar_import(
+        let Option::Some(plan) = plan_sugar_import(
             in source,
             in imports_none(),
             in candidates,
@@ -1705,9 +2273,8 @@ test {
             0,
             0,
             inout limited,
-        ) {
-            Option::Some(p) => p,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         if limited || !plan.ambiguous || plan.actions.len() != 2 {
             return false;
@@ -1724,6 +2291,142 @@ test {
         }
         plan.path.as_slice().eq(in "@demo/a::unless".as_bytes())
             && plan.alternatives.as_slice().eq(in "@demo/b::unless".as_bytes())
+    }
+
+    fn standard_plan(
+        in source: ChunkSeq[u8],
+        in candidates: ChunkSeq[PackageSugarCandidate],
+    ) -> Option[SugarImportFix] {
+        let mut policy = ChunkSeq::new[u64]();
+        policy.push(@vesper/lint::policy::severity_warn());
+        let scopes = read_scopes(in source.as_slice(), in policy.as_slice());
+        let mut limited = false;
+        let excluded = ChunkSeq::new[GeneratedRange]();
+        let plan = plan_sugar_import(
+            in source,
+            in imports_none(),
+            in candidates,
+            in ChunkSeq::new[ReverseSugarMatch](),
+            in scopes,
+            in policy.as_slice(),
+            in excluded.as_slice(),
+            0,
+            0,
+            0,
+            inout limited,
+        );
+        if limited { Option::None } else { plan }
+    }
+
+    fn test_standard_catalogs_share_one_tier() -> bool {
+        let source = action_bytes(in "fn f(ok: bool) { if !ok { action(); } }".as_bytes());
+        let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        candidates
+            .push(unless_candidate(in "@vesper-std/sugar::unless", PackageSugarTier::StdPrelude));
+        candidates.push(unless_candidate(
+            in "@vesper-std/core::control::unless",
+            PackageSugarTier::StdPrelude,
+        ));
+        let Option::Some(plan) = standard_plan(in source, in candidates) else {
+            return false;
+        };
+        plan.ambiguous && plan.actions.len() == 2
+    }
+
+    fn ensure_candidate(in path: Str, in declaration: Str) -> PackageSugarCandidate {
+        PackageSugarCandidate {
+            name: action_bytes(in "ensure".as_bytes()),
+            declaration: action_bytes(in declaration.as_bytes()),
+            import_path: action_bytes(in path.as_bytes()),
+            tier: PackageSugarTier::StdPrelude,
+            standard: true,
+            helper_aliases: ChunkSeq::new[HelperAlias](),
+        }
+    }
+
+    fn test_ensure_import_ranks_only_the_matching_branch_order() -> bool {
+        let direct = "@vesper-std/core::control::ensure";
+        let bound = "@vesper-std/sugar::ensure";
+        let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        candidates.push(ensure_candidate(
+            in bound,
+            in "pub sugar ensure: stmt emits eff [Fail] { rule (ensure $condition:expr else $error:expr; $..rest:stmts) => { if $condition { $..rest } else { let failure = $error; Fail::raise(failure) } } }",
+        ));
+        candidates.push(ensure_candidate(
+            in direct,
+            in "pub sugar ensure: stmt emits eff [Fail] { rule (ensure $condition:expr else $error:expr; $..rest:stmts) => { if !($condition) { Fail::raise({ $error }) } else { $..rest } } }",
+        ));
+        let source = action_bytes(
+            in "fn f(n: u64) -> u64 eff [Fail[u64]] { if !(n <= 4096) { Fail::raise(1u64) } else { n } }"
+                .as_bytes()
+        );
+        let Option::Some(plan) = standard_plan(in source, in candidates) else {
+            return false;
+        };
+        !plan.ambiguous
+            && plan.path.as_slice().eq(in direct.as_bytes())
+            && plan.actions.len() == 1
+            && !plan.source.is_empty()
+    }
+
+    fn test_import_tie_cannot_hide_an_independent_fix() -> bool {
+        let source = action_bytes(
+            in "fn f(ok: bool) { if !ok { first(); } if (ok) { second(); } }".as_bytes()
+        );
+        let mut candidates = ChunkSeq::new[PackageSugarCandidate]();
+        candidates.push(unless_candidate(in "@demo/a::unless", PackageSugarTier::DirectDep));
+        candidates.push(unless_candidate(in "@demo/b::unless", PackageSugarTier::DirectDep));
+        candidates.push(PackageSugarCandidate {
+            name: action_bytes(in "when".as_bytes()),
+            declaration: action_bytes(
+                in "pub sugar when: stmt { rule (when $c:expr $b:block) => { if $c $b } }"
+                    .as_bytes()
+            ),
+            import_path: action_bytes(in "self::helpers::when".as_bytes()),
+            tier: PackageSugarTier::CurrentPkg,
+            standard: false,
+            helper_aliases: ChunkSeq::new[HelperAlias](),
+        });
+        let mut policy = ChunkSeq::new[u64]();
+        policy.push(2);
+        let scopes = read_scopes(in source.as_slice(), in policy.as_slice());
+        let mut limited = false;
+        let excluded = ChunkSeq::new[GeneratedRange]();
+        let Option::Some(plans) = plan_imports(
+            in source,
+            in imports_none(),
+            in candidates,
+            in ChunkSeq::new[ReverseSugarMatch](),
+            in scopes,
+            in policy.as_slice(),
+            in excluded.as_slice(),
+            0,
+            0,
+            0,
+            0,
+            source.len(),
+            true,
+            inout limited,
+        ) else {
+            return false;
+        };
+        let plan = plans.selected;
+        let additional = plans.additional;
+        if let Option::Some(tie) = additional.try_get(0) {
+            !limited
+                && !plan.ambiguous
+                && plan.name.as_slice().eq(in "when".as_bytes())
+                && has_subslice(in plan.source.as_slice(), in "if !ok { first(); }".as_bytes())
+                && has_subslice(in plan.source.as_slice(), in "when ok { second(); }".as_bytes())
+                && additional.len() == 1
+                && tie.ambiguous
+                && tie.actions.len() == 2
+                && tie.end <= plan.start
+                && tie.source.is_empty()
+                && tie.expansion.is_empty()
+        } else {
+            false
+        }
     }
 
     fn test_import_synthesis_keeps_inline_comment() -> bool {
@@ -1804,7 +2507,12 @@ copy struct SugarClosureUse {
 
 pub fn lint_sugar_world(in text: Str, in ast: Ast, native_regions: bool) -> Option[LintWorld] {
     let mut code: u64 = 1;
-    lint_replay_world_with_target(in text, in ast, native_regions, inout code)
+    let checked = lint_replay_world_with_target(in text, in ast, native_regions, inout code)?;
+    let sums = normalized_sums(in ast, in checked);
+    if let Option::Some(canonical) = normalized_ensures(in ast, in checked, sink sums) {
+        return lint_replay_world_with_target(in text, in canonical, native_regions, inout code);
+    }
+    Option::Some(checked)
 }
 
 fn sugar_spelling(in a: Names, x: u32, in b: Names, y: u32) -> bool {
@@ -1825,6 +2533,15 @@ fn sugar_spelling(in a: Names, x: u32, in b: Names, y: u32) -> bool {
 
 fn sugar_static_name(in a: LintWorld, x: u32, in b: LintWorld, y: u32) -> bool {
     sugar_spelling(in a.l.ctx.names, x, in b.l.ctx.names, y)
+}
+
+fn replay_symbol(in world: LintWorld, symbol: u32) -> u32 {
+    let key = world.replay_names.try_get(widen_u64(symbol)).unwrap_or(SUGAR_NO_TYPE);
+    if key == SUGAR_NO_TYPE { symbol } else { key }
+}
+
+fn same_callable(in a: LintWorld, x: u32, in b: LintWorld, y: u32) -> bool {
+    sugar_static_name(in a, replay_symbol(in a, x), in b, replay_symbol(in b, y))
 }
 
 fn sugar_optional_name(in a: LintWorld, x: u64, in b: LintWorld, y: u64) -> bool {
@@ -3029,7 +3746,7 @@ fn sugar_callable(
     y: u32,
     inout proof: SugarProof,
 ) -> bool {
-    if !sugar_static_name(in a, x, in b, y)
+    if !same_callable(in a, x, in b, y)
         || a.l.ctx.world.is_worker_function(x) != b.l.ctx.world.is_worker_function(y)
     {
         return false;
@@ -3088,7 +3805,7 @@ fn sugar_callable(
             }
         }
     }
-    sugar_static_name(in a, left.name, in b, right.name)
+    same_callable(in a, left.name, in b, right.name)
         && left.has_body == right.has_body
         && left.constant == right.constant
         && left.cap_count == right.cap_count
@@ -3230,8 +3947,20 @@ fn sugar_instruction(
             || (i < args_end && a.l.program.tag(x) == Tag::OptName);
         let nested_pool = (l.op == Op::Closure && i == SUGAR_CLOSURE_POOL)
             || (l.op == Op::Handle && i == SUGAR_HANDLER_POOL);
-        if relay && i == 0 {
-            if a.l.program.tag(x) != Tag::Name || b.l.program.tag(y) != Tag::Name {
+        if i == 0 && l.op == Op::Call {
+            // Compare the raw callee as well as its borrowed-text target.
+            // The same conformance can have a generated key on one side.
+            if a.l.program.tag(x) != Tag::Name
+                || b.l.program.tag(y) != Tag::Name
+                || !sugar_debit(inout proof)
+                || (!relay
+                    && !same_callable(
+                        in a,
+                        wrapping_u32(a.l.program.op(x)),
+                        in b,
+                        wrapping_u32(b.l.program.op(y)),
+                    ))
+            {
                 return false;
             }
         } else if nested_pool {
@@ -3487,7 +4216,7 @@ fn sugar_locals(
 }
 
 fn sugar_function_name(in a: LintWorld, x: u32, in b: LintWorld, y: u32) -> bool {
-    if sugar_static_name(in a, x, in b, y) {
+    if same_callable(in a, x, in b, y) {
         return true;
     }
     (sugar_nested_prefix(in a.l.ctx.names, x, SUGAR_CLOSURE_PREFIX)
@@ -3590,7 +4319,7 @@ fn replay_functions(
     let mut functions = ChunkSeq::with_capacity[u64](len);
     functions.resize(len, SUGAR_NO_INDEX);
     for i in 0..world.l.program.fn_count() {
-        let key = widen_u64(world.l.program.function(i).name);
+        let key = widen_u64(replay_symbol(in world, world.l.program.function(i).name));
         if !sugar_debit(inout proof)
             || functions.try_get(key) != Option::Some(SUGAR_NO_INDEX)
             || !functions.try_set(key, i)
@@ -3633,11 +4362,12 @@ pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bo
             continue;
         }
         spelling.clear();
-        for j in 0..before.l.ctx.names.size(left.name) {
+        let key = replay_symbol(in before, left.name);
+        for j in 0..before.l.ctx.names.size(key) {
             if !sugar_debit(inout proof) {
                 return false;
             }
-            spelling.push(before.l.ctx.names.byte(left.name, j));
+            spelling.push(before.l.ctx.names.byte(key, j));
         }
         let symbol = after.l.ctx.names.lookup(in spelling.as_slice());
         let match_index = functions.try_get(widen_u64(symbol)).unwrap_or(SUGAR_NO_INDEX);
@@ -3664,7 +4394,7 @@ pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bo
 }
 
 test {
-    use @vesper/ast::lower::{lower_source};
+    use @vesper/ast::merge::ast_merge;
     use @vesper/check-data::names::{names_new};
 
     fn compare(in before: Str, in after: Str) -> Option[bool] {
@@ -3673,6 +4403,59 @@ test {
         let right = lower_source(in after);
         let new = lint_sugar_world(in after, in right.ast, false)?;
         Option::Some(checked_sugar_equivalent(in old, in new))
+    }
+
+    fn merged_guard_world(in source: Str) -> Option[LintWorld] {
+        let mut modules = ChunkSeq::new[Ast]();
+        modules.push(lower_source(in source).ast);
+        let merged = ast_merge(in modules);
+        lint_sugar_world(in source, in merged, false)
+    }
+
+    fn compare_merged_guards() -> Option[bool] {
+        let original = merged_guard_world(
+            in "fn run(a: bool, b: bool, v: u64) -> u64 eff [Fail[u64]] { if !a { Fail::raise(1u64); } if b { v } else { Fail::raise(2u64) } }"
+        )?;
+        let expanded = merged_guard_world(
+            in "fn run(a: bool, b: bool, v: u64) -> u64 eff [Fail[u64]] { if !a { Fail::raise({ 1u64 }) } else { if b { v } else { let err = 2u64; Fail::raise(err) } } }"
+        )?;
+        let wrong = merged_guard_world(
+            in "fn run(a: bool, b: bool, v: u64) -> u64 eff [Fail[u64]] { if !a { Fail::raise({ 2u64 }) } else { if b { v } else { let err = 1u64; Fail::raise(err) } } }"
+        )?;
+        Option::Some(
+            checked_sugar_equivalent(in original, in expanded)
+                && !checked_sugar_equivalent(in original, in wrong)
+        )
+    }
+
+    fn test_both_ensure_templates_replay_after_package_merge() -> bool {
+        compare_merged_guards() == Option::Some(true)
+    }
+
+    fn test_ensure_compares_diverging_statements_to_the_same_else_path() -> bool {
+        let before = "fn run(ok: bool, data: u64) -> u64 eff [Fail[u64]] { if !ok { Fail::raise(3u64); } data }";
+        let after = "fn run(ok: bool, data: u64) -> u64 eff [Fail[u64]] { if !(ok) { Fail::raise({ 3u64 }) } else { data } }";
+        let wrong = "fn run(ok: bool, data: u64) -> u64 eff [Fail[u64]] { if !(ok) { Fail::raise({ 4u64 }) } else { data } }";
+        let inverted = "fn run(ok: bool, data: u64) -> u64 eff [Fail[u64]] { if ok { Fail::raise(3u64) } else { data } }";
+        compare(in before, in after) == Option::Some(true)
+            && compare(in before, in wrong) == Option::Some(false)
+            && compare(in before, in inverted) == Option::Some(false)
+    }
+
+    fn test_ensure_preserves_a_sequence_of_fallible_guards() -> bool {
+        let before = "fn run(a: bool, b: bool, inout n: u64) -> u64 eff [Fail[u64]] { if !a { Fail::raise(1u64) } n = n +% 1; if !b { Fail::raise(2u64); } n }";
+        let after = "fn run(a: bool, b: bool, inout n: u64) -> u64 eff [Fail[u64]] { if !a { Fail::raise(1u64) } else { n = n +% 1; if !b { Fail::raise(2u64) } else { n } } }";
+        let moved = "fn run(a: bool, b: bool, inout n: u64) -> u64 eff [Fail[u64]] { n = n +% 1; if !a { Fail::raise(1u64) } else { if !b { Fail::raise(2u64) } else { n } } }";
+        compare(in before, in after) == Option::Some(true)
+            && compare(in before, in moved) == Option::Some(false)
+    }
+
+    fn test_ensure_failure_binding_is_evaluated_once_in_the_failure_arm() -> bool {
+        let before = "fn tick(inout n: u64) -> u64 { n = n +% 1; n } fn run(ok: bool, inout n: u64) -> u64 eff [Fail[u64]] { if ok { n } else { Fail::raise(tick(inout n)) } }";
+        let after = "fn tick(inout n: u64) -> u64 { n = n +% 1; n } fn run(ok: bool, inout n: u64) -> u64 eff [Fail[u64]] { if ok { n } else { let failure = tick(inout n); Fail::raise(failure) } }";
+        let twice = "fn tick(inout n: u64) -> u64 { n = n +% 1; n } fn run(ok: bool, inout n: u64) -> u64 eff [Fail[u64]] { if ok { n } else { let failure = tick(inout n); Fail::raise(tick(inout n)) } }";
+        compare(in before, in after) == Option::Some(true)
+            && compare(in before, in twice) == Option::Some(false)
     }
 
     fn expand_parser_tag(in body: Str) -> Option[String] {
@@ -3701,8 +4484,39 @@ test {
         )
     }
 
+    fn test_checked_sum_replay_distinguishes_overflow_and_predicate() -> bool {
+        let source = "fn sum(in xs: Slice[u64]) -> u64 eff [Fail[ArithOverflow]] { let mut acc: u64 = 0; for x in xs { if x > 1 { acc = acc + x; } } acc }";
+        let checked = "fn sum(in xs: Slice[u64]) -> u64 eff [Fail[ArithOverflow]] { let mut total = 0; for y in xs { if { y > 1 } { total += { y }; } } total }";
+        let modular = "fn sum(in xs: Slice[u64]) -> u64 eff [Fail[ArithOverflow]] { let mut acc: u64 = 0; for x in xs { if x > 1 { acc = wrapping_add(acc, x); } } acc }";
+        let changed = "fn sum(in xs: Slice[u64]) -> u64 eff [Fail[ArithOverflow]] { let mut acc: u64 = 0; for x in xs { if x > 0 { acc += x; } } acc }";
+        compare(in source, in checked) == Option::Some(true)
+            && compare(in source, in modular) == Option::Some(false)
+            && compare(in source, in changed) == Option::Some(false)
+    }
+
+    fn test_checked_sum_replay_keeps_the_initializer_type() -> bool {
+        let original = "fn f(n: u64) -> u64 eff [Fail[ArithOverflow]] { let mut acc = 0u64; for i in 0..n { acc += i; } acc }";
+        let expanded = "fn f(n: u64) -> u64 eff [Fail[ArithOverflow]] { let mut total = 0; for i in 0..n { total += { i }; } total }";
+        let different = "fn f(n: u64) -> u64 eff [Fail[ArithOverflow]] { let mut acc = 1u64; for i in 0..n { acc += i; } acc }";
+        let narrow = "fn f(in xs: Slice[u16]) -> u16 eff [Fail[ArithOverflow]] { let mut acc = 0u16; for x in xs { acc = acc + x; } acc }";
+        let annotated = "fn f(in xs: Slice[u16]) -> u16 eff [Fail[ArithOverflow]] { let mut total: u16 = 0; for x in xs { total += { x }; } total }";
+        compare(in original, in expanded) == Option::Some(true)
+            && compare(in different, in expanded) == Option::Some(false)
+            && compare(in narrow, in annotated) == Option::Some(true)
+    }
+
     fn test_checked_sugar_equivalence_preserves_parser_and_literal_bytes() -> bool {
         checked_parser_tag_cases().unwrap_or(false)
+    }
+
+    fn test_checked_collect_replay_preserves_guard_and_reservation() -> bool {
+        let source = "fn f(in xs: Slice[u64]) -> ChunkSeq[u64] eff [Alloc] { let mut output = ChunkSeq::new[u64](); for n in xs { output.push(n *% 2); } output }";
+        let direct = "fn f(in xs: Slice[u64]) -> ChunkSeq[u64] eff [Alloc] { let mut items: ChunkSeq[u64] = ChunkSeq::new(); for x in xs { items.push({ x *% 2 }); } items }";
+        let filtered = "fn f(in xs: Slice[u64]) -> ChunkSeq[u64] eff [Alloc] { let mut items: ChunkSeq[u64] = ChunkSeq::new(); for x in xs { if x > 0 { items.push({ x *% 2 }); } } items }";
+        let reserved = "fn f(in xs: Slice[u64]) -> ChunkSeq[u64] eff [Alloc] { let mut output = ChunkSeq::with_capacity[u64](8); for n in xs { output.push(n *% 2); } output }";
+        compare(in source, in direct) == Option::Some(true)
+            && compare(in source, in filtered) == Option::Some(false)
+            && compare(in reserved, in direct) == Option::Some(false)
     }
 
     fn test_checked_sugar_equivalence_preserves_helper_projection() -> bool {
@@ -3784,6 +4598,16 @@ test {
         let after = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run() -> u64 { 2 }";
         compare(in before, in before).unwrap_or(false)
             && !compare(in before, in after).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_across_pact_specialization() -> bool {
+        let before = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run(in item: Item) -> u64 { item.count() }";
+        let extended = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run(in item: Item) -> u64 { item.count() } fn measure[T: mod copy + Count](in x: T) -> u64 { x.count() }";
+        let rebound = "trait Other { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Other for Item { fn count(in self) -> u64 { self.value } } fn run(in item: Item) -> u64 { item.count() }";
+        let changed = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { 0 } } fn run(in item: Item) -> u64 { item.count() }";
+        compare(in before, in extended).unwrap_or(false)
+            && !compare(in before, in rebound).unwrap_or(true)
+            && !compare(in before, in changed).unwrap_or(true)
     }
 
     fn test_checked_sugar_equivalence_matches_lifted_return_owners() -> bool {

@@ -43,11 +43,11 @@ const WORD_SCALARS = new Set(['bool', 'u8', 'u16', 'u32', 'u64', 'usize', 'i8', 
 const WIDE_SCALARS = new Set(['u128', 'i128']);
 const VIEW_TYPES = new Set(['Str', 'String', 'Slice']);
 const HANDLE_TYPES = new Set(['ChunkSeq', 'TiledSeq', 'Atomic']);
-const WIRE_BYTES = {
-  u8: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, u64: 8, i64: 8, u128: 16, i128: 16,
-  u16be: 2, u16le: 2, u32be: 4, u32le: 4, u64be: 8, u64le: 8, i64be: 8, i64le: 8,
-  WireFlag8: 1, WireTag16: 2,
-};
+const WIRE_CARRIER_BYTES = { u8: 1, i8: 1, usize: 8, isize: 8, WireFlag8: 1, WireTag16: 2 };
+// `u16` to `i128`, in the machine's byte order or an explicit one.
+const WIRE_INTEGER = /^[iu](16|32|64|128)(be|le)?$/;
+const WIRE_POINTER = /^[iu]size$/;
+const BITS_PER_BYTE = 8;
 
 // The parts of `a, b, c` that no bracket encloses.
 function splitTopLevel(text) {
@@ -86,17 +86,17 @@ function isWireStruct(name, source) {
 }
 
 // The bytes a field of type `ty` takes, or null when `vesper doc` has no size
-// for it. `seen` holds the types being sized, so a type that contains itself
-// has none.
-export function typeBytes(ty, decls = {}, source = '', seen = new Set()) {
+// for it. `walk` holds the types being sized, so a type that contains itself
+// has none, and the sizes already found, so each type is sized once.
+export function typeBytes(ty, decls = {}, source = '', walk = newWalk()) {
   const clean = (ty || '').trim();
   if (/^fn\s*\(/.test(clean)) return WORD_BYTES;
   if (clean.startsWith('(') && clean.endsWith(')')) {
-    return atLeastWord(sumBytes(splitTopLevel(clean.slice(1, -1)).map(part => typeBytes(part, decls, source, seen))));
+    return atLeastWord(sumBytes(splitTopLevel(clean.slice(1, -1)).map(part => typeBytes(part, decls, source, walk))));
   }
   const array = /^\[(.+);\s*(\d+)\s*\]$/.exec(clean);
   if (array) {
-    const inner = typeBytes(array[1], decls, source, seen);
+    const inner = typeBytes(array[1], decls, source, walk);
     return atLeastWord(inner === null ? null : inner * Number(array[2]));
   }
   const named = /^([A-Za-z_]\w*)\s*(\[.*\])?$/.exec(clean);
@@ -105,14 +105,29 @@ export function typeBytes(ty, decls = {}, source = '', seen = new Set()) {
   if (VIEW_TYPES.has(name)) return VIEW_BYTES;
   if (HANDLE_TYPES.has(name)) return WORD_BYTES;
   if (args) return null;
-  const scalar = scalarBytes(name);
-  if (scalar !== null) return scalar;
-  if (seen.has(name)) return null;
-  const inside = new Set(seen).add(name);
+  return scalarBytes(name) ?? namedBytes(name, decls, source, walk);
+}
+
+function newWalk() {
+  return { path: new Set(), sizes: new Map() };
+}
+
+// The bytes of the struct, enum or alias `name`.
+function namedBytes(name, decls, source, walk) {
+  if (walk.sizes.has(name)) return walk.sizes.get(name);
+  if (walk.path.has(name)) return null;
+  walk.path.add(name);
+  const size = declaredBytes(name, decls, source, walk);
+  walk.path.delete(name);
+  walk.sizes.set(name, size);
+  return size;
+}
+
+function declaredBytes(name, decls, source, walk) {
   const struct = decls.structs?.find(s => s.name === name);
-  if (struct) return structBytes(struct, decls, source, inside);
+  if (struct) return structBytes(struct, decls, source, walk);
   const enumeration = decls.enums?.find(e => e.name === name);
-  if (enumeration) return enumBytes(enumeration, decls, source, inside);
+  if (enumeration) return enumBytes(enumeration, decls, source, walk);
   const alias = decls.aliases?.find(a => a.name === name && !a.generics);
   if (!alias) return null;
   // A refined scalar `{ v: u64 | ... }` is stored as its base.
@@ -121,49 +136,68 @@ export function typeBytes(ty, decls = {}, source = '', seen = new Set()) {
 }
 
 // The bytes of a field of a `wire struct`.
-function wireBytes(ty, decls, source, seen) {
+function wireBytes(ty, decls, source, walk) {
   const clean = (ty || '').trim();
-  if (Object.hasOwn(WIRE_BYTES, clean)) return WIRE_BYTES[clean];
+  if (Object.hasOwn(WIRE_CARRIER_BYTES, clean)) return WIRE_CARRIER_BYTES[clean];
+  const integer = WIRE_INTEGER.exec(clean);
+  if (integer) return Number(integer[1]) / BITS_PER_BYTE;
   const bytes = /^(?:ByteArray|ZeroPad)\[\s*(\d+)\s*\]$/.exec(clean);
   if (bytes) return Number(bytes[1]);
-  const nested = decls.structs?.find(s => s.name === clean);
-  if (!nested || seen.has(clean) || !isWireStruct(clean, source)) return null;
-  return structBytes(nested, decls, source, new Set(seen).add(clean));
+  const nested = decls.structs?.some(s => s.name === clean) && isWireStruct(clean, source);
+  return nested ? namedBytes(clean, decls, source, walk) : null;
+}
+
+// A wire struct is aligned to its widest field in the machine's byte order.
+// Fields in an explicit byte order need no alignment.
+function wireAlignment(st, decls, source, found = new Map()) {
+  if (found.has(st.name)) return found.get(st.name);
+  found.set(st.name, 1);
+  const align = Math.max(1, ...st.fields.filter(f => !isGhostField(f)).map(f => {
+    const ty = (f.ty || '').trim();
+    if (WIRE_POINTER.test(ty)) return WIRE_CARRIER_BYTES[ty];
+    const integer = WIRE_INTEGER.exec(ty);
+    if (integer) return integer[2] ? 1 : Number(integer[1]) / BITS_PER_BYTE;
+    const nested = decls.structs?.find(s => s.name === ty);
+    return nested && isWireStruct(ty, source) ? wireAlignment(nested, decls, source, found) : 1;
+  }));
+  found.set(st.name, align);
+  return align;
 }
 
 function isGhostField(f) {
   return f.isGhost || (f.ty || '').startsWith('ghost ');
 }
 
-function fieldBytes(f, isWire, decls, source, seen) {
+function fieldBytes(f, isWire, decls, source, walk) {
   if (isGhostField(f)) return 0;
-  return isWire ? wireBytes(f.ty, decls, source, seen) : typeBytes(f.ty, decls, source, seen);
+  return isWire ? wireBytes(f.ty, decls, source, walk) : typeBytes(f.ty, decls, source, walk);
 }
 
-function structBytes(st, decls, source, seen) {
+function structBytes(st, decls, source, walk) {
   if (st.generics) return null;
   const isWire = isWireStruct(st.name, source);
-  const total = sumBytes(st.fields.map(f => fieldBytes(f, isWire, decls, source, seen)));
+  const total = sumBytes(st.fields.map(f => fieldBytes(f, isWire, decls, source, walk)));
   return isWire ? total : atLeastWord(total);
 }
 
 // A tag word, then the largest variant. A value enum is its representation.
-function enumBytes(en, decls, source, seen) {
+function enumBytes(en, decls, source, walk) {
   if (en.generics) return null;
   if (en.reprType) return scalarBytes(en.reprType);
-  const variants = en.variants.map(v => sumBytes(v.fields.map(f => typeBytes(f.ty, decls, source, seen))));
+  const variants = en.variants.map(v => sumBytes(v.fields.map(f => typeBytes(f.ty, decls, source, walk))));
   return variants.some(n => n === null) ? null : WORD_BYTES + Math.max(0, ...variants);
 }
 
 export function computeStructLayout(st, source = "", decls = {}) {
   const isWire = isWireStruct(st.name, source);
-  const seen = new Set([st.name]);
+  const walk = newWalk();
+  walk.path.add(st.name);
   let offset = 0;
   const fields = [];
 
   for (const f of st.fields) {
     const isGhost = isGhostField(f);
-    const size = fieldBytes(f, isWire, decls, source, seen);
+    const size = fieldBytes(f, isWire, decls, source, walk);
     fields.push({ name: f.name, ty: f.ty, offset, size, isGhost, lane: f.lane });
     offset = offset === null || size === null ? null : offset + size;
   }
@@ -177,7 +211,7 @@ export function computeStructLayout(st, source = "", decls = {}) {
     isWire,
     fields,
     totalSize,
-    align: isWire ? 1 : WORD_BYTES,
+    align: isWire ? wireAlignment(st, decls, source) : WORD_BYTES,
     perCacheLine: totalSize ? Math.floor(CACHE_LINE_BYTES / totalSize) : null,
   };
 }

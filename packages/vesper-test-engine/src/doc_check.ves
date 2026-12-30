@@ -21,7 +21,7 @@ use @vesper/driver-front::host::{
     host_session_new,
 };
 use @vesper/driver-front::load::{SourceOverlay, package_display};
-use @vesper/editor-guard::{codex_trip_of, hard_limits};
+use @vesper/editor-guard::{admits_direct, codex_trip_of, hard_limits};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/test-runner::{doctest_guard_words, doctest_preflight_words};
 use @vesper/test-runner::source::function_of;
@@ -37,6 +37,8 @@ const MAX_NESTING: u64 = 32;
 const MAX_SEGMENT_TOKENS: u64 = 128;
 const MAX_DECLARATIONS: u64 = 128;
 const MAX_NOMINAL_EXPANSION: u64 = 8192;
+pub const BAD_EXPANSION: Str = "expanded example did not pass the sugar policy and type checks";
+pub const NOT_UTF8: Str = "doctest source is not UTF-8";
 const NO_CHECK: Str = "the checker could not verify this doctest";
 const NO_MODULE: Str = "the doctest package could not be loaded";
 const OTHER_FILE: Str = "doctest check failed outside the documented module";
@@ -164,24 +166,20 @@ pub fn preflight(in source: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
     Result::Ok(request)
 }
 
-pub fn check_source(
-    in root: Slice[u8],
-    in file: Slice[u8],
-    in source: Slice[u8],
-    inout checked: u64,
-) -> Result[ChunkSeq[Diagnostic], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+// An example's text within the limits that hold before any type inference.
+// `Ok(None)` is a source that does not parse.
+fn bounded(in source: Slice[u8], inout checked: u64) -> Result[Option[String], ChunkSeq[u8]] {
     if source.len() > MAX_TOTAL_CHECK_BYTES -% checked {
         return Result::Err(bytes(in "doctest total check-byte limit".as_bytes()));
     }
     checked = checked +% source.len();
     let mut request = preflight(in source)?;
     guard let Option::Some(text) = String::from_utf8(in source) else {
-        return Result::Err(bytes(in "doctest source is not UTF-8".as_bytes()));
+        return Result::Err(bytes(in NOT_UTF8.as_bytes()));
     };
     let parsed = parse_for(in text.as_str(), false);
     if diagnostic_count(in parsed) != 0 {
-        let fields = syntax_fields(in parsed);
-        return diagnostics(in fields.as_slice(), in source, in "".as_bytes(), in file);
+        return Result::Ok(Option::None);
     }
     put_word(inout request, MAX_DECLARATIONS);
     put_word(inout request, MAX_NOMINAL_EXPANSION);
@@ -189,15 +187,42 @@ pub fn check_source(
     if let Option::Some(error) = status_error(inout guard_result) {
         // The simple nominal guard rejects even a constant-size generic
         // call. The editor's structural growth analysis can prove a bound
-        // for these, including tuples and generic applications. Preserve
-        // the doctest limit on the expanded type tree.
+        // for these, including tuples, generic applications and direct
+        // calls of generic functions. Preserve the doctest limit on the
+        // expanded type tree.
         let mut limits = hard_limits();
         limits.type_nodes = MAX_NOMINAL_EXPANSION;
         let mut module = lower_source(in text.as_str());
-        if codex_trip_of(inout module.ast, in limits) != 0 {
+        if codex_trip_of(inout module.ast, in limits) != 0
+            && !admits_direct(inout module.ast, limits)
+        {
             return Result::Err(error);
         }
     }
+    Result::Ok(Option::Some(text))
+}
+
+// The same limits for a sugar expansion, which has to parse.
+pub fn admit(in source: Slice[u8], inout checked: u64) -> Result[String, ChunkSeq[u8]] {
+    match bounded(in source, inout checked)? {
+        Option::Some(text) => Result::Ok(text),
+        Option::None => Result::Err(bytes(in BAD_EXPANSION.as_bytes())),
+    }
+}
+
+pub fn check_source(
+    in root: Slice[u8],
+    in file: Slice[u8],
+    in source: Slice[u8],
+    inout checked: u64,
+) -> Result[ChunkSeq[Diagnostic], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    guard let Option::Some(text) = bounded(in source, inout checked)? else {
+        guard let Option::Some(broken) = String::from_utf8(in source) else {
+            return Result::Err(bytes(in NOT_UTF8.as_bytes()));
+        };
+        let fields = syntax_fields(in parse_for(in broken.as_str(), false));
+        return diagnostics(in fields.as_slice(), in source, in "".as_bytes(), in file);
+    };
     if !root.is_empty() {
         return package_check(in root, in file, in source);
     }

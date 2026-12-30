@@ -1,16 +1,21 @@
 // The content-addressed key hashes the displayed source, its token partition,
 // the theme id and everything else that is drawn.
-use self::facts::HighlightedCard;
+use self::args::Format;
 use @vesper-std/hash::blake3::{Digest, blake3, blake3_derive_key, digest_byte, digest_bytes};
+use @vesper/chroma-kit::model::{CLASS_MODAL_SPECIFIER, paint_class, wire_records};
 use @vesper/shot-core::callouts::{Pins, at_u64, option_at};
 use @vesper/shot-core::directives::ShotDocument;
 use @vesper/shot-core::faces::{font_text, used_faces, uses_face};
 use @vesper/shot-core::font::Font;
+use @vesper/shot-core::scene::linear_legend_visible;
 use @vesper/shot-core::scripts::{ARABIC, THAI};
+use self::facts::HighlightedCard;
 
 // Version of the card key derivation. PNG bytes also depend on PNG_ENCODER.
 const SOURCE_CONTEXT: Str = "vesper-shot source partition v1";
 pub const KEY_CONTEXT: Str = "vesper-shot-cache/1";
+const HTML_RENDERER: Str = "vesper-html/4";
+const FORMAT_HTML_TAG: u8 = 104;
 const FORMAT_SVG_TAG: u8 = 115;
 const FORMAT_PNG_TAG: u8 = 112;
 @allow(adhoc_sentinel_protocol, reason = "cache key word of a query without a class")
@@ -52,17 +57,29 @@ fn source_digest(in doc: ShotDocument, in card: HighlightedCard) -> Digest {
     let mut material: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_field(inout material, in doc.display.as_slice());
     push_le(inout material, card.spans.starts.len(), U64_BYTES);
+    let mut modal = false;
     let mut i: u64 = 0;
     while i < card.spans.starts.len() {
-        push_le(inout material, at_u64(in card.spans.starts, i), U64_BYTES);
-        push_le(inout material, at_u64(in card.spans.ends, i), U64_BYTES);
-        push_le(inout material, at_u64(in card.spans.classes, i), U16_BYTES);
-        let live = match card.live.try_get(i) {
+        let start = at_u64(in card.spans.starts, i);
+        let end = at_u64(in card.spans.ends, i);
+        let class = at_u64(in card.spans.classes, i);
+        push_le(inout material, start, U64_BYTES);
+        push_le(inout material, end, U64_BYTES);
+        let paint = paint_class(class, in doc.display[start..end]);
+        modal = modal || paint == CLASS_MODAL_SPECIFIER;
+        push_le(inout material, paint, U16_BYTES);
+        let live = match card.highlight.live.try_get(i) {
             Option::Some(l) => l,
             Option::None => false,
         };
         push_flag(inout material, live);
         i = i +% 1;
+    }
+    // A painted modal specifier implies a linear legend in the default
+    // encoding. Record a missing legend explicitly so a generic copy
+    // constraint never reuses a card that advertises a linear obligation.
+    if modal && !linear_legend_visible(in card.spans, in doc.display.as_slice()) {
+        push_flag(inout material, false);
     }
     blake3_derive_key(in SOURCE_CONTEXT, in material.as_slice())
 }
@@ -74,7 +91,7 @@ pub fn cache_key(
     in pins: Pins,
     in theme_id: Str,
     in title: Slice[u8],
-    png: bool,
+    format: u64,
     dpi: u64,
     embed_font: bool,
     in font: Font,
@@ -106,7 +123,23 @@ pub fn cache_key(
         push_field(inout material, in pins.text[from..to]);
         p = p +% 1;
     }
-    if png {
+    if format == Format::Html {
+        // Unlike a raster, HTML also carries hover text, grouping, flags
+        // and the selected tier. Font binaries and DPI never enter it.
+        material.push(FORMAT_HTML_TAG);
+        push_field(inout material, in HTML_RENDERER.as_bytes());
+        let h = wire_records(in card.highlight);
+        push_field(inout material, in h.as_slice());
+        push_le(inout material, card.highlight.tier, U64_BYTES);
+        push_le(inout material, card.highlight.title_start.len(), U64_BYTES);
+        for row in 0..card.highlight.title_start.len() {
+            let from = at_u64(in card.highlight.title_start, row);
+            let to = at_u64(in card.highlight.title_end, row);
+            push_field(inout material, in card.highlight.texts[from..to]);
+        }
+        return blake3_derive_key(in KEY_CONTEXT, in material.as_slice());
+    }
+    if format == Format::Png {
         material.push(FORMAT_PNG_TAG);
         material.push(wrapping_u8(dpi));
     } else {

@@ -868,6 +868,19 @@ test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory
   );
   assert.equal(wireLayout.isWire, true);
   assert.equal(wireLayout.totalSize, 14);
+  const wideSource = 'wire struct Wide { a: i16be, b: u16le, c: i32be, d: i32le, e: u128be, f: i128le, g: WireTag16 }';
+  const wideDecls = extractDeclarations(parseVesper(wideSource));
+  assert.equal(computeStructLayout(wideDecls.structs[0], wideSource, wideDecls).totalSize, 46);
+  const alignSource = 'wire struct Word { a: u32 } wire struct Framed { z: ZeroPad[4], w: Word }';
+  const alignDecls = extractDeclarations(parseVesper(alignSource));
+  assert.equal(computeStructLayout(alignDecls.structs[1], alignSource, alignDecls).align, 4);
+  assert.equal(computeStructLayout(wideDecls.structs[0], wideSource, wideDecls).align, 1);
+  // Each struct holds the one before it twice, so the sizes are only found in time when each is found once.
+  const DOUBLINGS = 40;
+  const chain = ['struct D0 { a: u64 }'];
+  for (let i = 1; i <= DOUBLINGS; i++) chain.push(`struct D${i} { a: D${i - 1}, b: D${i - 1} }`);
+  const chainDecls = extractDeclarations(parseVesper(chain.join(' ')));
+  assert.equal(computeStructLayout(chainDecls.structs.at(-1), chain.join(' '), chainDecls).totalSize, 8 * 2 ** DOUBLINGS);
 
   assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, false).ok, true);
   assert.equal(evaluateProjectionRule({ path: 'b.net', pass: 'inout' }, { path: 'b.net.rx', pass: 'in' }, false).code, 'E0301');

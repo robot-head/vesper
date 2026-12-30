@@ -19,7 +19,9 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{Ast, ConfNode, ImplNode, ItemNode, expr_at, list_at, list_len, none, pat_at};
-use @vesper/ast::lower::{lower_source, lower_surface_parsed};
+use @vesper/ast::lower::lower_surface_parsed;
+use @vesper/ast::sugar_effects::lower_emitted;
+pub use @vesper/check-data::sugar::{ForgeRange, ForgeRegion};
 use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
 use @vesper/front::{Diags, P, Tokens};
 use @vesper/front::diag::diags_new;
@@ -1235,16 +1237,7 @@ fn read_definition(
     if header.effect_start != NONE {
         let start = header.effect_start;
         let end = header.effect_end;
-        let mut wrapped = take_vector[u8](inout registry.scratch.bytes);
-        cat(inout wrapped, in "fn __sugar_row() ");
-        cat_range(inout wrapped, in src, start, end);
-        cat(inout wrapped, in " {}");
-        let text = match String::from_utf8(in wrapped.as_slice()) {
-            Option::Some(decoded) => decoded,
-            Option::None => String::new(),
-        };
-        return_vector[u8](inout registry.scratch.bytes, sink wrapped);
-        let lowered = lower_source(in text.as_str());
+        let lowered = lower_emitted(in src[start..end]);
         if !lowered.p.d.code.is_empty() {
             return diag(in "invalid sugar effect row", decl_start, decl_end);
         }
@@ -3135,23 +3128,6 @@ pub struct Ex {
     changed: bool,
     state: St,
     registry: Reg,
-}
-
-// These ranges are in the sugar output, before the quotation pass.
-// Call and rule sites already address the original source document.
-pub copy struct ForgeRange {
-    start: u64,
-    end: u64,
-    pass: u64,
-}
-
-pub struct ForgeRegion {
-    span: ForgeRange,
-    holes: ChunkSeq[ForgeRange],
-    places: ChunkSeq[ForgeRange],
-    emits: ChunkSeq[u8],
-    call: ForgeRange,
-    rule: ForgeRange,
 }
 
 const REGION_PLACE_START: u64 = 4;
@@ -5795,10 +5771,9 @@ pub fn public_helper(in text: ChunkSeq[u8], in word: Slice[u8]) -> bool {
 }
 
 // The free names of every expansion of an imported definition in `state`
-// as `FREE_NAME_WORDS` rows (import, start, end in `state.src`), or
-// `Option::None` when one expansion holds a sugar call of its own template
-// (outside its holes): the full expander resolves that call in the
-// caller's scope, while the Rust loader resolves it in the author's.
+// as `FREE_NAME_WORDS` rows (import, start, end in `state.src`). A template
+// can forward captures to an earlier rule of its own definition. Reject a
+// nested call resolved to any other definition in the caller's scope.
 fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] {
     let mut diags = diags_new();
     let lexed = lex_sugar_raw_with_limits(
@@ -5813,26 +5788,42 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
     }
     let mut free = ChunkSeq::new[u64]();
     for region in 0..nregs(in state) {
-        let import = df(in registry, rg(in state, region, 6), 13);
+        let definition = rg(in state, region, REGION_DEFINITION);
+        let import = df(in registry, definition, DEF_IMPORT);
         if import == NONE {
             continue;
         }
-        let start = rg(in state, region, 0);
-        let end = rg(in state, region, 1);
-        // A call the caller wrote maps back to its own bytes, which are
-        // part of this call's; a call of the template maps back to the whole
-        // call. An operand of an infix call starts where the call does.
-        let call_start = rg(in state, region, REGION_CALL_START);
-        let call_end = rg(in state, region, REGION_CALL_END);
+        let (start, end, _, _) = reverse_region_bounds(in state, region);
+        let (call_start, call_end, rule_start, _, _) = reverse_region(in state, region);
+        let mut inner_start = end;
+        let mut inner_end = start;
+        // A call the caller wrote maps back to its own bytes, within this
+        // call's head; a call of the template maps back to the call's start.
         for other in 0..nregs(in state) {
-            let other_start = rg(in state, other, REGION_CALL_START);
-            if other != region
-                && start <= rg(in state, other, 0)
-                && rg(in state, other, 1) <= end
-                && (other_start < call_start
-                    || (other_start == call_start
-                        && rg(in state, other, REGION_CALL_END) >= call_end))
+            let (lo, hi, _, _) = reverse_region_bounds(in state, other);
+            if other == region || lo < start || hi > end {
+                continue;
+            }
+            let (first, last, rule, _, origin) = reverse_region(in state, other);
+            // An infix operand can begin at the head and end before the call.
+            if first > call_start || (first == call_start && last < call_end) {
+                continue;
+            }
+            // Only a single chain of self calls can have the same source
+            // origin. The innermost rule owns its holes and free names.
+            if first != call_start
+                || last != call_end
+                || origin != import
+                || rg(in state, other, REGION_DEFINITION) != definition
+                || rule >= rule_start
+                || (lo == start && hi == end)
             {
+                return Option::None;
+            }
+            if lo <= inner_start && hi >= inner_end {
+                inner_start = lo;
+                inner_end = hi;
+            } else if lo < inner_start || hi > inner_end {
                 return Option::None;
             }
         }
@@ -5859,6 +5850,7 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
             }
             if token_start < start
                 || token_stop > end
+                || (inner_start <= token_start && token_stop <= inner_end)
                 || (kind != k_lower() && kind != k_upper())
                 || after == k_dot()
                 || after == k_colon_colon()
@@ -6043,6 +6035,55 @@ pub fn expand_module_bounded(
 }
 
 test {
+    fn imported_scale(in text: Str) -> Option[Imports] {
+        let mut definitions = ChunkSeq::new[PackageSugarDefinition]();
+        let mut name = ChunkSeq::new[u8]();
+        cat(inout name, in "scale");
+        let mut declaration = ChunkSeq::new[u8]();
+        cat(inout declaration, in text);
+        definitions.push(sink PackageSugarDefinition { module_index: 0, name, declaration });
+        let mut bindings = ChunkSeq::new[PackageSugarBinding]();
+        let mut alias = ChunkSeq::new[u8]();
+        cat(inout alias, in "scale");
+        bindings.push(sink PackageSugarBinding { module_index: 1, alias, definition: 0 });
+        plan_bootstrap_sugars(1, 2, in definitions, in bindings)
+    }
+
+    fn test_imported_tag_can_forward_to_its_own_earlier_rule() -> bool {
+        let Option::Some(imports) = imported_scale(
+            in "pub sugar scale: tag { rule (scale{ $b:block }) => { $b } rule (scale{ $x:expr }) => { scale{ { $x } } } }",
+        ) else {
+            return false;
+        };
+        let mut src = ChunkSeq::new[u8]();
+        cat(inout src, in "fn run(input: u64) -> u64 { scale{ input } }");
+        match expand_module(in src, in imports) {
+            Result::Ok(m) => m.free.is_empty() && m.scope_regions.try_get(0) == Option::Some(2),
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_imported_tag_cannot_call_a_caller_defined_tag() -> bool {
+        let Option::Some(imports) = imported_scale(
+            in "pub sugar scale: tag { rule (scale{ $x:expr }) => { helper{ $x } } }",
+        ) else {
+            return false;
+        };
+        let mut src = ChunkSeq::new[u8]();
+        cat(
+            inout src,
+            in "sugar helper: tag { rule (helper{ $x:expr }) => { $x } } fn run(input: u64) -> u64 { scale{ input } }",
+        );
+        let expanded = expand(in src, in imports, false);
+        if expanded.diag.failed || nregs(in expanded.state) != 2 {
+            return false;
+        }
+        match expand_module(in src, in imports) {
+            Result::Err(d) => d.failed,
+            Result::Ok(_) => false,
+        }
+    }
+
     // A rule's span is an offset into the text that declares it, so a
     // diagnostic of the calling module points only at the call.
     fn test_an_imported_rule_is_not_labelled_in_the_caller() -> bool {
@@ -6248,13 +6289,11 @@ test {
     fn test_unit_import_visibility() -> bool {
         let mut module = ChunkSeq::new[u8]();
         module.extend(in "fn run() {} test { use @demo/dev::unless; fn check() {} }".as_bytes());
-        let prod = match inspect_module_sugars(in module, false) {
-            Option::Some(surface) => surface,
-            Option::None => return false,
+        let Option::Some(prod) = inspect_module_sugars(in module, false) else {
+            return false;
         };
-        let active = match inspect_module_sugars(in module, true) {
-            Option::Some(surface) => surface,
-            Option::None => return false,
+        let Option::Some(active) = inspect_module_sugars(in module, true) else {
+            return false;
         };
         prod.imports.len() == 0 && active.imports.len() == 1
     }

@@ -3,8 +3,10 @@ use self::callouts::at_u64;
 use self::fixed::{at_f32, at_u64 as seq_u64, is_zero, same_value};
 use self::font::Font;
 use self::glyf::glyph_path;
+use self::png::{begin_png, feed_png, finish_png};
 use self::rpath::{
     RPath,
+    path_bounds,
     path_close,
     path_cubic_to,
     path_line_to,
@@ -129,6 +131,31 @@ fn fill_rect_user(
         fill_rect_aa(inout pm, x, y, x + w, y + h, in paint);
         return;
     }
+    // The straight parts of callout boxes often have fractional x but
+    // integral y bounds. Supersample only the side columns. Every pixel
+    // strictly inside the box has the same full, opaque coverage.
+    if aa && paint.a == OPAQUE && is_aligned(y, scale) && is_aligned(y + h, scale) {
+        let left = x * scale;
+        let right = (x + w) * scale;
+        let start = ceil(left);
+        let end = floor(right);
+        if start < end && left >= 0.0 && right <= nearest_f32(pm.width) {
+            let top = y * scale;
+            let height = (y + h) * scale - top;
+            let mut middle = rpath_new();
+            path_push_rect(inout middle, start, top, end - start, height);
+            fill_path(inout pm, in middle, false, in paint, false);
+            let mut edges = rpath_new();
+            if left < start {
+                path_push_rect(inout edges, left, top, start - left, height);
+            }
+            if end < right {
+                path_push_rect(inout edges, end, top, right - end, height);
+            }
+            fill_path(inout pm, in edges, false, in paint, true);
+            return;
+        }
+    }
     let mut p = rpath_new();
     path_push_rect(inout p, x, y, w, h);
     fill_user(inout pm, inout p, scale, false, in paint, aa);
@@ -239,17 +266,34 @@ fn shadow_path(in scene: Scene, i: u64) -> RPath {
     p
 }
 
+struct Backdrop {
+    patch: Pixmap,
+    left: u64,
+    top: u64,
+    end: u64,
+}
+
+fn empty_backdrop() -> Backdrop {
+    Backdrop { patch: pixmap_new(0, 0), left: 0, top: 0, end: 0 }
+}
+
 // The canvas is uniform and all shadow rings have a common straight
 // interior. Rasterize the corners once with a one-pixel strip between
 // them. Translating the device control points by integral pixels preserves
 // subpixel rounding. Fall back to normal painting if there is no such strip.
-fn background(
-    inout pm.{data, height, width}: Pixmap,
-    in scene: Scene,
-    first: u64,
-    scale: f32,
-    in canvas: Paint,
-) -> u64 {
+fn background(in scene: Scene, width: u64, height: u64, scale: f32) -> Backdrop {
+    if scene.kinds.is_empty()
+        || at_u64(in scene.kinds, 0) != PRIM_RECT
+        || at_u64(in scene.alphas, 0) != OPAQUE
+        || nums_at(in scene, 0, SLOT_X) > 0.0
+        || nums_at(in scene, 0, SLOT_Y) > 0.0
+        || nums_at(in scene, 0, SLOT_WIDTH) < nearest_f32(scene.width_px)
+        || nums_at(in scene, 0, SLOT_HEIGHT) < nearest_f32(scene.height_px)
+    {
+        return empty_backdrop();
+    }
+    let canvas = paint_rgba8(at_u64(in scene.rgbs, 0), OPAQUE);
+    let first: u64 = 1;
     let mut left = scene.card_x + scene.card_radius;
     let mut top = scene.card_y + scene.card_radius;
     let mut right = scene.card_x + scene.card_w - scene.card_radius;
@@ -274,12 +318,12 @@ fn background(
         || dy <= 0.0
         || u < 0.0
         || v < 0.0
-        || dx >= nearest_f32(pm.width)
-        || dy >= nearest_f32(pm.height)
+        || dx >= nearest_f32(width)
+        || dy >= nearest_f32(height)
     {
-        return first;
+        return empty_backdrop();
     }
-    let mut patch = pixmap_new(pm.width -% saturating_u64(dx), pm.height -% saturating_u64(dy));
+    let mut patch = pixmap_new(width -% saturating_u64(dx), height -% saturating_u64(dy));
     pixmap_fill(inout patch, in canvas);
     for i in first..end {
         let mut p = shadow_path(in scene, i);
@@ -297,8 +341,37 @@ fn background(
         let paint = paint_rgba8(at_u64(in scene.rgbs, i), at_u64(in scene.alphas, i));
         fill_path(inout patch, in p, true, in paint, true);
     }
-    stretch(inout pm, in patch, saturating_u64(u), saturating_u64(v));
-    end
+    // The opaque card behind the glyphs has the same straight sections
+    // as the shadow rings. Paint it on the small patch, too. At each
+    // join at least one complete pixel of its interior remains.
+    if end < scene.kinds.len()
+        && at_u64(in scene.kinds, end) == PRIM_RECT
+        && at_u64(in scene.alphas, end) == OPAQUE
+        && same_value(nums_at(in scene, end, SLOT_X), scene.card_x)
+        && same_value(nums_at(in scene, end, SLOT_Y), scene.card_y)
+        && same_value(nums_at(in scene, end, SLOT_WIDTH), scene.card_w)
+        && same_value(nums_at(in scene, end, SLOT_HEIGHT), scene.card_h)
+        && same_value(nums_at(in scene, end, SLOT_CORNER), scene.card_radius)
+        && is_aligned(scene.card_x, scale)
+        && is_aligned(scene.card_y, scale)
+        && is_aligned(scene.card_w, scale)
+        && is_aligned(scene.card_h, scale)
+        && is_aligned(scene.card_radius, scale)
+    {
+        fill_rounded(
+            inout patch,
+            scene.card_x * scale,
+            scene.card_y * scale,
+            scene.card_w * scale - dx,
+            scene.card_h * scale - dy,
+            scene.card_radius * scale,
+            at_u64(in scene.rgbs, end),
+            OPAQUE,
+            1.0,
+        );
+        end = end +% 1;
+    }
+    Backdrop { patch, left: saturating_u64(u), top: saturating_u64(v), end }
 }
 
 // Paints `scene` at `scale` (1 to 4) over a fresh pixmap.
@@ -307,12 +380,165 @@ pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
     let height = scene.height_px *% scale_px;
     let mut pm = pixmap_new(width, height);
     let scale = nearest_f32(scale_px);
+    let bg = background(in scene, width, height, scale);
+    let mut cache = outlines_new(false);
+    paint_strip(inout pm, in scene, in font, scale, in bg, inout cache);
+    pm
+}
+
+// A smaller strip saves little memory below one MiB of RGBA8, and
+// redrawing the primitives for more than six strips costs extra scans.
+const MIN_STRIP_PIXELS: u64 = 262144;
+const MAX_STRIPS: u64 = 6;
+
+// Paint and encode in device-space strips. Limit the number of visits
+// to each primitive and keep one raster window for the entire card.
+pub fn paint_png(in scene: Scene, in font: Font, scale_px: u64) -> ChunkSeq[u8] {
+    let width = scene.width_px *% scale_px;
+    let height = scene.height_px *% scale_px;
+    let scale = nearest_f32(scale_px);
+    let bg = background(in scene, width, height, scale);
+    let mut want = (height +% MAX_STRIPS -% 1) / MAX_STRIPS;
+    while want < height && want *% width < MIN_STRIP_PIXELS {
+        want = want +% want;
+    }
+    let step = if want < height { want } else { height };
+    let mut pm = pixmap_new(width, step);
+    pm.height = height;
+    pm.win_h = height;
+    let mut cache = outlines_new(true);
+    let mut rows = begin_png(width, height);
+    while pm.first < height {
+        let next = pm.first +% step;
+        pm.limit = if next < height { next } else { height };
+        paint_strip(inout pm, in scene, in font, scale, in bg, inout cache);
+        rows = feed_png(sink rows, in pm.data.as_slice(), pm.limit -% pm.first);
+        pm.first = pm.limit;
+    }
+    finish_png(sink rows)
+}
+
+// Store the unscaled outlines once per card. The prime slot count keeps
+// the face bits in the hash, and the point budget bounds the backing
+// arrays even for composite glyphs. A collision just decodes the glyph.
+// Mapping each occurrence separately preserves subpixel rounding.
+const OUTLINE_SLOTS: u64 = 257;
+const MAX_OUTLINE_POINTS: u64 = 8192;
+
+copy struct Outline {
+    id: u64,
+    from_verb: u64,
+    to_verb: u64,
+    from_point: u64,
+    to_point: u64,
+    top: f32,
+    bottom: f32,
+}
+
+struct Outlines {
+    slots: ChunkSeq[Option[Outline]],
+    paths: RPath,
+}
+
+fn outlines_new(enabled: bool) -> Outlines {
+    let mut slots = ChunkSeq::new[Option[Outline]]();
+    if enabled {
+        slots.resize(OUTLINE_SLOTS, Option::None);
+    }
+    Outlines { slots, paths: rpath_new() }
+}
+
+fn lookup_glyph(in scene: Scene, in font: Font, id: u64, inout glyph: RPath) -> bool {
+    let face = wrapping_shr_u64(id, GLYPH_BITS);
+    let gid = id & GLYPH_MASK;
+    if face == ARABIC {
+        glyph_path(in scene.faces.arabic, gid, inout glyph)
+    } else if face == HEBREW {
+        glyph_path(in scene.faces.hebrew, gid, inout glyph)
+    } else if face == DEVANAGARI {
+        glyph_path(in scene.faces.deva, gid, inout glyph)
+    } else if face == THAI {
+        glyph_path(in scene.faces.thai, gid, inout glyph)
+    } else {
+        glyph_path(in font, gid, inout glyph)
+    }
+}
+
+fn outline_for(
+    in scene: Scene,
+    in font: Font,
+    id: u64,
+    first: f32,
+    limit: f32,
+    sy: f32,
+    ty: f32,
+    inout cache.{paths.verbs, paths.xs, paths.ys, slots}: Outlines,
+    inout glyph: RPath,
+) -> bool {
+    rpath_clear(inout glyph);
+    let slot = id % OUTLINE_SLOTS;
+    if let Option::Some(shape) = cache.slots.try_get(slot).unwrap_or(Option::None) {
+        if shape.id != id {
+            return lookup_glyph(in scene, in font, id, inout glyph);
+        }
+        // Font coordinates grow up, so the maximum y maps to the top.
+        // Clip to actual extents to retain marks crossing a strip boundary.
+        if shape.from_point == shape.to_point
+            || shape.bottom * sy + ty >= limit
+            || shape.top * sy + ty <= first
+        {
+            return false;
+        }
+        glyph.verbs.extend(in cache.paths.verbs[shape.from_verb..shape.to_verb]);
+        glyph.xs.extend(in cache.paths.xs[shape.from_point..shape.to_point]);
+        glyph.ys.extend(in cache.paths.ys[shape.from_point..shape.to_point]);
+        return true;
+    }
+    let drawn = lookup_glyph(in scene, in font, id, inout glyph);
+    let from_point = cache.paths.xs.len();
+    if !cache.slots.is_empty() && from_point +% glyph.xs.len() <= MAX_OUTLINE_POINTS {
+        let from_verb = cache.paths.verbs.len();
+        let (_, top, _, bottom) = path_bounds(in glyph);
+        if drawn {
+            cache.paths.verbs.extend(in glyph.verbs.as_slice());
+            cache.paths.xs.extend(in glyph.xs.as_slice());
+            cache.paths.ys.extend(in glyph.ys.as_slice());
+        }
+        let entry = Outline {
+            id,
+            from_verb,
+            to_verb: cache.paths.verbs.len(),
+            from_point,
+            to_point: cache.paths.xs.len(),
+            top,
+            bottom,
+        };
+        cache.slots.try_set(slot, Option::Some(entry));
+    }
+    drawn
+}
+
+fn paint_strip(
+    inout pm: Pixmap,
+    in scene: Scene,
+    in font: Font,
+    scale: f32,
+    in bg: Backdrop,
+    inout cache.{paths.verbs, paths.xs, paths.ys, slots}: Outlines,
+) {
+    if bg.end != 0 {
+        stretch(inout pm, in bg.patch, bg.left, bg.top);
+    } else if pm.first != 0 {
+        pm.data.try_fill(0, pm.data.len(), 0);
+    }
+    let first = nearest_f32(pm.first);
+    let limit = nearest_f32(pm.limit);
     let units = nearest_f32(font.units_per_em);
     let canvas_w = nearest_f32(scene.width_px);
     let canvas_h = nearest_f32(scene.height_px);
     let mut sc = scan_scratch_new();
     let mut glyph = rpath_new();
-    let mut i: u64 = 0;
+    let mut i = bg.end;
     while i < scene.kinds.len() {
         let kind = at_u64(in scene.kinds, i);
         let rgb = at_u64(in scene.rgbs, i);
@@ -325,13 +551,7 @@ pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
             let covers = x <= 0.0 && y <= 0.0 && w >= canvas_w && h >= canvas_h;
             if covers && alpha == OPAQUE {
                 let paint = paint_rgba8(rgb, OPAQUE);
-                let next = i +% 1;
-                let end = background(inout pm, in scene, next, scale, in paint);
-                if end == next {
-                    pixmap_fill(inout pm, in paint);
-                } else {
-                    i = end -% 1;
-                }
+                pixmap_fill(inout pm, in paint);
             } else {
                 fill_rounded(
                     inout pm,
@@ -394,20 +614,17 @@ pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
                 let id = seq_u64(in scene.glyph_ids, g);
                 let gx = at_f32(in scene.glyph_xs, g);
                 let gy = at_f32(in scene.glyph_ys, g);
-                rpath_clear(inout glyph);
-                let face = wrapping_shr_u64(id, GLYPH_BITS);
-                let gid = id & GLYPH_MASK;
-                let drawn = if face == ARABIC {
-                    glyph_path(in scene.faces.arabic, gid, inout glyph)
-                } else if face == HEBREW {
-                    glyph_path(in scene.faces.hebrew, gid, inout glyph)
-                } else if face == DEVANAGARI {
-                    glyph_path(in scene.faces.deva, gid, inout glyph)
-                } else if face == THAI {
-                    glyph_path(in scene.faces.thai, gid, inout glyph)
-                } else {
-                    glyph_path(in font, gid, inout glyph)
-                };
+                let drawn = outline_for(
+                    in scene,
+                    in font,
+                    id,
+                    first,
+                    limit,
+                    scale * (0.0 - k),
+                    scale * gy,
+                    inout cache,
+                    inout glyph,
+                );
                 if drawn {
                     if same_value(scale, 1.0) {
                         path_map(inout glyph, k, 0.0 - k, gx, gy);
@@ -427,5 +644,4 @@ pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
         }
         i = i +% 1;
     }
-    pm
 }
