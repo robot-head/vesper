@@ -1815,7 +1815,7 @@ theorem head_pres {e L n a e' L' n'} (hh : Head Sig e L n a e' L' n') :
         unfold SRE RCtx.union at *; grind
       have hs3 : SplitR R1 (RCtx.union Rw (RCtx.union Rr Rbv)) (RCtx.union Rdv Rdb) := by
         intro x; have h1 := hsR x; have h2 := hsv x; have h3 := hsb x; have h4 := hsw x
-        clear hs1 hs2 hsetf; unfold SRE RCtx.union at *; grind (splits := 40)
+        clear hs1 hs2 hsetf; unfold SRE RCtx.union at *; grind (branches := 40)
       have hs4 : SplitR (RCtx.union Rdv Rdb) Rdv Rdb := by
         intro x; have := hsR x; have := hsv x; have := hsb x; have := hsw x
         unfold SRE RCtx.union at *; grind
