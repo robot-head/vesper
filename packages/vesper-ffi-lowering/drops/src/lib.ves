@@ -4,6 +4,7 @@
 // program wherever a value holding the handle is released, exactly once on
 // every path.
 
+use @vesper/check-data::id_slots::{IdSlots, clear_id, empty_ids, id_at, id_count, push_id};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, TyPass, Types, display, substitute};
@@ -18,7 +19,6 @@ use @vesper/place-ir::tokens::thread_tokens;
 use self::generate::{DRAIN_SEQUENCE_PREFIX, DROP_SEQUENCE_PREFIX};
 
 const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 // The name prefixes of a handle's drop functions.
 const DROP_PREFIX: Str = "$drop$";
 const DROP_OPTION_PREFIX: Str = "$drop$Option$";
@@ -91,11 +91,9 @@ pub fn declared_functions(in ast: Ast, in types: Types, typed: bool) -> Function
 
 // The row id of the function named `name`, or 0, the empty row.
 fn row_of(in functions: Functions, name: u32) -> u32 {
-    let at = list_find_u32(in functions.names, name);
-    if at == NONE64 {
-        0
-    } else {
-        u32_at(in functions.rows, at)
+    match list_find_u32(in functions.names, name) {
+        Option::Some(at) => u32_at(in functions.rows, at),
+        Option::None => 0,
     }
 }
 
@@ -219,13 +217,13 @@ fn list_has_u32(in xs: ChunkSeq[u32], x: u32) -> bool {
     false
 }
 
-fn list_find_u32(in xs: ChunkSeq[u32], x: u32) -> u64 {
+fn list_find_u32(in xs: ChunkSeq[u32], x: u32) -> Option[u64] {
     for i in 0..xs.len() {
         if u32_at(in xs, i) == x {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 // ----- function header helpers ------------------------------------------------
@@ -260,15 +258,25 @@ fn fn_header_offsets(in program: Program, fi: u64) -> (u64, u64, u32, u32, u64, 
     (param_count, params_op, result_ty, effects_ty, nv_op, locals_op)
 }
 
-fn fn_value_type(in program: Program, nv_op: u64, value: u32) -> u32 {
+// The type a header's type word spells, when it spells one.
+fn header_type(word: u64) -> Option[u32] {
+    let ty = n32(word);
+    if ty != NONE32 {
+        Option::Some(ty)
+    } else {
+        Option::None
+    }
+}
+
+fn fn_value_type(in program: Program, nv_op: u64, value: u32) -> Option[u32] {
     let value_count = program.op(nv_op);
     for i in 0..value_count {
         let base = add(inc(nv_op), i *% 2);
         if n32(program.op(base)) == value {
-            return n32(program.op(inc(base)));
+            return header_type(program.op(inc(base)));
         }
     }
-    NONE32
+    Option::None
 }
 
 fn fn_local_or_param_type(
@@ -277,13 +285,13 @@ fn fn_local_or_param_type(
     params_op: u64,
     locals_op: u64,
     name: u32,
-) -> u32 {
+) -> Option[u32] {
     // locals first
     let local_count = program.op(locals_op);
     for i in 0..local_count {
         let base = add(inc(locals_op), i *% 2);
         if n32(program.op(base)) == name {
-            return n32(program.op(inc(base)));
+            return header_type(program.op(inc(base)));
         }
     }
     let mut pos = params_op;
@@ -291,11 +299,11 @@ fn fn_local_or_param_type(
         let param_name = n32(program.op(pos));
         let nproj = program.op(add(pos, 2));
         if param_name == name {
-            return n32(program.op(add(pos, add(3, nproj))));
+            return header_type(program.op(add(pos, add(3, nproj))));
         }
         pos = add(pos, add(6, nproj));
     }
-    NONE32
+    Option::None
 }
 
 // Rebuilds `func`'s header with `value -> ty` inserted/updated in `values`.
@@ -382,13 +390,13 @@ fn fn_max_value_id(in program: Program, fi: u64, nv_op: u64) -> u32 {
     if has { max_id +% 1 } else { 0 }
 }
 
-fn find_fn_by_name(in program: Program, name: u32) -> u64 {
+fn find_fn_by_name(in program: Program, name: u32) -> Option[u64] {
     for fi in 0..program.fn_count() {
         if program.function(fi).name == name {
-            return fi;
+            return Option::Some(fi);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn droppable_handles(
@@ -424,17 +432,17 @@ fn droppable_handles(
 }
 
 // The sequences with release functions: the type each takes and the names of
-// the functions that release and drain it. A type of NONE32 is one whose
-// functions' own releases have no place.
+// the functions that release and drain it. A sequence with no type is one
+// whose functions' own releases have no place.
 struct Sequences {
-    types: ChunkSeq[u32],
+    types: IdSlots,
     releases: ChunkSeq[u32],
     drains: ChunkSeq[u32],
 }
 
 fn sequence_functions(inout ctx.{names}: Ctx, in program: Program) -> Sequences {
     let mut found = Sequences {
-        types: ChunkSeq::new[u32](),
+        types: empty_ids(0),
         releases: ChunkSeq::new[u32](),
         drains: ChunkSeq::new[u32](),
     };
@@ -451,39 +459,40 @@ fn sequence_functions(inout ctx.{names}: Ctx, in program: Program) -> Sequences 
         for i in lo..hi {
             drain.push(u8_at(in ctx.names.text, i));
         }
-        found.types.push(u32_at(in params, 0));
+        push_id(inout found.types, Option::Some(u32_at(in params, 0)));
         found.releases.push(name);
         found.drains.push(ctx.names.intern(in drain[0..drain.len()]));
     }
     found
 }
 
-fn drop_function(inout ctx.{names, types}: Ctx, ty: u32) -> u32 {
+fn drop_function(inout ctx.{names, types}: Ctx, ty: u32) -> Option[u32] {
     let node = ctx.types.node(ty);
     if node.kind != TyKind::Named {
-        return NONE32;
+        return Option::None;
     }
     if node.n == 0 {
-        return intern_prefixed(inout ctx.names, in DROP_PREFIX, node.name);
+        return Option::Some(intern_prefixed(inout ctx.names, in DROP_PREFIX, node.name));
     }
     if sym_eq_str(in ctx.names, node.name, in "Option") && node.n == 1 {
         let inner = ctx.types.arg(ty, 0);
         let inner_node = ctx.types.node(inner);
         if inner_node.kind == TyKind::Named && inner_node.n == 0 {
-            return intern_prefixed(inout ctx.names, in DROP_OPTION_PREFIX, inner_node.name);
+            let name = intern_prefixed(inout ctx.names, in DROP_OPTION_PREFIX, inner_node.name);
+            return Option::Some(name);
         }
     }
-    NONE32
+    Option::None
 }
 
-// Whether `ty` is `H` or `Option[H]` for some `H` in `handles`; returns `H` or `NONE32`.
-fn direct_or_option_handle(in ctx: Ctx, ty: u32, in handles: ChunkSeq[u32]) -> u32 {
+// The `H` in `handles` for which `ty` is `H` or `Option[H]`.
+fn direct_or_option_handle(in ctx: Ctx, ty: u32, in handles: ChunkSeq[u32]) -> Option[u32] {
     let node = ctx.types.node(ty);
     if node.kind != TyKind::Named {
-        return NONE32;
+        return Option::None;
     }
     if node.n == 0 && list_has_u32(in handles, node.name) {
-        return node.name;
+        return Option::Some(node.name);
     }
     if sym_eq_str(in ctx.names, node.name, in "Option") && node.n == 1 {
         let inner = ctx.types.arg(ty, 0);
@@ -492,10 +501,22 @@ fn direct_or_option_handle(in ctx: Ctx, ty: u32, in handles: ChunkSeq[u32]) -> u
             && inner_node.n == 0
             && list_has_u32(in handles, inner_node.name)
         {
-            return inner_node.name;
+            return Option::Some(inner_node.name);
         }
     }
-    NONE32
+    Option::None
+}
+
+// The position of the sequence that takes a `ty`.
+fn sequence_index(in types: IdSlots, ty: u32) -> Option[u64] {
+    for i in 0..id_count(in types) {
+        if let Option::Some(taken) = id_at(in types, i) {
+            if taken == ty {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
 }
 
 // ----- holds ------------------------------------------------------------------
@@ -697,22 +718,22 @@ fn release_wildcards(
             if pat_kind != Pat::Wild || list_has_u32(in borrowed, value) {
                 continue;
             }
-            let ty = fn_value_type(in program, nv_op, value);
-            if ty == NONE32 {
-                continue;
-            }
-            let handle = direct_or_option_handle(in ctx, ty, in handles.types);
-            if handle == NONE32 {
-                continue;
-            }
-            let callee = drop_function(inout ctx, ty);
-            if callee == NONE32 {
-                continue;
-            }
-            let drop_fi = find_fn_by_name(in program, callee);
-            if drop_fi == NONE64 {
-                continue;
-            }
+            let ty = match fn_value_type(in program, nv_op, value) {
+                Option::Some(ty) => ty,
+                Option::None => continue,
+            };
+            let handle = match direct_or_option_handle(in ctx, ty, in handles.types) {
+                Option::Some(handle) => handle,
+                Option::None => continue,
+            };
+            let callee = match drop_function(inout ctx, ty) {
+                Option::Some(callee) => callee,
+                Option::None => continue,
+            };
+            let drop_fi = match find_fn_by_name(in program, callee) {
+                Option::Some(drop_fi) => drop_fi,
+                Option::None => continue,
+            };
             let (_, _, target_res, _, _, _) = fn_header_offsets(in program, drop_fi);
             let op_start = program.ops.len();
             program.put(w(callee), Tag::Name);
@@ -729,7 +750,8 @@ fn release_wildcards(
             inst.ty = target_res;
             let _ = program.insts.try_set(ii, inst);
             fn_set_value_type(inout program, fi, inst.dest, target_res);
-            let at = list_find_u32(in handles.types, handle);
+            // `handle` came out of `handles.types`.
+            let at = list_find_u32(in handles.types, handle).unwrap_or(0);
             sites.push(DropSite {
                 graph: func.name,
                 handle,
@@ -798,14 +820,16 @@ fn wild_handle(
             }
             return (false, pos);
         }
-        let packed = ctor(in ctx.names, in ctx.world, ctor_name);
-        if packed == NONE64 {
-            for i in 0..n {
-                pos = inc(pos);
-                pos = pattern_end(in program, pos);
-            }
-            return (false, pos);
-        }
+        let packed = match ctor(in ctx.names, in ctx.world, ctor_name) {
+            Option::Some(packed) => packed,
+            Option::None => {
+                for i in 0..n {
+                    pos = inc(pos);
+                    pos = pattern_end(in program, pos);
+                }
+                return (false, pos);
+            },
+        };
         let adt_index = wrapping_u32(packed >> 32);
         let variant_index = packed & 4294967295;
         let adt = ctx.world.adt(adt_index);
@@ -852,8 +876,7 @@ fn refuse_unplaced(
             if inst.op == Op::Bind {
                 let value = n32(program.op(inst.a));
                 if !list_has_u32(in borrowed, value) {
-                    let ty = fn_value_type(in program, nv_op, value);
-                    if ty != NONE32 {
+                    if let Option::Some(ty) = fn_value_type(in program, nv_op, value) {
                         let (hit, _) = wild_handle(
                             inout ctx,
                             in program,
@@ -883,16 +906,17 @@ fn refuse_unplaced(
                     let move_pos = add(inc(moves_pos), move_index *% 2);
                     let root = n32(program.op(move_pos));
                     let path_idx = program.op(inc(move_pos));
-                    let base_ty = fn_local_or_param_type(
+                    let found = fn_local_or_param_type(
                         in program,
                         param_count,
                         params_op,
                         locals_op,
                         root,
                     );
-                    if base_ty == NONE32 {
-                        continue;
-                    }
+                    let base_ty = match found {
+                        Option::Some(base_ty) => base_ty,
+                        Option::None => continue,
+                    };
                     let path_row = program.path(path_idx);
                     let mut ty = base_ty;
                     let mut ok = true;
@@ -1021,9 +1045,9 @@ fn emit_drop(
         );
         return false;
     }
-    let sequence = list_find_u32(in sequences.types, item.ty);
+    let sequence = sequence_index(in sequences.types, item.ty);
     let handle = direct_or_option_handle(in ctx, item.ty, in handles.types);
-    if handle == NONE32 && sequence == NONE64 {
+    if handle.is_none() && sequence.is_none() {
         err.push(APOSTROPHE);
         push_sym(inout err, in ctx.names, func.name);
         push_str(inout err, in "' drops a `");
@@ -1034,22 +1058,26 @@ fn emit_drop(
         );
         return false;
     }
-    let callee = if sequence == NONE64 {
-        drop_function(inout ctx, item.ty)
-    } else {
-        u32_at(in sequences.releases, sequence)
+    let named = match sequence {
+        Option::Some(at) => Option::Some(u32_at(in sequences.releases, at)),
+        Option::None => drop_function(inout ctx, item.ty),
     };
-    let drop_fi = if callee == NONE32 {
-        NONE64
-    } else {
-        find_fn_by_name(in program, callee)
+    let target = match named {
+        Option::Some(callee) => match find_fn_by_name(in program, callee) {
+            Option::Some(drop_fi) => Option::Some((callee, drop_fi)),
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
     };
-    if drop_fi == NONE64 {
-        push_str(inout err, in "no drop function for `");
-        display(in ctx.types, in ctx.names, item.ty, inout err);
-        push_str(inout err, in "`");
-        return false;
-    }
+    let (callee, drop_fi) = match target {
+        Option::Some(found) => found,
+        Option::None => {
+            push_str(inout err, in "no drop function for `");
+            display(in ctx.types, in ctx.names, item.ty, inout err);
+            push_str(inout err, in "`");
+            return false;
+        },
+    };
     let (_, _, target_res, _, _, _) = fn_header_offsets(in program, drop_fi);
     let mut value = item.value;
     if item.kind == DropKind::Place {
@@ -1067,11 +1095,12 @@ fn emit_drop(
     next_val = next_val +% 1;
     fn_set_value_type(inout program, fi, dest, target_res);
     emit_call(inout program, callee, value, dest, target_res);
-    if sequence == NONE64 {
-        let at = list_find_u32(in handles.types, handle);
-        sites.push(DropSite { graph: func.name, handle, effect: u32_at(in handles.effects, at) });
-    } else {
+    if sequence.is_some() {
         sequence_sites(in ctx, in functions, func.name, callee, item.ty, inout sites);
+    } else if let Option::Some(handle) = handle {
+        // `handle` came out of `handles.types`.
+        let at = list_find_u32(in handles.types, handle).unwrap_or(0);
+        sites.push(DropSite { graph: func.name, handle, effect: u32_at(in handles.effects, at) });
     }
     true
 }
@@ -1297,7 +1326,10 @@ fn sequence_operations(
                 continue;
             }
             let value = n32(program.op(add(inst.a, SEQ_RECEIVER_VALUE)));
-            let ty = fn_value_type(in program, nv_op, value);
+            let ty = match fn_value_type(in program, nv_op, value) {
+                Option::Some(ty) => ty,
+                Option::None => continue,
+            };
             if !holds_elements(inout ctx, ty, in handles) {
                 continue;
             }
@@ -1312,7 +1344,7 @@ fn sequence_operations(
                 );
                 return (false, false);
             }
-            if list_find_u32(in sequences.types, ty) != NONE64 {
+            if sequence_index(in sequences.types, ty).is_some() {
                 finishes.push(i);
             }
         }
@@ -1325,8 +1357,10 @@ fn sequence_operations(
             let inst = program.inst(add(old_i0, i));
             if list_has_u64(in finishes, i) {
                 let value = n32(program.op(add(inst.a, SEQ_RECEIVER_VALUE)));
-                let ty = fn_value_type(in program, nv_op, value);
-                let callee = u32_at(in sequences.drains, list_find_u32(in sequences.types, ty));
+                // `finishes` holds only typed receivers of a listed sequence.
+                let ty = fn_value_type(in program, nv_op, value).unwrap_or(NONE32);
+                let at = sequence_index(in sequences.types, ty).unwrap_or(0);
+                let callee = u32_at(in sequences.drains, at);
                 let dest = next_val;
                 next_val = next_val +% 1;
                 fn_set_value_type(inout program, fi, dest, ty);
@@ -1410,7 +1444,7 @@ fn place_drops(
     let mut wanted = ChunkSeq::new[HandleDrop]();
     for item in plan.as_slice() {
         if !keeps(in program, in item, kept) {
-            if list_find_u32(in sequences.types, item.ty) != NONE64 {
+            if sequence_index(in sequences.types, item.ty).is_some() {
                 uses.push(item.ty);
             }
             wanted.push(item);
@@ -1450,8 +1484,8 @@ fn place_sequence_drops(
     // release.
     let mut dependents = ChunkSeq::new[u64]();
     let mut needed = ChunkSeq::new[u32]();
-    for k in 0..sequences.types.len() {
-        let ty = u32_at(in sequences.types, k);
+    for k in 0..id_count(in sequences.types) {
+        let ty = id_at(in sequences.types, k).unwrap_or(NONE32);
         let mut uses = ChunkSeq::new[u32]();
         let release = find_fn_by_name(in program, u32_at(in sequences.releases, k));
         let drain = find_fn_by_name(in program, u32_at(in sequences.drains, k));
@@ -1461,13 +1495,15 @@ fn place_sequence_drops(
         let mut err = ChunkSeq::new[u8]();
         let mut start: u64 = 0;
         let mut end: u64 = 0;
-        let mut placed = drain != NONE64;
+        // Both functions are in the program; without them there is nothing to
+        // place drops in.
+        let mut placed = release.is_some() && drain.is_some();
         if placed {
             // The emptied sequence a release ends with is native code's to free.
             let (ok, any) = place_drops(
                 inout ctx,
                 inout program,
-                release,
+                release.unwrap_or(0),
                 ty,
                 in handles,
                 in sequences,
@@ -1485,7 +1521,7 @@ fn place_sequence_drops(
             let (ok, any) = place_drops(
                 inout ctx,
                 inout program,
-                drain,
+                drain.unwrap_or(0),
                 NONE32,
                 in handles,
                 in sequences,
@@ -1500,7 +1536,7 @@ fn place_sequence_drops(
             emitted = emitted || any;
         }
         if !placed {
-            let _ = sequences.types.try_set(k, NONE32);
+            clear_id(inout sequences.types, k);
         }
         for used in uses.as_slice() {
             dependents.push(k);
@@ -1512,10 +1548,10 @@ fn place_sequence_drops(
         removed = false;
         for d in 0..dependents.len() {
             let k = u64_at(in dependents, d);
-            if u32_at(in sequences.types, k) != NONE32
-                && list_find_u32(in sequences.types, u32_at(in needed, d)) == NONE64
+            if id_at(in sequences.types, k).is_some()
+                && sequence_index(in sequences.types, u32_at(in needed, d)).is_none()
             {
-                let _ = sequences.types.try_set(k, NONE32);
+                clear_id(inout sequences.types, k);
                 removed = true;
             }
         }

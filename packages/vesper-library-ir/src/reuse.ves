@@ -31,7 +31,6 @@ use self::drops::{ctor, find_colons, is_box_pattern};
 use super::Status;
 
 const NONE32: u32 = 4294967295;
-const NO_CTOR: u64 = 18446744073709551615;
 const CTOR_SPLIT: u64 = 4294967296;
 // Words of a pattern before its kind's own words: kind, span start, end.
 const PAT_HEAD: u64 = 3;
@@ -41,6 +40,7 @@ const WORD_BYTES: u64 = 8;
 
 // The fact records (reuse.ves `F_*`; constants are not imported across
 // packages yet).
+@allow(adhoc_sentinel_protocol, reason = "a record kind of the fact words ir-opt reads")
 const F_NONE: u64 = 0;
 const F_BIND: u64 = 1;
 const F_BIND_ERR: u64 = 2;
@@ -118,7 +118,7 @@ fn has_generic(in t: Types, in calls: Calls, fi: u32, ty: u32) -> bool {
     false
 }
 
-// `slot_key(world, generics, ty)`: (key, size), or (NONE, 0) on an error.
+// `slot_key(world, generics, ty)`: (key, size), or nothing on an error.
 fn slot_key(
     inout t: Types,
     inout names: Names,
@@ -128,25 +128,25 @@ fn slot_key(
     inout keys.{kind, value}: Keys,
     fi: u32,
     ty: u32,
-) -> (u64, u64) {
+) -> Option[(u64, u64)] {
     let norm = default_type(inout t, ty);
     if has_generic(in t, in calls, fi, norm) {
-        return (key_of(inout keys, KEY_TYPE, w(norm)), 0);
+        return Option::Some((key_of(inout keys, KEY_TYPE, w(norm)), 0));
     }
     let lid = layout_of(inout ls, inout t, inout names, in wd, norm);
     if lid == NONE32 {
-        return (NO_CTOR, 0);
+        return Option::None;
     }
     let size = w(ls.node(lid).size);
-    (key_of(inout keys, KEY_SIZE, size), size)
+    Option::Some((key_of(inout keys, KEY_SIZE, size), size))
 }
 
-fn box_inner(in t: Types, in wd: World, ty: u32) -> u32 {
+fn box_inner(in t: Types, in wd: World, ty: u32) -> Option[u32] {
     let n = t.node(ty);
     if wd.box_active && n.kind == TyKind::Named && n.name == wd.k.box_ && w(n.n) == 1 {
-        t.arg(ty, 0)
+        Option::Some(t.arg(ty, 0))
     } else {
-        NONE32
+        Option::None
     }
 }
 
@@ -184,15 +184,15 @@ fn box_slots(
         }
     } else if kind == Pat::Constructor {
         if is_box_pattern(in p, in names, in wd, at) {
-            let inner = box_inner(in t, in wd, ty);
+            let inner = box_inner(in t, in wd, ty).unwrap_or(NONE32);
             r#out.push(inner);
             box_slots(inout t, in names, in wd, in p, add(body, 4), inner, inout r#out);
             return;
         }
-        let found = ctor(in names, in wd, n32(p.op(body)));
-        if found == NO_CTOR {
-            return;
-        }
+        let found = match ctor(in names, in wd, n32(p.op(body))) {
+            Option::Some(found) => found,
+            Option::None => return,
+        };
         let adt = wd.adt(n32(found / CTOR_SPLIT));
         let variant = wd.variant(found % CTOR_SPLIT);
         let mut vars = vars_new();
@@ -225,32 +225,28 @@ fn need(
     ty: u32,
     inout body: ChunkSeq[u64],
 ) {
-    let inner = box_inner(in t, in wd, ty);
-    if inner == NONE32 {
-        body.push(F_NONE);
-        return;
-    }
-    let (k, size) = slot_key(
-        inout t,
-        inout names,
-        in wd,
-        in calls,
-        inout ls,
-        inout keys,
-        fi,
-        inner,
-    );
-    if k == NO_CTOR {
-        body.push(F_NEED_ERR);
-        body.push(keys.errors);
-        keys.errors = inc(keys.errors);
-    } else {
-        body.push(F_NEED);
-        body.push(k);
+    let inner = match box_inner(in t, in wd, ty) {
+        Option::Some(inner) => inner,
+        Option::None => {
+            body.push(F_NONE);
+            return;
+        },
+    };
+    let slot = slot_key(inout t, inout names, in wd, in calls, inout ls, inout keys, fi, inner);
+    match slot {
+        Option::Some((k, size)) => {
+            body.push(F_NEED);
+            body.push(k);
+        },
+        Option::None => {
+            body.push(F_NEED_ERR);
+            body.push(keys.errors);
+            keys.errors = inc(keys.errors);
+        },
     }
 }
 
-fn value_type(in p: Program, f: FnRow, v: u64) -> u32 {
+fn value_type(in p: Program, f: FnRow, v: u64) -> Option[u32] {
     // header: np x (name, pass, k, k paths, type, start, end), result,
     // effects, nb x (name, mode), nc names, nv x (value, type), ...
     let np = p.op(f.ha);
@@ -268,11 +264,16 @@ fn value_type(in p: Program, f: FnRow, v: u64) -> u32 {
     at = inc(at);
     for i in 0..nv {
         if p.op(at) == v {
-            return n32(p.op(inc(at)));
+            let ty = n32(p.op(inc(at)));
+            return if ty != NONE32 {
+                Option::Some(ty)
+            } else {
+                Option::None
+            };
         }
         at = add(at, 2);
     }
-    NONE32
+    Option::None
 }
 
 // `Facts::words` of tests/common/ir_opt_words.rs for `p`.
@@ -299,10 +300,9 @@ fn fact_words(
             continue;
         }
         body.push(1);
-        let inner = box_inner(in t, in wd, calls.fn_info(ci).result);
         let mut ret: u64 = 0;
-        if inner != NONE32 {
-            let (k, size) = slot_key(
+        if let Option::Some(inner) = box_inner(in t, in wd, calls.fn_info(ci).result) {
+            let slot = slot_key(
                 inout t,
                 inout names,
                 in wd,
@@ -312,7 +312,7 @@ fn fact_words(
                 ci,
                 inner,
             );
-            if k != NO_CTOR {
+            if let Option::Some((k, size)) = slot {
                 ret = inc(k);
             }
         }
@@ -327,18 +327,20 @@ fn fact_words(
             for i in bk.i0..add(bk.i0, bk.ic) {
                 let inst = p.inst(i);
                 if inst.op == Op::Bind {
-                    let ty = value_type(in p, f, p.op(inst.a));
-                    if ty == NONE32 {
-                        body.push(F_NONE);
-                        continue;
-                    }
+                    let ty = match value_type(in p, f, p.op(inst.a)) {
+                        Option::Some(ty) => ty,
+                        Option::None => {
+                            body.push(F_NONE);
+                            continue;
+                        },
+                    };
                     let mut slots = take_vector[u32](inout t.work.ids);
                     box_slots(inout t, in names, in wd, in p, inc(inst.a), ty, inout slots);
                     let mut rec = take_vector[u64](inout t.work.words);
                     let mut failed = false;
                     for s in 0..slots.len() {
                         if !failed {
-                            let (k, size) = slot_key(
+                            let slot = slot_key(
                                 inout t,
                                 inout names,
                                 in wd,
@@ -348,11 +350,14 @@ fn fact_words(
                                 ci,
                                 u32_at(in slots, s),
                             );
-                            if k == NO_CTOR {
-                                failed = true;
-                            } else {
-                                rec.push(k);
-                                rec.push(size);
+                            match slot {
+                                Option::Some((k, size)) => {
+                                    rec.push(k);
+                                    rec.push(size);
+                                },
+                                Option::None => {
+                                    failed = true;
+                                },
                             }
                         }
                     }
