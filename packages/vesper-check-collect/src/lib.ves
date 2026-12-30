@@ -2018,26 +2018,31 @@ fn bound_get(in b: Bounds, in name: Str) -> u8 {
     }
 }
 
-// The ADT expansions in progress (`seen` of `world_mode::reference`).
+// The ADT expansions a query has met (`seen` of `world_mode::reference`).
 struct Seen {
     names: Interner,
-    ids: ChunkSeq[u32],
-    // Each expansion's argument modes: `modes[starts[i]..starts[i + 1]]`.
-    starts: ChunkSeq[u64],
-    modes: ChunkSeq[u8],
-    // The finished ADTs: each is walked once however many paths lead to it.
-    done: ChunkSeq[Finished],
-    // How often the walk has met an expansion it is inside. An answer that
-    // depends on that is only right on this path, so it is not kept.
-    cuts: u64,
+    // Each expansion is walked once a round, however many paths lead to it.
+    nodes: ChunkSeq[Expansion],
+    rounds: Rounds,
 }
 
-// The mode of the ADT `id` (of `Seen::names`) for the argument modes that
-// `modes_key` folds to `key`.
-copy struct Finished {
+// The walk in progress: its number, whether it asked for the mode of a walk
+// still running, so the types contain each other, and whether it raised a mode.
+struct Rounds {
+    number: u64,
+    cyclic: bool,
+    rose: bool,
+}
+
+// The mode known for the ADT `id` (of `Seen::names`) with the argument modes
+// that `modes_key` folds to `key`.
+copy struct Expansion {
     id: u32,
     key: u64,
     mode: u8,
+    // The last round that walked it, and whether that walk is still running.
+    round: u64,
+    open: bool,
 }
 
 // An FNV-1a fold of an expansion's argument modes and their count.
@@ -2055,25 +2060,26 @@ fn modes_key(in args: ChunkSeq[u8]) -> u64 {
 fn seen_new() -> Seen {
     Seen {
         names: interner_new(),
-        ids: ChunkSeq::new[u32](),
-        starts: ChunkSeq::new[u64](),
-        modes: ChunkSeq::new[u8](),
-        done: ChunkSeq::new[Finished](),
-        cuts: 0,
+        nodes: ChunkSeq::new[Expansion](),
+        rounds: Rounds { number: 1, cyclic: false, rose: false },
     }
+}
+
+// Whether the walk just made is the answer. A type met while its own walk runs
+// answers with what is known of it, so a round that did that and raised a mode is
+// walked again. Modes only rise, so this ends.
+fn settled(inout rounds: Rounds) -> bool {
+    let answered = !(rounds.cyclic && rounds.rose);
+    rounds.number = rounds.number +% 1;
+    rounds.cyclic = false;
+    rounds.rose = false;
+    answered
 }
 
 fn mode_at(in ms: Slice[u8], i: u64) -> u8 {
     match ms.try_get(i) {
         Option::Some(m) => m,
         Option::None => MODE_NONE,
-    }
-}
-
-fn start_at(in seen: Seen, i: u64) -> u64 {
-    match seen.starts.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => seen.modes.len(),
     }
 }
 
@@ -2239,8 +2245,17 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
 // argument substitution and field walk as the collected ADT table.
 pub fn closed_type_mode(in w: Collected, in a: Ast, ty: u32) -> u8 {
     let b = bounds_none();
+    bounded_mode(in w, in a, ty, in b)
+}
+
+fn bounded_mode(in w: Collected, in a: Ast, ty: u32, in b: Bounds) -> u8 {
     let mut seen = seen_new();
-    mode_visit(in w, in a, ty, in b, inout seen)
+    loop {
+        let mode = mode_visit(in w, in a, ty, in b, inout seen);
+        if settled(inout seen.rounds) {
+            return mode;
+        }
+    }
 }
 
 fn module_adt_declared(in w: Collected, in name: Str) -> bool {
@@ -2258,7 +2273,7 @@ fn adt_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8], inout seen: Se
     };
     let e = entry_at(in w.c.adts, sym.id());
     if e.src == SRC_BOX {
-        return box_mode(in w, in args, inout seen);
+        return box_mode(in w, in args.as_slice(), inout seen);
     }
     if e.src == SRC_BASE {
         adt_mode_in(in w, in w.s.base, e.node, in name, in args, inout seen)
@@ -2281,45 +2296,6 @@ fn adt_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8], inout seen: Se
     }
 }
 
-// Whether (`name`, `args`) is being expanded; else marks it.
-fn seen_enter(inout seen: Seen, in name: Str, in args: ChunkSeq[u8]) -> bool {
-    let id = seen.names.intern(in name).id;
-    for i in 0..seen.ids.len() {
-        if word32(in seen.ids, i) == id {
-            let from = start_at(in seen, i);
-            let to = start_at(in seen, i +% 1);
-            if (to -% from) == args.len() {
-                let mut same = true;
-                for k in 0..args.len() {
-                    if mode_at(in seen.modes.as_slice(), from +% k)
-                        != mode_at(in args.as_slice(), k)
-                    {
-                        same = false;
-                        break;
-                    }
-                }
-                if same {
-                    return true;
-                }
-            }
-        }
-    }
-    seen.ids.push(id);
-    seen.starts.push(seen.modes.len());
-    for k in 0..args.len() {
-        seen.modes.push(mode_at(in args.as_slice(), k));
-    }
-    false
-}
-
-fn seen_leave(inout seen: Seen) {
-    let last = seen.ids.len() -% 1;
-    let from = start_at(in seen, last);
-    seen.ids.truncate(last);
-    seen.starts.truncate(last);
-    seen.modes.truncate(from);
-}
-
 fn adt_mode_in(
     in w: Collected,
     in a: Ast,
@@ -2331,18 +2307,29 @@ fn adt_mode_in(
     let n = adt_node(in a, x);
     let id = seen.names.intern(in name).id;
     let key = modes_key(in args);
-    for i in 0..seen.done.len() {
-        if let Option::Some(done) = seen.done.try_get(i) {
-            if done.id == id && done.key == key {
-                return done.mode;
+    let mut at = seen.nodes.len();
+    let mut known = n.mode;
+    for i in 0..seen.nodes.len() {
+        if let Option::Some(found) = seen.nodes.try_get(i) {
+            if found.id == id && found.key == key {
+                if found.round == seen.rounds.number {
+                    if found.open {
+                        seen.rounds.cyclic = true;
+                    }
+                    return found.mode;
+                }
+                at = i;
+                known = found.mode;
+                break;
             }
         }
     }
-    if seen_enter(inout seen, in name, in args) {
-        seen.cuts = seen.cuts +% 1;
-        return n.mode;
+    let mut entry = Expansion { id, key, mode: known, round: seen.rounds.number, open: true };
+    if at == seen.nodes.len() {
+        seen.nodes.push(entry);
+    } else {
+        let _ = seen.nodes.try_set(at, entry);
     }
-    let cuts = seen.cuts;
     let mut component = bounds_none();
     let gn = list_len(in a, n.generics);
     for i in 0..gn {
@@ -2356,7 +2343,7 @@ fn adt_mode_in(
         };
         bound_set(inout component, in name_text(in a, g.name).as_str(), m);
     }
-    let mut m = n.mode;
+    let mut m = known;
     for vi in 0..list_len(in a, n.variants) {
         let v = variant_node(in a, list_at(in a, n.variants, vi));
         for fi in 0..list_len(in a, v.fields) {
@@ -2368,19 +2355,17 @@ fn adt_mode_in(
             }
         }
     }
-    seen_leave(inout seen);
-    if seen.cuts == cuts {
-        seen.done.push(Finished { id, key, mode: m });
+    if m > known {
+        seen.rounds.rose = true;
     }
+    entry.mode = m;
+    entry.open = false;
+    let _ = seen.nodes.try_set(at, entry);
     m
 }
 
 // `Box[T]`: affine, its field `T`.
-fn box_mode(in w: Collected, in args: ChunkSeq[u8], inout seen: Seen) -> u8 {
-    if seen_enter(inout seen, "Box", in args) {
-        seen.cuts = seen.cuts +% 1;
-        return MODE_AFFINE;
-    }
+fn box_mode(in w: Collected, in args: Slice[u8], inout seen: Seen) -> u8 {
     let mut component = bounds_none();
     let first = match args.try_get(0) {
         Option::Some(m) => m,
@@ -2394,7 +2379,6 @@ fn box_mode(in w: Collected, in args: ChunkSeq[u8], inout seen: Seen) -> u8 {
         let none_args = ChunkSeq::new[u8]();
         f = adt_mode(in w, "T", in none_args, inout seen);
     }
-    seen_leave(inout seen);
     join_mode(MODE_AFFINE, f)
 }
 
@@ -2427,8 +2411,7 @@ pub fn nominal_mode(in w: Collected, in a: Ast, x: u32, in key: Str) -> u8 {
     }
     let mut args = ChunkSeq::new[u8]();
     args.resize(gn, MODE_COPY);
-    let mut seen = seen_new();
-    adt_mode(in w, in key, in args, inout seen)
+    instantiated_mode(in w, in key, in args)
 }
 
 // Query the same field-sensitive mode calculation as collection. Signatures
@@ -2446,13 +2429,17 @@ pub fn signature_mode(in w: Collected, in a: Ast, parent: u32, gens: u32, ty: u3
     let mut b = bounds_none();
     bind_modes(inout b, in a, parent);
     bind_modes(inout b, in a, gens);
-    let mut seen = seen_new();
-    mode_visit(in w, in a, ty, in b, inout seen)
+    bounded_mode(in w, in a, ty, in b)
 }
 
 pub fn instantiated_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8]) -> u8 {
     let mut seen = seen_new();
-    adt_mode(in w, in name, in args, inout seen)
+    loop {
+        let mode = adt_mode(in w, in name, in args, inout seen);
+        if settled(inout seen.rounds) {
+            return mode;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- declines
