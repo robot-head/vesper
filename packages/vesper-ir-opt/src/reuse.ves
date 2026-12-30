@@ -25,24 +25,26 @@
 
 use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::Names;
-use @vesper/check-data::util::{add, inc, n32, w};
+use @vesper/check-data::util::{add, inc, n32, u32_at, w};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program};
 use @vesper/place-ir::codes::{Op, PoolKind, Tag, Term};
-use self::view::{FnView, at32, block_params_at, class_of, fn_view};
+use self::view::{FnView, block_params_at, class_of, fn_view};
 
 // Constants are copied, not imported: the Vesper package assembler
 // (@vesper/check-names-packages) does not resolve an imported constant
 // yet (E0111), and tests/self_host_check_names_packages.rs assembles this
 // package too.
 const C_NEVER: u8 = 2;
-const NONE: u32 = 4294967295;
 
 // Instruction facts.
-pub const F_NONE: u8 = 0;
-pub const F_BIND: u8 = 1;
-pub const F_BIND_ERR: u8 = 2;
-pub const F_NEED: u8 = 3;
-pub const F_NEED_ERR: u8 = 4;
+// The kind of an instruction's `@fip` record.
+pub enum FipFact: u8 {
+    Unrecorded = 0,
+    Bind = 1,
+    BindError = 2,
+    Need = 3,
+    NeedError = 4,
+}
 
 // Call slot kinds (the trailer's words).
 const CS_CALLER: u64 = 0;
@@ -56,7 +58,7 @@ pub struct Facts {
     ret: ChunkSeq[u64],
     // per input instruction row
     kind: ChunkSeq[u8],
-    // F_BIND: slots[a..a+n]; F_NEED: a = key; errors: a = error index
+    // FipFact::Bind: slots[a..a+n]; FipFact::Need: a = key; errors: a = error index
     a: ChunkSeq[u64],
     n: ChunkSeq[u64],
     skey: ChunkSeq[u64],
@@ -72,8 +74,8 @@ fn u8_of(in s: Slice[u8], i: u64) -> u8 {
 }
 
 // active; if active: key count, then per function: fip; if fip: result key
-// (0 or key + 1), instruction count n and n records (kind; F_BIND n,
-// n x (key, size); F_BIND_ERR e; F_NEED key; F_NEED_ERR e; F_NONE).
+// (0 or key + 1), instruction count n and n records (kind; FipFact::Bind n,
+// n x (key, size); FipFact::BindError e; FipFact::Need key; FipFact::NeedError e; FipFact::Unrecorded).
 pub fn read_facts(inout r: Reader, in b: Slice[u8], in p: Program) -> Facts {
     let mut f = Facts {
         active: false,
@@ -92,7 +94,7 @@ pub fn read_facts(inout r: Reader, in b: Slice[u8], in p: Program) -> Facts {
     f.active = true;
     f.keys = r.word(in b);
     let total = p.insts.len();
-    f.kind.resize(total, F_NONE);
+    f.kind.resize(total, FipFact::Unrecorded);
     f.a.resize(total, 0);
     f.n.resize(total, 0);
     for fi in 0..p.fn_count() {
@@ -111,7 +113,7 @@ pub fn read_facts(inout r: Reader, in b: Slice[u8], in p: Program) -> Facts {
             let at = add(base, k);
             let kind = wrapping_u8(r.word(in b));
             f.kind.try_set(at, kind);
-            if kind == F_BIND {
+            if kind == FipFact::Bind {
                 let n = r.word(in b);
                 f.a.try_set(at, f.skey.len());
                 f.n.try_set(at, n);
@@ -119,7 +121,7 @@ pub fn read_facts(inout r: Reader, in b: Slice[u8], in p: Program) -> Facts {
                     f.skey.push(r.word(in b));
                     f.ssize.push(r.word(in b));
                 }
-            } else if kind != F_NONE {
+            } else if kind != FipFact::Unrecorded {
                 f.a.try_set(at, r.word(in b));
             }
         }
@@ -188,7 +190,7 @@ pub struct CallSlots {
 impl CallSlots {
     fn set(inout self, v: u32, kind: u64, bind: u32, sidx: u64, size: u64) {
         for k in 0..self.v.len() {
-            if at32(in self.v, k) == v {
+            if u32_at(in self.v, k) == v {
                 self.kind.try_set(k, kind);
                 self.bind.try_set(k, bind);
                 self.sidx.try_set(k, sidx);
@@ -234,7 +236,7 @@ fn never_edge(in p: Program, in cls: ChunkSeq[u8], in v: FnView, pb: BlockRow, b
     let n = p.op(inc(pb.ta));
     for k in 0..n {
         let x = p.op(add(pb.ta, add(2, k)));
-        if class_of(in cls, v.vtype(x)) == C_NEVER {
+        if v.value_class(in cls, x) == C_NEVER {
             return true;
         }
     }
@@ -580,12 +582,12 @@ fn reuse_function(
             let kind = u8_of(in facts.kind.as_slice(), src);
             let fa = u64_of(in facts.a.as_slice(), src);
             if i.op == Op::Bind {
-                if kind == F_BIND_ERR {
+                if kind == FipFact::BindError {
                     r#out.status = S_FIP_ERROR;
                     r#out.error = fa;
                     return false;
                 }
-                if kind == F_BIND {
+                if kind == FipFact::Bind {
                     for j in 0..u64_of(in facts.n.as_slice(), src) {
                         let key = u64_of(in facts.skey.as_slice(), add(fa, j));
                         let size = u64_of(in facts.ssize.as_slice(), add(fa, j));
@@ -605,12 +607,12 @@ fn reuse_function(
                 let pool = p.op(i.a);
                 let label = p.pool_row(pool).label;
                 if names.spells(label, in "BoxNew".as_bytes()) {
-                    if kind == F_NEED_ERR {
+                    if kind == FipFact::NeedError {
                         r#out.status = S_FIP_ERROR;
                         r#out.error = fa;
                         return false;
                     }
-                    if kind == F_NEED {
+                    if kind == FipFact::Need {
                         let at = first_with_key(in work.live, fa);
                         if at < work.live.len() {
                             let chosen = remove_at(inout work.live, at);
@@ -629,12 +631,12 @@ fn reuse_function(
                     caller_used = true;
                 }
             } else if i.op == Op::Call {
-                if kind == F_NEED_ERR {
+                if kind == FipFact::NeedError {
                     r#out.status = S_FIP_ERROR;
                     r#out.error = fa;
                     return false;
                 }
-                if kind == F_NEED {
+                if kind == FipFact::Need {
                     let tail = inc(k) == n_inst
                         && flows_to_return(in p, f, b, w(i.dest))
                         && !caller_used
@@ -706,7 +708,7 @@ fn join(
         let mut all = true;
         for pi in 0..rest {
             let r = range_at(in exits.as_slice(), u64_of(in work.active.as_slice(), inc(pi)));
-            let mut found: u64 = NONE64;
+            let mut found: Option[u64] = Option::None;
             for k in 0..r.len {
                 let at = add(r.start, k);
                 let o = slot_at(in work.slab.as_slice(), at);
@@ -714,15 +716,17 @@ fn join(
                     && o.bind == s0.bind
                     && o.sidx == s0.sidx
                 {
-                    found = at;
+                    found = Option::Some(at);
                     break;
                 }
             }
-            if found == NONE64 {
-                all = false;
-                break;
+            match found {
+                Option::Some(at) => work.matched.push(at),
+                Option::None => {
+                    all = false;
+                    break;
+                },
             }
-            work.matched.push(found);
         }
         if all {
             work.used_first.try_set(i0, 1);
@@ -741,20 +745,22 @@ fn join(
         let mut all = true;
         for pi in 0..rest {
             let r = range_at(in exits.as_slice(), u64_of(in work.active.as_slice(), inc(pi)));
-            let mut found: u64 = NONE64;
+            let mut found: Option[u64] = Option::None;
             for k in 0..r.len {
                 let at = add(r.start, k);
                 let o = slot_at(in work.slab.as_slice(), at);
                 if u8_of(in work.used.as_slice(), at) == 0 && o.key == s0.key {
-                    found = at;
+                    found = Option::Some(at);
                     break;
                 }
             }
-            if found == NONE64 {
-                all = false;
-                break;
+            match found {
+                Option::Some(at) => work.matched.push(at),
+                Option::None => {
+                    all = false;
+                    break;
+                },
             }
-            work.matched.push(found);
         }
         if all {
             work.used_first.try_set(i0, 1);
@@ -783,8 +789,6 @@ fn join(
         }
     }
 }
-
-const NONE64: u64 = 18446744073709551615;
 
 // The input's call slots (the trailer's first table).
 fn read_call_slots(in p: Program, f: FnRow) -> CallSlots {
@@ -851,15 +855,15 @@ fn write_trailer(
         let mut best: u64 = n;
         for k in 0..n {
             if u8_of(in done.as_slice(), k) == 0
-                && (best == n || at32(in calls.v, k) < at32(in calls.v, best))
+                && (best == n || u32_at(in calls.v, k) < u32_at(in calls.v, best))
             {
                 best = k;
             }
         }
         done.try_set(best, 1);
-        p.put(w(at32(in calls.v, best)), Tag::Value);
+        p.put(w(u32_at(in calls.v, best)), Tag::Value);
         p.put(u64_of(in calls.kind.as_slice(), best), Tag::Raw);
-        p.put(w(at32(in calls.bind, best)), Tag::Value);
+        p.put(w(u32_at(in calls.bind, best)), Tag::Value);
         p.put(u64_of(in calls.sidx.as_slice(), best), Tag::Raw);
         p.put(u64_of(in calls.size.as_slice(), best), Tag::Raw);
     }

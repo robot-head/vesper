@@ -2,13 +2,13 @@
 // value, the locals, the operands' layout, and the place a memory operation
 // names as text.
 
+use @vesper/check-data::id_slots::{IdSlots, empty_ids, id_at, set_id};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyPass, Types};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat, Tag, Term};
 
-pub const NONE: u32 = 4294967295;
 // Between a place text's local and its fields.
 pub const FIELD_SEPARATOR: u8 = 46;
 
@@ -77,27 +77,28 @@ pub fn type_classes(in t: Types, in names: Names) -> ChunkSeq[u8] {
 }
 
 pub fn class_of(in cls: ChunkSeq[u8], ty: u32) -> u8 {
-    if ty == NONE {
-        return 0;
-    }
     u8_at(in cls, w(ty))
 }
 
-pub fn at32(in s: ChunkSeq[u32], i: u64) -> u32 {
-    s.try_get(i).unwrap_or(NONE)
-}
-
-// A function's values (value id -> type id, `NONE` when absent), the next
-// unused value id (`max + 1`, Rust's `next_join_id`) and its locals.
+// A function's values (value id -> type id), the next unused value id
+// (`max + 1`, Rust's `next_join_id`) and its locals.
 pub struct FnView {
-    vty: ChunkSeq[u32],
+    vty: IdSlots,
     next_value: u64,
     locals: ChunkSeq[u32],
 }
 
 impl FnView {
-    pub fn vtype(in self, v: u64) -> u32 {
-        at32(in self.vty, v)
+    pub fn vtype(in self, v: u64) -> Option[u32] {
+        id_at(in self.vty, v)
+    }
+
+    // The type class of value `v`, 0 when it has no type.
+    pub fn value_class(in self, in cls: ChunkSeq[u8], v: u64) -> u8 {
+        match id_at(in self.vty, v) {
+            Option::Some(ty) => class_of(in cls, ty),
+            Option::None => 0,
+        }
     }
 }
 
@@ -128,11 +129,10 @@ pub fn fn_view(in p: Program, f: FnRow) -> FnView {
         }
         at = add(at, 2);
     }
-    let mut vty: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](next);
-    vty.resize(next, NONE);
+    let mut vty = empty_ids(next);
     let mut k = v0;
     for i in 0..nv {
-        let ok = vty.try_set(p.op(k), n32(p.op(inc(k))));
+        set_id(inout vty, p.op(k), n32(p.op(inc(k))));
         k = add(k, 2);
     }
     let nl = p.op(at);
@@ -157,15 +157,15 @@ pub fn block_entry(in p: Program, bk: BlockRow) -> u64 {
 }
 
 // The place a `Read` (root, path), `Write` (dotted place) or `Bind` of a
-// plain name observes, interned by its text (`Place::display`, which is
-// what ir_opt's `PlaceGraph` keys its nodes by); `NONE` for none.
+// plain name observes, if it observes one, interned by its text
+// (`Place::display`, which is what ir_opt's `PlaceGraph` keys its nodes by).
 pub fn place_text(
     in p: Program,
     in names: Names,
     inout pn: Names,
     inout buf: ChunkSeq[u8],
     i: InstRow,
-) -> u32 {
+) -> Option[u32] {
     buf.clear();
     if i.op == Op::Read {
         names.write(n32(p.op(i.a)), inout buf);
@@ -180,9 +180,9 @@ pub fn place_text(
     } else if i.op == Op::Bind && p.op(inc(i.a)) == Pat::Bind {
         names.write(n32(p.op(add(i.a, 4))), inout buf);
     } else {
-        return NONE;
+        return Option::None;
     }
-    pn.intern(in buf.as_slice())
+    Option::Some(pn.intern(in buf.as_slice()))
 }
 
 // Whether two places overlap in ir_opt's place graph: the same node, or
@@ -211,14 +211,17 @@ pub fn overlaps(in pn: Names, a: u32, b: u32) -> bool {
     true
 }
 
-pub fn resolve(in aliases: ChunkSeq[u32], v: u32) -> u32 {
+pub fn resolve(in aliases: IdSlots, v: u32) -> u32 {
     let mut x = v;
     loop {
-        let n = at32(in aliases, w(x));
-        if n == NONE || n == x {
-            break;
+        match id_at(in aliases, w(x)) {
+            Option::Some(n) => if n == x {
+                break;
+            } else {
+                x = n;
+            },
+            Option::None => break,
         }
-        x = n;
     }
     x
 }
