@@ -4976,7 +4976,12 @@ fn closure_resumption(in a: Ast, closure: Ex, resume: u64) -> Option[Ex] {
 // The one call `name()` among the expressions `roots`, where it is the only
 // use of `name` in them and nothing between stands in the way: no block,
 // branch, loop, closure or handler.
-fn sole_call(in a: Ast, inout types: Types, in roots: ChunkSeq[u64], name: u64) -> Option[u64] {
+fn sole_call(
+    in a: Ast,
+    inout types.{work.words}: Types,
+    in roots: ChunkSeq[u64],
+    name: u64,
+) -> Option[u64] {
     let mut uses: u64 = 0;
     let mut pending = take_vector[u64](inout types.work.words);
     for i in 0..roots.len() {
@@ -5048,7 +5053,7 @@ fn erase_closure(inout a: Ast, id: u64) {
 // that only applies the clause's continuation holds no frame of its own. Make
 // the application at its one call, so the one-shot check and the CPS split see
 // it.
-fn expose_closure_resumption(inout a: Ast, inout types: Types, id: u64, resume: u64) {
+fn expose_closure_resumption(inout a: Ast, inout types.{work.words}: Types, id: u64, resume: u64) {
     let mut block = a.ex(id);
     // A generator's blocks also record loans.
     if block.kind != X_BLOCK || block.c != 0 || block.m != 0 {
@@ -5060,7 +5065,8 @@ fn expose_closure_resumption(inout a: Ast, inout types: Types, id: u64, resume: 
             continue;
         }
         let pattern = a.pt(a.x(inc(at)));
-        if pattern.kind != Pat::Bind {
+        // An annotation is checked against the closure, so it keeps one.
+        if pattern.kind != Pat::Bind || pattern.c != 0 {
             continue;
         }
         let resumed = match closure_resumption(in a, a.ex(a.x(add(at, PAIR_WORDS))), resume) {
@@ -5111,6 +5117,39 @@ fn expose_closure_resumption(inout a: Ast, inout types: Types, id: u64, resume: 
     }
 }
 
+// `expose_closure_resumption` over the clauses that bind a continuation. It
+// runs before the program is typed, so the call it leaves is typed where it
+// stands.
+pub fn inline_closure_resumptions(inout a: Ast, inout types: Types) {
+    for i in 0..a.hds.len() {
+        let h = a.handler(i);
+        for j in 0..h.op_count {
+            let clause = a.clause(add(inc(h.return_clause), j));
+            if clause.pattern_count == 0 {
+                continue;
+            }
+            let last = add(clause.pattern_start, clause.pattern_count) -% 1;
+            let k = a.pt(a.x(last));
+            if k.kind != Pat::Bind {
+                continue;
+            }
+            let mut pending = take_vector[u64](inout types.work.words);
+            pending.push(clause.body);
+            let mut cursor: u64 = 0;
+            while cursor < pending.len() {
+                let id = u64_at(in pending, cursor);
+                cursor = inc(cursor);
+                expose_closure_resumption(inout a, inout types, id, k.a);
+                let site = a.ex(id);
+                if site.kind != X_CLOSURE && site.kind != X_HANDLE {
+                    children(in a, site, inout pending);
+                }
+            }
+            return_vector[u64](inout types.work.words, sink pending);
+        }
+    }
+}
+
 pub fn expose_tail_resumptions(inout a: Ast, inout types: Types) {
     for i in 0..a.hds.len() {
         let h = a.handler(i);
@@ -5133,7 +5172,6 @@ pub fn expose_tail_resumptions(inout a: Ast, inout types: Types) {
                 if id == NONE64 {
                     continue;
                 }
-                expose_closure_resumption(inout a, inout types, id, k.a);
                 let site = a.ex(id);
                 if site.kind == X_CLOSURE || site.kind == X_HANDLE {
                     continue;
