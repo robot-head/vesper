@@ -18,8 +18,10 @@ use @vesper/front::parse::integer_word;
 use @vesper/front::util::w32;
 use @vesper/place-ir::{PoolKind, dump_program};
 use self::boolean_contract::{
+    ADD_OPERATOR,
     Parser,
     Report,
+    SUB_OPERATOR,
     advance,
     erase_span,
     kind,
@@ -31,7 +33,7 @@ use self::boolean_contract::{
 use self::pact_contract::symbol;
 use self::replay::Capture;
 use self::slice_word::{CHUNK_SEQ, SLICE};
-use self::word_contract::RESULT_NAME;
+use self::word_contract::{RESULT_NAME, WRAPPING_ADD};
 
 pub const TRY_GET: Str = "try_get";
 const UNWRAP_OR: Str = "unwrap_or";
@@ -114,6 +116,46 @@ pub fn unsigned_literal(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
 // Whether the next token is the given lower-case name.
 fn names(in p: Parser, name: u32) -> bool {
     kind(in p) == k_lower() && token_sym(in p.tokens, p.pos) == name
+}
+
+// `wrapping_add(name,`, which `name +%` also spells.
+fn wrapped_sum(inout p: Parser, in src: Slice[u8], name: u32) -> bool {
+    let prefix = take_word(inout p, in src, in WRAPPING_ADD);
+    (!prefix || take_word(inout p, in src, in "("))
+        && value_name(inout p, in src) == Option::Some(name)
+        && take_word(inout p, in src, in if prefix { "," } else { ADD_OPERATOR })
+}
+
+// The midpoint of `lo` and `hi`, rounded down.
+fn midpoint(inout p: Parser, in src: Slice[u8], lo: u32, hi: u32) -> bool {
+    let start = p.pos;
+    let end = p.last_end;
+    if words(inout p, in src, in "wrapping_add (") {
+        return value_name(inout p, in src) == Option::Some(lo)
+            && words(inout p, in src, in ", wrapping_sub (")
+            && value_name(inout p, in src) == Option::Some(hi)
+            && take_word(inout p, in src, in ",")
+            && value_name(inout p, in src) == Option::Some(lo)
+            && words(inout p, in src, in ") / 2 )");
+    }
+    p.pos = start;
+    p.last_end = end;
+    wrapped_sum(inout p, in src, lo)
+        && words(inout p, in src, in "( (")
+        && value_name(inout p, in src) == Option::Some(hi)
+        && take_word(inout p, in src, in SUB_OPERATOR)
+        && value_name(inout p, in src) == Option::Some(lo)
+        && words(inout p, in src, in ") / 2 )")
+}
+
+// The index after `name`.
+fn successor(inout p: Parser, in src: Slice[u8], name: u32) -> bool {
+    let call = take_word(inout p, in src, in WRAPPING_ADD);
+    (!call || take_word(inout p, in src, in "("))
+        && value_name(inout p, in src) == Option::Some(name)
+        && take_word(inout p, in src, in if call { "," } else { ADD_OPERATOR })
+        && take_word(inout p, in src, in "1")
+        && (!call || take_word(inout p, in src, in ")"))
 }
 
 // `.try_get(index)` after the slice.
@@ -792,22 +834,18 @@ fn candidate_scan(inout p: Parser, in src: Slice[u8], xs: u32, target: u32) -> O
         || mid == hi
         || mid == xs
         || mid == target
-        || !words(inout p, in src, in "= wrapping_add (")
-        || value_name(inout p, in src) != Option::Some(lo)
-        || !words(inout p, in src, in ", wrapping_sub (")
-        || value_name(inout p, in src) != Option::Some(hi)
-        || !take_word(inout p, in src, in ",")
-        || value_name(inout p, in src) != Option::Some(lo)
-        || !words(inout p, in src, in ") / 2 ) ; if")
+        || !take_word(inout p, in src, in "=")
+        || !midpoint(inout p, in src, lo, hi)
+        || !words(inout p, in src, in "; if")
         || value_name(inout p, in src) != Option::Some(xs)
         || !read_call(inout p, in src, mid)
         || !words(inout p, in src, in ". unwrap_or ( 0 ) <")
         || value_name(inout p, in src) != Option::Some(target)
         || !take_word(inout p, in src, in "{")
         || value_name(inout p, in src) != Option::Some(lo)
-        || !words(inout p, in src, in "= wrapping_add (")
-        || value_name(inout p, in src) != Option::Some(mid)
-        || !words(inout p, in src, in ", 1 ) ; } else {")
+        || !take_word(inout p, in src, in "=")
+        || !successor(inout p, in src, mid)
+        || !words(inout p, in src, in "; } else {")
         || value_name(inout p, in src) != Option::Some(hi)
         || !take_word(inout p, in src, in "=")
         || value_name(inout p, in src) != Option::Some(mid)
