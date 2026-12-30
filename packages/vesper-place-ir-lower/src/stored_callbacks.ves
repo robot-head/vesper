@@ -37,6 +37,7 @@ use self::ast::{
     X_STRUCT,
     X_TUPLE,
     X_UNARY,
+    call_arg_mode_pass,
     call_arg_mode_word,
 };
 use self::lower::{L, expression_nodes};
@@ -222,7 +223,9 @@ fn tag_of(inout l: L, inout slot: Slot, from: FnR, id: u64, in locals: ChunkSeq[
     let mut fields = ChunkSeq::new[u32]();
     for i in 0..captures.len() {
         if let Option::Some(capture) = captures.try_get(i) {
-            if !scalar_capture(in l, capture.ty) {
+            // A name bound twice may give the capture the type of the
+            // other binding.
+            if !scalar_capture(in l, capture.ty) || count_of(in locals, capture.name) > 1 {
                 return NONE64;
             }
             let mut bytes = ChunkSeq::new[u8]();
@@ -359,10 +362,29 @@ fn reads_field(in l: L, id: u64, in slot: Slot) -> bool {
     ty != NONE32 && frame_type(in l, ty) && l.ctx.types.node(ty).name == slot.frame
 }
 
+// Whether `call` lends the whole local `owner` for writing, or calls a method
+// on it, which can.
+fn lends_whole(in l: L, call: Ex, owner: u32) -> bool {
+    let callee = l.ast.ex(call.a);
+    if callee.kind == X_FIELD && names(in l, callee.a, owner) {
+        return true;
+    }
+    for i in 0..call.n {
+        let mode = l.ast.x(add(call.b, i *% CALL_PAIR_WORDS));
+        if call_arg_mode_pass(mode) == TyPass::Inout
+            && names(in l, call_value(in l, call, i), owner)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // The uses of the slot's callback in `f`, or false for a form not known: the
 // field bound by a `let` of its own name or written back from it, and that
 // name called. Every read goes through one local, bound once and never
-// assigned, so a call reads the captures beside the tag it has.
+// assigned or lent for writing, so a call reads the captures beside the tag it
+// has.
 fn collect_uses(in l: L, f: FnR, in slot: Slot, inout uses: Uses) -> bool {
     guard let Option::Some(nodes) = expression_nodes(in l.ast, f.body) else {
         return false;
@@ -424,6 +446,9 @@ fn collect_uses(in l: L, f: FnR, in slot: Slot, inout uses: Uses) -> bool {
             known = inc(known);
         }
         if node.kind == X_ASSIGN && owner != NONE32 && names(in l, node.b, owner) {
+            return false;
+        }
+        if node.kind == X_CALL && owner != NONE32 && lends_whole(in l, node, owner) {
             return false;
         }
         if node.kind == X_ASSIGN && reads_field(in l, node.b, in slot) {
