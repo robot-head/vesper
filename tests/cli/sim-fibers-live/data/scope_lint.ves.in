@@ -1,0 +1,88 @@
+use @vesper-std/pulse::{Async, Cancel, Clock, Pulse, Scope};
+
+fn pair() -> bool eff [Scope] {
+    let count = Scope::spawn_scoped[u64](|| 42u64);
+    let ready = Scope::spawn_scoped[bool](|| true);
+    let flag = ready.join();
+    count.join() == 42 && flag
+}
+
+fn forwarded() -> bool eff [Scope, Async] {
+    Pulse::with_scope[bool](|| pair())
+}
+
+fn masked() -> bool eff [Scope[u64], Async] {
+    Pulse::with_scope[u64](|| Pulse::with_scope[bool](|| pair()))
+}
+
+// A callback with no typed child still hands its Scope to the nursery.
+fn local_only() -> bool eff [Scope] {
+    Pulse::scope(|inout s| eff [Scope] {
+        let child = s.spawn_local(|| true);
+        child.join()
+    })
+}
+
+// The omitted result comes from the caller, alongside a local bool instance.
+fn inferred() -> bool eff [Scope[u64], Async] {
+    Pulse::with_scope[bool](
+        || {
+            let count = Scope::spawn_scoped(|| 42u64);
+            let ready = Scope::spawn_scoped[bool](|| true);
+            let flag = ready.join();
+            count.join() == 42 && flag
+        }
+    )
+}
+
+// Constructing a closure does not run it under the surrounding handler.
+fn idle() -> bool eff [Scope[u64], Async] {
+    Pulse::with_scope[bool](
+        || {
+            let task = || eff [Scope] {
+                let child = Scope::spawn_scoped[u64](|| 42u64);
+                child.join()
+            };
+            true
+        }
+    )
+}
+
+// Calling the same task forwards its request to the outer nursery.
+fn invoked() -> bool eff [Scope[u64], Async] {
+    Pulse::with_scope[bool](
+        || {
+            let task = || eff [Scope] {
+                let child = Scope::spawn_scoped[u64](|| 42u64);
+                child.join()
+            };
+            task() == 42
+        }
+    )
+}
+
+pub fn test_forwarded() -> bool {
+    handle Async in {
+        Pulse::with_scope[u64](|| forwarded() && inferred() && local_only() && invoked())
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+// The simulator needs the signature of this task even though the
+// binding has no contextual function type.
+pub fn test_task() -> bool eff [Scope, Async, Clock, Cancel] {
+    let task = || eff [Scope, Async, Clock, Cancel] {
+        Clock::sleep_ns(1000);
+        Async::yield_now();
+        Cancel::check();
+        let child = Scope::spawn_scoped[u64](|| 42u64);
+        child.join() == 42
+    };
+    task()
+}
+
+pub fn main() -> u64 {
+    if test_forwarded() { 0u64 } else { 1u64 }
+}

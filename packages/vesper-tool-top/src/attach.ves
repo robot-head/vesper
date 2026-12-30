@@ -1,0 +1,100 @@
+//! Attach from the process working directory. The request and the live
+//! ring are distinct files. Only the creator removes the request, and a
+//! stale or mismatched recording never counts as an attached process.
+use @vesper/pulse-telemetry::{H_CLOSED, H_MAGIC, H_PID, MAGIC, RING_BYTES, trace_path};
+use @vesper-std/fs::{IoError, create_new, kind_file, remove_file, symlink_metadata_path};
+use @vesper-std/process::pause::pause_millis;
+use @vesper/tool-kit::{io_message, read_bounded};
+use self::ring::{field, published};
+const POLL_MS: u16 = 10;
+const POLL_LIMIT: u64 = 200;
+
+fn set_request(in path: Str, present: bool, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
+    let failure = handle Fail[IoError] in {
+        if present {
+            create_new(in path, in "".as_bytes());
+        } else {
+            remove_file(in path);
+        }
+    } with {
+        return _ => Option::None,
+        raise(e, _) => Option::Some(e),
+    };
+    if let Option::Some(e) = failure {
+        io_message(in path.as_bytes(), e, inout error);
+        return false;
+    }
+    true
+}
+
+fn regular(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let meta = symlink_metadata_path(in path);
+        meta.kind == kind_file()
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn wait_for_ring(
+    pid: u64,
+    in path: Slice[u8],
+    inout data: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    for attempt in 0..POLL_LIMIT {
+        if attempt != 0 && !pause_millis(POLL_MS) {
+            break;
+        }
+        if !regular(in path) {
+            continue;
+        }
+        data.truncate(0);
+        if !read_bounded(in path, RING_BYTES, inout data, inout error) {
+            return false;
+        }
+        let bytes = data.as_slice();
+        // The file is visible between exclusive creation and publication
+        // of the header. Retry until there is a complete observation.
+        if bytes.len() < RING_BYTES || field(in bytes, H_MAGIC) == 0 {
+            continue;
+        }
+        if bytes.len() != RING_BYTES
+            || field(in bytes, H_MAGIC) != MAGIC
+            || field(in bytes, H_PID) != pid
+        {
+            error.extend(in "Pulse recording does not match the requested process".as_bytes());
+            return false;
+        }
+        if field(in bytes, H_CLOSED) != 0 {
+            error.extend(in "Pulse recording is closed, use --trace to read it".as_bytes());
+            return false;
+        }
+        if published(in bytes) {
+            return true;
+        }
+    }
+    error.extend(in "timed out waiting for a Pulse worker in this directory".as_bytes());
+    false
+}
+
+pub fn attach(
+    pid: u64,
+    in path: Slice[u8],
+    inout data: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if regular(in path) {
+        return wait_for_ring(pid, in path, inout data, inout error);
+    }
+    let marker = trace_path(pid, true);
+    let Option::Some(name) = String::from_utf8(in marker.as_slice()) else {
+        return false;
+    };
+    if !set_request(in name.as_str(), true, inout error) {
+        return false;
+    }
+    let ok = wait_for_ring(pid, in path, inout data, inout error);
+    set_request(in name.as_str(), false, inout error) && ok
+}

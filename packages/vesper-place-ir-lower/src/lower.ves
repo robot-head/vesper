@@ -25,13 +25,19 @@ use @vesper/check-data::names::{
     OUT_STORAGE,
     PATTERN_REST,
     PULSE_ARMS,
+    PULSE_SCHEDULER,
     PULSE_SCOPE,
+    PULSE_SPAWN,
+    PULSE_SPAWN_LOCAL,
     REGION_DEFAULT_CAPACITY,
     SCOPED_PAIR,
     SCOPE_FORK_BEGIN,
     SCOPE_FORK_END,
+    SCOPE_FORK_LOCAL,
     SCOPE_FORK_MID,
     SEQUENCE_IS_EMPTY,
+    SPAWN_PINNED,
+    SPAWN_PORTABLE,
     WIRE_ACCESS,
     function_region_name,
     region_identity,
@@ -3901,14 +3907,146 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     result
 }
 
+fn child_position(block: Ex, i: u64) -> u64 {
+    add(block.a, i *% BLOCK_STATEMENT_WORDS)
+}
+
+fn child_initializer(in l: L, block: Ex, i: u64) -> Ex {
+    let statement = child_position(block, i);
+    l.ast.ex(l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET)))
+}
+
+fn checked_spawn(value: Ex) -> bool {
+    value.kind == X_STRUCT && (value.c == SPAWN_PORTABLE || value.c == SPAWN_PINNED)
+}
+
+fn pinned_child(in l: L, block: Ex, first: u64, end: u64) -> bool {
+    for i in first..end {
+        if child_initializer(in l, block, i).c == SPAWN_PINNED {
+            return true;
+        }
+    }
+    false
+}
+
+// A balanced tree of fork/join sites makes later siblings runnable
+// before earlier ones have to finish. Every subtree with a local child
+// stays on its caller. Two such subtrees run in source order. The
+// backend still verifies independence at each individual split.
+fn lower_siblings(inout l: L, block: Ex, first: u64, end: u64) {
+    if end -% first == 1 {
+        let at = child_position(block, first);
+        let id = l.ast.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
+        let child = l.ast.ex(id);
+        let handle = expr(inout l, id);
+        bind_statement(inout l, at, child, handle);
+        return;
+    }
+    let middle = add(first, (end -% first) / PULSE_ARMS);
+    let site = child_initializer(in l, block, middle);
+    let local = pinned_child(in l, block, first, middle);
+    let split = !local || !pinned_child(in l, block, middle, end);
+    if split {
+        let begin = if local {
+            SCOPE_FORK_LOCAL
+        } else {
+            SCOPE_FORK_BEGIN
+        };
+        scope_mark(inout l, begin, site);
+    }
+    lower_siblings(inout l, block, first, middle);
+    if split {
+        scope_mark(inout l, SCOPE_FORK_MID, site);
+    }
+    lower_siblings(inout l, block, middle, end);
+    if split {
+        scope_mark(inout l, SCOPE_FORK_END, site);
+    }
+}
+
+// A portable group may make progress while the parent continues to
+// work. Its first handle use, including a move or a capture, must see
+// the joined results. Leave early exits and local children in place.
+// The native split also checks data dependencies and stack-slot overlap.
+fn parent_work(in l: L, block: Ex, first: u64, end: u64) -> u64 {
+    if end == block.n || pinned_child(in l, block, first, end) {
+        return end;
+    }
+    for i in end..block.n {
+        let at = child_position(block, i);
+        let id = l.ast.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
+        let value = l.ast.ex(id);
+        if checked_spawn(value) || is_never(in l, l.ctx.world.expr_type(value.s0, value.s1)) {
+            return i;
+        }
+        let Option::Some(nodes) = expression_nodes(in l.ast, id) else {
+            return i;
+        };
+        for item in nodes {
+            let node = l.ast.ex(item);
+            if node.kind == X_TRY
+                || node.kind == X_RETURN
+                || node.kind == X_BREAK
+                || node.kind == X_CONTINUE
+            {
+                return i;
+            }
+            if node.kind == X_NAME {
+                for j in first..end {
+                    let pos = child_position(block, j);
+                    let pat = l.ast.pt(l.ast.x(add(pos, BLOCK_STATEMENT_PATTERN_OFFSET)));
+                    if pat.kind != Pat::Bind || node.a == pat.a {
+                        return i;
+                    }
+                }
+            }
+        }
+    }
+    block.n
+}
+
+fn lower_group(inout l: L, block: Ex, first: u64, end: u64) -> u64 {
+    let stop = parent_work(in l, block, first, end);
+    if stop == end {
+        lower_siblings(inout l, block, first, end);
+        return end;
+    }
+    // The sibling tree uses the first site of each right subtree.
+    // Its leftmost leaf remains available for the parent split.
+    let site = child_initializer(in l, block, first);
+    scope_mark(inout l, SCOPE_FORK_BEGIN, site);
+    lower_siblings(inout l, block, first, end);
+    scope_mark(inout l, SCOPE_FORK_MID, site);
+    for i in end..stop {
+        let at = child_position(block, i);
+        let id = l.ast.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
+        let source = l.ast.ex(id);
+        let value = expr(inout l, id);
+        bind_statement(inout l, at, source, value);
+    }
+    scope_mark(inout l, SCOPE_FORK_END, site);
+    stop
+}
+
 fn block(inout l: L, ex: Ex) -> u32 {
     let mark = l.alias_trail.len();
     let scope = l.scope_bound.len();
-    for i in 0..ex.n {
-        let stmt_at = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
+    let mut i = 0u64;
+    while i < ex.n {
+        let stmt_at = child_position(ex, i);
         let stmt_id = l.ast.x(add(stmt_at, BLOCK_STATEMENT_VALUE_OFFSET));
-        let stmt_value = expr(inout l, stmt_id);
         let stmt_ex = l.ast.ex(stmt_id);
+        if l.scope_marks && checked_spawn(stmt_ex) {
+            let first = i;
+            i = inc(i);
+            while i < ex.n && checked_spawn(child_initializer(in l, ex, i)) {
+                i = inc(i);
+            }
+            i = lower_group(inout l, ex, first, i);
+            continue;
+        }
+        i = inc(i);
+        let stmt_value = expr(inout l, stmt_id);
         // Only an expression statement of type `Never` ends the block: a
         // `let` of a diverging value still binds it (`Lowering::expr`'s
         // `Statement::Let`), as the `guard` sugar's `let rejected: Never`.
@@ -5048,13 +5186,20 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
         i = 1;
     }
     for j in 0..ex.n {
-        let arg = param_argument(
-            inout l,
-            l.ast.x(add(ex.b, inc(j *% 2))),
-            param_start,
-            param_count,
-            if elements { 0 } else { i },
-        );
+        let id = l.ast.x(add(ex.b, inc(j *% 2)));
+        // A nursery consumes the callback once, but lends the places
+        // it writes until join. Preserve those captures as inout even
+        // though the callback parameter itself is sink. An explicit
+        // Scope::spawn_scoped still takes a by-value snapshot.
+        if i == 1
+            && l.ast.ex(id).kind == X_CLOSURE
+            && (l.ctx.names.is_instance(name, in PULSE_SPAWN)
+                || l.ctx.names.is_instance(name, in PULSE_SPAWN_LOCAL))
+        {
+            l.free_names.lent_literals.push(l.ast.ex(id).s0);
+        }
+        let at = if elements { 0 } else { i };
+        let arg = param_argument(inout l, id, param_start, param_count, at);
         args.push(arg);
         i = inc(i);
     }
@@ -6250,14 +6395,21 @@ fn free_clause(in a: Ast, inout state: FreeNames, clause_id: u64, inout r#out: C
 // bodies, captured closures and handler clauses. Keep the traversal in
 // one place so the two analyses see exactly the same children.
 pub fn expression_nodes(in a: Ast, id: u64) -> Option[ChunkSeq[u64]] {
-    let mut state = collecting_names_new();
-    let mut nodes = ChunkSeq::new[u64]();
-    free_walk(in a, inout state, id, inout nodes);
-    if state.saw_foreign {
+    let (nodes, foreign) = expression_tree(in a, id);
+    if foreign {
         Option::None
     } else {
         Option::Some(nodes)
     }
+}
+
+// A foreign expression is a leaf. A rewrite of known call sites can
+// still visit its siblings, even when capture analysis is incomplete.
+pub fn expression_tree(in a: Ast, id: u64) -> (ChunkSeq[u64], bool) {
+    let mut state = collecting_names_new();
+    let mut nodes = ChunkSeq::new[u64]();
+    free_walk(in a, inout state, id, inout nodes);
+    (nodes, state.saw_foreign)
 }
 
 fn free_walk(in a: Ast, inout state: FreeNames, id: u64, inout r#out: ChunkSeq[u64]) {
@@ -6401,6 +6553,7 @@ fn capture_params(
             let mut param = Pm {
                 name: sym,
                 pass: TyPass::Sink,
+                lent_inout: false,
                 proj_start: 0,
                 proj_count: 0,
                 ty,
@@ -6424,7 +6577,16 @@ fn capture_params(
 fn pm_at(in params: Slice[Pm], i: u64) -> Pm {
     match params.try_get(i) {
         Option::Some(param) => param,
-        Option::None => Pm { name: 0, pass: 0, proj_start: 0, proj_count: 0, ty: 0, s0: 0, s1: 0 },
+        Option::None => Pm {
+            name: 0,
+            pass: 0,
+            lent_inout: false,
+            proj_start: 0,
+            proj_count: 0,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+        },
     }
 }
 
@@ -6449,6 +6611,7 @@ pub fn pattern_params(inout l: L, pattern_id: u64, ty: u32, pass: u8, inout r#ou
         r#out.push(Pm {
             name: n32(pat.a),
             pass,
+            lent_inout: false,
             proj_start: 0,
             proj_count: 0,
             ty,
@@ -10223,6 +10386,7 @@ fn prepare_region_parameters(inout l: L) {
             l.ast.pms.push(Pm {
                 name,
                 pass: TyPass::In,
+                lent_inout: false,
                 proj_start: 0,
                 proj_count: 0,
                 ty,
@@ -10294,6 +10458,7 @@ fn capture_region_records(inout l: L, body: Ex, effects: u32) -> u64 {
         l.ast.pms.push(Pm {
             name,
             pass: TyPass::In,
+            lent_inout: false,
             proj_start: 0,
             proj_count: 0,
             ty: word,
@@ -10570,8 +10735,15 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         }
     }
     l.tail = Tail { name: NONE32, header: 0 };
-    if !l.keep_self_calls && loops_on_self(in l, func.name) {
-        open_tail_loop(inout l, func.name, l.ast.ex(func.body));
+    if !l.keep_self_calls {
+        let name = if loops_on_self(in l, func.name) {
+            func.name
+        } else {
+            scope_tail(in l, func_index, func)
+        };
+        if name != NONE32 {
+            open_tail_loop(inout l, name, l.ast.ex(func.body));
+        }
     }
     let value = expr(inout l, func.body);
     if l.ctx.names.has_prefix(func.name, in HANDLER_GRAPHS.as_bytes()) {
@@ -10653,6 +10825,140 @@ fn occurs(in text: Slice[u8], in part: Slice[u8]) -> bool {
     false
 }
 
+// The native handler expands helpers with a Scope request into the
+// installation. A tail call back to the helper can reuse its frame.
+// Only cross expression statements and branches. A pattern, a handler
+// or a closure can introduce bindings or cleanup that a jump would skip.
+fn scope_tail_site(in l: L, id: u64, site: u64, last: bool) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    if id == site {
+        return last;
+    }
+    let node = l.ast.ex(id);
+    if node.kind == X_RETURN {
+        return scope_tail_site(in l, node.a, site, true);
+    }
+    if node.kind == X_IF {
+        return scope_tail_site(in l, node.b, site, last)
+            || scope_tail_site(in l, node.c, site, last);
+    }
+    if node.kind == X_BLOCK {
+        for i in 0..node.n {
+            let item = child_position(node, i);
+            if l.ast.x(item) != BLOCK_EXPRESSION {
+                return false;
+            }
+            let value = l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET));
+            if scope_tail_site(in l, value, site, false) {
+                return true;
+            }
+        }
+        return scope_tail_site(in l, node.b, site, last);
+    }
+    false
+}
+
+// An intervening helper may only forward its parameters, in order, to
+// the next one. Its body must have no local handlers or other work.
+fn scope_cycle(in l: L, f: FnR, name: u32) -> bool {
+    let mut target = name;
+    for _ in 0..MAX_SCALAR_HELPER_DEPTH {
+        if target == f.name {
+            return true;
+        }
+        let index = l.ast.fn_index(target);
+        if index >= l.native_effect_row_limit {
+            return false;
+        }
+        let g = l.ast.function(index);
+        if !g.has_body
+            || g.constant
+            || g.generic_count != 0
+            || g.ext_count != 0
+            || g.param_count != f.param_count
+            || g.result != f.result
+            || g.body == NONE64
+        {
+            return false;
+        }
+        for i in 0..g.param_count {
+            let param = l.ast.param(add(g.param_start, i));
+            let original = l.ast.param(add(f.param_start, i));
+            if param.pass != original.pass || param.ty != original.ty || param.proj_count != 0 {
+                return false;
+            }
+        }
+        let body = l.ast.ex(g.body);
+        if body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
+            return false;
+        }
+        let Option::Some(next) = unchanged_recursive_target(in l, g, body.b) else {
+            return false;
+        };
+        target = next;
+    }
+    false
+}
+
+// tail_call updates scalar parameters in parallel. Prove that every
+// call to the selected name is a tail call before opening its loop.
+fn scope_tail(in l: L, index: u64, f: FnR) -> u32 {
+    if !l.scope_marks
+        || index >= l.native_effect_row_limit
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || f.constant
+    {
+        return NONE32;
+    }
+    let row = l.ctx.types.row(f.effects);
+    let mut scoped = false;
+    for i in 0..w(row.n) {
+        let effect = l.ctx.types.effect_at(add(w(row.a), i));
+        if effect.label == 0 && l.ctx.names.spells(effect.name, in PULSE_SCHEDULER.as_bytes()) {
+            scoped = true;
+        }
+    }
+    if !scoped || row.tail != 0 {
+        return NONE32;
+    }
+    for i in 0..f.param_count {
+        let param = l.ast.param(add(f.param_start, i));
+        let ty = l.ctx.types.node(param.ty);
+        if (param.pass != TyPass::In && param.pass != TyPass::Sink)
+            || param.proj_count != 0
+            || ty.kind != TyKind::Named
+            || (!l.ctx.world.k.is_integer(ty.name) && ty.name != l.ctx.world.k.bool_)
+        {
+            return NONE32;
+        }
+    }
+    let Option::Some(nodes) = expression_nodes(in l.ast, f.body) else {
+        return NONE32;
+    };
+    let mut entry = NONE32;
+    for site in nodes {
+        let call = l.ast.ex(site);
+        if call.kind != X_CALL || call.n != f.param_count {
+            continue;
+        }
+        let callee = l.ast.ex(call.a);
+        if callee.kind != X_NAME || !scope_cycle(in l, f, n32(callee.a)) {
+            continue;
+        }
+        if (entry != NONE32 && entry != n32(callee.a))
+            || !scalar_call_shape(in l, call, f.param_count)
+            || !scope_tail_site(in l, f.body, site, true)
+        {
+            return NONE32;
+        }
+        entry = n32(callee.a);
+    }
+    entry
+}
+
 // Starts the loop the self calls of `name` jump to, around its body `at`.
 fn open_tail_loop(inout l: L, name: u32, at: Ex) {
     let header = new_block(inout l);
@@ -10664,7 +10970,7 @@ fn open_tail_loop(inout l: L, name: u32, at: Ex) {
     l.tail = Tail { name, header };
 }
 
-// A self call of a force: writes the arguments to the parameters and jumps
+// A tail call writes the arguments to the parameters and jumps
 // back to the start of the body.
 fn tail_call(inout l: L, ex: Ex) -> u32 {
     let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);

@@ -207,6 +207,8 @@ pub copy struct FnInfo {
 pub copy struct ParamInfo {
     name: u32,
     pass: u8,
+    // Lowering passes an inout callback as in. Keep the source mode for diagnostics.
+    lent_inout: bool,
     ty: u32,
     surface_index: u32,
     // The parameter's source span (0 0 for synthesized parameters).
@@ -537,13 +539,17 @@ fn record_text_views(inout program: CollectedProgram, module: u32) {
 
 // The synthetic module is identified by the loader's file record. Resolve
 // monomorphized definitions to the declarations that supplied their bodies.
-pub fn record_native_prelude(inout program: CollectedProgram, prelude: Option[u32]) {
-    self::utf8_validation_prelude::record_utf8(inout program, prelude);
+pub fn record_prelude(inout program: CollectedProgram, prelude: Option[u32], native: bool) {
     let module = match prelude {
         Option::Some(module) => module,
         Option::None => return,
     };
-    record_text_views(inout program, module);
+    // Both projections identify the worker prelude. Only native
+    // specialization replaces atomic layouts and string operations.
+    if native {
+        self::utf8_validation_prelude::record_utf8(inout program, prelude);
+        record_text_views(inout program, module);
+    }
     for i in 0..program.fns.len() {
         if let Option::Some(f) = program.fns.try_get(i) {
             if f.mod_idx != module {
@@ -556,7 +562,7 @@ pub fn record_native_prelude(inout program: CollectedProgram, prelude: Option[u3
             };
             if program.names.spells(name, in PARALLEL_FOR.as_bytes()) {
                 program.world.worker_functions.push(f.name);
-            } else {
+            } else if native {
                 let atomic = if program.names.spells(name, in "Atomic::new".as_bytes()) {
                     program.world.atomic_type = program.types.name(f.result);
                     AtomicBuiltin::New
@@ -1173,13 +1179,15 @@ fn collect_fn_into(
                 sub_pty
             }
         };
+        let pass = if p.projections == 0 {
+            lowered_pass(in types, p.pass, pty)
+        } else {
+            p.pass
+        };
         params.push(ParamInfo {
             name: pname,
-            pass: if p.projections == 0 {
-                lowered_pass(in types, p.pass, pty)
-            } else {
-                p.pass
-            },
+            pass,
+            lent_inout: pass != p.pass,
             ty: pty,
             surface_index: if p.projections == 0 { NONE32 } else { pid },
             start: p.start,
@@ -1276,9 +1284,11 @@ fn collect_effect_into(
             };
             let pname = translate_sym(in ast, p.name, inout names, inout cache, inout tmp);
             let pty = lower_ty(in ast, p.ty, inout names, inout types, inout cache, inout tmp);
+            let pass = lowered_pass(in types, p.pass, pty);
             params.push(ParamInfo {
                 name: pname,
-                pass: lowered_pass(in types, p.pass, pty),
+                pass,
+                lent_inout: pass != p.pass,
                 ty: pty,
                 surface_index: NONE32,
                 start: p.start,
@@ -1298,6 +1308,7 @@ fn ffi_param(inout names: Names, pass: u8, ty: u32) -> ParamInfo {
     ParamInfo {
         name: names.intern(in "a".as_bytes()),
         pass,
+        lent_inout: false,
         ty,
         surface_index: NONE32,
         start: 0,
@@ -2159,6 +2170,7 @@ pub fn complete_declarations(
         params.push(ParamInfo {
             name: names.intern(in "e".as_bytes()),
             pass: 2,
+            lent_inout: false,
             ty: types.named0(e_gen),
             surface_index: NONE32,
             start: 0,
@@ -3754,6 +3766,7 @@ fn add_instances(
                     params.push(ParamInfo {
                         name: p.name,
                         pass: p.pass,
+                        lent_inout: p.lent_inout,
                         ty,
                         surface_index: p.surface_index,
                         start: p.start,
@@ -3924,6 +3937,7 @@ fn copy_params(
                 params.push(ParamInfo {
                     name: p.name,
                     pass: p.pass,
+                    lent_inout: p.lent_inout,
                     ty,
                     surface_index: p.surface_index,
                     start: p.start,
