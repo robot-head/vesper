@@ -59,17 +59,16 @@ use @vesper/clif::codes::{
     TY_I64,
     TY_I8,
 };
-use super::{layout_insts, layout_insts_into, type_bits};
+use super::{layout_insts, type_bits};
 use super::branches::{
-    CycleWork,
     block_insts_into,
+    cfg_of,
     constant,
-    cycle_cfg_dom,
-    cycle_work_new,
     dom_kids,
-    ensure_use_counts,
+    dom_of,
     sext,
     use_count,
+    use_counts,
 };
 
 // `canonicalize_imm_ops` stops after this many rounds.
@@ -177,182 +176,164 @@ fn add_then_imm(inout f: Func, i: u32, a: u32, b: u32, sc: u64) {
 // gather the immediates, `icmp eq/ne` against a nonzero constant becomes
 // `icmp_imm`, and chains of one immediate operation combine.
 pub fn canonicalize_imm_ops(inout f: Func) {
-    let mut uses = ChunkSeq::new[u32]();
-    let mut uses_valid = false;
-    canonicalize_imm_ops_with(inout f, inout uses, inout uses_valid);
-}
-
-pub fn canonicalize_imm_ops_with(inout f: Func, inout uses: ChunkSeq[u32], inout uses_valid: bool) {
     for _ in 0..MAX_IMM_CANON_ROUNDS {
-        ensure_use_counts(in f, inout uses, inout uses_valid);
+        let uses = use_counts(in f);
         let mut changed = false;
-        let mut cur_b = f.first_block();
-        while cur_b != NONE {
-            let mut inst = f.first_inst(cur_b);
-            while inst != NONE {
-                let next_inst = f.next_inst(inst);
-                let op = f.op(inst);
-                let row = f.inst(w(inst));
-                let form = imm_form(op);
-                if form != 0 {
-                    let lhs = f.resolve(f.arg(inst, 0));
-                    let rhs = f.resolve(f.arg(inst, 1));
-                    let ty = f.value_type(f.result(inst, 0));
-                    if !is_int_scalar(ty) {
-                        inst = next_inst;
-                        continue;
-                    }
-                    let rc = constant(in f, rhs, FOLD_CONST_DEPTH);
-                    let mut var = NONE;
-                    let mut c: u64 = 0;
-                    if rc.some {
-                        var = lhs;
-                        c = rc.v;
-                    } else if is_commutative(op) {
-                        let lc = constant(in f, lhs, FOLD_CONST_DEPTH);
-                        if lc.some {
-                            var = rhs;
-                            c = lc.v;
-                        }
-                    }
-                    if var == NONE {
-                        if op != OP_IADD {
-                            inst = next_inst;
-                            continue;
-                        }
-                        let li = iadd_imm_parts(in f, in uses, lhs);
-                        let ri = iadd_imm_parts(in f, in uses, rhs);
-                        if li != NONE && ri != NONE {
-                            let ld = f.inst(w(li)).imm;
-                            let rd = f.inst(w(ri)).imm;
-                            let sc = sign_extend_imm(ty, ld +% rd);
-                            if sc.ok {
-                                let lx = f.resolve(f.arg(li, 0));
-                                let rx = f.resolve(f.arg(ri, 0));
-                                add_then_imm(inout f, inst, lx, rx, sc.v);
-                                changed = true;
-                            }
-                        } else if li != NONE {
-                            let sc = sign_extend_imm(ty, f.inst(w(li)).imm);
-                            if sc.ok {
-                                let lx = f.resolve(f.arg(li, 0));
-                                add_then_imm(inout f, inst, lx, rhs, sc.v);
-                                changed = true;
-                            }
-                        } else if ri != NONE {
-                            let sc = sign_extend_imm(ty, f.inst(w(ri)).imm);
-                            if sc.ok {
-                                let rx = f.resolve(f.arg(ri, 0));
-                                add_then_imm(inout f, inst, lhs, rx, sc.v);
-                                changed = true;
-                            }
-                        }
-                        inst = next_inst;
-                        continue;
-                    }
-                    if is_shift(op) {
-                        f.replace_imm(inst, form, var, c);
-                        changed = true;
-                    } else {
-                        let sc = sign_extend_imm(ty, c);
-                        if sc.ok {
-                            f.replace_imm(inst, form, var, sc.v);
-                            changed = true;
-                        }
-                    }
-                } else if op == OP_ICMP && (row.cond == CC_EQ || row.cond == CC_NE) {
-                    let lhs = f.resolve(f.arg(inst, 0));
-                    let rhs = f.resolve(f.arg(inst, 1));
-                    let ty = f.value_type(lhs);
-                    let rc = constant(in f, rhs, FOLD_CONST_DEPTH);
-                    let rs = sign_extend_imm(ty, rc.v);
-                    if rc.some && rc.v != 0 && rs.ok {
-                        f.replace_icmp_imm(inst, row.cond, lhs, rs.v);
-                        changed = true;
-                    } else {
-                        let lc = constant(in f, lhs, FOLD_CONST_DEPTH);
-                        let ls = sign_extend_imm(ty, lc.v);
-                        if lc.some && lc.v != 0 && ls.ok {
-                            f.replace_icmp_imm(inst, row.cond, rhs, ls.v);
-                            changed = true;
-                        }
-                    }
-                } else if op == OP_IADD_IMM
-                    || op == OP_IMUL_IMM
-                    || op == OP_BAND_IMM
-                    || op == OP_BOR_IMM
-                    || op == OP_BXOR_IMM
-                {
-                    let arg = f.resolve(f.arg(inst, 0));
-                    let ty = f.value_type(f.result(inst, 0));
-                    let def = f.def_inst(arg);
-                    if def == NONE || f.def_num(arg) != 0 {
-                        inst = next_inst;
-                        continue;
-                    }
-                    let inner = f.inst(w(def));
-                    if inner.op != op {
-                        if op == OP_IMUL_IMM
-                            && inner.op == OP_IADD_IMM
-                            && use_count(in uses, arg) == 1
-                        {
-                            let inner_arg = f.resolve(f.arg(def, 0));
-                            let k = row.imm;
-                            let sk = sign_extend_imm(ty, k);
-                            let sdisp = sign_extend_imm(ty, inner.imm *% k);
-                            if sk.ok && sdisp.ok {
-                                let mut args = ChunkSeq::new[u32]();
-                                args.push(inner_arg);
-                                let none_dests = ChunkSeq::new[u32]();
-                                let scaled = f.ins_before(
-                                    inst,
-                                    OP_IMUL_IMM,
-                                    0,
-                                    0,
-                                    sk.v,
-                                    0,
-                                    0,
-                                    in args,
-                                    in none_dests,
-                                );
-                                let s = f.result(scaled, 0);
-                                f.replace_imm(inst, OP_IADD_IMM, s, sdisp.v);
-                                changed = true;
-                            }
-                        }
-                        inst = next_inst;
-                        continue;
-                    }
-                    let inner_arg = f.resolve(f.arg(def, 0));
-                    let c1 = inner.imm;
-                    let c2 = row.imm;
-                    let combined = if op == OP_IADD_IMM {
-                        c1 +% c2
-                    } else if op == OP_IMUL_IMM {
-                        c1 *% c2
-                    } else if op == OP_BAND_IMM {
-                        c1 & c2
-                    } else if op == OP_BOR_IMM {
-                        c1 | c2
-                    } else {
-                        c1 ^ c2
-                    };
-                    let sc = sign_extend_imm(ty, combined);
-                    if !sc.ok {
-                        inst = next_inst;
-                        continue;
-                    }
-                    f.replace_imm(inst, op, inner_arg, sc.v);
-                    changed = true;
+        let all = layout_insts(in f);
+        for q in 0..all.len() {
+            let inst = u32_at(in all, q);
+            let op = f.op(inst);
+            let row = f.inst(w(inst));
+            let form = imm_form(op);
+            if form != 0 {
+                let lhs = f.resolve(f.arg(inst, 0));
+                let rhs = f.resolve(f.arg(inst, 1));
+                let ty = f.value_type(f.result(inst, 0));
+                if !is_int_scalar(ty) {
+                    continue;
                 }
-                inst = next_inst;
+                let rc = constant(in f, rhs, FOLD_CONST_DEPTH);
+                let mut var = NONE;
+                let mut c: u64 = 0;
+                if rc.some {
+                    var = lhs;
+                    c = rc.v;
+                } else if is_commutative(op) {
+                    let lc = constant(in f, lhs, FOLD_CONST_DEPTH);
+                    if lc.some {
+                        var = rhs;
+                        c = lc.v;
+                    }
+                }
+                if var == NONE {
+                    if op != OP_IADD {
+                        continue;
+                    }
+                    let li = iadd_imm_parts(in f, in uses, lhs);
+                    let ri = iadd_imm_parts(in f, in uses, rhs);
+                    if li != NONE && ri != NONE {
+                        let ld = f.inst(w(li)).imm;
+                        let rd = f.inst(w(ri)).imm;
+                        let sc = sign_extend_imm(ty, ld +% rd);
+                        if sc.ok {
+                            let lx = f.resolve(f.arg(li, 0));
+                            let rx = f.resolve(f.arg(ri, 0));
+                            add_then_imm(inout f, inst, lx, rx, sc.v);
+                            changed = true;
+                        }
+                    } else if li != NONE {
+                        let sc = sign_extend_imm(ty, f.inst(w(li)).imm);
+                        if sc.ok {
+                            let lx = f.resolve(f.arg(li, 0));
+                            add_then_imm(inout f, inst, lx, rhs, sc.v);
+                            changed = true;
+                        }
+                    } else if ri != NONE {
+                        let sc = sign_extend_imm(ty, f.inst(w(ri)).imm);
+                        if sc.ok {
+                            let rx = f.resolve(f.arg(ri, 0));
+                            add_then_imm(inout f, inst, lhs, rx, sc.v);
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
+                if is_shift(op) {
+                    f.replace_imm(inst, form, var, c);
+                    changed = true;
+                } else {
+                    let sc = sign_extend_imm(ty, c);
+                    if sc.ok {
+                        f.replace_imm(inst, form, var, sc.v);
+                        changed = true;
+                    }
+                }
+            } else if op == OP_ICMP && (row.cond == CC_EQ || row.cond == CC_NE) {
+                let lhs = f.resolve(f.arg(inst, 0));
+                let rhs = f.resolve(f.arg(inst, 1));
+                let ty = f.value_type(lhs);
+                let rc = constant(in f, rhs, FOLD_CONST_DEPTH);
+                let rs = sign_extend_imm(ty, rc.v);
+                if rc.some && rc.v != 0 && rs.ok {
+                    f.replace_icmp_imm(inst, row.cond, lhs, rs.v);
+                    changed = true;
+                } else {
+                    let lc = constant(in f, lhs, FOLD_CONST_DEPTH);
+                    let ls = sign_extend_imm(ty, lc.v);
+                    if lc.some && lc.v != 0 && ls.ok {
+                        f.replace_icmp_imm(inst, row.cond, rhs, ls.v);
+                        changed = true;
+                    }
+                }
+            } else if op == OP_IADD_IMM
+                || op == OP_IMUL_IMM
+                || op == OP_BAND_IMM
+                || op == OP_BOR_IMM
+                || op == OP_BXOR_IMM
+            {
+                let arg = f.resolve(f.arg(inst, 0));
+                let ty = f.value_type(f.result(inst, 0));
+                let def = f.def_inst(arg);
+                if def == NONE || f.def_num(arg) != 0 {
+                    continue;
+                }
+                let inner = f.inst(w(def));
+                if inner.op != op {
+                    if op == OP_IMUL_IMM
+                        && inner.op == OP_IADD_IMM
+                        && use_count(in uses, arg) == 1
+                    {
+                        let inner_arg = f.resolve(f.arg(def, 0));
+                        let k = row.imm;
+                        let sk = sign_extend_imm(ty, k);
+                        let sdisp = sign_extend_imm(ty, inner.imm *% k);
+                        if sk.ok && sdisp.ok {
+                            let mut args = ChunkSeq::new[u32]();
+                            args.push(inner_arg);
+                            let none_dests = ChunkSeq::new[u32]();
+                            let scaled = f.ins_before(
+                                inst,
+                                OP_IMUL_IMM,
+                                0,
+                                0,
+                                sk.v,
+                                0,
+                                0,
+                                in args,
+                                in none_dests,
+                            );
+                            let s = f.result(scaled, 0);
+                            f.replace_imm(inst, OP_IADD_IMM, s, sdisp.v);
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
+                let inner_arg = f.resolve(f.arg(def, 0));
+                let c1 = inner.imm;
+                let c2 = row.imm;
+                let combined = if op == OP_IADD_IMM {
+                    c1 +% c2
+                } else if op == OP_IMUL_IMM {
+                    c1 *% c2
+                } else if op == OP_BAND_IMM {
+                    c1 & c2
+                } else if op == OP_BOR_IMM {
+                    c1 | c2
+                } else {
+                    c1 ^ c2
+                };
+                let sc = sign_extend_imm(ty, combined);
+                if !sc.ok {
+                    continue;
+                }
+                f.replace_imm(inst, op, inner_arg, sc.v);
+                changed = true;
             }
-            cur_b = f.next_block(cur_b);
         }
         if !changed {
             break;
         }
-        uses_valid = false;
     }
 }
 
@@ -391,12 +372,7 @@ fn add_offset(a: u64, b: u64) -> Off {
 // `iadd_imm(base, d)` becomes `base` with `d` added to the offset when the
 // sum fits an i32.
 pub fn fold_load_store_offsets(inout f: Func) {
-    let mut all = ChunkSeq::new[u32]();
-    fold_load_store_offsets_with(inout f, inout all);
-}
-
-pub fn fold_load_store_offsets_with(inout f: Func, inout all: ChunkSeq[u32]) {
-    layout_insts_into(in f, inout all);
+    let all = layout_insts(in f);
     for q in 0..all.len() {
         let inst = u32_at(in all, q);
         let op = f.op(inst);
@@ -444,7 +420,7 @@ const HASH_SHIFT: u64 = 52;
 const KEY_BUCKET_LOAD: u64 = 2;
 
 // `PureKey`: the kind, then up to four words.
-pub copy struct Key {
+copy struct Key {
     kind: u64,
     a: u64,
     b: u64,
@@ -547,7 +523,7 @@ fn pure_key(in f: Func, inst: u32, dest: u32) -> Key {
 // The keys seen on the dominator-tree path: a log of entries chained per
 // bucket (newest first), and the log positions of the calls that cleared
 // it. An entry counts only after the last clear.
-pub struct CseWork {
+struct Seen {
     head: RowSlots,
     mask: u64,
     keys: ChunkSeq[Key],
@@ -555,20 +531,6 @@ pub struct CseWork {
     next: RowSlots,
     clears: ChunkSeq[u64],
     work: ChunkSeq[Step],
-    body: ChunkSeq[u32],
-}
-
-pub fn cse_work_new() -> CseWork {
-    CseWork {
-        head: empty_slots(0),
-        mask: 0,
-        keys: ChunkSeq::new[Key](),
-        vals: ChunkSeq::new[u32](),
-        next: empty_slots(0),
-        clears: ChunkSeq::new[u64](),
-        work: ChunkSeq::new[Step](),
-        body: ChunkSeq::new[u32](),
-    }
 }
 
 fn g64_or(in s: Slice[u64], i: u64, default: u64) -> u64 {
@@ -578,7 +540,7 @@ fn g64_or(in s: Slice[u64], i: u64, default: u64) -> u64 {
     }
 }
 
-fn seen_find(in s: CseWork, k: Key) -> u32 {
+fn seen_find(in s: Seen, k: Key) -> u32 {
     let n = s.clears.len();
     let floor = if n == 0 {
         0
@@ -603,7 +565,7 @@ fn seen_find(in s: CseWork, k: Key) -> u32 {
     }
 }
 
-fn seen_put(inout s.{head, keys, mask, next, vals}: CseWork, k: Key, v: u32) {
+fn seen_put(inout s.{head, keys, mask, next, vals}: Seen, k: Key, v: u32) {
     let b = key_bucket(k, s.mask);
     let e = s.keys.len();
     push_slot(inout s.next);
@@ -616,7 +578,7 @@ fn seen_put(inout s.{head, keys, mask, next, vals}: CseWork, k: Key, v: u32) {
 }
 
 // Back to `mark` entries and `clears` clears.
-fn seen_undo(inout s.{clears, head, keys, mask, next, vals}: CseWork, mark: u64, clears: u64) {
+fn seen_undo(inout s.{clears, head, keys, mask, next, vals}: Seen, mark: u64, clears: u64) {
     loop {
         if s.keys.len() <= mark {
             break;
@@ -645,22 +607,11 @@ fn seen_undo(inout s.{clears, head, keys, mask, next, vals}: CseWork, mark: u64,
 
 // A dominator-tree walk item: visit `block`, or undo back to `mark`
 // entries and `clears` clears.
-pub copy struct Step {
+copy struct Step {
     visit: bool,
     block: u32,
     mark: u64,
     clears: u64,
-}
-
-fn seen_reset(inout seen.{clears, head, keys, mask, next, vals, work}: CseWork, buckets: u64) {
-    resize_slots(inout seen.head, 0);
-    resize_slots(inout seen.head, buckets);
-    seen.mask = buckets -% 1;
-    seen.keys.clear();
-    seen.vals.clear();
-    resize_slots(inout seen.next, 0);
-    seen.clears.clear();
-    seen.work.clear();
 }
 
 fn seen_buckets(ninsts: u64) -> u64 {
@@ -676,78 +627,24 @@ fn seen_buckets(ninsts: u64) -> u64 {
 // `stack_addr`) equal to one a dominating block already computed, with no
 // call between, becomes an alias of it.
 pub fn cse_dom_pure(inout f: Func) {
-    let mut seen = cse_work_new();
-    let mut cw = cycle_work_new();
-    cse_dom_pure_with(inout f, inout seen, inout cw);
-}
-
-pub fn cse_dom_pure_with(
-    inout f: Func,
-    inout seen: CseWork,
-    inout cw.{
-        cfg,
-        cfg_blk,
-        cfg_dst,
-        cfg_fill,
-        cfg_inst,
-        cfg_terms,
-        cfg_valid,
-        dom,
-        dom_po,
-        dom_seen,
-        dom_valid,
-        dom_walk
-    }: CycleWork,
-) {
     let entry = f.first_block();
     if entry == NONE {
         return;
     }
-    if f.next_block(entry) == NONE {
-        let first_i = f.first_inst(entry);
-        if first_i == NONE || f.next_inst(first_i) == NONE {
-            return;
-        }
-        let buckets = seen_buckets(f.ninsts());
-        seen_reset(inout seen, buckets);
-        let mut inst = first_i;
-        while inst != NONE {
-            let next_inst = f.next_inst(inst);
-            let op = f.op(inst);
-            if op == OP_CALL || op == OP_CALL_INDIRECT {
-                let at = seen.keys.len();
-                seen.clears.push(at);
-                inst = next_inst;
-                continue;
-            }
-            if f.nresults(inst) != 1 {
-                inst = next_inst;
-                continue;
-            }
-            let dest = f.result(inst, 0);
-            let k = pure_key(in f, inst, dest);
-            if k.kind == 0 {
-                inst = next_inst;
-                continue;
-            }
-            let prev = seen_find(in seen, k);
-            if prev != NONE {
-                f.detach_results(inst);
-                f.remove_inst(inst);
-                f.alias(dest, prev);
-            } else {
-                seen_put(inout seen, k, dest);
-            }
-            inst = next_inst;
-        }
-        return;
-    }
-    cycle_cfg_dom(in f, inout cw);
-    let kids = dom_kids(in cw.dom, f.nblocks());
+    let cfg = cfg_of(in f);
+    let dom = dom_of(in f, in cfg);
+    let kids = dom_kids(in dom, f.nblocks());
     let buckets = seen_buckets(f.ninsts());
-    seen_reset(inout seen, buckets);
-    seen.work.reserve(cw.dom.post.len());
-    seen.body.clear();
+    let mut seen = Seen {
+        head: empty_slots(buckets),
+        mask: buckets -% 1,
+        keys: ChunkSeq::new[Key](),
+        vals: ChunkSeq::new[u32](),
+        next: empty_slots(0),
+        clears: ChunkSeq::new[u64](),
+        work: ChunkSeq::with_capacity[Step](dom.post.len()),
+    };
+    let mut body = ChunkSeq::new[u32]();
 
     seen.work.push(Step { visit: true, block: entry, mark: 0, clears: 0 });
     loop {
@@ -763,9 +660,9 @@ pub fn cse_dom_pure_with(
         let mark = seen.keys.len();
         let clears = seen.clears.len();
         seen.work.push(Step { visit: false, block, mark, clears });
-        block_insts_into(in f, block, inout seen.body);
-        for q in 0..seen.body.len() {
-            let inst = u32_at(in seen.body, q);
+        block_insts_into(in f, block, inout body);
+        for q in 0..body.len() {
+            let inst = u32_at(in body, q);
             let op = f.op(inst);
             if op == OP_CALL || op == OP_CALL_INDIRECT {
                 let at = seen.keys.len();

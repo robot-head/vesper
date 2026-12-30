@@ -19,7 +19,6 @@ use @vesper/check-data::row_slots::{
     copy_slots,
     empty_slots,
     push_slot,
-    resize_slots,
     set_slot,
     slot_count,
     slot_row,
@@ -48,7 +47,7 @@ use @vesper/codegen-calls::data::{Calls, ExprKind};
 use @vesper/ir-inline::{MapU, inline_for_program_words, map_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
-use self::facts::{FactNames, borrowed_match, fact_names, type_facts_with};
+use self::facts::{FactNames, borrowed_match, fact_names, type_facts};
 
 const NONE32: u32 = 4294967295;
 const WORD_BYTES: u64 = 8;
@@ -161,10 +160,13 @@ const BLOCK_HEAD: u64 = 3;
 const CALL_SLOT_WORDS: u64 = 5;
 
 fn grow32(inout seq: ChunkSeq[u32], i: u64, value: u32) {
-    if seq.len() <= i {
-        seq.resize(inc(i), 0);
+    loop {
+        if seq.len() > i {
+            break;
+        }
+        seq.push(0);
     }
-    let _ok = seq.try_set(i, value);
+    let ok = seq.try_set(i, value);
 }
 
 fn set64(inout seq: ChunkSeq[u64], i: u64, value: u64) {
@@ -212,11 +214,6 @@ struct Enc {
     handler_rows_ready: bool,
 }
 
-// The first instruction with opaque key `o`; row 0 before there is one.
-fn template_row(in slots: RowSlots, o: u64) -> u64 {
-    slot_row(in slots, o).unwrap_or(0)
-}
-
 fn enc_new(emit_wire: bool) -> Enc {
     Enc {
         work: work_vectors(),
@@ -246,61 +243,6 @@ fn enc_new(emit_wire: bool) -> Enc {
     }
 }
 
-const ENC_OPQ_MIN_EST: u64 = 256;
-const ENC_OUT_WORDS_PER_INST: u64 = 8;
-
-fn enc_new_for(emit_wire: bool, in p: Program, in t: Types, in names: Names) -> Enc {
-    let inst_est = p.insts.len();
-    let opq_est = if inst_est > ENC_OPQ_MIN_EST {
-        inst_est
-    } else {
-        ENC_OPQ_MIN_EST
-    };
-    let mut name_of = ChunkSeq::new[u32]();
-    name_of.reserve(names.len());
-    let mut name_syms = ChunkSeq::new[u32]();
-    name_syms.reserve(names.len());
-    let mut type_of = ChunkSeq::new[u32]();
-    type_of.reserve(t.size());
-    let mut type_ids = ChunkSeq::new[u32]();
-    type_ids.reserve(t.size());
-    let mut type_at = ChunkSeq::new[u64]();
-    type_at.reserve(t.size());
-    // Filled and emptied, so the pushes stay within this allocation.
-    let mut opq_inst = empty_slots(opq_est);
-    resize_slots(inout opq_inst, 0);
-    let mut r#out = ChunkSeq::new[u64]();
-    if emit_wire {
-        r#out.reserve(inst_est *% ENC_OUT_WORDS_PER_INST);
-    }
-    Enc {
-        work: work_vectors(),
-        emit_wire,
-        r#out,
-        name_of,
-        name_syms,
-        type_of,
-        type_ids,
-        type_at,
-        type_words: ChunkSeq::new[u64](),
-        row_of: ChunkSeq::new[u32](),
-        row_count: 0,
-        row_words: ChunkSeq::new[u64](),
-        instances: ChunkSeq::new[u64](),
-        instance_args: ChunkSeq::new[u32](),
-        opq_map: map_new(OPAQUE_SLOTS),
-        opq_next: ChunkSeq::new[u32](),
-        opq_at: ChunkSeq::new[u64](),
-        opq_len: ChunkSeq::new[u64](),
-        opq_keys: ChunkSeq::new[u64](),
-        opq_inst,
-        opq_lit: ChunkSeq::new[u64](),
-        key: ChunkSeq::new[u64](),
-        handler_rows: ChunkSeq::new[u64](),
-        handler_rows_ready: false,
-    }
-}
-
 impl Enc {
     fn put(inout self.{r#out, emit_wire}, x: u64) {
         if self.emit_wire {
@@ -309,18 +251,13 @@ impl Enc {
     }
 
     fn name_index(inout self.{name_of, name_syms}, sym: u32) -> u64 {
-        let stored = (
-            match (self.name_of).try_get(widen_u64(sym)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let stored = u32_at(in self.name_of, w(sym));
         if stored != 0 {
-            return widen_u64(stored) -% 1;
+            return w(stored) -% 1;
         }
         let i = self.name_syms.len();
         self.name_syms.push(sym);
-        grow32(inout self.name_of, widen_u64(sym), wrapping_u32(((i) +% 1)));
+        grow32(inout self.name_of, w(sym), n32(inc(i)));
         i
     }
 
@@ -334,18 +271,13 @@ impl Enc {
         if opt == 0 {
             return 0;
         }
-        ((self.name_index(wrapping_u32(widen_u64(opt) -% 1))) +% 1)
+        inc(self.name_index(n32(w(opt) -% 1)))
     }
 
     fn ty_index(inout self, in t: Types, ty: u32) -> u64 {
-        let stored = (
-            match (self.type_of).try_get(widen_u64(ty)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let stored = u32_at(in self.type_of, w(ty));
         if stored != 0 {
-            return widen_u64(stored) -% 1;
+            return w(stored) -% 1;
         }
         let node = t.node(ty);
         let mut words = take_vector[u64](inout self.work.words);
@@ -381,7 +313,7 @@ impl Enc {
         self.type_ids.push(ty);
         self.type_at.push(self.type_words.len());
         self.type_words.extend(in words.as_slice());
-        grow32(inout self.type_of, widen_u64(ty), wrapping_u32(((i) +% 1)));
+        grow32(inout self.type_of, w(ty), n32(inc(i)));
         let answer = i;
         return_vector[u64](inout self.work.words, sink words);
         answer
@@ -404,50 +336,17 @@ impl Enc {
         let count = self.instances.len() / 4;
         for i in 0..count {
             let at = i *% 4;
-            if (
-                match (self.instances).try_get(at) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-                != widen_u64(label)
-                || (
-                    match (self.instances).try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-                    != widen_u64(name)
-                || (
-                    match (self.instances).try_get(((at) +% (2))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-                    != widen_u64(n)
+            if u64_at(in self.instances, at) != w(label)
+                || u64_at(in self.instances, inc(at)) != w(name)
+                || u64_at(in self.instances, add(at, 2)) != w(n)
             {
                 continue;
             }
-            let start = (
-                match (self.instances).try_get(((at) +% (3))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
+            let start = u64_at(in self.instances, add(at, 3));
             let mut same = true;
             for j in 0..w(n) {
-                if (
-                    match (self.instance_args).try_get(((start) +% (j))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-                    != (
-                        match (t.items).try_get(((widen_u64(a)) +% (j))) {
-                            Option::Some(val) => val,
-                            Option::None => 0
-                        }
-                    )
+                if u32_at(in self.instance_args, add(start, j))
+                    != u32_at(in t.items, add(w(a), j))
                 {
                     same = false;
                 }
@@ -456,19 +355,12 @@ impl Enc {
                 return i;
             }
         }
-        self.instances.push(widen_u64(label));
-        self.instances.push(widen_u64(name));
-        self.instances.push(widen_u64(n));
+        self.instances.push(w(label));
+        self.instances.push(w(name));
+        self.instances.push(w(n));
         self.instances.push(self.instance_args.len());
         for j in 0..w(n) {
-            self.instance_args.push(
-                (
-                    match (t.items).try_get(((widen_u64(a)) +% (j))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            self.instance_args.push(u32_at(in t.items, add(w(a), j)));
         }
         count
     }
@@ -478,65 +370,38 @@ impl Enc {
         in t: Types,
         row_id: u32,
     ) -> u64 {
-        let stored = (
-            match (self.row_of).try_get(widen_u64(row_id)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let stored = u32_at(in self.row_of, w(row_id));
         if stored != 0 {
-            return widen_u64(stored) -% 1;
+            return w(stored) -% 1;
         }
         let row = t.row(row_id);
-        self.row_words.push(widen_u64(row.n));
+        self.row_words.push(w(row.n));
         for e in 0..w(row.n) {
-            let eff = t.effect_at(((widen_u64(row.a)) +% (e)));
+            let eff = t.effect_at(add(w(row.a), e));
             let label = self.opt_name_index(eff.label);
             self.row_words.push(label);
             let name = self.name_index(eff.name);
             self.row_words.push(name);
-            self.row_words.push(widen_u64(eff.n));
+            self.row_words.push(w(eff.n));
             let instance = self.instance_index(in t, eff.label, eff.name, eff.a, eff.n);
             self.row_words.push(instance);
         }
         let tail = self.opt_name_index(row.tail);
         self.row_words.push(tail);
         let i = self.row_count;
-        self.row_count = ((i) +% 1);
-        grow32(inout self.row_of, widen_u64(row_id), wrapping_u32(((i) +% 1)));
+        self.row_count = inc(i);
+        grow32(inout self.row_of, w(row_id), n32(inc(i)));
         i
     }
 
     fn key_equals(in self, i: u64) -> bool {
-        let n = (
-            match (self.opq_len).try_get(i) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let n = u64_at(in self.opq_len, i);
         if n != self.key.len() {
             return false;
         }
-        let at = (
-            match (self.opq_at).try_get(i) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let at = u64_at(in self.opq_at, i);
         for k in 0..n {
-            if (
-                match (self.opq_keys).try_get(((at) +% (k))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-                != (
-                    match (self.key).try_get(k) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            {
+            if u64_at(in self.opq_keys, add(at, k)) != u64_at(in self.key, k) {
                 return false;
             }
         }
@@ -547,15 +412,7 @@ impl Enc {
     fn opaque(inout self) -> u64 {
         let mut hash = FNV_SEED;
         for k in 0..self.key.len() {
-            hash = fold(
-                hash,
-                (
-                    match (self.key).try_get(k) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                ),
-            );
+            hash = fold(hash, u64_at(in self.key, k));
         }
         let head = self.opq_map.get(hash);
         let mut at = head;
@@ -563,31 +420,19 @@ impl Enc {
             if at == NONE32 {
                 break;
             }
-            if self.key_equals(widen_u64(at)) {
-                return widen_u64(at);
+            if self.key_equals(w(at)) {
+                return w(at);
             }
-            at = (
-                match (self.opq_next).try_get(widen_u64(at)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
+            at = u32_at(in self.opq_next, w(at));
         }
         let i = self.opq_at.len();
         self.opq_at.push(self.opq_keys.len());
         self.opq_len.push(self.key.len());
         for k in 0..self.key.len() {
-            self.opq_keys.push(
-                (
-                    match (self.key).try_get(k) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            self.opq_keys.push(u64_at(in self.key, k));
         }
         self.opq_next.push(head);
-        self.opq_map.set(hash, wrapping_u32(i));
+        self.opq_map.set(hash, n32(i));
         push_slot(inout self.opq_inst);
         for k in 0..LIT_WORDS {
             self.opq_lit.push(0);
@@ -612,40 +457,14 @@ impl Enc {
 
     // `Enc::literal`: integers and booleans keep their words.
     fn literal(inout self.{emit_wire, r#out}, in p: Program, at: u64) {
-        let kind = (
-            match p.ops.try_get(at) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let kind = p.op(at);
         if kind == widen_u64(Lit::Int) {
             self.put(IL_INT);
-            self.put(
-                (
-                    match p.ops.try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
-            self.put(
-                (
-                    match p.ops.try_get(((at) +% (2))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            self.put(p.op(inc(at)));
+            self.put(p.op(add(at, 2)));
         } else if kind == widen_u64(Lit::Bool) {
             self.put(IL_BOOL);
-            self.put(
-                (
-                    match p.ops.try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            self.put(p.op(inc(at)));
             self.put(0);
         } else {
             self.put(IL_OTHER);
@@ -666,165 +485,69 @@ impl Enc {
     // The place-ir pattern at `at` in the inliner's form; returns the
     // offset after it.
     fn pattern(inout self, in p: Program, at: u64) -> u64 {
-        let kind = (
-            match p.ops.try_get(at) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
-        let body = ((at) +% (PAT_HEAD));
+        let kind = p.op(at);
+        let body = add(at, PAT_HEAD);
         let mut end = body;
         if kind == widen_u64(Pat::Wild) {
             self.put(IP_WILD);
         } else if kind == widen_u64(Pat::Bind) {
             self.put(IP_BIND);
-            self.name(wrapping_u32(
-                (
-                    match p.ops.try_get(body) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ));
-            end = ((body) +% 1);
+            self.name(n32(p.op(body)));
+            end = inc(body);
         } else if kind == widen_u64(Pat::Tuple) {
             self.put(IP_TUPLE);
-            let n = (
-                match p.ops.try_get(body) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
+            let n = p.op(body);
             self.put(n);
-            end = ((body) +% 1);
+            end = inc(body);
             for i in 0..n {
                 end = self.pattern(in p, end);
             }
         } else if kind == widen_u64(Pat::Constructor) {
             self.put(IP_CTOR);
-            self.name(wrapping_u32(
-                (
-                    match p.ops.try_get(body) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ));
-            self.put(
-                (
-                    match p.ops.try_get(((body) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
-            let n = (
-                match p.ops.try_get(((body) +% (2))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
+            self.name(n32(p.op(body)));
+            self.put(p.op(inc(body)));
+            let n = p.op(add(body, 2));
             self.put(n);
-            end = ((body) +% (3));
+            end = add(body, 3);
             for i in 0..n {
-                self.name(wrapping_u32(
-                    (
-                        match p.ops.try_get(end) {
-                            Option::Some(val) => val,
-                            Option::None => 0
-                        }
-                    )
-                ));
-                end = self.pattern(in p, ((end) +% 1));
+                self.name(n32(p.op(end)));
+                end = self.pattern(in p, inc(end));
             }
         } else if kind == widen_u64(Pat::Range) {
             self.put(IP_RANGE);
-            self.put(
-                (
-                    match p.ops.try_get(body) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
-            let last = self.pattern(in p, ((body) +% 1));
+            self.put(p.op(body));
+            let last = self.pattern(in p, inc(body));
             end = self.pattern(in p, last);
         } else {
             self.put(IP_LIT);
             self.literal(in p, body);
             let o = self.literal_opaque(in p, body);
             self.put(o);
-            end = ((body) +% (LIT_WORDS));
+            end = add(body, LIT_WORDS);
         }
-        self.put(
-            (
-                match p.ops.try_get(((at) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        self.put(
-            (
-                match p.ops.try_get(((at) +% (2))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        self.put(p.op(inc(at)));
+        self.put(p.op(add(at, 2)));
         end
     }
 
     // `Enc::args` of the place-ir arguments at `at`; returns the offset
     // after them.
     fn args(inout self.{emit_wire, name_of, name_syms, r#out}, in p: Program, at: u64) -> u64 {
-        let n = (
-            match p.ops.try_get(at) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let n = p.op(at);
         self.put(n);
-        let mut a = ((at) +% 1);
+        let mut a = inc(at);
         for k in 0..n {
-            self.put(
-                (
-                    match p.ops.try_get(((a) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
-            self.put(
-                (
-                    match p.ops.try_get(a) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
-            let root = (
-                match p.ops.try_get(((a) +% (2))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
+            self.put(p.op(inc(a)));
+            self.put(p.op(a));
+            let root = p.op(add(a, 2));
             if root == 0 {
                 self.put(0);
             } else {
                 self.put(1);
-                self.name(wrapping_u32(root -% 1));
-                self.path(
-                    in p,
-                    (
-                        match p.ops.try_get(((a) +% (3))) {
-                            Option::Some(val) => val,
-                            Option::None => 0
-                        }
-                    ),
-                );
+                self.name(n32(root -% 1));
+                self.path(in p, p.op(add(a, 3)));
             }
-            a = ((a) +% (ARG_WORDS));
+            a = add(a, ARG_WORDS);
         }
         a
     }
@@ -850,158 +573,48 @@ fn opaque_key(inout key: ChunkSeq[u64], in p: Program, inst: InstRow) {
     let a = inst.a;
     if op == Op::Const {
         for k in 0..LIT_WORDS {
-            key.push(
-                (
-                    match p.ops.try_get(((a) +% (k))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            key.push(p.op(add(a, k)));
         }
     } else if op == Op::Read {
-        key.push(
-            (
-                match p.ops.try_get(((a) +% (2))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let n = (
-            match p.ops.try_get(((a) +% (3))) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        key.push(p.op(add(a, 2)));
+        let n = p.op(add(a, 3));
         key.push(n);
         for j in 0..n {
-            let path = (
-                match p.ops.try_get(((((a) +% (4))) +% (j))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
+            let path = p.op(add(add(a, 4), j));
             let row = p.path(path);
             key.push(row.n);
             for k in 0..row.n {
-                key.push(widen_u64(p.path_name(path, k)));
+                key.push(w(p.path_name(path, k)));
             }
         }
     } else if op == Op::Write || op == Op::Project || op == Op::Exit {
-        key.push(
-            (
-                match p.ops.try_get(((a) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        key.push(p.op(inc(a)));
     } else if op == Op::Unary || op == Op::Binary {
-        key.push(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        key.push(p.op(a));
     } else if op == Op::Data {
-        key.push(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let n = (
-            match p.ops.try_get(((a) +% 1)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        key.push(p.op(a));
+        let n = p.op(inc(a));
         key.push(n);
         for j in 0..n {
-            key.push(
-                (
-                    match p.ops.try_get(((((a) +% (2))) +% (j *% 2))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            key.push(p.op(add(add(a, 2), j *% 2)));
         }
     } else if op == Op::Call {
-        let after = args_end(in p, ((a) +% 1));
-        let n = (
-            match p.ops.try_get(after) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let after = args_end(in p, inc(a));
+        let n = p.op(after);
         for k in 0..add(n, 2) {
-            key.push(
-                (
-                    match p.ops.try_get(((after) +% (k))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            key.push(p.op(add(after, k)));
         }
     } else if op == Op::Vector || op == Op::Seq || op == Op::Fip {
-        key.push(widen_u64(
-            p.pool_row(
-                (
-                    match p.ops.try_get(a) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            )
-                .label
-        ));
+        key.push(w(p.pool_row(p.op(a)).label));
     } else if op == Op::Tiled {
-        key.push(widen_u64(
-            p.pool_row(
-                (
-                    match p.ops.try_get(a) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            )
-                .label
-        ));
-        key.push(
-            (
-                match p.ops.try_get(args_end(in p, ((a) +% 1))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        key.push(w(p.pool_row(p.op(a)).label));
+        key.push(p.op(args_end(in p, inc(a))));
     } else if op == Op::Closure {
         for k in 0..inst.n {
-            key.push(
-                (
-                    match p.ops.try_get(((a) +% (k))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            key.push(p.op(add(a, k)));
         }
     } else if op == Op::Handle {
-        key.push(
-            (
-                match p.ops.try_get(((a) +% (2))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        key.push(p.op(add(a, 2)));
     }
 }
 
@@ -1122,7 +735,7 @@ fn instruction(
     i: u64,
 ) {
     let inst = p.inst(i);
-    e.put(widen_u64(inst.dest));
+    e.put(w(inst.dest));
     e.ty(in t, inst.ty);
     e.put(inst.s0);
     e.put(inst.s1);
@@ -1152,243 +765,66 @@ fn instruction(
         e.put(IO_LOOP);
     } else if op == Op::Read {
         e.put(IO_READ);
-        e.name(wrapping_u32(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        ));
-        e.path(
-            in p,
-            (
-                match p.ops.try_get(((a) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            ),
-        );
+        e.name(n32(p.op(a)));
+        e.path(in p, p.op(inc(a)));
     } else if op == Op::Bind {
         e.put(IO_BIND);
-        e.put(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let end = e.pattern(in p, ((a) +% 1));
+        e.put(p.op(a));
+        let end = e.pattern(in p, inc(a));
     } else if op == Op::Write {
         e.put(IO_WRITE);
-        e.put(
-            (
-                match p.ops.try_get(((a) +% (2))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let parts = place_parts(
-            inout names,
-            wrapping_u32(
-                (
-                    match p.ops.try_get(a) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ),
-        );
-        e.name(
-            (
-                match (parts).try_get(0) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        e.put(p.op(add(a, 2)));
+        let parts = place_parts(inout names, n32(p.op(a)));
+        e.name(u32_at(in parts, 0));
         e.put(parts.len() -% 1);
         for k in 1..parts.len() {
-            e.name(
-                (
-                    match (parts).try_get(k) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            e.name(u32_at(in parts, k));
         }
     } else if op == Op::Unary {
         e.put(IO_UNARY);
         e.put(
-            if names.spells(
-                wrapping_u32(
-                    (
-                        match p.ops.try_get(a) {
-                            Option::Some(val) => val,
-                            Option::None => 0
-                        }
-                    )
-                ),
-                in "!".as_bytes(),
-            ) {
+            if names.spells(n32(p.op(a)), in "!".as_bytes()) {
                 1
             } else {
                 0
             }
         );
-        e.put(
-            (
-                match p.ops.try_get(((a) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        e.put(p.op(inc(a)));
     } else if op == Op::Binary {
         e.put(IO_BINARY);
-        e.put(binary_code(
-            in names,
-            wrapping_u32(
-                (
-                    match p.ops.try_get(a) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ),
-        ));
-        e.put(
-            (
-                match p.ops.try_get(((a) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        e.put(
-            (
-                match p.ops.try_get(((a) +% (2))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        e.put(binary_code(in names, n32(p.op(a))));
+        e.put(p.op(inc(a)));
+        e.put(p.op(add(a, 2)));
     } else if op == Op::Index {
         e.put(IO_INDEX);
-        e.put(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        e.put(
-            (
-                match p.ops.try_get(((a) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        e.put(p.op(a));
+        e.put(p.op(inc(a)));
     } else if op == Op::Project {
         e.put(IO_PROJECT);
-        e.put(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        e.put(p.op(a));
     } else if op == Op::Try {
         e.put(IO_TRY);
-        e.put(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        e.put(p.op(a));
     } else if op == Op::Tuple {
         e.put(IO_TUPLE);
         put_values(inout e, in p, a);
     } else if op == Op::Vector {
         e.put(IO_VECTOR);
-        put_values(inout e, in p, ((a) +% 1));
+        put_values(inout e, in p, inc(a));
     } else if op == Op::Data {
         e.put(IO_DATA);
-        e.name(wrapping_u32(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        ));
-        let n = (
-            match p.ops.try_get(((a) +% 1)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        e.name(n32(p.op(a)));
+        let n = p.op(inc(a));
         e.put(n);
         for j in 0..n {
-            e.put(
-                (
-                    match p.ops.try_get(((((a) +% (3))) +% (j *% 2))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            e.put(p.op(add(add(a, 3), j *% 2)));
         }
     } else if op == Op::Call {
         e.put(IO_CALL);
-        e.name(wrapping_u32(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        ));
-        let after = args_end(in p, ((a) +% 1));
-        let types = (
-            match p.ops.try_get(after) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        )
-            != 0;
-        let capability = (
-            match p.ops.try_get(
-                (
-                    (after)
-                        +% (
-                            (
-                                (
-                                    (
-                                        match p.ops.try_get(after) {
-                                            Option::Some(val) => val,
-                                            Option::None => 0
-                                        }
-                                    )
-                                )
-                                    +% 1
-                            )
-                        )
-                )
-            ) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        )
-            != 0;
+        e.name(n32(p.op(a)));
+        let after = args_end(in p, inc(a));
+        let types = p.op(after) != 0;
+        let capability = p.op(add(after, inc(p.op(after)))) != 0;
         let mut call_flags: u64 = 0;
         if types {
             call_flags = CALL_TYPES;
@@ -1397,7 +833,7 @@ fn instruction(
             call_flags = call_flags | CALL_CAPABILITY;
         }
         e.put(call_flags);
-        let end = e.args(in p, ((a) +% 1));
+        let end = e.args(in p, inc(a));
     } else if op == Op::Tiled || op == Op::Seq || op == Op::Fip {
         e.put(
             if op == Op::Tiled {
@@ -1408,107 +844,35 @@ fn instruction(
                 IO_FIP
             }
         );
-        let end = e.args(in p, ((a) +% 1));
+        let end = e.args(in p, inc(a));
     } else if op == Op::Indirect {
         e.put(IO_INDIRECT);
-        e.put(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let end = e.args(in p, ((a) +% 1));
+        e.put(p.op(a));
+        let end = e.args(in p, inc(a));
     } else if op == Op::Exit {
         e.put(IO_EXIT);
-        e.name(wrapping_u32(
-            (
-                match p.ops.try_get(((a) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        ));
-        e.put(
-            (
-                match p.ops.try_get(a) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        e.name(n32(p.op(inc(a))));
+        e.put(p.op(a));
     } else if op == Op::Handle {
         e.put(IO_HANDLE);
-        let has = (
-            match p.ops.try_get(a) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let has = p.op(a);
         e.put(has);
-        e.put(
-            (
-                match p.ops.try_get(((a) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let pairs = (
-            match p.ops.try_get(((a) +% (3))) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        e.put(p.op(inc(a)));
+        let pairs = p.op(add(a, 3));
         e.put(pairs);
-        let mut at = ((a) +% (4));
+        let mut at = add(a, 4);
         for k in 0..pairs {
-            e.name(wrapping_u32(
-                (
-                    match p.ops.try_get(at) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ));
-            e.name(wrapping_u32(
-                (
-                    match p.ops.try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ));
-            at = ((at) +% (2));
+            e.name(n32(p.op(at)));
+            e.name(n32(p.op(inc(at))));
+            at = add(at, 2);
         }
-        let moves = (
-            match p.ops.try_get(at) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let moves = p.op(at);
         e.put(moves);
-        at = ((at) +% 1);
+        at = inc(at);
         for k in 0..moves {
-            e.name(wrapping_u32(
-                (
-                    match p.ops.try_get(at) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ));
-            e.path(
-                in p,
-                (
-                    match p.ops.try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                ),
-            );
-            at = ((at) +% (2));
+            e.name(n32(p.op(at)));
+            e.path(in p, p.op(inc(at)));
+            at = add(at, 2);
         }
         if !e.handler_rows_ready {
             e.handler_rows = nested_rows(in calls, ExprKind::Handle);
@@ -1524,33 +888,14 @@ fn instruction(
         );
         e.put(graphs.len());
         for k in 0..graphs.len() {
-            e.name(
-                (
-                    match (graphs).try_get(k) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            e.name(u32_at(in graphs, k));
         }
     } else if op == Op::ScopeEnd {
         e.put(IO_SCOPE_END);
-        let n = (
-            match p.ops.try_get(a) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let n = p.op(a);
         e.put(n);
         for k in 0..n {
-            e.name(wrapping_u32(
-                (
-                    match p.ops.try_get(((((a) +% 1)) +% (k))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ));
+            e.name(n32(p.op(add(inc(a), k))));
         }
     } else {
         e.put(IO_CLOSURE);
@@ -1561,63 +906,23 @@ fn terminator(inout e: Enc, in p: Program, b: BlockRow) {
     let at = b.ta;
     e.put(widen_u64(b.term));
     if b.term == Term::Return {
-        e.put(
-            (
-                match p.ops.try_get(at) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
+        e.put(p.op(at));
     } else if b.term == Term::Jump {
-        e.put(
-            (
-                match p.ops.try_get(at) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        put_values(inout e, in p, ((at) +% 1));
+        e.put(p.op(at));
+        put_values(inout e, in p, inc(at));
     } else if b.term == Term::Branch {
         for k in 0..3 {
-            e.put(
-                (
-                    match p.ops.try_get(((at) +% (k))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+            e.put(p.op(add(at, k)));
         }
     } else if b.term == Term::Match {
-        e.put(
-            (
-                match p.ops.try_get(at) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let n = (
-            match p.ops.try_get(((at) +% 1)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        e.put(p.op(at));
+        let n = p.op(inc(at));
         e.put(n);
-        let mut q = ((at) +% (2));
+        let mut q = add(at, 2);
         for k in 0..n {
             q = e.pattern(in p, q);
-            e.put(
-                (
-                    match p.ops.try_get(q) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
-            q = ((q) +% 1);
+            e.put(p.op(q));
+            q = inc(q);
         }
     }
 }
@@ -1640,86 +945,32 @@ copy struct Header {
 // header: np x (name, pass, k, k paths, type, start, end), result,
 // effects, nb x (name, mode), nc names, nv x (value, type), nl x (name, type)
 fn header(in p: Program, f: FnRow) -> Header {
-    let np = (
-        match p.ops.try_get(f.ha) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
-    let mut at = ((f.ha) +% 1);
+    let np = p.op(f.ha);
+    let mut at = inc(f.ha);
     for i in 0..np {
-        at = (
-            (at)
-                +% (
-                    (
-                        (PARAM_WORDS)
-                            +% (
-                                (
-                                    match p.ops.try_get(((at) +% (2))) {
-                                        Option::Some(val) => val,
-                                        Option::None => 0
-                                    }
-                                )
-                            )
-                    )
-                )
-        );
+        at = add(at, add(PARAM_WORDS, p.op(add(at, 2))));
     }
-    let result = wrapping_u32(
-        (
-            match p.ops.try_get(at) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        )
-    );
-    let effects = wrapping_u32(
-        (
-            match p.ops.try_get(((at) +% 1)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        )
-    );
-    let bounds = ((at) +% (2));
-    let nb = (
-        match p.ops.try_get(bounds) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
-    let caps = ((((bounds) +% 1)) +% (nb *% 2));
-    let nc = (
-        match p.ops.try_get(caps) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
-    let values = ((((caps) +% 1)) +% (nc));
-    let nv = (
-        match p.ops.try_get(values) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
-    let locals = ((((values) +% 1)) +% (nv *% 2));
+    let result = n32(p.op(at));
+    let effects = n32(p.op(inc(at)));
+    let bounds = add(at, 2);
+    let nb = p.op(bounds);
+    let caps = add(inc(bounds), nb *% 2);
+    let nc = p.op(caps);
+    let values = add(inc(caps), nc);
+    let nv = p.op(values);
+    let locals = add(inc(values), nv *% 2);
     Header {
-        params: ((f.ha) +% 1),
+        params: inc(f.ha),
         np,
         result,
         effects,
-        bounds: ((bounds) +% 1),
+        bounds: inc(bounds),
         nb,
         nc,
         values,
         nv,
-        locals: ((locals) +% 1),
-        nl: (
-            match p.ops.try_get(locals) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        ),
+        locals: inc(locals),
+        nl: p.op(locals),
     }
 }
 
@@ -1766,14 +1017,7 @@ fn function(
             flags = flags | W_GENERIC;
         }
     }
-    if (
-        match (calls.dyn_by_name).try_get(widen_u64(f.name)) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    )
-        != 0
-    {
+    if u32_at(in calls.dyn_by_name, w(f.name)) != 0 {
         flags = flags | W_DYN;
     }
     if has_slots(in p, f) {
@@ -1784,52 +1028,20 @@ fn function(
     }
     let mut bounds = bounds_new();
     for k in 0..h.nb {
-        let at = ((h.bounds) +% (k *% 2));
-        bounds.set(
-            wrapping_u32(
-                (
-                    match p.ops.try_get(at) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ),
-            wrapping_u8(
-                (
-                    match p.ops.try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ),
-        );
+        let at = add(h.bounds, k *% 2);
+        bounds.set(n32(p.op(at)), wrapping_u8(p.op(inc(at))));
     }
     let mut value_types = take_vector[u32](inout e.work.ids);
     for k in 0..h.nv {
-        let at = ((((h.values) +% 1)) +% (k *% 2));
-        let v = (
-            match p.ops.try_get(at) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let at = add(inc(h.values), k *% 2);
+        let v = p.op(at);
         loop {
             if value_types.len() > v {
                 break;
             }
             value_types.push(NONE32);
         }
-        let ok = value_types.try_set(
-            v,
-            wrapping_u32(
-                (
-                    match p.ops.try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ),
-        );
+        let ok = value_types.try_set(v, n32(p.op(inc(at))));
     }
     if borrowed_match(inout e.work, in t, in names, in wd, in p, fx, f, in value_types, in bounds) {
         flags = flags | W_BORROWED_MATCH;
@@ -1841,118 +1053,32 @@ fn function(
     e.put(h.np);
     let mut at = h.params;
     for k in 0..h.np {
-        e.name(wrapping_u32(
-            (
-                match p.ops.try_get(at) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        ));
-        e.put(
-            (
-                match p.ops.try_get(((at) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let projections = (
-            match p.ops.try_get(((at) +% (2))) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
-        e.ty(
-            in t,
-            wrapping_u32(
-                (
-                    match p.ops.try_get(((((at) +% (3))) +% (projections))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ),
-        );
-        at = ((at) +% (((PARAM_WORDS) +% (projections))));
+        e.name(n32(p.op(at)));
+        e.put(p.op(inc(at)));
+        let projections = p.op(add(at, 2));
+        e.ty(in t, n32(p.op(add(add(at, 3), projections))));
+        at = add(at, add(PARAM_WORDS, projections));
     }
     e.put(h.nb);
     for k in 0..h.nb {
-        e.name(wrapping_u32(
-            (
-                match p.ops.try_get(((h.bounds) +% (k *% 2))) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        ));
+        e.name(n32(p.op(add(h.bounds, k *% 2))));
     }
     e.put(h.nl);
     for k in 0..h.nl {
-        let at = ((h.locals) +% (k *% 2));
-        e.name(wrapping_u32(
-            (
-                match p.ops.try_get(at) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        ));
-        e.ty(
-            in t,
-            wrapping_u32(
-                (
-                    match p.ops.try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ),
-        );
+        let at = add(h.locals, k *% 2);
+        e.name(n32(p.op(at)));
+        e.ty(in t, n32(p.op(inc(at))));
     }
     e.put(h.nv);
     for k in 0..h.nv {
-        let at = ((((h.values) +% 1)) +% (k *% 2));
-        e.put(
-            (
-                match p.ops.try_get(at) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        e.ty(
-            in t,
-            wrapping_u32(
-                (
-                    match p.ops.try_get(((at) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ),
-        );
+        let at = add(inc(h.values), k *% 2);
+        e.put(p.op(at));
+        e.ty(in t, n32(p.op(inc(at))));
     }
     e.put(f.bc);
     for bi in 0..f.bc {
-        let b = p.block(((f.b0) +% (bi)));
-        let params = (
-            (b.ha)
-                +% (
-                    (
-                        (BLOCK_HEAD)
-                            +% (
-                                (
-                                    match p.ops.try_get(((b.ha) +% 1)) {
-                                        Option::Some(val) => val,
-                                        Option::None => 0
-                                    }
-                                )
-                                    *% 2
-                            )
-                    )
-                )
-        );
+        let b = p.block(add(f.b0, bi));
+        let params = add(b.ha, add(BLOCK_HEAD, p.op(inc(b.ha)) *% 2));
         put_values(inout e, in p, params);
         e.put(b.ic);
         for i in b.i0..add(b.i0, b.ic) {
@@ -1984,18 +1110,9 @@ fn mentions_any(in t: Types, ty: u32, in vars: Vars) -> bool {
     }
     let row = t.row(node.r2);
     for e in 0..w(row.n) {
-        let eff = t.effect_at(((widen_u64(row.a)) +% (e)));
+        let eff = t.effect_at(add(w(row.a), e));
         for j in 0..w(eff.n) {
-            if mentions_any(
-                in t,
-                (
-                    match (t.items).try_get(((widen_u64(eff.a)) +% (j))) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                ),
-                in vars,
-            ) {
+            if mentions_any(in t, u32_at(in t.items, add(w(eff.a), j)), in vars) {
                 return true;
             }
         }
@@ -2005,7 +1122,19 @@ fn mentions_any(in t: Types, ty: u32, in vars: Vars) -> bool {
 
 // Whether name `a` sorts before name `b` (`String`'s byte order).
 fn name_less(in names: Names, a: u32, b: u32) -> bool {
-    names.less(a, b)
+    let na = names.size(a);
+    let nb = names.size(b);
+    for i in 0..na {
+        if i >= nb {
+            return false;
+        }
+        let x = names.byte(a, i);
+        let y = names.byte(b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    na < nb
 }
 
 // A generic call site: (callee, span start, end).
@@ -2046,13 +1175,13 @@ fn sort_sites(in names: Names, inout sites: ChunkSeq[Site]) {
             if lo >= n {
                 break;
             }
-            let mid = if ((lo) +% (width)) < n {
-                ((lo) +% (width))
+            let mid = if add(lo, width) < n {
+                add(lo, width)
             } else {
                 n
             };
-            let hi = if ((mid) +% (width)) < n {
-                ((mid) +% (width))
+            let hi = if add(mid, width) < n {
+                add(mid, width)
             } else {
                 n
             };
@@ -2071,10 +1200,10 @@ fn sort_sites(in names: Names, inout sites: ChunkSeq[Site]) {
                         ))
                 {
                     merged.push(site_at(in sites.as_slice(), i));
-                    i = ((i) +% 1);
+                    i = inc(i);
                 } else {
                     merged.push(site_at(in sites.as_slice(), j));
-                    j = ((j) +% 1);
+                    j = inc(j);
                 }
             }
             lo = hi;
@@ -2099,30 +1228,17 @@ fn sites_section(
     for fi in 0..p.fn_count() {
         let f = p.function(fi);
         for bi in 0..f.bc {
-            let b = p.block(((f.b0) +% (bi)));
+            let b = p.block(add(f.b0, bi));
             for i in b.i0..add(b.i0, b.ic) {
                 let inst = p.inst(i);
                 if inst.op != Op::Call {
                     continue;
                 }
-                let callee = wrapping_u32(
-                    (
-                        match p.ops.try_get(inst.a) {
-                            Option::Some(val) => val,
-                            Option::None => 0
-                        }
-                    )
-                );
+                let callee = n32(p.op(inst.a));
                 let world_fn = calls.function(callee);
                 if world_fn == NONE32
                     || calls.fn_info(world_fn).generic_count == 0
-                    || (
-                        match fn_of.try_get(widen_u64(callee)) {
-                            Option::Some(val) => val,
-                            Option::None => 0
-                        }
-                    )
-                        == 0
+                    || u32_at(in fn_of, w(callee)) == 0
                 {
                     continue;
                 }
@@ -2135,28 +1251,10 @@ fn sites_section(
     for k in 0..sites.len() {
         let s = site_at(in sites.as_slice(), k);
         if k == 0 || site_less(in names, site_at(in sites.as_slice(), k -% 1), s) {
-            count = ((count) +% 1);
+            count = inc(count);
         }
     }
     e.put(count);
-    let mut gen_names = vars_new();
-    for k in 0..sites.len() {
-        let s = site_at(in sites.as_slice(), k);
-        if k != 0 && !site_less(in names, site_at(in sites.as_slice(), k -% 1), s) {
-            continue;
-        }
-        let info = calls.fn_info(calls.function(s.callee));
-        let row = calls.call_row(s.s0, s.s1);
-        if row.pair_count == 0 {
-            continue;
-        }
-        for g in 0..w(info.generic_count) {
-            let sym = calls.generic(((widen_u64(info.generic_start)) +% (g)));
-            gen_names.set(sym, 0);
-        }
-    }
-    let mut poly_types = take_vector[u64](inout t.work.words);
-    let mut poly_scanned: u64 = 0;
     for k in 0..sites.len() {
         let s = site_at(in sites.as_slice(), k);
         if k != 0 && !site_less(in names, site_at(in sites.as_slice(), k -% 1), s) {
@@ -2169,12 +1267,12 @@ fn sites_section(
         let row = calls.call_row(s.s0, s.s1);
         let mut vars = vars_new();
         for j in 0..w(row.pair_count) {
-            let at = ((widen_u64(row.pair_start)) +% (j));
+            let at = add(w(row.pair_start), j);
             vars.set(calls.pair_key(at), calls.pair_ty(at));
         }
         let mut complete = row.pair_count != 0;
         for g in 0..w(info.generic_count) {
-            if vars.get(calls.generic(((widen_u64(info.generic_start)) +% (g)))) == NONE32 {
+            if vars.get(calls.generic(add(w(info.generic_start), g))) == NONE32 {
                 complete = false;
             }
         }
@@ -2183,33 +1281,10 @@ fn sites_section(
             continue;
         }
         e.put(1);
-        let known = e.type_ids.len();
-        for ti in poly_scanned..known {
-            let ty = (
-                match e.type_ids.try_get(ti) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
-            if mentions_any(in t, ty, in gen_names) {
-                poly_types.push(ti);
-            }
-        }
-        poly_scanned = known;
         let mut pairs = take_vector[u64](inout t.work.words);
-        for pti in 0..poly_types.len() {
-            let ti = (
-                match poly_types.try_get(pti) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
-            let ty = (
-                match e.type_ids.try_get(ti) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            );
+        let known = e.type_ids.len();
+        for ti in 0..known {
+            let ty = u32_at(in e.type_ids, ti);
             if !mentions_any(in t, ty, in vars) {
                 continue;
             }
@@ -2224,24 +1299,13 @@ fn sites_section(
             e.put(pairs.len() / 2);
             e.r#out.extend(in pairs.as_slice());
         }
-        let callee = p.function(
-            widen_u64(
-                (
-                    match fn_of.try_get(widen_u64(s.callee)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            )
-                -% 1
-        );
+        let callee = p.function(w(u32_at(in fn_of, w(s.callee))) -% 1);
         let effects = t.node(header(in p, callee).effects).r2;
         let substituted = substitute_row(inout t, effects, in vars);
         let r = e.row_index(in t, substituted);
         e.put(r);
         return_vector[u64](inout t.work.words, sink pairs);
     }
-    return_vector[u64](inout t.work.words, sink poly_types);
 }
 
 fn push_word(inout bytes: ChunkSeq[u8], x: u64) {
@@ -2290,21 +1354,8 @@ fn encode(
     // Facts may intern names (layout's tuple field names), which the name
     // table never holds. Apply still needs those interning side effects.
     let mut facts = take_vector[u64](inout t.work.words);
-    let mut fn_cache = ChunkSeq::new[u8]();
     for k in 0..e.type_ids.len() {
-        let fact = type_facts_with(
-            inout t,
-            inout names,
-            in wd,
-            inout ls,
-            (
-                match e.type_ids.try_get(k) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            ),
-            inout fn_cache,
-        );
+        let fact = type_facts(inout t, inout names, in wd, inout ls, u32_at(in e.type_ids, k));
         if e.emit_wire {
             facts.push(fact);
         }
@@ -2312,132 +1363,46 @@ fn encode(
     if !e.emit_wire {
         return ChunkSeq::new[u8]();
     }
-    let mut name_bytes: u64 = WORD_BYTES;
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_word(inout bytes, e.name_syms.len());
     for k in 0..e.name_syms.len() {
-        let n = names.size(
-            (
-                match e.name_syms.try_get(k) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
-        );
-        let rem = n % WORD_BYTES;
-        let padded = if rem == 0 {
-            n
-        } else {
-            ((n) +% (WORD_BYTES -% rem))
-        };
-        name_bytes = ((name_bytes) +% (((WORD_BYTES) +% (padded))));
-    }
-    let rest_words = ((((((((e.type_ids.len()) +% 1)) +% (e.type_words.len())))
-        +% (((e.row_words.len()) +% 1))))
-        +% (((2) +% (e.r#out.len()))));
-    let mut bytes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](
-        ((name_bytes) +% (rest_words *% WORD_BYTES))
-    );
-    push_word_le(inout bytes, e.name_syms.len());
-    for k in 0..e.name_syms.len() {
-        let sym = (
-            match e.name_syms.try_get(k) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
+        let sym = u32_at(in e.name_syms, k);
         let n = names.size(sym);
-        push_word_le(inout bytes, n);
-        let before = bytes.len();
-        names.write(sym, inout bytes);
-        let wrote = bytes.len() -% before;
-        let rem = wrote % WORD_BYTES;
-        if rem != 0 {
-            for _ in 0..(WORD_BYTES -% rem) {
-                bytes.push(0);
+        push_word(inout bytes, n);
+        for i in 0..n {
+            bytes.push(names.byte(sym, i));
+        }
+        loop {
+            if bytes.len() % WORD_BYTES == 0 {
+                break;
             }
+            bytes.push(0);
         }
     }
-    let mut pos = bytes.len();
-    bytes.resize(((pos) +% (rest_words *% WORD_BYTES)), 0);
-    let _ok0 = bytes.try_write_u64_le(pos, e.type_ids.len());
-    pos = ((pos) +% (WORD_BYTES));
+    push_word(inout bytes, e.type_ids.len());
     for k in 0..e.type_ids.len() {
-        let _ok1 = bytes.try_write_u64_le(
-            pos,
-            (
-                match facts.try_get(k) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            ),
-        );
-        pos = ((pos) +% (WORD_BYTES));
-        let start = (
-            match e.type_at.try_get(k) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
-        let end = if ((k) +% 1) < e.type_at.len() {
-            (
-                match e.type_at.try_get(((k) +% 1)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            )
+        push_word(inout bytes, u64_at(in facts, k));
+        let start = u64_at(in e.type_at, k);
+        let end = if inc(k) < e.type_at.len() {
+            u64_at(in e.type_at, inc(k))
         } else {
             e.type_words.len()
         };
         for j in start..end {
-            let _ok2 = bytes.try_write_u64_le(
-                pos,
-                (
-                    match e.type_words.try_get(j) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                ),
-            );
-            pos = ((pos) +% (WORD_BYTES));
+            push_word(inout bytes, u64_at(in e.type_words, j));
         }
     }
-    let _ok3 = bytes.try_write_u64_le(pos, e.row_count);
-    pos = ((pos) +% (WORD_BYTES));
+    push_word(inout bytes, e.row_count);
     for k in 0..e.row_words.len() {
-        let _ok4 = bytes.try_write_u64_le(
-            pos,
-            (
-                match e.row_words.try_get(k) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            ),
-        );
-        pos = ((pos) +% (WORD_BYTES));
+        push_word(inout bytes, u64_at(in e.row_words, k));
     }
-    let _ok5 = bytes.try_write_u64_le(pos, unit);
-    pos = ((pos) +% (WORD_BYTES));
-    let _ok6 = bytes.try_write_u64_le(pos, bind);
-    pos = ((pos) +% (WORD_BYTES));
+    push_word(inout bytes, unit);
+    push_word(inout bytes, bind);
     for k in 0..e.r#out.len() {
-        let _ok7 = bytes.try_write_u64_le(
-            pos,
-            (
-                match e.r#out.try_get(k) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-            ),
-        );
-        pos = ((pos) +% (WORD_BYTES));
+        push_word(inout bytes, u64_at(in e.r#out, k));
     }
     return_vector[u64](inout t.work.words, sink facts);
     bytes
-}
-
-fn push_word_le(inout bytes: ChunkSeq[u8], x: u64) {
-    let at = bytes.len();
-    bytes.resize(add(at, WORD_BYTES), 0);
-    let _ok = bytes.try_write_u64_le(at, x);
 }
 
 // ----- reading the inlined program back ------------------------------------------------
@@ -2519,35 +1484,17 @@ fn read_path(
 // The literal of `lit` opaque `o`, as place-ir literal words.
 fn put_literal(inout p.{ops, tags}: Program, in e: Enc, o: u64) {
     let at = o *% LIT_WORDS;
-    let kind = (
-        match e.opq_lit.try_get(at) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
+    let kind = u64_at(in e.opq_lit, at);
     p.put(kind, Tag::Raw);
     p.put(
-        (
-            match e.opq_lit.try_get(((at) +% 1)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        ),
+        u64_at(in e.opq_lit, inc(at)),
         if kind == widen_u64(Lit::String) {
             Tag::Name
         } else {
             Tag::Raw
         },
     );
-    p.put(
-        (
-            match e.opq_lit.try_get(((at) +% (2))) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        ),
-        Tag::Raw,
-    );
+    p.put(u64_at(in e.opq_lit, add(at, 2)), Tag::Raw);
 }
 
 // An output pattern (kind, parts, span) as a place-ir pattern (kind, span,
@@ -2638,8 +1585,6 @@ fn copy_ops(inout p: Program, at: u64, n: u64) {
     }
 }
 
-const DOT_BYTE: u8 = 46;
-
 // One output instruction as a new place-ir row.
 fn read_instruction(
     inout p: Program,
@@ -2656,95 +1601,62 @@ fn read_instruction(
     let flags = rd.next(in words);
     let o = rd.next(in words);
     let tag = rd.next(in words);
+    let template = p.inst(slot_row(in e.opq_inst, o).unwrap_or(0));
+    let ta = template.a;
     let a = p.ops.len();
     let mut op = Op::Closure;
     if tag == IO_CONST {
         op = Op::Const;
         rd.skip(LIT_WORDS);
         put_literal(inout p, in e, o);
+    } else if tag == IO_UNIT {
+        op = Op::Unit;
+    } else if tag == IO_LOOP {
+        op = Op::Loop;
     } else if tag == IO_READ {
         op = Op::Read;
         p.put(w(back.sym(rd.next(in words))), Tag::Name);
         let path = read_path(inout p, inout rd, in words, in back);
         p.put(path, Tag::Path);
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         let projections = p.op(add(ta, 3));
         copy_ops(inout p, add(ta, 2), add(2, projections));
     } else if tag == IO_BIND {
         op = Op::Bind;
         p.put(rd.next(in words), Tag::Value);
         read_pattern(inout p, inout rd, in words, in back, in e);
-    } else if tag == IO_CALL {
-        op = Op::Call;
-        p.put(w(back.sym(rd.next(in words))), Tag::Name);
-        rd.skip(1);
-        read_args(inout p, inout rd, in words, in back);
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
-        let after = args_end(in p, inc(ta));
-        let types = p.op(after);
-        copy_ops(inout p, after, add(types, 2));
-    } else if tag == IO_PROJECT {
-        op = Op::Project;
-        p.put(rd.next(in words), Tag::Value);
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
-        copy_ops(inout p, inc(ta), 1);
-    } else if tag == IO_SEQ || tag == IO_FIP {
-        op = if tag == IO_SEQ { Op::Seq } else { Op::Fip };
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
-        copy_ops(inout p, ta, 1);
-        read_args(inout p, inout rd, in words, in back);
-    } else if tag == IO_BINARY {
-        op = Op::Binary;
-        rd.skip(1);
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
-        copy_ops(inout p, ta, 1);
-        p.put(rd.next(in words), Tag::Value);
-        p.put(rd.next(in words), Tag::Value);
-    } else if tag == IO_DATA {
-        op = Op::Data;
-        rd.skip(1);
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
-        copy_ops(inout p, ta, 1);
-        let n = rd.next(in words);
-        p.put(n, Tag::Raw);
-        for k in 0..n {
-            copy_ops(inout p, add(add(ta, 2), k *% 2), 1);
-            p.put(rd.next(in words), Tag::Value);
-        }
     } else if tag == IO_WRITE {
         op = Op::Write;
         let value = rd.next(in words);
+        let mut place: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let root = back.sym(rd.next(in words));
+        names.write(root, inout place);
         let n = rd.next(in words);
-        if n == 0 {
-            p.put(w(root), Tag::Name);
-        } else {
-            let mut place = take_vector[u8](inout rd.work.bytes);
-            names.write(root, inout place);
-            for k in 0..n {
-                place.push(DOT_BYTE);
-                names.write(back.sym(rd.next(in words)), inout place);
-            }
-            p.put(w(names.intern(in place.as_slice())), Tag::Name);
-            return_vector[u8](inout rd.work.bytes, sink place);
+        for k in 0..n {
+            place.push(46);
+            names.write(back.sym(rd.next(in words)), inout place);
         }
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
+        p.put(w(names.intern(in place.as_slice())), Tag::Name);
         copy_ops(inout p, inc(ta), 1);
         p.put(value, Tag::Value);
     } else if tag == IO_UNARY {
         op = Op::Unary;
         rd.skip(1);
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         p.put(rd.next(in words), Tag::Value);
-    } else if tag == IO_UNIT {
-        op = Op::Unit;
-    } else if tag == IO_LOOP {
-        op = Op::Loop;
+    } else if tag == IO_BINARY {
+        op = Op::Binary;
+        rd.skip(1);
+        copy_ops(inout p, ta, 1);
+        p.put(rd.next(in words), Tag::Value);
+        p.put(rd.next(in words), Tag::Value);
     } else if tag == IO_INDEX {
         op = Op::Index;
         p.put(rd.next(in words), Tag::Value);
         p.put(rd.next(in words), Tag::Value);
+    } else if tag == IO_PROJECT {
+        op = Op::Project;
+        p.put(rd.next(in words), Tag::Value);
+        copy_ops(inout p, inc(ta), 1);
     } else if tag == IO_TRY {
         op = Op::Try;
         p.put(rd.next(in words), Tag::Value);
@@ -2753,16 +1665,36 @@ fn read_instruction(
         read_values(inout p, inout rd, in words);
     } else if tag == IO_VECTOR {
         op = Op::Vector;
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         read_values(inout p, inout rd, in words);
+    } else if tag == IO_DATA {
+        op = Op::Data;
+        rd.skip(1);
+        copy_ops(inout p, ta, 1);
+        let n = rd.next(in words);
+        p.put(n, Tag::Raw);
+        for k in 0..n {
+            copy_ops(inout p, add(add(ta, 2), k *% 2), 1);
+            p.put(rd.next(in words), Tag::Value);
+        }
+    } else if tag == IO_CALL {
+        op = Op::Call;
+        p.put(w(back.sym(rd.next(in words))), Tag::Name);
+        rd.skip(1);
+        read_args(inout p, inout rd, in words, in back);
+        let after = args_end(in p, inc(ta));
+        let types = p.op(after);
+        copy_ops(inout p, after, add(types, 2));
     } else if tag == IO_TILED {
         op = Op::Tiled;
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         read_args(inout p, inout rd, in words, in back);
         let capability = args_end(in p, inc(ta));
         copy_ops(inout p, capability, 1);
+    } else if tag == IO_SEQ || tag == IO_FIP {
+        op = if tag == IO_SEQ { Op::Seq } else { Op::Fip };
+        copy_ops(inout p, ta, 1);
+        read_args(inout p, inout rd, in words, in back);
     } else if tag == IO_INDIRECT {
         op = Op::Indirect;
         p.put(rd.next(in words), Tag::Value);
@@ -2776,7 +1708,6 @@ fn read_instruction(
         op = Op::Handle;
         p.put(rd.next(in words), Tag::Raw);
         p.put(rd.next(in words), Tag::Value);
-        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, add(ta, 2), 1);
         let pairs = rd.next(in words);
         p.put(pairs, Tag::Raw);
@@ -2802,8 +1733,7 @@ fn read_instruction(
     } else {
         // The inliner inlines no function that has a closure, so its operands
         // stand.
-        let template = p.inst(template_row(in e.opq_inst, o));
-        copy_ops(inout p, template.a, template.n);
+        copy_ops(inout p, ta, template.n);
     }
     p.insts.push(InstRow {
         dest: n32(dest),
@@ -2855,32 +1785,26 @@ fn read_terminator(
 }
 
 // A stable merge sort of local positions `order` by name.
-fn sort_by_name(
-    in names: Names,
-    in keys: ChunkSeq[u32],
-    inout order: ChunkSeq[u64],
-    inout scratch: ChunkSeq[u64],
-) {
+fn sort_by_name(in names: Names, in keys: ChunkSeq[u32], inout order: ChunkSeq[u64]) {
     let n = order.len();
     let mut width: u64 = 1;
     loop {
         if width >= n {
             break;
         }
-        scratch.clear();
-        scratch.reserve(n);
+        let mut merged: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
         let mut lo: u64 = 0;
         loop {
             if lo >= n {
                 break;
             }
-            let mid = if ((lo) +% (width)) < n {
-                ((lo) +% (width))
+            let mid = if add(lo, width) < n {
+                add(lo, width)
             } else {
                 n
             };
-            let hi = if ((mid) +% (width)) < n {
-                ((mid) +% (width))
+            let hi = if add(mid, width) < n {
+                add(mid, width)
             } else {
                 n
             };
@@ -2891,66 +1815,23 @@ fn sort_by_name(
                     break;
                 }
                 let take_left = j >= hi
-                    || (
-                        i < mid
-                            && !name_less(
-                                in names,
-                                (
-                                    match (keys).try_get(
-                                        (
-                                            match (order).try_get(j) {
-                                                Option::Some(val) => val,
-                                                Option::None => 0
-                                            }
-                                        )
-                                    )
-                                    {
-                                        Option::Some(val) => val,
-                                        Option::None => 0
-                                    }
-                                ),
-                                (
-                                    match (keys).try_get(
-                                        (
-                                            match (order).try_get(i) {
-                                                Option::Some(val) => val,
-                                                Option::None => 0
-                                            }
-                                        )
-                                    )
-                                    {
-                                        Option::Some(val) => val,
-                                        Option::None => 0
-                                    }
-                                ),
-                            )
-                    );
+                    || (i < mid
+                        && !name_less(
+                            in names,
+                            u32_at(in keys, u64_at(in order, j)),
+                            u32_at(in keys, u64_at(in order, i)),
+                        ));
                 if take_left {
-                    scratch.push(
-                        (
-                            match (order).try_get(i) {
-                                Option::Some(val) => val,
-                                Option::None => 0
-                            }
-                        )
-                    );
-                    i = ((i) +% 1);
+                    merged.push(u64_at(in order, i));
+                    i = inc(i);
                 } else {
-                    scratch.push(
-                        (
-                            match (order).try_get(j) {
-                                Option::Some(val) => val,
-                                Option::None => 0
-                            }
-                        )
-                    );
-                    j = ((j) +% 1);
+                    merged.push(u64_at(in order, j));
+                    j = inc(j);
                 }
             }
             lo = hi;
         }
-        order.clear();
-        order.extend(in scratch.as_slice());
+        order = merged;
         width = width *% 2;
     }
 }
@@ -2973,15 +1854,8 @@ fn read_function(
     let mut local_names = take_vector[u32](inout rd.work.ids);
     let mut local_types = take_vector[u32](inout rd.work.ids);
     let nl = rd.next(in words);
-    let mut strictly_sorted = true;
-    let mut prev_sym: u32 = 0;
     for k in 0..nl {
-        let sym = back.sym(rd.next(in words));
-        if k != 0 && !name_less(in names, prev_sym, sym) {
-            strictly_sorted = false;
-        }
-        prev_sym = sym;
-        local_names.push(sym);
+        local_names.push(back.sym(rd.next(in words)));
         local_types.push(u32_at(in e.type_ids, rd.next(in words)));
     }
     let ha = p.ops.len();
@@ -2992,38 +1866,26 @@ fn read_function(
         p.put(rd.next(in words), Tag::Value);
         p.put(w(u32_at(in e.type_ids, rd.next(in words))), Tag::Type);
     }
-    if nl <= 1 || strictly_sorted {
-        p.put(nl, Tag::Raw);
-        for k in 0..nl {
-            p.put(w(u32_at(in local_names, k)), Tag::Name);
-            p.put(w(u32_at(in local_types, k)), Tag::Type);
+    let mut order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](nl);
+    for k in 0..nl {
+        order.push(k);
+    }
+    sort_by_name(in names, in local_names, inout order);
+    let mut kept = take_vector[u64](inout rd.work.words);
+    for k in 0..nl {
+        let here = u64_at(in order, k);
+        if inc(k) < nl
+            && u32_at(in local_names, u64_at(in order, inc(k))) == u32_at(in local_names, here)
+        {
+            continue;
         }
-    } else {
-        let mut order = take_vector[u64](inout rd.work.words);
-        for k in 0..nl {
-            order.push(k);
-        }
-        let mut scratch = take_vector[u64](inout rd.work.words);
-        sort_by_name(in names, in local_names, inout order, inout scratch);
-        return_vector[u64](inout rd.work.words, sink scratch);
-        let mut kept = take_vector[u64](inout rd.work.words);
-        for k in 0..nl {
-            let here = u64_at(in order, k);
-            if inc(k) < nl
-                && u32_at(in local_names, u64_at(in order, inc(k))) == u32_at(in local_names, here)
-            {
-                continue;
-            }
-            kept.push(here);
-        }
-        p.put(kept.len(), Tag::Raw);
-        for k in 0..kept.len() {
-            let at = u64_at(in kept, k);
-            p.put(w(u32_at(in local_names, at)), Tag::Name);
-            p.put(w(u32_at(in local_types, at)), Tag::Type);
-        }
-        return_vector[u64](inout rd.work.words, sink kept);
-        return_vector[u64](inout rd.work.words, sink order);
+        kept.push(here);
+    }
+    p.put(kept.len(), Tag::Raw);
+    for k in 0..kept.len() {
+        let at = u64_at(in kept, k);
+        p.put(w(u32_at(in local_names, at)), Tag::Name);
+        p.put(w(u32_at(in local_types, at)), Tag::Type);
     }
     let hn = p.ops.len() -% ha;
     let b0 = p.blocks.len();
@@ -3045,6 +1907,7 @@ fn read_function(
         p.blocks.push(BlockRow { ha: bha, hn: bhn, i0, ic: ni, term, ta, tn: p.ops.len() -% ta });
     }
     let ok = p.fns.try_set(fi, FnRow { name: f.name, ha, hn, b0, bc: nb, ta: f.ta, tn: f.tn });
+    return_vector[u64](inout rd.work.words, sink kept);
     return_vector[u32](inout rd.work.ids, sink local_types);
     return_vector[u32](inout rd.work.ids, sink local_names);
 }
@@ -3074,90 +1937,45 @@ fn record_copies(
     in words: ChunkSeq[u64],
     inout rows: ChunkSeq[u8],
 ) -> bool {
-    let len = (
-        match (words).try_get(0) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
+    let len = u64_at(in words, 0);
     if len <= REPORT_COUNTERS || len >= words.len() || rows.try_get(0).is_some() {
         return false;
     }
-    let end = ((len) +% 1);
-    let sites = (
-        match (words).try_get(((REPORT_SITES) +% 1)) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
-    let mut pos = ((REPORT_COUNTERS) +% 1);
-    let callees = (
-        match (words).try_get(pos) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
-    pos = ((pos) +% 1);
+    let end = inc(len);
+    let sites = u64_at(in words, inc(REPORT_SITES));
+    let mut pos = inc(REPORT_COUNTERS);
+    let callees = u64_at(in words, pos);
+    pos = inc(pos);
     if callees > (end -% pos) / REPORT_CALLEE_WORDS {
         return false;
     }
-    pos = ((pos) +% (callees *% REPORT_CALLEE_WORDS));
+    pos = add(pos, callees *% REPORT_CALLEE_WORDS);
     if pos >= end {
         return false;
     }
-    let count = (
-        match (words).try_get(pos) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    );
-    pos = ((pos) +% 1);
+    let count = u64_at(in words, pos);
+    pos = inc(pos);
     if (count == 0) != (sites == 0) || count > sites {
         return false;
     }
     push_word(inout rows, count);
     for i in 0..count {
         if end -% pos < REPORT_CALLER_WORDS
-            || !report_name(
-                in e,
-                in names,
-                (
-                    match (words).try_get(pos) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                ),
-                inout rows,
-            )
+            || !report_name(in e, in names, u64_at(in words, pos), inout rows)
         {
             return false;
         }
-        let members = (
-            match (words).try_get(((pos) +% 1)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
-        pos = ((pos) +% (REPORT_CALLER_WORDS));
+        let members = u64_at(in words, inc(pos));
+        pos = add(pos, REPORT_CALLER_WORDS);
         if members == 0 || members > end -% pos {
             return false;
         }
         push_word(inout rows, members);
         for j in 0..members {
-            if !report_name(
-                in e,
-                in names,
-                (
-                    match (words).try_get(pos) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                ),
-                inout rows,
-            ) {
+            if !report_name(in e, in names, u64_at(in words, pos), inout rows) {
                 return false;
             }
-            pos = ((pos) +% 1);
+            pos = inc(pos);
         }
     }
     true
@@ -3196,13 +2014,14 @@ pub fn inline_program_observed(
     observe: bool,
     inout copies: ChunkSeq[u8],
 ) -> bool {
-    let mut e = enc_new_for(true, in p, in t, in names);
+    let mut e = enc_new(true);
     let bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
     let words = inline_for_program_words(in bytes.as_slice());
     if observe && !record_copies(in e, in names, in words, inout copies) {
         return false;
     }
-    inline_apply_words(inout p, inout names, in e, in words.as_slice())
+    let word_bytes = words_as_bytes(in words);
+    inline_apply(inout p, inout names, in e, in word_bytes.as_slice())
 }
 
 // `inline_program`'s first step alone: the inliner's input for `p`, as
@@ -3216,7 +2035,7 @@ pub fn inline_input_bytes(
     in wd: World,
     in calls: Calls,
 ) -> ChunkSeq[u8] {
-    let mut e = enc_new_for(true, in p, in t, in names);
+    let mut e = enc_new(true);
     encode(inout e, inout names, inout t, in wd, in p, in calls)
 }
 
@@ -3231,825 +2050,21 @@ pub fn inline_program_from_words(
     in calls: Calls,
     in words: ChunkSeq[u64],
 ) -> bool {
-    let mut e = enc_new_for(true, in p, in t, in names);
+    let mut e = enc_new(true);
     let _bytes = encode(inout e, inout names, inout t, in wd, in p, in calls);
-    inline_apply_words(inout p, inout names, in e, in words.as_slice())
+    let word_bytes = words_as_bytes(in words);
+    inline_apply(inout p, inout names, in e, in word_bytes.as_slice())
 }
 
-struct RdWords {
-    work: WorkVectors,
-    at: u64,
-}
-
-impl RdWords {
-    fn next(inout self.{at}, in words: Slice[u64]) -> u64 {
-        let x = match words.try_get(self.at) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        self.at = (self.at +% 1);
-        x
+// The inliner's words as little-endian bytes, which `inline_apply` reads
+// (a compiler-sized program's words come from a file as bytes, #2931).
+fn words_as_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.resize(words.len() *% WORD_BYTES, 0);
+    for i in 0..words.len() {
+        let _ok = r#out.try_write_u64_le(i *% WORD_BYTES, u64_at(in words, i));
     }
-
-    fn skip(inout self.{at}, n: u64) {
-        self.at = ((self.at) +% (n));
-    }
-}
-
-fn read_names_w(inout rd.{at}: RdWords, in words: Slice[u64], inout names: Names) -> ChunkSeq[u32] {
-    let count = rd.next(in words);
-    let mut syms: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](count);
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for k in 0..count {
-        let len = rd.next(in words);
-        text.clear();
-        let mut word: u64 = 0;
-        for i in 0..len {
-            if i % WORD_BYTES == 0 {
-                word = rd.next(in words);
-            }
-            let shift = (i % WORD_BYTES) *% BYTE_BITS;
-            text.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(shift)) & BYTE_MASK));
-        }
-        syms.push(names.intern(in text.as_slice()));
-    }
-    syms
-}
-
-fn read_path_w(
-    inout p: Program,
-    inout rd.{at, work.ids}: RdWords,
-    in words: Slice[u64],
-    in back: Back,
-) -> u64 {
-    let n = rd.next(in words);
-    if n == 0 && p.path_count() != 0 && p.path(EMPTY_PATH).n == 0 {
-        return EMPTY_PATH;
-    }
-    let mut parts = take_vector[u32](inout rd.work.ids);
-    for k in 0..n {
-        parts.push(back.sym(rd.next(in words)));
-    }
-    let answer = p.add_path(in parts);
-    return_vector[u32](inout rd.work.ids, sink parts);
-    answer
-}
-
-fn read_pattern_w(
-    inout p: Program,
-    inout rd: RdWords,
-    in words: Slice[u64],
-    in back: Back,
-    in e: Enc,
-) {
-    let kind = rd.next(in words);
-    let at = p.ops.len();
-    let mut pk: u8 = Pat::Literal;
-    if kind == IP_WILD {
-        pk = Pat::Wild;
-    } else if kind == IP_BIND {
-        pk = Pat::Bind;
-    } else if kind == IP_TUPLE {
-        pk = Pat::Tuple;
-    } else if kind == IP_CTOR {
-        pk = Pat::Constructor;
-    } else if kind == IP_RANGE {
-        pk = Pat::Range;
-    }
-    put_op(inout p.ops, inout p.tags, widen_u64(pk), Tag::Raw);
-    put_op(inout p.ops, inout p.tags, 0, Tag::Raw);
-    put_op(inout p.ops, inout p.tags, 0, Tag::Raw);
-    if kind == IP_BIND {
-        put_op(inout p.ops, inout p.tags, widen_u64(back.sym(rd.next(in words))), Tag::Name);
-    } else if kind == IP_TUPLE {
-        let n = rd.next(in words);
-        put_op(inout p.ops, inout p.tags, n, Tag::Raw);
-        for k in 0..n {
-            read_pattern_w(inout p, inout rd, in words, in back, in e);
-        }
-    } else if kind == IP_CTOR {
-        put_op(inout p.ops, inout p.tags, widen_u64(back.sym(rd.next(in words))), Tag::Name);
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Raw);
-        let n = rd.next(in words);
-        put_op(inout p.ops, inout p.tags, n, Tag::Raw);
-        for k in 0..n {
-            put_op(inout p.ops, inout p.tags, widen_u64(back.sym(rd.next(in words))), Tag::Name);
-            read_pattern_w(inout p, inout rd, in words, in back, in e);
-        }
-    } else if kind == IP_RANGE {
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Raw);
-        read_pattern_w(inout p, inout rd, in words, in back, in e);
-        read_pattern_w(inout p, inout rd, in words, in back, in e);
-    } else if kind == IP_LIT {
-        rd.skip(LIT_WORDS);
-        let o = rd.next(in words);
-        put_literal(inout p, in e, o);
-    }
-    set64(inout p.ops, (at +% 1), rd.next(in words));
-    set64(inout p.ops, ((at) +% (2)), rd.next(in words));
-}
-
-fn read_args_w(
-    inout p: Program,
-    inout rd.{at, work.ids}: RdWords,
-    in words: Slice[u64],
-    in back: Back,
-    in back_syms: Slice[u32],
-) {
-    let n = rd.next(in words);
-    put_op(inout p.ops, inout p.tags, n, Tag::Raw);
-    for k in 0..n {
-        let value = rd.next(in words);
-        let pass = rd.next(in words);
-        put_op(inout p.ops, inout p.tags, pass, Tag::Raw);
-        put_op(inout p.ops, inout p.tags, value, Tag::Value);
-        if rd.next(in words) == 0 {
-            put_op(inout p.ops, inout p.tags, 0, Tag::OptName);
-            put_op(inout p.ops, inout p.tags, 0, Tag::Path);
-        } else {
-            put_op(
-                inout p.ops,
-                inout p.tags,
-                (
-                    (
-                        widen_u64(match back_syms.try_get(rd.next(in words)) {
-                            Option::Some(val) => val,
-                            Option::None => 0
-                        })
-                    )
-                        +% 1
-                ),
-                Tag::OptName,
-            );
-            let path = read_path_w(inout p, inout rd, in words, in back);
-            put_op(inout p.ops, inout p.tags, path, Tag::Path);
-        }
-    }
-}
-
-fn read_values_w(inout p.{ops, tags}: Program, inout rd.{at}: RdWords, in words: Slice[u64]) {
-    let n = rd.next(in words);
-    put_op(inout p.ops, inout p.tags, n, Tag::Raw);
-    for k in 0..n {
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-    }
-}
-
-const INLINE_OPS_WORDS_NUM: u64 = 7;
-const INLINE_OPS_WORDS_DEN: u64 = 8;
-const INLINE_INST_WORDS_COMPACT_EST: u64 = 14;
-const INLINE_BLOCK_WORDS_COMPACT_EST: u64 = 40;
-const NO_HEAP_MARK: u64 = 0;
-const INLINE_OPS_WORDS_NATIVE_NUM: u64 = 13;
-const INLINE_OPS_WORDS_NATIVE_DEN: u64 = 8;
-const INLINE_INST_WORDS_NATIVE_EST: u64 = 10;
-const INLINE_BLOCK_WORDS_NATIVE_EST: u64 = 12;
-
-fn u32_s(in s: Slice[u32], i: u64) -> u32 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
-fn u64_s(in s: Slice[u64], i: u64) -> u64 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
-fn op_at(in ops_s: Slice[u64], at: u64) -> u64 {
-    match ops_s.try_get(at) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
-fn tag_at(in tags_s: Slice[u8], at: u64) -> u8 {
-    match tags_s.try_get(at) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
-fn inst_at(in insts_s: Slice[InstRow], idx: u64) -> InstRow {
-    match insts_s.try_get(idx) {
-        Option::Some(row) => row,
-        Option::None => no_template(),
-    }
-}
-
-fn args_end_s(in ops_s: Slice[u64], at: u64) -> u64 {
-    ((((at) +% 1)) +% (op_at(in ops_s, at) *% ARG_WORDS))
-}
-
-fn header_s(in ops_s: Slice[u64], f: FnRow) -> Header {
-    let np = op_at(in ops_s, f.ha);
-    let mut at = ((f.ha) +% 1);
-    for i in 0..np {
-        at = ((at) +% (((PARAM_WORDS) +% (op_at(in ops_s, ((at) +% (2)))))));
-    }
-    let result = wrapping_u32(op_at(in ops_s, at));
-    let effects = wrapping_u32(op_at(in ops_s, ((at) +% 1)));
-    let bounds = ((at) +% (2));
-    let nb = op_at(in ops_s, bounds);
-    let caps = ((((bounds) +% 1)) +% (nb *% 2));
-    let nc = op_at(in ops_s, caps);
-    let values = ((((caps) +% 1)) +% (nc));
-    let nv = op_at(in ops_s, values);
-    let locals = ((((values) +% 1)) +% (nv *% 2));
-    Header {
-        params: ((f.ha) +% 1),
-        np,
-        result,
-        effects,
-        bounds: ((bounds) +% 1),
-        nb,
-        nc,
-        values,
-        nv,
-        locals: ((locals) +% 1),
-        nl: op_at(in ops_s, locals),
-    }
-}
-
-fn copy_ops_from(
-    inout p.{ops, tags}: Program,
-    in src_ops: Slice[u64],
-    in src_tags: Slice[u8],
-    at: u64,
-    n: u64,
-) {
-    if n == 0 {
-        return;
-    }
-    if n == 1 {
-        put_op(inout p.ops, inout p.tags, op_at(in src_ops, at), tag_at(in src_tags, at));
-        return;
-    }
-    let end = ((at) +% (n));
-    if end >= at && end <= src_ops.len() && end <= src_tags.len() {
-        p.ops.extend(in src_ops[at..end]);
-        p.tags.extend(in src_tags[at..end]);
-        return;
-    }
-    for k in 0..n {
-        let i = ((at) +% (k));
-        p.put(op_at(in src_ops, i), tag_at(in src_tags, i));
-    }
-}
-
-fn put_op(inout ops: ChunkSeq[u64], inout tags: ChunkSeq[u8], word: u64, tag: u8) {
-    ops.push(word);
-    tags.push(tag);
-}
-
-fn read_instruction_w(
-    inout p: Program,
-    inout names: Names,
-    inout rd: RdWords,
-    in words: Slice[u64],
-    in back: Back,
-    in back_syms: Slice[u32],
-    in e: Enc,
-    in type_ids: Slice[u32],
-    in opq_inst: RowSlots,
-    in old_insts: Slice[InstRow],
-    in old_ops: Slice[u64],
-    in old_tags: Slice[u8],
-) {
-    let dest = rd.next(in words);
-    let ty = match type_ids.try_get(rd.next(in words)) {
-        Option::Some(val) => val,
-        Option::None => 0
-    };
-    let s0 = rd.next(in words);
-    let s1 = rd.next(in words);
-    let flags = rd.next(in words);
-    let o = rd.next(in words);
-    let tag = rd.next(in words);
-    let a = p.ops.len();
-    let mut op = Op::Closure;
-    if tag == IO_CONST {
-        op = Op::Const;
-        rd.skip(LIT_WORDS);
-        put_literal(inout p, in e, o);
-    } else if tag == IO_READ {
-        op = Op::Read;
-        put_op(
-            inout p.ops,
-            inout p.tags,
-            widen_u64(match back_syms.try_get(rd.next(in words)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }),
-            Tag::Name,
-        );
-        let path = read_path_w(inout p, inout rd, in words, in back);
-        put_op(inout p.ops, inout p.tags, path, Tag::Path);
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        let projections = match old_ops.try_get(((ta) +% (3))) {
-            Option::Some(val) => val,
-            Option::None => 0
-        };
-        copy_ops_from(inout p, in old_ops, in old_tags, ((ta) +% (2)), ((2) +% (projections)));
-    } else if tag == IO_BIND {
-        op = Op::Bind;
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        read_pattern_w(inout p, inout rd, in words, in back, in e);
-    } else if tag == IO_CALL {
-        op = Op::Call;
-        put_op(
-            inout p.ops,
-            inout p.tags,
-            widen_u64(match back_syms.try_get(rd.next(in words)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }),
-            Tag::Name,
-        );
-        rd.skip(1);
-        read_args_w(inout p, inout rd, in words, in back, in back_syms);
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        let after = args_end_s(in old_ops, (ta +% 1));
-        let types = match old_ops.try_get(after) {
-            Option::Some(val) => val,
-            Option::None => 0
-        };
-        copy_ops_from(inout p, in old_ops, in old_tags, after, ((types) +% (2)));
-    } else if tag == IO_PROJECT {
-        op = Op::Project;
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, (ta +% 1), 1);
-    } else if tag == IO_SEQ || tag == IO_FIP {
-        op = if tag == IO_SEQ { Op::Seq } else { Op::Fip };
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, ta, 1);
-        read_args_w(inout p, inout rd, in words, in back, in back_syms);
-    } else if tag == IO_BINARY {
-        op = Op::Binary;
-        rd.skip(1);
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, ta, 1);
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-    } else if tag == IO_DATA {
-        op = Op::Data;
-        rd.skip(1);
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, ta, 1);
-        let n = rd.next(in words);
-        put_op(inout p.ops, inout p.tags, n, Tag::Raw);
-        for k in 0..n {
-            copy_ops_from(inout p, in old_ops, in old_tags, ((((ta) +% (2))) +% (k *% 2)), 1);
-            put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        }
-    } else if tag == IO_WRITE {
-        op = Op::Write;
-        let value = rd.next(in words);
-        let root = match back_syms.try_get(rd.next(in words)) {
-            Option::Some(val) => val,
-            Option::None => 0
-        };
-        let n = rd.next(in words);
-        if n == 0 {
-            put_op(inout p.ops, inout p.tags, widen_u64(root), Tag::Name);
-        } else {
-            let mut place = take_vector[u8](inout rd.work.bytes);
-            names.write(root, inout place);
-            for k in 0..n {
-                place.push(DOT_BYTE);
-                names.write(
-                    match back_syms.try_get(rd.next(in words)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    },
-                    inout place,
-                );
-            }
-            put_op(
-                inout p.ops,
-                inout p.tags,
-                widen_u64(names.intern(in place.as_slice())),
-                Tag::Name,
-            );
-            return_vector[u8](inout rd.work.bytes, sink place);
-        }
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, (ta +% 1), 1);
-        put_op(inout p.ops, inout p.tags, value, Tag::Value);
-    } else if tag == IO_UNARY {
-        op = Op::Unary;
-        rd.skip(1);
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, ta, 1);
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-    } else if tag == IO_UNIT {
-        op = Op::Unit;
-    } else if tag == IO_LOOP {
-        op = Op::Loop;
-    } else if tag == IO_INDEX {
-        op = Op::Index;
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-    } else if tag == IO_TRY {
-        op = Op::Try;
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-    } else if tag == IO_TUPLE {
-        op = Op::Tuple;
-        read_values_w(inout p, inout rd, in words);
-    } else if tag == IO_VECTOR {
-        op = Op::Vector;
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, ta, 1);
-        read_values_w(inout p, inout rd, in words);
-    } else if tag == IO_TILED {
-        op = Op::Tiled;
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, ta, 1);
-        read_args_w(inout p, inout rd, in words, in back, in back_syms);
-        let capability = args_end_s(in old_ops, (ta +% 1));
-        copy_ops_from(inout p, in old_ops, in old_tags, capability, 1);
-    } else if tag == IO_INDIRECT {
-        op = Op::Indirect;
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        read_args_w(inout p, inout rd, in words, in back, in back_syms);
-    } else if tag == IO_EXIT {
-        op = Op::Exit;
-        let owner = match back_syms.try_get(rd.next(in words)) {
-            Option::Some(val) => val,
-            Option::None => 0
-        };
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        put_op(inout p.ops, inout p.tags, widen_u64(owner), Tag::Name);
-    } else if tag == IO_HANDLE {
-        op = Op::Handle;
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Raw);
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        let ta = inst_at(in old_insts, template_row(in opq_inst, o)).a;
-        copy_ops_from(inout p, in old_ops, in old_tags, ((ta) +% (2)), 1);
-        let pairs = rd.next(in words);
-        put_op(inout p.ops, inout p.tags, pairs, Tag::Raw);
-        for k in 0..(pairs *% 2) {
-            put_op(
-                inout p.ops,
-                inout p.tags,
-                widen_u64(match back_syms.try_get(rd.next(in words)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }),
-                Tag::Name,
-            );
-        }
-        let moves = rd.next(in words);
-        put_op(inout p.ops, inout p.tags, moves, Tag::Raw);
-        for k in 0..moves {
-            put_op(
-                inout p.ops,
-                inout p.tags,
-                widen_u64(match back_syms.try_get(rd.next(in words)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }),
-                Tag::Name,
-            );
-            let path = read_path_w(inout p, inout rd, in words, in back);
-            put_op(inout p.ops, inout p.tags, path, Tag::Path);
-        }
-        let graphs = rd.next(in words);
-        rd.skip(graphs);
-    } else if tag == IO_SCOPE_END {
-        op = Op::ScopeEnd;
-        let n = rd.next(in words);
-        put_op(inout p.ops, inout p.tags, n, Tag::Raw);
-        for k in 0..n {
-            put_op(
-                inout p.ops,
-                inout p.tags,
-                widen_u64(match back_syms.try_get(rd.next(in words)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }),
-                Tag::Name,
-            );
-        }
-    } else {
-        let template = inst_at(in old_insts, template_row(in opq_inst, o));
-        copy_ops_from(inout p, in old_ops, in old_tags, template.a, template.n);
-    }
-    p.insts.push(InstRow {
-        dest: wrapping_u32(dest),
-        ty,
-        s0,
-        s1,
-        has_token: 0,
-        tin: 0,
-        tout: 0,
-        fallible: flags & I_FALLIBLE,
-        op,
-        a,
-        n: p.ops.len() -% a,
-    });
-}
-
-fn read_terminator_w(
-    inout p: Program,
-    inout rd: RdWords,
-    in words: Slice[u64],
-    in back: Back,
-    in e: Enc,
-) -> u8 {
-    let term = rd.next(in words);
-    if term == widen_u64(Term::Return) {
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        Term::Return
-    } else if term == widen_u64(Term::Jump) {
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Block);
-        read_values_w(inout p, inout rd, in words);
-        Term::Jump
-    } else if term == widen_u64(Term::Branch) {
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Block);
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Block);
-        Term::Branch
-    } else if term == widen_u64(Term::Match) {
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        let n = rd.next(in words);
-        put_op(inout p.ops, inout p.tags, n, Tag::Raw);
-        for k in 0..n {
-            read_pattern_w(inout p, inout rd, in words, in back, in e);
-            put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Block);
-        }
-        Term::Match
-    } else {
-        Term::Unreachable
-    }
-}
-
-fn read_function_w(
-    inout p: Program,
-    inout names: Names,
-    inout rd: RdWords,
-    in words: Slice[u64],
-    in back: Back,
-    in back_syms: Slice[u32],
-    in e: Enc,
-    in type_ids: Slice[u32],
-    in opq_inst: RowSlots,
-    in old_insts: Slice[InstRow],
-    in old_ops: Slice[u64],
-    in old_tags: Slice[u8],
-    f: FnRow,
-) {
-    let h = header_s(in old_ops, f);
-    let mut local_names = take_vector[u32](inout rd.work.ids);
-    let mut local_types = take_vector[u32](inout rd.work.ids);
-    let nl = rd.next(in words);
-    let mut strictly_sorted = true;
-    let mut prev_sym: u32 = 0;
-    for k in 0..nl {
-        let sym = match back_syms.try_get(rd.next(in words)) {
-            Option::Some(val) => val,
-            Option::None => 0
-        };
-        if strictly_sorted && k != 0 && !name_less(in names, prev_sym, sym) {
-            strictly_sorted = false;
-        }
-        prev_sym = sym;
-        local_names.push(sym);
-        local_types.push(match type_ids.try_get(rd.next(in words)) {
-            Option::Some(val) => val,
-            Option::None => 0
-        });
-    }
-    let ha = p.ops.len();
-    copy_ops_from(inout p, in old_ops, in old_tags, f.ha, h.values -% f.ha);
-    let nv = rd.next(in words);
-    put_op(inout p.ops, inout p.tags, nv, Tag::Raw);
-    for k in 0..nv {
-        put_op(inout p.ops, inout p.tags, rd.next(in words), Tag::Value);
-        put_op(
-            inout p.ops,
-            inout p.tags,
-            widen_u64(match type_ids.try_get(rd.next(in words)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }),
-            Tag::Type,
-        );
-    }
-    let _ = {
-        let ln_s = local_names.as_slice();
-        let lt_s = local_types.as_slice();
-        if nl <= 1 || strictly_sorted {
-            put_op(inout p.ops, inout p.tags, nl, Tag::Raw);
-            for k in 0..nl {
-                put_op(
-                    inout p.ops,
-                    inout p.tags,
-                    widen_u64(match ln_s.try_get(k) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }),
-                    Tag::Name,
-                );
-                put_op(
-                    inout p.ops,
-                    inout p.tags,
-                    widen_u64(match lt_s.try_get(k) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }),
-                    Tag::Type,
-                );
-            }
-        } else {
-            let mut order = take_vector[u64](inout rd.work.words);
-            for k in 0..nl {
-                order.push(k);
-            }
-            let mut scratch = take_vector[u64](inout rd.work.words);
-            sort_by_name(in names, in local_names, inout order, inout scratch);
-            return_vector[u64](inout rd.work.words, sink scratch);
-            let mut kept = take_vector[u64](inout rd.work.words);
-            for k in 0..nl {
-                let here = match order.try_get(k) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                };
-                if (k +% 1) < nl
-                    && match ln_s.try_get(match order.try_get((k +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    })
-                {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-                == match ln_s.try_get(here) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                }
-                {
-                    continue;
-                }
-                kept.push(here);
-            }
-            put_op(inout p.ops, inout p.tags, kept.len(), Tag::Raw);
-            for k in 0..kept.len() {
-                let at = match kept.try_get(k) {
-                    Option::Some(val) => val,
-                    Option::None => 0
-                };
-                put_op(
-                    inout p.ops,
-                    inout p.tags,
-                    widen_u64(match ln_s.try_get(at) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }),
-                    Tag::Name,
-                );
-                put_op(
-                    inout p.ops,
-                    inout p.tags,
-                    widen_u64(match lt_s.try_get(at) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }),
-                    Tag::Type,
-                );
-            }
-            return_vector[u64](inout rd.work.words, sink kept);
-            return_vector[u64](inout rd.work.words, sink order);
-        }
-    };
-    let hn = p.ops.len() -% ha;
-    let b0 = p.blocks.len();
-    let nb = rd.next(in words);
-    for bi in 0..nb {
-        let bha = p.ops.len();
-        put_op(inout p.ops, inout p.tags, 0, Tag::Raw);
-        put_op(inout p.ops, inout p.tags, 0, Tag::Raw);
-        put_op(inout p.ops, inout p.tags, 0, Tag::Raw);
-        read_values_w(inout p, inout rd, in words);
-        let bhn = p.ops.len() -% bha;
-        let i0 = p.insts.len();
-        let ni = rd.next(in words);
-        for k in 0..ni {
-            read_instruction_w(
-                inout p,
-                inout names,
-                inout rd,
-                in words,
-                in back,
-                in back_syms,
-                in e,
-                in type_ids,
-                in opq_inst,
-                in old_insts,
-                in old_ops,
-                in old_tags,
-            );
-        }
-        let ta = p.ops.len();
-        let term = read_terminator_w(inout p, inout rd, in words, in back, in e);
-        p.blocks.push(BlockRow { ha: bha, hn: bhn, i0, ic: ni, term, ta, tn: p.ops.len() -% ta });
-    }
-    let ta = p.ops.len();
-    copy_ops_from(inout p, in old_ops, in old_tags, f.ta, f.tn);
-    p.fns.push(FnRow { name: f.name, ha, hn, b0, bc: nb, ta, tn: f.tn });
-    return_vector[u32](inout rd.work.ids, sink local_types);
-    return_vector[u32](inout rd.work.ids, sink local_names);
-}
-
-fn inline_apply_words(
-    inout p: Program,
-    inout names: Names,
-    in e: Enc,
-    in words: Slice[u64],
-) -> bool {
-    let mut rd = RdWords { work: work_vectors(), at: 0 };
-    let report_len = rd.next(in words);
-    let sites = match words.try_get(((REPORT_SITES) +% 1)) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    let constants = match words.try_get(((REPORT_CONSTANTS) +% 1)) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    };
-    if sites == 0 && constants == 0 {
-        return true;
-    }
-    rd.skip(report_len);
-    let syms = read_names_w(inout rd, in words, inout names);
-    let back = Back { syms };
-    let nf = rd.next(in words);
-    if nf != p.fn_count() {
-        return false;
-    }
-    let mut old_fns: ChunkSeq[FnRow] = ChunkSeq::new[FnRow]();
-    let mut old_blocks: ChunkSeq[BlockRow] = ChunkSeq::new[BlockRow]();
-    let mut old_insts: ChunkSeq[InstRow] = ChunkSeq::new[InstRow]();
-    let mut old_ops: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut old_tags: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    swap(inout old_fns, inout p.fns);
-    swap(inout old_blocks, inout p.blocks);
-    swap(inout old_insts, inout p.insts);
-    swap(inout old_ops, inout p.ops);
-    swap(inout old_tags, inout p.tags);
-    p.fns.reserve(nf);
-    let total_words = words.len();
-    if total_words > rd.at {
-        let in_words = total_words -% rd.at;
-        if stage2_heap_mark() == NO_HEAP_MARK {
-            let ops_cap = (in_words *% INLINE_OPS_WORDS_NATIVE_NUM) / INLINE_OPS_WORDS_NATIVE_DEN;
-            p.ops.reserve(ops_cap);
-            p.tags.reserve(ops_cap);
-            p.insts.reserve(in_words / INLINE_INST_WORDS_NATIVE_EST);
-            p.blocks.reserve(in_words / INLINE_BLOCK_WORDS_NATIVE_EST);
-        } else {
-            let ops_cap = (in_words *% INLINE_OPS_WORDS_NUM) / INLINE_OPS_WORDS_DEN;
-            p.ops.reserve(ops_cap);
-            p.tags.reserve(ops_cap);
-            p.insts.reserve(in_words / INLINE_INST_WORDS_COMPACT_EST);
-            p.blocks.reserve(in_words / INLINE_BLOCK_WORDS_COMPACT_EST);
-        }
-    }
-    let back_syms = back.syms.as_slice();
-    let type_ids = e.type_ids.as_slice();
-    let old_fns_s = old_fns.as_slice();
-    let old_insts_s = old_insts.as_slice();
-    let old_ops_s = old_ops.as_slice();
-    let old_tags_s = old_tags.as_slice();
-    for fi in 0..nf {
-        let name = u32_s(in back_syms, rd.next(in words));
-        let Option::Some(f) = old_fns_s.try_get(fi) else {
-            return false;
-        };
-        if name != f.name {
-            return false;
-        }
-        read_function_w(
-            inout p,
-            inout names,
-            inout rd,
-            in words,
-            in back,
-            in back_syms,
-            in e,
-            in type_ids,
-            in e.opq_inst,
-            in old_insts_s,
-            in old_ops_s,
-            in old_tags_s,
-            f,
-        );
-    }
-    true
+    r#out
 }
 
 // The encoder's tables that `inline_apply` reads, after interning the
@@ -4065,7 +2080,7 @@ pub fn apply_tables(
     in p: Program,
     in calls: Calls,
 ) -> ApplyTables {
-    let mut e = enc_new_for(false, in p, in t, in names);
+    let mut e = enc_new(false);
     let _wire = encode(inout e, inout names, inout t, in wd, in p, in calls);
     ApplyTables { e }
 }
