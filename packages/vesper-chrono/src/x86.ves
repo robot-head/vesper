@@ -78,8 +78,6 @@ fn d3now_valid(b: u64) -> bool {
 // Decoder limits and byte values.
 pub fn max_insn_len() -> u64 { 15 }
 
-fn no_byte() -> u64 { 256 }
-
 // Prefix and escape bytes.
 fn esc_0f() -> u64 { 15 }
 
@@ -176,6 +174,7 @@ fn reg_mask(bitness: u64) -> u64 {
     if bitness == 64 { 31 } else { 7 }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "the table's code for an opcode without a ModRM byte")
 // ModRM kinds of an outcome.
 fn modrm_none() -> u64 { 0 }
 
@@ -226,7 +225,7 @@ struct Feat {
     vp: u64,
 }
 
-fn feat_value(in f: Feat, var: u64, modrm: u64) -> u64 {
+fn prefix_value(in f: Feat, var: u64) -> u64 {
     if var == var_opcode() {
         f.opcode
     } else if var == var_p66() {
@@ -261,32 +260,45 @@ fn feat_value(in f: Feat, var: u64, modrm: u64) -> u64 {
         f.rexx
     } else if var == var_rexb() {
         f.rexb
-    } else if var == var_rp() {
-        f.rp
-    } else if modrm >= no_byte() {
-        no_byte()
-    } else if var == var_modreg() {
-        if (modrm >> 6) == 3 { 1 } else { 0 }
-    } else if var == var_reg() {
-        (modrm >> 3) & 7
     } else {
-        modrm & 7
+        f.rp
     }
+}
+
+// The value of a decision variable; none when the variable reads a ModRM byte
+// the instruction does not have.
+fn feat_value(in f: Feat, var: u64, modrm: Option[u64]) -> Option[u64] {
+    if var != var_modreg() && var != var_reg() && var != var_rm() {
+        return Option::Some(prefix_value(in f, var));
+    }
+    let m = match modrm {
+        Option::Some(m) => m,
+        Option::None => return Option::None,
+    };
+    Option::Some(
+        if var == var_modreg() {
+            if (m >> 6) == 3 { 1 } else { 0 }
+        } else if var == var_reg() {
+            (m >> 3) & 7
+        } else {
+            m & 7
+        }
+    )
 }
 
 // Walk the DAG from a root entry to an outcome word; 0 (invalid) when the
 // ModRM byte the walk needs is missing.
-fn walk(root: u64, in f: Feat, modrm: u64) -> u64 {
+fn walk(root: u64, in f: Feat, modrm: Option[u64]) -> u64 {
     let mut cur = root;
     loop {
         if (cur & LEAF_BIT) != 0 {
             return outcome_word(cur & OUTCOME_MASK);
         }
         let nw = node_word(cur);
-        let v = feat_value(in f, nw & VARIABLE_MASK, modrm);
-        if v >= no_byte() {
-            return 0;
-        }
+        let v = match feat_value(in f, nw & VARIABLE_MASK, modrm) {
+            Option::Some(v) => v,
+            Option::None => return 0,
+        };
         cur = child_entry((nw >> VARIABLE_BITS) +% v);
     }
 }
@@ -295,31 +307,31 @@ fn addr16(bitness: u64, p67: u64) -> bool {
     (bitness == 16 && p67 == 0) || (bitness == 32 && p67 == 1)
 }
 
-// Bytes of ModRM, SIB and displacement at `at`; no_byte() when they run past
-// the available bytes.
-fn modrm_len(in bytes: Slice[u8], avail: u64, at: u64, a16: bool) -> u64 {
-    let m = byte_at(in bytes, avail, at);
-    if m >= no_byte() {
-        return no_byte();
-    }
+// Bytes of ModRM, SIB and displacement at `at`; none when they run past the
+// available bytes.
+fn modrm_len(in bytes: Slice[u8], avail: u64, at: u64, a16: bool) -> Option[u64] {
+    let m = match byte_at(in bytes, avail, at) {
+        Option::Some(m) => m,
+        Option::None => return Option::None,
+    };
     let md = m >> 6;
     let rm = m & 7;
     if md == 3 {
-        return 1;
+        return Option::Some(1);
     }
     if a16 {
         if md == 0 {
-            return if rm == 6 { 3 } else { 1 };
+            return Option::Some(if rm == 6 { 3 } else { 1 });
         }
-        return if md == 1 { 2 } else { 3 };
+        return Option::Some(if md == 1 { 2 } else { 3 });
     }
     let mut sib_len: u64 = 0;
     let mut sib_base: u64 = 0;
     if rm == 4 {
-        let s = byte_at(in bytes, avail, at +% 1);
-        if s >= no_byte() {
-            return no_byte();
-        }
+        let s = match byte_at(in bytes, avail, at +% 1) {
+            Option::Some(s) => s,
+            Option::None => return Option::None,
+        };
         sib_len = 1;
         sib_base = s & 7;
     }
@@ -334,16 +346,16 @@ fn modrm_len(in bytes: Slice[u8], avail: u64, at: u64, a16: bool) -> u64 {
     } else {
         4
     };
-    1 +% sib_len +% disp
+    Option::Some(1 +% sib_len +% disp)
 }
 
-fn byte_at(in bytes: Slice[u8], avail: u64, i: u64) -> u64 {
+fn byte_at(in bytes: Slice[u8], avail: u64, i: u64) -> Option[u64] {
     if i >= avail {
-        return no_byte();
+        return Option::None;
     }
     match bytes.try_get(i) {
-        Option::Some(v) => widen_u64(v),
-        Option::None => no_byte(),
+        Option::Some(v) => Option::Some(widen_u64(v)),
+        Option::None => Option::None,
     }
 }
 
@@ -414,10 +426,10 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
     // Prefixes. A REX prefix counts only when it is the last one before the
     // opcode; any other prefix after it clears it.
     loop {
-        let b = byte_at(in bytes, avail, pos);
-        if b >= no_byte() {
-            return invalid_decoded();
-        }
+        let b = match byte_at(in bytes, avail, pos) {
+            Option::Some(b) => b,
+            Option::None => return invalid_decoded(),
+        };
         let is_rex = bitness == 64 && (b >> 4) == 4;
         if is_rex {
             has_rex = true;
@@ -454,18 +466,24 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
         rexb = 0;
         pos = pos +% 1;
     }
-    let op = byte_at(in bytes, avail, pos);
-    let b1 = byte_at(in bytes, avail, pos +% 1);
+    // The prefix loop broke on the byte at `pos`, so it is there.
+    let op = match byte_at(in bytes, avail, pos) {
+        Option::Some(op) => op,
+        Option::None => return invalid_decoded(),
+    };
+    let next = byte_at(in bytes, avail, pos +% 1);
     let mut vex_like = false;
     if op == 196 || op == 197 || op == 98 {
-        if b1 >= no_byte() {
-            return invalid_decoded();
-        }
+        let b1 = match next {
+            Option::Some(b1) => b1,
+            Option::None => return invalid_decoded(),
+        };
         vex_like = bitness == 64 || (b1 >> 6) == 3;
     } else if op == 143 {
-        if b1 >= no_byte() {
-            return invalid_decoded();
-        }
+        let b1 = match next {
+            Option::Some(b1) => b1,
+            Option::None => return invalid_decoded(),
+        };
         vex_like = (b1 & 31) >= 8;
     }
     let mut kind: u64 = 0;
@@ -495,12 +513,16 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
         let mut opc = op;
         head_len = pos +% 1;
         if op == esc_0f() {
-            if b1 >= no_byte() {
-                return invalid_decoded();
-            }
+            let b1 = match next {
+                Option::Some(b1) => b1,
+                Option::None => return invalid_decoded(),
+            };
             if b1 == 56 || b1 == 58 {
                 map = if b1 == 56 { 2 } else { 3 };
-                opc = byte_at(in bytes, avail, pos +% 2);
+                opc = match byte_at(in bytes, avail, pos +% 2) {
+                    Option::Some(third) => third,
+                    Option::None => return invalid_decoded(),
+                };
                 head_len = pos +% 3;
             } else {
                 map = 1;
@@ -508,15 +530,16 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
                 head_len = pos +% 2;
             }
         }
-        if opc >= no_byte() {
-            return invalid_decoded();
-        }
         kind = map;
         f.opcode = opc;
     } else {
         if has_rex || p66 == 1 || rep != 0 || lock == 1 {
             return invalid_decoded();
         }
+        let b1 = match next {
+            Option::Some(b1) => b1,
+            Option::None => return invalid_decoded(),
+        };
         f.p66 = 0;
         f.rep = 0;
         f.lock = 0;
@@ -532,11 +555,13 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
             if bitness == 64 {
                 f.rexr = ((b1 >> 7) & 1) ^ 1;
             }
-            f.opcode = byte_at(in bytes, avail, pos +% 2);
+            f.opcode = match byte_at(in bytes, avail, pos +% 2) {
+                Option::Some(opcode) => opcode,
+                Option::None => return invalid_decoded(),
+            };
             kind = kind_vex();
             head_len = pos +% 3;
         } else if op == 196 || op == 143 {
-            let b2 = byte_at(in bytes, avail, pos +% 2);
             let map = b1 & 31;
             if op == 196 {
                 if map < 1 || map > 3 {
@@ -549,9 +574,10 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
                 }
                 kind = kind_xop() +% (map -% 8);
             }
-            if b2 >= no_byte() {
-                return invalid_decoded();
-            }
+            let b2 = match byte_at(in bytes, avail, pos +% 2) {
+                Option::Some(b2) => b2,
+                Option::None => return invalid_decoded(),
+            };
             if bitness == 64 {
                 f.rexr = ((b1 >> 7) & 1) ^ 1;
                 f.rexx = ((b1 >> 6) & 1) ^ 1;
@@ -562,14 +588,20 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
             f.l = (b2 >> 2) & 1;
             vraw = (b2 >> 3) & 15;
             f.vvvv0 = vvvv_class(vraw);
-            f.opcode = byte_at(in bytes, avail, pos +% 3);
+            f.opcode = match byte_at(in bytes, avail, pos +% 3) {
+                Option::Some(opcode) => opcode,
+                Option::None => return invalid_decoded(),
+            };
             head_len = pos +% 4;
         } else {
-            let p1 = byte_at(in bytes, avail, pos +% 2);
-            let p2 = byte_at(in bytes, avail, pos +% 3);
-            if p1 >= no_byte() || p2 >= no_byte() {
-                return invalid_decoded();
-            }
+            let p1 = match byte_at(in bytes, avail, pos +% 2) {
+                Option::Some(p1) => p1,
+                Option::None => return invalid_decoded(),
+            };
+            let p2 = match byte_at(in bytes, avail, pos +% 3) {
+                Option::Some(p2) => p2,
+                Option::None => return invalid_decoded(),
+            };
             if (p1 & 4) == 0 || (b1 & 8) != 0 {
                 return invalid_decoded();
             }
@@ -593,11 +625,11 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
             f.b = (p2 >> 4) & 1;
             f.vp = (p2 >> 3) & 1;
             f.aaa0 = if (p2 & 7) == 0 { 1 } else { 0 };
-            f.opcode = byte_at(in bytes, avail, pos +% 4);
+            f.opcode = match byte_at(in bytes, avail, pos +% 4) {
+                Option::Some(opcode) => opcode,
+                Option::None => return invalid_decoded(),
+            };
             head_len = pos +% 5;
-        }
-        if f.opcode >= no_byte() {
-            return invalid_decoded();
         }
     }
     let bi: u64 = if bitness == 16 {
@@ -620,17 +652,20 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
     } else if mk == modrm_byte_only() {
         1
     } else {
-        modrm_len(in bytes, avail, head_len, addr16(bitness, p67))
+        match modrm_len(in bytes, avail, head_len, addr16(bitness, p67)) {
+            Option::Some(length) => length,
+            Option::None => return invalid_decoded(),
+        }
     };
-    if ml >= no_byte() {
-        return invalid_decoded();
-    }
     let total = head_len +% ml +% imm;
     if total > avail {
         return invalid_decoded();
     }
     if ((o >> OUT_D3NOW_SHIFT) & 1) != 0 {
-        let suffix = byte_at(in bytes, avail, total -% 1);
+        let suffix = match byte_at(in bytes, avail, total -% 1) {
+            Option::Some(suffix) => suffix,
+            Option::None => return invalid_decoded(),
+        };
         if lock == 1 || !d3now_valid(suffix) {
             return invalid_decoded();
         }
@@ -639,7 +674,10 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
     if distinct != 0 {
         let evex = kind >= kind_evex();
         let mask = reg_mask(bitness);
-        let m = byte_at(in bytes, avail, head_len);
+        let m = match modrm {
+            Option::Some(m) => m,
+            Option::None => return invalid_decoded(),
+        };
         let reg_ext = if evex { 16 *% f.rp } else { 0 };
         let reg = (((m >> 3) & 7) +% (8 *% f.rexr) +% reg_ext) & mask;
         let vp_ext = if evex && bitness == 64 {
@@ -656,7 +694,10 @@ pub fn decode_insn(in bytes: Slice[u8], bitness: u64, ip: u64) -> Decoded {
             let sib = if addr16(bitness, p67) {
                 0
             } else {
-                byte_at(in bytes, avail, head_len +% 1)
+                match byte_at(in bytes, avail, head_len +% 1) {
+                    Option::Some(sib) => sib,
+                    Option::None => return invalid_decoded(),
+                }
             };
             rmi = (((sib >> 3) & 7) +% (8 *% f.rexx) +% vp_ext) & mask;
         }
