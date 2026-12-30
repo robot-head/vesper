@@ -42,6 +42,7 @@ use @vesper/aether-seccomp::{
     VmmWaitError,
     compile_profile,
     install_seccomp,
+    put_program,
     seccomp_audit_arch,
     seccomp_call_number,
     seccomp_host_arch,
@@ -59,14 +60,19 @@ use @vesper/aether-seccomp::{
     vmm_wait,
 };
 use self::sys::seccomp_threads::{
+    PipeEnds,
     ThreadName,
     Timespec,
+    close,
+    dup2,
     exit_now,
     fork,
+    pipe,
     ppoll,
     pthread_create,
     pthread_getname_np,
     waitpid,
+    write,
 };
 
 // The rows of the golden, so an emptied one cannot pass.
@@ -81,13 +87,28 @@ const KVM_CREATE_VM: u32 = 0xae01;
 const SWEEP: u32 = 1024;
 const TOO_MANY_IOCTLS: u32 = 400;
 const HIGH_BITS: u64 = 0xffffffff00000000;
+const SYSCALL_ARGUMENTS: u64 = 6;
+const PROT_EXEC: u64 = 0x04;
+const PROTECTION_COMBINATIONS: u64 = 8;
 const SIGSYS: i32 = 31;
 const SIGNAL_MASK: i32 = 0x7f;
 const EXIT_SHIFT: u32 = 8;
 const WAIT_MS: u64 = 10000;
 const RAN_UNFILTERED: i32 = 50;
+// The descriptor the waiting thread polls until the check releases it, the
+// `events` bit asking for input, where `events` starts in a `pollfd` word, and
+// how long the thread waits for a release before it ends on its own. Only a
+// library whose short wait does not time out gets that far.
+const RELEASE_FD: i32 = 200;
+const POLLIN: u64 = 1;
+const EVENTS_BIT: u32 = 32;
+const RELEASE_GUARD_SECONDS: i64 = 2;
+const RESTART_REFUSED: u64 = 10;
 const SLEEP_NANOSECONDS: i64 = 200000000;
 const SHORT_MS: u64 = 10;
+// `restart_syscall`, which resumes a wait that a stop interrupted.
+const RESTART_X86_64: u32 = 219;
+const RESTART_AARCH64: u32 = 128;
 
 // What a thread of the live checks does; its job's context.
 enum Work: _ {
@@ -193,14 +214,25 @@ fn replay_all() -> bool {
 // What `program` answers for call `number` of architecture `audit` with
 // `request` as its second argument.
 fn run(in program: ChunkSeq[u64], audit: u32, number: u32, request: u64) -> u32 {
-    let mut args = ChunkSeq::new[u64]();
-    args.push(3);
-    args.push(request);
-    args.push(0);
-    args.push(0);
-    args.push(0);
-    args.push(0);
-    match seccomp_evaluate(in program.as_slice(), number, audit, 0, 0, in args.as_slice()) {
+    run_with_arg2(in program, audit, number, request, 0)
+}
+
+fn run_with_arg2(
+    in program: ChunkSeq[u64],
+    audit: u32,
+    number: u32,
+    request: u64,
+    arg2: u64,
+) -> u32 {
+    let args: [u64; SYSCALL_ARGUMENTS] = [3, request, arg2, 0, 0, 0];
+    match seccomp_evaluate(
+        in program.as_slice(),
+        number,
+        audit,
+        0,
+        0,
+        in args[0..SYSCALL_ARGUMENTS],
+    ) {
         Result::Ok(action) => action,
         Result::Err(_) => SECCOMP_ACTION_KILL_THREAD,
     }
@@ -232,6 +264,18 @@ fn profile_allows_its_list_only(arch: SeccompArch) -> bool {
             };
             ok = ok && run(in program, audit, number, 0) == want;
         }
+    }
+    let mmap = seccomp_call_number(SeccompCall::SysMmap, arch);
+    let mprotect = seccomp_call_number(SeccompCall::SysMprotect, arch);
+    // Exercise every combination of PROT_READ, PROT_WRITE and PROT_EXEC.
+    for prot in 0..PROTECTION_COMBINATIONS {
+        let expected = if (prot & PROT_EXEC) != 0 {
+            DENIED
+        } else {
+            SECCOMP_ACTION_ALLOW
+        };
+        ok = ok && run_with_arg2(in program, audit, mmap, 0, prot) == expected;
+        ok = ok && run_with_arg2(in program, audit, mprotect, 0, prot | HIGH_BITS) == expected;
     }
     let requests = vmm_ioctls(arch);
     for i in 0..requests.len() {
@@ -276,6 +320,12 @@ fn arm_profile_allows_the_arm_run_loop_only() -> bool {
         && run(in program, AUDIT_ARCH_AARCH64, getpid, 0) == SECCOMP_ACTION_KILL_THREAD
 }
 
+fn profile_allows_a_restarted_wait(arch: SeccompArch, number: u32) -> bool {
+    let profile = vmm_profile(arch, SeccompAction::ActionKillProcess);
+    let program = compiled(in profile);
+    run(in program, seccomp_audit_arch(arch), number, 0) == SECCOMP_ACTION_ALLOW
+}
+
 fn oversized_and_unlisted_profiles_are_refused() -> bool {
     let mut listed_ioctl = vmm_profile(
         SeccompArch::SeccompX86_64,
@@ -305,6 +355,7 @@ fn current(probe: SeccompProbe) -> i64 eff [Ffi[vmm_sys]] {
 }
 
 // Installs the profile on a child's only thread and probes it.
+@allow(adhoc_sentinel_protocol, reason = "the expected value under test")
 fn child_install() -> i32 eff [Ffi[vmm_sys]] {
     let profile = vmm_profile(host_arch(), SeccompAction::ActionErrno(EPERM));
     let program = compiled(in profile);
@@ -346,10 +397,10 @@ fn vmm(job: u64) -> u64 eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
                 let _ = seccomp_probe(SeccompProbe::ProbeGetpid);
                 vmm_finish(job, 1);
             } else {
-                // `ppoll` on nothing: a wait the profile allows.
-                let mut nothing: u64 = 0;
-                let pause = Timespec { seconds: 0, nanoseconds: SLEEP_NANOSECONDS };
-                let _ = ppoll(inout nothing, 0, in pause, 0);
+                // `ppoll` until released: a wait the profile allows.
+                let mut item = wrapping_u64(widen_i64(RELEASE_FD)) | (POLLIN << EVENTS_BIT);
+                let guard = Timespec { seconds: RELEASE_GUARD_SECONDS, nanoseconds: 0 };
+                let _ = ppoll(inout item, 1, in guard, 0);
                 vmm_finish(job, 1);
             }
         }
@@ -403,9 +454,9 @@ fn died(sink started: Started) -> bool eff [Ffi[vmm_sys]] {
     killed && gone
 }
 
-// A thread that outlasts a short wait, under its name cut to the kernel's
-// length.
-fn outlasts(sink started: Started) -> bool eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
+// A thread that outlasts a short wait until released by a byte on
+// `release`, under its name cut to the kernel's length.
+fn outlasts(sink started: Started, release: i32) -> bool eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     let Started { thread, handle } = started;
     let mut running = thread;
     let mut label = ThreadName { low: 0, high: 0 };
@@ -417,6 +468,9 @@ fn outlasts(sink started: Started) -> bool eff [Ffi[vmm_sys], Ffi[seccomp_thread
         Result::Err(VmmWaitError::VmmWaitTimeout) => true,
         _ => false,
     };
+    let mut byte = ChunkSeq::new[u8]();
+    byte.push(0);
+    let _ = write(release, in byte.as_slice());
     let late = match vmm_wait(inout running, WAIT_MS) {
         Result::Ok(value) => value == 1,
         Result::Err(_) => false,
@@ -445,7 +499,11 @@ fn refused_installs_run_nothing() -> bool eff [Ffi[vmm_sys], Ffi[seccomp_threads
         }
         Result::Ok(_) => false,
     };
-    thread && own
+    let failed_write = match put_program(0, in unfinished.as_slice()) {
+        Result::Err(refused) => refused.step == SeccompStep::StepMemory,
+        Result::Ok(_) => false,
+    };
+    thread && own && failed_write
 }
 
 fn threads_run_under_their_profile() -> bool eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
@@ -459,10 +517,17 @@ fn threads_run_under_their_profile() -> bool eff [Ffi[vmm_sys], Ffi[seccomp_thre
         Result::Ok(started) => died(sink started),
         Result::Err(_) => false,
     };
+    let mut ends = PipeEnds { reader: 0, writer: 0 };
+    if pipe(inout ends) != 0 || dup2(ends.reader, RELEASE_FD) != RELEASE_FD {
+        return false;
+    }
     let slept = match start("vmm-sleeper-with-a-long-name", in program, Work::Sleep) {
-        Result::Ok(started) => outlasts(sink started),
+        Result::Ok(started) => outlasts(sink started, ends.writer),
         Result::Err(_) => false,
     };
+    let _ = close(RELEASE_FD);
+    let _ = close(ends.reader);
+    let _ = close(ends.writer);
     // The filter bound only those threads.
     allowed && denied && slept && current(SeccompProbe::ProbeGetpid) > 0
 }
@@ -551,6 +616,11 @@ pub fn main() -> u64 eff [Ffi[vmm_sys], Ffi[seccomp_threads]] {
     }
     if !oversized_and_unlisted_profiles_are_refused() {
         return 5;
+    }
+    if !profile_allows_a_restarted_wait(SeccompArch::SeccompX86_64, RESTART_X86_64)
+        || !profile_allows_a_restarted_wait(SeccompArch::SeccompAarch64, RESTART_AARCH64)
+    {
+        return RESTART_REFUSED;
     }
     live()
 }

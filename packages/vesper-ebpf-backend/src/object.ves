@@ -15,10 +15,10 @@ use @vesper-std/sugar::guard;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::util::{push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/ebpf::insn::RawInsn;
-use @vesper/ebpf::program::{MapKind, ProgramType, map_validate};
+use @vesper/ebpf::program::{MapKind, MapType, ProgramType, map_validate};
 use @vesper/ebpf::verifier::{new_pools, verify_program};
 use self::asm::{LineRow, MapRow, slot_at};
-use self::backend::G;
+use self::backend::{G, MK_RINGBUF};
 use self::extra::Extra;
 
 // BTF and `.BTF.ext` constants.
@@ -89,6 +89,9 @@ const DECODE_FIELD_MASK: u64 = 3;
 const HEX: Str = "0123456789abcdef";
 const HEX_BASE: u64 = 16;
 const VERIFIER_REJECTION: Str = "eBPF verifier model rejected the program: ";
+// The rule of a program too large to verify, and what usually helps.
+const COMPLEXITY_RULE: Str = "complexity.limit";
+const COMPLEXITY_HINT: Str = " (a `for` loop over constant bounds lowers to `bpf_loop`, whose body the verifier checks without unrolling)";
 const UTF8_CONTINUATION_START: u8 = 128;
 const UTF8_CONTINUATION_END: u8 = 191;
 
@@ -135,15 +138,7 @@ fn align_up(offset: u64, align: u64) -> u64 {
 }
 
 fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if u8_of(in a, i) != u8_of(in b, i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 fn u8_of(in bytes: Slice[u8], i: u64) -> u8 {
@@ -288,6 +283,12 @@ fn prog_of(in backend: G, in names: Names, in extra: Extra) -> Prog {
     prog
 }
 
+// `map_field`'s ids.
+const FIELD_TYPE: u64 = 0;
+const FIELD_MAX_ENTRIES: u64 = 3;
+// A ring buffer definition has `type` and `max_entries`, no key or value.
+const RINGBUF_MAP_FIELDS: u64 = 2;
+
 // The backend's map kind (asm.ves `MapRow.kind`).
 fn map_kind(kind: u8) -> MapKind {
     if kind == 0 {
@@ -298,6 +299,8 @@ fn map_kind(kind: u8) -> MapKind {
         MapKind::PerCpuHash
     } else if kind == 3 {
         MapKind::PerCpuArray
+    } else if kind == MK_RINGBUF {
+        MapKind::RingBuf
     } else {
         MapKind::LruHash
     }
@@ -312,6 +315,8 @@ fn kernel_type(kind: u8) -> u32 {
         5
     } else if kind == 3 {
         6
+    } else if kind == MK_RINGBUF {
+        MapType::Ringbuf
     } else {
         9
     }
@@ -327,6 +332,8 @@ fn kind_name(kind: u8) -> Str {
         "PerCpuHash"
     } else if kind == 3 {
         "PerCpuArray"
+    } else if kind == MK_RINGBUF {
+        "RingBuf"
     } else {
         "LruHash"
     }
@@ -448,6 +455,9 @@ fn verify(in prog: Prog, inout diagnostic: ChunkSeq[u8]) -> Option[ChunkSeq[u64]
         diagnostic.extend(in outcome.rule.as_slice());
         diagnostic.extend(in "] ".as_bytes());
         diagnostic.extend(in outcome.msg.as_slice());
+        if outcome.rule.as_slice().eq(in COMPLEXITY_RULE.as_bytes()) {
+            diagnostic.extend(in COMPLEXITY_HINT.as_bytes());
+        }
     } else if status == VERIFY_DECODE_ERROR {
         decode_diagnostic(in outcome.words, inout diagnostic);
     }
@@ -550,10 +560,22 @@ fn btf_finish(in btf: Btf, inout r#out: ChunkSeq[u8]) {
 
 // The `__uint()` members of map k (`map_fields`): (name, value) pairs.
 fn field_count(in prog: Prog, k: u64) -> u64 {
-    if u32_at(in prog.map_flags, k) != 0 {
+    if u8_at(in prog.map_kind, k) == MK_RINGBUF {
+        RINGBUF_MAP_FIELDS
+    } else if u32_at(in prog.map_flags, k) != 0 {
         5
     } else {
         4
+    }
+}
+
+// Which field member `index` of map `k` is: a ring buffer skips the key and
+// value sizes.
+fn map_field(in prog: Prog, k: u64, index: u64) -> u64 {
+    if u8_at(in prog.map_kind, k) == MK_RINGBUF && index != FIELD_TYPE {
+        FIELD_MAX_ENTRIES
+    } else {
+        index
     }
 }
 
@@ -604,8 +626,8 @@ fn maps_types(inout btf.{count, str_lens, str_offsets, strings, types}: Btf, in 
     for k in 0..prog.map_name_start.len() {
         let member_count = field_count(in prog, k);
         types.member_types.clear();
-        for field in 0..member_count {
-            let member_value = field_value(in prog, k, field);
+        for index in 0..member_count {
+            let member_value = field_value(in prog, k, map_field(in prog, k, index));
             let mut ptr_ty: u32 = 0;
             let mut found = false;
             for j in 0..pointers.len() {
@@ -631,11 +653,12 @@ fn maps_types(inout btf.{count, str_lens, str_offsets, strings, types}: Btf, in 
         }
         let size = wrapping_u32(MAP_FIELD_BYTES *% member_count);
         let struct_ty = btf_header(inout btf, 0, KIND_STRUCT, wrapping_u32(member_count), size);
-        for field in 0..member_count {
+        for index in 0..member_count {
+            let field = map_field(in prog, k, index);
             let member_name = btf_str(inout btf, in field_name(field).as_bytes());
             btf_word(inout btf, member_name);
-            btf_word(inout btf, u32_at(in types.member_types, field));
-            btf_word(inout btf, wrapping_u32(field *% MAP_FIELD_BITS));
+            btf_word(inout btf, u32_at(in types.member_types, index));
+            btf_word(inout btf, wrapping_u32(index *% MAP_FIELD_BITS));
         }
         let name_start = seq64(in prog.map_name_start, k);
         let name_end = seq64(in prog.map_name_end, k);

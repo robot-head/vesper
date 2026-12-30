@@ -12,7 +12,7 @@
 // gives it. A budget error and a duplicate key are custom errors: they have no
 // position until the innermost container that sees them fails, after its
 // `end_seq` or `end_map` read on (`seq_failed`, `map_failed`).
-use self::lock_json::{
+use self::json_read::{
     J,
     Next,
     Num,
@@ -34,6 +34,7 @@ use self::lock_json::{
     seq_failed,
     map_failed,
     render,
+    new_j,
 };
 use self::manifest_toml::{qw, same_text, sort_quads};
 
@@ -49,9 +50,6 @@ pub enum SKind: u64 {
     Array = 7,
     Object = 8,
 }
-
-// What a node's `first` and `next` hold at the end of a list.
-pub const SEED_NONE: u64 = 18446744073709551615;
 
 const QUOTE: u64 = 34;
 const MINUS: u64 = 45;
@@ -75,8 +73,8 @@ pub copy struct SNode {
     pub kind: u64,
     pub a: u64,
     pub b: u64,
-    pub first: u64,
-    pub next: u64,
+    pub first: Option[u64],
+    pub next: Option[u64],
 }
 
 // The bounds of `Limits`.
@@ -100,7 +98,7 @@ fn put(inout m: ChunkSeq[u8], in s: Str) {
 }
 
 fn leaf(kind: u64, a: u64, b: u64) -> SNode {
-    SNode { kind, a, b, first: SEED_NONE, next: SEED_NONE }
+    SNode { kind, a, b, first: Option::None, next: Option::None }
 }
 
 fn node_at(in nodes: Slice[SNode], i: u64) -> SNode {
@@ -110,19 +108,33 @@ fn node_at(in nodes: Slice[SNode], i: u64) -> SNode {
     }
 }
 
+// The node at `at` of the tree of `doc`; a `null` when there is none.
+pub fn seed_node(in doc: SeedDoc, at: Option[u64]) -> SNode {
+    match at {
+        Option::Some(i) => node_at(in doc.nodes.as_slice(), i),
+        Option::None => leaf(SKind::Null, 0, 0),
+    }
+}
+
+// The value of the object key `key`. The parser follows every key with one;
+// past the end of the tree is a `null`.
+pub fn seed_value(in doc: SeedDoc, key: u64) -> u64 {
+    node_at(in doc.nodes.as_slice(), key).next.unwrap_or(doc.nodes.len())
+}
+
 // Links the nodes `kids` (indices) as the children of node `parent`.
 fn link(inout nodes: ChunkSeq[SNode], parent: u64, in kids: ChunkSeq[u64]) {
     let n = kids.len();
     let mut p = node_at(in nodes.as_slice(), parent);
     p.a = n;
     if n > 0 {
-        p.first = qw(in kids, 0);
+        p.first = Option::Some(qw(in kids, 0));
     }
     nodes.try_set(parent, p);
     for i in 1..n {
         let prev = qw(in kids, i -% 1);
         let mut c = node_at(in nodes.as_slice(), prev);
-        c.next = qw(in kids, i);
+        c.next = Option::Some(qw(in kids, i));
         nodes.try_set(prev, c);
     }
 }
@@ -249,10 +261,10 @@ fn array(
             return (false, 0);
         }
         if parent.a == 0 {
-            parent.first = child;
+            parent.first = Option::Some(child);
         } else {
             let mut sibling = node_at(in nodes.as_slice(), previous);
-            sibling.next = child;
+            sibling.next = Option::Some(child);
             nodes.try_set(previous, sibling);
         }
         previous = child;
@@ -367,16 +379,7 @@ fn object(
 
 // `Seed.deserialize(&mut Deserializer::from_slice(t))` and `end()`.
 pub fn seed_parse(in t: Slice[u8], lim: SeedLimits) -> SeedDoc {
-    let mut j = J {
-        i: 0,
-        failed: false,
-        has_pos: false,
-        pos: 0,
-        col_sub: 0,
-        msg: ChunkSeq::new[u8](),
-        st: ChunkSeq::new[u8](),
-        r#out: ChunkSeq::new[u8](),
-    };
+    let mut j = new_j();
     let mut nodes: ChunkSeq[SNode] = ChunkSeq::new[SNode]();
     let mut used: u64 = 0;
     let (ok, _) = value(inout j, in t, inout nodes, inout used, lim, 0);

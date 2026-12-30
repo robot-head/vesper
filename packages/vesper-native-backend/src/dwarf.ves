@@ -28,6 +28,16 @@ pub const EVENT_SAVE: u64 = 2;
 pub const EVENT_LEAVE: u64 = 3;
 // Code offset after a return or tail jump: the body's frame state resumes.
 pub const EVENT_RESUME: u64 = 4;
+// Explicit rules from a verified instruction stream. The hardware register
+// is the first operand, the SP-relative displacement or source register the
+// second. Each event supersedes the rule at the preceding instruction.
+pub const EVENT_STACK_RULE: u64 = 5;
+pub const EVENT_REGISTER_RULE: u64 = 6;
+pub const EVENT_ORIGINAL_RULE: u64 = 7;
+pub const EVENT_UNAVAILABLE_RULE: u64 = 8;
+// Code offset after which the CFA is read from another register, at the same
+// offset; first operand is the register's hardware code.
+pub const EVENT_CFA_REGISTER: u64 = 9;
 
 const DW_CFA_ADVANCE_LOC: u8 = 0x40;
 const DW_CFA_OFFSET: u8 = 0x80;
@@ -36,11 +46,22 @@ const DW_CFA_NOP: u8 = 0x00;
 const DW_CFA_ADVANCE_LOC1: u8 = 0x02;
 const DW_CFA_ADVANCE_LOC2: u8 = 0x03;
 const DW_CFA_ADVANCE_LOC4: u8 = 0x04;
+const DW_CFA_OFFSET_EXTENDED: u8 = 0x05;
+const DW_CFA_RESTORE_EXTENDED: u8 = 0x06;
+const DW_CFA_UNDEFINED: u8 = 0x07;
 const DW_CFA_SAME_VALUE: u8 = 0x08;
+const DW_CFA_REGISTER: u8 = 0x09;
 const DW_CFA_REMEMBER_STATE: u8 = 0x0a;
 const DW_CFA_RESTORE_STATE: u8 = 0x0b;
 const DW_CFA_DEF_CFA: u8 = 0x0c;
+const DW_CFA_DEF_CFA_REGISTER: u8 = 0x0d;
 const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
+const DW_CFA_EXPRESSION: u8 = 0x10;
+const DW_OP_BREG0: u8 = 0x70;
+const SLEB_SIGN: u8 = 0x40;
+const PRIMARY_REGISTER_COUNT: u64 = 64;
+// An opcode and a register number below 128.
+const CFA_REGISTER_RULE_BYTES: u64 = 2;
 
 const DW_REGISTER_RSP: u8 = 7;
 const DW_REGISTER_RETURN_ADDRESS: u8 = 16;
@@ -48,6 +69,7 @@ const DW_REGISTER_XMM0: u8 = 17;
 const DW_REGISTER_SP: u8 = 31;
 const DW_REGISTER_LR: u8 = 30;
 const RETURN_ADDRESS_BYTES: u64 = 8;
+const SIGN_BIT: u64 = 9223372036854775808;
 const SLOT_SHIFT: u32 = 3;
 
 const SMALL_ADVANCE_LIMIT: u64 = 0x40;
@@ -69,6 +91,7 @@ const CIE_AUGMENTATION_R: u8 = 0x52;
 const CIE_DATA_ALIGNMENT: u8 = 0x78;
 const CIE_AUGMENTATION_BYTES: u64 = 1;
 const DW_EH_PE_ABSPTR: u8 = 0x00;
+const DW_EH_PE_PCREL_POINTER: u8 = 0x10;
 const DW_EH_PE_PCREL_SDATA4: u8 = 0x1b;
 const MAX_SDATA4: u64 = 0x7fffffff;
 const CIE_IDENTIFIER: u32 = 0;
@@ -157,6 +180,61 @@ fn push_advance(inout buf: ChunkSeq[u8], inout location: u64, target: u64) {
     location = target;
 }
 
+fn rule_register(reg: u64, arm: bool) -> u64 {
+    if arm {
+        reg
+    } else {
+        widen_u64(dwarf_register(reg))
+    }
+}
+
+// DWARF factors ordinary offsets by the CIE's -8 data alignment. For a
+// byte-granular save or a slot above the CFA use DW_OP_breg with an
+// explicit stack-relative byte displacement instead of rounding it.
+fn stack_rule(inout buf: ChunkSeq[u8], reg: u64, cfa: u64, slot: u64, arm: bool) {
+    // `slot` is signed: a save in the red zone lies below the stack pointer.
+    let below = cfa -% slot;
+    if below < SIGN_BIT && below % RETURN_ADDRESS_BYTES == 0 {
+        if reg < PRIMARY_REGISTER_COUNT {
+            buf.push(DW_CFA_OFFSET | wrapping_u8(reg));
+        } else {
+            buf.push(DW_CFA_OFFSET_EXTENDED);
+            push_uleb(inout buf, reg);
+        }
+        push_uleb(inout buf, wrapping_shr_u64(below, SLOT_SHIFT));
+        return;
+    }
+    let sp = if arm { DW_REGISTER_SP } else { DW_REGISTER_RSP };
+    buf.push(DW_CFA_EXPRESSION);
+    push_uleb(inout buf, reg);
+    // A breg opcode and a signed LEB of a word fit in one length byte.
+    let length_at = buf.len();
+    buf.push(0);
+    let start = buf.len();
+    buf.push(DW_OP_BREG0 +% sp);
+    push_uleb(inout buf, slot);
+    let last = buf.len() -% 1;
+    let byte = buf.try_get(last).unwrap_or(0);
+    // The non-negative displacement of BREG is signed LEB128.
+    if (byte & SLEB_SIGN) != 0 {
+        let _ = buf.try_set(last, byte | ULEB_CONTINUE);
+        buf.push(0);
+    }
+    let length = wrapping_u8(buf.len() -% start);
+    let _ = buf.try_set(length_at, length);
+}
+
+// The opcode `primary` with the register in its low bits, or `extended` with
+// the register after it when those bits cannot hold it.
+fn push_register_rule(inout buf: ChunkSeq[u8], primary: u8, extended: u8, register: u8) {
+    if widen_u64(register) < PRIMARY_REGISTER_COUNT {
+        buf.push(primary | register);
+    } else {
+        buf.push(extended);
+        push_uleb(inout buf, widen_u64(register));
+    }
+}
+
 // The FDE instructions for one function from its recorded events. Offsets
 // past `code_len` (a resume after the final return) are dropped.
 pub fn system_v_program(
@@ -185,6 +263,10 @@ pub fn system_v_program(
             cfa = first +% initial;
             buf.push(DW_CFA_DEF_CFA_OFFSET);
             push_uleb(inout buf, cfa);
+        } else if kind == EVENT_CFA_REGISTER {
+            push_advance(inout buf, inout location, offset);
+            buf.push(DW_CFA_DEF_CFA_REGISTER);
+            buf.push(dwarf_register(first));
         } else if kind == EVENT_SAVE {
             push_advance(inout buf, inout location, offset);
             let register = if aarch64 {
@@ -193,7 +275,7 @@ pub fn system_v_program(
                 dwarf_register(first)
             };
             events.saved.push(register);
-            buf.push(DW_CFA_OFFSET | register);
+            push_register_rule(inout buf, DW_CFA_OFFSET, DW_CFA_OFFSET_EXTENDED, register);
             push_uleb(inout buf, wrapping_shr_u64(cfa -% second, SLOT_SHIFT));
         } else if kind == EVENT_LEAVE {
             push_advance(inout buf, inout location, offset);
@@ -202,15 +284,47 @@ pub fn system_v_program(
             buf.push(DW_CFA_DEF_CFA_OFFSET);
             push_uleb(inout buf, initial);
             for register in events.saved.as_slice() {
-                buf.push(DW_CFA_RESTORE | register);
+                push_register_rule(inout buf, DW_CFA_RESTORE, DW_CFA_RESTORE_EXTENDED, register);
             }
         } else if kind == EVENT_RESUME && leaving {
             push_advance(inout buf, inout location, offset);
             buf.push(DW_CFA_RESTORE_STATE);
             leaving = false;
+        } else if kind >= EVENT_STACK_RULE && kind <= EVENT_UNAVAILABLE_RULE {
+            push_advance(inout buf, inout location, offset);
+            let reg = rule_register(first, aarch64);
+            if kind == EVENT_STACK_RULE {
+                stack_rule(inout buf, reg, cfa, second, aarch64);
+            } else if kind == EVENT_REGISTER_RULE {
+                buf.push(DW_CFA_REGISTER);
+                push_uleb(inout buf, reg);
+                push_uleb(inout buf, rule_register(second, aarch64));
+            } else {
+                buf.push(
+                    if kind == EVENT_ORIGINAL_RULE {
+                        DW_CFA_SAME_VALUE
+                    } else {
+                        DW_CFA_UNDEFINED
+                    }
+                );
+                push_uleb(inout buf, reg);
+            }
         }
     }
     buf
+}
+
+// The length of the advance instruction that starts with `advance`.
+fn advance_bytes(advance: u8) -> Option[u64] {
+    if advance > DW_CFA_ADVANCE_LOC && advance < DW_CFA_OFFSET {
+        return Option::Some(1);
+    }
+    match advance {
+        DW_CFA_ADVANCE_LOC1 => Option::Some(1 +% 1),
+        DW_CFA_ADVANCE_LOC2 => Option::Some(1 +% ADVANCE_LOC2_BYTES),
+        DW_CFA_ADVANCE_LOC4 => Option::Some(1 +% ADVANCE_LOC4_BYTES),
+        _ => Option::None,
+    }
 }
 
 // Read the prologue emitted by system_v_program. The allocation includes
@@ -220,20 +334,22 @@ pub fn frame_size(in program: Slice[u8], aarch64: bool) -> Option[u64] {
     if program.is_empty() {
         return Option::Some(0);
     }
-    // On x86-64, guard-page probes before the stack adjustment can
-    // extend the first advance beyond the compact encoding.
-    let advance = byte_at(in program, 0);
-    let extra = if advance > DW_CFA_ADVANCE_LOC && advance < DW_CFA_OFFSET {
-        0
-    } else {
-        match advance {
-            DW_CFA_ADVANCE_LOC1 => 1,
-            DW_CFA_ADVANCE_LOC2 => ADVANCE_LOC2_BYTES,
-            DW_CFA_ADVANCE_LOC4 => ADVANCE_LOC4_BYTES,
-            _ => return Option::None,
-        }
+    // A probed x86-64 frame first names the register that holds the CFA while
+    // RSP walks the pages, then RSP again, ahead of the allocation.
+    let mut at: u64 = 0;
+    let mut opcode = match advance_bytes(byte_at(in program, at)) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
     };
-    let opcode = 1 +% extra;
+    while opcode < program.len()
+        && byte_at(in program, opcode) == DW_CFA_DEF_CFA_REGISTER decreases program.len() -% opcode
+    {
+        at = opcode +% CFA_REGISTER_RULE_BYTES;
+        opcode = match advance_bytes(byte_at(in program, at)) {
+            Option::Some(bytes) => at +% bytes,
+            Option::None => return Option::None,
+        };
+    }
     if byte_at(in program, opcode) != DW_CFA_DEF_CFA_OFFSET {
         return Option::None;
     }
@@ -301,6 +417,31 @@ pub fn frame_section(
     aarch64: bool,
     relative: bool,
 ) -> (ChunkSeq[u8], ChunkSeq[u64]) {
+    let encoding = if relative {
+        DW_EH_PE_PCREL_SDATA4
+    } else {
+        DW_EH_PE_ABSPTR
+    };
+    encoded_section(in functions, in programs, aarch64, encoding)
+}
+
+// The Mach-O linker resolves the function by reading the pointer in the
+// input section, then synthesizes a pointer-sized subtractor relocation.
+pub fn macho_frame_section(
+    in functions: Slice[u64],
+    in programs: Slice[u8],
+    aarch64: bool,
+) -> (ChunkSeq[u8], ChunkSeq[u64]) {
+    encoded_section(in functions, in programs, aarch64, DW_EH_PE_PCREL_POINTER)
+}
+
+fn encoded_section(
+    in functions: Slice[u64],
+    in programs: Slice[u8],
+    aarch64: bool,
+    encoding: u8,
+) -> (ChunkSeq[u8], ChunkSeq[u64]) {
+    let relative = encoding != DW_EH_PE_ABSPTR;
     let mut buf = ChunkSeq::new[u8]();
     let mut relocations = ChunkSeq::new[u64]();
     if functions.len() % FUNCTION_WORDS != 0 {
@@ -325,13 +466,7 @@ pub fn frame_section(
         }
     );
     push_uleb(inout buf, CIE_AUGMENTATION_BYTES);
-    buf.push(
-        if relative {
-            DW_EH_PE_PCREL_SDATA4
-        } else {
-            DW_EH_PE_ABSPTR
-        }
-    );
+    buf.push(encoding);
     buf.push(DW_CFA_DEF_CFA);
     if aarch64 {
         buf.push(DW_REGISTER_SP);
@@ -356,7 +491,7 @@ pub fn frame_section(
             || (start +% length) < start
             || offset > programs.len()
             || size > (programs.len() -% offset)
-            || (relative && length > MAX_SDATA4)
+            || (encoding == DW_EH_PE_PCREL_SDATA4 && length > MAX_SDATA4)
             || (buf.len() +% LENGTH_FIELD_BYTES) > MAX_ENTRY_LENGTH
         {
             return (ChunkSeq::new[u8](), ChunkSeq::new[u64]());
@@ -365,7 +500,11 @@ pub fn frame_section(
         push32(inout buf, 0);
         // The CIE pointer is the distance from this field back to the CIE.
         push32(inout buf, wrapping_u32(buf.len() -% cie_start));
-        if relative {
+        if encoding == DW_EH_PE_PCREL_POINTER {
+            relocations.push(buf.len());
+            push64(inout buf, 0);
+            push64(inout buf, length);
+        } else if relative {
             relocations.push(buf.len());
             push32(inout buf, 0);
             push32(inout buf, wrapping_u32(length));

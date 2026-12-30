@@ -196,13 +196,13 @@ pub fn lookup_free(head: u64) eff [Ffi[FetchSys]] {
 // ---------------------------------------------------------------------------
 // Sockets. Every descriptor is non-blocking and closes on `exec`.
 
-// A TCP socket of `family`: its descriptor, or -1 with `err` set.
-pub fn socket_open(family: i32, inout err: u32) -> i32 eff [Ffi[StdFs], Ffi[FetchSys]] {
+// A TCP socket of `family`: its descriptor, or none with `err` set.
+pub fn socket_open(family: i32, inout err: u32) -> Option[i32] eff [Ffi[StdFs], Ffi[FetchSys]] {
     let fd = match socket(family, SOCK_STREAM, 0) {
         Result::Ok(fd) => fd,
         Result::Err(error) => {
             err = code_of(error);
-            return -1;
+            return Option::None;
         },
     };
     let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -211,7 +211,7 @@ pub fn socket_open(family: i32, inout err: u32) -> i32 eff [Ffi[StdFs], Ffi[Fetc
         Result::Err(error) => {
             os_close(fd);
             err = code_of(error);
-            return -1;
+            return Option::None;
         },
     }
     if SO_NOSIGPIPE != 0 {
@@ -223,7 +223,7 @@ pub fn socket_open(family: i32, inout err: u32) -> i32 eff [Ffi[StdFs], Ffi[Fetc
         let _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, in on.as_slice());
     }
     err = 0;
-    fd
+    Option::Some(fd)
 }
 
 // Start connecting to `address`: `CONNECT_DONE`, `CONNECT_PENDING` (wait to
@@ -248,16 +248,17 @@ pub fn socket_connect(fd: i32, in address: Slice[u8], inout err: u32) -> u32 eff
     CONNECT_FAILED
 }
 
-// Wait to write (or read) on `fd` for `millis`: more than 0 when ready, 0 on
-// a timeout, -1 with `err` set.
-pub fn socket_wait(fd: i32, write: bool, millis: i32, inout err: u32) -> i32 eff [Ffi[FetchSys]] {
+// Wait to write (or read) on `fd` for `millis`: whether it is ready before the
+// timeout, or none with `err` set.
+pub fn socket_wait(fd: i32, write: bool, millis: i32, inout err: u32) -> Option[bool]
+    eff [Ffi[FetchSys]] {
     let events = if write { POLLOUT } else { POLLIN };
     let mut entry = FetchPoll { fd, events, revents: 0 };
     match poll(inout entry, 1, millis) {
-        Result::Ok(r) => r,
+        Result::Ok(r) => Option::Some(r > 0),
         Result::Err(error) => {
             err = code_of(error);
-            -1
+            Option::None
         },
     }
 }
@@ -276,24 +277,25 @@ pub fn socket_error(fd: i32, inout err: u32) -> u32 eff [Ffi[FetchSys]] {
     }
 }
 
-// The bytes sent, or -1 with `err` set.
-pub fn socket_send(fd: i32, in data: Slice[u8], inout err: u32) -> i64 eff [Ffi[FetchSys]] {
+// The bytes sent, or none with `err` set.
+pub fn socket_send(fd: i32, in data: Slice[u8], inout err: u32) -> Option[u64] eff [Ffi[FetchSys]] {
     match send(fd, in data, MSG_NOSIGNAL) {
-        Result::Ok(n) => widen_i64(n),
+        Result::Ok(n) => Option::Some(wrapping_u64(widen_i64(n))),
         Result::Err(error) => {
             err = code_of(error);
-            -1
+            Option::None
         },
     }
 }
 
-// The bytes received into `buf` (0 at end of stream), or -1 with `err` set.
-pub fn socket_recv(fd: i32, inout buf: ChunkSeq[u8], inout err: u32) -> i64 eff [Ffi[FetchSys]] {
+// The bytes received into `buf` (0 at end of stream), or none with `err` set.
+pub fn socket_recv(fd: i32, inout buf: ChunkSeq[u8], inout err: u32) -> Option[u64]
+    eff [Ffi[FetchSys]] {
     match recv(fd, inout buf.as_slice_mut(), 0) {
-        Result::Ok(n) => widen_i64(n),
+        Result::Ok(n) => Option::Some(wrapping_u64(widen_i64(n))),
         Result::Err(error) => {
             err = code_of(error);
-            -1
+            Option::None
         },
     }
 }
@@ -365,6 +367,25 @@ pub fn system_root_for(
 
 // ---------------------------------------------------------------------------
 // Locks and owners.
+
+// Take the exclusive lock of the open file `fd`, waiting for whoever holds it:
+// `LOCK_TAKEN`, or `LOCK_FAILED` with `err` set to the error word.
+pub fn lock_exclusive_waiting(fd: i32, inout err: u64) -> u32 eff [Ffi[TufSys]] {
+    loop {
+        match flock(fd, LOCK_EX) {
+            Result::Ok(_) => return LOCK_TAKEN,
+            Result::Err(error) => {
+                let code = code_of(error);
+                if code == LOCK_EINTR {
+                    continue;
+                }
+                err = os_error_word(code);
+                return LOCK_FAILED;
+            },
+        }
+    }
+    LOCK_FAILED
+}
 
 // Take the exclusive lock of the open file `fd` without waiting: `LOCK_TAKEN`,
 // `LOCK_HELD` by another, or `LOCK_FAILED` with `err` set to the error word.

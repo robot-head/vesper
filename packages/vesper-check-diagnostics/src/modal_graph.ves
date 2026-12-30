@@ -1,10 +1,12 @@
 use @vesper/ast::{Ast, TYPE_FUNCTION, TYPE_NAMED, TYPE_TUPLE, list_at, list_len, none, type_at};
 use @vesper/check-collect::{is_scalar_text, name_text};
+use @vesper/check-collect::signature::enclosing_impl;
 use @vesper/check-data::names::region_handle_name;
 use @vesper/check-data::types::{RESULT_NAME, TyMode};
 use @vesper/check-data::util::{n32, u32_at, u64_at};
 use @vesper/front::parse::{MODE_LIFO_BIT, MODE_PINNED_BIT};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
+use self::index_binders::CallBinders;
 use self::modal_rows::{function_row, nominal_row};
 use self::modal_transfer::{
     INVALID_FLOOR,
@@ -40,7 +42,8 @@ const NO_ROW: u64 = 18446744073709551615;
 // appends three tables of one word per name symbol (the module's first
 // top-level function of that name, its first nominal row, and the ADT that
 // declares a variant spelled that way), so that a use of a name reads its row
-// instead of scanning every item or declaration.
+// instead of scanning every item or declaration. A final table maps
+// function IDs to their first enclosing impl.
 // A graph with an error has no tables.
 fn graph_rows(in a: Ast) -> u64 {
     a.adts.len() +% a.type_aliases.len()
@@ -51,7 +54,7 @@ pub fn indexed(in a: Ast, in graph: ChunkSeq[u64]) -> bool {
 }
 
 fn table_row(in a: Ast, in graph: ChunkSeq[u64], table: u64, name: u32) -> u64 {
-    let names = (graph.len() -% graph_rows(in a)) / NAME_TABLES;
+    let names = a.names.len();
     if widen_u64(name) >= names {
         return NO_ROW;
     }
@@ -66,7 +69,18 @@ const CONSTRUCTOR_TABLE: u64 = 2;
 pub fn index_names(in a: Ast, inout graph: ChunkSeq[u64]) {
     let names = a.names.len();
     let first = graph.len();
-    graph.resize(first +% names *% NAME_TABLES, NO_ROW);
+    let owners = first +% names *% NAME_TABLES;
+    graph.resize(owners +% a.fns.len(), NO_ROW);
+    for i in 0..a.impls.len() {
+        if let Option::Some(block) = a.impls.at(i) {
+            for j in 0..list_len(in a, block.methods) {
+                let id = widen_u64(list_at(in a, block.methods, j));
+                if id < a.fns.len() && u64_at(in graph, owners +% id) == NO_ROW {
+                    graph.try_set(owners +% id, i);
+                }
+            }
+        }
+    }
     let functions = first +% FUNCTION_TABLE *% names;
     let nominals = first +% NOMINAL_TABLE *% names;
     let constructors = first +% CONSTRUCTOR_TABLE *% names;
@@ -102,6 +116,22 @@ pub fn index_names(in a: Ast, inout graph: ChunkSeq[u64]) {
             note_constructor(inout graph, constructors, names, widen_u64(spelled), adt.name);
         }
     }
+}
+
+// Same first match as enclosing_impl. Unindexed graphs and IDs outside
+// the arena keep the ordered scan, including malformed method lists.
+pub fn method_context(in a: Ast, in graph: ChunkSeq[u64], id: u32) -> (u32, u32) {
+    if !indexed(in a, in graph) || widen_u64(id) >= a.fns.len() {
+        return enclosing_impl(in a, id);
+    }
+    let owners = graph_rows(in a) +% a.names.len() *% NAME_TABLES;
+    let row = u64_at(in graph, owners +% widen_u64(id));
+    if row != NO_ROW {
+        if let Option::Some(block) = a.impls.at(row) {
+            return (block.generics, block.ty);
+        }
+    }
+    (none(), none())
 }
 
 const CONSTRUCTOR_SEPARATOR: Str = "::";
@@ -379,11 +409,72 @@ pub fn graph_of(in a: Ast, inout error: Option[GateDiagnostic]) -> ChunkSeq[u64]
     graph
 }
 
+// Resolve a default in its declaration scope. Each earlier parameter
+// contributes the facts of its actual argument, shadowing nominal names.
+pub fn instantiated_facts(
+    in a: Ast,
+    in graph: ChunkSeq[u64],
+    t: u32,
+    binders: CallBinders,
+    in arguments: Slice[u64],
+) -> u64 {
+    let node = type_at(in a, base_type(in a, t));
+    let layout = modal_bits();
+    let mut bits = annotation_facts(annotation(in a, t), layout);
+    if node.kind == TYPE_NAMED {
+        for i in 0..binders.len(in a) {
+            if binders.name(in a, i) == node.a {
+                return bits | arguments.try_get(i).unwrap_or(0);
+            }
+        }
+        bits = bits | nominal(in a, in graph, node.a);
+        if node.a == symbol(in a, CAPSULE) {
+            return bits;
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        return bits | EXTERNAL;
+    } else if node.kind != TYPE_TUPLE {
+        return EXTERNAL;
+    }
+    let args = if node.kind == TYPE_TUPLE {
+        node.a
+    } else {
+        node.b
+    };
+    for i in 0..list_len(in a, args) {
+        let arg = list_at(in a, args, i);
+        let child = instantiated_facts(in a, in graph, arg, binders, in arguments);
+        bits = join_argument(bits, child, annotation(in a, arg), layout);
+    }
+    bits
+}
+
 test {
     use @vesper/ast::lower::{lower_source};
     use self::gate_diagnostic::{gate_code};
 
     const FIELD_MODE_ERROR: Str = "E0105";
+
+    fn test_method_index_agrees_with_the_enclosing_impl_scan() -> bool {
+        let a = lower_source(
+            in "struct A[T] { value: T } struct B { value: u64 } impl[T] A[T] { fn get(in self) {} } fn get() {} impl B { fn get(in self) {} }"
+        )
+            .ast;
+        let mut graph = ChunkSeq::new[u64]();
+        graph.resize(a.adts.len(), 0);
+        index_names(in a, inout graph);
+        if a.impls.len() != 2 || a.fns.len() != 3 {
+            return false;
+        }
+        for i in 0..a.fns.len() {
+            let (expected, ty) = enclosing_impl(in a, n32(i));
+            let (actual, owner) = method_context(in a, in graph, n32(i));
+            if expected != actual || ty != owner {
+                return false;
+            }
+        }
+        true
+    }
 
     fn blocked(in src: Str) -> bool {
         let a = lower_source(in src).ast;

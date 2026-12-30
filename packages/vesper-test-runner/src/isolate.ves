@@ -1,0 +1,235 @@
+// A fence owns its free functions. Give them private names in the shared
+// module and keep lexical bindings, field names, strings and comments intact.
+use @vesper-std/bytes::ascii::UNDERSCORE;
+use @vesper/ast::{
+    Ast,
+    EX_BLOCK,
+    EX_NAME,
+    expr_at,
+    fn_node_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    stmt_at,
+};
+use @vesper/ast::generators::{EX_CLOSURE, EX_FOR, EX_MATCH, STMT_LET, binding_matches};
+use @vesper/front::kinds::{
+    k_block_comment,
+    k_colon,
+    k_comment,
+    k_fn,
+    k_lower,
+    k_upper,
+    k_whitespace,
+};
+use @vesper/front::parse::contextual_name;
+use self::discover::toks;
+use self::source::function_of;
+use self::util::push_decimal;
+
+const ARM_WORDS: u64 = 2;
+const HELPER: Str = "_fn";
+// `ExprNode.kind` of a struct literal: `b` lists (field, value) pairs.
+const EX_STRUCT: u8 = 4;
+const FIELD_WORDS: u64 = 2;
+const FIELD_VALUE: Str = ": ";
+
+pub struct Edit {
+    start: u64,
+    end: u64,
+    name: ChunkSeq[u8],
+}
+
+fn parameter(in a: Ast, params: u32, name: u32) -> bool {
+    for i in 0..list_len(in a, params) {
+        if param_at(in a, list_at(in a, params, i)).name == name {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn declared(in a: Ast, name: u32) -> bool {
+    for i in 0..a.m_items.len() {
+        if let Option::Some(f) = function_of(in a, i) {
+            if f.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Test the actual scope. In particular, a let does not bind its own RHS.
+pub fn bound(in a: Ast, name: u32, at: u32) -> bool {
+    // Every function node, so that method parameters count. A node past the
+    // last one ends at 0.
+    let mut node: u32 = 0;
+    loop {
+        let f = fn_node_at(in a, node);
+        if f.end == 0 {
+            break;
+        }
+        if f.start <= at && at < f.end && parameter(in a, f.params, name) {
+            return true;
+        }
+        node = node +% 1;
+    }
+    for i in 0..a.exprs.len() {
+        let n = expr_at(in a, wrapping_u32(i));
+        if n.start > at || at >= n.end {
+            continue;
+        }
+        if n.kind == EX_BLOCK {
+            for j in 0..list_len(in a, n.a) {
+                let s = stmt_at(in a, list_at(in a, n.a, j));
+                if s.kind == STMT_LET
+                    && s.value != none()
+                    && expr_at(in a, s.value).end <= at
+                    && binding_matches(in a, s.pat, name, true)
+                {
+                    return true;
+                }
+            }
+        } else if n.kind == EX_CLOSURE && parameter(in a, n.a, name) {
+            return true;
+        } else if n.kind == EX_FOR
+            && expr_at(in a, n.c).start <= at
+            && binding_matches(in a, n.a, name, true)
+        {
+            return true;
+        } else if n.kind == EX_MATCH {
+            for j in 0..(list_len(in a, n.b) / ARM_WORDS) {
+                let row = j *% ARM_WORDS;
+                let body = expr_at(in a, list_at(in a, n.b, row +% 1));
+                if body.start <= at
+                    && at < body.end
+                    && binding_matches(in a, list_at(in a, n.b, row), name, true)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn refers(in a: Ast, name: u32, at: u64, end: u64) -> bool {
+    for i in 0..a.exprs.len() {
+        let node = expr_at(in a, wrapping_u32(i));
+        if node.kind == EX_NAME
+            && node.a == name
+            && widen_u64(node.start) == at
+            && widen_u64(node.end) == end
+        {
+            return !bound(in a, name, node.start);
+        }
+    }
+    false
+}
+
+// Whether the name at `at` is a shorthand struct field, which spells both the
+// field's label and its value.
+fn shorthand_field(in a: Ast, name: u32, at: u64) -> bool {
+    for i in 0..a.exprs.len() {
+        let node = expr_at(in a, wrapping_u32(i));
+        if node.kind != EX_STRUCT {
+            continue;
+        }
+        for j in 0..(list_len(in a, node.b) / FIELD_WORDS) {
+            let row = j *% FIELD_WORDS;
+            if list_at(in a, node.b, row) != name {
+                continue;
+            }
+            let value = expr_at(in a, list_at(in a, node.b, row +% 1));
+            if value.kind == EX_NAME && value.a == name && widen_u64(value.start) == at {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn replacement(
+    in a: Ast,
+    in base: Ast,
+    in wrapper: Slice[u8],
+    name: u32,
+    entry: u32,
+) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in wrapper);
+    if name != entry {
+        result.extend(in HELPER.as_bytes());
+        push_decimal(inout result, widen_u64(name));
+        while a.names.lookup_view(in result.as_slice()).is_some()
+            || base.names.lookup_view(in result.as_slice()).is_some()
+        {
+            result.push(UNDERSCORE);
+        }
+    }
+    result
+}
+
+pub fn edits(
+    in a: Ast,
+    in base: Ast,
+    in src: Slice[u8],
+    in entry: Slice[u8],
+    in wrapper: Slice[u8],
+) -> ChunkSeq[Edit] {
+    let mut changes = ChunkSeq::new[Edit]();
+    let Option::Some(sym) = a.names.lookup_view(in entry) else {
+        return changes;
+    };
+    // Never substitute a name inherited from the documented module.
+    if !declared(in a, sym.id()) {
+        return changes;
+    }
+    let tokens = toks(in src);
+    let mut previous = k_whitespace();
+    for i in 0..tokens.kind.len() {
+        let kind = tokens.kind.try_get(i).unwrap_or(k_whitespace());
+        if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
+            continue;
+        }
+        let header = previous == k_fn();
+        // An explicit `label: value` has a colon before its value.
+        let labeled = previous == k_colon();
+        previous = kind;
+        if kind != k_lower() && kind != k_upper() && !contextual_name(kind) {
+            continue;
+        }
+        let start = tokens.start.try_get(i).unwrap_or(0);
+        let end = tokens.end.try_get(i).unwrap_or(start);
+        let Option::Some(s) = a.names.lookup_view(in src[start..end]) else {
+            continue;
+        };
+        let name = s.id();
+        if !declared(in a, name) {
+            continue;
+        }
+        let mut definition = false;
+        if header {
+            for j in 0..a.m_items.len() {
+                if let Option::Some(f) = function_of(in a, j) {
+                    if f.name == name && widen_u64(f.start) <= start && end <= widen_u64(f.end) {
+                        definition = true;
+                    }
+                }
+            }
+        }
+        if definition || refers(in a, name, start, end) {
+            let mut renamed = ChunkSeq::new[u8]();
+            if !definition && !labeled && shorthand_field(in a, name, start) {
+                renamed.extend(in src[start..end]);
+                renamed.extend(in FIELD_VALUE.as_bytes());
+            }
+            let fresh = replacement(in a, in base, in wrapper, name, sym.id());
+            renamed.extend(in fresh.as_slice());
+            changes.push(Edit { start, end, name: renamed });
+        }
+    }
+    changes
+}

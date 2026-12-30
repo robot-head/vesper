@@ -41,9 +41,11 @@ use @vesper/front::kinds::{
 use @vesper/front::lex::{lex_with_limits, token_end};
 use @vesper/front::parse::{hard_depth, parse_tokens};
 use self::json::{pack, put, put_bytes, put_u64};
-use self::ownership::tab_u;
+use self::ownership::{g64, g8, inc, tab_u};
 
-const NONE64: u64 = 18446744073709551615;
+// The harness input's word for no name span.
+@allow(adhoc_sentinel_protocol, reason = "the harness input's word for no name span")
+const WIRE_NO_NAME: u64 = 18446744073709551615;
 
 // `DeclarationKind` and `DeclarationStatus` as the harness numbers them.
 const D_OTHER: u64 = 0;
@@ -61,7 +63,6 @@ const R_HEADER: u8 = 1;
 const R_MEMBER: u8 = 2;
 
 // Why there is no repaired view (`Unavailable`).
-const U_NONE: u8 = 0;
 const U_OPAQUE: u8 = 1;
 const U_CONTEXT: u8 = 2;
 const U_HEADER: u8 = 3;
@@ -72,18 +73,6 @@ const MAX_DAMAGED: u64 = 16;
 const MAX_PARSES: u64 = 64;
 const MAX_TOKENS: u64 = 65536;
 
-fn g64(in column: Slice[u64], i: u64) -> u64 {
-    column.try_get(i).unwrap_or(0)
-}
-
-fn g8(in column: Slice[u8], i: u64) -> u8 {
-    column.try_get(i).unwrap_or(0)
-}
-
-fn inc(value: u64) -> u64 {
-    value +% 1
-}
-
 // The significant tokens (no whitespace, comments or end of file): kind,
 // start and end.
 struct Tk {
@@ -93,7 +82,7 @@ struct Tk {
 }
 
 // The recovery parse (`RecoverySyntax`): declarations (kind, status, span,
-// name span or NONE64), sites (owner or NONE64, span) and diagnostic spans.
+// name span when there is one), sites (owner, span) and diagnostic spans.
 struct Rs {
     damaged: ChunkSeq[u64],
     src: ChunkSeq[u8],
@@ -101,7 +90,7 @@ struct Rs {
     decl_status: ChunkSeq[u64],
     decl_start: ChunkSeq[u64],
     decl_end: ChunkSeq[u64],
-    decl_name_start: ChunkSeq[u64],
+    decl_name_start: ChunkSeq[Option[u64]],
     decl_name_end: ChunkSeq[u64],
     site_owner: ChunkSeq[u64],
     site_start: ChunkSeq[u64],
@@ -130,10 +119,11 @@ struct Patches {
     closer_count: ChunkSeq[u64],
     kind: ChunkSeq[u8],
     depth: ChunkSeq[u64],
-    keep_from: ChunkSeq[u64],
+    // Where the blanked bytes end, when not at `blank_end`.
+    keep_from: ChunkSeq[Option[u64]],
     scope_start: ChunkSeq[u64],
     scope_end: ChunkSeq[u64],
-    fn_start: ChunkSeq[u64],
+    fn_start: ChunkSeq[Option[u64]],
     closer_pool: ChunkSeq[u8],
 }
 
@@ -145,10 +135,10 @@ fn patches_new() -> Patches {
         closer_count: ChunkSeq::new[u64](),
         kind: ChunkSeq::new[u8](),
         depth: ChunkSeq::new[u64](),
-        keep_from: ChunkSeq::new[u64](),
+        keep_from: ChunkSeq::new[Option[u64]](),
         scope_start: ChunkSeq::new[u64](),
         scope_end: ChunkSeq::new[u64](),
-        fn_start: ChunkSeq::new[u64](),
+        fn_start: ChunkSeq::new[Option[u64]](),
         closer_pool: ChunkSeq::new[u8](),
     }
 }
@@ -266,19 +256,19 @@ fn push_patch(
     cut: u64,
     blank_end: u64,
     cl_from: u64,
-    cl_to: u64,
+    cl_to: Option[u64],
     kind: u8,
     depth: u64,
-    keep_from: u64,
+    keep_from: Option[u64],
     scope_start: u64,
     scope_end: u64,
-    fn_start: u64,
+    fn_start: Option[u64],
 ) {
     patches.cut.push(cut);
     patches.blank_end.push(blank_end);
     let closer_start = patches.closer_pool.len();
-    if cl_to != NONE64 {
-        closers(inout patches.closer_pool, in opens, cl_from, cl_to);
+    if let Option::Some(to) = cl_to {
+        closers(inout patches.closer_pool, in opens, cl_from, to);
     }
     patches.closer_start.push(closer_start);
     patches.closer_count.push(patches.closer_pool.len() -% closer_start);
@@ -296,8 +286,8 @@ fn candidates(in tokens: Tk, kind: u64, scope_start: u64, scope_end: u64, damage
     let opens = open_at(in tokens, scope_start, damage);
     let mut patches = patches_new();
     let token_count = tokens.kind.len();
-    let mut fn_start = NONE64;
-    let mut next_fn = NONE64;
+    let mut fn_start: Option[u64] = Option::None;
+    let mut next_fn: Option[u64] = Option::None;
     for i in 0..token_count {
         let tok_start = g64(in tokens.tok_start.as_slice(), i);
         if scope_start <= tok_start
@@ -305,33 +295,36 @@ fn candidates(in tokens: Tk, kind: u64, scope_start: u64, scope_end: u64, damage
             && g8(in tokens.kind.as_slice(), i) == k_fn()
         {
             if tok_start < damage {
-                fn_start = tok_start;
-            } else if next_fn == NONE64 {
-                next_fn = tok_start;
+                fn_start = Option::Some(tok_start);
+            } else if next_fn == Option::None {
+                next_fn = Option::Some(tok_start);
             }
         }
     }
     let member = kind == D_STRUCT || kind == D_ENUM || kind == D_EFFECT;
     let base: u64 = if kind == D_IMPL { 1 } else { 0 };
     let depth_n = opens.kind.len();
-    let mut body_level = NONE64;
+    let mut body_level: Option[u64] = Option::None;
     let mut i = base;
     loop {
         if i >= depth_n {
             break;
         }
         if g8(in opens.kind.as_slice(), i) == k_l_brace() {
-            body_level = i;
+            body_level = Option::Some(i);
             break;
         }
         i = inc(i);
     }
-    let scope_from = if member || fn_start == NONE64 {
-        scope_start
-    } else {
-        fn_start
+    let scope_from = match fn_start {
+        Option::Some(at) if !member => at,
+        _ => scope_start,
     };
-    if !member && body_level != NONE64 {
+    let block_level = match body_level {
+        Option::Some(level) if !member => Option::Some(level),
+        _ => Option::None,
+    };
+    if let Option::Some(body_level) = block_level {
         // Statement repair at each enclosing block, innermost first.
         let mut level = depth_n;
         loop {
@@ -345,19 +338,24 @@ fn candidates(in tokens: Tk, kind: u64, scope_start: u64, scope_end: u64, damage
             let cut = g64(in opens.cut.as_slice(), level);
             let depth = level -% body_level;
             // Inside an impl, first keep the later methods.
-            if kind == D_IMPL && next_fn != NONE64 {
+            let later = if kind == D_IMPL {
+                next_fn
+            } else {
+                Option::None
+            };
+            if let Option::Some(next) = later {
                 push_patch(
                     inout patches,
                     in opens,
                     cut,
-                    next_fn,
+                    next,
                     base,
-                    level,
+                    Option::Some(level),
                     R_BODY,
                     depth,
-                    NONE64,
+                    Option::None,
                     scope_from,
-                    next_fn,
+                    next,
                     fn_start,
                 );
             }
@@ -367,10 +365,10 @@ fn candidates(in tokens: Tk, kind: u64, scope_start: u64, scope_end: u64, damage
                 cut,
                 scope_end,
                 0,
-                level,
+                Option::Some(level),
                 R_BODY,
                 depth,
-                NONE64,
+                Option::None,
                 scope_from,
                 scope_end,
                 fn_start,
@@ -381,49 +379,45 @@ fn candidates(in tokens: Tk, kind: u64, scope_start: u64, scope_end: u64, damage
     if !member {
         // Header repair: close the parameter list at its last complete
         // parameter (or drop a damaged signature tail) and keep the body.
-        if fn_start == NONE64 {
+        let Option::Some(header_start) = fn_start else {
             return patches;
-        }
-        let limit = if next_fn == NONE64 {
-            scope_end
-        } else {
-            next_fn
         };
-        let mut body = NONE64;
-        let mut rparen = NONE64;
+        let limit = next_fn.unwrap_or(scope_end);
+        let mut body: Option[u64] = Option::None;
+        let mut rparen: Option[u64] = Option::None;
         for j in 0..token_count {
             let tok_start = g64(in tokens.tok_start.as_slice(), j);
             let tok_end = g64(in tokens.tok_end.as_slice(), j);
             if scope_start <= tok_start && tok_end <= scope_end {
                 let tok_kind = g8(in tokens.kind.as_slice(), j);
-                if body == NONE64
+                if body == Option::None
                     && tok_kind == k_l_brace()
                     && tok_start >= damage
                     && tok_start < limit
                 {
-                    body = tok_start;
+                    body = Option::Some(tok_start);
                 }
-                if tok_kind == k_r_paren() && tok_start >= fn_start && tok_end <= damage {
-                    rparen = tok_end;
+                if tok_kind == k_r_paren() && tok_start >= header_start && tok_end <= damage {
+                    rparen = Option::Some(tok_end);
                 }
             }
         }
-        if body == NONE64 {
+        let Option::Some(body) = body else {
             return patches;
-        }
-        let mut params = NONE64;
+        };
+        let mut params: Option[u64] = Option::None;
         let mut open_index = base;
         loop {
             if open_index >= depth_n {
                 break;
             }
             if g8(in opens.kind.as_slice(), open_index) == k_l_paren() {
-                params = open_index;
+                params = Option::Some(open_index);
                 break;
             }
             open_index = inc(open_index);
         }
-        if params != NONE64 {
+        if let Option::Some(params) = params {
             patches.cut.push(g64(in opens.cut.as_slice(), params));
             patches.blank_end.push(body);
             patches.closer_start.push(patches.closer_pool.len());
@@ -431,22 +425,22 @@ fn candidates(in tokens: Tk, kind: u64, scope_start: u64, scope_end: u64, damage
             patches.closer_count.push(1);
             patches.kind.push(R_HEADER);
             patches.depth.push(0);
-            patches.keep_from.push(body);
-            patches.scope_start.push(fn_start);
+            patches.keep_from.push(Option::Some(body));
+            patches.scope_start.push(header_start);
             patches.scope_end.push(limit);
             patches.fn_start.push(fn_start);
-        } else if rparen != NONE64 {
+        } else if let Option::Some(rparen) = rparen {
             push_patch(
                 inout patches,
                 in opens,
                 rparen,
                 body,
                 0,
-                NONE64,
+                Option::None,
                 R_HEADER,
                 0,
-                body,
-                fn_start,
+                Option::Some(body),
+                header_start,
                 limit,
                 fn_start,
             );
@@ -463,13 +457,13 @@ fn candidates(in tokens: Tk, kind: u64, scope_start: u64, scope_end: u64, damage
                 g64(in opens.cut.as_slice(), level),
                 scope_end,
                 0,
-                level,
+                Option::Some(level),
                 R_MEMBER,
                 (depth_n -% 1) -% level,
-                NONE64,
+                Option::None,
                 scope_start,
                 scope_end,
-                NONE64,
+                Option::None,
             );
             break;
         }
@@ -498,14 +492,17 @@ fn blank(inout bytes: ChunkSeq[u8], s: u64, e: u64) {
     }
 }
 
+// Where patch `patch` keeps the source again, when it says.
+fn kept_from(in patches: Patches, patch: u64) -> Option[u64] {
+    patches.keep_from.try_get(patch).unwrap_or(Option::None)
+}
+
 // `apply`: blank from the cut, then write the closers over its first
 // non-newline bytes.
 fn apply(inout bytes: ChunkSeq[u8], in patches: Patches, patch: u64) -> bool {
-    let keep = g64(in patches.keep_from.as_slice(), patch);
-    let mut end = if keep == NONE64 {
-        g64(in patches.blank_end.as_slice(), patch)
-    } else {
-        keep
+    let mut end = match kept_from(in patches, patch) {
+        Option::Some(keep) => keep,
+        Option::None => g64(in patches.blank_end.as_slice(), patch),
     };
     if end > bytes.len() {
         end = bytes.len();
@@ -640,6 +637,14 @@ fn copy_bytes(in from: ChunkSeq[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
+// Whether a damage at `at` comes before the first found so far.
+fn comes_first(at: u64, found: Option[u64]) -> bool {
+    match found {
+        Option::Some(first) => at < first,
+        Option::None => true,
+    }
+}
+
 // `repair` into `out`: the regions (`G` rows), then `T` and the repaired
 // text; or `U` and the reason there is no repaired view.
 fn repair(
@@ -678,10 +683,7 @@ fn repair(
     // Sites outside every recovery.damaged declaration cannot be repaired by a cut.
     for i in 0..recovery.site_owner.len() {
         let owner = g64(in recovery.site_owner.as_slice(), i);
-        if owner == NONE64
-            || owner >= decl_count
-            || g64(in recovery.decl_status.as_slice(), owner) == S_COMPLETE
-        {
+        if owner >= decl_count || g64(in recovery.decl_status.as_slice(), owner) == S_COMPLETE {
             return unavailable(inout r#out, U_CONTEXT);
         }
     }
@@ -714,13 +716,13 @@ fn repair(
         let decl_start = g64(in recovery.decl_start.as_slice(), index);
         let decl_end = g64(in recovery.decl_end.as_slice(), index);
         // The first damage: its sites, then diagnostics starting inside it.
-        let mut damage_start = NONE64;
+        let mut found_start: Option[u64] = Option::None;
         let mut damage_end: u64 = 0;
         for q in 0..recovery.site_owner.len() {
             if g64(in recovery.site_owner.as_slice(), q) == index {
                 let site_start = g64(in recovery.site_start.as_slice(), q);
-                if damage_start == NONE64 || site_start < damage_start {
-                    damage_start = site_start;
+                if comes_first(site_start, found_start) {
+                    found_start = Option::Some(site_start);
                     damage_end = g64(in recovery.site_end.as_slice(), q);
                 }
             }
@@ -729,16 +731,16 @@ fn repair(
             let diag_start = g64(in recovery.diag_start.as_slice(), q);
             if decl_start <= diag_start
                 && diag_start < decl_end
-                && (damage_start == NONE64 || diag_start < damage_start)
+                && comes_first(diag_start, found_start)
             {
-                damage_start = diag_start;
+                found_start = Option::Some(diag_start);
                 damage_end = g64(in recovery.diag_end.as_slice(), q);
             }
         }
-        if damage_start == NONE64 {
-            damage_start = decl_end;
+        if found_start == Option::None {
             damage_end = decl_end;
         }
+        let mut damage_start = found_start.unwrap_or(decl_end);
         let patches = candidates(in tokens, kind, decl_start, decl_end, damage_start);
         if patches.cut.is_empty() {
             if kind == D_FUNCTION || kind == D_IMPL {
@@ -746,7 +748,7 @@ fn repair(
             }
             return unavailable(inout r#out, U_CONTEXT);
         }
-        let mut accepted = NONE64;
+        let mut accepted: Option[u64] = Option::None;
         for patch in 0..patches.cut.len() {
             if parses_left == 0 {
                 return unavailable(inout r#out, U_RESOURCE);
@@ -771,21 +773,25 @@ fn repair(
                 Option::None => false,
             };
             if ok {
-                accepted = patch;
+                accepted = Option::Some(patch);
                 break;
             }
         }
-        if accepted == NONE64 {
+        let Option::Some(patch) = accepted else {
             return unavailable(inout r#out, U_UNPARSED);
-        }
-        let patch = accepted;
+        };
         // The region's name: `Owner::method` inside an impl.
         r#out.push(71);
         r#out.push(9);
-        let fn_start = g64(in patches.fn_start.as_slice(), patch);
-        if kind == D_IMPL && fn_start != NONE64 {
-            let name_start = g64(in recovery.decl_name_start.as_slice(), index);
-            if name_start != NONE64 {
+        let fn_start = patches.fn_start.try_get(patch).unwrap_or(Option::None);
+        let name_start = recovery.decl_name_start.try_get(index).unwrap_or(Option::None);
+        let method_at = if kind == D_IMPL {
+            fn_start
+        } else {
+            Option::None
+        };
+        if let Option::Some(method_at) = method_at {
+            if let Option::Some(name_start) = name_start {
                 put_span(
                     inout r#out,
                     in recovery.src,
@@ -816,7 +822,7 @@ fn repair(
             r#out.push(58);
             let mut found = false;
             for q in 0..tokens.kind.len() {
-                if g64(in tokens.tok_start.as_slice(), q) > fn_start
+                if g64(in tokens.tok_start.as_slice(), q) > method_at
                     && g8(in tokens.kind.as_slice(), q) == k_lower()
                 {
                     put_span(
@@ -833,8 +839,7 @@ fn repair(
                 r#out.push(63);
             }
         } else {
-            let name_start = g64(in recovery.decl_name_start.as_slice(), index);
-            if name_start != NONE64 {
+            if let Option::Some(name_start) = name_start {
                 put_span(
                     inout r#out,
                     in recovery.src,
@@ -900,7 +905,7 @@ fn repair(
         chosen.closer_count.push(closer_count);
         chosen.kind.push(patch_kind);
         chosen.depth.push(g64(in patches.depth.as_slice(), patch));
-        chosen.keep_from.push(g64(in patches.keep_from.as_slice(), patch));
+        chosen.keep_from.push(kept_from(in patches, patch));
         chosen.scope_start.push(0);
         chosen.scope_end.push(0);
         chosen.fn_start.push(fn_start);
@@ -935,6 +940,14 @@ fn word(in bytes: Slice[u8], inout reader: Rd) -> u64 {
     value
 }
 
+fn name_word(value: u64) -> Option[u64] {
+    if value == WIRE_NO_NAME {
+        Option::None
+    } else {
+        Option::Some(value)
+    }
+}
+
 // The harness input: the declarations (kind, status, span, name span or
 // all ones), the sites (owner or all ones, span), the diagnostic spans,
 // the limits (source bytes, diagnostics, depth), the round count and the
@@ -955,7 +968,7 @@ pub fn lens_repair_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         decl_status: ChunkSeq::new[u64](),
         decl_start: ChunkSeq::new[u64](),
         decl_end: ChunkSeq::new[u64](),
-        decl_name_start: ChunkSeq::new[u64](),
+        decl_name_start: ChunkSeq::new[Option[u64]](),
         decl_name_end: ChunkSeq::new[u64](),
         site_owner: ChunkSeq::new[u64](),
         site_start: ChunkSeq::new[u64](),
@@ -973,7 +986,7 @@ pub fn lens_repair_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         }
         recovery.decl_start.push(word(in bytes, inout reader));
         recovery.decl_end.push(word(in bytes, inout reader));
-        recovery.decl_name_start.push(word(in bytes, inout reader));
+        recovery.decl_name_start.push(name_word(word(in bytes, inout reader)));
         recovery.decl_name_end.push(word(in bytes, inout reader));
     }
     let site_count = word(in bytes, inout reader);

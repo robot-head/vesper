@@ -44,6 +44,7 @@ use @vesper/check-data::world::{
     Variant,
     bounds_new,
     constructor,
+    is_copy_type,
     mode_of,
 };
 use @vesper/span::{
@@ -69,11 +70,30 @@ use self::nav::{
     put_name,
     put_span_error,
     stmt_at,
+    w,
 };
 use self::proof_types::{effect_at, effects_at, ty_at};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+// The completion tiers, best first: a method that consumes a live linear
+// value; a candidate the frame allows, a struct field or a method that needs no
+// badge; one the frame blocks; and one past the capability ceiling.
+const TIER_DISCHARGES: u8 = 0;
+const TIER_FRAME_COMPATIBLE: u8 = 1;
+const TIER_BLOCKED: u8 = 2;
+const TIER_OVER_CEILING: u8 = 3;
+// `ctor`'s cache: not looked up, not a constructor, or the packed
+// constructor added to the base.
+const CACHE_UNTRIED: u64 = 0;
+const CACHE_NOT_A_CTOR: u64 = 1;
+const CACHE_CTOR_BASE: u64 = 2;
+// `constructor` packs an ADT's index above a variant's, each in half a word.
+const CTOR_ADT_SHIFT: u32 = 32;
+const CTOR_VARIANT_MASK: u64 = 4294967295;
+// The LSP `CompletionItemKind`s of the candidates.
+const KIND_METHOD: u64 = 2;
+const KIND_FIELD: u64 = 5;
 
 // `MAX_WORK` and `MAX_BINDINGS` of lens.rs.
 const MAX_WORK: u64 = 262144;
@@ -123,25 +143,23 @@ const CT_TUPLE: u8 = 2;
 const CT_FN: u8 = 3;
 const LINEAR: u8 = 2;
 
+const PASS_IN: u8 = 0;
+const PASS_INOUT: u8 = 1;
 const PASS_SINK: u8 = 2;
 
-fn g32(in column: Slice[u32], i: u64) -> u32 {
+pub fn g32(in column: Slice[u32], i: u64) -> u32 {
     column.try_get(i).unwrap_or(NONE)
 }
 
-fn g64(in column: Slice[u64], i: u64) -> u64 {
+pub fn g64(in column: Slice[u64], i: u64) -> u64 {
     column.try_get(i).unwrap_or(0)
 }
 
-fn g8(in column: Slice[u8], i: u64) -> u8 {
+pub fn g8(in column: Slice[u8], i: u64) -> u8 {
     column.try_get(i).unwrap_or(0)
 }
 
-fn w(value: u32) -> u64 {
-    widen_u64(value)
-}
-
-fn inc(value: u64) -> u64 {
+pub fn inc(value: u64) -> u64 {
     value +% 1
 }
 
@@ -183,6 +201,8 @@ struct Ow {
     binding_ty: ChunkSeq[u32],
     binding_linear: ChunkSeq[u8],
     binding_owned: ChunkSeq[u8],
+    // Set for an `in` parameter.
+    binding_shared: ChunkSeq[u8],
     binding_scope_start: ChunkSeq[u64],
     binding_scope_end: ChunkSeq[u64],
     // First and last event + 1 (0: none).
@@ -234,6 +254,7 @@ fn ow_new() -> Ow {
         binding_ty: ChunkSeq::new[u32](),
         binding_linear: ChunkSeq::new[u8](),
         binding_owned: ChunkSeq::new[u8](),
+        binding_shared: ChunkSeq::new[u8](),
         binding_scope_start: ChunkSeq::new[u64](),
         binding_scope_end: ChunkSeq::new[u64](),
         binding_first_event: ChunkSeq::new[u32](),
@@ -271,6 +292,7 @@ fn ow_clear(
         binding_origin_end,
         binding_origin_start,
         binding_owned,
+        binding_shared,
         binding_scope_end,
         binding_scope_start,
         binding_ty,
@@ -306,6 +328,7 @@ fn ow_clear(
     walker.binding_ty.clear();
     walker.binding_linear.clear();
     walker.binding_owned.clear();
+    walker.binding_shared.clear();
     walker.binding_scope_start.clear();
     walker.binding_scope_end.clear();
     walker.binding_first_event.clear();
@@ -514,6 +537,7 @@ fn bind(
         binding_origin_end,
         binding_origin_start,
         binding_owned,
+        binding_shared,
         binding_scope_end,
         binding_scope_start,
         binding_ty,
@@ -543,6 +567,7 @@ fn bind(
     walker.binding_ty.push(ty);
     walker.binding_linear.push(if linear { 1 } else { 0 });
     walker.binding_owned.push(if owned { 1 } else { 0 });
+    walker.binding_shared.push(0);
     walker.binding_scope_start.push(scope_start);
     walker.binding_scope_end.push(scope_end);
     walker.binding_first_event.push(0);
@@ -551,17 +576,22 @@ fn bind(
     true
 }
 
-// The innermost binding of `name` in scope, or NONE.
-fn lookup(in walker: Ow, name: u32) -> u32 {
+// Records that the binding made last is an `in` parameter.
+fn mark_shared(inout walker.{binding_shared}: Ow) {
+    let _ = walker.binding_shared.try_set(walker.binding_shared.len() -% 1, 1);
+}
+
+// The innermost binding of `name` in scope.
+fn lookup(in walker: Ow, name: u32) -> Option[u32] {
     let mut i = walker.scope.len();
     loop {
         if i == 0 {
-            return NONE;
+            return Option::None;
         }
         i = i -% 1;
         let binding = g32(in walker.scope.as_slice(), i);
         if g32(in walker.binding_name.as_slice(), w(binding)) == name {
-            return binding;
+            return Option::Some(binding);
         }
     }
 }
@@ -581,10 +611,9 @@ fn pop_scope(inout walker.{marks, scope}: Ow) {
 }
 
 fn record_use(inout walker: Ow, name: u32, start: u64, end: u64) {
-    let binding = lookup(in walker, name);
-    if binding == NONE {
+    let Option::Some(binding) = lookup(in walker, name) else {
         return;
-    }
+    };
     let event = wrapping_u32(walker.event_start.len());
     walker.event_start.push(start);
     walker.event_end.push(end);
@@ -607,8 +636,7 @@ fn record_use(inout walker: Ow, name: u32, start: u64, end: u64) {
 fn ty_of(in walker: Ow, in ctx: Ctx, in ast: Ast, expr_id: u32) -> u32 {
     let node = expr_at(in ast, expr_id);
     if node.kind == E_NAME {
-        let binding = lookup(in walker, node.a);
-        if binding != NONE {
+        if let Option::Some(binding) = lookup(in walker, node.a) {
             return g32(in walker.binding_ty.as_slice(), w(binding));
         }
     }
@@ -623,13 +651,14 @@ fn csym(inout walker.{buf}: Ow, in ctx: Ctx, in ast: Ast, sym: u32) -> u32 {
     ctx.names.lookup(in walker.buf.as_slice())
 }
 
-// `"::"` occurrences in name `sym`, and the end of the last one's qualifier.
+// `"::"` occurrences in name `sym`; when there are any, where the first and
+// the last start.
 fn path_parts(in ast: Ast, sym: u32, inout first: u64, inout last: u64) -> u64 {
     let (from, to) = ast.names.span(symbol_from_id(sym));
     let len = to -% from;
     let mut count: u64 = 0;
-    first = NONE64;
-    last = NONE64;
+    first = 0;
+    last = 0;
     let mut i: u64 = 0;
     loop {
         if inc(i) >= len {
@@ -639,7 +668,7 @@ fn path_parts(in ast: Ast, sym: u32, inout first: u64, inout last: u64) -> u64 {
         let next_byte = ast.names.text_byte(from +% inc(i)).unwrap_or(0);
         if cur_byte == 58 && next_byte == 58 {
             count = inc(count);
-            if first == NONE64 {
+            if count == 1 {
                 first = i;
             }
             last = i;
@@ -651,12 +680,16 @@ fn path_parts(in ast: Ast, sym: u32, inout first: u64, inout last: u64) -> u64 {
     count
 }
 
-// The bytes of name `sym` from `from` to `to` into `walker.buf`.
-fn name_slice(inout walker.{buf}: Ow, in ast: Ast, sym: u32, from: u64, to: u64) {
+// The bytes of name `sym` from `from` to `to`, or to its end, into
+// `walker.buf`.
+fn name_slice(inout walker.{buf}: Ow, in ast: Ast, sym: u32, from: u64, to: Option[u64]) {
     let (start, end) = ast.names.span(symbol_from_id(sym));
     walker.buf.clear();
     let mut i = start +% from;
-    let stop = if to == NONE64 { end } else { start +% to };
+    let stop = match to {
+        Option::Some(to) => start +% to,
+        Option::None => end,
+    };
     loop {
         if i >= stop {
             break;
@@ -669,11 +702,23 @@ fn name_slice(inout walker.{buf}: Ow, in ast: Ast, sym: u32, from: u64, to: u64)
     }
 }
 
-// `World::constructor(name)`: (ADT, variant index) packed, or NONE64.
-fn ctor(inout walker.{buf, ctors}: Ow, in ctx: Ctx, in ast: Ast, name: u32) -> u64 {
+// `constructor`'s answer: (ADT, variant index) packed, if there is one.
+fn packed_ctor(found: u64) -> Option[u64] {
+    if found == NONE64 {
+        Option::None
+    } else {
+        Option::Some(found)
+    }
+}
+
+// `World::constructor(name)`.
+fn ctor(inout walker.{buf, ctors}: Ow, in ctx: Ctx, in ast: Ast, name: u32) -> Option[u64] {
     let known = g64(in walker.ctors.as_slice(), w(name));
-    if known != 0 {
-        return known -% 2;
+    if known == CACHE_NOT_A_CTOR {
+        return Option::None;
+    }
+    if known != CACHE_UNTRIED {
+        return Option::Some(known -% CACHE_CTOR_BASE);
     }
     let found = ctor_find(inout walker, in ctx, in ast, name);
     loop {
@@ -682,33 +727,37 @@ fn ctor(inout walker.{buf, ctors}: Ow, in ctx: Ctx, in ast: Ast, name: u32) -> u
         }
         walker.ctors.push(0);
     }
-    let ok = walker.ctors.try_set(w(name), found +% 2);
+    let cached = match found {
+        Option::Some(found) => found +% CACHE_CTOR_BASE,
+        Option::None => CACHE_NOT_A_CTOR,
+    };
+    let ok = walker.ctors.try_set(w(name), cached);
     found
 }
 
-fn ctor_find(inout walker.{buf}: Ow, in ctx: Ctx, in ast: Ast, name: u32) -> u64 {
+fn ctor_find(inout walker.{buf}: Ow, in ctx: Ctx, in ast: Ast, name: u32) -> Option[u64] {
     let mut first: u64 = 0;
     let mut last: u64 = 0;
     let count = path_parts(in ast, name, inout first, inout last);
     if count > 1 {
-        return NONE64;
+        return Option::None;
     }
     let mut qual = NONE;
     if count == 1 {
-        name_slice(inout walker, in ast, name, 0, last);
+        name_slice(inout walker, in ast, name, 0, Option::Some(last));
         qual = ctx.names.lookup(in walker.buf.as_slice());
         if qual == NONE {
-            return NONE64;
+            return Option::None;
         }
-        name_slice(inout walker, in ast, name, last +% 2, NONE64);
+        name_slice(inout walker, in ast, name, last +% 2, Option::None);
     } else {
-        name_slice(inout walker, in ast, name, 0, NONE64);
+        name_slice(inout walker, in ast, name, 0, Option::None);
     }
     let short = ctx.names.lookup(in walker.buf.as_slice());
     if short == NONE {
-        return NONE64;
+        return Option::None;
     }
-    constructor(in ctx.world, qual, short)
+    packed_ctor(constructor(in ctx.world, qual, short))
 }
 
 // `constructor_fields`: the field names (check-data symbols) and types of
@@ -724,12 +773,11 @@ fn constructor_fields(
 ) {
     names.clear();
     types.clear();
-    let found = ctor(inout walker, in ctx, in ast, name);
-    if found == NONE64 {
+    let Option::Some(found) = ctor(inout walker, in ctx, in ast, name) else {
         return;
-    }
-    let adt = ctx.world.adt(wrapping_u32(wrapping_shr_u64(found, 32)));
-    let variant = ctx.world.variant(found & 4294967295);
+    };
+    let adt = ctx.world.adt(wrapping_u32(wrapping_shr_u64(found, CTOR_ADT_SHIFT)));
+    let variant = ctx.world.variant(found & CTOR_VARIANT_MASK);
     let mut params = take_vector[u32](inout ctx.types.work.ids);
     for i in 0..w(adt.gn) {
         let generic = ctx.world.generic(w(adt.ga) +% i);
@@ -764,8 +812,8 @@ fn constructor_fields(
     return_vector[u32](inout ctx.types.work.ids, sink params);
 }
 
-// `field.parse::<usize>()` of name `sym`, or NONE64.
-fn parse_index(in ast: Ast, sym: u32) -> u64 {
+// `field.parse::<usize>()` of name `sym`.
+fn parse_index(in ast: Ast, sym: u32) -> Option[u64] {
     let (from, to) = ast.names.span(symbol_from_id(sym));
     let mut i = from;
     if i < to {
@@ -779,7 +827,7 @@ fn parse_index(in ast: Ast, sym: u32) -> u64 {
         }
     }
     if i >= to {
-        return NONE64;
+        return Option::None;
     }
     let mut value: u64 = 0;
     loop {
@@ -788,16 +836,16 @@ fn parse_index(in ast: Ast, sym: u32) -> u64 {
         }
         let ch = ast.names.text_byte(i).unwrap_or(0);
         if ch < 48 || ch > 57 {
-            return NONE64;
+            return Option::None;
         }
         let digit = widen_u64(ch -% 48);
         if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) {
-            return NONE64;
+            return Option::None;
         }
         value = (value *% 10) +% digit;
         i = inc(i);
     }
-    value
+    Option::Some(value)
 }
 
 fn pattern(
@@ -857,32 +905,30 @@ fn pattern(
             let field = list_at(in ast, node.b, i *% 2);
             let sub = list_at(in ast, node.b, inc(i *% 2));
             let fsym = csym(inout walker, in ctx, in ast, field);
-            let mut by_name = NONE64;
+            let mut by_name: Option[u64] = Option::None;
             if fsym != NONE {
                 for j in 0..fnames.len() {
                     if g32(in fnames.as_slice(), j) == fsym {
-                        by_name = j;
+                        by_name = Option::Some(j);
                         break;
                     }
                 }
             }
-            let mut at = NONE64;
-            if named {
-                at = by_name;
+            let at = if named {
+                by_name
             } else {
-                let index_field = parse_index(in ast, field);
-                if index_field != NONE64 && index_field < ftypes.len() {
-                    at = index_field;
-                } else if by_name != NONE64 {
-                    at = by_name;
-                } else if i < ftypes.len() {
-                    at = i;
+                match parse_index(in ast, field) {
+                    Option::Some(index) if index < ftypes.len() => Option::Some(index),
+                    _ => if by_name == Option::None && i < ftypes.len() {
+                        Option::Some(i)
+                    } else {
+                        by_name
+                    },
                 }
-            }
-            let sub_ty = if at == NONE64 {
-                ctx.types.infer
-            } else {
-                g32(in ftypes.as_slice(), at)
+            };
+            let sub_ty = match at {
+                Option::Some(at) => g32(in ftypes.as_slice(), at),
+                Option::None => ctx.types.infer,
             };
             if !pattern(inout walker, inout ctx, in ast, sub, sub_ty, scope_start, scope_end) {
                 return_vector[u32](inout ctx.types.work.ids, sink ftypes);
@@ -976,10 +1022,14 @@ fn branch(
     ok
 }
 
-// The function of AST symbol `sym` (index), or NONE.
-fn function(in callees: Callees, sym: u32) -> u32 {
+// The function of AST symbol `sym` (index).
+fn function(in callees: Callees, sym: u32) -> Option[u32] {
     let entry = table_get(in callees.fn_by_sym.as_slice(), sym);
-    if entry == 0 { NONE } else { entry -% 1 }
+    if entry == 0 {
+        Option::None
+    } else {
+        Option::Some(entry -% 1)
+    }
 }
 
 // A call `callee(args)` (`ExprKind::Call`).
@@ -992,13 +1042,12 @@ fn call(
     list: u32,
 ) -> bool {
     let callee_node = expr_at(in ast, callee);
-    if callee_node.kind == E_NAME && lookup(in walker, callee_node.a) == NONE {
+    if callee_node.kind == E_NAME && lookup(in walker, callee_node.a) == Option::None {
         let name = callee_node.a;
-        if ctor(inout walker, in ctx, in ast, name) != NONE64 {
+        if ctor(inout walker, in ctx, in ast, name) != Option::None {
             return args(inout walker, inout ctx, in ast, in callees, list, 0, 0);
         }
-        let fn_index = function(in callees, name);
-        if fn_index != NONE {
+        if let Option::Some(fn_index) = function(in callees, name) {
             return args(
                 inout walker,
                 inout ctx,
@@ -1014,22 +1063,22 @@ fn call(
         let mut last: u64 = 0;
         let count = path_parts(in ast, name, inout first, inout last);
         if count > 0 {
-            name_slice(inout walker, in ast, name, 0, first);
+            name_slice(inout walker, in ast, name, 0, Option::Some(first));
             let effect = match ast.names.lookup_view(in walker.buf.as_slice()) {
                 Option::Some(x) => table_get(in callees.effect_by_sym.as_slice(), x.id()),
                 Option::None => 0,
             };
             if effect != 0 {
-                name_slice(inout walker, in ast, name, first +% 2, NONE64);
+                name_slice(inout walker, in ast, name, first +% 2, Option::None);
                 let op = match ast.names.lookup_view(in walker.buf.as_slice()) {
-                    Option::Some(x) => x.id(),
-                    Option::None => NONE,
+                    Option::Some(x) => Option::Some(x.id()),
+                    Option::None => Option::None,
                 };
                 let effect_index = w(effect -% 1);
                 let op_start = w(g32(in callees.effect_op_start.as_slice(), effect_index));
                 for j in 0..w(g32(in callees.effect_op_count.as_slice(), effect_index)) {
                     let op_row = op_start +% j;
-                    if op != NONE && g32(in callees.op_sym.as_slice(), op_row) == op {
+                    if op == Option::Some(g32(in callees.op_sym.as_slice(), op_row)) {
                         return args(
                             inout walker,
                             inout ctx,
@@ -1056,9 +1105,14 @@ fn call(
         put_name(inout walker.buf, in ast, callee_node.b);
         let fn_index = match ast.names.lookup_view(in walker.buf.as_slice()) {
             Option::Some(x) => function(in callees, x.id()),
-            Option::None => NONE,
+            Option::None => Option::None,
         };
-        if fn_index != NONE && g8(in callees.fn_self.as_slice(), w(fn_index)) != 0 {
+        let method = match fn_index {
+            Option::Some(found) if g8(in callees.fn_self.as_slice(), w(found)) != 0 =>
+                Option::Some(found),
+            _ => Option::None,
+        };
+        if let Option::Some(fn_index) = method {
             let pass_start = w(g32(in callees.fn_pass_start.as_slice(), w(fn_index)));
             let pass_count = w(g32(in callees.fn_pass_count.as_slice(), w(fn_index)));
             if !expr(
@@ -1302,6 +1356,9 @@ fn expr(
             ) {
                 return false;
             }
+            if param.pass == PASS_IN {
+                mark_shared(inout walker);
+            }
         }
         if !expr(inout walker, inout ctx, in ast, in callees, node.e, true) {
             return false;
@@ -1366,8 +1423,8 @@ fn visit(
     in ast: Ast,
     in callees: Callees,
     fn_node: FnNode,
-    owner: u32,
-    self_sym: u32,
+    owner: Option[u32],
+    self_sym: Option[u32],
 ) -> bool {
     if fn_node.body == NONE {
         return true;
@@ -1383,14 +1440,12 @@ fn visit(
     for i in 0..list_len(in ast, fn_node.params) {
         let param = param_at(in ast, list_at(in ast, fn_node.params, i));
         let param_ty_node = ty_at(in ast, param.ty);
-        let ty = if param.name == self_sym
-            && self_sym != NONE
+        let ty = if self_sym == Option::Some(param.name)
             && (param.ty == NONE || param_ty_node.kind == 5)
         {
-            if owner == NONE {
-                ctx.types.infer
-            } else {
-                tid(inout walker, inout ctx, in ast, owner)
+            match owner {
+                Option::Some(owner) => tid(inout walker, inout ctx, in ast, owner),
+                Option::None => ctx.types.infer,
             }
         } else {
             tid(inout walker, inout ctx, in ast, param.ty)
@@ -1408,6 +1463,9 @@ fn visit(
         ) {
             return false;
         }
+        if param.pass == PASS_IN {
+            mark_shared(inout walker);
+        }
     }
     if !expr(inout walker, inout ctx, in ast, in callees, fn_node.body, true) {
         return false;
@@ -1422,7 +1480,7 @@ fn facts(
     inout ctx: Ctx,
     in ast: Ast,
     in callees: Callees,
-    self_sym: u32,
+    self_sym: Option[u32],
 ) -> bool {
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, g32(in ast.m_items.as_slice(), i));
@@ -1433,7 +1491,7 @@ fn facts(
                 in ast,
                 in callees,
                 fn_at(in ast, item.node),
-                NONE,
+                Option::None,
                 self_sym,
             ) {
                 return false;
@@ -1448,7 +1506,7 @@ fn facts(
                     in ast,
                     in callees,
                     fn_node,
-                    impl_node.ty,
+                    Option::Some(impl_node.ty),
                     self_sym,
                 ) {
                     return false;
@@ -1497,19 +1555,24 @@ fn consumed_before(in walker: Ow, binding: u64, at: u64) -> bool {
 
 // `resolve`: the visible binding of `name` introduced last (ties: the
 // later binding).
-fn resolve(in walker: Ow, fn_index: u64, name: u32, at: u64) -> u64 {
+fn resolve(in walker: Ow, fn_index: u64, name: u32, at: u64) -> Option[u64] {
     let first = w(g32(in walker.fn_binding_start.as_slice(), fn_index));
     let count = w(g32(in walker.fn_binding_count.as_slice(), fn_index));
-    let mut best = NONE64;
+    let mut best: Option[u64] = Option::None;
     for j in 0..count {
         let binding = first +% j;
         if g32(in walker.binding_name.as_slice(), binding) == name
             && visible_at(in walker, binding, at)
-            && (best == NONE64
-                || g64(in walker.binding_origin_start.as_slice(), binding)
-                    >= g64(in walker.binding_origin_start.as_slice(), best))
         {
-            best = binding;
+            let later = match best {
+                Option::Some(found) =>
+                    g64(in walker.binding_origin_start.as_slice(), binding)
+                        >= g64(in walker.binding_origin_start.as_slice(), found),
+                Option::None => true,
+            };
+            if later {
+                best = Option::Some(binding);
+            }
         }
     }
     best
@@ -1560,20 +1623,28 @@ fn index_facts(
     }
 }
 
+// Whether `value` is below the least found so far.
+fn below(value: u64, least: Option[u64]) -> bool {
+    match least {
+        Option::Some(least) => value < least,
+        Option::None => true,
+    }
+}
+
 // The function containing `at`: the shortest (ties: the first).
-fn function_at(in walker: Ow, at: u64) -> u64 {
+fn function_at(in walker: Ow, at: u64) -> Option[u64] {
     let fn_count = walker.fn_start.len();
     if !walker.sorted {
-        let mut found = NONE64;
-        let mut len: u64 = 0;
+        let mut found: Option[u64] = Option::None;
+        let mut len: Option[u64] = Option::None;
         for i in 0..fn_count {
             let start = g64(in walker.fn_start.as_slice(), i);
             let end = g64(in walker.fn_end.as_slice(), i);
             if start <= at && at <= end {
                 let span_len = end -% start;
-                if found == NONE64 || span_len < len {
-                    found = i;
-                    len = span_len;
+                if below(span_len, len) {
+                    found = Option::Some(i);
+                    len = Option::Some(span_len);
                 }
             }
         }
@@ -1595,11 +1666,11 @@ fn function_at(in walker: Ow, at: u64) -> u64 {
         }
     }
     if lo == 0 {
-        return NONE64;
+        return Option::None;
     }
     let i = lo -% 1;
-    let mut found = NONE64;
-    let mut len: u64 = 0;
+    let mut found: Option[u64] = Option::None;
+    let mut len: Option[u64] = Option::None;
     let from = if i > 0 { i -% 1 } else { i };
     let mut j = from;
     loop {
@@ -1610,9 +1681,9 @@ fn function_at(in walker: Ow, at: u64) -> u64 {
         let end = g64(in walker.fn_end.as_slice(), j);
         if start <= at && at <= end {
             let span_len = end -% start;
-            if found == NONE64 || span_len < len {
-                found = j;
-                len = span_len;
+            if below(span_len, len) {
+                found = Option::Some(j);
+                len = Option::Some(span_len);
             }
         }
         j = inc(j);
@@ -1623,10 +1694,9 @@ fn function_at(in walker: Ow, at: u64) -> u64 {
 // `View::outstanding` (without repaired regions): the function containing
 // `at`, then its live linear bindings.
 fn outstanding(inout work.{words}: WorkVectors, inout r#out: ChunkSeq[u8], in walker: Ow, at: u64) {
-    let fn_index = function_at(in walker, at);
-    if fn_index == NONE64 {
+    let Option::Some(fn_index) = function_at(in walker, at) else {
         return;
-    }
+    };
     let mut res = take_vector[u64](inout work.words);
     live(inout res, in walker, fn_index, at);
     for j in 0..res.len() {
@@ -1649,15 +1719,16 @@ fn live(inout res: ChunkSeq[u64], in walker: Ow, fn_index: u64, at: u64) {
         if !visible_at(in walker, binding, at) || consumed_before(in walker, binding, at) {
             continue;
         }
-        let resolved = resolve(
+        let Option::Some(resolved) = resolve(
             in walker,
             fn_index,
             g32(in walker.binding_name.as_slice(), binding),
             at,
-        );
-        if resolved == NONE64
-            || g64(in walker.binding_origin_start.as_slice(), resolved)
-                != g64(in walker.binding_origin_start.as_slice(), binding)
+        ) else {
+            continue;
+        };
+        if g64(in walker.binding_origin_start.as_slice(), resolved)
+            != g64(in walker.binding_origin_start.as_slice(), binding)
             || g64(in walker.binding_origin_end.as_slice(), resolved)
                 != g64(in walker.binding_origin_end.as_slice(), binding)
         {
@@ -1947,8 +2018,8 @@ pub fn lens_facts(in input: Str) -> ChunkSeq[u64] {
     return_vector[u64](inout ctx.types.work.words, sink ef_name);
     return_vector[u64](inout ctx.types.work.words, sink op_name);
     let self_sym = match ast.names.lookup(in "self") {
-        Option::Some(x) => x.id(),
-        Option::None => NONE,
+        Option::Some(x) => Option::Some(x.id()),
+        Option::None => Option::None,
     };
     for round in 0..reps {
         r#out.clear();
@@ -2021,21 +2092,18 @@ const BODY: u8 = 0;
 // `View::function_at`: inside a damaged body the function holding the cut,
 // read at the cut; elsewhere `function_at`. `at` is updated to the offset
 // obligations are read at.
-fn view_function_at(in walker: Ow, in view: View, inout at: u64) -> u64 {
+fn view_function_at(in walker: Ow, in view: View, inout at: u64) -> Option[u64] {
     for i in 0..view.region_kind.len() {
         if g8(in view.region_kind.as_slice(), i) == BODY
             && g64(in view.region_scope_start.as_slice(), i) <= at
             && at <= g64(in view.region_scope_end.as_slice(), i)
         {
-            let fn_index = region_function(in walker, in view, i);
-            if fn_index == NONE64 {
-                return NONE64;
-            }
+            let fn_index = region_function(in walker, in view, i)?;
             let cut = g64(in view.region_cut.as_slice(), i);
             if cut < at {
                 at = cut;
             }
-            return fn_index;
+            return Option::Some(fn_index);
         }
     }
     function_at(in walker, at)
@@ -2043,19 +2111,19 @@ fn view_function_at(in walker: Ow, in view: View, inout at: u64) -> u64 {
 
 // `View::region_function`: the shortest function (ties: the first) whose
 // span holds the region's cut and starts inside its scope.
-fn region_function(in walker: Ow, in view: View, i: u64) -> u64 {
+fn region_function(in walker: Ow, in view: View, i: u64) -> Option[u64] {
     let cut = g64(in view.region_cut.as_slice(), i);
     let scope_start = g64(in view.region_scope_start.as_slice(), i);
-    let mut found = NONE64;
-    let mut len: u64 = 0;
+    let mut found: Option[u64] = Option::None;
+    let mut len: Option[u64] = Option::None;
     for j in 0..walker.fn_start.len() {
         let start = g64(in walker.fn_start.as_slice(), j);
         let end = g64(in walker.fn_end.as_slice(), j);
         if start <= cut && cut <= end && scope_start <= start {
             let span_len = end -% start;
-            if found == NONE64 || span_len < len {
-                found = j;
-                len = span_len;
+            if below(span_len, len) {
+                found = Option::Some(j);
+                len = Option::Some(span_len);
             }
         }
     }
@@ -2065,19 +2133,15 @@ fn region_function(in walker: Ow, in view: View, i: u64) -> u64 {
 // `View::outstanding` with regions.
 fn view_live(inout res: ChunkSeq[u64], in walker: Ow, in view: View, query_at: u64) {
     let mut at = query_at;
-    let fn_index = view_function_at(in walker, in view, inout at);
-    if fn_index != NONE64 {
+    if let Option::Some(fn_index) = view_function_at(in walker, in view, inout at) {
         live(inout res, in walker, fn_index, at);
     }
 }
 
-// `View::binding`: the binding `name` resolves to at `at`, and the offset
-// it was read at (NONE64: none).
-fn view_binding(in walker: Ow, in view: View, name: u32, inout at: u64) -> u64 {
-    let fn_index = view_function_at(in walker, in view, inout at);
-    if fn_index == NONE64 {
-        return NONE64;
-    }
+// `View::binding`: the binding `name` resolves to at `at`, leaving `at` at
+// the offset it was read at.
+fn view_binding(in walker: Ow, in view: View, name: u32, inout at: u64) -> Option[u64] {
+    let fn_index = view_function_at(in walker, in view, inout at)?;
     resolve(in walker, fn_index, name, at)
 }
 
@@ -2269,14 +2333,14 @@ fn grants(
     in rendered: Slice[u8],
 ) -> bool {
     let mut canonical = take_vector[u8](inout work.bytes);
-    let mut bracket = NONE64;
+    let mut bracket: Option[u64] = Option::None;
     for i in 0..rendered.len() {
         let ch = byte(in rendered, i);
         if !is_space(ch) {
             canonical.push(ch);
         }
-        if ch == 91 && bracket == NONE64 {
-            bracket = i;
+        if ch == 91 && bracket == Option::None {
+            bracket = Option::Some(i);
         }
     }
     let entry_count = ceil.len() / 2;
@@ -2287,9 +2351,11 @@ fn grants(
             return_vector[u8](inout work.bytes, sink canonical);
             return true;
         }
-        if bracket != NONE64 && same_bytes(in rendered[0..bracket], in bytes, at, len) {
-            return_vector[u8](inout work.bytes, sink canonical);
-            return true;
+        if let Option::Some(bracket) = bracket {
+            if same_bytes(in rendered[0..bracket], in bytes, at, len) {
+                return_vector[u8](inout work.bytes, sink canonical);
+                return true;
+            }
         }
     }
     return_vector[u8](inout work.bytes, sink canonical);
@@ -2297,6 +2363,7 @@ fn grants(
 }
 
 // Byte order of names[a..+al] and names[b..+bl]: -1, 0 or 1.
+@allow(adhoc_sentinel_protocol, reason = "an order, not a missing value")
 fn cmp_blob(in bytes: Slice[u8], a: u64, al: u64, b: u64, bl: u64) -> i64 {
     let common_len = if al < bl { al } else { bl };
     for i in 0..common_len {
@@ -2320,40 +2387,43 @@ fn cmp_blob(in bytes: Slice[u8], a: u64, al: u64, b: u64, bl: u64) -> i64 {
 
 // `View::complete_member` and `rank_methods_within`, as `C` and `M` rows.
 // Ranked member completions for a receiver (`View::complete_member`):
-// the binding (NONE64: none), and per candidate its tier, label (in the
-// input), detail and badge (pooled; badge length NONE64: none) in `order`.
+// the binding, when the receiver names one, and per candidate, a method or a
+// struct field, its tier, label, detail and badge, if it has one (pooled), in
+// `order`.
 struct Ranked {
-    binding: u64,
+    binding: Option[u64],
     tier: ChunkSeq[u8],
     label_at: ChunkSeq[u64],
     label_len: ChunkSeq[u64],
     detail_at: ChunkSeq[u64],
     detail_len: ChunkSeq[u64],
-    badge_len: ChunkSeq[u64],
+    badge_len: ChunkSeq[Option[u64]],
+    is_field: ChunkSeq[u8],
     pool: ChunkSeq[u8],
     order: ChunkSeq[u64],
 }
 
 fn ranked_new() -> Ranked {
     Ranked {
-        binding: NONE64,
+        binding: Option::None,
         tier: ChunkSeq::new[u8](),
         label_at: ChunkSeq::new[u64](),
         label_len: ChunkSeq::new[u64](),
         detail_at: ChunkSeq::new[u64](),
         detail_len: ChunkSeq::new[u64](),
-        badge_len: ChunkSeq::new[u64](),
+        badge_len: ChunkSeq::new[Option[u64]](),
+        is_field: ChunkSeq::new[u8](),
         pool: ChunkSeq::new[u8](),
         order: ChunkSeq::new[u64](),
     }
 }
 
 fn put_tier(inout r#out: ChunkSeq[u8], tier: u8) {
-    if tier == 0 {
+    if tier == TIER_DISCHARGES {
         put(inout r#out, in "discharges_live_linear");
-    } else if tier == 1 {
+    } else if tier == TIER_FRAME_COMPATIBLE {
         put(inout r#out, in "valid_frame_compatible");
-    } else if tier == 2 {
+    } else if tier == TIER_BLOCKED {
         put(inout r#out, in "blocked_by_frame");
     } else {
         put(inout r#out, in "exceeds_capability_ceiling");
@@ -2377,11 +2447,11 @@ fn rank_members(
     query_at: u64,
 ) {
     let mut at = query_at;
-    let binding = view_binding(in walker, in view, name, inout at);
-    ranked.binding = binding;
-    if binding == NONE64 {
+    let found_binding = view_binding(in walker, in view, name, inout at);
+    ranked.binding = found_binding;
+    let Option::Some(binding) = found_binding else {
         return;
-    }
+    };
     let mut prefix = take_vector[u8](inout work.bytes);
     let ty = g32(in walker.binding_ty.as_slice(), binding);
     ctx.names.write(ctx.types.name(ty), inout prefix);
@@ -2405,6 +2475,7 @@ fn rank_members(
             others.push(live_binding);
         }
     }
+    let copied = is_copy_type(in ctx.types, in ctx.names, in ctx.world, ty, bounds_new());
     // Candidates: tier, label, detail and badge (pooled text).
     for fn_index in 0..sigs.fn_name_at.len() {
         let name_at = names_at +% g64(in sigs.fn_name_at.as_slice(), fn_index);
@@ -2415,11 +2486,13 @@ fn rank_members(
         if !same_bytes(in prefix.as_slice(), in bytes, name_at, prefix_len) {
             continue;
         }
-        let r#sink = g8(
+        let receiver_pass = g8(
             in callees.passes.as_slice(),
             w(g32(in callees.fn_pass_start.as_slice(), fn_index)),
-        )
-            == PASS_SINK;
+        );
+        let r#sink = receiver_pass == PASS_SINK;
+        let label_at = ranked.pool.len();
+        put_blob(inout ranked.pool, in bytes, name_at +% prefix_len, len -% prefix_len);
         let start = ranked.pool.len();
         signature(
             inout work,
@@ -2434,7 +2507,7 @@ fn rank_members(
         let detail_len = ranked.pool.len() -% start;
         let inst_start = w(g32(in sigs.inst_start.as_slice(), fn_index));
         let inst_count = w(g32(in sigs.inst_count.as_slice(), fn_index));
-        let mut tier: u8 = 1;
+        let mut tier: u8 = TIER_FRAME_COMPATIBLE;
         let mut badged = false;
         if has_ceiling {
             let mut outside = take_vector[u8](inout work.bytes);
@@ -2452,16 +2525,26 @@ fn rank_members(
                 }
             }
             if any {
-                tier = 3;
+                tier = TIER_OVER_CEILING;
                 badged = true;
                 put(inout ranked.pool, in "exceeds Loom.toml capability ceiling: ");
                 put_bytes(inout ranked.pool, in outside.as_slice());
             }
             return_vector[u8](inout work.bytes, sink outside);
         }
+        // An `in` parameter can be neither changed nor, unless it is copied,
+        // given away.
+        if !badged
+            && g8(in walker.binding_shared.as_slice(), binding) != 0
+            && (receiver_pass == PASS_INOUT || (r#sink && !copied))
+        {
+            tier = TIER_BLOCKED;
+            badged = true;
+            put(inout ranked.pool, in "blocked: the receiver is an `in` parameter");
+        }
         if !badged {
             // The first abortable (non-linear) effect.
-            let mut abortable = NONE64;
+            let mut abortable: Option[u64] = Option::None;
             for j in 0..inst_count {
                 let inst_index = inst_start +% j;
                 let effect_entry = table_get(
@@ -2471,13 +2554,18 @@ fn rank_members(
                 if effect_entry != 0
                     && g8(in sigs.effect_linear.as_slice(), w(effect_entry -% 1)) == 0
                 {
-                    abortable = inst_index;
+                    abortable = Option::Some(inst_index);
                     break;
                 }
             }
             let stranded_receiver = receiver_live && !r#sink;
-            if abortable != NONE64 && (stranded_receiver || others.len() > 0) {
-                tier = 2;
+            let blocker = if stranded_receiver || others.len() > 0 {
+                abortable
+            } else {
+                Option::None
+            };
+            if let Option::Some(abortable) = blocker {
+                tier = TIER_BLOCKED;
                 badged = true;
                 put(inout ranked.pool, in "blocked: abortable effect ");
                 put_blob(
@@ -2500,23 +2588,55 @@ fn rank_members(
                 }
                 put(inout ranked.pool, in " is a live linear value");
             } else if receiver_live && r#sink {
-                tier = 0;
+                tier = TIER_DISCHARGES;
                 badged = true;
                 put(inout ranked.pool, in "discharges linear obligation");
             }
         }
         ranked.tier.push(tier);
-        ranked.label_at.push(name_at +% prefix_len);
+        ranked.label_at.push(label_at);
         ranked.label_len.push(len -% prefix_len);
         ranked.detail_at.push(start);
         ranked.detail_len.push(detail_len);
         ranked.badge_len.push(
             if badged {
-                (ranked.pool.len() -% start) -% detail_len
+                Option::Some((ranked.pool.len() -% start) -% detail_len)
             } else {
-                NONE64
+                Option::None
             }
         );
+        ranked.is_field.push(0);
+    }
+    // The named fields of a struct receiver, each valid to read in any frame,
+    // with its declared type.
+    let node = ctx.types.node(ty);
+    let found = if node.kind == CT_NAMED {
+        packed_ctor(constructor(in ctx.world, node.name, node.name))
+    } else {
+        Option::None
+    };
+    if let Option::Some(found) = found {
+        let adt = ctx.world.adt(wrapping_u32(wrapping_shr_u64(found, CTOR_ADT_SHIFT)));
+        let variant = ctx.world.variant(found & CTOR_VARIANT_MASK);
+        if !adt.is_enum && adt.name == node.name && variant.named {
+            for i in 0..w(variant.fc) {
+                let field = ctx.world.field(w(variant.fa) +% i);
+                let label_at = ranked.pool.len();
+                ctx.names.write(field.name, inout ranked.pool);
+                let label_len = ranked.pool.len() -% label_at;
+                let start = ranked.pool.len();
+                ctx.names.write(field.name, inout ranked.pool);
+                put(inout ranked.pool, in ": ");
+                type_display(in ctx.types, in ctx.names, field.ty, inout ranked.pool);
+                ranked.tier.push(TIER_FRAME_COMPATIBLE);
+                ranked.label_at.push(label_at);
+                ranked.label_len.push(label_len);
+                ranked.detail_at.push(start);
+                ranked.detail_len.push(ranked.pool.len() -% start);
+                ranked.badge_len.push(Option::None);
+                ranked.is_field.push(1);
+            }
+        }
     }
     // Stable order by tier, then label.
     for i in 0..ranked.tier.len() {
@@ -2531,7 +2651,7 @@ fn rank_members(
             let before = cur_tier < prev_tier
                 || (cur_tier == prev_tier
                     && cmp_blob(
-                        in bytes,
+                        in ranked.pool.as_slice(),
                         g64(in ranked.label_at.as_slice(), i),
                         g64(in ranked.label_len.as_slice(), i),
                         g64(in ranked.label_at.as_slice(), prev_row),
@@ -2558,6 +2678,11 @@ fn rank_members(
     return_vector[u64](inout work.words, sink others);
     return_vector[u64](inout work.words, sink live_bindings);
     return_vector[u8](inout work.bytes, sink prefix);
+}
+
+// The length of candidate `i`'s badge, if it has one.
+fn badge_of(in ranked: Ranked, i: u64) -> Option[u64] {
+    ranked.badge_len.try_get(i).unwrap_or(Option::None)
 }
 
 // The `C` row of a `complete_member` query and its `M` rows.
@@ -2597,20 +2722,20 @@ fn complete_member(
         name,
         query_at,
     );
-    if ranked.binding == NONE64 {
+    let Option::Some(binding) = ranked.binding else {
         put(inout r#out, in "\t-\n");
         return;
-    }
-    tab_u(inout r#out, g64(in walker.binding_origin_start.as_slice(), ranked.binding));
+    };
+    tab_u(inout r#out, g64(in walker.binding_origin_start.as_slice(), binding));
     r#out.push(10);
     for rank in 0..ranked.order.len() {
         let i = g64(in ranked.order.as_slice(), rank);
         put(inout r#out, in "M\t");
         put_tier(inout r#out, g8(in ranked.tier.as_slice(), i));
         r#out.push(9);
-        put_blob(
+        put_pool(
             inout r#out,
-            in bytes,
+            in ranked.pool,
             g64(in ranked.label_at.as_slice(), i),
             g64(in ranked.label_len.as_slice(), i),
         );
@@ -2619,12 +2744,12 @@ fn complete_member(
         let detail_len = g64(in ranked.detail_len.as_slice(), i);
         put_pool(inout r#out, in ranked.pool, detail_at, detail_len);
         r#out.push(9);
-        let badge_len = g64(in ranked.badge_len.as_slice(), i);
-        if badge_len == NONE64 {
-            r#out.push(45);
-        } else {
-            let badge_at = detail_at +% detail_len;
-            put_pool(inout r#out, in ranked.pool, badge_at, badge_len);
+        match badge_of(in ranked, i) {
+            Option::Some(badge_len) => {
+                let badge_at = detail_at +% detail_len;
+                put_pool(inout r#out, in ranked.pool, badge_at, badge_len);
+            },
+            Option::None => r#out.push(45),
         }
         r#out.push(10);
     }
@@ -2705,10 +2830,9 @@ fn view_dump(
         if g8(in view.region_kind.as_slice(), i) != BODY {
             continue;
         }
-        let fn_index = region_function(in walker, in view, i);
-        if fn_index == NONE64 {
+        let Option::Some(fn_index) = region_function(in walker, in view, i) else {
             continue;
-        }
+        };
         let cut = g64(in view.region_cut.as_slice(), i);
         r#out.push(80);
         tab_u(inout r#out, cut);
@@ -2729,13 +2853,13 @@ fn view_dump(
         put_name(inout r#out, in ast, name);
         tab_u(inout r#out, query_at);
         let mut at = query_at;
-        let binding = view_binding(in walker, in view, name, inout at);
-        if binding == NONE64 {
-            put(inout r#out, in "\t-\n");
-        } else {
-            tab_u(inout r#out, g64(in walker.binding_origin_start.as_slice(), binding));
-            tab_u(inout r#out, at);
-            r#out.push(10);
+        match view_binding(in walker, in view, name, inout at) {
+            Option::Some(binding) => {
+                tab_u(inout r#out, g64(in walker.binding_origin_start.as_slice(), binding));
+                tab_u(inout r#out, at);
+                r#out.push(10);
+            },
+            Option::None => put(inout r#out, in "\t-\n"),
         }
     }
     for i in 0..queries.member_sym.len() {
@@ -2785,7 +2909,7 @@ struct Setup {
     names_at: u64,
     end: u64,
     reps: u64,
-    self_sym: u32,
+    self_sym: Option[u32],
 }
 
 // `View` status of a checked snapshot's view (`View::checked`).
@@ -2959,8 +3083,8 @@ fn view_setup(in bytes: Slice[u8]) -> Setup {
         queries.member_sym.push(sym);
     }
     let self_sym = match ast.names.lookup(in "self") {
-        Option::Some(x) => x.id(),
-        Option::None => NONE,
+        Option::Some(x) => Option::Some(x.id()),
+        Option::None => Option::None,
     };
     return_vector[u64](inout ctx.types.work.words, sink b_name);
     return_vector[u64](inout ctx.types.work.words, sink m_name);
@@ -3250,10 +3374,9 @@ fn poison(
         if g8(in view.region_kind.as_slice(), i) != BODY {
             continue;
         }
-        let fn_index = region_function(in walker, in view, i);
-        if fn_index == NONE64 {
+        let Option::Some(fn_index) = region_function(in walker, in view, i) else {
             continue;
-        }
+        };
         let damage_start = g64(in doc.region_damage_start.as_slice(), i);
         let damage = match rq_range(
             in doc,
@@ -3479,14 +3602,11 @@ fn completion(
         Option::Some(x) => x,
         Option::None => String::new(),
     };
-    let sym = match setup.ast.names.lookup(in name) {
-        Option::Some(x) => x.id(),
-        Option::None => NONE,
-    };
-    if sym == NONE {
+    let Option::Some(found_name) = setup.ast.names.lookup(in name) else {
         put(inout r#out, in empty);
         return;
-    }
+    };
+    let sym = found_name.id();
     let mut ranked = ranked_new();
     rank_members(
         inout work,
@@ -3504,15 +3624,15 @@ fn completion(
         sym,
         recv_start,
     );
-    if ranked.binding == NONE64 {
+    let Option::Some(receiver) = ranked.binding else {
         put(inout r#out, in empty);
         return;
-    }
+    };
     let mut live_bindings = take_vector[u64](inout work.words);
     view_live(inout live_bindings, in walker, in setup.view, recv_start);
     let mut live_recv = false;
     for j in 0..live_bindings.len() {
-        if same_origin(in walker, g64(in live_bindings.as_slice(), j), ranked.binding) {
+        if same_origin(in walker, g64(in live_bindings.as_slice(), j), receiver) {
             live_recv = true;
         }
     }
@@ -3540,7 +3660,7 @@ fn completion(
             inout work,
             inout r#out,
             in setup.ctx,
-            g32(in walker.binding_ty.as_slice(), ranked.binding),
+            g32(in walker.binding_ty.as_slice(), receiver),
         );
         put(inout r#out, in ",\"scope\":\"");
         put_scope(inout r#out, in setup.view);
@@ -3552,14 +3672,22 @@ fn completion(
         let mut detail = take_vector[u8](inout work.bytes);
         put_pool(inout detail, in ranked.pool, detail_at, detail_len);
         put_string(inout r#out, in detail.as_slice());
-        put(inout r#out, in ",\"kind\":2,\"label\":");
-        let label_at = g64(in ranked.label_at.as_slice(), i);
-        put_string(
+        put(inout r#out, in ",\"kind\":");
+        put_u64(
             inout r#out,
-            in bytes[label_at..(label_at +% g64(in ranked.label_len.as_slice(), i))],
+            if g8(in ranked.is_field.as_slice(), i) == 0 {
+                KIND_METHOD
+            } else {
+                KIND_FIELD
+            },
         );
-        let badge_len = g64(in ranked.badge_len.as_slice(), i);
-        if badge_len != NONE64 {
+        put(inout r#out, in ",\"label\":");
+        let label_at = g64(in ranked.label_at.as_slice(), i);
+        let mut label = take_vector[u8](inout work.bytes);
+        put_pool(inout label, in ranked.pool, label_at, g64(in ranked.label_len.as_slice(), i));
+        put_string(inout r#out, in label.as_slice());
+        return_vector[u8](inout work.bytes, sink label);
+        if let Option::Some(badge_len) = badge_of(in ranked, i) {
             put(inout r#out, in ",\"labelDetails\":{\"description\":");
             let mut badge = take_vector[u8](inout work.bytes);
             put_pool(inout badge, in ranked.pool, detail_at +% detail_len, badge_len);
@@ -3575,7 +3703,7 @@ fn completion(
         r#out.push(wrapping_u8(48 +% (sort_index / 10 % 10)));
         r#out.push(wrapping_u8(48 +% (sort_index % 10)));
         r#out.push(34);
-        if tier >= 2 {
+        if tier >= TIER_BLOCKED {
             put(inout r#out, in ",\"tags\":[1]");
         }
         r#out.push(125);
@@ -3747,9 +3875,9 @@ fn hover(
 }
 
 // `Binding::first_consumption_after`: the start of the first event of `binding`
-// starting at or after `at`, or NONE64.
-fn first_consumption_after(in walker: Ow, binding: u64, at: u64) -> u64 {
-    let mut best = NONE64;
+// starting at or after `at`.
+fn first_consumption_after(in walker: Ow, binding: u64, at: u64) -> Option[u64] {
+    let mut best: Option[u64] = Option::None;
     let mut event = g32(in walker.binding_first_event.as_slice(), binding);
     loop {
         if event == 0 {
@@ -3757,8 +3885,8 @@ fn first_consumption_after(in walker: Ow, binding: u64, at: u64) -> u64 {
         }
         let i = w(event -% 1);
         let start = g64(in walker.event_start.as_slice(), i);
-        if start >= at && (best == NONE64 || start < best) {
-            best = start;
+        if start >= at && below(start, best) {
+            best = Option::Some(start);
         }
         event = g32(in walker.event_next.as_slice(), i);
     }
@@ -3801,10 +3929,9 @@ fn inlays(
         if g8(in setup.view.region_kind.as_slice(), i) != BODY {
             continue;
         }
-        let fn_index = region_function(in walker, in setup.view, i);
-        if fn_index == NONE64 {
+        let Option::Some(fn_index) = region_function(in walker, in setup.view, i) else {
             continue;
-        }
+        };
         res.clear();
         live(inout res, in walker, fn_index, g64(in setup.view.region_cut.as_slice(), i));
         for j in 0..res.len() {
@@ -3874,8 +4001,11 @@ fn inlays(
             if poisoned {
                 put(inout hints, in "poisoned by unfinished code");
             } else {
-                let cons = first_consumption_after(in walker, binding, origin_end);
-                if cons != NONE64 {
+                if let Option::Some(cons) = first_consumption_after(
+                    in walker,
+                    binding,
+                    origin_end,
+                ) {
                     put(inout hints, in "consumed on line ");
                     put_u64(inout hints, line_of(in doc, cons));
                 } else {

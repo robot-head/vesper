@@ -1,0 +1,236 @@
+// Two runs of the thread pool that must not sleep through work. The exit status
+// is the number of the first check that does not hold, or 0.
+use @vesper/pulse::{DriverKind, default_pool_config};
+use @vesper/pulse-pool::{
+    Pool,
+    PoolContinuation,
+    PoolDriverChoice,
+    PoolRequest,
+    PoolResumption,
+    PoolRingPlan,
+    PoolStep,
+    PoolTurn,
+    pool_cancel,
+    pool_collect,
+    pool_destroy,
+    pool_live,
+    pool_new,
+    pool_prepare,
+    pool_seeded,
+    pool_seeded_end,
+    pool_seeded_settle,
+    pool_seeded_turn,
+    pool_settle,
+    pool_spawn,
+    pool_spawn_pinned,
+    pool_spawner,
+    pool_thread_context,
+    pool_turn,
+    pool_worker,
+    pool_worker_close,
+};
+use self::sys::wakeup_os::{Pipe, close, pipe, pthread_create, pthread_join, usleep, write};
+
+// The thread attributes: the defaults.
+@allow(adhoc_sentinel_protocol, reason = "a value the system or runtime call takes")
+const NO_ATTRIBUTES: u64 = 0;
+// A published fiber wakes a sleeping worker.
+const CHECK_WOKEN: u64 = 1;
+// A cancelled seeded run ends. A run that does not end fails by hanging.
+const CHECK_CANCELLED: u64 = 2;
+const CHECK_SET_UP: u64 = 3;
+// The kinds of fiber, in `w0` of a continuation.
+const READER: u64 = 0;
+const WAITER: u64 = 1;
+const SETTER: u64 = 2;
+const CANCELLER: u64 = 3;
+const WORKERS: u64 = 2;
+const RING_ENTRIES: u32 = 8;
+const TRIALS: u64 = 3;
+// The live fibers once the setter has finished: the readers and the waiter.
+const LIVE_WITHOUT_SETTER: u64 = 3;
+// How long the waiter holds its worker for the setter, in polls.
+const WAIT_POLLS: u64 = 2000;
+const POLL_US: u32 = 1000;
+// Time for both workers to fall asleep in their drivers.
+const SETTLE_US: u32 = 100000;
+// Time for the waiter to give up, after which the readers are released.
+const GIVE_UP_US: u32 = 2200000;
+// The yields before the canceller cancels.
+const YIELDS: u64 = 3;
+// Enough seeds to reach the schedules that pass over a worker after a cancel.
+const SEEDS: u64 = 400;
+
+fn fiber(kind: u64, file: u64) -> PoolContinuation {
+    PoolContinuation { w0: kind, w1: file, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0 }
+}
+
+fn bytes1(b: u8) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    s.push(b);
+    s
+}
+
+fn plan() -> PoolDriverChoice {
+    PoolDriverChoice::PoolForcedRing(
+        PoolRingPlan { entries: RING_ENTRIES, kind: DriverKind::Epoll },
+    )
+}
+
+// A reader reads `w1` once. The waiter, whose `w1` is the pool, holds its
+// worker until the setter has finished. The canceller yields, then cancels.
+fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[WakeupOs]] {
+    let spawner = turn.spawner;
+    let f = turn.fiber;
+    if turn.cancelled || f.w0 == SETTER {
+        return PoolStep::PoolComplete(bytes1(0));
+    }
+    if f.w0 == WAITER {
+        let owner = Pool { base: f.w1 };
+        for _ in 0..WAIT_POLLS {
+            if pool_live(owner) == LIVE_WITHOUT_SETTER {
+                return PoolStep::PoolComplete(bytes1(0));
+            }
+            let _ = usleep(POLL_US);
+        }
+        return PoolStep::PoolFail(bytes1(0));
+    }
+    let mut next = f;
+    next.w2 = f.w2 +% 1;
+    if f.w0 == CANCELLER {
+        if f.w2 < YIELDS {
+            return PoolStep::PoolYield(next);
+        }
+        pool_cancel(spawner);
+        return PoolStep::PoolComplete(bytes1(0));
+    }
+    if f.w2 > 0 {
+        return PoolStep::PoolComplete(bytes1(0));
+    }
+    PoolStep::PoolIo(
+        PoolRequest { file: f.w1, write: false, offset: 0, buffer: bytes1(0), then: next },
+    )
+}
+
+fn epoll_worker(context: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[WakeupOs]] {
+    let mut w = pool_worker(context, plan());
+    loop {
+        match pool_turn(inout w) {
+            PoolTurn::PoolStop => break,
+            PoolTurn::PoolResume(turn) => {
+                let task = turn.task;
+                let step = resume(sink turn);
+                pool_settle(inout w, task, sink step);
+            },
+        }
+    }
+    pool_worker_close(inout w)
+}
+
+// Two workers asleep in their drivers, then two fibers published back to back:
+// whether the second ran while the first still held its worker.
+fn woken() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[WakeupOs]] {
+    let mut ends = Pipe { reader: -1, writer: -1 };
+    if pipe(inout ends) != 0 {
+        return CHECK_SET_UP;
+    }
+    let pool = match pool_new(default_pool_config(WORKERS)) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return CHECK_SET_UP,
+    };
+    let spawner = pool_spawner(pool);
+    let file = wrapping_u64(widen_i64(ends.reader));
+    let _ = pool_spawn_pinned(spawner, 0, in fiber(READER, file));
+    let _ = pool_spawn_pinned(spawner, 1, in fiber(READER, file));
+    pool_prepare(pool);
+    let mut first: u64 = 0;
+    let mut second: u64 = 0;
+    let started = pthread_create(
+        inout first,
+        NO_ATTRIBUTES,
+        epoll_worker,
+        pool_thread_context(pool, 0),
+    )
+        == 0
+        && pthread_create(inout second, NO_ATTRIBUTES, epoll_worker, pool_thread_context(pool, 1))
+            == 0;
+    if !started {
+        return CHECK_SET_UP;
+    }
+    let _ = usleep(SETTLE_US);
+    let _ = pool_spawn(spawner, in fiber(WAITER, pool.base));
+    let _ = pool_spawn(spawner, in fiber(SETTER, 0));
+    let _ = usleep(GIVE_UP_US);
+    // One byte for each reader.
+    let _ = write(ends.writer, in "xy".as_bytes());
+    let mut result: usize = 0;
+    let _ = pthread_join(first, inout result);
+    let _ = pthread_join(second, inout result);
+    let report = pool_collect(pool);
+    let _ = pool_destroy(pool);
+    let _ = close(ends.reader);
+    let _ = close(ends.writer);
+    if report.failures.is_empty() {
+        0
+    } else {
+        CHECK_WOKEN
+    }
+}
+
+// A seeded run in which worker 1 reads an idle pipe and a fiber on worker 0
+// cancels the pool.
+fn cancelled(seed: u64, file: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[WakeupOs]] {
+    let mut config = default_pool_config(WORKERS);
+    config.seed = seed;
+    let pool = match pool_new(config) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return CHECK_SET_UP,
+    };
+    let spawner = pool_spawner(pool);
+    let _ = pool_spawn_pinned(spawner, 1, in fiber(READER, file));
+    let _ = pool_spawn_pinned(spawner, 0, in fiber(CANCELLER, 0));
+    let mut choices = ChunkSeq::new[PoolDriverChoice]();
+    choices.push(plan());
+    choices.push(plan());
+    let mut s = pool_seeded(pool, in choices.as_slice());
+    loop {
+        match pool_seeded_turn(inout s) {
+            PoolTurn::PoolStop => break,
+            PoolTurn::PoolResume(turn) => {
+                let task = turn.task;
+                let step = resume(sink turn);
+                pool_seeded_settle(inout s, task, sink step);
+            },
+        }
+    }
+    let report = pool_seeded_end(inout s);
+    let _ = pool_destroy(pool);
+    if report.failures.is_empty() {
+        0
+    } else {
+        CHECK_CANCELLED
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[WakeupOs]] {
+    for _ in 0..TRIALS {
+        let verdict = woken();
+        if verdict != 0 {
+            return verdict;
+        }
+    }
+    let mut ends = Pipe { reader: -1, writer: -1 };
+    if pipe(inout ends) != 0 {
+        return CHECK_SET_UP;
+    }
+    let file = wrapping_u64(widen_i64(ends.reader));
+    for seed in 0..SEEDS {
+        let verdict = cancelled(seed, file);
+        if verdict != 0 {
+            return verdict;
+        }
+    }
+    let _ = close(ends.reader);
+    let _ = close(ends.writer);
+    0
+}

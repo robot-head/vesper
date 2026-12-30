@@ -47,7 +47,7 @@ use self::attrs::{
     V_STRING,
     Val,
     extract_test_attrs,
-    test_attr_new,
+    new_test_attr,
 };
 use self::big::push_big;
 use self::util::{
@@ -249,6 +249,20 @@ struct CaseScratch {
     labels: ChunkSeq[u64],
 }
 
+// Whether `src` holds `word` anywhere: a `use` may bind it, and `names` may
+// not list it.
+fn mentions(in src: Slice[u8], in word: Slice[u8]) -> bool {
+    if word.len() > src.len() {
+        return false;
+    }
+    for at in 0..inc(sub(src.len(), word.len())) {
+        if same(in src, at, add(at, word.len()), in word, 0, word.len()) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
     let mut reader = Reader { pos: 0 };
     let (src_start, src_end) = reader.text(in input);
@@ -391,7 +405,7 @@ pub fn case_rows(in input: Slice[u8]) -> ChunkSeq[u64] {
                 entry.extend(in "__vesper_test_case_".as_bytes());
                 push_decimal(inout entry, next_entry);
                 next_entry = inc(next_entry);
-                let mut taken = false;
+                let mut taken = mentions(in src, in entry.as_slice());
                 for j in 0..name_count {
                     let name_start = u64_at(in names, j *% PAIR_WORDS);
                     let name_end = u64_at(in names, inc(j *% PAIR_WORDS));
@@ -693,10 +707,9 @@ fn put_test(
     let attr_cases = has_test && test_attr.cases.has;
     let attr_sims = has_test && test_attr.sim_schedules.has;
     let attr_fault = has_test && test_attr.fault_profile.has;
-    let gate = has_test
-        && (test_attr.max_stack.has
-            || test_attr.max_cycles.has
-            || (test_attr.zero_alloc_has && test_attr.zero_alloc));
+    // `zero_alloc` is no gate of the run: the check that loads the file proves
+    // it (E0401).
+    let gate = has_test && (test_attr.max_stack.has || test_attr.max_cycles.has);
     let pins = if has_attrs { fn_attrs.case_count } else { 0 };
     // A case row's wrapper is an explicit unit invocation: no effects.
     let effectful = !is_case;
@@ -724,10 +737,10 @@ fn put_test(
     let has_property = value_params || attr_cases || pins > 0 || drawing;
     let nondet = effectful && has_any(in input, in effects, item, in NONDETERMINISTIC_FFI_EFFECTS);
     let ambient = effectful && has_any(in input, in effects, item, in AMBIENT_IO_EFFECTS);
-    let zero_alloc = gate && test_attr.zero_alloc_has && test_attr.zero_alloc;
+    let zero_alloc = has_test && test_attr.zero_alloc_has && test_attr.zero_alloc;
     let max_stack = gate && test_attr.max_stack.has;
     let max_cycles = gate && test_attr.max_cycles.has;
-    let budget_active = max_stack || max_cycles || zero_alloc || const_time || realtime;
+    let budget_active = max_stack || max_cycles || const_time || realtime;
     let mode = if expect {
         MODE_EXPECT_ERROR
     } else if wants_simpulse {
@@ -909,6 +922,26 @@ fn put_name_error(in input: Slice[u8], item: Item, in what: Str) -> ChunkSeq[u64
     put_error(in msg)
 }
 
+fn put_key_error(in input: Slice[u8], item: Item, in key: Slice[u8]) -> ChunkSeq[u64] {
+    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    msg.extend(in "test function '".as_bytes());
+    push_range(inout msg, in input, item.name_start, item.name_end);
+    msg.extend(in "' has an unknown @test argument '".as_bytes());
+    msg.extend(in key);
+    msg.extend(in "'".as_bytes());
+    put_error(in msg)
+}
+
+fn put_value_error(in input: Slice[u8], item: Item, in key: Slice[u8]) -> ChunkSeq[u64] {
+    let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    msg.extend(in "test function '".as_bytes());
+    push_range(inout msg, in input, item.name_start, item.name_end);
+    msg.extend(in "': the @test argument '".as_bytes());
+    msg.extend(in key);
+    msg.extend(in "' needs a value of its type".as_bytes());
+    put_error(in msg)
+}
+
 // Input: the original source; the items of the expanded parse (per item:
 // whether it is a function, then its name, span, generic, has a body, its
 // params as (name, type) and its effect names); the case rows (entry,
@@ -1019,7 +1052,7 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
             name_start: 0,
             name_end: 0,
             has_test: false,
-            test: test_attr_new(0, 0),
+            test: new_test_attr(0, 0),
             case_start: 0,
             case_count: 0,
             named_case_start: 0,
@@ -1110,6 +1143,16 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
         }
         if item.param_count > 0 && !has_real_attr {
             return put_name_error(in input, item, in "' must take zero arguments");
+        }
+        let unknown = fn_attrs.test.unknown;
+        if has_real_attr && unknown.has {
+            let text = attrs.text.as_slice();
+            return put_key_error(in input, item, in text[unknown.text_start..unknown.text_end]);
+        }
+        let unused = fn_attrs.test.unused;
+        if has_real_attr && unused.has {
+            let text = attrs.text.as_slice();
+            return put_value_error(in input, item, in text[unused.text_start..unused.text_end]);
         }
         let offset = words.len();
         put_test(

@@ -1,5 +1,8 @@
 // The listener: a loopback socket that answers ApiVersions with the versions
-// the client asks about and every other request with `REPLY_BODY`.
+// the client asks about, a Metadata request for `FETCH_TOPIC` with itself as
+// the leader, Fetch as a broker over its quota does the first time, FindCoordinator
+// with itself, JoinGroup with a member of an empty group, no SyncGroup at all,
+// and every other request with `REPLY_BODY`.
 // What a request is answered with, after its correlation id.
 use @vesper/ffi::{OsError};
 use self::sys::listener::{
@@ -20,12 +23,17 @@ use self::sys::listener::{
 };
 
 pub const REPLY_BODY: Str = "flux-cluster-reply";
+pub const FETCH_TOPIC: Str = "flux-fetched";
+// The offset after the last one the partition of `FETCH_TOPIC` holds.
+pub const HIGH_WATERMARK: u64 = 1;
 
 const AF_INET: i32 = 2;
 const SOCK_STREAM: i32 = 1;
 const DEFAULT_PROTOCOL: i32 = 0;
+@allow(adhoc_sentinel_protocol, reason = "a value the system or runtime call takes")
 const NO_FLAGS: i32 = 0;
 // `accept` with no room for the peer's address.
+@allow(adhoc_sentinel_protocol, reason = "a value the system or runtime call takes")
 const NO_ADDRESS: u64 = 0;
 const BACKLOG: i32 = 4;
 // `struct sockaddr_in`'s size.
@@ -39,8 +47,10 @@ const PORT_HIGH_SHIFT: u64 = 16;
 const PORT_LOW_SHIFT: u64 = 24;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
-// The connections the client opens: the first one and the reconnect.
-const CONNECTIONS: u64 = 2;
+// The connections the client opens: the first one, the reconnect, the one that
+// asks who leads `FETCH_TOPIC`, the one to that leader, the one that asks for
+// the group's coordinator and the one to that coordinator.
+const CONNECTIONS: u64 = 6;
 // The longest the listener waits for the client to connect or send.
 const WAIT_MILLIS: i32 = 30000;
 const CHUNK: u64 = 4096;
@@ -52,15 +62,44 @@ const CORRELATION_AT: u64 = 8;
 const CORRELATION_BYTES: u64 = 4;
 const API_VERSIONS: u64 = 18;
 // The ApiVersions reply: an error code, a count, then per API its key and the
-// oldest and newest versions. It offers one API, Metadata.
+// oldest and newest versions. It offers Metadata, Fetch and the group calls.
 const ERROR_BYTES: u64 = 2;
 const COUNT_BYTES: u64 = 4;
 const VERSION_BYTES: u64 = 2;
+@allow(adhoc_sentinel_protocol, reason = "a word of the recorded data")
 const NO_ERROR: u64 = 0;
-const API_COUNT: u64 = 1;
+const API_COUNT: u64 = 5;
 const METADATA: u64 = 3;
 const METADATA_MIN_VERSION: u64 = 0;
 const METADATA_MAX_VERSION: u64 = 8;
+const FETCH: u64 = 1;
+const FETCH_MIN_VERSION: u64 = 0;
+const FETCH_MAX_VERSION: u64 = 11;
+const FIND_COORDINATOR: u64 = 10;
+const FIND_COORDINATOR_MAX_VERSION: u64 = 2;
+const JOIN_GROUP: u64 = 11;
+const JOIN_GROUP_MAX_VERSION: u64 = 5;
+const SYNC_GROUP: u64 = 14;
+const SYNC_GROUP_MAX_VERSION: u64 = 3;
+const GENERATION: u64 = 1;
+const PROTOCOL: Str = "vesper-flux-roundrobin";
+const LEADER: Str = "another-member";
+const MEMBER: Str = "this-member";
+// The widths of the Metadata and Fetch replies' fields.
+const INT8_BYTES: u64 = 1;
+const INT16_BYTES: u64 = 2;
+const INT32_BYTES: u64 = 4;
+const INT64_BYTES: u64 = 8;
+// The listener's own broker id, and the partition it leads.
+const BROKER_ID: u64 = 1;
+const PARTITION: u64 = 0;
+const HOST: Str = "127.0.0.1";
+// An int32 or a nullable string that says there is nothing: -1.
+@allow(adhoc_sentinel_protocol, reason = "a word of the recorded data")
+const NONE_INT32: u64 = 4294967295;
+const NULL_STRING: u64 = 65535;
+// How long the first Fetch reply asks the client to wait.
+const THROTTLE_MILLIS: u64 = 100;
 
 fn readable(fd: u64) -> bool eff [Ffi[Listener]] {
     let mut item = PollItem { w0: fd | READABLE_LOW, w1: READABLE_HIGH };
@@ -135,15 +174,143 @@ fn push_number(inout bytes: ChunkSeq[u8], value: u64, width: u64) {
     }
 }
 
-// What `request` is answered with, after its correlation id.
-fn body_of(in request: Slice[u8]) -> ChunkSeq[u8] {
+fn contains(in bytes: Slice[u8], in part: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at +% part.len() <= bytes.len() {
+        let mut same: u64 = 0;
+        while same < part.len() && bytes.try_get(at +% same) == part.try_get(same) {
+            same = same +% 1;
+        }
+        if same == part.len() {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn push_string(inout bytes: ChunkSeq[u8], in text: Slice[u8]) {
+    push_number(inout bytes, text.len(), INT16_BYTES);
+    bytes.extend(in text);
+}
+
+// An array of one int32, the listener's broker id.
+fn push_this_broker(inout bytes: ChunkSeq[u8]) {
+    push_number(inout bytes, 1, INT32_BYTES);
+    push_number(inout bytes, BROKER_ID, INT32_BYTES);
+}
+
+// A Metadata v8 reply: this listener is the one broker, and it leads the one
+// partition of `FETCH_TOPIC`.
+fn leader_reply(inout body: ChunkSeq[u8], port: u64) {
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, 1, INT32_BYTES);
+    push_number(inout body, BROKER_ID, INT32_BYTES);
+    push_string(inout body, in HOST.as_bytes());
+    push_number(inout body, port, INT32_BYTES);
+    push_number(inout body, NULL_STRING, INT16_BYTES);
+    push_number(inout body, NULL_STRING, INT16_BYTES);
+    push_number(inout body, BROKER_ID, INT32_BYTES);
+    push_number(inout body, 1, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_string(inout body, in FETCH_TOPIC.as_bytes());
+    push_number(inout body, 0, INT8_BYTES);
+    push_number(inout body, 1, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_number(inout body, PARTITION, INT32_BYTES);
+    push_number(inout body, BROKER_ID, INT32_BYTES);
+    push_number(inout body, 0, INT32_BYTES);
+    push_this_broker(inout body);
+    push_this_broker(inout body);
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, 0, INT32_BYTES);
+}
+
+// A Fetch v11 reply of a broker over its quota: a time to wait, no error and
+// no topics.
+fn throttled_reply(inout body: ChunkSeq[u8]) {
+    push_number(inout body, THROTTLE_MILLIS, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, 0, INT32_BYTES);
+}
+
+// A Fetch v11 reply for the partition, with no records.
+fn fetch_reply(inout body: ChunkSeq[u8]) {
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, 1, INT32_BYTES);
+    push_string(inout body, in FETCH_TOPIC.as_bytes());
+    push_number(inout body, 1, INT32_BYTES);
+    push_number(inout body, PARTITION, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_number(inout body, HIGH_WATERMARK, INT64_BYTES);
+    push_number(inout body, HIGH_WATERMARK, INT64_BYTES);
+    push_number(inout body, 0, INT64_BYTES);
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, NONE_INT32, INT32_BYTES);
+    push_number(inout body, 0, INT32_BYTES);
+}
+
+// A FindCoordinator v2 reply: this listener.
+fn coordinator_reply(inout body: ChunkSeq[u8], port: u64) {
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_number(inout body, NULL_STRING, INT16_BYTES);
+    push_number(inout body, BROKER_ID, INT32_BYTES);
+    push_string(inout body, in HOST.as_bytes());
+    push_number(inout body, port, INT32_BYTES);
+}
+
+// A JoinGroup v5 reply to a member that does not lead the group.
+fn join_reply(inout body: ChunkSeq[u8]) {
+    push_number(inout body, 0, INT32_BYTES);
+    push_number(inout body, NO_ERROR, INT16_BYTES);
+    push_number(inout body, GENERATION, INT32_BYTES);
+    push_string(inout body, in PROTOCOL.as_bytes());
+    push_string(inout body, in LEADER.as_bytes());
+    push_string(inout body, in MEMBER.as_bytes());
+    push_number(inout body, 0, INT32_BYTES);
+}
+
+fn offer(inout body: ChunkSeq[u8], key: u64, max_version: u64) {
+    push_number(inout body, key, API_KEY_BYTES);
+    push_number(inout body, 0, VERSION_BYTES);
+    push_number(inout body, max_version, VERSION_BYTES);
+}
+
+// What `request` is answered with, after its correlation id. `fetches` counts
+// the Fetch requests of this connection.
+fn body_of(in request: Slice[u8], port: u64, inout fetches: u64) -> ChunkSeq[u8] {
     let mut body = ChunkSeq::new[u8]();
-    if number(in request, KEY_AT, API_KEY_BYTES) == API_VERSIONS {
+    let key = number(in request, KEY_AT, API_KEY_BYTES);
+    if key == API_VERSIONS {
         push_number(inout body, NO_ERROR, ERROR_BYTES);
         push_number(inout body, API_COUNT, COUNT_BYTES);
         push_number(inout body, METADATA, API_KEY_BYTES);
         push_number(inout body, METADATA_MIN_VERSION, VERSION_BYTES);
         push_number(inout body, METADATA_MAX_VERSION, VERSION_BYTES);
+        push_number(inout body, FETCH, API_KEY_BYTES);
+        push_number(inout body, FETCH_MIN_VERSION, VERSION_BYTES);
+        push_number(inout body, FETCH_MAX_VERSION, VERSION_BYTES);
+        offer(inout body, FIND_COORDINATOR, FIND_COORDINATOR_MAX_VERSION);
+        offer(inout body, JOIN_GROUP, JOIN_GROUP_MAX_VERSION);
+        offer(inout body, SYNC_GROUP, SYNC_GROUP_MAX_VERSION);
+    } else if key == FIND_COORDINATOR {
+        coordinator_reply(inout body, port);
+    } else if key == JOIN_GROUP {
+        join_reply(inout body);
+    } else if key == METADATA && contains(in request, in FETCH_TOPIC.as_bytes()) {
+        leader_reply(inout body, port);
+    } else if key == FETCH {
+        if fetches == 0 {
+            throttled_reply(inout body);
+        } else {
+            fetch_reply(inout body);
+        }
+        fetches = fetches +% 1;
     } else {
         body.extend(in REPLY_BODY.as_bytes());
     }
@@ -151,8 +318,8 @@ fn body_of(in request: Slice[u8]) -> ChunkSeq[u8] {
 }
 
 // The reply to `request`: its length, the correlation id and the body.
-fn reply(in request: Slice[u8]) -> ChunkSeq[u8] {
-    let body = body_of(in request);
+fn reply(in request: Slice[u8], port: u64, inout fetches: u64) -> ChunkSeq[u8] {
+    let body = body_of(in request, port, inout fetches);
     let mut frame = ChunkSeq::new[u8]();
     push_number(inout frame, CORRELATION_BYTES +% body.len(), LENGTH_BYTES);
     for i in 0..CORRELATION_BYTES {
@@ -168,9 +335,19 @@ fn zeroed(length: u64) -> ChunkSeq[u8] {
     bytes
 }
 
-// Answer the requests on `fd` until the client closes it. The client waits
-// for each reply before it sends again.
-fn answer(fd: u64) -> bool eff [Ffi[Listener]] {
+// Whether the client connects elsewhere after this request's reply, with this
+// connection still open: it asked who leads `FETCH_TOPIC` or who coordinates
+// its group.
+fn sends_the_client_elsewhere(in request: Slice[u8]) -> bool {
+    let key = number(in request, KEY_AT, API_KEY_BYTES);
+    key == FIND_COORDINATOR || (key == METADATA && contains(in request, in FETCH_TOPIC.as_bytes()))
+}
+
+// Answer the requests on `fd` until the client closes it, or has been sent
+// elsewhere. The client waits for each reply before it sends again, and a
+// SyncGroup gets none.
+fn answer(fd: u64, port: u64) -> bool eff [Ffi[Listener]] {
+    let mut fetches: u64 = 0;
     let mut pending = zeroed(0);
     let mut chunk = zeroed(CHUNK);
     loop {
@@ -187,10 +364,16 @@ fn answer(fd: u64) -> bool eff [Ffi[Listener]] {
         if pending.len() >= LENGTH_BYTES
             && pending.len() >= LENGTH_BYTES +% number(in pending.as_slice(), 0, LENGTH_BYTES)
         {
-            let frame = reply(in pending.as_slice());
-            let (sent, _) = int_outcome(send(fd, in frame.as_slice(), NO_FLAGS));
-            if widen_u64(wrapping_u32(sent)) != frame.len() {
-                return false;
+            let last = sends_the_client_elsewhere(in pending.as_slice());
+            if number(in pending.as_slice(), KEY_AT, API_KEY_BYTES) != SYNC_GROUP {
+                let frame = reply(in pending.as_slice(), port, inout fetches);
+                let (sent, _) = int_outcome(send(fd, in frame.as_slice(), NO_FLAGS));
+                if widen_u64(wrapping_u32(sent)) != frame.len() {
+                    return false;
+                }
+            }
+            if last {
+                return true;
             }
             pending.clear();
         }
@@ -198,7 +381,7 @@ fn answer(fd: u64) -> bool eff [Ffi[Listener]] {
 }
 
 // Serve the client's connections in turn.
-pub fn serve(listener: u64) -> bool eff [Ffi[Listener]] {
+pub fn serve(listener: u64, port: u64) -> bool eff [Ffi[Listener]] {
     for _ in 0..CONNECTIONS {
         if !readable(listener) {
             return false;
@@ -208,7 +391,7 @@ pub fn serve(listener: u64) -> bool eff [Ffi[Listener]] {
             return false;
         }
         let fd = widen_u64(wrapping_u32(accepted));
-        let answered = answer(fd);
+        let answered = answer(fd, port);
         let _ = close_socket(fd);
         if !answered {
             return false;

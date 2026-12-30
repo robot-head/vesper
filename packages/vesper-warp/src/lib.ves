@@ -54,6 +54,7 @@ use self::pn::{pn_decode_with_largest, pn_encoded_len, pn_read_truncated, pn_wri
 use self::recovery::{
     rec_ack_delay_ns,
     rec_clear_space,
+    rec_forget_oldest,
     rec_new,
     rec_on_ack_received,
     rec_on_packet_sent,
@@ -827,6 +828,15 @@ pub fn recovery_clear_space(
     rec_clear_space(inout st, in r, inout spaces, in ents, space, discard, now_ns)
 }
 
+pub fn recovery_forget_oldest(
+    inout st: RecState,
+    inout spaces: Slice[RecSpace],
+    inout ents: Slice[RecEntry],
+    space: u64,
+) -> RecEntry {
+    rec_forget_oldest(inout st, inout spaces, inout ents, space)
+}
+
 pub fn recovery_on_packet_sent(
     inout st: RecState,
     in r: Rtt,
@@ -1275,43 +1285,31 @@ pub fn packet_short_plain(
 // ---------------------------------------------------------------------------
 // handshake.rs: RFC 9000 §8.1 anti-amplification accounting.
 
-const WARP_U64_MAX: u64 = 0xffffffffffffffff;
 const WARP_AMP_FACTOR: u64 = 3;
 
-fn sat_add_u64(a: u64, b: u64) -> u64 {
-    let s = a +% b;
-    if s < a {
-        return WARP_U64_MAX;
-    }
-    s
-}
-
-fn sat_mul_3(a: u64) -> u64 {
-    if a > 6148914691236517205 {
-        return WARP_U64_MAX;
-    }
-    (a *% WARP_AMP_FACTOR)
-}
-
 pub fn handshake_amp_allows(validated: bool, sent: u64, received: u64, bytes: u64) -> bool {
-    validated || sat_add_u64(sent, bytes) <= sat_mul_3(received)
+    validated || sent +| bytes <= received *| WARP_AMP_FACTOR
 }
 
 // ---------------------------------------------------------------------------
 // cc.rs: §35.3 `advance_bbrv3_edt` max-lead guard & clamping.
 
 pub fn cc_bbr_lead_exceeded(next_edt_ns: u64, now_ns: u64, max_lead_ns: u64) -> bool {
-    next_edt_ns > sat_add_u64(now_ns, max_lead_ns)
+    next_edt_ns > now_ns +| max_lead_ns
 }
 
 pub fn cc_bbr_clamp_edt(next: u64, now_ns: u64, max_lead_ns: u64) -> u64 {
-    let cap = sat_add_u64(now_ns, max_lead_ns);
+    let cap = now_ns +| max_lead_ns;
     if next < cap { next } else { cap }
 }
 
 // ---------------------------------------------------------------------------
 // handshake.rs & cc.rs: sorted packet-number lookup and handshake phase.
 
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "`warp_find_pn` is exported, and its host callers read this word as absent",
+)
 const WARP_PN_NOT_FOUND: u64 = 0xffffffffffffffff;
 
 fn warp_g64(in s: Slice[u64], i: u64) -> u64 {
@@ -1599,7 +1597,7 @@ fn warp_sat_mul_u64(a: u64, b: u64) -> u64 {
             break;
         }
         if (y & 1) != 0 {
-            acc = sat_add_u64(acc, x);
+            acc = acc +| x;
             if acc == max_u64 {
                 return max_u64;
             }
@@ -1632,7 +1630,7 @@ pub fn endpoint_idle_deadline(
     } else {
         min_pto
     };
-    sat_add_u64(now_ns, span)
+    now_ns +| span
 }
 
 pub fn endpoint_life_want(
@@ -1664,7 +1662,7 @@ pub fn endpoint_life_want(
             if probe_deadline_ns < want {
                 want = probe_deadline_ns;
             }
-            let probe_retry = sat_add_u64(probe_sent_ns, pto_ns);
+            let probe_retry = probe_sent_ns +| pto_ns;
             if probe_retry < want {
                 want = probe_retry;
             }
@@ -1746,7 +1744,7 @@ pub fn endpoint_initial_idle_deadline(now_ns: u64, idle_timeout_ns: u64) -> u64 
     if idle_timeout_ns == 0 {
         return max_u64;
     }
-    sat_add_u64(now_ns, idle_timeout_ns)
+    now_ns +| idle_timeout_ns
 }
 
 // 0 = sync_life only, 1 = free_slot (close deadline), 2 = free_slot (idle timeout),
@@ -1772,7 +1770,7 @@ pub fn endpoint_life_timer_action(
         if now_ns >= probe_deadline_ns {
             return 3;
         }
-        if now_ns >= sat_add_u64(probe_sent_ns, pto_ns) {
+        if now_ns >= probe_sent_ns +| pto_ns {
             return 4;
         }
     }

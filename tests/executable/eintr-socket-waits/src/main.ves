@@ -1,0 +1,126 @@
+// A timed socket wait ends when its limit passes, however often a signal
+// interrupts it. The exit status is the number of the first check that does
+// not hold, or 0. A wait that never ends gets the program killed.
+use @vesper-std/io::{Net, socket_addr_v4, tcp_listener_token};
+use @vesper-std/process::monotonic_millis;
+use @vesper/ffi::c_str;
+use @vesper/pulse::with_blocking_pulse_net;
+use self::sys::interrupts::{
+    IntervalTimer,
+    RTLD_DEFAULT,
+    dlsym,
+    exit_now,
+    fork,
+    getppid,
+    kill,
+    setitimer,
+    signal,
+    usleep,
+    waitpid,
+};
+
+const SIGALRM: i32 = 14;
+const SIGKILL: i32 = 9;
+const ITIMER_REAL: i32 = 0;
+// A function that does nothing to the program when it runs as a handler.
+const HARMLESS_FUNCTION: Str = "getpid";
+const INTERRUPT_EVERY_MICROSECONDS: u64 = 50000;
+const WAIT_MILLIS: u64 = 300;
+// Generous: a wait that starts over at each signal never gets there.
+const LATEST_MILLIS: u64 = 2500;
+// When the watchdog child ends a wait that never does, past `LATEST_MILLIS`.
+const WATCHDOG_MICROSECONDS: u32 = 4000000;
+const CHECK_SET_UP: u64 = 1;
+const CHECK_SOCKET_WAIT: u64 = 2;
+const LOOPBACK_FIRST: u8 = 127;
+const LOOPBACK_LAST: u8 = 1;
+const ANY_PORT: u16 = 0;
+
+fn interrupt_every(microseconds: u64) -> bool eff [Ffi[Interrupts]] {
+    let timer = IntervalTimer {
+        interval_seconds: 0,
+        interval_microseconds: microseconds,
+        first_seconds: 0,
+        first_microseconds: microseconds,
+    };
+    setitimer(ITIMER_REAL, in timer, 0) == 0
+}
+
+fn now() -> u64 eff [Ffi[StdProcess]] {
+    monotonic_millis().unwrap_or(0)
+}
+
+fn in_time(started: u64) -> bool eff [Ffi[StdProcess]] {
+    let took = now() -% started;
+    took +% 1 >= WAIT_MILLIS && took < LATEST_MILLIS
+}
+
+// A readability wait on a listener that nobody connects to.
+fn silent_wait() -> u64 eff [Net] {
+    let listener = match Net::tcp_bind(socket_addr_v4(
+        LOOPBACK_FIRST,
+        0,
+        0,
+        LOOPBACK_LAST,
+        ANY_PORT,
+    )) {
+        Result::Ok(listener) => listener,
+        Result::Err(_) => return CHECK_SET_UP,
+    };
+    // The operation itself: the native build refuses the wrapper function here.
+    let verdict = match Net::tcp_listener_poll_readable(
+        tcp_listener_token(in listener),
+        wrapping_i64(WAIT_MILLIS),
+    ) {
+        Result::Ok(false) => 0,
+        _ => CHECK_SOCKET_WAIT,
+    };
+    Net::tcp_close_listener(sink listener);
+    verdict
+}
+
+fn handled_wait() -> u64 eff [Ffi[PulseSys]] {
+    with_blocking_pulse_net(silent_wait)
+}
+
+fn timed_wait() -> u64 eff [Ffi[PulseSys], Ffi[StdProcess], Ffi[Interrupts]] {
+    if !interrupt_every(INTERRUPT_EVERY_MICROSECONDS) {
+        return CHECK_SET_UP;
+    }
+    let started = now();
+    let verdict = handled_wait();
+    let held = in_time(started);
+    let _ = interrupt_every(0);
+    if verdict != 0 {
+        verdict
+    } else if held {
+        0
+    } else {
+        CHECK_SOCKET_WAIT
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[PulseSys], Ffi[StdProcess], Ffi[Interrupts]] {
+    let handler = match c_str(in HARMLESS_FUNCTION.as_bytes()) {
+        Option::Some(name) => dlsym(RTLD_DEFAULT, in name),
+        Option::None => 0,
+    };
+    if handler == 0 {
+        return CHECK_SET_UP;
+    }
+    let _ = signal(SIGALRM, handler);
+    let watchdog = fork();
+    if watchdog < 0 {
+        return CHECK_SET_UP;
+    }
+    if watchdog == 0 {
+        let _ = usleep(WATCHDOG_MICROSECONDS);
+        let _ = kill(getppid(), SIGKILL);
+        exit_now(0);
+    }
+    let verdict = timed_wait();
+    let _ = kill(watchdog, SIGKILL);
+    let mut status: i32 = 0;
+    let _ = waitpid(watchdog, inout status, 0);
+    verdict
+}

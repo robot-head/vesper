@@ -6,7 +6,13 @@
 use self::support::{check, gpu_word, open_device, repository_file};
 use @vesper-std/fs::IoError;
 use @vesper/gpu-compute::GpuErr;
-use @vesper/gpu-compute::errors::{SHAPE_RECORDING_STATE, foreign_error, limit_error, shape_error};
+use @vesper/gpu-compute::errors::{
+    SHAPE_BOUND_BY_RECORDING,
+    SHAPE_RECORDING_STATE,
+    foreign_error,
+    limit_error,
+    shape_error,
+};
 use @vesper/gpu-compute::gpu::{
     BufferId,
     Gpu,
@@ -33,10 +39,24 @@ const SHAPE_IMMEDIATES: u32 = 4;
 const SHAPE_ZERO_GROUPS: u32 = 5;
 const LIMIT_BUFFER_SIZE: u32 = 1;
 const LIMIT_GROUPS: u32 = 4;
+const LIMIT_WORKGROUP: u32 = 33;
 const SHADER_NO_ENTRY: u32 = 2;
 const SHADER_BINDINGS: u32 = 3;
 const SHADER_IMMEDIATES: u32 = 4;
 // The add kernel: two storage buffers and two `u32` immediates.
+// SPIR-V: the header's words, an instruction's first word (its length above
+// its opcode), and `OpExecutionMode` with the `LocalSize` mode and the words
+// that hold the mode and the width.
+const SPIRV_HEADER_WORDS: u64 = 5;
+const SPIRV_OPCODE_MASK: u32 = 65535;
+const SPIRV_WORD_COUNT_SHIFT: u32 = 16;
+const OP_EXECUTION_MODE: u32 = 16;
+const MODE_LOCAL_SIZE: u32 = 17;
+const EXECUTION_MODE_WORD: u64 = 2;
+const LOCAL_WIDTH_WORD: u64 = 3;
+// The width's third byte, and the value that sets 2^20 in it.
+const WIDTH_HIGH_BYTE: u64 = 2;
+const WIDTH_HIGH_VALUE: u8 = 16;
 const ADD_BINDINGS: u64 = 2;
 const ADD_IMMEDIATES: u64 = 8;
 const ALL_ONES: u32 = 4294967295;
@@ -55,6 +75,10 @@ fn clamp_source() -> Str {
 
 fn nested_source() -> Str {
     include_str("shaders/nested.wgsl")
+}
+
+fn defined_source() -> Str {
+    include_str("shaders/defined.wgsl")
 }
 
 fn words1(a: u32) -> ChunkSeq[u32] {
@@ -218,6 +242,46 @@ fn pipeline_error(inout gpu: Gpu, in entry: Str, bindings: u64, immediates: u64)
     }
 }
 
+// The add kernel with 2^20 added to its workgroup width: more invocations
+// than any device's workgroup holds.
+fn oversized(in spirv: Slice[u8]) -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut at = SPIRV_HEADER_WORDS;
+    let mut wide = spirv.len();
+    while at < spirv.len() / WORD {
+        let head = spirv.read_u32_le(at * WORD);
+        if (head & SPIRV_OPCODE_MASK) == OP_EXECUTION_MODE
+            && spirv.read_u32_le((at + EXECUTION_MODE_WORD) * WORD) == MODE_LOCAL_SIZE
+        {
+            wide = (at + LOCAL_WIDTH_WORD) * WORD + WIDTH_HIGH_BYTE;
+        }
+        at = at + widen_u64(bit_shr(head, SPIRV_WORD_COUNT_SHIFT));
+    }
+    let mut copy = ChunkSeq::with_capacity[u8](spirv.len());
+    for i in 0..spirv.len() {
+        copy.push(
+            if i == wide {
+                WIDTH_HIGH_VALUE
+            } else {
+                spirv[i]
+            }
+        );
+    }
+    copy
+}
+
+fn oversized_error(inout gpu: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        let spirv = compile_shader(in add_source().as_bytes(), in "add");
+        let wide = oversized(in spirv.as_slice());
+        let _ = gpu.kernel_from_spirv(in wide.as_slice(), in "add", ADD_BINDINGS, ADD_IMMEDIATES);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
 fn dispatch_error(
     inout gpu: Gpu,
     r: RecordingId,
@@ -228,6 +292,28 @@ fn dispatch_error(
 ) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     handle Fail[GpuErr] in {
         gpu.dispatch(r, kernel, in buffers, in words, count);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn free_buffer_error(inout gpu: Gpu, b: BufferId) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.free_buffer(b);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn free_kernel_error(inout gpu: Gpu, k: KernelId) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.free_kernel(k);
         0
     } with {
         return v => v,
@@ -299,6 +385,7 @@ fn transfers(inout gpu: Gpu) -> u64
     failed +% check(same, "runtime: unaligned float transfer")
 }
 
+@allow(adhoc_sentinel_protocol, reason = "the expected value under test")
 fn readback(inout gpu: Gpu) -> u64
     eff [Ffi[Vk], Ffi[LibC], Ffi[StdFs], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut bytes = ChunkSeq::new[u8]();
@@ -510,6 +597,19 @@ fn clamping(inout gpu: Gpu) -> u64
             "runtime: nested indices clamped before read-modify-write",
         );
 
+    // A shift count of 33 counts as 1, `7 / 0` is 7 and `7 % 0` is 0.
+    let defined = pipeline(inout gpu, in defined_source(), in "m", 1, 0);
+    let operands = words4(33, 0, 9, 9);
+    let results = word_buffer(inout gpu, in operands.as_slice());
+    let bound_results = one(results);
+    run(inout gpu, defined, in bound_results.as_slice(), in none.as_slice(), g);
+    let expected = words4(2, 7, 0, 32);
+    failed = failed
+        +% check(
+            holds(in gpu, results, in expected.as_slice()),
+            "runtime: shifts and divisions by zero have WGSL results",
+        );
+
     // A module with no bounds checks of its own, as a caller may supply: the
     // device's `robustBufferAccess` discards the out-of-bounds writes, so a
     // neighbouring buffer keeps its contents.
@@ -590,6 +690,11 @@ fn arguments(inout gpu: Gpu, inout other: Gpu) -> u64
         +% check(pipeline_error(inout gpu, in "add", 3, 8) == bindings, "runtime: binding count")
         +% check(pipeline_error(inout gpu, in "add", 2, 4) == immediate, "runtime: immediate size")
         +% check(pipeline_error(inout gpu, in "missing", 2, 8) == entry, "runtime: missing entry");
+    failed = failed
+        +% check(
+            oversized_error(inout gpu) == gpu_word(limit_error(LIMIT_WORKGROUP)),
+            "runtime: workgroup size limit",
+        );
 
     let kernel = add_kernel(inout gpu);
     let foreign = other.buffer(16);
@@ -646,6 +751,12 @@ fn arguments(inout gpu: Gpu, inout other: Gpu) -> u64
             "runtime: workgroup limit",
         );
     failed = failed +% check(gpu.dispatches(r) == 0, "runtime: refused dispatches record nothing");
+    // What an open recording binds cannot be freed from under it.
+    gpu.dispatch(r, kernel, in pair.as_slice(), in params.as_slice(), g);
+    let held = gpu_word(shape_error(SHAPE_BOUND_BY_RECORDING));
+    failed = failed
+        +% check(free_buffer_error(inout gpu, a) == held, "runtime: a recorded buffer stays")
+        +% check(free_kernel_error(inout gpu, kernel) == held, "runtime: a recorded kernel stays");
     // An unsubmitted recording can be dropped.
     gpu.discard(r);
     let state = gpu_word(shape_error(SHAPE_RECORDING_STATE));

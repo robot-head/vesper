@@ -9,7 +9,9 @@
 
 use self::json::{pack_join, put_u64};
 
-const NONE: u64 = 18446744073709551615;
+// The token an operation writes for the token made last.
+@allow(adhoc_sentinel_protocol, reason = "the input's word for the token made last")
+const LAST_TOKEN: u64 = 18446744073709551615;
 const MINUTE: u64 = 60000000000;
 // `Debouncer::new` and `PendingRequests::new` table bounds.
 const MAX_DEBOUNCE_ENTRIES: u64 = 4096;
@@ -24,7 +26,7 @@ const B_FALSE: u8 = 48;
 const B_TRUE: u8 = 49;
 const B_IGNORE: u8 = 73;
 const B_DONE: u8 = 46;
-const B_NO_TABLE: u8 = 45;
+const B_UNCREATED: u8 = 45;
 const B_MINUS: u8 = 45;
 const B_LEN_END: u8 = 58;
 const B_COMMA: u8 = 44;
@@ -119,9 +121,19 @@ struct Debouncer {
     deadline: ChunkSeq[u64],
     armed: ChunkSeq[u64],
     fired: ChunkSeq[u64],
-    // The running generation and its token, or NONE.
-    run_gen: ChunkSeq[u64],
-    run_tok: ChunkSeq[u64],
+    // The run in progress.
+    run: ChunkSeq[Option[Run]],
+}
+
+// The generation a run is for, and its token.
+copy struct Run {
+    generation: u64,
+    token: u64,
+}
+
+// The run in progress of the entry `i`.
+fn running(in d: Debouncer, i: u64) -> Option[Run] {
+    d.run.try_get(i).unwrap_or(Option::None)
 }
 
 fn debouncer(delay: u64, max: u64) -> Debouncer {
@@ -134,34 +146,32 @@ fn debouncer(delay: u64, max: u64) -> Debouncer {
         deadline: ChunkSeq::new[u64](),
         armed: ChunkSeq::new[u64](),
         fired: ChunkSeq::new[u64](),
-        run_gen: ChunkSeq::new[u64](),
-        run_tok: ChunkSeq::new[u64](),
+        run: ChunkSeq::new[Option[Run]](),
     }
 }
 
-fn entry(in d: Debouncer, in b: Slice[u8], at: u64, len: u64) -> u64 {
+fn entry(in d: Debouncer, in b: Slice[u8], at: u64, len: u64) -> Option[u64] {
     for i in 0..d.u_at.len() {
         if g64(in d.u_len.as_slice(), i) == len
             && same(in b, g64(in d.u_at.as_slice(), i), at, len)
         {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
-fn remove(
-    inout d.{armed, deadline, fired, generation, run_gen, run_tok, u_at, u_len}: Debouncer,
-    i: u64,
-) {
+fn remove(inout d.{armed, deadline, fired, generation, run, u_at, u_len}: Debouncer, i: u64) {
     swap_out(inout d.u_at, i);
     swap_out(inout d.u_len, i);
     swap_out(inout d.generation, i);
     swap_out(inout d.deadline, i);
     swap_out(inout d.armed, i);
     swap_out(inout d.fired, i);
-    swap_out(inout d.run_gen, i);
-    swap_out(inout d.run_tok, i);
+    let last = d.run.len() -% 1;
+    let moved = d.run.try_get(last).unwrap_or(Option::None);
+    let _ = d.run.try_set(i, moved);
+    d.run.truncate(last);
 }
 
 // A `TimerAction`: `A` and the delay, `I`, or `F` and the generation.
@@ -185,29 +195,30 @@ fn touch(
     len: u64,
     now: u64,
 ) {
-    let mut i = entry(in d, in b, at, len);
-    if i == NONE {
-        if d.u_at.len() >= d.max {
-            o.push(B_IGNORE);
-            return;
-        }
-        i = d.u_at.len();
-        d.u_at.push(at);
-        d.u_len.push(len);
-        d.generation.push(0);
-        d.deadline.push(now);
-        d.armed.push(0);
-        d.fired.push(0);
-        d.run_gen.push(NONE);
-        d.run_tok.push(NONE);
-    }
+    let i = match entry(in d, in b, at, len) {
+        Option::Some(found) => found,
+        Option::None => {
+            if d.u_at.len() >= d.max {
+                o.push(B_IGNORE);
+                return;
+            }
+            let added = d.u_at.len();
+            d.u_at.push(at);
+            d.u_len.push(len);
+            d.generation.push(0);
+            d.deadline.push(now);
+            d.armed.push(0);
+            d.fired.push(0);
+            d.run.push(Option::None);
+            added
+        },
+    };
     let _ = d.generation.try_set(i, g64(in d.generation.as_slice(), i) +% 1);
     let _ = d.deadline.try_set(i, now +% d.delay);
     let _ = d.fired.try_set(i, 0);
-    if g64(in d.run_gen.as_slice(), i) != NONE {
-        cancel(inout tokens, g64(in d.run_tok.as_slice(), i));
-        let _ = d.run_gen.try_set(i, NONE);
-        let _ = d.run_tok.try_set(i, NONE);
+    if let Option::Some(run) = running(in d, i) {
+        cancel(inout tokens, run.token);
+        let _ = d.run.try_set(i, Option::None);
     }
     if g64(in d.armed.as_slice(), i) == 1 {
         o.push(B_IGNORE);
@@ -219,11 +230,10 @@ fn touch(
 
 // `Debouncer::timer`: the armed timer fired at `now`.
 fn timer(inout d: Debouncer, inout o: ChunkSeq[u8], in b: Slice[u8], at: u64, len: u64, now: u64) {
-    let i = entry(in d, in b, at, len);
-    if i == NONE {
+    let Option::Some(i) = entry(in d, in b, at, len) else {
         o.push(B_IGNORE);
         return;
-    }
+    };
     let _ = d.armed.try_set(i, 0);
     if g64(in d.fired.as_slice(), i) == 1 {
         o.push(B_IGNORE);
@@ -250,49 +260,55 @@ fn started(
     generation: u64,
     token: u64,
 ) {
-    let i = entry(in d, in b, at, len);
-    if i == NONE || g64(in d.generation.as_slice(), i) != generation {
+    let Option::Some(i) = entry(in d, in b, at, len) else {
+        cancel(inout tokens, token);
+        return;
+    };
+    if g64(in d.generation.as_slice(), i) != generation {
         cancel(inout tokens, token);
         return;
     }
-    if g64(in d.run_gen.as_slice(), i) != NONE {
-        cancel(inout tokens, g64(in d.run_tok.as_slice(), i));
+    if let Option::Some(run) = running(in d, i) {
+        cancel(inout tokens, run.token);
     }
-    let _ = d.run_gen.try_set(i, generation);
-    let _ = d.run_tok.try_set(i, token);
+    let _ = d.run.try_set(i, Option::Some(Run { generation, token }));
 }
 
 fn is_current(in d: Debouncer, in b: Slice[u8], at: u64, len: u64, generation: u64) -> bool {
-    let i = entry(in d, in b, at, len);
-    i != NONE && g64(in d.generation.as_slice(), i) == generation
+    match entry(in d, in b, at, len) {
+        Option::Some(i) => g64(in d.generation.as_slice(), i) == generation,
+        Option::None => false,
+    }
 }
 
 fn finished(inout d: Debouncer, in b: Slice[u8], at: u64, len: u64, generation: u64) {
-    let i = entry(in d, in b, at, len);
-    if i != NONE && g64(in d.run_gen.as_slice(), i) == generation {
-        let _ = d.run_gen.try_set(i, NONE);
-        let _ = d.run_tok.try_set(i, NONE);
+    let Option::Some(i) = entry(in d, in b, at, len) else {
+        return;
+    };
+    if let Option::Some(run) = running(in d, i) {
+        if run.generation == generation {
+            let _ = d.run.try_set(i, Option::None);
+        }
     }
 }
 
 fn forget(inout d: Debouncer, inout tokens: ChunkSeq[u8], in b: Slice[u8], at: u64, len: u64) {
-    let i = entry(in d, in b, at, len);
-    if i == NONE {
+    let Option::Some(i) = entry(in d, in b, at, len) else {
         return;
-    }
-    if g64(in d.run_gen.as_slice(), i) != NONE {
-        cancel(inout tokens, g64(in d.run_tok.as_slice(), i));
+    };
+    if let Option::Some(run) = running(in d, i) {
+        cancel(inout tokens, run.token);
     }
     remove(inout d, i);
 }
 
 fn cancel_every_run(
-    inout d.{armed, deadline, fired, generation, run_gen, run_tok, u_at, u_len}: Debouncer,
+    inout d.{armed, deadline, fired, generation, run, u_at, u_len}: Debouncer,
     inout tokens: ChunkSeq[u8],
 ) {
     for i in 0..d.u_at.len() {
-        if g64(in d.run_gen.as_slice(), i) != NONE {
-            cancel(inout tokens, g64(in d.run_tok.as_slice(), i));
+        if let Option::Some(found) = d.run.try_get(i).unwrap_or(Option::None) {
+            cancel(inout tokens, found.token);
         }
     }
     d.u_at.truncate(0);
@@ -301,8 +317,7 @@ fn cancel_every_run(
     d.deadline.truncate(0);
     d.armed.truncate(0);
     d.fired.truncate(0);
-    d.run_gen.truncate(0);
-    d.run_tok.truncate(0);
+    d.run.truncate(0);
 }
 
 // `PendingRequests`: the unanswered requests in table order (removal
@@ -346,13 +361,13 @@ fn same_id(in p: Pending, in b: Slice[u8], i: u64, id: Id) -> bool {
         && same(in b, g64(in p.s_at.as_slice(), i), id.s_at, id.s_len)
 }
 
-fn find_id(in p: Pending, in b: Slice[u8], id: Id) -> u64 {
+fn find_id(in p: Pending, in b: Slice[u8], id: Id) -> Option[u64] {
     for i in 0..p.kind.len() {
         if same_id(in p, in b, i, id) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 fn take(inout p.{kind, s_at, s_len, token, value}: Pending, i: u64) {
@@ -371,7 +386,7 @@ fn begin(
     in b: Slice[u8],
     id: Id,
 ) {
-    if find_id(in p, in b, id) != NONE {
+    if let Option::Some(_) = find_id(in p, in b, id) {
         put(inout o, in "E request ID is already pending");
         return;
     }
@@ -391,13 +406,19 @@ fn begin(
 }
 
 // The request at `i` for the job `token`.
-fn pending_at(in p: Pending, in b: Slice[u8], id: Id, token: u64) -> u64 {
+fn pending_at(in p: Pending, in b: Slice[u8], id: Id, token: u64) -> Option[u64] {
     for i in 0..p.kind.len() {
         if same_id(in p, in b, i, id) && g64(in p.token.as_slice(), i) == token {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
+}
+
+// The token an operation names with `word`.
+@allow(adhoc_sentinel_protocol, reason = "the input's word for the token made last")
+fn named_token(word: u64, made: u64) -> u64 {
+    if word == LAST_TOKEN { made -% 1 } else { word }
 }
 
 fn put_id(inout o: ChunkSeq[u8], in b: Slice[u8], in p: Pending, i: u64) {
@@ -467,8 +488,7 @@ fn replay(in input: Str) -> (ChunkSeq[u8], ChunkSeq[u8]) {
                 d.deadline.truncate(0);
                 d.armed.truncate(0);
                 d.fired.truncate(0);
-                d.run_gen.truncate(0);
-                d.run_tok.truncate(0);
+                d.run.truncate(0);
                 has_d = x <= MINUTE && y != 0 && y <= MAX_DEBOUNCE_ENTRIES;
                 d.delay = x;
                 d.max = y;
@@ -497,16 +517,15 @@ fn replay(in input: Str) -> (ChunkSeq[u8], ChunkSeq[u8]) {
                 cancel(inout tokens, z);
                 r#out.push(B_DONE);
             } else if kind <= D_LEN && !has_d {
-                r#out.push(B_NO_TABLE);
+                r#out.push(B_UNCREATED);
             } else if kind >= P_BEGIN && kind <= P_LEN && !has_p {
-                r#out.push(B_NO_TABLE);
+                r#out.push(B_UNCREATED);
             } else if kind == D_TOUCH {
                 touch(inout d, inout tokens, inout r#out, in b, s_at, s_len, x);
             } else if kind == D_TIMER {
                 timer(inout d, inout r#out, in b, s_at, s_len, x);
             } else if kind == D_STARTED {
-                // `NONE`: the token made last.
-                let token = if z == NONE { tokens.len() -% 1 } else { z };
+                let token = named_token(z, tokens.len());
                 started(inout d, inout tokens, in b, s_at, s_len, x, token);
                 r#out.push(B_DONE);
             } else if kind == D_IS_CURRENT {
@@ -525,20 +544,25 @@ fn replay(in input: Str) -> (ChunkSeq[u8], ChunkSeq[u8]) {
             } else if kind == P_BEGIN {
                 begin(inout p, inout tokens, inout r#out, in b, id);
             } else if kind == P_CANCEL {
-                let i = find_id(in p, in b, id);
-                if i != NONE {
+                if let Option::Some(i) = find_id(in p, in b, id) {
                     cancel(inout tokens, g64(in p.token.as_slice(), i));
                     take(inout p, i);
+                    put_bool(inout r#out, true);
+                } else {
+                    put_bool(inout r#out, false);
                 }
-                put_bool(inout r#out, i != NONE);
             } else if kind == P_FINISH {
-                let i = pending_at(in p, in b, id, z);
-                if i != NONE {
+                if let Option::Some(i) = pending_at(in p, in b, id, z) {
                     take(inout p, i);
+                    put_bool(inout r#out, true);
+                } else {
+                    put_bool(inout r#out, false);
                 }
-                put_bool(inout r#out, i != NONE);
             } else if kind == P_IS_PENDING {
-                put_bool(inout r#out, pending_at(in p, in b, id, z) != NONE);
+                match pending_at(in p, in b, id, z) {
+                    Option::Some(_) => put_bool(inout r#out, true),
+                    Option::None => put_bool(inout r#out, false),
+                }
             } else if kind == P_CANCEL_ALL {
                 for i in 0..p.kind.len() {
                     if i > 0 {

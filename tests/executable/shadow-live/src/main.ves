@@ -1,6 +1,6 @@
 // Replays data/shadow-live.golden against @vesper/shadow-live: every scenario runs and must give
 // the value on its line (see Loom.toml).
-use @vesper/isolation::{c_getpid, c_kill, poke, usleep};
+use @vesper/isolation::{c_getpid, c_kill, poke};
 use @vesper/isolation::{
     CallError,
     ChildExit,
@@ -46,8 +46,6 @@ use @vesper/shadow-live::{
     validate_progress,
 };
 
-// The result of a scenario that needs protection keys on a host without them.
-const SKIPPED: u64 = 18446744073709551615;
 // The fewest scenarios the golden must still hold.
 const LEAST_SCENARIOS: u64 = 23;
 // The exit status of a golden that lost scenarios: nonzero within the eight bits a status keeps.
@@ -63,7 +61,6 @@ const ASCII_NINE: u8 = 57;
 
 const TIMEOUT_MS: u64 = 10000;
 const SHORT_TIMEOUT_MS: u64 = 200;
-const SLEEP_FOREVER_MICROS: u32 = 4000000000;
 const SIGABRT: i32 = 6;
 const PAGE: u64 = 4096;
 // The most bytes a generated input has.
@@ -88,8 +85,11 @@ fn golden() -> Str {
     include_str("data/shadow-live.golden")
 }
 
-fn forever() -> i32 eff [Ffi[isolation_sys]] {
-    usleep(SLEEP_FOREVER_MICROS)
+// Never returns: the parent's time limit ends the child.
+fn forever() eff [Ffi[isolation_sys]] {
+    loop {
+        let _ = c_getpid();
+    }
 }
 
 // --- the protocol, which needs no hardware ---
@@ -309,6 +309,7 @@ fn input_bytes() -> ChunkSeq[u8] {
     b
 }
 
+@allow(adhoc_sentinel_protocol, reason = "the library's answer for a short reply is under test")
 fn check_the_return_word_and_the_mutations_are_independently_observable() -> bool {
     let input = input_bytes();
     let expected = live_reply(18446744073709551615, input.as_slice());
@@ -443,7 +444,7 @@ fn live_abort(in ctx: u64, inout input: ChunkSeq[u8]) -> u64
 fn live_hang(in ctx: u64, inout input: ChunkSeq[u8]) -> u64
     eff [Ffi[isolation_sys], Fail[RuntimeError], Fail[ArithOverflow]] {
     if input.len() == BOUNDARY_ONE {
-        let _ = forever();
+        forever();
     }
     sum(input.as_slice())
 }
@@ -480,10 +481,10 @@ fn returned_is(o: Outcome[u64], expected: u64) -> bool {
 }
 
 // A shadow run that agrees runs every case.
-fn scenario_isolated_agrees() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_isolated_agrees() -> Option[u64] eff [Ffi[isolation_sys]] {
     match domain_new() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(d) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(d) => Option::Some({
             let cfg = config(GENERATED_CASES);
             let work = isolated_work(
                 cfg,
@@ -505,15 +506,15 @@ fn scenario_isolated_agrees() -> u64 eff [Ffi[isolation_sys]] {
                 && used;
             domain_close(sink d);
             flag(ok)
-        },
+        }),
     }
 }
 
 // The first disagreement is recovered with both outcomes and its input.
-fn scenario_isolated_diverges() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_isolated_diverges() -> Option[u64] eff [Ffi[isolation_sys]] {
     match domain_new() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(d) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(d) => Option::Some({
             let cfg = config(GENERATED_CASES);
             let work = isolated_work(
                 cfg,
@@ -539,16 +540,16 @@ fn scenario_isolated_diverges() -> u64 eff [Ffi[isolation_sys]] {
             let ok = found && !agreed(in report) && report.cases_run == BOUNDARY_THREE + 1;
             domain_close(sink d);
             flag(ok)
-        },
+        }),
     }
 }
 
 // A stray write by the legacy side into the domain's region faults the child, and the report
 // names the case.
-fn scenario_isolated_stray_write() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_isolated_stray_write() -> Option[u64] eff [Ffi[isolation_sys]] {
     match domain_new() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(d) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(d) => Option::Some({
             let mut d = d;
             let id = unwrap_id(add_region(inout d, PAGE));
             let base = address_of(in d, id);
@@ -575,15 +576,15 @@ fn scenario_isolated_stray_write() -> u64 eff [Ffi[isolation_sys]] {
             let ok = faulted && !agreed(in report) && report.cases_run == BOUNDARY_ONE + 1;
             domain_close(sink d);
             flag(ok)
-        },
+        }),
     }
 }
 
 // A host without isolation fails closed: nothing ran, and the report says why.
-fn scenario_isolated_unavailable() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_isolated_unavailable() -> Option[u64] eff [Ffi[isolation_sys]] {
     match probe() {
-        Result::Ok(_) => SKIPPED,
-        Result::Err(reason) => {
+        Result::Ok(_) => Option::None,
+        Result::Err(reason) => Option::Some({
             let report = run_unavailable(config(GENERATED_CASES), reason);
             let named = match report.error {
                 Option::Some(CallError::CallSetup(DomainError::Unavailable(_))) => true,
@@ -594,7 +595,7 @@ fn scenario_isolated_unavailable() -> u64 eff [Ffi[isolation_sys]] {
                 _ => false,
             };
             flag(named && not_used && !agreed(in report) && report.cases_run == 0)
-        },
+        }),
     }
 }
 
@@ -605,10 +606,10 @@ fn live_error_is_unavailable(e: LiveError) -> bool {
     }
 }
 
-fn scenario_live_agrees() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_live_agrees() -> Option[u64] eff [Ffi[isolation_sys]] {
     match probe() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(_) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(_) => Option::Some({
             let r = run_live(
                 config(GENERATED_CASES),
                 0,
@@ -626,15 +627,15 @@ fn scenario_live_agrees() -> u64 eff [Ffi[isolation_sys]] {
                 ),
                 Result::Err(_) => 0,
             }
-        },
+        }),
     }
 }
 
 // The legacy side reverses its buffer: the result word agrees, the bytes differ.
-fn scenario_live_bytes_differ() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_live_bytes_differ() -> Option[u64] eff [Ffi[isolation_sys]] {
     match probe() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(_) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(_) => Option::Some({
             let r = run_live(
                 config(GENERATED_CASES),
                 0,
@@ -665,15 +666,15 @@ fn scenario_live_bytes_differ() -> u64 eff [Ffi[isolation_sys]] {
                 },
                 Result::Err(_) => 0,
             }
-        },
+        }),
     }
 }
 
 // Only the result word differs, on the very first case.
-fn scenario_live_result_differs() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_live_result_differs() -> Option[u64] eff [Ffi[isolation_sys]] {
     match probe() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(_) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(_) => Option::Some({
             let r = run_live(
                 config(GENERATED_CASES),
                 0,
@@ -699,7 +700,7 @@ fn scenario_live_result_differs() -> u64 eff [Ffi[isolation_sys]] {
                 },
                 Result::Err(_) => 0,
             }
-        },
+        }),
     }
 }
 
@@ -720,10 +721,10 @@ fn failure_exit_is(r: Result[LiveReport, LiveError], want_signal: bool) -> bool 
 }
 
 // A legacy side that aborts is a failure at its case, not a divergence.
-fn scenario_live_crash() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_live_crash() -> Option[u64] eff [Ffi[isolation_sys]] {
     match probe() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(_) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(_) => Option::Some({
             let r = run_live(
                 config(GENERATED_CASES),
                 0,
@@ -736,15 +737,15 @@ fn scenario_live_crash() -> u64 eff [Ffi[isolation_sys]] {
                 plain_sum,
             );
             flag(failure_exit_is(r, true))
-        },
+        }),
     }
 }
 
 // A legacy side that never returns is killed at the timeout.
-fn scenario_live_timeout() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_live_timeout() -> Option[u64] eff [Ffi[isolation_sys]] {
     match probe() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(_) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(_) => Option::Some({
             let r = run_live(
                 config(GENERATED_CASES),
                 0,
@@ -757,15 +758,15 @@ fn scenario_live_timeout() -> u64 eff [Ffi[isolation_sys]] {
                 plain_sum,
             );
             flag(failure_exit_is(r, false))
-        },
+        }),
     }
 }
 
 // A host without isolation fails closed before any side runs.
-fn scenario_live_unavailable() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_live_unavailable() -> Option[u64] eff [Ffi[isolation_sys]] {
     match probe() {
-        Result::Ok(_) => SKIPPED,
-        Result::Err(_) => {
+        Result::Ok(_) => Option::None,
+        Result::Err(_) => Option::Some({
             let r = run_live(
                 config(GENERATED_CASES),
                 0,
@@ -781,7 +782,7 @@ fn scenario_live_unavailable() -> u64 eff [Ffi[isolation_sys]] {
                 Result::Err(e) => flag(live_error_is_unavailable(e)),
                 Result::Ok(_) => 0,
             }
-        },
+        }),
     }
 }
 
@@ -793,10 +794,10 @@ fn grow(in ctx: u64, inout input: ChunkSeq[u8]) -> u64
 }
 
 // A replacement that resizes its buffer is refused, not compared on a prefix.
-fn scenario_live_resized_replacement() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_live_resized_replacement() -> Option[u64] eff [Ffi[isolation_sys]] {
     match probe() {
-        Result::Err(_) => SKIPPED,
-        Result::Ok(_) => {
+        Result::Err(_) => Option::None,
+        Result::Ok(_) => Option::Some({
             let r = run_live(
                 config(GENERATED_CASES),
                 0,
@@ -812,7 +813,7 @@ fn scenario_live_resized_replacement() -> u64 eff [Ffi[isolation_sys]] {
                 Result::Err(LiveError::LiveReplacementResized) => 1,
                 _ => 0,
             }
-        },
+        }),
     }
 }
 
@@ -835,39 +836,47 @@ fn scenario_live_overflowing_workload() -> u64 eff [Ffi[isolation_sys]] {
     }
 }
 
-fn scenario(n: u64) -> u64 eff [Ffi[isolation_sys]] {
+fn scenario(n: u64) -> Option[u64] eff [Ffi[isolation_sys]] {
     if n == 1 {
-        return flag(check_a_complete_stream_ends_in_done());
+        return Option::Some(flag(check_a_complete_stream_ends_in_done()));
     }
     if n == 2 {
-        return flag(check_a_divergence_names_the_last_started_case());
+        return Option::Some(flag(check_a_divergence_names_the_last_started_case()));
     }
     if n == 3 {
-        return flag(check_a_child_that_did_not_return_failed_at_its_last_started_case());
+        return Option::Some(flag(
+            check_a_child_that_did_not_return_failed_at_its_last_started_case()
+        ));
     }
     if n == 4 {
-        return flag(check_progress_frames_cannot_claim_an_unstarted_or_out_of_range_case());
+        return Option::Some(flag(
+            check_progress_frames_cannot_claim_an_unstarted_or_out_of_range_case()
+        ));
     }
     if n == 5 {
-        return flag(check_the_progress_prefix_stops_at_the_first_word_that_is_not_the_next_start());
+        return Option::Some(flag(
+            check_the_progress_prefix_stops_at_the_first_word_that_is_not_the_next_start()
+        ));
     }
     if n == 6 {
-        return flag(check_a_divergence_frame_round_trips_both_outcomes());
+        return Option::Some(flag(check_a_divergence_frame_round_trips_both_outcomes()));
     }
     if n == 7 {
-        return flag(check_every_outcome_kind_round_trips());
+        return Option::Some(flag(check_every_outcome_kind_round_trips()));
     }
     if n == 8 {
-        return flag(check_trailing_garbage_or_a_short_frame_is_not_a_divergence());
+        return Option::Some(flag(check_trailing_garbage_or_a_short_frame_is_not_a_divergence()));
     }
     if n == 9 {
-        return flag(check_an_unknown_outcome_kind_or_fault_is_rejected());
+        return Option::Some(flag(check_an_unknown_outcome_kind_or_fault_is_rejected()));
     }
     if n == 10 {
-        return flag(check_the_return_word_and_the_mutations_are_independently_observable());
+        return Option::Some(flag(
+            check_the_return_word_and_the_mutations_are_independently_observable()
+        ));
     }
     if n == 11 {
-        return flag(check_a_reply_of_the_wrong_length_is_a_bad_shape());
+        return Option::Some(flag(check_a_reply_of_the_wrong_length_is_a_bad_shape()));
     }
     if n == 20 {
         return scenario_isolated_agrees();
@@ -900,13 +909,13 @@ fn scenario(n: u64) -> u64 eff [Ffi[isolation_sys]] {
         return scenario_live_unavailable();
     }
     if n == 30 {
-        return scenario_live_overflowing_workload();
+        return Option::Some(scenario_live_overflowing_workload());
     }
     if n == 31 {
         return scenario_live_resized_replacement();
     }
-    // A scenario the golden names but this program lacks counts as a mismatch.
-    SKIPPED - 1
+    // Every row expects 1, so a scenario this program lacks counts as a mismatch.
+    Option::Some(0)
 }
 
 fn is_digit(b: u8) -> bool {
@@ -955,7 +964,11 @@ fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[isolation_sys]] {
             let (expected, _) = number(in text, wrapping_add(after, 1));
             let got = scenario(n);
             rows = wrapping_add(rows, 1);
-            if got != SKIPPED && got != expected {
+            let differs = match got {
+                Option::Some(value) => value != expected,
+                Option::None => false,
+            };
+            if differs {
                 wrong = wrapping_add(wrong, 1);
             }
         }

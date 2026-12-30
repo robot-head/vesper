@@ -66,6 +66,31 @@ impl Adt {
 // The bound of a struct's or enum's region parameter, which is no mode: its
 // argument names a region.
 pub const REGION_GENERIC_BOUND: u8 = 4;
+// The bound of a struct's or enum's `N: dim` parameter (§44.1), which is no
+// mode: its argument is a dimension, and shape checking erases it.
+pub const DIM_GENERIC_BOUND: u8 = 5;
+
+// The checked function table reserves the low byte for the mode
+// bound. A nonzero high part names an interned default type or row,
+// biased by one so a declaration without a default keeps its encoding.
+const GENERIC_BOUND_BITS: u64 = 8;
+
+pub fn generic_word(bound: u8, fallback: Option[u64]) -> u64 {
+    let encoded = match fallback {
+        Option::Some(index) => index +% 1,
+        Option::None => 0,
+    };
+    widen_u64(bound) | (encoded << GENERIC_BOUND_BITS)
+}
+
+pub fn generic_fallback(word: u64) -> Option[u64] {
+    let encoded = word >> GENERIC_BOUND_BITS;
+    if encoded == 0 {
+        Option::None
+    } else {
+        Option::Some(encoded -% 1)
+    }
+}
 
 pub copy struct Generic {
     name: u32,
@@ -101,6 +126,25 @@ pub copy struct Field {
     modality: u8,
     // `FIELD_HOT` or `FIELD_COLD` in a `tiled(N) struct`, else 0
     temperature: u8,
+}
+
+// The bytes of one element of a hot column of type `ty`, or 0 when a hot
+// column cannot hold that type.
+pub fn hot_elem_bytes(in types: Types, known: Known, ty: u32) -> u64 {
+    let node = types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return 0;
+    }
+    let name = node.name;
+    if name == known.u8_ || name == known.bool_ {
+        NARROW_U8_BYTES
+    } else if name == known.u32_ {
+        NARROW_U32_BYTES
+    } else if name == known.u64_ || name == known.i64_ || name == known.f64_ {
+        WORD_ELEM_BYTES
+    } else {
+        0
+    }
 }
 
 pub const FIELD_HOT: u8 = 1;
@@ -186,6 +230,43 @@ pub copy struct Known {
     data: u32,
     option: u32,
     nonzero_u64: u32,
+}
+
+// A type the program declares keeps its name: the handle type spelled the
+// same (`RegionBox`, `Watermark`, ..) takes a spelling of its own. `by_name`
+// is the world's table of declared types, `k` its built-in names.
+pub fn yield_handle_names(
+    in by_name: ChunkSeq[u32],
+    inout k.{
+        region_box,
+        region_ref,
+        region_seq,
+        region_slice,
+        slot_arena,
+        node_id,
+        watermark
+    }: Known,
+    inout names: Names,
+) {
+    k.region_box = yielded(in by_name, inout names, k.region_box);
+    k.region_ref = yielded(in by_name, inout names, k.region_ref);
+    k.region_seq = yielded(in by_name, inout names, k.region_seq);
+    k.region_slice = yielded(in by_name, inout names, k.region_slice);
+    k.slot_arena = yielded(in by_name, inout names, k.slot_arena);
+    k.node_id = yielded(in by_name, inout names, k.node_id);
+    k.watermark = yielded(in by_name, inout names, k.watermark);
+}
+
+// The symbol the handle type `sym` goes by: another spelling when `by_name`
+// holds a type of the program's under it.
+fn yielded(in by_name: ChunkSeq[u32], inout names: Names, sym: u32) -> u32 {
+    if u32_at(in by_name, w(sym)) == 0 {
+        return sym;
+    }
+    let mut spelling = ChunkSeq::new[u8]();
+    names.write(sym, inout spelling);
+    spelling.extend(in BUILT_IN_SUFFIX.as_bytes());
+    names.intern(in spelling.as_slice())
 }
 
 pub fn known_new(inout names: Names) -> Known {
@@ -297,6 +378,32 @@ pub fn default_literals_to_result(inout types: Types, known: Known, result: u32)
     true
 }
 
+// The one-based codes in checked shapes and the Place IR label writer.
+// The numeric backend uses the same order, starting at zero.
+pub enum VectorElem: _ {
+    Invalid = 0,
+    U8 = 1,
+    U32 = 2,
+    U64 = 3,
+    I64 = 4,
+    F32 = 5,
+    F64 = 6,
+    I8 = 7,
+    U16 = 8,
+    I16 = 9,
+    I32 = 10,
+}
+
+pub fn vector_elem_bits(elem: u8) -> u32 {
+    match elem {
+        VectorElem::U8 | VectorElem::I8 => BITS_PER_BYTE,
+        VectorElem::U16 | VectorElem::I16 => HALFWORD_BITS,
+        VectorElem::U32 | VectorElem::I32 | VectorElem::F32 => SINGLE_BITS,
+        VectorElem::U64 | VectorElem::I64 | VectorElem::F64 => WORD_BITS,
+        _ => 0,
+    }
+}
+
 impl Known {
     pub fn region_pointer(self, sym: u32) -> bool {
         sym == self.region_box || sym == self.region_ref
@@ -312,6 +419,11 @@ impl Known {
 
     pub fn region_handle(self, sym: u32) -> bool {
         self.region_storage(sym) || sym == self.watermark || sym == self.node_id
+    }
+
+    // RegionSeq carries a complete descriptor. Other handles fit in a word.
+    pub fn region_word(self, sym: u32) -> bool {
+        self.region_handle(sym) && sym != self.region_seq
     }
 
     pub fn is_integer(self, sym: u32) -> bool {
@@ -356,17 +468,34 @@ impl Known {
             || sym == self.never
     }
 
-    // Bits of a vector element (`vector::Elem::from_name`), or 0.
-    pub fn elem_bits(self, sym: u32) -> u32 {
+    pub fn vector_elem(self, sym: u32) -> u8 {
         if sym == self.u8_ {
-            8
-        } else if sym == self.u32_ || sym == self.f32_ {
-            32
-        } else if sym == self.u64_ || sym == self.i64_ || sym == self.f64_ {
-            64
+            VectorElem::U8
+        } else if sym == self.i8_ {
+            VectorElem::I8
+        } else if sym == self.u16_ {
+            VectorElem::U16
+        } else if sym == self.i16_ {
+            VectorElem::I16
+        } else if sym == self.u32_ {
+            VectorElem::U32
+        } else if sym == self.i32_ {
+            VectorElem::I32
+        } else if sym == self.u64_ {
+            VectorElem::U64
+        } else if sym == self.i64_ {
+            VectorElem::I64
+        } else if sym == self.f32_ {
+            VectorElem::F32
+        } else if sym == self.f64_ {
+            VectorElem::F64
         } else {
-            0
+            VectorElem::Invalid
         }
+    }
+
+    pub fn elem_bits(self, sym: u32) -> u32 {
+        vector_elem_bits(self.vector_elem(sym))
     }
 }
 
@@ -414,13 +543,29 @@ pub fn has_linear_region_payload(
     cap: u32,
     in bounds: Bounds,
 ) -> bool {
-    let mut walk = PayloadWalk { seen: ChunkSeq::new[u32]() };
-    region_payload_in(inout types, in names, in world, ty, cap, in bounds, inout walk)
-}
-
-// The compound types one payload walk has visited.
-struct PayloadWalk {
-    seen: ChunkSeq[u32],
+    if ty == NONE32 || cap == 0 {
+        return false;
+    }
+    let mut parts = take_vector[u32](inout types.work.ids);
+    let mut linear = !region_components(inout types, in world, ty, inout parts);
+    for i in 0..parts.len() {
+        let part = u32_at(in parts, i);
+        let node = types.node(part);
+        if node.kind == TyKind::Named
+            && world.k.region_storage(node.name)
+            && node.n == REGION_STORAGE_ARITY
+            && world.lookup(node.name) == NO_ADT
+            && region_label(in types, world.k, types.arg(part, 0)) == cap
+        {
+            let payload = types.arg(part, 1);
+            if mode_of(in types, in names, in world, payload, in bounds) == TyMode::Linear {
+                linear = true;
+                break;
+            }
+        }
+    }
+    return_vector[u32](inout types.work.ids, sink parts);
+    linear
 }
 
 // The instances of one struct or enum a payload walk opens before it answers
@@ -428,66 +573,39 @@ struct PayloadWalk {
 // instance, and its arguments can double in size at each one.
 const MAX_PAYLOAD_INSTANCES: u64 = 8;
 
-fn region_payload_in(
+// Collect the concrete components of a region-bearing type once, for
+// both the linear payload and checkpoint checks. A named wrapper H[r]
+// can hold sequences or boxes in its fields. The arguments alone only
+// identify the brand. Return false if polymorphic recursion keeps
+// producing fresh instances, so neither check assumes the type is safe.
+pub fn region_components(
     inout types: Types,
-    in names: Names,
     in world: World,
     ty: u32,
-    cap: u32,
-    in bounds: Bounds,
-    inout walk: PayloadWalk,
+    inout seen: ChunkSeq[u32],
 ) -> bool {
-    if ty == NONE32 || cap == 0 {
-        return false;
-    }
     let node = types.node(ty);
-    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
-        return false;
+    if ty == NONE32 || node.n == 0 || (node.kind != TyKind::Named && node.kind != TyKind::Tuple) {
+        return true;
     }
-    // Types are shared, so one visit of each answers for them all.
-    for i in 0..walk.seen.len() {
-        if let Option::Some(other) = walk.seen.try_get(i) {
-            if other == ty {
-                return false;
-            }
-        }
-    }
-    walk.seen.push(ty);
-    if node.kind == TyKind::Named
-        && world.lookup(node.name) == NO_ADT
-        && world.k.region_storage(node.name)
-        && node.n == REGION_STORAGE_ARITY
-        && region_label(in types, world.k, types.arg(ty, 0)) == cap
-    {
-        let payload = types.arg(ty, 1);
-        if mode_of(in types, in names, in world, payload, in bounds) == TyMode::Linear {
+    for i in 0..seen.len() {
+        if u32_at(in seen, i) == ty {
             return true;
         }
     }
+    seen.push(ty);
     for i in 0..w(node.n) {
         let part = types.arg(ty, i);
-        if region_payload_in(inout types, in names, in world, part, cap, in bounds, inout walk) {
-            return true;
+        if !region_components(inout types, in world, part, inout seen) {
+            return false;
         }
     }
-    node.kind == TyKind::Named
-        && field_region_payload(inout types, in names, in world, ty, cap, in bounds, inout walk)
-}
-
-// The only argument of `H[r]` is the capability, so the boxes of a struct or
-// enum with a region parameter are found in its fields.
-fn field_region_payload(
-    inout types: Types,
-    in names: Names,
-    in world: World,
-    ty: u32,
-    cap: u32,
-    in bounds: Bounds,
-    inout walk: PayloadWalk,
-) -> bool {
-    let adt_index = world.lookup(types.node(ty).name);
+    if node.kind != TyKind::Named {
+        return true;
+    }
+    let adt_index = world.lookup(node.name);
     if adt_index == NO_ADT {
-        return false;
+        return true;
     }
     let adt = world.adt(adt_index);
     let mut takes_region = false;
@@ -496,12 +614,12 @@ fn field_region_payload(
             || world.generic(add(w(adt.ga), i)).bound == REGION_GENERIC_BOUND;
     }
     if !takes_region {
-        return false;
+        return true;
     }
-    let name = types.node(ty).name;
+    let name = node.name;
     let mut instances: u64 = 0;
-    for i in 0..walk.seen.len() {
-        if let Option::Some(other) = walk.seen.try_get(i) {
+    for i in 0..seen.len() {
+        if let Option::Some(other) = seen.try_get(i) {
             let node = types.node(other);
             if node.kind == TyKind::Named && node.name == name {
                 instances = instances +% 1;
@@ -509,7 +627,7 @@ fn field_region_payload(
         }
     }
     if instances > MAX_PAYLOAD_INSTANCES {
-        return true;
+        return false;
     }
     let vars = world.vars_of(in types, adt, ty);
     for vi in 0..w(adt.vn) {
@@ -517,20 +635,12 @@ fn field_region_payload(
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
             let part = substitute(inout types, field.ty, in vars);
-            if region_payload_in(
-                inout types,
-                in names,
-                in world,
-                part,
-                cap,
-                in bounds,
-                inout walk,
-            ) {
-                return true;
+            if !region_components(inout types, in world, part, inout seen) {
+                return false;
             }
         }
     }
-    false
+    true
 }
 
 // `source_name`: symbol + 1, or 0.
@@ -691,6 +801,9 @@ pub struct World {
     // holds another box's address or nothing (`mark_shared`).
     atomic_box_active: bool,
     k: Known,
+    // Whether structs keep every field in words of its own: a library build,
+    // whose exported values the host reads word by word.
+    word_layout: bool,
     // `world.effects`.
     effects: ChunkSeq[EffectRow],
     // The `@sentinel` variants of the packed closed enums, in variant order.
@@ -760,6 +873,7 @@ pub fn world_new(k: Known) -> World {
         shared_active: false,
         atomic_box_active: false,
         open_enums: ChunkSeq::new[u32](),
+        word_layout: false,
         k,
         effects: ChunkSeq::new[EffectRow](),
         sentinels: ChunkSeq::new[SentinelRow](),
@@ -1031,6 +1145,18 @@ pub fn sort_span_rows(inout spans: ChunkSeq[SpanRow]) {
 // The index of the row of span (start, end) in sorted `rows`, or the row
 // count when there is none.
 pub fn find_span(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
+    let lo = span_position(in rows, start, end);
+    if let Option::Some(row) = rows.try_get(lo) {
+        if row.start == start && row.end == end {
+            return lo;
+        }
+    }
+    rows.len()
+}
+
+// Where the first row of the span `start..end` stands in the sorted `rows`, or
+// where one is inserted to keep them sorted.
+pub fn span_position(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = rows.len();
     while lo < hi {
@@ -1045,15 +1171,13 @@ pub fn find_span(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
             return rows.len();
         }
     }
-    if let Option::Some(row) = rows.try_get(lo) {
-        if row.start == start && row.end == end {
-            return lo;
-        }
-    }
-    rows.len()
+    lo
 }
 
 const NO_ADT: u32 = NONE32;
+// Ends the spelling of a handle type whose name the program declares for a
+// type of its own: no source name can spell it.
+const BUILT_IN_SUFFIX: Str = " (built-in)";
 
 fn copy_span_rows(in rows: Slice[SpanRow]) -> ChunkSeq[SpanRow] {
     let n = rows.len();
@@ -1120,6 +1244,7 @@ impl World {
             shared_active: self.shared_active,
             atomic_box_active: self.atomic_box_active,
             open_enums: copy_seq[u32](in self.open_enums),
+            word_layout: self.word_layout,
             k: self.k,
             effects: copy_seq[EffectRow](in self.effects),
             sentinels: copy_seq[SentinelRow](in self.sentinels),
@@ -1266,6 +1391,7 @@ impl World {
             shared_active: self.shared_active,
             atomic_box_active: self.atomic_box_active,
             open_enums: copy_seq[u32](in self.open_enums),
+            word_layout: self.word_layout,
             k: known,
             effects,
             sentinels: copy_seq[SentinelRow](in self.sentinels),
@@ -1679,6 +1805,18 @@ impl World {
 }
 
 test {
+    fn test_function_generic_defaults_preserve_bounds_and_zero_index() -> bool {
+        let bound = 13u8;
+        let with_first = generic_word(bound, Option::Some(0));
+        let with_later = generic_word(bound, Option::Some(123456));
+        generic_word(bound, Option::None) == widen_u64(bound)
+            && generic_fallback(widen_u64(bound)) == Option::None
+            && wrapping_u8(with_first) == bound
+            && generic_fallback(with_first) == Option::Some(0)
+            && wrapping_u8(with_later) == bound
+            && generic_fallback(with_later) == Option::Some(123456)
+    }
+
     fn test_span_keys_match_heap_order_on_saturated_and_duplicate_rows() -> bool {
         let mut rows = ChunkSeq::new[SpanRow]();
         for i in 0..128 {
@@ -1762,18 +1900,27 @@ test {
     }
 }
 
+pub const DOT_GROUP_LANES: u64 = 4;
+pub const BINARY_LANE_ARGS: u64 = 2;
+pub const TERNARY_LANE_ARGS: u64 = 3;
 pub const BASELINE_BITS: u32 = 128;
-const AVX2_BITS: u32 = 256;
-const AVX512_BITS: u32 = 512;
+pub const AVX2_BITS: u32 = 256;
+pub const AVX512_BITS: u32 = 512;
 pub const BASELINE_PROFILE: Str = "Baseline128";
 pub const AVX2_PROFILE: Str = "Avx2";
 pub const AVX512_PROFILE: Str = "Avx512";
 pub const SVE_PROFILE: Str = "Sve2";
 pub const RVV_PROFILE: Str = "Rvv1";
 pub const ISA_PROFILE_BOUND: Str = "IsaProfile";
+// The mark the lowering puts on the owner of a bound that sits where none is
+// supported, such as on an effect operation.
+pub const UNSUPPORTED_BOUND_PREFIX: Str = "$unsupported::";
+pub const SIMD_ELEMENT_BOUND: Str = "SimdElem";
 const PROFILE_VECTOR_NAME: Str = "VVec";
 const PROFILE_MASK_NAME: Str = "VMask";
-const WORD_BITS: u32 = 64;
+pub const HALFWORD_BITS: u32 = 16;
+pub const SINGLE_BITS: u32 = 32;
+pub const WORD_BITS: u32 = 64;
 pub const VECTOR_TYPE_ARGS: u32 = 2;
 
 pub fn vector_lanes(bits: u64, width: u64) -> u64 {
@@ -1805,7 +1952,8 @@ pub fn region_sequence_layout(
     let name = types.name(element);
     let word = w(WORD_BITS / BITS_PER_BYTE);
     let bytes = if element == types.unit || name == known.unit {
-        0
+        // No backing bytes, and no restriction on the next address.
+        return (0, 1);
     } else if name == known.u8_ || name == known.i8_ || name == known.bool_ {
         1
     } else if name == known.u16_ || name == known.i16_ {
@@ -1859,6 +2007,7 @@ pub fn profile_vector(in names: Names, sym: u32) -> bool {
 const NARROW_U8_BYTES: u64 = 1;
 const NARROW_U16_BYTES: u64 = 2;
 const NARROW_U32_BYTES: u64 = 4;
+const WORD_ELEM_BYTES: u64 = 8;
 
 // The witness of `Option` of a `@sentinel_packed` alias, which `None` stores;
 // none for any other type.
@@ -2122,9 +2271,32 @@ copy struct ModeBinding {
     mode: u8,
 }
 
+// The mode of an ADT this walk has finished with, for one recursion key and
+// stopping mode.
+copy struct ModeDone {
+    name: u32,
+    key: u64,
+    stop: u8,
+    mode: u8,
+}
+
 struct ModeWalk {
     frames: ChunkSeq[ModeFrame],
     bindings: ChunkSeq[ModeBinding],
+    // The finished ADTs: each is walked once however many places name it.
+    done: ChunkSeq[ModeDone],
+    // How often the walk has met an ADT it is inside. An answer that depends
+    // on that is only right on this path, so it is not kept.
+    cuts: u64,
+}
+
+fn mode_walk() -> ModeWalk {
+    ModeWalk {
+        frames: ChunkSeq::new[ModeFrame](),
+        bindings: ChunkSeq::new[ModeBinding](),
+        done: ChunkSeq::new[ModeDone](),
+        cuts: 0,
+    }
 }
 
 const MODE_HASH_SEED: u64 = 14695981039346656037;
@@ -2157,10 +2329,7 @@ pub fn read_mode(
     ty: u32,
     in bounds: Bounds,
 ) -> u8 {
-    let mut walk = ModeWalk {
-        frames: ChunkSeq::new[ModeFrame](),
-        bindings: ChunkSeq::new[ModeBinding](),
-    };
+    let mut walk = mode_walk();
     mode_visit(in types, in names, in world, ty, in bounds, TyMode::Linear, inout walk)
 }
 
@@ -2173,10 +2342,7 @@ pub fn is_copy_type(
     ty: u32,
     in bounds: Bounds,
 ) -> bool {
-    let mut walk = ModeWalk {
-        frames: ChunkSeq::new[ModeFrame](),
-        bindings: ChunkSeq::new[ModeBinding](),
-    };
+    let mut walk = mode_walk();
     mode_visit(in types, in names, in world, ty, in bounds, TyMode::Affine, inout walk)
         == TyMode::Copy
 }
@@ -2295,10 +2461,20 @@ fn mode_visit(
         if let Option::Some(frame) = walk.frames.try_get(i) {
             if frame.name == node.name && frame.key == key {
                 walk.bindings.truncate(first);
+                walk.cuts = walk.cuts +% 1;
                 return adt.mode;
             }
         }
     }
+    for i in 0..walk.done.len() {
+        if let Option::Some(done) = walk.done.try_get(i) {
+            if done.name == node.name && done.key == key && done.stop == stop {
+                walk.bindings.truncate(first);
+                return done.mode;
+            }
+        }
+    }
+    let cuts = walk.cuts;
     let end = walk.bindings.len();
     walk.frames.push(ModeFrame { name: node.name, key, first, end });
     let mut mode = adt.mode;
@@ -2322,6 +2498,9 @@ fn mode_visit(
     }
     walk.frames.truncate(walk.frames.len() -% 1);
     walk.bindings.truncate(first);
+    if walk.cuts == cuts {
+        walk.done.push(ModeDone { name: node.name, key, stop, mode });
+    }
     mode
 }
 

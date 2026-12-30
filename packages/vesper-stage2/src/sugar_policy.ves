@@ -6,11 +6,12 @@ use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{ArgNode, Ast, ExprNode, FnNode, ItemNode, expr_at, list_at, list_len, none};
 use @vesper/ast::lower::lower_source;
 use @vesper/check-core-typing::ints::{Lit as IntLit, fits, int_bits, int_unsigned};
+use @vesper/check-core-typing::relations::{compatible, unresolved};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{Names, PULSE_CANCEL};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, default_type};
 use @vesper/check-data::util::{return_vector, take_vector};
-use @vesper/check-data::world::{bounds_new, mode_of};
+use @vesper/check-data::world::{Known, bounds_new, mode_of};
 use @vesper/check-names-packages::{
     AssembledModule,
     Assembly,
@@ -143,9 +144,6 @@ pub struct SugarPolicies {
     reach: ChunkSeq[u64],
 }
 
-// No position in the region index.
-pub const NO_REGION: u64 = 18446744073709551615;
-
 fn order_word(in words: Slice[u64], at: u64) -> u64 {
     words.try_get(at).unwrap_or(0)
 }
@@ -176,12 +174,12 @@ pub fn cover_end(in policies: SugarPolicies, site: PolicySpan) -> u64 {
     entries_through(in policies, site.file, site.start)
 }
 
-// The last index position before `at` whose region holds `site`, or
-// `NO_REGION`. The regions come in no particular number order: a caller
-// that wants the first one by number must see them all.
-pub fn cover_before(in policies: SugarPolicies, site: PolicySpan, at: u64) -> u64 {
+// The last index position before `at` whose region holds `site`. The regions
+// come in no particular number order: a caller that wants the first one by
+// number must see them all.
+pub fn cover_before(in policies: SugarPolicies, site: PolicySpan, at: u64) -> Option[u64] {
     if site.start > site.end {
-        return NO_REGION;
+        return Option::None;
     }
     let mut k = at;
     while k > 0 {
@@ -192,10 +190,10 @@ pub fn cover_before(in policies: SugarPolicies, site: PolicySpan, at: u64) -> u6
             break;
         }
         if order_word(in policies.order_ends.as_slice(), k) >= site.end {
-            return k;
+            return Option::Some(k);
         }
     }
-    NO_REGION
+    Option::None
 }
 
 // The region number at an index position `cover_before` answered.
@@ -484,6 +482,7 @@ pub fn codegen_effect_denied(
     in src: PolicyInputs,
     in names: Names,
     in types: Types,
+    known: Known,
     start: u64,
     end: u64,
     row: u32,
@@ -491,7 +490,7 @@ pub fn codegen_effect_denied(
     match codegen_bounds_at(in src, start) {
         Option::Some(bounds) =>
             (start >> MODULE_SPAN_SHIFT) != (end >> MODULE_SPAN_SHIFT)
-                || !permits_codegen_row(in names, in types, bounds, row),
+                || !permits_codegen_row(in names, in types, known, bounds, row),
         Option::None => has_codegen_policy_at(in src, end),
     }
 }
@@ -591,6 +590,10 @@ pub fn contains(outer: PolicySpan, inner: PolicySpan) -> bool {
         && inner.end <= outer.end
 }
 
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "the rule record marks a locally defined rule with this word"
+)
 fn decode_module(
     file: u64,
     caller: u64,
@@ -799,21 +802,18 @@ fn access_failure(
     if requested < PASS_IN || requested > PASS_SINK {
         return POLICY_BAD_METADATA;
     }
-    let mut first = NO_REGION;
+    let mut first: Option[u64] = Option::None;
     let mut fault = POLICY_OK;
     let mut at = cover_end(in policies, operation);
-    loop {
-        at = cover_before(in policies, operation, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in policies, operation, at) {
+        at = covering;
         let i = region_at(in policies, at);
-        if i > first {
+        if first.unwrap_or(i) < i {
             continue;
         }
         let found = region_access_failure(in policies, i, operation, place, requested);
         if found != POLICY_OK {
-            first = i;
+            first = Option::Some(i);
             fault = found;
         }
     }
@@ -873,21 +873,18 @@ fn caller_expression(
 // field projection. Check the capture at this exact source occurrence.
 pub fn captured_value_fault(in policies: SugarPolicies, site: PolicySpan, pass: u8) -> u64 {
     let requested = policy_pass(pass);
-    let mut first = NO_REGION;
+    let mut first: Option[u64] = Option::None;
     let mut fault = POLICY_OK;
     let mut at = cover_end(in policies, site);
-    loop {
-        at = cover_before(in policies, site, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in policies, site, at) {
+        at = covering;
         let i = region_at(in policies, at);
-        if i > first {
+        if first.unwrap_or(i) < i {
             continue;
         }
         let found = region_capture_fault(in policies, i, site, requested);
         if found != POLICY_OK {
-            first = i;
+            first = Option::Some(i);
             fault = found;
         }
     }
@@ -1001,24 +998,20 @@ pub fn resolved_place_failure(
 // Whether a template authored the operation at `site`: a region holds it,
 // outside the arguments its caller supplied.
 pub fn authored_operation(in policies: SugarPolicies, site: PolicySpan) -> bool {
-    first_authored_region(in policies, site) != NO_REGION
+    first_authored_region(in policies, site).is_some()
 }
 
-// The lowest-numbered region that authored the operation at `site`, or
-// `NO_REGION`.
-fn first_authored_region(in policies: SugarPolicies, site: PolicySpan) -> u64 {
-    let mut first = NO_REGION;
+// The lowest-numbered region that authored the operation at `site`.
+fn first_authored_region(in policies: SugarPolicies, site: PolicySpan) -> Option[u64] {
+    let mut first: Option[u64] = Option::None;
     let mut at = cover_end(in policies, site);
-    loop {
-        at = cover_before(in policies, site, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in policies, site, at) {
+        at = covering;
         let i = region_at(in policies, at);
-        if i < first {
+        if first.unwrap_or(i) >= i {
             if let Option::Some(region) = policies.regions.try_get(i) {
                 if !caller_supplied(in policies, region, site) {
-                    first = i;
+                    first = Option::Some(i);
                 }
             }
         }
@@ -1070,46 +1063,53 @@ fn runtime_failure_row(inout ctx.{names, types}: Ctx) -> u32 {
 // The operation is in the supplied block. Attribute a missing handler
 // to its enclosing call, without treating the block as template code.
 pub fn unhandled_child(in src: PolicyInputs, call: PolicySpan) -> u64 {
-    let first = first_authored_region(in src.policies, call);
-    if first == NO_REGION {
+    let Option::Some(first) = first_authored_region(in src.policies, call) else {
         return POLICY_BAD_METADATA;
-    }
+    };
     policy_fault(PolicyFailureKind::Unhandled, first)
 }
 
 pub fn effect_failure(
     in names: Names,
     in types: Types,
+    known: Known,
     in src: PolicyInputs,
     site: PolicySpan,
     actual: u32,
 ) -> u64 {
-    scoped_effect_failure(in names, in types, in src, site, actual, Option::None)
+    scoped_effect_failure(in names, in types, known, in src, site, actual, Option::None)
 }
 
 pub fn scoped_effect_failure(
     in names: Names,
     in types: Types,
+    known: Known,
     in src: PolicyInputs,
     site: PolicySpan,
     actual: u32,
     timer: Option[PolicySpan],
 ) -> u64 {
-    let mut first = NO_REGION;
+    let mut first: Option[u64] = Option::None;
     let mut fault = POLICY_OK;
     let mut at = cover_end(in src.policies, site);
-    loop {
-        at = cover_before(in src.policies, site, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in src.policies, site, at) {
+        at = covering;
         let i = region_at(in src.policies, at);
-        if i > first {
+        if first.unwrap_or(i) < i {
             continue;
         }
-        let found = region_effect_failure(in names, in types, in src, i, site, actual, timer);
+        let found = region_effect_failure(
+            in names,
+            in types,
+            known,
+            in src,
+            i,
+            site,
+            actual,
+            timer,
+        );
         if found != POLICY_OK {
-            first = i;
+            first = Option::Some(i);
             fault = found;
         }
     }
@@ -1120,6 +1120,7 @@ pub fn scoped_effect_failure(
 fn region_effect_failure(
     in names: Names,
     in types: Types,
+    known: Known,
     in src: PolicyInputs,
     i: u64,
     site: PolicySpan,
@@ -1139,7 +1140,7 @@ fn region_effect_failure(
         Option::Some(scope) => contains(region.span, scope),
         Option::None => false,
     };
-    if permits_scoped_effects(in names, in types, declared, actual, local) {
+    if permits_scoped_effects(in names, in types, known, declared, actual, local) {
         POLICY_OK
     } else {
         policy_fault(PolicyFailureKind::Effect, i)
@@ -1152,6 +1153,10 @@ fn known_ty(in ctx: Ctx, expr: Ex) -> u32 {
 
 // A narrow, allocation-light fact: a literal representable by one
 // unsigned magnitude. Wider values are not treated as proven.
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "a high word of all ones is the sign extension of a negative literal"
+)
 fn integer_literal(in ctx: Ctx, in a: IrAst, e: Ex) -> Option[IntLit] {
     if e.kind == IR_UNARY && ctx.names.spells(wrapping_u32(e.a), in "-".as_bytes()) {
         return match integer_literal(in ctx, in a, a.ex(e.b)) {
@@ -1206,7 +1211,7 @@ fn literal_product(a: IntLit, b: IntLit) -> Option[IntLit] {
 }
 
 fn arithmetic_fault(
-    inout ctx.{names, types}: Ctx,
+    inout ctx.{names, types, world.k}: Ctx,
     in src: PolicyInputs,
     site: PolicySpan,
     in error_name: Str,
@@ -1214,7 +1219,7 @@ fn arithmetic_fault(
     let error = ctx.names.intern(in error_name.as_bytes());
     let err_ty = ctx.types.named0(error);
     let actual = failure_row(inout ctx.names, inout ctx.types, err_ty);
-    effect_failure(in ctx.names, in ctx.types, in src, site, actual)
+    effect_failure(in ctx.names, in ctx.types, ctx.world.k, in src, site, actual)
 }
 
 fn arithmetic_policy(
@@ -1363,10 +1368,9 @@ fn index_policy(inout ctx: Ctx, in a: IrAst, in src: PolicyInputs, site: PolicyS
 }
 
 fn unresolved_operation(in src: PolicyInputs, site: PolicySpan) -> u64 {
-    let first = first_authored_region(in src.policies, site);
-    if first == NO_REGION {
+    let Option::Some(first) = first_authored_region(in src.policies, site) else {
         return POLICY_BAD_METADATA;
-    }
+    };
     policy_fault(PolicyFailureKind::Metadata, first)
 }
 
@@ -1450,6 +1454,36 @@ fn caller_block_closure(
     true
 }
 
+// Whether the closure `id` takes no caller value for itself: it is lent for a
+// call, or each name the caller supplied in its body is copied.
+fn keeps_caller_values(
+    in ctx: Ctx,
+    in a: IrAst,
+    in src: PolicyInputs,
+    id: u64,
+    in checked_calls: ChunkSeq[u64],
+) -> bool {
+    if lent_argument(in ctx, in a, id, in checked_calls) {
+        return true;
+    }
+    let closure = a.ex(id);
+    for i in 0..a.exs.len() {
+        let value = a.ex(i);
+        if value.kind != IR_NAME || value.s0 < closure.s0 || value.s1 > closure.s1 {
+            continue;
+        }
+        let Option::Some(site) = resolved_span(in src, value.s0, value.s1) else {
+            return false;
+        };
+        if !authored_operation(in src.policies, site)
+            && primitive_operand_pass(in ctx, in a, i, TyPass::Sink) != TyPass::In
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // The expressions of the bodies that entry reachability pruned. The IR
 // builder clears `has_body` on a function the entry never reaches but
 // keeps its expressions, and the checker skips such a body, so it
@@ -1527,10 +1561,11 @@ pub fn primitive_failure(
         }
         if call.kind == IR_CLOSURE {
             // The type checker also records timer callbacks with an
-            // explicit lexical handler. Their authored operations are
-            // checked individually, including the clock and recovery.
+            // explicit lexical handler. The operations a template writes in
+            // a closure are checked one by one, as they are outside it.
             if marked(in checked_calls, eid)
                 || caller_block_closure(in ctx, in a, in src, site, eid, in checked_calls)
+                || keeps_caller_values(in ctx, in a, in src, eid, in checked_calls)
             {
                 continue;
             }
@@ -1566,7 +1601,14 @@ pub fn primitive_failure(
         }
         if seq_may_fail(in ctx, primitive.label) {
             let actual = runtime_failure_row(inout ctx);
-            let fault = effect_failure(in ctx.names, in ctx.types, in src, site, actual);
+            let fault = effect_failure(
+                in ctx.names,
+                in ctx.types,
+                ctx.world.k,
+                in src,
+                site,
+                actual,
+            );
             if fault != POLICY_OK {
                 return fault;
             }
@@ -1603,7 +1645,7 @@ pub fn primitive_failure(
 }
 
 fn file_has_policy(in policies: SugarPolicies, file: u64) -> bool {
-    let through = entries_through(in policies, file, NO_REGION);
+    let through = entries_through(in policies, file, u64::MAX);
     through > 0 && order_word(in policies.order_files.as_slice(), through -% 1) == file
 }
 
@@ -1814,7 +1856,13 @@ fn closed_row(in ast: Ast, effects: u32, inout names: Names, inout types: Types)
     }
 }
 
-fn same_effect(in names: Names, in types: Types, allowed: EffNode, actual: EffNode) -> bool {
+fn permits_effect(
+    in names: Names,
+    in types: Types,
+    known: Known,
+    allowed: EffNode,
+    actual: EffNode,
+) -> bool {
     // Stage 2's typed rows encode Ffi[Library] as the nominal Ffi$Library
     // symbol. A declaration with bare Ffi permits any library instance.
     if allowed.name != actual.name
@@ -1834,9 +1882,9 @@ fn same_effect(in names: Names, in types: Types, allowed: EffNode, actual: EffNo
         return false;
     }
     for j in 0..n {
-        let a = types.items.try_get(widen_u64(allowed.a) +% j);
-        let b = types.items.try_get(widen_u64(actual.a) +% j);
-        if a == Option::None || a != b {
+        let expected = types.effect_arg(allowed, j);
+        let found = types.effect_arg(actual, j);
+        if unresolved(in types, found) || !compatible(in types, known, expected, found) {
             return false;
         }
     }
@@ -1846,13 +1894,20 @@ fn same_effect(in names: Names, in types: Types, allowed: EffNode, actual: EffNo
 // Compare the instantiated call row with the sugar's closed policy, not
 // with the enclosing function's permissions. Caller holes are handled by
 // the region lookup before any call to this predicate.
-pub fn permits_effects(in names: Names, in types: Types, allowed: u32, actual: u32) -> bool {
-    permits_scoped_effects(in names, in types, allowed, actual, false)
+pub fn permits_effects(
+    in names: Names,
+    in types: Types,
+    known: Known,
+    allowed: u32,
+    actual: u32,
+) -> bool {
+    permits_scoped_effects(in names, in types, known, allowed, actual, false)
 }
 
 fn permits_scoped_effects(
     in names: Names,
     in types: Types,
+    known: Known,
     allowed: u32,
     actual: u32,
     timer: bool,
@@ -1870,7 +1925,7 @@ fn permits_scoped_effects(
         let mut found = timer && got.n == 0 && names.spells(got.name, in PULSE_CANCEL.as_bytes());
         for k in 0..widen_u64(a.n) {
             let cap = types.effect_at(widen_u64(a.a) +% k);
-            if same_effect(in names, in types, cap, got) {
+            if permits_effect(in names, in types, known, cap, got) {
                 found = true;
                 break;
             }
@@ -1884,6 +1939,7 @@ fn permits_scoped_effects(
 
 test {
     use @vesper/check-data::input::{Ctx};
+    use @vesper/check-data::world::{known_new};
     use @vesper/check-data::names::{names_new};
     use @vesper/check-data::types::{types_new};
 
@@ -1914,15 +1970,16 @@ test {
 
     fn test_effect_policy_matches_resolved_type_arguments() -> bool {
         let mut names = names_new();
+        let known = known_new(inout names);
         let mut types = types_new(inout names);
         let permitted = fixture_row(in "eff [Fail[u64]]", inout names, inout types);
         let different = fixture_row(in "eff [Fail[bool]]", inout names, inout types);
         let bare = fixture_row(in "eff [Fail]", inout names, inout types);
         match (permitted, different, bare) {
             (Option::Some(permitted), Option::Some(different), Option::Some(bare)) => {
-                permits_effects(in names, in types, permitted, permitted)
-                    && !permits_effects(in names, in types, permitted, different)
-                    && permits_effects(in names, in types, bare, different)
+                permits_effects(in names, in types, known, permitted, permitted)
+                    && !permits_effects(in names, in types, known, permitted, different)
+                    && permits_effects(in names, in types, known, bare, different)
             },
             _ => false,
         }
@@ -1930,6 +1987,7 @@ test {
 
     fn test_effect_policy_preserves_labels_and_ffi_instances() -> bool {
         let mut names = names_new();
+        let known = known_new(inout names);
         let mut types = types_new(inout names);
         let author = fixture_row(in "eff [audit: Trace, Ffi[StdFs]]", inout names, inout types);
         let same = fixture_row(in "eff [audit: Trace, Ffi[StdFs]]", inout names, inout types);
@@ -1944,11 +2002,11 @@ test {
                 Option::Some(f),
                 Option::Some(b),
             ) => {
-                permits_effects(in names, in types, a, s)
-                    && !permits_effects(in names, in types, a, l)
-                    && !permits_effects(in names, in types, a, f)
-                    && permits_effects(in names, in types, b, l)
-                    && permits_effects(in names, in types, b, f)
+                permits_effects(in names, in types, known, a, s)
+                    && !permits_effects(in names, in types, known, a, l)
+                    && !permits_effects(in names, in types, known, a, f)
+                    && permits_effects(in names, in types, known, b, l)
+                    && permits_effects(in names, in types, known, b, f)
             },
             _ => false,
         }

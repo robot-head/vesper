@@ -10,8 +10,8 @@
 
 pub copy enum ConnectionState {
     Open,
-    Closing,
-    Closed,
+    StateClosing,
+    StateClosed,
 }
 
 // What `poll_request` does next. The caller keeps the decoder's `Error`
@@ -20,21 +20,21 @@ pub copy enum Gate {
     GateFailed,
     NoMore,
     Backpressure,
-    Decode,
+    DecodeNext,
 }
 
 // What `receive` does with `len` offered bytes.
 pub copy enum Intake {
     Ended,
-    Discard,
+    DiscardInput,
     Accept(u64),
 }
 
 // Why a submission is refused before encoding.
 pub copy enum Refusal {
-    Foreign,
-    Unknown,
-    Duplicate,
+    RefusedForeign,
+    RefusedUnknown,
+    RefusedDuplicate,
     Stale,
     Abandoned,
 }
@@ -61,7 +61,7 @@ pub copy enum Action {
     },
     // Drop the generated error response of `sequence`: an earlier close
     // superseded it.
-    Discard {
+    DiscardResponse {
         sequence: u64,
     },
 }
@@ -78,7 +78,7 @@ pub copy enum Advance {
 
 // What `shutdown` returns for each slot still held, in sequence order.
 pub copy enum Owner {
-    Blocked(u64),
+    OwnerBlocked(u64),
     Awaiting(u64),
     Unsent(u64),
 }
@@ -124,12 +124,8 @@ pub struct ConnectionCore {
 // this many chunks and outnumbers the queued ones.
 const MIN_COMPACT_PREFIX: u64 = 64;
 
-// The largest u64.
-const U64_MAX: u64 = 18446744073709551615;
-
 fn saturating_add(a: u64, b: u64) -> u64 {
-    let s = a +% b;
-    if s < a { U64_MAX } else { s }
+    a +| b
 }
 
 fn slot_at(in c: ConnectionCore, i: u64) -> Slot {
@@ -197,7 +193,7 @@ pub fn connection_core_intake(
     }
     if c.stop_issuing {
         c.discarded_input = saturating_add(c.discarded_input, len);
-        return Intake::Discard;
+        return Intake::DiscardInput;
     }
     let capacity = max_buffered -% buffered;
     if len < capacity {
@@ -224,7 +220,7 @@ pub fn connection_core_poll(
     if c.slots.len() >= c.max_in_flight {
         return Gate::Backpressure;
     }
-    Gate::Decode
+    Gate::DecodeNext
 }
 
 // A request was decoded: issue its sequence.
@@ -263,6 +259,20 @@ pub fn connection_core_idle(
         c.has_close_after = true;
         c.close_after = c.next_sequence -% 1;
     }
+    true
+}
+
+// Queue `len` bytes of an interim response on the wire, when no earlier
+// response is owed. The caller queues the bytes themselves if it answers true.
+pub fn connection_core_interim(
+    inout c.{next_sequence, outbound, retained, slots}: ConnectionCore,
+    len: u64,
+) -> bool {
+    if !c.slots.is_empty() {
+        return false;
+    }
+    c.retained = c.retained +% len;
+    c.outbound.push(Chunk { id: false, sequence: c.next_sequence, len });
     true
 }
 
@@ -331,10 +341,10 @@ pub fn connection_core_record_failure(
 // requires; the caller adds the response's own `close`.
 pub fn connection_core_check(in c: ConnectionCore, connection: u64, sequence: u64) -> Check {
     if connection != c.connection {
-        return Check::Refuse(Refusal::Foreign);
+        return Check::Refuse(Refusal::RefusedForeign);
     }
     if sequence >= c.next_sequence {
-        return Check::Refuse(Refusal::Unknown);
+        return Check::Refuse(Refusal::RefusedUnknown);
     }
     if c.has_close_after && sequence > c.close_after {
         return Check::Refuse(Refusal::Abandoned);
@@ -344,7 +354,7 @@ pub fn connection_core_check(in c: ConnectionCore, connection: u64, sequence: u6
     }
     let slot = slot_at(in c, sequence -% c.base_sequence);
     if slot.phase != 0 {
-        return Check::Refuse(Refusal::Duplicate);
+        return Check::Refuse(Refusal::RefusedDuplicate);
     }
     Check::Accept {
         head: slot.head,
@@ -383,7 +393,7 @@ fn close_at(inout c: ConnectionCore, sequence: u64, inout plan: ChunkSeq[Action]
         } else if slot.phase == 2 {
             // A generated error response for a later parse failure is
             // superseded: the connection closes before that position.
-            plan.push(Action::Discard { sequence: at });
+            plan.push(Action::DiscardResponse { sequence: at });
         }
     }
     c.slots.truncate(keep);
@@ -464,9 +474,9 @@ pub fn connection_core_state(in c: ConnectionCore) -> ConnectionState {
     if !c.stop_issuing {
         ConnectionState::Open
     } else if c.slots.is_empty() && outbound_len(in c) == 0 {
-        ConnectionState::Closed
+        ConnectionState::StateClosed
     } else {
-        ConnectionState::Closing
+        ConnectionState::StateClosing
     }
 }
 
@@ -482,7 +492,7 @@ pub fn connection_core_owners(in c: ConnectionCore) -> ChunkSeq[Owner] {
         let slot = slot_at(in c, i);
         let at = c.base_sequence +% i;
         if slot.id && slot.phase == 1 {
-            r#out.push(Owner::Blocked(at));
+            r#out.push(Owner::OwnerBlocked(at));
         } else if slot.id && slot.phase == 0 {
             r#out.push(Owner::Awaiting(at));
         } else if !slot.id && slot.phase == 2 {

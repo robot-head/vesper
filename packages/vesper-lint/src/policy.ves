@@ -2396,16 +2396,7 @@ pub fn lint_named(in bytes: Slice[u8]) -> u64 {
 }
 
 fn spells(in x: Slice[u8], in name: Str) -> bool {
-    let y = name.as_bytes();
-    if x.len() != y.len() {
-        return false;
-    }
-    for i in 0..x.len() {
-        if at(in x, i) != at(in y, i) {
-            return false;
-        }
-    }
-    true
+    x.eq(in name.as_bytes())
 }
 
 fn manifest_lint(in t: Toml, e: TEnt, count: u64) -> u64 {
@@ -2421,6 +2412,12 @@ fn manifest_check(in t: Toml, e: TEnt) -> u64 {
     let start = widen_u64(e.kstart);
     let end = start +% widen_u64(e.klen);
     check_named(in t.text.as_slice()[start..end])
+}
+
+fn keep_key(in t: Toml, e: TEnt, inout name: ChunkSeq[u8]) {
+    for i in 0..widen_u64(e.klen) {
+        name.push(t.text.try_get(widen_u64(e.kstart) +% i).unwrap_or(0));
+    }
 }
 
 fn entry_is(in t: Toml, e: TEnt, in name: Str) -> bool {
@@ -2486,6 +2483,7 @@ fn extract_groups(
     entry: TEnt,
     inout b.{lim.work, work}: Budget,
     inout scratch.{order, stack}: PolicyScratch,
+    inout refused: ChunkSeq[u8],
 ) eff [Fail[LintFail]] {
     let table = node(in t, entry.child);
     if !is_table(table.kind) {
@@ -2505,6 +2503,7 @@ fn extract_groups(
             group = inc(group);
         }
         if group == Group::Count {
+            keep_key(in t, e, inout refused);
             fail(P_UNKNOWN_GROUP);
         }
         scratch.stack.try_set(group, severity);
@@ -2520,6 +2519,7 @@ fn extract_rules(
     inout b.{lim.work, work}: Budget,
     inout scratch: PolicyScratch,
     inout levels: ChunkSeq[u64],
+    inout refused: ChunkSeq[u8],
 ) eff [Fail[LintFail]] {
     let value = node(in t, table);
     if !is_table(value.kind) {
@@ -2551,7 +2551,7 @@ fn extract_rules(
         let entry = u32_at(in scratch.order, i);
         let e = ent(in t, entry);
         if entry == group_entry {
-            extract_groups(in t, e, inout b, inout scratch);
+            extract_groups(in t, e, inout b, inout scratch, inout refused);
         } else {
             let severity = read_severity(in t, e);
             if widen_u64(e.klen) > KEY_BYTES_LIMIT {
@@ -2569,6 +2569,7 @@ fn extract_rules(
                 continue;
             }
             if lint == count {
+                keep_key(in t, e, inout refused);
                 fail(P_UNKNOWN_RULE);
             }
             let available = if hierarchical {
@@ -2784,6 +2785,7 @@ fn extract(
     inout b.{lim.work, work}: Budget,
     inout scratch: PolicyScratch,
     inout levels: ChunkSeq[u64],
+    inout refused: ChunkSeq[u8],
 ) eff [Fail[LintFail]] {
     let lints = get_key(in t, 0, in "lints");
     if lints == NONE {
@@ -2808,6 +2810,7 @@ fn extract(
                 inout b,
                 inout scratch,
                 inout levels,
+                inout refused,
             );
         } else if text_is(in t, widen_u64(se.kstart), widen_u64(se.klen), in "plugins") {
             if !is_table(value.kind) {
@@ -2836,7 +2839,8 @@ pub fn parse_policy(
     work: u64,
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     let lim = Limits { bytes, depth, tokens, nodes, work };
-    parse_with_limits(in source, in lim, false)
+    let mut refused = ChunkSeq::new[u8]();
+    parse_with_limits(in source, in lim, false, inout refused)
 }
 
 /// Resolved manifest severity for each catalog rule, then the configured and
@@ -2850,11 +2854,32 @@ pub fn parse_hierarchical_policy(
     work: u64,
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     let lim = Limits { bytes, depth, tokens, nodes, work };
-    parse_with_limits(in source, in lim, true)
+    let mut refused = ChunkSeq::new[u8]();
+    parse_with_limits(in source, in lim, true, inout refused)
 }
 
 pub fn read_hierarchical_policy(in source: Str) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     parse_hierarchical_policy(in source, HARD_BYTES, HARD_DEPTH, HARD_TOKENS, HARD_NODES, HARD_WORK)
+}
+
+/// The unknown rule or group name for which `read_hierarchical_policy`
+/// refuses `source`, or empty.
+pub fn refused_policy_name(in source: Str) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    let lim = Limits {
+        bytes: HARD_BYTES,
+        depth: HARD_DEPTH,
+        tokens: HARD_TOKENS,
+        nodes: HARD_NODES,
+        work: HARD_WORK,
+    };
+    handle Fail[LintFail] in {
+        let levels = parse_with_limits(in source, in lim, true, inout name);
+    } with {
+        return v => v,
+        raise(error, _) => {},
+    }
+    name
 }
 
 // The words the policy's check settings start at.
@@ -2956,8 +2981,13 @@ pub fn severity_name(severity: u64) -> Str {
     }
 }
 
-fn parse_with_limits(in source: Str, in lim: Limits, hierarchical: bool) -> ChunkSeq[u64]
-    eff [Fail[LintFail]] {
+fn parse_with_limits(
+    in source: Str,
+    in lim: Limits,
+    hierarchical: bool,
+    // The unknown rule or group name the policy is refused for.
+    inout refused: ChunkSeq[u8],
+) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     validate_limits(in lim);
     let mut b = Budget { lim, work: 0, nodes: 0, value_bytes: 0 };
     let s = source.as_bytes();
@@ -3004,7 +3034,7 @@ fn parse_with_limits(in source: Str, in lim: Limits, hierarchical: bool) -> Chun
             levels.try_set(lint, Severity::Warn);
         }
     }
-    extract(in t, hierarchical, count, inout b, inout scratch, inout levels);
+    extract(in t, hierarchical, count, inout b, inout scratch, inout levels, inout refused);
     levels.push(b.value_bytes);
     levels.push(ntokens);
     levels.push(b.nodes);

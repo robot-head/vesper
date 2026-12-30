@@ -8,6 +8,8 @@ const SUCCESS: i64 = 0;
 const UNHEALTHY_SERVICE: i64 = 1;
 const UNKNOWN_COMMAND: i64 = 2;
 const IO_FAILURE: i64 = 3;
+// Separates the process id from the start time in an owner token.
+const OWNER_SEPARATOR: u8 = 58;
 
 fn equal(in actual: Str, in expected: Str) -> bool {
     actual == expected
@@ -77,10 +79,23 @@ fn save_watch_owner(in value: Str) eff [Ffi[StdFs], Fail[IoError]] {
     write(in "watch-owner", in bytes[prefix.len()..bytes.len()]);
 }
 
+// Holds the container start open until the runner that owns it has gone.
 fn delay_start() eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     write(in "watch-started", in "".as_bytes());
-    let mut delay = command(in "/usr/bin/sleep");
-    arg_bytes(inout delay, in "5".as_bytes());
+    let owner = read_string(in "watch-owner");
+    let bytes = owner.as_bytes();
+    let pid_end = bytes.find_byte(OWNER_SEPARATOR).unwrap_or(bytes.len());
+    let mut runner_pid = ChunkSeq::new[u8]();
+    for byte in "--pid=".as_bytes() {
+        runner_pid.push(byte);
+    }
+    for index in 0..pid_end {
+        runner_pid.push(bytes[index]);
+    }
+    let mut delay = command(in "/usr/bin/tail");
+    arg_bytes(inout delay, in runner_pid.as_slice());
+    arg_bytes(inout delay, in "-f".as_bytes());
+    arg_bytes(inout delay, in "/dev/null".as_bytes());
     match spawn(sink delay) {
         Result::Ok(process) => {
             let mut child = process;
@@ -200,8 +215,12 @@ fn dispatch() -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError
         if exists(in "watchdog-case") {
             match arg(arg_count() -% 1) {
                 Option::Some(id) => {
-                    if equal(in id.as_str(), in CONTAINER_ID) {
+                    if equal(in id.as_str(), in CONTAINER_ID) && !exists(in "watch-reaped") {
                         write(in "watch-reaped", in "".as_bytes());
+                        // A pipe the test reads once.
+                        if exists(in "watch-signal") {
+                            write(in "watch-signal", in "".as_bytes());
+                        }
                     }
                 },
                 Option::None => {},

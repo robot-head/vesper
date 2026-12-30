@@ -1,0 +1,208 @@
+// The identity token a publisher shows a registry. A public registry takes
+// GitHub Actions tokens alone: in a job with `id-token: write`, the runner
+// names a URL and a bearer token to ask GitHub for one. `VESPER_ID_TOKEN` gives
+// a token that is already at hand, such as a test registry's.
+use self::site::{LOOPBACK, audience_of};
+use @vesper-std/env::var_bytes;
+use @vesper/loom-auth::{parsed_object, text_claim};
+use @vesper/loom-fetch::{Limits, Roots, Url, UrlFault, no_roots, parse_url, submit, system_roots};
+use @vesper/tool-kit::{push_decimal, same};
+use self::wire::say;
+
+// The variable a publisher's identity token is read from.
+const TOKEN_VARIABLE: Str = "VESPER_ID_TOKEN";
+// What the GitHub Actions runner sets for a job that may ask for a token, and
+// for every job.
+const REQUEST_URL_VARIABLE: Str = "ACTIONS_ID_TOKEN_REQUEST_URL";
+const REQUEST_TOKEN_VARIABLE: Str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
+const RUNNER_VARIABLE: Str = "GITHUB_ACTIONS";
+const AUDIENCE_PARAMETER: Str = "audience=";
+const VALUE_MEMBER: Str = "value";
+const AGENT: Str = "vesper";
+const QUERY: u8 = 63;
+const AMPERSAND: u8 = 38;
+const HEX_DIGITS: Str = "0123456789ABCDEF";
+const HEX_BITS: u8 = 4;
+const HEX_MASK: u8 = 15;
+const PERCENT: u8 = 37;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const DASH: u8 = 45;
+const DOT: u8 = 46;
+const UNDERSCORE: u8 = 95;
+const TILDE: u8 = 126;
+const STATUS_GIVEN: u64 = 200;
+const CONNECT_MS: u64 = 10000;
+const ANSWER_MS: u64 = 30000;
+const ANSWER_BYTES: u64 = 65536;
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn set(in name: Str) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
+    match var_bytes(in name) {
+        Option::Some(value) => value,
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// Whether RFC 3986 lets `c` stand for itself in a query value.
+fn unreserved(c: u8) -> bool {
+    (c >= UPPER_A && c <= UPPER_Z)
+        || (c >= LOWER_A && c <= LOWER_Z)
+        || (c >= DIGIT_0 && c <= DIGIT_9)
+        || c == DASH
+        || c == DOT
+        || c == UNDERSCORE
+        || c == TILDE
+}
+
+fn push_encoded(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    let digits = HEX_DIGITS.as_bytes();
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if unreserved(c) {
+            r#out.push(c);
+        } else {
+            r#out.push(PERCENT);
+            r#out.push(digits.try_get(widen_u64(c >> HEX_BITS)).unwrap_or(DIGIT_0));
+            r#out.push(digits.try_get(widen_u64(c & HEX_MASK)).unwrap_or(DIGIT_0));
+        }
+    }
+}
+
+fn split_query(in url: Slice[u8]) -> u64 {
+    for i in 0..url.len() {
+        if url.try_get(i) == Option::Some(QUERY) {
+            return i;
+        }
+    }
+    url.len()
+}
+
+// The bytes of the request for a token for `audience`, to the `path` and query
+// of GitHub's token URL.
+fn token_request(
+    in url: Url,
+    in query: Slice[u8],
+    in bearer: Slice[u8],
+    in audience: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in "GET ".as_bytes());
+    r#out.extend(in url.path.as_slice());
+    r#out.push(QUERY);
+    if !query.is_empty() {
+        r#out.extend(in query);
+        r#out.push(AMPERSAND);
+    }
+    r#out.extend(in AUDIENCE_PARAMETER.as_bytes());
+    push_encoded(inout r#out, in audience);
+    r#out.extend(in " HTTP/1.1\r\nHost: ".as_bytes());
+    r#out.extend(in url.host.as_slice());
+    r#out.extend(in "\r\nAuthorization: bearer ".as_bytes());
+    r#out.extend(in bearer);
+    r#out.extend(in "\r\nUser-Agent: ".as_bytes());
+    r#out.extend(in AGENT.as_bytes());
+    r#out.extend(in "\r\nAccept: application/json\r\nConnection: close\r\n\r\n".as_bytes());
+    r#out
+}
+
+// Asks the runner's token service at `address` for a token for `audience`.
+// Empty, with why in `message`, when it gives none. The service is reached over
+// `https`, or on this machine for a test.
+fn requested(
+    in address: Slice[u8],
+    in bearer: Slice[u8],
+    in audience: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[Crypto], Ffi[FetchSys]] {
+    let cut = split_query(in address);
+    let mut query = ChunkSeq::new[u8]();
+    if cut < address.len() {
+        query.extend(in address[(cut +% 1)..address.len()]);
+    }
+    let parsed: Result[Url, UrlFault] = parse_url(in address[0..cut]);
+    let Result::Ok(url) = parsed else {
+        say(inout message, in "cannot read the runner's token URL");
+        return ChunkSeq::new[u8]();
+    };
+    if !url.secure && !same(in url.host.as_slice(), in LOOPBACK.as_bytes()) {
+        say(inout message, in "the runner's token URL is not https");
+        return ChunkSeq::new[u8]();
+    }
+    let roots: Roots = if url.secure {
+        match system_roots() {
+            Result::Ok(found) => found,
+            Result::Err(_) => {
+                say(inout message, in "this system has no root certificates to check GitHub with");
+                return ChunkSeq::new[u8]();
+            },
+        }
+    } else {
+        no_roots()
+    };
+    let bytes = token_request(in url, in query.as_slice(), in bearer, in audience);
+    let limits = Limits { max_bytes: ANSWER_BYTES, connect_ms: CONNECT_MS, io_ms: ANSWER_MS };
+    let mut token = ChunkSeq::new[u8]();
+    match submit(in url, in roots, in bytes.as_slice(), limits) {
+        Result::Ok(response) => {
+            if response.status == STATUS_GIVEN {
+                if let Option::Some(doc) = parsed_object(in response.body.as_slice()) {
+                    token = text_claim(in doc, Option::Some(0), in VALUE_MEMBER);
+                }
+            }
+            if token.is_empty() {
+                say(inout message, in "GitHub gave no identity token; it answered ");
+                push_decimal(inout message, response.status);
+            }
+        },
+        Result::Err(error) => {
+            say(inout message, in "cannot reach the runner's token service: ");
+            message.extend(in error.message.as_slice());
+        },
+    }
+    token
+}
+
+// The identity token to show the registry at `base`. Empty, with why in
+// `message`, when this is no place to sign in from.
+pub fn identity_token(in base: Slice[u8], inout message: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Crypto], Ffi[FetchSys]] {
+    let given = set(in TOKEN_VARIABLE);
+    if !given.is_empty() {
+        return given;
+    }
+    let address = set(in REQUEST_URL_VARIABLE);
+    let bearer = set(in REQUEST_TOKEN_VARIABLE);
+    if !address.is_empty() && !bearer.is_empty() {
+        let audience = audience_of(in base);
+        return requested(
+            in address.as_slice(),
+            in bearer.as_slice(),
+            in audience.as_slice(),
+            inout message,
+        );
+    }
+    say(inout message, in "cannot sign in to ");
+    message.extend(in base);
+    if !set(in RUNNER_VARIABLE).is_empty() {
+        message.extend(
+            in ": this job may not ask GitHub for an identity token. Give it `permissions: id-token: write`."
+                .as_bytes()
+        );
+    } else {
+        message.extend(
+            in ": a registry signs in GitHub Actions workflows only, and this is not one. Run the command in a workflow job with `permissions: id-token: write`."
+                .as_bytes()
+        );
+    }
+    ChunkSeq::new[u8]()
+}

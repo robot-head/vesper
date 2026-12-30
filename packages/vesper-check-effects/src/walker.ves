@@ -107,6 +107,8 @@ pub const NO_CTOR: u64 = 18446744073709551615;
 
 // The `::` between path segments.
 const PATH_SEP_LEN: u64 = 2;
+// The `__` before the item name in a package-qualified name.
+const QUALIFIER_LEN: u64 = 2;
 
 // The bytes of the integer and float kind names that are not in
 // @vesper-std/bytes::ascii (`isize`, `u16`, `i32`, `u64`, `f32`, ...).
@@ -277,6 +279,8 @@ pub struct Walk {
     returns: ChunkSeq[Ret],
     // secret_type answers by type id: 0 unknown, 1 public, 2 secret.
     secret_memo: ChunkSeq[u8],
+    // The same three states for whether the world declares any secret type.
+    secret_names: u8,
     seen: ChunkSeq[u32],
     scratch: ChunkSeq[u8],
 }
@@ -302,6 +306,7 @@ pub fn walk_new(syms: Syms) -> Walk {
         breaks: ChunkSeq::new[bool](),
         returns: ChunkSeq::new[Ret](),
         secret_memo: ChunkSeq::new[u8](),
+        secret_names: MEMO_UNKNOWN,
         seen: ChunkSeq::new[u32](),
         scratch: ChunkSeq::new[u8](),
     }
@@ -380,12 +385,39 @@ fn row_effect(in ctx: Ctx, row: u32, i: u64) -> EffNode {
     ctx.types.effect_at(add(w(row_node.a), i))
 }
 
-fn is_secret_name(syms: Syms, name: u32) -> bool {
+// Whether the type `name` is the one declared as `short`: spelled so, or
+// qualified by its package and module, as in `vesper__vault__secret__SecU64`.
+// An underscore in a component is written `_1`, so `__` only separates them.
+fn declared_as(in ctx: Ctx, name: u32, short: u32) -> bool {
+    if name == short {
+        return true;
+    }
+    let size = ctx.names.size(name);
+    let tail = ctx.names.size(short);
+    if size < add(tail, QUALIFIER_LEN) {
+        return false;
+    }
+    let at = size -% tail;
+    if ctx.names.byte(name, at -% 1) != UNDERSCORE || ctx.names.byte(name, at -% 2) != UNDERSCORE {
+        return false;
+    }
+    for i in 0..tail {
+        if ctx.names.byte(name, add(at, i)) != ctx.names.byte(short, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether a type of this name is secret. The scalar types are recognized
+// wherever they are declared. A `Secret` is recognized only under its bare
+// name, as a single file declares it.
+fn is_secret_name(in ctx: Ctx, syms: Syms, name: u32) -> bool {
     name == syms.secret
-        || name == syms.sec_u8
-        || name == syms.sec_u32
-        || name == syms.sec_u64
-        || name == syms.sec_mask
+        || declared_as(in ctx, name, syms.sec_u8)
+        || declared_as(in ctx, name, syms.sec_u32)
+        || declared_as(in ctx, name, syms.sec_u64)
+        || declared_as(in ctx, name, syms.sec_mask)
 }
 
 // `REALTIME_FORBIDDEN`.
@@ -407,7 +439,7 @@ pub fn forbidden(in ctx: Ctx, name: u32) -> bool {
 fn secret_visit(in ctx: Ctx, syms: Syms, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
     let ty_node = ctx.types.node(ty);
     if ty_node.kind == TyKind::Named {
-        if is_secret_name(syms, ty_node.name) && ctx.world.lookup(ty_node.name) != NONE32 {
+        if is_secret_name(in ctx, syms, ty_node.name) && ctx.world.lookup(ty_node.name) != NONE32 {
             return true;
         }
         for i in 0..w(ty_node.n) {
@@ -419,6 +451,9 @@ fn secret_visit(in ctx: Ctx, syms: Syms, ty: u32, inout seen: ChunkSeq[u32]) -> 
         if adt_index == NONE32 {
             return false;
         }
+        // A name already walked is on the path to this one or holds nothing
+        // secret, since a secret one ends the whole walk. Its fields are
+        // walked once however many places name it.
         for i in 0..seen.len() {
             if u32_at(in seen, i) == ty_node.name {
                 return false;
@@ -426,26 +461,20 @@ fn secret_visit(in ctx: Ctx, syms: Syms, ty: u32, inout seen: ChunkSeq[u32]) -> 
         }
         seen.push(ty_node.name);
         let adt = ctx.world.adt(adt_index);
-        let mut found = false;
         for j in 0..w(adt.vn) {
             let variant = ctx.world.variant(add(w(adt.va), j));
             for field_index in 0..w(variant.fc) {
-                if !found
-                    && secret_visit(
-                        in ctx,
-                        syms,
-                        ctx.world.field(add(w(variant.fa), field_index)).ty,
-                        inout seen,
-                    )
-                {
-                    found = true;
+                if secret_visit(
+                    in ctx,
+                    syms,
+                    ctx.world.field(add(w(variant.fa), field_index)).ty,
+                    inout seen,
+                ) {
+                    return true;
                 }
             }
         }
-        // `seen.remove(n)`: the name is the last one pushed.
-        let last = seen.len() -% 1;
-        seen.truncate(last);
-        return found;
+        return false;
     }
     if ty_node.kind == TyKind::Tuple {
         for i in 0..w(ty_node.n) {
@@ -457,9 +486,55 @@ fn secret_visit(in ctx: Ctx, syms: Syms, ty: u32, inout seen: ChunkSeq[u32]) -> 
     false
 }
 
+// A successful visit ends at a secret name with an entry in this index.
+// Check that condition once per walk, including names indexed as aliases.
+fn has_secret_name(in ctx: Ctx, syms: Syms) -> bool {
+    for i in 0..ctx.world.by_name.len() {
+        if ctx.world.lookup(n32(i)) != NONE32 && is_secret_name(in ctx, syms, n32(i)) {
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    use @vesper/check-data::input::ctx_new;
+    use @vesper/check-data::types::TyMode;
+
+    fn test_secret_declaration_index() -> bool {
+        let mut ctx = ctx_new();
+        let syms = syms_new(inout ctx);
+        let name = sym(inout ctx, "module__Secret");
+        ctx.world.add_carrier(name, TyMode::Copy);
+        let scalar = sym(inout ctx, "module__SecU64");
+        let ty = ctx.types.named0(scalar);
+        let mut before = walk_new(syms);
+        if secret_type(in ctx, inout before, ty) || before.secret_names != MEMO_PUBLIC {
+            return false;
+        }
+        ctx.world.index(scalar, 0);
+        let mut after = walk_new(syms);
+        secret_type(in ctx, inout after, ty) && after.secret_names == MEMO_SECRET
+    }
+}
+
 // `Walker::secret_type`, memoised by type id.
-pub fn secret_type(in ctx: Ctx, inout walk.{secret_memo, seen, syms}: Walk, ty: u32) -> bool {
+pub fn secret_type(
+    in ctx: Ctx,
+    inout walk.{secret_memo, secret_names, seen, syms}: Walk,
+    ty: u32,
+) -> bool {
     if ty == NONE32 {
+        return false;
+    }
+    if walk.secret_names == MEMO_UNKNOWN {
+        walk.secret_names = if has_secret_name(in ctx, walk.syms) {
+            MEMO_SECRET
+        } else {
+            MEMO_PUBLIC
+        };
+    }
+    if walk.secret_names == MEMO_PUBLIC {
         return false;
     }
     let memo = match walk.secret_memo.try_get(w(ty)) {
@@ -479,6 +554,30 @@ pub fn secret_type(in ctx: Ctx, inout walk.{secret_memo, seen, syms}: Walk, ty: 
     }
     let ok = walk.secret_memo.try_set(w(ty), if is_secret { MEMO_SECRET } else { MEMO_PUBLIC });
     is_secret
+}
+
+test {
+    use @vesper/check-data::input::ctx_new;
+    use @vesper/check-data::types::TyMode;
+
+    fn test_later_arguments_of_a_shared_declaration_can_be_secret() -> bool {
+        let mut ctx = ctx_new();
+        let syms = syms_new(inout ctx);
+        let wrapper = sym(inout ctx, "Wrapper");
+        ctx.world.add_carrier(wrapper, TyMode::Copy);
+        ctx.world.add_carrier(syms.sec_u64, TyMode::Copy);
+        let unit = ctx.types.unit;
+        let secret = ctx.types.named0(syms.sec_u64);
+        let a = ctx.types.named1(wrapper, unit);
+        let b = ctx.types.named1(wrapper, secret);
+        let repeated = ctx.types.tuple2(a, a);
+        let mixed = ctx.types.tuple2(a, b);
+        let mut walk = walk_new(syms);
+        !secret_type(in ctx, inout walk, repeated)
+            && walk.seen.len() == 1
+            && secret_type(in ctx, inout walk, mixed)
+            && !secret_type(in ctx, inout walk, a)
+    }
 }
 
 fn carries_no_information(in ctx: Ctx, syms: Syms, ty: u32) -> bool {
@@ -1228,7 +1327,7 @@ fn secret_access_pattern(inout ctx: Ctx, in prog: Prog, inout walk: Walk, pat: u
         let ctor_key = ctor(in ctx, inout walk, pat_node.a);
         if ctor_key != NO_CTOR {
             let adt = ctx.world.adt(n32(ctor_key / HIGH_UNIT));
-            if is_secret_name(walk.syms, adt.name) && walk.emit {
+            if is_secret_name(in ctx, walk.syms, adt.name) && walk.emit {
                 let code_start = begin(inout walk, E_SECRET_PAYLOAD);
                 put(inout walk, "the payload of secret '");
                 put_ty(in ctx, inout walk, ty);
@@ -1329,7 +1428,8 @@ fn place_root(in prog: Prog, expr_id: u32) -> u32 {
     if node.kind == EXPR_NAME {
         return node.a;
     }
-    if node.kind == EXPR_FIELD {
+    // A secret stored in a field or an element makes the whole value secret.
+    if node.kind == EXPR_FIELD || node.kind == EXPR_INDEX {
         return place_root(in prog, node.a);
     }
     NONE32
@@ -1400,7 +1500,9 @@ pub fn expr(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> bo
             let base_ty = ty_of(inout ctx, in prog, in walk, node.a);
             if base_ty != NONE32 && ctx.types.kind(base_ty) == TyKind::Named {
                 let ty_name = ctx.types.name(base_ty);
-                if is_secret_name(walk.syms, ty_name) && ctx.world.lookup(ty_name) != NONE32 {
+                if is_secret_name(in ctx, walk.syms, ty_name)
+                    && ctx.world.lookup(ty_name) != NONE32
+                {
                     let code_start = begin(inout walk, E_SECRET_PAYLOAD);
                     put(inout walk, "the payload of secret '");
                     put_ty(in ctx, inout walk, base_ty);

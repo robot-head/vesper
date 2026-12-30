@@ -57,6 +57,10 @@ pub copy struct Syms {
     chunk_seq: u32,
     tiled_seq: u32,
     region_box: u32,
+    region_ref: u32,
+    region_slice: u32,
+    slot_arena: u32,
+    node_id: u32,
     watermark: u32,
     f32_: u32,
     f64_: u32,
@@ -101,8 +105,12 @@ pub fn syms_new(inout names: Names, in world: World) -> Syms {
         dyn_: names.intern(in "dyn".as_bytes()),
         chunk_seq: names.intern(in "ChunkSeq".as_bytes()),
         tiled_seq: names.intern(in "TiledSeq".as_bytes()),
-        region_box: names.intern(in "RegionBox".as_bytes()),
-        watermark: names.intern(in "Watermark".as_bytes()),
+        region_box: world.k.region_box,
+        region_ref: world.k.region_ref,
+        region_slice: world.k.region_slice,
+        slot_arena: world.k.slot_arena,
+        node_id: world.k.node_id,
+        watermark: world.k.watermark,
         f32_: names.intern(in "f32".as_bytes()),
         f64_: names.intern(in "f64".as_bytes()),
         i128_: names.intern(in "i128".as_bytes()),
@@ -186,6 +194,11 @@ impl Syms {
     // how a body is checked or lowered, not how the function is called.
     pub fn is_erased(self, sym: u32) -> bool {
         self.is_verified(sym) || sym == self.const_denorm
+    }
+
+    // Isa takes a profile argument, but contributes no runtime evidence.
+    pub fn erased_instance(self, effect: EffNode) -> bool {
+        (effect.n == 0 && self.is_erased(effect.name)) || (effect.n == 1 && effect.name == self.isa)
     }
 }
 
@@ -476,12 +489,32 @@ impl Conc {
 // `contains_function`.
 pub fn contains_function(inout types: Types, in world: World, ty: u32) -> bool {
     let mut seen = take_vector[u32](inout types.work.ids);
-    let yes = contains_fn_in(inout types, in world, ty, inout seen);
+    let mut clear = take_vector[u32](inout types.work.ids);
+    let mut cut = NO_CUT;
+    let yes = contains_fn_in(inout types, in world, ty, inout seen, inout clear, inout cut);
+    return_vector(inout types.work.ids, sink clear);
     return_vector(inout types.work.ids, sink seen);
     yes
 }
 
-fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
+// A `cut` of `contains_fn_in` that stopped at no type.
+const NO_CUT: u64 = 18446744073709551615;
+
+// `seen` holds the types being walked, outermost first, and no name twice: a
+// walk stops at a name it is already inside. Stopping at the very same type
+// leaves nothing out, since that walk is still looking. Stopping at another
+// instance of the name does, and `cut` becomes the position of the outermost
+// name a walk stopped at that way. `clear` holds the types found to hold no
+// function without leaving anything out beyond their own walk, so that a type
+// is walked once however many paths lead to it.
+fn contains_fn_in(
+    inout types: Types,
+    in world: World,
+    ty: u32,
+    inout seen: ChunkSeq[u32],
+    inout clear: ChunkSeq[u32],
+    inout cut: u64,
+) -> bool {
     let node = types.node(ty);
     if node.kind == TyKind::Fn {
         return true;
@@ -489,7 +522,7 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
     if node.kind == TyKind::Tuple {
         for i in 0..w(node.n) {
             let arg_ty = types.arg(ty, i);
-            if contains_fn_in(inout types, in world, arg_ty, inout seen) {
+            if contains_fn_in(inout types, in world, arg_ty, inout seen, inout clear, inout cut) {
                 return true;
             }
         }
@@ -499,7 +532,11 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
         return false;
     }
     for i in 0..seen.len() {
-        if u32_at(in seen, i) == node.name {
+        let entered = u32_at(in seen, i);
+        if types.node(entered).name == node.name {
+            if entered != ty && i < cut {
+                cut = i;
+            }
             for j in 0..w(node.n) {
                 if types.kind(types.arg(ty, j)) == TyKind::Fn {
                     return true;
@@ -512,7 +549,14 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
     if adt_index == NONE32 {
         return false;
     }
-    seen.push(node.name);
+    for i in 0..clear.len() {
+        if u32_at(in clear, i) == ty {
+            return false;
+        }
+    }
+    let depth = seen.len();
+    let mut inner = NO_CUT;
+    seen.push(ty);
     let adt = world.adt(adt_index);
     let mut result = false;
     if adt.gn == 0 {
@@ -521,10 +565,17 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
             for fi in 0..w(variant.fc) {
                 let field = world.field(add(w(variant.fa), fi));
                 let field_ty = field.ty;
-                // A struct's field that is a function holds a record's address,
-                // which is data; an enum's payload holds the value itself.
-                if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
-                    && contains_fn_in(inout types, in world, field_ty, inout seen)
+                // A function stored in a field travels as the words of
+                // its record, with the same ABI in structs and variants.
+                if types.kind(field_ty) != TyKind::Fn
+                    && contains_fn_in(
+                        inout types,
+                        in world,
+                        field_ty,
+                        inout seen,
+                        inout clear,
+                        inout inner,
+                    )
                 {
                     result = true;
                     break;
@@ -541,10 +592,17 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
             for fi in 0..w(variant.fc) {
                 let field = world.field(add(w(variant.fa), fi));
                 let field_ty = substitute(inout types, field.ty, in vars);
-                // A struct's field that is a function holds a record's address,
-                // which is data; an enum's payload holds the value itself.
-                if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
-                    && contains_fn_in(inout types, in world, field_ty, inout seen)
+                // A function stored in a field travels as the words of
+                // its record, with the same ABI in structs and variants.
+                if types.kind(field_ty) != TyKind::Fn
+                    && contains_fn_in(
+                        inout types,
+                        in world,
+                        field_ty,
+                        inout seen,
+                        inout clear,
+                        inout inner,
+                    )
                 {
                     result = true;
                     break;
@@ -558,6 +616,13 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
     // `seen.remove(n)`: the name is the last pushed.
     let last = seen.len() -% 1;
     seen.truncate(last);
+    if inner < depth {
+        if inner < cut {
+            cut = inner;
+        }
+    } else if !result {
+        clear.push(ty);
+    }
     result
 }
 
@@ -722,7 +787,11 @@ pub fn inline_function_param(
         let effect = types.effect_at(add(w(row.a), i));
         // A `Fail` is raised through the caller's own instances.
         let fails = effect.n == 1 && names.spells(effect.name, in FAIL_NAME.as_bytes());
-        let passive = is_foreign(in names, effect.name) || syms.is_verified(effect.name);
+        // Isa[P] supplies compile-time authority to the expanded kernel.
+        // The argument P does not require a runtime handler or ABI slot.
+        let passive = is_foreign(in names, effect.name)
+            || syms.is_verified(effect.name)
+            || (effect.name == syms.isa && effect.n == 1);
         if effect.label != 0 || !(fails || passive) {
             return false;
         }
@@ -741,22 +810,41 @@ const REGION_NAME: Str = "Region";
 // The scalar planner checks that every operation has a matching handler.
 // A foreign library's `Ffi[Lib]` beside them needs none: its operations are
 // direct calls wherever the body is expanded.
-pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects: u32) -> bool {
+pub fn handler_inline_row(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    syms: Syms,
+    effects: u32,
+) -> bool {
+    types.row(effects).tail == 0 && handled_row(in types, in names, in world, syms, effects)
+}
+
+// Whether the effects `effects` names, whatever rest the row is open to, are
+// ones a handler takes, with no other kind among them: a function with such a
+// row is expanded once its rest is known, so its result is not in words.
+pub fn handled_row(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    syms: Syms,
+    effects: u32,
+) -> bool {
     let row = types.row(effects);
-    if row.tail != 0 {
-        return false;
-    }
     let mut handled = false;
     for i in 0..w(row.n) {
         let effect = types.effect_at(add(w(row.a), i));
         let passed = (effect.name == syms.fail && effect.n == 1)
             || (effect.n == 0 && is_foreign(in names, effect.name))
-            || (effect.n == 0 && syms.is_erased(effect.name));
+            || syms.erased_instance(effect);
         if passed && effect.label == 0 {
             continue;
         }
         let region = effect.label != 0 && names.spells(effect.name, in REGION_NAME.as_bytes());
-        if passed || region || effect.n != 0 || syms.is_capability(effect.name) {
+        // Type arguments name an instance of a declared effect; a built-in
+        // row entry that carries them is not handled.
+        let built_in = effect.n != 0 && world.effect_index(effect.name) == NONE32;
+        if passed || region || built_in || syms.is_capability(effect.name) {
             return false;
         }
         handled = true;
@@ -774,7 +862,7 @@ pub fn inline_expanded(
     in func: Conc,
 ) -> bool {
     inline_fail_row(inout types, in names, in world, syms, in func)
-        || handler_inline_row(in types, in names, syms, func.row)
+        || handler_inline_row(in types, in names, in world, syms, func.row)
         || inline_function_param(inout types, in names, in world, syms, in func)
 }
 
@@ -1611,7 +1699,13 @@ fn visit_node(
     // `call_vars`
     let mut instance = ivars_new();
     let call_pairs = calls.call_row(expr.s0, expr.s1);
-    for j in 0..w(call_pairs.pair_count) {
+    let target_info = calls.fn_info(calls.function(target));
+    let pairs = if target_info.generic_count == 0 {
+        0
+    } else {
+        w(call_pairs.pair_count)
+    };
+    for j in 0..pairs {
         let pair_ty = substitute(
             inout types,
             calls.pair_ty(add(w(call_pairs.pair_start), j)),
@@ -1619,7 +1713,6 @@ fn visit_node(
         );
         instance.insert(in names, calls.pair_key(add(w(call_pairs.pair_start), j)), pair_ty);
     }
-    let target_info = calls.fn_info(calls.function(target));
     let mut standalone = function_value_instance(
         inout types,
         in names,

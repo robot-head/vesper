@@ -30,13 +30,7 @@ use @vesper/beacon-arrow-ipc::{
 use @vesper/beacon-arrow-ipc::table::{ColumnTable, LIST, column_table_new};
 use @vesper/beacon-arrow::id_codecs::decode_ids;
 use @vesper/beacon-arrow::proto::is_utf8;
-use @vesper/beacon-arrow::scalars::{
-    MISSING_MAIN,
-    MIXED_MAINS,
-    SIGNAL_NONE,
-    add_payload,
-    batch_signal,
-};
+use @vesper/beacon-arrow::scalars::{BatchSignal, add_payload, batch_signal};
 use @vesper/prism-hpack::{
     HpackError,
     HpackLimits,
@@ -47,7 +41,6 @@ use @vesper/prism-hpack::{
 use self::columns::{
     Cell,
     Ids,
-    NONE_COLUMN,
     binaries,
     child,
     field_of,
@@ -72,7 +65,6 @@ use self::columns::{
 };
 use self::index::{Groups, IdMap, add, by_parent, claim, finish, groups, id_map, insert, lookup};
 use self::model::{
-    ABSENT,
     ArrowPayload,
     Attribute,
     BatchArrowRecords,
@@ -181,10 +173,8 @@ use self::model::{
     METRIC_HISTOGRAM,
     METRIC_SUM,
     Metric,
-    NUMBER_DOUBLE,
-    NUMBER_INT,
-    NUMBER_NONE,
     Number,
+    NumberKind,
     Resource,
     Scope,
     SpanRow,
@@ -192,6 +182,7 @@ use self::model::{
     VALUE_BOOL,
     VALUE_BYTES,
     VALUE_DOUBLE,
+    VALUE_EMPTY,
     VALUE_INT,
     VALUE_MAP,
     VALUE_SLICE,
@@ -349,13 +340,14 @@ struct Records {
     tables: ChunkSeq[ColumnTable],
 }
 
-fn record_of(in records: Records, kind: u64) -> u64 {
+// The index of the record of payload type `kind`, if the batch has one.
+fn record_of(in records: Records, kind: u64) -> Option[u64] {
     for i in 0..records.kinds.len() {
         if records.kinds.try_get(i) == Option::Some(kind) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE_COLUMN
+    Option::None
 }
 
 pub fn decode(inout decoder: Decoder, in input: BatchArrowRecords) -> Result[Decoded, DecodeError] {
@@ -406,8 +398,8 @@ fn decode_batch(
         Fail::raise(error(Kind::TooManyPayloads));
     }
     let mut records = Records { kinds: ChunkSeq::new[u64](), tables: ChunkSeq::new[ColumnTable]() };
-    let mut main = SIGNAL_NONE;
-    let mut required = SIGNAL_NONE;
+    let mut main: Option[BatchSignal] = Option::None;
+    let mut required: Option[BatchSignal] = Option::None;
     for i in 0..input.payloads.len() {
         match input.payloads.try_get(i) {
             Option::Some(payload) => {
@@ -425,17 +417,17 @@ fn decode_batch(
         }
     }
     let signal = batch_signal(main, required);
-    if signal == MIXED_MAINS {
+    if signal == Option::Some(BatchSignal::SignalMixed) {
         Fail::raise(error(Kind::MixedSignals));
     }
-    if signal == MISSING_MAIN {
+    if signal == Option::Some(BatchSignal::SignalUnmatched) {
         Fail::raise(error(Kind::MissingMainRecord));
     }
-    if signal == SIGNAL_TRACES {
+    if signal == Option::Some(BatchSignal::SignalTraces) {
         traces(in records, inout batch, inout budget);
-    } else if signal == SIGNAL_METRICS {
+    } else if signal == Option::Some(BatchSignal::SignalMetrics) {
         metrics(in records, inout batch, inout budget);
-    } else if signal == SIGNAL_LOGS {
+    } else if signal == Option::Some(BatchSignal::SignalLogs) {
         logs(in records, inout batch, inout budget);
     }
 }
@@ -445,8 +437,8 @@ fn accept(
     limits: DecodeLimits,
     in payload: ArrowPayload,
     inout records: Records,
-    inout main: u64,
-    inout required: u64,
+    inout main: Option[BatchSignal],
+    inout required: Option[BatchSignal],
     inout batch.{text}: Decoded,
 ) eff [Fail[DecodeError]] {
     let kind = payload.kind;
@@ -456,7 +448,7 @@ fn accept(
     if !add_payload(wrapping_i64(kind), inout main, inout required) {
         Fail::raise(code_error(Kind::UnsupportedPayloadType, kind));
     }
-    if record_of(in records, kind) != NONE_COLUMN {
+    if record_of(in records, kind).is_some() {
         Fail::raise(code_error(Kind::DuplicatePayloadType, kind));
     }
     let name_len = payload.schema_id.len();
@@ -666,8 +658,11 @@ fn decode_headers(
                 let value_start = batch.text.len();
                 batch.text.extend(in block.bytes.as_slice()[field.value_start..field.value_end]);
                 batch.header_fields.push(Header {
-                    name: Text { start: name_start, len: value_start -% name_start },
-                    value: Text { start: value_start, len: batch.text.len() -% value_start },
+                    name: Text { start: name_start, len: Option::Some(value_start -% name_start) },
+                    value: Text {
+                        start: value_start,
+                        len: Option::Some(batch.text.len() -% value_start),
+                    },
                 });
             },
             Option::None => break,
@@ -730,7 +725,7 @@ fn text_at(in texts: Slice[Text], row: u64) -> Text {
 
 fn required_text(in texts: ChunkSeq[Text], row: u64, name: u64) -> Text eff [Fail[DecodeError]] {
     let text = text_at(in texts.as_slice(), row);
-    if text.len == ABSENT {
+    if text.len.is_none() {
         Fail::raise(column_error(Kind::NullValue, name));
     }
     text
@@ -750,11 +745,16 @@ fn group_at(in groups: Slice[Group], row: u64) -> Group {
 }
 
 fn same_text(in batch: Decoded, a: Text, b: Text) -> bool {
-    a.len == b.len
-        && (a.len == ABSENT
-            || batch.text
-                .as_slice()[a.start..a.start +% a.len]
-                .eq(in batch.text.as_slice()[b.start..b.start +% b.len]))
+    if a.len != b.len {
+        return false;
+    }
+    let len = match a.len {
+        Option::Some(len) => len,
+        Option::None => return true,
+    };
+    batch.text
+        .as_slice()[a.start..a.start +% len]
+        .eq(in batch.text.as_slice()[b.start..b.start +% len])
 }
 
 // A nanosecond time, which must not be negative.
@@ -845,12 +845,14 @@ fn delta_ids(in table: ColumnTable, in batch: Decoded, column: u64, name: u64) -
 // Optional delta ids; `rows` null cells when the column is absent.
 fn optional_ids(in table: ColumnTable, in batch: Decoded, name: u64, rows: u64) -> ChunkSeq[Cell]
     eff [Fail[DecodeError]] {
-    let column = find(in table, in batch.text, name);
-    if column == NONE_COLUMN {
-        let mut cells = ChunkSeq::new[Cell]();
-        cells.resize(rows, Cell { present: false, bits: 0 });
-        return cells;
-    }
+    let column = match find(in table, in batch.text, name) {
+        Option::Some(column) => column,
+        Option::None => {
+            let mut cells = ChunkSeq::new[Cell]();
+            cells.resize(rows, Cell { present: false, bits: 0 });
+            return cells;
+        },
+    };
     delta_ids(in table, in batch, column, name)
 }
 
@@ -930,24 +932,21 @@ struct Values {
     bool_name: u64,
     bytes_name: u64,
     ser_name: u64,
+    columns: ValueColumns,
 }
 
 // The names a column of `Values` has when present, or its default name.
 copy struct ValueColumns {
-    strs: u64,
-    ints: u64,
-    doubles: u64,
-    bools: u64,
-    bytes: u64,
-    sers: u64,
+    strs: Option[u64],
+    ints: Option[u64],
+    doubles: Option[u64],
+    bools: Option[u64],
+    bytes: Option[u64],
+    sers: Option[u64],
 }
 
-fn named(column: u64, present: u64, absent: u64) -> u64 {
-    if column == NONE_COLUMN {
-        absent
-    } else {
-        present
-    }
+fn named(column: Option[u64], present: u64, absent: u64) -> u64 {
+    if column.is_none() { absent } else { present }
 }
 
 fn read_values(
@@ -987,11 +986,32 @@ fn read_values(
         bool_name,
         bytes_name,
         ser_name,
+        columns,
     }
 }
 
-// Row `row` as a value of type `code`; `None` for an unknown type and for
-// `EMPTY`.
+// Whether the batch sends no column for values of type `code`.
+fn unsent(columns: ValueColumns, code: u64) -> bool {
+    let column = if code == TYPE_STR {
+        columns.strs
+    } else if code == TYPE_INT {
+        columns.ints
+    } else if code == TYPE_DOUBLE {
+        columns.doubles
+    } else if code == TYPE_BOOL {
+        columns.bools
+    } else if code == TYPE_BYTES {
+        columns.bytes
+    } else if code == TYPE_SLICE || code == TYPE_MAP {
+        columns.sers
+    } else {
+        return false;
+    };
+    column.is_none()
+}
+
+// Row `row` as a value of type `code`; `None` for an unknown type. A type whose
+// column is not sent has the empty value (OTAP specification, section 5.5.1).
 fn take_value(
     in values: Values,
     inout batch: Decoded,
@@ -999,6 +1019,9 @@ fn take_value(
     code: u64,
     inout budget: u64,
 ) -> Option[u64] eff [Fail[DecodeError]] {
+    if code == TYPE_EMPTY || unsent(values.columns, code) {
+        return Option::Some(leaf(inout batch, VALUE_EMPTY, 0, no_text()));
+    }
     if code == TYPE_STR {
         let text = required_text(in values.strs, row, values.str_name);
         return Option::Some(leaf(inout batch, VALUE_STR, 0, text));
@@ -1063,7 +1086,10 @@ fn same_double(a: u64, b: u64) -> bool {
 }
 
 fn attribute_weight(in batch: Decoded, attribute: Attribute) -> u64 {
-    add_weight(add_weight(ENTRY_WEIGHT, attribute.key.len), weight(in batch, attribute.value))
+    add_weight(
+        add_weight(ENTRY_WEIGHT, attribute.key.len.unwrap_or(0)),
+        weight(in batch, attribute.value),
+    )
 }
 
 fn attributes_weight(in batch: Decoded, group: Group) -> u64 {
@@ -1088,11 +1114,10 @@ fn attributes(
     inout budget: u64,
 ) -> Groups eff [Fail[DecodeError]] {
     let mut result = groups(group_name);
-    match records.tables.try_get(record_of(in records, kind)) {
-        Option::Some(table) => {
+    if let Option::Some(at) = record_of(in records, kind) {
+        if let Option::Some(table) = records.tables.try_get(at) {
             read_attributes(in table, inout batch, inout result, inout budget);
-        },
-        Option::None => {},
+        }
     }
     result
 }
@@ -1105,9 +1130,9 @@ fn read_attributes(
 ) eff [Fail[DecodeError]] {
     let n = table.rows;
     let key_column = need(in table, in batch.text, COL_KEY);
-    let keys = strings(in table, key_column, COL_KEY, n, inout budget);
+    let keys = strings(in table, Option::Some(key_column), COL_KEY, n, inout budget);
     let type_column = need(in table, in batch.text, COL_TYPE);
-    let types = numbers(in table, in batch.text, type_column, COL_TYPE, n, want_u8());
+    let types = numbers(in table, in batch.text, Option::Some(type_column), COL_TYPE, n, want_u8());
     let columns = ValueColumns {
         strs: find(in table, in batch.text, COL_STR),
         ints: find(in table, in batch.text, COL_INT),
@@ -1168,7 +1193,7 @@ fn read_attributes(
 struct Side {
     ids: ChunkSeq[Cell],
     plain: bool,
-    column: u64,
+    column: Option[u64],
     first: ChunkSeq[Text],
     second: ChunkSeq[Text],
     dropped: ChunkSeq[Cell],
@@ -1196,22 +1221,22 @@ fn side(
     inout budget: u64,
 ) -> Side eff [Fail[DecodeError]] {
     let n = table.rows;
-    let column = find(in table, in batch.text, name);
-    if column == NONE_COLUMN {
-        return Side {
-            ids: absent_cells(n),
-            plain: false,
-            column,
-            first: absent_texts(n),
-            second: absent_texts(n),
-            dropped: absent_cells(n),
-        };
-    }
+    let column = match find(in table, in batch.text, name) {
+        Option::Some(column) => column,
+        Option::None =>
+            return Side {
+                ids: absent_cells(n),
+                plain: false,
+                column: Option::None,
+                first: absent_texts(n),
+                second: absent_texts(n),
+                dropped: absent_cells(n),
+            },
+    };
     require_struct(in table, column, name);
-    let id_column = child(in table, in batch.text, column, COL_ID);
     let mut id_cells = absent_cells(n);
     let mut plain = false;
-    if id_column != NONE_COLUMN {
+    if let Option::Some(id_column) = child(in table, in batch.text, column, COL_ID) {
         let Ids { cells, max } = ids(in table, in batch.text, id_column, id_name);
         let _ = max;
         plain = codec(in table, in batch, id_column, CODEC_DELTA, id_name) == CODEC_PLAIN;
@@ -1242,7 +1267,7 @@ fn side(
         n,
         want_u32(),
     );
-    Side { ids: id_cells, plain, column, first, second, dropped }
+    Side { ids: id_cells, plain, column: Option::Some(column), first, second, dropped }
 }
 
 // Per-row resource and scope indexes into the batch's lists.
@@ -1362,10 +1387,10 @@ fn index_at(in indexes: Slice[u64], row: u64) -> u64 {
 
 fn main_table(in records: Records, kind: u64) -> u64 eff [Fail[DecodeError]] {
     let index = record_of(in records, kind);
-    if index == NONE_COLUMN {
+    if index.is_none() {
         Fail::raise(error(Kind::MissingMainRecord));
     }
-    index
+    index.unwrap_or(0)
 }
 
 fn traces(in records: Records, inout batch: Decoded, inout budget: u64) eff [Fail[DecodeError]] {
@@ -1413,7 +1438,7 @@ fn required_numbers(
     want: self::columns::Want,
 ) -> ChunkSeq[Cell] eff [Fail[DecodeError]] {
     let column = need(in table, in batch.text, name);
-    numbers(in table, in batch.text, column, name, table.rows, want)
+    numbers(in table, in batch.text, Option::Some(column), name, table.rows, want)
 }
 
 fn optional_strings(
@@ -1432,7 +1457,7 @@ fn required_strings(
     inout budget: u64,
 ) -> ChunkSeq[Text] eff [Fail[DecodeError]] {
     let column = need(in table, in batch.text, name);
-    strings(in table, column, name, table.rows, inout budget)
+    strings(in table, Option::Some(column), name, table.rows, inout budget)
 }
 
 fn optional_fixed(in table: ColumnTable, in batch: Decoded, name: u64, width: u64) -> ChunkSeq[Text]
@@ -1443,7 +1468,7 @@ fn optional_fixed(in table: ColumnTable, in batch: Decoded, name: u64, width: u6
 fn required_fixed(in table: ColumnTable, in batch: Decoded, name: u64, width: u64) -> ChunkSeq[Text]
     eff [Fail[DecodeError]] {
     let column = need(in table, in batch.text, name);
-    fixed(in table, column, name, table.rows, width)
+    fixed(in table, Option::Some(column), name, table.rows, width)
 }
 
 fn span_columns(in table: ColumnTable, in batch: Decoded, inout budget: u64) -> SpanColumns
@@ -1488,7 +1513,7 @@ fn span_columns(in table: ColumnTable, in batch: Decoded, inout budget: u64) -> 
     let status = find(in table, in batch.text, COL_STATUS);
     let mut codes = absent_cells(n);
     let mut messages = absent_texts(n);
-    if status != NONE_COLUMN {
+    if let Option::Some(status) = status {
         require_struct(in table, status, COL_STATUS);
         codes = numbers(
             in table,
@@ -1607,11 +1632,10 @@ fn events(
     inout budget: u64,
 ) -> Groups eff [Fail[DecodeError]] {
     let mut result = groups(COL_SPAN_EVENTS_PARENT_ID);
-    match records.tables.try_get(record_of(in records, SPAN_EVENTS)) {
-        Option::Some(table) => {
+    if let Option::Some(at) = record_of(in records, SPAN_EVENTS) {
+        if let Option::Some(table) = records.tables.try_get(at) {
             read_events(in table, inout batch, inout attrs, inout result, inout budget);
-        },
-        Option::None => {},
+        }
     }
     result
 }
@@ -1663,7 +1687,7 @@ fn read_events(
         match rows.try_get(row) {
             Option::Some(event) => {
                 let size = add_weight(
-                    add_weight(ENTRY_WEIGHT, event.name.len),
+                    add_weight(ENTRY_WEIGHT, event.name.len.unwrap_or(0)),
                     attributes_weight(in batch, event.attributes),
                 );
                 add(inout result, parents.try_get(row).unwrap_or(0), batch.events.len(), size);
@@ -1681,11 +1705,10 @@ fn links(
     inout budget: u64,
 ) -> Groups eff [Fail[DecodeError]] {
     let mut result = groups(COL_SPAN_LINKS_PARENT_ID);
-    match records.tables.try_get(record_of(in records, SPAN_LINKS)) {
-        Option::Some(table) => {
+    if let Option::Some(at) = record_of(in records, SPAN_LINKS) {
+        if let Option::Some(table) = records.tables.try_get(at) {
             read_links(in table, inout batch, inout attrs, inout result, inout budget);
-        },
-        Option::None => {},
+        }
     }
     result
 }
@@ -1741,11 +1764,7 @@ fn read_links(
         let row = order.try_get(i).unwrap_or(0);
         match rows.try_get(row) {
             Option::Some(link) => {
-                let state = if link.trace_state.len == ABSENT {
-                    0
-                } else {
-                    link.trace_state.len
-                };
+                let state = link.trace_state.len.unwrap_or(0);
                 let size = add_weight(
                     add_weight(ENTRY_WEIGHT, state),
                     attributes_weight(in batch, link.attributes),
@@ -1845,11 +1864,10 @@ fn exemplars(
         family.exemplar_attrs_parent,
         inout budget,
     );
-    match records.tables.try_get(record_of(in records, family.exemplars)) {
-        Option::Some(table) => {
+    if let Option::Some(at) = record_of(in records, family.exemplars) {
+        if let Option::Some(table) = records.tables.try_get(at) {
             read_exemplars(in table, inout batch, inout attrs, inout result, inout budget);
-        },
-        Option::None => {},
+        }
     }
     finish(in attrs);
     result
@@ -1955,8 +1973,8 @@ fn family_points(
     );
     let mut point_exemplars = exemplars(in records, inout batch, family, inout budget);
     let mut points = ChunkSeq::new[Point]();
-    match records.tables.try_get(record_of(in records, family.points)) {
-        Option::Some(table) => {
+    if let Option::Some(at) = record_of(in records, family.points) {
+        if let Option::Some(table) = records.tables.try_get(at) {
             read_points(
                 in table,
                 in batch,
@@ -1967,8 +1985,7 @@ fn family_points(
                 inout points,
                 inout budget,
             );
-        },
-        Option::None => {},
+        }
     }
     finish(in point_attrs);
     finish(in point_exemplars);
@@ -2108,8 +2125,8 @@ fn number_points(in records: Records, inout batch: Decoded, in metrics: Metrics,
     eff [Fail[DecodeError]] {
     let family = number_family();
     let points = family_points(in records, inout batch, family, in metrics.by_id, inout budget);
-    match records.tables.try_get(record_of(in records, family.points)) {
-        Option::Some(table) => {
+    if let Option::Some(at) = record_of(in records, family.points) {
+        if let Option::Some(table) = records.tables.try_get(at) {
             let n = table.rows;
             let ints = optional_numbers(in table, in batch, COL_INT_VALUE, n, want_i64());
             let doubles = optional_numbers(in table, in batch, COL_DOUBLE_VALUE, n, want_f64());
@@ -2122,11 +2139,11 @@ fn number_points(in records: Records, inout batch: Decoded, in metrics: Metrics,
                 let int = cell_at(in ints.as_slice(), i);
                 let double = cell_at(in doubles.as_slice(), i);
                 let value_kind = if int.present {
-                    NUMBER_INT
+                    Option::Some(NumberKind::NumberInt)
                 } else if double.present {
-                    NUMBER_DOUBLE
+                    Option::Some(NumberKind::NumberDouble)
                 } else {
-                    NUMBER_NONE
+                    Option::None
                 };
                 let value = if int.present {
                     int.bits
@@ -2148,8 +2165,7 @@ fn number_points(in records: Records, inout batch: Decoded, in metrics: Metrics,
                     exemplars: point.exemplars,
                 });
             }
-        },
-        Option::None => {},
+        }
     }
 }
 
@@ -2203,11 +2219,10 @@ fn histogram_points(
 ) eff [Fail[DecodeError]] {
     let family = histogram_family();
     let points = family_points(in records, inout batch, family, in metrics.by_id, inout budget);
-    match records.tables.try_get(record_of(in records, family.points)) {
-        Option::Some(table) => {
+    if let Option::Some(at) = record_of(in records, family.points) {
+        if let Option::Some(table) = records.tables.try_get(at) {
             read_histograms(in table, inout batch, in metrics, in points.as_slice());
-        },
-        Option::None => {},
+        }
     }
 }
 
@@ -2290,12 +2305,14 @@ struct Sides {
 fn exp_buckets(in table: ColumnTable, inout batch.{text, words}: Decoded, name: u64) -> Sides
     eff [Fail[DecodeError]] {
     let n = table.rows;
-    let column = find(in table, in batch.text, name);
-    if column == NONE_COLUMN {
-        let mut counts = ChunkSeq::new[Group]();
-        counts.resize(n, no_group());
-        return Sides { offsets: absent_cells(n), counts };
-    }
+    let column = match find(in table, in batch.text, name) {
+        Option::Some(column) => column,
+        Option::None => {
+            let mut counts = ChunkSeq::new[Group]();
+            counts.resize(n, no_group());
+            return Sides { offsets: absent_cells(n), counts };
+        },
+    };
     require_struct(in table, column, name);
     let offsets = numbers(
         in table,
@@ -2348,11 +2365,10 @@ fn exp_histogram_points(
 ) eff [Fail[DecodeError]] {
     let family = exp_histogram_family();
     let points = family_points(in records, inout batch, family, in metrics.by_id, inout budget);
-    match records.tables.try_get(record_of(in records, family.points)) {
-        Option::Some(table) => {
+    if let Option::Some(at) = record_of(in records, family.points) {
+        if let Option::Some(table) = records.tables.try_get(at) {
             read_exp_histograms(in table, inout batch, in metrics, in points.as_slice());
-        },
-        Option::None => {},
+        }
     }
 }
 
@@ -2437,16 +2453,16 @@ fn logs(in records: Records, inout batch: Decoded, inout budget: u64) eff [Fail[
     }
 }
 
-// The body value of each row, `ABSENT` for none.
-fn bodies(in table: ColumnTable, inout batch: Decoded, inout budget: u64) -> ChunkSeq[u64]
+// The body value of each row, if it has one.
+fn bodies(in table: ColumnTable, inout batch: Decoded, inout budget: u64) -> ChunkSeq[Option[u64]]
     eff [Fail[DecodeError]] {
     let n = table.rows;
-    let mut result = ChunkSeq::new[u64]();
-    result.resize(n, ABSENT);
-    let body = find(in table, in batch.text, COL_BODY);
-    if body == NONE_COLUMN {
-        return result;
-    }
+    let mut result = ChunkSeq::new[Option[u64]]();
+    result.resize(n, Option::None);
+    let body = match find(in table, in batch.text, COL_BODY) {
+        Option::Some(body) => body,
+        Option::None => return result,
+    };
     require_struct(in table, body, COL_BODY);
     let types = numbers(
         in table,
@@ -2472,7 +2488,7 @@ fn bodies(in table: ColumnTable, inout batch: Decoded, inout budget: u64) -> Chu
                 Option::Some(node) => node,
                 Option::None => Fail::raise(code_error(Kind::BadAttribute, code.bits)),
             };
-            let _ = result.try_set(i, node);
+            let _ = result.try_set(i, Option::Some(node));
         }
     }
     result
@@ -2514,7 +2530,6 @@ fn read_logs(in table: ColumnTable, in records: Records, inout batch: Decoded, i
             unseen(inout seen, id.bits, COL_ID);
             own = claim(inout log_attrs, id.bits, inout budget);
         }
-        let node = body.try_get(i).unwrap_or(ABSENT);
         batch.logs.push(Log {
             resource: index_at(in placement.resource.as_slice(), i),
             scope: index_at(in placement.scope.as_slice(), i),
@@ -2524,11 +2539,7 @@ fn read_logs(in table: ColumnTable, in records: Records, inout batch: Decoded, i
             span_id: text_at(in span_ids.as_slice(), i),
             severity_number: signed_optional(in severity, i),
             severity_text: text_at(in severity_text.as_slice(), i),
-            body: if node == ABSENT {
-                Option::None
-            } else {
-                Option::Some(node)
-            },
+            body: body.try_get(i).unwrap_or(Option::None),
             attributes: own,
             dropped_attributes: or_zero(in dropped, i),
             flags: optional(in flags, i),

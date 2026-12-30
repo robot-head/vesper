@@ -5,6 +5,7 @@ Concurrency primitives for Vesper built over modal ownership, atomic memory oper
 ## Architecture
 
 - **`Park` effect (`src/lib.ves`)**: Abstracts thread parking (`alloc_key`, `epoch`, `wait`, `wake_one`, `wake_all`, `spin_hint`).
+  - Waits are keyed, and keys can share a wait bucket: a wake can reach a waiter of another key, so every waiter checks its own state after it wakes.
   - `run_with_os_park` bridges `Park` to host OS futexes via `StdSync` (`SYS_futex` on Linux, `__ulock_wait2`/`__ulock_wake` on macOS, `WaitOnAddress`/`WakeByAddress*` on Windows, and an in-process fallback on `wasip2`).
   - `run_with_sim_park` provides a pure, deterministic handler with instrumentation counters for unit tests and simulation.
 - **No lock poisoning**: Vesper's keep-writes abort discipline prevents torn writes from escaping a failing critical section.

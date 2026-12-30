@@ -1,101 +1,27 @@
-"""Plan native-platform coverage from a validated test catalog and Git diff."""
+"""Plan the native platform jobs for a checked-out commit."""
 
-load("./lib/process.axl", "capture", "command", "root_path")
+load("./lib/process.axl", "capture", "command")
 
 _POLICY = "scripts/ci/platform_test_profiles.json"
-_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
-_WORD = _LETTERS + "0123456789"
-_USAGE = "usage: aspect ci platform-test-plan -- --profile {pr|full} --head SHA [--base SHA] [--github-output PATH] [--output PATH]"
+_POLICY_VERSION = 2
+_PROFILES = ["pr", "full"]
+_DEFAULT_PROFILE = "pr"
+# The plan's answers for which macOS and Windows jobs run.
+_NATIVE_ALL = "all"
+_NATIVE_NONE = "none"
 
 def _error(ctx: TaskContext, message: str):
     ctx.std.process.exit(2, message)
 
-def _identifier(value) -> bool:
-    return type(value) == "string" and bool(value) and value[0] in _LETTERS and all([letter in _WORD for letter in value.elems()])
-
 def _path_patterns(value) -> bool:
     return type(value) == "list" and all([type(pattern) == "string" and bool(pattern) for pattern in value])
 
-def _rust_cases(source: str) -> dict:
-    tokens = []
-    word = []
-    for char in source.elems():
-        if char in _WORD:
-            word.append(char)
-        else:
-            if word:
-                tokens.append("".join(word))
-                word = []
-            if char not in " \t\n\r\f\v":
-                tokens.append(char)
-    if word:
-        tokens.append("".join(word))
-    pending = False
-    cases = {}
-    for index, token in enumerate(tokens):
-        if token == "#" and tokens[index:index + 4] == ["#", "[", "test", "]"]:
-            pending = True
-        elif pending and token == "fn":
-            if index + 2 < len(tokens) and _identifier(tokens[index + 1]) and tokens[index + 2] == "(":
-                cases[tokens[index + 1]] = True
-            pending = False
-    return cases
-
 def load_policy(ctx: TaskContext, root: str, on_error = _error) -> dict:
     policy = json.decode(ctx.std.fs.read_to_string(root + "/" + _POLICY))
-    if type(policy) != "dict" or policy.get("version") != 1:
+    if type(policy) != "dict" or policy.get("version") != _POLICY_VERSION:
         on_error(ctx, "unsupported platform test policy version")
-    groups = policy.get("groups")
-    if type(groups) != "dict" or not groups:
-        on_error(ctx, "policy needs named escalation groups")
-    for name, settings in groups.items():
-        if not _identifier(name) or type(settings) != "dict":
-            on_error(ctx, "invalid escalation group")
-        if not _path_patterns(settings.get("paths")):
-            on_error(ctx, "invalid paths for " + name)
-    if not _path_patterns(policy.get("shared_paths")):
-        on_error(ctx, "invalid shared paths")
-    if not _path_patterns(policy.get("host_independent_paths", [])):
+    if not _path_patterns(policy.get("host_independent_paths")):
         on_error(ctx, "invalid host-independent paths")
-    records = policy.get("deferred_targets")
-    if type(records) != "list" or not records:
-        on_error(ctx, "policy needs an explicit deferred-target catalog")
-    seen = {}
-    for record in records:
-        if type(record) != "dict" or sorted(record) != ["bazel", "group", "package", "skip_tests", "source", "target"]:
-            on_error(ctx, "invalid deferred-target record")
-        package, target = record["package"], record["target"]
-        if type(package) != "string" or not package or not all([char in _WORD + "-" for char in package.elems()]):
-            on_error(ctx, "invalid Cargo package selector")
-        if not _identifier(target):
-            on_error(ctx, "invalid Cargo test selector")
-        if type(record["group"]) != "string" or record["group"] not in groups:
-            on_error(ctx, "target references unknown escalation group")
-        source = record["source"]
-        if type(source) != "string" or source.startswith("/") or ".." in source.split("/"):
-            on_error(ctx, "source must be repository-relative")
-        package_path = "" if package == "vesper" else "crates/" + package
-        prefix = package_path + "/" if package_path else ""
-        if source != prefix + "tests/" + target + ".rs" or record["bazel"] != "//" + package_path + ":test/" + target:
-            on_error(ctx, "Cargo/Bazel/source selectors disagree")
-        if source in seen:
-            on_error(ctx, "duplicate deferred-target selector")
-        seen[source] = True
-        metadata = ctx.std.fs.try_metadata(root + "/" + source)
-        if metadata == None or not metadata.is_file:
-            on_error(ctx, "catalog source missing: " + source)
-        cases = _rust_cases(ctx.std.fs.read_to_string(root + "/" + source))
-        if not cases:
-            on_error(ctx, "catalog source has no libtest cases: " + source)
-        skipped = record["skip_tests"]
-        if skipped != None:
-            if type(skipped) != "list" or not skipped or not all([_identifier(case) for case in skipped]) or len({case: True for case in skipped}) != len(skipped):
-                on_error(ctx, "invalid exact test-case selectors")
-            missing = sorted([case for case in skipped if case not in cases])
-            if missing:
-                on_error(ctx, "stale test cases in %s: %r" % (source, missing))
-            if len(cases) == len(skipped):
-                on_error(ctx, "partial exclusion leaves no PR tests in " + source)
     return policy
 
 def _class_value(character: str, contents: str) -> bool:
@@ -169,21 +95,6 @@ def _match_tokens(path: str, pattern: str) -> bool:
             return False
     return len(path) in reachable
 
-def _affected(paths: list[str], policy: dict) -> list[str]:
-    for path in paths:
-        if any([_matches(path, pattern) for pattern in policy["shared_paths"]]):
-            return sorted(policy["groups"])
-    result = {}
-    for name, group in policy["groups"].items():
-        for path in paths:
-            if any([_matches(path, pattern) for pattern in group["paths"]]):
-                result[name] = True
-                break
-    for record in policy["deferred_targets"]:
-        if record["source"] in paths:
-            result[record["group"]] = True
-    return sorted(result)
-
 def _docs_only(paths: list[str]) -> bool:
     # Documentation: anything under docs/ and the top-level Markdown files.
     # No macOS or Windows test reads them.
@@ -196,7 +107,7 @@ def _host_independent(paths: list[str], policy: dict) -> bool:
     # Nothing the macOS and Windows jobs build or run reads these paths:
     # documentation, plus the policy's host-independent paths (Lean sources
     # and CI task code that only the Linux checks use).
-    patterns = policy.get("host_independent_paths", [])
+    patterns = policy["host_independent_paths"]
     return len(paths) > 0 and all([
         _docs_only([path]) or any([_matches(path, pattern) for pattern in patterns])
         for path in paths
@@ -205,80 +116,9 @@ def _host_independent(paths: list[str], policy: dict) -> bool:
 def _git(ctx: TaskContext, root: str, argv: list[str]):
     return command(ctx, "git", argv, root).stdout("piped").stderr("piped").spawn().wait_with_output()
 
-def _full_sha(value: str) -> bool:
-    return len(value) == 40 and all([char in "0123456789abcdefABCDEF" for char in value.elems()])
-
 def _commit(ctx: TaskContext, root: str, value: str) -> str:
     result = _git(ctx, root, ["rev-parse", "--verify", value + "^{commit}"])
     return result.stdout.strip() if result.status.success else ""
-
-def _make_plan(ctx: TaskContext, root: str, profile: str, base: str, head: str) -> dict:
-    policy = load_policy(ctx, root)
-    if profile not in ["pr", "full"]:
-        _error(ctx, "unknown platform test profile: " + profile)
-    if not _full_sha(head):
-        _error(ctx, "commit must be a full 40-hex SHA")
-    sha = _commit(ctx, root, head)
-    if not sha:
-        _error(ctx, "commit unavailable: " + head)
-    if _commit(ctx, root, "HEAD") != sha:
-        _error(ctx, "requested head does not match the checked-out commit")
-    groups = sorted(policy["groups"])
-    reason = "full profile requested"
-    changed = []
-    if profile == "pr":
-        reason = "base unavailable; full coverage selected"
-        base_sha = _commit(ctx, root, base) if _full_sha(base) else ""
-        if base_sha:
-            diff = _git(ctx, root, ["diff", "--name-only", "--no-renames", "-z", base_sha + "..." + sha, "--"])
-            if diff.status.success:
-                changed = [path for path in diff.stdout.split("\x00") if path]
-                groups = _affected(changed, policy)
-                reason = "groups selected from changed paths"
-            else:
-                reason = "diff unavailable; full coverage selected"
-    return {"profile": profile, "groups": groups, "sha": sha, "reason": reason, "changed_paths": changed}
-
-def _publish(ctx: TaskContext, plan: dict, output: str, github: str):
-    encoded = json.encode(plan) + "\n"
-    if output:
-        output = root_path(ctx.std.env.current_dir(), output)
-        ctx.std.fs.create_dir_all(output.rpartition("/")[0] or "/")
-        ctx.std.fs.write(output, encoded)
-    if github:
-        groups = json.encode(plan["groups"])
-        github = root_path(ctx.std.env.current_dir(), github)
-        lines = "profile=%s\ngroups=%s\nsha=%s\n" % (plan["profile"], groups, plan["sha"])
-        if "native" in plan:
-            lines = lines + "native=%s\n" % plan["native"]
-        if not ctx.std.fs.try_append(github, lines):
-            _error(ctx, "could not write the platform plan to the GitHub output file")
-    ctx.std.io.stdout.write(encoded)
-
-def _run_cli(ctx: TaskContext) -> int:
-    root = ctx.std.env.aspect_root_dir()
-    argv = ctx.args.tool_args
-    if argv and argv[0] == "plan":
-        argv = argv[1:]
-    options = {}
-    skip = -1
-    for index, arg in enumerate(argv):
-        if index == skip:
-            continue
-        flag, equals, value = arg.partition("=")
-        if flag not in ["--profile", "--head", "--base", "--github-output", "--output"]:
-            _error(ctx, _USAGE)
-        if not equals:
-            if index + 1 == len(argv) or argv[index + 1].startswith("--"):
-                _error(ctx, _USAGE)
-            skip = index + 1
-            value = argv[skip]
-        options[flag] = value
-    if "--profile" not in options or "--head" not in options:
-        _error(ctx, _USAGE)
-    plan = _make_plan(ctx, root, options["--profile"], options.get("--base", ""), options["--head"])
-    _publish(ctx, plan, options.get("--output", ""), options.get("--github-output", ""))
-    return 0
 
 def _verify_dispatch(ctx: TaskContext, root: str, head: str, requested: str):
     if requested and requested != head and _commit(ctx, root, "HEAD^2") != requested:
@@ -299,11 +139,12 @@ def _native(ctx: TaskContext, root: str, policy: dict) -> str:
     # complete` accepts that. The checkout is GitHub's test merge, so its
     # first parent is main and the merge's own diff is the pull request's.
     if not ctx.std.env.var("PULL_REQUEST") or not _commit(ctx, root, "HEAD^2"):
-        return "all"
+        return _NATIVE_ALL
     diff = _git(ctx, root, ["diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD", "--"])
     if not diff.status.success:
-        return "all"
-    return "none" if _host_independent([path for path in diff.stdout.split("\x00") if path], policy) else "all"
+        return _NATIVE_ALL
+    changed = [path for path in diff.stdout.split("\x00") if path]
+    return _NATIVE_NONE if _host_independent(changed, policy) else _NATIVE_ALL
 
 def _run_workflow(ctx: TaskContext) -> int:
     root = ctx.std.env.var("PLATFORM_WORKSPACE") or ctx.std.env.aspect_root_dir()
@@ -312,23 +153,23 @@ def _run_workflow(ctx: TaskContext) -> int:
     output = ctx.std.env.var("GITHUB_OUTPUT")
     if not directory or not output:
         _error(ctx, "RUNNER_TEMP and GITHUB_OUTPUT are required")
-    plan = _make_plan(ctx, root, ctx.std.env.var("REQUESTED_PROFILE") or "pr", ctx.std.env.var("BASE_SHA") or "", head)
-    plan["native"] = _native(ctx, root, load_policy(ctx, root))
-    _publish(ctx, plan, directory + "/platform-plan.json", output)
+    profile = ctx.std.env.var("REQUESTED_PROFILE") or _DEFAULT_PROFILE
+    if profile not in _PROFILES:
+        _error(ctx, "unknown platform test profile: " + profile)
+    plan = {"profile": profile, "sha": head, "native": _native(ctx, root, load_policy(ctx, root))}
+    encoded = json.encode(plan) + "\n"
+    ctx.std.fs.create_dir_all(directory)
+    ctx.std.fs.write(directory + "/platform-plan.json", encoded)
+    lines = "profile=%s\nsha=%s\nnative=%s\n" % (plan["profile"], plan["sha"], plan["native"])
+    if not ctx.std.fs.try_append(output, lines):
+        _error(ctx, "could not write the platform plan to the GitHub output file")
+    ctx.std.io.stdout.write(encoded)
     return 0
-
-platform_test_plan = task(
-    kind = "platform-test-plan",
-    group = ["ci"],
-    summary = "Plan native-platform coverage for a checked-out commit",
-    implementation = _run_cli,
-    args = {"tool_args": args.trailing_var_args(description = "Coverage profile, full commit SHAs and optional output paths.")},
-)
 
 plan_platform_workflow = task(
     kind = "plan-platform-workflow",
     group = ["ci"],
-    summary = "Publish coverage and checkout identity for the Platforms workflow",
+    summary = "Publish the checkout identity and native platform jobs for the Platforms workflow",
     implementation = _run_workflow,
 )
 
@@ -340,28 +181,7 @@ verify_platform_dispatch = task(
 )
 
 def _test_policy(ctx: TaskContext) -> int:
-    root = ctx.std.env.aspect_root_dir()
-    policy = load_policy(ctx, root)
-    cases = {
-        "": ["README.md", "docs/design.md", "website/index.html"],
-        "proof": [
-            "lean/NewProof.lean", "tests/cli/lean-models/src/main.ves", "src/audit_commands.rs",
-            "src/replay_commands.rs", "packages/vesper-lean-syntax/src/lib.ves", "packages/vesper-fmt/src/lib.ves",
-            "src/kernel_snapshot.rs", "crates/vesper-oracles/src/bin/logos42/process.rs",
-            "crates/vesper-oracles/src/bin/arithmetic_oracle42.rs",
-            "crates/vesper-oracles/src/bin/arithmetic_oracle42/process.rs",
-            "src/lsp/proof_lens.rs", "src/optimize/witness_lean.rs", "src/format_commands.rs", "src/stylus_safety.rs",
-            ".aspect/format-proof.axl", ".aspect/lib/strict-json.axl",
-        ],
-    }
-    for group, paths in cases.items():
-        for path in paths:
-            expected = [group] if group else []
-            if _affected([path], policy) != expected:
-                fail("Unexpected escalation for " + path)
-    for path in ["Cargo.lock", ".github/workflows/platforms.yml", ".aspect/platform-plan.axl"]:
-        if _affected([path], policy) != sorted(policy["groups"]):
-            fail("Expected shared path to restore full coverage: " + path)
+    policy = load_policy(ctx, ctx.std.env.aspect_root_dir())
     for path, pattern, expected in [
         ("src/deep/native/foo.rs", "src/*/foo.rs", True),
         ("abc", "abc*abc", False),
@@ -388,7 +208,8 @@ def _test_policy(ctx: TaskContext) -> int:
     for paths, expected in [
         (["lean/NewProof.lean", "docs/design.md"], True),
         (["tools/lean4lean42/Main.lean", ".github/workflows/linux-checks.yml", ".aspect/logos-ci.axl"], True),
-        (["crates/vesper-quarry/BUILD.bazel", "tools/bazel/defs.bzl"], True),
+        (["crates/vesper-quarry/BUILD.bazel"], False),
+        (["tools/bazel/stage2_shipped.bzl"], False),
         (["lean/NewProof.lean", "src/main.rs"], False),
         (["crates/vesper-quarry/src/lib.rs"], False),
         (["website/wasm/src/lib.rs"], False),
@@ -398,15 +219,13 @@ def _test_policy(ctx: TaskContext) -> int:
     ]:
         if _host_independent(paths, policy) != expected:
             fail("Unexpected host-independent verdict for %r" % paths)
-    if _rust_cases("fn helper() {}\n#[ test ]\n#[cfg(unix)]\nfn real_case() {}") != {"real_case": True}:
-        fail("Only the attributed Rust function should be selected")
-    print("Passed the platform selector policy and %d catalog records" % len(policy["deferred_targets"]))
+    print("Passed the platform plan's path policy")
     return 0
 
 test_platform_plan = task(
     kind = "test-plan",
     group = ["ci", "tests"],
-    summary = "Verify platform policy path matching and catalog entries",
+    summary = "Verify which paths the platform plan treats as host-independent",
     implementation = _test_policy,
 )
 

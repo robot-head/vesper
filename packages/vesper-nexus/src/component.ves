@@ -22,7 +22,20 @@ use self::binary::{
     F64,
     EMPTY,
 };
-use self::PAGE_BYTES;
+use self::{
+    ALL_HOST_IMPORTS,
+    CAPABILITY_DENIED,
+    CAP_CONSUME,
+    CAP_CREATE,
+    CAP_DROP,
+    CAP_LEND,
+    CAP_PEEK_RAW,
+    CAP_RAW,
+    CAP_TAG,
+    CAP_UNLEND,
+    PAGE_BYTES,
+    permits_imports,
+};
 use self::blob::{CONSUME, CTOR, DROP, LEND, PEEK, RAW, TAG, UNLEND};
 use self::host::SHARED_MEMORY;
 use self::module::{Link, Module, Scope, function_at, read_scoped, same};
@@ -64,7 +77,6 @@ pub const POST_RETURN_OPTION: u8 = 5;
 pub const INSTANTIATE: u8 = 0;
 pub const FROM_EXPORTS: u8 = 1;
 pub const CORE_INSTANCE: u8 = 0x12;
-pub const NO_BINDING: u64 = 0;
 pub const RUN_BINDING: u64 = 9;
 pub const RUN_PARAMS: u64 = 2;
 const INTERFACE: Str = "vesper:nexus/host@0.1.0";
@@ -147,6 +159,38 @@ fn matches_host(in bytes: Slice[u8], label: Cursor) -> u64 eff [Fail[u64]] {
     }
 }
 
+fn capability(symbol: u64) -> u64 eff [Fail[u64]] {
+    match symbol {
+        CTOR => CAP_CREATE,
+        TAG => CAP_TAG,
+        LEND => CAP_LEND,
+        RAW => CAP_RAW,
+        UNLEND => CAP_UNLEND,
+        CONSUME => CAP_CONSUME,
+        PEEK => CAP_PEEK_RAW,
+        DROP => CAP_DROP,
+        _ => Fail::raise(LINK_ERROR),
+    }
+}
+
+// Check the imported instance's entire type, including functions which
+// are never lowered. Also check canonical operations such as resource.drop
+// that do not have a function declaration in the imported instance.
+fn authorize(in g: Graph, grants: u64) eff [Fail[u64]] {
+    let mut requested: u64 = 0;
+    if g.imported {
+        for symbol in g.symbols.as_slice() {
+            requested = requested | capability(symbol);
+        }
+    }
+    for symbol in g.lowered.as_slice() {
+        requested = requested | capability(symbol);
+    }
+    if !permits_imports(requested, grants) {
+        Fail::raise(CAPABILITY_DENIED);
+    }
+}
+
 fn conforms(symbol: u64, t: Type) -> bool {
     if t.kind != TYPE_FUNC {
         return false;
@@ -181,7 +225,7 @@ fn value_type(in bytes: Slice[u8], inout c: Cursor, in types: Slice[Type]) -> u8
 
 fn contains(in sequence: Slice[u64], symbol: u64) -> bool {
     for i in 0..sequence.len() {
-        if sequence.try_get(i).unwrap_or(NO_BINDING) == symbol {
+        if sequence.try_get(i) == Option::Some(symbol) {
             return true;
         }
     }
@@ -253,7 +297,8 @@ copy struct LiftType {
 }
 
 copy struct Callable {
-    host: u64,
+    // The host function this alias names, or none for a guest function.
+    host: Option[u64],
     core: Cursor,
     cleanup: Cursor,
     signature: LiftType,
@@ -386,7 +431,12 @@ fn alias(
             require(g.aliases.len() < MAX_IMPORTS);
             let none = Cursor { pos: 0, end: 0 };
             let signature = LiftType { id: Option::None, params: none, result: EMPTY };
-            g.aliases.push(Callable { host: symbol, core: none, cleanup: none, signature });
+            g.aliases.push(Callable {
+                host: Option::Some(symbol),
+                core: none,
+                cleanup: none,
+                signature,
+            });
         }
     }
 }
@@ -416,8 +466,8 @@ fn canonical(
         require(g.core_exports.len() < 1);
         expect(in bytes, inout c, SYNC);
         let f = callable(in g.aliases.as_slice(), index(in bytes, inout c));
-        require(f.host != NO_BINDING && index(in bytes, inout c) == 0);
-        g.lowered.push(f.host);
+        require(f.host.is_some() && index(in bytes, inout c) == 0);
+        g.lowered.push(f.host.unwrap_or(0));
     } else if kind == RESOURCE_DROP {
         require(
             g.core_exports.len() < 1 && Option::Some(index(in bytes, inout c)) == g.resource_type
@@ -436,7 +486,7 @@ fn canonical(
             cleanup = alias_name(in g.core_exports.as_slice(), base, index(in bytes, inout c));
         }
         let sig = signature(in g.signatures.as_slice(), index(in bytes, inout c));
-        g.aliases.push(Callable { host: NO_BINDING, core, cleanup, signature: sig });
+        g.aliases.push(Callable { host: Option::None, core, cleanup, signature: sig });
     }
     require(g.aliases.len() <= MAX_IMPORTS && g.lowered.len() <= MAX_IMPORTS);
 }
@@ -450,7 +500,7 @@ fn export_function(
     let name = label(in bytes, inout c, inout g.names);
     expect(in bytes, inout c, FUNCTION_KIND);
     let f = callable(in g.aliases.as_slice(), index(in bytes, inout c));
-    require(f.host == NO_BINDING);
+    require(f.host.is_none());
     let annotation = read(in bytes, inout c);
     if annotation == EXPLICIT_TYPE {
         expect(in bytes, inout c, FUNCTION_KIND);
@@ -492,7 +542,7 @@ fn validate_lifts(in bytes: Slice[u8], in m: Module, in g: Graph) eff [Fail[u64]
         let _ = target(in bytes, in m, name);
     }
     for f in g.aliases.as_slice() {
-        if f.host != NO_BINDING {
+        if f.host.is_some() {
             continue;
         }
         let def = function_at(in m, target(in bytes, in m, f.core));
@@ -563,12 +613,13 @@ pub fn adapter(
         let target = index(in b, inout c);
         let symbol = if kind == MEMORY_KIND {
             require(memory && target == 0);
-            SHARED_MEMORY
+            Option::Some(SHARED_MEMORY)
         } else {
             require(kind == CORE_KIND);
-            core.try_get(target).unwrap_or(NO_BINDING)
+            core.try_get(target)
         };
-        require(symbol != NO_BINDING);
+        require(symbol.is_some());
+        let symbol = symbol.unwrap_or(0);
         for j in first..a.links.len() {
             if let Option::Some(other) = a.links.try_get(j) {
                 require(!same(in b, name, other.name));
@@ -647,6 +698,11 @@ pub fn link(in bytes: Slice[u8]) -> Module eff [Fail[u64]] {
 // A valid component may instantiate a core module without lifting run.
 // The reusable host checks that export after the start function returns.
 pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[u64]] {
+    link_granted(in bytes, ALL_HOST_IMPORTS, inout exported)
+}
+
+pub fn link_granted(in bytes: Slice[u8], grants: u64, inout exported: bool) -> Module
+    eff [Fail[u64]] {
     let mut file = Cursor { pos: 0, end: bytes.len() };
     header(in bytes, inout file, COMPONENT);
     let mut g = graph();
@@ -689,6 +745,7 @@ pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[
         }
         require(c.pos == c.end);
     }
+    authorize(in g, grants);
     exported = g.exported;
     if !g.instantiated {
         return Fail::raise(LINK_ERROR);

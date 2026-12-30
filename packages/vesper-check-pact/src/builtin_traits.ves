@@ -14,6 +14,16 @@ const K_TUPLE: u8 = TyKind::Tuple;
 const M_AFFINE: u8 = TyMode::Affine;
 const M_COPY: u8 = TyMode::Copy;
 const M_LINEAR: u8 = TyMode::Linear;
+use @vesper/check-data::derived_text::{
+    EQ_STEP,
+    EQ_STEP_END,
+    HASH_START,
+    HASH_STEP,
+    HASH_STEP_END,
+    NESTED_FIELD_LIMIT,
+    ORD_STEP,
+    ORD_STEP_END,
+};
 use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use self::session_input::{put_num, put_str, put_sym, read_q_names, read_q_types, sym};
 
@@ -640,11 +650,16 @@ fn emit_derived_conformance(
     }
     put_str(inout r#out, " { ");
 
+    let wide = w(struct_info.field_count) > NESTED_FIELD_LIMIT;
     if module.ctx.names.spells(trait_name, in "Eq".as_bytes()) {
         put_str(inout r#out, "fn eq(in self, in other: ");
         r#out.extend(in scratch.ty_text.as_slice());
         put_str(inout r#out, ") -> bool { ");
-        for fi in 0..w(struct_info.field_count) {
+        let nested = if wide { 0 } else { w(struct_info.field_count) };
+        if wide {
+            put_steps(inout r#out, in module, struct_info, EQ_STEP, EQ_STEP_END, true);
+        }
+        for fi in 0..nested {
             let field_name = u32_at(in module.field_names, add(w(struct_info.field_start), fi));
             put_str(inout r#out, "if Eq::eq(self.");
             put_sym(inout r#out, in module.ctx.names, field_name);
@@ -653,7 +668,7 @@ fn emit_derived_conformance(
             put_str(inout r#out, ") { ");
         }
         put_str(inout r#out, "true");
-        for _ in 0..w(struct_info.field_count) {
+        for _ in 0..nested {
             put_str(inout r#out, " } else { false }");
         }
 
@@ -662,7 +677,12 @@ fn emit_derived_conformance(
         put_str(inout r#out, "fn cmp(in self, in other: ");
         r#out.extend(in scratch.ty_text.as_slice());
         put_str(inout r#out, ") -> Ordering { ");
-        let count = w(struct_info.field_count);
+        let count = if wide {
+            put_steps(inout r#out, in module, struct_info, ORD_STEP, ORD_STEP_END, true);
+            0
+        } else {
+            w(struct_info.field_count)
+        };
         if count == 0 {
             put_str(inout r#out, "Ordering::Equal");
         }
@@ -687,6 +707,14 @@ fn emit_derived_conformance(
         put_str(inout r#out, " }");
     } else {
         put_str(inout r#out, "fn hash(in self) -> u64 { ");
+        if wide {
+            put_str(inout r#out, in HASH_START);
+            put_str(inout r#out, in OFFSET_STR);
+            put_str(inout r#out, "; ");
+            put_steps(inout r#out, in module, struct_info, HASH_STEP, HASH_STEP_END, false);
+            put_str(inout r#out, "hash } }\n");
+            return;
+        }
         for _ in 0..w(struct_info.field_count) {
             put_str(inout r#out, in HASH_MIX);
             put_str(inout r#out, "(");
@@ -702,6 +730,29 @@ fn emit_derived_conformance(
         put_str(inout r#out, " }");
     }
     put_str(inout r#out, " }\n");
+}
+
+// One statement for each field of a wide struct: `before`, the field of `self`
+// (and with `both` that of `other`), `after`.
+fn put_steps(
+    inout r#out: ChunkSeq[u8],
+    in module: BuiltinMod,
+    struct_info: StructInfo,
+    in before: Str,
+    in after: Str,
+    both: bool,
+) {
+    for fi in 0..w(struct_info.field_count) {
+        let field_name = u32_at(in module.field_names, add(w(struct_info.field_start), fi));
+        put_str(inout r#out, before);
+        put_str(inout r#out, "self.");
+        put_sym(inout r#out, in module.ctx.names, field_name);
+        if both {
+            put_str(inout r#out, ", other.");
+            put_sym(inout r#out, in module.ctx.names, field_name);
+        }
+        put_str(inout r#out, after);
+    }
 }
 
 fn read_builtin_mod(in bytes: Slice[u8]) -> BuiltinMod {

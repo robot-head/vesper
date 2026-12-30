@@ -19,6 +19,7 @@ use @vesper/ast::{
     FieldNode,
     FnNode,
     GenericNode,
+    LIT_BOOL,
     LIT_INT,
     OUT_RECEIVER_MARKER,
     PARAM_INDEX_RANGE_NAME,
@@ -43,10 +44,12 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
+use @vesper/ast::try_option::child_exprs;
 use @vesper/check-collect::name_text;
 use @vesper/check-data::names::{OUTPUT_PROBE, OUT_INITIALIZE, OUT_STORAGE, PULSE_ARMS, PULSE_SCOPE};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
+use self::fission::FAIL_EFFECT;
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 use self::projections::overlaps;
 
@@ -160,9 +163,13 @@ pub enum Destinations {
     OutShadow(u32, u32, u32),
     // Local storage whose type Rust's out-storage schema rejects (`storable`).
     OutUnstorable,
+    // A body reaches outside the interval its `in` or `inout` parameter selects.
+    OutSelector(u32),
     OutChecked(Ast),
 }
 
+const LOGICAL_AND: Str = "&&";
+const LOGICAL_OR: Str = "||";
 const TRY: u8 = 9;
 const ASSIGN: u8 = 12;
 const CLOSURE: u8 = 15;
@@ -221,7 +228,6 @@ fn slice_type(in a: Ast, ty: u32) -> bool {
     true
 }
 
-const NO_EXTENT: u64 = 18446744073709551615;
 const SLICE_ARGUMENTS: u64 = 2;
 const SLICE_EXTENT_INDEX: u64 = 1;
 const MAX_FIXED_EXTENT: u64 = 4096;
@@ -230,32 +236,30 @@ const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
 const DECIMAL_BASE: u64 = 10;
 
-fn none64() -> u64 { NO_EXTENT }
-
 // The element count of `Slice[T, @N]` with a literal extent N in 1..=MAX_FIXED_EXTENT.
 // `@N` is a named type argument spelled with the digits, `@(N)` a wrapped expression.
-fn fixed_extent(in a: Ast, ty: u32) -> u64 {
+fn fixed_extent(in a: Ast, ty: u32) -> Option[u64] {
     if !slice_type(in a, ty) {
-        return NO_EXTENT;
+        return Option::None;
     }
     let args = type_at(in a, ty).b;
     if list_len(in a, args) != SLICE_ARGUMENTS {
-        return NO_EXTENT;
+        return Option::None;
     }
     let extent_type = list_at(in a, args, SLICE_EXTENT_INDEX);
     let extent = type_at(in a, extent_type);
-    let mut count: u64 = NO_EXTENT;
+    let mut count: u64 = 0;
     if extent.kind == TYPE_NAMED && list_len(in a, extent.b) == 0 {
         let digits = name_text(in a, extent.a);
         let bytes = digits.as_bytes();
         if bytes.is_empty() || bytes.len() > MAX_EXTENT_DIGITS {
-            return NO_EXTENT;
+            return Option::None;
         }
         let mut value: u64 = 0;
         for i in 0..bytes.len() {
             let byte = bytes.try_get(i).unwrap_or(0);
             if byte < ASCII_ZERO || byte > ASCII_NINE {
-                return NO_EXTENT;
+                return Option::None;
             }
             value = (value *% DECIMAL_BASE) +% widen_u64(byte -% ASCII_ZERO);
         }
@@ -270,9 +274,9 @@ fn fixed_extent(in a: Ast, ty: u32) -> u64 {
         }
     }
     if count == 0 || count > MAX_FIXED_EXTENT {
-        return NO_EXTENT;
+        return Option::None;
     }
-    count
+    Option::Some(count)
 }
 
 // A parameter selector `out x[..2]: [T; n]` is the marker type applied to the
@@ -290,35 +294,27 @@ fn selector_type(in a: Ast, ty: u32) -> bool {
     id != none() && named(in a, id, PARAM_INDEX_SELECTOR_NAME)
 }
 
-// The value of a literal `@N`-style part, or `NO_EXTENT`.
-fn part_literal(in a: Ast, ty: u32) -> u64 {
+// The value of a literal `@N`-style part.
+fn part_literal(in a: Ast, ty: u32) -> Option[u64] {
     let part = type_at(in a, ty);
     if part.kind != TYPE_PART_I_EXPR {
-        return NO_EXTENT;
+        return Option::None;
     }
-    let e = expr_at(in a, part.a);
-    if e.kind != EX_LITERAL {
-        return NO_EXTENT;
-    }
-    let lit = lit_at(in a, e.a);
-    if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
-        return lit.bits;
-    }
-    NO_EXTENT
+    literal_value(in a, part.a)
 }
 
-fn array_len(in a: Ast, ty: u32) -> u64 {
+fn array_len(in a: Ast, ty: u32) -> Option[u64] {
     let shape = type_at(in a, ty);
     if shape.kind == TYPE_TUPLE {
-        return list_len(in a, shape.a);
+        return Option::Some(list_len(in a, shape.a));
     }
     fixed_extent(in a, ty)
 }
 
 // One bound of an interval selector: an omitted one uses `default`.
-fn selector_bound(in a: Ast, ty: u32, default: u64) -> u64 {
+fn selector_bound(in a: Ast, ty: u32, default: u64) -> Option[u64] {
     if type_at(in a, ty).kind == TYPE_INFER {
-        return default;
+        return Option::Some(default);
     }
     part_literal(in a, ty)
 }
@@ -330,8 +326,10 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
     if list_len(in a, args) != SELECTOR_ARGUMENTS {
         return false;
     }
-    let len = array_len(in a, list_at(in a, args, SELECTOR_ARRAY_INDEX));
-    if len == NO_EXTENT || len > MAX_FIXED_EXTENT {
+    let Option::Some(len) = array_len(in a, list_at(in a, args, SELECTOR_ARRAY_INDEX)) else {
+        return false;
+    };
+    if len > MAX_FIXED_EXTENT {
         return false;
     }
     let selector = list_at(in a, args, SELECTOR_INDEX);
@@ -340,9 +338,18 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
         if list_len(in a, shape.b) != RANGE_ARGUMENTS {
             return false;
         }
-        let low = selector_bound(in a, list_at(in a, shape.b, RANGE_START_INDEX), 0);
-        let high = selector_bound(in a, list_at(in a, shape.b, RANGE_END_INDEX), len);
-        if low == NO_EXTENT || high == NO_EXTENT || low >= high || high > len {
+        let Option::Some(low) = selector_bound(
+            in a,
+            list_at(in a, shape.b, RANGE_START_INDEX),
+            0,
+        ) else {
+            return false;
+        };
+        let end = list_at(in a, shape.b, RANGE_END_INDEX);
+        let Option::Some(high) = selector_bound(in a, end, len) else {
+            return false;
+        };
+        if low >= high || high > len {
             return false;
         }
         for k in low..high {
@@ -354,8 +361,10 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
         return false;
     }
     for item in 0..list_len(in a, shape.a) {
-        let index = part_literal(in a, list_at(in a, shape.a, item));
-        if index == NO_EXTENT || index >= len {
+        let Option::Some(index) = part_literal(in a, list_at(in a, shape.a, item)) else {
+            return false;
+        };
+        if index >= len {
             return false;
         }
         let mut at: u64 = 0;
@@ -368,6 +377,170 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
         picked.push(index);
     }
     true
+}
+
+// An integer literal's value; none for any other expression.
+fn literal_value(in a: Ast, id: u32) -> Option[u64] {
+    let e = expr_at(in a, id);
+    if e.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in a, e.a);
+    if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
+        return Option::Some(lit.bits);
+    }
+    Option::None
+}
+
+fn holds(in items: Slice[u64], item: u64) -> bool {
+    for held in items {
+        if held == item {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `e` is `name.len()` of the parameter `name`, whose receiver is then
+// written to `receiver`.
+fn length_read(in a: Ast, e: ExprNode, name: u32, inout receiver: u32) -> bool {
+    if e.kind != EX_CALL || list_len(in a, e.c) != 0 {
+        return false;
+    }
+    let method = expr_at(in a, e.a);
+    if method.kind != EX_FIELD || !named(in a, method.b, LENGTH) {
+        return false;
+    }
+    let base = expr_at(in a, method.a);
+    receiver = method.a;
+    base.kind == EX_NAME && base.a == name
+}
+
+// Whether every element the index `id` of the parameter `name` reaches is one
+// of `picked`: a literal, or an interval between literals, where an omitted end
+// is the parameter's whole length.
+fn index_selected(in a: Ast, id: u32, name: u32, len: u64, in picked: ChunkSeq[u64]) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_BINARY || !named(in a, e.a, HALF_OPEN) {
+        return match literal_value(in a, id) {
+            Option::Some(value) => holds(in picked.as_slice(), value),
+            Option::None => false,
+        };
+    }
+    let Option::Some(low) = literal_value(in a, e.b) else {
+        return false;
+    };
+    let mut receiver: u32 = 0;
+    let end = if length_read(in a, expr_at(in a, e.c), name, inout receiver) {
+        Option::Some(len)
+    } else {
+        literal_value(in a, e.c)
+    };
+    let Option::Some(high) = end else {
+        return false;
+    };
+    if low > high || high > len {
+        return false;
+    }
+    for k in low..high {
+        if !holds(in picked.as_slice(), k) {
+            return false;
+        }
+    }
+    true
+}
+
+// The first use of the parameter `name` in `body` that reaches outside
+// `picked`: anything but its length and an index or interval within them. A
+// use of a local of the same name is not one.
+fn use_outside(
+    in a: Ast,
+    body: ExprNode,
+    name: u32,
+    len: u64,
+    in picked: ChunkSeq[u64],
+) -> Option[u32] {
+    let mut approved = ChunkSeq::new[u64]();
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.start < body.start || e.end > body.end {
+            continue;
+        }
+        let mut receiver: u32 = 0;
+        if length_read(in a, e, name, inout receiver) {
+            approved.push(widen_u64(receiver));
+        } else if e.kind == INDEX {
+            let base = expr_at(in a, e.a);
+            if base.kind == EX_NAME
+                && base.a == name
+                && index_selected(in a, e.b, name, len, in picked)
+            {
+                approved.push(widen_u64(e.a));
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_NAME
+            && e.a == name
+            && e.start >= body.start
+            && e.end <= body.end
+            && !holds(in approved.as_slice(), i)
+            && !rebound(in a, e, body.start, body.end)
+        {
+            return Option::Some(n32(i));
+        }
+    }
+    Option::None
+}
+
+// The `in` and `inout` parameters with a selector, whose bodies stay within
+// it: they are listed in `narrowed`, to take their array's type.
+fn selected_parameters(in a: Ast, inout narrowed: ChunkSeq[u64]) -> Option[Destinations] {
+    for i in 0..a.fns.len() {
+        let Option::Some(f) = a.fns.at(i) else {
+            continue;
+        };
+        for k in 0..list_len(in a, f.params) {
+            let at = list_at(in a, f.params, k);
+            let Option::Some(p) = a.params.get(idx_from_raw[ParamNode](at)) else {
+                continue;
+            };
+            if p.pass == TyPass::Out || !selector_type(in a, p.ty) {
+                continue;
+            }
+            let mut picked = ChunkSeq::new[u64]();
+            if f.body == none()
+                || list_len(in a, p.projections) != 0
+                || !select_indices(in a, p.ty, inout picked)
+            {
+                return Option::Some(Destinations::OutUnsupported);
+            }
+            let array = list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX);
+            let body = expr_at(in a, f.body);
+            let Option::Some(len) = array_len(in a, array) else {
+                return Option::Some(Destinations::OutUnsupported);
+            };
+            if let Option::Some(site) = use_outside(in a, body, p.name, len, in picked) {
+                return Option::Some(Destinations::OutSelector(site));
+            }
+            narrowed.push(widen_u64(at));
+        }
+    }
+    Option::None
+}
+
+// Gives each parameter in `narrowed` its array's type: the selector only
+// narrowed what the body may reach, which is checked.
+fn widen_selected(in a: Ast, inout lowered.{params}: Ast, in narrowed: Slice[u64]) {
+    for listed in narrowed {
+        let at = n32(listed);
+        if let Option::Some(p) = a.params.get(idx_from_raw[ParamNode](at)) {
+            let mut param = p;
+            param.ty = list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX);
+            lowered.params.set(idx_from_raw[ParamNode](at), param);
+        }
+    }
 }
 
 // The indices an `out` argument of `callee` at `slot` initializes, when that
@@ -403,11 +576,12 @@ fn call_selection(
 }
 
 // The literal extent N of the same-module callee's `out` parameter at `slot`
-// when it is a `Slice[T, @N]`, `NO_EXTENT` otherwise: a forwarded interval
-// proves nothing about N unless the caller's own extent is N.
-fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[u64] {
+// when it is a `Slice[T, @N]`, none otherwise: a forwarded interval proves
+// nothing about N unless the caller's own extent is N. The outer option is
+// none when the callee cannot be read.
+fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[Option[u64]] {
     if callee.kind != EX_NAME || local_callable(in a, callee) {
-        return Option::Some(NO_EXTENT);
+        return Option::Some(Option::None);
     }
     for i in 0..a.fns.len() {
         let f = a.fns.at(i)?;
@@ -415,20 +589,20 @@ fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[u64] {
             continue;
         }
         if slot >= list_len(in a, f.params) {
-            return Option::Some(NO_EXTENT);
+            return Option::Some(Option::None);
         }
         let p = a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, slot)))?;
         return Option::Some(fixed_extent(in a, p.ty));
     }
-    Option::Some(NO_EXTENT)
+    Option::Some(Option::None)
 }
 
 struct Layout {
     slice: bool,
     // A `Slice[T, @N]` with a literal N, laid out as the array of N elements.
     fixed: bool,
-    // The literal N of a fixed layout, `none64()` otherwise.
-    extent: u64,
+    // The literal N of a fixed layout.
+    extent: Option[u64],
     local: bool,
     params: u32,
     start: u32,
@@ -439,6 +613,9 @@ struct Layout {
     limit: ChunkSeq[u64],
     linear: ChunkSeq[u64],
     leaves: u64,
+    // The leaves whose type this module does not declare, and that type.
+    foreign: ChunkSeq[u64],
+    foreign_types: ChunkSeq[u32],
 }
 
 // Preorder gives each place a contiguous half-open range of leaves.
@@ -451,6 +628,7 @@ fn layout(
     parent: u32,
     depth: u64,
     inout tree: Layout,
+    in shapes: ChunkSeq[StructShape],
 ) -> Option[u64] {
     if depth > DEPTH_LIMIT || tree.names.len() >= MAX_LAYOUT_NODES {
         return Option::None;
@@ -459,12 +637,12 @@ fn layout(
     let fixed = fixed_extent(in a, ty);
     // Only the destination's own descriptor is live on entry: a nested
     // slice stays a construction obligation this layout cannot express.
-    if fixed != none64() && depth != 0 {
+    if fixed.is_some() && depth != 0 {
         return Option::None;
     }
     if depth == 0 {
-        tree.slice = slice_type(in a, ty) && fixed == none64();
-        tree.fixed = fixed != none64();
+        tree.slice = slice_type(in a, ty) && fixed.is_none();
+        tree.fixed = fixed.is_some();
         tree.extent = fixed;
     }
     let id = tree.names.len();
@@ -474,10 +652,18 @@ fn layout(
     tree.first.push(start);
     tree.limit.push(start);
     let shape = type_at(in a, ty);
-    if fixed != none64() {
+    if let Option::Some(count) = fixed {
         let element = list_at(in a, shape.b, 0);
-        for k in 0..fixed {
-            let _ = layout(in a, ELEMENT_BASE +% n32(k), element, n32(id), depth +% 1, inout tree)?;
+        for k in 0..count {
+            let _ = layout(
+                in a,
+                ELEMENT_BASE +% n32(k),
+                element,
+                n32(id),
+                depth +% 1,
+                inout tree,
+                in shapes,
+            )?;
         }
         tree.limit.try_set(id, tree.leaves);
         return Option::Some(tree.leaves);
@@ -493,6 +679,7 @@ fn layout(
                 n32(id),
                 depth +% 1,
                 inout tree,
+                in shapes,
             )?;
         }
         if tree.leaves == start {
@@ -532,10 +719,33 @@ fn layout(
                         child_ty = list_at(in a, args, gi);
                     }
                 }
-                let _ = layout(in a, child.name, child_ty, n32(id), depth +% 1, inout tree)?;
+                let _ = layout(
+                    in a,
+                    child.name,
+                    child_ty,
+                    n32(id),
+                    depth +% 1,
+                    inout tree,
+                    in shapes,
+                )?;
             }
         }
         break;
+    }
+    // A struct another module declares.
+    if tree.leaves == start {
+        let mut known = false;
+        for shape in shapes {
+            if symbol_eq(in a, type_id, in shape.name.as_str()) {
+                splice_node(in a, in shape, 0, id, depth, inout tree, in shapes)?;
+                known = true;
+                break;
+            }
+        }
+        if !known {
+            tree.foreign.push(id);
+            tree.foreign_types.push(type_id);
+        }
     }
     // Opaque types and type parameters can be written as a whole.
     if tree.leaves == start {
@@ -679,11 +889,18 @@ fn initialize(in a: Ast, in tree: Layout, expr: u32, inout writes: Writes) -> Op
 const SEGMENT_FIELD: u64 = 0;
 const SEGMENT_INDEX: u64 = 1;
 const SEGMENT_VIEW: u64 = 2;
+// A view that runs to the end of its base; its second word is unused.
+const SEGMENT_OPEN_VIEW: u64 = 3;
 const SEGMENT_WORDS: u64 = 3;
 // A counter record is its name followed by its value.
 const COUNTER_WORDS: u64 = 2;
 const COUNTER_VALUE: u64 = 1;
-const OPEN_END: u64 = 18446744073709551615;
+
+// The upper bound of an interval: the base's own length, or a proven index.
+enum ViewEnd {
+    ViewToEnd,
+    ViewAt(u64),
+}
 
 // The value of an index or an interval bound that needs no run-time fact: an
 // integer literal, or the counter of a loop being unrolled.
@@ -710,7 +927,7 @@ fn proven_index(in a: Ast, in writes: Writes, id: u32) -> Option[u64] {
 
 // The upper bound of an interval: a proven index, or the `len()` call the
 // parser spells for an omitted bound, which stands for the whole extent.
-fn proven_limit(in a: Ast, inout writes: Writes, id: u32, base: u32) -> Option[u64] {
+fn proven_limit(in a: Ast, inout writes: Writes, id: u32, base: u32) -> Option[ViewEnd] {
     let e = expr_at(in a, id);
     if e.kind == EX_CALL && list_len(in a, e.c) == 0 {
         let method = expr_at(in a, e.a);
@@ -730,10 +947,11 @@ fn proven_limit(in a: Ast, inout writes: Writes, id: u32, base: u32) -> Option[u
                 break;
             }
             writes.approved.push(receiver);
-            return Option::Some(OPEN_END);
+            return Option::Some(ViewEnd::ViewToEnd);
         }
     }
-    proven_index(in a, in writes, id)
+    let at = proven_index(in a, in writes, id)?;
+    Option::Some(ViewEnd::ViewAt(at))
 }
 
 // Whether two expressions spell the same place: names, fields and indices
@@ -879,9 +1097,18 @@ fn access_leaves(
                     Option::Some(value) => value,
                     Option::None => return unproven(inout writes, write, expr),
                 };
-                writes.segments.push(SEGMENT_VIEW);
-                writes.segments.push(low);
-                writes.segments.push(high);
+                match high {
+                    ViewEnd::ViewAt(high) => {
+                        writes.segments.push(SEGMENT_VIEW);
+                        writes.segments.push(low);
+                        writes.segments.push(high);
+                    },
+                    ViewEnd::ViewToEnd => {
+                        writes.segments.push(SEGMENT_OPEN_VIEW);
+                        writes.segments.push(low);
+                        writes.segments.push(0);
+                    },
+                }
             } else {
                 let at = match proven_index(in a, in writes, e.b) {
                     Option::Some(value) => value,
@@ -937,7 +1164,11 @@ fn access_leaves(
             windowed = false;
         } else {
             let bottom = floor +% x;
-            let top = if y == OPEN_END { ceiling } else { floor +% y };
+            let top = if kind == SEGMENT_OPEN_VIEW {
+                ceiling
+            } else {
+                floor +% y
+            };
             if bottom >= top || top > ceiling || bottom < floor {
                 writes.invalid = expr;
                 return Option::None;
@@ -1241,7 +1472,7 @@ fn owns_linear(in tree: Layout, in writes: Writes) -> bool {
 
 // An effect row is abortable if any installed capability can discard
 // its continuation. An open row has no guarantee of linear resumption.
-fn abortable(in a: Ast, effects: u32) -> bool {
+fn abortable(in a: Ast, effects: u32, in handled: ChunkSeq[Caught]) -> bool {
     if effects == none() {
         return false;
     }
@@ -1258,16 +1489,7 @@ fn abortable(in a: Ast, effects: u32) -> bool {
             Option::Some(value) => value,
             Option::None => return true,
         };
-        let mut linear = false;
-        for k in 0..a.effect_decls.len() {
-            if let Option::Some(decl) = a.effect_decls.at(k) {
-                if decl.name == e.name {
-                    linear = decl.linear;
-                    break;
-                }
-            }
-        }
-        if !linear {
+        if !linear_effect(in a, e.name) && !catches(in handled, e.label, e.name) {
             return true;
         }
     }
@@ -1279,17 +1501,84 @@ copy struct Exit {
     never: bool,
 }
 
-fn call_exit(in a: Ast, callee: ExprNode) -> Exit {
+// An effect that a handler handles, and the name that the handler gives its
+// capability, or none.
+copy struct Caught {
+    label: u32,
+    effect: u32,
+}
+
+// Whether one of the handlers `handled` handles the effect `effect`. A named
+// capability is that of the handler with its name, and an operation without a
+// name is the innermost handler's.
+fn catches(in handled: ChunkSeq[Caught], label: u32, effect: u32) -> bool {
+    for one in handled.as_slice() {
+        if one.effect == effect && (label == none() || one.label == label) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether every handler of the effect `name` resumes once.
+fn linear_effect(in a: Ast, name: u32) -> bool {
+    for k in 0..a.effect_decls.len() {
+        if let Option::Some(decl) = a.effect_decls.at(k) {
+            if decl.name == name {
+                return decl.linear;
+            }
+        }
+    }
+    false
+}
+
+// Whether the call of `callee` performs an operation of a capability that the
+// function around it takes, `capability.operation(..)`, and no handler in the
+// expression has that name. A local with the name hides the capability.
+fn performs_named(in a: Ast, callee: ExprNode, in handled: ChunkSeq[Caught]) -> bool {
+    if callee.kind != EX_FIELD {
+        return false;
+    }
+    let receiver = expr_at(in a, callee.a);
+    if receiver.kind != EX_NAME {
+        return false;
+    }
+    let Option::Some(f) = function_around(in a, callee) else {
+        return false;
+    };
+    let Option::Some(row) = a.effects.get(idx_from_raw[EffectsNode](f.effects)) else {
+        return false;
+    };
+    for i in 0..list_len(in a, row.instances) {
+        let id = idx_from_raw[EffectNode](list_at(in a, row.instances, i));
+        if let Option::Some(e) = a.effect_nodes.get(id) {
+            if e.label == receiver.a
+                && !linear_effect(in a, e.name)
+                && !catches(in handled, e.label, e.name)
+            {
+                return !bound_locally(in a, receiver);
+            }
+        }
+    }
+    false
+}
+
+// How a call of `callee` can leave the expression around it, whose own handlers
+// handle the effects `handled`.
+fn call_exit(in a: Ast, callee: ExprNode, in handled: ChunkSeq[Caught]) -> Exit {
+    if performs_named(in a, callee, in handled) {
+        return Exit { abortable: true, never: false };
+    }
     if callee.kind == EX_NAME {
         if named(in a, callee.a, RAISE) {
-            return Exit { abortable: true, never: true };
+            return Exit { abortable: !holds_fail(in a, in handled), never: true };
         }
         for k in 0..a.fns.len() {
             if let Option::Some(f) = a.fns.at(k) {
                 if f.name == callee.a && f.body != none() {
                     let ret = type_name(in a, f.result);
                     return Exit {
-                        abortable: abortable(in a, f.effects),
+                        abortable: abortable(in a, f.effects, in handled),
                         never: ret != none() && named(in a, ret, NEVER_TYPE),
                     };
                 }
@@ -1306,7 +1595,7 @@ fn call_exit(in a: Ast, callee: ExprNode) -> Exit {
                         if named(in a, callee.a, path.as_str()) {
                             let ret = type_name(in a, op.result);
                             return Exit {
-                                abortable: !decl.linear,
+                                abortable: !decl.linear && !catches(in handled, none(), decl.name),
                                 never: ret != none() && named(in a, ret, NEVER_TYPE),
                             };
                         }
@@ -1318,16 +1607,24 @@ fn call_exit(in a: Ast, callee: ExprNode) -> Exit {
     Exit { abortable: false, never: false }
 }
 
-// Whether the function around `e` can raise `Fail`, so that a `?` unwinds.
-fn raises_fail(in a: Ast, e: ExprNode) -> bool {
+// The function whose body holds `e`.
+fn function_around(in a: Ast, e: ExprNode) -> Option[FnNode] {
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             if f.body != none() && f.start <= e.start && e.end <= f.end {
-                return abortable(in a, f.effects);
+                return Option::Some(f);
             }
         }
     }
-    false
+    Option::None
+}
+
+// Whether the function around `e` can raise `Fail`, so that a `?` unwinds.
+fn raises_fail(in a: Ast, e: ExprNode) -> bool {
+    match function_around(in a, e) {
+        Option::Some(f) => abortable(in a, f.effects, in ChunkSeq::new[Caught]()),
+        Option::None => false,
+    }
 }
 
 // Whether the destination's name occurs inside expression `id`.
@@ -1350,15 +1647,16 @@ fn mentions(in a: Ast, id: u32, root: u32) -> bool {
 fn walk_loop(
     in a: Ast,
     in tree: Layout,
-    e: ExprNode,
+    id: u32,
     state: Flow,
     inout writes: Writes,
     depth: u64,
 ) -> Option[Flow] {
+    let e = expr_at(in a, id);
     let body = if e.kind == LOOP { e.a } else { e.c };
     let root = tree.names.try_get(0).unwrap_or(none());
     if !mentions(in a, body, root) && (e.kind == LOOP || !mentions(in a, e.b, root)) {
-        return Option::Some(state);
+        return walk_unwritten(in a, in tree, id, state, inout writes);
     }
     let width = writes.initialized.len();
     let mark = writes.breaks.len();
@@ -1452,6 +1750,196 @@ fn walk_loop(
     Option::Some(result)
 }
 
+// Records the state at the `break` `e` as a candidate state after its loop.
+fn record_break(
+    e: ExprNode,
+    state: Flow,
+    inout writes.{break_bits, breaks}: Writes,
+    in initialized: ChunkSeq[u8],
+) -> Option[u32] {
+    if e.a != none() {
+        return Option::None;
+    }
+    writes.breaks.push(state);
+    writes.break_bits.extend(in initialized.as_slice());
+    Option::Some(e.start)
+}
+
+// Whether the failing path of the `?` `id` leaves the function with nothing to
+// report about the destination.
+fn try_leaves_whole(
+    in a: Ast,
+    in tree: Layout,
+    id: u32,
+    state: Flow,
+    inout writes: Writes,
+) -> bool {
+    if raises_fail(in a, expr_at(in a, id)) {
+        // `?` may unwind past the destination: a linear part already
+        // written would be abandoned. Other parts are dropped with the
+        // frame.
+        if owns_linear(in tree, in writes) {
+            writes.unwind = id;
+            return false;
+        }
+    } else if state.written != tree.leaves {
+        // Without a `Fail` row the failing path is an ordinary return.
+        writes.incomplete = id;
+        return false;
+    }
+    true
+}
+
+// An expression that `walk_unwritten` has yet to look at: whether a loop of its
+// own takes a `break` in it, and the innermost of its own handlers around it: one
+// more than its place in the walk's list, or 0.
+copy struct Unwritten {
+    id: u32,
+    looped: bool,
+    handler: u64,
+}
+
+// An effect that a handler in the expression handles, and the next handler around
+// that one, as in `Unwritten`.
+copy struct Handled {
+    caught: Caught,
+    around: u64,
+}
+
+// The exits in expression `id`, which writes no part of the destination: a write
+// in it is one that `unexpected` finds. Every way out of it leaves the
+// destination as `state` has it. A closure's exits are its own.
+fn walk_unwritten(
+    in a: Ast,
+    in tree: Layout,
+    id: u32,
+    state: Flow,
+    inout writes: Writes,
+) -> Option[Flow] {
+    let mut pending = ChunkSeq::new[Unwritten]();
+    pending.push(Unwritten { id, looped: false, handler: 0 });
+    let mut handlers = ChunkSeq::new[Handled]();
+    let mut handled = ChunkSeq::new[Caught]();
+    let mut kids = ChunkSeq::new[u32]();
+    while let Option::Some(at) = pending.pop() {
+        if at.id == none() {
+            continue;
+        }
+        writes.steps = writes.steps +% 1;
+        if writes.steps > STEP_LIMIT {
+            return Option::None;
+        }
+        let e = expr_at(in a, at.id);
+        let mut inner = at;
+        if e.kind == CLOSURE {
+            continue;
+        } else if e.kind == LOOP || e.kind == FOR_LOOP {
+            inner.looped = true;
+        } else if e.kind == BREAK {
+            if !at.looped {
+                record_break(e, state, inout writes, in writes.initialized)?;
+            }
+        } else if e.kind == CONTINUE {
+            if !at.looped {
+                return Option::None;
+            }
+        } else if e.kind == TRY {
+            handled_effects(in handlers.as_slice(), at.handler, inout handled);
+            if !holds_fail(in a, in handled)
+                && !try_leaves_whole(in a, in tree, at.id, state, inout writes)
+            {
+                return Option::None;
+            }
+        } else if e.kind == RETURN {
+            if state.written != tree.leaves {
+                writes.incomplete = at.id;
+                return Option::None;
+            }
+            writes.approved.push(at.id);
+        } else if e.kind == EX_CALL {
+            handled_effects(in handlers.as_slice(), at.handler, inout handled);
+            let exit = call_exit(in a, expr_at(in a, e.a), in handled);
+            if exit.abortable && owns_linear(in tree, in writes) {
+                writes.unwind = at.id;
+                return Option::None;
+            }
+        }
+        kids.clear();
+        child_exprs(in a, e, inout kids);
+        let dead = dead_operand(in a, e);
+        for i in 0..kids.len() {
+            let child = kids.try_get(i).unwrap_or(none());
+            if child == dead {
+                continue;
+            }
+            let mut next = inner;
+            next.id = child;
+            if e.kind == HANDLE && child == e.d {
+                if let Option::Some(caught) = handled_effect(in a, e) {
+                    handlers.push(Handled { caught, around: at.handler });
+                    next.handler = handlers.len();
+                }
+            }
+            pending.push(next);
+        }
+    }
+    Option::Some(state)
+}
+
+// The effects that the handlers from `innermost` outwards handle.
+fn handled_effects(in handlers: Slice[Handled], innermost: u64, inout handled: ChunkSeq[Caught]) {
+    handled.clear();
+    let mut at = innermost;
+    while at != 0 {
+        let Option::Some(one) = handlers.try_get(at -% 1) else {
+            return;
+        };
+        handled.push(one.caught);
+        at = one.around;
+    }
+}
+
+// The right operand of `e` that never runs, for `false && b` and `true || b`, or
+// none.
+fn dead_operand(in a: Ast, e: ExprNode) -> u32 {
+    if e.kind != EX_BINARY {
+        return none();
+    }
+    let left = expr_at(in a, e.b);
+    if left.kind != EX_LITERAL {
+        return none();
+    }
+    let literal = lit_at(in a, left.a);
+    if literal.kind == LIT_BOOL
+        && ((literal.bits == 0 && named(in a, e.a, LOGICAL_AND))
+            || (literal.bits != 0 && named(in a, e.a, LOGICAL_OR)))
+    {
+        e.c
+    } else {
+        none()
+    }
+}
+
+// The effect that the `handle` `e` handles whole, or none. Another instance of an
+// effect with arguments may run past the handler, except of `Fail`.
+fn handled_effect(in a: Ast, e: ExprNode) -> Option[Caught] {
+    match a.effect_nodes.get(idx_from_raw[EffectNode](e.a)) {
+        Option::Some(effect) if list_len(in a, effect.args) == 0
+            || named(in a, effect.name, FAIL_EFFECT) =>
+            Option::Some(Caught { label: effect.label, effect: effect.name }),
+        _ => Option::None,
+    }
+}
+
+fn holds_fail(in a: Ast, in handled: ChunkSeq[Caught]) -> bool {
+    for one in handled.as_slice() {
+        if named(in a, one.effect, FAIL_EFFECT) {
+            return true;
+        }
+    }
+    false
+}
+
 fn walk(
     in a: Ast,
     in tree: Layout,
@@ -1471,17 +1959,10 @@ fn walk(
     let next = depth +% 1;
     let mut result = state;
     if e.kind == LOOP || e.kind == FOR_LOOP {
-        return walk_loop(in a, in tree, e, state, inout writes, next);
+        return walk_loop(in a, in tree, id, state, inout writes, next);
     }
     if e.kind == BREAK {
-        // The state at a `break` is a candidate state after its loop.
-        if e.a != none() {
-            return Option::None;
-        }
-        let mut snapshot = ChunkSeq::new[u8]();
-        snapshot.extend(in writes.initialized.as_slice());
-        writes.breaks.push(state);
-        writes.break_bits.extend(in snapshot.as_slice());
+        record_break(e, state, inout writes, in writes.initialized)?;
         result.live = false;
         return Option::Some(result);
     }
@@ -1557,20 +2038,7 @@ fn walk(
     }
     if e.kind == TRY {
         result = walk(in a, in tree, e.a, result, inout writes, next)?;
-        if !result.live {
-            return Option::Some(result);
-        }
-        if raises_fail(in a, e) {
-            // `?` may unwind past the destination: a linear part already
-            // written would be abandoned. Other parts are dropped with the
-            // frame.
-            if owns_linear(in tree, in writes) {
-                writes.unwind = id;
-                return Option::None;
-            }
-        } else if result.written != tree.leaves {
-            // Without a `Fail` row the failing path is an ordinary return.
-            writes.incomplete = id;
+        if result.live && !try_leaves_whole(in a, in tree, id, result, inout writes) {
             return Option::None;
         }
         return Option::Some(result);
@@ -1588,6 +2056,7 @@ fn walk(
         if !result.live {
             return Option::Some(result);
         }
+        result = walk_unwritten(in a, in tree, e.b, result, inout writes)?;
         let op = name_text(in a, e.a);
         let bytes = op.as_bytes();
         if !bytes.eq(in "=".as_bytes()) {
@@ -1598,8 +2067,11 @@ fn walk(
             return Option::None;
         }
         result.written = result.written +% n;
-    } else if e.kind == EX_CALL {
+    } else if e.kind != EX_CALL {
+        return walk_unwritten(in a, in tree, id, state, inout writes);
+    } else {
         let callee = expr_at(in a, e.a);
+        result = walk_unwritten(in a, in tree, e.a, result, inout writes)?;
         // Check ordinary arguments before recording any write by the
         // callee. A return or an abort can bypass that write entirely.
         for i in 0..list_len(in a, e.c) {
@@ -1617,7 +2089,7 @@ fn walk(
                 }
             }
         }
-        let exit = call_exit(in a, callee);
+        let exit = call_exit(in a, callee, in ChunkSeq::new[Caught]());
         if exit.abortable && owns_linear(in tree, in writes) {
             writes.unwind = id;
             return Option::None;
@@ -1685,7 +2157,7 @@ fn walk(
                 // only the whole destination of the same fixed extent may
                 // be passed to a `Slice[T, @N]`: an interval, an array or a
                 // part cannot be compared with N here.
-                if rooted && extent != NO_EXTENT {
+                if rooted && extent.is_some() {
                     if !tree.fixed || place.kind != EX_NAME || extent != tree.extent {
                         return Option::None;
                     }
@@ -1763,7 +2235,7 @@ fn empty_layout() -> Layout {
     Layout {
         slice: false,
         fixed: false,
-        extent: NO_EXTENT,
+        extent: Option::None,
         local: false,
         params: none(),
         start: 0,
@@ -1773,6 +2245,8 @@ fn empty_layout() -> Layout {
         first: ChunkSeq::new[u64](),
         limit: ChunkSeq::new[u64](),
         linear: ChunkSeq::new[u64](),
+        foreign: ChunkSeq::new[u64](),
+        foreign_types: ChunkSeq::new[u32](),
         leaves: 0,
     }
 }
@@ -1812,6 +2286,7 @@ fn local_destinations(
     inout proven: ChunkSeq[u32],
     inout boundary: bool,
     in structs: ChunkSeq[String],
+    in shapes: ChunkSeq[StructShape],
 ) -> Option[Destinations] {
     for bi in 0..a.exprs.len() {
         let block = expr_at(in a, n32(bi));
@@ -1851,7 +2326,7 @@ fn local_destinations(
             }
             let mut tree = empty_layout();
             tree.local = true;
-            let full = match layout(in a, pat.a, stmt.ty, none(), 0, inout tree) {
+            let full = match layout(in a, pat.a, stmt.ty, none(), 0, inout tree, in shapes) {
                 Option::Some(n) => n,
                 Option::None => return Option::Some(Destinations::OutUnsupported),
             };
@@ -1965,6 +2440,185 @@ fn proven_destination(in a: Ast, id: u32, in proven: Slice[u32]) -> bool {
     false
 }
 
+// One place of a struct another module declares, as that module's layout has
+// it; `parent` indexes `StructShape.nodes`.
+pub copy struct ShapeNode {
+    // The element number of a tuple or array element, or `none()` for a
+    // named field.
+    element: u32,
+    parent: u64,
+    linear: bool,
+}
+
+// The places of a struct without type parameters, the root first.
+pub struct StructShape {
+    name: String,
+    nodes: ChunkSeq[ShapeNode],
+    // By node: the field's name, empty for the root and an element.
+    fields: ChunkSeq[String],
+    // By node: the type whose own shape lays it out, for a leaf of a type the
+    // declaring module imports, else empty.
+    types: ChunkSeq[String],
+}
+
+// Lays the places under node `node` of `shape` below the node `id` of `tree`,
+// which stands for it.
+fn splice_node(
+    in a: Ast,
+    in shape: StructShape,
+    node: u64,
+    id: u64,
+    depth: u64,
+    inout tree: Layout,
+    in shapes: ChunkSeq[StructShape],
+) -> Option[u64] {
+    if depth > DEPTH_LIMIT || tree.names.len() >= MAX_LAYOUT_NODES {
+        return Option::None;
+    }
+    if shape.nodes.try_get(node)?.linear {
+        tree.linear.push(id);
+    }
+    let start = tree.leaves;
+    let mut at: u64 = 0;
+    for inner in shape.types {
+        if at == node && !inner.is_empty() {
+            for other in shapes {
+                if other.name.as_str() == inner.as_str() {
+                    splice_node(in a, in other, 0, id, depth +% 1, inout tree, in shapes)?;
+                    break;
+                }
+            }
+        }
+        at = at +% 1;
+    }
+    let mut child: u64 = 0;
+    for field in shape.fields {
+        let row = shape.nodes.try_get(child)?;
+        let index = child;
+        child = child +% 1;
+        if index == 0 || row.parent != node {
+            continue;
+        }
+        // A field this module never names takes no access from it.
+        let name = if row.element != none() {
+            row.element
+        } else {
+            match a.names.lookup(in field.as_str()) {
+                Option::Some(sym) => sym.id(),
+                Option::None => none(),
+            }
+        };
+        let place = tree.names.len();
+        tree.names.push(name);
+        tree.parents.push(n32(id));
+        tree.first.push(tree.leaves);
+        tree.limit.push(tree.leaves);
+        let _ = splice_node(in a, in shape, index, place, depth +% 1, inout tree, in shapes)?;
+    }
+    // A place with nothing under it is one leaf.
+    if tree.leaves == start {
+        if node != 0 {
+            tree.leaves = tree.leaves +% 1;
+        }
+    }
+    if node != 0 {
+        tree.limit.try_set(id, tree.leaves);
+    }
+    Option::Some(tree.leaves)
+}
+
+// The shape of the struct `adt` of `a`, when its fields lay out.
+fn struct_shape(in a: Ast, adt: AdtNode) -> Option[StructShape] {
+    let Option::Some(variant) = a.variants
+        .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, 0))) else {
+        return Option::None;
+    };
+    let mut tree = empty_layout();
+    tree.names.push(adt.name);
+    tree.parents.push(none());
+    tree.first.push(0);
+    tree.limit.push(0);
+    if adt.mode == LINEAR {
+        tree.linear.push(0);
+    }
+    let unknown = ChunkSeq::new[StructShape]();
+    for k in 0..list_len(in a, variant.fields) {
+        let child = a.fields.get(idx_from_raw[FieldNode](list_at(in a, variant.fields, k)))?;
+        let _ = layout(in a, child.name, child.ty, 0, 1, inout tree, in unknown)?;
+    }
+    let mut nodes = ChunkSeq::new[ShapeNode]();
+    let mut fields = ChunkSeq::new[String]();
+    let mut types = ChunkSeq::new[String]();
+    for i in 0..tree.names.len() {
+        let name = tree.names.try_get(i)?;
+        let element = i != 0 && name >= ELEMENT_BASE && name != none();
+        let mut linear = false;
+        for place in tree.linear {
+            if place == i {
+                linear = true;
+            }
+        }
+        if element || name == none() || i == 0 {
+            fields.push(String::new());
+        } else {
+            fields.push(name_text(in a, name));
+        }
+        let mut inner = none();
+        let mut at: u64 = 0;
+        for place in tree.foreign {
+            if place == i {
+                inner = tree.foreign_types.try_get(at)?;
+            }
+            at = at +% 1;
+        }
+        if inner == none() {
+            types.push(String::new());
+        } else {
+            types.push(name_text(in a, inner));
+        }
+        nodes.push(
+            ShapeNode {
+                element: if element { name } else { none() },
+                parent: if i == 0 {
+                    0
+                } else {
+                    widen_u64(tree.parents.try_get(i)?)
+                },
+                linear,
+            },
+        );
+    }
+    Option::Some(StructShape { name: name_text(in a, adt.name), nodes, fields, types })
+}
+
+// Records the places of the structs of `a`, which another module's `out`
+// writes may name; true when any was new.
+pub fn collect_struct_shapes(in a: Ast, inout formals.{shapes}: DestinationFormals) -> bool {
+    let mut added = false;
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.is_enum || list_len(in a, adt.generics) != 0 || named(in a, adt.name, BOX_TYPE) {
+                continue;
+            }
+            let mut known = false;
+            for old in formals.shapes {
+                if symbol_eq(in a, adt.name, in old.name.as_str()) {
+                    known = true;
+                }
+            }
+            if known {
+                continue;
+            }
+            let Option::Some(shape) = struct_shape(in a, adt) else {
+                continue;
+            };
+            formals.shapes.push(sink shape);
+            added = true;
+        }
+    }
+    added
+}
+
 // Assembled modules have already resolved imports and aliases, but each
 // module still interns its own symbols. Preserve the resolved spellings
 // until both caller and callee have been checked against the same modes.
@@ -1978,6 +2632,7 @@ pub struct DestinationFormals {
     // The structs without type parameters that any module declares and
     // whose storage the schema lays out (`storable`).
     structs: ChunkSeq[String],
+    shapes: ChunkSeq[StructShape],
 }
 
 pub fn destination_formals() -> DestinationFormals {
@@ -1988,6 +2643,7 @@ pub fn destination_formals() -> DestinationFormals {
         selects: ChunkSeq::new[bool](),
         fixed: ChunkSeq::new[bool](),
         structs: ChunkSeq::new[String](),
+        shapes: ChunkSeq::new[StructShape](),
     }
 }
 
@@ -2034,7 +2690,7 @@ pub fn collect_destinations(in a: Ast, inout formals: DestinationFormals) {
                         formals.slots.push(k);
                         formals.needs_storage.push(!slice_type(in a, p.ty));
                         formals.selects.push(selector_type(in a, p.ty));
-                        formals.fixed.push(fixed_extent(in a, p.ty) != none64());
+                        formals.fixed.push(fixed_extent(in a, p.ty).is_some());
                     }
                 }
             }
@@ -2112,6 +2768,9 @@ fn local_callable(in a: Ast, name: ExprNode) -> bool {
     false
 }
 
+// A source offset past every node.
+const MAX_END: u32 = 4294967295;
+
 pub const STORAGE_REQUIRED: Str = "out requires fresh storage or an out parameter";
 
 // Unresolved roots and unsupported kinds of places still require the
@@ -2121,15 +2780,28 @@ fn bound_destination(in a: Ast, id: u32) -> bool {
     while root.kind == EX_FIELD || root.kind == INDEX {
         root = expr_at(in a, root.a);
     }
+    bound_locally(in a, root)
+}
+
+// Whether the name `root` is that of a parameter or of a binding whose scope
+// holds it.
+fn bound_locally(in a: Ast, root: ExprNode) -> bool {
     if root.kind != EX_NAME {
         return false;
     }
-    if local_callable(in a, root) {
-        return true;
-    }
+    local_callable(in a, root) || rebound(in a, root, 0, MAX_END)
+}
+
+// Whether a pattern or closure parameter inside `from..to` binds the name
+// `root` uses where `root` stands.
+fn rebound(in a: Ast, root: ExprNode, from: u32, to: u32) -> bool {
     for bi in 0..a.exprs.len() {
         let block = expr_at(in a, n32(bi));
-        if root.start < block.start || root.end > block.end {
+        if root.start < block.start
+            || root.end > block.end
+            || block.start < from
+            || block.end > to
+        {
             continue;
         }
         if block.kind == CLOSURE
@@ -2365,6 +3037,10 @@ pub fn destinations(in a: Ast) -> Destinations {
 }
 
 pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> Destinations {
+    let mut narrowed = ChunkSeq::new[u64]();
+    if let Option::Some(problem) = selected_parameters(in a, inout narrowed) {
+        return problem;
+    }
     let mut count: u64 = 0;
     for i in 0..a.params.len() {
         if let Option::Some(p) = a.params.at(i) {
@@ -2404,6 +3080,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             inout proven,
             inout boundary,
             in formals.structs,
+            in formals.shapes,
         ) {
             return problem;
         }
@@ -2413,7 +3090,12 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
         if !calls_match(in a, in formals, actuals, in proven, inout occupied) {
             return Destinations::OutUnsupported;
         }
-        return Destinations::OutAbsent;
+        if narrowed.is_empty() {
+            return Destinations::OutAbsent;
+        }
+        let mut widened = ast_clone_in_heap(in a);
+        widen_selected(in a, inout widened, in narrowed.as_slice());
+        return Destinations::OutChecked(widened);
     }
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
@@ -2434,7 +3116,15 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                     } else {
                         p.ty
                     };
-                    let full = match layout(in a, p.name, spelled, none(), 0, inout tree) {
+                    let full = match layout(
+                        in a,
+                        p.name,
+                        spelled,
+                        none(),
+                        0,
+                        inout tree,
+                        in formals.shapes,
+                    ) {
                         Option::Some(n) => n,
                         Option::None => return Destinations::OutUnsupported,
                     };
@@ -2539,6 +3229,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             }
         }
     }
+    widen_selected(in a, inout lowered, in narrowed.as_slice());
     storage.clear();
     lowered.list_spare = storage;
     Destinations::OutChecked(lowered)

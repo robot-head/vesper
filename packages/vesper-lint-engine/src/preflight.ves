@@ -61,6 +61,7 @@ use @vesper/front::lex::{
     token_end,
 };
 use @vesper/sugar::driver::inspect_module_sugars;
+use self::idioms::trivia;
 
 // The lint budgets of `preflight`, as src/tooling/lint.rs names them.
 pub const MAX_SOURCE_BYTES: u64 = 262144;
@@ -85,10 +86,6 @@ pub const VERDICT_CONDITIONALS: u64 = 6;
 pub const VERDICT_NESTING: u64 = 7;
 pub const VERDICT_TOKEN_RUN: u64 = 8;
 pub const VERDICT_TYPE_DEPTH: u64 = 9;
-
-fn trivia(k: u8) -> bool {
-    k == k_whitespace() || k == k_comment() || k == k_block_comment()
-}
 
 // The kinds that open or continue a recursive expression.
 fn recursive(k: u8) -> bool {
@@ -321,7 +318,69 @@ pub fn preflight_admits(in bytes: Slice[u8]) -> bool {
     bytes.len() <= MAX_SOURCE_BYTES && package_verdict(in bytes) == VERDICT_ADMITTED
 }
 
+fn comment_tokens(in bytes: Slice[u8]) -> Option[Tokens] {
+    let mut errors = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in bytes,
+        inout errors,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if tokens.rejected || tokens.limited || !errors.code.is_empty() {
+        return Option::None;
+    }
+    Option::Some(tokens)
+}
+
+fn next_comment(in tokens: Tokens, first: u64) -> u64 {
+    for i in first..tokens.kind.len() {
+        let kind = tokens.kind.try_get(i).unwrap_or(k_whitespace());
+        if kind == k_comment() || kind == k_block_comment() {
+            return i;
+        }
+    }
+    tokens.kind.len()
+}
+
+// Parse the authored surfaces, including unexpanded sugar. An edit can
+// swallow a comment at its edge or create a delimiter across a splice.
+// Comparing text inside the edited intervals alone misses both cases.
+pub fn preserves_comments(in before: Slice[u8], in after: Slice[u8]) -> bool {
+    guard let Option::Some(a) = comment_tokens(in before) else {
+        return false;
+    };
+    guard let Option::Some(b) = comment_tokens(in after) else {
+        return false;
+    };
+    let mut i = next_comment(in a, 0);
+    let mut j = next_comment(in b, 0);
+    while i < a.kind.len() && j < b.kind.len() {
+        let start = widen_u64(a.start.try_get(i).unwrap_or(0));
+        let other = widen_u64(b.start.try_get(j).unwrap_or(0));
+        if a.kind.try_get(i) != b.kind.try_get(j)
+            || !before[start..token_end(in a, i)].eq(in after[other..token_end(in b, j)])
+        {
+            return false;
+        }
+        i = next_comment(in a, i +% 1);
+        j = next_comment(in b, j +% 1);
+    }
+    i == a.kind.len() && j == b.kind.len()
+}
+
 test {
+    fn test_autofix_preserves_ordered_comment_tokens() -> bool {
+        let a = "// α\nfn f(){let x=\"// text\";/* b */}";
+        let b = "// α\nfn f() { /* b */ }";
+        preserves_comments(in a.as_bytes(), in b.as_bytes())
+            && !preserves_comments(in a.as_bytes(), in "/* b */\nfn f(){} // α".as_bytes())
+            && !preserves_comments(in a.as_bytes(), in "// α\nfn f(){/*b*/}".as_bytes())
+            && !preserves_comments(in a.as_bytes(), in "// α\nfn f(){}".as_bytes())
+            && !preserves_comments(in b.as_bytes(), in "// α\nfn f(){/* b */}// new".as_bytes())
+            && !preserves_comments(in "a / *b".as_bytes(), in "a /*b".as_bytes())
+    }
+
     fn test_operator_surface_preflight() -> bool {
         let decl = "pub sugar pair: infix(`|>`, pipeline, left) { rule ($x:expr |> $f:ident) => { $f($x) } }";
         package_verdict(in decl.as_bytes()) == VERDICT_ADMITTED

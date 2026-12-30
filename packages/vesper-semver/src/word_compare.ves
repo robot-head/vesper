@@ -1,0 +1,330 @@
+// Ask one Sundance query about both word operations and integer
+// differences. The same input wires serve both sides of the release.
+// Never infer preservation from a failed encoding or unfinished search.
+use @vesper-std/verify::{
+    Int,
+    absolute,
+    add,
+    compare,
+    div_rem,
+    from_i64,
+    from_u64,
+    multiply,
+    subtract,
+    to_u64,
+    zero,
+};
+use @vesper/sundance::cdcl::{SAT, UNSAT};
+use @vesper/sundance::difference::Edge;
+use @vesper/sundance::refine::{
+    DEFAULT_PROOF_BUDGET,
+    PRODUCT_PROOF_BUDGET,
+    TermList,
+    list_get,
+    list_push,
+    term_list,
+};
+use @vesper/sundance::terms::{
+    Context,
+    KIND_SIGNED,
+    KIND_UNSIGNED,
+    MAX_QUERY_GATES,
+    Op,
+    Term,
+    binary,
+    context,
+    fresh,
+    holds,
+    lit_and,
+    lit_or,
+    term,
+    truth,
+    wide_constant,
+};
+use @vesper/sundance::word_proof::{
+    checked_query,
+    concrete_wire,
+    opposite,
+    replay_word_model,
+    solve_query,
+};
+use self::contract::ORIGIN;
+use self::refinement::{Assignment, Clause, Conditions, Verdict, assignment, incoming};
+use self::word_circuit::{circuit, kind};
+use self::word_term::{DOUBLE_WIDTH, Program};
+
+fn power(exponent: u64) -> Int {
+    if exponent < DOUBLE_WIDTH {
+        return from_u64(wrapping_shl_u64(1, wrapping_u32(exponent)));
+    }
+    let radix = add(in from_u64(0 -% 1), in from_u64(1));
+    multiply(in radix, in power(exponent -% DOUBLE_WIDTH))
+}
+
+fn span(in x: Term) -> Int {
+    subtract(in power(x.bits.len()), in from_u64(1))
+}
+
+fn minimum(in x: Term) -> Int {
+    if x.kind == KIND_SIGNED {
+        subtract(in zero(), in power(x.bits.len() -% 1))
+    } else {
+        zero()
+    }
+}
+
+// Map a signed word x to the unsigned rank x - min(x) by flipping its
+// top bit. The origin has width zero, so its rank is always zero.
+fn rank(in ctx: Context, in x: Term, width: u64) -> Term {
+    let mut bits = ChunkSeq::new[u64]();
+    for i in 0..x.bits.len() {
+        let wire = x.bits.try_get(i).unwrap_or(ctx.falsity);
+        bits.push(
+            if x.kind == KIND_SIGNED && i +% 1 == x.bits.len() {
+                opposite(wire)
+            } else {
+                wire
+            }
+        );
+    }
+    bits.resize(width, ctx.falsity);
+    term(KIND_UNSIGNED, sink bits, truth(in ctx))
+}
+
+fn limit(in ctx: Context, in magnitude: Int, width: u64) -> Option[Term] {
+    if let Option::Some(low) = to_u64(in magnitude) {
+        return wide_constant(in ctx, KIND_UNSIGNED, width, low, 0);
+    }
+    let (high, low) = div_rem(in magnitude, in power(DOUBLE_WIDTH))?;
+    wide_constant(in ctx, KIND_UNSIGNED, width, to_u64(in low)?, to_u64(in high)?)
+}
+
+fn compare_words(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[u64] {
+    let test = binary(inout ctx, op, in a, in b)?;
+    holds(inout ctx, in test)
+}
+
+// Translate x - y <= k without wrapping the mathematical difference.
+// For nonnegative k, x <= y suffices, otherwise x - y fits in a word.
+// For negative k, require x < y and test y - x >= -k. This also works
+// when there is no wider word available, including two u128 operands.
+fn difference(inout ctx: Context, in columns: TermList, in edge: Edge) -> Option[u64] {
+    let a = list_get(in columns, edge.lhs)?;
+    let b = list_get(in columns, edge.rhs)?;
+    let offset = subtract(in minimum(in b), in minimum(in a));
+    let k = add(in edge.bound, in offset);
+    let negative = compare(in k, in zero()) < 0;
+    let magnitude = absolute(in k);
+    if !negative && compare(in magnitude, in span(in a)) >= 0 {
+        return Option::Some(truth(in ctx));
+    }
+    if negative && compare(in magnitude, in span(in b)) > 0 {
+        return Option::Some(ctx.falsity);
+    }
+    let width = if a.bits.len() > b.bits.len() {
+        a.bits.len()
+    } else {
+        b.bits.len()
+    };
+    let x = rank(in ctx, in a, width);
+    let y = rank(in ctx, in b, width);
+    let bound = limit(in ctx, in magnitude, width)?;
+    if edge.rhs == ORIGIN {
+        return compare_words(inout ctx, Op::TermLe, in x, in bound);
+    }
+    if edge.lhs == ORIGIN {
+        return compare_words(inout ctx, Op::TermGe, in y, in bound);
+    }
+    if negative {
+        let smaller = compare_words(inout ctx, Op::TermLt, in x, in y)?;
+        let d = binary(inout ctx, Op::TermWrapSub, in y, in x)?;
+        let enough = compare_words(inout ctx, Op::TermGe, in d, in bound)?;
+        return lit_and(inout ctx, smaller, enough);
+    }
+    let smaller = compare_words(inout ctx, Op::TermLe, in x, in y)?;
+    if compare(in k, in zero()) == 0 {
+        return Option::Some(smaller);
+    }
+    let d = binary(inout ctx, Op::TermWrapSub, in x, in y)?;
+    let within = compare_words(inout ctx, Op::TermLe, in d, in bound)?;
+    lit_or(inout ctx, smaller, within)
+}
+
+fn predicate(
+    inout ctx: Context,
+    in columns: TermList,
+    in groups: Slice[Clause],
+    in programs: Slice[Program],
+) -> Option[u64] {
+    let mut result = truth(in ctx);
+    for group in groups {
+        let mut clause = ctx.falsity;
+        for edge in group.alternatives {
+            let wire = difference(inout ctx, in columns, in edge)?;
+            clause = lit_or(inout ctx, clause, wire)?;
+            if ctx.g.left.len() > MAX_QUERY_GATES {
+                return Option::None;
+            }
+        }
+        result = lit_and(inout ctx, result, clause)?;
+    }
+    for program in programs {
+        let wire = circuit(inout ctx, in columns, in program)?;
+        result = lit_and(inout ctx, result, wire)?;
+    }
+    Option::Some(result)
+}
+
+fn input_width(in old: Conditions, post: bool) -> Option[u64] {
+    let mut width = 0;
+    for i in 0..old.columns.len() {
+        if i == ORIGIN || (!post && !incoming(i)) {
+            continue;
+        }
+        let sort = old.columns.try_get(i)?;
+        if sort.width == 0 && old.active.try_get(i)? {
+            return Option::None;
+        }
+        width = width +% sort.width;
+    }
+    // The shared false wire needs one input even for a closed formula.
+    Option::Some(if width == 0 { 1 } else { width })
+}
+
+fn variables(inout ctx: Context, in old: Conditions, post: bool) -> Option[TermList] {
+    let mut columns = term_list();
+    for i in 0..old.columns.len() {
+        let sort = old.columns.try_get(i)?;
+        let value = if sort.width == 0 || (!post && !incoming(i)) {
+            term(KIND_UNSIGNED, sink ChunkSeq::new[u64](), truth(in ctx))
+        } else {
+            fresh(inout ctx, kind(sort), sort.width)?
+        };
+        list_push(inout columns, in value);
+    }
+    Option::Some(columns)
+}
+
+// The search chooses all input bits, including those outside the proof
+// cone. Prefer small concrete arguments. Clear the high bits first, or
+// set them toward -1 if the sign must stay negative. Replay the original
+// circuit on every change. An exhausted simplification budget only affects
+// the presentation of a counterexample, never its validity.
+fn simplify(
+    in ctx: Context,
+    in columns: TermList,
+    count: u64,
+    root: u64,
+    in candidate: Slice[u64],
+) -> Option[ChunkSeq[u64]] {
+    let mut bits = replay_word_model(in ctx.g, root, in candidate)?;
+    let mut budget = DEFAULT_PROOF_BUDGET;
+    let cost = ctx.g.inputs +% ctx.g.left.len();
+    let mut base = 0;
+    for i in 0..count {
+        let value = list_get(in columns, i)?;
+        let mut left = value.bits.len();
+        let mut target = 0u64;
+        while left > 0 && budget >= cost {
+            left = left -% 1;
+            let index = base +% left;
+            let bit = bits.try_get(index)?;
+            if bit != target {
+                budget = budget -% cost;
+                let _ = bits.try_set(index, target);
+                if let Option::Some(smaller) = replay_word_model(
+                    in ctx.g,
+                    root,
+                    in bits.as_slice(),
+                ) {
+                    bits = smaller;
+                } else {
+                    let _ = bits.try_set(index, bit);
+                }
+            }
+            if left +% 1 == value.bits.len() && value.kind == KIND_SIGNED {
+                target = bits.try_get(index)?;
+            }
+        }
+        base = base +% value.bits.len();
+    }
+    Option::Some(bits)
+}
+
+fn model(
+    in ctx: Context,
+    in columns: TermList,
+    in old: Conditions,
+    post: bool,
+    root: u64,
+    in candidate: Slice[u64],
+) -> Option[Assignment] {
+    let bits = simplify(in ctx, in columns, old.columns.len(), root, in candidate)?;
+    let mut values = ChunkSeq::new[Int]();
+    for i in 0..old.columns.len() {
+        let column = list_get(in columns, i)?;
+        let mut value = zero();
+        let mut left = column.bits.len();
+        while left > 0 {
+            let sign = left == column.bits.len() && column.kind == KIND_SIGNED;
+            left = left -% 1;
+            let wire = column.bits.try_get(left)?;
+            value = add(in value, in value);
+            if concrete_wire(in bits, wire)? != 0 {
+                value = add(in value, in from_i64(if sign { -1 } else { 1 }));
+            }
+        }
+        values.push(sink value);
+    }
+    Option::Some(assignment(in old, in values.as_slice(), post))
+}
+
+fn obligation(in old: Conditions, in new: Conditions, post: bool) -> Option[Verdict] {
+    let width = input_width(in old, post)?;
+    let mut ctx = context(width)?;
+    let columns = variables(inout ctx, in old, post)?;
+    let mut premises = predicate(
+        inout ctx,
+        in columns,
+        in old.inputs.as_slice(),
+        in old.pre_words.as_slice(),
+    )?;
+    let goal = if post {
+        let effects = predicate(
+            inout ctx,
+            in columns,
+            in new.outputs.as_slice(),
+            in new.post_words.as_slice(),
+        )?;
+        premises = lit_and(inout ctx, premises, effects)?;
+        predicate(inout ctx, in columns, in old.outputs.as_slice(), in old.post_words.as_slice())?
+    } else {
+        predicate(inout ctx, in columns, in new.inputs.as_slice(), in new.pre_words.as_slice())?
+    };
+    let root = lit_and(inout ctx, premises, opposite(goal))?;
+    if ctx.g.left.len() > MAX_QUERY_GATES {
+        return Option::None;
+    }
+    let budget = if ctx.products {
+        PRODUCT_PROOF_BUDGET
+    } else {
+        DEFAULT_PROOF_BUDGET
+    };
+    let query = checked_query(in ctx.g, root, budget)?;
+    let result = solve_query(in query, budget, 0);
+    if result.status == UNSAT {
+        return Option::Some(Verdict::RefinementPreserved);
+    }
+    if result.status == SAT {
+        let witness = model(in ctx, in columns, in old, post, root, in result.model.as_slice())?;
+        return Option::Some(Verdict::RefinementCounterexample(witness));
+    }
+    Option::None
+}
+
+pub fn prove_words(in old: Conditions, in new: Conditions, post: bool) -> Verdict {
+    match obligation(in old, in new, post) {
+        Option::Some(verdict) => verdict,
+        Option::None => Verdict::RefinementUnresolved,
+    }
+}

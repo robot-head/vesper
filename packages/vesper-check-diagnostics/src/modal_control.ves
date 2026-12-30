@@ -16,14 +16,14 @@ use @vesper/ast::{
 };
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::u64_at;
-use @vesper/front::parse::{MODE_CONTENDED_BIT, MODE_LIFO_BIT};
+use @vesper/front::parse::{MODE_CONTENDED_BIT, MODE_LIFO_BIT, MODE_LINEAR_BIT};
 use self::gate_diagnostic::GateReason;
 use self::ghost::marked;
 use self::ghost_purity::runtime_ghost_call;
 use self::index_check::valid_type;
 use self::modal_builtins::{caller_generic, definitely_contended};
-use self::modal_flow::visit;
-use self::modal_patterns::{PAT_BIND, pattern};
+use self::modal_flow::visit_expected;
+use self::modal_patterns::{PAT_BIND, drops_linear, pattern};
 use self::modal_resolve::bound_fn;
 use self::modal_rows::{binding_alias, end_locals, record_alias};
 use self::modal_signatures::typed_contract;
@@ -35,7 +35,14 @@ use self::unknown_types::stmt_node;
 
 const STMT_LET: u8 = 1;
 
-pub fn block(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: bool) -> Value {
+pub fn block(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    e: ExprNode,
+    ghost: bool,
+    expected: Option[u32],
+) -> Value {
     let mark = s.locals.len();
     for i in 0..list_len(in a, e.a) {
         let st = stmt_node(in a, list_at(in a, e.a, i));
@@ -64,7 +71,15 @@ pub fn block(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: 
             s.ghost_call_start = c.start;
             s.ghost_call_end = c.end;
         }
-        let mut v = visit(in a, in g, inout s, st.value, proof && !runs, TyPass::Sink);
+        let mut v = visit_expected(
+            in a,
+            in g,
+            inout s,
+            st.value,
+            proof && !runs,
+            TyPass::Sink,
+            Option::Some(st.ty),
+        );
         s.ghost_call_start = saved_start;
         s.ghost_call_end = saved_end;
         s.closed_ghost = outer;
@@ -122,16 +137,33 @@ pub fn block(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, e: ExprNode, ghost: 
             if !st.mutable && pat_at(in a, st.pat).kind == PAT_BIND && init.kind == EX_NAME {
                 alias = binding_alias(in s.locals, init.a, v.callable);
             }
+            if !proof
+                && (v.bits & MODE_LINEAR_BIT) != 0
+                && drops_linear(in a, in g, in s, st.pat, st.value, v.ty)
+            {
+                fail(inout s, GateReason::Unconsumed, expr_at(in a, st.value));
+            }
             pattern(in a, in g, inout s, st.pat, v, proof);
             record_alias(inout s.locals, at, alias, none());
         } else if (v.bits & MODE_LIFO_BIT) != 0 {
             fail(inout s, GateReason::Lifo, expr_at(in a, st.value));
+        } else if !proof && (v.bits & MODE_LINEAR_BIT) != 0 {
+            // A statement drops its value.
+            fail(inout s, GateReason::Unconsumed, expr_at(in a, st.value));
         }
     }
     let v = if s.returned {
         plain(0)
     } else {
-        visit(in a, in g, inout s, e.b, ghost || e.b == s.ghost_tail, TyPass::Sink)
+        visit_expected(
+            in a,
+            in g,
+            inout s,
+            e.b,
+            ghost || e.b == s.ghost_tail,
+            TyPass::Sink,
+            expected,
+        )
     };
     if !s.stack.is_empty() && u64_at(in s.stack, s.stack.len() -% 1) >= mark {
         fail(inout s, GateReason::Lifo, e);

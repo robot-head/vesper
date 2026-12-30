@@ -137,6 +137,7 @@ use @vesper/flux-wire::kafka_api::{
     resp_create_topic,
     resp_delete_records,
     resp_fetch,
+    resp_fetch_throttle,
     resp_header,
     resp_list_offsets,
     resp_offset_fetch,
@@ -198,7 +199,8 @@ pub copy enum ChannelError {
 
 pub struct Channel {
     socket: Socket,
-    owned_fd: i32,
+    // The descriptor the channel closes; none when its socket owns it.
+    owned_fd: Option[i32],
     client: TlsClient,
     negotiated: bool,
     correlation: i64,
@@ -207,13 +209,14 @@ pub struct Channel {
     plain: bool,
 }
 
-fn flush(inout channel.{client.outgoing, socket}: Channel) eff [Ffi[PulseSys], Fail[SocketError]] {
+fn flush(inout channel.{client.outgoing, socket}: Channel)
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Fail[SocketError]] {
     let records = tls_drain(inout channel.client);
     socket_write(inout channel.socket, in records.as_slice());
 }
 
 fn receive(inout channel.{client, plain, socket}: Channel) -> ChunkSeq[u8]
-    eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
     if channel.plain {
         return socket_read(inout channel.socket, READ_CHUNK);
     }
@@ -228,7 +231,7 @@ fn receive(inout channel.{client, plain, socket}: Channel) -> ChunkSeq[u8]
 }
 
 fn handshake(inout channel.{client, plain, socket}: Channel)
-    eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
     flush(inout channel);
     loop {
         if tls_connected(in channel.client) {
@@ -245,7 +248,8 @@ fn exchange(
     inout channel.{client, plain, socket}: Channel,
     in request: Slice[u8],
     max_response: u64,
-) -> ChunkSeq[u8] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
+) -> ChunkSeq[u8]
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[TlsError], Fail[SocketError]] {
     let correlation = kafka_request_id(in request);
     if channel.plain {
         socket_write(inout channel.socket, in request);
@@ -293,9 +297,9 @@ fn retire(inout channel: Channel, notify: bool) eff [Ffi[PulseSys], Ffi[FluxTcp]
         };
     }
     socket_close(inout channel.socket);
-    if channel.owned_fd != BORROWED {
-        let _ = tcp_close(channel.owned_fd);
-        channel.owned_fd = BORROWED;
+    if let Option::Some(fd) = channel.owned_fd {
+        let _ = tcp_close(fd);
+        channel.owned_fd = Option::None;
     }
 }
 
@@ -322,7 +326,6 @@ const IPV6_BYTES: u64 = 16;
 const SECOND_WORD: u64 = 4;
 const THIRD_WORD: u64 = 8;
 const FOURTH_WORD: u64 = 12;
-const BORROWED: i32 = -1;
 
 // The resolver supplies address octets separately from the TLS server name.
 // Unlike channel_open, this entry owns its descriptor until retirement.
@@ -505,7 +508,7 @@ fn secure_socket_policy(
             Fail::raise(error)
         },
     };
-    channel.owned_fd = fd;
+    channel.owned_fd = Option::Some(fd);
     channel
 }
 
@@ -619,7 +622,7 @@ pub fn channel_connect_plain(
     let channel = Channel {
         socket,
         client: tls_idle(),
-        owned_fd: fd,
+        owned_fd: Option::Some(fd),
         negotiated: false,
         correlation: 0,
         versions: ChunkSeq::new[i64](),
@@ -699,7 +702,7 @@ pub fn stream_attach(
     in alpn: Slice[u8],
     in pinned_der: Slice[u8],
     in pinned_public: Slice[u8],
-) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
     let mut unused = trust_store_new(false);
     attach_policy(
         fd,
@@ -722,7 +725,7 @@ fn attach_policy(
     in pinned_public: Slice[u8],
     inout trust: TrustStore,
     now: Option[u64],
-) -> Channel eff [Ffi[PulseSys], Ffi[Crypto], Fail[ChannelError]] {
+) -> Channel eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
     let mut socket = handle Fail[SocketError] in {
         socket_attach(fd, timeout_ms)
     } with {
@@ -748,7 +751,7 @@ fn attach_policy(
     Channel {
         socket,
         client,
-        owned_fd: BORROWED,
+        owned_fd: Option::None,
         negotiated: false,
         correlation: 0,
         versions: ChunkSeq::new[i64](),
@@ -1118,7 +1121,6 @@ pub fn channel_fetch(
 }
 
 const INIT_PRODUCER_VERSION: i64 = 1;
-const GROUP_REGISTRATION: i64 = -1;
 
 // The producer operations without a channel, for a caller that routes and
 // retries the requests itself. A request frame is empty when the
@@ -1158,10 +1160,10 @@ pub fn transaction_add_offsets(
 pub fn transaction_registered(
     inout producer: Producer,
     in name: Slice[u8],
-    key: i64,
+    partition: Option[i64],
     in reply: Slice[u8],
 ) eff [Fail[KwErr]] {
-    producer_registered(inout producer, in name, key, in reply);
+    producer_registered(inout producer, in name, partition, in reply);
 }
 
 pub fn transaction_deliver(
@@ -1179,7 +1181,7 @@ pub fn transaction_ack(
     inout producer.{fenced}: Producer,
     in reply: Slice[u8],
     partition: i64,
-) -> i64 eff [Fail[KwErr]] {
+) -> Option[i64] eff [Fail[KwErr]] {
     producer_ack(inout producer, in reply, partition)
 }
 
@@ -1284,7 +1286,12 @@ pub fn channel_register_partition(
         );
         if frame.try_get(0) != Option::None {
             let reply = channel_request(inout channel, in frame.as_slice(), max_response);
-            producer_registered(inout producer, in topic, partition, in reply.as_slice());
+            producer_registered(
+                inout producer,
+                in topic,
+                Option::Some(partition),
+                in reply.as_slice(),
+            );
         }
     } with {
         return value => value,
@@ -1308,7 +1315,7 @@ pub fn channel_register_offsets(
         );
         if frame.try_get(0) != Option::None {
             let reply = channel_request(inout channel, in frame.as_slice(), max_response);
-            producer_registered(inout producer, in group, GROUP_REGISTRATION, in reply.as_slice());
+            producer_registered(inout producer, in group, Option::None, in reply.as_slice());
         }
     } with {
         return value => value,
@@ -1324,7 +1331,7 @@ pub fn channel_deliver(
     in batch: Slice[u8],
     in cid: Slice[u8],
     max_response: u64,
-) -> i64 eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
+) -> Option[i64] eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[ChannelError]] {
     handle Fail[KwErr] in {
         let frame = producer_deliver(
             in producer,
@@ -2019,7 +2026,8 @@ fn drive_transport(
     op: Operation,
     in request: Slice[u8],
     max_response: u64,
-) -> Result[ChunkSeq[u8], ChannelError] eff [Ffi[PulseSys], Ffi[Crypto], Fail[TlsError]] {
+) -> Result[ChunkSeq[u8], ChannelError]
+    eff [Ffi[PulseSys], Ffi[FluxTcp], Ffi[Crypto], Fail[TlsError]] {
     handle Fail[SocketError] in {
         if op == Operation::ChannelHandshake {
             if !channel.plain {
@@ -2413,20 +2421,36 @@ fn one_group_join(
         in group.as_slice(),
         node,
     );
-    handle Fail[KwErr] in {
-        let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
-        let reply = coordinator_exchange(
-            inout cluster,
-            inout routes,
-            GROUP_COORDINATOR,
-            in group.as_slice(),
-            node,
-            in frame.as_slice(),
-        );
-        group_join_reply(inout member, in reply.as_slice())
+    let joined: Result[bool, ChannelError] = handle Fail[ChannelError] in {
+        handle Fail[KwErr] in {
+            let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
+            let reply = coordinator_exchange(
+                inout cluster,
+                inout routes,
+                GROUP_COORDINATOR,
+                in group.as_slice(),
+                node,
+                in frame.as_slice(),
+            );
+            group_join_reply(inout member, in reply.as_slice())
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+        }
     } with {
-        return value => value,
-        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    // Only the join may wait for the whole rebalance. A failed exchange has
+    // closed the link, and the next one dials with the request timeout.
+    let at = cluster_link(in cluster, node);
+    let request_timeout = cluster.timeout_ms;
+    if let Option::Some(link) = cluster.links.try_get_mut(at) {
+        channel_set_timeout(inout link.channel, request_timeout);
+    }
+    match joined {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(error),
     }
 }
 
@@ -2877,7 +2901,6 @@ pub fn refusal_new() -> Refusal {
 const UNKNOWN_TOPIC_OR_PARTITION: i64 = 3;
 const DUPLICATE_SEQUENCE_NUMBER: i64 = 46;
 // The base offset of a batch the broker already had.
-const DUPLICATE_OFFSET: i64 = -1;
 const PRODUCE_VERSION: i64 = 8;
 const TXN_OFFSET_COMMIT_VERSION: i64 = 3;
 // How much longer than the rebalance timeout a group join may block.
@@ -3178,22 +3201,25 @@ fn check_fetch(in body: Slice[u8], partition: i64) eff [Fail[KwErr]] {
 }
 
 // The base offset a Produce reply gives the batch.
-fn produced_offset(in body: Slice[u8], partition: i64, inout refusal.{message}: Refusal) -> i64
-    eff [Fail[KwErr], Fail[ChannelError]] {
+fn produced_offset(
+    in body: Slice[u8],
+    partition: i64,
+    inout refusal.{message}: Refusal,
+) -> Option[i64] eff [Fail[KwErr], Fail[ChannelError]] {
     let words = resp_produce(in body, partition);
     if words.try_get(PRODUCE_FOUND).unwrap_or(0) == 0 {
         Fail::raise(ChannelError::ChannelReply { error: KwErr::WireProtocol(PRODUCE_RESPONSE) });
     }
     let code = words.try_get(PRODUCE_CODE).unwrap_or(0);
     if code == DUPLICATE_SEQUENCE_NUMBER {
-        return DUPLICATE_OFFSET;
+        return Option::None;
     }
     if code != 0 {
         let at = wrapping_u64(words.try_get(PRODUCE_MESSAGE_AT).unwrap_or(0));
         let len = words.try_get(PRODUCE_MESSAGE_LEN).unwrap_or(0);
         refused(inout refusal, KwErr::BrokerCode { code, at, len }, in body);
     }
-    words.try_get(PRODUCE_BASE_OFFSET).unwrap_or(0)
+    Option::Some(words.try_get(PRODUCE_BASE_OFFSET).unwrap_or(0))
 }
 
 fn one_reachable(inout cluster: Cluster, inout routes: Client) eff [ClusterEff] {
@@ -3585,7 +3611,8 @@ fn fetched(in body: Slice[u8], partition: i64, max_decoded: u64, committed: bool
 }
 
 // The records of `partition` from `offset`, at most `max_bytes` of reply and
-// `max_decoded` bytes of decompressed batch.
+// about `max_decoded` bytes of decoded records; the reply's later batches are
+// left for the next fetch.
 pub fn cluster_fetch(
     inout cluster: Cluster,
     inout routes: Client,
@@ -3617,8 +3644,27 @@ pub fn cluster_fetch(
             raise(error, _) => Result::Err(error),
         };
         match result {
-            Result::Ok(body) =>
-                return fetched(in body.as_slice(), partition, max_decoded, committed),
+            Result::Ok(body) => {
+                // A throttled reply holds nothing: ask again once its time has
+                // passed, within `retry_ms`.
+                let spent = now_ms() -% start;
+                match resp_fetch_throttle(in body.as_slice()) {
+                    Option::Some(wait) if spent < retry_ms => {
+                        let left = retry_ms -% spent;
+                        let slept: Result[(), SocketError] = handle Fail[SocketError] in {
+                            tcp_sleep_ms(if wait < left { wait } else { left })
+                        } with {
+                            return value => Result::Ok(value),
+                            raise(error, _) => Result::Err(error),
+                        };
+                        match slept {
+                            Result::Ok(_) => (),
+                            Result::Err(error) => Fail::raise(lifted(error)),
+                        }
+                    },
+                    _ => return fetched(in body.as_slice(), partition, max_decoded, committed),
+                }
+            },
             Result::Err(failure) => {
                 delay = cluster_backoff(
                     inout cluster,
@@ -3642,7 +3688,7 @@ fn one_produce(
     in txn: Slice[u8],
     in batch: Slice[u8],
     inout refusal: Refusal,
-) -> i64 eff [ClusterEff] {
+) -> Option[i64] eff [ClusterEff] {
     let node = cluster_leader(inout cluster, inout routes, in topic, partition, inout refusal);
     let corr = cluster_next_id(inout cluster, inout routes, node);
     handle Fail[KwErr] in {
@@ -3676,11 +3722,11 @@ pub fn cluster_produce(
     in batch: Slice[u8],
     inout refusal: Refusal,
     retry_ms: u64,
-) -> i64 eff [ClusterEff] {
+) -> Option[i64] eff [ClusterEff] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
-        let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
+        let result: Result[Option[i64], ChannelError] = handle Fail[ChannelError] in {
             one_produce(
                 inout cluster,
                 inout routes,
@@ -3950,7 +3996,7 @@ fn one_register_partition(
             node,
             in request.as_slice(),
         );
-        producer_registered(inout producer, in topic, partition, in body.as_slice())
+        producer_registered(inout producer, in topic, Option::Some(partition), in body.as_slice())
     } with {
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
@@ -4050,7 +4096,7 @@ fn one_register_offsets(
             node,
             in request.as_slice(),
         );
-        producer_registered(inout producer, in group, GROUP_REGISTRATION, in body.as_slice())
+        producer_registered(inout producer, in group, Option::None, in body.as_slice())
     } with {
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
@@ -4315,7 +4361,7 @@ fn one_deliver(
     inout producer: Producer,
     in batch: Slice[u8],
     inout refusal: Refusal,
-) -> i64 eff [ClusterEff] {
+) -> Option[i64] eff [ClusterEff] {
     let node = cluster_leader(inout cluster, inout routes, in topic, partition, inout refusal);
     let corr = cluster_next_id(inout cluster, inout routes, node);
     handle Fail[KwErr] in {
@@ -4328,7 +4374,7 @@ fn one_deliver(
             in batch,
         );
         let body = cluster_exchange(inout cluster, inout routes, node, in request.as_slice());
-        let answer: Result[i64, KwErr] = handle Fail[KwErr] in {
+        let answer: Result[Option[i64], KwErr] = handle Fail[KwErr] in {
             producer_ack(inout producer, in body.as_slice(), partition)
         } with {
             return value => Result::Ok(value),
@@ -4338,7 +4384,7 @@ fn one_deliver(
             Result::Ok(value) => value,
             Result::Err(error) => {
                 refused(inout refusal, error, in body.as_slice());
-                0
+                Option::None
             },
         }
     } with {
@@ -4357,11 +4403,11 @@ pub fn cluster_deliver(
     in batch: Slice[u8],
     inout refusal: Refusal,
     retry_ms: u64,
-) -> i64 eff [ClusterEff] {
+) -> Option[i64] eff [ClusterEff] {
     let start = now_ms();
     let mut delay: u64 = 0;
     loop {
-        let result: Result[i64, ChannelError] = handle Fail[ChannelError] in {
+        let result: Result[Option[i64], ChannelError] = handle Fail[ChannelError] in {
             one_deliver(
                 inout cluster,
                 inout routes,

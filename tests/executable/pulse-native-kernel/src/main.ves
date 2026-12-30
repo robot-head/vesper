@@ -20,6 +20,7 @@ use @vesper/pulse-native::{
     NativeRuntime,
     NoReaper,
     OP_READ,
+    OP_YIELD,
     kernel_driver,
     kernel_driver_close,
     runtime_cancel,
@@ -29,6 +30,7 @@ use @vesper/pulse-native::{
     runtime_completed_data,
     runtime_drain,
     runtime_new,
+    runtime_queued_count,
     runtime_record,
     runtime_record_count,
     runtime_spawn,
@@ -41,10 +43,20 @@ const READ: u64 = 8;
 const PARKING_EFFECT: u32 = 7;
 /// Added to a failed check's number for each driver kind tried before.
 const KIND_STRIDE: u64 = 100;
+@allow(adhoc_sentinel_protocol, reason = "a code the program reports")
 const NO_DRIVER: u64 = 98;
 const ENTRIES: u32 = 8;
 const BUDGET: u64 = 64;
 const TICKS: u64 = 4;
+/// How often the yielding fiber goes back to the queue.
+const YIELDS: u64 = 4000;
+/// The reads that wait in the queue while the yielding fiber runs.
+const READERS: u64 = 64;
+/// Far more than the queue holds when it drops what it has taken, and far
+/// fewer than one entry for each yield.
+const QUEUE_BOUND: u64 = 512;
+/// Enough ticks for every yield and every read.
+const BUSY_TICKS: u64 = 8000;
 
 const PIPED: Str = "abc";
 /// What the regular file holds.
@@ -220,6 +232,88 @@ fn checks(kind: DriverKind) -> u64
     0
 }
 
+/// A fiber that is always ready to run again.
+fn yielder(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    for _n in 0..YIELDS {
+        let _ = entry_park(ctx, 0, OP_YIELD, 0, 0);
+    }
+    EXIT_COMPLETE
+}
+
+/// Reads of `file` beside a fiber that keeps the queue from ever emptying: the
+/// queue stays bounded and every read keeps its own bytes.
+fn busy_queue(kind: DriverKind, file: u64) -> u64
+    eff [Ffi[KernelHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
+    let selection = match select_open(ENTRIES, Preference::Only(kind)) {
+        Result::Ok(selection) => selection,
+        Result::Err(_why) => {
+            return 13;
+        }
+    };
+    let DriverSelection { driver: any, kind: _kind, skipped: _skipped } = selection;
+    let mut driver = kernel_driver(sink any);
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => {
+            return 13;
+        }
+    };
+    let mut effects = ChunkSeq::new[u32]();
+    effects.push(PARKING_EFFECT);
+    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let address = address_of(yielder);
+    let busy = fiber_create(inout rt.fibers, address, 0, evidence, 0, FRAME, 0);
+    let _ = evidence_free(inout rt.fibers, evidence);
+    let _ = runtime_spawn(inout rt, busy, Option::None);
+    for _n in 0..READERS {
+        let fiber = reader(inout rt);
+        let _ = runtime_spawn(inout rt, fiber, Option::Some(file));
+    }
+    let mut reaper = NoReaper {};
+    let mut longest = 0u64;
+    for _n in 0..BUSY_TICKS {
+        if runtime_record_count(in rt) > READERS {
+            break;
+        }
+        match runtime_tick(inout rt, inout driver, inout reaper, true) {
+            Result::Ok(_ran) => {}
+            Result::Err(_errno) => {
+                return 14;
+            }
+        }
+        if runtime_queued_count(in rt) > longest {
+            longest = runtime_queued_count(in rt);
+        }
+    }
+    let data = DATA.as_bytes();
+    let ended = runtime_record_count(in rt) == READERS +% 1
+        && runtime_completed_count(in rt) == READERS +% 1;
+    let mut read = 0u64;
+    for i in 0..runtime_completed_count(in rt) {
+        if let Option::Some(done) = runtime_completed(in rt, i) {
+            let bytes = runtime_completed_data(in rt, i);
+            if done.result == READ
+                && bytes.try_get(0) == data.try_get(0)
+                && bytes.try_get(1) == data.try_get(1)
+            {
+                read +%= 1;
+            }
+        }
+    }
+    let kept = ended && read == READERS;
+    runtime_close(sink rt);
+    if kernel_driver_close(sink driver) != 0 {
+        return 12;
+    }
+    if !kept {
+        return 15;
+    }
+    if longest > QUEUE_BOUND {
+        return 16;
+    }
+    0
+}
+
 /// Check each driver the host's kernel offers: 0, the number of the first check
 /// that failed plus 100 for every kind before it, or `NO_DRIVER`.
 fn every_kind() -> u64
@@ -240,7 +334,13 @@ fn every_kind() -> u64
     for i in 0..kinds.len() {
         let kind = kinds.try_get(i).unwrap_or(DriverKind::Iocp);
         if driver_kind_compiled(kind) {
-            let failed = checks(kind);
+            let mut failed = checks(kind);
+            if failed == 0 {
+                let data = DATA.as_bytes();
+                let file = data_file(in data);
+                failed = busy_queue(kind, file);
+                close_file(file);
+            }
             if failed != 0 {
                 return failed +% KIND_STRIDE *% i;
             }

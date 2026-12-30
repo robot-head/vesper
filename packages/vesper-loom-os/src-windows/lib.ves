@@ -309,18 +309,18 @@ fn socket_of(fd: i32) -> u64 {
     widen_u64(wrapping_u32(fd))
 }
 
-// A TCP socket of `family`: its descriptor, or -1 with `err` set.
-pub fn socket_open(family: i32, inout err: u32) -> i32 eff [Ffi[StdFs], Ffi[FetchSys]] {
+// A TCP socket of `family`: its descriptor, or none with `err` set.
+pub fn socket_open(family: i32, inout err: u32) -> Option[i32] eff [Ffi[StdFs], Ffi[FetchSys]] {
     start_winsock();
     let handle = match socket(family, SOCK_STREAM, 0) {
         Result::Ok(handle) => handle,
         Result::Err(error) => {
             err = code_of(error);
-            return -1;
+            return Option::None;
         },
     };
     if handle == INVALID_SOCKET {
-        return -1;
+        return Option::None;
     }
     let mut non_blocking: u32 = 1;
     match ioctl_socket(handle, FIONBIO, inout non_blocking) {
@@ -328,11 +328,11 @@ pub fn socket_open(family: i32, inout err: u32) -> i32 eff [Ffi[StdFs], Ffi[Fetc
         Result::Err(error) => {
             let _ = closesocket(handle);
             err = code_of(error);
-            return -1;
+            return Option::None;
         },
     }
     err = 0;
-    wrapping_i32(handle)
+    Option::Some(wrapping_i32(handle))
 }
 
 // Start connecting to `address`: `CONNECT_DONE`, `CONNECT_PENDING` (wait to
@@ -352,19 +352,20 @@ pub fn socket_connect(fd: i32, in address: Slice[u8], inout err: u32) -> u32 eff
     }
 }
 
-// Wait to write (or read) on `fd` for `millis`: more than 0 when ready, 0 on
-// a timeout, -1 with `err` set.
-pub fn socket_wait(fd: i32, write: bool, millis: i32, inout err: u32) -> i32 eff [Ffi[FetchSys]] {
+// Wait to write (or read) on `fd` for `millis`: whether it is ready before the
+// timeout, or none with `err` set.
+pub fn socket_wait(fd: i32, write: bool, millis: i32, inout err: u32) -> Option[bool]
+    eff [Ffi[FetchSys]] {
     let events = if write { POLLOUT } else { POLLIN };
     let mut entry = FetchPoll {
         fd: socket_of(fd),
         events: widen_u64(wrapping_u32(widen_i32(events))),
     };
     match poll(inout entry, 1, millis) {
-        Result::Ok(r) => r,
+        Result::Ok(r) => Option::Some(r > 0),
         Result::Err(error) => {
             err = code_of(error);
-            -1
+            Option::None
         },
     }
 }
@@ -383,24 +384,25 @@ pub fn socket_error(fd: i32, inout err: u32) -> u32 eff [Ffi[FetchSys]] {
     }
 }
 
-// The bytes sent, or -1 with `err` set.
-pub fn socket_send(fd: i32, in data: Slice[u8], inout err: u32) -> i64 eff [Ffi[FetchSys]] {
+// The bytes sent, or none with `err` set.
+pub fn socket_send(fd: i32, in data: Slice[u8], inout err: u32) -> Option[u64] eff [Ffi[FetchSys]] {
     match send(socket_of(fd), in data, 0) {
-        Result::Ok(n) => widen_i64(n),
+        Result::Ok(n) => Option::Some(wrapping_u64(widen_i64(n))),
         Result::Err(error) => {
             err = code_of(error);
-            -1
+            Option::None
         },
     }
 }
 
-// The bytes received into `buf` (0 at end of stream), or -1 with `err` set.
-pub fn socket_recv(fd: i32, inout buf: ChunkSeq[u8], inout err: u32) -> i64 eff [Ffi[FetchSys]] {
+// The bytes received into `buf` (0 at end of stream), or none with `err` set.
+pub fn socket_recv(fd: i32, inout buf: ChunkSeq[u8], inout err: u32) -> Option[u64]
+    eff [Ffi[FetchSys]] {
     match recv(socket_of(fd), inout buf.as_slice_mut(), 0) {
-        Result::Ok(n) => widen_i64(n),
+        Result::Ok(n) => Option::Some(wrapping_u64(widen_i64(n))),
         Result::Err(error) => {
             err = code_of(error);
-            -1
+            Option::None
         },
     }
 }
@@ -675,12 +677,32 @@ fn whole_file() -> Overlapped {
     Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: 0 }
 }
 
+// Take the exclusive lock of the open file `fd`, waiting for whoever holds it:
+// `LOCK_TAKEN`, or `LOCK_FAILED` with `err` set to the error word.
+pub fn lock_exclusive_waiting(fd: i32, inout err: u64) -> u32 eff [Ffi[TufSys]] {
+    let mut overlapped = whole_file();
+    match lock_file(
+        socket_of(fd),
+        LOCKFILE_EXCLUSIVE_LOCK,
+        0,
+        LOCK_ALL_BYTES,
+        LOCK_ALL_BYTES,
+        inout overlapped,
+    ) {
+        Result::Ok(_) => LOCK_TAKEN,
+        Result::Err(error) => {
+            err = os_error_word(code_of(error));
+            LOCK_FAILED
+        },
+    }
+}
+
 // Take the exclusive lock of the open file `fd` without waiting: `LOCK_TAKEN`,
 // `LOCK_HELD` by another, or `LOCK_FAILED` with `err` set to the error word.
-pub fn lock_exclusive(fd: i32, inout err: u64) -> u32 eff [Ffi[TufSys]] {
+pub fn lock_exclusive(fd: u64, inout err: u64) -> u32 eff [Ffi[TufSys]] {
     let mut overlapped = whole_file();
     let flags = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
-    match lock_file(socket_of(fd), flags, 0, LOCK_ALL_BYTES, LOCK_ALL_BYTES, inout overlapped) {
+    match lock_file(fd, flags, 0, LOCK_ALL_BYTES, LOCK_ALL_BYTES, inout overlapped) {
         Result::Ok(_) => LOCK_TAKEN,
         Result::Err(error) => {
             let code = code_of(error);
@@ -694,13 +716,13 @@ pub fn lock_exclusive(fd: i32, inout err: u64) -> u32 eff [Ffi[TufSys]] {
     }
 }
 
-pub fn unlock(fd: i32) eff [Ffi[TufSys]] {
+pub fn unlock(fd: u64) eff [Ffi[TufSys]] {
     let mut overlapped = whole_file();
-    let _ = unlock_file(socket_of(fd), 0, LOCK_ALL_BYTES, LOCK_ALL_BYTES, inout overlapped);
+    let _ = unlock_file(fd, 0, LOCK_ALL_BYTES, LOCK_ALL_BYTES, inout overlapped);
 }
 
 // Every file is the current user's: see the top of this file.
-pub fn file_owner(fd: i32, inout err: u64) -> u64 eff [Ffi[StdFs]] {
+pub fn file_owner(fd: u64, inout err: u64) -> u64 eff [Ffi[StdFs]] {
     err = 0;
     ONLY_USER
 }

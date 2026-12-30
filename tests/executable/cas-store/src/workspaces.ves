@@ -45,7 +45,15 @@ use self::support::{
     write_file,
 };
 use @vesper-std/env::var_bytes;
-use @vesper-std/fs::sys::{os_close, os_create_dir, os_file_id, os_open};
+use @vesper-std/fs::sys::{
+    MODE_READ,
+    invalid_fd,
+    os_close,
+    os_copy,
+    os_create_dir,
+    os_file_id,
+    os_open,
+};
 use @vesper/cas-fs::cfs_read_dir;
 use @vesper/cas-store::{
     store_ingest_dir,
@@ -232,7 +240,7 @@ fn same_tree(in a: Slice[u8], in b: Slice[u8]) -> bool eff [Ffi[StdFs]] {
             return false;
         },
     };
-    if entry_count(in b) != listing.ends.len() {
+    if entry_count(in b) != Option::Some(listing.ends.len()) {
         return false;
     }
     let mut start: u64 = 0;
@@ -266,18 +274,18 @@ fn same_tree(in a: Slice[u8], in b: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 // Whether two paths name different files.
 fn distinct_files(in a: Slice[u8], in b: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
-    let first = os_open(in a, 0, inout err);
-    let second = os_open(in b, 0, inout err);
+    let first = os_open(in a, MODE_READ, inout err);
+    let second = os_open(in b, MODE_READ, inout err);
     let mut distinct = false;
-    if first >= 0 && second >= 0 {
+    if first != invalid_fd() && second != invalid_fd() {
         let x = os_file_id(first, inout err);
         let y = os_file_id(second, inout err);
         distinct = x.dev != y.dev || x.ino != y.ino;
     }
-    if first >= 0 {
+    if first != invalid_fd() {
         os_close(first);
     }
-    if second >= 0 {
+    if second != invalid_fd() {
         os_close(second);
     }
     distinct
@@ -414,7 +422,7 @@ fn destinations(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[
     check(inout c, code(b) == E_DESTINATION_EXISTS, 444);
     check(inout c, code(d) == E_DESTINATION_EXISTS, 445);
     check(inout c, file_is(in file.as_slice(), in "keep me".as_bytes()), 446);
-    check(inout c, entry_count(in existing.as_slice()) == 0, 447);
+    check(inout c, entry_count(in existing.as_slice()) == Option::Some(0), 447);
     check(inout c, !exists(in nowhere.as_slice()), 448);
     let parent_of_dir = sub(in dir, in "..");
     let e = materialize(in s, copy_of(in tree.as_slice()), parent_of_dir, REFLINK_OR_COPY);
@@ -563,7 +571,7 @@ fn adversarial_trees(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]]
     let escaped = sub(in copy_of(in s.dir.as_slice()), in "escape");
     check(inout c, !exists(in escaped.as_slice()), 495);
     check(inout c, !exists(in "/abs".as_bytes()), 496);
-    check(inout c, entry_count(in parent.as_slice()) == 0, 497);
+    check(inout c, entry_count(in parent.as_slice()) == Option::Some(0), 497);
     discard(in s);
 }
 
@@ -612,6 +620,18 @@ fn special_inputs(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ff
     check(inout c, link_to(in outside.as_slice(), in secret_link.as_slice()), 509);
     let refused = store_put_file(in s.root.as_slice(), true, SOURCE, in secret_link.as_slice());
     check(inout c, code(refused) == E_UNSUPPORTED_TYPE && says(refused, in " is a symlink"), 510);
+    // A copy must refuse a destination link before it truncates or chmods the target.
+    let before = mode_of(in outside.as_slice());
+    let mut err: u64 = 0;
+    let n = os_copy(in inside.as_slice(), in secret_link.as_slice(), EXECUTABLE_MODE, inout err);
+    check(inout c, n == 0 && err != 0, 511);
+    check(inout c, file_is(in outside.as_slice(), in "secret".as_bytes()), 512);
+    check(inout c, mode_of(in outside.as_slice()) == before, 513);
+    let dest = sub(in s.dir, in "copy");
+    let copied = os_copy(in inside.as_slice(), in dest.as_slice(), EXECUTABLE_MODE, inout err);
+    check(inout c, copied == MANIFEST.len() && err == 0, 514);
+    check(inout c, file_is(in dest.as_slice(), in MANIFEST.as_bytes()), 515);
+    check(inout c, mode_of(in dest.as_slice()) == EXECUTABLE_MODE, 516);
     discard(in s);
 }
 
@@ -631,7 +651,7 @@ fn named_files(in s: Scratch, in name: Str, in first: Str, in second: Str) -> Ch
 // itself keeps only one of them, and then there is nothing to ask.
 fn folded(inout c: Checks, in s: Scratch, in dir: ChunkSeq[u8], collides: bool, mark: u64)
     eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
-    if entry_count(in dir.as_slice()) != 2 {
+    if entry_count(in dir.as_slice()) != Option::Some(2) {
         return;
     }
     let done = ingest(in s.root.as_slice(), dir);

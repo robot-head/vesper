@@ -4,7 +4,8 @@ use self::ascii::Ascii;
 //
 // The target is decoded exactly once. The path is split on literal `/`
 // before decoding, so `%2F` never makes a separator; encoded `/`, `\` and Ascii::Nul,
-// dot segments and empty interior segments are rejected; `+` is a space only
+// dot segments are rejected. A path may begin with one empty segment, as `//x`
+// does, and any other empty segment inside it is rejected; `+` is a space only
 // in the query. The result lists every decoded segment and query entry as
 // byte ranges, which the caller turns into `Segment`s and
 // `QueryEntry`s.
@@ -13,7 +14,6 @@ use self::ascii::Ascii;
 // 'a' - 10 and 'A' - 10: subtracting them gives a hex letter's value.
 const LOWER_HEX_OFFSET: u8 = 87;
 // The value end of a query entry without `=`.
-const ABSENT: u64 = 18446744073709551615;
 // `+`, a space in the query.
 const PLUS: u8 = 43;
 const UPPER_HEX_OFFSET: u8 = 55;
@@ -27,6 +27,10 @@ pub copy enum Utf8Policy {
     Require,
     AllowBytes,
 }
+
+// The layout of the first word of a query entry in `ParsedTarget::ends`.
+pub const KEY_END_SHIFT: u64 = 1;
+pub const KEY_HAS_VALUE: u64 = 1;
 
 pub copy struct TargetLimits {
     max_target_bytes: u64,
@@ -55,8 +59,10 @@ pub copy enum TargetError {
 // A decoded target in two buffers, so a parse allocates twice at most.
 // `bytes` holds the decoded segments, then each query entry's key and value.
 // `ends` holds the end offset in `bytes` of each of the `segments` segments,
-// then two words per query entry: its key's end and its value's end, or
-// `ABSENT` for an entry written without `=` (its value is then `None`).
+// then two words per query entry: its key's end and its value's end. The
+// first word holds the key's end shifted left by `KEY_END_SHIFT`, over the
+// `KEY_HAS_VALUE` bit of an entry written with `=`. Without that bit the value
+// is `None`, and its value's end is its key's end.
 pub struct ParsedTarget {
     asterisk: bool,
     trailing_slash: bool,
@@ -153,9 +159,6 @@ fn target_run(in t: Slice[u8]) -> Option[u64] {
 fn valid_origin(in t: Slice[u8]) -> bool {
     let n = t.len();
     if n == 0 || byte(in t, 0) != Ascii::Slash {
-        return false;
-    }
-    if n >= 2 && byte(in t, 1) == Ascii::Slash {
         return false;
     }
     let mut i: u64 = 0;
@@ -412,7 +415,7 @@ fn parse(in raw: Slice[u8], limits: TargetLimits) -> Result[ParsedTarget, Target
     }
     let segment_count = if rest_hi <= rest_lo {
         if trailing {
-            // Only `//`, which the grammar already rejects.
+            // `//`: an empty segment with nothing after it.
             return Result::Err(TargetError::EmptySegment);
         }
         0
@@ -452,7 +455,8 @@ fn parse(in raw: Slice[u8], limits: TargetLimits) -> Result[ParsedTarget, Target
         let mut at = rest_lo;
         loop {
             let end = find(in raw, at, rest_hi, Ascii::Slash);
-            if end == at {
+            // The first segment may be empty: the path begins `//`.
+            if end == at && at != rest_lo {
                 return Result::Err(TargetError::EmptySegment);
             }
             let start = t.bytes.len();
@@ -502,8 +506,9 @@ fn parse(in raw: Slice[u8], limits: TargetLimits) -> Result[ParsedTarget, Target
                 },
                 Option::None => (),
             }
-            t.ends.push(t.bytes.len());
+            let key_end = t.bytes.len();
             if eq < end {
+                t.ends.push((key_end << KEY_END_SHIFT) | KEY_HAS_VALUE);
                 match query_part(inout t.bytes, in raw, eq +% 1, end, utf8, query_plain) {
                     Option::Some(e) => {
                         return Result::Err(e);
@@ -512,7 +517,8 @@ fn parse(in raw: Slice[u8], limits: TargetLimits) -> Result[ParsedTarget, Target
                 }
                 t.ends.push(t.bytes.len());
             } else {
-                t.ends.push(ABSENT);
+                t.ends.push(key_end << KEY_END_SHIFT);
+                t.ends.push(key_end);
             }
             if end >= n {
                 break;

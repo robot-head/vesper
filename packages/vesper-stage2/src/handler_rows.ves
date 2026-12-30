@@ -25,8 +25,9 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{n32, return_vector, take_vector, u32_at, u64_at, w};
 use @vesper/check-data::world::World;
-use @vesper/place-ir-lower::ast::{Ast, Cl, Ef, Eop, Ex, FnR, Hd, hd_lit_tys};
+use @vesper/place-ir-lower::ast::{Ast, Cl, Ef, Eop, Ex, FnR, Hd, LOCAL_CALLABLE, hd_lit_tys};
 use @vesper/place-ir-lower::ops::owned_stream;
+use @vesper/place-ir-lower::specialize::function_bindings;
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use self::facts::children;
@@ -104,6 +105,9 @@ struct Hw {
     types: Types,
     args: ChunkSeq[u32],
     caps: ChunkSeq[Inst],
+    // Capabilities below this index are out of reach: an inferred closure
+    // body asks for its own.
+    cap_floor: u64,
     aliases: ChunkSeq[Alias],
     obs: ChunkSeq[Inst],
     frames: ChunkSeq[Frame],
@@ -119,6 +123,8 @@ struct Hw {
     pending: ChunkSeq[u64],
     text_a: ChunkSeq[u8],
     text_b: ChunkSeq[u8],
+    // The names the walked function's parameters and patterns bind.
+    bound: ChunkSeq[u32],
 }
 
 pub fn ex(in a: Ast, id: u64) -> Option[Ex] {
@@ -254,7 +260,7 @@ fn active_cap(in hw: Hw, req: Inst) -> u64 {
     }
     let typed = label == 0 && concrete(in hw, req);
     let mut first = NONE64;
-    for k in 0..hw.caps.len() {
+    for k in 0..(hw.caps.len() -% hw.cap_floor) {
         let ci = (hw.caps.len() -% 1) -% k;
         match hw.caps.try_get(ci) {
             Option::Some(c) => {
@@ -334,7 +340,7 @@ fn fail_of(inout hw.{args, fail}: Hw, ty: u32) -> Inst {
 }
 
 // The call vars recorded for the call at (s0, s1).
-fn call_vars(in rows: Slice[CallRow], in pairs: Slice[Pair], s0: u64, s1: u64) -> Vars {
+pub fn call_vars(in rows: Slice[CallRow], in pairs: Slice[Pair], s0: u64, s1: u64) -> Vars {
     let mut vars = vars_new();
     let mut lo: u64 = 0;
     let mut hi = rows.len();
@@ -398,7 +404,7 @@ fn cap_by_label(in hw: Hw, label: u32) -> u64 {
             Option::None => {},
         }
     }
-    for k in 0..hw.caps.len() {
+    for k in 0..(hw.caps.len() -% hw.cap_floor) {
         let ci = (hw.caps.len() -% 1) -% k;
         match hw.caps.try_get(ci) {
             Option::Some(c) => {
@@ -436,12 +442,16 @@ fn walk(
         } else {
             NONE32
         };
-        if closure_ty.kind == TyKind::Fn {
-            push_closure_capabilities(inout hw, closure_ty.r2);
+        if closure_ty.kind == TyKind::Fn && hw.types.is_pending_row(closure_ty.r2) {
+            infer_closure_row(inout hw, in a, in world, in rows, in pairs, e.c, closure_ty.r2);
+        } else {
+            if closure_ty.kind == TyKind::Fn {
+                push_closure_capabilities(inout hw, closure_ty.r2);
+            }
+            hw.depth = hw.depth +% 1;
+            walk(inout hw, in a, in world, in rows, in pairs, e.c);
+            hw.depth = hw.depth -% 1;
         }
-        hw.depth = hw.depth +% 1;
-        walk(inout hw, in a, in world, in rows, in pairs, e.c);
-        hw.depth = hw.depth -% 1;
         hw.caps.truncate(cap_base);
         hw.enclosing_result = result_before;
         return;
@@ -519,6 +529,68 @@ fn walk(
     }
 }
 
+// The row of a `let`-bound closure that declares none: what its body
+// observes, with no capability from around it.
+fn infer_closure_row(
+    inout hw: Hw,
+    in a: Ast,
+    in world: World,
+    in rows: ChunkSeq[CallRow],
+    in pairs: ChunkSeq[Pair],
+    body: u64,
+    row_id: u32,
+) {
+    let outer_floor = hw.cap_floor;
+    hw.cap_floor = hw.caps.len();
+    hw.depth = hw.depth +% 1;
+    let start = hw.obs.len();
+    hw.frames.push(Frame { depth: hw.depth, start });
+    walk(inout hw, in a, in world, in rows, in pairs, body);
+    let _f = hw.frames.pop();
+    hw.depth = hw.depth -% 1;
+    hw.cap_floor = outer_floor;
+    let mut seen = ChunkSeq::new[Inst]();
+    for i in start..hw.obs.len() {
+        match hw.obs.try_get(i) {
+            Option::Some(o) => seen.push(o),
+            Option::None => {},
+        }
+    }
+    hw.obs.truncate(start);
+    sort_insts(inout hw, inout seen);
+    let mut eargs = take_vector[u32](inout hw.types.work.ids);
+    let effs = row_effects(in hw, in seen.as_slice(), inout eargs);
+    hw.types.close_row(row_id, in effs, in eargs);
+    return_vector[u32](inout hw.types.work.ids, sink eargs);
+}
+
+// The effects of the instances `insts`, their arguments appended to `args`.
+fn row_effects(in hw: Hw, in insts: Slice[Inst], inout args: ChunkSeq[u32]) -> ChunkSeq[EffNode] {
+    let mut effs = ChunkSeq::new[EffNode]();
+    for i in 0..insts.len() {
+        match insts.try_get(i) {
+            Option::Some(o) => {
+                let ea = n32(args.len());
+                for j in 0..o.n {
+                    args.push(arg_at(in hw, o, j));
+                }
+                effs.push(EffNode { label: o.label, name: o.name, a: ea, n: n32(o.n) });
+            },
+            Option::None => {},
+        }
+    }
+    effs
+}
+
+fn binds(in bound: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..bound.len() {
+        if u32_at(in bound, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
 fn call_effects(
     inout hw: Hw,
     in a: Ast,
@@ -531,7 +603,10 @@ fn call_effects(
         Option::Some(c) => c,
         Option::None => return,
     };
-    if ce.kind == X_NAME {
+    let t = world.expr_type(ce.s0, ce.s1);
+    let value = t != NONE32 && hw.types.kind(t) == TyKind::Fn;
+    // A binding shadows the function of its name: the call is of the value.
+    if ce.kind == X_NAME && ce.x != LOCAL_CALLABLE && !(value && binds(in hw.bound, n32(ce.a))) {
         match find_fn(in a, n32(ce.a)) {
             Option::Some(f) => {
                 let vars = call_vars(in rows.as_slice(), in pairs.as_slice(), e.s0, e.s1);
@@ -549,8 +624,7 @@ fn call_effects(
         }
     }
     // A value call: the callee's function type's row.
-    let t = world.expr_type(ce.s0, ce.s1);
-    if t != NONE32 && hw.types.kind(t) == TyKind::Fn {
+    if value {
         let row = hw.types.node(t).r2;
         let vars = vars_new();
         require_row(inout hw, row, in vars);
@@ -696,20 +770,8 @@ fn handler(
         }
     }
     sort_insts(inout hw, inout r#out);
-    let mut effs = ChunkSeq::new[EffNode]();
     let mut eargs = take_vector[u32](inout hw.types.work.ids);
-    for i in 0..r#out.len() {
-        match r#out.try_get(i) {
-            Option::Some(o) => {
-                let ea = n32(eargs.len());
-                for j in 0..o.n {
-                    eargs.push(arg_at(in hw, o, j));
-                }
-                effs.push(EffNode { label: o.label, name: o.name, a: ea, n: n32(o.n) });
-            },
-            Option::None => {},
-        }
-    }
+    let effs = row_effects(in hw, in r#out.as_slice(), inout eargs);
     // `Hd.outgoing` is the row's type, as the lowering reads it.
     let row = hw.types.mk_row(in effs, in eargs, 0);
     return_vector[u32](inout hw.types.work.ids, sink eargs);
@@ -994,7 +1056,15 @@ fn push_closure_capabilities(inout hw.{args, caps, types}: Hw, row_id: u32) {
     }
 }
 
-fn has_handler_or_try(in a: Ast, eid: u64, inout pending: ChunkSeq[u64]) -> bool {
+// Whether the walk has something to write under `eid`: a handler's row, a
+// try, or a closure's inferred row.
+fn needs_rows(
+    in a: Ast,
+    in world: World,
+    in types: Types,
+    eid: u64,
+    inout pending: ChunkSeq[u64],
+) -> bool {
     pending.clear();
     pending.push(eid);
     while let Option::Some(id) = pending.pop() {
@@ -1002,13 +1072,25 @@ fn has_handler_or_try(in a: Ast, eid: u64, inout pending: ChunkSeq[u64]) -> bool
             Option::Some(e) => e,
             Option::None => continue,
         };
-        if e.kind == X_HANDLE || e.kind == X_TRY {
+        if e.kind == X_HANDLE || e.kind == X_TRY || pending_closure(in world, in types, e) {
             pending.clear();
             return true;
         }
         children(in a, e, inout pending);
     }
     false
+}
+
+fn pending_closure(in world: World, in types: Types, e: Ex) -> bool {
+    if e.kind != X_CLOSURE {
+        return false;
+    }
+    let ty = world.expr_type(e.s0, e.s1);
+    if ty == NONE32 {
+        return false;
+    }
+    let node = types.node(ty);
+    node.kind == TyKind::Fn && types.is_pending_row(node.r2)
 }
 
 // Writes handler rows and marks the tries that return to their owner.
@@ -1031,6 +1113,7 @@ pub fn infer_handler_rows(
         types,
         args: ChunkSeq::new[u32](),
         caps: ChunkSeq::new[Inst](),
+        cap_floor: 0,
         aliases: ChunkSeq::new[Alias](),
         obs: ChunkSeq::new[Inst](),
         frames: ChunkSeq::new[Frame](),
@@ -1046,22 +1129,28 @@ pub fn infer_handler_rows(
         pending: ChunkSeq::new[u64](),
         text_a: ChunkSeq::new[u8](),
         text_b: ChunkSeq::new[u8](),
+        bound: ChunkSeq::new[u32](),
     };
     for fi in 0..a.fns.len() {
         let f = match a.fns.try_get(fi) {
             Option::Some(f) => f,
             Option::None => continue,
         };
-        if !f.has_body || f.body == NONE64 || !has_handler_or_try(in a, f.body, inout hw.pending) {
+        if !f.has_body
+            || f.body == NONE64
+            || !needs_rows(in a, in world, in hw.types, f.body, inout hw.pending)
+        {
             continue;
         }
         hw.caps.clear();
+        hw.cap_floor = 0;
         hw.aliases.clear();
         hw.obs.clear();
         hw.frames.clear();
         hw.args.clear();
         hw.depth = 0;
         hw.enclosing_result = f.result;
+        hw.bound = function_bindings(in a, f);
         // The function's own capabilities (`$fncap:<name>:<i>`).
         hw.text_a.clear();
         hw.names.write(f.name, inout hw.text_a);
@@ -1120,6 +1209,7 @@ pub fn infer_handler_rows(
         types: types_out,
         args: _args,
         caps: _caps,
+        cap_floor: _cap_floor,
         aliases: _aliases,
         obs: _obs,
         frames: _frames,

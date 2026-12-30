@@ -15,9 +15,20 @@ use @vesper/ast::lower::{lower_source};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 use @vesper/check-diagnostics::CheckedFields;
 use @vesper/check-lower-input::{checked_all, editor_type_work_of};
-use @vesper/editor-guard::{GuardLimits, ast_trip, editor_limits, hard_limits, lexical_trip};
-use @vesper/lsp-publish::{checked_params, publish_params};
+use @vesper/doc-engine::links::{problem_text, problems};
+use @vesper/editor-guard::{
+    GuardLimits,
+    ast_trip,
+    chroma_trip,
+    editor_limits,
+    hard_limits,
+    lexical_trip,
+};
+use @vesper/lsp-features::json::{put, put_range, put_string};
+use @vesper/lsp-publish::{checked_with_warnings, publish_params};
+use @vesper/vsys::module_ir::SysSpan;
 use self::budget::{Verdict, diagnostics_verdict};
+use self::sys_requests::{lines_of, range_of};
 
 // `AnalysisLimits::default()`'s diagnostic budgets and the sizes of the
 // records they charge (`size_of::<Diagnostic>()`, `size_of::<DiagnosticLabel>()`).
@@ -396,6 +407,7 @@ pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u6
         editor_limits(),
         editor_budget(),
         Bounds {
+            chroma: false,
             plain: DOCUMENT_BOUND_BYTES,
             clean: DOCUMENT_BOUND_BYTES,
             rejected: DOCUMENT_BOUND_BYTES,
@@ -414,6 +426,7 @@ pub fn analyze_published(in text: Str, inout count: u64, inout fields: ChunkSeq[
         editor_limits(),
         editor_budget(),
         Bounds {
+            chroma: false,
             plain: DOCUMENT_BOUND_BYTES,
             clean: DOCUMENT_BOUND_BYTES,
             rejected: (DOCUMENT_BOUND_BYTES *% EDITOR_REJECTED_FACTOR),
@@ -427,11 +440,22 @@ pub fn analyze_published(in text: Str, inout count: u64, inout fields: ChunkSeq[
 // budgets, for a buffer up to `lens_bound_bytes()`, and past it up to
 // `lens_large_bound_bytes()` once its type nodes are counted.
 pub fn analyze_lens(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
+    lens_analysis(in text, false, inout count, inout fields)
+}
+
+pub fn checked_for_chroma(in text: Str) -> bool {
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    lens_analysis(in text, true, inout count, inout fields) == Standing::StChecked
+}
+
+fn lens_analysis(in text: Str, chroma: bool, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
     analyze_under(
         in text,
         lens_limits(),
         lens_budget(),
         Bounds {
+            chroma,
             plain: lens_bound_bytes(),
             clean: lens_large_bound_bytes(),
             rejected: lens_large_bound_bytes(),
@@ -444,6 +468,7 @@ pub fn analyze_lens(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) 
 // The sizes up to which `analyze_under` knows a document: without counting
 // anything, a clean one with its type nodes counted, a rejected one.
 struct Bounds {
+    chroma: bool,
     plain: u64,
     clean: u64,
     rejected: u64,
@@ -469,7 +494,11 @@ fn analyze_under(
     if parse_failed(in text) {
         return Standing::StUnknown;
     }
-    let ast_guard = ast_trip(in text, limits);
+    let ast_guard = if bounds.chroma {
+        chroma_trip(in text, limits)
+    } else {
+        ast_trip(in text, limits)
+    };
     if ast_guard != 0 {
         return Standing::StUnknown;
     }
@@ -501,6 +530,63 @@ fn analyze_under(
     }
 }
 
+// Find link spans on this snapshot and convert them to LSP UTF-16 ranges.
+// Do not re-check the module, run the renderer or read the filesystem.
+fn link_warnings(in text: Str) -> ChunkSeq[u8] {
+    let mut output = ChunkSeq::new[u8]();
+    let src = text.as_bytes();
+    let warnings = problems(in text, MAX_DIAGNOSTICS);
+    if warnings.is_empty() {
+        return output;
+    }
+    let Option::Some(lines) = lines_of(in text) else {
+        return output;
+    };
+    for w in warnings.as_slice() {
+        let span = SysSpan { start: w.start, end: w.end };
+        let Option::Some(range) = range_of(in text, in lines, span) else {
+            continue;
+        };
+        let before = output.len();
+        if before != 0 {
+            put(inout output, in ",");
+        }
+        put(inout output, in "{\"code\":\"broken_intra_doc_link\",\"message\":");
+        let mut message = ChunkSeq::new[u8]();
+        put(inout message, in problem_text(w.reason));
+        put(inout message, in " intra-doc reference ");
+        message.extend(in src[w.start..w.end]);
+        put_string(inout output, in message.as_slice());
+        put(inout output, in ",\"range\":");
+        put_range(inout output, range);
+        put(inout output, in ",\"severity\":2,\"source\":\"Vesper Codex\"}");
+        if output.len() > MAX_DIAGNOSTIC_BYTES {
+            output.truncate(before);
+            break;
+        }
+    }
+    output
+}
+
+pub fn clean_params(
+    inout params: ChunkSeq[u8],
+    in uri: Slice[u8],
+    version: i64,
+    in text: Str,
+    in hash: Slice[u8],
+    in profile: Slice[u8],
+) {
+    let warnings = link_warnings(in text);
+    checked_with_warnings(
+        inout params,
+        in uri,
+        version,
+        in hash,
+        in profile,
+        in warnings.as_slice(),
+    );
+}
+
 // `Session::diagnostics`' params for the document `uri` (at `version`, with
 // `text`) when the Vesper session answers it, and whether it did. `flags` are
 // the client's `Publication` capabilities.
@@ -520,7 +606,14 @@ pub fn publish_checked(
     let bytes = text.as_bytes();
     let hex = source_hex(in bytes);
     if standing == Standing::StChecked {
-        checked_params(inout params, in uri.as_bytes(), version, in hex.as_bytes());
+        clean_params(
+            inout params,
+            in uri.as_bytes(),
+            version,
+            in text,
+            in hex.as_bytes(),
+            in "".as_bytes(),
+        );
         return true;
     }
     let input = payload_input(in uri.as_bytes(), in bytes, flags, count, in fields.as_slice());
@@ -542,7 +635,18 @@ pub fn checked_package_params(
     inout params: ChunkSeq[u8],
 ) {
     let hex = source_hex(in text);
-    checked_params(inout params, in uri, version, in hex.as_bytes());
+    if let Option::Some(source) = String::from_utf8(in text) {
+        clean_params(
+            inout params,
+            in uri,
+            version,
+            in source.as_str(),
+            in hex.as_bytes(),
+            in "".as_bytes(),
+        );
+    } else {
+        @vesper/lsp-publish::checked_params(inout params, in uri, version, in hex.as_bytes());
+    }
 }
 
 // The hex digest of `text`, for the `source_blake3` of analysis errors.

@@ -26,7 +26,7 @@ use @vesper/check-data::util::{inc32, n32, return_vector, take_vector, u32_at, u
 use @vesper/check-data::world::{Adt, EffectRow, Field, Generic, Variant, World, set_by_symbol};
 use @vesper/check-names-packages::AssembledModule;
 use @vesper/ffi-drops::{Insertion, declared_functions, insert};
-use @vesper/ffi-drops::generate::append_drops;
+use @vesper/ffi-drops::generate::{append_drops, collect_sequence_types, sequence_types_new};
 use @vesper/ffi-lowering::{
     BODY_CALL_CPU,
     BODY_CALL_DIRECT,
@@ -125,13 +125,16 @@ pub struct Foreign {
 pub struct ForeignSource {
     handler: u64,
     descriptor: ChunkSeq[u8],
+    // Exact source behind a checked assembly descriptor. Never reopen a
+    // path between ABI checking and in-process symbol resolution.
+    pub assembly: ChunkSeq[u8],
 }
 
 // The canonical `descriptor` imported with handler tier `handler`.
 pub fn foreign_source(handler: u64, in descriptor: ChunkSeq[u8]) -> ForeignSource {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in descriptor.as_slice());
-    ForeignSource { handler, descriptor: bytes }
+    ForeignSource { handler, descriptor: bytes, assembly: ChunkSeq::new[u8]() }
 }
 
 // A descriptor can change an ABI, handler tier or generated declaration
@@ -148,6 +151,7 @@ pub fn same_foreign_sources(
             if let Option::Some(b) = after.try_get(i) {
                 if a.handler == b.handler
                     && a.descriptor.as_slice().eq(in b.descriptor.as_slice())
+                    && a.assembly.as_slice().eq(in b.assembly.as_slice())
                 {
                     continue;
                 }
@@ -206,8 +210,14 @@ pub fn append_foreign_drops(inout mods: ChunkSeq[AssembledModule], in f: Foreign
     if f.order.is_empty() || mods.is_empty() {
         return;
     }
+    let mut sequences = sequence_types_new();
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            collect_sequence_types(inout sequences, in m.ast);
+        }
+    }
     if let Option::Some(m) = mods.try_get_mut(mods.len() -% 1) {
-        append_drops(inout m.ast, in f.st);
+        append_drops(inout m.ast, in f.st, in sequences);
     }
 }
 
@@ -232,7 +242,7 @@ pub fn insert_foreign_drops(
     let functions = declared_functions(in ast, in ctx.types, false);
     match insert(inout ctx, inout program, in functions) {
         Insertion::Inserted(_) => true,
-        Insertion::Unplaced(why) => {
+        Insertion::Unplaced(why, _, _, _) => {
             err.extend(in why.as_slice());
             false
         },
@@ -1351,6 +1361,8 @@ pub fn jit_calls_checked(
     in world: World,
     in p: Program,
     inout selected: ChunkSeq[ChunkSeq[u8]],
+    // The function of the first call the evaluator cannot make.
+    inout refused: ChunkSeq[u8],
 ) -> bool {
     let mut used = ChunkSeq::new[bool]();
     used.resize(f.order.len(), false);
@@ -1368,6 +1380,8 @@ pub fn jit_calls_checked(
             Option::Some(parts) => parts,
             Option::None => return false,
         };
+        refused.clear();
+        names.write(op, inout refused);
         let Option::Some(li) = lib_of_effect(in f, inout names, effect) else {
             return false;
         };
@@ -1409,6 +1423,7 @@ pub fn jit_calls_checked(
             return false;
         }
     }
+    refused.clear();
     host_libraries(in f, in used.as_slice(), inout selected);
     true
 }
@@ -1820,15 +1835,7 @@ pub fn called_libraries(in p: Program, in names: Names) -> ChunkSeq[ChunkSeq[u8]
 
 // Whether `a` sorts before `b` byte by byte (a prefix sorts first).
 fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() };
-    for k in 0..n {
-        let x = a.try_get(k).unwrap_or(0);
-        let y = b.try_get(k).unwrap_or(0);
-        if x != y {
-            return x < y;
-        }
-    }
-    a.len() < b.len()
+    a.cmp(in b) < 0
 }
 
 pub fn put_foreign_facts(

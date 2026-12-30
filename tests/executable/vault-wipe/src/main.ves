@@ -1,0 +1,414 @@
+// Searches this process's writable mappings for a key, before and after @vesper/vault wipes it. The
+// key the test holds is masked (every byte XORed with MASK), so the search's own needle never matches:
+// an unmasked copy is one the code under test made. Each scenario gives 1 when every check holds;
+// data/wipe.golden lists the value each must give.
+use @vesper-std/fs::{IoError, read};
+use @vesper/crypto::{CryptoError, random};
+use @vesper/ffi::c_str;
+use @vesper/vault::{
+    AeadKind,
+    AeadSealer,
+    LockPolicy,
+    SecretSlab,
+    SecretSlot,
+    SlabKey,
+    Vault,
+    VaultErr,
+    sealer_new,
+    sealer_new_from_slab,
+    slab_insert,
+    slab_new,
+    slot_from_bytes,
+};
+use self::sys::probe_sys::{close, open, pread};
+
+const SCENARIOS: u64 = 6;
+const SLAB_PLACES: u64 = 2;
+const KEY_BYTES: u64 = 32;
+const MASK: u8 = 165;
+const CHUNK: u64 = 1048576;
+const O_RDONLY: i32 = 0;
+const HEX_BASE: u64 = 16;
+const LETTER_OFFSET: u8 = 87;
+const DASH: u8 = 45;
+const LETTER_R: u8 = 114;
+const LETTER_W: u8 = 119;
+const AAD_LEN: u64 = 16;
+const FRAME_LEN: u64 = 60;
+const TAG: u64 = 16;
+const NONCE: u64 = 12;
+const RECORD_LIMIT: u64 = 1024;
+const NEWLINE: u8 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
+const SPACE: u8 = 32;
+fn golden() -> Str {
+    include_str("data/wipe.golden")
+}
+
+fn hex_digit(c: u8) -> Option[u64] {
+    if c >= DIGIT_0 && c <= DIGIT_9 {
+        Option::Some(wrapping_u64(c -% DIGIT_0))
+    } else if c >= LOWER_A && c <= LOWER_F {
+        Option::Some(wrapping_u64(c -% LETTER_OFFSET))
+    } else {
+        Option::None
+    }
+}
+
+// The number at `at` of `text`, and the index after its last digit.
+fn hex_number(in text: Slice[u8], at: u64) -> (u64, u64) {
+    let mut value: u64 = 0;
+    let mut i = at;
+    loop {
+        match hex_digit(text.try_get(i).unwrap_or(SPACE)) {
+            Option::Some(digit) => value = value *% HEX_BASE +% digit,
+            Option::None => break,
+        };
+        i = i +% 1;
+    }
+    (value, i)
+}
+
+// Whether the key behind `masked` starts at `at` of `buf`.
+fn found_at(in buf: Slice[u8], at: u64, in masked: Slice[u8]) -> bool {
+    for j in 0..KEY_BYTES {
+        if buf.try_get(at +% j).unwrap_or(0) ^ MASK != masked.try_get(j).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// How often the key behind `masked` occurs in [start, end) of the process's memory, read through
+// `memory` in chunks that overlap by a key, and wiped after each.
+fn search_range(
+    memory: i32,
+    start: u64,
+    end: u64,
+    in masked: Slice[u8],
+    inout buf: ChunkSeq[u8],
+) -> u64 eff [Ffi[ProbeSys], Ffi[Crypto]] {
+    let mut count: u64 = 0;
+    let mut from = start;
+    while from < end {
+        let left = end -% from;
+        let want = if left < buf.len() { left } else { buf.len() };
+        let got = pread(memory, inout buf.as_slice_mut()[0..want], wrapping_i64(from));
+        if got > 0 {
+            let n = wrapping_u64(got);
+            let mut at: u64 = 0;
+            while at +% KEY_BYTES <= n {
+                if found_at(in buf.as_slice(), at, in masked) {
+                    count = count +% 1;
+                }
+                at = at +% 1;
+            }
+            Vault::volatile_zero_slice(inout buf.as_slice_mut());
+        }
+        from = from +% CHUNK;
+    }
+    count
+}
+
+// How often the key behind `masked` occurs in the readable and writable mappings of this process,
+// or `None` when they cannot be read.
+fn occurrences(in masked: Slice[u8]) -> Option[u64] eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto]] {
+    let maps = handle Fail[IoError] in {
+        Option::Some(read(in "/proc/self/maps"))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    };
+    let Option::Some(maps) = maps else {
+        return Option::None;
+    };
+    let Option::Some(path) = c_str(in "/proc/self/mem".as_bytes()) else {
+        return Option::None;
+    };
+    let memory = open(in path, O_RDONLY);
+    if memory < 0 {
+        return Option::None;
+    }
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(CHUNK +% KEY_BYTES -% 1, 0);
+    let text = maps.as_slice();
+    let mut count: u64 = 0;
+    let mut line: u64 = 0;
+    while line < text.len() {
+        // A line is `start-end perms ...`.
+        let (start, dash) = hex_number(in text, line);
+        let (end, space) = hex_number(in text, dash +% 1);
+        let readable = text.try_get(space +% 1).unwrap_or(DASH) == LETTER_R;
+        let writable = text.try_get(space +% 2).unwrap_or(DASH) == LETTER_W;
+        if readable && writable {
+            count = count +% search_range(memory, start, end, in masked, inout buf);
+        }
+        while line < text.len() && text.try_get(line).unwrap_or(NEWLINE) != NEWLINE {
+            line = line +% 1;
+        }
+        line = line +% 1;
+    }
+    let _closed = close(memory);
+    Option::Some(count)
+}
+
+// A new random key, held masked.
+fn masked_key() -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut masked = ChunkSeq::new[u8]();
+    masked.resize(KEY_BYTES, 0);
+    handle Fail[CryptoError] in {
+        random(inout masked.as_slice_mut());
+        ()
+    } with {
+        return v => v,
+        raise(_e, _) => (),
+    };
+    masked
+}
+
+// The key itself, in a fresh buffer.
+fn unmasked(in masked: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut key = ChunkSeq::new[u8]();
+    key.resize(KEY_BYTES, 0);
+    for i in 0..KEY_BYTES {
+        key.try_set(i, masked.try_get(i).unwrap_or(0) ^ MASK);
+    }
+    key
+}
+
+// The key behind `masked` in a slot of its own; the buffer it came from is wiped by the move.
+fn slot_of(in masked: ChunkSeq[u8]) -> Option[SecretSlot] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut key = unmasked(in masked);
+    match slot_from_bytes(inout key.as_slice_mut(), LockPolicy::BestEffort) {
+        Result::Ok(s) => Option::Some(s),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn none_in(in masked: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto]] {
+    occurrences(in masked.as_slice()) == Option::Some(0)
+}
+
+fn some_in(in masked: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto]] {
+    match occurrences(in masked.as_slice()) {
+        Option::Some(n) => n > 0,
+        Option::None => false,
+    }
+}
+
+fn scenario_1() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto]] {
+    let masked = masked_key();
+    let before = none_in(in masked);
+    let key = unmasked(in masked);
+    let held = some_in(in masked);
+    // The buffer is used after the search, so it was there during it.
+    before && held && key.len() == KEY_BYTES
+}
+
+fn scenario_2() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let masked = masked_key();
+    let slot = match slot_of(in masked) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let held = occurrences(in masked.as_slice()) == Option::Some(1);
+    let receipt = Vault::shred(sink slot);
+    let gone = none_in(in masked);
+    held && receipt.verified_zero && gone
+}
+
+// Seals one frame, so the schedule has been used.
+fn seal_once(inout sealer: AeadSealer) -> bool eff [Ffi[Crypto]] {
+    let mut aad = ChunkSeq::new[u8]();
+    aad.resize(AAD_LEN, 1);
+    let mut frame = ChunkSeq::new[u8]();
+    frame.resize(FRAME_LEN, 2);
+    let mut nonce = ChunkSeq::new[u8]();
+    nonce.resize(NONCE, 0);
+    let mut work = ChunkSeq::new[u8]();
+    work.resize(AAD_LEN +% FRAME_LEN +% TAG, 0);
+    handle Fail[VaultErr] in {
+        let ticket = sealer.mint_nonce();
+        sealer.seal_in_place(
+            sink ticket,
+            in aad.as_slice(),
+            inout frame.as_slice_mut(),
+            inout nonce.as_slice_mut(),
+            inout work.as_slice_mut(),
+        );
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+fn sealer_wiped(alg: AeadKind) -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let masked = masked_key();
+    let slot = match slot_of(in masked) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut sealer = match sealer_new(sink slot, alg, 0, RECORD_LIMIT) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    let sealed = seal_once(inout sealer);
+    let held = some_in(in masked);
+    let receipt = sealer.retire();
+    let gone = none_in(in masked);
+    sealed && held && receipt.verified_zero && gone
+}
+
+fn scenario_3() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let aes = sealer_wiped(AeadKind::VaultAes256Gcm);
+    let chacha = sealer_wiped(AeadKind::VaultChaCha20Poly1305);
+    aes && chacha
+}
+
+fn scenario_4() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto]] {
+    let masked = masked_key();
+    let mut key = unmasked(in masked);
+    let held = some_in(in masked);
+    Vault::volatile_zero_slice(inout key.as_slice_mut());
+    let gone = none_in(in masked);
+    held && gone
+}
+
+// The key behind `masked` moved into `slab`.
+fn slab_key_of(inout slab: SecretSlab, in masked: ChunkSeq[u8]) -> Option[SlabKey]
+    eff [Ffi[Crypto]] {
+    let mut key = unmasked(in masked);
+    match slab_insert(inout slab, inout key.as_slice_mut()) {
+        Result::Ok(k) => Option::Some(k),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Shredding one key of a slab removes it and leaves the other.
+fn one_of_two(inout slab: SecretSlab) -> bool
+    eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let first_masked = masked_key();
+    let second_masked = masked_key();
+    let first = match slab_key_of(inout slab, in first_masked) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let second = match slab_key_of(inout slab, in second_masked) {
+        Option::Some(k) => k,
+        Option::None => {
+            let _receipt = Vault::shred_slot(inout slab, sink first);
+            return false;
+        },
+    };
+    let mut ok = occurrences(in first_masked.as_slice()) == Option::Some(1);
+    ok = occurrences(in second_masked.as_slice()) == Option::Some(1) && ok;
+    ok = Vault::shred_slot(inout slab, sink first).verified_zero && ok;
+    ok = none_in(in first_masked) && ok;
+    ok = some_in(in second_masked) && ok;
+    ok = Vault::shred_slot(inout slab, sink second).verified_zero && ok;
+    none_in(in second_masked) && ok
+}
+
+fn scenario_5() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let mut slab = match slab_new(SLAB_PLACES, KEY_BYTES, LockPolicy::BestEffort) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let ok = one_of_two(inout slab);
+    Vault::shred_slab(sink slab).verified_zero && ok
+}
+
+// A sealer made from a slab's key seals, and no copy of the key is left once
+// the sealer is retired and the key shredded.
+fn slab_sealer(inout slab: SecretSlab, alg: AeadKind) -> bool
+    eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let masked = masked_key();
+    let key = match slab_key_of(inout slab, in masked) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let ok = match sealer_new_from_slab(in slab, in key, alg, 0, RECORD_LIMIT) {
+        Result::Ok(sealer) => {
+            let mut sealer = sealer;
+            let sealed = seal_once(inout sealer);
+            sealer.retire().verified_zero && sealed
+        },
+        Result::Err(_) => false,
+    };
+    let held = some_in(in masked);
+    let shredded = Vault::shred_slot(inout slab, sink key).verified_zero;
+    none_in(in masked) && ok && held && shredded
+}
+
+fn scenario_6() -> bool eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let mut slab = match slab_new(1, KEY_BYTES, LockPolicy::BestEffort) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let aes = slab_sealer(inout slab, AeadKind::VaultAes256Gcm);
+    let chacha = slab_sealer(inout slab, AeadKind::VaultChaCha20Poly1305);
+    Vault::shred_slab(sink slab).verified_zero && aes && chacha
+}
+
+fn scenario(n: u64) -> u64 eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let passed = if n == 1 {
+        scenario_1()
+    } else if n == 2 {
+        scenario_2()
+    } else if n == 3 {
+        scenario_3()
+    } else if n == 5 {
+        scenario_5()
+    } else if n == 6 {
+        scenario_6()
+    } else {
+        scenario_4()
+    };
+    if passed { 1 } else { 0 }
+}
+
+// The value the golden lists for scenario `n`, or `None` when it lists none. A line is the scenario's
+// number, a space and the value.
+fn wanted(n: u64) -> Option[u64] {
+    let text = golden().as_bytes();
+    let mut found: Option[u64] = Option::None;
+    let mut line_start: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(NEWLINE) == NEWLINE {
+            let first = text.try_get(line_start).unwrap_or(NEWLINE);
+            if first >= DIGIT_0 && first <= DIGIT_9 {
+                let mut num: u64 = 0;
+                let mut at = line_start;
+                loop {
+                    let c = text.try_get(at).unwrap_or(SPACE);
+                    if c < DIGIT_0 || c > DIGIT_9 {
+                        break;
+                    }
+                    num = num *% 10 +% wrapping_u64(c -% DIGIT_0);
+                    at = at +% 1;
+                }
+                let value = text.try_get(i -% 1).unwrap_or(NEWLINE);
+                if num == n {
+                    found = Option::Some(wrapping_u64(value -% DIGIT_0));
+                }
+            }
+            line_start = i +% 1;
+        }
+    }
+    found
+}
+
+// The bits of the failed scenarios, so 0 when every scenario gives its golden value.
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[ProbeSys], Ffi[Crypto], Ffi[Cpu]] {
+    let mut failed: u64 = 0;
+    for n in 1..(SCENARIOS +% 1) {
+        if Option::Some(scenario(n)) != wanted(n) {
+            failed = failed | wrapping_shl_u64(1, wrapping_u32(n -% 1));
+        }
+    }
+    failed
+}

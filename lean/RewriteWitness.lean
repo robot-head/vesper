@@ -30,15 +30,26 @@ structure Value (k : Kind) where
 abbrev Env (k : Kind) := Nat → Value k
 abbrev Sem (k : Kind) := Env k → Option (Value k)
 
+-- The bootstrap axiom policy allows `propext` and `Quot.sound`. In Lean 4.37.1
+-- a catch-all arm that stands for other constructors, `omega`, `xs[i]?` and
+-- `&&&` on `Nat` each bring in `Classical.choice`. So matches here name every
+-- constructor, and lookups, masks and arithmetic bounds are spelled out.
+-- Bounds of the 64-bit kinds.
+private abbrev wordBits : Nat := 64
+private abbrev wordModulus : Nat := 2 ^ wordBits
+private abbrev signBit : Nat := 2 ^ (wordBits - 1)
+private abbrev i64Min : Int := -(signBit : Int)
+private abbrev i64Max : Int := (signBit : Int) - 1
+
 private def lower : Kind → Int
-  | .i64 => -9223372036854775808
-  | _ => 0
+  | .i64 => i64Min
+  | .u8 | .u32 | .u64 => 0
 
 private def upper : Kind → Int
   | .u8 => 255
   | .u32 => 4294967295
   | .u64 => 18446744073709551615
-  | .i64 => 9223372036854775807
+  | .i64 => i64Max
 
 def Fits (k : Kind) (n : Int) : Prop := lower k ≤ n ∧ n ≤ upper k
 
@@ -54,35 +65,72 @@ def literalValue (k : Kind) (n : Int) (h : Fits k n) : Value k :=
   let _ := h
   ⟨BitVec.ofInt k.width n⟩
 
--- Work directly over Nat here. Some Std signed-bound helpers, and omega
--- applied to an unsplit conjunction, introduce Classical.choice in Lean 4.37.1.
-private theorem signedNatBounds (n : Nat) (h : n < 18446744073709551616) :
-    -9223372036854775808 ≤
-      (if 2 * n < 18446744073709551616 then (n : Int) else (n : Int) - 18446744073709551616) ∧
-    (if 2 * n < 18446744073709551616 then (n : Int) else (n : Int) - 18446744073709551616)
-      ≤ 9223372036854775807 := by
-  by_cases hc : 2 * n < 18446744073709551616
+private theorem signedNatBounds (n : Nat) (h : n < wordModulus) :
+    i64Min ≤
+      (if 2 * n < wordModulus then (n : Int) else (n : Int) - wordModulus) ∧
+    (if 2 * n < wordModulus then (n : Int) else (n : Int) - wordModulus)
+      ≤ i64Max := by
+  by_cases hc : 2 * n < wordModulus
   · simp only [ite_eq_left hc]
-    constructor <;> omega
+    have top : n ≤ signBit - 1 :=
+      Nat.le_of_lt_succ (Nat.lt_of_not_le fun big =>
+        Nat.not_lt_of_le (Nat.mul_le_mul_left 2 big) hc)
+    exact ⟨Int.le_trans (by decide : i64Min ≤ 0) (Int.natCast_nonneg n),
+      Int.ofNat_le.mpr top⟩
   · simp only [ite_eq_right hc]
-    constructor <;> omega
+    have bottom : signBit ≤ n :=
+      Nat.le_of_not_lt fun small => hc
+        (Nat.lt_of_le_of_lt (Nat.mul_le_mul_left 2 (Nat.le_of_lt_succ small)) (by decide))
+    exact ⟨Int.sub_le_sub_right (Int.ofNat_le.mpr bottom) wordModulus,
+      Int.le_trans (Int.sub_le_sub_right (Int.ofNat_le.mpr (Nat.le_of_lt h)) wordModulus)
+        (by decide)⟩
+
+private theorem signedRoundtrip (n : Int) (lo : i64Min ≤ n)
+    (hi : n ≤ i64Max) : (BitVec.ofInt wordBits n).toInt = n := by
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toNat_ofInt]
+  by_cases sign : 0 ≤ n
+  · have residue : n % (wordModulus : Int) = n :=
+      Int.emod_eq_of_lt sign (Int.lt_of_le_of_lt hi (by decide))
+    rw [residue]
+    have small : 2 * n.toNat < wordModulus :=
+      Nat.lt_of_le_of_lt
+        (Nat.mul_le_mul_left 2
+          (Int.ofNat_le.mp (Int.le_trans (Int.le_of_eq (Int.toNat_of_nonneg sign)) hi)))
+        (by decide : 2 * (signBit - 1) < wordModulus)
+    rw [ite_eq_left small]
+    exact Int.toNat_of_nonneg sign
+  · have low : (signBit : Int) ≤ n + (wordModulus : Int) :=
+      Int.add_le_add_right lo (wordModulus : Int)
+    have nonneg : 0 ≤ n + (wordModulus : Int) := Int.le_trans (by decide) low
+    have below : n + (wordModulus : Int) < (wordModulus : Int) :=
+      Int.lt_of_lt_of_le
+        (Int.add_lt_add_right (Int.not_le.mp sign) (wordModulus : Int))
+        (Int.le_of_eq (Int.zero_add _))
+    have residue : n % (wordModulus : Int) = n + (wordModulus : Int) :=
+      (Int.add_emod_right n _).symm.trans (Int.emod_eq_of_lt nonneg below)
+    rw [residue]
+    have big : ¬ 2 * (n + (wordModulus : Int)).toNat < wordModulus :=
+      Nat.not_lt_of_le (Nat.mul_le_mul_left 2
+        (Int.ofNat_le.mp (Int.le_trans low (Int.le_of_eq (Int.toNat_of_nonneg nonneg).symm))))
+    rw [ite_eq_right big, Int.toNat_of_nonneg nonneg]
+    exact Int.add_sub_cancel n _
 
 theorem value_fits {k : Kind} (v : Value k) : Fits k (toInt v) := by
   cases k with
   | u8 =>
     have h : v.bits.toNat < 256 := v.bits.isLt
     change 0 ≤ (v.bits.toNat : Int) ∧ (v.bits.toNat : Int) ≤ 255
-    constructor <;> omega
+    exact ⟨Int.natCast_nonneg _, Int.ofNat_le.mpr (Nat.le_of_lt_succ h)⟩
   | u32 =>
     have h : v.bits.toNat < 4294967296 := v.bits.isLt
     change 0 ≤ (v.bits.toNat : Int) ∧ (v.bits.toNat : Int) ≤ 4294967295
-    constructor <;> omega
+    exact ⟨Int.natCast_nonneg _, Int.ofNat_le.mpr (Nat.le_of_lt_succ h)⟩
   | u64 =>
     have h : v.bits.toNat < 18446744073709551616 := v.bits.isLt
     change 0 ≤ (v.bits.toNat : Int) ∧ (v.bits.toNat : Int) ≤ 18446744073709551615
-    constructor <;> omega
+    exact ⟨Int.natCast_nonneg _, Int.ofNat_le.mpr (Nat.le_of_lt_succ h)⟩
   | i64 =>
-    change -9223372036854775808 ≤ v.bits.toInt ∧ v.bits.toInt ≤ 9223372036854775807
+    change i64Min ≤ v.bits.toInt ∧ v.bits.toInt ≤ i64Max
     rw [BitVec.toInt_eq_toNat_cond]
     exact signedNatBounds v.bits.toNat v.bits.isLt
 
@@ -92,25 +140,34 @@ theorem literal_exact (k : Kind) (n : Int) (h : Fits k n) :
   | u8 =>
     change ((BitVec.ofInt 8 n).toNat : Int) = n
     rw [BitVec.toNat_ofInt,
-      Int.emod_eq_of_lt h.1 (by have hh := h.2; change n ≤ 255 at hh; omega)]
+      Int.emod_eq_of_lt h.1 (Int.lt_of_le_of_lt h.2 (by decide))]
     exact Int.toNat_of_nonneg h.1
   | u32 =>
     change ((BitVec.ofInt 32 n).toNat : Int) = n
     rw [BitVec.toNat_ofInt,
-      Int.emod_eq_of_lt h.1 (by have hh := h.2; change n ≤ 4294967295 at hh; omega)]
+      Int.emod_eq_of_lt h.1 (Int.lt_of_le_of_lt h.2 (by decide))]
     exact Int.toNat_of_nonneg h.1
   | u64 =>
     change ((BitVec.ofInt 64 n).toNat : Int) = n
     rw [BitVec.toNat_ofInt,
-      Int.emod_eq_of_lt h.1 (by have hh := h.2; change n ≤ 18446744073709551615 at hh; omega)]
+      Int.emod_eq_of_lt h.1 (Int.lt_of_le_of_lt h.2 (by decide))]
     exact Int.toNat_of_nonneg h.1
   | i64 =>
     change (BitVec.ofInt 64 n).toInt = n
-    apply BitVec.toInt_ofInt_eq_self (by decide)
-    · exact h.1
-    · have hh := h.2
-      change n ≤ 9223372036854775807 at hh
-      omega
+    exact signedRoundtrip n h.1 h.2
+
+private theorem signedInjective (a b : BitVec wordBits) (h : a.toInt = b.toInt) : a = b := by
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond] at h
+  apply BitVec.toNat_inj.mp
+  have negative : ∀ x : BitVec wordBits, (x.toNat : Int) - (wordModulus : Int) < 0 :=
+    fun x => Int.sub_neg_of_lt (Int.ofNat_lt.mpr x.isLt)
+  split at h <;> split at h
+  · exact Int.ofNat.inj h
+  · exact absurd (Int.lt_of_le_of_lt (Int.le_of_eq h) (negative b))
+      (Int.not_lt_of_ge (Int.natCast_nonneg _))
+  · exact absurd (Int.lt_of_le_of_lt (Int.le_of_eq h.symm) (negative a))
+      (Int.not_lt_of_ge (Int.natCast_nonneg _))
+  · exact Int.ofNat.inj ((Int.sub_left_inj _).mp h)
 
 theorem value_toInt_injective {k : Kind} {a b : Value k}
     (h : toInt a = toInt b) : a = b := by
@@ -123,7 +180,7 @@ theorem value_toInt_injective {k : Kind} {a b : Value k}
         | u8 => exact BitVec.toNat_inj.mp (Int.ofNat.inj h)
         | u32 => exact BitVec.toNat_inj.mp (Int.ofNat.inj h)
         | u64 => exact BitVec.toNat_inj.mp (Int.ofNat.inj h)
-        | i64 => exact BitVec.toInt_inj.mp h
+        | i64 => exact signedInjective a b h
       cases hab
       rfl
 
@@ -163,12 +220,12 @@ def wrappingValue {k : Kind} (op : IntOp) (a b : Value k) : Value k :=
 def checked {k : Kind} (op : IntOp) (a b : Sem k) : Sem k := fun env =>
   match a env, b env with
   | some x, some y => checkedValue op x y
-  | _, _ => none
+  | none, none | none, some _ | some _, none => none
 
 def wrapping {k : Kind} (op : IntOp) (a b : Sem k) : Sem k := fun env =>
   match a env, b env with
   | some x, some y => some (wrappingValue op x y)
-  | _, _ => none
+  | none, none | none, some _ | some _, none => none
 
 def Total {k : Kind} (x : Sem k) : Prop := ∀ env, ∃ v, x env = some v
 
@@ -442,14 +499,25 @@ abbrev Term.z (k : Kind) : Term k := .lit 0 (zeroFits k)
 abbrev Term.u (k : Kind) : Term k := .lit 1 (oneFits k)
 abbrev History (k : Kind) := List (Term k × Term k)
 
+def entry {α : Type} : List α → Nat → Option α
+  | [], _ => none
+  | a :: _, 0 => some a
+  | _ :: rest, i + 1 => entry rest i
+
+private theorem entry_mem {α : Type} {a : α} :
+    ∀ {xs : List α} {i : Nat}, entry xs i = some a → a ∈ xs
+  | [], _, h => by cases h
+  | _ :: _, 0, h => by cases h; exact List.mem_cons_self
+  | _ :: _, _ + 1, h => List.mem_cons_of_mem _ (entry_mem h)
+
 inductive Leaf : Term k → Prop where
   | lit (n h) : Leaf (.lit n h)
   | input (i) : Leaf (.input i)
 
 inductive Guard (ps : History k) (x : Term k) : Prop where
   | direct (leaf : Leaf x)
-  | forward {y} (i : Nat) (earlier : ps[i]? = some (x, y)) (leaf : Leaf y)
-  | backward {y} (i : Nat) (earlier : ps[i]? = some (y, x)) (leaf : Leaf y)
+  | forward {y} (i : Nat) (earlier : entry ps i = some (x, y)) (leaf : Leaf y)
+  | backward {y} (i : Nat) (earlier : entry ps i = some (y, x)) (leaf : Leaf y)
 
 inductive Row (ps : History k) : Term k → Term k → Prop where
   | addZero (x) : Row ps (.chk .add x (.z k)) x
@@ -482,12 +550,12 @@ inductive Row (ps : History k) : Term k → Term k → Prop where
         literalValue k r hr) :
       Row ps (.wrap op (.lit a ha) (.lit b hb)) (.lit r hr)
   | refl (x) : Row ps x x
-  | symm {x y} (i : Nat) (p : ps[i]? = some (x, y)) : Row ps y x
-  | trans {x y z} (i j : Nat) (p : ps[i]? = some (x, y)) (q : ps[j]? = some (y, z)) :
+  | symm {x y} (i : Nat) (p : entry ps i = some (x, y)) : Row ps y x
+  | trans {x y z} (i j : Nat) (p : entry ps i = some (x, y)) (q : entry ps j = some (y, z)) :
       Row ps x z
-  | congChecked {a b c d} (op : IntOp) (i j : Nat) (p : ps[i]? = some (a, c)) (q : ps[j]? = some (b, d)) :
+  | congChecked {a b c d} (op : IntOp) (i j : Nat) (p : entry ps i = some (a, c)) (q : entry ps j = some (b, d)) :
       Row ps (.chk op a b) (.chk op c d)
-  | congWrapping {a b c d} (op : IntOp) (i j : Nat) (p : ps[i]? = some (a, c)) (q : ps[j]? = some (b, d)) :
+  | congWrapping {a b c d} (op : IntOp) (i j : Nat) (p : entry ps i = some (a, c)) (q : entry ps j = some (b, d)) :
       Row ps (.wrap op a b) (.wrap op c d)
 
 inductive Replay : History k → Prop where
@@ -497,8 +565,8 @@ inductive Replay : History k → Prop where
 def Sound (ps : History k) : Prop := ∀ {x y}, (x, y) ∈ ps → x.denote = y.denote
 
 private theorem lookup {ps : History k} (ok : Sound ps) {i : Nat} {x y}
-    (p : ps[i]? = some (x, y)) : x.denote = y.denote :=
-  ok (List.mem_of_getElem? p)
+    (p : entry ps i = some (x, y)) : x.denote = y.denote :=
+  ok (entry_mem p)
 
 private theorem Leaf.total {x : Term k} (leaf : Leaf x) : Total x.denote := by
   cases leaf with
@@ -562,7 +630,7 @@ theorem replay_sound {ps : History k} (replay : Replay ps) : Sound ps := by
 /-- A conclusion can cite any checked row, including a row with shared
 premises, but it has to name the actual input and output in that order. -/
 theorem conclusion_sound {ps : History k} (replay : Replay ps) (i : Nat) {src dst}
-    (result : ps[i]? = some (src, dst)) (path : List (Frame k)) :
+    (result : entry ps i = some (src, dst)) (path : List (Frame k)) :
     plug path src.denote = plug path dst.denote :=
   congruence_path path (lookup (replay_sound replay) result)
 
@@ -578,7 +646,7 @@ theorem guarded_example (k : Kind) (i : Nat) :
 /-- At 255 the nested addition fails before the multiplication. No
 well-founded proof table can justify erasing this operation. -/
 theorem overflow_cannot_replay (ps : History .u8) (i : Nat) (ok : Replay ps) :
-    ps[i]? ≠ some (.chk .mul (.chk .add (.input 0) (.u .u8)) (.z .u8), .z .u8) := by
+    entry ps i ≠ some (.chk .mul (.chk .add (.input 0) (.u .u8)) (.z .u8), .z .u8) := by
   intro accepted
   have eq := lookup (replay_sound ok) accepted
   have bad := congrFun eq (fun _ => literalValue .u8 255 (by decide))
@@ -624,7 +692,7 @@ inductive Trace : Heap → Heap → Prop where
 def Closed (v : Cell) : Prop :=
   match v with
   | .openHole .. => False
-  | _ => True
+  | .filled .. | .abandoned _ => True
 
 private theorem put_preserves {s : Heap} {i j : Nat} {v : Cell}
     (atJ : s j = some v) (closed : Closed v)
@@ -802,8 +870,7 @@ private theorem monotone (base pos : Nat) (rs : List Request) :
   | nil => exact Nat.le_refl _
   | cons r rs ih =>
     apply Nat.le_trans _ (ih (advance base pos r))
-    unfold advance
-    omega
+    exact Nat.le_trans (Nat.le_add_right pos _) (Nat.le_add_right _ _)
 
 /-- The grade includes address-dependent padding. As the cursor only moves
 forward, the final charge covers every prefix, including zero-byte bumps. -/
@@ -812,7 +879,7 @@ theorem bump_elision (base used capacity grade : Nat) (rs : List Request)
     (word : base + capacity < 2^64) :
     checkedBumps base capacity used rs = some (unchecked base used rs) ∧
     base + unchecked base used rs < 2^64 := by
-  refine ⟨?_, by omega⟩
+  refine ⟨?_, Nat.lt_of_le_of_lt (Nat.add_le_add_left (Nat.le_trans cost fits) base) word⟩
   have bound := Nat.le_trans cost fits
   clear cost fits word
   induction rs generalizing used with
@@ -839,9 +906,13 @@ private theorem accepted_cost (base pos budget : Nat) (rs : List Request)
   | cons r rs ih =>
     simp only [accepts] at ok
     split at ok
-    · have bound := ih _ _ ok
-      simp only [unchecked, advance] at *
-      omega
+    · next valid =>
+      obtain ⟨_, padding, payload⟩ := valid
+      apply Nat.le_trans (ih _ _ ok)
+      unfold advance
+      rw [Nat.add_assoc pos, Nat.add_assoc pos, Nat.add_assoc,
+        Nat.add_sub_of_le payload, Nat.add_sub_of_le padding]
+      exact Nat.le_refl _
     · contradiction
 
 theorem accepted_bumps (base used capacity grade : Nat) (rs : List Request)
@@ -859,52 +930,90 @@ theorem installed_byte_bump (cursor bytes limit : Nat)
     accepts cursor 0 bytes [⟨bytes, 1⟩] = true ∧
     checkedBumps cursor (limit - cursor) 0 [⟨bytes, 1⟩] = some bytes ∧
     cursor + bytes < 2^64 := by
-  have ok : accepts cursor 0 bytes [⟨bytes, 1⟩] = true := by simp [accepts, Nat.mod_one]
+  have ok : accepts cursor 0 bytes [⟨bytes, 1⟩] = true := by
+    simp only [accepts, Nat.mod_one]
+    exact ite_eq_left ⟨Nat.zero_lt_one, Nat.zero_le _, Nat.le_refl _⟩
+  have start : cursor ≤ limit := Nat.le_trans (Nat.le_add_right _ _) fits
   have valid := accepted_bumps cursor 0 (limit - cursor) bytes [⟨bytes, 1⟩]
-    (by omega) (by omega) ok
+    (by rw [Nat.zero_add]; exact Nat.le_sub_of_add_le (by rwa [Nat.add_comm]))
+    (by rwa [Nat.add_sub_of_le start]) ok
   exact ⟨ok, by simpa only [unchecked, advance, Nat.mod_one, Nat.add_zero, Nat.zero_add] using valid⟩
 
--- Prove the masking identity by bit position. The standard library
--- version depends on choice, outside the bootstrap axiom policy.
-private theorem mask_bit (n i : Nat) : Nat.testBit (2^n - 1) i = decide (i < n) := by
-  induction n generalizing i with
-  | zero =>
-    rw [Nat.pow_zero, Nat.sub_self, Nat.zero_testBit]
-    exact (decide_eq_false (Nat.not_lt_zero _)).symm
-  | succ n ih =>
-    have positive := Nat.two_pow_pos n
-    rw [Nat.pow_succ]
-    cases i with
-    | zero =>
-      rw [Nat.testBit_eq_decide_div_mod_eq, Nat.pow_zero, Nat.div_one]
-      rw [decide_eq_true (show (2^n * 2 - 1) % 2 = 1 by omega),
-        decide_eq_true (Nat.zero_lt_succ _)]
-    | succ i =>
-      rw [Nat.testBit_succ, show (2^n * 2 - 1) / 2 = 2^n - 1 by omega, ih]
-      exact Bool.eq_iff_iff.mpr (by simp only [decide_eq_true_eq, Nat.succ_lt_succ_iff])
+private theorem double_pred (m : Nat) (positive : 0 < m) : m * 2 - 1 = 1 + 2 * (m - 1) := by
+  cases m with
+  | zero => exact absurd positive (Nat.lt_irrefl 0)
+  | succ k =>
+    change (k + 1) * 2 - 1 = 1 + 2 * k
+    rw [Nat.add_mul, Nat.mul_comm k, Nat.add_comm 1]
+    rfl
 
-private theorem word_mask (a n : Nat) : a &&& (2^n - 1) = a % 2^n := by
-  apply Nat.eq_of_testBit_eq
-  intro i
-  rw [Nat.testBit_and, mask_bit, Nat.testBit_mod_two_pow, Bool.and_comm]
+private theorem mod_twice (a m : Nat) (positive : 0 < m) :
+    a % (2 * m) = a % 2 + 2 * (a / 2 % m) := by
+  have below : a % 2 + 2 * (a / 2 % m) < 2 * m := by
+    apply Nat.lt_of_lt_of_le (Nat.add_lt_add_right (Nat.mod_lt a (by decide : 0 < 2)) _)
+    rw [Nat.add_comm, ← Nat.mul_succ]
+    exact Nat.mul_le_mul_left 2 (Nat.succ_le_of_lt (Nat.mod_lt _ positive))
+  have parts : a % 2 + 2 * (a / 2 % m) + 2 * m * (a / 2 / m) = a := by
+    rw [Nat.mul_assoc, Nat.add_assoc, ← Nat.mul_add, Nat.mod_add_div, Nat.mod_add_div]
+  conv => lhs; rw [← parts]
+  rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt below]
+
+/-- Bitwise conjunction of the low `width` bits, one bit at a time. -/
+def andBits : Nat → Nat → Nat → Nat
+  | 0, _, _ => 0
+  | width + 1, a, b => a % 2 * (b % 2) + 2 * andBits width (a / 2) (b / 2)
+
+private theorem andBits_mask (width n a : Nat) (h : n ≤ width) :
+    andBits width a (2^n - 1) = a % 2^n := by
+  induction width generalizing n a with
+  | zero =>
+    rw [Nat.le_zero.mp h, Nat.pow_zero, Nat.mod_one]
+    rfl
+  | succ width ih =>
+    cases n with
+    | zero =>
+      change a % 2 * 0 + 2 * andBits width (a / 2) (2^0 - 1) = a % 2^0
+      rw [ih 0 (a / 2) (Nat.zero_le _), Nat.pow_zero, Nat.mod_one (a / 2), Nat.mod_one,
+        Nat.mul_zero]
+    | succ m =>
+      have parity : (2^(m+1) - 1) % 2 = 1 := by
+        rw [Nat.pow_succ, double_pred _ (Nat.two_pow_pos m), Nat.add_mul_mod_self_left]
+      have half : (2^(m+1) - 1) / 2 = 2^m - 1 := by
+        rw [Nat.pow_succ, double_pred _ (Nat.two_pow_pos m),
+          Nat.add_mul_div_left _ _ (by decide : 0 < 2)]
+        exact Nat.zero_add _
+      change a % 2 * ((2^(m+1) - 1) % 2) + 2 * andBits width (a / 2) ((2^(m+1) - 1) / 2)
+        = a % 2^(m+1)
+      rw [parity, half, ih m (a / 2) (Nat.le_of_succ_le_succ h), Nat.mul_one, Nat.pow_succ,
+        Nat.mul_comm (2^m), mod_twice a _ (Nat.two_pow_pos m)]
 
 /-- For an accepted power-of-two alignment, the reader masks the low
 bits of a wrapping word negation. The result is the exact gap to the
 next aligned address, including zero for an aligned address. -/
 def wordGap (address align : Nat) : Nat :=
-  ((2^64 - address) % 2^64) &&& (align - 1)
+  andBits wordBits ((wordModulus - address) % wordModulus) (align - 1)
 
 theorem word_gap_exact (a n : Nat) (word : a < 2^64) (power : n < 64) :
     wordGap a (2^n) = (2^n - a % 2^n) % 2^n := by
-  have divides : (2:Nat)^n ∣ 2^64 := Nat.pow_dvd_pow 2 (Nat.le_of_lt power)
-  rw [wordGap, word_mask, Nat.mod_mod_of_dvd _ divides]
+  have divides : (2:Nat)^n ∣ wordModulus := Nat.pow_dvd_pow 2 (Nat.le_of_lt power)
+  rw [wordGap, andBits_mask wordBits n _ (Nat.le_of_lt power), Nat.mod_mod_of_dvd _ divides]
   obtain ⟨q, hq⟩ := divides
   apply Nat.mod_eq_mod_iff.mpr
   refine ⟨a / 2^n + 1, q, ?_⟩
   rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm (a / 2^n), Nat.mul_comm q, ← hq]
   have split := Nat.mod_add_div a (2^n)
   have remainder := Nat.mod_lt a (Nat.two_pow_pos n)
-  omega
+  generalize a % 2^n = low, 2^n * (a / 2^n) = high at split remainder ⊢
+  change a < wordModulus at word
+  generalize wordModulus = size at word ⊢
+  generalize (2:Nat)^n = step at remainder ⊢
+  subst split
+  obtain ⟨above, rfl⟩ : ∃ above, size = above + (low + high) :=
+    ⟨size - (low + high), (Nat.sub_add_cancel (Nat.le_of_lt word)).symm⟩
+  obtain ⟨gap, rfl⟩ : ∃ gap, step = gap + low :=
+    ⟨step - low, (Nat.sub_add_cancel (Nat.le_of_lt remainder)).symm⟩
+  rw [Nat.add_sub_cancel, Nat.add_sub_cancel, Nat.add_left_comm gap, Nat.add_comm high,
+    Nat.add_assoc]
 
 theorem word_gap_aligned (a n : Nat) (word : a < 2^64) (power : n < 64) :
     (a + wordGap a (2^n)) % 2^n = 0 ∧
@@ -915,11 +1024,14 @@ theorem word_gap_aligned (a n : Nat) (word : a < 2^64) (power : n < 64) :
   · rw [Nat.add_mod_mod, ← Nat.mod_add_mod a (2^n),
       Nat.add_sub_of_le (Nat.le_of_lt remainder), Nat.mod_self]
   · intro p before
-    by_cases exact : a % 2^n = 0
-    · simp [exact] at before
+    by_cases aligned : a % 2^n = 0
+    · simp [aligned] at before
     · have short := Nat.mod_le (2^n - a % 2^n) (2^n)
-      rw [← Nat.mod_add_mod a (2^n), Nat.mod_eq_of_lt (by omega)]
-      omega
+      have inside : a % 2^n + p < 2^n := by
+        rw [Nat.add_comm]
+        exact Nat.add_lt_of_lt_sub (Nat.lt_of_lt_of_le before short)
+      rw [← Nat.mod_add_mod a (2^n), Nat.mod_eq_of_lt inside]
+      exact fun zero => aligned (Nat.eq_zero_of_add_eq_zero_right zero)
 
 /-- The reader first tests the gap against the remaining grade, then the
 payload against the difference. It advances only after both tests. -/
@@ -942,15 +1054,19 @@ private theorem wordReplay_accepts (base pos available : Nat) (rs : List Request
     obtain ⟨n, bits, align⟩ := power r (by simp)
     have padding : wordGap (base + pos) r.align =
         (r.align - (base + pos) % r.align) % r.align := by
-      rw [align, word_gap_exact _ n (by omega) bits]
+      rw [align, word_gap_exact _ n (Nat.lt_of_le_of_lt (Nat.le_add_right _ _) room) bits]
     have positive : 0 < r.align := align.symm ▸ Nat.two_pow_pos n
     simp only [wordReplay, padding] at ok
     split at ok
     · next valid =>
       simp only [accepts, ite_eq_left (And.intro positive valid), advance,
         Nat.add_assoc pos, Nat.sub_sub]
-      exact ih _ _ (fun t ht => power t (by simp [ht])) (by omega) ok
-    · contradiction
+      refine ih _ _ (fun t ht => power t (by simp [ht])) ?_ ok
+      have fit := Nat.add_le_of_le_sub valid.1 valid.2
+      rw [Nat.add_comm] at fit
+      rw [Nat.add_assoc base, Nat.add_assoc pos, Nat.add_sub_of_le fit, ← Nat.add_assoc]
+      exact room
+    · cases ok
 
 theorem wire_bumps (base used capacity grade : Nat) (rs : List Request)
     (power : ∀ r ∈ rs, ∃ n < 64, r.align = 2^n)
@@ -959,7 +1075,8 @@ theorem wire_bumps (base used capacity grade : Nat) (rs : List Request)
     checkedBumps base capacity used rs = some (unchecked base used rs) ∧
     base + unchecked base used rs < 2^64 :=
   accepted_bumps base used capacity grade rs fits word
-    (wordReplay_accepts base used grade rs power (by omega) ok)
+    (wordReplay_accepts base used grade rs power
+      (by rw [Nat.add_assoc]; exact Nat.lt_of_le_of_lt (Nat.add_le_add_left fits base) word) ok)
 
 end Region
 
@@ -1028,8 +1145,11 @@ private theorem identity_lanes (offset : Nat) (lanes : List (Nat × Nat))
   | nil => rfl
   | cons head tail ih =>
     rcases head with ⟨x,y⟩
-    simp only [laneCheck, Bool.and_eq_true, beq_iff_eq] at ok
-    obtain ⟨⟨rfl,rfl⟩,rest⟩ := ok
+    simp only [laneCheck, Bool.and_eq_true] at ok
+    obtain ⟨⟨first,second⟩,rest⟩ := ok
+    have left : x = offset := of_decide_eq_true first
+    have right : y = offset := of_decide_eq_true second
+    subst left right
     simp only [List.length_cons, List.range', List.map_cons, List.cons.injEq, true_and]
     exact ih _ rest
 
@@ -1052,7 +1172,8 @@ theorem map_refines_scalar {k : Kind} (op : IntOp) (xs ys : Nat → Value k)
     rw [shape] at member
     obtain ⟨i, hi, rfl⟩ := List.mem_map.mp member
     have lt := List.mem_range.mp hi
-    exact ⟨by dsimp; omega, by dsimp; omega⟩
+    have inside := Nat.lt_of_lt_of_le (Nat.add_lt_add_left lt start) room
+    exact ⟨inside, inside⟩
 
 end Simd
 

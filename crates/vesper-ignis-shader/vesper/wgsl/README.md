@@ -2,7 +2,7 @@
 
 The tool takes WGSL source and output paths. It reads at most one byte past the 1 MiB source limit to detect oversized inputs. It resolves names and checks operand types, then writes little-endian SPIR-V 1.3. The test inputs cover the six tensor and four broadphase kernels, four Ignis Vulkan shaders and six assembled scene kernels. The acceptance task composes the same sources as `@vesper/gpu-compute` and the Ignis scene.
 
-The supported profile includes compute, vertex and fragment entries, scalar and vector arithmetic, helper functions, branches, loops and short-circuit operators. Group-zero descriptors can occupy distinct slots 0 through 15 in any declaration order. The GPU compute runtime requires a consecutive subset starting at zero. Buffers support std430 records, fixed arrays and runtime arrays. Array accesses clamp unsigned indices to the last valid element before forming a pointer. The compiler uses the declared length for workgroup, local and record arrays, and obtains storage-buffer lengths from the descriptor at dispatch. Bind at least one complete element. An undersized descriptor has no valid index and relies on the device's robust buffer access. The frontend also supports immediate parameters, workgroup memory, 2D sampled images and writable rgba8unorm images. The layout library calculates std140 and std430 offsets, alignment, array stride and tail padding. Represent a column-major matrix as an array of column vectors.
+The supported profile includes compute, vertex and fragment entries, scalar and vector arithmetic, helper functions, branches, loops and short-circuit operators. Group-zero descriptors can occupy distinct slots 0 through 15 in any declaration order. The GPU compute runtime requires a consecutive subset starting at zero. Buffers support std430 records, fixed arrays and runtime arrays. Array accesses clamp unsigned indices to the last valid element before forming a pointer. The compiler uses the declared length for workgroup, local and record arrays, and obtains storage-buffer lengths from the descriptor at dispatch. Bind at least one complete element. An undersized descriptor has no valid index and relies on the device's robust buffer access. The frontend also supports immediate parameters, workgroup memory, 2D sampled images and writable rgba8unorm images. The layout library calculates std140 and std430 offsets, alignment, array stride and tail padding. Represent a column-major matrix as an array of column vectors. A shift count is taken modulo 32, and `x / 0` is `x` and `x % 0` is 0.
 
 This profile has deliberately narrow entry signatures, record and vector constructors, and decimal ranges. Value-returning helpers support empty and typed argument lists, nested calls and trailing commas. The differential suite covers up to 64 arguments. It does not provide general WGSL validation, a Slang compiler or a drop-in replacement for all naga diagnostics.
 
@@ -47,6 +47,15 @@ immediate 8
 ```
 
 Entry lines give stage, name and compute workgroup dimensions. A buffer line gives slot, access and record size in bytes. For runtime arrays the size is the element stride. Indented lines give member offsets, names and types, including array counts and strides. Image bindings give access and image type. Records include unused fields. The check compares the exact text, including its final newline. The declaration order of bindings can change without changing this layout.
+
+## Buffers and workgroup memory
+
+Workgroup memory starts at zero. The entry's first invocation stores zeros and
+the workgroup waits for it before the body runs.
+
+A record that is bound as a whole buffer or as the immediate block can be bound
+more than once, but it cannot also be the element of a buffer array, because
+SPIR-V forbids one block inside another. The compiler refuses that module.
 
 ## Function-local values
 

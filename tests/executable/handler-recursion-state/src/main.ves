@@ -1,0 +1,375 @@
+// Handlers with state around recursive functions. The exit status is the
+// number of the first check that does not hold, or 0.
+
+effect Tally {
+    fn add(x: u64) -> u64;
+}
+
+effect Log {
+    fn push(x: u64) -> u64;
+    fn last() -> u64;
+}
+
+effect Seen {
+    fn note(x: u64) -> u64;
+}
+
+effect Other {
+    fn get() -> u64;
+}
+
+const DEPTH: u64 = 5;
+const BASE: u64 = 2;
+const ROUNDS: u64 = 4;
+// The deepest walk that does not raise, and one that does.
+const RAISE_PAST: u64 = 7;
+const DEEP: u64 = 9;
+// Added by a handler to what it catches.
+const CAUGHT_BONUS: u64 = 1000;
+
+// The results `vesper run` gives for the checks below.
+const TALLY_TOTAL: u64 = 263;
+const LOG_TOTAL: u64 = 378;
+const WRAPPED_TOTAL: u64 = 100;
+const CAUGHT_TOTAL: u64 = 1184;
+const NESTED_TOTAL: u64 = 224;
+const NESTED_CALL_TOTAL: u64 = 176;
+const UNSTATED_TOTAL: u64 = 1099;
+const ANSWERED_TOTAL: u64 = 77;
+const VISITED_TOTAL: u64 = 222;
+const STEPPED_TOTAL: u64 = 519;
+
+fn tally(d: u64) -> u64 eff [Tally] {
+    if d == 0 {
+        return Tally::add(1);
+    }
+    let a = Tally::add(d);
+    a +% tally(d -% 1)
+}
+
+fn counted() -> u64 {
+    handle Tally state total = 0 in {
+        let w = tally(4);
+        let x = Tally::add(100);
+        w +% x
+    } with {
+        return (value, total) => value +% total,
+        add(x, total, resume) => resume(total +% x, total +% x),
+    }
+}
+
+fn walk(d: u64) -> u64 eff [Log] {
+    if d == 0 {
+        return Log::last();
+    }
+    let n = Log::push(d *% 3);
+    n +% walk(d -% 1) +% Log::last()
+}
+
+fn total_of(in v: Slice[u64]) -> u64 {
+    let mut t: u64 = 0;
+    for i in 0..v.len() {
+        t = t +% v.try_get(i).unwrap_or(0);
+    }
+    t
+}
+
+// A state that owns memory, moved back to the handler at each resume.
+fn logged(base: u64) -> u64 {
+    handle Log state seen = ChunkSeq::new[u64]() in {
+        walk(DEPTH)
+    } with {
+        return (value, seen) => value +% total_of(in seen.as_slice()),
+        push(x, seen, resume) => {
+            let mut next = seen;
+            next.push(x +% base);
+            let n = next.len();
+            resume(n, sink next)
+        },
+        last(seen, resume) => {
+            let v = seen.try_get(seen.len() -% 1).unwrap_or(base);
+            resume(v, sink seen)
+        },
+    }
+}
+
+fn logged_rounds() -> u64 {
+    let mut i: u64 = 0;
+    let mut acc: u64 = 0;
+    while i < ROUNDS {
+        acc = acc +% logged(i);
+        i = i +% 1;
+    }
+    acc
+}
+
+// A handler in a function generic over its task's other effects.
+fn with_log[e: eff](base: u64, inout task: fn() -> u64 eff [Log, e]) -> (u64, u64) eff [e] {
+    handle Log state seen = ChunkSeq::new[u64]() in {
+        task()
+    } with {
+        return (value, seen) => (value, total_of(in seen.as_slice())),
+        push(x, seen, resume) => {
+            let mut next = seen;
+            next.push(x +% base);
+            let n = next.len();
+            resume(n, sink next)
+        },
+        last(seen, resume) => {
+            let v = seen.try_get(seen.len() -% 1).unwrap_or(base);
+            resume(v, sink seen)
+        },
+    }
+}
+
+fn wrapped() -> u64 {
+    let depth = DEPTH;
+    let (value, total) = with_log(BASE, || walk(depth));
+    value +% total
+}
+
+fn raising(d: u64) -> u64 eff [Seen, Fail[u64]] {
+    if d == 0 {
+        return 0;
+    }
+    if d > RAISE_PAST {
+        return Fail::raise(d);
+    }
+    let n = Seen::note(d *% 3);
+    n +% raising(d -% 1)
+}
+
+// A `Fail` handler inside the state handler, around the recursion.
+fn guarded(depth: u64) -> u64 {
+    handle Seen state seen = BASE in {
+        handle Fail[u64] in {
+            raising(depth)
+        } with {
+            return v => v,
+            raise(e, _) => e +% CAUGHT_BONUS,
+        }
+    } with {
+        return (value, seen) => value,
+        note(x, seen, resume) => resume(seen +% x, seen +% x),
+    }
+}
+
+fn with_seen[T: mod affine, e: eff](base: u64, inout task: fn() -> T eff [Seen, e]) -> T eff [e] {
+    handle Seen state seen = base in {
+        task()
+    } with {
+        return (value, seen) => value,
+        note(x, seen, resume) => resume(seen +% x, seen +% x),
+    }
+}
+
+fn guarded_in_closure(depth: u64) -> u64 {
+    with_seen(
+        BASE,
+        || {
+            handle Fail[u64] in {
+                raising(depth)
+            } with {
+                return v => v,
+                raise(e, _) => e +% CAUGHT_BONUS,
+            }
+        },
+    )
+}
+
+fn safe(depth: u64) -> u64 eff [Seen] {
+    handle Fail[u64] in {
+        raising(depth)
+    } with {
+        return v => v,
+        raise(e, _) => e +% CAUGHT_BONUS,
+    }
+}
+
+fn guarded_in_helper(depth: u64) -> u64 {
+    handle Seen state seen = BASE in {
+        safe(depth)
+    } with {
+        return (value, seen) => value,
+        note(x, seen, resume) => resume(seen +% x, seen +% x),
+    }
+}
+
+// A handler without state, whose closure handles the failure of the recursion.
+fn with_doubled[T: mod affine, e: eff](inout task: fn() -> T eff [Seen, e]) -> T eff [e] {
+    handle Seen in {
+        task()
+    } with {
+        return v => v,
+        note(x, resume) => resume(x +% x),
+    }
+}
+
+fn guarded_without_state(depth: u64) -> u64 {
+    with_doubled(
+        || {
+            handle Fail[u64] in {
+                raising(depth)
+            } with {
+                return v => v,
+                raise(e, _) => e +% CAUGHT_BONUS,
+            }
+        }
+    )
+}
+
+fn noted(d: u64) -> u64 eff [Seen] {
+    if d == 0 {
+        return 0;
+    }
+    let n = Seen::note(d *% 3);
+    n +% noted(d -% 1)
+}
+
+// A handler of another effect inside the state handler, whose body performs
+// the state handler's operation.
+fn nested() -> u64 {
+    handle Seen state seen = BASE in {
+        let w = noted(DEPTH);
+        let z = handle Other in {
+            Seen::note(1) +% Other::get()
+        } with {
+            return v => v,
+            get(resume) => resume(1),
+        };
+        w +% z
+    } with {
+        return (value, seen) => value,
+        note(x, seen, resume) => resume(seen +% x, seen +% x),
+    }
+}
+
+// A recursive call inside the nested handler's body.
+fn nested_around_call() -> u64 {
+    handle Seen state seen = BASE in {
+        handle Other in {
+            noted(DEPTH) +% Other::get()
+        } with {
+            return v => v,
+            get(resume) => resume(1),
+        }
+    } with {
+        return (value, seen) => value,
+        note(x, seen, resume) => resume(seen +% x, seen +% x),
+    }
+}
+
+fn walking(d: u64) -> u64 eff [Other, Fail[u64]] {
+    if d == 0 {
+        return Fail::raise(Other::get());
+    }
+    Other::get() +% walking(d -% 1)
+}
+
+// Both clauses of a `Fail` handler perform the effect of the handler around it,
+// which has no state.
+fn answered() -> u64 eff [Other] {
+    handle Fail[u64] in {
+        walking(3)
+    } with {
+        return v => v +% Other::get() *% 1000,
+        raise(e) => e +% Other::get() *% 10,
+    }
+}
+
+fn answered_in_clauses() -> u64 {
+    let step = 7u64;
+    handle Other in {
+        answered()
+    } with {
+        return v => v,
+        get(resume) => resume(step),
+    }
+}
+
+// A recursive function that hands a performing function on to itself and calls
+// it through another one.
+fn seen_once(x: u64) -> u64 eff [Seen] {
+    Seen::note(x)
+}
+
+fn applied(x: u64, in step: fn(u64) -> u64 eff [Seen]) -> u64 eff [Seen] {
+    step(x)
+}
+
+fn visit(d: u64, in step: fn(u64) -> u64 eff [Seen]) -> u64 eff [Seen] {
+    if d == 0 {
+        return 0;
+    }
+    let n = applied(d *% 3, in step);
+    n +% visit(d -% 1, in step)
+}
+
+fn visited() -> u64 {
+    handle Seen state seen = BASE in {
+        visit(DEPTH, in seen_once)
+    } with {
+        return (value, seen) => value +% seen,
+        note(x, seen, resume) => resume(seen +% x, seen +% x),
+    }
+}
+
+// A recursive function that binds a closure performing an effect, over one of
+// its own values, and calls it twice.
+fn stepped(d: u64) -> u64 eff [Seen] {
+    let scale = d +% BASE;
+    let step = |v: u64| Seen::note(v *% scale);
+    if d == 0 {
+        return step(d);
+    }
+    step(d) +% stepped(d -% 1)
+}
+
+fn stepping() -> u64 {
+    handle Seen state seen = BASE in {
+        stepped(DEPTH)
+    } with {
+        return (value, seen) => value +% seen,
+        note(x, seen, resume) => resume(seen +% x, seen +% x),
+    }
+}
+
+fn main() -> u64 {
+    if counted() != TALLY_TOTAL {
+        return 1;
+    }
+    if logged_rounds() != LOG_TOTAL {
+        return 2;
+    }
+    if wrapped() != WRAPPED_TOTAL {
+        return 3;
+    }
+    if guarded(DEPTH) +% guarded(DEEP) != CAUGHT_TOTAL {
+        return 4;
+    }
+    if guarded_in_closure(DEPTH) +% guarded_in_closure(DEEP) != CAUGHT_TOTAL {
+        return 5;
+    }
+    if guarded_in_helper(DEPTH) +% guarded_in_helper(DEEP) != CAUGHT_TOTAL {
+        return 6;
+    }
+    if nested() != NESTED_TOTAL {
+        return 7;
+    }
+    if nested_around_call() != NESTED_CALL_TOTAL {
+        return 8;
+    }
+    if guarded_without_state(DEPTH) +% guarded_without_state(DEEP) != UNSTATED_TOTAL {
+        return 9;
+    }
+    if answered_in_clauses() != ANSWERED_TOTAL {
+        return 10;
+    }
+    if visited() != VISITED_TOTAL {
+        return 11;
+    }
+    if stepping() != STEPPED_TOTAL {
+        return 12;
+    }
+    0
+}

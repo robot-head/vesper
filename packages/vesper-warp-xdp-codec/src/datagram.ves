@@ -1,13 +1,13 @@
 // Single-buffer AF_XDP, untagged Ethernet, IPv4 or IPv6 and UDP.
 // Endpoints are MAC || UDP port || IP in network byte order. Addresses
 // in descriptors are offsets into an aligned UMEM, never host pointers.
-use self::{DESCRIPTOR_BYTES, read_desc, write_desc};
+use self::{DESCRIPTOR_BYTES, desc_at, write_desc};
 
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "`xdp_slot` is exported, and its host callers read this word as no slot",
+)
 pub const UNAVAILABLE: u64 = 18446744073709551615;
-const DESC_WORDS: u64 = 3;
-const ADDRESS: u64 = 0;
-const LENGTH: u64 = 1;
-const OPTIONS: u64 = 2;
 const SMALL_CHUNK: u64 = 2048;
 const LARGE_CHUNK: u64 = 4096;
 const MAC_LEN: u64 = 6;
@@ -49,17 +49,23 @@ const ONES: u64 = 0xffff;
 
 // The caller acquires the peer counter before this call and releases
 // its own increment only after the descriptor and UMEM access complete.
-// Offset is relative to the first descriptor, after the mmap header.
-pub fn xdp_slot(entries: u32, producer: u32, consumer: u32, tx: bool) -> u64 {
+// Offset is relative to the first descriptor, after the mmap header. There is
+// none when the ring is full (`tx`) or empty, or its counters are invalid.
+pub fn slot_offset(entries: u32, producer: u32, consumer: u32, tx: bool) -> Option[u64] {
     if entries == 0 || (entries & (entries -% 1)) != 0 {
-        return UNAVAILABLE;
+        return Option::None;
     }
     let count = producer -% consumer;
     if count > entries || (tx && count == entries) || (!tx && count == 0) {
-        return UNAVAILABLE;
+        return Option::None;
     }
     let index = if tx { producer } else { consumer };
-    widen_u64(index & (entries -% 1)) *% DESCRIPTOR_BYTES
+    Option::Some(widen_u64(index & (entries -% 1)) *% DESCRIPTOR_BYTES)
+}
+
+// `slot_offset` as the exported word: `UNAVAILABLE` for no slot.
+pub fn xdp_slot(entries: u32, producer: u32, consumer: u32, tx: bool) -> u64 {
+    slot_offset(entries, producer, consumer, tx).unwrap_or(UNAVAILABLE)
 }
 
 fn fits(size: u64, chunk: u64, address: u64, n: u64) -> bool {
@@ -201,16 +207,11 @@ pub fn xdp_receive(
     inout remote: Slice[u8],
     inout dst: Slice[u8],
 ) -> u64 {
-    let mut desc = ChunkSeq::new[u64]();
-    desc.resize(DESC_WORDS, 0);
-    if !read_desc(in ring, slot, inout desc.as_slice_mut())
-        || desc.try_get(OPTIONS) != Option::Some(0)
-    {
-        return 0;
-    }
-    let address = desc.try_get(ADDRESS).unwrap_or(UNAVAILABLE);
-    let n = desc.try_get(LENGTH).unwrap_or(0);
-    if !fits(umem.len(), chunk, address, n) {
+    let (address, n, options) = match desc_at(in ring, slot) {
+        Option::Some(fields) => fields,
+        Option::None => return 0,
+    };
+    if options != 0 || !fits(umem.len(), chunk, address, n) {
         return 0;
     }
     receive(in umem[address..address +% n], in local, inout remote, inout dst)

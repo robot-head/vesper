@@ -8,7 +8,7 @@
 // row as it was (Rust keeps the old `Arc<str>` the same way). The arena is
 // compacted when its dead bytes outgrow the live ones.
 use @vesper-std/sugar::ensure;
-use @vesper/span::{Error as SpanError, Limits, Position, Range, line_table, span};
+use @vesper/span::{Error as SpanError, LINE_WORDS, Limits, Position, Range, line_table, span};
 
 // `StoreError`, variant for variant (prefixed: variants share one
 // namespace).
@@ -343,8 +343,28 @@ fn index_lines(in text: Str, limits: StoreLimits) -> ChunkSeq[u64] eff [Fail[Sto
     }
 }
 
+// `position` with a character past the end of its line moved to that end, as
+// the protocol reads it. A line past the text is left to be refused.
+fn within_line(in text: Str, in lines: ChunkSeq[u64], position: Position) -> Position {
+    let line = widen_u64(position.line);
+    if line >= lines.len() / LINE_WORDS {
+        return position;
+    }
+    let start = w(in lines.as_slice(), line *% LINE_WORDS);
+    let end = w(in lines.as_slice(), line *% LINE_WORDS +% 1);
+    let length = utf16_len(in text[start..end]);
+    if widen_u64(position.character) <= length {
+        return position;
+    }
+    Position { line: position.line, character: wrapping_u32(length) }
+}
+
 fn span_of(in text: Str, in lines: ChunkSeq[u64], limits: StoreLimits, range: Range) -> (u64, u64)
     eff [Fail[StoreError]] {
+    let range = Range {
+        start: within_line(in text, in lines, range.start),
+        end: within_line(in text, in lines, range.end),
+    };
     let got: Result[(u64, u64), SpanError] = handle Fail[SpanError] in {
         let bounds = span(in text, in lines[0..lines.len()], limits.index.max_work, range);
         span_ok(widen_u64(bounds.start), widen_u64(bounds.end))
@@ -588,6 +608,21 @@ pub fn doc_version(in store: Store, at: u64) -> i64 {
 
 pub fn doc_revision(in store: Store, at: u64) -> u64 {
     w(in store.revisions.as_slice(), at)
+}
+
+// Compare one live row without copying its URI or source out of the pool.
+// Document versions can change independently of either spelling.
+pub fn doc_matches(in store: Store, at: u64, in uri: Slice[u8], in text: Slice[u8]) -> bool {
+    if at >= store_len(in store)
+        || uri.len() != w(in store.uri_len.as_slice(), at)
+        || text.len() != w(in store.text_len.as_slice(), at)
+    {
+        return false;
+    }
+    let key = w(in store.uri_off.as_slice(), at);
+    let value = w(in store.text_off.as_slice(), at);
+    let pool = store.pool.as_bytes();
+    pool[key..key +% uri.len()].eq(in uri) && pool[value..value +% text.len()].eq(in text)
 }
 
 // The text of row `at`, appended to `out`.

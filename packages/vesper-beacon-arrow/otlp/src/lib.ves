@@ -27,9 +27,12 @@ pub copy struct Node {
     rule: u64,
     order: u64,
     depth: u64,
-    first: u64,
-    last: u64,
-    next: u64,
+    first: Option[u64],
+    last: Option[u64],
+    next: Option[u64],
+    // Siblings of the same order are a run. The first names the last here, and
+    // each of the others names the first; a run of one names nothing.
+    run: Option[u64],
     value: u64,
     start: u64,
     len: u64,
@@ -43,7 +46,8 @@ pub struct Otlp {
 }
 
 pub const ROOT: u64 = 0;
-pub const NONE: u64 = 0;
+// The tag of the root node, which no field of a message has.
+pub const ROOT_TAG: u64 = 0;
 const MAX_FIELDS: u64 = 1048576;
 const MAX_BYTES: u64 = 67108864;
 
@@ -54,9 +58,10 @@ fn blank(tag: u64, kind: u64, rule: u64, order: u64, depth: u64) -> Node {
         rule,
         order,
         depth,
-        first: NONE,
-        last: NONE,
-        next: NONE,
+        first: Option::None,
+        last: Option::None,
+        next: Option::None,
+        run: Option::None,
         value: 0,
         start: 0,
         len: 0,
@@ -102,15 +107,15 @@ pub fn otlp_export_result(in m: Otlp) -> ExportResult eff [Fail[Error]] {
         Fail::raise(Error::WrongField);
     }
     let mut result = ExportResult {
-        partial: root.first != NONE,
+        partial: root.first.is_some(),
         rejected: 0,
         warning: ChunkSeq::new[u8](),
     };
-    if result.partial {
-        let partial = node(in m, root.first);
+    if let Option::Some(first) = root.first {
+        let partial = node(in m, first);
         let mut index = partial.first;
-        while index != NONE {
-            let field = node(in m, index);
+        while let Option::Some(at) = index {
+            let field = node(in m, at);
             if field.kind == Kind::Int64 {
                 result.rejected = wrapping_i64(field.value);
             } else {
@@ -153,7 +158,9 @@ fn lookup(in m: Otlp, parent: u64, tag: u64) -> Spec eff [Fail[Error]] {
 }
 
 // A singular scalar is overwritten. Repeated fields append in encounter
-// order. Reuse a child when another fragment of the same message arrives.
+// order. Reuse a child when another fragment of the same message arrives. The
+// walk steps over the repeats of a field, so it takes at most one step for each
+// field of the message.
 pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Error]] {
     let mut p = node(in m, parent);
     let depth = p.depth +% 1;
@@ -161,31 +168,39 @@ pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Er
         Fail::raise(Error::TooDeep);
     }
     let append = s.rule == Rule::Repeated || s.rule == Rule::Packed;
-    let mut before = NONE;
+    let mut before: Option[u64] = Option::None;
+    let mut run: Option[u64] = Option::None;
     let mut at = p.first;
-    if p.last != NONE {
-        let tail = node(in m, p.last);
+    if let Option::Some(last) = p.last {
+        let tail = node(in m, last);
         if tail.order < s.order || (append && tail.order == s.order) {
+            if tail.order == s.order {
+                run = if tail.run.is_none() { p.last } else { tail.run };
+            }
             before = p.last;
-            at = NONE;
+            at = Option::None;
         }
     }
-    while at != NONE {
-        let entry = node(in m, at);
+    while let Option::Some(found) = at {
+        let entry = node(in m, found);
         if entry.order > s.order {
             break;
         }
         if entry.order == s.order && !append {
             if entry.tag == tag {
-                return at;
+                return found;
             }
             let mut replacement = blank(tag, s.kind, s.rule, s.order, depth);
             replacement.next = entry.next;
-            let _ = m.nodes.try_set(at, replacement);
-            return at;
+            let _ = m.nodes.try_set(found, replacement);
+            return found;
         }
-        before = at;
-        at = entry.next;
+        let tail_of_run = entry.run.unwrap_or(found);
+        before = Option::Some(tail_of_run);
+        if entry.order == s.order {
+            run = at;
+        }
+        at = node(in m, tail_of_run).next;
     }
     let id = m.nodes.len();
     if id > m.node_limit {
@@ -193,16 +208,25 @@ pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Er
     }
     let mut value = blank(tag, s.kind, s.rule, s.order, depth);
     value.next = at;
+    value.run = run;
     m.nodes.push(value);
-    if before == NONE {
-        p.first = id;
-    } else {
-        let mut prev = node(in m, before);
-        prev.next = id;
-        let _ = m.nodes.try_set(before, prev);
+    match before {
+        Option::Some(before) => {
+            let mut prev = node(in m, before);
+            prev.next = Option::Some(id);
+            let _ = m.nodes.try_set(before, prev);
+        },
+        Option::None => {
+            p.first = Option::Some(id);
+        },
     }
-    if at == NONE {
-        p.last = id;
+    if let Option::Some(run) = run {
+        let mut first = node(in m, run);
+        first.run = Option::Some(id);
+        let _ = m.nodes.try_set(run, first);
+    }
+    if at.is_none() {
+        p.last = Option::Some(id);
     }
     let _ = m.nodes.try_set(parent, p);
     id

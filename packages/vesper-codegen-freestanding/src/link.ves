@@ -77,7 +77,6 @@ const SYM_UNRESOLVED: u8 = 0;
 const SYM_RESOLVED: u8 = 1;
 const UNDERSCORE: u8 = 95;
 const MIN_LINKER_SYMBOL_LEN: u64 = 9;
-const NO_OUT_SECTION: u8 = 255;
 const WORD_BYTES: u64 = 8;
 const SYM_INDEX_SHIFT: u32 = 32;
 const REL_TYPE_MASK: u64 = 4294967295;
@@ -93,6 +92,27 @@ const AARCH64_CALL26_LIMIT: u64 = 0x10000000;
 const AARCH64_CALL26_OP_MASK: u32 = 0xfc000000;
 const AARCH64_CALL26_IMM_MASK: u32 = 0x3ffffff;
 const AARCH64_CALL26_SHIFT: u32 = 2;
+// `adrp` takes the distance in 4 KiB pages as a signed 21-bit field, split
+// into two low bits and nineteen high bits.
+const AARCH64_PAGE_SHIFT: u32 = 12;
+const AARCH64_PAGE_OFFSET_MASK: u64 = 0xfff;
+const AARCH64_ADRP_BIAS: u64 = 0x1_0000_0000;
+const AARCH64_ADRP_LIMIT: u64 = 0x2_0000_0000;
+const AARCH64_ADRP_OP_MASK: u32 = 0x9f00001f;
+const AARCH64_ADRP_LOW_MASK: u32 = 0x3;
+const AARCH64_ADRP_LOW_SHIFT: u32 = 29;
+const AARCH64_ADRP_HIGH_MASK: u32 = 0x1ffffc;
+const AARCH64_ADRP_HIGH_SHIFT: u32 = 3;
+// The page offset's field in an `add` with an immediate.
+const AARCH64_ADD_OP_MASK: u32 = 0xffc003ff;
+const AARCH64_LO12_SHIFT: u32 = 10;
+// A position-independent object loads a symbol's address from the global
+// offset table with `ldr xD, [xN, #slot]`. A static image has no table, so the
+// load becomes `add xD, xN, #offset`, which yields the address itself.
+const AARCH64_LDR_X_MASK: u32 = 0xffc00000;
+const AARCH64_LDR_X: u32 = 0xf9400000;
+const AARCH64_ADD_X: u32 = 0x91000000;
+const AARCH64_REGISTERS_MASK: u32 = 0x3ff;
 const RISCV_CALL_BIAS: u64 = 0x80000000;
 const RISCV_CALL_LIMIT: u64 = 0xfffff800;
 const RISCV_HI_ROUND: u64 = 0x800;
@@ -270,7 +290,9 @@ pub copy struct Linked {
     name_hash: u64,
     address: u64,
     size: u64,
-    out_index: u8,
+    // The output section its piece is placed in; none for a symbol the
+    // linker defines.
+    out_index: Option[u8],
     global: bool,
 }
 
@@ -367,7 +389,7 @@ fn linked_at(in linked: Slice[Linked], i: u64) -> Linked {
             name_hash: 0,
             address: 0,
             size: 0,
-            out_index: NO_OUT_SECTION,
+            out_index: Option::None,
             global: false,
         },
     }
@@ -692,7 +714,7 @@ impl Linker {
                     name_hash: hash,
                     address,
                     size: symbol.size,
-                    out_index: piece.out_index,
+                    out_index: Option::Some(piece.out_index),
                     global,
                 });
             }
@@ -986,6 +1008,42 @@ impl Linker {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
                 let _ = self.piece_data.try_write_u64_le(at, s_plus_a);
+            } else if r_type == RelType::Aarch64AdrPage || r_type == RelType::Aarch64GotPage {
+                if add(offset, INSN_BYTES) > piece_data_len {
+                    return (RELOC_ERR_PAST_SEC, sym_index, r_type);
+                }
+                let place = add(piece_address, offset);
+                let pages = (s_plus_a & ~AARCH64_PAGE_OFFSET_MASK)
+                    -% (place & ~AARCH64_PAGE_OFFSET_MASK);
+                if pages +% AARCH64_ADRP_BIAS >= AARCH64_ADRP_LIMIT {
+                    return (RELOC_ERR_RANGE, sym_index, r_type);
+                }
+                let mut word: u32 = 0;
+                if let Option::Some(v) = self.piece_data.try_read_u32_le(at) {
+                    word = v;
+                }
+                let imm = wrapping_u32(wrapping_shr_u64(pages, AARCH64_PAGE_SHIFT));
+                let patched = (word & AARCH64_ADRP_OP_MASK)
+                    | ((imm & AARCH64_ADRP_LOW_MASK) << AARCH64_ADRP_LOW_SHIFT)
+                    | ((imm & AARCH64_ADRP_HIGH_MASK) << AARCH64_ADRP_HIGH_SHIFT);
+                let _ = self.piece_data.try_write_u32_le(at, patched);
+            } else if r_type == RelType::Aarch64AddLo12 || r_type == RelType::Aarch64GotLo12 {
+                if add(offset, INSN_BYTES) > piece_data_len {
+                    return (RELOC_ERR_PAST_SEC, sym_index, r_type);
+                }
+                let mut word: u32 = 0;
+                if let Option::Some(v) = self.piece_data.try_read_u32_le(at) {
+                    word = v;
+                }
+                if r_type == RelType::Aarch64GotLo12 {
+                    if (word & AARCH64_LDR_X_MASK) != AARCH64_LDR_X {
+                        return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
+                    }
+                    word = AARCH64_ADD_X | (word & AARCH64_REGISTERS_MASK);
+                }
+                let low = wrapping_u32(s_plus_a & AARCH64_PAGE_OFFSET_MASK);
+                let patched = (word & AARCH64_ADD_OP_MASK) | (low << AARCH64_LO12_SHIFT);
+                let _ = self.piece_data.try_write_u32_le(at, patched);
             } else {
                 return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
             }
@@ -1387,7 +1445,7 @@ impl Linker {
                 name_hash: 0,
                 address: value,
                 size: 0,
-                out_index: NO_OUT_SECTION,
+                out_index: Option::None,
                 global: true,
             });
         }
@@ -1778,28 +1836,10 @@ pub fn symbol_section(in secs: ChunkSeq[OutSec], symbol: Linked) -> u64 {
         return Absent::Row;
     }
     let addr = symbol.address;
-    let hint = widen_u64(symbol.out_index);
-    if hint < secs.len() {
-        let out_sec = match secs.try_get(hint) {
-            Option::Some(v) => v,
-            Option::None => OutSec {
-                name: 0,
-                address: 0,
-                mem_bytes: 0,
-                nobits: true,
-                writable: false,
-                executable: false,
-            },
-        };
-        let size = if out_sec.mem_bytes == 0 {
-            1
-        } else {
-            out_sec.mem_bytes
-        };
-        let clears_prev = if hint == 0 {
-            true
-        } else {
-            let prev = match secs.try_get(sub(hint, 1)) {
+    if let Option::Some(index) = symbol.out_index {
+        let hint = widen_u64(index);
+        if hint < secs.len() {
+            let out_sec = match secs.try_get(hint) {
                 Option::Some(v) => v,
                 Option::None => OutSec {
                     name: 0,
@@ -1810,15 +1850,35 @@ pub fn symbol_section(in secs: ChunkSeq[OutSec], symbol: Linked) -> u64 {
                     executable: false,
                 },
             };
-            let prev_size = if prev.mem_bytes == 0 {
+            let size = if out_sec.mem_bytes == 0 {
                 1
             } else {
-                prev.mem_bytes
+                out_sec.mem_bytes
             };
-            addr >= add(prev.address, prev_size)
-        };
-        if clears_prev && addr >= out_sec.address && addr < add(out_sec.address, size) {
-            return hint;
+            let clears_prev = if hint == 0 {
+                true
+            } else {
+                let prev = match secs.try_get(sub(hint, 1)) {
+                    Option::Some(v) => v,
+                    Option::None => OutSec {
+                        name: 0,
+                        address: 0,
+                        mem_bytes: 0,
+                        nobits: true,
+                        writable: false,
+                        executable: false,
+                    },
+                };
+                let prev_size = if prev.mem_bytes == 0 {
+                    1
+                } else {
+                    prev.mem_bytes
+                };
+                addr >= add(prev.address, prev_size)
+            };
+            if clears_prev && addr >= out_sec.address && addr < add(out_sec.address, size) {
+                return hint;
+            }
         }
     }
     for i in 0..secs.len() {

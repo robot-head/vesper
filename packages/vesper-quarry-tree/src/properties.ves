@@ -1,0 +1,310 @@
+// Properties of the B+Tree against a plain sorted table: whatever versions are
+// put and removed, the tree holds what the table holds, in key order, and
+// stays valid.
+test {
+    use self::{Key, Pages, TreeCfg, TreeError};
+    use self::entries::{Entries, entries_new, is_tomb, key_at, stride, word};
+    use self::leaf::{
+        COL_FIRST,
+        COL_FIXED,
+        COL_KIND,
+        COL_LENGTH,
+        COL_NULL,
+        COL_VAR,
+        COL_WORDS,
+        HEAD_WORDS,
+    };
+    use self::mem::{MemMap, mem_pager};
+    use self::steps::{TAG_TEXT, TAG_U64};
+    use self::tree::{Visitor, insert, new_leaf, remove, tree_check, visit};
+
+    // Rows and timestamps are drawn from a small range so that puts and
+    // removes meet the same keys.
+    const ROWS: u64 = 48;
+    const STAMPS: u64 = 4;
+    // Lengths up to this make leaves split on their bytes before their count.
+    const MAX_TEXT: u64 = 3500;
+    const LETTER_A: u64 = 97;
+    const LETTERS: u64 = 26;
+    // Node limits small enough that a few dozen versions make a tree several
+    // levels deep.
+    const MIN_FANOUT: u64 = 3;
+    const FANOUTS: u64 = 5;
+    const MIN_LEAF: u64 = 2;
+    const LEAVES: u64 = 8;
+    const FIRST_PAGE: u64 = 1;
+    const NCOLS: u64 = 2;
+    const LAST_INV_TS: u64 = 18446744073709551615;
+
+    @derive(Arbitrary)
+    copy enum TreeOp {
+        Put(u8, u8, bool, u64, u16),
+        Remove(u8, u8),
+        // Visit between two rows.
+        Scan(u8, u8),
+    }
+
+    copy struct Version {
+        rowid: u64,
+        inv_ts: u64,
+        tomb: bool,
+        number: u64,
+        text_len: u64,
+    }
+
+    // The byte at `i` of the text of a version.
+    fn text_byte(rowid: u64, inv_ts: u64, i: u64) -> u8 {
+        wrapping_u8(LETTER_A +% ((rowid +% inv_ts +% i) % LETTERS))
+    }
+
+    fn one_version(v: Version) -> Entries {
+        let mut e = entries_new(NCOLS);
+        e.n = 1;
+        e.flat.push(v.rowid);
+        e.flat.push(v.inv_ts);
+        e.flat.push(if v.tomb { 1 } else { 0 });
+        // A tombstone's columns are all null.
+        if v.tomb {
+            for _ in 0..(NCOLS *% COL_WORDS) {
+                e.flat.push(COL_NULL);
+            }
+            return e;
+        }
+        e.flat.push(COL_FIXED);
+        e.flat.push(v.number);
+        e.flat.push(0);
+        e.flat.push(COL_VAR);
+        e.flat.push(0);
+        e.flat.push(v.text_len);
+        for i in 0..v.text_len {
+            e.pool.push(text_byte(v.rowid, v.inv_ts, i));
+        }
+        e
+    }
+
+    // Whether entry `i` of `e` holds `v`.
+    fn holds(in e: Entries, i: u64, v: Version) -> bool {
+        let key = key_at(in e, i);
+        if key.rowid != v.rowid || key.inv_ts != v.inv_ts || is_tomb(in e, i) != v.tomb {
+            return false;
+        }
+        if v.tomb {
+            return true;
+        }
+        let at = i *% stride(e.ncols);
+        let number = at +% HEAD_WORDS;
+        let text = number +% COL_WORDS;
+        let flat = e.flat.as_slice();
+        if word(flat, number +% COL_KIND) != COL_FIXED
+            || word(flat, number +% COL_FIRST) != v.number
+        {
+            return false;
+        }
+        if word(flat, text +% COL_KIND) != COL_VAR || word(flat, text +% COL_LENGTH) != v.text_len {
+            return false;
+        }
+        let start = word(flat, text +% COL_FIRST);
+        for k in 0..v.text_len {
+            if e.pool.try_get(start +% k) != Option::Some(text_byte(v.rowid, v.inv_ts, k)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn before(a: Version, rowid: u64, inv_ts: u64) -> bool {
+        a.rowid < rowid || (a.rowid == rowid && a.inv_ts < inv_ts)
+    }
+
+    // The index of the first version of `table` not before the key.
+    fn lower(in table: ChunkSeq[Version], rowid: u64, inv_ts: u64) -> u64 {
+        let mut i: u64 = 0;
+        while i < table.len() {
+            match table.try_get(i) {
+                Option::Some(v) => if !before(v, rowid, inv_ts) {
+                    break;
+                },
+                Option::None => break,
+            }
+            i = i +% 1;
+        }
+        i
+    }
+
+    fn has_key(in table: ChunkSeq[Version], at: u64, rowid: u64, inv_ts: u64) -> bool {
+        match table.try_get(at) {
+            Option::Some(v) => v.rowid == rowid && v.inv_ts == inv_ts,
+            Option::None => false,
+        }
+    }
+
+    // `table` with `added` at `at`, or without the version at `at`.
+    fn spliced(in table: ChunkSeq[Version], at: u64, added: Option[Version]) -> ChunkSeq[Version] {
+        let mut r#out = ChunkSeq::new[Version]();
+        for i in 0..table.len() {
+            if i == at {
+                match added {
+                    Option::Some(v) => r#out.push(v),
+                    Option::None => continue,
+                }
+            }
+            if let Option::Some(v) = table.try_get(i) {
+                r#out.push(v);
+            }
+        }
+        if at == table.len() {
+            if let Option::Some(v) = added {
+                r#out.push(v);
+            }
+        }
+        r#out
+    }
+
+    // Matches each version a visit reaches against `table` from `next` on.
+    affine struct Compare {
+        table: ChunkSeq[Version],
+        next: u64,
+        wrong: bool,
+    }
+
+    impl Visitor for Compare {
+        fn entry(inout self, in e: Entries, i: u64) -> Result[bool, TreeError] {
+            match self.table.try_get(self.next) {
+                Option::Some(v) => if !holds(in e, i, v) {
+                    self.wrong = true;
+                },
+                Option::None => self.wrong = true,
+            }
+            self.next = self.next +% 1;
+            Result::Ok(!self.wrong)
+        }
+    }
+
+    // Whether visiting rows `lo..=hi` reaches exactly the table's versions of
+    // those rows.
+    fn scan_matches(
+        in pager: Pages[MemMap],
+        root: u64,
+        in table: ChunkSeq[Version],
+        lo: u64,
+        hi: u64,
+    ) -> bool {
+        let first = lower(in table, lo, 0);
+        let end = lower(in table, hi +% 1, 0);
+        let mut copy = ChunkSeq::new[Version]();
+        for i in 0..table.len() {
+            if let Option::Some(v) = table.try_get(i) {
+                copy.push(v);
+            }
+        }
+        let mut seen = Compare { table: copy, next: first, wrong: false };
+        let from = Key { rowid: lo, inv_ts: 0 };
+        let to = Key { rowid: hi, inv_ts: LAST_INV_TS };
+        match visit(in pager, inout seen, NCOLS, root, from, to) {
+            Result::Ok(_) => !seen.wrong && seen.next == end,
+            Result::Err(_) => false,
+        }
+    }
+
+    // The operations come in runs: a generated sequence is short, and a
+    // sequence of sequences is long enough to split and merge inner nodes.
+    fn joined(in runs: ChunkSeq[ChunkSeq[TreeOp]]) -> ChunkSeq[TreeOp] {
+        let mut ops = ChunkSeq::new[TreeOp]();
+        for run in runs.as_slice() {
+            for i in 0..run.len() {
+                if let Option::Some(op) = run.try_get(i) {
+                    ops.push(op);
+                }
+            }
+        }
+        ops
+    }
+
+    @fuzz_prop
+    fn prop_tree_matches_a_sorted_table(
+        fanout: u8,
+        leaf_max: u8,
+        in runs: ChunkSeq[ChunkSeq[TreeOp]],
+    ) -> bool {
+        let cfg = TreeCfg {
+            fanout: MIN_FANOUT +% (widen_u64(fanout) % FANOUTS),
+            leaf_max: MIN_LEAF +% (widen_u64(leaf_max) % LEAVES),
+        };
+        let mut tags = ChunkSeq::new[u8]();
+        tags.push(wrapping_u8(TAG_U64));
+        tags.push(wrapping_u8(TAG_TEXT));
+        let mut pager = mem_pager(FIRST_PAGE);
+        let mut root: u64 = match new_leaf(inout pager, in tags.as_slice(), cfg) {
+            Result::Ok(id) => id,
+            Result::Err(_) => return false,
+        };
+        let mut table = ChunkSeq::new[Version]();
+        let ops = joined(in runs);
+        for n in 0..ops.len() {
+            match ops.try_get(n) {
+                Option::Some(TreeOp::Put(row, stamp, tomb, number, length)) => {
+                    let v = Version {
+                        rowid: widen_u64(row) % ROWS,
+                        inv_ts: widen_u64(stamp) % STAMPS,
+                        tomb,
+                        number,
+                        text_len: widen_u64(length) % MAX_TEXT,
+                    };
+                    let at = lower(in table, v.rowid, v.inv_ts);
+                    let present = has_key(in table, at, v.rowid, v.inv_ts);
+                    let e = one_version(v);
+                    match insert(inout pager, cfg, in tags.as_slice(), root, in e, 0) {
+                        Result::Ok(next) => {
+                            if present {
+                                return false;
+                            }
+                            root = next;
+                            table = spliced(in table, at, Option::Some(v));
+                        },
+                        // Only a key the tree already holds is refused.
+                        Result::Err(_) => if !present {
+                            return false;
+                        },
+                    }
+                },
+                Option::Some(TreeOp::Remove(row, stamp)) => {
+                    let key = Key {
+                        rowid: widen_u64(row) % ROWS,
+                        inv_ts: widen_u64(stamp) % STAMPS,
+                    };
+                    let at = lower(in table, key.rowid, key.inv_ts);
+                    let present = has_key(in table, at, key.rowid, key.inv_ts);
+                    match remove(inout pager, cfg, in tags.as_slice(), root, key) {
+                        Result::Ok(removed) => {
+                            if removed.existed != present {
+                                return false;
+                            }
+                            root = removed.root;
+                            if present {
+                                table = spliced(in table, at, Option::None);
+                            }
+                        },
+                        Result::Err(_) => return false,
+                    }
+                },
+                Option::Some(TreeOp::Scan(a, b)) => {
+                    let x = widen_u64(a) % ROWS;
+                    let y = widen_u64(b) % ROWS;
+                    let lo = if x < y { x } else { y };
+                    let hi = if x < y { y } else { x };
+                    if !scan_matches(in pager, root, in table, lo, hi) {
+                        return false;
+                    }
+                },
+                Option::None => (),
+            }
+            match tree_check(in pager, root, in tags.as_slice()) {
+                Result::Ok(shape) => if shape.versions != table.len() {
+                    return false;
+                },
+                Result::Err(_) => return false,
+            }
+        }
+        scan_matches(in pager, root, in table, 0, ROWS)
+    }
+}

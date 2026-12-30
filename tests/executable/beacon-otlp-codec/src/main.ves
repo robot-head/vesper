@@ -70,6 +70,26 @@ const BUILDER_FAILED: i32 = 1;
 const GROWTH_FAILED: i32 = 2;
 const LIMITS_FAILED: i32 = 3;
 const UNEXPECTED: i32 = 4;
+const INTERLEAVED_FAILED: i32 = 5;
+
+// The wire tags of a span's repeated messages, in field order, and of the text
+// field of each that the interleaving test numbers.
+const ATTRIBUTE_TAG: u8 = 74;
+const EVENT_TAG: u8 = 90;
+const LINK_TAG: u8 = 106;
+const KEY_TAG: u8 = 10;
+const EVENT_NAME_TAG: u8 = 18;
+const TRACE_STATE_TAG: u8 = 26;
+const SPAN_TAG: u8 = 18;
+const SCOPE_SPANS_TAG: u8 = 18;
+const RESOURCE_SPANS_TAG: u8 = 10;
+const INTERLEAVED: u64 = 40000;
+const INTERLEAVED_BYTES: u64 = 8388608;
+const INTERLEAVED_FIELDS: u64 = 1048576;
+// A child message holds one text field of five letters.
+const CHILD_BYTES: u8 = 7;
+const LETTERS: u64 = 5;
+const LETTER_COUNT: u64 = 26;
 
 fn golden() -> Str {
     include_str("data/codec.golden")
@@ -218,19 +238,18 @@ fn outcome(signal: Signal, response: bool, in bytes: Slice[u8], inout text: Chun
     if response && !readers_agree(in bytes) {
         text.push(DISAGREED_MARK);
     }
-    let hash: u64 = handle Fail[Error] in {
-        digest(signal, response, in bytes)
+    let hash: Option[u64] = handle Fail[Error] in {
+        Option::Some(digest(signal, response, in bytes))
     } with {
         return value => value,
-        raise(_, _) => ALL_ONES,
+        raise(_, _) => Option::None,
     };
-    if hash == ALL_ONES {
-        text.push(REFUSED_MARK);
-    } else {
-        for i in 0..HASH_NIBBLES {
+    match hash {
+        Option::None => text.push(REFUSED_MARK),
+        Option::Some(word) => for i in 0..HASH_NIBBLES {
             let shift = wrapping_u32(HASH_NIBBLES -% 1 -% i) *% NIBBLE_BITS;
-            text.push(digit(wrapping_shr_u64(hash, shift) & LOW_NIBBLE));
-        }
+            text.push(digit(wrapping_shr_u64(word, shift) & LOW_NIBBLE));
+        },
     }
 }
 
@@ -278,6 +297,7 @@ fn corpus(signal: Signal, response: bool, in message: Slice[u8], in want: Slice[
 }
 
 // The bytes a cell of `size` holds; a null cell, -1, holds none.
+@allow(adhoc_sentinel_protocol, reason = "the data under test writes a null cell as -1")
 fn cell_bytes(size: i64) -> u64 {
     let word = wrapping_u64(size);
     if word == ALL_ONES { 0 } else { word }
@@ -597,6 +617,65 @@ fn read_within(in bytes: Slice[u8], limit: u64, fields: u64) -> u64 {
     }
 }
 
+// A child message of a span: `field` holds the letters that number it.
+fn put_child(inout bytes: ChunkSeq[u8], tag: u8, field: u8, number: u64) {
+    bytes.push(tag);
+    bytes.push(CHILD_BYTES);
+    bytes.push(field);
+    bytes.push(wrapping_u8(LETTERS));
+    let mut rest = number;
+    for _ in 0..LETTERS {
+        bytes.push(LOWER_A +% wrapping_u8(rest % LETTER_COUNT));
+        rest = rest / LETTER_COUNT;
+    }
+}
+
+fn enclosed(tag: u8, in body: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(tag);
+    put_varint(inout bytes, body.len());
+    bytes.extend(in body);
+    bytes
+}
+
+fn span_request(in span: Slice[u8]) -> ChunkSeq[u8] {
+    let spans = enclosed(SPAN_TAG, in span);
+    let scope = enclosed(SCOPE_SPANS_TAG, in spans.as_slice());
+    enclosed(RESOURCE_SPANS_TAG, in scope.as_slice())
+}
+
+// Repeated fields that take turns on the wire are written field by field, each
+// in the order it came. A read that walks the earlier repeats of a field for
+// each new one takes minutes here.
+fn interleaved() -> bool eff [Fail[Error]] {
+    let mut mixed = ChunkSeq::new[u8]();
+    for i in 0..INTERLEAVED {
+        put_child(inout mixed, LINK_TAG, TRACE_STATE_TAG, i);
+        put_child(inout mixed, ATTRIBUTE_TAG, KEY_TAG, i);
+        put_child(inout mixed, EVENT_TAG, EVENT_NAME_TAG, i);
+    }
+    let mut sorted = ChunkSeq::new[u8]();
+    for i in 0..INTERLEAVED {
+        put_child(inout sorted, ATTRIBUTE_TAG, KEY_TAG, i);
+    }
+    for i in 0..INTERLEAVED {
+        put_child(inout sorted, EVENT_TAG, EVENT_NAME_TAG, i);
+    }
+    for i in 0..INTERLEAVED {
+        put_child(inout sorted, LINK_TAG, TRACE_STATE_TAG, i);
+    }
+    let request = span_request(in mixed.as_slice());
+    let message = otlp_read(
+        Signal::Traces,
+        in request.as_slice(),
+        INTERLEAVED_BYTES,
+        INTERLEAVED_FIELDS,
+    );
+    let written = otlp_write(in message);
+    let want = span_request(in sorted.as_slice());
+    written.as_slice().eq(in want.as_slice())
+}
+
 pub fn main() -> i32 {
     handle Fail[Error] in {
         let failed = lines();
@@ -608,6 +687,8 @@ pub fn main() -> i32 {
             GROWTH_FAILED
         } else if !limits() {
             LIMITS_FAILED
+        } else if !interleaved() {
+            INTERLEAVED_FAILED
         } else {
             0
         }

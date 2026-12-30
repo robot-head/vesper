@@ -57,6 +57,10 @@ use @vesper/native-lib::{
 pub const OBJECT_BUILT: u64 = 0;
 // Stage 2's front end made no calls input for the library; the object
 // path holds why (empty when the parked interface did not read back).
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "a status of the object step, not a value that stands for none"
+)
 pub const OBJECT_NO_CALLS: u64 = 1;
 // @vesper/native-lib answered with an error, which the object path holds.
 pub const OBJECT_FAILED: u64 = 2;
@@ -262,6 +266,25 @@ pub fn request_step_shared(
     in object: Slice[u8],
     optimize: bool,
 ) -> u64 eff [Ffi[StdFs]] {
+    let (status, _) = request_step_shared_interface(
+        sink front,
+        in triple,
+        in object,
+        optimize,
+        false,
+    );
+    status
+}
+
+// Return the exact interface supplied to the request when the CLI needs
+// it for the object. A copy made before lowering would be reclaimed.
+pub fn request_step_shared_interface(
+    sink front: LibraryFront,
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    optimize: bool,
+    keep_interface: bool,
+) -> (u64, ChunkSeq[u8]) eff [Ffi[StdFs]] {
     // Native lowering can reclaim the retained assembly arena. Only read
     // the parked interface and install the I/O handler after that reset.
     // The optimized library build runs the AST optimizer between the first
@@ -282,16 +305,16 @@ pub fn request_step_shared(
     match lowered {
         Option::Some(program) => {
             let mut program = program;
-            request_step_lowered(inout program, in triple, in object, optimize)
+            request_step_lowered(inout program, in triple, in object, optimize, keep_interface)
         },
         Option::None => {
             let why = native_front_end_error(in lower_why.as_slice());
             handle Fail[IoError] in {
                 write_path(in object, in why.as_slice());
-                OBJECT_NO_CALLS
+                (OBJECT_NO_CALLS, ChunkSeq::new[u8]())
             } with {
                 return v => v,
-                raise(_e, _k) => EXPORT_IO,
+                raise(_e, _k) => (EXPORT_IO, ChunkSeq::new[u8]()),
             }
         },
     }
@@ -302,7 +325,8 @@ fn request_step_lowered(
     in triple: Slice[u8],
     in object: Slice[u8],
     optimize: bool,
-) -> u64 eff [Ffi[StdFs]] {
+    keep_interface: bool,
+) -> (u64, ChunkSeq[u8]) eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let parked = read_path(in object);
         let n = parked.as_slice().try_read_u64_le(0).unwrap_or(0);
@@ -321,10 +345,14 @@ fn request_step_lowered(
             write_path(in object, in empty.as_slice());
             false
         };
-        if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }
+        let mut interface = ChunkSeq::new[u8]();
+        if made && keep_interface {
+            interface.extend(in parked[start..end]);
+        }
+        (if made { OBJECT_BUILT } else { OBJECT_NO_CALLS }, interface)
     } with {
         return v => v,
-        raise(_e, _k) => EXPORT_IO,
+        raise(_e, _k) => (EXPORT_IO, ChunkSeq::new[u8]()),
     }
 }
 
@@ -398,6 +426,7 @@ const PHASED_REQUEST_BYTES: u64 = 134217728;
 const PHASE_DONE: u64 = 0;
 
 // `stage2_heap_mark` outside Stage 2's self-built heap.
+@allow(adhoc_sentinel_protocol, reason = "what stage2_heap_mark answers outside Stage 2's own heap")
 const NO_HEAP_MARK: u64 = 0;
 
 const WALK_SUFFIX: Str = ".walk";
@@ -417,8 +446,6 @@ const BATCH_NEXT_WORD: u64 = 2;
 const BATCH_PLAN_WORDS_WORD: u64 = 3;
 const BATCH_VIEW_WORDS_WORD: u64 = 4;
 const BATCH_NESTED_WORDS_WORD: u64 = 5;
-// The instance count no batch has given yet.
-const NO_TOTAL: u64 = 18446744073709551615;
 const INVALID_BATCH: Str = "invalid generic specialization batch";
 const INVALID_FACTS: Str = "invalid facts answer";
 // What a read of a file takes besides its bytes (its records, the read's garbage).
@@ -858,7 +885,8 @@ fn phase_generics(
         return started;
     }
     let mut first: u64 = 0;
-    let mut expected_total: u64 = NO_TOTAL;
+    // The instance count, once a batch has given it.
+    let mut expected_total: Option[u64] = Option::None;
     loop {
         let (status, total, next) = phase_instance_batch(
             in object,
@@ -874,7 +902,7 @@ fn phase_generics(
         if next == total {
             return PHASE_DONE;
         }
-        expected_total = total;
+        expected_total = Option::Some(total);
         first = next;
     }
 }
@@ -885,7 +913,7 @@ fn phase_instance_batch(
     in walk_path: Slice[u8],
     in instances_path: Slice[u8],
     first: u64,
-    expected_total: u64,
+    expected_total: Option[u64],
 ) -> (u64, u64, u64) eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let req = read_path(in object);
@@ -913,7 +941,7 @@ fn phase_instance_batch(
             && next >= from
             && next <= total
             && (next != from || next == total)
-            && (expected_total == NO_TOTAL || expected_total == total)
+            && (expected_total.is_none() || expected_total == Option::Some(total))
             && rows <= words
             && plan_words <= words
             && view_words <= words

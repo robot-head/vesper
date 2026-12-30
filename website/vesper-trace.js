@@ -2,9 +2,9 @@
 // algebraic effect handler engine, and static layout analyzer.
 import { parseVesper } from './vesper-parse.js';
 import {
-  INT_SPECS, wrapInt, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
-  EffectSignal, evalIntBinOp, evalFloatBinOp, evalCast,
-  someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput,
+  INT_SPECS, wrapInt, coerceValue, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
+  EffectSignal, RUNTIME_ERROR, evalIntBinOp, evalFloatBinOp, evalCast,
+  someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput, compilerDisplay,
 } from './vesper-runtime.js';
 import {
   indexProgram, inferOwnershipMode, consumeBox, captureSnapshot, formatMacroVarName,
@@ -13,7 +13,7 @@ import { tryCallBuiltinPath, tryCallBuiltinMethod } from './vesper-builtins.js';
 
 export function extractDeclarations(ast) {
   const decls = {
-    structs: [], enums: [], quotients: [], traits: [], effects: [],
+    structs: [], enums: [], aliases: [], quotients: [], traits: [], effects: [],
     functions: [], sugars: ast.sugarDecls || [], verifyNotes: ast.verifyNotes || [],
   };
   for (const it of ast.items) {
@@ -23,6 +23,8 @@ export function extractDeclarations(ast) {
         fields: it.fields.map(f => ({ name: f.name, ty: f.ty, isGhost: f.isGhost, lane: f.lane })),
         line: it.line,
       });
+    } else if (it.kind === 'type_alias') {
+      decls.aliases.push({ name: it.name, generics: it.generics, target: it.target, line: it.line });
     } else if (it.kind === 'enum') {
       decls.enums.push({
         name: it.name, generics: it.generics, mode: it.mode, reprType: it.reprType, isRepr: it.isRepr,
@@ -81,11 +83,19 @@ class ContinueSignal {}
 class HandlerAbort { constructor(handlerId, value) { this.handlerId = handlerId; this.value = value; } }
 class NonTailResumeSuspend { constructor(replyVal, newState, hasNewState) { this.replyVal = replyVal; this.newState = newState; this.hasNewState = hasNewState; } }
 
+const TRACE_MILLIS = 3000;
+const CLOCK_CHECK_STEPS = 256;
+
+function* rangeValues(lo, end, ty) {
+  for (let cur = lo; cur < end; cur += 1n) yield mkInt(cur, ty);
+}
+
 export class Tracer {
-  constructor(ast, { maxSteps = 1500, maxFuel = 80000 } = {}) {
+  constructor(ast, { maxSteps = 1500, maxFuel = 80000, maxMillis = TRACE_MILLIS } = {}) {
     this.ast = ast;
     this.maxSteps = maxSteps;
     this.maxFuel = maxFuel;
+    this.deadline = Date.now() + maxMillis;
     this.fuel = 0;
     this.recording = true;
     this.lastHeapNote = '';
@@ -94,6 +104,8 @@ export class Tracer {
 
     this.structs = new Map();
     this.enums = new Map();
+    this.typeAliases = new Map();
+    this.typeParameters = new Set();
     this.quotients = new Map();
     this.methods = new Map();
     this.traits = new Map();
@@ -122,6 +134,11 @@ export class Tracer {
 
   tick() {
     if (++this.fuel > this.maxFuel) throw new Error('Execution fuel budget exceeded (80,000 steps).');
+    // The trace runs on the page's thread, and a step's cost grows with the
+    // state it copies, so time is bounded as well as steps.
+    if (this.fuel % CLOCK_CHECK_STEPS === 0 && Date.now() > this.deadline) {
+      throw new Error('Execution time budget exceeded (3 seconds).');
+    }
   }
 
   record(line, kind, summary) {
@@ -156,6 +173,22 @@ export class Tracer {
     };
   }
 
+  // What a closure captures: the bindings in scope, which later `let`s and the
+  // end of the block leave alone. A closure passed straight to a call shares
+  // them, so its writes reach the caller.
+  captureFrame(frame) {
+    if (!frame) return null;
+    const bindings = new Map(frame.bindings);
+    return { ...frame, bindings, parentFrame: this.captureFrame(frame.parentFrame) };
+  }
+
+  // A closure bound to a local owns its captures: their values as they are now.
+  ownCaptures(frame) {
+    for (let cur = frame; cur; cur = cur.parentFrame) {
+      for (const [name, binding] of cur.bindings) cur.bindings.set(name, { ...binding });
+    }
+  }
+
   findBinding(frame, name) {
     let cur = frame;
     while (cur) {
@@ -167,6 +200,7 @@ export class Tracer {
 
   defineBinding(frame, name, value, opts = {}) {
     if (name === '_') return;
+    value = coerceValue(value, opts.ty);
     const isGhost = Boolean(opts.isGhost || frame.isGhost);
     const ownership = isGhost ? 'ghost' : (opts.ownership || inferOwnershipMode(this, opts.ty || '', value));
     const status = value?.tag === 'uninit' ? 'uninit' : isGhost ? 'erased @0' : 'live';
@@ -211,7 +245,8 @@ export class Tracer {
           path: [],
           mode: explicitMode,
           get: () => binding.value?.tag === 'ghost' ? binding.value.inner : binding.value,
-          set: v => {
+          set: assigned => {
+            const v = coerceValue(assigned, binding.ty);
             binding.value = binding.ownership === 'ghost' ? { tag: 'ghost', inner: v } : v;
             if (binding.status === 'uninit' && v?.tag !== 'uninit') binding.status = 'live';
           },
@@ -494,9 +529,8 @@ export class Tracer {
 
   execBlock(block, parentFrame, label = null) {
     const scopeFrame = parentFrame;
-    const savedKeys = new Set(scopeFrame.bindings.keys());
-    const shadowed = new Map();
-    for (const [k, v] of scopeFrame.bindings) shadowed.set(k, { ...v });
+    // Assignment writes into a binding; only a new `let` replaces one.
+    const outer = new Map(scopeFrame.bindings);
 
     try {
       let val = mkUnit();
@@ -508,10 +542,11 @@ export class Tracer {
       }
       return val;
     } finally {
-      // Drop block-local bindings (preserving mutations to outer bindings!)
+      // Drop block-local bindings and restore the ones they shadowed.
       for (const k of [...scopeFrame.bindings.keys()]) {
-        if (!savedKeys.has(k)) scopeFrame.bindings.delete(k);
+        if (!outer.has(k)) scopeFrame.bindings.delete(k);
       }
+      for (const [k, binding] of outer) scopeFrame.bindings.set(k, binding);
     }
   }
 
@@ -540,6 +575,7 @@ export class Tracer {
       if (st.isGhost) this.recording = true;
       const rhs = this.evalArgValue(st.init, frame, 'sink');
       this.recording = prevRec;
+      if (st.init.kind === 'closure') this.ownCaptures(rhs.parentFrame);
       const matched = new Map();
       if (!this.matchPattern(st.pat, rhs, matched)) {
         if (st.elseBlock) return this.execBlock(st.elseBlock, frame);
@@ -758,9 +794,8 @@ export class Tracer {
           const lo = BigInt(iterVal.lo.val);
           const hi = BigInt(iterVal.hi.val);
           const ty = iterVal.lo.ty || iterVal.hi.ty || 'u64';
-          for (let cur = lo; iterVal.inclusive ? cur <= hi : cur < hi; cur += 1n) {
-            elements.push(mkInt(cur, ty));
-          }
+          // Lazily, so that the step budget stops a long range.
+          elements = rangeValues(lo, iterVal.inclusive ? hi + 1n : hi, ty);
         } else if (iterVal.tag === 'array' || iterVal.tag === 'tuple') {
           elements = iterVal.items;
         } else if (iterVal.tag === 'seq') {
@@ -829,6 +864,7 @@ export class Tracer {
       case 'array_repeat': {
         const v = this.evalExpr(expr.value, frame);
         const cnt = Number(this.evalExpr(expr.count, frame).val);
+        if (cnt > this.maxFuel) throw new Error('Array too long for the debugger.');
         return { tag: 'array', items: Array.from({ length: cnt }, () => deepCloneValue(v)) };
       }
 
@@ -837,7 +873,7 @@ export class Tracer {
           tag: 'closure',
           params: expr.params,
           body: expr.body,
-          parentFrame: frame,
+          parentFrame: this.captureFrame(frame),
           line: expr.line,
         };
       }
@@ -848,8 +884,12 @@ export class Tracer {
           const baseVal = this.evalExpr(expr.base, frame);
           Object.assign(fields, deepCloneValue(baseVal).fields || {});
         }
+        const declared = this.structs.get(expr.path)?.fields;
         for (const f of expr.fields) {
-          fields[f.name] = this.evalArgValue(f.expr, frame, 'sink');
+          fields[f.name] = coerceValue(
+            this.evalArgValue(f.expr, frame, 'sink'),
+            declared?.find(d => d.name === f.name)?.ty,
+          );
         }
         if (expr.segs.length >= 2) {
           const enumName = expr.segs[0];
@@ -931,9 +971,9 @@ export class Tracer {
         if (v?.tag === 'enum') {
           if (v.variant === 'Ok' || v.variant === 'Some') return deepCloneValue(v.fields['0']);
           if (v.variant === 'Err') {
-            // If enclosing fn returns Result, early-return Err; if it has eff [Fail], raise Fail!
+            // A function that returns a Result returns the error; any other raises it.
             const curFn = this.fns.get(frame.name);
-            if (curFn?.eff?.includes('Fail') && !curFn.retType.startsWith('Result')) {
+            if (curFn && this.namedType(curFn.retType ?? '') !== 'Result') {
               return this.performEffect('Fail', 'raise', [deepCloneValue(v.fields['0'])], null, expr.line);
             }
             throw new ReturnSignal(v);
@@ -995,7 +1035,7 @@ export class Tracer {
           return (idx >= 0 && idx < items.length) ? someVal(deepCloneValue(items[idx])) : noneVal();
         }
         if (idx < 0 || idx >= items.length) {
-          return this.performEffect('Fail', 'raise', [{ tag: 'enum', enumName: 'RuntimeError', variant: 'BoundsCheck', shape: 'unit', fields: {} }], null, expr.line);
+          return this.performEffect('Fail', 'raise', [{ tag: 'enum', enumName: RUNTIME_ERROR, variant: 'BoundsCheck', shape: 'unit', fields: {} }], null, expr.line);
         }
         return deepCloneValue(items[idx]);
       }
@@ -1342,10 +1382,9 @@ export class Tracer {
     this.record(fnDecl.line, 'call', `Call ${displayName}${badge}${borrowInfo}`);
 
     try {
-      const ret = this.execBlock(fnDecl.body, calleeFrame);
-      return ret;
+      return coerceValue(this.execBlock(fnDecl.body, calleeFrame), fnDecl.retType);
     } catch (sig) {
-      if (sig instanceof ReturnSignal) return sig.value;
+      if (sig instanceof ReturnSignal) return coerceValue(sig.value, fnDecl.retType);
       throw sig;
     } finally {
       for (let i = calleeFrame.defers.length - 1; i >= 0; i--) {
@@ -1368,6 +1407,7 @@ export class Tracer {
       id: ++this.nextHandlerId,
       label: expr.label,
       effects: expr.effects || [expr.effectName],
+      failTypes: expr.failTypes || [],
       hasState,
       stateVar: expr.stateVar,
       state: initState,
@@ -1425,8 +1465,32 @@ export class Tracer {
     }
   }
 
-  matchesHandler(handler, effectName, opName, label) {
+  // The type a spelling names: without module path or type arguments, and
+  // through transparent aliases.
+  namedType(type) {
+    const head = spelled => spelled.split('[')[0].split('::').pop();
+    const seen = new Set();
+    let name = head(type);
+    while (this.typeAliases.has(name) && !seen.has(name)) {
+      seen.add(name);
+      name = head(this.typeAliases.get(name));
+    }
+    return name;
+  }
+
+  // `Fail[E]` handles only an `E`, where the raised value names its type.
+  handlesFailure(handler, raised) {
+    if (raised?.tag !== 'enum' || !handler.failTypes.length) return true;
+    return handler.failTypes.some(type => {
+      const name = this.namedType(type);
+      // A type parameter stands for whatever the caller chose.
+      return name === raised.enumName || (this.typeParameters.has(name) && !this.enums.has(name));
+    });
+  }
+
+  matchesHandler(handler, effectName, opName, label, args = []) {
     if (label && handler.label !== label) return false;
+    if (effectName === 'Fail' && !this.handlesFailure(handler, args[0])) return false;
     if (handler.ops.some(o => o.opName === opName)) {
       if (!effectName || handler.effects.includes(effectName)) return true;
       // Also match effect aliases (e.g. `Metered = [Meter]`)
@@ -1439,7 +1503,7 @@ export class Tracer {
   }
 
   dispatchAbortedEffect(handler, sig, outerFrame) {
-    if (!this.matchesHandler(handler, sig.effect, sig.op, sig.label)) throw sig;
+    if (!this.matchesHandler(handler, sig.effect, sig.op, sig.label, sig.args)) throw sig;
     const clause = handler.ops.find(o => o.opName === sig.op);
     handler.opsHandled++;
     const opFrame = this.createFrame(`handle ${sig.effect}::${sig.op}`, clause.line, { parentFrame: outerFrame });
@@ -1461,7 +1525,7 @@ export class Tracer {
   performEffect(effectName, opName, args, label, callLine) {
     let targetHandler = null;
     for (let i = this.handlers.length - 1; i >= 0; i--) {
-      if (this.matchesHandler(this.handlers[i], effectName, opName, label)) {
+      if (this.matchesHandler(this.handlers[i], effectName, opName, label, args)) {
         targetHandler = this.handlers[i];
         break;
       }
@@ -1583,6 +1647,20 @@ export class Tracer {
   }
 }
 
+// Whether the debugger's final value is the compiler's. The two print enum
+// variants and the unit value differently.
+// String and character literals, which compare byte for byte.
+const QUOTED_LITERAL = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/;
+
+export function sameResult(traced, compiled) {
+  // `split` puts the quoted literals at the odd positions.
+  const plain = text => String(text).split(QUOTED_LITERAL)
+    .map((part, i) => (i % 2 ? part : part.replace(/\b[A-Za-z_]\w*::/g, '').replace(/\s+/g, '')))
+    .join('')
+    .replace(/^\(\)$/, '');
+  return plain(traced) === plain(compiled);
+}
+
 export function traceProgram(source, options = {}) {
   try {
     const ast = parseVesper(source);
@@ -1615,6 +1693,7 @@ export function traceProgram(source, options = {}) {
       throw runErr;
     }
     const output = formatOutput(resultVal, tracer.heap);
+    const comparable = compilerDisplay(resultVal, tracer.heap);
 
     const finalFrame = tracer.createFrame(entry.fn.name, entry.fn.line);
     tracer.defineBinding(finalFrame, 'return', resultVal, { ty: entry.fn.retType });
@@ -1632,6 +1711,7 @@ export function traceProgram(source, options = {}) {
       expansionSites: ast.expansionSites || [],
       steps: tracer.steps,
       output,
+      comparable,
     };
   } catch (err) {
     return {

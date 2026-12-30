@@ -1,0 +1,466 @@
+// A @vesper/prism server and its clients over loopback, in one thread: neither
+// side blocks, so each helper turns the server while it sends or waits.
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism::server::{
+    Server,
+    ServerConfig,
+    ServerError,
+    server_close,
+    server_config,
+    server_connections,
+    server_listen,
+    server_port,
+    server_step,
+};
+use @vesper/tcp::{
+    NetError,
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+// How long a helper waits for what it expects.
+const PATIENCE_MS: u64 = 10000;
+const READ_BYTES: u64 = 65536;
+// A body this long, asked for often enough, overflows both the socket buffers
+// and the server's queue of responses.
+const BIG_BYTES: u64 = 1048576;
+const BIG_REQUESTS: u64 = 12;
+const SHORT_MS: u64 = 100;
+// A reply that ends its connection is followed by the end of the stream at
+// once, well before the server gives up on the client closing its side.
+const PROMPT_MS: u64 = 1500;
+const FILL: u8 = 120;
+
+// The first byte of the path picks what the handler does.
+const AT_BIG: u8 = 98;
+const AT_CLOSE: u8 = 99;
+const AT_EMPTY: u8 = 101;
+const AT_HEADER: u8 = 104;
+const AT_INJECT: u8 = 105;
+const AT_JSON: u8 = 106;
+const AT_PROBLEM: u8 = 112;
+
+struct App {
+    requests: u64,
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink res: Responder[HeadersPending],
+) -> ResponseSent {
+    app.requests = app.requests +% 1;
+    let kind = request.target.bytes.try_get(0).unwrap_or(0);
+    if kind == AT_BIG {
+        let mut body = ChunkSeq::new[u8]();
+        body.resize(BIG_BYTES, FILL);
+        return res.send(200, in "", in body.as_slice());
+    }
+    if kind == AT_CLOSE {
+        let mut reply = res;
+        reply.close_connection();
+        return reply.text(200, in "bye");
+    }
+    if kind == AT_EMPTY {
+        return res.empty(204);
+    }
+    if kind == AT_HEADER {
+        let mut reply = res;
+        reply.header(in "X-Trace", in "abc".as_bytes());
+        return reply.text(201, in "made");
+    }
+    if kind == AT_INJECT {
+        let mut reply = res;
+        reply.header(in "X-Trace", in "a\r\nSet-Cookie: b".as_bytes());
+        return reply.text(200, in "no");
+    }
+    if kind == AT_JSON {
+        return res.json(200, in "[1]");
+    }
+    if kind == AT_PROBLEM {
+        return res.problem(422, in "a \"quoted\"\\\nline");
+    }
+    let body = request.request.body.as_slice();
+    if body.is_empty() {
+        res.text(200, in "hi")
+    } else {
+        res.send(200, in "", in body)
+    }
+}
+
+struct Peer {
+    fd: i32,
+    got: ChunkSeq[u8],
+    closed: bool,
+}
+
+fn connect(port: u16) -> Peer eff [Ffi[TcpNet]] {
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => -1,
+    };
+    Peer { fd, got: ChunkSeq::new[u8](), closed: fd < 0 }
+}
+
+fn turn(inout server: Server, inout app: App) eff [Ffi[TcpNet]] {
+    let _ = server_step(inout server, inout app, answer, STEP_MS);
+}
+
+fn listen(config: ServerConfig) -> Result[Server, ServerError] eff [Ffi[TcpNet]] {
+    server_listen(in loopback(ANY_PORT), config)
+}
+
+fn receive(inout peer: Peer) eff [Ffi[TcpNet]] {
+    if peer.closed {
+        return;
+    }
+    match socket_receive(peer.fd, inout peer.got, READ_BYTES) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            peer.closed = true;
+        },
+    }
+}
+
+fn send(inout server: Server, inout app: App, in peer: Peer, in bytes: Slice[u8]) -> bool
+    eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    let mut sent: u64 = 0;
+    while sent < bytes.len() {
+        if socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        match socket_transmit(peer.fd, in bytes, inout sent) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+        turn(inout server, inout app);
+    }
+    true
+}
+
+// Wait for `count` bytes, or for the server to close.
+fn wait_for(inout server: Server, inout app: App, inout peer: Peer, count: u64) eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    while peer.got.len() < count && !peer.closed && socket_now_ms() -% start <= PATIENCE_MS {
+        turn(inout server, inout app);
+        receive(inout peer);
+    }
+}
+
+// The next bytes from the server are exactly `expected`; they are consumed.
+fn expect(inout server: Server, inout app: App, inout peer: Peer, in expected: Str) -> bool
+    eff [Ffi[TcpNet]] {
+    let want = expected.as_bytes();
+    let count = want.len();
+    wait_for(inout server, inout app, inout peer, count);
+    if peer.got.len() < count {
+        return false;
+    }
+    let same = peer.got[0..count].eq(in want);
+    let mut rest = ChunkSeq::new[u8]();
+    let end = peer.got.len();
+    rest.extend(in peer.got[count..end]);
+    peer.got = rest;
+    same
+}
+
+// The server closes with nothing more sent.
+fn expect_closed(inout server: Server, inout app: App, inout peer: Peer) -> bool eff [Ffi[TcpNet]] {
+    wait_for(inout server, inout app, inout peer, 1);
+    peer.closed && peer.got.is_empty()
+}
+
+fn ask(
+    inout server: Server,
+    inout app: App,
+    inout peer: Peer,
+    in request: Str,
+    in reply: Str,
+) -> bool eff [Ffi[TcpNet]] {
+    send(inout server, inout app, in peer, in request.as_bytes())
+        && expect(inout server, inout app, inout peer, in reply)
+}
+
+// A request on its own connection, whose reply ends it.
+fn refused(inout server: Server, inout app: App, in request: Str, in reply: Str) -> bool
+    eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    let mut peer = connect(server_port(in server));
+    let answered = ask(inout server, inout app, inout peer, in request, in reply)
+        && expect_closed(inout server, inout app, inout peer);
+    socket_close_fd(peer.fd);
+    answered && socket_now_ms() -% start < PROMPT_MS
+}
+
+const HI: Str = "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nhi";
+
+// Requests that keep their connection.
+fn keep_alive(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let mut peer = connect(server_port(in server));
+    let code = if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HI,
+    ) {
+        1
+    } else if !(ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /j HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HI
+    )
+        && expect(
+            inout server,
+            inout app,
+            inout peer,
+            in "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\n[1]"
+        ))
+    {
+        2
+    } else if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nbody",
+        in "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbody",
+    ) {
+        3
+    } else if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        // A path that begins `//` reaches the handler.
+        in "GET //x HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HI,
+    ) {
+        16
+    } else if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+        in "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n",
+    ) {
+        4
+    } else if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /header HTTP/1.1\r\nHost: a\r\n\r\n",
+        in "HTTP/1.1 201 Created\r\ncontent-type: text/plain; charset=utf-8\r\nx-trace: abc\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nmade",
+    ) {
+        5
+    } else if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /empty HTTP/1.1\r\nHost: a\r\n\r\n",
+        in "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+    ) {
+        6
+    } else if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /problem HTTP/1.1\r\nHost: a\r\n\r\n",
+        in "HTTP/1.1 422 Unprocessable Content\r\ncontent-type: application/problem+json\r\nContent-Length: 71\r\nConnection: keep-alive\r\n\r\n{\"type\":\"about:blank\",\"status\":422,\"detail\":\"a \\\"quoted\\\"\\\\\\u000aline\"}",
+    ) {
+        7
+    } else {
+        // A request that arrives a byte at a time.
+        let whole = "GET / HTTP/1.1\r\nHost: a\r\n\r\n".as_bytes();
+        let mut dripped = true;
+        for i in 0..whole.len() {
+            dripped = dripped && send(inout server, inout app, in peer, in whole[i..i +% 1]);
+        }
+        if !(dripped && expect(inout server, inout app, inout peer, in HI)) {
+            8
+        } else {
+            0
+        }
+    };
+    socket_close_fd(peer.fd);
+    code
+}
+
+// Replies that end their connection.
+fn closing(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    if !refused(
+        inout server,
+        inout app,
+        in "GET /close HTTP/1.1\r\nHost: a\r\n\r\n",
+        in "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbye",
+    ) {
+        return 10;
+    }
+    if !refused(
+        inout server,
+        inout app,
+        in "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        in "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+    ) {
+        return 11;
+    }
+    let before = app.requests;
+    if !refused(
+        inout server,
+        inout app,
+        in "garbage\r\n\r\n",
+        in "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ) {
+        return 12;
+    }
+    if !refused(
+        inout server,
+        inout app,
+        in "GET /a/../b HTTP/1.1\r\nHost: a\r\n\r\n",
+        in "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ) {
+        return 13;
+    }
+    // Neither of those reached the handler.
+    if app.requests != before {
+        return 14;
+    }
+    if !refused(
+        inout server,
+        inout app,
+        in "GET /inject HTTP/1.1\r\nHost: a\r\n\r\n",
+        in "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ) {
+        return 15;
+    }
+    0
+}
+
+// More responses than the server may queue, asked for before any is read.
+fn backpressure(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: keep-alive\r\n\r\n";
+    let mut peer = connect(server_port(in server));
+    let mut requests = ChunkSeq::new[u8]();
+    for _ in 0..BIG_REQUESTS {
+        requests.extend(in "GET /big HTTP/1.1\r\nHost: a\r\n\r\n".as_bytes());
+    }
+    let mut code: i32 = 0;
+    if !send(inout server, inout app, in peer, in requests.as_slice()) {
+        code = 20;
+    }
+    for _ in 0..BIG_REQUESTS {
+        if code != 0 {
+            break;
+        }
+        if !expect(inout server, inout app, inout peer, in head) {
+            code = 21;
+            break;
+        }
+        wait_for(inout server, inout app, inout peer, BIG_BYTES);
+        let mut body = ChunkSeq::new[u8]();
+        body.resize(BIG_BYTES, FILL);
+        if peer.got.len() < BIG_BYTES || !peer.got[0..body.len()].eq(in body.as_slice()) {
+            code = 22;
+            break;
+        }
+        let mut rest = ChunkSeq::new[u8]();
+        let end = peer.got.len();
+        let size = body.len();
+        rest.extend(in peer.got[size..end]);
+        peer.got = rest;
+    }
+    socket_close_fd(peer.fd);
+    code
+}
+
+// One server holds no more connections than its limit, and closes one that
+// takes too long over a request or says nothing.
+fn limits() -> i32 eff [Ffi[TcpNet]] {
+    let mut config = server_config();
+    config.request_ms = SHORT_MS;
+    config.idle_ms = 0;
+    config.max_connections = 1;
+    let mut server = match listen(config) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 30,
+    };
+    let mut app = App { requests: 0 };
+    let port = server_port(in server);
+    let mut half = connect(port);
+    let mut queued = connect(port);
+    let mut code: i32 = 0;
+    if !send(inout server, inout app, in half, in "GET / HT".as_bytes()) {
+        code = 31;
+    } else if !send(
+        inout server,
+        inout app,
+        in queued,
+        in "GET / HTTP/1.1\r\nHost: a\r\n\r\n".as_bytes(),
+    ) {
+        code = 32;
+    } else if server_connections(in server) != 1 || !queued.got.is_empty() {
+        code = 33;
+    } else if !expect_closed(inout server, inout app, inout half) {
+        code = 34;
+    } else if !expect(inout server, inout app, inout queued, in HI) {
+        // The second connection is served once the first one has gone.
+        code = 35;
+    }
+    socket_close_fd(half.fd);
+    socket_close_fd(queued.fd);
+    server_close(inout server);
+    if code != 0 {
+        return code;
+    }
+    idle()
+}
+
+fn idle() -> i32 eff [Ffi[TcpNet]] {
+    let mut config = server_config();
+    config.idle_ms = SHORT_MS;
+    let mut server = match listen(config) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 36,
+    };
+    let mut app = App { requests: 0 };
+    let mut silent = connect(server_port(in server));
+    let mut code: i32 = 0;
+    if !expect_closed(inout server, inout app, inout silent) {
+        code = 37;
+    }
+    socket_close_fd(silent.fd);
+    server_close(inout server);
+    code
+}
+
+pub fn main() -> i32 eff [Ffi[TcpNet]] {
+    let mut server = match listen(server_config()) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 40,
+    };
+    let mut app = App { requests: 0 };
+    let mut code = keep_alive(inout server, inout app);
+    if code == 0 {
+        code = closing(inout server, inout app);
+    }
+    if code == 0 {
+        code = backpressure(inout server, inout app);
+    }
+    server_close(inout server);
+    if code == 0 && server_connections(in server) != 0 {
+        code = 41;
+    }
+    if code == 0 {
+        code = limits();
+    }
+    code
+}

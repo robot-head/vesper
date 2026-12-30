@@ -1,0 +1,125 @@
+// A wait with a time limit ends when the limit passes, however often a signal
+// interrupts it. The exit status is the number of the first check that does
+// not hold, or 0.
+use @vesper-std/process::{monotonic_millis, read_wait};
+use @vesper-std/sync::{ParkWaitOutcome, os_alloc_key, os_park_epoch, os_park_wait};
+use @vesper/ffi::c_str;
+use self::sys::interrupts::{
+    IntervalTimer,
+    RTLD_DEFAULT,
+    close,
+    dlsym,
+    exit_now,
+    fork,
+    kill,
+    pipe,
+    setitimer,
+    signal,
+    usleep,
+    waitpid,
+};
+
+const SIGALRM: i32 = 14;
+const SIGKILL: i32 = 9;
+const ITIMER_REAL: i32 = 0;
+// A function that does nothing to the program when it runs as a handler.
+const HARMLESS_FUNCTION: Str = "getpid";
+const INTERRUPT_EVERY_MICROSECONDS: u64 = 50000;
+const WAIT_MILLIS: u64 = 300;
+const WAIT_NANOS: u64 = 300000000;
+// Generous: a wait that starts over at each signal never gets there.
+const LATEST_MILLIS: u64 = 2500;
+// How long the child keeps the pipe open, past `LATEST_MILLIS`.
+const CHILD_MICROSECONDS: u32 = 4000000;
+const WAITED: i64 = -1;
+const PIPE_WRITE_SHIFT: u64 = 4294967296;
+const CHECK_SET_UP: u64 = 1;
+const CHECK_READ_WAIT: u64 = 2;
+const CHECK_PARK_WAIT: u64 = 3;
+
+fn interrupt_every(microseconds: u64) -> bool eff [Ffi[Interrupts]] {
+    let timer = IntervalTimer {
+        interval_seconds: 0,
+        interval_microseconds: microseconds,
+        first_seconds: 0,
+        first_microseconds: microseconds,
+    };
+    setitimer(ITIMER_REAL, in timer, 0) == 0
+}
+
+fn now() -> u64 eff [Ffi[StdProcess]] {
+    monotonic_millis().unwrap_or(0)
+}
+
+fn in_time(started: u64) -> bool eff [Ffi[StdProcess]] {
+    let took = now() -% started;
+    took +% 1 >= WAIT_MILLIS && took < LATEST_MILLIS
+}
+
+@allow(adhoc_sentinel_protocol, reason = "the expected value under test")
+fn check_read_wait() -> u64 eff [Ffi[StdProcess], Ffi[Interrupts]] {
+    let mut ends: u64 = 0;
+    if pipe(inout ends) != 0 {
+        return CHECK_SET_UP;
+    }
+    let read_end = ends % PIPE_WRITE_SHIFT;
+    let write_end = ends / PIPE_WRITE_SHIFT;
+    let child = fork();
+    if child < 0 {
+        return CHECK_SET_UP;
+    }
+    if child == 0 {
+        let _ = usleep(CHILD_MICROSECONDS);
+        exit_now(0);
+    }
+    let _ = close(wrapping_i32(write_end));
+    if !interrupt_every(INTERRUPT_EVERY_MICROSECONDS) {
+        return CHECK_SET_UP;
+    }
+    let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    buf.resize(1, 0);
+    let started = now();
+    let answer = match read_wait(read_end, inout buf.as_slice_mut(), wrapping_i64(WAIT_MILLIS)) {
+        Result::Ok(count) => count,
+        Result::Err(_) => 0,
+    };
+    let held = answer == WAITED && in_time(started);
+    let _ = interrupt_every(0);
+    let _ = kill(child, SIGKILL);
+    let mut status: i32 = 0;
+    let _ = waitpid(child, inout status, 0);
+    let _ = close(wrapping_i32(read_end));
+    if held { 0 } else { CHECK_READ_WAIT }
+}
+
+fn check_park_wait() -> u64 eff [Ffi[StdProcess], Ffi[StdSync], Ffi[Interrupts]] {
+    let key = os_alloc_key();
+    let epoch = os_park_epoch(key);
+    if !interrupt_every(INTERRUPT_EVERY_MICROSECONDS) {
+        return CHECK_SET_UP;
+    }
+    let started = now();
+    let held = match os_park_wait(key, epoch, WAIT_NANOS) {
+        ParkWaitOutcome::TimedOut => in_time(started),
+        _ => false,
+    };
+    let _ = interrupt_every(0);
+    if held { 0 } else { CHECK_PARK_WAIT }
+}
+
+pub fn main() -> u64 eff [Ffi[StdProcess], Ffi[StdSync], Ffi[Interrupts]] {
+    let handler = match c_str(in HARMLESS_FUNCTION.as_bytes()) {
+        Option::Some(name) => dlsym(RTLD_DEFAULT, in name),
+        Option::None => 0,
+    };
+    if handler == 0 {
+        return CHECK_SET_UP;
+    }
+    let _ = signal(SIGALRM, handler);
+    let read_verdict = check_read_wait();
+    if read_verdict != 0 {
+        read_verdict
+    } else {
+        check_park_wait()
+    }
+}

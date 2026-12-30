@@ -5,7 +5,7 @@
 use @vesper/check-data::util::inc;
 use self::enc::Code;
 use self::err::WErr;
-use self::lower::{L, append_text, ik_mask};
+use self::lower::{L, append_text, ik_bits, ik_mask, ik_signed};
 
 // Consts do not cross modules: src/lower.ves.
 const NONE32: u32 = 4294967295;
@@ -14,6 +14,9 @@ const OP_I64_SUB: u8 = 125;
 const OP_I64_AND: u8 = 131;
 const OP_I64_OR: u8 = 132;
 const OP_I64_XOR: u8 = 133;
+const OP_I64_SHL: u8 = 134;
+const OP_I64_SHR_S: u8 = 135;
+const WORD_BITS: u64 = 64;
 const OP_I64_EQ: u8 = 81;
 const SH_SCALAR: u8 = 0;
 const SC_U64: u8 = 1;
@@ -180,10 +183,9 @@ impl L {
             self.cur_fn.code.get(operand);
             self.cur_fn.code.op(plain_op(atomic_idx));
             if (atomic_idx == A_FETCH_ADD || atomic_idx == A_FETCH_SUB)
-                && (scalar == SC_U8 || scalar == SC_U32)
+                && ik_bits(scalar) < WORD_BITS
             {
-                self.cur_fn.code.u64_const(ik_mask(scalar));
-                self.cur_fn.code.op(OP_I64_AND);
+                wrap_word(inout self.cur_fn.code, scalar);
             }
             self.cur_fn.code.set(result);
             result
@@ -200,8 +202,8 @@ impl L {
     // The same operations in a threaded module: each is one atomic
     // instruction on the cell's slot (all of them sequentially consistent,
     // whatever `MemoryOrder` the call names), except `fetch_add` and
-    // `fetch_sub` of a `u32`, which wrap at 32 bits in a compare-exchange loop
-    // over the eight-byte slot.
+    // `fetch_sub` of a kind narrower than the word in an eight-byte slot, which
+    // wrap at the kind's width in a compare-exchange loop.
     fn atomic_shared(
         inout self,
         dest_val: u64,
@@ -236,7 +238,11 @@ impl L {
             return;
         }
         let old = self.local();
-        if (atomic_idx == A_FETCH_ADD || atomic_idx == A_FETCH_SUB) && scalar == SC_U32 {
+        // A byte cell's instructions wrap by themselves.
+        if (atomic_idx == A_FETCH_ADD || atomic_idx == A_FETCH_SUB)
+            && !byte
+            && ik_bits(scalar) < WORD_BITS
+        {
             let updated = self.local();
             self.cur_fn.code.open(OP_BLOCK);
             self.cur_fn.code.open(OP_LOOP);
@@ -246,8 +252,7 @@ impl L {
             self.cur_fn.code.get(old);
             self.cur_fn.code.get(operand);
             self.cur_fn.code.op(plain_op(atomic_idx));
-            self.cur_fn.code.u64_const(ik_mask(scalar));
-            self.cur_fn.code.op(OP_I64_AND);
+            wrap_word(inout self.cur_fn.code, scalar);
             self.cur_fn.code.set(updated);
             self.elem_addr(base, zero, stride);
             self.cur_fn.code.get(old);
@@ -280,6 +285,21 @@ impl L {
         self.cur_fn.code.atomic(rmw_sub(group, byte), align, 0);
         self.cur_fn.code.set(old);
         self.set_value(dest_val, old);
+    }
+}
+
+// Wrap the word on the stack to the width of `scalar`, a kind narrower than
+// the word: sign-extended when signed, else zero-extended.
+fn wrap_word(inout code.{bytes, count}: Code, scalar: u8) {
+    if ik_signed(scalar) {
+        let shift = WORD_BITS -% ik_bits(scalar);
+        code.u64_const(shift);
+        code.op(OP_I64_SHL);
+        code.u64_const(shift);
+        code.op(OP_I64_SHR_S);
+    } else {
+        code.u64_const(ik_mask(scalar));
+        code.op(OP_I64_AND);
     }
 }
 

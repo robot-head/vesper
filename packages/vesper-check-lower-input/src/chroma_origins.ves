@@ -1,0 +1,186 @@
+use @vesper/ast::Ast;
+use @vesper/ast::lower::lower_source;
+use @vesper/check-data::sugar::ForgeRegion;
+use @vesper/check-diagnostics::CheckedFields;
+use self::sugar_policy::checked_regions;
+
+// Locations supplied by the sugar expander for the *same* checked module.
+// Copied identifiers (including captures) have an exact source spelling.
+// Generated template text has only a call site, so it cannot introduce
+// bindings or field names into the author's highlight table.
+pub copy struct SourceSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub copy struct Emission {
+    pub start: u64,
+    pub end: u64,
+    pub row_from: u64,
+    pub row_to: u64,
+}
+
+pub struct Origins {
+    original: ChunkSeq[u8],
+    map: ChunkSeq[u64],
+    pub emissions: ChunkSeq[Emission],
+    pub rows: ChunkSeq[u8],
+}
+
+// @vesper/sugar::driver::mapping: expanded and original half-open
+// intervals, then the Boolean recording whether the bytes were copied.
+const MAP_WIDTH: u64 = 5;
+const EXPANDED_START: u64 = 0;
+const EXPANDED_END: u64 = 1;
+const ORIGINAL_START: u64 = 2;
+const ORIGINAL_END: u64 = 3;
+const COPIED: u64 = 4;
+
+pub fn plain_source() -> Origins {
+    Origins {
+        original: ChunkSeq::new[u8](),
+        map: ChunkSeq::new[u64](),
+        emissions: ChunkSeq::new[Emission](),
+        rows: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn sugar_source(in source: Slice[u8], sink map: ChunkSeq[u64]) -> Origins {
+    let mut origins = plain_source();
+    origins.original.extend(in source);
+    origins.map = map;
+    origins
+}
+
+pub fn source_span(
+    in origins: Origins,
+    in expanded: Slice[u8],
+    start: u64,
+    end: u64,
+) -> Option[SourceSpan] {
+    if origins.original.is_empty() && origins.map.is_empty() {
+        return Option::Some(SourceSpan { start, end });
+    }
+    if start >= end || end > expanded.len() {
+        return Option::None;
+    }
+    let mut lo: u64 = 0;
+    let mut hi = origins.map.len() / MAP_WIDTH;
+    while lo < hi {
+        let mid = lo +% (hi -% lo) / 2;
+        if origins.map.try_get(mid *% MAP_WIDTH +% EXPANDED_END)? <= start {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let row = lo *% MAP_WIDTH;
+    let from = origins.map.try_get(row +% EXPANDED_START)?;
+    let to = origins.map.try_get(row +% EXPANDED_END)?;
+    let original = origins.map.try_get(row +% ORIGINAL_START)?;
+    let limit = origins.map.try_get(row +% ORIGINAL_END)?;
+    if origins.map.try_get(row +% COPIED)? == 0
+        || start < from
+        || end > to
+        || limit > origins.original.len()
+        || original > limit
+        || to -% from != limit -% original
+    {
+        return Option::None;
+    }
+    let a = original +% (start -% from);
+    let b = original +% (end -% from);
+    if !expanded[start..end].eq(in origins.original[a..b]) {
+        return Option::None;
+    }
+    Option::Some(SourceSpan { start: a, end: b })
+}
+
+// The expander gives the whole phrase in original coordinates. Its first
+// token alone names the emitted capability. Leave operands to their own
+// checked facts, even when the template uses them multiple times.
+pub fn record_emission(
+    inout origins.{original, emissions, rows}: Origins,
+    start: u64,
+    end: u64,
+    in row: Slice[u8],
+) {
+    if row.is_empty() || start >= end || end > origins.original.len() {
+        return;
+    }
+    let mut head_end = start;
+    while head_end < end {
+        let b = origins.original.try_get(head_end).unwrap_or(0);
+        if !name_byte(b) {
+            break;
+        }
+        head_end = head_end +% 1;
+    }
+    if head_end == start {
+        return;
+    }
+    let from = origins.rows.len();
+    origins.rows.extend(in row);
+    origins.emissions
+        .push(Emission { start, end: head_end, row_from: from, row_to: origins.rows.len() });
+}
+
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const UNDERSCORE: u8 = 95;
+const NON_ASCII: u8 = 128;
+
+fn name_byte(b: u8) -> bool {
+    (b >= LOWER_A && b <= LOWER_Z)
+        || (b >= UPPER_A && b <= UPPER_Z)
+        || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
+        || b == UNDERSCORE
+        || b >= NON_ASCII
+}
+
+pub const CHROMA_MAX_SOURCE_BYTES: u64 = 262144;
+
+pub struct CheckedExpansion {
+    pub text: String,
+    pub ast: Ast,
+    pub origins: Origins,
+}
+
+// Verify the expansion before exposing either semantic facts or inferred
+// callout text. A plain type check alone misses undeclared effects and
+// pass-mode violations inside generated templates.
+pub fn checked_expansion(
+    in source: Slice[u8],
+    sink text: String,
+    sink map: ChunkSeq[u64],
+    in regions: ChunkSeq[ForgeRegion],
+) -> Option[CheckedExpansion] {
+    if text.len() > CHROMA_MAX_SOURCE_BYTES {
+        return Option::None;
+    }
+    let lowered = lower_source(in text.as_str());
+    if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+        return Option::None;
+    }
+    let mut original = false;
+    match checked_regions(in text.as_str(), in lowered.ast, in regions, inout original) {
+        CheckedFields::Fields(count, _) => if count != 0 {
+            return Option::None;
+        },
+        CheckedFields::Declined(_) => return Option::None,
+    }
+    let mut origins = sugar_source(in source, sink map);
+    for region in regions.as_slice() {
+        record_emission(
+            inout origins,
+            region.call.start,
+            region.call.end,
+            in region.emits.as_slice(),
+        );
+    }
+    Option::Some(CheckedExpansion { text, ast: lowered.ast, origins })
+}

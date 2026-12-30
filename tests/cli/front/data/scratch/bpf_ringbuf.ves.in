@@ -1,0 +1,75 @@
+// Ring buffers on the eBPF target: `output` sends one number, and
+// `reserve`, `submit` and `discard` fill a record in place. Every
+// reservation is consumed exactly once. The loop's suffixed bounds are
+// still constant, so it is one `bpf_loop` call.
+copy enum XdpAction {
+    Aborted,
+    Drop,
+    Pass,
+    Tx,
+    Redirect,
+}
+
+copy enum BpfMapKind {
+    Hash,
+    Array,
+    PerCpuHash,
+    PerCpuArray,
+    LruHash,
+    RingBuf,
+}
+
+copy struct BpfMapSpec {
+    kind: BpfMapKind,
+    max_entries: u32,
+}
+
+linear struct RingSlot {
+    ptr: u64,
+}
+
+effect Packet {
+    fn load_u32be(offset: u32) -> Option[u32];
+}
+
+effect Events {
+    fn output(value: u64) -> Unit;
+}
+
+linear effect Alerts {
+    fn reserve() -> Option[RingSlot];
+    fn submit(sink slot: RingSlot, in source: u32) -> Unit;
+    fn discard(sink slot: RingSlot) -> Unit;
+}
+
+fn events_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: 4096 }
+}
+
+fn alerts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: 8192 }
+}
+
+fn report(sink slot: RingSlot, source: u32) -> XdpAction eff [Alerts] {
+    if source == 0 {
+        Alerts::discard(sink slot);
+        XdpAction::Pass
+    } else {
+        Alerts::submit(sink slot, source);
+        XdpAction::Drop
+    }
+}
+
+fn main() -> XdpAction eff [Packet, Events, Alerts] {
+    for port in 0..8u32 {
+        Events::output(port :> u64);
+    }
+    let source = match Packet::load_u32be(26) {
+        Some(v) => v,
+        None => return XdpAction::Pass,
+    };
+    match Alerts::reserve() {
+        Some(slot) => report(sink slot, source),
+        None => XdpAction::Aborted,
+    }
+}

@@ -6,6 +6,7 @@
 // in module pki_der; this module reads their answers into typed values.
 use self::error::AttestError;
 use self::amd_policy::{
+    CrlFloor,
     amd_check_crl_floor,
     amd_hw_id_len,
     amd_tcb_at_least,
@@ -74,11 +75,6 @@ const AMD_ERR_DUP_EXT: u64 = 6;
 const PRODUCT_NAME_SEPARATOR: u8 = 45;
 // Report flag bit 1: `MASK_CHIP_ID` (chip ID reported as zero).
 pub const SNP_FLAG_MASK_CHIP_ID: u64 = 2;
-// The verdicts of `amd_check_report_product`, `amd_check_signing_key` and
-// `amd_check_cert_binding` (module amd_policy).
-const CRL_FLOOR_MISSING: u64 = 1;
-const CRL_FLOOR_DOWNGRADE: u64 = 2;
-const NO_VALUE: u64 = 0;
 
 // A decoded SEV-SNP `TCB_VERSION`. Milan and Genoa: bootloader, TEE, 4
 // reserved bytes, SNP, microcode. Turin: FMC, bootloader, TEE, SNP, 3
@@ -208,15 +204,7 @@ pub fn hw_id_len(product: AmdProduct) -> u64 {
 }
 
 fn bytes_eq(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 // The length of the product family of `Milan-B0`: the bytes before the
@@ -351,20 +339,13 @@ pub fn parse_amd_cert_extensions(in cert_der: Slice[u8], product: AmdProduct) ->
 // used no CRL). A verification without a CRL passes only when `floor` is
 // `None`.
 pub fn check_snp_crl_floor(have: Option[u64], floor: Option[u64]) -> Unit eff [Fail[AttestError]] {
-    let verdict = amd_check_crl_floor(
-        floor.is_some(),
-        floor.unwrap_or(NO_VALUE),
-        have.is_some(),
-        have.unwrap_or(NO_VALUE),
-    );
-    if verdict == CRL_FLOOR_MISSING {
-        Fail::raise(AttestError::AeMissingCollateral(WHAT_CRL_FLOOR_MISSING));
-    }
-    if verdict == CRL_FLOOR_DOWNGRADE {
-        Fail::raise(AttestError::AeCollateralDowngrade(
-            WHAT_CRL_THIS_UPDATE,
-            have.unwrap_or(NO_VALUE),
-            floor.unwrap_or(NO_VALUE),
-        ));
+    match amd_check_crl_floor(floor, have) {
+        CrlFloor::CrlFloorOk => (),
+        CrlFloor::CrlFloorMissing => {
+            Fail::raise(AttestError::AeMissingCollateral(WHAT_CRL_FLOOR_MISSING));
+        },
+        CrlFloor::CrlFloorDowngrade(have, floor) => {
+            Fail::raise(AttestError::AeCollateralDowngrade(WHAT_CRL_THIS_UPDATE, have, floor));
+        },
     }
 }

@@ -1,0 +1,87 @@
+// Kafka-compatible record batch header: big-endian wire fields, 0 implicit padding, 61 bytes exact.
+wire struct KafkaBatchWireHeader {
+    base_offset: i64be,
+    batch_length: i32be,
+    partition_leader_epoch: i32be,
+    magic: u8,
+    crc: u32be,
+    attributes: u16be,
+    last_offset_delta: i32be,
+    base_timestamp: i64be,
+    max_timestamp: i64be,
+    producer_id: i64be,
+    producer_epoch: i16be,
+    base_sequence: i32be,
+    records_count: i32be,
+}
+
+// Safe zero-copy header inspection and in-place CRC stamp (no unsafe, no memcpy).
+fn stamp_batch_header(
+    inout raw_frame: ByteSlice,
+    computed_crc: u32,
+) -> Result[i64, WireLayoutError] {
+    let (inout hdr, in _payload) = raw_frame.split_wire_mut[KafkaBatchWireHeader]()?;
+    hdr.crc = computed_crc.to_be();
+    Ok(hdr.base_offset.to_native())
+}
+
+fn stamp_and_inspect() -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(66, 255);
+    let _ = bytes.try_set(7, 254);
+    let base = match stamp_batch_header(inout bytes.as_slice_mut(), 0x80ff0123) {
+        Result::Ok(offset) => offset,
+        Result::Err(_) => return false,
+    };
+    if base != -2
+        || bytes.try_get(17) != Option::Some(128)
+        || bytes.try_get(18) != Option::Some(255)
+        || bytes.try_get(19) != Option::Some(1)
+        || bytes.try_get(20) != Option::Some(35)
+    {
+        return false;
+    }
+    for i in 0..bytes.len() {
+        if (i < 17 || i >= 21) && i != 7 && bytes.try_get(i) != Option::Some(255) {
+            return false;
+        }
+    }
+    bytes.try_get(7) == Option::Some(254)
+}
+
+fn short_frame() -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    for len in 0..61 {
+        bytes.resize(len, 90);
+        match stamp_batch_header(inout bytes.as_slice_mut(), 0x01020304) {
+            Result::Err(WireLayoutError::ShortBuffer { needed, actual }) => {
+                if needed != 61 || actual != len {
+                    return false;
+                }
+            },
+            Result::Ok(_) => return false,
+            Result::Err(_) => return false,
+        }
+        for i in 0..len {
+            if bytes.try_get(i) != Option::Some(90) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn main() -> u64 {
+    if stamp_and_inspect() && short_frame() {
+        0
+    } else {
+        1
+    }
+}
+
+test {
+    @test
+    fn exact_header_and_short_frames() -> bool {
+        main() == 0
+    }
+}

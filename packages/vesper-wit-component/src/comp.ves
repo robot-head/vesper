@@ -1,7 +1,5 @@
-// The component wit-component 0.261 writes for the backend's world
-// (`ComponentEncoder::encode`, encoding.rs), byte for byte, written
-// directly from the WIT type table instead of through a `Resolve`, the
-// `component-type` round trip and validation (owner's call, 2026-11-21).
+// This module encodes the backend's world directly from the WIT type table
+// using the component format of wit-component 0.261.
 //
 // The order is wit-component's: the core module, the root types of the
 // exported interfaces (`declare_types_for_imported_intrinsics`), the core
@@ -31,6 +29,7 @@ use self::host::{
     P3_ERROR,
     P3_FS,
     POST_ENTRY,
+    UNDEFINED_INDEX,
     aliased_type,
     eq,
     fixup_module,
@@ -38,6 +37,7 @@ use self::host::{
     if_count,
     imp_at,
     import_ifaces,
+    index_at,
     instance_type,
     lower_is_drop,
     lower_is_indirect,
@@ -71,7 +71,6 @@ use self::wit::{
     Field,
     Foreign,
     Func,
-    NONE32,
     P_STRING,
     RUN_P3,
     SANDBOX_STEP_NAME,
@@ -86,14 +85,14 @@ use self::wit::{
     Ty,
     Wit,
     arg_at,
+    arm_of,
     def_at,
     field_at,
+    field_row,
     func_at,
     text_at,
     ty_at,
 };
-
-const NONE8: u8 = 255;
 
 // Why `encode` declines (lib.ves answers 32 + it).
 pub const X_CORE: u64 = 1;
@@ -165,6 +164,10 @@ const TY_OWN: u8 = 105;
 const TY_BORROW: u8 = 104;
 // A function type's result: one value, or none.
 const RESULT_ONE: u8 = 0;
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "component-format byte of a function type without a result"
+)
 const RESULT_NONE: u8 = 1;
 const TY_ASYNC_FUNC: u8 = 67;
 const MAX_FLAT_PARAMS: u64 = 16;
@@ -285,7 +288,7 @@ pub copy struct NameRow {
 pub struct B {
     r#out: ChunkSeq[u8],
     section: ChunkSeq[u8],
-    section_id: u8,
+    section_id: Option[u8],
     item_count: u64,
     // Pending exports live across alias and canonical sections. Reuse the
     // same storage for module bodies and names between those phases.
@@ -314,7 +317,7 @@ pub fn b_new() -> B {
     B {
         r#out: r#out,
         section: ChunkSeq::new[u8](),
-        section_id: NONE8,
+        section_id: Option::None,
         item_count: 0,
         pending: ChunkSeq::new[u8](),
         scratch: ChunkSeq::new[u8](),
@@ -353,23 +356,22 @@ fn name_map(in names: Slice[NameRow], in text: Slice[u8], ns: u8, inout r#out: C
 
 impl B {
     fn flush(inout self.{item_count, r#out, section, section_id}) {
-        if self.section_id == NONE8 {
-            return;
+        if let Option::Some(open) = self.section_id {
+            self.r#out.push(open);
+            uleb(inout self.r#out, add(uleb_size(self.item_count), self.section.len()));
+            uleb(inout self.r#out, self.item_count);
+            self.r#out.extend(in self.section.as_slice());
+            self.section.clear();
+            self.section_id = Option::None;
+            self.item_count = 0;
         }
-        self.r#out.push(self.section_id);
-        uleb(inout self.r#out, add(uleb_size(self.item_count), self.section.len()));
-        uleb(inout self.r#out, self.item_count);
-        self.r#out.extend(in self.section.as_slice());
-        self.section.clear();
-        self.section_id = NONE8;
-        self.item_count = 0;
     }
 
     // Start one more item of section `id` (in `self.section`).
     fn item(inout self.{item_count, r#out, section, section_id}, id: u8) {
-        if self.section_id != id {
+        if self.section_id != Option::Some(id) {
             self.flush();
-            self.section_id = id;
+            self.section_id = Option::Some(id);
         }
         self.item_count = inc(self.item_count);
     }
@@ -499,13 +501,13 @@ fn producers(inout body: ChunkSeq[u8]) -> ChunkSeq[u8] {
 }
 
 // A type encoder's maps over one index space: the index each `tys` row was
-// given (NONE32 if none yet), and the function types defined so far.
+// given, if it has one yet, and the function types defined so far.
 pub struct E {
     mode: u8,
     // Type definitions nest. Each encoder appends a definition, commits
     // just its suffix to the builder, then resumes the enclosing one.
     body: ChunkSeq[u8],
-    row_index: ChunkSeq[u32],
+    row_index: ChunkSeq[Option[u32]],
     sig_funcs: ChunkSeq[u64],
     sig_types: ChunkSeq[u32],
     // `import-type-*` imports, as `defs` rows, in order.
@@ -513,9 +515,9 @@ pub struct E {
 }
 
 fn e_new(in wit: Wit, mode: u8) -> E {
-    let mut map = ChunkSeq::new[u32]();
+    let mut map = ChunkSeq::new[Option[u32]]();
     for i in 0..wit.tys.len() {
-        map.push(NONE32);
+        map.push(Option::None);
     }
     E {
         mode,
@@ -527,11 +529,8 @@ fn e_new(in wit: Wit, mode: u8) -> E {
     }
 }
 
-fn mapped(in encoder: E, ty_row: u32) -> u32 {
-    match encoder.row_index.try_get(widen_u64(ty_row)) {
-        Option::Some(x) => x,
-        Option::None => NONE32,
-    }
+fn mapped(in encoder: E, ty_row: u32) -> Option[u32] {
+    index_at(in encoder.row_index.as_slice(), widen_u64(ty_row))
 }
 
 // The value type of row `ty_row` (defining it first if needed).
@@ -545,19 +544,18 @@ fn valtype(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) {
     sleb_index(inout encoder.body, type_index);
 }
 
-fn put_optional_type(inout encoder: E, inout builder: B, in wit: Wit, ty: u32) {
-    if ty == NONE32 {
-        encoder.body.push(0);
-    } else {
+fn put_optional_type(inout encoder: E, inout builder: B, in wit: Wit, ty: Option[u32]) {
+    if let Option::Some(row) = ty {
         encoder.body.push(1);
-        valtype(inout encoder, inout builder, in wit, ty);
+        valtype(inout encoder, inout builder, in wit, row);
+    } else {
+        encoder.body.push(0);
     }
 }
 
 // `encode_valtype` for a non-primitive row: its index in this space.
 fn index(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) -> u32 {
-    let known = mapped(in encoder, ty_row);
-    if known != NONE32 {
+    if let Option::Some(known) = mapped(in encoder, ty_row) {
         return known;
     }
     let ty = ty_at(in wit, ty_row);
@@ -579,10 +577,8 @@ fn index(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) -> u32 {
         valtype(inout encoder, inout builder, in wit, wrapping_u32(ty.data));
     } else if ty.kind == T_RESULT {
         encoder.body.push(TY_RESULT);
-        let ok = wrapping_u32(ty.data);
-        let err = wrapping_u32(ty.elem_count);
-        put_optional_type(inout encoder, inout builder, in wit, ok);
-        put_optional_type(inout encoder, inout builder, in wit, err);
+        put_optional_type(inout encoder, inout builder, in wit, arm_of(ty.data));
+        put_optional_type(inout encoder, inout builder, in wit, arm_of(ty.elem_count));
     } else {
         let def = def_at(in wit, ty.data);
         if def.kind == D_RECORD {
@@ -599,7 +595,7 @@ fn index(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) -> u32 {
             let field = field_at(in wit, add(def.field_start, k));
             put_name(inout encoder.body, in wit, field.name_start, field.name_len);
             if def.kind == D_RECORD {
-                valtype(inout encoder, inout builder, in wit, field.ty);
+                valtype(inout encoder, inout builder, in wit, field_row(field));
             } else if def.kind == D_VARIANT {
                 put_optional_type(inout encoder, inout builder, in wit, field.ty);
                 // no `refines`
@@ -637,7 +633,7 @@ fn index(inout encoder: E, inout builder: B, in wit: Wit, ty_row: u32) -> u32 {
             );
         }
     }
-    encoder.row_index.try_set(widen_u64(ty_row), type_index);
+    encoder.row_index.try_set(widen_u64(ty_row), Option::Some(type_index));
     type_index
 }
 
@@ -714,14 +710,14 @@ fn func_type(inout encoder: E, inout builder: B, in wit: Wit, f: u64) -> u32 {
     for k in 0..func.param_count {
         let param = field_at(in wit, add(func.param_start, k));
         put_name(inout encoder.body, in wit, param.name_start, param.name_len);
-        valtype(inout encoder, inout builder, in wit, param.ty);
+        valtype(inout encoder, inout builder, in wit, field_row(param));
     }
-    if func.result == NONE32 {
+    if let Option::Some(result) = func.result {
+        encoder.body.push(0);
+        valtype(inout encoder, inout builder, in wit, result);
+    } else {
         encoder.body.push(1);
         encoder.body.push(0);
-    } else {
-        encoder.body.push(0);
-        valtype(inout encoder, inout builder, in wit, func.result);
     }
     let type_index = builder.type_def(in encoder.body[start..encoder.body.len()]);
     encoder.body.truncate(start);
@@ -731,10 +727,10 @@ fn func_type(inout encoder: E, inout builder: B, in wit: Wit, f: u64) -> u32 {
 }
 
 // Flat core values of row `ty_row` in the canonical ABI.
-fn flat(in wit: Wit, ty_row: u32, depth: u64) -> u64 {
-    if ty_row == NONE32 {
+fn flat(in wit: Wit, value: Option[u32], depth: u64) -> u64 {
+    let Option::Some(ty_row) = value else {
         return 0;
-    }
+    };
     let ty = ty_at(in wit, ty_row);
     if depth > 64 {
         return 2;
@@ -749,17 +745,18 @@ fn flat(in wit: Wit, ty_row: u32, depth: u64) -> u64 {
         return 2;
     }
     if ty.kind == T_OPTION {
-        return inc(flat(in wit, wrapping_u32(ty.data), inc(depth)));
+        return inc(flat(in wit, Option::Some(wrapping_u32(ty.data)), inc(depth)));
     }
     if ty.kind == T_RESULT {
-        let ok = flat(in wit, wrapping_u32(ty.data), inc(depth));
-        let err = flat(in wit, wrapping_u32(ty.elem_count), inc(depth));
+        let ok = flat(in wit, arm_of(ty.data), inc(depth));
+        let err = flat(in wit, arm_of(ty.elem_count), inc(depth));
         return inc(if ok > err { ok } else { err });
     }
     if ty.kind == T_TUPLE {
         let mut total: u64 = 0;
         for k in 0..ty.elem_count {
-            total = add(total, flat(in wit, arg_at(in wit, add(ty.data, k)), inc(depth)));
+            let elem = Option::Some(arg_at(in wit, add(ty.data, k)));
+            total = add(total, flat(in wit, elem, inc(depth)));
         }
         return total;
     }
@@ -767,7 +764,7 @@ fn flat(in wit: Wit, ty_row: u32, depth: u64) -> u64 {
     let mut total: u64 = 0;
     for k in 0..def.field_count {
         let field = field_at(in wit, add(def.field_start, k));
-        if field.ty != NONE32 {
+        if field.ty.is_some() {
             let part = flat(in wit, field.ty, inc(depth));
             if def.kind == D_RECORD {
                 total = add(total, part);
@@ -785,10 +782,10 @@ fn flat(in wit: Wit, ty_row: u32, depth: u64) -> u64 {
 
 // Lists always need linear memory. UTF-8 encoding is needed only when
 // the type contains a string, including inside a list element.
-fn has_data(in wit: Wit, ty_row: u32, depth: u64, string_only: bool) -> bool {
-    if ty_row == NONE32 {
+fn has_data(in wit: Wit, value: Option[u32], depth: u64, string_only: bool) -> bool {
+    let Option::Some(ty_row) = value else {
         return false;
-    }
+    };
     let ty = ty_at(in wit, ty_row);
     if depth > 64 {
         return true;
@@ -797,16 +794,18 @@ fn has_data(in wit: Wit, ty_row: u32, depth: u64, string_only: bool) -> bool {
         return wrapping_u8(ty.data) == P_STRING;
     }
     if ty.kind == T_LIST || ty.kind == T_OPTION {
+        let elem = Option::Some(wrapping_u32(ty.data));
         return (ty.kind == T_LIST && !string_only)
-            || has_data(in wit, wrapping_u32(ty.data), inc(depth), string_only);
+            || has_data(in wit, elem, inc(depth), string_only);
     }
     if ty.kind == T_RESULT {
-        return has_data(in wit, wrapping_u32(ty.data), inc(depth), string_only)
-            || has_data(in wit, wrapping_u32(ty.elem_count), inc(depth), string_only);
+        return has_data(in wit, arm_of(ty.data), inc(depth), string_only)
+            || has_data(in wit, arm_of(ty.elem_count), inc(depth), string_only);
     }
     if ty.kind == T_TUPLE {
         for k in 0..ty.elem_count {
-            if has_data(in wit, arg_at(in wit, add(ty.data, k)), inc(depth), string_only) {
+            let elem = Option::Some(arg_at(in wit, add(ty.data, k)));
+            if has_data(in wit, elem, inc(depth), string_only) {
                 return true;
             }
         }
@@ -878,13 +877,6 @@ fn takes_indirect_args(in wit: Wit, func: Func) -> bool {
         }
     }
     false
-}
-
-fn at32(in s: Slice[u32], i: u64) -> u32 {
-    match s.try_get(i) {
-        Option::Some(x) => x,
-        Option::None => NONE32,
-    }
 }
 
 pub fn at64(in s: Slice[u64], i: u64) -> u64 {
@@ -1034,10 +1026,10 @@ copy enum SandboxEncoding {
 
 // Intrinsics operating on the same channel must share its component type.
 copy struct Channels {
-    bytes: u32,
-    entries: u32,
-    cli_result: u32,
-    fs_result: u32,
+    bytes: Option[u32],
+    entries: Option[u32],
+    cli_result: Option[u32],
+    fs_result: Option[u32],
 }
 
 fn result_future(
@@ -1061,30 +1053,35 @@ fn result_future(
 
 fn channels(
     inout b.{item_count, r#out, section, section_id, space_counts}: B,
-    in hosts: Slice[u32],
+    in hosts: Slice[Option[u32]],
 ) -> Channels {
-    let mut c = Channels { bytes: NONE32, entries: NONE32, cli_result: NONE32, fs_result: NONE32 };
-    let cli = at32(in hosts, widen_u64(P3_CLI));
-    let fs = at32(in hosts, widen_u64(P3_FS));
-    if cli != NONE32 || fs != NONE32 {
+    let mut c = Channels {
+        bytes: Option::None,
+        entries: Option::None,
+        cli_result: Option::None,
+        fs_result: Option::None,
+    };
+    let cli = index_at(in hosts, widen_u64(P3_CLI));
+    let fs = index_at(in hosts, widen_u64(P3_FS));
+    if cli.is_some() || fs.is_some() {
         b.item(S_TYPE);
         b.section.push(TY_STREAM);
         b.section.push(1);
         b.section.push(BYTE_TYPE);
-        c.bytes = b.add_anon(NS_TYPE);
+        c.bytes = Option::Some(b.add_anon(NS_TYPE));
     }
-    if cli != NONE32 {
-        c.cli_result = result_future(inout b, cli);
+    if let Option::Some(cli) = cli {
+        c.cli_result = Option::Some(result_future(inout b, cli));
     }
-    if fs != NONE32 {
-        c.fs_result = result_future(inout b, fs);
+    if let Option::Some(fs) = fs {
+        c.fs_result = Option::Some(result_future(inout b, fs));
         alias_export(inout b, SORT_TYPE, fs, in P3_DIRECTORY.as_bytes());
         let entry = b.add_anon(NS_TYPE);
         b.item(S_TYPE);
         b.section.push(TY_STREAM);
         b.section.push(1);
         sleb_index(inout b.section, entry);
-        c.entries = b.add_anon(NS_TYPE);
+        c.entries = Option::Some(b.add_anon(NS_TYPE));
     }
     c
 }
@@ -1116,7 +1113,7 @@ fn intrinsic(
     c: Channels,
     mem: u32,
     main_inst: u32,
-    inout realloc: u32,
+    inout realloc: Option[u32],
 ) -> bool {
     let mut ty = c.bytes;
     let op = if eq(in name, in CANON_STREAM_NEW.as_bytes()) {
@@ -1164,19 +1161,19 @@ fn intrinsic(
     } else {
         return false;
     };
-    if ty == NONE32 {
+    let Option::Some(type_index) = ty else {
         return false;
-    }
+    };
     let transfer = op == STREAM_READ || op == STREAM_WRITE || op == FUTURE_READ;
     let strings = transfer && (ty == c.entries || ty == c.fs_result);
-    if strings && realloc == NONE32 {
+    if strings && realloc.is_none() {
         alias_core_export(inout b, CORE_FUNC, main_inst, in "cabi_realloc".as_bytes());
-        realloc = b.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
+        realloc = Option::Some(b.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes()));
     }
     b.item(S_CANON);
     b.section.push(op);
     if op >= STREAM_NEW && op <= FUTURE_DROP {
-        uleb(inout b.section, widen_u64(ty));
+        uleb(inout b.section, widen_u64(type_index));
     }
     if transfer {
         uleb(
@@ -1192,7 +1189,7 @@ fn intrinsic(
         uleb(inout b.section, widen_u64(mem));
         if strings {
             b.section.push(OPT_REALLOC);
-            uleb(inout b.section, widen_u64(realloc));
+            uleb(inout b.section, widen_u64(realloc.unwrap_or(UNDEFINED_INDEX)));
             b.section.push(OPT_UTF8);
         }
     } else if op == WAIT_SET_WAIT {
@@ -1209,11 +1206,11 @@ fn intrinsic(
 fn import_hosts(
     inout builder.{item_count, names, r#out, scratch, section, section_id, space_counts, text}: B,
     in wit: Wit,
-) -> (ChunkSeq[u32], ChunkSeq[u32]) {
-    let mut host_insts = ChunkSeq::new[u32]();
-    host_insts.resize(if_count(), NONE32);
-    let mut alias_types = ChunkSeq::new[u32]();
-    alias_types.resize(if_count(), NONE32);
+) -> (ChunkSeq[Option[u32]], ChunkSeq[Option[u32]]) {
+    let mut host_insts = ChunkSeq::new[Option[u32]]();
+    host_insts.resize(if_count(), Option::None);
+    let mut alias_types = ChunkSeq::new[Option[u32]]();
+    alias_types.resize(if_count(), Option::None);
     let mut need_descriptor = false;
     let mut stdin = false;
     let mut stdout = false;
@@ -1241,7 +1238,7 @@ fn import_hosts(
             } else {
                 dep
             };
-            if at32(in host_insts.as_slice(), widen_u64(iface_id)) != NONE32 {
+            if index_at(in host_insts.as_slice(), widen_u64(iface_id)).is_some() {
                 continue;
             }
             let name = host_name(iface_id);
@@ -1263,13 +1260,13 @@ fn import_hosts(
             builder.section.push(EXTERN_INSTANCE);
             uleb(inout builder.section, widen_u64(inst_type));
             let host_inst = builder.add(NS_INSTANCE, in name.as_bytes());
-            host_insts.try_set(widen_u64(iface_id), host_inst);
+            host_insts.try_set(widen_u64(iface_id), Option::Some(host_inst));
             builder.scratch.clear();
             if iface_id == IF_STREAMS && stdin {
                 let input = "input-stream";
                 alias_export(inout builder, SORT_TYPE, host_inst, in input.as_bytes());
                 let input_ty = builder.add(NS_TYPE, in input.as_bytes());
-                alias_types.try_set(widen_u64(IF_STDIN), input_ty);
+                alias_types.try_set(widen_u64(IF_STDIN), Option::Some(input_ty));
             }
             if iface_id != IF_STREAMS || stdout {
                 aliased_type(iface_id, need_descriptor, inout builder.scratch);
@@ -1277,12 +1274,12 @@ fn import_hosts(
             if builder.scratch.len() > 0 {
                 alias_export(inout builder, SORT_TYPE, host_inst, in builder.scratch.as_slice());
                 let alias_ty = builder.add(NS_TYPE, in builder.scratch.as_slice());
-                alias_types.try_set(widen_u64(iface_id), alias_ty);
+                alias_types.try_set(widen_u64(iface_id), Option::Some(alias_ty));
             }
         }
     }
     alias_types.clear();
-    alias_types.resize(if_count(), NONE32);
+    alias_types.resize(if_count(), Option::None);
     (host_insts, alias_types)
 }
 
@@ -1309,22 +1306,22 @@ fn foreign_instance_type(in wit: Wit, foreign: Foreign, inout r#out: ChunkSeq[u8
         for p in 0..func.param_count {
             let param = field_at(in wit, add(func.param_start, p));
             put_name(inout r#out, in wit, param.name_start, param.name_len);
-            let prim = primitive(in wit, param.ty);
+            let prim = primitive(in wit, field_row(param));
             if prim == 0 {
                 return false;
             }
             r#out.push(prim);
         }
-        if func.result == NONE32 {
-            r#out.push(RESULT_NONE);
-            r#out.push(0);
-        } else {
-            let prim = primitive(in wit, func.result);
+        if let Option::Some(result) = func.result {
+            let prim = primitive(in wit, result);
             if prim == 0 {
                 return false;
             }
             r#out.push(RESULT_ONE);
             r#out.push(prim);
+        } else {
+            r#out.push(RESULT_NONE);
+            r#out.push(0);
         }
         r#out.push(DECL_EXPORT);
         r#out.push(EXPORT_PLAIN_NAME);
@@ -1340,7 +1337,7 @@ fn foreign_instance_type(in wit: Wit, foreign: Foreign, inout r#out: ChunkSeq[u8
 fn import_foreign(
     inout builder.{item_count, names, r#out, section, section_id, space_counts, text}: B,
     in wit: Wit,
-    inout host_insts: ChunkSeq[u32],
+    inout host_insts: ChunkSeq[Option[u32]],
 ) -> bool {
     for i in 0..wit.foreign.len() {
         let mut foreign = Foreign { name_start: 0, name_len: 0, func_start: 0, func_count: 0 };
@@ -1362,7 +1359,7 @@ fn import_foreign(
             NS_INSTANCE,
             in wit.text.as_slice()[foreign.name_start..name_end],
         );
-        let recorded = host_insts.try_set(add(if_count(), i), host_inst);
+        let recorded = host_insts.try_set(add(if_count(), i), Option::Some(host_inst));
     }
     true
 }
@@ -1374,15 +1371,15 @@ struct Declared {
     body: ChunkSeq[u8],
     count: u64,
     types: u32,
-    rows: ChunkSeq[u32],
-    resources: ChunkSeq[u32],
+    rows: ChunkSeq[Option[u32]],
+    resources: ChunkSeq[Option[u32]],
 }
 
 fn declared_new(in wit: Wit) -> Declared {
-    let mut rows = ChunkSeq::new[u32]();
-    rows.resize(wit.tys.len(), NONE32);
-    let mut resources = ChunkSeq::new[u32]();
-    resources.resize(wit.defs.len(), NONE32);
+    let mut rows = ChunkSeq::new[Option[u32]]();
+    rows.resize(wit.tys.len(), Option::None);
+    let mut resources = ChunkSeq::new[Option[u32]]();
+    resources.resize(wit.defs.len(), Option::None);
     Declared { body: ChunkSeq::new[u8](), count: 0, types: 0, rows, resources }
 }
 
@@ -1399,15 +1396,18 @@ fn declare_type(inout declared: Declared, in deftype: ChunkSeq[u8]) -> u32 {
 // The type index of the handle, tuple, list, option, result, record, enum or
 // variant row `ty_row`, declaring what it is made of first.
 fn declared_index(inout declared: Declared, in wit: Wit, ty_row: u32, depth: u64) -> u32 {
-    let known = at32(in declared.rows.as_slice(), widen_u64(ty_row));
-    if known != NONE32 || depth > 64 {
+    if let Option::Some(known) = index_at(in declared.rows.as_slice(), widen_u64(ty_row)) {
         return known;
+    }
+    if depth > 64 {
+        return UNDEFINED_INDEX;
     }
     let ty = ty_at(in wit, ty_row);
     let mut deftype = ChunkSeq::new[u8]();
     if ty.kind == T_OWN || ty.kind == T_BORROW {
         deftype.push(if ty.kind == T_OWN { TY_OWN } else { TY_BORROW });
-        uleb(inout deftype, widen_u64(at32(in declared.resources.as_slice(), ty.data)));
+        let resource = index_at(in declared.resources.as_slice(), ty.data);
+        uleb(inout deftype, widen_u64(resource.unwrap_or(UNDEFINED_INDEX)));
     } else if ty.kind == T_TUPLE {
         deftype.push(TY_TUPLE);
         uleb(inout deftype, ty.elem_count);
@@ -1427,10 +1427,8 @@ fn declared_index(inout declared: Declared, in wit: Wit, ty_row: u32, depth: u64
         declared_value(inout declared, in wit, elem, inc(depth), inout deftype);
     } else if ty.kind == T_RESULT {
         deftype.push(TY_RESULT);
-        let ok = wrapping_u32(ty.data);
-        let err = wrapping_u32(ty.elem_count);
-        declared_optional(inout declared, in wit, ok, inc(depth), inout deftype);
-        declared_optional(inout declared, in wit, err, inc(depth), inout deftype);
+        declared_optional(inout declared, in wit, arm_of(ty.data), inc(depth), inout deftype);
+        declared_optional(inout declared, in wit, arm_of(ty.elem_count), inc(depth), inout deftype);
     } else {
         let def = def_at(in wit, ty.data);
         deftype.push(
@@ -1449,7 +1447,8 @@ fn declared_index(inout declared: Declared, in wit: Wit, ty_row: u32, depth: u64
             let field = field_at(in wit, add(def.field_start, k));
             put_name(inout deftype, in wit, field.name_start, field.name_len);
             if def.kind == D_RECORD {
-                declared_value(inout declared, in wit, field.ty, inc(depth), inout deftype);
+                let row = field_row(field);
+                declared_value(inout declared, in wit, row, inc(depth), inout deftype);
             } else if def.kind == D_VARIANT {
                 declared_optional(inout declared, in wit, field.ty, inc(depth), inout deftype);
                 // no `refines`
@@ -1458,7 +1457,7 @@ fn declared_index(inout declared: Declared, in wit: Wit, ty_row: u32, depth: u64
         }
     }
     let index = declare_type(inout declared, in deftype);
-    declared.rows.try_set(widen_u64(ty_row), index);
+    declared.rows.try_set(widen_u64(ty_row), Option::Some(index));
     index
 }
 
@@ -1482,15 +1481,15 @@ fn declared_value(
 fn declared_optional(
     inout declared: Declared,
     in wit: Wit,
-    ty_row: u32,
+    ty: Option[u32],
     depth: u64,
     inout r#out: ChunkSeq[u8],
 ) {
-    if ty_row == NONE32 {
-        r#out.push(0);
-    } else {
+    if let Option::Some(row) = ty {
         r#out.push(1);
-        declared_value(inout declared, in wit, ty_row, depth, inout r#out);
+        declared_value(inout declared, in wit, row, depth, inout r#out);
+    } else {
+        r#out.push(0);
     }
 }
 
@@ -1515,30 +1514,30 @@ fn declare_equal(inout declared: Declared, in wit: Wit, decl: Decl, index: u32) 
 
 // Writes `decl` of an imported interface; `outer` is the component's type a
 // `use` names.
-fn declare_decl(inout declared: Declared, in wit: Wit, decl: Decl, outer: u32) {
+fn declare_decl(inout declared: Declared, in wit: Wit, decl: Decl, outer: Option[u32]) {
     let row = wrapping_u32(decl.row);
     if decl.kind == DECL_USE {
         declared.body.push(DECL_ALIAS);
         declared.body.push(SORT_TYPE);
         declared.body.push(ALIAS_OUTER);
         declared.body.push(OUTER_COUNT);
-        uleb(inout declared.body, widen_u64(outer));
+        uleb(inout declared.body, widen_u64(outer.unwrap_or(UNDEFINED_INDEX)));
         declared.count = inc(declared.count);
         let aliased = declared.types;
         declared.types = declared.types +% 1;
         let used = declare_equal(inout declared, in wit, decl, aliased);
         let ty = ty_at(in wit, row);
         if ty.kind == T_OWN {
-            declared.resources.try_set(ty.data, used);
+            declared.resources.try_set(ty.data, Option::Some(used));
         } else if ty.kind != T_PRIM {
-            declared.rows.try_set(decl.row, used);
+            declared.rows.try_set(decl.row, Option::Some(used));
         }
     } else if decl.kind == DECL_RESOURCE {
         declare_export(inout declared, in wit, decl);
         declared.body.push(EXTERN_TYPE);
         declared.body.push(BOUND_SUB_RESOURCE);
         let resource = ty_at(in wit, row).data;
-        declared.resources.try_set(resource, declared.types);
+        declared.resources.try_set(resource, Option::Some(declared.types));
         declared.types = declared.types +% 1;
     } else if decl.kind == DECLARES_TYPE {
         let ty = ty_at(in wit, row);
@@ -1551,7 +1550,7 @@ fn declare_decl(inout declared: Declared, in wit: Wit, decl: Decl, outer: u32) {
         };
         let named = declare_equal(inout declared, in wit, decl, index);
         if ty.kind != T_PRIM {
-            declared.rows.try_set(decl.row, named);
+            declared.rows.try_set(decl.row, Option::Some(named));
         }
     } else {
         let func = func_at(in wit, decl.row);
@@ -1561,14 +1560,14 @@ fn declare_decl(inout declared: Declared, in wit: Wit, decl: Decl, outer: u32) {
         for k in 0..func.param_count {
             let param = field_at(in wit, add(func.param_start, k));
             put_name(inout deftype, in wit, param.name_start, param.name_len);
-            declared_value(inout declared, in wit, param.ty, 0, inout deftype);
+            declared_value(inout declared, in wit, field_row(param), 0, inout deftype);
         }
-        if func.result == NONE32 {
+        if let Option::Some(result) = func.result {
+            deftype.push(RESULT_ONE);
+            declared_value(inout declared, in wit, result, 0, inout deftype);
+        } else {
             deftype.push(RESULT_NONE);
             deftype.push(0);
-        } else {
-            deftype.push(RESULT_ONE);
-            declared_value(inout declared, in wit, func.result, 0, inout deftype);
         }
         let signature = declare_type(inout declared, in deftype);
         declare_export(inout declared, in wit, decl);
@@ -1584,7 +1583,7 @@ fn import_interfaces(
     in imports: Imports,
     first: u64,
     in needed: ChunkSeq[bool],
-    inout host_insts: ChunkSeq[u32],
+    inout host_insts: ChunkSeq[Option[u32]],
 ) {
     for i in 0..imports.interfaces.len() {
         if needed.try_get(i) != Option::Some(true) {
@@ -1593,27 +1592,29 @@ fn import_interfaces(
         let interface = interface_at(in imports, i);
         let name_end = add(interface.name_start, interface.name_len);
         // The types this interface takes from earlier ones.
-        let mut outer = ChunkSeq::new[u32]();
+        let mut outer = ChunkSeq::new[Option[u32]]();
         for k in 0..interface.decl_count {
             let decl = decl_at(in imports, add(interface.decl_start, k));
             if decl.kind != DECL_USE {
-                outer.push(NONE32);
+                outer.push(Option::None);
                 continue;
             }
             let end = add(decl.name_start, decl.name_len);
-            let source = at32(in host_insts.as_slice(), add(first, decl.source));
+            let source = index_at(in host_insts.as_slice(), add(first, decl.source))
+                .unwrap_or(UNDEFINED_INDEX);
             alias_export(
                 inout builder,
                 SORT_TYPE,
                 source,
                 in imports.wit.text.as_slice()[decl.name_start..end],
             );
-            outer.push(builder.add(NS_TYPE, in imports.wit.text.as_slice()[decl.name_start..end]));
+            let used = builder.add(NS_TYPE, in imports.wit.text.as_slice()[decl.name_start..end]);
+            outer.push(Option::Some(used));
         }
         let mut declared = declared_new(in imports.wit);
         for k in 0..interface.decl_count {
             let decl = decl_at(in imports, add(interface.decl_start, k));
-            declare_decl(inout declared, in imports.wit, decl, at32(in outer.as_slice(), k));
+            declare_decl(inout declared, in imports.wit, decl, index_at(in outer.as_slice(), k));
         }
         builder.item(S_TYPE);
         builder.section.push(TY_INSTANCE);
@@ -1635,7 +1636,7 @@ fn import_interfaces(
             NS_INSTANCE,
             in imports.wit.text.as_slice()[interface.name_start..name_end],
         );
-        let recorded = host_insts.try_set(add(first, i), host_inst);
+        let recorded = host_insts.try_set(add(first, i), Option::Some(host_inst));
     }
 }
 
@@ -1655,8 +1656,8 @@ fn encode_component(
     let mut host_insts = plain_insts;
     let mut instances = instance_table;
     let first_imported = add(if_count(), wit.foreign.len());
-    host_insts.resize(add(first_imported, imports.interfaces.len()), NONE32);
-    instances.resize(add(first_imported, imports.interfaces.len()), NONE32);
+    host_insts.resize(add(first_imported, imports.interfaces.len()), Option::None);
+    instances.resize(add(first_imported, imports.interfaces.len()), Option::None);
     if !import_foreign(inout builder, in wit, inout host_insts) {
         return X_IMPORT;
     }
@@ -1676,7 +1677,7 @@ fn encode_component(
     ) else {
         return X_IMPORT;
     };
-    let mut shim_inst = NONE32;
+    let mut shim_inst: Option[u32] = Option::None;
     if !plan.type_of.is_empty() {
         builder.flush();
         shim_module(
@@ -1693,7 +1694,8 @@ fn encode_component(
         builder.section.push(INSTANTIATE);
         uleb(inout builder.section, widen_u64(shim_index));
         uleb(inout builder.section, 0);
-        shim_inst = builder.add(NS_CORE_INSTANCE, in "wit-component-shim-instance".as_bytes());
+        let shim = builder.add(NS_CORE_INSTANCE, in "wit-component-shim-instance".as_bytes());
+        shim_inst = Option::Some(shim);
     }
     let mut root = e_new(in wit, M_ROOT);
     // The exported interfaces' own types.
@@ -1711,7 +1713,7 @@ fn encode_component(
     let mut arg_count: u64 = 0;
     for k in 0..core_info.imports.len() {
         let iface_id = plan.at(k).iface;
-        if at32(in instances.as_slice(), widen_u64(iface_id)) != NONE32 {
+        if index_at(in instances.as_slice(), widen_u64(iface_id)).is_some() {
             continue;
         }
         let first_import = imp_at(in core_info, k);
@@ -1725,7 +1727,8 @@ fn encode_component(
             }
             let field_end = add(func_import.field_start, func_import.field_len);
             let lowering = entry.kind;
-            let host_inst = at32(in host_insts.as_slice(), widen_u64(iface_id));
+            let host_inst = index_at(in host_insts.as_slice(), widen_u64(iface_id))
+                .unwrap_or(UNDEFINED_INDEX);
             let mut core_func: u32 = 0;
             if lower_is_indirect(lowering) {
                 builder.scratch.clear();
@@ -1733,7 +1736,7 @@ fn encode_component(
                 alias_core_export(
                     inout builder,
                     CORE_FUNC,
-                    shim_inst,
+                    shim_inst.unwrap_or(UNDEFINED_INDEX),
                     in builder.scratch.as_slice(),
                 );
                 builder.scratch.clear();
@@ -1795,7 +1798,7 @@ fn encode_component(
             NS_CORE_INSTANCE,
             in core_info.text[first_import.module_start..module_end],
         );
-        instances.try_set(widen_u64(iface_id), core_inst);
+        instances.try_set(widen_u64(iface_id), Option::Some(core_inst));
         arg_count = inc(arg_count);
     }
     // (core instance (instantiate 0 (with ...)))
@@ -1806,8 +1809,7 @@ fn encode_component(
     // Emit one argument per interface in first-import order.
     for k in 0..core_info.imports.len() {
         let iface_id = widen_u64(plan.at(k).iface);
-        let inst = at32(in instances.as_slice(), iface_id);
-        if inst != NONE32 {
+        if let Option::Some(inst) = index_at(in instances.as_slice(), iface_id) {
             let imp = imp_at(in core_info, k);
             put_str(
                 inout builder.section,
@@ -1815,12 +1817,12 @@ fn encode_component(
             );
             builder.section.push(CORE_INSTANCE);
             uleb(inout builder.section, widen_u64(inst));
-            instances.try_set(iface_id, NONE32);
+            instances.try_set(iface_id, Option::None);
         }
     }
     let main_inst = builder.add(NS_CORE_INSTANCE, in "main".as_bytes());
     let mem = memory_alias(inout builder, main_inst);
-    let mut realloc = NONE32;
+    let mut realloc: Option[u32] = Option::None;
     // The fixup module fills the shim's table with the real lowerings.
     if !plan.type_of.is_empty() {
         builder.flush();
@@ -1855,7 +1857,8 @@ fn encode_component(
                     return X_IMPORT;
                 }
             } else {
-                let host_inst = at32(in host_insts.as_slice(), widen_u64(entry.iface));
+                let host_inst = index_at(in host_insts.as_slice(), widen_u64(entry.iface))
+                    .unwrap_or(UNDEFINED_INDEX);
                 alias_export(
                     inout builder,
                     SORT_FUNC,
@@ -1868,14 +1871,15 @@ fn encode_component(
                 );
                 let need_realloc = lower_uses_realloc(import_lowering);
                 let utf8 = lower_uses_utf8(import_lowering);
-                if need_realloc && realloc == NONE32 {
+                if need_realloc && realloc.is_none() {
                     alias_core_export(
                         inout builder,
                         CORE_FUNC,
                         main_inst,
                         in "cabi_realloc".as_bytes(),
                     );
-                    realloc = builder.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
+                    let added = builder.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
+                    realloc = Option::Some(added);
                 }
                 builder.item(S_CANON);
                 builder.section.push(CANON_LOWER);
@@ -1893,7 +1897,7 @@ fn encode_component(
                 uleb(inout builder.section, widen_u64(mem));
                 if need_realloc {
                     builder.section.push(OPT_REALLOC);
-                    uleb(inout builder.section, widen_u64(realloc));
+                    uleb(inout builder.section, widen_u64(realloc.unwrap_or(UNDEFINED_INDEX)));
                 }
                 if utf8 {
                     builder.section.push(OPT_UTF8);
@@ -1922,7 +1926,7 @@ fn encode_component(
         uleb(inout builder.section, widen_u64(actual_inst));
         put_str(inout builder.section, in "shim".as_bytes());
         builder.section.push(CORE_INSTANCE);
-        uleb(inout builder.section, widen_u64(shim_inst));
+        uleb(inout builder.section, widen_u64(shim_inst.unwrap_or(UNDEFINED_INDEX)));
         builder.add(NS_CORE_INSTANCE, in "fixup".as_bytes());
     }
     let export_inst = if sandbox_encoding != SandboxEncoding::DirectComponent {
@@ -2004,7 +2008,7 @@ fn encode_plugin(
         // The backend's plugin entry is fn(u32, u64) -> i64: no options.
         if takes_indirect_args(in wit, func)
             || takes_data(in wit, func, false)
-            || (func.result != NONE32
+            || (func.result.is_some()
                 && (has_data(in wit, func.result, 0, false) || flat(in wit, func.result, 0) > 1))
         {
             return X_PLUGIN;
@@ -2052,7 +2056,7 @@ fn export_iface(
     main_inst: u32,
     post_entry: bool,
     mem: u32,
-    inout realloc: u32,
+    inout realloc: Option[u32],
 ) {
     let mut full_name = ChunkSeq::new[u8]();
     iface_name(in wit, iface_info.kind, inout full_name);
@@ -2076,18 +2080,19 @@ fn export_iface(
         let core_func = builder.add(NS_CORE_FUNC, in builder.scratch.as_slice());
         let data_params = takes_indirect_args(in wit, func) || takes_data(in wit, func, false);
         let uses_strings = takes_data(in wit, func, true) || has_data(in wit, func.result, 0, true);
-        if data_params && realloc == NONE32 {
+        if data_params && realloc.is_none() {
             alias_core_export(inout builder, CORE_FUNC, main_inst, in "cabi_realloc".as_bytes());
-            realloc = builder.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
+            let added = builder.add(NS_CORE_FUNC, in "cabi_realloc".as_bytes());
+            realloc = Option::Some(added);
         }
         let needs_memory = data_params
             || has_data(in wit, func.result, 0, false)
             || flat(in wit, func.result, 0) > 1;
         let post = if post_entry {
             alias_core_export(inout builder, CORE_FUNC, main_inst, in POST_ENTRY.as_bytes());
-            builder.add(NS_CORE_FUNC, in POST_ENTRY.as_bytes())
+            Option::Some(builder.add(NS_CORE_FUNC, in POST_ENTRY.as_bytes()))
         } else {
-            NONE32
+            Option::None
         };
         builder.item(S_CANON);
         builder.section.push(0);
@@ -2103,7 +2108,7 @@ fn export_iface(
         if uses_strings {
             opt_count = inc(opt_count);
         }
-        if post != NONE32 {
+        if post.is_some() {
             opt_count = inc(opt_count);
         }
         uleb(inout builder.section, opt_count);
@@ -2113,12 +2118,12 @@ fn export_iface(
         }
         if data_params {
             builder.section.push(OPT_REALLOC);
-            uleb(inout builder.section, widen_u64(realloc));
+            uleb(inout builder.section, widen_u64(realloc.unwrap_or(UNDEFINED_INDEX)));
         }
         if uses_strings {
             builder.section.push(OPT_UTF8);
         }
-        if post != NONE32 {
+        if let Option::Some(post) = post {
             builder.section.push(OPT_POST_RETURN);
             uleb(inout builder.section, widen_u64(post));
         }
@@ -2161,7 +2166,8 @@ fn export_iface(
         builder.pending.extend(in "import-type-".as_bytes());
         builder.pending.extend(in wit.text[def.name_start..add(def.name_start, def.name_len)]);
         builder.pending.push(SORT_TYPE);
-        uleb(inout builder.pending, widen_u64(mapped(in root, def.ty)));
+        let type_index = mapped(in root, def.ty).unwrap_or(UNDEFINED_INDEX);
+        uleb(inout builder.pending, widen_u64(type_index));
         arg_count = inc(arg_count);
     }
     let mut export_encoder = e_new(in wit, M_EXPORT);
@@ -2207,7 +2213,7 @@ fn export_iface(
     builder.add(NS_INSTANCE, in full_name.as_slice());
     // The interface's own types leave the root maps.
     for def_row in 0..defs_of(in wit, iface_info.kind) {
-        root.row_index.try_set(widen_u64(def_at(in wit, def_row).ty), NONE32);
+        root.row_index.try_set(widen_u64(def_at(in wit, def_row).ty), Option::None);
     }
 }
 

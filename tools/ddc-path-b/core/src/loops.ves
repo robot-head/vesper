@@ -1,13 +1,34 @@
 // Ranges evaluate their end points once. A loop with a value establishes
 // the type of its destination at the first break that carries a value.
-use self::catalog::TUPLE;
+use self::atom::is_constant;
 use self::branch::{capture, mark, play};
+use self::catalog::{INOUT, TUPLE, UNKNOWN};
 use self::expr::expr;
-use self::frame::{Frame, Val, absent, indexed, length, never, reject, unit, val};
+use self::frame::{Frame, Val, absent, field, indexed, length, never, reject, unit, val};
 use self::gen::Gen;
+use self::literal::untyped;
 use self::pattern::pattern;
-use self::tree::{ALL, BINARY, Node};
-use self::types::unknown;
+use self::tree::{ALL, ATOM, BINARY, Node, PRODUCT};
+use self::types::{unknown, wide, width};
+
+// An `inout` pattern names the places it matches, so a write reaches them.
+fn lend(inout g: Gen, inout f: Frame, id: u64, v: Val) {
+    let p = g.t.node(id);
+    if p.kind == ATOM && !is_constant(inout g, f.scope, p.key) {
+        if !g.eq(p.key, in UNKNOWN) {
+            f.local(p.key, val(v.ty, v.c));
+        }
+    } else if p.kind == PRODUCT {
+        for i in 0..p.items.len {
+            let label = g.num(i);
+            let item = field(inout g, v, label);
+            let child = g.db.get(p.items, i);
+            lend(inout g, inout f, child, item);
+        }
+    } else {
+        reject(inout g, in "inout loop pattern outside the bootstrap subset", p.key);
+    }
+}
 
 pub fn each(inout g: Gen, inout f: Frame, x: Node) -> Val {
     let pos = f.locals.len();
@@ -22,29 +43,55 @@ pub fn each(inout g: Gen, inout f: Frame, x: Node) -> Val {
         unit(inout g)
     };
     let iter = g.t.node(x.b);
-    let mut first = g.lit(in "0");
-    let mut end: u64 = 0;
+    let lends = x.key == widen_u64(INOUT);
     let mut item = absent();
     if iter.kind == BINARY && (g.eq(iter.key, in "..") || g.eq(iter.key, in "..=")) {
         let a = expr(inout g, inout f, iter.a, word);
-        first = f.temp(inout g, word, a.c).c;
-        let b = expr(inout g, inout f, iter.b, word);
-        end = f.temp(inout g, word, b.c).c;
-        if g.eq(iter.key, in "..=") {
-            f.line(
-                g.two(in "if($==V_NO_LIMIT)v_panic(\"inclusive range overflows\");++$;", end, end)
-            );
+        let start = f.snapshot(inout g, a);
+        let b = expr(inout g, inout f, iter.b, start.ty);
+        // An unsuffixed first bound takes the other bound's type.
+        let ty = if untyped(inout g, iter.a) && width(in g.db, b.ty) != 0 {
+            b.ty
+        } else {
+            start.ty
+        };
+        if width(in g.db, ty) == 0 || wide(in g.db, ty) {
+            return reject(inout g, in "range type outside the bootstrap subset", ty);
         }
-        item = val(a.ty, index);
+        let low = f.value(inout g, start, ty);
+        let first = f.temp(inout g, ty, low).c;
+        let high = f.value(inout g, b, ty);
+        let last = f.temp(inout g, ty, high).c;
+        let ct = g.ctype(ty);
+        item = val(ty, index);
+        if g.eq(iter.key, in "..=") {
+            // The step runs after the body and after `continue`, and adds
+            // only while the index is below the last value.
+            let boolean = g.lit(in "bool");
+            let condition = g.two(in "$<=$", first, last);
+            let more = f.temp(inout g, boolean, condition).c;
+            let place = f.temp(inout g, ty, first).c;
+            f.line(g.four(in "for(;$;$=$!=$,", more, more, place, last));
+            f.line(g.two(in "$+=$){", place, more));
+            item = val(ty, place);
+        } else {
+            f.line(g.three(in "for($ $=$;", ct, index, first));
+            f.line(g.three(in "$<$;++$){", index, last, index));
+        }
     } else {
         let v = expr(inout g, inout f, x.b, 0);
-        let saved = f.temp(inout g, v.ty, v.c);
-        end = length(inout g, saved);
+        // A lent array is the caller's array, not a copy of it.
+        let saved = if lends { v } else { f.temp(inout g, v.ty, v.c) };
+        let end = length(inout g, saved);
         item = indexed(inout g, saved, index);
+        let condition = g.two(in "$<$", index, end);
+        f.line(g.three(in "for(v_u64 $=0;$;++$){", index, condition, index));
     }
-    let condition = g.two(in "$<$", index, end);
-    f.line(g.four(in "for(v_u64 $=$;$;++$){", index, first, condition, index));
-    pattern(inout g, inout f, x.a, item, true);
+    if lends {
+        lend(inout g, inout f, x.a, item);
+    } else {
+        pattern(inout g, inout f, x.a, item, true);
+    }
     f.tick(inout g);
     f.loops.push(unit(inout g));
     let v = expr(inout g, inout f, x.c, result_place.ty);

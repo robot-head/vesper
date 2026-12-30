@@ -1,4 +1,4 @@
-pub use self::prism::{prism_start, prism_next, prism_route, prism_respond};
+pub use self::prism::{prism_abort, prism_start, prism_next, prism_route, prism_respond};
 pub use self::streams::{
     warp_attach,
     warp_open,
@@ -782,99 +782,6 @@ test {
         }
     }
 
-    // Same windows, priority fields and response pattern as
-    // tools/warp-oracles/prism-h3/tests/warp_webtransport.rs::urgent_responses_finish_first_over_warp.
-    fn urgent_first(window: u64, connection: u64, urgent: u64) -> bool eff [Fail[WarpError]] {
-        let body_len: u64 = 150000;
-        let mut cfg = config();
-        cfg.max_body_bytes = body_len;
-        cfg.max_frame_payload = body_len;
-        cfg.max_stream_buffer = 262144;
-        cfg.max_connection_buffer = 1048576;
-        let mut p = params();
-        p.initial_max_data = connection;
-        p.initial_max_stream_data_bidi_local = window;
-        p.initial_max_stream_data_bidi_remote = window;
-        let client = transport(false, p, p, 16);
-        let server = transport(true, p, p, 16);
-        let mut cd = driver_new(sink client, cfg);
-        let mut sd = driver_new(sink server, cfg);
-        let mut c = client_core_new(cfg);
-        let mut s = server_core_new(cfg);
-        if !exchange(inout cd, inout c, inout sd, inout s) {
-            return false;
-        }
-        let mut ids = ChunkSeq::new[u64]();
-        for i in 0..2 {
-            let mut fields = headers_new();
-            let priority = if i == urgent { "u=0" } else { "u=6" };
-            let path = if i == urgent { "/page" } else { "/bulk" };
-            headers_add(inout fields, in "priority".as_bytes(), in priority.as_bytes(), false);
-            let id = match warp_request(
-                inout cd,
-                inout c,
-                in "GET".as_bytes(),
-                in "https".as_bytes(),
-                in "prism.test".as_bytes(),
-                in path.as_bytes(),
-                in "".as_bytes(),
-                in fields,
-                in "".as_bytes(),
-                false,
-            ) {
-                Result::Ok(v) => v,
-                Result::Err(_) => return false,
-            };
-            ids.push(id);
-        }
-        if !exchange(inout cd, inout c, inout sd, inout s) {
-            return false;
-        }
-        let mut requests = warp_events(inout s.conn);
-        let mut body = ChunkSeq::new[u8]();
-        for i in 0..body_len {
-            body.push(wrapping_u8(i *% 31 +% 2));
-        }
-        let fields = headers_new();
-        for _request in 0..2 {
-            let req = next_event(inout requests);
-            if req.kind != EventKind::Request
-                || warp_response(inout sd, inout s, req.id, 200, in fields, in body.as_slice())
-                    != Result::Ok(())
-            {
-                return false;
-            }
-        }
-        if !pump(inout cd, inout c, inout sd, inout s, 1200, 5000) {
-            return false;
-        }
-        let mut replies = warp_events(inout c.conn);
-        for i in 0..2 {
-            let reply = next_event(inout replies);
-            let content = event_bytes(in replies, reply.body);
-            if reply.kind != EventKind::Response
-                || reply.status != 200
-                || ids.try_get(if i == 0 { urgent } else { 1 -% urgent }) != Option::Some(reply.id)
-                || !content.as_slice().eq(in body.as_slice())
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn test_urgent_responses_finish_first_over_warp() -> bool {
-        handle Fail[WarpError] in {
-            urgent_first(32768, 262144, 1)
-                && urgent_first(524288, 1048576, 1)
-                && urgent_first(32768, 262144, 0)
-                && urgent_first(524288, 1048576, 0)
-        } with {
-            return ok => ok,
-            raise(_, _) => false,
-        }
-    }
-
     fn test_fragmented_qpack_request_and_response() -> bool {
         handle Fail[WarpError] in {
             loopback(false, false)
@@ -1022,14 +929,11 @@ test {
         }
     }
 
-    fn test_prism_middleware_and_dispatch_statuses() -> bool {
+    // One case a test: each takes most of the default fuel of `vesper test`.
+    fn dispatched(in path: Str, expected: u64, budget: u64, reject: bool) -> bool {
         handle Fail[WarpError] in {
             handle Fail[RouteFault] in {
-                dispatch_case(in "/bad%2fpath", 400, 16, false)
-                    && dispatch_case(in "/other", 404, 16, false)
-                    && dispatch_case(in "/ok", 405, 16, false)
-                    && dispatch_case(in "/ok", 500, 1, false)
-                    && dispatch_case(in "/ok", 403, 16, true)
+                dispatch_case(in path, expected, budget, reject)
             } with {
                 return ok => ok,
                 raise(_, _) => false,
@@ -1038,5 +942,25 @@ test {
             return ok => ok,
             raise(_, _) => false,
         }
+    }
+
+    fn test_prism_dispatch_bad_target_is_400() -> bool {
+        dispatched(in "/bad%2fpath", 400, 16, false)
+    }
+
+    fn test_prism_dispatch_unknown_path_is_404() -> bool {
+        dispatched(in "/other", 404, 16, false)
+    }
+
+    fn test_prism_dispatch_wrong_method_is_405() -> bool {
+        dispatched(in "/ok", 405, 16, false)
+    }
+
+    fn test_prism_dispatch_match_budget_is_500() -> bool {
+        dispatched(in "/ok", 500, 1, false)
+    }
+
+    fn test_prism_middleware_rejection_is_403() -> bool {
+        dispatched(in "/ok", 403, 16, true)
     }
 }

@@ -22,8 +22,8 @@
 // compiler's runs its `vesper-<tool>`.
 use @vesper/driver::{Args, args_new, args_push, eq};
 use @vesper-std/env::{arg_bytes, arg_count, os_name, var_bytes};
-use @vesper-std/fs::{IoError, arch_name, write_stderr, write_stdout};
-use @vesper/cli-commands::{Ascii, PrintFailed, byte_at, delegate, print_panic};
+use @vesper-std/fs::{IoError, arch_name, error_text, write_stderr, write_stdout};
+use @vesper/cli-commands::{Ascii, PrintFailed, byte_at, delegate, print_failed};
 use @vesper/cli-commands::fmt::run_fmt;
 use @vesper/cli-commands::graph::run_graph;
 use @vesper/cli-commands::proof_audit::run_proof_audit;
@@ -38,18 +38,25 @@ use @vesper/cli-commands::tool::{
 use @vesper/cli-commands::verify::run_verify;
 use @vesper/cli-engine-commands::doc::run_doc;
 use @vesper/cli-engine-commands::forge::run_forge;
-use @vesper/cli-engine-commands::lint::run_lint;
-use @vesper/cli-engine-commands::test::run_test;
+use @vesper/cli-engine-commands::lint::{codegen_lint_package, refuse_codegen_lint, run_lint};
+use @vesper/cli-engine-commands::test::{
+    check_test_options,
+    codegen_test_package,
+    run_test,
+    run_test_with,
+};
 use @vesper/cli-platform::native_effect;
 use @vesper/driver-front::{BuildCheck, check_package_build, check_package_run};
 use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper/lsp-server::{lsp_declined, serve_stdio_native};
 use @vesper/sim-driver::sim_command;
-use self::build::{is_front_build, run_build};
+use self::build::{is_front_build, refused_output, run_build};
 use self::ebpf::run_ebpf;
-use self::front::{check_package_with_stage2, front_command};
+use self::front::{CHECK, check_package_with_stage2, front_command};
 use self::integration::integration;
+use self::lint_target::{LintGate, lint_target_gate};
 use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
+use self::schema_build::{generated_lint_overlays, generated_test_options};
 use self::script::{Launched, launch};
 use self::sim_host::{SimRun, run_sim_host};
 use self::tool_facts::run_tool_facts;
@@ -62,12 +69,13 @@ native_effect NativeTerminal {
 native_effect NativeEbpfSys {
     Ffi[EbpfSys]
 }
+native_effect NativeCasSys {
+    Ffi[CasSys]
+}
 
-// Exit statuses: 1 for a failed command, and 101 for a panicking `main`
-// (a failed print).
+// Exit statuses.
 const EXIT_OK: u64 = 0;
 const EXIT_FAILED: u64 = 1;
-const EXIT_PANIC: u64 = 101;
 
 // The command, after the program name.
 const ARG_COMMAND: u64 = 1;
@@ -75,7 +83,6 @@ const NOT_YET: Str = ": not yet supported by vesper\n";
 const ERROR_PREFIX: Str = "vesper: ";
 const BUILD: Str = "build";
 // The compile commands the front answers (front.ves).
-const CHECK: Str = "check";
 const EMIT: Str = "emit";
 const RUN: Str = "run";
 const JIT: Str = "jit";
@@ -102,6 +109,11 @@ const EBPF: Str = "ebpf";
 // configures background proof runs for the lenses, which the session does
 // not support, so a process that sets it is declined.
 const LSP: Str = "lsp";
+// The one option of `vesper lsp`: it names the only transport, and editors
+// pass it.
+const LSP_STDIO: Str = "--stdio";
+const LSP_USAGE: Str = "Usage: vesper lsp [--stdio]\n\nServe the Language Server Protocol on standard input and output.\n";
+const LSP_UNKNOWN: Str = "unknown lsp option '";
 const LENS_BACKGROUND_ENV: Str = "VESPER_LENS_BACKGROUND_MS";
 // The hidden evaluator host `vesper-sim` starts (sim_host.ves).
 const SIM_HOST: Str = "sim-host";
@@ -217,13 +229,34 @@ fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 fn lsp_command() -> u64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[IoError]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    match var_bytes(in LENS_BACKGROUND_ENV) {
-        Option::Some(_) => err.extend(in lsp_declined().as_bytes()),
-        Option::None => {
-            if serve_stdio_native(inout err) {
-                return EXIT_OK;
-            }
-        },
+    let options = arguments_after_command();
+    let mut unknown = false;
+    for i in 0..options.len() {
+        match options.try_get(i) {
+            Option::Some(option) => {
+                if eq(in option.as_slice(), in "--help") || eq(in option.as_slice(), in "-h") {
+                    write_stdout(in LSP_USAGE.as_bytes());
+                    return EXIT_OK;
+                }
+                if !unknown && !eq(in option.as_slice(), in LSP_STDIO) {
+                    unknown = true;
+                    err.extend(in LSP_UNKNOWN.as_bytes());
+                    err.extend(in option.as_slice());
+                    err.extend(in "'".as_bytes());
+                }
+            },
+            Option::None => (),
+        }
+    }
+    if !unknown {
+        match var_bytes(in LENS_BACKGROUND_ENV) {
+            Option::Some(_) => err.extend(in lsp_declined().as_bytes()),
+            Option::None => {
+                if serve_stdio_native(inout err) {
+                    return EXIT_OK;
+                }
+            },
+        }
     }
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     line.extend(in ERROR_PREFIX.as_bytes());
@@ -253,8 +286,8 @@ fn arguments_after_command() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     args
 }
 
-// The engine command `name` (`DOC`, `FORGE`, `LINT` or `TEST`) over the
-// command's arguments `args`.
+// The engine command `name` (`DOC`, `FORGE` or `TEST`) over the command's
+// arguments `args`.
 fn run_engine(in name: Slice[u8], in args: Args) -> i64
     eff [
         Ffi[StdFs],
@@ -262,6 +295,7 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
         Ffi[StdProcess],
         Ffi[HybridCommands],
         Ffi[CodegenProgress],
+        NativeCasSys,
         Fail[PrintFailed]
     ] {
     if eq(in name, in DOC) {
@@ -270,29 +304,81 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
     if eq(in name, in FORGE) {
         return run_forge(in args);
     }
-    if eq(in name, in LINT) {
-        return run_lint(in args);
+    // A package with `[[codegen]]` steps is checked and its modules generated
+    // before its tests run.
+    match codegen_test_package(in args) {
+        Option::Some(root) => {
+            // A command line `test` refuses runs no generator.
+            let refused = check_test_options(in args);
+            if refused != 0 {
+                return refused;
+            }
+            match generated_test_options(in root.as_slice()) {
+                Result::Ok(options) => run_test_with(in args, in options.as_slice()),
+                Result::Err(code) => code,
+            }
+        },
+        Option::None => run_test(in args),
     }
-    run_test(in args)
 }
 
-// The exit status of the engine command `name`: a failed print panics
-// (@vesper/cli-commands::print_panic).
+// The exit status of the engine command `name`: a failed print is an error
+// (@vesper/cli-commands::print_failed).
 fn engine_command(in name: Slice[u8]) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Ffi[CodegenProgress]] {
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[HybridCommands],
+        Ffi[CodegenProgress],
+        NativeCasSys
+    ] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_engine(in name, in args)
     } with {
         return v => v,
-        raise(failure, _) => print_panic(failure),
+        raise(failure, _) => print_failed(failure),
+    };
+    wrapping_u64(code)
+}
+
+// `vesper lint` over `args`. A package with `[[codegen]]` steps is checked and
+// its modules generated before it is linted.
+fn lint_package(in args: Args, types_unchecked: bool) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[PrintFailed]] {
+    match codegen_lint_package(in args) {
+        Option::Some(request) =>
+            match generated_lint_overlays(in request.root.as_slice(), in request.target.as_slice())
+        {
+            Result::Ok(records) => run_lint(in args, types_unchecked, in records.as_slice()),
+            Result::Err(code) => if request.json {
+                refuse_codegen_lint()
+            } else {
+                code
+            },
+        },
+        Option::None => run_lint(in args, types_unchecked, in "".as_bytes()),
+    }
+}
+
+// The exit status of `lint`. `types_unchecked` is set when the check of its
+// target could not answer (`lint_target_gate`).
+fn lint_command(types_unchecked: bool) -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands]] {
+    let args = command_args();
+    let code = handle Fail[PrintFailed] in {
+        lint_package(in args, types_unchecked)
+    } with {
+        return v => v,
+        raise(failure, _) => print_failed(failure),
     };
     wrapping_u64(code)
 }
 
 // The exit status of the Vesper command `name` (`FMT`, `GRAPH`, `VERIFY`,
 // `PROOF_AUDIT` or `EBPF`): a
-// failed print panics, and a command handed back (`delegate`, as for an
+// failed print is an error, and a command handed back (`delegate`, as for an
 // argument that is not UTF-8) is not here yet.
 fn shared_command(in name: Slice[u8]) -> u64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], NativeEbpfSys, Fail[IoError]] {
@@ -322,7 +408,7 @@ fn shared_command(in name: Slice[u8]) -> u64
         }
     } with {
         return v => v,
-        raise(failure, _) => print_panic(failure),
+        raise(failure, _) => print_failed(failure),
     };
     if code == delegate() {
         return not_yet(in name);
@@ -330,15 +416,16 @@ fn shared_command(in name: Slice[u8]) -> u64
     wrapping_u64(code)
 }
 
-// The exit status of `vesper tool-facts ...`: a failed print panics, and
+// The exit status of `vesper tool-facts ...`: a failed print is an error, and
 // a kind with no Vesper engine is not here yet.
-fn tool_facts_command() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+fn tool_facts_command() -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CodegenProgress], Fail[IoError]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_tool_facts(in args)
     } with {
         return v => v,
-        raise(failure, _) => print_panic(failure),
+        raise(failure, _) => print_failed(failure),
     };
     if code == delegate() {
         return not_yet(in TOOL_FACTS.as_bytes());
@@ -359,7 +446,7 @@ fn tool_command(in name: Slice[u8]) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Std
         }
     } with {
         return v => v,
-        raise(failure, _) => print_panic(failure),
+        raise(failure, _) => print_failed(failure),
     };
     wrapping_u64(code)
 }
@@ -372,6 +459,7 @@ fn route() -> u64
         NativeTerminal,
         Ffi[Blake3],
         NativeEbpfSys,
+        NativeCasSys,
         Ffi[RunHost],
         Ffi[CodegenProgress],
         Ffi[HybridCommands],
@@ -400,6 +488,12 @@ fn route() -> u64
         Launched::LaunchDeclined => return not_yet(in name),
         Launched::LaunchNone => (),
     }
+    if eq(in name, in BUILD) || eq(in name, in EMIT) {
+        let args = command_args();
+        if let Option::Some(code) = refused_output(in args) {
+            return code;
+        }
+    }
     if eq(in name, in BUILD) {
         let args = command_args();
         // Keep the checked session for single files and verified packages.
@@ -414,15 +508,16 @@ fn route() -> u64
         }
         return run_build(in args, schema);
     }
-    if eq(in name, in RUN) || eq(in name, in JIT) {
-        // A package with system libraries is checked before it runs too.
+    if eq(in name, in RUN) || eq(in name, in JIT) || eq(in name, in EMIT) {
+        // A package with system libraries is checked before it runs or is
+        // emitted too.
         let args = command_args();
         if let Option::Some(code) = refused_package(in args, check_package_run(in args)) {
             return code;
         }
         return front_command();
     }
-    if eq(in name, in CHECK) || eq(in name, in EMIT) {
+    if eq(in name, in CHECK) {
         return front_command();
     }
     if eq(in name, in MIGRATE) {
@@ -447,7 +542,12 @@ fn route() -> u64
     }
     if eq(in name, in LINT) {
         @vesper-std/process::block_command_sigpipe();
-        return engine_command(in name);
+        let types_unchecked = match lint_target_gate(in command_args()) {
+            LintGate::LintRefused(code) => return code,
+            LintGate::LintChecked => false,
+            LintGate::LintUnchecked => true,
+        };
+        return lint_command(types_unchecked);
     }
     if eq(in name, in TEST) {
         let args = command_args();
@@ -505,6 +605,23 @@ fn refused_package(in args: Args, sink found: BuildCheck) -> Option[u64] eff [Ff
     }
 }
 
+// The error of a command which could not write its own output, such as the
+// help on a full disk. A failed write of the message is ignored.
+fn unreported(error: IoError) -> u64 eff [Ffi[StdFs]] {
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in ERROR_PREFIX.as_bytes());
+    let detail = error_text(error);
+    line.extend(in detail.as_slice());
+    line.extend(in "\n".as_bytes());
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    EXIT_FAILED
+}
+
 pub fn main() -> u64
     eff [
         Ffi[StdFs],
@@ -513,6 +630,7 @@ pub fn main() -> u64
         NativeTerminal,
         Ffi[Blake3],
         NativeEbpfSys,
+        NativeCasSys,
         Ffi[RunHost],
         Ffi[CodegenProgress],
         Ffi[HybridCommands]
@@ -521,7 +639,7 @@ pub fn main() -> u64
         route()
     } with {
         return v => v,
-        raise(_e, _) => EXIT_PANIC,
+        raise(error, _) => unreported(error),
     };
     @vesper-std/process::command_status(status)
 }

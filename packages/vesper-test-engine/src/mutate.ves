@@ -6,6 +6,7 @@ use @vesper-std/sugar::guard;
 use @vesper/ast::Ast;
 use @vesper/cli-commands::{json_bool, json_key, json_string};
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/place-ir-lower::lower::L;
 use @vesper/test-runner::{mutants_words, report_baseline_text_words, report_mutants_text_words};
 use @vesper/test-runner::source::discover_input;
 use @vesper/test-runner::util::{location, push_decimal};
@@ -18,31 +19,41 @@ use @vesper/test-runner::words::{
     put_word,
     status_error,
 };
+use super::arbitrary::{DRAWN_WRAPPER, PROPERTY_WRAPPER, Wrappers, is_wrapped, wrappers_of};
 use super::evaluate::{
     ITEM_NONE,
     Outcome,
     Verdict,
     check_module,
-    lowered_pass_two,
+    lowered_fallback,
     lowered_program,
     parse_tests,
     parse_without,
     run_test,
 };
 use super::options::Options;
+use super::property::{PropertyResult, run_property};
 use super::report::{FileReport, all_passed, json_file, text_input, total_cases};
+use super::simpulse::{SimPulseResult, run_simpulse_spec};
+use super::tape::run_tape_property;
 use super::tests::{
     Discovery,
     KIND_NEGATIVE,
+    KIND_PROPERTY,
+    KIND_SIMPULSE,
     KIND_UNIT,
     ROW_ENTRY_END,
     ROW_ENTRY_START,
+    ROW_EXTRA,
     ROW_ITEM,
     ROW_KIND,
     ROW_NAME,
+    ROW_SPEC_END,
+    ROW_SPEC_START,
     ROW_WORDS,
     discover_unit,
 };
+use super::verdicts::cache_off;
 
 const LEFT_BRACE: u8 = 123;
 const RIGHT_BRACE: u8 = 125;
@@ -392,7 +403,7 @@ pub fn run_mutate_file(
     in original_text: Str,
     in baseline_files: ChunkSeq[FileReport],
     discovered: u64,
-) -> MutateOutcome {
+) -> MutateOutcome eff [Ffi[StdFs]] {
     if !all_passed(in baseline_files) {
         let stdout = if o.json {
             baseline_failed_json(in baseline_files.as_slice(), in BASELINE_FAILED_ERROR.as_bytes())
@@ -425,7 +436,7 @@ pub fn run_mutate_file(
         in empty_rows.as_slice(),
         in empty_names.as_slice(),
     );
-    let (names, rows, _) = match discover_unit(in disc_in.as_slice(), in ast) {
+    let (names, rows, specs) = match discover_unit(in disc_in.as_slice(), in ast) {
         Discovery::FoundUnit(names, rows, specs) => (names, rows, specs),
         Discovery::DiscoverFailed(_) | Discovery::FoundOtherMode => return declined_outcome(),
     };
@@ -455,6 +466,9 @@ pub fn run_mutate_file(
     if plan.selected.is_empty() {
         return declined_outcome();
     }
+    // A property that draws runs through wrappers, which follow each mutant.
+    let wrappers = wrappers_of(in original_bytes, in ast, in rows.as_slice());
+    let drawing = !wrappers.text.is_empty();
     let mwords = mutants_words(in minput.as_slice());
     let mut c = cursor_new(sink mwords);
     match status_error(inout c) {
@@ -517,12 +531,13 @@ pub fn run_mutate_file(
             return declined_outcome();
         }
         let (line, column) = location(in original_bytes, cand.start);
-        let spliced_bytes = splice_source(
+        let mut spliced_bytes = splice_source(
             in original_bytes,
             cand.start,
             cand.end,
             in cand.replacement.as_slice(),
         );
+        spliced_bytes.extend(in wrappers.text.as_slice());
         guard let Option::Some(spliced) = String::from_utf8(in spliced_bytes.as_slice()) else {
             return declined_outcome();
         };
@@ -578,10 +593,7 @@ pub fn run_mutate_file(
         let mut program = match lowered_program(in spliced.as_str(), in plan.negatives.as_slice()) {
             Option::Some(l) => l,
             Option::None =>
-                match lowered_pass_two(
-                    in spliced.as_str(),
-                    in parse_without(in spliced.as_str(), in plan.negatives.as_slice(), ITEM_NONE),
-                )
+                match lowered_fallback(in spliced.as_str(), in plan.negatives.as_slice(), drawing)
             {
                 Option::Some((l, pass_two_text)) => {
                     joined = pass_two_text;
@@ -605,7 +617,28 @@ pub fn run_mutate_file(
             ) else {
                 return declined_outcome();
             };
-            let outcome = if use_joined {
+            // Each kind of test is replayed by what runs it.
+            let kind = rows.try_get(at +% ROW_KIND).unwrap_or(KIND_UNIT);
+            let extra = rows.try_get(at +% ROW_EXTRA).unwrap_or(0);
+            let spec_start = rows.try_get(at +% ROW_SPEC_START).unwrap_or(0);
+            let spec_end = rows.try_get(at +% ROW_SPEC_END).unwrap_or(0);
+            let outcome = if kind == KIND_PROPERTY {
+                replay_property(
+                    inout program,
+                    in entry.as_str(),
+                    in wrappers,
+                    extra,
+                    o.case_fuel,
+                    in specs.as_slice()[spec_start..spec_end],
+                )
+            } else if kind == KIND_SIMPULSE {
+                let spec = specs.as_slice()[spec_start..spec_end];
+                match run_simpulse_spec(inout program, in entry.as_str(), extra, in spec, o.fuel) {
+                    SimPulseResult::SimPulseDeclined => Outcome::TestDeclined(ChunkSeq::new[u8]()),
+                    SimPulseResult::SimPulseDone(passed, message) =>
+                        Outcome::TestEnded(passed, Option::None, message),
+                }
+            } else if use_joined {
                 run_test(in joined.as_str(), inout program, in entry.as_str(), o.fuel)
             } else {
                 run_test(in spliced.as_str(), inout program, in entry.as_str(), o.fuel)
@@ -699,4 +732,42 @@ pub fn run_mutate_file(
 struct MutationTests {
     negatives: ChunkSeq[u64],
     selected: ChunkSeq[u64],
+}
+
+// The outcome of the property test `entry`, run over its cases as the unit run
+// runs it.
+fn replay_property(
+    inout l: L,
+    in entry: Str,
+    in wrappers: Wrappers,
+    cases_n: u64,
+    fuel: u64,
+    in pins: Slice[u8],
+) -> Outcome eff [Ffi[StdFs]] {
+    let answer = if is_wrapped(in wrappers.names.as_slice(), in entry.as_bytes()) {
+        let mut wrapper = String::new();
+        wrapper.push_str(in PROPERTY_WRAPPER);
+        wrapper.push_str(in entry);
+        let mut drawn = String::new();
+        drawn.push_str(in DRAWN_WRAPPER);
+        drawn.push_str(in entry);
+        run_tape_property(
+            inout l,
+            in wrapper.as_str(),
+            in entry,
+            in drawn.as_str(),
+            cases_n,
+            fuel,
+            in pins,
+            in cache_off(),
+        )
+    } else {
+        run_property(inout l, in entry, cases_n, fuel, in pins, in cache_off())
+    };
+    match answer {
+        PropertyResult::PropertyDeclined(reason) => Outcome::TestDeclined(reason),
+        PropertyResult::PropertyCached(message) => Outcome::TestEnded(true, Option::None, message),
+        PropertyResult::PropertyDone(passed, message, _, _, _, _) =>
+            Outcome::TestEnded(passed, Option::None, message),
+    }
 }

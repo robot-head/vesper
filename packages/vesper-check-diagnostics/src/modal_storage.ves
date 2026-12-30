@@ -1,15 +1,33 @@
 // Recheck representation restrictions when a field's generic hole is
 // instantiated. A formal that was unordered in isolation may now hold a guard.
-use @vesper/ast::{Ast, ExprNode, TYPE_TUPLE, TYPE_NAMED, expr_at, type_at, list_at, list_len, none};
+use @vesper/ast::{
+    Ast,
+    BoundNode,
+    ExprNode,
+    MODE_SPEC_TYPE_NAME,
+    TraitNode,
+    TraitRefNode,
+    TYPE_TUPLE,
+    TYPE_NAMED,
+    expr_at,
+    generic_default_type,
+    trait_ref_pos_at,
+    type_at,
+    type_name,
+    list_at,
+    list_len,
+    none,
+};
 use @vesper/check-data::types::RESULT_NAME;
 use @vesper/check-data::util::{n32, u32_at};
 use @vesper/front::parse::MODE_LIFO_BIT;
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 use self::modal_fields::field_conflict;
-use self::modal_graph::{facts, field_facts, nominal};
+use self::modal_graph::{facts, field_facts, instantiated_facts, method_context, nominal};
 use self::modal_projection::constructor;
 use self::modal_state::{Value, plain};
-use self::modal_types::conflict;
+use self::modal_transfer::generic_restrictions;
+use self::modal_types::{conflict, modal_bits};
 use self::modes_4axis::{
     BOX_NAME,
     EXTERNAL,
@@ -21,15 +39,16 @@ use self::modes_4axis::{
     annotation,
     base_type,
     bound,
+    mask,
     symbol,
 };
 use self::unknown_types::{adt_node, field_node, fn_node, param_node, stmt_node, variant_node};
 use self::linear::{SEQ_NEW, SEQ_WITH_CAPACITY};
-use self::index_binders::{generic_name, index_type};
+use self::index_binders::{CallBinders, adt_generics, generic_name, index_type};
 
 // Type nodes do not carry spans. Find the declaration or initializer that
 // owns this occurrence instead of highlighting the entire module.
-fn storage_site(in a: Ast, t: u32) -> (u64, u64) {
+pub fn storage_site(in a: Ast, t: u32) -> (u64, u64) {
     for i in 0..a.fns.len() {
         let f = fn_node(in a, n32(i));
         if f.result == t {
@@ -192,6 +211,166 @@ pub fn adt_has_field_annotation(in a: Ast, adt_idx: u64) -> bool {
     false
 }
 
+// A trait argument is checked in the scope of the implementation or
+// bound that supplies it. A default is checked in the trait's own scope.
+copy struct TraitScope {
+    owner: u32,
+    binders: CallBinders,
+    wheres: u32,
+}
+
+fn bound_scope(in a: Ast, in g: ChunkSeq[u64], row: BoundNode) -> TraitScope {
+    let mut binders = CallBinders { outer: none(), inner: none() };
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, n32(i));
+        if f.start <= row.start && row.end <= f.end {
+            let (outer, _) = method_context(in a, in g, n32(i));
+            binders = CallBinders { outer, inner: f.generics };
+            break;
+        }
+    }
+    if binders.len(in a) == 0 {
+        binders.inner = adt_generics(in a, row.owner);
+    }
+    if binders.len(in a) == 0 {
+        for effect in a.effect_decls.items.as_slice() {
+            if effect.name == row.owner {
+                binders.inner = effect.generics;
+                break;
+            }
+        }
+    }
+    TraitScope { owner: row.owner, binders, wheres: none() }
+}
+
+// A conformance stores bounds among its where clauses, including those
+// introduced by a mode on an impl parameter.
+fn scope_modes(in a: Ast, scope: TraitScope, param: u32) -> u64 {
+    if scope.owner != none() {
+        return bound(in a, scope.owner, param);
+    }
+    let mut bits: u64 = 0;
+    for i in 0..list_len(in a, scope.wheres) {
+        let id = list_at(in a, scope.wheres, i);
+        if let Option::Some(w) = a.wheres.at(widen_u64(id)) {
+            if type_name(in a, w.ty) == param {
+                if let Option::Some(r) = a.trait_refs.at(widen_u64(w.trait_ref)) {
+                    if r.name == symbol(in a, MODE_SPEC_TYPE_NAME) {
+                        bits = bits | mask(in a, list_at(in a, r.args, 0));
+                    }
+                }
+            }
+        }
+    }
+    bits
+}
+
+fn trait_arguments(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    decl: TraitNode,
+    use_site: TraitRefNode,
+    scope: TraitScope,
+    inout modes: ChunkSeq[u64],
+    inout error: Option[GateDiagnostic],
+) -> bool {
+    modes.clear();
+    for i in 0..scope.binders.len(in a) {
+        let bits = scope_modes(in a, scope, scope.binders.name(in a, i));
+        modes.push(generic_restrictions(bits, modal_bits()));
+    }
+    let binders = CallBinders { outer: none(), inner: decl.generics };
+    // The prefix holds the caller's constraints. The suffix resolves
+    // defaults against the actual arguments already chosen for the trait.
+    let prefix = modes.len();
+    for i in 0..binders.len(in a) {
+        let arg = trait_ref_pos_at(in a, use_site.args, i);
+        let bits = if arg != none() {
+            instantiated_facts(in a, in g, arg, scope.binders, in modes.as_slice()[0..prefix])
+        } else {
+            let fallback = generic_default_type(in a, binders.id(in a, i));
+            if fallback == none() {
+                0
+            } else {
+                instantiated_facts(
+                    in a,
+                    in g,
+                    fallback,
+                    binders,
+                    in modes.as_slice()[prefix..modes.len()],
+                )
+            }
+        };
+        modes.push(bits);
+        if conflict(bits, bound(in a, decl.name, binders.name(in a, i))) {
+            reject_gate(
+                inout error,
+                GateReason::ModeMismatch,
+                widen_u64(use_site.start),
+                widen_u64(use_site.end),
+            );
+            return true;
+        }
+    }
+    false
+}
+
+fn check_trait_uses(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    decl: TraitNode,
+    inout error: Option[GateDiagnostic],
+) -> bool {
+    let mut modes = ChunkSeq::new[u64]();
+    for conf in a.confs.items.as_slice() {
+        let scope = TraitScope {
+            owner: none(),
+            binders: CallBinders { outer: none(), inner: conf.generics },
+            wheres: conf.wheres,
+        };
+        if let Option::Some(r) = a.trait_refs.at(widen_u64(conf.trait_ref)) {
+            if r.name == decl.name
+                && trait_arguments(in a, in g, decl, r, scope, inout modes, inout error)
+            {
+                return true;
+            }
+        }
+        for i in 0..list_len(in a, conf.wheres) {
+            let id = list_at(in a, conf.wheres, i);
+            if let Option::Some(w) = a.wheres.at(widen_u64(id)) {
+                if let Option::Some(r) = a.trait_refs.at(widen_u64(w.trait_ref)) {
+                    if r.name == decl.name
+                        && trait_arguments(in a, in g, decl, r, scope, inout modes, inout error)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..a.m_bounds.len() {
+        let Option::Some(row) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) else {
+            continue;
+        };
+        if let Option::Some(r) = a.trait_refs.at(widen_u64(row.trait_ref)) {
+            if r.name == decl.name
+                && trait_arguments(
+                    in a,
+                    in g,
+                    decl,
+                    r,
+                    bound_scope(in a, in g, row),
+                    inout modes,
+                    inout error,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn check_storage(in a: Ast, in g: ChunkSeq[u64], inout error: Option[GateDiagnostic]) -> bool {
     let names = a.names.len();
     let mut adt_by_name = ChunkSeq::new[u32]();
@@ -216,6 +395,13 @@ pub fn check_storage(in a: Ast, in g: ChunkSeq[u64], inout error: Option[GateDia
             if sym < names {
                 has_bound.try_set(sym, true);
             }
+        }
+    }
+    for decl in a.traits.items.as_slice() {
+        if has_bound.try_get(widen_u64(decl.name)).unwrap_or(false)
+            && check_trait_uses(in a, in g, decl, inout error)
+        {
+            return true;
         }
     }
     let seq_sym = symbol(in a, SEQUENCE_NAME);

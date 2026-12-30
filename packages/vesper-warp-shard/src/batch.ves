@@ -1,10 +1,26 @@
 // ---------------------------------------------------------------------------
-// Batched event application (src/reference/batch.rs). The wrapper passes
-// the batch as four words per descriptor: slot index, generation, event
+// Batched event application. The batch is four words per descriptor: slot index, generation, event
 // kind (0 PacketReceived, 1 PacketSent, 2 BytesAcked, 3 BytesLost,
 // 4 CwndUpdate) and the event's value. Each touched tile gets a stage of
 // 16 lanes; the stages are checked and then committed with the lane
 // kernels, so a rejected batch leaves the table unchanged.
+
+use self::kernels::{gt_mask_u64, gt_mask_u64_splat, lanes_op};
+use self::table::TableCore;
+use self::types::CoreBatchFault;
+use self::util::{
+    LANES,
+    MAX_BATCH,
+    PN_LIMIT,
+    U32_MAX,
+    U64_MAX,
+    bit,
+    get32,
+    get64,
+    get8,
+    low_bit,
+    max64,
+};
 
 const EV_RECEIVED: u64 = 0;
 const EV_SENT: u64 = 1;
@@ -47,8 +63,10 @@ impl TableCore {
             }
             let t = index / LANES;
             let l = index % LANES;
+            // `tile_stage` may hold a stage of an earlier batch: it is this
+            // tile's only if this batch opened that stage for the tile.
             let mut s = get8(in self.tile_stage.as_slice(), t);
-            if s == NO_STAGE {
+            if s >= opened || get64(in self.st_tile.as_slice(), s) != t {
                 s = opened;
                 self.stage_open(s, t);
                 opened = opened +% 1;
@@ -215,7 +233,7 @@ pub fn table_core_apply_batch(
 ) -> Option[CoreBatchFault] {
     let n = batch.len() / 4;
     if n > MAX_BATCH {
-        return Option::Some(CoreBatchFault::TooLong(n));
+        return Option::Some(CoreBatchFault::BatchTooLong(n));
     }
     let mut opened: u64 = 0;
     let mut outcome = c.scatter(in batch, n, inout opened);
@@ -224,10 +242,6 @@ pub fn table_core_apply_batch(
         if !is_some_fault(outcome) {
             c.stage_commit(opened, vector);
         }
-    }
-    for s in 0..opened {
-        let tile = get64(in c.st_tile.as_slice(), s);
-        c.tile_stage.try_set(tile, wrapping_u8(NO_STAGE));
     }
     outcome
 }

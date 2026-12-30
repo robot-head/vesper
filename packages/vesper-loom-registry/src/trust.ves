@@ -2,6 +2,7 @@
 // that countersign records and sign the transparency log, and, per package,
 // the digests of each published version.
 use self::record::{
+    KEY_TLOG_SEQ,
     Record,
     RecordError,
     RecordFault,
@@ -16,7 +17,7 @@ use self::record::{
     text_of,
     unsigned_member,
 };
-use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SeedDoc, SeedLimits, seed_parse};
+use @vesper/loom-calculus::seed_json::{SKind, SeedDoc, SeedLimits, seed_parse, seed_value};
 use self::sign::{HEX_BITS, nibble};
 
 // The TUF target that names the registry's keys.
@@ -66,11 +67,14 @@ pub struct RegistryKeys {
     pub witnesses: ChunkSeq[WitnessKey],
 }
 
-// The digests of one published version.
+// The digests of one published version and, where `listed`, the place in the
+// log of the newest record the registry holds of it.
 pub struct Vouch {
     pub vers: ChunkSeq[u8],
     pub source_id: ChunkSeq[u8],
     pub interface_id: ChunkSeq[u8],
+    pub listed: bool,
+    pub tlog_seq: u64,
 }
 
 // `@scope/name/versions.json`.
@@ -129,9 +133,9 @@ pub fn parse_keys(in bytes: Slice[u8]) -> Result[RegistryKeys, RecordError] {
     let list = required(in doc, 0, in KEY_WITNESSES, SKind::Array)?;
     let mut witnesses: ChunkSeq[WitnessKey] = ChunkSeq::new[WitnessKey]();
     let mut item = node(in doc, list).first;
-    while item != SEED_NONE {
-        witnesses.push(witness_at(in doc, item)?);
-        item = node(in doc, item).next;
+    while let Option::Some(item_node) = item {
+        witnesses.push(witness_at(in doc, item_node)?);
+        item = node(in doc, item_node).next;
     }
     Result::Ok(
         RegistryKeys {
@@ -148,10 +152,18 @@ fn vouch_at(in doc: SeedDoc, key: u64, at: u64) -> Result[Vouch, RecordError] {
     if node(in doc, at).kind != SKind::Object {
         return Result::Err(fault(RecordFault::RecordType, in KEY_VERSIONS));
     }
+    let listed = member(in doc, Option::Some(at), in KEY_TLOG_SEQ).is_some();
+    let tlog_seq = if listed {
+        unsigned_member(in doc, at, in KEY_TLOG_SEQ)?
+    } else {
+        0
+    };
     let entry = Vouch {
         vers: text_of(in doc, key),
         source_id: text_member(in doc, at, in KEY_SOURCE_ID)?,
         interface_id: text_member(in doc, at, in KEY_INTERFACE_ID)?,
+        listed,
+        tlog_seq,
     };
     if !is_hex_after(in entry.source_id.as_slice(), in SOURCE_ID_PREFIX, KEY_HEX_DIGITS) {
         return Result::Err(fault(RecordFault::RecordInvalid, in KEY_SOURCE_ID));
@@ -171,9 +183,9 @@ pub fn parse_vouches(in bytes: Slice[u8]) -> Result[Vouches, RecordError] {
     let table = required(in doc, 0, in KEY_VERSIONS, SKind::Object)?;
     let mut versions: ChunkSeq[Vouch] = ChunkSeq::new[Vouch]();
     let mut key = node(in doc, table).first;
-    while key != SEED_NONE {
-        let value = node(in doc, key).next;
-        versions.push(vouch_at(in doc, key, value)?);
+    while let Option::Some(key_node) = key {
+        let value = seed_value(in doc, key_node);
+        versions.push(vouch_at(in doc, key_node, value)?);
         key = node(in doc, value).next;
     }
     Result::Ok(Vouches { name, versions })

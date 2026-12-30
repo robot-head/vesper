@@ -65,7 +65,7 @@ use self::discover::{
     preceding_comments,
     toks,
 };
-use self::graph::fn_at;
+use self::graph::{arg_at, clause_at, fn_at, stmt_at};
 use self::util::{
     PAIR_WORDS,
     Reader,
@@ -138,8 +138,7 @@ enum SiteWord: u64 {
     Words = 5,
 }
 
-// The `code` numbers of the site texts (0 for none).
-const SITE_NONE: u64 = 0;
+// The `code` numbers of the site texts.
 const SITE_PLUS: u64 = 1;
 const SITE_MINUS: u64 = 2;
 const SITE_STAR: u64 = 3;
@@ -190,32 +189,32 @@ fn site(inout sites: Sites, name: u32, start: u64, end: u64, original: u64, repl
 }
 
 // The binary operator code of `op` and its one or two replacement codes
-// (0 when none): `collect_mutants_in_fn`'s table.
-fn binary_codes(in ops: Ops, op: u32) -> (u64, u64, u64) {
+// if it is one that mutates: `collect_mutants_in_fn`'s table.
+fn binary_codes(in ops: Ops, op: u32) -> Option[(u64, u64, Option[u64])] {
     if op == ops.plus {
-        (SITE_PLUS, SITE_MINUS, SITE_NONE)
+        Option::Some((SITE_PLUS, SITE_MINUS, Option::None))
     } else if op == ops.minus {
-        (SITE_MINUS, SITE_PLUS, SITE_NONE)
+        Option::Some((SITE_MINUS, SITE_PLUS, Option::None))
     } else if op == ops.star {
-        (SITE_STAR, SITE_PLUS, SITE_NONE)
+        Option::Some((SITE_STAR, SITE_PLUS, Option::None))
     } else if op == ops.eq_eq {
-        (SITE_EQ_EQ, SITE_NE, SITE_NONE)
+        Option::Some((SITE_EQ_EQ, SITE_NE, Option::None))
     } else if op == ops.ne {
-        (SITE_NE, SITE_EQ_EQ, SITE_NONE)
+        Option::Some((SITE_NE, SITE_EQ_EQ, Option::None))
     } else if op == ops.lt {
-        (SITE_LT, SITE_LE, SITE_GE)
+        Option::Some((SITE_LT, SITE_LE, Option::Some(SITE_GE)))
     } else if op == ops.le {
-        (SITE_LE, SITE_LT, SITE_GT)
+        Option::Some((SITE_LE, SITE_LT, Option::Some(SITE_GT)))
     } else if op == ops.gt {
-        (SITE_GT, SITE_GE, SITE_LE)
+        Option::Some((SITE_GT, SITE_GE, Option::Some(SITE_LE)))
     } else if op == ops.ge {
-        (SITE_GE, SITE_GT, SITE_LT)
+        Option::Some((SITE_GE, SITE_GT, Option::Some(SITE_LT)))
     } else if op == ops.and {
-        (SITE_AND, SITE_OR, SITE_NONE)
+        Option::Some((SITE_AND, SITE_OR, Option::None))
     } else if op == ops.or {
-        (SITE_OR, SITE_AND, SITE_NONE)
+        Option::Some((SITE_OR, SITE_AND, Option::None))
     } else {
-        (SITE_NONE, SITE_NONE, SITE_NONE)
+        Option::None
     }
 }
 
@@ -264,24 +263,6 @@ fn find_operator(
         i = inc(i);
     }
     (false, 0, 0)
-}
-
-fn stmt_at(in ast: Ast, i: u32) -> StmtNode {
-    ast.stmts.get_or(
-        idx_from_raw[StmtNode](i),
-        StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: false },
-    )
-}
-
-fn arg_at(in ast: Ast, i: u32) -> ArgNode {
-    ast.args.get_or(
-        idx_from_raw[ArgNode](i),
-        ArgNode { pass: 0, explicit: false, expr: 0, projections: 0 },
-    )
-}
-
-fn clause_at(in ast: Ast, i: u32) -> ClauseNode {
-    ast.clauses.get_or(idx_from_raw[ClauseNode](i), ClauseNode { name: 0, pats: 0, body: 0 })
 }
 
 // Pushes the elements of `list` (`stride` words each, the expression at
@@ -364,8 +345,7 @@ fn collect_in_fn(
             }
             stack.push(expr.b);
         } else if kind == EXPR_BINARY {
-            let (code, first_rep, second_rep) = binary_codes(in ops, expr.a);
-            if code != SITE_NONE {
+            if let Option::Some((code, first_rep, second_rep)) = binary_codes(in ops, expr.a) {
                 let lhs = expr_at(in ast, expr.b);
                 let rhs = expr_at(in ast, expr.c);
                 let (found, op_start, op_end) = find_operator(
@@ -377,24 +357,22 @@ fn collect_in_fn(
                 );
                 if found {
                     site(inout r#out, func.name, op_start, op_end, code, first_rep);
-                    if second_rep != SITE_NONE {
-                        site(inout r#out, func.name, op_start, op_end, code, second_rep);
+                    if let Option::Some(rep) = second_rep {
+                        site(inout r#out, func.name, op_start, op_end, code, rep);
                     }
                 }
             }
             stack.push(expr.c);
             stack.push(expr.b);
         } else if kind == EXPR_ASSIGN {
-            let mut code: u64 = SITE_NONE;
-            let mut replacement: u64 = SITE_NONE;
-            if expr.a == ops.plus_eq {
-                code = SITE_PLUS_EQ;
-                replacement = SITE_MINUS_EQ;
+            let edit: Option[(u64, u64)] = if expr.a == ops.plus_eq {
+                Option::Some((SITE_PLUS_EQ, SITE_MINUS_EQ))
             } else if expr.a == ops.minus_eq {
-                code = SITE_MINUS_EQ;
-                replacement = SITE_PLUS_EQ;
-            }
-            if code != SITE_NONE {
+                Option::Some((SITE_MINUS_EQ, SITE_PLUS_EQ))
+            } else {
+                Option::None
+            };
+            if let Option::Some((code, replacement)) = edit {
                 let lhs = expr_at(in ast, expr.b);
                 let rhs = expr_at(in ast, expr.c);
                 let (found, op_start, op_end) = find_operator(

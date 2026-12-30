@@ -2,8 +2,8 @@
 // `value::decode` prints it in its mismatch messages): the compact text, an
 // object's members once per key (the last of a repeated key wins) in key
 // order. A number that is neither a `u64` nor an `i64` (a fraction, an
-// exponent, a magnitude past both) is a float to serde_json, whose shortest
-// printing this document model does not have: the display stops there.
+// exponent, a magnitude past both) is a float to serde_json, shown in its
+// shortest printing.
 use self::validate::text_of;
 use @vesper/json-doc::json::{ARRAY, BOOL, Doc, NUMBER, OBJECT, STRING, put, put_string, put_u64};
 use @vesper/json-doc::raw::{
@@ -16,9 +16,15 @@ use @vesper/json-doc::raw::{
     item,
     items,
     kind,
+    non_integer_text,
     u64_value,
 };
+use @vesper/serde::{number_decode, number_pow5};
+use @vesper/serde::json_float::json_f64;
 
+// `number_decode` paths that give no bits.
+const NOT_A_NUMBER: u64 = 0;
+const UNDECIDED: u64 = 3;
 const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const OPEN_BRACE: u8 = 123;
@@ -123,8 +129,24 @@ pub fn member_value(in pairs: Slice[u64], i: u64) -> u64 {
     pairs.try_get((i *% MEMBER_WORDS) +% MEMBER_VALUE_AT).unwrap_or(NONE)
 }
 
-// `value.to_string()`: the compact JSON of `node`, false for a number this
-// document model cannot print.
+// The binary64 bits of a number that is not an integer of the model: none
+// when its digits do not decide them.
+pub fn float_bits_of(in doc: Doc, node: u64) -> Option[u64] {
+    let mut written: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !non_integer_text(in doc, node, inout written) {
+        return Option::None;
+    }
+    let pow5 = number_pow5();
+    let decoded = number_decode(in written.as_slice(), in pow5.as_slice());
+    if decoded.path == NOT_A_NUMBER || decoded.path == UNDECIDED {
+        Option::None
+    } else {
+        Option::Some(decoded.bits)
+    }
+}
+
+// `value.to_string()`: the compact JSON of `node`, false for a number whose
+// bits its digits do not decide.
 pub fn put_display(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
     let k = kind(in doc, node);
     if k == BOOL {
@@ -149,7 +171,14 @@ pub fn put_display(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
                 put_u64(inout r#out, 0 -% wrapping_u64(n));
                 true
             },
-            Option::None => false,
+            Option::None => match float_bits_of(in doc, node) {
+                Option::Some(bits) => {
+                    let printed = json_f64(bits);
+                    r#out.extend(in printed.as_slice());
+                    true
+                },
+                Option::None => false,
+            },
         };
     }
     if k == STRING {

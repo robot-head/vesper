@@ -23,6 +23,7 @@ use @vesper/ast::{
     ConfNode,
     EX_FIELD,
     EX_NAME,
+    EffectNode,
     ExprNode,
     FnNode,
     ImplNode,
@@ -42,19 +43,24 @@ use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vec
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_colon,
+    k_colon_colon,
     k_comma,
     k_eof,
     k_fat_arrow,
     k_in,
     k_inout,
     k_l_brace,
+    k_l_bracket,
     k_l_paren,
     k_let,
+    k_r_brace,
+    k_r_bracket,
     k_r_paren,
     k_semi,
     k_sink,
 };
 use @vesper/front::lex::{lex_raw, token_end, trivia_kind};
+use @vesper/front::tree::Event;
 use self::matcher::{TAG_ARRAY, TAG_EXPR, TAG_VALUE_SORT, captured_tag_group};
 use self::template::{
     Caps,
@@ -82,7 +88,6 @@ use self::template::{
     w64,
 };
 
-const NONE: u64 = 18446744073709551615;
 const PREFIX: Str = "fn template_body() {";
 const PREFIX_LEN: u64 = 20;
 
@@ -91,6 +96,17 @@ const E_ALWAYS: u64 = 0;
 const E_BRANCH: u64 = 1;
 const E_CONDITIONAL: u64 = 2;
 const E_REPEATED: u64 = 3;
+// A closure body or an operation clause: it runs any number of times, each on
+// its own copy of the variables around it.
+const E_DEFERRED: u64 = 4;
+// An operation clause that cannot resume: it runs at most once, on its own
+// copy of the variables around it.
+const E_ONCE_CLAUSE: u64 = 5;
+const PAT_WILD: u8 = 1;
+// The words of a `lex_rows` row: a token's kind, start and end.
+const LEXED_START: u64 = 1;
+const LEXED_END: u64 = 2;
+const LEXED_WORDS: u64 = 3;
 
 // Fresh-name purposes.
 const F_LOCAL: u64 = 0;
@@ -103,9 +119,27 @@ const S_INOUT: u64 = 2;
 const S_OUT: u64 = 3;
 const S_SINK: u64 = 4;
 
-// Node rows: parent (or NONE), edge, start, end, statement start (or
-// NONE), earlier effect.
-const NW: u64 = 6;
+// One visited expression.
+copy struct FlowNode {
+    parent: Option[u64],
+    edge: u64,
+    start: u64,
+    end: u64,
+    // Where the statement holding it starts, if it has its own statement.
+    statement: Option[u64],
+    // Whether an earlier sibling has an effect.
+    earlier: bool,
+}
+
+// A binding to declare ahead of a span: `end` closes the block that wraps
+// the span, if the binding needs one.
+copy struct Decl {
+    start: u64,
+    end: Option[u64],
+    hole: u64,
+    number: u64,
+    lazy: bool,
+}
 
 pub struct Fx {
     scratch: WorkVectors,
@@ -117,7 +151,7 @@ pub struct Fx {
     tokens: ChunkSeq[u64],
     // Spans of the CST's nested sugar and macro calls: start, end pairs.
     nested: ChunkSeq[u64],
-    nodes: ChunkSeq[u64],
+    nodes: ChunkSeq[FlowNode],
     // Usages of the walked function: rows of hole, slot, node.
     usages: ChunkSeq[u64],
     // Per slot: written (1), and its memo (0 none, else the number of its
@@ -132,8 +166,7 @@ pub struct Fx {
     // in `pool`, in key order.
     literals: ChunkSeq[u64],
     pool: ChunkSeq[u8],
-    // Declarations: rows of start, end (or NONE), hole, number, lazy.
-    decls: ChunkSeq[u64],
+    decls: ChunkSeq[Decl],
     fresh: u64,
     mark: ChunkSeq[u8],
 }
@@ -149,19 +182,19 @@ fn fail(inout flow.{failed, msg}: Fx, in text: Slice[u8]) {
 // ---------------------------------------------------------------- tokens
 
 fn ntok(in flow: Fx) -> u64 {
-    flow.tokens.len() / 3
+    flow.tokens.len() / LEXED_WORDS
 }
 
 fn tok_k(in flow: Fx, i: u64) -> u8 {
-    wrapping_u8(w64(in flow.tokens, i *% 3))
+    wrapping_u8(w64(in flow.tokens, i *% LEXED_WORDS))
 }
 
 fn tok_s(in flow: Fx, i: u64) -> u64 {
-    w64(in flow.tokens, inc(i *% 3))
+    w64(in flow.tokens, add(i *% LEXED_WORDS, LEXED_START))
 }
 
 fn tok_e(in flow: Fx, i: u64) -> u64 {
-    w64(in flow.tokens, add(i *% 3, 2))
+    w64(in flow.tokens, add(i *% LEXED_WORDS, LEXED_END))
 }
 
 fn lex_rows(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
@@ -351,10 +384,10 @@ fn rename(
 }
 
 // `self.slot(start)`: the slot whose marker starts at source offset
-// `start`, or NONE.
-fn slot_at(in flow: Fx, in skeleton: Sk, start: u64) -> u64 {
+// `start`.
+fn slot_at(in flow: Fx, in skeleton: Sk, start: u64) -> Option[u64] {
     if start < PREFIX_LEN {
-        return NONE;
+        return Option::None;
     }
     let rel_start = sub(start, PREFIX_LEN);
     let n = skeleton.slots.len() / 3;
@@ -362,12 +395,12 @@ fn slot_at(in flow: Fx, in skeleton: Sk, start: u64) -> u64 {
     let mut hi = n;
     loop {
         if lo >= hi {
-            return NONE;
+            return Option::None;
         }
         let mid = add(lo, sub(hi, lo) >> 1);
         let slot_start = w64(in skeleton.slots, inc(mid *% 3));
         if slot_start == rel_start {
-            return mid;
+            return Option::Some(mid);
         }
         if slot_start < rel_start {
             lo = inc(mid);
@@ -426,27 +459,33 @@ fn pass_name(inout message: ChunkSeq[u8], pass: u64) {
 
 // ---------------------------------------------------------------- nodes
 
-fn nd(in flow: Fx, node: u64, field: u64) -> u64 {
-    w64(in flow.nodes, add(node *% NW, field))
+// Node `id`, or an empty one past the last.
+fn node_at(in flow: Fx, id: u64) -> FlowNode {
+    match flow.nodes.try_get(id) {
+        Option::Some(node) => node,
+        Option::None => FlowNode {
+            parent: Option::None,
+            edge: 0,
+            start: 0,
+            end: 0,
+            statement: Option::None,
+            earlier: false,
+        },
+    }
 }
 
-fn nd_set(inout flow.{nodes}: Fx, node: u64, field: u64, value: u64) {
-    flow.nodes.try_set(add(node *% NW, field), value);
+fn set_node(inout flow.{nodes}: Fx, id: u64, node: FlowNode) {
+    flow.nodes.try_set(id, node);
 }
 
-fn push_node(inout flow.{nodes}: Fx, parent: u64, edge: u64, start: u64, end: u64) -> u64 {
-    let id = flow.nodes.len() / NW;
-    flow.nodes.push(parent);
-    flow.nodes.push(edge);
-    flow.nodes.push(start);
-    flow.nodes.push(end);
-    flow.nodes.push(NONE);
-    flow.nodes.push(0);
+fn push_node(inout flow.{nodes}: Fx, parent: Option[u64], edge: u64, start: u64, end: u64) -> u64 {
+    let id = flow.nodes.len();
+    flow.nodes.push(FlowNode { parent, edge, start, end, statement: Option::None, earlier: false });
     id
 }
 
 fn node_count(in flow: Fx) -> u64 {
-    flow.nodes.len() / NW
+    flow.nodes.len()
 }
 
 fn is_nested(in flow: Fx, start: u64, end: u64) -> bool {
@@ -549,16 +588,16 @@ fn env_truncate(inout env: ChunkSeq[u64], n: u64) {
     env.truncate(n *% ENV_ENTRY_WORDS);
 }
 
-// The newest entry of `sym`, or NONE.
-fn env_find(in env: ChunkSeq[u64], sym: u32) -> u64 {
+// The newest entry of `sym`.
+fn env_find(in env: ChunkSeq[u64], sym: u32) -> Option[u64] {
     let mut entry = env_len(in env.as_slice());
     loop {
         if entry == 0 {
-            return NONE;
+            return Option::None;
         }
         entry = sub(entry, 1);
         if w64(in env, entry *% 3) == widen_u64(sym) {
-            return entry;
+            return Option::Some(entry);
         }
     }
 }
@@ -639,11 +678,10 @@ fn pattern_using(
         {
             return;
         }
-        let found = env_find(in alts, pat_node.a);
-        let (purpose, num) = if found != NONE {
-            (w64(in alts, inc(found *% 3)), w64(in alts, add(found *% 3, 2)))
-        } else {
-            (F_LOCAL, fresh(inout flow))
+        let (purpose, num) = match env_find(in alts, pat_node.a) {
+            Option::Some(found) =>
+                (w64(in alts, inc(found *% 3)), w64(in alts, add(found *% 3, 2))),
+            Option::None => (F_LOCAL, fresh(inout flow)),
         };
         let mut text = take_vector[u8](inout flow.scratch.bytes);
         if short {
@@ -711,10 +749,10 @@ fn place(inout flow: Fx, in skeleton: Sk, in caps: Caps, in ast: Ast, expr: u32,
         }
         base = base_node.a;
     }
-    let slot = slot_at(in flow, in skeleton, es(in ast, base));
-    if slot == NONE {
-        return;
-    }
+    let slot = match slot_at(in flow, in skeleton, es(in ast, base)) {
+        Option::Some(slot) => slot,
+        Option::None => return,
+    };
     let hole = slot_hole(in skeleton, slot);
     let floor = permission(in caps, in skeleton, hole);
     if floor == 0 {
@@ -783,7 +821,7 @@ fn walk_kids_tuple(
     in caps: Caps,
     in ast: Ast,
     list: u32,
-    parent: u64,
+    parent: Option[u64],
     nested: bool,
     operand_edge: u64,
     inout env: ChunkSeq[u64],
@@ -801,13 +839,159 @@ fn walk_kids_tuple(
         if flow.failed {
             return;
         }
-        nd_set(inout flow, child, 5, if earlier { 1 } else { 0 });
+        set_earlier(inout flow, child, earlier);
         earlier = earlier || !inert(in flow, in ast, elem);
     }
 }
 
-fn set_earlier(inout flow.{nodes}: Fx, child: u64, earlier: bool) {
-    nd_set(inout flow, child, 5, if earlier { 1 } else { 0 });
+fn set_earlier(inout flow: Fx, child: u64, earlier: bool) {
+    let mut node = node_at(in flow, child);
+    node.earlier = earlier;
+    set_node(inout flow, child, node);
+}
+
+// Whether the operation clause discards its continuation, its last parameter,
+// so that it runs at most once.
+fn never_resumes(in ast: Ast, clause: ClauseNode) -> bool {
+    let count = list_len(in ast, clause.pats);
+    count != 0 && pat_at(in ast, list_at(in ast, clause.pats, sub(count, 1))).kind == PAT_WILD
+}
+
+// Renames the label a template writes on a handler, so that it cannot capture
+// the caller's uses of the same name in the handled body.
+fn rename_label(
+    inout flow: Fx,
+    in skeleton: Sk,
+    in ast: Ast,
+    handler: ExprNode,
+    inout env: ChunkSeq[u64],
+) {
+    let effect = ast.effect_nodes.get_or(
+        idx_from_raw[EffectNode](handler.a),
+        EffectNode { label: none(), name: none(), args: 0 },
+    );
+    if effect.label == none() || starts_with_mark(in flow, in ast, effect.label) {
+        return;
+    }
+    let start = widen_u64(handler.start);
+    let end = widen_u64(expr_at(in ast, handler.d).start);
+    if start < PREFIX_LEN || end < start || sub(end, PREFIX_LEN) > skeleton.src.len() {
+        return;
+    }
+    let mut fragment = ChunkSeq::new[u8]();
+    push_range(inout fragment, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
+    let fragment_toks = lex_rows(in fragment);
+    for tok in 0..(fragment_toks.len() / LEXED_WORDS) {
+        let row = tok *% LEXED_WORDS;
+        let kind = wrapping_u8(w64(in fragment_toks, row));
+        let tok_start = w64(in fragment_toks, add(row, LEXED_START));
+        let tok_end = w64(in fragment_toks, add(row, LEXED_END));
+        // The declaration is the name ahead of the `:`. An earlier token, the
+        // `handle` keyword, can spell the same name as a raw identifier.
+        if parameter_name_token(kind)
+            && next_token_is(in fragment_toks, tok, k_colon())
+            && source_spells_name(in fragment, tok_start, tok_end, in ast, effect.label)
+        {
+            let num = fresh(inout flow);
+            let mut text = take_vector[u8](inout flow.scratch.bytes);
+            push_fresh(inout text, in flow.mark, F_PARAM, num);
+            rename(inout flow, in skeleton, add(start, tok_start), add(start, tok_end), in text);
+            return_vector[u8](inout flow.scratch.bytes, sink text);
+            env_push(inout env, effect.label, F_PARAM, num);
+            rename_selectors(inout flow, in skeleton, in ast, handler, effect.label, num);
+            return;
+        }
+    }
+}
+
+// Whether the first token after `tok` that is not trivia has the kind `want`.
+fn next_token_is(in rows: ChunkSeq[u64], tok: u64, want: u8) -> bool {
+    for next in inc(tok)..(rows.len() / LEXED_WORDS) {
+        let kind = wrapping_u8(w64(in rows, next *% LEXED_WORDS));
+        if !trivia_kind(kind) {
+            return kind == want;
+        }
+    }
+    false
+}
+
+// The expression kind of a handler in the surface tree.
+const EX_HANDLE: u8 = 16;
+// The bracket depth of a handler's clauses, inside the braces after `with`.
+const CLAUSE_DEPTH: u64 = 1;
+// The tokens of a clause selector from its label to its `(`: `a`, `::`, `op`.
+const SELECTOR_PAREN: u64 = 3;
+
+// Renames the clause selectors `label::op` of the handler whose label
+// `handler` writes. A handler with several heads nests them, and its clauses
+// follow the body of the innermost one.
+fn rename_selectors(
+    inout flow.{literals, mark, pool, scratch.bytes}: Fx,
+    in skeleton: Sk,
+    in ast: Ast,
+    handler: ExprNode,
+    label: u32,
+    num: u64,
+) {
+    let mut body = expr_at(in ast, handler.d);
+    while body.kind == EX_HANDLE && body.end == handler.end {
+        body = expr_at(in ast, body.d);
+    }
+    let start = widen_u64(body.end);
+    let end = widen_u64(handler.end);
+    if start < PREFIX_LEN || end < start || sub(end, PREFIX_LEN) > skeleton.src.len() {
+        return;
+    }
+    let mut fragment = ChunkSeq::new[u8]();
+    push_range(inout fragment, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
+    let rows = lex_rows(in fragment);
+    // The rows of the tokens that are not trivia.
+    let mut toks = ChunkSeq::new[u64]();
+    for tok in 0..(rows.len() / LEXED_WORDS) {
+        let row = tok *% LEXED_WORDS;
+        if !trivia_kind(wrapping_u8(w64(in rows, row))) {
+            toks.push(row);
+        }
+    }
+    let mut depth: u64 = 0;
+    let mut at_clause = false;
+    for i in 0..toks.len() {
+        let row = w64(in toks, i);
+        let kind = wrapping_u8(w64(in rows, row));
+        if at_clause
+            && add(i, SELECTOR_PAREN) < toks.len()
+            && wrapping_u8(w64(in rows, w64(in toks, inc(i)))) == k_colon_colon()
+            && wrapping_u8(w64(in rows, w64(in toks, add(i, SELECTOR_PAREN)))) == k_l_paren()
+        {
+            let tok_start = w64(in rows, add(row, LEXED_START));
+            let tok_end = w64(in rows, add(row, LEXED_END));
+            if source_spells_name(in fragment, tok_start, tok_end, in ast, label) {
+                let mut text = take_vector[u8](inout flow.scratch.bytes);
+                push_fresh(inout text, in flow.mark, F_PARAM, num);
+                rename(
+                    inout flow,
+                    in skeleton,
+                    add(start, tok_start),
+                    add(start, tok_end),
+                    in text,
+                );
+                return_vector[u8](inout flow.scratch.bytes, sink text);
+            }
+        }
+        // A clause begins after the opening brace, after a comma between
+        // clauses, and after the brace that closes a clause's block.
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            depth = inc(depth);
+            at_clause = depth == CLAUSE_DEPTH && kind == k_l_brace();
+        } else if (kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket())
+            && depth != 0
+        {
+            depth = sub(depth, 1);
+            at_clause = depth == CLAUSE_DEPTH && kind == k_r_brace();
+        } else {
+            at_clause = depth == CLAUSE_DEPTH && kind == k_comma();
+        }
+    }
 }
 
 // `self.walk(e, parent, edge, env)`.
@@ -817,7 +1001,7 @@ fn walk(
     in caps: Caps,
     in ast: Ast,
     expr: u32,
-    parent_in: u64,
+    parent_in: Option[u64],
     edge: u64,
     inout env: ChunkSeq[u64],
 ) {
@@ -828,14 +1012,13 @@ fn walk(
     let start = widen_u64(expr_node.start);
     let end = widen_u64(expr_node.end);
     let node = push_node(inout flow, parent_in, edge, start, end);
-    let parent = node;
+    let parent = Option::Some(node);
     let nested = is_nested(in flow, start, end);
     let operand_edge = if nested { E_CONDITIONAL } else { E_ALWAYS };
     let outer = env_len(in env.as_slice());
     let kind = expr_node.kind;
     if kind == 2 {
-        let slot = slot_at(in flow, in skeleton, start);
-        if slot != NONE {
+        if let Option::Some(slot) = slot_at(in flow, in skeleton, start) {
             let hole = slot_hole(in skeleton, slot);
             // `marker == n`: the mark, then the hole number.
             let mut marker = take_vector[u8](inout flow.scratch.bytes);
@@ -848,8 +1031,18 @@ fn walk(
             }
             return_vector[u8](inout flow.scratch.bytes, sink marker);
         } else {
-            let found = env_find(in env, expr_node.a);
-            if found != NONE && slice_is(in flow, in skeleton, start, end, in ast, expr_node.a) {
+            let found = match env_find(in env, expr_node.a) {
+                Option::Some(found) if slice_is(
+                    in flow,
+                    in skeleton,
+                    start,
+                    end,
+                    in ast,
+                    expr_node.a,
+                ) => Option::Some(found),
+                _ => Option::None,
+            };
+            if let Option::Some(found) = found {
                 let mut text = take_vector[u8](inout flow.scratch.bytes);
                 push_fresh(
                     inout text,
@@ -1068,8 +1261,7 @@ fn walk(
         }
         let mut init_out = false;
         if name_is(in ast, expr_node.a, in "=".as_bytes()) {
-            let slot = slot_at(in flow, in skeleton, es(in ast, base));
-            if slot != NONE {
+            if let Option::Some(slot) = slot_at(in flow, in skeleton, es(in ast, base)) {
                 let hole = slot_hole(in skeleton, slot);
                 init_out = cap_pass(in caps, hole_cap(in skeleton, hole)) == S_OUT;
                 let lhs = expr_at(in ast, expr_node.b);
@@ -1202,22 +1394,22 @@ fn walk(
                 );
             }
             let fragment_toks = lex_rows(in fragment);
-            let mut hit = NONE;
-            let mut hit_end = NONE;
-            for tok in 0..(fragment_toks.len() / 3) {
-                let row = tok *% 3;
+            let mut hit: Option[u64] = Option::None;
+            let mut hit_end: u64 = 0;
+            for tok in 0..(fragment_toks.len() / LEXED_WORDS) {
+                let row = tok *% LEXED_WORDS;
                 let kind = wrapping_u8(w64(in fragment_toks, row));
-                let tok_start = w64(in fragment_toks, inc(row));
-                let tok_end = w64(in fragment_toks, add(row, 2));
+                let tok_start = w64(in fragment_toks, add(row, LEXED_START));
+                let tok_end = w64(in fragment_toks, add(row, LEXED_END));
                 if parameter_name_token(kind)
                     && source_spells_name(in fragment, tok_start, tok_end, in ast, param.name)
                 {
-                    hit = tok_start;
+                    hit = Option::Some(tok_start);
                     hit_end = tok_end;
                     break;
                 }
             }
-            if hit != NONE {
+            if let Option::Some(hit) = hit {
                 let name_start = add(param_start, hit);
                 let num = fresh(inout flow);
                 let mut text = take_vector[u8](inout flow.scratch.bytes);
@@ -1227,27 +1419,46 @@ fn walk(
                 env_push(inout env, param.name, F_PARAM, num);
             }
         }
-        walk(inout flow, in skeleton, in caps, in ast, expr_node.e, parent, E_REPEATED, inout env);
+        walk(inout flow, in skeleton, in caps, in ast, expr_node.e, parent, E_DEFERRED, inout env);
     } else if kind == 16 {
-        if expr_node.b != none() {
-            walk(
-                inout flow,
-                in skeleton,
-                in caps,
-                in ast,
-                expr_node.c,
-                parent,
-                E_ALWAYS,
-                inout env,
-            );
+        // A handler with several heads nests them. Every initializer is read
+        // outside the handler, and the labels of all heads cover the body only.
+        let mut heads = ChunkSeq::new[u32]();
+        heads.push(expr);
+        let mut body = expr_node.d;
+        loop {
+            let inner = expr_at(in ast, body);
+            if inner.kind != EX_HANDLE || inner.end != expr_node.end {
+                break;
+            }
+            heads.push(body);
+            body = inner.d;
+        }
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            if head.b == none() {
+                continue;
+            }
+            walk(inout flow, in skeleton, in caps, in ast, head.c, parent, E_ALWAYS, inout env);
             if flow.failed {
                 return;
             }
-            pattern(inout flow, in skeleton, in ast, expr_node.b, inout env);
         }
-        walk(inout flow, in skeleton, in caps, in ast, expr_node.d, parent, E_ALWAYS, inout env);
+        let unlabelled = env_len(in env.as_slice());
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            rename_label(inout flow, in skeleton, in ast, head, inout env);
+        }
+        walk(inout flow, in skeleton, in caps, in ast, body, parent, E_ALWAYS, inout env);
         if flow.failed {
             return;
+        }
+        env_truncate(inout env, unlabelled);
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            if head.b != none() {
+                pattern(inout flow, in skeleton, in ast, head.b, inout env);
+            }
         }
         let base = env_len(in env.as_slice());
         for i in 0..list_len(in ast, expr_node.e) {
@@ -1261,7 +1472,13 @@ fn walk(
                     inout env,
                 );
             }
-            let inner_edge = if i == 0 { E_CONDITIONAL } else { E_REPEATED };
+            let inner_edge = if i == 0 {
+                E_CONDITIONAL
+            } else if never_resumes(in ast, clause) {
+                E_ONCE_CLAUSE
+            } else {
+                E_DEFERRED
+            };
             walk(
                 inout flow,
                 in skeleton,
@@ -1295,20 +1512,22 @@ fn walk(
 // `self.statement(child, after)`.
 fn statement(inout flow: Fx, child: u64, after: u64) -> u64 {
     let at = tokens_before(in flow, after);
-    let parent = nd(in flow, child, 0);
-    if parent != NONE && nd(in flow, parent, 2) < PREFIX_LEN {
-        return nd(in flow, child, 3);
+    let mut node = node_at(in flow, child);
+    if let Option::Some(parent) = node.parent {
+        if node_at(in flow, parent).start < PREFIX_LEN {
+            return node.end;
+        }
     }
-    let mut start = NONE;
+    node.statement = Option::None;
     for i in at..ntok(in flow) {
         let kind = tok_k(in flow, i);
         if !trivia_kind(kind) && kind != k_r_paren() && kind != k_semi() {
-            start = tok_s(in flow, i);
+            node.statement = Option::Some(tok_s(in flow, i));
             break;
         }
     }
-    nd_set(inout flow, child, 4, start);
-    nd(in flow, child, 3)
+    set_node(inout flow, child, node);
+    node.end
 }
 
 // `self.function(f, wrapped)`.
@@ -1368,7 +1587,16 @@ fn function(
             }
         }
     }
-    walk(inout flow, in skeleton, in caps, in ast, fnode.body, NONE, E_ALWAYS, inout names);
+    walk(
+        inout flow,
+        in skeleton,
+        in caps,
+        in ast,
+        fnode.body,
+        Option::None,
+        E_ALWAYS,
+        inout names,
+    );
     return_vector[u64](inout flow.scratch.words, sink names);
     if flow.failed {
         return;
@@ -1401,11 +1629,10 @@ fn function(
                 let mut ancestor = node;
                 chain.push(ancestor);
                 loop {
-                    let parent = nd(in flow, ancestor, 0);
-                    if parent == NONE {
-                        break;
+                    match node_at(in flow, ancestor).parent {
+                        Option::Some(parent) => ancestor = parent,
+                        Option::None => break,
                     }
-                    ancestor = parent;
                     chain.push(ancestor);
                 }
                 rows.push(slot);
@@ -1431,16 +1658,112 @@ fn function(
     }
 }
 
-// Node `step` of use `usage`'s path, or NONE.
-fn path_at(in rows: ChunkSeq[u64], in paths: ChunkSeq[u64], usage: u64, step: u64) -> u64 {
+// Node `step` of use `usage`'s path.
+fn path_at(in rows: ChunkSeq[u64], in paths: ChunkSeq[u64], usage: u64, step: u64) -> Option[u64] {
     if step >= w64(in rows, add(usage *% 3, 2)) {
-        return NONE;
+        return Option::None;
     }
-    w64(in paths, add(w64(in rows, inc(usage *% 3)), step))
+    Option::Some(w64(in paths, add(w64(in rows, inc(usage *% 3)), step)))
+}
+
+// The node at that step, or an empty one past the path's end.
+fn path_node(
+    in flow: Fx,
+    in rows: ChunkSeq[u64],
+    in paths: ChunkSeq[u64],
+    usage: u64,
+    step: u64,
+) -> FlowNode {
+    match path_at(in rows, in paths, usage, step) {
+        Option::Some(node) => node_at(in flow, node),
+        Option::None => node_at(in flow, node_count(in flow)),
+    }
 }
 
 fn path_len(in rows: ChunkSeq[u64], usage: u64) -> u64 {
     w64(in rows, add(usage *% 3, 2))
+}
+
+fn repeats(edge: u64) -> bool {
+    edge == E_REPEATED || edge == E_DEFERRED
+}
+
+// Whether some use is inside a closure or clause below the node `common`, so
+// that a value stored there would not reach the other uses or the next run.
+fn crosses_copy(
+    in flow: Fx,
+    in rows: ChunkSeq[u64],
+    in paths: ChunkSeq[u64],
+    from: u64,
+    count: u64,
+    common: u64,
+) -> bool {
+    for usage in from..add(from, count) {
+        for i in inc(common)..path_len(in rows, usage) {
+            let edge = path_node(in flow, in rows, in paths, usage, i).edge;
+            if edge == E_DEFERRED || edge == E_ONCE_CLAUSE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the uses below the node `common` are in alternative clauses of one
+// handler, its `return` clause and the clauses that never resume, so that one
+// run takes at most one of them. A loop around the handler rules this out.
+fn alternative_clauses(
+    in flow: Fx,
+    in rows: ChunkSeq[u64],
+    in paths: ChunkSeq[u64],
+    from: u64,
+    count: u64,
+    common: u64,
+) -> bool {
+    for i in 0..inc(common) {
+        if let Option::Some(node) = path_at(in rows, in paths, from, i) {
+            if repeats(node_at(in flow, node).edge) {
+                return false;
+            }
+        }
+    }
+    let mut stops = false;
+    for usage in from..add(from, count) {
+        let Option::Some(next_node) = path_at(in rows, in paths, usage, inc(common)) else {
+            return false;
+        };
+        let edge = node_at(in flow, next_node).edge;
+        if edge == E_ONCE_CLAUSE {
+            stops = true;
+        } else if edge != E_CONDITIONAL {
+            return false;
+        }
+    }
+    stops
+}
+
+// Whether every run of the node `common` reaches a use.
+fn always_used(
+    in flow: Fx,
+    in rows: ChunkSeq[u64],
+    in paths: ChunkSeq[u64],
+    from: u64,
+    count: u64,
+    common: u64,
+) -> bool {
+    for usage in from..add(from, count) {
+        let mut always = true;
+        for i in inc(common)..path_len(in rows, usage) {
+            if path_node(in flow, in rows, in paths, usage, i).edge != E_ALWAYS {
+                always = false;
+                break;
+            }
+        }
+        if always {
+            return true;
+        }
+    }
+    false
 }
 
 // `self.plan(id, uses[from..from + count], depth)`.
@@ -1461,7 +1784,7 @@ fn plan(
     let mut repeatable = false;
     for usage in from..add(from, count) {
         for i in 0..path_len(in rows, usage) {
-            if nd(in flow, path_at(in rows, in paths, usage, i), 1) == E_REPEATED {
+            if repeats(path_node(in flow, in rows, in paths, usage, i).edge) {
                 repeatable = true;
             }
         }
@@ -1472,7 +1795,7 @@ fn plan(
     let mut common = depth;
     loop {
         let shared = path_at(in rows, in paths, from, inc(common));
-        if shared == NONE {
+        if shared == Option::None {
             break;
         }
         let mut all = true;
@@ -1487,16 +1810,24 @@ fn plan(
         }
         common = inc(common);
     }
-    if !repeatable {
+    let exclusive = count > 1
+        && alternative_clauses(in flow, in rows, in paths, from, count, common);
+    if !exclusive && count > 1 && crosses_copy(in flow, in rows, in paths, from, count, common) {
+        repeatable = true;
+    }
+    if exclusive || !repeatable {
         let mut branches = true;
         for usage in from..add(from, count) {
-            let next_node = path_at(in rows, in paths, usage, inc(common));
-            if next_node == NONE || nd(in flow, next_node, 1) != E_BRANCH {
+            let taken = match path_at(in rows, in paths, usage, inc(common)) {
+                Option::Some(next_node) => node_at(in flow, next_node).edge == E_BRANCH,
+                Option::None => false,
+            };
+            if !taken {
                 branches = false;
                 break;
             }
         }
-        if branches {
+        if exclusive || branches {
             let mut start = from;
             loop {
                 if start >= add(from, count) {
@@ -1560,68 +1891,77 @@ fn plan(
     }
     if repeatable {
         for i in 0..inc(common) {
-            let node = path_at(in rows, in paths, from, i);
-            if node != NONE && nd(in flow, node, 1) == E_REPEATED {
-                common = if i == 0 { 0 } else { sub(i, 1) };
-                break;
+            if let Option::Some(node) = path_at(in rows, in paths, from, i) {
+                if repeats(node_at(in flow, node).edge) {
+                    common = if i == 0 { 0 } else { sub(i, 1) };
+                    break;
+                }
             }
         }
     }
-    let mut lazy = repeatable;
-    if !lazy {
+    // A value stored inside a closure or clause is lost with its copy, so a use
+    // there needs the value evaluated ahead of it. That keeps to the paths that
+    // use it only when another use is certain.
+    let copied = repeatable && crosses_copy(in flow, in rows, in paths, from, count, common);
+    if copied && !always_used(in flow, in rows, in paths, from, count, common) {
+        fail(
+            inout flow,
+            in "a sugar argument used in a closure or a resuming handler clause cannot be evaluated once, on use; bind it in the template first"
+                .as_bytes(),
+        );
+        return;
+    }
+    let mut lazy = repeatable && !copied;
+    if !repeatable {
         let len = path_len(in rows, from);
         for i in inc(common)..len {
-            let node = path_at(in rows, in paths, from, i);
-            let earlier = nd(in flow, node, 5) == 1;
-            if nd(in flow, node, 1) != E_ALWAYS
-                || earlier && (i != inc(common) || nd(in flow, node, 4) == NONE)
+            let node = path_node(in flow, in rows, in paths, from, i);
+            if node.edge != E_ALWAYS
+                || node.earlier && (i != inc(common) || node.statement == Option::None)
             {
                 lazy = true;
                 break;
             }
         }
     }
-    let top = path_at(in rows, in paths, from, common);
-    let span_start = nd(in flow, top, 2);
-    let span_end = nd(in flow, top, 3);
-    let next = path_at(in rows, in paths, from, inc(common));
-    let mut statement = NONE;
-    if next != NONE {
-        statement = nd(in flow, next, 4);
+    let top = path_node(in flow, in rows, in paths, from, common);
+    let span_start = top.start;
+    let span_end = top.end;
+    let mut statement: Option[u64] = Option::None;
+    if let Option::Some(next) = path_at(in rows, in paths, from, inc(common)) {
+        statement = node_at(in flow, next).statement;
     }
-    if statement == NONE {
-        statement = nd(in flow, top, 4);
+    if statement == Option::None {
+        statement = top.statement;
     }
-    let base = if statement == NONE {
-        span_start
-    } else {
-        statement
+    let base = match statement {
+        Option::Some(at) => at,
+        Option::None => span_start,
     };
     let start = if base < PREFIX_LEN {
         0
     } else {
         sub(base, PREFIX_LEN)
     };
-    let end = if statement == NONE {
+    // A binding ahead of a statement needs no block around it.
+    let end = if statement == Option::None {
         let clamped = if span_end < PREFIX_LEN {
             0
         } else {
             sub(span_end, PREFIX_LEN)
         };
-        if clamped > skeleton.src.len() {
-            skeleton.src.len()
-        } else {
-            clamped
-        }
+        Option::Some(
+            if clamped > skeleton.src.len() {
+                skeleton.src.len()
+            } else {
+                clamped
+            }
+        )
     } else {
-        NONE
+        Option::None
     };
     let num = fresh(inout flow);
-    flow.decls.push(start);
-    flow.decls.push(end);
-    flow.decls.push(id);
-    flow.decls.push(num);
-    flow.decls.push(if lazy { 1 } else { 0 });
+    flow.decls.push(Decl { start, end, hole: id, number: num, lazy });
     for usage in from..add(from, count) {
         let slot = w64(in rows, usage *% 3);
         flow.memo.try_set(slot, num);
@@ -1682,7 +2022,7 @@ fn rd_push_seq(inout rendered.{failed, msg, text}: Rd, in bytes: ChunkSeq[u8], m
 fn invocation_tag(in invocation: ChunkSeq[u8]) -> ChunkSeq[u8] {
     let tokens = lex_rows(in invocation);
     let mut head = ChunkSeq::new[u8]();
-    let mut head_end = NONE;
+    let mut head_end: Option[u64] = Option::None;
     for i in 0..(tokens.len() / 3) {
         let row = i *% 3;
         let kind = wrapping_u8(w64(in tokens, row));
@@ -1690,14 +2030,15 @@ fn invocation_tag(in invocation: ChunkSeq[u8]) -> ChunkSeq[u8] {
             continue;
         }
         let start = w64(in tokens, inc(row));
-        if head_end != NONE {
+        if let Option::Some(head_end) = head_end {
             if kind == k_l_brace() && start != head_end {
                 head.extend(in " ".as_bytes());
             }
             break;
         }
-        head_end = w64(in tokens, add(row, 2));
-        push_range(inout head, in invocation, start, head_end);
+        let token_end = w64(in tokens, add(row, 2));
+        head_end = Option::Some(token_end);
+        push_range(inout head, in invocation, start, token_end);
     }
     head
 }
@@ -1790,6 +2131,8 @@ const ED_LITERAL: u64 = 0;
 const ED_LAZY_USE: u64 = 1;
 const ED_HOLE: u64 = 2;
 const ED_BINDING: u64 = 3;
+// The name of the `once` binding numbered `b`, in place of pool text.
+const ED_ONCE_NAME: u64 = 4;
 const EW: u64 = 7;
 
 fn push_edit(
@@ -1898,7 +2241,7 @@ fn emit(
         if once_num != 0 && b8(in lazy, slot) == 1 {
             push_edit(inout eds, slot_start, slot_end, ED_LAZY_USE, hole, once_num, 0, 0);
         } else if once_num != 0 {
-            push_edit(inout eds, slot_start, slot_end, ED_LITERAL, NONE, once_num, 0, 0);
+            push_edit(inout eds, slot_start, slot_end, ED_ONCE_NAME, 0, once_num, 0, 0);
         } else {
             push_edit(inout eds, slot_start, slot_end, ED_HOLE, hole, 0, 0, 0);
         }
@@ -1955,9 +2298,9 @@ fn emit(
         let kind = w64(in eds, add(row, 2));
         let a = w64(in eds, add(row, 3));
         let b = w64(in eds, add(row, 4));
-        if kind == ED_LITERAL {
+        if kind == ED_LITERAL || kind == ED_ONCE_NAME {
             let mut text = take_vector[u8](inout rendered.scratch.bytes);
-            if a == NONE {
+            if kind == ED_ONCE_NAME {
                 push_fresh(inout text, in mark, F_ONCE, b);
             } else {
                 push_range(inout text, in pool, a, add(a, b));
@@ -2074,6 +2417,7 @@ fn emit(
 
 // The spans of the CST's sugar call and expression macro nodes (kinds
 // 208-210, 218, 221-223, 225) of the parse in `l`.
+@allow(adhoc_sentinel_protocol, reason = "the finish tag of the parser's builder events")
 fn nested_spans(
     inout words: ChunkSeq[ChunkSeq[u64]],
     in events: Slice[u32],
@@ -2087,7 +2431,7 @@ fn nested_spans(
             Option::Some(event) => widen_u64(event),
             Option::None => 0,
         };
-        if event == 4294967295 {
+        if event == widen_u64(Event::NodeFinish) {
             let last = sub(open.len(), 2);
             let kind = w64(in open, last);
             let start = w64(in open, inc(last));
@@ -2104,8 +2448,8 @@ fn nested_spans(
                 r#out.push(start);
                 r#out.push(offset);
             }
-        } else if event >= 2147483648 {
-            open.push(sub(event, 2147483648));
+        } else if event >= widen_u64(Event::NodeStartBase) {
+            open.push(sub(event, widen_u64(Event::NodeStartBase)));
             open.push(offset);
         } else {
             offset = token_end(in toks, event);
@@ -2180,6 +2524,13 @@ fn out_keys(
     flow.field_keys.resize(ast.names.len(), none());
 }
 
+fn decl_at(in flow: Fx, i: u64) -> Decl {
+    match flow.decls.try_get(i) {
+        Option::Some(decl) => decl,
+        Option::None => Decl { start: 0, end: Option::None, hole: 0, number: 0, lazy: false },
+    }
+}
+
 // `flow::render(sk)` then `emit`: the rendered template, or the refusal.
 pub fn render(
     in skeleton: Sk,
@@ -2196,7 +2547,7 @@ pub fn render(
         src: ChunkSeq::new[u8](),
         tokens: ChunkSeq::new[u64](),
         nested: ChunkSeq::new[u64](),
-        nodes: ChunkSeq::new[u64](),
+        nodes: ChunkSeq::new[FlowNode](),
         usages: ChunkSeq::new[u64](),
         writes: ChunkSeq::new[u8](),
         out_fields: ChunkSeq::new[u32](),
@@ -2206,7 +2557,7 @@ pub fn render(
         lazy: ChunkSeq::new[u8](),
         literals: ChunkSeq::new[u64](),
         pool: ChunkSeq::new[u8](),
-        decls: ChunkSeq::new[u64](),
+        decls: ChunkSeq::new[Decl](),
         fresh: 0,
         mark: ChunkSeq::new[u8](),
     };
@@ -2409,7 +2760,7 @@ pub fn render(
     }
     // Declarations by (start, Reverse(end)), stable; the first insertion
     // at a common start opens the widest wrapper first.
-    let decl_count = flow.decls.len() / 5;
+    let decl_count = flow.decls.len();
     let mut order = ChunkSeq::new[u64]();
     order.resize(decl_count, 0);
     for i in 0..decl_count {
@@ -2420,19 +2771,17 @@ pub fn render(
                 break;
             }
             let prev = w64(in order, sub(at, 1));
-            let prev_start = w64(in flow.decls, prev *% 5);
-            let prev_end = w64(in flow.decls, inc(prev *% 5));
-            let cur_start = w64(in flow.decls, i *% 5);
-            let cur_end = w64(in flow.decls, inc(i *% 5));
-            // `Reverse(end)` with `None < Some`: NONE (None) sorts last.
-            let later = if cur_end == NONE {
-                false
-            } else if prev_end == NONE {
-                true
-            } else {
-                cur_end > prev_end
+            let before = decl_at(in flow, prev);
+            let current = decl_at(in flow, i);
+            // `Reverse(end)` with `None < Some`: a missing end sorts last.
+            let later = match current.end {
+                Option::Some(cur_end) => match before.end {
+                    Option::Some(prev_end) => cur_end > prev_end,
+                    Option::None => true,
+                },
+                Option::None => false,
             };
-            if !(cur_start < prev_start || cur_start == prev_start && later) {
+            if !(current.start < before.start || current.start == before.start && later) {
                 break;
             }
             order.try_set(at, prev);
@@ -2441,23 +2790,18 @@ pub fn render(
         order.try_set(at, i);
     }
     for rank in 0..decl_count {
-        let decl = w64(in order, rank);
-        let start = w64(in flow.decls, decl *% 5);
-        let end = w64(in flow.decls, inc(decl *% 5));
-        let id = w64(in flow.decls, add(decl *% 5, 2));
-        let num = w64(in flow.decls, add(decl *% 5, 3));
-        let lazy = w64(in flow.decls, add(decl *% 5, 4));
+        let decl = decl_at(in flow, w64(in order, rank));
         push_edit(
             inout edits,
-            start,
-            start,
+            decl.start,
+            decl.start,
             ED_BINDING,
-            id,
-            num,
-            if end == NONE { 0 } else { 1 },
-            lazy,
+            decl.hole,
+            decl.number,
+            if decl.end == Option::None { 0 } else { 1 },
+            if decl.lazy { 1 } else { 0 },
         );
-        if end != NONE {
+        if let Option::Some(end) = decl.end {
             let first = flow.pool.len();
             flow.pool.extend(in " }".as_bytes());
             push_edit(inout edits, end, end, ED_LITERAL, first, 2, 0, 0);

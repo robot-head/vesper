@@ -11,11 +11,14 @@ use @vesper/prism-decoder::{
     decoder_core_end_input,
     decoder_core_new,
     decoder_core_next,
+    decoder_core_take_continue,
 };
 
 // The queue drops its consumed prefix once it is at least this long and
 // outnumbers the queued bytes.
 const MIN_COMPACT_PREFIX: u64 = 4096;
+
+const HEAD_METHOD: Str = "HEAD";
 
 pub struct Decoder {
     core: DecoderCore,
@@ -34,9 +37,12 @@ pub struct RequestHead {
     value_ends: ChunkSeq[u64],
     content_length: u64,
     // Whether the method is `HEAD`.
-    is_head: bool,
-    // Whether the request asked for `Connection: close`.
+    pub is_head: bool,
+    // Whether the connection closes after this request: it asked for
+    // `Connection: close`, or it is HTTP/1.0.
     close: bool,
+    // Whether the request is HTTP/1.0, whose response cannot be chunked.
+    pub http10: bool,
 }
 
 pub struct Request {
@@ -44,6 +50,45 @@ pub struct Request {
     body: ChunkSeq[u8],
     // Wire bytes this request took from the queue.
     consumed: u64,
+}
+
+// A request that arrived some other way than through this decoder, such as
+// over HTTP/2, in the form the decoder gives one. Field names are lowercase.
+pub fn request_head_new(in method: Slice[u8], in target: Slice[u8]) -> RequestHead {
+    let mut owned_method = ChunkSeq::new[u8]();
+    owned_method.extend(in method);
+    let mut owned_target = ChunkSeq::new[u8]();
+    owned_target.extend(in target);
+    RequestHead {
+        method: owned_method,
+        target: owned_target,
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        values: ChunkSeq::new[u8](),
+        value_ends: ChunkSeq::new[u64](),
+        content_length: 0,
+        is_head: method.eq(in HEAD_METHOD.as_bytes()),
+        close: false,
+        http10: false,
+    }
+}
+
+pub fn request_head_field(
+    inout head.{name_ends, names, value_ends, values}: RequestHead,
+    in name: Slice[u8],
+    in value: Slice[u8],
+) {
+    head.names.extend(in name);
+    head.name_ends.push(head.names.len());
+    head.values.extend(in value);
+    head.value_ends.push(head.values.len());
+}
+
+// The whole request of `head` and `body`.
+pub fn request_assembled(sink head: RequestHead, sink body: ChunkSeq[u8]) -> Request {
+    let mut complete = head;
+    complete.content_length = body.len();
+    Request { head: complete, body, consumed: 0 }
 }
 
 pub enum NextRequest {
@@ -109,6 +154,7 @@ fn head_of(in core: DecoderCore) -> RequestHead {
         content_length: core.head.content_length,
         is_head: core.head.is_head,
         close: core.head.close,
+        http10: core.head.http10,
     }
 }
 
@@ -123,15 +169,22 @@ fn consume(inout d: Decoder, count: u64) {
     }
 }
 
+// Whether the client of the request now arriving waits for `100 Continue`
+// before it sends the body. True at most once for a request, after
+// `decoder_next` has answered `RequestPending`.
+pub fn decoder_take_continue(inout d.{core.head.continues, core.pending}: Decoder) -> bool {
+    decoder_core_take_continue(inout d.core)
+}
+
 pub fn decoder_next(inout d: Decoder) -> NextRequest {
     let start = d.start;
     let end = d.buffer.len();
     let empty = ChunkSeq::new[u8]();
     let step = decoder_core_next(inout d.core, in d.buffer[start..end], in empty.as_slice());
     match step {
-        Step::Incomplete => NextRequest::RequestPending,
-        Step::Failed(error) => NextRequest::RequestRefused(error),
-        Step::Ready { head_bytes, consumed } => {
+        Step::StepIncomplete => NextRequest::RequestPending,
+        Step::StepFailed(error) => NextRequest::RequestRefused(error),
+        Step::StepReady { head_bytes, consumed } => {
             let head = head_of(in d.core);
             let body_start = start +% head_bytes;
             let body_end = start +% consumed;

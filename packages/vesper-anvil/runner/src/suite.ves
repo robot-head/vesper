@@ -191,15 +191,7 @@ struct ProjectSuites {
 }
 
 fn equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for index in 0..a.len() {
-        if a.try_get(index) != b.try_get(index) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 fn string_path(in base: Str, in name: Str) -> ChunkSeq[u8] {
@@ -852,9 +844,28 @@ fn preflight_manifest(
 }
 
 fn loose_file(in entries: Entries, index: u64) -> bool {
-    if entry_kind(in entries, index) != kind_file() {
-        return false;
-    }
+    entry_kind(in entries, index) == kind_file() && suite_name(in entries, index)
+}
+
+// A suite's name on an entry that is neither a file nor a folder, as a symbolic
+// link is. Anvil does not follow it, so the project is refused rather than run
+// without it.
+fn unfollowed_suite(in entries: Entries, index: u64) -> bool {
+    let kind = entry_kind(in entries, index);
+    kind != kind_file() && kind != kind_dir() && suite_name(in entries, index)
+}
+
+fn report_unfollowed(in entries: Entries, index: u64) eff [Ffi[StdFs], Fail[IoError]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "Anvil does not follow links: tests/".as_bytes());
+    line.extend(in entries.bytes[entry_start(in entries, index)..entry_end(in entries, index)]);
+    line.extend(in " is not a regular file".as_bytes());
+    line.push(NameByte::Newline);
+    write_stderr(in line.as_slice());
+}
+
+// Whether the entry's name is a suite's: a `.ves` name that is not hidden.
+fn suite_name(in entries: Entries, index: u64) -> bool {
     let first = entry_start(in entries, index);
     let last = entry_end(in entries, index);
     let suffix = SOURCE_SUFFIX.as_bytes();
@@ -1024,6 +1035,16 @@ fn read_project(in project: Str, environment: RunEnvironment) -> Result[ProjectI
         return Result::Err(SuiteResult::NoSuites);
     }
     let entries = list_dir_path(in tests.as_slice());
+    let mut unfollowed = false;
+    for index in 0..entry_count(in entries) {
+        if unfollowed_suite(in entries, index) {
+            report_unfollowed(in entries, index);
+            unfollowed = true;
+        }
+    }
+    if unfollowed {
+        return Result::Err(SuiteResult::UnfollowedSuite);
+    }
     let config = match read_overlay(in tests.as_slice(), in entries) {
         Result::Ok(Option::Some(bytes)) => {
             if inline_config {
@@ -2540,5 +2561,35 @@ fn run_suites(
         SuiteResult::NoSuites
     } else {
         result
+    }
+}
+
+test {
+    use @vesper-std/fs::{kind_symlink};
+
+    // A listing of one entry.
+    fn listing(in name: Str, kind: u32) -> Entries {
+        let mut entries = Entries {
+            bytes: ChunkSeq::new[u8](),
+            ends: ChunkSeq::new[u64](),
+            kinds: ChunkSeq::new[u32](),
+        };
+        entries.bytes.extend(in name.as_bytes());
+        entries.ends.push(entries.bytes.len());
+        entries.kinds.push(kind);
+        entries
+    }
+
+    fn test_a_linked_suite_is_not_passed_over() -> bool {
+        let linked = listing(in "b.ves", kind_symlink());
+        let file = listing(in "a.ves", kind_file());
+        let data = listing(in "data.txt", kind_symlink());
+        let hidden = listing(in ".b.ves", kind_symlink());
+        unfollowed_suite(in linked, 0)
+            && !loose_file(in linked, 0)
+            && !unfollowed_suite(in file, 0)
+            && loose_file(in file, 0)
+            && !unfollowed_suite(in data, 0)
+            && !unfollowed_suite(in hidden, 0)
     }
 }

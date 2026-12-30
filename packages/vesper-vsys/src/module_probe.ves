@@ -11,9 +11,9 @@ use self::module_check::read_sys_module;
 use self::module_error::{ModuleError, SysRefusal, refuse_name};
 use self::module_eval::divide;
 use self::module_ir::{
-    SYS_NONE,
     SysErrorContract,
     SysFun,
+    SysHome,
     SysInt,
     SysLengthUnit,
     SysModuleIr,
@@ -440,7 +440,11 @@ fn put_named(
     match find_resource(in ir, name) {
         Option::Some(i) => {
             let item = resource_at(in ir, i);
-            if has_c_name(in ir, item.name) {
+            // C holds an interface by a pointer to the type of its name.
+            if item.interface.is_some() {
+                put_c_name(inout text_out, in ir, item.name, Spelling::SpellType);
+                put(inout text_out, " *");
+            } else if has_c_name(in ir, item.name) {
                 put_c_name(inout text_out, in ir, item.name, Spelling::SpellType);
             } else if item.mapping {
                 put(inout text_out, "void *");
@@ -878,8 +882,8 @@ fn put_return_type(
     fun: SysFun,
     constness: Constness,
 ) eff [Fail[ModuleError]] {
-    if fun.raw != SYS_NONE {
-        put_type(inout w, inout text_out, in written, module, fun.raw, false, constness);
+    if let Option::Some(raw) = fun.raw {
+        put_type(inout w, inout text_out, in written, module, raw, false, constness);
         return ();
     }
     let unit = type_at(in written, fun.result).kind == SysTypeKind::YtUnit;
@@ -899,7 +903,7 @@ fn put_return_type(
 // Whether Vesper discards what C returns: a total function with no result and
 // no `raw =`.
 fn discards_return(in written: SysModuleIr, fun: SysFun) -> bool {
-    fun.raw == SYS_NONE
+    fun.raw.is_none()
         && fun.contract == SysErrorContract::YeTotal
         && type_at(in written, fun.result).kind == SysTypeKind::YtUnit
 }
@@ -947,12 +951,8 @@ fn put_alternative(
     constness: Constness,
     strings: Constness,
 ) eff [Fail[ModuleError]] {
-    let variadic = fun.variadic_from != SYS_NONE;
-    let fixed = if variadic {
-        fun.variadic_from
-    } else {
-        fun.params.count
-    };
+    let variadic = fun.variadic_from.is_some();
+    let fixed = fun.variadic_from.unwrap_or(fun.params.count);
     if discards_return(in written, fun) {
         put_called_type(inout w, inout condition, in written, module, fun, symbol, fixed);
     } else {
@@ -1096,7 +1096,7 @@ fn put_function(
     put_name(inout condition, in ir, symbol);
     put(inout condition, ", ");
     let arrays = takes_string_array(in written, fun);
-    let returned = fun.raw == SYS_NONE && returns_string(in written, fun.result);
+    let returned = fun.raw.is_none() && returns_string(in written, fun.result);
     put_alternatives(inout w, inout condition, in written, module, fun, symbol, arrays, returned);
     put(inout condition, "default: 0)");
     put_assertion(inout w, in condition.as_slice(), in ir, fun.name, no_member(), "signature");
@@ -1119,7 +1119,11 @@ fn put_functions(inout w: Writer, in ir: SysModuleIr, in written: SysModuleIr, m
     eff [Fail[ModuleError]] {
     for i in 0..ir.funs.len() {
         let fun = fun_at(in written, i);
-        if fun.group != SYS_NONE && group_at(in ir, fun.group).interface {
+        let com = match fun.group {
+            SysHome::YhGroup(group) => group_at(in ir, group).interface,
+            _ => false,
+        };
+        if com {
             note_unchecked(inout w, in ir, fun.name, "COM method, reached through a vtable");
             continue;
         }

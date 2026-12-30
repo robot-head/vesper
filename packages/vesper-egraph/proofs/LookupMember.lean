@@ -201,13 +201,14 @@ theorem member_call (scan : Tokens → UInt64 → UInt64 → Bool) (generic : P 
       Bool.false_eq_true, ite_false, ite_true, Id.run, pure]
   all_goals cases scan p.t (idx p 0) p.ntok <;> cases generic p <;> rfl
 
-theorem member_call_exact (base : MemberLoop) (tuple : TupleLoop) (p : P) (head : UInt8) :
+theorem member_call_exact (base : MemberLoop) (tuple : TupleLoop) (use : UseLoop) (p : P)
+    (head : UInt8) :
     let result := memberDecision p head (memberResult p.t (idx p 0) p.ntok) (genericResult p)
     Settles (fun n => some (openE (openX (memberLoop base n))
-      (opengc (opentt (tupleLoop tuple n))) p head)) result ∧
+      (opengc (opentt (tupleLoop tuple n)) (openbu (useLoop use n))) p head)) result ∧
     Settles (fun n => «bracket_call$fuel» n p head) result := by
   obtain ⟨⟨a, code⟩, ⟨b, fuel⟩⟩ := member_exact base p.t (idx p 0) p.ntok
-  obtain ⟨⟨c, call⟩, ⟨f, generic⟩⟩ := generic_exact tuple p
+  obtain ⟨⟨c, call⟩, ⟨f, generic⟩⟩ := generic_exact tuple use p
   refine ⟨⟨max a c, fun n hn => ?_⟩, ⟨max b f + 1, fun n hn => ?_⟩⟩
   · dsimp only
     rw [member_call, Option.some.inj (code n (by omega)), Option.some.inj (call n (by omega))]
@@ -258,7 +259,8 @@ theorem raw_decision (t : Tokens) (pos : UInt64) (head : UInt8) (size : t.kind.s
     Bool.and_eq_true, beq_iff_eq, bne_iff_ne, arguments_at _ _ size, and_assoc, and_self]
 
 theorem indexed_call {p : P} {t : Tokens} (initial : Initial p t)
-    (size : t.kind.size < 2^32) (pos : UInt64) (within : pos.toNat ≤ t.kind.size) (head : UInt8) :
+    (size : t.kind.size < 2^32) (pos : UInt64) (within : pos.toNat ≤ t.kind.size) (head : UInt8)
+    (fresh : p.no_struct = false) :
     let view := { indexResult p with pos := pos }
     memberDecision view head (memberResult view.t (idx view 0) view.ntok) (genericResult view) =
       rawCall t pos head := by
@@ -267,24 +269,26 @@ theorem indexed_call {p : P} {t : Tokens} (initial : Initial p t)
   have tokens : view.t = t := rows.tokens
   have bound : view.ntok = t.kind.size.toUInt64 := rows.count
   have read : idx view 0 = atOffset t pos 0 := (lookahead_exact initial size pos 0 within (by decide)).1
-  have call : genericResult view = bracketStart t pos := bracket_lookahead initial size pos within
+  have call : genericResult view = bracketStart t pos := bracket_lookahead initial size pos within fresh
   simp only [memberDecision, memberHead, rawCall, rawMember, tk_exact, tokens, bound, read, call]
   rfl
 
-theorem parsed_call (index : Indexing) (scan : MemberLoop) (tuple : TupleLoop) (source : Array UInt8) (t : Tokens)
+theorem parsed_call (index : Indexing) (scan : MemberLoop) (tuple : TupleLoop) (use : UseLoop)
+    (source : Array UInt8) (t : Tokens)
     (d : Diags) (syms diagnostics depth pos : UInt64) (head : UInt8) (size : t.kind.size < 2^32)
     (within : pos.toNat ≤ t.kind.size) :
     Settles (fun n =>
       let p := openA (openQ (indexLoop index n)) source t d syms diagnostics depth
-      some (openE (openX (memberLoop scan n)) (opengc (opentt (tupleLoop tuple n)))
+      some (openE (openX (memberLoop scan n))
+        (opengc (opentt (tupleLoop tuple n)) (openbu (useLoop use n)))
         { p with pos := pos } head)) (rawCall t pos head) ∧
     Settles (fun n => do
       let p ← «parse_tokens_new$fuel» n source t d syms diagnostics depth
       «bracket_call$fuel» n { p with pos := pos } head) (rawCall t pos head) := by
   obtain ⟨initial, ⟨a, code⟩, ⟨b, fuel⟩⟩ := parser_input index source t d syms diagnostics depth
   let view := { indexResult (parseInput source t d syms diagnostics depth) with pos := pos }
-  obtain ⟨⟨c, call⟩, ⟨f, companion⟩⟩ := member_call_exact scan tuple view head
-  rw [← indexed_call initial size pos within head]
+  obtain ⟨⟨c, call⟩, ⟨f, companion⟩⟩ := member_call_exact scan tuple use view head
+  rw [← indexed_call initial size pos within head rfl]
   refine ⟨⟨max a c, fun n ge => ?_⟩, ⟨max b f, fun n ge => ?_⟩⟩
   · dsimp only
     rw [Option.some.inj (code n (by omega))]

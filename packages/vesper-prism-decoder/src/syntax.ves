@@ -218,13 +218,10 @@ fn target_char(b: u8) -> bool {
 
 pub fn valid_target(options: bool, in t: Slice[u8], lo: u64, hi: u64) -> bool {
     let n = hi -% lo;
-    if n == 1 && byte(in t, lo) == 42 {
+    if n == 1 && byte(in t, lo) == Ascii::Asterisk {
         return options;
     }
     if n == 0 || byte(in t, lo) != Ascii::Slash {
-        return false;
-    }
-    if n >= 2 && byte(in t, inc(lo)) == Ascii::Slash {
         return false;
     }
     let mut i = lo;
@@ -271,6 +268,10 @@ const MAX_IPV4_OCTET: u64 = 255;
 const IPV6_GROUP_DIGITS: u64 = 4;
 const MAX_IPV6_GROUP: u64 = 65535;
 const MAX_DNS_LABEL_LEN: u64 = 63;
+const UNDERSCORE: u8 = 95;
+const QUESTION: u8 = 63;
+const HTTP_PREFIX_LEN: u64 = 7;
+const HTTPS_PREFIX_LEN: u64 = 8;
 
 pub fn digit_value(b: u8, radix: u64) -> u64 {
     if is_digit(b) {
@@ -411,6 +412,8 @@ pub fn numeric_part(in s: Slice[u8], lo: u64, hi: u64) -> bool {
     }
 }
 
+// A DNS label. Its inner bytes may be `_`, as in container service names (a
+// `reg-name` of RFC 3986 section 3.2.2).
 pub fn valid_label(in s: Slice[u8], lo: u64, hi: u64) -> bool {
     let n = hi -% lo;
     if n == 0 || n > MAX_DNS_LABEL_LEN {
@@ -421,11 +424,30 @@ pub fn valid_label(in s: Slice[u8], lo: u64, hi: u64) -> bool {
     }
     for i in lo..hi {
         let b = (s.try_get(i)).unwrap_or(0);
-        if !is_alnum(b) && b != 45 {
+        if !is_alnum(b) && b != 45 && b != UNDERSCORE {
             return false;
         }
     }
     true
+}
+
+// The authority of an absolute-form target at `lo..hi` (`http://` or `https://`,
+// RFC 9112 section 3.2.2), up to its path or query; `None` for any other target.
+// The authority is not checked.
+pub fn absolute_authority(in s: Slice[u8], lo: u64, hi: u64) -> Option[Span] {
+    let start = if eq_lit(in s, lo, lo +% HTTP_PREFIX_LEN, "http://", true) {
+        lo +% HTTP_PREFIX_LEN
+    } else if eq_lit(in s, lo, lo +% HTTPS_PREFIX_LEN, "https://", true) {
+        lo +% HTTPS_PREFIX_LEN
+    } else {
+        return Option::None;
+    };
+    if start > hi {
+        return Option::None;
+    }
+    let path = find(in s, start, hi, Ascii::Slash);
+    let query = find(in s, start, path, QUESTION);
+    Option::Some(Span { lo: start, hi: query })
 }
 
 pub fn valid_host(in s: Slice[u8], lo: u64, hi: u64) -> bool {
@@ -551,7 +573,15 @@ pub fn connection_options(in s: Slice[u8], lo: u64, hi: u64) -> u64 {
     loop {
         let comma = find(in s, start, hi, 44);
         let o = trim_ows(in s, start, comma);
-        if o.lo >= o.hi || !all_token(in s, o.lo, o.hi) {
+        // Empty list elements are ignored (RFC 9110 section 5.6.1.2).
+        if o.lo >= o.hi {
+            if comma >= hi {
+                break;
+            }
+            start = inc(comma);
+            continue;
+        }
+        if !all_token(in s, o.lo, o.hi) {
             return 4;
         }
         let option_len = o.hi -% o.lo;

@@ -49,6 +49,11 @@ use @vesper/run::{
     run_foreign,
     take_foreign_call,
 };
+use @vesper/vasm::{assemble_file, triple_target};
+use @vesper/vasm::bindings::{Imports, no_imports};
+use @vesper/vasm::image::link_imports;
+use @vesper/vasm::symbols::symbol_named;
+use self::assembly::{Mapping, host_target, install, release};
 use self::sys::os::{
     DARWIN,
     RTLD_DEFAULT,
@@ -161,6 +166,9 @@ pub struct HostState {
     buffers: ChunkSeq[u64],
     search: Strings,
     checked_object_providers: bool,
+    sources: ChunkSeq[ChunkSeq[u8]],
+    mappings: ChunkSeq[Mapping],
+    bindings: Imports,
 }
 
 pub fn host_new() -> HostState {
@@ -173,6 +181,9 @@ pub fn host_new() -> HostState {
         buffers: ChunkSeq::new[u64](),
         search: strings_new(),
         checked_object_providers: false,
+        sources: ChunkSeq::new[ChunkSeq[u8]](),
+        mappings: ChunkSeq::new[Mapping](),
+        bindings: no_imports(),
     }
 }
 
@@ -183,6 +194,23 @@ pub fn jit_host_new() -> HostState {
     let mut host = host_new();
     host.checked_object_providers = true;
     host
+}
+
+// Keep exactly the source from which the selected descriptor was checked.
+// Whether this host loads the routines of a `.vasm` file.
+pub fn loads_assembly() -> bool { true }
+
+pub fn add_assembly(inout host.{sources}: HostState, in triple: Slice[u8], in source: Slice[u8]) {
+    if triple_target(in triple) != Option::Some(host_target()) {
+        return;
+    }
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in source);
+    host.sources.push(sink copy);
+}
+
+pub fn bind_externs(inout host.{bindings}: HostState, sink bindings: Imports) {
+    host.bindings = bindings;
 }
 
 // A directory `--link-search` names, tried before the system's path.
@@ -630,6 +658,82 @@ fn open_error(in lib: Slice[u8], in link: Slice[u8], in reason: Slice[u8]) -> Ch
     why
 }
 
+fn bind_assembly(
+    inout host: HostState,
+    in name: Slice[u8],
+    in symbols: Slice[ChunkSeq[u8]],
+    inout why: ChunkSeq[u8],
+) -> bool eff [Ffi[RunHost]] {
+    let target = host_target();
+    for i in 0..host.sources.len() {
+        let file = match host.sources.try_get(i) {
+            Option::Some(source) => assemble_file(in source.as_slice()),
+            Option::None => continue,
+        };
+        if !file.ok || !file.library.as_slice().eq(in name) {
+            continue;
+        }
+        let Option::Some(image) = link_imports(
+            in file.assembly,
+            target,
+            in name,
+            in host.bindings,
+        ) else {
+            why.extend(in "run: unresolved assembly references for ".as_bytes());
+            why.extend(in name);
+            return false;
+        };
+        let Option::Some(mapping) = install(in image) else {
+            why.extend(in "run: cannot install checked assembly for ".as_bytes());
+            why.extend(in name);
+            return false;
+        };
+        let base = mapping.base;
+        host.mappings.push(sink mapping);
+        for symbol in symbols {
+            // A contract with no routine for this target stays unbound: only
+            // a call to it fails.
+            let Option::Some(index) = symbol_named(
+                in file.assembly,
+                target,
+                in symbol.as_slice(),
+            ) else {
+                continue;
+            };
+            let offset = match image.offsets.try_get(index) {
+                Option::Some(Option::Some(offset)) => offset,
+                _ => image.bytes.len(),
+            };
+            if offset >= image.bytes.len() {
+                why.extend(in "run: missing assembly definition for ".as_bytes());
+                why.extend(in symbol.as_slice());
+                return false;
+            }
+            if !bind_symbol(inout host, in symbol.as_slice(), base +% offset, inout why) {
+                return false;
+            }
+        }
+        return true;
+    }
+    why.extend(in "run: no checked assembly for ".as_bytes());
+    why.extend(in name);
+    false
+}
+
+fn unbind_assembly(inout host.{addresses, mappings, symbols}: HostState) eff [Ffi[RunHost]] {
+    if host.mappings.is_empty() {
+        return;
+    }
+    for i in 0..host.mappings.len() {
+        if let Option::Some(mapping) = host.mappings.try_get(i) {
+            release(in mapping);
+        }
+    }
+    host.mappings.clear();
+    host.symbols = strings_new();
+    host.addresses.clear();
+}
+
 // Resolve the entire selected set before executing even the first
 // instruction. A missing or conflicting later symbol must prevent calls
 // through earlier declarations too.
@@ -640,10 +744,6 @@ fn bind_libraries(inout host: HostState, in machine: M) -> ChunkSeq[u8] eff [Ffi
             why.extend(in "run: isolated(mpk) requires a native build".as_bytes());
             return why;
         }
-        if library_is_assembly(in machine, lib) {
-            why.extend(in "run: assembly functions require a native build".as_bytes());
-            return why;
-        }
     }
     for lib in 0..library_count(in machine) {
         let link = library_link_name(in machine, lib);
@@ -651,6 +751,13 @@ fn bind_libraries(inout host: HostState, in machine: M) -> ChunkSeq[u8] eff [Ffi
             continue;
         }
         let name = library_name(in machine, lib);
+        if library_is_assembly(in machine, lib) {
+            let symbols = library_symbols(in machine, lib);
+            if !bind_assembly(inout host, in name.as_slice(), in symbols.as_slice(), inout why) {
+                return why;
+            }
+            continue;
+        }
         let handle = match open_library(inout host, in link.as_slice()) {
             Result::Ok(h) => h,
             Result::Err(reason) => {
@@ -782,7 +889,7 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
             return why;
         }
     } else if !indirect {
-        // Assembly objects are linked by `vesper build` only.
+        // Unchecked static objects cannot be resolved through the loader.
         if library_is_static(in machine, call.lib) {
             why.extend(in "run: library ".as_bytes());
             why.extend(in lib_text.as_slice());
@@ -937,6 +1044,7 @@ impl HostState {
                 break;
             }
         }
+        unbind_assembly(inout self);
         let status = if machine.declined {
             RUN_DECLINED
         } else if machine.failed {

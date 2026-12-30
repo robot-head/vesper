@@ -14,7 +14,6 @@
 use @vesper/ignis-vulkan-device::cmem::{
     Block,
     addr,
-    block_new,
     flush,
     get32,
     get64,
@@ -22,6 +21,7 @@ use @vesper/ignis-vulkan-device::cmem::{
     put32,
     put64,
     release,
+    try_block_new,
 };
 use @vesper/ignis-vulkan-device::device::{Device, FLAG_SEMAPHORE_FD, has_flag};
 use @vesper/ignis-vulkan-device::error::{
@@ -29,6 +29,7 @@ use @vesper/ignis-vulkan-device::error::{
     Kind,
     VkError,
     check,
+    host_memory_error,
     internal_status,
     raise_error,
     status_ok,
@@ -200,7 +201,10 @@ fn made_failed(status: VkError) -> Made {
 fn sync_fd_exportable(in d: Device) -> bool eff [Ffi[IgnisWsi], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
-            let mut s = block_new(Chained::Bytes + ExternalSemaphoreProperties::Bytes);
+            let mut s = match try_block_new(Chained::Bytes + ExternalSemaphoreProperties::Bytes) {
+                Option::Some(block) => block,
+                Option::None => return false,
+            };
             put32(inout s, 0, Stype::ExternalSemaphoreInfo);
             put32(inout s, Chained::HandleTypes, HANDLE_SYNC_FD);
             put32(inout s, Chained::Bytes, Stype::ExternalSemaphoreProperties);
@@ -291,6 +295,7 @@ fn open_pipe() -> Pipe eff [Ffi[PulseSys]] {
 }
 
 // An immediately readable fd standing in for a signalled one, or -1.
+@allow(adhoc_sentinel_protocol, reason = "no descriptor, as poll reads one")
 fn ready_pipe() -> i32 eff [Ffi[PulseSys], Ffi[IgnisHost]] {
     let pipe = open_pipe();
     if !pipe.ok {
@@ -311,7 +316,10 @@ fn reclaim_native(in d: Device, fence: u64, semaphore: u64, timeout_ns: u64) -> 
     eff [Ffi[IgnisWsi], Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
-            let mut s = block_new(WORD_BYTES);
+            let mut s = match try_block_new(WORD_BYTES) {
+                Option::Some(block) => block,
+                Option::None => return host_memory_error(),
+            };
             put64(inout s, 0, fence);
             flush(in s);
             let rc = vkWaitForFences(d.device, 1, addr(in s, 0), VK_TRUE, timeout_ns);
@@ -391,6 +399,7 @@ fn submit_wait(inout s: Block, t: ExportTimeline, value: u64, made: Made)
 }
 
 // The `SYNC_FD` of the submitted signal, or -1 when it had already signalled.
+@allow(adhoc_sentinel_protocol, reason = "Vulkan's sync fd of a signalled semaphore")
 fn get_fd(in d: Device, inout s: Block, semaphore: u64) -> i32
     eff [Ffi[IgnisWsi], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let get = match load_vkGetSemaphoreFdKHR(d.device, in c_name("vkGetSemaphoreFdKHR")) {
@@ -419,7 +428,10 @@ fn native_export(in d: Device, t: ExportTimeline, value: u64) -> Made
     let mut submitted = false;
     let status = handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
-            let mut s = block_new(NativeBlock::Bytes);
+            let mut s = match try_block_new(NativeBlock::Bytes) {
+                Option::Some(block) => block,
+                Option::None => return made_failed(host_memory_error()),
+            };
             let status = handle Fail[VkError] in {
                 create_native_objects(in d, inout s, inout made);
                 submit_wait(inout s, t, value, made);
@@ -519,7 +531,10 @@ fn new_context(in d: Device, semaphore: u64, value: u64, ready: i32, cancel: i32
     eff [Ffi[LibC]] {
     handle Fail[RuntimeError] in {
         handle Fail[ArithOverflow] in {
-            let mut s = block_new(Bridge::Bytes);
+            let mut s = match try_block_new(Bridge::Bytes) {
+                Option::Some(block) => block,
+                Option::None => return 0,
+            };
             put_context(inout s, in d, semaphore, value, ready, cancel);
             flush(in s);
             s.base

@@ -24,7 +24,6 @@ use self::MAX_BOOLEAN_PARAMETERS;
 pub const TRAIT: Str = "Invariant";
 const PREDICATE: Str = "invariant";
 const TWO_VARIANTS: u64 = 2;
-const SCALAR: u64 = 18446744073709551615;
 const IR_CLEAN_WORDS: u64 = 2;
 const IR_PRODUCED: u64 = 1;
 const IR_DIAGNOSTIC_COUNT: u64 = 1;
@@ -56,7 +55,8 @@ copy struct Token {
     negated: bool,
     start: u64,
     end: u64,
-    field: u64,
+    // The predicate's slot this token reads; none for an operator.
+    field: Option[u64],
 }
 
 struct Layout {
@@ -69,7 +69,8 @@ struct Layout {
 
 copy struct Param {
     name: u32,
-    layout: u64,
+    // The invariant type's layout; none for a `bool`.
+    layout: Option[u64],
     base: u64,
     writable: bool,
 }
@@ -112,7 +113,7 @@ fn literal(inout buf: Text, in word: Str, source: Span) {
     append(inout buf, in word.as_bytes(), source);
 }
 
-fn start(in p: Parser) -> u64 {
+pub fn start(in p: Parser) -> u64 {
     w32(in p.tokens.start, p.pos)
 }
 
@@ -132,27 +133,27 @@ fn symbol(inout p: Parser, upper: bool) -> Option[u32] {
     Option::Some(n)
 }
 
-fn index(in names: Slice[u32], key: u32) -> u64 {
+fn index(in names: Slice[u32], key: u32) -> Option[u64] {
     for i in 0..names.len() {
         if names.try_get(i) == Option::Some(key) {
-            return i;
+            return Option::Some(i);
         }
     }
-    SCALAR
+    Option::None
 }
 
-fn lookup(in layouts: Slice[Layout], key: u32) -> u64 {
+fn lookup(in layouts: Slice[Layout], key: u32) -> Option[u64] {
     for i in 0..layouts.len() {
         match layouts.try_get(i) {
             Option::Some(v) => {
                 if v.name == key {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => {},
         }
     }
-    SCALAR
+    Option::None
 }
 
 fn record(
@@ -165,7 +166,7 @@ fn record(
         Option::Some(v) => v,
         Option::None => return false,
     };
-    if lookup(in layouts.as_slice(), name) != SCALAR || !take_word(inout p, in src, in "{") {
+    if lookup(in layouts.as_slice(), name).is_some() || !take_word(inout p, in src, in "{") {
         return false;
     }
     let mut fields = ChunkSeq::new[u32]();
@@ -174,7 +175,7 @@ fn record(
         let Option::Some(field) = symbol(inout p, enumeration) else {
             return false;
         };
-        if index(in fields.as_slice(), field) != SCALAR
+        if index(in fields.as_slice(), field).is_some()
             || fields.len() >= MAX_BOOLEAN_PARAMETERS
             || (!enumeration
                 && (!take_word(inout p, in src, in ":") || !take_word(inout p, in src, in "bool")))
@@ -218,13 +219,14 @@ fn comparison(inout p: Parser, in src: Slice[u8], in layout: Layout) -> Option[b
     if symbol(inout p, true) != Option::Some(layout.name) || !take_word(inout p, in src, in "::") {
         return Option::None;
     }
-    let v = match symbol(inout p, true) {
-        Option::Some(n) => index(in layout.fields.as_slice(), n),
+    let n = match symbol(inout p, true) {
+        Option::Some(n) => n,
         Option::None => return Option::None,
     };
-    if v == SCALAR {
-        return Option::None;
-    }
+    let v = match index(in layout.fields.as_slice(), n) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
     Option::Some(equal == (v == 0))
 }
 
@@ -284,7 +286,7 @@ fn predicate(inout p: Parser, in src: Slice[u8], inout layout: Layout, origin: u
                     Option::Some(v) => v,
                     Option::None => return false,
                 };
-                0
+                Option::Some(0)
             } else {
                 if !take_word(inout p, in src, in ".") {
                     return false;
@@ -294,13 +296,13 @@ fn predicate(inout p: Parser, in src: Slice[u8], inout layout: Layout, origin: u
                     Option::None => return false,
                 };
                 let i = index(in layout.fields.as_slice(), key);
-                if i == SCALAR {
+                if i.is_none() {
                     return false;
                 }
                 i
             }
         } else if implication(inout p) || logical(inout p, in src) {
-            SCALAR
+            Option::None
         } else {
             return false;
         };
@@ -325,16 +327,16 @@ fn emit_predicate(
 ) {
     literal(inout buf, in " ( ", at);
     for t in layout.predicate {
-        if t.field == SCALAR {
-            append(inout buf, in src[t.start..t.end], at);
-        } else {
+        if let Option::Some(field) = t.field {
             if t.negated {
                 literal(inout buf, in "!", at);
             }
             match base {
-                Option::Some(index) => scalar(inout buf, index +% t.field, at),
+                Option::Some(index) => scalar(inout buf, index +% field, at),
                 Option::None => literal(inout buf, in "result", at),
             }
+        } else {
+            append(inout buf, in src[t.start..t.end], at);
         }
         literal(inout buf, in " ", at);
     }
@@ -436,12 +438,19 @@ fn term(
             Option::Some(v) => v,
             Option::None => return false,
         };
-        match layouts.try_get(lookup(in layouts.as_slice(), name)) {
+        let slot = match lookup(in layouts.as_slice(), name) {
+            Option::Some(slot) => slot,
+            Option::None => return false,
+        };
+        match layouts.try_get(slot) {
             Option::Some(layout) => {
-                let n = index(in layout.fields.as_slice(), variant);
-                if !layout.enumeration || n == SCALAR {
+                if !layout.enumeration {
                     return false;
                 }
+                let n = match index(in layout.fields.as_slice(), variant) {
+                    Option::Some(n) => n,
+                    Option::None => return false,
+                };
                 let at = Span { start: first, end: p.last_end };
                 if n == 0 {
                     literal(inout buf, in "false ", at);
@@ -461,11 +470,9 @@ fn term(
         Option::Some(v) => v,
         Option::None => return false,
     };
-    if arg.layout == SCALAR {
-        scalar(inout buf, arg.base, Span { start: first, end: p.last_end });
-    } else {
+    if let Option::Some(slot) = arg.layout {
         let projection = take_word(inout p, in src, in ".");
-        match layouts.try_get(arg.layout) {
+        match layouts.try_get(slot) {
             Option::Some(layout) => {
                 if !projection && layout.enumeration {
                     let negated = if spec {
@@ -498,18 +505,21 @@ fn term(
                     if layout.enumeration {
                         return false;
                     }
-                    let field = match symbol(inout p, false) {
-                        Option::Some(n) => index(in layout.fields.as_slice(), n),
+                    let key = match symbol(inout p, false) {
+                        Option::Some(n) => n,
                         Option::None => return false,
                     };
-                    if field == SCALAR {
-                        return false;
-                    }
+                    let field = match index(in layout.fields.as_slice(), key) {
+                        Option::Some(field) => field,
+                        Option::None => return false,
+                    };
                     scalar(inout buf, arg.base +% field, Span { start: first, end: p.last_end });
                 }
             },
             Option::None => return false,
         }
+    } else {
+        scalar(inout buf, arg.base, Span { start: first, end: p.last_end });
     }
     literal(inout buf, in " ", Span { start: first, end: p.last_end });
     true
@@ -525,10 +535,14 @@ fn boundary(
     at: Span,
 ) {
     for arg in params {
-        if (only_writable && !arg.writable) || arg.layout == SCALAR {
+        if only_writable && !arg.writable {
             continue;
         }
-        match layouts.try_get(arg.layout) {
+        let slot = match arg.layout {
+            Option::Some(slot) => slot,
+            Option::None => continue,
+        };
+        match layouts.try_get(slot) {
             Option::Some(layout) => {
                 literal(inout buf, in clause, at);
                 emit_predicate(inout buf, in layout, Option::Some(arg.base), in src, at);
@@ -571,21 +585,19 @@ fn parse_formals(
             return false;
         }
         let layout = if take_word(inout p, in src, in "bool") {
-            SCALAR
+            Option::None
         } else {
             let t = match symbol(inout p, true) {
                 Option::Some(v) => lookup(in layouts.as_slice(), v),
                 Option::None => return false,
             };
-            if t == SCALAR {
+            if t.is_none() {
                 return false;
             }
             t
         };
-        let count = if layout == SCALAR {
-            1
-        } else {
-            match layouts.try_get(layout) {
+        let count = match layout {
+            Option::Some(slot) => match layouts.try_get(slot) {
                 Option::Some(v) => {
                     if v.predicate.is_empty() {
                         return false;
@@ -593,7 +605,8 @@ fn parse_formals(
                     width(in v)
                 },
                 Option::None => return false,
-            }
+            },
+            Option::None => 1,
         };
         params.push(Param { name, layout, base: arity, writable });
         parameters(inout buf, arity, count, writable, Span { start: first, end: p.last_end });
@@ -640,7 +653,11 @@ fn user_clauses(
             if post && spells(in p, in src, in "result") && result_layout != Option::None {
                 let begin = start(in p);
                 advance(inout p);
-                let compared = match layouts.try_get(result_layout.unwrap_or(SCALAR)) {
+                let slot = match result_layout {
+                    Option::Some(slot) => slot,
+                    Option::None => return false,
+                };
+                let compared = match layouts.try_get(slot) {
                     Option::Some(layout) => comparison(inout p, in src, in layout),
                     Option::None => return false,
                 };
@@ -748,7 +765,10 @@ fn routine(
                 Option::Some(v) => v,
                 Option::None => return bad,
             };
-            let slot = lookup(in layouts.as_slice(), name);
+            let slot = match lookup(in layouts.as_slice(), name) {
+                Option::Some(slot) => slot,
+                Option::None => return bad,
+            };
             match layouts.try_get(slot) {
                 Option::Some(layout) => {
                     if !layout.enumeration || layout.predicate.is_empty() {
@@ -846,7 +866,7 @@ fn routine(
             let local = MAX_BOOLEAN_PARAMETERS +% params.len();
             scalar(inout buf, local, span);
             literal(inout buf, in ":bool = ", span);
-            params.push(Param { name, layout: SCALAR, base: local, writable: mutable });
+            params.push(Param { name, layout: Option::None, base: local, writable: mutable });
             continue;
         }
         if take_word(inout p, in src, in "while") {
@@ -1011,7 +1031,10 @@ pub fn check(
             Option::Some(v) => v,
             Option::None => return bad,
         };
-        let i = lookup(in layouts.as_slice(), name);
+        let i = match lookup(in layouts.as_slice(), name) {
+            Option::Some(i) => i,
+            Option::None => return bad,
+        };
         let mut layout = Layout {
             enumeration: false,
             name,

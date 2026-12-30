@@ -1,0 +1,121 @@
+// The native compiler keeps resolved modules separate. Collect just the
+// declarations into a shared symbol table, then lower each referring module
+// against that same layout. A forward or cross-module reference works the
+// same way as a local one. No view state survives a module boundary.
+use @vesper/ast::{Ast, find_local_adt_node, none};
+use @vesper/ast::wire::{has_wire, lower_fields};
+use @vesper/ast::wire_views::ERROR_NAME;
+use @vesper/check-data::util::push_decimal;
+use @vesper/check-diagnostics::option_try_module;
+use @vesper/check-tensor-types::{TensorStage, elaborate_module, map_names};
+use @vesper/check-tensor-types::elaborate_ast::max_end;
+use @vesper/check-tensor-types::kinds::{cx_new, mark_blocks};
+use @vesper/check-tensor-types::state::{St, st_new};
+use @vesper/check-tensor-types::wire::{Layouts, check_wires, layouts_new};
+use @vesper/check-tensor-types::wire_views::{
+    Support,
+    no_support,
+    note_methods,
+    project,
+    support,
+    uses_views,
+};
+
+// A package can declare a wire layout only to pin an assembly layout.
+// Normalize its field types too, even if no Vesper code projects a view.
+// Rewrite scoped loans before the optimizer asks for expression types.
+// The optimizer can then process the same checked match as for a source ?.
+pub fn before_optimization(in source: Str, sink a: Ast) -> Option[Ast] {
+    if !has_wire(in a) {
+        return Option::Some(a);
+    }
+    match elaborate_module(in a) {
+        TensorStage::TensorLowered(lowered) => {
+            match option_try_module(in source, in lowered.ast) {
+                Option::Some(explicit) => Option::Some(explicit),
+                Option::None => Option::Some(lowered.ast),
+            }
+        },
+        TensorStage::NoTensors => Option::Some(a),
+        _ => Option::None,
+    }
+}
+
+pub struct PackageWires {
+    state: St,
+    layouts: Layouts,
+    needs: Support,
+}
+
+fn report(in s: St, inout err: ChunkSeq[u8]) -> bool {
+    if let Option::Some(code) = s.diag_codes.try_get(0) {
+        err.extend(in "E0".as_bytes());
+        push_decimal(inout err, widen_u64(code));
+        err.extend(in ": ".as_bytes());
+        let end = s.diag_msg_ends.try_get(0).unwrap_or(0);
+        err.extend(in s.diag_text[0..end]);
+        return false;
+    }
+    true
+}
+
+pub fn package_wires(in a: Ast, inout err: ChunkSeq[u8]) -> Option[PackageWires] {
+    let mut state = st_new();
+    map_names(inout state, in a);
+    let mut ctx = cx_new(inout state);
+    mark_blocks(in state, inout ctx, in a);
+    let mut layouts = layouts_new();
+    if !check_wires(inout state, inout ctx, in a, inout layouts) {
+        err.extend(in "E0767: invalid wire field type".as_bytes());
+        return Option::None;
+    }
+    if !report(in state, inout err) {
+        return Option::None;
+    }
+    Option::Some(PackageWires { state, layouts, needs: no_support() })
+}
+
+// Records what `a` decides for the whole package, before any module is lowered.
+pub fn note_package_methods(inout pkg.{layouts, state}: PackageWires, in a: Ast) {
+    note_methods(inout pkg.state, inout pkg.layouts, in a);
+}
+
+pub fn lower_package_wires(
+    inout pkg.{layouts, needs, state}: PackageWires,
+    inout a: Ast,
+    inout err: ChunkSeq[u8],
+) -> bool {
+    if !uses_views(in a) {
+        if has_wire(in a) {
+            lower_fields(inout a);
+        }
+        return true;
+    }
+    map_names(inout pkg.state, in a);
+    let lowered = project(inout pkg.state, in pkg.layouts, in a, inout pkg.needs);
+    if !report(in pkg.state, inout err) {
+        return false;
+    }
+    a = lowered.ast;
+    true
+}
+
+// Whether `a` declares the error a projection returns.
+pub fn declares_wire_error(in a: Ast) -> bool {
+    match a.names.lookup(in ERROR_NAME) {
+        Option::Some(name) => find_local_adt_node(in a, name.id()) != none(),
+        Option::None => false,
+    }
+}
+
+// Adds to `root` what the projections of the package call. A package whose
+// prelude declares their error (`declared`) takes no second declaration of it.
+pub fn wire_support(in pkg: PackageWires, inout root: Ast, declared: bool) {
+    let start = max_end(in root) +% 1;
+    let needs = Support {
+        read: pkg.needs.read,
+        write: pkg.needs.write,
+        error: pkg.needs.error && !declared,
+    };
+    support(inout root, needs, start);
+}

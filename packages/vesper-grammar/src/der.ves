@@ -32,7 +32,7 @@
 // Documents cross as six words per node: kind, start, content, end, next
 // (the index after the node's subtree) and depth.
 use self::{GErr, P2};
-use self::common::{add_or, fail, fail2, max, mul_or, none, pair, sb, shl, sw};
+use self::common::{add_or, fail, fail2, max, mul_or, pair, sb, shl, sw};
 use self::utf8::valid_up_to;
 
 // Ceilings `validate_limits` enforces (src/der.rs `MAX_BYTES`, `MAX_NODES`,
@@ -175,12 +175,11 @@ fn rec(in g: Slice[u64], id: u64) -> u64 {
     sw(in g, id +% 1)
 }
 
-// The schema tag of node `id`; `none()` is Any.
-fn stag(in sch: Slice[u64], id: u64) -> u64 {
-    if id == none() {
-        0
-    } else {
-        sw(in sch, rec(in sch, id))
+// The schema tag of node `id`; no node is Any.
+fn stag(in sch: Slice[u64], id: Option[u64]) -> u64 {
+    match id {
+        Option::None => 0,
+        Option::Some(node_id) => sw(in sch, rec(in sch, node_id)),
     }
 }
 
@@ -223,19 +222,32 @@ fn matches(kind: u64, stag: u64) -> bool {
     stag == 12
 }
 
-// The child schema of field `field` under schema `sid` (none() is Any).
-fn child_schema(in sch: Slice[u64], sid: u64, field: u64, at: u64) -> u64 eff [Fail[GErr]] {
+// The field count of sequence node `id`, 0 for Any.
+fn seq_len(in sch: Slice[u64], id: Option[u64]) -> u64 {
+    match id {
+        Option::None => 0,
+        Option::Some(node_id) => sw(in sch, rec(in sch, node_id) +% 1),
+    }
+}
+
+// The child schema of field `field` under schema `sid`; none is Any.
+fn child_schema(in sch: Slice[u64], sid: Option[u64], field: u64, at: u64) -> Option[u64]
+    eff [Fail[GErr]] {
+    let node_id = match sid {
+        Option::None => return Option::None,
+        Option::Some(node_id) => node_id,
+    };
     let t = stag(in sch, sid);
     if t == 10 {
-        let off = rec(in sch, sid);
+        let off = rec(in sch, node_id);
         if field >= sw(in sch, off +% 1) {
             fail(27, at);
         }
-        sw(in sch, (off +% 2) +% field)
+        Option::Some(sw(in sch, (off +% 2) +% field))
     } else if t == 11 || t == 12 {
-        sw(in sch, rec(in sch, sid) +% 1)
+        Option::Some(sw(in sch, rec(in sch, node_id) +% 1))
     } else {
-        none()
+        Option::None
     }
 }
 
@@ -493,7 +505,7 @@ fn parse_node(
     start: u64,
     end: u64,
     in sch: Slice[u64],
-    sid: u64,
+    sid: Option[u64],
     depth: u64,
     inout m: Meter,
     inout r#out: ChunkSeq[u64],
@@ -517,7 +529,7 @@ fn parse_node(
     if h.kind == 9 || h.kind == 10 {
         let mut pos = h.content;
         let mut field: u64 = 0;
-        let mut prev_start = none();
+        let mut prev_start: Option[u64] = Option::None;
         let mut prev_end: u64 = 0;
         loop {
             if pos >= h.finish {
@@ -535,20 +547,20 @@ fn parse_node(
                 inout r#out,
             );
             if h.kind == 10 {
-                if prev_start != none() {
-                    let units = add(prev_end -% prev_start, next -% pos);
+                if let Option::Some(before) = prev_start {
+                    let units = add(prev_end -% before, next -% pos);
                     charge(inout m, units);
-                    if less(in input, pos, next -% pos, prev_start, prev_end -% prev_start) {
+                    if less(in input, pos, next -% pos, before, prev_end -% before) {
                         fail(26, pos);
                     }
                 }
-                prev_start = pos;
+                prev_start = Option::Some(pos);
                 prev_end = next;
             }
             pos = next;
             field = field +% 1;
         }
-        if t == 10 && field != sw(in sch, rec(in sch, sid) +% 1) {
+        if t == 10 && field != seq_len(in sch, sid) {
             fail(27, pos);
         }
     } else {
@@ -568,7 +580,16 @@ pub fn parse_prefix(in input: Slice[u8], in sch: Slice[u64], in lim: Slice[u64])
     schema_check(in sch, inout m);
     let before = m.work;
     let mut r#out = ChunkSeq::new[u64]();
-    let consumed = parse_node(in input, 0, input.len(), in sch, 0, 1, inout m, inout r#out);
+    let consumed = parse_node(
+        in input,
+        0,
+        input.len(),
+        in sch,
+        Option::Some(0),
+        1,
+        inout m,
+        inout r#out,
+    );
     // Both deterministic passes of the Rust parser are admitted before it
     // allocates the records.
     let parse_work = m.work -% before;
@@ -631,7 +652,7 @@ fn measure(
     in arena: Slice[u8],
     in sch: Slice[u64],
     vid: u64,
-    sid: u64,
+    sid: Option[u64],
     depth: u64,
     inout m: Meter,
     inout sum: u64,
@@ -668,7 +689,7 @@ fn measure(
     } else if kind == 9 || kind == 10 {
         let n = vw(in vals, vid, 1);
         bound(n, m.max_nodes, 3);
-        if t == 10 && sw(in sch, rec(in sch, sid) +% 1) != n {
+        if t == 10 && seq_len(in sch, sid) != n {
             fail(27, 0);
         }
         let mut size: u64 = 0;
@@ -731,7 +752,7 @@ pub fn encoding_plan(
         in arena,
         in sch,
         0,
-        0,
+        Option::Some(0),
         1,
         inout m,
         inout intermediate,

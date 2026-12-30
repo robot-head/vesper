@@ -1,0 +1,573 @@
+// TiledSeq holds a stable descriptor. The hot block is an array of
+// cache-line-aligned tiles, the cold block an array of page-based rows.
+// Values crossing the boundary use the ordinary Wasm aggregate ABI.
+use @vesper/check-data::names::Names;
+use @vesper/check-data::types::Types;
+use @vesper/check-data::util::w;
+use @vesper/check-data::world::{FIELD_HOT, World, hot_elem_bytes};
+use @vesper/check-fip::layout::{layout_size, sizes_new};
+use @vesper/place-ir::codes::PoolKind;
+use @vesper/place-ir::tile_ops::{
+    COLUMN_ALIGN_BYTES,
+    SIDE_ALIGN_BYTES,
+    TL_COL_GET,
+    TL_COL_SET,
+    TL_GET,
+    TL_LEN,
+    TL_LOAD_TILE_VEC,
+    TL_NEW,
+    TL_PUSH,
+    TL_SET,
+    TL_TILE_ACTIVE_MASK,
+    TL_TILE_COUNT,
+    TL_WITH_CAPACITY,
+    TL_WITH_REGION,
+    TileLayout,
+    TileOp,
+    tile_op,
+    tile_shift,
+};
+use self::err::WErr;
+use self::lower::{
+    ABI_SLOT_BYTES,
+    L,
+    OP_END,
+    OP_I64_ADD,
+    OP_I64_AND,
+    OP_I64_DIV_U,
+    OP_I64_GE_U,
+    OP_I64_GT_U,
+    OP_I64_MUL,
+    OP_I64_NE,
+    OP_I64_SHL,
+    OP_I64_SHR_U,
+    OP_I64_SUB,
+    OP_IF,
+};
+use self::simd::{ALIGN_ANY, lane_load_op, lane_store_op};
+
+const NONE32: u32 = 4294967295;
+const LENGTH: u64 = 0;
+const CAPACITY: u64 = LENGTH + ABI_SLOT_BYTES;
+const HOT: u64 = CAPACITY + ABI_SLOT_BYTES;
+const COLD: u64 = HOT + ABI_SLOT_BYTES;
+const REGION: u64 = COLD + ABI_SLOT_BYTES;
+const CHARGED_ROWS: u64 = REGION + ABI_SLOT_BYTES;
+const DESCRIPTOR_BYTES: u64 = CHARGED_ROWS + ABI_SLOT_BYTES;
+const VALUE_ARGUMENT: u64 = 2;
+const TRUE_BYTE: i64 = 255;
+
+pub copy struct TileColumn {
+    hot: bool,
+    offset: u64,
+    bytes: u64,
+    ty: u32,
+}
+
+pub struct TilePlan {
+    layout: TileLayout,
+    columns: ChunkSeq[TileColumn],
+    selected: u64,
+}
+
+// Only hot scalar lanes are packed. Each cold cell holds an ordinary ABI
+// value at the start of the space reserved for the field's logical layout.
+pub fn tile_plan(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    op: TileOp,
+) -> Option[TilePlan] {
+    let id = world.lookup(op.adt);
+    if id == NONE32 {
+        return Option::None;
+    }
+    let adt = world.adt(id);
+    if adt.tile <= 1 || adt.vn == 0 {
+        return Option::None;
+    }
+    let width = w(adt.tile -% 1);
+    let variant = world.variant(w(adt.va));
+    let mut layout = TileLayout { width, hot_bytes: 0, cold_bytes: 0 };
+    let mut columns = ChunkSeq::new[TileColumn]();
+    let mut selected = w(variant.fc);
+    let mut sizes = sizes_new();
+    for i in 0..w(variant.fc) {
+        let field = world.field(w(variant.fa) +% i);
+        let hot = field.temperature == FIELD_HOT;
+        let bytes = if hot {
+            let size = hot_elem_bytes(in types, world.k, field.ty);
+            if size == 0 {
+                return Option::None;
+            }
+            size
+        } else {
+            let Option::Some(size) = layout_size(
+                inout sizes,
+                inout types,
+                in names,
+                in world,
+                field.ty,
+            ) else {
+                return Option::None;
+            };
+            size
+        };
+        let offset = layout.column(hot, bytes);
+        columns.push(TileColumn { hot, offset, bytes, ty: field.ty });
+        if op.column == field.name {
+            selected = i;
+        }
+    }
+    Option::Some(TilePlan { layout, columns, selected })
+}
+
+impl L {
+    fn tile_count_local(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.locals, cur_fn.param_count},
+        len: u32,
+        width: u64,
+    ) -> u32 {
+        let count = self.local();
+        self.cur_fn.code.get(len);
+        self.cur_fn.code.u64_const(width -% 1);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.u64_const(w(tile_shift(width)));
+        self.cur_fn.code.op(OP_I64_SHR_U);
+        self.cur_fn.code.set(count);
+        count
+    }
+
+    fn tile_bounds(inout self.{cur_fn.code.bytes, cur_fn.code.count}, index: u32, len: u32) {
+        self.cur_fn.code.get(index);
+        self.cur_fn.code.get(len);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.trap_if();
+    }
+
+    // Check the multiplication and alignment padding before either can
+    // wrap, including before narrowing a memory32 address.
+    fn tile_size(
+        inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        rows: u32,
+        stride: u64,
+        padding: u64,
+    ) -> u32 {
+        let limit = self.cur_fn.code.view_addr_mask() -% padding;
+        self.cur_fn.code.get(rows);
+        self.cur_fn.code.u64_const(limit);
+        self.cur_fn.code.u64_const(stride);
+        self.cur_fn.code.op(OP_I64_DIV_U);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.trap_if();
+        let size = self.local();
+        self.cur_fn.code.get(rows);
+        self.cur_fn.code.u64_const(stride);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.set(size);
+        size
+    }
+
+    // Capacities are rounded to complete tiles. A growth copies the old
+    // block intact and clears every new hot lane, including tail padding.
+    fn grow_tile_block(
+        inout self.{alloc, cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        desc: u32,
+        field: u64,
+        old: u32,
+        count: u32,
+        stride: u64,
+        align: u64,
+    ) {
+        if stride == 0 {
+            return;
+        }
+        let mask = align -% 1;
+        let size = self.tile_size(count, stride, mask);
+        let block = self.local();
+        self.cur_fn.code.get(size);
+        self.cur_fn.code.u64_const(mask);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.call(self.alloc);
+        self.cur_fn.code.u64_const(mask);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.u64_const(~mask);
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.set(block);
+        let used = self.local();
+        self.cur_fn.code.get(old);
+        self.cur_fn.code.u64_const(stride);
+        self.cur_fn.code.op(OP_I64_MUL);
+        self.cur_fn.code.set(used);
+        self.cur_fn.code.get(block);
+        self.cur_fn.code.addr();
+        self.load(desc, field);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.get(used);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.memory_copy();
+        if field == HOT {
+            self.cur_fn.code.get(block);
+            self.cur_fn.code.get(used);
+            self.cur_fn.code.op(OP_I64_ADD);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.i32_const(0);
+            self.cur_fn.code.get(size);
+            self.cur_fn.code.get(used);
+            self.cur_fn.code.op(OP_I64_SUB);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.memory_fill();
+        }
+        self.store(desc, field, block);
+    }
+
+    fn reserve_tiles(
+        inout self.{alloc, cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        desc: u32,
+        need: u32,
+        layout: TileLayout,
+        double: bool,
+    ) {
+        let old = self.region_field(desc, CAPACITY);
+        self.cur_fn.code.get(need);
+        self.cur_fn.code.get(old);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
+        let wanted = self.local();
+        self.cur_fn.code.get(need);
+        self.cur_fn.code.set(wanted);
+        if double {
+            self.cur_fn.code.get(old);
+            self.cur_fn.code.i64_const(0);
+            self.cur_fn.code.op(OP_I64_NE);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.get(old);
+            self.cur_fn.code.i64_const(1);
+            self.cur_fn.code.op(OP_I64_SHL);
+            self.cur_fn.code.set(wanted);
+            self.cur_fn.code.op(OP_END);
+        }
+        // Guard the ceiling addition even for a type with no hot fields.
+        let limit = self.cur_fn.code.view_addr_mask();
+        self.cur_fn.code.get(wanted);
+        self.cur_fn.code.u64_const(limit);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.trap_if();
+        let tiles = self.tile_count_local(wanted, layout.width);
+        let prior = self.tile_count_local(old, layout.width);
+        let cap = self.local();
+        self.cur_fn.code.get(tiles);
+        self.cur_fn.code.u64_const(w(tile_shift(layout.width)));
+        self.cur_fn.code.op(OP_I64_SHL);
+        self.cur_fn.code.set(cap);
+        self.grow_tile_block(desc, HOT, prior, tiles, layout.hot_bytes, COLUMN_ALIGN_BYTES);
+        self.grow_tile_block(desc, COLD, old, cap, layout.cold_bytes, SIDE_ALIGN_BYTES);
+        self.store(desc, CAPACITY, cap);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn pay_for_rows(
+        inout self.{
+            alloc,
+            cur_fn.code,
+            cur_fn.inline_heap,
+            cur_fn.locals,
+            cur_fn.param_count,
+            region_free
+        },
+        desc: u32,
+        need: u32,
+        layout: TileLayout,
+    ) {
+        if self.region_free == NONE32 {
+            return;
+        }
+        let state = self.region_field(desc, REGION);
+        self.cur_fn.code.get(state);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.op(OP_I64_NE);
+        self.cur_fn.code.open(OP_IF);
+        let paid = self.region_field(desc, CHARGED_ROWS);
+        self.cur_fn.code.get(need);
+        self.cur_fn.code.get(paid);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
+        let extra = self.local();
+        self.cur_fn.code.get(need);
+        self.cur_fn.code.get(paid);
+        self.cur_fn.code.op(OP_I64_SUB);
+        self.cur_fn.code.set(extra);
+        let size = self.tile_size(extra, layout.row_charge(), ABI_SLOT_BYTES -% 1);
+        self.charge_tiled_region(state, size);
+        self.store(desc, CHARGED_ROWS, need);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+    }
+
+    fn new_tiles(inout self, operands: u64, op: TileOp, layout: TileLayout) -> u32
+        eff [Fail[WErr]] {
+        let desc = self.alloc_block(DESCRIPTOR_BYTES);
+        let zero = self.region_word(0);
+        self.store(desc, LENGTH, zero);
+        self.store(desc, CAPACITY, zero);
+        self.store(desc, HOT, zero);
+        self.store(desc, COLD, zero);
+        self.store(desc, CHARGED_ROWS, zero);
+        let state = if op.kind == TL_WITH_REGION {
+            self.active_region_state(op.region)
+        } else {
+            zero
+        };
+        if state == NONE32 {
+            self.refuse_unknown_operation();
+            return zero;
+        }
+        self.store(desc, REGION, state);
+        if op.kind != TL_NEW {
+            let capacity = self.seq_val(operands, 0);
+            if op.kind == TL_WITH_REGION {
+                self.pay_for_rows(desc, capacity, layout);
+            }
+            self.reserve_tiles(desc, capacity, layout, false);
+        }
+        desc
+    }
+
+    // Address of a lane (or the first lane of a vector read). No cold
+    // pointer is loaded along the path for a hot column.
+    fn tile_address(
+        inout self.{cur_fn.code, cur_fn.locals, cur_fn.param_count},
+        desc: u32,
+        layout: TileLayout,
+        column: TileColumn,
+        index: u32,
+        vector: bool,
+    ) -> u32 {
+        let address = self.local();
+        if column.hot {
+            self.load(desc, HOT);
+            self.cur_fn.code.get(index);
+            if !vector {
+                self.cur_fn.code.u64_const(w(tile_shift(layout.width)));
+                self.cur_fn.code.op(OP_I64_SHR_U);
+            }
+            self.cur_fn.code.u64_const(layout.hot_bytes);
+            self.cur_fn.code.op(OP_I64_MUL);
+            self.cur_fn.code.op(OP_I64_ADD);
+            if !vector {
+                self.cur_fn.code.get(index);
+                self.cur_fn.code.u64_const(layout.width -% 1);
+                self.cur_fn.code.op(OP_I64_AND);
+                self.cur_fn.code.u64_const(column.bytes);
+                self.cur_fn.code.op(OP_I64_MUL);
+                self.cur_fn.code.op(OP_I64_ADD);
+            }
+        } else {
+            self.load(desc, COLD);
+            self.cur_fn.code.get(index);
+            self.cur_fn.code.u64_const(layout.cold_bytes);
+            self.cur_fn.code.op(OP_I64_MUL);
+            self.cur_fn.code.op(OP_I64_ADD);
+        }
+        self.cur_fn.code.u64_const(column.offset);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(address);
+        address
+    }
+
+    fn read_tile_cell(inout self, address: u32, column: TileColumn) -> u32 eff [Fail[WErr]] {
+        if !column.hot {
+            let value = self.region_field(address, 0);
+            return self.region_snapshot(value, column.ty);
+        }
+        let value = self.local();
+        self.cur_fn.code.get(address);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.mem(lane_load_op(column.bytes), ALIGN_ANY, 0);
+        self.cur_fn.code.set(value);
+        value
+    }
+
+    fn write_tile_cell(inout self.{cur_fn.code}, address: u32, column: TileColumn, value: u32) {
+        if !column.hot {
+            self.store(address, 0, value);
+            return;
+        }
+        self.cur_fn.code.get(address);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.mem(lane_store_op(column.bytes), ALIGN_ANY, 0);
+    }
+
+    fn tile_vector(
+        inout self,
+        desc: u32,
+        len: u32,
+        index: u32,
+        layout: TileLayout,
+        column: TileColumn,
+        mask: bool,
+    ) -> u32 eff [Fail[WErr]] {
+        if !column.hot {
+            self.refuse_unknown_operation();
+        }
+        let count = self.tile_count_local(len, layout.width);
+        self.tile_bounds(index, count);
+        let bytes = layout.width *% column.bytes;
+        let block = self.alloc_block(bytes);
+        if mask {
+            // A true mask lane has all its bits set, also for multi-byte
+            // elements. Clear the inactive suffix independent of its data.
+            let active = self.local();
+            self.cur_fn.code.get(len);
+            self.cur_fn.code.get(index);
+            self.cur_fn.code.u64_const(w(tile_shift(layout.width)));
+            self.cur_fn.code.op(OP_I64_SHL);
+            self.cur_fn.code.op(OP_I64_SUB);
+            self.cur_fn.code.tee(active);
+            self.cur_fn.code.u64_const(layout.width);
+            self.cur_fn.code.op(OP_I64_GT_U);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.u64_const(layout.width);
+            self.cur_fn.code.set(active);
+            self.cur_fn.code.op(OP_END);
+            self.cur_fn.code.get(block);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.i32_const(0);
+            self.cur_fn.code.u64_const(bytes);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.memory_fill();
+            self.cur_fn.code.get(block);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.i32_const(TRUE_BYTE);
+            self.cur_fn.code.get(active);
+            self.cur_fn.code.u64_const(column.bytes);
+            self.cur_fn.code.op(OP_I64_MUL);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.memory_fill();
+        } else {
+            // Copy the packed column, so later writes cannot mutate the Vec.
+            let source = self.tile_address(desc, layout, column, index, true);
+            self.cur_fn.code.get(block);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.get(source);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.u64_const(bytes);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.memory_copy();
+        }
+        block
+    }
+
+    fn tile_cells(inout self, operands: u64, desc: u32, kind: u64, in plan: TilePlan) -> u32
+        eff [Fail[WErr]] {
+        let len = self.region_field(desc, LENGTH);
+        let index = if kind == TL_PUSH {
+            len
+        } else {
+            self.seq_val(operands, 1)
+        };
+        let layout = plan.layout;
+        if kind == TL_LOAD_TILE_VEC || kind == TL_TILE_ACTIVE_MASK {
+            let Option::Some(column) = plan.columns.try_get(plan.selected) else {
+                self.refuse_unknown_operation();
+                return NONE32;
+            };
+            return self.tile_vector(desc, len, index, layout, column, kind == TL_TILE_ACTIVE_MASK);
+        }
+        if kind == TL_PUSH {
+            let next = self.local();
+            self.cur_fn.code.get(len);
+            self.cur_fn.code.i64_const(1);
+            self.cur_fn.code.op(OP_I64_ADD);
+            self.cur_fn.code.set(next);
+            self.pay_for_rows(desc, next, layout);
+            self.reserve_tiles(desc, next, layout, true);
+            self.store(desc, LENGTH, next);
+        } else {
+            self.tile_bounds(index, len);
+        }
+        if kind == TL_COL_GET || kind == TL_COL_SET {
+            let Option::Some(column) = plan.columns.try_get(plan.selected) else {
+                self.refuse_unknown_operation();
+                return NONE32;
+            };
+            let address = self.tile_address(desc, layout, column, index, false);
+            if kind == TL_COL_GET {
+                return self.read_tile_cell(address, column);
+            }
+            let value = self.seq_val(operands, VALUE_ARGUMENT);
+            self.write_tile_cell(address, column, value);
+            return self.region_word(0);
+        }
+        let row = if kind == TL_GET {
+            self.alloc_block(ABI_SLOT_BYTES *% plan.columns.len())
+        } else if kind == TL_PUSH {
+            self.seq_val(operands, 1)
+        } else if kind == TL_SET {
+            self.seq_val(operands, VALUE_ARGUMENT)
+        } else {
+            self.refuse_unknown_operation();
+            return NONE32;
+        };
+        for i in 0..plan.columns.len() {
+            let Option::Some(column) = plan.columns.try_get(i) else {
+                self.refuse_unknown_operation();
+                return NONE32;
+            };
+            let address = self.tile_address(desc, layout, column, index, false);
+            let offset = i *% ABI_SLOT_BYTES;
+            if kind == TL_GET {
+                let value = self.read_tile_cell(address, column);
+                self.store(row, offset, value);
+            } else {
+                let value = self.region_field(row, offset);
+                self.write_tile_cell(address, column, value);
+            }
+        }
+        if kind == TL_GET {
+            row
+        } else {
+            self.region_word(0)
+        }
+    }
+
+    pub fn tiled(inout self, operands: u64, dest_val: u64) eff [Fail[WErr]] {
+        let pool = self.ctx.ir.program.pool_row(self.ctx.ir.word(operands));
+        if pool.kind != PoolKind::MakeTiled {
+            self.refuse_unknown_operation();
+            return;
+        }
+        let op = tile_op(in self.ctx.names, pool.label);
+        if op.kind == TL_LEN || op.kind == TL_TILE_COUNT {
+            let desc = self.seq_val(operands, 0);
+            let len = self.region_field(desc, LENGTH);
+            let result = if op.kind == TL_LEN {
+                len
+            } else {
+                self.tile_count_local(len, op.width)
+            };
+            self.set_value(dest_val, result);
+            return;
+        }
+        let Option::Some(plan) = tile_plan(
+            inout self.ctx.types,
+            in self.ctx.names,
+            in self.ctx.world,
+            op,
+        ) else {
+            self.refuse_unknown_operation();
+            return;
+        };
+        let result = if op.kind == TL_NEW
+            || op.kind == TL_WITH_CAPACITY
+            || op.kind == TL_WITH_REGION
+        {
+            self.new_tiles(operands, op, plan.layout)
+        } else {
+            let desc = self.seq_val(operands, 0);
+            self.tile_cells(operands, desc, op.kind, in plan)
+        };
+        self.set_value(dest_val, result);
+    }
+}

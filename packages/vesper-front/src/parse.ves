@@ -137,6 +137,7 @@ use self::kinds::{
     kind_name,
 };
 use self::lex::{
+    follows_operand,
     lex,
     max_diagnostics,
     multiline_layout,
@@ -508,6 +509,9 @@ fn start_node_at(inout p.{ev}: P, at: u64, kind: u32) {
     }
     p.ev.try_set(at, Event::NodeStartBase +% kind);
 }
+
+// The levels `binary_operand`, `postfix` and `primary` count on the way to an operand.
+const OPERAND_PARSER_DEPTH: u64 = 3;
 
 fn enter(inout p: P) -> bool {
     if p.halted {
@@ -977,7 +981,7 @@ fn reserved_word(k: u8) -> bool {
 // `eff` opens an effect row only after a signature and as the `e: eff` bound.
 // `copy` and `affine` are modes in qualifier positions. `effect` starts an item,
 // and `handle` starts a handler before its effect or label.
-fn contextual_name(k: u8) -> bool {
+pub fn contextual_name(k: u8) -> bool {
     k == k_state()
         || k == k_reap()
         || k == k_escrow()
@@ -1647,6 +1651,7 @@ fn import_root(in p: P, n: u64) -> bool {
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
+        || (at_word(in p, 1, w_wire()) && nth(in p, 2) == k_struct())
         || at_quotient(in p, 1)
         || at_ghost_decl(in p, 1)
         || at_ghost_fn(in p, 1)
@@ -3052,7 +3057,7 @@ pub fn bracket_type_at(in t: Tokens, start: u64, end: u64) -> BracketType {
 fn max_array_length() -> u64 { 65536 }
 
 // `Parser::array_length`: the integer literal `N` of `[T; N]` and
-// `[x; N]`, 0 after an error.
+// `[x; N]` where the length is not a name, 0 after an error.
 fn array_length(inout p: P) -> u64 {
     if !at(in p, k_int()) {
         err(inout p, in "expected an integer literal array length");
@@ -3328,6 +3333,11 @@ fn ty_inner(inout p: P) -> u8 {
 
 fn dimension(inout p: P) {
     dimension_factor(inout p);
+    dimension_product(inout p);
+}
+
+// The further `* factor`s of a dimension product.
+fn dimension_product(inout p: P) {
     loop {
         if !eat(inout p, k_star()) {
             return;
@@ -3527,23 +3537,27 @@ fn trait_decl(inout p: P) {
         if at_word(in p, 0, w_type()) {
             bump(inout p);
             upper(inout p);
+            // An associated type declares a usage bound alone.
             if eat(inout p, k_colon()) {
-                loop {
-                    if at_word(in p, 0, w_mod()) {
+                if at_word(in p, 0, w_mod()) {
+                    bump(inout p);
+                }
+                // `migrate` reads an older `mod` bound on another axis, such as `mod lifo`.
+                let axis = !is_mode_kind(kind(in p))
+                    && mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0)) != 0;
+                if axis {
+                    trivia(inout p);
+                    start_node(inout p, NodeKind::GenericModeAxis);
+                    bump(inout p);
+                    finish_node(inout p);
+                }
+                if !axis && !mode(inout p) || at(in p, k_plus()) {
+                    err(
+                        inout p,
+                        in "an associated type declares one usage bound, as in `type Out: copy`",
+                    );
+                    while !at(in p, k_semi()) && !at(in p, k_r_brace()) && !at(in p, k_eof()) {
                         bump(inout p);
-                    }
-                    if !is_mode_kind(kind(in p))
-                        && mode_axis_bit_at(in p.src.as_slice(), in p.t, idx(in p, 0)) != 0
-                    {
-                        trivia(inout p);
-                        start_node(inout p, NodeKind::GenericModeAxis);
-                        bump(inout p);
-                        finish_node(inout p);
-                    } else if !mode(inout p) {
-                        err(inout p, in "expected modal bound");
-                    }
-                    if !eat(inout p, k_plus()) {
-                        break;
                     }
                 }
             }
@@ -3668,8 +3682,10 @@ fn type_args_inner(inout p: P) {
             eat(inout p, k_at());
             bump(inout p);
             finish_node(inout p);
+            dimension_product(inout p);
         } else {
             let shape = ty(inout p);
+            dimension_product(inout p);
             if eat(inout p, k_pipe()) {
                 lower(inout p);
                 row_var_pipe_tail(inout p);
@@ -3734,6 +3750,12 @@ fn capability_item(inout p: P, public: bool) {
 }
 
 fn effect_row(inout p: P) {
+    effect_row_body(inout p, false);
+}
+
+// A sugar's closed `emits` ceiling permits named alternatives such as
+// Fail | Cancel. In ordinary effect rows a pipe still starts a row tail.
+fn effect_row_body(inout p: P, alternatives: bool) {
     let mut tail = false;
     expect(inout p, k_l_bracket());
     loop {
@@ -3785,6 +3807,10 @@ fn effect_row(inout p: P) {
             }
             finish_node(inout p);
         }
+        if alternatives && at(in p, k_pipe()) && nth(in p, 1) == k_upper() {
+            bump(inout p);
+            continue;
+        }
         if !eat(inout p, k_comma()) && !at(in p, k_pipe()) {
             break;
         }
@@ -3806,7 +3832,13 @@ fn block(inout p: P) -> Ex {
         start_node(inout p, NodeKind::LintBlock);
         while lint_attr(inout p) {}
     }
+    let outer_let_else = p.before_let_else;
+    p.before_let_else = false;
+    let outer_struct = p.no_struct;
+    p.no_struct = false;
     let e = block_inner(inout p);
+    p.before_let_else = outer_let_else;
+    p.no_struct = outer_struct;
     if annotated {
         finish_node(inout p);
     }
@@ -3865,7 +3897,32 @@ fn block_inner(inout p: P) -> Ex {
             }
             let mark = p.binds.len();
             let named = at(in p, k_lower()) && nth(in p, 1) == k_colon();
-            pattern(inout p);
+            let binding = named || at(in p, k_lower()) && nth(in p, 1) == k_eq();
+            let split = at(in p, k_l_paren())
+                && (nth(in p, 1) == k_inout() || nth(in p, 1) == k_in());
+            if split {
+                // A wire split lends the header and the disjoint remainder.
+                // These modes are specific to this binding, not general
+                // modifiers on a pattern (in particular, not on a match).
+                start_node(inout p, NodeKind::Pattern);
+                bump(inout p);
+                if !eat(inout p, k_inout()) {
+                    expect(inout p, k_in());
+                }
+                pattern(inout p);
+                expect(inout p, k_comma());
+                if !eat(inout p, k_inout()) {
+                    expect(inout p, k_in());
+                }
+                pattern(inout p);
+                expect(inout p, k_r_paren());
+                finish_node(inout p);
+                if mutable || ghost_binding {
+                    err(inout p, in "a wire split declares its own binding modes");
+                }
+            } else {
+                pattern(inout p);
+            }
             let annotated = if eat(inout p, k_colon()) {
                 ty(inout p) != t_infer()
             } else {
@@ -3881,7 +3938,15 @@ fn block_inner(inout p: P) -> Ex {
                 (1u32 +% 1)
             } else {
                 expect(inout p, k_eq());
-                expr(inout p).h
+                let outer_let_else = p.before_let_else;
+                p.before_let_else = p.surface && !binding;
+                let start = p.pos;
+                let value = expr(inout p).h;
+                p.before_let_else = outer_let_else;
+                if split && !wire_split_initializer(in p, start) {
+                    err(inout p, in "expected a split_wire_mut[W]()? initializer");
+                }
+                value
             };
             if ghost_binding {
                 value_h = value_h +% 1;
@@ -3902,6 +3967,7 @@ fn block_inner(inout p: P) -> Ex {
         } else {
             let diags = p.d.code.len();
             let scoped_model = scoped_model_starts(in p);
+            p.statement_head = true;
             let e = expr(inout p);
             h = hmax(h, e.h);
             if eat(inout p, k_semi()) {
@@ -4023,7 +4089,7 @@ fn expr(inout p: P) -> Ex {
     record(inout p, e)
 }
 
-fn jump_end(k: u8) -> bool {
+pub fn jump_end(k: u8) -> bool {
     k == k_semi()
         || k == k_r_brace()
         || k == k_r_paren()
@@ -4037,6 +4103,8 @@ fn expr_inner(inout p: P) -> Ex {
     let cur = idx(in p, 0);
     let k = tk(in p, cur);
     let w = if k == k_lower() { tword(in p, cur) } else { 0 };
+    let statement = p.statement_head;
+    p.statement_head = false;
     let e = if k == k_handle() && handle_starts(in p) {
         let saved = p.in_generator;
         p.in_generator = false;
@@ -4056,9 +4124,9 @@ fn expr_inner(inout p: P) -> Ex {
         && (nth(in p, 2) == k_l_brace() || nth(in p, 2) == k_l_paren())
     {
         region(inout p)
-    } else if k == k_match() {
+    } else if k == k_match() && statement {
         match_expr(inout p)
-    } else if k == k_if() {
+    } else if k == k_if() && statement {
         if_expr(inout p)
     } else if w == w_loop() && nth(in p, 1) == k_l_brace() {
         loop_expr(inout p)
@@ -4091,7 +4159,7 @@ fn scoped_model_starts(in p: P) -> bool {
     at(in p, k_with()) && at_word(in p, 1, w_model())
 }
 
-fn yield_operand_after_binding(k: u8) -> bool {
+pub fn yield_operand_after_binding(k: u8) -> bool {
     k == k_lower()
         || k == k_upper()
         || k == k_self_kw()
@@ -4234,16 +4302,19 @@ fn loop_measure(inout p: P) {
     finish_node(inout p);
 }
 
+// Both the parser and Chroma recognize a loop by the start of its pattern.
+pub fn for_pattern_start(k: u8) -> bool {
+    k == k_lower()
+        || k == k_upper()
+        || k == k_l_paren()
+        || k == k_int()
+        || k == k_true()
+        || k == k_false()
+        || contextual_name(k)
+}
+
 fn for_header(in p: P, cur: u64) -> bool {
-    let n = nth(in p, 1);
-    !bound(in p, tsym(in p, cur))
-        && (n == k_lower()
-            || n == k_upper()
-            || n == k_l_paren()
-            || n == k_int()
-            || n == k_true()
-            || n == k_false()
-            || contextual_name(n))
+    !bound(in p, tsym(in p, cur)) && for_pattern_start(nth(in p, 1))
 }
 
 fn for_expr(inout p: P) -> Ex {
@@ -4255,7 +4326,7 @@ fn for_expr(inout p: P) -> Ex {
     if eat(inout p, k_inout()) {
         let old = p.no_struct;
         p.no_struct = true;
-        let place = postfix(inout p, false);
+        let place = place_operand(inout p);
         p.no_struct = old;
         if place.k != x_name() && (place.k != x_field() || place.path == 0) {
             generator_diagnostic(
@@ -4390,6 +4461,58 @@ fn writable_box_arm(in p: P) -> bool {
         && nth(in p, 2) == k_inout()
 }
 
+fn opens(k: u8) -> bool {
+    k == k_l_paren() || k == k_l_bracket() || k == k_l_brace()
+}
+
+fn closes(k: u8) -> bool {
+    k == k_r_paren() || k == k_r_bracket() || k == k_r_brace()
+}
+
+// Whether a match arm whose body starts with the `{` at token `open` ends at
+// its `}`: the next token could continue the block as `-`, `(` or `[`, and the
+// text from there reads as the next arm, with a `=>` before any `,` or `}`.
+pub fn block_arm_ends(in t: Tokens, open: u64, end: u64) -> bool {
+    let mut depth: u64 = 0;
+    let mut after = false;
+    let mut first = false;
+    for i in open..end {
+        let k = match t.kind.try_get(i) {
+            Option::Some(kind) => kind,
+            Option::None => return false,
+        };
+        if trivia_kind(k) {
+            continue;
+        }
+        if first {
+            if k != k_minus() && k != k_l_paren() && k != k_l_bracket() {
+                return false;
+            }
+            first = false;
+        }
+        if k == k_eof() {
+            return false;
+        }
+        if opens(k) {
+            depth = inc(depth);
+        } else if closes(k) {
+            if depth == 0 {
+                return false;
+            }
+            depth = depth -% 1;
+            if depth == 0 && !after {
+                after = true;
+                first = true;
+            }
+        } else if after && depth == 0 && k == k_fat_arrow() {
+            return true;
+        } else if after && depth == 0 && k == k_comma() {
+            return false;
+        }
+    }
+    false
+}
+
 fn match_expr(inout p: P) -> Ex {
     let start = cur_start(in p);
     expect(inout p, k_match());
@@ -4398,6 +4521,8 @@ fn match_expr(inout p: P) -> Ex {
     let value = restricted(inout p);
     let mut h = value.h;
     expect(inout p, k_l_brace());
+    let outer_struct = p.no_struct;
+    p.no_struct = false;
     let mut has_payload_write = false;
     let mut has_other_binding = false;
     loop {
@@ -4425,7 +4550,14 @@ fn match_expr(inout p: P) -> Ex {
             h = hmax(h, guard.h);
         }
         expect(inout p, k_fat_arrow());
-        let body = expr(inout p);
+        let body = if at(in p, k_l_brace()) && block_arm_ends(in p.t, idx(in p, 0), p.ntok) {
+            start_node(inout p, NodeKind::Expr);
+            let block_value = block(inout p);
+            finish_node(inout p);
+            block_value
+        } else {
+            expr(inout p)
+        };
         vals_restore(inout p, outer);
         h = hmax(h, body.h);
         let block_body = body.k == x_block();
@@ -4434,6 +4566,7 @@ fn match_expr(inout p: P) -> Ex {
             break;
         }
     }
+    p.no_struct = outer_struct;
     expect(inout p, k_r_brace());
     ex(x_match(), start, last_end(in p), h)
 }
@@ -4921,6 +5054,18 @@ fn binary_inner(inout p: P, min: u64, pipe: bool) -> Ex {
     lhs
 }
 
+// A place that `postfix` reads alone counts the level of `binary_operand` too, so
+// every route to `primary_inner` has counted `OPERAND_PARSER_DEPTH` levels.
+fn place_operand(inout p: P) -> Ex {
+    let previous = p.depth;
+    if !enter(inout p) {
+        return placeholder(in p);
+    }
+    let e = postfix(inout p, false);
+    p.depth = previous;
+    e
+}
+
 fn postfix(inout p: P, pipe: bool) -> Ex {
     let previous = p.depth;
     if !enter(inout p) {
@@ -4958,10 +5103,54 @@ pub fn bracket_member_at(in t: Tokens, start: u64, end: u64) -> bool {
     false
 }
 
+// Whether the brackets that open at token `start` are followed by what takes
+// generic arguments: a call, a member, or with `literal` a struct literal.
+// Unclosed brackets count, so that the generic list reports them.
+fn bracket_use_at(in t: Tokens, start: u64, end: u64, literal: bool) -> bool {
+    let mut depth: u64 = 0;
+    let mut closed = false;
+    for i in start..end {
+        let k = match t.kind.try_get(i) {
+            Option::Some(kind) => kind,
+            Option::None => k_eof(),
+        };
+        if trivia_kind(k) {
+            continue;
+        }
+        if closed {
+            return k == k_l_paren() || k == k_colon_colon() || k == k_l_brace() && literal;
+        }
+        if k == k_l_bracket() {
+            depth = inc(depth);
+        } else if k == k_r_bracket() {
+            depth = depth -% 1;
+            closed = depth == 0;
+        } else if k == k_eof() {
+            break;
+        }
+    }
+    true
+}
+
 // The significant tokens immediately following an opening bracket.
 // A float constructor begins an index expression even though its head
 // is also a scalar type. A bare float type still begins a generic list.
-pub fn generic_arguments(first: u8, second: u8, third: u8, word: u8, third_word: u8) -> bool {
+// So does no call of an associated function or operation (`T::f(..)`), and
+// no operand of an operator (a variable may be named like a scalar type).
+pub fn generic_arguments(
+    first: u8,
+    second: u8,
+    third: u8,
+    fourth: u8,
+    word: u8,
+    third_word: u8,
+) -> bool {
+    if first == k_upper() && second == k_colon_colon() && third == k_lower() {
+        return !(fourth == k_l_paren() || fourth == k_l_bracket());
+    }
+    if first == k_lower() && is_argument_word(word) && is_binary_operator_kind(second) {
+        return false;
+    }
     if first == k_lower() {
         return second == k_colon()
             || (word == w_super() && second == k_colon_colon())
@@ -4981,10 +5170,28 @@ pub fn generic_arguments(first: u8, second: u8, third: u8, word: u8, third_word:
         || (first == k_self_kw() && second == k_colon_colon())
 }
 
+// An operator that joins two operands in an expression and never follows a type.
+fn is_binary_operator_kind(k: u8) -> bool {
+    k == k_amp()
+        || k == k_pipe()
+        || k == k_caret()
+        || k == k_plus()
+        || k == k_minus()
+        || k == k_star()
+        || k == k_slash()
+        || k == k_percent()
+        || k == k_shl()
+        || k == k_shr()
+        || k == k_eq_eq()
+        || k == k_ne()
+        || k == k_and()
+        || k == k_or()
+}
+
 // Whether the parentheses opening at token `open` hold a unit or a tuple, which
 // is a type inside brackets: no index is one, though `s[(i + 1)]` may have
 // parentheses around it.
-fn tuple_type_at(in t: Tokens, open: u64, end: u64) -> bool {
+pub fn tuple_type_at(in t: Tokens, open: u64, end: u64) -> bool {
     let mut depth: u64 = 0;
     let mut last = k_eof();
     for i in open..end {
@@ -5013,6 +5220,7 @@ fn tuple_type_at(in t: Tokens, open: u64, end: u64) -> bool {
 const BRACKET_FIRST: u64 = 1;
 const BRACKET_SECOND: u64 = 2;
 const BRACKET_THIRD: u64 = 3;
+const BRACKET_FOURTH: u64 = 4;
 
 fn generic_call(in p: P) -> bool {
     let first = idx(in p, BRACKET_FIRST);
@@ -5020,13 +5228,20 @@ fn generic_call(in p: P) -> bool {
     if tk(in p, first) == k_l_paren() {
         return tuple_type_at(in p.t, first, p.ntok);
     }
-    generic_arguments(
+    let generic = generic_arguments(
         tk(in p, first),
         nth(in p, BRACKET_SECOND),
         tk(in p, third),
+        nth(in p, BRACKET_FOURTH),
         tword(in p, first),
         tword(in p, third),
-    )
+    );
+    // Brackets that a capitalised name heads hold generic arguments only when
+    // what takes them follows. Else they hold an index, as in `t[LAST]`.
+    if generic && tk(in p, first) == k_upper() {
+        return bracket_use_at(in p.t, idx(in p, 0), p.ntok, !p.no_struct);
+    }
+    generic
 }
 
 // Return the call decision and whether the call consumes an associated member.
@@ -5043,7 +5258,13 @@ fn postfix_inner(inout p: P, pipe: bool) -> Ex {
     let mut e = primary(inout p);
     loop {
         let k = kind(in p);
-        if !(k == k_l_paren() || k == k_l_bracket() || k == k_dot() || k == k_question()) {
+        let twice_tried = k == k_coalesce() && follows_operand(nth(in p, 1));
+        if !(k == k_l_paren()
+            || k == k_l_bracket()
+            || k == k_dot()
+            || k == k_question()
+            || twice_tried)
+        {
             break;
         }
         if k == k_dot() && nth(in p, 1) == k_l_brace() {
@@ -5059,7 +5280,7 @@ fn postfix_inner(inout p: P, pipe: bool) -> Ex {
             exhaust(inout p, 3, p.max_depth);
             break;
         }
-        if !enter(inout p) {
+        if !enter(inout p) || twice_tried && !enter(inout p) {
             break;
         }
         let start = widen_u64(e.start);
@@ -5144,7 +5365,9 @@ fn postfix_inner(inout p: P, pipe: bool) -> Ex {
             f
         } else {
             bump(inout p);
-            ex(x_try(), start, last_end(in p), e.h)
+            // `??` is two tries, each as deep as one written alone.
+            let below = if twice_tried { e.h +% 1 } else { e.h };
+            ex(x_try(), start, last_end(in p), below)
         };
         e = record(inout p, next);
     }
@@ -5408,12 +5631,19 @@ fn primary_inner(inout p: P) -> Ex {
     if at_lint_attr(in p, 0) || k == k_l_brace() {
         return block(inout p);
     }
-    // `a && if b { x } else { y }`, `a || match v { .. }`: an operand.
-    if k == k_if() {
-        return if_expr(inout p);
-    }
-    if k == k_match() {
-        return match_expr(inout p);
+    // `a && if b { x } else { y }`, `a || match v { .. }`, `let a = match v { .. }`: an operand.
+    if k == k_if() || k == k_match() {
+        // The operand parsers on the way here don't count as nesting, so an
+        // operand nests as deeply as a statement does.
+        let counted = p.depth;
+        p.depth = p.depth -% OPERAND_PARSER_DEPTH;
+        let e = if k == k_if() {
+            if_expr(inout p)
+        } else {
+            match_expr(inout p)
+        };
+        p.depth = counted;
+        return e;
     }
     err(inout p, in "expected expression");
     let k = kind(in p);
@@ -5492,13 +5722,20 @@ fn array_literal(inout p: P, start: u64) -> Ex {
     let mut values: u64 = 0;
     let mut h: u32 = 0;
     let mut sum: u64 = 0;
+    let mut pure = true;
     loop {
         if at(in p, k_r_bracket()) || at(in p, k_eof()) {
             break;
         }
         let v = dexpr(inout p);
         if values == 0 && eat(inout p, k_semi()) {
-            let mut n = array_length(inout p);
+            // A constant's name: its value is known after parsing.
+            let mut n = if at_path_root(in p) || at(in p, k_lower()) || at(in p, k_upper()) {
+                qualified_path(inout p);
+                1
+            } else {
+                array_length(inout p)
+            };
             expect(inout p, k_r_bracket());
             if (v.leaves *% n) > max_array_length() {
                 err(inout p, in "a nested array literal holds more than 65536 elements in all");
@@ -5508,6 +5745,7 @@ fn array_literal(inout p: P, start: u64) -> Ex {
             if v.pure {
                 let mut t = ex(x_tuple(), start, end, if n == 0 { 0 } else { v.h });
                 t.leaves = max64(v.leaves *% n, 1);
+                t.pure = true;
                 return t;
             }
             let mut b = ex(x_block(), start, end, hmax(v.h, 1));
@@ -5517,6 +5755,7 @@ fn array_literal(inout p: P, start: u64) -> Ex {
         values = inc(values);
         h = hmax(h, v.h);
         sum = add(sum, v.leaves);
+        pure = pure && v.pure;
         if !eat(inout p, k_comma()) {
             break;
         }
@@ -5524,6 +5763,7 @@ fn array_literal(inout p: P, start: u64) -> Ex {
     expect(inout p, k_r_bracket());
     let mut t = ex(x_tuple(), start, last_end(in p), h);
     t.leaves = max64(sum, 1);
+    t.pure = pure;
     t
 }
 
@@ -5557,6 +5797,32 @@ fn struct_literal(inout p: P, start: u64) -> Ex {
 }
 
 // ---------------------------------------------------------------- patterns
+
+fn wire_split_initializer(in p: P, start: u64) -> bool {
+    // Only the outer call can introduce the loan. Walk backwards over
+    // its type path, skipping trivia via the significant-token table.
+    let first = w32(in p.rank, start);
+    let mut i = w32(in p.rank, p.pos);
+    for expected in [k_question(), k_r_paren(), k_l_paren(), k_r_bracket()] {
+        if i <= first || tk(in p, w32(in p.sig, i -% 1)) != expected {
+            return false;
+        }
+        i = i -% 1;
+    }
+    while i > first && tk(in p, w32(in p.sig, i -% 1)) != k_l_bracket() {
+        i = i -% 1;
+    }
+    let method_offset: u64 = 2;
+    let dot_offset = inc(method_offset);
+    i > first +% dot_offset
+        && tk(in p, w32(in p.sig, i -% dot_offset)) == k_dot()
+        && token_is(
+            in p.src.as_slice(),
+            in p.t,
+            w32(in p.sig, i -% method_offset),
+            in "split_wire_mut",
+        )
+}
 
 fn pattern_list(inout p: P, end: u8) {
     loop {
@@ -5943,6 +6209,8 @@ fn parse_tokens_new(
         surface: false,
         template_scopes: false,
         before_handler_in: false,
+        before_let_else: false,
+        statement_head: false,
         group_end: ChunkSeq::new[u32](),
         notes: false,
         param_notes: ChunkSeq::new[u64](),
@@ -5980,20 +6248,21 @@ fn contextual_item_names(inout p: P) {
 fn item_names(inout p: P, include_tests: bool) {
     let mut previous: u8 = TokenSentinel::Missing;
     let mut depth: u64 = 0;
-    let mut skipping_test = false;
+    let mut in_test = false;
     for j in 0..p.sig.len() {
         let i = w32(in p.sig, j);
         let k = tk(in p, i);
-        if !include_tests
-            && depth == 0
+        if depth == 0
             && k == k_lower()
             && tword(in p, i) == w_test()
             && inc(j) < p.sig.len()
             && tk(in p, w32(in p.sig, inc(j))) == k_l_brace()
         {
-            skipping_test = true;
+            in_test = true;
         }
-        if !skipping_test && previous == k_fn() && k == k_lower() {
+        // A method can only be named after a `.` or a path.
+        let free = depth == 0 || in_test && depth == 1;
+        if free && (include_tests || !in_test) && previous == k_fn() && k == k_lower() {
             let w = tword(in p, i);
             if w == w_break() || w == w_continue() || w == w_for() || w == w_loop() {
                 let sym = tsym(in p, i);
@@ -6009,7 +6278,7 @@ fn item_names(inout p: P, include_tests: bool) {
                 depth = depth -% 1;
             }
             if depth == 0 {
-                skipping_test = false;
+                in_test = false;
             }
         }
         previous = k;
@@ -6218,8 +6487,8 @@ fn group_end_of(in p: P, i: u64) -> u32 {
 }
 
 // `Parser::after_phrase_group`: the first non-trivia token after the group
-// opened at `open`, or u64::MAX when the group is not closed.
-fn after_phrase_group(in p: P, open: u64) -> Option[u64] {
+// opened at `open`, or None when the group is not closed.
+pub fn after_phrase_group(in p: P, open: u64) -> Option[u64] {
     let close = group_end_of(in p, open);
     if close == NO_GROUP {
         return Option::None;
@@ -6562,6 +6831,10 @@ fn phrase_entry(in p: P, continuation: bool) -> bool {
     {
         return false;
     }
+    // `ghost Name { .. }` is a ghost value.
+    if at_lower(in p, 0, in "ghost") && nth(in p, 1) == k_upper() && nth(in p, 2) == k_l_brace() {
+        return false;
+    }
     let ghost: u64 = if at_lower(in p, 0, in "ghost") && head_word(nth(in p, 1)) {
         1
     } else {
@@ -6578,7 +6851,7 @@ fn phrase_entry(in p: P, continuation: bool) -> bool {
         next = after;
     }
     let k = tk(in p, next);
-    if p.before_handler_in && k == k_in() {
+    if p.before_handler_in && k == k_in() || p.before_let_else && k == k_else() {
         return false;
     }
     if k == k_l_brace() {
@@ -6587,10 +6860,21 @@ fn phrase_entry(in p: P, continuation: bool) -> bool {
     if k == k_string() {
         return last != word || tend(in p, last) < tstart(in p, next);
     }
+    phrase_operand(k)
+}
+
+// The single-token starts of a phrase operand after a head or its
+// argument group. Strings and braced bodies also depend on spacing.
+pub fn phrase_operand(k: u8) -> bool {
     k == k_lower()
         || k == k_upper()
         || k == k_int()
         || k == k_float()
+        || k == k_suffixed_int()
+        || k == k_suffixed_float()
+        || k == k_character()
+        || k == k_byte()
+        || k == k_byte_string()
         || k == k_true()
         || k == k_false()
         || k == k_let()
@@ -6790,7 +7074,12 @@ fn at_bracketed_head_word(in p: P) -> bool {
         };
         next = after;
     }
-    let k = tk(in p, next);
+    ends_bracketed_head(tk(in p, next))
+}
+
+// A postfix call, projection, checkpoint or infix operator continues
+// the expression past the bracketed word.
+pub fn ends_bracketed_head(k: u8) -> bool {
     !(k == k_l_paren() || k == k_dot() || k == k_question()) && precedence(k) == 0
 }
 
@@ -6822,7 +7111,7 @@ fn sugar_heads(inout p: P) -> u32 {
             bump(inout p);
             let old = p.no_struct;
             p.no_struct = true;
-            h = hmax(h, postfix(inout p, false).h);
+            h = hmax(h, place_operand(inout p).h);
             p.no_struct = old;
         } else if k == k_l_paren() {
             bump(inout p);
@@ -6889,8 +7178,8 @@ fn sugar_decl(inout p: P) {
     }
     if at_lower(in p, 0, in "emits") {
         bump(inout p);
-        if at(in p, k_eff()) {
-            effects(inout p);
+        if eat(inout p, k_eff()) {
+            effect_row_body(inout p, true);
         } else {
             err(inout p, in "expected an effect row after `emits`");
         }
