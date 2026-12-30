@@ -4,7 +4,9 @@
 // runs inside its caller's handlers. Where a program gives such a generator
 // only top-level functions and closure literals, the frame holds which one it
 // has, with a closure's captures beside it, and the step calls that function
-// by name. Handlers then reach it as they reach any direct call.
+// by name. The handlers around each step then take what it performs, as they
+// take what any direct call does, so a generator made where a handler for the
+// callback is already in scope is left as it is.
 //
 // The rewrite runs on the checked AST before lowering. It changes a generator
 // only when every construction and every use of the callback has a form it
@@ -41,6 +43,7 @@ use self::specialize::{
     copy_tree,
     function_bindings,
     has_name,
+    in_scope_at,
     lift_copied_closure,
     name_ex,
     row_with,
@@ -226,6 +229,21 @@ fn tag_of(inout l: L, inout slot: Slot, from: FnR, id: u64, in locals: ChunkSeq[
     tag
 }
 
+// Whether the construction at `id` of function `f` stands where a handler for
+// an effect of the row `performed` is in scope. The frame would then have to
+// keep that handler for a step taken under another one, which a tag does not
+// record.
+fn made_under_handler(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, performed: u32) -> bool {
+    let row = l.ctx.types.row(performed);
+    for i in 0..w(row.n) {
+        let effect = l.ctx.types.effect_at(add(w(row.a), i));
+        if in_scope_at(in l, f, in nodes, id, effect.name) {
+            return true;
+        }
+    }
+    false
+}
+
 // Every construction of the slot's frame, or false when the constructor is
 // used another way or given something the frame cannot hold.
 fn collect_given(inout l: L, inout slot: Slot) -> bool {
@@ -264,6 +282,14 @@ fn collect_given(inout l: L, inout slot: Slot) -> bool {
             let argument = call_value(in l, node, slot.param);
             let tag = tag_of(inout l, inout slot, f, argument, in locals);
             if tag == NONE64 {
+                return false;
+            }
+            let mut function = NONE32;
+            if let Option::Some(callee) = slot.callees.try_get(tag) {
+                function = callee.function;
+            }
+            let performed = l.ast.function(l.ast.fn_index(function)).effects;
+            if made_under_handler(in l, f, in nodes, id, performed) {
                 return false;
             }
             slot.given.push(id);
