@@ -213,7 +213,7 @@ use @vesper/port-builder::steps::{
 use @vesper/stage2::lint_override_dir;
 use @vesper/stage2-native::{entry_linkable, hosted_target};
 use @vesper/stage2::loader::discovered_vsys_paths;
-use self::bridge_inspect::inspect_archive;
+use self::bridge_inspect::{inspect_archive, record_pin, recorded_pin};
 use self::embedded::{bridge_linux_script, bridge_linux_source};
 use self::freestanding::{freestanding_image, push_address};
 use self::hosted::{DIAGNOSTIC_SUFFIX, ENTRY_FAILED};
@@ -846,11 +846,13 @@ fn archive_words(in line: Slice[u8]) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u8
 
 // Every archive that `plan` names must be in a `--link-search` directory, where
 // the linker takes it from, with the digest that Loom.lock records for it.
+// Each verified one is added to `pins` for the isolated tier's own check.
 fn archive_error(
     in plan: Slice[u8],
     in o: Options,
     in input: Slice[u8],
     in triple: Slice[u8],
+    inout pins: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut message = ChunkSeq::new[u8]();
     let mut rows: ChunkSeq[VsysArtifact] = ChunkSeq::new[VsysArtifact]();
@@ -897,8 +899,18 @@ fn archive_error(
         ) {
             return Option::Some(message);
         }
+        let key = pin_key(in name.as_slice());
+        record_pin(in key.as_slice(), in bytes.as_slice(), inout pins);
     }
     Option::None
+}
+
+// `pin <name> `, the start of the pin line of the library `name`.
+fn pin_key(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut key = str_bytes(in PLAN_PIN);
+    key.extend(in name);
+    key.push(SPACE_BYTE);
+    key
 }
 
 // Whether `input` is a package: a directory with a `Loom.toml`.
@@ -1626,6 +1638,8 @@ fn static_input(in plan: Slice[u8], in name: Slice[u8]) -> bool {
 fn bridge_inputs(
     in object: Slice[u8],
     in plan: Slice[u8],
+    // The pins of the archives that match Loom.lock (`archive_error`).
+    in locked: Slice[u8],
     in o: Options,
     inout compiled: ChunkSeq[ChunkSeq[u8]],
     inout pins: ChunkSeq[ChunkSeq[u8]],
@@ -1671,7 +1685,9 @@ fn bridge_inputs(
                 Option::Some(path) => path,
                 Option::None => return false,
             };
-            let pin = line[(space +% 1)..line.len()];
+            // The descriptor's own digest, which ends the line, is unset.
+            let key = pin_key(in name.as_slice());
+            let pin = recorded_pin(in locked, in key.as_slice());
             let bytes = handle Fail[IoError] in {
                 read_path(in path.as_slice())
             } with {
@@ -1684,7 +1700,7 @@ fn bridge_inputs(
                 return b => b,
                 raise(_, _) => ChunkSeq::new[u8](),
             };
-            if !inspect_archive(in caller.as_slice(), in bytes.as_slice(), in pin) {
+            if !inspect_archive(in caller.as_slice(), in bytes.as_slice(), in pin.as_slice()) {
                 return false;
             }
             let mut frozen = beside(in object, in PIN_SUFFIX);
@@ -1720,6 +1736,7 @@ fn link(
     in path: Slice[u8],
     in plan: Slice[u8],
     in workers: Slice[u8],
+    in locked: Slice[u8],
     in o: Options,
     mode: u64,
 ) -> u64 eff [Ffi[StdFs], NativeProcess, Fail[IoError]] {
@@ -1764,7 +1781,7 @@ fn link(
     }
     let mut pins = ChunkSeq::new[ChunkSeq[u8]]();
     let pin_start = compiled.len();
-    if !bridge_inputs(in object, in plan, in o, inout compiled, inout pins) {
+    if !bridge_inputs(in object, in plan, in locked, in o, inout compiled, inout pins) {
         remove_all(in compiled.as_slice());
         return error(in PIN_FAILED.as_bytes());
     }
@@ -2757,11 +2774,13 @@ fn build_executable(
     let mut plan = read_plan(in object.as_slice());
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
     let input = value(in o, slot_input());
+    let mut locked = ChunkSeq::new[u8]();
     if let Option::Some(refused) = archive_error(
         in plan.as_slice(),
         in o,
         in input.as_slice(),
         in triple.as_slice(),
+        inout locked,
     ) {
         remove_quietly(in object.as_slice());
         remove_quietly(in plan_path.as_slice());
@@ -2924,6 +2943,7 @@ fn build_executable(
             in path.as_slice(),
             in plan.as_slice(),
             in workers.as_slice(),
+            in locked.as_slice(),
             in o,
             mode,
         )
