@@ -1,0 +1,72 @@
+use @vesper/chrono-capture::{CapturedTrace, TracePmu};
+use @vesper/chrono-capture::evidence::{EvidenceError, seal_recording};
+use @vesper/chrono::ete::VmidWidth;
+use @vesper/chrono::ete_flow::single_code_image;
+use @vesper/chrono::flight::{Chrono, EvidenceVector, FlightError, Site, inout_write, new_shard};
+use @vesper/chrono::instructions::TraceError;
+use @vesper/chrono::redact::new_policy;
+use @vesper/chrono::ring::small_config;
+use @vesper/chrono::session::{close_session, open_bundle, reverse_step, reverse_watch_inout};
+
+fn one_write(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    inout_write(inout vector, Site { fiber_id: 7, anchor: 20 }, 0xab, 33)
+}
+
+pub fn sealed_trace_check() -> bool {
+    let key = "0123456789abcdef0123456789abcdef";
+    let width = VmidWidth::Bits8;
+    let mut shard = match new_shard(small_config(), new_policy()) {
+        Result::Ok(ring) => ring,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_evidence(inout shard, one_write) != Result::Ok(1) {
+        return false;
+    }
+    // PSB, TSC 10, PSBEND, TIP.PGE 0x1000, TIP.PGD 0x1001, TSC 20.
+    let packets: [u8; 52] = [
+        2, 0x82, 2, 0x82, 2, 0x82, 2, 0x82, 2, 0x82, 2, 0x82, 2, 0x82, 2, 0x82, 0x19, 10, 0, 0, 0,
+        0, 0, 0, 2, 0x23, 0xd1, 0, 0x10, 0, 0, 0, 0, 0, 0, 0xc1, 1, 0x10, 0, 0, 0, 0, 0, 0, 0x19,
+        20, 0, 0, 0, 0, 0, 0,
+    ];
+    let mut aux = ChunkSeq::new[u8]();
+    aux.extend(in packets[0..52]);
+    let mut trace = CapturedTrace {
+        pmu: TracePmu::PtTrace,
+        aux,
+        wrapped: true,
+        exit_code: Option::None,
+    };
+    let mut text = ChunkSeq::new[u8]();
+    text.push(0x90);
+    let code = single_code_image(0x1000, inout text);
+    match seal_recording(in shard, in trace, in code, width, Option::None, in key.as_bytes()) {
+        Result::Err(EvidenceError::Trace(TraceError::TraceOverflow)) => (),
+        _ => return false,
+    }
+    trace.wrapped = false;
+    let bytes = match seal_recording(
+        in shard,
+        in trace,
+        in code,
+        width,
+        Option::None,
+        in key.as_bytes(),
+    ) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return false,
+    };
+    let mut session = match open_bundle(in bytes.as_slice(), in key.as_bytes()) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    let hit = match reverse_watch_inout(inout session, 0xab) {
+        Result::Ok(cursor) => cursor.lamport_seq == 1,
+        Result::Err(_) => false,
+    };
+    let stepped = match reverse_step(inout session) {
+        Result::Ok(point) => point.address == 0x1000,
+        Result::Err(_) => false,
+    };
+    close_session(sink session);
+    hit && stepped
+}

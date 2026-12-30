@@ -1,0 +1,1332 @@
+// §23.1–4. One exclusively borrowed vector per Pulse shard. The same
+// worker can run live or against the tape. The live provider is a thunk:
+// evaluating it before consulting the vector would repeat the real I/O.
+pub use @vesper-std/core::pulse::Clock;
+use @vesper/chrono-arena::{commit_epoch, copy_arena_range};
+use @vesper/chrono-bundle::bundle::snapshot_index;
+use @vesper/chrono-bundle::ring::{
+    FlightRecorder,
+    RecorderConfig,
+    WORD_BYTES,
+    capture_protected_snapshot,
+    capture_sharded_snapshot,
+    mint_obligation,
+    new_recorder,
+    production_config,
+    record_inout_write,
+    record_obligation_internal,
+    record_protected,
+    record_protected_internal,
+    record_word,
+    word_mask,
+};
+use self::arena::{
+    EpochBuffer,
+    PageEpoch,
+    PageRun,
+    PageWriter,
+    RestoredArena,
+    ShardArena,
+    arena_epoch,
+    begin_pages,
+    finish_pages,
+    next_page_run,
+    restore_indexed,
+};
+use self::bundle::export_bundle;
+use self::lineage::{
+    HopKind,
+    ObligationLineage,
+    hop_channel_handoff,
+    hop_mint,
+    hop_sink_move,
+    hop_to_record,
+    hop_unpack_discharge,
+    is_terminal_hop,
+    last_hop_before,
+};
+use self::redact::{RedactionPolicy, new_policy};
+use self::replay::{ReplayBundle, masked_snapshots, plan_replay_window};
+use self::session::ReplaySession;
+use self::wire::{
+    decode_inout_write,
+    decode_obligation_record,
+    effect_inout_write,
+    effect_obligation,
+    effect_scheduler,
+    effect_snapshot,
+    op_tag_digest,
+};
+
+pub copy enum Capability {
+    Net,
+    Storage,
+    Clock,
+    RdmaQp,
+    Ffi,
+}
+
+// Stable wire numbers for the five nondeterministic capability families.
+// The high operation bit belongs to the digest flag.
+const NET_ID: u16 = 1;
+const STORAGE_ID: u16 = 2;
+const CLOCK_ID: u16 = 3;
+const RDMA_QP_ID: u16 = 4;
+const FFI_ID: u16 = 5;
+
+pub fn effect_id(capability: Capability) -> u16 {
+    match capability {
+        Capability::Net => NET_ID,
+        Capability::Storage => STORAGE_ID,
+        Capability::Clock => CLOCK_ID,
+        Capability::RdmaQp => RDMA_QP_ID,
+        Capability::Ffi => FFI_ID,
+    }
+}
+
+pub copy struct Site {
+    pub fiber_id: u64,
+    pub anchor: u64,
+}
+
+pub copy enum FlightError {
+    Recorder(u32),
+    FlightArena(u32),
+    ReplayWindowError {
+        code: u32,
+        seq: u64,
+    },
+    UnexpectedEnd(u64),
+    UnconsumedRecord(u64),
+    OpaqueRecord(u64),
+    MissingObligation {
+        id: u64,
+        code: u32,
+    },
+    Divergence(u64),
+    ResponseTooLarge {
+        needed: u64,
+        available: u64,
+    },
+    RestoreRequired(u32),
+    InvalidOperation,
+}
+
+struct Recording {
+    clock_mask: u64,
+    ring: FlightRecorder,
+    policy: RedactionPolicy,
+}
+
+struct Playback {
+    bundle: ReplayBundle,
+    opaque: ChunkSeq[bool],
+    masked: ChunkSeq[bool],
+    lineage: ObligationLineage,
+    claimed: ChunkSeq[bool],
+    resume_at: Option[u64],
+    snapshot: Option[u64],
+    next: u64,
+    last: u64,
+}
+
+// Exactly one slot is occupied. The worker borrows its contents in place,
+// including the hasher and the DMA buffers, for every boundary. Both slots
+// are private and their shape is fixed before the worker starts.
+pub struct EvidenceVector {
+    live: ChunkSeq[Recording],
+    playback: ChunkSeq[Playback],
+    fault: Option[FlightError],
+}
+
+pub struct CircularDmaRing {
+    evidence: EvidenceVector,
+}
+
+pub linear struct ChronoTape {
+    evidence: EvidenceVector,
+}
+
+pub fn new_shard(
+    config: RecorderConfig,
+    sink policy: RedactionPolicy,
+) -> Result[CircularDmaRing, u32] {
+    let ring = new_recorder(config)?;
+    let mut live = ChunkSeq::new[Recording]();
+    let clock_mask = word_mask(in policy, CLOCK_ID, CLOCK_NOW);
+    live.push(Recording { ring, policy, clock_mask });
+    let evidence = EvidenceVector { live, playback: ChunkSeq::new(), fault: Option::None };
+    Result::Ok(CircularDmaRing { evidence })
+}
+
+pub fn production_shard(sink policy: RedactionPolicy) -> Result[CircularDmaRing, u32] {
+    new_shard(production_config(), sink policy)
+}
+
+// The policy remains with the shard from the first write through export.
+// A failed admission latches a fault: the recording must never claim to be
+// exact after a live completion has gone missing.
+pub fn seal_shard(
+    in shard: CircularDmaRing,
+    in metadata: Slice[u8],
+    in key: Slice[u8],
+) -> Result[ChunkSeq[u8], FlightError] {
+    match shard.evidence.fault {
+        Option::Some(e) => return Result::Err(e),
+        Option::None => (),
+    }
+    match shard.evidence.live.try_get(0) {
+        Option::Some(live) =>
+            match export_bundle(in live.ring, in live.policy, in metadata, in key)
+        {
+            Result::Ok(bytes) => Result::Ok(bytes),
+            Result::Err(code) => Result::Err(FlightError::Recorder(code)),
+        },
+        Option::None => Result::Err(FlightError::InvalidOperation),
+    }
+}
+
+// A lexical worker never receives the recorder. A capability adapter
+// checks it out for exactly one boundary. Between boundaries the handler
+// owns the buffers and the worker runs without an ambient mutable alias.
+
+pub linear effect FlightLog {
+    fn begin_word(op: u16) -> bool;
+    fn finish_word(
+        site: Site,
+        capability: Capability,
+        op: u16,
+        value: u64,
+    ) -> Result[u64, FlightError];
+    fn enter_boundary() -> EvidenceVector;
+    fn leave_boundary(sink evidence: EvidenceVector);
+}
+
+struct Slot {
+    vector: EvidenceVector,
+    reentered: bool,
+    busy: bool,
+}
+
+struct Completed[T: mod copy] {
+    answer: Result[T, FlightError],
+    slot: Slot,
+}
+
+fn scoped[T: mod copy, e: eff](
+    sink vector: EvidenceVector,
+    sink worker: fn() -> Result[T, FlightError] eff [FlightLog, e],
+) -> Completed[T] eff [e] {
+    let initial = Slot { vector, reentered: false, busy: false };
+    handle FlightLog state scope = initial in {
+        worker()
+    } with {
+        return (answer, slot) => Completed { answer, slot },
+        begin_word(op, previous, resume) =>
+            resume(begin_reading(inout previous, op), sink previous),
+        finish_word(site, capability, op, value, previous, resume) => {
+            resume(finish_reading(inout previous, site, capability, op, value), sink previous)
+        },
+        enter_boundary(previous, resume) =>
+            resume(sink previous.vector, unavailable_slot(previous.reentered, previous.busy)),
+        leave_boundary(evidence, previous, resume) => resume(
+            (),
+            Slot {
+                vector: evidence,
+                reentered: unpaired(previous.reentered, previous.busy),
+                busy: false,
+            },
+        ),
+    }
+}
+
+// Keep the vector in the handler across Clock::now. The inner Pulse
+// clause resumes in tail position even in an unbounded worker loop.
+fn begin_reading(inout s.{busy, reentered, vector.fault, vector.live}: Slot, op: u16) -> bool {
+    s.reentered = s.reentered || s.busy;
+    s.busy = true;
+    if (op & op_tag_digest()) != 0 {
+        mark_incomplete(inout s.vector, FlightError::InvalidOperation);
+    }
+    !s.reentered && !s.vector.live.is_empty() && s.vector.fault.is_none()
+}
+
+fn finish_reading(
+    inout s: Slot,
+    site: Site,
+    capability: Capability,
+    op: u16,
+    value: u64,
+) -> Result[u64, FlightError] {
+    s.reentered = unpaired(s.reentered, s.busy);
+    s.busy = false;
+    if s.reentered {
+        return Result::Err(FlightError::InvalidOperation);
+    }
+    exchange_word(inout s.vector, site, effect_id(capability), op, value)
+}
+
+fn unpaired(reentered: bool, busy: bool) -> bool {
+    reentered || !busy
+}
+
+fn unavailable_slot(reentered: bool, busy: bool) -> Slot {
+    Slot { vector: unavailable_vector(), reentered: reentered || busy, busy: true }
+}
+
+// Expand both linear operations in the caller's own lexical scope.
+// This keeps the service's continuation visible to the ownership checker,
+// and permits effectful, borrowing providers without an extra closure.
+// The provider runs once on a live shard and never during playback.
+pub sugar effect_word: expr emits eff [FlightLog] {
+    rule (effect_word($site:expr, $family:expr, $tag:expr) $provider:block) => {
+        {
+            let site = $site;
+            let family = $family;
+            let op = $tag;
+            let live = FlightLog::begin_word(op);
+            let value: u64 = if live {
+                $provider
+            } else {
+                0
+            };
+            FlightLog::finish_word(site, family, op, value)
+        }
+    }
+}
+
+// The byte form borrows the caller's destination once, after the
+// provider has filled it. It also supports stack slices. A result is the
+// occupied length, so trailing spare capacity never enters the ring.
+pub sugar effect_bytes: expr emits eff [FlightLog] {
+    rule (
+        effect_bytes($site:expr, $family:expr, $tag:expr, inout $buffer:place) $provider:block
+    ) => {
+        {
+            let site = $site;
+            let family = $family;
+            let op = $tag;
+            let mut vector = FlightLog::enter_boundary();
+            let used: u64 = if wants_completion(in vector, op) {
+                $provider
+            } else {
+                0
+            };
+            let answer = exchange_bytes(inout vector, site, family, op, inout $buffer, used);
+            FlightLog::leave_boundary(sink vector);
+            answer
+        }
+    }
+}
+
+// Service adapters call this once for each nondeterministic completion.
+// The provider runs inside the exclusive boundary only on a live shard.
+pub fn effect_io[e: eff](
+    site: Site,
+    capability: Capability,
+    op: u16,
+    inout response: ChunkSeq[u8],
+    provider: fn(inout ChunkSeq[u8]) -> u64 eff [e],
+) -> Result[u64, FlightError] eff [FlightLog, e] {
+    let mut vector = FlightLog::enter_boundary();
+    let result = perform(inout vector, site, capability, op, inout response, provider);
+    FlightLog::leave_boundary(sink vector);
+    result
+}
+
+fn unavailable_vector() -> EvidenceVector {
+    EvidenceVector {
+        live: ChunkSeq::new(),
+        playback: ChunkSeq::new(),
+        fault: Option::Some(FlightError::InvalidOperation),
+    }
+}
+
+fn run_scoped[T: mod copy, e: eff](
+    inout evidence: EvidenceVector,
+    sink worker: fn() -> Result[T, FlightError] eff [FlightLog, e],
+) -> Result[T, FlightError] eff [e] {
+    if let Option::Some(error) = evidence.fault {
+        return Result::Err(error);
+    }
+    let vector = replace(inout evidence, unavailable_vector());
+    let Completed { answer, slot } = scoped[T](sink vector, sink worker);
+    evidence = slot.vector;
+    if slot.reentered || slot.busy {
+        evidence.fault = Option::Some(FlightError::InvalidOperation);
+    }
+    match evidence.fault {
+        Option::Some(error) => Result::Err(error),
+        Option::None => answer,
+    }
+}
+
+pub struct Chrono {}
+
+impl Chrono {
+    // Supply the result type at the call site, e.g.
+    // Chrono::with_flight_recorder[Unit](inout ring, || serve()).
+    // An owned buffer or a linear lease stays in the caller's worker
+    // state through with_worker, even when the recorder rejects an event.
+    pub fn with_flight_recorder[T: mod copy, e: eff](
+        inout shard: CircularDmaRing,
+        sink worker: fn() -> Result[T, FlightError] eff [FlightLog, e],
+    ) -> Result[T, FlightError] eff [e] {
+        run_scoped[T](inout shard.evidence, sink worker)
+    }
+
+    // Stateful workers can borrow the shard and reuse their preallocated
+    // I/O buffers without capturing either in a closure.
+    pub fn with_worker[W: mod linear, T: mod affine, e: eff](
+        inout shard: CircularDmaRing,
+        inout state: W,
+        worker: fn(inout EvidenceVector, inout W) -> Result[T, FlightError] eff [e],
+    ) -> Result[T, FlightError] eff [e] {
+        if let Option::Some(error) = shard.evidence.fault {
+            return Result::Err(error);
+        }
+        let answer = worker(inout shard.evidence, inout state);
+        match shard.evidence.fault {
+            Option::Some(error) => Result::Err(error),
+            Option::None => answer,
+        }
+    }
+
+    pub fn with_evidence[T: mod affine, e: eff](
+        inout shard: CircularDmaRing,
+        worker: fn(inout EvidenceVector) -> Result[T, FlightError] eff [e],
+    ) -> Result[T, FlightError] eff [e] {
+        match shard.evidence.fault {
+            Option::Some(error) => return Result::Err(error),
+            Option::None => (),
+        }
+        let answer = worker(inout shard.evidence);
+        match shard.evidence.fault {
+            Option::Some(error) => Result::Err(error),
+            Option::None => answer,
+        }
+    }
+}
+
+// Transfer the verified indexes into a single-use tape. A claim bit
+// belongs to the last pre-checkpoint hop, uniquely identifying its token.
+pub fn prepare_tape(
+    sink session: ReplaySession,
+    target: u64,
+    use_snapshots: bool,
+) -> Result[ChronoTape, FlightError] {
+    let ReplaySession { index } = session;
+    let plan = plan_replay_window(in index, target, use_snapshots);
+    if plan.err_code != 0 {
+        return Result::Err(FlightError::ReplayWindowError {
+            code: plan.err_code,
+            seq: plan.err_seq,
+        });
+    }
+    let mut claimed = ChunkSeq::new[bool]();
+    let resume_at = if plan.has_snapshot {
+        claimed.resize(plan.from_seq -% index.bundle.first_seq, false);
+        Option::Some(plan.from_seq)
+    } else {
+        Option::None
+    };
+    let snapshot = if plan.has_snapshot {
+        Option::Some(plan.snapshot_idx)
+    } else {
+        Option::None
+    };
+    let masked = masked_snapshots(in index.bundle);
+    let state = Playback {
+        masked,
+        bundle: index.bundle,
+        opaque: index.opaque_records,
+        lineage: index.lineage,
+        claimed,
+        resume_at,
+        snapshot,
+        next: plan.from_seq,
+        last: plan.to_seq,
+    };
+    let mut playback = ChunkSeq::new[Playback]();
+    playback.push(sink state);
+    let evidence = EvidenceVector { live: ChunkSeq::new(), playback, fault: Option::None };
+    Result::Ok(ChronoTape { evidence })
+}
+
+fn restored(in state: Playback) -> Result[Unit, FlightError] {
+    match state.snapshot {
+        Option::Some(index) => match state.bundle.snapshots.try_get(index) {
+            Option::Some(image) => Result::Err(FlightError::RestoreRequired(image.epoch_id)),
+            Option::None => Result::Err(FlightError::Divergence(state.next)),
+        },
+        Option::None => Result::Ok(()),
+    }
+}
+
+// On success there is neither an unconsumed suffix nor an ignored
+// divergence. Dropping a partial replay cannot certify it as complete.
+pub fn replay_from_tape[T: mod affine](
+    sink tape: ChronoTape,
+    worker: fn(inout EvidenceVector) -> Result[T, FlightError],
+) -> Result[T, FlightError] {
+    let ChronoTape { evidence } = tape;
+    let mut vector = evidence;
+    let answer = worker(inout vector);
+    finish_replay(in vector, sink answer)
+}
+
+// A linear broker or arena stays with the caller on both outcomes.
+// Completion checks use the same tape rules as the lexical interface.
+pub fn replay_worker[W: mod linear, T: mod affine, e: eff](
+    sink tape: ChronoTape,
+    inout state: W,
+    worker: fn(inout EvidenceVector, inout W) -> Result[T, FlightError] eff [e],
+) -> Result[T, FlightError] eff [e] {
+    let ChronoTape { evidence } = tape;
+    let mut vector = evidence;
+    let answer = worker(inout vector, inout state);
+    finish_replay(in vector, sink answer)
+}
+
+pub fn replay_lexical[T: mod copy, e: eff](
+    sink tape: ChronoTape,
+    sink worker: fn() -> Result[T, FlightError] eff [FlightLog, e],
+) -> Result[T, FlightError] eff [e] {
+    let ChronoTape { evidence } = tape;
+    let mut vector = evidence;
+    let answer = run_scoped[T](inout vector, sink worker);
+    finish_replay[T](in vector, sink answer)
+}
+
+fn finish_replay[T: mod affine](
+    in vector: EvidenceVector,
+    sink answer: Result[T, FlightError],
+) -> Result[T, FlightError] {
+    match vector.fault {
+        Option::Some(error) => return Result::Err(error),
+        Option::None => (),
+    }
+    let value = answer?;
+    match vector.playback.try_get(0) {
+        Option::Some(state) => {
+            restored(in state)?;
+            if state.next <= state.last {
+                return Result::Err(FlightError::UnconsumedRecord(state.next));
+            }
+            Result::Ok(value)
+        },
+        Option::None => Result::Err(FlightError::InvalidOperation),
+    }
+}
+
+fn copy_result(in bytes: Slice[u8], inout dest: Slice[u8]) -> Result[u64, FlightError] {
+    if bytes.len() > dest.len() {
+        return Result::Err(FlightError::ResponseTooLarge {
+            needed: bytes.len(),
+            available: dest.len(),
+        });
+    }
+    dest.try_copy_from(0, in bytes);
+    Result::Ok(bytes.len())
+}
+
+// A worker starts with its own initial state unless a checkpoint supplies
+// the state immediately after a yield. No effect may precede the restore.
+pub fn restore_checkpoint(
+    inout vector.{playback}: EvidenceVector,
+    inout image: Slice[u8],
+) -> Result[Option[u64], FlightError] {
+    match vector.playback.try_get_mut(0) {
+        Option::None => Result::Ok(Option::None),
+        Option::Some(state) => restore(inout state, inout image),
+    }
+}
+
+fn restore(
+    inout state.{bundle.snapshots, next, snapshot}: Playback,
+    inout image: Slice[u8],
+) -> Result[Option[u64], FlightError] {
+    let Option::Some(idx) = state.snapshot else {
+        return Result::Ok(Option::None);
+    };
+    let len = match state.bundle.snapshots.try_get(idx) {
+        Option::Some(snapshot) => copy_result(in snapshot.image.as_slice(), inout image)?,
+        Option::None => return Result::Err(FlightError::Divergence(state.next)),
+    };
+    state.snapshot = Option::None;
+    Result::Ok(Option::Some(len))
+}
+
+fn expect(in state: Playback, fiber: u64, effect: u16, op: u16) -> Result[u64, FlightError] {
+    if let Result::Err(error) = restored(in state) {
+        return Result::Err(error);
+    }
+    let seq = state.next;
+    if seq > state.last {
+        return Result::Err(FlightError::UnexpectedEnd(seq));
+    }
+    let i = seq -% state.bundle.first_seq;
+    match state.bundle.records.try_get(i) {
+        Option::Some(event) => {
+            if event.lamport_seq != seq
+                || event.fiber_id != fiber
+                || event.effect_id != effect
+                || event.op_tag != op
+            {
+                return Result::Err(FlightError::Divergence(seq));
+            }
+            if event.digest || state.opaque.try_get(i).unwrap_or(false) {
+                return Result::Err(FlightError::OpaqueRecord(seq));
+            }
+            Result::Ok(i)
+        },
+        Option::None => Result::Err(FlightError::UnexpectedEnd(seq)),
+    }
+}
+
+fn result_of(
+    inout fault: Option[FlightError],
+    result: Result[u64, FlightError],
+) -> Result[u64, FlightError] {
+    if let Option::Some(previous) = fault {
+        return Result::Err(previous);
+    }
+    match result {
+        Result::Err(error) => fault = Option::Some(error),
+        Result::Ok(_) => (),
+    }
+    result
+}
+
+// A resource may outlive the lexical scope in which it was minted.
+// Carry faults across those boundaries without replacing the first one.
+pub fn mark_incomplete(inout vector.{fault}: EvidenceVector, error: FlightError) {
+    let _ = result_of(inout vector.fault, Result::Err(error));
+}
+
+fn admitted(result: Result[u64, u32]) -> Result[u64, FlightError] {
+    match result {
+        Result::Ok(value) => Result::Ok(value),
+        Result::Err(code) => Result::Err(FlightError::Recorder(code)),
+    }
+}
+
+fn inject(
+    inout state: Playback,
+    site: Site,
+    effect: u16,
+    op: u16,
+    inout response: Slice[u8],
+) -> Result[u64, FlightError] {
+    let i = match expect(in state, site.fiber_id, effect, op) {
+        Result::Ok(index) => index,
+        Result::Err(error) => return Result::Err(error),
+    };
+    match state.bundle.records.try_get(i) {
+        Option::Some(event) => {
+            let len = match copy_result(in event.payload.as_slice(), inout response) {
+                Result::Ok(n) => n,
+                Result::Err(error) => return Result::Err(error),
+            };
+            state.next = state.next +% 1;
+            Result::Ok(len)
+        },
+        Option::None => Result::Err(FlightError::UnexpectedEnd(state.next)),
+    }
+}
+
+// A resizable destination can start empty. Validate the record before
+// changing the buffer, including on an empty response or short read.
+fn inject_packet(
+    inout state: Playback,
+    site: Site,
+    effect: u16,
+    op: u16,
+    inout response: ChunkSeq[u8],
+) -> Result[u64, FlightError] {
+    let i = match expect(in state, site.fiber_id, effect, op) {
+        Result::Ok(index) => index,
+        Result::Err(error) => return Result::Err(error),
+    };
+    match state.bundle.records.try_get(i) {
+        Option::Some(event) => {
+            response.truncate(0);
+            response.extend(in event.payload.as_slice());
+            state.next = state.next +% 1;
+            Result::Ok(response.len())
+        },
+        Option::None => Result::Err(FlightError::UnexpectedEnd(state.next)),
+    }
+}
+
+fn invalid_request(in vector: EvidenceVector, op: u16) -> Option[FlightError] {
+    if vector.fault.is_some() {
+        return vector.fault;
+    }
+    if (op & op_tag_digest()) != 0 {
+        return Option::Some(FlightError::InvalidOperation);
+    }
+    Option::None
+}
+
+pub fn wants_completion(in vector: EvidenceVector, op: u16) -> bool {
+    !vector.live.is_empty() && invalid_request(in vector, op).is_none()
+}
+
+fn record_response(
+    inout live.{
+        policy,
+        ring.buf,
+        ring.config.max_payload,
+        ring.config.max_records,
+        ring.config.ring_bytes,
+        ring.evicted_records,
+        ring.head,
+        ring.last_time_ns,
+        ring.next_seq,
+        ring.slot_head,
+        ring.slot_len,
+        ring.slots,
+        ring.tail
+    }: Recording,
+    site: Site,
+    effect: u16,
+    op: u16,
+    in response: Slice[u8],
+    n: u64,
+) -> Result[u64, FlightError] {
+    if n > response.len() {
+        return Result::Err(FlightError::ResponseTooLarge { needed: n, available: response.len() });
+    }
+    match record_protected(
+        inout live.ring,
+        site.fiber_id,
+        site.anchor,
+        effect,
+        op,
+        in response[0..n],
+        in live.policy,
+    ) {
+        Result::Ok(_) => Result::Ok(n),
+        Result::Err(code) => Result::Err(FlightError::Recorder(code)),
+    }
+}
+
+// Return just the reported bytes, including any encoded OS error. Both
+// paths preserve reserved capacity for the next call. For a fixed-size
+// destination whose length must not change, use effect_bytes instead.
+pub fn perform[e: eff](
+    inout vector: EvidenceVector,
+    site: Site,
+    capability: Capability,
+    op: u16,
+    inout response: ChunkSeq[u8],
+    provider: fn(inout ChunkSeq[u8]) -> u64 eff [e],
+) -> Result[u64, FlightError] eff [e] {
+    if let Option::Some(error) = invalid_request(in vector, op) {
+        return result_of(inout vector.fault, Result::Err(error));
+    }
+    let effect = effect_id(capability);
+    let answer = match vector.live.try_get_mut(0) {
+        Option::Some(live) => {
+            // An escaping provider must leave a visible recording gap.
+            vector.fault = Option::Some(FlightError::InvalidOperation);
+            let n = provider(inout response);
+            vector.fault = Option::None;
+            let result = record_response(inout live, site, effect, op, in response.as_slice(), n);
+            if let Result::Ok(_) = result {
+                response.truncate(n);
+            }
+            result
+        },
+        Option::None => match vector.playback.try_get_mut(0) {
+            Option::Some(state) => inject_packet(inout state, site, effect, op, inout response),
+            Option::None => Result::Err(FlightError::InvalidOperation),
+        },
+    };
+    result_of(inout vector.fault, answer)
+}
+
+pub fn exchange_bytes(
+    inout vector: EvidenceVector,
+    site: Site,
+    capability: Capability,
+    op: u16,
+    inout response: Slice[u8],
+    n: u64,
+) -> Result[u64, FlightError] {
+    if let Option::Some(error) = invalid_request(in vector, op) {
+        return result_of(inout vector.fault, Result::Err(error));
+    }
+    let effect = effect_id(capability);
+    let answer = match vector.live.try_get_mut(0) {
+        Option::Some(live) => record_response(inout live, site, effect, op, in response, n),
+        Option::None => match vector.playback.try_get_mut(0) {
+            Option::Some(state) => inject(inout state, site, effect, op, inout response),
+            Option::None => Result::Err(FlightError::InvalidOperation),
+        },
+    };
+    result_of(inout vector.fault, answer)
+}
+
+// SimPulse runs its deterministic scheduler from the recorded seed. On
+// replay the complete decision must agree at this position in the same
+// stream as external I/O, including the virtual time and selected task.
+fn check_scheduler(
+    inout state: Playback,
+    site: Site,
+    in payload: Slice[u8],
+) -> Result[u64, FlightError] {
+    let i = expect(in state, site.fiber_id, effect_scheduler(), 0)?;
+    if let Option::Some(event) = state.bundle.records.try_get(i) {
+        if event.time_ns == site.anchor && event.payload.as_slice().eq(in payload) {
+            state.next = state.next +% 1;
+            return Result::Ok(event.lamport_seq);
+        }
+    }
+    Result::Err(FlightError::Divergence(state.next))
+}
+
+pub fn scheduler_event(
+    inout vector: EvidenceVector,
+    site: Site,
+    in payload: Slice[u8],
+) -> Result[u64, FlightError] {
+    if let Option::Some(error) = vector.fault {
+        return Result::Err(error);
+    }
+    let answer = match vector.live.try_get_mut(0) {
+        Option::Some(live) => admitted(record_protected_internal(
+            inout live.ring,
+            site.fiber_id,
+            site.anchor,
+            effect_scheduler(),
+            0,
+            in payload,
+            in live.policy,
+        )),
+        Option::None => match vector.playback.try_get_mut(0) {
+            Option::Some(state) => check_scheduler(inout state, site, in payload),
+            Option::None => Result::Err(FlightError::InvalidOperation),
+        },
+    };
+    result_of(inout vector.fault, answer)
+}
+
+fn check_write(
+    inout state: Playback,
+    site: Site,
+    place: u64,
+    span: u32,
+) -> Result[u64, FlightError] {
+    let i = expect(in state, site.fiber_id, effect_inout_write(), 0)?;
+    match state.bundle.records.try_get(i) {
+        Option::Some(event) => match decode_inout_write(in event.payload.as_slice()) {
+            Option::Some(write) => {
+                if write.place_hash == place && write.source_span_id == span {
+                    state.next = state.next +% 1;
+                    return Result::Ok(event.lamport_seq);
+                }
+            },
+            Option::None => (),
+        },
+        Option::None => (),
+    }
+    Result::Err(FlightError::Divergence(state.next))
+}
+
+pub fn inout_write(
+    inout vector: EvidenceVector,
+    site: Site,
+    place: u64,
+    span: u32,
+) -> Result[u64, FlightError] {
+    if let Option::Some(error) = vector.fault {
+        return Result::Err(error);
+    }
+    let answer = match vector.live.try_get_mut(0) {
+        Option::Some(live) =>
+            admitted(record_inout_write(inout live.ring, site.fiber_id, site.anchor, place, span)),
+        Option::None => match vector.playback.try_get_mut(0) {
+            Option::Some(state) => check_write(inout state, site, place, span),
+            Option::None => Result::Err(FlightError::InvalidOperation),
+        },
+    };
+    result_of(inout vector.fault, answer)
+}
+
+fn check_hop(
+    inout state: Playback,
+    site: Site,
+    id: u64,
+    span: u32,
+    kind: HopKind,
+) -> Result[u64, FlightError] {
+    let i = expect(in state, site.fiber_id, effect_obligation(), 0)?;
+    match state.bundle.records.try_get(i) {
+        Option::Some(event) => match decode_obligation_record(in event.payload.as_slice()) {
+            Option::Some(hop) => {
+                let mint = kind.tag == hop_mint(0).tag;
+                if (mint || hop.obligation_id == id)
+                    && hop.source_span_id == span
+                    && hop.hop_kind_tag == kind.tag
+                    && hop.aux == kind.aux
+                {
+                    state.next = state.next +% 1;
+                    return Result::Ok(
+                        if mint {
+                            hop.obligation_id
+                        } else {
+                            event.lamport_seq
+                        }
+                    );
+                }
+            },
+            Option::None => (),
+        },
+        Option::None => (),
+    }
+    Result::Err(FlightError::Divergence(state.next))
+}
+
+fn obligation_event(
+    inout vector: EvidenceVector,
+    site: Site,
+    id: u64,
+    span: u32,
+    kind: HopKind,
+) -> Result[u64, FlightError] {
+    if let Option::Some(error) = vector.fault {
+        return Result::Err(error);
+    }
+    let answer = match vector.live.try_get_mut(0) {
+        Option::Some(live) => {
+            if kind.tag == hop_mint(0).tag {
+                admitted(mint_obligation(
+                    inout live.ring,
+                    site.fiber_id,
+                    site.anchor,
+                    span,
+                    kind.aux != 0,
+                    kind.aux,
+                ))
+            } else {
+                let record = hop_to_record(kind, id, span);
+                admitted(record_obligation_internal(
+                    inout live.ring,
+                    site.fiber_id,
+                    site.anchor,
+                    record,
+                ))
+            }
+        },
+        Option::None => match vector.playback.try_get_mut(0) {
+            Option::Some(state) => check_hop(inout state, site, id, span, kind),
+            Option::None => Result::Err(FlightError::InvalidOperation),
+        },
+    };
+    result_of(inout vector.fault, answer)
+}
+
+// The tracking handle moves with the underlying resource. A handoff
+// consumes the sender's handle. Only the destination can move it again.
+pub linear struct Obligation {
+    id: u64,
+    owner: u64,
+}
+
+pub fn obligation_id(in obligation: Obligation) -> u64 {
+    obligation.id
+}
+
+pub fn mint(
+    inout vector: EvidenceVector,
+    site: Site,
+    span: u32,
+    parent: u64,
+) -> Result[Obligation, FlightError] {
+    let id = obligation_event(inout vector, site, 0, span, hop_mint(parent))?;
+    Result::Ok(Obligation { id, owner: site.fiber_id })
+}
+
+// Restore a handle from an authenticated yield image before consuming
+// the suffix. The terminal state of the whole recording is irrelevant:
+// only the last hop *before this yield* can establish the current owner.
+fn claim(inout state: Playback, id: u64, owner: u64) -> Result[u64, FlightError] {
+    restored(in state)?;
+    if state.resume_at != Option::Some(state.next) {
+        return Result::Err(FlightError::InvalidOperation);
+    }
+    let hop = match last_hop_before(in state.lineage, id, state.next) {
+        Result::Ok(Option::Some(hop)) => hop,
+        Result::Ok(Option::None) => return Result::Err(FlightError::Divergence(state.next)),
+        Result::Err(code) => return Result::Err(FlightError::MissingObligation { id, code }),
+    };
+    let expected = if hop.kind.tag == hop_channel_handoff(0).tag {
+        hop.kind.aux
+    } else {
+        hop.fiber_id
+    };
+    let slot = hop.lamport_seq -% state.bundle.first_seq;
+    if is_terminal_hop(hop.kind)
+        || expected != owner
+        || state.claimed.try_get(slot).unwrap_or(true)
+    {
+        return Result::Err(FlightError::Divergence(state.next));
+    }
+    state.claimed.try_set(slot, true);
+    Result::Ok(id)
+}
+
+pub fn resume_obligation(
+    inout vector.{fault, playback}: EvidenceVector,
+    id: u64,
+    owner: u64,
+) -> Result[Obligation, FlightError] {
+    if let Option::Some(error) = vector.fault {
+        return Result::Err(error);
+    }
+    let answer = match vector.playback.try_get_mut(0) {
+        Option::Some(state) => claim(inout state, id, owner),
+        Option::None => Result::Err(FlightError::InvalidOperation),
+    };
+    let verified = result_of(inout vector.fault, answer)?;
+    Result::Ok(Obligation { id: verified, owner })
+}
+
+fn owned_event(
+    inout vector: EvidenceVector,
+    site: Site,
+    span: u32,
+    in token: Obligation,
+    kind: HopKind,
+) -> Result[u64, FlightError] {
+    if site.fiber_id != token.owner {
+        return result_of(inout vector.fault, Result::Err(FlightError::InvalidOperation));
+    }
+    obligation_event(inout vector, site, token.id, span, kind)
+}
+
+pub fn sink_move(
+    inout vector: EvidenceVector,
+    site: Site,
+    span: u32,
+    sink token: Obligation,
+) -> Result[Obligation, FlightError] {
+    let result = owned_event(inout vector, site, span, in token, hop_sink_move());
+    let Obligation { id, owner } = token;
+    match result {
+        Result::Ok(_) => Result::Ok(Obligation { id, owner }),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+pub fn channel_handoff(
+    inout vector: EvidenceVector,
+    site: Site,
+    span: u32,
+    sink token: Obligation,
+    to_fiber: u64,
+) -> Result[Obligation, FlightError] {
+    let result = owned_event(inout vector, site, span, in token, hop_channel_handoff(to_fiber));
+    let Obligation { id, owner: _ } = token;
+    match result {
+        Result::Ok(_) => Result::Ok(Obligation { id, owner: to_fiber }),
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+pub fn unpack_discharge(
+    inout vector: EvidenceVector,
+    site: Site,
+    span: u32,
+    sink token: Obligation,
+) -> Result[u64, FlightError] {
+    let result = owned_event(inout vector, site, span, in token, hop_unpack_discharge());
+    let Obligation { id: _, owner: _ } = token;
+    result
+}
+
+// A snapshot marker is part of the tape even if the image slot was
+// overwritten. Compare retained, readable images as well as the marker.
+fn check_yield(inout state: Playback, in image: Slice[u8]) -> Result[u64, FlightError] {
+    let i = expect(in state, 0, effect_snapshot(), 0)?;
+    let epoch = match state.bundle.records.try_get(i) {
+        Option::Some(event) => event.payload.as_slice().try_read_u32_le(0).unwrap_or(0),
+        Option::None => return Result::Err(FlightError::UnexpectedEnd(state.next)),
+    };
+    if epoch == 0 {
+        return Result::Err(FlightError::Divergence(state.next));
+    }
+    let snapshots = state.bundle.snapshots.as_slice();
+    if let Option::Some(j) = snapshot_index(in snapshots, widen_u64(epoch)) {
+        if state.masked.try_get(j).unwrap_or(false) {
+            return Result::Err(FlightError::OpaqueRecord(state.next));
+        }
+        match snapshots.try_get(j) {
+            Option::Some(snapshot) => {
+                if snapshot.start_lamport_seq != state.next
+                    || !snapshot.image.as_slice().eq(in image)
+                {
+                    return Result::Err(FlightError::Divergence(state.next));
+                }
+            },
+            Option::None => return Result::Err(FlightError::Divergence(state.next)),
+        }
+    }
+    state.next = state.next +% 1;
+    Result::Ok(widen_u64(epoch))
+}
+
+pub fn checkpoint_yield(
+    inout vector: EvidenceVector,
+    anchor: u64,
+    in image: Slice[u8],
+) -> Result[u64, FlightError] {
+    if let Option::Some(error) = vector.fault {
+        return Result::Err(error);
+    }
+    let answer = match vector.live.try_get_mut(0) {
+        Option::Some(live) =>
+            match capture_protected_snapshot(inout live.ring, anchor, in image, in live.policy)
+        {
+            Result::Ok(epoch) => Result::Ok(widen_u64(epoch)),
+            Result::Err(code) => Result::Err(FlightError::Recorder(code)),
+        },
+        Option::None => match vector.playback.try_get_mut(0) {
+            Option::Some(state) => check_yield(inout state, in image),
+            Option::None => Result::Err(FlightError::InvalidOperation),
+        },
+    };
+    result_of(inout vector.fault, answer)
+}
+
+// The worker calls this while its shard is parked. Both live recording
+// and deterministic playback advance the epoch only on a successful yield.
+pub fn checkpoint_arena_yield(
+    inout vector: EvidenceVector,
+    inout arena: ShardArena,
+    anchor: u64,
+    keyframe_every: u64,
+    inout scratch: EpochBuffer,
+) -> Result[u64, FlightError] {
+    let shape = match arena_epoch(in arena, keyframe_every) {
+        Result::Ok(value) => value,
+        Result::Err(code) => return Result::Err(FlightError::FlightArena(code)),
+    };
+    let mut writer = begin_yield(in vector, shape, in arena.dirty_list.as_slice(), inout scratch)?;
+    loop {
+        let next = yield_run(
+            in vector,
+            inout writer,
+            in arena.dirty_list.as_slice(),
+            inout scratch,
+        )?;
+        let Option::Some(run) = (next) else {
+            break;
+        };
+        if !copy_arena_range(in arena, run.offset, inout scratch.bytes[run.start..run.end]) {
+            return Result::Err(FlightError::InvalidOperation);
+        }
+    }
+    let epoch = finish_yield(inout vector, anchor, sink writer, inout scratch)?;
+    commit_epoch(inout arena);
+    Result::Ok(epoch)
+}
+
+// Trackers keep the dirty set until admission succeeds. Only the visible
+// runs returned by yield_run may be read from the parked worker.
+pub fn begin_yield(
+    in vector: EvidenceVector,
+    shape: PageEpoch,
+    in dirty: Slice[u32],
+    inout scratch.{bytes}: EpochBuffer,
+) -> Result[PageWriter, FlightError] {
+    if let Option::Some(error) = vector.fault {
+        return Result::Err(error);
+    }
+    match begin_pages(shape, in dirty, inout scratch) {
+        Result::Ok(writer) => Result::Ok(writer),
+        Result::Err(code) => Result::Err(FlightError::FlightArena(code)),
+    }
+}
+
+pub fn yield_run(
+    in vector: EvidenceVector,
+    inout writer.{at, end, full, index, layout.count, layout.width, pos, shards}: PageWriter,
+    in dirty: Slice[u32],
+    inout scratch.{bytes}: EpochBuffer,
+) -> Result[Option[PageRun], FlightError] {
+    let run = match vector.live.try_get(0) {
+        Option::Some(live) => next_page_run(inout writer, in dirty, inout scratch, in live.policy),
+        Option::None => {
+            let policy = new_policy();
+            next_page_run(inout writer, in dirty, inout scratch, in policy)
+        },
+    };
+    match run {
+        Result::Ok(next) => Result::Ok(next),
+        Result::Err(code) => Result::Err(FlightError::FlightArena(code)),
+    }
+}
+
+pub fn finish_yield(
+    inout vector: EvidenceVector,
+    anchor: u64,
+    sink writer: PageWriter,
+    inout scratch: EpochBuffer,
+) -> Result[u64, FlightError] {
+    if let Option::Some(error) = vector.fault {
+        return Result::Err(error);
+    }
+    let encoded = match finish_pages(sink writer, inout scratch) {
+        Result::Ok(frame) => frame,
+        Result::Err(code) => return Result::Err(FlightError::FlightArena(code)),
+    };
+    let image = scratch.bytes[0..encoded.len];
+    let answer = match vector.live.try_get_mut(0) {
+        Option::Some(live) =>
+            match capture_sharded_snapshot(inout live.ring, anchor, in image, encoded.layout)
+        {
+            Result::Ok(epoch) => Result::Ok(widen_u64(epoch)),
+            Result::Err(code) => Result::Err(FlightError::Recorder(code)),
+        },
+        Option::None => match vector.playback.try_get_mut(0) {
+            Option::Some(state) => check_yield(inout state, in image),
+            Option::None => Result::Err(FlightError::InvalidOperation),
+        },
+    };
+    result_of(inout vector.fault, answer)
+}
+
+// A delta is not a stand-alone worker image. Reconstruct the entire
+// retained chain before permitting the first effect of the resumed shard.
+pub fn restore_arena_checkpoint(
+    inout vector.{playback}: EvidenceVector,
+    max_arena_bytes: u64,
+) -> Result[Option[RestoredArena], FlightError] {
+    match vector.playback.try_get_mut(0) {
+        Option::None => Result::Ok(Option::None),
+        Option::Some(state) => {
+            let Option::Some(idx) = state.snapshot else {
+                return Result::Ok(Option::None);
+            };
+            let restored_arena = match restore_indexed(in state.bundle, idx, max_arena_bytes) {
+                Result::Ok(value) => value,
+                Result::Err(code) => return Result::Err(FlightError::FlightArena(code)),
+            };
+            state.snapshot = Option::None;
+            Result::Ok(Option::Some(restored_arena))
+        },
+    }
+}
+
+// A Pulse Clock returns millisecond ticks. Its trace anchor can come
+// from a different clock, including the worker CPU's hardware counter.
+pub copy struct ClockSample {
+    pub ticks: u64,
+    pub anchor: u64,
+}
+
+pub linear effect ClockSource {
+    fn sample() -> ClockSample;
+}
+
+pub const CLOCK_NOW: u16 = 0;
+
+fn inject_word(
+    inout state: Playback,
+    fiber: u64,
+    effect: u16,
+    op: u16,
+) -> Result[u64, FlightError] {
+    let i = match expect(in state, fiber, effect, op) {
+        Result::Ok(index) => index,
+        Result::Err(error) => return Result::Err(error),
+    };
+    match state.bundle.records.try_get(i) {
+        Option::Some(event) => {
+            if event.payload.len() == WORD_BYTES {
+                let value = event.payload.try_read_u64_le(0).unwrap_or(0);
+                state.next = state.next +% 1;
+                return Result::Ok(value);
+            }
+            Result::Err(FlightError::Divergence(state.next))
+        },
+        Option::None => Result::Err(FlightError::UnexpectedEnd(state.next)),
+    }
+}
+
+fn exchange_word(
+    inout vector: EvidenceVector,
+    site: Site,
+    effect: u16,
+    op: u16,
+    value: u64,
+) -> Result[u64, FlightError] {
+    if let Option::Some(error) = vector.fault {
+        return Result::Err(error);
+    }
+    let answer = match vector.live.try_get_mut(0) {
+        Option::Some(live) => {
+            let mask = if effect == CLOCK_ID && op == CLOCK_NOW {
+                live.clock_mask
+            } else {
+                word_mask(in live.policy, effect, op)
+            };
+            match record_word(
+                inout live.ring,
+                site.fiber_id,
+                site.anchor,
+                effect,
+                op,
+                value & mask,
+            ) {
+                Result::Ok(_) => Result::Ok(value),
+                Result::Err(code) => Result::Err(FlightError::Recorder(code)),
+            }
+        },
+        Option::None => match vector.playback.try_get_mut(0) {
+            Option::Some(state) => inject_word(inout state, site.fiber_id, effect, op),
+            Option::None => Result::Err(FlightError::InvalidOperation),
+        },
+    };
+    result_of(inout vector.fault, answer)
+}
+
+// A separate sampler keeps a worker's Pulse Clock lexical to this scope.
+// Only the live branch asks for an OS or hardware sample. Clock::now is
+// linear, so a failed read must still resume. The handler and the shard
+// both reject the result, including if the caller ignores this error.
+pub fn with_clock[T: mod affine](
+    fiber: u64,
+    sink body: fn() -> T eff [Clock, FlightLog],
+) -> Result[T, FlightError] eff [FlightLog, ClockSource] {
+    let clean: Option[FlightError] = Option::None;
+    handle Clock state fault = clean in {
+        body()
+    } with {
+        return (value, error) => match error {
+            Option::Some(reason) => Result::Err(reason),
+            Option::None => Result::Ok(value),
+        },
+        now(_, resume) => {
+            let sample = if FlightLog::begin_word(CLOCK_NOW) {
+                ClockSource::sample()
+            } else {
+                ClockSample { ticks: 0, anchor: 0 }
+            };
+            let site = Site { fiber_id: fiber, anchor: sample.anchor };
+            let answer = FlightLog::finish_word(site, Capability::Clock, CLOCK_NOW, sample.ticks);
+            let ticks = match answer {
+                Result::Ok(t) => t,
+                Result::Err(_) => 0,
+            };
+            let error = match answer {
+                Result::Ok(_) => Option::None,
+                Result::Err(reason) => Option::Some(reason),
+            };
+            resume(ticks, error)
+        },
+    }
+}
