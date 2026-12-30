@@ -5823,7 +5823,7 @@ The *hardware domain-isolated tier* uses *Intel Memory Protection Keys (`WRPKRU`
 
 Each call runs C on a fresh stack with guard pages, under the restricted rights, and restores the host's rights on return. A call maps and protects that stack with system calls, so it costs far more than a direct call. Memory that none of the three keys tags, such as the C library's own data, stays accessible to C.
 
-An argument is a number, a `bool`, an `enum`, a handle, or a pointer to one integer or `c struct` value. A pointer argument is lent for the call: C can read what it points to, and can write it only for `inout` and `out`, whose writes the caller sees on return. A write through an `in` pointer faults. A slice, string, mapping, callback or variadic parameter cannot cross the fence, and the build refuses a program that calls such a function in this tier.
+An argument is a number, a `bool`, an `enum`, a handle, a pointer to one integer or `c struct` value, a slice with a `@len_elems` or `@len_bytes` length, or a `CStr` or `CWStr` string. A pointer, slice or string is lent for the call: C can read the value, the slice's elements or the string up to its NUL, and can write them only for `inout` and `out`, whose writes the caller sees on return. A write through an `in` pointer, slice or string faults. C can be lent a copy, so an address that it returns or keeps from such an argument does not name the caller's memory. A `@retains` buffer, `CStrArray`, mapping, callback or variadic parameter cannot cross the fence, and the build refuses a program that calls such a function in this tier.
 
 The tier needs the following, and `vesper build` refuses a program that lacks one of the first three:
 
