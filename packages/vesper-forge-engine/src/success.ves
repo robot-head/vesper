@@ -17,8 +17,17 @@ use self::authority::{
     effect_index,
     has_effect,
 };
-use self::expand::{NONE, Rows, field, rows_of, toks_of};
-use self::render::{Expanded, INV_SPAN, INV_WORDS, MAP_GENERATED, function_name, identity_map};
+use self::expand::{Rows, field, rows_of, toks_of};
+use self::render::{
+    Expanded,
+    INV_SPAN,
+    INV_WORDS,
+    MAP_GENERATED,
+    function_name,
+    identity_map,
+    invocation_at,
+    invoked_by,
+};
 use self::report::{
     Evidence,
     PROVENANCE_SCHEMA,
@@ -44,7 +53,7 @@ const PACKAGE_BUILTIN_ID: u64 = 0;
 const PACKAGE_SOURCE_ID: u64 = 1;
 
 fn word(in w: Slice[u64], i: u64) -> u64 {
-    w.try_get(i).unwrap_or(NONE)
+    w.try_get(i).unwrap_or(0)
 }
 
 // ------------------------------------------------------------ the headers
@@ -209,11 +218,20 @@ fn put_requirements(inout out_: ChunkSeq[u8], in x: Expanded, in sets: EffectSet
     }
 }
 
-fn put_node(inout out_: ChunkSeq[u8], in x: Expanded, package: u64, item: u64, direct: u64) {
+// A builtin has no row of direct requirements.
+fn put_node(
+    inout out_: ChunkSeq[u8],
+    in x: Expanded,
+    package: u64,
+    item: u64,
+    direct: Option[u64],
+) {
     put(inout out_, in "{\"def\":");
     put_def_id(inout out_, package, item);
     put(inout out_, in ",\"direct\":[");
-    put_requirements(inout out_, in x, in x.direct, direct);
+    if let Option::Some(row) = direct {
+        put_requirements(inout out_, in x, in x.direct, row);
+    }
     put(inout out_, in "],\"residual_row\":[],\"edges\":[");
 }
 
@@ -238,11 +256,11 @@ fn graph_version(
     put_digest_array(inout json, in expanded);
     put(inout json, in ",[");
     // The wrapping intrinsics: add, sub, mul.
-    put_node(inout json, in x, PACKAGE_BUILTIN_ID, BUILTIN_ADD, NONE);
+    put_node(inout json, in x, PACKAGE_BUILTIN_ID, BUILTIN_ADD, Option::None);
     put(inout json, in "]},");
-    put_node(inout json, in x, PACKAGE_BUILTIN_ID, BUILTIN_SUB, NONE);
+    put_node(inout json, in x, PACKAGE_BUILTIN_ID, BUILTIN_SUB, Option::None);
     put(inout json, in "]},");
-    put_node(inout json, in x, PACKAGE_BUILTIN_ID, BUILTIN_MUL, NONE);
+    put_node(inout json, in x, PACKAGE_BUILTIN_ID, BUILTIN_MUL, Option::None);
     put(inout json, in "]}");
     for op in x.effects.ops {
         if parameterized(in x.effects, field(x.effects.paths.aux, op)) {
@@ -250,13 +268,13 @@ fn graph_version(
         }
         let node = field(x.effects.paths.item, op);
         put(inout json, in ",");
-        put_node(inout json, in x, PACKAGE_SOURCE_ID, field(x.fn_item, node), node);
+        put_node(inout json, in x, PACKAGE_SOURCE_ID, field(x.fn_item, node), Option::Some(node));
         put(inout json, in "]}");
     }
     for q in 0..order.len() {
         let fi = field_of(order, q);
         put(inout json, in ",");
-        put_node(inout json, in x, PACKAGE_SOURCE_ID, field(x.fn_item, fi), fi);
+        put_node(inout json, in x, PACKAGE_SOURCE_ID, field(x.fn_item, fi), Option::Some(fi));
         let first = field(x.fn_calls_first, fi);
         for e in 0..field(x.fn_calls_count, fi) {
             if e > 0 {
@@ -276,7 +294,7 @@ fn graph_version(
 }
 
 fn field_of(in col: Slice[u64], i: u64) -> u64 {
-    col.try_get(i).unwrap_or(NONE)
+    col.try_get(i).unwrap_or(0)
 }
 
 // The bindings identity of the original source.
@@ -342,8 +360,8 @@ fn identity_of(
         put_def_id(inout json, PACKAGE_SOURCE_ID, item);
         put(inout json, in ",\"path\":");
         let mut is_function = false;
-        let mut name_s = NONE;
-        let mut name_e = NONE;
+        let mut name_s: u64 = 0;
+        let mut name_e: u64 = 0;
         let mut found = false;
         for fi in 0..x.fn_name_s.len() {
             if field(x.fn_item, fi) == item {
@@ -563,7 +581,7 @@ fn put_record(
     put(inout out_, in ",\"generated\":[");
     let mut n: u64 = 0;
     for i in 0..x.m_kind.len() {
-        if field(x.m_kind, i) == MAP_GENERATED && field(x.m_inv, i) == e {
+        if field(x.m_kind, i) == MAP_GENERATED && invoked_by(in x, i, e) {
             if n > 0 {
                 put(inout out_, in ",");
             }
@@ -708,12 +726,11 @@ pub fn put_map(inout out_: ChunkSeq[u8], in x: Expanded, in source: Slice[u8]) {
         put(inout out_, in ",\"original\":");
         put_range(inout out_, field(x.m_os, i), field(x.m_oe, i));
         if field(x.m_kind, i) == MAP_GENERATED {
-            let e = field(x.m_inv, i);
             put(inout out_, in ",\"kind\":\"generated\",\"macro\":");
-            if e == NONE {
-                put(inout out_, in "null");
-            } else {
+            if let Option::Some(e) = invocation_at(in x, i) {
                 put_string(inout out_, in source[field(x.inv_name_s, e)..field(x.inv_name_e, e)]);
+            } else {
+                put(inout out_, in "null");
             }
             put(inout out_, in "}");
         } else {
