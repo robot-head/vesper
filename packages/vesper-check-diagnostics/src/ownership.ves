@@ -6649,7 +6649,7 @@ fn move_conflicts(
     let reinit = if terminal {
         NONE32
     } else {
-        reinit_assign(in ck, e)
+        reinit_assign(in ck, e, root, site)
     };
     let branched = reinit == NONE32 && !terminal && reinit_by_branches(in ck, e, root, site, end);
     if reinit != NONE32 {
@@ -6832,7 +6832,7 @@ fn jumps_between(in ck: Ck, from: u64, to: u64, breaks: bool) -> bool {
 // The assignment that gives the moved place `e` a new value before anything
 // can read it: one of exactly that place which a later statement of the move's
 // own block runs, with no `break`, `continue` or closure in between.
-fn reinit_assign(in ck: Ck, e: u32) -> u32 {
+fn reinit_assign(in ck: Ck, e: u32, root: u32, site: u64) -> u32 {
     let moved = ck.ex(e);
     let (block, at) = move_statement(in ck, e);
     if block == NONE32 {
@@ -6844,7 +6844,7 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
             Option::Some(x) => x,
             Option::None => return NONE32,
         };
-        let assign = assignment_run(in ck, stmt.value, e);
+        let assign = assignment_run(in ck, stmt.value, e, root, site);
         if assign != NONE32 {
             if jumps_between(in ck, moved.end, ck.ex(assign).start, true) {
                 return NONE32;
@@ -6856,12 +6856,29 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
 }
 
 // The assignment of exactly the place moved by `e` that running `at` always
-// reaches: `at` itself, or one in the blocks it runs.
-fn assignment_run(in ck: Ck, at: u32, e: u32) -> u32 {
+// reaches: `at` itself, or one in the blocks and handled bodies it runs. A
+// handled body counts when every operation clause resumes it and none names
+// the moved binding, so no clause can leave it unassigned or read it first.
+fn assignment_run(in ck: Ck, at: u32, e: u32, root: u32, site: u64) -> u32 {
     let x = ck.ex(at);
     let moved = ck.ex(e);
     if x.kind == E_ASSIGN && x.start >= moved.end && same_place(in ck, x.x, e) {
         return at;
+    }
+    if x.kind == E_HANDLE {
+        // The first clause is the return clause, which follows the body.
+        for c in 1..widen_u64(x.n) {
+            let clause = match ck.clauses.try_get(widen_u64(x.a) +% c) {
+                Option::Some(cl) => ck.ex(cl.body),
+                Option::None => return NONE32,
+            };
+            if !clause_resumes(in ck, x, c)
+                || names_binding_overlapping(in ck, root, site, clause.start, clause.end, moved, e)
+            {
+                return NONE32;
+            }
+        }
+        return assignment_run(in ck, x.x, e, root, site);
     }
     if x.kind != E_BLOCK {
         return NONE32;
@@ -6869,7 +6886,7 @@ fn assignment_run(in ck: Ck, at: u32, e: u32) -> u32 {
     for j in 0..(widen_u64(x.n) +% 1) {
         let item = block_item(in ck, x, j);
         if item != NONE32 {
-            let found = assignment_run(in ck, item, e);
+            let found = assignment_run(in ck, item, e, root, site);
             if found != NONE32 {
                 return found;
             }
@@ -7670,7 +7687,8 @@ fn loop_move_finding(
     let moved = ck.ex(e);
     // A field assigned again after the move holds a value in the next
     // iteration.
-    let field = moved.kind == E_FIELD && reinit_assign(in ck, e) == NONE32;
+    let field = moved.kind == E_FIELD
+        && reinit_assign(in ck, e, root, root_site(in ck, e)) == NONE32;
     if (moved.kind != E_NAME && !field) || matched || returned {
         return false;
     }

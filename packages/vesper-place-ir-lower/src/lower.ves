@@ -521,6 +521,9 @@ pub struct L {
     // Keep the self calls of a force function as calls, for a consumer that
     // models recursion and not loops.
     keep_self_calls: bool,
+    // For the IR check, the places each handled body assigns: the handle's
+    // operand start, the count, then a root and a path for each.
+    handler_restores: ChunkSeq[u64],
     tail: Tail,
     ctx: Ctx,
     ast: Ast,
@@ -670,6 +673,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
     let empty_path = program.add_path(in empty);
     L {
         keep_self_calls: false,
+        handler_restores: ChunkSeq::new[u64](),
         tail: Tail { name: NONE32, header: 0 },
         verification_matches: false,
         verification_regions: false,
@@ -10416,6 +10420,63 @@ fn handler_tail_move(in l: L, body: u64) -> u32 {
     }
 }
 
+// Records under the handle at `ops_start` the places that its body always
+// assigns, which hold a value again after it.
+fn record_restores(inout l: L, ops_start: u64, body: u64) {
+    let mut places = ChunkSeq::new[u64]();
+    let mut bound = ChunkSeq::new[u64]();
+    assigned_places(inout l, body, inout bound, inout places);
+    if places.is_empty() {
+        return;
+    }
+    l.handler_restores.push(ops_start);
+    l.handler_restores.push(places.len() / 2);
+    l.handler_restores.extend(in places.as_slice());
+}
+
+// The places `id` assigns whenever it runs: itself an assignment, or the
+// statements and value of a block. `bound` holds the patterns of the `let`s
+// passed, whose names are not the enclosing function's.
+fn assigned_places(inout l: L, id: u64, inout bound: ChunkSeq[u64], inout places: ChunkSeq[u64]) {
+    let ex = l.ast.ex(id);
+    if ex.kind == X_BLOCK {
+        for i in 0..ex.n {
+            let stmt_at = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
+            let value = l.ast.x(add(stmt_at, BLOCK_STATEMENT_VALUE_OFFSET));
+            assigned_places(inout l, value, inout bound, inout places);
+            if l.ast.x(stmt_at) == BLOCK_LET {
+                bound.push(l.ast.x(add(stmt_at, BLOCK_STATEMENT_PATTERN_OFFSET)));
+            }
+        }
+        if ex.b != NONE64 {
+            assigned_places(inout l, ex.b, inout bound, inout places);
+        }
+        return;
+    }
+    if ex.kind != X_ASSIGN || ex.a != w(l.assign_sym) {
+        return;
+    }
+    let mut at = l.ast.ex(ex.b);
+    while at.kind == X_FIELD {
+        at = l.ast.ex(at.a);
+    }
+    if at.kind != X_NAME {
+        return;
+    }
+    for i in 0..bound.len() {
+        if pattern_binds(in l, bound.try_get(i).unwrap_or(0), n32(at.a)) {
+            return;
+        }
+    }
+    let mut syms: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
+    let root = place(inout l, ex.b, inout syms, false);
+    if root != NONE32 {
+        places.push(w(root));
+        places.push(l.program.add_path(in syms));
+    }
+    return_vector[u32](inout l.ctx.types.work.ids, sink syms);
+}
+
 fn handler(inout l: L, ex: Ex) -> u32 {
     prepare_handler(inout l, ex);
     let handler_row = l.ast.handler(ex.a);
@@ -10465,6 +10526,7 @@ fn handler(inout l: L, ex: Ex) -> u32 {
         // Path zero is the whole binding.
         put(inout l, 0, Tag::Path);
     }
+    record_restores(inout l, ops_start, handler_row.body);
     // A handler a rewrite synthesizes can have a span the checker gave no
     // type: it takes the type its row names.
     let named = hd_out_ty(handler_row);
@@ -10692,6 +10754,7 @@ fn dummy_low() -> L {
     let program = program_new();
     L {
         keep_self_calls: false,
+        handler_restores: ChunkSeq::new[u64](),
         tail: Tail { name: NONE32, header: 0 },
         verification_matches: false,
         verification_regions: false,
