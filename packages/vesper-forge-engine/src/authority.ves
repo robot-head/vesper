@@ -11,7 +11,7 @@ use @vesper/check-lower-input::ircheck::call_vars;
 use @vesper/json-doc::json::{put, put_string};
 use @vesper/place-ir::Op;
 use self::classify::{Effects, MAX_DEPTH, builtin_type, parameterized};
-use self::expand::{NONE, field};
+use self::expand::field;
 use self::render::{Expanded, MAP_SOURCE};
 use self::scope::{D_OP, PACKAGE_SOURCE, bytes_equal, bytes_less, def_find};
 
@@ -148,7 +148,7 @@ fn requirement(
     in types: Types,
     in names: Names,
     in vars: Vars,
-) -> u64 {
+) -> Option[u64] {
     let start = field(effects.params, owner);
     let stop = field(effects.params, owner +% 1);
     let (args, display) = match argument_text(
@@ -161,7 +161,7 @@ fn requirement(
         in vars,
     ) {
         Option::Some(text) => text,
-        Option::None => return NONE,
+        Option::None => return Option::None,
     };
     // Graph nodes share a slot whenever the effect and its full argument
     // list match. The digest uses BTreeSet order, independent of call order.
@@ -178,7 +178,7 @@ fn requirement(
             let hi = field(effects.boundaries, other +% 1);
             let prior = compare(in effects.arguments.as_slice(), lo, hi, in args.as_slice());
             if prior == 0 {
-                return other;
+                return Option::Some(other);
             }
             if prior < 0 {
                 continue;
@@ -203,7 +203,7 @@ fn requirement(
         at = at -% 1;
     }
     effects.sorted.try_set(pos, slot);
-    slot
+    Option::Some(slot)
 }
 
 // Resolve functions by symbol. PlaceIR function order need not match
@@ -268,16 +268,16 @@ pub fn derive_graph(
     }
     for fi in 0..count {
         let sym = symbols.try_get(fi).unwrap_or(0);
-        let mut row = NONE;
+        let mut found_row: Option[u64] = Option::None;
         for i in 0..l.program.fn_count() {
             if l.program.function(i).name == sym {
-                row = i;
+                found_row = Option::Some(i);
                 break;
             }
         }
-        if row == NONE {
+        let Option::Some(row) = found_row else {
             return false;
-        }
+        };
         let f = l.program.function(row);
         let first = x.calls.len();
         x.fn_calls_first.push(first);
@@ -331,21 +331,27 @@ pub fn derive_graph(
                         let mut path = ChunkSeq::new[u8]();
                         l.ctx.names.write(callee, inout path);
                         let target = def_find(in x.effects.paths, in path.as_slice());
-                        if target != NONE && field(x.effects.paths.kind, target) == D_OP {
-                            let owner = field(x.effects.paths.aux, target);
+                        let mut operation: Option[u64] = Option::None;
+                        if let Option::Some(at) = target {
+                            if field(x.effects.paths.kind, at) == D_OP {
+                                operation = Option::Some(at);
+                            }
+                        }
+                        if let Option::Some(at) = operation {
+                            let owner = field(x.effects.paths.aux, at);
                             let mut slot = owner;
                             if parameterized(in x.effects, owner) {
                                 let vars = call_vars(in calls, inst.s0, inst.s1);
-                                slot = requirement(
+                                let Option::Some(wanted) = requirement(
                                     inout x.effects,
                                     owner,
                                     in l.ctx.types,
                                     in l.ctx.names,
                                     in vars,
-                                );
-                                if slot == NONE {
+                                ) else {
                                     return false;
-                                }
+                                };
+                                slot = wanted;
                             }
                             include_effect(inout x.direct, effect_index(slot));
                             found = true;
@@ -435,10 +441,14 @@ fn apply_grants(
     let req_kinds = BUILTIN_REQUIREMENTS +% x.effects.owners.len();
     let mut violations = ChunkSeq::new[Violation]();
     let mut scratch = WitnessSearch { paths: ChunkSeq::new[u64](), queue: ChunkSeq::new[u64]() };
-    let mut first_fn = NONE;
+    // The first function in source order with a violation.
+    let mut first_fn: Option[u64] = Option::None;
     // Reuse the traversal storage for every operation.
-    let mut seen = ChunkSeq::new[u64]();
-    let mut witness = ChunkSeq::new[u64]();
+    let mut seen = ChunkSeq::new[bool]();
+    // The function a reached function was first called from, and the first
+    // function that needs each requirement.
+    let mut parent = ChunkSeq::new[Option[u64]]();
+    let mut witness = ChunkSeq::new[Option[u64]]();
     for o in 0..x.op_fn.len() {
         begin_set(inout x.requirements);
         if field(x.op_exp_count, o) == 0 || field(x.op_pkg, o) != PACKAGE_SOURCE {
@@ -449,10 +459,12 @@ fn apply_grants(
             return false;
         }
         seen.clear();
-        seen.resize(x.direct.starts.len(), SEEN_NONE);
-        seen.try_set(callee, SEEN_ROOT);
+        seen.resize(x.direct.starts.len(), false);
+        seen.try_set(callee, true);
+        parent.clear();
+        parent.resize(x.direct.starts.len(), Option::None);
         witness.clear();
-        witness.resize(req_kinds, NONE);
+        witness.resize(req_kinds, Option::None);
         scratch.queue.clear();
         scratch.queue.push(callee);
         let mut head: u64 = 0;
@@ -460,37 +472,39 @@ fn apply_grants(
             let d = field(scratch.queue, head);
             head = head +% 1;
             for bit in 0..req_kinds {
-                if field(witness, bit) == NONE && has_effect(in x.direct, d, bit) {
-                    witness.try_set(bit, d);
+                if !entry(in witness, bit).is_some() && has_effect(in x.direct, d, bit) {
+                    witness.try_set(bit, Option::Some(d));
                 }
             }
             let first = field(x.fn_calls_first, d);
             for e in 0..field(x.fn_calls_count, d) {
                 let next = field(x.calls, first +% e);
-                if next < x.direct.starts.len() && field(seen, next) == SEEN_NONE {
-                    seen.try_set(next, d +% SEEN_PARENT_OFFSET);
+                if next < x.direct.starts.len() && !seen.try_get(next).unwrap_or(true) {
+                    seen.try_set(next, true);
+                    parent.try_set(next, Option::Some(d));
                     scratch.queue.push(next);
                 }
             }
         }
         let caller = field(x.op_fn, o);
         for bit in 0..req_kinds {
-            let end = field(witness, bit);
-            if end == NONE {
+            let Option::Some(end) = entry(in witness, bit) else {
                 continue;
-            }
+            };
             include_effect(inout x.requirements, bit);
             // Keep requirements for all operations, but only report
             // violations in the first function in source order.
-            if caller > first_fn {
-                continue;
+            if let Option::Some(first) = first_fn {
+                if caller > first {
+                    continue;
+                }
             }
             let required = if bit < BUILTIN_REQUIREMENTS {
                 bit
             } else {
                 effect_index(field(x.effects.owners, bit -% BUILTIN_REQUIREMENTS))
             };
-            let mut path_first = NONE;
+            let mut path_first: Option[u64] = Option::None;
             for q in 0..field(x.op_exp_count, o) {
                 let exp = field(x.op_exps, field(x.op_exp_first, o) +% q);
                 let definition = field(x.ex_def, exp);
@@ -499,23 +513,26 @@ fn apply_grants(
                 {
                     continue;
                 }
-                if caller < first_fn {
+                let mut earlier = true;
+                if let Option::Some(first) = first_fn {
+                    earlier = caller < first;
+                }
+                if earlier {
                     violations.clear();
                     scratch.paths.clear();
-                    first_fn = caller;
+                    first_fn = Option::Some(caller);
                 }
-                if path_first == NONE {
+                if !path_first.is_some() {
                     // Follow parents only for a denied requirement. The
                     // final report reads this range from root to leaf.
-                    path_first = scratch.paths.len();
+                    path_first = Option::Some(scratch.paths.len());
                     let mut cur = end;
                     loop {
                         scratch.paths.push(field(x.fn_item, cur));
-                        let up = field(seen, cur);
-                        if up <= SEEN_ROOT {
+                        let Option::Some(up) = entry(in parent, cur) else {
                             break;
-                        }
-                        cur = up -% SEEN_PARENT_OFFSET;
+                        };
+                        cur = up;
                     }
                 }
                 violations.push(Violation {
@@ -523,8 +540,8 @@ fn apply_grants(
                     expansion: exp,
                     item: field(x.fn_item, callee),
                     requirement: bit +% 1,
-                    path_first,
-                    path_count: scratch.paths.len() -% path_first,
+                    path_first: path_first.unwrap_or(0),
+                    path_count: scratch.paths.len() -% path_first.unwrap_or(0),
                 });
             }
         }
@@ -577,9 +594,9 @@ fn apply_grants(
 
 // The encoding of the breadth-first parents: unvisited, the root, or the
 // parent's function number plus the offset (so both marks stay distinct).
-const SEEN_NONE: u64 = 0;
-const SEEN_ROOT: u64 = 1;
-const SEEN_PARENT_OFFSET: u64 = 2;
+fn entry(in rows: ChunkSeq[Option[u64]], i: u64) -> Option[u64] {
+    rows.try_get(i).unwrap_or(Option::None)
+}
 
 fn violation_before(in rows: Slice[Violation], left: u64, right: u64) -> bool {
     guard let Option::Some(a) = rows.try_get(left) else {

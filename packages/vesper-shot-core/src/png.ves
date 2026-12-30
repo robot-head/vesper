@@ -52,7 +52,6 @@ const MIN_MATCH: u64 = 3;
 const MAX_MATCH: u64 = 258;
 const HASH_SIZE: u64 = 32768;
 const HASH_MASK: u64 = 32767;
-const NO_POSITION: u64 = 18446744073709551615;
 const END_OF_BLOCK: u64 = 256;
 const FIRST_LENGTH_SYMBOL: u64 = 257;
 const LENGTH_CODES: u64 = 29;
@@ -195,6 +194,8 @@ copy struct ZeroRun {
 
 struct Bits {
     table: ChunkSeq[u64],
+    // Per hash, the position of the latest match with it.
+    heads: ChunkSeq[Option[u64]],
     bytes: ChunkSeq[u8],
     buffer: u64,
     count: u64,
@@ -238,7 +239,6 @@ fn code_table() -> ChunkSeq[u64] {
         let prefix = packed_prefix(in table.as_slice(), i);
         table.push(prefix);
     }
-    table.resize(HASH_HEADS +% HASH_SIZE, NO_POSITION);
     table
 }
 
@@ -335,7 +335,9 @@ fn begin_stream() -> Bits {
     bytes.push(ZLIB_FLG);
     let written = bytes.len();
     bytes.resize(OUTPUT_BLOCK, 0);
-    let mut w = Bits { table: code_table(), bytes, buffer: 0, count: 0, written };
+    let mut heads = ChunkSeq::new[Option[u64]]();
+    heads.resize(HASH_SIZE, Option::None);
+    let mut w = Bits { table: code_table(), heads, bytes, buffer: 0, count: 0, written };
     put_bits(inout w, BLOCK_FINAL_FIXED, BLOCK_HEADER_BITS);
     w
 }
@@ -366,7 +368,7 @@ fn match_length(in data: Slice[u8], cand: u64, at: u64, limit: u64) -> u64 {
 // only after checking that a match is still in the retained history.
 // Defer the tail until we have full lookahead or reach the last row.
 fn deflate(
-    inout w.{buffer, bytes, count, written, table}: Bits,
+    inout w.{buffer, bytes, count, heads, written, table}: Bits,
     in data: Slice[u8],
     base: u64,
     start: u64,
@@ -418,18 +420,20 @@ fn deflate(
             let h = hash_at(in data, at);
             // Keep just the latest match per hash. Never index inside
             // a match, which can cover up to MAX_MATCH bytes.
-            let prev = match w.table.try_get(HASH_HEADS +% h) {
-                Option::Some(cursor) => cursor,
-                Option::None => NO_POSITION,
+            let found = match w.heads.try_get(h) {
+                Option::Some(head) => head,
+                Option::None => Option::None,
             };
             let pos = base +% at;
-            w.table.try_set(HASH_HEADS +% h, pos);
-            let dist = pos -% prev;
-            if prev != NO_POSITION && prev >= base && dist <= WINDOW {
-                let cand = prev -% base;
-                let limit = if room < MAX_MATCH { room } else { MAX_MATCH };
-                best_len = match_length(in data, cand, at, limit);
-                best_dist = dist;
+            w.heads.try_set(h, Option::Some(pos));
+            if let Option::Some(prev) = found {
+                let dist = pos -% prev;
+                if prev >= base && dist <= WINDOW {
+                    let cand = prev -% base;
+                    let limit = if room < MAX_MATCH { room } else { MAX_MATCH };
+                    best_len = match_length(in data, cand, at, limit);
+                    best_dist = dist;
+                }
             }
         }
         let mut step: u64 = 1;

@@ -1836,6 +1836,43 @@ fn return_reads_body(inout l: L, from: FnR, h: Hd) -> bool {
     false
 }
 
+// Whether an expression under `root`, in function `f`, is a function value that
+// performs `effect`. The rewrite retargets only calls made by name, so such a
+// value finds no clause once the handler is gone.
+fn holds_value_performing(inout l: L, f: FnR, root: u64, effect: u32) -> bool {
+    let locals = bound_names(in l, f);
+    let nodes = nodes_of(in l, root);
+    let mut named = ChunkSeq::new[u64]();
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_CALL {
+            continue;
+        }
+        let callee = l.ast.ex(node.a);
+        if callee.kind == X_NAME && !has_name(in locals, n32(callee.a)) {
+            named.push(node.a);
+        }
+    }
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        if has_node(in named, id) {
+            continue;
+        }
+        let mut ty = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, id);
+        let node = l.ast.ex(id);
+        if ty == NONE32 && node.kind == X_NAME {
+            ty = binding_type(inout l, f, n32(node.a));
+        }
+        if ty != NONE32
+            && l.ctx.types.kind(ty) == TyKind::Fn
+            && performs(in l, l.ctx.types.node(ty).r2, effect)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Rewrites the handler at `id`, in function `from`, when a function it reaches
 // calls itself or expands widely, or an operation lends an argument, and every
 // part of it has a shape the rewrite takes.
@@ -1912,6 +1949,21 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
     let lent = lends(in l, index);
     if !calls_itself && !lent && !expands_widely(inout l, h.body, in locals, effect.name) {
         return;
+    }
+    // A stateful or lending handler is removed, so every perform under it has
+    // to be one the rewrite can retarget.
+    if h.has_state || lent {
+        if holds_value_performing(inout l, from, h.body, effect.name) {
+            return;
+        }
+        for i in 0..reached.len() {
+            if let Option::Some(row) = reached.try_get(i) {
+                let g = l.ast.function(row.function);
+                if holds_value_performing(inout l, g, g.body, effect.name) {
+                    return;
+                }
+            }
+        }
     }
     // A function that holds a handler is rewritten where it is, so only the
     // calls rewritten here may name it. Any other function that only they name
