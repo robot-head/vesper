@@ -1,0 +1,161 @@
+// `vesper tempest`: `serve` answers Maelstrom on the standard streams, and
+// `check` judges a client history file (judge.ves).
+use @vesper-std/fs::{IoError, read_path_limit, with_host_stdio};
+use @vesper-std/io::Stdio;
+use @vesper-test/tempest::dsg::ConsistencyModel;
+use @vesper-test/tempest::maelstrom::server;
+use @vesper/tool-kit::{Arguments, argument, argument_count, arguments, print, report_error};
+use self::judge::{Judgement, Outcome, judge_list_append, judge_register};
+
+const LINE_FEED: u8 = 10;
+const STDIN_CHUNK_BYTES: u64 = 4096;
+// The longest Maelstrom message and history file taken.
+const MAX_LINE_BYTES: u64 = 16777216;
+const MAX_HISTORY_BYTES: u64 = 67108864;
+const EXIT_CONSISTENT: u64 = 0;
+const EXIT_VIOLATION: u64 = 1;
+const EXIT_USAGE: u64 = 2;
+const EXIT_UNKNOWN: u64 = 3;
+const COMMAND_ARGUMENT: u64 = 0;
+const KIND_ARGUMENT: u64 = 1;
+const FILE_ARGUMENT: u64 = 2;
+const MODEL_OPTION_ARGUMENT: u64 = 3;
+const MODEL_ARGUMENT: u64 = 4;
+const ARGUMENTS_WITHOUT_MODEL: u64 = 3;
+const ARGUMENTS_WITH_MODEL: u64 = 5;
+const USAGE: Str = "usage: vesper tempest serve | check register HISTORY | check list-append HISTORY [--model MODEL]";
+
+// Answers each input line until the input ends. False when a stream fails or a
+// line is too long.
+fn serve() -> bool eff [Stdio] {
+    let mut node = server();
+    let mut line = ChunkSeq::new[u8]();
+    loop {
+        let chunk = match Stdio::read_stdin(STDIN_CHUNK_BYTES) {
+            Result::Ok(bytes) => bytes,
+            Result::Err(_) => return false,
+        };
+        if chunk.is_empty() {
+            return true;
+        }
+        for byte in chunk.as_slice() {
+            if byte != LINE_FEED {
+                if line.len() == MAX_LINE_BYTES {
+                    return false;
+                }
+                line.push(byte);
+                continue;
+            }
+            let answer = node.step(in line.as_slice());
+            line.clear();
+            if answer.is_empty() {
+                continue;
+            }
+            if let Result::Err(_) = Stdio::write_stdout(sink answer) {
+                return false;
+            }
+            if let Result::Err(_) = Stdio::flush_stdout() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn model_named(in name: Slice[u8]) -> Option[ConsistencyModel] {
+    if name.eq(in "read-uncommitted".as_bytes()) {
+        return Option::Some(ConsistencyModel::ReadUncommitted);
+    }
+    if name.eq(in "read-committed".as_bytes()) {
+        return Option::Some(ConsistencyModel::ReadCommitted);
+    }
+    if name.eq(in "snapshot-isolation".as_bytes()) {
+        return Option::Some(ConsistencyModel::SnapshotIsolation);
+    }
+    if name.eq(in "repeatable-read".as_bytes()) {
+        return Option::Some(ConsistencyModel::RepeatableRead);
+    }
+    if name.eq(in "serializable".as_bytes()) {
+        return Option::Some(ConsistencyModel::Serializable);
+    }
+    if name.eq(in "strict-serializable".as_bytes()) {
+        return Option::Some(ConsistencyModel::StrictSerializable);
+    }
+    Option::None
+}
+
+fn usage() -> u64 eff [Ffi[StdFs]] {
+    report_error(in USAGE.as_bytes());
+    EXIT_USAGE
+}
+
+fn report(sink found: Judgement) -> u64 eff [Ffi[StdFs]] {
+    if !print(in found.report.as_slice()) {
+        return EXIT_USAGE;
+    }
+    match found.outcome {
+        Outcome::Passed => EXIT_CONSISTENT,
+        Outcome::Broken => EXIT_VIOLATION,
+        Outcome::Undecided => EXIT_UNKNOWN,
+        Outcome::BadInput => EXIT_USAGE,
+    }
+}
+
+fn history(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path_limit(in path, MAX_HISTORY_BYTES))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn check_history(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+    let count = argument_count(in args);
+    if count != ARGUMENTS_WITHOUT_MODEL && count != ARGUMENTS_WITH_MODEL {
+        return usage();
+    }
+    let form = argument(in args, KIND_ARGUMENT);
+    let lists = form.as_slice().eq(in "list-append".as_bytes());
+    if !lists && !form.as_slice().eq(in "register".as_bytes()) {
+        return usage();
+    }
+    let mut model = ConsistencyModel::StrictSerializable;
+    if count == ARGUMENTS_WITH_MODEL {
+        let option = argument(in args, MODEL_OPTION_ARGUMENT);
+        let name = argument(in args, MODEL_ARGUMENT);
+        let Option::Some(found) = model_named(in name.as_slice()) else {
+            return usage();
+        };
+        if !lists || !option.as_slice().eq(in "--model".as_bytes()) {
+            return usage();
+        }
+        model = found;
+    }
+    let path = argument(in args, FILE_ARGUMENT);
+    let Option::Some(text) = history(in path.as_slice()) else {
+        report_error(in "the history file could not be read".as_bytes());
+        return EXIT_USAGE;
+    };
+    if lists {
+        report(judge_list_append(in text.as_slice(), model))
+    } else {
+        report(judge_register(in text.as_slice()))
+    }
+}
+
+fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let args = arguments();
+    let command = argument(in args, COMMAND_ARGUMENT);
+    if command.as_slice().eq(in "check".as_bytes()) {
+        return check_history(in args);
+    }
+    if command.as_slice().eq(in "serve".as_bytes()) && argument_count(in args) == 1 {
+        return if with_host_stdio(serve) {
+            EXIT_CONSISTENT
+        } else {
+            EXIT_USAGE
+        };
+    }
+    usage()
+}

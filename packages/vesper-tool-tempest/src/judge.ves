@@ -1,0 +1,701 @@
+// `vesper tempest check`: a client history as JSON lines, judged by the Tempest
+// oracles. Each line is one event:
+//
+//   {"process":0,"type":"invoke","f":"write","key":"x","value":1,"time":10}
+//
+// `type` is `invoke`, `ok`, `fail` (the operation took no effect) or `info`
+// (its outcome is unknown). A process has one operation open at a time. `time`
+// is optional and defaults to the line's number.
+//
+// A register history has `read`, `write` and `cas` (`"value":[from,to]`), and
+// each key is checked for linearizability on its own. A list-append history
+// has `txn`, whose value is a list of `["append",key,n]` and `["r",key,null]`;
+// the `ok` line carries the lists read. Appended numbers are unique per key.
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    NULL,
+    Node,
+    OBJECT,
+    STRING,
+    failed,
+    field,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper-test/tempest::dsg::{Anomaly, ConsistencyModel};
+use @vesper-test/tempest::elle::{MicroOp, Report, Transaction, TxnStatus, analyze};
+use @vesper-test/tempest::linear::{
+    Completion,
+    DEFAULT_WGL_STEP_BUDGET,
+    LinearVerdict,
+    Operation,
+    check,
+};
+
+const LINE_FEED: u8 = 10;
+const COMMA: u8 = 44;
+const RIGHT_BRACKET: u8 = 93;
+const RIGHT_BRACE: u8 = 125;
+const CAS_PARTS: u64 = 2;
+const OP_PARTS: u64 = 3;
+
+pub copy enum Outcome {
+    Passed,
+    Broken,
+    Undecided,
+    BadInput,
+}
+
+// The outcome and the JSON line that reports it.
+pub struct Judgement {
+    pub outcome: Outcome,
+    pub report: ChunkSeq[u8],
+}
+
+copy enum Phase {
+    Invoked,
+    Answered,
+    Refused,
+    Unanswered,
+}
+
+copy struct Header {
+    process: u64,
+    phase: Phase,
+    time: u64,
+}
+
+// One name per distinct key, numbered in order of appearance.
+struct Keys {
+    bytes: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+fn keys() -> Keys {
+    Keys { bytes: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() }
+}
+
+impl Keys {
+    fn name(in self, id: u64) -> ChunkSeq[u8] {
+        let start = if id == 0 {
+            0
+        } else {
+            self.ends.try_get(id -% 1).unwrap_or(0)
+        };
+        let end = self.ends.try_get(id).unwrap_or(start);
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in self.bytes[start..end]);
+        text
+    }
+
+    // The number of a string or unsigned key, which keeps its JSON spelling.
+    fn number(inout self, in doc: Doc, node: Node) -> Option[u64] {
+        let mut text = ChunkSeq::new[u8]();
+        if kind(in doc, node) == STRING {
+            let mut plain = ChunkSeq::new[u8]();
+            put_str_of(inout plain, in doc, node);
+            put_string(inout text, in plain.as_slice());
+        } else {
+            let Option::Some(value) = u64_value(in doc, node) else {
+                return Option::None;
+            };
+            put_u64(inout text, value);
+        }
+        for id in 0..self.ends.len() {
+            let known = self.name(id);
+            if known.as_slice().eq(in text.as_slice()) {
+                return Option::Some(id);
+            }
+        }
+        self.bytes.extend(in text.as_slice());
+        self.ends.push(self.bytes.len());
+        Option::Some(self.ends.len() -% 1)
+    }
+}
+
+fn header(in doc: Doc, line: u64) -> Option[Header] {
+    let event = root(in doc);
+    let Option::Some(process) = u64_value(in doc, field(in doc, event, in "process")) else {
+        return Option::None;
+    };
+    let name = field(in doc, event, in "type");
+    let phase = if str_is(in doc, name, in "invoke".as_bytes()) {
+        Phase::Invoked
+    } else if str_is(in doc, name, in "ok".as_bytes()) {
+        Phase::Answered
+    } else if str_is(in doc, name, in "fail".as_bytes()) {
+        Phase::Refused
+    } else if str_is(in doc, name, in "info".as_bytes()) {
+        Phase::Unanswered
+    } else {
+        return Option::None;
+    };
+    let stamp = field(in doc, event, in "time");
+    let time = if stamp.is_none() {
+        line
+    } else {
+        let Option::Some(value) = u64_value(in doc, stamp) else {
+            return Option::None;
+        };
+        value
+    };
+    Option::Some(Header { process, phase, time })
+}
+
+// The byte range of line `at`, without its line feed, and the next line's start.
+fn line_at(in text: Slice[u8], at: u64) -> (u64, u64) {
+    let mut end = at;
+    while end < text.len() && text.try_get(end) != Option::Some(LINE_FEED) {
+        end = end +% 1;
+    }
+    (end, end +% 1)
+}
+
+fn member(inout r#out: ChunkSeq[u8], in name: Str, in value: Str) {
+    r#out.extend(in name.as_bytes());
+    put_string(inout r#out, in value.as_bytes());
+}
+
+fn verdict(in name: Str) -> ChunkSeq[u8] {
+    let mut report = ChunkSeq::new[u8]();
+    member(inout report, in "{\"verdict\":", in name);
+    report
+}
+
+fn done(outcome: Outcome, sink report: ChunkSeq[u8]) -> Judgement {
+    let mut text = report;
+    text.push(RIGHT_BRACE);
+    text.push(LINE_FEED);
+    Judgement { outcome, report: text }
+}
+
+fn malformed(line: u64, in why: Str) -> Judgement {
+    let mut report = verdict(in "malformed");
+    report.extend(in ",\"line\":".as_bytes());
+    put_u64(inout report, line);
+    member(inout report, in ",\"reason\":", in why);
+    done(Outcome::BadInput, sink report)
+}
+
+fn unknown(in why: Str) -> Judgement {
+    let mut report = verdict(in "unknown");
+    member(inout report, in ",\"reason\":", in why);
+    done(Outcome::Undecided, sink report)
+}
+
+// ---------------------------------------------------------------------------
+// Registers.
+
+copy enum Cell {
+    Unset,
+    Holding(u64),
+}
+
+impl Eq for Cell {
+    fn eq(in self, in other: Cell) -> bool {
+        self == other
+    }
+}
+
+copy enum Call {
+    Load,
+    Store(u64),
+    Swap(u64, u64),
+}
+
+copy enum Answer {
+    Holds(Cell),
+    Applied,
+    Missed,
+}
+
+impl Eq for Answer {
+    fn eq(in self, in other: Answer) -> bool {
+        self == other
+    }
+}
+
+fn apply(cell: Cell, call: Call) -> (Cell, Answer) {
+    match call {
+        Call::Load => (cell, Answer::Holds(cell)),
+        Call::Store(value) => (Cell::Holding(value), Answer::Applied),
+        Call::Swap(from, to) => if cell == Cell::Holding(from) {
+            (Cell::Holding(to), Answer::Applied)
+        } else {
+            (cell, Answer::Missed)
+        },
+    }
+}
+
+copy struct Entry {
+    key: u64,
+    process: u64,
+    open: bool,
+    op: Operation[Call, Answer],
+}
+
+fn call_of(in doc: Doc) -> Option[Call] {
+    let event = root(in doc);
+    let function = field(in doc, event, in "f");
+    let value = field(in doc, event, in "value");
+    if str_is(in doc, function, in "read".as_bytes()) {
+        return Option::Some(Call::Load);
+    }
+    if str_is(in doc, function, in "write".as_bytes()) {
+        let Option::Some(written) = u64_value(in doc, value) else {
+            return Option::None;
+        };
+        return Option::Some(Call::Store(written));
+    }
+    if !str_is(in doc, function, in "cas".as_bytes()) || items(in doc, value) != CAS_PARTS {
+        return Option::None;
+    }
+    let Option::Some(from) = u64_value(in doc, item(in doc, value, 0)) else {
+        return Option::None;
+    };
+    let Option::Some(to) = u64_value(in doc, item(in doc, value, 1)) else {
+        return Option::None;
+    };
+    Option::Some(Call::Swap(from, to))
+}
+
+fn answer_of(in doc: Doc, call: Call) -> Option[Answer] {
+    if call != Call::Load {
+        return Option::Some(Answer::Applied);
+    }
+    let value = field(in doc, root(in doc), in "value");
+    if kind(in doc, value) == NULL {
+        return Option::Some(Answer::Holds(Cell::Unset));
+    }
+    let Option::Some(found) = u64_value(in doc, value) else {
+        return Option::None;
+    };
+    Option::Some(Answer::Holds(Cell::Holding(found)))
+}
+
+fn open_entry(in entries: Slice[Entry], process: u64) -> Option[u64] {
+    let mut at = entries.len();
+    while at > 0 {
+        at = at -% 1;
+        if let Option::Some(entry) = entries.try_get(at) {
+            if entry.process == process && entry.open {
+                return Option::Some(at);
+            }
+        }
+    }
+    Option::None
+}
+
+// Records one register event; false when the line does not fit the history.
+fn register_event(
+    inout entries: ChunkSeq[Entry],
+    inout keys: Keys,
+    in doc: Doc,
+    head: Header,
+) -> bool {
+    let pending = open_entry(in entries.as_slice(), head.process);
+    if head.phase == Phase::Invoked {
+        let Option::Some(call) = call_of(in doc) else {
+            return false;
+        };
+        let Option::Some(key) = keys.number(in doc, field(in doc, root(in doc), in "key")) else {
+            return false;
+        };
+        if pending.is_some() {
+            return false;
+        }
+        entries.push(Entry {
+            key,
+            process: head.process,
+            open: true,
+            op: Operation { invoke_ns: head.time, op: call, completion: Completion::Open },
+        });
+        return true;
+    }
+    let Option::Some(at) = pending else {
+        return false;
+    };
+    let Option::Some(found) = entries.try_get(at) else {
+        return false;
+    };
+    let mut entry = found;
+    entry.open = false;
+    match head.phase {
+        Phase::Answered => {
+            let Option::Some(answer) = answer_of(in doc, entry.op.op) else {
+                return false;
+            };
+            entry.op.completion = Completion::Ok(head.time, answer);
+        },
+        Phase::Refused => entry.op.completion = Completion::Rejected(head.time),
+        _ => {},
+    }
+    entries.try_set(at, entry)
+}
+
+fn judge_keys(in entries: Slice[Entry], in keys: Keys) -> Judgement {
+    for key in 0..keys.ends.len() {
+        let mut ops = ChunkSeq::new[Operation[Call, Answer]]();
+        for entry in entries {
+            // A rejected operation and a read with no answer change nothing.
+            let silent = match entry.op.completion {
+                Completion::Rejected(_) => true,
+                Completion::Open => entry.op.op == Call::Load,
+                _ => false,
+            };
+            if entry.key == key && !silent {
+                ops.push(entry.op);
+            }
+        }
+        match check(in ops.as_slice(), Cell::Unset, apply, DEFAULT_WGL_STEP_BUDGET) {
+            LinearVerdict::Linearizable => {},
+            LinearVerdict::NotLinearizable(_) => {
+                let mut report = verdict(in "not-linearizable");
+                report.extend(in ",\"key\":".as_bytes());
+                let name = keys.name(key);
+                report.extend(in name.as_slice());
+                return done(Outcome::Broken, sink report);
+            },
+            LinearVerdict::UnknownBudget => return unknown(in "search budget spent"),
+            LinearVerdict::TooManyOperations => return unknown(in "too many operations on one key"),
+            _ => return unknown(in "an operation ends before it starts"),
+        }
+    }
+    done(Outcome::Passed, verdict(in "linearizable"))
+}
+
+pub fn judge_register(in text: Slice[u8]) -> Judgement {
+    let mut entries = ChunkSeq::new[Entry]();
+    let mut names = keys();
+    let mut at: u64 = 0;
+    let mut line: u64 = 0;
+    while at < text.len() {
+        let (end, next) = line_at(in text, at);
+        line = line +% 1;
+        if end > at {
+            let doc = parse(in text[at..end]);
+            if failed(in doc) || kind(in doc, root(in doc)) != OBJECT {
+                return malformed(line, in "not a JSON object");
+            }
+            let Option::Some(head) = header(in doc, line) else {
+                return malformed(line, in "no process, type or time");
+            };
+            if !register_event(inout entries, inout names, in doc, head) {
+                return malformed(line, in "not a register event");
+            }
+        }
+        at = next;
+    }
+    judge_keys(in entries.as_slice(), in names)
+}
+
+// ---------------------------------------------------------------------------
+// List-append transactions.
+
+copy struct Open {
+    process: u64,
+    txn: u64,
+    active: bool,
+    // The invocation's operations.
+    first: u64,
+    count: u64,
+}
+
+struct Lists {
+    keys: Keys,
+    txns: ChunkSeq[Transaction],
+    decisions: ChunkSeq[TxnStatus],
+    ops: ChunkSeq[MicroOp],
+    observed: ChunkSeq[u64],
+    // The operations of the invocations, kept for one that never succeeds.
+    asked: ChunkSeq[MicroOp],
+    open: ChunkSeq[Open],
+}
+
+impl Lists {
+    // The operations of a `value` list. A read without a list, as an
+    // invocation has, is left out.
+    fn read_ops(inout self.{keys, ops, observed}: Lists, in doc: Doc) -> Option[(u64, u64)] {
+        let value = field(in doc, root(in doc), in "value");
+        if kind(in doc, value) != ARRAY {
+            return Option::None;
+        }
+        let first = self.ops.len();
+        for i in 0..items(in doc, value) {
+            let op = item(in doc, value, i);
+            if items(in doc, op) != OP_PARTS {
+                return Option::None;
+            }
+            let function = item(in doc, op, 0);
+            let Option::Some(key) = self.keys.number(in doc, item(in doc, op, 1)) else {
+                return Option::None;
+            };
+            let third = item(in doc, op, 2);
+            if str_is(in doc, function, in "append".as_bytes()) {
+                let Option::Some(appended) = u64_value(in doc, third) else {
+                    return Option::None;
+                };
+                self.ops.push(MicroOp::Append(key, appended));
+            } else if str_is(in doc, function, in "r".as_bytes()) {
+                if kind(in doc, third) == NULL {
+                    continue;
+                }
+                if kind(in doc, third) != ARRAY {
+                    return Option::None;
+                }
+                let start = self.observed.len();
+                for j in 0..items(in doc, third) {
+                    let Option::Some(seen) = u64_value(in doc, item(in doc, third, j)) else {
+                        return Option::None;
+                    };
+                    self.observed.push(seen);
+                }
+                self.ops.push(MicroOp::Read(key, start, items(in doc, third)));
+            } else {
+                return Option::None;
+            }
+        }
+        Option::Some((first, self.ops.len() -% first))
+    }
+
+    fn open_of(in self, process: u64) -> Option[u64] {
+        for i in 0..self.open.len() {
+            if let Option::Some(row) = self.open.try_get(i) {
+                if row.process == process && row.active {
+                    return Option::Some(i);
+                }
+            }
+        }
+        Option::None
+    }
+
+    // Records one transaction event; false when it does not fit the history.
+    fn event(inout self, in doc: Doc, head: Header, line: u64) -> bool {
+        let function = field(in doc, root(in doc), in "f");
+        if !str_is(in doc, function, in "txn".as_bytes()) {
+            return false;
+        }
+        let pending = self.open_of(head.process);
+        if head.phase == Phase::Invoked {
+            if pending.is_some() || head.process > widen_u64(wrapping_u32(head.process)) {
+                return false;
+            }
+            let Option::Some((first, count)) = self.read_ops(in doc) else {
+                return false;
+            };
+            let start = self.asked.len();
+            for i in first..(first +% count) {
+                if let Option::Some(op) = self.ops.try_get(i) {
+                    self.asked.push(op);
+                }
+            }
+            for _ in 0..count {
+                let _ = self.ops.pop();
+            }
+            self.open.push(Open {
+                process: head.process,
+                txn: self.txns.len(),
+                active: true,
+                first: start,
+                count,
+            });
+            self.txns.push(Transaction {
+                id: line,
+                process: wrapping_u32(head.process),
+                invoke_ns: head.time,
+                commit_ns: head.time,
+                first_op: 0,
+                op_count: 0,
+            });
+            self.decisions.push(TxnStatus::Unresolved);
+            return true;
+        }
+        let Option::Some(at) = pending else {
+            return false;
+        };
+        let Option::Some(found) = self.open.try_get(at) else {
+            return false;
+        };
+        let mut row = found;
+        row.active = false;
+        self.open.try_set(at, row);
+        let Option::Some(before) = self.txns.try_get(row.txn) else {
+            return false;
+        };
+        let mut txn = before;
+        if head.time < txn.invoke_ns {
+            return false;
+        }
+        txn.commit_ns = head.time;
+        if head.phase == Phase::Answered {
+            let Option::Some((first, count)) = self.read_ops(in doc) else {
+                return false;
+            };
+            txn.first_op = first;
+            txn.op_count = count;
+            self.decisions.try_set(row.txn, TxnStatus::Committed);
+        } else {
+            let (first, count) = self.copy_asked(row);
+            txn.first_op = first;
+            txn.op_count = count;
+            if head.phase == Phase::Refused {
+                self.decisions.try_set(row.txn, TxnStatus::Aborted);
+            }
+        }
+        self.txns.try_set(row.txn, txn)
+    }
+
+    // The appends an invocation asked for, as the transaction's operations.
+    fn copy_asked(inout self.{ops, asked}: Lists, row: Open) -> (u64, u64) {
+        let first = self.ops.len();
+        for i in row.first..(row.first +% row.count) {
+            if let Option::Some(op) = self.asked.try_get(i) {
+                self.ops.push(op);
+            }
+        }
+        (first, self.ops.len() -% first)
+    }
+
+    // Gives every transaction still open the appends it asked for.
+    fn close(inout self.{asked, open, ops, txns}: Lists) {
+        for i in 0..self.open.len() {
+            if let Option::Some(row) = self.open.try_get(i) {
+                if row.active {
+                    let (first, count) = self.copy_asked(row);
+                    if let Option::Some(found) = self.txns.try_get(row.txn) {
+                        let mut txn = found;
+                        txn.first_op = first;
+                        txn.op_count = count;
+                        self.txns.try_set(row.txn, txn);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn anomaly_name(anomaly: Anomaly) -> Str {
+    match anomaly {
+        Anomaly::G0 => "G0",
+        Anomaly::G1a => "G1a",
+        Anomaly::G1b => "G1b",
+        Anomaly::G1c => "G1c",
+        Anomaly::GSingle => "G-single",
+        Anomaly::G2Item => "G2-item",
+        Anomaly::OrderCycle => "order-cycle",
+    }
+}
+
+fn judge_lists(in lists: Lists, model: ConsistencyModel) -> Judgement {
+    match analyze(
+        model,
+        in lists.txns.as_slice(),
+        in lists.decisions.as_slice(),
+        in lists.ops.as_slice(),
+        in lists.observed.as_slice(),
+    ) {
+        Report::Consistent => done(Outcome::Passed, verdict(in "consistent")),
+        Report::Violation(anomaly, witness) => {
+            let mut report = verdict(in "violation");
+            member(inout report, in ",\"anomaly\":", anomaly_name(anomaly));
+            report.extend(in ",\"lines\":[".as_bytes());
+            for i in 0..witness.len() {
+                if i > 0 {
+                    report.push(COMMA);
+                }
+                put_u64(inout report, witness.try_get(i).unwrap_or(0));
+            }
+            report.push(RIGHT_BRACKET);
+            done(Outcome::Broken, sink report)
+        },
+        Report::Inconclusive(_) => unknown(in "a transaction's outcome is unknown"),
+        Report::Malformed(_) => done(Outcome::Broken, verdict(in "inconsistent-reads")),
+    }
+}
+
+pub fn judge_list_append(in text: Slice[u8], model: ConsistencyModel) -> Judgement {
+    let mut lists = Lists {
+        keys: keys(),
+        txns: ChunkSeq::new[Transaction](),
+        decisions: ChunkSeq::new[TxnStatus](),
+        ops: ChunkSeq::new[MicroOp](),
+        observed: ChunkSeq::new[u64](),
+        asked: ChunkSeq::new[MicroOp](),
+        open: ChunkSeq::new[Open](),
+    };
+    let mut at: u64 = 0;
+    let mut line: u64 = 0;
+    while at < text.len() {
+        let (end, next) = line_at(in text, at);
+        line = line +% 1;
+        if end > at {
+            let doc = parse(in text[at..end]);
+            if failed(in doc) || kind(in doc, root(in doc)) != OBJECT {
+                return malformed(line, in "not a JSON object");
+            }
+            let Option::Some(head) = header(in doc, line) else {
+                return malformed(line, in "no process, type or time");
+            };
+            if !lists.event(in doc, head, line) {
+                return malformed(line, in "not a list-append event");
+            }
+        }
+        at = next;
+    }
+    lists.close();
+    judge_lists(in lists, model)
+}
+
+test {
+    fn judged(in found: Judgement, outcome: Outcome, in report: Str) -> bool {
+        found.outcome == outcome && found.report.as_slice().eq(in report.as_bytes())
+    }
+
+    fn test_a_read_of_a_written_value_is_linearizable() -> bool {
+        let history = "{\"process\":0,\"type\":\"invoke\",\"f\":\"write\",\"key\":\"x\",\"value\":1}\n{\"process\":0,\"type\":\"ok\",\"f\":\"write\",\"key\":\"x\",\"value\":1}\n{\"process\":1,\"type\":\"invoke\",\"f\":\"read\",\"key\":\"x\"}\n{\"process\":1,\"type\":\"ok\",\"f\":\"read\",\"key\":\"x\",\"value\":1}\n";
+        judged(
+            judge_register(in history.as_bytes()),
+            Outcome::Passed,
+            in "{\"verdict\":\"linearizable\"}\n",
+        )
+    }
+
+    fn test_a_stale_read_is_not() -> bool {
+        let history = "{\"process\":0,\"type\":\"invoke\",\"f\":\"write\",\"key\":3,\"value\":1}\n{\"process\":0,\"type\":\"ok\"}\n{\"process\":1,\"type\":\"invoke\",\"f\":\"read\",\"key\":3}\n{\"process\":1,\"type\":\"ok\",\"value\":null}\n";
+        judged(
+            judge_register(in history.as_bytes()),
+            Outcome::Broken,
+            in "{\"verdict\":\"not-linearizable\",\"key\":3}\n",
+        )
+    }
+
+    fn test_a_second_open_operation_is_malformed() -> bool {
+        let history = "{\"process\":0,\"type\":\"invoke\",\"f\":\"read\",\"key\":1}\n{\"process\":0,\"type\":\"invoke\",\"f\":\"read\",\"key\":1}\n";
+        judge_register(in history.as_bytes()).outcome == Outcome::BadInput
+    }
+
+    fn test_two_transactions_that_miss_each_other() -> bool {
+        let history = "{\"process\":0,\"type\":\"invoke\",\"f\":\"txn\",\"value\":[[\"r\",1,null],[\"append\",2,10]]}\n{\"process\":1,\"type\":\"invoke\",\"f\":\"txn\",\"value\":[[\"r\",2,null],[\"append\",1,20]]}\n{\"process\":0,\"type\":\"ok\",\"f\":\"txn\",\"value\":[[\"r\",1,[]],[\"append\",2,10]]}\n{\"process\":1,\"type\":\"ok\",\"f\":\"txn\",\"value\":[[\"r\",2,[]],[\"append\",1,20]]}\n";
+        let serial = judge_list_append(in history.as_bytes(), ConsistencyModel::Serializable);
+        let snapshot = judge_list_append(
+            in history.as_bytes(),
+            ConsistencyModel::SnapshotIsolation,
+        );
+        serial.outcome == Outcome::Broken && snapshot.outcome == Outcome::Passed
+    }
+
+    fn test_an_unknown_transaction_leaves_the_verdict_open() -> bool {
+        let history = "{\"process\":0,\"type\":\"invoke\",\"f\":\"txn\",\"value\":[[\"append\",1,1]]}\n{\"process\":0,\"type\":\"info\",\"f\":\"txn\"}\n";
+        judge_list_append(in history.as_bytes(), ConsistencyModel::StrictSerializable).outcome
+            == Outcome::Undecided
+    }
+}
