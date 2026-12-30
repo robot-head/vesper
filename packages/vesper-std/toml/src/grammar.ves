@@ -22,7 +22,6 @@ use self::{
     K_INTEGER,
     K_STRING,
     K_TABLE,
-    NONE,
     Node,
     Part,
     Scalar,
@@ -128,9 +127,9 @@ struct P {
     current_is_array: bool,
     current_path: ChunkSeq[Part],
     // The keyed entries, found by container and key: open addressing over
-    // entry ids, NONE in an empty slot. `owners[e]` is entry `e`'s container
+    // entry ids, `None` in an empty slot. `owners[e]` is entry `e`'s container
     // and `keys` how many slots are taken.
-    index: ChunkSeq[u32],
+    index: ChunkSeq[Option[u32]],
     owners: ChunkSeq[u32],
     keys: u64,
 }
@@ -1563,20 +1562,26 @@ fn next_slot(at: u64, slots: u64) -> u64 {
     (at +% 1) & (slots -% 1)
 }
 
-fn slot_at(in index: ChunkSeq[u32], at: u64) -> u32 {
+// The entry in the index slot `at`, when it holds one.
+fn slot_at(in index: ChunkSeq[Option[u32]], at: u64) -> Option[u32] {
     match index.try_get(at) {
         Option::Some(e) => e,
-        Option::None => NONE,
+        Option::None => Option::None,
     }
 }
 
-fn place(inout index: ChunkSeq[u32], owner: u32, hash: u64, e: u32) {
+// The container of entry `e`; every entry has one.
+fn owner_of(in owners: ChunkSeq[u32], e: u64) -> u32 {
+    owners.try_get(e).unwrap_or(0)
+}
+
+fn place(inout index: ChunkSeq[Option[u32]], owner: u32, hash: u64, e: u32) {
     let slots = index.len();
     let mut at = home_slot(owner, hash, slots);
-    while slot_at(in index, at) != NONE {
+    while slot_at(in index, at) != Option::None {
         at = next_slot(at, slots);
     }
-    index.try_set(at, e);
+    index.try_set(at, Option::Some(e));
 }
 
 // Grows the index and places every keyed entry again.
@@ -1588,41 +1593,40 @@ fn grow_index(inout p.{index, owners, ents}: P) {
     };
     p.index.clear();
     for _ in 0..slots {
-        p.index.push(NONE);
+        p.index.push(Option::None);
     }
     for i in 0..p.ents.len() {
         let e = wrapping_u32(i);
         let x = ent(in p.ents, e);
         if x.has_key {
-            place(inout p.index, slot_at(in p.owners, i), x.hash, e);
+            place(inout p.index, owner_of(in p.owners, i), x.hash, e);
         }
     }
 }
 
-// The entry of table `c` with key `k`, or NONE: `lookup` without the walk
-// along the table. An unlinked entry has no key, so it is passed over.
-fn find(in p.{index, owners, ents, text}: P, c: u32, k: Part) -> u32 {
+// The entry of table `c` with key `k`: `lookup` without the walk along the
+// table. An unlinked entry has no key, so it is passed over.
+fn find(in p.{index, owners, ents, text}: P, c: u32, k: Part) -> Option[u32] {
     let slots = p.index.len();
     if slots == 0 {
-        return NONE;
+        return Option::None;
     }
     let mut at = home_slot(c, k.hash, slots);
     loop {
-        let e = slot_at(in p.index, at);
-        if e == NONE {
+        let Option::Some(e) = slot_at(in p.index, at) else {
             break;
-        }
+        };
         let x = ent(in p.ents, e);
         if x.has_key
-            && slot_at(in p.owners, widen_u64(e)) == c
+            && owner_of(in p.owners, widen_u64(e)) == c
             && x.hash == k.hash
             && text_eq(in p.text, x.koff, x.klen, k.koff, k.klen)
         {
-            return e;
+            return Option::Some(e);
         }
         at = next_slot(at, slots);
     }
-    NONE
+    Option::None
 }
 
 // Pushes an entry (keyed by part `k`, or keyless) for `child`, and links
@@ -1643,7 +1647,7 @@ fn add_entry(
         ks: k.ks,
         ke: k.ke,
         child,
-        next: NONE,
+        next: Option::None,
     });
     link(inout p.nodes, inout p.ents, c, e);
     p.owners.push(c);
@@ -1662,19 +1666,19 @@ fn no_part() -> Part {
     Part { koff: 0, klen: 0, hash: 0, ks: 0, ke: 0 }
 }
 
-// `value`: a node, or NONE.
-fn value(in s: Slice[u8], inout p: P) -> u32 {
+// `value`: the node, or `None` with the error recorded.
+fn value(in s: Slice[u8], inout p: P) -> Option[u32] {
     let start = p.pos;
     let c = cur(in s, p);
     if c == EOF {
         fresh(inout p);
-        return NONE;
+        return Option::None;
     }
-    let mut id = NONE;
+    let mut id: u32 = 0;
     if c == QUOTE || c == APOS {
         let mark = p.text.len();
         if !string(in s, inout p) {
-            return NONE;
+            return Option::None;
         }
         let mut n = empty_node(K_STRING);
         n.a = mark;
@@ -1685,24 +1689,25 @@ fn value(in s: Slice[u8], inout p: P) -> u32 {
         if (p.depth +% 1) >= LIMIT {
             cause_err(inout p, "recursion limit exceeded");
             cut(inout p);
-            return NONE;
+            return Option::None;
         }
         p.depth = p.depth +% 1;
-        id = if c == OPEN {
+        let built = if c == OPEN {
             array(in s, inout p)
         } else {
             inline_table(in s, inout p)
         };
         p.depth = p.depth -% 1;
-        if id == NONE {
-            return NONE;
-        }
+        let Option::Some(container) = built else {
+            return Option::None;
+        };
+        id = container;
     } else if c == PLUS || c == MINUS || is_digit(c) {
         if date_time(in s, inout p) {
             id = new_node(inout p, empty_node(K_DATETIME));
         } else {
             if p.cut {
-                return NONE;
+                return Option::None;
             }
             p.pos = start;
             let (fok, special) = float(in s, inout p);
@@ -1713,12 +1718,12 @@ fn value(in s: Slice[u8], inout p: P) -> u32 {
                 id = new_node(inout p, n);
             } else {
                 if p.cut {
-                    return NONE;
+                    return Option::None;
                 }
                 p.pos = start;
                 let (iok, v) = integer(in s, inout p);
                 if !iok {
-                    return NONE;
+                    return Option::None;
                 }
                 let mut n = empty_node(K_INTEGER);
                 n.a = v;
@@ -1729,7 +1734,7 @@ fn value(in s: Slice[u8], inout p: P) -> u32 {
         let (iok, v) = integer(in s, inout p);
         if !iok {
             cx(inout p, E_LEADING);
-            return NONE;
+            return Option::None;
         }
         let mut n = empty_node(K_INTEGER);
         n.a = v;
@@ -1738,7 +1743,7 @@ fn value(in s: Slice[u8], inout p: P) -> u32 {
         let (fok, special) = float(in s, inout p);
         if !fok {
             cx(inout p, E_LEADING);
-            return NONE;
+            return Option::None;
         }
         let mut n = empty_node(K_FLOAT);
         n.a = start;
@@ -1763,7 +1768,7 @@ fn value(in s: Slice[u8], inout p: P) -> u32 {
             cx(inout p, L_STRING);
             cx(inout p, E_CHAR +% QUOTE);
             cx(inout p, E_CHAR +% APOS);
-            return NONE;
+            return Option::None;
         }
         p.pos = p.pos
             +% (
@@ -1790,63 +1795,63 @@ fn value(in s: Slice[u8], inout p: P) -> u32 {
         cx(inout p, L_STRING);
         cx(inout p, E_CHAR +% QUOTE);
         cx(inout p, E_CHAR +% APOS);
-        return NONE;
+        return Option::None;
     }
     set_span(inout p, id, start, p.pos);
-    id
+    Option::Some(id)
 }
 
-fn array_value(in s: Slice[u8], inout p: P) -> u32 {
+fn array_value(in s: Slice[u8], inout p: P) -> Option[u32] {
     if !ws_comment_newline(in s, inout p) {
-        return NONE;
+        return Option::None;
     }
-    let v = value(in s, inout p);
-    if v == NONE {
-        return NONE;
-    }
+    let Option::Some(v) = value(in s, inout p) else {
+        return Option::None;
+    };
     if !ws_comment_newline(in s, inout p) {
-        return NONE;
+        return Option::None;
     }
-    v
+    Option::Some(v)
 }
 
-fn array(in s: Slice[u8], inout p: P) -> u32 {
+fn array(in s: Slice[u8], inout p: P) -> Option[u32] {
     bump(inout p);
     let id = new_node(inout p, empty_node(K_ARRAY));
     // cut_err(array_values)
     if cur(in s, p) != CLOSE {
         let save = p.pos;
-        let v = array_value(in s, inout p);
-        if v == NONE {
-            if p.cut {
-                return NONE;
-            }
-            p.pos = save;
-        } else {
-            add_entry(inout p, id, false, no_part(), v);
-            loop {
-                let save2 = p.pos;
-                if cur(in s, p) != COMMA {
-                    break;
+        match array_value(in s, inout p) {
+            Option::None => {
+                if p.cut {
+                    return Option::None;
                 }
-                bump(inout p);
-                let w = array_value(in s, inout p);
-                if w == NONE {
-                    if p.cut {
-                        return NONE;
+                p.pos = save;
+            },
+            Option::Some(v) => {
+                add_entry(inout p, id, false, no_part(), v);
+                loop {
+                    let save2 = p.pos;
+                    if cur(in s, p) != COMMA {
+                        break;
                     }
-                    p.pos = save2;
-                    break;
+                    bump(inout p);
+                    let Option::Some(w) = array_value(in s, inout p) else {
+                        if p.cut {
+                            return Option::None;
+                        }
+                        p.pos = save2;
+                        break;
+                    };
+                    add_entry(inout p, id, false, no_part(), w);
                 }
-                add_entry(inout p, id, false, no_part(), w);
-            }
-            if cur(in s, p) == COMMA {
-                bump(inout p);
-            }
+                if cur(in s, p) == COMMA {
+                    bump(inout p);
+                }
+            },
         }
         if !ws_comment_newline(in s, inout p) {
             cut(inout p);
-            return NONE;
+            return Option::None;
         }
     }
     if cur(in s, p) != CLOSE {
@@ -1854,10 +1859,10 @@ fn array(in s: Slice[u8], inout p: P) -> u32 {
         cut(inout p);
         cx(inout p, L_ARRAY);
         cx(inout p, E_CHAR +% CLOSE);
-        return NONE;
+        return Option::None;
     }
     bump(inout p);
-    id
+    Option::Some(id)
 }
 
 // Inline `keyval`: pushes (path start, path length, value) onto `pairs`.
@@ -1874,10 +1879,9 @@ fn inline_keyval(in s: Slice[u8], inout p: P) -> bool {
     }
     bump(inout p);
     ws(in s, inout p);
-    let v = value(in s, inout p);
-    if v == NONE {
+    let Option::Some(v) = value(in s, inout p) else {
         return cut(inout p);
-    }
+    };
     ws(in s, inout p);
     p.pairs.push(base);
     p.pairs.push(p.path.len() -% base);
@@ -1885,7 +1889,7 @@ fn inline_keyval(in s: Slice[u8], inout p: P) -> bool {
     true
 }
 
-fn inline_table(in s: Slice[u8], inout p: P) -> u32 {
+fn inline_table(in s: Slice[u8], inout p: P) -> Option[u32] {
     bump(inout p);
     let start = p.pos;
     let path_base = p.path.len();
@@ -1893,7 +1897,7 @@ fn inline_table(in s: Slice[u8], inout p: P) -> u32 {
     let save = p.pos;
     if !inline_keyval(in s, inout p) {
         if p.cut {
-            return NONE;
+            return Option::None;
         }
         p.pos = save;
     } else {
@@ -1907,7 +1911,7 @@ fn inline_table(in s: Slice[u8], inout p: P) -> u32 {
             bump(inout p);
             if !inline_keyval(in s, inout p) {
                 if p.cut {
-                    return NONE;
+                    return Option::None;
                 }
                 p.pos = save2;
                 p.path.truncate(paths);
@@ -1922,7 +1926,7 @@ fn inline_table(in s: Slice[u8], inout p: P) -> u32 {
         // cut_err(... .try_map(table_from_pairs))
         p.pos = start;
         cut(inout p);
-        return NONE;
+        return Option::None;
     }
     p.path.truncate(path_base);
     p.pairs.truncate(pair_base);
@@ -1931,10 +1935,10 @@ fn inline_table(in s: Slice[u8], inout p: P) -> u32 {
         cut(inout p);
         cx(inout p, L_INLINE);
         cx(inout p, E_CHAR +% BRACE_CLOSE);
-        return NONE;
+        return Option::None;
     }
     bump(inout p);
-    id
+    Option::Some(id)
 }
 
 fn pair_word(in p: P, i: u64) -> u64 {
@@ -2062,34 +2066,36 @@ fn extend_wrong_type_err(inout p: P, from: u64, i: u64, kind: u8) -> bool {
 }
 
 // `inline_table::descend_path` (dotted): the table for `path[from..to]`.
-fn descend_inline(inout p: P, root: u32, from: u64, to: u64) -> u32 {
+fn descend_inline(inout p: P, root: u32, from: u64, to: u64) -> Option[u32] {
     let mut t = root;
     for i in from..to {
         let k = part_at(in p.path.as_slice(), i);
-        let e = find(in p, t, k);
-        if e == NONE {
-            let mut n = empty_node(K_INLINE);
-            n.implicit = true;
-            n.dotted = true;
-            let c = new_node(inout p, n);
-            add_entry(inout p, t, true, k, c);
-            t = c;
-        } else {
-            let c = ent(in p.ents, e).child;
-            let cn = node(in p.nodes, c);
-            if cn.kind == K_INLINE {
-                if !cn.implicit {
-                    dup_key_err(inout p, k);
-                    return NONE;
-                }
+        match find(in p, t, k) {
+            Option::None => {
+                let mut n = empty_node(K_INLINE);
+                n.implicit = true;
+                n.dotted = true;
+                let c = new_node(inout p, n);
+                add_entry(inout p, t, true, k, c);
                 t = c;
-            } else {
-                extend_wrong_type_err(inout p, from, i -% from, cn.kind);
-                return NONE;
-            }
+            },
+            Option::Some(e) => {
+                let c = ent(in p.ents, e).child;
+                let cn = node(in p.nodes, c);
+                if cn.kind == K_INLINE {
+                    if !cn.implicit {
+                        dup_key_err(inout p, k);
+                        return Option::None;
+                    }
+                    t = c;
+                } else {
+                    extend_wrong_type_err(inout p, from, i -% from, cn.kind);
+                    return Option::None;
+                }
+            },
         }
     }
-    t
+    Option::Some(t)
 }
 
 fn table_from_pairs(inout p: P, root: u32, pair_base: u64) -> bool {
@@ -2104,16 +2110,14 @@ fn table_from_pairs(inout p: P, root: u32, pair_base: u64) -> bool {
         i = i +% 3;
         let leaf_at = base +% (len -% 1);
         let leaf = part_at(in p.path.as_slice(), leaf_at);
-        let t = descend_inline(inout p, root, base, leaf_at);
-        if t == NONE {
+        let Option::Some(t) = descend_inline(inout p, root, base, leaf_at) else {
             return false;
-        }
+        };
         let tn = node(in p.nodes, t);
         if tn.dotted == (len == 1) {
             return dup_key_err(inout p, leaf);
         }
-        let e = find(in p, t, leaf);
-        if e != NONE {
+        if let Option::Some(e) = find(in p, t, leaf) {
             let x = ent(in p.ents, e);
             return dup_key_err(
                 inout p,
@@ -2155,27 +2159,19 @@ fn descend(
     from: u64,
     to: u64,
     dotted: bool,
-) -> u32 {
+) -> Option[u32] {
     let mut t = table;
     for i in from..to {
         let k = part_at(in path.as_slice(), i);
-        let e = find(in p, t, k);
-        if e == NONE {
-            let mut n = empty_node(K_TABLE);
-            n.implicit = true;
-            n.dotted = dotted;
-            let c = new_node(inout p, n);
-            add_entry(inout p, t, true, k, c);
-            t = c;
-        } else {
+        if let Option::Some(e) = find(in p, t, k) {
             let c = ent(in p.ents, e).child;
             let cn = node(in p.nodes, c);
             if cn.kind == K_AOT {
-                t = ent(in p.ents, cn.last).child;
+                t = last_child(in p.nodes, in p.ents, c);
             } else if cn.kind == K_TABLE {
                 if dotted && !cn.implicit {
                     dup_key_err(inout p, k);
-                    return NONE;
+                    return Option::None;
                 }
                 t = c;
             } else {
@@ -2189,11 +2185,23 @@ fn descend(
                 m.extend(in ")".as_bytes());
                 p.has_cause = true;
                 p.cause = m;
-                return NONE;
+                return Option::None;
             }
+        } else {
+            let mut n = empty_node(K_TABLE);
+            n.implicit = true;
+            n.dotted = dotted;
+            let c = new_node(inout p, n);
+            add_entry(inout p, t, true, k, c);
+            t = c;
         }
     }
-    t
+    Option::Some(t)
+}
+
+// The value of the last entry of container `c`, which has one.
+fn last_child(in nodes: ChunkSeq[Node], in ents: ChunkSeq[Ent], c: u32) -> u32 {
+    ent(in ents, node(in nodes, c).last.unwrap_or(0)).child
 }
 
 fn copy_path(in from: ChunkSeq[Part], a: u64, b: u64) -> ChunkSeq[Part] {
@@ -2220,16 +2228,14 @@ fn on_keyval(inout p: P, base: u64, v: u32) -> bool {
         p.nodes.try_set(widen_u64(p.current), cn);
     }
     let path = copy_path(in p.path, 0, p.path.len());
-    let t = descend(inout p, in path, p.current, base, leaf_at, true);
-    if t == NONE {
+    let Option::Some(t) = descend(inout p, in path, p.current, base, leaf_at, true) else {
         return false;
-    }
+    };
     let tn = node(in p.nodes, t);
     if tn.dotted == (n == 1) {
         return dup_key_err(inout p, leaf);
     }
-    let e = find(in p, t, leaf);
-    if e != NONE {
+    if let Option::Some(e) = find(in p, t, leaf) {
         let x = ent(in p.ents, e);
         fresh(inout p);
         let mut m = replace(inout p.cause, ChunkSeq::new[u8]());
@@ -2253,8 +2259,9 @@ fn on_keyval(inout p: P, base: u64, v: u32) -> bool {
 // The aot's span: its first table's start to its last table's end.
 fn aot_span(inout p.{nodes, ents}: P, a: u32) {
     let an = node(in p.nodes, a);
-    let f = node(in p.nodes, ent(in p.ents, an.first).child);
-    let l = node(in p.nodes, ent(in p.ents, an.last).child);
+    // An array of tables has at least one table.
+    let f = node(in p.nodes, ent(in p.ents, an.first.unwrap_or(0)).child);
+    let l = node(in p.nodes, ent(in p.ents, an.last.unwrap_or(0)).child);
     let mut n = an;
     if f.has_span && l.has_span {
         n.has_span = true;
@@ -2276,31 +2283,31 @@ fn finalize_table(inout p: P, in s: Slice[u8]) -> bool {
         p.root = table;
         return true;
     }
-    let parent = descend(inout p, in path, p.root, 0, n -% 1, false);
-    if parent == NONE {
+    let Option::Some(parent) = descend(inout p, in path, p.root, 0, n -% 1, false) else {
         return false;
-    }
+    };
     let k = part_at(in path.as_slice(), n -% 1);
-    let e = find(in p, parent, k);
+    let found = find(in p, parent, k);
     if p.current_is_array {
-        let mut a = NONE;
-        if e == NONE {
-            a = new_node(inout p, empty_node(K_AOT));
-            add_entry(inout p, parent, true, k, a);
-        } else {
-            a = ent(in p.ents, e).child;
-            if node(in p.nodes, a).kind != K_AOT {
-                return duplicate_key_err(inout p, in s, in path, n -% 1);
-            }
+        let a = match found {
+            Option::None => {
+                let created = new_node(inout p, empty_node(K_AOT));
+                add_entry(inout p, parent, true, k, created);
+                created
+            },
+            Option::Some(e) => ent(in p.ents, e).child,
+        };
+        if node(in p.nodes, a).kind != K_AOT {
+            return duplicate_key_err(inout p, in s, in path, n -% 1);
         }
         add_entry(inout p, a, false, no_part(), table);
         aot_span(inout p, a);
         return true;
     }
-    if e == NONE {
+    let Option::Some(e) = found else {
         add_entry(inout p, parent, true, k, table);
         return true;
-    }
+    };
     let mut x = ent(in p.ents, e);
     let cn = node(in p.nodes, x.child);
     if cn.kind == K_TABLE && cn.implicit {
@@ -2316,20 +2323,22 @@ fn finalize_table(inout p: P, in s: Slice[u8]) -> bool {
 fn start_table(inout p: P, in s: Slice[u8], base: u64, hs: u64, he: u64, is_array: bool) -> bool {
     let path = copy_path(in p.path, base, p.path.len());
     let n = path.len();
-    let parent = descend(inout p, in path, p.root, 0, n -% 1, false);
-    if parent == NONE {
+    let Option::Some(parent) = descend(inout p, in path, p.root, 0, n -% 1, false) else {
         return false;
-    }
+    };
     let k = part_at(in path.as_slice(), n -% 1);
-    let e = find(in p, parent, k);
+    let found = find(in p, parent, k);
     if is_array {
-        if e == NONE {
-            let a = new_node(inout p, empty_node(K_AOT));
-            add_entry(inout p, parent, true, k, a);
-        } else if node(in p.nodes, ent(in p.ents, e).child).kind != K_AOT {
-            return duplicate_key_err(inout p, in s, in path, n -% 1);
+        match found {
+            Option::None => {
+                let a = new_node(inout p, empty_node(K_AOT));
+                add_entry(inout p, parent, true, k, a);
+            },
+            Option::Some(e) => if node(in p.nodes, ent(in p.ents, e).child).kind != K_AOT {
+                return duplicate_key_err(inout p, in s, in path, n -% 1);
+            },
         }
-    } else if e != NONE {
+    } else if let Option::Some(e) = found {
         let c = ent(in p.ents, e).child;
         let cn = node(in p.nodes, c);
         unlink(inout p.nodes, inout p.ents, parent, e);
@@ -2422,11 +2431,10 @@ fn keyval(in s: Slice[u8], inout p: P) -> bool {
     }
     bump(inout p);
     ws(in s, inout p);
-    let v = value(in s, inout p);
-    if v == NONE {
+    let Option::Some(v) = value(in s, inout p) else {
         p.path.truncate(base);
         return cut(inout p);
-    }
+    };
     if !line_trailing(in s, inout p) {
         p.path.truncate(base);
         cx(inout p, E_CHAR +% LF);
@@ -2499,7 +2507,7 @@ pub fn parse_document(in s: Slice[u8]) -> Doc {
         current: 0,
         current_is_array: false,
         current_path: ChunkSeq::new[Part](),
-        index: ChunkSeq::new[u32](),
+        index: ChunkSeq::new[Option[u32]](),
         owners: ChunkSeq::new[u32](),
         keys: 0,
     };

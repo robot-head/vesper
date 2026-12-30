@@ -390,8 +390,12 @@ pub fn stderr(in ch: ProcChild) -> ChunkSeq[u8] {
 // The read end of a captured standard output while the child runs, for
 // `read_wait`, which WASI does not support (the same descriptor word as on
 // other targets).
-pub fn output_stream(in ch: ProcChild) -> u64 {
-    widen_u64(wrapping_u32(ch.out_fd))
+pub fn output_stream(in ch: ProcChild) -> Option[u64] {
+    if ch.out_fd < 0 {
+        Option::None
+    } else {
+        Option::Some(widen_u64(wrapping_u32(ch.out_fd)))
+    }
 }
 
 // The child's process id (0 once it has been waited for).
@@ -426,20 +430,32 @@ pub fn id() -> u64 { 0 }
 // This process's standard input, for `read_wait`.
 pub fn stdin_handle() -> u64 { 0 }
 
-// A negative timeout blocks until data or EOF. A finite timeout races the
-// input stream against a monotonic pollable and returns -1 on expiry.
-const READ_TIMEOUT: i64 = -1;
+// The stdin shim's word for a wait without limit, which it also answers
+// when a finite wait expires.
+@allow(adhoc_sentinel_protocol, reason = "the stdin shim's own word")
+const SHIM_NO_BYTES: i64 = -1;
 
-pub fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64, IoError]
-    eff [Ffi[StdProcess]] {
+// A wait without limit blocks until data or EOF. A finite wait races the
+// input stream against a monotonic pollable.
+pub fn read_wait(
+    stream: u64,
+    inout buf: Slice[u8],
+    wait_ms: Option[u64],
+) -> Result[Option[u64], IoError] eff [Ffi[StdProcess]] {
     if stream != stdin_handle() {
         return Result::Err(io_kind(unsupported()));
     }
-    let n = vstd_stdin_read(inout buf, wait_ms);
-    if n < READ_TIMEOUT {
+    let wait = match wait_ms {
+        Option::Some(millis) => wrapping_i64(millis),
+        Option::None => SHIM_NO_BYTES,
+    };
+    let n = vstd_stdin_read(inout buf, wait);
+    if n == SHIM_NO_BYTES {
+        Result::Ok(Option::None)
+    } else if n < 0 {
         Result::Err(io_kind(other()))
     } else {
-        Result::Ok(n)
+        Result::Ok(Option::Some(wrapping_u64(n)))
     }
 }
 

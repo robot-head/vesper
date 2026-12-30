@@ -1,6 +1,6 @@
 // A checked package supplies the visible imports and reachable declarations.
 // Prove a proposed binding leaves the old expansion intact before trying a fold.
-use @vesper/front::{Tokens};
+use @vesper-std/sugar::guard;
 use @vesper/ast::{Ast, list_at, list_len, none};
 use @vesper/ast::lower::lower_source;
 use @vesper/check-data::names::{Names, region_identity_lookup};
@@ -8,6 +8,7 @@ use @vesper/check-data::types::{TyKind, TyMode, TyPass, literal_hi};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-data::world::{bounds_new, read_mode};
 use @vesper/check-lower-input::{LintWorld, lint_name_bytes, lint_replay_world_with_target};
+use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_block_comment,
@@ -63,7 +64,6 @@ use self::scoped::{Scopes, effective_level, read_scopes};
 const IMPORT_SCAN_BYTES: u64 = 67108864;
 const MIN_SCAN_BYTES: u64 = 32768;
 const STRUCTURAL_IMPORT_WORK: u64 = 536870912;
-const NO_OFFSET: u64 = 18446744073709551615;
 const ALLOW: u64 = 1;
 const LF: u8 = 10;
 const CR: u8 = 13;
@@ -319,7 +319,7 @@ fn group_edit(
     let mut i = significant(in tokens, open +% 1);
     let mut parts = ChunkSeq::new[ImportPart]();
     let mut ordered = true;
-    let mut before = NO_OFFSET;
+    let mut before: Option[u64] = Option::None;
     let mut trailing_comma = false;
     while kind(in tokens, i) != k_r_brace() {
         let k = kind(in tokens, i);
@@ -330,8 +330,8 @@ fn group_edit(
         if name.eq(in item) {
             return Option::None;
         }
-        if before == NO_OFFSET && less(in name, in item) {
-            before = i;
+        if before == Option::None && less(in name, in item) {
+            before = Option::Some(i);
         }
         let first = i;
         i = significant(in tokens, i +% 1);
@@ -394,7 +394,7 @@ fn group_edit(
             text,
         });
     }
-    if before != NO_OFFSET {
+    if let Option::Some(before) = before {
         text.extend(in name);
         text.extend(in ", ".as_bytes());
         return Option::Some(insert_header(start(in tokens, before), sink text));
@@ -501,8 +501,10 @@ fn import_edit(
 fn import_collision(in bytes: Slice[u8], in tokens: Tokens, in name: Slice[u8], site: u64) -> bool {
     let mut depth: u64 = 0;
     let mut header: u64 = 0;
-    let mut function = NO_OFFSET;
-    let mut local_depth = NO_OFFSET;
+    // Where the enclosing function's name ends, and the outermost depth at
+    // which it declares the name.
+    let mut function: Option[u64] = Option::None;
+    let mut local_depth: Option[u64] = Option::None;
     let mut in_use = false;
     let raw = "r#".as_bytes();
     for i in 0..tokens.kind.len() {
@@ -512,7 +514,7 @@ fn import_collision(in bytes: Slice[u8], in tokens: Tokens, in name: Slice[u8], 
         }
         let at = start(in tokens, i);
         let end = token_end(in tokens, i);
-        if depth == 0 && function == NO_OFFSET && bytes[at..end].eq(in "use".as_bytes()) {
+        if depth == 0 && function == Option::None && bytes[at..end].eq(in "use".as_bytes()) {
             in_use = true;
         }
         let after = at +% raw.len();
@@ -531,18 +533,27 @@ fn import_collision(in bytes: Slice[u8], in tokens: Tokens, in name: Slice[u8], 
             in_use = k != k_semi();
             continue;
         }
-        if function == NO_OFFSET && depth == 0 && k == k_fn() {
+        if function == Option::None && depth == 0 && k == k_fn() {
             let id = significant(in tokens, i +% 1);
             if kind(in tokens, id) == k_lower() || kind(in tokens, id) == k_upper() {
-                function = token_end(in tokens, id);
+                function = Option::Some(token_end(in tokens, id));
             }
         }
         if same_name {
-            if at < function {
+            // Outside every function, or in a signature before its name ends.
+            let outside = match function {
+                Option::Some(name_end) => at < name_end,
+                Option::None => true,
+            };
+            if outside {
                 return true;
             }
-            if at <= site && depth < local_depth {
-                local_depth = depth;
+            let outer = match local_depth {
+                Option::Some(found) => depth < found,
+                Option::None => true,
+            };
+            if at <= site && outer {
+                local_depth = Option::Some(depth);
             }
         }
         if depth == 0 && (k == k_l_paren() || k == k_l_bracket()) {
@@ -554,20 +565,24 @@ fn import_collision(in bytes: Slice[u8], in tokens: Tokens, in name: Slice[u8], 
         } else if header == 0 && k == k_r_brace() && depth != 0 {
             // The scope has ended before the fold. A homonym in that
             // block cannot shadow a new import at the proposed use site.
-            if end <= site && local_depth == depth {
-                local_depth = NO_OFFSET;
+            if end <= site && local_depth == Option::Some(depth) {
+                local_depth = Option::None;
             }
             depth = depth -% 1;
         }
         if depth == 0 && header == 0 && (k == k_r_brace() || k == k_semi()) {
-            if local_depth != NO_OFFSET && function <= site && site < end {
+            let encloses = match function {
+                Option::Some(name_end) => name_end <= site && site < end,
+                Option::None => false,
+            };
+            if local_depth != Option::None && encloses {
                 return true;
             }
-            local_depth = NO_OFFSET;
-            function = NO_OFFSET;
+            local_depth = Option::None;
+            function = Option::None;
         }
     }
-    local_depth != NO_OFFSET
+    local_depth != Option::None
 }
 
 fn has_subslice(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
@@ -1100,7 +1115,7 @@ fn test_blocks(in bytes: Slice[u8]) -> ChunkSeq[TestBlock] {
         max_diagnostics(),
     );
     let mut depth: u64 = 0;
-    let mut first = NO_OFFSET;
+    let mut first: Option[u64] = Option::None;
     for i in 0..tokens.kind.len() {
         let k = kind(in tokens, i);
         if depth == 0
@@ -1109,16 +1124,18 @@ fn test_blocks(in bytes: Slice[u8]) -> ChunkSeq[TestBlock] {
         {
             let open = significant(in tokens, i +% 1);
             if kind(in tokens, open) == k_l_brace() {
-                first = token_end(in tokens, open);
+                first = Option::Some(token_end(in tokens, open));
             }
         }
         if k == k_l_brace() {
             depth = depth +% 1;
         } else if k == k_r_brace() && depth != 0 {
             depth = depth -% 1;
-            if depth == 0 && first != NO_OFFSET {
-                blocks.push(TestBlock { first, last: start(in tokens, i) });
-                first = NO_OFFSET;
+            if depth == 0 {
+                if let Option::Some(from) = first {
+                    blocks.push(TestBlock { first: from, last: start(in tokens, i) });
+                    first = Option::None;
+                }
             }
         }
     }
@@ -1199,7 +1216,7 @@ fn plan_module_import(
             in m,
             in empty_header,
             in "".as_bytes(),
-            NO_OFFSET,
+            Option::None,
             RANK_LEX,
             rule,
             inout sites,
@@ -1346,7 +1363,7 @@ fn plan_module_import(
                         in m,
                         in header,
                         in c.import_path.as_slice(),
-                        i,
+                        Option::Some(i),
                         candidate_rank(c.tier),
                         rule,
                         inout sites,
@@ -1383,7 +1400,7 @@ struct RankedFold {
     rank: u64,
     savings: u64,
     rule: u64,
-    candidate: u64,
+    candidate: Option[u64],
     actions: ChunkSeq[SugarAction],
 }
 
@@ -1525,7 +1542,7 @@ fn consider_fold(
     in m: ReverseSugarMatch,
     in header: HeaderEdit,
     in path: Slice[u8],
-    candidate: u64,
+    candidate: Option[u64],
     rank: u64,
     rule: u64,
     inout sites: ChunkSeq[RankedFold],
@@ -1606,10 +1623,10 @@ fn consider_fold(
     }
 }
 
-fn first_fold(in sites: Slice[RankedFold], prefer_unique: bool) -> u64 {
-    let mut best = NO_OFFSET;
+fn first_fold(in sites: Slice[RankedFold], prefer_unique: bool) -> Option[u64] {
+    let mut best: Option[u64] = Option::None;
     let mut first: u64 = 0;
-    let mut last = NO_OFFSET;
+    let mut last: Option[u64] = Option::None;
     for i in 0..sites.len() {
         if let Option::Some(site) = sites.try_get(i) {
             // Do not let a tie block a disjoint site, or let an enclosing
@@ -1629,10 +1646,14 @@ fn first_fold(in sites: Slice[RankedFold], prefer_unique: bool) -> u64 {
                     continue;
                 }
             }
-            if site.end < last || (site.end == last && site.start > first) {
+            let earlier = match last {
+                Option::Some(end) => site.end < end || (site.end == end && site.start > first),
+                Option::None => true,
+            };
+            if earlier {
                 first = site.start;
-                last = site.end;
-                best = i;
+                last = Option::Some(site.end);
+                best = Option::Some(i);
             }
         }
     }
@@ -1651,7 +1672,7 @@ fn finish_plans(
         return Option::None;
     }
     let chosen = first_fold(in sites.as_slice(), prefer_unique);
-    let selected = if chosen == NO_OFFSET {
+    let selected = if chosen == Option::None {
         first_fold(in sites.as_slice(), false)
     } else {
         chosen
@@ -1661,7 +1682,7 @@ fn finish_plans(
     let mut pending = sites;
     while let Option::Some(popped) = pending.pop() {
         let mut site = popped;
-        let keep = pending.len() == selected;
+        let keep = Option::Some(pending.len()) == selected;
         if !keep && !prefer_unique {
             continue;
         }
@@ -1704,24 +1725,31 @@ fn finish_plans(
                     action.import_end,
                     in action.import_text.as_slice(),
                 );
-                expansion = if site.candidate == NO_OFFSET {
-                    reverse_expansion(in updated, in imports)?
-                } else if let Option::Some(c) = candidates.try_get(site.candidate) {
-                    let prospective = prospective_import(in imports, in c.name, in c.declaration)?;
-                    reverse_expansion(in updated, in prospective)?
-                } else {
-                    return Option::None;
+                expansion = match site.candidate {
+                    Option::None => reverse_expansion(in updated, in imports)?,
+                    Option::Some(candidate) =>
+                        if let Option::Some(c) = candidates.try_get(candidate)
+                    {
+                        let prospective = prospective_import(
+                            in imports,
+                            in c.name,
+                            in c.declaration,
+                        )?;
+                        reverse_expansion(in updated, in prospective)?
+                    } else {
+                        return Option::None;
+                    },
                 };
             }
             (action_bytes(in action.name.as_slice()), action_bytes(in action.path.as_slice()))
         } else {
             return Option::None;
         };
-        let development_import = test_only
-            && site.candidate != NO_OFFSET
-            && match candidates.try_get(site.candidate)
-        {
-            Option::Some(c) => c.tier == PackageSugarTier::DevDep,
+        let development_import = test_only && match site.candidate {
+            Option::Some(candidate) => match candidates.try_get(candidate) {
+                Option::Some(c) => c.tier == PackageSugarTier::DevDep,
+                Option::None => false,
+            },
             Option::None => false,
         };
         let plan = SugarImportFix {
@@ -2501,7 +2529,7 @@ copy struct SugarRelay {
 }
 
 copy struct SugarClosureUse {
-    argument: u64,
+    argument: Option[u64],
     callee: u32,
 }
 
@@ -2985,7 +3013,7 @@ fn sugar_nested_index(
     body: u64,
     prefix: Str,
     inout proof.{budget}: SugarProof,
-) -> u64 {
+) -> Option[u64] {
     let expr = world.l.ast.ex(body);
     let mut name = ChunkSeq::new[u8]();
     name.extend(in prefix.as_bytes());
@@ -2994,17 +3022,17 @@ fn sugar_nested_index(
     push_decimal(inout name, expr.s1);
     let symbol = world.l.ctx.names.lookup(in name.as_slice());
     if symbol == SUGAR_NO_TYPE {
-        return SUGAR_NO_INDEX;
+        return Option::None;
     }
     for i in 0..world.l.program.fn_count() {
         if !sugar_debit(inout proof) {
-            return SUGAR_NO_INDEX;
+            return Option::None;
         }
         if world.l.program.function(i).name == symbol {
-            return i;
+            return Option::Some(i);
         }
     }
-    SUGAR_NO_INDEX
+    Option::None
 }
 
 fn sugar_nested_body(
@@ -3019,11 +3047,14 @@ fn sugar_nested_body(
     depth: u64,
     inout proof: SugarProof,
 ) -> bool {
-    let li = sugar_nested_index(in a, x, prefix, inout proof);
-    let ri = sugar_nested_index(in b, y, prefix, inout proof);
-    if li == SUGAR_NO_INDEX || ri == SUGAR_NO_INDEX {
+    let found_left = sugar_nested_index(in a, x, prefix, inout proof);
+    let found_right = sugar_nested_index(in b, y, prefix, inout proof);
+    guard let Option::Some(li) = found_left else {
         return false;
-    }
+    };
+    guard let Option::Some(ri) = found_right else {
+        return false;
+    };
     let left = a.l.program.function(li);
     let right = b.l.program.function(ri);
     // An explicit return in a handled body leaves its enclosing function.
@@ -3046,17 +3077,21 @@ fn sugar_nested_body(
     )
 }
 
-fn sugar_closure_index(in world: LintWorld, pool: u64, inout proof.{budget}: SugarProof) -> u64 {
+fn sugar_closure_index(
+    in world: LintWorld,
+    pool: u64,
+    inout proof.{budget}: SugarProof,
+) -> Option[u64] {
     for i in 0..world.l.ast.exs.len() {
         if !sugar_debit(inout proof) {
-            return SUGAR_NO_INDEX;
+            return Option::None;
         }
         let expr = world.l.ast.ex(i);
         if expr.kind == SUGAR_EXPR_CLOSURE && expr.a == pool {
-            return i;
+            return Option::Some(i);
         }
     }
-    SUGAR_NO_INDEX
+    Option::None
 }
 
 // Box drop elaboration consults whether the closure literal was a direct
@@ -3066,7 +3101,7 @@ fn sugar_closure_use(
     closure: u64,
     inout proof.{budget}: SugarProof,
 ) -> Option[SugarClosureUse] {
-    let mut use_site = SugarClosureUse { argument: SUGAR_NO_INDEX, callee: SUGAR_NO_TYPE };
+    let mut use_site = SugarClosureUse { argument: Option::None, callee: SUGAR_NO_TYPE };
     for i in 0..world.l.ast.exs.len() {
         if !sugar_debit(inout proof) {
             return Option::None;
@@ -3082,10 +3117,13 @@ fn sugar_closure_use(
             let at = call.b +% ((j *% SUGAR_AST_ARGUMENT_WORDS) +% SUGAR_AST_ARGUMENT_EXPR);
             if world.l.ast.x(at) == closure {
                 let callee = world.l.ast.ex(call.a);
-                if use_site.argument != SUGAR_NO_INDEX || callee.kind != SUGAR_EXPR_NAME {
+                if use_site.argument != Option::None || callee.kind != SUGAR_EXPR_NAME {
                     return Option::None;
                 }
-                use_site = SugarClosureUse { argument: j, callee: wrapping_u32(callee.a) };
+                use_site = SugarClosureUse {
+                    argument: Option::Some(j),
+                    callee: wrapping_u32(callee.a),
+                };
             }
         }
     }
@@ -3106,16 +3144,20 @@ fn sugar_closure_lending(
     )
 }
 
-fn sugar_handler_index(in world: LintWorld, pool: u64, inout proof.{budget}: SugarProof) -> u64 {
+fn sugar_handler_index(
+    in world: LintWorld,
+    pool: u64,
+    inout proof.{budget}: SugarProof,
+) -> Option[u64] {
     for i in 0..world.l.ast.hds.len() {
         if !sugar_debit(inout proof) {
-            return SUGAR_NO_INDEX;
+            return Option::None;
         }
         if world.l.ast.handler(i).pool == pool {
-            return i;
+            return Option::Some(i);
         }
     }
-    SUGAR_NO_INDEX
+    Option::None
 }
 
 // Lifted signatures list only bindings, so compare the removed pattern
@@ -3383,11 +3425,14 @@ fn sugar_handler(
     depth: u64,
     inout proof: SugarProof,
 ) -> bool {
-    let li = sugar_handler_index(in a, x, inout proof);
-    let ri = sugar_handler_index(in b, y, inout proof);
-    if li == SUGAR_NO_INDEX || ri == SUGAR_NO_INDEX {
+    let found_left = sugar_handler_index(in a, x, inout proof);
+    let found_right = sugar_handler_index(in b, y, inout proof);
+    guard let Option::Some(li) = found_left else {
         return false;
-    }
+    };
+    guard let Option::Some(ri) = found_right else {
+        return false;
+    };
     let l = a.l.ast.handler(li);
     let r = b.l.ast.handler(ri);
     let mut patterns = ChunkSeq::new[SugarSymbolPair]();
@@ -3649,11 +3694,14 @@ fn sugar_link(
     if l.op == Op::Handle {
         return sugar_handler(in a, li, in b, ri, l.s0, r.s0, owner, in aliases, depth, inout proof);
     }
-    let lc = sugar_closure_index(in a, li, inout proof);
-    let rc = sugar_closure_index(in b, ri, inout proof);
-    if lc == SUGAR_NO_INDEX || rc == SUGAR_NO_INDEX {
+    let found_left = sugar_closure_index(in a, li, inout proof);
+    let found_right = sugar_closure_index(in b, ri, inout proof);
+    guard let Option::Some(lc) = found_left else {
         return false;
-    }
+    };
+    guard let Option::Some(rc) = found_right else {
+        return false;
+    };
     if a.l.ctx.world.box_active
         && !sugar_closure_lending(in a, lc, in b, rc, inout proof).unwrap_or(false)
     {
@@ -4311,18 +4359,18 @@ fn sugar_function(
 fn replay_functions(
     in world: LintWorld,
     inout proof.{budget}: SugarProof,
-) -> Option[ChunkSeq[u64]] {
+) -> Option[ChunkSeq[Option[u64]]] {
     let len = world.l.ctx.names.len();
     if len > SUGAR_PROOF_WORDS {
         return Option::None;
     }
-    let mut functions = ChunkSeq::with_capacity[u64](len);
-    functions.resize(len, SUGAR_NO_INDEX);
+    let mut functions = ChunkSeq::with_capacity[Option[u64]](len);
+    functions.resize(len, Option::None);
     for i in 0..world.l.program.fn_count() {
         let key = widen_u64(replay_symbol(in world, world.l.program.function(i).name));
         if !sugar_debit(inout proof)
-            || functions.try_get(key) != Option::Some(SUGAR_NO_INDEX)
-            || !functions.try_set(key, i)
+            || functions.try_get(key) != Option::Some(Option::None)
+            || !functions.try_set(key, Option::Some(i))
         {
             return Option::None;
         }
@@ -4370,10 +4418,10 @@ pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bo
             spelling.push(before.l.ctx.names.byte(key, j));
         }
         let symbol = after.l.ctx.names.lookup(in spelling.as_slice());
-        let match_index = functions.try_get(widen_u64(symbol)).unwrap_or(SUGAR_NO_INDEX);
-        if match_index == SUGAR_NO_INDEX {
+        guard let Option::Some(Option::Some(match_index)) = functions
+            .try_get(widen_u64(symbol)) else {
             return false;
-        }
+        };
         let right = after.l.program.function(match_index);
         let owner = SugarSymbolPair { before: left.name, after: right.name };
         if !sugar_function(

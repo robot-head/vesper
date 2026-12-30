@@ -15,7 +15,7 @@ use self::stats::{
     name_before,
     pages,
 };
-use self::util::{ceil_div, cw, ex, fail_name, new_d, new_q, node, none};
+use self::util::{ceil_div, cw, ex, fail_name, new_d, new_q, node};
 use self::values::{dtab, find_data, val_at};
 
 // Access path costs (spec/planner-ddl.md): scan `1000·pages(n) + 10·n`,
@@ -25,14 +25,23 @@ const PAGE_COST: u64 = 1000;
 const SCAN_ROW_COST: u64 = 10;
 const INDEX_ROW_COST: u64 = 1010;
 
+// The outer binding and slot words of a path that joins on no outer row.
+@allow(adhoc_sentinel_protocol, reason = "a word of the access paths' output")
+const NO_OUTER_WORD: u64 = 18446744073709551615;
+
+// The scan of binding `b` in `scans`.
+fn scan_at(in scans: ChunkSeq[Option[u64]], b: u64) -> Option[u64] {
+    scans.try_get(b).unwrap_or(Option::None)
+}
+
 // Collect the scans (by binding) and, for each join, its right-hand scan:
 // scans[binding] = node; joins records (rhs binding, join node).
-// Scans of plan n by binding into `scans` (pre-filled with none), and
+// Scans of plan n by binding into `scans` (pre-filled with `None`), and
 // (right binding, join node) pairs into `joins`.
-pub fn collect(in q: Q, n: u64, inout scans: ChunkSeq[u64], inout joins: ChunkSeq[u64]) {
+pub fn collect(in q: Q, n: u64, inout scans: ChunkSeq[Option[u64]], inout joins: ChunkSeq[u64]) {
     let x = node(in q, n);
     if x.kind == 0 {
-        scans.try_set(x.c, n);
+        scans.try_set(x.c, Option::Some(n));
     } else if x.kind == 1 {
         collect(in q, x.b, inout scans, inout joins);
     } else {
@@ -93,7 +102,7 @@ pub fn access_paths_q(in prog: Slice[u64], in text: Slice[u8]) -> Q {
 }
 
 struct AccessPaths {
-    scans: ChunkSeq[u64],
+    scans: ChunkSeq[Option[u64]],
     joins: ChunkSeq[u64],
     est: ChunkSeq[u64],
     keys: ChunkSeq[u64],
@@ -129,43 +138,44 @@ pub fn access_paths_run(inout q: Q, inout ds: D, in prog: Slice[u64], in text: S
     // The scans by binding, the joins, the rows estimate of each binding's
     // chosen path and the join keys of one join.
     let mut paths = AccessPaths {
-        scans: ChunkSeq::new[u64](),
+        scans: ChunkSeq::new[Option[u64]](),
         joins: ChunkSeq::new[u64](),
         est: ChunkSeq::new[u64](),
         keys: ChunkSeq::new[u64](),
     };
     for i in 0..q.plan.len() {
-        paths.scans.push(none());
+        paths.scans.push(Option::None);
     }
     collect(in q, root, inout paths.scans, inout paths.joins);
     for b in 0..paths.scans.len() {
-        let s = cw(in paths.scans, b);
-        if s == none() {
-            break;
-        }
+        let s = match scan_at(in paths.scans, b) {
+            Option::Some(s) => s,
+            Option::None => {
+                break;
+            },
+        };
         let x = node(in q, s);
-        let d = find_data(in ds, in q, x.a, x.b);
-        if d == none() {
-            fail_name(inout q, 8, "missing data for ", x.a, x.b);
-            return;
-        }
+        let d = match find_data(in ds, in q, x.a, x.b) {
+            Option::Some(d) => d,
+            Option::None => {
+                fail_name(inout q, 8, "missing data for ", x.a, x.b);
+                return;
+            },
+        };
         let n = dtab(in ds, in q, d).n;
         // Scan.
         let mut kind: u64 = 0;
         let mut ioff: u64 = 0;
         let mut ilen: u64 = 0;
         let mut bkind: u64 = 0;
-        let mut outer = none();
-        let mut outer_slot = none();
+        let mut outer: Option[u64] = Option::None;
+        let mut outer_slot: Option[u64] = Option::None;
         let mut rows = n;
         let mut cost = (PAGE_COST *% pages(n)) +% (SCAN_ROW_COST *% n);
         let base = cw(in q.rows, 0);
         // Index paths.
         for i in 0..nidx {
-            let k = index_column(in q, x, i);
-            if k == none() {
-                continue_none();
-            } else {
+            if let Option::Some(k) = index_column(in q, x, i) {
                 let slot = ex(in q, x.d +% k);
                 let bd = bounds_of(in ds, in q, x, slot);
                 if bd.has_lo || bd.has_hi {
@@ -214,17 +224,28 @@ pub fn access_paths_run(inout q: Q, inout ds: D, in prog: Slice[u64], in text: S
                             continue_none();
                         } else {
                             let k = column_of(in q, x, bslot);
-                            let an = node(in q, cw(in paths.scans, ab));
+                            let an = match scan_at(in paths.scans, ab) {
+                                Option::Some(at) => node(in q, at),
+                                Option::None => {
+                                    continue;
+                                },
+                            };
                             let ad = find_data(in ds, in q, an.a, an.b);
                             let ak = column_of(in q, an, aslot);
-                            if k != none() && ad != none() && ak != none() {
+                            if let (Option::Some(k), Option::Some(ad), Option::Some(ak)) = (
+                                k, ad, ak,
+                            ) {
                                 let ast = analyze(inout ds, in q, ad, ak);
                                 let mut kk = cw(in paths.est, ab);
                                 if kk > ast.distinct {
                                     kk = ast.distinct;
                                 }
                                 for i in 0..nidx {
-                                    if index_column(in q, x, i) == k {
+                                    let same_column = match index_column(in q, x, i) {
+                                        Option::Some(c) => c == k,
+                                        Option::None => false,
+                                    };
+                                    if same_column {
                                         let st = analyze(inout ds, in q, d, k);
                                         let probe = if st.distinct == 0 {
                                             0
@@ -244,8 +265,8 @@ pub fn access_paths_run(inout q: Q, inout ds: D, in prog: Slice[u64], in text: S
                                             kind = 2;
                                             ioff = no;
                                             ilen = nl;
-                                            outer = ab;
-                                            outer_slot = aslot;
+                                            outer = Option::Some(ab);
+                                            outer_slot = Option::Some(aslot);
                                             rows = probe;
                                             cost = c;
                                         }
@@ -263,8 +284,8 @@ pub fn access_paths_run(inout q: Q, inout ds: D, in prog: Slice[u64], in text: S
         q.words.push(ioff);
         q.words.push(ilen);
         q.words.push(bkind);
-        q.words.push(outer);
-        q.words.push(outer_slot);
+        q.words.push(outer.unwrap_or(NO_OUTER_WORD));
+        q.words.push(outer_slot.unwrap_or(NO_OUTER_WORD));
         q.words.push(rows);
         q.words.push(cost);
     }

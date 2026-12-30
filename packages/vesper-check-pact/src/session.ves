@@ -129,7 +129,6 @@ use self::tyops::{
 
 const NONE32: u32 = 4294967295;
 const MAX_TUPLE: u64 = 12;
-const UNKNOWN_MODE: u8 = 255;
 
 const POS_TEMPLATE: u8 = 0;
 const POS_ENV: u8 = 1;
@@ -222,23 +221,22 @@ fn mark_var_used(inout scope.{infer_used}: Scope, var: u64) {
     }
 }
 
-fn var_bound_mode(in scope: Scope, var: u64) -> u8 {
+fn var_bound_mode(in scope: Scope, var: u64) -> Option[u8] {
     if vkind(var) == 2 {
-        return UNKNOWN_MODE;
+        return Option::None;
     }
     for i in 0..scope.vars.len() {
         if u64_at(in scope.vars, i) == var && widen_u64(u8_at(in scope.kinds, i)) == kd_type() {
-            return u8_at(in scope.bounds, i);
+            return Option::Some(u8_at(in scope.bounds, i));
         }
     }
-    2
+    Option::Some(2)
 }
 
-fn join_mode_opt(a: u8, b: u8) -> u8 {
-    if a == UNKNOWN_MODE || b == UNKNOWN_MODE {
-        return UNKNOWN_MODE;
-    }
-    if a > b { a } else { b }
+fn join_mode_opt(a: Option[u8], b: Option[u8]) -> Option[u8] {
+    let x = a?;
+    let y = b?;
+    Option::Some(if x > y { x } else { y })
 }
 
 fn alloc_implicit_brand(
@@ -312,25 +310,28 @@ fn emit_bounds_err(
     in tables: Tables,
     param_name: u32,
     bound: u8,
-    got_mode: u8,
+    got_mode: Option[u8],
     what_kind: u8,
     what_pkg: u64,
     what_name: u32,
 ) {
-    if got_mode == UNKNOWN_MODE {
-        if scope.pos == POS_GOAL {
+    let got_mode = match got_mode {
+        Option::Some(mode) => mode,
+        Option::None => {
+            if scope.pos == POS_GOAL {
+                return;
+            }
+            scope.status = FAIL_UNSUP;
+            put_str(inout scope.err, "cannot establish the bound `");
+            put_sym(inout scope.err, in ctx.names, param_name);
+            put_str(inout scope.err, ": mod ");
+            put_str(inout scope.err, in mode_debug_name(bound));
+            put_str(inout scope.err, "` of `");
+            put_def_path(inout scope.err, in tables, in ctx.names, what_kind, what_pkg, what_name);
+            put_str(inout scope.err, "` for a projection argument");
             return;
-        }
-        scope.status = FAIL_UNSUP;
-        put_str(inout scope.err, "cannot establish the bound `");
-        put_sym(inout scope.err, in ctx.names, param_name);
-        put_str(inout scope.err, ": mod ");
-        put_str(inout scope.err, in mode_debug_name(bound));
-        put_str(inout scope.err, "` of `");
-        put_def_path(inout scope.err, in tables, in ctx.names, what_kind, what_pkg, what_name);
-        put_str(inout scope.err, "` for a projection argument");
-        return;
-    }
+        },
+    };
     if got_mode > bound {
         scope.status = FAIL_INVALID;
         put_str(inout scope.err, "argument of mode ");
@@ -346,7 +347,7 @@ fn emit_bounds_err(
 }
 
 // Shared recursive lowerer from AST type `ty` into `@vesper/pact` words (`out`).
-// Returns upper modal bound (`0..=2` or `UNKNOWN_MODE`).
+// Returns upper modal bound (`0..=2`), or none where no bound is known.
 fn lower_ty(
     inout ctx: Ctx,
     in decls: Decls,
@@ -355,9 +356,9 @@ fn lower_ty(
     inout scope: Scope,
     ty: u32,
     inout r#out: ChunkSeq[u64],
-) -> u8 {
+) -> Option[u8] {
     if scope.status != FAIL_OK {
-        return UNKNOWN_MODE;
+        return Option::None;
     }
     if is_projection(in ctx.types, syms, ty) {
         let trait_name = proj_trait(in ctx.types, syms, ty);
@@ -375,11 +376,11 @@ fn lower_ty(
             found_id
         };
         if scope.status != FAIL_OK {
-            return UNKNOWN_MODE;
+            return Option::None;
         }
         let trait_id = match found_trait {
             Option::Some(id) => id,
-            Option::None => return UNKNOWN_MODE,
+            Option::None => return Option::None,
         };
         let assoc_id = match find_assoc_idx(in tables, trait_id, assoc) {
             Option::Some(id) => id,
@@ -396,7 +397,7 @@ fn lower_ty(
                 put_str(inout scope.err, " has no associated type `");
                 put_sym(inout scope.err, in ctx.names, assoc);
                 scope.err.push(96);
-                return UNKNOWN_MODE;
+                return Option::None;
             },
         };
         r#out.push(t_proj());
@@ -411,7 +412,7 @@ fn lower_ty(
             inout r#out,
         );
         if scope.status != FAIL_OK {
-            return UNKNOWN_MODE;
+            return Option::None;
         }
         let trait_ty = proj_trait_ty(in ctx.types, ty);
         let arity = ctx.types.arity(trait_ty);
@@ -430,7 +431,7 @@ fn lower_ty(
             put_num(inout scope.err, trait_arity);
             put_str(inout scope.err, " argument(s), got ");
             put_num(inout scope.err, arity);
-            return UNKNOWN_MODE;
+            return Option::None;
         }
         r#out.push(arity);
         let trait_param_start = w(u32_at(in tables.tr_param_start, trait_id));
@@ -459,7 +460,7 @@ fn lower_ty(
                 );
             }
             if scope.status != FAIL_OK {
-                return UNKNOWN_MODE;
+                return Option::None;
             }
         }
         if scope.pos == POS_GOAL {
@@ -470,7 +471,7 @@ fn lower_ty(
             r#out.push(b_canon());
         }
         r#out.push(assoc_id);
-        return UNKNOWN_MODE;
+        return Option::None;
     }
 
     let node = ctx.types.node(ty);
@@ -485,7 +486,7 @@ fn lower_ty(
                     put_str(inout scope.err, "` has kind ");
                     put_str(inout scope.err, in kind_name(param_kind));
                     put_str(inout scope.err, ", used as Type");
-                    return UNKNOWN_MODE;
+                    return Option::None;
                 }
                 let var = u64_at(in scope.vars, param_idx);
                 mark_var_used(inout scope, var);
@@ -502,7 +503,7 @@ fn lower_ty(
                 put_sym(inout scope.err, in ctx.names, node.name);
                 put_str(inout scope.err, "` in ");
                 put_sym(inout scope.err, in ctx.names, tables.pkg_str(tables.local_pkg));
-                return UNKNOWN_MODE;
+                return Option::None;
             },
         };
         let ctor_arity = w(u32_at(in tables.ty_param_count, ctor_id));
@@ -521,11 +522,11 @@ fn lower_ty(
             put_num(inout scope.err, ctor_arity);
             put_str(inout scope.err, " argument(s), got ");
             put_num(inout scope.err, w(node.n));
-            return UNKNOWN_MODE;
+            return Option::None;
         }
         let ctor_param_start = w(u32_at(in tables.ty_param_start, ctor_id));
-        let mut arg_modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](ctor_arity);
-        arg_modes.resize(ctor_arity, 0);
+        let mut arg_modes = ChunkSeq::with_capacity[Option[u8]](ctor_arity);
+        arg_modes.resize(ctor_arity, Option::Some(0));
         r#out.push(t_ctor());
         r#out.push(ctor_id);
         r#out.push(ctor_arity);
@@ -542,7 +543,7 @@ fn lower_ty(
                     arg_ty,
                     inout r#out,
                 );
-                let _ = arg_modes.try_set(j, UNKNOWN_MODE);
+                let _ = arg_modes.try_set(j, Option::None);
             } else {
                 let arg_mode = lower_ty(
                     inout ctx,
@@ -556,7 +557,7 @@ fn lower_ty(
                 let _ = arg_modes.try_set(j, arg_mode);
             }
             if scope.status != FAIL_OK {
-                return UNKNOWN_MODE;
+                return Option::None;
             }
         }
         let ctor_pkg = u64_at(in tables.ty_pkg, ctor_id);
@@ -571,23 +572,26 @@ fn lower_ty(
                         in tables,
                         u32_at(in tables.ty_param_names, add(ctor_param_start, j)),
                         bound,
-                        u8_at(in arg_modes, j),
+                        arg_modes.try_get(j).unwrap_or(Option::Some(0)),
                         0,
                         ctor_pkg,
                         ctor_name,
                     );
                     if scope.status != FAIL_OK {
-                        return UNKNOWN_MODE;
+                        return Option::None;
                     }
                 }
             }
         }
-        let mut res_mode = u8_at(in tables.ty_base, ctor_id);
+        let mut res_mode = Option::Some(u8_at(in tables.ty_base, ctor_id));
         let join_start = w(u32_at(in tables.ty_join_start, ctor_id));
         let join_count = w(u32_at(in tables.ty_join_count, ctor_id));
         for ji in 0..join_count {
             let param_pos = w(u32_at(in tables.ty_joins, add(join_start, ji)));
-            res_mode = join_mode_opt(res_mode, u8_at(in arg_modes, param_pos));
+            res_mode = join_mode_opt(
+                res_mode,
+                arg_modes.try_get(param_pos).unwrap_or(Option::Some(0)),
+            );
         }
         return res_mode;
     }
@@ -597,7 +601,7 @@ fn lower_ty(
             r#out.push(t_ctor());
             r#out.push(tables.unit_ctor_id);
             r#out.push(0);
-            return M_COPY;
+            return Option::Some(M_COPY);
         }
         let tuple_arity = w(node.n);
         if tuple_arity > MAX_TUPLE {
@@ -606,13 +610,13 @@ fn lower_ty(
             put_num(inout scope.err, tuple_arity);
             put_str(inout scope.err, " exceeds the bridge's ");
             put_num(inout scope.err, MAX_TUPLE);
-            return UNKNOWN_MODE;
+            return Option::None;
         }
         let ctor_id = u64_at(in tables.tuple_ctor_ids, tuple_arity);
         r#out.push(t_ctor());
         r#out.push(ctor_id);
         r#out.push(tuple_arity);
-        let mut res_mode = M_COPY;
+        let mut res_mode = Option::Some(M_COPY);
         for i in 0..tuple_arity {
             let arg_mode = lower_ty(
                 inout ctx,
@@ -624,7 +628,7 @@ fn lower_ty(
                 inout r#out,
             );
             if scope.status != FAIL_OK {
-                return UNKNOWN_MODE;
+                return Option::None;
             }
             res_mode = join_mode_opt(res_mode, arg_mode);
         }
@@ -633,10 +637,10 @@ fn lower_ty(
 
     if node.kind == K_ROW {
         fail_invalid(inout scope, "an effect row is not a type");
-        return UNKNOWN_MODE;
+        return Option::None;
     }
     fail_invalid(inout scope, "unresolved or unsupported source type");
-    UNKNOWN_MODE
+    Option::None
 }
 
 // Lowers a generic argument whose expected kind is `Row`: if written as a bare
@@ -876,8 +880,8 @@ fn lower_row(
             return;
         }
         let eff_param_start = w(u32_at(in tables.ef_param_start, eff_id));
-        let mut arg_modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](eff_arity);
-        arg_modes.resize(eff_arity, 0);
+        let mut arg_modes = ChunkSeq::with_capacity[Option[u8]](eff_arity);
+        arg_modes.resize(eff_arity, Option::Some(0));
         r#out.push(l_eff());
         r#out.push(evidence_id);
         r#out.push(eff_arity);
@@ -894,7 +898,7 @@ fn lower_row(
                     arg_ty,
                     inout r#out,
                 );
-                let _ = arg_modes.try_set(j, UNKNOWN_MODE);
+                let _ = arg_modes.try_set(j, Option::None);
             } else {
                 let arg_mode = lower_ty(
                     inout ctx,
@@ -923,7 +927,7 @@ fn lower_row(
                         in tables,
                         u32_at(in tables.ef_param_names, add(eff_param_start, j)),
                         bound,
-                        u8_at(in arg_modes, j),
+                        arg_modes.try_get(j).unwrap_or(Option::Some(0)),
                         1,
                         eff_pkg,
                         eff_name,
@@ -1776,14 +1780,14 @@ fn subst_upper_mode(
     val_list: u64,
     in_val: bool,
     ty: u64,
-) -> u8 {
+) -> Option[u8] {
     let resolved = subst_node(in solver, val_list, in_val, ty);
     let next_in_val = in_val || (resolved != ty);
     let tag = tag_of(in solver, resolved);
     if tag == t_ctor() {
         let ctor = field_a(in solver, resolved);
         if ctor >= tables.ty_name.len() {
-            return UNKNOWN_MODE;
+            return Option::None;
         }
         let mut mode = u8_at(in tables.ty_base, ctor);
         let join_start = w(u32_at(in tables.ty_join_start, ctor));
@@ -1792,36 +1796,35 @@ fn subst_upper_mode(
         for ji in 0..join_count {
             let param_pos = w(u32_at(in tables.ty_joins, add(join_start, ji)));
             if param_pos >= num_kids {
-                return UNKNOWN_MODE;
+                return Option::None;
             }
-            let kid_mode = subst_upper_mode(
+            let Option::Some(kid_mode) = subst_upper_mode(
                 in solver,
                 in tables,
                 in ph_bounds,
                 val_list,
                 next_in_val,
                 kid(in solver, resolved, param_pos),
-            );
-            if kid_mode == UNKNOWN_MODE {
-                return UNKNOWN_MODE;
-            }
+            ) else {
+                return Option::None;
+            };
             if kid_mode > mode {
                 mode = kid_mode;
             }
         }
-        return mode;
+        return Option::Some(mode);
     }
     if tag == t_var() {
         let var = field_a(in solver, resolved);
         if vkind(var) == 1 {
             let ph_idx = vidx(var);
             if ph_idx < ph_bounds.len() {
-                return u8_at(in ph_bounds, ph_idx);
+                return Option::Some(u8_at(in ph_bounds, ph_idx));
             }
         }
-        return UNKNOWN_MODE;
+        return Option::None;
     }
-    UNKNOWN_MODE
+    Option::None
 }
 
 fn wf_subst_node(
@@ -1867,8 +1870,11 @@ fn wf_subst_node(
                         next_val,
                         kid(in solver, resolved, i),
                     );
-                    if upper_mode == UNKNOWN_MODE || upper_mode > bound {
-                        return false;
+                    match upper_mode {
+                        Option::Some(mode) => if mode > bound {
+                            return false;
+                        },
+                        Option::None => return false,
                     }
                 }
             }
@@ -1938,8 +1944,11 @@ fn wf_subst_node(
                                 next_val,
                                 kid(in solver, label, j),
                             );
-                            if upper_mode == UNKNOWN_MODE || upper_mode > bound {
-                                return false;
+                            match upper_mode {
+                                Option::Some(mode) => if mode > bound {
+                                    return false;
+                                },
+                                Option::None => return false,
                             }
                         }
                     }
