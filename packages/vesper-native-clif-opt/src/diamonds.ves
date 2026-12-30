@@ -53,8 +53,8 @@ use @vesper/clif::codes::{
     TY_I8,
     TY_OTHER,
 };
-use super::{layout_blocks, low_bits};
-use super::branches::{block_insts, constant, pred_counts_of, sext, use_count, use_counts};
+use super::{layout_blocks, layout_blocks_into, low_bits};
+use super::branches::{constant, ensure_use_counts, pred_counts_into, sext, use_count, use_counts};
 
 // A diamond or triangle converts when its arms hold at most this many
 // instructions before their jumps.
@@ -142,9 +142,9 @@ fn is_scalar_ty(ty: u64) -> bool {
     is_cond_ty(ty) || ty == TY_F32 || ty == TY_F64
 }
 
-// The instructions of `b` before `term`.
-fn body_of(in f: Func, b: u32, term: u32) -> ChunkSeq[u32] {
-    let mut r#out = ChunkSeq::new[u32]();
+// The instructions of `b` before `term`, written into `r#out`.
+fn body_of_into(in f: Func, b: u32, term: u32, inout r#out: ChunkSeq[u32]) {
+    r#out.clear();
     let mut i = f.first_inst(b);
     loop {
         if i == NONE || i == term {
@@ -153,7 +153,6 @@ fn body_of(in f: Func, b: u32, term: u32) -> ChunkSeq[u32] {
         r#out.push(i);
         i = f.next_inst(i);
     }
-    r#out
 }
 
 fn all_pure(in f: Func, in s: ChunkSeq[u32]) -> bool {
@@ -165,16 +164,15 @@ fn all_pure(in f: Func, in s: ChunkSeq[u32]) -> bool {
     true
 }
 
-// The value arguments of destination `k` of `i` (`filter_map(as_value)`).
-fn value_args(in f: Func, i: u32, k: u64) -> ChunkSeq[u32] {
-    let mut r#out = ChunkSeq::new[u32]();
+// The value arguments of destination `k` of `i` (`filter_map(as_value)`), written into `r#out`.
+fn value_args_into(in f: Func, i: u32, k: u64, inout r#out: ChunkSeq[u32]) {
+    r#out.clear();
     for a in 0..f.dest_nargs(i, k) {
         let v = f.dest_arg(i, k, a);
         if v != NONE {
             r#out.push(v);
         }
     }
-    r#out
 }
 
 // Whether the arguments `xs` (of destination `xk` of `xi`) and `ys` (of
@@ -215,20 +213,22 @@ fn select_into_jump(
     in then_args: ChunkSeq[u32],
     in else_args: ChunkSeq[u32],
     join: u32,
+    inout dws: ChunkSeq[u32],
+    inout sel_args: ChunkSeq[u32],
 ) {
     for k in 0..moved.len() {
         f.move_before(u32_at(in moved, k), brif);
     }
     let none_dests = ChunkSeq::new[u32]();
-    let mut dws = ChunkSeq::new[u32]();
+    dws.clear();
     dws.push(join);
     dws.push(n32(then_args.len()));
     for k in 0..then_args.len() {
-        let mut a = ChunkSeq::new[u32]();
-        a.push(cond);
-        a.push(u32_at(in then_args, k));
-        a.push(u32_at(in else_args, k));
-        let s = f.ins_before(brif, OP_SELECT, TY_OTHER, 0, 0, 0, 0, in a, in none_dests);
+        sel_args.clear();
+        sel_args.push(cond);
+        sel_args.push(u32_at(in then_args, k));
+        sel_args.push(u32_at(in else_args, k));
+        let s = f.ins_before(brif, OP_SELECT, TY_OTHER, 0, 0, 0, 0, in sel_args, in none_dests);
         dws.push(f.result(s, 0));
     }
     let none_args = ChunkSeq::new[u32]();
@@ -238,7 +238,13 @@ fn select_into_jump(
 
 // The triangle case (one destination of the `brif` carries arguments):
 // whether it converted.
-fn convert_triangle(inout f: Func, in preds: ChunkSeq[u32], brif: u32, cond: u32) -> bool {
+fn convert_triangle(
+    inout f: Func,
+    inout dw.{dws, f_args, sel_args, t_args, t_insts}: DiamondWork,
+    in preds: ChunkSeq[u32],
+    brif: u32,
+    cond: u32,
+) -> bool {
     let t_blk = f.dest_block(brif, THEN_DEST);
     let f_blk = f.dest_block(brif, ELSE_DEST);
     let t_len = f.dest_nargs(brif, THEN_DEST);
@@ -261,19 +267,39 @@ fn convert_triangle(inout f: Func, in preds: ChunkSeq[u32], brif: u32, cond: u32
     if f.dest_block(arm_term, 0) != join_blk {
         return false;
     }
-    let arm_insts = body_of(in f, arm_blk, arm_term);
-    if arm_insts.is_empty() || arm_insts.len() > MAX_ARM_INSTS || !all_pure(in f, in arm_insts) {
+    body_of_into(in f, arm_blk, arm_term, inout dw.t_insts);
+    if dw.t_insts.is_empty() || dw.t_insts.len() > MAX_ARM_INSTS || !all_pure(in f, in dw.t_insts) {
         return false;
     }
-    let arm_args = value_args(in f, arm_term, 0);
-    let join_args = value_args(in f, brif, join_k);
-    if !args_pair(in f, in arm_args, arm_term, 0, in join_args, brif, join_k) {
+    value_args_into(in f, arm_term, 0, inout dw.t_args);
+    value_args_into(in f, brif, join_k, inout dw.f_args);
+    if !args_pair(in f, in dw.t_args, arm_term, 0, in dw.f_args, brif, join_k) {
         return false;
     }
     if arm_is_then {
-        select_into_jump(inout f, brif, cond, in arm_insts, in arm_args, in join_args, join_blk);
+        select_into_jump(
+            inout f,
+            brif,
+            cond,
+            in dw.t_insts,
+            in dw.t_args,
+            in dw.f_args,
+            join_blk,
+            inout dw.dws,
+            inout dw.sel_args,
+        );
     } else {
-        select_into_jump(inout f, brif, cond, in arm_insts, in join_args, in arm_args, join_blk);
+        select_into_jump(
+            inout f,
+            brif,
+            cond,
+            in dw.t_insts,
+            in dw.f_args,
+            in dw.t_args,
+            join_blk,
+            inout dw.dws,
+            inout dw.sel_args,
+        );
     }
     f.remove_inst(arm_term);
     f.remove_block_edit(arm_blk);
@@ -282,7 +308,13 @@ fn convert_triangle(inout f: Func, in preds: ChunkSeq[u32], brif: u32, cond: u32
 
 // The full diamond case (block -> {then, else} -> join, no arguments on
 // the `brif`): whether it converted.
-fn convert_diamond(inout f: Func, in preds: ChunkSeq[u32], brif: u32, cond: u32) -> bool {
+fn convert_diamond(
+    inout f: Func,
+    inout dw.{dws, f_args, f_insts, moved, sel_args, t_args, t_insts}: DiamondWork,
+    in preds: ChunkSeq[u32],
+    brif: u32,
+    cond: u32,
+) -> bool {
     let t_blk = f.dest_block(brif, THEN_DEST);
     let f_blk = f.dest_block(brif, ELSE_DEST);
     let t_preds = u32_at(in preds, w(t_blk));
@@ -303,24 +335,34 @@ fn convert_diamond(inout f: Func, in preds: ChunkSeq[u32], brif: u32, cond: u32)
     if t_preds != 1 || f_preds != 1 || t_dest != f_dest || t_dest == t_blk || t_dest == f_blk {
         return false;
     }
-    let t_insts = body_of(in f, t_blk, t_term);
-    let f_insts = body_of(in f, f_blk, f_term);
-    if (t_insts.is_empty() && f_insts.is_empty())
-        || (t_insts.len() +% f_insts.len()) > MAX_ARM_INSTS
-        || !all_pure(in f, in t_insts)
-        || !all_pure(in f, in f_insts)
+    body_of_into(in f, t_blk, t_term, inout dw.t_insts);
+    body_of_into(in f, f_blk, f_term, inout dw.f_insts);
+    if (dw.t_insts.is_empty() && dw.f_insts.is_empty())
+        || (dw.t_insts.len() +% dw.f_insts.len()) > MAX_ARM_INSTS
+        || !all_pure(in f, in dw.t_insts)
+        || !all_pure(in f, in dw.f_insts)
     {
         return false;
     }
-    let t_args = value_args(in f, t_term, 0);
-    let f_args = value_args(in f, f_term, 0);
-    if !args_pair(in f, in t_args, t_term, 0, in f_args, f_term, 0) {
+    value_args_into(in f, t_term, 0, inout dw.t_args);
+    value_args_into(in f, f_term, 0, inout dw.f_args);
+    if !args_pair(in f, in dw.t_args, t_term, 0, in dw.f_args, f_term, 0) {
         return false;
     }
-    let mut moved = ChunkSeq::new[u32]();
-    moved.extend(in t_insts.as_slice());
-    moved.extend(in f_insts.as_slice());
-    select_into_jump(inout f, brif, cond, in moved, in t_args, in f_args, t_dest);
+    dw.moved.clear();
+    dw.moved.extend(in dw.t_insts.as_slice());
+    dw.moved.extend(in dw.f_insts.as_slice());
+    select_into_jump(
+        inout f,
+        brif,
+        cond,
+        in dw.moved,
+        in dw.t_args,
+        in dw.f_args,
+        t_dest,
+        inout dw.dws,
+        inout dw.sel_args,
+    );
     f.remove_inst(t_term);
     f.remove_inst(f_term);
     f.remove_block_edit(t_blk);
@@ -358,9 +400,42 @@ fn has_two_way_branch(in f: Func) -> bool {
                     Option::Some(x) => x.block,
                     Option::None => NONE,
                 };
-                if tb != fb && tb != scan_b && fb != scan_b {
-                    has_brif = true;
-                    break;
+                if tb != fb && tb != scan_b && fb != scan_b && tb != NONE && fb != NONE {
+                    let tb_last = match blks_s.try_get(w(tb)) {
+                        Option::Some(r) => r.last,
+                        Option::None => NONE,
+                    };
+                    let fb_last = match blks_s.try_get(w(fb)) {
+                        Option::Some(r) => r.last,
+                        Option::None => NONE,
+                    };
+                    let mut t_dest = NONE;
+                    if tb_last != NONE {
+                        if let Option::Some(tr) = insts_s.try_get(w(tb_last)) {
+                            if tr.op == OP_JUMP && tr.dn >= 1 {
+                                if let Option::Some(td) = dests_s.try_get(w(tr.d0)) {
+                                    t_dest = td.block;
+                                }
+                            }
+                        }
+                    }
+                    let mut f_dest = NONE;
+                    if fb_last != NONE {
+                        if let Option::Some(fr) = insts_s.try_get(w(fb_last)) {
+                            if fr.op == OP_JUMP && fr.dn >= 1 {
+                                if let Option::Some(fd) = dests_s.try_get(w(fr.d0)) {
+                                    f_dest = fd.block;
+                                }
+                            }
+                        }
+                    }
+                    if t_dest == fb
+                        || f_dest == tb
+                        || (t_dest != NONE && t_dest == f_dest && t_dest != tb && t_dest != fb)
+                    {
+                        has_brif = true;
+                        break;
+                    }
                 }
             }
         }
@@ -369,18 +444,61 @@ fn has_two_way_branch(in f: Func) -> bool {
     has_brif
 }
 
+pub struct DiamondWork {
+    preds: ChunkSeq[u32],
+    blocks: ChunkSeq[u32],
+    t_insts: ChunkSeq[u32],
+    f_insts: ChunkSeq[u32],
+    t_args: ChunkSeq[u32],
+    f_args: ChunkSeq[u32],
+    moved: ChunkSeq[u32],
+    dws: ChunkSeq[u32],
+    sel_args: ChunkSeq[u32],
+    removed: ChunkSeq[u8],
+    seen: ChunkSeq[u8],
+    visited: ChunkSeq[u32],
+    case_k: ChunkSeq[u64],
+    case_b: ChunkSeq[u32],
+    chain: ChunkSeq[u32],
+}
+
+pub fn diamond_work_new() -> DiamondWork {
+    DiamondWork {
+        preds: ChunkSeq::new[u32](),
+        blocks: ChunkSeq::new[u32](),
+        t_insts: ChunkSeq::new[u32](),
+        f_insts: ChunkSeq::new[u32](),
+        t_args: ChunkSeq::new[u32](),
+        f_args: ChunkSeq::new[u32](),
+        moved: ChunkSeq::new[u32](),
+        dws: ChunkSeq::new[u32](),
+        sel_args: ChunkSeq::new[u32](),
+        removed: ChunkSeq::new[u8](),
+        seen: ChunkSeq::new[u8](),
+        visited: ChunkSeq::new[u32](),
+        case_k: ChunkSeq::new[u64](),
+        case_b: ChunkSeq::new[u32](),
+        chain: ChunkSeq::new[u32](),
+    }
+}
+
 // `if_convert_pure_diamonds`: rounds over the blocks, each ending at the
 // first conversion, until one converts nothing.
 pub fn if_convert_pure_diamonds(inout f: Func) {
+    let mut dw = diamond_work_new();
+    if_convert_pure_diamonds_with(inout f, inout dw);
+}
+
+pub fn if_convert_pure_diamonds_with(inout f: Func, inout dw: DiamondWork) {
     if !has_two_way_branch(in f) {
         return;
     }
     loop {
-        let preds = pred_counts_of(in f);
-        let blocks = layout_blocks(in f);
+        pred_counts_into(in f, inout dw.preds);
+        layout_blocks_into(in f, inout dw.blocks);
         let mut changed = false;
-        for q in 0..blocks.len() {
-            let block = u32_at(in blocks, q);
+        for q in 0..dw.blocks.len() {
+            let block = u32_at(in dw.blocks, q);
             if !f.blk(w(block)).placed {
                 continue;
             }
@@ -398,13 +516,13 @@ pub fn if_convert_pure_diamonds(inout f: Func) {
                 continue;
             }
             if f.dest_nargs(brif, THEN_DEST) != 0 || f.dest_nargs(brif, ELSE_DEST) != 0 {
-                if convert_triangle(inout f, in preds, brif, cond) {
+                if convert_triangle(inout f, inout dw, in dw.preds, brif, cond) {
                     changed = true;
                     break;
                 }
                 continue;
             }
-            if convert_diamond(inout f, in preds, brif, cond) {
+            if convert_diamond(inout f, inout dw, in dw.preds, brif, cond) {
                 changed = true;
                 break;
             }
@@ -528,15 +646,15 @@ fn match_brif_eq(in f: Func, blk: u32) -> Link {
 // Whether `cur` holds only the link's `brif`, its test, and `iconst`s used
 // once.
 fn only_cmp_and_consts(in f: Func, in uses: ChunkSeq[u32], cur: u32, l: Link) -> bool {
-    let insts = block_insts(in f, cur);
-    for q in 0..insts.len() {
-        let i = u32_at(in insts, q);
-        if i == l.brif || i == l.cmp {
-            continue;
-        }
-        if f.op(i) != OP_ICONST || use_count(in uses, f.result(i, 0)) != 1 {
+    let mut i = f.first_inst(cur);
+    while i != NONE {
+        if i != l.brif
+            && i != l.cmp
+            && (f.op(i) != OP_ICONST || use_count(in uses, f.result(i, 0)) != 1)
+        {
             return false;
         }
+        i = f.next_inst(i);
     }
     true
 }
@@ -578,8 +696,21 @@ fn has_table_of_branches(in f: Func) -> bool {
                 Option::Some(r) => r,
                 Option::None => break,
             };
-            if row.op == OP_BRIF {
-                brif_count = inc(brif_count);
+            if row.op == OP_BRIF
+                && f.dest_nargs(blk.last, THEN_DEST) == 0
+                && f.dest_nargs(blk.last, ELSE_DEST) == 0
+            {
+                let cmp = f.def_inst(f.resolve(f.arg(blk.last, 0)));
+                if cmp != NONE {
+                    if let Option::Some(cmp_row) = insts_s.try_get(w(cmp)) {
+                        if cmp_row.block == scan_b
+                            && (cmp_row.op == OP_ICMP_IMM || cmp_row.op == OP_ICMP)
+                            && (cmp_row.cond == CC_EQ || cmp_row.cond == CC_NE)
+                        {
+                            brif_count = inc(brif_count);
+                        }
+                    }
+                }
             }
         }
         scan_b = blk.next;
@@ -589,27 +720,39 @@ fn has_table_of_branches(in f: Func) -> bool {
 
 // `dense_icmp_chains_to_br_table`.
 pub fn dense_icmp_chains_to_br_table(inout f: Func) {
+    let mut uses = ChunkSeq::new[u32]();
+    let mut uses_valid = false;
+    let mut dw = diamond_work_new();
+    dense_icmp_chains_to_br_table_with(inout f, inout uses, inout uses_valid, inout dw);
+}
+
+pub fn dense_icmp_chains_to_br_table_with(
+    inout f: Func,
+    inout uses: ChunkSeq[u32],
+    inout uses_valid: bool,
+    inout dw.{blocks, case_b, case_k, chain, preds, removed, seen, visited}: DiamondWork,
+) {
     if !has_table_of_branches(in f) {
         return;
     }
-    let preds = pred_counts_of(in f);
-    let uses = use_counts(in f);
-    let blocks = layout_blocks(in f);
-    let mut removed = ChunkSeq::new[u8]();
-    removed.resize(f.nblocks(), 0);
+    pred_counts_into(in f, inout dw.preds);
+    ensure_use_counts(in f, inout uses, inout uses_valid);
+    layout_blocks_into(in f, inout dw.blocks);
+    dw.removed.clear();
+    dw.removed.resize(f.nblocks(), 0);
     let none_args = ChunkSeq::new[u32]();
     // The blocks a chain visited, cleared again for the next head: a table
     // the size of the function for each head made the garbage quadratic.
-    let mut seen = ChunkSeq::new[u8]();
-    seen.resize(f.nblocks(), 0);
-    let mut visited = ChunkSeq::new[u32]();
-    for q in 0..blocks.len() {
-        for v in 0..visited.len() {
-            let ok = seen.try_set(w(u32_at(in visited, v)), 0);
+    dw.seen.clear();
+    dw.seen.resize(f.nblocks(), 0);
+    dw.visited.clear();
+    for q in 0..dw.blocks.len() {
+        for v in 0..dw.visited.len() {
+            let ok = dw.seen.try_set(w(u32_at(in dw.visited, v)), 0);
         }
-        visited.clear();
-        let head = u32_at(in blocks, q);
-        if g8(in removed.as_slice(), w(head)) != 0 || !f.blk(w(head)).placed {
+        dw.visited.clear();
+        let head = u32_at(in dw.blocks, q);
+        if g8(in dw.removed.as_slice(), w(head)) != 0 || !f.blk(w(head)).placed {
             continue;
         }
         let first = match_brif_eq(in f, head);
@@ -618,19 +761,19 @@ pub fn dense_icmp_chains_to_br_table(inout f: Func) {
         }
         let key = first.key;
         let key_ty = first.key_ty;
-        let mut case_k = ChunkSeq::new[u64]();
-        let mut case_b = ChunkSeq::new[u32]();
-        case_k.push(first.k);
-        case_b.push(first.arm);
-        let mut chain = ChunkSeq::new[u32]();
-        mark(inout seen, w(head));
-        visited.push(head);
+        dw.case_k.clear();
+        dw.case_b.clear();
+        dw.case_k.push(first.k);
+        dw.case_b.push(first.arm);
+        dw.chain.clear();
+        mark(inout dw.seen, w(head));
+        dw.visited.push(head);
         let mut cur = first.next;
         loop {
-            if g8(in seen.as_slice(), w(cur)) != 0
-                || g8(in removed.as_slice(), w(cur)) != 0
+            if g8(in dw.seen.as_slice(), w(cur)) != 0
+                || g8(in dw.removed.as_slice(), w(cur)) != 0
                 || !f.blk(w(cur)).placed
-                || u32_at(in preds, w(cur)) != 1
+                || u32_at(in dw.preds, w(cur)) != 1
                 || f.nparams(cur) != 0
             {
                 break;
@@ -645,23 +788,23 @@ pub fn dense_icmp_chains_to_br_table(inout f: Func) {
             if !only_cmp_and_consts(in f, in uses, cur, l) {
                 break;
             }
-            mark(inout seen, w(cur));
-            visited.push(cur);
-            case_k.push(l.k);
-            case_b.push(l.arm);
-            chain.push(cur);
+            mark(inout dw.seen, w(cur));
+            dw.visited.push(cur);
+            dw.case_k.push(l.k);
+            dw.case_b.push(l.arm);
+            dw.chain.push(cur);
             cur = l.next;
         }
-        if case_k.len() < MIN_TABLE_CASES
-            || g8(in seen.as_slice(), w(cur)) != 0
-            || g8(in removed.as_slice(), w(cur)) != 0
+        if dw.case_k.len() < MIN_TABLE_CASES
+            || g8(in dw.seen.as_slice(), w(cur)) != 0
+            || g8(in dw.removed.as_slice(), w(cur)) != 0
         {
             continue;
         }
         let mut arm_bad = false;
-        for c in 0..case_b.len() {
-            let a = w(u32_at(in case_b, c));
-            if g8(in seen.as_slice(), a) != 0 || g8(in removed.as_slice(), a) != 0 {
+        for c in 0..dw.case_b.len() {
+            let a = w(u32_at(in dw.case_b, c));
+            if g8(in dw.seen.as_slice(), a) != 0 || g8(in dw.removed.as_slice(), a) != 0 {
                 arm_bad = true;
             }
         }
@@ -669,10 +812,10 @@ pub fn dense_icmp_chains_to_br_table(inout f: Func) {
             continue;
         }
         let default_blk = cur;
-        let mut min = u64_at(in case_k, 0);
+        let mut min = u64_at(in dw.case_k, 0);
         let mut max = min;
-        for c in 1..case_k.len() {
-            let k = u64_at(in case_k, c);
+        for c in 1..dw.case_k.len() {
+            let k = u64_at(in dw.case_k, c);
             if slt(k, min) {
                 min = k;
             }
@@ -690,10 +833,10 @@ pub fn dense_icmp_chains_to_br_table(inout f: Func) {
         let mut slot = ChunkSeq::new[u32]();
         slot.resize(span, NONE);
         let mut distinct: u64 = 0;
-        for c in 0..case_k.len() {
-            let at = u64_at(in case_k, c) -% min;
+        for c in 0..dw.case_k.len() {
+            let at = u64_at(in dw.case_k, c) -% min;
             if u32_at(in slot, at) == NONE {
-                let ok = slot.try_set(at, u32_at(in case_b, c));
+                let ok = slot.try_set(at, u32_at(in dw.case_b, c));
                 distinct = inc(distinct);
             }
         }
@@ -768,8 +911,8 @@ pub fn dense_icmp_chains_to_br_table(inout f: Func) {
         if use_count(in uses, f.result(first.cmp, 0)) == 1 {
             f.remove_inst(first.cmp);
         }
-        for c in 0..chain.len() {
-            let blk = u32_at(in chain, c);
+        for c in 0..dw.chain.len() {
+            let blk = u32_at(in dw.chain, c);
             loop {
                 let i = f.first_inst(blk);
                 if i == NONE {
@@ -778,7 +921,7 @@ pub fn dense_icmp_chains_to_br_table(inout f: Func) {
                 f.remove_inst(i);
             }
             f.remove_block_edit(blk);
-            mark(inout removed, w(blk));
+            mark(inout dw.removed, w(blk));
         }
     }
 }
