@@ -340,8 +340,10 @@ indexed heap holds at most one wakeup per live slot. After registration
 or a change to its state, call `listener_arm` with the current deadline
 in monotonic nanoseconds and a flag indicating immediate work. Use
 `channel_deadline` during the handshake and the data path's deadline
-afterwards. Setting the deadline to `NO_DEADLINE` from the mux module
-with no immediate work cancels the wakeup. Releasing a slot also cancels it.
+afterwards. A deadline is an `Option[u64]`, and `Option::None` means
+nothing is waiting on time. Arming with none and no immediate work cancels
+the wakeup. Releasing a slot also cancels it. `earlier_deadline` takes the
+sooner of two deadlines and `deadline_due` asks whether one has passed.
 
 Wait for I/O or `listener_deadline`. Call `listener_poll` with a
 nondecreasing clock to take one due connection. A wakeup can report

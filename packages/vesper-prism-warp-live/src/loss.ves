@@ -51,7 +51,7 @@ use @vesper/prism-h3-endpoint::{
     scheduled_timeout,
 };
 use @vesper/prism-h3-warp::streams::WarpError;
-use @vesper/prism-h3::int::{max64, max_u64, min64};
+use @vesper/prism-h3::int::max64;
 use @vesper/warp::{AckErr, FrameErr, FrameW, HdrErr, Parsed, PktType, RecvErr, header_parse};
 use @vesper/warp-bbr::splitmix_next;
 use @vesper/warp-crypto::{Cipher, WcErr};
@@ -92,7 +92,7 @@ use @vesper/warp-tls::channel::{
 };
 use @vesper/warp-tls::closing::PROTOCOL_VIOLATION;
 use @vesper/warp-tls::ids::RouteError;
-use @vesper/warp-tls::mux::mux_unreliable;
+use @vesper/warp-tls::mux::{deadline_due, earlier_deadline, mux_unreliable};
 use @vesper/warp-tls::params::TransportParameterError;
 use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
@@ -240,15 +240,16 @@ fn advance(inout a.{late, ready}: Node) {
     swap(inout a.ready, inout a.late);
 }
 
-fn tick(inout link.{now}: Link, in a: Node, in b: Node, deadline: u64) {
+fn tick(inout link.{now}: Link, in a: Node, in b: Node, deadline: Option[u64]) {
     link.now = link.now +% TURN_NS;
     if a.ready.wire.try_get(0) == Option::None
         && b.ready.wire.try_get(0) == Option::None
         && a.late.wire.try_get(0) == Option::None
         && b.late.wire.try_get(0) == Option::None
-        && deadline != max_u64()
     {
-        link.now = max64(link.now, deadline);
+        if let Option::Some(at) = deadline {
+            link.now = max64(link.now, at);
+        }
     }
 }
 
@@ -277,7 +278,7 @@ fn send_crypto(
         Fail[RecoveryError],
         Fail[ChannelError]
     ] {
-    if channel_deadline(in a.path) <= link.now {
+    if deadline_due(channel_deadline(in a.path), link.now) {
         let _ = channel_timeout(inout a.path, link.now);
     }
     // Combine adjacent long-header packets only when both fit the MTU.
@@ -513,7 +514,7 @@ fn send(
         Fail[ChannelError],
         Fail[RouteError]
     ] {
-    if scheduled_deadline(in a.path, in e) <= link.now {
+    if deadline_due(scheduled_deadline(in a.path, in e), link.now) {
         let _ = scheduled_timeout(inout a.path, inout e, link.now);
     }
     for _ in 0..HISTORY {
@@ -1081,7 +1082,7 @@ fn run_handshake(
             inout link,
             in a,
             in b,
-            min64(channel_deadline(in a.path), channel_deadline(in b.path)),
+            earlier_deadline(channel_deadline(in a.path), channel_deadline(in b.path)),
         );
         receive_crypto(inout a, inout b, inout link, inout sp, inout cycle);
         receive_crypto(inout b, inout a, inout link, inout sp, inout cycle);
@@ -1228,7 +1229,10 @@ fn run_streams(
             inout link,
             in a,
             in b,
-            min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s)),
+            earlier_deadline(
+                scheduled_deadline(in a.path, in c),
+                scheduled_deadline(in b.path, in s),
+            ),
         );
         receive(inout a, inout b, inout s, link.now);
         receive(inout b, inout a, inout c, link.now);
@@ -1244,7 +1248,10 @@ fn run_streams(
                 inout link,
                 in a,
                 in b,
-                min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s)),
+                earlier_deadline(
+                    scheduled_deadline(in a.path, in c),
+                    scheduled_deadline(in b.path, in s),
+                ),
             );
             receive(inout a, inout b, inout s, link.now);
             receive(inout b, inout a, inout c, link.now);

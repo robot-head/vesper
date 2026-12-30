@@ -77,38 +77,59 @@ pub copy enum ConnectionPhase {
     Terminated,
 }
 
-pub const NO_DEADLINE: u64 = 18446744073709551615;
 const QUIET_PERIODS: u64 = 3;
+const U64_LAST: u64 = 18446744073709551615;
 
 pub copy struct Lifecycle {
     phase: ConnectionPhase,
     idle_ns: u64,
-    expires_ns: u64,
+    // None while the connection has no time to give up at.
+    expires_ns: Option[u64],
     idle_set: bool,
     may_restart: bool,
     close_pending: bool,
     repeat_ns: u64,
 }
 
-pub fn add_ns(a: u64, b: u64) -> u64 {
-    if a > NO_DEADLINE -% b {
-        NO_DEADLINE
-    } else {
-        a +% b
+// A sum past the range, as of a time and a wait, stays at the last value.
+@allow(adhoc_sentinel_protocol, reason = "where a saturating sum stops")
+pub fn saturating_sum(a: u64, b: u64) -> u64 {
+    if a > U64_LAST -% b { U64_LAST } else { a +% b }
+}
+
+// The earlier of two deadlines, where none is no deadline.
+pub fn earlier_deadline(a: Option[u64], b: Option[u64]) -> Option[u64] {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => Option::Some(if y < x { y } else { x }),
+            Option::None => a,
+        },
+        Option::None => b,
+    }
+}
+
+pub fn deadline_due(deadline: Option[u64], now_ns: u64) -> bool {
+    match deadline {
+        Option::Some(at) => at <= now_ns,
+        Option::None => false,
     }
 }
 
 fn pto(in path: Mux) -> u64 {
-    add_ns(recovery_rtt_pto_base_ns(in path.recovery.rtt), path.recovery.state.max_ack_delay_ns)
+    saturating_sum(
+        recovery_rtt_pto_base_ns(in path.recovery.rtt),
+        path.recovery.state.max_ack_delay_ns,
+    )
 }
 
 fn quiet(in path: Mux) -> u64 {
     quiet_period(pto(in path))
 }
 
+@allow(adhoc_sentinel_protocol, reason = "where a saturating product stops")
 pub fn quiet_period(delay: u64) -> u64 {
-    if delay >= NO_DEADLINE / QUIET_PERIODS {
-        NO_DEADLINE
+    if delay >= U64_LAST / QUIET_PERIODS {
+        U64_LAST
     } else {
         delay *% QUIET_PERIODS
     }
@@ -124,7 +145,7 @@ fn restart(inout path: Mux, now_ns: u64, received: bool) {
             } else {
                 floor
             };
-            path.life.expires_ns = add_ns(now_ns, interval);
+            path.life.expires_ns = Option::Some(saturating_sum(now_ns, interval));
         }
     }
 }
@@ -146,36 +167,34 @@ pub fn mux_idle(inout path: Mux, local_ms: u64, peer_ms: u64, now_ns: u64) -> bo
     true
 }
 
-pub fn mux_deadline(in path: Mux) -> u64 {
+pub fn mux_deadline(in path: Mux) -> Option[u64] {
     traffic_deadline(in path, true)
 }
 
-pub fn traffic_deadline(in path: Mux, include_ack: bool) -> u64 {
+pub fn traffic_deadline(in path: Mux, include_ack: bool) -> Option[u64] {
     let mut at = path.life.expires_ns;
     if path.life.phase == ConnectionPhase::Connected {
-        if path.recovery.bbr.wait_ns < at {
-            at = path.recovery.bbr.wait_ns;
+        at = earlier_deadline(at, path.recovery.bbr.wait_ns);
+        if path.recovery.state.has_timer {
+            at = earlier_deadline(at, Option::Some(path.recovery.state.timer_deadline_ns));
         }
-        if path.recovery.state.has_timer && path.recovery.state.timer_deadline_ns < at {
-            at = path.recovery.state.timer_deadline_ns;
+        if include_ack && path.numbers.state.has_deadline {
+            at = earlier_deadline(at, Option::Some(path.numbers.state.deadline_ns));
         }
-        if include_ack && path.numbers.state.has_deadline && path.numbers.state.deadline_ns < at {
-            at = path.numbers.state.deadline_ns;
-        }
-    } else if path.life.close_pending && path.life.repeat_ns < at {
-        at = path.life.repeat_ns;
+    } else if path.life.close_pending {
+        at = earlier_deadline(at, Option::Some(path.life.repeat_ns));
     }
     at
 }
 
 fn expire(inout path.{life.close_pending, life.expires_ns, life.phase}: Mux, now_ns: u64) {
-    if path.life.expires_ns != NO_DEADLINE && now_ns >= path.life.expires_ns {
+    if deadline_due(path.life.expires_ns, now_ns) {
         path.life.phase = if path.life.phase == ConnectionPhase::Connected {
             ConnectionPhase::TimedOut
         } else {
             ConnectionPhase::Terminated
         };
-        path.life.expires_ns = NO_DEADLINE;
+        path.life.expires_ns = Option::None;
         path.life.close_pending = false;
     }
 }
@@ -193,7 +212,7 @@ fn queue_close(
     in data: Slice[u8],
 ) {
     path.life.phase = ConnectionPhase::Closing;
-    path.life.expires_ns = NO_DEADLINE;
+    path.life.expires_ns = Option::None;
     path.life.close_pending = true;
     path.close_frame.extend(in data);
 }
@@ -228,7 +247,7 @@ pub fn mux_close(
         in ranges.as_slice(),
     );
     queue_close(inout path, in dst[0..len]);
-    path.life.expires_ns = add_ns(now_ns, quiet(in path));
+    path.life.expires_ns = Option::Some(saturating_sum(now_ns, quiet(in path)));
     true
 }
 
@@ -259,10 +278,10 @@ fn send_close(
         frame.pn_offset,
         frame.payload_len,
     );
-    if path.life.expires_ns == NO_DEADLINE {
-        path.life.expires_ns = add_ns(now_ns, quiet(in path));
+    if path.life.expires_ns == Option::None {
+        path.life.expires_ns = Option::Some(saturating_sum(now_ns, quiet(in path)));
     }
-    path.life.repeat_ns = add_ns(now_ns, pto(in path));
+    path.life.repeat_ns = saturating_sum(now_ns, pto(in path));
     path.life.close_pending = false;
     size
 }
@@ -356,7 +375,7 @@ fn build(
         life: Lifecycle {
             phase: ConnectionPhase::Connected,
             idle_ns: 0,
-            expires_ns: NO_DEADLINE,
+            expires_ns: Option::None,
             idle_set: false,
             may_restart: true,
             close_pending: false,
@@ -567,8 +586,8 @@ pub fn mux_timeout(
         return TimeoutOut { kind: 0, space: 0, lost: 0, packets: 0, anti_deadlock: false };
     }
     path.delivered.clear();
-    if path.recovery.bbr.wait_ns <= now_ns {
-        path.recovery.bbr.wait_ns = NO_DEADLINE;
+    if deadline_due(path.recovery.bbr.wait_ns, now_ns) {
+        path.recovery.bbr.wait_ns = Option::None;
     }
     let result = recovery_timeout(inout path.recovery, now_ns);
     feedback(inout path, inout keys);
@@ -624,7 +643,7 @@ fn on_open(
         Option::Some(signal) => {
             path.life.phase = ConnectionPhase::PeerDraining;
             path.life.close_pending = false;
-            path.life.expires_ns = add_ns(now_ns, quiet(in path));
+            path.life.expires_ns = Option::Some(saturating_sum(now_ns, quiet(in path)));
             // Only deliver the close itself. No application data, ACKs or
             // migration commands in the same packet can restart this path.
             opened.header_len = opened.header_len +% signal.start;
