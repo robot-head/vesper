@@ -64,16 +64,15 @@ fn kept_private(fd: i32) -> bool eff [Ffi[ServeSys]] {
     fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0
 }
 
-// A socket listening on the loopback address at `port`; negative when there
-// is none.
-pub fn listen_local(port: u64) -> i32 eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeSys]] {
+// A socket listening on the loopback address at `port`, when one can be had.
+pub fn listen_local(port: u64) -> Option[i32] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeSys]] {
     let address = match resolve(in LOOPBACK.as_bytes(), port) {
         Result::Ok(resolved) => resolved,
-        Result::Err(_) => return -1,
+        Result::Err(_) => return Option::None,
     };
     let fd = socket(AF_INET, SOCK_STREAM, 0);
     if fd < 0 || !kept_private(fd) {
-        return -1;
+        return Option::None;
     }
     let mut enable = ChunkSeq::new[u8]();
     for i in 0..ENABLE.len() {
@@ -87,9 +86,9 @@ pub fn listen_local(port: u64) -> i32 eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeS
     let listening = listen(fd, LISTEN_BACKLOG);
     if !bound || listening != 0 {
         os_close(fd);
-        return -1;
+        return Option::None;
     }
-    fd
+    Option::Some(fd)
 }
 
 fn nibble(c: u8) -> u8 {
@@ -198,13 +197,13 @@ fn answer(fd: i32, in directory: Slice[u8], inout service: Service)
         reads(in directory, in request.path.as_slice())
     } else {
         // A command may be changing the registry at the same time.
-        let held = lock_directory(in directory);
-        if held < 0 {
-            Reply { status: STATUS_FAILED, body: ChunkSeq::new[u8]() }
-        } else {
-            let answered = answer_api(in directory, inout service, in request);
-            unlock_directory(held);
-            answered
+        match lock_directory(in directory) {
+            Option::None => Reply { status: STATUS_FAILED, body: ChunkSeq::new[u8]() },
+            Option::Some(held) => {
+                let answered = answer_api(in directory, inout service, in request);
+                unlock_directory(held);
+                answered
+            },
         }
     };
     let bytes = response(in reply);
@@ -264,11 +263,14 @@ fn renews(in directory: Slice[u8], inout loaded: Loaded, inout signed: u64)
         return;
     }
     let mut message = ChunkSeq::new[u8]();
-    let held = lock_directory(in directory);
-    let written = held >= 0 && rewrites(in directory, inout loaded, inout message);
-    if held >= 0 {
-        unlock_directory(held);
-    }
+    let written = match lock_directory(in directory) {
+        Option::None => false,
+        Option::Some(held) => {
+            let written = rewrites(in directory, inout loaded, inout message);
+            unlock_directory(held);
+            written
+        },
+    };
     if written {
         signed = period;
         return;
@@ -289,8 +291,7 @@ pub fn serve(listener: i32, in directory: Slice[u8], inout service: Service)
     ] {
     // An upload that was not committed is lost with the server that took it,
     // and a `replay` left behind would stop every publication.
-    let held = lock_directory(in directory);
-    if held >= 0 {
+    if let Option::Some(held) = lock_directory(in directory) {
         discards(in directory, in STAGING);
         discards(in directory, in REPLAY);
         // A public registry's is written by its first renewal.
@@ -306,7 +307,7 @@ pub fn serve(listener: i32, in directory: Slice[u8], inout service: Service)
             renews(in directory, inout service.loaded, inout signed);
         }
         let mut err: u32 = 0;
-        if socket_wait(listener, false, IDLE_MS, inout err) > 0 {
+        if socket_wait(listener, false, IDLE_MS, inout err) == Option::Some(true) {
             let fd = accept(listener, 0, 0);
             if fd >= 0 {
                 if kept_private(fd) {
