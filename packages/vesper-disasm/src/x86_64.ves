@@ -46,15 +46,11 @@ pub struct Decoded {
     pub kind: u64,
     pub target: u64,
     // What the instruction reads next to the code, by its address: a
-    // constant (DATA_CONSTANT) or the start of a jump table (DATA_TABLE).
-    pub data_kind: u64,
-    pub data: u64,
+    // constant, or the start of a jump table when `data_is_table`.
+    pub data: Option[u64],
+    pub data_is_table: bool,
     pub text: ChunkSeq[u8],
 }
-
-pub const DATA_NONE: u64 = 0;
-pub const DATA_CONSTANT: u64 = 1;
-pub const DATA_TABLE: u64 = 2;
 
 // The longest x86-64 instruction.
 const MAX_INSTRUCTION_BYTES: u64 = 15;
@@ -115,7 +111,9 @@ const MOD_DISP32: u64 = 2;
 const MOD_REGISTER: u64 = 3;
 const RM_SIB: u64 = 4;
 const RM_RIP_OR_DISP32: u64 = 5;
+@allow(adhoc_sentinel_protocol, reason = "the SIB byte's encoding of a missing index")
 const SIB_NO_INDEX: u64 = 4;
+@allow(adhoc_sentinel_protocol, reason = "the SIB byte's encoding of a missing base")
 const SIB_NO_BASE: u64 = 5;
 const HIGH_REGISTER: u64 = 8;
 
@@ -151,8 +149,8 @@ pub fn decode_x86_64(in code: Slice[u8], start: u64) -> Decoded {
         vvvv: 0,
         kind: KIND_PLAIN,
         target: 0,
-        data_kind: DATA_NONE,
-        data_disp: 0,
+        data_disp: Option::None,
+        data_is_table: false,
         text: ChunkSeq::new[u8](),
     };
     let decoded = decode(in code, inout s);
@@ -164,8 +162,11 @@ pub fn decode_x86_64(in code: Slice[u8], start: u64) -> Decoded {
         length,
         kind: s.kind,
         target: s.target,
-        data_kind: s.data_kind,
-        data: s.at +% s.data_disp,
+        data: match s.data_disp {
+            Option::Some(displacement) => Option::Some(s.at +% displacement),
+            Option::None => Option::None,
+        },
+        data_is_table: s.data_is_table,
         text: s.text,
     }
 }
@@ -176,8 +177,8 @@ pub fn invalid() -> Decoded {
         length: 1,
         kind: KIND_INVALID,
         target: 0,
-        data_kind: DATA_NONE,
-        data: 0,
+        data: Option::None,
+        data_is_table: false,
         text: ChunkSeq::new[u8](),
     }
 }
@@ -203,8 +204,8 @@ struct State {
     target: u64,
     // A %rip-relative operand, by its displacement from the next
     // instruction.
-    data_kind: u64,
-    data_disp: u64,
+    data_disp: Option[u64],
+    data_is_table: bool,
     text: ChunkSeq[u8],
 }
 
@@ -507,10 +508,9 @@ fn xmm(inout s.{text}: State, reg: u64) {
     put_decimal(inout s.text, reg);
 }
 
-fn memory(inout s.{data_disp, data_kind, rex, text, segment}: State, in m: ModRm) {
+fn memory(inout s.{data_disp, rex, text, segment}: State, in m: ModRm) {
     if m.rip {
-        s.data_kind = DATA_CONSTANT;
-        s.data_disp = m.disp;
+        s.data_disp = Option::Some(m.disp);
     }
     if s.segment == SEGMENT_FS {
         put(inout s.text, "%fs:");
@@ -564,7 +564,7 @@ fn legacy_memory(inout s.{rex, text}: State, in m: ModRm) {
 }
 
 // A general-purpose register or memory operand.
-fn rm(inout s.{data_disp, data_kind, rex, segment, text}: State, in m: ModRm, size: u64) {
+fn rm(inout s.{data_disp, rex, segment, text}: State, in m: ModRm, size: u64) {
     if m.memory {
         memory(inout s, in m);
     } else {
@@ -573,7 +573,7 @@ fn rm(inout s.{data_disp, data_kind, rex, segment, text}: State, in m: ModRm, si
 }
 
 // A vector register or memory operand.
-fn vrm(inout s.{data_disp, data_kind, rex, segment, text, vex_l}: State, in m: ModRm) {
+fn vrm(inout s.{data_disp, rex, segment, text, vex_l}: State, in m: ModRm) {
     if m.memory {
         memory(inout s, in m);
     } else {
@@ -626,7 +626,7 @@ fn plain(inout s.{text}: State, in name: Str) {
 // Intel `op E, G`: AT&T `op G, E`.
 fn emit_eg(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, lock, ok, r, rex, segment, text, x}: State,
+    inout s.{at, b, data_disp, lock, ok, r, rex, segment, text, x}: State,
     in name: Str,
     size: u64,
 ) -> ModRm {
@@ -641,7 +641,7 @@ fn emit_eg(
 // Intel `op G, E`: AT&T `op E, G`.
 fn emit_ge(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, lock, ok, r, rex, segment, text, x}: State,
+    inout s.{at, b, data_disp, lock, ok, r, rex, segment, text, x}: State,
     in name: Str,
     size: u64,
 ) -> ModRm {
@@ -966,7 +966,7 @@ fn one_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
             }
             // Cranelift takes a jump table's address this way.
             if m.rip {
-                s.data_kind = DATA_TABLE;
+                s.data_is_table = true;
             }
         },
         POP_EV => {
@@ -989,7 +989,7 @@ fn one_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
                 },
             );
             let size = operand_size(in s);
-            implicit(inout s, REG_RAX, NO_REGISTER, size, false);
+            implicit(inout s, REG_RAX, Option::None, size, false);
         },
         CONVERT_TO_DOUBLE => {
             plain(
@@ -1003,7 +1003,7 @@ fn one_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
                 },
             );
             let size = operand_size(in s);
-            implicit(inout s, REG_RDX, REG_RAX, size, false);
+            implicit(inout s, REG_RDX, Option::Some(REG_RAX), size, false);
         },
         TEST_AL_IB => {
             let value = immediate(in code, inout s, BYTE);
@@ -1124,9 +1124,9 @@ fn group3(in code: Slice[u8], inout s: State, byte_form: bool) -> bool {
     rm(inout s, in m, size);
     let widening = m.extension >= GROUP3_MUL;
     if widening && size == BYTE {
-        implicit(inout s, REG_RAX, NO_REGISTER, WORD, m.extension >= GROUP3_DIV);
+        implicit(inout s, REG_RAX, Option::None, WORD, m.extension >= GROUP3_DIV);
     } else if widening {
-        implicit(inout s, REG_RAX, REG_RDX, size, m.extension >= GROUP3_DIV);
+        implicit(inout s, REG_RAX, Option::Some(REG_RDX), size, m.extension >= GROUP3_DIV);
     }
     true
 }
@@ -1137,19 +1137,18 @@ const REG_RAX: u64 = 0;
 const REG_RCX: u64 = 1;
 const REG_RDX: u64 = 2;
 const REG_RBX: u64 = 3;
-const NO_REGISTER: u64 = 16;
 // Cranelift's code for the trap a division raises, division by zero.
 const DIVIDE_TRAP: u64 = 252;
 
 // Cranelift's assembler names the registers an instruction uses without
 // encoding them in a comment: `cqto  ;; implicit: %rdx, %rax`, and with a
 // division's trap, `idivq %r15 ;; implicit: %rax, %rdx, trap=252`.
-fn implicit(inout s.{rex, text}: State, first: u64, second: u64, size: u64, trap: bool) {
+fn implicit(inout s.{rex, text}: State, first: u64, second: Option[u64], size: u64, trap: bool) {
     put(inout s.text, " ;; implicit: ");
     gpr(inout s, first, size);
-    if second != NO_REGISTER {
+    if let Option::Some(register) = second {
         put(inout s.text, ", ");
-        gpr(inout s, second, size);
+        gpr(inout s, register, size);
     }
     if trap {
         put(inout s.text, ", trap=");
@@ -1248,7 +1247,7 @@ fn vvvv_operand(inout s.{text, vex_l, vex, vvvv}: State, nds: bool) {
 // `op xmm/mem, [vvvv,] xmm`: a load form or a register operation.
 fn packed(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, vvvv, x}: State,
+    inout s.{at, b, data_disp, ok, r, rex, segment, text, vex, vex_l, vvvv, x}: State,
     in name: Str,
     in tail: Str,
     nds: bool,
@@ -1267,7 +1266,7 @@ fn packed(
 // and the source when they narrow.
 fn packed_convert(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, x}: State,
+    inout s.{at, b, data_disp, ok, r, rex, segment, text, vex, vex_l, x}: State,
     in name: Str,
     widen: bool,
 ) -> bool {
@@ -1286,7 +1285,7 @@ fn packed_convert(
 // `op xmm, xmm/mem`: a store form.
 fn packed_store(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, x}: State,
+    inout s.{at, b, data_disp, ok, r, rex, segment, text, vex, vex_l, x}: State,
     in name: Str,
     in tail: Str,
 ) -> bool {
@@ -1301,7 +1300,7 @@ fn packed_store(
 // `op $imm, xmm/mem, [vvvv,] xmm`.
 fn packed_imm(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, vvvv, x}: State,
+    inout s.{at, b, data_disp, ok, r, rex, segment, text, vex, vex_l, vvvv, x}: State,
     in name: Str,
     in tail: Str,
     nds: bool,
@@ -1322,7 +1321,7 @@ fn packed_imm(
 // `l` or `q`, as `cvtsi2sdq`.
 fn from_gpr(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, vvvv, x, w}: State,
+    inout s.{at, b, data_disp, ok, r, rex, segment, text, vex, vex_l, vvvv, x, w}: State,
     in name: Str,
     sized: bool,
     nds: bool,
@@ -1347,7 +1346,7 @@ fn from_gpr(
 // `op xmm/mem, gpr`.
 fn to_gpr(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex, vex_l, x}: State,
+    inout s.{at, b, data_disp, ok, r, rex, segment, text, vex, vex_l, x}: State,
     in name: Str,
     size: u64,
 ) -> bool {
@@ -1831,12 +1830,12 @@ fn two_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
         },
         CMPXCHG_EB_GB => {
             emit_eg(in code, inout s, "cmpxchg", BYTE);
-            implicit(inout s, REG_RAX, NO_REGISTER, BYTE, false);
+            implicit(inout s, REG_RAX, Option::None, BYTE, false);
         },
         CMPXCHG_EV_GV => {
             let size = operand_size(in s);
             emit_eg(in code, inout s, "cmpxchg", size);
-            implicit(inout s, REG_RAX, NO_REGISTER, size, false);
+            implicit(inout s, REG_RAX, Option::None, size, false);
         },
         XADD_EB_GB => {
             emit_eg(in code, inout s, "xadd", BYTE);
@@ -1963,22 +1962,7 @@ fn two_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
 // 66 0F D1..FF.
 fn packed_integer(
     in code: Slice[u8],
-    inout s.{
-        at,
-        b,
-        data_disp,
-        data_kind,
-        ok,
-        r,
-        rex,
-        segment,
-        text,
-        vex,
-        vex_l,
-        vvvv,
-        x,
-        operand16
-    }: State,
+    inout s.{at, b, data_disp, ok, r, rex, segment, text, vex, vex_l, vvvv, x, operand16}: State,
     op: u64,
 ) -> bool {
     if !s.operand16 {
@@ -2180,7 +2164,7 @@ fn map_0f38(in code: Slice[u8], inout s: State, op: u64) -> bool {
 // VEX 66 0F38 96..BF: the fused multiply-adds.
 fn fma(
     in code: Slice[u8],
-    inout s.{at, b, data_disp, data_kind, ok, r, rex, segment, text, vex_l, x, vvvv, w}: State,
+    inout s.{at, b, data_disp, ok, r, rex, segment, text, vex_l, x, vvvv, w}: State,
     op: u64,
 ) -> bool {
     let order = match op & FMA_ORDER_MASK {
@@ -2262,7 +2246,7 @@ fn bmi(in code: Slice[u8], inout s: State, op: u64) -> bool {
         comma(inout s);
         gpr(inout s, m.reg, size);
         if op != ANDN {
-            implicit(inout s, REG_RDX, NO_REGISTER, size, false);
+            implicit(inout s, REG_RDX, Option::None, size, false);
         }
         return true;
     }
@@ -2313,7 +2297,6 @@ fn map_0f3a(
         at,
         b,
         data_disp,
-        data_kind,
         lock,
         ok,
         r,

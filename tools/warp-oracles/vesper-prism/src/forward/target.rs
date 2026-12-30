@@ -54,8 +54,10 @@ impl From<abi::TargetError> for TargetError {
 #[path = "../../port/target.rs"]
 mod binding;
 
-/// The value end of a query entry without `=` (`ABSENT` in the package).
-const ABSENT: u64 = u64::MAX;
+// The first word of a query entry in the package's `ParsedTarget::ends`: the
+// key's end, over the bit of an entry written with `=`.
+const KEY_END_SHIFT: u64 = 1;
+const KEY_HAS_VALUE: u64 = 1;
 
 pub(crate) fn parse(raw: &str, limits: TargetLimits) -> Result<Target, TargetError> {
     let parsed = binding::target_parse(raw.as_bytes(), limits)?;
@@ -74,11 +76,11 @@ pub(crate) fn parse(raw: &str, limits: TargetLimits) -> Result<Target, TargetErr
     }
     let query = view.has_query().then(|| {
         let mut entries = Vec::with_capacity(entry_ends.len() / 2);
-        for &[key_end, value_end] in entry_ends.as_chunks::<2>().0 {
-            let key_end = key_end as usize;
+        for &[key_word, value_end] in entry_ends.as_chunks::<2>().0 {
+            let key_end = (key_word >> KEY_END_SHIFT) as usize;
             let key = bytes[at..key_end].to_vec();
             at = key_end;
-            let value = (value_end != ABSENT).then(|| {
+            let value = (key_word & KEY_HAS_VALUE != 0).then(|| {
                 let value_end = value_end as usize;
                 let value = bytes[at..value_end].to_vec();
                 at = value_end;

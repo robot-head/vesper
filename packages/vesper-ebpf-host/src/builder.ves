@@ -31,8 +31,6 @@ const BYTE_BITS: u32 = 8;
 // `bpf_sk_lookup_tcp`'s "current network namespace".
 const CURRENT_NETNS: u64 = 18446744073709551615;
 const MAX_RECORD_BYTES: u64 = 2147483647;
-// No label.
-const NO_LABEL: u64 = 18446744073709551615;
 // The verifier's instruction index for a finding about no one instruction.
 
 pub enum BuildError {
@@ -48,6 +46,7 @@ pub enum BuildError {
 
 // The kernel's ringbuf notification flags (0 lets the kernel decide).
 const BPF_RB_ADAPTIVE: i32 = 0;
+@allow(adhoc_sentinel_protocol, reason = "the kernel's name for a notification flag")
 const BPF_RB_NO_WAKEUP: i32 = 1;
 const BPF_RB_FORCE_WAKEUP: i32 = 2;
 
@@ -107,14 +106,15 @@ pub fn builder_from_asm(sink asm: Asm) -> BpfBuilder {
 pub linear struct BpfRingSlot {
     pub ptr: u8,
     pub bytes: u64,
-    // Where a failed reservation skips to, bound after the terminal call.
-    null_end: u64,
+    // Where a failed reservation skips to, bound after the terminal call;
+    // none in an arm whose other arm binds it.
+    null_end: Option[u64],
 }
 
 // A non-null `sk_lookup_tcp` reference. End it with `release` or `split`.
 pub linear struct BpfSocketRef {
     pub ptr: u8,
-    null_end: u64,
+    null_end: Option[u64],
 }
 
 // After the false arm of a split ring slot: `otherwise` starts the true arm.
@@ -123,20 +123,20 @@ pub linear struct RingElse {
     join: Label,
     ptr: u8,
     bytes: u64,
-    null_end: u64,
+    null_end: Option[u64],
 }
 
 pub linear struct SocketElse {
     yes: Label,
     join: Label,
     ptr: u8,
-    null_end: u64,
+    null_end: Option[u64],
 }
 
 // After both arms: `join` closes the branch.
 pub linear struct BranchJoin {
     join: Label,
-    null_end: u64,
+    null_end: Option[u64],
 }
 
 fn invalid(message: Str) -> BuildError {
@@ -220,7 +220,11 @@ impl BpfBuilder {
         self.asm.mov64(R3, Operand::Imm(0));
         self.asm.call(Helper::RingbufReserve);
         let null_end = self.acquire(ptr);
-        Result::Ok[BpfRingSlot, BuildError](BpfRingSlot { ptr, bytes, null_end })
+        Result::Ok[BpfRingSlot, BuildError](BpfRingSlot {
+            ptr,
+            bytes,
+            null_end: Option::Some(null_end),
+        })
     }
 
     // Look up TCP in the current network namespace. `ctx` must still hold the
@@ -265,7 +269,7 @@ impl BpfBuilder {
         self.asm.mov64(R5, Operand::Imm(0));
         self.asm.call(Helper::SkLookupTcp);
         let null_end = self.acquire(ptr);
-        Result::Ok[BpfSocketRef, BuildError](BpfSocketRef { ptr, null_end })
+        Result::Ok[BpfSocketRef, BuildError](BpfSocketRef { ptr, null_end: Option::Some(null_end) })
     }
 
     // A label the builder made and binds once.
@@ -277,13 +281,13 @@ impl BpfBuilder {
         }
     }
 
-    fn bind_end(inout self.{asm}, null_end: u64) {
-        if null_end != NO_LABEL {
-            self.bind_own(null_end);
+    fn bind_end(inout self.{asm}, null_end: Option[u64]) {
+        if let Option::Some(end) = null_end {
+            self.bind_own(end);
         }
     }
 
-    fn end_reference(inout self, ptr: u8, helper: i32, flags: Option[i32], null_end: u64) {
+    fn end_reference(inout self, ptr: u8, helper: i32, flags: Option[i32], null_end: Option[u64]) {
         self.asm.mov64(R1, Operand::Reg(ptr));
         match flags {
             Option::Some(f) => self.asm.mov64(R2, Operand::Imm(f)),
@@ -406,7 +410,7 @@ impl BpfRingSlot {
         let join = b.asm.label();
         b.asm.jmp(op, dst, src, yes);
         (
-            BpfRingSlot { ptr, bytes, null_end: NO_LABEL },
+            BpfRingSlot { ptr, bytes, null_end: Option::None },
             RingElse { yes, join, ptr, bytes, null_end },
         )
     }
@@ -418,7 +422,7 @@ impl RingElse {
         b.asm.ja(join);
         b.bind_own(yes.id);
         b.outstanding = b.outstanding +% 1;
-        (BpfRingSlot { ptr, bytes, null_end: NO_LABEL }, BranchJoin { join, null_end })
+        (BpfRingSlot { ptr, bytes, null_end: Option::None }, BranchJoin { join, null_end })
     }
 }
 
@@ -439,7 +443,7 @@ impl BpfSocketRef {
         let yes = b.asm.label();
         let join = b.asm.label();
         b.asm.jmp(op, dst, src, yes);
-        (BpfSocketRef { ptr, null_end: NO_LABEL }, SocketElse { yes, join, ptr, null_end })
+        (BpfSocketRef { ptr, null_end: Option::None }, SocketElse { yes, join, ptr, null_end })
     }
 }
 
@@ -449,7 +453,7 @@ impl SocketElse {
         b.asm.ja(join);
         b.bind_own(yes.id);
         b.outstanding = b.outstanding +% 1;
-        (BpfSocketRef { ptr, null_end: NO_LABEL }, BranchJoin { join, null_end })
+        (BpfSocketRef { ptr, null_end: Option::None }, BranchJoin { join, null_end })
     }
 }
 

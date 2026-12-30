@@ -12,8 +12,6 @@
 use self::aarch64::decode_aarch64;
 use self::text::{bytes_from_hex, put, put_decimal, put_hex, same, sign_extend};
 use self::x86_64::{
-    DATA_CONSTANT,
-    DATA_TABLE,
     Decoded,
     KIND_BRANCH,
     KIND_CALL,
@@ -36,7 +34,6 @@ const BYTE_DIRECTIVE: Str = ".byte ";
 const WORD_DIRECTIVE: Str = ".word ";
 const WORD_BYTES: u64 = 4;
 const BITS_PER_BYTE: u64 = 8;
-const NO_LABEL: u64 = 0xffffffffffffffff;
 const ASCII_COLON: u8 = 0x3a;
 const ASCII_LF: u8 = 0x0a;
 const ASCII_SPACE: u8 = 0x20;
@@ -235,12 +232,14 @@ fn scan(arch: u64, in code: Slice[u8]) -> InstructionMap {
         // A zero displacement points at the next instruction; in an
         // unlinked object that is an operand still waiting for its
         // relocation, not a constant in the function.
-        if d.data_kind == DATA_CONSTANT && d.data > next && d.data < size {
-            layout.constants.push(d.data);
-        } else if d.data_kind == DATA_TABLE && d.data >= next && d.data < size {
-            layout.tables.push(d.data);
-            if arch == ARCH_AARCH64 && loads_short_entries(in code, next) {
-                layout.short_tables.push(d.data);
+        if let Option::Some(data) = d.data {
+            if !d.data_is_table && data > next && data < size {
+                layout.constants.push(data);
+            } else if d.data_is_table && data >= next && data < size {
+                layout.tables.push(data);
+                if arch == ARCH_AARCH64 && loads_short_entries(in code, next) {
+                    layout.short_tables.push(data);
+                }
             }
         }
         if d.kind == KIND_JUMP && d.target < size {
@@ -297,13 +296,13 @@ pub fn listing(arch: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
     while i < count {
         let start = layout.starts.try_get(i).unwrap_or(0);
         let label = label_of(in labels.as_slice(), start);
-        if after_end && label == NO_LABEL && traps(arch, in code, start) {
+        if after_end && label == Option::None && traps(arch, in code, start) {
             i = i +% 1;
             continue;
         }
-        if label != NO_LABEL {
+        if let Option::Some(number) = label {
             put(inout r#out, BLOCK_PREFIX);
-            put_decimal(inout r#out, label);
+            put_decimal(inout r#out, number);
             r#out.push(ASCII_COLON);
             r#out.push(ASCII_LF);
         }
@@ -337,7 +336,7 @@ pub fn listing(arch: u64, in code: Slice[u8]) -> ChunkSeq[u8] {
                 let next = start +% d.length;
                 let mut otherwise = next;
                 // Fold a following jump that no label names.
-                if (i +% 1) < count && label_of(in labels.as_slice(), next) == NO_LABEL {
+                if (i +% 1) < count && label_of(in labels.as_slice(), next) == Option::None {
                     let following = decode_at(arch, in code, next);
                     if following.kind == KIND_JUMP {
                         otherwise = following.target;
@@ -365,7 +364,7 @@ fn little_endian_word(in code: Slice[u8], at: u64) -> u64 {
 
 fn contains(in values: Slice[u64], value: u64) -> bool {
     for i in 0..values.len() {
-        if values.try_get(i).unwrap_or(NO_LABEL) == value {
+        if values.try_get(i) == Option::Some(value) {
             return true;
         }
     }
@@ -395,7 +394,7 @@ fn first_data_after(in constants: Slice[u64], in tables: Slice[u64], at: u64, si
 fn next_after(in targets: Slice[u64], at: u64, size: u64) -> u64 {
     let mut best = size;
     for i in 0..targets.len() {
-        let t = targets.try_get(i).unwrap_or(NO_LABEL);
+        let t = targets.try_get(i).unwrap_or(size);
         if t > at && t < best {
             best = t;
         }
@@ -463,21 +462,21 @@ fn skip_table(in code: Slice[u8], start: u64, short: bool, inout targets: ChunkS
 // `labelN` for an address the listing labels, else its offset.
 fn put_target(inout r#out: ChunkSeq[u8], in labels: Slice[u64], address: u64) {
     let label = label_of(in labels, address);
-    if label == NO_LABEL {
-        put_hex(inout r#out, address);
-    } else {
+    if let Option::Some(number) = label {
         put(inout r#out, LABEL_PREFIX);
-        put_decimal(inout r#out, label);
+        put_decimal(inout r#out, number);
+    } else {
+        put_hex(inout r#out, address);
     }
 }
 
-fn label_of(in labels: Slice[u64], address: u64) -> u64 {
+fn label_of(in labels: Slice[u64], address: u64) -> Option[u64] {
     for i in 0..labels.len() {
-        if labels.try_get(i).unwrap_or(NO_LABEL) == address {
-            return i;
+        if labels.try_get(i) == Option::Some(address) {
+            return Option::Some(i);
         }
     }
-    NO_LABEL
+    Option::None
 }
 
 // The values in ascending order, each once.
@@ -486,10 +485,10 @@ fn sorted_unique(in values: Slice[u64]) -> ChunkSeq[u64] {
     let mut floor: u64 = 0;
     let mut first = true;
     loop {
-        let mut best = NO_LABEL;
+        let mut best: u64 = 0;
         let mut found = false;
         for i in 0..values.len() {
-            let v = values.try_get(i).unwrap_or(NO_LABEL);
+            let v = values.try_get(i).unwrap_or(0);
             if (first || v > floor) && (!found || v < best) {
                 best = v;
                 found = true;

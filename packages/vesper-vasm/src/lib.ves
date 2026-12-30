@@ -19,8 +19,8 @@
 use @vesper/asm::{
     ARCH_AARCH64,
     ARCH_X86_64,
+    AsmStatus,
     Assembled,
-    ERROR_NONE,
     assemble,
     error_text,
     register_info,
@@ -35,6 +35,7 @@ use @vesper/vsys::{
     add_wire_struct,
     encode_or_refuse,
     end_function,
+    mark_source_struct,
     mounted_library,
     new_assembly_library,
 };
@@ -45,7 +46,6 @@ use self::check::{
     FINDING_CALL_WRITES,
     FINDING_CLOBBER,
     FINDING_FALLOFF,
-    FINDING_NONE,
     FINDING_PRESERVE,
     FINDING_RETURN,
     FINDING_SCRATCH,
@@ -68,11 +68,8 @@ use self::check::{
     Line,
     Program,
     Routine,
-    SIGIL_CONTROL,
-    SIGIL_FENCE,
-    SIGIL_NONE,
-    SIGIL_STACK,
     Set,
+    Sigil,
     add_frames,
     check,
     correct_sigils,
@@ -110,44 +107,44 @@ pub const ASSEMBLY_TRAILER: u64 = 2;
 // metadata the capability verifiers read, as a length and its bytes.
 pub const VERIFIER_TRAILER: u64 = 3;
 
-const ERROR_SYNTAX: u64 = 1;
-const ERROR_UNSUPPORTED: u64 = 2;
-const ERROR_LAYOUT: u64 = 3;
-const ERROR_UNKNOWN_NAME: u64 = 4;
-const ERROR_ROLE: u64 = 5;
-const ERROR_BINDING: u64 = 6;
-const ERROR_NO_CONTRACT: u64 = 7;
-const ERROR_NO_ROUTINE: u64 = 8;
-const ERROR_DUPLICATE: u64 = 9;
-const ERROR_WIDTH: u64 = 10;
-const ERROR_DESTINATION: u64 = 11;
-const ERROR_ASSEMBLY: u64 = 12;
-const ERROR_SYMBOL: u64 = 13;
-const ERROR_POINTER_LAYOUT: u64 = 14;
-const ERROR_TARGET: u64 = 15;
-const ERROR_PARAMETERS: u64 = 16;
-const ERROR_MODULE: u64 = 17;
-const ERROR_TAG: u64 = 18;
-const ERROR_POINTER_ALIGN: u64 = 19;
-const ERROR_LABEL: u64 = 20;
-const ERROR_ALIGNMENT: u64 = 21;
-const ERROR_FRAME: u64 = 22;
-// A routine whose registers or stack the checks refuse.
-const ERROR_CHECK: u64 = 23;
-const ERROR_WIRE_ALIGN: u64 = 24;
+// Why a file is refused.
+enum Refusal: u64 {
+    Syntax = 1,
+    Unsupported = 2,
+    Layout = 3,
+    UnknownName = 4,
+    Role = 5,
+    Binding = 6,
+    NoContract = 7,
+    NoRoutine = 8,
+    Duplicate = 9,
+    Width = 10,
+    Destination = 11,
+    Assembler = 12,
+    SymbolName = 13,
+    PointerLayout = 14,
+    Target = 15,
+    Parameters = 16,
+    Module = 17,
+    Tag = 18,
+    PointerAlign = 19,
+    ExportLabel = 20,
+    Alignment = 21,
+    Frame = 22,
+    // A routine whose registers or stack the checks refuse.
+    Check = 23,
+    WireAlign = 24,
+}
+
 // The alignment of every `wire struct` (manuscript §16.2).
 const WIRE_ALIGN: u64 = 1;
 
 // The scalar types of fields, parameters and results: unsigned then signed
 // integers, each in order of size, then `usize`.
 const SCALARS: Str = "u8 u16 u32 u64 i8 i16 i32 i64 usize";
-const SCALAR_KINDS: u64 = 9;
-const NO_SCALAR: u64 = 9;
 const SCALAR_USIZE: u64 = 8;
 const SIZES_PER_SIGN: u64 = 4;
 const LETTERS: u8 = 26;
-const NO_LAYOUT: u64 = 18446744073709551615;
-const NOT_FOUND: u64 = 18446744073709551615;
 const POINTER_FIELD_BYTES: u64 = 8;
 // The alignment the memory of a layout passed by pointer is sure to have.
 const POINTER_ALIGN_BYTES: u64 = 8;
@@ -162,8 +159,6 @@ pub const TARGET_SYSV: u64 = 0;
 pub const TARGET_WIN64: u64 = 1;
 pub const TARGET_AAPCS64: u64 = 2;
 const TARGET_COUNT: u64 = 3;
-// What `triple_target` answers for a triple with no `@target`.
-pub const NO_TARGET: u64 = TARGET_COUNT;
 const ARCH_PREFIX_X86_64: Str = "x86_64-";
 const ARCH_PREFIX_AARCH64: Str = "aarch64-";
 const OS_WINDOWS: Str = "-windows";
@@ -185,7 +180,6 @@ const AAPCS64_ARGUMENTS: Str = "x0 x1 x2 x3 x4 x5 x6 x7";
 const X86_WORDS: Str = "eax ecx edx ebx esp ebp esi edi";
 const X86_NUMBERED: u64 = 8;
 const A64_ZERO_REGISTER: u64 = 31;
-const NO_REGISTER: u64 = 255;
 // `register_info` numbers general registers below this.
 const GENERAL_REGISTERS: u64 = 32;
 const BITS_32: u64 = 32;
@@ -259,8 +253,8 @@ copy struct VasmError {
     // The range of the source the message names.
     start: u64,
     end: u64,
-    // The assembler's error, for ERROR_ASSEMBLY, or the check's finding, for
-    // ERROR_CHECK.
+    // The assembler's error, for Refusal::Assembler, or the check's finding, for
+    // Refusal::Check.
     detail: u64,
     // The target of a check's finding, and its registers as the two halves of
     // a `Set`.
@@ -296,15 +290,17 @@ copy struct Layout {
 copy struct Param {
     name: Range,
     pass: u64,
-    scalar: u64,
-    layout: u64,
+    // A value parameter's scalar, or a pointer parameter's layout.
+    scalar: Option[u64],
+    layout: Option[u64],
 }
 
 copy struct Contract {
     name: Range,
     first: u64,
     count: u64,
-    result: u64,
+    // The scalar it returns; `Unit` has none.
+    result: Option[u64],
     line: u64,
     // Whether it says `switches_stack = true`.
     switches: bool,
@@ -428,9 +424,19 @@ pub fn is_assembly_path(in path: Slice[u8]) -> bool {
 
 // The library of `source` with the operations a build for `triple` calls.
 pub fn lower(in source: Slice[u8], in triple: Slice[u8]) -> Lowered {
+    lowered_library(in source, in triple, false)
+}
+
+// `lower` for a file of the root package, whose layouts pinned to a wire struct
+// of their own name are that struct (`mark_source_struct`).
+pub fn lower_root(in source: Slice[u8], in triple: Slice[u8]) -> Lowered {
+    lowered_library(in source, in triple, true)
+}
+
+fn lowered_library(in source: Slice[u8], in triple: Slice[u8], root: bool) -> Lowered {
     handle Fail[VasmError] in {
         let file = read_file(in source);
-        built(in source, in file, triple_target(in triple))
+        built(in source, in file, triple_target(in triple), root)
     } with {
         return v => v,
         raise(e, _) => refusal(in source, e),
@@ -494,18 +500,18 @@ fn mentions(in text: Slice[u8], in word: Str) -> bool {
 }
 
 // The `@target` a build for `triple` takes, as the library's `@cfg`s select
-// it, or NO_TARGET.
-pub fn triple_target(in triple: Slice[u8]) -> u64 {
+// it.
+pub fn triple_target(in triple: Slice[u8]) -> Option[u64] {
     if spells_at(in triple, 0, in ARCH_PREFIX_AARCH64) {
-        TARGET_AAPCS64
+        Option::Some(TARGET_AAPCS64)
     } else if !spells_at(in triple, 0, in ARCH_PREFIX_X86_64) {
-        NO_TARGET
+        Option::None
     } else if mentions(in triple, in OS_WINDOWS) {
-        TARGET_WIN64
+        Option::Some(TARGET_WIN64)
     } else if mentions(in triple, in OS_LINUX) || mentions(in triple, in OS_DARWIN) {
-        TARGET_SYSV
+        Option::Some(TARGET_SYSV)
     } else {
-        NO_TARGET
+        Option::None
     }
 }
 
@@ -702,17 +708,17 @@ fn put_quoted(
 fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
     let at = Range { start: e.start, end: e.end };
     let mut m = ChunkSeq::new[u8]();
-    if e.code == ERROR_SYNTAX {
+    if e.code == Refusal::Syntax {
         put_quoted(inout m, in "unexpected ", in source, at, in "");
-    } else if e.code == ERROR_UNSUPPORTED {
+    } else if e.code == Refusal::Unsupported {
         put_quoted(inout m, in "", in source, at, in " is not supported yet");
-    } else if e.code == ERROR_LAYOUT {
+    } else if e.code == Refusal::Layout {
         put_quoted(inout m, in "layout ", in source, at, in " does not match its C layout");
-    } else if e.code == ERROR_UNKNOWN_NAME {
+    } else if e.code == Refusal::UnknownName {
         put_quoted(inout m, in "unknown name ", in source, at, in "");
-    } else if e.code == ERROR_ROLE {
+    } else if e.code == Refusal::Role {
         put_quoted(inout m, in "", in source, at, in " does not name the register of its role");
-    } else if e.code == ERROR_BINDING {
+    } else if e.code == Refusal::Binding {
         put_quoted(
             inout m,
             in "parameter ",
@@ -720,13 +726,13 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             at,
             in " is not bound to its argument register",
         );
-    } else if e.code == ERROR_NO_CONTRACT {
+    } else if e.code == Refusal::NoContract {
         put_quoted(inout m, in "routine ", in source, at, in " has no contract");
-    } else if e.code == ERROR_NO_ROUTINE {
+    } else if e.code == Refusal::NoRoutine {
         put_quoted(inout m, in "contract ", in source, at, in " has no routine");
-    } else if e.code == ERROR_DUPLICATE {
+    } else if e.code == Refusal::Duplicate {
         put_quoted(inout m, in "", in source, at, in " is declared twice");
-    } else if e.code == ERROR_LABEL {
+    } else if e.code == Refusal::ExportLabel {
         put_quoted(
             inout m,
             in "exported label ",
@@ -734,15 +740,15 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             at,
             in " needs instructions both before it and after it",
         );
-    } else if e.code == ERROR_ALIGNMENT {
+    } else if e.code == Refusal::Alignment {
         put_quoted(inout m, in "", in source, at, in " is not a power of two");
-    } else if e.code == ERROR_WIDTH {
+    } else if e.code == Refusal::Width {
         put_quoted(inout m, in "", in source, at, in " does not have the statement's width");
-    } else if e.code == ERROR_DESTINATION {
+    } else if e.code == Refusal::Destination {
         put_quoted(inout m, in "", in source, at, in " writes its first operand");
-    } else if e.code == ERROR_ASSEMBLY {
+    } else if e.code == Refusal::Assembler {
         put(inout m, error_text(e.detail));
-    } else if e.code == ERROR_SYMBOL {
+    } else if e.code == Refusal::SymbolName {
         put_quoted(
             inout m,
             in "routine ",
@@ -750,7 +756,7 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             at,
             in " names a symbol the file does not define",
         );
-    } else if e.code == ERROR_POINTER_LAYOUT {
+    } else if e.code == Refusal::PointerLayout {
         put_quoted(
             inout m,
             in "layout ",
@@ -758,7 +764,7 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             at,
             in " is passed by pointer, so its fields must be 8 bytes each, with no gaps",
         );
-    } else if e.code == ERROR_WIRE_ALIGN {
+    } else if e.code == Refusal::WireAlign {
         put_quoted(
             inout m,
             in "layout ",
@@ -766,9 +772,9 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             at,
             in " is pinned to a wire struct, whose alignment is 1 (E0836)",
         );
-    } else if e.code == ERROR_TAG {
+    } else if e.code == Refusal::Tag {
         put_quoted(inout m, in "", in source, at, in " has a width that is not supported");
-    } else if e.code == ERROR_POINTER_ALIGN {
+    } else if e.code == Refusal::PointerAlign {
         put_quoted(
             inout m,
             in "layout ",
@@ -776,11 +782,11 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             at,
             in " is passed by pointer, so its alignment can be at most 8",
         );
-    } else if e.code == ERROR_TARGET {
+    } else if e.code == Refusal::Target {
         put(inout m, in "the targets are x86_64 (sysv, win64) and aarch64 (aapcs64)");
-    } else if e.code == ERROR_PARAMETERS {
+    } else if e.code == Refusal::Parameters {
         put_quoted(inout m, in "", in source, at, in " has more parameters than registers");
-    } else if e.code == ERROR_FRAME {
+    } else if e.code == Refusal::Frame {
         put_quoted(
             inout m,
             in "routine ",
@@ -788,7 +794,7 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
             at,
             in " needs both `switches_stack = true` and `frame : context_switch`, or neither",
         );
-    } else if e.code == ERROR_CHECK {
+    } else if e.code == Refusal::Check {
         put_finding(inout m, in source, e);
     } else {
         put(inout m, in "a file starts with `module package::name;`");
@@ -819,11 +825,11 @@ fn put_finding(inout m: ChunkSeq[u8], in source: Slice[u8], e: VasmError) {
         put(inout m, in "this statement takes ");
         put(
             inout m,
-            in if sigil == SIGIL_CONTROL {
+            in if sigil == Sigil::Control {
                 "the `>>` sigil"
-            } else if sigil == SIGIL_FENCE {
+            } else if sigil == Sigil::Fence {
                 "the `!!` sigil"
-            } else if sigil == SIGIL_STACK {
+            } else if sigil == Sigil::Stack {
                 "the `~~` sigil"
             } else {
                 "no sigil"
@@ -934,9 +940,8 @@ fn is(in source: Slice[u8], token: Token, in word: Str) -> bool {
     token.kind != TOKEN_END && same_bytes(in source, range_of(token), in word)
 }
 
-// The position of `at` among the space-separated words of `list`, or
-// NOT_FOUND.
-fn listed(in source: Slice[u8], at: Range, in list: Str) -> u64 {
+// The position of `at` among the space-separated words of `list`.
+fn listed(in source: Slice[u8], at: Range, in list: Str) -> Option[u64] {
     let words = list.as_bytes();
     let mut index: u64 = 0;
     let mut from: u64 = 0;
@@ -951,7 +956,7 @@ fn listed(in source: Slice[u8], at: Range, in list: Str) -> u64 {
                     }
                 }
                 if same {
-                    return index;
+                    return Option::Some(index);
                 }
             }
             index = index +% 1;
@@ -959,7 +964,7 @@ fn listed(in source: Slice[u8], at: Range, in list: Str) -> u64 {
         }
         i = i +% 1;
     }
-    NOT_FOUND
+    Option::None
 }
 
 fn eat(inout file: File, in source: Slice[u8], in word: Str) -> bool {
@@ -973,14 +978,14 @@ fn eat(inout file: File, in source: Slice[u8], in word: Str) -> bool {
 
 fn expect(inout file: File, in source: Slice[u8], in word: Str) eff [Fail[VasmError]] {
     if !eat(inout file, in source, in word) {
-        refuse_token(ERROR_SYNTAX, peek(in file));
+        refuse_token(Refusal::Syntax, peek(in file));
     }
 }
 
 fn word(inout file: File) -> Token eff [Fail[VasmError]] {
     let token = take(inout file);
     if token.kind != TOKEN_WORD {
-        return fail_token(ERROR_SYNTAX, token);
+        return fail_token(Refusal::Syntax, token);
     }
     token
 }
@@ -997,7 +1002,7 @@ fn value_of(in source: Slice[u8], token: Token) -> u64 eff [Fail[VasmError]] {
     while i < token.end {
         let digit = digit_of(byte_at(in source, i));
         if digit >= base {
-            return fail_token(ERROR_SYNTAX, token);
+            return fail_token(Refusal::Syntax, token);
         }
         value = (value *% base) +% digit;
         i = i +% 1;
@@ -1024,7 +1029,7 @@ fn digit_of(c: u8) -> u64 {
 fn number(inout file: File, in source: Slice[u8]) -> u64 eff [Fail[VasmError]] {
     let token = take(inout file);
     if token.kind != TOKEN_NUMBER {
-        return fail_token(ERROR_SYNTAX, token);
+        return fail_token(Refusal::Syntax, token);
     }
     value_of(in source, token)
 }
@@ -1036,7 +1041,7 @@ fn skip_past(inout file: File, in source: Slice[u8], in open: Str, in close: Str
     while depth > 0 {
         let token = take(inout file);
         if token.kind == TOKEN_END {
-            refuse_token(ERROR_SYNTAX, token);
+            refuse_token(Refusal::Syntax, token);
         }
         if is(in source, token, in open) {
             depth = depth +% 1;
@@ -1048,13 +1053,8 @@ fn skip_past(inout file: File, in source: Slice[u8], in open: Str, in close: Str
 
 // ---------------------------------------------------------- declarations
 
-fn scalar_of(in source: Slice[u8], token: Token) -> u64 {
-    let index = listed(in source, range_of(token), in SCALARS);
-    if index < SCALAR_KINDS {
-        index
-    } else {
-        NO_SCALAR
-    }
+fn scalar_of(in source: Slice[u8], token: Token) -> Option[u64] {
+    listed(in source, range_of(token), in SCALARS)
 }
 
 fn scalar_bytes(scalar: u64) -> u64 {
@@ -1068,13 +1068,13 @@ fn scalar_bytes(scalar: u64) -> u64 {
 // `module a/b::name;`: the library is `name` in upper camel case.
 fn parse_module(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     if !eat(inout file, in source, in "module") {
-        refuse_token(ERROR_MODULE, peek(in file));
+        refuse_token(Refusal::Module, peek(in file));
     }
     let mut last = end_token();
     loop {
         let token = take(inout file);
         if token.kind == TOKEN_END {
-            refuse_token(ERROR_MODULE, token);
+            refuse_token(Refusal::Module, token);
         }
         if is(in source, token, in ";") {
             break;
@@ -1084,7 +1084,7 @@ fn parse_module(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         }
     }
     if last.kind == TOKEN_END {
-        refuse_token(ERROR_MODULE, peek(in file));
+        refuse_token(Refusal::Module, peek(in file));
     }
     let mut capital = true;
     for i in last.start..last.end {
@@ -1102,16 +1102,16 @@ fn parse_module(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     }
 }
 
-fn layout_named(in file: File, in source: Slice[u8], name: Range) -> u64 {
+fn layout_named(in file: File, in source: Slice[u8], name: Range) -> Option[u64] {
     for i in 0..file.layouts.len() {
         match file.layouts.try_get(i) {
             Option::Some(layout) => if same_range(in source, layout.name, name) {
-                return i;
+                return Option::Some(i);
             },
             Option::None => {},
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 // `value` raised to the next multiple of `to`, a field size.
@@ -1151,8 +1151,8 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     } else {
         Range { start: 0, end: 0 }
     };
-    if layout_named(in file, in source, range_of(name)) != NOT_FOUND {
-        refuse_token(ERROR_DUPLICATE, name);
+    if layout_named(in file, in source, range_of(name)).is_some() {
+        refuse_token(Refusal::Duplicate, name);
     }
     expect(inout file, in source, in "(");
     expect(inout file, in source, in "size");
@@ -1163,7 +1163,7 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     expect(inout file, in source, in "=");
     let declared = number(inout file, in source);
     if pinned && declared != WIRE_ALIGN {
-        refuse_token(ERROR_WIRE_ALIGN, name);
+        refuse_token(Refusal::WireAlign, name);
     }
     expect(inout file, in source, in ")");
     expect(inout file, in source, in "{");
@@ -1180,10 +1180,10 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         let offset = number(inout file, in source);
         expect(inout file, in source, in ":");
         let ty = word(inout file);
-        let scalar = scalar_of(in source, ty);
-        if scalar == NO_SCALAR {
-            refuse_token(ERROR_UNSUPPORTED, ty);
-        }
+        let scalar = match scalar_of(in source, ty) {
+            Option::Some(found) => found,
+            Option::None => fail_token[u64](Refusal::Unsupported, ty),
+        };
         let bytes = scalar_bytes(scalar);
         if offset != round_up(end, bytes) {
             c_shaped = false;
@@ -1201,7 +1201,7 @@ fn parse_layout(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     }
     // A pinned layout answers to its wire struct instead of the C rules.
     if count == 0 || (!c_shaped && !pinned) {
-        refuse_token(ERROR_LAYOUT, name);
+        refuse_token(Refusal::Layout, name);
     }
     file.layouts.push(Layout {
         name: range_of(name),
@@ -1244,16 +1244,16 @@ fn lends_in_place(in file: File, layout: u64) -> bool {
     }
 }
 
-fn contract_named(in file: File, in source: Slice[u8], name: Range) -> u64 {
+fn contract_named(in file: File, in source: Slice[u8], name: Range) -> Option[u64] {
     for i in 0..file.contracts.len() {
         match file.contracts.try_get(i) {
             Option::Some(contract) => if same_range(in source, contract.name, name) {
-                return i;
+                return Option::Some(i);
             },
             Option::None => {},
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 fn parse_param(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
@@ -1269,40 +1269,47 @@ fn parse_param(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
         let mutable = eat(inout file, in source, in "mut");
         let target = word(inout file);
         expect(inout file, in source, in "]");
-        let layout = layout_named(in file, in source, range_of(target));
-        if layout == NOT_FOUND {
-            refuse_token(ERROR_UNKNOWN_NAME, target);
-        }
+        let layout = match layout_named(in file, in source, range_of(target)) {
+            Option::Some(found) => found,
+            Option::None => fail_token[u64](Refusal::UnknownName, target),
+        };
         if inout_mode && !mutable {
-            refuse_token(ERROR_SYNTAX, target);
+            refuse_token(Refusal::Syntax, target);
         }
         if !lends_in_place(in file, layout) {
-            refuse_token(ERROR_POINTER_LAYOUT, target);
+            refuse_token(Refusal::PointerLayout, target);
         }
         if declared_align(in file, layout) > POINTER_ALIGN_BYTES {
-            refuse_token(ERROR_POINTER_ALIGN, target);
+            refuse_token(Refusal::PointerAlign, target);
         }
         let pass = if mutable {
             PASS_INOUT_POINTER
         } else {
             PASS_POINTER
         };
-        file.params.push(Param { name: range_of(name), pass, scalar: NO_SCALAR, layout });
+        file.params.push(
+            Param {
+                name: range_of(name),
+                pass,
+                scalar: Option::None,
+                layout: Option::Some(layout),
+            },
+        );
     } else {
         let scalar = scalar_of(in source, ty);
-        if scalar == NO_SCALAR || inout_mode {
-            refuse_token(ERROR_UNSUPPORTED, ty);
+        if scalar.is_none() || inout_mode {
+            refuse_token(Refusal::Unsupported, ty);
         }
         file.params
-            .push(Param { name: range_of(name), pass: PASS_VALUE, scalar, layout: NO_LAYOUT });
+            .push(Param { name: range_of(name), pass: PASS_VALUE, scalar, layout: Option::None });
     }
 }
 
 // `contract name(params) -> type property = value .. ;`
 fn parse_contract(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     let name = word(inout file);
-    if contract_named(in file, in source, range_of(name)) != NOT_FOUND {
-        refuse_token(ERROR_DUPLICATE, name);
+    if contract_named(in file, in source, range_of(name)).is_some() {
+        refuse_token(Refusal::Duplicate, name);
     }
     expect(inout file, in source, in "(");
     let first = file.params.len();
@@ -1320,8 +1327,8 @@ fn parse_contract(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
     expect(inout file, in source, in "->");
     let ty = word(inout file);
     let mut result = scalar_of(in source, ty);
-    if result == NO_SCALAR && !is(in source, ty, in "Unit") {
-        refuse_token(ERROR_UNSUPPORTED, ty);
+    if result.is_none() && !is(in source, ty, in "Unit") {
+        refuse_token(Refusal::Unsupported, ty);
     }
     let mut switches = false;
     loop {
@@ -1360,7 +1367,7 @@ fn parse_target(inout file: File, in source: Slice[u8]) -> u64 eff [Fail[VasmErr
     } else if is(in source, arch, in "aarch64") && is(in source, abi, in "aapcs64") {
         TARGET_AAPCS64
     } else {
-        fail_token(ERROR_TARGET, arch)
+        fail_token(Refusal::Target, arch)
     }
 }
 
@@ -1397,7 +1404,7 @@ fn parse_attributes(inout file: File, in source: Slice[u8]) -> Attributes eff [F
             let written = peek(in file);
             align = number(inout file, in source);
             if align == 0 || (align & (align -% 1)) != 0 {
-                refuse_token(ERROR_ALIGNMENT, written);
+                refuse_token(Refusal::Alignment, written);
             }
             expect(inout file, in source, in ")");
         } else if is(in source, attribute, in "export") {
@@ -1405,7 +1412,7 @@ fn parse_attributes(inout file: File, in source: Slice[u8]) -> Attributes eff [F
         } else if is(in source, attribute, in "const_time") {
             const_time = true;
         } else if !is(in source, attribute, in "naked") {
-            refuse_token(ERROR_UNSUPPORTED, attribute);
+            refuse_token(Refusal::Unsupported, attribute);
         }
     }
     Attributes { targets, exported, align, const_time }
@@ -1417,12 +1424,12 @@ fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     expect(inout file, in source, in "routine");
     let name = word(inout file);
     if attributes.targets.is_empty() {
-        refuse_token(ERROR_TARGET, name);
+        refuse_token(Refusal::Target, name);
     }
-    let index = contract_named(in file, in source, range_of(name));
-    if index == NOT_FOUND {
-        refuse_token(ERROR_NO_CONTRACT, name);
-    }
+    let index = match contract_named(in file, in source, range_of(name)) {
+        Option::Some(found) => found,
+        Option::None => fail_token[u64](Refusal::NoContract, name),
+    };
     let body = file.pos;
     for t in 0..attributes.targets.len() {
         let target = attributes.targets.try_get(t).unwrap_or(TARGET_SYSV);
@@ -1431,7 +1438,7 @@ fn parse_routine(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
                 Option::Some(other) =>
                     if other.target == target && same_range(in source, other.name, range_of(name))
                 {
-                    refuse_token(ERROR_DUPLICATE, name);
+                    refuse_token(Refusal::Duplicate, name);
                 },
                 Option::None => {},
             }
@@ -1467,7 +1474,7 @@ fn parse_registers(
         let name = without_role(in source, in roles, target, token);
         let named = register_set(target, in source[name.start..name.end]);
         if named.low == 0 && named.vector == 0 {
-            refuse_token(ERROR_UNKNOWN_NAME, token);
+            refuse_token(Refusal::UnknownName, token);
         }
         set = union(set, named);
         if !eat(inout file, in source, in ",") {
@@ -1492,8 +1499,7 @@ fn parse_ledger(inout file: File, in source: Slice[u8], target: u64) -> Ledger
             break;
         }
         let kind = word(inout file);
-        let role = listed(in source, range_of(kind), in ROLE_KINDS);
-        if role != NOT_FOUND {
+        if let Option::Some(role) = listed(in source, range_of(kind), in ROLE_KINDS) {
             let name = word(inout file);
             expect(inout file, in source, in ":");
             let pointer = is(in source, peek(in file), in "ptr");
@@ -1502,14 +1508,14 @@ fn parse_ledger(inout file: File, in source: Slice[u8], target: u64) -> Ledger
                     break;
                 }
                 if take(inout file).kind == TOKEN_END {
-                    refuse_token(ERROR_SYNTAX, kind);
+                    refuse_token(Refusal::Syntax, kind);
                 }
             }
             let register = word(inout file);
             roles.push(
                 Role { name: range_of(name), register: range_of(register), kind: role, pointer },
             );
-        } else if listed(in source, range_of(kind), in REGISTER_LISTS) != NOT_FOUND {
+        } else if listed(in source, range_of(kind), in REGISTER_LISTS).is_some() {
             expect(inout file, in source, in ":");
             expect(inout file, in source, in "[");
             let set = parse_registers(inout file, in source, in roles.as_slice(), target);
@@ -1526,37 +1532,36 @@ fn parse_ledger(inout file: File, in source: Slice[u8], target: u64) -> Ledger
             } else if is(in source, written, in FRAME_ENTRY_STUB) {
                 FRAME_STUB
             } else {
-                fail_token(ERROR_UNSUPPORTED, written)
+                fail_token(Refusal::Unsupported, written)
             };
             if eat(inout file, in source, in "(") {
                 skip_past(inout file, in source, in "(", in ")");
             }
         } else {
-            refuse_token(ERROR_SYNTAX, kind);
+            refuse_token(Refusal::Syntax, kind);
         }
     }
     Ledger { roles, clobbers, preserves, frame }
 }
 
-fn role_named(in source: Slice[u8], in roles: Slice[Role], name: Range) -> u64 {
+fn role_named(in source: Slice[u8], in roles: Slice[Role], name: Range) -> Option[u64] {
     for i in 0..roles.len() {
         match roles.try_get(i) {
             Option::Some(role) => if same_range(in source, role.name, name) {
-                return i;
+                return Option::Some(i);
             },
             Option::None => {},
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
-fn register_of(target: u64, in source: Slice[u8], at: Range) -> (u64, u64) {
+fn register_of(target: u64, in source: Slice[u8], at: Range) -> (Option[u64], u64) {
     register_info(arch_of(target), in source[at.start..at.end])
 }
 
-// The number of the `index`th word of `list` as a register of `target`, or
-// NO_REGISTER.
-fn argument_number(target: u64, index: u64) -> u64 {
+// The number of the `index`th argument register of `target`.
+fn argument_number(target: u64, index: u64) -> Option[u64] {
     let list = arguments_of(target);
     let words = list.as_bytes();
     let mut current: u64 = 0;
@@ -1573,7 +1578,7 @@ fn argument_number(target: u64, index: u64) -> u64 {
         }
         i = i +% 1;
     }
-    NO_REGISTER
+    Option::None
 }
 
 // Every parameter of the contract is bound, in the ledger, to the register
@@ -1589,19 +1594,21 @@ fn check_bindings(
         match file.params.try_get(contract.first +% i) {
             Option::Some(param) => {
                 let want = argument_number(target, i);
-                if want == NO_REGISTER {
-                    refuse(ERROR_PARAMETERS, contract.line, contract.name);
+                if want.is_none() {
+                    refuse(Refusal::Parameters, contract.line, contract.name);
                 }
-                let role = role_named(in source, in roles, param.name);
-                let bound = match roles.try_get(role) {
-                    Option::Some(r) => {
-                        let (number, _) = register_of(target, in source, r.register);
-                        number
+                let bound = match role_named(in source, in roles, param.name) {
+                    Option::Some(role) => match roles.try_get(role) {
+                        Option::Some(r) => {
+                            let (number, _) = register_of(target, in source, r.register);
+                            number
+                        },
+                        Option::None => Option::None,
                     },
-                    Option::None => NO_REGISTER,
+                    Option::None => Option::None,
                 };
                 if bound != want {
-                    refuse(ERROR_BINDING, contract.line, param.name);
+                    refuse(Refusal::Binding, contract.line, param.name);
                 }
             },
             Option::None => {},
@@ -1625,7 +1632,7 @@ fn parse_blocks(
     loop {
         let first = peek(in file);
         if first.kind == TOKEN_END {
-            refuse_token(ERROR_SYNTAX, first);
+            refuse_token(Refusal::Syntax, first);
         }
         if eat(inout file, in source, in "}") {
             break;
@@ -1656,7 +1663,7 @@ fn parse_blocks(
                     written: no_registers(),
                     calls: false,
                     stores: false,
-                    sigil: SIGIL_NONE,
+                    sigil: Sigil::Plain,
                 },
             );
             put(inout text, in ":\n");
@@ -1697,21 +1704,21 @@ fn emit_routine(
 ) eff [Fail[VasmError]] {
     let ledger = parse_ledger(inout file, in source, target);
     let Option::Some(contract) = file.contracts.try_get(index) else {
-        return fail_token(ERROR_NO_CONTRACT, name);
+        return fail_token(Refusal::NoContract, name);
     };
     if ledger.frame != FRAME_STUB && (ledger.frame == FRAME_SWITCH) != contract.switches {
-        refuse_token(ERROR_FRAME, name);
+        refuse_token(Refusal::Frame, name);
     }
     check_bindings(in file, in source, in ledger.roles.as_slice(), contract, target);
     let blocks = parse_blocks(inout file, in source, in ledger.roles.as_slice(), target);
     let done = assemble(arch_of(target), in blocks.text.as_slice());
-    if done.error != ERROR_NONE {
+    if done.error != AsmStatus::Encoded {
         let line = if done.line == 0 {
             name.line
         } else {
             blocks.lines.try_get(done.line -% 1).unwrap_or(name.line)
         };
-        let mut refused = plain_error(ERROR_ASSEMBLY, line, range_of(name));
+        let mut refused = plain_error(Refusal::Assembler, line, range_of(name));
         refused.detail = done.error;
         Fail::raise(refused);
     }
@@ -1730,7 +1737,7 @@ fn emit_routine(
         if let Option::Some(export) = blocks.exports.try_get(next) {
             to = label_offset(in done, in blocks.text.as_slice(), in source, export.name);
             if to <= from || to >= done.code.len() {
-                refuse(ERROR_LABEL, export.line, export.name);
+                refuse(Refusal::ExportLabel, export.line, export.name);
             }
             following = export.name;
         }
@@ -1738,7 +1745,7 @@ fn emit_routine(
         if symbol_named(in file.assembly, target, in spelled).is_some()
             || import_named(in file.assembly, in spelled).is_some()
         {
-            refuse(ERROR_DUPLICATE, name.line, piece);
+            refuse(Refusal::Duplicate, name.line, piece);
         }
         let symbol = add_symbol(
             inout file.assembly,
@@ -1795,7 +1802,7 @@ fn add_routine(
     in done: Assembled,
     code_start: u64,
 ) {
-    let mut outputs = if contract.result == NO_SCALAR {
+    let mut outputs = if contract.result.is_none() {
         no_registers()
     } else {
         result_register(target)
@@ -1891,8 +1898,8 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
             Option::None => continue,
         };
         let name = source[address.name.start..address.name.end];
-        if contract_named(in file, in source, address.name) != NOT_FOUND {
-            refuse(ERROR_DUPLICATE, address.line, address.name);
+        if contract_named(in file, in source, address.name).is_some() {
+            refuse(Refusal::Duplicate, address.line, address.name);
         }
         let named = source[address.target.start..address.target.end];
         let mut found = false;
@@ -1904,7 +1911,7 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
             }
             found = true;
             if symbol_named(in file.assembly, target, in name).is_some() {
-                refuse(ERROR_DUPLICATE, address.line, address.name);
+                refuse(Refusal::Duplicate, address.line, address.name);
             }
             let mut text = ChunkSeq::new[u8]();
             if target == TARGET_AAPCS64 {
@@ -1919,8 +1926,8 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
                 put(inout text, in X86_ADDRESS_END);
             }
             let done = assemble(arch_of(target), in text.as_slice());
-            if done.error != ERROR_NONE {
-                let mut refused = plain_error(ERROR_ASSEMBLY, address.line, address.name);
+            if done.error != AsmStatus::Encoded {
+                let mut refused = plain_error(Refusal::Assembler, address.line, address.name);
                 refused.detail = done.error;
                 Fail::raise(refused);
             }
@@ -1947,14 +1954,14 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
                 name: address.name,
                 first: 0,
                 count: 0,
-                result: NO_SCALAR,
+                result: Option::None,
                 line: address.line,
                 switches: false,
             };
             file.declared.push(Declared { contract, target, routine: true, address: true });
         }
         if !found {
-            refuse(ERROR_UNKNOWN_NAME, address.line, address.target);
+            refuse(Refusal::UnknownName, address.line, address.target);
         }
     }
 }
@@ -2005,14 +2012,14 @@ fn parse_file(inout file: File, in source: Slice[u8], fix: bool) eff [Fail[VasmE
         } else if is(in source, peek(in file), in "@") {
             parse_routine(inout file, in source);
         } else {
-            refuse_token(ERROR_SYNTAX, peek(in file));
+            refuse_token(Refusal::Syntax, peek(in file));
         }
     }
     for i in 0..file.contracts.len() {
         match file.contracts.try_get(i) {
             Option::Some(contract) => {
                 if !has_routine(in file, in source, contract.name, ANY_TARGET) {
-                    refuse(ERROR_NO_ROUTINE, contract.line, contract.name);
+                    refuse(Refusal::NoRoutine, contract.line, contract.name);
                 }
                 // The operation exists on every target, so that a package
                 // checks on each.
@@ -2031,17 +2038,20 @@ fn parse_file(inout file: File, in source: Slice[u8], fix: bool) eff [Fail[VasmE
     for i in 0..file.assembly.references.len() {
         if let Option::Some(r) = file.assembly.references.try_get(i) {
             if !resolves(in file.assembly, r) {
-                refuse(ERROR_SYMBOL, r.line, Range { start: r.source_start, end: r.source_end });
+                refuse(
+                    Refusal::SymbolName,
+                    r.line,
+                    Range { start: r.source_start, end: r.source_end },
+                );
             }
         }
     }
     if fix {
         correct_sigils(inout file.program);
     }
-    let found = check(in file.program);
-    if found.kind != FINDING_NONE {
+    if let Option::Some(found) = check(in file.program) {
         let at = Range { start: found.source_start, end: found.source_end };
-        let mut refused = plain_error(ERROR_CHECK, found.source_line, at);
+        let mut refused = plain_error(Refusal::Check, found.source_line, at);
         refused.detail = found.kind;
         refused.target = found.target;
         refused.low = found.registers.low;
@@ -2056,7 +2066,7 @@ fn parse_address(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     for i in 0..file.addresses.len() {
         if let Option::Some(other) = file.addresses.try_get(i) {
             if same_range(in source, other.name, range_of(name)) {
-                refuse_token(ERROR_DUPLICATE, name);
+                refuse_token(Refusal::Duplicate, name);
             }
         }
     }
@@ -2075,7 +2085,7 @@ fn parse_path(inout file: File, in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[
         let segment = word(inout file);
         for i in segment.start..segment.end {
             if byte_at(in source, i) == ASCII_DOT {
-                refuse_token(ERROR_SYNTAX, segment);
+                refuse_token(Refusal::Syntax, segment);
             }
         }
         path.extend(in source[segment.start..segment.end]);
@@ -2094,11 +2104,11 @@ fn parse_extern(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     let name = word(inout file);
     let spelled = source[name.start..name.end];
     if import_named(in file.assembly, in spelled).is_some() {
-        refuse_token(ERROR_DUPLICATE, name);
+        refuse_token(Refusal::Duplicate, name);
     }
     for target in 0..TARGET_COUNT {
         if symbol_named(in file.assembly, target, in spelled).is_some() {
-            refuse_token(ERROR_DUPLICATE, name);
+            refuse_token(Refusal::Duplicate, name);
         }
     }
     expect(inout file, in source, in "=");
@@ -2152,9 +2162,9 @@ fn unformatted(status: GridStatus, offset: u64) -> Formatted {
 }
 
 fn format_error(in source: Slice[u8], e: VasmError) -> Formatted {
-    let status = if e.code == ERROR_CHECK && e.detail >= FINDING_SIGIL {
+    let status = if e.code == Refusal::Check && e.detail >= FINDING_SIGIL {
         GridStatus::GridWrongSigil
-    } else if e.code == ERROR_CHECK
+    } else if e.code == Refusal::Check
         && (e.detail == FINDING_CALL_WRITES || e.detail == FINDING_WRITES)
     {
         GridStatus::GridWrongWrites
@@ -2163,7 +2173,7 @@ fn format_error(in source: Slice[u8], e: VasmError) -> Formatted {
     };
     // A register or sigil finding carries the routine name for diagnostics
     // but its source line is that of the offending instruction.
-    if e.code == ERROR_CHECK {
+    if e.code == Refusal::Check {
         let mut pos: u64 = 0;
         let mut line: u64 = 1;
         while pos < source.len() && line < e.line {
@@ -2211,8 +2221,24 @@ fn scalar_word(scalar: u64) -> ChunkSeq[u8] {
     word
 }
 
+// Whether the layout named `name` is pinned to the root module's struct of the
+// same name: `wire` spells `self::` and then `name`.
+fn pinned_to_namesake(in source: Slice[u8], name: Range, wire: Range) -> bool {
+    let length = name.end -% name.start;
+    if wire.end -% wire.start != SELF_PREFIX_BYTES +% length {
+        return false;
+    }
+    for i in 0..length {
+        let pinned = byte_at(in source, wire.start +% SELF_PREFIX_BYTES +% i);
+        if pinned != byte_at(in source, name.start +% i) {
+            return false;
+        }
+    }
+    true
+}
+
 // The library of `file` for the operations of `target`.
-fn library_of_file(in source: Slice[u8], in file: File, target: u64) -> Library
+fn library_of_file(in source: Slice[u8], in file: File, target: Option[u64], root: bool) -> Library
     eff [Fail[VsysError]] {
     let mut library = new_assembly_library(in file.library.as_slice());
     for i in 0..file.layouts.len() {
@@ -2220,6 +2246,9 @@ fn library_of_file(in source: Slice[u8], in file: File, target: u64) -> Library
             // A pinned layout that no C struct has is only its offsets.
             Option::Some(layout) => if layout.c_shaped {
                 add_wire_struct(inout library, in source[layout.name.start..layout.name.end]);
+                if root && pinned_to_namesake(in source, layout.name, layout.wire) {
+                    mark_source_struct(inout library);
+                }
                 for k in layout.first..(layout.first +% layout.count) {
                     match file.fields.try_get(k) {
                         Option::Some(field) => {
@@ -2239,7 +2268,7 @@ fn library_of_file(in source: Slice[u8], in file: File, target: u64) -> Library
     }
     for i in 0..file.declared.len() {
         match file.declared.try_get(i) {
-            Option::Some(declared) => if declared.target == target {
+            Option::Some(declared) => if Option::Some(declared.target) == target {
                 add_operation(inout library, in source, in file, declared);
             },
             Option::None => {},
@@ -2270,26 +2299,30 @@ fn add_operation(inout library: Library, in source: Slice[u8], in file: File, de
         match file.params.try_get(contract.first +% i) {
             Option::Some(param) => {
                 let param_name = source[param.name.start..param.name.end];
-                if param.pass == PASS_VALUE {
-                    let word = scalar_word(param.scalar);
-                    add_value_parameter(inout library, in param_name, in word.as_slice());
-                } else if let Option::Some(layout) = file.layouts.try_get(param.layout) {
-                    add_struct_parameter(
-                        inout library,
-                        in param_name,
-                        param.pass == PASS_INOUT_POINTER,
-                        in source[layout.name.start..layout.name.end],
-                    );
+                match param.scalar {
+                    Option::Some(scalar) => {
+                        let word = scalar_word(scalar);
+                        add_value_parameter(inout library, in param_name, in word.as_slice());
+                    },
+                    Option::None => if let Option::Some(at) = param.layout {
+                        if let Option::Some(layout) = file.layouts.try_get(at) {
+                            add_struct_parameter(
+                                inout library,
+                                in param_name,
+                                param.pass == PASS_INOUT_POINTER,
+                                in source[layout.name.start..layout.name.end],
+                            );
+                        }
+                    },
                 }
             },
             Option::None => {},
         }
     }
     let mut word = ChunkSeq::new[u8]();
-    if contract.result == NO_SCALAR {
-        word.extend(in UNIT_WORD.as_bytes());
-    } else {
-        put_scalar(inout word, contract.result);
+    match contract.result {
+        Option::Some(result) => put_scalar(inout word, result),
+        Option::None => word.extend(in UNIT_WORD.as_bytes()),
     }
     end_function(inout library, in LibraryResult::LrWord(sink word), false);
 }
@@ -2300,19 +2333,19 @@ enum VasmAttempt {
     VasmUnmade(VsysError),
 }
 
-fn attempt(in source: Slice[u8], in file: File, target: u64) -> VasmAttempt {
+fn attempt(in source: Slice[u8], in file: File, target: Option[u64], root: bool) -> VasmAttempt {
     handle Fail[VsysError] in {
-        VasmAttempt::VasmMade(library_of_file(in source, in file, target))
+        VasmAttempt::VasmMade(library_of_file(in source, in file, target, root))
     } with {
         return v => v,
         raise(error, _) => VasmAttempt::VasmUnmade(error),
     }
 }
 
-fn built(in source: Slice[u8], in file: File, target: u64) -> Lowered {
+fn built(in source: Slice[u8], in file: File, target: Option[u64], root: bool) -> Lowered {
     let mut why = ChunkSeq::new[u8]();
     let mut bytes = ChunkSeq::new[u8]();
-    match attempt(in source, in file, target) {
+    match attempt(in source, in file, target, root) {
         VasmAttempt::VasmMade(library) => {
             bytes = encode_or_refuse(sink library, inout why);
         },
@@ -2330,9 +2363,11 @@ fn built(in source: Slice[u8], in file: File, target: u64) -> Lowered {
 // ---------------------------------------------------------- statements
 
 // The spine of a statement: a write, a store, or neither (`?`, `--`).
-const SPINE_WRITE: u64 = 0;
-const SPINE_STORE: u64 = 1;
-const SPINE_NONE: u64 = 2;
+enum Spine: u64 {
+    Write = 0,
+    Store = 1,
+    Bare = 2,
+}
 
 // One statement's mnemonic, width, operands and destinations.
 struct Statement {
@@ -2381,7 +2416,7 @@ fn place_end(in file: File, in source: Slice[u8], from: u64, stop: u64) -> u64
         i = i +% 1;
     }
     if i >= stop {
-        refuse_token(ERROR_SYNTAX, token_at(in file, from));
+        refuse_token(Refusal::Syntax, token_at(in file, from));
     }
     i = i +% 1;
     if i < stop && is(in source, token_at(in file, i), in "!") {
@@ -2441,11 +2476,11 @@ fn split_width(in source: Slice[u8], token: Token) -> (Range, u64) {
 fn width_fits(in source: Slice[u8], name: Range, width: u64) -> bool {
     if width == 0 {
         true
-    } else if listed(in source, name, in CONTROL_32) != NOT_FOUND {
+    } else if listed(in source, name, in CONTROL_32).is_some() {
         width == BITS_32
-    } else if listed(in source, name, in CONTROL_16) != NOT_FOUND {
+    } else if listed(in source, name, in CONTROL_16).is_some() {
         width == BITS_16
-    } else if listed(in source, name, in VECTOR_MOVES) != NOT_FOUND {
+    } else if listed(in source, name, in VECTOR_MOVES).is_some() {
         width == BITS_128
     } else {
         width == BITS_32 || width == BITS_64
@@ -2457,25 +2492,24 @@ fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) ->
     eff [Fail[VasmError]] {
     let mut i = from;
     let marked = listed(in source, range_of(token_at(in file, i)), in SIGILS);
-    let sigil = if marked == NOT_FOUND {
-        SIGIL_NONE
-    } else {
-        // `SIGILS` lists them in the order of their numbers.
-        SIGIL_CONTROL +% marked
+    // `SIGILS` lists them in the order of their numbers.
+    let sigil = match marked {
+        Option::Some(at) => Sigil::Control +% at,
+        Option::None => Sigil::Plain,
     };
-    if sigil != SIGIL_NONE {
+    if sigil != Sigil::Plain {
         i = i +% 1;
     }
-    let mut spine = SPINE_WRITE;
+    let mut spine = Spine::Write;
     let mut place = Range { start: 0, end: 0 };
     let mut written = ChunkSeq::new[u64]();
     let first = token_at(in file, i);
     let flags_only = is(in source, first, in FLAGS_ONLY);
     if flags_only || is(in source, first, in "--") {
-        spine = SPINE_NONE;
+        spine = Spine::Bare;
         i = i +% 1;
     } else if starts_place(in file, in source, i) {
-        spine = SPINE_STORE;
+        spine = Spine::Store;
         let mut end = place_end(in file, in source, i, stop);
         // A post-indexed store: `[x1], 16 <= ..`.
         if is(in source, token_at(in file, end), in ",") {
@@ -2485,13 +2519,13 @@ fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) ->
         }
         place = Range { start: i, end };
         if !is(in source, token_at(in file, end), in "<=") {
-            refuse_token(ERROR_SYNTAX, token_at(in file, end));
+            refuse_token(Refusal::Syntax, token_at(in file, end));
         }
         i = end +% 1;
     } else {
         loop {
             if token_at(in file, i).kind != TOKEN_WORD || i >= stop {
-                refuse_token(ERROR_SYNTAX, token_at(in file, i));
+                refuse_token(Refusal::Syntax, token_at(in file, i));
             }
             written.push(i);
             i = i +% 1;
@@ -2502,13 +2536,13 @@ fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) ->
             i = i +% 1;
         }
         if !is(in source, token_at(in file, i), in "<-") {
-            refuse_token(ERROR_SYNTAX, token_at(in file, i));
+            refuse_token(Refusal::Syntax, token_at(in file, i));
         }
         i = i +% 1;
     }
     let mnemonic = token_at(in file, i);
     if i >= stop || mnemonic.kind != TOKEN_WORD {
-        refuse_token(ERROR_SYNTAX, mnemonic);
+        refuse_token(Refusal::Syntax, mnemonic);
     }
     i = i +% 1;
     let mut operands = ChunkSeq::new[u64]();
@@ -2533,7 +2567,7 @@ fn parse_statement(in file: File, in source: Slice[u8], from: u64, stop: u64) ->
     }
     let (name, width) = split_width(in source, mnemonic);
     if !width_fits(in source, name, width) {
-        refuse_token(ERROR_TAG, mnemonic);
+        refuse_token(Refusal::Tag, mnemonic);
     }
     Statement { spine, mnemonic, name, width, operands, place, written, flags_only, sigil }
 }
@@ -2560,16 +2594,16 @@ fn left_side(
         let name = without_role(in source, in roles, target, token);
         let named = register_set(target, in source[name.start..name.end]);
         if named.low == 0 && named.vector == 0 {
-            refuse_token(ERROR_UNKNOWN_NAME, token);
+            refuse_token(Refusal::UnknownName, token);
         }
         written = union(written, named);
     }
-    LeftSide { written, calls, stores: s.spine == SPINE_STORE, sigil: s.sigil }
+    LeftSide { written, calls, stores: s.spine == Spine::Store, sigil: s.sigil }
 }
 
 fn is_register(target: u64, in source: Slice[u8], at: Range) -> bool {
     let (number, _) = register_of(target, in source, at);
-    number != NO_REGISTER
+    number.is_some()
 }
 
 // The part of a `role.reg` word that names the register, checked against
@@ -2587,18 +2621,22 @@ fn without_role(in source: Slice[u8], in roles: Slice[Role], target: u64, token:
     }
     let prefix = Range { start: token.start, end: dot };
     let suffix = Range { start: dot +% 1, end: token.end };
-    match roles.try_get(role_named(in source, in roles, prefix)) {
+    let held = match role_named(in source, in roles, prefix) {
+        Option::Some(at) => roles.try_get(at),
+        Option::None => Option::None,
+    };
+    match held {
         Option::Some(role) => {
             let (named, _) = register_of(target, in source, suffix);
             let (bound, _) = register_of(target, in source, role.register);
-            if named == NO_REGISTER || named != bound {
-                refuse_token(ERROR_ROLE, token);
+            if named.is_none() || named != bound {
+                refuse_token(Refusal::Role, token);
             }
             suffix
         },
         Option::None => {
             if is_register(target, in source, suffix) {
-                refuse_token(ERROR_UNKNOWN_NAME, token);
+                refuse_token(Refusal::UnknownName, token);
             }
             range_of(token)
         },
@@ -2613,21 +2651,25 @@ fn put_register(
     at: Range,
     width: u64,
 ) eff [Fail[VasmError]] {
-    let (number, bits) = register_of(target, in source, at);
-    if number == NO_REGISTER || width == 0 {
+    let (register, bits) = register_of(target, in source, at);
+    let Option::Some(number) = register else {
+        put_range(inout r#out, in source, at);
+        return;
+    };
+    if width == 0 {
         put_range(inout r#out, in source, at);
         return;
     }
     // Only a general register has a narrower view.
     if number >= GENERAL_REGISTERS {
         if width != bits {
-            refuse(ERROR_WIDTH, 0, at);
+            refuse(Refusal::Width, 0, at);
         }
         put_range(inout r#out, in source, at);
         return;
     }
     if width == BITS_64 && bits == BITS_32 {
-        refuse(ERROR_WIDTH, 0, at);
+        refuse(Refusal::Width, 0, at);
     }
     if width != BITS_32 || bits != BITS_64 {
         put_range(inout r#out, in source, at);
@@ -2670,7 +2712,11 @@ fn put_offset(inout r#out: ChunkSeq[u8], in file: File, in source: Slice[u8], to
         return false;
     }
     let index = layout_named(in file, in source, Range { start: token.start, end: dot });
-    let Option::Some(layout) = file.layouts.try_get(index) else {
+    let held = match index {
+        Option::Some(at) => file.layouts.try_get(at),
+        Option::None => Option::None,
+    };
+    let Option::Some(layout) = held else {
         return false;
     };
     let field = Range { start: dot +% 1, end: token.end };
@@ -2683,7 +2729,7 @@ fn put_offset(inout r#out: ChunkSeq[u8], in file: File, in source: Slice[u8], to
             Option::None => {},
         }
     }
-    fail_token(ERROR_UNKNOWN_NAME, token)
+    fail_token(Refusal::UnknownName, token)
 }
 
 // A memory operand, `[..]`, `[..]!`, `seg:[..]` or a store's post-indexed
@@ -2716,25 +2762,25 @@ fn put_memory(
     }
 }
 
-// The base register of the memory operand `at`, or NO_REGISTER.
+// The base register of the memory operand `at`.
 fn base_of(
     in file: File,
     in source: Slice[u8],
     in roles: Slice[Role],
     target: u64,
     at: Range,
-) -> u64 eff [Fail[VasmError]] {
+) -> Option[u64] eff [Fail[VasmError]] {
     for i in at.start..at.end {
         let token = token_at(in file, i);
         if token.kind == TOKEN_WORD {
             let name = without_role(in source, in roles, target, token);
             let (number, _) = register_of(target, in source, name);
-            if number != NO_REGISTER {
+            if number.is_some() {
                 return number;
             }
         }
     }
-    NO_REGISTER
+    Option::None
 }
 
 // Whether the operand is a note of an implicit input, such as `ecx=0`.
@@ -2777,7 +2823,7 @@ fn put_operand(
         let name = without_role(in source, in roles, target, first);
         put_register(inout r#out, in source, target, name, width);
     } else {
-        refuse_token(ERROR_SYNTAX, first);
+        refuse_token(Refusal::Syntax, first);
     }
 }
 
@@ -2811,16 +2857,16 @@ fn destination(
     in roles: Slice[Role],
     target: u64,
     in s: Statement,
-) -> u64 eff [Fail[VasmError]] {
+) -> Option[u64] eff [Fail[VasmError]] {
     for i in 0..s.written.len() {
         let token = token_at(in file, s.written.try_get(i).unwrap_or(0));
         let name = without_role(in source, in roles, target, token);
         let (number, _) = register_of(target, in source, name);
-        if number != NO_REGISTER {
+        if number.is_some() {
             return number;
         }
     }
-    NO_REGISTER
+    Option::None
 }
 
 // The registers left of `<-` as the first operands, without the base a
@@ -2835,7 +2881,7 @@ fn put_destinations(
 ) -> u64 eff [Fail[VasmError]] {
     // The base of a pre- or post-indexed operand, which the write list
     // names beside the registers loaded.
-    let mut base = NO_REGISTER;
+    let mut base: Option[u64] = Option::None;
     for i in 0..operand_count(in s) {
         let at = operand(in s, i);
         if starts_place(in file, in source, at.start) {
@@ -2850,7 +2896,7 @@ fn put_destinations(
         let token = token_at(in file, s.written.try_get(i).unwrap_or(0));
         let name = without_role(in source, in roles, target, token);
         let (number, _) = register_of(target, in source, name);
-        if number == NO_REGISTER || number == base {
+        if number.is_none() || number == base {
             // Not a register, or the base a writeback updates.
             continue;
         }
@@ -2889,10 +2935,10 @@ fn put_statement(
 ) eff [Fail[VasmError]] {
     let x86 = target != TARGET_AAPCS64;
     put_mnemonic(inout r#out, in source, target, s.name);
-    if listed(in source, s.name, in IMPLICIT_OPERANDS) != NOT_FOUND {
+    if listed(in source, s.name, in IMPLICIT_OPERANDS).is_some() {
         return;
     }
-    if s.spine == SPINE_STORE {
+    if s.spine == Spine::Store {
         if !x86 {
             put_operands(inout r#out, in file, in source, in roles, target, in s, 0);
             put(inout r#out, in ", ");
@@ -2900,7 +2946,7 @@ fn put_statement(
             return;
         }
         put(inout r#out, in " ");
-        if listed(in source, s.name, in X86_STORE_CONTROL) != NOT_FOUND {
+        if listed(in source, s.name, in X86_STORE_CONTROL).is_some() {
             put_memory(inout r#out, in file, in source, in roles, target, s.place);
             return;
         }
@@ -2911,7 +2957,7 @@ fn put_statement(
                 } else if s.width == BITS_64 {
                     put(inout r#out, in "qword ptr ");
                 } else {
-                    refuse_token(ERROR_WIDTH, s.mnemonic);
+                    refuse_token(Refusal::Width, s.mnemonic);
                 }
             }
         }
@@ -2919,9 +2965,9 @@ fn put_statement(
         put_operands(inout r#out, in file, in source, in roles, target, in s, 1);
         return;
     }
-    if s.spine == SPINE_NONE
-        || listed(in source, s.name, in CALLS) != NOT_FOUND
-        || (x86 && listed(in source, s.name, in X86_LOAD_CONTROL) != NOT_FOUND)
+    if s.spine == Spine::Bare
+        || listed(in source, s.name, in CALLS).is_some()
+        || (x86 && listed(in source, s.name, in X86_LOAD_CONTROL).is_some())
         || same_bytes(in source, s.name, in "push")
     {
         put_operands(inout r#out, in file, in source, in roles, target, in s, 0);
@@ -2938,19 +2984,19 @@ fn put_statement(
         }
         return;
     }
-    if x86 && listed(in source, s.name, in X86_TWO_OPERAND) != NOT_FOUND {
+    if x86 && listed(in source, s.name, in X86_TWO_OPERAND).is_some() {
         // x86 writes its first operand, which the write list names.
         let written = destination(in file, in source, in roles, target, in s);
         let first = operand(in s, 0);
         let token = token_at(in file, first.start);
-        let mut read = NO_REGISTER;
+        let mut read: Option[u64] = Option::None;
         if first.end == first.start +% 1 && token.kind == TOKEN_WORD {
             let name = without_role(in source, in roles, target, token);
             let (number, _) = register_of(target, in source, name);
             read = number;
         }
-        if operand_count(in s) != TWO_OPERANDS || written == NO_REGISTER || read != written {
-            refuse_token(ERROR_DESTINATION, token);
+        if operand_count(in s) != TWO_OPERANDS || written.is_none() || read != written {
+            refuse_token(Refusal::Destination, token);
         }
         put_operands(inout r#out, in file, in source, in roles, target, in s, 0);
         return;
