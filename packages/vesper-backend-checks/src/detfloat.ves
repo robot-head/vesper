@@ -121,10 +121,12 @@ const SH_MIN: u64 = 3;
 const SH_LEAF: u64 = 0;
 const SH_NODE: u64 = 1;
 
-// Lane tree memo words: unknown, none, or MEMO_TREE + the tree row.
-const MEMO_UNKNOWN: u64 = 0;
-const MEMO_NONE: u64 = 1;
-const MEMO_TREE: u64 = 2;
+// Whether a value's lane tree is known, and its row in the trees.
+copy enum LaneMemo {
+    MemoUntried,
+    MemoTreeless,
+    MemoRow(u64),
+}
 
 // Lane tree rows (LT_WORDS): vector, op (NO_OP for a lane), lane mask, shape.
 const LT_WORDS: u64 = 4;
@@ -132,6 +134,10 @@ const LT_VECTOR: u64 = 0;
 const LT_OP: u64 = 1;
 const LT_MASK: u64 = 2;
 const LT_SHAPE: u64 = 3;
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "the op word of a lane row in the word table of lane trees"
+)
 const NO_OP: u64 = 0;
 // Every lane of a 64-lane vector.
 const ALL_LANES: u64 = 18446744073709551615;
@@ -150,12 +156,14 @@ const SELECT_COND: u64 = 0;
 const SELECT_TRUE: u64 = 1;
 const SELECT_FALSE: u64 = 2;
 
-// How a NaN-tainted value escapes.
-const SINK_NONE: u64 = 0;
-const SINK_STORE: u64 = 1;
-const SINK_RETURN: u64 = 2;
-const SINK_CALL: u64 = 3;
-const SINK_BITCAST: u64 = 4;
+// How a NaN-tainted value escapes, if it does.
+copy enum Escape {
+    EscapeStays,
+    EscapeStore,
+    EscapeReturn,
+    EscapeCall,
+    EscapeBitcast,
+}
 
 // `audit`'s policy: `allowed` holds names; `user` maps func id -> name + 1.
 pub struct DetPolicy {
@@ -465,10 +473,10 @@ fn sequential(inout shapes: Sh, n: u64) -> u64 {
     tree
 }
 
-// Lane trees per value: memo word 0 unknown, 1 none, 2 + tree row. Tree
+// Lane trees per value. Tree
 // rows: vector, op, mask, shape.
 struct Lt {
-    memo: ChunkSeq[u64],
+    memo: ChunkSeq[LaneMemo],
     rows: ChunkSeq[u64],
     shapes: Sh,
 }
@@ -481,19 +489,23 @@ fn def_row(in ctx: Cx, func: u64, v: u64) -> u64 {
     ent_row(in ctx, func, def_ent -% 1)
 }
 
+fn untried(count: u64) -> ChunkSeq[LaneMemo] {
+    let mut memo = ChunkSeq::new[LaneMemo]();
+    memo.resize(count, LaneMemo::MemoUntried);
+    memo
+}
+
 fn lane_tree(in ctx: Cx, func: u64, inout lane_trees: Lt, v: u64) -> u64 {
-    let memo_word = g(in lane_trees.memo, v);
-    if memo_word != MEMO_UNKNOWN {
-        if memo_word == MEMO_NONE {
-            return NONE;
-        }
-        return memo_word -% MEMO_TREE;
+    match lane_trees.memo.try_get(v) {
+        Option::Some(LaneMemo::MemoTreeless) => return NONE,
+        Option::Some(LaneMemo::MemoRow(row)) => return row,
+        _ => (),
     }
     let tree = lane_tree_compute(in ctx, func, inout lane_trees, v);
     if tree == NONE {
-        st(inout lane_trees.memo, v, MEMO_NONE);
+        let _ = lane_trees.memo.try_set(v, LaneMemo::MemoTreeless);
     } else {
-        st(inout lane_trees.memo, v, tree +% MEMO_TREE);
+        let _ = lane_trees.memo.try_set(v, LaneMemo::MemoRow(tree));
     }
     tree
 }
@@ -561,7 +573,7 @@ fn lane_tree_compute(in ctx: Cx, func: u64, inout lane_trees: Lt, v: u64) -> u64
 fn check_reductions(inout ctx: Cx, func: u64, sequential_order: bool, fname: u64) {
     let value_count = fw(in ctx, func, F_NVALS);
     let mut lane_trees = Lt {
-        memo: filled(value_count, MEMO_UNKNOWN),
+        memo: untried(value_count),
         rows: ChunkSeq::new[u64](),
         shapes: Sh { nodes: ChunkSeq::new[u64]() },
     };
@@ -836,26 +848,26 @@ fn check_nan_escape(inout ctx: Cx, func: u64, fname: u64) {
         let op = iw(in ctx, row, I_OP);
         let arg_count = nargs(in ctx, row);
         // The sink: how, and the range of candidate arguments.
-        let mut r#sink: u64 = SINK_NONE;
+        let mut r#sink = Escape::EscapeStays;
         let mut lo: u64 = 0;
         let mut hi: u64 = 0;
         if op == OP_STORE || op == OP_STACK_STORE || op == OP_ATOMIC_STORE {
-            r#sink = SINK_STORE;
+            r#sink = Escape::EscapeStore;
             hi = 1;
         } else if op == OP_RETURN {
-            r#sink = SINK_RETURN;
+            r#sink = Escape::EscapeReturn;
             hi = arg_count;
         } else if (iw(in ctx, row, I_FLAGS) & IS_CALL) != 0 {
-            r#sink = SINK_CALL;
+            r#sink = Escape::EscapeCall;
             hi = arg_count;
         } else if op == OP_BITCAST {
             let result = pw(in ctx, iw(in ctx, row, I_RESULTS));
             if !is_float(val(in ctx, func, result, V_TYPE)) {
-                r#sink = SINK_BITCAST;
+                r#sink = Escape::EscapeBitcast;
                 hi = 1;
             }
         }
-        if r#sink != SINK_NONE {
+        if r#sink != Escape::EscapeStays {
             let mut hit = NONE;
             for j in lo..hi {
                 let v = arg(in ctx, row, j);
@@ -868,11 +880,11 @@ fn check_nan_escape(inout ctx: Cx, func: u64, fname: u64) {
                 put(inout ctx.report.text, "float value v");
                 putn(inout ctx.report.text, hit);
                 put(inout ctx.report.text, " from NaN-producing arithmetic is ");
-                if r#sink == SINK_STORE {
+                if r#sink == Escape::EscapeStore {
                     put(inout ctx.report.text, "stored to memory");
-                } else if r#sink == SINK_RETURN {
+                } else if r#sink == Escape::EscapeReturn {
                     put(inout ctx.report.text, "returned");
-                } else if r#sink == SINK_CALL {
+                } else if r#sink == Escape::EscapeCall {
                     put(inout ctx.report.text, "passed to a call");
                 } else {
                     put(inout ctx.report.text, "bitcast to an integer");

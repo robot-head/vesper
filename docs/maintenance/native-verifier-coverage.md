@@ -26,6 +26,11 @@ a constant) and must produce a postcondition counterexample.
 
 ## Recorded results
 
+The task fails on the current source: `vesper verify` answers `invalid` for
+many sampled functions
+([#11911](https://github.com/robot-head/vesper/issues/11911)). The figures
+below belong to the source blobs in the recorded run.
+
 [native-verifier-coverage-v1.json](native-verifier-coverage-v1.json) holds the
 recorded run. Ordinary verification certified all 760 sampled functions and
 all 951 written postconditions. Lean independently checked 7,484 receipt

@@ -31,7 +31,17 @@
 // call cannot be resolved so (a method, an effect operation, a generic
 // function parameter) is refused (`DropStatus::LentClosure`).
 
+use @vesper/check-data::id_slots::{
+    IdSlots,
+    clear_ids,
+    empty_ids,
+    grow_ids,
+    id_at,
+    id_count,
+    set_id,
+};
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, resize_slots, set_slot, slot_row};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, substitute, vars_new};
 use @vesper/check-data::util::{
     WorkVectors,
@@ -68,7 +78,6 @@ use self::facts::{
 };
 
 const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 
 // Passes over a graph before its slot states are taken as unsolved.
 const DROP_FIXPOINT_LIMIT: u64 = 64;
@@ -346,13 +355,13 @@ fn holds_box(inout t: Types, in wd: World, inout dx.{boxed, handles, params}: Dx
     yes
 }
 
-// `fip::box_inner` of a `Box[T]`, or NONE32.
-fn box_inner(in t: Types, in wd: World, ty: u32) -> u32 {
+// `fip::box_inner` of a `Box[T]`.
+fn box_inner(in t: Types, in wd: World, ty: u32) -> Option[u32] {
     let n = t.node(ty);
     if n.kind == TyKind::Named && w(n.n) == 1 && wd.is_box_name(n.name) {
-        t.arg(ty, 0)
+        Option::Some(t.arg(ty, 0))
     } else {
-        NONE32
+        Option::None
     }
 }
 
@@ -361,7 +370,7 @@ fn is_never(in t: Types, in dx: Dx, ty: u32) -> bool {
     n.kind == TyKind::Named && n.name == dx.never
 }
 
-// `World::field(ty, path)`, or NONE32.
+// `World::field(ty, path)`.
 fn resolve(
     inout t: Types,
     in names: Names,
@@ -369,17 +378,21 @@ fn resolve(
     in ar: ChunkSeq[u32],
     ty: u32,
     path: PRef,
-) -> u32 {
+) -> Option[u32] {
     let mut at = ty;
     for i in 0..path.n {
         if at == NONE32 {
-            return NONE32;
+            return Option::None;
         }
         let c = comp(in ar, path, i);
         let segment = names.size(c) != 0 && names.byte(c, 0) == SEGMENT_OPEN;
         at = field_step(inout t, in names, in wd, at, c, segment);
     }
-    at
+    if at != NONE32 {
+        Option::Some(at)
+    } else {
+        Option::None
+    }
 }
 
 // The symbol spelled by bytes [lo, hi) of `name`, or NONE32.
@@ -406,22 +419,31 @@ pub fn find_colons(in names: Names, name: u32, from: u64) -> u64 {
     n
 }
 
+// world.ves `constructor`'s answer as an `Option`.
+fn found_ctor(packed: u64) -> Option[u64] {
+    if packed != NO_CTOR {
+        Option::Some(packed)
+    } else {
+        Option::None
+    }
+}
+
 // `World::constructor(name)`, packed as world.ves `constructor` returns it.
-pub fn ctor(in names: Names, in wd: World, name: u32) -> u64 {
+pub fn ctor(in names: Names, in wd: World, name: u32) -> Option[u64] {
     let n = names.size(name);
     let first = find_colons(in names, name, 0);
     if first >= n {
-        return constructor(in wd, NONE32, name);
+        return found_ctor(constructor(in wd, NONE32, name));
     }
     if find_colons(in names, name, add(first, PATH_SEP_LEN)) < n {
-        return NO_CTOR;
+        return Option::None;
     }
     let qual = sub_sym(in names, name, 0, first);
     let short = sub_sym(in names, name, add(first, PATH_SEP_LEN), n);
     if qual == NONE32 || short == NONE32 {
-        return NO_CTOR;
+        return Option::None;
     }
-    constructor(in wd, qual, short)
+    found_ctor(constructor(in wd, qual, short))
 }
 
 // `fip::is_box_pattern` of the constructor pattern at `at`.
@@ -467,13 +489,13 @@ fn st_new() -> St {
     }
 }
 
-fn slot_of(in s: St, name: u32) -> u64 {
+fn slot_of(in s: St, name: u32) -> Option[u64] {
     for i in 0..s.sn.len() {
         if u32_at(in s.sn, i) == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 // The moved paths of slot `name`, in order.
@@ -512,8 +534,7 @@ fn drop_moved(inout s.{mo, mv}: St, name: u32) {
 
 // `slots.insert(name, state)` with no moved paths.
 fn put_slot(inout s: St, in names: Names, name: u32, ty: u32, pass: u8, proj: u32) {
-    let at = slot_of(in s, name);
-    if at != NONE64 {
+    if let Option::Some(at) = slot_of(in s, name) {
         let a = s.st.try_set(at, ty);
         let b = s.sp.try_set(at, pass);
         let c = s.sj.try_set(at, proj);
@@ -560,18 +581,17 @@ fn mark_moved(inout s.{mo, mv}: St, in ar: ChunkSeq[u32], name: u32, path: PRef)
     s.mv.push(path);
 }
 
-fn value_at(in s: St, id: u32) -> u64 {
+fn value_at(in s: St, id: u32) -> Option[u64] {
     for i in 0..s.vi.len() {
         if u32_at(in s.vi, i) == id {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn own(inout s: St, id: u32, ty: u32) {
-    let at = value_at(in s, id);
-    if at != NONE64 {
+    if let Option::Some(at) = value_at(in s, id) {
         let ok = s.vt.try_set(at, ty);
         return;
     }
@@ -598,12 +618,12 @@ fn own(inout s: St, id: u32, ty: u32) {
     let b = s.vt.try_set(pos, ty);
 }
 
-// `owned_values.remove(id)`: its type, or NONE32 when it was not owned.
-fn disown(inout s: St, id: u32) -> u32 {
-    let at = value_at(in s, id);
-    if at == NONE64 {
-        return NONE32;
-    }
+// `owned_values.remove(id)`: its type, when it was owned.
+fn disown(inout s: St, id: u32) -> Option[u32] {
+    let at = match value_at(in s, id) {
+        Option::Some(at) => at,
+        Option::None => return Option::None,
+    };
     let ty = u32_at(in s.vt, at);
     let mut vi: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut vt: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -615,7 +635,7 @@ fn disown(inout s: St, id: u32) -> u32 {
     }
     s.vi = vi;
     s.vt = vt;
-    ty
+    Option::Some(ty)
 }
 
 // The state as words: ns, ns x (name, ty, pass, proj, nm, nm x (len,
@@ -796,8 +816,8 @@ pub struct Cx {
     f: FnRow,
     // path components
     ar: ChunkSeq[u32],
-    // value id -> type, or NONE32
-    vty: ChunkSeq[u32],
+    // value id -> type
+    vty: IdSlots,
     // parameters: name, pass, type, projections pj[pa..pa+pn]
     pn_: ChunkSeq[u32],
     pp: ChunkSeq[u8],
@@ -816,9 +836,9 @@ pub struct Cx {
     pred: ChunkSeq[u64],
     pra: ChunkSeq[u64],
     prc: ChunkSeq[u64],
-    // live `Box` inputs: box value index per value (or NONE64), then a
-    // bit per (block, box value)
-    bix: ChunkSeq[u64],
+    // live `Box` inputs: box value index per value, then a bit per
+    // (block, box value)
+    bix: RowSlots,
     nbox: u64,
     live: ChunkSeq[u8],
     // borrowed match scrutinees, per value id
@@ -862,21 +882,26 @@ fn header_words(
     for i in 0..nv {
         let v = p.op(at);
         let ty = n32(p.op(inc(at)));
-        loop {
-            if cx.vty.len() > v {
-                break;
-            }
-            cx.vty.push(NONE32);
-        }
-        let ok = cx.vty.try_set(v, ty);
+        grow_ids(inout cx.vty, inc(v));
+        set_id(inout cx.vty, v, ty);
         at = add(at, 2);
     }
 }
 
-fn value_type(in cx: Cx, v: u64) -> u32 {
-    match cx.vty.try_get(v) {
-        Option::Some(t) => t,
-        Option::None => NONE32,
+fn value_type(in cx: Cx, v: u64) -> Option[u32] {
+    id_at(in cx.vty, v)
+}
+
+fn value_holds_box(
+    inout t: Types,
+    in wd: World,
+    inout dx.{boxed, handles, params}: Dx,
+    in cx: Cx,
+    v: u64,
+) -> bool {
+    match value_type(in cx, v) {
+        Option::Some(ty) => holds_box(inout t, in wd, inout dx, ty),
+        Option::None => false,
     }
 }
 
@@ -1062,19 +1087,15 @@ fn sink_args(in p: Program, inst: InstRow) -> ChunkSeq[u64] {
     r#out
 }
 
-fn box_index(in cx: Cx, v: u64) -> u64 {
-    match cx.bix.try_get(v) {
-        Option::Some(x) => x,
-        Option::None => NONE64,
-    }
+fn box_index(in cx: Cx, v: u64) -> Option[u64] {
+    slot_row(in cx.bix, v)
 }
 
 fn live_in(in cx: Cx, b: u64, v: u64) -> bool {
-    let k = box_index(in cx, v);
-    if k == NONE64 {
-        return false;
+    match box_index(in cx, v) {
+        Option::Some(k) => u8_at(in cx.live, add(b *% cx.nbox, k)) != 0,
+        Option::None => false,
     }
-    u8_at(in cx.live, add(b *% cx.nbox, k)) != 0
 }
 
 fn live_out(in cx: Cx, b: u64, v: u64) -> bool {
@@ -1114,15 +1135,11 @@ fn live_inputs(
             let ok = def.try_set(v, inc(b));
         }
     }
-    for v in 0..cx.vty.len() {
-        let ty = value_type(in cx, v);
-        if holds_box(inout t, in wd, inout dx, ty) {
-            grow(inout cx.bix, v);
-            let ok = cx.bix.try_set(v, cx.nbox);
+    resize_slots(inout cx.bix, id_count(in cx.vty));
+    for v in 0..id_count(in cx.vty) {
+        if value_holds_box(inout t, in wd, inout dx, in cx, v) {
+            set_slot(inout cx.bix, v, cx.nbox);
             cx.nbox = inc(cx.nbox);
-        } else {
-            grow(inout cx.bix, v);
-            let ok = cx.bix.try_set(v, NONE64);
         }
     }
     cx.live.resize(nb *% cx.nbox, 0);
@@ -1145,8 +1162,11 @@ fn live_inputs(
                 continue;
             }
             let definition = d -% 1;
-            let k = box_index(in cx, v);
-            if definition == b || k == NONE64 || live_in(in cx, b, v) {
+            let k = match box_index(in cx, v) {
+                Option::Some(k) => k,
+                Option::None => continue,
+            };
+            if definition == b || live_in(in cx, b, v) {
                 continue;
             }
             let mut pending = take_vector[u64](inout t.work.words);
@@ -1373,9 +1393,10 @@ fn drop_slot(
         if !owns_path(in cx, in s, i, path) {
             continue;
         }
-        let drop_ty = resolve(inout t, in names, in wd, in cx.ar, ty, path);
-        if drop_ty != NONE32 && holds_box(inout t, in wd, inout dx, drop_ty) {
-            drop_place(inout plan, table, blk, at, name, path, drop_ty);
+        if let Option::Some(drop_ty) = resolve(inout t, in names, in wd, in cx.ar, ty, path) {
+            if holds_box(inout t, in wd, inout dx, drop_ty) {
+                drop_place(inout plan, table, blk, at, name, path, drop_ty);
+            }
         }
     }
 }
@@ -1434,13 +1455,14 @@ fn bind_slots(
     } else if kind == Pat::Constructor {
         if boxes && is_box_pattern(in p, in names, in wd, at) {
             let inner = box_inner(in t, in wd, ty);
-            bind_slots(inout t, in names, in wd, in p, add(body, 4), inner, inout s, pass, boxes);
+            let held = inner.unwrap_or(NONE32);
+            bind_slots(inout t, in names, in wd, in p, add(body, 4), held, inout s, pass, boxes);
             return;
         }
-        let found = ctor(in names, in wd, n32(p.op(body)));
-        if found == NO_CTOR {
-            return;
-        }
+        let found = match ctor(in names, in wd, n32(p.op(body))) {
+            Option::Some(found) => found,
+            Option::None => return,
+        };
         let adt = wd.adt(n32(found / CTOR_SPLIT));
         let variant = wd.variant(found % CTOR_SPLIT);
         let mut vars = vars_new();
@@ -1504,7 +1526,7 @@ fn entry_slots(
         let name = u32_at(in first.sn, i);
         let mut all = true;
         for other in others.as_slice() {
-            if slot_of(in other, name) == NONE64 {
+            if slot_of(in other, name).is_none() {
                 all = false;
                 break;
             }
@@ -1549,7 +1571,7 @@ fn entry_slots(
                 ty,
                 in pm,
             );
-            let joined = slot_of(in s, name) != NONE64;
+            let joined = slot_of(in s, name).is_some();
             let jm = moved_of(in s, name);
             for r in 0..rem.len() {
                 let path = pref_at(in rem.as_slice(), r);
@@ -1559,9 +1581,17 @@ fn entry_slots(
                 if joined && !covered(in cx.ar, path, in jm) {
                     continue;
                 }
-                let drop_ty = resolve(inout t, in names, in wd, in cx.ar, ty, path);
-                if drop_ty != NONE32 && holds_box(inout t, in wd, inout dx, drop_ty) {
-                    drop_place(inout plan, Table::Edge, pb, b, name, path, drop_ty);
+                if let Option::Some(drop_ty) = resolve(
+                    inout t,
+                    in names,
+                    in wd,
+                    in cx.ar,
+                    ty,
+                    path,
+                ) {
+                    if holds_box(inout t, in wd, inout dx, drop_ty) {
+                        drop_place(inout plan, Table::Edge, pb, b, name, path, drop_ty);
+                    }
                 }
             }
         }
@@ -1667,9 +1697,10 @@ fn block_drops(
     let np = p.op(inc(pat));
     for k in 0..np {
         let v = p.op(add(add(pat, 2), k));
-        let ty = value_type(in cx, v);
-        if holds_box(inout t, in wd, inout dx, ty) {
-            own(inout s, n32(v), ty);
+        if let Option::Some(ty) = value_type(in cx, v) {
+            if holds_box(inout t, in wd, inout dx, ty) {
+                own(inout s, n32(v), ty);
+            }
         }
     }
     let mut div = false;
@@ -1737,10 +1768,10 @@ fn block_drops(
         if op == Op::ScopeEnd {
             for k in 0..p.op(a) {
                 let name = n32(p.op(add(inc(a), k)));
-                let at = slot_of(in s, name);
-                if at == NONE64 {
-                    continue;
-                }
+                let at = match slot_of(in s, name) {
+                    Option::Some(at) => at,
+                    Option::None => continue,
+                };
                 set_entry(inout plan.bi, b);
                 drop_slot(
                     inout t,
@@ -1761,9 +1792,12 @@ fn block_drops(
             let root = n32(p.op(a));
             let pass = p.op(add(a, 2));
             let at = slot_of(in s, root);
-            let sink_slot = at == NONE64 || u8_at(in s.sp, at) == TyPass::Sink;
+            let sink_slot = match at {
+                Option::Some(x) => u8_at(in s.sp, x) == TyPass::Sink,
+                Option::None => true,
+            };
             if pass == widen_u64(TyPass::Sink) && sink_slot {
-                if at != NONE64 {
+                if at.is_some() {
                     let path = program_path(inout cx.ar, in p, p.op(inc(a)));
                     let nproj = p.op(add(a, 3));
                     if nproj == 0 {
@@ -1786,21 +1820,23 @@ fn block_drops(
             if p.op(inc(a)) == Pat::Wild {
                 // `let _` takes nothing, so a value with no later use dies
                 // here. A backend that cannot release it leaves it.
-                if owned != NONE32 && !live_out(in cx, b, v) && !used_after(in p, bk, idx, v) {
-                    record(
-                        inout plan,
-                        Table::AfterInst,
-                        b,
-                        idx,
-                        wrapping_u8(OPTIONAL_DROP),
-                        v,
-                        no_path(),
-                        owned,
-                        0,
-                    );
+                if let Option::Some(dead) = owned {
+                    if !live_out(in cx, b, v) && !used_after(in p, bk, idx, v) {
+                        record(
+                            inout plan,
+                            Table::AfterInst,
+                            b,
+                            idx,
+                            wrapping_u8(OPTIONAL_DROP),
+                            v,
+                            no_path(),
+                            dead,
+                            0,
+                        );
+                    }
                 }
             } else {
-                let vty = value_type(in cx, v);
+                let vty = value_type(in cx, v).unwrap_or(NONE32);
                 let mut pass: u8 = TyPass::Sink;
                 if u8_at(in cx.borrowed, v) != 0 {
                     pass = TyPass::In;
@@ -1820,12 +1856,12 @@ fn block_drops(
         } else if op == Op::Write {
             let gone = disown(inout s, n32(p.op(add(a, 2))));
             let (root, path) = place_parts(inout names, inout cx.ar, n32(p.op(a)));
-            let at = slot_of(in s, root);
-            if at != NONE64 {
+            if let Option::Some(at) = slot_of(in s, root) {
                 let sty = u32_at(in s.st, at);
                 if holds_box(inout t, in wd, inout dx, sty) {
-                    let sub = resolve(inout t, in names, in wd, in cx.ar, sty, path);
-                    if sub != NONE32 && holds_box(inout t, in wd, inout dx, sub) {
+                    let sub = resolve(inout t, in names, in wd, in cx.ar, sty, path)
+                        .unwrap_or(NONE32);
+                    if holds_box(inout t, in wd, inout dx, sub) {
                         let moved = moved_of(in s, root);
                         let mut sub_moved: ChunkSeq[PRef] = ChunkSeq::new[PRef]();
                         for k in 0..moved.len() {
@@ -1851,8 +1887,9 @@ fn block_drops(
                             if !owns_path(in cx, in s, at, full) {
                                 continue;
                             }
-                            let drop_ty = resolve(inout t, in names, in wd, in cx.ar, sty, full);
-                            if drop_ty != NONE32 && holds_box(inout t, in wd, inout dx, drop_ty) {
+                            let drop_ty = resolve(inout t, in names, in wd, in cx.ar, sty, full)
+                                .unwrap_or(NONE32);
+                            if holds_box(inout t, in wd, inout dx, drop_ty) {
                                 drop_place(
                                     inout plan,
                                     Table::BeforeInst,
@@ -1890,7 +1927,7 @@ fn block_drops(
         } else if op == Op::Project {
             let base = n32(p.op(a));
             let base_ty = disown(inout s, base);
-            if base_ty != NONE32 && holds_box(inout t, in wd, inout dx, base_ty) {
+            if holds_box(inout t, in wd, inout dx, base_ty.unwrap_or(NONE32)) {
                 record(
                     inout plan,
                     Table::AfterInst,
@@ -1899,7 +1936,7 @@ fn block_drops(
                     DropKind::OtherFields,
                     w(base),
                     no_path(),
-                    base_ty,
+                    base_ty.unwrap_or(NONE32),
                     n32(p.op(inc(a))),
                 );
             }
@@ -1942,7 +1979,7 @@ fn block_drops(
             for k in 0..nm {
                 let root = n32(p.op(at));
                 let path = program_path(inout cx.ar, in p, p.op(inc(at)));
-                if slot_of(in s, root) != NONE64 {
+                if slot_of(in s, root).is_some() {
                     mark_moved(inout s, in cx.ar, root, path);
                 }
                 at = add(at, 2);
@@ -1967,7 +2004,7 @@ fn block_drops(
             }
             let v = w(u32_at(in s.vi, k));
             if !live_out(in cx, b, v) && !used_after(in p, bk, idx, v) {
-                let ty = disown(inout s, n32(v));
+                let ty = disown(inout s, n32(v)).unwrap_or(NONE32);
                 drop_value(inout plan, Table::AfterInst, b, idx, n32(v), ty);
             } else {
                 k = inc(k);
@@ -2016,7 +2053,7 @@ fn block_drops(
         if live_out(in cx, b, v) {
             k = inc(k);
         } else {
-            let ty = disown(inout s, n32(v));
+            let ty = disown(inout s, n32(v)).unwrap_or(NONE32);
             drop_value(inout plan, Table::BeforeTerm, b, 0, n32(v), ty);
         }
     }
@@ -2032,9 +2069,10 @@ fn never_edge(in t: Types, in dx: Dx, in p: Program, in cx: Cx, pb: u64, b: u64)
     let n = p.op(inc(bk.ta));
     for i in 0..n {
         let v = p.op(add(add(bk.ta, 2), i));
-        let ty = value_type(in cx, v);
-        if ty != NONE32 && is_never(in t, in dx, ty) {
-            return true;
+        if let Option::Some(ty) = value_type(in cx, v) {
+            if is_never(in t, in dx, ty) {
+                return true;
+            }
         }
     }
     false
@@ -2221,7 +2259,7 @@ fn elaborate_owned(
                     }
                     let mut all = true;
                     for other in others.as_slice() {
-                        if value_at(in other, id) == NONE64 {
+                        if value_at(in other, id).is_none() {
                             all = false;
                             break;
                         }
@@ -2236,7 +2274,7 @@ fn elaborate_owned(
                 let other = load_state(in ex, u64_at(in xa, pb), inout cx.ar);
                 for i in 0..other.vi.len() {
                     let id = u32_at(in other.vi, i);
-                    if value_at(in s, id) == NONE64 {
+                    if value_at(in s, id).is_none() {
                         drop_value(inout plan, Table::Edge, pb, b, id, u32_at(in other.vt, i));
                     }
                 }
@@ -2611,7 +2649,7 @@ fn cx_new(fi: u64, f: FnRow) -> Cx {
         fi,
         f,
         ar: ChunkSeq::new[u32](),
-        vty: ChunkSeq::new[u32](),
+        vty: empty_ids(0),
         pn_: ChunkSeq::new[u32](),
         pp: ChunkSeq::new[u8](),
         pt: ChunkSeq::new[u32](),
@@ -2627,7 +2665,7 @@ fn cx_new(fi: u64, f: FnRow) -> Cx {
         pred: ChunkSeq::new[u64](),
         pra: ChunkSeq::new[u64](),
         prc: ChunkSeq::new[u64](),
-        bix: ChunkSeq::new[u64](),
+        bix: empty_slots(0),
         nbox: 0,
         live: ChunkSeq::new[u8](),
         borrowed: ChunkSeq::new[u8](),
@@ -2727,20 +2765,21 @@ fn closure_lending(in t: Types, in names: Names, in calls: Calls, sym: u32) -> C
         return unknown;
     }
     let n = calls.exprs.len();
-    let mut closure = NONE64;
+    let mut found: Option[u64] = Option::None;
     for i in 0..n {
         let e = calls.expr(i);
         if e.kind == ExprKind::Closure && e.children > 0 {
             let body = calls.expr(inc(i));
             if body.s0 == start.value && body.s1 == end.value {
-                closure = i;
+                found = Option::Some(i);
                 break;
             }
         }
     }
-    if closure == NONE64 {
-        return unknown;
-    }
+    let closure = match found {
+        Option::Some(closure) => closure,
+        Option::None => return unknown,
+    };
     let lit = calls.expr(closure);
     // the call that has the literal as a direct child
     for i in 0..closure {
@@ -2926,10 +2965,10 @@ fn lend_clause_captures(
     if !end.ok {
         return;
     }
-    let handler = enclosing_handle(in p, start.value, end.value);
-    if handler == NONE64 {
-        return;
-    }
+    let handler = match enclosing_handle(in p, start.value, end.value) {
+        Option::Some(handler) => handler,
+        Option::None => return,
+    };
     let moved = handler_moves(in p, handler);
     for i in 0..params.len() {
         if u8_at(in passes, i) == TyPass::Sink
@@ -2942,10 +2981,10 @@ fn lend_clause_captures(
     }
 }
 
-// The smallest `Handle` instruction whose span holds `start..end`, or NONE64.
-fn enclosing_handle(in p: Program, start: u64, end: u64) -> u64 {
-    let mut found = NONE64;
-    let mut width = NONE64;
+// The smallest `Handle` instruction whose span holds `start..end`.
+fn enclosing_handle(in p: Program, start: u64, end: u64) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
+    let mut width = u64::MAX;
     for fi in 0..p.fn_count() {
         let f = p.function(fi);
         for bi in 0..f.bc {
@@ -2958,7 +2997,7 @@ fn enclosing_handle(in p: Program, start: u64, end: u64) -> u64 {
                     && inst.s1 >= end
                     && inst.s1 -% inst.s0 < width
                 {
-                    found = x;
+                    found = Option::Some(x);
                     width = inst.s1 -% inst.s0;
                 }
             }
@@ -3095,7 +3134,7 @@ fn clear_header(inout cx.{ar, ext, pa, pc, pj, pn_, pp, ps0, ps1, pt, vty}: Cx) 
     cx.ps0.clear();
     cx.ps1.clear();
     cx.pt.clear();
-    cx.vty.clear();
+    clear_ids(inout cx.vty);
 }
 
 // Whether a function of `p` has a parameter, value or instruction whose type
@@ -3143,8 +3182,8 @@ fn function_holds_box(
             return true;
         }
     }
-    for v in 0..cx.vty.len() {
-        if holds_box(inout t, in wd, inout dx, value_type(in cx, v)) {
+    for v in 0..id_count(in cx.vty) {
+        if value_holds_box(inout t, in wd, inout dx, in cx, v) {
             return true;
         }
     }
@@ -3304,7 +3343,7 @@ pub fn box_paths(
     let prefix = PRef { a: prefix_at, n: prefix_n };
     for k in 0..below.len() {
         let path = pref_at(in below.as_slice(), k);
-        let field = resolve(inout t, in names, in wd, in names_at, ty, path);
+        let field = resolve(inout t, in names, in wd, in names_at, ty, path).unwrap_or(NONE32);
         let full = concat(inout names_at, prefix, path);
         r#out.push(BoxPath { path_at: full.a, path_n: full.n, ty: field });
     }

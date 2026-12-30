@@ -1,0 +1,215 @@
+// A generator built with a row argument keeps the handler that was in scope
+// where it was built. The operations its own signature declares take the
+// handler around each step.
+
+linear effect Offset {
+    fn offset() -> i64;
+}
+
+linear effect Read {
+    fn read() -> i64;
+}
+
+effect Stop {
+    fn stop() -> i64;
+}
+
+const DECIMAL_PAIR: i64 = 100;
+const OUTER: i64 = 1;
+const MIDDLE: i64 = 2;
+const STEP_OFFSET: i64 = 4;
+const STEP_READ: i64 = 3;
+const SHADOW: i64 = 9;
+const ABORTED: i64 = 7;
+const FIRST_STATE: i64 = 3;
+const SECOND_STATE: i64 = 50;
+const DECIMAL_WIDE: i64 = 10000;
+
+trait Source[r: eff] {
+    fn value(in self) -> i64 eff [r];
+}
+
+copy struct Sensor {}
+impl Source[eff [Offset]] for Sensor {
+    fn value(in self) -> i64 eff [Offset] {
+        Offset::offset()
+    }
+}
+
+copy struct Reader {}
+impl Source[eff [Read]] for Reader {
+    fn value(in self) -> i64 eff [Read] {
+        Read::read()
+    }
+}
+
+copy struct Gate {}
+impl Source[eff [Stop]] for Gate {
+    fn value(in self) -> i64 eff [Stop] {
+        Stop::stop()
+    }
+}
+
+gen fn twice[r: eff, S: mod copy + Source[eff r]](source: S) -> i64 eff [r] {
+    yield source.value();
+    yield source.value();
+}
+
+gen fn then_read[r: eff, S: mod copy + Source[eff r]](source: S) -> i64 eff [Read | r] {
+    yield source.value();
+    yield Read::read();
+}
+
+fn read_one[r: eff, S: mod copy + Source[eff r]](source: S) -> i64 eff [r] {
+    source.value()
+}
+
+fn under_newer[r: eff, S: mod copy + Source[eff r]](source: S) -> i64 eff [r] {
+    handle Offset in {
+        read_one[eff r, S](source)
+    } with {
+        return x => x,
+        offset(k) => k(SHADOW),
+    }
+}
+
+// The row keeps the outer offset, and the declared read takes the step's.
+fn row_and_declared() -> i64 {
+    handle Read in {
+        handle Offset in {
+            let mut source = then_read[eff [Offset], Sensor](Sensor {});
+            handle Read in {
+                handle Offset in {
+                    let a = source.next().unwrap_or(0);
+                    let b = source.next().unwrap_or(0);
+                    a *% DECIMAL_PAIR +% b
+                } with {
+                    return x => x,
+                    offset(k) => k(STEP_OFFSET),
+                }
+            } with {
+                return x => x,
+                read(k) => k(STEP_READ),
+            }
+        } with {
+            return x => x,
+            offset(k) => k(MIDDLE),
+        }
+    } with {
+        return x => x,
+        read(k) => k(OUTER),
+    }
+}
+
+// An effect both in the row and declared is bound where the generator was built.
+fn row_is_declared() -> i64 {
+    handle Read in {
+        let mut source = then_read[eff [Read], Reader](Reader {});
+        handle Read in {
+            let a = source.next().unwrap_or(0);
+            let b = source.next().unwrap_or(0);
+            a *% DECIMAL_PAIR +% b
+        } with {
+            return x => x,
+            read(k) => k(STEP_READ),
+        }
+    } with {
+        return x => x,
+        read(k) => k(OUTER),
+    }
+}
+
+// A forwarded row keeps its handler across a newer one.
+fn forwarded() -> i64 {
+    handle Offset in {
+        under_newer[eff [Offset], Sensor](Sensor {})
+    } with {
+        return x => x,
+        offset(k) => k(MIDDLE),
+    }
+}
+
+// The kept handler abandons its own block, past the newer one.
+fn abandons() -> i64 {
+    handle Stop in {
+        let mut source = twice[eff [Stop], Gate](Gate {});
+        handle Stop in {
+            source.next().unwrap_or(0) +% DECIMAL_PAIR
+        } with {
+            return x => x,
+            stop(k) => k(SHADOW),
+        }
+    } with {
+        return x => x,
+        stop(k) => ABORTED,
+    }
+}
+
+// The kept handler's state is the one that moves.
+fn keeps_state() -> i64 {
+    handle Offset state s = FIRST_STATE in {
+        let mut source = twice[eff [Offset], Sensor](Sensor {});
+        handle Offset state t = SECOND_STATE in {
+            let a = source.next().unwrap_or(0);
+            let b = source.next().unwrap_or(0);
+            let c = Offset::offset();
+            a *% DECIMAL_WIDE +% b *% DECIMAL_PAIR +% c
+        } with {
+            return (x, t) => x,
+            offset(t, k) => k(t, t +% 1),
+        }
+    } with {
+        return (x, s) => x *% DECIMAL_PAIR +% s,
+        offset(s, k) => k(s, s +% 1),
+    }
+}
+
+// Two generators built under two handlers and stepped under a third.
+fn two_sources() -> i64 {
+    handle Offset in {
+        let mut first = twice[eff [Offset], Sensor](Sensor {});
+        handle Offset in {
+            let mut second = twice[eff [Offset], Sensor](Sensor {});
+            handle Offset in {
+                let a = first.next().unwrap_or(0);
+                let b = second.next().unwrap_or(0);
+                let c = first.next().unwrap_or(0);
+                let d = second.next().unwrap_or(0);
+                (a *% DECIMAL_PAIR +% b) *% DECIMAL_PAIR +% c *% DECIMAL_PAIR +% d
+            } with {
+                return x => x,
+                offset(k) => k(SHADOW),
+            }
+        } with {
+            return x => x,
+            offset(k) => k(MIDDLE),
+        }
+    } with {
+        return x => x,
+        offset(k) => k(OUTER),
+    }
+}
+
+fn main() -> i64 {
+    if row_and_declared() != MIDDLE *% DECIMAL_PAIR +% STEP_READ {
+        1
+    } else if row_is_declared() != OUTER *% DECIMAL_PAIR +% OUTER {
+        2
+    } else if forwarded() != MIDDLE {
+        3
+    } else if abandons() != ABORTED {
+        4
+    } else if keeps_state()
+        != (FIRST_STATE *% DECIMAL_WIDE +% (FIRST_STATE +% 1) *% DECIMAL_PAIR +% SECOND_STATE)
+            *% DECIMAL_PAIR
+            +% (FIRST_STATE +% 2)
+    {
+        5
+    } else if two_sources()
+        != (OUTER *% DECIMAL_PAIR +% MIDDLE) *% DECIMAL_PAIR +% OUTER *% DECIMAL_PAIR +% MIDDLE
+    {
+        6
+    } else {
+        0
+    }
+}

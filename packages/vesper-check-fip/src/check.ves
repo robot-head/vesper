@@ -79,7 +79,6 @@ const REUSE_HOLE_FN: Str = "reuse_hole";
 const ABANDON_PREFIX: Str = "abandon";
 const HOLE_TYPE_NAME: Str = "Hole";
 const SLOT_TYPE_NAME: Str = "ReuseSlot";
-const HOLE_NONE: u8 = 0;
 const HOLE_WRITE: u8 = 1;
 const HOLE_REUSE: u8 = 2;
 const HOLE_BOX_SPLIT: u8 = 3;
@@ -391,8 +390,8 @@ impl Fip {
         self.ctx.names.lookup(in text.as_slice())
     }
 
-    // `World::constructor(name)`: packed (adt, variant) or NONE64.
-    fn ctor(in self, name: u32) -> u64 {
+    // `World::constructor(name)`: packed (adt, variant).
+    fn ctor(in self, name: u32) -> Option[u64] {
         let name_len = self.ctx.names.size(name);
         let mut sep_count: u64 = 0;
         let mut sep_at: u64 = 0;
@@ -410,10 +409,10 @@ impl Fip {
             }
         }
         if sep_count == 0 {
-            return constructor(in self.ctx.world, NONE32, name);
+            return found(constructor(in self.ctx.world, NONE32, name));
         }
         if sep_count > 1 {
-            return NONE64;
+            return Option::None;
         }
         let mut qualifier_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut short_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -427,9 +426,9 @@ impl Fip {
         let qualifier = self.ctx.names.lookup(in qualifier_text.as_slice());
         let short_name = self.ctx.names.lookup(in short_text.as_slice());
         if qualifier == NONE32 || short_name == NONE32 {
-            return NONE64;
+            return Option::None;
         }
-        constructor(in self.ctx.world, qualifier, short_name)
+        found(constructor(in self.ctx.world, qualifier, short_name))
     }
 
     // Whether row type `row_ty` (`Type::Row(effects)`) has an instance named `name`.
@@ -458,12 +457,12 @@ impl Fip {
             && node.n == 1
     }
 
-    // `box_inner`, or NONE32.
-    fn box_inner(in self, ty: u32) -> u32 {
+    // What a `Box` type holds.
+    fn box_inner(in self, ty: u32) -> Option[u32] {
         if self.is_box(ty) {
-            self.ctx.types.arg(ty, 0)
+            Option::Some(self.ctx.types.arg(ty, 0))
         } else {
-            NONE32
+            Option::None
         }
     }
 
@@ -528,21 +527,21 @@ impl Fip {
     // Which destination hole operation the function `name` is, when the module
     // declares its holes. These write into cells that already exist, but for
     // the split of a `Box`, which allocates the new cell.
-    fn hole_operation(in self, name: u32) -> u8 {
+    fn hole_operation(in self, name: u32) -> Option[u8] {
         if !self.holes {
-            HOLE_NONE
+            Option::None
         } else if self.last_segment_is(name, in HOLE_BOX_FILL_FN, false) {
-            HOLE_BOX_SPLIT
+            Option::Some(HOLE_BOX_SPLIT)
         } else if self.last_segment_is(name, in REUSE_HOLE_FN, false) {
-            HOLE_REUSE
+            Option::Some(HOLE_REUSE)
         } else if self.last_segment_is(name, in HOLE_FILL_PREFIX, true)
             || self.last_segment_is(name, in FILL_LEAF_FN, false)
             || self.last_segment_is(name, in UNBOX_FN, false)
             || self.last_segment_is(name, in ABANDON_PREFIX, true)
         {
-            HOLE_WRITE
+            Option::Some(HOLE_WRITE)
         } else {
-            HOLE_NONE
+            Option::None
         }
     }
 
@@ -1058,8 +1057,10 @@ impl Fip {
         if expr.kind == E_CALL {
             let callee = self.ast.expr(expr.a);
             if callee.kind == E_NAME {
-                let fn_index = self.ast.fn_named(callee.a);
-                return fn_index != NONE32 && flag(in self.caller_slot.as_slice(), fn_index);
+                return match self.ast.fn_named(callee.a) {
+                    Option::Some(index) => flag(in self.caller_slot.as_slice(), index),
+                    Option::None => false,
+                };
             }
             return false;
         }
@@ -1092,8 +1093,10 @@ impl Fip {
     fn caller_slot_functions(inout self) {
         for i in 0..self.ast.fns.len() {
             let func = self.ast.func(n32(i));
-            if func.fip && func.body != NONE32 && self.mentions_new_in_caller(func.body) {
-                let ok = self.caller_slot.try_set(i, true);
+            if let Option::Some(body) = func.body {
+                if func.fip && self.mentions_new_in_caller(body) {
+                    let ok = self.caller_slot.try_set(i, true);
+                }
             }
         }
         loop {
@@ -1106,9 +1109,11 @@ impl Fip {
                 {
                     continue;
                 }
-                if func.body != NONE32 && self.tail_calls_set(func.body) {
-                    let ok = self.caller_slot.try_set(i, true);
-                    changed = true;
+                if let Option::Some(body) = func.body {
+                    if self.tail_calls_set(body) {
+                        let ok = self.caller_slot.try_set(i, true);
+                        changed = true;
+                    }
                 }
             }
             if !changed {
@@ -1176,36 +1181,39 @@ impl Fip {
                     return true;
                 }
                 let fn_index = self.ast.fn_named(name);
-                if fn_index != NONE32 && flag(in self.caller_slot.as_slice(), fn_index) {
-                    return true;
+                if let Option::Some(index) = fn_index {
+                    if flag(in self.caller_slot.as_slice(), index) {
+                        return true;
+                    }
                 }
                 if self.has_type(callee) && self.is_fn_type(self.expr_type(callee)) {
                     return true;
                 }
-                if fn_index != NONE32 {
-                    if !self.ast.func(fn_index).fip {
-                        callees.push(fn_index);
-                    }
-                } else if self.has_path_sep(name) {
-                    let expr_ty = self.expr_type(expr);
-                    if self.contains_box(expr_ty) {
-                        return true;
-                    }
+                match fn_index {
+                    Option::Some(index) => if !self.ast.func(index).fip {
+                        callees.push(index);
+                    },
+                    Option::None => if self.has_path_sep(name) {
+                        let expr_ty = self.expr_type(expr);
+                        if self.contains_box(expr_ty) {
+                            return true;
+                        }
+                    },
                 }
             } else if callee.kind == E_FIELD {
                 let base = self.ast.expr(callee.a);
                 let base_ty = self.expr_type(base);
                 let method = self.method_name(base_ty, callee.b);
-                let fn_index = self.ast.fn_named(method);
-                if fn_index != NONE32 && flag(in self.caller_slot.as_slice(), fn_index) {
-                    return true;
-                }
-                if fn_index != NONE32 {
-                    if !self.ast.func(fn_index).fip {
-                        callees.push(fn_index);
-                    }
-                } else {
-                    return true;
+                match self.ast.fn_named(method) {
+                    Option::Some(index) => {
+                        if flag(in self.caller_slot.as_slice(), index) {
+                            return true;
+                        }
+                        if !self.ast.func(index).fip {
+                            callees.push(index);
+                        }
+                    },
+                    Option::None => return true,
                 }
             } else {
                 return true;
@@ -1248,7 +1256,7 @@ impl Fip {
             }
             let mut bad = self.fn_allocs(func)
                 || self.contains_box(func.result)
-                || func.body == NONE32;
+                || func.body.is_none();
             if !bad {
                 for j in 0..w(func.param_count) {
                     let param = self.ast.param(add(w(func.param_start), j));
@@ -1258,11 +1266,13 @@ impl Fip {
                     }
                 }
             }
-            if !bad {
-                callees.clear();
-                bad = self.unsafe_visit(func.body, inout callees);
+            if let Option::Some(body) = func.body {
                 if !bad {
-                    edges.extend(in callees.as_slice());
+                    callees.clear();
+                    bad = self.unsafe_visit(body, inout callees);
+                    if !bad {
+                        edges.extend(in callees.as_slice());
+                    }
                 }
             }
             if bad {
@@ -1294,8 +1304,8 @@ impl Fip {
 
     // ----- places --------------------------------------------------------------
 
-    // `Place::from_expr`: the root name, or NONE32; `path` gets the fields.
-    fn place_of(in self, expr_id: u32, inout path: ChunkSeq[u32]) -> u32 {
+    // `Place::from_expr`: the root name; `path` gets the fields.
+    fn place_of(in self, expr_id: u32, inout path: ChunkSeq[u32]) -> Option[u32] {
         path.clear();
         let mut cur = expr_id;
         loop {
@@ -1313,59 +1323,58 @@ impl Fip {
                         let _ = path.try_set(i, right);
                         let _ = path.try_set(j, left);
                     }
-                    return expr.a;
+                    return Option::Some(expr.a);
                 }
                 path.clear();
-                return NONE32;
+                return Option::None;
             }
         }
-        NONE32
+        Option::None
     }
 
     // The type of the binding or `inout` parameter `root` that an assignment
-    // writes into, or NONE32 when it owns no memory.
-    fn written_root(in self, func: FnRow, root: u32, in fip_state: FipState) -> u32 {
-        if root == NONE32 {
-            return NONE32;
-        }
-        let at = fip_state.binds.find(root);
-        if at != NONE64 {
-            return fip_state.binds.row(at).ty;
+    // writes into, when it owns memory.
+    fn written_root(
+        in self,
+        func: FnRow,
+        root: Option[u32],
+        in fip_state: FipState,
+    ) -> Option[u32] {
+        let root = root?;
+        if let Option::Some(at) = fip_state.binds.find(root) {
+            return known(fip_state.binds.row(at).ty);
         }
         for i in 0..w(func.param_count) {
             let param = self.ast.param(add(w(func.param_start), i));
             if param.name == root && param.pass == TyPass::Inout {
-                return param.ty;
+                return known(param.ty);
             }
         }
-        NONE32
+        Option::None
     }
 
     // Borrow tests only need the name. Walk the fields without constructing
     // either the forward or the reversed path used by the move checker.
-    fn place_root(in self, expr_id: u32) -> u32 {
+    fn place_root(in self, expr_id: u32) -> Option[u32] {
         let rows = self.ast.exprs.as_slice();
         let mut at = expr_id;
         for _ in 0..rows.len() {
             let i = w(at);
             if i >= rows.len() {
-                return NONE32;
+                return Option::None;
             }
-            let mut next = NONE32;
+            let mut next: Option[u32] = Option::None;
             for expr in rows[i..(i +% 1)] {
                 if expr.kind == E_NAME {
-                    return expr.a;
+                    return Option::Some(expr.a);
                 }
                 if expr.kind == E_FIELD {
-                    next = expr.a;
+                    next = Option::Some(expr.a);
                 }
             }
-            if next == NONE32 {
-                return NONE32;
-            }
-            at = next;
+            at = next?;
         }
-        NONE32
+        Option::None
     }
 
     // `!remaining_box_paths(ty, moved).is_empty()`.
@@ -1441,10 +1450,10 @@ impl Fip {
     fn report_undropped(inout self, in binds: Binds, in names: ChunkSeq[u32]) {
         for i in 0..names.len() {
             let name = u32_at(in names, i);
-            let at = binds.find(name);
-            if at == NONE64 {
-                continue;
-            }
+            let at = match binds.find(name) {
+                Option::Some(at) => at,
+                Option::None => continue,
+            };
             let row = binds.row(at);
             let moved = binds.moved_of(name);
             if self.has_remaining(row.ty, in moved) {
@@ -1529,18 +1538,14 @@ impl Fip {
         }
         if pat.kind == PT_CTOR {
             if self.is_box_pattern(pat) {
-                let mut inner = self.box_inner(ty);
-                if inner == NONE32 {
-                    inner = self.ctx.types.infer;
-                }
+                let inner = self.box_inner(ty).unwrap_or(self.ctx.types.infer);
                 fip_state.slots.push(SlotRow { ty: inner, start: pat.start, end: pat.end });
                 self.bind_pattern(self.ast.at(inc(w(pat.b))), inner, inout fip_state);
                 return;
             }
-            let ctor_key = self.ctor(pat.a);
-            if ctor_key == NONE64 {
+            let Option::Some(ctor_key) = self.ctor(pat.a) else {
                 return;
-            }
+            };
             let adt = self.ctx.world.adt(n32(ctor_key >> 32));
             let variant = self.ctx.world.variant(ctor_key & 4294967295);
             let vars = if self.ctx.types.kind(ty) == TyKind::Named {
@@ -1636,16 +1641,18 @@ impl Fip {
         end: u64,
         inout fip_state.{caller_used}: FipState,
     ) {
-        let ret_inner = self.box_inner(func.result);
-        if ret_inner == NONE32 {
-            self.simple(
-                "E0807",
-                start,
-                end,
-                "Box::new_in_caller requires @fip function to return Box[T]",
-            );
-            return;
-        }
+        let ret_inner = match self.box_inner(func.result) {
+            Option::Some(inner) => inner,
+            Option::None => {
+                self.simple(
+                    "E0807",
+                    start,
+                    end,
+                    "Box::new_in_caller requires @fip function to return Box[T]",
+                );
+                return;
+            },
+        };
         if !self.slots_match(func, produced, ret_inner) {
             self.diag("E0807", start, end);
             put(inout self.r#out, "Box::new_in_caller type ");
@@ -1833,14 +1840,14 @@ impl Fip {
 
     // A call of a declared function `callee_index` (from `expr`, the call): its Alloc and
     // non-@fip checks, its arguments, and the caller-slot forwarding.
-    // `receiver` is the receiver expression of a method call, or NONE32.
+    // `receiver` is the receiver expression of a method call.
     fn check_known_call(
         inout self,
         func: FnRow,
         expr: ExprRow,
         callee_index: u32,
         name: u32,
-        receiver: u32,
+        receiver: Option[u32],
         inout fip_state: FipState,
         in_tail: bool,
     ) {
@@ -1864,7 +1871,7 @@ impl Fip {
         expr: ExprRow,
         callee_index: u32,
         name: u32,
-        receiver: u32,
+        receiver: Option[u32],
         inout fip_state: FipState,
         in_tail: bool,
         inout args: ChunkSeq[u32],
@@ -1882,7 +1889,7 @@ impl Fip {
             );
         }
 
-        if receiver != NONE32 {
+        if let Option::Some(receiver) = receiver {
             args.push(receiver);
         }
         self.call_args(expr, inout args);
@@ -1897,14 +1904,14 @@ impl Fip {
             );
         }
         let mut first_arg: u64 = 0;
-        if receiver != NONE32 {
+        if let Option::Some(receiver) = receiver {
             first_arg = 1;
             let receiver_owned = callee.param_count > 0
                 && self.ast.param(w(callee.param_start)).pass == TyPass::Sink;
             let base = self.ast.expr(receiver);
             let base_ty = self.expr_type(base);
             self.check_expr(func, receiver, inout fip_state, receiver_owned, false);
-            if !receiver_owned && self.place_root(receiver) == NONE32 && self.owns_memory(base_ty) {
+            if !receiver_owned && self.place_root(receiver).is_none() && self.owns_memory(base_ty) {
                 self.owned(
                     "E0806",
                     base.start,
@@ -1927,7 +1934,7 @@ impl Fip {
             let arg_expr = self.ast.expr(arg);
             let arg_ty = self.expr_type(arg_expr);
             self.check_expr(func, arg, inout fip_state, arg_owned, false);
-            if !arg_owned && self.place_root(arg) == NONE32 && self.owns_memory(arg_ty) {
+            if !arg_owned && self.place_root(arg).is_none() && self.owns_memory(arg_ty) {
                 self.owned(
                     "E0806",
                     arg_expr.start,
@@ -1939,12 +1946,10 @@ impl Fip {
             }
         }
         if flag(in self.caller_slot.as_slice(), callee_index) {
-            let inner = self.box_inner(expr_ty);
-            if inner != NONE32 {
+            if let Option::Some(inner) = self.box_inner(expr_ty) {
                 let mut can_forward = false;
                 if in_tail && !fip_state.caller_used {
-                    let ret_inner = self.box_inner(func.result);
-                    if ret_inner != NONE32 {
+                    if let Option::Some(ret_inner) = self.box_inner(func.result) {
                         can_forward = self.slots_match(func, inner, ret_inner);
                     }
                 }
@@ -2017,11 +2022,12 @@ impl Fip {
     ) {
         if owned {
             path.clear();
-            let root = self.place_of(expr_id, inout path);
-            if root != NONE32 && fip_state.binds.has(root) {
-                let path_id = self.paths.intern(in path);
-                fip_state.binds.mark_moved(root, path_id);
-                return;
+            if let Option::Some(root) = self.place_of(expr_id, inout path) {
+                if fip_state.binds.has(root) {
+                    let path_id = self.paths.intern(in path);
+                    fip_state.binds.mark_moved(root, path_id);
+                    return;
+                }
             }
         }
         let expr = self.ast.expr(expr_id);
@@ -2045,8 +2051,7 @@ impl Fip {
         } else if kind == E_ASSIGN {
             path.clear();
             let root = self.place_of(expr.a, inout path);
-            let root_ty = self.written_root(func, root, in fip_state);
-            if root_ty != NONE32 {
+            if let Option::Some(root_ty) = self.written_root(func, root, in fip_state) {
                 let place_ty = place_type(
                     inout self.ctx.types,
                     in self.ctx.names,
@@ -2331,7 +2336,7 @@ impl Fip {
         // caller's and supply no ReuseSlot.
         let root = self.place_root(expr.a);
         let mut borrowed = false;
-        if root != NONE32 {
+        if let Option::Some(root) = root {
             for i in 0..w(func.param_count) {
                 let param = self.ast.param(add(w(func.param_start), i));
                 if param.name == root && param.pass != TyPass::Sink {
@@ -2394,28 +2399,25 @@ impl Fip {
         let callee = self.ast.expr(expr.a);
         if callee.kind == E_NAME {
             let name = callee.a;
-            let operation = self.hole_operation(name);
-            if operation != HOLE_NONE {
+            if let Option::Some(operation) = self.hole_operation(name) {
                 self.check_hole_operation(func, expr, inout fip_state, operation);
                 return true;
             }
             if name == self.syms.box_new {
                 self.check_args(func, expr, inout fip_state, true);
-                let inner = self.box_inner(expr_ty);
-                if inner != NONE32 {
+                if let Option::Some(inner) = self.box_inner(expr_ty) {
                     self.pop_matching_slot(func, inner, expr.start, expr.end, inout fip_state);
                 }
                 return true;
             }
             if name == self.syms.box_new_in_caller {
                 self.check_args(func, expr, inout fip_state, true);
-                let inner = self.box_inner(expr_ty);
-                if inner != NONE32 {
+                if let Option::Some(inner) = self.box_inner(expr_ty) {
                     self.consume_caller_slot(func, inner, expr.start, expr.end, inout fip_state);
                 }
                 return true;
             }
-            if self.ctor(name) != NONE64 {
+            if self.ctor(name).is_some() {
                 self.check_args(func, expr, inout fip_state, true);
                 return true;
             }
@@ -2433,14 +2435,13 @@ impl Fip {
                 );
                 return true;
             }
-            let callee_index = self.ast.fn_named(name);
-            if callee_index != NONE32 {
+            if let Option::Some(callee_index) = self.ast.fn_named(name) {
                 self.check_known_call(
                     func,
                     expr,
                     callee_index,
                     name,
-                    NONE32,
+                    Option::None,
                     inout fip_state,
                     in_tail,
                 );
@@ -2466,14 +2467,13 @@ impl Fip {
         if callee.kind == E_FIELD {
             let base_ty = self.expr_type(self.ast.expr(callee.a));
             let method = self.method_name(base_ty, callee.b);
-            let callee_index = self.ast.fn_named(method);
-            if callee_index != NONE32 {
+            if let Option::Some(callee_index) = self.ast.fn_named(method) {
                 self.check_known_call(
                     func,
                     expr,
                     callee_index,
                     method,
-                    callee.a,
+                    Option::Some(callee.a),
                     inout fip_state,
                     in_tail,
                 );
@@ -2507,9 +2507,10 @@ impl Fip {
                 "@fip function cannot declare the 'Alloc' effect",
             );
         }
-        if func.body == NONE32 {
-            return;
-        }
+        let body = match func.body {
+            Option::Some(body) => body,
+            Option::None => return,
+        };
         let mut fip_state = state_new(false);
         for i in 0..w(func.param_count) {
             let param = self.ast.param(add(w(func.param_start), i));
@@ -2520,7 +2521,7 @@ impl Fip {
                 );
             }
         }
-        self.check_expr(func, func.body, inout fip_state, true, true);
+        self.check_expr(func, body, inout fip_state, true, true);
         if !fip_state.diverged {
             self.report_slots(in fip_state);
             bound_names.clear();
@@ -2541,8 +2542,8 @@ impl Fip {
             self.paths.reset();
             if func.fip {
                 self.check_fip_fn(func);
-            } else if func.body != NONE32 {
-                self.check_non_fip(func.body);
+            } else if let Option::Some(body) = func.body {
+                self.check_non_fip(body);
             }
         }
     }
@@ -2566,4 +2567,22 @@ fn place_type(
         place_ty = field_step(inout types, in names, in world, place_ty, seg, is_index_step);
     }
     place_ty
+}
+
+// The answer of a `World` lookup that gives NONE64 for no entry.
+fn found(key: u64) -> Option[u64] {
+    if key == NONE64 {
+        Option::None
+    } else {
+        Option::Some(key)
+    }
+}
+
+// A type id, unless it is the one for no type.
+fn known(ty: u32) -> Option[u32] {
+    if ty == NONE32 {
+        Option::None
+    } else {
+        Option::Some(ty)
+    }
 }

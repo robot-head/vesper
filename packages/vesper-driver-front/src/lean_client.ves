@@ -1,0 +1,290 @@
+//! Lean reads the client's declarations and the definitions they use.
+//! A client of the Pulse effects does not need executable implementations
+//! of every transport, channel and clock in the imported packages.
+//! The driver checks the complete graph first, and the lowering types
+//! this projection again. No function body becomes an assumption.
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
+use @vesper/ast::{
+    Ast,
+    ImplNode,
+    ItemNode,
+    TYPE_NAMED,
+    adt_at,
+    effect_decl_at,
+    fn_node_at,
+    item_at,
+    list_at,
+    list_len,
+    none,
+    type_at,
+};
+use @vesper/ast::merge::{
+    ITEM_ADT,
+    ITEM_CONFORMANCE,
+    ITEM_CONSTANT,
+    ITEM_EFFECT,
+    ITEM_FUNCTION,
+    ITEM_IMPL,
+    ITEM_TRAIT,
+    reachable_module,
+};
+
+fn origin(in a: Ast, item: ItemNode) -> Option[u32] {
+    let id = widen_u64(item.node);
+    if item.kind == ITEM_FUNCTION {
+        return Option::Some(fn_node_at(in a, item.node).start);
+    }
+    if item.kind == ITEM_ADT {
+        return Option::Some(adt_at(in a, item.node).start);
+    }
+    if item.kind == ITEM_EFFECT {
+        return Option::Some(effect_decl_at(in a, item.node).start);
+    }
+    if item.kind == ITEM_IMPL {
+        let block = a.impls.at(id)?;
+        let methods = block.methods;
+        if list_len(in a, methods) == 0 {
+            return Option::None;
+        }
+        return Option::Some(fn_node_at(in a, list_at(in a, methods, 0)).start);
+    }
+    if item.kind == ITEM_CONSTANT {
+        let decl = a.constants.try_get(id)?;
+        return Option::Some(decl.start);
+    }
+    if item.kind == ITEM_TRAIT {
+        let decl = a.traits.at(id)?;
+        return Option::Some(decl.start);
+    }
+    if item.kind == ITEM_CONFORMANCE {
+        let decl = a.confs.at(id)?;
+        return Option::Some(decl.start);
+    }
+    Option::None
+}
+
+fn belongs(in ranges: Slice[(u64, u64)], start: u32) -> bool {
+    let at = widen_u64(start);
+    for range in ranges {
+        let (lo, hi) = range;
+        if at >= lo && at < hi {
+            return true;
+        }
+    }
+    false
+}
+
+// Name resolution qualifies each imported declaration before merging.
+// Only the spelling is shared between the two module interners.
+fn used(in a: Ast, in selected: Ast, symbol: u32) -> bool {
+    if symbol == none() {
+        return false;
+    }
+    let (lo, hi) = a.names.span(symbol_from_id(symbol));
+    selected.names.lookup(in a.names.text[lo..hi]).is_some()
+}
+
+// A direct call to Foo::make has a single qualified name in the AST.
+// A method call carries the short name, and the receiver type can enter
+// the selected module later through its producer's return type.
+const METHOD_SEPARATOR: Str = "::";
+
+fn uses_method(in a: Ast, in selected: Ast, receiver: u32, method: u32) -> bool {
+    let ty = type_at(in a, receiver);
+    if ty.kind != TYPE_NAMED || ty.a == none() || method == none() {
+        return false;
+    }
+    if used(in a, in selected, ty.a) && used(in a, in selected, method) {
+        return true;
+    }
+    let mut name = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(ty.a), inout name);
+    name.push_str(in METHOD_SEPARATOR);
+    let _ = a.names.resolve_into(symbol_from_id(method), inout name);
+    selected.names.lookup(in name.as_str()).is_some()
+}
+
+// Keep imported methods independently. Pulling every method of Pulse
+// into a call to with_scope would also retain its timers and channels.
+fn extend_impl(inout a: Ast, in selected: Ast, id: u32, methods: u32, kept: bool) -> bool {
+    let Option::Some(block) = a.impls.at(widen_u64(id)) else {
+        return false;
+    };
+    let before = if kept {
+        list_len(in a, block.methods)
+    } else {
+        0u64
+    };
+    let mark = a.list_mark();
+    for i in 0..list_len(in a, methods) {
+        let index = list_at(in a, methods, i);
+        if uses_method(in a, in selected, block.ty, fn_node_at(in a, index).name) {
+            a.list_word(index);
+        }
+    }
+    if a.list_mark() -% mark <= before {
+        a.list_spare.truncate(mark);
+        return false;
+    }
+    let updated = ImplNode { methods: a.finish_list(mark), ..block };
+    a.impls.set(idx_from_raw[ImplNode](id), updated)
+}
+
+fn mentioned(in a: Ast, in selected: Ast, item: ItemNode) -> bool {
+    let id = widen_u64(item.node);
+    if item.kind == ITEM_ADT {
+        return used(in a, in selected, adt_at(in a, item.node).name);
+    }
+    if item.kind == ITEM_FUNCTION {
+        return used(in a, in selected, fn_node_at(in a, item.node).name);
+    }
+    if item.kind == ITEM_EFFECT {
+        return used(in a, in selected, effect_decl_at(in a, item.node).name);
+    }
+    if item.kind == ITEM_CONSTANT {
+        if let Option::Some(c) = a.constants.try_get(id) {
+            return used(in a, in selected, c.name);
+        }
+    }
+    if item.kind == ITEM_TRAIT {
+        if let Option::Some(t) = a.traits.at(id) {
+            return used(in a, in selected, t.name);
+        }
+    }
+    if item.kind == ITEM_CONFORMANCE {
+        if let Option::Some(c) = a.confs.at(id) {
+            if let Option::Some(t) = a.trait_refs.at(widen_u64(c.trait_ref)) {
+                if used(in a, in selected, t.name) {
+                    return true;
+                }
+            }
+            if used(in a, in selected, c.model) {
+                return true;
+            }
+            for i in 0..list_len(in a, c.methods) {
+                let f = fn_node_at(in a, list_at(in a, c.methods, i));
+                if uses_method(in a, in selected, c.self_ty, f.name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Retain the original method list while growing the projection. A
+// receiver type and the call to one of its methods can arrive in
+// different iterations.
+copy struct Candidate {
+    id: u32,
+    methods: u32,
+    kept: bool,
+}
+
+// Keep every item of every root module, including private definitions.
+// Follow references until no more declarations enter the set. Rebuilding
+// in declaration order also drops unreachable expressions and types,
+// which the checker otherwise visits even for an unlinked item.
+pub fn client_module(
+    sink a: Ast,
+    scheduler: u32,
+    in ranges: Slice[(u64, u64)],
+    in public: Slice[u8],
+) -> Ast {
+    let mut items = ChunkSeq::with_capacity[Candidate](a.m_items.len());
+    let mut imported = false;
+    let mut roots: u64 = 0;
+    for i in 0..a.m_items.len() {
+        let item = item_at(in a, i);
+        let local = match origin(in a, item) {
+            Option::Some(at) => belongs(in ranges, at),
+            Option::None => true,
+        };
+        if local {
+            roots = roots +% 1;
+        } else if item.kind == ITEM_EFFECT && effect_decl_at(in a, item.node).name == scheduler {
+            imported = true;
+        }
+        let mut members = none();
+        if !local && item.kind == ITEM_IMPL {
+            if let Option::Some(block) = a.impls.at(widen_u64(item.node)) {
+                members = block.methods;
+            }
+        }
+        items.push(Candidate {
+            id: a.m_items.try_get(i).unwrap_or(none()),
+            methods: members,
+            kept: local,
+        });
+    }
+    if !imported || roots == 0 {
+        return a;
+    }
+    // Each bound records its declaration's owner. Copying bounds for
+    // unused declarations would pull those declarations back in through
+    // the rebuilt name table, including the channel implementation.
+    let all_bounds = replace(inout a.m_bounds, sink ChunkSeq::new[u32]());
+    for id in all_bounds.as_slice() {
+        let local = match a.bounds.at(widen_u64(id)) {
+            Option::Some(b) => belongs(in ranges, b.start),
+            Option::None => true,
+        };
+        if local {
+            a.m_bounds.push(id);
+        }
+    }
+    a.m_public.clear();
+    let mut start = 0u64;
+    for i in 0..public.len() {
+        if public.try_get(i) == Option::Some(0) {
+            if let Option::Some(id) = a.names.lookup_view(in public[start..i]) {
+                a.m_public.push(id.id());
+            }
+            start = i +% 1;
+        }
+    }
+    loop {
+        a.m_items.clear();
+        for item in items.as_slice() {
+            if item.kept {
+                a.m_items.push(item.id);
+            }
+        }
+        let selected = reachable_module(in a);
+        let before = a.m_bounds.len();
+        a.m_bounds.clear();
+        for id in all_bounds.as_slice() {
+            let include = match a.bounds.at(widen_u64(id)) {
+                Option::Some(b) => belongs(in ranges, b.start) || used(in a, in selected, b.owner),
+                Option::None => true,
+            };
+            if include {
+                a.m_bounds.push(id);
+            }
+        }
+        let mut changed = a.m_bounds.len() > before;
+        for i in 0..items.len() {
+            let Option::Some(entry) = items.try_get(i) else {
+                continue;
+            };
+            if entry.kept && entry.methods == none() {
+                continue;
+            }
+            if let Option::Some(item) = a.items.at(widen_u64(entry.id)) {
+                let added = if entry.methods == none() {
+                    mentioned(in a, in selected, item)
+                } else {
+                    extend_impl(inout a, in selected, item.node, entry.methods, entry.kept)
+                };
+                if added {
+                    let _ = items.try_set(i, Candidate { kept: true, ..entry });
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return selected;
+        }
+    }
+}

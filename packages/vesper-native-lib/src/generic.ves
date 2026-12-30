@@ -66,10 +66,9 @@ use @vesper/codegen-calls::instances::{
 use @vesper/codegen-scalar::{
     NESTED_CALLS_ENTRY,
     codegen_scalar_body_plan_bytes_with_homes,
-    codegen_scalar_body_plan_bytes_with_homes_given,
-    codegen_scalar_body_plan_prefix_why,
+    codegen_scalar_instance,
 };
-use @vesper/codegen-scalar::handlers::closure_graph_of;
+use @vesper/codegen-scalar::handlers::{HandlerBinding, closure_graph_of};
 use @vesper/codegen-scalar::refusals::{
     WHY_ENUM_FACTS,
     WHY_HEADER_HOIST,
@@ -633,7 +632,7 @@ pub fn instance_plans_parsed(
                         in work.given,
                     )
                 } else {
-                    let (bytes, row) = instance_input(
+                    instance_input(
                         inout scratch,
                         inout c,
                         in p,
@@ -647,8 +646,7 @@ pub fn instance_plans_parsed(
                         k,
                         in abis,
                         in work.given,
-                    );
-                    (bytes, mini_input_none(row))
+                    )
                 };
                 work.inputs.push(sink InstanceInput { bytes, from });
             }
@@ -742,24 +740,22 @@ fn plan_instance(in jobs: InstanceJobs, n: u64) -> PlannedInstance {
 }
 
 fn planned_instance(in jobs: InstanceJobs, in input: InstanceInput) -> PlannedInstance {
+    let (plans, whys, homes) = codegen_scalar_instance(
+        in input.bytes.as_slice(),
+        in jobs.foreign.as_slice(),
+        in jobs.given,
+        jobs.optimize,
+        in input.from.bindings.as_slice(),
+    );
     if !jobs.optimize {
-        let (plans, whys) = codegen_scalar_body_plan_prefix_why(
-            in input.bytes.as_slice(),
-            in jobs.foreign.as_slice(),
-        );
         return PlannedInstance {
             plans,
             whys,
-            homes: ChunkSeq::new[u64](),
+            homes,
             views: ChunkSeq::new[u64](),
             hoist: HOIST_NONE,
         };
     }
-    let (plans, whys, homes) = codegen_scalar_body_plan_bytes_with_homes_given(
-        in input.bytes.as_slice(),
-        in jobs.foreign.as_slice(),
-        in jobs.given,
-    );
     let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut hoist = HOIST_NONE;
     let row = input.from.row;
@@ -1515,7 +1511,7 @@ fn instance_input(
     k: Syms,
     in abis: Abis,
     in given: GivenNames,
-) -> (ChunkSeq[u8], u64) {
+) -> (ChunkSeq[u8], MiniInput) {
     let text = instance_name(in c, p.function(fi).name, in vars);
     let name = c.names.intern(in text.as_slice());
     let subst_vars = vars.vars();
@@ -1575,6 +1571,12 @@ fn instance_input(
     }
     let mut section: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bindings = ChunkSeq::new[HandlerBinding]();
+    handler_bindings(in p, in c.types, fi, row, in vars, inout bindings);
+    for q in 0..nested.len() {
+        let src = u64_of(in nested.as_slice(), q);
+        handler_bindings(in p, in c.types, src, add(inc(rows.len()), q), in vars, inout bindings);
+    }
     section.push(add(inc(rows.len()), nested.len()));
     for q in 0..rows.len() {
         if q == row {
@@ -1697,7 +1699,7 @@ fn instance_input(
     r#out.extend(in fixed_input.pool.as_slice());
     put_words_raw(inout r#out, in section);
     return_vector[u64](inout scratch.words, sink section);
-    (r#out, row)
+    (r#out, MiniInput { row, src: ChunkSeq::new[u64](), first: ChunkSeq::new[u64](), bindings })
 }
 
 struct InstanceStaticInput {
@@ -2520,11 +2522,41 @@ struct MiniInput {
     row: u64,
     src: ChunkSeq[u64],
     first: ChunkSeq[u64],
+    bindings: ChunkSeq[HandlerBinding],
 }
 
-// The input of an instance planned from its own graph, `row` of its program.
-fn mini_input_none(row: u64) -> MiniInput {
-    MiniInput { row, src: ChunkSeq::new[u64](), first: ChunkSeq::new[u64]() }
+// A handler head is recorded by name outside the graph's type words.
+// Keep the named bindings beside any graph that contains an installation.
+fn handler_bindings(
+    in p: Program,
+    in types: Types,
+    from: u64,
+    graph: u64,
+    in vars: IVars,
+    inout bindings: ChunkSeq[HandlerBinding],
+) {
+    if vars.len() == 0 {
+        return;
+    }
+    let f = p.function(from);
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            if p.inst(ii).op != Op::Handle {
+                continue;
+            }
+            for i in 0..vars.len() {
+                let node = types.node(vars.ty(i));
+                let argument = if node.kind == TyKind::Named && node.n == 0 {
+                    node.name
+                } else {
+                    NONE32
+                };
+                bindings.push(HandlerBinding { graph, parameter: vars.key(i), argument });
+            }
+            return;
+        }
+    }
 }
 
 // What `mini_input` adds to `c`: the substituted types of the program's
@@ -2582,6 +2614,7 @@ fn mini_input(
         insert_at(inout order, pos, g);
     }
     let mut row: u64 = 0;
+    let mut bindings = ChunkSeq::new[HandlerBinding]();
     let mut src: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut first: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut section: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
@@ -2594,7 +2627,9 @@ fn mini_input(
             row = q;
         }
         let from = u64_at(in m.src, g);
-        let vars = mini_ivars(in m, in c.names, g).vars();
+        let template = mini_ivars(in m, in c.names, g);
+        handler_bindings(in p, in c.types, from, q, in template, inout bindings);
+        let vars = template.vars();
         let renames = mini_renames(in m, g);
         put_graph(
             inout section,
@@ -2665,7 +2700,7 @@ fn mini_input(
     r#out.extend(in fixed_input.pool.as_slice());
     put_words_raw(inout r#out, in section);
     return_vector[u64](inout scratch.words, sink section);
-    (r#out, MiniInput { row, src, first })
+    (r#out, MiniInput { row, src, first, bindings })
 }
 
 // A byte of `seq` as a word.

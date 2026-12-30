@@ -76,7 +76,6 @@ const MAX_FRAME: u64 = 2032; // largest 16-aligned positive RV I-immediate
 const RV_FRAME_LIMIT: u64 = 0x7ffff000;
 const RV_UPPER_ROUND: u32 = 0x800;
 const MAX_SLOT_SHIFT: u32 = 4;
-const NO_ADDRESS: u64 = 0xffffffffffffffff;
 const FIRST_RESERVED: u64 = 251; // TrapCode::as_raw
 const SKIP_ONE: u64 = 2; // displacement in instructions
 const FIRST: u32 = 0;
@@ -393,7 +392,7 @@ struct Emitter {
     rv: bool,
     linux: bool,
     body: BareCode,
-    labels: ChunkSeq[u64],
+    labels: ChunkSeq[Option[u64]],
     jumps: ChunkSeq[Jump],
     slots: ChunkSeq[u64],
     // Each value's home number.
@@ -1223,9 +1222,6 @@ impl Emitter {
     }
 
     fn patch(inout self.{body.bytes, rv}, at: u64, destination: u64) -> bool {
-        if destination == NO_ADDRESS {
-            return false;
-        }
         let distance = if destination > at {
             destination -% at
         } else {
@@ -1250,9 +1246,6 @@ impl Emitter {
 
     // A two-instruction jump at `at` to `destination`, either way.
     fn patch_far(inout self.{body.bytes}, at: u64, destination: u64) -> bool {
-        if destination == NO_ADDRESS {
-            return false;
-        }
         let disp = n32(destination -% at);
         let upper = (disp +% RV_UPPER_ROUND) & ~RV_IMM_MASK;
         self.body.bytes.try_write_u32_le(at, Rv::AuipcT1 | upper)
@@ -2044,9 +2037,12 @@ impl Emitter {
         } else if r.cat == Cat::StackAddr
             || (self.rv && (r.cat == Cat::StackLoad || r.cat == Cat::StackStore))
         {
-            let at = self.slots.try_get(w(r.ent)).unwrap_or(NO_ADDRESS);
+            let at = match self.slots.try_get(w(r.ent)) {
+                Option::Some(at) => at,
+                Option::None => return false,
+            };
             let offset = at +% r.offset;
-            if at == NO_ADDRESS || offset < at || offset >= self.frame {
+            if offset < at || offset >= self.frame {
                 return false;
             }
             if r.cat == Cat::StackAddr {
@@ -2471,12 +2467,15 @@ impl Emitter {
 
     // `stack_load` and `stack_store` of a vector.
     fn vector_slot(inout self, in f: Func, r: InstData, value: u32, load: bool) -> bool {
-        let at = self.slots.try_get(w(r.ent)).unwrap_or(NO_ADDRESS);
+        let at = match self.slots.try_get(w(r.ent)) {
+            Option::Some(at) => at,
+            Option::None => return false,
+        };
         let size = match f.slots.try_get(w(r.ent)) {
             Option::Some(slot) => w(slot.size),
             Option::None => return false,
         };
-        if at == NO_ADDRESS || r.offset > size || (size -% r.offset) < VECTOR_BYTES {
+        if r.offset > size || (size -% r.offset) < VECTOR_BYTES {
             return false;
         }
         for word in 0..VECTOR_WORDS {
@@ -2830,7 +2829,7 @@ fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -
             relocations: ChunkSeq::new[u64](),
             traps: ChunkSeq::new[u64](),
         },
-        labels: ChunkSeq::new[u64](),
+        labels: ChunkSeq::new[Option[u64]](),
         jumps: ChunkSeq::new[Jump](),
         slots: ChunkSeq::new[u64](),
         homes: homes.slot,
@@ -2840,7 +2839,7 @@ fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -
         frame: 0,
         far,
     };
-    e.labels.resize(f.nblocks(), NO_ADDRESS);
+    e.labels.resize(f.nblocks(), Option::None);
     let mut params = 0;
     for b in 0..f.nblocks() {
         let n = f.nparams(n32(b));
@@ -2915,7 +2914,7 @@ fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -
     }
     let mut block = entry;
     while block != NONE {
-        e.labels[? w(block)] = e.body.bytes.len();
+        e.labels[? w(block)] = Option::Some(e.body.bytes.len());
         let mut i = f.first_inst(block);
         while i != NONE {
             if !e.instruction(in f, i) {
@@ -2944,14 +2943,20 @@ fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -
         guard let Option::Some(j) = e.jumps.try_get(n) else {
             return Option::None;
         };
-        let target_at = e.labels.try_get(w(j.block)).unwrap_or(NO_ADDRESS);
-        let patched = if far {
-            e.patch_far(j.at, target_at)
-        } else {
-            e.patch(j.at, target_at)
+        let target_at = match e.labels.try_get(w(j.block)) {
+            Option::Some(label) => label,
+            Option::None => Option::None,
+        };
+        let patched = match target_at {
+            Option::Some(to) => if far {
+                e.patch_far(j.at, to)
+            } else {
+                e.patch(j.at, to)
+            },
+            Option::None => false,
         };
         if !patched {
-            if !far && e.rv && target_at != NO_ADDRESS {
+            if !far && e.rv && target_at != Option::None {
                 return encode_function(in f, target, true, inout failure);
             }
             failure.detail.extend(in "scalar encoder: branch target out of range".as_bytes());

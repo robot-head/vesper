@@ -18,7 +18,13 @@ use @vesper/check-data::input::{
     read_ctx_given,
     read_view_spans,
 };
-use @vesper/check-data::names::{Names, SCOPE_FORK_BEGIN, SCOPE_FORK_END, SCOPE_FORK_MID};
+use @vesper/check-data::names::{
+    Names,
+    SCOPE_FORK_BEGIN,
+    SCOPE_FORK_END,
+    SCOPE_FORK_LOCAL,
+    SCOPE_FORK_MID,
+};
 use @vesper/check-data::types::{TyKind, Types, default_type};
 use @vesper/check-data::util::{
     add,
@@ -55,6 +61,7 @@ use self::blocks::block_layout;
 use self::body::{NO_LOCAL, fn_rows, inline_rows};
 use self::foreign::{ForeignFacts, read_foreign_facts};
 use self::handlers::{
+    HandlerBinding,
     HandlerFacts,
     nested_call_insts_with,
     read_handler_facts,
@@ -409,6 +416,7 @@ pub copy struct Ops {
     fail_raise: u32,
     // the marks around the arms of `Pulse::scope` (body.ves)
     fork_begin: u32,
+    fork_local: u32,
     fork_mid: u32,
     fork_end: u32,
     // the generated `Pinned[T]` and its `address` method (#5959)
@@ -654,6 +662,7 @@ fn ops_new(
         fail_: intern(inout names, in "Fail"),
         fail_raise: intern(inout names, in "Fail::raise"),
         fork_begin: intern(inout names, in SCOPE_FORK_BEGIN),
+        fork_local: intern(inout names, in SCOPE_FORK_LOCAL),
         fork_mid: intern(inout names, in SCOPE_FORK_MID),
         fork_end: intern(inout names, in SCOPE_FORK_END),
         pinned: intern(inout names, in "Pinned"),
@@ -893,6 +902,9 @@ pub struct Gen {
     // them for each literal planned, `CLOSURE_SCOPE_WORDS` words each.
     scope_fn: u64,
     scope_base: u64,
+    // The functions whose calls are being expanded, innermost last: each
+    // caller and the depth where it was entered (`bind_captured`).
+    callers: ChunkSeq[u64],
     closure_scopes: ChunkSeq[u64],
     // The foreign operations the program calls (#2751), from the facts
     // after the handler facts.
@@ -925,6 +937,7 @@ pub struct Gen {
     // closures and handlers. A declaration with unresolved bounds remains
     // unplannable.
     instantiated: ChunkSeq[u64],
+    inline_templates: ChunkSeq[self::body::InlineTemplate],
     // The names the argument patterns of the clause about to be planned bind:
     // parameters its graph takes rather than captures.
     clause_binds: ChunkSeq[u64],
@@ -1022,6 +1035,7 @@ pub struct Gen {
     session_active: bool,
     session_effects: ChunkSeq[u32],
     session_ops: ChunkSeq[self::body::SessionOpSpec],
+    session_callers: ChunkSeq[self::body::SessionFrame],
 }
 
 impl Gen {
@@ -1617,6 +1631,7 @@ fn read_gen_with_options(
             bindings: ChunkSeq::new[u64](),
             scope_fn: 0,
             scope_base: 0,
+            callers: ChunkSeq::new[u64](),
             closure_scopes: ChunkSeq::new[u64](),
             foreign,
             bound_cont: NO_LOCAL,
@@ -1628,6 +1643,7 @@ fn read_gen_with_options(
             looped_clauses: ChunkSeq::new[u64](),
             nested_depth: 0,
             instantiated: ChunkSeq::new[u64](),
+            inline_templates: ChunkSeq::new[self::body::InlineTemplate](),
             clause_binds: ChunkSeq::new[u64](),
             exit_owner: NONE32,
             exit_result: NONE32,
@@ -1660,6 +1676,7 @@ fn read_gen_with_options(
             session_active: false,
             session_effects: ChunkSeq::new[u32](),
             session_ops: ChunkSeq::new[self::body::SessionOpSpec](),
+            session_callers: ChunkSeq::new[self::body::SessionFrame](),
         },
         homes,
     )
@@ -1786,8 +1803,65 @@ pub fn codegen_scalar_body_plan_prefix_why(
 
 const SESSION_NONE: u64 = 18446744073709551615;
 
-// Plan a single Pulse/Source session entry function, inlining all effectful
-// callees whose effect rows mention a bound session effect or `Fail`.
+// A session emits its entire reachable call tree into a single entry.
+// Check it before the inline planner follows return values or counts
+// nested call sites. An uncalled recursive routine elsewhere in a
+// package must not restrict the entry.
+pub const SESSION_RECURSION: u64 = SESSION_NONE;
+enum SessionVisit: u64 {
+    New = 0,
+    Active = 1,
+    Finished = 2,
+}
+
+fn session_cycle(inout codegen: Gen, entry: u64) -> bool {
+    let mut stack = codegen.take_words();
+    let mut state = codegen.take_words();
+    let count = codegen.program.fn_count();
+    let unbound: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..count {
+        state.push(SessionVisit::New);
+    }
+    stack.push(entry);
+    let mut cycle = false;
+    while let Option::Some(item) = stack.pop() {
+        // An exit marker is the function index offset by the table size.
+        if item >= count {
+            let _ = state.try_set(item -% count, SessionVisit::Finished);
+            continue;
+        }
+        let visit = u64_at(in state, item);
+        if visit == SessionVisit::Finished {
+            continue;
+        }
+        if visit == SessionVisit::Active {
+            cycle = true;
+            break;
+        }
+        let _ = state.try_set(item, SessionVisit::Active);
+        stack.push(add(item, count));
+        let mut graphs = codegen.nested_graphs_of(item);
+        graphs.push(item);
+        for graph in graphs {
+            let f = codegen.program.function(graph);
+            for bi in 0..f.bc {
+                let block = codegen.program.block(add(f.b0, bi));
+                for ii in 0..block.ic {
+                    let callee = codegen.inline_site(graph, add(block.i0, ii), in unbound);
+                    if callee < count {
+                        stack.push(callee);
+                    }
+                }
+            }
+        }
+    }
+    codegen.recycle_words(sink stack);
+    codegen.recycle_words(sink state);
+    cycle
+}
+
+// A Pulse/Source executable declares a single entry with no separate
+// callee table. Inline ordinary helpers as well as bound operations.
 pub fn codegen_scalar_session_plan(
     in bytes: Slice[u8],
     in foreign: Slice[u8],
@@ -1816,8 +1890,18 @@ pub fn codegen_scalar_session_plan(
         if f.name == entry_sym {
             entry_fi = fi;
         } else {
-            // Inline any non-entry function whose effect row mentions a bound
-            // session effect or `Fail`.
+            // Preserve already-recorded closure capture counts and the
+            // handler and function-parameter entries in the same table.
+            // The ownership and atomic preludes use recursive stubs for
+            // operations implemented by the backend. Following their
+            // return values as inline graphs never reaches a definition.
+            if f.bc == 0
+                || codegen.inline_callee(f.name) != SESSION_NONE
+                || get(in codegen.tables.atomic_ops, f.name) != 0
+                || get(in codegen.tables.shared_ops, f.name) != 0
+            {
+                continue;
+            }
             let n = codegen.program.op(f.ha);
             let mut at = inc(f.ha);
             for k in 0..n {
@@ -1825,7 +1909,7 @@ pub fn codegen_scalar_session_plan(
             }
             let eff_ty = n32(codegen.program.op(inc(at)));
             let row = codegen.ctx.types.row(codegen.ctx.types.node(eff_ty).r2);
-            let mut inline_it = false;
+            let mut inline_it = row.n == 0;
             for k in 0..widen_u64(row.n) {
                 let eff = codegen.ctx.types.effect_at(add(widen_u64(row.a), k));
                 if codegen.is_session_effect(eff.name)
@@ -1843,6 +1927,9 @@ pub fn codegen_scalar_session_plan(
     let mut words = ChunkSeq::new[u64]();
     if entry_fi == SESSION_NONE {
         return (false, words, WHY_NONE);
+    }
+    if session_cycle(inout codegen, entry_fi) {
+        return (false, words, SESSION_RECURSION);
     }
     for fi in 0..count {
         codegen.plan_from.push(codegen.plan.len());
@@ -1899,6 +1986,26 @@ pub fn codegen_scalar_body_plan_bytes_with_homes_given(
         true,
         in given,
     );
+    let (plans, whys) = finish_body_plans(sink codegen);
+    (plans, whys, homes)
+}
+
+// Restore each closed handler head after resolving its declaration from
+// the pool and before collecting any nested calls.
+pub fn codegen_scalar_instance(
+    in bytes: Slice[u8],
+    in foreign: Slice[u8],
+    in given: GivenNames,
+    optimize: bool,
+    in bindings: Slice[HandlerBinding],
+) -> (ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64]) {
+    let (initial, homes) = if optimize {
+        read_gen_with_options(in bytes, BodyFacts::Plan, in foreign, true, true, in given)
+    } else {
+        (read_gen_with(in bytes, BodyFacts::Calls, in foreign), ChunkSeq::new[u64]())
+    };
+    let mut codegen = initial;
+    codegen.handlers.specialize(in codegen.ctx, in bindings);
     let (plans, whys) = finish_body_plans(sink codegen);
     (plans, whys, homes)
 }
