@@ -126,6 +126,15 @@ const SECOND_CLASS_VIEW: Str = "E1521";
 const CHECKED: Str = "checked ";
 const NO_CODE: Str = "";
 
+struct Case {
+    name: Str,
+    // The source is `declarations`, then `consumer`.
+    declarations: Str,
+    consumer: Str,
+    // The diagnostic `check` reports, or `NO_CODE` for a program it passes.
+    code: Str,
+}
+
 fn under(in directory: Str, in relative: Str) -> String {
     join3(in directory, in "/", in relative)
 }
@@ -196,32 +205,6 @@ fn check(inout context: Context, in directory: Str, in target: Str, in code: Str
     }
 }
 
-// `vesper emit` of a package the typer answers for has no output to give, so it
-// fails.
-fn refused_emit(inout context: Context, in directory: Str, in target: Str)
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let mut args = ChunkSeq::new[String]();
-    args.push(owned(in "emit"));
-    args.push(owned(in target));
-    args.push(owned(in "--emit"));
-    args.push(owned(in "hir"));
-    match spawn(
-        in context.vesper.as_str(),
-        in directory,
-        in context.scratch.as_str(),
-        in args,
-        in ChunkSeq::new[String](),
-    ) {
-        Option::Some(answer) => {
-            if answer.code == 0 {
-                problem(inout context, in join(in "emit passed for ", in target).as_str());
-            }
-        },
-        Option::None =>
-            problem(inout context, in join(in "cannot run `vesper emit` on ", in target).as_str()),
-    }
-}
-
 // `vesper check` of the package made of `declarations` then `consumer`
 // answers `code`.
 fn packaged(
@@ -237,21 +220,6 @@ fn packaged(
     check(inout context, in directory, in package.as_str(), in code);
 }
 
-// `vesper check` of the source file made of `declarations` then `consumer`
-// answers `code`.
-fn filed(
-    inout context: Context,
-    in directory: Str,
-    in name: Str,
-    in declarations: Str,
-    in consumer: Str,
-    in code: Str,
-) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let source = join(in declarations, in consumer);
-    let file = file_of(in directory, in name, in source.as_str());
-    check(inout context, in directory, in file.as_str(), in code);
-}
-
 // The same program answers `code` as a package and as a source file.
 fn both_forms(
     inout context: Context,
@@ -262,7 +230,9 @@ fn both_forms(
     in code: Str,
 ) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     packaged(inout context, in directory, in name, in declarations, in consumer, in code);
-    filed(inout context, in directory, in name, in declarations, in consumer, in code);
+    let source = join(in declarations, in consumer);
+    let file = file_of(in directory, in name, in source.as_str());
+    check(inout context, in directory, in file.as_str(), in code);
 }
 
 // Generators whose moves the check proves on their plain form, each a single
@@ -271,30 +241,32 @@ pub fn check_generator_moves(inout context: Context)
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
     create_dir_all(in directory.as_str());
-    filed(
-        inout context,
-        in directory.as_str(),
-        in "read_after_moving_arm",
-        in GENERATOR_VALUES,
-        in READ_AFTER_MOVING_ARM,
-        in LINEAR_REUSED,
-    );
-    filed(
-        inout context,
-        in directory.as_str(),
-        in "move_each_round",
-        in GENERATOR_VALUES,
-        in MOVE_EACH_ROUND,
-        in MOVED_IN_LOOP,
-    );
-    filed(
-        inout context,
-        in directory.as_str(),
-        in "read_in_other_arm",
-        in GENERATOR_VALUES,
-        in READ_IN_OTHER_ARM,
-        in NO_CODE,
-    );
+    let mut cases = ChunkSeq::new[Case]();
+    cases.push(Case {
+        name: "read_after_moving_arm",
+        declarations: GENERATOR_VALUES,
+        consumer: READ_AFTER_MOVING_ARM,
+        code: LINEAR_REUSED,
+    });
+    cases.push(Case {
+        name: "move_each_round",
+        declarations: GENERATOR_VALUES,
+        consumer: MOVE_EACH_ROUND,
+        code: MOVED_IN_LOOP,
+    });
+    cases.push(Case {
+        name: "read_in_other_arm",
+        declarations: GENERATOR_VALUES,
+        consumer: READ_IN_OTHER_ARM,
+        code: NO_CODE,
+    });
+    for i in 0..cases.len() {
+        if let Option::Some(case) = cases.try_get(i) {
+            let source = join(in case.declarations, in case.consumer);
+            let file = file_of(in directory.as_str(), in case.name, in source.as_str());
+            check(inout context, in directory.as_str(), in file.as_str(), in case.code);
+        }
+    }
 }
 
 pub fn check_package_generators(inout context: Context)
@@ -309,8 +281,6 @@ pub fn check_package_generators(inout context: Context)
         in CONSUME,
         in NO_CODE,
     );
-    let borrowed = under(in directory.as_str(), in "borrowed");
-    refused_emit(inout context, in directory.as_str(), in borrowed.as_str());
     both_forms(
         inout context,
         in directory.as_str(),
@@ -518,150 +488,110 @@ pub fn check_package_writes(inout context: Context)
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
     create_dir_all(in directory.as_str());
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-push-on-let",
-        in RECORDS,
-        in WRITE_PUSH_ON_LET,
-        in IMMUTABLE_BINDING,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-method-on-let",
-        in RECORDS,
-        in WRITE_METHOD_ON_LET,
-        in IMMUTABLE_BINDING,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-view-of-let-array",
-        in RECORDS,
-        in WRITE_VIEW_OF_LET_ARRAY,
-        in IMMUTABLE_BINDING,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-view-of-in-sequence",
-        in RECORDS,
-        in WRITE_VIEW_OF_IN_SEQUENCE,
-        in IMMUTABLE_BINDING,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-temporary-view",
-        in RECORDS,
-        in WRITE_TEMPORARY_VIEW,
-        in SECOND_CLASS_VIEW,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-loop-element-field",
-        in RECORDS,
-        in WRITE_LOOP_ELEMENT_FIELD,
-        in SHARED_WRITE,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-loop-element-inout",
-        in RECORDS,
-        in WRITE_LOOP_ELEMENT_INOUT,
-        in SHARED_WRITE,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "move-loop-element-destructured",
-        in RECORDS,
-        in MOVE_LOOP_ELEMENT_DESTRUCTURED,
-        in MOVE_OF_BORROWED,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "move-loop-element-uncalled",
-        in RECORDS,
-        in MOVE_LOOP_ELEMENT_UNCALLED,
-        in MOVE_OF_BORROWED,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-loaned-in-argument",
-        in RECORDS,
-        in WRITE_LOANED_IN_ARGUMENT,
-        in BORROWED_SOURCE_CHANGED,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "move-twice-in-generator",
-        in RECORDS,
-        in MOVE_TWICE_IN_GENERATOR,
-        in LINEAR_REUSED,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "move-parameter-twice-in-generator",
-        in RECORDS,
-        in MOVE_PARAMETER_TWICE_IN_GENERATOR,
-        in LINEAR_REUSED,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "move-loop-element-if-result",
-        in RECORDS,
-        in MOVE_LOOP_ELEMENT_IF_RESULT,
-        in MOVE_OF_BORROWED,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "move-loop-element-match-result",
-        in RECORDS,
-        in MOVE_LOOP_ELEMENT_MATCH_RESULT,
-        in MOVE_OF_BORROWED,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "view-in-struct-field",
-        in RECORDS,
-        in VIEW_IN_STRUCT_FIELD,
-        in SECOND_CLASS_STORE,
-    );
-    packaged(
-        inout context,
-        in directory.as_str(),
-        in "write-owned-places",
-        in RECORDS,
-        in WRITE_OWNED_PLACES,
-        in NO_CODE,
-    );
-}
-
-// `vesper check` of the package with the manifest `manifest_text`, whose source is
-// `declarations` then `consumer`, answers `code`.
-fn branded(
-    inout context: Context,
-    in directory: Str,
-    in manifest_text: Str,
-    in name: Str,
-    in declarations: Str,
-    in consumer: Str,
-    in code: Str,
-) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let source = join(in declarations, in consumer);
-    let package = package_with(in directory, in name, in manifest_text, in source.as_str());
-    check(inout context, in directory, in package.as_str(), in code);
+    let mut cases = ChunkSeq::new[Case]();
+    cases.push(Case {
+        name: "write-push-on-let",
+        declarations: RECORDS,
+        consumer: WRITE_PUSH_ON_LET,
+        code: IMMUTABLE_BINDING,
+    });
+    cases.push(Case {
+        name: "write-method-on-let",
+        declarations: RECORDS,
+        consumer: WRITE_METHOD_ON_LET,
+        code: IMMUTABLE_BINDING,
+    });
+    cases.push(Case {
+        name: "write-view-of-let-array",
+        declarations: RECORDS,
+        consumer: WRITE_VIEW_OF_LET_ARRAY,
+        code: IMMUTABLE_BINDING,
+    });
+    cases.push(Case {
+        name: "write-view-of-in-sequence",
+        declarations: RECORDS,
+        consumer: WRITE_VIEW_OF_IN_SEQUENCE,
+        code: IMMUTABLE_BINDING,
+    });
+    cases.push(Case {
+        name: "write-temporary-view",
+        declarations: RECORDS,
+        consumer: WRITE_TEMPORARY_VIEW,
+        code: SECOND_CLASS_VIEW,
+    });
+    cases.push(Case {
+        name: "write-loop-element-field",
+        declarations: RECORDS,
+        consumer: WRITE_LOOP_ELEMENT_FIELD,
+        code: SHARED_WRITE,
+    });
+    cases.push(Case {
+        name: "write-loop-element-inout",
+        declarations: RECORDS,
+        consumer: WRITE_LOOP_ELEMENT_INOUT,
+        code: SHARED_WRITE,
+    });
+    cases.push(Case {
+        name: "move-loop-element-destructured",
+        declarations: RECORDS,
+        consumer: MOVE_LOOP_ELEMENT_DESTRUCTURED,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "move-loop-element-uncalled",
+        declarations: RECORDS,
+        consumer: MOVE_LOOP_ELEMENT_UNCALLED,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "write-loaned-in-argument",
+        declarations: RECORDS,
+        consumer: WRITE_LOANED_IN_ARGUMENT,
+        code: BORROWED_SOURCE_CHANGED,
+    });
+    cases.push(Case {
+        name: "move-twice-in-generator",
+        declarations: RECORDS,
+        consumer: MOVE_TWICE_IN_GENERATOR,
+        code: LINEAR_REUSED,
+    });
+    cases.push(Case {
+        name: "move-parameter-twice-in-generator",
+        declarations: RECORDS,
+        consumer: MOVE_PARAMETER_TWICE_IN_GENERATOR,
+        code: LINEAR_REUSED,
+    });
+    cases.push(Case {
+        name: "move-loop-element-if-result",
+        declarations: RECORDS,
+        consumer: MOVE_LOOP_ELEMENT_IF_RESULT,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "move-loop-element-match-result",
+        declarations: RECORDS,
+        consumer: MOVE_LOOP_ELEMENT_MATCH_RESULT,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "view-in-struct-field",
+        declarations: RECORDS,
+        consumer: VIEW_IN_STRUCT_FIELD,
+        code: SECOND_CLASS_STORE,
+    });
+    cases.push(Case {
+        name: "write-owned-places",
+        declarations: RECORDS,
+        consumer: WRITE_OWNED_PLACES,
+        code: NO_CODE,
+    });
+    for i in 0..cases.len() {
+        if let Option::Some(case) = cases.try_get(i) {
+            let source = join(in case.declarations, in case.consumer);
+            let package = package_of(in directory.as_str(), in case.name, in source.as_str());
+            check(inout context, in directory.as_str(), in package.as_str(), in case.code);
+        }
+    }
 }
 
 pub fn check_package_brands(inout context: Context)
@@ -670,211 +600,155 @@ pub fn check_package_brands(inout context: Context)
     create_dir_all(in directory.as_str());
     let dependency = join3(in BRAND_DEPENDENCY, in context.repo.as_str(), in BRAND_DEPENDENCY_END);
     let manifest = join(in CHECK_MANIFEST, in dependency.as_str());
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-argument",
-        in TREES,
-        in TREE_ARGUMENT,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-result",
-        in TREES,
-        in TREE_RESULT,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-insert",
-        in TREES,
-        in TREE_INSERT,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-consistent",
-        in TREES,
-        in TREE_CONSISTENT,
-        in NO_CODE,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-table",
-        in TABLES,
-        in TABLE_LOOKUP,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-table-consistent",
-        in TABLES,
-        in TABLE_CONSISTENT,
-        in NO_CODE,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-generic",
-        in TREES,
-        in TREE_GENERIC,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-handler",
-        in TREES,
-        in TREE_HANDLER,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-neutral",
-        in TREES,
-        in TREE_NEUTRAL,
-        in NO_CODE,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-positional",
-        in TABLES,
-        in TABLE_POSITIONAL,
-        in NO_CODE,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-loop",
-        in TREES,
-        in TREE_LOOP,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-method",
-        in TREES,
-        in TREE_METHOD,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-associated",
-        in TREES,
-        in TREE_ASSOCIATED,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-closure",
-        in TREES,
-        in TREE_CLOSURE,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-closure-argument",
-        in TREES,
-        in TREE_CLOSURE_ARGUMENT,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-closure-neutral",
-        in TREES,
-        in TREE_CLOSURE_NEUTRAL,
-        in NO_CODE,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-closure-capture",
-        in TREES,
-        in TREE_CLOSURE_CAPTURE,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-function-value",
-        in TREES,
-        in TREE_FUNCTION_VALUE,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-function-neutral",
-        in TREES,
-        in TREE_FUNCTION_NEUTRAL,
-        in NO_CODE,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-function-reassigned",
-        in TREES,
-        in TREE_FUNCTION_REASSIGNED,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-handled",
-        in TREES,
-        in TREE_HANDLED,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-swap",
-        in TREES,
-        in TREE_SWAP,
-        in TYPE_MISMATCH,
-    );
-    branded(
-        inout context,
-        in directory.as_str(),
-        in manifest.as_str(),
-        in "brand-replace",
-        in TREES,
-        in TREE_REPLACE,
-        in TYPE_MISMATCH,
-    );
+    let mut cases = ChunkSeq::new[Case]();
+    cases.push(Case {
+        name: "brand-argument",
+        declarations: TREES,
+        consumer: TREE_ARGUMENT,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-result",
+        declarations: TREES,
+        consumer: TREE_RESULT,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-insert",
+        declarations: TREES,
+        consumer: TREE_INSERT,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-consistent",
+        declarations: TREES,
+        consumer: TREE_CONSISTENT,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-table",
+        declarations: TABLES,
+        consumer: TABLE_LOOKUP,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-table-consistent",
+        declarations: TABLES,
+        consumer: TABLE_CONSISTENT,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-generic",
+        declarations: TREES,
+        consumer: TREE_GENERIC,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-handler",
+        declarations: TREES,
+        consumer: TREE_HANDLER,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-neutral",
+        declarations: TREES,
+        consumer: TREE_NEUTRAL,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-positional",
+        declarations: TABLES,
+        consumer: TABLE_POSITIONAL,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-loop",
+        declarations: TREES,
+        consumer: TREE_LOOP,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-method",
+        declarations: TREES,
+        consumer: TREE_METHOD,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-associated",
+        declarations: TREES,
+        consumer: TREE_ASSOCIATED,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-closure",
+        declarations: TREES,
+        consumer: TREE_CLOSURE,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-closure-argument",
+        declarations: TREES,
+        consumer: TREE_CLOSURE_ARGUMENT,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-closure-neutral",
+        declarations: TREES,
+        consumer: TREE_CLOSURE_NEUTRAL,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-closure-capture",
+        declarations: TREES,
+        consumer: TREE_CLOSURE_CAPTURE,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-function-value",
+        declarations: TREES,
+        consumer: TREE_FUNCTION_VALUE,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-function-neutral",
+        declarations: TREES,
+        consumer: TREE_FUNCTION_NEUTRAL,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-function-reassigned",
+        declarations: TREES,
+        consumer: TREE_FUNCTION_REASSIGNED,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-handled",
+        declarations: TREES,
+        consumer: TREE_HANDLED,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-swap",
+        declarations: TREES,
+        consumer: TREE_SWAP,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-replace",
+        declarations: TREES,
+        consumer: TREE_REPLACE,
+        code: TYPE_MISMATCH,
+    });
+    for i in 0..cases.len() {
+        if let Option::Some(case) = cases.try_get(i) {
+            let source = join(in case.declarations, in case.consumer);
+            let package = package_with(
+                in directory.as_str(),
+                in case.name,
+                in manifest.as_str(),
+                in source.as_str(),
+            );
+            check(inout context, in directory.as_str(), in package.as_str(), in case.code);
+        }
+    }
 }
