@@ -1,13 +1,13 @@
 // @vesper-std/graph::dom: immediate dominators (Cooper, Harvey and Kennedy,
 // "A Simple, Fast Dominance Algorithm", 2001).
-use self::{Graph, GraphIndex};
+use self::Graph;
 use self::reach::reverse_postorder;
-use self::util::{filled32, get32};
+use self::util::{filled32, filled_ids, get32, id_at};
 
 // The dominator tree of the nodes reachable from a root.
 pub struct Dominators {
     root: u32,
-    idom: ChunkSeq[u32],
+    idom: ChunkSeq[Option[u32]],
 }
 
 impl Dominators {
@@ -15,17 +15,16 @@ impl Dominators {
         self.root
     }
 
-    // The immediate dominator of `v`: `v` itself for the root, `none()` for
+    // The immediate dominator of `v`: `v` itself for the root, `None` for
     // a node the root does not reach.
-    pub fn idom(in self, v: u32) -> u32 {
-        get32(in self.idom.as_slice(), widen_u64(v), GraphIndex::Missing)
+    pub fn idom(in self, v: u32) -> Option[u32] {
+        id_at(in self.idom.as_slice(), widen_u64(v))
     }
 
     // Whether `a` dominates `b` (every node the root reaches dominates
     // itself).
     pub fn dominates(in self, a: u32, b: u32) -> bool {
-        let unreached: u32 = GraphIndex::Missing;
-        if self.idom(a) == unreached || self.idom(b) == unreached {
+        if self.idom(a) == Option::None || self.idom(b) == Option::None {
             false
         } else {
             let mut cur = b;
@@ -36,7 +35,7 @@ impl Dominators {
                 if cur == self.root {
                     break false;
                 }
-                cur = self.idom(cur);
+                cur = self.idom(cur).unwrap_or(self.root);
             }
         }
     }
@@ -46,8 +45,7 @@ impl Dominators {
 // over reverse postorder until no `idom` changes.
 pub fn dominators(in g: Graph, root: u32) -> Dominators {
     let n = g.node_count();
-    let unreached: u32 = GraphIndex::Missing;
-    let mut idom = filled32(n, unreached);
+    let mut idom = filled_ids(n);
     let rpo = reverse_postorder(in g, root);
     let count = rpo.len();
     if count > 0 {
@@ -57,7 +55,7 @@ pub fn dominators(in g: Graph, root: u32) -> Dominators {
             let v = get32(in rpo.as_slice(), i, 0);
             po.try_set(widen_u64(v), wrapping_u32((count -% 1) -% i));
         }
-        idom.try_set(widen_u64(root), root);
+        idom.try_set(widen_u64(root), Option::Some(root));
         loop {
             let mut changed = false;
             // Every node but the root (`rpo[0]`), in reverse postorder.
@@ -65,19 +63,25 @@ pub fn dominators(in g: Graph, root: u32) -> Dominators {
                 let b = get32(in rpo.as_slice(), k, 0);
                 // Intersect the dominators of the predecessors processed so far.
                 let (lo, hi) = g.pred_range(b);
-                let mut new_idom = unreached;
+                let mut new_idom: Option[u32] = Option::None;
                 for e in lo..hi {
-                    let p = g.pred_edge(e);
-                    if get32(in idom.as_slice(), widen_u64(p), unreached) != unreached {
-                        new_idom = if new_idom == unreached {
-                            p
-                        } else {
-                            intersect(in idom.as_slice(), in po.as_slice(), root, p, new_idom)
-                        };
+                    if let Option::Some(p) = g.pred_edge(e) {
+                        if id_at(in idom.as_slice(), widen_u64(p)) != Option::None {
+                            new_idom = match new_idom {
+                                Option::None => Option::Some(p),
+                                Option::Some(other) => Option::Some(intersect(
+                                    in idom.as_slice(),
+                                    in po.as_slice(),
+                                    root,
+                                    p,
+                                    other,
+                                )),
+                            };
+                        }
                     }
                 }
                 let bk = widen_u64(b);
-                if get32(in idom.as_slice(), bk, unreached) != new_idom {
+                if id_at(in idom.as_slice(), bk) != new_idom {
                     idom.try_set(bk, new_idom);
                     changed = true;
                 }
@@ -92,7 +96,7 @@ pub fn dominators(in g: Graph, root: u32) -> Dominators {
 
 // The nearest common dominator of `a` and `b` in the partial tree `idom`:
 // walk the finger with the lower postorder number up until they meet.
-fn intersect(in idom: Slice[u32], in po: Slice[u32], root: u32, a: u32, b: u32) -> u32 {
+fn intersect(in idom: Slice[Option[u32]], in po: Slice[u32], root: u32, a: u32, b: u32) -> u32 {
     let mut finger_a = a;
     let mut finger_b = b;
     loop {
@@ -103,13 +107,13 @@ fn intersect(in idom: Slice[u32], in po: Slice[u32], root: u32, a: u32, b: u32) 
             if get32(in po, widen_u64(finger_a), 0) >= get32(in po, widen_u64(finger_b), 0) {
                 break;
             }
-            finger_a = get32(in idom, widen_u64(finger_a), root);
+            finger_a = id_at(in idom, widen_u64(finger_a)).unwrap_or(root);
         }
         loop {
             if get32(in po, widen_u64(finger_b), 0) >= get32(in po, widen_u64(finger_a), 0) {
                 break;
             }
-            finger_b = get32(in idom, widen_u64(finger_b), root);
+            finger_b = id_at(in idom, widen_u64(finger_b)).unwrap_or(root);
         }
     }
 }
@@ -139,18 +143,18 @@ test {
             builder.add_edge(1, 2);
         }
         let graph = builder.build();
-        dominators(in graph, root).idom(node) == immediate
+        dominators(in graph, root).idom(node) == Option::Some(immediate)
     }
 
     // @case root(0, 0, 0, 0, true)
     // @case diamond_join(0, 3, 0, 1, false)
     // @case chain_after_join(0, 4, 3, 3, true)
     // @case reached_self(0, 2, 0, 2, true)
-    // @case unreachable(0, 5, 4294967295, 0, false)
+    // @case unreachable(0, 5, 6, 0, false)
     // @case different_root(1, 3, 1, 1, true)
     // @case back_edge(2, 1, 3, 3, true)
-    // @case invalid_root(6, 0, 4294967295, 0, false)
-    // @case invalid_node(0, 6, 4294967295, 0, false)
+    // @case invalid_root(6, 0, 6, 0, false)
+    // @case invalid_node(0, 6, 6, 0, false)
     fn test_dominators(
         root: u32,
         node: u32,
@@ -167,8 +171,14 @@ test {
         builder.add_edge(3, 1);
         let graph = builder.build();
         let result = dominators(in graph, root);
+        // An `immediate` of 6, past the last node, expects no dominator.
+        let expected_idom = if immediate == 6 {
+            Option::None
+        } else {
+            Option::Some(immediate)
+        };
         result.root() == root
-            && result.idom(node) == immediate
+            && result.idom(node) == expected_idom
             && result.dominates(candidate, node) == expected
     }
 }

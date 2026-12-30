@@ -138,7 +138,8 @@ use self::sys::os::{
 
 pub capability HostProcess = Ffi[StdProcess];
 
-const NO_PIPE_FD: i32 = -1;
+@allow(adhoc_sentinel_protocol, reason = "the descriptor poll ignores and close refuses")
+const CLOSED_FD: i32 = -1;
 const FIRST_PRIVATE_FD: i32 = 3;
 const PIPE_FD_BITS: u32 = 32;
 const PIPE_FD_MASK: u64 = 0xffffffff;
@@ -804,15 +805,15 @@ fn stream(
     fa: u64,
     fd: i32,
     mode: u32,
-    redirect: i32,
+    redirect: Option[i32],
     in destination: Str,
 ) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
-    if redirect != NO_PIPE_FD {
-        let error = dup_stream(fa, redirect, fd);
+    if let Option::Some(source) = redirect {
+        let error = dup_stream(fa, source, fd);
         if error != 0 {
             return Result::Err(error);
         }
-        return Result::Ok((NO_PIPE_FD, NO_PIPE_FD));
+        return Result::Ok((CLOSED_FD, CLOSED_FD));
     }
     if destination.is_empty() && mode == capture() && fd != 0 {
         let (rd, wr) = match pipe() {
@@ -843,7 +844,7 @@ fn stream(
             return Result::Err(error);
         }
     }
-    Result::Ok((NO_PIPE_FD, NO_PIPE_FD))
+    Result::Ok((CLOSED_FD, CLOSED_FD))
 }
 
 fn input_stream(fa: u64) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
@@ -880,7 +881,7 @@ fn input_stream(fa: u64) -> Result[(i32, i32), u32] eff [Ffi[StdProcess]] {
 
 // Start the command. The command is consumed either way.
 pub fn spawn(sink c: ProcCommand) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
-    spawn_redirected(sink c, NO_PIPE_FD, NO_PIPE_FD, in "")
+    spawn_redirected(sink c, Option::None, Option::None, in "")
 }
 
 // Direct stdout to an existing output device or file without creating or
@@ -891,14 +892,14 @@ pub fn spawn_stdout_to(sink c: ProcCommand, in destination: Str) -> Result[ProcC
         discard(sink c);
         return Result::Err(io_kind(invalid_input()));
     }
-    spawn_redirected(sink c, NO_PIPE_FD, NO_PIPE_FD, in destination)
+    spawn_redirected(sink c, Option::None, Option::None, in destination)
 }
 
 // The redirect descriptors remain owned by the caller on every path.
 fn spawn_redirected(
     sink c: ProcCommand,
-    stdin_fd: i32,
-    stdout_fd: i32,
+    stdin_fd: Option[i32],
+    stdout_fd: Option[i32],
     in destination: Str,
 ) -> Result[ProcChild, IoError] eff [Ffi[StdProcess]] {
     if c.nul {
@@ -937,7 +938,7 @@ fn spawn_redirected(
     let _ = posix_spawnattr_setflags(inout attr, flags);
     let mut failed: u32 = if fa == 0 { 12 } else { 0 };
     let (input_read, input_write) = if failed != 0 {
-        (-1, -1)
+        (CLOSED_FD, CLOSED_FD)
     } else {
         let input = if c.stdin == INPUT_SOCKET_MODE {
             input_stream(fa)
@@ -948,29 +949,29 @@ fn spawn_redirected(
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
-                (-1, -1)
+                (CLOSED_FD, CLOSED_FD)
             },
         }
     };
     let (out_rd, out_wr) = if failed != 0 {
-        (-1, -1)
+        (CLOSED_FD, CLOSED_FD)
     } else {
         match stream(fa, wrapping_i32(stdout_stream()), c.stdout, stdout_fd, in destination) {
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
-                (-1, -1)
+                (CLOSED_FD, CLOSED_FD)
             },
         }
     };
     let (err_rd, err_wr) = if failed != 0 {
-        (-1, -1)
+        (CLOSED_FD, CLOSED_FD)
     } else {
-        match stream(fa, wrapping_i32(stderr_stream()), c.stderr, NO_PIPE_FD, in "") {
+        match stream(fa, wrapping_i32(stderr_stream()), c.stderr, Option::None, in "") {
             Result::Ok(p) => p,
             Result::Err(e) => {
                 failed = e;
-                (-1, -1)
+                (CLOSED_FD, CLOSED_FD)
             },
         }
     };
@@ -1059,6 +1060,7 @@ fn spawn_redirected(
 // ---------------------------------------------------------------------------
 // Waiting.
 
+@allow(adhoc_sentinel_protocol, reason = "read(2)'s own failure value, passed through")
 // One `read` of up to 8 KiB from `fd` onto the end of `buf`: the bytes
 // read (0 at end of file), or -1 with `err` set. `EINTR` is retried.
 // With a `limit` (not 0), bytes past it are dropped and `cut` is set.
@@ -1125,7 +1127,7 @@ fn drain(inout ch.{cut, err, err_fd, limit, out_fd, r#out}: ProcChild, inout err
             }
             if n == 0 {
                 close_fd(a);
-                ch.out_fd = -1;
+                ch.out_fd = CLOSED_FD;
             }
         }
         if read_err {
@@ -1135,7 +1137,7 @@ fn drain(inout ch.{cut, err, err_fd, limit, out_fd, r#out}: ProcChild, inout err
             }
             if n == 0 {
                 close_fd(b);
-                ch.err_fd = -1;
+                ch.err_fd = CLOSED_FD;
             }
         }
     }
@@ -1328,7 +1330,7 @@ fn pump(
             }
             if got == 0 {
                 close_fd(a);
-                ch.out_fd = -1;
+                ch.out_fd = CLOSED_FD;
             }
         }
     }
@@ -1341,7 +1343,7 @@ fn pump(
             }
             if got == 0 {
                 close_fd(b);
-                ch.err_fd = -1;
+                ch.err_fd = CLOSED_FD;
             }
         }
     }
@@ -1401,7 +1403,7 @@ pub fn send_input(
 /// Close the parent's input stream so the child sees EOF.
 pub fn close_input(inout child.{input_fd}: ProcChild) eff [Ffi[StdProcess]] {
     close_fd(child.input_fd);
-    child.input_fd = -1;
+    child.input_fd = CLOSED_FD;
 }
 
 // Wait at most `millis` milliseconds for the child to end, collecting
@@ -1476,9 +1478,9 @@ pub fn kill_tree(
     }
     ch.close_input();
     close_fd(ch.out_fd);
-    ch.out_fd = -1;
+    ch.out_fd = CLOSED_FD;
     close_fd(ch.err_fd);
-    ch.err_fd = -1;
+    ch.err_fd = CLOSED_FD;
     let s = if ch.reaped {
         ch.status
     } else {
@@ -1551,8 +1553,16 @@ pub fn stderr(in ch: ProcChild) -> ChunkSeq[u8] {
 // `read_wait`: a tool that talks to a long-running child reads each answer
 // as it arrives instead of after `wait`. A descriptor, or all ones once the
 // stream was drained or was never captured.
-pub fn output_stream(in ch: ProcChild) -> u64 {
-    widen_u64(wrapping_u32(ch.out_fd))
+pub fn output_stream(in ch: ProcChild) -> Option[u64] {
+    stream_of(ch.out_fd)
+}
+
+fn stream_of(fd: i32) -> Option[u64] {
+    if fd < 0 {
+        Option::None
+    } else {
+        Option::Some(widen_u64(wrapping_u32(fd)))
+    }
 }
 
 // The child's process id (0 once it has been waited for).
@@ -1703,7 +1713,7 @@ fn start_pipeline(
     inout children: ChunkSeq[ProcChild],
     in previous: SigSet,
 ) -> Result[(), PipelineError] eff [Ffi[StdProcess]] {
-    let mut next_write = NO_PIPE_FD;
+    let mut next_write: Option[i32] = Option::None;
     let result: Result[(), PipelineError] = loop {
         let signal = pending_pipeline_signal(in previous);
         if signal != 0 {
@@ -1715,17 +1725,17 @@ fn start_pipeline(
         };
         let stage = stages.len();
         let current_write = next_write;
-        next_write = NO_PIPE_FD;
+        next_write = Option::None;
         let current_read = if stage == 0 {
-            NO_PIPE_FD
+            Option::None
         } else {
             match pipe() {
                 Result::Ok((rd, wr)) => {
-                    next_write = wr;
-                    rd
+                    next_write = Option::Some(wr);
+                    Option::Some(rd)
                 },
                 Result::Err(error) => {
-                    close_fd(current_write);
+                    close_pipe_end(current_write);
                     discard(sink command);
                     break Result::Err(PipelineError::PipelineSpawnFailed(stage, io_errno(error)));
                 },
@@ -1733,16 +1743,23 @@ fn start_pipeline(
         };
         command.process_group();
         let spawned = spawn_redirected(sink command, current_read, current_write, in "");
-        close_fd(current_read);
-        close_fd(current_write);
+        close_pipe_end(current_read);
+        close_pipe_end(current_write);
         match spawned {
             Result::Ok(child) => children.push(sink child),
             Result::Err(error) =>
                 break Result::Err(PipelineError::PipelineSpawnFailed(stage, error)),
         }
     };
-    close_fd(next_write);
+    close_pipe_end(next_write);
     result
+}
+
+// Close a pipeline stage's end of a pipe, when the stage has one.
+fn close_pipe_end(end: Option[i32]) eff [Ffi[StdProcess]] {
+    if let Option::Some(fd) = end {
+        close_fd(fd);
+    }
 }
 
 fn wait_pipeline(
@@ -1917,32 +1934,32 @@ const STDIN_FD: u64 = 0;
 // Where `struct pollfd`'s `events` start in `poll`'s one-word entries.
 const POLL_EVENTS_SHIFT: u64 = 4294967296;
 // The longest wait `poll` takes in one call, in milliseconds.
-const POLL_MAX_MS: i64 = 2147483647;
-// `read_wait`'s answer when the wait passed with nothing to read.
-const READ_WAITED: i64 = -1;
-
+const POLL_MAX_MS: u64 = 2147483647;
 // This process's standard input, for `read_wait`: a descriptor (on
 // Windows, a `HANDLE`).
 pub fn stdin_handle() -> u64 { STDIN_FD }
 
 // Read what the open stream `stream` holds into `buf` (which is not
-// empty), waiting at most `wait_ms` milliseconds for bytes (negative: no
-// limit): the bytes read, 0 at the end of the stream, or -1 when the wait
-// passed with nothing to read. `EINTR` is retried.
-pub fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64, IoError]
-    eff [Ffi[StdProcess]] {
+// empty), waiting at most `wait_ms` milliseconds for bytes (no limit when
+// there is none): the bytes read, 0 at the end of the stream, or `None` when
+// the wait passed with nothing to read. `EINTR` is retried.
+pub fn read_wait(
+    stream: u64,
+    inout buf: Slice[u8],
+    wait_ms: Option[u64],
+) -> Result[Option[u64], IoError] eff [Ffi[StdProcess]] {
     let fd = wrapping_i32(stream);
-    if wait_ms >= 0 {
-        let deadline = now_ms() +% wrapping_u64(wait_ms);
-        let mut left = wait_ms;
+    if let Option::Some(millis) = wait_ms {
+        let deadline = now_ms() +| millis;
+        let mut left = millis;
         loop {
-            let timeout = wrapping_i32(
+            let timeout = wrapping_i32(wrapping_i64(
                 if left > POLL_MAX_MS {
                     POLL_MAX_MS
                 } else {
                     left
                 }
-            );
+            ));
             let mut fds: ChunkSeq[u64] = ChunkSeq::new[u64]();
             fds.push(widen_u64(wrapping_u32(fd)) | (POLLIN *% POLL_EVENTS_SHIFT));
             let (r, e) = int_answer(libc_poll(inout fds[0..1], timeout));
@@ -1950,24 +1967,20 @@ pub fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64,
                 break;
             }
             if r == 0 {
-                return Result::Ok(READ_WAITED);
+                return Result::Ok(Option::None);
             }
             if e != EINTR {
                 return Result::Err(io_errno(e));
             }
             // After a signal, wait for what is left of `wait_ms`.
             let now = now_ms();
-            left = if now < deadline {
-                wrapping_i64(deadline -% now)
-            } else {
-                0
-            };
+            left = if now < deadline { deadline -% now } else { 0 };
         }
     }
     loop {
         let (n, e) = long_answer(libc_read(fd, inout buf));
         if n >= 0 {
-            return Result::Ok(n);
+            return Result::Ok(Option::Some(wrapping_u64(n)));
         }
         if e != EINTR {
             return Result::Err(io_errno(e));
@@ -2094,9 +2107,9 @@ fn take_host_child(inout table: HostProcessTable, slot_id: u64) -> Option[ProcCh
                 status: slot.status,
             };
             slot.pid = 0;
-            slot.input_fd = NO_PIPE_FD;
-            slot.out_fd = NO_PIPE_FD;
-            slot.err_fd = NO_PIPE_FD;
+            slot.input_fd = CLOSED_FD;
+            slot.out_fd = CLOSED_FD;
+            slot.err_fd = CLOSED_FD;
             Option::Some(ch)
         },
         Option::None => Option::None,
@@ -2331,8 +2344,6 @@ fn host_proc_release(inout table: HostProcessTable, sink child: EffProcChild) ef
     }
 }
 
-const HOST_NO_STREAM: u64 = 18446744073709551615;
-
 fn host_proc_stdout(in table: HostProcessTable, slot_id: u64) -> ChunkSeq[u8] {
     match table.children.try_get(slot_id) {
         Option::Some(slot) => {
@@ -2370,14 +2381,14 @@ fn host_proc_truncated(in table: HostProcessTable, slot_id: u64) -> bool {
     }
 }
 
-fn host_proc_output_stream(in table: HostProcessTable, slot_id: u64) -> u64 {
+fn host_proc_output_stream(in table: HostProcessTable, slot_id: u64) -> Option[u64] {
     match table.children.try_get(slot_id) {
         Option::Some(slot) => if slot.active {
-            widen_u64(wrapping_u32(slot.out_fd))
+            stream_of(slot.out_fd)
         } else {
-            HOST_NO_STREAM
+            Option::None
         },
-        Option::None => HOST_NO_STREAM,
+        Option::None => Option::None,
     }
 }
 
@@ -2410,18 +2421,19 @@ fn host_proc_run_pipeline(
     }
 }
 
-fn host_read_wait(stream: u64, max: u64, wait_ms: i64) -> Result[Option[ChunkSeq[u8]], EffIoError]
-    eff [HostProcess] {
+fn host_read_wait(
+    stream: u64,
+    max: u64,
+    wait_ms: Option[u64],
+) -> Result[Option[ChunkSeq[u8]], EffIoError] eff [HostProcess] {
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(max, 0);
     match read_wait(stream, inout buf.as_slice_mut(), wait_ms) {
-        Result::Ok(got) => {
-            if got < 0 {
-                return Result::Ok(Option::None);
-            }
-            buf.truncate(wrapping_u64(got));
+        Result::Ok(Option::Some(got)) => {
+            buf.truncate(got);
             Result::Ok(Option::Some(buf))
         },
+        Result::Ok(Option::None) => Result::Ok(Option::None),
         Result::Err(e) => Result::Err(map_proc_err(e)),
     }
 }

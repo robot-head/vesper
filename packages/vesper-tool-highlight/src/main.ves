@@ -8,7 +8,7 @@
 use @vesper/chroma-kit::compiler::{path_error, read_whole, size_of, write_text, write_to_stdout};
 use @vesper-std/fs::{IoError, error_text, metadata_path, write_stderr, write_stdout};
 use @vesper/chroma-kit::ansi::render_ansi;
-use @vesper/chroma-kit::model::{FALLBACK_NONE, FALLBACK_NOT_REQUESTED, Highlight, no_fallback};
+use @vesper/chroma-kit::model::{FALLBACK_NOT_REQUESTED, Highlight, fallback_is, no_fallback};
 use @vesper/chroma-kit::palette::{
     PALETTE_NAME_DAWN,
     PALETTE_NAME_DUSK,
@@ -39,13 +39,10 @@ const HELP: Str = "Usage: vesper highlight [--html|--ansi|--json] [--theme dusk|
 const INTERACTIVE_HELP: Str = "  --interactive   Emit HTML with live binding hover links and modal colours\n                  Combine with --css for the website sheet with --vc-fg and --vc-eff\n";
 
 // The output formats (`Format`).
-copy enum HighlightFormat {
-    ShowHtml,
-    ShowAnsi,
-    ShowJson,
-    ShowCss,
-}
-
+const FORMAT_HTML: u64 = 1;
+const FORMAT_ANSI: u64 = 2;
+const FORMAT_JSON: u64 = 3;
+const FORMAT_CSS: u64 = 4;
 // What `--tier` takes.
 const TIER_SYNTAX_ONLY: u64 = 0;
 const TIER_WITH_FACTS: u64 = 1;
@@ -55,7 +52,7 @@ const OPTION_START: u8 = 45;
 
 // What the arguments ask for.
 struct Options {
-    format: Option[HighlightFormat],
+    format: Option[u64],
     theme: u64,
     tier: u64,
     line_numbers: bool,
@@ -94,23 +91,25 @@ fn parse(
             helped = true;
             return false;
         }
-        let chosen: Option[HighlightFormat] = if is_arg(in text, in "--html") {
-            Option::Some(HighlightFormat::ShowHtml)
+        let chosen: Option[u64] = if is_arg(in text, in "--html") {
+            Option::Some(FORMAT_HTML)
         } else if is_arg(in text, in "--ansi") {
-            Option::Some(HighlightFormat::ShowAnsi)
+            Option::Some(FORMAT_ANSI)
         } else if is_arg(in text, in "--json") {
-            Option::Some(HighlightFormat::ShowJson)
+            Option::Some(FORMAT_JSON)
         } else if is_arg(in text, in "--css") {
-            Option::Some(HighlightFormat::ShowCss)
+            Option::Some(FORMAT_CSS)
         } else {
             Option::None
         };
-        if chosen != Option::None {
-            if options.format != Option::None && options.format != chosen {
-                failure.extend(in "choose one of --html, --ansi, --json, --css".as_bytes());
-                return false;
+        if let Option::Some(format) = chosen {
+            if let Option::Some(earlier) = options.format {
+                if earlier != format {
+                    failure.extend(in "choose one of --html, --ansi, --json, --css".as_bytes());
+                    return false;
+                }
             }
-            options.format = chosen;
+            options.format = Option::Some(format);
         } else if is_arg(in text, in "--interactive") {
             options.interactive = true;
         } else if is_arg(in text, in "--no-line-numbers") {
@@ -224,7 +223,7 @@ fn highlight_source(in source: Str, tier: u64, inout failure: ChunkSeq[u8]) -> O
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     if tier == TIER_SYNTAX_ONLY {
         let mut reason = no_fallback();
-        reason.kind = FALLBACK_NOT_REQUESTED;
+        reason.kind = Option::Some(FALLBACK_NOT_REQUESTED);
         return highlight_with(in source, Outcome::Unavailable(reason), inout failure);
     }
     highlight_with(in source, facts_of(in source.as_bytes()), inout failure)
@@ -259,22 +258,25 @@ fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv],
         }
         return Option::Some(failure);
     }
-    if options.interactive && options.format != Option::Some(HighlightFormat::ShowCss) {
-        if options.format != Option::Some(HighlightFormat::ShowHtml) && options.format.is_some() {
-            return Option::Some(copy_of(in "--interactive requires HTML or CSS output"));
+    if options.interactive {
+        match options.format {
+            Option::Some(format) => {
+                if format != FORMAT_CSS && format != FORMAT_HTML {
+                    return Option::Some(copy_of(in "--interactive requires HTML or CSS output"));
+                }
+            },
+            Option::None => options.format = Option::Some(FORMAT_HTML),
         }
-        options.format = Option::Some(HighlightFormat::ShowHtml);
     }
-    let format = options.format.unwrap_or(HighlightFormat::ShowAnsi);
+    let format = options.format.unwrap_or(FORMAT_ANSI);
     if !theme_valid(options.theme)
-        || (format == HighlightFormat::ShowCss
-            && (!theme_valid(THEME_DAWN) || !theme_valid(THEME_DUSK)))
+        || (format == FORMAT_CSS && (!theme_valid(THEME_DAWN) || !theme_valid(THEME_DUSK)))
     {
         return Option::Some(copy_of(
             in "Chroma palette failed its contrast or sRGB fallback check"
         ));
     }
-    if format == HighlightFormat::ShowCss {
+    if format == FORMAT_CSS {
         if options.has_input {
             return Option::Some(copy_of(in "--css takes no FILE"));
         }
@@ -334,10 +336,11 @@ fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv],
         },
     };
     // A `.vsys` file has no Tier 1 to ask for, so it falls back without a note.
-    if highlighted.fallback.kind != FALLBACK_NONE
-        && highlighted.fallback.kind != FALLBACK_NOT_REQUESTED
-        && options.tier == TIER_WITH_FACTS
-    {
+    let noted = match highlighted.fallback.kind {
+        Option::Some(kind) => kind != FALLBACK_NOT_REQUESTED,
+        Option::None => false,
+    };
+    if noted && options.tier == TIER_WITH_FACTS {
         let mut note: ChunkSeq[u8] = ChunkSeq::new[u8]();
         note.extend(in "vesper highlight: Tier 1 unavailable (".as_bytes());
         let piece3 = describe(in highlighted.fallback);
@@ -348,7 +351,7 @@ fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv],
     }
     let text = bytes.as_slice();
     let mut rendered: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if format == HighlightFormat::ShowHtml {
+    if format == FORMAT_HTML {
         let theme_name = if options.theme == THEME_DUSK {
             THEME_NAME_DUSK
         } else {
@@ -361,7 +364,7 @@ fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv],
             options.line_numbers,
             options.interactive,
         );
-    } else if format == HighlightFormat::ShowAnsi {
+    } else if format == FORMAT_ANSI {
         rendered = render_ansi(in text, in highlighted, options.theme);
     } else {
         let palette = if options.theme == THEME_DUSK {

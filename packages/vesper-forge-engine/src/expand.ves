@@ -36,8 +36,6 @@ use @vesper/front::kinds::{
     k_whitespace,
 };
 
-pub const NONE: u64 = 18446744073709551615;
-
 // ------------------------------------------------------------ parse rows
 
 // The tables of `macro_source_compiler_rows`: where each starts, and how
@@ -149,21 +147,18 @@ pub struct SigRange {
 }
 
 pub fn sig_range(in t: Toks, from: u64, to: u64) -> SigRange {
-    let mut first = NONE;
+    let mut first: u64 = 0;
     let mut count: u64 = 0;
     for i in 0..t.sig.len() {
         let token = t.sig.try_get(i).unwrap_or(0);
         let s = t.start.try_get(token).unwrap_or(0);
         let e = t.end.try_get(token).unwrap_or(0);
         if s >= from && e <= to {
-            if first == NONE {
+            if count == 0 {
                 first = i;
             }
             count = count +% 1;
         }
-    }
-    if first == NONE {
-        first = 0;
     }
     SigRange { first, count }
 }
@@ -197,7 +192,7 @@ fn is_text(in src: Slice[u8], s: u64, e: u64, in text: Str) -> bool {
 }
 
 // Token classes of the fragment (the kinds `typed_quote::mapped` accepts).
-pub const F_NONE: u64 = 0;
+pub const F_OTHER: u64 = 0;
 pub const F_IDENT: u64 = 1;
 pub const F_INT: u64 = 2;
 pub const F_STR: u64 = 3;
@@ -253,7 +248,7 @@ pub fn class_of(kind: u64) -> u64 {
     if kind == widen_u64(k_eq()) {
         return F_EQ;
     }
-    F_NONE
+    F_OTHER
 }
 
 pub fn is_dollar(kind: u64) -> bool {
@@ -263,18 +258,16 @@ pub fn is_dollar(kind: u64) -> bool {
 // ------------------------------------------------------------- fragments
 
 // The tokens of one expression, as the typed layer sees them: class, the
-// text's source range (`SYNTHETIC` for the parentheses around a spliced
-// argument), the origin (0 for source, else the expansion's number plus
-// one) and, for a source token, its own span.
-pub const SYNTHETIC: u64 = 18446744073709551615;
-
+// text's source range and the origin (0 for source, else the expansion's
+// number plus one). The parentheses around a spliced argument are synthetic:
+// they have no lexer kind, and their source range is empty.
 pub struct Frag {
     pub class: ChunkSeq[u64],
     pub s: ChunkSeq[u64],
     pub e: ChunkSeq[u64],
     pub origin: ChunkSeq[u64],
-    // The lexer's kind of the token (`NONE` for a synthetic one).
-    pub raw: ChunkSeq[u64],
+    // The lexer's kind of the token, absent for a synthetic one.
+    pub raw: ChunkSeq[Option[u64]],
 }
 
 pub fn frag_new() -> Frag {
@@ -283,16 +276,25 @@ pub fn frag_new() -> Frag {
         s: ChunkSeq::new[u64](),
         e: ChunkSeq::new[u64](),
         origin: ChunkSeq::new[u64](),
-        raw: ChunkSeq::new[u64](),
+        raw: ChunkSeq::new[Option[u64]](),
     }
 }
 
-pub fn frag_push(inout f: Frag, class: u64, s: u64, e: u64, origin: u64, raw: u64) {
+pub fn frag_push(inout f: Frag, class: u64, s: u64, e: u64, origin: u64, raw: Option[u64]) {
     f.class.push(class);
     f.s.push(s);
     f.e.push(e);
     f.origin.push(origin);
     f.raw.push(raw);
+}
+
+// The lexer's kind of token `i`.
+pub fn raw_kind(in f: Frag, i: u64) -> Option[u64] {
+    f.raw.try_get(i).unwrap_or(Option::None)
+}
+
+pub fn synthetic(in f: Frag, i: u64) -> bool {
+    !raw_kind(in f, i).is_some()
 }
 
 // ----------------------------------------------------------------- parse
@@ -311,7 +313,8 @@ pub const N_SLOT: u64 = 8;
 //   N_LIT    a = token
 //   N_TUPLE  a = open, b = close, c = first child, d = count
 //   N_CALL   a = callee, b = open, c = close, d = first argument, e = count
-//   N_BLOCK  a = open, b = close, c = first statement, d = count, e = tail
+//   N_BLOCK  a = open, b = close, c = first statement, d = count, e = number
+//            of tail expressions (0 or 1), which follow the statements in `kids`
 //   N_LET    a = binder token, b = value, c = binder number
 //   N_STMT   a = expression
 //   N_SLOT   a = slot number
@@ -360,14 +363,13 @@ fn node(
 }
 
 pub fn field(in col: ChunkSeq[u64], i: u64) -> u64 {
-    col.try_get(i).unwrap_or(NONE)
+    col.try_get(i).unwrap_or(0)
 }
 
 // The parser of `typed_quote::Parser` over a fragment.
 pub struct Parser {
     pub pos: u64,
     pub depth: u64,
-    pub failed: bool,
     pub slots: bool,
 }
 
@@ -376,16 +378,11 @@ pub struct Parser {
 const MAX_PARSE_DEPTH: u64 = 24;
 
 pub fn parser_new(slots: bool) -> Parser {
-    Parser { pos: 0, depth: 0, failed: false, slots }
+    Parser { pos: 0, depth: 0, slots }
 }
 
 fn class_at(in f: Frag, i: u64) -> u64 {
-    f.class.try_get(i).unwrap_or(F_NONE)
-}
-
-fn fail(inout p.{failed}: Parser) -> u64 {
-    p.failed = true;
-    NONE
+    f.class.try_get(i).unwrap_or(F_OTHER)
 }
 
 fn eat(inout p.{pos}: Parser, in f: Frag, class: u64) -> bool {
@@ -396,24 +393,23 @@ fn eat(inout p.{pos}: Parser, in f: Frag, class: u64) -> bool {
     false
 }
 
-fn expect(inout p.{failed, pos}: Parser, in f: Frag, class: u64) -> u64 {
+// The position of the next token when it has `class`, which it consumes.
+fn expect(inout p.{pos}: Parser, in f: Frag, class: u64) -> Option[u64] {
     let at = p.pos;
     if eat(inout p, in f, class) {
-        return at;
+        return Option::Some(at);
     }
-    p.failed = true;
-    NONE
+    Option::None
 }
 
 fn is_word(in f: Frag, in src: Slice[u8], i: u64, in text: Str) -> bool {
     if class_at(in f, i) != F_IDENT {
         return false;
     }
-    let s = field(f.s, i);
-    if s == SYNTHETIC {
+    if synthetic(in f, i) {
         return false;
     }
-    is_text(in src, s, field(f.e, i), in text)
+    is_text(in src, field(f.s, i), field(f.e, i), in text)
 }
 
 // `Parser::eat("let")`.
@@ -426,10 +422,10 @@ fn eat_word(inout p.{pos}: Parser, in f: Frag, in src: Slice[u8], in text: Str) 
 }
 
 // `Parser::ident`: an identifier other than the reserved words.
-fn ident(inout p.{failed, pos}: Parser, in f: Frag, in src: Slice[u8]) -> u64 {
+fn ident(inout p.{pos}: Parser, in f: Frag, in src: Slice[u8]) -> Option[u64] {
     let at = p.pos;
     if at >= f.class.len() || class_at(in f, at) != F_IDENT {
-        return fail(inout p);
+        return Option::None;
     }
     if is_word(in f, in src, at, in "let")
         || is_word(in f, in src, at, in "true")
@@ -437,15 +433,15 @@ fn ident(inout p.{failed, pos}: Parser, in f: Frag, in src: Slice[u8]) -> u64 {
         || is_word(in f, in src, at, in "handle")
         || is_word(in f, in src, at, in "with")
     {
-        return fail(inout p);
+        return Option::None;
     }
     p.pos = at +% 1;
-    at
+    Option::Some(at)
 }
 
-pub fn parse_expr(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
+pub fn parse_expr(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> Option[u64] {
     if p.depth >= MAX_PARSE_DEPTH {
-        return fail(inout p);
+        return Option::None;
     }
     p.depth = p.depth +% 1;
     let r = parse_inner(inout p, in f, in src, inout t);
@@ -453,11 +449,11 @@ pub fn parse_expr(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree)
     r
 }
 
-fn parse_inner(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
+fn parse_inner(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> Option[u64] {
     let class = class_at(in f, p.pos);
-    let mut n = NONE;
+    let mut n: u64 = 0;
     if p.pos >= f.class.len() {
-        return fail(inout p);
+        return Option::None;
     }
     if p.slots && class == F_SLOT {
         n = node(inout t, N_SLOT, field(f.s, p.pos), 0, 0, 0, 0);
@@ -469,30 +465,28 @@ fn parse_inner(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
         n = node(inout t, N_LIT, p.pos, 0, 0, 0, 0);
         p.pos = p.pos +% 1;
     } else if class == F_OPEN_PAREN {
-        n = parse_paren(inout p, in f, in src, inout t);
+        let Option::Some(inner) = parse_paren(inout p, in f, in src, inout t) else {
+            return Option::None;
+        };
+        n = inner;
     } else {
         if class == F_OPEN_BRACE {
             return parse_block(inout p, in f, in src, inout t);
         }
-        let first = ident(inout p, in f, in src);
-        if p.failed {
-            return NONE;
-        }
+        let Option::Some(first) = ident(inout p, in f, in src) else {
+            return Option::None;
+        };
         let mut count: u64 = 1;
         loop {
             if !eat(inout p, in f, F_COLONS) {
                 break;
             }
-            ident(inout p, in f, in src);
-            if p.failed {
-                return NONE;
+            if !ident(inout p, in f, in src).is_some() {
+                return Option::None;
             }
             count = count +% 1;
         }
         n = node(inout t, N_REF, first, count, 0, 0, 0);
-    }
-    if p.failed {
-        return NONE;
     }
     loop {
         if !(p.pos < f.class.len() && class_at(in f, p.pos) == F_OPEN_PAREN) {
@@ -503,45 +497,45 @@ fn parse_inner(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
         let mark = t.pending.len();
         if !(p.pos < f.class.len() && class_at(in f, p.pos) == F_CLOSE_PAREN) {
             loop {
-                let a = parse_expr(inout p, in f, in src, inout t);
-                if p.failed {
-                    return NONE;
-                }
+                let Option::Some(a) = parse_expr(inout p, in f, in src, inout t) else {
+                    return Option::None;
+                };
                 t.pending.push(a);
                 if !eat(inout p, in f, F_COMMA) {
                     break;
                 }
             }
         }
-        let close = expect(inout p, in f, F_CLOSE_PAREN);
-        if p.failed {
-            return NONE;
-        }
+        let Option::Some(close) = expect(inout p, in f, F_CLOSE_PAREN) else {
+            return Option::None;
+        };
         let first_arg = t.kids.len();
         let count = t.pending.len() -% mark;
         t.kids.extend(in t.pending[mark..t.pending.len()]);
         t.pending.truncate(mark);
         n = node(inout t, N_CALL, n, open, close, first_arg, count);
     }
-    n
+    Option::Some(n)
 }
 
-fn parse_paren(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
-    let open = expect(inout p, in f, F_OPEN_PAREN);
+fn parse_paren(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> Option[u64] {
+    let Option::Some(open) = expect(inout p, in f, F_OPEN_PAREN) else {
+        return Option::None;
+    };
     if p.pos < f.class.len() && class_at(in f, p.pos) == F_CLOSE_PAREN {
-        let close = expect(inout p, in f, F_CLOSE_PAREN);
-        return node(inout t, N_TUPLE, open, close, t.kids.len(), 0, 0);
+        let Option::Some(close) = expect(inout p, in f, F_CLOSE_PAREN) else {
+            return Option::None;
+        };
+        return Option::Some(node(inout t, N_TUPLE, open, close, t.kids.len(), 0, 0));
     }
-    let first = parse_expr(inout p, in f, in src, inout t);
-    if p.failed {
-        return NONE;
-    }
+    let Option::Some(first) = parse_expr(inout p, in f, in src, inout t) else {
+        return Option::None;
+    };
     if !eat(inout p, in f, F_COMMA) {
-        expect(inout p, in f, F_CLOSE_PAREN);
-        if p.failed {
-            return NONE;
+        if !expect(inout p, in f, F_CLOSE_PAREN).is_some() {
+            return Option::None;
         }
-        return first;
+        return Option::Some(first);
     }
     let mark = t.pending.len();
     t.pending.push(first);
@@ -550,89 +544,84 @@ fn parse_paren(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) ->
             break;
         }
         if p.pos >= f.class.len() {
-            return fail(inout p);
+            return Option::None;
         }
-        let v = parse_expr(inout p, in f, in src, inout t);
-        if p.failed {
-            return NONE;
-        }
+        let Option::Some(v) = parse_expr(inout p, in f, in src, inout t) else {
+            return Option::None;
+        };
         t.pending.push(v);
         if !eat(inout p, in f, F_COMMA) {
             break;
         }
     }
-    let close = expect(inout p, in f, F_CLOSE_PAREN);
-    if p.failed {
-        return NONE;
-    }
+    let Option::Some(close) = expect(inout p, in f, F_CLOSE_PAREN) else {
+        return Option::None;
+    };
     let first_value = t.kids.len();
     let count = t.pending.len() -% mark;
     t.kids.extend(in t.pending[mark..t.pending.len()]);
     t.pending.truncate(mark);
-    node(inout t, N_TUPLE, open, close, first_value, count, 0)
+    Option::Some(node(inout t, N_TUPLE, open, close, first_value, count, 0))
 }
 
-fn parse_block(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> u64 {
-    let open = expect(inout p, in f, F_OPEN_BRACE);
+fn parse_block(inout p: Parser, in f: Frag, in src: Slice[u8], inout t: Tree) -> Option[u64] {
+    let Option::Some(open) = expect(inout p, in f, F_OPEN_BRACE) else {
+        return Option::None;
+    };
     let mark = t.pending.len();
-    let mut tail = NONE;
+    let mut tails: u64 = 0;
     loop {
         if p.pos >= f.class.len() {
-            return fail(inout p);
+            return Option::None;
         }
         if class_at(in f, p.pos) == F_CLOSE_BRACE {
             break;
         }
         if eat_word(inout p, in f, in src, in "let") {
-            let binder = ident(inout p, in f, in src);
-            if p.failed {
-                return NONE;
+            let Option::Some(binder) = ident(inout p, in f, in src) else {
+                return Option::None;
+            };
+            if !expect(inout p, in f, F_EQ).is_some() {
+                return Option::None;
             }
-            expect(inout p, in f, F_EQ);
-            if p.failed {
-                return NONE;
+            let Option::Some(value) = parse_expr(inout p, in f, in src, inout t) else {
+                return Option::None;
+            };
+            if !expect(inout p, in f, F_SEMI).is_some() {
+                return Option::None;
             }
-            let value = parse_expr(inout p, in f, in src, inout t);
-            if p.failed {
-                return NONE;
-            }
-            expect(inout p, in f, F_SEMI);
-            if p.failed {
-                return NONE;
-            }
-            let statement = node(inout t, N_LET, binder, value, NONE, 0, 0);
+            let statement = node(inout t, N_LET, binder, value, 0, 0, 0);
             t.pending.push(statement);
         } else {
-            let e = parse_expr(inout p, in f, in src, inout t);
-            if p.failed {
-                return NONE;
-            }
+            let Option::Some(e) = parse_expr(inout p, in f, in src, inout t) else {
+                return Option::None;
+            };
             if eat(inout p, in f, F_SEMI) {
                 let statement = node(inout t, N_STMT, e, 0, 0, 0, 0);
                 t.pending.push(statement);
             } else {
-                tail = e;
+                t.pending.push(e);
+                tails = 1;
                 break;
             }
         }
     }
-    let close = expect(inout p, in f, F_CLOSE_BRACE);
-    if p.failed {
-        return NONE;
-    }
+    let Option::Some(close) = expect(inout p, in f, F_CLOSE_BRACE) else {
+        return Option::None;
+    };
     let first_stmt = t.kids.len();
-    let count = t.pending.len() -% mark;
+    let count = t.pending.len() -% mark -% tails;
     t.kids.extend(in t.pending[mark..t.pending.len()]);
     t.pending.truncate(mark);
-    node(inout t, N_BLOCK, open, close, first_stmt, count, tail)
+    Option::Some(node(inout t, N_BLOCK, open, close, first_stmt, count, tails))
 }
 
 // The whole fragment parses as one expression.
-pub fn parse_all(in f: Frag, in src: Slice[u8], inout t: Tree, slots: bool) -> u64 {
+pub fn parse_all(in f: Frag, in src: Slice[u8], inout t: Tree, slots: bool) -> Option[u64] {
     let mut p = parser_new(slots);
     let root = parse_expr(inout p, in f, in src, inout t);
-    if p.failed || p.pos != f.class.len() {
-        return NONE;
+    if p.pos != f.class.len() {
+        return Option::None;
     }
     root
 }

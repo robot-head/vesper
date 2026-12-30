@@ -139,10 +139,10 @@ def read (blocks : List (List String)) : Option Program := do
     "arg:" :: "u64," :: "evidence:" :: "u64," :: "stack_bytes:" :: "u64," :: "data_bytes:" ::
     "u64," :: "fixed_base:" :: "u64," :: ")" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," ::
     "Ffi[Switch]]" :: "{" :: "if" :: "entry" :: "==" :: "0" :: "{" :: "fibers.error" :: "=" ::
-    "ERROR_NULL_ENTRY;" :: "return" :: "0;" :: "}" :: "let" :: "vector_index" :: "=" ::
-    "evidence_slot_of(in" :: "fibers," :: "evidence);" :: "if" :: "vector_index" :: "==" ::
-    "NONE" :: "{" :: "fibers.error" :: "=" :: "ERROR_UNKNOWN_EVIDENCE;" :: "return" :: "0;" ::
-    "}" :: "if" :: "data_bytes" :: ">" :: "MAX_BYTES" :: "{" :: "fibers.error" :: "=" ::
+    "ERROR_NULL_ENTRY;" :: "return" :: "0;" :: "}" :: "let" :: "Option::Some(vector_index)" :: "=" ::
+    "evidence_slot_of(in" :: "fibers," :: "evidence)" :: "else" ::
+    "{" :: "fibers.error" :: "=" :: "ERROR_UNKNOWN_EVIDENCE;" :: "return" :: "0;" ::
+    "};" :: "if" :: "data_bytes" :: ">" :: "MAX_BYTES" :: "{" :: "fibers.error" :: "=" ::
     "ERROR_TOO_BIG;" :: "return" :: "0;" :: "}" :: "let" :: "page" :: "=" :: "page_bytes();" ::
     "if" :: "fixed_base" :: "&" :: "(page" :: "-%" :: "1)" :: "!=" :: "0" :: "{" ::
     "fibers.error" :: "=" :: "ERROR_UNALIGNED_BASE;" :: "return" :: "0;" :: "}" :: "let" ::

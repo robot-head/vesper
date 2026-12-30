@@ -29,8 +29,6 @@ enum Ascii: _ {
 // ---------------------------------------------------------------------------
 // Commands.
 
-pub fn cmd_none() -> u32 { 0 }
-
 pub fn cmd_check() -> u32 { 1 }
 
 pub fn cmd_run() -> u32 { 2 }
@@ -113,9 +111,6 @@ pub fn verify_all() -> u64 { 15 }
 // The default fuel (`--fuel`).
 pub fn default_fuel() -> u64 { 10000000 }
 
-// An absent span.
-fn none_start() -> u64 { 18446744073709551615 }
-
 // ---------------------------------------------------------------------------
 // Arguments.
 
@@ -188,10 +183,10 @@ fn starts_with(in s: Slice[u8], in t: Str) -> bool {
 
 pub struct Options {
     pub command: u32,
-    // Option values: `starts[k]..ends[k]` of `text` for slot `k`, or
-    // `starts[k] == none_start()`.
+    // Option values: `starts[k]..ends[k]` of `text` for slot `k`; `starts[k]`
+    // is `None` while the option has no value.
     pub text: ChunkSeq[u8],
-    pub starts: ChunkSeq[u64],
+    pub starts: ChunkSeq[Option[u64]],
     pub ends: ChunkSeq[u64],
     // Repeated options in order: kind and span over `text`.
     pub item_kind: ChunkSeq[u64],
@@ -227,7 +222,7 @@ pub struct Options {
     // does not carry them): the tier flag (`SCRIPT_TIER_*`), whether a
     // sandbox grant or `--fuel` was given, `--locked`, and the last
     // `--capability-ceiling` value.
-    pub script_tier: u64,
+    pub script_tier: Option[ScriptTier],
     pub script_grants: bool,
     pub script_fuel: bool,
     pub script_locked: bool,
@@ -237,20 +232,18 @@ pub struct Options {
     pub emit_given: bool,
 }
 
-// `Options::script_tier`: no tier flag, or the flag given.
-pub fn script_tier_none() -> u64 { 0 }
-
-pub fn script_tier_aot() -> u64 { 1 }
-
-pub fn script_tier_jit() -> u64 { 2 }
-
-pub fn script_tier_sandbox() -> u64 { 3 }
+// `Options::script_tier`: the tier flag given.
+pub copy enum ScriptTier {
+    TierAot,
+    TierJit,
+    TierSandbox,
+}
 
 fn options_new(command: u32) -> Options {
     let mut o = Options {
         command,
         text: ChunkSeq::new[u8](),
-        starts: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[Option[u64]](),
         ends: ChunkSeq::new[u64](),
         item_kind: ChunkSeq::new[u64](),
         item_start: ChunkSeq::new[u64](),
@@ -269,7 +262,7 @@ fn options_new(command: u32) -> Options {
         bench_layouts: false,
         verifiers: 0,
         fuel: default_fuel(),
-        script_tier: script_tier_none(),
+        script_tier: Option::None,
         script_grants: false,
         script_fuel: false,
         script_locked: false,
@@ -278,7 +271,7 @@ fn options_new(command: u32) -> Options {
         emit_given: false,
     };
     for _ in 0..slot_count() {
-        o.starts.push(none_start());
+        o.starts.push(Option::None);
         o.ends.push(0);
     }
     set_str(inout o, slot_format(), in "ir");
@@ -291,7 +284,7 @@ fn set(inout o.{ends, starts, text}: Options, k: u64, in v: Slice[u8]) {
     let start = o.text.len();
     o.text.extend(in v);
     let end = o.text.len();
-    let a = o.starts.try_set(k, start);
+    let a = o.starts.try_set(k, Option::Some(start));
     let b = o.ends.try_set(k, end);
 }
 
@@ -308,11 +301,11 @@ fn add_item(inout o.{item_end, item_kind, item_start, text}: Options, kind: u64,
 }
 
 pub fn has(in o: Options, k: u64) -> bool {
-    word(in o.starts.as_slice(), k) != none_start()
+    o.starts.try_get(k).unwrap_or(Option::None).is_some()
 }
 
 pub fn value_start(in o: Options, k: u64) -> u64 {
-    word(in o.starts.as_slice(), k)
+    o.starts.try_get(k).unwrap_or(Option::None).unwrap_or(0)
 }
 
 pub fn value_end(in o: Options, k: u64) -> u64 {
@@ -415,24 +408,24 @@ fn fail_str(sink o: Options, in m: Str) -> Parsed {
     failed(sink o, in m.as_bytes())
 }
 
-// The compile command `cmd` names, or `cmd_none()`.
-pub fn command_code(in cmd: Slice[u8]) -> u32 {
+// The compile command `cmd` names.
+pub fn command_code(in cmd: Slice[u8]) -> Option[u32] {
     if eq(in cmd, in "check") {
-        return cmd_check();
+        return Option::Some(cmd_check());
     }
     if eq(in cmd, in "run") {
-        return cmd_run();
+        return Option::Some(cmd_run());
     }
     if eq(in cmd, in "jit") {
-        return cmd_jit();
+        return Option::Some(cmd_jit());
     }
     if eq(in cmd, in "build") {
-        return cmd_build();
+        return Option::Some(cmd_build());
     }
     if eq(in cmd, in "emit") {
-        return cmd_emit();
+        return Option::Some(cmd_emit());
     }
-    cmd_none()
+    Option::None
 }
 
 // `--verify-<name>`'s verifier bit, or 0.
@@ -723,7 +716,9 @@ fn lib_what(k: u64) -> Str {
 // each argument in turn, then the cross-option checks.
 pub fn parse(in args: Args) -> Parsed {
     let n = args_count(in args);
-    let command = command_code(in args.bytes[0..arg_end(in args, 0)]);
+    let Option::Some(command) = command_code(in args.bytes[0..arg_end(in args, 0)]) else {
+        return fail_str(options_new(cmd_check()), "expected a compile command");
+    };
     if (command == cmd_run() || command == cmd_jit()) && script_launch(in args) {
         return parse_script(in args, command);
     }
@@ -1097,7 +1092,7 @@ fn parse_script(in args: Args, command: u32) -> Parsed {
     let mut o = o;
     let mut tier = command == cmd_jit();
     if tier {
-        o.script_tier = script_tier_jit();
+        o.script_tier = Option::Some(ScriptTier::TierJit);
     }
     let mut path_seen = false;
     let mut i: u64 = 1;
@@ -1125,13 +1120,15 @@ fn parse_script(in args: Args, command: u32) -> Parsed {
                 return fail_str(sink o, in SCRIPT_TIERS);
             }
             tier = true;
-            o.script_tier = if eq(in name, in "--aot") {
-                script_tier_aot()
-            } else if eq(in name, in "--jit") {
-                script_tier_jit()
-            } else {
-                script_tier_sandbox()
-            };
+            o.script_tier = Option::Some(
+                if eq(in name, in "--aot") {
+                    ScriptTier::TierAot
+                } else if eq(in name, in "--jit") {
+                    ScriptTier::TierJit
+                } else {
+                    ScriptTier::TierSandbox
+                }
+            );
             continue;
         }
         if !inline && eq(in name, in "--locked") {

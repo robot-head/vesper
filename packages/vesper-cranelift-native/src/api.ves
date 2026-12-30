@@ -55,7 +55,6 @@ use self::clif_fork::{
 };
 use self::clif_print::function_text;
 use self::clif_words::{
-    NO_POINTER_TYPE,
     WORDS_SHAPES,
     WORDS_SIMD,
     clif_freshness_words,
@@ -301,7 +300,7 @@ pub fn trap_user(n: u32) -> u32 {
     Trap::UserBase +% n
 }
 
-pub fn ext_none() -> u32 { Ext::Unextended }
+pub fn ext_unextended() -> u32 { Ext::Unextended }
 
 pub fn ext_uext() -> u32 { Ext::Uext }
 
@@ -1916,7 +1915,7 @@ fn ready(inout b: Builder) -> bool {
     builder_error_len(in b) == 0
 }
 
-pub fn function_words(inout b: Builder, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] {
+pub fn function_words(inout b: Builder, flags: u32, ptr_ty: Option[u32]) -> ChunkSeq[u8] {
     if !ready(inout b) {
         return ChunkSeq::new[u8]();
     }
@@ -1926,7 +1925,7 @@ pub fn function_words(inout b: Builder, flags: u32, ptr_ty: u32) -> ChunkSeq[u8]
 // The finalized function as `@vesper/clif` tables, as `read_func` makes them
 // of `function_words(b, flags, ptr_ty)`. An empty function when the builder
 // has an error.
-pub fn function_tables(in b: Builder, flags: u32, ptr_ty: u32) -> ClifFunc {
+pub fn function_tables(in b: Builder, flags: u32, ptr_ty: Option[u32]) -> ClifFunc {
     clif_tables(in b.raw.f, flags, ptr_ty)
 }
 
@@ -1934,7 +1933,7 @@ pub fn empty_tables() -> ClifFunc {
     empty_clif_tables()
 }
 
-pub fn function_tables_into(in b: Builder, flags: u32, ptr_ty: u32, inout t: ClifFunc) {
+pub fn function_tables_into(in b: Builder, flags: u32, ptr_ty: Option[u32], inout t: ClifFunc) {
     clif_tables_into(in b.raw.f, flags, ptr_ty, inout t);
 }
 
@@ -2031,13 +2030,12 @@ pub fn no_tables() -> Option[ClifFunc] {
     Option::None
 }
 
-pub fn reset_tables(inout t.{r#out, ptr_ty, simd}: ClifFunc, simd: bool, ptr_ty: u32) {
+pub fn reset_tables(inout t.{r#out, ptr_ty, simd}: ClifFunc, simd: bool, ptr_ty: Option[u32]) {
     t.r#out.clear();
     t.simd = simd;
-    t.ptr_ty = if ptr_ty == NO_POINTER_TYPE {
-        0
-    } else {
-        clif_type(ptr_ty)
+    t.ptr_ty = match ptr_ty {
+        Option::Some(code) => clif_type(code),
+        Option::None => 0,
     };
 }
 
@@ -2058,7 +2056,7 @@ pub fn builder_freshness_words(inout b: Builder, ctx: Value, park: FuncRef) -> C
 
 // The length in bytes of `function_words` for the same arguments, counted
 // from the tables without encoding the words.
-pub fn function_words_len(inout b: Builder, flags: u32, ptr_ty: u32) -> u64 {
+pub fn function_words_len(inout b: Builder, flags: u32, ptr_ty: Option[u32]) -> u64 {
     if !ready(inout b) {
         return 0;
     }
@@ -2534,13 +2532,10 @@ fn convert_word(inout b.{raw}: Builder, value: Value, ty: Ty, signed: bool) -> V
     }
 }
 
-// The context position of a callback without one.
-const NO_CONTEXT: u64 = 18446744073709551615;
-
 // C callback signatures are module-local. Construct the wrapper once per
 // (callee, callback type), extending arguments according to C's ABI.
 pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) -> Option[FuncId] {
-    define_shim(inout m, target, key, sig, NO_CONTEXT, Option::None)
+    define_shim(inout m, target, key, sig, Option::None, Option::None)
 }
 
 // A trampoline for a callback type whose C parameter `context` is the record
@@ -2555,7 +2550,7 @@ pub fn define_context_trampoline(
     context: u64,
     release: Option[FuncId],
 ) -> Option[FuncId] {
-    define_shim(inout m, target, key, sig, context, release)
+    define_shim(inout m, target, key, sig, Option::Some(context), release)
 }
 
 fn define_shim(
@@ -2563,7 +2558,7 @@ fn define_shim(
     target: FuncId,
     key: u64,
     sig: SigId,
-    context: u64,
+    context: Option[u64],
     release: Option[FuncId],
 ) -> Option[FuncId] {
     let released = match release {
@@ -2597,14 +2592,15 @@ fn define_shim(
     args.reserve(w(c.pn));
     let missing = AbiParam { ty: NONE, ext: NONE };
     for i in 0..w(c.pn) {
-        let from = if context == NO_CONTEXT {
-            i
-        } else if i == 0 {
-            context
-        } else if i <= context {
-            i -% 1
-        } else {
-            i
+        let from = match context {
+            Option::None => i,
+            Option::Some(at) => if i == 0 {
+                at
+            } else if i <= at {
+                i -% 1
+            } else {
+                i
+            },
         };
         let arg = block_param(inout b, block, n32(from));
         let ty = Ty { code: inner.try_get(i).unwrap_or(missing).ty };
@@ -2620,10 +2616,12 @@ fn define_shim(
         inst_result(inout b, 0).id
     };
     if let Option::Some(f) = release {
-        let free = m.import_function(inout b, f);
-        let mut held = ChunkSeq::new[u32]();
-        held.push(block_param(inout b, block, n32(context)).id);
-        let _ = ins_call(inout b, free, in held.as_slice());
+        if let Option::Some(at) = context {
+            let free = m.import_function(inout b, f);
+            let mut held = ChunkSeq::new[u32]();
+            held.push(block_param(inout b, block, n32(at)).id);
+            let _ = ins_call(inout b, free, in held.as_slice());
+        }
     }
     if c.rn == 0 {
         let empty = ChunkSeq::new[u32]();
@@ -2960,7 +2958,7 @@ test {
         ins_return1(inout b, result);
         seal_all_blocks(inout b);
         let finalized = builder_finalize(inout b);
-        let words = function_words(inout b, words_shapes(), TY_I64);
+        let words = function_words(inout b, words_shapes(), Option::Some(TY_I64));
         if !finalized || words.len() == 0 {
             builder_free(sink b);
             return false;

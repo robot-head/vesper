@@ -115,7 +115,6 @@ const TRY_VALUE_PREFIX: Str = "$try_value";
 // The kinds of recorded `?` (the third word): the operand's type.
 pub const TRY_OPTION: u64 = 0;
 pub const TRY_RESULT: u64 = 1;
-const NO_TRY: u64 = 18446744073709551615;
 
 // The plan of one struct update (`desugar_struct_updates`): the expression's
 // start and end, the count of the variant's fields, then each field in
@@ -144,8 +143,6 @@ const PAYLOAD_PREFIX: Str = "$try";
 const UNPACK_PREFIX: Str = "$unpack";
 // The words of one `start, end` pair.
 const SPAN_WORDS: u64 = 2;
-// No span starts here: the pair has matched.
-const NO_SPAN: u64 = 18446744073709551615;
 
 struct Rewrite {
     scratch: WorkVectors,
@@ -170,8 +167,8 @@ struct Rewrite {
     field: u32,
 }
 
-// The offset of the `?` spanning `start..end` in `r.tries`, `NO_TRY` if none.
-fn registered(in r: Rewrite, start: u32, end: u32) -> u64 {
+// The offset of the `?` spanning `start..end` in `r.tries`, if one does.
+fn registered(in r: Rewrite, start: u32, end: u32) -> Option[u64] {
     let mut at: u64 = 0;
     let total = r.tries.len();
     loop {
@@ -181,11 +178,11 @@ fn registered(in r: Rewrite, start: u32, end: u32) -> u64 {
         if u64_at(in r.tries, at) == widen_u64(start)
             && u64_at(in r.tries, at +% 1) == widen_u64(end)
         {
-            return at;
+            return Option::Some(at);
         }
         at = (at +% TRY_WORDS) +% u64_at(in r.tries, at +% TRY_ANNOTATION_LEN_WORD);
     }
-    NO_TRY
+    Option::None
 }
 
 // A span one byte wide past every other: where the next struct update
@@ -530,14 +527,12 @@ fn rewrite_expr(inout r: Rewrite, id: u32) {
     let node = expr_at(in r.ast, id);
     rewrite_children(inout r, node);
     if node.kind == EX_TRY {
-        let at = registered(in r, node.start, node.end);
-        if at != NO_TRY {
+        if let Option::Some(at) = registered(in r, node.start, node.end) {
             rewrite_try(inout r, id, node, at);
         }
     }
     if node.kind == EX_STRUCT && !r.updates.is_empty() {
-        let plan = update_plan(in r, node.start, node.end);
-        if plan != NO_PLAN {
+        if let Option::Some(plan) = update_plan(in r, node.start, node.end) {
             rewrite_update(inout r, id, node, plan);
         }
     }
@@ -587,11 +582,8 @@ fn rewrite_view(inout r.{ast.exprs, count, next, as_slice}: Rewrite, id: u32, no
     r.count = r.count +% 1;
 }
 
-// `update_plan` found no plan for the expression.
-const NO_PLAN: u64 = 18446744073709551615;
-
-// The word index of the plan of the update spanning `start..end`, or NO_PLAN.
-fn update_plan(in r: Rewrite, start: u32, end: u32) -> u64 {
+// The word index of the plan of the update spanning `start..end`, if one does.
+fn update_plan(in r: Rewrite, start: u32, end: u32) -> Option[u64] {
     let mut at: u64 = 0;
     for guard in 0..r.updates.len() {
         if at >= r.updates.len() {
@@ -601,11 +593,11 @@ fn update_plan(in r: Rewrite, start: u32, end: u32) -> u64 {
         if u64_at(in r.updates, at +% UPDATE_START) == widen_u64(start)
             && u64_at(in r.updates, at +% UPDATE_END) == widen_u64(end)
         {
-            return at;
+            return Option::Some(at);
         }
         at = at +% (UPDATE_HEADER_WORDS +% (fields *% UPDATE_FIELD_WORDS));
     }
-    NO_PLAN
+    Option::None
 }
 
 // The type node the plan at `plan` gives the field `name`, or an inferred one.
@@ -815,7 +807,7 @@ pub fn desugar_option_tries(in a: Ast, in tries: Slice[u64], after: u64) -> Ast 
 // `match e { Option::Some($unpackK) => Option::Some($unpackK), Option::None => Option::None }`.
 // None when no expression matches. A pair that matches is overwritten, so that it matches no
 // other. `after` is past every span the module's checked world uses.
-pub fn desugar_packed_unpacks(in a: Ast, inout sites: ChunkSeq[u64], after: u64) -> Option[Ast] {
+pub fn desugar_packed_unpacks(in a: Ast, in sites: ChunkSeq[u64], after: u64) -> Option[Ast] {
     let mut ast = ast_clone_in_heap(in a);
     let some = ast.names.intern(in OPTION_SOME).id();
     let absent = ast.names.intern(in OPTION_NONE).id();
@@ -838,17 +830,21 @@ pub fn desugar_packed_unpacks(in a: Ast, inout sites: ChunkSeq[u64], after: u64)
         err: absent,
         field,
     };
+    // Whether each pair of `sites` has matched.
+    let mut matched = ChunkSeq::new[bool]();
+    matched.resize(sites.len() / SPAN_WORDS, false);
     let total = r.ast.exprs.len();
     for id in 0..total {
         let node = match r.ast.exprs.get(idx_from_raw[ExprNode](n32(id))) {
             Option::Some(node) => node,
             Option::None => continue,
         };
-        for i in 0..sites.len() / SPAN_WORDS {
-            if u64_at(in sites, i *% SPAN_WORDS) == widen_u64(node.start)
+        for i in 0..matched.len() {
+            if matched.try_get(i) == Option::Some(false)
+                && u64_at(in sites, i *% SPAN_WORDS) == widen_u64(node.start)
                 && u64_at(in sites, i *% SPAN_WORDS +% 1) == widen_u64(node.end)
             {
-                let _ = sites.try_set(i *% SPAN_WORDS, NO_SPAN);
+                let _ = matched.try_set(i, true);
                 rewrite_unpack(inout r, n32(id), node);
                 break;
             }
@@ -1088,7 +1084,6 @@ pub const FACT_ELEMENT: u64 = 1;
 pub const FACT_INTERVAL: u64 = 2;
 // A method call on a sequence, slice or text; the value is the receiver's pass.
 pub const FACT_RECEIVER: u64 = 3;
-const NO_FACT: u64 = 18446744073709551615;
 const COPY_ELEMENTS: u64 = 1;
 
 const IN_PASS: u8 = 0;
@@ -1111,8 +1106,8 @@ pub fn push_element_fact(inout facts: ChunkSeq[u64], kind: u64, start: u64, end:
     facts.push(value);
 }
 
-// The value of the fact of `kind` at `start..end`, NO_FACT if there is none.
-fn element_fact(in r: Rewrite, kind: u64, start: u32, end: u32) -> u64 {
+// The value of the fact of `kind` at `start..end`, if there is one.
+fn element_fact(in r: Rewrite, kind: u64, start: u32, end: u32) -> Option[u64] {
     let total = r.elements.len();
     let mut at: u64 = 0;
     loop {
@@ -1123,11 +1118,11 @@ fn element_fact(in r: Rewrite, kind: u64, start: u32, end: u32) -> u64 {
             && u64_at(in r.elements, at +% ELEMENT_START_WORD) == widen_u64(start)
             && u64_at(in r.elements, at +% ELEMENT_END_WORD) == widen_u64(end)
         {
-            return u64_at(in r.elements, at +% ELEMENT_VALUE_WORD);
+            return Option::Some(u64_at(in r.elements, at +% ELEMENT_VALUE_WORD));
         }
         at = at +% ELEMENT_FACT_WORDS;
     }
-    NO_FACT
+    Option::None
 }
 
 // `Rewriter::bottom`: the index `xs[i]` of a sequence or slice place that the
@@ -1147,10 +1142,10 @@ fn element_bottom(in r: Rewrite, e: u32) -> u32 {
         if n.kind == EX_FIELD {
             cur = n.a;
         } else if n.kind == EX_INDEX {
-            if element_fact(in r, FACT_INTERVAL, n.start, n.end) != NO_FACT {
+            if element_fact(in r, FACT_INTERVAL, n.start, n.end) != Option::None {
                 break;
             }
-            if cur != e && element_fact(in r, FACT_ELEMENT, n.start, n.end) != NO_FACT {
+            if cur != e && element_fact(in r, FACT_ELEMENT, n.start, n.end) != Option::None {
                 found = cur;
             }
             cur = n.a;
@@ -1164,7 +1159,7 @@ fn element_bottom(in r: Rewrite, e: u32) -> u32 {
 // Whether the elements of the sequence indexed at `site` are copy.
 fn element_copy(in r: Rewrite, site: u32) -> bool {
     let n = expr_at(in r.ast, site);
-    element_fact(in r, FACT_ELEMENT, n.start, n.end) == COPY_ELEMENTS
+    element_fact(in r, FACT_ELEMENT, n.start, n.end) == Option::Some(COPY_ELEMENTS)
 }
 
 // The name `e` is rooted at (`Place::root`), NONE for any other expression.
@@ -1231,8 +1226,7 @@ fn operand_hoisted(in a: Ast, e: u32, in roots: ChunkSeq[u32], inout work: Chunk
 // A sequence, slice or text receiver has a fact; otherwise some declaration
 // of the method taking `inout self` decides.
 fn element_receiver_pass(in r: Rewrite, call: ExprNode, callee: ExprNode) -> u8 {
-    let fact = element_fact(in r, FACT_RECEIVER, call.start, call.end);
-    if fact != NO_FACT {
+    if let Option::Some(fact) = element_fact(in r, FACT_RECEIVER, call.start, call.end) {
         return wrapping_u8(fact);
     }
     if has_name(in r.inouts.as_slice(), callee.b) {
@@ -1649,8 +1643,8 @@ fn element_argument(in r: Rewrite, arg: ArgNode) -> u32 {
     if e.kind != EX_INDEX || place_root(in r.ast, e.a) == none() {
         return none();
     }
-    if element_fact(in r, FACT_ELEMENT, e.start, e.end) == NO_FACT
-        || element_fact(in r, FACT_INTERVAL, e.start, e.end) != NO_FACT
+    if element_fact(in r, FACT_ELEMENT, e.start, e.end) == Option::None
+        || element_fact(in r, FACT_INTERVAL, e.start, e.end) != Option::None
     {
         return none();
     }
@@ -1916,7 +1910,7 @@ fn is_sequence_swap(in r: Rewrite, node: ExprNode) -> bool {
     if !symbol_eq(in r.ast, callee.b, in SWAP_NAME) || place_root(in r.ast, callee.a) == none() {
         return false;
     }
-    element_fact(in r, FACT_SEQ_RECEIVER, node.start, node.end) != NO_FACT
+    element_fact(in r, FACT_SEQ_RECEIVER, node.start, node.end) != Option::None
 }
 
 // `Rewriter::seq_swap`.

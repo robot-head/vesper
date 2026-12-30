@@ -96,12 +96,7 @@ const RUNTIME_LIVE: Str = "live_allocations";
 const RUNTIME_BOX_NEW: Str = "box_new";
 const E_COMPILE: u8 = 6;
 
-// A failed step's answer; the refusal is in `Planner::pending`.
-const FAIL: u32 = 4294967295;
-
-// `fail_words`: FAIL as a word count; and `fail_record_size`'s header and
-// smallest payload, in bytes.
-const FAIL_WORDS: u64 = 18446744073709551615;
+// `fail_record_size`'s header and smallest payload, in bytes.
 const FAIL_HEADER_BYTES: u64 = 8;
 const FAIL_MIN_PAYLOAD: u64 = 8;
 
@@ -757,27 +752,26 @@ impl Planner {
         self.push_anode(kind, name, false, a, 1)
     }
 
-    fn composite(inout self, function: u32, nd: TNode, kind: u8, name: u32) -> u32 {
+    fn composite(inout self, function: u32, nd: TNode, kind: u8, name: u32) -> Option[u32] {
         // Reserve contiguous child slots before recursively lowering each child.
         let a = self.akids.len();
         self.akids.resize(a +% nd.n, 0);
         for i in 0..nd.n {
-            let child = self.ty(function, self.tkid(nd, i));
-            if child == FAIL {
-                return FAIL;
-            }
+            guard let Option::Some(child) = self.ty(function, self.tkid(nd, i)) else {
+                return Option::None;
+            };
             let _ = self.akids.try_set(a +% i, child);
         }
-        self.push_anode(kind, name, false, a, nd.n)
+        Option::Some(self.push_anode(kind, name, false, a, nd.n))
     }
 
-    fn refuse3(inout self.{pending}, kind: u8, a: u32, b: u32, c: u32) -> u32 {
+    fn refuse3(inout self.{pending}, kind: u8, a: u32, b: u32, c: u32) -> Option[u32] {
         self.pending = Refusal { kind, a, b, c };
-        FAIL
+        Option::None
     }
 
     // `ExportError::Type { function, ty: t's display, reason }`.
-    fn refuse(inout self, function: u32, t: u32, in reason: Str) -> u32 {
+    fn refuse(inout self, function: u32, t: u32, in reason: Str) -> Option[u32] {
         let r = intern_text(inout self.names, reason);
         let d = self.node(t).disp;
         self.refuse3(E_TYPE, function, d, r)
@@ -977,71 +971,78 @@ impl Planner {
         )
     }
 
-    // `position`: where each owning form may cross. 0, or FAIL.
-    fn position(inout self, function: u32, source: u32, a: u32, pos: u8) -> u32 {
+    // `position`: where each owning form may cross. False records the refusal.
+    fn position(inout self, function: u32, source: u32, a: u32, pos: u8) -> bool {
         let n = self.anode(a);
         if self.contains_extern(a) && n.kind != K_EXTERN {
-            return self.refuse(
+            let _ = self.refuse(
                 function,
                 source,
                 "holds an opaque .vsys extern-type handle; Rust lends one only directly as an `in` parameter (export ABI v4)",
             );
+            return false;
         }
         if n.kind == K_EXTERN {
             if pos == TyPass::In {
-                return 0;
+                return true;
             }
-            return self.refuse(
+            let _ = self.refuse(
                 function,
                 source,
                 "is an opaque .vsys extern-type handle; Rust lends one only to an `in` parameter (export ABI v4)",
             );
+            return false;
         }
         if !self.owning(a) {
-            return 0;
+            return true;
         }
         if pos == POS_ERROR {
-            return self.refuse(function, source, "is not a copy type; error types must be copy");
+            let _ = self.refuse(function, source, "is not a copy type; error types must be copy");
+            return false;
         }
         if pos == POS_RESULT {
             let r = self.result_shape(a);
             if r == 0 {
-                return 0;
+                return true;
             }
             let d = self.node(source).disp;
-            return self.refuse3(E_TYPE, function, d, r);
+            let _ = self.refuse3(E_TYPE, function, d, r);
+            return false;
         }
         if n.kind == K_SLICE || n.kind == K_OBJECT {
-            return 0;
+            return true;
         }
         if n.kind == K_SEQ {
             if self.owning(self.akid(n, 0)) {
-                return self.refuse(function, source, SEQ_OF_HANDLES);
+                let _ = self.refuse(function, source, SEQ_OF_HANDLES);
+                return false;
             }
-            return 0;
+            return true;
         }
         if n.kind == K_NAMED && self.handle_type(n.name) {
-            return 0;
+            return true;
         }
         if n.kind == K_STR {
             if pos == TyPass::In || n.owned {
-                return 0;
+                return true;
             }
-            return self.refuse(
+            let _ = self.refuse(
                 function,
                 source,
                 "is a `Str` view, which crosses only as an `in` parameter",
             );
+            return false;
         }
-        self.refuse(
+        let _ = self.refuse(
             function,
             source,
             "owns memory; only sequences, slices, strings and handle types cross as parameters",
-        )
+        );
+        false
     }
 
     // `ExportError::Type` for a type without a layout.
-    fn no_layout(inout self, function: u32, t: u32) -> u32 {
+    fn no_layout(inout self, function: u32, t: u32) -> Option[u32] {
         let nd = self.node(t);
         let mut o = ChunkSeq::new[u8]();
         put(inout o, "has no layout: ");
@@ -1089,18 +1090,18 @@ impl Planner {
         }
     }
 
-    // `Planner::ty`: the ABI type of input type `t`, or FAIL.
-    fn ty(inout self, function: u32, t: u32) -> u32 {
+    // `Planner::ty`: the ABI type of input type `t`. `None` records the refusal.
+    fn ty(inout self, function: u32, t: u32) -> Option[u32] {
         let nd = self.node(t);
         let c = nd.class;
         // A `.vsys` callback type is a copy handle: an opaque word.
         if c == C_CALLBACK {
-            return self.leaf(K_CALLBACK, nd.name);
+            return Option::Some(self.leaf(K_CALLBACK, nd.name));
         }
         if c == C_EXTERN {
             if self.v4 {
                 let name = self.handle_name(nd.name);
-                return self.leaf(K_EXTERN, name);
+                return Option::Some(self.leaf(K_EXTERN, name));
             }
             return self.refuse(
                 function,
@@ -1109,21 +1110,20 @@ impl Planner {
             );
         }
         if c == C_WIDE || c == C_SCALAR {
-            return self.leaf(K_SCALAR, nd.name);
+            return Option::Some(self.leaf(K_SCALAR, nd.name));
         }
         if c == C_TUPLE {
             if nd.n == 0 {
                 let u = self.s_unit;
-                return self.leaf(K_SCALAR, u);
+                return Option::Some(self.leaf(K_SCALAR, u));
             }
             return self.composite(function, nd, K_TUPLE, 0);
         }
         if c == C_SEQ || c == C_SLICE {
             let elem = self.tkid(nd, 0);
-            let abi = self.ty(function, elem);
-            if abi == FAIL {
-                return FAIL;
-            }
+            guard let Option::Some(abi) = self.ty(function, elem) else {
+                return Option::None;
+            };
             if self.node(elem).mode != TyMode::Copy || self.owning(abi) {
                 let an = self.anode(abi);
                 let mut field = c == C_SEQ
@@ -1142,28 +1142,27 @@ impl Planner {
             }
             self.v2 = true;
             let kind = if c == C_SEQ { K_SEQ } else { K_SLICE };
-            return self.unary(kind, 0, abi);
+            return Option::Some(self.unary(kind, 0, abi));
         }
         if c == C_STRING || c == C_STR {
             self.v2 = true;
-            return self.push_anode(K_STR, 0, c == C_STRING, 0, 0);
+            return Option::Some(self.push_anode(K_STR, 0, c == C_STRING, 0, 0));
         }
         if c == C_BOX {
             self.v2 = true;
-            let mut inner: u32 = 0;
-            if nd.flag {
-                inner = self.leaf(K_OBJECT, nd.inner);
+            let inner = if nd.flag {
+                self.leaf(K_OBJECT, nd.inner)
             } else {
-                inner = self.ty(function, self.tkid(nd, 0));
-                if inner == FAIL {
-                    return FAIL;
-                }
-            }
-            return self.unary(K_BOX, 0, inner);
+                guard let Option::Some(boxed) = self.ty(function, self.tkid(nd, 0)) else {
+                    return Option::None;
+                };
+                boxed
+            };
+            return Option::Some(self.unary(K_BOX, 0, inner));
         }
         if c == C_OBJECT {
             self.v2 = true;
-            return self.leaf(K_OBJECT, nd.inner);
+            return Option::Some(self.leaf(K_OBJECT, nd.inner));
         }
         if c == C_NAMED {
             return self.named(function, t);
@@ -1171,7 +1170,7 @@ impl Planner {
         self.refuse(function, t, "has no fixed word layout")
     }
 
-    fn named(inout self, function: u32, t: u32) -> u32 {
+    fn named(inout self, function: u32, t: u32) -> Option[u32] {
         let nd = self.node(t);
         let n = nd.name;
         if !nd.has_adt {
@@ -1195,10 +1194,9 @@ impl Planner {
             return self.composite(function, nd, K_NAMED, n);
         }
         if n == self.s_atomic && nd.n == 1 {
-            let cell = self.ty(function, self.tkid(nd, 0));
-            if cell == FAIL {
-                return FAIL;
-            }
+            guard let Option::Some(cell) = self.ty(function, self.tkid(nd, 0)) else {
+                return Option::None;
+            };
             let a = self.unary(K_NAMED, n, cell);
             if !self.is_atomic(a) {
                 return self.refuse(
@@ -1208,7 +1206,7 @@ impl Planner {
                 );
             }
             self.v2 = true;
-            return a;
+            return Option::Some(a);
         }
         if nd.n != 0 {
             return self.refuse(
@@ -1275,10 +1273,9 @@ impl Planner {
                         Option::Some(x) => x,
                         Option::None => LField { name: 0, ty: 0, offset: 0 },
                     };
-                    let fty = self.ty(function, lf.ty);
-                    if fty == FAIL {
-                        return FAIL;
-                    }
+                    guard let Option::Some(fty) = self.ty(function, lf.ty) else {
+                        return Option::None;
+                    };
                     if self.contains_extern(fty) || is_handle {
                         let mut reason: u32 = 0;
                         if self.contains_extern(fty) {
@@ -1313,7 +1310,7 @@ impl Planner {
             d.vn = nd.ln;
             let ok2 = self.decls.try_set(di, d);
         }
-        self.leaf(K_NAMED, n)
+        Option::Some(self.leaf(K_NAMED, n))
     }
 
     // The name the interface and the binding give the `.vsys` handle `s`. A
@@ -1383,8 +1380,8 @@ impl Planner {
         0
     }
 
-    // `fail_record_size(world, f) / 8`, or FAIL (`ExportError::Compile`).
-    fn fail_words(inout self, f: FnIn) -> u64 {
+    // `fail_record_size(world, f) / 8`. `None` records `ExportError::Compile`.
+    fn fail_words(inout self, f: FnIn) -> Option[u64] {
         let mut payload: u64 = FAIL_MIN_PAYLOAD;
         for i in 0..f.en {
             let e = match self.effs.try_get(f.ea +% i) {
@@ -1396,7 +1393,7 @@ impl Planner {
                 if !nd.lok {
                     let r = nd.lreason;
                     let x = self.refuse3(E_COMPILE, r, 0, 0);
-                    return FAIL_WORDS;
+                    return Option::None;
                 }
                 if nd.size > payload {
                     payload = nd.size;
@@ -1404,17 +1401,17 @@ impl Planner {
             }
         }
         let bytes = FAIL_HEADER_BYTES +% (((payload +% WORD_ROUND_UP) / WORD_BYTES) *% WORD_BYTES);
-        bytes / WORD_BYTES
+        Option::Some(bytes / WORD_BYTES)
     }
 
     // `Planner::function`: the exported function of input function `fi`,
-    // or FAIL.
-    fn function(inout self, fi: u64) -> u32 {
+    // `None` records the refusal.
+    fn function(inout self, fi: u64) -> Option[u32] {
         let pa = self.pouts.len();
         let ea = self.errs.len();
         let la = self.fn_libs.len();
         let id = self.append_function(fi, pa, ea, la);
-        if id == FAIL {
+        if id == Option::None {
             self.pouts.truncate(pa);
             self.errs.truncate(ea);
             self.fn_libs.truncate(la);
@@ -1422,9 +1419,9 @@ impl Planner {
         id
     }
 
-    fn append_function(inout self, fi: u64, pa: u64, ea: u64, la: u64) -> u32 {
+    fn append_function(inout self, fi: u64, pa: u64, ea: u64, la: u64) -> Option[u32] {
         guard let Option::Some(f) = self.fns.try_get(fi) else {
-            return FAIL;
+            return Option::None;
         };
         let function = f.name;
         if f.generics {
@@ -1439,16 +1436,15 @@ impl Planner {
         }
         for i in 0..f.en {
             guard let Option::Some(e) = self.effs.try_get(f.ea +% i) else {
-                return FAIL;
+                return Option::None;
             };
             if e.name == self.s_fail && !e.labeled && e.n == 1 {
                 let arg = u32_at(in self.eff_args, e.a);
-                let t = self.ty(function, arg);
-                if t == FAIL {
-                    return FAIL;
-                }
-                if self.position(function, arg, t, POS_ERROR) == FAIL {
-                    return FAIL;
+                guard let Option::Some(t) = self.ty(function, arg) else {
+                    return Option::None;
+                };
+                if !self.position(function, arg, t, POS_ERROR) {
+                    return Option::None;
                 }
                 self.errs.push(t);
             } else {
@@ -1468,14 +1464,13 @@ impl Planner {
         }
         for i in 0..f.pn {
             guard let Option::Some(p) = self.params_in.try_get(f.pa +% i) else {
-                return FAIL;
+                return Option::None;
             };
-            let t = self.ty(function, p.ty);
-            if t == FAIL {
-                return FAIL;
-            }
-            if self.position(function, p.ty, t, p.pass) == FAIL {
-                return FAIL;
+            guard let Option::Some(t) = self.ty(function, p.ty) else {
+                return Option::None;
+            };
+            if !self.position(function, p.ty, t, p.pass) {
+                return Option::None;
             }
             if p.pass == TyPass::Inout {
                 self.v2 = true;
@@ -1497,12 +1492,11 @@ impl Planner {
                 in_place: false,
             });
         }
-        let result = self.ty(function, f.result);
-        if result == FAIL {
-            return FAIL;
-        }
-        if self.position(function, f.result, result, POS_RESULT) == FAIL {
-            return FAIL;
+        guard let Option::Some(result) = self.ty(function, f.result) else {
+            return Option::None;
+        };
+        if !self.position(function, f.result, result, POS_RESULT) {
+            return Option::None;
         }
         let wide_result = self.wide_by_pointer(result);
         let rn = self.node(f.result);
@@ -1512,10 +1506,10 @@ impl Planner {
         let mut fail: u64 = 0;
         if self.errs.len() > ea {
             let words = self.fail_words(f);
-            if words == FAIL_WORDS {
-                return FAIL;
-            }
-            fail = words +% 1;
+            guard let Option::Some(count) = words else {
+                return Option::None;
+            };
+            fail = count +% 1;
         }
         if self.fn_libs.len() > la {
             self.v2 = true;
@@ -1543,19 +1537,18 @@ impl Planner {
             ln: self.fn_libs.len() -% la,
             result_in_place: false,
         });
-        id
+        Option::Some(id)
     }
 
-    fn constant(inout self, ci: u64) -> u32 {
+    fn constant(inout self, ci: u64) -> Option[u32] {
         guard let Option::Some(c) = self.const_ins.try_get(ci) else {
-            return FAIL;
+            return Option::None;
         };
-        let result = self.ty(c.name, c.ty);
-        if result == FAIL {
-            return FAIL;
-        }
-        if self.position(c.name, c.ty, result, POS_RESULT) == FAIL {
-            return FAIL;
+        guard let Option::Some(result) = self.ty(c.name, c.ty) else {
+            return Option::None;
+        };
+        if !self.position(c.name, c.ty, result, POS_RESULT) {
+            return Option::None;
         }
         let wide_result = self.wide_by_pointer(result);
         let rn = self.node(c.ty);
@@ -1587,7 +1580,7 @@ impl Planner {
             val_kind: c.val_kind,
             val_bits: c.val_bits,
         });
-        id
+        Option::Some(id)
     }
 
     fn const_out(in self, i: u64) -> ConstOut {
@@ -1647,8 +1640,8 @@ impl Planner {
         }
     }
 
-    // -1, 0 or 1 as symbol `a`'s bytes compare with `b`'s.
-    fn cmp(in self, a: u32, b: u32) -> i64 {
+    // How symbol `a`'s bytes compare with `b`'s.
+    fn cmp(in self, a: u32, b: u32) -> Ordering {
         let na = self.names.size(a);
         let nb = self.names.size(b);
         let n = if na < nb { na } else { nb };
@@ -1656,18 +1649,18 @@ impl Planner {
             let x = self.names.byte(a, i);
             let y = self.names.byte(b, i);
             if x < y {
-                return -1;
+                return Ordering::Less;
             }
             if x > y {
-                return 1;
+                return Ordering::Greater;
             }
         }
         if na < nb {
-            -1
+            Ordering::Less
         } else if na > nb {
-            1
+            Ordering::Greater
         } else {
-            0
+            Ordering::Equal
         }
     }
 
@@ -1842,8 +1835,7 @@ pub fn plan(inout p: Planner) {
         }
         let _ = f.dyn_trait;
         let _ = f.dyn_param;
-        let id = p.function(fi);
-        if id == FAIL {
+        if p.function(fi) == Option::None {
             p.push_refusal();
         }
     }
@@ -1868,8 +1860,7 @@ pub fn plan(inout p: Planner) {
         p.v2 = true;
     }
     for ci in 0..p.const_ins.len() {
-        let id = p.constant(ci);
-        if id == FAIL {
+        if p.constant(ci) == Option::None {
             p.push_refusal();
         }
     }
@@ -1945,7 +1936,7 @@ pub fn plan(inout p: Planner) {
                 break;
             }
             let prev = p.r#out(j -% 1);
-            if p.cmp(prev.name, x.name) <= 0 {
+            if p.cmp(prev.name, x.name) != Ordering::Greater {
                 break;
             }
             let ok = p.outs.try_set(j, prev);
@@ -1962,7 +1953,7 @@ pub fn plan(inout p: Planner) {
                 break;
             }
             let prev = p.const_out(j -% 1);
-            if p.cmp(prev.name, x.name) <= 0 {
+            if p.cmp(prev.name, x.name) != Ordering::Greater {
                 break;
             }
             let ok = p.const_outs.try_set(j, prev);
@@ -2018,7 +2009,7 @@ pub fn plan(inout p: Planner) {
         let mut j = i;
         while j > 0 {
             let prev = p.decl(j -% 1);
-            if p.cmp(prev.name, row.name) <= 0 {
+            if p.cmp(prev.name, row.name) != Ordering::Greater {
                 break;
             }
             let _ = p.decls.try_set(j, prev);
