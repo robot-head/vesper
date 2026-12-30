@@ -15,7 +15,7 @@ use self::types::{
     WheelConfig,
     WheelConfigError,
 };
-use self::util::{at, filled, max_packet_number, max_time_ns, nil};
+use self::util::{at, filled, link_of, max_packet_number, max_time_ns};
 use self::wheel::{WheelCore, ix};
 use self::wheel_api::wheel_core_new;
 
@@ -58,16 +58,16 @@ impl LeaseCore {
         mix(tag, pn) & self.mask
     }
 
-    // The index slot holding the key, or `nil()`.
-    fn find(in self, tag: u64, pn: u64) -> u64 {
+    // The index slot holding the key, if the key is leased.
+    fn find(in self, tag: u64, pn: u64) -> Option[u64] {
         let mut i = self.home(tag, pn);
         loop {
             let s = at(in self.s_space.as_slice(), i);
             if s == 0 {
-                break nil();
+                break Option::None;
             }
             if s == (tag +% 1) && at(in self.s_pn.as_slice(), i) == pn {
-                break i;
+                break Option::Some(i);
             }
             i = (i +% 1) & self.mask;
         }
@@ -133,7 +133,7 @@ impl LeaseCore {
             return Result::Err(ParkErrorKind::PacketNumberTooLarge);
         }
         let tag = space_tag(space);
-        if self.find(tag, pn) != nil() {
+        if self.find(tag, pn).is_some() {
             return Result::Err(ParkErrorKind::DuplicatePacket);
         }
         let (index, generation) = match self.wheel.insert(deadline_ns) {
@@ -160,10 +160,9 @@ impl LeaseCore {
     }
 
     fn on_ack(inout self, space: PacketNumberSpace, pn: u64) -> Result[u64, LeaseError] {
-        let i = self.find(space_tag(space), pn);
-        if i == nil() {
+        let Option::Some(i) = self.find(space_tag(space), pn) else {
             return Result::Err(LeaseError::NotOutstanding);
-        }
+        };
         let (index, generation) = self.remove_at(i);
         match self.wheel.check(index, generation) {
             Option::Some(_) => Result::Err(LeaseError::NotOutstanding),
@@ -186,10 +185,9 @@ impl LeaseCore {
             return Result::Err(LeaseError::DeadlineOutOfRange);
         }
         let tag = space_tag(space);
-        let i = self.find(tag, pn);
-        if i == nil() {
+        let Option::Some(i) = self.find(tag, pn) else {
             return Result::Err(LeaseError::NotOutstanding);
-        }
+        };
         let old = at(in self.s_index.as_slice(), i);
         let generation = at(in self.s_generation.as_slice(), i);
         match self.wheel.check(old, generation) {
@@ -217,8 +215,7 @@ impl LeaseCore {
     fn forget(inout self, index: u64) {
         let tag = at(in self.k_space.as_slice(), index);
         let pn = at(in self.k_pn.as_slice(), index);
-        let i = self.find(tag, pn);
-        if i != nil() {
+        if let Option::Some(i) = self.find(tag, pn) {
             let _stale = self.remove_at(i);
         }
     }
@@ -262,7 +259,7 @@ impl LeaseCore {
         // wheel is drained here directly rather than through its pairs.
         let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](self.wheel.len);
         for index in 0..self.wheel.capacity {
-            if at(in self.wheel.e.as_slice(), ix(index, 6)) != nil() {
+            if link_of(at(in self.wheel.e.as_slice(), ix(index, 6))).is_some() {
                 self.wheel.unlink(index);
                 self.wheel.release(index);
                 r#out.push(index);
@@ -312,7 +309,7 @@ pub fn lease_core_next_wake_hint_ns(in l: LeaseCore) -> Option[u64] {
 }
 
 pub fn lease_core_contains(in l: LeaseCore, space: PacketNumberSpace, pn: u64) -> bool {
-    l.find(space_tag(space), pn) != nil()
+    l.find(space_tag(space), pn).is_some()
 }
 
 // Park a lease; its wheel index.
