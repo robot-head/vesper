@@ -996,22 +996,33 @@ fn unit(node: ExprNode) -> ExprNode {
 const SPAN_WIDTH: u64 = 2;
 const END_OF_CHAIN: u64 = 18446744073709551615;
 
-struct AdapterSites {
+copy struct AdapterGroup {
     function: FnNode,
-    statements: ChunkSeq[u32],
+    first: u64,
+}
+
+copy struct AdapterSite {
+    statement: u32,
+    next: u64,
+}
+
+struct AdapterSites {
+    groups: ChunkSeq[AdapterGroup],
+    statements: ChunkSeq[AdapterSite],
 }
 
 // Rewriting a field read can expose a callback in a later literal, but
 // never creates a struct literal at an existing statement. Keep all such
 // lets in statement order for each enclosing function that lends.
-fn adapter_sites(in a: Ast) -> ChunkSeq[AdapterSites] {
-    let mut groups = ChunkSeq::new[AdapterSites]();
+fn adapter_sites(in a: Ast) -> AdapterSites {
+    let mut groups = ChunkSeq::new[AdapterGroup]();
+    let mut statements = ChunkSeq::new[AdapterSite]();
     let mut spans = ChunkSeq::new[u64]();
     for f in a.fns.items.as_slice() {
         for i in 0..list_len(in a, f.params) {
             let p = param_at(in a, list_at(in a, f.params, i));
             if lent_callback(in a, p) {
-                groups.push(AdapterSites { function: f, statements: ChunkSeq::new[u32]() });
+                groups.push(AdapterGroup { function: f, first: END_OF_CHAIN });
                 spans.push(widen_u64(f.start));
                 // Index the inclusive end too, for an empty span at f.end.
                 spans.push(widen_u64(f.end) +% 1);
@@ -1020,12 +1031,14 @@ fn adapter_sites(in a: Ast) -> ChunkSeq[AdapterSites] {
         }
     }
     if groups.is_empty() {
-        return groups;
+        return AdapterSites { groups, statements };
     }
     let index = index_spans(in spans, SPAN_WIDTH);
-    let mut any = false;
-    for i in 0..a.stmts.len() {
-        let id = wrapping_u32(i);
+    // Prepend in reverse order to retain each function's statement order.
+    let mut end = a.stmts.len();
+    while end > 0 {
+        end = end -% 1;
+        let id = wrapping_u32(end);
         let stmt = stmt_at(in a, id);
         if stmt.kind != STMT_LET || pat_at(in a, stmt.pat).kind != PAT_BIND {
             continue;
@@ -1040,24 +1053,21 @@ fn adapter_sites(in a: Ast) -> ChunkSeq[AdapterSites] {
             link = u64_at(in index.links, link);
             if let Option::Some(group) = groups.try_get_mut(owner) {
                 if inside(value, group.function) {
-                    group.statements.push(id);
-                    any = true;
+                    let next = group.first;
+                    group.first = statements.len();
+                    statements.push(AdapterSite { statement: id, next });
                 }
             }
         }
     }
-    if any {
-        groups
-    } else {
-        ChunkSeq::new[AdapterSites]()
-    }
+    AdapterSites { groups, statements }
 }
 
 // `a` with each adapter of a lent callback written as the callback and the
 // other fields' bindings. None when `a` holds no such adapter.
 pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
-    let groups = adapter_sites(in a);
-    if groups.is_empty() {
+    let sites = adapter_sites(in a);
+    if sites.statements.is_empty() {
         return Option::None;
     }
     let mut module = ast_clone_in_heap(in a);
@@ -1065,9 +1075,21 @@ pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
     let mut changed = false;
     let mut bindings = empty_bindings();
     let mut uses = empty_uses();
-    for group in groups.as_slice() {
-        for id in group.statements.as_slice() {
-            if adapt(inout module, group.function, id, inout findings, inout bindings, inout uses) {
+    for group in sites.groups.as_slice() {
+        let mut link = group.first;
+        while link != END_OF_CHAIN {
+            let Option::Some(site) = sites.statements.try_get(link) else {
+                break;
+            };
+            link = site.next;
+            if adapt(
+                inout module,
+                group.function,
+                site.statement,
+                inout findings,
+                inout bindings,
+                inout uses,
+            ) {
                 changed = true;
             }
         }
@@ -1085,21 +1107,31 @@ test {
     fn test_adapter_sites_keep_chains_in_their_own_function() -> bool {
         let src = "struct Hold[F] { f: F } fn first(g: fn()) { let a = Hold { f: g }; let b = Hold { f: a.f }; (b.f)(); } fn plain() { let d = Hold { f: 1 }; } fn last(h: fn()) { let c = Hold { f: h }; (c.f)(); }";
         let a = lower_source(in src).ast;
-        let groups = adapter_sites(in a);
-        let Option::Some(first) = groups.try_get(0) else {
+        let sites = adapter_sites(in a);
+        let Option::Some(first) = sites.groups.try_get(0) else {
             return false;
         };
-        let Option::Some(last) = groups.try_get(1) else {
+        let Option::Some(last) = sites.groups.try_get(1) else {
+            return false;
+        };
+        let Option::Some(left) = sites.statements.try_get(first.first) else {
+            return false;
+        };
+        let Option::Some(middle) = sites.statements.try_get(left.next) else {
+            return false;
+        };
+        let Option::Some(right) = sites.statements.try_get(last.first) else {
             return false;
         };
         let Option::Some(adapted) = lent_adapter_module(in a) else {
             return false;
         };
-        groups.len() == 2
-            && first.statements.len() == 2
-            && word(in first.statements.as_slice(), 0) < word(in first.statements.as_slice(), 1)
-            && last.statements.len() == 1
-            && word(in first.statements.as_slice(), 1) < word(in last.statements.as_slice(), 0)
+        sites.groups.len() == 2
+            && sites.statements.len() == 3
+            && left.statement < middle.statement
+            && middle.statement < right.statement
+            && middle.next == END_OF_CHAIN
+            && right.next == END_OF_CHAIN
             && adapted.findings.is_empty()
     }
 }
