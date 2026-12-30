@@ -2461,6 +2461,92 @@ impl Gen {
         extra.extend(in fields.as_slice());
         self.recycle_words(sink covered);
         self.recycle_words(sink fields);
+        if !data {
+            self.body_repeat_operands(in h, inout ops);
+        }
+        true
+    }
+
+    // `[x; n]` lowers each element to its own constant or read, then its
+    // conversion for a suffixed literal. When every element of a tuple is the
+    // same such value, each field takes the first one's, which the emitter can
+    // then store by a loop.
+    fn body_repeat_operands(in self, in h: Header, inout ops: ChunkSeq[u64]) {
+        let n = ops.len();
+        if n < 2 {
+            return;
+        }
+        let f = self.program.function(self.fi);
+        // An operand is an index into the typed values (`h.vid`), which
+        // skips the IR values that have no type.
+        let head = self.body_def_index(f, u64_at(in h.vid, u64_at(in ops, 0)));
+        let last = self.body_def_index(f, u64_at(in h.vid, u64_at(in ops, n -% 1)));
+        if head == NONE64 || last == NONE64 || last < head {
+            return;
+        }
+        let mut start = head;
+        let first = self.program.inst(head);
+        if first.op == Op::Unary {
+            start = self.body_def_index(f, self.program.op(inc(first.a)));
+            if start == NONE64 || start > head {
+                return;
+            }
+        }
+        // Only these run from the first element to the last, so no write
+        // separates two reads.
+        for x in start..inc(last) {
+            let inst = self.program.inst(x);
+            let pure = inst.op == Op::Const
+                || inst.op == Op::Read
+                || (inst.op == Op::Unary && inst.fallible == 0);
+            if !pure {
+                return;
+            }
+        }
+        for k in 1..n {
+            let at = self.body_def_index(f, u64_at(in h.vid, u64_at(in ops, k)));
+            if at == NONE64 || at <= head || at > last || !self.body_same_value(f, head, at) {
+                return;
+            }
+        }
+        for k in 1..n {
+            let value = u64_at(in ops, 0);
+            set(inout ops, k, value);
+        }
+    }
+
+    // Whether instructions `x` and `y` of `f` give the same value: the same
+    // constant or read, or the same conversion of one.
+    fn body_same_value(in self, f: FnRow, x: u64, y: u64) -> bool {
+        let a = self.program.inst(x);
+        let b = self.program.inst(y);
+        if a.op != b.op || a.ty != b.ty || a.n != b.n {
+            return false;
+        }
+        if a.op != Op::Unary {
+            return self.body_same_operands(a, b);
+        }
+        let from_a = self.body_def_index(f, self.program.op(inc(a.a)));
+        let from_b = self.body_def_index(f, self.program.op(inc(b.a)));
+        if self.program.op(a.a) != self.program.op(b.a) || from_a == NONE64 || from_b == NONE64 {
+            return false;
+        }
+        let c = self.program.inst(from_a);
+        let d = self.program.inst(from_b);
+        (c.op == Op::Const || c.op == Op::Read)
+            && c.op == d.op
+            && c.ty == d.ty
+            && c.n == d.n
+            && self.body_same_operands(c, d)
+    }
+
+    // Whether two instructions of one size have the same operand words.
+    fn body_same_operands(in self, a: InstRow, b: InstRow) -> bool {
+        for j in 0..a.n {
+            if self.program.op(add(a.a, j)) != self.program.op(add(b.a, j)) {
+                return false;
+            }
+        }
         true
     }
 
