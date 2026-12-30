@@ -2,7 +2,7 @@
 // (rustls-webpki 0.103 `cert.rs`, `x509.rs`, `trust_anchor.rs`). A parsed
 // certificate is a record of words in the caller's work buffer: every field
 // is a `(start, end)` pair of offsets into the input blob, an extension the
-// certificate lacks has `ABSENT` as its start.
+// certificate lacks has no span (`optional_field`).
 use self::pki_der::{
     E_BAD_DER,
     E_EXTENSION_VALUE_INVALID,
@@ -59,7 +59,15 @@ pub const C_SAN: u64 = 26;
 // issuer's signature covers.
 pub const C_TBS_FULL: u64 = 28;
 
-pub const ABSENT: u64 = 0xffff_ffff_ffff_ffff;
+// The bytes `[s, e)` of one DER value.
+pub copy struct DerSpan {
+    pub s: u64,
+    pub e: u64,
+}
+
+// The start word a record holds for an optional field it lacks.
+@allow(adhoc_sentinel_protocol, reason = "the stored form of an absent field in a scratch record")
+const ABSENT: u64 = 0xffff_ffff_ffff_ffff;
 
 // The `id-ce` arc, 2.5.29, as DER content bytes, and the extension numbers
 // under it that certificates use.
@@ -88,9 +96,23 @@ pub fn cert_field(in w: Slice[u64], base: u64, f: u64) -> (u64, u64) {
     field(in w, base, f)
 }
 
+// Marks the optional field `f` of the record at `base` as absent.
+pub fn clear_field(inout w: Slice[u64], base: u64, f: u64) {
+    set_field(inout w, base, f, ABSENT, 0);
+}
+
 // Whether an optional extension field is present.
 pub fn has_field(in w: Slice[u64], base: u64, f: u64) -> bool {
     wget(in w, base +% f) != ABSENT
+}
+
+// The span of the optional field `f`, or `None` when the record lacks it.
+pub fn optional_field(in w: Slice[u64], base: u64, f: u64) -> Option[DerSpan] {
+    if !has_field(in w, base, f) {
+        return Option::None;
+    }
+    let (s, e) = field(in w, base, f);
+    Option::Some(DerSpan { s, e })
 }
 
 // `Cert::from_input`, writing the record at `base`. `ignore_critical` is
@@ -104,12 +126,12 @@ pub fn parse_cert(
     inout w: Slice[u64],
     base: u64,
 ) -> u64 {
-    set_field(inout w, base, C_BASIC_CONSTRAINTS, ABSENT, 0);
-    set_field(inout w, base, C_KEY_USAGE, ABSENT, 0);
-    set_field(inout w, base, C_EKU, ABSENT, 0);
-    set_field(inout w, base, C_NAME_CONSTRAINTS, ABSENT, 0);
-    set_field(inout w, base, C_CRL_DP, ABSENT, 0);
-    set_field(inout w, base, C_SAN, ABSENT, 0);
+    clear_field(inout w, base, C_BASIC_CONSTRAINTS);
+    clear_field(inout w, base, C_KEY_USAGE);
+    clear_field(inout w, base, C_EKU);
+    clear_field(inout w, base, C_NAME_CONSTRAINTS);
+    clear_field(inout w, base, C_CRL_DP);
+    clear_field(inout w, base, C_SAN);
     // Certificate ::= SEQUENCE { tbs, signatureAlgorithm, signature }.
     let (e0, outer_s, outer_e) = nested(in b, cs, ce, TAG_SEQUENCE, trailing(TD_SIGNED_DATA));
     if e0 != E_OK {
@@ -273,17 +295,17 @@ fn one_extension(
     if in_ce {
         let last = byte_at(in b, id_s +% 2);
         let slot = match last {
-            EXT_KEY_USAGE => C_KEY_USAGE,
-            EXT_SUBJECT_ALT_NAME => C_SAN,
-            EXT_BASIC_CONSTRAINTS => C_BASIC_CONSTRAINTS,
-            EXT_NAME_CONSTRAINTS => C_NAME_CONSTRAINTS,
-            EXT_CRL_DISTRIBUTION_POINTS => C_CRL_DP,
-            EXT_EXTENDED_KEY_USAGE => C_EKU,
-            _ => ABSENT,
+            EXT_KEY_USAGE => Option::Some(C_KEY_USAGE),
+            EXT_SUBJECT_ALT_NAME => Option::Some(C_SAN),
+            EXT_BASIC_CONSTRAINTS => Option::Some(C_BASIC_CONSTRAINTS),
+            EXT_NAME_CONSTRAINTS => Option::Some(C_NAME_CONSTRAINTS),
+            EXT_CRL_DISTRIBUTION_POINTS => Option::Some(C_CRL_DP),
+            EXT_EXTENDED_KEY_USAGE => Option::Some(C_EKU),
+            _ => Option::None,
         };
-        if slot != ABSENT {
+        if let Option::Some(slot) = slot {
             known = true;
-            if wget(in w, base +% slot) != ABSENT {
+            if has_field(in w, base, slot) {
                 handled_err = E_EXTENSION_VALUE_INVALID;
             } else if last == EXT_KEY_USAGE {
                 set_field(inout w, base, slot, vs, ve);
@@ -316,7 +338,7 @@ pub fn parse_anchor(in b: Slice[u8], cs: u64, ce: u64, inout w: Slice[u64], base
     if e != E_UNSUPPORTED_CERT_VERSION {
         return e;
     }
-    set_field(inout w, base, C_NAME_CONSTRAINTS, ABSENT, 0);
+    clear_field(inout w, base, C_NAME_CONSTRAINTS);
     parse_v1_anchor(in b, cs, ce, inout w, base)
 }
 

@@ -10,8 +10,12 @@ use self::gpa::{
 const PAGE_MASK: u64 = 4095;
 const MAX_PFN: u64 = 1099511627776;
 const U64_MAX: u64 = 18446744073709551615;
-const MMAP_ERR_INVALID: u64 = 18446744073709551615;
-const MMAP_ERR_CONFLICT: u64 = 18446744073709551614;
+
+// Why a host mapping reply or an unmap request is refused.
+pub copy enum MmapFault {
+    MmapRefused,
+    MmapConflict,
+}
 
 // Returns 0 = Ok, 1 = HostTimeNonMonotonic, 2 = HostTimeJump.
 pub fn validate_clock(has_prev: u64, prev: u64, max_step: u64, reported: u64) -> u64 {
@@ -27,8 +31,8 @@ pub fn validate_clock(has_prev: u64, prev: u64, max_step: u64, reported: u64) ->
 }
 
 // Validate a host mmap reply against `[win_start, win_end)` and `mapped`,
-// inserting on success. Returns `new_count`, or `MMAP_ERR_INVALID` /
-// `MMAP_ERR_CONFLICT` (overlap).
+// inserting on success. Returns `new_count`, or `MmapRefused` /
+// `MmapConflict` (overlap).
 pub fn accept_mmap(
     inout iv: Slice[u64],
     count: u64,
@@ -37,27 +41,27 @@ pub fn accept_mmap(
     addr: u64,
     len: u64,
     req_len: u64,
-) -> u64 {
+) -> Result[u64, MmapFault] {
     if len == 0 || len != req_len || (addr & PAGE_MASK) != 0 || (len & PAGE_MASK) != 0 {
-        return MMAP_ERR_INVALID;
+        return Result::Err[u64, MmapFault](MmapFault::MmapRefused);
     }
     if addr > (U64_MAX -% len) {
-        return MMAP_ERR_INVALID;
+        return Result::Err[u64, MmapFault](MmapFault::MmapRefused);
     }
     let end: u64 = addr +% len;
     if addr < win_start || end > win_end {
-        return MMAP_ERR_INVALID;
+        return Result::Err[u64, MmapFault](MmapFault::MmapRefused);
     }
     let sp: u64 = addr >> 12;
     let ep: u64 = end >> 12;
     if gpa_first_overlap(in iv, count, sp, ep) < MAX_PFN {
-        return MMAP_ERR_CONFLICT;
+        return Result::Err[u64, MmapFault](MmapFault::MmapConflict);
     }
-    gpa_insert(inout iv, count, sp, ep)
+    Result::Ok[u64, MmapFault](gpa_insert(inout iv, count, sp, ep))
 }
 
 // Validate and remove a tracked host mmap range. Returns `new_count`, or
-// `MMAP_ERR_INVALID` / `MMAP_ERR_CONFLICT` (untracked).
+// `MmapRefused` / `MmapConflict` (untracked).
 pub fn unmap(
     inout iv: Slice[u64],
     count: u64,
@@ -65,23 +69,23 @@ pub fn unmap(
     win_end: u64,
     addr: u64,
     len: u64,
-) -> u64 {
+) -> Result[u64, MmapFault] {
     if len == 0 || (addr & PAGE_MASK) != 0 || (len & PAGE_MASK) != 0 {
-        return MMAP_ERR_INVALID;
+        return Result::Err[u64, MmapFault](MmapFault::MmapRefused);
     }
     if addr > (U64_MAX -% len) {
-        return MMAP_ERR_INVALID;
+        return Result::Err[u64, MmapFault](MmapFault::MmapRefused);
     }
     let end: u64 = addr +% len;
     if addr < win_start || end > win_end {
-        return MMAP_ERR_INVALID;
+        return Result::Err[u64, MmapFault](MmapFault::MmapRefused);
     }
     let sp: u64 = addr >> 12;
     let ep: u64 = end >> 12;
     if gpa_covers(in iv, count, sp, ep) == 0 {
-        return MMAP_ERR_CONFLICT;
+        return Result::Err[u64, MmapFault](MmapFault::MmapConflict);
     }
-    gpa_remove(inout iv, count, sp, ep)
+    Result::Ok[u64, MmapFault](gpa_remove(inout iv, count, sp, ep))
 }
 
 // ---------------------------------------------------------------------------
@@ -108,9 +112,6 @@ const FOREIGN: u64 = 0;
 // Verdicts of `len_within` and `flush_fits`.
 const WITHIN: u64 = 0;
 const OUT_OF_RANGE: u64 = 1;
-
-// `region_alloc` answer when the private region cannot hold the request.
-const REGION_EXHAUSTED: u64 = 18446744073709551615;
 
 // Mark `slot` granted. `GRANT_BAD_SLOT` when it is out of range or already
 // granted (the table is untouched).
@@ -156,13 +157,14 @@ pub fn len_within(reported: u64, limit: u64) -> u64 {
 }
 
 // Carving `len` bytes out of a private region of `cap` bytes of which
-// `used` are taken: the new `used`, or `REGION_EXHAUSTED`.
-pub fn region_alloc(used: u64, cap: u64, len: u64) -> u64 {
+// `used` are taken: the new `used`, or `None` when the region cannot hold
+// the request.
+pub fn region_alloc(used: u64, cap: u64, len: u64) -> Option[u64] {
     let free = cap -% used;
     if used > cap || len > free {
-        return REGION_EXHAUSTED;
+        return Option::None;
     }
-    used +% len
+    Option::Some(used +% len)
 }
 
 // A sealed frame of `head_len + body_len` bytes must fit a slot of `cap`

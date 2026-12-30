@@ -10,7 +10,6 @@
 use @vesper/crypto::{EcdsaAlg, RsaAlg, ed25519_verify};
 use self::distrusted::{DISTRUSTED_COUNT, DISTRUSTED_KEY_LEN, distrusted_byte};
 use self::pki_cert::{
-    ABSENT,
     CERT_WORDS,
     C_ALG,
     C_BASIC_CONSTRAINTS,
@@ -26,8 +25,10 @@ use self::pki_cert::{
     C_TBS,
     C_TBS_FULL,
     C_VALIDITY,
+    DerSpan,
     cert_field,
     has_field,
+    optional_field,
     parse_anchor,
     parse_cert,
 };
@@ -106,6 +107,7 @@ pub const META_SPAN_WORDS: u64 = 2;
 
 // How CRLs apply (`RevocationScope`): none, every certificate (unknown
 // status is an error), or only those a CRL covers (unknown status passes).
+@allow(adhoc_sentinel_protocol, reason = "the parameter word of RevocationScope::RsNone")
 pub const SCOPE_NONE: u64 = 0;
 pub const SCOPE_EVERY_CERTIFICATE: u64 = 1;
 const SCOPE_ISSUED_BY_ROOT: u64 = 2;
@@ -737,10 +739,9 @@ fn revocation_check(
     is_issuer: bool,
     ispki_s: u64,
     ispki_e: u64,
-    iku_s: u64,
-    iku_e: u64,
+    usage: Option[DerSpan],
 ) -> u64 eff [Ffi[Crypto]] {
-    let mut found = ABSENT;
+    let mut found: Option[u64] = Option::None;
     let mut j: u64 = 0;
     loop {
         if j >= n_crl {
@@ -749,23 +750,26 @@ fn revocation_check(
         if crl_authoritative(in b, in w, crl_base(n_inter, j), base, is_issuer) {
             // A TLS trust store must supply one current authoritative
             // list per certificate. Never choose by insertion order.
-            if found != ABSENT {
+            if found.is_some() {
                 return E_UNKNOWN_REVOCATION_STATUS;
             }
-            found = j;
+            found = Option::Some(j);
             if wget(in w, W_TLS) == 0 {
                 break;
             }
         }
         j = j +% 1;
     }
-    if found == ABSENT {
-        if scope == SCOPE_ISSUED_BY_ROOT {
-            return E_OK;
-        }
-        return E_UNKNOWN_REVOCATION_STATUS;
-    }
-    let kb = crl_base(n_inter, found);
+    let list = match found {
+        Option::Some(list) => list,
+        Option::None => {
+            if scope == SCOPE_ISSUED_BY_ROOT {
+                return E_OK;
+            }
+            return E_UNKNOWN_REVOCATION_STATUS;
+        },
+    };
+    let kb = crl_base(n_inter, list);
     let (ts, _te) = crl_get(in w, kb, K_TBS_FULL);
     let (te, _unused) = crl_get(in w, kb, K_TBS_END);
     let (as_, ae) = crl_get(in w, kb, K_ALG);
@@ -780,7 +784,7 @@ fn revocation_check(
     if wget(in w, W_TLS) != 0 && now < crl_this_update(in w, kb) {
         return E_CRL_EXPIRED;
     }
-    let ku_err = key_usage_crl_sign(in b, iku_s, iku_e);
+    let ku_err = key_usage_crl_sign(in b, usage);
     if ku_err != E_OK {
         return ku_err;
     }
@@ -811,8 +815,7 @@ fn check_signed_chain(
     let (ks0, ke0) = cert_field(in w, cert_base(anchor), C_SPKI);
     let mut ks = ks0;
     let mut ke = ke0;
-    let mut ku_s = ABSENT;
-    let mut ku_e: u64 = 0;
+    let mut usage: Option[DerSpan] = Option::None;
     let mut k = d;
     loop {
         let idx = stack_at(in w, F_PATH, k);
@@ -837,8 +840,7 @@ fn check_signed_chain(
                 k != 0,
                 ks,
                 ke,
-                ku_s,
-                ku_e,
+                usage,
             );
             if e2 != E_OK {
                 return e2;
@@ -847,9 +849,7 @@ fn check_signed_chain(
         let (ns, ne) = cert_field(in w, base, C_SPKI);
         ks = ns;
         ke = ne;
-        let (us, ue) = cert_field(in w, base, C_KEY_USAGE);
-        ku_s = us;
-        ku_e = ue;
+        usage = optional_field(in w, base, C_KEY_USAGE);
         if k == 0 {
             break;
         }
@@ -863,34 +863,29 @@ fn check_signed_chain(
 // first) bind the certificates from the one below it down to the leaf, and
 // the anchor's bind the head too.
 fn check_path_names(in b: Slice[u8], inout w: Slice[u64], d: u64, abase: u64) -> u64 {
-    let (as_, ae) = cert_field(in w, abase, C_NAME_CONSTRAINTS);
-    let mut cs = as_;
-    let mut ce = ae;
+    let mut bound = optional_field(in w, abase, C_NAME_CONSTRAINTS);
     let mut i: u64 = 0;
     loop {
         if i > d {
             break;
         }
         let top = d -% i;
-        if cs != ABSENT {
-            let (e1, ps, pe, xs, xe, rest) = constraint_lists(in b, cs, ce);
+        if let Option::Some(constraints) = bound {
+            let ce = constraints.e;
+            let (e1, permitted, excluded, rest) = constraint_lists(in b, constraints.s, ce);
             if e1 != E_OK {
                 return e1;
             }
             let mut n = top;
             loop {
                 let nb = cert_base(stack_at(in w, F_PATH, n));
-                let (ss, se) = cert_field(in w, nb, C_SAN);
                 let r = check_certificate(
                     in b,
                     inout w,
                     W_NAME_COMPARISONS,
-                    ss,
-                    se,
-                    ps,
-                    pe,
-                    xs,
-                    xe,
+                    optional_field(in w, nb, C_SAN),
+                    permitted,
+                    excluded,
                 );
                 if r != E_OK {
                     return r;
@@ -904,9 +899,7 @@ fn check_path_names(in b: Slice[u8], inout w: Slice[u64], d: u64, abase: u64) ->
                 return E_BAD_DER;
             }
         }
-        let (ns, ne) = cert_field(in w, cert_base(stack_at(in w, F_PATH, top)), C_NAME_CONSTRAINTS);
-        cs = ns;
-        ce = ne;
+        bound = optional_field(in w, cert_base(stack_at(in w, F_PATH, top)), C_NAME_CONSTRAINTS);
         i = i +% 1;
     }
     E_OK

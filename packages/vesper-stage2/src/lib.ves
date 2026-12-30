@@ -126,7 +126,7 @@ use @vesper/place-ir-lower::ast::{
 use @vesper/place-ir-lower::effect_args::{record_effect_arguments, record_native_effect_arguments};
 use @vesper/place-ir-lower::handler_copies::copy_handled_recursion;
 use @vesper/place-ir-lower::lower::{L, erase_carried_regions, l_new, lower_all};
-use @vesper/place-ir-lower::specialize::specialize_closures;
+use @vesper/place-ir-lower::specialize::{specialize_closures, unfollowed_function_writes};
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper/wasm-backend::{
     DEFAULT_HEAP_PAGES,
@@ -294,6 +294,7 @@ const INVALID_CODEGEN_BOUNDS: Str = "E0115: invalid generated module authority b
 const MERGED_CODEGEN_BOUNDS: Str = "E0115: generated module authority bounds cannot apply to function objects that cross modules";
 const CODEGEN_EFFECT_MESSAGE: Str = "E0700: generated module uses effects outside its authority bounds";
 const UNHELD_HANDLER_MESSAGE: Str = "E0403: the native build cannot give this function value the handlers in scope where it is passed; pass a closure written at the call instead";
+const UNFOLLOWED_WRITE_MESSAGE: Str = "E0213: the native build cannot follow a function value assigned inside a `handle` or closure; assign it in the block that binds it";
 const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
 const BYTE_STRING_VIEW_CHECK: Str = "E1531 a Stage 2 byte string must stay a read-only view";
 const PATTERN_REST_CHECK: Str = "E0211 invalid named rest or unsupported field ownership in a Stage 2 pattern";
@@ -2712,6 +2713,7 @@ fn lower_checked_library(
     }
     profile_heap(profile, in "check_linearity");
     let nursery_calls = scope_blocks(inout ir_ast, in c, lower_target == LowerTarget::Evaluation);
+    expose_tail_resumptions(inout ir_ast, inout c.types);
     // A package can import an ordinary source-declared linear type, such
     // as JoinHandle or InFlightRead. It has the same obligation here as
     // when the program is checked as a single entry.
@@ -2750,7 +2752,16 @@ fn lower_checked_library(
                 refused.try_get((i *% 2) +% 1).unwrap_or(0),
             );
         }
-        if !refused.is_empty() {
+        let written = unfollowed_function_writes(in low);
+        for i in 0..written.len() / 2 {
+            err.extend(in UNFOLLOWED_WRITE_MESSAGE.as_bytes());
+            write_span(
+                inout err,
+                written.try_get(i *% 2).unwrap_or(0),
+                written.try_get((i *% 2) +% 1).unwrap_or(0),
+            );
+        }
+        if !refused.is_empty() || !written.is_empty() {
             return (Option::None, err);
         }
         // Only the native emitter refuses a recursive function that performs a

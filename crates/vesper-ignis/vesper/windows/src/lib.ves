@@ -395,8 +395,16 @@ const DEVICE_CHECK_FEATURE_SUPPORT_SLOT: u64 = 13;
 const FENCE_GET_COMPLETED_VALUE_SLOT: u64 = 8;
 const FENCE_SET_EVENT_SLOT: u64 = 9;
 const FENCE_CPU_SIGNAL_SLOT: u64 = 10;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const D3D12_FENCE_FLAG_NONE: u32 = 0;
 const D3D12_DEVICE_REMOVED_VALUE: u64 = 18446744073709551615;
+
+// D3D12 completes a removed device's fences with this value.
+@allow(adhoc_sentinel_protocol, reason = "the value D3D12 gives a removed device")
+fn removed_device(value: u64) -> bool {
+    value == D3D12_DEVICE_REMOVED_VALUE
+}
+
 const D3D12_FEATURE_OPTIONS12: u32 = 41;
 const D3D12_FEATURE_BINDING_OPTIONS: u32 = 0;
 const DEVICE_BINDING_OPTIONS_BYTES: u32 = 60;
@@ -601,7 +609,7 @@ fn completed_value(fence: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin
         Option::None => return Result::Err(FenceProbeError::InvalidInterface),
     };
     let value = get_value.call(fence);
-    if value == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(value) {
         return Result::Err(FenceProbeError::DeviceRemoved);
     }
     Result::Ok(value)
@@ -1370,7 +1378,7 @@ fn submit_composition_slot(
     }
     let prepared = prepare_copy_dispatch(queue, list)?;
     let terminal = slot.terminal +% 1;
-    if terminal == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(terminal) {
         return Result::Err(FenceProbeError::InvalidInterface);
     }
     submit_copy(in slot.work, prepared, terminal)?;
@@ -1919,7 +1927,7 @@ pub fn probe_enhanced_barriers() -> Result[bool, FenceProbeError] eff [Ffi[Ignis
 
 /// Opens a Windows D3D12 device and reads back the initial value of a new fence.
 pub fn probe_native_fence(initial: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    if initial == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(initial) {
         return Result::Err(FenceProbeError::InvalidInitialValue);
     }
     let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
@@ -1944,6 +1952,7 @@ const COMMAND_LIST_DIRECT: i32 = 0;
 const COMMAND_LIST_COMPUTE: i32 = 2;
 const COMMAND_LIST_COPY: i32 = 3;
 const COMMAND_QUEUE_PRIORITY_NORMAL: i32 = 0;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const COMMAND_QUEUE_FLAG_NONE: i32 = 0;
 const DEFAULT_NODE_MASK: u32 = 0;
 // How long, in milliseconds, one wait for GPU or storage work lasts before it
@@ -4891,6 +4900,13 @@ const HEAP_ALLOW_ONLY_NON_RENDER_TARGET_TEXTURES: u32 = 0x44;
 pub const BUFFER_PLACEMENT_ALIGNMENT: u64 = 65536;
 const SINGLE_RESOURCE_DESCRIPTION: u32 = 1;
 const INVALID_ALLOCATION_BYTES: u64 = 0xffffffffffffffff;
+
+// The size D3D12 answers for a resource it cannot allocate.
+@allow(adhoc_sentinel_protocol, reason = "D3D12's answer for a refused allocation")
+fn refused_allocation(value: u64) -> bool {
+    value == INVALID_ALLOCATION_BYTES
+}
+
 const QUEUE_EXECUTE_LISTS_SLOT: u64 = 10;
 const LIST_CLOSE_SLOT: u64 = 9;
 const LIST_COPY_BUFFER_REGION_SLOT: u64 = 15;
@@ -4902,6 +4918,7 @@ const LIST11_SIGNAL_BARRIER_SLOT: u64 = 87;
 const FENCE_ALLOW_COMMAND_LIST_BARRIERS: u32 = 8;
 const COPY_SPLIT_FENCE_VALUE: u64 = 1;
 const SINGLE_FENCE: u32 = 1;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const BARRIER_SYNC_NONE: u32 = 0;
 const RESOURCE_MAP_SLOT: u64 = 8;
 const RESOURCE_UNMAP_SLOT: u64 = 9;
@@ -4935,6 +4952,7 @@ const BARRIER_LAYOUT_COPY_SOURCE: u32 = 7;
 const BARRIER_LAYOUT_COPY_DEST: u32 = 8;
 const BARRIER_ACCESS_NO_ACCESS: u32 = 0x80000000;
 const RESOURCE_BARRIER_TYPE_TRANSITION: u32 = 0;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const RESOURCE_BARRIER_FLAG_NONE: u32 = 0;
 const RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 4294967295;
 const BUFFER_BARRIER_BYTES: u64 = 40;
@@ -5000,7 +5018,7 @@ pub fn queue_submission_order_after(
     for q in 0..widen_u64(queue_count) {
         let first = offset;
         let baseline = submitted.try_get(q).unwrap_or(0);
-        if baseline == D3D12_DEVICE_REMOVED_VALUE {
+        if removed_device(baseline) {
             return Result::Err(QueuePlanError::QueuePlanInvalidBaseline);
         }
         let mut last_signal = baseline;
@@ -5017,16 +5035,13 @@ pub fn queue_submission_order_after(
                     if command.a >= widen_u64(queue_count)
                         || command.a == q
                         || command.b == 0
-                        || command.b == D3D12_DEVICE_REMOVED_VALUE
+                        || removed_device(command.b)
                     {
                         return Result::Err(QueuePlanError::QueuePlanInvalidCommand(offset));
                     }
                 },
                 IGNIS_COMMAND_SIGNAL => {
-                    if command.a != 0
-                        || command.b <= last_signal
-                        || command.b == D3D12_DEVICE_REMOVED_VALUE
-                    {
+                    if command.a != 0 || command.b <= last_signal || removed_device(command.b) {
                         return Result::Err(QueuePlanError::QueuePlanInvalidSignal(offset));
                     }
                     last_signal = command.b;
@@ -5408,7 +5423,7 @@ fn normalize_readback_submission(
     let terminal = match commands.try_get(terminal_index) {
         Option::Some(command) if copy_plan_command(command, IGNIS_COMMAND_SIGNAL, 0, command.b)
             && command.b != 0
-            && command.b != D3D12_DEVICE_REMOVED_VALUE => command.b,
+            && !removed_device(command.b) => command.b,
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
     let mut native = ChunkSeq::new[CopyPlanCommand]();
@@ -6193,7 +6208,7 @@ fn create_storage_placed_texture(device: u64, in desc: BufferDesc) -> Result[u64
         in desc,
     );
     if result == 0
-        || allocation.bytes == INVALID_ALLOCATION_BYTES
+        || refused_allocation(allocation.bytes)
         || allocation.bytes == 0
         || allocation.alignment == 0
     {
@@ -7622,6 +7637,7 @@ const STORAGE_DESTINATION_BUFFER_OPTIONS: u64 = 2;
 const STORAGE_DESTINATION_SUBRESOURCE_RANGE_OPTIONS: u64 = 10;
 const STORAGE_SUBRESOURCE_COUNT_SHIFT: u32 = 32;
 const TEXTURE_COPY_SUBRESOURCE_ALIGNMENT: u64 = 512;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const STORAGE_COMPRESSION_NONE: u8 = 0;
 const STORAGE_STATUS_COUNT: u32 = 1;
 const STORAGE_STATUS_INDEX: u32 = 0;
@@ -8524,7 +8540,7 @@ fn begin_agility_storage_file_resource(
     in table_fallback: Slice[u8],
 ) -> Result[PendingStorageFileReadback, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if generation == 0
-        || generation == D3D12_DEVICE_REMOVED_VALUE
+        || removed_device(generation)
         || !storage_range_valid(range, range.buffer_bytes)
     {
         return Result::Err(StorageNativeError::InvalidRequestSize);
@@ -9182,9 +9198,7 @@ pub fn reload_resident_storage_buffer(
     generation: u64,
     range: StorageBufferRange,
 ) -> StorageFileReloadOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    if generation == D3D12_DEVICE_REMOVED_VALUE
-        || !storage_range_valid(range, asset.range.buffer_bytes)
-    {
+    if removed_device(generation) || !storage_range_valid(range, asset.range.buffer_bytes) {
         return StorageFileReloadOutcome::StorageFileReloadRejected(
             StorageNativeError::InvalidRequestSize,
             asset,
@@ -10105,6 +10119,7 @@ const DESCRIPTOR_HEAP_CPU_START_SLOT: u64 = 9;
 const SHADER_VIEW_HEAP_KIND: u32 = 0;
 const SHADER_VISIBLE_HEAP: u32 = 1;
 const RENDER_TARGET_VIEW_HEAP_KIND: u32 = 2;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const DESCRIPTOR_HEAP_FLAG_NONE: u32 = 0;
 const RTV_TEXTURE_2D: u32 = 4;
 const RTV_TEXTURE_2D_ARRAY: u32 = 5;
@@ -12078,7 +12093,7 @@ fn reserve_texture_descriptors(
         return Result::Err(FenceProbeError::InvalidInterface);
     };
     let generation = previous.generation +% 1;
-    if generation == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(generation) {
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     }
     let iid = fence_iid();
@@ -12197,7 +12212,7 @@ pub fn begin_session_storage_texture_load(
         read_offset: storage_texture_read_offset(binding),
     };
     if generation == 0
-        || generation == D3D12_DEVICE_REMOVED_VALUE
+        || removed_device(generation)
         || !storage_range_valid(range, range.buffer_bytes)
     {
         return Result::Err(StorageNativeError::InvalidRequestSize);
@@ -13170,9 +13185,7 @@ fn probe_storage_words_with_shader(
         Option::Some(range) => range,
         Option::None => return Result::Ok(ChunkSeq::new[u64]()),
     };
-    if ranges.len() == D3D12_DEVICE_REMOVED_VALUE
-        || (parallel && ranges.len() != PARALLEL_STORAGE_REQUESTS)
-    {
+    if removed_device(ranges.len()) || (parallel && ranges.len() != PARALLEL_STORAGE_REQUESTS) {
         return Result::Err(StorageNativeError::InvalidRequestSize);
     }
     let second_range = if parallel {
@@ -13628,6 +13641,7 @@ const SHADER_CACHE_FILE_DESC_BYTES: u64 = 24;
 const SHADER_CACHE_OBJECT_AND_METADATA: u32 = 3;
 const SHADER_CACHE_READ_ONLY_EXISTING: u32 = 9;
 const SINGLE_SHADER_CACHE_FILE: u32 = 1;
+@allow(adhoc_sentinel_protocol, reason = "DXGI's error code")
 const DXGI_ERROR_NOT_FOUND: i32 = -2005270526;
 const DXGI_ERROR_CACHE_CORRUPT: i32 = -2005270477;
 const IUNKNOWN_QUERY_INTERFACE_SLOT: u64 = 0;
@@ -15483,6 +15497,13 @@ const NATIVE_WORK_GRAPH_PROGRAM_KIND: u32 = 5;
 const NATIVE_WORK_GRAPH_INITIALIZE: u32 = 1;
 const NATIVE_WORK_GRAPH_CPU_INPUT: u32 = 0;
 const INVALID_GRAPH_INDEX: u32 = 0xffffffff;
+
+// The index D3D12 answers for a graph it does not hold.
+@allow(adhoc_sentinel_protocol, reason = "D3D12's answer for a graph it lacks")
+fn invalid_graph(index: u32) -> bool {
+    index == INVALID_GRAPH_INDEX
+}
+
 const LIBRARY_SHADER_KIND: u64 = 6;
 const TARGET_SHADER_MODEL: u64 = 0x69;
 const STATE_OBJECT_EXECUTABLE: u32 = 4;
@@ -16213,7 +16234,7 @@ fn inspect_graph_in_state(
             Option::Some(record_size),
         ) => {
             let graph = index.call(properties, name);
-            if graph == INVALID_GRAPH_INDEX {
+            if invalid_graph(graph) {
                 return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
             }
             let count = entries.call(properties, graph);
@@ -16459,7 +16480,7 @@ fn apply_mesh_record_limit(
     match (get, set) {
         (Option::Some(get), Option::Some(set)) => {
             let index = get.call(properties, name);
-            if index == INVALID_GRAPH_INDEX {
+            if invalid_graph(index) {
                 return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
             }
             set.call(properties, index, record_limit, MESH_GRAPH_INPUT_LIMIT);
@@ -17986,7 +18007,7 @@ fn run_raygen_target(
     if pipeline.quarantined || constants.len() != widen_u64(RAY_CONSTANT_COUNT) {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    if (pipeline.terminal +% 1) == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(pipeline.terminal +% 1) {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
     let bytes = widen_u64(width) *% widen_u64(height) *% BUFFER_BYTES;
@@ -19191,7 +19212,7 @@ fn run_mesh_frame(
     };
     if graph.mesh_width != extent.width
         || graph.mesh_height != extent.height
-        || (graph.mesh_terminal +% 1) == D3D12_DEVICE_REMOVED_VALUE
+        || removed_device(graph.mesh_terminal +% 1)
     {
         clear_copy_objects(inout graph.mesh_dispatch);
         graph.mesh_terminal = 0;

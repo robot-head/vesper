@@ -228,7 +228,6 @@ fn slice_type(in a: Ast, ty: u32) -> bool {
     true
 }
 
-const NO_EXTENT: u64 = 18446744073709551615;
 const SLICE_ARGUMENTS: u64 = 2;
 const SLICE_EXTENT_INDEX: u64 = 1;
 const MAX_FIXED_EXTENT: u64 = 4096;
@@ -237,32 +236,30 @@ const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
 const DECIMAL_BASE: u64 = 10;
 
-fn none64() -> u64 { NO_EXTENT }
-
 // The element count of `Slice[T, @N]` with a literal extent N in 1..=MAX_FIXED_EXTENT.
 // `@N` is a named type argument spelled with the digits, `@(N)` a wrapped expression.
-fn fixed_extent(in a: Ast, ty: u32) -> u64 {
+fn fixed_extent(in a: Ast, ty: u32) -> Option[u64] {
     if !slice_type(in a, ty) {
-        return NO_EXTENT;
+        return Option::None;
     }
     let args = type_at(in a, ty).b;
     if list_len(in a, args) != SLICE_ARGUMENTS {
-        return NO_EXTENT;
+        return Option::None;
     }
     let extent_type = list_at(in a, args, SLICE_EXTENT_INDEX);
     let extent = type_at(in a, extent_type);
-    let mut count: u64 = NO_EXTENT;
+    let mut count: u64 = 0;
     if extent.kind == TYPE_NAMED && list_len(in a, extent.b) == 0 {
         let digits = name_text(in a, extent.a);
         let bytes = digits.as_bytes();
         if bytes.is_empty() || bytes.len() > MAX_EXTENT_DIGITS {
-            return NO_EXTENT;
+            return Option::None;
         }
         let mut value: u64 = 0;
         for i in 0..bytes.len() {
             let byte = bytes.try_get(i).unwrap_or(0);
             if byte < ASCII_ZERO || byte > ASCII_NINE {
-                return NO_EXTENT;
+                return Option::None;
             }
             value = (value *% DECIMAL_BASE) +% widen_u64(byte -% ASCII_ZERO);
         }
@@ -277,9 +274,9 @@ fn fixed_extent(in a: Ast, ty: u32) -> u64 {
         }
     }
     if count == 0 || count > MAX_FIXED_EXTENT {
-        return NO_EXTENT;
+        return Option::None;
     }
-    count
+    Option::Some(count)
 }
 
 // A parameter selector `out x[..2]: [T; n]` is the marker type applied to the
@@ -297,35 +294,27 @@ fn selector_type(in a: Ast, ty: u32) -> bool {
     id != none() && named(in a, id, PARAM_INDEX_SELECTOR_NAME)
 }
 
-// The value of a literal `@N`-style part, or `NO_EXTENT`.
-fn part_literal(in a: Ast, ty: u32) -> u64 {
+// The value of a literal `@N`-style part.
+fn part_literal(in a: Ast, ty: u32) -> Option[u64] {
     let part = type_at(in a, ty);
     if part.kind != TYPE_PART_I_EXPR {
-        return NO_EXTENT;
+        return Option::None;
     }
-    let e = expr_at(in a, part.a);
-    if e.kind != EX_LITERAL {
-        return NO_EXTENT;
-    }
-    let lit = lit_at(in a, e.a);
-    if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
-        return lit.bits;
-    }
-    NO_EXTENT
+    literal_value(in a, part.a)
 }
 
-fn array_len(in a: Ast, ty: u32) -> u64 {
+fn array_len(in a: Ast, ty: u32) -> Option[u64] {
     let shape = type_at(in a, ty);
     if shape.kind == TYPE_TUPLE {
-        return list_len(in a, shape.a);
+        return Option::Some(list_len(in a, shape.a));
     }
     fixed_extent(in a, ty)
 }
 
 // One bound of an interval selector: an omitted one uses `default`.
-fn selector_bound(in a: Ast, ty: u32, default: u64) -> u64 {
+fn selector_bound(in a: Ast, ty: u32, default: u64) -> Option[u64] {
     if type_at(in a, ty).kind == TYPE_INFER {
-        return default;
+        return Option::Some(default);
     }
     part_literal(in a, ty)
 }
@@ -337,8 +326,10 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
     if list_len(in a, args) != SELECTOR_ARGUMENTS {
         return false;
     }
-    let len = array_len(in a, list_at(in a, args, SELECTOR_ARRAY_INDEX));
-    if len == NO_EXTENT || len > MAX_FIXED_EXTENT {
+    let Option::Some(len) = array_len(in a, list_at(in a, args, SELECTOR_ARRAY_INDEX)) else {
+        return false;
+    };
+    if len > MAX_FIXED_EXTENT {
         return false;
     }
     let selector = list_at(in a, args, SELECTOR_INDEX);
@@ -347,9 +338,18 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
         if list_len(in a, shape.b) != RANGE_ARGUMENTS {
             return false;
         }
-        let low = selector_bound(in a, list_at(in a, shape.b, RANGE_START_INDEX), 0);
-        let high = selector_bound(in a, list_at(in a, shape.b, RANGE_END_INDEX), len);
-        if low == NO_EXTENT || high == NO_EXTENT || low >= high || high > len {
+        let Option::Some(low) = selector_bound(
+            in a,
+            list_at(in a, shape.b, RANGE_START_INDEX),
+            0,
+        ) else {
+            return false;
+        };
+        let end = list_at(in a, shape.b, RANGE_END_INDEX);
+        let Option::Some(high) = selector_bound(in a, end, len) else {
+            return false;
+        };
+        if low >= high || high > len {
             return false;
         }
         for k in low..high {
@@ -361,8 +361,10 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
         return false;
     }
     for item in 0..list_len(in a, shape.a) {
-        let index = part_literal(in a, list_at(in a, shape.a, item));
-        if index == NO_EXTENT || index >= len {
+        let Option::Some(index) = part_literal(in a, list_at(in a, shape.a, item)) else {
+            return false;
+        };
+        if index >= len {
             return false;
         }
         let mut at: u64 = 0;
@@ -377,17 +379,17 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
     true
 }
 
-// An integer literal's value, or `NO_EXTENT` for any other expression.
-fn literal_value(in a: Ast, id: u32) -> u64 {
+// An integer literal's value; none for any other expression.
+fn literal_value(in a: Ast, id: u32) -> Option[u64] {
     let e = expr_at(in a, id);
     if e.kind != EX_LITERAL {
-        return NO_EXTENT;
+        return Option::None;
     }
     let lit = lit_at(in a, e.a);
     if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
-        return lit.bits;
+        return Option::Some(lit.bits);
     }
-    NO_EXTENT
+    Option::None
 }
 
 fn holds(in items: Slice[u64], item: u64) -> bool {
@@ -420,16 +422,24 @@ fn length_read(in a: Ast, e: ExprNode, name: u32, inout receiver: u32) -> bool {
 fn index_selected(in a: Ast, id: u32, name: u32, len: u64, in picked: ChunkSeq[u64]) -> bool {
     let e = expr_at(in a, id);
     if e.kind != EX_BINARY || !named(in a, e.a, HALF_OPEN) {
-        return holds(in picked.as_slice(), literal_value(in a, id));
+        return match literal_value(in a, id) {
+            Option::Some(value) => holds(in picked.as_slice(), value),
+            Option::None => false,
+        };
     }
-    let low = literal_value(in a, e.b);
+    let Option::Some(low) = literal_value(in a, e.b) else {
+        return false;
+    };
     let mut receiver: u32 = 0;
-    let high = if length_read(in a, expr_at(in a, e.c), name, inout receiver) {
-        len
+    let end = if length_read(in a, expr_at(in a, e.c), name, inout receiver) {
+        Option::Some(len)
     } else {
         literal_value(in a, e.c)
     };
-    if low == NO_EXTENT || high == NO_EXTENT || low > high || high > len {
+    let Option::Some(high) = end else {
+        return false;
+    };
+    if low > high || high > len {
         return false;
     }
     for k in low..high {
@@ -508,13 +518,10 @@ fn selected_parameters(in a: Ast, inout narrowed: ChunkSeq[u64]) -> Option[Desti
             }
             let array = list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX);
             let body = expr_at(in a, f.body);
-            if let Option::Some(site) = use_outside(
-                in a,
-                body,
-                p.name,
-                array_len(in a, array),
-                in picked,
-            ) {
+            let Option::Some(len) = array_len(in a, array) else {
+                return Option::Some(Destinations::OutUnsupported);
+            };
+            if let Option::Some(site) = use_outside(in a, body, p.name, len, in picked) {
                 return Option::Some(Destinations::OutSelector(site));
             }
             narrowed.push(widen_u64(at));
@@ -569,11 +576,12 @@ fn call_selection(
 }
 
 // The literal extent N of the same-module callee's `out` parameter at `slot`
-// when it is a `Slice[T, @N]`, `NO_EXTENT` otherwise: a forwarded interval
-// proves nothing about N unless the caller's own extent is N.
-fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[u64] {
+// when it is a `Slice[T, @N]`, none otherwise: a forwarded interval proves
+// nothing about N unless the caller's own extent is N. The outer option is
+// none when the callee cannot be read.
+fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[Option[u64]] {
     if callee.kind != EX_NAME || local_callable(in a, callee) {
-        return Option::Some(NO_EXTENT);
+        return Option::Some(Option::None);
     }
     for i in 0..a.fns.len() {
         let f = a.fns.at(i)?;
@@ -581,20 +589,20 @@ fn call_fixed_extent(in a: Ast, callee: ExprNode, slot: u64) -> Option[u64] {
             continue;
         }
         if slot >= list_len(in a, f.params) {
-            return Option::Some(NO_EXTENT);
+            return Option::Some(Option::None);
         }
         let p = a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, slot)))?;
         return Option::Some(fixed_extent(in a, p.ty));
     }
-    Option::Some(NO_EXTENT)
+    Option::Some(Option::None)
 }
 
 struct Layout {
     slice: bool,
     // A `Slice[T, @N]` with a literal N, laid out as the array of N elements.
     fixed: bool,
-    // The literal N of a fixed layout, `none64()` otherwise.
-    extent: u64,
+    // The literal N of a fixed layout.
+    extent: Option[u64],
     local: bool,
     params: u32,
     start: u32,
@@ -629,12 +637,12 @@ fn layout(
     let fixed = fixed_extent(in a, ty);
     // Only the destination's own descriptor is live on entry: a nested
     // slice stays a construction obligation this layout cannot express.
-    if fixed != none64() && depth != 0 {
+    if fixed.is_some() && depth != 0 {
         return Option::None;
     }
     if depth == 0 {
-        tree.slice = slice_type(in a, ty) && fixed == none64();
-        tree.fixed = fixed != none64();
+        tree.slice = slice_type(in a, ty) && fixed.is_none();
+        tree.fixed = fixed.is_some();
         tree.extent = fixed;
     }
     let id = tree.names.len();
@@ -644,9 +652,9 @@ fn layout(
     tree.first.push(start);
     tree.limit.push(start);
     let shape = type_at(in a, ty);
-    if fixed != none64() {
+    if let Option::Some(count) = fixed {
         let element = list_at(in a, shape.b, 0);
-        for k in 0..fixed {
+        for k in 0..count {
             let _ = layout(
                 in a,
                 ELEMENT_BASE +% n32(k),
@@ -881,11 +889,18 @@ fn initialize(in a: Ast, in tree: Layout, expr: u32, inout writes: Writes) -> Op
 const SEGMENT_FIELD: u64 = 0;
 const SEGMENT_INDEX: u64 = 1;
 const SEGMENT_VIEW: u64 = 2;
+// A view that runs to the end of its base; its second word is unused.
+const SEGMENT_OPEN_VIEW: u64 = 3;
 const SEGMENT_WORDS: u64 = 3;
 // A counter record is its name followed by its value.
 const COUNTER_WORDS: u64 = 2;
 const COUNTER_VALUE: u64 = 1;
-const OPEN_END: u64 = 18446744073709551615;
+
+// The upper bound of an interval: the base's own length, or a proven index.
+enum ViewEnd {
+    ViewToEnd,
+    ViewAt(u64),
+}
 
 // The value of an index or an interval bound that needs no run-time fact: an
 // integer literal, or the counter of a loop being unrolled.
@@ -912,7 +927,7 @@ fn proven_index(in a: Ast, in writes: Writes, id: u32) -> Option[u64] {
 
 // The upper bound of an interval: a proven index, or the `len()` call the
 // parser spells for an omitted bound, which stands for the whole extent.
-fn proven_limit(in a: Ast, inout writes: Writes, id: u32, base: u32) -> Option[u64] {
+fn proven_limit(in a: Ast, inout writes: Writes, id: u32, base: u32) -> Option[ViewEnd] {
     let e = expr_at(in a, id);
     if e.kind == EX_CALL && list_len(in a, e.c) == 0 {
         let method = expr_at(in a, e.a);
@@ -932,10 +947,11 @@ fn proven_limit(in a: Ast, inout writes: Writes, id: u32, base: u32) -> Option[u
                 break;
             }
             writes.approved.push(receiver);
-            return Option::Some(OPEN_END);
+            return Option::Some(ViewEnd::ViewToEnd);
         }
     }
-    proven_index(in a, in writes, id)
+    let at = proven_index(in a, in writes, id)?;
+    Option::Some(ViewEnd::ViewAt(at))
 }
 
 // Whether two expressions spell the same place: names, fields and indices
@@ -1081,9 +1097,18 @@ fn access_leaves(
                     Option::Some(value) => value,
                     Option::None => return unproven(inout writes, write, expr),
                 };
-                writes.segments.push(SEGMENT_VIEW);
-                writes.segments.push(low);
-                writes.segments.push(high);
+                match high {
+                    ViewEnd::ViewAt(high) => {
+                        writes.segments.push(SEGMENT_VIEW);
+                        writes.segments.push(low);
+                        writes.segments.push(high);
+                    },
+                    ViewEnd::ViewToEnd => {
+                        writes.segments.push(SEGMENT_OPEN_VIEW);
+                        writes.segments.push(low);
+                        writes.segments.push(0);
+                    },
+                }
             } else {
                 let at = match proven_index(in a, in writes, e.b) {
                     Option::Some(value) => value,
@@ -1139,7 +1164,11 @@ fn access_leaves(
             windowed = false;
         } else {
             let bottom = floor +% x;
-            let top = if y == OPEN_END { ceiling } else { floor +% y };
+            let top = if kind == SEGMENT_OPEN_VIEW {
+                ceiling
+            } else {
+                floor +% y
+            };
             if bottom >= top || top > ceiling || bottom < floor {
                 writes.invalid = expr;
                 return Option::None;
@@ -2128,7 +2157,7 @@ fn walk(
                 // only the whole destination of the same fixed extent may
                 // be passed to a `Slice[T, @N]`: an interval, an array or a
                 // part cannot be compared with N here.
-                if rooted && extent != NO_EXTENT {
+                if rooted && extent.is_some() {
                     if !tree.fixed || place.kind != EX_NAME || extent != tree.extent {
                         return Option::None;
                     }
@@ -2206,7 +2235,7 @@ fn empty_layout() -> Layout {
     Layout {
         slice: false,
         fixed: false,
-        extent: NO_EXTENT,
+        extent: Option::None,
         local: false,
         params: none(),
         start: 0,
@@ -2661,7 +2690,7 @@ pub fn collect_destinations(in a: Ast, inout formals: DestinationFormals) {
                         formals.slots.push(k);
                         formals.needs_storage.push(!slice_type(in a, p.ty));
                         formals.selects.push(selector_type(in a, p.ty));
-                        formals.fixed.push(fixed_extent(in a, p.ty) != none64());
+                        formals.fixed.push(fixed_extent(in a, p.ty).is_some());
                     }
                 }
             }
@@ -2740,7 +2769,7 @@ fn local_callable(in a: Ast, name: ExprNode) -> bool {
 }
 
 // A source offset past every node.
-const NO_END: u32 = 4294967295;
+const MAX_END: u32 = 4294967295;
 
 pub const STORAGE_REQUIRED: Str = "out requires fresh storage or an out parameter";
 
@@ -2760,7 +2789,7 @@ fn bound_locally(in a: Ast, root: ExprNode) -> bool {
     if root.kind != EX_NAME {
         return false;
     }
-    local_callable(in a, root) || rebound(in a, root, 0, NO_END)
+    local_callable(in a, root) || rebound(in a, root, 0, MAX_END)
 }
 
 // Whether a pattern or closure parameter inside `from..to` binds the name

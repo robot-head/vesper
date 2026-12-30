@@ -587,11 +587,11 @@ pub fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
     }
 }
 
-// The same for a mapping's address, whose failure value is `MAP_FAILED`.
-pub fn address_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+// The same for a mapping's address, which a failure does not have.
+pub fn address_outcome(outcome: Result[u64, OsError]) -> (Option[u64], u32) {
     match outcome {
-        Result::Ok(value) => (value, 0),
-        Result::Err(failure) => (MAP_FAILED, wrapping_u32(widen_i64(failure.code))),
+        Result::Ok(value) => (Option::Some(value), 0),
+        Result::Err(failure) => (Option::None, wrapping_u32(widen_i64(failure.code))),
     }
 }
 
@@ -612,7 +612,7 @@ fn wire_attr(a: PerfAttributes) -> PerfEventAttr {
 
 // Where `perf_group_open_detail` stopped: the operation that `Unavailable`
 // names, with the kernel's errno for the system calls.
-pub const PERF_OP_NONE: u32 = 0;
+pub const PERF_OP_SUCCEEDED: u32 = 0;
 pub const PERF_OP_OPEN: u32 = 1;
 pub const PERF_OP_EVENT_ID: u32 = 2;
 pub const PERF_OP_ZERO_ID: u32 = 3;
@@ -695,7 +695,7 @@ pub fn perf_group_open_detail(sys_perf_event_open: i64) -> PerfOpen eff [Ffi[per
     PerfOpen {
         ok: true,
         group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0, id1, last_errno: 0 },
-        operation: PERF_OP_NONE,
+        operation: PERF_OP_SUCCEEDED,
         errno: 0,
     }
 }
@@ -765,7 +765,7 @@ pub fn perf_rdpmc_open_detail(sys_perf_event_open: i64, config1: u64) -> PerfOpe
     PerfOpen {
         ok: true,
         group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0, id1, last_errno: 0 },
-        operation: PERF_OP_NONE,
+        operation: PERF_OP_SUCCEEDED,
         errno: 0,
     }
 }
@@ -1262,7 +1262,6 @@ fn rdpmc_raw(index: u32, is_aarch64: bool) -> u64 eff [Ffi[pmc_sys]] {
 
 // The page's unmapped address, and `mmap`'s failure value.
 const PAGE_UNMAPPED: u64 = 0;
-const MAP_FAILED: u64 = 0xffffffffffffffff;
 
 // Why the pages did not map: `PAGES_OK`, the page size (an OS error without
 // an errno) or the mmap (with the kernel's).
@@ -1311,7 +1310,7 @@ pub fn rdpmc_pages_map(in g: PerfGroup) -> RdpmcPages eff [Ffi[perf_sys]] {
         return pages_new(PAGES_SIZE, 0);
     }
     let length = wrapping_u64(wrapping_i64(size));
-    let (first, e0) = address_outcome(perf_mmap_address(
+    let (mapped_first, e0) = address_outcome(perf_mmap_address(
         0,
         length,
         PROT_READ,
@@ -1319,10 +1318,11 @@ pub fn rdpmc_pages_map(in g: PerfGroup) -> RdpmcPages eff [Ffi[perf_sys]] {
         g.leader_fd,
         0,
     ));
-    if first == MAP_FAILED {
-        return pages_new(PAGES_MMAP, e0);
-    }
-    let (second, e1) = address_outcome(perf_mmap_address(
+    let first = match mapped_first {
+        Option::Some(first) => first,
+        Option::None => return pages_new(PAGES_MMAP, e0),
+    };
+    let (mapped_second, e1) = address_outcome(perf_mmap_address(
         0,
         length,
         PROT_READ,
@@ -1330,10 +1330,13 @@ pub fn rdpmc_pages_map(in g: PerfGroup) -> RdpmcPages eff [Ffi[perf_sys]] {
         g.member_fd,
         0,
     ));
-    if second == MAP_FAILED {
-        let _ = perf_munmap_address(first, length);
-        return pages_new(PAGES_MMAP, e1);
-    }
+    let second = match mapped_second {
+        Option::Some(second) => second,
+        Option::None => {
+            let _ = perf_munmap_address(first, length);
+            return pages_new(PAGES_MMAP, e1);
+        },
+    };
     let mut pages = pages_new(PAGES_OK, 0);
     pages.leader = first;
     pages.member = second;

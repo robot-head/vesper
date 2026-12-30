@@ -121,9 +121,6 @@ pub const T_OPT_STRUCT: u64 = 200;
 
 const DATETIME_KEY: Str = "$__toml_private_datetime";
 const U32_MAX: u64 = 4294967295;
-// Reserved JSON output offset for an absent struct field.
-const MISSING_FIELD_OFFSET: u64 = 4294967295;
-const FIELD_SPAN_WORDS: u64 = 2;
 
 pub struct D {
     doc: Doc,
@@ -1257,9 +1254,15 @@ fn tool_table(in doc: Doc, entry: Ent, schema: u64) -> bool {
     }
 }
 
+// Where a field that was read starts and ends in the output.
+copy struct TomlSpan {
+    start: u64,
+    end: u64,
+}
+
 // A derived struct with `deny_unknown_fields`.
 struct StructFields {
-    spans: ChunkSeq[u64],
+    spans: ChunkSeq[Option[TomlSpan]],
     json: ChunkSeq[u8],
 }
 
@@ -1277,11 +1280,13 @@ fn struct_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
         return invalid_type_struct(inout d, in src, id, k);
     }
     let count = field_count(k);
-    // Per field: JSON start and end in `d.out`, or MISSING_FIELD_OFFSET.
-    let mut fields = StructFields { spans: ChunkSeq::new[u64](), json: ChunkSeq::new[u8]() };
-    for i in 0..count {
-        fields.spans.push(MISSING_FIELD_OFFSET);
-        fields.spans.push(0);
+    // Per field that was read: its JSON in `d.out`.
+    let mut fields = StructFields {
+        spans: ChunkSeq::new[Option[TomlSpan]](),
+        json: ChunkSeq::new[u8](),
+    };
+    for _ in 0..count {
+        fields.spans.push(Option::None);
     }
     let mark = d.r#out.len();
     let mut e = n.first;
@@ -1307,10 +1312,11 @@ fn struct_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
         if effect_alias {
             f = PACKAGE_CEILING;
         }
-        if k == S_PACKAGE
-            && f == PACKAGE_CEILING
-            && qw(in fields.spans, f *% FIELD_SPAN_WORDS) != MISSING_FIELD_OFFSET
-        {
+        let repeated = match fields.spans.try_get(f) {
+            Option::Some(Option::Some(_)) => true,
+            _ => false,
+        };
+        if k == S_PACKAGE && f == PACKAGE_CEILING && repeated {
             put(inout d.msg, "duplicate package capability ceiling");
             span_if_none(inout d, true, x.ks, x.ke);
             return fail(inout d);
@@ -1328,28 +1334,32 @@ fn struct_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
         if !entry_value(inout d, in src, x, field_type(k, f)) {
             return false;
         }
-        fields.spans.try_set(f *% FIELD_SPAN_WORDS, start);
-        fields.spans.try_set((f *% FIELD_SPAN_WORDS) +% 1, d.r#out.len());
+        fields.spans.try_set(f, Option::Some(TomlSpan { start, end: d.r#out.len() }));
         e = x.next;
     }
     // Required fields, in declaration order.
     fields.json.push(123);
     let mut first = true;
     for i in 0..count {
-        let s = qw(in fields.spans, i *% FIELD_SPAN_WORDS);
+        let span = match fields.spans.try_get(i) {
+            Option::Some(span) => span,
+            Option::None => Option::None,
+        };
         let t = field_type(k, i);
-        let absent = s == MISSING_FIELD_OFFSET;
-        if absent && !has_default_json(t) {
+        if span.is_none() && !has_default_json(t) {
             put(inout d.msg, "missing field `");
             put(inout d.msg, field_name(k, i));
             put(inout d.msg, "`");
             fail(inout d);
             return at_item(inout d, id);
         }
-        let e = qw(in fields.spans, (i *% FIELD_SPAN_WORDS) +% 1);
         // `skip_serializing_if`: a missing `vsys`, `objects`, `vasm` or `path`
         // is skipped too.
-        if (absent && skippable(k, i)) || (!absent && skipped(k, i, in d.r#out[s..e])) {
+        let skip = match span {
+            Option::Some(at) => skipped(k, i, in d.r#out[at.start..at.end]),
+            Option::None => skippable(k, i),
+        };
+        if skip {
             continue;
         }
         if !first {
@@ -1360,10 +1370,11 @@ fn struct_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
         put(inout fields.json, field_name(k, i));
         fields.json.push(34);
         fields.json.push(58);
-        if absent {
-            put_default(inout fields.json, t);
-        } else {
-            fields.json.extend(in d.r#out[s..e]);
+        match span {
+            Option::Some(at) => fields.json.extend(in d.r#out[at.start..at.end]),
+            Option::None => {
+                put_default(inout fields.json, t);
+            },
         }
     }
     fields.json.push(125);
