@@ -9,6 +9,7 @@
 // software model of the protocol, not an encrypted-memory implementation.
 use self::gpa_tracker::{IntervalSet, PAGE_4K, set_new};
 use self::host::{
+    MmapFault,
     accept_mmap as host_accept_mmap,
     flush_fits,
     grant_is_ours,
@@ -29,11 +30,8 @@ const INTERVAL_WORDS: u64 = 2;
 // The answers of the decisions in module host.
 const CLOCK_OK: u64 = 0;
 const CLOCK_NON_MONOTONIC: u64 = 1;
-const MMAP_ERR_INVALID: u64 = 18446744073709551615;
-const MMAP_ERR_CONFLICT: u64 = 18446744073709551614;
 const WITHIN: u64 = 0;
 const GRANT_OK: u64 = 0;
-const REGION_EXHAUSTED: u64 = 18446744073709551615;
 const NOT_GRANTED: u64 = 0;
 const FOREIGN: u64 = 0;
 // The size of a Vault frame header (`vesper_vault::FRAME_HEADER_LEN`).
@@ -170,16 +168,19 @@ pub fn accept_mmap(
         len,
         requested_len,
     );
-    if res == MMAP_ERR_INVALID {
-        t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
-        return Result::Err[HostMmapReply, TeeError](TeeError::TeHostMmapInvalid { addr, len });
+    match res {
+        Result::Ok(kept) => {
+            t.mapped.words.resize(kept *% INTERVAL_WORDS, 0);
+            Result::Ok[HostMmapReply, TeeError](HostMmapReply { addr, len })
+        },
+        Result::Err(fault) => {
+            t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
+            Result::Err[HostMmapReply, TeeError](match fault {
+                MmapFault::MmapRefused => TeeError::TeHostMmapInvalid { addr, len },
+                MmapFault::MmapConflict => TeeError::TeHostMmapOverlap { addr, len },
+            })
+        },
     }
-    if res == MMAP_ERR_CONFLICT {
-        t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
-        return Result::Err[HostMmapReply, TeeError](TeeError::TeHostMmapOverlap { addr, len });
-    }
-    t.mapped.words.resize(res *% INTERVAL_WORDS, 0);
-    Result::Ok[HostMmapReply, TeeError](HostMmapReply { addr, len })
 }
 
 // Records a successful unmap the guest itself requested. This does not
@@ -200,16 +201,19 @@ pub fn unmap(inout t: HostMappingTable, m: HostMmapReply) -> Result[Unit, TeeErr
         addr,
         len,
     );
-    if res == MMAP_ERR_INVALID {
-        t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
-        return Result::Err[Unit, TeeError](TeeError::TeHostMmapInvalid { addr, len });
+    match res {
+        Result::Ok(kept) => {
+            t.mapped.words.resize(kept *% INTERVAL_WORDS, 0);
+            Result::Ok[Unit, TeeError](())
+        },
+        Result::Err(fault) => {
+            t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
+            Result::Err[Unit, TeeError](match fault {
+                MmapFault::MmapRefused => TeeError::TeHostMmapInvalid { addr, len },
+                MmapFault::MmapConflict => TeeError::TeHostMmapUntracked { addr, len },
+            })
+        },
     }
-    if res == MMAP_ERR_CONFLICT {
-        t.mapped.words.resize(count *% INTERVAL_WORDS, 0);
-        return Result::Err[Unit, TeeError](TeeError::TeHostMmapUntracked { addr, len });
-    }
-    t.mapped.words.resize(res *% INTERVAL_WORDS, 0);
-    Result::Ok[Unit, TeeError](())
 }
 
 // A quarantined bounce aperture of fixed-size host-shared slots. `cells` is
@@ -358,13 +362,15 @@ pub fn region_alloc_slice(
 ) -> Result[PrivateSlice, TeeError] {
     let cap = r.bytes.len();
     let free = cap -% r.used;
-    let used = region_alloc(r.used, cap, len);
-    if used == REGION_EXHAUSTED {
-        return Result::Err[PrivateSlice, TeeError](TeeError::TePrivateRegionExhausted {
-            need: len,
-            free,
-        });
-    }
+    let used = match region_alloc(r.used, cap, len) {
+        Option::Some(used) => used,
+        Option::None => {
+            return Result::Err[PrivateSlice, TeeError](TeeError::TePrivateRegionExhausted {
+                need: len,
+                free,
+            });
+        },
+    };
     let start = r.used;
     r.used = used;
     Result::Ok[PrivateSlice, TeeError](PrivateSlice { start, len, region: r.id, epoch: r.epoch })
