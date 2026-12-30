@@ -11,9 +11,13 @@ use @vesper-test/live::{
     contains,
     count_in,
     printed_text,
+    put,
     run_words,
     succeeded,
 };
+use self::contracts::contract_checks;
+use self::ownership::ownership_checks;
+use self::workers::worker_checks;
 
 const COMPILER_VARIABLE: Str = "VESPER";
 const REPO_VARIABLE: Str = "VESPER_REPO";
@@ -25,7 +29,7 @@ const EXIT_FAILED: u64 = 1;
 const NO_ENVIRONMENT: Str = "";
 const NO_INPUT: Str = "";
 // The tests, numbered in `run_test`.
-const TEST_COUNT: u64 = 9;
+const TEST_COUNT: u64 = 17;
 
 const FIXTURES: Str = "/tests/fixtures/sim_fibers/";
 // A test block may read ghost values. `--sim` does not run such a block yet, and must not call
@@ -36,6 +40,7 @@ const GHOST_BLOCK: Str = "fn made() -> ghost u64 {\n    7\n}\n\ntest {\n    fn t
 const OPEN_FILE: Str = "open_block.ves";
 const OPEN_BLOCK: Str = "test {\n    fn test_true() -> bool { true }\n";
 const SYNTAX_CODE: Str = "E0002";
+const GHOST_TEST: Str = "test_reads_ghost";
 const GHOST_READ_REFUSED: Str = "E1597";
 const SEED: Str = "42";
 const CANCEL: Str = "cancel.ves";
@@ -85,6 +90,18 @@ fn simulate(in compiler: Str, in dir: Str, in file: Str, in options: Str) -> (bo
 
 fn says(in text: ChunkSeq[u8], in line: Str) -> bool {
     contains(in text.as_slice(), in line.as_bytes())
+}
+
+// Each entry prints its own worker schedule. Match the full name so a
+// replay still selects that schedule when another test sorts before it.
+fn entry_replay(in text: ChunkSeq[u8], in entry: Str) -> String {
+    let mut options = joined(in "--entry ", in entry);
+    options.push_str(in " ");
+    let line = after_marker(in text.as_slice(), in options.as_str(), false);
+    let schedule = after_marker(in line.as_bytes(), in REPLAY_MARKER, false);
+    options.push_str(in REPLAY_MARKER);
+    options.push_str(in schedule.as_str());
+    options
 }
 
 // Lost updates and disjoint read-modify-write sections match exhaustive enumeration.
@@ -320,7 +337,7 @@ fn test_blocks(in compiler: Str, in scratch: ScratchDir, in repo: Str) -> bool
         (Result::Ok(ghost_file), Result::Ok(open_file)) => (ghost_file, open_file),
         _ => return check(false, in "the block sources are written"),
     };
-    let (_, ghost_said) = simulate(in compiler, in dir, in ghost_file.as_str(), in "");
+    let (ghost_ok, ghost_said) = simulate(in compiler, in dir, in ghost_file.as_str(), in "");
     let (open_ok, open_said) = simulate(in compiler, in dir, in open_file.as_str(), in "");
     let file = fixture(in repo, in "test_block.ves");
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "");
@@ -331,12 +348,220 @@ fn test_blocks(in compiler: Str, in scratch: ScratchDir, in repo: Str) -> bool
         && check(says(in text, in "test_true"), in "the other test runs")
         && check(!helpers_ok, in "a block with nothing to run fails")
         && check(says(in said, in "no function to run"), in "it says why")
+        && check(ghost_ok, in "a block that reads a ghost value passes")
+        && check(says(in ghost_said, in GHOST_TEST), in "its test runs")
         && check(
             !says(in ghost_said, in GHOST_READ_REFUSED),
             in "a ghost read in a block is not refused",
         )
         && check(!open_ok, in "a block that is never closed is refused")
         && check(says(in open_said, in SYNTAX_CODE), in "as a syntax error")
+}
+
+fn pulse_children(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in "pulse.ves");
+    let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 4");
+    let options = entry_replay(in text, in "test_cancel");
+    let (replayed, replay) = simulate(in compiler, in dir, in file.as_str(), in options.as_str());
+    let (missing, open_scope) = simulate(
+        in compiler,
+        in dir,
+        in file.as_str(),
+        in "--entry missing_join",
+    );
+    let (twice, consumed) = simulate(
+        in compiler,
+        in dir,
+        in file.as_str(),
+        in "--entry second_join",
+    );
+    check(ok, in "Pulse workers and exhaustive schedules agree")
+        && check(replayed && says(in replay, in "replayed 14 steps"), in "Pulse schedule replay")
+        && check(says(in text, in "test_cancel: DPOR"), in "virtual deadline and checkpoint")
+        && check(says(in text, in "test_join: DPOR"), in "scoped join")
+        && check(!missing && says(in open_scope, in "unjoined scoped child"), in "open nursery")
+        && check(!twice && says(in consumed, in "unjoined child of this fiber"), in "double join")
+}
+
+fn scoped_callbacks(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let file = fixture(in repo, in "scoped.ves");
+    let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 4");
+    let options = entry_replay(in text, in "test_child");
+    let (replayed, replay) = simulate(in compiler, in dir, in file.as_str(), in options.as_str());
+    check(ok, in "typed children agree with exhaustive schedules")
+        && check(says(in text, in "test_child: DPOR"), in "scoped callback with a captured record")
+        && check(says(in text, in "test_local: DPOR"), in "pinned local callback")
+        && check(says(in text, in "test_siblings: DPOR"), in "independent sibling results")
+        && check(replayed && says(in replay, in "replayed"), in "typed child schedule replay")
+}
+
+// An explicit yield between a load and a store can lose the other
+// child's update. Replay the failing schedule from the checked package.
+fn split_update(in compiler: Str, in dir: Str, in folder: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let (ok, text) = simulate(
+        in compiler,
+        in dir,
+        in folder,
+        in "--entry lost_update --compare --workers 4",
+    );
+    let schedule = after_marker(in text.as_slice(), in REPLAY_MARKER, true);
+    let options = joined(in "--entry lost_update --replay ", in schedule.as_str());
+    let (replayed, replay) = simulate(in compiler, in dir, in folder, in options.as_str());
+    check(!ok && says(in text, in "2 outcomes"), in "a split atomic update can fail")
+        && check(says(in text, in "exhaustive"), in "all counter outcomes agree")
+        && check(!replayed && says(in replay, in "task 0: returned false"), in "lost update replay")
+}
+
+// The native executable installs its own handlers around these same
+// functions. The simulation resolves the imported operations by identity.
+fn package_callbacks(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let folder = joined(in repo, in "/tests/executable/pulse-structured");
+    let (ok, text) = simulate(in compiler, in dir, in folder.as_str(), in "--compare --workers 4");
+    let options = entry_replay(in text, in "test_children");
+    let (replayed, replay) = simulate(in compiler, in dir, in folder.as_str(), in options.as_str());
+    check(ok, in "imported Pulse operations agree with exhaustive search")
+        && check(says(in text, in "test_children: DPOR"), in "reverse-order package joins")
+        && check(
+            says(in text, in "test_mixed: DPOR")
+                && !says(in text, in "test_mixed: DPOR 1 schedule,"),
+            in "distinct scoped child result types",
+        )
+        && check(says(in text, in "test_clock: DPOR"), in "standard virtual clock")
+        && check(says(in text, in "test_timed_race: DPOR"), in "deadline in a race candidate")
+        && check(says(in text, in "test_nested_deadlines: DPOR"), in "nested timeout result types")
+        && check(says(in text, in "test_bound_task: DPOR"), in "locally bound cancellation handler")
+        && check(
+            says(in text, in "test_nursery: DPOR")
+                && !says(in text, in "test_nursery: DPOR 1 schedule,"),
+            in "portable and local nursery interleavings",
+        )
+        && check(
+            says(in text, in "test_loans: DPOR")
+                && !says(in text, in "test_loans: DPOR 1 schedule,"),
+            in "disjoint writes reach the parent",
+        )
+        && check(
+            says(in text, in "test_reborrow: DPOR")
+                && !says(in text, in "test_reborrow: DPOR 1 schedule,"),
+            in "a join releases only its own leaf",
+        )
+        && check(
+            says(in text, in "test_elements: DPOR")
+                && !says(in text, in "test_elements: DPOR 1 schedule,"),
+            in "the child and parent share the slice",
+        )
+        && check(
+            says(in text, in "test_projected: DPOR")
+                && !says(in text, in "test_projected: DPOR 1 schedule,"),
+            in "a suspended writer preserves other leaves",
+        )
+        && check(says(in text, in "test_oneshot: DPOR"), in "send and abort deliver the payload")
+        && check(
+            says(in text, in "test_delivery: DPOR")
+                && !says(in text, in "test_delivery: DPOR 1 schedule,"),
+            in "a parked receiver lets its producer's timer advance",
+        )
+        && check(says(in text, in "test_payload: DPOR"), in "record capture and child result")
+        && check(
+            says(in text, in "test_shared_counter: DPOR")
+                && !says(in text, in "test_shared_counter: DPOR 1 schedule,"),
+            in "atomic captures share one cell across activations",
+        )
+        && check(
+            says(in text, in "test_work_claim: DPOR")
+                && !says(in text, in "test_work_claim: DPOR 1 schedule,"),
+            in "only one child can take the box",
+        )
+        && check(replayed && says(in replay, in "replayed"), in "package schedule replay")
+        && split_update(in compiler, in dir, in folder.as_str())
+        && refused(
+            in compiler,
+            in dir,
+            in folder.as_str(),
+            in "--entry scoped_results",
+            in "closed function of no arguments",
+        )
+        && refused(
+            in compiler,
+            in dir,
+            in folder.as_str(),
+            in "--entry missing",
+            in "unknown package fiber entry",
+        )
+}
+
+// The imported broker owns a transaction and a stream under separate
+// handlers. The simulator runs the real siblings and checks publication
+// after success, an isolated link, and a seed-selected torn record.
+fn package_reactor(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let folder = joined(in repo, in "/tests/executable/simpulse-reactor");
+    let (ok, text) = simulate(in compiler, in dir, in folder.as_str(), in "--compare");
+    if !check(ok, in "storage and network handlers")
+        || !check(says(in text, in "test_replication: DPOR"), in "paired publication")
+        || !check(says(in text, in "test_disk: DPOR"), in "durable prefix")
+        || !check(says(in text, in "test_packets: DPOR"), in "reordered delivery")
+        || !check(says(in text, in "test_partitions: DPOR"), in "one-way partitions")
+    {
+        return false;
+    }
+    // A user-defined effect with the same name and operation does not
+    // grant the scheduler a capability over the user's handlers.
+    let source = include_str("data/unrelated.ves.in");
+    let manifest = include_str("data/unrelated.toml.in");
+    put(in dir, in "unrelated/Loom.toml", in manifest)
+        && put(in dir, in "unrelated/src/main.ves", in source)
+        && refused(
+            in compiler,
+            in dir,
+            in "unrelated",
+            in "--entry test_unrelated",
+            in "unsupported package fiber effect: Clock",
+        )
+}
+
+// The client request reaches the server, but the cut drops the reply. The
+// server loses the unflushed put. The recording includes all link changes.
+fn asymmetric(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut files = joined(in repo, in "/tests/fixtures/sim/session_kv.ves ");
+    files.push_str(in repo);
+    files.push_str(in "/tests/fixtures/sim/asymmetric.json link.json");
+    let record = joined(in "sim record ", in files.as_str());
+    let replay = joined(in "sim replay ", in files.as_str());
+    let saved = match run_words(
+        in compiler,
+        in dir,
+        in record.as_str(),
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) => {
+            let text = printed_text(in output);
+            succeeded(in output)
+                && says(in text, in "client: 0")
+                && says(in text, in "durable kv: 0 bytes")
+                && says(in text, in "model events: 23")
+        },
+        Option::None => false,
+    };
+    let matched = match run_words(
+        in compiler,
+        in dir,
+        in replay.as_str(),
+        in NO_ENVIRONMENT,
+        in NO_INPUT.as_bytes(),
+    ) {
+        Option::Some(output) =>
+            succeeded(in output)
+                && says(in printed_text(in output), in "replay matched the recording"),
+        Option::None => false,
+    };
+    check(saved && matched, in "one-way cuts, link delay and crash replay")
 }
 
 // The test numbered `which` in `d`.
@@ -360,19 +585,33 @@ fn run_test(in compiler: Str, in repo: Str, in scratch: ScratchDir, which: u64) 
         live_shadow(in compiler, in d, in repo)
     } else if which == 7 {
         test_blocks(in compiler, in scratch, in repo)
-    } else {
+    } else if which == 8 {
         disjoint_children(in compiler, in d, in repo)
+    } else if which == 9 {
+        pulse_children(in compiler, in d, in repo)
+    } else if which == 10 {
+        asymmetric(in compiler, in d, in repo)
+    } else if which == 11 {
+        ownership_checks(in compiler, in repo, in d)
+    } else if which == 12 {
+        scoped_callbacks(in compiler, in d, in repo)
+    } else if which == 13 {
+        package_callbacks(in compiler, in d, in repo)
+    } else if which == 14 {
+        package_reactor(in compiler, in d, in repo)
+    } else if which == 15 {
+        worker_checks(in compiler, in d)
+    } else {
+        contract_checks(in compiler, in repo, in d)
     }
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    let compiler = match var(in COMPILER_VARIABLE) {
-        Option::Some(compiler) => compiler,
-        Option::None => return EXIT_FAILED,
+    let Option::Some(compiler) = var(in COMPILER_VARIABLE) else {
+        return EXIT_FAILED;
     };
-    let repo = match var(in REPO_VARIABLE) {
-        Option::Some(repo) => repo,
-        Option::None => return EXIT_FAILED,
+    let Option::Some(repo) = var(in REPO_VARIABLE) else {
+        return EXIT_FAILED;
     };
     let scratch = match open(in SCRATCH_PARENT) {
         Result::Ok(scratch) => scratch,

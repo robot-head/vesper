@@ -54,9 +54,11 @@ const OP_CALL: u32 = 3;
 const OP_STDOUT_ASIDE: u32 = 4;
 const STATUS_OK: u32 = 0;
 const STATUS_INVALID: u32 = 2;
+@allow(adhoc_sentinel_protocol, reason = "the host's wire status for a missing library or symbol")
 const STATUS_NOT_FOUND: u32 = 3;
 const TARGET_SYMBOL: u8 = 0;
 const TARGET_ADDRESS: u8 = 1;
+@allow(adhoc_sentinel_protocol, reason = "the call frame's word for a plain value")
 const NO_BUFFER: u32 = 4294967295;
 const BUFFER_WRITTEN: u8 = 1;
 const BUFFER_STRING_LIST: u8 = 2;
@@ -76,7 +78,6 @@ const CPU_LINK_NAME: Str = "vesper_std_cpu";
 const NONE_BUFFER: u64 = 18446744073709551615;
 // How `FfiError` shows a failure of the evaluator or of a host call.
 const ERROR_PREFIX: Str = "Codegen: ";
-const NO_INDEX: u64 = 18446744073709551615;
 
 // A list of strings kept flat: string `i` is `data[starts[i]..ends[i]]`.
 pub struct Strings {
@@ -106,6 +107,24 @@ impl Strings {
         self.starts.push(self.data.len());
         self.data.extend(in text);
         self.ends.push(self.data.len());
+    }
+}
+
+// Imported programs stay on the platform's normal host. Local worker
+// loops have no library table and cannot issue a foreign request.
+pub const WORKER_CALLS: bool = false;
+
+impl HostState {
+    pub fn worker(in self) -> HostState {
+        jit_host_new()
+    }
+
+    pub fn prepare(in self, inout machine.{declined}: M) {
+        machine.declined = true;
+    }
+
+    pub fn respond(in self, inout machine.{declined}: M) {
+        machine.declined = true;
     }
 }
 
@@ -320,14 +339,14 @@ fn bind(
     RunBound::RunBoundId(id)
 }
 
-// The id of an already bound symbol of any library, or NO_INDEX.
-fn bound_symbol(in host: HostState, in symbol: Slice[u8]) -> u64 {
+// The id of an already bound symbol of any library.
+fn bound_symbol(in host: HostState, in symbol: Slice[u8]) -> Option[u64] {
     for i in 0..host.symbols.count() {
         if host.symbols.data[host.symbols.start(i)..host.symbols.end(i)].eq(in symbol) {
-            return u64_at(in host.symbol_ids, i);
+            return Option::Some(u64_at(in host.symbol_ids, i));
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 fn show_library(in host: HostState, in link: Slice[u8], inout why: ChunkSeq[u8]) {
@@ -470,12 +489,13 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
     if indirect {
         target = u64_at(in call.words, 0);
     } else if host.checked_object_providers {
-        target = bound_symbol(in host, in symbol.as_slice());
-        if target == NO_INDEX {
+        let bound = bound_symbol(in host, in symbol.as_slice());
+        if bound == Option::None {
             why.extend(in "run: unbound foreign symbol ".as_bytes());
             why.extend(in symbol.as_slice());
             return why;
         }
+        target = bound.unwrap_or(0);
     } else {
         // Assembly objects are linked by `vesper build` only.
         if library_is_static(in machine, call.lib) {

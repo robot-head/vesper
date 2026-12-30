@@ -140,6 +140,9 @@ copy struct Visit {
 struct Target {
     literal: u64,
     ty: u32,
+    // The concrete row of a callback whose sole row variable disappears
+    // with the callback argument. NONE32 leaves the declared row intact.
+    closed_row: u32,
     // The lifted body's symbol.
     lifted: u32,
     captures: ChunkSeq[Capture],
@@ -234,7 +237,7 @@ fn pattern_names(in a: Ast, root: u64) -> ChunkSeq[u32] {
 
 // Every binding of a name in `f`: [`bound_names`] with the parameters of its
 // closures and the patterns of its handler clauses, one entry each.
-fn all_bindings(in l: L, f: FnR) -> ChunkSeq[u32] {
+pub fn all_bindings(in l: L, f: FnR) -> ChunkSeq[u32] {
     let mut names = bound_names(in l, f);
     let mut state = collecting_names_new();
     let nodes = nodes_of(in l, f.body);
@@ -797,6 +800,50 @@ fn closure_captures_of(
     true
 }
 
+// Appends the closure literal at `literal`, written in `from`, as the function
+// `lifted` of its captures, each passed by value, and then its own parameters.
+// Gives the captures, or none when one cannot be passed.
+pub fn lift_copied_closure(
+    inout l: L,
+    from: FnR,
+    literal: u64,
+    lifted: u32,
+    in locals: ChunkSeq[u32],
+) -> Option[ChunkSeq[Capture]] {
+    let ty = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, literal);
+    if ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Fn {
+        return Option::None;
+    }
+    let mut found = ChunkSeq::new[Capture]();
+    if !closure_captures_of(inout l, from, literal, false, in locals, inout found) {
+        return Option::None;
+    }
+    let mut captures = ChunkSeq::new[Capture]();
+    for i in 0..found.len() {
+        if let Option::Some(capture) = found.try_get(i) {
+            let mut copied = capture;
+            copied.pass = TyPass::In;
+            captures.push(copied);
+        }
+    }
+    let mut passed = ChunkSeq::new[Capture]();
+    for i in 0..captures.len() {
+        if let Option::Some(capture) = captures.try_get(i) {
+            passed.push(capture);
+        }
+    }
+    let target = Target {
+        literal,
+        ty,
+        closed_row: NONE32,
+        lifted,
+        captures: passed,
+        made: ChunkSeq::new[Made](),
+    };
+    lift(inout l.ast, in l.ctx.types, in target, from);
+    Option::Some(captures)
+}
+
 // A new name expression reading `name`, typed as the expression `like`.
 pub fn name_ex(inout a: Ast, name: u32, like: u64) -> u64 {
     let mut ex = a.ex(like);
@@ -1037,6 +1084,7 @@ fn specialized(inout l: L, fi: u64, k: u64, inout target: Target) -> u32 {
                         Pm {
                             name: capture.passed,
                             pass: capture.pass,
+                            lent_inout: false,
                             proj_start: 0,
                             proj_count: 0,
                             ty: capture.ty,
@@ -1050,6 +1098,10 @@ fn specialized(inout l: L, fi: u64, k: u64, inout target: Target) -> u32 {
         }
     }
     let mut copy = f;
+    if target.closed_row != NONE32 {
+        copy.effects = target.closed_row;
+        copy.generic_count = f.generic_count -% 1;
+    }
     copy.key = name;
     copy.name = name;
     copy.body = body;
@@ -1509,6 +1561,16 @@ fn keep_row(
     }
 }
 
+// The row `declared`, with its tail, and the effects of the row `added`.
+pub fn row_with(inout l.{ctx.types}: L, declared: u32, added: u32) -> u32 {
+    let mut kept = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    keep_row(in l.ctx.types, declared, NONE32, inout kept, inout args);
+    keep_row(in l.ctx.types, added, NONE32, inout kept, inout args);
+    let tail = l.ctx.types.row(declared).tail;
+    l.ctx.types.mk_row(in kept, in args, tail)
+}
+
 // The closed row of what the closure of row `declared` and body at `root`
 // performs. A closure written for a parameter whose row is open has that
 // parameter's open row, so what the functions and operations its body names
@@ -1680,6 +1742,7 @@ pub fn capture_param(in l: L, capture: Capture, name: u32) -> Pm {
     Pm {
         name,
         pass: capture.pass,
+        lent_inout: false,
         proj_start: 0,
         proj_count: 0,
         ty: capture.ty,
@@ -1702,6 +1765,7 @@ fn lift(inout a: Ast, in types: Types, in target: Target, from: FnR) {
                     Pm {
                         name: capture.name,
                         pass: capture.pass,
+                        lent_inout: false,
                         proj_start: 0,
                         proj_count: 0,
                         ty: capture.ty,
@@ -1741,7 +1805,11 @@ fn lift(inout a: Ast, in types: Types, in target: Target, from: FnR) {
     lifted.param_start = param_start;
     lifted.param_count = params.len();
     lifted.result = node.r;
-    lifted.effects = node.r2;
+    lifted.effects = if target.closed_row == NONE32 {
+        node.r2
+    } else {
+        target.closed_row
+    };
     lifted.owner = target.lifted;
     lifted.ext_count = 0;
     a.register_function(lifted);
@@ -2113,6 +2181,7 @@ fn specialize_named(inout l: L, id: u64, k: u64, named: u32, in locals: ChunkSeq
         let mut target = Target {
             literal: NONE64,
             ty: NONE32,
+            closed_row: NONE32,
             lifted: named,
             captures: ChunkSeq::new[Capture](),
             made: ChunkSeq::new[Made](),
@@ -2274,6 +2343,7 @@ fn pass_on(
     let mut target = Target {
         literal: value,
         ty,
+        closed_row: NONE32,
         lifted: lifted_name(inout l, literal),
         captures,
         made: ChunkSeq::new[Made](),
@@ -2454,6 +2524,7 @@ fn specialize_argument(
     let mut target = Target {
         literal: value,
         ty,
+        closed_row: NONE32,
         lifted: lifted_sym,
         captures,
         made: ChunkSeq::new[Made](),
@@ -2486,11 +2557,37 @@ fn specialize_argument(
         return;
     }
     let row = l.ctx.types.node(ty).r2;
-    if !row_within(in l, row, f.effects) {
-        return;
-    }
     if !forwards {
         return;
+    }
+    if !row_within(in l, row, f.effects) {
+        // At a direct call in a pure function, a lone forwarded row in
+        // both the callback and its callee is empty. Removing the function
+        // parameter removes its only inference site. Close the final row
+        // parameter on both the lifted body and the copy. A local handler,
+        // a forwarded call or another source of that row needs inference.
+        let inner = l.ctx.types.row(row);
+        let outer = l.ctx.types.row(f.effects);
+        let ambient = l.ctx.types.row(from.effects);
+        if inner.tail == 0
+            || inner.n != 0
+            || inner.tail != outer.tail
+            || outer.n != 0
+            || ambient.n != 0
+            || ambient.tail != 0
+            || seen.len() != 1
+            || f.param_count != 1
+            || f.generic_count == 0
+            || node.m != 0
+            || !same_handlers(in l, from, from.body, id, false)
+        {
+            return;
+        }
+        let last = l.ast.generic(add(f.generic_start, f.generic_count -% 1));
+        if !last.is_row || last.name != inner.tail -% 1 {
+            return;
+        }
+        target.closed_row = from.effects;
     }
     lift(inout l.ast, in l.ctx.types, in target, from);
     let copied = specialized(inout l, callee, k, inout target);
@@ -3411,6 +3508,7 @@ fn lift_called_closure(inout l: L, from: FnR, closure: NamedClosure, in locals: 
     let target = Target {
         literal: closure.literal,
         ty,
+        closed_row: NONE32,
         lifted: lifted_name(inout l, literal),
         captures,
         made: ChunkSeq::new[Made](),
@@ -3492,7 +3590,7 @@ fn handles_around(inout l: L, fi: u64, k: u64, effect: u32, inout seen: ChunkSeq
 // Whether a handler of `effect` is in scope at expression `id` of function
 // `f`: the function performs it, or a handler or a closure performing it is
 // around the expression.
-fn in_scope_at(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, effect: u32) -> bool {
+pub fn in_scope_at(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, effect: u32) -> bool {
     if performs(in l, f.effects, effect) {
         return true;
     }
@@ -3519,7 +3617,7 @@ fn in_scope_at(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, effect: u32) -
 
 // Records `ty` as the type of an expression made here at `start` to `end`,
 // keeping the table of expression types in order.
-fn record_type(inout l.{ctx.world}: L, start: u64, end: u64, ty: u32) {
+pub fn record_type(inout l.{ctx.world}: L, start: u64, end: u64, ty: u32) {
     let (first, last) = l.ctx.world.expr_key(start, end);
     let at = span_position(in l.ctx.world.expr_types, first, last);
     let row = span_row(in l.ctx.world.expr_types, at);

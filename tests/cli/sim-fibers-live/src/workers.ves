@@ -1,0 +1,88 @@
+//! Check a real rendezvous, caller-local state and prelude identity at
+//! both JIT entry points. The evaluator uses the sequential schedule.
+use @vesper-std/env::{os, os_linux, os_macos};
+use @vesper-test/live::{check_output, contains, failed, put, replaced, run_words, succeeded};
+
+const MANIFEST: Str = "[package]\nname = \"@pulse-test/workers\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const MANIFEST_PATH: Str = "workers/Loom.toml";
+const SYSTEM: Str = "workers/sys/os.vsys";
+const MISSING: Str = "jit: os::vesper_no_such_worker_symbol is not a symbol";
+const SOURCE: Str = "workers/src/main.ves";
+const JIT_PACKAGE: Str = "jit workers";
+const JIT_FILE: Str = "jit workers/src/main.ves";
+const EVALUATE: Str = "run workers/src/main.ves";
+const SHADOW: Str = "fn parallel_for(in x: u64) -> u64 { x +% 1 }\npub fn main() -> u64 { let x: u64 = 41; parallel_for(in x) }\n";
+const BOTH: Str = "42\n";
+const SERIAL: Str = "21\n";
+
+fn returns(in compiler: Str, in dir: Str, in words: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let Option::Some(output) = run_words(
+        in compiler,
+        in dir,
+        in words,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    check_output(
+        succeeded(in output) && output.stdout_bytes.as_slice().eq(in expected.as_bytes()),
+        in words,
+        in output,
+    )
+}
+
+// The Unix host resolves the complete symbol table before starting
+// a child. Test calls on both sides of a joined loop and in its body.
+fn imports(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if os() != os_linux() && os() != os_macos() {
+        return true;
+    }
+    if !put(in dir, in MANIFEST_PATH, in include_str("data/jit_ffi.toml.in"))
+        || !put(in dir, in SOURCE, in include_str("data/jit_ffi.ves.in"))
+        || !put(in dir, in SYSTEM, in include_str("data/jit_ffi.vsys.in"))
+        || !returns(in compiler, in dir, in JIT_PACKAGE, in BOTH)
+    {
+        return false;
+    }
+    let missing = replaced(
+        in include_str("data/jit_ffi.vsys.in"),
+        in "fn abs",
+        in "@link_name(\"vesper_no_such_worker_symbol\")\nfn abs",
+    );
+    if !put(in dir, in SYSTEM, in missing.as_str()) {
+        return false;
+    }
+    let Option::Some(output) = run_words(
+        in compiler,
+        in dir,
+        in JIT_PACKAGE,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    check_output(
+        failed(in output) && contains(in output.stderr_bytes.as_slice(), in MISSING.as_bytes()),
+        in "reject missing symbols before a worker runs",
+        in output,
+    )
+}
+
+pub fn worker_checks(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    put(in dir, in MANIFEST_PATH, in MANIFEST)
+        && put(in dir, in SOURCE, in include_str("data/jit_meet.ves.in"))
+        && returns(in compiler, in dir, in EVALUATE, in SERIAL)
+        && returns(in compiler, in dir, in JIT_FILE, in BOTH)
+        && returns(in compiler, in dir, in JIT_PACKAGE, in BOTH)
+        && put(in dir, in SOURCE, in include_str("data/jit_cells.ves.in"))
+        && returns(in compiler, in dir, in JIT_PACKAGE, in BOTH)
+        && put(in dir, in SOURCE, in include_str("data/jit_chunks.ves.in"))
+        && returns(in compiler, in dir, in JIT_PACKAGE, in BOTH)
+        && put(in dir, in SOURCE, in SHADOW)
+        && returns(in compiler, in dir, in JIT_FILE, in BOTH)
+        && returns(in compiler, in dir, in JIT_PACKAGE, in BOTH)
+        && imports(in compiler, in dir)
+}

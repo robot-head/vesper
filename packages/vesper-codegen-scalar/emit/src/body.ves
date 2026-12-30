@@ -1,4 +1,5 @@
 use @vesper/codegen-control-emit::{
+    CTX_LIVE_MAP,
     CTX_RESULT,
     EXIT_FAILED,
     SessionParkEmit,
@@ -128,9 +129,9 @@ use @vesper/cranelift-native::api::{
     define_function,
     define_function_bytes,
     define_trampoline,
-    ext_none,
     ext_sext,
     ext_uext,
+    ext_unextended,
     fma_needs_libm,
     import_data,
     import_fork_mark,
@@ -255,6 +256,7 @@ use @vesper/cranelift-native::api::{
 use @vesper/cranelift-native::clif_fork::{
     FORK_BEGIN_MARK,
     FORK_END_MARK,
+    FORK_LOCAL_MARK,
     FORK_MID_MARK,
     FORK_SERIAL_MARK,
 };
@@ -506,6 +508,7 @@ const INST_FORK_MARK: u64 = 165;
 const FORK_MARK_NONE: u64 = 0;
 const FORK_MARK_BEGIN: u64 = 1;
 const FORK_MARK_END: u64 = 3;
+const FORK_LOCAL_OPERAND: u64 = 2;
 // The words `fork_open` keeps for each fork being emitted: its scope, its
 // site and the number of handlers in scope where it began.
 const FORK_OPEN_WORDS: u64 = 3;
@@ -2002,7 +2005,7 @@ fn float_carrier(bits: u64) -> Ty {
 // `abi_param`'s extension: none for a word, else by signedness.
 fn foreign_ext(scalar: u64) -> u32 {
     if foreign_bits(scalar) == WORD_BITS {
-        ext_none()
+        ext_unextended()
     } else if (scalar & FOREIGN_SIGNED) != 0 {
         ext_sext()
     } else {
@@ -5028,7 +5031,7 @@ impl Body {
             Option::Some(FuncId { id: wrapping_u32(held) })
         } else if owned {
             let sig = sig_new(inout m, call_conv_default());
-            sig_param_ext(inout m, sig, ty_i64(), ext_none());
+            sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
             Option::Some(
                 declare_function(inout m, in FREE_SYMBOL.as_bytes(), linkage_import(), sig),
             )
@@ -5086,7 +5089,7 @@ impl Body {
                     inout m,
                     c_sig,
                     float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
-                    ext_none(),
+                    ext_unextended(),
                 );
             } else {
                 sig_param_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
@@ -5100,7 +5103,7 @@ impl Body {
                     inout m,
                     c_sig,
                     float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
-                    ext_none(),
+                    ext_unextended(),
                 );
             } else {
                 sig_return_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
@@ -5170,18 +5173,19 @@ impl Body {
                 word = word >> BYTE_BITS;
             }
         }
-        // An x86_64 CPU function is called with the System V convention on
-        // every operating system.
+        let nargs = w.next();
+        // Register arguments of an x86_64 CPU leaf follow System V.
+        // A barrier takes no arguments and uses the target ABI, including
+        // the caller's shadow space on Win64.
         let sig = sig_new(
             inout m,
-            if cpu_x86_64 {
+            if cpu_x86_64 && nargs != 0 {
                 call_conv_system_v()
             } else {
                 call_conv_default()
             },
         );
         let mut pointer = Value { id: invalid() };
-        let nargs = w.next();
         // Where an Apple target's zero words go among the arguments, and how
         // many (`FOREIGN_PARAM_VARIADIC_FIRST`).
         let mut pad_at: u64 = 0;
@@ -5363,7 +5367,7 @@ impl Body {
                     pad_count = ARM64_INTEGER_ARGUMENT_REGISTERS -% pad_at;
                 }
                 for _ in 0..pad_count {
-                    sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                    sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
                 }
             }
             if form == FOREIGN_PARAM_SLICE
@@ -5398,20 +5402,20 @@ impl Body {
                     } else {
                         self.cstr(inout b, inout m, view, len, inout work.buffers, inout work.nuls);
                     }
-                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                     work.args.push(at32(in work.buffers.as_slice(), work.buffers.len() -% 1));
                 } else if form == FOREIGN_PARAM_CSTR_LIST {
                     let (buffer, array) = foreign_cstr_list(inout b, inout m, view, len);
                     work.list_buffers.push(buffer.id);
                     work.list_buffers.push(array.id);
-                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                     work.args.push(array.id);
                 } else if form == FOREIGN_PARAM_SLICE_DATA {
-                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                     work.args.push(view.id);
                 } else {
-                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
-                    sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
+                    sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
                     work.args.push(view.id);
                     work.args.push(len.id);
                 }
@@ -5421,7 +5425,7 @@ impl Body {
                 if is_invalid(trampoline) {
                     return trampoline;
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(trampoline.id);
             } else if form == FOREIGN_PARAM_ENV_FUNCTION
                 || form == FOREIGN_PARAM_OWNED_ENV_FUNCTION
@@ -5440,7 +5444,7 @@ impl Body {
                 if is_invalid(trampoline) {
                     return trampoline;
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(trampoline.id);
             } else if form == FOREIGN_PARAM_DESTROY {
                 // A kept callback's record is one heap block, so the C
@@ -5454,7 +5458,7 @@ impl Body {
                     self.libc(inout b, inout m, in FREE_SYMBOL, 1, false)
                 };
                 let address = ins_func_addr(inout b, module_pointer_type(in m), free);
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(address.id);
             } else if form == FOREIGN_PARAM_USERDATA {
                 // The record of the function argument at `scalar`.
@@ -5462,7 +5466,7 @@ impl Body {
                     return Value { id: invalid() };
                 }
                 let record = use_var(inout b, Var { id: at32(in work.temps.as_slice(), scalar) });
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(record.id);
             } else if form == FOREIGN_PARAM_PINNED || form == FOREIGN_PARAM_MAPPING_SINK {
                 // `foreign_buffer` of the sequence header the `Pinned`
@@ -5470,8 +5474,8 @@ impl Body {
                 // length.
                 let data = ins_load(inout b, ty_i64(), PLAIN, value, HEADER_DATA);
                 let len = ins_load(inout b, ty_i64(), PLAIN, value, HEADER_LEN);
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
-                sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
+                sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
                 work.args.push(data.id);
                 work.args.push(len.id);
                 if form == FOREIGN_PARAM_MAPPING_SINK {
@@ -5509,7 +5513,7 @@ impl Body {
                         slice: 0,
                     });
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(buffer.id);
             } else if form == FOREIGN_PARAM_OPTION_POINTER {
                 // `foreign_option` and `foreign_pointee` of a scalar: the
@@ -5550,7 +5554,7 @@ impl Body {
                 }
                 let null = ins_iconst(inout b, module_pointer_type(in m), 0);
                 let passed = ins_select(inout b, is_some, buffer, null);
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(passed.id);
             } else if form == FOREIGN_PARAM_STRUCT_POINTER {
                 // `foreign_pointee` of a wire struct: its fields written into
@@ -5571,7 +5575,7 @@ impl Body {
                         slice: 0,
                     });
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(buffer.id);
             } else if form == FOREIGN_PARAM_TUPLE_SLICE {
                 // `foreign_option` and `foreign_slice` of a tuple: each
@@ -5672,23 +5676,23 @@ impl Body {
                 } else {
                     length_arg = ins_iconst(inout b, ty_i64(), wrapping_i64(count));
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
-                sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
+                sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
                 work.args.push(pointer_arg.id);
                 work.args.push(length_arg.id);
             } else if form == FOREIGN_PARAM_PACKED_U32 {
                 let buffer = pack_u32_wire(inout b, in m, value, scalar);
                 work.packed.push(PackedU32Argument { native: value, buffer, bytes: scalar });
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(buffer.id);
             } else if form == FOREIGN_PARAM_POINTER {
                 // `ParameterType::Pointer` of a struct in its C layout:
                 // its address.
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(value.id);
             } else if form == FOREIGN_PARAM_HANDLE {
                 // `ParameterType::Handle`: the word, as a C pointer.
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(value.id);
             } else if form == FOREIGN_PARAM_BOOL {
                 // `ValueType::Bool`: a `uint8_t` carrier.
@@ -5696,7 +5700,7 @@ impl Body {
                 work.args.push(ins_ireduce(inout b, ty_i8(), value).id);
             } else if form == FOREIGN_PARAM_FLOAT {
                 // `ValueType::Float`: the value itself, in a float register.
-                sig_param_ext(inout m, sig, float_carrier(scalar), ext_none());
+                sig_param_ext(inout m, sig, float_carrier(scalar), ext_unextended());
                 work.args.push(value.id);
             } else {
                 let value = if form == FOREIGN_PARAM_ENUM {
@@ -5759,7 +5763,7 @@ impl Body {
             if result == FOREIGN_RESULT_OPTION_HANDLE {
                 mapping = w.next();
             }
-            sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
+            sig_return_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
         } else {
             scalar = w.next();
             if result == FOREIGN_RESULT_SCALAR
@@ -5768,7 +5772,7 @@ impl Body {
             {
                 sig_return_ext(inout m, sig, foreign_carrier(scalar), foreign_ext(scalar));
             } else if result == FOREIGN_RESULT_FLOAT {
-                sig_return_ext(inout m, sig, float_carrier(scalar), ext_none());
+                sig_return_ext(inout m, sig, float_carrier(scalar), ext_unextended());
             } else if result == FOREIGN_RESULT_BOOL {
                 sig_return_ext(inout m, sig, ty_i8(), ext_uext());
             } else if result == FOREIGN_RESULT_NONNULL_HANDLE
@@ -5776,7 +5780,7 @@ impl Body {
                 || result == FOREIGN_RESULT_ADDRESS
                 || result == FOREIGN_RESULT_NULLABLE_ADDRESS
             {
-                sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_return_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
             }
         }
         // An `errno` import's `(value, code)` pair: its size, then the
@@ -5832,10 +5836,10 @@ impl Body {
             // through its address with the C signature.
             let word_sig = sig_new(inout m, call_conv_default());
             for _ in 0..shared_params {
-                sig_param_ext(inout m, word_sig, ty_i64(), ext_none());
+                sig_param_ext(inout m, word_sig, ty_i64(), ext_unextended());
             }
             if shared_returns {
-                sig_return_ext(inout m, word_sig, ty_i64(), ext_none());
+                sig_return_ext(inout m, word_sig, ty_i64(), ext_unextended());
             }
             let id = declare_function(inout m, in work.name.as_slice(), linkage_import(), word_sig);
             let f = m.import_function(inout b, id);
@@ -6334,7 +6338,7 @@ impl Body {
     fn os_error(in self, inout b.{raw}: Builder, inout m: Module, errno: u64) -> Value {
         let location = errno == FOREIGN_ERRNO_LOCATION || errno == FOREIGN_ERRNO_ERROR;
         let sig = sig_new(inout m, call_conv_default());
-        sig_return_ext(inout m, sig, if location { ty_i64() } else { ty_i32() }, ext_none());
+        sig_return_ext(inout m, sig, if location { ty_i64() } else { ty_i32() }, ext_unextended());
         let name = if errno == FOREIGN_ERRNO_LOCATION {
             ERRNO_LOCATION_SYMBOL
         } else if errno == FOREIGN_ERRNO_ERROR {
@@ -6367,10 +6371,10 @@ impl Body {
     ) -> FuncRef {
         let sig = sig_new(inout m, call_conv_default());
         for _ in 0..params {
-            sig_param_ext(inout m, sig, ty_i64(), ext_none());
+            sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
         }
         if returns {
-            sig_return_ext(inout m, sig, ty_i64(), ext_none());
+            sig_return_ext(inout m, sig, ty_i64(), ext_unextended());
         }
         let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
         m.import_function(inout b, id)
@@ -6388,8 +6392,8 @@ impl Body {
                 return Value { id: invalid() };
             }
             let strlen_sig = sig_new(inout m, call_conv_default());
-            sig_param_ext(inout m, strlen_sig, ty_i64(), ext_none());
-            sig_return_ext(inout m, strlen_sig, ty_i64(), ext_none());
+            sig_param_ext(inout m, strlen_sig, ty_i64(), ext_unextended());
+            sig_return_ext(inout m, strlen_sig, ty_i64(), ext_unextended());
             let _ = declare_function(
                 inout m,
                 in STRLEN_SYMBOL.as_bytes(),
@@ -6399,9 +6403,9 @@ impl Body {
             self.ensure_runtime(inout m);
             let memcpy_sig = sig_new(inout m, call_conv_default());
             for _ in 0..3 {
-                sig_param_ext(inout m, memcpy_sig, ty_i64(), ext_none());
+                sig_param_ext(inout m, memcpy_sig, ty_i64(), ext_unextended());
             }
-            sig_return_ext(inout m, memcpy_sig, ty_i64(), ext_none());
+            sig_return_ext(inout m, memcpy_sig, ty_i64(), ext_unextended());
             let _ = declare_function(
                 inout m,
                 in MEMCPY_SYMBOL.as_bytes(),
@@ -6710,6 +6714,27 @@ impl Body {
         (em, buf_ptr)
     }
 
+    // A descriptor on the same fixed-address stack as the continuation
+    // remains valid until resume. Empty sites clear the previous pointer.
+    fn emit_park_map(in self, inout b.{raw}: Builder, in m: Module, inout w: Words) {
+        let count = w.next();
+        let base = if count == 0 {
+            ins_iconst(inout b, module_pointer_type(in m), 0)
+        } else {
+            let bytes = (count +% 1) *% RECORD_WORD_BYTES;
+            let data = self.storage(inout b, in m, bytes);
+            let length = ins_iconst(inout b, ty_i64(), wrapping_i64(count));
+            ins_store(inout b, PLAIN, length, data, 0);
+            for k in 0..count {
+                let value = ins_iconst(inout b, ty_i64(), wrapping_i64(w.next()));
+                let offset = wrapping_i32((k +% 1) *% RECORD_WORD_BYTES);
+                ins_store(inout b, PLAIN, value, data, offset);
+            }
+            data
+        };
+        ins_store(inout b, PLAIN, base, self.session.ctx, CTX_LIVE_MAP);
+    }
+
     fn emit_session_park(
         in self,
         inout b.{raw}: Builder,
@@ -6739,6 +6764,7 @@ impl Body {
             return Value { id: invalid() };
         }
         let ptr = module_pointer_type(in m);
+        self.emit_park_map(inout b, in m, inout w);
         let r#out = self.storage(inout b, in m, result_size);
         let (em, buf_ptr) = self.park_request(
             inout b,
@@ -10066,7 +10092,12 @@ impl Body {
                 self.fork_open.push(scope);
                 self.fork_open.push(self.fork_sites);
                 self.fork_open.push(self.hexit.len());
-                self.fork_mark(inout b, inout m, FORK_BEGIN_MARK, self.fork_sites);
+                let begin = if at64(in ops.as_slice(), FORK_LOCAL_OPERAND) != 0 {
+                    FORK_LOCAL_MARK
+                } else {
+                    FORK_BEGIN_MARK
+                };
+                self.fork_mark(inout b, inout m, begin, self.fork_sites);
             } else if open >= FORK_OPEN_WORDS
                 && at64(in self.fork_open.as_slice(), open -% FORK_OPEN_WORDS) == scope
             {
@@ -10927,7 +10958,19 @@ impl Body {
                     self.closure_homes.push(k);
                     self.closure_homes.push(widen_u64(at32(in self.addresses, local)));
                 } else {
-                    let word = self.use_local(inout b, raw);
+                    // The word of a product is its address. Snapshot
+                    // its bytes, so a later mutation of the source
+                    // cannot change a child that captures it by value.
+                    let local = widen_u64(wrapping_u32(raw));
+                    let size = raw >> LENT_LOCAL_SHIFT;
+                    let source = self.use_local(inout b, local);
+                    let word = if size == 0 {
+                        source
+                    } else {
+                        let copy = self.storage(inout b, in m, size);
+                        copy_bytes(inout b, source, copy, size);
+                        copy
+                    };
                     let ty = value_type(inout b, word);
                     let var = declare_var(inout b, ty);
                     def_var(inout b, var, word);
@@ -13415,6 +13458,8 @@ impl Body {
     ) {
         for k in 0..names.len() {
             let slot = at64(in slots.as_slice(), k);
+            let src = self.use_slot(inout b, slot);
+            self.tag_note_use(at32(in self.svar, slot), src);
             let size = at64(in self.scapture_size.as_slice(), slot);
             if size >= CAPTURE_SHARED {
                 out_names.push(at64(in names.as_slice(), k));
@@ -13432,6 +13477,7 @@ impl Body {
             let ty = value_type(inout b, v);
             let var = declare_var(inout b, ty);
             def_var(inout b, var, v);
+            self.tag_note_def(var.id, v);
             out_names.push(at64(in names.as_slice(), k));
             out_slots.push(self.new_slot(var.id, size, invalid(), false));
         }
@@ -14302,10 +14348,25 @@ impl Body {
         let count = w.next();
         let lane = w.next();
         let callee = self.callee;
+        let known = self.tag_record(callee);
         let join = create_block(inout b);
         let joined = append_block_param(inout b, join, lane_type(lane));
         for _ in 0..count {
             let site = w.arg(w.at +% 1);
+            // An operation clause is expanded separately at each perform.
+            // A later perform may supply a literal that has no record yet.
+            // A known tag selects exactly one arm, so do not try to read
+            // other arms' captures, which need not exist on this path.
+            if known != 0 && at64(in self.closures.as_slice(), known -% 1) != site {
+                let _ = w.next(); // call slot
+                let _ = w.next(); // literal
+                let captured = w.next();
+                let nargs = w.next();
+                w.at = w.at +% captured +% nargs;
+                let words = w.next();
+                w.at = w.at +% words;
+                continue;
+            }
             let chosen = self.made_at(inout b, site, callee);
             if is_invalid(chosen) {
                 return chosen;
@@ -14363,7 +14424,12 @@ impl Body {
         if returned != 0 && self.join_tag == 0 {
             self.join_tag = returned;
         }
-        ins_jump(inout b, Block { id: self.join }, in self.call_args.as_slice());
+        let target = if self.join == invalid() {
+            self.session.join
+        } else {
+            Block { id: self.join }
+        };
+        ins_jump(inout b, target, in self.call_args.as_slice());
     }
 
     // A nested graph (`shared_control`, #2657) whose words start at `w`:
@@ -15209,7 +15275,9 @@ impl Body {
         let cont_name = at64(in self.hop_words.as_slice(), p +% OP_CONT);
         let state_name = at64(in self.hop_words.as_slice(), p +% OP_STATE);
         let nparams = at64(in self.hop_words.as_slice(), p +% OP_PARAMS);
-        if nparams != ops.len() {
+        // A zero-length clause was omitted because no callback can
+        // reach it. Refuse a plan that nevertheless performs it.
+        if nparams != ops.len() || w.arg(clause) == 0 {
             return bad;
         }
         let a = at64(in self.hcap_a.as_slice(), depth);
@@ -15233,11 +15301,12 @@ impl Body {
         swap(inout slots, inout self.sslots);
         for k in 0..nparams {
             let arg = self.value(at64(in ops.as_slice(), k));
-            self.bind_name(
-                inout b,
-                at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k),
-                arg,
-            );
+            let name = at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k);
+            if name != NO_LOCAL && self.tag_record(arg.id) != 0 {
+                self.bind_param(inout b, name, arg);
+            } else {
+                self.bind_name(inout b, name, arg);
+            }
         }
         let state = Var { id: at32(in self.hstate.as_slice(), depth) };
         let stateful = state.id != invalid();
@@ -15678,7 +15747,7 @@ impl Body {
             } else {
                 self.value(i)
             };
-            if self.join != invalid() {
+            if self.join != invalid() || self.session.active {
                 self.return_to_join(inout b, v);
                 return true;
             }
@@ -15697,7 +15766,7 @@ impl Body {
             ops.push(i);
             self.read_operands(inout b, in ops);
             self.drop_exit(inout b, inout m);
-            if self.session.active && self.join != invalid() {
+            if self.session.active {
                 let from = if code == TERM_RETURN_NEVER {
                     self.zeroed(inout b, in m, size)
                 } else {
@@ -15995,11 +16064,10 @@ fn new_body(
         pre_views: ChunkSeq::new[u64](),
         pending_pre: ChunkSeq::new[u64](),
         header_words: ChunkSeq::new[u64](),
-        join: if session.active {
-            session.join.id
-        } else {
-            invalid()
-        },
+        // A session's completion block is only a return target. Its
+        // outermost graph still owns the function's locals, storage
+        // and drop slots. Only an inlined graph has a nested join.
+        join: invalid(),
         cur_loc: NO_LOCATION,
         realtime: false,
         svar: ChunkSeq::new[u32](),

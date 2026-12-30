@@ -79,9 +79,24 @@ pub const WORDS_VERSION: u64 = 3;
 // shapes section (seam.rs `WORDS_SIMD`, `WORDS_SHAPES`).
 pub const WORDS_SIMD: u32 = 1;
 pub const WORDS_SHAPES: u32 = 2;
-// "No pointer type" in `clif_function_words`'s `ptr_ty`.
-pub const NO_POINTER_TYPE: u32 = 0;
+// "No pointer type" in a trace's setting word.
+@allow(adhoc_sentinel_protocol, reason = "a trace's setting word spells no pointer type as 0")
+const NO_TRACE_POINTER_TYPE: u32 = 0;
+
+// The pointer type a trace's setting word names.
+pub fn trace_pointer_type(code: u32) -> Option[u32] {
+    if code == NO_TRACE_POINTER_TYPE {
+        Option::None
+    } else {
+        Option::Some(code)
+    }
+}
+
 // A shape's number out of the layout (clif_words.rs `NONE`).
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "the CLIF words' shape of an instruction outside the layout"
+)
 const NO_SHAPE: u64 = 18446744073709551615;
 // The bit a value kind's type code sits above.
 const TYPE_SHIFT: u32 = 8;
@@ -188,7 +203,7 @@ const DEST_FIXED_WORDS: u64 = 1;
 // The length in bytes of `clif_function_words(f, flags, ptr_ty)`, without
 // the words. The shapes section is the one part not counted: the words
 // themselves answer for a `WORDS_SHAPES` request.
-pub fn clif_function_words_len(in f: Func, flags: u32, ptr_ty: u32) -> u64 {
+pub fn clif_function_words_len(in f: Func, flags: u32, ptr_ty: Option[u32]) -> u64 {
     if (flags & WORDS_SHAPES) != 0 {
         let words = clif_function_words(in f, flags, ptr_ty);
         return words.len();
@@ -235,8 +250,8 @@ pub fn clif_function_words_len(in f: Func, flags: u32, ptr_ty: u32) -> u64 {
 
 // The words of `f` (`clif_words::encode_with`, then `shapes` when `flags`
 // has `WORDS_SHAPES`). `ptr_ty` is the module's pointer type as a shim
-// type code, or `NO_POINTER_TYPE`.
-pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] {
+// type code, or `Option::None`.
+pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: Option[u32]) -> ChunkSeq[u8] {
     // The words fill their buffer exactly: it grows by no copies. The shapes
     // section is its count and one word per instruction.
     let mut room = clif_function_words_len(in f, flags & WORDS_SIMD, ptr_ty);
@@ -251,10 +266,9 @@ pub fn clif_function_words(in f: Func, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] 
     put(inout r#out, f.nblocks());
     put(
         inout r#out,
-        if ptr_ty == NO_POINTER_TYPE {
-            0
-        } else {
-            clif_type(ptr_ty)
+        match ptr_ty {
+            Option::Some(code) => clif_type(code),
+            Option::None => 0,
         },
     );
     put(inout r#out, w(f.sig.rn));
@@ -395,11 +409,11 @@ pub fn empty_clif_tables() -> ClifFunc {
 }
 
 // The function as `@vesper/clif` tables, written into reusable buffers in `t`.
-pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) {
+pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: Option[u32], inout t: ClifFunc) {
     let nv = f.nvalues();
     let ni = f.ninsts();
     let nb = f.nblocks();
-    let add_headroom = (flags & WORDS_SHAPES) == 0 && ptr_ty == NO_POINTER_TYPE;
+    let add_headroom = (flags & WORDS_SHAPES) == 0 && ptr_ty == Option::None;
     t.returns.clear();
     t.returns.reserve(w(f.sig.rn));
     for k in 0..w(f.sig.rn) {
@@ -704,10 +718,9 @@ pub fn clif_tables_into(in f: Func, flags: u32, ptr_ty: u32, inout t: ClifFunc) 
     }
     t.simd = (flags & WORDS_SIMD) != 0;
     t.no_outline = false;
-    t.ptr_ty = if ptr_ty == NO_POINTER_TYPE {
-        0
-    } else {
-        clif_type(ptr_ty)
+    t.ptr_ty = match ptr_ty {
+        Option::Some(code) => clif_type(code),
+        Option::None => 0,
     };
     t.lfirst = lfirst;
     t.llast = llast;
@@ -731,7 +744,7 @@ pub fn fill_clif_shapes(in f: Func, inout t.{shapes}: ClifFunc) {
 // The function as `@vesper/clif` tables: what `read_func` makes of
 // `clif_function_words(f, flags, ptr_ty)`, built without the words. Rows
 // and pools fill in the order `read_func` fills them.
-pub fn clif_tables(in f: Func, flags: u32, ptr_ty: u32) -> ClifFunc {
+pub fn clif_tables(in f: Func, flags: u32, ptr_ty: Option[u32]) -> ClifFunc {
     let mut t = empty_clif_tables();
     clif_tables_into(in f, flags, ptr_ty, inout t);
     t
@@ -747,8 +760,9 @@ const TV_NEVER: u64 = 100;
 const TV_ALWAYS: u64 = 101;
 const TV_SELECT_OPERAND: u64 = 1;
 const TV_CAS_OPERAND: u64 = 2;
-// What `shapes` keeps for an instruction with no type suffix.
-const NO_TEXT_TYPE: u64 = 18446744073709551615;
+// The shape key's word for an instruction with no type suffix.
+@allow(adhoc_sentinel_protocol, reason = "a word of the shape key, which only equality reads")
+const NO_TEXT_TYPE_WORD: u64 = 18446744073709551615;
 
 fn typevar_mode(cat: u32, op: u32) -> u64 {
     if cat == Cat::Iconst
@@ -806,19 +820,19 @@ fn typevar_mode(cat: u32, op: u32) -> u64 {
     }
 }
 
-fn type_text_row(in f: Func, i: u32, in row: InstData) -> u64 {
+fn type_text_row(in f: Func, i: u32, in row: InstData) -> Option[u64] {
     let mode = typevar_mode(row.cat, row.op);
     if mode == TV_NEVER {
-        return NO_TEXT_TYPE;
+        return Option::None;
     }
     if mode == TV_ALWAYS {
-        return w(row.ty);
+        return Option::Some(w(row.ty));
     }
     let v = f.arg(i, n32(mode));
     if v == NONE {
-        return NO_TEXT_TYPE;
+        return Option::None;
     }
-    w(f.value_type(v))
+    Option::Some(w(f.value_type(v)))
 }
 
 // The function printer elides an operand's type when its definition is
@@ -968,7 +982,7 @@ fn fill_shape_key(in f: Func, i: u32, in row: InstData, inout key: ChunkSeq[u64]
     key.clear();
     key.push(w(row.cat));
     key.push(w(row.op));
-    key.push(type_text_row(in f, i, in row));
+    key.push(type_text_row(in f, i, in row).unwrap_or(NO_TEXT_TYPE_WORD));
     key.push(if has_imm(row.cat) { row.imm } else { 0 });
     key.push(if has_offset(row.cat) { row.offset } else { 0 });
     key.push(if has_flags(row.cat) { w(row.flags) } else { 0 });

@@ -8,7 +8,7 @@
 // with effectful arrows (which need the `Id` monad in `ty`). The
 // differential compares the other functions.
 
-use @vesper/check-data::names::OUT_STORAGE;
+use @vesper/check-data::names::{OUT_STORAGE, PULSE_JOIN_HANDLE, PULSE_SCHEDULER};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{
     ENVIRONMENT_RECORD_PREFIX,
@@ -253,6 +253,7 @@ use self::tm::{
 };
 use self::ty::{
     E_NONE,
+    effectful_fn_type,
     emit_ty,
     emit_ty_m,
     primitive,
@@ -337,6 +338,8 @@ pub copy struct Local {
     name: u32,
     id: u64,
     ty: u32,
+    // A handler operation or its installer supplies effect dictionaries.
+    child: bool,
     // the number of enclosing handler layers at the declaration
     depth: u64,
 }
@@ -693,7 +696,7 @@ impl G {
     fn local(in self, i: u64) -> Local {
         match self.scope.try_get(i) {
             Option::Some(entry) => entry,
-            Option::None => Local { name: 0, id: 0, ty: 0, depth: 0 },
+            Option::None => Local { name: 0, id: 0, ty: 0, depth: 0, child: false },
         }
     }
 
@@ -828,8 +831,45 @@ impl G {
         self.cap_in(in self.caps, label)
     }
 
-    fn unlabeled_cap(in self, name: u32) -> Cap {
-        self.cap_in(in self.unlabeled, name)
+    // Several instantiations of a higher-order effect can coexist.
+    // Look through an inner dictionary of a different result type.
+    // A masked installation stops the search at the lexical boundary.
+    fn unlabeled_cap(in self, in ast: Ast, id: u64, name: u32, inferred: u32) -> Cap {
+        let at = call_types_at(in ast, id);
+        let n = ast.x(id, at);
+        if n == 0 && inferred == NONE32 {
+            return self.cap_in(in self.unlabeled, name);
+        }
+        let mut i = self.unlabeled.len();
+        while i > 0 {
+            i = i -% 1;
+            let Option::Some(cap) = self.unlabeled.try_get(i) else {
+                continue;
+            };
+            if cap.key != name {
+                continue;
+            }
+            if cap.removed || cap.inst.arg_count == 0 {
+                return cap;
+            }
+            if n == 0 {
+                if cap.inst.arg_count == 1 && self.earg(cap.inst, 0) == inferred {
+                    return cap;
+                }
+                continue;
+            }
+            let mut same = n == cap.inst.arg_count;
+            for j in 0..n {
+                if !same || self.earg(cap.inst, j) != ast.xt(id, add(inc(at), j)) {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                return cap;
+            }
+        }
+        no_cap()
     }
 
     // The continuation named `key`, or one with key NONE32.
@@ -1047,10 +1087,14 @@ fn temp(inout builder: B, inout gen: G) -> u32 {
 }
 
 fn declare_as(inout gen: G, name: u32, ty: u32, lean: u32) -> u64 {
+    declare_parameter(inout gen, name, ty, lean, false)
+}
+
+fn declare_parameter(inout gen: G, name: u32, ty: u32, lean: u32, child: bool) -> u64 {
     let id = gen.next_binding;
     gen.next_binding = inc(gen.next_binding);
     gen.mark_used(lean);
-    gen.scope.push(Local { name, id, ty, depth: gen.layers.len() });
+    gen.scope.push(Local { name, id, ty, child, depth: gen.layers.len() });
     gen.set_cur(id, lean);
     id
 }
@@ -1088,18 +1132,6 @@ fn lift_action(inout builder: B, in gen: G, action: T, depth: u64) -> T {
     lifted
 }
 
-fn effectful_fn_type(in types: Types, ty: u32) -> bool {
-    if ty == NONE32 {
-        return false;
-    }
-    let node = types.node(ty);
-    if node.kind != TyKind::Fn {
-        return false;
-    }
-    let row = types.row(node.r2);
-    row.n > 0 || row.tail != 0
-}
-
 const SYNC_UNDER_HANDLER_REFUSAL: Str = "Lean extraction does not model keep-writes for an abortable call, inside a handler, through a function value with inout parameters made outside it";
 
 // `adapt_callable(value, t, depth)`.
@@ -1110,11 +1142,13 @@ fn adapt_callable(
     value: T,
     ty: u32,
     depth: u64,
+    inject: bool,
+    add_sync: bool,
 ) -> T {
-    if depth >= gen.layers.len() || !effectful_fn_type(in types, ty) {
+    if !inject && !add_sync && (depth >= gen.layers.len() || !effectful_fn_type(in types, ty)) {
         return value;
     }
-    if syncing_fn_type(in builder, in types, ty) {
+    if !inject && !add_sync && syncing_fn_type(in builder, in types, ty) {
         builder.fail(in SYNC_UNDER_HANDLER_REFUSAL);
         return value;
     }
@@ -1135,7 +1169,16 @@ fn adapt_callable(
         refs.push(arg_ref);
     }
     let call = app(inout builder, value, in refs);
-    let lifted = lift_action(inout builder, in gen, call, depth);
+    // A pure or linear child has no abort edge. It returns inout
+    // values normally and never invokes the keep-writes callback.
+    if add_sync {
+        names.push(builder.intern(in "$sync"));
+    }
+    let lifted = if inject {
+        pure(inout builder, call)
+    } else {
+        lift_action(inout builder, in gen, call, depth)
+    };
     let checked_result = inferred(inout builder, in names, lifted);
     return_vector[u32](inout builder.work.ids, sink names);
     checked_result
@@ -1163,8 +1206,29 @@ fn inferred2(inout builder: B, in first: Str, in second: Str, body: T) -> T {
     checked_result
 }
 
+fn higher_order_effect(in types: Types, in ctx: Y, name: u32) -> bool {
+    let index = ctx.ast.eff_index(name);
+    if index == NONE {
+        return false;
+    }
+    let decl = ctx.ast.eff(index);
+    for i in 0..decl.op_count {
+        let op = ctx.ast.eff_op(decl, i);
+        for j in 0..op.param_count {
+            if effectful_fn_type(in types, ctx.ast.op_param(op, j).ty) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // `evidence(cap)`: the capability lifted through the layers above it.
-fn evidence(inout builder: B, in gen: G, cap: Cap) -> T {
+fn evidence(inout builder: B, in types: Types, in ctx: Y, in gen: G, cap: Cap) -> T {
+    if cap.depth < gen.layers.len() && higher_order_effect(in types, in ctx, cap.inst.name) {
+        builder.fail(in "a higher-order effect requires a local handler in the child monad");
+        return cap.term;
+    }
     let mut term = cap.term;
     let lift = builder.joined(in "lift_", cap.inst.name, in "");
     for i in cap.depth..gen.layers.len() {
@@ -2482,6 +2546,16 @@ fn expr(
     term
 }
 
+// Operation callbacks get evidence from their handler. Ordinary
+// callbacks close over their lexical evidence. Both can require an
+// adapter for a pure or non-aborting argument in an open effect row.
+copy enum CallOperands {
+    PlainOperands,
+    OperationOperands(EffOp),
+    FunctionOperands(u64),
+    InstallerOperands(u32),
+}
+
 // `operands(es, out)`.
 fn operands(
     inout builder: B,
@@ -2491,13 +2565,56 @@ fn operands(
     in exprs: Slice[u64],
     inout r#out: ChunkSeq[T],
 ) -> ChunkSeq[T] {
+    evaluated_operands(
+        inout builder,
+        inout types,
+        in ctx,
+        inout gen,
+        CallOperands::PlainOperands,
+        in exprs,
+        inout r#out,
+    )
+}
+
+fn evaluated_operands(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    source: CallOperands,
+    in exprs: Slice[u64],
+    inout r#out: ChunkSeq[T],
+) -> ChunkSeq[T] {
     let mut buffers: ChunkSeq[ChunkSeq[T]] = ChunkSeq::new[ChunkSeq[T]]();
     let mut terms = empty();
     let mut lits: ChunkSeq[bool] = take_vector[bool](inout builder.work.flags);
     for i in 0..exprs.len() {
         let expr_id = exprs.try_get(i).unwrap_or(0);
         let mut buffer = empty();
-        let term = expr(inout builder, inout types, in ctx, inout gen, expr_id, inout buffer);
+        let (target, evidence) = match source {
+            CallOperands::OperationOperands(sig) if i < sig.param_count =>
+                (ctx.ast.op_param(sig, i).ty, true),
+            CallOperands::InstallerOperands(ty) => (ty, true),
+            CallOperands::FunctionOperands(index) => {
+                let f = ctx.ast.function(index);
+                if i < f.param_count {
+                    (ctx.ast.param_ty(f, i), false)
+                } else {
+                    (NONE32, false)
+                }
+            },
+            _ => (NONE32, false),
+        };
+        let term = callback_operand(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            target,
+            evidence,
+            expr_id,
+            inout buffer,
+        );
         buffers.push(sink buffer);
         terms.push(term);
         lits.push(ctx.ast.kind(expr_id) == X_LITERAL);
@@ -2762,7 +2879,7 @@ fn expr_inner(
         return unit(inout builder);
     }
     if kind == X_CLOSURE {
-        return closure(inout builder, inout types, in ctx, inout gen, expr_id, inout r#out);
+        return closure(inout builder, inout types, in ctx, inout gen, expr_id, NONE32, inout r#out);
     }
     if kind == X_HANDLE {
         return handler(inout builder, inout types, in ctx, inout gen, expr_id, inout r#out);
@@ -2818,7 +2935,16 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, expr_id: u
     if local_pos != NONE64 {
         let entry = gen.local(local_pos);
         let current_ref = lref(inout builder, gen.cur(entry.id));
-        return adapt_callable(inout builder, in types, in gen, current_ref, entry.ty, entry.depth);
+        return adapt_callable(
+            inout builder,
+            in types,
+            in gen,
+            current_ref,
+            entry.ty,
+            entry.depth,
+            false,
+            false,
+        );
     }
     let recursive = gen.in_family(name);
     let func_index = ctx.ast.fn_index(name);
@@ -2878,7 +3004,7 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, expr_id: u
                     return unit(inout builder);
                 }
                 let cap_sym = builder.numbered(in "$cap", index);
-                let cap_evidence = evidence(inout builder, in gen, cap);
+                let cap_evidence = evidence(inout builder, in types, in ctx, in gen, cap);
                 fargs.push(named_arg_sym(inout builder, cap_sym, cap_evidence));
             }
         }
@@ -4714,11 +4840,14 @@ fn tiled_term(
     unit(inout builder)
 }
 
-// Words of the call row of `expr_id`: callee 0, n 1, (pass, id)..., m, types...,
-// then 10 route words.
+// The call's type arguments follow its (pass, value) pairs. Each
+// argument is a checked type id. The route follows the type list.
+fn call_types_at(in ast: Ast, expr_id: u64) -> u64 {
+    add(CALL_ARGS_AT, ast.x(expr_id, CALL_ARITY) *% CALL_ARG_STRIDE)
+}
+
 fn route_at(in ctx: Y, expr_id: u64) -> u64 {
-    let arg_count = ctx.ast.x(expr_id, 1);
-    let type_count_at = add(2, arg_count *% 2);
+    let type_count_at = call_types_at(in ctx.ast, expr_id);
     let type_count = ctx.ast.x(expr_id, type_count_at);
     add(inc(type_count_at), type_count)
 }
@@ -4957,7 +5086,7 @@ fn call(
                 if cap.depth > 0 && gen.layer(cap.depth -% 1).inst.label == label {
                     layer = cap.depth -% 1;
                 }
-                let cap_evidence = evidence(inout builder, in gen, cap);
+                let cap_evidence = evidence(inout builder, in types, in ctx, in gen, cap);
                 return perform_op(
                     inout builder,
                     inout types,
@@ -5099,7 +5228,17 @@ fn call(
         let mut eff = NONE32;
         let mut op = NONE32;
         split_op(inout builder, callee_name, inout eff, inout op);
-        let cap = gen.unlabeled_cap(eff);
+        // An omitted spawn argument is still fixed by the checked
+        // JoinHandle[T]. A nearer Scope[U] can have a different result.
+        let result = type_of(in ctx, expr_id);
+        let inferred = if spells(in builder, eff, in PULSE_SCHEDULER)
+            && spells(in builder, types.name(result), in PULSE_JOIN_HANDLE)
+        {
+            types.arg(result, 0)
+        } else {
+            NONE32
+        };
+        let cap = gen.unlabeled_cap(in ctx.ast, expr_id, eff, inferred);
         if !cap.removed {
             let label = cap.inst.label;
             let mut layer = NONE64;
@@ -5109,7 +5248,7 @@ fn call(
                     layer = cap.depth -% 1;
                 }
             }
-            let cap_evidence = evidence(inout builder, in gen, cap);
+            let cap_evidence = evidence(inout builder, in types, in ctx, in gen, cap);
             return perform_op(
                 inout builder,
                 inout types,
@@ -5266,6 +5405,9 @@ fn call(
         let reqs = requirements(in types, in ctx, func_index);
         for index in 0..reqs.len() {
             let req = types.effect_at(u64_at(in reqs, index));
+            if req.n == 0 && spells(in builder, req.name, in PULSE_SCHEDULER) {
+                continue;
+            }
             let cap = if req.label != 0 {
                 gen.cap(req.label -% 1)
             } else if poll || is_callback_effect(in builder, req.name) {
@@ -5296,18 +5438,27 @@ fn call(
             };
             if !cap.removed {
                 let cap_sym = builder.numbered(in "$cap", index);
-                let cap_evidence = evidence(inout builder, in gen, cap);
+                let cap_evidence = evidence(inout builder, in types, in ctx, in gen, cap);
                 let cap_arg = named_arg_sym(inout builder, cap_sym, cap_evidence);
                 evidence_args.push(cap_arg);
             }
         }
     }
+    let callback = if func_index != NONE && args.len() == 1 {
+        installer_body(in types, in ctx, ctx.ast.function(func_index))
+    } else {
+        NONE32
+    };
     let mut arguments = empty();
+    let mut generic_args = vars_new();
     for i in 0..sig.gn {
         let generic = ctx.env.fns.generic(sig, i);
         if !generic.row {
             let solved = ctx.env.fns.call_var(call_index, generic.name);
             if solved != NONE32 {
+                if callback != NONE32 {
+                    generic_args.set(generic.name, solved);
+                }
                 builder.check(generic.name, in "identifier");
                 let ty_term = ty(inout builder, in types, in ctx, in gen, solved);
                 let generic_arg = named_arg_sym(inout builder, generic.name, ty_term);
@@ -5316,11 +5467,21 @@ fn call(
         }
     }
     extend(inout arguments, in evidence_args);
-    let values = operands(
+    let source = if func_index == NONE {
+        CallOperands::PlainOperands
+    } else if callback == NONE32 {
+        CallOperands::FunctionOperands(func_index)
+    } else {
+        // Instantiate the dictionary's type arguments. The ambient
+        // monad supplies the capabilities in the open tail.
+        CallOperands::InstallerOperands(substitute(inout types, callback, in generic_args))
+    };
+    let values = evaluated_operands(
         inout builder,
         inout types,
         in ctx,
         inout gen,
+        source,
         in args.as_slice(),
         inout r#out,
     );
@@ -5511,7 +5672,7 @@ fn callback_action(
         let cap = generator_cap(in gen, req.name, label, in args);
         if !cap.removed {
             let name = builder.numbered(in "$cap", i);
-            let dictionary = evidence(inout builder, in gen, cap);
+            let dictionary = evidence(inout builder, in types, in ctx, in gen, cap);
             arguments.push(named_arg_sym(inout builder, name, dictionary));
         }
         return_vector[u32](inout builder.work.ids, sink args);
@@ -5661,6 +5822,7 @@ fn local_call(
         }
     }
     let fn_ref = lref(inout builder, gen.cur(entry.id));
+    let fn_ref = child_call(inout builder, in types, in gen, entry, fn_ref);
     let call_term = app(inout builder, fn_ref, in values);
     let mut result = no_t();
     if effectful {
@@ -6282,6 +6444,168 @@ fn fail_bytes(inout builder.{err, failed}: B, in message: ChunkSeq[u8]) {
     }
 }
 
+// The parameter of a higher-order handler receives the dictionary
+// installed around its call. The open tail uses the ambient monad.
+fn installer_body(in types: Types, in ctx: Y, func: SrcFn) -> u32 {
+    if func.param_count != 1 || func.body == NONE {
+        return NONE32;
+    }
+    let callback = ctx.ast.param_ty(func, 0);
+    if !effectful_fn_type(in types, callback) {
+        return NONE32;
+    }
+    let body = counter_tail(in ctx.ast, func.body);
+    if body == NONE || ctx.ast.kind(body) != X_HANDLE {
+        return NONE32;
+    }
+    let row = types.row(types.node(callback).r2);
+    if row.n != 1 {
+        return NONE32;
+    }
+    let req = types.effect_at(w(row.a));
+    if req.name == ctx.ast.xs(body, 0) && higher_order_effect(in types, in ctx, req.name) {
+        return callback;
+    }
+    NONE32
+}
+
+fn child_class(inout builder: B, in types: Types, in ctx: Y, in gen: G, index: u64) -> T {
+    let entry = types.effect_at(index);
+    let mut targs = empty();
+    for j in 0..w(entry.n) {
+        targs.push(ty_plain(inout builder, in types, in ctx, types.effect_arg(entry, j)));
+    }
+    targs.push(gen.monad);
+    let name = builder.joined(in "Effect_", entry.name, in "");
+    let reference = sref(inout builder, name);
+    app(inout builder, reference, in targs)
+}
+
+fn child_type(inout builder: B, in types: Types, in ctx: Y, in gen: G, callback: u32) -> T {
+    let mut classes = empty();
+    let row = types.row(types.node(callback).r2);
+    for i in 0..w(row.n) {
+        classes.push(child_class(inout builder, in types, in ctx, in gen, add(w(row.a), i)));
+    }
+    let result = ty(inout builder, in types, in ctx, in gen, callback);
+    arrows(inout builder, in classes, result)
+}
+
+fn child_call(inout builder: B, in types: Types, in gen: G, entry: Local, term: T) -> T {
+    if !entry.child {
+        return term;
+    }
+    if entry.depth != gen.layers.len() {
+        builder.fail(in "the callback and its supplied handlers need the same monad");
+        return term;
+    }
+    let mut instances = empty();
+    let row = types.row(types.node(entry.ty).r2);
+    for _ in 0..w(row.n) {
+        instances.push(global(inout builder, in "inferInstance"));
+    }
+    app(inout builder, term, in instances)
+}
+
+// Operation arguments retain their ordinary left-to-right evaluation.
+// A literal callback receives the operation's evidence under its lambda.
+// A value which already has its own evidence ignores those extra binders.
+fn callback_operand(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    target: u32,
+    evidence: bool,
+    id: u64,
+    inout buffer: ChunkSeq[T],
+) -> T {
+    if target == NONE32 || !effectful_fn_type(in types, target) {
+        return expr(inout builder, inout types, in ctx, inout gen, id, inout buffer);
+    }
+    let literal = ctx.ast.kind(id) == X_CLOSURE;
+    let actual = if literal {
+        ctx.ast.xt(id, 0)
+    } else {
+        type_of(in ctx, id)
+    };
+    let pure_arrow = actual != NONE32
+        && types.node(actual).kind == TyKind::Fn
+        && !effectful_fn_type(in types, actual);
+    // A pure installer body can construct an effectful closure that
+    // captures an outer Scope. Such a closure still needs the caller's
+    // monad even when the installer never invokes it.
+    let row = types.row(types.node(target).r2);
+    let nursery = types.arity(target) == 0
+        && row.n == 1
+        && spells(in builder, types.effect_at(w(row.a)).name, in PULSE_SCHEDULER);
+    if evidence && literal && (!pure_arrow || nursery) {
+        return closure(inout builder, inout types, in ctx, inout gen, id, target, inout buffer);
+    }
+    let value = expr(inout builder, inout types, in ctx, inout gen, id, inout buffer);
+    let add_sync = actual != NONE32
+        && syncing_fn_type(in builder, in types, target)
+        && !syncing_fn_type(in builder, in types, actual);
+    let callable = if pure_arrow || add_sync {
+        adapt_callable(
+            inout builder,
+            in types,
+            in gen,
+            value,
+            target,
+            gen.layers.len(),
+            pure_arrow,
+            add_sync,
+        )
+    } else {
+        value
+    };
+    if !evidence {
+        return callable;
+    }
+    let mut binders = empty();
+    for _ in 0..w(row.n) {
+        let hole = infer(inout builder);
+        binders.push(anonymous(inout builder, B_EXPLICIT, hole));
+    }
+    lambda(inout builder, in binders, callable)
+}
+
+// Bind the scheduler-supplied capabilities by lexical label (where
+// written) and by effect, with the same depth as the child's monad.
+fn child_binders(
+    inout builder: B,
+    in types: Types,
+    in ctx: Y,
+    inout gen: G,
+    target: u32,
+    inout arguments: ChunkSeq[T],
+    inout body: ChunkSeq[T],
+) {
+    let row = types.row(types.node(target).r2);
+    for i in 0..w(row.n) {
+        let inst = inst_of_node(in types, inout gen, add(w(row.a), i));
+        let sym = builder.numbered(in "$child", i);
+        let variable = fresh(inout builder, inout gen, sym);
+        let cap_ty = child_class(inout builder, in types, in ctx, in gen, add(w(row.a), i));
+        arguments.push(explicit(inout builder, variable, cap_ty));
+        let instance = lref(inout builder, variable);
+        body.push(let_instance(inout builder, cap_ty, instance));
+        let mut binding = Cap {
+            key: inst.name,
+            removed: false,
+            inst,
+            term: lref(inout builder, variable),
+            depth: gen.layers.len(),
+        };
+        gen.unlabeled.push(binding);
+        if inst.label != NONE32 {
+            binding.key = inst.label;
+            gen.caps.push(binding);
+        }
+    }
+}
+
 // `perform(effect, op, layer, evidence, args, out)`; `layer` is NONE64
 // for none.
 fn perform_op(
@@ -6309,11 +6633,12 @@ fn perform_op(
         return unit(inout builder);
     }
     let sig = ctx.ast.eff_op(decl, op_offset);
-    let values = operands(
+    let values = evaluated_operands(
         inout builder,
         inout types,
         in ctx,
         inout gen,
+        CallOperands::OperationOperands(sig),
         in args.as_slice(),
         inout r#out,
     );
@@ -6695,6 +7020,8 @@ pub copy struct Clause {
     next: u64,
 }
 
+const CLAUSE_NAME_WORDS: u64 = 3;
+
 fn clause_at(in ctx: Y, expr_id: u64, offset: u64, names: bool) -> Clause {
     let pat_count = ctx.ast.x(expr_id, inc(offset));
     let pats_at = add(offset, 2);
@@ -6707,7 +7034,7 @@ fn clause_at(in ctx: Y, expr_id: u64, offset: u64, names: bool) -> Clause {
     if names {
         name_count = ctx.ast.x(expr_id, next);
         names_at = inc(next);
-        next = add(names_at, name_count *% 3);
+        next = add(names_at, name_count *% CLAUSE_NAME_WORDS);
     }
     Clause {
         name: ctx.ast.xs(expr_id, offset),
@@ -6899,7 +7226,7 @@ fn post_resume_access(
 ) -> bool {
     let mut first = NONE64;
     for i in 0..clause.name_count {
-        let at = add(clause.names_at, i *% 3);
+        let at = add(clause.names_at, i *% CLAUSE_NAME_WORDS);
         if ctx.ast.xs(expr_id, at) == resume {
             let end = ctx.ast.x(expr_id, add(at, 2));
             if first == NONE64 || end < first {
@@ -6911,7 +7238,7 @@ fn post_resume_access(
         return false;
     }
     for i in 0..clause.name_count {
-        let at = add(clause.names_at, i *% 3);
+        let at = add(clause.names_at, i *% CLAUSE_NAME_WORDS);
         let name = ctx.ast.xs(expr_id, at);
         let start = ctx.ast.x(expr_id, inc(at));
         if start >= first {
@@ -7009,6 +7336,181 @@ fn id_num(inout builder.{names}: B, in prefix: Str, id: u64, i: u64) -> u32 {
     put(inout spelling, in "_");
     put_dec(inout spelling, i);
     sym_of(inout builder, in spelling)
+}
+
+// In a stateless handler whose only clause ends in exactly one
+// resumption, returning the argument of k implements the operation in
+// the caller's monad. This matters for higher-order operations. Their
+// callbacks must run with the dictionaries the handler supplies, and
+// cannot be transported backwards through a continuation transformer.
+fn sole_resume(in ctx: Y, id: u64, clause: Clause, k: u32) -> u64 {
+    let mut count = 0u64;
+    for i in 0..clause.name_count {
+        if ctx.ast.xs(id, add(clause.names_at, i *% CLAUSE_NAME_WORDS)) == k {
+            count = inc(count);
+        }
+    }
+    if count != 1 {
+        return NONE;
+    }
+    let mut end = clause.body;
+    if ctx.ast.kind(end) == X_BLOCK {
+        let after = statement_at(in ctx, end, ctx.ast.x(end, 0));
+        end = ctx.ast.x(end, after);
+    }
+    if end == NONE
+        || ctx.ast.kind(end) != X_CALL
+        || ctx.ast.x(end, CALL_ARITY) != 1
+        || !counter_name(in ctx.ast, ctx.ast.x(end, 0), k)
+    {
+        return NONE;
+    }
+    ctx.ast.x(end, CALL_FIRST_VALUE)
+}
+
+fn binding_name(in ctx: Y, id: u64, clause: Clause, i: u64) -> u32 {
+    let pattern = clause_pat(in ctx, id, clause, i);
+    if pattern == NONE || ctx.ast.pkind(pattern) != PK_BIND {
+        return NONE32;
+    }
+    ctx.ast.pxs(pattern, 0)
+}
+
+fn child_handler(
+    inout builder: B,
+    inout types: Types,
+    in ctx: Y,
+    inout gen: G,
+    expr_id: u64,
+    body: u64,
+    ret: Clause,
+    op: Clause,
+    inst: Inst,
+    decl: EffDecl,
+    in vars: Vars,
+    in args: ChunkSeq[T],
+    output: T,
+    inout r#out: ChunkSeq[T],
+) -> Option[T] {
+    if inst.label != NONE32 || decl.op_count != 1 || ret.free_count != 0 || op.free_count != 0 {
+        return Option::None;
+    }
+    let returned = binding_name(in ctx, expr_id, ret, 0);
+    if returned == NONE32 || !counter_name(in ctx.ast, ret.body, returned) {
+        return Option::None;
+    }
+    let sig = ctx.ast.eff_op(decl, 0);
+    if sig.name != op.name || sig.param_count > 1 {
+        return Option::None;
+    }
+    let k = binding_name(in ctx, expr_id, op, sig.param_count);
+    if k == NONE32 {
+        return Option::None;
+    }
+    let value = sole_resume(in ctx, expr_id, op, k);
+    if value == NONE {
+        return Option::None;
+    }
+    let mut child = NONE32;
+    let mut callback = NONE32;
+    if sig.param_count == 1 {
+        let param = ctx.ast.op_param(sig, 0);
+        child = binding_name(in ctx, expr_id, op, 0);
+        if param.pass != TyPass::Sink || child == NONE32 || !effectful_fn_type(in types, param.ty) {
+            return Option::None;
+        }
+        callback = substitute(inout types, param.ty, in vars);
+    } else {
+        // An inner installation (for example Cancel around child()).
+        // Ordinary handlers retain the full continuation representation.
+        let call = counter_tail(in ctx.ast, body);
+        if call == NONE || ctx.ast.kind(call) != X_CALL {
+            return Option::None;
+        }
+        let callee = ctx.ast.x(call, 0);
+        if ctx.ast.kind(callee) != X_NAME {
+            return Option::None;
+        }
+        let index = gen.find(ctx.ast.xs(callee, 0));
+        if index == NONE64 || !gen.local(index).child {
+            return Option::None;
+        }
+    }
+    let saved = gen.save();
+    gen.enter_clause();
+    let mut params = empty();
+    if child != NONE32 {
+        let name = fresh(inout builder, inout gen, child);
+        let term = child_type(inout builder, in types, in ctx, in gen, callback);
+        params.push(explicit(inout builder, name, term));
+        let _ = declare_parameter(inout gen, child, callback, name, true);
+    }
+    let mut actions = empty();
+    if ctx.ast.kind(op.body) == X_BLOCK {
+        let mut at = 1u64;
+        let mut diverged = false;
+        let mut result = no_t();
+        for _ in 0..ctx.ast.x(op.body, 0) {
+            statement(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                op.body,
+                inout at,
+                inout diverged,
+                inout result,
+                inout actions,
+            );
+            if diverged {
+                builder.fail(in "a child handler must reach its final resumption");
+                break;
+            }
+        }
+    }
+    let result = expr(inout builder, inout types, in ctx, inout gen, value, inout actions);
+    let last = pure(inout builder, result);
+    let computation = sequence(inout builder, in actions, last);
+    let field = if child == NONE32 {
+        computation
+    } else {
+        lambda(inout builder, in params, computation)
+    };
+    gen.restore(saved);
+    let mut fields = empty();
+    fields.push(record_field(inout builder, op.name, field));
+    let dictionary = record(inout builder, in fields);
+    let class_name = builder.joined(in "Effect_", inst.name, in "");
+    let reference = sref(inout builder, class_name);
+    let mut arguments = empty();
+    extend(inout arguments, in args);
+    arguments.push(gen.monad);
+    let class = app(inout builder, reference, in arguments);
+    let mut statements = empty();
+    let name = temp(inout builder, inout gen);
+    let_local(inout builder, inout statements, name, dictionary, true, class, false);
+    let term = lref(inout builder, name);
+    statements.push(let_instance(inout builder, class, term));
+    let outer = gen.save();
+    gen.new_context();
+    let mut binding = Cap {
+        key: builder.numbered(in HANDLER_CAPABILITY_PREFIX, ctx.ast.start(expr_id)),
+        inst,
+        term,
+        removed: false,
+        depth: gen.layers.len(),
+    };
+    gen.caps.push(binding);
+    binding.key = inst.name;
+    gen.unlabeled.push(binding);
+    // Lean's letI scopes a term. Put the monadic statements in their
+    // own do expression underneath it.
+    let finish = seq(inout builder, inout types, in ctx, inout gen, body);
+    let sequence_term = sequence(inout builder, in statements, finish);
+    let action_type = app1(inout builder, gen.monad, output);
+    let run = ascribe(inout builder, sequence_term, action_type);
+    gen.restore(outer);
+    Option::Some(action(inout builder, inout gen, run, inout r#out))
 }
 
 // `handler(expr_id, effect, state, body, ret, ops, out)`.
@@ -7131,6 +7633,27 @@ fn handler(
     for i in 0..arg_count {
         let arg_ty = ty(inout builder, in types, in ctx, in gen, gen.earg(inst, i));
         args.push(arg_ty);
+    }
+    if !stateful && written_count == 0 && clause_count == 1 {
+        let only = clause_at(in ctx, expr_id, ops_at, true);
+        if let Option::Some(result) = child_handler(
+            inout builder,
+            inout types,
+            in ctx,
+            inout gen,
+            expr_id,
+            body,
+            return_clause,
+            only,
+            inst,
+            decl,
+            in vars,
+            in args,
+            output,
+            inout r#out,
+        ) {
+            return result;
+        }
     }
     let has_routes = routes(in types, in ctx, in gen, expr_id, routes_at);
     let mut statements = empty();
@@ -7736,6 +8259,7 @@ fn closure(
     in ctx: Y,
     inout gen: G,
     expr_id: u64,
+    target: u32,
     inout r#out: ChunkSeq[T],
 ) -> T {
     let fn_ty = ctx.ast.xt(expr_id, 0);
@@ -7745,7 +8269,8 @@ fn closure(
     }
     let fnode = types.node(fn_ty);
     let row = types.row(fnode.r2);
-    let effectful = row.n > 0 || row.tail != 0;
+    let lifted = target != NONE32 && row.n == 0 && row.tail == 0;
+    let effectful = lifted || row.n > 0 || row.tail != 0;
     let param_count = ctx.ast.x(expr_id, 1);
     let body = ctx.ast.x(expr_id, add(2, param_count));
     let free_count = ctx.ast.x(expr_id, add(3, param_count));
@@ -7810,6 +8335,19 @@ fn closure(
     }
     let mut arg_names: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
     let mut arguments = empty();
+    let mut instances = empty();
+    if target != NONE32 {
+        child_binders(
+            inout builder,
+            in types,
+            in ctx,
+            inout gen,
+            target,
+            inout arguments,
+            inout instances,
+        );
+    }
+    let mut stmts = empty();
     let pcount = if param_count < w(fnode.n) {
         param_count
     } else {
@@ -7824,7 +8362,7 @@ fn closure(
         arguments.push(binder);
         arg_names.push(arg_sym);
     }
-    if arguments.is_empty() {
+    if pcount == 0 {
         let unit_ty = global(inout builder, in "Unit");
         let binder = anonymous(inout builder, B_EXPLICIT, unit_ty);
         arguments.push(binder);
@@ -7847,7 +8385,6 @@ fn closure(
         let binder = explicit(inout builder, sync_sym, sync_arrow);
         arguments.push(binder);
     }
-    let mut stmts = empty();
     for i in 0..captures.len() {
         let capture_name = sym_at(in captures, i);
         let lean = fresh(inout builder, inout gen, capture_name);
@@ -7890,9 +8427,17 @@ fn closure(
     let results_tuple = tuple(inout builder, in results);
     let pure_results = pure(inout builder, results_tuple);
     let body_action = sequence(inout builder, in stmts, pure_results);
+    let body_action = if instances.is_empty() {
+        body_action
+    } else {
+        sequence(inout builder, in instances, body_action)
+    };
     gen.restore(saved);
     let tmp = temp(inout builder, inout gen);
-    let run = if effectful {
+    let run = if lifted {
+        let action_ty = app1(inout builder, gen.monad, result_ty);
+        ascribe(inout builder, body_action, action_ty)
+    } else if effectful {
         body_action
     } else {
         gapp1(inout builder, in "Id", in "run", body_action)
@@ -8628,6 +9173,12 @@ pub fn function(
         for index in 0..reqs.len() {
             let variable = builder.numbered(in "$cap", index);
             let inst = inst_of_node(in types, inout gen, u64_at(in reqs, index));
+            // An uninstantiated Scope marks a nursery with no concrete
+            // spawn request. It constrains callers in Vesper but has no
+            // dictionary operations. Retain the ambient monad.
+            if inst.arg_count == 0 && spells(in builder, inst.name, in PULSE_SCHEDULER) {
+                continue;
+            }
             let mut binding = Cap {
                 key: inst.label,
                 removed: false,
@@ -8668,10 +9219,15 @@ pub fn function(
             binders.push(bd);
         }
     }
+    let callback = installer_body(in types, in ctx, func);
     for i in 0..func.param_count {
         let param_name = ctx.ast.param_name(func, i);
         builder.check(param_name, in "identifier");
-        let param_term = ty(inout builder, in types, in ctx, in gen, ctx.ast.param_ty(func, i));
+        let param_term = if callback != NONE32 {
+            child_type(inout builder, in types, in ctx, in gen, callback)
+        } else {
+            ty(inout builder, in types, in ctx, in gen, ctx.ast.param_ty(func, i))
+        };
         let lean_name = builder.local_symbol(polymorphic, param_name);
         let bd = explicit(inout builder, lean_name, param_term);
         binders.push(bd);
@@ -8735,7 +9291,13 @@ pub fn function(
             let none = unit(inout builder);
             let_local(inout builder, inout r#out, lean_name, param_ref, false, none, true);
         }
-        let id = declare_as(inout gen, param_name, ctx.ast.param_ty(func, i), lean_name);
+        let id = declare_parameter(
+            inout gen,
+            param_name,
+            ctx.ast.param_ty(func, i),
+            lean_name,
+            callback != NONE32,
+        );
     }
     gen.params_end = gen.next_binding;
     if sync {

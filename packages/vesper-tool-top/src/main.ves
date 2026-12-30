@@ -8,6 +8,7 @@ use @vesper-std/env::var_bytes;
 use @vesper-std/fs::{IoError, error_text, read_path_limit};
 use @vesper/chrono::replay::ReplaySession;
 use @vesper/loom-calculus::seed_json::SKind;
+use @vesper/pulse-telemetry::trace_path;
 use @vesper/tool-chrono::{io_message, is_utf8, open_chrono, parse_key, read_file};
 use @vesper/tool-facts::{
     as_text,
@@ -40,22 +41,23 @@ use @vesper/tool-kit::{
     utf8_error,
 };
 use self::analysis::{analyze, stable_order};
+use self::attach::attach;
 use self::chrono::chrono_snapshot;
 use self::gpu_trace::{render_gpu_trace, stream_gpu_trace};
 use self::record::{same_destination, source_recording};
 use self::render::{report_human, report_json};
+use self::ring::read_trace;
 use self::snapshot::{
     Fiber,
     Obligation,
     STATUS_COMPLETED,
     Snapshot,
     at,
-    read_snapshot,
     snapshot_new,
     write_snapshot,
 };
 
-const HELP: Str = "Usage:\n  vesper top --trace <pulse-trace.json> [options]\n  vesper top --chrono <bundle.vchrono> (--key <hex> | --key-file <path>) [options]\n  vesper top <SOURCE.ves> [--entry <fn>] [--fuel <steps>] [options]\n\nInspect live/recorded Pulse fiber run/idle histograms, wake-to-poll latency,\nactive lexical effect stacks, live Mode::Linear obligations, and wait-for cycles.\n\nOptions:\n  --trace <path>       Read TelemetryPulse JSON trace (also VESPER_PULSE_TRACE_PATH)\n  --chrono <path>      Authenticate and summarize a Chrono .vchrono bundle\n  --key <hex>          32-byte bundle key as 64 hex digits (for --chrono)\n  --key-file <path>    File holding bundle key (32 raw bytes or 64 hex digits)\n  --entry <name>       Entry function when running a .ves module (default: main)\n  --fuel <steps>       Evaluation fuel limit for .ves module execution\n  --write-trace <path> Atomically write captured TelemetryPulse snapshot JSON\n  --fail-on-cycle      Exit non-zero when a wait-for deadlock cycle is detected\n  --no-banner          Omit the Appendix B.4 header banner in human output\n  --json               Emit structured machine-readable JSON telemetry\n  -h, --help           Show this help text\n";
+const HELP: Str = "Usage:\n  vesper top --trace <snapshot.json|pulse.ring> [options]\n  vesper top --attach <pid> [options]\n  vesper top --chrono <bundle.vchrono> (--key <hex> | --key-file <path>) [options]\n  vesper top <SOURCE.ves> [--entry <fn>] [--fuel <steps>] [options]\n\nInspect live/recorded Pulse fiber run/idle histograms, wake-to-poll latency,\nactive lexical effect stacks, live Mode::Linear obligations, and wait-for cycles.\n\nOptions:\n  --trace <path>       Read a JSON snapshot or ring (also VESPER_PULSE_TRACE_PATH)\n  --attach <pid>       Request a live snapshot in the process working directory\n  --chrono <path>      Authenticate and summarize a Chrono .vchrono bundle\n  --key <hex>          32-byte bundle key as 64 hex digits (for --chrono)\n  --key-file <path>    File holding bundle key (32 raw bytes or 64 hex digits)\n  --entry <name>       Entry function when running a .ves module (default: main)\n  --fuel <steps>       Evaluation fuel limit for .ves module execution\n  --write-trace <path> Atomically write captured TelemetryPulse snapshot JSON\n  --fail-on-cycle      Exit non-zero when a wait-for deadlock cycle is detected\n  --no-banner          Omit the Appendix B.4 header banner in human output\n  --json               Emit structured machine-readable JSON telemetry\n  -h, --help           Show this help text\n";
 const MAX_TRACE_BYTES: u64 = 16777216;
 const MAX_SOURCE_BYTES: u64 = 4194304;
 const DEFAULT_ENTRY: Str = "main";
@@ -77,6 +79,8 @@ const FLAG_HELP_SHORT: Str = "-h";
 const FLAG_GPU_TRACE: Str = "--gpu-trace";
 const GPU_TRACE_STDIN: Str = "-";
 const FLAG_TRACE: Str = "--trace";
+const FLAG_ATTACH: Str = "--attach";
+const MAX_PID: u64 = 0xffff_ffff;
 const FLAG_CHRONO: Str = "--chrono";
 const FLAG_KEY: Str = "--key";
 const FLAG_KEY_FILE: Str = "--key-file";
@@ -126,7 +130,7 @@ fn module_snapshot(
     capture: bool,
     in key: Slice[u8],
     inout recording: SourceCapture,
-    inout snap: Snapshot,
+    inout snap.{effs, fibers, obs, observer_truncated, pool, source, wakes}: Snapshot,
     inout error: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -276,6 +280,10 @@ fn module_snapshot(
         status: STATUS_COMPLETED,
         run_ns: if elapsed > 1 { elapsed } else { 1 },
         idle_ns: 0,
+        run_start: 0,
+        run_end: 0,
+        idle_start: 0,
+        idle_end: 0,
         wake_start: 0,
         wake_end: 1,
         eff_start: 0,
@@ -375,6 +383,7 @@ struct Options {
     has_gpu_trace: bool,
     trace: ChunkSeq[u8],
     has_trace: bool,
+    pid: u64,
     chrono: ChunkSeq[u8],
     has_chrono: bool,
     key: ChunkSeq[u8],
@@ -422,7 +431,9 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
             return Parsed::HelpAll;
         }
         let is_gpu_trace = is_flag(in a, FLAG_GPU_TRACE);
+        let is_attach = is_flag(in a, FLAG_ATTACH);
         let takes_value = is_gpu_trace
+            || is_attach
             || is_flag(in a, FLAG_TRACE)
             || is_flag(in a, FLAG_CHRONO)
             || is_flag(in a, FLAG_KEY)
@@ -434,6 +445,10 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
         if takes_value {
             let is_trace = is_flag(in a, FLAG_TRACE);
             let is_chrono = is_flag(in a, FLAG_CHRONO);
+            if o.has_trace && (is_attach || (is_trace && o.pid != 0)) {
+                put(inout error, "specify only one of --trace and --attach");
+                return Parsed::Failed;
+            }
             if is_trace && o.has_trace {
                 put(inout error, "--trace may only be specified once");
                 return Parsed::Failed;
@@ -472,6 +487,15 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
             if is_gpu_trace {
                 o.gpu_trace = value;
                 o.has_gpu_trace = true;
+            } else if is_attach {
+                let mut pid: u64 = 0;
+                if !parse_decimal(in value.as_slice(), inout pid) || pid == 0 || pid > MAX_PID {
+                    put(inout error, "--attach requires a positive process ID");
+                    return Parsed::Failed;
+                }
+                o.pid = pid;
+                o.trace = trace_path(pid, false);
+                o.has_trace = true;
             } else if is_trace {
                 o.trace = value;
                 o.has_trace = true;
@@ -563,6 +587,8 @@ fn str_of(in a: Slice[u8]) -> Str {
         FLAG_TRACE
     } else if is_flag(in a, FLAG_WRITE_CHRONO) {
         FLAG_WRITE_CHRONO
+    } else if is_flag(in a, FLAG_ATTACH) {
+        FLAG_ATTACH
     } else if is_flag(in a, FLAG_CHRONO) {
         FLAG_CHRONO
     } else if is_flag(in a, FLAG_KEY) {
@@ -585,6 +611,7 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
         has_gpu_trace: false,
         trace: ChunkSeq::new[u8](),
         has_trace: false,
+        pid: 0,
         chrono: ChunkSeq::new[u8](),
         has_chrono: false,
         key: ChunkSeq::new[u8](),
@@ -708,7 +735,12 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
     let mut snap = snapshot_new();
     if o.has_trace {
         let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !read_bounded(in o.trace.as_slice(), MAX_TRACE_BYTES, inout data, inout error) {
+        let loaded = if o.pid == 0 {
+            read_bounded(in o.trace.as_slice(), MAX_TRACE_BYTES, inout data, inout error)
+        } else {
+            attach(o.pid, in o.trace.as_slice(), inout data, inout error)
+        };
+        if !loaded {
             return false;
         }
         if data.len() > MAX_TRACE_BYTES {
@@ -718,7 +750,7 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
             put(inout error, " byte limit");
             return false;
         }
-        let read = read_snapshot(in data.as_slice());
+        let read = read_trace(in data.as_slice());
         if !read.ok {
             error.extend(in o.trace.as_slice());
             put(inout error, ": invalid telemetry snapshot: ");

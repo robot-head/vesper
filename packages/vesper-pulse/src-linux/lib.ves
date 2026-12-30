@@ -74,16 +74,18 @@ pub use @vesper/alloc-dma::{
     uring_dma_fits,
 };
 use @vesper/alloc-dma::{can_lend_page, page_plan, pages_drained};
-use @vesper/ffi::OsError;
+use @vesper/ffi::{OsError, PinnedBuf};
 use self::sys::pulse_sys::{
     CPU_SET_BYTES,
     CpuSet,
     Cqe,
     EAGAIN_ERR,
+    EBUSY_ERR,
     ECANCELED_ERR,
     EFD_CLOEXEC_NONBLOCK,
     EINTR_ERR,
     ENOMEM_ERR,
+    ENOTSOCK_ERR,
     EPERM_ERR,
     EPOLLIN,
     EPOLLONESHOT,
@@ -105,15 +107,18 @@ use self::sys::pulse_sys::{
     IORING_OFF_CQ_RING,
     IORING_OFF_SQES,
     IORING_OFF_SQ_RING,
+    IORING_OP_ACCEPT,
     IORING_OP_ASYNC_CANCEL,
     IORING_OP_READ,
     IORING_OP_READ_FIXED,
+    IORING_OP_SEND,
     IORING_OP_WRITE,
     IORING_OP_WRITE_FIXED,
     IORING_REGISTER_BUFFERS,
     IORING_REGISTER_EVENTFD,
     IORING_SQ_CQ_OVERFLOW,
     MAP_SHARED_POPULATE,
+    MSG_NOSIGNAL,
     O_ACCMODE,
     O_NONBLOCK,
     O_RDONLY,
@@ -121,6 +126,8 @@ use self::sys::pulse_sys::{
     PROT_READ_WRITE,
     PipeFds,
     PthreadAttr,
+    SOL_SOCKET,
+    SO_TYPE,
     SYS_FUTEX,
     SYS_IO_URING_ENTER,
     SYS_IO_URING_REGISTER,
@@ -131,6 +138,7 @@ use self::sys::pulse_sys::{
     Timespec,
     UringIoVec,
     UringParams,
+    abort,
     c_read,
     epoll_create1,
     epoll_ctl_add_mod,
@@ -143,6 +151,7 @@ use self::sys::pulse_sys::{
     get_bytes,
     get_cqe,
     get_word,
+    getsockopt,
     malloc,
     memalign,
     memset,
@@ -168,6 +177,7 @@ use self::sys::pulse_sys::{
     ring_fence,
     sched_getaffinity,
     sched_setaffinity,
+    socket_send,
     uring_enter,
     uring_register,
     uring_register_buffers,
@@ -1283,6 +1293,32 @@ fn is_read(op: Operation) -> bool {
     }
 }
 
+// Readiness fallback for a nonblocking listener. A short-lived queue
+// isolates this wait from the driver's pending reads and completions.
+const LISTENER_WAIT_FOREVER: i32 = -1;
+
+pub fn retry_accept(fd: i32, code: u32) -> bool eff [Ffi[PulseSys]] {
+    if code != EAGAIN_ERR {
+        return code == EINTR_ERR;
+    }
+    let Option::Some(poller) = epoll_new() else {
+        return false;
+    };
+    let arm = epoll_arm(in poller, fd, op_interest(Operation::Read), 0);
+    let mut ready = false;
+    if arm.status == 0 {
+        loop {
+            let event = epoll_wait_one(in poller, LISTENER_WAIT_FOREVER);
+            if !event.ok || event.fired {
+                ready = event.ok;
+                break;
+            }
+        }
+    }
+    epoll_close(in poller);
+    ready
+}
+
 // The epoll interest of `op`, as `epoll_mask` takes it.
 fn op_interest(op: Operation) -> u32 {
     if is_read(op) { 0 } else { 1 }
@@ -1374,7 +1410,16 @@ fn io_streamed(inout d.{arena}: EpollDriver, r: IoRequest) -> (bool, u64, u32) e
         let (n, e) = if is_read(r.op) {
             word_outcome(c_read(r.fd, inout d.arena[r.start..end]))
         } else {
-            word_outcome(write(r.fd, in d.arena[r.start..end]))
+            let (sent, error) = word_outcome(socket_send(
+                r.fd,
+                in d.arena[r.start..end],
+                MSG_NOSIGNAL,
+            ));
+            if sent < 0 && error == ENOTSOCK_ERR {
+                word_outcome(write(r.fd, in d.arena[r.start..end]))
+            } else {
+                (sent, error)
+            }
         };
         if n >= 0 {
             return (true, wrapping_u64(n), 0);
@@ -1447,7 +1492,8 @@ pub fn epoll_driver_submit(
     if epoll_driver_pending(in d) >= d.capacity {
         return Result::Err(io_error_queue_full());
     }
-    if d.next == 18446744073709551615 {
+    // The last id is never handed out, so the count cannot wrap.
+    if d.next +% 1 == 0 {
         return Result::Err(io_error_ids_exhausted());
     }
     let id = RequestId { bits: d.next };
@@ -1819,6 +1865,10 @@ pub fn io_error_buffer_too_long() -> u32 { 1000008 }
 // bytes within the file offsets `i64` holds.
 pub fn io_error_not_page_read() -> u32 { 1000009 }
 
+const MAX_FILE_OFFSET: u64 = 0x7fff_ffff_ffff_ffff;
+const STREAM_POSITION: u64 = 0xffff_ffff_ffff_ffff;
+const MAX_SQE_BYTES: u64 = 0xffff_ffff;
+
 // A request the kernel owns: `buf` is its allocation of `max(len, 1)`
 // bytes.
 copy struct UringRequest {
@@ -1866,6 +1916,9 @@ pub struct UringDriver {
     next: u64,
     // In id order.
     requests: ChunkSeq[UringRequest],
+    // Already harvested while waiting for a direct stream loan. These
+    // still name the owned requests until the normal poll delivers them.
+    deferred: ChunkSeq[Cqe],
     // Requests with a queued cancellation, until its completion; and
     // requests whose cancellation was issued, until their own completion
     // (a cancelled operation io-wq was running may end with `EINTR`).
@@ -1898,6 +1951,7 @@ const MAP_HUGETLB: i32 = 0x40000;
 const MAP_HUGE_2MB: i32 = 0x5400_0000;
 // `mmap`'s `(void *) -1`.
 const MAP_FAILED: u64 = 0xffff_ffff_ffff_ffff;
+@allow(adhoc_sentinel_protocol, reason = "the descriptor mmap takes for an anonymous mapping")
 const NO_FILE: i32 = -1;
 
 // The bytes of the registered region a driver reads or writes through.
@@ -2097,6 +2151,7 @@ fn uring_unmap(address: u64, len: u64) eff [Ffi[PulseSys]] {
 }
 
 // A mapping of the ring descriptor at `offset`, or `Err` with the errno.
+@allow(adhoc_sentinel_protocol, reason = "mmap's word for a failed mapping")
 fn uring_map(fd: i32, len: u64, offset: i64) -> Result[u64, u32] eff [Ffi[PulseSys]] {
     let (address, e) = address_outcome(mmap(
         0,
@@ -2106,7 +2161,7 @@ fn uring_map(fd: i32, len: u64, offset: i64) -> Result[u64, u32] eff [Ffi[PulseS
         fd,
         offset,
     ));
-    if address == 18446744073709551615 {
+    if address == MAP_FAILED {
         return Result::Err(e);
     }
     Result::Ok(address)
@@ -2167,6 +2222,7 @@ fn release_pages(inout slab: DmaSlab) eff [Ffi[PulseSys]] {
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "mmap's word for a failed mapping")
 fn registered_pages(pages: u32, protected: bool) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
     let Some(plan) = page_plan(pages) else {
         return Result::Err(io_error_invalid_entries());
@@ -2320,6 +2376,7 @@ fn uring_ring_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] 
         tail,
         next: 1,
         requests: ChunkSeq::new[UringRequest](),
+        deferred: ChunkSeq::new[Cqe](),
         cancellations: ChunkSeq::new[u64](),
         cancel_requested: ChunkSeq::new[u64](),
         eventfd: -1,
@@ -2383,16 +2440,35 @@ fn uring_push(inout d: UringDriver, sqe: Sqe) -> u32 eff [Ffi[PulseSys]] {
     0
 }
 
+// Only SEND carries socket flags. WRITE can raise SIGPIPE in the
+// submitting thread even when the driver reaps the error completion.
+const SOCKET_OPTION_BYTES: u32 = 4;
+
+fn socket_write(fd: i32) -> bool eff [Ffi[PulseSys]] {
+    let mut kind = 0i32;
+    let mut size = SOCKET_OPTION_BYTES;
+    loop {
+        let (rc, error) = int_outcome(getsockopt(fd, SOL_SOCKET, SO_TYPE, inout kind, inout size));
+        if rc >= 0 || error != EINTR_ERR {
+            return error != ENOTSOCK_ERR;
+        }
+    }
+}
+
 fn uring_sqe(opcode: u8, fd: i32, off: u64, addr: u64, len: u32, user_data: u64) -> Sqe {
     Sqe {
         opcode,
         flags: 0,
         ioprio: 0,
         fd,
-        off,
+        off: if opcode == IORING_OP_SEND { 0 } else { off },
         addr,
         len,
-        rw_flags: 0,
+        rw_flags: if opcode == IORING_OP_SEND {
+            wrapping_u32(widen_i64(MSG_NOSIGNAL))
+        } else {
+            0
+        },
         user_data,
         buf_index: 0,
         personality: 0,
@@ -2460,7 +2536,7 @@ fn uring_submit_buffer(
     if resident.is_some() && (is_read(op) || !loan_ready(in d, len)) {
         return Result::Err(io_error_invalid_length());
     }
-    if len > 4294967295 {
+    if len > MAX_SQE_BYTES {
         return Result::Err(io_error_buffer_too_long());
     }
     if uring_queued(in d) >= d.sq_entries {
@@ -2510,7 +2586,9 @@ fn uring_submit_buffer(
     }
     let id = RequestId { bits: d.next };
     d.next = d.next +% 1;
-    let opcode = if fixed != 0 {
+    let opcode = if !is_read(op) && (offset == 0 || offset == STREAM_POSITION) && socket_write(fd) {
+        IORING_OP_SEND
+    } else if fixed != 0 {
         if is_read(op) {
             IORING_OP_READ_FIXED
         } else {
@@ -2532,6 +2610,137 @@ fn uring_submit_buffer(
     d.requests.push(UringRequest { id, fd, op, offset, token, buf, len });
     uring_flush_for_outside_loop(in d);
     Result::Ok(id)
+}
+
+// Only these two entry points can lend the kernel a caller's allocation.
+// In particular, a write loan cannot be turned into a read by a caller.
+pub fn uring_read_into(
+    inout d: UringDriver,
+    fd: i32,
+    sink buf: PinnedBuf[u8],
+) -> (PinnedBuf[u8], Option[Result[u32, u32]]) eff [Ffi[PulseSys]] {
+    let answer = uring_loan(inout d, fd, Operation::Read, buf.address(), buf.len());
+    (buf, answer)
+}
+
+pub fn uring_write_from(
+    inout d: UringDriver,
+    fd: i32,
+    in buf: PinnedBuf[u8],
+    start: u64,
+) -> Option[Result[u32, u32]] eff [Ffi[PulseSys]] {
+    if start > buf.len() {
+        return Option::Some(Result::Err(io_error_invalid_length()));
+    }
+    uring_loan(inout d, fd, Operation::Write, buf.address() +% start, buf.len() -% start)
+}
+
+// A direct stream loan runs inside one linear operation. After publication
+// only the original terminal CQE can release the loan. A cancellation
+// acknowledgement or a sibling's completion is insufficient.
+fn uring_loan(
+    inout d: UringDriver,
+    fd: i32,
+    op: Operation,
+    buf: u64,
+    len: u64,
+) -> Option[Result[u32, u32]] eff [Ffi[PulseSys]] {
+    if len == 0 {
+        return Option::Some(Result::Ok(0));
+    }
+    if len > MAX_SQE_BYTES {
+        return Option::Some(Result::Err(io_error_buffer_too_long()));
+    }
+    if is_read(op) {
+        let sqe = uring_sqe(IORING_OP_READ, fd, STREAM_POSITION, buf, wrapping_u32(len), d.next);
+        return uring_wait_for(inout d, sqe);
+    }
+    let sqe = uring_sqe(IORING_OP_SEND, fd, 0, buf, wrapping_u32(len), d.next);
+    match uring_wait_for(inout d, sqe) {
+        // Pipes still accept a plain stream write.
+        Option::Some(Result::Err(code)) if code == ENOTSOCK_ERR => Option::None,
+        answer => answer,
+    }
+}
+
+// Single-shot accept needs neither a peer address nor a buffer. A
+// nonblocking listener can still ask us to wait for readiness.
+pub fn uring_accept(inout d: UringDriver, listener: i32) -> Option[Result[u32, u32]]
+    eff [Ffi[PulseSys]] {
+    let sqe = uring_sqe(IORING_OP_ACCEPT, listener, 0, 0, 0, d.next);
+    match uring_wait_for(inout d, sqe) {
+        Option::Some(Result::Err(code)) if code == EAGAIN_ERR || code == EINTR_ERR => Option::None,
+        answer => answer,
+    }
+}
+
+fn uring_wait_for(inout d: UringDriver, sqe: Sqe) -> Option[Result[u32, u32]] eff [Ffi[PulseSys]] {
+    if d.fixed.pages != 0 {
+        return Option::None;
+    }
+    if d.next >= uring_cancel_bit() {
+        return Option::Some(Result::Err(io_error_ids_exhausted()));
+    }
+    let error = uring_push(inout d, sqe);
+    if error != 0 {
+        return Option::Some(Result::Err(error));
+    }
+    d.next = d.next +% 1;
+    // The table holds driver allocations. The waiting caller owns this
+    // buffer. Keep all other packets in CQ order, including cancellation
+    // acknowledgements, without touching the table or releasing buffers.
+    loop {
+        if d.eventfd >= 0 {
+            uring_drain(d.eventfd);
+        }
+        // A short submit can leave our SQE behind a blocked read. Flush
+        // the tail before waiting, and drain the CQ even on backpressure.
+        let want = if uring_queued(in d) == 0 { 1u64 } else { 0u64 };
+        let error = uring_submit_entries(in d, want);
+        if error != 0
+            && error != EINTR_ERR
+            && error != EAGAIN_ERR
+            && error != EBUSY_ERR
+            && error != ENOMEM_ERR
+        {
+            // Returning on an indeterminate wait would release a possibly
+            // live DMA address. The driver can no longer establish safety.
+            abort();
+        }
+        let events = uring_snapshot(in d);
+        let mut terminal = false;
+        let mut result: i32 = 0;
+        for k in 0..events.len() {
+            let Option::Some(c) = events.try_get(k) else {
+                continue;
+            };
+            if c.user_data != sqe.user_data {
+                d.deferred.push(c);
+                continue;
+            }
+            if terminal {
+                abort();
+            }
+            if (c.flags & IORING_CQE_F_MORE) != 0 {
+                continue;
+            }
+            terminal = true;
+            result = c.res;
+        }
+        if terminal {
+            // Draining the kernel counter also consumes a sibling's wake.
+            if d.eventfd >= 0 && !d.deferred.is_empty() {
+                uring_signal(d.eventfd);
+            }
+            if result < 0 {
+                return Option::Some(Result::Err(wrapping_u32(0 -% widen_i64(result))));
+            }
+            if sqe.opcode != IORING_OP_ACCEPT && wrapping_u32(widen_i64(result)) > sqe.len {
+                return Option::Some(Result::Err(io_error_invalid_length()));
+            }
+            return Option::Some(Result::Ok(wrapping_u32(widen_i64(result))));
+        }
+    }
 }
 
 fn uring_request_index(in d: UringDriver, id: u64) -> u64 {
@@ -2684,11 +2893,11 @@ fn uring_complete(
     0
 }
 
-const EBUSY_ERR: u32 = 16;
+// Copy before publishing the new head. Both the owned request table and
+// a direct stream loan consume this same snapshot of the CQ.
+const CQE_BYTES: u64 = 16;
 
-// Take every completion the ring holds into `out`, and answer how many there
-// were.
-fn uring_harvest(inout d: UringDriver, inout r#out: UringPoll) -> u64 eff [Ffi[PulseSys]] {
+fn uring_snapshot(in d: UringDriver) -> ChunkSeq[Cqe] eff [Ffi[PulseSys]] {
     let head = uring_get_word(d.cq_head);
     let tail = uring_get_word(d.cq_tail);
     ring_fence();
@@ -2700,14 +2909,28 @@ fn uring_harvest(inout d: UringDriver, inout r#out: UringPoll) -> u64 eff [Ffi[P
         }
         let mut cqe = Cqe { user_data: 0, res: 0, flags: 0 };
         let slot = i & d.cq_mask;
-        let _ = get_cqe(inout cqe, d.cqes +% (widen_u64(slot) *% 16), 16);
+        let _ = get_cqe(inout cqe, d.cqes +% (widen_u64(slot) *% CQE_BYTES), CQE_BYTES);
         events.push(cqe);
         i = i +% 1;
     }
     ring_fence();
     uring_put_word(d.cq_head, tail);
-    for k in 0..events.len() {
-        let c = match events.try_get(k) {
+    events
+}
+
+// Complete what stream loans set aside, then what the ring holds now, and
+// answer how many completions there were.
+fn uring_harvest(inout d: UringDriver, inout r#out: UringPoll) -> u64 eff [Ffi[PulseSys]] {
+    let events = uring_snapshot(in d);
+    let saved = d.deferred.len();
+    let count = saved +% events.len();
+    for k in 0..count {
+        let packet = if k < saved {
+            d.deferred.try_get(k)
+        } else {
+            events.try_get(k -% saved)
+        };
+        let c = match packet {
             Option::Some(c) => c,
             Option::None => Cqe { user_data: 0, res: 0, flags: 0 },
         };
@@ -2716,7 +2939,8 @@ fn uring_harvest(inout d: UringDriver, inout r#out: UringPoll) -> u64 eff [Ffi[P
             r#out.error = e;
         }
     }
-    events.len()
+    d.deferred.clear();
+    count
 }
 
 // Hand queued entries to the kernel and collect the posted completions.
@@ -2733,7 +2957,10 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
         // after this point signals the descriptor again.
         uring_drain(d.eventfd);
     }
-    let want: u64 = if wait && (d.requests.len() > 0 || d.cancellations.len() > 0) {
+    let want: u64 = if wait
+        && d.deferred.is_empty()
+        && (d.requests.len() > 0 || d.cancellations.len() > 0)
+    {
         1
     } else {
         0
@@ -2751,6 +2978,9 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
             continue;
         }
         if e != 0 {
+            if d.eventfd >= 0 && !d.deferred.is_empty() {
+                uring_signal(d.eventfd);
+            }
             r#out.error = e;
             return r#out;
         }
@@ -2881,12 +3111,11 @@ pub fn futex_wake_all(addr: u64) -> u64 eff [Ffi[PulseSys]] {
 
 // The pool's CPU pinning (`pin_cores`). Pin the calling thread to the
 // `index`th core of the set it may run on, wrapping past the last, and return
-// that core's id, or NO_CORE when the set cannot be read or the pin fails.
+// that core's id, or none when the set cannot be read or the pin fails.
 
 const CPU_SET_BITS: u64 = 1024;
 const CPU_BITS_PER_WORD: u64 = 64;
 const THIS_THREAD: i32 = 0;
-pub const NO_CORE: u64 = 0xffff_ffff_ffff_ffff;
 
 fn cpu_word(in set: CpuSet, k: u64) -> u64 {
     match k {
@@ -2922,7 +3151,7 @@ fn cpu_only_bit(core: u64, k: u64) -> u64 {
     0
 }
 
-pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
+pub fn pin_current_thread(index: u64) -> Option[u64] eff [Ffi[PulseSys]] {
     let mut allowed = CpuSet {
         w0: 0,
         w1: 0,
@@ -2943,7 +3172,7 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
     };
     let (rc, _err) = int_outcome(sched_getaffinity(THIS_THREAD, CPU_SET_BYTES, inout allowed));
     if rc < 0 {
-        return NO_CORE;
+        return Option::None;
     }
     let mut count: u64 = 0;
     for core in 0..CPU_SET_BITS {
@@ -2952,19 +3181,22 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
         }
     }
     if count == 0 {
-        return NO_CORE;
+        return Option::None;
     }
     let target = index % count;
     let mut seen: u64 = 0;
-    let mut chosen = NO_CORE;
+    let mut found: Option[u64] = Option::None;
     for core in 0..CPU_SET_BITS {
-        if chosen == NO_CORE && cpu_is_set(in allowed, core) {
+        if found == Option::None && cpu_is_set(in allowed, core) {
             if seen == target {
-                chosen = core;
+                found = Option::Some(core);
             }
             seen = seen +% 1;
         }
     }
+    let Option::Some(chosen) = found else {
+        return Option::None;
+    };
     let only = CpuSet {
         w0: cpu_only_bit(chosen, 0),
         w1: cpu_only_bit(chosen, 1),
@@ -2985,9 +3217,9 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
     };
     let (src, _serr) = int_outcome(sched_setaffinity(THIS_THREAD, CPU_SET_BYTES, in only));
     if src < 0 {
-        return NO_CORE;
+        return Option::None;
     }
-    chosen
+    Option::Some(chosen)
 }
 
 // The pool's wake pipe: a pipe whose read end a worker keeps pending in its

@@ -5,8 +5,6 @@
 use self::{Doc, Error, ErrorKind, Kind, Limits, Token};
 use self::ascii::{Ascii, Utf8};
 
-// `at` past the end: no byte has this value.
-const NO_BYTE: u64 = 256;
 // The decoders' end-of-string mark: one past the last code point.
 const U64_MAX: u64 = 0xffffffffffffffff;
 // UTF-8 (Unicode Table 3-7).
@@ -71,11 +69,11 @@ pub fn min64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
 
-// The byte at `p`, or 256 past the end.
+// The byte at `p`; zero past the end.
 pub fn at(in t: Slice[u8], p: u64) -> u64 {
     match t.try_get(p) {
         Option::Some(value) => widen_u64(value),
-        Option::None => NO_BYTE,
+        Option::None => 0,
     }
 }
 
@@ -240,28 +238,26 @@ fn hex_digit(b: u64) -> u64 {
     }
 }
 
-// Four hex digits at `p`: (value, error position or 2^64 - 1).
-fn hex4(in t: Slice[u8], p: u64) -> (u64, u64) {
+// The value of the four hex digits at `p`, or the position of the first byte
+// that is not one.
+fn hex4(in t: Slice[u8], p: u64) -> Result[u64, u64] {
     let mut n: u64 = 0;
     for k in 0..HEX_ESCAPE_DIGITS {
         let q = p +% k;
         let b = at(in t, q);
-        if b == NO_BYTE {
-            return (0, q);
-        }
         let d = hex_digit(b);
         if d == NOT_HEX {
-            return (0, q);
+            return Result::Err(q);
         }
         n = (n *% HEX_BASE) +% d;
     }
-    (n, U64_MAX)
+    Result::Ok(n)
 }
 
 pub fn escape_body(in t: Slice[u8], pos0: u64, mode: u64, budget0: u64) -> Esc {
     let mut budget = budget0;
     let b = at(in t, pos0);
-    if b == NO_BYTE {
+    if pos0 >= t.len() {
         return esc_fail(1, pos0, budget);
     }
     let mut pos = pos0 +% 1;
@@ -282,10 +278,10 @@ pub fn escape_body(in t: Slice[u8], pos0: u64, mode: u64, budget0: u64) -> Esc {
     } else if b == Ascii::LowerT {
         Ascii::Tab
     } else if b == Ascii::LowerU {
-        let (hi, bad) = hex4(in t, pos);
-        if bad != U64_MAX {
-            return esc_fail(1, bad, budget);
-        }
+        let hi = match hex4(in t, pos) {
+            Result::Ok(value) => value,
+            Result::Err(bad) => return esc_fail(1, bad, budget),
+        };
         pos = pos +% HEX_ESCAPE_DIGITS;
         if hi >= HIGH_SURROGATE_FIRST && hi <= HIGH_SURROGATE_LAST {
             if at(in t, pos) == Ascii::Backslash {
@@ -302,10 +298,10 @@ pub fn escape_body(in t: Slice[u8], pos0: u64, mode: u64, budget0: u64) -> Esc {
                 return esc_fail(1, pos, budget);
             }
             pos = pos +% 2;
-            let (lo, bad2) = hex4(in t, pos);
-            if bad2 != U64_MAX {
-                return esc_fail(1, bad2, budget);
-            }
+            let lo = match hex4(in t, pos) {
+                Result::Ok(value) => value,
+                Result::Err(bad) => return esc_fail(1, bad, budget),
+            };
             pos = pos +% HEX_ESCAPE_DIGITS;
             if lo < LOW_SURROGATE_FIRST || lo > LOW_SURROGATE_LAST {
                 return esc_fail(1, pos -% HEX_ESCAPE_DIGITS, budget);
@@ -710,7 +706,7 @@ fn string(inout p: P, inout toks: ChunkSeq[Token], in t: Slice[u8], index: u64) 
             let consumed = p.pos -% old;
             tick(inout p, consumed);
             decoded = decoded +% utf8_len(e.code);
-        } else if b < Ascii::Space || b == NO_BYTE {
+        } else if b < Ascii::Space {
             perr(in p, ErrorKind::Syntax);
         } else {
             step(inout p);

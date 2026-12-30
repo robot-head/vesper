@@ -72,8 +72,6 @@ use self::util::{
     w32,
 };
 
-fn none() -> u64 { 18446744073709551615 }
-
 // ---------------------------------------------------------------- limits
 
 // `macro_source::Limits`.
@@ -126,11 +124,28 @@ pub fn macro_limits_hard() -> MacroLimits {
 // UnknownMacro, 6 Arity, 7 DuplicateName, 8 ForeignId, 9 Allocation) and
 // 10 plus the `Resource` for `Budget` (0 Source, 1 Tokens, 2 Macros, 3
 // Functions, 4 Invocations, 5 Parameters, 6 Depth, 7 Metadata, 8 Work);
-// `start` is u64::MAX when the error has no span.
+// `span` is the source range the error names, when it names one.
 pub copy struct MacroError {
     pub code: u64,
+    pub span: Option[MacroSpan],
+}
+
+pub copy struct MacroSpan {
     pub start: u64,
     pub end: u64,
+}
+
+// The word both ends of a span have in `macro_source_tables` when the error
+// has none.
+@allow(adhoc_sentinel_protocol, reason = "the absent word of the macro source tables")
+const UNLOCATED_WORD: u64 = 18446744073709551615;
+
+@allow(adhoc_sentinel_protocol, reason = "writes the absent word of the macro source tables")
+pub fn error_words(e: MacroError) -> (u64, u64) {
+    match e.span {
+        Option::Some(span) => (span.start, span.end),
+        Option::None => (UNLOCATED_WORD, UNLOCATED_WORD),
+    }
 }
 
 pub const ME_INVALID_LIMITS: u64 = 1;
@@ -190,11 +205,15 @@ pub fn macro_error_text(code: u64) -> String {
 }
 
 fn raise(code: u64, start: u64, end: u64) eff [Fail[MacroError]] {
-    Fail::raise(MacroError { code, start, end });
+    Fail::raise(MacroError { code, span: Option::Some(MacroSpan { start, end }) });
+}
+
+fn raise_unlocated(code: u64) eff [Fail[MacroError]] {
+    Fail::raise(MacroError { code, span: Option::None });
 }
 
 fn budget_err(r: u64) eff [Fail[MacroError]] {
-    raise(add(ME_BUDGET, r), none(), none());
+    raise_unlocated(add(ME_BUDGET, r));
 }
 
 // `bound`.
@@ -219,7 +238,7 @@ fn preflight(in lim: MacroLimits, n: u64) eff [Fail[MacroError]] {
         || lim.max_metadata_bytes > h.max_metadata_bytes
         || lim.max_work > h.max_work
     {
-        raise(ME_INVALID_LIMITS, none(), none());
+        raise_unlocated(ME_INVALID_LIMITS);
     }
     bound(n, lim.max_source_bytes, R_SOURCE);
     bound(n, lim.max_work, R_WORK);
@@ -547,7 +566,7 @@ fn ranged_failure(in p: P, status: u64, at: u64, at_end: u64) eff [Fail[MacroErr
         ME_SYNTAX
     };
     if p.d.code.is_empty() {
-        raise(code, none(), none());
+        raise_unlocated(code);
     }
     raise(code, w32(in p.d.start, 0), w32(in p.d.end, 0));
 }
@@ -910,7 +929,8 @@ fn expr(inout m: Mp, in t: Tokens, in src: Slice[u8], mode: u64, arg: u64, depth
             }
         }
         let (_, end) = expect(inout m, in t, k_r_paren());
-        m.invs.push(none());
+        // The definition, filled in once all of them are known.
+        m.invs.push(0);
         m.invs.push(arg);
         m.invs.push(ns);
         m.invs.push(ne);
@@ -978,7 +998,7 @@ pub fn parse_macro_source(in src: Slice[u8], lim: MacroLimits) -> MacroSource
         saturating_add_u64(n, saturating_mul_u64(potential, add(SIZE_TOKEN, SIZE_USIZE))),
     );
     if t.rejected {
-        raise(ME_LEXICAL, none(), none());
+        raise_unlocated(ME_LEXICAL);
     }
     if t.limited {
         budget_err(R_TOKENS);
@@ -1018,25 +1038,25 @@ pub fn parse_macro_source(in src: Slice[u8], lim: MacroLimits) -> MacroSource
         let at = i *% 8;
         let ns = u64_at(in m.invs, add(at, 2));
         let ne = u64_at(in m.invs, add(at, 3));
-        let mut found = none();
+        let mut found: Option[u64] = Option::None;
         let mut arity: u64 = 0;
         for d in 0..defs_len(in m) {
             let ds = def_word(in m, d, 0);
             let de = def_word(in m, d, 1);
             work(inout m, add(de -% ds, ne -% ns));
             if same_text(in src, ds, de, ns, ne) {
-                found = d;
+                found = Option::Some(d);
                 arity = def_word(in m, d, 7);
                 break;
             }
         }
-        if found == none() {
+        if found == Option::None {
             raise(ME_UNKNOWN_MACRO, ns, ne);
         }
         if u64_at(in m.invs, add(at, 7)) != arity {
             raise(ME_ARITY, u64_at(in m.invs, add(at, 4)), u64_at(in m.invs, add(at, 5)));
         }
-        m.invs.try_set(at, found);
+        m.invs.try_set(at, found.unwrap_or(0));
     }
     MacroSource {
         defs: m.defs,
@@ -1107,16 +1127,19 @@ fn nested_call_sugar(
     Option::Some(sugar)
 }
 
-// `check_arity`: the macro named `s..e` exists and, unless `arity` is
-// u64::MAX, takes `arity` arguments.
-fn check_arity(inout m: Mp, in src: Slice[u8], s: u64, e: u64, arity: u64) eff [Fail[MacroError]] {
+// `check_arity`: the macro named `s..e` exists and, when `arity` is known,
+// takes `arity` arguments.
+fn check_arity(inout m: Mp, in src: Slice[u8], s: u64, e: u64, arity: Option[u64])
+    eff [Fail[MacroError]] {
     for d in 0..defs_len(in m) {
         let ds = def_word(in m, d, 0);
         let de = def_word(in m, d, 1);
         work(inout m, add(e -% s, de -% ds));
         if same_text(in src, s, e, ds, de) {
-            if arity != none() && arity != def_word(in m, d, 7) {
-                raise(ME_ARITY, s, e);
+            if let Option::Some(arity) = arity {
+                if arity != def_word(in m, d, 7) {
+                    raise(ME_ARITY, s, e);
+                }
             }
             return;
         }
@@ -1205,7 +1228,12 @@ fn template_calls(
             }
         }
         expect(inout m, in t, k_r_paren());
-        check_arity(inout m, in src, ns, ne, if splice { none() } else { arity });
+        let known = if splice {
+            Option::None
+        } else {
+            Option::Some(arity)
+        };
+        check_arity(inout m, in src, ns, ne, known);
     }
 }
 
@@ -1296,7 +1324,7 @@ fn surface_call(
             }
         }
     }
-    check_arity(inout m, in src, ns, ne, arity);
+    check_arity(inout m, in src, ns, ne, Option::Some(arity));
 }
 
 fn has_macro_node(in nodes: Nodes) -> bool {
@@ -1442,17 +1470,17 @@ pub fn validate_surface(
     in t: Tokens,
     in ev: ChunkSeq[u32],
     lim: MacroLimits,
-) -> MacroError {
+) -> Option[MacroError] {
     let nodes = nodes_of(in t, in ev);
     if !has_macro_node(in nodes) {
-        return MacroError { code: 0, start: none(), end: none() };
+        return Option::None;
     }
     handle Fail[MacroError] in {
         validate_nodes(in src, in t, in nodes, lim);
-        MacroError { code: 0, start: none(), end: none() }
+        Option::None
     } with {
         return v => v,
-        raise(e, _) => e,
+        raise(e, _) => Option::Some(e),
     }
 }
 
@@ -1544,11 +1572,10 @@ pub fn parse_macro_surface_tokens(
         && (contains_byte(in source, 33) || contains_word(in source, in "macro".as_bytes()))
     {
         let e = validate_surface(in source, in p.t, in p.ev, lim);
-        if e.code != 0 {
-            let (s, en) = if e.start == none() {
-                (0, 0)
-            } else {
-                (e.start, e.end)
+        if let Option::Some(e) = e {
+            let (s, en) = match e.span {
+                Option::Some(span) => (span.start, span.end),
+                Option::None => (0, 0),
             };
             let text = macro_error_text(e.code);
             diag_push(inout p.d, 2, s, en, in text.as_bytes());

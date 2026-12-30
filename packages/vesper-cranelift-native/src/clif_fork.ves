@@ -5,15 +5,16 @@
 //
 //     begin; first arm; mid; second arm; end
 //
-// The split moves the first arm into a helper function `(ctx) -> ctx` and
-// makes the parent
+// A local begin keeps the first arm on the caller. Otherwise it moves
+// to the helper. In either case the parent runs the local arm.
+// The helper has type (ctx) -> ctx. The parent executes
 //
 //     X:  store the arm's live-ins and slot addresses into ctx
 //         h = spawn(helper, ctx)
 //         if h == 0 { helper(ctx) }   // no thread: the arm runs here
-//         second arm
+//         local arm
 //         if h != 0 { join(h) }
-//         load the first arm's results from ctx
+//         load the helper's results from ctx
 //
 // A site whose arms cannot run at once keeps the serial code, its marks
 // removed: an arm that returns from the function or leaves through another
@@ -49,10 +50,11 @@ pub const FORK_BEGIN_MARK: u32 = 0;
 pub const FORK_MID_MARK: u32 = 1;
 pub const FORK_END_MARK: u32 = 2;
 pub const FORK_SERIAL_MARK: u32 = 3;
+pub const FORK_LOCAL_MARK: u32 = 4;
 // The namespaces below it are the module's functions and data.
 pub const FORK_MARK_NAMESPACE: u32 = 2;
-// The runtime a split calls: `spawn(entry, ctx)` answers a thread handle, or
-// 0 when it started none, and `join(handle)` waits for it.
+// The runtime a split calls. A zero handle asks the caller to run both
+// arms locally. A nonzero handle has to be joined before reading outputs.
 pub const SCOPE_SPAWN_SYMBOL: Str = "vesper_scope_spawn";
 pub const SCOPE_JOIN_SYMBOL: Str = "vesper_scope_join";
 
@@ -60,6 +62,15 @@ pub const SCOPE_JOIN_SYMBOL: Str = "vesper_scope_join";
 const FUNCTION_NAMESPACE: u32 = 0;
 // The bytes of one ctx entry: room for any value, a 128-bit vector included.
 const CTX_ENTRY_BYTES: u64 = 16;
+// A scope runtime may store a ticket and an entry point or thread handle
+// in the first entry. The rest of this stack slot holds the arm's values.
+pub const SCOPE_TICKET_AT: i32 = 0;
+pub const SCOPE_BODY_AT: i32 = 8;
+
+fn context_at(index: u64) -> u64 {
+    (index +% 1) *% CTX_ENTRY_BYTES
+}
+
 const CTX_ALIGN_SHIFT: u32 = 4;
 const BITS_PER_BYTE: u64 = 8;
 // How one region touches a slot.
@@ -682,12 +693,12 @@ fn abi_of(n: u64, ty: u32) -> ChunkSeq[AbiParam] {
 // What the split of one site needs.
 struct Site {
     x: u32,
-    am: u32,
-    jb: u32,
-    bm: u32,
-    kb: u32,
+    worker_end: u32,
+    local_entry: u32,
+    local_end: u32,
+    after: u32,
     srcloc: u32,
-    first_arm: ChunkSeq[u32],
+    worker_arm: ChunkSeq[u32],
     live_ins: ChunkSeq[u32],
     live_outs: ChunkSeq[u32],
     slots: ChunkSeq[u32],
@@ -709,8 +720,8 @@ fn blocks_outside(in f: Func, in inside: ChunkSeq[u32]) -> ChunkSeq[u32] {
 }
 
 // Splits the three marks of `site` into blocks and finds what the split
-// needs; `jb == NONE` when the arms cannot run at once.
-fn analyze(inout f: Func, begin: u32, mid: u32, end: u32) -> Site {
+// needs; `local_entry == NONE` when the arms cannot run at once.
+fn analyze(inout f: Func, begin: u32, mid: u32, end: u32, local: bool) -> Site {
     let srcloc = f.inst(begin).srcloc;
     let x = f.inst_block(begin);
     let xa = split_at(inout f, begin);
@@ -720,12 +731,12 @@ fn analyze(inout f: Func, begin: u32, mid: u32, end: u32) -> Site {
     let kb = split_at(inout f, end);
     let mut site = Site {
         x,
-        am,
-        jb: NONE,
-        bm,
-        kb,
+        worker_end: if local { bm } else { am },
+        local_entry: NONE,
+        local_end: if local { am } else { bm },
+        after: kb,
         srcloc,
-        first_arm: ChunkSeq::new[u32](),
+        worker_arm: ChunkSeq::new[u32](),
         live_ins: ChunkSeq::new[u32](),
         live_outs: ChunkSeq::new[u32](),
         slots: ChunkSeq::new[u32](),
@@ -745,8 +756,8 @@ fn analyze(inout f: Func, begin: u32, mid: u32, end: u32) -> Site {
         && in_region(in in_b, bm)
         && single_entry(in f, in in_a, x, xa)
         && single_entry(in f, in in_b, am, jb)
-        && stays_inside(in f, in a, true)
-        && stays_inside(in f, in b, false);
+        && stays_inside(in f, in a, !local)
+        && stays_inside(in f, in b, local);
     if !apart {
         return site;
     }
@@ -764,16 +775,30 @@ fn analyze(inout f: Func, begin: u32, mid: u32, end: u32) -> Site {
     if !slots_apart(in touches_a.as_slice(), in touches_b.as_slice()) {
         return site;
     }
+    // Decide which arm travels only after checking both in source
+    // order. A local-first pair still requires independence, even though
+    // the second arm's inputs now come from before the first.
+    if local {
+        let mut defined_b = nones(f.nvalues());
+        definitions(in f, in b, inout defined_b);
+        let rest = blocks_outside(in f, in in_b);
+        site.live_ins = read_values(in f, in b, in defined_b, false);
+        site.live_outs = read_values(in f, in rest, in defined_b, true);
+        site.slots = slots_used(in f, in b);
+        site.worker_arm = b;
+        site.local_entry = xa;
+        return site;
+    }
     let rest = blocks_outside(in f, in in_a);
     site.live_ins = read_values(in f, in a, in defined_a, false);
     site.live_outs = read_values(in f, in rest, in defined_a, true);
     site.slots = slots_used(in f, in a);
-    site.first_arm = a;
-    site.jb = jb;
+    site.worker_arm = a;
+    site.local_entry = jb;
     site
 }
 
-// The first arm's helper, named `user(0, index)`: it loads the live-ins and
+// The worker arm's helper, named `user(0, index)`: it loads the live-ins and
 // slot addresses from ctx and runs the arm, whose end stores the results
 // into ctx. `ctx` is the parent's address of it, which the arm reads.
 fn build_helper(
@@ -799,7 +824,7 @@ fn build_helper(
     for k in 0..site.live_ins.len() {
         let v = u32_at(in site.live_ins, k);
         let ty = f.value_type(v);
-        let offset = k *% CTX_ENTRY_BYTES;
+        let offset = context_at(k);
         let loaded = append_one(
             inout helper,
             load_row(offset, ty),
@@ -811,7 +836,7 @@ fn build_helper(
         set(inout c.vals, v, loaded);
     }
     for k in 0..site.slots.len() {
-        let offset = (site.live_ins.len() +% k) *% CTX_ENTRY_BYTES;
+        let offset = context_at(site.live_ins.len() +% k);
         let loaded = append_one(
             inout helper,
             load_row(offset, ptr_ty),
@@ -822,8 +847,8 @@ fn build_helper(
         );
         set(inout c.bases, u32_at(in site.slots, k), loaded);
     }
-    for k in 0..site.first_arm.len() {
-        let b = u32_at(in site.first_arm, k);
+    for k in 0..site.worker_arm.len() {
+        let b = u32_at(in site.worker_arm, k);
         let nb = helper.make_block();
         helper.append_block(nb);
         for j in 0..w(f.nparams(b)) {
@@ -839,11 +864,11 @@ fn build_helper(
     append_jump(
         inout helper,
         entry,
-        u32_at(in c.blocks, w(u32_at(in site.first_arm, 0))),
+        u32_at(in c.blocks, w(u32_at(in site.worker_arm, 0))),
         site.srcloc,
     );
-    for k in 0..site.first_arm.len() {
-        let b = u32_at(in site.first_arm, k);
+    for k in 0..site.worker_arm.len() {
+        let b = u32_at(in site.worker_arm, k);
         let nb = u32_at(in c.blocks, w(b));
         let mut i = f.first_inst(b);
         loop {
@@ -858,6 +883,27 @@ fn build_helper(
     helper
 }
 
+// A leaf helper has no callee frames. A direct or indirect call can
+// reach unbounded recursion or a foreign routine. Reserve at least the
+// space such an arm would have on a scope thread. The host commits
+// pages on demand where the platform permits it.
+const LEAF_STACK_BYTES: u64 = 65_536;
+pub const SCOPE_THREAD_STACK_BYTES: u64 = 8_388_608;
+
+fn arm_stack(in f: Func, in blocks: ChunkSeq[u32]) -> u64 {
+    for k in 0..blocks.len() {
+        let mut i = f.first_inst(u32_at(in blocks, k));
+        while i != NONE {
+            let cat = f.inst(i).cat;
+            if cat == Cat::CallIndirect || (cat == Cat::Call && mark_kind(in f, i) == NONE) {
+                return SCOPE_THREAD_STACK_BYTES;
+            }
+            i = f.next_inst(i);
+        }
+    }
+    LEAF_STACK_BYTES
+}
+
 // Splits `site`, which `analyze` accepted. Answers the helper.
 fn split_site(
     inout f: Func,
@@ -868,25 +914,22 @@ fn split_site(
     cc: u32,
     inout err: u64,
 ) -> Func {
+    let reserve = arm_stack(in f, in site.worker_arm);
     let entries = site.live_ins.len() +% site.slots.len() +% site.live_outs.len();
-    let bytes = if entries == 0 {
-        CTX_ENTRY_BYTES
-    } else {
-        entries *% CTX_ENTRY_BYTES
-    };
+    let bytes = context_at(entries);
     let ctx_slot = f.new_slot(n32(bytes), CTX_ALIGN_SHIFT);
     f.remove_inst(f.last_inst(site.x));
     let mut addr = row(Cat::StackAddr, 0, ptr_ty);
     addr.ent = ctx_slot;
     let none = ChunkSeq::new[u32]();
     let ctx = append_one(inout f, addr, in none.as_slice(), ptr_ty, site.x, site.srcloc);
-    let outs_at = (site.live_ins.len() +% site.slots.len()) *% CTX_ENTRY_BYTES;
-    // The end of the first arm: its results into ctx, then back.
-    f.remove_inst(f.last_inst(site.am));
+    let outs_at = context_at(site.live_ins.len() +% site.slots.len());
+    // The end of the worker arm: its results into ctx, then back.
+    f.remove_inst(f.last_inst(site.worker_end));
     for k in 0..site.live_outs.len() {
         append_store(
             inout f,
-            site.am,
+            site.worker_end,
             u32_at(in site.live_outs, k),
             ctx,
             outs_at +% k *% CTX_ENTRY_BYTES,
@@ -895,7 +938,14 @@ fn split_site(
     }
     let mut zero = row(Cat::Iconst, 0, ptr_ty);
     zero.imm = 0;
-    let nothing = append_one(inout f, zero, in none.as_slice(), ptr_ty, site.am, site.srcloc);
+    let nothing = append_one(
+        inout f,
+        zero,
+        in none.as_slice(),
+        ptr_ty,
+        site.worker_end,
+        site.srcloc,
+    );
     let done = single(nothing);
     let no_types = ChunkSeq::new[u32]();
     let _ = emit(
@@ -903,14 +953,14 @@ fn split_site(
         row(Cat::Return, 0, 0),
         in done.as_slice(),
         in no_types.as_slice(),
-        site.am,
+        site.worker_end,
         site.srcloc,
     );
 
     let helper = build_helper(in f, in site, ctx, index, ptr_ty, cc, inout err);
 
-    for k in 0..site.first_arm.len() {
-        let b = u32_at(in site.first_arm, k);
+    for k in 0..site.worker_arm.len() {
+        let b = u32_at(in site.worker_arm, k);
         loop {
             let i = f.first_inst(b);
             if i == NONE {
@@ -921,10 +971,16 @@ fn split_site(
         f.remove_block(b);
     }
 
-    // Before the second arm: ctx filled, the thread asked for.
+    // Until the runtime publishes its ticket, the first word carries
+    // the requested stack reservation.
+    let mut hint = row(Cat::Iconst, 0, ptr_ty);
+    hint.imm = reserve;
+    let size = append_one(inout f, hint, in none.as_slice(), ptr_ty, site.x, site.srcloc);
+    append_store(inout f, site.x, size, ctx, wrapping_u64(widen_i64(SCOPE_TICKET_AT)), site.srcloc);
+    // Before the local arm: ctx filled, the thread asked for.
     for k in 0..site.live_ins.len() {
         let v = u32_at(in site.live_ins, k);
-        append_store(inout f, site.x, v, ctx, k *% CTX_ENTRY_BYTES, site.srcloc);
+        append_store(inout f, site.x, v, ctx, context_at(k), site.srcloc);
     }
     for k in 0..site.slots.len() {
         let mut r = row(Cat::StackAddr, 0, ptr_ty);
@@ -935,7 +991,7 @@ fn split_site(
             site.x,
             base,
             ctx,
-            (site.live_ins.len() +% k) *% CTX_ENTRY_BYTES,
+            context_at(site.live_ins.len() +% k),
             site.srcloc,
         );
     }
@@ -966,7 +1022,7 @@ fn split_site(
     );
     let inline_block = f.make_block();
     f.insert_block_after(inline_block, site.x);
-    append_brif(inout f, site.x, handle, site.jb, inline_block, site.srcloc);
+    append_brif(inout f, site.x, handle, site.local_entry, inline_block, site.srcloc);
     let ctx_args = single(ctx);
     let _ = append_call(
         inout f,
@@ -978,13 +1034,13 @@ fn split_site(
         inline_block,
         site.srcloc,
     );
-    append_jump(inout f, inline_block, site.jb, site.srcloc);
+    append_jump(inout f, inline_block, site.local_entry, site.srcloc);
 
-    // After the second arm: the join.
-    f.remove_inst(f.last_inst(site.bm));
+    // After the local arm: the join.
+    f.remove_inst(f.last_inst(site.local_end));
     let join_block = f.make_block();
-    f.insert_block_after(join_block, site.bm);
-    append_brif(inout f, site.bm, handle, join_block, site.kb, site.srcloc);
+    f.insert_block_after(join_block, site.local_end);
+    append_brif(inout f, site.local_end, handle, join_block, site.after, site.srcloc);
     let join_args = single(handle);
     let no_params = ChunkSeq::new[AbiParam]();
     let _ = append_call(
@@ -997,9 +1053,9 @@ fn split_site(
         join_block,
         site.srcloc,
     );
-    append_jump(inout f, join_block, site.kb, site.srcloc);
+    append_jump(inout f, join_block, site.after, site.srcloc);
 
-    let first = f.first_inst(site.kb);
+    let first = f.first_inst(site.after);
     for k in 0..site.live_outs.len() {
         let v = u32_at(in site.live_outs, k);
         let ty = f.value_type(v);
@@ -1073,12 +1129,14 @@ pub fn split_scopes(
             let s = sites.try_get(k).unwrap_or(0);
             if !contains_site(in serial, s) {
                 let now = scan_marks(in f);
-                let begin = single_mark(in now, FORK_BEGIN_MARK, s);
+                let portable = single_mark(in now, FORK_BEGIN_MARK, s);
+                let local = single_mark(in now, FORK_LOCAL_MARK, s);
+                let begin = if portable == NONE { local } else { portable };
                 let mid = single_mark(in now, FORK_MID_MARK, s);
                 let end = single_mark(in now, FORK_END_MARK, s);
                 if begin != NONE && mid != NONE && end != NONE {
-                    let site = analyze(inout f, begin, mid, end);
-                    if site.jb != NONE && err == EDIT_APPLIED {
+                    let site = analyze(inout f, begin, mid, end, local != NONE);
+                    if site.local_entry != NONE && err == EDIT_APPLIED {
                         let index = next_index +% n32(helpers.len());
                         let helper = split_site(
                             inout f,
