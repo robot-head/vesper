@@ -119,6 +119,7 @@ const DIAGNOSTIC_LIMIT: u64 = 1024;
 const DISAGREEMENT: Str = "engine verdict disagrees with evaluator: ";
 const BAD_OBJECT: Str = "invalid or missing Linux object: ";
 const PARITY_OK: Str = "ok on every engine";
+const PARITY_FAILURE: Str = " on every engine";
 const ENTRY: Str = "vesper_test_entry";
 const PROGRAM_ENTRY: Str = "vesper_program_main";
 const DRIVER_ENTRY: Str = "vesper_test_driver";
@@ -775,8 +776,7 @@ fn harness_and_run(
 fn as_evaluated(sink outcome: Outcome, sink returned: EntryReturn) -> Outcome {
     match outcome {
         Outcome::TestEnded(passed, value, message) => {
-            let said = message.as_slice();
-            let false_answer = !passed && starts_with(in said, in RETURNED_FALSE);
+            let false_answer = !passed && starts_with(in message.as_slice(), in RETURNED_FALSE);
             match returned {
                 EntryReturn::EntryUnit if passed =>
                     Outcome::TestEnded(passed, Option::Some(text_of(in UNIT_VALUE)), message),
@@ -786,7 +786,7 @@ fn as_evaluated(sink outcome: Outcome, sink returned: EntryReturn) -> Outcome {
                     // The evaluator's words, keeping the note that follows.
                     let mut reworded = text_of(in RETURNED_FALSE_MESSAGE);
                     let from = RETURNED_FALSE.as_bytes().len();
-                    reworded.extend(in said[from..said.len()]);
+                    reworded.extend(in message[from..message.len()]);
                     Outcome::TestEnded(passed, Option::Some(text_of(in FALSE_VALUE)), reworded)
                 },
                 _ => Outcome::TestEnded(passed, value, message),
@@ -830,11 +830,14 @@ fn last_line(in said: Slice[u8]) -> Slice[u8] {
 
 // Pass explicit directories to the compiler. Never change the loader
 // environment of the parent process or unrelated commands.
-fn search_options(inout cmd.{args, nul}: ProcCommand, in search: Slice[ChunkSeq[u8]]) {
+fn run_with_search(sink command: ProcCommand, in search: Slice[ChunkSeq[u8]], limit: u64) -> Ran
+    eff [Ffi[StdProcess]] {
+    let mut cmd = command;
     for dir in search {
         arg(inout cmd, in LINK_SEARCH);
         arg_bytes(inout cmd, in dir.as_slice());
     }
+    run_limited(sink cmd, limit)
 }
 
 // `vesper run` of the package at `copy`; None when it declines the program.
@@ -854,8 +857,7 @@ fn run_program(
     arg_bytes(inout run, in driver);
     arg(inout run, in FUEL_OPTION);
     arg_bytes(inout run, in digits.as_slice());
-    search_options(inout run, in search);
-    let ran = run_limited(sink run, limit);
+    let ran = run_with_search(sink run, in search, limit);
     if !ran.started {
         return Option::Some(ended(false, in NO_START, true));
     }
@@ -1271,6 +1273,7 @@ pub copy struct EngineCase {
     pub index: u64,
     pub start: u64,
     pub end: u64,
+    pub expected: bool,
 }
 
 const GROUP_ENTRY: Str = "vesper_anvil_group";
@@ -1297,6 +1300,9 @@ fn compare_group(
     grouped.extend(in GROUP_ENTRY.as_bytes());
     grouped.extend(in "() -> bool {\n".as_bytes());
     for row in entries {
+        if !row.expected {
+            return false;
+        }
         let name = names[row.start..row.end];
         let (opened, at) = harness_source(in source, in name);
         let Option::Some(params) = at else {
@@ -1346,16 +1352,27 @@ pub fn compare_cases(
                 in source,
                 in names[row.start..row.end],
                 fuel,
-                true,
+                row.expected,
             )
         };
         if let Option::Some(item) = cases.try_get_mut(row.index) {
             match problem {
                 Option::Some(reason) => {
+                    if row.expected {
+                        item.message = reason;
+                    } else {
+                        item.message.extend(in ". ".as_bytes());
+                        item.message.extend(in reason.as_slice());
+                    }
                     item.passed = false;
-                    item.message = reason;
                 },
-                Option::None => item.message = text_of(in PARITY_OK),
+                Option::None => {
+                    if row.expected {
+                        item.message = text_of(in PARITY_OK);
+                    } else {
+                        item.message.extend(in PARITY_FAILURE.as_bytes());
+                    }
+                },
             };
         }
     }
@@ -1555,6 +1572,17 @@ fn verify_measurements(
     Option::Some(not_run(in missing))
 }
 
+// Only a completed harness return carries a verdict bit. A timeout,
+// verifier failure or crash must remain an independent failure.
+fn guarded_verdict(in outcome: Outcome) -> Option[bool] {
+    match outcome {
+        Outcome::TestEnded(true, _, _) => Option::Some(true),
+        Outcome::TestEnded(false, _, why) if why.as_slice().eq(in RETURNED_FALSE.as_bytes()) =>
+            Option::Some(false),
+        _ => Option::None,
+    }
+}
+
 fn guarded_case(
     in scratch: Slice[u8],
     in root: Slice[u8],
@@ -1618,7 +1646,7 @@ fn guarded_case(
     };
     let mut answer = answer;
     if plan.all_engines {
-        if let Outcome::TestEnded(true, _, _) = answer {
+        if let Option::Some(expected) = guarded_verdict(in answer) {
             let file = join(in copy.as_slice(), in module);
             let staged = if root.is_empty() {
                 file.as_slice()
@@ -1630,12 +1658,18 @@ fn guarded_case(
                 in staged,
                 in driver.as_slice(),
                 plan.fuel,
-                true,
+                expected,
                 deadline,
             ) {
                 return Outcome::TestEnded(false, Option::None, message);
             }
-            answer = ended(true, in PARITY_OK, true);
+            if expected {
+                answer = ended(true, in PARITY_OK, true);
+            } else {
+                let mut message = text_of(in RETURNED_FALSE);
+                message.extend(in PARITY_FAILURE.as_bytes());
+                answer = Outcome::TestEnded(false, Option::None, message);
+            }
         }
     }
     as_evaluated(sink answer, sink returned)
@@ -1693,8 +1727,7 @@ fn build_program(
     arg_bytes(inout build, in copy);
     arg(inout build, in OUTPUT_OPTION);
     arg_bytes(inout build, in program.as_slice());
-    search_options(inout build, in search);
-    let built = run_limited(sink build, BUILD_LIMIT_MS);
+    let built = run_with_search(sink build, in search, BUILD_LIMIT_MS);
     if !built.finished || !built.exited || built.code != 0 {
         return Outcome::TestNotRun(build_reason(in built.said.as_slice()));
     }
