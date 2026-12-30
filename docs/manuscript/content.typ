@@ -3674,7 +3674,7 @@ The first path uses the spelling of a dependency in `Loom.toml`. The second uses
 
 *Paths.* A qualified reference can begin with `self::`, `super::` or a dependency name. Each `super` moves up one module. The longest matching module prefix determines where to look for the next item. A suffix can then select an associated function or variant, as in `self::codec::shape::Point::new(3)` or `self::codec::shape::Tag::Small(n)`. A `[vsys.os]` entry mounts a system module at `sys::os`, so `use sys::os::{AT_FDCWD};` and `use self::sys::os::{AT_FDCWD};` select the same constant. A `.vsys` library is not an item: every module in the package calls it directly (`Lib::f(..)`, `eff [Ffi[Lib]]`) with no import. `Lib::f` is the function that `use self::sys::<module>::f` imports, with the same parameters, result and contract checks. The C declaration behind it has no name in source code.
 
-*Visibility.* A top-level declaration without `pub` is private to its module. Public functions, types, effects, constants, value enums, traits and named models can be imported. Importing an enum or effect makes its variants or operations available. A value enum `E` exposes its members as `E::M`. Variant and operation names must be unique in their shared program namespace. A method of an inherent `impl` without `pub` is private to its package: code in another package cannot call it (`E0112`).
+*Visibility.* A top-level declaration without `pub` is private to its module. Public functions, types, effects, constants, value enums, traits and named models can be imported. Importing an enum or effect makes its variants or operations available. A value enum `E` exposes its members as `E::M`. A variant belongs to its enum, so two enums may each declare a variant of one name, and `E::V` is the variant of `E`. A `V` written without its enum is the variant of an enum the module declares, else of a built-in enum such as `Option`, else of an enum it imports. A `V` that two declared enums declare, or two imported ones and no built-in, is `E0113`. Operation names are unique in the program (`E0113`). A method of an inherent `impl` without `pub` is private to its package: code in another package cannot call it (`E0112`).
 
 Functions occupy the value namespace and effects the type namespace. Structs and enums occupy both. An import binds only the namespaces of its target. For instance, importing a function with `use self::reader::u64;` changes the meaning of `u64(x)` while `u64` in type position still denotes the scalar.
 
@@ -3689,7 +3689,7 @@ An imported model can be selected by its local name in `with model Alias { ... }
     [`E0110`], [A package import or qualified package path appears in a standalone file outside a package.],
     [`E0111`], [Lookup fails, an import names an optional dependency that no selected feature enables, a name needs an import, or `super` goes above the package root.],
     [`E0112`], [The selected item is private to another module, or the called method to another package.],
-    [`E0113`], [An import collides with a binding, a module alias names two modules or the root re-exports an item twice.],
+    [`E0113`], [An import collides with a binding, a module alias names two modules, the root re-exports an item twice, two modules declare one operation name or an unqualified variant name is one of two enums.],
   ),
   kind: table,
 )

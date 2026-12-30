@@ -9,6 +9,14 @@ shifts every span to its file's offset in the virtual concatenation, and
 reports E0111 (unknown import), E0112 (private item) and E0113 (ambiguous
 name).
 
+A variant belongs to its enum, so enums may share variant names, while effect
+operation names are unique in the program. Later passes read a bare variant
+name as the program's first variant of it, so the renamer writes a bare name
+that several enums declare as `Enum::name`: the enum of the module's own that
+declares it, else the built-in (`Option`, `Result`, `Ordering`,
+`RuntimeError`), else the one it imports. Two declared or two imported enums are
+E0113.
+
 | File | Contents |
 |---|---|
 | `src/state.ves` | `St`: one interner, flat rows, `FlatTable`s keyed by packed `(u32, u32)` pairs |

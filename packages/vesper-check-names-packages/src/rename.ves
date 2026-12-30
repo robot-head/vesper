@@ -100,6 +100,7 @@ use self::state::{
     mod_path_len,
     kind_trait,
     kind_value,
+    lo,
     mark_const_symbol,
     n32,
     none,
@@ -115,6 +116,7 @@ use self::state::{
 use self::load::{adt_at, back, effect_decl_at, fn_at, is_library_mount, tr};
 use self::resolve::{
     UNDERSCORE,
+    ambiguous,
     generator_trait,
     generator_trait_prelude,
     is_builtin_name,
@@ -126,6 +128,21 @@ use self::resolve::{
     sugar_name,
     unknown_import,
 };
+
+// The constructors of the built-in enums that are written without their enum.
+const BUILTIN_OPTION: Str = "Option";
+const BUILTIN_SOME: Str = "Some";
+const BUILTIN_NONE: Str = "None";
+const BUILTIN_RESULT: Str = "Result";
+const BUILTIN_OK: Str = "Ok";
+const BUILTIN_ERR: Str = "Err";
+const BUILTIN_RUNTIME_ERROR: Str = "RuntimeError";
+const BUILTIN_DIVISION_BY_ZERO: Str = "DivisionByZero";
+const BUILTIN_INDEX_OUT_OF_BOUNDS: Str = "IndexOutOfBounds";
+const BUILTIN_ORDERING: Str = "Ordering";
+const BUILTIN_LESS: Str = "Less";
+const BUILTIN_EQUAL: Str = "Equal";
+const BUILTIN_GREATER: Str = "Greater";
 
 fn file(in loader: St) -> u32 {
     at32(in loader.mod_file, w(loader.cur_module))
@@ -429,13 +446,200 @@ fn core_alias(inout loader: St, name: u32) -> u32 {
     }
 }
 
+// The built-in enum whose variant `name` is written without its enum, or
+// `none()`. A module's own variant of the name comes first, an imported one
+// does not.
+fn builtin_owner(inout loader.{interner}: St, name: u32) -> u32 {
+    let symbol = symbol_from_id(name);
+    let owner = if loader.interner.symbol_eq(symbol, in BUILTIN_SOME)
+        || loader.interner.symbol_eq(symbol, in BUILTIN_NONE)
+    {
+        BUILTIN_OPTION
+    } else if loader.interner.symbol_eq(symbol, in BUILTIN_OK)
+        || loader.interner.symbol_eq(symbol, in BUILTIN_ERR)
+    {
+        BUILTIN_RESULT
+    } else if loader.interner.symbol_eq(symbol, in BUILTIN_DIVISION_BY_ZERO)
+        || loader.interner.symbol_eq(symbol, in BUILTIN_INDEX_OUT_OF_BOUNDS)
+    {
+        BUILTIN_RUNTIME_ERROR
+    } else if loader.interner.symbol_eq(symbol, in BUILTIN_LESS)
+        || loader.interner.symbol_eq(symbol, in BUILTIN_EQUAL)
+        || loader.interner.symbol_eq(symbol, in BUILTIN_GREATER)
+    {
+        BUILTIN_ORDERING
+    } else {
+        return none();
+    };
+    intern_str(inout loader, in owner)
+}
+
+// `Enum::name`, the spelling that means one enum's variant.
+fn qualified_variant(inout loader: St, owner: u32, name: u32) -> u32 {
+    let mut text = String::new();
+    push_sym(in loader, owner, inout text);
+    text.push_str(in "::");
+    push_sym(in loader, name, inout text);
+    intern_str(inout loader, in text)
+}
+
+// What the bare name of a variant means in the current module: the variant of
+// an enum the module declares, else of a built-in, else of an enum it
+// imports. Later passes read a bare name as the program's first variant of it,
+// so a name that several enums declare is written out as `Enum::name`;
+// `none()` leaves any other name as written. Two declared or two imported
+// enums are `E0113`. With `strict`, an enum the module does not see is
+// reported even when it alone declares the name.
+fn variant_use(inout loader: St, name: u32, start: u32, end: u32, strict: bool) -> u32 {
+    let Option::Some(head) = loader.variant_head.get(name) else {
+        return none();
+    };
+    let mut own = none();
+    let mut own_next = none();
+    let mut imported = none();
+    let mut imported_next = none();
+    let mut row = head;
+    while row != none() {
+        let key = at64(in loader.variant_enum, w(row));
+        if hi(key) == loader.cur_module {
+            if own == none() {
+                own = row;
+            } else if own_next == none() {
+                own_next = row;
+            }
+        } else if loader.targets.contains_key(key) {
+            if imported == none() {
+                imported = row;
+            } else if imported_next == none() {
+                imported_next = row;
+            }
+        }
+        row = at32(in loader.variant_next, w(row));
+    }
+    let builtin = builtin_owner(inout loader, name);
+    if own == none() && builtin != none() {
+        return qualified_variant(inout loader, builtin, name);
+    }
+    let first = if own != none() { own } else { imported };
+    let second = if own != none() {
+        own_next
+    } else {
+        imported_next
+    };
+    let shared = builtin != none() || at32(in loader.variant_next, w(head)) != none();
+    if second != none() {
+        ambiguous_variant(inout loader, name, first, second, start, end);
+        return name;
+    }
+    if first != none() {
+        if !shared {
+            return none();
+        }
+        let owner = name_of(inout loader, at64(in loader.variant_enum, w(first)));
+        return qualified_variant(inout loader, owner, name);
+    }
+    if !strict && !shared {
+        return none();
+    }
+    unseen_variant(inout loader, name, head, start, end);
+    name
+}
+
+// The variant a bare name in a template means where the template is defined:
+// that of the one enum of the module `scope` that declares it, when another
+// enum of the program declares it too.
+fn template_variant(inout loader: St, name: u32, scope: u32) -> u32 {
+    let Option::Some(head) = loader.variant_head.get(name) else {
+        return none();
+    };
+    if at32(in loader.variant_next, w(head)) == none() {
+        return none();
+    }
+    let mut row = head;
+    while row != none() {
+        let key = at64(in loader.variant_enum, w(row));
+        if hi(key) == scope {
+            let owner = name_of(inout loader, key);
+            return qualified_variant(inout loader, owner, name);
+        }
+        row = at32(in loader.variant_next, w(row));
+    }
+    none()
+}
+
+// `variant_use` for a pattern or a struct literal, whose name is looked up as
+// a type: a name the module binds to an item stays that item's.
+fn bare_variant(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
+    if sym_path_split(in loader, name) < sym_len(in loader, name) {
+        return none();
+    }
+    let scope = scope_of(in loader, name, start, end, kind_value());
+    if scope != none() {
+        return template_variant(inout loader, name, scope);
+    }
+    if loader.names.contains_key(name) || has(in loader.types, name) {
+        return none();
+    }
+    variant_use(inout loader, name, start, end, false)
+}
+
+fn ambiguous_variant(inout loader: St, name: u32, first: u32, second: u32, start: u32, end: u32) {
+    err(inout loader, ambiguous(), start, end);
+    let mut msg = String::new();
+    msg.push_str(in "'");
+    push_sym(in loader, name, inout msg);
+    msg.push_str(in "' is a variant of both ");
+    push_sym(in loader, at32(in loader.variant_shown, w(first)), inout msg);
+    msg.push_str(in " and ");
+    push_sym(in loader, at32(in loader.variant_shown, w(second)), inout msg);
+    loader.err_msg.push_str(in msg);
+    let mut help = String::new();
+    help.push_str(in "name the enum, as in `");
+    push_sym(in loader, lo(at64(in loader.variant_enum, w(first))), inout help);
+    help.push_str(in "::");
+    push_sym(in loader, name, inout help);
+    help.push_str(in "`");
+    loader.err_help.push_str(in help);
+    loader.err_has_help = true;
+    emit(inout loader, file(in loader));
+}
+
+fn unseen_variant(inout loader: St, name: u32, head: u32, start: u32, end: u32) {
+    err(inout loader, unknown_import(), start, end);
+    let mut msg = String::new();
+    msg.push_str(in "variant '");
+    push_sym(in loader, name, inout msg);
+    let next = at32(in loader.variant_next, w(head));
+    if next == none() {
+        msg.push_str(in "' belongs to enum ");
+        push_sym(in loader, at32(in loader.variant_shown, w(head)), inout msg);
+        msg.push_str(in ", which is not declared or imported in this module");
+    } else {
+        msg.push_str(in "' belongs to enums such as ");
+        push_sym(in loader, at32(in loader.variant_shown, w(head)), inout msg);
+        msg.push_str(in " and ");
+        push_sym(in loader, at32(in loader.variant_shown, w(next)), inout msg);
+        msg.push_str(in ", none of which is declared or imported in this module");
+    }
+    loader.err_msg.push_str(in msg);
+    loader.err_help.push_str(in "import the enum to use its variants");
+    loader.err_has_help = true;
+    emit(inout loader, file(in loader));
+}
+
 // `Renamer::resolve`: a free name in namespace `ns`: an imported or own
-// item, else left for the checker (`none()`). A variant of an enum the
-// module does not see, or a root module item reached without an import,
-// is reported.
+// item or a variant written out with its enum (`variant_use`), else left for
+// the checker (`none()`). A variant of an enum the module does not see, or a
+// root module item reached without an import, is reported.
 fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
     let scope = scope_of(in loader, name, start, end, ns);
     if scope != none() {
+        if ns == kind_value() {
+            let variant = template_variant(inout loader, name, scope);
+            if variant != none() {
+                return variant;
+            }
+        }
         return resolve_at_definition(inout loader, scope, name, start, end, ns);
     }
     match loader.names.get(name) {
@@ -452,28 +656,11 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
     }
     // Variants are values: a type such as `String` is never one, even when
     // some package's enum has a variant of that spelling.
-    match loader.variant_owner.get(name) {
-        Option::Some(owner) => {
-            if ns == kind_value() && !loader.targets.contains_key(owner) {
-                err(inout loader, unknown_import(), start, end);
-                let shown = match loader.variant_shown.get(name) {
-                    Option::Some(x) => x,
-                    Option::None => loader.empty_sym,
-                };
-                let mut msg = String::new();
-                msg.push_str(in "variant '");
-                push_sym(in loader, name, inout msg);
-                msg.push_str(in "' belongs to enum ");
-                push_sym(in loader, shown, inout msg);
-                msg.push_str(in ", which is not declared or imported in this module");
-                loader.err_msg.push_str(in msg);
-                loader.err_help.push_str(in "import the enum to use its variants");
-                loader.err_has_help = true;
-                emit(inout loader, file(in loader));
-                return none();
-            }
-        },
-        Option::None => {},
+    if ns == kind_value() {
+        let variant = variant_use(inout loader, name, start, end, true);
+        if variant != none() {
+            return variant;
+        }
     }
     if !loader.is_root {
         match loader.hidden.get(name) {
@@ -1175,6 +1362,17 @@ fn constant_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
     }
 }
 
+// The name a constructor pattern or a struct literal means: a variant, else
+// the type of the name.
+fn constructor_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
+    let variant = bare_variant(inout loader, name, start, end);
+    if variant != none() {
+        variant
+    } else {
+        type_name(inout loader, name, start, end)
+    }
+}
+
 fn constructor_pattern(inout loader: St, inout ast: Ast, node: PatNode) -> PatNode {
     let mut result = node;
     let name = tr(inout loader, in ast, result.a);
@@ -1184,7 +1382,7 @@ fn constructor_pattern(inout loader: St, inout ast: Ast, node: PatNode) -> PatNo
     {
         local
     } else {
-        type_name(inout loader, name, result.start, result.end)
+        constructor_name(inout loader, name, result.start, result.end)
     };
     if new_name != name {
         result.a = back(inout loader, inout ast, new_name);
@@ -1410,7 +1608,7 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
         }
     } else if kind == 4 {
         let name = tr(inout loader, in ast, node.a);
-        let new_name = type_name(inout loader, name, node.start, node.end);
+        let new_name = constructor_name(inout loader, name, node.start, node.end);
         if new_name != name {
             node.a = back(inout loader, inout ast, new_name);
         }
