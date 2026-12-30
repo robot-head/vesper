@@ -14,15 +14,13 @@ use @vesper/beacon-arrow::cbor::{
 };
 use @vesper/beacon-arrow-ipc::plan::Payload;
 use @vesper/beacon-arrow-otap::model::{
-    ABSENT,
     Buckets,
     Decoded,
     Group,
     METRIC_EXP_HISTOGRAM,
     METRIC_HISTOGRAM,
-    NUMBER_DOUBLE,
-    NUMBER_INT,
     Node,
+    NumberKind,
     Text,
     VALUE_BOOL,
     VALUE_BYTES,
@@ -264,10 +262,9 @@ impl Plans {
 // ------------------------------------------------------------------ cells
 
 fn text_cell(inout s.{bytes, lengths, variable}: Sheet, in d: Decoded, value: Text) {
-    if value.len == ABSENT {
-        s.null();
-    } else {
-        s.blob(in d.text.as_slice()[value.start..value.start +% value.len]);
+    match value.len {
+        Option::Some(len) => s.blob(in d.text.as_slice()[value.start..value.start +% len]),
+        Option::None => s.null(),
     }
 }
 
@@ -278,10 +275,10 @@ fn key_cell(
     in d: Decoded,
     value: Text,
 ) {
-    if value.len == ABSENT {
-        s.null();
-    } else {
-        s.key(column, wide, in d.text.as_slice()[value.start..value.start +% value.len]);
+    match value.len {
+        Option::Some(len) =>
+            s.key(column, wide, in d.text.as_slice()[value.start..value.start +% len]),
+        Option::None => s.null(),
     }
 }
 
@@ -351,15 +348,18 @@ fn list_cell(inout s.{bytes, lengths, variable}: Sheet, in d: Decoded, group: Gr
 
 // A CBOR text or byte string of the value's bytes.
 fn write_string(inout wire: ChunkSeq[u8], major: u8, in d: Decoded, value: Text) -> bool {
-    if value.len == ABSENT {
-        write_header(inout wire, major, 0);
-        return true;
-    }
-    let end = value.start +% value.len;
+    let len = match value.len {
+        Option::Some(len) => len,
+        Option::None => {
+            write_header(inout wire, major, 0);
+            return true;
+        },
+    };
+    let end = value.start +% len;
     if major == MAJOR_TEXT && !is_utf8(in d.text.as_slice(), value.start, end) {
         return false;
     }
-    write_header(inout wire, major, value.len);
+    write_header(inout wire, major, len);
     wire.extend(in d.text.as_slice()[value.start..end]);
     true
 }
@@ -374,7 +374,7 @@ fn serialize(in d: Decoded, index: u64, root: Node, inout wire: ChunkSeq[u8]) ->
         };
         // Only the values of a map carry a key.
         if i != index
-            && node.key.len != ABSENT
+            && node.key.len.is_some()
             && !write_string(inout wire, MAJOR_TEXT, in d, node.key)
         {
             return false;
@@ -438,8 +438,10 @@ fn value_cells(
     value: Option[u64],
     str_column: u64,
 ) {
-    let index = value.unwrap_or(ABSENT);
-    let node = d.nodes.try_get(index);
+    let node = match value {
+        Option::Some(index) => d.nodes.try_get(index),
+        Option::None => Option::None,
+    };
     let kind = match node {
         Option::Some(n) => type_of(n.kind),
         Option::None => TYPE_EMPTY,
@@ -481,7 +483,7 @@ fn value_cells(
     }
     if kind == TYPE_SLICE || kind == TYPE_MAP {
         let start = s.bytes.len();
-        if !serialize(in d, index, n, inout s.bytes) {
+        if !serialize(in d, value.unwrap_or(0), n, inout s.bytes) {
             plans.fail(failure(Reason::UnencodableValue, 0, ErrorField::FaultSerialized));
         }
         s.close_blob(start);
@@ -579,16 +581,18 @@ fn group_cells(inout s: Sheet, inout g: Grouping, in d: Decoded, resource: u64, 
 fn group_plans(inout plans: Plans, in d: Decoded, in g: Grouping) {
     let mut resources = table();
     for i in 0..g.resources.len() {
-        let at = g.resources.try_get(i).unwrap_or(ABSENT);
-        if let Option::Some(r) = d.resources.try_get(at) {
-            attribute_rows(inout resources, inout plans, in d, false, i, r.attributes);
+        if let Option::Some(at) = g.resources.try_get(i) {
+            if let Option::Some(r) = d.resources.try_get(at) {
+                attribute_rows(inout resources, inout plans, in d, false, i, r.attributes);
+            }
         }
     }
     let mut scopes = table();
     for i in 0..g.scopes.len() {
-        let at = g.scopes.try_get(i).unwrap_or(ABSENT);
-        if let Option::Some(c) = d.scopes.try_get(at) {
-            attribute_rows(inout scopes, inout plans, in d, false, i, c.attributes);
+        if let Option::Some(at) = g.scopes.try_get(i) {
+            if let Option::Some(c) = d.scopes.try_get(at) {
+                attribute_rows(inout scopes, inout plans, in d, false, i, c.attributes);
+            }
         }
     }
     plans.add(Payload::ResourceAttrs, false, sink resources);
@@ -870,12 +874,12 @@ fn number_row(
         ErrorField::FaultStartTime,
     );
     time_cell(inout f.points.cells, inout plans, p.time_unix_ns, ErrorField::FaultTime);
-    if p.value_kind == NUMBER_INT {
+    if p.value_kind == Option::Some(NumberKind::NumberInt) {
         f.points.cells.long(p.value);
     } else {
         f.points.cells.null();
     }
-    if p.value_kind == NUMBER_DOUBLE {
+    if p.value_kind == Option::Some(NumberKind::NumberDouble) {
         f.points.cells.long(p.value);
     } else {
         f.points.cells.null();
@@ -1064,7 +1068,7 @@ fn metric_cells(inout s: Sheet, inout g: Grouping, in d: Decoded, row: u64, poin
     s.byte(kind);
     key_cell(inout s, NAME_COLUMN, false, in d, metric.name);
     key_cell(inout s, DESCRIPTION_COLUMN, false, in d, metric.description);
-    if metric.unit.len == 0 {
+    if metric.unit.len == Option::Some(0) {
         s.null();
     } else {
         key_cell(inout s, UNIT_COLUMN, false, in d, metric.unit);
@@ -1099,14 +1103,14 @@ pub fn plan_metrics(
     let mut histograms = family();
     let mut exponentials = family();
     let mut g = grouping();
-    let mut current = ABSENT;
+    let mut current: Option[u64] = Option::None;
     for i in first..first +% count {
         let point = match points.try_get(i) {
             Option::Some(p) => p,
             Option::None => break,
         };
-        if metrics.rows == 0 || point.metric.row != current {
-            current = point.metric.row;
+        if current != Option::Some(point.metric.row) {
+            current = Option::Some(point.metric.row);
             // Row ids are u16.
             if metrics.rows == MAX_BATCH_ROWS {
                 plans.fail(failure(Reason::TooManyRows, Payload::Metrics, ErrorField::FaultNone));
