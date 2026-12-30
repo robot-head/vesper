@@ -331,14 +331,121 @@ pub fn put_def_path(
         put_str(inout r#out, "effect ");
     } else if kind == 2 {
         put_str(inout r#out, "trait ");
-    } else if kind == 3 {
+    } else if kind == DEF_IMPL {
         put_str(inout r#out, "impl ");
     } else if kind == 4 {
         put_str(inout r#out, "model ");
     }
-    put_sym(inout r#out, in names, tables.pkg_str(pkg_id));
-    put_str(inout r#out, "::");
-    put_sym(inout r#out, in names, name_sym);
+    // An item of the package being checked is written by its name.
+    if pkg_id != tables.local_pkg {
+        put_sym(inout r#out, in names, tables.pkg_str(pkg_id));
+        put_str(inout r#out, "::");
+    }
+    if kind == DEF_IMPL {
+        put_impl_name(inout r#out, in names, name_sym);
+    } else {
+        put_sym(inout r#out, in names, name_sym);
+    }
+}
+
+// The `kind` of `put_def_path` for an implementation, which is named by its
+// key, `Trait.Self` (`put_impl_key`).
+const DEF_IMPL: u8 = 3;
+
+// The marks of a key segment (`key_segment`): a name's arguments follow
+// `-0-`, are separated by `-1-` and end with `-2`. `.` comes before the self
+// type.
+const KEY_ARGUMENTS: Str = "-0-";
+const KEY_NEXT: Str = "-1-";
+const KEY_END: Str = "-2";
+const KEY_SELF: u8 = 46;
+const KEY_MARK: u8 = 45;
+// The names a segment has in place of a type's: a tuple, and the unit type.
+const KEY_TUPLE: Str = "3";
+const KEY_UNIT: Str = "Unit";
+
+// An implementation key as source writes it, `Trait[A] for Self`. A key that
+// holds a function or row type stays as it is.
+pub fn put_impl_name(inout r#out: ChunkSeq[u8], in names: Names, key: u32) {
+    let mut bytes = ChunkSeq::new[u8]();
+    names.write(key, inout bytes);
+    let text = bytes.as_slice();
+    let mut spelled = ChunkSeq::new[u8]();
+    let dot = put_segment(in text, 0, inout spelled);
+    if dot < text.len() && u8_at_slice(in text, dot) == KEY_SELF {
+        put_str(inout spelled, " for ");
+        if put_segment(in text, inc(dot), inout spelled) == text.len() {
+            r#out.extend(in spelled.as_slice());
+            return;
+        }
+    }
+    r#out.extend(in text);
+}
+
+fn at_mark(in text: Slice[u8], at: u64, in mark: Str) -> bool {
+    let bytes = mark.as_bytes();
+    at +% bytes.len() <= text.len() && text[at..at +% bytes.len()].eq(in bytes)
+}
+
+// Appends the segment at `at`. Answers the position after it, or `NONE64`
+// for a segment this does not spell.
+fn put_segment(in text: Slice[u8], at: u64, inout r#out: ChunkSeq[u8]) -> u64 {
+    let mut end = at;
+    while end < text.len() {
+        let byte = u8_at_slice(in text, end);
+        if byte == KEY_SELF || byte == KEY_MARK {
+            break;
+        }
+        end = inc(end);
+    }
+    if end == at {
+        return NONE64;
+    }
+    let head = text[at..end];
+    let tuple = head.eq(in KEY_TUPLE.as_bytes());
+    let first = u8_at_slice(in head, 0);
+    // The other segments that start with a digit are function and row types.
+    if !tuple && first >= 48 && first <= 57 {
+        return NONE64;
+    }
+    let opens = at_mark(in text, end, in KEY_ARGUMENTS);
+    if head.eq(in KEY_UNIT.as_bytes()) && !opens {
+        put_str(inout r#out, "()");
+        return end;
+    }
+    if !tuple {
+        r#out.extend(in head);
+    }
+    if !opens {
+        return if tuple { NONE64 } else { end };
+    }
+    r#out.extend(
+        in if tuple {
+            "("
+        } else {
+            "["
+        }.as_bytes()
+    );
+    let mut next = end +% KEY_ARGUMENTS.len();
+    loop {
+        next = put_segment(in text, next, inout r#out);
+        if next == NONE64 || !at_mark(in text, next, in KEY_NEXT) {
+            break;
+        }
+        put_str(inout r#out, ", ");
+        next = next +% KEY_NEXT.len();
+    }
+    if next == NONE64 || !at_mark(in text, next, in KEY_END) {
+        return NONE64;
+    }
+    r#out.extend(
+        in if tuple {
+            ")"
+        } else {
+            "]"
+        }.as_bytes()
+    );
+    next +% KEY_END.len()
 }
 
 fn intern_tuple_name(inout names: Names, arity: u64) -> u32 {
