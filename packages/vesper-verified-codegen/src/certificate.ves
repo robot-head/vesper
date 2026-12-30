@@ -82,9 +82,8 @@ use self::machine::{
     put_decimal,
 };
 
-// No kind (a location without a fact).
-const NONE: u8 = 255;
-const MISSING: u64 = 18446744073709551615;
+// The kind byte a certificate writes for a guard that refines no payload.
+const WIRE_UNREFINED_KIND: u8 = 255;
 const LOW32: u64 = 4294967295;
 const TWO_63: u64 = 9223372036854775808;
 
@@ -351,18 +350,18 @@ fn fits(k: u8, word: u64, neg: bool) -> bool {
 }
 
 // `constantKind`.
-fn constant_kind(word: u64, neg: bool) -> u8 {
+fn constant_kind(word: u64, neg: bool) -> Option[u8] {
     for i in 0..5 {
         let k = candidate(i);
         if fits(k, word, neg) {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE
+    Option::None
 }
 
 // The narrowest Lean kind containing both ranges.
-fn join_kind(a: u8, b: u8) -> u8 {
+fn join_kind(a: u8, b: u8) -> Option[u8] {
     let l_neg = lo_neg(a) || lo_neg(b);
     let ha = hi_rank(a);
     let hb = hi_rank(b);
@@ -370,10 +369,10 @@ fn join_kind(a: u8, b: u8) -> u8 {
     for i in 0..5 {
         let k = candidate(i);
         if (lo_neg(k) || !l_neg) && h <= hi_rank(k) {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE
+    Option::None
 }
 
 fn fact_lower(in f: ChunkSeq[u64], key: u64) -> u64 {
@@ -393,44 +392,48 @@ fn fact_lower(in f: ChunkSeq[u64], key: u64) -> u64 {
     lo
 }
 
-fn get_kind(in f: ChunkSeq[u64], key: u64) -> u8 {
+fn get_kind(in f: ChunkSeq[u64], key: u64) -> Option[u8] {
     let i = fact_lower(in f, key);
     match f.try_get(i) {
         Option::Some(e) => {
             if fact_key(e) == key {
-                fact_kind(e)
+                Option::Some(fact_kind(e))
             } else {
-                NONE
+                Option::None
             }
         }
-        Option::None => NONE,
+        Option::None => Option::None,
     }
 }
 
-// `put`: `NONE` removes the fact.
-fn put_fact(inout f: ChunkSeq[u64], key: u64, k: u8) {
+// `put`: no kind removes the fact.
+fn put_fact(inout f: ChunkSeq[u64], key: u64, k: Option[u8]) {
     let i = fact_lower(in f, key);
     let present = match f.try_get(i) {
         Option::Some(e) => fact_key(e) == key,
         Option::None => false,
     };
-    if present {
-        if k == NONE {
-            remove_at(inout f, i);
-        } else {
-            let ok = f.try_set(i, fact(key, k));
+    match k {
+        Option::Some(k) => {
+            if present {
+                let ok = f.try_set(i, fact(key, k));
+            } else {
+                insert_at(inout f, i, fact(key, k));
+            }
         }
-    } else if k != NONE {
-        insert_at(inout f, i, fact(key, k));
+        Option::None => {
+            if present {
+                remove_at(inout f, i);
+            }
+        }
     }
 }
 
 // `supports`.
 fn supports(in f: ChunkSeq[u64], key: u64, k: u8) -> bool {
-    let known = get_kind(in f, key);
-    if known == NONE {
+    let Option::Some(known) = get_kind(in f, key) else {
         return false;
-    }
+    };
     lean_kind(k)
         && lean_kind(known)
         && (lo_neg(k) || !lo_neg(known))
@@ -462,8 +465,8 @@ fn facts_of(in list: ChunkSeq[u64], lo: u64, hi: u64) -> ChunkSeq[u64] {
             break;
         }
         let e = at(in list.as_slice(), i);
-        if get_kind(in f, fact_key(e)) == NONE {
-            put_fact(inout f, fact_key(e), fact_kind(e));
+        if get_kind(in f, fact_key(e)).is_none() {
+            put_fact(inout f, fact_key(e), Option::Some(fact_kind(e)));
         }
         i = i +% 1;
     }
@@ -685,13 +688,13 @@ fn labels_of(in p: Prog) -> FlatTable[u64, u64] {
     t
 }
 
-fn label_row(in t: FlatTable[u64, u64], f: u64, l: u64) -> u64 {
-    t.get((f << 32) | l).unwrap_or(MISSING)
+fn label_row(in t: FlatTable[u64, u64], f: u64, l: u64) -> Option[u64] {
+    t.get((f << 32) | l)
 }
 
 // `caught_targets`: the handler labels each row (by global row) can jump to
 // when it fails, under the trap scope of the last `Scope` row before it in
-// emission order, across functions. Up to two a row (`MISSING`: none).
+// emission order, across functions. Up to two a row.
 struct TrapScope {
     overflow: u64,
     divide_by_zero: u64,
@@ -702,31 +705,31 @@ fn initial_scope() -> TrapScope {
 }
 
 impl TrapScope {
-    fn targets(inout self, r: Lir) -> (u64, u64) {
+    fn targets(inout self, r: Lir) -> (Option[u64], Option[u64]) {
         let (may_overflow, may_divide_by_zero) = catchable_traps(r);
         let ovf = if may_overflow && self.overflow != widen_u64(T_OVERFLOW) {
-            self.overflow
+            Option::Some(self.overflow)
         } else {
-            MISSING
+            Option::None
         };
         let div0 = if may_divide_by_zero && self.divide_by_zero != widen_u64(T_DIV0) {
-            self.divide_by_zero
+            Option::Some(self.divide_by_zero)
         } else {
-            MISSING
+            Option::None
         };
         if r.tag == LIR_SCOPE {
             self.overflow = r.f1;
             self.divide_by_zero = r.f2;
         }
-        if ovf != MISSING {
+        if ovf.is_some() {
             (ovf, div0)
         } else {
-            (div0, MISSING)
+            (div0, Option::None)
         }
     }
 }
 
-fn caught_targets(in p: Prog, inout c1: ChunkSeq[u64], inout c2: ChunkSeq[u64]) {
+fn caught_targets(in p: Prog, inout c1: ChunkSeq[Option[u64]], inout c2: ChunkSeq[Option[u64]]) {
     let mut scope = initial_scope();
     for i in 0..p.rows.len() {
         let (first, second) = scope.targets(row_at(in p, i));
@@ -739,30 +742,30 @@ fn caught_targets(in p: Prog, inout c1: ChunkSeq[u64], inout c2: ChunkSeq[u64]) 
 // The Lean mirror (`CodegenValidation`, `CodegenFlowValidation`).
 
 // The operands a row requires (`checkRow`): up to two `(key, kind)`, as
-// facts (`MISSING`: none).
-fn required(in r: Lir, which: u64) -> u64 {
+// facts.
+fn required(in r: Lir, which: u64) -> Option[u64] {
     let t = r.tag;
     if t == LIR_ARITH || t == LIR_WRAPPING || t == LIR_BITWISE || t == LIR_COMPARE {
         if which == 0 {
-            fact(loc(L_SLOT, r.f2), r.kind)
+            Option::Some(fact(loc(L_SLOT, r.f2), r.kind))
         } else {
-            fact(loc(L_SLOT, r.f3), r.kind)
+            Option::Some(fact(loc(L_SLOT, r.f3), r.kind))
         }
     } else if which != 0 {
-        MISSING
+        Option::None
     } else if t == LIR_NEG {
-        fact(loc(L_SLOT, r.f2), r.kind)
+        Option::Some(fact(loc(L_SLOT, r.f2), r.kind))
     } else if t == LIR_NOT {
-        fact(loc(L_SLOT, r.f2), K_BOOL)
+        Option::Some(fact(loc(L_SLOT, r.f2), K_BOOL))
     } else if t == LIR_BRANCH_ZERO {
-        fact(loc(L_SLOT, r.f1), K_BOOL)
+        Option::Some(fact(loc(L_SLOT, r.f1), K_BOOL))
     } else {
-        MISSING
+        Option::None
     }
 }
 
-// The slot a value row writes (`destination`), `MISSING` for the others.
-fn destination(in r: Lir) -> u64 {
+// The slot a value row writes (`destination`).
+fn destination(in r: Lir) -> Option[u64] {
     let t = r.tag;
     if t == LIR_ARITH
         || t == LIR_WRAPPING
@@ -776,9 +779,9 @@ fn destination(in r: Lir) -> u64 {
         || t == LIR_LOAD_PTR
         || t == LIR_READ_OUT
     {
-        r.f1
+        Option::Some(r.f1)
     } else {
-        MISSING
+        Option::None
     }
 }
 
@@ -817,11 +820,11 @@ fn transfer(inout f: ChunkSeq[u64], in r: Lir) {
     if t == LIR_MOVE {
         copy_fact(inout f, loc(L_SLOT, r.f1), loc(L_SLOT, r.f2));
     } else if t == LIR_ARITH || t == LIR_WRAPPING || t == LIR_BITWISE || t == LIR_NEG {
-        put_fact(inout f, loc(L_SLOT, r.f1), r.kind);
+        put_fact(inout f, loc(L_SLOT, r.f1), Option::Some(r.kind));
     } else if t == LIR_NOT || t == LIR_COMPARE || t == LIR_FCOMPARE {
-        put_fact(inout f, loc(L_SLOT, r.f1), K_BOOL);
+        put_fact(inout f, loc(L_SLOT, r.f1), Option::Some(K_BOOL));
     } else if t == LIR_FARITH || t == LIR_FNEG {
-        put_fact(inout f, loc(L_SLOT, r.f1), NONE);
+        put_fact(inout f, loc(L_SLOT, r.f1), Option::None);
     } else if t == LIR_STORE_OUT {
         copy_fact(inout f, loc(L_OUT, r.f1), loc(L_SLOT, r.f2));
     } else if t == LIR_LOAD_OUT {
@@ -832,11 +835,11 @@ fn transfer(inout f: ChunkSeq[u64], in r: Lir) {
         copy_fact(inout f, loc(L_IN, r.f1), loc(L_SLOT, r.f2));
     } else if t == LIR_LOAD_PTR || t == LIR_READ_OUT {
         let kind = if r.op == WORD_UNSIGNED {
-            K_U64
+            Option::Some(K_U64)
         } else if r.op == WORD_SIGNED {
-            K_I64
+            Option::Some(K_I64)
         } else {
-            NONE
+            Option::None
         };
         put_fact(inout f, loc(L_SLOT, r.f1), kind);
     }
@@ -850,10 +853,9 @@ fn check_jump(
     in facts: ChunkSeq[u64],
     l: u64,
 ) -> bool {
-    let target = label_row(in t, f, l);
-    if target == MISSING {
+    let Option::Some(target) = label_row(in t, f, l) else {
         return true;
-    }
+    };
     entails(in facts, in c.ann, ann_lo(in c, f, target), ann_hi(in c, f, target))
 }
 
@@ -933,10 +935,11 @@ fn variant_implies(
     wanted: VariantFact,
 ) -> bool {
     if wanted.form == VARIANT_GUARD {
-        let tag_kind = get_kind(in facts, wanted.tag);
-        if supports(in facts, wanted.other, wanted.kind)
-            || (tag_kind <= K_BOOL && !fits(tag_kind, wanted.word, wanted.negative))
-        {
+        let ruled_out = match get_kind(in facts, wanted.tag) {
+            Option::Some(k) => k <= K_BOOL && !fits(k, wanted.word, wanted.negative),
+            Option::None => false,
+        };
+        if supports(in facts, wanted.other, wanted.kind) || ruled_out {
             return true;
         }
     }
@@ -1165,6 +1168,21 @@ fn variant_edge(
         && variant_join_row(in c, f, pc, in facts, in state)
 }
 
+// `variant_edge` into a jump's target. An unknown label is the modelled
+// unreachable abort, as in `check_jump`.
+fn variant_jump(
+    in c: Cert,
+    f: u64,
+    target: Option[u64],
+    in facts: ChunkSeq[u64],
+    in state: Slice[VariantFact],
+) -> bool {
+    match target {
+        Option::Some(pc) => variant_edge(in c, f, pc, in facts, in state),
+        Option::None => true,
+    }
+}
+
 fn variant_copy(
     in state: Slice[VariantFact],
     src: u64,
@@ -1236,15 +1254,15 @@ fn variant_transfer(
         || t == LIR_LOAD_PTR
         || t == LIR_READ_OUT;
     let src = if t == LIR_LOAD_IN {
-        loc(L_IN, r.f2)
+        Option::Some(loc(L_IN, r.f2))
     } else if t == LIR_LOAD_OUT || (t == LIR_READ_OUT && preserves_word(in facts, r.f2, r.op)) {
-        loc(L_OUT, r.f2)
+        Option::Some(loc(L_OUT, r.f2))
     } else if t == LIR_STORE_IN || t == LIR_STORE_OUT || t == LIR_MOVE {
-        loc(L_SLOT, r.f2)
+        Option::Some(loc(L_SLOT, r.f2))
     } else {
-        MISSING
+        Option::None
     };
-    if src == MISSING && !writes_slot {
+    if src.is_none() && !writes_slot {
         return next;
     }
     let dst = if t == LIR_STORE_IN {
@@ -1263,7 +1281,7 @@ fn variant_transfer(
             next.push(fact);
         }
     }
-    if src != MISSING {
+    if let Option::Some(src) = src {
         variant_copy(in state, src, dst, inout next);
     } else if t == LIR_CONST {
         prepend_variant(
@@ -1334,9 +1352,9 @@ fn variant_payloads(
             && fact.tag == tag
             && fact.word == word
             && fact.negative == negative
-            && fact.kind != NONE
+            && fact.kind != WIRE_UNREFINED_KIND
         {
-            put_fact(inout refined, fact.other, fact.kind);
+            put_fact(inout refined, fact.other, Option::Some(fact.kind));
         }
     }
 }
@@ -1369,16 +1387,16 @@ fn variant_check_node(in t: FlatTable[u64, u64], in c: Cert, f: u64, pc: u64, in
     if r.tag == LIR_BRANCH_ZERO {
         let target = label_row(in t, f, r.f2);
         let condition = loc(L_SLOT, r.f1);
-        if !supports(in facts, condition, K_BOOL) || target == next {
+        if !supports(in facts, condition, K_BOOL) || target == Option::Some(next) {
             return false;
         }
         let mut zero = copy_of(in facts);
         refine_payloads(in all[lo..hi], condition, inout facts, inout zero);
         return variant_edge(in c, f, next, in facts, in all[lo..hi])
-            && variant_edge(in c, f, target, in zero, in all[lo..hi]);
+            && variant_jump(in c, f, target, in zero, in all[lo..hi]);
     }
     if r.tag == LIR_JUMP {
-        return variant_edge(in c, f, label_row(in t, f, r.f1), in facts, in all[lo..hi]);
+        return variant_jump(in c, f, label_row(in t, f, r.f1), in facts, in all[lo..hi]);
     }
     if r.tag == LIR_LABEL {
         return variant_edge(in c, f, next, in facts, in all[lo..hi]);
@@ -1838,7 +1856,7 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
             }
             if r.tag == LIR_JUMP || r.tag == LIR_BRANCH_ZERO {
                 let l = if r.tag == LIR_JUMP { r.f1 } else { r.f2 };
-                if l == entry || label_row(in labels, f, l) == MISSING {
+                if l == entry || label_row(in labels, f, l).is_none() {
                     reject(inout r#out, in p, f, pc);
                     puts(inout r#out, "jump to label ");
                     put_decimal(inout r#out, l);
@@ -1853,9 +1871,13 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
             let (first, second) = scope.targets(r);
             for k in 0..2 {
                 let t = if k == 0 { first } else { second };
-                if t != MISSING {
-                    let target = label_row(in labels, f, t);
-                    if target != MISSING && t != entry {
+                if let Option::Some(t) = t {
+                    let handler = if t == entry {
+                        Option::None
+                    } else {
+                        label_row(in labels, f, t)
+                    };
+                    if let Option::Some(target) = handler {
                         let facts = facts_of(in c.ann, lo, hi);
                         let tlo = ann_lo(in c, f, target);
                         let thi = ann_hi(in c, f, target);
@@ -1931,8 +1953,8 @@ fn validate(in p: Prog, in c: Cert, inout r#out: ChunkSeq[u8]) -> bool {
                         let e = at(in c.post.as_slice(), j);
                         if is_in(fact_key(e)) {
                             let key = loc(L_OUT, fact_key(e) & LOW32);
-                            if get_kind(in facts, key) == NONE {
-                                put_fact(inout facts, key, fact_kind(e));
+                            if get_kind(in facts, key).is_none() {
+                                put_fact(inout facts, key, Option::Some(fact_kind(e)));
                             }
                         }
                         j = j +% 1;
@@ -2287,7 +2309,7 @@ fn state_copy(inout f: ChunkSeq[u64], inout o: ChunkSeq[u64], dst: u64, src: u64
 }
 
 // `State::set`.
-fn state_set(inout f: ChunkSeq[u64], inout o: ChunkSeq[u64], dst: u64, k: u8) {
+fn state_set(inout f: ChunkSeq[u64], inout o: ChunkSeq[u64], dst: u64, k: Option[u8]) {
     put_fact(inout f, dst, k);
     if !o.is_empty() {
         let none = ChunkSeq::new[u64]();
@@ -2397,8 +2419,7 @@ fn join_facts(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> ChunkSeq[u64] {
             j = j +% 1;
         }
         if j < b.len() && fact_key(at(in b.as_slice(), j)) == key {
-            let k = join_kind(fact_kind(e), fact_kind(at(in b.as_slice(), j)));
-            if k != NONE {
+            if let Option::Some(k) = join_kind(fact_kind(e), fact_kind(at(in b.as_slice(), j))) {
                 r#out.push(fact(key, k));
             }
         }
@@ -2516,8 +2537,8 @@ fn live_locations(
     in p: Prog,
     f: u64,
     in labels: FlatTable[u64, u64],
-    in c1: ChunkSeq[u64],
-    in c2: ChunkSeq[u64],
+    in c1: ChunkSeq[Option[u64]],
+    in c2: ChunkSeq[Option[u64]],
     inout live: ChunkSeq[ChunkSeq[u64]],
     inout pool: ChunkSeq[ChunkSeq[u64]],
 ) {
@@ -2555,16 +2576,14 @@ fn live_locations(
             let next = pc +% 1;
             let t = r.tag;
             if t == LIR_JUMP {
-                let s = label_row(in labels, f, r.f1);
-                if s != MISSING {
+                if let Option::Some(s) = label_row(in labels, f, r.f1) {
                     match mine.try_get(s) {
                         Option::Some(l) => set_union_into(inout after, in l),
                         Option::None => {}
                     }
                 }
             } else if t == LIR_BRANCH_ZERO {
-                let s = label_row(in labels, f, r.f2);
-                if s != MISSING {
+                if let Option::Some(s) = label_row(in labels, f, r.f2) {
                     match mine.try_get(s) {
                         Option::Some(l) => set_union_into(inout after, in l),
                         Option::None => {}
@@ -2629,13 +2648,11 @@ fn live_locations(
                 if t == LIR_CONST {
                     let _ = set_remove(inout after, loc(L_SLOT, r.f1));
                 }
-                let d = destination(in r);
-                if d != MISSING {
+                if let Option::Some(d) = destination(in r) {
                     let _ = set_remove(inout after, loc(L_SLOT, d));
                 }
                 for w in 0..2 {
-                    let e = required(in r, w);
-                    if e != MISSING {
+                    if let Option::Some(e) = required(in r, w) {
                         set_insert(inout after, fact_key(e));
                     }
                 }
@@ -2643,13 +2660,12 @@ fn live_locations(
             // A caught failure carries the row's incoming facts.
             for w in 0..2 {
                 let l = if w == 0 {
-                    at(in c1.as_slice(), base +% pc)
+                    c1.try_get(base +% pc)
                 } else {
-                    at(in c2.as_slice(), base +% pc)
+                    c2.try_get(base +% pc)
                 };
-                if l != MISSING {
-                    let s = label_row(in labels, f, l);
-                    if s != MISSING {
+                if let Option::Some(Option::Some(l)) = l {
+                    if let Option::Some(s) = label_row(in labels, f, l) {
                         match mine.try_get(s) {
                             Option::Some(x) => set_union_into(inout after, in x),
                             Option::None => {}
@@ -2746,8 +2762,8 @@ struct Gen {
     scratch: WorkVectors,
     labels: FlatTable[u64, u64],
     entries: FlatTable[u64, u64],
-    c1: ChunkSeq[u64],
-    c2: ChunkSeq[u64],
+    c1: ChunkSeq[Option[u64]],
+    c2: ChunkSeq[Option[u64]],
     live: ChunkSeq[ChunkSeq[u64]],
     pre: Summ,
     post: Summ,
@@ -2910,23 +2926,23 @@ fn analyse(
             let mut sv = summ_variants(in st, pc);
             let r = row_at(in p, base +% pc);
             for w in 0..2 {
-                let e = required(in r, w);
-                if e != MISSING && fact_kind(e) == K_I64 && !supports(in sf, fact_key(e), K_I64) {
-                    let ids = origins_of(in so, fact_key(e));
-                    for i in 0..ids.len() {
-                        set_insert(inout g.flips, at(in ids.as_slice(), i));
+                if let Option::Some(e) = required(in r, w) {
+                    if fact_kind(e) == K_I64 && !supports(in sf, fact_key(e), K_I64) {
+                        let ids = origins_of(in so, fact_key(e));
+                        for i in 0..ids.len() {
+                            set_insert(inout g.flips, at(in ids.as_slice(), i));
+                        }
                     }
                 }
             }
             for w in 0..2 {
                 let l = if w == 0 {
-                    at(in g.c1.as_slice(), base +% pc)
+                    g.c1.try_get(base +% pc)
                 } else {
-                    at(in g.c2.as_slice(), base +% pc)
+                    g.c2.try_get(base +% pc)
                 };
-                if l != MISSING {
-                    let target = label_row(in g.labels, f, l);
-                    if target != MISSING {
+                if let Option::Some(Option::Some(l)) = l {
+                    if let Option::Some(target) = label_row(in g.labels, f, l) {
                         let mut cf = copy_of(in sf);
                         let mut co = copy_of(in so);
                         succ(
@@ -2961,8 +2977,7 @@ fn analyse(
                 sv = variant_transfer(in sf, in sv.as_slice(), in r, neg);
             }
             if t == LIR_JUMP {
-                let target = label_row(in g.labels, f, r.f1);
-                if target != MISSING {
+                if let Option::Some(target) = label_row(in g.labels, f, r.f1) {
                     succ(
                         inout st,
                         inout queued,
@@ -2977,8 +2992,7 @@ fn analyse(
                     );
                 }
             } else if t == LIR_BRANCH_ZERO {
-                let target = label_row(in g.labels, f, r.f2);
-                if target != MISSING {
+                if let Option::Some(target) = label_row(in g.labels, f, r.f2) {
                     let mut cf = copy_of(in sf);
                     let mut co = copy_of(in so);
                     if target != next {
@@ -3077,7 +3091,7 @@ fn analyse(
                             rename(in pf, in po, L_IN, L_OUT, inout renamed, inout origins);
                             for i in 0..renamed.len() {
                                 let e = at(in renamed.as_slice(), i);
-                                put_fact(inout sf, fact_key(e), fact_kind(e));
+                                put_fact(inout sf, fact_key(e), Option::Some(fact_kind(e)));
                             }
                             if !origins.is_empty() {
                                 so = join_origins(in so, in origins);
@@ -3116,7 +3130,7 @@ fn analyse(
                 let flagged = set_contains(in g.signed, id);
                 let neg = flagged && r.f2 >= TWO_63;
                 let k = if flagged && fits(K_I64, r.f2, neg) {
-                    K_I64
+                    Option::Some(K_I64)
                 } else {
                     constant_kind(r.f2, neg)
                 };
@@ -3212,10 +3226,11 @@ fn analyse(
                 );
             } else {
                 transfer(inout sf, in r);
-                let d = destination(in r);
-                if d != MISSING && !so.is_empty() {
-                    let none = ChunkSeq::new[u64]();
-                    origins_set(inout so, loc(L_SLOT, d), in none);
+                if !so.is_empty() {
+                    if let Option::Some(d) = destination(in r) {
+                        let none = ChunkSeq::new[u64]();
+                        origins_set(inout so, loc(L_SLOT, d), in none);
+                    }
                 }
                 succ(
                     inout st,
@@ -3231,15 +3246,16 @@ fn analyse(
                 );
             }
         }
-        let mut first = MISSING;
+        let mut unreached: Option[u64] = Option::None;
         for pc in 0..n {
-            if first == MISSING && !at_bool(in st.h.as_slice(), pc) {
-                first = pc;
+            if unreached.is_none() && !at_bool(in st.h.as_slice(), pc) {
+                unreached = Option::Some(pc);
             }
         }
-        if first == MISSING {
-            break;
-        }
+        let first = match unreached {
+            Option::Some(pc) => pc,
+            Option::None => break
+        };
         seeded = true;
         // The continuation of a call whose callee never returns (no exit
         // summary) is still checked against the call's facts when the callee
@@ -3301,8 +3317,8 @@ fn generate_mode(in p: Prog, guarded: bool, in plan: Cert) -> Cert {
         }
     }
     let labels = labels_of(in p);
-    let mut c1 = ChunkSeq::new[u64]();
-    let mut c2 = ChunkSeq::new[u64]();
+    let mut c1 = ChunkSeq::new[Option[u64]]();
+    let mut c2 = ChunkSeq::new[Option[u64]]();
     caught_targets(in p, inout c1, inout c2);
     let mut live = ChunkSeq::new[ChunkSeq[u64]]();
     let mut scratch = work_vectors();
