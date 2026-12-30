@@ -121,10 +121,13 @@ use self::resolve::{
     generator_trait_prelude,
     is_builtin_name,
     is_core_name,
+    local_of,
     name_of,
+    no_key,
     qualified,
     qualified_sugar_identity,
     sugar_identity,
+    sugar_key,
     sugar_name,
     unknown_import,
 };
@@ -545,26 +548,80 @@ fn variant_use(inout loader: St, name: u32, start: u32, end: u32, strict: bool) 
     name
 }
 
-// The variant a bare name in a template means where the template is defined:
-// that of the one enum of the module `scope` that declares it, when another
-// enum of the program declares it too.
-fn template_variant(inout loader: St, name: u32, scope: u32) -> u32 {
+// Whether the module `scope` imports the item `key`.
+fn scope_imports(inout loader: St, scope: u32, key: u64) -> bool {
+    let use_first = w(at32(in loader.mod_use_first, w(scope)));
+    let use_count = w(at32(in loader.mod_use_len, w(scope)));
+    for use_index in 0..use_count {
+        let use_row = use_first +% use_index;
+        let names_first = w(at32(in loader.use_names_first, use_row));
+        let names_count = w(at32(in loader.use_names_len, use_row));
+        for index in 0..names_count {
+            let local = local_of(in loader, names_first +% index);
+            if sugar_key(inout loader, scope, local, kind_type()) == key {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `variant_use` for a name in a template, seen from the module `scope` that
+// defines the template: the variant of an enum it declares, else of a
+// built-in, else of one it imports. `none()` for a name only one enum
+// declares, and for a name `scope` binds to an item.
+fn template_variant(inout loader: St, name: u32, scope: u32, start: u32, end: u32) -> u32 {
     let Option::Some(head) = loader.variant_head.get(name) else {
         return none();
     };
-    if at32(in loader.variant_next, w(head)) == none() {
+    let builtin = builtin_owner(inout loader, name);
+    if builtin == none() && at32(in loader.variant_next, w(head)) == none() {
         return none();
     }
+    if sugar_key(inout loader, scope, name, kind_value()) != no_key() {
+        return none();
+    }
+    let mut own = none();
+    let mut own_next = none();
+    let mut imported = none();
+    let mut imported_next = none();
     let mut row = head;
     while row != none() {
         let key = at64(in loader.variant_enum, w(row));
         if hi(key) == scope {
-            let owner = name_of(inout loader, key);
-            return qualified_variant(inout loader, owner, name);
+            if own == none() {
+                own = row;
+            } else if own_next == none() {
+                own_next = row;
+            }
+        } else if scope_imports(inout loader, scope, key) {
+            if imported == none() {
+                imported = row;
+            } else if imported_next == none() {
+                imported_next = row;
+            }
         }
         row = at32(in loader.variant_next, w(row));
     }
-    none()
+    if own == none() && builtin != none() {
+        return qualified_variant(inout loader, builtin, name);
+    }
+    let first = if own != none() { own } else { imported };
+    let second = if own != none() {
+        own_next
+    } else {
+        imported_next
+    };
+    if second != none() {
+        ambiguous_variant(inout loader, name, first, second, start, end);
+        return name;
+    }
+    if first == none() {
+        unseen_variant(inout loader, name, head, start, end);
+        return name;
+    }
+    let owner = name_of(inout loader, at64(in loader.variant_enum, w(first)));
+    qualified_variant(inout loader, owner, name)
 }
 
 // `variant_use` for a pattern or a struct literal, whose name is looked up as
@@ -575,7 +632,7 @@ fn bare_variant(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
     }
     let scope = scope_of(in loader, name, start, end, kind_value());
     if scope != none() {
-        return template_variant(inout loader, name, scope);
+        return template_variant(inout loader, name, scope, start, end);
     }
     if loader.names.contains_key(name) || has(in loader.types, name) {
         return none();
@@ -635,7 +692,7 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
     let scope = scope_of(in loader, name, start, end, ns);
     if scope != none() {
         if ns == kind_value() {
-            let variant = template_variant(inout loader, name, scope);
+            let variant = template_variant(inout loader, name, scope, start, end);
             if variant != none() {
                 return variant;
             }

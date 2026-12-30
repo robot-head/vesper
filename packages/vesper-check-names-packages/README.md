@@ -15,7 +15,8 @@ name as the program's first variant of it, so the renamer writes a bare name
 that several enums declare as `Enum::name`: the enum of the module's own that
 declares it, else the built-in (`Option`, `Result`, `Ordering`,
 `RuntimeError`), else the one it imports. Two declared or two imported enums are
-E0113.
+E0113. A name in a sugar template is read from the module that defines the
+sugar.
 
 | File | Contents |
 |---|---|
