@@ -30,11 +30,9 @@ use @vesper/pulse-pool::{
     pool_close_open,
     pool_collect,
     pool_destroy,
-    pool_dispose,
     pool_hold_open,
     pool_live,
     pool_new,
-    pool_now_ns,
     pool_parked,
     pool_prepare,
     pool_seeded,
@@ -44,7 +42,6 @@ use @vesper/pulse-pool::{
     pool_settle,
     pool_spawn,
     pool_spawn_pinned,
-    pool_spawn_stealable,
     pool_spawner,
     pool_thread_context,
     pool_thread_failed,
@@ -82,16 +79,6 @@ const KIND_STUBBORN: u64 = 7;
 const KIND_LATE: u64 = 8;
 /// Writes a byte to the pipe `w6`.
 const KIND_WRITER: u64 = 9;
-const KIND_TIMER: u64 = 10;
-const KIND_JOIN: u64 = 11;
-const KIND_STEALABLE_PARENT: u64 = 12;
-const JOIN_THREADS: u64 = 4;
-const JOIN_PAIRS: u64 = 64;
-const EXIT_JOIN: u64 = 3;
-const TIMER_NS: u64 = 2_000_000;
-const TIMERS: u64 = 64;
-const TIMER_THREADS: u64 = 4;
-const EXIT_TIMER: u64 = 2;
 
 const CANCELLED_WHILE_WAITING_FOR_IO: u8 = 2;
 const CANCELLED_WHILE_RUNNABLE: u8 = 1;
@@ -165,30 +152,6 @@ fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys
         spawner,
     } = turn;
     let tag = wrapping_u8(fiber.w0);
-    if fiber.w5 == KIND_JOIN {
-        if let PoolEvent::PoolStarted = event {
-            return PoolStep::PoolJoin(FiberId { bits: fiber.w1 }, fiber);
-        }
-        if let PoolEvent::PoolJoined(target) = event {
-            if !cancelled && ok && target.bits == fiber.w1 {
-                return PoolStep::PoolComplete(one(tag));
-            }
-        }
-        return PoolStep::PoolFail(one(tag));
-    }
-    if fiber.w5 == KIND_TIMER {
-        if let PoolEvent::PoolStarted = event {
-            let mut next = fiber;
-            next.w2 = pool_now_ns();
-            return PoolStep::PoolSleep(TIMER_NS, next);
-        }
-        if let PoolEvent::PoolTimer = event {
-            if pool_now_ns() -% fiber.w2 >= TIMER_NS {
-                return PoolStep::PoolComplete(one(tag));
-            }
-        }
-        return PoolStep::PoolFail(one(tag));
-    }
     let io = match event {
         PoolEvent::PoolFinishedIo => true,
         _ => false,
@@ -230,15 +193,10 @@ fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys
     if fiber.w5 == KIND_CHILD {
         return PoolStep::PoolComplete(one(tag));
     }
-    if fiber.w5 == KIND_PARENT || fiber.w5 == KIND_STEALABLE_PARENT {
+    if fiber.w5 == KIND_PARENT {
         // Wait here until the child has run on another worker: only the
         // parent is then still live.
-        let child = fiber_of(KIND_CHILD, 1, 0);
-        if fiber.w5 == KIND_STEALABLE_PARENT {
-            let _ = pool_spawn_stealable(spawner, in child);
-        } else {
-            let _ = pool_spawn(spawner, in child);
-        }
+        let _ = pool_spawn(spawner, in fiber_of(KIND_CHILD, 1, 0));
         let owner = Pool { base: fiber.w7 };
         for round in 0..WAIT_YIELDS {
             if pool_live(owner) == 1 {
@@ -503,7 +461,7 @@ fn mock(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]
     if is_closed(spawner) {
         words(inout buf, in "mock closed");
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 fn cancelled_before_running(inout buf: ChunkSeq[u8])
@@ -526,7 +484,7 @@ fn cancelled_before_running(inout buf: ChunkSeq[u8])
     if all {
         line(inout buf, in "cancelled completed ", report.completed.len());
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 fn setup_failure(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
@@ -551,7 +509,7 @@ fn setup_failure(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[
     if reads_own_tag(in again) {
         line(inout buf, in "setup retried ", again.completed.len());
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 fn invalid_workers(workers: u64) -> bool eff [Ffi[PoolSys]] {
@@ -573,7 +531,7 @@ fn typed_errors(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys]] {
     if unknown && invalid_workers(0) && invalid_workers(max_workers() +% 1) {
         words(inout buf, in "errors typed");
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 /// Spawns 150 fibers into the pool its argument names.
@@ -588,22 +546,15 @@ fn burst(argument: usize) -> usize eff [Ffi[PoolSys], Ffi[PulseSys]] {
     argument
 }
 
-const BURST_THREADS: u64 = 3;
-
-fn burst_from(pool: Pool) eff [Ffi[ReplayOs]] {
-    let mut spawners: [u64; BURST_THREADS] = [0; 3];
-    for t in 0..BURST_THREADS {
+fn burst_from(pool: Pool, threads: u64) eff [Ffi[ReplayOs]] {
+    let mut spawners = ChunkSeq::new[u64]();
+    for t in 0..threads {
         let mut thread: u64 = 0;
         if pthread_create(inout thread, NO_ATTRIBUTES, burst, wrapping_usize(pool.base +% t)) == 0 {
-            spawners[t] = thread;
+            spawners.push(thread);
         }
     }
-    for t in 0..BURST_THREADS {
-        if spawners[t] != 0 {
-            let mut result: usize = 0;
-            let _ = pthread_join(spawners[t], inout result);
-        }
-    }
+    join(in spawners.as_slice());
 }
 
 fn drain(pool: Pool) eff [Ffi[PoolSys], Ffi[ReplayOs]] {
@@ -636,11 +587,11 @@ fn idle_pool(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repl
     let threads = start(pool, 4, WORKER_OS, Option::None);
     let _ = pool_wait_started(pool);
     await_parked(pool, 4);
-    burst_from(pool);
+    burst_from(pool, 3);
     drain(pool);
     // Idle again, then a second burst: the same workers pick it up.
     await_parked(pool, 4);
-    burst_from(pool);
+    burst_from(pool, 3);
     pool_close_open(pool);
     join(in threads.as_slice());
     let report = pool_collect(pool);
@@ -649,7 +600,7 @@ fn idle_pool(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repl
         number(inout buf, report.completed.len());
         line(inout buf, in " resumed ", total_resumed(in report));
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 fn fan_out(inout buf: ChunkSeq[u8], file: u64) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
@@ -672,35 +623,24 @@ fn fan_out(inout buf: ChunkSeq[u8], file: u64) eff [Ffi[PoolSys], Ffi[PulseSys],
     if report.failures.is_empty() {
         line(inout buf, in "fanout completed ", report.completed.len());
     }
-    let _ = pool_dispose(pool);
-}
-
-// With the private slot disabled every child is stealable. With it
-// enabled a blocking parent must publish its child explicitly.
-fn stolen_child(lifo: bool) -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
-    let mut config = config_of(2, 0, true);
-    config.lifo_slot = lifo;
-    let pool = match pool_new(config) {
-        Result::Ok(p) => p,
-        Result::Err(_) => return false,
-    };
-    let kind = if lifo {
-        KIND_STEALABLE_PARENT
-    } else {
-        KIND_PARENT
-    };
-    let mut parent = fiber_of(kind, 0, 0);
-    parent.w7 = pool.base;
-    let _ = pool_spawn(pool_spawner(pool), in parent);
-    let report = run(pool, 2, WORKER_OS);
-    let _ = pool_dispose(pool);
-    report.failures.is_empty() && report.completed.len() == 2
+    let _ = pool_destroy(pool);
 }
 
 fn thief(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
-    if stolen_child(false) && stolen_child(true) {
+    let mut config = config_of(2, 0, true);
+    config.lifo_slot = false;
+    let pool = match pool_new(config) {
+        Result::Ok(p) => p,
+        Result::Err(_) => return,
+    };
+    let mut parent = fiber_of(KIND_PARENT, 0, 0);
+    parent.w7 = pool.base;
+    let _ = pool_spawn(pool_spawner(pool), in parent);
+    let report = run(pool, 2, WORKER_OS);
+    if report.failures.is_empty() && report.completed.len() == 2 {
         words(inout buf, in "thief child ran");
     }
+    let _ = pool_destroy(pool);
 }
 
 /// A spawner kept past its worker's retirement still starts children that run.
@@ -747,7 +687,7 @@ fn retired_spawner(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ff
             Option::None => {}
         }
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 /// A run its last worker gave up on accepts nothing more.
@@ -776,7 +716,7 @@ fn retired_pool(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
     if is_closed(pool_spawner(pool)) {
         words(inout buf, in "retired pool closed");
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 /// A spawner kept past a resumption still wakes its worker, parked in a read
@@ -805,7 +745,7 @@ fn kept_spawner(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
     if report.completed.len() == 1 && report.failures.len() == 1 {
         words(inout buf, in "parked worker woken");
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
     let _ = close(ends.reader);
     let _ = close(ends.writer);
 }
@@ -829,7 +769,7 @@ fn contended(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repl
     let report = pool_collect(pool);
     // Every root yields 20 times and every child twice.
     line(inout buf, in "contended resumed ", total_resumed(in report));
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 /// The files every fiber read on `kind`, or nothing when its drivers did not
@@ -850,14 +790,12 @@ fn files_on(file: u64, kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
     } else {
         0
     };
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
     completed
 }
 
 /// Reads of a pipe nobody writes to end only by cancellation, which must reach
 /// workers parked in their drivers.
-const CANCEL_READERS: u64 = 6;
-
 fn cancel_reads_on(kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
     let mut ends = ReplayPipe { reader: 0, writer: 0 };
     if pipe(inout ends) != 0 {
@@ -868,10 +806,10 @@ fn cancel_reads_on(kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repla
         Result::Err(_) => return 0,
     };
     // A driver watches a descriptor once, so every reader gets its own.
-    let mut copies: [i32; CANCEL_READERS] = [0; 6];
-    for t in 0..CANCEL_READERS {
+    let mut copies = ChunkSeq::new[i32]();
+    for t in 0..6 {
         let copy = dup(ends.reader);
-        copies[t] = copy;
+        copies.push(copy);
         let mut reader = fiber_of(KIND_PIPE_READER, t, 0);
         reader.w6 = wrapping_u64(widen_i64(copy));
         let _ = pool_spawn(pool_spawner(pool), in reader);
@@ -883,9 +821,9 @@ fn cancel_reads_on(kind: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[Repla
     } else {
         0
     };
-    let _ = pool_dispose(pool);
-    for i in 0..CANCEL_READERS {
-        let _ = close(copies[i]);
+    let _ = pool_destroy(pool);
+    for i in 0..copies.len() {
+        let _ = close(copies.try_get(i).unwrap_or(0));
     }
     let _ = close(ends.reader);
     let _ = close(ends.writer);
@@ -915,11 +853,11 @@ fn every_driver(inout buf: ChunkSeq[u8], file: u64)
         files = 0;
         cancelled = 0;
     }
-    if driver_starts(DriverKind::IoUring)
-        && (files_on(file, WORKER_URING) != files || cancel_reads_on(WORKER_URING) != cancelled)
-    {
-        files = 0;
-        cancelled = 0;
+    if driver_starts(DriverKind::IoUring) {
+        if files_on(file, WORKER_URING) != files || cancel_reads_on(WORKER_URING) != cancelled {
+            files = 0;
+            cancelled = 0;
+        }
     }
     line(inout buf, in "files completed ", files);
     line(inout buf, in "cancel-reads completed ", cancelled);
@@ -947,7 +885,7 @@ fn pinned_cores(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[R
     if report.completed.len() == 32 {
         line(inout buf, in "pinned cores ", pinned);
     }
-    let _ = pool_dispose(pool);
+    let _ = pool_destroy(pool);
 }
 
 /// A memory file holding `FILE_BYTES` bytes of the repeating pattern.
@@ -962,60 +900,8 @@ fn pattern_file() -> i32 eff [Ffi[ReplayOs]] {
     file
 }
 
-fn timers() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
-    let Result::Ok(pool) = pool_new(config_of(TIMER_THREADS, 0, true)) else {
-        return false;
-    };
-    for i in 0..TIMERS {
-        let _ = pool_spawn(pool_spawner(pool), in fiber_of(KIND_TIMER, i, 0));
-    }
-    let report = run(pool, TIMER_THREADS, WORKER_OS);
-    let _ = pool_dispose(pool);
-    report.completed.len() == TIMERS
-        && report.failures.is_empty()
-        && report.stranded.is_empty()
-        && report.abandoned == 0
-}
-
-// Portable and pinned waiters race the completion of one timer. Every
-// waiting fiber must resume once with the same target, even if the timer
-// completes before that worker gets around to registering its wait.
-fn joins() -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
-    let Result::Ok(pool) = pool_new(config_of(JOIN_THREADS, 0, true)) else {
-        return false;
-    };
-    let spawner = pool_spawner(pool);
-    let Result::Ok(child) = pool_spawn_pinned(spawner, 0, in fiber_of(KIND_TIMER, 0, 0)) else {
-        let _ = pool_dispose(pool);
-        return false;
-    };
-    for i in 0..JOIN_PAIRS {
-        let waiter = fiber_of(KIND_JOIN, i, child.bits);
-        let _ = pool_spawn(spawner, in waiter);
-        let _ = pool_spawn_pinned(spawner, i % JOIN_THREADS, in waiter);
-    }
-    let report = run(pool, JOIN_THREADS, WORKER_OS);
-    let _ = pool_destroy(pool);
-    let closed = is_closed(spawner);
-    let _ = pool_dispose(pool);
-    let expected = 1 +% JOIN_PAIRS +% JOIN_PAIRS;
-    closed
-        && report.outcome == PoolOutcome::PoolRan
-        && report.completed.len() == expected
-        && total_resumed(in report) == expected +% expected
-        && report.failures.is_empty()
-        && report.stranded.is_empty()
-        && report.abandoned == 0
-}
-
 /// 0 when every scenario holds.
 pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
-    if !joins() {
-        return EXIT_JOIN;
-    }
-    if !timers() {
-        return EXIT_TIMER;
-    }
     let file = wrapping_u64(widen_i64(pattern_file()));
     let mut buf = ChunkSeq::new[u8]();
     mock(inout buf);

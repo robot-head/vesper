@@ -10,7 +10,7 @@
 // function's declaration is the one written in the source (the Rust world
 // keeps it as parsed); its actions are the
 // instructions of its lowered body, as `program_facts` reads them.
-use @vesper/ast::{Ast, Lit, arg_at, expr_at, list_at, list_len, lit_at, none, type_at};
+use @vesper/ast::{Ast, Lit, expr_at, list_at, list_len, lit_at, none, type_at};
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     FnNode,
@@ -31,10 +31,6 @@ use @vesper/check-core-typing::exprs::{Ck, fn_index, is_ambient_alloc, may_grow_
 use @vesper/check-core-typing::vectors::is_vector_operation;
 use @vesper/check-data::names::{
     Names,
-    PULSE_CHILD,
-    PULSE_NURSERY,
-    PULSE_SCHEDULER,
-    PULSE_WITH_SCOPE,
     REGION_OPERATIONS,
     function_region_lookup,
     region_identity_lookup,
@@ -58,16 +54,7 @@ use @vesper/check-data::world::{
     sort_span_rows,
 };
 use @vesper/place-ir::{FnRow, Op, Pat, Program};
-use @vesper/place-ir-lower::ast::{
-    CALL_ARG_VALUE_OFFSET,
-    CLOSURE_ROW_OFFSET,
-    Ex,
-    X_CALL as IR_CALL,
-    X_CLOSURE as IR_CLOSURE,
-    X_FIELD as IR_FIELD,
-    X_HANDLE as IR_HANDLE,
-    X_NAME as IR_NAME,
-};
+use @vesper/place-ir-lower::ast::{X_CALL as IR_CALL, X_FIELD as IR_FIELD};
 use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, nested_spelling};
 use @vesper/place-ir::codes::Tag;
 use @vesper/place-ir::vector::{Scalable, elem_width, lane_op, slice_op};
@@ -1003,7 +990,6 @@ struct Facts {
     guards: ChunkSeq[IsaGuard],
     // The calls that lend a sequence element exclusively (`mut_element_views`).
     mut_views: ChunkSeq[SpanRow],
-    callbacks: ChunkSeq[SpanRow],
     acts: Out,
     opaque: ChunkSeq[u8],
     path_at: ChunkSeq[u64],
@@ -1586,174 +1572,6 @@ fn put_call_effects(inout f: Facts, in l: L, row_id: u32) -> bool {
     true
 }
 
-// The native tree inlines a lending nursery and specializes with_scope.
-// Neither the inlined body nor the specialization's closed row records
-// every Scope that the caller supplies. Recover those uses from the
-// checked callback, before solving the caller's effect row.
-fn row_requests_scope(in l: L, id: u32, scope: u32, result: u32) -> bool {
-    let row = l.ctx.types.row(id);
-    for i in 0..w(row.n) {
-        let effect = l.ctx.types.effect_at(w(row.a) +% i);
-        if effect.name == scope && effect.label == 0 {
-            if effect.n == 0 && result == NONE32 {
-                return true;
-            }
-            if effect.n == 1 && l.ctx.types.effect_arg(effect, 0) == result {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-// Use the resolved source call even when Pulse::scope is inlined. A
-// closure merely constructed inside a callback need never run there.
-fn pulse_callbacks(in a: Ast) -> ChunkSeq[SpanRow] {
-    let mut callbacks = ChunkSeq::new[SpanRow]();
-    if a.names.lookup(in PULSE_SCHEDULER).is_none() {
-        return callbacks;
-    }
-    for i in 0..a.exprs.len() {
-        let call = expr_at(in a, n32(i));
-        if call.kind != X_CALL || list_len(in a, call.c) != 1 {
-            continue;
-        }
-        let callee = expr_at(in a, call.a);
-        if callee.kind != X_NAME {
-            continue;
-        }
-        let name = name_text(in a, callee.a);
-        if name.as_bytes().eq(in PULSE_NURSERY.as_bytes())
-            || name.as_bytes().eq(in PULSE_WITH_SCOPE.as_bytes())
-        {
-            let arg = arg_at(in a, list_at(in a, call.c, 0));
-            let literal = expr_at(in a, arg.expr);
-            callbacks.push(SpanRow { start: w(literal.start), end: w(literal.end), ty: 0 });
-        }
-    }
-    sort_span_rows(inout callbacks);
-    callbacks
-}
-
-copy struct ScopeRegion {
-    start: u64,
-    end: u64,
-    forwards: bool,
-}
-
-fn forwards_scope(in l: L, in f: Facts, body: Ex, scope: u32, result: u32) -> bool {
-    let mut regions = ChunkSeq::new[ScopeRegion]();
-    let mut requests = ChunkSeq::new[Ex]();
-    for e in l.ast.exs.as_slice() {
-        if e.s0 < body.s0 || e.s1 > body.s1 {
-            continue;
-        }
-        if e.kind == IR_HANDLE {
-            let h = l.ast.handler(e.a);
-            if h.eff_name == scope
-                && h.label == 0
-                && (result == NONE32
-                    || (h.arg_ty_count == 1 && n32(l.ast.x(h.arg_ty_start)) == result))
-            {
-                let handled = l.ast.ex(h.body);
-                regions.push(ScopeRegion { start: handled.s0, end: handled.s1, forwards: false });
-            }
-            continue;
-        }
-        if e.kind == IR_CLOSURE {
-            let forwards = find_span(
-                in f.callbacks,
-                lint_offset(e.s0, f.modules),
-                lint_offset(e.s1, f.modules),
-            )
-                < f.callbacks.len();
-            regions.push(ScopeRegion { start: e.s0, end: e.s1, forwards });
-            let written = n32(l.ast.x(e.x +% CLOSURE_ROW_OFFSET));
-            if forwards && row_requests_scope(in l, written, scope, result) {
-                requests.push(e);
-            }
-            continue;
-        }
-        if e.kind != IR_CALL {
-            continue;
-        }
-        let callee = l.ast.ex(e.a);
-        if callee.kind != IR_NAME {
-            continue;
-        }
-        let name = n32(callee.a);
-        let target = l.ast.fn_index(name);
-        if e.n == 1 && target != NONE64 && l.ctx.names.is_instance(name, in PULSE_WITH_SCOPE) {
-            let arg = l.ast.ex(l.ast.x(e.b +% CALL_ARG_VALUE_OFFSET));
-            let function = l.ast.function(target);
-            let param = l.ctx.types.node(l.ast.param(function.param_start).ty);
-            if result == NONE32 || row_requests_scope(in l, param.r2, scope, result) {
-                regions.push(ScopeRegion { start: arg.s0, end: arg.s1, forwards: false });
-            }
-        } else if e.m == 1 && l.ctx.names.spells(name, in PULSE_CHILD.as_bytes()) {
-            if n32(l.ast.x(e.c)) == result {
-                requests.push(e);
-            }
-        } else if target == NONE64 {
-            // A local task can close over the forwarded instance. Count
-            // the effect at its call site, outside its latent body.
-            let ty = l.ctx.world.expr_type(callee.s0, callee.s1);
-            let task = l.ctx.types.node(ty);
-            if task.kind == TyKind::Fn && row_requests_scope(in l, task.r2, scope, result) {
-                requests.push(e);
-            }
-        } else if row_requests_scope(in l, declared_row(in l, target), scope, result) {
-            requests.push(e);
-        }
-    }
-    for request in requests.as_slice() {
-        let mut forwarded = false;
-        for region in regions.as_slice() {
-            if request.s0 >= region.start && request.s1 <= region.end {
-                forwarded = region.forwards;
-                if !forwarded {
-                    break;
-                }
-            }
-        }
-        if forwarded {
-            return true;
-        }
-    }
-    false
-}
-
-fn put_forwarded_scopes(inout f: Facts, in l: L) -> bool {
-    let declared = l.ctx.types.node(f.declared);
-    if f.callbacks.is_empty() || declared.kind != TyKind::Row {
-        return true;
-    }
-    let row = l.ctx.types.row(declared.r2);
-    for i in 0..w(row.n) {
-        let index = w(row.a) +% i;
-        let effect = l.ctx.types.effect_at(index);
-        if effect.label != 0 || !l.ctx.names.spells(effect.name, in PULSE_SCHEDULER.as_bytes()) {
-            continue;
-        }
-        let owner = l.ast.fn_index(f.owner);
-        if owner == NONE64 {
-            continue;
-        }
-        let body = l.ast.ex(l.ast.function(owner).body);
-        let result = if effect.n == 0 {
-            NONE32
-        } else {
-            l.ctx.types.effect_arg(effect, 0)
-        };
-        if forwards_scope(in l, in f, body, effect.name, result)
-            && !put_checked_effect(inout f, in l, index)
-        {
-            return false;
-        }
-    }
-    true
-}
-
 // Fixed-vector lowering has already checked its ISA requirement. Retain
 // the declared witnesses, including stronger grades that cover a smaller
 // vector width. The lowered op does not record which witness discharged
@@ -1965,9 +1783,6 @@ fn put_actions(
         f.acts.words.push(0);
     }
     let first = f.actions;
-    if depth == 0 && f.compiler && !f.tool_facts && !put_forwarded_scopes(inout f, in l) {
-        return false;
-    }
     // Ambient allocation is not a normal effect operation in Place IR.
     // Charge the explicit row once, including growth in local callees.
     if depth == 0 && !f.tool_facts && f.heap_growth && effects != none() {
@@ -3069,7 +2884,6 @@ fn encode_indexed(
         scopes: ChunkSeq::new[HandlerScope](),
         guards: isa_guards(in a),
         mut_views: mut_element_views(in w.l, w.modules),
-        callbacks: pulse_callbacks(in a),
         acts: Out { words: ChunkSeq::new[u64](), blob: ChunkSeq::new[u8](), too_deep: false },
         opaque: ChunkSeq::new[u8](),
         path_at: ChunkSeq::new[u64](),

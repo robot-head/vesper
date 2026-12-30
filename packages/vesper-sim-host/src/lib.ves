@@ -78,29 +78,20 @@ use @vesper/run::{
     WRITE_NOT_MUTABLE,
     WRITE_NO_PLACE,
     bool_val,
-    exchange_task_store,
     float_value,
     foreign_message,
     int_val,
     make_data,
     make_tuple,
     name_of,
-    prepare_child,
     push_argument,
-    put_fiber_request,
     put_request,
     put_result,
-    receiver_ready,
-    receiver_wait,
-    resume_fiber_operation,
     resume_operation,
-    simulate_nurseries,
-    take_child_result,
     task_begin,
     task_continue,
     task_start,
     text_value,
-    uses_task_store,
     write_argument,
 };
 use @vesper/run-input::lowered_source_bytes;
@@ -136,7 +127,6 @@ const MEMBER_INSTANCES: Str = "instances";
 const MEMBER_TAIL: Str = "tail";
 const MEMBER_NAME: Str = "name";
 const MEMBER_LINEAR: Str = "linear";
-pub const CANCEL_EFFECT: Str = "Cancel";
 const MEMBER_PARAMS: Str = "params";
 
 // The tags of the value wire form (`value_json`).
@@ -223,62 +213,32 @@ pub enum SimStep {
     SimDeclined,
 }
 
-// A fresh child has not run yet. Only a suspended machine accepts a
-// wire reply. A returned package child holds the result for its parent.
-copy enum Phase {
-    Prepared,
-    Suspended,
-    Returned,
-}
-
-struct Machine {
-    input: u64,
-    parent: Option[u64],
-    storage: Option[u64],
-    phase: Phase,
-    state: M,
-}
-
-fn waiting(in machine: Machine) -> bool {
-    match machine.phase {
-        Phase::Suspended => true,
-        _ => false,
-    }
-}
-
 // The host's state: whether a program is loaded (`Host::world`), its source
 // and facts, and each task's machine, held at its pending external operation
 // (`Host::machines`).
 pub struct SimHost {
     loaded: bool,
-    checkpoints: bool,
     source: String,
     // Whether the program includes the functions of its `test { }` blocks.
     tests: bool,
-    // Immutable once loaded. Every schedule starts the same entries.
-    facts: Doc,
+    facts: ChunkSeq[u8],
     // The evaluator input of each entry already begun, by its key (the entry,
     // the fuel and the optimization mode): lowering the program is the cost
     // of a begin, and a machine only reads its input.
     input_keys: ChunkSeq[ChunkSeq[u8]],
     inputs: ChunkSeq[ChunkSeq[u8]],
-    // A package entry comes prechecked and lowered. Its concrete row is
-    // indexed alongside its input and cannot be changed by a replay.
-    package_effects: ChunkSeq[ChunkSeq[u8]],
-    machines: FlatTable[u64, Machine],
+    machines: FlatTable[u64, M],
 }
 
 pub fn sim_host_new() -> SimHost {
     SimHost {
         loaded: false,
-        checkpoints: false,
         source: String::new(),
         tests: false,
-        facts: parse(in "null".as_bytes()),
+        facts: ChunkSeq::new[u8](),
         input_keys: ChunkSeq::new[ChunkSeq[u8]](),
         inputs: ChunkSeq::new[ChunkSeq[u8]](),
-        package_effects: ChunkSeq::new[ChunkSeq[u8]](),
-        machines: flat_table_new[u64, Machine](),
+        machines: flat_table_new[u64, M](),
     }
 }
 
@@ -758,7 +718,7 @@ fn load_request(
                 put_text(inout r#out, LOADED_TEST_BLOCKS);
             }
             r#out.push(CLOSE_BRACE);
-            host.facts = parse(in facts.as_slice());
+            host.facts = facts;
             SimStep::SimReply(r#out)
         },
         Option::None => SimStep::SimDeclined,
@@ -851,270 +811,40 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
 
 // ---------------------------------------------------------- task machines
 
-// Each family has one owner for its arena. The scheduler dispatches
-// exactly one activation at a time. Take the arena on entry and return
-// it before making any other member runnable, including on failure.
-fn exchange(
-    inout machines: FlatTable[u64, Machine],
-    inout task.{
-        input,
-        state.heap,
-        state.kid_names,
-        state.kids,
-        state.lit_strs,
-        state.region_buffers,
-        state.seq_items,
-        state.seqs,
-        state.slices,
-        state.str_bytes,
-        state.strs,
-        state.wides,
-        storage
-    }: Machine,
-) -> bool {
-    guard let Option::Some(root) = task.storage else {
-        return true;
-    };
-    let position = machines.position(root);
-    match machines.vals.try_get_mut(position) {
-        Option::Some(parent) => {
-            let compatible = parent.input == task.input && parent.storage.is_none();
-            if compatible {
-                exchange_task_store(inout task.state, inout parent.state);
-            }
-            compatible
-        },
-        Option::None => false,
-    }
-}
-
-pub fn shared_activation(in host: SimHost, id: u64) -> bool {
-    match host.machines.vals.try_get(host.machines.position(id)) {
-        Option::Some(task) => task.storage.is_some(),
-        Option::None => false,
-    }
-}
-
-pub fn channel_wait(in host: SimHost, id: u64) -> u64 {
-    match host.machines.vals.try_get(host.machines.position(id)) {
-        Option::Some(task) => receiver_wait(in task.state),
-        Option::None => 0,
-    }
-}
-
-pub fn channel_ready(in host: SimHost, id: u64, slot: u64) -> bool {
-    let root = match host.machines.vals.try_get(host.machines.position(id)) {
-        Option::Some(task) => task.storage.unwrap_or(id),
-        Option::None => return false,
-    };
-    match host.machines.vals.try_get(host.machines.position(root)) {
-        Option::Some(task) => receiver_ready(in task.state, slot),
-        Option::None => false,
-    }
-}
-
 // The reply of an execution that stopped with `status`, keeping a machine
-// at a pending operation or a result that awaits its parent.
-fn execution(
-    inout host.{checkpoints, machines}: SimHost,
-    id: u64,
-    sink stopped: Machine,
-    status: u64,
-) -> SimStep {
-    let mut machine = stopped;
-    if status == STOP_DECLINED || status == STOP_ERROR {
-        let _ = exchange(inout host.machines, inout machine);
-        if status == STOP_DECLINED {
-            return SimStep::SimDeclined;
-        }
-        let message = foreign_message(in machine.state);
+// that stopped at an operation under `id` (`Host::execution`).
+fn execution(inout host.{machines}: SimHost, id: u64, sink machine: M, status: u64) -> SimStep {
+    if status == STOP_DECLINED {
+        return SimStep::SimDeclined;
+    }
+    if status == STOP_ERROR {
+        let message = foreign_message(in machine);
         return SimStep::SimReply(error_reply(in message.as_slice()));
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let keep = status != STOP_DONE || machine.parent.is_some();
     if status == STOP_DONE {
         put_text(inout r#out, "{\"complete\":");
-        if machine.parent.is_some() {
-            machine.phase = Phase::Returned;
-            put_text(inout r#out, "null");
-        } else {
-            put_result(in machine.state, inout r#out);
-        }
+        put_result(in machine, inout r#out);
     } else {
         put_text(inout r#out, "{\"suspended\":");
-        if host.checkpoints {
-            put_fiber_request(in machine.state, inout r#out);
-        } else {
-            put_request(in machine.state, inout r#out);
-        }
-        machine.phase = Phase::Suspended;
-    }
-    if !exchange(inout host.machines, inout machine) {
-        return SimStep::SimDeclined;
-    }
-    if keep {
+        put_request(in machine, inout r#out);
         let _ = host.machines.insert(id, sink machine);
     }
     r#out.push(CLOSE_BRACE);
     SimStep::SimReply(r#out)
 }
 
-// A source fiber owns its own activation. Reopen exactly the program
-// used by the stopped parent, including its optimization mode and fuel.
-// The ordinary line protocol never accepts or reconstructs a closure.
-pub fn fork_child(
-    inout host.{checkpoints, inputs, machines, package_effects}: SimHost,
-    parent: u64,
-    id: u64,
-) -> bool {
-    if !host.checkpoints || host.machines.contains_key(id) {
-        return false;
-    }
-    guard let Option::Some(owner) = host.machines.remove(parent) else {
-        return false;
-    };
-    let mut caller = owner;
-    let input = caller.input;
-    let mut created = false;
-    if waiting(in caller) && exchange(inout host.machines, inout caller) {
-        if let Option::Some(bytes) = host.inputs.try_get(input) {
-            let mut child = task_begin(in bytes.as_slice(), in "".as_bytes());
-            if prepare_child(inout child, inout caller.state) {
-                let owner_id = if input < host.package_effects.len() {
-                    Option::Some(parent)
-                } else {
-                    Option::None
-                };
-                let activation = Machine {
-                    input,
-                    parent: owner_id,
-                    storage: if uses_task_store(in child) {
-                        Option::Some(caller.storage.unwrap_or(parent))
-                    } else {
-                        Option::None
-                    },
-                    phase: Phase::Prepared,
-                    state: child,
-                };
-                let _ = host.machines.insert(id, sink activation);
-                created = true;
-            }
-        }
-        if !exchange(inout host.machines, inout caller) {
-            return false;
-        }
-    }
-    let _ = host.machines.insert(parent, sink caller);
-    created
-}
-
-pub fn start_child(inout host.{checkpoints, machines}: SimHost, id: u64) -> SimStep {
-    if !host.checkpoints {
-        return SimStep::SimDeclined;
-    }
-    let mut child = match host.machines.remove(id) {
-        Option::Some(value) => value,
-        Option::None => return SimStep::SimDeclined,
-    };
-    guard let Phase::Prepared = child.phase else {
-        let _ = host.machines.insert(id, sink child);
-        return SimStep::SimDeclined;
-    };
-    if !exchange(inout host.machines, inout child) {
-        return SimStep::SimDeclined;
-    }
-    let status = task_continue(inout child.state);
-    execution(inout host, id, sink child, status)
-}
-
-// A checked package returns its copy value in-process. Never encode it
-// as a wire value, which would discard type information. Both handles
-// are consumed even on an invalid transition.
-pub fn join_child(
-    inout host.{checkpoints, machines}: SimHost,
-    id: u64,
-    child: u64,
-    index: u64,
-) -> SimStep {
-    let caller = host.machines.remove(id);
-    let callee = host.machines.remove(child);
-    guard let Option::Some(owner) = caller else {
-        return SimStep::SimDeclined;
-    };
-    guard let Option::Some(result) = callee else {
-        return SimStep::SimDeclined;
-    };
-    if !host.checkpoints
-        || result.parent != Option::Some(id)
-        || owner.input != result.input
-        || !waiting(in owner)
-    {
-        return SimStep::SimDeclined;
-    }
-    guard let Phase::Returned = result.phase else {
-        return SimStep::SimDeclined;
-    };
-    let mut task = owner;
-    if !exchange(inout host.machines, inout task) {
-        return SimStep::SimDeclined;
-    }
-    guard let Option::Some(value) = take_child_result(
-        inout task.state,
-        in result.state,
-        index,
-    ) else {
-        let _ = exchange(inout host.machines, inout task);
-        return SimStep::SimDeclined;
-    };
-    resume_operation(inout task.state, value);
-    let status = task_continue(inout task.state);
-    execution(inout host, id, sink task, status)
-}
-
-// Only the source-fiber driver validates Cancel::check and can retire its
-// continuation instead of resuming it. Ordinary replay remains linear.
-pub fn fiber_host_new() -> SimHost {
-    let mut host = sim_host_new();
-    host.checkpoints = true;
-    host
-}
-
-/// Cache the checked input of one zero-argument package entry for the
-/// local scheduler. Only the package loader calls this. The line protocol
-/// continues to require checked source.
-pub fn cache_fiber_entry(
-    inout host.{input_keys, inputs, loaded, package_effects}: SimHost,
-    in entry: Slice[u8],
-    fuel: u64,
-    sink effects: ChunkSeq[u8],
-    sink input: ChunkSeq[u8],
-) {
-    let mut key = ChunkSeq::new[u8]();
-    input_key(inout key, in entry, fuel, true);
-    host.input_keys.push(sink key);
-    host.inputs.push(sink input);
-    host.package_effects.push(sink effects);
-    host.loaded = true;
-}
-
-// The search may reclaim the arena of completed schedules only between
-// runs. The cached program inputs live below the arena's base. Discard
-// the empty table as well, since its backing storage may have grown.
-pub fn release_fiber_table(inout host.{machines}: SimHost) {
-    host.machines = flat_table_new[u64, Machine]();
-}
-
 // The effect names of `entry`'s row, separated by byte 0, or the error
 // `begin_external` gives for the entry (None, with the reply in `step`).
 // A world or row the facts cannot judge declines.
 fn entry_effects(
-    in facts: Doc,
-    checkpoints: bool,
+    in host: SimHost,
     in entry: Slice[u8],
     argument_count: u64,
     inout effects: ChunkSeq[u8],
     inout step: SimStep,
 ) -> bool {
+    let facts = parse(in host.facts.as_slice());
     let functions = field(in facts, root(in facts), MEMBER_FUNCTIONS);
     let mut found = NONE;
     for i in 0..entries(in facts, functions) {
@@ -1145,8 +875,7 @@ fn entry_effects(
             step = SimStep::SimDeclined;
             return false;
         }
-        let checkpoint = checkpoints && str_is(in facts, name, in CANCEL_EFFECT.as_bytes());
-        if !checkpoint && !is_true(in facts, field(in facts, decl, MEMBER_LINEAR)) {
+        if !is_true(in facts, field(in facts, decl, MEMBER_LINEAR)) {
             step = error_text(MSG_ONE_SHOT);
             return false;
         }
@@ -1176,12 +905,21 @@ fn input_key(inout key: ChunkSeq[u8], in entry: Slice[u8], fuel: u64, optimize: 
 }
 
 // The input of `key`, when an earlier begin built it.
-fn cached_input(in host: SimHost, in key: Slice[u8]) -> Option[u64] {
+fn cached_input(in host: SimHost, in key: Slice[u8]) -> Option[ChunkSeq[u8]] {
     for i in 0..host.input_keys.len() {
-        if let Option::Some(kept) = host.input_keys.try_get(i) {
-            if same_bytes(in kept.as_slice(), in key) {
-                return Option::Some(i);
-            }
+        let hit = match host.input_keys.try_get(i) {
+            Option::Some(kept) => same_bytes(in kept.as_slice(), in key),
+            Option::None => false,
+        };
+        if hit {
+            return match host.inputs.try_get(i) {
+                Option::Some(kept) => {
+                    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                    copy.extend(in kept.as_slice());
+                    Option::Some(copy)
+                },
+                Option::None => Option::None,
+            };
         }
     }
     Option::None
@@ -1224,23 +962,8 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
     let _ = host.machines.remove(id);
     let mut effects: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut refusal = SimStep::SimDeclined;
-    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    input_key(inout key, in entry.as_slice(), fuel, optimize);
-    let cached = cached_input(in host, in key.as_slice());
-    if !host.package_effects.is_empty() {
-        guard let Option::Some(index) = cached else {
-            return error_text(MSG_MISSING_ENTRY);
-        };
-        if items(in doc, arguments) != 0 {
-            return SimStep::SimDeclined;
-        }
-        match host.package_effects.try_get(index) {
-            Option::Some(row) => effects.extend(in row.as_slice()),
-            Option::None => return SimStep::SimDeclined,
-        }
-    } else if !entry_effects(
-        in host.facts,
-        host.checkpoints,
+    if !entry_effects(
+        in host,
         in entry.as_slice(),
         items(in doc, arguments),
         inout effects,
@@ -1251,7 +974,9 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
     guard let Option::Some(name) = String::from_utf8(in entry.as_slice()) else {
         return SimStep::SimDeclined;
     };
-    let input = match cached {
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    input_key(inout key, in entry.as_slice(), fuel, optimize);
+    let input = match cached_input(in host, in key.as_slice()) {
         Option::Some(input) => input,
         Option::None => {
             let mut atomic = false;
@@ -1276,34 +1001,22 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
             ) else {
                 return SimStep::SimDeclined;
             };
-            let index = host.inputs.len();
+            let mut kept: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            kept.extend(in built.as_slice());
             host.input_keys.push(sink key);
-            host.inputs.push(sink built);
-            index
+            host.inputs.push(sink kept);
+            built
         },
     };
-    let mut machine = match host.inputs.try_get(input) {
-        Option::Some(bytes) => task_begin(in bytes.as_slice(), in effects.as_slice()),
-        Option::None => return SimStep::SimDeclined,
-    };
+    let mut machine = task_begin(in input.as_slice(), in effects.as_slice());
     for i in 0..items(in doc, arguments) {
         match wire_val(inout machine, in doc, item(in doc, arguments, i)) {
             Option::Some(value) => push_argument(inout machine, value),
             Option::None => return SimStep::SimDeclined,
         }
     }
-    if host.checkpoints && !host.package_effects.is_empty() {
-        simulate_nurseries(inout machine);
-    }
     let status = task_start(inout machine);
-    let root = Machine {
-        input,
-        parent: Option::None,
-        storage: Option::None,
-        phase: Phase::Prepared,
-        state: machine,
-    };
-    execution(inout host, id, sink root, status)
+    execution(inout host, id, sink machine, status)
 }
 
 // `Host::write`: a write to an `inout` argument of the machine's pending
@@ -1327,16 +1040,9 @@ fn write(inout host.{machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
         Option::Some(machine) => machine,
         Option::None => return error_text(MSG_NO_WRITE_MACHINE),
     };
-    if !waiting(in machine) {
-        let _ = host.machines.insert(id, sink machine);
-        return error_text(MSG_NO_WRITE_MACHINE);
-    }
-    if !exchange(inout host.machines, inout machine) {
-        return SimStep::SimDeclined;
-    }
-    let reply = match wire_val(inout machine.state, in doc, node) {
+    let reply = match wire_val(inout machine, in doc, node) {
         Option::Some(value) => {
-            let status = write_argument(inout machine.state, index, value);
+            let status = write_argument(inout machine, index, value);
             if status == WRITE_NOT_MUTABLE {
                 error_text(MSG_NOT_MUTABLE)
             } else if status == WRITE_NO_PLACE {
@@ -1349,15 +1055,12 @@ fn write(inout host.{machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
         },
         Option::None => SimStep::SimDeclined,
     };
-    if !exchange(inout host.machines, inout machine) {
-        return SimStep::SimDeclined;
-    }
     let _ = host.machines.insert(id, sink machine);
     reply
 }
 
 // `Host::resume`.
-fn resume(inout host.{checkpoints, machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
+fn resume(inout host.{machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
     guard let Option::Some(id) = u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) else {
         return error_text(MSG_RESUME_MACHINE);
     };
@@ -1370,27 +1073,11 @@ fn resume(inout host.{checkpoints, machines}: SimHost, in doc: Doc, body: u64) -
         Option::Some(machine) => machine,
         Option::None => return error_text(MSG_NO_RESUME_MACHINE),
     };
-    if !waiting(in machine) {
-        let _ = host.machines.insert(id, sink machine);
-        return error_text(MSG_NO_RESUME_MACHINE);
+    match wire_val(inout machine, in doc, node) {
+        Option::Some(value) => resume_operation(inout machine, value),
+        Option::None => return SimStep::SimDeclined,
     }
-    if !exchange(inout host.machines, inout machine) {
-        return SimStep::SimDeclined;
-    }
-    match wire_val(inout machine.state, in doc, node) {
-        Option::Some(value) => {
-            if host.checkpoints {
-                resume_fiber_operation(inout machine.state, value);
-            } else {
-                resume_operation(inout machine.state, value);
-            }
-        },
-        Option::None => {
-            let _ = exchange(inout host.machines, inout machine);
-            return SimStep::SimDeclined;
-        },
-    }
-    let status = task_continue(inout machine.state);
+    let status = task_continue(inout machine);
     execution(inout host, id, sink machine, status)
 }
 

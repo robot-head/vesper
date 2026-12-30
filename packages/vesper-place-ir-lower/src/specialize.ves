@@ -140,9 +140,6 @@ copy struct Visit {
 struct Target {
     literal: u64,
     ty: u32,
-    // The concrete row of a callback whose sole row variable disappears
-    // with the callback argument. NONE32 leaves the declared row intact.
-    closed_row: u32,
     // The lifted body's symbol.
     lifted: u32,
     captures: ChunkSeq[Capture],
@@ -835,7 +832,6 @@ pub fn lift_copied_closure(
     let target = Target {
         literal,
         ty,
-        closed_row: NONE32,
         lifted,
         captures: passed,
         made: ChunkSeq::new[Made](),
@@ -1084,7 +1080,6 @@ fn specialized(inout l: L, fi: u64, k: u64, inout target: Target) -> u32 {
                         Pm {
                             name: capture.passed,
                             pass: capture.pass,
-                            lent_inout: false,
                             proj_start: 0,
                             proj_count: 0,
                             ty: capture.ty,
@@ -1098,10 +1093,6 @@ fn specialized(inout l: L, fi: u64, k: u64, inout target: Target) -> u32 {
         }
     }
     let mut copy = f;
-    if target.closed_row != NONE32 {
-        copy.effects = target.closed_row;
-        copy.generic_count = f.generic_count -% 1;
-    }
     copy.key = name;
     copy.name = name;
     copy.body = body;
@@ -1742,7 +1733,6 @@ pub fn capture_param(in l: L, capture: Capture, name: u32) -> Pm {
     Pm {
         name,
         pass: capture.pass,
-        lent_inout: false,
         proj_start: 0,
         proj_count: 0,
         ty: capture.ty,
@@ -1765,7 +1755,6 @@ fn lift(inout a: Ast, in types: Types, in target: Target, from: FnR) {
                     Pm {
                         name: capture.name,
                         pass: capture.pass,
-                        lent_inout: false,
                         proj_start: 0,
                         proj_count: 0,
                         ty: capture.ty,
@@ -1805,11 +1794,7 @@ fn lift(inout a: Ast, in types: Types, in target: Target, from: FnR) {
     lifted.param_start = param_start;
     lifted.param_count = params.len();
     lifted.result = node.r;
-    lifted.effects = if target.closed_row == NONE32 {
-        node.r2
-    } else {
-        target.closed_row
-    };
+    lifted.effects = node.r2;
     lifted.owner = target.lifted;
     lifted.ext_count = 0;
     a.register_function(lifted);
@@ -2181,7 +2166,6 @@ fn specialize_named(inout l: L, id: u64, k: u64, named: u32, in locals: ChunkSeq
         let mut target = Target {
             literal: NONE64,
             ty: NONE32,
-            closed_row: NONE32,
             lifted: named,
             captures: ChunkSeq::new[Capture](),
             made: ChunkSeq::new[Made](),
@@ -2343,7 +2327,6 @@ fn pass_on(
     let mut target = Target {
         literal: value,
         ty,
-        closed_row: NONE32,
         lifted: lifted_name(inout l, literal),
         captures,
         made: ChunkSeq::new[Made](),
@@ -2524,7 +2507,6 @@ fn specialize_argument(
     let mut target = Target {
         literal: value,
         ty,
-        closed_row: NONE32,
         lifted: lifted_sym,
         captures,
         made: ChunkSeq::new[Made](),
@@ -2557,37 +2539,11 @@ fn specialize_argument(
         return;
     }
     let row = l.ctx.types.node(ty).r2;
-    if !forwards {
+    if !row_within(in l, row, f.effects) {
         return;
     }
-    if !row_within(in l, row, f.effects) {
-        // At a direct call in a pure function, a lone forwarded row in
-        // both the callback and its callee is empty. Removing the function
-        // parameter removes its only inference site. Close the final row
-        // parameter on both the lifted body and the copy. A local handler,
-        // a forwarded call or another source of that row needs inference.
-        let inner = l.ctx.types.row(row);
-        let outer = l.ctx.types.row(f.effects);
-        let ambient = l.ctx.types.row(from.effects);
-        if inner.tail == 0
-            || inner.n != 0
-            || inner.tail != outer.tail
-            || outer.n != 0
-            || ambient.n != 0
-            || ambient.tail != 0
-            || seen.len() != 1
-            || f.param_count != 1
-            || f.generic_count == 0
-            || node.m != 0
-            || !same_handlers(in l, from, from.body, id, false)
-        {
-            return;
-        }
-        let last = l.ast.generic(add(f.generic_start, f.generic_count -% 1));
-        if !last.is_row || last.name != inner.tail -% 1 {
-            return;
-        }
-        target.closed_row = from.effects;
+    if !forwards {
+        return;
     }
     lift(inout l.ast, in l.ctx.types, in target, from);
     let copied = specialized(inout l, callee, k, inout target);
@@ -3508,7 +3464,6 @@ fn lift_called_closure(inout l: L, from: FnR, closure: NamedClosure, in locals: 
     let target = Target {
         literal: closure.literal,
         ty,
-        closed_row: NONE32,
         lifted: lifted_name(inout l, literal),
         captures,
         made: ChunkSeq::new[Made](),

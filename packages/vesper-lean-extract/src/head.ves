@@ -40,7 +40,7 @@ use self::build::{
 use self::cfg::fun;
 use self::fn_input::Fns;
 use self::input::{Effect, Effects, Op, PactConf, PactDecls, PactTrait, Param};
-use self::ty::{E_NONE, effectful_fn_type, emit_ty, emit_ty_m, report, spells, ty_check, ty_error_m};
+use self::ty::{emit_ty, spells, ty_check};
 
 const NONE32: u32 = 4294967295;
 
@@ -1137,104 +1137,6 @@ fn effect_app(inout builder: B, in effects: Effects, decl: Effect, class_sym: u3
     builder.arg();
 }
 
-// A higher-order operation supplies the evidence its callback needs.
-// A scheduler can give each child its own clock and cancellation source
-// even when the calling function's row contains just Scope.
-fn child_evidence(inout builder: B, in types: Types, ty: u32, erase_box: bool) {
-    let row = types.row(types.node(ty).r2);
-    if row.tail != 0 {
-        builder.fail(in "a higher-order operation needs a closed callback row");
-    }
-    for i in 0..w(row.n) {
-        let entry = types.effect_at(add(w(row.a), i));
-        builder.w(T_ARROW);
-        let mark = builder.app(w(entry.n) +% 1);
-        let name = builder.joined(in "Effect_", entry.name, in "");
-        builder.sref(name);
-        builder.args(mark);
-        for j in 0..w(entry.n) {
-            builder.arg();
-            emit_ty(inout builder, in types, u32_at(in types.items, add(w(entry.a), j)), erase_box);
-        }
-        builder.arg();
-        builder.named(in "m");
-    }
-}
-
-// Keep the usual order among independent classes. An arrow that mentions
-// another class must follow it, regardless of the two effects' names.
-fn class_ready(
-    in types: Types,
-    in effects: Effects,
-    decl: Effect,
-    in emitted: Slice[bool],
-) -> bool {
-    for i in 0..w(decl.op_count) {
-        let op = effects.op(decl, i);
-        for j in 0..w(op.param_count) {
-            let ty = effects.param(op, j).ty;
-            if !effectful_fn_type(in types, ty) {
-                continue;
-            }
-            let row = types.row(types.node(ty).r2);
-            for k in 0..w(row.n) {
-                let entry = types.effect_at(add(w(row.a), k));
-                for n in 0..effects.effects.len() {
-                    if entry.name == effects.effect_at(n).name
-                        && !emitted.try_get(n).unwrap_or(false)
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
-}
-
-fn class_order(in types: Types, in effects: Effects) -> ChunkSeq[u64] {
-    let mut order = ChunkSeq::new[u64]();
-    let mut emitted = ChunkSeq::new[bool]();
-    emitted.resize(effects.effects.len(), false);
-    while order.len() < effects.effects.len() {
-        let before = order.len();
-        for i in 0..effects.effects.len() {
-            if emitted.try_get(i).unwrap_or(false) {
-                continue;
-            }
-            if class_ready(in types, in effects, effects.effect_at(i), in emitted.as_slice()) {
-                emitted.try_set(i, true);
-                order.push(i);
-            }
-        }
-        if order.len() == before {
-            break;
-        }
-    }
-    order
-}
-
-fn operation_parameter(inout builder: B, in types: Types, ty: u32, erase_box: bool) {
-    if !effectful_fn_type(in types, ty) {
-        emit_ty(inout builder, in types, ty, erase_box);
-        return;
-    }
-    let mut name: u32 = 0;
-    let code = ty_error_m(in builder, in types, ty, erase_box, true, inout name);
-    if code != E_NONE {
-        report(inout builder, code, name);
-    }
-    child_evidence(inout builder, in types, ty, erase_box);
-    let start = builder.at();
-    builder.named(in "m");
-    let ambient = builder.since(start);
-    let mark = builder.at();
-    emit_ty_m(inout builder, in types, ty, erase_box, true, ambient);
-    let parameter = builder.cut(mark);
-    let _ = builder.cut(start);
-    builder.paste(in parameter);
-}
-
 // Each effect's class: `class Effect_E (α : Type) .. (m : Type → Type)
 // where op : P.. → m (R × inout..)`.
 pub fn effect_classes(
@@ -1244,13 +1146,8 @@ pub fn effect_classes(
     in effects: Effects,
 ) -> u64 {
     let effect_count = effects.effects.len();
-    let order = class_order(in types, in effects);
-    if order.len() != effect_count {
-        builder.fail(in "mutually recursive higher-order effects need a recursive evidence type");
-        return 0;
-    }
-    for position in 0..effect_count {
-        let decl = effects.effect_at(u64_at(in order, position));
+    for i in 0..effect_count {
+        let decl = effects.effect_at(i);
         for op_index in 0..w(decl.op_count) {
             let op = effects.op(decl, op_index);
             ty_check(inout builder, in types, op.result, world.box_active);
@@ -1261,10 +1158,12 @@ pub fn effect_classes(
                 }
             }
             for param_index in 0..w(op.param_count) {
-                let ty = effects.param(op, param_index).ty;
-                if !effectful_fn_type(in types, ty) {
-                    ty_check(inout builder, in types, ty, world.box_active);
-                }
+                ty_check(
+                    inout builder,
+                    in types,
+                    effects.param(op, param_index).ty,
+                    world.box_active,
+                );
             }
         }
         builder.w(D_TYPE);
@@ -1286,7 +1185,7 @@ pub fn effect_classes(
             builder.ident(op.name);
             for param_index in 0..w(op.param_count) {
                 builder.w(T_ARROW);
-                operation_parameter(
+                emit_ty(
                     inout builder,
                     in types,
                     effects.param(op, param_index).ty,
@@ -1349,31 +1248,11 @@ fn destination(inout builder: B, in effects: Effects, decl: Effect, class_sym: u
     builder.named(in "m");
 }
 
-// Lifting a first-order operation maps its result into HandlerCPS. A
-// callback is contravariant and would need the inverse map. A scope
-// that receives a child therefore needs its own local interpretation.
-fn higher_order(in types: Types, in effects: Effects, decl: Effect) -> bool {
-    for i in 0..w(decl.op_count) {
-        let op = effects.op(decl, i);
-        for j in 0..w(op.param_count) {
-            if effectful_fn_type(in types, effects.param(op, j).ty) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-const LIFT_DECLARATIONS: u64 = 2;
-
-pub fn effect_lifts(inout builder: B, in types: Types, in effects: Effects) -> u64 {
-    let mut count: u64 = 0;
-    for i in 0..effects.effects.len() {
+// Each effect's `abbrev lift_E` and its instance.
+pub fn effect_lifts(inout builder: B, in effects: Effects) -> u64 {
+    let effect_count = effects.effects.len();
+    for i in 0..effect_count {
         let decl = effects.effect_at(i);
-        if higher_order(in types, in effects, decl) {
-            continue;
-        }
-        count = count +% LIFT_DECLARATIONS;
         let class_sym = builder.joined(in "Effect_", decl.name, in "");
         let lift = builder.joined(in "lift_", decl.name, in "");
         builder.w(D_DEF);
@@ -1443,7 +1322,7 @@ pub fn effect_lifts(inout builder: B, in types: Types, in effects: Effects) -> u
         builder.arg();
         builder.named(in "evidence");
     }
-    count
+    (effect_count *% 2)
 }
 
 // Whether `world.effects["Fail"]` is `Fail[E]` with the one op `raise`.

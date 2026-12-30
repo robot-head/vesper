@@ -24,7 +24,7 @@ writes the module with a shared memory import and the worker pool
 (`VESPER_STAGE2_THREADS`), and packages/vesper-stage2-runner runs it.
 """
 
-load("//tools/bazel:vesper_port.bzl", "STAGE2_ENV", "VesperPackageInfo")
+load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
 # Stage 2 expands include_str for the native fuzz driver and for
 # package-relative assets declared under data/.
@@ -74,6 +74,10 @@ STAGE2_WIDE_PROGRAM_MEMORY_MB = 12288
 
 # The wasmtime run is single-threaded.
 STAGE2_RUN_CPUS = 1
+
+# The driver judges every build as a Vesper-backend (SH7) build: it needs
+# an inspectable builder and has no per-function fallback.
+STAGE2_ENV = {"VESPER_STAGE2_BACKEND": "sh7"}
 
 # A heap above this many pages (4 GiB) is wider than the default.
 STAGE2_DEFAULT_HEAP_PAGES = 65536

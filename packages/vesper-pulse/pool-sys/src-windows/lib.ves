@@ -3,7 +3,6 @@
 //! driver is the one `@vesper/pulse` selects (IOCP), whose files are `HANDLE`s,
 //! and the wake pipe is its overlapped one.
 
-use @vesper/ffi::PinnedBuf;
 use @vesper/pulse::{DriverKind, Operation, Preference, RequestId};
 use @vesper/pulse::iocp_driver::{
     IocpPipe,
@@ -20,24 +19,11 @@ use @vesper/pulse::select::{
     any_driver_cancel_all,
     any_driver_close,
     any_driver_pending,
+    any_driver_poll,
     any_driver_submit,
-    scheduler_poll,
     select_open,
 };
-use self::sys::pool_net::{
-    INVALID_SOCKET,
-    POLLRDNORM,
-    SocketWait,
-    WSAEINTR,
-    WSAEWOULDBLOCK,
-    accept,
-    closesocket,
-    socket_error,
-    socket_poll,
-};
 use self::sys::pool_sys::{
-    FILE_END_OF_FILE_BYTES,
-    FILE_END_OF_FILE_INFO,
     INFINITE,
     SLAB_READ_WRITE,
     SLAB_RELEASE,
@@ -46,11 +32,8 @@ use self::sys::pool_sys::{
     close_handle,
     copy_in,
     copy_out,
-    fail_fast,
-    flush_file_buffers,
     get_current_process,
     get_current_thread,
-    get_file_size_ex,
     get_process_affinity_mask,
     get_process_heap,
     heap_alloc,
@@ -59,21 +42,17 @@ use self::sys::pool_sys::{
     initialize_srw_lock,
     load,
     release_srw_lock_exclusive,
-    set_end_of_file_info,
     set_thread_affinity_mask,
     slab_map,
     slab_unmap,
     sleep,
     sleep_condition_variable_srw,
     store,
-    switch_to_thread,
-    tick_count_ms,
     wake_all_condition_variable,
 };
 
 const WORD_SIZE: u64 = 8;
 const US_PER_MS: u64 = 1000;
-const NS_PER_MS: u64 = 1_000_000;
 /// `HeapAlloc` returns zeroed memory with this flag.
 const HEAP_ZERO_MEMORY: u32 = 8;
 /// `ERROR_OPERATION_ABORTED`, what a cancelled request completes with.
@@ -156,12 +135,6 @@ pub fn pool_copy_out(address: u64, inout bytes: Slice[u8]) eff [Ffi[PoolSys]] {
     }
 }
 
-/// Release a quiescent pool's two condition variables, lock and storage.
-pub fn pool_storage_free(base: u64, _mutex: u64, _park: u64, _start: u64) eff [Ffi[PoolSys]] {
-    // SRW locks and condition variables have no destroy operation.
-    pool_free(base);
-}
-
 pub fn pool_lock_init(mutex: u64) eff [Ffi[PoolSys]] {
     initialize_srw_lock(mutex);
 }
@@ -191,84 +164,9 @@ pub fn pool_cond_wait_ms(cond: u64, mutex: u64, ms: u64) eff [Ffi[PoolSys]] {
     let _ = sleep_condition_variable_srw(cond, mutex, wrapping_u32(ms), 0);
 }
 
-pub fn pool_trap() eff [Ffi[PoolSys]] {
-    fail_fast(0, 0, 0);
-}
-
-pub fn pool_now_ns() -> u64 eff [Ffi[PoolSys]] {
-    tick_count_ms() *% NS_PER_MS
-}
-
 /// Sleep for `us` microseconds, rounded up to whole milliseconds.
 pub fn pool_sleep_us(us: u64) eff [Ffi[PoolSys]] {
     sleep(wrapping_u32((us +% US_PER_MS -% 1) / US_PER_MS));
-}
-
-pub fn thread_yield() eff [Ffi[PoolSys]] {
-    let _ = switch_to_thread();
-}
-
-const LISTENER_WAIT_FOREVER: i32 = -1;
-
-pub fn stream_accept(sink d: PoolOsDriver, listener: u64) -> (PoolOsDriver, Result[u64, u32])
-    eff [Ffi[PoolNet]] {
-    if d.slot.is_none() {
-        return (d, Result::Err(io_error_invalid_entries()));
-    }
-    (d, accept_ready(listener))
-}
-
-fn accept_ready(listener: u64) -> Result[u64, u32] eff [Ffi[PoolNet]] {
-    loop {
-        let socket = accept(listener, 0, 0);
-        if socket != INVALID_SOCKET {
-            return Result::Ok(socket);
-        }
-        let error = socket_error();
-        if error == WSAEINTR {
-            continue;
-        }
-        if error != WSAEWOULDBLOCK {
-            return Result::Err(wrapping_u32(widen_i64(error)));
-        }
-        let mut request = SocketWait { socket: listener, events: POLLRDNORM, revents: 0 };
-        if socket_poll(inout request, 1, LISTENER_WAIT_FOREVER) < 0 {
-            let code = socket_error();
-            if code != WSAEINTR {
-                return Result::Err(wrapping_u32(widen_i64(code)));
-            }
-        }
-    }
-}
-
-pub fn stream_close(file: u64) -> u32 eff [Ffi[PoolNet]] {
-    if closesocket(file) == 0 {
-        0
-    } else {
-        wrapping_u32(widen_i64(socket_error()))
-    }
-}
-
-pub fn log_size(file: u64) -> Result[u64, u32] eff [Ffi[PoolSys]] {
-    let mut length = 0u64;
-    match get_file_size_ex(file, inout length) {
-        Result::Ok(_) => Result::Ok(length),
-        Result::Err(error) => Result::Err(wrapping_u32(widen_i64(error.code))),
-    }
-}
-
-pub fn trim_log(file: u64, length: u64) -> u32 eff [Ffi[PoolSys]] {
-    match set_end_of_file_info(file, FILE_END_OF_FILE_INFO, in length, FILE_END_OF_FILE_BYTES) {
-        Result::Ok(_) => 0,
-        Result::Err(error) => wrapping_u32(widen_i64(error.code)),
-    }
-}
-
-pub fn flush_file(file: u64) -> u32 eff [Ffi[PoolSys]] {
-    match flush_file_buffers(file) {
-        Result::Ok(_) => 0,
-        Result::Err(error) => wrapping_u32(widen_i64(error.code)),
-    }
 }
 
 pub fn pool_close(file: u64) eff [Ffi[PoolSys]] {
@@ -392,25 +290,6 @@ pub fn pool_os_pending(in d: PoolOsDriver) -> u64 {
     }
 }
 
-/// This driver owns its transfer storage. Return the unused loan to the
-/// caller before it submits the buffered request.
-pub fn pool_os_read_into(
-    sink d: PoolOsDriver,
-    _file: u64,
-    sink buf: PinnedBuf[u8],
-) -> (PoolOsDriver, PinnedBuf[u8], Option[Result[u32, u32]]) {
-    (d, buf, Option::None)
-}
-
-pub fn pool_os_write_from(
-    sink d: PoolOsDriver,
-    _file: u64,
-    in _buf: PinnedBuf[u8],
-    _start: u64,
-) -> (PoolOsDriver, Option[Result[u32, u32]]) {
-    (d, Option::None)
-}
-
 /// Submit a request: its id, or the error.
 pub fn pool_os_submit(
     inout d: PoolOsDriver,
@@ -478,7 +357,7 @@ pub fn pool_os_poll(inout d: PoolOsDriver, wait: bool) -> PoolPoll eff [Ffi[Puls
     match replace(inout d.slot, Option::None) {
         Option::Some(taken) => {
             let mut driver = taken;
-            let batch = scheduler_poll(inout driver, wait);
+            let batch = any_driver_poll(inout driver, wait);
             d.slot = Option::Some(driver);
             let mut done = ChunkSeq::new[PoolCompletion]();
             for i in 0..batch.completions.len() {

@@ -17,7 +17,8 @@ This target is `manual`, so wildcard builds skip it; `//:vesper_shipped` depends
 The action reports failed phases and refused definitions.
 """
 
-load("//tools/bazel:vesper_port.bzl", "STAGE2_ENV", "VesperPackageInfo")
+load("//tools/bazel:stage2_port_builder.bzl", "STAGE2_ENV")
+load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
 # The object phase exceeded 19 GiB of guest memory on the compiler (#8144).
 # Include room for the host and linker when scheduling other local actions.
@@ -47,16 +48,13 @@ def _stage2_shipped_impl(ctx):
     args.add(package.manifest.short_path.rsplit("/", 1)[0])
     args.add(ctx.outputs.out)
     args.add(manifest)
-    env = dict(STAGE2_ENV)
-    if ctx.file.worker_runtime:
-        env["VESPER_PULSE_RT"] = ctx.file.worker_runtime.path
     ctx.actions.run(
         executable = ctx.executable._port_tool,
         tools = tools,
         arguments = [args],
-        inputs = files + [builder, manifest] + ctx.files.worker_runtime,
+        inputs = files + [builder, manifest],
         outputs = [ctx.outputs.out],
-        env = env,
+        env = STAGE2_ENV,
         mnemonic = "Stage2Shipped",
         progress_message = "Building %s with the Stage 2 exe builder" % ctx.attr.package.label,
         resource_set = _stage2_shipped_resources,
@@ -76,10 +74,6 @@ stage2_shipped = rule(
         "receipt_checker": attr.label_list(allow_files = True, mandatory = True),
         "out": attr.output(mandatory = True, doc = "The executable (`shipped-stage2/vesper`)."),
         "package": attr.label(providers = [VesperPackageInfo], mandatory = True, doc = "//packages/vesper-cli:package."),
-        "worker_runtime": attr.label(
-            allow_single_file = [".o", ".obj"],
-            doc = "Pulse object for a native compiler with scoped workers.",
-        ),
         "exe_builder": attr.label(
             allow_single_file = [".wasm"],
             mandatory = True,
