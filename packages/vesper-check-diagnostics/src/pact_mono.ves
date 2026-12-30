@@ -145,8 +145,21 @@ const CK_EX_CALL: u8 = 9;
 // The name kind of core typing's `Ex`.
 const CK_EX_NAME: u8 = 5;
 const NONE64: u64 = 18446744073709551615;
-// `callee_of`: a method call whose receiver the plan cannot name.
-const UNRESOLVED_CALL: u64 = 18446744073709551614;
+// What a call resolves to in the plan of a module.
+copy enum PlanCallee {
+    // No function of the module.
+    OutsideModule,
+    // A method whose receiver type is not known.
+    ReceiverUntyped,
+    Planned(u64),
+}
+
+fn planned(found: Option[u64]) -> PlanCallee {
+    match found {
+        Option::Some(index) => PlanCallee::Planned(index),
+        Option::None => PlanCallee::OutsideModule,
+    }
+}
 
 // Between a type and its method in a method's plan name.
 const MEMBER_SEPARATOR: Str = "::";
@@ -619,7 +632,7 @@ fn sorted_functions(in a: Ast) -> Option[PlanFunctions] {
 }
 
 // Lower bound, preserving the first match when several entries share a name.
-fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> u64 {
+fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> Option[u64] {
     let mut lo: u64 = 0;
     let mut hi = fns.order.len();
     while lo < hi {
@@ -638,10 +651,10 @@ fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> u64 {
         let start = u64_at(in fns.offsets, at);
         let end = u64_at(in fns.offsets, at +% 1);
         if fns.names[start..end].eq(in text) {
-            return lo;
+            return Option::Some(lo);
         }
     }
-    NONE64
+    Option::None
 }
 
 // Arena rows grouped by source start or name hash. Insert backwards to
@@ -714,7 +727,7 @@ struct ReceiverScratch {
 }
 
 // The function a call row names: the Pact answer for a trait call, else the
-// name of a plain callee. NONE64 when it is no function of the module.
+// name of a plain callee.
 fn callee_of(
     inout scratch: ReceiverScratch,
     in ck: Ck,
@@ -726,7 +739,7 @@ fn callee_of(
     fn_start: u64,
     start: u64,
     end: u64,
-) -> u64 {
+) -> PlanCallee {
     let mut answer = first_row(in spans.answers, start);
     while let Option::Some(r) = answer {
         answer = slot_row(in spans.answers.next, r);
@@ -737,7 +750,7 @@ fn callee_of(
         {
             let mut text = ChunkSeq::new[u8]();
             ck.ctx.names.write(n32(u64_at(in ck.answers, add(row, ANSWER_A))), inout text);
-            return function_named(in fns, in text.as_slice());
+            return planned(function_named(in fns, in text.as_slice()));
         }
     }
     let mut call = first_row(in spans.calls, start);
@@ -765,9 +778,9 @@ fn callee_of(
             continue;
         }
         let name = name_text(in a, callee.a);
-        return function_named(in fns, in name.as_bytes());
+        return planned(function_named(in fns, in name.as_bytes()));
     }
-    NONE64
+    PlanCallee::OutsideModule
 }
 
 // The head type name of the expression spanning `start..end` in core typing's
@@ -970,8 +983,7 @@ fn local_head(
             break;
         }
     }
-    let position = function_named(in fns, in bytes);
-    if position != NONE64 {
+    if let Option::Some(position) = function_named(in fns, in bytes) {
         let result = name_text(
             in a,
             type_name(in a, fn_at(in a, plan_function(in fns, position)).result),
@@ -1040,9 +1052,7 @@ fn field_step(in a: Ast, in adt: Slice[u8], field: u32) -> FieldStep {
 }
 
 // The method of an inherent impl a call `receiver.method(..)` applies:
-// `Mono::callee`'s `Type::method` of the receiver's type. NONE64 when that is
-// no function of the module; `UNRESOLVED_CALL` when the receiver's type is not
-// known here and a method of that name exists.
+// `Mono::callee`'s `Type::method` of the receiver's type.
 fn method_callee(
     inout scratch: ReceiverScratch,
     in ck: Ck,
@@ -1053,7 +1063,7 @@ fn method_callee(
     owner: u32,
     params: u32,
     fn_start: u64,
-) -> u64 {
+) -> PlanCallee {
     let mut receiver = expr_at(in a, callee.a);
     if receiver.kind == EX_UNARY {
         receiver = expr_at(in a, receiver.b);
@@ -1079,14 +1089,14 @@ fn method_callee(
             if u32_at(in fns.owners, w(f)) != NONE32
                 && name_text(in a, fn_at(in a, f).name) == method
             {
-                return UNRESOLVED_CALL;
+                return PlanCallee::ReceiverUntyped;
             }
         }
-        return NONE64;
+        return PlanCallee::OutsideModule;
     }
     key.extend(MEMBER_SEPARATOR.as_bytes());
     key.extend(method.as_bytes());
-    function_named(in fns, in key.as_slice())
+    planned(function_named(in fns, in key.as_slice()))
 }
 
 // Module function values, filtered by enclosing span at emission (`fn_val_uses`
@@ -1113,22 +1123,21 @@ fn function_values(
             continue;
         }
         let ex_ty = typed_function_type(in ck, in spans.typed, w(n.start), w(n.end));
-        if ex_ty == NONE32 {
+        let Option::Some(ex_ty) = ex_ty else {
             continue;
-        }
+        };
         let name = name_text(in a, n.a);
-        let target = function_named(in fns, in name.as_bytes());
-        if target == NONE64 {
+        let Option::Some(target) = function_named(in fns, in name.as_bytes()) else {
             continue;
-        }
+        };
         let row = FunctionValue { start: w(n.start), end: w(n.end), target, ex_ty };
         found.push(row);
     }
     found
 }
 
-// The `TyKind::Fn` type core typing gave the name expression at `start..end`, or NONE32.
-fn typed_function_type(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> u32 {
+// The `TyKind::Fn` type core typing gave the name expression at `start..end`.
+fn typed_function_type(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> Option[u32] {
     let mut at = first_row(in typed, start);
     while let Option::Some(e) = at {
         at = slot_row(in typed.next, e);
@@ -1136,12 +1145,12 @@ fn typed_function_type(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> u
         if ex.kind == CK_EX_NAME && ex.start == start && ex.end == end && e < ck.ex_types.len() {
             let ty = u32_at(in ck.ex_types, e);
             if ck.ctx.types.node(ty).kind == TyKind::Fn {
-                return ty;
+                return Option::Some(ty);
             }
-            return NONE32;
+            return Option::None;
         }
     }
-    NONE32
+    Option::None
 }
 
 fn has_infer_type(in ck: Ck, ty: u32) -> bool {
@@ -1369,17 +1378,17 @@ copy struct TypeBoundRow {
     trait_ref: u32,
 }
 
-// The world index of the ADT named `text`, or `NO_ADT`.
-fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u32 {
+// The world index of the ADT named `text`.
+fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> Option[u32] {
     for i in 0..ck.ctx.world.adts.len() {
         let adt = ck.ctx.world.adt(n32(i));
         let mut name = ChunkSeq::new[u8]();
         ck.ctx.names.write(adt.name, inout name);
         if same_text(name.as_slice(), text) {
-            return n32(i);
+            return Option::Some(n32(i));
         }
     }
-    NO_ADT
+    Option::None
 }
 
 // The bounds of `original` that are on an ADT's parameter rather than on a
@@ -1394,13 +1403,10 @@ fn type_bound_rows(
     for i in 0..original.m_bounds.len() {
         let b = bound_at(in original, u32_at(in original.m_bounds, i));
         let owner = name_text(in original, b.owner);
-        if function_named(in fns, in owner.as_bytes()) != NONE64 {
+        if function_named(in fns, in owner.as_bytes()).is_some() {
             continue;
         }
-        let adt_index = world_adt_named(in ck, owner.as_bytes());
-        if adt_index == NO_ADT {
-            return Option::None;
-        }
+        let adt_index = world_adt_named(in ck, owner.as_bytes())?;
         let tr = trait_ref_at(in original, b.trait_ref);
         if tr.package != none() {
             return Option::None;
@@ -1825,12 +1831,11 @@ fn plan_input(
                 call.start,
                 call.end,
             );
-            if callee == UNRESOLVED_CALL {
-                return Option::None;
-            }
-            if callee == NONE64 {
-                continue;
-            }
+            let callee = match callee {
+                PlanCallee::Planned(index) => index,
+                PlanCallee::ReceiverUntyped => return Option::None,
+                PlanCallee::OutsideModule => continue,
+            };
             call_count = call_count +% 1;
             body.push(call.start);
             body.push(call.end);
@@ -2371,11 +2376,11 @@ test {
             Option::None => return false,
         };
         table.order.len() == 5
-            && function_named(in table, in "Boxed::get".as_bytes()) == 0
-            && function_named(in table, in "get".as_bytes()) == NONE64
-            && function_named(in table, in "a".as_bytes()) == 1
-            && function_named(in table, in "aa".as_bytes()) == 3
-            && function_named(in table, in "zz".as_bytes()) == NONE64
+            && function_named(in table, in "Boxed::get".as_bytes()).unwrap_or(1) == 0
+            && function_named(in table, in "get".as_bytes()).is_none()
+            && function_named(in table, in "a".as_bytes()).unwrap_or(0) == 1
+            && function_named(in table, in "aa".as_bytes()).unwrap_or(0) == 3
+            && function_named(in table, in "zz".as_bytes()).is_none()
             && plan_function(in table, 1) == u32_at(in table.ids, 3)
             && plan_function(in table, 2) == u32_at(in table.ids, 4)
     }
