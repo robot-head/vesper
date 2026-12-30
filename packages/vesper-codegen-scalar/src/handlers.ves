@@ -43,6 +43,7 @@ use super::blocks::layout;
 use super::body::{
     ALIAS_PAIR_WORDS,
     CALL_ARGS,
+    CALL_ARG_PATH_OFFSET,
     CALL_ARG_ROOT_OFFSET,
     CALL_ARG_WORDS,
     DATA_HEADER_WORDS,
@@ -2485,6 +2486,7 @@ impl Gen {
                 self.early_clauses.push(add(r.op_a, j));
             }
             if again && early {
+                self.looped_clauses.push(add(r.op_a, j));
                 // An enclosing handler could leave past the waiting frames.
                 if !self.hstack.is_empty() || !self.clause_fits_frame(op.graph, in h) {
                     return self.handle_refused(HANDLE_NESTED_BLOCKS);
@@ -3075,8 +3077,9 @@ impl Gen {
 
     // The words of a perform of the operation at `depth` and `index`
     // (`INST_PERFORM`): the arguments as operands (owned or plain borrowed words), then
-    // the handler's depth and the operation's index. False for a call that
-    // is not one of those.
+    // the handler's depth, the operation's index, the result's lane, a count
+    // and for each argument the local it lends `inout` or `NONE64`. False for
+    // a call that is not one of those.
     pub fn body_perform(
         inout self,
         in h: Header,
@@ -3084,6 +3087,7 @@ impl Gen {
         call: u64,
         depth: u64,
         index: u64,
+        forwarded: bool,
         inout builtin_calls: ChunkSeq[u64],
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
@@ -3110,15 +3114,27 @@ impl Gen {
         if nargs != (op.pat_n -% tail) || !effect_word(self.body_lane(i.ty)) {
             return false;
         }
+        let mut loans: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for k in 0..nargs {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             let pass = self.program.op(at);
+            // A whole scalar local is lent by name. A forwarding helper's
+            // `inout` argument can reach an operation that takes it by
+            // value, so it is not.
+            if pass == PASS_INOUT && !forwarded {
+                let local = self.perform_loan(in h, at, add(r.op_a, index));
+                if local != NONE64 {
+                    loans.push(local);
+                    continue;
+                }
+            }
+            loans.push(NONE64);
             if (pass != PASS_SINK && pass != PASS_IN && pass != PASS_INOUT)
                 || !self.body_operand(in h, inc(at), inout ops)
             {
                 return false;
             }
-            let ty = n32(u64_at(in h.vty, u64_at(in ops, k)));
+            let ty = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
             let lane = self.body_lane(ty);
             // A product read from a place already carries the address of
             // that projection in the enclosing frame. Lend the address to
@@ -3143,7 +3159,35 @@ impl Gen {
         extra.push(depth);
         extra.push(index);
         extra.push(self.body_lane(i.ty));
+        extra.push(nargs);
+        extra.extend(in loans.as_slice());
         true
+    }
+
+    // The local that the argument at `at` lends to the clause of `op` (a
+    // `handler_op` index), or `NONE64`. The clause's parameter is the local
+    // itself, so it has to be a whole scalar local, and a clause that works
+    // after it resumes must not run again before it gets there: it would then
+    // read a later run's value.
+    fn perform_loan(inout self, in h: Header, at: u64, op: u64) -> u64 {
+        let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+        if root == 0 || self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET))).n != 0 {
+            return NONE64;
+        }
+        let local = self.body_local(in h, root -% 1);
+        if local == NONE64 || self.split_of(local) != NONE64 {
+            return NONE64;
+        }
+        let ty = self.body_local_type(in h, local);
+        if !effect_word(self.body_lane(ty)) || !self.inline_scalar_loan(in h, at, ty) {
+            return NONE64;
+        }
+        for k in 0..self.looped_clauses.len() {
+            if u64_at(in self.looped_clauses, k) == op {
+                return NONE64;
+            }
+        }
+        local
     }
 
     // Whether the clause of the operation `op` (a `handler_op` index) resumes
