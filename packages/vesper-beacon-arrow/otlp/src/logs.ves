@@ -1,6 +1,6 @@
 // OTLP ExportLogsServiceRequest to absolute OTAP scalar rows.
 // Each nonempty resource and scope contributes its attributes once.
-use self::{Error, LogRows, Node, Otlp, Table, NONE, ROOT, node};
+use self::{Error, LogRows, Node, Otlp, Table, ROOT, ROOT_TAG, node};
 use @vesper/aegis::cbor::{
     I64_MAX,
     K_ARRAY,
@@ -49,12 +49,12 @@ fn require(ok: bool) eff [Fail[Error]] {
     }
 }
 
-// Index zero is the root and also the absent child. Only a missing node's
+// The absent child is the root's node without its children. Only a missing node's
 // zero value, length and first index are used by the projection.
 fn field(in m: Otlp, parent: Node, tag: u64) -> Node eff [Fail[Error]] {
     let mut i = parent.first;
-    while i != NONE {
-        let n = node(in m, i);
+    while let Option::Some(at) = i {
+        let n = node(in m, at);
         if n.tag == tag {
             return n;
         }
@@ -64,7 +64,7 @@ fn field(in m: Otlp, parent: Node, tag: u64) -> Node eff [Fail[Error]] {
         i = n.next;
     }
     let mut absent = node(in m, ROOT);
-    absent.first = NONE;
+    absent.first = Option::None;
     absent
 }
 
@@ -127,15 +127,18 @@ fn nested(inout c.{nodes, strings}: Cell, in m: Otlp, n: Node) eff [Fail[Error]]
         pair(inout c, if map { K_MAP } else { K_ARRAY }, 0);
         let mut count: u64 = 0;
         let mut i = n.first;
-        while i != NONE {
-            let item = node(in m, i);
+        while let Option::Some(at) = i {
+            let item = node(in m, at);
             let mut any = item;
             if map {
                 string(inout c, in m, field(in m, item, FIRST), K_TEXT);
                 any = field(in m, item, SECOND);
             }
-            require(any.first != NONE);
-            nested(inout c, in m, node(in m, any.first));
+            let first = match any.first {
+                Option::Some(first) => first,
+                Option::None => Fail::raise(Error::WrongField),
+            };
+            nested(inout c, in m, node(in m, first));
             count = count +% 1;
             i = item.next;
         }
@@ -173,15 +176,18 @@ fn serialized(inout t.{sizes, bytes}: Table, in m: Otlp, n: Node, inout budget: 
 
 fn value(inout t.{sizes, bytes}: Table, in m: Otlp, any: Node, inout budget: u64, inout c: Cell)
     eff [Fail[Error]] {
-    if any.first == NONE {
-        require(any.tag == NONE);
-        number(inout t, Value::Empty, BYTE, false, inout budget);
-        for _i in 1..VALUE_COLUMNS {
-            reserve(inout t, NULL, inout budget);
-        }
-        return;
-    }
-    let n = node(in m, any.first);
+    let first = match any.first {
+        Option::Some(first) => first,
+        Option::None => {
+            require(any.tag == ROOT_TAG);
+            number(inout t, Value::Empty, BYTE, false, inout budget);
+            for _i in 1..VALUE_COLUMNS {
+                reserve(inout t, NULL, inout budget);
+            }
+            return;
+        },
+    };
+    let n = node(in m, first);
     let tag = if n.kind == Kind::Text {
         Value::Text
     } else if n.kind == Kind::Int64 {
@@ -221,14 +227,14 @@ const SERIALIZED: u64 = 6;
 fn attributes(inout t: Table, in m: Otlp, parent: Node, id: u64, inout budget: u64, inout c: Cell)
     eff [Fail[Error]] {
     let mut i = parent.first;
-    while i != NONE {
-        let entry = node(in m, i);
+    while let Option::Some(at) = i {
+        let entry = node(in m, at);
         if entry.kind == Kind::KeyValue {
             if t.rows >= MAX_ROWS {
                 Fail::raise(Error::TooLarge);
             }
             let any = field(in m, entry, SECOND);
-            require(any.first != NONE);
+            require(any.first.is_some());
             number(inout t, id, SHORT, false, inout budget);
             text(inout t, in m, field(in m, entry, FIRST), false, inout budget);
             value(inout t, in m, any, inout budget, inout c);
@@ -281,15 +287,15 @@ pub fn project(in m: Otlp, limit: u64, bytes: u64) -> LogRows eff [Fail[Error]] 
     let mut rid: u64 = 0;
     let mut sid: u64 = 0;
     let mut r = root.first;
-    while r != NONE {
-        let group = node(in m, r);
+    while let Option::Some(at_resource) = r {
+        let group = node(in m, at_resource);
         let resource = field(in m, group, FIRST);
         let url = field(in m, group, SCHEMA_URL);
         let dropped = field(in m, resource, SECOND);
         let mut used = false;
         let mut s = group.first;
-        while s != NONE {
-            let sg = node(in m, s);
+        while let Option::Some(at_scope) = s {
+            let sg = node(in m, at_scope);
             s = sg.next;
             if sg.kind != Kind::ScopeLogs {
                 continue;
@@ -301,8 +307,8 @@ pub fn project(in m: Otlp, limit: u64, bytes: u64) -> LogRows eff [Fail[Error]] 
             let schema = field(in m, sg, SCHEMA_URL);
             let mut seen = false;
             let mut i = sg.first;
-            while i != NONE {
-                let log = node(in m, i);
+            while let Option::Some(at_record) = i {
+                let log = node(in m, at_record);
                 i = log.next;
                 if log.kind != Kind::Log {
                     continue;
