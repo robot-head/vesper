@@ -57,6 +57,16 @@ const ABSENT_WORD: Str = "absent";
 const UNSET_WORD: Str = "unset";
 const SENTINEL_WORD: Str = "sentinel";
 const MAXIMUM_WORD: Str = "max";
+const MASK_WORD: Str = "mask";
+// The words that end the name of a length, such as `ABSENT_ENTRY_BYTES`.
+const BYTES_WORD: Str = "bytes";
+const LENGTH_WORD: Str = "len";
+const LONG_LENGTH_WORD: Str = "length";
+const SIZE_WORD: Str = "size";
+const WORD_COUNT_WORD: Str = "words";
+// The words a name needs before its last one says it is a length: `NO_LEN`
+// marks a length that is missing, `NO_HELP_LEN` measures something.
+const MEASURE_NAME_WORDS: u64 = 3;
 const NOT_WORD: Str = "not";
 const FOUND_WORD: Str = "found";
 // What `has_word` looks for in a name.
@@ -272,6 +282,11 @@ fn constant_is(in full: Slice[u8], in name: Slice[u8]) -> bool {
     starts_at(in full, at, in prefix) && starts_at(in full, at +% prefix.len(), in name)
 }
 
+fn names_maximum(in ast: Ast, sym: u32) -> bool {
+    let name = lint_name_bytes(in ast, sym);
+    has_word(in name.as_slice(), WORDS_MAXIMUM)
+}
+
 // Reports a function that answers the reserved value on one path and
 // something else on another.
 fn adhoc_sentinel(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
@@ -311,8 +326,11 @@ fn adhoc_sentinel(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFi
         } else if e.kind == EX_RETURN || e.kind == EX_LOOP {
             // Its values are the returns, which the walk above collected.
         } else if is_reserved_literal(in ast, id, reserved)
-            || (e.kind == EX_NAME && names_reserved_constant(in ast, e.a, reserved))
+            || (e.kind == EX_NAME
+                && !names_maximum(in ast, e.a)
+                && names_reserved_constant(in ast, e.a, reserved))
         {
+            // A named maximum is an answer that saturates.
             found = id;
         } else {
             other = true;
@@ -366,10 +384,9 @@ fn spells_word(in name: Slice[u8], start: u64, end: u64, in word: Slice[u8]) -> 
     true
 }
 
-// Whether a word of the constant or function name `name`, past its module
-// path, says that its value marks an absence, or with `maximum`, that it is a
-// greatest value. Trailing digits are no part of a word (`NONE32`).
-fn has_word(in name: Slice[u8], wanted: u8) -> bool {
+// Where the words of `name` start: past its module path and the prefix of a
+// constant's function.
+fn words_from(in name: Slice[u8]) -> u64 {
     let mut from: u64 = 0;
     for i in 0..name.len() {
         if starts_at(in name, i, in PATH_SEPARATOR.as_bytes()) {
@@ -379,16 +396,50 @@ fn has_word(in name: Slice[u8], wanted: u8) -> bool {
     if starts_at(in name, from, in CONST_PREFIX.as_bytes()) {
         from = from +% CONST_PREFIX.len();
     }
+    from
+}
+
+// Where the word `name[start..end]` ends without its trailing digits.
+fn without_digits(in name: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut end = end;
+    while end > start && is_digit(name.try_get(end -% 1).unwrap_or(ASCII_SPACE)) {
+        end = end -% 1;
+    }
+    end
+}
+
+// Whether `name` says it is a length, so its value counts something.
+fn names_measure(in name: Slice[u8]) -> bool {
+    let from = words_from(in name);
+    let mut start = from;
+    let mut words: u64 = 1;
+    for i in from..name.len() {
+        if name.try_get(i) == Option::Some(ASCII_UNDERSCORE) {
+            start = i +% 1;
+            words = words +% 1;
+        }
+    }
+    let end = without_digits(in name, start, name.len());
+    words >= MEASURE_NAME_WORDS
+        && (spells_word(in name, start, end, in BYTES_WORD.as_bytes())
+            || spells_word(in name, start, end, in LENGTH_WORD.as_bytes())
+            || spells_word(in name, start, end, in LONG_LENGTH_WORD.as_bytes())
+            || spells_word(in name, start, end, in SIZE_WORD.as_bytes())
+            || spells_word(in name, start, end, in WORD_COUNT_WORD.as_bytes()))
+}
+
+// Whether a word of the constant or function name `name`, past its module
+// path, says that its value marks an absence, or with `maximum`, that it is a
+// greatest value or a mask. Trailing digits are no part of a word (`NONE32`).
+fn has_word(in name: Slice[u8], wanted: u8) -> bool {
+    let from = words_from(in name);
     let mut start = from;
     let mut after_not = false;
     for i in from..(name.len() +% 1) {
         if i != name.len() && name.try_get(i) != Option::Some(ASCII_UNDERSCORE) {
             continue;
         }
-        let mut end = i;
-        while end > start && is_digit(name.try_get(end -% 1).unwrap_or(ASCII_SPACE)) {
-            end = end -% 1;
-        }
+        let end = without_digits(in name, start, i);
         // A leading "no" names an absence, as in `NO_PARENT`, and a later one
         // may as well be an answer or a code point, as in `BRANCH_NO`. So does
         // a "missing" that starts or ends a name, while one inside it names an
@@ -397,7 +448,9 @@ fn has_word(in name: Slice[u8], wanted: u8) -> bool {
         let is_missing = spells_word(in name, start, end, in MISSING_WORD.as_bytes());
         let edge = start == from || i == name.len();
         if wanted == WORDS_MAXIMUM {
-            if spells_word(in name, start, end, in MAXIMUM_WORD.as_bytes()) {
+            if spells_word(in name, start, end, in MAXIMUM_WORD.as_bytes())
+                || spells_word(in name, start, end, in MASK_WORD.as_bytes())
+            {
                 return true;
             }
         } else if wanted == WORDS_LATER {
@@ -460,6 +513,9 @@ fn absence_value(
     if !names_absence(in name) && !(has_word(in name, WORDS_LATER) && is_extreme(in ast, value)) {
         return;
     }
+    if names_measure(in name) && !is_extreme(in ast, value) {
+        return;
+    }
     // An integer by its declared type, or by what an untyped one is given.
     if reserved_of(in ast, ty).is_none() && !is_integer_value(in ast, value) {
         return;
@@ -520,7 +576,7 @@ fn is_marker(in ast: Ast, id: u32) -> bool {
     let name = lint_name_bytes(in ast, e.a);
     !names_absence(in name.as_slice())
         && !has_word(in name.as_slice(), WORDS_LATER)
-        && !has_word(in name.as_slice(), WORDS_MAXIMUM)
+        && !names_maximum(in ast, e.a)
         && names_extreme(in ast, e.a)
 }
 
