@@ -639,8 +639,8 @@ private theorem release_words (w : «Vesper».«WheelCore») (index : UInt64) :
     («Vesper».«WheelCore::release» w index).2.«e» =
       (((w.«e».setIfInBounds («Vesper».«ix» index 3).toNat
           («Vesper».«at» w.«e» («Vesper».«ix» index 3) + 1)).setIfInBounds
-        («Vesper».«ix» index 6).toNat «Vesper».«nil»).setIfInBounds
-        («Vesper».«ix» index 4).toNat «Vesper».«nil»).setIfInBounds
+        («Vesper».«ix» index 6).toNat «Vesper».«no_link»).setIfInBounds
+        («Vesper».«ix» index 4).toNat «Vesper».«no_link»).setIfInBounds
         («Vesper».«ix» index 5).toNat w.«free_head» := by
   simp [«Vesper».«WheelCore::release», Id.run, pure]
 
@@ -658,7 +658,7 @@ theorem released_handle_is_stale (w : «Vesper».«WheelCore») (index : UInt64)
   have four : («Vesper».«ix» index 4).toNat = index.toNat * 8 + 4 := ix_toNat index 4 small (by decide)
   obtain ⟨capacity, words⟩ := release_words w index
   have freed : «Vesper».«at» («Vesper».«WheelCore::release» w index).2.«e»
-      («Vesper».«ix» index 6) = «Vesper».«nil» := by
+      («Vesper».«ix» index 6) = «Vesper».«no_link» := by
     have inBounds : index.toNat * 8 + 6 < w.«e».size := by omega
     rw [words, at_setIfInBounds_ne _ _ _ _ (by omega), at_setIfInBounds_ne _ _ _ _ (by omega)]
     simp [«Vesper».«at», Id.run, pure, six, «Vesper».«Option::unwrap_or», inBounds]
