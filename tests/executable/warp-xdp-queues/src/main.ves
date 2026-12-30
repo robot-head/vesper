@@ -1,0 +1,221 @@
+// The AF_XDP queues over anonymous memory. Leases are found and dropped in any
+// order, and the buffers a socket keeps carry one packet at a time. The exit
+// status is zero, or the number of the first check that failed.
+use @vesper/warp-xdp::{
+    ENTRIES,
+    Lease,
+    Socket,
+    replay,
+    xdp_close,
+    xdp_complete,
+    xdp_counts,
+    xdp_fill,
+    xdp_read,
+    xdp_replay_socket,
+    xdp_retire,
+    xdp_submit,
+};
+use @vesper/warp-xdp::queue::{replay_configured, replay_forward, replay_leases, replay_raw_frame};
+
+const LOCAL: Str = "CLIENT\x11\x51\x7f\x00\x00\x01";
+const REMOTE: Str = "SERVER\x01\x7b\x7f\x00\x00\x01";
+const LONG_BODY: Str = "a datagram long enough to leave bytes behind it";
+const SHORT_BODY: Str = "short";
+const OWNERS: u64 = 3;
+// A step that visits every lease once, in an order unlike the submit order.
+const STRIDE: u64 = 37;
+const START: u64 = 11;
+const ROUNDS: u64 = 3;
+
+const PASSED: i32 = 0;
+const NO_SOCKET: i32 = 1;
+const PACKAGE_REPLAY: i32 = 2;
+const NOT_SUBMITTED: i32 = 3;
+const TAKEN_TWICE: i32 = 4;
+const NOT_FOUND: i32 = 5;
+const FOUND_AGAIN: i32 = 6;
+const NOT_SENT: i32 = 7;
+const WRONG_BYTES: i32 = 8;
+const NOT_RETURNED: i32 = 9;
+
+fn lease(number: u64) -> Lease {
+    Lease { owner: number % OWNERS, pn: number / OWNERS }
+}
+
+fn submit(inout socket: Socket, in body: Str, held: Option[Lease]) -> bool
+    eff [Ffi[XdpSys], Ffi[Atomic]] {
+    xdp_submit(inout socket, in LOCAL.as_bytes(), in REMOTE.as_bytes(), in body.as_bytes(), held)
+}
+
+fn same(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for i in 0..left.len() {
+        if left.try_get(i) != right.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// One frame crosses to the peer, which reads `body` and posts the frame again,
+// and the sender takes its completion.
+fn deliver(inout source: Socket, inout target: Socket, in body: Str) -> i32
+    eff [Ffi[XdpSys], Ffi[Atomic]] {
+    if !replay_forward(in source, in target) || !xdp_complete(inout source) {
+        return NOT_SENT;
+    }
+    let mut remote = ChunkSeq::new[u8]();
+    remote.resize(LOCAL.as_bytes().len(), 0);
+    let mut got = ChunkSeq::new[u8]();
+    got.resize(LONG_BODY.as_bytes().len(), 0);
+    let n = xdp_read(
+        inout target,
+        in REMOTE.as_bytes(),
+        inout remote.as_slice_mut(),
+        inout got.as_slice_mut(),
+    );
+    if n != body.as_bytes().len() || !same(in got[0..n], in body.as_bytes()) {
+        return WRONG_BYTES;
+    }
+    PASSED
+}
+
+// A table of leases retired in a scattered order, each found exactly once.
+fn full_table(inout source: Socket, inout target: Socket) -> i32 eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let count = widen_u64(ENTRIES);
+    for i in 0..count {
+        if !submit(inout source, SHORT_BODY, Option::Some(lease(i))) {
+            return NOT_SUBMITTED;
+        }
+    }
+    for k in 0..count {
+        // ENTRIES is a power of two.
+        let number = (k *% STRIDE +% START) & (count -% 1);
+        if !xdp_retire(inout source, lease(number)) {
+            return NOT_FOUND;
+        }
+        if xdp_retire(inout source, lease(number)) {
+            return FOUND_AGAIN;
+        }
+    }
+    if xdp_counts(in source).leased != 0 {
+        return NOT_RETURNED;
+    }
+    for _ in 0..count {
+        let status = deliver(inout source, inout target, SHORT_BODY);
+        if status != PASSED {
+            return status;
+        }
+    }
+    if xdp_counts(in source).free != count {
+        return NOT_RETURNED;
+    }
+    PASSED
+}
+
+// Frames are leased again after their leases are retired, while others stay
+// held: a held lease is refused, a retired one is taken and then found.
+fn reused_frames(inout source: Socket, inout target: Socket) -> i32 eff [Ffi[XdpSys], Ffi[Atomic]] {
+    let half = widen_u64(ENTRIES) / 2;
+    for i in 0..half {
+        if !submit(inout source, SHORT_BODY, Option::Some(lease(i))) {
+            return NOT_SUBMITTED;
+        }
+        if submit(inout source, SHORT_BODY, Option::Some(lease(i))) {
+            return TAKEN_TWICE;
+        }
+    }
+    for i in 0..half {
+        if i % 2 == 0 && !xdp_retire(inout source, lease(i)) {
+            return NOT_FOUND;
+        }
+    }
+    for i in 0..half {
+        let taken = submit(inout source, SHORT_BODY, Option::Some(lease(i)));
+        if i % 2 == 0 && !taken {
+            return NOT_SUBMITTED;
+        }
+        if i % 2 != 0 && taken {
+            return TAKEN_TWICE;
+        }
+    }
+    for i in 0..half {
+        if !xdp_retire(inout source, lease(i)) {
+            return NOT_FOUND;
+        }
+    }
+    let sent = half +% half / 2;
+    for _ in 0..sent {
+        let status = deliver(inout source, inout target, SHORT_BODY);
+        if status != PASSED {
+            return status;
+        }
+    }
+    if xdp_counts(in source).free != widen_u64(ENTRIES) {
+        return NOT_RETURNED;
+    }
+    PASSED
+}
+
+// The buffers kept by each socket hold a long packet, then a short one.
+fn reused_buffers(inout source: Socket, inout target: Socket) -> i32
+    eff [Ffi[XdpSys], Ffi[Atomic]] {
+    if !submit(inout source, LONG_BODY, Option::None) {
+        return NOT_SUBMITTED;
+    }
+    let long = deliver(inout source, inout target, LONG_BODY);
+    if long != PASSED {
+        return long;
+    }
+    if !submit(inout source, SHORT_BODY, Option::None) {
+        return NOT_SUBMITTED;
+    }
+    deliver(inout source, inout target, SHORT_BODY)
+}
+
+fn exercise(inout source: Socket, inout target: Socket) -> i32 eff [Ffi[XdpSys], Ffi[Atomic]] {
+    // The peer keeps a few frames posted for the sender's packets.
+    for _ in 0..OWNERS {
+        if !xdp_fill(inout target) {
+            return NOT_SENT;
+        }
+    }
+    let buffers = reused_buffers(inout source, inout target);
+    if buffers != PASSED {
+        return buffers;
+    }
+    for _ in 0..ROUNDS {
+        let full = full_table(inout source, inout target);
+        if full != PASSED {
+            return full;
+        }
+        let reused = reused_frames(inout source, inout target);
+        if reused != PASSED {
+            return reused;
+        }
+    }
+    PASSED
+}
+
+fn main() -> i32 eff [Ffi[XdpSys], Ffi[Atomic]] {
+    if !replay() || !replay_leases() || !replay_raw_frame() || !replay_configured() {
+        return PACKAGE_REPLAY;
+    }
+    let mut source = match xdp_replay_socket() {
+        Option::Some(s) => s,
+        Option::None => return NO_SOCKET,
+    };
+    let mut target = match xdp_replay_socket() {
+        Option::Some(s) => s,
+        Option::None => {
+            xdp_close(sink source);
+            return NO_SOCKET;
+        },
+    };
+    let status = exercise(inout source, inout target);
+    xdp_close(sink source);
+    xdp_close(sink target);
+    status
+}

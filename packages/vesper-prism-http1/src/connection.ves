@@ -21,6 +21,7 @@ use @vesper/prism-connection::{
     connection_core_fits,
     connection_core_idle,
     connection_core_intake,
+    connection_core_interim,
     connection_core_issue,
     connection_core_new,
     connection_core_owners,
@@ -42,6 +43,7 @@ use self::decoder::{
     decoder_next,
     decoder_push,
     decoder_queued,
+    decoder_take_continue,
 };
 use self::records::{
     Records,
@@ -53,11 +55,20 @@ use self::records::{
     records_push,
     records_without,
 };
-use self::response::{Encoded, Response, response_encode, response_encode_chunked, response_new};
+use self::response::{
+    Encoded,
+    Response,
+    response_encode,
+    response_encode_chunked,
+    response_encode_unframed,
+    response_new,
+};
 
 // The written prefix of the wire queue is dropped once it holds at least this
 // many responses and outnumbers the queued ones.
 const MIN_COMPACT_PREFIX: u64 = 64;
+// The interim response to `Expect: 100-continue`.
+const CONTINUE_RESPONSE: Str = "HTTP/1.1 100 Continue\r\n\r\n";
 
 pub copy struct ConnectionLimits {
     request: Limits,
@@ -125,6 +136,9 @@ pub struct Connection {
     wire_head: u64,
     failure: Option[Error],
     abandoned: Records,
+    // The sequence of an HTTP/1.0 request. It is the last one issued, since it
+    // closes the connection.
+    unchunked: Option[u64],
 }
 
 // What a connection still held when it was shut down.
@@ -176,6 +190,7 @@ pub fn connection_new(id: u64, limits: ConnectionLimits) -> Connection eff [Fail
         wire_head: 0,
         failure: Option::None,
         abandoned: records_new(),
+        unchunked: Option::None,
     }
 }
 
@@ -292,10 +307,44 @@ fn refuse(
     RequestEvent::RequestUndecodable(error)
 }
 
+// Queue `100 Continue` for a request whose client waits for it, once the
+// responses before it are all on the wire.
+fn continue_arriving(
+    inout c.{
+        core.next_sequence,
+        core.outbound,
+        core.retained,
+        core.slots,
+        decoder.core.head.continues,
+        decoder.core.pending,
+        wire,
+    }: Connection,
+) {
+    let bytes = CONTINUE_RESPONSE.as_bytes();
+    if !c.core.slots.is_empty() || !decoder_take_continue(inout c.decoder) {
+        return;
+    }
+    let sequence = c.core.next_sequence;
+    if connection_core_interim(inout c.core, bytes.len()) {
+        records_push(inout c.wire, false, sequence, in bytes);
+    }
+}
+
 // Issue at most one request, taking one decoder step. A decoder failure is
-// reported once.
+// reported once. A step that finds a request still arriving may queue output,
+// `100 Continue`.
 pub fn connection_poll(
-    inout c.{abandoned, core, decoder, failure, id, limits.response, ready, wire}: Connection
+    inout c.{
+        abandoned,
+        core,
+        decoder,
+        failure,
+        id,
+        limits.response,
+        ready,
+        unchunked,
+        wire
+    }: Connection
 ) -> RequestEvent {
     match connection_core_poll(inout c.core) {
         Gate::GateFailed => match c.failure {
@@ -311,6 +360,9 @@ pub fn connection_poll(
                     request.head.is_head,
                     request.head.close,
                 );
+                if request.head.http10 {
+                    c.unchunked = Option::Some(sequence);
+                }
                 RequestEvent::RequestIssued(
                     Inbound { id: RequestId { connection: c.id, sequence }, request },
                 )
@@ -318,6 +370,7 @@ pub fn connection_poll(
             NextRequest::RequestPending => if connection_core_idle(inout c.core) {
                 RequestEvent::RequestNoMore
             } else {
+                continue_arriving(inout c);
                 RequestEvent::RequestNeedInput
             },
             NextRequest::RequestRefused(error) => refuse(inout c, error),
@@ -328,7 +381,7 @@ pub fn connection_poll(
 // Answer request `id`. On a refusal the wire queue is unchanged and the
 // caller still has its response.
 pub fn connection_submit(
-    inout c.{abandoned, core, limits.response, ready, wire}: Connection,
+    inout c.{abandoned, core, limits.response, ready, unchunked, wire}: Connection,
     id: RequestId,
     in response: Response,
 ) -> Option[SubmitError] {
@@ -337,9 +390,11 @@ pub fn connection_submit(
 
 // Answer request `id` with the head of a response whose body follows in
 // chunks. The caller sends the chunks after the pending output, and issues no
-// further request until the last one has left.
+// further request until the last one has left. A response to HTTP/1.0 has no
+// chunked framing: the caller sends the body as it is, and the connection's
+// close ends it.
 pub fn connection_submit_head(
-    inout c.{abandoned, core, limits.response, ready, wire}: Connection,
+    inout c.{abandoned, core, limits.response, ready, unchunked, wire}: Connection,
     id: RequestId,
     in response: Response,
 ) -> Option[SubmitError] {
@@ -347,7 +402,7 @@ pub fn connection_submit_head(
 }
 
 fn submit(
-    inout c.{abandoned, core, limits.response, ready, wire}: Connection,
+    inout c.{abandoned, core, limits.response, ready, unchunked, wire}: Connection,
     id: RequestId,
     in response: Response,
     chunked: bool,
@@ -361,7 +416,9 @@ fn submit(
                 ResponseContext::Ordinary
             };
             let closing = response.close || close;
-            let encoded = if chunked {
+            let encoded = if chunked && c.unchunked == Option::Some(id.sequence) {
+                response_encode_unframed(in response, context, c.limits.response)
+            } else if chunked {
                 response_encode_chunked(in response, context, closing, c.limits.response)
             } else {
                 response_encode(in response, context, closing, c.limits.response)

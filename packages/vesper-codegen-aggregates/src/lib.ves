@@ -217,6 +217,8 @@ pub struct Env {
     s_box_box: u32,
     s_new: u32,
     s_with_capacity: u32,
+    s_pop: u32,
+    s_replace: u32,
     s_i128: u32,
     s_u128: u32,
     s_div: u32,
@@ -278,6 +280,8 @@ pub fn env_new(inout names: Names) -> Env {
         s_box_box: names.intern(in "Box::Box".as_bytes()),
         s_new: names.intern(in "New".as_bytes()),
         s_with_capacity: names.intern(in "WithCapacity".as_bytes()),
+        s_pop: names.intern(in "Pop".as_bytes()),
+        s_replace: names.intern(in "Replace".as_bytes()),
         s_i128: names.intern(in "i128".as_bytes()),
         s_u128: names.intern(in "u128".as_bytes()),
         s_div: names.intern(in "/".as_bytes()),
@@ -4148,8 +4152,16 @@ fn closure_refusals(
         inc(operands)
     };
     let capture_count = p.op(at);
-    let lent = inst.op == Op::Closure && u8_at(in e.cl_lent, ci) != 0;
-    if lent {
+    let mt = add(inc(at), capture_count *% 2);
+    // A handler's aliases are every local in scope: only the locals it moves,
+    // listed after them, stop being tracked.
+    if inst.op == Op::Handle {
+        for j in 0..p.op(mt) {
+            mark_sym(in syms, inout r#out, n32(p.op(add(inc(mt), j *% 2))));
+        }
+        return;
+    }
+    if u8_at(in e.cl_lent, ci) != 0 {
         return;
     }
     let used_start = u64_at(in e.cua, ci);
@@ -4157,20 +4169,14 @@ fn closure_refusals(
     for j in 0..capture_count {
         let name = n32(p.op(add(inc(at), j *% 2)));
         let slot = n32(p.op(add(add(at, 2), j *% 2)));
-        let mut used = inst.op == Op::Handle;
-        if !used {
-            for i in 0..used_count {
-                if u32_at(in e.cu, add(used_start, i)) == name {
-                    used = true;
-                }
+        for i in 0..used_count {
+            if u32_at(in e.cu, add(used_start, i)) == name {
+                mark_sym(in syms, inout r#out, name);
+                mark_sym(in syms, inout r#out, slot);
+                break;
             }
         }
-        if used {
-            mark_sym(in syms, inout r#out, name);
-            mark_sym(in syms, inout r#out, slot);
-        }
     }
-    let mt = add(inc(at), capture_count *% 2);
     for j in 0..p.op(mt) {
         mark_sym(in syms, inout r#out, n32(p.op(add(inc(mt), j *% 2))));
     }
@@ -4820,11 +4826,18 @@ pub fn temporary_drops(
                 owned = dest >= nv || is_slot == 0;
             } else if inst.op == Op::Seq {
                 let label = p.pool_row(op_s(in ops_s, operands)).label;
-                owned = label == e.s_new || label == e.s_with_capacity;
+                // `pop` and `replace` hand back a value that the sequence or
+                // place gives up.
+                owned = label == e.s_new
+                    || label == e.s_with_capacity
+                    || (label == e.s_pop || label == e.s_replace)
+                        && may_need_drop(inout c, inst.ty);
             } else if inst.op == Op::Tiled {
                 // Only the constructors produce an owning handle. The
                 // column calls borrow it through the last load or store.
                 owned = inst.ty != NONE32 && c.types.name(inst.ty) == c.world.k.tiled_seq;
+            } else if inst.op == Op::Handle {
+                owned = may_need_drop(inout c, inst.ty);
             } else if inst.op == Op::Data || inst.op == Op::Tuple {
                 // The constructor owns its fields. Inlining can forward it
                 // to a continuation parameter before a wildcard discards it.

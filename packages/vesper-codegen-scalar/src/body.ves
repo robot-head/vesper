@@ -1,6 +1,6 @@
 // The body plan of the native walk's whole-function hook (#2094, parts 6a-6c
 // of #1509): for each scalar function, every Cranelift builder call
-// `Codegen::ir_graph_at` (src/native.rs) makes for its body, in order, so
+// `Codegen::ir_graph_at` makes for its body, in order, so
 // that @vesper/codegen-scalar-emit's `body_hook` can emit the whole body
 // on the lent builder.
 //
@@ -286,6 +286,9 @@ pub const LANE_WORDS: u64 = 6;
 // The receiver of a lowered generator's step (@vesper/ast's
 // `GENERATOR_RECEIVER`).
 const GENERATOR_RECEIVER: Str = "$generator_self";
+
+// What the name of a generic function's instance holds (`f$mono$<keys>`).
+const MONO_INSTANCE_MARK: Str = "$mono$";
 // The workers prelude's scheduler (src/atomics.rs `PARALLEL_FOR`).
 const PARALLEL_FOR: Str = "parallel_for";
 const PARALLEL_FOR_LEN: u64 = 12;
@@ -946,16 +949,16 @@ const BOX_NEW_LABEL: Str = "BoxNew";
 const VTABLE_STUB: Str = "vtable$";
 // What separates a stub's name from the `self` type in a method's name.
 const VTABLE_SEPARATOR: u8 = b'$';
-// `fnv1a64` (src/native.rs) and the `|` between the vtable key's types.
+// `fnv1a64` and the `|` between the vtable key's types.
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
 const VTABLE_KEY_SEPARATOR: u8 = 124;
-// A sequence header's length word (src/seq/native.rs `LEN`).
+// A sequence header's length word.
 const HEADER_LEN_OFFSET: u64 = 0;
 // The bits of a literal byte and of the word it is packed into.
 const BYTE_BITS: u32 = 8;
 const WORD_BITS: u32 = 64;
-// The header words (src/strings/native.rs, src/seq/native.rs): a
+// The header words: a
 // string's `{len, cap, data}`, a slice view's `{handle, start, len}`.
 const STR_LEN_OFFSET: u64 = 0;
 const SLICE_LEN_OFFSET: u64 = 16;
@@ -2707,6 +2710,92 @@ impl Gen {
         extra.extend(in fields.as_slice());
         self.recycle_words(sink covered);
         self.recycle_words(sink fields);
+        if !data {
+            self.body_repeat_operands(in h, inout ops);
+        }
+        true
+    }
+
+    // `[x; n]` lowers each element to its own constant or read, then its
+    // conversion for a suffixed literal. When every element of a tuple is the
+    // same such value, each field takes the first one's, which the emitter can
+    // then store by a loop.
+    fn body_repeat_operands(in self, in h: Header, inout ops: ChunkSeq[u64]) {
+        let n = ops.len();
+        if n < 2 {
+            return;
+        }
+        let f = self.program.function(self.fi);
+        // An operand is an index into the typed values (`h.vid`), which
+        // skips the IR values that have no type.
+        let head = self.body_def_index(f, u64_at(in h.vid, u64_at(in ops, 0)));
+        let last = self.body_def_index(f, u64_at(in h.vid, u64_at(in ops, n -% 1)));
+        if head == NONE64 || last == NONE64 || last < head {
+            return;
+        }
+        let mut start = head;
+        let first = self.program.inst(head);
+        if first.op == Op::Unary {
+            start = self.body_def_index(f, self.program.op(inc(first.a)));
+            if start == NONE64 || start > head {
+                return;
+            }
+        }
+        // Only these run from the first element to the last, so no write
+        // separates two reads.
+        for x in start..inc(last) {
+            let inst = self.program.inst(x);
+            let pure = inst.op == Op::Const
+                || inst.op == Op::Read
+                || (inst.op == Op::Unary && inst.fallible == 0);
+            if !pure {
+                return;
+            }
+        }
+        for k in 1..n {
+            let at = self.body_def_index(f, u64_at(in h.vid, u64_at(in ops, k)));
+            if at == NONE64 || at <= head || at > last || !self.body_same_value(f, head, at) {
+                return;
+            }
+        }
+        for k in 1..n {
+            let value = u64_at(in ops, 0);
+            set(inout ops, k, value);
+        }
+    }
+
+    // Whether instructions `x` and `y` of `f` give the same value: the same
+    // constant or read, or the same conversion of one.
+    fn body_same_value(in self, f: FnRow, x: u64, y: u64) -> bool {
+        let a = self.program.inst(x);
+        let b = self.program.inst(y);
+        if a.op != b.op || a.ty != b.ty || a.n != b.n {
+            return false;
+        }
+        if a.op != Op::Unary {
+            return self.body_same_operands(a, b);
+        }
+        let from_a = self.body_def_index(f, self.program.op(inc(a.a)));
+        let from_b = self.body_def_index(f, self.program.op(inc(b.a)));
+        if self.program.op(a.a) != self.program.op(b.a) || from_a == NONE64 || from_b == NONE64 {
+            return false;
+        }
+        let c = self.program.inst(from_a);
+        let d = self.program.inst(from_b);
+        (c.op == Op::Const || c.op == Op::Read)
+            && c.op == d.op
+            && c.ty == d.ty
+            && c.n == d.n
+            && self.body_same_operands(c, d)
+    }
+
+    // Whether two instructions of one size have the same operand words.
+    fn body_same_operands(in self, a: InstRow, b: InstRow) -> bool {
+        for j in 0..a.n {
+            if self.program.op(add(a.a, j)) != self.program.op(add(b.a, j)) {
+                return false;
+            }
+        }
         true
     }
 
@@ -3975,6 +4064,7 @@ impl Gen {
         let handler_inline = handler_inline_row(
             in self.ctx.types,
             in self.ctx.names,
+            in self.ctx.world,
             syms,
             effects,
         );
@@ -4264,6 +4354,7 @@ impl Gen {
         let handler_inline = handler_inline_row(
             in self.ctx.types,
             in self.ctx.names,
+            in self.ctx.world,
             syms,
             effects,
         );
@@ -5419,7 +5510,7 @@ impl Gen {
         // A sequence or `String` the frame frees is one of its drop slots.
         if !self.body_is_box(ty) {
             let mut slots = self.take_words();
-            let owned = self.body_drop_slots(f, in h, inout slots) && word_in(in slots, name);
+            let owned = self.body_drop_slots(self.fi, in h, inout slots) && word_in(in slots, name);
             self.recycle_words(sink slots);
             return owned;
         }
@@ -11580,7 +11671,7 @@ impl Gen {
                     )
                 {
                     // A foreign operation the plan does not cover (no facts row)
-                    // stays on the walk, even where its callee word names a
+                    // is refused, even where its callee word names a
                     // trampoline target (#7069).
                     return false;
                 }
@@ -11664,12 +11755,11 @@ impl Gen {
                     );
                     // A call through a vtable stub (#3987) lends its boxed
                     // receiver as the block, `inout` or not: the arguments
-                    // are plain operands, and the scalar result's lane
-                    // follows the size word.
+                    // are operands lent as a direct call lends them, and the
+                    // scalar result's lane follows the size word.
                     if dyn_stub
                         && ((kind != INST_CALL && kind != INST_FAIL_CALL)
-                            || (kind == INST_FAIL_CALL && product)
-                            || self.body_kind(i.ty) != 0)
+                            || (kind == INST_FAIL_CALL && product))
                     {
                         return false;
                     }
@@ -11726,13 +11816,13 @@ impl Gen {
                                 }
                             )
                         );
-                        // A vtable stub takes plain operands only.
+                        // A vtable stub takes no vector copy.
                         let read = if dyn_stub {
                             self.body_kind(arg_ty)
                         } else {
                             self.body_read_kind(at, arg_ty)
                         };
-                        if read == NONE64 || (dyn_stub && read != 0) {
+                        if read == NONE64 {
                             return false;
                         }
                         extra.push(read);
@@ -14288,7 +14378,7 @@ impl Gen {
         false
     }
 
-    // A block's terminator, or false to leave the function to Rust.
+    // A block's terminator, or false to refuse the function.
     fn body_terminator(
         inout self,
         in h: Header,
@@ -14809,13 +14899,14 @@ impl Gen {
         false
     }
 
-    // The sequence drop slots of `f` (`fip::seq_drop_plan`, #2653): its
+    // The sequence drop slots of graph `fi` (`fip::seq_drop_plan`, #2653): its
     // `ChunkSeq` locals and `sink` sequence parameters, by name. False when
     // the walk handles a sink parameter whose aggregate fields need drops,
     // or a use or element drop this plan cannot represent. Match terminators
     // test source patterns. The target blocks' Bind instructions name the
     // actual locals, which may shadow an outer slot.
-    fn body_drop_slots(inout self, f: FnRow, in h: Header, inout slots: ChunkSeq[u64]) -> bool {
+    fn body_drop_slots(inout self, fi: u64, in h: Header, inout slots: ChunkSeq[u64]) -> bool {
+        let f = self.program.function(fi);
         let mut tree = self.take_words();
         for k in 0..h.pty.len() {
             if (
@@ -14876,7 +14967,6 @@ impl Gen {
                 && !self.body_borrowed_param(in h, name)
                 && !(self.body_moved_out(f, name) && self.body_taken_by_closure(f, name))
                 && !self.body_static_string_local(f, name)
-                && !self.body_handler_aliased(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
                 // (`fip::seq_drop_plan`'s `SeqDrop::Str`): its header's
@@ -14983,8 +15073,11 @@ impl Gen {
         if slots.is_empty() {
             return true;
         }
-        // Names bound from a borrow or moved into a handler are owned elsewhere.
+        // Names bound from a borrow are owned elsewhere. A handled body
+        // shares the slots of the locals it moves, so a move there leaves the
+        // slot empty; a clause moves from a copy (`handler_clause_moves`).
         let mut refused = self.take_words();
+        self.handler_clause_moves(fi, false, inout refused);
         // value id -> its defining instruction + 1
         let mut defs = self.take_words();
         for bi in 0..f.bc {
@@ -15031,9 +15124,6 @@ impl Gen {
                         }
                     }
                     self.recycle_words(sink taken);
-                }
-                if i.op == Op::Handle {
-                    self.handler_moved_names(i, inout refused);
                 }
                 if i.op == Op::Write {
                     let write_place = match self.program.ops.try_get(i.a) {
@@ -15482,14 +15572,15 @@ impl Gen {
     }
 
     // Whether instruction `x` makes a value nothing else owns: a call,
-    // constructor, tuple or `ChunkSeq::with_capacity` result, or a local
-    // moved out of its drop slot.
+    // constructor, tuple, `handle`, `ChunkSeq::with_capacity`, `pop` or
+    // `replace` result, or a local moved out of its drop slot.
     fn body_makes_owned(inout self, in h: Header, f: FnRow, x: u64) -> bool {
         let op = self.program.inst(x).op;
         op == Op::Call
             || op == Op::Data
             || op == Op::Tuple
-            || self.body_allocates(x)
+            || op == Op::Handle
+            || self.body_gives_owned(x)
             || self.body_moved_read(in h, f, x)
     }
 
@@ -15550,14 +15641,18 @@ impl Gen {
         jumps != 0
     }
 
-    // Whether `x` is a `ChunkSeq::with_capacity`, whose result owns storage.
-    fn body_allocates(inout self.{ctx.names, ops.seq_with_capacity, program}, x: u64) -> bool {
+    // Whether `x` is a sequence operation whose result the program owns: a
+    // `ChunkSeq::with_capacity`, or the value `pop` or `replace` takes out.
+    fn body_gives_owned(inout self.{ctx.names, ops.seq_with_capacity, program}, x: u64) -> bool {
         let inst = self.program.inst(x);
         if inst.op != Op::Seq {
             return false;
         }
         let row = self.program.pool_row(self.program.op(inst.a));
-        seq_pool_label(inout self.ctx.names, row.kind, row.label) == self.ops.seq_with_capacity
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
+        label == self.ops.seq_with_capacity
+            || self.ctx.names.spells(label, in POP_LABEL.as_bytes())
+            || self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
     }
 
     // Whether `x` moves a whole local out of its drop slot, which leaves
@@ -16164,10 +16259,11 @@ impl Gen {
         false
     }
 
-    // Whether `value` is a temporary nothing else owns: a call, constructor
-    // or tuple makes it, or it is a block parameter every jump passes such a
-    // temporary, as an inlined callee's returns do.
-    fn body_owned_temporary(in self, f: FnRow, value: u64, depth: u64) -> bool {
+    // Whether `value` is a temporary nothing else owns: a call, constructor,
+    // tuple or `handle` makes it, or `pop` or `replace` takes it out, or it
+    // is a block parameter every jump passes such a temporary, as an inlined
+    // callee's returns do.
+    fn body_owned_temporary(inout self, f: FnRow, value: u64, depth: u64) -> bool {
         if depth > MAX_FORWARD_DEPTH {
             return false;
         }
@@ -16178,7 +16274,12 @@ impl Gen {
                 let inst = self.program.inst(add(row.i0, j));
                 if widen_u64(inst.dest) == value {
                     let op = inst.op;
-                    if op != Op::Call && op != Op::Data && op != Op::Tuple {
+                    if op != Op::Call
+                        && op != Op::Data
+                        && op != Op::Tuple
+                        && op != Op::Handle
+                        && !self.body_gives_owned(add(row.i0, j))
+                    {
                         return false;
                     }
                     made = true;
@@ -16320,7 +16421,7 @@ impl Gen {
     }
 
     // A temporary may be consumed by its selected arm.
-    fn body_fresh_match(in self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
+    fn body_fresh_match(inout self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
         self.body_owned_temporary(f, value, 0)
             && self.body_match_only(f, value, false, inout targets)
     }
@@ -16524,7 +16625,7 @@ impl Gen {
 
     // Whether `value` is a temporary that one destructuring bind, and
     // nothing else, takes apart.
-    fn body_fresh_bind(in self, f: FnRow, value: u64) -> bool {
+    fn body_fresh_bind(inout self, f: FnRow, value: u64) -> bool {
         if self.body_operand_uses(f, value) != 1 || !self.body_owned_temporary(f, value, 0) {
             return false;
         }
@@ -16796,29 +16897,6 @@ impl Gen {
         bound
     }
 
-    // Whether an `Op::Handle` of `f` names local `name` through an alias:
-    // `fip::seq_drop_plan` plans no `String` slot for one (the handler's
-    // graphs name it, and a string they name is not tracked).
-    fn body_handler_aliased(in self, f: FnRow, name: u64) -> bool {
-        for bi in 0..f.bc {
-            let block = self.program.block(add(f.b0, bi));
-            for ii in 0..block.ic {
-                let inst = self.program.inst(add(block.i0, ii));
-                if inst.op != Op::Handle {
-                    continue;
-                }
-                let aliases = self.program.op(add(inst.a, HANDLE_ALIAS_COUNT));
-                for k in 0..aliases {
-                    let at = add(add(inst.a, inc(HANDLE_ALIAS_COUNT)), k *% HANDLE_ALIAS_WORDS);
-                    if self.program.op(inc(at)) == name {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
     // Whether `f` reads local `name` by `sink` anywhere (`Op::Read`'s
     // root, path and pass), which moves it out.
     // Whether the value `v` of graph `f` is only lent (§4.2): called, or passed
@@ -17066,7 +17144,7 @@ impl Gen {
     // The names the closure of instruction `x` takes from `f`: captures it
     // does not borrow, and moves of names it holds no borrow of. False for a
     // closure whose graph cannot be read.
-    fn body_closure_owned(inout self, f: FnRow, x: u64, inout taken: ChunkSeq[u64]) -> bool {
+    pub fn body_closure_owned(inout self, f: FnRow, x: u64, inout taken: ChunkSeq[u64]) -> bool {
         let i = self.program.inst(x);
         let cfi = closure_graph_of(in self.program, in self.ctx.names, x);
         if cfi == NONE64 || cfi >= self.program.fn_count() {
@@ -17646,7 +17724,7 @@ impl Gen {
         n.kind == TyKind::Named && n.n == 1 && n.name == self.ctx.world.k.chunk_seq
     }
 
-    // `in_param_registers` (src/native.rs) of parameter `name`, a word:
+    // `in_param_registers` of parameter `name`, a word:
     // an `in` parameter stays a register when the graph calls nothing
     // (`bounds_hoist::calls_out`) and nothing writes or binds it or lends
     // it other than `in`.
@@ -19952,7 +20030,7 @@ impl Gen {
         let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
         swap(inout self.drops, inout slots);
         slots.clear();
-        if !self.body_drop_slots(f, in h, inout slots) {
+        if !self.body_drop_slots(fi, in h, inout slots) {
             swap(inout self.drops, inout slots);
             swap(inout self.body_graph_words, inout graph_words);
             swap(inout self.body_header_buf, inout h);
@@ -20252,8 +20330,10 @@ impl Gen {
         } else {
             h.params.len()
         };
+        // A session entry takes no failure record: its failure exits write the
+        // session context.
         o.push(
-            if nfail == 0 {
+            if nfail == 0 || self.session_active {
                 parameters
             } else {
                 inc(parameters)
@@ -20551,12 +20631,14 @@ pub fn function_effects(in program: Program, in ctx: Ctx, f: FnRow) -> u32 {
     ctx.types.node(effects).r2
 }
 
-// Whether some function of `program` is a generator's step.
-fn has_generators(in program: Program, in names: Names) -> bool {
+// Whether some function of `program` is the step of a generic generator,
+// whose row may come from a row argument.
+fn has_generic_generators(in program: Program, in names: Names) -> bool {
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
         if program.op(f.ha) != 0
             && names.spells(n32(program.op(inc(f.ha))), in GENERATOR_RECEIVER.as_bytes())
+            && names.contains(f.name, in MONO_INSTANCE_MARK.as_bytes())
         {
             return true;
         }
@@ -20577,7 +20659,9 @@ fn labelled_row(in types: Types, effects: u32) -> bool {
 
 // A generator's operations go to the handlers its row arguments named where
 // it was made, not the ones around the step that runs them, so a program with
-// generators expands no labelled row: a generator's instance can name one.
+// generic generators expands no labelled row: such an instance can name one.
+// The operations of a generator that is not generic go to the handlers around
+// its step, as a call's do.
 fn inline_effect_row(
     in program: Program,
     in ctx: Ctx,
@@ -20587,7 +20671,7 @@ fn inline_effect_row(
     generators: bool,
 ) -> bool {
     let effects = function_effects(in program, in ctx, f);
-    if handler_inline_row(in ctx.types, in ctx.names, syms, effects)
+    if handler_inline_row(in ctx.types, in ctx.names, in ctx.world, syms, effects)
         && !(generators && labelled_row(in ctx.types, effects))
     {
         return true;
@@ -20789,7 +20873,7 @@ pub fn fn_rows(in program: Program) -> ChunkSeq[u64] {
 pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let syms = syms_new(inout ctx.names, in ctx.world);
-    let generators = has_generators(in program, in ctx.names);
+    let generators = has_generic_generators(in program, in ctx.names);
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
         if inline_effect_row(in program, in ctx, ops, syms, f, generators)

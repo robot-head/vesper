@@ -29,6 +29,7 @@ use @vesper/loom-registry::{
 };
 use @vesper/loom-sources::{Pinned, locked_releases};
 use @vesper/loom-tlog::{Checkpoint, Policy};
+use @vesper/loom-tuf::{Tree, new_tree};
 use @vesper/manifest-core::parse_manifest;
 use self::remote::{
     ACCEPTED,
@@ -377,6 +378,7 @@ fn trust(
     in state: Slice[u8],
     in cache: Slice[u8],
     inout run: Run,
+    inout tiles: Tree,
 ) -> Result[Trusted, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let found = config(in manifest, registry)?;
     let pin = found.root_sha256.as_slice();
@@ -423,7 +425,13 @@ fn trust(
         cache: copy_of(in cache),
     };
     let mut heads: ChunkSeq[Checkpoint] = ChunkSeq::new[Checkpoint]();
-    let _ = current_checkpoint(in site, in policy, in directory.as_slice(), inout heads)?;
+    let _ = current_checkpoint(
+        in site,
+        in policy,
+        in directory.as_slice(),
+        inout tiles,
+        inout heads,
+    )?;
     let Option::Some(checkpoint) = heads.pop() else {
         return Result::Err(about(in index, in "no checkpoint"));
     };
@@ -486,6 +494,7 @@ fn check_record(
     in record: Record,
     in trusted: Trusted,
     in vouches: Vouches,
+    inout tiles: Tree,
 ) -> Result[bool, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
     if !countersigned(in record, in trusted.keys.countersig_key.as_slice()) {
         return Result::Err(
@@ -497,6 +506,7 @@ fn check_record(
         in trusted.checkpoint,
         record.tlog_seq,
         in record.leaf.as_slice(),
+        inout tiles,
     )? {
         return Result::Err(
             release_failure(in record, in "the record is not in the transparency log"),
@@ -663,6 +673,8 @@ fn synced_once(in request: SyncRequest, inout behind: bool) -> Result[Synced, Ch
 
     let mut trusted: ChunkSeq[Trusted] = ChunkSeq::new[Trusted]();
     let mut run = new_run();
+    // The log tiles downloaded so far, kept for the records that share them.
+    let mut tiles = new_tree();
     for i in 0..served.len() {
         if let Option::Some(package) = served.try_get(i) {
             if trusted_at(in trusted.as_slice(), package.registry) == Option::None {
@@ -675,6 +687,7 @@ fn synced_once(in request: SyncRequest, inout behind: bool) -> Result[Synced, Ch
                         in request.home.as_slice(),
                         in cache.as_slice(),
                         inout run,
+                        inout tiles,
                     )?,
                 );
             }
@@ -723,7 +736,12 @@ fn synced_once(in request: SyncRequest, inout behind: bool) -> Result[Synced, Ch
                         continue;
                     }
                     if let Option::Some(record) = records.try_get(at) {
-                        let _ = check_record(in record, in registry, in signed.vouches)?;
+                        let _ = check_record(
+                            in record,
+                            in registry,
+                            in signed.vouches,
+                            inout tiles,
+                        )?;
                         let pinned = is_pinned(in pins.as_slice(), in record);
                         if pinned {
                             locked.push(at);

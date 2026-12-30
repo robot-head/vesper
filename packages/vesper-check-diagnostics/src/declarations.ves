@@ -24,20 +24,18 @@ use @vesper/check-data::types::TyMode;
 use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
 use self::unknown_types::{
-    EX_HANDLE,
+    BodySites,
     FINDING_ISA_ENTRY,
     FINDING_REGION_ARITY,
     FINDING_REGION_LABEL,
+    FINDING_TYPE_ARITY,
     FINDING_UNKNOWN_EFFECT,
     FINDING_UNREAD,
     FINDING_VECTOR,
     TypeFinding,
-    annotated_closures,
-    annotated_lets,
     effect_at,
     effect_decl_node,
     fn_node,
-    is_effect_op,
     is_isa_entry,
     row_names,
     stmt_node,
@@ -48,7 +46,7 @@ use self::unknown_types::{
 // `FieldNode::modality` of a field with no modality written.
 const NO_MODALITY: u8 = 3;
 
-fn adt_at(in a: Ast, i: u64) -> AdtNode {
+pub fn adt_at(in a: Ast, i: u64) -> AdtNode {
     a.adts.get_or(
         idx_from_raw[AdtNode](wrapping_u32(i)),
         AdtNode {
@@ -203,6 +201,9 @@ pub const DECL_VECTOR_SHAPE: u8 = 8;
 // AST effect node).
 pub const DECL_ISA_ENTRY: u8 = 9;
 pub const DECL_LINEAR_SUSPENSION: u8 = 10;
+// E0205 for the type `name` given `count` type arguments where it takes
+// `other`.
+pub const DECL_TYPE_ARITY: u8 = 11;
 // The `owner` of a row that belongs to no function.
 pub const NO_OWNER: u64 = 18446744073709551615;
 
@@ -288,6 +289,8 @@ fn push_unknown(in names: Slice[TypeFinding], start: u64, end: u64, inout rows: 
             DECL_VECTOR_SHAPE
         } else if finding.kind == FINDING_ISA_ENTRY {
             DECL_ISA_ENTRY
+        } else if finding.kind == FINDING_TYPE_ARITY {
+            DECL_TYPE_ARITY
         } else {
             DECL_UNKNOWN_TYPE
         };
@@ -330,15 +333,7 @@ fn text_before(in x: Slice[u8], in y: Slice[u8]) -> bool {
 }
 
 fn same_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
-    if x.len() != y.len() {
-        return false;
-    }
-    for i in 0..x.len() {
-        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(0) {
-            return false;
-        }
-    }
-    true
+    x.eq(in y)
 }
 
 // The world's ADT named `text`, or `NO_MATCH`.
@@ -362,9 +357,14 @@ fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u64 {
 // With `types`, the unknown type names of the declared types
 // (unknown_types.ves) add their E0101 rows in place: the caller checked that
 // the module's declared sites are all walkable.
-pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq[DeclRow]] {
+pub fn declaration_rows(
+    in a: Ast,
+    inout ck: Ck,
+    types: bool,
+    in bodies: Slice[BodySites],
+) -> Option[ChunkSeq[DeclRow]] {
     let mut broken = take_vector[u64](inout ck.work.words);
-    let checked = declaration_rows_with_buffers(in a, in ck, types, inout broken);
+    let checked = declaration_rows_with_buffers(in a, in ck, types, in bodies, inout broken);
     return_vector[u64](inout ck.work.words, sink broken);
     checked
 }
@@ -373,6 +373,7 @@ fn declaration_rows_with_buffers(
     in a: Ast,
     in ck: Ck,
     types: bool,
+    in bodies: Slice[BodySites],
     inout broken: ChunkSeq[u64],
 ) -> Option[ChunkSeq[DeclRow]] {
     let mut names = ChunkSeq::new[TypeFinding]();
@@ -524,7 +525,10 @@ fn declaration_rows_with_buffers(
     for i in 0..a.fns.len() {
         let f = fn_at(in a, i);
         let mut found: ChunkSeq[DeclRow] = ChunkSeq::new[DeclRow]();
-        let operation = types && is_effect_op(in a, i);
+        let operation = match bodies.try_get(i) {
+            Option::Some(body) => body.operation,
+            Option::None => false,
+        };
         if types && !operation {
             names.clear();
             if !type_names(in a, in ck, f.result, f.generics, inout names) {
@@ -557,74 +561,9 @@ fn declaration_rows_with_buffers(
             }
             push_unknown(in names.as_slice(), widen_u64(f.start), widen_u64(f.end), inout found);
         }
-        if types && !operation {
-            let lets = annotated_lets(in a, f);
-            for l in 0..lets.len() {
-                let st = stmt_node(in a, lets.try_get(l).unwrap_or(0));
-                names.clear();
-                if !type_names(in a, in ck, st.ty, f.generics, inout names) {
-                    return Option::None;
-                }
-                let value = expr_at(in a, st.value);
-                let before = found.len();
-                push_unknown(
-                    in names.as_slice(),
-                    widen_u64(value.start),
-                    widen_u64(value.end),
-                    inout found,
-                );
-                for r in before..found.len() {
-                    let mut site = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));
-                    site.body = true;
-                    let _ = found.try_set(r, site);
-                }
-            }
-            // The effect type arguments of each handler of the body come where
-            // core typing checks the handler, as a closure's annotations do.
-            for h in 0..a.exprs.len() {
-                let handler = expr_at(in a, wrapping_u32(h));
-                if handler.kind != EX_HANDLE || handler.start < f.start || handler.end > f.end {
-                    continue;
-                }
-                let effect = effect_at(in a, handler.a);
-                if is_isa_entry(in a, effect) {
-                    continue;
-                }
-                for t in 0..list_len(in a, effect.args) {
-                    let arg = list_at(in a, effect.args, t);
-                    if !closure_site(in a, in ck, f, arg, handler.start, handler.end, inout found) {
-                        return Option::None;
-                    }
-                }
-            }
-            let closures = annotated_closures(in a, f);
-            for c in 0..closures.len() {
-                let closure = expr_at(in a, closures.try_get(c).unwrap_or(0));
-                if !closure_site(
-                    in a,
-                    in ck,
-                    f,
-                    closure.c,
-                    closure.start,
-                    closure.end,
-                    inout found,
-                ) {
-                    return Option::None;
-                }
-                for p in 0..list_len(in a, closure.a) {
-                    let param = param_at(in a, list_at(in a, closure.a, p));
-                    if !closure_site(
-                        in a,
-                        in ck,
-                        f,
-                        param.ty,
-                        param.start,
-                        param.end,
-                        inout found,
-                    ) {
-                        return Option::None;
-                    }
-                }
+        if let Option::Some(body) = bodies.try_get(i) {
+            if !body.operation && !body_rows(in a, in ck, f, in body, inout names, inout found) {
+                return Option::None;
             }
         }
         for r in 0..found.len() {
@@ -634,6 +573,65 @@ fn declaration_rows_with_buffers(
         }
     }
     Option::Some(rows)
+}
+
+// Body annotations in the order used by the unknown-name check.
+fn body_rows(
+    in a: Ast,
+    in ck: Ck,
+    f: FnNode,
+    in body: BodySites,
+    inout names: ChunkSeq[TypeFinding],
+    inout found: ChunkSeq[DeclRow],
+) -> bool {
+    for id in body.lets.as_slice() {
+        let st = stmt_node(in a, id);
+        names.clear();
+        if !type_names(in a, in ck, st.ty, f.generics, inout names) {
+            return false;
+        }
+        let value = expr_at(in a, st.value);
+        let before = found.len();
+        push_unknown(
+            in names.as_slice(),
+            widen_u64(value.start),
+            widen_u64(value.end),
+            inout found,
+        );
+        for r in before..found.len() {
+            let mut site = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));
+            site.body = true;
+            let _ = found.try_set(r, site);
+        }
+    }
+    // The effect type arguments of each handler of the body come where
+    // core typing checks the handler, as a closure's annotations do.
+    for id in body.handlers.as_slice() {
+        let handler = expr_at(in a, id);
+        let effect = effect_at(in a, handler.a);
+        if is_isa_entry(in a, effect) {
+            continue;
+        }
+        for t in 0..list_len(in a, effect.args) {
+            let arg = list_at(in a, effect.args, t);
+            if !closure_site(in a, in ck, f, arg, handler.start, handler.end, inout found) {
+                return false;
+            }
+        }
+    }
+    for id in body.closures.as_slice() {
+        let closure = expr_at(in a, id);
+        if !closure_site(in a, in ck, f, closure.c, closure.start, closure.end, inout found) {
+            return false;
+        }
+        for p in 0..list_len(in a, closure.a) {
+            let param = param_at(in a, list_at(in a, closure.a, p));
+            if !closure_site(in a, in ck, f, param.ty, param.start, param.end, inout found) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // The rows of one annotation of a closure of `f`: its result (the closure's

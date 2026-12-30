@@ -185,23 +185,23 @@ theorem declared_restriction (adts : Array AdtNode) (variants : Array VariantNod
     (fields : Array FieldNode) (rows : Array GenericNode)
     (typed : UInt32 → Value) (mentions : UInt32 → UInt32 → Bool) (facts : UInt32 → UInt64)
     (value : Value) (key : UInt32) (paramsFor : UInt32 → UInt32)
-    (project : ProjectionResume) (cut : ValueFieldResume) (k : ValueVariantResume)
-    (rest : ValueAdtResume) (fits : adts.size < 2 ^ 64)
+    (project : ProjectionResume) (cut : FieldResume) (k : VariantResume)
+    (rest : AdtResume) (fits : adts.size < 2 ^ 64) (index : NameTables) (tables : index.Holds adts)
     (axis : Axis) (t base : UInt32) (marks : List Mark)
     (found : fieldDeclaration adts variants fields q.lists q.pool q.missing value.name key 0 adts.size = t)
     (present : t ≠ q.missing) (wrapped : Peels q.arena t base marks)
     (required : has (annotations marks) (restriction axis) = true) :
     ∃ d, ∀ extra (b : BaseResume) (a : MarkResume),
-      let read := fun o f => fieldValueExec adts variants fields q.lists q.pool q.missing o f
+      let read := fun o f => fieldValueExec adts variants fields q.lists q.pool index q.missing o f
         typed (markRun q (d + extra) a) cut k rest
       has (projectionExec q.missing rows q.types q.lists q.pool (baseRun q (d + extra) b)
         mentions typed facts value read paramsFor key project).bits (restriction axis) = true := by
   obtain ⟨d, agree⟩ := (query_exact q t base (annotations marks)).mpr ⟨marks, wrapped, rfl⟩
   refine ⟨d, ?_⟩
   intro extra b a read
-  apply field_projection_restriction adts variants fields q.lists q.pool q.missing key
+  apply field_projection_restriction adts variants fields q.lists q.pool index q.missing key
     typed (markRun q (d + extra) a) rows q.types (baseRun q (d + extra) b)
-    mentions facts value paramsFor project cut k rest fits axis
+    mentions facts value paramsFor project cut k rest fits tables axis
   · exact found ▸ present
   · right
     rw [found, (Prod.mk.inj (agree extra b a).2).1]
