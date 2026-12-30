@@ -1176,6 +1176,8 @@ pub struct Ck {
     lent_closure: u64,
     // The start of the closure a `let` is binding, or NONE64.
     bound_closure: u64,
+    // The start of the closure a call is typing as an argument, or NONE64.
+    argument_closure: u64,
     // The bodies of the round's lent closures (`LENT_BODY_WORDS` each),
     // which borrow their captures `in` (§4.2).
     pub lent_bodies: ChunkSeq[u64],
@@ -1452,6 +1454,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         moves: moves_clone_in_heap(in ck.moves),
         lent_closure: ck.lent_closure,
         bound_closure: ck.bound_closure,
+        argument_closure: ck.argument_closure,
         lent_bodies: copy_seq[u64](in ck.lent_bodies),
         element_view: ck.element_view,
         emit_type_rows: ck.emit_type_rows,
@@ -1953,6 +1956,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         moves: moves_new(),
         lent_closure: NONE64,
         bound_closure: NONE64,
+        argument_closure: NONE64,
         lent_bodies: ChunkSeq::new[u64](),
         element_view: NO_ELEMENT_VIEW,
         emit_type_rows: true,
@@ -7476,6 +7480,16 @@ fn with_mode(inout ck.{ctx.types, work.ids, work.bytes}: Ck, ty: u32, m: u8) -> 
     if node.kind != TyKind::Fn || node.mode == m {
         return ty;
     }
+    remade_fn(inout ck, ty, m, node.r)
+}
+
+// The function type `ty` with the result `result`.
+fn with_result(inout ck.{ctx.types, work.ids, work.bytes}: Ck, ty: u32, result: u32) -> u32 {
+    remade_fn(inout ck, ty, ck.ctx.types.node(ty).mode, result)
+}
+
+fn remade_fn(inout ck.{ctx.types, work.ids, work.bytes}: Ck, ty: u32, m: u8, result: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
     let mut items = take_vector[u32](inout ck.work.ids);
     let mut passes = take_vector[u8](inout ck.work.bytes);
     for i in 0..w(node.n) {
@@ -7483,7 +7497,7 @@ fn with_mode(inout ck.{ctx.types, work.ids, work.bytes}: Ck, ty: u32, m: u8) -> 
         passes.push(ck.ctx.types.param_pass(ty, i));
     }
     let updated = ck.ctx.types
-        .mk_with(TyKind::Fn, m, node.name, in items, in passes, node.r, node.r2, node.lit);
+        .mk_with(TyKind::Fn, m, node.name, in items, in passes, result, node.r2, node.lit);
     return_vector[u32](inout ck.work.ids, sink items);
     return_vector[u8](inout ck.work.bytes, sink passes);
     updated
@@ -7645,6 +7659,8 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     ck.lent_closure = NONE64;
     let bound = ck.bound_closure == ex.start;
     ck.bound_closure = NONE64;
+    let argument = ck.argument_closure == ex.start;
+    ck.argument_closure = NONE64;
     // `valid_type` of the written result, then of each parameter.
     annotation_site(inout ck, ex.start, ex.end, ANNOTATION_CLOSURE);
     for i in 0..w(sig.param_count) {
@@ -7808,8 +7824,9 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return hole;
     }
     expect_type(inout ck, result, actual, body_ex.start, body_ex.end);
-    // The result type comes from the parameter the closure is passed to.
-    let open = expects_fn && sig.result == hole;
+    // A body of literals stays untyped while the call has still to bind the
+    // result, so another argument can give the literals their kind.
+    let open = argument && expects_fn && sig.result == hole && holds_only_literals(in ck, ex.x);
     let closure_result = if open {
         if result == hole {
             actual
@@ -9073,6 +9090,59 @@ pub fn constrain_literals(inout ck: Ck, e: u32, target: u32) {
             constrain_literals(inout ck, ck.arm(add(w(ex.a), i)).body, target);
         }
     }
+}
+
+// Whether `constrain_literals` reaches every literal of `e`: it is an integer
+// literal, or a tuple or constructor of them.
+fn holds_only_literals(in ck: Ck, e: u32) -> bool {
+    let ex = ck.ex(e);
+    if ex.kind == E_INT {
+        return true;
+    }
+    if ex.kind == E_TUPLE {
+        for i in 0..w(ex.n) {
+            if ck.ex(ck.kid(add(w(ex.a), i))).kind != E_INT {
+                return false;
+            }
+        }
+        return ex.n != 0;
+    }
+    if ex.kind != E_CALL || ex.y != 0 || ck.ex(ex.x).kind != E_NAME || is_box_new(in ck, ex) {
+        return false;
+    }
+    let callee = ck.ex(ex.x);
+    if ctor_of(in ck, callee.y, callee.z).is_none() {
+        return false;
+    }
+    for i in 0..w(ex.n) {
+        if ck.ex(ck.arg(add(w(ex.a), i)).expr).kind != E_INT {
+            return false;
+        }
+    }
+    ex.n != 0
+}
+
+// A closure argument's literals that stayed untyped for the call to bind take
+// the kinds of the bound result.
+fn settle_closure_result(inout ck: Ck, e: u32, param_ty: u32) {
+    let ex = ck.ex(e);
+    let actual = u32_at(in ck.ex_types, w(e));
+    if ex.kind != E_CLOSURE || actual == NONE32 || !holds_only_literals(in ck, ex.x) {
+        return;
+    }
+    let node = ck.ctx.types.node(actual);
+    let target = ck.ctx.types.node(param_ty);
+    if node.kind != TyKind::Fn
+        || target.kind != TyKind::Fn
+        || node.r == target.r
+        || !compatible(in ck.ctx.types, ck.ctx.world.k, target.r, node.r)
+    {
+        return;
+    }
+    let result = refine_annotation(inout ck.ctx.types, target.r, node.r);
+    let refined = with_result(inout ck, actual, result);
+    record(inout ck, e, refined);
+    constrain_literals(inout ck, ex.x, target.r);
 }
 
 // The unsuffixed literals that give `e`'s value, typed before the integer
@@ -14103,6 +14173,9 @@ fn apply_args_loaned(
         if (param.pass == P_IN || param.pass == P_INOUT) && arg_ex.kind == E_INDEX {
             ck.lent_element = arg_ex.start;
         }
+        if arg_ex.kind == E_CLOSURE {
+            ck.argument_closure = arg_ex.start;
+        }
         // Only a method's receiver or an explicit borrow is a place position of
         // the rewrite (`element_paths::children`): an implicit argument reads
         // the field.
@@ -14259,10 +14332,14 @@ fn apply_args_loaned(
         let arg = actual_at(in call_args.as_slice(), i);
         let param = ck.param(add(w(sig.param_start), i));
         let arg_ex = ck.ex(arg.expr);
+        let substituted = substitute(inout ck.ctx.types, param.ty, in vars);
+        settle_closure_result(inout ck, arg.expr, substituted);
+        if ck.skip {
+            return hole;
+        }
         if ungiven != 0 && has_row_type(in ck, param.ty) {
             continue;
         }
-        let substituted = substitute(inout ck.ctx.types, param.ty, in vars);
         // Region arguments of parameter types name the callee's
         // capabilities; they are instantiated like its row.
         enter_regions(inout ck, sig, ex, false);
