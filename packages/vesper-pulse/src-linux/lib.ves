@@ -1447,7 +1447,8 @@ pub fn epoll_driver_submit(
     if epoll_driver_pending(in d) >= d.capacity {
         return Result::Err(io_error_queue_full());
     }
-    if d.next == 18446744073709551615 {
+    // The last id is never handed out, so the count cannot wrap.
+    if d.next +% 1 == 0 {
         return Result::Err(io_error_ids_exhausted());
     }
     let id = RequestId { bits: d.next };
@@ -1898,6 +1899,7 @@ const MAP_HUGETLB: i32 = 0x40000;
 const MAP_HUGE_2MB: i32 = 0x5400_0000;
 // `mmap`'s `(void *) -1`.
 const MAP_FAILED: u64 = 0xffff_ffff_ffff_ffff;
+@allow(adhoc_sentinel_protocol, reason = "the descriptor mmap takes for an anonymous mapping")
 const NO_FILE: i32 = -1;
 
 // The bytes of the registered region a driver reads or writes through.
@@ -2097,6 +2099,7 @@ fn uring_unmap(address: u64, len: u64) eff [Ffi[PulseSys]] {
 }
 
 // A mapping of the ring descriptor at `offset`, or `Err` with the errno.
+@allow(adhoc_sentinel_protocol, reason = "mmap's word for a failed mapping")
 fn uring_map(fd: i32, len: u64, offset: i64) -> Result[u64, u32] eff [Ffi[PulseSys]] {
     let (address, e) = address_outcome(mmap(
         0,
@@ -2106,7 +2109,7 @@ fn uring_map(fd: i32, len: u64, offset: i64) -> Result[u64, u32] eff [Ffi[PulseS
         fd,
         offset,
     ));
-    if address == 18446744073709551615 {
+    if address == MAP_FAILED {
         return Result::Err(e);
     }
     Result::Ok(address)
@@ -2167,6 +2170,7 @@ fn release_pages(inout slab: DmaSlab) eff [Ffi[PulseSys]] {
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "mmap's word for a failed mapping")
 fn registered_pages(pages: u32, protected: bool) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
     let Some(plan) = page_plan(pages) else {
         return Result::Err(io_error_invalid_entries());
@@ -2881,12 +2885,11 @@ pub fn futex_wake_all(addr: u64) -> u64 eff [Ffi[PulseSys]] {
 
 // The pool's CPU pinning (`pin_cores`). Pin the calling thread to the
 // `index`th core of the set it may run on, wrapping past the last, and return
-// that core's id, or NO_CORE when the set cannot be read or the pin fails.
+// that core's id, or none when the set cannot be read or the pin fails.
 
 const CPU_SET_BITS: u64 = 1024;
 const CPU_BITS_PER_WORD: u64 = 64;
 const THIS_THREAD: i32 = 0;
-pub const NO_CORE: u64 = 0xffff_ffff_ffff_ffff;
 
 fn cpu_word(in set: CpuSet, k: u64) -> u64 {
     match k {
@@ -2922,7 +2925,7 @@ fn cpu_only_bit(core: u64, k: u64) -> u64 {
     0
 }
 
-pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
+pub fn pin_current_thread(index: u64) -> Option[u64] eff [Ffi[PulseSys]] {
     let mut allowed = CpuSet {
         w0: 0,
         w1: 0,
@@ -2943,7 +2946,7 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
     };
     let (rc, _err) = int_outcome(sched_getaffinity(THIS_THREAD, CPU_SET_BYTES, inout allowed));
     if rc < 0 {
-        return NO_CORE;
+        return Option::None;
     }
     let mut count: u64 = 0;
     for core in 0..CPU_SET_BITS {
@@ -2952,19 +2955,22 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
         }
     }
     if count == 0 {
-        return NO_CORE;
+        return Option::None;
     }
     let target = index % count;
     let mut seen: u64 = 0;
-    let mut chosen = NO_CORE;
+    let mut found: Option[u64] = Option::None;
     for core in 0..CPU_SET_BITS {
-        if chosen == NO_CORE && cpu_is_set(in allowed, core) {
+        if found == Option::None && cpu_is_set(in allowed, core) {
             if seen == target {
-                chosen = core;
+                found = Option::Some(core);
             }
             seen = seen +% 1;
         }
     }
+    let Option::Some(chosen) = found else {
+        return Option::None;
+    };
     let only = CpuSet {
         w0: cpu_only_bit(chosen, 0),
         w1: cpu_only_bit(chosen, 1),
@@ -2985,9 +2991,9 @@ pub fn pin_current_thread(index: u64) -> u64 eff [Ffi[PulseSys]] {
     };
     let (src, _serr) = int_outcome(sched_setaffinity(THIS_THREAD, CPU_SET_BYTES, in only));
     if src < 0 {
-        return NO_CORE;
+        return Option::None;
     }
-    chosen
+    Option::Some(chosen)
 }
 
 // The pool's wake pipe: a pipe whose read end a worker keeps pending in its
