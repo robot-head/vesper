@@ -32,7 +32,6 @@ use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, TyPass, Types, default_type, substitute};
 use @vesper/check-data::util::{
-    WorkVectors,
     add,
     inc,
     n32,
@@ -52,7 +51,6 @@ use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, pattern_end, put_progr
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/place-ir::json::{ARG_VALUE_OFFSET, ARG_WORDS};
 use @vesper/place-ir::vector::HOISTED_SLICE_IO;
-use self::homes::{HOMES_UNPLANNED, split_plan_one_graph, split_plan_one_graph_with};
 use self::room::{
     HALF,
     ROOM_ROWS,
@@ -67,7 +65,7 @@ use self::room::{
     room_new,
     scratch,
 };
-use self::temps::{graph_temporaries, mark_memory, seq_borrows, temp_one_graph_keep_syms};
+use self::temps::{graph_temporaries, mark_memory, seq_borrows};
 pub use self::temps::{
     enum_words_none,
     type_holds_sequence,
@@ -163,18 +161,6 @@ fn filled64(n: u64, fill: u64) -> ChunkSeq[u64] {
 
 fn filled8(n: u64, fill: u8) -> ChunkSeq[u8] {
     let mut seq: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
-    seq.resize(n, fill);
-    seq
-}
-
-fn take_filled64(inout pool: ChunkSeq[ChunkSeq[u64]], n: u64, fill: u64) -> ChunkSeq[u64] {
-    let mut seq = take_vector[u64](inout pool);
-    seq.resize(n, fill);
-    seq
-}
-
-fn take_filled8(inout pool: ChunkSeq[ChunkSeq[u8]], n: u64, fill: u8) -> ChunkSeq[u8] {
-    let mut seq = take_vector[u8](inout pool);
     seq.resize(n, fill);
     seq
 }
@@ -321,9 +307,6 @@ fn read_env_facts(
     }: Env,
 ) {
     let fn_count = reader.word(in bytes);
-    if fn_count > 0 && e.fns.len() < names.len() {
-        e.fns.resize(names.len(), 0);
-    }
     for i in 0..fn_count {
         let name = read_text(inout reader, in bytes, inout names);
         let quiet = reader.word(in bytes);
@@ -341,14 +324,11 @@ fn read_env_facts(
         set_by_symbol(inout e.fns, name, bits);
     }
     let view_count = reader.word(in bytes);
-    e.views.reserve(view_count);
     for i in 0..view_count {
         let start = reader.word(in bytes);
         let end = reader.word(in bytes);
         e.views.push(SpanRow { start, end, ty: 0 });
     }
-    e.free_a.reserve(functions);
-    e.free_n.reserve(functions);
     for f in 0..functions {
         e.free_a.push(e.free.len());
         let n = reader.word(in bytes);
@@ -358,8 +338,6 @@ fn read_env_facts(
             e.free.push(name);
         }
     }
-    e.cl_a.reserve(functions);
-    e.cl_n.reserve(functions);
     for f in 0..functions {
         e.cl_a.push(e.cl_lent.len());
         let n = reader.word(in bytes);
@@ -376,8 +354,6 @@ fn read_env_facts(
             }
         }
     }
-    e.ret.reserve(functions);
-    e.ca.reserve(functions);
     for f in 0..functions {
         let ret: u8 = if reader.word(in bytes) != 0 { 1 } else { 0 };
         e.ret.push(ret);
@@ -567,35 +543,6 @@ fn dyn_generic_name(in c: Ctx, name: u32) -> bool {
         && c.names.byte(name, 6) == 95
 }
 
-const DROP_KNOWN_FALSE: u8 = 1;
-const DROP_KNOWN_TRUE: u8 = 2;
-const DROP_MASK: u8 = 3;
-const MAY_DROP_KNOWN_FALSE: u8 = 4;
-const MAY_DROP_KNOWN_TRUE: u8 = 8;
-const MAY_DROP_MASK: u8 = 12;
-const DROP_FLAG_BOX: u8 = 1;
-const DROP_FLAG_SHARED: u8 = 2;
-const DROP_FLAG_ATOMIC_BOX: u8 = 4;
-const NO_HEAP_MARK: u64 = 0;
-
-fn world_drop_flags(in w0: World) -> u8 {
-    (if w0.box_active { DROP_FLAG_BOX } else { 0 })
-        | (
-            if w0.shared_active {
-                DROP_FLAG_SHARED
-            } else {
-                0
-            }
-        )
-        | (
-            if w0.atomic_box_active {
-                DROP_FLAG_ATOMIC_BOX
-            } else {
-                0
-            }
-        )
-}
-
 // `fip::drop_visit`: `needs_drop` (`unknown` false) and `may_need_drop`
 // (`unknown` true). `seen` holds the (defaulted) types walked so far, each
 // walked once.
@@ -637,35 +584,15 @@ fn drop_visit(inout c: Ctx, ty0: u32, inout seen: ChunkSeq[u32], unknown: bool) 
             return false;
         }
         seen.push(ty);
+        let vars = c.world.vars_of(in c.types, adt, ty);
         let mut found = false;
-        if adt.gn == 0 {
-            for vi in 0..w(adt.vn) {
-                let variant = c.world.variant(add(w(adt.va), vi));
-                for fi in 0..w(variant.fc) {
-                    let field = c.world.field(add(w(variant.fa), fi));
-                    if drop_visit(inout c, field.ty, inout seen, unknown) {
-                        found = true;
-                        break;
-                    }
-                }
-                if found {
-                    break;
-                }
-            }
-        } else {
-            let vars = c.world.vars_of(in c.types, adt, ty);
-            for vi in 0..w(adt.vn) {
-                let variant = c.world.variant(add(w(adt.va), vi));
-                for fi in 0..w(variant.fc) {
+        for vi in 0..w(adt.vn) {
+            let variant = c.world.variant(add(w(adt.va), vi));
+            for fi in 0..w(variant.fc) {
+                if !found {
                     let field = c.world.field(add(w(variant.fa), fi));
                     let field_ty = substitute(inout c.types, field.ty, in vars);
-                    if drop_visit(inout c, field_ty, inout seen, unknown) {
-                        found = true;
-                        break;
-                    }
-                }
-                if found {
-                    break;
+                    found = drop_visit(inout c, field_ty, inout seen, unknown);
                 }
             }
         }
@@ -691,53 +618,20 @@ fn is_wide_name(in c: Ctx, name: u32) -> bool {
         && c.names.byte(name, 3) == 56
 }
 
-fn drop_cached(
-    inout c: Ctx,
-    ty: u32,
-    unknown: bool,
-    mask: u8,
-    known_false: u8,
-    known_true: u8,
-) -> bool {
-    let use_cache = stage2_heap_mark() == NO_HEAP_MARK;
-    if use_cache {
-        let flags = world_drop_flags(in c.world);
-        if c.world.drop_adts != c.world.adts.len() || c.world.drop_flags != flags {
-            c.world.drop_cache.clear();
-            c.world.drop_adts = c.world.adts.len();
-            c.world.drop_flags = flags;
-        }
-        if let Option::Some(bits) = c.world.drop_cache.try_get(w(ty)) {
-            if (bits & mask) != 0 {
-                return (bits & mask) == known_true;
-            }
-        }
-    }
-    let mut seen = take_vector[u32](inout c.types.work.ids);
-    let yes = drop_visit(inout c, ty, inout seen, unknown);
-    return_vector(inout c.types.work.ids, sink seen);
-    if use_cache {
-        let need = c.types.nodes.len();
-        if w(ty) >= c.world.drop_cache.len() && w(ty) < need {
-            c.world.drop_cache.resize(need, 0);
-        }
-        if w(ty) < c.world.drop_cache.len() {
-            let prev = u8_at(in c.world.drop_cache, w(ty));
-            let bit = if yes { known_true } else { known_false };
-            let _ = c.world.drop_cache.try_set(w(ty), prev | bit);
-        }
-    }
-    yes
-}
-
 // `fip::needs_drop`.
 pub fn needs_drop(inout c: Ctx, ty: u32) -> bool {
-    drop_cached(inout c, ty, false, DROP_MASK, DROP_KNOWN_FALSE, DROP_KNOWN_TRUE)
+    let mut seen = take_vector[u32](inout c.types.work.ids);
+    let yes = drop_visit(inout c, ty, inout seen, false);
+    return_vector(inout c.types.work.ids, sink seen);
+    yes
 }
 
 // `fip::may_need_drop`.
 fn may_need_drop(inout c: Ctx, ty: u32) -> bool {
-    drop_cached(inout c, ty, true, MAY_DROP_MASK, MAY_DROP_KNOWN_FALSE, MAY_DROP_KNOWN_TRUE)
+    let mut seen = take_vector[u32](inout c.types.work.ids);
+    let yes = drop_visit(inout c, ty, inout seen, true);
+    return_vector(inout c.types.work.ids, sink seen);
+    yes
 }
 
 // `fip::type_contains_box`. `seen` holds the ADT names walked so far: each is
@@ -1043,33 +937,6 @@ pub fn leaves_new() -> Leaves {
     }
 }
 
-fn take_leaves(inout work.{ids, words}: WorkVectors) -> Leaves {
-    Leaves {
-        pa: take_vector[u64](inout work.words),
-        pn: take_vector[u64](inout work.words),
-        offset: take_vector[u64](inout work.words),
-        syms: take_vector[u32](inout work.ids),
-        stack: take_vector[u32](inout work.ids),
-    }
-}
-
-fn clear_leaves(inout leaves: Leaves) {
-    leaves.pa.clear();
-    leaves.pn.clear();
-    leaves.offset.clear();
-    leaves.syms.clear();
-    leaves.stack.clear();
-}
-
-fn return_leaves(inout work.{ids, words}: WorkVectors, sink leaves: Leaves) {
-    let Leaves { pa, pn, offset, syms, stack } = leaves;
-    return_vector(inout work.ids, sink stack);
-    return_vector(inout work.ids, sink syms);
-    return_vector(inout work.words, sink offset);
-    return_vector(inout work.words, sink pn);
-    return_vector(inout work.words, sink pa);
-}
-
 // `split_words`' `product`: a struct or tuple the split may enter.
 fn product_type(in c: Ctx, ty: u32) -> bool {
     let node = c.types.node(ty);
@@ -1147,37 +1014,28 @@ pub fn split_words(inout e: Env, inout c: Ctx, ty: u32, inout r#out: Leaves) -> 
         && r#out.pa.len() <= MAX_SPLIT_WORDS
 }
 
-const COLON_BYTE: u8 = 58;
-
 // The symbol after the last "::" of `name` (`name.rsplit("::").next()`).
 pub fn short_name(inout names: Names, name: u32) -> u32 {
-    let start = names.start(name);
-    let end = names.end(name);
-    if start > end || end > names.text.len() {
-        return name;
-    }
-    let cut: u64 = {
-        let text = names.text.as_slice();
-        let n = end -% start;
-        let mut found_cut: u64 = 0;
-        let mut i: u64 = 1;
-        loop {
-            if i >= n {
-                break;
-            }
-            let b_cur = text.try_get(start +% i).unwrap_or(0);
-            let b_prev = text.try_get(start +% (i -% 1)).unwrap_or(0);
-            if b_cur == COLON_BYTE && b_prev == COLON_BYTE {
-                found_cut = inc(i);
-            }
-            i = inc(i);
+    let n = names.size(name);
+    let mut cut: u64 = 0;
+    let mut i: u64 = 1;
+    loop {
+        if i >= n {
+            break;
         }
-        found_cut
-    };
+        if names.byte(name, i) == 58 && names.byte(name, i -% 1) == 58 {
+            cut = inc(i);
+        }
+        i = inc(i);
+    }
     if cut == 0 {
         return name;
     }
-    names.intern_suffix(name, cut)
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for j in cut..n {
+        text.push(names.byte(name, j));
+    }
+    names.intern(in text.as_slice())
 }
 
 // A field of a layout: its type (defaulted) and offset; `ty` NONE32 when
@@ -1356,39 +1214,39 @@ impl Syms {
 
 impl G {
     fn value_type(in self, v: u32) -> u32 {
-        if widen_u64(v) >= self.nv {
+        if w(v) >= self.nv {
             NONE32
         } else {
-            self.vty.try_get(widen_u64(v)).unwrap_or(0)
+            u32_at(in self.vty, w(v))
         }
     }
 
     fn uses_of(in self, v: u32) -> u32 {
-        self.uses.try_get(widen_u64(v)).unwrap_or(0)
+        u32_at(in self.uses, w(v))
     }
 
     fn def_block(in self, v: u32) -> u32 {
-        if widen_u64(v) >= self.nv {
+        if w(v) >= self.nv {
             NONE32
         } else {
-            self.def_b.try_get(widen_u64(v)).unwrap_or(0)
+            u32_at(in self.def_b, w(v))
         }
     }
 
     fn param_block(in self, v: u32) -> u32 {
-        if widen_u64(v) >= self.nv {
+        if w(v) >= self.nv {
             NONE32
         } else {
-            self.param_b.try_get(widen_u64(v)).unwrap_or(0)
+            u32_at(in self.param_b, w(v))
         }
     }
 
     // Whether graph instruction `k` reads value `v` (`ir_inline::operands`).
     fn reads(in self, k: u64, v: u32) -> bool {
-        let start = self.oa.try_get(k).unwrap_or(0);
-        let n = self.on.try_get(k).unwrap_or(0);
+        let start = u64_at(in self.oa, k);
+        let n = u64_at(in self.on, k);
         for i in 0..n {
-            if self.opv.try_get(((start) +% (i))).unwrap_or(0) == v {
+            if u32_at(in self.opv, add(start, i)) == v {
                 return true;
             }
         }
@@ -1397,35 +1255,35 @@ impl G {
 
     fn home(in self, v: u32) -> Home {
         Home {
-            kind: self.hk.try_get(widen_u64(v)).unwrap_or(0),
-            a: self.ha.try_get(widen_u64(v)).unwrap_or(0),
-            b: self.hb.try_get(widen_u64(v)).unwrap_or(0),
-            c: self.hc.try_get(widen_u64(v)).unwrap_or(0),
+            kind: u8_at(in self.hk, w(v)),
+            a: u64_at(in self.ha, w(v)),
+            b: u64_at(in self.hb, w(v)),
+            c: u64_at(in self.hc, w(v)),
         }
     }
 
     fn set_home(inout self.{ha, hb, hc, hk}, v: u32, home: Home) {
-        set8(inout self.hk, widen_u64(v), home.kind);
-        set64(inout self.ha, widen_u64(v), home.a);
-        set64(inout self.hb, widen_u64(v), home.b);
-        set64(inout self.hc, widen_u64(v), home.c);
+        set8(inout self.hk, w(v), home.kind);
+        set64(inout self.ha, w(v), home.a);
+        set64(inout self.hb, w(v), home.b);
+        set64(inout self.hc, w(v), home.c);
     }
 
     fn home_count(in self) -> u64 {
         let mut n: u64 = 0;
         for v in 0..self.nv {
-            if self.hk.try_get(v).unwrap_or(0) != H_NONE {
-                n = ((n) +% 1);
+            if u8_at(in self.hk, v) != H_NONE {
+                n = inc(n);
             }
         }
         n
     }
 
     fn param(in self, b: u64, position: u64) -> u32 {
-        if position >= self.pn.try_get(b).unwrap_or(0) {
+        if position >= u64_at(in self.pn, b) {
             NONE32
         } else {
-            self.params.try_get(((self.pa.try_get(b).unwrap_or(0)) +% (position))).unwrap_or(0)
+            u32_at(in self.params, add(u64_at(in self.pa, b), position))
         }
     }
 
@@ -1435,7 +1293,7 @@ impl G {
 
     fn split_local(in self, in syms: Syms, sym: u32) -> bool {
         let li = syms.local_of(sym);
-        li != NONE32_64 && self.split.try_get(li).unwrap_or(0) != 0
+        li != NONE32_64 && u8_at(in self.split, li) != 0
     }
 }
 
@@ -1485,10 +1343,6 @@ fn args_at(op: u8, operands: u64) -> u64 {
 
 const INIT_OPS_PER_INST: u64 = 2;
 
-fn u64_s(in s: Slice[u64], i: u64) -> u64 {
-    s.try_get(i).unwrap_or(0)
-}
-
 fn op_s(in ops_s: Slice[u64], i: u64) -> u64 {
     if let Option::Some(v) = ops_s.try_get(i) {
         return v;
@@ -1501,54 +1355,48 @@ fn push_inst_operands(in ops_s: Slice[u64], inst: InstRow, inout r#out: ChunkSeq
     let op = inst.op;
     if op == Op::Handle {
         if op_s(in ops_s, operands) != 0 {
-            r#out.push(wrapping_u32(op_s(in ops_s, ((operands) +% 1))));
+            r#out.push(n32(op_s(in ops_s, inc(operands))));
         }
     } else if op == Op::Bind || op == Op::Exit || op == Op::Project || op == Op::Try {
-        r#out.push(wrapping_u32(op_s(in ops_s, operands)));
+        r#out.push(n32(op_s(in ops_s, operands)));
     } else if op == Op::Write {
-        r#out.push(wrapping_u32(op_s(in ops_s, ((operands) +% (2)))));
+        r#out.push(n32(op_s(in ops_s, add(operands, 2))));
     } else if op == Op::Unary {
-        r#out.push(wrapping_u32(op_s(in ops_s, ((operands) +% 1))));
+        r#out.push(n32(op_s(in ops_s, inc(operands))));
     } else if op == Op::Binary {
-        r#out.push(wrapping_u32(op_s(in ops_s, ((operands) +% 1))));
-        r#out.push(wrapping_u32(op_s(in ops_s, ((operands) +% (2)))));
+        r#out.push(n32(op_s(in ops_s, inc(operands))));
+        r#out.push(n32(op_s(in ops_s, add(operands, 2))));
     } else if op == Op::Index {
-        r#out.push(wrapping_u32(op_s(in ops_s, operands)));
-        r#out.push(wrapping_u32(op_s(in ops_s, ((operands) +% 1))));
+        r#out.push(n32(op_s(in ops_s, operands)));
+        r#out.push(n32(op_s(in ops_s, inc(operands))));
     } else if op == Op::Tuple {
         let n = op_s(in ops_s, operands);
         for i in 0..n {
-            r#out.push(wrapping_u32(op_s(in ops_s, ((((operands) +% 1)) +% (i)))));
+            r#out.push(n32(op_s(in ops_s, add(inc(operands), i))));
         }
     } else if op == Op::Vector {
-        let n = op_s(in ops_s, ((operands) +% 1));
+        let n = op_s(in ops_s, inc(operands));
         for i in 0..n {
-            r#out.push(wrapping_u32(op_s(in ops_s, ((((operands) +% (2))) +% (i)))));
+            r#out.push(n32(op_s(in ops_s, add(add(operands, 2), i))));
         }
     } else if op == Op::Data {
-        let n = op_s(in ops_s, ((operands) +% 1));
+        let n = op_s(in ops_s, inc(operands));
         for i in 0..n {
-            r#out.push(wrapping_u32(op_s(in ops_s, ((((operands) +% (3))) +% (i *% 2)))));
+            r#out.push(n32(op_s(in ops_s, add(add(operands, 3), i *% 2))));
         }
     } else if op == Op::Call || op == Op::Tiled || op == Op::Seq || op == Op::Fip {
-        let at = ((operands) +% 1);
+        let at = inc(operands);
         let n = op_s(in ops_s, at);
         for j in 0..n {
-            r#out.push(wrapping_u32(op_s(
-                in ops_s,
-                add(add(inc(at), j *% ARG_WORDS), ARG_VALUE_OFFSET),
-            )));
+            r#out.push(n32(op_s(in ops_s, add(add(inc(at), j *% ARG_WORDS), ARG_VALUE_OFFSET))));
         }
     } else if op == Op::Indirect {
-        let at = ((operands) +% 1);
+        let at = inc(operands);
         let n = op_s(in ops_s, at);
         for j in 0..n {
-            r#out.push(wrapping_u32(op_s(
-                in ops_s,
-                add(add(inc(at), j *% ARG_WORDS), ARG_VALUE_OFFSET),
-            )));
+            r#out.push(n32(op_s(in ops_s, add(add(inc(at), j *% ARG_WORDS), ARG_VALUE_OFFSET))));
         }
-        r#out.push(wrapping_u32(op_s(in ops_s, operands)));
+        r#out.push(n32(op_s(in ops_s, operands)));
     }
 }
 
@@ -1584,405 +1432,241 @@ fn successors(in p: Program, bi: u64, inout r#out: ChunkSeq[u32]) {
 }
 
 // The graph of function `fi`, with its locals in `syms`.
-pub fn graph_empty() -> G {
-    G {
-        fi: 0,
-        name: 0,
-        b0: 0,
-        nb: 0,
-        i0: 0,
-        ni: 0,
-        result: NONE32,
-        nested: false,
-        nv: 0,
-        vty: ChunkSeq::new[u32](),
-        uses: ChunkSeq::new[u32](),
-        def_b: ChunkSeq::new[u32](),
-        def_i: ChunkSeq::new[u32](),
-        param_b: ChunkSeq::new[u32](),
-        oa: ChunkSeq::new[u64](),
-        on: ChunkSeq::new[u64](),
-        opv: ChunkSeq::new[u32](),
-        ta: ChunkSeq::new[u64](),
-        tn: ChunkSeq::new[u64](),
-        tv: ChunkSeq::new[u32](),
-        pa: ChunkSeq::new[u64](),
-        pn: ChunkSeq::new[u64](),
-        params: ChunkSeq::new[u32](),
-        qa: ChunkSeq::new[u64](),
-        qn: ChunkSeq::new[u64](),
-        preds: ChunkSeq::new[u32](),
-        only_jumps: ChunkSeq::new[u8](),
-        cyclic: ChunkSeq::new[u8](),
-        lsym: ChunkSeq::new[u32](),
-        lty: ChunkSeq::new[u32](),
-        mentions: ChunkSeq::new[u64](),
-        split: ChunkSeq::new[u8](),
-        hk: ChunkSeq::new[u8](),
-        ha: ChunkSeq::new[u64](),
-        hb: ChunkSeq::new[u64](),
-        hc: ChunkSeq::new[u64](),
-    }
-}
-
 pub fn graph_of(
     in p: Program,
     inout c.{types}: Ctx,
     inout syms.{flags, local, touched}: Syms,
     fi: u64,
 ) -> G {
-    let mut g = graph_empty();
-    graph_of_into(inout g, in p, inout c, inout syms, fi);
-    g
-}
-
-pub fn graph_of_into(
-    inout g: G,
-    in p: Program,
-    inout c.{types}: Ctx,
-    inout syms.{flags, local, touched}: Syms,
-    fi: u64,
-) {
-    graph_of_into_ex(inout g, in p, inout c, inout syms, fi, true);
-}
-
-fn graph_of_into_ex(
-    inout g: G,
-    in p: Program,
-    inout c.{types}: Ctx,
-    inout syms.{flags, local, touched}: Syms,
-    fi: u64,
-    full: bool,
-) {
     let func = p.function(fi);
     let insts_s = p.insts.as_slice();
     let ops_s = p.ops.as_slice();
     let first = p.block(func.b0);
-    let last = p.block(((func.b0) +% (func.bc -% 1)));
+    let last = p.block(add(func.b0, func.bc -% 1));
     let i0 = first.i0;
     let ni = if func.bc == 0 {
         0
     } else {
-        ((last.i0) +% (last.ic)) -% i0
+        add(last.i0, last.ic) -% i0
     };
     // The header: params, result, effects, bounds, captures, values,
     // locals.
     let mut at = func.ha;
     let param_count = op_s(in ops_s, at);
-    at = (at +% 1);
+    at = inc(at);
     for i in 0..param_count {
-        let param_name = wrapping_u32(op_s(in ops_s, at));
-        let pass = op_s(in ops_s, (at +% 1));
+        let param_name = n32(op_s(in ops_s, at));
+        let pass = op_s(in ops_s, inc(at));
         syms.flag(param_name, S_PARAM);
         if pass == TyPass::Sink {
             syms.flag(param_name, S_SINK);
         } else if pass == TyPass::Inout {
             syms.flag(param_name, S_INOUT);
         }
-        let k = op_s(in ops_s, ((at) +% (2)));
-        at = ((at) +% (((6) +% (k))));
+        let k = op_s(in ops_s, add(at, 2));
+        at = add(at, add(6, k));
     }
-    let result = default_type(inout c.types, wrapping_u32(op_s(in ops_s, at)));
-    at = ((at) +% (2));
+    let result = default_type(inout c.types, n32(op_s(in ops_s, at)));
+    at = add(at, 2);
     let nbounds = op_s(in ops_s, at);
-    at = (((at +% 1)) +% (nbounds *% 2));
+    at = add(inc(at), nbounds *% 2);
     let ncap = op_s(in ops_s, at);
-    at = (at +% 1);
+    at = inc(at);
     for i in 0..ncap {
-        syms.flag(wrapping_u32(op_s(in ops_s, at)), S_CAPTURE);
-        at = (at +% 1);
+        syms.flag(n32(op_s(in ops_s, at)), S_CAPTURE);
+        at = inc(at);
     }
     let nvals = op_s(in ops_s, at);
-    let values_at = (at +% 1);
-    at = ((values_at) +% (nvals *% 2));
+    let values_at = inc(at);
+    at = add(values_at, nvals *% 2);
     let nlocals = op_s(in ops_s, at);
-    let locals_at = (at +% 1);
+    let locals_at = inc(at);
     // The largest value id.
     let mut top: u64 = 0;
     for i in 0..nvals {
-        let v = op_s(in ops_s, ((values_at) +% (i *% 2)));
+        let v = op_s(in ops_s, add(values_at, i *% 2));
         if v > top {
             top = v;
         }
     }
-    g.opv.clear();
-    g.opv.reserve(ni *% INIT_OPS_PER_INST);
-    g.oa.clear();
-    g.oa.reserve(ni);
-    g.on.clear();
-    g.on.reserve(ni);
+    let mut ops: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](ni *% INIT_OPS_PER_INST);
+    let mut oa: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ni);
+    let mut on: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ni);
     for k in 0..ni {
-        let ii = ((i0) +% (k));
-        let start = g.opv.len();
+        let ii = add(i0, k);
+        let start = ops.len();
         let mut dest: u64 = 0;
         if let Option::Some(inst) = insts_s.try_get(ii) {
-            push_inst_operands(in ops_s, inst, inout g.opv);
-            dest = widen_u64(inst.dest);
+            push_inst_operands(in ops_s, inst, inout ops);
+            dest = w(inst.dest);
         }
-        g.oa.push(start);
-        g.on.push(g.opv.len() -% start);
+        oa.push(start);
+        on.push(ops.len() -% start);
         if dest > top {
             top = dest;
         }
     }
-    let _ = {
-        let opv_scan = g.opv.as_slice();
-        for i in 0..opv_scan.len() {
-            if let Option::Some(v32) = opv_scan.try_get(i) {
-                let v = widen_u64(v32);
-                if v > top {
-                    top = v;
-                }
+    for i in 0..ops.len() {
+        let v = w(u32_at(in ops, i));
+        if v > top {
+            top = v;
+        }
+    }
+    let mut tv: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](func.bc);
+    let mut ta: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](func.bc);
+    let mut tn: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](func.bc);
+    let mut params: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](func.bc);
+    let mut pa: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](func.bc);
+    let mut pn: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](func.bc);
+    for b in 0..func.bc {
+        let blk = p.block(add(func.b0, b));
+        let start = tv.len();
+        let term_at = blk.ta;
+        if blk.term == Term::Return || blk.term == Term::Branch || blk.term == Term::Match {
+            tv.push(n32(op_s(in ops_s, term_at)));
+        } else if blk.term == Term::Jump {
+            let n = op_s(in ops_s, inc(term_at));
+            for i in 0..n {
+                tv.push(n32(op_s(in ops_s, add(add(term_at, 2), i))));
             }
         }
+        ta.push(start);
+        tn.push(tv.len() -% start);
+        let incoming_count = op_s(in ops_s, inc(blk.ha));
+        let params_at = add(add(blk.ha, 2), add(incoming_count *% 2, 1));
+        let n = op_s(in ops_s, params_at);
+        pa.push(params.len());
+        pn.push(n);
+        for i in 0..n {
+            let v = op_s(in ops_s, add(inc(params_at), i));
+            params.push(n32(v));
+            if v > top {
+                top = v;
+            }
+        }
+    }
+    for i in 0..tv.len() {
+        let v = w(u32_at(in tv, i));
+        if v > top {
+            top = v;
+        }
+    }
+    let nv = inc(top);
+    let mut g = G {
+        fi,
+        name: func.name,
+        b0: func.b0,
+        nb: func.bc,
+        i0,
+        ni,
+        result,
+        nested: false,
+        nv,
+        vty: filled32(nv, NONE32),
+        uses: filled32(nv, 0),
+        def_b: filled32(nv, NONE32),
+        def_i: filled32(nv, NONE32),
+        param_b: filled32(nv, NONE32),
+        oa,
+        on,
+        opv: ops,
+        ta,
+        tn,
+        tv,
+        pa,
+        pn,
+        params,
+        qa: ChunkSeq::with_capacity[u64](func.bc),
+        qn: ChunkSeq::with_capacity[u64](func.bc),
+        preds: ChunkSeq::new[u32](),
+        only_jumps: filled8(func.bc, 1),
+        cyclic: filled8(func.bc, 0),
+        lsym: ChunkSeq::with_capacity[u32](nlocals),
+        lty: ChunkSeq::with_capacity[u32](nlocals),
+        mentions: filled64(nlocals, 0),
+        split: filled8(nlocals, 0),
+        hk: filled8(nv, H_NONE),
+        ha: filled64(nv, 0),
+        hb: filled64(nv, 0),
+        hc: filled64(nv, 0),
     };
     let blocks_s = p.blocks.as_slice();
-    g.tv.clear();
-    g.tv.reserve(func.bc);
-    g.ta.clear();
-    g.ta.reserve(func.bc);
-    g.tn.clear();
-    g.tn.reserve(func.bc);
-    g.params.clear();
-    g.params.reserve(func.bc);
-    g.pa.clear();
-    g.pa.reserve(func.bc);
-    g.pn.clear();
-    g.pn.reserve(func.bc);
-    for b in 0..func.bc {
-        let start = g.tv.len();
-        if let Option::Some(blk) = blocks_s.try_get(((func.b0) +% (b))) {
-            let term_at = blk.ta;
-            if blk.term == Term::Return || blk.term == Term::Branch || blk.term == Term::Match {
-                let v = op_s(in ops_s, term_at);
-                g.tv.push(wrapping_u32(v));
-                if v > top {
-                    top = v;
-                }
-            } else if blk.term == Term::Jump {
-                let n = op_s(in ops_s, (term_at +% 1));
-                for i in 0..n {
-                    let v = op_s(in ops_s, ((((term_at) +% (2))) +% (i)));
-                    g.tv.push(wrapping_u32(v));
-                    if v > top {
-                        top = v;
-                    }
-                }
-            }
-            g.ta.push(start);
-            g.tn.push(g.tv.len() -% start);
-            let incoming_count = op_s(in ops_s, (blk.ha +% 1));
-            let params_at = ((((blk.ha) +% (2))) +% (((incoming_count *% 2) +% (1))));
-            let n = op_s(in ops_s, params_at);
-            g.pa.push(g.params.len());
-            g.pn.push(n);
-            for i in 0..n {
-                let v = op_s(in ops_s, (((params_at +% 1)) +% (i)));
-                g.params.push(wrapping_u32(v));
-                if v > top {
-                    top = v;
-                }
-            }
-        } else {
-            g.ta.push(start);
-            g.tn.push(0);
-            g.pa.push(g.params.len());
-            g.pn.push(0);
-        }
-    }
-    let nv = (top +% 1);
-    g.fi = fi;
-    g.name = func.name;
-    g.b0 = func.b0;
-    g.nb = func.bc;
-    g.i0 = i0;
-    g.ni = ni;
-    g.result = result;
-    g.nested = false;
-    g.nv = nv;
-    g.vty.clear();
-    g.vty.resize(nv, NONE32);
-    g.uses.clear();
-    g.uses.resize(nv, 0);
-    g.def_b.clear();
-    g.def_b.resize(nv, NONE32);
-    g.def_i.clear();
-    g.def_i.resize(nv, NONE32);
-    g.param_b.clear();
-    g.param_b.resize(nv, NONE32);
-    g.qa.clear();
-    g.qa.reserve(func.bc);
-    g.qn.clear();
-    g.qn.reserve(func.bc);
-    g.preds.clear();
-    if full {
-        g.only_jumps.clear();
-        g.only_jumps.resize(func.bc, 1);
-        g.cyclic.clear();
-        g.cyclic.resize(func.bc, 0);
-    }
-    g.lsym.clear();
-    g.lsym.reserve(nlocals);
-    g.lty.clear();
-    g.lty.reserve(nlocals);
-    if full {
-        g.mentions.clear();
-        g.mentions.resize(nlocals, 0);
-        g.split.clear();
-        g.split.resize(nlocals, 0);
-        g.hk.clear();
-        g.hk.resize(nv, H_NONE);
-        g.ha.clear();
-        g.ha.resize(nv, 0);
-        g.hb.clear();
-        g.hb.resize(nv, 0);
-        g.hc.clear();
-        g.hc.resize(nv, 0);
-    }
     for i in 0..nvals {
-        let v = op_s(in ops_s, ((values_at) +% (i *% 2)));
-        let value_ty = wrapping_u32(op_s(in ops_s, (((values_at +% 1)) +% (i *% 2))));
-        let _ = g.vty.try_set(v, value_ty);
+        let v = op_s(in ops_s, add(values_at, i *% 2));
+        let value_ty = n32(op_s(in ops_s, add(inc(values_at), i *% 2)));
+        set32(inout g.vty, v, value_ty);
     }
     for i in 0..nlocals {
-        let sym = wrapping_u32(op_s(in ops_s, ((locals_at) +% (i *% 2))));
+        let sym = n32(op_s(in ops_s, add(locals_at, i *% 2)));
         g.lsym.push(sym);
-        g.lty.push(wrapping_u32(op_s(in ops_s, (((locals_at +% 1)) +% (i *% 2)))));
+        g.lty.push(n32(op_s(in ops_s, add(inc(locals_at), i *% 2))));
         syms.set_local(sym, i);
     }
     count_uses(inout g.uses, in g.opv.as_slice());
     count_uses(inout g.uses, in g.tv.as_slice());
     // Definitions and block parameters.
-    let pn_s = g.pn.as_slice();
-    let pa_s = g.pa.as_slice();
-    let params_s = g.params.as_slice();
     for b in 0..func.bc {
-        if let Option::Some(blk) = blocks_s.try_get(func.b0 +% b) {
+        if let Option::Some(blk) = blocks_s.try_get(add(func.b0, b)) {
             for k in 0..blk.ic {
-                if let Option::Some(inst) = insts_s.try_get(blk.i0 +% k) {
-                    let dest = widen_u64(inst.dest);
-                    let _ = g.def_b.try_set(dest, wrapping_u32(b));
-                    let _ = g.def_i.try_set(dest, wrapping_u32(k));
+                if let Option::Some(inst) = insts_s.try_get(add(blk.i0, k)) {
+                    let dest = w(inst.dest);
+                    set32(inout g.def_b, dest, n32(b));
+                    set32(inout g.def_i, dest, n32(k));
                 }
             }
         }
-        let pbase = pa_s.try_get(b).unwrap_or(0);
-        let pcnt = pn_s.try_get(b).unwrap_or(0);
-        for k in 0..pcnt {
-            let v = widen_u64(params_s.try_get(pbase +% k).unwrap_or(0));
-            let _ = g.param_b.try_set(v, wrapping_u32(b));
+        for k in 0..u64_at(in g.pn, b) {
+            let v = w(g.param(b, k));
+            set32(inout g.param_b, v, n32(b));
         }
     }
     // Predecessors, in block order (an edge per target occurrence).
     let mut succ = take_vector[u32](inout c.types.work.ids);
     let mut succ_start = take_vector[u64](inout c.types.work.words);
-    let mut count = take_vector[u64](inout c.types.work.words);
-    count.resize(func.bc, 0);
-    let mut has_back_edge = false;
+    let mut count: ChunkSeq[u64] = filled64(func.bc, 0);
     for b in 0..func.bc {
         succ_start.push(succ.len());
-        if let Option::Some(blk) = blocks_s.try_get(func.b0 +% b) {
-            if blk.term == Term::Jump {
-                let t0_32 = wrapping_u32(op_s(in ops_s, blk.ta));
-                succ.push(t0_32);
-                let target = widen_u64(t0_32);
-                if target <= b {
-                    has_back_edge = true;
-                }
-                let prev = count.try_get(target).unwrap_or(0);
-                let _ = count.try_set(target, prev +% 1);
-            } else if blk.term == Term::Branch {
-                let t0_32 = wrapping_u32(op_s(in ops_s, blk.ta +% 1));
-                succ.push(t0_32);
-                let t0 = widen_u64(t0_32);
-                if t0 <= b {
-                    has_back_edge = true;
-                }
-                let prev0 = count.try_get(t0).unwrap_or(0);
-                let _ = count.try_set(t0, prev0 +% 1);
-                if full {
-                    let _ = g.only_jumps.try_set(t0, 0);
-                }
-                let t1_32 = wrapping_u32(op_s(in ops_s, blk.ta +% 2));
-                succ.push(t1_32);
-                let t1 = widen_u64(t1_32);
-                if t1 <= b {
-                    has_back_edge = true;
-                }
-                let prev1 = count.try_get(t1).unwrap_or(0);
-                let _ = count.try_set(t1, prev1 +% 1);
-                if full {
-                    let _ = g.only_jumps.try_set(t1, 0);
-                }
-            } else if blk.term == Term::Match {
-                let before = succ.len();
-                successors(in p, func.b0 +% b, inout succ);
-                for i in before..succ.len() {
-                    let target = widen_u64(succ.try_get(i).unwrap_or(0));
-                    if target <= b {
-                        has_back_edge = true;
-                    }
-                    let prev = count.try_get(target).unwrap_or(0);
-                    let _ = count.try_set(target, prev +% 1);
-                    if full {
-                        let _ = g.only_jumps.try_set(target, 0);
-                    }
-                }
+        let before = succ.len();
+        successors(in p, add(func.b0, b), inout succ);
+        let mut jump = false;
+        if let Option::Some(blk) = blocks_s.try_get(add(func.b0, b)) {
+            jump = blk.term == Term::Jump;
+        }
+        for i in before..succ.len() {
+            let target = w(u32_at(in succ, i));
+            set64(inout count, target, inc(u64_at(in count, target)));
+            if !jump {
+                set8(inout g.only_jumps, target, 0);
             }
         }
     }
     succ_start.push(succ.len());
-    let mut fill = take_vector[u64](inout c.types.work.words);
-    let total: u64 = {
-        let count_s = count.as_slice();
-        let mut total_acc: u64 = 0;
-        for b in 0..func.bc {
-            g.qa.push(total_acc);
-            let cnt = count_s.try_get(b).unwrap_or(0);
-            g.qn.push(cnt);
-            total_acc = total_acc +% cnt;
-        }
-        total_acc
-    };
-    fill.clear();
-    fill.extend(in g.qa.as_slice());
+    let mut fill: ChunkSeq[u64] = filled64(func.bc, 0);
+    let mut total: u64 = 0;
+    for b in 0..func.bc {
+        g.qa.push(total);
+        g.qn.push(u64_at(in count, b));
+        total = add(total, u64_at(in count, b));
+    }
     g.preds.resize(total, 0);
-    let _ = {
-        let succ_s = succ.as_slice();
-        let succ_start_s = succ_start.as_slice();
-        for b in 0..func.bc {
-            let s0 = succ_start_s.try_get(b).unwrap_or(0);
-            let s1 = succ_start_s.try_get(b +% 1).unwrap_or(0);
-            for i in s0..s1 {
-                let target = widen_u64(succ_s.try_get(i).unwrap_or(0));
-                let pred_slot = fill.try_get(target).unwrap_or(0);
-                let _ = g.preds.try_set(pred_slot, wrapping_u32(b));
-                let _ = fill.try_set(target, pred_slot +% 1);
-            }
-        }
-    };
-    if full && total != 0 && has_back_edge {
-        if func.bc == 1 {
-            let _ = g.cyclic.try_set(0, 1);
-        } else {
-            let mut path = take_vector[u32](inout c.types.work.ids);
-            let mut open = take_vector[u32](inout c.types.work.ids);
-            mark_cycles(
-                in succ,
-                in succ_start,
-                inout g.cyclic,
-                inout path,
-                inout open,
-                inout c.types.work,
-            );
-            return_vector(inout c.types.work.ids, sink open);
-            return_vector(inout c.types.work.ids, sink path);
+    for b in 0..func.bc {
+        for i in u64_at(in succ_start, b)..u64_at(in succ_start, inc(b)) {
+            let target = w(u32_at(in succ, i));
+            let pred_slot = add(u64_at(in g.qa, target), u64_at(in fill, target));
+            set32(inout g.preds, pred_slot, n32(b));
+            set64(inout fill, target, inc(u64_at(in fill, target)));
         }
     }
-    return_vector(inout c.types.work.words, sink fill);
-    return_vector(inout c.types.work.words, sink count);
+    if total != 0 {
+        let mut path = take_vector[u32](inout c.types.work.ids);
+        let mut open = take_vector[u32](inout c.types.work.ids);
+        mark_cycles(in succ, in succ_start, inout g.cyclic, inout path, inout open);
+        return_vector(inout c.types.work.ids, sink open);
+        return_vector(inout c.types.work.ids, sink path);
+    }
     return_vector(inout c.types.work.ids, sink succ);
     return_vector(inout c.types.work.words, sink succ_start);
+    g
 }
 
 // Sets `cyclic` for every block on a cycle: one whose strongly connected
@@ -1996,87 +1680,66 @@ fn mark_cycles(
     inout cyclic: ChunkSeq[u8],
     inout path: ChunkSeq[u32],
     inout open: ChunkSeq[u32],
-    inout work.{ids, words}: WorkVectors,
 ) {
     let nb = cyclic.len();
-    let succ_s = succ.as_slice();
-    let succ_start_s = succ_start.as_slice();
     // Visit numbers from 1: 0 is unvisited, and NONE32, above every low link,
     // marks a block whose component is complete.
-    let mut number = take_vector[u32](inout work.ids);
-    number.clear();
-    number.resize(nb, 0);
-    let mut low = take_vector[u32](inout work.ids);
-    low.clear();
-    low.resize(nb, 0);
-    let mut edge = take_vector[u64](inout work.words);
-    edge.clear();
-    edge.resize(nb, 0);
+    let mut number: ChunkSeq[u32] = filled32(nb, 0);
+    let mut low: ChunkSeq[u32] = filled32(nb, 0);
+    let mut edge: ChunkSeq[u64] = filled64(nb, 0);
     let mut visits: u32 = 0;
     for root in 0..nb {
-        let root_num = number.try_get(root).unwrap_or(0);
-        if root_num != 0 {
+        if u32_at(in number, root) != 0 {
             continue;
         }
-        path.push(wrapping_u32(root));
+        path.push(n32(root));
         loop {
             let depth = path.len();
             if depth == 0 {
                 break;
             }
-            let b = widen_u64(path.try_get(depth -% 1).unwrap_or(0));
-            let b_num0 = number.try_get(b).unwrap_or(0);
-            if b_num0 == 0 {
+            let b = w(u32_at(in path, depth -% 1));
+            if u32_at(in number, b) == 0 {
                 visits = visits +% 1;
-                let _ = number.try_set(b, visits);
-                let _ = low.try_set(b, visits);
-                let start_b = succ_start_s.try_get(b).unwrap_or(0);
-                let _ = edge.try_set(b, start_b);
-                open.push(wrapping_u32(b));
+                set32(inout number, b, visits);
+                set32(inout low, b, visits);
+                set64(inout edge, b, u64_at(in succ_start, b));
+                open.push(n32(b));
             }
-            let at = edge.try_get(b).unwrap_or(0);
-            let end_b = succ_start_s.try_get(b +% 1).unwrap_or(0);
-            if at < end_b {
-                let _ = edge.try_set(b, at +% 1);
-                let target = widen_u64(succ_s.try_get(at).unwrap_or(0));
+            let at = u64_at(in edge, b);
+            if at < u64_at(in succ_start, inc(b)) {
+                set64(inout edge, b, inc(at));
+                let target = w(u32_at(in succ, at));
                 if target == b {
-                    let _ = cyclic.try_set(b, 1);
+                    set8(inout cyclic, b, 1);
                 }
-                let seen = number.try_get(target).unwrap_or(0);
+                let seen = u32_at(in number, target);
                 if seen == 0 {
-                    path.push(wrapping_u32(target));
-                } else {
-                    let b_low = low.try_get(b).unwrap_or(0);
-                    if seen < b_low {
-                        let _ = low.try_set(b, seen);
-                    }
+                    path.push(n32(target));
+                } else if seen < u32_at(in low, b) {
+                    set32(inout low, b, seen);
                 }
                 continue;
             }
-            let _ = path.pop();
-            let reach = low.try_get(b).unwrap_or(0);
+            path.truncate(depth -% 1);
+            let reach = u32_at(in low, b);
             if depth > 1 {
-                let parent = widen_u64(path.try_get(depth -% 2).unwrap_or(0));
-                let p_low = low.try_get(parent).unwrap_or(0);
-                if reach < p_low {
-                    let _ = low.try_set(parent, reach);
+                let parent = w(u32_at(in path, depth -% 2));
+                if reach < u32_at(in low, parent) {
+                    set32(inout low, parent, reach);
                 }
             }
-            let b_num = number.try_get(b).unwrap_or(0);
-            if reach != b_num {
+            if reach != u32_at(in number, b) {
                 continue;
             }
             // `b` roots a component: the open blocks from `b` up.
-            let open_top = widen_u64(open.try_get(open.len() -% 1).unwrap_or(0));
-            let alone = open_top == b;
+            let alone = w(u32_at(in open, open.len() -% 1)) == b;
             loop {
-                let Option::Some(m32) = open.pop() else {
-                    break;
-                };
-                let member = widen_u64(m32);
-                let _ = number.try_set(member, NONE32);
+                let member = w(u32_at(in open, open.len() -% 1));
+                open.truncate(open.len() -% 1);
+                set32(inout number, member, NONE32);
                 if !alone {
-                    let _ = cyclic.try_set(member, 1);
+                    set8(inout cyclic, member, 1);
                 }
                 if member == b {
                     break;
@@ -2084,9 +1747,6 @@ fn mark_cycles(
             }
         }
     }
-    return_vector[u64](inout work.words, sink edge);
-    return_vector[u32](inout work.ids, sink low);
-    return_vector[u32](inout work.ids, sink number);
 }
 
 // ----- names of places -------------------------------------------------------
@@ -2275,7 +1935,7 @@ fn consumer_home(
     own: u32,
     depth: u64,
 ) -> Home {
-    let blk = p.block(((g.b0) +% (b)));
+    let blk = p.block(add(g.b0, b));
     let base = blk.i0 -% g.i0;
     let mut k = start;
     let mut found = false;
@@ -2283,32 +1943,22 @@ fn consumer_home(
         if k >= blk.ic {
             break;
         }
-        if g.reads(((base) +% (k)), id) {
+        if g.reads(add(base, k), id) {
             found = true;
             break;
         }
-        k = ((k) +% 1);
+        k = inc(k);
     }
     if found {
-        let inst = p.inst(((blk.i0) +% (k)));
+        let inst = p.inst(add(blk.i0, k));
         let operands = inst.a;
         if inst.op == Op::Data {
-            let n = p.ops.try_get(((operands) +% 1)).unwrap_or(0);
+            let n = p.op(inc(operands));
             for j in 0..n {
-                if wrapping_u32(p.ops.try_get(((((operands) +% (3))) +% (j *% 2))).unwrap_or(0))
-                    == id
-                {
-                    let fname = wrapping_u32(
-                        p.ops.try_get(((((operands) +% (2))) +% (j *% 2))).unwrap_or(0)
-                    );
+                if n32(p.op(add(add(operands, 3), j *% 2))) == id {
+                    let fname = n32(p.op(add(add(operands, 2), j *% 2)));
                     let inst_ty = default_type(inout c.types, inst.ty);
-                    let field = field_at(
-                        inout e,
-                        inout c,
-                        inst_ty,
-                        wrapping_u32(p.ops.try_get(operands).unwrap_or(0)),
-                        fname,
-                    );
+                    let field = field_at(inout e, inout c, inst_ty, n32(p.op(operands)), fname);
                     if field.ty == NONE32 || field.ty != own {
                         return NO_HOME;
                     }
@@ -2318,9 +1968,9 @@ fn consumer_home(
             return NO_HOME;
         }
         if inst.op == Op::Tuple {
-            let n = p.ops.try_get(operands).unwrap_or(0);
+            let n = p.op(operands);
             for j in 0..n {
-                if wrapping_u32(p.ops.try_get(((((operands) +% 1)) +% (j))).unwrap_or(0)) == id {
+                if n32(p.op(add(inc(operands), j))) == id {
                     let fname = e.digit(inout c.names, j);
                     let inst_ty = default_type(inout c.types, inst.ty);
                     let field = field_at(inout e, inout c, inst_ty, NONE32, fname);
@@ -2333,28 +1983,16 @@ fn consumer_home(
             return NO_HOME;
         }
         if inst.op == Op::Exit {
-            if wrapping_u32(p.ops.try_get(operands).unwrap_or(0)) == id
-                && wrapping_u32(p.ops.try_get(((operands) +% 1)).unwrap_or(0)) == g.name
-                && own == g.result
-            {
+            if n32(p.op(operands)) == id && n32(p.op(inc(operands))) == g.name && own == g.result {
                 return Home { kind: H_RESULT, a: 0, b: 0, c: 0 };
             }
             return NO_HOME;
         }
         if inst.op == Op::Bind {
-            if wrapping_u32(p.ops.try_get(operands).unwrap_or(0)) != id {
+            if n32(p.op(operands)) != id {
                 return NO_HOME;
             }
-            let through = pass_through(
-                inout e,
-                inout c,
-                in p,
-                in g,
-                in syms,
-                b,
-                k,
-                ((operands) +% 1),
-            );
+            let through = pass_through(inout e, inout c, in p, in g, in syms, b, k, inc(operands));
             if !through.found {
                 return NO_HOME;
             }
@@ -2368,17 +2006,15 @@ fn consumer_home(
                 in g,
                 in syms,
                 b,
-                ((through.k) +% 1),
+                inc(through.k),
                 through.read,
                 own,
-                ((depth) +% 1),
+                inc(depth),
             );
         }
         if inst.op == Op::Write {
-            let place = wrapping_u32(p.ops.try_get(operands).unwrap_or(0));
-            if wrapping_u32(p.ops.try_get(((operands) +% 1)).unwrap_or(0)) != e.s_eq
-                || wrapping_u32(p.ops.try_get(((operands) +% (2))).unwrap_or(0)) != id
-            {
+            let place = n32(p.op(operands));
+            if n32(p.op(inc(operands))) != e.s_eq || n32(p.op(add(operands, 2))) != id {
                 return NO_HOME;
             }
             if place_type(inout e, inout c, in g, in syms, place) != own {
@@ -2391,28 +2027,28 @@ fn consumer_home(
             if g.split_local(in syms, root) {
                 return NO_HOME;
             }
-            return Home { kind: H_PLACE, a: widen_u64(place), b, c: k };
+            return Home { kind: H_PLACE, a: w(place), b, c: k };
         }
         return NO_HOME;
     }
     let term_at = blk.ta;
     if blk.term == Term::Return {
-        if wrapping_u32(p.ops.try_get(term_at).unwrap_or(0)) == id && own == g.result {
+        if n32(p.op(term_at)) == id && own == g.result {
             return Home { kind: H_RESULT, a: 0, b: 0, c: 0 };
         }
         return NO_HOME;
     }
     if blk.term == Term::Jump {
-        let target = p.ops.try_get(term_at).unwrap_or(0);
-        let n = p.ops.try_get(((term_at) +% 1)).unwrap_or(0);
+        let target = p.op(term_at);
+        let n = p.op(inc(term_at));
         let mut count: u64 = 0;
         let mut first: u64 = 0;
         for i in 0..n {
-            if wrapping_u32(p.ops.try_get(((((term_at) +% (2))) +% (i))).unwrap_or(0)) == id {
+            if n32(p.op(add(add(term_at, 2), i))) == id {
                 if count == 0 {
                     first = i;
                 }
-                count = ((count) +% 1);
+                count = inc(count);
             }
         }
         if count == 1 {
@@ -2425,7 +2061,7 @@ fn consumer_home(
                 target,
                 first,
                 own,
-                ((depth) +% 1),
+                inc(depth),
             );
         }
     }
@@ -2659,29 +2295,28 @@ fn window_ok(
     let mut range_from: ChunkSeq[u64] = filled64(g.nb, 0);
     let mut range_to: ChunkSeq[u64] = filled64(g.nb, 0);
     for v in 0..g.nv {
-        if (members).try_get(v).unwrap_or(0) == 0 {
+        if u8_at(in members, v) == 0 {
             continue;
         }
-        let id = wrapping_u32(v);
+        let id = n32(v);
         let def_block = g.def_block(id);
         if def_block != NONE32 {
-            let b = widen_u64(def_block);
-            let i = widen_u64((g.def_i).try_get(v).unwrap_or(0));
-            let len = p.block(((g.b0) +% (b))).ic;
+            let b = w(def_block);
+            let i = w(u32_at(in g.def_i, v));
+            let len = p.block(add(g.b0, b)).ic;
             let end = if b == write_block { write_inst } else { len };
-            if (has_range).try_get(b).unwrap_or(0) == 0 {
+            if u8_at(in has_range, b) == 0 {
                 set8(inout has_range, b, 1);
                 set64(inout range_from, b, i);
                 set64(inout range_to, b, end);
             } else {
-                let prev_from = (range_from).try_get(b).unwrap_or(0);
-                set64(inout range_from, b, min64(prev_from, i));
+                set64(inout range_from, b, min64(u64_at(in range_from, b), i));
             }
         } else {
             let param_block = g.param_block(id);
             if param_block != NONE32 {
-                let b = widen_u64(param_block);
-                let len = p.block(((g.b0) +% (b))).ic;
+                let b = w(param_block);
+                let len = p.block(add(g.b0, b)).ic;
                 let end = if b == write_block { write_inst } else { len };
                 set8(inout has_range, b, 1);
                 set64(inout range_from, b, 0);
@@ -2689,16 +2324,16 @@ fn window_ok(
             }
         }
     }
-    if (has_range).try_get(write_block).unwrap_or(0) == 0 {
+    if u8_at(in has_range, write_block) == 0 {
         return 1;
     }
     for b in 0..g.nb {
-        if (has_range).try_get(b).unwrap_or(0) == 0 {
+        if u8_at(in has_range, b) == 0 {
             continue;
         }
-        let blk = p.block(((g.b0) +% (b)));
-        for k in (range_from).try_get(b).unwrap_or(0)..u64_at(in range_to, b) {
-            let ii = ((blk.i0) +% (k));
+        let blk = p.block(add(g.b0, b));
+        for k in u64_at(in range_from, b)..u64_at(in range_to, b) {
+            let ii = add(blk.i0, k);
             let inst = p.inst(ii);
             let operands = inst.a;
             let op = inst.op;
@@ -2706,29 +2341,21 @@ fn window_ok(
             if op == Op::Const || op == Op::Unit {
                 ok = true;
             } else if op == Op::Bind {
-                ok = (members).try_get(p.ops.try_get(operands).unwrap_or(0)).unwrap_or(0) != 0;
+                ok = u8_at(in members, p.op(operands)) != 0;
             } else if op == Op::Read {
-                ok = (members).try_get(widen_u64(inst.dest)).unwrap_or(0) != 0
-                    || (p.ops.try_get(((operands) +% 1)).unwrap_or(0) == 0
-                        && scalar_local(
-                            inout e,
-                            inout c,
-                            in g,
-                            in syms,
-                            wrapping_u32(p.ops.try_get(operands).unwrap_or(0)),
-                        ));
+                ok = u8_at(in members, w(inst.dest)) != 0
+                    || (p.op(inc(operands)) == 0
+                        && scalar_local(inout e, inout c, in g, in syms, n32(p.op(operands))));
             } else if op == Op::Data {
                 ok = true;
-                for j in 0..p.op(((operands) +% 1)) {
+                for j in 0..p.op(inc(operands)) {
                     if !fresh(
                         inout e,
                         inout c,
                         in p,
                         in g,
                         in members,
-                        wrapping_u32(
-                            p.ops.try_get(((((operands) +% (3))) +% (j *% 2))).unwrap_or(0)
-                        ),
+                        n32(p.op(add(add(operands, 3), j *% 2))),
                     ) {
                         ok = false;
                     }
@@ -2742,16 +2369,16 @@ fn window_ok(
                         in p,
                         in g,
                         in members,
-                        wrapping_u32(p.ops.try_get(((((operands) +% 1)) +% (j))).unwrap_or(0)),
+                        n32(p.op(add(inc(operands), j))),
                     ) {
                         ok = false;
                     }
                 }
             } else if op == Op::Call {
-                let callee = wrapping_u32(p.ops.try_get(operands).unwrap_or(0));
+                let callee = n32(p.op(operands));
                 let fine = quiet(in e, callee, obs)
-                    && scalar_args(inout e, inout c, in p, in g, ((operands) +% 1));
-                if (members).try_get(widen_u64(inst.dest)).unwrap_or(0) != 0 {
+                    && scalar_args(inout e, inout c, in p, in g, inc(operands));
+                if u8_at(in members, w(inst.dest)) != 0 {
                     if !fine {
                         call = inst.dest;
                         return 2;
@@ -2960,26 +2587,23 @@ fn count_mentions(
     let mut bound = take_vector[u32](inout c.types.work.ids);
     let mut names = take_vector[u32](inout c.types.work.ids);
     for k in 0..g.ni {
-        let inst = p.inst(((g.i0) +% (k)));
+        let inst = p.inst(add(g.i0, k));
         let operands = inst.a;
         let op = inst.op;
         names.clear();
         if op == Op::Read {
-            names.push(wrapping_u32(p.ops.try_get(operands).unwrap_or(0)));
+            names.push(n32(p.op(operands)));
         } else if op == Op::Write {
-            names.push(place_root(
-                inout c.names,
-                wrapping_u32(p.ops.try_get(operands).unwrap_or(0)),
-            ));
+            names.push(place_root(inout c.names, n32(p.op(operands))));
         } else if op == Op::Bind {
             bound.clear();
-            pattern_binds(in p, ((operands) +% 1), inout bound);
+            pattern_binds(in p, inc(operands), inout bound);
             // A set: each bound name once.
             for i in 0..bound.len() {
-                let bound_name = bound.try_get(i).unwrap_or(0);
+                let bound_name = u32_at(in bound, i);
                 let mut dup = false;
                 for j in 0..i {
-                    if bound.try_get(j).unwrap_or(0) == bound_name {
+                    if u32_at(in bound, j) == bound_name {
                         dup = true;
                     }
                 }
@@ -2990,37 +2614,34 @@ fn count_mentions(
         } else if args_at(op, operands) != 18446744073709551615 {
             let at = args_at(op, operands);
             for j in 0..arg_count(in p, at) {
-                let root = p.ops.try_get(arg_word(at, j, 2)).unwrap_or(0);
+                let root = p.op(arg_word(at, j, 2));
                 if root != 0 {
-                    names.push(wrapping_u32(root -% 1));
+                    names.push(n32(root -% 1));
                 }
             }
         } else if op == Op::Closure || op == Op::Handle {
             let mut at = if op == Op::Handle {
-                ((operands) +% (3))
+                add(operands, 3)
             } else {
-                ((operands) +% 1)
+                inc(operands)
             };
-            let capture_count = p.ops.try_get(at).unwrap_or(0);
+            let capture_count = p.op(at);
             for j in 0..capture_count {
-                names.push(wrapping_u32(p.ops.try_get(((((at) +% 1)) +% (j *% 2))).unwrap_or(0)));
-                names.push(wrapping_u32(p.ops.try_get(((((at) +% (2))) +% (j *% 2))).unwrap_or(0)));
+                names.push(n32(p.op(add(inc(at), j *% 2))));
+                names.push(n32(p.op(add(add(at, 2), j *% 2))));
             }
             if op == Op::Closure {
-                at = ((((at) +% 1)) +% (capture_count *% 2));
-                let nm = p.ops.try_get(at).unwrap_or(0);
+                at = add(inc(at), capture_count *% 2);
+                let nm = p.op(at);
                 for j in 0..nm {
-                    names.push(wrapping_u32(
-                        p.ops.try_get(((((at) +% 1)) +% (j *% 2))).unwrap_or(0)
-                    ));
+                    names.push(n32(p.op(add(inc(at), j *% 2))));
                 }
             }
         }
         for i in 0..names.len() {
-            let li = syms.local_of(names.try_get(i).unwrap_or(0));
+            let li = syms.local_of(u32_at(in names, i));
             if li != NONE32_64 {
-                let prev_mentions = g.mentions.try_get(li).unwrap_or(0);
-                set64(inout g.mentions, li, (prev_mentions +% 1));
+                set64(inout g.mentions, li, inc(u64_at(in g.mentions, li)));
             }
         }
     }
@@ -3032,23 +2653,23 @@ fn count_mentions(
 pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms) {
     if c.world.boxes_active() {
         for v in 0..g.nv {
-            let value_ty = (g.vty).try_get(v).unwrap_or(0);
+            let value_ty = u32_at(in g.vty, v);
             if value_ty != NONE32 && mentions_box(in c, value_ty, 0) {
                 return;
             }
         }
         for i in 0..g.lty.len() {
-            if mentions_box(in c, (g.lty).try_get(i).unwrap_or(0), 0) {
+            if mentions_box(in c, u32_at(in g.lty, i), 0) {
                 return;
             }
         }
     }
     count_mentions(inout c, in p, inout g, in syms);
     for b in 0..g.nb {
-        let blk = p.block(((g.b0) +% (b)));
+        let blk = p.block(add(g.b0, b));
         let base = blk.i0 -% g.i0;
         for at in 0..blk.ic {
-            let ii = ((blk.i0) +% (at));
+            let ii = add(blk.i0, at);
             let inst = p.inst(ii);
             let own = default_type(inout c.types, inst.ty);
             if !candidate(in p, in e, ii)
@@ -3060,14 +2681,14 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
             // A value passed to a block parameter gets the parameter's home.
             let mut jumps = false;
             if blk.term == Term::Jump {
-                let term_start = (g.ta).try_get(b).unwrap_or(0);
+                let term_start = u64_at(in g.ta, b);
                 for i in 0..u64_at(in g.tn, b) {
-                    if (g.tv).try_get(((term_start) +% (i))).unwrap_or(0) == inst.dest {
+                    if u32_at(in g.tv, add(term_start, i)) == inst.dest {
                         jumps = true;
                     }
                 }
-                for later in ((at) +% 1)..blk.ic {
-                    if g.reads(((base) +% (later)), inst.dest) {
+                for later in inc(at)..blk.ic {
+                    if g.reads(add(base, later), inst.dest) {
                         jumps = false;
                     }
                 }
@@ -3082,7 +2703,7 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
                 in g,
                 in syms,
                 b,
-                ((at) +% 1),
+                inc(at),
                 inst.dest,
                 own,
                 0,
@@ -3108,10 +2729,10 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
             let mut through = take_vector[u32](inout c.types.work.ids);
             if sources(inout e, inout c, in p, in g, pv, 0, inout built, inout through) {
                 for i in 0..built.len() {
-                    g.set_home((built).try_get(i).unwrap_or(0), home);
+                    g.set_home(u32_at(in built, i), home);
                 }
                 for i in 0..through.len() {
-                    g.set_home((through).try_get(i).unwrap_or(0), home);
+                    g.set_home(u32_at(in through, i), home);
                 }
             }
             return_vector(inout c.types.work.ids, sink built);
@@ -3120,26 +2741,17 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
     }
     // The read of a pass-through local shares the home of its value.
     for b in 0..g.nb {
-        let blk = p.block(((g.b0) +% (b)));
+        let blk = p.block(add(g.b0, b));
         for at in 0..blk.ic {
-            let inst = p.inst(((blk.i0) +% (at)));
+            let inst = p.inst(add(blk.i0, at));
             if inst.op != Op::Bind {
                 continue;
             }
-            let home = g.home(wrapping_u32(p.ops.try_get(inst.a).unwrap_or(0)));
+            let home = g.home(n32(p.op(inst.a)));
             if home.kind == H_NONE {
                 continue;
             }
-            let through = pass_through(
-                inout e,
-                inout c,
-                in p,
-                in g,
-                in syms,
-                b,
-                at,
-                ((inst.a) +% 1),
-            );
+            let through = pass_through(inout e, inout c, in p, in g, in syms, b, at, inc(inst.a));
             if through.found {
                 g.set_home(through.read, home);
             }
@@ -3153,14 +2765,14 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
     // A single-use aggregate read of a split local stores its words into
     // the result or a field of a later constructor.
     for b in 0..g.nb {
-        let blk = p.block(((g.b0) +% (b)));
+        let blk = p.block(add(g.b0, b));
         for at in 0..blk.ic {
-            let inst = p.inst(((blk.i0) +% (at)));
+            let inst = p.inst(add(blk.i0, at));
             if inst.op != Op::Read {
                 continue;
             }
             let own = default_type(inout c.types, inst.ty);
-            if !g.split_local(in syms, wrapping_u32(p.ops.try_get(inst.a).unwrap_or(0)))
+            if !g.split_local(in syms, n32(p.op(inst.a)))
                 || g.uses_of(inst.dest) != 1
                 || !aggregate(inout e, inout c, own)
             {
@@ -3173,7 +2785,7 @@ pub fn plan(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms
                 in g,
                 in syms,
                 b,
-                ((at) +% 1),
+                inc(at),
                 inst.dest,
                 own,
                 0,
@@ -3199,28 +2811,6 @@ pub struct Reads {
 }
 
 pub const END: u64 = 18446744073709551615;
-
-pub fn reads_empty() -> Reads {
-    Reads {
-        head: ChunkSeq::new[u64](),
-        tail: ChunkSeq::new[u64](),
-        next: ChunkSeq::new[u64](),
-        ra: ChunkSeq::new[u64](),
-        rn: ChunkSeq::new[u64](),
-        rs: ChunkSeq::new[u32](),
-    }
-}
-
-pub fn reads_reset(inout reads: Reads, n: u64) {
-    reads.head.clear();
-    reads.head.resize(n, END);
-    reads.tail.clear();
-    reads.tail.resize(n, END);
-    reads.next.clear();
-    reads.ra.clear();
-    reads.rn.clear();
-    reads.rs.clear();
-}
 
 pub fn reads_new(n: u64) -> Reads {
     Reads {
@@ -3329,37 +2919,23 @@ fn words_under(in cs: Cands, li: u64, in path: ChunkSeq[u32], pa: u64, pn: u64) 
 // `native_aggregates::split_locals` into `g.split`; returns the reads of
 // each local (the split locals' paths are printed from them).
 pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in syms: Syms) -> Reads {
-    let mut reads = reads_empty();
-    split_locals_into(inout e, inout c, in p, inout g, in syms, inout reads);
-    reads
-}
-
-pub fn split_locals_into(
-    inout e: Env,
-    inout c: Ctx,
-    in p: Program,
-    inout g: G,
-    in syms: Syms,
-    inout reads: Reads,
-) {
     let nl = g.lsym.len();
-    let mut memory = take_filled8(inout c.types.work.bytes, nl, 0);
-    let mut fields = take_filled8(inout c.types.work.bytes, nl, 0);
-    reads_reset(inout reads, nl);
+    let mut memory: ChunkSeq[u8] = filled8(nl, 0);
+    let mut fields: ChunkSeq[u8] = filled8(nl, 0);
+    let mut reads = reads_new(nl);
     let mut path = take_vector[u32](inout c.types.work.ids);
     let mut has_closure = false;
     for k in 0..g.ni {
-        let inst = p.inst(((g.i0) +% (k)));
+        let inst = p.inst(add(g.i0, k));
         let operands = inst.a;
         let op = inst.op;
         if op == Op::Read {
-            let li = syms.local_of(wrapping_u32(p.ops.try_get(operands).unwrap_or(0)));
-            let path_id = p.ops.try_get(((operands) +% 1)).unwrap_or(0);
-            let path_row = p.path(path_id);
+            let li = syms.local_of(n32(p.op(operands)));
+            let path_row = p.path(p.op(inc(operands)));
             if li != NONE32_64 {
                 path.clear();
                 for i in 0..path_row.n {
-                    path.push(p.path_name(path_id, i));
+                    path.push(p.path_name(p.op(inc(operands)), i));
                 }
                 reads.add(li, in path, 0);
                 if path_row.n > 0 {
@@ -3368,17 +2944,13 @@ pub fn split_locals_into(
             }
         } else if op == Op::Write {
             path.clear();
-            place_parts(
-                inout c.names,
-                wrapping_u32(p.ops.try_get(operands).unwrap_or(0)),
-                inout path,
-            );
-            let li = syms.local_of(path.try_get(0).unwrap_or(0));
+            place_parts(inout c.names, n32(p.op(operands)), inout path);
+            let li = syms.local_of(u32_at(in path, 0));
             if li != NONE32_64 {
                 if path.len() > 1 {
                     set8(inout fields, li, 1);
                 }
-                let assign = wrapping_u32(p.ops.try_get(((operands) +% 1)).unwrap_or(0));
+                let assign = n32(p.op(inc(operands)));
                 if assign != e.s_eq {
                     reads.add(li, in path, 1);
                 }
@@ -3388,209 +2960,176 @@ pub fn split_locals_into(
                 }
             }
         } else if op == Op::Call || op == Op::Indirect {
-            let at = ((operands) +% 1);
+            let at = inc(operands);
             for j in 0..arg_count(in p, at) {
-                let root = p.ops.try_get(arg_word(at, j, 2)).unwrap_or(0);
-                if p.ops.try_get(arg_word(at, j, 0)).unwrap_or(0) == TyPass::Inout && root != 0 {
-                    mark_memory(in syms, inout memory, wrapping_u32(root -% 1));
+                let root = p.op(arg_word(at, j, 2));
+                if p.op(arg_word(at, j, 0)) == TyPass::Inout && root != 0 {
+                    mark_memory(in syms, inout memory, n32(root -% 1));
                 }
             }
         } else if op == Op::Seq || op == Op::Fip || op == Op::Tiled {
-            let at = ((operands) +% 1);
+            let at = inc(operands);
             for j in 0..arg_count(in p, at) {
-                let root = p.ops.try_get(arg_word(at, j, 2)).unwrap_or(0);
+                let root = p.op(arg_word(at, j, 2));
                 if root != 0 {
-                    mark_memory(in syms, inout memory, wrapping_u32(root -% 1));
+                    mark_memory(in syms, inout memory, n32(root -% 1));
                 }
             }
         } else if op == Op::Closure || op == Op::Handle {
             has_closure = true;
             let mut at = if op == Op::Handle {
-                ((operands) +% (3))
+                add(operands, 3)
             } else {
-                ((operands) +% 1)
+                inc(operands)
             };
-            let capture_count = p.ops.try_get(at).unwrap_or(0);
+            let capture_count = p.op(at);
             for j in 0..capture_count {
-                mark_memory(
-                    in syms,
-                    inout memory,
-                    wrapping_u32(p.ops.try_get(((((at) +% 1)) +% (j *% 2))).unwrap_or(0)),
-                );
-                mark_memory(
-                    in syms,
-                    inout memory,
-                    wrapping_u32(p.ops.try_get(((((at) +% (2))) +% (j *% 2))).unwrap_or(0)),
-                );
+                mark_memory(in syms, inout memory, n32(p.op(add(inc(at), j *% 2))));
+                mark_memory(in syms, inout memory, n32(p.op(add(add(at, 2), j *% 2))));
             }
-            at = ((((at) +% 1)) +% (capture_count *% 2));
-            let nm = p.ops.try_get(at).unwrap_or(0);
+            at = add(inc(at), capture_count *% 2);
+            let nm = p.op(at);
             for j in 0..nm {
-                mark_memory(
-                    in syms,
-                    inout memory,
-                    wrapping_u32(p.ops.try_get(((((at) +% 1)) +% (j *% 2))).unwrap_or(0)),
-                );
+                mark_memory(in syms, inout memory, n32(p.op(add(inc(at), j *% 2))));
             }
         }
     }
     if has_closure {
-        let free_start = e.free_a.try_get(g.fi).unwrap_or(0);
+        let free_start = u64_at(in e.free_a, g.fi);
         for i in 0..u64_at(in e.free_n, g.fi) {
-            mark_memory(in syms, inout memory, e.free.try_get(((free_start) +% (i))).unwrap_or(0));
+            mark_memory(in syms, inout memory, u32_at(in e.free, add(free_start, i)));
         }
     }
     // An element view's binding names the element in its buffer.
     if e.views.len() > 0 {
-        let mut views = take_filled8(inout c.types.work.bytes, g.nv, 0);
+        let mut views: ChunkSeq[u8] = filled8(g.nv, 0);
         for k in 0..g.ni {
-            let inst = p.inst(((g.i0) +% (k)));
+            let inst = p.inst(add(g.i0, k));
             if inst.op == Op::Seq && e.is_view(inst.s0, inst.s1) {
-                set8(inout views, widen_u64(inst.dest), 1);
+                set8(inout views, w(inst.dest), 1);
             }
         }
         let mut bound = take_vector[u32](inout c.types.work.ids);
         for k in 0..g.ni {
-            let inst = p.inst(((g.i0) +% (k)));
-            if inst.op == Op::Bind
-                && views.try_get(p.ops.try_get(inst.a).unwrap_or(0)).unwrap_or(0) != 0
-            {
+            let inst = p.inst(add(g.i0, k));
+            if inst.op == Op::Bind && u8_at(in views, p.op(inst.a)) != 0 {
                 bound.clear();
-                pattern_binds(in p, ((inst.a) +% 1), inout bound);
+                pattern_binds(in p, inc(inst.a), inout bound);
                 for i in 0..bound.len() {
-                    mark_memory(in syms, inout memory, bound.try_get(i).unwrap_or(0));
+                    mark_memory(in syms, inout memory, u32_at(in bound, i));
                 }
             }
         }
         return_vector(inout c.types.work.ids, sink bound);
-        return_vector(inout c.types.work.bytes, sink views);
     }
-    let mut cs = Cands {
-        la: take_filled64(inout c.types.work.words, nl, 0),
-        ln: take_filled64(inout c.types.work.words, nl, 0),
-        leaves: take_leaves(inout c.types.work),
-    };
-    let mut local_leaves = take_leaves(inout c.types.work);
+    let mut cs = Cands { la: filled64(nl, 0), ln: filled64(nl, 0), leaves: leaves_new() };
     for li in 0..nl {
-        let sym = g.lsym.try_get(li).unwrap_or(0);
-        if memory.try_get(li).unwrap_or(0) != 0
-            || fields.try_get(li).unwrap_or(0) == 0
+        let sym = u32_at(in g.lsym, li);
+        if u8_at(in memory, li) != 0
+            || u8_at(in fields, li) == 0
             || syms.has(sym, S_PARAM)
             || syms.has(sym, S_CAPTURE)
         {
             continue;
         }
-        let local_ty = default_type(inout c.types, g.lty.try_get(li).unwrap_or(0));
-        clear_leaves(inout local_leaves);
+        let local_ty = default_type(inout c.types, u32_at(in g.lty, li));
+        let mut local_leaves = leaves_new();
         if split_words(inout e, inout c, local_ty, inout local_leaves) {
             set64(inout cs.la, li, cs.leaves.pa.len());
             set64(inout cs.ln, li, local_leaves.pa.len());
             for i in 0..local_leaves.pa.len() {
-                cs.leaves.pa.push(((cs.leaves.syms.len()) +% (0)));
-                cs.leaves.pn.push(local_leaves.pn.try_get(i).unwrap_or(0));
-                cs.leaves.offset.push(local_leaves.offset.try_get(i).unwrap_or(0));
-                let leaf_start = local_leaves.pa.try_get(i).unwrap_or(0);
+                cs.leaves.pa.push(add(cs.leaves.syms.len(), 0));
+                cs.leaves.pn.push(u64_at(in local_leaves.pn, i));
+                cs.leaves.offset.push(u64_at(in local_leaves.offset, i));
+                let leaf_start = u64_at(in local_leaves.pa, i);
                 for j in 0..u64_at(in local_leaves.pn, i) {
-                    cs.leaves
-                        .syms
-                        .push(local_leaves.syms.try_get(((leaf_start) +% (j))).unwrap_or(0));
+                    cs.leaves.syms.push(u32_at(in local_leaves.syms, add(leaf_start, j)));
                 }
             }
         }
     }
-    return_leaves(inout c.types.work, sink local_leaves);
     // Elements read by `try_get`.
-    let mut elements = take_filled8(inout c.types.work.bytes, g.nv, 0);
+    let mut elements: ChunkSeq[u8] = filled8(g.nv, 0);
     for k in 0..g.ni {
-        let inst = p.inst(((g.i0) +% (k)));
-        if inst.op == Op::Seq && is_try_get_row(in p, in e, p.ops.try_get(inst.a).unwrap_or(0)) {
-            set8(inout elements, widen_u64(inst.dest), 1);
+        let inst = p.inst(add(g.i0, k));
+        if inst.op == Op::Seq && is_try_get_row(in p, in e, p.op(inst.a)) {
+            set8(inout elements, w(inst.dest), 1);
         }
     }
-    let mut in_memory = take_filled64(inout c.types.work.words, nl, 0);
-    let mut split = take_filled64(inout c.types.work.words, nl, 0);
+    let mut in_memory: ChunkSeq[u64] = filled64(nl, 0);
+    let mut split: ChunkSeq[u64] = filled64(nl, 0);
     let mut bound = take_vector[u32](inout c.types.work.ids);
     for b in 0..g.nb {
-        let blk = p.block(((g.b0) +% (b)));
+        let blk = p.block(add(g.b0, b));
         let base = blk.i0 -% g.i0;
-        let weight = if g.cyclic.try_get(b).unwrap_or(0) != 0 {
+        let weight = if u8_at(in g.cyclic, b) != 0 {
             LOOP_WEIGHT
         } else {
             1
         };
         for at in 0..blk.ic {
-            let inst = p.inst(((blk.i0) +% (at)));
+            let inst = p.inst(add(blk.i0, at));
             let operands = inst.a;
             if inst.op == Op::Read {
-                let li = syms.local_of(wrapping_u32(p.ops.try_get(operands).unwrap_or(0)));
-                if li == NONE32_64 || cs.ln.try_get(li).unwrap_or(0) == 0 {
+                let li = syms.local_of(n32(p.op(operands)));
+                if li == NONE32_64 || u64_at(in cs.ln, li) == 0 {
                     continue;
                 }
                 let own = default_type(inout c.types, inst.ty);
                 if !aggregate(inout e, inout c, own) {
-                    let prev_mem = in_memory.try_get(li).unwrap_or(0);
-                    set64(inout in_memory, li, (prev_mem +% (weight)));
+                    set64(inout in_memory, li, add(u64_at(in in_memory, li), weight));
                     continue;
                 }
                 let mut found = false;
                 let mut placed = false;
-                for later in ((at) +% 1)..blk.ic {
-                    if !found && g.reads(((base) +% (later)), inst.dest) {
+                for later in inc(at)..blk.ic {
+                    if !found && g.reads(add(base, later), inst.dest) {
                         found = true;
-                        let consumer = p.inst(((blk.i0) +% (later)));
+                        let consumer = p.inst(add(blk.i0, later));
                         if consumer.op == Op::Data
                             || consumer.op == Op::Tuple
                             || consumer.op == Op::Exit
                         {
                             placed = true;
                         } else if consumer.op == Op::Bind {
-                            let pattern = ((consumer.a) +% 1);
-                            if p.ops.try_get(pattern).unwrap_or(0) == Pat::Bind {
-                                let bound_local = syms.local_of(wrapping_u32(
-                                    p.ops.try_get(((pattern) +% (3))).unwrap_or(0)
-                                ));
+                            let pattern = inc(consumer.a);
+                            if p.op(pattern) == Pat::Bind {
+                                let bound_local = syms.local_of(n32(p.op(add(pattern, 3))));
                                 placed = bound_local != NONE32_64
-                                    && cs.ln.try_get(bound_local).unwrap_or(0) != 0;
+                                    && u64_at(in cs.ln, bound_local) != 0;
                             }
                         }
                     }
                 }
                 if !found {
-                    placed = blk.term == Term::Return
-                        && wrapping_u32(p.ops.try_get(blk.ta).unwrap_or(0)) == inst.dest;
+                    placed = blk.term == Term::Return && n32(p.op(blk.ta)) == inst.dest;
                 }
                 if !placed {
-                    let path_id = p.ops.try_get(((operands) +% 1)).unwrap_or(0);
+                    let path_id = p.op(inc(operands));
                     let path_row = p.path(path_id);
                     path.clear();
                     for i in 0..path_row.n {
                         path.push(p.path_name(path_id, i));
                     }
                     let n = words_under(in cs, li, in path, 0, path.len());
-                    let prev_split = split.try_get(li).unwrap_or(0);
-                    set64(inout split, li, (prev_split +% (weight *% n)));
+                    set64(inout split, li, add(u64_at(in split, li), weight *% n));
                 }
             } else if inst.op == Op::Write {
-                let place = wrapping_u32(p.ops.try_get(operands).unwrap_or(0));
+                let place = n32(p.op(operands));
                 let root = place_root(inout c.names, place);
                 let li = syms.local_of(root);
-                if li != NONE32_64
-                    && cs.ln.try_get(li).unwrap_or(0) != 0
-                    && has_dot(in c.names, place)
-                {
-                    let prev_mem = in_memory.try_get(li).unwrap_or(0);
-                    set64(inout in_memory, li, (prev_mem +% (weight)));
+                if li != NONE32_64 && u64_at(in cs.ln, li) != 0 && has_dot(in c.names, place) {
+                    set64(inout in_memory, li, add(u64_at(in in_memory, li), weight));
                 }
             } else if inst.op == Op::Bind {
                 bound.clear();
-                pattern_binds(in p, ((operands) +% 1), inout bound);
-                let element = elements.try_get(p.ops.try_get(operands).unwrap_or(0)).unwrap_or(0)
-                    != 0;
+                pattern_binds(in p, inc(operands), inout bound);
+                let element = u8_at(in elements, p.op(operands)) != 0;
                 for i in 0..bound.len() {
-                    let bound_name = bound.try_get(i).unwrap_or(0);
+                    let bound_name = u32_at(in bound, i);
                     let mut dup = false;
                     for j in 0..i {
-                        if bound.try_get(j).unwrap_or(0) == bound_name {
+                        if u32_at(in bound, j) == bound_name {
                             dup = true;
                         }
                     }
@@ -3598,39 +3137,27 @@ pub fn split_locals_into(
                         continue;
                     }
                     let li = syms.local_of(bound_name);
-                    if li == NONE32_64 || cs.ln.try_get(li).unwrap_or(0) == 0 {
+                    if li == NONE32_64 || u64_at(in cs.ln, li) == 0 {
                         continue;
                     }
                     let live = live_words(in cs, in reads, li);
-                    let prev_split = split.try_get(li).unwrap_or(0);
-                    set64(inout split, li, (prev_split +% (weight *% live)));
+                    set64(inout split, li, add(u64_at(in split, li), weight *% live));
                     if element {
-                        let n = cs.ln.try_get(li).unwrap_or(0);
-                        let prev_mem = in_memory.try_get(li).unwrap_or(0);
-                        set64(inout in_memory, li, (prev_mem +% (weight *% n)));
+                        let n = u64_at(in cs.ln, li);
+                        set64(inout in_memory, li, add(u64_at(in in_memory, li), weight *% n));
                     }
                 }
             }
         }
     }
     for li in 0..nl {
-        if cs.ln.try_get(li).unwrap_or(0) != 0
-            && split.try_get(li).unwrap_or(0) <= in_memory.try_get(li).unwrap_or(0)
-        {
+        if u64_at(in cs.ln, li) != 0 && u64_at(in split, li) <= u64_at(in in_memory, li) {
             set8(inout g.split, li, 1);
         }
     }
     return_vector(inout c.types.work.ids, sink path);
     return_vector(inout c.types.work.ids, sink bound);
-    return_vector(inout c.types.work.words, sink split);
-    return_vector(inout c.types.work.words, sink in_memory);
-    return_vector(inout c.types.work.bytes, sink elements);
-    let Cands { la, ln, leaves } = cs;
-    return_leaves(inout c.types.work, sink leaves);
-    return_vector(inout c.types.work.words, sink ln);
-    return_vector(inout c.types.work.words, sink la);
-    return_vector(inout c.types.work.bytes, sink fields);
-    return_vector(inout c.types.work.bytes, sink memory);
+    reads
 }
 
 // A `bounds_hoist` pool row (`PoolKind::Hoisted`) labels its access with a
@@ -3756,18 +3283,14 @@ fn pattern_has_box(inout e: Env, inout c: Ctx, in p: Program, pattern: u64) -> b
 }
 
 // The graph instruction that defines each value, or NONE32_64.
-fn def_insts_into(in p: Program, in g: G, inout r#out: ChunkSeq[u64]) {
+fn def_insts(in p: Program, in g: G) -> ChunkSeq[u64] {
+    let mut r#out = filled64(g.nv, NONE32_64);
     for k in 0..g.ni {
         let dest = w(p.inst(add(g.i0, k)).dest);
         if dest < g.nv {
             set64(inout r#out, dest, k);
         }
     }
-}
-
-fn def_insts(in p: Program, in g: G) -> ChunkSeq[u64] {
-    let mut r#out = filled64(g.nv, NONE32_64);
-    def_insts_into(in p, in g, inout r#out);
     r#out
 }
 
@@ -3785,7 +3308,7 @@ fn def_op(in p: Program, in g: G, in defs: ChunkSeq[u64], v: u32) -> u8 {
 
 // The pass word of a `Read` at operand word `operands`.
 fn read_pass(in p: Program, operands: u64) -> u64 {
-    p.ops.try_get(((operands) +% (2))).unwrap_or(0)
+    p.op(add(operands, 2))
 }
 
 fn mark_sym(in syms: Syms, inout set: ChunkSeq[u8], sym: u32) {
@@ -3811,16 +3334,15 @@ fn mark_bound(
 }
 
 // `fip::borrowed_scrutinees`, by value id.
-fn borrowed_scrutinees_into(
-    inout c.{types.work.bytes, types.work.ids}: Ctx,
+fn borrowed_scrutinees(
+    inout c.{types.work.ids}: Ctx,
     in e: Env,
     in p: Program,
     in g: G,
     in syms: Syms,
-    inout r#out: ChunkSeq[u8],
-) {
+) -> ChunkSeq[u8] {
     let mut bound = take_vector[u32](inout c.types.work.ids);
-    let mut matched = take_filled8(inout c.types.work.bytes, g.nv, 0);
+    let mut matched = filled8(g.nv, 0);
     for b in 0..g.nb {
         let blk = p.block(add(g.b0, b));
         if blk.term == Term::Match {
@@ -3833,13 +3355,14 @@ fn borrowed_scrutinees_into(
     // Names by local index: the non-`sink` parameters, then what a
     // borrowed match binds.
     let nl = g.lsym.len();
-    let mut names = take_filled8(inout c.types.work.bytes, nl, 0);
+    let mut names = filled8(nl, 0);
     for li in 0..nl {
         let sym = u32_at(in g.lsym, li);
         if syms.has(sym, S_PARAM) && !syms.has(sym, S_SINK) {
             set8(inout names, li, 1);
         }
     }
+    let mut r#out = filled8(g.nv, 0);
     loop {
         let mut grew = false;
         for k in 0..g.ni {
@@ -3885,20 +3408,7 @@ fn borrowed_scrutinees_into(
             break;
         }
     }
-    return_vector[u8](inout c.types.work.bytes, sink names);
-    return_vector[u8](inout c.types.work.bytes, sink matched);
     return_vector(inout c.types.work.ids, sink bound);
-}
-
-fn borrowed_scrutinees(
-    inout c.{types.work.bytes, types.work.ids}: Ctx,
-    in e: Env,
-    in p: Program,
-    in g: G,
-    in syms: Syms,
-) -> ChunkSeq[u8] {
-    let mut r#out = filled8(g.nv, 0);
-    borrowed_scrutinees_into(inout c, in e, in p, in g, in syms, inout r#out);
     r#out
 }
 
@@ -3934,8 +3444,8 @@ pub fn seq_drop_plan(
     let known = c.world.k;
     let mut any = false;
     for li in 0..nl {
-        let sym = (g.lsym).try_get(li).unwrap_or(0);
-        let ty = (g.lty).try_get(li).unwrap_or(0);
+        let sym = u32_at(in g.lsym, li);
+        let ty = u32_at(in g.lty, li);
         let node = c.types.node(ty);
         let param = syms.has(sym, S_PARAM);
         let mut kind = SD_NONE;
@@ -3967,64 +3477,59 @@ pub fn seq_drop_plan(
     let mut refused = filled8(nl, 0);
     let borrowed = borrowed_scrutinees(inout c, in e, in p, in g, in syms);
     let defs = def_insts(in p, in g);
-    let mut closure: u64 = (e.cl_a).try_get(g.fi).unwrap_or(0);
+    let mut closure: u64 = u64_at(in e.cl_a, g.fi);
     let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for ki in 0..g.ni {
-        let inst = p.inst(((g.i0) +% (ki)));
+        let inst = p.inst(add(g.i0, ki));
         let operands = inst.a;
         let op = inst.op;
         if op == Op::Read && read_pass(in p, operands) == TyPass::Sink {
-            let root = wrapping_u32(p.ops.try_get(operands).unwrap_or(0));
+            let root = n32(p.op(operands));
             let root_plan = plan_kind(in plan, in syms, root);
-            let path_row = p.path(p.ops.try_get(((operands) +% 1)).unwrap_or(0));
+            let path_row = p.path(p.op(inc(operands)));
             if (path_row.n > 0 && may_need_drop(inout c, inst.ty) && !owned_or_fields(root_plan))
                 || root_plan == SD_STR
             {
                 mark_sym(in syms, inout refused, root);
             }
         } else if op == Op::Write {
-            let place = wrapping_u32(p.ops.try_get(operands).unwrap_or(0));
+            let place = n32(p.op(operands));
             let root = place_root(inout c.names, place);
             let root_plan = plan_kind(in plan, in syms, root);
             if (has_dot(in c.names, place) && !owned_or_fields(root_plan))
-                || wrapping_u32(p.ops.try_get(((operands) +% 1)).unwrap_or(0)) != e.s_eq
+                || n32(p.op(inc(operands))) != e.s_eq
                 || (root_plan == SD_STR && syms.has(root, S_PARAM))
             {
                 mark_sym(in syms, inout refused, root);
             }
         } else if op == Op::Bind {
-            let v = wrapping_u32(p.ops.try_get(operands).unwrap_or(0));
-            let pattern = ((operands) +% 1);
+            let v = n32(p.op(operands));
+            let pattern = inc(operands);
             let def_opcode = def_op(in p, in g, in defs, v);
             let borrow_read = def_opcode == Op::Read
-                && read_pass(
-                    in p,
-                    p.inst(((g.i0) +% ((defs).try_get(widen_u64(v)).unwrap_or(0)))).a,
-                )
-                    != TyPass::Sink;
+                && read_pass(in p, p.inst(add(g.i0, u64_at(in defs, w(v)))).a) != TyPass::Sink;
             if borrow_read
-                || (widen_u64(v) < g.nv && (borrowed).try_get(widen_u64(v)).unwrap_or(0) != 0)
-                || (p.ops.try_get(pattern).unwrap_or(0) != Pat::Bind
-                    && pattern_has_box(inout e, inout c, in p, pattern))
+                || (w(v) < g.nv && u8_at(in borrowed, w(v)) != 0)
+                || (p.op(pattern) != Pat::Bind && pattern_has_box(inout e, inout c, in p, pattern))
             {
                 mark_bound(inout c, in p, in syms, inout refused, pattern);
             }
         } else if op == Op::Closure {
             let ci = closure;
-            closure = ((closure) +% 1);
-            if (e.cl_lent).try_get(ci).unwrap_or(0) != 0 {
+            closure = inc(closure);
+            if u8_at(in e.cl_lent, ci) != 0 {
                 continue;
             }
-            let at = ((operands) +% 1);
-            let capture_count = p.ops.try_get(at).unwrap_or(0);
-            let used_start = (e.cua).try_get(ci).unwrap_or(0);
-            let used_count = (e.cun).try_get(ci).unwrap_or(0);
+            let at = inc(operands);
+            let capture_count = p.op(at);
+            let used_start = u64_at(in e.cua, ci);
+            let used_count = u64_at(in e.cun, ci);
             for j in 0..capture_count {
-                let name = wrapping_u32(p.ops.try_get(((((at) +% 1)) +% (j *% 2))).unwrap_or(0));
-                let slot = wrapping_u32(p.ops.try_get(((((at) +% (2))) +% (j *% 2))).unwrap_or(0));
+                let name = n32(p.op(add(inc(at), j *% 2)));
+                let slot = n32(p.op(add(add(at, 2), j *% 2)));
                 let mut used = false;
                 for i in 0..used_count {
-                    if (e.cu).try_get(((used_start) +% (i))).unwrap_or(0) == name {
+                    if u32_at(in e.cu, add(used_start, i)) == name {
                         used = true;
                     }
                 }
@@ -4033,36 +3538,28 @@ pub fn seq_drop_plan(
                     mark_sym(in syms, inout refused, slot);
                 }
             }
-            let mt = ((((at) +% 1)) +% (capture_count *% 2));
+            let mt = add(inc(at), capture_count *% 2);
             for j in 0..p.op(mt) {
-                mark_sym(
-                    in syms,
-                    inout refused,
-                    wrapping_u32(p.ops.try_get(((((mt) +% 1)) +% (j *% 2))).unwrap_or(0)),
-                );
+                mark_sym(in syms, inout refused, n32(p.op(add(inc(mt), j *% 2))));
             }
         } else if op == Op::Handle {
-            let at = ((operands) +% (3));
-            let capture_count = p.ops.try_get(at).unwrap_or(0);
+            let at = add(operands, 3);
+            let capture_count = p.op(at);
             for j in 0..capture_count {
-                let slot = wrapping_u32(p.ops.try_get(((((at) +% (2))) +% (j *% 2))).unwrap_or(0));
+                let slot = n32(p.op(add(add(at, 2), j *% 2)));
                 if plan_kind(in plan, in syms, slot) == SD_STR {
                     mark_sym(in syms, inout refused, slot);
                 }
             }
-            let mt = ((((at) +% 1)) +% (capture_count *% 2));
+            let mt = add(inc(at), capture_count *% 2);
             for j in 0..p.op(mt) {
-                mark_sym(
-                    in syms,
-                    inout refused,
-                    wrapping_u32(p.ops.try_get(((((mt) +% 1)) +% (j *% 2))).unwrap_or(0)),
-                );
+                mark_sym(in syms, inout refused, n32(p.op(add(inc(mt), j *% 2))));
             }
         }
     }
     for li in 0..nl {
-        let sym = (g.lsym).try_get(li).unwrap_or(0);
-        if (plan).try_get(li).unwrap_or(0) == SD_STR
+        let sym = u32_at(in g.lsym, li);
+        if u8_at(in plan, li) == SD_STR
             && !syms.has(sym, S_PARAM)
             && static_string_local(inout c, in p, in g, in syms, sym)
         {
@@ -4070,7 +3567,7 @@ pub fn seq_drop_plan(
         }
     }
     for li in 0..nl {
-        if (refused).try_get(li).unwrap_or(0) != 0 {
+        if u8_at(in refused, li) != 0 {
             set8(inout plan, li, SD_NONE);
         }
     }
@@ -4195,103 +3692,31 @@ fn replace_moves(inout c: Ctx, in p: Program, ii: u64) -> bool {
     true
 }
 
-const BITSET_WORD_MASK: u64 = 63;
-const BITSET_WORD_SHIFT: u32 = 6;
-const BITSET_ALL_ONES: u64 = 18446744073709551615;
-
-// One instruction's effect on the maybe-moved candidate bitset (by candidate
+// One instruction's effect on the maybe-moved candidates (by candidate
 // index, `cidx` by local index).
-fn replace_step_bits(
+fn replace_step(
     inout c.{names, types.work.ids}: Ctx,
     in p: Program,
     in e: Env,
     in syms: Syms,
     in cidx: ChunkSeq[u64],
     ii: u64,
-    inout state: ChunkSeq[u64],
-) {
-    let one: u64 = 1;
-    let inst = p.inst(ii);
-    let operands = inst.a;
-    if inst.op == Op::Read && read_pass(in p, operands) == TyPass::Sink {
-        let li = syms.local_of(n32(p.op(operands)));
-        if li != NONE32_64 {
-            let ci = u64_at(in cidx, li);
-            if ci != NONE32_64 {
-                let wi = ci >> BITSET_WORD_SHIFT;
-                let bit = one << (ci & BITSET_WORD_MASK);
-                set64(inout state, wi, u64_at(in state, wi) | bit);
-            }
-        }
-    } else if inst.op == Op::Write {
-        let place = n32(p.op(operands));
-        if n32(p.op(inc(operands))) == e.s_eq && !has_dot(in c.names, place) {
-            let li = syms.local_of(place);
-            if li != NONE32_64 {
-                let ci = u64_at(in cidx, li);
-                if ci != NONE32_64 {
-                    let wi = ci >> BITSET_WORD_SHIFT;
-                    let bit = one << (ci & BITSET_WORD_MASK);
-                    set64(inout state, wi, u64_at(in state, wi) & (BITSET_ALL_ONES ^ bit));
-                }
-            }
-        }
-    } else if inst.op == Op::Bind {
-        let mut names = take_vector[u32](inout c.types.work.ids);
-        pattern_binds(in p, inc(operands), inout names);
-        for i in 0..names.len() {
-            let li = syms.local_of(u32_at(in names, i));
-            if li != NONE32_64 {
-                let ci = u64_at(in cidx, li);
-                if ci != NONE32_64 {
-                    let wi = ci >> BITSET_WORD_SHIFT;
-                    let bit = one << (ci & BITSET_WORD_MASK);
-                    set64(inout state, wi, u64_at(in state, wi) & (BITSET_ALL_ONES ^ bit));
-                }
-            }
-        }
-        return_vector(inout c.types.work.ids, sink names);
-    }
-}
-
-// One instruction's effect on a block's precomputed (gen, kill) bitsets.
-fn replace_step_gen_kill(
-    inout c.{names, types.work.ids}: Ctx,
-    in p: Program,
-    in e: Env,
-    in syms: Syms,
-    in cidx: ChunkSeq[u64],
-    ii: u64,
+    inout state: ChunkSeq[u8],
     base: u64,
-    inout gen: ChunkSeq[u64],
-    inout kill: ChunkSeq[u64],
 ) {
-    let one: u64 = 1;
     let inst = p.inst(ii);
     let operands = inst.a;
     if inst.op == Op::Read && read_pass(in p, operands) == TyPass::Sink {
         let li = syms.local_of(n32(p.op(operands)));
-        if li != NONE32_64 {
-            let ci = u64_at(in cidx, li);
-            if ci != NONE32_64 {
-                let wi = add(base, ci >> BITSET_WORD_SHIFT);
-                let bit = one << (ci & BITSET_WORD_MASK);
-                set64(inout gen, wi, u64_at(in gen, wi) | bit);
-                set64(inout kill, wi, u64_at(in kill, wi) & (BITSET_ALL_ONES ^ bit));
-            }
+        if li != NONE32_64 && u64_at(in cidx, li) != NONE32_64 {
+            set8(inout state, add(base, u64_at(in cidx, li)), 1);
         }
     } else if inst.op == Op::Write {
         let place = n32(p.op(operands));
         if n32(p.op(inc(operands))) == e.s_eq && !has_dot(in c.names, place) {
             let li = syms.local_of(place);
-            if li != NONE32_64 {
-                let ci = u64_at(in cidx, li);
-                if ci != NONE32_64 {
-                    let wi = add(base, ci >> BITSET_WORD_SHIFT);
-                    let bit = one << (ci & BITSET_WORD_MASK);
-                    set64(inout kill, wi, u64_at(in kill, wi) | bit);
-                    set64(inout gen, wi, u64_at(in gen, wi) & (BITSET_ALL_ONES ^ bit));
-                }
+            if li != NONE32_64 && u64_at(in cidx, li) != NONE32_64 {
+                set8(inout state, add(base, u64_at(in cidx, li)), 0);
             }
         }
     } else if inst.op == Op::Bind {
@@ -4299,14 +3724,8 @@ fn replace_step_gen_kill(
         pattern_binds(in p, inc(operands), inout names);
         for i in 0..names.len() {
             let li = syms.local_of(u32_at(in names, i));
-            if li != NONE32_64 {
-                let ci = u64_at(in cidx, li);
-                if ci != NONE32_64 {
-                    let wi = add(base, ci >> BITSET_WORD_SHIFT);
-                    let bit = one << (ci & BITSET_WORD_MASK);
-                    set64(inout kill, wi, u64_at(in kill, wi) | bit);
-                    set64(inout gen, wi, u64_at(in gen, wi) & (BITSET_ALL_ONES ^ bit));
-                }
+            if li != NONE32_64 && u64_at(in cidx, li) != NONE32_64 {
+                set8(inout state, add(base, u64_at(in cidx, li)), 0);
             }
         }
         return_vector(inout c.types.work.ids, sink names);
@@ -4333,15 +3752,15 @@ pub fn replace_drops(
         return r#out;
     }
     let nl = g.lsym.len();
-    let mut borrowed = take_filled8(inout c.types.work.bytes, nl, 0);
-    let mut cand = take_filled8(inout c.types.work.bytes, nl, 0);
+    let mut borrowed = filled8(nl, 0);
+    let mut cand = filled8(nl, 0);
     // What a handled body or clause shares with its function.
-    let mut lent = take_filled8(inout c.types.work.bytes, nl, 0);
+    let mut lent = filled8(nl, 0);
     let mut any = false;
     let nested = c.names.has_prefix(g.name, in NESTED_GRAPH_PREFIX.as_bytes());
     for li in 0..nl {
-        let sym = (g.lsym).try_get(li).unwrap_or(0);
-        if !may_need_drop(inout c, (g.lty).try_get(li).unwrap_or(0)) {
+        let sym = u32_at(in g.lsym, li);
+        if !may_need_drop(inout c, u32_at(in g.lty, li)) {
             continue;
         }
         // A handled body or clause writes what it captures, and the
@@ -4379,133 +3798,65 @@ pub fn replace_drops(
             any = true;
         }
     }
-    if !any {
-        return_vector[u8](inout c.types.work.bytes, sink lent);
-        return_vector[u8](inout c.types.work.bytes, sink cand);
-        return_vector[u8](inout c.types.work.bytes, sink borrowed);
-        return r#out;
-    }
-    let mut refused = take_filled8(inout c.types.work.bytes, nl, 0);
-    let mut closure: u64 = (e.cl_a).try_get(g.fi).unwrap_or(0);
-    let insts_s = p.insts.as_slice();
-    let blocks_s = p.blocks.as_slice();
-    let ops_s = p.ops.as_slice();
+    let mut refused = filled8(nl, 0);
+    let mut closure: u64 = u64_at(in e.cl_a, g.fi);
     for k in 0..g.ni {
-        let ii = ((g.i0) +% (k));
-        if let Option::Some(inst) = insts_s.try_get(ii) {
-            let op = inst.op;
-            if op == Op::Closure || op == Op::Handle {
-                let ci = closure;
-                if op == Op::Closure {
-                    closure = ((closure) +% 1);
-                }
-                closure_refusals(in e, in p, in syms, ii, ci, inout refused);
+        let ii = add(g.i0, k);
+        let op = p.inst(ii).op;
+        if op == Op::Closure || op == Op::Handle {
+            let ci = closure;
+            if op == Op::Closure {
+                closure = inc(closure);
             }
+            closure_refusals(in e, in p, in syms, ii, ci, inout refused);
         }
     }
     let mut cand_count: u64 = 0;
-    let mut cidx = take_filled64(inout c.types.work.words, nl, NONE32_64);
+    let mut cidx = filled64(nl, NONE32_64);
     let mut any_borrowed = false;
     for li in 0..nl {
-        if (refused).try_get(li).unwrap_or(0) != 0 {
+        if u8_at(in refused, li) != 0 {
             set8(inout cand, li, 0);
         }
-        if (cand).try_get(li).unwrap_or(0) != 0 {
+        if u8_at(in cand, li) != 0 {
             set64(inout cidx, li, cand_count);
-            cand_count = ((cand_count) +% 1);
+            cand_count = inc(cand_count);
         }
-        if (borrowed).try_get(li).unwrap_or(0) != 0 {
+        if u8_at(in borrowed, li) != 0 {
             any_borrowed = true;
         }
     }
     if cand_count == 0 && !any_borrowed {
-        return_vector[u64](inout c.types.work.words, sink cidx);
-        return_vector[u8](inout c.types.work.bytes, sink refused);
-        return_vector[u8](inout c.types.work.bytes, sink lent);
-        return_vector[u8](inout c.types.work.bytes, sink cand);
-        return_vector[u8](inout c.types.work.bytes, sink borrowed);
         return r#out;
     }
     let nb = g.nb;
-    if cand_count == 0 {
-        for b in 0..nb {
-            if let Option::Some(blk) = blocks_s.try_get(((g.b0) +% (b))) {
-                for i in 0..blk.ic {
-                    let ii = ((blk.i0) +% (i));
-                    if let Option::Some(inst) = insts_s.try_get(ii) {
-                        if inst.op == Op::Write
-                            && wrapping_u32(op_s(in ops_s, ((inst.a) +% 1))) == e.s_eq
-                        {
-                            let place = wrapping_u32(op_s(in ops_s, inst.a));
-                            let root = place_root(inout c.names, place);
-                            let li = syms.local_of(root);
-                            if li != NONE32_64
-                                && ((lent).try_get(li).unwrap_or(0) == 0
-                                    || has_dot(in c.names, place))
-                                && (borrowed).try_get(li).unwrap_or(0) != 0
-                            {
-                                set8(inout r#out, ii -% g.i0, REPLACE_HELD);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return_vector[u64](inout c.types.work.words, sink cidx);
-        return_vector[u8](inout c.types.work.bytes, sink refused);
-        return_vector[u8](inout c.types.work.bytes, sink lent);
-        return_vector[u8](inout c.types.work.bytes, sink cand);
-        return_vector[u8](inout c.types.work.bytes, sink borrowed);
-        return r#out;
-    }
-    let ww = (cand_count +% BITSET_WORD_MASK) >> BITSET_WORD_SHIFT;
-    let total_words = nb *% ww;
-    let mut gen = take_filled64(inout c.types.work.words, total_words, 0);
-    let mut kill = take_filled64(inout c.types.work.words, total_words, 0);
-    let mut exit = take_filled64(inout c.types.work.words, total_words, 0);
-    let mut state = take_filled64(inout c.types.work.words, ww, 0);
-    let mut known = take_filled8(inout c.types.work.bytes, nb, 0);
-    for b in 0..nb {
-        if let Option::Some(blk) = blocks_s.try_get(((g.b0) +% (b))) {
-            let base = b *% ww;
-            for i in 0..blk.ic {
-                let ii = ((blk.i0) +% (i));
-                if replace_moves(inout c, in p, ii) {
-                    replace_step_gen_kill(
-                        inout c,
-                        in p,
-                        in e,
-                        in syms,
-                        in cidx,
-                        ii,
-                        base,
-                        inout gen,
-                        inout kill,
-                    );
-                }
-            }
-        }
-    }
+    let width = if cand_count == 0 { 1 } else { cand_count };
+    // exit states, nb x width, and whether each was computed
+    let mut exit = filled8(nb *% width, 0);
+    let mut known = filled8(nb, 0);
+    let mut state = filled8(width, 0);
     loop {
         let mut changed = false;
         for b in 0..nb {
-            replace_entry_bits(in g, in exit, in known, b, ww, inout state);
-            let base = b *% ww;
-            let mut same = (known).try_get(b).unwrap_or(0) != 0;
-            let state_s = state.as_slice();
-            let kill_s = kill.as_slice();
-            let gen_s = gen.as_slice();
-            for j in 0..ww {
-                let idx = ((base) +% (j));
-                let out_w = (u64_s(in state_s, j) & (BITSET_ALL_ONES ^ u64_s(in kill_s, idx)))
-                    | u64_s(in gen_s, idx);
-                let prev = exit.try_get(idx).unwrap_or(0);
-                if prev != out_w {
+            replace_entry(in g, in exit, in known, b, width, inout state);
+            let blk = p.block(add(g.b0, b));
+            for i in 0..blk.ic {
+                let ii = add(blk.i0, i);
+                if replace_moves(inout c, in p, ii) {
+                    replace_step(inout c, in p, in e, in syms, in cidx, ii, inout state, 0);
+                }
+            }
+            let base = b *% width;
+            let mut same = u8_at(in known, b) != 0;
+            for j in 0..width {
+                if u8_at(in exit, add(base, j)) != u8_at(in state, j) {
                     same = false;
-                    let _ = exit.try_set(idx, out_w);
                 }
             }
             if !same {
+                for j in 0..width {
+                    set8(inout exit, add(base, j), u8_at(in state, j));
+                }
                 set8(inout known, b, 1);
                 changed = true;
             }
@@ -4514,92 +3865,56 @@ pub fn replace_drops(
             break;
         }
     }
-    let one: u64 = 1;
-    let _ = {
-        let cidx_s = cidx.as_slice();
-        for b in 0..nb {
-            replace_entry_bits(in g, in exit, in known, b, ww, inout state);
-            if let Option::Some(blk) = blocks_s.try_get(((g.b0) +% (b))) {
-                for i in 0..blk.ic {
-                    let ii = ((blk.i0) +% (i));
-                    if let Option::Some(inst) = insts_s.try_get(ii) {
-                        if inst.op == Op::Write
-                            && wrapping_u32(op_s(in ops_s, ((inst.a) +% 1))) == e.s_eq
-                        {
-                            let place = wrapping_u32(op_s(in ops_s, inst.a));
-                            let root = place_root(inout c.names, place);
-                            let li = syms.local_of(root);
-                            if li != NONE32_64
-                                && ((lent).try_get(li).unwrap_or(0) == 0
-                                    || has_dot(in c.names, place))
-                            {
-                                let ci = u64_s(in cidx_s, li);
-                                if (ci == NONE32_64 && (borrowed).try_get(li).unwrap_or(0) != 0)
-                                    || (ci != NONE32_64
-                                        && ((u64_s(in state.as_slice(), ci >> BITSET_WORD_SHIFT)
-                                            >> (ci & BITSET_WORD_MASK))
-                                            & one)
-                                            == 0)
-                                {
-                                    set8(inout r#out, ii -% g.i0, REPLACE_HELD);
-                                } else if ci != NONE32_64 && has_dot(in c.names, place) {
-                                    set8(inout r#out, ii -% g.i0, REPLACE_MOVED_FIELD);
-                                }
-                            }
-                        }
-                    }
-                    if replace_moves(inout c, in p, ii) {
-                        replace_step_bits(inout c, in p, in e, in syms, in cidx, ii, inout state);
+    for b in 0..nb {
+        replace_entry(in g, in exit, in known, b, width, inout state);
+        let blk = p.block(add(g.b0, b));
+        for i in 0..blk.ic {
+            let ii = add(blk.i0, i);
+            let inst = p.inst(ii);
+            if inst.op == Op::Write && n32(p.op(inc(inst.a))) == e.s_eq {
+                let place = n32(p.op(inst.a));
+                let root = place_root(inout c.names, place);
+                let li = syms.local_of(root);
+                if li != NONE32_64 && (u8_at(in lent, li) == 0 || has_dot(in c.names, place)) {
+                    let ci = u64_at(in cidx, li);
+                    if (ci == NONE32_64 && u8_at(in borrowed, li) != 0)
+                        || (ci != NONE32_64 && u8_at(in state, ci) == 0)
+                    {
+                        set8(inout r#out, ii -% g.i0, REPLACE_HELD);
+                    } else if ci != NONE32_64 && has_dot(in c.names, place) {
+                        set8(inout r#out, ii -% g.i0, REPLACE_MOVED_FIELD);
                     }
                 }
             }
+            if replace_moves(inout c, in p, ii) {
+                replace_step(inout c, in p, in e, in syms, in cidx, ii, inout state, 0);
+            }
         }
-    };
-    return_vector[u8](inout c.types.work.bytes, sink known);
-    return_vector[u64](inout c.types.work.words, sink state);
-    return_vector[u64](inout c.types.work.words, sink exit);
-    return_vector[u64](inout c.types.work.words, sink kill);
-    return_vector[u64](inout c.types.work.words, sink gen);
-    return_vector[u64](inout c.types.work.words, sink cidx);
-    return_vector[u8](inout c.types.work.bytes, sink refused);
-    return_vector[u8](inout c.types.work.bytes, sink lent);
-    return_vector[u8](inout c.types.work.bytes, sink cand);
-    return_vector[u8](inout c.types.work.bytes, sink borrowed);
+    }
     r#out
 }
 
-// The union of the computed exit bitsets of block `b`'s predecessors.
-fn replace_entry_bits(
+// The union of the computed exit states of block `b`'s predecessors.
+fn replace_entry(
     in g: G,
-    in exit: ChunkSeq[u64],
+    in exit: ChunkSeq[u8],
     in known: ChunkSeq[u8],
     b: u64,
-    ww: u64,
-    inout state: ChunkSeq[u64],
+    width: u64,
+    inout state: ChunkSeq[u8],
 ) {
-    for j in 0..ww {
-        set64(inout state, j, 0);
+    for j in 0..width {
+        set8(inout state, j, 0);
     }
-    let exit_s = exit.as_slice();
-    let qa_s = g.qa.as_slice();
-    let qn_s = g.qn.as_slice();
-    let preds_s = g.preds.as_slice();
-    let known_s = known.as_slice();
-    let pred_start = u64_s(in qa_s, b);
-    for i in 0..u64_s(in qn_s, b) {
-        let pred = match preds_s.try_get(add(pred_start, i)) {
-            Option::Some(v) => w(v),
-            Option::None => continue,
-        };
-        let is_known = match known_s.try_get(pred) {
-            Option::Some(v) => v != 0,
-            Option::None => false,
-        };
-        if is_known {
-            let base = pred *% ww;
-            for j in 0..ww {
-                let prev = state.try_get(j).unwrap_or(0);
-                let _ = state.try_set(j, prev | u64_s(in exit_s, add(base, j)));
+    let pred_start = u64_at(in g.qa, b);
+    for i in 0..u64_at(in g.qn, b) {
+        let pred = w(u32_at(in g.preds, add(pred_start, i)));
+        if u8_at(in known, pred) != 0 {
+            let base = pred *% width;
+            for j in 0..width {
+                if u8_at(in exit, add(base, j)) != 0 {
+                    set8(inout state, j, 1);
+                }
             }
         }
     }
@@ -4622,29 +3937,17 @@ pub struct Uses {
     enext: ChunkSeq[u64],
 }
 
-fn uses_take(inout work.{bytes, words}: WorkVectors, nv: u64) -> Uses {
+fn uses_new(nv: u64) -> Uses {
     Uses {
-        bh: take_filled64(inout work.words, nv, NONE32_64),
-        jh: take_filled64(inout work.words, nv, NONE32_64),
-        other: take_filled8(inout work.bytes, nv, 0),
-        eb: take_vector[u64](inout work.words),
-        ei: take_vector[u64](inout work.words),
-        ev: take_vector[u64](inout work.words),
-        ej: take_vector[u8](inout work.bytes),
-        enext: take_vector[u64](inout work.words),
+        bh: filled64(nv, NONE32_64),
+        jh: filled64(nv, NONE32_64),
+        other: filled8(nv, 0),
+        eb: ChunkSeq::new[u64](),
+        ei: ChunkSeq::new[u64](),
+        ev: ChunkSeq::new[u64](),
+        ej: ChunkSeq::new[u8](),
+        enext: ChunkSeq::new[u64](),
     }
-}
-
-fn uses_return(inout work.{bytes, words}: WorkVectors, sink uses: Uses) {
-    let Uses { bh, jh, other, eb, ei, ev, ej, enext } = uses;
-    return_vector[u64](inout work.words, sink enext);
-    return_vector[u8](inout work.bytes, sink ej);
-    return_vector[u64](inout work.words, sink ev);
-    return_vector[u64](inout work.words, sink ei);
-    return_vector[u64](inout work.words, sink eb);
-    return_vector[u8](inout work.bytes, sink other);
-    return_vector[u64](inout work.words, sink jh);
-    return_vector[u64](inout work.words, sink bh);
 }
 
 impl Uses {
@@ -4767,91 +4070,69 @@ pub fn temporary_drops(
 ) {
     let nv = g.nv;
     let nl = g.lsym.len();
-    let mut borrowed = take_filled8(inout c.types.work.bytes, nv, 0);
-    borrowed_scrutinees_into(inout c, in e, in p, in g, in syms, inout borrowed);
-    let mut defs = take_filled64(inout c.types.work.words, nv, NONE32_64);
-    def_insts_into(in p, in g, inout defs);
-    let ops_s = p.ops.as_slice();
-    let blocks_s = p.blocks.as_slice();
-    let insts_s = p.insts.as_slice();
+    let borrowed = borrowed_scrutinees(inout c, in e, in p, in g, in syms);
+    let defs = def_insts(in p, in g);
     // Locals bound to a borrow own nothing; neither do the names a
     // borrowed match binds.
-    let mut borrow_bound = take_filled8(inout c.types.work.bytes, nl, 0);
+    let mut borrow_bound = filled8(nl, 0);
     for k in 0..g.ni {
-        let Option::Some(inst) = insts_s.try_get(g.i0 +% k) else {
-            continue;
-        };
+        let inst = p.inst(add(g.i0, k));
         if inst.op != Op::Bind {
             continue;
         }
-        let v = wrapping_u32(op_s(in ops_s, inst.a));
-        let pattern = inst.a +% 1;
-        if op_s(in ops_s, pattern) == Pat::Bind && def_op(in p, in g, in defs, v) == Op::Read {
-            let dv = u64_s(in defs.as_slice(), widen_u64(v));
-            let def_a = match insts_s.try_get(g.i0 +% dv) {
-                Option::Some(di) => di.a,
-                Option::None => 0,
-            };
-            if read_pass(in p, def_a) != TyPass::Sink {
-                mark_sym(in syms, inout borrow_bound, wrapping_u32(op_s(in ops_s, pattern +% 3)));
-            }
+        let v = n32(p.op(inst.a));
+        let pattern = inc(inst.a);
+        if p.op(pattern) == Pat::Bind
+            && def_op(in p, in g, in defs, v) == Op::Read
+            && read_pass(in p, p.inst(add(g.i0, u64_at(in defs, w(v)))).a) != TyPass::Sink
+        {
+            mark_sym(in syms, inout borrow_bound, n32(p.op(add(pattern, 3))));
         }
-        if widen_u64(v) < nv && borrowed.try_get(widen_u64(v)).unwrap_or(0) != 0 {
+        if w(v) < nv && u8_at(in borrowed, w(v)) != 0 {
             mark_bound(inout c, in p, in syms, inout borrow_bound, pattern);
         }
     }
     // The fip call slots (the trailer's first table).
     let func = p.function(g.fi);
-    let mut slot = take_filled8(inout c.types.work.bytes, nv, 0);
+    let mut slot = filled8(nv, 0);
     if func.tn > 0 {
-        let slot_count = op_s(in ops_s, func.ta);
+        let slot_count = p.op(func.ta);
         for i in 0..slot_count {
-            let v = op_s(in ops_s, (func.ta +% 1) +% (i *% 5));
+            let v = p.op(add(inc(func.ta), i *% 5));
             if v < nv {
-                let _ = slot.try_set(v, 1);
+                set8(inout slot, v, 1);
             }
         }
     }
-    let mut uses = uses_take(inout c.types.work, nv);
-    let mut def_b = take_filled64(inout c.types.work.words, nv, NONE32_64);
-    let mut def_i = take_filled64(inout c.types.work.words, nv, NONE32_64);
-    let mut produced = take_filled8(inout c.types.work.bytes, nv, 0);
+    let mut uses = uses_new(nv);
+    let mut def_b = filled64(nv, NONE32_64);
+    let mut def_i = filled64(nv, NONE32_64);
+    let mut produced = filled8(nv, 0);
     let mut ops = take_vector[u32](inout c.types.work.ids);
     let mut borrows = take_vector[u32](inout c.types.work.ids);
-    let mut taken = take_vector[u8](inout c.types.work.bytes);
-    let g_pn_s = g.pn.as_slice();
-    let g_pa_s = g.pa.as_slice();
-    let g_ta_s = g.ta.as_slice();
-    let g_tn_s = g.tn.as_slice();
-    let g_tv_s = g.tv.as_slice();
     for b in 0..g.nb {
-        for k in 0..u64_s(in g_pn_s, b) {
-            let pv = widen_u64(g.param(b, k));
+        for k in 0..u64_at(in g.pn, b) {
+            let pv = w(g.param(b, k));
             if pv < nv {
-                let _ = def_b.try_set(pv, b);
-                let _ = def_i.try_set(pv, AT_ENTRY);
+                set64(inout def_b, pv, b);
+                set64(inout def_i, pv, AT_ENTRY);
             }
         }
-        let Option::Some(blk) = blocks_s.try_get(g.b0 +% b) else {
-            continue;
-        };
+        let blk = p.block(add(g.b0, b));
         for i in 0..blk.ic {
-            let ii = blk.i0 +% i;
-            let Option::Some(inst) = insts_s.try_get(ii) else {
-                continue;
-            };
-            let dest = widen_u64(inst.dest);
+            let ii = add(blk.i0, i);
+            let inst = p.inst(ii);
+            let dest = w(inst.dest);
             let operands = inst.a;
             if dest < nv {
-                let _ = def_b.try_set(dest, b);
-                let _ = def_i.try_set(dest, i);
+                set64(inout def_b, dest, b);
+                set64(inout def_i, dest, i);
             }
             let mut owned = false;
             if inst.op == Op::Call || inst.op == Op::Indirect {
-                let is_slot = slot.try_get(dest).unwrap_or(0);
-                owned = dest >= nv || is_slot == 0;
+                owned = dest >= nv || u8_at(in slot, dest) == 0;
             } else if inst.op == Op::Seq {
-                let label = p.pool_row(op_s(in ops_s, operands)).label;
+                let label = p.pool_row(p.op(operands)).label;
                 // `pop` and `replace` hand back a value that the sequence or
                 // place gives up.
                 owned = label == e.s_new
@@ -4873,29 +4154,29 @@ pub fn temporary_drops(
                 // out of its temporary.
                 owned = may_need_drop(inout c, inst.ty);
             } else if inst.op == Op::Read && read_pass(in p, operands) == TyPass::Sink {
-                let root = wrapping_u32(op_s(in ops_s, operands));
+                let root = n32(p.op(operands));
                 let root_plan = plan_kind(in plan, in syms, root);
-                let path_empty = p.path(op_s(in ops_s, operands +% 1)).n == 0;
+                let path_empty = p.path(p.op(inc(operands))).n == 0;
                 if path_empty || owned_or_fields(root_plan) {
                     if root_plan == SD_SEQ || root_plan == SD_OWNED || root_plan == SD_FIELDS {
                         owned = true;
                     } else if root_plan == SD_NONE {
                         let li = syms.local_of(root);
                         owned = li != NONE32_64
-                            && named0(in c, g.lty.try_get(li).unwrap_or(0), c.world.k.string)
+                            && named0(in c, u32_at(in g.lty, li), c.world.k.string)
                             && !syms.has(root, S_PARAM)
-                            && borrow_bound.try_get(li).unwrap_or(0) == 0;
+                            && u8_at(in borrow_bound, li) == 0;
                     }
                 }
             }
             if owned && dest < nv {
-                let _ = produced.try_set(dest, 1);
+                set8(inout produced, dest, 1);
             }
             borrows.clear();
             // Where the borrows last through.
             let mut held = b;
             let mut until = i;
-            if inst.op == Op::Bind && op_s(in ops_s, operands +% 1) == Pat::Wild {
+            if inst.op == Op::Bind && p.op(inc(operands)) == Pat::Wild {
                 // A wildcard takes no ownership. Count the read as a borrow
                 // so an owned temporary is released after its last use.
                 borrows.push(n32(p.op(operands)));
@@ -4912,204 +4193,162 @@ pub fn temporary_drops(
                 until = last;
             }
             ops.clear();
-            push_inst_operands(in ops_s, inst, inout ops);
-            if borrows.is_empty() {
+            push_operands(in p, ii, inout ops);
+            let mut taken = filled8(ops.len(), 0);
+            for x in 0..borrows.len() {
+                let v = u32_at(in borrows, x);
+                let mut found = false;
                 for y in 0..ops.len() {
-                    let v = widen_u64(ops.try_get(y).unwrap_or(0));
-                    if v < nv {
-                        let _ = uses.other.try_set(v, 1);
+                    if !found && u8_at(in taken, y) == 0 && u32_at(in ops, y) == v {
+                        set8(inout taken, y, 1);
+                        found = true;
                     }
                 }
-            } else {
-                taken.clear();
-                taken.resize(ops.len(), 0);
-                for x in 0..borrows.len() {
-                    let v = borrows.try_get(x).unwrap_or(0);
-                    for y in 0..ops.len() {
-                        let tk = taken.try_get(y).unwrap_or(0);
-                        let ov = ops.try_get(y).unwrap_or(0);
-                        if tk == 0 && ov == v {
-                            let _ = taken.try_set(y, 1);
-                            break;
-                        }
-                    }
+            }
+            for x in 0..borrows.len() {
+                let v = w(u32_at(in borrows, x));
+                if v < nv {
+                    uses.add_borrow(v, held, until);
                 }
-                for x in 0..borrows.len() {
-                    let v = widen_u64(borrows.try_get(x).unwrap_or(0));
-                    if v < nv {
-                        uses.add_borrow(v, held, until);
-                    }
-                }
-                for y in 0..ops.len() {
-                    let v = widen_u64(ops.try_get(y).unwrap_or(0));
-                    let tk = taken.try_get(y).unwrap_or(0);
-                    if tk == 0 && v < nv {
-                        let _ = uses.other.try_set(v, 1);
-                    }
+            }
+            for y in 0..ops.len() {
+                let v = w(u32_at(in ops, y));
+                if u8_at(in taken, y) == 0 && v < nv {
+                    set8(inout uses.other, v, 1);
                 }
             }
         }
         if blk.term == Term::Jump {
-            let target = op_s(in ops_s, blk.ta);
-            let n = op_s(in ops_s, blk.ta +% 1);
+            let target = p.op(blk.ta);
+            let n = p.op(inc(blk.ta));
             for k in 0..n {
-                let v = op_s(in ops_s, (blk.ta +% 2) +% k);
+                let v = p.op(add(add(blk.ta, 2), k));
                 if v < nv {
                     uses.add_jump(v, target, k);
                 }
             }
         } else {
-            let ta = u64_s(in g_ta_s, b);
-            for k in 0..u64_s(in g_tn_s, b) {
-                let v = widen_u64(g_tv_s.try_get(ta +% k).unwrap_or(0));
+            let ta = u64_at(in g.ta, b);
+            for k in 0..u64_at(in g.tn, b) {
+                let v = w(u32_at(in g.tv, add(ta, k)));
                 if v < nv {
-                    let _ = uses.other.try_set(v, 1);
+                    set8(inout uses.other, v, 1);
                 }
             }
         }
     }
     // Block parameters that receive only owned values used nowhere else:
     // per parameter slot (pa[b] + k), its senders and whether all qualify.
-    let _ = {
-        let uses_eb_s = uses.eb.as_slice();
-        let uses_ei_s = uses.ei.as_slice();
-        let uses_ev_s = uses.ev.as_slice();
-        let uses_jh_s = uses.jh.as_slice();
-        let uses_bh_s = uses.bh.as_slice();
-        let uses_enext_s = uses.enext.as_slice();
-        let def_b_s = def_b.as_slice();
-        let def_i_s = def_i.as_slice();
-        let param_count = g.params.len();
-        let mut senders = take_vector[u64](inout c.types.work.words);
-        let mut bad = take_vector[u8](inout c.types.work.bytes);
+    let param_count = g.params.len();
+    loop {
+        let mut senders = filled64(param_count, 0);
+        let mut bad = filled8(param_count, 0);
+        for entry in 0..uses.eb.len() {
+            if u8_at(in uses.ej, entry) == 0 {
+                continue;
+            }
+            let b = u64_at(in uses.eb, entry);
+            let k = u64_at(in uses.ei, entry);
+            if b >= g.nb || k >= u64_at(in g.pn, b) {
+                continue;
+            }
+            let at = add(u64_at(in g.pa, b), k);
+            let v = u64_at(in uses.ev, entry);
+            set64(inout senders, at, inc(u64_at(in senders, at)));
+            if u8_at(in produced, v) == 0 || !sole_jump(in uses, v) {
+                set8(inout bad, at, 1);
+            }
+        }
+        let mut grew = false;
+        for b in 0..g.nb {
+            for k in 0..u64_at(in g.pn, b) {
+                let at = add(u64_at(in g.pa, b), k);
+                let pv = w(g.param(b, k));
+                if pv >= nv || u8_at(in produced, pv) != 0 {
+                    continue;
+                }
+                if u64_at(in senders, at) > 0 && u8_at(in bad, at) == 0 {
+                    set8(inout produced, pv, 1);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    // A value forwarded to an owned parameter is dropped there instead.
+    let mut forwarded = filled8(nv, 0);
+    for v in 0..nv {
+        let mut entry = u64_at(in uses.jh, v);
         loop {
-            senders.clear();
-            senders.resize(param_count, 0);
-            bad.clear();
-            bad.resize(param_count, 0);
-            for entry in 0..uses.eb.len() {
-                if uses.ej.try_get(entry).unwrap_or(0) == 0 {
-                    continue;
-                }
-                let b = u64_s(in uses_eb_s, entry);
-                let k = u64_s(in uses_ei_s, entry);
-                if b >= g.nb || k >= u64_s(in g_pn_s, b) {
-                    continue;
-                }
-                let at = ((u64_s(in g_pa_s, b)) +% (k));
-                let v = u64_s(in uses_ev_s, entry);
-                let prev_senders = senders.try_get(at).unwrap_or(0);
-                set64(inout senders, at, (prev_senders +% 1));
-                if produced.try_get(v).unwrap_or(0) == 0 || !sole_jump(in uses, v) {
-                    set8(inout bad, at, 1);
-                }
-            }
-            let mut grew = false;
-            for b in 0..g.nb {
-                for k in 0..u64_s(in g_pn_s, b) {
-                    let at = ((u64_s(in g_pa_s, b)) +% (k));
-                    let pv = widen_u64(g.param(b, k));
-                    if pv >= nv || produced.try_get(pv).unwrap_or(0) != 0 {
-                        continue;
-                    }
-                    if senders.try_get(at).unwrap_or(0) > 0 && bad.try_get(at).unwrap_or(0) == 0 {
-                        set8(inout produced, pv, 1);
-                        grew = true;
-                    }
-                }
-            }
-            if !grew {
+            if entry == NONE32_64 {
                 break;
             }
+            let target_block = u64_at(in uses.eb, entry);
+            let pv = if target_block < g.nb {
+                w(g.param(target_block, u64_at(in uses.ei, entry)))
+            } else {
+                NONE32_64
+            };
+            if pv < nv && u8_at(in produced, pv) != 0 {
+                set8(inout forwarded, v, 1);
+            }
+            entry = u64_at(in uses.enext, entry);
         }
-        return_vector[u8](inout c.types.work.bytes, sink bad);
-        return_vector[u64](inout c.types.work.words, sink senders);
-        // A value forwarded to an owned parameter is dropped there instead.
-        let mut forwarded = take_filled8(inout c.types.work.bytes, nv, 0);
-        for v in 0..nv {
-            let mut entry = u64_s(in uses_jh_s, v);
-            loop {
-                if entry == NONE32_64 {
-                    break;
-                }
-                let target_block = u64_s(in uses_eb_s, entry);
-                let pv = if target_block < g.nb {
-                    widen_u64(g.param(target_block, u64_s(in uses_ei_s, entry)))
-                } else {
-                    NONE32_64
-                };
-                if pv < nv && produced.try_get(pv).unwrap_or(0) != 0 {
-                    set8(inout forwarded, v, 1);
-                }
-                entry = u64_s(in uses_enext_s, entry);
-            }
+    }
+    for v in 0..nv {
+        if u8_at(in produced, v) == 0 || u8_at(in forwarded, v) != 0 {
+            continue;
         }
-        for v in 0..nv {
-            if produced.try_get(v).unwrap_or(0) == 0 || forwarded.try_get(v).unwrap_or(0) != 0 {
-                continue;
-            }
-            let b = u64_s(in def_b_s, v);
-            let i = u64_s(in def_i_s, v);
-            if b == NONE32_64
-                || uses.other.try_get(v).unwrap_or(0) != 0
-                || u64_s(in uses_jh_s, v) != NONE32_64
-            {
-                continue;
-            }
-            let mut ok = true;
-            // The block that drops the value: its own, or the one other block
-            // that borrows it.
-            let mut home = b;
-            let mut entry = u64_s(in uses_bh_s, v);
-            loop {
-                if entry == NONE32_64 {
-                    break;
-                }
-                let use_block = u64_s(in uses_eb_s, entry);
-                if use_block == b {
-                    ok = ok && (i == AT_ENTRY || u64_s(in uses_ei_s, entry) > i);
-                } else if home == b {
-                    home = use_block;
-                } else if home != use_block {
-                    ok = false;
-                }
-                entry = u64_s(in uses_enext_s, entry);
-            }
-            if !ok || (home != b && !runs_at_most_once(in c, in p, in g, b, home)) {
-                continue;
-            }
-            // After the last borrow there, or after the definition if none is.
-            let mut last = if home == b { i } else { 0 };
-            let mut any = false;
-            entry = u64_s(in uses_bh_s, v);
-            loop {
-                if entry == NONE32_64 {
-                    break;
-                }
-                let use_inst = u64_s(in uses_ei_s, entry);
-                if u64_s(in uses_eb_s, entry) == home && (!any || use_inst > last) {
-                    last = use_inst;
-                    any = true;
-                }
-                entry = u64_s(in uses_enext_s, entry);
-            }
-            drop_blocks.push(home);
-            drop_insts.push(last);
-            drop_values.push(wrapping_u32(v));
+        let b = u64_at(in def_b, v);
+        let i = u64_at(in def_i, v);
+        if b == NONE32_64 || u8_at(in uses.other, v) != 0 || u64_at(in uses.jh, v) != NONE32_64 {
+            continue;
         }
-        return_vector[u8](inout c.types.work.bytes, sink forwarded);
-    };
-    return_vector(inout c.types.work.bytes, sink taken);
-    return_vector[u32](inout c.types.work.ids, sink ops);
-    return_vector[u32](inout c.types.work.ids, sink borrows);
-    return_vector[u8](inout c.types.work.bytes, sink produced);
-    return_vector[u64](inout c.types.work.words, sink def_i);
-    return_vector[u64](inout c.types.work.words, sink def_b);
-    uses_return(inout c.types.work, sink uses);
-    return_vector[u8](inout c.types.work.bytes, sink slot);
-    return_vector[u8](inout c.types.work.bytes, sink borrow_bound);
-    return_vector[u64](inout c.types.work.words, sink defs);
-    return_vector[u8](inout c.types.work.bytes, sink borrowed);
+        let mut ok = true;
+        // The block that drops the value: its own, or the one other block
+        // that borrows it.
+        let mut home = b;
+        let mut entry = u64_at(in uses.bh, v);
+        loop {
+            if entry == NONE32_64 {
+                break;
+            }
+            let use_block = u64_at(in uses.eb, entry);
+            if use_block == b {
+                ok = ok && (i == AT_ENTRY || u64_at(in uses.ei, entry) > i);
+            } else if home == b {
+                home = use_block;
+            } else if home != use_block {
+                ok = false;
+            }
+            entry = u64_at(in uses.enext, entry);
+        }
+        if !ok || (home != b && !runs_at_most_once(in c, in p, in g, b, home)) {
+            continue;
+        }
+        // After the last borrow there, or after the definition if none is.
+        let mut last = if home == b { i } else { 0 };
+        let mut any = false;
+        entry = u64_at(in uses.bh, v);
+        loop {
+            if entry == NONE32_64 {
+                break;
+            }
+            let use_inst = u64_at(in uses.ei, entry);
+            if u64_at(in uses.eb, entry) == home && (!any || use_inst > last) {
+                last = use_inst;
+                any = true;
+            }
+            entry = u64_at(in uses.enext, entry);
+        }
+        drop_blocks.push(home);
+        drop_insts.push(last);
+        drop_values.push(n32(v));
+    }
+    return_vector(inout c.types.work.ids, sink ops);
+    return_vector(inout c.types.work.ids, sink borrows);
 }
 
 fn put_seq_drop(inout o: ChunkSeq[u8], kind: u8) {
@@ -5244,32 +4483,31 @@ impl Shapes {
 
     // Whether shapes `x` and `y` (the candidate, the last one) are equal.
     fn same(in self, x: u64, y: u64) -> bool {
-        if (self.wn).try_get(x).unwrap_or(0) != (self.wn).try_get(y).unwrap_or(0)
-            || (self.vn).try_get(x).unwrap_or(0) != (self.vn).try_get(y).unwrap_or(0)
+        if u64_at(in self.wn, x) != u64_at(in self.wn, y)
+            || u64_at(in self.vn, x) != u64_at(in self.vn, y)
         {
             return false;
         }
         for i in 0..u64_at(in self.wn, x) {
-            if (self.wt).try_get((((self.wa).try_get(x).unwrap_or(0)) +% (i))).unwrap_or(0)
-                != (self.wt).try_get((((self.wa).try_get(y).unwrap_or(0)) +% (i))).unwrap_or(0)
+            if u32_at(in self.wt, add(u64_at(in self.wa, x), i))
+                != u32_at(in self.wt, add(u64_at(in self.wa, y), i))
             {
                 return false;
             }
         }
         for i in 0..u64_at(in self.vn, x) {
-            let vx = (((self.va).try_get(x).unwrap_or(0)) +% (i));
-            let vy = (((self.va).try_get(y).unwrap_or(0)) +% (i));
-            if (self.vname).try_get(vx).unwrap_or(0) != (self.vname).try_get(vy).unwrap_or(0)
-                || (self.fnum).try_get(vx).unwrap_or(0) != (self.fnum).try_get(vy).unwrap_or(0)
+            let vx = add(u64_at(in self.va, x), i);
+            let vy = add(u64_at(in self.va, y), i);
+            if u32_at(in self.vname, vx) != u32_at(in self.vname, vy)
+                || u64_at(in self.fnum, vx) != u64_at(in self.fnum, vy)
             {
                 return false;
             }
             for j in 0..u64_at(in self.fnum, vx) {
-                let fx = (((self.fa).try_get(vx).unwrap_or(0)) +% (j));
-                let fy = (((self.fa).try_get(vy).unwrap_or(0)) +% (j));
-                if (self.fname).try_get(fx).unwrap_or(0) != (self.fname).try_get(fy).unwrap_or(0)
-                    || (self.fword).try_get(fx).unwrap_or(0)
-                        != (self.fword).try_get(fy).unwrap_or(0)
+                let fx = add(u64_at(in self.fa, vx), j);
+                let fy = add(u64_at(in self.fa, vy), j);
+                if u32_at(in self.fname, fx) != u32_at(in self.fname, fy)
+                    || u64_at(in self.fword, fx) != u64_at(in self.fword, fy)
                     || i32_at(in self.foff.as_slice(), fx) != i32_at(in self.foff.as_slice(), fy)
                 {
                     return false;
@@ -5564,17 +4802,6 @@ fn plan_none() -> Plan {
     }
 }
 
-fn plan_return(inout work.{words}: WorkVectors, sink plan: Plan) {
-    if !plan.ok {
-        return;
-    }
-    let Plan { ok: _, cv, cl, wa, ws, first: _, next: _ } = plan;
-    return_vector[u64](inout work.words, sink ws);
-    return_vector[u64](inout work.words, sink wa);
-    return_vector[u64](inout work.words, sink cl);
-    return_vector[u64](inout work.words, sink cv);
-}
-
 // Whether the type of any value or local of `g` mentions `Box`.
 fn mentions_box_anywhere(inout c: Ctx, in g: G) -> bool {
     for v in 0..g.nv {
@@ -5597,37 +4824,32 @@ fn mentions_box_anywhere(inout c: Ctx, in g: G) -> bool {
 
 // Marks the locals of `g` that an instruction, or the graph's free list,
 // keeps in memory.
-fn memory_locals_into(
+fn memory_locals(
     inout c.{names, types.work.ids}: Ctx,
     in e: Env,
     in p: Program,
     in g: G,
     in syms: Syms,
-    inout banned: ChunkSeq[u8],
-) {
+) -> ChunkSeq[u8] {
+    let nl = g.lsym.len();
+    let mut banned: ChunkSeq[u8] = filled8(nl, 0);
     let mut bound = take_vector[u32](inout c.types.work.ids);
     for k in 0..g.ni {
-        let inst = p.inst(((g.i0) +% (k)));
+        let inst = p.inst(add(g.i0, k));
         let operands = inst.a;
         let op = inst.op;
         if op == Op::Read {
-            if p.ops.try_get(((operands) +% 1)).unwrap_or(0) != 0
-                || p.ops.try_get(((operands) +% (3))).unwrap_or(0) != 0
-            {
-                ban(in syms, inout banned, wrapping_u32(p.ops.try_get(operands).unwrap_or(0)));
+            if p.op(inc(operands)) != 0 || p.op(add(operands, 3)) != 0 {
+                ban(in syms, inout banned, n32(p.op(operands)));
             }
         } else if op == Op::Write {
-            ban(
-                in syms,
-                inout banned,
-                place_root(inout c.names, wrapping_u32(p.ops.try_get(operands).unwrap_or(0))),
-            );
+            ban(in syms, inout banned, place_root(inout c.names, n32(p.op(operands))));
         } else if op == Op::Bind {
-            if p.ops.try_get(((operands) +% 1)).unwrap_or(0) != Pat::Bind {
+            if p.op(inc(operands)) != Pat::Bind {
                 bound.clear();
-                pattern_binds(in p, ((operands) +% 1), inout bound);
+                pattern_binds(in p, inc(operands), inout bound);
                 for i in 0..bound.len() {
-                    ban(in syms, inout banned, (bound).try_get(i).unwrap_or(0));
+                    ban(in syms, inout banned, u32_at(in bound, i));
                 }
             }
         } else if op == Op::Call
@@ -5636,47 +4858,37 @@ fn memory_locals_into(
             || op == Op::Fip
             || op == Op::Tiled
         {
-            ban_args(in p, in syms, inout banned, ((operands) +% 1));
+            ban_args(in p, in syms, inout banned, inc(operands));
         } else if op == Op::Closure || op == Op::Handle {
             let mut at = if op == Op::Handle {
-                ((operands) +% (3))
+                add(operands, 3)
             } else {
-                ((operands) +% 1)
+                inc(operands)
             };
-            let capture_count = p.ops.try_get(at).unwrap_or(0);
+            let capture_count = p.op(at);
             for j in 0..capture_count {
-                ban(
-                    in syms,
-                    inout banned,
-                    wrapping_u32(p.ops.try_get(((((at) +% 1)) +% (j *% 2))).unwrap_or(0)),
-                );
-                ban(
-                    in syms,
-                    inout banned,
-                    wrapping_u32(p.ops.try_get(((((at) +% (2))) +% (j *% 2))).unwrap_or(0)),
-                );
+                ban(in syms, inout banned, n32(p.op(add(inc(at), j *% 2))));
+                ban(in syms, inout banned, n32(p.op(add(add(at, 2), j *% 2))));
             }
-            at = ((((at) +% 1)) +% (capture_count *% 2));
-            let nm = p.ops.try_get(at).unwrap_or(0);
+            at = add(inc(at), capture_count *% 2);
+            let nm = p.op(at);
             for j in 0..nm {
-                ban(
-                    in syms,
-                    inout banned,
-                    wrapping_u32(p.ops.try_get(((((at) +% 1)) +% (j *% 2))).unwrap_or(0)),
-                );
+                ban(in syms, inout banned, n32(p.op(add(inc(at), j *% 2))));
             }
         }
     }
-    let free_start = (e.free_a).try_get(g.fi).unwrap_or(0);
+    let free_start = u64_at(in e.free_a, g.fi);
     for i in 0..u64_at(in e.free_n, g.fi) {
-        ban(in syms, inout banned, (e.free).try_get(((free_start) +% (i))).unwrap_or(0));
+        ban(in syms, inout banned, u32_at(in e.free, add(free_start, i)));
     }
     return_vector(inout c.types.work.ids, sink bound);
+    banned
 }
 
 // The call facts by graph instruction: 1 when the callee returns the words
 // of its result's shape.
-fn call_flags_into(in e: Env, in p: Program, in g: G, inout call_ok: ChunkSeq[u8]) {
+fn call_flags(in e: Env, in p: Program, in g: G) -> ChunkSeq[u8] {
+    let mut call_ok: ChunkSeq[u8] = filled8(g.ni, 0);
     let mut calls = u64_at(in e.ca, g.fi);
     for k in 0..g.ni {
         if p.inst(add(g.i0, k)).op == Op::Call {
@@ -5684,6 +4896,7 @@ fn call_flags_into(in e: Env, in p: Program, in g: G, inout call_ok: ChunkSeq[u8
             calls = inc(calls);
         }
     }
+    call_ok
 }
 
 // The uses of each value of a graph, as `(kind, at)` pairs in
@@ -5696,59 +4909,46 @@ struct ValueUses {
     at: ChunkSeq[u64],
 }
 
-fn value_uses_take(inout work.{bytes, words}: WorkVectors, in g: G) -> ValueUses {
-    let mut use_count: ChunkSeq[u64] = take_filled64(inout work.words, g.nv, 0);
+fn value_uses(in g: G) -> ValueUses {
+    let mut use_count: ChunkSeq[u64] = filled64(g.nv, 0);
     for i in 0..g.opv.len() {
-        let v = widen_u64((g.opv).try_get(i).unwrap_or(0));
-        let prev_count = (use_count).try_get(v).unwrap_or(0);
-        set64(inout use_count, v, (prev_count +% 1));
+        let v = w(u32_at(in g.opv, i));
+        set64(inout use_count, v, inc(u64_at(in use_count, v)));
     }
     for i in 0..g.tv.len() {
-        let v = widen_u64((g.tv).try_get(i).unwrap_or(0));
-        let prev_count = (use_count).try_get(v).unwrap_or(0);
-        set64(inout use_count, v, (prev_count +% 1));
+        let v = w(u32_at(in g.tv, i));
+        set64(inout use_count, v, inc(u64_at(in use_count, v)));
     }
-    let mut use_start: ChunkSeq[u64] = take_filled64(inout work.words, g.nv, 0);
+    let mut use_start: ChunkSeq[u64] = filled64(g.nv, 0);
     let mut total: u64 = 0;
     for v in 0..g.nv {
         set64(inout use_start, v, total);
-        total = ((total) +% ((use_count).try_get(v).unwrap_or(0)));
+        total = add(total, u64_at(in use_count, v));
     }
-    let mut ukind: ChunkSeq[u8] = take_filled8(inout work.bytes, total, 0);
-    let mut uat: ChunkSeq[u64] = take_filled64(inout work.words, total, 0);
-    let mut fill: ChunkSeq[u64] = take_filled64(inout work.words, g.nv, 0);
+    let mut ukind: ChunkSeq[u8] = filled8(total, 0);
+    let mut uat: ChunkSeq[u64] = filled64(total, 0);
+    let mut fill: ChunkSeq[u64] = filled64(g.nv, 0);
     for k in 0..g.ni {
-        let op_start = (g.oa).try_get(k).unwrap_or(0);
+        let op_start = u64_at(in g.oa, k);
         for i in 0..u64_at(in g.on, k) {
-            let v = widen_u64((g.opv).try_get(((op_start) +% (i))).unwrap_or(0));
-            let at = (((use_start).try_get(v).unwrap_or(0)) +% ((fill).try_get(v).unwrap_or(0)));
+            let v = w(u32_at(in g.opv, add(op_start, i)));
+            let at = add(u64_at(in use_start, v), u64_at(in fill, v));
             set8(inout ukind, at, U_INST);
             set64(inout uat, at, k);
-            let prev_fill = (fill).try_get(v).unwrap_or(0);
-            set64(inout fill, v, (prev_fill +% 1));
+            set64(inout fill, v, inc(u64_at(in fill, v)));
         }
     }
     for b in 0..g.nb {
-        let term_start = (g.ta).try_get(b).unwrap_or(0);
+        let term_start = u64_at(in g.ta, b);
         for i in 0..u64_at(in g.tn, b) {
-            let v = widen_u64((g.tv).try_get(((term_start) +% (i))).unwrap_or(0));
-            let at = (((use_start).try_get(v).unwrap_or(0)) +% ((fill).try_get(v).unwrap_or(0)));
+            let v = w(u32_at(in g.tv, add(term_start, i)));
+            let at = add(u64_at(in use_start, v), u64_at(in fill, v));
             set8(inout ukind, at, U_TERM);
             set64(inout uat, at, b);
-            let prev_fill = (fill).try_get(v).unwrap_or(0);
-            set64(inout fill, v, (prev_fill +% 1));
+            set64(inout fill, v, inc(u64_at(in fill, v)));
         }
     }
-    return_vector[u64](inout work.words, sink fill);
     ValueUses { start: use_start, count: use_count, kind: ukind, at: uat }
-}
-
-fn value_uses_return(inout work.{bytes, words}: WorkVectors, sink uses: ValueUses) {
-    let ValueUses { start, count, kind, at } = uses;
-    return_vector[u64](inout work.words, sink at);
-    return_vector[u8](inout work.bytes, sink kind);
-    return_vector[u64](inout work.words, sink count);
-    return_vector[u64](inout work.words, sink start);
 }
 
 // Clears the shape of every value whose definition or uses cannot be split
@@ -5911,58 +5111,54 @@ fn scalar_plan(
     let func = p.function(g.fi);
     // Graphs with fip slots or `Box` drops keep the old lowering.
     for i in 0..func.tn {
-        if p.ops.try_get(((func.ta) +% (i))).unwrap_or(0) != 0 {
+        if p.op(add(func.ta, i)) != 0 {
             return plan_none();
         }
     }
     // Shapes of values (shape + 1, 0 for none).
-    let mut cv: ChunkSeq[u64] = take_filled64(inout c.types.work.words, g.nv, 0);
+    let mut cv: ChunkSeq[u64] = filled64(g.nv, 0);
     let mut any = false;
     for v in 0..g.nv {
-        let value_ty = (g.vty).try_get(v).unwrap_or(0);
+        let value_ty = u32_at(in g.vty, v);
         if value_ty != NONE32 {
             let shape = enum_shape(inout e, inout c, inout sh, value_ty);
             if shape != NONE32_64 {
-                set64(inout cv, v, ((shape) +% 1));
+                set64(inout cv, v, inc(shape));
                 any = true;
             }
         }
     }
     if !any {
-        return_vector[u64](inout c.types.work.words, sink cv);
         return plan_none();
     }
     if c.world.boxes_active() && mentions_box_anywhere(inout c, in g) {
-        return_vector[u64](inout c.types.work.words, sink cv);
         return plan_none();
     }
     let nl = g.lsym.len();
-    let mut cl: ChunkSeq[u64] = take_filled64(inout c.types.work.words, nl, 0);
+    let mut cl: ChunkSeq[u64] = filled64(nl, 0);
     for li in 0..nl {
-        let sym = (g.lsym).try_get(li).unwrap_or(0);
+        let sym = u32_at(in g.lsym, li);
         if !syms.has(sym, S_PARAM) && !syms.has(sym, S_CAPTURE) {
-            let shape = enum_shape(inout e, inout c, inout sh, (g.lty).try_get(li).unwrap_or(0));
+            let shape = enum_shape(inout e, inout c, inout sh, u32_at(in g.lty, li));
             if shape != NONE32_64 {
-                set64(inout cl, li, ((shape) +% 1));
+                set64(inout cl, li, inc(shape));
             }
         }
     }
-    let mut banned = take_filled8(inout c.types.work.bytes, nl, 0);
-    memory_locals_into(inout c, in e, in p, in g, in syms, inout banned);
-    let mut call_ok = take_filled8(inout c.types.work.bytes, g.ni, 0);
-    call_flags_into(in e, in p, in g, inout call_ok);
+    let banned = memory_locals(inout c, in e, in p, in g, in syms);
+    let call_ok = call_flags(in e, in p, in g);
     for li in 0..nl {
-        if (banned).try_get(li).unwrap_or(0) != 0 {
+        if u8_at(in banned, li) != 0 {
             set64(inout cl, li, 0);
         }
     }
-    let uses = value_uses_take(inout c.types.work, in g);
+    let uses = value_uses(in g);
     // The shape the graph returns as words (shape + 1, 0 for none).
     let mut ret: u64 = 0;
-    if (e.ret).try_get(g.fi).unwrap_or(0) != 0 {
+    if u8_at(in e.ret, g.fi) != 0 {
         let shape = enum_shape(inout e, inout c, inout sh, g.result);
         if shape != NONE32_64 {
-            ret = ((shape) +% 1);
+            ret = inc(shape);
         }
     }
     drop_unsplittable(
@@ -5977,23 +5173,17 @@ fn scalar_plan(
         in uses,
         ret,
     );
-    let keep = worth_words(in p, in g, in cv, in uses, ret);
-    value_uses_return(inout c.types.work, sink uses);
-    return_vector[u8](inout c.types.work.bytes, sink call_ok);
-    return_vector[u8](inout c.types.work.bytes, sink banned);
-    if !keep {
-        return_vector[u64](inout c.types.work.words, sink cl);
-        return_vector[u64](inout c.types.work.words, sink cv);
+    if !worth_words(in p, in g, in cv, in uses, ret) {
         return plan_none();
     }
     // The words of each value: a constructor's field values, else fresh
     // values after the graph's largest id.
     let mut next = first_fresh_value(in p, in g);
     let first = next;
-    let mut wa: ChunkSeq[u64] = take_filled64(inout c.types.work.words, g.nv, 0);
-    let mut ws: ChunkSeq[u64] = take_vector[u64](inout c.types.work.words);
+    let mut wa: ChunkSeq[u64] = filled64(g.nv, 0);
+    let mut ws: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for v in 0..g.nv {
-        let shape1 = (cv).try_get(v).unwrap_or(0);
+        let shape1 = u64_at(in cv, v);
         if shape1 == 0 {
             continue;
         }
@@ -6001,15 +5191,12 @@ fn scalar_plan(
         set64(inout wa, v, ws.len());
         let mut variant = NONE32_64;
         let mut data: u64 = 0;
-        let def_block = (g.def_b).try_get(v).unwrap_or(0);
+        let def_block = u32_at(in g.def_b, v);
         if def_block != NONE32 {
-            let ii = ((g.i0) +% (def_index(in p, in g, wrapping_u32(v))));
+            let ii = add(g.i0, def_index(in p, in g, n32(v)));
             let inst = p.inst(ii);
             if inst.op == Op::Data {
-                let short = short_name(
-                    inout c.names,
-                    wrapping_u32(p.ops.try_get(inst.a).unwrap_or(0)),
-                );
+                let short = short_name(inout c.names, n32(p.op(inst.a)));
                 variant = sh.variant(shape, short);
                 data = inst.a;
             }
@@ -6019,23 +5206,18 @@ fn scalar_plan(
             if variant != NONE32_64 {
                 let field = sh.word_field(variant, word);
                 if field != NONE32_64 {
-                    let name = (sh.fname).try_get(field).unwrap_or(0);
-                    let n = p.ops.try_get(((data) +% 1)).unwrap_or(0);
+                    let name = u32_at(in sh.fname, field);
+                    let n = p.op(inc(data));
                     for j in 0..n {
-                        if id == NONE32_64
-                            && wrapping_u32(
-                                p.ops.try_get(((((data) +% (2))) +% (j *% 2))).unwrap_or(0)
-                            )
-                                == name
-                        {
-                            id = p.ops.try_get(((((data) +% (3))) +% (j *% 2))).unwrap_or(0);
+                        if id == NONE32_64 && n32(p.op(add(add(data, 2), j *% 2))) == name {
+                            id = p.op(add(add(data, 3), j *% 2));
                         }
                     }
                 }
             }
             if id == NONE32_64 {
                 id = next;
-                next = ((next) +% 1);
+                next = inc(next);
             }
             ws.push(id);
         }
@@ -6144,32 +5326,27 @@ fn value_def_ok(
     v: u32,
     shape: u64,
 ) -> bool {
-    let shape1 = ((shape) +% 1);
-    if (g.def_b).try_get(widen_u64(v)).unwrap_or(0) != NONE32 {
+    let shape1 = inc(shape);
+    if u32_at(in g.def_b, w(v)) != NONE32 {
         let def_inst = def_index(in p, in g, v);
-        let inst = p.inst(((g.i0) +% (def_inst)));
+        let inst = p.inst(add(g.i0, def_inst));
         let operands = inst.a;
         if inst.op == Op::Data {
-            let short = short_name(
-                inout c.names,
-                wrapping_u32(p.ops.try_get(operands).unwrap_or(0)),
-            );
+            let short = short_name(inout c.names, n32(p.op(operands)));
             let variant = sh.variant(shape, short);
             if variant == NONE32_64 {
                 return false;
             }
-            let n = p.ops.try_get(((operands) +% 1)).unwrap_or(0);
-            if (sh.fnum).try_get(variant).unwrap_or(0) != n {
+            let n = p.op(inc(operands));
+            if u64_at(in sh.fnum, variant) != n {
                 return false;
             }
-            let first_field = (sh.fa).try_get(variant).unwrap_or(0);
+            let first_field = u64_at(in sh.fa, variant);
             for i in 0..u64_at(in sh.fnum, variant) {
-                let name = (sh.fname).try_get(((first_field) +% (i))).unwrap_or(0);
+                let name = u32_at(in sh.fname, add(first_field, i));
                 let mut found = false;
                 for j in 0..n {
-                    if wrapping_u32(p.ops.try_get(((((operands) +% (2))) +% (j *% 2))).unwrap_or(0))
-                        == name
-                    {
+                    if n32(p.op(add(add(operands, 2), j *% 2))) == name {
                         found = true;
                     }
                 }
@@ -6180,64 +5357,55 @@ fn value_def_ok(
             return true;
         }
         if inst.op == Op::Read {
-            return local_shape(in syms, in cl, wrapping_u32(p.ops.try_get(operands).unwrap_or(0)))
-                == shape1;
+            return local_shape(in syms, in cl, n32(p.op(operands))) == shape1;
         }
         if inst.op == Op::Call {
             // `capability` is the last operand word of a call.
-            let at = ((operands) +% 1);
+            let at = inc(operands);
             let nargs = arg_count(in p, at);
             // A statically bound function argument specializes the call
             // into a nested graph. Its sum result joins as an address,
             // even when the standalone callee's ABI would use words.
             for j in 0..nargs {
-                let value = p.ops.try_get(arg_word(at, j, 1)).unwrap_or(0);
+                let value = p.op(arg_word(at, j, 1));
                 if value < g.nv {
-                    let ty = (g.vty).try_get(value).unwrap_or(0);
+                    let ty = u32_at(in g.vty, value);
                     if ty != NONE32 && c.types.kind(ty) == TyKind::Fn {
                         return false;
                     }
                 }
             }
-            let types_at = ((((at) +% 1)) +% (nargs *% 4));
-            let type_count = p.ops.try_get(types_at).unwrap_or(0);
-            let cap = p.ops.try_get(((((types_at) +% 1)) +% (type_count))).unwrap_or(0);
-            return cap == 0 && (call_ok).try_get(def_inst).unwrap_or(0) != 0;
+            let types_at = add(inc(at), nargs *% 4);
+            let type_count = p.op(types_at);
+            let cap = p.op(add(inc(types_at), type_count));
+            return cap == 0 && u8_at(in call_ok, def_inst) != 0;
         }
         if inst.op == Op::Seq {
-            return seq_option_op(
-                in p,
-                in c.names,
-                in sh,
-                shape,
-                p.ops.try_get(operands).unwrap_or(0),
-            );
+            return seq_option_op(in p, in c.names, in sh, shape, p.op(operands));
         }
         return false;
     }
-    let b = (g.param_b).try_get(widen_u64(v)).unwrap_or(0);
+    let b = u32_at(in g.param_b, w(v));
     if b == NONE32 {
         return false;
     }
-    let pos = param_index(in g, widen_u64(b), v);
-    let pred_start = (g.qa).try_get(widen_u64(b)).unwrap_or(0);
-    let pred_count = (g.qn).try_get(widen_u64(b)).unwrap_or(0);
+    let pos = param_index(in g, w(b), v);
+    let pred_start = u64_at(in g.qa, w(b));
+    let pred_count = u64_at(in g.qn, w(b));
     if pred_count == 0 {
         return false;
     }
     for i in 0..pred_count {
-        let pred = widen_u64((g.preds).try_get(((pred_start) +% (i))).unwrap_or(0));
-        if p.block(((g.b0) +% (pred))).term != Term::Jump {
+        let pred = w(u32_at(in g.preds, add(pred_start, i)));
+        if p.block(add(g.b0, pred)).term != Term::Jump {
             return false;
         }
         // A jump's terminator operands are its arguments.
-        if pos >= (g.tn).try_get(pred).unwrap_or(0) {
+        if pos >= u64_at(in g.tn, pred) {
             return false;
         }
-        let arg = widen_u64(
-            (g.tv).try_get((((g.ta).try_get(pred).unwrap_or(0)) +% (pos))).unwrap_or(0)
-        );
-        if (cv).try_get(arg).unwrap_or(0) != shape1 {
+        let arg = w(u32_at(in g.tv, add(u64_at(in g.ta, pred), pos)));
+        if u64_at(in cv, arg) != shape1 {
             return false;
         }
     }
@@ -6261,25 +5429,19 @@ fn value_uses_ok(
     shape: u64,
     ret: u64,
 ) -> bool {
-    let shape1 = ((shape) +% 1);
+    let shape1 = inc(shape);
     for i in 0..use_count {
-        let at = ((first_use) +% (i));
-        let user = (uat).try_get(at).unwrap_or(0);
-        if (ukind).try_get(at).unwrap_or(0) == U_INST {
-            let inst = p.inst(((g.i0) +% (user)));
+        let at = add(first_use, i);
+        let user = u64_at(in uat, at);
+        if u8_at(in ukind, at) == U_INST {
+            let inst = p.inst(add(g.i0, user));
             if inst.op != Op::Bind {
                 return false;
             }
-            let pattern = ((inst.a) +% 1);
-            let kind = p.ops.try_get(pattern).unwrap_or(0);
+            let pattern = inc(inst.a);
+            let kind = p.op(pattern);
             if kind == Pat::Bind {
-                if local_shape(
-                    in syms,
-                    in cl,
-                    wrapping_u32(p.ops.try_get(((pattern) +% (3))).unwrap_or(0)),
-                )
-                    != shape1
-                {
+                if local_shape(in syms, in cl, n32(p.op(add(pattern, 3)))) != shape1 {
                     return false;
                 }
             } else if kind == Pat::Constructor {
@@ -6290,26 +5452,25 @@ fn value_uses_ok(
                 return false;
             }
         } else {
-            let blk = p.block(((g.b0) +% (user)));
+            let blk = p.block(add(g.b0, user));
             let term_at = blk.ta;
             if blk.term == Term::Jump {
-                let target = p.ops.try_get(term_at).unwrap_or(0);
-                let n = p.ops.try_get(((term_at) +% 1)).unwrap_or(0);
-                let param_count = (g.pn).try_get(target).unwrap_or(0);
+                let target = p.op(term_at);
+                let n = p.op(inc(term_at));
+                let param_count = u64_at(in g.pn, target);
                 for j in 0..n {
                     if j < param_count
-                        && wrapping_u32(p.ops.try_get(((((term_at) +% (2))) +% (j))).unwrap_or(0))
-                            == v
-                        && (cv).try_get(widen_u64(g.param(target, j))).unwrap_or(0) != shape1
+                        && n32(p.op(add(add(term_at, 2), j))) == v
+                        && u64_at(in cv, w(g.param(target, j))) != shape1
                     {
                         return false;
                     }
                 }
             } else if blk.term == Term::Match {
-                let n = p.ops.try_get(((term_at) +% 1)).unwrap_or(0);
-                let mut pattern = ((term_at) +% (2));
+                let n = p.op(inc(term_at));
+                let mut pattern = add(term_at, 2);
                 for j in 0..n {
-                    let kind = p.ops.try_get(pattern).unwrap_or(0);
+                    let kind = p.op(pattern);
                     if kind == Pat::Constructor {
                         if !word_fields(inout c, in p, in sh, shape, pattern) {
                             return false;
@@ -6317,7 +5478,7 @@ fn value_uses_ok(
                     } else if kind != Pat::Wild {
                         return false;
                     }
-                    pattern = ((pattern_end(in p, pattern)) +% 1);
+                    pattern = inc(pattern_end(in p, pattern));
                 }
             } else if blk.term == Term::Return {
                 if ret != shape1 {
@@ -6350,12 +5511,12 @@ fn function_decisions(
         return;
     }
     for li in 0..g.lsym.len() {
-        let local_ty = default_type(inout c.types, (g.lty).try_get(li).unwrap_or(0));
+        let local_ty = default_type(inout c.types, u32_at(in g.lty, li));
         let pd = plain_data(inout e, inout c, local_ty);
         let mut leaves = leaves_new();
         let sw = split_words(inout e, inout c, local_ty, inout leaves);
         put(inout o, "local ");
-        c.names.write((g.lsym).try_get(li).unwrap_or(0), inout o);
+        c.names.write(u32_at(in g.lsym, li), inout o);
         if pd {
             put(inout o, " pd=1 sw=");
         } else {
@@ -6369,7 +5530,7 @@ fn function_decisions(
         o.push(10);
         let begin = o.len();
         put(inout o, "drops ");
-        c.names.write((g.lsym).try_get(li).unwrap_or(0), inout o);
+        c.names.write(u32_at(in g.lsym, li), inout o);
         if drop_facts(inout c, local_ty, inout o) {
             o.push(10);
         } else {
@@ -6377,7 +5538,7 @@ fn function_decisions(
         }
     }
     for v in 0..g.nv {
-        let value_ty = (g.vty).try_get(v).unwrap_or(0);
+        let value_ty = u32_at(in g.vty, v);
         if value_ty == NONE32 {
             continue;
         }
@@ -6392,10 +5553,10 @@ fn function_decisions(
     }
     let seq_drops = seq_drop_plan(inout e, inout c, in p, in g, in syms);
     for li in 0..g.lsym.len() {
-        let drop_kind = (seq_drops).try_get(li).unwrap_or(0);
+        let drop_kind = u8_at(in seq_drops, li);
         if drop_kind != SD_NONE {
             put(inout o, "seqdrop ");
-            c.names.write((g.lsym).try_get(li).unwrap_or(0), inout o);
+            c.names.write(u32_at(in g.lsym, li), inout o);
             o.push(32);
             put_seq_drop(inout o, drop_kind);
             o.push(10);
@@ -6403,9 +5564,9 @@ fn function_decisions(
     }
     let replaced = replace_drops(in e, inout c, in p, in g, in syms);
     for b in 0..g.nb {
-        let blk = p.block(((g.b0) +% (b)));
+        let blk = p.block(add(g.b0, b));
         for i in 0..blk.ic {
-            if (replaced).try_get(((blk.i0 -% g.i0) +% (i))).unwrap_or(0) == REPLACE_HELD {
+            if u8_at(in replaced, add(blk.i0 -% g.i0, i)) == REPLACE_HELD {
                 put(inout o, "replace ");
                 push_decimal(inout o, b);
                 o.push(32);
@@ -6430,16 +5591,16 @@ fn function_decisions(
     );
     for temp in 0..temp_blocks.len() {
         put(inout o, "temp ");
-        push_decimal(inout o, (temp_blocks).try_get(temp).unwrap_or(0));
+        push_decimal(inout o, u64_at(in temp_blocks, temp));
         o.push(32);
-        let i = (temp_insts).try_get(temp).unwrap_or(0);
+        let i = u64_at(in temp_insts, temp);
         if i == AT_ENTRY {
             put(inout o, "entry");
         } else {
             push_decimal(inout o, i);
         }
         put(inout o, " v");
-        push_decimal(inout o, widen_u64((temp_values).try_get(temp).unwrap_or(0)));
+        push_decimal(inout o, w(u32_at(in temp_values, temp)));
         o.push(10);
     }
     return_vector(inout c.types.work.words, sink temp_blocks);
@@ -6447,12 +5608,12 @@ fn function_decisions(
     return_vector(inout c.types.work.ids, sink temp_values);
     let reads = split_locals(inout e, inout c, in p, inout g, in syms);
     for li in 0..g.lsym.len() {
-        if (g.split).try_get(li).unwrap_or(0) == 0 {
+        if u8_at(in g.split, li) == 0 {
             continue;
         }
         put(inout o, "split ");
-        c.names.write((g.lsym).try_get(li).unwrap_or(0), inout o);
-        let mut read = (reads.head).try_get(li).unwrap_or(0);
+        c.names.write(u32_at(in g.lsym, li), inout o);
+        let mut read = u64_at(in reads.head, li);
         loop {
             if read == END {
                 break;
@@ -6462,16 +5623,16 @@ fn function_decisions(
                 inout o,
                 in c.names,
                 in reads.rs,
-                (reads.ra).try_get(read).unwrap_or(0),
-                (reads.rn).try_get(read).unwrap_or(0),
+                u64_at(in reads.ra, read),
+                u64_at(in reads.rn, read),
             );
-            read = (reads.next).try_get(read).unwrap_or(0);
+            read = u64_at(in reads.next, read);
         }
         o.push(10);
     }
     plan(inout e, inout c, in p, inout g, in syms);
     for v in 0..g.nv {
-        let home = g.home(wrapping_u32(v));
+        let home = g.home(n32(v));
         if home.kind == H_NONE {
             continue;
         }
@@ -6486,7 +5647,7 @@ fn function_decisions(
             push_signed(inout o, wrapping_i64(home.b));
         } else {
             put(inout o, " place ");
-            c.names.write(wrapping_u32(home.a), inout o);
+            c.names.write(n32(home.a), inout o);
             o.push(32);
             push_decimal(inout o, home.b);
             o.push(32);
@@ -6496,25 +5657,22 @@ fn function_decisions(
     }
     // `split_sources`.
     for b in 0..g.nb {
-        let blk = p.block(((g.b0) +% (b)));
+        let blk = p.block(add(g.b0, b));
         for at in 1..blk.ic {
-            let first = p.inst(((blk.i0) +% (at -% 1)));
-            let second = p.inst(((blk.i0) +% (at)));
+            let first = p.inst(add(blk.i0, at -% 1));
+            let second = p.inst(add(blk.i0, at));
             if first.op != Op::Read || second.op != Op::Bind {
                 continue;
             }
-            let value = wrapping_u32(p.ops.try_get(second.a).unwrap_or(0));
-            let pattern = ((second.a) +% 1);
-            if value != first.dest
-                || g.uses_of(value) != 1
-                || p.ops.try_get(pattern).unwrap_or(0) != Pat::Bind
-            {
+            let value = n32(p.op(second.a));
+            let pattern = inc(second.a);
+            if value != first.dest || g.uses_of(value) != 1 || p.op(pattern) != Pat::Bind {
                 continue;
             }
-            let bound_name = wrapping_u32(p.ops.try_get(((pattern) +% (3))).unwrap_or(0));
+            let bound_name = n32(p.op(add(pattern, 3)));
             if g.split_local(in syms, bound_name) {
                 put(inout o, "source ");
-                put_value(inout o, widen_u64(value));
+                put_value(inout o, w(value));
                 o.push(32);
                 c.names.write(bound_name, inout o);
                 o.push(10);
@@ -6523,7 +5681,6 @@ fn function_decisions(
     }
     let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
     put_scalar_enums(in c, in p, in g, in sh, in plan, inout o);
-    plan_return(inout c.types.work, sink plan);
     syms.reset();
 }
 
@@ -6657,20 +5814,15 @@ fn rewrite_inst(
 ) {
     let inst = p.inst(ii);
     let operands = inst.a;
-    let dest = widen_u64(inst.dest);
-    let dest_shape1 = (plan.cv).try_get(dest).unwrap_or(0);
+    let dest = w(inst.dest);
+    let dest_shape1 = u64_at(in plan.cv, dest);
     if inst.op == Op::Data && dest_shape1 != 0 {
         let shape = dest_shape1 -% 1;
-        let tag = variant_tag(
-            inout c,
-            in sh,
-            shape,
-            wrapping_u32(p.ops.try_get(operands).unwrap_or(0)),
-        );
-        let variant = (((sh.va).try_get(shape).unwrap_or(0)) +% (tag));
-        let words_start = (plan.wa).try_get(dest).unwrap_or(0);
+        let tag = variant_tag(inout c, in sh, shape, n32(p.op(operands)));
+        let variant = add(u64_at(in sh.va, shape), tag);
+        let words_start = u64_at(in plan.wa, dest);
         for word in 0..sh.words(shape) {
-            let id = (plan.ws).try_get(((words_start) +% (word))).unwrap_or(0);
+            let id = u64_at(in plan.ws, add(words_start, word));
             let ty = word_ty(in sh, shape, word, t_u64);
             let mut lit = Lit::Int;
             let mut lo: u64 = 0;
@@ -6691,15 +5843,15 @@ fn rewrite_inst(
     }
     if inst.op == Op::Read && dest_shape1 != 0 {
         let shape = dest_shape1 -% 1;
-        let root = wrapping_u32(p.ops.try_get(operands).unwrap_or(0));
-        let pass = p.ops.try_get(((operands) +% (2))).unwrap_or(0);
-        let words_start = (plan.wa).try_get(dest).unwrap_or(0);
+        let root = n32(p.op(operands));
+        let pass = p.op(add(operands, 2));
+        let words_start = u64_at(in plan.wa, dest);
         for word in 0..sh.words(shape) {
-            let id = (plan.ws).try_get(((words_start) +% (word))).unwrap_or(0);
+            let id = u64_at(in plan.ws, add(words_start, word));
             let ty = word_ty(in sh, shape, word, t_u64);
             let local = word_local(inout c.names, root, word);
             let at = p.ops.len();
-            p.put(widen_u64(local), Tag::Name);
+            p.put(w(local), Tag::Name);
             p.put(0, Tag::Path);
             p.put(pass, Tag::Raw);
             p.put(0, Tag::Raw);
@@ -6707,47 +5859,40 @@ fn rewrite_inst(
         }
         return;
     }
-    if inst.op == Op::Bind
-        && (plan.cv).try_get(p.ops.try_get(operands).unwrap_or(0)).unwrap_or(0) != 0
-    {
-        let value = p.ops.try_get(operands).unwrap_or(0);
-        let shape = (plan.cv).try_get(value).unwrap_or(0) -% 1;
-        let words_start = (plan.wa).try_get(value).unwrap_or(0);
-        let pattern = ((operands) +% 1);
+    if inst.op == Op::Bind && u64_at(in plan.cv, p.op(operands)) != 0 {
+        let value = p.op(operands);
+        let shape = u64_at(in plan.cv, value) -% 1;
+        let words_start = u64_at(in plan.wa, value);
+        let pattern = inc(operands);
         // The bindings: (name, value, span start, end).
         let mut bind_names = take_vector[u32](inout c.types.work.ids);
         let mut bind_values = take_vector[u64](inout c.types.work.words);
         let mut span_starts = take_vector[u64](inout c.types.work.words);
         let mut span_ends = take_vector[u64](inout c.types.work.words);
-        let kind = p.ops.try_get(pattern).unwrap_or(0);
+        let kind = p.op(pattern);
         if kind == Pat::Bind {
-            let bound_name = wrapping_u32(p.ops.try_get(((pattern) +% (3))).unwrap_or(0));
+            let bound_name = n32(p.op(add(pattern, 3)));
             for word in 0..sh.words(shape) {
                 bind_names.push(word_local(inout c.names, bound_name, word));
-                bind_values.push((plan.ws).try_get(((words_start) +% (word))).unwrap_or(0));
-                span_starts.push(p.ops.try_get(((pattern) +% 1)).unwrap_or(0));
-                span_ends.push(p.ops.try_get(((pattern) +% (2))).unwrap_or(0));
+                bind_values.push(u64_at(in plan.ws, add(words_start, word)));
+                span_starts.push(p.op(inc(pattern)));
+                span_ends.push(p.op(add(pattern, 2)));
             }
         } else if kind == Pat::Constructor {
-            let tag = variant_tag(
-                inout c,
-                in sh,
-                shape,
-                wrapping_u32(p.ops.try_get(((pattern) +% (3))).unwrap_or(0)),
-            );
-            let variant = (((sh.va).try_get(shape).unwrap_or(0)) +% (tag));
-            let field_count = p.ops.try_get(((pattern) +% (5))).unwrap_or(0);
-            let mut at = ((pattern) +% (6));
+            let tag = variant_tag(inout c, in sh, shape, n32(p.op(add(pattern, 3))));
+            let variant = add(u64_at(in sh.va, shape), tag);
+            let field_count = p.op(add(pattern, 5));
+            let mut at = add(pattern, 6);
             for j in 0..field_count {
-                let field = wrapping_u32(p.ops.try_get(at).unwrap_or(0));
-                let sub = ((at) +% 1);
-                if p.ops.try_get(sub).unwrap_or(0) == Pat::Bind {
+                let field = n32(p.op(at));
+                let sub = inc(at);
+                if p.op(sub) == Pat::Bind {
                     let word = sh.field_word(variant, field);
                     if word != NONE32_64 {
-                        bind_names.push(wrapping_u32(p.ops.try_get(((sub) +% (3))).unwrap_or(0)));
-                        bind_values.push((plan.ws).try_get(((words_start) +% (word))).unwrap_or(0));
-                        span_starts.push(p.ops.try_get(((sub) +% 1)).unwrap_or(0));
-                        span_ends.push(p.ops.try_get(((sub) +% (2))).unwrap_or(0));
+                        bind_names.push(n32(p.op(add(sub, 3))));
+                        bind_values.push(u64_at(in plan.ws, add(words_start, word)));
+                        span_starts.push(p.op(inc(sub)));
+                        span_ends.push(p.op(add(sub, 2)));
                     }
                 }
                 at = pattern_end(in p, sub);
@@ -6761,15 +5906,15 @@ fn rewrite_inst(
                 dest
             } else {
                 let fresh_id = next;
-                next = ((next) +% 1);
+                next = inc(next);
                 fresh_id
             };
             let at = p.ops.len();
-            p.put((bind_values).try_get(j).unwrap_or(0), Tag::Value);
+            p.put(u64_at(in bind_values, j), Tag::Value);
             p.put(Pat::Bind, Tag::Raw);
-            p.put((span_starts).try_get(j).unwrap_or(0), Tag::Raw);
-            p.put((span_ends).try_get(j).unwrap_or(0), Tag::Raw);
-            p.put(widen_u64((bind_names).try_get(j).unwrap_or(0)), Tag::Name);
+            p.put(u64_at(in span_starts, j), Tag::Raw);
+            p.put(u64_at(in span_ends, j), Tag::Raw);
+            p.put(w(u32_at(in bind_names, j)), Tag::Name);
             rows.push(derived_row(inst, bind_dest, inst.ty, Op::Bind, at, 5, true));
         }
         return_vector(inout c.types.work.ids, sink bind_names);
@@ -6799,10 +5944,10 @@ fn rewrite_scalar_enums(
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let t_unit = c.types.tuple(in none);
     let mut next = plan.next;
-    let mut blocks: ChunkSeq[BlockRow] = ChunkSeq::with_capacity[BlockRow](func.bc);
+    let mut blocks: ChunkSeq[BlockRow] = ChunkSeq::new[BlockRow]();
     let mut rows: ChunkSeq[InstRow] = ChunkSeq::new[InstRow]();
     for b in 0..func.bc {
-        let block = p.block(((func.b0) +% (b)));
+        let block = p.block(add(func.b0, b));
         rows.clear();
         for i in 0..block.ic {
             rewrite_inst(
@@ -6810,7 +5955,7 @@ fn rewrite_scalar_enums(
                 inout p,
                 in sh,
                 in plan,
-                ((block.i0) +% (i)),
+                add(block.i0, i),
                 t_u64,
                 t_unit,
                 inout next,
@@ -6827,16 +5972,16 @@ fn rewrite_scalar_enums(
         }
         // The header: tokens as they are, then the parameters' words.
         let ha = p.ops.len();
-        let incoming_count = p.ops.try_get(((block.ha) +% 1)).unwrap_or(0);
-        let params_at = ((((block.ha) +% (2))) +% (incoming_count *% 2));
+        let incoming_count = p.op(inc(block.ha));
+        let params_at = add(add(block.ha, 2), incoming_count *% 2);
         for word_at in block.ha..inc(params_at) {
             copy_word(inout p, word_at);
         }
         let param_words_at = p.ops.len();
         p.put(0, Tag::Raw);
         let mut param_words: u64 = 0;
-        for j in 0..p.op(((params_at) +% 1)) {
-            let v = p.ops.try_get(((((params_at) +% (2))) +% (j))).unwrap_or(0);
+        for j in 0..p.op(inc(params_at)) {
+            let v = p.op(add(add(params_at, 2), j));
             push_expanded(inout p, in sh, in plan, v, inout param_words);
         }
         let ok = p.ops.try_set(param_words_at, param_words);
@@ -6849,32 +5994,25 @@ fn rewrite_scalar_enums(
             let arg_words_at = p.ops.len();
             p.put(0, Tag::Raw);
             let mut arg_words: u64 = 0;
-            for j in 0..p.op(((block.ta) +% 1)) {
-                let v = p.ops.try_get(((((block.ta) +% (2))) +% (j))).unwrap_or(0);
+            for j in 0..p.op(inc(block.ta)) {
+                let v = p.op(add(add(block.ta, 2), j));
                 push_expanded(inout p, in sh, in plan, v, inout arg_words);
             }
             let ok2 = p.ops.try_set(arg_words_at, arg_words);
             tn = p.ops.len() -% ta;
-        } else if block.term == Term::Match
-            && (plan.cv).try_get(p.ops.try_get(block.ta).unwrap_or(0)).unwrap_or(0) != 0
-        {
-            let v = p.ops.try_get(block.ta).unwrap_or(0);
-            let shape = (plan.cv).try_get(v).unwrap_or(0) -% 1;
-            let arms = p.ops.try_get(((block.ta) +% 1)).unwrap_or(0);
+        } else if block.term == Term::Match && u64_at(in plan.cv, p.op(block.ta)) != 0 {
+            let v = p.op(block.ta);
+            let shape = u64_at(in plan.cv, v) -% 1;
+            let arms = p.op(inc(block.ta));
             ta = p.ops.len();
-            p.put((plan.ws).try_get((plan.wa).try_get(v).unwrap_or(0)).unwrap_or(0), Tag::Value);
+            p.put(u64_at(in plan.ws, u64_at(in plan.wa, v)), Tag::Value);
             p.put(arms, Tag::Raw);
-            let mut pattern = ((block.ta) +% (2));
+            let mut pattern = add(block.ta, 2);
             for j in 0..arms {
-                let s0 = p.ops.try_get(((pattern) +% 1)).unwrap_or(0);
-                let s1 = p.ops.try_get(((pattern) +% (2))).unwrap_or(0);
-                if p.ops.try_get(pattern).unwrap_or(0) == Pat::Constructor && ((j) +% 1) != arms {
-                    let mut tag = variant_tag(
-                        inout c,
-                        in sh,
-                        shape,
-                        wrapping_u32(p.ops.try_get(((pattern) +% (3))).unwrap_or(0)),
-                    );
+                let s0 = p.op(inc(pattern));
+                let s1 = p.op(add(pattern, 2));
+                if p.op(pattern) == Pat::Constructor && inc(j) != arms {
+                    let mut tag = variant_tag(inout c, in sh, shape, n32(p.op(add(pattern, 3))));
                     if tag == NONE32_64 {
                         tag = 0;
                     }
@@ -6891,7 +6029,7 @@ fn rewrite_scalar_enums(
                 }
                 pattern = pattern_end(in p, pattern);
                 copy_word(inout p, pattern);
-                pattern = ((pattern) +% 1);
+                pattern = inc(pattern);
             }
             tn = p.ops.len() -% ta;
         }
@@ -6912,68 +6050,64 @@ fn rewrite_scalar_enums(
     for word_at in func.ha..values_at {
         copy_word(inout p, word_at);
     }
-    let value_count = p.ops.try_get(values_at).unwrap_or(0);
+    let value_count = p.op(values_at);
     let mut nfresh: u64 = 0;
     for v in 0..g.nv {
-        let shape1 = (plan.cv).try_get(v).unwrap_or(0);
+        let shape1 = u64_at(in plan.cv, v);
         if shape1 != 0 {
             let shape = shape1 -% 1;
             for word in 0..sh.words(shape) {
-                if (plan.ws).try_get((((plan.wa).try_get(v).unwrap_or(0)) +% (word))).unwrap_or(0)
-                    >= plan.first
-                {
-                    nfresh = ((nfresh) +% 1);
+                if u64_at(in plan.ws, add(u64_at(in plan.wa, v), word)) >= plan.first {
+                    nfresh = inc(nfresh);
                 }
             }
         }
     }
-    p.put(((((value_count) +% (nfresh))) +% (next -% plan.next)), Tag::Raw);
+    p.put(add(add(value_count, nfresh), next -% plan.next), Tag::Raw);
     for i in 0..(value_count *% 2) {
-        copy_word(inout p, ((((values_at) +% 1)) +% (i)));
+        copy_word(inout p, add(inc(values_at), i));
     }
     for v in 0..g.nv {
-        let shape1 = (plan.cv).try_get(v).unwrap_or(0);
+        let shape1 = u64_at(in plan.cv, v);
         if shape1 != 0 {
             let shape = shape1 -% 1;
             for word in 0..sh.words(shape) {
-                let id = (plan.ws)
-                    .try_get((((plan.wa).try_get(v).unwrap_or(0)) +% (word)))
-                    .unwrap_or(0);
+                let id = u64_at(in plan.ws, add(u64_at(in plan.wa, v), word));
                 if id >= plan.first {
                     p.put(id, Tag::Value);
-                    p.put(widen_u64(word_ty(in sh, shape, word, t_u64)), Tag::Type);
+                    p.put(w(word_ty(in sh, shape, word, t_u64)), Tag::Type);
                 }
             }
         }
     }
     for id in plan.next..next {
         p.put(id, Tag::Value);
-        p.put(widen_u64(t_unit), Tag::Type);
+        p.put(w(t_unit), Tag::Type);
     }
-    let locals_at = ((((values_at) +% 1)) +% (value_count *% 2));
-    let nl = p.ops.try_get(locals_at).unwrap_or(0);
+    let locals_at = add(inc(values_at), value_count *% 2);
+    let nl = p.op(locals_at);
     let nl_at = p.ops.len();
     p.put(0, Tag::Raw);
     let mut count: u64 = 0;
     for i in 0..nl {
-        let at = ((((locals_at) +% 1)) +% (i *% 2));
-        let li = syms.local_of(wrapping_u32(p.ops.try_get(at).unwrap_or(0)));
-        if li != NONE32_64 && (plan.cl).try_get(li).unwrap_or(0) != 0 {
+        let at = add(inc(locals_at), i *% 2);
+        let li = syms.local_of(n32(p.op(at)));
+        if li != NONE32_64 && u64_at(in plan.cl, li) != 0 {
             continue;
         }
         copy_word(inout p, at);
-        copy_word(inout p, ((at) +% 1));
-        count = ((count) +% 1);
+        copy_word(inout p, inc(at));
+        count = inc(count);
     }
     for li in 0..g.lsym.len() {
-        let shape1 = (plan.cl).try_get(li).unwrap_or(0);
+        let shape1 = u64_at(in plan.cl, li);
         if shape1 != 0 {
             let shape = shape1 -% 1;
             for word in 0..sh.words(shape) {
-                let local = word_local(inout c.names, (g.lsym).try_get(li).unwrap_or(0), word);
-                p.put(widen_u64(local), Tag::Name);
-                p.put(widen_u64(word_ty(in sh, shape, word, t_u64)), Tag::Type);
-                count = ((count) +% 1);
+                let local = word_local(inout c.names, u32_at(in g.lsym, li), word);
+                p.put(w(local), Tag::Name);
+                p.put(w(word_ty(in sh, shape, word, t_u64)), Tag::Type);
+                count = inc(count);
             }
         }
     }
@@ -7003,7 +6137,6 @@ pub fn scalar_enum_rewrite(in input: Str) -> ChunkSeq[u64] {
         let g = graph_of(in p, inout c, inout syms, fi);
         let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
         rewrite_scalar_enums(inout c, inout p, in g, in syms, in sh, in plan);
-        plan_return(inout c.types.work, sink plan);
         syms.reset();
     }
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -7095,21 +6228,10 @@ pub fn scalar_enum_words(
     }
     let mut room = room_new(inout e, inout syms, add(r#out.rows(), p.rows()));
     room.shapes_at = sh.rows();
-    let mut g_reuse = graph_empty();
     for fi in 0..p.fn_count() {
         let b = before_graph(in c, in e, in syms, sh.rows());
         let since = p.record_rows();
-        enum_words_of(
-            inout e,
-            inout c,
-            inout p,
-            inout syms,
-            inout sh,
-            inout r#out,
-            fi,
-            inout g_reuse,
-            !room.freeing,
-        );
+        enum_words_of(inout e, inout c, inout p, inout syms, inout sh, inout r#out, fi);
         // Freed here, not in a callee: see room.ves `respine_pass`.
         let kept = add(r#out.rows(), p.rows());
         if scratch(in room, b, in c, in e, in syms, sh.rows(), kept)
@@ -7122,8 +6244,6 @@ pub fn scalar_enum_words(
             r#out.respine();
             p.respine();
             leave(inout room, outside, b.mark);
-            // The graph's buffers were above the mark.
-            g_reuse = graph_empty();
         }
         if room.freeing {
             keep_arena(inout room);
@@ -7139,82 +6259,6 @@ pub fn scalar_enum_words(
     }
     graph_temporaries(inout e, inout c, in p, inout syms, inout r#out);
     r#out
-}
-
-pub fn scalar_enum_and_split_words(
-    inout c: Ctx,
-    inout p: Program,
-    inout reader: Reader,
-    in bytes: Slice[u8],
-    collect_homes: bool,
-) -> (EnumWords, ChunkSeq[u64], ChunkSeq[u64], ChunkSeq[u64]) {
-    let mut e = read_env(inout reader, in bytes, inout c.names, p.fn_count());
-    let view_spans = env_view_spans(in e);
-    let mut syms = syms_new();
-    let mut sh = shapes_new();
-    let mut r#out = enum_words_none();
-    let mut splits = ChunkSeq::new[u64]();
-    let mut homes = ChunkSeq::new[u64]();
-    let mut g_reuse = graph_empty();
-    let mut reads_reuse = reads_empty();
-    for fi in 0..p.fn_count() {
-        let name = p.function(fi).name;
-        r#out.base.push(r#out.start.len());
-        r#out.tbase.push(r#out.tb.len());
-        let before = r#out.tb.len();
-        if (e.fn_bits(name) & FN_FIP) != 0 {
-            r#out.nv.push(0);
-            r#out.ret.push(0);
-            splits.push(0);
-            splits.push(0);
-            splits.push(0);
-            splits.push(0);
-            if collect_homes {
-                homes.push(HOMES_UNPLANNED);
-                homes.push(0);
-            }
-            r#out.tcount.push(0);
-            continue;
-        }
-        if nested_callback(in c, in p, fi)
-            || !has_scalar_enum_candidate(inout e, inout c, inout sh, in p, fi)
-        {
-            r#out.nv.push(0);
-            r#out.ret.push(0);
-            graph_of_into(inout g_reuse, in p, inout c, inout syms, fi);
-        } else {
-            graph_of_into(inout g_reuse, in p, inout c, inout syms, fi);
-            let rewrote = enum_words_for_graph_ex(
-                inout e,
-                inout c,
-                inout p,
-                in g_reuse,
-                inout syms,
-                inout sh,
-                inout r#out,
-                fi,
-                false,
-            );
-            if rewrote {
-                graph_of_into(inout g_reuse, in p, inout c, inout syms, fi);
-            }
-        }
-        temp_one_graph_keep_syms(inout e, inout c, in p, in g_reuse, in syms, fi, inout r#out);
-        split_plan_one_graph_with(
-            inout e,
-            inout c,
-            in p,
-            inout g_reuse,
-            inout syms,
-            fi,
-            collect_homes,
-            inout splits,
-            inout homes,
-            inout reads_reuse,
-        );
-        r#out.tcount.push(r#out.tb.len() -% before);
-    }
-    (r#out, view_spans, splits, homes)
 }
 
 // One graph's entry of `scalar_enum_words`.
@@ -7235,50 +6279,31 @@ fn nested_callback(in c: Ctx, in p: Program, fi: u64) -> bool {
     false
 }
 
-fn enum_words_for_graph(
+fn enum_words_of(
     inout e: Env,
     inout c: Ctx,
     inout p: Program,
-    in g: G,
     inout syms: Syms,
     inout sh: Shapes,
     inout r#out.{base, count, nv, ret, start, words}: EnumWords,
     fi: u64,
 ) {
-    let _rewrote = enum_words_for_graph_ex(
-        inout e,
-        inout c,
-        inout p,
-        in g,
-        inout syms,
-        inout sh,
-        inout r#out,
-        fi,
-        true,
-    );
-}
-
-fn enum_words_for_graph_ex(
-    inout e: Env,
-    inout c: Ctx,
-    inout p: Program,
-    in g: G,
-    inout syms: Syms,
-    inout sh: Shapes,
-    inout r#out.{base, count, nv, ret, start, words}: EnumWords,
-    fi: u64,
-    reset_on_fail: bool,
-) -> bool {
+    r#out.base.push(r#out.start.len());
+    let name = p.function(fi).name;
+    if (e.fn_bits(name) & FN_FIP) != 0 || nested_callback(in c, in p, fi) {
+        r#out.nv.push(0);
+        r#out.ret.push(0);
+        return;
+    }
+    let g = graph_of(in p, inout c, inout syms, fi);
     // enum_shape checks each enum's payload types. Wide values in this
     // graph may coexist with other enums whose fields each fit in a word.
     let plan = scalar_plan(inout e, inout c, in p, in g, in syms, inout sh);
     if !plan.ok {
         r#out.nv.push(0);
         r#out.ret.push(0);
-        if reset_on_fail {
-            syms.reset();
-        }
-        return false;
+        syms.reset();
+        return;
     }
     r#out.nv.push(g.nv);
     for v in 0..g.nv {
@@ -7305,87 +6330,5 @@ fn enum_words_for_graph_ex(
     }
     r#out.ret.push(ret);
     rewrite_scalar_enums(inout c, inout p, in g, in syms, in sh, in plan);
-    plan_return(inout c.types.work, sink plan);
     syms.reset();
-    true
-}
-
-// A header's values: a count, then an id and its type for each.
-const HEADER_VALUE_WORDS: u64 = 2;
-const HEADER_VALUE_TYPE_AT: u64 = 1;
-
-fn has_scalar_enum_candidate(
-    inout e: Env,
-    inout c: Ctx,
-    inout sh: Shapes,
-    in p: Program,
-    fi: u64,
-) -> bool {
-    let func = p.function(fi);
-    let ops_s = p.ops.as_slice();
-    for i in 0..func.tn {
-        if op_s(in ops_s, add(func.ta, i)) != 0 {
-            return false;
-        }
-    }
-    let count_at = values_word(in p, func.ha);
-    let nvals = op_s(in ops_s, count_at);
-    let values_at = inc(count_at);
-    for i in 0..nvals {
-        let pair_at = add(values_at, i *% HEADER_VALUE_WORDS);
-        let value_ty = n32(op_s(in ops_s, add(pair_at, HEADER_VALUE_TYPE_AT)));
-        if value_ty != NONE32 && enum_shape(inout e, inout c, inout sh, value_ty) != NONE32_64 {
-            return true;
-        }
-    }
-    false
-}
-
-fn enum_words_of(
-    inout e: Env,
-    inout c: Ctx,
-    inout p: Program,
-    inout syms: Syms,
-    inout sh: Shapes,
-    inout r#out.{base, count, nv, ret, start, words}: EnumWords,
-    fi: u64,
-    inout g_reuse: G,
-    reuse: bool,
-) {
-    r#out.base.push(r#out.start.len());
-    let name = p.function(fi).name;
-    if (e.fn_bits(name) & FN_FIP) != 0
-        || nested_callback(in c, in p, fi)
-        || !has_scalar_enum_candidate(inout e, inout c, inout sh, in p, fi)
-    {
-        r#out.nv.push(0);
-        r#out.ret.push(0);
-        return;
-    }
-    if reuse {
-        graph_of_into_ex(inout g_reuse, in p, inout c, inout syms, fi, false);
-        enum_words_for_graph(
-            inout e,
-            inout c,
-            inout p,
-            in g_reuse,
-            inout syms,
-            inout sh,
-            inout r#out,
-            fi,
-        );
-    } else {
-        let mut g = graph_empty();
-        graph_of_into_ex(inout g, in p, inout c, inout syms, fi, false);
-        enum_words_for_graph(
-            inout e,
-            inout c,
-            inout p,
-            in g,
-            inout syms,
-            inout sh,
-            inout r#out,
-            fi,
-        );
-    }
 }
