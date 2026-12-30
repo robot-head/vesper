@@ -45,15 +45,15 @@ use self::sys::thread_sys::{
 
 const STDOUT: i32 = 1;
 const SIGSEGV: i32 = 11;
+@allow(adhoc_sentinel_protocol, reason = "PROT_NONE of mmap")
 const PROT_NONE: i32 = 0;
 const PROT_READ_WRITE: i32 = 3;
+@allow(adhoc_sentinel_protocol, reason = "the file descriptor mmap takes for a mapping of no file")
 const NO_FILE: i32 = -1;
 // The bits of a `waitpid` status that hold the signal that ended the child.
 const ENDING_SIGNAL: u64 = 127;
 // What ends a child that faults for ever.
 const HANG_SECONDS: u32 = 10;
-// The status of a child that could not be run or waited for.
-const NOT_RUN: u64 = 18446744073709551615;
 // How a repairing handler ends a child that gave it the wrong address.
 const WRONG_ADDRESS: i32 = 9;
 // Room for any `struct sigaction`.
@@ -251,10 +251,9 @@ enum Scenario {
     OneDelivery,
 }
 
-// The status of a child that runs `scenario`, or all bits set when it could
-// not be run. A child has no handler but the parent's, and the parent has made
+// The status of a child that runs `scenario`, if it could be run. A child has no handler but the parent's, and the parent has made
 // no region yet.
-fn in_child(scenario: Scenario) -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
+fn in_child(scenario: Scenario) -> Option[u64] eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     let child = fork();
     if child == 0 {
         let _ = alarm(HANG_SECONDS);
@@ -267,9 +266,9 @@ fn in_child(scenario: Scenario) -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     }
     let mut status: u64 = 0;
     if child > 0 && waitpid(child, inout status, 0) == child {
-        status
+        Option::Some(status)
     } else {
-        NOT_RUN
+        Option::None
     }
 }
 
@@ -353,18 +352,21 @@ fn killed_after_one_delivery() -> u64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     3
 }
 
-fn ended_by_a_fault(status: u64) -> bool {
+fn ended_by_a_fault(child: Option[u64]) -> bool {
+    let status = match child {
+        Option::Some(status) => status,
+        Option::None => return false,
+    };
     let ending = status & ENDING_SIGNAL;
-    status != NOT_RUN
-        && (ending == wrapping_u64(widen_i64(SIGSEGV)) || ending == wrapping_u64(widen_i64(SIGBUS)))
+    ending == wrapping_u64(widen_i64(SIGSEGV)) || ending == wrapping_u64(widen_i64(SIGBUS))
 }
 
 fn main() -> i64 eff [Ffi[TrackedSys], Ffi[ThreadSys]] {
     // First: each child must install its own handler before any region exists.
-    if in_child(Scenario::SentSignal) != 0 {
+    if in_child(Scenario::SentSignal) != Option::Some(0) {
         return 4;
     }
-    if in_child(Scenario::RepairedFault) != 0 {
+    if in_child(Scenario::RepairedFault) != Option::Some(0) {
         return 5;
     }
     // Where the flag is not reported, the region's handler cannot know that the

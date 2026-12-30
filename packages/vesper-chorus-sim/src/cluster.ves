@@ -81,6 +81,7 @@ const NETWORK_TASK: u64 = 1;
 const NETWORK_AND_CHAOS_TASKS: u64 = 2;
 const FIRST_NODE_TASK: u64 = 2;
 // No completion: the kernel's ids start at 1.
+@allow(adhoc_sentinel_protocol, reason = "the sim kernel answers 0 when it makes no completion")
 const NO_COMPLETION: u64 = 0;
 // Seeds the torn-persist draws (ASCII "durable!").
 const SEED_DISK_XOR: u64 = 7238817738656605473;
@@ -177,11 +178,11 @@ affine struct Cluster {
     servers: ChunkSeq[Server],
     disk_rng: u64,
     disk: DiskCounts,
-    // The completion each server task waits on, or `NO_COMPLETION`.
-    node_wait: ChunkSeq[u64],
+    // The completion each server task waits on, if it waits.
+    node_wait: ChunkSeq[Option[u64]],
     node_done: ChunkSeq[bool],
     // The network task's wait, and the time it was scheduled for if any.
-    net_wait: u64,
+    net_wait: Option[u64],
     net_has_deadline: bool,
     net_deadline: u64,
 }
@@ -204,12 +205,25 @@ fn finish(inout c.{error, journal.events, k}: Cluster, task: u64) {
     note(inout c, kernel_error(r));
 }
 
+// The completion the kernel made, if it made one.
+pub fn completion_id(value: u64) -> Option[u64] {
+    if value == NO_COMPLETION {
+        Option::None
+    } else {
+        Option::Some(value)
+    }
+}
+
 // Schedules `task`'s completion after `delay` and waits for it.
-fn schedule_wake(inout c.{error, journal.events, k}: Cluster, task: u64, delay: u64) -> u64 {
+fn schedule_wake(
+    inout c.{error, journal.events, k}: Cluster,
+    task: u64,
+    delay: u64,
+) -> Option[u64] {
     let r = kernel_schedule_io(inout c.k, task, true, delay, IO_SUCCESS, IO_NO_BYTES);
     record(inout c.journal, in c.k);
     note(inout c, kernel_error(r));
-    r.value
+    completion_id(r.value)
 }
 
 fn complete(inout c.{error, journal.events, k}: Cluster, completion: u64) {
@@ -223,10 +237,12 @@ fn wake_nodes(inout c.{error, journal.events, k, node_wait, rc}: Cluster) {
     let count = raft_woken_count(in c.rc);
     for k in 0..count {
         let d = raft_woken_at(in c.rc, k);
-        let completion = c.node_wait.try_get(d).unwrap_or(NO_COMPLETION);
-        if completion != NO_COMPLETION {
-            let _ = c.node_wait.try_set(d, NO_COMPLETION);
-            complete(inout c, completion);
+        match c.node_wait.try_get(d) {
+            Option::Some(Option::Some(completion)) => {
+                let _ = c.node_wait.try_set(d, Option::None);
+                complete(inout c, completion);
+            },
+            _ => {},
         }
     }
 }
@@ -245,7 +261,7 @@ fn network_step(
     task: u64,
     now: u64,
 ) -> RaftStepOut {
-    c.net_wait = NO_COMPLETION;
+    c.net_wait = Option::None;
     let step = raft_step_network(inout c.rc, now);
     wake_nodes(inout c);
     if step.code == RaftStepCode::Finished {
@@ -258,7 +274,7 @@ fn network_step(
         let r = kernel_park_io(inout c.k, task, true);
         record(inout c.journal, in c.k);
         note(inout c, kernel_error(r));
-        c.net_wait = r.value;
+        c.net_wait = completion_id(r.value);
         c.net_has_deadline = false;
     }
     step
@@ -638,12 +654,11 @@ fn drive(
         } else {
             chaos_step(inout c, next.task, now)
         };
-        if c.net_wait != NO_COMPLETION {
+        if let Option::Some(completion) = c.net_wait {
             let earlier = step.net_wake_has_due
                 && (!c.net_has_deadline || step.net_wake_earliest < c.net_deadline);
             if earlier || all_done(in c.node_done.as_slice()) {
-                let completion = c.net_wait;
-                c.net_wait = NO_COMPLETION;
+                c.net_wait = Option::None;
                 complete(inout c, completion);
             }
         }
@@ -780,8 +795,8 @@ fn run(seed: u64, in cfg: RaftCfg, replaying: bool, in replay: Journal) -> RaftR
         return empty_report(seed, run_error(RunFault::Version, 0, replay.version));
     }
     let k = run_kernel(seed, replaying, in replay);
-    let mut node_wait = ChunkSeq::new[u64]();
-    node_wait.resize(cfg.nodes, NO_COMPLETION);
+    let mut node_wait = ChunkSeq::new[Option[u64]]();
+    node_wait.resize(cfg.nodes, Option::None);
     let mut node_done = ChunkSeq::new[bool]();
     node_done.resize(cfg.nodes, false);
     let mut c = Cluster {
@@ -794,7 +809,7 @@ fn run(seed: u64, in cfg: RaftCfg, replaying: bool, in replay: Journal) -> RaftR
         disk: empty_disk_counts(),
         node_wait,
         node_done,
-        net_wait: NO_COMPLETION,
+        net_wait: Option::None,
         net_has_deadline: false,
         net_deadline: 0,
     };

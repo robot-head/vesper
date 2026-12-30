@@ -16,7 +16,6 @@ use @vesper/check-data::util::put_text_words;
 use self::r#out::{put, put_u64};
 
 const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 // The first `best` entry that names a bounded symbol slot, above every
 // function id.
 const FIRST_BOUNDED_STEP: u64 = 4294967296;
@@ -33,8 +32,16 @@ pub copy struct Site {
     caller: u32,
     // the symbol of an external call (NONE32 for an indirect one)
     symbol: u32,
-    // the instruction, NONE64 when unknown
-    inst: u64,
+    // the instruction, when known
+    inst: Option[u64],
+}
+
+// The listed targets of `caller`'s indirect calls:
+// `targets[start..start+count]`.
+pub copy struct TargetRow {
+    caller: u32,
+    count: u32,
+    start: u64,
 }
 
 pub copy struct Pair {
@@ -51,13 +58,26 @@ pub struct Graph {
     // policy
     roots: ChunkSeq[Pair],
     bounds: ChunkSeq[Pair],
-    // indirect_targets: caller symbol -> targets[ta..ta+tn]
-    target_rows: ChunkSeq[Site],
+    // indirect_targets
+    target_rows: ChunkSeq[TargetRow],
     targets: ChunkSeq[u32],
 }
 
-fn opt(word: u64) -> u64 {
-    if word == 0 { NONE64 } else { word -% 1 }
+// The word the report writes for `value`: 1-based, 0 for none.
+fn wire_word(value: Option[u64]) -> u64 {
+    match value {
+        Option::Some(value) => value +% 1,
+        Option::None => 0,
+    }
+}
+
+// A 1-based wire word, 0 for none.
+fn opt(word: u64) -> Option[u64] {
+    if word == 0 {
+        Option::None
+    } else {
+        Option::Some(word -% 1)
+    }
 }
 
 fn sym(in nmap: Slice[u32], name_id: u64) -> u32 {
@@ -77,7 +97,7 @@ fn empty_graph(ebpf: bool) -> Graph {
         external: ChunkSeq::new[Site](),
         roots: ChunkSeq::new[Pair](),
         bounds: ChunkSeq::new[Pair](),
-        target_rows: ChunkSeq::new[Site](),
+        target_rows: ChunkSeq::new[TargetRow](),
         targets: ChunkSeq::new[u32](),
     }
 }
@@ -91,11 +111,7 @@ pub fn finite_peak(in graph: Graph, in names: Names) -> Option[u64] {
     let mut output = ChunkSeq::new[u8]();
     let computed = report(in output, in names, in graph);
     match computed.roots.try_get(0) {
-        Option::Some(root) => if root.worst == NONE64 {
-            Option::None
-        } else {
-            Option::Some(root.worst)
-        },
+        Option::Some(root) => root.worst,
         Option::None => Option::None,
     }
 }
@@ -154,7 +170,7 @@ pub fn read_graph(inout reader: Reader, in bytes: Slice[u8], in nmap: ChunkSeq[u
             graph.targets.push(sym(in nmap.as_slice(), reader.word(in bytes)));
         }
         graph.target_rows
-            .push(Site { caller, symbol: wrapping_u32(target_count), inst: target_start });
+            .push(TargetRow { caller, count: wrapping_u32(target_count), start: target_start });
     }
     graph
 }
@@ -261,56 +277,52 @@ impl Graph {
         self.function(id).name
     }
 
-    // `policy.external_bounds.get(symbol)`: bytes, NONE64 when absent.
-    fn bound(in self, symbol: u32) -> u64 {
+    // `policy.external_bounds.get(symbol)`: bytes.
+    fn bound(in self, symbol: u32) -> Option[u64] {
         for i in 0..self.bounds.len() {
             let pair = match self.bounds.try_get(i) {
                 Option::Some(pair) => pair,
                 Option::None => Pair { key: NONE32, value: 0 },
             };
             if pair.key == symbol {
-                return widen_u64(pair.value);
+                return Option::Some(widen_u64(pair.value));
             }
         }
-        NONE64
+        Option::None
     }
 
     // `by_name.get(name)`: the last function with that name (a `HashMap`
-    // collected in order keeps the last), NONE64 when absent.
-    fn by_name(in self, name: u32) -> u64 {
+    // collected in order keeps the last).
+    fn by_name(in self, name: u32) -> Option[u64] {
         let mut i = self.fns.len();
         loop {
             if i == 0 {
-                return NONE64;
+                return Option::None;
             }
             i = i -% 1;
             if self.function(i).name == name {
-                return i;
+                return Option::Some(i);
             }
         }
     }
 
-    fn first_named(in self, name: u32) -> u64 {
+    fn first_named(in self, name: u32) -> Option[u64] {
         for i in 0..self.fns.len() {
             if self.function(i).name == name {
-                return i;
+                return Option::Some(i);
             }
         }
-        NONE64
+        Option::None
     }
 
-    // The target row of `caller` in `indirect_targets`, NONE64 when absent.
-    fn target_row(in self, caller: u32) -> u64 {
-        for i in 0..self.target_rows.len() {
-            let row = match self.target_rows.try_get(i) {
-                Option::Some(row) => row,
-                Option::None => Site { caller: NONE32, symbol: 0, inst: 0 },
-            };
+    // The row of `caller` in `indirect_targets`.
+    fn target_row(in self, caller: u32) -> Option[TargetRow] {
+        for row in self.target_rows.as_slice() {
             if row.caller == caller {
-                return i;
+                return Option::Some(row);
             }
         }
-        NONE64
+        Option::None
     }
 }
 
@@ -320,17 +332,16 @@ fn finding(
     inout rep.{findings, rows}: Report,
     in names: Names,
     function: u32,
-    inst: u64,
+    inst: Option[u64],
     in rule: Str,
 ) {
     let line_at = rep.findings.len();
     put(inout rep.findings, "finding ");
     names.write(function, inout rep.findings);
     put(inout rep.findings, " inst ");
-    if inst == NONE64 {
-        put(inout rep.findings, "-");
-    } else {
-        put_u64(inout rep.findings, inst);
+    match inst {
+        Option::Some(inst) => put_u64(inout rep.findings, inst),
+        Option::None => put(inout rep.findings, "-"),
     }
     rep.findings.push(32);
     let rule_at = rep.findings.len();
@@ -351,8 +362,8 @@ fn write_path(inout output: ChunkSeq[u8], in names: Names, in path: ChunkSeq[u32
 pub copy struct RootRow {
     root: u32,
     budget: u32,
-    // NONE64 when unbounded
-    worst: u64,
+    // none when unbounded
+    worst: Option[u64],
     path_start: u32,
     path_count: u32,
     within: bool,
@@ -360,10 +371,10 @@ pub copy struct RootRow {
 
 // A finding's place in `Report.findings`: its line starts at `line_at`, its rule
 // at `rule_at`, its message at `message_at`, and the message ends before
-// the line's newline. `inst` is NONE64 for none.
+// the line's newline.
 pub copy struct FindingRow {
     function: u32,
-    inst: u64,
+    inst: Option[u64],
     line_at: u64,
     rule_at: u64,
     message_at: u64,
@@ -628,10 +639,10 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
     for i in 0..graph.external.len() {
         let site = match graph.external.try_get(i) {
             Option::Some(site) => site,
-            Option::None => Site { caller: 0, symbol: NONE32, inst: NONE64 },
+            Option::None => Site { caller: 0, symbol: NONE32, inst: Option::None },
         };
         let caller_id = widen_u64(site.caller);
-        if graph.bound(site.symbol) != NONE64 {
+        if graph.bound(site.symbol).is_some() {
             bounded.push(wrapping_shl_u64(caller_id, 32) | widen_u64(site.symbol));
         } else {
             set64(inout unbounded_here, caller_id, 1);
@@ -653,43 +664,46 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
     for i in 0..graph.indirect.len() {
         let site = match graph.indirect.try_get(i) {
             Option::Some(site) => site,
-            Option::None => Site { caller: 0, symbol: NONE32, inst: NONE64 },
+            Option::None => Site { caller: 0, symbol: NONE32, inst: Option::None },
         };
         let caller_id = widen_u64(site.caller);
         let caller = graph.name(caller_id);
         // `to_silicon` gives an unknown instruction 0.
-        let inst = if site.inst == NONE64 { 0 } else { site.inst };
-        let row = graph.target_row(caller);
-        if row == NONE64 {
-            set64(inout unbounded_here, caller_id, 1);
-            finding(inout rep, in names, caller, inst, "silicon.stack.unresolved_indirect_call");
-            put(inout rep.findings, "indirect call without a policy-listed target set\n");
-        } else {
-            let target_set = match graph.target_rows.try_get(row) {
-                Option::Some(target_set) => target_set,
-                Option::None => Site { caller: NONE32, symbol: 0, inst: 0 },
-            };
-            for j in 0..widen_u64(target_set.symbol) {
-                let target = u32_at(in graph.targets.as_slice(), target_set.inst +% j);
-                let id = graph.by_name(target);
-                if id != NONE64 {
-                    fn_edges.push(wrapping_shl_u64(caller_id, 32) | id);
-                } else if graph.bound(target) != NONE64 {
-                    bounded.push(wrapping_shl_u64(caller_id, 32) | widen_u64(target));
-                } else {
-                    set64(inout unbounded_here, caller_id, 1);
-                    finding(
-                        inout rep,
-                        in names,
-                        caller,
-                        inst,
-                        "silicon.stack.unknown_indirect_target",
-                    );
-                    put(inout rep.findings, "indirect target `");
-                    names.write(target, inout rep.findings);
-                    put(inout rep.findings, "` is neither defined nor bounded\n");
+        let inst = Option::Some(site.inst.unwrap_or(0));
+        match graph.target_row(caller) {
+            Option::None => {
+                set64(inout unbounded_here, caller_id, 1);
+                finding(
+                    inout rep,
+                    in names,
+                    caller,
+                    inst,
+                    "silicon.stack.unresolved_indirect_call",
+                );
+                put(inout rep.findings, "indirect call without a policy-listed target set\n");
+            },
+            Option::Some(target_set) => {
+                for j in 0..widen_u64(target_set.count) {
+                    let target = u32_at(in graph.targets.as_slice(), target_set.start +% j);
+                    if let Option::Some(id) = graph.by_name(target) {
+                        fn_edges.push(wrapping_shl_u64(caller_id, 32) | id);
+                    } else if graph.bound(target).is_some() {
+                        bounded.push(wrapping_shl_u64(caller_id, 32) | widen_u64(target));
+                    } else {
+                        set64(inout unbounded_here, caller_id, 1);
+                        finding(
+                            inout rep,
+                            in names,
+                            caller,
+                            inst,
+                            "silicon.stack.unknown_indirect_target",
+                        );
+                        put(inout rep.findings, "indirect target `");
+                        names.write(target, inout rep.findings);
+                        put(inout rep.findings, "` is neither defined nor bounded\n");
+                    }
                 }
-            }
+            },
         }
     }
     let (adj_start, adj) = adjacency(n, inout fn_edges);
@@ -720,7 +734,13 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
             for j in scc_start..scc_end {
                 set64(inout cyclic, widen_u64(u32_at(in members.as_slice(), j)), 1);
             }
-            finding(inout rep, in names, graph.name(first), NONE64, "silicon.stack.recursion");
+            finding(
+                inout rep,
+                in names,
+                graph.name(first),
+                Option::None,
+                "silicon.stack.recursion",
+            );
             put(inout rep.findings, "recursive call cycle among {");
             for j in scc_start..scc_end {
                 if j > scc_start {
@@ -766,10 +786,12 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
                     in bounded_start.as_slice(),
                     v +% 1,
                 ) {
-                    let succ_depth = graph.bound(u32_at(in bounded_syms.as_slice(), q));
-                    if pick.is_none() || succ_depth > deepest {
-                        deepest = succ_depth;
-                        pick = Option::Some(FIRST_BOUNDED_STEP +% q);
+                    let symbol = u32_at(in bounded_syms.as_slice(), q);
+                    if let Option::Some(succ_depth) = graph.bound(symbol) {
+                        if pick.is_none() || succ_depth > deepest {
+                            deepest = succ_depth;
+                            pick = Option::Some(FIRST_BOUNDED_STEP +% q);
+                        }
                     }
                 }
                 set_slot(inout depth, v, widen_u64(graph.function(v).frame) +% deepest);
@@ -784,26 +806,25 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
             Option::Some(p) => p,
             Option::None => Pair { key: NONE32, value: 0 },
         };
-        let id = graph.by_name(root.key);
         let path_start = wrapping_u32(rep.paths.len());
-        if id == NONE64 {
-            finding(inout rep, in names, root.key, NONE64, "silicon.stack.unknown_root");
-            put(inout rep.findings, "stack root is not a function of this program\n");
-            rep.roots.push(RootRow {
-                root: root.key,
-                budget: root.value,
-                worst: NONE64,
-                path_start,
-                path_count: 0,
-                within: false,
-            });
-            continue;
-        }
-        let worst = match slot_row(in depth, id) {
-            Option::Some(bytes) => bytes,
-            Option::None => NONE64,
+        let id = match graph.by_name(root.key) {
+            Option::Some(id) => id,
+            Option::None => {
+                finding(inout rep, in names, root.key, Option::None, "silicon.stack.unknown_root");
+                put(inout rep.findings, "stack root is not a function of this program\n");
+                rep.roots.push(RootRow {
+                    root: root.key,
+                    budget: root.value,
+                    worst: Option::None,
+                    path_start,
+                    path_count: 0,
+                    within: false,
+                });
+                continue;
+            },
         };
-        if worst != NONE64 {
+        let worst = slot_row(in depth, id);
+        if worst.is_some() {
             let mut step = Option::Some(id);
             while let Option::Some(cur) = step {
                 if cur >= FIRST_BOUNDED_STEP {
@@ -815,26 +836,37 @@ pub fn report(in output: ChunkSeq[u8], in names: Names, in graph: Graph) -> Repo
             }
         }
         let path_count = wrapping_u32(rep.paths.len()) -% path_start;
-        let within = worst != NONE64 && worst <= widen_u64(root.value);
-        if worst != NONE64 && !within {
-            finding(inout rep, in names, root.key, NONE64, "silicon.stack.budget_exceeded");
-            put(inout rep.findings, "worst-case stack ");
-            put_u64(inout rep.findings, worst);
-            put(inout rep.findings, " bytes exceeds @stack_limit(");
-            put_u64(inout rep.findings, widen_u64(root.value));
-            put(inout rep.findings, ") along ");
-            for j in 0..widen_u64(path_count) {
-                if j > 0 {
-                    put(inout rep.findings, " -> ");
-                }
-                names.write(
-                    u32_at(in rep.paths.as_slice(), widen_u64(path_start) +% j),
-                    inout rep.findings,
+        let within = match worst {
+            Option::Some(bytes) => bytes <= widen_u64(root.value),
+            Option::None => false,
+        };
+        if let Option::Some(bytes) = worst {
+            if !within {
+                finding(
+                    inout rep,
+                    in names,
+                    root.key,
+                    Option::None,
+                    "silicon.stack.budget_exceeded",
                 );
+                put(inout rep.findings, "worst-case stack ");
+                put_u64(inout rep.findings, bytes);
+                put(inout rep.findings, " bytes exceeds @stack_limit(");
+                put_u64(inout rep.findings, widen_u64(root.value));
+                put(inout rep.findings, ") along ");
+                for j in 0..widen_u64(path_count) {
+                    if j > 0 {
+                        put(inout rep.findings, " -> ");
+                    }
+                    names.write(
+                        u32_at(in rep.paths.as_slice(), widen_u64(path_start) +% j),
+                        inout rep.findings,
+                    );
+                }
+                rep.findings.push(10);
             }
-            rep.findings.push(10);
-        } else if worst == NONE64 {
-            finding(inout rep, in names, root.key, NONE64, "silicon.stack.budget_exceeded");
+        } else {
+            finding(inout rep, in names, root.key, Option::None, "silicon.stack.budget_exceeded");
             put(
                 inout rep.findings,
                 "worst-case stack depth is unbounded (recursion or unresolved call reachable)\n",
@@ -918,16 +950,16 @@ fn ebpf_rules(
             Option::None => RootRow {
                 root: NONE32,
                 budget: 0,
-                worst: NONE64,
+                worst: Option::None,
                 path_start: 0,
                 path_count: 0,
                 within: false,
             },
         };
-        let root_index = graph.first_named(root.root);
-        if root_index == NONE64 {
-            continue;
-        }
+        let root_index = match graph.first_named(root.root) {
+            Option::Some(index) => index,
+            Option::None => continue,
+        };
         let root_id = widen_u64(graph.function(root_index).id);
         // 0 ok (bytes), 1 exceeded, 2 too deep, 3 recursion, 4 indirect
         let mut status: u64 = 0;
@@ -1025,22 +1057,23 @@ fn ebpf_rules(
             }
         }
         if status == 0 {
-            if root.worst != bytes {
-                finding(inout rep, in names, root.root, NONE64, "stack.analyzers_disagree");
+            if root.worst != Option::Some(bytes) {
+                finding(inout rep, in names, root.root, Option::None, "stack.analyzers_disagree");
                 put(inout rep.findings, "the shared analysis gives ");
-                if root.worst == NONE64 {
-                    put(inout rep.findings, "None");
-                } else {
-                    put(inout rep.findings, "Some(");
-                    put_u64(inout rep.findings, root.worst);
-                    put(inout rep.findings, ")");
+                match root.worst {
+                    Option::Some(worst) => {
+                        put(inout rep.findings, "Some(");
+                        put_u64(inout rep.findings, worst);
+                        put(inout rep.findings, ")");
+                    },
+                    Option::None => put(inout rep.findings, "None"),
                 }
                 put(inout rep.findings, " bytes but the eBPF analysis gives ");
                 put_u64(inout rep.findings, bytes);
                 rep.findings.push(10);
             }
         } else {
-            finding(inout rep, in names, root.root, NONE64, "ebpf.stack.kernel_limit");
+            finding(inout rep, in names, root.root, Option::None, "ebpf.stack.kernel_limit");
             if status == 1 {
                 put_u64(inout rep.findings, bytes);
                 put(inout rep.findings, " bytes exceed the kernel's 512 byte limit along ");
@@ -1077,39 +1110,39 @@ pub fn validate(inout output: ChunkSeq[u8], in names: Names, in graph: Graph) ->
         }
     }
     let n = graph.fns.len();
-    let mut bad = NONE64;
+    let mut bad: Option[u64] = Option::None;
     for i in 0..graph.calls.len() {
         let fn_id = u64_at(in graph.calls.as_slice(), i);
         if fn_id >= n {
-            bad = fn_id;
+            bad = Option::Some(fn_id);
             break;
         }
     }
-    if bad == NONE64 {
+    if bad.is_none() {
         for i in 0..graph.indirect.len() {
             let fn_id = match graph.indirect.try_get(i) {
                 Option::Some(site) => widen_u64(site.caller),
                 Option::None => 0,
             };
             if fn_id >= n {
-                bad = fn_id;
+                bad = Option::Some(fn_id);
                 break;
             }
         }
     }
-    if bad == NONE64 {
+    if bad.is_none() {
         for i in 0..graph.external.len() {
             let fn_id = match graph.external.try_get(i) {
                 Option::Some(site) => widen_u64(site.caller),
                 Option::None => 0,
             };
             if fn_id >= n {
-                bad = fn_id;
+                bad = Option::Some(fn_id);
                 break;
             }
         }
     }
-    if bad != NONE64 {
+    if let Option::Some(bad) = bad {
         put(inout output, "error: stack graph names unknown function id ");
         put_u64(inout output, bad);
         output.push(10);
@@ -1131,7 +1164,7 @@ pub fn write_report(inout output: ChunkSeq[u8], in names: Names, in graph: Graph
             Option::None => RootRow {
                 root: NONE32,
                 budget: 0,
-                worst: NONE64,
+                worst: Option::None,
                 path_start: 0,
                 path_count: 0,
                 within: false,
@@ -1142,10 +1175,9 @@ pub fn write_report(inout output: ChunkSeq[u8], in names: Names, in graph: Graph
         put(inout output, " budget ");
         put_u64(inout output, widen_u64(root_row.budget));
         put(inout output, " worst ");
-        if root_row.worst == NONE64 {
-            put(inout output, "-");
-        } else {
-            put_u64(inout output, root_row.worst);
+        match root_row.worst {
+            Option::Some(worst) => put_u64(inout output, worst),
+            Option::None => put(inout output, "-"),
         }
         if root_row.within {
             put(inout output, " within 1 path ");
@@ -1171,7 +1203,7 @@ pub fn write_report(inout output: ChunkSeq[u8], in names: Names, in graph: Graph
             Option::None => RootRow {
                 root: NONE32,
                 budget: 0,
-                worst: NONE64,
+                worst: Option::None,
                 path_start: 0,
                 path_count: 0,
                 within: false,
@@ -1184,11 +1216,11 @@ pub fn write_report(inout output: ChunkSeq[u8], in names: Names, in graph: Graph
         put(inout output, "stack ");
         names.write(root_row.root, inout output);
         put(inout output, ": worst case ");
-        if root_row.worst == NONE64 {
-            put(inout output, "unbounded");
-        } else {
-            put_u64(inout output, root_row.worst);
+        if let Option::Some(worst) = root_row.worst {
+            put_u64(inout output, worst);
             put(inout output, " bytes");
+        } else {
+            put(inout output, "unbounded");
         }
         put(inout output, " of ");
         put_u64(inout output, widen_u64(root_row.budget));
@@ -1264,7 +1296,7 @@ pub fn report_words(inout output: ChunkSeq[u64], in names: Names, in graph: Grap
             Option::None => RootRow {
                 root: NONE32,
                 budget: 0,
-                worst: NONE64,
+                worst: Option::None,
                 path_start: 0,
                 path_count: 0,
                 within: false,
@@ -1272,11 +1304,7 @@ pub fn report_words(inout output: ChunkSeq[u64], in names: Names, in graph: Grap
         };
         put_name(inout output, in names, root_row.root);
         output.push(widen_u64(root_row.budget));
-        if root_row.worst == NONE64 {
-            output.push(0);
-        } else {
-            output.push(root_row.worst +% 1);
-        }
+        output.push(wire_word(root_row.worst));
         if root_row.within {
             output.push(1);
         } else {
@@ -1298,7 +1326,7 @@ pub fn report_words(inout output: ChunkSeq[u64], in names: Names, in graph: Grap
             Option::Some(finding_row) => finding_row,
             Option::None => FindingRow {
                 function: NONE32,
-                inst: NONE64,
+                inst: Option::None,
                 line_at: 0,
                 rule_at: 0,
                 message_at: 0,
@@ -1310,11 +1338,7 @@ pub fn report_words(inout output: ChunkSeq[u64], in names: Names, in graph: Grap
             Option::None => rep.findings.len() -% 1,
         };
         put_name(inout output, in names, finding_row.function);
-        if finding_row.inst == NONE64 {
-            output.push(0);
-        } else {
-            output.push(finding_row.inst +% 1);
-        }
+        output.push(wire_word(finding_row.inst));
         // The rule ends two bytes before the message (`: `).
         put_bytes(
             inout output,

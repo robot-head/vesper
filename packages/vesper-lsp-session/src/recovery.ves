@@ -12,15 +12,28 @@ use self::lens::put_word;
 use self::publish::{LENS_MAX_DIAGNOSTICS, MAX_DIAGNOSTICS};
 
 const WORD_BYTES: u64 = 8;
-pub const NONE64: u64 = 18446744073709551615;
 const NEWLINE: u8 = 10;
 const TAB: u8 = 9;
 pub const ZERO_DIGIT: u8 = 48;
 pub const NINE_DIGIT: u8 = 57;
 const DECIMAL: u64 = 10;
-pub const NO_LIMIT_OVERRIDE: u64 = 0;
+// A limit override of 0 keeps the parser's own limit.
+pub const DEFAULT_LIMIT: u64 = 0;
 const BYTE_MASK: u64 = 255;
 const BYTE_BITS: u32 = 8;
+
+// The editor tables write a missing value as the all-ones word.
+@allow(adhoc_sentinel_protocol, reason = "the editor tables' wire word for no value")
+const ABSENT_ROW_WORD: u64 = 18446744073709551615;
+
+@allow(adhoc_sentinel_protocol, reason = "decodes the editor tables' wire word")
+pub fn optional_row_word(word: u64) -> Option[u64] {
+    if word == ABSENT_ROW_WORD {
+        Option::None
+    } else {
+        Option::Some(word)
+    }
+}
 
 // The tables' header: the status word (0 when the recovery parse produced
 // them), the counts of declarations and sites, then the tree report's counts
@@ -50,7 +63,7 @@ pub const SITE_OWNER: u64 = 3;
 const PROJECTION_WORDS: u64 = 2;
 // A diagnostic span in the repair input: start and end.
 pub const SPAN_WORDS: u64 = 2;
-const SITE_ROOT_ABSENT_WORDS: u64 = 1;
+const BARE_SITE_ROOT_WORDS: u64 = 1;
 const SITE_ROOT_HEAD_WORDS: u64 = 3;
 
 // A declaration's columns in the tables: kind, name span, span, header, body
@@ -242,10 +255,10 @@ fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] 
         put_word(inout input, word_at(in rows.as_slice(), at +% SITE_START));
         put_word(inout input, word_at(in rows.as_slice(), at +% SITE_END));
         let root = word_at(in rows.as_slice(), at +% SITE_HEAD_WORDS);
-        if root == NONE64 {
-            at = at +% (SITE_HEAD_WORDS +% SITE_ROOT_ABSENT_WORDS);
+        if let Option::Some(count) = optional_row_word(root) {
+            at = at +% ((SITE_HEAD_WORDS +% SITE_ROOT_HEAD_WORDS) +% (count *% PROJECTION_WORDS));
         } else {
-            at = at +% ((SITE_HEAD_WORDS +% SITE_ROOT_HEAD_WORDS) +% (root *% PROJECTION_WORDS));
+            at = at +% (SITE_HEAD_WORDS +% BARE_SITE_ROOT_WORDS);
         }
     }
     put_word(inout input, diagnostics);
@@ -354,7 +367,7 @@ fn region_row(
 // the source has no repaired view. Preserve an explicit refusal from the
 // repair pass separately from a missing or malformed answer.
 pub fn repaired_view(in source: Str, inout reason: ChunkSeq[u8]) -> Option[Repaired] {
-    let rows = parse_editor_tables(in source, NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    let rows = parse_editor_tables(in source, DEFAULT_LIMIT, DEFAULT_LIMIT);
     let input = repair_input(in source, in rows)?;
     let dump = lens_repair_bytes(in input.as_slice());
     let bytes = dump.as_slice();

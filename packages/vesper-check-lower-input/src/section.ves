@@ -73,7 +73,8 @@ use @vesper/check-diagnostics::profiles::uses_vector_syntax;
 use @vesper/place-ir-lower::ast::call_arg_mode_word;
 use self::intrinsics::intrinsic_class;
 
-const NONE64: u64 = 18446744073709551615;
+@allow(adhoc_sentinel_protocol, reason = "the wire word for an absent node")
+const NO_NODE: u64 = 18446744073709551615;
 const NONE32: u32 = 4294967295;
 
 // Expression kinds of the section (`X_*` of ir_lower_words.rs).
@@ -319,16 +320,36 @@ pub fn mark_known(inout f.{known}: Facts) {
     let _ok = f.known.try_set(last, true);
 }
 
-// The index of the facts at `start..end` (the last added), or NONE64.
-fn fact_at(in f: Facts, start: u64, end: u64) -> u64 {
+// The index of the facts at `start..end` (the last added).
+fn fact_at(in f: Facts, start: u64, end: u64) -> Option[u64] {
     let n = f.starts.len();
     for k in 0..n {
         let i = (n -% 1) -% k;
         if u64_or(in f.starts.as_slice(), i) == start && u64_or(in f.ends.as_slice(), i) == end {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
+}
+
+// `fact_at`, when the facts there are exact moves or are not, as asked.
+fn fact_with(in f: Facts, start: u64, end: u64, exact: bool) -> Option[u64] {
+    let at = fact_at(in f, start, end)?;
+    if fact_exact(in f, at) == exact {
+        Option::Some(at)
+    } else {
+        Option::None
+    }
+}
+
+// The inexact facts of a handler that carry its outgoing effects.
+fn handler_fact(in f: Facts, start: u64, end: u64) -> Option[u64] {
+    let at = fact_with(in f, start, end, false)?;
+    if u32_or(in f.rows.as_slice(), at) == NONE32 {
+        Option::None
+    } else {
+        Option::Some(at)
+    }
 }
 
 fn u64_or(in s: Slice[u64], i: u64) -> u64 {
@@ -884,9 +905,10 @@ fn pattern_with_buffers(
     add_pattern(inout lw, in w)
 }
 
+@allow(adhoc_sentinel_protocol, reason = "the wire word for an absent node")
 fn opt_expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
     if x == none() {
-        NONE64
+        NO_NODE
     } else {
         expr(inout lw, inout ctx, in a, x, shift)
     }
@@ -1259,12 +1281,11 @@ fn closure(
     w.push(body);
     let start = widen_u64(n.start +% shift);
     let end = widen_u64(n.end +% shift);
-    let at = fact_at(in lw.facts, start, end);
-    if at == NONE64 || !fact_exact(in lw.facts, at) {
+    let Option::Some(at) = fact_with(in lw.facts, start, end, true) else {
         lw.foreign = true;
         w.push(0);
         return;
-    }
+    };
     let count = u64_or(in lw.facts.counts.as_slice(), at);
     let first = u64_or(in lw.facts.firsts.as_slice(), at);
     w.push(count);
@@ -1426,8 +1447,8 @@ fn handler_with_buffers(
     inout pats: ChunkSeq[u64],
 ) {
     let has_state = n.b != none();
-    let mut state_pattern = NONE64;
-    let mut state_expr = NONE64;
+    let mut state_pattern = NO_NODE;
+    let mut state_expr = NO_NODE;
     if has_state {
         state_pattern = pattern(inout lw, inout ctx, in a, n.b, shift);
         state_expr = expr(inout lw, inout ctx, in a, n.c, shift);
@@ -1465,18 +1486,13 @@ fn handler_with_buffers(
     w.extend(in clauses.as_slice());
     let start = widen_u64(n.start +% shift);
     let end = widen_u64(n.end +% shift);
-    let at = fact_at(in lw.facts, start, end);
-    let row = if at == NONE64 {
-        NONE32
-    } else {
-        u32_or(in lw.facts.rows.as_slice(), at)
-    };
-    if at == NONE64 || fact_exact(in lw.facts, at) || row == NONE32 {
+    let Option::Some(at) = handler_fact(in lw.facts, start, end) else {
         lw.foreign = true;
         w.push(0);
         w.push(0);
         return;
-    }
+    };
+    let row = u32_or(in lw.facts.rows.as_slice(), at);
     let first = u64_or(in lw.facts.firsts.as_slice(), at);
     let count = u64_or(in lw.facts.counts.as_slice(), at);
     let outgoing = ctx.types.node(row).r2;
@@ -1588,7 +1604,7 @@ fn fn_words_with_buffers(
 ) {
     let n = fn_node(in a, x.node);
     let body = if n.body == none() {
-        NONE64
+        NO_NODE
     } else {
         lw.bodies = lw.bodies +% 1;
         expr(inout lw, inout ctx, in a, n.body, shift)
@@ -1770,7 +1786,7 @@ fn const_words(
         return;
     };
     let body = if c.initializer == none() {
-        NONE64
+        NO_NODE
     } else {
         lw.bodies = lw.bodies +% 1;
         expr(inout lw, inout ctx, in a, c.initializer, shift)
