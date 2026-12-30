@@ -120,15 +120,26 @@ fn packed(in p: Paint) -> u64 {
         | wrapping_shl_u64(p.a, ALPHA_SHIFT)
 }
 
+// Seed one cache line, then double the initialized span on each copy.
+// Short interior spans keep the straight pair loop.
+const SEED_BYTES: u64 = 64;
+
 fn solid(inout data: ChunkSeq[u8], start: u64, end: u64, pixel: u64) {
     let pair = pixel | wrapping_shl_u64(pixel, PIXEL_BITS);
     let mut at = start;
-    while (at +% PAIR_BYTES) <= end {
+    let stop = min_u64(start +% SEED_BYTES, end);
+    while (at +% PAIR_BYTES) <= stop {
         let written = data.try_write_u64_le(at, pair);
         at = at +% PAIR_BYTES;
     }
-    if at < end {
+    if at < stop {
         let written = data.try_write_u32_le(at, wrapping_u32(pixel));
+    }
+    at = stop;
+    while at < end {
+        let len = min_u64(at -% start, end -% at);
+        data.try_copy_within(start, start +% len, at);
+        at = at +% len;
     }
 }
 
@@ -159,8 +170,8 @@ pub fn stretch(
     let row = patch.width *% BYTES_PER_PIXEL;
     let column = left *% BYTES_PER_PIXEL;
     let bytes = patch.data.as_slice();
-    for y in 0..patch.height {
-        let src = y *% row;
+    for y in patch.first..patch.limit {
+        let src = (y -% patch.first) *% row;
         let dest_y = if y > top {
             y +% dy
         } else if y == top && top < pm.first {
@@ -600,6 +611,130 @@ fn vertical_row(in sc: ScanScratch, next: u64, stop: i32, super_left: i32) -> bo
     true
 }
 
+// A narrow glyph can keep six crossings per sub-row in one word.
+// Each ten-bit field has one guard bit, eight bits of position (one
+// based), and a winding bit. Zero is an unused field.
+const CROSSING_BITS: u32 = 10;
+const WIND_BITS: u32 = 1;
+const CROSSING_PAIR_BITS: u32 = 20;
+const LAST_CROSSING_SHIFT: u32 = 50;
+const CROSSING_GUARD: u32 = 9;
+const POSITION_MASK: u64 = 255;
+const POSITION_LIMIT: u64 = POSITION_MASK -% 1;
+// A one in the low bit and the guard bit of each field, respectively.
+const CROSSING_ONES: u64 = 0x4010040100401;
+const CROSSING_GUARDS: u64 = 0x802008020080200;
+// Cap scratch storage at four KiB even for tall, thin paths.
+const MAX_PACKED_SUBROWS: i32 = 512;
+
+fn packed_samples(
+    in e: Edges,
+    first: i32,
+    end: i32,
+    left: i32,
+    width: u64,
+    even_odd: bool,
+    inout lines: ChunkSeq[u64],
+) -> bool {
+    if end <= first || sub(end, first) > MAX_PACKED_SUBROWS || width > POSITION_LIMIT {
+        return false;
+    }
+    lines.clear();
+    lines.resize(widen(sub(end, first)), 0);
+    for i in 0..e.first.len() {
+        let top = at_i32(in e.first, i);
+        let last = at_i32(in e.last, i);
+        let stop = add(last, 1);
+        let next = at_i32(in e.succ, i);
+        if next != NO_EDGE && at_i32(in e.first, widen(next)) != stop {
+            return false;
+        }
+        let start = max32(top, first);
+        let finish = min32(stop, end);
+        if start >= finish {
+            continue;
+        }
+        let dx = at_i32(in e.dx, i);
+        let mut x = add(at_i32(in e.x, i), mul(dx, sub(start, top)));
+        let sign: u64 = if at_i32(in e.wind, i) > 0 { 1 } else { 0 };
+        for j in widen(sub(start, first))..widen(sub(finish, first)) {
+            let px = widen(sub(fdot16_round_to_i32(x), left));
+            let old = at_u64(in lines, j);
+            if px > width || wrapping_shr_u64(old, LAST_CROSSING_SHIFT) != 0 {
+                return false;
+            }
+            let key = wrapping_shl_u64(px +% 1, WIND_BITS) | sign;
+            // The guard bit prevents a borrow between fields. Insert
+            // before the first smaller crossing, shifting the rest.
+            let ge = (old | CROSSING_GUARDS) -% key *% CROSSING_ONES;
+            let lt = CROSSING_GUARDS ^ (ge & CROSSING_GUARDS);
+            let slot = wrapping_shr_u64(lt & (0 -% lt), CROSSING_GUARD);
+            let keep = old & (slot -% 1);
+            lines.try_set(j, keep | (key *% slot) | wrapping_shl_u64(old ^ keep, CROSSING_BITS));
+            x = add(x, dx);
+        }
+    }
+    // The ordinary edge walker handles overlaps, coincident seams
+    // and unpaired crossings. Decide before changing any pixels.
+    for line in lines.as_slice() {
+        let mut row = line;
+        while row != 0 {
+            let rest = wrapping_shr_u64(row, CROSSING_BITS);
+            let x = wrapping_shr_u64(rest, WIND_BITS) & POSITION_MASK;
+            if x == 0 || !even_odd && ((row ^ rest) & 1) == 0 {
+                return false;
+            }
+            row = wrapping_shr_u64(row, CROSSING_PAIR_BITS);
+            if x == (wrapping_shr_u64(row, WIND_BITS) & POSITION_MASK) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn blit_packed(
+    inout pm.{data, first, limit, width, win_h, win_w, win_x, win_y}: Pixmap,
+    inout r: Rows,
+    in p: Paint,
+    in lines: ChunkSeq[u64],
+    first: i32,
+    left: i32,
+) {
+    let mut i: u64 = 0;
+    // Identical crossings on all four samples can share one full row.
+    // A row stores rightmost pairs first. Coverage differences add in
+    // either order and use exactly the same rounding as the edge walk.
+    while i < lines.len() {
+        let y = add(first, wrapping_i32(i));
+        let mut row = at_u64(in lines, i);
+        let full = (y & SUPER_MASK) == 0
+            && i +% widen(SUPER_SCALE) <= lines.len()
+            && row == at_u64(in lines, i +% 1)
+            && row == at_u64(in lines, i +% 2)
+            && row == at_u64(in lines, i +% 3);
+        while row != 0 {
+            let right = wrapping_shr_u64(row, WIND_BITS) & POSITION_MASK;
+            let start = wrapping_shr_u64(row, CROSSING_BITS +% WIND_BITS) & POSITION_MASK;
+            if right > start {
+                blit_super(
+                    inout pm,
+                    inout r,
+                    in p,
+                    left,
+                    add(left, wrapping_i32(start -% 1)),
+                    y,
+                    wrapping_i32(right -% start),
+                    full,
+                );
+            }
+            row = wrapping_shr_u64(row, CROSSING_PAIR_BITS);
+        }
+        i = i +% if full { widen(SUPER_SCALE) } else { 1 };
+    }
+    flush_row(inout pm, inout r, in p);
+}
+
 // Fills `path` (device space) with `paint` inside the pixmap window.
 fn fill_clip_with(
     inout pm.{data, first, limit, width, win_h, win_w, win_x, win_y}: Pixmap,
@@ -666,6 +801,55 @@ fn fill_clip_with(
     if count < 2 {
         return;
     }
+    let sect_left = max32(il, 0);
+    let super_left = shl(sect_left, shift);
+    let right_clip = shl(clip_w, shift);
+    let mut start_y = shl(max32(it, 0), shift);
+    let mut stop_y = shl(min32(ib, clip_h), shift);
+    // Start on the first resident scanline. The edge walker advances
+    // each active segment to this y before its first coverage sample.
+    if pm.first > pm.win_y {
+        start_y = max32(start_y, shl(wrapping_i32(pm.first -% pm.win_y), shift));
+    }
+    if pm.limit < pm.win_y +% pm.win_h {
+        stop_y = min32(stop_y, shl(wrapping_i32(pm.limit -% pm.win_y), shift));
+    }
+    sc.alpha.clear();
+    let mut rows = Rows {
+        alpha: ChunkSeq::new[u64](),
+        left: sect_left,
+        iy: 0,
+        dirty_from: 0,
+        dirty_to: 0,
+        gap_start: 0,
+        gap_end: 0,
+        started: false,
+        deltas: true,
+    };
+    swap(inout sc.alpha, inout rows.alpha);
+    if aa {
+        rows.alpha.resize(widen(sub(min32(ir, clip_w), sect_left)) +% 1, 0);
+        rows.gap_end = rows.alpha.len();
+        rows.dirty_from = rows.alpha.len() +% 1;
+    }
+    // For narrow paths bin edges by sub-row directly, avoiding a sort
+    // and a traversal of the active list on each scanline. Reuse that
+    // list's scratch until a path needs the general winding rule.
+    if aa
+        && packed_samples(
+            in sc.edges,
+            start_y,
+            stop_y,
+            super_left,
+            widen(shl(sub(min32(ir, clip_w), sect_left), shift)),
+            even_odd,
+            inout sc.act,
+        )
+    {
+        blit_packed(inout pm, inout rows, in p, in sc.act, start_y, super_left);
+        swap(inout sc.alpha, inout rows.alpha);
+        return;
+    }
     // Edges that start a path segment (not a curve continuation), ordered
     // by first scanline then x; ties keep the build order.
     sc.order.clear();
@@ -689,29 +873,6 @@ fn fill_clip_with(
             }
         }
         i = i +% 1;
-    }
-    let sect_left = max32(il, 0);
-    let super_left = shl(sect_left, shift);
-    let right_clip = shl(clip_w, shift);
-    let mut start_y = shl(max32(it, 0), shift);
-    let mut stop_y = shl(min32(ib, clip_h), shift);
-    sc.alpha.clear();
-    let mut rows = Rows {
-        alpha: ChunkSeq::new[u64](),
-        left: sect_left,
-        iy: 0,
-        dirty_from: 0,
-        dirty_to: 0,
-        gap_start: 0,
-        gap_end: 0,
-        started: false,
-        deltas: true,
-    };
-    swap(inout sc.alpha, inout rows.alpha);
-    if aa {
-        rows.alpha.resize(widen(sub(min32(ir, clip_w), sect_left)) +% 1, 0);
-        rows.gap_end = rows.alpha.len();
-        rows.dirty_from = rows.alpha.len() +% 1;
     }
     sc.act.clear();
     sc.actx.clear();
