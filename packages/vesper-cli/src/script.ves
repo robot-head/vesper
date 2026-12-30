@@ -22,6 +22,7 @@ use @vesper/cli-platform::native_effect;
 use @vesper/driver::{
     Args,
     Options,
+    ScriptTier,
     any_script_flag,
     args_count,
     args_new,
@@ -34,9 +35,6 @@ use @vesper/driver::{
     parsed_ok,
     parsed_script_help,
     script_launch,
-    script_tier_aot,
-    script_tier_none,
-    script_tier_sandbox,
     slot_input,
 };
 use @vesper/driver-front::{
@@ -394,7 +392,7 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], NativePro
         && path_is_script(in name);
     if direct || direct_tier {
         let mut script_path = ChunkSeq::new[u8]();
-        let mut tier = script_tier_none();
+        let mut tier: Option[ScriptTier] = Option::None;
         let mut trailing = trailing_after(in args, 0);
         if direct {
             script_path.extend(in name);
@@ -408,7 +406,7 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], NativePro
                 return Launched::LaunchStatus(wrapping_u64(error(in TIER_PATH.as_bytes())));
             }
             if !agent_mode() {
-                tier = direct_tier_of(in name);
+                tier = Option::Some(direct_tier_of(in name));
             }
         }
         return run_script(
@@ -461,8 +459,8 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], NativePro
         return Launched::LaunchNone;
     }
     let mut tier = o.script_tier;
-    if cli_jit && tier == script_tier_none() {
-        tier = script_tier_jit_value();
+    if cli_jit && tier.is_none() {
+        tier = Option::Some(ScriptTier::TierJit);
     }
     let trailing = trailing_after(in args, dashdash_at(in args));
     let grants = grants_of(in args);
@@ -548,18 +546,14 @@ fn grants_of(in args: Args) -> ChunkSeq[u8] {
     all
 }
 
-fn script_tier_jit_value() -> u64 {
-    @vesper/driver::script_tier_jit()
-}
-
-fn direct_tier_of(in name: Slice[u8]) -> u64 {
+fn direct_tier_of(in name: Slice[u8]) -> ScriptTier {
     if eq(in name, in TIER_AOT) {
-        return script_tier_aot();
+        return ScriptTier::TierAot;
     }
     if eq(in name, in TIER_JIT) {
-        return script_tier_jit_value();
+        return ScriptTier::TierJit;
     }
-    script_tier_sandbox()
+    ScriptTier::TierSandbox
 }
 
 // The `error_word` of reading `path`, or 0 when it reads.
@@ -591,11 +585,11 @@ fn io_failed(in path: Slice[u8], word: u64) -> Launched eff [Ffi[StdFs]] {
     Launched::LaunchStatus(wrapping_u64(error(in message.as_slice())))
 }
 
-// The script at `path` on tier `tier` (`script_tier_*`); `grants` is whether
+// The script at `path` on tier `tier`, when a flag named one; `grants` is whether
 // a sandbox grant or `--fuel` was given.
 fn run_script(
     in path: Slice[u8],
-    tier: u64,
+    tier: Option[ScriptTier],
     grants: bool,
     cli_ceiling: bool,
     in ceiling_text: Slice[u8],
@@ -664,17 +658,17 @@ fn run_script(
     let used = std_use(in bytes.as_slice());
     let std_script = used.cli || used.env || used.fs || used.io || used.process || used.script;
     let mut resolved = tier;
-    if resolved == script_tier_none() {
+    if resolved.is_none() {
         if agent_mode() {
-            resolved = script_tier_sandbox();
+            resolved = Option::Some(ScriptTier::TierSandbox);
         } else {
             resolved = front.tier;
         }
     }
-    if resolved != script_tier_sandbox() && grants {
+    if resolved != Option::Some(ScriptTier::TierSandbox) && grants {
         return Launched::LaunchStatus(wrapping_u64(error(in GRANTS_NEED_SANDBOX.as_bytes())));
     }
-    if resolved == script_tier_sandbox() && std_script {
+    if resolved == Option::Some(ScriptTier::TierSandbox) && std_script {
         return Launched::LaunchDeclined;
     }
     if front.explicit && cli_ceiling {
@@ -697,7 +691,7 @@ fn run_script(
         message.extend(in front.edition.as_slice());
         return io_text_failed(in path, in message.as_slice());
     }
-    if resolved == script_tier_sandbox() {
+    if resolved == Option::Some(ScriptTier::TierSandbox) {
         // Built to a component and run by the Wasmtime host. A fence's own
         // dependencies and ceiling names (checked against the sandbox's) and
         // anything an effect lowering could change are
@@ -726,7 +720,7 @@ fn run_script(
         // before creating a scratch package or attempting to run code.
         if used.other
             || (cli_ceiling && !front.explicit)
-            || (resolved != script_tier_none() && resolved != script_tier_aot())
+            || (resolved.is_some() && resolved != Option::Some(ScriptTier::TierAot))
         {
             return Launched::LaunchDeclined;
         }
@@ -1157,7 +1151,7 @@ fn resolve_embed(in path: Slice[u8]) -> Launched eff [Ffi[StdFs], Ffi[StdEnv]] {
     }
     if may_have_script_syntax(in bytes.as_slice())
         || front.std_count != 0
-        || front.tier == script_tier_sandbox()
+        || front.tier == Option::Some(ScriptTier::TierSandbox)
         || !rows_fit(in bytes.as_slice(), in front)
     {
         return Launched::LaunchDeclined;
