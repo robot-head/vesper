@@ -12,8 +12,12 @@ _CONTEXT = "VESPER_LOOM_BUILD_CONTEXT"
 _SCHEMA_ERROR = "E0115"
 _AUTHORITY_ERROR = "E0700"
 _SERVICE_RESULT = 42
-# A target `lint` accepts.
-_LINT_TARGET = "x86_64-unknown-linux-gnu"
+# A function whose effect row `lint --fix` empties.
+_UNUSED_GRANT = """
+pub fn unused_grant() -> u64 %s{
+    1
+}
+"""
 # A unit test appended to the consumer, over the same result.
 _SERVICE_TEST = """
 test {
@@ -340,16 +344,23 @@ def _integration(ctx: TaskContext, root: str, scratch: str, runner, compiler: st
     linted = capture(ctx, compiler, ["lint", consumer], root, env)
     _require(ctx, "src/lib.ves" in linted and "$generated" not in linted, "lint of the package printed " + linted)
     _require(ctx, not fs.exists(consumer + "/src/gen"), "generation wrote into authored source")
+    # A repair rechecks the authored files against the generated modules.
+    fs.write(source, original + _UNUSED_GRANT % "eff [Alloc] ")
+    capture(ctx, compiler, ["lint", consumer, "--fix"], root, env)
+    repaired = fs.read_to_string(source)
+    _require(ctx, "eff [Alloc]" not in repaired and "unused_grant" in repaired, "lint --fix of the package left " + repaired)
+    _require(ctx, not fs.exists(consumer + "/src/gen"), "lint --fix wrote a generated module")
+    fs.write(source, original)
 
     # The exact same trees have to pass the new grants on cache hits.
     fs.write(path, manifest.replace('emits_effects = ["Alloc"]', "emits_effects = []", 1))
     _reject(ctx, compiler, root, consumer, env, "generated heap growth", _AUTHORITY_ERROR)
-    for verb in ["run", "test", "lint"]:
-        granted = command(ctx, compiler, [verb, consumer], root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
-        _require(ctx, not granted.status.success and "E0700" in granted.stderr, verb + " ignored the step grant\n" + granted.stderr)
+    for verb in [["run"], ["test"], ["lint"], ["lint", "--fix"]]:
+        granted = command(ctx, compiler, verb + [consumer], root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+        _require(ctx, not granted.status.success and "E0700" in granted.stderr, " ".join(verb) + " ignored the step grant\n" + granted.stderr)
     # A `lint` that cannot read generated modules starts no step, so the step
     # grant is not what refuses it.
-    for arguments in [["--config"], [consumer], ["--fix", "--target", _LINT_TARGET]]:
+    for arguments in [["--config"], [consumer], ["--semver-safe"]]:
         unread = command(ctx, compiler, ["lint", consumer] + arguments, root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
         _require(ctx, not unread.status.success and "E0700" not in unread.stderr, "lint " + " ".join(arguments) + " ran the steps\n" + unread.stderr)
     refused = scratch + "/refused"

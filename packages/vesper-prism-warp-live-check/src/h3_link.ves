@@ -341,15 +341,18 @@ pub fn deliver_fin(
     n > 0 && warp_receive(inout to, in wire[0..n]) == Result::Ok(())
 }
 
-// A new stream of the raw client, or a number no stream has.
-pub fn open_stream(inout t: WarpTransport, uni: bool) -> u64 {
-    match warp_open(inout t, uni) {
-        Result::Ok(id) => id,
-        Result::Err(_) => NO_STREAM,
-    }
+// A check that cannot open or write one of its streams fails as a whole.
+pub fn stream_failed() -> u64 eff [Fail[WarpError]] {
+    Fail::raise(WarpError::StreamBounds)
 }
 
-pub const NO_STREAM: u64 = 18446744073709551615;
+// A new stream of the raw client.
+pub fn open_stream(inout t: WarpTransport, uni: bool) -> u64 eff [Fail[WarpError]] {
+    match warp_open(inout t, uni) {
+        Result::Ok(id) => id,
+        Result::Err(_) => stream_failed(),
+    }
+}
 
 pub fn write(inout r.{raw, sd.io, wire}: RawClient, id: u64, in data: Slice[u8]) -> bool {
     deliver(inout r.raw, inout r.sd.io, inout r.wire, id, in data)
@@ -360,12 +363,13 @@ pub fn finish(inout r.{raw, sd.io, wire}: RawClient, id: u64) -> bool {
 }
 
 // Open a unidirectional or request stream carrying `data`.
-pub fn open_with(inout r.{raw, sd.io, wire}: RawClient, uni: bool, in data: Slice[u8]) -> u64 {
+pub fn open_with(inout r.{raw, sd.io, wire}: RawClient, uni: bool, in data: Slice[u8]) -> u64
+    eff [Fail[WarpError]] {
     let id = open_stream(inout r.raw, uni);
-    if id != NO_STREAM && write(inout r, id, in data) {
+    if write(inout r, id, in data) {
         id
     } else {
-        NO_STREAM
+        stream_failed()
     }
 }
 
@@ -377,7 +381,7 @@ pub fn control_opening() -> ChunkSeq[u8] {
     bytes
 }
 
-pub fn open_control(inout r.{raw, sd.io, wire}: RawClient) -> u64 {
+pub fn open_control(inout r.{raw, sd.io, wire}: RawClient) -> u64 eff [Fail[WarpError]] {
     let bytes = control_opening();
     open_with(inout r, true, in bytes.as_slice())
 }
@@ -445,14 +449,15 @@ pub struct RawServer {
 pub fn raw_server(cfg: H3ConfigAbi) -> RawServer eff [Fail[WarpError]] {
     let full = params(STREAM_WINDOW, UNI_STREAMS);
     let client_io = transport(false, full, full, SLOTS);
+    let mut raw = transport(true, full, full, SLOTS);
+    let control = open_stream(inout raw, true);
     let mut r = RawServer {
-        raw: transport(true, full, full, SLOTS),
+        raw,
         cd: driver_new(sink client_io, cfg),
         c: client_core_new(cfg),
-        control: NO_STREAM,
+        control,
         wire: packet_buffer(PACKET),
     };
-    r.control = open_stream(inout r.raw, true);
     let bytes = control_opening();
     let _ = server_write(inout r, r.control, in bytes.as_slice());
     r

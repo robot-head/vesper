@@ -212,7 +212,6 @@ use self::region_signatures::{
 };
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED,
-    NO_REGION,
     POLICY_BAD_METADATA,
     POLICY_OK,
     PolicyFailure,
@@ -4957,11 +4956,8 @@ fn timer_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> Option[PolicySpan] {
     let call = sugar_operation_span(inout tc, e)?;
     let author = source_module(in tc.sugar, a.ex(f.body).s0)?;
     let mut at = cover_end(in tc.sugar.policies, call);
-    loop {
-        at = cover_before(in tc.sugar.policies, call, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in tc.sugar.policies, call, at) {
+        at = covering;
         let Option::Some(r) = tc.sugar.policies
             .regions
             .try_get(region_at(in tc.sugar.policies, at)) else {
@@ -7344,6 +7340,20 @@ fn literal_return(in tc: Tc, in a: Ast, h: Hd) -> u64 {
     }
 }
 
+// Whether the return clause of `h` answers with the handled body's value, so
+// that the body has the handler's own type: its literals take the kinds the
+// handler's context takes.
+fn returns_body(in tc: Tc, in a: Ast, h: Hd) -> bool {
+    if h.has_state {
+        return false;
+    }
+    let Option::Some(clause) = a.cls.try_get(h.return_clause) else {
+        return false;
+    };
+    clause.pattern_count > 0
+        && passes_binding(in a, u64_at(in a.xs, clause.pattern_start), clause.body)
+}
+
 // Gives the clauses of the handler `h` the integer kind `settled` that one of
 // them has. The others are literals, typed `open` so far, or typed values that
 // must agree. `bound`: the return clause passes on a binding, which takes the
@@ -9363,7 +9373,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 if region != NONE32 {
                     tc.region_boundary = RegionBoundary::Body;
                 }
-                let bt = check_owned_expr(inout tc, in a, h.body, goal);
+                let mut bt = check_owned_expr(inout tc, in a, h.body, goal);
+                if !unresolved(in tc.types, expected) && returns_body(in tc, in a, h) {
+                    constrain_literals(inout tc, in a, h.body, expected);
+                    let body = a.ex(h.body);
+                    let settled = span_ty(in tc, body.s0, body.s1);
+                    if settled != NONE32 {
+                        bt = settled;
+                    }
+                }
                 tc.region_boundary = outer_boundary;
                 tc.sugar_handler_row = outer_handler_row;
                 tc.region_aliases = outer_region_aliases;

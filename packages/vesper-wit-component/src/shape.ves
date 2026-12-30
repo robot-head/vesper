@@ -9,7 +9,6 @@ use self::wit::{
     D_ENUM,
     D_RECORD,
     D_VARIANT,
-    NONE32,
     T_LIST,
     T_OPTION,
     T_PRIM,
@@ -17,6 +16,7 @@ use self::wit::{
     T_TUPLE,
     Wit,
     arg_at,
+    arm_of,
     def_at,
     field_at,
     same,
@@ -27,18 +27,20 @@ const MAX_DEPTH: u64 = 64;
 
 // How a case is named: by the field of the source, or one of the names that
 // `option` and `result` give theirs.
-const CASE_DECLARED: u8 = 0;
-const CASE_NONE: u8 = 1;
-const CASE_SOME: u8 = 2;
-const CASE_OK: u8 = 3;
-const CASE_ERR: u8 = 4;
+copy enum CaseName {
+    FromSource,
+    OptionNone,
+    OptionSome,
+    ResultOk,
+    ResultErr,
+}
 
-// A variant's case: its name and its payload row (NONE32 for none).
+// A variant's case: its name and its payload row, if it has one.
 copy struct Case {
-    named: u8,
+    named: CaseName,
     name_start: u64,
     name_len: u64,
-    payload: u32,
+    payload: Option[u32],
 }
 
 // The cases of a variant, enum, option or result; empty for any other type.
@@ -46,20 +48,35 @@ fn cases_of(in wit: Wit, ty_row: u32) -> ChunkSeq[Case] {
     let mut cases = ChunkSeq::new[Case]();
     let ty = ty_at(in wit, ty_row);
     if ty.kind == T_OPTION {
-        cases.push(Case { named: CASE_NONE, name_start: 0, name_len: 0, payload: NONE32 });
+        cases.push(Case {
+            named: CaseName::OptionNone,
+            name_start: 0,
+            name_len: 0,
+            payload: Option::None,
+        });
         cases.push(
-            Case { named: CASE_SOME, name_start: 0, name_len: 0, payload: wrapping_u32(ty.data) },
+            Case {
+                named: CaseName::OptionSome,
+                name_start: 0,
+                name_len: 0,
+                payload: Option::Some(wrapping_u32(ty.data)),
+            },
         );
     } else if ty.kind == T_RESULT {
         cases.push(
-            Case { named: CASE_OK, name_start: 0, name_len: 0, payload: wrapping_u32(ty.data) },
+            Case {
+                named: CaseName::ResultOk,
+                name_start: 0,
+                name_len: 0,
+                payload: arm_of(ty.data),
+            },
         );
         cases.push(
             Case {
-                named: CASE_ERR,
+                named: CaseName::ResultErr,
                 name_start: 0,
                 name_len: 0,
-                payload: wrapping_u32(ty.elem_count),
+                payload: arm_of(ty.elem_count),
             },
         );
     } else if ty.kind != T_PRIM && ty.kind != T_LIST && ty.kind != T_TUPLE {
@@ -69,7 +86,7 @@ fn cases_of(in wit: Wit, ty_row: u32) -> ChunkSeq[Case] {
                 let field = field_at(in wit, add(def.field_start, k));
                 cases.push(
                     Case {
-                        named: CASE_DECLARED,
+                        named: CaseName::FromSource,
                         name_start: field.name_start,
                         name_len: field.name_len,
                         payload: field.ty,
@@ -83,16 +100,14 @@ fn cases_of(in wit: Wit, ty_row: u32) -> ChunkSeq[Case] {
 
 fn case_name(in wit: Wit, case: Case) -> ChunkSeq[u8] {
     let mut name = ChunkSeq::new[u8]();
-    if case.named == CASE_NONE {
-        name.extend(in "none".as_bytes());
-    } else if case.named == CASE_SOME {
-        name.extend(in "some".as_bytes());
-    } else if case.named == CASE_OK {
-        name.extend(in "ok".as_bytes());
-    } else if case.named == CASE_ERR {
-        name.extend(in "err".as_bytes());
-    } else {
-        name.extend(in wit.text[case.name_start..add(case.name_start, case.name_len)]);
+    match case.named {
+        CaseName::OptionNone => name.extend(in "none".as_bytes()),
+        CaseName::OptionSome => name.extend(in "some".as_bytes()),
+        CaseName::ResultOk => name.extend(in "ok".as_bytes()),
+        CaseName::ResultErr => name.extend(in "err".as_bytes()),
+        CaseName::FromSource => {
+            name.extend(in wit.text[case.name_start..add(case.name_start, case.name_len)]);
+        },
     }
     name
 }
@@ -106,10 +121,18 @@ fn same_name(in a: Wit, a_start: u64, a_len: u64, in b: Wit, b_start: u64, b_len
     )
 }
 
-pub fn same_shape(in a: Wit, a_row: u32, in b: Wit, b_row: u32, depth: u64) -> bool {
-    if a_row == NONE32 || b_row == NONE32 {
-        return a_row == b_row;
-    }
+pub fn same_shape(
+    in a: Wit,
+    a_type: Option[u32],
+    in b: Wit,
+    b_type: Option[u32],
+    depth: u64,
+) -> bool {
+    let (a_row, b_row) = match (a_type, b_type) {
+        (Option::Some(x), Option::Some(y)) => (x, y),
+        (Option::None, Option::None) => return true,
+        _ => return false,
+    };
     if depth > MAX_DEPTH {
         return false;
     }
@@ -122,9 +145,14 @@ pub fn same_shape(in a: Wit, a_row: u32, in b: Wit, b_row: u32, depth: u64) -> b
             return false;
         }
         for k in 0..cases.len() {
-            let none = Case { named: CASE_DECLARED, name_start: 0, name_len: 0, payload: NONE32 };
-            let case = cases.try_get(k).unwrap_or(none);
-            let other = others.try_get(k).unwrap_or(none);
+            let blank = Case {
+                named: CaseName::FromSource,
+                name_start: 0,
+                name_len: 0,
+                payload: Option::None,
+            };
+            let case = cases.try_get(k).unwrap_or(blank);
+            let other = others.try_get(k).unwrap_or(blank);
             let name = case_name(in a, case);
             let other_name = case_name(in b, other);
             if !name.as_slice().eq(in other_name.as_slice())
@@ -144,9 +172,9 @@ pub fn same_shape(in a: Wit, a_row: u32, in b: Wit, b_row: u32, depth: u64) -> b
     if first.kind == T_LIST {
         return same_shape(
             in a,
-            wrapping_u32(first.data),
+            Option::Some(wrapping_u32(first.data)),
             in b,
-            wrapping_u32(second.data),
+            Option::Some(wrapping_u32(second.data)),
             inc(depth),
         );
     }
@@ -157,7 +185,7 @@ pub fn same_shape(in a: Wit, a_row: u32, in b: Wit, b_row: u32, depth: u64) -> b
         for k in 0..first.elem_count {
             let elem = arg_at(in a, add(first.data, k));
             let other = arg_at(in b, add(second.data, k));
-            if !same_shape(in a, elem, in b, other, inc(depth)) {
+            if !same_shape(in a, Option::Some(elem), in b, Option::Some(other), inc(depth)) {
                 return false;
             }
         }

@@ -144,9 +144,6 @@ pub struct SugarPolicies {
     reach: ChunkSeq[u64],
 }
 
-// No position in the region index.
-pub const NO_REGION: u64 = 18446744073709551615;
-
 fn order_word(in words: Slice[u64], at: u64) -> u64 {
     words.try_get(at).unwrap_or(0)
 }
@@ -177,12 +174,12 @@ pub fn cover_end(in policies: SugarPolicies, site: PolicySpan) -> u64 {
     entries_through(in policies, site.file, site.start)
 }
 
-// The last index position before `at` whose region holds `site`, or
-// `NO_REGION`. The regions come in no particular number order: a caller
-// that wants the first one by number must see them all.
-pub fn cover_before(in policies: SugarPolicies, site: PolicySpan, at: u64) -> u64 {
+// The last index position before `at` whose region holds `site`. The regions
+// come in no particular number order: a caller that wants the first one by
+// number must see them all.
+pub fn cover_before(in policies: SugarPolicies, site: PolicySpan, at: u64) -> Option[u64] {
     if site.start > site.end {
-        return NO_REGION;
+        return Option::None;
     }
     let mut k = at;
     while k > 0 {
@@ -193,10 +190,10 @@ pub fn cover_before(in policies: SugarPolicies, site: PolicySpan, at: u64) -> u6
             break;
         }
         if order_word(in policies.order_ends.as_slice(), k) >= site.end {
-            return k;
+            return Option::Some(k);
         }
     }
-    NO_REGION
+    Option::None
 }
 
 // The region number at an index position `cover_before` answered.
@@ -593,6 +590,10 @@ pub fn contains(outer: PolicySpan, inner: PolicySpan) -> bool {
         && inner.end <= outer.end
 }
 
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "the rule record marks a locally defined rule with this word"
+)
 fn decode_module(
     file: u64,
     caller: u64,
@@ -801,21 +802,18 @@ fn access_failure(
     if requested < PASS_IN || requested > PASS_SINK {
         return POLICY_BAD_METADATA;
     }
-    let mut first = NO_REGION;
+    let mut first: Option[u64] = Option::None;
     let mut fault = POLICY_OK;
     let mut at = cover_end(in policies, operation);
-    loop {
-        at = cover_before(in policies, operation, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in policies, operation, at) {
+        at = covering;
         let i = region_at(in policies, at);
-        if i > first {
+        if first.unwrap_or(i) < i {
             continue;
         }
         let found = region_access_failure(in policies, i, operation, place, requested);
         if found != POLICY_OK {
-            first = i;
+            first = Option::Some(i);
             fault = found;
         }
     }
@@ -875,21 +873,18 @@ fn caller_expression(
 // field projection. Check the capture at this exact source occurrence.
 pub fn captured_value_fault(in policies: SugarPolicies, site: PolicySpan, pass: u8) -> u64 {
     let requested = policy_pass(pass);
-    let mut first = NO_REGION;
+    let mut first: Option[u64] = Option::None;
     let mut fault = POLICY_OK;
     let mut at = cover_end(in policies, site);
-    loop {
-        at = cover_before(in policies, site, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in policies, site, at) {
+        at = covering;
         let i = region_at(in policies, at);
-        if i > first {
+        if first.unwrap_or(i) < i {
             continue;
         }
         let found = region_capture_fault(in policies, i, site, requested);
         if found != POLICY_OK {
-            first = i;
+            first = Option::Some(i);
             fault = found;
         }
     }
@@ -1003,24 +998,20 @@ pub fn resolved_place_failure(
 // Whether a template authored the operation at `site`: a region holds it,
 // outside the arguments its caller supplied.
 pub fn authored_operation(in policies: SugarPolicies, site: PolicySpan) -> bool {
-    first_authored_region(in policies, site) != NO_REGION
+    first_authored_region(in policies, site).is_some()
 }
 
-// The lowest-numbered region that authored the operation at `site`, or
-// `NO_REGION`.
-fn first_authored_region(in policies: SugarPolicies, site: PolicySpan) -> u64 {
-    let mut first = NO_REGION;
+// The lowest-numbered region that authored the operation at `site`.
+fn first_authored_region(in policies: SugarPolicies, site: PolicySpan) -> Option[u64] {
+    let mut first: Option[u64] = Option::None;
     let mut at = cover_end(in policies, site);
-    loop {
-        at = cover_before(in policies, site, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in policies, site, at) {
+        at = covering;
         let i = region_at(in policies, at);
-        if i < first {
+        if first.unwrap_or(i) >= i {
             if let Option::Some(region) = policies.regions.try_get(i) {
                 if !caller_supplied(in policies, region, site) {
-                    first = i;
+                    first = Option::Some(i);
                 }
             }
         }
@@ -1072,10 +1063,9 @@ fn runtime_failure_row(inout ctx.{names, types}: Ctx) -> u32 {
 // The operation is in the supplied block. Attribute a missing handler
 // to its enclosing call, without treating the block as template code.
 pub fn unhandled_child(in src: PolicyInputs, call: PolicySpan) -> u64 {
-    let first = first_authored_region(in src.policies, call);
-    if first == NO_REGION {
+    let Option::Some(first) = first_authored_region(in src.policies, call) else {
         return POLICY_BAD_METADATA;
-    }
+    };
     policy_fault(PolicyFailureKind::Unhandled, first)
 }
 
@@ -1099,16 +1089,13 @@ pub fn scoped_effect_failure(
     actual: u32,
     timer: Option[PolicySpan],
 ) -> u64 {
-    let mut first = NO_REGION;
+    let mut first: Option[u64] = Option::None;
     let mut fault = POLICY_OK;
     let mut at = cover_end(in src.policies, site);
-    loop {
-        at = cover_before(in src.policies, site, at);
-        if at == NO_REGION {
-            break;
-        }
+    while let Option::Some(covering) = cover_before(in src.policies, site, at) {
+        at = covering;
         let i = region_at(in src.policies, at);
-        if i > first {
+        if first.unwrap_or(i) < i {
             continue;
         }
         let found = region_effect_failure(
@@ -1122,7 +1109,7 @@ pub fn scoped_effect_failure(
             timer,
         );
         if found != POLICY_OK {
-            first = i;
+            first = Option::Some(i);
             fault = found;
         }
     }
@@ -1166,6 +1153,10 @@ fn known_ty(in ctx: Ctx, expr: Ex) -> u32 {
 
 // A narrow, allocation-light fact: a literal representable by one
 // unsigned magnitude. Wider values are not treated as proven.
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "a high word of all ones is the sign extension of a negative literal"
+)
 fn integer_literal(in ctx: Ctx, in a: IrAst, e: Ex) -> Option[IntLit] {
     if e.kind == IR_UNARY && ctx.names.spells(wrapping_u32(e.a), in "-".as_bytes()) {
         return match integer_literal(in ctx, in a, a.ex(e.b)) {
@@ -1377,10 +1368,9 @@ fn index_policy(inout ctx: Ctx, in a: IrAst, in src: PolicyInputs, site: PolicyS
 }
 
 fn unresolved_operation(in src: PolicyInputs, site: PolicySpan) -> u64 {
-    let first = first_authored_region(in src.policies, site);
-    if first == NO_REGION {
+    let Option::Some(first) = first_authored_region(in src.policies, site) else {
         return POLICY_BAD_METADATA;
-    }
+    };
     policy_fault(PolicyFailureKind::Metadata, first)
 }
 
@@ -1655,7 +1645,7 @@ pub fn primitive_failure(
 }
 
 fn file_has_policy(in policies: SugarPolicies, file: u64) -> bool {
-    let through = entries_through(in policies, file, NO_REGION);
+    let through = entries_through(in policies, file, u64::MAX);
     through > 0 && order_word(in policies.order_files.as_slice(), through -% 1) == file
 }
 

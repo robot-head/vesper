@@ -34,13 +34,7 @@ use @vesper/beacon-arrow::ipc_read::{
     parse_ipc_message_prefix,
 };
 use @vesper/beacon-arrow::proto::{UTF8_CONT_MAX, UTF8_CONT_MIN, is_utf8};
-use @vesper/beacon-arrow::scalars::{
-    MISSING_MAIN,
-    MIXED_MAINS,
-    SIGNAL_NONE,
-    add_payload,
-    batch_signal,
-};
+use @vesper/beacon-arrow::scalars::{BatchSignal, add_payload, batch_signal};
 use @vesper/flux-compression::CompressionError;
 use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
 use self::columns::{
@@ -52,6 +46,7 @@ use self::columns::{
     data_columns,
     dictionaries,
     finish,
+    is_null_cell,
 };
 use self::plan::{Payload, TRACE_BYTES, otap_schema};
 use self::schema::{Column, Layout, Type, dictionary, empty, schema, skim_metadata};
@@ -916,8 +911,8 @@ fn child_ids(
         let start = widen_u64(starts.try_get(chosen).unwrap_or(0));
         if exemplar {
             let other = lengths.try_get(double).unwrap_or(-1);
-            check(size == -1 || size == wrapping_i64(LONG));
-            check(other == wrapping_i64(LONG) || (!real && other == -1));
+            check(is_null_cell(size) || size == wrapping_i64(LONG));
+            check(other == wrapping_i64(LONG) || (!real && is_null_cell(other)));
         } else if payload == Payload::Links {
             check(size == wrapping_i64(TRACE_BYTES));
         } else {
@@ -1217,7 +1212,7 @@ pub fn related_rows(
     let mut valid = ChunkSeq::with_capacity[u8](lengths.len());
     let mut at: u64 = 0;
     for size in lengths {
-        if size == -1 {
+        if is_null_cell(size) {
             continue;
         }
         if wrapping_u64(size) != width || width > cells.len() -% at {
@@ -1280,7 +1275,7 @@ pub fn related_rows(
     }
     let mut index: u64 = 0;
     for size in lengths {
-        if size == -1 {
+        if is_null_cell(size) {
             ranges.push(0);
             ranges.push(0);
         } else {
@@ -2011,7 +2006,7 @@ fn receive_batch(
     in name_sizes: Slice[u64],
     in records: Slice[u8],
     in record_sizes: Slice[u64],
-    inout signal: u64,
+    inout signal: Option[BatchSignal],
     inout ends: ChunkSeq[u64],
     inout lengths: ChunkSeq[i64],
     inout bytes: ChunkSeq[u8],
@@ -2023,8 +2018,8 @@ fn receive_batch(
         return false;
     }
     // Reject inconsistent payload sets before touching the stream dictionaries.
-    let mut main = SIGNAL_NONE;
-    let mut required = SIGNAL_NONE;
+    let mut main: Option[BatchSignal] = Option::None;
+    let mut required: Option[BatchSignal] = Option::None;
     for i in 0..kinds.len() {
         let kind = kinds.try_get(i).unwrap_or(0);
         if !add_payload(wrapping_i64(kind), inout main, inout required) {
@@ -2037,7 +2032,9 @@ fn receive_batch(
         }
     }
     signal = batch_signal(main, required);
-    if signal == MIXED_MAINS || signal == MISSING_MAIN {
+    if signal == Option::Some(BatchSignal::SignalMixed)
+        || signal == Option::Some(BatchSignal::SignalUnmatched)
+    {
         return false;
     }
     let mut next_name: u64 = 0;
@@ -2090,12 +2087,12 @@ pub fn receiver_batch(
     in name_sizes: Slice[u64],
     in records: Slice[u8],
     in record_sizes: Slice[u64],
-    inout signal: u64,
+    inout signal: Option[BatchSignal],
     inout ends: ChunkSeq[u64],
     inout lengths: ChunkSeq[i64],
     inout bytes: ChunkSeq[u8],
 ) -> bool {
-    signal = SIGNAL_NONE;
+    signal = Option::None;
     ends.clear();
     lengths.clear();
     bytes.clear();
@@ -2114,7 +2111,7 @@ pub fn receiver_batch(
     );
     if !ok {
         receiver.streams.clear();
-        signal = SIGNAL_NONE;
+        signal = Option::None;
         ends.clear();
         lengths.clear();
         bytes.clear();

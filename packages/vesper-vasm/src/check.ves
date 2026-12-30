@@ -18,12 +18,8 @@ use @vesper/asm::{
     FLAG_GS,
     FLAG_PRE_INDEX,
     FLAG_RIP,
-    NO_REG,
-    OPERAND_IMM,
-    OPERAND_MEM,
-    OPERAND_REG,
-    OPERAND_SYM,
     Operand,
+    OperandKind,
     no_operand,
     operands,
     register_info,
@@ -107,7 +103,6 @@ const ASCII_LOWER_B: u8 = 98;
 const ASCII_LOWER_J: u8 = 106;
 const DECIMAL: u64 = 10;
 const RANGE_DOTS: u64 = 2;
-const NOT_FOUND: u64 = 18446744073709551615;
 
 // What a cell holds: nothing known, the value a register had on entry (plus
 // `at`), or `width` bits read from `slot` bytes past the address register
@@ -138,13 +133,15 @@ pub copy struct Set {
     pub vector: u64,
 }
 
-// The hazard sigils: none for ordinary dataflow, `>>` for a control transfer,
-// `!!` for a barrier, trap or privileged state write, and `~~` for a write of
-// the stack pointer.
-pub const SIGIL_NONE: u64 = 0;
-pub const SIGIL_CONTROL: u64 = 1;
-pub const SIGIL_FENCE: u64 = 2;
-pub const SIGIL_STACK: u64 = 3;
+// The hazard sigils: `Plain` for ordinary dataflow, which has none, `>>` for a
+// control transfer, `!!` for a barrier, trap or privileged state write, and
+// `~~` for a write of the stack pointer.
+pub enum Sigil: u64 {
+    Plain = 0,
+    Control = 1,
+    Fence = 2,
+    Stack = 3,
+}
 
 pub const LINE_INSTRUCTION: u64 = 0;
 pub const LINE_LABEL: u64 = 1;
@@ -200,7 +197,6 @@ pub struct Program {
     pub text: ChunkSeq[u8],
 }
 
-pub const FINDING_NONE: u64 = 0;
 pub const FINDING_WRITES: u64 = 1;
 pub const FINDING_PRESERVE: u64 = 2;
 pub const FINDING_CLOBBER: u64 = 3;
@@ -303,21 +299,26 @@ fn stack_pointer(arch: u64) -> u64 {
     if arch == ARCH_X86_64 { X86_RSP } else { A64_SP }
 }
 
-// The location of register number `reg` of `class`, or NOT_FOUND for none
-// (`xzr`).
-fn location_of(arch: u64, reg: u64, class: u64) -> u64 {
-    if reg == NO_REG {
-        NOT_FOUND
-    } else if class == CLASS_SP {
-        A64_SP
+// The location of register number `reg` of `class`; `xzr` has none.
+fn location_of(arch: u64, reg: u64, class: u64) -> Option[u64] {
+    if class == CLASS_SP {
+        Option::Some(A64_SP)
     } else if class == CLASS_GPR {
         if arch == ARCH_AARCH64 && reg == A64_SP {
-            NOT_FOUND
+            Option::None
         } else {
-            reg
+            Option::Some(reg)
         }
     } else {
-        GENERAL +% reg
+        Option::Some(GENERAL +% reg)
+    }
+}
+
+// The location of a memory operand's base or index register.
+fn address_location(arch: u64, register: Option[u64], class: u64) -> Option[u64] {
+    match register {
+        Option::Some(reg) => location_of(arch, reg, class),
+        Option::None => Option::None,
     }
 }
 
@@ -329,9 +330,8 @@ fn is_text(in text: Slice[u8], in word: Str) -> bool {
     text.eq(in word.as_bytes())
 }
 
-// The position of `text` among the space-separated words of `list`, or
-// NOT_FOUND.
-fn place_of(in text: Slice[u8], in list: Str) -> u64 {
+// The position of `text` among the space-separated words of `list`.
+fn place_of(in text: Slice[u8], in list: Str) -> Option[u64] {
     let words = list.as_bytes();
     let mut index: u64 = 0;
     let mut from: u64 = 0;
@@ -339,27 +339,28 @@ fn place_of(in text: Slice[u8], in list: Str) -> u64 {
     while i <= words.len() {
         if i == words.len() || byte_of(in words, i) == ASCII_SPACE {
             if words[from..i].eq(in text) {
-                return index;
+                return Option::Some(index);
             }
             index = index +% 1;
             from = i +% 1;
         }
         i = i +% 1;
     }
-    NOT_FOUND
+    Option::None
 }
 
-// The location a register or named state spells, or NOT_FOUND.
-fn location_named(arch: u64, in name: Slice[u8]) -> u64 {
-    let state = place_of(in name, in NAMED_STATES);
-    if state != NOT_FOUND {
-        return LOCATION_FLAGS +% state;
+// The location a register or named state spells.
+fn location_named(arch: u64, in name: Slice[u8]) -> Option[u64] {
+    match place_of(in name, in NAMED_STATES) {
+        Option::Some(state) => {
+            return Option::Some(LOCATION_FLAGS +% state);
+        },
+        Option::None => {},
     }
     let (id, _) = register_info(arch, in name);
-    if id == NO_REG {
-        NOT_FOUND
-    } else {
-        location_of(arch, id % CLASS_STRIDE, id / CLASS_STRIDE)
+    match id {
+        Option::Some(known) => location_of(arch, known % CLASS_STRIDE, known / CLASS_STRIDE),
+        Option::None => Option::None,
     }
 }
 
@@ -381,24 +382,26 @@ pub fn register_set(target: u64, in word: Slice[u8]) -> Set {
     }
     if dots == word.len() {
         let location = location_named(arch, in word);
-        return if location == NOT_FOUND {
-            no_registers()
-        } else {
-            only(location)
+        return match location {
+            Option::Some(found) => only(found),
+            Option::None => no_registers(),
         };
     }
     let first = location_named(arch, in word[0..dots]);
     let last = location_named(arch, in word[(dots +% RANGE_DOTS)..word.len()]);
     let mut set = no_registers();
-    if first != NOT_FOUND
-        && last != NOT_FOUND
-        && first <= last
-        && last < LOCATION_FLAGS
-        && (first < GENERAL) == (last < GENERAL)
-    {
-        for location in first..(last +% 1) {
-            set = union(set, only(location));
-        }
+    match first {
+        Option::Some(from) => match last {
+            Option::Some(to) =>
+                if from <= to && to < LOCATION_FLAGS && (from < GENERAL) == (to < GENERAL)
+            {
+                for location in from..(to +% 1) {
+                    set = union(set, only(location));
+                }
+            },
+            Option::None => {},
+        },
+        Option::None => {},
     }
     set
 }
@@ -533,6 +536,32 @@ fn dirty(inout state: ChunkSeq[Cell], location: u64) {
     assign(inout state, location, unknown());
 }
 
+// The same for an operand that may name no location.
+fn value_at(in state: Slice[Cell], location: Option[u64]) -> Cell {
+    match location {
+        Option::Some(known) => value(in state, known),
+        Option::None => unknown(),
+    }
+}
+
+fn assign_at(inout state: ChunkSeq[Cell], location: Option[u64], cell: Cell) {
+    match location {
+        Option::Some(known) => assign(inout state, known, cell),
+        Option::None => {},
+    }
+}
+
+fn dirty_at(inout state: ChunkSeq[Cell], location: Option[u64]) {
+    assign_at(inout state, location, unknown());
+}
+
+fn has_at(set: Set, location: Option[u64]) -> bool {
+    match location {
+        Option::Some(known) => has(set, known),
+        Option::None => false,
+    }
+}
+
 fn dirty_set(inout state: ChunkSeq[Cell], set: Set) {
     for location in 0..LOCATIONS {
         if has(set, location) {
@@ -592,24 +621,27 @@ fn store(inout state: ChunkSeq[Cell], arch: u64, base: Cell, offset: u64, bits: 
     if arch == ARCH_X86_64 && overlaps(return_slot, root, address, bytes) {
         put(inout state, LOCATION_RETURN, unknown());
     }
-    let mut free = NOT_FOUND;
+    let mut free: Option[u64] = Option::None;
     for i in REGISTER_CELLS..STRIDE {
         let mut cell = get(in state.as_slice(), i);
         if overlaps(cell, root, address, bytes) {
             cell.bytes = 0;
             put(inout state, i, cell);
         }
-        if cell.bytes == 0 && free == NOT_FOUND {
-            free = i;
+        if cell.bytes == 0 && free.is_none() {
+            free = Option::Some(i);
         }
     }
-    if free != NOT_FOUND {
-        let mut slot = moved(arch, held, bits);
-        slot.root = root;
-        slot.address = address;
-        slot.offset = offset;
-        slot.bytes = bytes;
-        put(inout state, free, slot);
+    match free {
+        Option::Some(at) => {
+            let mut slot = moved(arch, held, bits);
+            slot.root = root;
+            slot.address = address;
+            slot.offset = offset;
+            slot.bytes = bytes;
+            put(inout state, at, slot);
+        },
+        Option::None => {},
     }
 }
 
@@ -645,10 +677,10 @@ fn load(in state: Slice[Cell], arch: u64, base: Cell, offset: u64, bits: u64) ->
 
 // The base of a memory operand, when the checks can follow it.
 fn base_value(in state: Slice[Cell], arch: u64, in op: Operand) -> Cell {
-    if op.index != NO_REG || op.end != 0 || (op.flags & (FLAG_GS | FLAG_RIP)) != 0 {
+    if op.index.is_some() || op.end != 0 || (op.flags & (FLAG_GS | FLAG_RIP)) != 0 {
         unknown()
     } else {
-        value(in state, location_of(arch, op.reg, op.class))
+        value_at(in state, address_location(arch, op.base, op.class))
     }
 }
 
@@ -671,13 +703,13 @@ fn store_operand(
     }
 }
 
-fn adjust(inout state: ChunkSeq[Cell], location: u64, by: u64) {
-    let mut cell = value(in state.as_slice(), location);
+fn adjust(inout state: ChunkSeq[Cell], location: Option[u64], by: u64) {
+    let mut cell = value_at(in state.as_slice(), location);
     if cell.kind == ENTRY {
         cell.at = cell.at +% by;
-        assign(inout state, location, cell);
+        assign_at(inout state, location, cell);
     } else {
-        dirty(inout state, location);
+        dirty_at(inout state, location);
     }
 }
 
@@ -743,16 +775,16 @@ fn op_at(in ins: Instruction, i: u64) -> Operand {
     ins.ops.try_get(i).unwrap_or(no_operand())
 }
 
-fn register_location(arch: u64, in op: Operand) -> u64 {
-    if op.kind == OPERAND_REG {
+fn register_location(arch: u64, in op: Operand) -> Option[u64] {
+    if op.kind == OperandKind::Reg {
         location_of(arch, op.reg, op.class)
     } else {
-        NOT_FOUND
+        Option::None
     }
 }
 
-fn named_operand(arch: u64, in text: Slice[u8], in op: Operand) -> u64 {
-    if op.kind == OPERAND_SYM {
+fn named_operand(arch: u64, in text: Slice[u8], in op: Operand) -> Option[u64] {
+    if op.kind == OperandKind::Sym {
         location_named(arch, in text[op.start..op.end])
     } else {
         register_location(arch, in op)
@@ -775,7 +807,7 @@ fn writes_of_word(target: u64, in word: Str) -> Set {
 // generator had no word ready.
 fn reads_random(in text: Slice[u8], in ins: Instruction) -> bool {
     let source = op_at(in ins, 1);
-    source.kind == OPERAND_SYM && is_text(in text[source.start..source.end], in "rndr")
+    source.kind == OperandKind::Sym && is_text(in text[source.start..source.end], in "rndr")
 }
 
 // What the instruction writes, apart from what `call`, `push`, `pop` and a
@@ -786,17 +818,16 @@ fn writes(target: u64, in text: Slice[u8], in ins: Instruction) -> Set {
     let name = text[0..ins.name_end];
     let first = op_at(in ins, 0);
     let first_location = register_location(arch, in first);
-    let destination = if first_location == NOT_FOUND {
-        no_registers()
-    } else {
-        only(first_location)
+    let destination = match first_location {
+        Option::Some(location) => only(location),
+        Option::None => no_registers(),
     };
     if arch == ARCH_X86_64 {
-        if place_of(in name, in X86_ARITHMETIC) != NOT_FOUND {
+        if place_of(in name, in X86_ARITHMETIC).is_some() {
             union(destination, only(LOCATION_FLAGS))
-        } else if place_of(in name, in X86_MOVES) != NOT_FOUND {
+        } else if place_of(in name, in X86_MOVES).is_some() {
             destination
-        } else if place_of(in name, in X86_FLAG_TESTS) != NOT_FOUND {
+        } else if place_of(in name, in X86_FLAG_TESTS).is_some() {
             only(LOCATION_FLAGS)
         } else if is_text(in name, in "ldmxcsr") {
             only(LOCATION_MXCSR)
@@ -818,21 +849,17 @@ fn writes(target: u64, in text: Slice[u8], in ins: Instruction) -> Set {
         }
     } else if is_text(in name, in "mrs") && reads_random(in text, in ins) {
         union(destination, only(LOCATION_FLAGS))
-    } else if place_of(in name, in A64_WRITERS) != NOT_FOUND {
+    } else if place_of(in name, in A64_WRITERS).is_some() {
         destination
     } else if is_text(in name, in "ldp") {
-        let second = register_location(arch, in op_at(in ins, 1));
-        if second == NOT_FOUND {
-            destination
-        } else {
-            union(destination, only(second))
+        match register_location(arch, in op_at(in ins, 1)) {
+            Option::Some(second) => union(destination, only(second)),
+            Option::None => destination,
         }
     } else if is_text(in name, in "msr") {
-        let system = named_operand(arch, in text, in first);
-        if system == NOT_FOUND {
-            no_registers()
-        } else {
-            only(system)
+        match named_operand(arch, in text, in first) {
+            Option::Some(system) => only(system),
+            Option::None => no_registers(),
         }
     } else if is_text(in name, in "cmp") {
         only(LOCATION_FLAGS)
@@ -885,13 +912,13 @@ fn sigil_of(target: u64, in text: Slice[u8], in ins: Instruction) -> u64 {
         || is_jump(arch, in name)
         || is_branch(arch, in name)
     {
-        SIGIL_CONTROL
-    } else if place_of(in name, in barriers) != NOT_FOUND {
-        SIGIL_FENCE
+        Sigil::Control
+    } else if place_of(in name, in barriers).is_some() {
+        Sigil::Fence
     } else if has(writes(target, in text, in ins), stack_pointer(arch)) {
-        SIGIL_STACK
+        Sigil::Stack
     } else {
-        SIGIL_NONE
+        Sigil::Plain
     }
 }
 
@@ -936,26 +963,26 @@ fn line_at(in program: Program, i: u64) -> Line {
                 written: no_registers(),
                 calls: false,
                 stores: false,
-                sigil: SIGIL_NONE,
+                sigil: Sigil::Plain,
             },
         )
 }
 
 // The line of the routine, counted from its first, that the label `name`
-// starts, or NOT_FOUND.
-fn label_line(in program: Program, routine: Routine, in name: Slice[u8]) -> u64 {
+// starts.
+fn label_line(in program: Program, routine: Routine, in name: Slice[u8]) -> Option[u64] {
     for i in 0..routine.count {
         let line = line_at(in program, routine.first +% i);
         if line.kind != LINE_INSTRUCTION && program.text[line.start..line.end].eq(in name) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 // The routine of `target` that the symbol `name` enters, by its name or an
-// exported label, or NOT_FOUND.
-fn routine_named(in program: Program, target: u64, in name: Slice[u8]) -> u64 {
+// exported label.
+fn routine_named(in program: Program, target: u64, in name: Slice[u8]) -> Option[u64] {
     for r in 0..program.routines.len() {
         let routine = routine_at(in program, r);
         if routine.target != target {
@@ -969,19 +996,18 @@ fn routine_named(in program: Program, target: u64, in name: Slice[u8]) -> u64 {
             }
         }
         if found {
-            return r;
+            return Option::Some(r);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 // What a jump or call to the symbol `name` may write: what the routine it
 // enters declares, or else what the ABI allows.
 fn target_writes(in program: Program, target: u64, in name: Slice[u8]) -> Set {
-    let at = routine_named(in program, target, in name);
-    if at == NOT_FOUND {
+    let Option::Some(at) = routine_named(in program, target, in name) else {
         return caller_saved(target);
-    }
+    };
     let routine = routine_at(in program, at);
     union(routine.clobbers, routine.outputs)
 }
@@ -991,28 +1017,28 @@ fn target_writes(in program: Program, target: u64, in name: Slice[u8]) -> Set {
 // Where control goes after a line.
 copy struct Flow {
     falls: bool,
-    // The line a jump goes to, counted from the routine's first, or NOT_FOUND.
-    jumps: u64,
+    // The line a jump goes to, counted from the routine's first.
+    jumps: Option[u64],
     // The first thing wrong on the line.
-    wrong: u64,
+    wrong: Option[u64],
     registers: Set,
 }
 
 fn onward() -> Flow {
-    Flow { falls: true, jumps: NOT_FOUND, wrong: FINDING_NONE, registers: no_registers() }
+    Flow { falls: true, jumps: Option::None, wrong: Option::None, registers: no_registers() }
 }
 
-fn stops(wrong: u64, registers: Set) -> Flow {
-    Flow { falls: false, jumps: NOT_FOUND, wrong, registers }
+fn stops(wrong: Option[u64], registers: Set) -> Flow {
+    Flow { falls: false, jumps: Option::None, wrong, registers }
 }
 
 // The registers a switch has not saved to one frame and reloaded from the
 // same slot of another.
 fn unswitched(in state: Slice[Cell], arch: u64, preserves: Set) -> Set {
     let mut wrong = no_registers();
-    let mut old_root = NOT_FOUND;
+    let mut old_root: Option[u64] = Option::None;
     let mut old_address: u64 = 0;
-    let mut new_root = NOT_FOUND;
+    let mut new_root: Option[u64] = Option::None;
     let mut new_at: u64 = 0;
     for location in 0..LOCATIONS {
         if !has(preserves, location) {
@@ -1022,7 +1048,7 @@ fn unswitched(in state: Slice[Cell], arch: u64, preserves: Set) -> Set {
         let width = width_of(arch, location);
         if held.kind != LOADED
             || held.width < width
-            || (new_root != NOT_FOUND && (held.reg != new_root || held.at != new_at))
+            || (new_root.is_some() && (new_root != Option::Some(held.reg) || held.at != new_at))
         {
             wrong = union(wrong, only(location));
             continue;
@@ -1039,14 +1065,14 @@ fn unswitched(in state: Slice[Cell], arch: u64, preserves: Set) -> Set {
                 continue;
             }
             let base = cell.address -% cell.offset;
-            if old_root == NOT_FOUND || (cell.root == old_root && base == old_address) {
-                old_root = cell.root;
+            if old_root.is_none() || (old_root == Option::Some(cell.root) && base == old_address) {
+                old_root = Option::Some(cell.root);
                 old_address = base;
                 saved = true;
             }
         }
         if saved {
-            new_root = held.reg;
+            new_root = Option::Some(held.reg);
             new_at = held.at;
         } else {
             wrong = union(wrong, only(location));
@@ -1061,7 +1087,7 @@ fn exit(in state: Slice[Cell], routine: Routine, target: Set, return_address: Ce
     let none = no_registers();
     let stack = stack_pointer(arch);
     if routine.frame == FRAME_STUB {
-        return stops(FINDING_STUB, none);
+        return stops(Option::Some(FINDING_STUB), none);
     }
     let mut changed = no_registers();
     for location in 0..LOCATIONS {
@@ -1084,14 +1110,14 @@ fn exit(in state: Slice[Cell], routine: Routine, target: Set, return_address: Ce
     if routine.frame == FRAME_SWITCH {
         let lost = unswitched(in state, arch, preserved);
         if !is_empty(lost) {
-            return stops(FINDING_SWITCH, lost);
+            return stops(Option::Some(FINDING_SWITCH), lost);
         }
         let extra = without(without(changed, preserved), listed);
         return stops(
             if is_empty(extra) {
-                FINDING_NONE
+                Option::None
             } else {
-                FINDING_CLOBBER
+                Option::Some(FINDING_CLOBBER)
             },
             extra,
         );
@@ -1099,24 +1125,24 @@ fn exit(in state: Slice[Cell], routine: Routine, target: Set, return_address: Ce
     let all = union(changed, without(target, ignored));
     let broken = both(all, preserved);
     if !is_empty(broken) {
-        return stops(FINDING_PRESERVE, broken);
+        return stops(Option::Some(FINDING_PRESERVE), broken);
     }
     let extra = without(all, listed);
     if !is_empty(extra) {
-        return stops(FINDING_CLOBBER, extra);
+        return stops(Option::Some(FINDING_CLOBBER), extra);
     }
     if !same_cell(value(in state, stack), entry_value(stack)) {
-        return stops(FINDING_STACK, only(stack));
+        return stops(Option::Some(FINDING_STACK), only(stack));
     }
     if arch == ARCH_AARCH64 && !same_cell(return_address, entry_value(A64_LR)) {
-        return stops(FINDING_RETURN, only(A64_LR));
+        return stops(Option::Some(FINDING_RETURN), only(A64_LR));
     }
     if arch == ARCH_X86_64
         && !same_cell(get(in state, LOCATION_RETURN), entry_value(LOCATION_RETURN))
     {
-        return stops(FINDING_RETURN, only(stack));
+        return stops(Option::Some(FINDING_RETURN), only(stack));
     }
-    stops(FINDING_NONE, none)
+    stops(Option::None, none)
 }
 
 fn call(inout state: ChunkSeq[Cell], routine: Routine, written: Set) -> Flow {
@@ -1132,7 +1158,7 @@ fn call(inout state: ChunkSeq[Cell], routine: Routine, written: Set) -> Flow {
         && stack.kind == ENTRY
         && ((stack.at +% entry_align) % STACK_ALIGN) != 0
     {
-        flow.wrong = FINDING_ALIGN;
+        flow.wrong = Option::Some(FINDING_ALIGN);
     }
     // The callee writes below the stack pointer, above it what Win64 gives it,
     // and whatever memory it was passed.
@@ -1185,21 +1211,21 @@ fn step_x86(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins
         || is_text(in name, in "movdqu")
     {
         let vector = !is_text(in name, in "mov");
-        if first.kind == OPERAND_MEM {
+        if first.kind == OperandKind::Mem {
             let bits = if vector {
                 BITS_128
             } else {
                 stored_bits(in first, in second)
             };
-            let held = value(in state.as_slice(), source);
+            let held = value_at(in state.as_slice(), source);
             store_operand(inout state, arch, in first, first.value, bits, held);
-        } else if second.kind == OPERAND_MEM {
+        } else if second.kind == OperandKind::Mem {
             let bits = if vector { BITS_128 } else { first.bits };
             let held = load_operand(in state.as_slice(), arch, in second, second.value, bits);
-            assign(inout state, destination, held);
+            assign_at(inout state, destination, held);
         } else {
-            let held = moved(arch, value(in state.as_slice(), source), first.bits);
-            assign(inout state, destination, held);
+            let held = moved(arch, value_at(in state.as_slice(), source), first.bits);
+            assign_at(inout state, destination, held);
         }
     } else if is_text(in name, in "lea") {
         let mut address = base_value(in state.as_slice(), arch, in second);
@@ -1208,10 +1234,10 @@ fn step_x86(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins
         } else {
             address = unknown();
         }
-        assign(inout state, destination, address);
-    } else if place_of(in name, in X86_ARITHMETIC) != NOT_FOUND {
-        let immediate = second.kind == OPERAND_IMM && first.bits == BITS_64;
-        if first.kind == OPERAND_MEM {
+        assign_at(inout state, destination, address);
+    } else if place_of(in name, in X86_ARITHMETIC).is_some() {
+        let immediate = second.kind == OperandKind::Imm && first.bits == BITS_64;
+        if first.kind == OperandKind::Mem {
             let bits = stored_bits(in first, in second);
             store_operand(inout state, arch, in first, first.value, bits, unknown());
         } else if immediate && is_text(in name, in "add") {
@@ -1219,12 +1245,12 @@ fn step_x86(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins
         } else if immediate && is_text(in name, in "sub") {
             adjust(inout state, destination, 0 -% second.value);
         } else {
-            dirty(inout state, destination);
+            dirty_at(inout state, destination);
         }
         dirty(inout state, LOCATION_FLAGS);
     } else if is_text(in name, in "push") {
-        let held = value(in state.as_slice(), destination);
-        adjust(inout state, X86_RSP, 0 -% WORD_BYTES);
+        let held = value_at(in state.as_slice(), destination);
+        adjust(inout state, Option::Some(X86_RSP), 0 -% WORD_BYTES);
         let stack = value(in state.as_slice(), X86_RSP);
         if stack.kind == ENTRY {
             store(inout state, arch, stack, 0, BITS_64, held);
@@ -1232,8 +1258,8 @@ fn step_x86(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins
     } else if is_text(in name, in "pop") {
         let stack = value(in state.as_slice(), X86_RSP);
         let held = load(in state.as_slice(), arch, stack, 0, BITS_64);
-        adjust(inout state, X86_RSP, WORD_BYTES);
-        assign(inout state, destination, held);
+        adjust(inout state, Option::Some(X86_RSP), WORD_BYTES);
+        assign_at(inout state, destination, held);
     } else if is_text(in name, in "stmxcsr") || is_text(in name, in "fnstcw") {
         let location = if is_text(in name, in "stmxcsr") {
             LOCATION_MXCSR
@@ -1272,7 +1298,7 @@ fn step_memory(inout state: ChunkSeq[Cell], in text: Slice[u8], in ins: Instruct
     let loads = is_text(in name, in "ldr") || is_text(in name, in "ldp");
     let registers = if pair { 2 } else { 1 };
     let memory = op_at(in ins, registers);
-    let base = location_of(arch, memory.reg, memory.class);
+    let base = address_location(arch, memory.base, memory.class);
     let pre = (memory.flags & FLAG_PRE_INDEX) != 0;
     if pre {
         adjust(inout state, base, memory.value);
@@ -1283,15 +1309,15 @@ fn step_memory(inout state: ChunkSeq[Cell], in text: Slice[u8], in ins: Instruct
         let location = register_location(arch, in op);
         if loads {
             let held = load_operand(in state.as_slice(), arch, in memory, offset, op.bits);
-            assign(inout state, location, held);
+            assign_at(inout state, location, held);
         } else {
-            let held = value(in state.as_slice(), location);
+            let held = value_at(in state.as_slice(), location);
             store_operand(inout state, arch, in memory, offset, op.bits, held);
         }
         offset = offset +% (op.bits / BYTE_BITS);
     }
     let after = op_at(in ins, registers +% 1);
-    if after.kind == OPERAND_IMM {
+    if after.kind == OperandKind::Imm {
         adjust(inout state, base, after.value);
     }
 }
@@ -1310,26 +1336,26 @@ fn step_a64(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins
         step_memory(inout state, in text, in ins);
     } else if is_text(in name, in "mov") {
         let source = register_location(arch, in second);
-        let held = moved(arch, value(in state.as_slice(), source), first.bits);
-        assign(inout state, destination, held);
+        let held = moved(arch, value_at(in state.as_slice(), source), first.bits);
+        assign_at(inout state, destination, held);
     } else if is_text(in name, in "mrs") {
         let source = named_operand(arch, in text, in second);
-        let held = value(in state.as_slice(), source);
-        assign(inout state, destination, held);
+        let held = value_at(in state.as_slice(), source);
+        assign_at(inout state, destination, held);
         if reads_random(in text, in ins) {
             dirty(inout state, LOCATION_FLAGS);
         }
     } else if is_text(in name, in "msr") {
         let system = named_operand(arch, in text, in first);
         let source = register_location(arch, in second);
-        let held = value(in state.as_slice(), source);
-        assign(inout state, system, moved(arch, held, BITS_64));
+        let held = value_at(in state.as_slice(), source);
+        assign_at(inout state, system, moved(arch, held, BITS_64));
     } else if is_text(in name, in "add") || is_text(in name, in "sub") {
         let third = op_at(in ins, 2);
         let source = register_location(arch, in second);
-        let held = value(in state.as_slice(), source);
-        if third.kind == OPERAND_IMM && first.bits == BITS_64 && held.kind == ENTRY {
-            assign(inout state, destination, held);
+        let held = value_at(in state.as_slice(), source);
+        if third.kind == OperandKind::Imm && first.bits == BITS_64 && held.kind == ENTRY {
+            assign_at(inout state, destination, held);
             let by = if is_text(in name, in "add") {
                 third.value
             } else {
@@ -1337,27 +1363,27 @@ fn step_a64(inout state: ChunkSeq[Cell], target: u64, in text: Slice[u8], in ins
             };
             adjust(inout state, destination, by);
         } else {
-            dirty(inout state, destination);
+            dirty_at(inout state, destination);
         }
     } else {
         dirty_set(inout state, writes(target, in text, in ins));
     }
 }
 
-// The label an instruction takes the address of, or NOT_FOUND.
+// The label an instruction takes the address of.
 fn address_taken(
     in program: Program,
     routine: Routine,
     in text: Slice[u8],
     in ins: Instruction,
-) -> u64 {
+) -> Option[u64] {
     let name = text[0..ins.name_end];
     if !is_text(in name, in "lea") && !is_text(in name, in "adr") {
-        return NOT_FOUND;
+        return Option::None;
     }
     let op = op_at(in ins, 1);
     if op.end == 0 {
-        NOT_FOUND
+        Option::None
     } else {
         label_line(in program, routine, in text[op.start..op.end])
     }
@@ -1375,48 +1401,41 @@ fn step(inout state: ChunkSeq[Cell], in program: Program, routine: Routine, i: u
     let name = text[0..ins.name_end];
     let first = op_at(in ins, 0);
     if is_trap(in name) {
-        return stops(FINDING_NONE, no_registers());
+        return stops(Option::None, no_registers());
     }
     if is_return(in name) {
         let through = register_location(arch, in first);
-        let return_address = value(
-            in state,
-            if through == NOT_FOUND {
-                A64_LR
-            } else {
-                through
-            },
-        );
+        let return_address = value(in state, through.unwrap_or(A64_LR));
         return exit(in state.as_slice(), routine, no_registers(), return_address);
     }
-    let symbol = if first.kind == OPERAND_SYM {
+    let symbol = if first.kind == OperandKind::Sym {
         text[first.start..first.end]
     } else {
         text[0..0]
     };
     if is_call(in name) {
-        let written = if first.kind == OPERAND_SYM {
+        let written = if first.kind == OperandKind::Sym {
             target_writes(in program, routine.target, in symbol)
         } else {
             caller_saved(routine.target)
         };
         return call(inout state, routine, written);
     }
-    let local = if first.kind == OPERAND_SYM {
+    let local = if first.kind == OperandKind::Sym {
         label_line(in program, routine, in symbol)
     } else {
-        NOT_FOUND
+        Option::None
     };
     if is_jump(arch, in name) {
-        if local != NOT_FOUND {
+        if local.is_some() {
             return Flow {
                 falls: false,
                 jumps: local,
-                wrong: FINDING_NONE,
+                wrong: Option::None,
                 registers: no_registers(),
             };
         }
-        let written = if first.kind == OPERAND_SYM {
+        let written = if first.kind == OperandKind::Sym {
             target_writes(in program, routine.target, in symbol)
         } else {
             caller_saved(routine.target)
@@ -1429,7 +1448,7 @@ fn step(inout state: ChunkSeq[Cell], in program: Program, routine: Routine, i: u
         // operand.
         let last = op_at(in ins, ins.ops.len() -% 1);
         let mut flow = onward();
-        if last.kind == OPERAND_SYM {
+        if last.kind == OperandKind::Sym {
             flow.jumps = label_line(in program, routine, in text[last.start..last.end]);
         }
         return flow;
@@ -1464,7 +1483,7 @@ pub fn correct_sigils(inout program: Program) {
 }
 
 // The first line that does not name what its instruction writes.
-fn check_writes(in program: Program, routine: Routine) -> Finding {
+fn check_writes(in program: Program, routine: Routine) -> Option[Finding] {
     let arch = arch_of(routine.target);
     for i in 0..routine.count {
         let line = line_at(in program, routine.first +% i);
@@ -1485,17 +1504,18 @@ fn check_writes(in program: Program, routine: Routine) -> Finding {
             } else {
                 FINDING_WRITES
             };
-            return finding(routine, line.source_line, kind, want);
+            return Option::Some(finding(routine, line.source_line, kind, want));
         }
         if !same_set(want, line.written) {
-            return finding(routine, line.source_line, FINDING_WRITES, want);
+            return Option::Some(finding(routine, line.source_line, FINDING_WRITES, want));
         }
         let sigil = sigil_of(routine.target, in text, in ins);
         if sigil != line.sigil {
-            return finding(routine, line.source_line, FINDING_SIGIL +% sigil, no_registers());
+            let kind = FINDING_SIGIL +% sigil;
+            return Option::Some(finding(routine, line.source_line, kind, no_registers()));
         }
     }
-    finding(routine, 0, FINDING_NONE, no_registers())
+    Option::None
 }
 
 fn finding(routine: Routine, source_line: u64, kind: u64, registers: Set) -> Finding {
@@ -1549,9 +1569,12 @@ fn entry_states(in program: Program, routine: Routine) -> Lines {
             let text = program.text[line.start..line.end];
             let ins = parse(arch, in text);
             let label = address_taken(in program, routine, in text, in ins);
-            if label != NOT_FOUND {
-                fresh(inout state, false);
-                let _ = meet(inout entry.states, inout entry.seen, label, in state);
+            match label {
+                Option::Some(to) => {
+                    fresh(inout state, false);
+                    let _ = meet(inout entry.states, inout entry.seen, to, in state);
+                },
+                Option::None => {},
             }
         }
     }
@@ -1571,10 +1594,11 @@ fn entry_states(in program: Program, routine: Routine) -> Lines {
             {
                 changed = true;
             }
-            if flow.jumps != NOT_FOUND
-                && meet(inout entry.states, inout entry.seen, flow.jumps, in state)
-            {
-                changed = true;
+            match flow.jumps {
+                Option::Some(to) => if meet(inout entry.states, inout entry.seen, to, in state) {
+                    changed = true;
+                },
+                Option::None => {},
             }
         }
         if changed {
@@ -1595,9 +1619,10 @@ fn entry_states(in program: Program, routine: Routine) -> Lines {
 }
 
 // The first exit or call of `routine` that is wrong.
-fn check_flow(in program: Program, routine: Routine) -> Finding {
+fn check_flow(in program: Program, routine: Routine) -> Option[Finding] {
     if routine.count == 0 {
-        return finding(routine, routine.source_line, FINDING_FALLOFF, no_registers());
+        let line = routine.source_line;
+        return Option::Some(finding(routine, line, FINDING_FALLOFF, no_registers()));
     }
     let entry = entry_states(in program, routine);
     let mut state = ChunkSeq::new[Cell]();
@@ -1609,16 +1634,20 @@ fn check_flow(in program: Program, routine: Routine) -> Finding {
             put(inout state, k, get(in entry.states.as_slice(), (i *% STRIDE) +% k));
         }
         let flow = step(inout state, in program, routine, i);
-        if flow.wrong != FINDING_NONE {
-            let line = line_at(in program, routine.first +% i);
-            return finding(routine, line.source_line, flow.wrong, flow.registers);
+        match flow.wrong {
+            Option::Some(wrong) => {
+                let line = line_at(in program, routine.first +% i);
+                return Option::Some(finding(routine, line.source_line, wrong, flow.registers));
+            },
+            Option::None => {},
         }
         if flow.falls && i +% 1 == routine.count && entry.seen.try_get(i).unwrap_or(false) {
             let line = line_at(in program, routine.first +% i);
-            return finding(routine, line.source_line, FINDING_FALLOFF, no_registers());
+            let at = line.source_line;
+            return Option::Some(finding(routine, at, FINDING_FALLOFF, no_registers()));
         }
     }
-    finding(routine, 0, FINDING_NONE, no_registers())
+    Option::None
 }
 
 // ------------------------------------------------------- unwind tables
@@ -1874,19 +1903,17 @@ fn measure(
             continue;
         }
         let op = op_at(in ins, 0);
-        if op.kind != OPERAND_SYM {
+        if op.kind != OperandKind::Sym {
             indirect = true;
             continue;
         }
         let through = text[op.start..op.end];
-        if jump && label_line(in program, routine, in through) != NOT_FOUND {
+        if jump && label_line(in program, routine, in through).is_some() {
             continue;
         }
-        let target = routine_named(in program, routine.target, in through);
-        if target == NOT_FOUND {
-            indirect = true;
-        } else {
-            callees.push(target);
+        match routine_named(in program, routine.target, in through) {
+            Option::Some(target) => callees.push(target),
+            Option::None => indirect = true,
         }
     }
     if arch == ARCH_X86_64 && routine.frame != FRAME_STUB {
@@ -1984,8 +2011,8 @@ copy struct Value {
 copy struct Passed {
     after: Secrets,
     falls: bool,
-    jumps: u64,
-    wrong: u64,
+    jumps: Option[u64],
+    wrong: Option[u64],
     registers: Set,
 }
 
@@ -2032,17 +2059,16 @@ fn meet_secrets(inout lines: ChunkSeq[Secrets], at: u64, from: Secrets) -> bool 
 }
 
 fn operand_value(arch: u64, at: Secrets, in op: Operand) -> Value {
-    if op.kind == OPERAND_IMM {
+    if op.kind == OperandKind::Imm {
         Value { secret: false, zero: op.value == 0 }
-    } else if op.kind == OPERAND_MEM {
+    } else if op.kind == OperandKind::Mem {
         Value { secret: true, zero: false }
-    } else if op.kind == OPERAND_REG {
-        let location = register_location(arch, in op);
+    } else if op.kind == OperandKind::Reg {
         // AArch64's zero register has no location.
-        if location == NOT_FOUND {
-            Value { secret: false, zero: true }
-        } else {
-            Value { secret: has(at.tainted, location), zero: has(at.zero, location) }
+        match register_location(arch, in op) {
+            Option::Some(location) =>
+                Value { secret: has(at.tainted, location), zero: has(at.zero, location) },
+            Option::None => Value { secret: false, zero: true },
         }
     } else {
         Value { secret: false, zero: false }
@@ -2051,8 +2077,8 @@ fn operand_value(arch: u64, at: Secrets, in op: Operand) -> Value {
 
 // Whether the base or index register of the memory operand `op` may be secret.
 fn secret_address(arch: u64, at: Secrets, in op: Operand) -> bool {
-    has(at.tainted, location_of(arch, op.reg, op.class))
-        || has(at.tainted, location_of(arch, op.index, CLASS_GPR))
+    has_at(at.tainted, address_location(arch, op.base, op.class))
+        || has_at(at.tainted, address_location(arch, op.index, CLASS_GPR))
 }
 
 // What the instruction gives the registers it writes.
@@ -2060,13 +2086,13 @@ fn result_of(arch: u64, at: Secrets, in name: Slice[u8], in ins: Instruction) ->
     let first = op_at(in ins, 0);
     let second = op_at(in ins, 1);
     let kept = operand_value(arch, at, in first);
-    if place_of(in name, in UNVOUCHED) != NOT_FOUND {
+    if place_of(in name, in UNVOUCHED).is_some() {
         return Value { secret: true, zero: false };
     }
     if arch == ARCH_X86_64
-        && place_of(in name, in X86_ZERO_IDIOMS) != NOT_FOUND
-        && first.kind == OPERAND_REG
-        && second.kind == OPERAND_REG
+        && place_of(in name, in X86_ZERO_IDIOMS).is_some()
+        && first.kind == OperandKind::Reg
+        && second.kind == OperandKind::Reg
         && first.reg == second.reg
         && first.class == second.class
     {
@@ -2075,7 +2101,7 @@ fn result_of(arch: u64, at: Secrets, in name: Slice[u8], in ins: Instruction) ->
     if is_text(in name, in "lea") {
         return Value { secret: secret_address(arch, at, in second), zero: false };
     }
-    if place_of(in name, in COPIES) != NOT_FOUND {
+    if place_of(in name, in COPIES).is_some() {
         return operand_value(arch, at, in second);
     }
     if is_text(in name, in "movk") {
@@ -2084,7 +2110,7 @@ fn result_of(arch: u64, at: Secrets, in name: Slice[u8], in ins: Instruction) ->
     }
     // An x86-64 instruction of two operands also reads its destination.
     let mut secret = arch == ARCH_X86_64 && kept.secret;
-    if place_of(in name, in X86_CARRY_USERS) != NOT_FOUND {
+    if place_of(in name, in X86_CARRY_USERS).is_some() {
         secret = secret || has(at.tainted, LOCATION_FLAGS);
     }
     for i in 1..ins.ops.len() {
@@ -2114,17 +2140,17 @@ fn write_secrets(target: u64, at: Secrets, in text: Slice[u8], in ins: Instructi
     }
 }
 
-fn halts(at: Secrets, wrong: u64, registers: Set) -> Passed {
-    Passed { after: at, falls: false, jumps: NOT_FOUND, wrong, registers }
+fn halts(at: Secrets, wrong: Option[u64], registers: Set) -> Passed {
+    Passed { after: at, falls: false, jumps: Option::None, wrong, registers }
 }
 
 // Leaving the routine, every `scratch` register must be zero.
 fn leaves(routine: Routine, at: Secrets) -> Passed {
     let left = without(routine.scratch, at.zero);
     let wrong = if is_empty(left) {
-        FINDING_NONE
+        Option::None
     } else {
-        FINDING_SCRATCH
+        Option::Some(FINDING_SCRATCH)
     };
     halts(at, wrong, left)
 }
@@ -2135,8 +2161,8 @@ fn pass(in program: Program, routine: Routine, i: u64, at: Secrets) -> Passed {
     let onwards = Passed {
         after: at,
         falls: true,
-        jumps: NOT_FOUND,
-        wrong: FINDING_NONE,
+        jumps: Option::None,
+        wrong: Option::None,
         registers: no_registers(),
     };
     if line.kind != LINE_INSTRUCTION {
@@ -2148,62 +2174,65 @@ fn pass(in program: Program, routine: Routine, i: u64, at: Secrets) -> Passed {
     let name = text[0..ins.name_end];
     let first = op_at(in ins, 0);
     if is_trap(in name) {
-        return halts(at, FINDING_NONE, no_registers());
+        return halts(at, Option::None, no_registers());
     }
     if is_return(in name) {
         return leaves(routine, at);
     }
     if is_branch(arch, in name) {
-        return halts(at, FINDING_TIMED_BRANCH, no_registers());
+        return halts(at, Option::Some(FINDING_TIMED_BRANCH), no_registers());
     }
-    if place_of(in name, in DIVISIONS) != NOT_FOUND {
-        return halts(at, FINDING_TIMED_DIVISION, no_registers());
+    if place_of(in name, in DIVISIONS).is_some() {
+        return halts(at, Option::Some(FINDING_TIMED_DIVISION), no_registers());
     }
     for k in 0..ins.ops.len() {
         let op = op_at(in ins, k);
         // `lea` only computes the address.
-        if op.kind == OPERAND_MEM
+        if op.kind == OperandKind::Mem
             && !is_text(in name, in "lea")
             && secret_address(arch, at, in op)
         {
-            return halts(at, FINDING_SECRET_ADDRESS, no_registers());
+            return halts(at, Option::Some(FINDING_SECRET_ADDRESS), no_registers());
         }
     }
-    let symbol = if first.kind == OPERAND_SYM {
+    let symbol = if first.kind == OperandKind::Sym {
         text[first.start..first.end]
     } else {
         text[0..0]
     };
     let calls = is_call(in name);
     if calls || is_jump(arch, in name) {
-        let local = if calls || first.kind != OPERAND_SYM {
-            NOT_FOUND
+        let local = if calls || first.kind != OperandKind::Sym {
+            Option::None
         } else {
             label_line(in program, routine, in symbol)
         };
-        if local != NOT_FOUND {
+        if local.is_some() {
             return Passed {
                 after: at,
                 falls: false,
                 jumps: local,
-                wrong: FINDING_NONE,
+                wrong: Option::None,
                 registers: no_registers(),
             };
         }
-        let entered = if first.kind == OPERAND_SYM {
+        let entered = if first.kind == OperandKind::Sym {
             routine_named(in program, routine.target, in symbol)
         } else {
-            NOT_FOUND
+            Option::None
         };
-        if entered == NOT_FOUND || !routine_at(in program, entered).const_time {
-            return halts(at, FINDING_TIMED_CALL, no_registers());
+        let Option::Some(named) = entered else {
+            return halts(at, Option::Some(FINDING_TIMED_CALL), no_registers());
+        };
+        let callee = routine_at(in program, named);
+        if !callee.const_time {
+            return halts(at, Option::Some(FINDING_TIMED_CALL), no_registers());
         }
-        let callee = routine_at(in program, entered);
         // Entered by its name, the callee takes its public roles on trust.
         if program.text[callee.name_start..callee.name_end].eq(in symbol)
             && !is_empty(both(at.tainted, callee.public))
         {
-            return halts(at, FINDING_SECRET_ARGUMENT, no_registers());
+            return halts(at, Option::Some(FINDING_SECRET_ARGUMENT), no_registers());
         }
         if !calls {
             return leaves(routine, at);
@@ -2219,23 +2248,23 @@ fn pass(in program: Program, routine: Routine, i: u64, at: Secrets) -> Passed {
                 zero: without(at.zero, written),
             },
             falls: true,
-            jumps: NOT_FOUND,
-            wrong: FINDING_NONE,
+            jumps: Option::None,
+            wrong: Option::None,
             registers: no_registers(),
         };
     }
     Passed {
         after: write_secrets(routine.target, at, in text, in ins),
         falls: true,
-        jumps: NOT_FOUND,
-        wrong: FINDING_NONE,
+        jumps: Option::None,
+        wrong: Option::None,
         registers: no_registers(),
     }
 }
 
 // The first line of a `@const_time` routine whose timing may depend on a
 // secret, or that leaves one in a `scratch` register.
-fn check_secrets(in program: Program, routine: Routine) -> Finding {
+fn check_secrets(in program: Program, routine: Routine) -> Option[Finding] {
     let arch = arch_of(routine.target);
     let none = Secrets { seen: false, tainted: no_registers(), zero: no_registers() };
     let mut lines = ChunkSeq::new[Secrets]();
@@ -2253,8 +2282,11 @@ fn check_secrets(in program: Program, routine: Routine) -> Finding {
             let text = program.text[line.start..line.end];
             let ins = parse(arch, in text);
             let label = address_taken(in program, routine, in text, in ins);
-            if label != NOT_FOUND {
-                let _ = meet_secrets(inout lines, label, entry_secrets(routine, false));
+            match label {
+                Option::Some(to) => {
+                    let _ = meet_secrets(inout lines, to, entry_secrets(routine, false));
+                },
+                Option::None => {},
             }
         }
     }
@@ -2272,8 +2304,11 @@ fn check_secrets(in program: Program, routine: Routine) -> Finding {
             {
                 changed = true;
             }
-            if passed.jumps != NOT_FOUND && meet_secrets(inout lines, passed.jumps, passed.after) {
-                changed = true;
+            match passed.jumps {
+                Option::Some(to) => if meet_secrets(inout lines, to, passed.after) {
+                    changed = true;
+                },
+                Option::None => {},
             }
         }
         if changed {
@@ -2291,41 +2326,37 @@ fn check_secrets(in program: Program, routine: Routine) -> Finding {
     }
     for i in 0..routine.count {
         let passed = pass(in program, routine, i, lines.try_get(i).unwrap_or(none));
-        if passed.wrong != FINDING_NONE {
-            let line = line_at(in program, routine.first +% i);
-            return finding(routine, line.source_line, passed.wrong, passed.registers);
+        match passed.wrong {
+            Option::Some(wrong) => {
+                let line = line_at(in program, routine.first +% i);
+                return Option::Some(finding(routine, line.source_line, wrong, passed.registers));
+            },
+            Option::None => {},
         }
     }
-    finding(routine, 0, FINDING_NONE, no_registers())
+    Option::None
 }
 
 // The first thing wrong in the program's routines.
-pub fn check(in program: Program) -> Finding {
+pub fn check(in program: Program) -> Option[Finding] {
     for r in 0..program.routines.len() {
         let routine = routine_at(in program, r);
         let written = check_writes(in program, routine);
-        if written.kind != FINDING_NONE {
+        if written.is_some() {
             return written;
         }
         let flow = check_flow(in program, routine);
-        if flow.kind != FINDING_NONE {
+        if flow.is_some() {
             return flow;
         }
         if routine.const_time {
             let timed = check_secrets(in program, routine);
-            if timed.kind != FINDING_NONE {
+            if timed.is_some() {
                 return timed;
             }
         }
     }
-    Finding {
-        kind: FINDING_NONE,
-        source_line: 0,
-        source_start: 0,
-        source_end: 0,
-        target: 0,
-        registers: no_registers(),
-    }
+    Option::None
 }
 
 // ------------------------------------------------------------- names

@@ -27,6 +27,7 @@ use self::cbor::{
     i64_bits,
     int_nodes_eq,
     is_i64,
+    is_kind,
     kind,
     materialize_bytes,
     put_str,
@@ -36,6 +37,7 @@ use self::cbor::{
     str_len,
     str_nodes_eq,
     text_eq_s,
+    word,
 };
 use self::reader::put;
 
@@ -81,6 +83,7 @@ const EC2_X_NARG: u64 = 1;
 const EC2_Y_NARG: u64 = 2;
 
 // Algorithm encodings in output words.
+@allow(adhoc_sentinel_protocol, reason = "the algorithm tag of a header in the output words")
 pub const ALG_NONE: u64 = 0;
 pub const ALG_ASSIGNED: u64 = 1;
 pub const ALG_PRIVATE: u64 = 2;
@@ -103,29 +106,31 @@ fn key_err(what: u64) -> Never eff [Fail[AtErr]] {
 
 // Whether `node` is a CBOR label (`Int(i64)` or `Text`).
 fn is_label(in n: Slice[u64], node: u64) -> bool {
-    is_i64(in n, node) || kind(in n, node) == K_TEXT
+    is_i64(in n, node) || is_kind(in n, node, K_TEXT)
 }
 
 // Whether two CBOR label nodes represent the same label.
 fn label_eq(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], a: u64, c: u64) -> bool {
     let ka = kind(in n, a);
     let kc = kind(in n, c);
-    if ka == K_TEXT || kc == K_TEXT {
-        return ka == K_TEXT && kc == K_TEXT && str_nodes_eq(in b, in s, in n, a, c);
+    if ka == Option::Some(K_TEXT) || kc == Option::Some(K_TEXT) {
+        return ka == Option::Some(K_TEXT)
+            && kc == Option::Some(K_TEXT)
+            && str_nodes_eq(in b, in s, in n, a, c);
     }
     int_nodes_eq(in n, a, c)
 }
 
 // IANA Algorithm check (coset::iana::Algorithm + private use < -65536).
 // Returns 0 = invalid, 1 = assigned, 2 = private.
-fn classify_alg_int(k: u64, a: u64) -> u64 {
-    if k == K_UINT {
+fn classify_alg_int(k: Option[u64], a: u64) -> u64 {
+    if k == Option::Some(K_UINT) {
         if a <= 7 || (a >= 10 && a <= 15) || (a >= 24 && a <= 26) || (a >= 30 && a <= 34) {
             1
         } else {
             0
         }
-    } else if k == K_NINT && a <= I64_MAX {
+    } else if k == Option::Some(K_NINT) && a <= I64_MAX {
         // value = -1 - a
         if a > 65535 {
             2
@@ -145,16 +150,16 @@ fn classify_alg_int(k: u64, a: u64) -> u64 {
 }
 
 // IANA HeaderParameter check (coset::iana::HeaderParameter).
-fn valid_header_param_int(k: u64, a: u64) -> bool {
-    if k != K_UINT {
+fn valid_header_param_int(k: Option[u64], a: u64) -> bool {
+    if k != Option::Some(K_UINT) {
         return false;
     }
     a <= 7 || a == 9 || a == 10 || (a >= 32 && a <= 35) || a == 256 || a == 257
 }
 
 // IANA CoapContentFormat check (coset::iana::CoapContentFormat).
-fn valid_content_format_int(k: u64, a: u64) -> bool {
-    if k != K_UINT {
+fn valid_content_format_int(k: Option[u64], a: u64) -> bool {
+    if k != Option::Some(K_UINT) {
         return false;
     }
     a == 0
@@ -183,13 +188,13 @@ fn valid_content_format_int(k: u64, a: u64) -> bool {
 }
 
 // IANA KeyType check (0..=6).
-fn valid_kty_int(k: u64, a: u64) -> bool {
-    k == K_UINT && a <= 6
+fn valid_kty_int(k: Option[u64], a: u64) -> bool {
+    k == Option::Some(K_UINT) && a <= 6
 }
 
 // IANA KeyOperation check (1..=10).
-fn valid_key_op_int(k: u64, a: u64) -> bool {
-    k == K_UINT && a >= 1 && a <= 10
+fn valid_key_op_int(k: Option[u64], a: u64) -> bool {
+    k == Option::Some(K_UINT) && a >= 1 && a <= 10
 }
 
 // Whether bytes `(b0, b1, b2)` starting at UTF-8 codepoint `idx` in a
@@ -278,7 +283,7 @@ fn node_byte(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], node: u64, pos:
             return 0;
         }
         let slot = node +% (2 +% (c *% 2));
-        let off = kind(in n, slot);
+        let off = word(in n, slot);
         let len = arg(in n, slot);
         if rem < len {
             return str_byte(in b, in s, off, rem);
@@ -305,7 +310,7 @@ fn valid_content_type_text(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], n
             return slashes == 1;
         }
         let slot = node +% (2 +% (c *% 2));
-        let off = kind(in n, slot);
+        let off = word(in n, slot);
         let len = arg(in n, slot);
         let mut j = 0;
         loop {
@@ -349,7 +354,7 @@ fn empty_header_info() -> HeaderInfo {
 fn validate_alg_node(in n: Slice[u64], val: u64, field: u64, reason: u64) -> (u64, u64)
     eff [Fail[AErr]] {
     let k = kind(in n, val);
-    if k == K_TEXT {
+    if k == Option::Some(K_TEXT) {
         return (ALG_TEXT, 0);
     }
     let a = arg(in n, val);
@@ -375,17 +380,17 @@ fn validate_cose_signature(
     if depth >= MAX_HEADER_DEPTH {
         cbor_err(field, reason);
     }
-    if kind(in n, node) != K_ARRAY || arg(in n, node) != 3 {
+    if !is_kind(in n, node, K_ARRAY) || arg(in n, node) != 3 {
         cbor_err(field, reason);
     }
     let e0 = node +% 2;
     let e1 = skip(in n, e0);
     let e2 = skip(in n, e1);
-    if kind(in n, e2) != K_BYTES {
+    if !is_kind(in n, e2, K_BYTES) {
         cbor_err(field, reason);
     }
     validate_header(in b, inout s, inout sc, inout n, inout st, e1, depth +% 1, field, reason);
-    if kind(in n, e0) != K_BYTES {
+    if !is_kind(in n, e0, K_BYTES) {
         cbor_err(field, reason);
     }
     if str_len(in n, e0) > 0 {
@@ -422,7 +427,7 @@ fn validate_header(
     if depth >= MAX_HEADER_DEPTH {
         cbor_err(field, reason);
     }
-    if kind(in n, map_node) != K_MAP {
+    if !is_kind(in n, map_node, K_MAP) {
         cbor_err(field, reason);
     }
     let count = arg(in n, map_node);
@@ -456,14 +461,14 @@ fn validate_header(
         }
         let val = skip(in n, at);
         let next_at = skip(in n, val);
-        if kind(in n, at) == K_UINT {
+        if is_kind(in n, at, K_UINT) {
             let lbl = arg(in n, at);
             if lbl == H_ALG {
                 let (ak, av) = validate_alg_node(in n, val, field, reason);
                 info.alg_kind = ak;
                 info.alg_val = av;
             } else if lbl == H_CRIT {
-                if kind(in n, val) != K_ARRAY || arg(in n, val) == 0 {
+                if !is_kind(in n, val, K_ARRAY) || arg(in n, val) == 0 {
                     cbor_err(field, reason);
                 }
                 let cc = arg(in n, val);
@@ -474,7 +479,7 @@ fn validate_header(
                         break;
                     }
                     let ck = kind(in n, cat);
-                    if ck != K_TEXT && !valid_header_param_int(ck, arg(in n, cat)) {
+                    if ck != Option::Some(K_TEXT) && !valid_header_param_int(ck, arg(in n, cat)) {
                         cbor_err(field, reason);
                     }
                     cat = skip(in n, cat);
@@ -482,7 +487,7 @@ fn validate_header(
                 }
             } else if lbl == H_CONTENT_TYPE {
                 let vk = kind(in n, val);
-                if vk == K_TEXT {
+                if vk == Option::Some(K_TEXT) {
                     if !valid_content_type_text(in b, in s, in n, val) {
                         cbor_err(field, reason);
                     }
@@ -495,26 +500,26 @@ fn validate_header(
                     cbor_err(field, reason);
                 }
             } else if lbl == H_KID {
-                if kind(in n, val) != K_BYTES || str_len(in n, val) == 0 {
+                if !is_kind(in n, val, K_BYTES) || str_len(in n, val) == 0 {
                     cbor_err(field, reason);
                 }
             } else if lbl == H_IV {
-                if kind(in n, val) != K_BYTES || str_len(in n, val) == 0 {
+                if !is_kind(in n, val, K_BYTES) || str_len(in n, val) == 0 {
                     cbor_err(field, reason);
                 }
                 has_iv = true;
             } else if lbl == H_PARTIAL_IV {
-                if kind(in n, val) != K_BYTES || str_len(in n, val) == 0 {
+                if !is_kind(in n, val, K_BYTES) || str_len(in n, val) == 0 {
                     cbor_err(field, reason);
                 }
                 has_piv = true;
             } else if lbl == H_COUNTER_SIG {
-                if kind(in n, val) != K_ARRAY || arg(in n, val) == 0 {
+                if !is_kind(in n, val, K_ARRAY) || arg(in n, val) == 0 {
                     cbor_err(field, reason);
                 }
                 let f0 = val +% 2;
                 let fk = kind(in n, f0);
-                if fk == K_BYTES {
+                if fk == Option::Some(K_BYTES) {
                     validate_cose_signature(
                         in b,
                         inout s,
@@ -526,7 +531,7 @@ fn validate_header(
                         field,
                         reason,
                     );
-                } else if fk == K_ARRAY {
+                } else if fk == Option::Some(K_ARRAY) {
                     let scount = arg(in n, val);
                     let mut si = 0;
                     let mut sat = f0;
@@ -553,7 +558,7 @@ fn validate_header(
                 }
             } else if lbl == H_CORIM_META {
                 info.has_meta = 1;
-                info.meta_is_bytes = if kind(in n, val) == K_BYTES { 1 } else { 0 };
+                info.meta_is_bytes = if is_kind(in n, val, K_BYTES) { 1 } else { 0 };
                 info.meta_node = val;
             }
             if has_iv && has_piv {
@@ -581,28 +586,28 @@ pub fn parse_sign1_node(
     reason: u64,
     inout w: Slice[u64],
 ) -> (u64, u64) eff [Fail[AErr]] {
-    if kind(in n, root) != K_TAG || arg(in n, root) != COSE_SIGN1_TAG {
+    if !is_kind(in n, root, K_TAG) || arg(in n, root) != COSE_SIGN1_TAG {
         cbor_err(field, reason);
     }
     let arr = root +% 2;
-    if kind(in n, arr) != K_ARRAY || arg(in n, arr) != 4 {
+    if !is_kind(in n, arr, K_ARRAY) || arg(in n, arr) != 4 {
         cbor_err(field, reason);
     }
     let e0 = arr +% 2;
     let e1 = skip(in n, e0);
     let e2 = skip(in n, e1);
     let e3 = skip(in n, e2);
-    if kind(in n, e3) != K_BYTES {
+    if !is_kind(in n, e3, K_BYTES) {
         cbor_err(field, reason);
     }
     let pk = kind(in n, e2);
-    if pk != K_BYTES && pk != K_NULL {
+    if pk != Option::Some(K_BYTES) && pk != Option::Some(K_NULL) {
         cbor_err(field, reason);
     }
-    let has_payload = if pk == K_BYTES { 1 } else { 0 };
+    let has_payload = if pk == Option::Some(K_BYTES) { 1 } else { 0 };
     handle Fail[AErr] in {
         validate_header(in b, inout s, inout sc, inout n, inout st, e1, 0, field, reason);
-        if kind(in n, e0) != K_BYTES {
+        if !is_kind(in n, e0, K_BYTES) {
             cbor_err(field, reason);
         }
         put_str(in n, e0, inout w);
@@ -743,7 +748,7 @@ fn copy_str_to_sec1(
             return;
         }
         let slot = node +% (2 +% (c *% 2));
-        let off = kind(in n, slot);
+        let off = word(in n, slot);
         let len = arg(in n, slot);
         if off >= SCRATCH_BIT {
             let soff = off -% SCRATCH_BIT;
@@ -782,7 +787,7 @@ pub fn cose_key_p384(
         raise(e, k) => key_err(KEY_WHAT_BAD_RAK)
     };
     let m = 1;
-    if kind(in n, m) != K_MAP {
+    if !is_kind(in n, m, K_MAP) {
         key_err(KEY_WHAT_BAD_RAK);
     }
     let count = arg(in n, m);
@@ -816,29 +821,29 @@ pub fn cose_key_p384(
         let next_at = skip(in n, val);
         let ak = kind(in n, at);
         let aa = arg(in n, at);
-        if ak == K_UINT {
+        if ak == Option::Some(K_UINT) {
             if aa == KP_KTY {
                 let vk = kind(in n, val);
                 let va = arg(in n, val);
-                if vk != K_TEXT && !valid_kty_int(vk, va) {
+                if vk != Option::Some(K_TEXT) && !valid_kty_int(vk, va) {
                     key_err(KEY_WHAT_BAD_RAK);
                 }
-                if vk == K_UINT && va == 0 {
+                if vk == Option::Some(K_UINT) && va == 0 {
                     key_err(KEY_WHAT_BAD_RAK);
                 }
                 kty_seen = true;
-                kty_is_ec2 = vk == K_UINT && va == KTY_EC2;
+                kty_is_ec2 = vk == Option::Some(K_UINT) && va == KTY_EC2;
             } else if aa == KP_KID {
-                if kind(in n, val) != K_BYTES || str_len(in n, val) == 0 {
+                if !is_kind(in n, val, K_BYTES) || str_len(in n, val) == 0 {
                     key_err(KEY_WHAT_BAD_RAK);
                 }
             } else if aa == KP_ALG {
                 let vk = kind(in n, val);
-                if vk != K_TEXT && classify_alg_int(vk, arg(in n, val)) == 0 {
+                if vk != Option::Some(K_TEXT) && classify_alg_int(vk, arg(in n, val)) == 0 {
                     key_err(KEY_WHAT_BAD_RAK);
                 }
             } else if aa == KP_KEY_OPS {
-                if kind(in n, val) != K_ARRAY || arg(in n, val) == 0 {
+                if !is_kind(in n, val, K_ARRAY) || arg(in n, val) == 0 {
                     key_err(KEY_WHAT_BAD_RAK);
                 }
                 let kc = arg(in n, val);
@@ -849,7 +854,7 @@ pub fn cose_key_p384(
                         break;
                     }
                     let opk = kind(in n, kat);
-                    if opk != K_TEXT && !valid_key_op_int(opk, arg(in n, kat)) {
+                    if opk != Option::Some(K_TEXT) && !valid_key_op_int(opk, arg(in n, kat)) {
                         key_err(KEY_WHAT_BAD_RAK);
                     }
                     let mut kj = 0;
@@ -867,10 +872,12 @@ pub fn cose_key_p384(
                     kat = skip(in n, kat);
                     ki = ki +% 1;
                 }
-            } else if aa == KP_BASE_IV && (kind(in n, val) != K_BYTES || str_len(in n, val) == 0) {
+            } else if aa == KP_BASE_IV
+                && (!is_kind(in n, val, K_BYTES) || str_len(in n, val) == 0)
+            {
                 key_err(KEY_WHAT_BAD_RAK);
             }
-        } else if ak == K_NINT {
+        } else if ak == Option::Some(K_NINT) {
             if aa == EC2_CRV_NARG {
                 crv_node = val;
             } else if aa == EC2_X_NARG {
@@ -888,13 +895,13 @@ pub fn cose_key_p384(
     if !kty_is_ec2 {
         key_err(KEY_WHAT_NOT_EC2);
     }
-    if crv_node == 0 || kind(in n, crv_node) != K_UINT || arg(in n, crv_node) != CRV_P384 {
+    if crv_node == 0 || !is_kind(in n, crv_node, K_UINT) || arg(in n, crv_node) != CRV_P384 {
         key_err(KEY_WHAT_NOT_P384);
     }
-    if x_node == 0 || kind(in n, x_node) != K_BYTES || str_len(in n, x_node) != P384_COORD_LEN {
+    if x_node == 0 || !is_kind(in n, x_node, K_BYTES) || str_len(in n, x_node) != P384_COORD_LEN {
         key_err(KEY_WHAT_COORD);
     }
-    if y_node == 0 || kind(in n, y_node) != K_BYTES || str_len(in n, y_node) != P384_COORD_LEN {
+    if y_node == 0 || !is_kind(in n, y_node, K_BYTES) || str_len(in n, y_node) != P384_COORD_LEN {
         key_err(KEY_WHAT_COORD);
     }
     out_sec1.try_set(0, wrapping_u8(SEC1_UNCOMPRESSED));
