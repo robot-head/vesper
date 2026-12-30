@@ -82,6 +82,7 @@ use @vesper/place-ir-lower::ast::{
     FnSpan,
     Gn,
     Hd,
+    LET_STATEMENT,
     MATCH_OR_LIMIT,
     MATCH_ROW_WORDS,
     MATCH_WRITABLE,
@@ -1463,6 +1464,67 @@ fn lower_handler_head(
     idx
 }
 
+// The name of the local that holds a callee written as a value.
+const CALLED_PREFIX: Str = "$called";
+
+// The call `id` with a callee written as a value, as in `(|x| x)(1)` or
+// `(if c { f } else { g })(1)`, is `{ let callee = ..; callee(1) }`: the callee
+// is evaluated first either way, and the call of a local is what is typed and
+// compiled. Any other call is `id` itself.
+fn bind_called_value(inout lc: LowerCtx, id: u64) -> u64 {
+    let call = lc.ir.ex(id);
+    let callee = lc.ir.ex(call.a);
+    if callee.kind != X_CLOSURE
+        && callee.kind != X_IF
+        && callee.kind != X_MATCH
+        && callee.kind != X_BLOCK
+    {
+        return id;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in CALLED_PREFIX.as_bytes());
+    push_decimal(inout bytes, id);
+    let symbol = widen_u64(lc.names.intern(in bytes.as_slice()));
+    let pattern = lc.ir.pts.len();
+    lc.ir.pts
+        .push(Pt { kind: Pat::Bind, s0: callee.s0, s1: callee.s1, a: symbol, b: 0, c: 0, n: 0 });
+    mark_let_bound(inout lc, pattern, call.a);
+    let name = lc.ir.exs.len();
+    lc.ir.exs.push(Ex {
+        kind: X_NAME,
+        s0: callee.s0,
+        s1: callee.s1,
+        a: symbol,
+        b: 0,
+        c: 0,
+        n: 0,
+        m: 0,
+        x: 0,
+    });
+    let mut applied = call;
+    applied.a = name;
+    let tail = lc.ir.exs.len();
+    lc.ir.exs.push(applied);
+    let mut statement = ChunkSeq::new[u64]();
+    statement.push(LET_STATEMENT);
+    statement.push(pattern);
+    statement.push(call.a);
+    let statements = push_xs(inout lc, in statement.as_slice());
+    let block = lc.ir.exs.len();
+    lc.ir.exs.push(Ex {
+        kind: X_BLOCK,
+        s0: call.s0,
+        s1: call.s1,
+        a: statements,
+        b: tail,
+        c: 0,
+        n: 1,
+        m: 0,
+        x: 0,
+    });
+    block
+}
+
 // Marks the closure literal `value` when the `let` pattern `pattern` binds it
 // to one name.
 fn mark_let_bound(inout lc.{ir}: LowerCtx, pattern: u64, value: u64) {
@@ -1812,7 +1874,7 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
         };
         let idx = lc.ir.exs.len();
         lc.ir.exs.push(Ex { kind: X_CALL, s0, s1, a: callee, b: b0, c: c0, n, m, x: iclass });
-        return idx;
+        return bind_called_value(inout lc, idx);
     }
     if e.kind == 7 {
         let (place, pass) = field_receiver(inout lc, in ast, mod_idx, e);
