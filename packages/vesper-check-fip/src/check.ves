@@ -221,6 +221,32 @@ pub fn fip_new(sink input_ctx: Ctx, sink ast: Ast) -> Fip {
     }
 }
 
+test {
+    use @vesper/check-data::input::{Reader, ctx_new};
+    use self::ast::read_ast;
+
+    fn test_a_view_owns_no_sequence_but_a_nested_box_counts() -> bool {
+        let ctx = ctx_new();
+        let mut reader = Reader { pos: 0 };
+        let ast = read_ast(inout reader, in "".as_bytes(), in ctx.nmap, in ctx.tmap);
+        let mut fip = fip_new(sink ctx, sink ast);
+        let view = fip.ctx.names.intern(in "View".as_bytes());
+        let unit = fip.ctx.types.unit;
+        let seq = fip.ctx.types.named1(fip.syms.chunk_seq, unit);
+        let borrowed = fip.ctx.types.named1(view, seq);
+        fip.ctx.world.box_active = false;
+        if !fip.owns_memory(seq) || fip.owns_memory(borrowed) {
+            return false;
+        }
+        fip.ctx.world.box_active = true;
+        let cell = fip.ctx.types.named1(fip.syms.box_, unit);
+        let nested = fip.ctx.types.named1(view, cell);
+        let pair = fip.ctx.types.tuple2(borrowed, nested);
+        let other = fip.ctx.types.named1(view, borrowed);
+        fip.contains_box(pair) && fip.contains_box(nested) && !fip.owns_memory(other)
+    }
+}
+
 fn put(inout r#out: ChunkSeq[u8], in text: Str) {
     r#out.extend(in text.as_bytes());
 }
@@ -576,7 +602,14 @@ impl Fip {
             return cached -% 1;
         }
         self.seen.clear();
-        let found = self.owned_visit(ty);
+        let mut concrete = !self.holes;
+        let boxes = self.ctx.world.box_active && self.may_reach_box(ty, inout concrete);
+        self.seen.clear();
+        let found = if boxes && concrete {
+            OWNS_BOX
+        } else {
+            self.owned_visit(ty, boxes)
+        };
         if slot >= self.box_memo.len() {
             self.box_memo.resize(inc(slot), 0);
         }
@@ -591,8 +624,55 @@ impl Fip {
                 || (node.name == self.syms.string && node.n == 0))
     }
 
-    fn owned_visit(inout self, ty: u32) -> u8 {
+    // A Box in a substituted field must come from either the field's
+    // declaration or a type argument. Check both, visiting the fields
+    // once per name and the arguments at every use. With no substitutions
+    // or hole and slot rules, this is the exact reachability question.
+    // Otherwise a positive answer needs the precise walk.
+    fn may_reach_box(inout self, ty: u32, inout concrete: bool) -> bool {
         if self.is_box(ty) {
+            return true;
+        }
+        let node = self.ctx.types.node(ty);
+        if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+            return false;
+        }
+        for i in 0..w(node.n) {
+            if self.may_reach_box(self.ctx.types.arg(ty, i), inout concrete) {
+                return true;
+            }
+        }
+        if node.kind != TyKind::Named {
+            return false;
+        }
+        let index = self.ctx.world.lookup(node.name);
+        if index == NONE32 {
+            return false;
+        }
+        for name in self.seen.as_slice() {
+            if name == node.name {
+                return false;
+            }
+        }
+        self.seen.push(node.name);
+        let adt = self.ctx.world.adt(index);
+        if adt.gn != 0 {
+            concrete = false;
+        }
+        for vi in 0..w(adt.vn) {
+            let variant = self.ctx.world.variant(add(w(adt.va), vi));
+            for fi in 0..w(variant.fc) {
+                let field = self.ctx.world.field(add(w(variant.fa), fi));
+                if self.may_reach_box(field.ty, inout concrete) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn owned_visit(inout self, ty: u32, boxes: bool) -> u8 {
+        if boxes && self.is_box(ty) {
             return OWNS_BOX;
         }
         let node = self.ctx.types.node(ty);
@@ -603,8 +683,8 @@ impl Fip {
         };
         if node.kind == TyKind::Tuple {
             for i in 0..w(node.n) {
-                found = larger(found, self.owned_visit(self.ctx.types.arg(ty, i)));
-                if found == OWNS_BOX {
+                found = larger(found, self.owned_visit(self.ctx.types.arg(ty, i), boxes));
+                if found == OWNS_BOX || (!boxes && found == OWNS_SEQUENCE) {
                     break;
                 }
             }
@@ -622,17 +702,23 @@ impl Fip {
             return found;
         }
         let adt_index = self.ctx.world.lookup(node.name);
-        for i in 0..w(node.n) {
-            // A `Box` counts wherever the type names it; a sequence only as
-            // a field, since a view of sequences owns none of them.
-            let held = self.owned_visit(self.ctx.types.arg(ty, i));
-            if held == OWNS_BOX {
-                return OWNS_BOX;
+        // Only a Box counts inside a type argument. A sequence counts
+        // as a field, since a view of sequences owns none of them.
+        // The fields below still use the substituted argument types.
+        if boxes {
+            for i in 0..w(node.n) {
+                let held = self.owned_visit(self.ctx.types.arg(ty, i), boxes);
+                if held == OWNS_BOX {
+                    return OWNS_BOX;
+                }
             }
         }
         if adt_index == NONE32 {
             return found;
         }
+        // A name already walked is on the path to this one or owns no `Box`,
+        // since one that does ends the whole walk. Its fields are walked once
+        // however many places name it.
         for i in 0..self.seen.len() {
             if u32_at(in self.seen, i) == node.name {
                 return found;
@@ -646,18 +732,15 @@ impl Fip {
             for fi in 0..w(variant.fc) {
                 let field = self.ctx.world.field(add(w(variant.fa), fi));
                 let field_ty = substitute(inout self.ctx.types, field.ty, in vars);
-                found = larger(found, self.owned_visit(field_ty));
-                if found == OWNS_BOX {
+                found = larger(found, self.owned_visit(field_ty, boxes));
+                if found == OWNS_BOX || (!boxes && found == OWNS_SEQUENCE) {
                     break;
                 }
             }
-            if found == OWNS_BOX {
+            if found == OWNS_BOX || (!boxes && found == OWNS_SEQUENCE) {
                 break;
             }
         }
-        // `seen.remove(n)`: the name is the last one pushed.
-        let last = self.seen.len() -% 1;
-        self.seen.truncate(last);
         found
     }
 
@@ -2074,12 +2157,14 @@ impl Fip {
                     "@fip function cannot handle the 'Alloc' effect",
                 );
             }
+            let depth = self.continuations.len();
             if expr.b != 0 {
                 let state_ty = self.expr_type(self.ast.expr(expr.c));
                 self.check_expr(func, expr.c, inout fip_state, true, false);
                 self.bind_pattern(expr.b -% 1, state_ty, inout fip_state);
             }
             self.check_handled(func, expr, inout fip_state, owned);
+            self.continuations.truncate(depth);
         }
         if self.is_never(expr_ty) {
             fip_state.diverged = true;

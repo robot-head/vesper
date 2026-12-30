@@ -8,6 +8,8 @@
 // The Rust step reads `uses`, `preds` and the instruction list once, before
 // it rewrites anything, and so does this one.
 
+use @vesper-std/sugar::guard;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, push_slot, set_slot, slot_row};
 use @vesper/clif::{Func, inc, n32, u32_at, w};
 use @vesper/clif::codes::{
     CC_EQ,
@@ -48,8 +50,6 @@ const BRIF_TAKEN_DEST: u64 = 0;
 const ADDR_RESULT: u64 = 0;
 // Memory offsets are 32-bit signed; a larger word is a negative one.
 const OFFSET_LIMIT: u64 = 2147483648;
-// No entry in a use list.
-const NO_USE: u64 = 18446744073709551615;
 
 fn g32(in s: Slice[u32], i: u64) -> u32 {
     match s.try_get(i) {
@@ -68,21 +68,19 @@ fn g64(in s: Slice[u64], i: u64) -> u64 {
 // Every use of every value, in layout order: entry `e` of `use_inst` is
 // the instruction, `next_use` the next entry of the same value.
 struct Uses {
-    head: ChunkSeq[u64],
-    tail: ChunkSeq[u64],
-    next_use: ChunkSeq[u64],
+    head: RowSlots,
+    tail: RowSlots,
+    next_use: RowSlots,
     use_inst: ChunkSeq[u32],
 }
 
 fn uses_of(in f: Func, in all: ChunkSeq[u32]) -> Uses {
     let mut u = Uses {
-        head: ChunkSeq::new[u64](),
-        tail: ChunkSeq::new[u64](),
-        next_use: ChunkSeq::new[u64](),
+        head: empty_slots(f.nvalues()),
+        tail: empty_slots(f.nvalues()),
+        next_use: empty_slots(0),
         use_inst: ChunkSeq::new[u32](),
     };
-    u.head.resize(f.nvalues(), NO_USE);
-    u.tail.resize(f.nvalues(), NO_USE);
     let mut vals = ChunkSeq::new[u32]();
     for q in 0..all.len() {
         let inst = u32_at(in all, q);
@@ -91,14 +89,12 @@ fn uses_of(in f: Func, in all: ChunkSeq[u32]) -> Uses {
             let v = w(u32_at(in vals, k));
             let e = u.use_inst.len();
             u.use_inst.push(inst);
-            u.next_use.push(NO_USE);
-            let last = g64(in u.tail.as_slice(), v);
-            if last == NO_USE {
-                let ok = u.head.try_set(v, e);
-            } else {
-                let ok = u.next_use.try_set(last, e);
+            push_slot(inout u.next_use);
+            match slot_row(in u.tail, v) {
+                Option::Some(last) => set_slot(inout u.next_use, last, e),
+                Option::None => set_slot(inout u.head, v, e),
             }
-            let ok2 = u.tail.try_set(v, e);
+            set_slot(inout u.tail, v, e);
         }
     }
     u
@@ -107,13 +103,13 @@ fn uses_of(in f: Func, in all: ChunkSeq[u32]) -> Uses {
 // The instructions that use `v`, with one entry per occurrence.
 fn users(in u: Uses, v: u32) -> ChunkSeq[u32] {
     let mut r = ChunkSeq::new[u32]();
-    let mut e = g64(in u.head.as_slice(), w(v));
+    let mut link = slot_row(in u.head, w(v));
     loop {
-        if e == NO_USE {
+        guard let Option::Some(e) = link else {
             break;
-        }
+        };
         r.push(u32_at(in u.use_inst, e));
-        e = g64(in u.next_use.as_slice(), e);
+        link = slot_row(in u.next_use, e);
     }
     r
 }

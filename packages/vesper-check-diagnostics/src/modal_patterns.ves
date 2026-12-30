@@ -1,80 +1,222 @@
-use @vesper/ast::{Ast, PAT_CONSTRUCTOR, list_at, list_len, none, pat_at};
+use @vesper/ast::{
+    Ast,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    PAT_CONSTRUCTOR,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    type_at,
+};
+use @vesper/check-collect::{is_scalar_text, name_text};
+use @vesper/front::parse::MODE_LINEAR_BIT;
 use self::gate_diagnostic::{GateReason, reject_gate};
 use self::ghost::PAIR_WORDS;
 use self::index_binders::generic_name;
+use self::modal_graph::{facts, first_adt};
 use self::modal_projection::project_field;
-use self::modal_state::{Flow, Value, bind, plain, scoped_type, typed};
+use self::modal_state::{Flow, Value, bind, find_local, plain, scoped_type, typed};
 use self::modal_types::mentions;
-use self::modes_4axis::{ERASED, EXTERNAL, RESTRICTED, annotation};
+use self::modes_4axis::{ERASED, EXTERNAL, RESTRICTED, annotation, base_type};
 use self::unknown_types::{adt_node, field_node, fn_node, variant_node};
 
 const PAT_WILD: u8 = 1;
 pub const PAT_BIND: u8 = 2;
 const PAT_TUPLE: u8 = 4;
 
+// The first declaration of this field, in module, variant and field
+// order. Start at the first possible owner, but keep looking for the
+// field in later declarations of a duplicate name.
+fn declared_field(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> Option[(u32, u32)] {
+    for i in first_adt(in a, in g, owner)..a.adts.len() {
+        let adt = adt_node(in a, i);
+        if adt.name != owner {
+            continue;
+        }
+        for j in 0..list_len(in a, adt.variants) {
+            let v = variant_node(in a, list_at(in a, adt.variants, j));
+            for k in 0..list_len(in a, v.fields) {
+                let f = field_node(in a, list_at(in a, v.fields, k));
+                if f.name == field {
+                    return Option::Some((f.ty, adt.generics));
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn annotated(in a: Ast, in g: ChunkSeq[u64], ty: u32) -> Value {
+    let mut value = typed(in a, in g, ty);
+    value.bits = value.bits | annotation(in a, ty);
+    value
+}
+
 pub fn field_value(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> Value {
-    for i in 0..a.adts.len() {
-        let adt = adt_node(in a, i);
-        if adt.name == owner {
-            for j in 0..list_len(in a, adt.variants) {
-                let v = variant_node(in a, list_at(in a, adt.variants, j));
-                for k in 0..list_len(in a, v.fields) {
-                    let f = field_node(in a, list_at(in a, v.fields, k));
-                    if f.name == field {
-                        let mut value = typed(in a, in g, f.ty);
-                        value.bits = value.bits | annotation(in a, f.ty);
-                        return value;
-                    }
-                }
-            }
-        }
+    match declared_field(in a, in g, owner, field) {
+        Option::Some((ty, _)) => annotated(in a, in g, ty),
+        Option::None => plain(EXTERNAL),
     }
-    plain(EXTERNAL)
 }
 
-// A field whose declared type mentions one of its type's parameters: like a
-// declaration hole (`field_facts`), its restrictions come from the argument,
-// so it asks for no concrete crossing defaults of its own.
-// The declared type of field `field` of ADT `owner`, or none.
-pub fn field_type(in a: Ast, owner: u32, field: u32) -> u32 {
-    for i in 0..a.adts.len() {
-        let adt = adt_node(in a, i);
-        if adt.name == owner {
-            for j in 0..list_len(in a, adt.variants) {
-                let v = variant_node(in a, list_at(in a, adt.variants, j));
-                for k in 0..list_len(in a, v.fields) {
-                    let f = field_node(in a, list_at(in a, v.fields, k));
-                    if f.name == field {
-                        return f.ty;
-                    }
-                }
-            }
-        }
+pub fn field_type(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> u32 {
+    match declared_field(in a, in g, owner, field) {
+        Option::Some((ty, _)) => ty,
+        Option::None => none(),
     }
-    none()
 }
 
-pub fn generic_field(in a: Ast, owner: u32, field: u32) -> bool {
-    for i in 0..a.adts.len() {
-        let adt = adt_node(in a, i);
-        if adt.name == owner {
-            for j in 0..list_len(in a, adt.variants) {
-                let v = variant_node(in a, list_at(in a, adt.variants, j));
-                for k in 0..list_len(in a, v.fields) {
-                    let f = field_node(in a, list_at(in a, v.fields, k));
-                    if f.name == field {
-                        for g in 0..list_len(in a, adt.generics) {
-                            if mentions(in a, f.ty, generic_name(in a, adt.generics, g)) {
-                                return true;
-                            }
-                        }
-                        return false;
-                    }
-                }
+// A field that mentions a type parameter takes restrictions from the
+// argument, so it asks for no concrete crossing defaults of its own.
+pub fn record_field(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> (Value, bool) {
+    let Option::Some((ty, params)) = declared_field(in a, in g, owner, field) else {
+        return (plain(EXTERNAL), false);
+    };
+    let value = annotated(in a, in g, ty);
+    for i in 0..list_len(in a, params) {
+        if mentions(in a, ty, generic_name(in a, params, i)) {
+            return (value, true);
+        }
+    }
+    (value, false)
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+    use self::modal_graph::index_names;
+    use self::modes_4axis::symbol;
+
+    fn test_field_index_keeps_owner_and_variant_order() -> bool {
+        let a = lower_source(
+            in "struct First { val: bool } struct A { x: i64 } struct A[T] { val: T, x: u64 }"
+        )
+            .ast;
+        let mut graph = ChunkSeq::new[u64]();
+        graph.resize(a.adts.len(), 0);
+        let owner = symbol(in a, "A");
+        let x = symbol(in a, "x");
+        let val = symbol(in a, "val");
+        let first = field_type(in a, in graph, owner, x);
+        let later = field_type(in a, in graph, owner, val);
+        index_names(in a, inout graph);
+        let (resolved, generic) = record_field(in a, in graph, owner, val);
+        first != none()
+            && later != none()
+            && first != later
+            && field_type(in a, in graph, owner, x) == first
+            && field_type(in a, in graph, owner, val) == later
+            && field_type(in a, in graph, val, x) == none()
+            && resolved.ty == later
+            && generic
+    }
+}
+
+// Whether pattern `id` throws away a part of what it matches: `_`, alone or
+// in a tuple.
+pub fn discards(in a: Ast, id: u32) -> bool {
+    let p = pat_at(in a, id);
+    if p.kind == PAT_TUPLE {
+        for i in 0..list_len(in a, p.a) {
+            if discards(in a, list_at(in a, p.a, i)) {
+                return true;
             }
         }
     }
-    false
+    p.kind == PAT_WILD
+}
+
+// Whether a `_` in `id` throws away something linear. In a tuple pattern it does
+// not when no part it drops may be linear and a part it binds carries what the
+// whole owes.
+pub fn drops_linear(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    in s: Flow,
+    id: u32,
+    value: u32,
+    ty: u32,
+) -> bool {
+    discards(in a, id)
+        && (pat_at(in a, id).kind != PAT_TUPLE
+            || linear_part(in a, in g, in s, id, value, ty, true)
+            || !linear_part(in a, in g, in s, id, value, ty, false))
+}
+
+// Whether `id` has a part that may be linear and that it drops, or with `dropped`
+// unset one that it binds. The parts are those of the tuple written at `value`,
+// or of the type `ty`. Where neither splits the tuple, a `_` in it may drop one.
+fn linear_part(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    in s: Flow,
+    id: u32,
+    value: u32,
+    ty: u32,
+    dropped: bool,
+) -> bool {
+    let p = pat_at(in a, id);
+    if p.kind != PAT_TUPLE {
+        return (p.kind == PAT_WILD) == dropped && may_be_linear(in a, in g, in s, value, ty);
+    }
+    let count = list_len(in a, p.a);
+    if value != none() {
+        let e = expr_at(in a, value);
+        if e.kind == EX_TUPLE && list_len(in a, e.a) == count {
+            for i in 0..count {
+                let item = list_at(in a, p.a, i);
+                let part = list_at(in a, e.a, i);
+                if linear_part(in a, in g, in s, item, part, none(), dropped) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    if ty != none() {
+        // A tuple that is linear as a whole owes every part.
+        if (annotation(in a, ty) & MODE_LINEAR_BIT) != 0 {
+            return dropped && discards(in a, id);
+        }
+        let t = type_at(in a, base_type(in a, ty));
+        if t.kind == TYPE_TUPLE && list_len(in a, t.a) == count {
+            for i in 0..count {
+                let item = list_at(in a, p.a, i);
+                let part = list_at(in a, t.a, i);
+                if linear_part(in a, in g, in s, item, none(), part, dropped) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    dropped && discards(in a, id)
+}
+
+// A literal, a local with no linear part and a scalar type are not linear.
+fn may_be_linear(in a: Ast, in g: ChunkSeq[u64], in s: Flow, value: u32, ty: u32) -> bool {
+    if value != none() {
+        let e = expr_at(in a, value);
+        if e.kind == EX_LITERAL {
+            return false;
+        }
+        if e.kind == EX_NAME {
+            let slot = find_local(in s, e.a);
+            if let Option::Some(local) = s.locals.try_get(slot) {
+                return (local.value.bits & MODE_LINEAR_BIT) != 0;
+            }
+        }
+        return true;
+    }
+    if ty == none() || (facts(in a, in g, ty) & MODE_LINEAR_BIT) != 0 {
+        return true;
+    }
+    let t = type_at(in a, base_type(in a, ty));
+    t.kind != TYPE_NAMED || !is_scalar_text(in name_text(in a, t.a).as_str())
 }
 
 pub fn pattern(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, id: u32, v: Value, ghost: bool) {

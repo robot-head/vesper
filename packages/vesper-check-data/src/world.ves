@@ -128,6 +128,25 @@ pub copy struct Field {
     temperature: u8,
 }
 
+// The bytes of one element of a hot column of type `ty`, or 0 when a hot
+// column cannot hold that type.
+pub fn hot_elem_bytes(in types: Types, known: Known, ty: u32) -> u64 {
+    let node = types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return 0;
+    }
+    let name = node.name;
+    if name == known.u8_ || name == known.bool_ {
+        NARROW_U8_BYTES
+    } else if name == known.u32_ {
+        NARROW_U32_BYTES
+    } else if name == known.u64_ || name == known.i64_ || name == known.f64_ {
+        WORD_ELEM_BYTES
+    } else {
+        0
+    }
+}
+
 pub const FIELD_HOT: u8 = 1;
 pub const FIELD_COLD: u8 = 2;
 // A world field's mode word on the wire: the modality, with the
@@ -211,6 +230,43 @@ pub copy struct Known {
     data: u32,
     option: u32,
     nonzero_u64: u32,
+}
+
+// A type the program declares keeps its name: the handle type spelled the
+// same (`RegionBox`, `Watermark`, ..) takes a spelling of its own. `by_name`
+// is the world's table of declared types, `k` its built-in names.
+pub fn yield_handle_names(
+    in by_name: ChunkSeq[u32],
+    inout k.{
+        region_box,
+        region_ref,
+        region_seq,
+        region_slice,
+        slot_arena,
+        node_id,
+        watermark
+    }: Known,
+    inout names: Names,
+) {
+    k.region_box = yielded(in by_name, inout names, k.region_box);
+    k.region_ref = yielded(in by_name, inout names, k.region_ref);
+    k.region_seq = yielded(in by_name, inout names, k.region_seq);
+    k.region_slice = yielded(in by_name, inout names, k.region_slice);
+    k.slot_arena = yielded(in by_name, inout names, k.slot_arena);
+    k.node_id = yielded(in by_name, inout names, k.node_id);
+    k.watermark = yielded(in by_name, inout names, k.watermark);
+}
+
+// The symbol the handle type `sym` goes by: another spelling when `by_name`
+// holds a type of the program's under it.
+fn yielded(in by_name: ChunkSeq[u32], inout names: Names, sym: u32) -> u32 {
+    if u32_at(in by_name, w(sym)) == 0 {
+        return sym;
+    }
+    let mut spelling = ChunkSeq::new[u8]();
+    names.write(sym, inout spelling);
+    spelling.extend(in BUILT_IN_SUFFIX.as_bytes());
+    names.intern(in spelling.as_slice())
 }
 
 pub fn known_new(inout names: Names) -> Known {
@@ -365,6 +421,11 @@ impl Known {
         self.region_storage(sym) || sym == self.watermark || sym == self.node_id
     }
 
+    // RegionSeq carries a complete descriptor. Other handles fit in a word.
+    pub fn region_word(self, sym: u32) -> bool {
+        self.region_handle(sym) && sym != self.region_seq
+    }
+
     pub fn is_integer(self, sym: u32) -> bool {
         sym == self.u8_
             || sym == self.u16_
@@ -482,13 +543,29 @@ pub fn has_linear_region_payload(
     cap: u32,
     in bounds: Bounds,
 ) -> bool {
-    let mut walk = PayloadWalk { seen: ChunkSeq::new[u32]() };
-    region_payload_in(inout types, in names, in world, ty, cap, in bounds, inout walk)
-}
-
-// The compound types one payload walk has visited.
-struct PayloadWalk {
-    seen: ChunkSeq[u32],
+    if ty == NONE32 || cap == 0 {
+        return false;
+    }
+    let mut parts = take_vector[u32](inout types.work.ids);
+    let mut linear = !region_components(inout types, in world, ty, inout parts);
+    for i in 0..parts.len() {
+        let part = u32_at(in parts, i);
+        let node = types.node(part);
+        if node.kind == TyKind::Named
+            && world.k.region_storage(node.name)
+            && node.n == REGION_STORAGE_ARITY
+            && world.lookup(node.name) == NO_ADT
+            && region_label(in types, world.k, types.arg(part, 0)) == cap
+        {
+            let payload = types.arg(part, 1);
+            if mode_of(in types, in names, in world, payload, in bounds) == TyMode::Linear {
+                linear = true;
+                break;
+            }
+        }
+    }
+    return_vector[u32](inout types.work.ids, sink parts);
+    linear
 }
 
 // The instances of one struct or enum a payload walk opens before it answers
@@ -496,66 +573,39 @@ struct PayloadWalk {
 // instance, and its arguments can double in size at each one.
 const MAX_PAYLOAD_INSTANCES: u64 = 8;
 
-fn region_payload_in(
+// Collect the concrete components of a region-bearing type once, for
+// both the linear payload and checkpoint checks. A named wrapper H[r]
+// can hold sequences or boxes in its fields. The arguments alone only
+// identify the brand. Return false if polymorphic recursion keeps
+// producing fresh instances, so neither check assumes the type is safe.
+pub fn region_components(
     inout types: Types,
-    in names: Names,
     in world: World,
     ty: u32,
-    cap: u32,
-    in bounds: Bounds,
-    inout walk: PayloadWalk,
+    inout seen: ChunkSeq[u32],
 ) -> bool {
-    if ty == NONE32 || cap == 0 {
-        return false;
-    }
     let node = types.node(ty);
-    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
-        return false;
+    if ty == NONE32 || node.n == 0 || (node.kind != TyKind::Named && node.kind != TyKind::Tuple) {
+        return true;
     }
-    // Types are shared, so one visit of each answers for them all.
-    for i in 0..walk.seen.len() {
-        if let Option::Some(other) = walk.seen.try_get(i) {
-            if other == ty {
-                return false;
-            }
-        }
-    }
-    walk.seen.push(ty);
-    if node.kind == TyKind::Named
-        && world.lookup(node.name) == NO_ADT
-        && world.k.region_storage(node.name)
-        && node.n == REGION_STORAGE_ARITY
-        && region_label(in types, world.k, types.arg(ty, 0)) == cap
-    {
-        let payload = types.arg(ty, 1);
-        if mode_of(in types, in names, in world, payload, in bounds) == TyMode::Linear {
+    for i in 0..seen.len() {
+        if u32_at(in seen, i) == ty {
             return true;
         }
     }
+    seen.push(ty);
     for i in 0..w(node.n) {
         let part = types.arg(ty, i);
-        if region_payload_in(inout types, in names, in world, part, cap, in bounds, inout walk) {
-            return true;
+        if !region_components(inout types, in world, part, inout seen) {
+            return false;
         }
     }
-    node.kind == TyKind::Named
-        && field_region_payload(inout types, in names, in world, ty, cap, in bounds, inout walk)
-}
-
-// The only argument of `H[r]` is the capability, so the boxes of a struct or
-// enum with a region parameter are found in its fields.
-fn field_region_payload(
-    inout types: Types,
-    in names: Names,
-    in world: World,
-    ty: u32,
-    cap: u32,
-    in bounds: Bounds,
-    inout walk: PayloadWalk,
-) -> bool {
-    let adt_index = world.lookup(types.node(ty).name);
+    if node.kind != TyKind::Named {
+        return true;
+    }
+    let adt_index = world.lookup(node.name);
     if adt_index == NO_ADT {
-        return false;
+        return true;
     }
     let adt = world.adt(adt_index);
     let mut takes_region = false;
@@ -564,12 +614,12 @@ fn field_region_payload(
             || world.generic(add(w(adt.ga), i)).bound == REGION_GENERIC_BOUND;
     }
     if !takes_region {
-        return false;
+        return true;
     }
-    let name = types.node(ty).name;
+    let name = node.name;
     let mut instances: u64 = 0;
-    for i in 0..walk.seen.len() {
-        if let Option::Some(other) = walk.seen.try_get(i) {
+    for i in 0..seen.len() {
+        if let Option::Some(other) = seen.try_get(i) {
             let node = types.node(other);
             if node.kind == TyKind::Named && node.name == name {
                 instances = instances +% 1;
@@ -577,7 +627,7 @@ fn field_region_payload(
         }
     }
     if instances > MAX_PAYLOAD_INSTANCES {
-        return true;
+        return false;
     }
     let vars = world.vars_of(in types, adt, ty);
     for vi in 0..w(adt.vn) {
@@ -585,20 +635,12 @@ fn field_region_payload(
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
             let part = substitute(inout types, field.ty, in vars);
-            if region_payload_in(
-                inout types,
-                in names,
-                in world,
-                part,
-                cap,
-                in bounds,
-                inout walk,
-            ) {
-                return true;
+            if !region_components(inout types, in world, part, inout seen) {
+                return false;
             }
         }
     }
-    false
+    true
 }
 
 // `source_name`: symbol + 1, or 0.
@@ -759,6 +801,9 @@ pub struct World {
     // holds another box's address or nothing (`mark_shared`).
     atomic_box_active: bool,
     k: Known,
+    // Whether structs keep every field in words of its own: a library build,
+    // whose exported values the host reads word by word.
+    word_layout: bool,
     // `world.effects`.
     effects: ChunkSeq[EffectRow],
     // The `@sentinel` variants of the packed closed enums, in variant order.
@@ -828,6 +873,7 @@ pub fn world_new(k: Known) -> World {
         shared_active: false,
         atomic_box_active: false,
         open_enums: ChunkSeq::new[u32](),
+        word_layout: false,
         k,
         effects: ChunkSeq::new[EffectRow](),
         sentinels: ChunkSeq::new[SentinelRow](),
@@ -1099,6 +1145,18 @@ pub fn sort_span_rows(inout spans: ChunkSeq[SpanRow]) {
 // The index of the row of span (start, end) in sorted `rows`, or the row
 // count when there is none.
 pub fn find_span(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
+    let lo = span_position(in rows, start, end);
+    if let Option::Some(row) = rows.try_get(lo) {
+        if row.start == start && row.end == end {
+            return lo;
+        }
+    }
+    rows.len()
+}
+
+// Where the first row of the span `start..end` stands in the sorted `rows`, or
+// where one is inserted to keep them sorted.
+pub fn span_position(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = rows.len();
     while lo < hi {
@@ -1113,15 +1171,13 @@ pub fn find_span(in rows: ChunkSeq[SpanRow], start: u64, end: u64) -> u64 {
             return rows.len();
         }
     }
-    if let Option::Some(row) = rows.try_get(lo) {
-        if row.start == start && row.end == end {
-            return lo;
-        }
-    }
-    rows.len()
+    lo
 }
 
 const NO_ADT: u32 = NONE32;
+// Ends the spelling of a handle type whose name the program declares for a
+// type of its own: no source name can spell it.
+const BUILT_IN_SUFFIX: Str = " (built-in)";
 
 fn copy_span_rows(in rows: Slice[SpanRow]) -> ChunkSeq[SpanRow] {
     let n = rows.len();
@@ -1188,6 +1244,7 @@ impl World {
             shared_active: self.shared_active,
             atomic_box_active: self.atomic_box_active,
             open_enums: copy_seq[u32](in self.open_enums),
+            word_layout: self.word_layout,
             k: self.k,
             effects: copy_seq[EffectRow](in self.effects),
             sentinels: copy_seq[SentinelRow](in self.sentinels),
@@ -1334,6 +1391,7 @@ impl World {
             shared_active: self.shared_active,
             atomic_box_active: self.atomic_box_active,
             open_enums: copy_seq[u32](in self.open_enums),
+            word_layout: self.word_layout,
             k: known,
             effects,
             sentinels: copy_seq[SentinelRow](in self.sentinels),
@@ -1894,7 +1952,8 @@ pub fn region_sequence_layout(
     let name = types.name(element);
     let word = w(WORD_BITS / BITS_PER_BYTE);
     let bytes = if element == types.unit || name == known.unit {
-        0
+        // No backing bytes, and no restriction on the next address.
+        return (0, 1);
     } else if name == known.u8_ || name == known.i8_ || name == known.bool_ {
         1
     } else if name == known.u16_ || name == known.i16_ {
@@ -1948,6 +2007,7 @@ pub fn profile_vector(in names: Names, sym: u32) -> bool {
 const NARROW_U8_BYTES: u64 = 1;
 const NARROW_U16_BYTES: u64 = 2;
 const NARROW_U32_BYTES: u64 = 4;
+const WORD_ELEM_BYTES: u64 = 8;
 
 // The witness of `Option` of a `@sentinel_packed` alias, which `None` stores;
 // none for any other type.
@@ -2211,9 +2271,32 @@ copy struct ModeBinding {
     mode: u8,
 }
 
+// The mode of an ADT this walk has finished with, for one recursion key and
+// stopping mode.
+copy struct ModeDone {
+    name: u32,
+    key: u64,
+    stop: u8,
+    mode: u8,
+}
+
 struct ModeWalk {
     frames: ChunkSeq[ModeFrame],
     bindings: ChunkSeq[ModeBinding],
+    // The finished ADTs: each is walked once however many places name it.
+    done: ChunkSeq[ModeDone],
+    // How often the walk has met an ADT it is inside. An answer that depends
+    // on that is only right on this path, so it is not kept.
+    cuts: u64,
+}
+
+fn mode_walk() -> ModeWalk {
+    ModeWalk {
+        frames: ChunkSeq::new[ModeFrame](),
+        bindings: ChunkSeq::new[ModeBinding](),
+        done: ChunkSeq::new[ModeDone](),
+        cuts: 0,
+    }
 }
 
 const MODE_HASH_SEED: u64 = 14695981039346656037;
@@ -2246,10 +2329,7 @@ pub fn read_mode(
     ty: u32,
     in bounds: Bounds,
 ) -> u8 {
-    let mut walk = ModeWalk {
-        frames: ChunkSeq::new[ModeFrame](),
-        bindings: ChunkSeq::new[ModeBinding](),
-    };
+    let mut walk = mode_walk();
     mode_visit(in types, in names, in world, ty, in bounds, TyMode::Linear, inout walk)
 }
 
@@ -2262,10 +2342,7 @@ pub fn is_copy_type(
     ty: u32,
     in bounds: Bounds,
 ) -> bool {
-    let mut walk = ModeWalk {
-        frames: ChunkSeq::new[ModeFrame](),
-        bindings: ChunkSeq::new[ModeBinding](),
-    };
+    let mut walk = mode_walk();
     mode_visit(in types, in names, in world, ty, in bounds, TyMode::Affine, inout walk)
         == TyMode::Copy
 }
@@ -2384,10 +2461,20 @@ fn mode_visit(
         if let Option::Some(frame) = walk.frames.try_get(i) {
             if frame.name == node.name && frame.key == key {
                 walk.bindings.truncate(first);
+                walk.cuts = walk.cuts +% 1;
                 return adt.mode;
             }
         }
     }
+    for i in 0..walk.done.len() {
+        if let Option::Some(done) = walk.done.try_get(i) {
+            if done.name == node.name && done.key == key && done.stop == stop {
+                walk.bindings.truncate(first);
+                return done.mode;
+            }
+        }
+    }
+    let cuts = walk.cuts;
     let end = walk.bindings.len();
     walk.frames.push(ModeFrame { name: node.name, key, first, end });
     let mut mode = adt.mode;
@@ -2411,6 +2498,9 @@ fn mode_visit(
     }
     walk.frames.truncate(walk.frames.len() -% 1);
     walk.bindings.truncate(first);
+    if walk.cuts == cuts {
+        walk.done.push(ModeDone { name: node.name, key, stop, mode });
+    }
     mode
 }
 

@@ -1,0 +1,186 @@
+//! The exit status identifies the first failed check.
+use @vesper/alloc-vm::{VirtualArena, VirtualBytes, virtual_arena};
+use @vesper/vm-sys::page_size;
+
+const PASS: u64 = 0;
+const PAGE_SIZE: u64 = 1;
+const RESERVE: u64 = 2;
+const FRESH: u64 = 3;
+const ALLOCATE: u64 = 4;
+const WRITE: u64 = 5;
+const CHECKPOINT: u64 = 6;
+const PINNED: u64 = 7;
+const ALIGNMENT: u64 = 8;
+const ORDER: u64 = 9;
+const REWIND: u64 = 10;
+const TIP: u64 = 11;
+const CONTENTS: u64 = 12;
+const CEILING: u64 = 13;
+const RESET: u64 = 14;
+const CLEARED: u64 = 15;
+const RELEASE: u64 = 16;
+const FOREIGN: u64 = 17;
+const SEQUENCE_PAGES: u64 = 18;
+const REWIND_PAGES: u64 = 19;
+const PREFIX: u64 = 3;
+const ALIGN: u64 = 64;
+const SAMPLE: u64 = 2;
+const TWO_GRANULES: u64 = 131072;
+const TEMPORARY_BOXES: u64 = 32768;
+
+// Exercise the compiler's lexical reservations alongside explicit VM imports.
+fn sequence_pages() -> bool eff [] {
+    region r(131072) {
+        let mut bytes = r.seq[u8]();
+        bytes.push(42u8);
+        bytes.try_reserve_exact(TWO_GRANULES -% 1)
+            && !bytes.try_reserve_exact(TWO_GRANULES)
+            && r.used() == TWO_GRANULES
+            && bytes.len() == 1
+            && bytes.try_get(0) == Option::Some(42u8)
+    }
+}
+
+fn rewind_pages() -> bool eff [] {
+    region r(262152) {
+        let head = r.box(42u64);
+        for pass in 0..2 {
+            let m = r.checkpoint();
+            for i in 0..TEMPORARY_BOXES {
+                let tmp = r.box(i);
+            }
+            r.rewind(sink m);
+        }
+        r.get(head) == 42u64 && r.used() == 8
+    }
+}
+
+fn sample(in arena: VirtualArena, key: VirtualBytes, offset: u64, a: u8, b: u8) -> bool
+    eff [Ffi[arena_bytes]] {
+    let mut bytes: [u8; 2] = [99, 99];
+    arena.read(key, offset, inout bytes[0..SAMPLE]) && bytes[0] == a && bytes[1] == b
+}
+
+fn check_foreign(key: VirtualBytes, page: u64) -> bool eff [Ffi[vm_sys], Ffi[arena_bytes]] {
+    match virtual_arena(2, page) {
+        Option::None => false,
+        Option::Some(pool) => {
+            let mut other = pool;
+            let ok = other.alloc_bytes(PREFIX, 1) != Option::None
+                && other.size(key) == Option::None;
+            other.close() && ok
+        },
+    }
+}
+
+fn checks(inout arena: VirtualArena, page: u64) -> u64 eff [Ffi[vm_sys], Ffi[arena_bytes]] {
+    if arena.committed_bytes() != 0
+        || arena.stats().used != 0
+        || arena.alloc_bytes(1, 3) != Option::None
+    {
+        return FRESH;
+    }
+    let Option::Some(head) = arena.alloc_bytes(PREFIX, 1) else {
+        return ALLOCATE;
+    };
+    if !check_foreign(head, page) {
+        return FOREIGN;
+    }
+    let payload: [u8; 2] = [42, 43];
+    if arena.committed_bytes() != page
+        || !arena.write(head, 1, in payload[0..SAMPLE])
+        || arena.write(head, 2, in payload[0..SAMPLE])
+    {
+        return WRITE;
+    }
+    let Option::Some(outer) = arena.checkpoint() else {
+        return CHECKPOINT;
+    };
+    if arena.extend(head, 1) || arena.stats().used != PREFIX {
+        return PINNED;
+    }
+    let Option::Some(inner) = arena.checkpoint() else {
+        return CHECKPOINT;
+    };
+    let Option::Some(tail) = arena.alloc_bytes(page, ALIGN) else {
+        return ALLOCATE;
+    };
+    if arena.stats().used != page +% ALIGN
+        || arena.committed_bytes() != page +% page
+        || arena.extend(head, 1)
+        || !arena.write(tail, 0, in payload[0..SAMPLE])
+        || !arena.write(tail, page -% ALIGN, in payload[0..SAMPLE])
+    {
+        return ALIGNMENT;
+    }
+    if arena.rewind(outer)
+        || arena.stats().checkpoints != 2
+        || !sample(in arena, tail, 0, 42, 43)
+        || !arena.commit(inner)
+    {
+        return ORDER;
+    }
+    if !arena.rewind(outer)
+        || arena.stats().used != PREFIX
+        || arena.committed_bytes() != page
+        || arena.size(tail) != Option::None
+        || arena.rewind(outer)
+    {
+        return REWIND;
+    }
+    if !arena.extend(head, arena.capacity() -% PREFIX)
+        || arena.size(head) != Option::Some(arena.capacity())
+        || arena.stats().tracked != 1
+    {
+        return TIP;
+    }
+    if !sample(in arena, head, 1, 42, 43)
+        || !sample(in arena, head, ALIGN, 0, 0)
+        || !sample(in arena, head, page, 0, 0)
+    {
+        return CONTENTS;
+    }
+    let last = arena.capacity() -% SAMPLE;
+    if arena.extend(head, 1)
+        || arena.alloc_bytes(1, 1) != Option::None
+        || !arena.write(head, last, in payload[0..SAMPLE])
+        || !sample(in arena, head, last, 42, 43)
+    {
+        return CEILING;
+    }
+    if !arena.reset()
+        || arena.committed_bytes() != 0
+        || arena.stats().used != 0
+        || arena.size(head) != Option::None
+    {
+        return RESET;
+    }
+    let Option::Some(fresh) = arena.alloc_bytes(arena.capacity(), 1) else {
+        return ALLOCATE;
+    };
+    if !sample(in arena, fresh, last, 0, 0) || arena.size(head) != Option::None {
+        return CLEARED;
+    }
+    PASS
+}
+
+pub fn main() -> u64 eff [Ffi[vm_sys], Ffi[arena_bytes]] {
+    if !sequence_pages() {
+        return SEQUENCE_PAGES;
+    }
+    if !rewind_pages() {
+        return REWIND_PAGES;
+    }
+    let page = match page_size() {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return PAGE_SIZE,
+    };
+    match virtual_arena(1, page +% page +% 1) {
+        Option::None => RESERVE,
+        Option::Some(pool) => {
+            let mut arena = pool;
+            let code = checks(inout arena, page);
+            if arena.close() { code } else { RELEASE }
+        },
+    }
+}

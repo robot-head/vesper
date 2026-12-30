@@ -36,13 +36,12 @@ const K_ISIZE: u8 = 9;
 const K_I128: u8 = 10;
 const K_U128: u8 = 11;
 const KIND_COUNT: u64 = 12;
-const NO_KIND: u8 = 255;
 // From an unsigned kind to the signed kind of its width (below 128 bits).
 const SIGNED_DISTANCE: u8 = 5;
 
 // A builtin's family: the byte-order prefixes (kinds of 16 bits or more),
-// the bit builtins and the checked ones, and none.
-const F_NONE: u8 = 0;
+// the bit builtins and the checked ones.
+const MUL_WIDE: Str = "mul_wide";
 const F_TO_LE: u8 = 1;
 const F_TO_BE: u8 = 2;
 const F_FROM_LE: u8 = 3;
@@ -168,14 +167,14 @@ fn same(in b: Slice[u8], from: u64, in lit: Str) -> bool {
 }
 
 // The kind spelled by `b` from byte `from` (`IntegerKind::from_name`).
-fn kind_at(in b: Slice[u8], from: u64) -> u8 {
+fn kind_at(in b: Slice[u8], from: u64) -> Option[u8] {
     for k in 0..KIND_COUNT {
         let kk = wrapping_u8(k);
         if same(in b, from, kind_name(kk)) {
-            return kk;
+            return Option::Some(kk);
         }
     }
-    NO_KIND
+    Option::None
 }
 
 // `strip_prefix`: whether `b` starts with `lit`, then its length in `n`.
@@ -193,9 +192,14 @@ fn strip(in b: Slice[u8], in lit: Str, inout n: u64) -> bool {
     true
 }
 
-// The family of builtin `name` and its kind (`F_NONE` and `NO_KIND` for
-// none); a byte-order builtin takes a kind of 16 bits or more.
-fn family(in b: Slice[u8]) -> (u8, u8) {
+copy struct Builtin {
+    family: u8,
+    kind: u8,
+}
+
+// The family of builtin `name` and its kind; a byte-order builtin takes a kind
+// of 16 bits or more.
+fn family(in b: Slice[u8]) -> Option[Builtin] {
     let mut n: u64 = 0;
     let f: u8 = if strip(in b, "to_le_bytes_", inout n) {
         F_TO_LE
@@ -224,27 +228,28 @@ fn family(in b: Slice[u8]) -> (u8, u8) {
     } else if strip(in b, "checked_mul_", inout n) {
         F_CHECKED_MUL
     } else {
-        F_NONE
+        return Option::None;
     };
-    if f == F_NONE {
-        return (F_NONE, NO_KIND);
+    let Option::Some(k) = kind_at(in b, n) else {
+        return Option::None;
+    };
+    if f <= F_FROM_BE && kind_bits(k) < U16_BITS {
+        return Option::None;
     }
-    let k = kind_at(in b, n);
-    if k == NO_KIND || (f <= F_FROM_BE && kind_bits(k) < U16_BITS) {
-        return (F_NONE, NO_KIND);
-    }
-    (f, k)
+    Option::Some(Builtin { family: f, kind: k })
 }
 
 // Whether `name` is `mul_wide` or a bit or checked builtin: the names a
 // module's own function may not take (`World::collect`).
 pub fn reserved_width_name(in name: Str) -> bool {
     let b = name.as_bytes();
-    if same(in b, 0, "mul_wide") {
+    if same(in b, 0, MUL_WIDE) {
         return true;
     }
-    let (f, k) = family(in b);
-    f >= F_LEADING_ZEROS
+    match family(in b) {
+        Option::Some(found) => found.family >= F_LEADING_ZEROS,
+        Option::None => false,
+    }
 }
 
 // ---------------------------------------------------------------- text
@@ -343,11 +348,12 @@ fn byte_order_source(inout s: String, in name: Str, f: u8, k: u8) {
 // when `name` isn't one: the native loader's copy of the checker's prelude row.
 pub fn public_byte_order_source(in name: Str) -> String {
     let mut s = String::new();
-    let (f, k) = family(in name.as_bytes());
-    if f >= F_TO_LE && f <= F_FROM_BE {
-        put(inout s, "pub ");
-        byte_order_source(inout s, name, f, k);
-        put(inout s, " ");
+    if let Option::Some(found) = family(in name.as_bytes()) {
+        if found.family >= F_TO_LE && found.family <= F_FROM_BE {
+            put(inout s, "pub ");
+            byte_order_source(inout s, name, found.family, found.kind);
+            put(inout s, " ");
+        }
     }
     s
 }
@@ -623,6 +629,36 @@ fn w_fn_name(in a: Ast, i: u32) -> u32 {
 // names and does not define as a function, in name order, one per line;
 // a 64-bit `checked_mul` brings in `mul_wide` (`integer_widths::prelude`).
 pub fn width_source(in u: Uses, in module: Ast) -> String {
+    // Only builtins can emit a declaration. Collect them before sorting or
+    // copying the module's function names, and keep the original byte order
+    // among the declarations that contribute to the generated spans.
+    let mut names = interner_new();
+    let mut wide = false;
+    for i in 0..u.names.len() {
+        let sym = symbol_from_id(wrapping_u32(i));
+        let (start, end) = u.names.span(sym);
+        let text = u.names.text.as_bytes()[start..end];
+        match family(in text) {
+            Option::Some(found) => {
+                if found.family == F_CHECKED_MUL && kind_bits(found.kind) == U64_BITS {
+                    wide = true;
+                }
+            }
+            Option::None => {
+                if !same(in text, 0, MUL_WIDE) {
+                    continue;
+                }
+            }
+        }
+        let _ = names.intern_symbol_of(in u.names, sym);
+    }
+    if wide {
+        let _ = names.intern(in MUL_WIDE);
+    }
+    let mut r#out = String::new();
+    if names.len() == 0 {
+        return r#out;
+    }
     let mut defined = interner_new();
     for i in 0..module.m_items.len() {
         let it = match module.m_items.try_get(i) {
@@ -630,27 +666,10 @@ pub fn width_source(in u: Uses, in module: Ast) -> String {
             Option::None => ItemNode { kind: 0, node: none() },
         };
         if it.kind == I_FN {
-            let mut t = String::new();
-            let ok = module.names
-                .resolve_into(symbol_from_id(w_fn_name(in module, it.node)), inout t);
-            let s = defined.intern(in t.as_str());
+            let sym = symbol_from_id(w_fn_name(in module, it.node));
+            let _ = defined.intern_symbol_of(in module.names, sym);
         }
     }
-    let mut names = interner_new();
-    let mut wide = false;
-    for i in 0..u.names.len() {
-        let mut t = String::new();
-        let ok = u.names.resolve_into(symbol_from_id(wrapping_u32(i)), inout t);
-        let (f, k) = family(in t.as_bytes());
-        if f == F_CHECKED_MUL && kind_bits(k) == U64_BITS {
-            wide = true;
-        }
-        let s = names.intern(in t.as_str());
-    }
-    if wide {
-        let s = names.intern(in "mul_wide");
-    }
-    let mut r#out = String::new();
     let order = sorted_symbols(in names);
     for i in 0..order.len() {
         let id = order.try_get(i).unwrap_or(0);
@@ -663,20 +682,52 @@ pub fn width_source(in u: Uses, in module: Ast) -> String {
         if d {
             continue;
         }
-        let (f, k) = family(in t.as_bytes());
         let start = r#out.len();
-        if f >= F_TO_LE && f <= F_FROM_BE {
-            byte_order_source(inout r#out, t.as_str(), f, k);
-        } else if same(in t.as_bytes(), 0, "mul_wide") {
-            wide_source(inout r#out);
-        } else if f >= F_LEADING_ZEROS && f <= F_WRAPPING_NEG {
-            bit_source(inout r#out, t.as_str(), f, k);
-        } else if f >= F_CHECKED_ADD {
-            checked_source(inout r#out, t.as_str(), f, k);
+        match family(in t.as_bytes()) {
+            Option::Some(found) => {
+                let (f, k) = (found.family, found.kind);
+                if f >= F_TO_LE && f <= F_FROM_BE {
+                    byte_order_source(inout r#out, t.as_str(), f, k);
+                } else if f >= F_LEADING_ZEROS && f <= F_WRAPPING_NEG {
+                    bit_source(inout r#out, t.as_str(), f, k);
+                } else if f >= F_CHECKED_ADD {
+                    checked_source(inout r#out, t.as_str(), f, k);
+                }
+            }
+            Option::None => {
+                if same(in t.as_bytes(), 0, MUL_WIDE) {
+                    wide_source(inout r#out);
+                }
+            }
         }
         if r#out.len() > start {
             r#out.push_str(in "\n");
         }
     }
     r#out
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+    use self::prelude::uses_of;
+
+    fn width_text(in source: Str) -> String {
+        let a = lower_source(in source).ast;
+        let u = uses_of(in a);
+        width_source(in u, in a)
+    }
+
+    fn test_width_prelude_keeps_order_and_implicit_wide_multiply() -> bool {
+        let implicit = width_text(
+            in "fn f() { unrelated(); checked_mul_u64(1, 2); count_ones_u32(1); }"
+        );
+        let explicit = width_text(
+            in "fn f() { count_ones_u32(1); mul_wide(1, 2); checked_mul_u64(1, 2); }"
+        );
+        let suppressed = width_text(in "fn mul_wide() {} fn f() { mul_wide(); unrelated(); }");
+        !implicit.is_empty()
+            && implicit.as_bytes().eq(in explicit.as_bytes())
+            && suppressed.is_empty()
+            && width_text(in "fn f() { ordinary(); }").is_empty()
+    }
 }

@@ -15,13 +15,11 @@ use self::parse::{hard_depth, parse_surface_tokens};
 use self::tree::{Event, NodeKind};
 use self::util::{byte, push_decimal, u32_at, u8_at, w32, word_at};
 
-const NO_ENTRY: u64 = 18446744073709551615;
 const SPACE: u8 = 32;
 const TAB: u8 = 9;
 const ASCII_ZERO: u8 = 48;
 // The place of the first of the four digits a diagnostic code is written with.
 const DIAGNOSTIC_CODE_PLACE: u64 = 1000;
-const NO_QUALIFIER: u8 = 0;
 const LEGACY_BOUND_MARKER: Str = "mod";
 const LEGACY_BOUND_LEN: u64 = 3;
 
@@ -30,31 +28,35 @@ copy struct Entry {
     parent: u32,
     start: u64,
     end: u64,
-    previous: u64,
-    next: u64,
+    previous: Option[u64],
+    next: Option[u64],
     opaque: bool,
 }
 
-const ABSENT: Entry = Entry {
-    kind: 0,
-    parent: 0,
-    start: 0,
-    end: 0,
-    previous: NO_ENTRY,
-    next: NO_ENTRY,
-    opaque: false,
-};
+// The row a link that leads nowhere reads as. A function: the native build
+// refuses a constant of a struct that holds an `Option`.
+fn absent() -> Entry {
+    Entry {
+        kind: 0,
+        parent: 0,
+        start: 0,
+        end: 0,
+        previous: Option::None,
+        next: Option::None,
+        opaque: false,
+    }
+}
 
 copy struct OpenNode {
     kind: u32,
-    last: u64,
+    last: Option[u64],
     opaque: bool,
 }
 
 copy struct Edit {
     start: u64,
     end: u64,
-    qualifier: u8,
+    qualifier: Option[u8],
 }
 
 fn syntax_error(in d: Diags, rejected: bool) -> ChunkSeq[u8] {
@@ -103,8 +105,11 @@ fn opaque_node(kind: u32) -> bool {
         || kind == NodeKind::SurfaceMacroDecl
 }
 
-fn entry(in rows: Slice[Entry], id: u64) -> Entry {
-    rows.try_get(id).unwrap_or(ABSENT)
+fn entry(in rows: Slice[Entry], id: Option[u64]) -> Entry {
+    match id {
+        Option::Some(at) => rows.try_get(at).unwrap_or(absent()),
+        Option::None => absent(),
+    }
 }
 
 // Record only significant siblings. An open node's last child may be a
@@ -116,7 +121,7 @@ fn append(
     start: u64,
     end: u64,
 ) {
-    let mut row = ABSENT;
+    let mut row = absent();
     row.kind = kind;
     row.start = start;
     row.end = end;
@@ -124,16 +129,16 @@ fn append(
     if !stack.is_empty() {
         let depth = stack.len() -% 1;
         let mut parent = stack.try_get(depth)
-            .unwrap_or(OpenNode { kind: 0, last: NO_ENTRY, opaque: false });
+            .unwrap_or(OpenNode { kind: 0, last: Option::None, opaque: false });
         row.parent = parent.kind;
         row.opaque = row.opaque || parent.opaque;
         row.previous = parent.last;
-        if parent.last != NO_ENTRY {
+        if let Option::Some(last) = parent.last {
             let mut previous = entry(in rows.as_slice(), parent.last);
-            previous.next = rows.len();
-            rows.try_set(parent.last, previous);
+            previous.next = Option::Some(rows.len());
+            rows.try_set(last, previous);
         }
-        parent.last = rows.len();
+        parent.last = Option::Some(rows.len());
         stack.try_set(depth, parent);
     }
     rows.push(row);
@@ -150,8 +155,8 @@ fn siblings(in p: P) -> ChunkSeq[Entry] {
         } else if event >= Event::NodeStartBase {
             let kind = event -% Event::NodeStartBase;
             append(inout rows, inout stack, kind, cursor, cursor);
-            let node = entry(in rows.as_slice(), rows.len() -% 1);
-            stack.push(OpenNode { kind, last: NO_ENTRY, opaque: node.opaque });
+            let node = entry(in rows.as_slice(), Option::Some(rows.len() -% 1));
+            stack.push(OpenNode { kind, last: Option::None, opaque: node.opaque });
         } else {
             let id = widen_u64(event);
             let kind = u8_at(in p.t.kind, id);
@@ -165,14 +170,14 @@ fn siblings(in p: P) -> ChunkSeq[Entry] {
     rows
 }
 
-fn usage(kind: u32) -> u8 {
+fn usage(kind: u32) -> Option[u8] {
     if kind == widen_u32(k_copy())
         || kind == widen_u32(k_affine())
         || kind == widen_u32(k_linear())
     {
-        wrapping_u8(kind)
+        Option::Some(wrapping_u8(kind))
     } else {
-        NO_QUALIFIER
+        Option::None
     }
 }
 
@@ -195,7 +200,7 @@ fn erase(in bytes: Slice[u8], row: Entry, inout edits: ChunkSeq[Edit]) {
     while end < bytes.len() && horizontal(byte(in bytes, end)) {
         end = end +% 1;
     }
-    edits.push(Edit { start: row.start, end, qualifier: NO_QUALIFIER });
+    edits.push(Edit { start: row.start, end, qualifier: Option::None });
 }
 
 fn move_usage(
@@ -206,7 +211,7 @@ fn move_usage(
     inout edits: ChunkSeq[Edit],
 ) {
     let qualifier = usage(mode.kind);
-    if qualifier != NO_QUALIFIER {
+    if qualifier != Option::None {
         edits.push(Edit { start: target.start, end: target.start, qualifier });
         let mut contiguous = true;
         for i in marker.end..mode.start {
@@ -220,7 +225,7 @@ fn move_usage(
             while start != 0 && horizontal(byte(in bytes, start -% 1)) {
                 start = start -% 1;
             }
-            edits.push(Edit { start, end: mode.end, qualifier: NO_QUALIFIER });
+            edits.push(Edit { start, end: mode.end, qualifier: Option::None });
             return;
         }
         erase(in bytes, mode, inout edits);
@@ -233,7 +238,7 @@ fn collect_edits(in bytes: Slice[u8], in rows: ChunkSeq[Entry]) -> ChunkSeq[Edit
     let bound_len = LEGACY_BOUND_LEN;
     let bound_word = word_at(in LEGACY_BOUND_MARKER.as_bytes(), 0, bound_len);
     for i in 0..rows.len() {
-        let mark = entry(in rows.as_slice(), i);
+        let mark = entry(in rows.as_slice(), Option::Some(i));
         if mark.opaque {
             continue;
         }
@@ -242,12 +247,12 @@ fn collect_edits(in bytes: Slice[u8], in rows: ChunkSeq[Entry]) -> ChunkSeq[Edit
             && word_at(in bytes, mark.start, bound_len) == bound_word
         {
             let mode = entry(in rows.as_slice(), mark.next);
-            if usage(mode.kind) != NO_QUALIFIER || mode.kind == NodeKind::GenericModeAxis {
+            if usage(mode.kind) != Option::None || mode.kind == NodeKind::GenericModeAxis {
                 erase(in bytes, mark, inout edits);
             }
         } else if mark.kind == NodeKind::TypeModeSpec {
             let target = spec_target(in rows.as_slice(), mark);
-            if target.previous != NO_ENTRY || target.end != 0 {
+            if target.previous != Option::None || target.end != 0 {
                 lift_usage_from_spec(in bytes, in rows.as_slice(), i, mark, target, inout edits);
             }
         } else if mark.kind == widen_u32(k_at()) && mark.parent == NodeKind::TypeNode {
@@ -270,7 +275,7 @@ fn collect_edits(in bytes: Slice[u8], in rows: ChunkSeq[Entry]) -> ChunkSeq[Edit
             };
             if annotation.kind == NodeKind::TypeNode {
                 let colon = entry(in rows.as_slice(), annotation.previous);
-                if colon.kind == widen_u32(k_colon()) && colon.previous != NO_ENTRY {
+                if colon.kind == widen_u32(k_colon()) && colon.previous != Option::None {
                     move_usage(
                         in bytes,
                         mark,
@@ -297,11 +302,11 @@ fn spec_target(in rows: Slice[Entry], spec: Entry) -> Entry {
     };
     if annotation.kind == NodeKind::TypeNode {
         let colon = entry(in rows, annotation.previous);
-        if colon.kind == widen_u32(k_colon()) && colon.previous != NO_ENTRY {
+        if colon.kind == widen_u32(k_colon()) && colon.previous != Option::None {
             return entry(in rows, colon.previous);
         }
     }
-    ABSENT
+    absent()
 }
 
 fn lift_usage_from_spec(
@@ -313,19 +318,19 @@ fn lift_usage_from_spec(
     inout edits: ChunkSeq[Edit],
 ) {
     let first_idx = spec_index +% 1;
-    let marker = entry(in rows, first_idx);
+    let marker = entry(in rows, Option::Some(first_idx));
     if marker.kind != widen_u32(k_at()) && marker.kind != widen_u32(k_at_at()) {
         return;
     }
     let mut cur_idx = marker.next;
-    while cur_idx != NO_ENTRY {
+    while cur_idx != Option::None {
         let item = entry(in rows, cur_idx);
         let qual = usage(item.kind);
-        if qual != NO_QUALIFIER {
+        if qual != Option::None {
             edits.push(Edit { start: target.start, end: target.start, qualifier: qual });
             let prev = entry(in rows, item.previous);
             let next = entry(in rows, item.next);
-            if next.kind == widen_u32(k_plus()) && next.next != NO_ENTRY {
+            if next.kind == widen_u32(k_plus()) && next.next != Option::None {
                 let after = entry(in rows, next.next);
                 if blank_between(in bytes, item.end, next.start)
                     && blank_between(in bytes, next.end, after.start)
@@ -333,7 +338,7 @@ fn lift_usage_from_spec(
                     edits.push(Edit {
                         start: item.start,
                         end: after.start,
-                        qualifier: NO_QUALIFIER,
+                        qualifier: Option::None,
                     });
                 } else {
                     // A comment between the tokens stays.
@@ -342,7 +347,7 @@ fn lift_usage_from_spec(
                 }
             } else if prev.kind == widen_u32(k_plus()) {
                 if blank_between(in bytes, prev.end, item.start) {
-                    edits.push(Edit { start: prev.start, end: item.end, qualifier: NO_QUALIFIER });
+                    edits.push(Edit { start: prev.start, end: item.end, qualifier: Option::None });
                 } else {
                     erase(in bytes, prev, inout edits);
                     erase(in bytes, item, inout edits);
@@ -365,10 +370,11 @@ fn lift_usage_from_spec(
     }
 }
 
-const NO_EDIT: Edit = Edit { start: 0, end: 0, qualifier: NO_QUALIFIER };
-
 fn edit_at(in edits: Slice[Edit], id: u64) -> Edit {
-    edits.try_get(id).unwrap_or(NO_EDIT)
+    match edits.try_get(id) {
+        Option::Some(edit) => edit,
+        Option::None => Edit { start: 0, end: 0, qualifier: Option::None },
+    }
 }
 
 fn min(a: u64, b: u64) -> u64 {
@@ -408,7 +414,10 @@ fn sort_edits(inout edits: ChunkSeq[Edit]) {
     }
 }
 
-fn replacement(kind: u8) -> Str {
+fn replacement(qualifier: Option[u8]) -> Str {
+    let Option::Some(kind) = qualifier else {
+        return "";
+    };
     if kind == k_copy() {
         "copy "
     } else if kind == k_affine() {

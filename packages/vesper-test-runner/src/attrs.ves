@@ -139,6 +139,9 @@ pub copy struct TestAttr {
     fuzz: bool,
     // The first argument name that is not one of `@test`'s.
     unknown: OptText,
+    // The first argument that changes nothing as written: it has no value, or
+    // one of the wrong type.
+    unused: OptText,
 }
 
 // One `TestCaseArg`: the name is the source range `name_start..name_end`.
@@ -200,7 +203,7 @@ fn no_big() -> Big {
     Big { ok: false, neg: false, hi: 0, lo: 0 }
 }
 
-pub fn test_attr_new(start: u64, end: u64) -> TestAttr {
+pub fn new_test_attr(start: u64, end: u64) -> TestAttr {
     TestAttr {
         start,
         end,
@@ -218,6 +221,7 @@ pub fn test_attr_new(start: u64, end: u64) -> TestAttr {
         zero_alloc: false,
         fuzz: false,
         unknown: no_text(),
+        unused: no_text(),
     }
 }
 
@@ -439,8 +443,9 @@ impl Stream {
         OptNum { has: ok, value: number }
     }
 
-    // `apply_test_kv`: an invalid value leaves the field as it was (and
-    // the Rust parser reports a diagnostic nothing reads).
+    // `apply_test_kv`: false when the value's type does not fit the argument,
+    // which leaves the field as it was. `mode`, `seed`, `tempest` and
+    // `timeout_ms` are not read here and take any value.
     fn apply(
         in self,
         inout attr.{
@@ -461,72 +466,119 @@ impl Stream {
         key_start: u64,
         key_end: u64,
         value: Val,
-    ) {
+    ) -> bool {
         if is_text(in src, key_start, key_end, in KEY_EXPECT_ERROR) {
             let opt_text = self.opt_str(value);
             if opt_text.has {
                 attr.expect_error = opt_text;
             }
+            opt_text.has
         } else if is_text(in src, key_start, key_end, in KEY_PRIMARY) {
             let opt_text = self.opt_str(value);
             if opt_text.has {
                 attr.primary = opt_text;
             }
+            opt_text.has
         } else if is_text(in src, key_start, key_end, in KEY_RELATED) {
             let opt_text = self.opt_str(value);
             if opt_text.has {
                 attr.related = opt_text;
             }
+            opt_text.has
         } else if is_text(in src, key_start, key_end, in KEY_MESSAGE) {
             let opt_text = self.opt_str(value);
             if opt_text.has {
                 attr.message = opt_text;
             }
+            opt_text.has
         } else if is_text(in src, key_start, key_end, in KEY_SPAN) {
             let opt_text = self.opt_str(value);
             if opt_text.has {
                 attr.expected_span = opt_text;
             }
+            opt_text.has
         } else if is_text(in src, key_start, key_end, in KEY_CASES) {
             let opt_num = self.opt_u64(value);
             if opt_num.has {
                 attr.cases = opt_num;
             }
+            opt_num.has
         } else if is_text(in src, key_start, key_end, in KEY_SIM_SCHEDULES) {
             let opt_num = self.opt_u64(value);
             if opt_num.has {
                 attr.sim_schedules = opt_num;
             }
+            opt_num.has
         } else if is_text(in src, key_start, key_end, in KEY_FAULT_PROFILE) {
             let opt_text = self.opt_str(value);
             if opt_text.has {
                 attr.fault_profile = opt_text;
             }
+            opt_text.has
         } else if is_text(in src, key_start, key_end, in KEY_MAX_STACK) {
             let opt_num = self.opt_u64(value);
             if opt_num.has {
                 attr.max_stack = opt_num;
             }
+            opt_num.has
         } else if is_text(in src, key_start, key_end, in KEY_MAX_CYCLES) {
             let opt_num = self.opt_u64(value);
             if opt_num.has {
                 attr.max_cycles = opt_num;
             }
-        } else if is_text(in src, key_start, key_end, in KEY_ZERO_ALLOC) && value.tag == V_BOOL {
-            attr.zero_alloc_has = true;
-            attr.zero_alloc = value.bool_value;
+            opt_num.has
+        } else if is_text(in src, key_start, key_end, in KEY_ZERO_ALLOC) {
+            let fits = value.tag == V_BOOL;
+            if fits {
+                attr.zero_alloc_has = true;
+                attr.zero_alloc = value.bool_value;
+            }
+            fits
+        } else {
+            true
         }
+    }
+
+    // An argument written without `=`. `zero_alloc` alone is `zero_alloc =
+    // true`; no other argument means anything without a value.
+    fn apply_bare(
+        in self,
+        inout attr.{zero_alloc, zero_alloc_has}: TestAttr,
+        in src: Slice[u8],
+        key_start: u64,
+        key_end: u64,
+    ) -> bool {
+        let ends = self.kind() == k_comma() || self.kind() == k_r_paren();
+        let flag = ends && is_text(in src, key_start, key_end, in KEY_ZERO_ALLOC);
+        if flag {
+            attr.zero_alloc_has = true;
+            attr.zero_alloc = true;
+        }
+        flag
     }
 
     fn is_name(in self) -> bool {
         self.kind() == k_lower() || self.kind() == k_upper()
     }
 
+    fn note_unused(
+        inout self.{r#out.text},
+        inout attr.{unused}: TestAttr,
+        in src: Slice[u8],
+        key_start: u64,
+        key_end: u64,
+    ) {
+        if !attr.unused.has {
+            let (text_start, text_end) = self.put_text(in src, key_start, key_end);
+            attr.unused = OptText { has: true, text_start, text_end };
+        }
+    }
+
     // `parse_test_attr`, at `@`.
     fn test_attr(inout self, in src: Slice[u8]) -> TestAttr {
         let (at_start, at_end) = self.bump();
         let (word_start, word_end) = self.bump();
-        let mut attr = test_attr_new(at_start, word_end);
+        let mut attr = new_test_attr(at_start, word_end);
         if self.kind() != k_l_paren() {
             return attr;
         }
@@ -545,12 +597,17 @@ impl Stream {
                 attr.unknown = OptText { has: true, text_start, text_end };
             }
             if self.kind() != k_eq() {
+                if !self.apply_bare(inout attr, in src, key_start, key_end) {
+                    self.note_unused(inout attr, in src, key_start, key_end);
+                }
                 self.recover();
                 continue;
             }
             self.bump();
             let (value, value_start, value_end) = self.value(in src);
-            self.apply(inout attr, in src, key_start, key_end, value);
+            if !self.apply(inout attr, in src, key_start, key_end, value) {
+                self.note_unused(inout attr, in src, key_start, key_end);
+            }
             if self.kind() == k_comma() {
                 self.bump();
             } else if self.kind() != k_r_paren() {
@@ -652,7 +709,7 @@ impl Stream {
         let mut brace_depth: u64 = 0;
         let mut test_block = false;
         let mut has_test = false;
-        let mut test = test_attr_new(0, 0);
+        let mut test = new_test_attr(0, 0);
         let mut decl_start = src.len();
         loop {
             if self.kind() == k_eof() {
@@ -862,7 +919,7 @@ fn fn_at(in attrs: Attrs, i: u64) -> FnAttrs {
             name_start: 0,
             name_end: 0,
             has_test: false,
-            test: test_attr_new(0, 0),
+            test: new_test_attr(0, 0),
             case_start: 0,
             case_count: 0,
             named_case_start: 0,
@@ -1004,6 +1061,24 @@ test {
             && named(in src, c, in "gate_c")
             && number(c.test.cases, 16)
             && c.case_count == 1
+    }
+
+    fn test_bare_and_ill_typed_arguments() -> bool {
+        let src = "@test(zero_alloc)\nfn a() {}\n@test(max_stack, cases = 4)\nfn b() {}\n@test(zero_alloc = 1)\nfn c() {}\n@test(mode = dpor, zero_alloc,)\nfn d() {}\n";
+        let attrs = attrs_of(in src);
+        let a = fn_at(in attrs, 0).test;
+        let b = fn_at(in attrs, 1).test;
+        let c = fn_at(in attrs, 2).test;
+        let d = fn_at(in attrs, 3).test;
+        a.zero_alloc_has
+            && a.zero_alloc
+            && !a.unused.has
+            && text_is(in attrs, b.unused, in "max_stack")
+            && number(b.cases, 4)
+            && text_is(in attrs, c.unused, in "zero_alloc")
+            && !c.zero_alloc_has
+            && d.zero_alloc
+            && !d.unused.has
     }
 
     fn test_negative_substructural_expect_error() -> bool {

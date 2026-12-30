@@ -1,7 +1,9 @@
 # Workspace libraries
 
-The crates under `crates/` are the members of the Cargo workspace defined in
-[Cargo.toml](../Cargo.toml). The workspace is virtual: the shipped compiler and
+The Cargo workspace defined in [Cargo.toml](../Cargo.toml) has four members:
+`vesper-crypto-sys`, `vesper-codegen-verified`, `vesper-port-abi` and
+`vesper-oracles`. The other directories under `crates/` hold Vesper packages
+and their tests. The workspace is virtual: the shipped compiler and
 CLI are Vesper packages under [`packages/`](../packages), built by the
 self-hosted bootstrap in [`bootstrap/`](../bootstrap).
 

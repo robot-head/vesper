@@ -1,12 +1,13 @@
 // `SysModuleIr`: what a `sys module` `.vsys` file declares on one target.
 //
 // Items live in one table per kind, and refer to each other, to types and to
-// expressions by table index. `SYS_NONE` is the index of nothing. Names are byte
-// ranges of `SysModuleIr.arena`. `module_parse` fills the tables with the
+// expressions by table index. Names are byte ranges of `SysModuleIr.arena`. `module_parse` fills the tables with the
 // declarations whose `@cfg` holds; `module_check` resolves every named type,
 // folds every constant and lays out every `c struct` and `c union`.
 
-pub const SYS_NONE: u64 = 18446744073709551615;
+// An index past the end of every table, for a slot a declaration leaves
+// unused: a lookup there answers the table's blank entry.
+pub const PAST_ANY_TABLE: u64 = 18446744073709551615;
 // How deeply struct, alias and interface-base chains are followed.
 pub const MAX_CHAIN: u64 = 128;
 
@@ -233,9 +234,9 @@ pub copy struct SysStruct {
     pub kind: SysStructKind,
     pub fields: SysRange,
     // `@size`, `@align` and `@packed`, or an opaque struct's `size` and `align`.
-    pub size_expr: u64,
-    pub align_expr: u64,
-    pub packed_expr: u64,
+    pub size_expr: Option[u64],
+    pub align_expr: Option[u64],
+    pub packed_expr: Option[u64],
     pub size: u64,
     pub align: u64,
     pub span: SysSpan,
@@ -244,7 +245,7 @@ pub copy struct SysStruct {
 pub copy struct SysField {
     pub name: SysName,
     pub ty: u64,
-    pub offset_expr: u64,
+    pub offset_expr: Option[u64],
     pub offset: u64,
     pub span: SysSpan,
 }
@@ -261,15 +262,15 @@ pub copy struct SysResource {
     pub name: SysName,
     pub modality: SysModality,
     pub mapping: bool,
-    // The carrier type of a resource; `SYS_NONE` for a mapping.
+    // The carrier type of a resource. A mapping has none, as `mapping` says.
     pub ty: u64,
     pub sentinels: SysRange,
     // `invalid = < n`: every carrier value below `n` is invalid.
     pub below: bool,
     pub drop_name: SysName,
-    pub drop_fn: u64,
-    // The `interface` whose pointers this resource holds, else `SYS_NONE`.
-    pub interface: u64,
+    pub drop_fn: Option[u64],
+    // The `interface` whose pointers this resource holds, if any.
+    pub interface: Option[u64],
     pub span: SysSpan,
 }
 
@@ -293,7 +294,7 @@ pub copy struct SysGroup {
     pub interface: bool,
     pub modality: SysModality,
     pub base_name: SysName,
-    pub base: u64,
+    pub base: Option[u64],
     pub iid: SysName,
     pub system_abi: bool,
     pub methods: SysRange,
@@ -308,23 +309,31 @@ pub copy enum SysErrorContract {
     YeWin32Error,
 }
 
+// Where a function is declared: in the module itself, in the `dynload` table or
+// `interface` at an index of `groups`, or as the call a `fnptr` type stands for.
+pub copy enum SysHome {
+    YhModule,
+    YhGroup(u64),
+    YhFnptr,
+}
+
 pub copy struct SysFun {
     pub name: SysName,
     pub link_name: SysName,
     pub params: SysRange,
-    // The number of fixed parameters of a variadic function, else `SYS_NONE`.
-    pub variadic_from: u64,
+    // The number of fixed parameters of a variadic function.
+    pub variadic_from: Option[u64],
     pub result: u64,
     pub contract: SysErrorContract,
-    pub when: u64,
+    pub when: Option[u64],
     // `raw = T`: what C returns when the declared result is `Unit`.
-    pub raw: u64,
+    pub raw: Option[u64],
     pub zero_first: bool,
-    pub slot_expr: u64,
-    pub slot: u64,
+    pub slot_expr: Option[u64],
+    pub slot: Option[u64],
     pub optional: bool,
-    // The `dynload` or `interface` of a method, else `SYS_NONE`.
-    pub group: u64,
+    // Where the function is declared.
+    pub group: SysHome,
     pub span: SysSpan,
 }
 
@@ -352,19 +361,19 @@ pub copy struct SysParameter {
     // parameters.
     pub length: SysLengthUnit,
     pub length_name: SysName,
-    pub length_param: u64,
+    pub length_param: Option[u64],
     // `@userdata(ctx)`.
     pub userdata_name: SysName,
-    pub userdata_param: u64,
+    pub userdata_param: Option[u64],
     // `@destroy(notify)`: the parameter C calls to free the callback's context.
     pub destroy_name: SysName,
-    pub destroy_param: u64,
+    pub destroy_param: Option[u64],
     pub retains: bool,
     pub once: bool,
     pub map_base: bool,
     // `@map_len_bytes(n)`.
     pub map_length_name: SysName,
-    pub map_length_param: u64,
+    pub map_length_param: Option[u64],
     pub span: SysSpan,
 }
 
@@ -432,9 +441,9 @@ pub fn new_type(kind: SysTypeKind, span: SysSpan) -> SysTypeNode {
         kind,
         scalar: SysScalar::YcU8,
         name: no_name(),
-        item: SYS_NONE,
-        inner: SYS_NONE,
-        value: SYS_NONE,
+        item: PAST_ANY_TABLE,
+        inner: PAST_ANY_TABLE,
+        value: PAST_ANY_TABLE,
         length: 0,
         in_bytes: false,
         span,
@@ -444,8 +453,8 @@ pub fn new_type(kind: SysTypeKind, span: SysSpan) -> SysTypeNode {
 pub fn new_expr(kind: SysExprKind, span: SysSpan) -> SysExpr {
     SysExpr {
         kind,
-        lhs: SYS_NONE,
-        rhs: SYS_NONE,
+        lhs: PAST_ANY_TABLE,
+        rhs: PAST_ANY_TABLE,
         value: 0,
         name: no_name(),
         field: no_name(),
@@ -502,7 +511,9 @@ pub fn expr_at(in ir: SysModuleIr, i: u64) -> SysExpr {
 }
 
 pub fn alias_at(in ir: SysModuleIr, i: u64) -> SysAlias {
-    ir.aliases.try_get(i).unwrap_or(SysAlias { name: no_name(), ty: SYS_NONE, span: no_span() })
+    ir.aliases
+        .try_get(i)
+        .unwrap_or(SysAlias { name: no_name(), ty: PAST_ANY_TABLE, span: no_span() })
 }
 
 pub fn opaque_at(in ir: SysModuleIr, i: u64) -> SysOpaque {
@@ -515,8 +526,8 @@ pub fn const_at(in ir: SysModuleIr, i: u64) -> SysConst {
         .unwrap_or(
             SysConst {
                 name: no_name(),
-                ty: SYS_NONE,
-                expr: SYS_NONE,
+                ty: PAST_ANY_TABLE,
+                expr: PAST_ANY_TABLE,
                 value: zero_int(),
                 span: no_span(),
             },
@@ -528,7 +539,7 @@ pub fn enum_at(in ir: SysModuleIr, i: u64) -> SysEnum {
         .unwrap_or(
             SysEnum {
                 name: no_name(),
-                ty: SYS_NONE,
+                ty: PAST_ANY_TABLE,
                 flags: false,
                 variants: SysRange { start: 0, count: 0 },
                 span: no_span(),
@@ -540,7 +551,12 @@ pub fn variant_at(in ir: SysModuleIr, i: u64) -> SysVariant {
     ir.variants
         .try_get(i)
         .unwrap_or(
-            SysVariant { name: no_name(), expr: SYS_NONE, value: zero_int(), span: no_span() },
+            SysVariant {
+                name: no_name(),
+                expr: PAST_ANY_TABLE,
+                value: zero_int(),
+                span: no_span(),
+            },
         )
 }
 
@@ -552,9 +568,9 @@ pub fn struct_at(in ir: SysModuleIr, i: u64) -> SysStruct {
                 name: no_name(),
                 kind: SysStructKind::YsCStruct,
                 fields: SysRange { start: 0, count: 0 },
-                size_expr: SYS_NONE,
-                align_expr: SYS_NONE,
-                packed_expr: SYS_NONE,
+                size_expr: Option::None,
+                align_expr: Option::None,
+                packed_expr: Option::None,
                 size: 0,
                 align: 0,
                 span: no_span(),
@@ -568,8 +584,8 @@ pub fn field_at(in ir: SysModuleIr, i: u64) -> SysField {
         .unwrap_or(
             SysField {
                 name: no_name(),
-                ty: SYS_NONE,
-                offset_expr: SYS_NONE,
+                ty: PAST_ANY_TABLE,
+                offset_expr: Option::None,
                 offset: 0,
                 span: no_span(),
             },
@@ -584,19 +600,19 @@ pub fn resource_at(in ir: SysModuleIr, i: u64) -> SysResource {
                 name: no_name(),
                 modality: no_modality(),
                 mapping: false,
-                ty: SYS_NONE,
+                ty: PAST_ANY_TABLE,
                 sentinels: SysRange { start: 0, count: 0 },
                 below: false,
                 drop_name: no_name(),
-                drop_fn: SYS_NONE,
-                interface: SYS_NONE,
+                drop_fn: Option::None,
+                interface: Option::None,
                 span: no_span(),
             },
         )
 }
 
 pub fn sentinel_at(in ir: SysModuleIr, i: u64) -> SysSentinel {
-    ir.sentinels.try_get(i).unwrap_or(SysSentinel { expr: SYS_NONE, value: zero_int() })
+    ir.sentinels.try_get(i).unwrap_or(SysSentinel { expr: PAST_ANY_TABLE, value: zero_int() })
 }
 
 pub fn signature_at(in ir: SysModuleIr, i: u64) -> SysSignature {
@@ -607,7 +623,7 @@ pub fn signature_at(in ir: SysModuleIr, i: u64) -> SysSignature {
                 name: no_name(),
                 callback: false,
                 params: SysRange { start: 0, count: 0 },
-                result: SYS_NONE,
+                result: PAST_ANY_TABLE,
                 span: no_span(),
             },
         )
@@ -622,7 +638,7 @@ pub fn group_at(in ir: SysModuleIr, i: u64) -> SysGroup {
                 interface: false,
                 modality: no_modality(),
                 base_name: no_name(),
-                base: SYS_NONE,
+                base: Option::None,
                 iid: no_name(),
                 system_abi: false,
                 methods: SysRange { start: 0, count: 0 },
@@ -636,16 +652,16 @@ pub fn blank_fun(span: SysSpan) -> SysFun {
         name: no_name(),
         link_name: no_name(),
         params: SysRange { start: 0, count: 0 },
-        variadic_from: SYS_NONE,
-        result: SYS_NONE,
+        variadic_from: Option::None,
+        result: PAST_ANY_TABLE,
         contract: SysErrorContract::YeTotal,
-        when: SYS_NONE,
-        raw: SYS_NONE,
+        when: Option::None,
+        raw: Option::None,
         zero_first: false,
-        slot_expr: SYS_NONE,
-        slot: SYS_NONE,
+        slot_expr: Option::None,
+        slot: Option::None,
         optional: false,
-        group: SYS_NONE,
+        group: SysHome::YhModule,
         span,
     }
 }
@@ -658,19 +674,19 @@ pub fn blank_param(span: SysSpan) -> SysParameter {
     SysParameter {
         name: no_name(),
         mode: SysMode::YmUnmoded,
-        ty: SYS_NONE,
+        ty: PAST_ANY_TABLE,
         length: SysLengthUnit::YnUncoupled,
         length_name: no_name(),
-        length_param: SYS_NONE,
+        length_param: Option::None,
         userdata_name: no_name(),
-        userdata_param: SYS_NONE,
+        userdata_param: Option::None,
         destroy_name: no_name(),
-        destroy_param: SYS_NONE,
+        destroy_param: Option::None,
         retains: false,
         once: false,
         map_base: false,
         map_length_name: no_name(),
-        map_length_param: SYS_NONE,
+        map_length_param: Option::None,
         span,
     }
 }

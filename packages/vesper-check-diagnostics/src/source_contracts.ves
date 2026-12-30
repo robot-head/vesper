@@ -2,7 +2,7 @@
 // Every possible byte input is checked, including the endpoints. Unknown
 // syntax, non-finite inputs and exhausted fuel must take the decline path.
 // Erasure on the cloned AST is committed only after every body is checked.
-use @vesper-std/arena::idx_from_raw;
+use @vesper-std/arena::{Idx, idx_from_raw};
 use @vesper/ast::{
     ArgNode,
     Ast,
@@ -53,7 +53,9 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
 use self::gate_diagnostic::{GateDiagnostic, needs_contract_check};
+use self::ghost::package_name;
 use self::index_typestate::surface_and_typestate;
+use self::modes_4axis::{ERASED, annotation};
 use self::pact_ast::NO_BUILTINS;
 use self::refinements::check_refinements;
 use self::source_proof::{
@@ -112,8 +114,10 @@ pub copy enum Decision {
     CapturedOutput(u32, u32, u32, u32),
     InvalidTransition(ParamNode),
     FailedProof(u32, u32, u32),
-    // Neither proved nor refuted within the solver's work limits.
-    UnprovedRefinement(u32, u32, u32),
+    // Neither proved nor refuted. The flag: a counterexample was found, over
+    // a summarised state that need not be a run of the program. Without it the
+    // solver reached a work limit.
+    UnprovedRefinement(u32, u32, u32, bool),
 }
 
 copy enum Kind {
@@ -902,10 +906,11 @@ pub fn verify_contracts(
     match prove_and_project(in a, builtin_from, user_end, inout erased) {
         Decision::ContractVerified => return erase_signatures(in a, inout erased),
         Decision::ContractUnsupported => {},
-        Decision::UnprovedRefinement(start, end, expr) => {
+        Decision::UnprovedRefinement(start, end, expr, summarised) => {
             // Enumeration may still settle a small domain.
             return match enumerate_contracts(in a, builtin_from, user_end, inout erased) {
-                Decision::ContractUnsupported => Decision::UnprovedRefinement(start, end, expr),
+                Decision::ContractUnsupported =>
+                    Decision::UnprovedRefinement(start, end, expr, summarised),
                 other => other,
             };
         },
@@ -1166,6 +1171,107 @@ pub fn erase_signatures(in a: Ast, inout erased: Ast) -> Decision {
     expand_aliases(in a, inout erased);
     erase_arguments(in a, inout erased);
     Decision::ContractVerified
+}
+
+// Whether a type of the module is written as `name`.
+fn spells_type(in a: Ast, name: u32) -> bool {
+    for i in 0..a.types.len() {
+        let node = type_at(in a, n32(i));
+        if node.kind == TYPE_NAMED && node.a == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the parameter is written `ghost`, around its update or the storage it
+// starts from. A projection may move a parameter to another id, so it is found
+// by its name and span. One that is not found counts as ghost.
+fn ghost_parameter(in a: Ast, in original: Ast, p: ParamNode) -> bool {
+    let name = package_name(in a, in original, p.name);
+    let mut found = false;
+    for i in 0..original.params.len() {
+        if let Option::Some(w) = original.params.get(idx_from_raw[ParamNode](n32(i))) {
+            if w.name == name && w.start == p.start && w.end == p.end {
+                let marks = annotation(in original, w.ty)
+                    | annotation(in original, before(in original, w.ty));
+                if (marks & ERASED) != 0 {
+                    return true;
+                }
+                found = true;
+            }
+        }
+    }
+    !found
+}
+
+// Likewise whether the function is written with a ghost result.
+fn ghost_function(in a: Ast, in original: Ast, f: FnNode) -> bool {
+    let name = package_name(in a, in original, f.name);
+    let mut found = false;
+    for i in 0..original.fns.len() {
+        if let Option::Some(w) = original.fns.get(idx_from_raw[FnNode](n32(i))) {
+            if w.name == name && w.start == f.start && w.end == f.end {
+                if (annotation(in original, w.result) & ERASED) != 0 {
+                    return true;
+                }
+                found = true;
+            }
+        }
+    }
+    !found
+}
+
+// Erases the contracts that ghost code cannot owe, to the types the checker
+// reads. A `~>` update asks nothing of a caller when it writes its predicate in
+// place after an unrefined `before`, on a runtime parameter of a runtime
+// function: the contract verifier proves it from the body alone. An alias that
+// no type names holds no value to its predicate. Every other refinement stays.
+//
+// `a` is a projection of `original` with the `ghost` wrappers dropped, so
+// `original` says which functions and parameters are ghost.
+pub fn erase_updates(in original: Ast, in a: Ast, inout erased.{params, types}: Ast) {
+    for i in 0..a.fns.len() {
+        let id = idx_from_raw[FnNode](n32(i));
+        let f = match a.fns.get(id) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        for k in 0..list_len(in a, f.params) {
+            let slot = idx_from_raw[ParamNode](list_at(in a, f.params, k));
+            let mut p = match a.params.get(slot) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            let pre = before(in a, p.ty);
+            if pre == p.ty
+                || p.pass != TyPass::Inout
+                || list_len(in a, type_at(in a, p.ty).b) != UPDATE_ARGS
+                || refined_type(in a, pre)
+            {
+                continue;
+            }
+            let post = after(in a, p.ty);
+            if base(in a, post) == post
+                || !same_storage(in a, unrefined_type(in a, pre), unrefined_type(in a, post))
+                || ghost_parameter(in a, in original, p)
+                || ghost_function(in a, in original, f)
+            {
+                continue;
+            }
+            erase_subset(in a, inout erased, post);
+            erased.types.set(idx_from_raw[TypeNode](p.ty), type_at(in a, pre));
+            p.ty = pre;
+            erased.params.set(slot, p);
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            if !spells_type(in a, alias.name) {
+                erase_subset(in a, inout erased, alias.ty);
+            }
+        }
+    }
 }
 
 // An alias keeps no wrapper either, or the type-validity pass would still see

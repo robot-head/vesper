@@ -23,7 +23,7 @@
 //   $o  a binary operator, by its `B_*` code
 //   $c  a constructor name, `ctor_word(qualifier, name)`
 
-use @vesper/check-data::types::{TyKind, TyMode, display, display_exact};
+use @vesper/check-data::types::{ASSOC_STAND_IN, TyKind, TyMode, display, display_exact};
 use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-data::world::Generic;
 use self::exprs::{Ck, mode, named};
@@ -155,7 +155,6 @@ pub fn mentions_region(in ck: Ck, ty: u32) -> bool {
 }
 
 pub const RESULT_NAME: Str = "Result";
-const RESULT_ARGS: u32 = 2;
 
 // Print only fully known arguments. A closed row on a data type
 // uses the same effect display as an explicit row argument.
@@ -185,18 +184,15 @@ fn printable(in ck: Ck, ty: u32) -> bool {
         }
         return true;
     }
-    // `Result[T, _]`: the operand target of `?` (`Checker::try`), whose open
-    // error Rust prints as `_` as well.
-    if node.kind == TyKind::Named
-        && node.n == RESULT_ARGS
-        && node.name == ck.ctx.names.lookup(in RESULT_NAME.as_bytes())
-        && ck.ctx.types.arg(ty, 1) == ck.ctx.types.infer
-    {
-        return printable(in ck, ck.ctx.types.arg(ty, 0));
-    }
     if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
         for i in 0..widen_u64(node.n) {
-            if !printable(in ck, item(in ck.ctx.types, widen_u64(node.a) +% i)) {
+            let part = item(in ck.ctx.types, widen_u64(node.a) +% i);
+            // An argument nothing fixes prints as `_`, as `None` writes it
+            // (`Option[_]`) and `?` expects it (`Result[T, _]`).
+            if node.kind == TyKind::Named && part == ck.ctx.types.infer {
+                continue;
+            }
+            if !printable(in ck, part) {
                 return false;
             }
         }
@@ -493,6 +489,9 @@ fn read_alike(in ck: Ck, expected: u32, actual: u32) -> bool {
 // `Checker::expect_type`'s diagnostic: `regions::mismatch` for types
 // with region handles, else E0200.
 pub fn mismatch(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u64) {
+    ck.mismatch_start = start;
+    ck.mismatch_expected = expected;
+    ck.mismatch_actual = actual;
     if mentions_region(in ck, expected) || mentions_region(in ck, actual) {
         let cross = region_cross(in ck, expected, actual);
         let mut message = ChunkSeq::new[u8]();
@@ -552,6 +551,33 @@ pub fn mismatch(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u64) 
         start,
         end,
     );
+    if unfixed_associated(in ck, expected) || unfixed_associated(in ck, actual) {
+        help(inout ck, in "write the type on the `let` that binds the call's result");
+    }
+}
+
+// Whether `ty` stands for an associated type that nothing has fixed yet. The
+// current function's own stand-ins are rigid, so no annotation fixes them.
+fn unfixed_associated(in ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && ck.ctx.names.has_prefix(node.name, in ASSOC_STAND_IN.as_bytes())
+        && !declares_generic(in ck, node.name)
+}
+
+fn declares_generic(in ck: Ck, name: u32) -> bool {
+    let sig = ck.fsig(ck.current);
+    for i in 0..sig.generic_count {
+        if let Option::Some(generic) = ck.generics.try_get(widen_u64(sig.generic_start +% i)) {
+            if generic.name == name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // A rejected integer widening offers both the checked and modular

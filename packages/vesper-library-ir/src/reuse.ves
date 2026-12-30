@@ -17,26 +17,18 @@
 // tests/common/ir_words.rs `decode_program` parses back).
 
 use @vesper/check-data::input::Reader;
-use @vesper/check-data::names::Names;
+use @vesper/check-data::names::{LAZY_BODY_PREFIX, LAZY_FORCE_BOX_PREFIX, Names};
 use @vesper/check-data::types::{TyKind, Types, default_type, substitute, vars_new};
-use @vesper/check-data::util::{
-    add,
-    inc,
-    n32,
-    push_decimal,
-    return_vector,
-    take_vector,
-    u32_at,
-    u64_at,
-    w,
-};
+use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, w};
 use @vesper/check-data::world::{World, constructor};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/codegen-calls::data::Calls;
 use @vesper/ir-opt::reuse::{Facts, read_facts, reuse_new, reuse_program};
 use @vesper/place-ir::{FnRow, PoolRow, Program, pattern_end};
+use @vesper/place-ir::box_slots::{BOX_NEW, BoxCredit, CALL_SLOT_WORDS, reuse_label};
 use @vesper/place-ir::codes::{Op, Pat};
 use self::drops::{ctor, find_colons, is_box_pattern};
+use super::Status;
 
 const NONE32: u32 = 4294967295;
 const NO_CTOR: u64 = 18446744073709551615;
@@ -376,7 +368,7 @@ fn fact_words(
                     return_vector[u64](inout t.work.words, sink rec);
                     return_vector[u32](inout t.work.ids, sink slots);
                 } else if inst.op == Op::Fip
-                    && names.spells(p.pool_row(p.op(inst.a)).label, in "BoxNew".as_bytes())
+                    && names.spells(p.pool_row(p.op(inst.a)).label, in BOX_NEW.as_bytes())
                 {
                     need(
                         inout t,
@@ -434,6 +426,76 @@ pub fn reuse_facts(
     read_facts(inout r, in bytes.as_slice(), in p)
 }
 
+// The owned force helper returns its argument, so an arm unpacking that
+// result owns the outermost Box. Rebuild a suspended tail in that cell
+// only for exactly the same type and straight-line, infallible constructor
+// code. Other arms (including empty streams) release the cell as usual.
+// In-place matches use a different helper and never give up their cell.
+pub fn reuse_lazy_cells(inout p: Program, inout names: Names, in wd: World) {
+    if !wd.box_active {
+        return;
+    }
+    let mut forced = ChunkSeq::new[(u32, u32)]();
+    for fi in 0..p.fn_count() {
+        let f = p.function(fi);
+        if !names.contains(f.name, in LAZY_BODY_PREFIX.as_bytes()) {
+            continue;
+        }
+        forced.clear();
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let i = p.inst(ii);
+                if i.op == Op::Call
+                    && names.contains(n32(p.op(i.a)), in LAZY_FORCE_BOX_PREFIX.as_bytes())
+                {
+                    forced.push((i.dest, i.ty));
+                }
+            }
+        }
+        if forced.is_empty() {
+            continue;
+        }
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            let mut source = NONE32;
+            let mut ty = NONE32;
+            for ii in b.i0..add(b.i0, b.ic) {
+                let i = p.inst(ii);
+                if i.op == Op::Bind && is_box_pattern(in p, in names, in wd, inc(i.a)) {
+                    source = NONE32;
+                    for (value, result) in forced.as_slice() {
+                        if w(value) == p.op(i.a) {
+                            source = i.dest;
+                            ty = result;
+                            break;
+                        }
+                    }
+                } else if source != NONE32 {
+                    if i.fallible != 0 {
+                        source = NONE32;
+                    } else if i.op == Op::Fip
+                        && i.ty == ty
+                        && ty != NONE32
+                        && names.spells(p.pool_row(p.op(i.a)).label, in BOX_NEW.as_bytes())
+                    {
+                        // Slot zero is the outer Box. A type-keyed credit
+                        // carries size zero, just like a generic @fip bind.
+                        let credit = BoxCredit { bind: w(source), index: 0 };
+                        let label = reuse_label(inout names, credit, 0);
+                        let pool = p.pool.len();
+                        p.pool.push(PoolRow { kind: POOL_MAKE_FIP, label });
+                        let _ = p.ops.try_set(i.a, pool);
+                        source = NONE32;
+                    } else if i.op != Op::Read && i.op != Op::Data && i.op != Op::Const {
+                        source = NONE32;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // `fip_reuse_pass` over `p` (instruction `k` came from input row
 // `orig[k]`, whose facts are `facts`): the pass's status (0, or
 // reuse.ves `S_FIP_ERROR`).
@@ -443,6 +505,7 @@ pub fn fip_reuse(
     in cls: ChunkSeq[u8],
     in facts: Facts,
     in orig: ChunkSeq[u64],
+    in calls: Calls,
 ) -> u64 {
     let base = p.pool.len();
     let mut r#out = reuse_new();
@@ -453,16 +516,54 @@ pub fn fip_reuse(
     let np = r#out.payloads.len() / PAYLOAD_WORDS;
     for k in 0..np {
         let at = k *% PAYLOAD_WORDS;
-        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        text.extend(in "BoxReuse { bind_dest: ".as_bytes());
-        push_decimal(inout text, u64_at(in r#out.payloads, at));
-        text.extend(in ", slot_index: ".as_bytes());
-        push_decimal(inout text, u64_at(in r#out.payloads, inc(at)));
-        text.extend(in ", size: ".as_bytes());
-        push_decimal(inout text, u64_at(in r#out.payloads, add(at, 2)));
-        text.extend(in " }".as_bytes());
-        let label = names.intern(in text.as_slice());
+        let credit = BoxCredit {
+            bind: u64_at(in r#out.payloads, at),
+            index: u64_at(in r#out.payloads, inc(at)),
+        };
+        let label = reuse_label(inout names, credit, u64_at(in r#out.payloads, add(at, 2)));
         let ok = p.pool.try_set(add(base, k), PoolRow { kind: POOL_MAKE_FIP, label });
     }
-    0
+    // Reuse is a proof obligation in an annotated function. Check the
+    // actual rewritten graph, including any graph the optimizer skipped.
+    if facts.active && !paired(in p, in names, in calls) {
+        return Status::MissingSlot;
+    }
+    if r#out.discarded {
+        return Status::UnusedSlot;
+    }
+    Status::Ok
+}
+
+fn paired(in p: Program, in names: Names, in calls: Calls) -> bool {
+    for fi in 0..p.fn_count() {
+        let f = p.function(fi);
+        let ci = calls.function(f.name);
+        if ci == NONE32 || !calls.fn_info(ci).fip {
+            continue;
+        }
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let i = p.inst(ii);
+                if i.op == Op::Fip {
+                    if names.spells(p.pool_row(p.op(i.a)).label, in BOX_NEW.as_bytes()) {
+                        return false;
+                    }
+                } else if i.op == Op::Call && calls.uses_caller_slot_name(n32(p.op(i.a))) {
+                    let mut assigned = false;
+                    for k in 0..p.op(f.ta) {
+                        let slot = add(inc(f.ta), k *% CALL_SLOT_WORDS);
+                        if p.op(slot) == w(i.dest) {
+                            assigned = true;
+                            break;
+                        }
+                    }
+                    if !assigned {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
 }

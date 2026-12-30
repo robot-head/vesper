@@ -3,7 +3,7 @@
 // Only the name of a call changes downstream. Recursion shares instances.
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
-use @vesper/check-data::names::{REGION_OPERATIONS, region_operation};
+use @vesper/check-data::names::{REGION_OPERATIONS, TILED_WITH_REGION, region_operation};
 use @vesper/check-data::util::push_decimal;
 use self::{
     Ast,
@@ -17,6 +17,7 @@ use self::{
     GenericNode,
     ItemNode,
     TYPE_ROW,
+    arg_at,
     ast_clone_in_heap,
     expr_at,
     list_at,
@@ -24,6 +25,7 @@ use self::{
     none,
     type_at,
 };
+use self::clock_ops::local_callee;
 use self::merge::copy_region_function;
 
 const REGION: Str = "Region";
@@ -100,25 +102,42 @@ pub fn hide(inout a: Ast, r: Rename, sym: u32) -> Rename {
     Rename { labels: a.finish_list(labels_mark), targets: r.targets }
 }
 
-pub fn rename_receiver(inout a: Ast, r: Rename, callee: u32) {
-    let field = expr_at(in a, callee);
-    if field.kind != EX_FIELD {
+// Substitute only the capability position. TiledSeq takes it as a
+// constructor argument, while r.seq, r.box and friends use a receiver.
+pub fn rename_receiver(inout a: Ast, r: Rename, call: ExprNode) {
+    let callee = expr_at(in a, call.a);
+    let id = if callee.kind == EX_FIELD {
+        callee.a
+    } else if callee.kind == EX_NAME
+        && a.names.symbol_eq(symbol_from_id(callee.a), in TILED_WITH_REGION)
+        && list_len(in a, call.c) != 0
+    {
+        arg_at(in a, list_at(in a, call.c, 0)).expr
+    } else {
         return;
-    }
-    let mut receiver = expr_at(in a, field.a);
+    };
+    let mut receiver = expr_at(in a, id);
     if receiver.kind != EX_NAME {
         return;
     }
     let target = renamed(in a, r, receiver.a);
-    if target != receiver.a {
+    if target == receiver.a {
+        return;
+    }
+    if callee.kind == EX_FIELD {
+        let mut operation = false;
         for i in 0..REGION_OPERATIONS {
-            if a.names.symbol_eq(symbol_from_id(field.b), in region_operation(i)) {
-                receiver.a = target;
-                a.exprs.set(idx_from_raw[ExprNode](field.a), receiver);
-                return;
+            if a.names.symbol_eq(symbol_from_id(callee.b), in region_operation(i)) {
+                operation = true;
+                break;
             }
         }
+        if !operation {
+            return;
+        }
     }
+    receiver.a = target;
+    a.exprs.set(idx_from_raw[ExprNode](id), receiver);
 }
 
 fn row_instances(in a: Ast, id: u32) -> u32 {
@@ -153,7 +172,7 @@ fn argument(in a: Ast, ty: u32) -> u32 {
     none()
 }
 
-fn explicit(in a: Ast, call: ExprNode) -> bool {
+pub fn explicit(in a: Ast, call: ExprNode) -> bool {
     if call.kind == EX_CALL && call.b != 0 {
         for i in 0..list_len(in a, call.b) {
             if argument(in a, list_at(in a, call.b, i)) != none() {
@@ -162,6 +181,30 @@ fn explicit(in a: Ast, call: ExprNode) -> bool {
         }
     }
     false
+}
+
+// Install a resolved name in the calling module. Type and value arguments
+// stay in its arenas. Only the region arguments disappear.
+pub fn apply_region_call(inout a: Ast, id: u32, in resolved: Ast, site: u32) {
+    let head = expr_at(in resolved, site);
+    if explicit(in resolved, head) {
+        return;
+    }
+    let name = expr_at(in resolved, head.a).a;
+    let (from, to) = resolved.names.span(symbol_from_id(name));
+    let mut call = expr_at(in a, id);
+    let mut callee = expr_at(in a, call.a);
+    callee.a = a.names.intern(in resolved.names.text[from..to]).id();
+    let _ = a.exprs.set(idx_from_raw[ExprNode](call.a), callee);
+    let mark = a.list_mark();
+    for i in 0..list_len(in a, call.b) {
+        let ty = list_at(in a, call.b, i);
+        if argument(in a, ty) == none() {
+            a.list_word(ty);
+        }
+    }
+    call.b = a.finish_list(mark);
+    let _ = a.exprs.set(idx_from_raw[ExprNode](id), call);
 }
 
 // Check reachable type arguments, since the arena retains the old rows
@@ -270,6 +313,12 @@ fn rewrite(
     if labels.is_empty() {
         return Option::None;
     }
+    // A copied body queues both explicit calls and calls that inherit
+    // its labels. A local callback may hide a declaration with the same
+    // name. The callback already carries its own region environment.
+    if site.scope.labels != 0 && local_callee(in a, callee) {
+        return Option::None;
+    }
     let mut targets = ChunkSeq::new[u32]();
     let mut keep = ChunkSeq::new[u32]();
     targets.resize(labels.len(), none());
@@ -362,9 +411,8 @@ fn rewrite(
     Option::None
 }
 
-// Only compiler-generated names contain the instance separator. The
-// copier translates every span of a clone by the same offset.
-pub fn region_instance_shift(in a: Ast, f: FnNode) -> u64 {
+// Only compiler-generated names contain the instance separator.
+pub fn region_origin(in a: Ast, f: FnNode) -> u32 {
     let sym = symbol_from_id(f.name);
     let (start, end) = a.names.span(sym);
     let text = a.names.text.as_bytes();
@@ -379,12 +427,18 @@ pub fn region_instance_shift(in a: Ast, f: FnNode) -> u64 {
         }
         if same {
             if let Option::Some(origin) = a.names.lookup_span(sym, 0, j -% start) {
-                let id = function(in a, origin.id());
-                if let Option::Some(original) = a.fns.at(widen_u64(id)) {
-                    return widen_u64(f.start -% original.start);
-                }
+                return function(in a, origin.id());
             }
         }
+    }
+    none()
+}
+
+// The copier translates every span of a clone by the same offset.
+pub fn region_instance_shift(in a: Ast, f: FnNode) -> u64 {
+    let origin = region_origin(in a, f);
+    if let Option::Some(original) = a.fns.at(widen_u64(origin)) {
+        return widen_u64(f.start -% original.start);
     }
     0
 }
@@ -448,12 +502,16 @@ pub fn region_argument_message(in a: Ast, error: RegionError) -> (ChunkSeq[u8], 
 }
 
 pub fn specialize_regions(inout a: Ast) -> Option[RegionError] {
+    specialize_regions_after(inout a, 0)
+}
+
+pub fn specialize_regions_after(inout a: Ast, first_free: u32) -> Option[RegionError] {
     if !passes_region_argument(in a) {
         return Option::None;
     }
     let mut result = ast_clone_in_heap(in a);
     let mut work = ChunkSeq::new[RegionCall]();
-    let mut next: u32 = 0;
+    let mut next = first_free;
     for i in 0..a.exprs.len() {
         let e = expr_at(in a, wrapping_u32(i));
         if e.end >= next {

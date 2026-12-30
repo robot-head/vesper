@@ -789,13 +789,52 @@ fn pop_ready(inout rt.{ready, ready_head}: NativeRuntime) -> Option[Event] {
     next
 }
 
-/// Reuse the queue and its read bytes once everything queued has been taken.
-fn compact(inout rt.{ready, ready_head, inbox}: NativeRuntime) {
-    if rt.ready_head >= rt.ready.len() {
-        rt.ready.clear();
-        rt.ready_head = 0;
-        rt.inbox.clear();
+// The fewest taken entries worth moving the waiting ones for.
+const COMPACT_AFTER: u64 = 64;
+// An invalid read stays outside the inbox when later polls append bytes.
+const INVALID_READ_START: u64 = 18446744073709551615;
+
+/// Drop the taken part of the queue and its read bytes. With a fiber that can
+/// always run, the queue never empties, so the waiting entries move to the front
+/// once the taken part is at least as long as they are, which keeps the cost of
+/// a dispatch constant.
+fn compact(inout ready: ChunkSeq[Event], inout ready_head: u64, inout inbox: ChunkSeq[u8]) {
+    let head = ready_head;
+    if head >= ready.len() {
+        ready.clear();
+        ready_head = 0;
+        inbox.clear();
+        return;
     }
+    let remaining = ready.len() -% head;
+    if head < COMPACT_AFTER || head < remaining {
+        return;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..remaining {
+        if let Option::Some(queued) = ready.try_get(head +% i) {
+            let mut event = queued;
+            if event.kind == EVENT_IO {
+                let stored = inbox.len();
+                // A read the driver described wrongly has no bytes to keep, and
+                // stays one that delivery refuses.
+                if event.start <= stored && event.len <= stored -% event.start {
+                    let moved = bytes.len();
+                    for k in 0..event.len {
+                        bytes.push(inbox.try_get(event.start +% k).unwrap_or(0));
+                    }
+                    event.start = moved;
+                } else {
+                    event.start = INVALID_READ_START;
+                }
+            }
+            let _ = ready.try_set(i, event);
+        }
+    }
+    ready.truncate(remaining);
+    ready_head = 0;
+    inbox.clear();
+    inbox.extend(in bytes.as_slice());
 }
 
 // A failed poll can leave a completion in the ready queue until more
@@ -893,7 +932,7 @@ pub fn runtime_tick[D: Driver, R: Reaper](
             return Result::Err(errno);
         }
     }
-    compact(inout rt);
+    compact(inout rt.ready, inout rt.ready_head, inout rt.inbox);
     let block = wait && runtime_pending_reapers(in rt) == 0 && ready_is_empty(in rt);
     let mut done = Completions { items: ChunkSeq::new[Completion](), data: ChunkSeq::new[u8]() };
     let errno = driver.poll(block, inout done);
@@ -943,6 +982,11 @@ pub fn runtime_live(in rt: NativeRuntime) -> ChunkSeq[u64] {
         }
     }
     live
+}
+
+/// The entries the ready queue holds, counting taken ones not yet dropped.
+pub fn runtime_queued_count(in rt: NativeRuntime) -> u64 {
+    rt.ready.len()
 }
 
 pub fn runtime_record_count(in rt: NativeRuntime) -> u64 {

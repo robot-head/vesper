@@ -1,0 +1,829 @@
+//! Native TiledSeq operations. Each owner keeps a descriptor in its
+//! frame. Calls borrow its address or transfer a heap result into
+//! a descriptor in the caller. Heap owners grow by whole tiles.
+//! Branded owners take their aligned columns from the bounded arena.
+use @vesper-std/sugar::guard;
+use @vesper/check-data::util::{add, inc, return_vector, take_vector, w};
+use @vesper/check-data::world::{FIELD_HOT, hot_elem_bytes};
+use @vesper/native-backend::scalar::{
+    ADD,
+    AND,
+    BRANCH_ZERO,
+    COMPARE,
+    CONSTANT,
+    EARLY_RETURN,
+    FLOAT_LOAD,
+    LOAD,
+    MUL,
+    NO_VALUE,
+    SELECT,
+    SHL,
+    SHR,
+    STACK_ADDRESS,
+    STORE_BYTE,
+    STORE_DWORD,
+    STORE_QWORD,
+    SUB,
+    TRAP_VALUE,
+    UNSIGNED_GREATER,
+    UNSIGNED_GREATER_EQUAL,
+    UNSIGNED_LESS,
+};
+use @vesper/native-backend::x86_64::{BYTE_BITS, DWORD_BITS, QWORD_BITS};
+use @vesper/place-ir::{FnRow, InstRow, Op, Tag};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/place-ir::codes::PoolKind;
+use @vesper/place-ir::tile_ops::{
+    COLUMN_ALIGN_BYTES,
+    SIDE_ALIGN_BYTES,
+    TL_COL_GET,
+    TL_COL_SET,
+    TL_GET,
+    TL_LEN,
+    TL_LOAD_TILE_VEC,
+    TL_NEW,
+    TL_PUSH,
+    TL_SET,
+    TL_TILE_ACTIVE_MASK,
+    TL_TILE_COUNT,
+    TL_WITH_CAPACITY,
+    TL_WITH_REGION,
+    TileLayout,
+    TileOp,
+    tile_op,
+    tile_shift,
+};
+use self::abi::{ScalarKind, abi_width, enum_field_cells, is_aggregate, is_float};
+use self::ambient_region::box_brand;
+use self::call_abi::CallArguments;
+use self::call_graph::{CALL_COUNT, CallGraph, NativeImport};
+use self::call_result::result_pointer;
+use self::memory::{load_product, product_cells, store_fields};
+use self::native::{Function, HOME_BYTES, HOME_SLOT, declared_value_type, plan_value, product_field};
+use self::region::RegionScope;
+use self::region_collections::{SEQ_PAYLOAD_OFFSET, advance_reservation};
+use self::sequence::sequence_argument;
+use self::tile_growth::{DATA, HEADER_BYTES, RAW, TILE_FAULT_STATUS};
+
+const NONE32: u32 = 4294967295;
+const LENGTH: u64 = 0;
+const HOT: u64 = LENGTH + HOME_BYTES;
+const COLD: u64 = HOT + HEADER_BYTES;
+const REGION: u64 = COLD + HEADER_BYTES;
+const LIMIT: u64 = REGION + HOME_BYTES;
+const PAID: u64 = LIMIT + HOME_BYTES;
+const DESCRIPTOR_BYTES: u64 = PAID + HOME_BYTES;
+const VALUE_INDEX: u64 = 2;
+const BRANDED_ARGS: u64 = 2;
+const MAX_ROWS: u64 = 4294967295;
+// Doubling an old tile count below MAX_ROWS and multiplying by the
+// stride must fit even after reserving an extra page for alignment.
+const MAX_TILE_BYTES: u64 = 1073741823;
+
+copy struct TileOwner {
+    dest: u32,
+    binding: bool,
+    label: u32,
+    // Offsets from the region payload, or NO_VALUE for a heap owner.
+    hot: u64,
+    cold: u64,
+}
+
+pub struct TileFrame {
+    base: u64,
+    release: u64,
+    forwarded: u64,
+    region_bytes: u64,
+    owners: ChunkSeq[TileOwner],
+}
+
+pub fn tile_frame() -> TileFrame {
+    TileFrame {
+        base: 0,
+        release: NO_VALUE,
+        forwarded: NO_VALUE,
+        region_bytes: 0,
+        owners: ChunkSeq::new[TileOwner](),
+    }
+}
+
+impl TileFrame {
+    // Reserve descriptors while discovering reachable values. A function
+    // with only one block never needs the cross-block spill pass.
+    pub fn reserve(
+        inout self.{owners, region_bytes, forwarded},
+        in low: L,
+        inst: InstRow,
+        in scope: RegionScope,
+        returning: bool,
+    ) -> bool {
+        if inst.op == Op::Tiled {
+            guard let Option::Some(op) = operation(in low, inst) else {
+                return false;
+            };
+            if !constructor(op.kind) {
+                return true;
+            }
+        }
+        let branded = low.ctx.types.arity(inst.ty) == BRANDED_ARGS;
+        if branded && returning {
+            // A branded return cannot expose the helper's stack. A single
+            // constructor may write directly into the caller's descriptor.
+            if self.forwarded != NO_VALUE {
+                return false;
+            }
+            self.forwarded = w(inst.dest);
+            return true;
+        }
+        self.reserve_owner(in low, inst.dest, false, inst.ty, in scope)
+    }
+
+    pub fn reserve_binding(
+        inout self.{owners, region_bytes},
+        in low: L,
+        name: u32,
+        ty: u32,
+        in scope: RegionScope,
+    ) -> bool {
+        self.reserve_owner(in low, name, true, ty, in scope)
+    }
+
+    fn reserve_owner(
+        inout self.{owners, region_bytes},
+        in low: L,
+        dest: u32,
+        binding: bool,
+        ty: u32,
+        in scope: RegionScope,
+    ) -> bool {
+        let mut owner = TileOwner { dest, binding, label: 0, hot: NO_VALUE, cold: NO_VALUE };
+        if low.ctx.types.arity(ty) == BRANDED_ARGS {
+            let identity = box_brand(in low, ty);
+            if identity == 0 {
+                return false;
+            }
+            if identity == scope.brand {
+                owner.label = scope.capability;
+            } else {
+                for i in 0..scope.loans.len() {
+                    let loan = scope.loan(i);
+                    if loan.brand == identity {
+                        owner.label = loan.label;
+                    }
+                }
+            }
+            if owner.label == 0 {
+                return false;
+            }
+            let limit = scope.bound(owner.label);
+            let adt = low.ctx.types.name(low.ctx.types.arg(ty, 0));
+            guard let Option::Some(cols) = record_columns(in low, adt, NONE32) else {
+                return false;
+            };
+            // Give each site a stable extent. The region cursor bounds
+            // the rows actually written across *all* owners. No growth
+            // calls or backing changes can invalidate a borrowed column.
+            let layout = cols.layout;
+            let charge = layout.row_charge();
+            if charge == 0 {
+                return false;
+            }
+            let rows = limit / charge;
+            let count = wrapping_shr_u64(rows +% layout.width -% 1, tile_shift(layout.width));
+            let mask = COLUMN_ALIGN_BYTES -% 1;
+            owner.hot = (scope.capacity +% self.region_bytes +% mask) & ~mask;
+            let end = owner.hot +% count *% layout.hot_bytes;
+            self.region_bytes = end -% scope.capacity;
+            if layout.cold_bytes != 0 {
+                owner.cold = end;
+                self.region_bytes = self.region_bytes
+                    +% (SIDE_ALIGN_BYTES -% 1)
+                    +% rows *% layout.cold_bytes;
+            }
+        }
+        self.owners.push(owner);
+        true
+    }
+
+    pub fn allocate(inout self.{base, owners}, base: u64) -> u64 {
+        self.base = base;
+        add(base, self.owners.len() *% DESCRIPTOR_BYTES)
+    }
+
+    pub fn home(in self, dest: u32, binding: bool) -> u64 {
+        for i in 0..self.owners.len() {
+            if let Option::Some(owner) = self.owners.try_get(i) {
+                if owner.dest == dest && owner.binding == binding {
+                    return add(self.base, i *% DESCRIPTOR_BYTES);
+                }
+            }
+        }
+        NO_VALUE
+    }
+}
+
+fn operation(in low: L, inst: InstRow) -> Option[TileOp] {
+    if inst.op != Op::Tiled || inst.n <= CALL_COUNT || low.program.tag(inst.a) != Tag::Pool {
+        return Option::None;
+    }
+    let pool = low.program.pool_row(low.program.op(inst.a));
+    if pool.kind != PoolKind::MakeTiled {
+        return Option::None;
+    }
+    Option::Some(tile_op(in low.ctx.names, pool.label))
+}
+
+// Capability labels are optional names (zero denotes absence). The
+// operation payload contains the unencoded name of the lexical region.
+fn matches_region(op: TileOp, label: u32) -> bool {
+    label != 0 && op.kind == TL_WITH_REGION && op.region == label -% 1
+}
+
+pub fn uses_tile_region(in low: L, inst: InstRow, label: u32) -> bool {
+    if inst.op == Op::Call && low.ctx.types.name(inst.ty) == low.ctx.world.k.tiled_seq {
+        return label != 0 && low.ctx.types.arity(inst.ty) == BRANDED_ARGS;
+    }
+    match operation(in low, inst) {
+        Option::Some(op) => matches_region(op, label),
+        Option::None => false,
+    }
+}
+
+fn constructor(kind: u64) -> bool {
+    kind == TL_NEW || kind == TL_WITH_CAPACITY || kind == TL_WITH_REGION
+}
+
+pub fn plan_tiled(in low: L, inst: InstRow, block: u64, inout m: Function) -> bool {
+    for i in 0..low.program.op(add(inst.a, CALL_COUNT)) {
+        guard let Option::Some(arg) = sequence_argument(in low, inst, i) else {
+            return false;
+        };
+        if !plan_value(in low, arg.value, block, inout m) {
+            return false;
+        }
+    }
+    true
+}
+
+fn constant(value: u64, inout m: Function) -> u64 {
+    m.record(CONSTANT, value, 0, 0)
+}
+
+fn offset(address: u64, bytes: u64, inout m: Function) -> u64 {
+    let delta = constant(bytes, inout m);
+    m.record(ADD, address, delta, QWORD_BITS)
+}
+
+fn fault_if(bad: u64, inout m: Function, inout graph.{imports, pending}: CallGraph) {
+    let valid = m.record(BRANCH_ZERO, bad, 0, 0);
+    let exit = graph.discover_import(NativeImport::Exit);
+    let status = constant(TILE_FAULT_STATUS, inout m);
+    let mut args = CallArguments::new();
+    args.push(status, 0, inout m);
+    let _ = args.call(exit, ScalarKind::Unit, false, inout m);
+    let _ = m.record(EARLY_RETURN, TRAP_VALUE, 0, valid);
+}
+
+impl Function {
+    pub fn tile_address(inout self, dest: u32, block: u64) -> u64 {
+        if self.tiles.forwarded == w(dest) {
+            return result_pointer(block, inout self);
+        }
+        let home = self.tiles.home(dest, false);
+        if home == NO_VALUE {
+            NO_VALUE
+        } else {
+            self.record(STACK_ADDRESS, HOME_SLOT, home, 0)
+        }
+    }
+
+    pub fn initialize_tiles(inout self, inout graph.{imports, pending}: CallGraph) {
+        for i in 0..self.tiles.owners.len() {
+            guard let Option::Some(owner) = self.tiles.owners.try_get(i) else {
+                continue;
+            };
+            let home = add(self.tiles.base, i *% DESCRIPTOR_BYTES);
+            let zero = constant(0, inout self);
+            for j in 0..(DESCRIPTOR_BYTES / HOME_BYTES) {
+                self.store_cell(zero, add(home, j *% HOME_BYTES), ScalarKind::U64);
+            }
+            if owner.hot == NO_VALUE {
+                self.tiles.release = graph.discover_import(NativeImport::Free);
+                continue;
+            }
+            // The frame holds nonescaping columns. The allocating
+            // capability owns the charge, including across helper calls.
+            let base = if self.region.sequences {
+                self.sequence_region_base()
+            } else {
+                self.aligned_region_base()
+            };
+            let hot = offset(base, SEQ_PAYLOAD_OFFSET +% owner.hot, inout self);
+            self.store_cell(hot, add(home, HOT + DATA), ScalarKind::U64);
+            if owner.cold != NO_VALUE {
+                let end = SEQ_PAYLOAD_OFFSET +% owner.cold;
+                let upper = offset(base, end +% SIDE_ALIGN_BYTES -% 1, inout self);
+                let mask = constant(0u64 -% SIDE_ALIGN_BYTES, inout self);
+                let cold = self.record(AND, upper, mask, QWORD_BITS);
+                self.store_cell(cold, add(home, COLD + DATA), ScalarKind::U64);
+            }
+            let limit = constant(self.region.scope.bound(owner.label), inout self);
+            let ledger = self.region_context(owner.label);
+            self.store_cell(ledger, add(home, REGION), ScalarKind::U64);
+            self.store_cell(limit, add(home, LIMIT), ScalarKind::U64);
+        }
+    }
+
+    // A constructor in a loop can run again while its previous result
+    // lives in another binding. Exchange the descriptors at each move.
+    // The consumed place receives the old storage, so every heap block
+    // still has exactly one cleanup slot and every arena extent one owner.
+    pub fn move_tiles(inout self, name: u32, source: u64) -> u64 {
+        let home = self.tiles.home(name, true);
+        if home == NO_VALUE {
+            return NO_VALUE;
+        }
+        let target = self.record(STACK_ADDRESS, HOME_SLOT, home, 0);
+        self.exchange_tiles(target, source);
+        target
+    }
+
+    pub fn exchange_tiles(inout self, target: u64, source: u64) {
+        for i in 0..(DESCRIPTOR_BYTES / HOME_BYTES) {
+            let word = i *% HOME_BYTES;
+            let moved = self.record(LOAD, source, word, QWORD_BITS);
+            let old = self.record(LOAD, target, word, QWORD_BITS);
+            self.store_addressed(target, moved, ScalarKind::U64, word);
+            self.store_addressed(source, old, ScalarKind::U64, word);
+        }
+    }
+
+    fn release_tiles_at(inout self, home: u64) {
+        for field in [HOT, COLD] {
+            let raw = self.load_cell(add(home, field +% RAW), ScalarKind::U64);
+            let mut args = CallArguments::new();
+            args.push(raw, 0, inout self);
+            let _ = args.call(self.tiles.release, ScalarKind::Unit, false, inout self);
+        }
+    }
+
+    pub fn cleanup_tiles(inout self) {
+        if self.tiles.release != NO_VALUE {
+            for i in 0..self.tiles.owners.len() {
+                guard let Option::Some(owner) = self.tiles.owners.try_get(i) else {
+                    continue;
+                };
+                if owner.hot == NO_VALUE {
+                    let home = add(self.tiles.base, i *% DESCRIPTOR_BYTES);
+                    self.release_tiles_at(home);
+                }
+            }
+        }
+    }
+}
+
+copy struct Column {
+    hot: bool,
+    offset: u64,
+    size: u64,
+}
+
+struct Columns {
+    layout: TileLayout,
+    fields: ChunkSeq[Column],
+    selected: u64,
+}
+
+fn columns(in low: L, op: TileOp) -> Option[Columns] {
+    record_columns(in low, op.adt, op.column)
+}
+
+fn record_columns(in low: L, record: u32, column: u32) -> Option[Columns] {
+    let id = low.ctx.world.lookup(record);
+    if id == NONE32 {
+        return Option::None;
+    }
+    let adt = low.ctx.world.adt(id);
+    if adt.tile <= 1 || adt.vn == 0 {
+        return Option::None;
+    }
+    let variant = low.ctx.world.variant(w(adt.va));
+    let mut layout = TileLayout { width: w(adt.tile -% 1), hot_bytes: 0, cold_bytes: 0 };
+    let mut fields = ChunkSeq::new[Column]();
+    let mut selected = NO_VALUE;
+    for i in 0..w(variant.fc) {
+        let field = low.ctx.world.field(add(w(variant.fa), i));
+        let hot = field.temperature == FIELD_HOT;
+        let size = if hot {
+            hot_elem_bytes(in low.ctx.types, low.ctx.world.k, field.ty)
+        } else {
+            enum_field_cells(in low, field.ty) *% HOME_BYTES
+        };
+        if size == 0 {
+            return Option::None;
+        }
+        let at = layout.column(hot, size);
+        if column == field.name {
+            selected = i;
+        }
+        fields.push(Column { hot, offset: at, size });
+    }
+    if layout.hot_bytes > MAX_TILE_BYTES || layout.cold_bytes *% layout.width > MAX_TILE_BYTES {
+        return Option::None;
+    }
+    Option::Some(Columns { layout, fields, selected })
+}
+
+fn tile_count(length: u64, width: u64, inout m: Function) -> u64 {
+    let padded = offset(length, width -% 1, inout m);
+    m.record(SHR, padded, w(tile_shift(width)), QWORD_BITS)
+}
+
+fn grow_block(
+    head: u64,
+    count: u64,
+    stride: u64,
+    align: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) {
+    if stride == 0 {
+        return;
+    }
+    let bytes = constant(stride, inout m);
+    let mask = constant(align -% 1, inout m);
+    let mut args = CallArguments::new();
+    args.push(head, 0, inout m);
+    args.push(count, 0, inout m);
+    args.push(bytes, 0, inout m);
+    args.push(mask, 0, inout m);
+    let grow = graph.discover_import(NativeImport::TileGrow);
+    let _ = args.call(grow, ScalarKind::U64, false, inout m);
+}
+
+fn grow(
+    desc: u64,
+    needed: u64,
+    layout: TileLayout,
+    branded: bool,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) {
+    let max = constant(MAX_ROWS, inout m);
+    let overflow = m.record(COMPARE, needed, max, UNSIGNED_GREATER);
+    fault_if(overflow, inout m, inout graph);
+    if branded {
+        let region = m.record(LOAD, desc, REGION, QWORD_BITS);
+        let limit = m.record(LOAD, desc, LIMIT, QWORD_BITS);
+        let paid = m.record(LOAD, desc, PAID, QWORD_BITS);
+        let more = m.record(COMPARE, needed, paid, UNSIGNED_GREATER);
+        let target = m.record(SELECT, more, needed, paid);
+        let extra = m.record(SUB, target, paid, QWORD_BITS);
+        let stride = constant(layout.row_charge(), inout m);
+        let amount = m.record(MUL, extra, stride, QWORD_BITS);
+        let padded = offset(amount, HOME_BYTES -% 1, inout m);
+        let mask = constant(0u64 -% HOME_BYTES, inout m);
+        let bytes = m.record(AND, padded, mask, QWORD_BITS);
+        let _ = advance_reservation(region, bytes, more, limit, inout m, inout graph);
+        m.store_addressed(desc, target, ScalarKind::U64, PAID);
+        return;
+    }
+    let count = tile_count(needed, layout.width, inout m);
+    let hot = offset(desc, HOT, inout m);
+    grow_block(hot, count, layout.hot_bytes, COLUMN_ALIGN_BYTES, inout m, inout graph);
+    let cold = offset(desc, COLD, inout m);
+    grow_block(
+        cold,
+        count,
+        layout.cold_bytes *% layout.width,
+        SIDE_ALIGN_BYTES,
+        inout m,
+        inout graph,
+    );
+}
+
+fn argument(in low: L, inst: InstRow, i: u64, in m: Function) -> u64 {
+    match sequence_argument(in low, inst, i) {
+        Option::Some(arg) => add(m.arguments, arg.value),
+        Option::None => NO_VALUE,
+    }
+}
+
+fn create(
+    in low: L,
+    inst: InstRow,
+    block: u64,
+    op: TileOp,
+    layout: TileLayout,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) -> bool {
+    let desc = m.tile_address(inst.dest, block);
+    if desc == NO_VALUE {
+        return false;
+    }
+    let branded = op.kind == TL_WITH_REGION;
+    if !branded {
+        let home = m.tiles.home(inst.dest, false);
+        m.release_tiles_at(home);
+    }
+    let zero = constant(0, inout m);
+    if branded {
+        if !(m.region.sequences && matches_region(op, m.region.scope.capability))
+            && m.region.scope.find_loan(op.region +% 1) == NO_VALUE
+        {
+            return false;
+        }
+        m.store_addressed(desc, zero, ScalarKind::U64, LENGTH);
+        m.store_addressed(desc, zero, ScalarKind::U64, PAID);
+    } else {
+        for i in 0..(DESCRIPTOR_BYTES / HOME_BYTES) {
+            m.store_addressed(desc, zero, ScalarKind::U64, i *% HOME_BYTES);
+        }
+    }
+    if op.kind != TL_NEW {
+        let arg = argument(in low, inst, 0, in m);
+        let needed = m.read(arg, block);
+        if needed == NO_VALUE {
+            return false;
+        }
+        grow(desc, needed, layout, branded, inout m, inout graph);
+    }
+    m.define(add(m.arguments, w(inst.dest)), block, desc)
+}
+
+fn address(
+    desc: u64,
+    index: u64,
+    layout: TileLayout,
+    field: Column,
+    vector: bool,
+    inout m: Function,
+) -> u64 {
+    let header = if field.hot { HOT } else { COLD };
+    let data = m.record(LOAD, desc, add(header, DATA), QWORD_BITS);
+    let unit = if field.hot && !vector {
+        m.record(SHR, index, w(tile_shift(layout.width)), QWORD_BITS)
+    } else {
+        index
+    };
+    let stride = constant(
+        if field.hot {
+            layout.hot_bytes
+        } else {
+            layout.cold_bytes
+        },
+        inout m,
+    );
+    let delta = m.record(MUL, unit, stride, QWORD_BITS);
+    let start = m.record(ADD, data, delta, QWORD_BITS);
+    let first = offset(start, field.offset, inout m);
+    if !field.hot || vector {
+        return first;
+    }
+    let mask = constant(layout.width -% 1, inout m);
+    let lane = m.record(AND, index, mask, QWORD_BITS);
+    let size = constant(field.size, inout m);
+    let at = m.record(MUL, lane, size, QWORD_BITS);
+    m.record(ADD, first, at, QWORD_BITS)
+}
+
+fn store_op(bits: u64) -> u64 {
+    if bits == BYTE_BITS {
+        STORE_BYTE
+    } else if bits == DWORD_BITS {
+        STORE_DWORD
+    } else {
+        STORE_QWORD
+    }
+}
+
+// A cold aggregate crosses the call ABI as consecutive cells. Do not
+// retain a pointer to a temporary record or copy padding out of it.
+fn transfer(
+    in low: L,
+    at: u64,
+    field: Column,
+    value: u64,
+    read: bool,
+    block: u64,
+    inout m: Function,
+) -> bool {
+    if value == NO_VALUE {
+        return false;
+    }
+    let kind = m.value_kind(value);
+    if is_aggregate(kind) {
+        if field.hot {
+            return false;
+        }
+        if read {
+            return load_product(in low, value, at, block, inout m);
+        }
+        let mut fields = take_vector[u64](inout m.work.words);
+        let ok = product_cells(in low, value, inout m, inout fields)
+            && fields.len() *% HOME_BYTES <= field.size
+            && store_fields(in fields, at, block, inout m);
+        return_vector(inout m.work.words, sink fields);
+        return ok;
+    }
+    if kind == ScalarKind::Unit {
+        return true;
+    }
+    let bits = abi_width(kind);
+    if bits == 0 || bits > field.size *% BYTE_BITS {
+        return false;
+    }
+    if read {
+        let op = if is_float(kind) { FLOAT_LOAD } else { LOAD };
+        let loaded = m.record(op, at, 0, bits);
+        return m.define(value, block, loaded);
+    }
+    let stored = m.read(value, block);
+    if stored == NO_VALUE {
+        return false;
+    }
+    if field.hot && !is_float(kind) {
+        let _ = m.record(store_op(bits), at, stored, 0);
+    } else {
+        m.store_addressed(at, stored, kind, 0);
+    }
+    true
+}
+
+fn vector_value(
+    desc: u64,
+    length: u64,
+    index: u64,
+    dest: u64,
+    active: bool,
+    branded: bool,
+    in cols: Columns,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) -> u64 {
+    guard let Option::Some(field) = cols.fields.try_get(cols.selected) else {
+        return NO_VALUE;
+    };
+    let width = cols.layout.width;
+    if !field.hot || m.vectors.slot(dest).bytes != width *% field.size {
+        return NO_VALUE;
+    }
+    let start = m.record(SHL, index, w(tile_shift(width)), QWORD_BITS);
+    let valid = m.record(SUB, length, start, QWORD_BITS);
+    if !active {
+        let source = address(desc, index, cols.layout, field, true, inout m);
+        let target = m.copy_vector(dest, source);
+        if branded {
+            // Only the initialized prefix belongs to this owner. A stack
+            // arena or a reused site may contain stale bytes in its tail.
+            // Clear just the private vector's suffix, never a live column.
+            let lanes = constant(width, inout m);
+            let partial = m.record(COMPARE, valid, lanes, UNSIGNED_LESS);
+            let count = m.record(SELECT, partial, valid, lanes);
+            let stride = constant(field.size, inout m);
+            let used = m.record(MUL, count, stride, QWORD_BITS);
+            let end = m.record(ADD, target, used, QWORD_BITS);
+            let total = constant(width *% field.size, inout m);
+            let bytes = m.record(SUB, total, used, QWORD_BITS);
+            let zero = constant(0, inout m);
+            let clear = graph.discover_import(NativeImport::Memset);
+            let mut args = CallArguments::new();
+            args.push(end, 0, inout m);
+            args.push(zero, 0, inout m);
+            args.push(bytes, 0, inout m);
+            let _ = args.call(clear, ScalarKind::U64, false, inout m);
+        }
+        return target;
+    }
+    let target = m.vector_address(dest);
+    let zero = constant(0, inout m);
+    let store = store_op(field.size *% BYTE_BITS);
+    for i in 0..width {
+        let lane = constant(i, inout m);
+        let yes = m.record(COMPARE, lane, valid, UNSIGNED_LESS);
+        let bits = m.record(SUB, zero, yes, QWORD_BITS);
+        let _ = m.record(store, target, bits, i *% field.size);
+    }
+    target
+}
+
+pub fn lower_tiled(
+    in low: L,
+    row: FnRow,
+    inst: InstRow,
+    block: u64,
+    inout m: Function,
+    inout graph.{imports, pending}: CallGraph,
+) -> bool {
+    guard let Option::Some(op) = operation(in low, inst) else {
+        return false;
+    };
+    let kind = op.kind;
+    let dest = add(m.arguments, w(inst.dest));
+    if constructor(kind) {
+        guard let Option::Some(cols) = columns(in low, op) else {
+            return false;
+        };
+        return create(in low, inst, block, op, cols.layout, inout m, inout graph);
+    }
+    let receiver = argument(in low, inst, 0, in m);
+    if m.value_kind(receiver) != ScalarKind::TileSequence {
+        return false;
+    }
+    let desc = m.read(receiver, block);
+    if desc == NO_VALUE {
+        return false;
+    }
+    let length = m.record(LOAD, desc, LENGTH, QWORD_BITS);
+    if kind == TL_LEN || kind == TL_TILE_COUNT {
+        let value = if kind == TL_LEN {
+            length
+        } else {
+            tile_count(length, op.width, inout m)
+        };
+        return m.define(dest, block, value);
+    }
+    guard let Option::Some(cols) = columns(in low, op) else {
+        return false;
+    };
+    let second = argument(in low, inst, 1, in m);
+    let vector = kind == TL_LOAD_TILE_VEC || kind == TL_TILE_ACTIVE_MASK;
+    let branded = if kind == TL_PUSH || kind == TL_LOAD_TILE_VEC {
+        guard let Option::Some(ty) = declared_value_type(
+            in low,
+            row,
+            m.arguments,
+            receiver -% m.arguments,
+        ) else {
+            return false;
+        };
+        low.ctx.types.arity(ty) == BRANDED_ARGS
+    } else {
+        false
+    };
+    let index = if kind == TL_PUSH {
+        let next = offset(length, 1, inout m);
+        grow(desc, next, cols.layout, branded, inout m, inout graph);
+        m.store_addressed(desc, next, ScalarKind::U64, LENGTH);
+        length
+    } else {
+        let at = m.read(second, block);
+        if at == NO_VALUE {
+            return false;
+        }
+        let limit = if vector {
+            tile_count(length, cols.layout.width, inout m)
+        } else {
+            length
+        };
+        let bad = m.record(COMPARE, at, limit, UNSIGNED_GREATER_EQUAL);
+        fault_if(bad, inout m, inout graph);
+        at
+    };
+    if vector {
+        let result = vector_value(
+            desc,
+            length,
+            index,
+            w(inst.dest),
+            kind == TL_TILE_ACTIVE_MASK,
+            branded,
+            in cols,
+            inout m,
+            inout graph,
+        );
+        return result != NO_VALUE && m.define(dest, block, result);
+    }
+    let read = kind == TL_GET || kind == TL_COL_GET;
+    let value = if read {
+        dest
+    } else if kind == TL_PUSH {
+        second
+    } else if kind == TL_SET || kind == TL_COL_SET {
+        argument(in low, inst, VALUE_INDEX, in m)
+    } else {
+        return false;
+    };
+    if kind == TL_COL_GET || kind == TL_COL_SET {
+        guard let Option::Some(field) = cols.fields.try_get(cols.selected) else {
+            return false;
+        };
+        let at = address(desc, index, cols.layout, field, false, inout m);
+        return transfer(in low, at, field, value, read, block, inout m);
+    }
+    guard let Option::Some(product) = m.product(value) else {
+        return false;
+    };
+    for i in 0..cols.fields.len() {
+        guard let Option::Some(field) = cols.fields.try_get(i) else {
+            return false;
+        };
+        let part = product_field(in low, product, i, in m);
+        let at = address(desc, index, cols.layout, field, false, inout m);
+        if !transfer(in low, at, field, part, read, block, inout m) {
+            return false;
+        }
+    }
+    true
+}

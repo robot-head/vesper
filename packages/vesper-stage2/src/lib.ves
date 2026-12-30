@@ -33,11 +33,6 @@ use @vesper/ast::generators::{
 };
 use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::{ast_merge, ast_merge_public, copy_effect_decl_into};
-use @vesper/ast::region_calls::{
-    passes_region_argument,
-    region_argument_message,
-    specialize_regions,
-};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
@@ -63,7 +58,14 @@ use @vesper/check-data::util::{
     u64_at,
     w,
 };
-use @vesper/check-data::world::{SpanRow, World, find_span, set_by_symbol, sort_span_rows};
+use @vesper/check-data::world::{
+    SpanRow,
+    World,
+    find_span,
+    known_new,
+    set_by_symbol,
+    sort_span_rows,
+};
 use @vesper/check-diagnostics::dyn_lower::{
     DynStage,
     lower_dyn_module,
@@ -107,6 +109,7 @@ use @vesper/check-names-packages::{
     assembly_take_parsed,
 };
 use @vesper/ir-opt::simd::optimize_vectors;
+use @vesper/library-ir::{MISSING_SLOT_DIAGNOSTIC, Status, UNUSED_SLOT_DIAGNOSTIC};
 use @vesper/library-ir::drops::plan_counted_releases;
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir::{Program, reads_counts, remove_scope_ends};
@@ -123,9 +126,14 @@ use @vesper/place-ir-lower::ast::{
 use @vesper/place-ir-lower::effect_args::{record_effect_arguments, record_native_effect_arguments};
 use @vesper/place-ir-lower::handler_copies::copy_handled_recursion;
 use @vesper/place-ir-lower::lower::{L, erase_carried_regions, l_new, lower_all};
-use @vesper/place-ir-lower::specialize::specialize_closures;
+use @vesper/place-ir-lower::specialize::{specialize_closures, unfollowed_function_writes};
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
-use @vesper/wasm-backend::{EXE_BUILDER_PAGES, compile_with_facts, compile_with_facts_diag};
+use @vesper/wasm-backend::{
+    DEFAULT_HEAP_PAGES,
+    EXE_BUILDER_PAGES,
+    compile_with_facts,
+    compile_with_facts_diag,
+};
 use @vesper/wasm-backend::err::{WErr, format_werr, werr};
 use @vesper/wasm-backend::ir::{
     CallRow,
@@ -142,6 +150,7 @@ use @vesper/wasm-backend::ir::{
 use @vesper/wit-component::{wit_component_sandbox_command, wit_component_world, world_export_names};
 use @vesper/wit-component::comp::encode as wit_encode;
 use @vesper/wit-component::wit::parse as parse_wit;
+use self::allocation::{Budget, allocation_budgets, attach_budgets, check_allocations};
 use self::ast_lower::{
     build_ir_ast,
     build_ir_ast_traits,
@@ -166,6 +175,7 @@ use self::fip::verify_reuse;
 use self::generator_probe::{empty_oracle, module_oracle, modules_have_shells};
 use self::handler_moves::{infer_closure_moves, infer_handler_moves};
 use self::handler_rows::{call_words, infer_handler_rows};
+use self::region_calls::{has_region_calls, specialize_package};
 use self::tables::{ConstantAccess, lower_constants, lower_table_reads, restore_seq_eq};
 use self::traits::{
     DynOut,
@@ -265,7 +275,7 @@ use self::ghost::{
     lower_module_wires,
     next_optimizer_module,
 };
-use self::region_flow::{builtin_region, check_region_rewinds};
+use self::region_flow::{builtin_region, check_region_rewinds, write_span};
 use self::region_signatures::check_region_signatures;
 use self::simd_check::check_package_vectors;
 
@@ -284,6 +294,8 @@ const INVALID_GENERATED_MODULE: Str = "E0115: invalid generated module or confli
 const INVALID_CODEGEN_BOUNDS: Str = "E0115: invalid generated module authority bounds";
 const MERGED_CODEGEN_BOUNDS: Str = "E0115: generated module authority bounds cannot apply to function objects that cross modules";
 const CODEGEN_EFFECT_MESSAGE: Str = "E0700: generated module uses effects outside its authority bounds";
+const UNHELD_HANDLER_MESSAGE: Str = "E0403: the native build cannot give this function value the handlers in scope where it is passed; pass a closure written at the call instead";
+const UNFOLLOWED_WRITE_MESSAGE: Str = "E0213: the native build cannot follow a function value assigned inside a `handle` or closure; assign it in the block that binds it";
 const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
 const BYTE_STRING_VIEW_CHECK: Str = "E1531 a Stage 2 byte string must stay a read-only view";
 const PATTERN_REST_CHECK: Str = "E0211 invalid named rest or unsupported field ownership in a Stage 2 pattern";
@@ -331,10 +343,6 @@ pub fn sugar_policy_exports_valid(
 const FRONTEND_FAILED: u64 = 2;
 const SHARED_COUNT_UNPLANNED: Str = "wasm32-wasip2: Shared::strong_count: the handle releases cannot be planned";
 const OUTPUT_WRITE_FAILED: u64 = 4;
-// The output's heap limit in 64 KiB pages unless `VESPER_STAGE2_HEAP_PAGES`
-// names another. More than 65,536 pages (4 GiB) asks the backend for a
-// wide (64-bit) heap, which the seed's vwasm runner cannot load.
-const DEFAULT_HEAP_PAGES: u64 = 65535;
 const EXE_BUILDER_PACKAGE: Str = "packages/vesper-exe-builder";
 // `VESPER_STAGE2_THREADS`: the worker threads a threaded core module runs
 // beside its main thread (Facts::threads of @vesper/wasm-backend). Unset or
@@ -655,6 +663,45 @@ pub fn load_lint_graph_compact(
         in discovered,
         inout detail,
     )
+}
+
+// `load_lint_graph_compact` with the modules a package's `[[codegen]]` steps
+// generated, mounted as the build mounts them.
+pub fn load_lint_graph_generated(
+    in root: Slice[u8],
+    in os: Slice[u8],
+    in discovered: Option[PackageGraph],
+    in generated: ChunkSeq[GeneratedModule],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let scratch = reserve_heap_slab(LOAD_KEEP_BYTES);
+    let mut first_generated: u64 = 0;
+    let encoded = match discovered {
+        Option::Some(graph) => encode_discovered_graph_generated(
+            in graph,
+            in os,
+            in NO_ROOT_EXTRA.as_bytes(),
+            true,
+            true,
+            in generated,
+            inout first_generated,
+        )?,
+        Option::None => {
+            let graph = discover_package_graph(in root)?;
+            encode_discovered_graph_generated(
+                in graph,
+                in os,
+                in NO_ROOT_EXTRA.as_bytes(),
+                true,
+                true,
+                in generated,
+                inout first_generated,
+            )?
+        },
+    };
+    if scratch == 0 {
+        return Option::Some(encoded);
+    }
+    keep_encoded_graph(sink encoded, scratch)
 }
 
 fn graph_bytes(
@@ -1182,6 +1229,7 @@ fn load_codegen_graph(
         in os,
         in root_extra,
         true,
+        false,
         in generated,
         inout first_generated,
     )
@@ -1224,11 +1272,13 @@ fn install_codegen_policies(
                         return false;
                     },
                 };
+                let known = known_new(inout names);
                 let permitted = match mods.try_get(module_index) {
                     Option::Some(module) => permits_codegen_annotations(
                         in module.ast,
                         inout names,
                         inout types,
+                        known,
                         bounds,
                     ),
                     Option::None => false,
@@ -1387,6 +1437,7 @@ fn lower_dir_with_modules(
 pub struct LibraryFront {
     assembly: Assembly,
     modules: ChunkSeq[AssembledModule],
+    budgets: ChunkSeq[Budget],
     source_error: Option[ChunkSeq[u8]],
     had_ghosts: bool,
     spans_wires: bool,
@@ -1406,6 +1457,9 @@ pub struct LibraryFront {
     // its parse. Empty for any other front. Every assembly of the
     // front (the AST optimizer's second pass too) lowers it afresh.
     tensor_source: ChunkSeq[u8],
+    // Set for a library's native object (`stage2_lower_library_front`): code
+    // outside the program may name any function.
+    exports_all: bool,
 }
 
 pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFront {
@@ -1711,8 +1765,9 @@ fn assemble_front(
     let mut a = begin_front_assembly(in encoded, in tensor_source, merging);
     let mut mods = assemble_all_bytes(inout a, in encoded);
     let mut detail = ChunkSeq::new[u8]();
-    let spans_wires = lower_module_wires(inout mods, inout detail);
+    let spans_wires = lower_module_wires(in a, inout mods, inout detail);
     let had_ghosts = has_package_ghosts(in mods);
+    let budgets = allocation_budgets(in a, in encoded, in mods);
     let source_error = if !detail.is_empty()
         || (had_ghosts && !check_package_ghosts(in a, in encoded, inout mods, inout detail))
         || !check_package_vectors(in a, in encoded, in mods.as_slice(), false, inout detail)
@@ -1728,6 +1783,7 @@ fn assemble_front(
     LibraryFront {
         assembly: a,
         modules: mods,
+        budgets,
         source_error,
         had_ghosts,
         spans_wires,
@@ -1737,6 +1793,7 @@ fn assemble_front(
         encoded: kept,
         rust_shape: false,
         tensor_source: source,
+        exports_all: false,
     }
 }
 
@@ -1765,6 +1822,8 @@ pub fn stage2_lower_library_front(
     sink front: LibraryFront,
     scalar_handlers: bool,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let mut front = front;
+    front.exports_all = true;
     lower_library_front(sink front, scalar_handlers, false, ConstantAccess::Table)
 }
 
@@ -1916,6 +1975,7 @@ fn optimize_library_front_with(
     let LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
+        budgets,
         source_error,
         had_ghosts,
         spans_wires,
@@ -1925,10 +1985,12 @@ fn optimize_library_front_with(
         encoded: encoded,
         rust_shape: _first_shape,
         tensor_source: tensor_source,
+        exports_all,
     } = front;
     let unmarked = LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
+        budgets,
         source_error,
         had_ghosts,
         spans_wires,
@@ -1938,6 +2000,7 @@ fn optimize_library_front_with(
         encoded: ChunkSeq::new[u8](),
         rust_shape,
         tensor_source: ChunkSeq::new[u8](),
+        exports_all,
     };
     let (first_lowered, first_why) = check_library_front(sink unmarked);
     let mut first = match first_lowered {
@@ -1957,7 +2020,7 @@ fn optimize_library_front_with(
     if had_ghosts || spans_wires || parsed_writes_fn_objects(inout a) {
         projected = assemble_all_bytes(inout a, in encoded.as_slice());
         let mut why = ChunkSeq::new[u8]();
-        let _ = lower_module_wires(inout projected, inout why);
+        let _ = lower_module_wires(in a, inout projected, inout why);
         if !why.is_empty() {
             return (Option::None, why);
         }
@@ -2019,7 +2082,7 @@ fn optimize_library_front_with(
         },
     };
     append_foreign_drops(inout mods, in foreign);
-    let declarations = if shared && !has_package_modes(in mods) {
+    let declarations = if shared && !has_package_modes(in mods) && !has_region_calls(in mods) {
         // Reassembly reads the written grades again. Collecting before
         // the checked projection would give the native functions an
         // extra runtime capability and lose their exported entry keys.
@@ -2032,6 +2095,8 @@ fn optimize_library_front_with(
         Option::None
     };
     let front = LibraryFront {
+        // The first pass checks the source bodies before optimization.
+        budgets: ChunkSeq::new[Budget](),
         assembly: a,
         modules: mods,
         source_error: Option::None,
@@ -2043,6 +2108,7 @@ fn optimize_library_front_with(
         encoded,
         rust_shape,
         tensor_source,
+        exports_all: false,
     };
     (Option::Some(front), ChunkSeq::new[u8]())
 }
@@ -2314,6 +2380,7 @@ pub fn lint_generic_bodies(
         false,
         false,
         ConstantAccess::Table,
+        false,
     );
     result
 }
@@ -2366,6 +2433,7 @@ fn lower_assembled_with_modules(
     let LibraryFront {
         assembly: a0,
         modules: mods,
+        budgets,
         source_error,
         had_ghosts: _had_ghosts,
         spans_wires: _spans_wires,
@@ -2375,6 +2443,7 @@ fn lower_assembled_with_modules(
         encoded: verifier_graph,
         rust_shape: rust_shape,
         tensor_source: _tensor_source,
+        exports_all: exports_all,
     } = front;
     let front_perm = m_front -% FRONT_PERM_BYTES;
     let mut a = a0;
@@ -2457,6 +2526,7 @@ fn lower_assembled_with_modules(
     }
     let mut names0 = names_seed;
     let mut ir_ast = ir_ast0;
+    attach_budgets(inout ir_ast, in budgets);
     rename_foreign_calls(inout ir_ast, inout names0, in foreign);
     define_foreign_consts(inout ir_ast, inout names0, in foreign);
     let mut types0 = types_seed;
@@ -2573,6 +2643,7 @@ fn lower_assembled_with_modules(
         rust_shape,
         word_regions,
         constant_access,
+        exports_all,
     )
 }
 
@@ -2592,6 +2663,7 @@ fn lower_checked_library(
     rust_shape: bool,
     word_regions: bool,
     constant_access: u8,
+    exports_all: bool,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let mut err = ChunkSeq::new[u8]();
     profile_heap(profile, in "prepare_native_lowering");
@@ -2622,8 +2694,12 @@ fn lower_checked_library(
     // `recv.eq(arg)` on a sequence is the method, not `==`.
     restore_seq_eq(inout ir_ast, in types, in world);
     let mut c = Ctx { names, types, world, tmap: ChunkSeq::new[u32](), nmap: ChunkSeq::new[u32]() };
+    if !check_allocations(in ir_ast, inout c, in call_rows, in call_pairs, inout err) {
+        return (Option::None, err);
+    }
     profile_heap(profile, in "check_linearity");
     scope_blocks(inout ir_ast, in c);
+    expose_tail_resumptions(inout ir_ast, inout c.types);
     let linear_fault = check_region_linear(in ir_ast, inout c);
     if linear_fault.code != LinearCode::None {
         write_linear_fault(in c.names, linear_fault, inout err);
@@ -2632,6 +2708,7 @@ fn lower_checked_library(
     if check_only {
         // Diagnose stale reads before the AST optimizer can eliminate them.
         let mut low = l_new(sink c, sink ir_ast);
+        low.native_effect_row_limit = low.ast.fns.len();
         check_region_rewinds(inout low, inout err);
         if !err.is_empty() {
             return (Option::None, err);
@@ -2649,11 +2726,31 @@ fn lower_checked_library(
     let mut low = l_new(sink c, sink ir_ast);
     // The comparison shapes lower every function as written.
     if !rust_shape {
-        specialize_closures(inout low);
+        let refused = specialize_closures(inout low);
+        for i in 0..refused.len() / 2 {
+            err.extend(in UNHELD_HANDLER_MESSAGE.as_bytes());
+            write_span(
+                inout err,
+                refused.try_get(i *% 2).unwrap_or(0),
+                refused.try_get((i *% 2) +% 1).unwrap_or(0),
+            );
+        }
+        let written = unfollowed_function_writes(in low);
+        for i in 0..written.len() / 2 {
+            err.extend(in UNFOLLOWED_WRITE_MESSAGE.as_bytes());
+            write_span(
+                inout err,
+                written.try_get(i *% 2).unwrap_or(0),
+                written.try_get((i *% 2) +% 1).unwrap_or(0),
+            );
+        }
+        if !refused.is_empty() || !written.is_empty() {
+            return (Option::None, err);
+        }
         // Only the native emitter refuses a recursive function that performs a
         // handled effect.
         if scalar_handlers {
-            copy_handled_recursion(inout low);
+            copy_handled_recursion(inout low, exports_all);
         }
     }
     // The places each handler, and each closure written for a `sink` function
@@ -2732,15 +2829,7 @@ fn symbol_text(in a: Ast, sym: u32) -> ChunkSeq[u8] {
 }
 
 fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i) != b.try_get(i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 // The declaration of the effect named `text` in `a`, or NONE64.
@@ -2930,19 +3019,8 @@ fn prepare_modules(
     prelude: Option[u32],
     inout err: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
-    // A failing specialization leaves its original module intact. Check
-    // it before constructing an IR that would lose the call-site labels.
-    for i in 0..mods.len() {
-        if let Option::Some(module) = mods.try_get_mut(i) {
-            if passes_region_argument(in module.ast) {
-                if let Option::Some(error) = specialize_regions(inout module.ast) {
-                    let (message, _) = region_argument_message(in module.ast, error);
-                    err.extend(in "E0799: ".as_bytes());
-                    err.extend(in message.as_slice());
-                    return false;
-                }
-            }
-        }
+    if !specialize_package(inout mods, inout err) {
+        return false;
     }
     let mut formals = package_destinations();
     for i in 0..mods.len() {
@@ -3537,6 +3615,11 @@ pub fn stage2_compile_dir(in root_dir: Str, in out_wasm: Str, in entry_name: Str
     )
 }
 
+// The output's heap limit in 64 KiB pages is `DEFAULT_HEAP_PAGES` unless
+// `VESPER_STAGE2_HEAP_PAGES` names another. More than 65,536 pages (4 GiB)
+// asks the backend for a wide (64-bit) heap, which the seed's vwasm runner
+// cannot load.
+//
 // A decimal page count, or `DEFAULT_HEAP_PAGES` when it is empty or not
 // all digits.
 fn heap_pages_of(in text: Slice[u8]) -> u64 {
@@ -3708,7 +3791,7 @@ fn stage2_lower_entry_impl(
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
     let mut mods = assemble_all_bytes(inout a, in encoded.as_slice());
     let mut wire_error = ChunkSeq::new[u8]();
-    let _ = lower_module_wires(inout mods, inout wire_error);
+    let _ = lower_module_wires(in a, inout mods, inout wire_error);
     if !wire_error.is_empty() {
         build_failure(in out_wasm, inout stage_log, in "typecheck", in wire_error.as_slice());
         fault = (FRONTEND_FAILED, wire_error.len());
@@ -3747,6 +3830,7 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     detail.clear();
+    let budgets = allocation_budgets(in a, in encoded.as_slice(), in mods);
     if !check_package_ghosts(in a, in encoded.as_slice(), inout mods, inout detail)
         || !check_package_vectors(
             in a,
@@ -3813,6 +3897,8 @@ fn stage2_lower_entry_impl(
         fault = (FRONTEND_FAILED, PATTERN_REST_CHECK.len());
         return Option::None;
     }
+    let mut ir_ast0 = ir_ast0;
+    attach_budgets(inout ir_ast0, in budgets);
     let mut names0_in = names_seed;
     let mut types0_in = types_seed;
     if !resolve_rows(inout sugar0, inout a, inout names0_in, inout types0_in) {
@@ -3918,6 +4004,11 @@ fn stage2_lower_entry_impl(
     }
     lower_table_reads(inout ir_ast, inout names, in types, in world);
     let mut c = Ctx { names, types, world, tmap: ChunkSeq::new[u32](), nmap: ChunkSeq::new[u32]() };
+    if !check_allocations(in ir_ast, inout c, in call_rows, in call_pairs, inout region_errors) {
+        build_failure(in out_wasm, inout stage_log, in "typecheck", in region_errors.as_slice());
+        fault = (FRONTEND_FAILED, region_errors.len());
+        return Option::None;
+    }
     write_stage(want_syms, in out_wasm, in "linearity", inout stage_log);
     scope_blocks(inout ir_ast, in c);
     expose_tail_resumptions(inout ir_ast, inout c.types);
@@ -3947,9 +4038,11 @@ fn stage2_lower_entry_impl(
     let mut low = l_new(sink c, sink ir_ast);
     low.explicit_match_fallthrough = native;
     low.native_scalar_handlers = native;
+    low.array_blocks_shared = !native;
     low.native_scalar_regions = native;
     low.scope_marks = native;
-    low.native_tiled = native;
+    // The hosted entry emitter and Wasm consume column operations directly.
+    // Only the object-module walk above lowers them to runtime calls.
     low.scope_ends = low.ctx.world.counts_shared();
     low.native_effect_row_limit = top_fns;
     let mut detail = ChunkSeq::new[u8]();
@@ -3967,8 +4060,13 @@ fn stage2_lower_entry_impl(
     if low.scope_ends && !reads_counts(in low.program, in low.ctx.names) {
         remove_scope_ends(inout low.program);
     }
-    if !verify_reuse(inout low) {
-        let message = "@fip allocation has no compatible consumed Box on every incoming path";
+    let reuse = verify_reuse(inout low);
+    if reuse != Status::Ok {
+        let message = if reuse == Status::UnusedSlot {
+            UNUSED_SLOT_DIAGNOSTIC
+        } else {
+            MISSING_SLOT_DIAGNOSTIC
+        };
         write_err_header(in out_wasm, in "fip", in message.as_bytes());
         fault = (FRONTEND_FAILED, message.len());
         return Option::None;

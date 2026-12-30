@@ -3670,8 +3670,8 @@ fn binary_value(
 }
 
 // The value of an operation the prover has no model of: any value of its
-// shape. A refutation may rest on that freedom, so from here on one declines
-// instead of failing. `fallible`: the operation can abort, which a path that
+// shape. A refutation may rest on that freedom, so from here on one says only
+// that the predicate is not proved. `fallible`: the operation can abort, which a path that
 // still owes a written parameter its postcondition must not.
 fn opaque_value(
     inout p.{approximate, ctx, declined, dirty, wires}: Prover,
@@ -4984,13 +4984,16 @@ fn check(
     }
     if verdict == REFUTED && !p.approximate {
         p.failure = Option::Some(Decision::FailedProof(start, end, pred.expr));
-    } else if verdict != REFUTED {
-        p.failure = Option::Some(Decision::UnprovedRefinement(start, end, pred.expr));
     } else {
-        if p.while_proof == WhileProof::Summarized {
+        // A counterexample to a summarised state need not be a run of the
+        // program, so it refutes nothing.
+        let summarised = verdict == REFUTED;
+        p.failure = Option::Some(
+            Decision::UnprovedRefinement(start, end, pred.expr, summarised),
+        );
+        if summarised && p.while_proof == WhileProof::Summarized {
             p.while_proof = WhileProof::RefutedSummary;
         }
-        p.declined = true;
     }
     false
 }
@@ -9080,7 +9083,7 @@ fn verify_function(
 }
 
 fn decline_pass(
-    in p.{while_proof, fuel, proofs, unrolled}: Prover,
+    in p.{while_proof, fuel, proofs, unrolled, failure}: Prover,
     inout pass: ProofPass,
 ) -> Decision {
     if p.while_proof == WhileProof::RefutedSummary {
@@ -9091,7 +9094,9 @@ fn decline_pass(
             unrolled: p.unrolled,
         };
     }
-    Decision::ContractUnsupported
+    // When no concrete exit refutes the contract, keep the original
+    // diagnostic and allow enumeration to try a small domain.
+    p.failure.unwrap_or(Decision::ContractUnsupported)
 }
 
 fn verify_pass(
@@ -9251,10 +9256,7 @@ fn verify_pass(
         p.result_pred = result_pred;
     }
     let value = evaluate(in a, inout p, inout fr, in entry, f.body, result_shape, 0);
-    if let Option::Some(failure) = p.failure {
-        return failure;
-    }
-    if p.declined || value.kind == V_UNKNOWN {
+    if p.failure.is_some() || p.declined || value.kind == V_UNKNOWN {
         return decline_pass(in p, inout pass);
     }
     // A body that ends in `return` has already checked its exit.
@@ -9265,9 +9267,6 @@ fn verify_pass(
             fit(inout p, value, result_shape)
         };
         if !exit_check(in a, inout p, in fr, in entry, fitted, f.start, f.end) {
-            if let Option::Some(failure) = p.failure {
-                return failure;
-            }
             return decline_pass(in p, inout pass);
         }
     }

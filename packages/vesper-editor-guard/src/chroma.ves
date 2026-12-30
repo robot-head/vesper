@@ -1,0 +1,197 @@
+// Admit first-order calls with concrete call sites. A result may pass
+// each parameter through once, including in a flat tuple. The composite
+// growth pass bounds the size of every instantiated tuple before checking.
+// Generic values, higher-order calls and calls inside generic functions
+// cannot use this profile.
+use @vesper/ast::{Ast, expr_at, list_at, list_len, type_at};
+use self::nodes::{
+    EXPR_CALL,
+    EXPR_CLOSURE,
+    EXPR_FIELD,
+    EXPR_HANDLE,
+    EXPR_NAME,
+    ITEM_FUNCTION,
+    TYPE_INFER,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    fn_at,
+    item_at,
+    param_at,
+};
+
+fn flat_types(in a: Ast) -> bool {
+    for i in 0..a.types.len() {
+        let ty = type_at(in a, wrapping_u32(i));
+        if ty.kind == TYPE_NAMED {
+            if list_len(in a, ty.b) != 0 {
+                return false;
+            }
+        } else if ty.kind == TYPE_TUPLE {
+            for j in 0..list_len(in a, ty.a) {
+                if type_at(in a, list_at(in a, ty.a, j)).kind != TYPE_NAMED {
+                    return false;
+                }
+            }
+        } else if ty.kind != TYPE_INFER {
+            return false;
+        }
+    }
+    true
+}
+
+// A tuple cannot duplicate an unknown type, e.g. (T, T). Bound the
+// number of comparisons across all signatures by the AST work budget.
+fn simple_result(in a: Ast, generics: u32, result: u32, inout work: u64) -> bool {
+    let ty = type_at(in a, result);
+    if ty.kind != TYPE_TUPLE {
+        return ty.kind == TYPE_NAMED;
+    }
+    let width = list_len(in a, ty.a);
+    let cost = list_len(in a, generics) *% width;
+    if cost > work {
+        return false;
+    }
+    work = work -% cost;
+    for i in 0..list_len(in a, generics) {
+        let index = list_at(in a, generics, i);
+        let Option::Some(parameter) = a.generics.at(widen_u64(index)) else {
+            return false;
+        };
+        let mut seen = false;
+        for j in 0..width {
+            if type_at(in a, list_at(in a, ty.a, j)).a == parameter.name {
+                if seen {
+                    return false;
+                }
+                seen = true;
+            }
+        }
+    }
+    true
+}
+
+// Module items are in source order. Find the last generic function that
+// starts no later than this callee, without scanning all functions per call.
+fn in_generic(in a: Ast, in functions: Slice[u32], start: u32) -> bool {
+    let mut left: u64 = 0;
+    let mut right = functions.len();
+    while left < right {
+        let mid = left +% ((right -% left) >> 1);
+        let f = fn_at(in a, functions.try_get(mid).unwrap_or(0));
+        if f.start <= start {
+            left = mid +% 1;
+        } else {
+            right = mid;
+        }
+    }
+    left > 0 && start < fn_at(in a, functions.try_get(left -% 1).unwrap_or(0)).end
+}
+
+struct GenericFunctions {
+    functions: ChunkSeq[u32],
+    arity: ChunkSeq[u64],
+}
+
+// Keep the source-sorted function IDs for interval queries and the arity
+// by symbol for explicit type arguments. Comparing the parameter count
+// to the whole arena also excludes generic methods, effects and ADTs.
+fn declarations(in a: Ast, limit: u64) -> Option[GenericFunctions] {
+    let mut work = limit;
+    let mut functions = ChunkSeq::with_capacity[u32](a.generics.len());
+    let mut arity = ChunkSeq::with_capacity[u64](a.names.len());
+    arity.resize(a.names.len(), 0);
+    let mut parameters: u64 = 0;
+    let mut end: u32 = 0;
+    for i in 0..a.m_items.len() {
+        let item = item_at(in a, a.m_items.try_get(i).unwrap_or(0));
+        if item.kind != ITEM_FUNCTION {
+            continue;
+        }
+        let f = fn_at(in a, item.node);
+        let count = list_len(in a, f.generics);
+        if count == 0 {
+            continue;
+        }
+        if f.start < end || f.start >= f.end || !arity.try_set(widen_u64(f.name), count) {
+            return Option::None;
+        }
+        if !simple_result(in a, f.generics, f.result, inout work) {
+            return Option::None;
+        }
+        for p in 0..list_len(in a, f.params) {
+            let input = param_at(in a, list_at(in a, f.params, p));
+            let ty = type_at(in a, input.ty);
+            if ty.kind == TYPE_INFER || (ty.kind == TYPE_TUPLE && list_len(in a, ty.a) != 0) {
+                return Option::None;
+            }
+        }
+        parameters = parameters +% count;
+        functions.push(item.node);
+        end = f.end;
+    }
+    if parameters != a.generics.len() {
+        return Option::None;
+    }
+    Option::Some(GenericFunctions { functions, arity })
+}
+
+pub fn direct_generics(in a: Ast, limit: u64) -> bool {
+    if a.generics.len() == 0
+        || a.generics.len() > limit
+        || a.m_items.len() > limit
+        || a.exprs.len() > limit
+        || a.types.len() > limit
+        || !a.m_bounds.is_empty()
+        || !a.generic_defaults.is_empty()
+        || !a.generic_type_defaults.is_empty()
+        || !flat_types(in a)
+    {
+        return false;
+    }
+    for i in 0..a.generics.len() {
+        let Option::Some(parameter) = a.generics.at(i) else {
+            return false;
+        };
+        if parameter.row {
+            return false;
+        }
+    }
+    let Option::Some(table) = declarations(in a, limit) else {
+        return false;
+    };
+    let mut callee = ChunkSeq::with_capacity[bool](a.exprs.len());
+    callee.resize(a.exprs.len(), false);
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EXPR_CALL {
+            let explicit = list_len(in a, e.b);
+            if explicit != 0 {
+                let target = expr_at(in a, e.a);
+                if target.kind != EXPR_NAME
+                    || table.arity.try_get(widen_u64(target.a)).unwrap_or(0) != explicit
+                {
+                    return false;
+                }
+            }
+            callee.try_set(widen_u64(e.a), true);
+        } else if e.kind == EXPR_CLOSURE
+            || e.kind == EXPR_HANDLE
+            || (e.kind == EXPR_FIELD && table.arity.try_get(widen_u64(e.b)).unwrap_or(0) != 0)
+        {
+            return false;
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind != EXPR_NAME || table.arity.try_get(widen_u64(e.a)).unwrap_or(0) == 0 {
+            continue;
+        }
+        if !callee.try_get(i).unwrap_or(false)
+            || e.start >= e.end
+            || in_generic(in a, in table.functions.as_slice(), e.start)
+        {
+            return false;
+        }
+    }
+    true
+}

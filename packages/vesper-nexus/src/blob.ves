@@ -130,9 +130,21 @@ fn vacant(order: u64, generation: u32, retired: bool) -> BlobSlot {
     BlobSlot { tenant: 0, value: order, generation, borrows: 0, live: false, retired }
 }
 
-copy struct Free {
-    index: u64,
-    order: u64,
+// The vacant slot an insert takes next, the table's length when it has none,
+// and the release order of the slot vacated last.
+pub copy struct Free {
+    pub index: u64,
+    pub order: u64,
+}
+
+// What one operation reads and writes of one table: at most one slot, and
+// which vacant slot comes next. A caller that keeps its table elsewhere loads
+// the slot the operation touches and writes it back.
+pub copy struct Row {
+    pub index: u64,
+    pub present: bool,
+    pub slot: BlobSlot,
+    pub free: Free,
 }
 
 fn newest(in slots: Slice[BlobSlot]) -> Free {
@@ -150,21 +162,21 @@ fn newest(in slots: Slice[BlobSlot]) -> Free {
     free
 }
 
-fn insert(inout slots: Slice[BlobSlot], tenant: u64, value: u64) -> Outcome {
-    let i = newest(in slots).index;
-    let slot = match slots.try_get(i) {
-        Option::Some(s) => s,
-        Option::None => return trapped(RESOURCE),
-    };
-    let generation = if slot.generation == 0 {
+fn holds(in row: Row, index: u64) -> bool {
+    row.present && row.index == index
+}
+
+fn insert(inout row: Row, tenant: u64, value: u64) -> Outcome {
+    let i = row.free.index;
+    if !holds(in row, i) {
+        return trapped(RESOURCE);
+    }
+    let generation = if row.slot.generation == 0 {
         INITIAL_GENERATION
     } else {
-        slot.generation
+        row.slot.generation
     };
-    slots.try_set(
-        i,
-        BlobSlot { tenant, value, generation, borrows: 0, live: true, retired: false },
-    );
+    row.slot = BlobSlot { tenant, value, generation, borrows: 0, live: true, retired: false };
     answer(raw_id(i, generation))
 }
 
@@ -203,15 +215,10 @@ fn reclaim_matching(inout slots: Slice[BlobSlot], owner: Option[u64]) -> u64 {
     count
 }
 
-fn lookup(
-    in slots: Slice[BlobSlot],
-    tenant: u64,
-    raw: u64,
-    kind: u64,
-    inout log: Audit,
-) -> Option[BlobSlot] {
+fn lookup(in row: Row, tenant: u64, raw: u64, kind: u64, inout log: Audit) -> Option[BlobSlot] {
     let mut status = TABLE_STATUS_INVALID_HANDLE;
-    if let Option::Some(slot) = slots.try_get(raw & U32_MAX_U64) {
+    if holds(in row, raw & U32_MAX_U64) {
+        let slot = row.slot;
         if slot.live && widen_u64(slot.generation) == wrapping_shr_u64(raw, GEN_SHIFT) {
             if slot.tenant == tenant {
                 return Option::Some(slot);
@@ -223,8 +230,9 @@ fn lookup(
     Option::None
 }
 
-// Answers the trap status, 0 once the slot is vacant.
-fn remove(inout slots: Slice[BlobSlot], index: u64, slot: BlobSlot, tenant: u64) -> u64 {
+// Answers the trap status, 0 once the slot, which `row` holds, is vacant.
+// `newest` is the release order of the slot vacated before it.
+fn remove(inout row.{slot}: Row, newest: u64, slot: BlobSlot, tenant: u64) -> u64 {
     let check = table_drop_check(
         slot.live,
         slot.generation,
@@ -240,8 +248,7 @@ fn remove(inout slots: Slice[BlobSlot], index: u64, slot: BlobSlot, tenant: u64)
     if check.status != TABLE_STATUS_OK {
         return RESOURCE;
     }
-    let order = newest(in slots).order +% 1;
-    slots.try_set(index, vacant(order, check.next_generation, check.retired));
+    row.slot = vacant(newest +% 1, check.next_generation, check.retired);
     0
 }
 
@@ -263,6 +270,69 @@ pub fn invoke(
     value
 }
 
+// Whether a `kind` operation may vacate a resource slot.
+fn drops(kind: u64) -> bool {
+    kind == DROP || kind == CONSUME
+}
+
+// The handle `arg` names, as the table numbers it.
+fn mapped_handle(arg: u64, in local: Handles) -> u64 {
+    let handle = arg -% 1;
+    if local.shared {
+        local.entries.try_get(handle).unwrap_or(0)
+    } else {
+        handle
+    }
+}
+
+// The lend slot a `kind` operation touches, `next` being the one an insert
+// takes.
+pub fn ticket_slot(kind: u64, arg: u64, next: u64) -> Option[u64] {
+    if kind == LEND {
+        Option::Some(next)
+    } else if kind == UNLEND {
+        Option::Some(arg & U32_MAX_U64)
+    } else {
+        Option::None
+    }
+}
+
+// The resource slot a `kind` operation touches, `next` being the one an insert
+// takes and `ticket` the lend that `ticket_slot` names.
+pub fn resource_slot(kind: u64, arg: u64, in local: Handles, next: u64, ticket: Row) -> u64 {
+    if kind == CTOR {
+        next
+    } else if kind == PEEK {
+        arg & U32_MAX_U64
+    } else if kind == UNLEND {
+        ticket.slot.value & U32_MAX_U64
+    } else {
+        mapped_handle(arg, in local) & U32_MAX_U64
+    }
+}
+
+// The free slot of `slots`, which takes a scan: only asked for when `needed`.
+fn free_slot(in slots: Slice[BlobSlot], needed: bool) -> Free {
+    if needed {
+        newest(in slots)
+    } else {
+        Free { index: slots.len(), order: 0 }
+    }
+}
+
+fn row_at(in slots: Slice[BlobSlot], index: u64, free: Free) -> Row {
+    match slots.try_get(index) {
+        Option::Some(slot) => Row { index, present: true, slot, free },
+        Option::None => Row { index, present: false, slot: vacant(0, 0, false), free },
+    }
+}
+
+fn put_row(inout slots: Slice[BlobSlot], row: Row) {
+    if row.present {
+        slots.try_set(row.index, row.slot);
+    }
+}
+
 // `invoke` for a host that cannot raise, such as a C callback.
 pub fn attempt(
     kind: u64,
@@ -273,31 +343,56 @@ pub fn attempt(
     inout slots: Slice[BlobSlot],
     inout tickets: Slice[BlobSlot],
 ) -> Outcome {
+    let lend = free_slot(in tickets, kind == LEND || kind == UNLEND);
+    // An index past the table names no row.
+    let named = ticket_slot(kind, arg, lend.index).unwrap_or(tickets.len());
+    let mut ticket = row_at(in tickets, named, lend);
+    let free = free_slot(in slots, kind == CTOR || drops(kind));
+    let index = resource_slot(kind, arg, in local, free.index, ticket);
+    let mut resource = row_at(in slots, index, free);
+    let outcome = apply(kind, arg, tenant, inout local, inout log, inout resource, inout ticket);
+    put_row(inout slots, resource);
+    put_row(inout tickets, ticket);
+    outcome
+}
+
+// The rules of one operation, over the slots `resource_slot` and `ticket_slot`
+// name.
+pub fn apply(
+    kind: u64,
+    arg: u64,
+    tenant: u64,
+    inout local: Handles,
+    inout log: Audit,
+    inout resource: Row,
+    inout ticket: Row,
+) -> Outcome {
     if kind == CTOR {
-        let made = insert(inout slots, tenant, arg);
+        let made = insert(inout resource, tenant, arg);
         if made.status != 0 {
             return made;
         }
         return answer(lower(inout local, made.value));
     }
     if kind == PEEK {
-        let entry = lookup(in slots, tenant, arg, kind, inout log);
+        let entry = lookup(in resource, tenant, arg, kind, inout log);
         return match entry {
             Option::Some(slot) => answer(slot.value),
             Option::None => answer(U32_MAX_U64),
         };
     }
     if kind == UNLEND {
-        let record = lookup(in tickets, tenant, arg, kind, inout log);
-        let ticket = match record {
+        let record = lookup(in ticket, tenant, arg, kind, inout log);
+        let lent = match record {
             Option::Some(t) => t,
             Option::None => return answer(0),
         };
-        let removed = remove(inout tickets, arg & U32_MAX_U64, ticket, tenant);
+        let order = ticket.free.order;
+        let removed = remove(inout ticket, order, lent, tenant);
         if removed != 0 {
             return trapped(removed);
         }
-        let borrowed = lookup(in slots, tenant, ticket.value, kind, inout log);
+        let borrowed = lookup(in resource, tenant, lent.value, kind, inout log);
         let mut slot = match borrowed {
             Option::Some(s) => s,
             Option::None => return answer(0),
@@ -311,36 +406,30 @@ pub fn attempt(
             slot.borrows,
         );
         if end.status != TABLE_STATUS_OK {
-            reject(inout log, tenant, kind, ticket.value, end.status, slot.borrows);
+            reject(inout log, tenant, kind, lent.value, end.status, slot.borrows);
             return answer(0);
         }
         slot.borrows = end.active_borrows;
-        slots.try_set(ticket.value & U32_MAX_U64, slot);
+        resource.slot = slot;
         return answer(1);
     }
     let handle = arg -% 1;
-    let mapped = if local.shared {
-        local.entries.try_get(handle).unwrap_or(0)
-    } else {
-        handle
-    };
+    let mapped = mapped_handle(arg, in local);
     let index = mapped & U32_MAX_U64;
-    let mut slot = match slots.try_get(index) {
-        Option::Some(v) => v,
-        Option::None => return trapped(RESOURCE),
-    };
-    if !slot.live || slot.tenant != tenant {
+    let mut slot = resource.slot;
+    if !holds(in resource, index) || !slot.live || slot.tenant != tenant {
         return trapped(RESOURCE);
     }
     let raw = raw_id(index, slot.generation);
     if local.shared && raw != mapped {
         return trapped(RESOURCE);
     }
-    if kind == DROP || kind == CONSUME {
+    if drops(kind) {
         if slot.borrows != 0 {
             reject(inout log, tenant, kind, raw, TABLE_STATUS_ACTIVE_BORROWS, slot.borrows);
         }
-        let removed = remove(inout slots, index, slot, tenant);
+        let order = resource.free.order;
+        let removed = remove(inout resource, order, slot, tenant);
         if removed != 0 {
             return trapped(removed);
         }
@@ -370,11 +459,11 @@ pub fn attempt(
     if begin.status != TABLE_STATUS_OK {
         return trapped(RESOURCE);
     }
-    let ticket = insert(inout tickets, tenant, raw);
-    if ticket.status != 0 {
-        return ticket;
+    let made = insert(inout ticket, tenant, raw);
+    if made.status != 0 {
+        return made;
     }
     slot.borrows = begin.active_borrows;
-    slots.try_set(index, slot);
-    ticket
+    resource.slot = slot;
+    made
 }

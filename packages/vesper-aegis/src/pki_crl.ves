@@ -2,7 +2,7 @@
 // validator (rustls-webpki 0.103 `crl/mod.rs`, `crl/types.rs`). A parsed
 // list is a record of words in the caller's work buffer, offsets into the
 // input blob.
-use self::pki_cert::{ABSENT, C_CRL_DP, C_ISSUER, cert_field, has_field};
+use self::pki_cert::{C_CRL_DP, C_ISSUER, DerSpan, cert_field, clear_field, has_field};
 use self::pki_der::{
     E_BAD_DER,
     E_EXTENSION_VALUE_INVALID,
@@ -116,7 +116,7 @@ pub fn crl_this_update(in w: Slice[u64], base: u64) -> u64 {
 // `BorrowedCertRevocationList::from_der` of `b[s..e]`, writing the record
 // at `base`. Returns the error word.
 pub fn parse_crl(in b: Slice[u8], s: u64, e: u64, inout w: Slice[u64], base: u64) -> u64 {
-    set_crl_field(inout w, base, K_IDP, ABSENT, 0);
+    clear_field(inout w, base, K_IDP);
     let (e0, tag0, os, oe) = tlv(in b, s, e, MAX_DER_SIZE);
     if e0 != E_OK || tag0 != TAG_SEQUENCE {
         return trailing(TD_CRL);
@@ -194,9 +194,9 @@ pub fn parse_crl(in b: Slice[u8], s: u64, e: u64, inout w: Slice[u64], base: u64
     if xe != te {
         return E_BAD_DER;
     }
-    let (ids, ide) = crl_field(in w, base, K_IDP);
-    if ids != ABSENT {
-        let (ei, _ou, _oc, _ds, _de) = idp_parse(in b, ids, ide);
+    if has_field(in w, base, K_IDP) {
+        let (ids, ide) = crl_field(in w, base, K_IDP);
+        let (ei, _ou, _oc, _point) = idp_parse(in b, ids, ide);
         if ei != E_OK {
             return ei;
         }
@@ -288,7 +288,7 @@ fn crl_extension_value(
         return E_UNSUPPORTED_DELTA_CRL;
     }
     if last == EXT_ISSUING_DISTRIBUTION_POINT {
-        if wget(in w, base +% K_IDP) != ABSENT {
+        if has_field(in w, base, K_IDP) {
             return E_EXTENSION_VALUE_INVALID;
         }
         set_crl_field(inout w, base, K_IDP, vs, ve);
@@ -325,15 +325,14 @@ fn idp_bool(in b: Slice[u8], s: u64, e: u64) -> (u64, bool) {
 }
 
 // `IssuingDistributionPoint::from_der` of the extension value `[s, e)`:
-// `(err, only_user_certs, only_ca_certs, dp_start, dp_end)`. The distribution
-// point is `ABSENT` when it has none.
-pub fn idp_parse(in b: Slice[u8], s: u64, e: u64) -> (u64, bool, bool, u64, u64) {
+// `(err, only_user_certs, only_ca_certs, distribution_point)`. The point is
+// `None` on an error.
+pub fn idp_parse(in b: Slice[u8], s: u64, e: u64) -> (u64, bool, bool, Option[DerSpan]) {
     let (en, vs, ve) = nested(in b, s, e, TAG_SEQUENCE, trailing(TD_IDP));
     if en != E_OK {
-        return (en, false, false, ABSENT, 0);
+        return (en, false, false, Option::None);
     }
-    let mut dp_s = ABSENT;
-    let mut dp_e: u64 = 0;
+    let mut point: Option[DerSpan] = Option::None;
     let mut only_user = false;
     let mut only_ca = false;
     let mut has_reasons = false;
@@ -346,76 +345,78 @@ pub fn idp_parse(in b: Slice[u8], s: u64, e: u64) -> (u64, bool, bool, u64, u64)
         }
         let (e1, tag, xs, xe) = tlv(in b, p, ve, TWO_BYTE_DER_SIZE);
         if e1 != E_OK {
-            return (e1, false, false, ABSENT, 0);
+            return (e1, false, false, Option::None);
         }
         if tag == TAG_DISTRIBUTION_POINT {
-            if dp_s != ABSENT {
-                return (E_EXTENSION_VALUE_INVALID, false, false, ABSENT, 0);
+            if point.is_some() {
+                return (E_EXTENSION_VALUE_INVALID, false, false, Option::None);
             }
-            dp_s = xs;
-            dp_e = xe;
+            point = Option::Some(DerSpan { s: xs, e: xe });
         } else if tag == TAG_IDP_USER_CERTS {
             let (eb, v) = idp_bool(in b, xs, xe);
             if eb != E_OK {
-                return (eb, false, false, ABSENT, 0);
+                return (eb, false, false, Option::None);
             }
             only_user = v;
         } else if tag == TAG_IDP_CA_CERTS {
             let (eb, v) = idp_bool(in b, xs, xe);
             if eb != E_OK {
-                return (eb, false, false, ABSENT, 0);
+                return (eb, false, false, Option::None);
             }
             only_ca = v;
         } else if tag == TAG_IDP_SOME_REASONS {
             if has_reasons {
-                return (E_EXTENSION_VALUE_INVALID, false, false, ABSENT, 0);
+                return (E_EXTENSION_VALUE_INVALID, false, false, Option::None);
             }
             let (ef, _fs, _fe) = bit_flags(in b, xs, xe);
             if ef != E_OK {
-                return (ef, false, false, ABSENT, 0);
+                return (ef, false, false, Option::None);
             }
             has_reasons = true;
         } else if tag == TAG_IDP_INDIRECT {
             let (eb, v) = idp_bool(in b, xs, xe);
             if eb != E_OK {
-                return (eb, false, false, ABSENT, 0);
+                return (eb, false, false, Option::None);
             }
             indirect = v;
         } else if tag == TAG_IDP_ATTRIBUTE_CERTS {
             let (eb, v) = idp_bool(in b, xs, xe);
             if eb != E_OK {
-                return (eb, false, false, ABSENT, 0);
+                return (eb, false, false, Option::None);
             }
             attribute = v;
         } else {
-            return (E_BAD_DER, false, false, ABSENT, 0);
+            return (E_BAD_DER, false, false, Option::None);
         }
         p = xe;
     }
     if attribute {
-        return (E_MALFORMED_EXTENSIONS, false, false, ABSENT, 0);
+        return (E_MALFORMED_EXTENSIONS, false, false, Option::None);
     }
     if indirect {
-        return (E_UNSUPPORTED_INDIRECT_CRL, false, false, ABSENT, 0);
+        return (E_UNSUPPORTED_INDIRECT_CRL, false, false, Option::None);
     }
     if has_reasons {
-        return (E_UNSUPPORTED_REVOCATION_REASONS_PARTITIONING, false, false, ABSENT, 0);
+        return (E_UNSUPPORTED_REVOCATION_REASONS_PARTITIONING, false, false, Option::None);
     }
     // `names()`: only a full name is supported.
-    if dp_s == ABSENT {
-        return (E_UNSUPPORTED_CRL_ISSUING_DISTRIBUTION_POINT, false, false, ABSENT, 0);
-    }
-    let (en2, ntag, _ns, _ne) = tlv(in b, dp_s, dp_e, TWO_BYTE_DER_SIZE);
+    let dp = match point {
+        Option::Some(dp) => dp,
+        Option::None => {
+            return (E_UNSUPPORTED_CRL_ISSUING_DISTRIBUTION_POINT, false, false, Option::None);
+        },
+    };
+    let (en2, ntag, _ns, _ne) = tlv(in b, dp.s, dp.e, TWO_BYTE_DER_SIZE);
     if en2 != E_OK {
-        return (E_MALFORMED_EXTENSIONS, false, false, ABSENT, 0);
+        return (E_MALFORMED_EXTENSIONS, false, false, Option::None);
     }
     if ntag == TAG_NAME_RELATIVE_TO_CRL_ISSUER {
-        return (E_UNSUPPORTED_CRL_ISSUING_DISTRIBUTION_POINT, false, false, ABSENT, 0);
+        return (E_UNSUPPORTED_CRL_ISSUING_DISTRIBUTION_POINT, false, false, Option::None);
     }
     if ntag != TAG_DISTRIBUTION_POINT {
-        return (E_MALFORMED_EXTENSIONS, false, false, ABSENT, 0);
+        return (E_MALFORMED_EXTENSIONS, false, false, Option::None);
     }
-    (E_OK, only_user, only_ca, dp_s, dp_e)
+    (E_OK, only_user, only_ca, point)
 }
 
 // The content of the `fullName` of a distribution point value `[s, e)`:
@@ -462,11 +463,15 @@ pub fn crl_authoritative(
     if !span_eq(in b, ci_s, ci_e, ei_s, ei_e) {
         return false;
     }
-    let (idp_s, idp_e) = crl_field(in w, crl_base, K_IDP);
-    if idp_s == ABSENT {
+    if !has_field(in w, crl_base, K_IDP) {
         return true;
     }
-    let (eidp, only_user, only_ca, dps, dpe) = idp_parse(in b, idp_s, idp_e);
+    let (idp_s, idp_e) = crl_field(in w, crl_base, K_IDP);
+    let (eidp, only_user, only_ca, point) = idp_parse(in b, idp_s, idp_e);
+    let dp = match point {
+        Option::Some(dp) => dp,
+        Option::None => return false,
+    };
     if eidp != E_OK {
         return false;
     }
@@ -512,7 +517,7 @@ pub fn crl_authoritative(
             if tag2 != TAG_URI {
                 continue;
             }
-            let (iok, ins, ine) = full_name(in b, dps, dpe);
+            let (iok, ins, ine) = full_name(in b, dp.s, dp.e);
             if !iok {
                 return false;
             }
@@ -529,8 +534,7 @@ pub fn crl_authoritative(
 // has_reasons_or_crl_issuer)`. Not ok for a malformed one, or one with no
 // distribution point (which the caller skips alike).
 fn distribution_point(in b: Slice[u8], s: u64, e: u64) -> (bool, u64, u64, bool) {
-    let mut dp_s = ABSENT;
-    let mut dp_e: u64 = 0;
+    let mut point: Option[DerSpan] = Option::None;
     let mut has_reasons = false;
     let mut has_issuer = false;
     let mut p = s;
@@ -543,11 +547,10 @@ fn distribution_point(in b: Slice[u8], s: u64, e: u64) -> (bool, u64, u64, bool)
             return (false, 0, 0, false);
         }
         if tag == TAG_DISTRIBUTION_POINT {
-            if dp_s != ABSENT {
+            if point.is_some() {
                 return (false, 0, 0, false);
             }
-            dp_s = vs;
-            dp_e = ve;
+            point = Option::Some(DerSpan { s: vs, e: ve });
         } else if tag == TAG_DP_REASONS {
             if has_reasons {
                 return (false, 0, 0, false);
@@ -567,12 +570,12 @@ fn distribution_point(in b: Slice[u8], s: u64, e: u64) -> (bool, u64, u64, bool)
         }
         p = ve;
     }
-    if dp_s == ABSENT {
+    match point {
+        Option::Some(dp) => (true, dp.s, dp.e, has_reasons || has_issuer),
         // No distribution point and no issuer is MalformedExtensions; an
         // issuer alone has no names: skipped either way.
-        return (false, 0, 0, false);
+        Option::None => (false, 0, 0, false),
     }
-    (true, dp_s, dp_e, has_reasons || has_issuer)
 }
 
 // `RevocationReason::from_der` of an extension value `[s, e)`.
@@ -712,13 +715,15 @@ pub fn crl_find_serial(
     (E_OK, false)
 }
 
-// `KeyUsageMode::CrlSign.check`: the issuer's keyUsage (`[ks, ke)`, absent
-// means any use) must allow signing CRLs.
-pub fn key_usage_crl_sign(in b: Slice[u8], ks: u64, ke: u64) -> u64 {
-    if ks == ABSENT {
-        return E_OK;
-    }
-    let (e1, tag, vs, ve) = tlv(in b, ks, ke, TWO_BYTE_DER_SIZE);
+// `KeyUsageMode::CrlSign.check`: the issuer's keyUsage (`None` means any
+// use) must allow signing CRLs.
+pub fn key_usage_crl_sign(in b: Slice[u8], usage: Option[DerSpan]) -> u64 {
+    let ku = match usage {
+        Option::Some(ku) => ku,
+        Option::None => return E_OK,
+    };
+    let ke = ku.e;
+    let (e1, tag, vs, ve) = tlv(in b, ku.s, ke, TWO_BYTE_DER_SIZE);
     if e1 != E_OK || tag != TAG_BIT_STRING {
         return E_BAD_DER;
     }

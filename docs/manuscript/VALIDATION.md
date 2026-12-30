@@ -89,6 +89,13 @@ a driver error. A second poll adds another task's byte. The first read
 must still fail with `EIO`. The second task must receive its own byte.
 The `read-crosses-poll` mutation removes the length check at enqueue.
 
+`compact_pending` checks the queue and inbox after compaction. For example,
+with 64 consumed entries and 65 still waiting, the runtime leaves both
+arrays in place. With 64 waiting, it moves the waiting entries to the
+front in order. Each valid read gets the next free offset in a new inbox.
+The proof follows both copy loops with a bound on the number of steps.
+It assumes the array lengths fit in a machine word.
+
 Build the replay with `VESPER build tests/executable/pulse-native -o REPLAY`
 and run `REPLAY`. Exit status 0 covers the five range cases in `batch_ranges`,
 the other scripted faults and [700 recorded sessions](../../tests/executable/pulse-native/data/runtime.golden).

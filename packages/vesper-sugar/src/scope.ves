@@ -54,7 +54,6 @@ use @vesper/front::lex::{
 use self::flow::{Rd, arg_of, clause_of, fn_of, name_byte, name_is, name_len, param_of, stmt_of};
 use self::template::{Caps, add, b8, cap_at, cap_count, inc, sort_in, sub, value_at, w32, w64};
 
-const NONE: u64 = 18446744073709551615;
 const PROBE: Str = "fn __scope_probe() ";
 const PROBE_LEN: u64 = 19;
 
@@ -63,14 +62,16 @@ const X_NORMAL: u64 = 0;
 const X_RETURN: u64 = 1;
 const X_BREAK: u64 = 2;
 const X_CONTINUE: u64 = 3;
-// The words of a jump record: its exit kind, its span, then the span of its
-// value (`NONE` without one).
-const JUMP_EXIT: u64 = 0;
-const JUMP_START: u64 = 1;
-const JUMP_END: u64 = 2;
-const JUMP_VALUE: u64 = 3;
-const JUMP_VALUE_END: u64 = 4;
-const JUMP_WORDS: u64 = 5;
+// A jump: its exit kind, its span, then the span of its value, if it has
+// one (`value_end` means nothing without it).
+copy struct Jump {
+    exit: u64,
+    start: u64,
+    end: u64,
+    value: Option[u64],
+    value_end: u64,
+}
+
 // The words of a `?` record: its span, then its operand's.
 const TRY_START: u64 = 0;
 const TRY_END: u64 = 1;
@@ -430,13 +431,12 @@ fn post_order(in ast: Ast, root: u32, inout words: ChunkSeq[ChunkSeq[u64]]) -> C
 
 // ---------------------------------------------------------------- jumps
 
-// `Control`: jumps as rows (exit, start, end, value start or NONE, value
-// end), `?` and `!?` as rows (whole start, end, operand start, end, whether
+// `Control`: jumps, `?` and `!?` as rows (whole start, end, operand start, end, whether
 // inside a loop or handled block), and the bodies that handle `Fail` with their
 // NUL-terminated error types.
 struct Ctl {
     scratch: WorkVectors,
-    jumps: ChunkSeq[u64],
+    jumps: ChunkSeq[Jump],
     questions: ChunkSeq[u64],
     crosses_loop: bool,
     question_in_handler: bool,
@@ -464,11 +464,19 @@ fn requires_some(in body: ChunkSeq[u8], operand_end: u64) -> bool {
 }
 
 fn j_n(in ctl: Ctl) -> u64 {
-    ctl.jumps.len() / JUMP_WORDS
+    ctl.jumps.len()
 }
 
-fn j_at(in ctl: Ctl, jump: u64, field: u64) -> u64 {
-    w64(in ctl.jumps, add(jump *% JUMP_WORDS, field))
+fn j_at(in ctl: Ctl, jump: u64) -> Jump {
+    jump_in(in ctl.jumps, jump)
+}
+
+// Jump `i`, or an empty one past the last.
+fn jump_in(in jumps: ChunkSeq[Jump], i: u64) -> Jump {
+    match jumps.try_get(i) {
+        Option::Some(jump) => jump,
+        Option::None => Jump { exit: 0, start: 0, end: 0, value: Option::None, value_end: 0 },
+    }
 }
 
 // The first of `toks` that starts at or after `offset`.
@@ -546,7 +554,7 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
     let mut loops = take_vector[u64](inout ctl.scratch.words);
     let mut handlers = take_vector[u64](inout ctl.scratch.words);
     let mut forbidden = take_vector[u64](inout ctl.scratch.words);
-    let mut jump_rows = take_vector[u64](inout ctl.scratch.words);
+    let mut jump_rows = ChunkSeq::new[Jump]();
     let mut tries = take_vector[u64](inout ctl.scratch.words);
     let order = post_order(in ast, func.body, inout ctl.scratch.words);
     for order_index in 0..order.len() {
@@ -588,66 +596,53 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
             tries.push(rel_s(in ast, expr_node.a));
             tries.push(rel_e(in ast, expr_node.a));
         } else if kind == 20 || kind == 21 || kind == 22 {
-            jump_rows.push(
-                if kind == 20 {
-                    X_BREAK
-                } else if kind == 21 {
-                    X_RETURN
-                } else {
-                    X_CONTINUE
-                }
-            );
-            jump_rows.push(rel_s(in ast, expr));
-            jump_rows.push(rel_e(in ast, expr));
-            if kind != 22 && expr_node.a != none() {
-                jump_rows.push(rel_s(in ast, expr_node.a));
-                jump_rows.push(rel_e(in ast, expr_node.a));
+            let exit = if kind == 20 {
+                X_BREAK
+            } else if kind == 21 {
+                X_RETURN
             } else {
-                jump_rows.push(NONE);
-                jump_rows.push(NONE);
+                X_CONTINUE
+            };
+            let mut jump = Jump {
+                exit,
+                start: rel_s(in ast, expr),
+                end: rel_e(in ast, expr),
+                value: Option::None,
+                value_end: 0,
+            };
+            if kind != 22 && expr_node.a != none() {
+                jump.value = Option::Some(rel_s(in ast, expr_node.a));
+                jump.value_end = rel_e(in ast, expr_node.a);
             }
+            jump_rows.push(jump);
         }
     }
     let closures = outermost(in closures);
     let loops = outermost(in loops);
     let handlers = outermost(in handlers);
     let forbidden = outermost(in forbidden);
-    let mut row: u64 = 0;
-    loop {
-        if row >= jump_rows.len() {
-            break;
-        }
-        let exit = w64(in jump_rows, add(row, JUMP_EXIT));
-        let start = w64(in jump_rows, add(row, JUMP_START));
-        let end = w64(in jump_rows, add(row, JUMP_END));
+    for row in 0..jump_rows.len() {
+        let mut jump = jump_in(in jump_rows, row);
+        let Jump { exit, start, end, value: _, value_end: _ } = jump;
         let keep = !enclosed(in closures, start, end)
             && (exit == X_RETURN || !enclosed(in loops, start, end));
         if keep {
             // A jump's value is what follows its keyword.
-            let mut value = w64(in jump_rows, add(row, JUMP_VALUE));
-            let mut value_end = w64(in jump_rows, add(row, JUMP_VALUE_END));
-            let mut jump_end = end;
-            if value != NONE {
-                value = sp_s(in toks, inc(token_from(in toks, start)));
+            if jump.value != Option::None {
+                let value = sp_s(in toks, inc(token_from(in toks, start)));
                 let (_, whole) = grouped(in body, in toks, value, end);
-                jump_end = whole;
-                let (_, closed) = grouped(in body, in toks, value, value_end);
-                value_end = closed;
+                jump.end = whole;
+                let (_, closed) = grouped(in body, in toks, value, jump.value_end);
+                jump.value = Option::Some(value);
+                jump.value_end = closed;
             }
-            ctl.jumps.push(exit);
-            ctl.jumps.push(start);
-            ctl.jumps.push(jump_end);
-            ctl.jumps.push(value);
-            ctl.jumps.push(value_end);
+            ctl.jumps.push(jump);
         }
-        row = add(row, JUMP_WORDS);
     }
-    return_vector[u64](inout ctl.scratch.words, sink jump_rows);
     for jump in 0..j_n(in ctl) {
-        let start = j_at(in ctl, jump, JUMP_START);
-        let end = j_at(in ctl, jump, JUMP_END);
+        let Jump { exit, start, end, value: _, value_end: _ } = j_at(in ctl, jump);
         if enclosed(in forbidden, start, end)
-            || j_at(in ctl, jump, JUMP_EXIT) != X_RETURN && enclosed(in handlers, start, end)
+            || exit != X_RETURN && enclosed(in handlers, start, end)
         {
             return sc_err(
                 in "invalid control transfer across a handler or region boundary".as_bytes()
@@ -703,9 +698,8 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
     return_vector[u64](inout ctl.scratch.words, sink tries);
     return_vector[u64](inout ctl.scratch.words, sink toks);
     for jump in 0..j_n(in ctl) {
-        let start = j_at(in ctl, jump, JUMP_START);
-        let end = j_at(in ctl, jump, JUMP_END);
-        if j_at(in ctl, jump, JUMP_EXIT) == X_RETURN
+        let Jump { exit, start, end, value: _, value_end: _ } = j_at(in ctl, jump);
+        if exit == X_RETURN
             && (enclosed(in handlers, start, end) || enclosed(in loops, start, end))
         {
             ctl.crosses_loop = true;
@@ -761,7 +755,7 @@ pub fn recover_scope_jumps(
     }
     let mut control = Ctl {
         scratch: work_vectors(),
-        jumps: ChunkSeq::new[u64](),
+        jumps: ChunkSeq::new[Jump](),
         questions: ChunkSeq::new[u64](),
         crosses_loop: false,
         question_in_handler: false,
@@ -783,11 +777,12 @@ pub fn recover_scope_jumps(
     let mut at: u64 = 0;
     let mut seen_channels: u64 = 0;
     for jump in 0..j_n(in control) {
-        let start = j_at(in control, jump, 1);
-        let end = j_at(in control, jump, 2);
-        let value = j_at(in control, jump, 3);
-        let value_end = j_at(in control, jump, 4);
-        if j_at(in control, jump, 0) != X_BREAK
+        let Jump { exit, start, end, value, value_end } = j_at(in control, jump);
+        let value = match value {
+            Option::Some(value) => value,
+            Option::None => return Option::None,
+        };
+        if exit != X_BREAK
             || start < cursor
             || start >= value
             || value >= value_end
@@ -2106,6 +2101,26 @@ fn encode(i: u64, total: u64, in leaf: ChunkSeq[u8]) -> ChunkSeq[u8] {
     text
 }
 
+// Whether `start..end` of `src` has a capitalized name, as a constructor, a
+// struct literal and an associated function do. Such a value can need the
+// function's result type to be checked. Any other keeps the short exit, which
+// the reverse matcher reads back.
+fn names_a_type(in src: ChunkSeq[u8], start: u64, end: u64) -> bool {
+    let mut in_name = false;
+    for i in start..end {
+        let byte = b8(in src, i);
+        let upper = byte >= b'A' && byte <= b'Z';
+        if upper && !in_name {
+            return true;
+        }
+        in_name = upper
+            || byte >= b'a' && byte <= b'z'
+            || byte >= b'0' && byte <= b'9'
+            || byte == b'_';
+    }
+    false
+}
+
 // `rewrite(r, edits, max)`.
 fn rewrite(
     inout rendered.{holes, origins, places, scratch.words, text}: Rd,
@@ -2272,13 +2287,14 @@ fn parts_of(in map: ChunkSeq[u64], start: u64, end: u64) -> ChunkSeq[u64] {
 
 // ---------------------------------------------------------------- lower
 
-fn exit_known(in kinds: ChunkSeq[u64], exit: u64) -> u64 {
+// Where `exit` stands among `kinds`.
+fn exit_known(in kinds: ChunkSeq[u64], exit: u64) -> Option[u64] {
     for i in 0..kinds.len() {
         if w64(in kinds, i) == exit {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 // `lower(r, captures, source, call, mark, max)`. `foreign_linear` names the
@@ -2295,13 +2311,13 @@ pub fn lower(
     max: u64,
 ) -> Sc {
     // The scope captures' values.
-    let mut scope = NONE;
+    let mut scope: Option[u64] = Option::None;
     let mut nscopes: u64 = 0;
     for cap in 0..cap_count(in caps) {
         if sort_in(in caps, cap, in "scope".as_bytes()) {
             for value_index in 0..cap_at(in caps, cap, 4) {
                 if nscopes == 0 {
-                    scope = value_at(in caps, cap, value_index);
+                    scope = Option::Some(value_at(in caps, cap, value_index));
                 }
                 nscopes = inc(nscopes);
             }
@@ -2313,6 +2329,8 @@ pub fn lower(
     if nscopes > 1 {
         return sc_err(in "a rule can resume only one captured scope".as_bytes());
     }
+    // One scope was counted, so it was recorded.
+    let scope = scope.unwrap_or(0);
     let value_start = w64(in caps.words, scope);
     let value_end = w64(in caps.words, inc(scope));
     let from_tail = w64(in caps.words, add(scope, 2)) != 0;
@@ -2364,17 +2382,19 @@ pub fn lower(
         );
     }
     let binder = sub(first, 2);
-    let mut resume = NONE;
+    let mut resume: Option[u64] = Option::None;
     let mut nuses: u64 = 0;
     for i in inc(after)..tok_count {
         if words_eq(in rendered.text, in toks, i, binder) {
-            resume = i;
+            resume = Option::Some(i);
             nuses = inc(nuses);
         }
     }
     if nuses != 1 {
         return sc_err(in "a captured exit must be resumed exactly once".as_bytes());
     }
+    // One use was counted, so it was recorded.
+    let resume = resume.unwrap_or(0);
     let mut tail_ok = word_is(in rendered.text, in toks, inc(resume), in ".".as_bytes())
         && word_is(in rendered.text, in toks, add(resume, 2), in "resume".as_bytes())
         && word_is(in rendered.text, in toks, add(resume, 3), in "(".as_bytes())
@@ -2395,7 +2415,7 @@ pub fn lower(
     }
     let mut ctl = Ctl {
         scratch: work_vectors(),
-        jumps: ChunkSeq::new[u64](),
+        jumps: ChunkSeq::new[Jump](),
         questions: ChunkSeq::new[u64](),
         crosses_loop: false,
         question_in_handler: false,
@@ -2488,12 +2508,12 @@ pub fn lower(
     let mut kinds = take_vector[u64](inout rendered.scratch.words);
     kinds.push(X_NORMAL);
     for j in 0..j_n(in ctl) {
-        let exit = j_at(in ctl, j, JUMP_EXIT);
-        if !(relay_return && exit == X_RETURN) && exit_known(in kinds, exit) == NONE {
+        let exit = j_at(in ctl, j).exit;
+        if !(relay_return && exit == X_RETURN) && exit_known(in kinds, exit) == Option::None {
             kinds.push(exit);
         }
     }
-    if !relay_return && !returning.is_empty() && exit_known(in kinds, X_RETURN) == NONE {
+    if !relay_return && !returning.is_empty() && exit_known(in kinds, X_RETURN) == Option::None {
         kinds.push(X_RETURN);
     }
     let kind_count = kinds.len();
@@ -2669,6 +2689,29 @@ pub fn lower(
     return_vector[u8](inout rendered.scratch.bytes, sink head);
     let mut hash = take_vector[u8](inout rendered.scratch.bytes);
     hash.push(35);
+    // A value that leaves takes the function's result type where it leaves. The
+    // dispatch after the loop cannot infer it from a constructor.
+    let mut typed_open = ChunkSeq::new[u8]();
+    let mut typed_close = ChunkSeq::new[u8]();
+    let typed = !relay_return
+        && amb.result_is_source
+        && exit_known(in kinds, X_RETURN) != Option::None;
+    if typed {
+        let mut exit_name = ChunkSeq::new[u8]();
+        cat_seq(inout exit_name, in mark);
+        cat(inout exit_name, in "exit");
+        cat(inout typed_open, in "{ let ");
+        cat_seq(inout typed_open, in exit_name);
+        cat(inout typed_open, in ": ");
+        cat_seq(inout typed_open, in amb.result);
+        cat(inout typed_open, in " = ");
+        cat(inout typed_close, in "; break ");
+        // `typed` says the kinds hold a return.
+        let index = exit_known(in kinds, X_RETURN).unwrap_or(0);
+        let encoded = encode(index, kind_count, in exit_name);
+        cat_seq(inout typed_close, in encoded);
+        cat(inout typed_close, in " }");
+    }
     // How a `?` leaves: the text before and after the value it returns with.
     let mut leave = ChunkSeq::new[u8]();
     let mut left_off = ChunkSeq::new[u8]();
@@ -2677,18 +2720,8 @@ pub fn lower(
         cat(inout leave, in ".leave(");
         cat(inout left_off, in ")");
     } else if !returning.is_empty() {
-        let mut exit_name = ChunkSeq::new[u8]();
-        cat_seq(inout exit_name, in mark);
-        cat(inout exit_name, in "exit");
-        cat(inout leave, in "{ let ");
-        cat_seq(inout leave, in exit_name);
-        cat(inout leave, in ": ");
-        cat_seq(inout leave, in amb.result);
-        cat(inout leave, in " = ");
-        cat(inout left_off, in "; break ");
-        let encoded = encode(exit_known(in kinds, X_RETURN), kind_count, in exit_name);
-        cat_seq(inout left_off, in encoded);
-        cat(inout left_off, in " }");
+        cat_seq(inout leave, in typed_open);
+        cat_seq(inout left_off, in typed_close);
     }
     for row in 0..returning.len() {
         let question = w64(in returning, row);
@@ -2755,15 +2788,27 @@ pub fn lower(
     // The edits are sorted stably, so where a jump and the `?` that ends its
     // value close at the same place, the `?` closes first by coming first.
     for j in 0..j_n(in ctl) {
-        let exit = j_at(in ctl, j, JUMP_EXIT);
+        let jump = j_at(in ctl, j);
+        let exit = jump.exit;
         let mut left = take_vector[u8](inout rendered.scratch.bytes);
         let mut right = take_vector[u8](inout rendered.scratch.bytes);
+        let jump_value = jump.value;
+        let typed_value = match jump_value {
+            Option::Some(value) => {
+                typed && exit == X_RETURN && names_a_type(in body, value, jump.end)
+            },
+            Option::None => false,
+        };
         if relay_return && exit == X_RETURN {
             cat_seq(inout left, in label);
             cat(inout left, in ".leave(");
             cat(inout right, in ")");
+        } else if typed_value {
+            cat_seq(inout left, in typed_open);
+            cat_seq(inout right, in typed_close);
         } else {
-            let index = exit_known(in kinds, exit);
+            // Every exit a jump takes without a label is one of `kinds`.
+            let index = exit_known(in kinds, exit).unwrap_or(0);
             let encoded = encode(index, kind_count, in hash);
             cat(inout left, in "break ");
             // Split at the first '#'.
@@ -2779,10 +2824,9 @@ pub fn lower(
                 }
             }
         }
-        let jump_start = add(body_start, j_at(in ctl, j, JUMP_START));
-        let jump_end = add(body_start, j_at(in ctl, j, JUMP_END));
-        let jump_value = j_at(in ctl, j, JUMP_VALUE);
-        if jump_value != NONE {
+        let jump_start = add(body_start, jump.start);
+        let jump_end = add(body_start, jump.end);
+        if let Option::Some(jump_value) = jump_value {
             push_change(
                 inout edits,
                 inout pool,
@@ -2806,7 +2850,8 @@ pub fn lower(
     push_change(inout edits, inout pool, body_end, body_end, in foot, false);
     let mut valued_break = false;
     for j in 0..j_n(in ctl) {
-        if j_at(in ctl, j, JUMP_EXIT) == X_BREAK && j_at(in ctl, j, JUMP_VALUE) != NONE {
+        let Jump { exit, start: _, end: _, value, value_end: _ } = j_at(in ctl, j);
+        if exit == X_BREAK && value != Option::None {
             valued_break = true;
         }
     }

@@ -4,6 +4,8 @@
 // which can read files, loads each module the resolution asks for and runs it
 // again.
 use @vesper/lsp::{decoded, new_doc};
+use @vesper/lsp-features::json::{put, put_string};
+use @vesper/lsp-features::links::ident_byte;
 use @vesper/lsp::commands::method_is;
 use @vesper/span::Position;
 use @vesper/vsys::module_ir::SysSpan;
@@ -24,12 +26,10 @@ use self::sys_imports::{
 use self::sys_requests::{lines_of, offset_of, put_location, range_of, request_position};
 
 // What one run of `project_definition` came to.
-pub const PROJECT_NONE: u64 = 0;
+pub const PROJECT_UNTOLD: u64 = 0;
 pub const PROJECT_FOUND: u64 = 1;
 pub const PROJECT_NEEDS: u64 = 2;
 
-// No module or token.
-const NONE: u64 = 18446744073709551615;
 // The most declarations, `use` steps and receivers followed for one name.
 const MAX_DEPTH: u64 = 16;
 const KEY_SEPARATOR: u8 = 10;
@@ -45,22 +45,55 @@ const SOURCE_SUFFIX: Str = ".ves";
 const DIRECTORY_MODULE: Str = "/mod";
 const LIBRARY_STEM: Str = "lib";
 const PROGRAM_STEM: Str = "main";
+// The bytes a declaration's header is cut at.
+const LINE_FEED: u8 = 10;
+const TAB_BYTE: u8 = 9;
+const BLANK: u8 = 32;
+const BANG: u8 = 33;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const MEMBER_END: u8 = 44;
+const SOLIDUS: u8 = 47;
+const STATEMENT_END: u8 = 59;
+const LESS: u8 = 60;
+const EQUALS: u8 = 61;
+const GREATER: u8 = 62;
+const OPEN_SQUARE: u8 = 91;
+const CLOSE_SQUARE: u8 = 93;
+const OPEN_CURLY: u8 = 123;
+const CLOSE_CURLY: u8 = 125;
+// What a written type follows: `name: T` and `-> T`.
+const TYPE_COLON: u8 = 58;
+const HYPHEN: u8 = 45;
+const ARROW_BYTES: u64 = 2;
+// The words that start a clause of a function's header, which a later line may
+// hold.
+const EFFECTS_CLAUSE: Str = "eff";
+const WHERE_CLAUSE: Str = "where";
+const ENSURES_CLAUSE: Str = "ensures";
+const DECREASES_CLAUSE: Str = "decreases";
+// A hover around the JSON string of a declaration's header.
+const HOVER_HEAD: Str = "{\"contents\":{\"kind\":\"plaintext\",\"value\":";
+const HOVER_TAIL: Str = "}}";
 
 // A `textDocument/definition` request over an open `.ves` document.
 pub struct DefinitionSite {
     pub uri: ChunkSeq[u8],
     pub text: ChunkSeq[u8],
     pub position: Position,
+    // A hover request, else a definition request.
+    pub hover: bool,
 }
 
-// The definition request in `body` over the open documents `docs`, when it is
-// for a document that is not a `sys module`.
+// The definition or hover request in `body` over the open documents `docs`,
+// when it is for a document that is not a `sys module`.
 pub fn definition_site(in body: Slice[u8], in docs: Slice[u8]) -> Option[DefinitionSite] {
     let mut doc = new_doc();
     let env = parse_request(inout doc, in body)?;
     let mut method = ChunkSeq::new[u8]();
     decoded(in doc, in body, env.method, inout method);
-    if !method_is(in method.as_slice(), in "textDocument/definition") {
+    let hover = method_is(in method.as_slice(), in "textDocument/hover");
+    if !hover && !method_is(in method.as_slice(), in "textDocument/definition") {
         return Option::None;
     }
     let mut uri = ChunkSeq::new[u8]();
@@ -75,7 +108,7 @@ pub fn definition_site(in body: Slice[u8], in docs: Slice[u8]) -> Option[Definit
     let position = request_position(in doc, in body, env.params, inout unused)?;
     let mut text = ChunkSeq::new[u8]();
     text.extend(in docs[open.text_at..(open.text_at +% open.text_len)]);
-    Option::Some(DefinitionSite { uri, text, position })
+    Option::Some(DefinitionSite { uri, text, position, hover })
 }
 
 // The modules loaded for one request. Module 0 is the requesting document.
@@ -84,10 +117,10 @@ pub struct Project {
     uris: ChunkSeq[SysSpan],
     directories: ChunkSeq[SysSpan],
     texts: ChunkSeq[SysSpan],
-    // The imports asked for so far, and the module each one names (NONE when
-    // there is no such module).
+    // The imports asked for so far, and the module each one names, if there is
+    // such a module.
     keys: ChunkSeq[SysSpan],
-    modules: ChunkSeq[u64],
+    modules: ChunkSeq[Option[u64]],
     // The import the last run stopped at.
     needs: bool,
     need_from: u64,
@@ -107,14 +140,6 @@ struct Module {
 copy struct Decl {
     module: u64,
     token: u64,
-}
-
-fn no_decl() -> Decl {
-    Decl { module: NONE, token: NONE }
-}
-
-fn found(in decl: Decl) -> bool {
-    decl.token != NONE
 }
 
 fn keep(inout bytes: ChunkSeq[u8], in value: Slice[u8]) -> SysSpan {
@@ -156,7 +181,7 @@ pub fn project_new(in uri: Slice[u8], in directory: Slice[u8], in text: Slice[u8
         directories: ChunkSeq::new[SysSpan](),
         texts: ChunkSeq::new[SysSpan](),
         keys: ChunkSeq::new[SysSpan](),
-        modules: ChunkSeq::new[u64](),
+        modules: ChunkSeq::new[Option[u64]](),
         needs: false,
         need_from: 0,
         need_key: ChunkSeq::new[u8](),
@@ -198,14 +223,14 @@ pub fn project_add(
     let id = add_module(inout project, in uri, in directory, in text);
     let key = keep(inout project.bytes, in project.need_key.as_slice());
     project.keys.push(key);
-    project.modules.push(id);
+    project.modules.push(Option::Some(id));
 }
 
 // The missing import names no module the driver can read.
 pub fn project_missing(inout project.{bytes, keys, modules, need_key}: Project) {
     let key = keep(inout project.bytes, in project.need_key.as_slice());
     project.keys.push(key);
-    project.modules.push(NONE);
+    project.modules.push(Option::None);
 }
 
 fn open_module(in project: Project, id: u64) -> Module {
@@ -235,21 +260,11 @@ fn upper_at(in module: Module, i: u64) -> bool {
     first >= b'A' && first <= b'Z'
 }
 
-fn start_of(in module: Module, i: u64) -> u64 {
+fn start_of(in module: Module, i: u64) -> Option[u64] {
     match module.tokens.try_get(i) {
-        Option::Some(span) => span.start,
-        Option::None => NONE,
+        Option::Some(span) => Option::Some(span.start),
+        Option::None => Option::None,
     }
-}
-
-// The token that starts at the byte `at`, or NONE.
-fn token_starting(in module: Module, at: u64) -> u64 {
-    for i in 0..module.tokens.len() {
-        if start_of(in module, i) == at {
-            return i;
-        }
-    }
-    NONE
 }
 
 fn opens(in module: Module, i: u64) -> bool {
@@ -260,8 +275,8 @@ fn closes(in module: Module, i: u64) -> bool {
     is(in module, i, in "}") || is(in module, i, in ")") || is(in module, i, in "]")
 }
 
-// The token that closes the brace, bracket or parenthesis at `open`, or NONE.
-fn closing(in module: Module, open: u64) -> u64 {
+// The token that closes the brace, bracket or parenthesis at `open`.
+fn closing(in module: Module, open: u64) -> Option[u64] {
     let mut depth: u64 = 0;
     for i in open..module.tokens.len() {
         if opens(in module, i) {
@@ -269,15 +284,15 @@ fn closing(in module: Module, open: u64) -> u64 {
         } else if closes(in module, i) {
             depth = depth -% 1;
             if depth == 0 {
-                return i;
+                return Option::Some(i);
             }
         }
     }
-    NONE
+    Option::None
 }
 
-// The bracket that the one at `close` closes, or NONE.
-fn opening(in module: Module, close: u64) -> u64 {
+// The bracket that the one at `close` closes.
+fn opening(in module: Module, close: u64) -> Option[u64] {
     let mut depth: u64 = 0;
     let mut i = close +% 1;
     while i > 0 {
@@ -287,15 +302,15 @@ fn opening(in module: Module, close: u64) -> u64 {
         } else if opens(in module, i) {
             depth = depth -% 1;
             if depth == 0 {
-                return i;
+                return Option::Some(i);
             }
         }
     }
-    NONE
+    Option::None
 }
 
-// The `{` around token `at`, or NONE.
-fn brace_around(in module: Module, at: u64) -> u64 {
+// The `{` around token `at`.
+fn brace_around(in module: Module, at: u64) -> Option[u64] {
     let mut depth: u64 = 0;
     let mut i = at;
     while i > 0 {
@@ -304,33 +319,36 @@ fn brace_around(in module: Module, at: u64) -> u64 {
             depth = depth +% 1;
         } else if opens(in module, i) {
             if depth == 0 {
-                return if is(in module, i, in "{") { i } else { NONE };
+                return if is(in module, i, in "{") {
+                    Option::Some(i)
+                } else {
+                    Option::None
+                };
             }
             depth = depth -% 1;
         }
     }
-    NONE
+    Option::None
 }
 
 // The first token at or after `from`, at its bracket depth, that is `word`.
-fn next_at_depth(in module: Module, from: u64, in word: Str) -> u64 {
+fn next_at_depth(in module: Module, from: u64, in word: Str) -> Option[u64] {
     let mut i = from;
     while i < module.tokens.len() {
         if is(in module, i, in word) {
-            return i;
+            return Option::Some(i);
         }
         if opens(in module, i) {
-            let close = closing(in module, i);
-            if close == NONE {
-                return NONE;
-            }
+            let Option::Some(close) = closing(in module, i) else {
+                return Option::None;
+            };
             i = close;
         } else if closes(in module, i) {
-            return NONE;
+            return Option::None;
         }
         i = i +% 1;
     }
-    NONE
+    Option::None
 }
 
 // The path of the module `id` in its package, as `a::b`: empty for the library
@@ -387,24 +405,30 @@ fn ancestor(inout path: ChunkSeq[u8], levels: u64) -> bool {
                 keep = i -% 1;
             }
         }
-        path.truncate(narrow_usize(keep));
+        path.truncate(keep);
     }
     true
 }
 
 // The module that the first `count` segments of `path`, written in `module`,
-// name. NONE while the driver still has to load it.
-fn imported_module(inout project: Project, in module: Module, in path: UsePath, count: u64) -> u64 {
+// name. None while the driver still has to load it, or there is no such
+// module.
+fn imported_module(
+    inout project: Project,
+    in module: Module,
+    in path: UsePath,
+    count: u64,
+) -> Option[u64] {
     let mut from: u64 = 0;
     let mut supers: u64 = 0;
-    while from < count
-        && package_word(
-            in module.text.as_slice(),
-            in module.tokens.as_slice(),
-            path.segments.try_get(from).unwrap_or(NONE),
-        )
-    {
-        if is(in module, path.segments.try_get(from).unwrap_or(NONE), in SUPER_SEGMENT) {
+    while from < count {
+        let Option::Some(word) = path.segments.try_get(from) else {
+            break;
+        };
+        if !package_word(in module.text.as_slice(), in module.tokens.as_slice(), word) {
+            break;
+        }
+        if is(in module, word, in SUPER_SEGMENT) {
             supers = supers +% 1;
         }
         from = from +% 1;
@@ -414,13 +438,15 @@ fn imported_module(inout project: Project, in module: Module, in path: UsePath, 
     if supers != 0 {
         name = module_path(in project, module.id);
         if !ancestor(inout name, supers) {
-            return NONE;
+            return Option::None;
         }
     }
     for i in from..count {
-        let at = path.segments.try_get(i).unwrap_or(NONE);
+        let Option::Some(at) = path.segments.try_get(i) else {
+            return Option::None;
+        };
         if is(in module, at, in SYS_SEGMENT) {
-            return NONE;
+            return Option::None;
         }
         if !name.is_empty() {
             name.extend(in COLON_COLON.as_bytes());
@@ -438,7 +464,7 @@ fn imported_module(inout project: Project, in module: Module, in path: UsePath, 
     for i in 0..project.keys.len() {
         let asked = held(in project, in project.keys.as_slice(), i);
         if asked.as_slice().eq(in key.as_slice()) {
-            return project.modules.try_get(i).unwrap_or(NONE);
+            return project.modules.try_get(i).unwrap_or(Option::None);
         }
     }
     if !project.needs {
@@ -448,7 +474,7 @@ fn imported_module(inout project: Project, in module: Module, in path: UsePath, 
         project.need_dependency = dependency;
         project.need_module = name;
     }
-    NONE
+    Option::None
 }
 
 fn declaring_word(in module: Module, i: u64) -> bool {
@@ -464,9 +490,9 @@ fn declaring_word(in module: Module, i: u64) -> bool {
 
 // The declaration of the item `name` in the module `id`: its own top-level
 // one, or the one it imports under that name.
-fn item(inout project: Project, id: u64, in name: Slice[u8], depth: u64) -> Decl {
-    if id == NONE || depth > MAX_DEPTH {
-        return no_decl();
+fn item(inout project: Project, id: u64, in name: Slice[u8], depth: u64) -> Option[Decl] {
+    if depth > MAX_DEPTH {
+        return Option::None;
     }
     let module = open_module(in project, id);
     let mut braces: u64 = 0;
@@ -478,7 +504,7 @@ fn item(inout project: Project, id: u64, in name: Slice[u8], depth: u64) -> Decl
         } else if braces == 0 && declaring_word(in module, i) {
             let declared = name_at(in module, i +% 1);
             if declared.as_slice().eq(in name) {
-                return Decl { module: id, token: i +% 1 };
+                return Option::Some(Decl { module: id, token: i +% 1 });
             }
         }
     }
@@ -486,47 +512,57 @@ fn item(inout project: Project, id: u64, in name: Slice[u8], depth: u64) -> Decl
 }
 
 // The declaration that a `use` of `module` binds to `name`.
-fn imported(inout project: Project, in module: Module, in name: Slice[u8], depth: u64) -> Decl {
+fn imported(
+    inout project: Project,
+    in module: Module,
+    in name: Slice[u8],
+    depth: u64,
+) -> Option[Decl] {
     let Option::Some(path) = bound_path(
         in module.text.as_slice(),
         in module.tokens.as_slice(),
         in name,
     ) else {
-        return no_decl();
+        return Option::None;
     };
     let count = path.segments.len();
     if count == 0 {
-        return no_decl();
+        return Option::None;
     }
-    let target = imported_module(inout project, in module, in path, count -% 1);
-    let original = name_at(in module, path.segments.try_get(count -% 1).unwrap_or(NONE));
+    let Option::Some(target) = imported_module(inout project, in module, in path, count -% 1) else {
+        return Option::None;
+    };
+    let Option::Some(last) = path.segments.try_get(count -% 1) else {
+        return Option::None;
+    };
+    let original = name_at(in module, last);
     item(inout project, target, in original.as_slice(), depth +% 1)
 }
 
 // The struct or enum `name` as the module `id` means it.
-fn type_named(inout project: Project, id: u64, in name: Slice[u8], depth: u64) -> Decl {
-    let decl = item(inout project, id, in name, depth);
-    if !found(in decl) {
-        return decl;
-    }
+fn type_named(inout project: Project, id: u64, in name: Slice[u8], depth: u64) -> Option[Decl] {
+    let Option::Some(decl) = item(inout project, id, in name, depth) else {
+        return Option::None;
+    };
     let module = open_module(in project, decl.module);
     if is(in module, decl.token -% 1, in "struct") || is(in module, decl.token -% 1, in "enum") {
-        decl
+        Option::Some(decl)
     } else {
-        no_decl()
+        Option::None
     }
 }
 
-// The token that names the type of the `impl` block at token `i`, and the
-// block's `{` in `open`.
-fn impl_target(in module: Module, i: u64, inout open: u64) -> u64 {
+// An `impl` block: the token that names its type, and its `{`.
+copy struct ImplHead {
+    target: u64,
+    open: u64,
+}
+
+// The `impl` block at token `i`, if it has a body.
+fn impl_head(in module: Module, i: u64) -> Option[ImplHead] {
     let mut at = i +% 1;
     if is(in module, at, in "[") {
-        let close = closing(in module, at);
-        if close == NONE {
-            open = NONE;
-            return NONE;
-        }
+        let close = closing(in module, at)?;
         at = close +% 1;
     }
     let mut target = at;
@@ -537,43 +573,58 @@ fn impl_target(in module: Module, i: u64, inout open: u64) -> u64 {
         }
         at = at +% 1;
     }
-    open = if at < module.tokens.len() { at } else { NONE };
-    target
+    if at < module.tokens.len() {
+        Option::Some(ImplHead { target, open: at })
+    } else {
+        Option::None
+    }
 }
 
 // The struct or enum of the `impl` block around token `at` of `module`.
-fn self_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Decl {
+fn self_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Option[Decl] {
     for i in 0..at {
         if !is(in module, i, in "impl") {
             continue;
         }
-        let mut open: u64 = NONE;
-        let target = impl_target(in module, i, inout open);
-        if open == NONE || open > at {
+        let Option::Some(head) = impl_head(in module, i) else {
+            continue;
+        };
+        if head.open > at {
             continue;
         }
-        let close = closing(in module, open);
-        if close != NONE && at < close {
-            let name = name_at(in module, target);
+        let Option::Some(close) = closing(in module, head.open) else {
+            continue;
+        };
+        if at < close {
+            let name = name_at(in module, head.target);
             return type_named(inout project, module.id, in name.as_slice(), depth);
         }
     }
-    no_decl()
+    Option::None
 }
 
 // The first token past the declaration whose generics end at `list_end`: the
-// end of its body, or its `;`.
-fn declaration_end(in module: Module, list_end: u64) -> u64 {
+// end of its body, or its `;`. None when it runs to the end of the module.
+fn declaration_end(in module: Module, list_end: u64) -> Option[u64] {
     let body = next_at_depth(in module, list_end +% 1, in "{");
-    let signature = next_at_depth(in module, list_end +% 1, in ";");
-    if signature < body {
-        return signature;
+    if let Option::Some(signature) = next_at_depth(in module, list_end +% 1, in ";") {
+        let first = match body {
+            Option::Some(brace) => signature < brace,
+            Option::None => true,
+        };
+        if first {
+            return Option::Some(signature);
+        }
     }
-    if body == NONE {
-        return NONE;
-    }
-    closing(in module, body)
+    let Option::Some(brace) = body else {
+        return Option::None;
+    };
+    closing(in module, brace)
 }
+
+// In `fn name[T]` and `struct Name[T]`, how many tokens after the keyword the
+// type parameter list opens.
+const KEYWORD_BEFORE_PARAMETERS: u64 = 2;
 
 // Whether `name` is a type parameter of a declaration around token `at`:
 // `[T, ..]` after the name of a declaration, or after `impl`.
@@ -581,32 +632,34 @@ fn generic_parameter(in module: Module, at: u64, in name: Slice[u8]) -> bool {
     for i in 0..at {
         let list = if is(in module, i, in "impl") {
             i +% 1
-        } else if declaring_word(in module, i) {
-            i +% 2
+        } else if declaring_word(in module, i) && word_at(in module, i +% 1) {
+            i +% KEYWORD_BEFORE_PARAMETERS
         } else {
-            NONE
+            continue;
         };
-        if list == NONE || !is(in module, list, in "[") {
+        if !is(in module, list, in "[") {
             continue;
         }
-        let end = closing(in module, list);
-        if end == NONE {
+        let Option::Some(end) = closing(in module, list) else {
             continue;
-        }
+        };
         let mut j = list +% 1;
         while j < end {
             if is(in module, j -% 1, in "[") || is(in module, j -% 1, in ",") {
                 let declared = name_at(in module, j);
-                if declared.as_slice().eq(in name) && at < declaration_end(in module, end) {
+                let within = match declaration_end(in module, end) {
+                    Option::Some(last) => at < last,
+                    Option::None => true,
+                };
+                if declared.as_slice().eq(in name) && within {
                     return true;
                 }
             }
             // A bound's own arguments declare nothing.
             if opens(in module, j) {
-                let inner = closing(in module, j);
-                if inner == NONE {
+                let Option::Some(inner) = closing(in module, j) else {
                     break;
-                }
+                };
                 j = inner;
             }
             j = j +% 1;
@@ -616,7 +669,7 @@ fn generic_parameter(in module: Module, at: u64, in name: Slice[u8]) -> bool {
 }
 
 // The struct or enum that the type written at token `at` of `module` names.
-fn written_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Decl {
+fn written_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Option[Decl] {
     let mut i = at;
     while is(in module, i, in "&")
         || is(in module, i, in "in")
@@ -630,114 +683,121 @@ fn written_type(inout project: Project, in module: Module, at: u64, depth: u64) 
         return self_type(inout project, in module, i, depth);
     }
     if !upper_at(in module, i) {
-        return no_decl();
+        return Option::None;
     }
     let name = name_at(in module, i);
     if generic_parameter(in module, i, in name.as_slice()) {
-        return no_decl();
+        return Option::None;
     }
     type_named(inout project, module.id, in name.as_slice(), depth)
 }
 
+// The word that makes a function a generator.
+const GENERATOR_WORD: Str = "gen";
+// In `gen fn name`, how many tokens before the name `gen` is written.
+const GEN_BEFORE_NAME: u64 = 2;
+
 // The token after `->` in the declaration of the function at `decl` of
-// `module`, or NONE.
-fn result_at(in module: Module, decl: u64) -> u64 {
+// `module`. A generator writes what it yields there, not what a call
+// of it returns.
+fn result_at(in module: Module, decl: u64) -> Option[u64] {
+    if decl >= GEN_BEFORE_NAME && is(in module, decl -% GEN_BEFORE_NAME, in GENERATOR_WORD) {
+        return Option::None;
+    }
     let mut at = decl +% 1;
     if is(in module, at, in "[") {
-        at = closing(in module, at) +% 1;
+        let close = closing(in module, at)?;
+        at = close +% 1;
     }
     if !is(in module, at, in "(") {
-        return NONE;
+        return Option::None;
     }
-    let close = closing(in module, at);
-    if close == NONE || !is(in module, close +% 1, in "->") {
-        return NONE;
+    let close = closing(in module, at)?;
+    if !is(in module, close +% 1, in "->") {
+        return Option::None;
     }
-    close +% 2
+    Option::Some(close +% 2)
 }
 
 // The type written after `->` in the declaration of the function at `decl`.
-fn return_type(inout project: Project, in decl: Decl, depth: u64) -> Decl {
-    if !found(in decl) {
-        return no_decl();
-    }
+fn return_type(inout project: Project, in decl: Decl, depth: u64) -> Option[Decl] {
     let module = open_module(in project, decl.module);
-    let at = result_at(in module, decl.token);
-    if at == NONE {
-        return no_decl();
-    }
+    let Option::Some(at) = result_at(in module, decl.token) else {
+        return Option::None;
+    };
     written_type(inout project, in module, at, depth)
 }
 
 // What the function at `decl` returns inside its `Option` or `Result`.
-fn wrapped_return_type(inout project: Project, in decl: Decl, depth: u64) -> Decl {
-    if !found(in decl) {
-        return no_decl();
-    }
+fn wrapped_return_type(inout project: Project, in decl: Decl, depth: u64) -> Option[Decl] {
     let module = open_module(in project, decl.module);
-    let at = result_at(in module, decl.token);
-    if at == NONE
-        || !(is(in module, at, in "Option") || is(in module, at, in "Result"))
+    let Option::Some(at) = result_at(in module, decl.token) else {
+        return Option::None;
+    };
+    if !(is(in module, at, in "Option") || is(in module, at, in "Result"))
         || !is(in module, at +% 1, in "[")
     {
-        return no_decl();
+        return Option::None;
     }
     written_type(inout project, in module, at +% 2, depth)
 }
 
 // The method `name` in an `impl` block of the module `id` for the type `owner`
-// names.
-fn method_in(in project: Project, id: u64, in owner: Slice[u8], in name: Slice[u8]) -> Decl {
+// names `owner_name`. With `foreign`, the type `owner` is declared elsewhere, and
+// the block's target must resolve to that declaration in `id`.
+fn method_in(
+    inout project: Project,
+    id: u64,
+    in owner: Decl,
+    in owner_name: Slice[u8],
+    foreign: bool,
+    in name: Slice[u8],
+) -> Option[Decl] {
     let module = open_module(in project, id);
     for i in 0..module.tokens.len() {
         if !is(in module, i, in "impl") {
             continue;
         }
-        let mut open: u64 = NONE;
-        let target = impl_target(in module, i, inout open);
-        if open == NONE {
+        let Option::Some(head) = impl_head(in module, i) else {
+            continue;
+        };
+        let written = name_at(in module, head.target);
+        let matches = if foreign {
+            match type_named(inout project, id, in written.as_slice(), 0) {
+                Option::Some(meant) => meant.module == owner.module && meant.token == owner.token,
+                Option::None => false,
+            }
+        } else {
+            written.as_slice().eq(in owner_name)
+        };
+        if !matches {
             continue;
         }
-        let written = name_at(in module, target);
-        if !written.as_slice().eq(in owner) {
+        let Option::Some(close) = closing(in module, head.open) else {
             continue;
-        }
-        let close = closing(in module, open);
-        if close == NONE {
-            continue;
-        }
-        for at in (open +% 1)..close {
+        };
+        for at in (head.open +% 1)..close {
             if is(in module, at, in "fn") {
                 let declared = name_at(in module, at +% 1);
                 if declared.as_slice().eq(in name) {
-                    return Decl { module: id, token: at +% 1 };
+                    return Option::Some(Decl { module: id, token: at +% 1 });
                 }
             }
         }
     }
-    no_decl()
+    Option::None
 }
 
 // The field of the struct, or the variant of the enum, declared at `owner`.
-fn declared_member(in project: Project, in owner: Decl, in name: Slice[u8]) -> Decl {
+fn declared_member(in project: Project, in owner: Decl, in name: Slice[u8]) -> Option[Decl] {
     let module = open_module(in project, owner.module);
-    let open = next_at_depth(in module, owner.token +% 1, in "{");
-    if open == NONE {
-        return no_decl();
-    }
-    let close = closing(in module, open);
-    if close == NONE {
-        return no_decl();
-    }
+    let open = next_at_depth(in module, owner.token +% 1, in "{")?;
+    let close = closing(in module, open)?;
     let field = is(in module, owner.token -% 1, in "struct");
     let mut at = open +% 1;
     while at < close {
         if opens(in module, at) {
-            let end = closing(in module, at);
-            if end == NONE {
-                return no_decl();
-            }
-            at = end;
+            at = closing(in module, at)?;
         } else {
             let declares = if field {
                 is(in module, at +% 1, in ":")
@@ -747,13 +807,13 @@ fn declared_member(in project: Project, in owner: Decl, in name: Slice[u8]) -> D
             if declares {
                 let declared = name_at(in module, at);
                 if declared.as_slice().eq(in name) {
-                    return Decl { module: owner.module, token: at };
+                    return Option::Some(Decl { module: owner.module, token: at });
                 }
             }
         }
         at = at +% 1;
     }
-    no_decl()
+    Option::None
 }
 
 // Whether the name at token `at` is called.
@@ -763,19 +823,36 @@ fn called(in module: Module, at: u64) -> bool {
 
 // The member `name` of the type declared at `owner`: a method first when it
 // is `called`, searched in the type's module and then in the document.
-fn member(in project: Project, in owner: Decl, in name: Slice[u8], is_called: bool) -> Decl {
-    if !found(in owner) {
-        return no_decl();
-    }
+fn member(
+    inout project: Project,
+    in owner: Decl,
+    in name: Slice[u8],
+    is_called: bool,
+) -> Option[Decl] {
     let module = open_module(in project, owner.module);
     let type_name = name_at(in module, owner.token);
     if is_called {
-        let own = method_in(in project, owner.module, in type_name.as_slice(), in name);
-        if found(in own) {
+        let own = method_in(
+            inout project,
+            owner.module,
+            in owner,
+            in type_name.as_slice(),
+            false,
+            in name,
+        );
+        if let Option::Some(_) = own {
             return own;
         }
-        let local = method_in(in project, 0, in type_name.as_slice(), in name);
-        if found(in local) {
+        let foreign = owner.module != 0;
+        let local = method_in(
+            inout project,
+            0,
+            in owner,
+            in type_name.as_slice(),
+            foreign,
+            in name,
+        );
+        if let Option::Some(_) = local {
             return local;
         }
     }
@@ -785,39 +862,45 @@ fn member(in project: Project, in owner: Decl, in name: Slice[u8], is_called: bo
 // The type of the binding in the pattern `Option::Some(x)` or `Result::Ok(x)`
 // whose `(` is at `open`: what the call it matches returns inside the wrapper,
 // for `let pattern = call(..)` and for the arms of `match call(..)`.
-fn unwrapped_type(inout project: Project, in document: Module, open: u64, depth: u64) -> Decl {
+fn unwrapped_type(
+    inout project: Project,
+    in document: Module,
+    open: u64,
+    depth: u64,
+) -> Option[Decl] {
     if !is(in document, open -% 1, in "Some") && !is(in document, open -% 1, in "Ok") {
-        return no_decl();
+        return Option::None;
     }
-    let after = closing(in document, open);
-    let last = if after != NONE && is(in document, after +% 1, in "=") {
-        let other = next_at_depth(in document, after +% 2, in "else");
-        let end = if other == NONE {
-            next_at_depth(in document, after +% 2, in ";")
-        } else {
-            other
-        };
-        if end == NONE {
-            return no_decl();
-        }
-        end -% 1
-    } else {
-        let arms = brace_around(in document, open -% 3);
-        if arms == NONE || arms == 0 {
-            return no_decl();
-        }
-        arms -% 1
+    let bound = match closing(in document, open) {
+        Option::Some(after) if is(in document, after +% 1, in "=") => Option::Some(after),
+        _ => Option::None,
+    };
+    let last = match bound {
+        Option::Some(after) => {
+            let end = match next_at_depth(in document, after +% 2, in "else") {
+                Option::Some(other) => other,
+                Option::None => next_at_depth(in document, after +% 2, in ";")?,
+            };
+            end -% 1
+        },
+        Option::None => {
+            let arms = brace_around(in document, open -% 3)?;
+            if arms == 0 {
+                return Option::None;
+            }
+            arms -% 1
+        },
     };
     if !is(in document, last, in ")") {
-        return no_decl();
+        return Option::None;
     }
-    let callee = called_function(inout project, in document, last, depth +% 1);
+    let callee = called_function(inout project, in document, last, depth +% 1)?;
     wrapped_return_type(inout project, in callee, depth +% 1)
 }
 
 // The type of the binding that the variant pattern around token `at` of
 // `module` declares: the payload at its place in `Enum::Variant(..)`.
-fn payload_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Decl {
+fn payload_type(inout project: Project, in module: Module, at: u64, depth: u64) -> Option[Decl] {
     let mut open = at;
     let mut place: u64 = 0;
     while open > 0 && !is(in module, open, in "(") {
@@ -828,38 +911,29 @@ fn payload_type(inout project: Project, in module: Module, at: u64, depth: u64) 
     }
     // `Enum :: Variant (`.
     if open < 3 || !is(in module, open -% 2, in COLON_COLON) {
-        return no_decl();
+        return Option::None;
     }
     let type_name = name_at(in module, open -% 3);
     if is(in module, open -% 3, in "Option") || is(in module, open -% 3, in "Result") {
         return unwrapped_type(inout project, in module, open, depth);
     }
-    let owner = type_named(inout project, module.id, in type_name.as_slice(), depth);
-    if !found(in owner) {
-        return no_decl();
-    }
+    let owner = type_named(inout project, module.id, in type_name.as_slice(), depth)?;
     let variant_name = name_at(in module, open -% 1);
-    let variant = declared_member(in project, in owner, in variant_name.as_slice());
-    if !found(in variant) {
-        return no_decl();
-    }
+    let variant = declared_member(in project, in owner, in variant_name.as_slice())?;
     let home = open_module(in project, variant.module);
     if !is(in home, variant.token +% 1, in "(") {
-        return no_decl();
+        return Option::None;
     }
     let mut payload = variant.token +% 2;
     for _ in 0..place {
-        payload = next_at_depth(in home, payload, in ",");
-        if payload == NONE {
-            return no_decl();
-        }
-        payload = payload +% 1;
+        let comma = next_at_depth(in home, payload, in ",")?;
+        payload = comma +% 1;
     }
     written_type(inout project, in home, payload, depth)
 }
 
-// The `(` around token `at`, or NONE.
-fn parenthesis_around(in module: Module, at: u64) -> u64 {
+// The `(` around token `at`.
+fn parenthesis_around(in module: Module, at: u64) -> Option[u64] {
     let mut depth: u64 = 0;
     let mut i = at;
     while i > 0 {
@@ -868,12 +942,16 @@ fn parenthesis_around(in module: Module, at: u64) -> u64 {
             depth = depth +% 1;
         } else if opens(in module, i) {
             if depth == 0 {
-                return if is(in module, i, in "(") { i } else { NONE };
+                return if is(in module, i, in "(") {
+                    Option::Some(i)
+                } else {
+                    Option::None
+                };
             }
             depth = depth -% 1;
         }
     }
-    NONE
+    Option::None
 }
 
 // Whether the name at token `i` is bound there: by `let` or `for`, as a
@@ -883,16 +961,22 @@ fn binds_at(in module: Module, i: u64) -> bool {
         return false;
     }
     let before = i -% 1;
-    if is(in module, before, in "let")
-        || (is(in module, before, in "mut") && before > 0 && is(in module, before -% 1, in "let"))
+    // In `let Point { .. }` and `let Some(x)` the name after `let` names a type
+    // or a variant.
+    let patterned = is(in module, i +% 1, in "{")
+        || is(in module, i +% 1, in "(")
+        || is(in module, i +% 1, in COLON_COLON);
+    let introduced = is(in module, before, in "let")
+        || (is(in module, before, in "mut") && before > 0 && is(in module, before -% 1, in "let"));
+    if (introduced && !patterned)
         || (is(in module, before, in "for") && is(in module, i +% 1, in "in"))
     {
         return true;
     }
-    let mut open = parenthesis_around(in module, i);
-    if open == NONE {
+    let Option::Some(innermost) = parenthesis_around(in module, i) else {
         return false;
-    }
+    };
+    let mut open = innermost;
     let after_opening = is(in module, before, in "(") || is(in module, before, in ",");
     if is(in module, i +% 1, in ":") {
         return after_opening
@@ -906,18 +990,17 @@ fn binds_at(in module: Module, i: u64) -> bool {
         return false;
     }
     loop {
-        let outer = parenthesis_around(in module, open);
-        if outer == NONE {
+        let Option::Some(outer) = parenthesis_around(in module, open) else {
             break;
-        }
+        };
         open = outer;
     }
     // A pattern is followed by `=`, `=>` or a guard.
-    let next = closing(in module, open) +% 1;
-    next != 0
-        && (is(in module, next, in "=")
-            || is(in module, next, in "=>")
-            || is(in module, next, in "if"))
+    let Option::Some(close) = closing(in module, open) else {
+        return false;
+    };
+    let next = close +% 1;
+    is(in module, next, in "=") || is(in module, next, in "=>") || is(in module, next, in "if")
 }
 
 // Where the construct whose block opens at `open` starts to bind: its `for`,
@@ -933,10 +1016,9 @@ fn construct_start(in module: Module, open: u64) -> u64 {
             break;
         }
         if closes(in module, i) {
-            let from = opening(in module, i);
-            if from == NONE {
+            let Option::Some(from) = opening(in module, i) else {
                 break;
-            }
+            };
             i = from;
         } else if opens(in module, i) {
             break;
@@ -952,10 +1034,9 @@ fn arm_start(in module: Module, arrow: u64) -> u64 {
     while i > 0 {
         i = i -% 1;
         if closes(in module, i) {
-            let from = opening(in module, i);
-            if from == NONE {
+            let Option::Some(from) = opening(in module, i) else {
                 break;
-            }
+            };
             i = from;
         } else if opens(in module, i) || is(in module, i, in ",") {
             return i +% 1;
@@ -967,9 +1048,9 @@ fn arm_start(in module: Module, arrow: u64) -> u64 {
 // The token where the name at token `at` of the document is bound: the nearest
 // binding before it that no closed block or earlier match arm hides, up to the
 // enclosing function.
-fn local_binding(in document: Module, at: u64) -> u64 {
+fn local_binding(in document: Module, at: u64) -> Option[u64] {
     if binds_at(in document, at) {
-        return at;
+        return Option::Some(at);
     }
     let name = name_at(in document, at);
     let mut i = at;
@@ -980,10 +1061,7 @@ fn local_binding(in document: Module, at: u64) -> u64 {
     while i > 0 {
         i = i -% 1;
         if is(in document, i, in "}") {
-            let open = opening(in document, i);
-            if open == NONE {
-                return NONE;
-            }
+            let open = opening(in document, i)?;
             i = construct_start(in document, open);
             past_arm = true;
         } else if is(in document, i, in ")") || is(in document, i, in "]") {
@@ -998,16 +1076,17 @@ fn local_binding(in document: Module, at: u64) -> u64 {
             past_arm = true;
         } else if is(in document, i, in "=>") && depth == 0 && past_arm {
             i = arm_start(in document, i);
-        } else if is(in document, i, in "fn") {
-            return NONE;
+        } else if is(in document, i, in "fn") && !is(in document, i +% 1, in "(") {
+            // `fn(..)` writes a type; `fn name` starts the enclosing function.
+            return Option::None;
         } else if word_at(in document, i) {
             let other = name_at(in document, i);
             if other.as_slice().eq(in name.as_slice()) && binds_at(in document, i) {
-                return i;
+                return Option::Some(i);
             }
         }
     }
-    NONE
+    Option::None
 }
 
 // Whether a `(` after token `i` opens the arguments of a call.
@@ -1025,63 +1104,76 @@ fn takes_arguments(in module: Module, i: u64) -> bool {
 }
 
 // The function or method whose call the `)` at token `last` closes.
-fn called_function(inout project: Project, in document: Module, last: u64, depth: u64) -> Decl {
-    let open = opening(in document, last);
-    if depth > MAX_DEPTH || open == NONE || open == 0 {
-        return no_decl();
+fn called_function(
+    inout project: Project,
+    in document: Module,
+    last: u64,
+    depth: u64,
+) -> Option[Decl] {
+    let open = opening(in document, last)?;
+    if depth > MAX_DEPTH || open == 0 {
+        return Option::None;
     }
     let mut callee = open -% 1;
     // `name[T](..)`.
     if is(in document, callee, in "]") {
-        let list = opening(in document, callee);
-        if list == NONE || list == 0 {
-            return no_decl();
+        let list = opening(in document, callee)?;
+        if list == 0 {
+            return Option::None;
         }
         callee = list -% 1;
     }
     if !word_at(in document, callee) {
-        return no_decl();
+        return Option::None;
     }
     let name = name_at(in document, callee);
     if callee >= 2 && is(in document, callee -% 1, in ".") {
-        let owner = expression_type(inout project, in document, callee -% 2, depth +% 1);
-        return member(in project, in owner, in name.as_slice(), true);
+        let owner = expression_type(inout project, in document, callee -% 2, depth +% 1)?;
+        return member(inout project, in owner, in name.as_slice(), true);
     }
     if callee >= 2 && is(in document, callee -% 1, in COLON_COLON) {
         let type_name = name_at(in document, callee -% 2);
-        let owner = type_named(inout project, 0, in type_name.as_slice(), depth);
-        return member(in project, in owner, in name.as_slice(), true);
+        let owner = type_named(inout project, 0, in type_name.as_slice(), depth)?;
+        return member(inout project, in owner, in name.as_slice(), true);
+    }
+    // A parameter or local of that name is what is called, and what it returns
+    // is not followed.
+    if let Option::Some(_) = local_binding(in document, callee) {
+        return Option::None;
     }
     item(inout project, 0, in name.as_slice(), depth)
 }
 
 // The struct or enum that is the type of the expression ending at token `last`
-fn expression_type(inout project: Project, in document: Module, last: u64, depth: u64) -> Decl {
+fn expression_type(
+    inout project: Project,
+    in document: Module,
+    last: u64,
+    depth: u64,
+) -> Option[Decl] {
     if depth > MAX_DEPTH || last >= document.tokens.len() {
-        return no_decl();
+        return Option::None;
     }
-    let before = if last == 0 { NONE } else { last -% 1 };
     if is(in document, last, in "?") && last > 0 && is(in document, last -% 1, in ")") {
-        let callee = called_function(inout project, in document, last -% 1, depth);
+        let callee = called_function(inout project, in document, last -% 1, depth)?;
         return wrapped_return_type(inout project, in callee, depth +% 1);
     }
     if is(in document, last, in ")") {
-        let callee = called_function(inout project, in document, last, depth);
-        if found(in callee) {
+        if let Option::Some(callee) = called_function(inout project, in document, last, depth) {
             return return_type(inout project, in callee, depth +% 1);
         }
         // Parentheses, unless they hold the arguments of a call.
-        let open = opening(in document, last);
-        if open == NONE || (open > 0 && takes_arguments(in document, open -% 1)) {
-            return no_decl();
+        let open = opening(in document, last)?;
+        if open > 0 && takes_arguments(in document, open -% 1) {
+            return Option::None;
         }
         return expression_type(inout project, in document, last -% 1, depth +% 1);
     }
     if is(in document, last, in "}") {
         // A struct literal `Type { .. }`.
-        let open = opening(in document, last);
-        if open == NONE || open == 0 || !upper_at(in document, open -% 1) {
-            return no_decl();
+        let open = opening(in document, last)?;
+        if open == 0 || !upper_at(in document, open -% 1) {
+            return Option::None;
         }
         let name = name_at(in document, open -% 1);
         return type_named(inout project, 0, in name.as_slice(), depth);
@@ -1090,89 +1182,80 @@ fn expression_type(inout project: Project, in document: Module, last: u64, depth
         return self_type(inout project, in document, last, depth);
     }
     if !word_at(in document, last) {
-        return no_decl();
+        return Option::None;
     }
     let name = name_at(in document, last);
-    if before != NONE && is(in document, before, in ".") {
+    if last > 0 && is(in document, last -% 1, in ".") {
         // A field has the type its struct writes.
-        if before == 0 {
-            return no_decl();
+        if last == 1 {
+            return Option::None;
         }
-        let owner = expression_type(inout project, in document, before -% 1, depth +% 1);
-        let field = member(in project, in owner, in name.as_slice(), false);
-        if !found(in field) {
-            return no_decl();
-        }
+        let owner = expression_type(inout project, in document, last -% 2, depth +% 1)?;
+        let field = member(inout project, in owner, in name.as_slice(), false)?;
         let home = open_module(in project, field.module);
         return written_type(inout project, in home, field.token +% 2, depth);
     }
-    if before != NONE && is(in document, before, in COLON_COLON) {
+    if last > 0 && is(in document, last -% 1, in COLON_COLON) {
         // A variant without a payload.
-        if before == 0 {
-            return no_decl();
+        if last == 1 {
+            return Option::None;
         }
-        let type_name = name_at(in document, before -% 1);
+        let type_name = name_at(in document, last -% 2);
         return type_named(inout project, 0, in type_name.as_slice(), depth);
     }
     // A binding: the type it is written with, or that of its initializer.
-    let binding = local_binding(in document, last);
-    if binding == NONE {
-        return no_decl();
-    }
+    let binding = local_binding(in document, last)?;
     if is(in document, binding +% 1, in ":") {
         return written_type(inout project, in document, binding +% 2, depth);
     }
     if is(in document, binding +% 1, in "=") {
-        let end = next_at_depth(in document, binding +% 2, in ";");
-        if end == NONE {
-            return no_decl();
-        }
+        let end = next_at_depth(in document, binding +% 2, in ";")?;
         return expression_type(inout project, in document, end -% 1, depth +% 1);
     }
     payload_type(inout project, in document, binding, depth)
 }
 
 // The declaration that the token `at` of the document refers to.
-fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
+fn resolve(inout project: Project, in document: Module, at: u64) -> Option[Decl] {
     let name = name_at(in document, at);
-    let start = start_of(in document, at);
-    let before = if at == 0 { NONE } else { at -% 1 };
+    let start = start_of(in document, at)?;
     let declaration = use_holding(
         in document.text.as_slice(),
         in document.tokens.as_slice(),
         start,
     );
-    if declaration != NONE {
+    if let Option::Some(declaration) = declaration {
         let none = ChunkSeq::new[u8]();
         let Option::Some(path) = use_path_of(
             in document.text.as_slice(),
             in document.tokens.as_slice(),
             declaration,
-            at,
+            Option::Some(at),
             in none.as_slice(),
         ) else {
-            return no_decl();
+            return Option::None;
         };
         let count = path.segments.len();
         if count == 0 {
-            return no_decl();
+            return Option::None;
         }
-        let target = imported_module(inout project, in document, in path, count -% 1);
-        let original = name_at(in document, path.segments.try_get(count -% 1).unwrap_or(NONE));
+        let target = imported_module(inout project, in document, in path, count -% 1)?;
+        let last = path.segments.try_get(count -% 1)?;
+        let original = name_at(in document, last);
         return item(inout project, target, in original.as_slice(), 0);
     }
-    if before != NONE && before > 0 && is(in document, before, in ".") {
-        let owner = expression_type(inout project, in document, before -% 1, 0);
-        return member(in project, in owner, in name.as_slice(), called(in document, at));
+    if at > 1 && is(in document, at -% 1, in ".") {
+        let owner = expression_type(inout project, in document, at -% 2, 0)?;
+        return member(inout project, in owner, in name.as_slice(), called(in document, at));
     }
-    if before != NONE && before > 0 && is(in document, before, in COLON_COLON) {
-        let qualifier = name_at(in document, before -% 1);
-        if upper_at(in document, before -% 1) {
+    if at > 1 && is(in document, at -% 1, in COLON_COLON) {
+        let qualifier = name_at(in document, at -% 2);
+        if upper_at(in document, at -% 2) {
             if generic_parameter(in document, at, in qualifier.as_slice()) {
-                return no_decl();
+                return Option::None;
             }
-            let owner = type_named(inout project, 0, in qualifier.as_slice(), 0);
-            return member(in project, in owner, in name.as_slice(), true);
+            let owner = type_named(inout project, 0, in qualifier.as_slice(), 0)?;
+            return member(inout project, in owner, in name.as_slice(), true);
         }
         // A module brought in by a `use`.
         let Option::Some(path) = bound_path(
@@ -1180,62 +1263,57 @@ fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
             in document.tokens.as_slice(),
             in qualifier.as_slice(),
         ) else {
-            return no_decl();
+            return Option::None;
         };
-        let target = imported_module(inout project, in document, in path, path.segments.len());
+        let target = imported_module(inout project, in document, in path, path.segments.len())?;
         return item(inout project, target, in name.as_slice(), 0);
     }
     // A declaration's own name.
-    if before != NONE && declaring_word(in document, before) {
-        return Decl { module: 0, token: at };
+    if at > 0 && declaring_word(in document, at -% 1) {
+        return Option::Some(Decl { module: 0, token: at });
     }
     // A field of a struct literal or pattern, `Type { name: .. }`.
     if is(in document, at +% 1, in ":") {
-        let open = brace_around(in document, at);
-        if open != NONE && open > 0 && upper_at(in document, open -% 1) {
-            let type_name = name_at(in document, open -% 1);
-            let owner = type_named(inout project, 0, in type_name.as_slice(), 0);
-            if found(in owner) {
-                return member(in project, in owner, in name.as_slice(), false);
+        if let Option::Some(open) = brace_around(in document, at) {
+            if open > 0 && upper_at(in document, open -% 1) {
+                let type_name = name_at(in document, open -% 1);
+                if let Option::Some(owner) = type_named(
+                    inout project,
+                    0,
+                    in type_name.as_slice(),
+                    0,
+                ) {
+                    return member(inout project, in owner, in name.as_slice(), false);
+                }
             }
         }
     }
-    let local = local_binding(in document, at);
-    if local != NONE {
-        return Decl { module: 0, token: local };
+    if let Option::Some(local) = local_binding(in document, at) {
+        return Option::Some(Decl { module: 0, token: local });
     }
     if generic_parameter(in document, at, in name.as_slice()) {
-        return no_decl();
+        return Option::None;
     }
     item(inout project, 0, in name.as_slice(), 0)
 }
 
-// The token of the document that holds `position`, or NONE.
-fn token_holding(in document: Module, position: Position) -> u64 {
-    let Option::Some(text) = String::from_utf8(in document.text.as_slice()) else {
-        return NONE;
-    };
-    let Option::Some(lines) = lines_of(in text.as_str()) else {
-        return NONE;
-    };
-    let Option::Some(offset) = offset_of(in text.as_str(), in lines, position) else {
-        return NONE;
-    };
+// The token of the document that holds `position`.
+fn token_holding(in document: Module, position: Position) -> Option[u64] {
+    let text = String::from_utf8(in document.text.as_slice())?;
+    let lines = lines_of(in text.as_str())?;
+    let offset = offset_of(in text.as_str(), in lines, position)?;
     for i in 0..document.tokens.len() {
         if let Option::Some(span) = document.tokens.try_get(i) {
             if offset >= span.start && offset < span.end {
-                return i;
+                return Option::Some(i);
             }
         }
     }
-    NONE
+    Option::None
 }
 
-// Writes the location of `decl` to `result`: false for no declaration.
+// Writes the location of `decl` to `result`: false when it has none.
 fn put_declaration(in project: Project, in decl: Decl, inout result: ChunkSeq[u8]) -> bool {
-    if !found(in decl) {
-        return false;
-    }
     let home = open_module(in project, decl.module);
     let Option::Some(text) = String::from_utf8(in home.text.as_slice()) else {
         return false;
@@ -1257,7 +1335,7 @@ fn put_declaration(in project: Project, in decl: Decl, inout result: ChunkSeq[u8
 
 // The location of the declaration that the name at `position` of the document
 // refers to, written to `result`: PROJECT_FOUND; PROJECT_NEEDS when a module
-// has to be loaded first; PROJECT_NONE when the sources do not tell.
+// has to be loaded first; PROJECT_UNTOLD when the sources do not tell.
 pub fn project_definition(
     inout project: Project,
     position: Position,
@@ -1265,18 +1343,204 @@ pub fn project_definition(
 ) -> u64 {
     project.needs = false;
     let document = open_module(in project, 0);
-    let cursor = token_holding(in document, position);
-    if cursor == NONE || !word_at(in document, cursor) {
-        return PROJECT_NONE;
+    let Option::Some(cursor) = token_holding(in document, position) else {
+        return PROJECT_UNTOLD;
+    };
+    if !word_at(in document, cursor) {
+        return PROJECT_UNTOLD;
     }
     let decl = resolve(inout project, in document, cursor);
     if project.needs {
         return PROJECT_NEEDS;
     }
+    let Option::Some(decl) = decl else {
+        return PROJECT_UNTOLD;
+    };
     if put_declaration(in project, in decl, inout result) {
         PROJECT_FOUND
     } else {
-        PROJECT_NONE
+        PROJECT_UNTOLD
+    }
+}
+
+// Where the declaration named by token `name` of `module`, at byte `at`, begins:
+// past the `{`, `}`, `;` or `,` before it on its line, or at the line's
+// indentation.
+fn header_start(in module: Module, name: u64, at: u64) -> u64 {
+    let text = module.text.as_slice();
+    let mut from = at;
+    while from > 0 && text.try_get(from -% 1) != Option::Some(LINE_FEED) {
+        from = from -% 1;
+    }
+    while text.try_get(from) == Option::Some(BLANK)
+        || text.try_get(from) == Option::Some(TAB_BYTE)
+    {
+        from = from +% 1;
+    }
+    let mut i = name;
+    while i > 0 && start_of(in module, i -% 1).unwrap_or(from) >= from {
+        let before = i -% 1;
+        if is(in module, before, in "{")
+            || is(in module, before, in "}")
+            || is(in module, before, in ";")
+            || is(in module, before, in ",")
+        {
+            return start_of(in module, i).unwrap_or(from);
+        }
+        i = before;
+    }
+    from
+}
+
+// Whether a type is written at the `{` at byte `at`: it follows `->` or `:`.
+fn writes_type(in text: Slice[u8], at: u64) -> bool {
+    let mut i = at;
+    while i > 0 && text.try_get(i -% 1).unwrap_or(0) <= BLANK {
+        i = i -% 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let last = text.try_get(i -% 1).unwrap_or(0);
+    last == TYPE_COLON
+        || (last == GREATER
+            && i >= ARROW_BYTES
+            && text.try_get(i -% ARROW_BYTES) == Option::Some(HYPHEN))
+}
+
+// The byte of the `}` that closes the `{` at byte `open`, or the last byte.
+fn curly_end(in text: Slice[u8], open: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = open;
+    while i < text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == OPEN_CURLY {
+            depth = depth +% 1;
+        } else if c == CLOSE_CURLY {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i +% 1;
+    }
+    i
+}
+
+// Whether a header goes on past the line end at byte `at`: the next code is
+// `->` or starts a clause.
+fn goes_on(in text: Slice[u8], at: u64) -> bool {
+    let mut i = at;
+    while i < text.len() && text.try_get(i).unwrap_or(0) <= BLANK {
+        i = i +% 1;
+    }
+    if text.try_get(i) == Option::Some(HYPHEN) {
+        return text.try_get(i +% 1) == Option::Some(GREATER);
+    }
+    let mut end = i;
+    while end < text.len() && ident_byte(text.try_get(end).unwrap_or(0)) {
+        end = end +% 1;
+    }
+    let word = text[i..end];
+    word.eq(in EFFECTS_CLAUSE.as_bytes())
+        || word.eq(in WHERE_CLAUSE.as_bytes())
+        || word.eq(in ENSURES_CLAUSE.as_bytes())
+        || word.eq(in DECREASES_CLAUSE.as_bytes())
+}
+
+// Where the declaration's header from `from` ends, `name_end` being past its
+// name: before a body, an initializer, a comment or the next member, and
+// never inside brackets. The braces of a refinement type, after `->` or `:`,
+// belong to the header.
+fn header_end(in text: Slice[u8], from: u64, name_end: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = from;
+    while i < text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        let next = text.try_get(i +% 1).unwrap_or(0);
+        if c == OPEN_PAREN || c == OPEN_SQUARE {
+            depth = depth +% 1;
+        } else if c == CLOSE_PAREN || c == CLOSE_SQUARE {
+            if depth == 0 {
+                break;
+            }
+            depth = depth -% 1;
+        } else if c == OPEN_CURLY && depth == 0 && i >= name_end && writes_type(in text, i) {
+            i = curly_end(in text, i);
+        } else if depth == 0 && i >= name_end {
+            let before = if i == 0 {
+                0
+            } else {
+                text.try_get(i -% 1).unwrap_or(0)
+            };
+            let assigns = c == EQUALS
+                && next != EQUALS
+                && next != GREATER
+                && before != EQUALS
+                && before != GREATER
+                && before != LESS
+                && before != BANG;
+            let comment = c == SOLIDUS && next == SOLIDUS;
+            if assigns
+                || comment
+                || c == OPEN_CURLY
+                || c == STATEMENT_END
+                || c == MEMBER_END
+                || (c == LINE_FEED && !goes_on(in text, i))
+            {
+                break;
+            }
+        }
+        i = i +% 1;
+    }
+    while i > from && text.try_get(i -% 1).unwrap_or(0) <= BLANK {
+        i = i -% 1;
+    }
+    i
+}
+
+// The hover of `decl`: the header of its declaration.
+fn put_hover(in project: Project, in decl: Decl, inout result: ChunkSeq[u8]) -> bool {
+    let home = open_module(in project, decl.module);
+    let Option::Some(span) = home.tokens.try_get(decl.token) else {
+        return false;
+    };
+    let text = home.text.as_slice();
+    let from = header_start(in home, decl.token, span.start);
+    let to = header_end(in text, from, span.end);
+    result.truncate(0);
+    put(inout result, in HOVER_HEAD);
+    put_string(inout result, in text[from..to]);
+    put(inout result, in HOVER_TAIL);
+    true
+}
+
+// The hover of the declaration that the name at `position` of the document
+// refers to, written to `result`, with the statuses of `project_definition`.
+pub fn project_hover(
+    inout project: Project,
+    position: Position,
+    inout result: ChunkSeq[u8],
+) -> u64 {
+    project.needs = false;
+    let document = open_module(in project, 0);
+    let Option::Some(cursor) = token_holding(in document, position) else {
+        return PROJECT_UNTOLD;
+    };
+    if !word_at(in document, cursor) {
+        return PROJECT_UNTOLD;
+    }
+    let decl = resolve(inout project, in document, cursor);
+    if project.needs {
+        return PROJECT_NEEDS;
+    }
+    let Option::Some(decl) = decl else {
+        return PROJECT_UNTOLD;
+    };
+    if put_hover(in project, in decl, inout result) {
+        PROJECT_FOUND
+    } else {
+        PROJECT_UNTOLD
     }
 }
 
@@ -1292,20 +1556,22 @@ pub fn project_declaration(
 ) -> u64 {
     project.needs = false;
     let document = open_module(in project, 0);
-    let cursor = token_holding(in document, position);
-    if cursor == NONE || !word_at(in document, cursor) {
-        return PROJECT_NONE;
+    let Option::Some(cursor) = token_holding(in document, position) else {
+        return PROJECT_UNTOLD;
+    };
+    if !word_at(in document, cursor) {
+        return PROJECT_UNTOLD;
     }
     let decl = resolve(inout project, in document, cursor);
     if project.needs {
         return PROJECT_NEEDS;
     }
-    if !found(in decl) {
-        return PROJECT_NONE;
-    }
+    let Option::Some(decl) = decl else {
+        return PROJECT_UNTOLD;
+    };
     let home = open_module(in project, decl.module);
     let Option::Some(span) = home.tokens.try_get(decl.token) else {
-        return PROJECT_NONE;
+        return PROJECT_UNTOLD;
     };
     let held_uri = held(in project, in project.uris.as_slice(), decl.module);
     uri.truncate(0);
@@ -1327,12 +1593,20 @@ pub fn typed_member_definition(
 ) -> bool {
     let mut project = project_new(in uri, in "".as_bytes(), in text);
     let document = open_module(in project, 0);
-    let cursor = token_holding(in document, position);
-    if cursor == NONE {
+    let Option::Some(cursor) = token_holding(in document, position) else {
         return false;
-    }
-    let owner = type_named(inout project, 0, in type_name, 0);
+    };
+    let Option::Some(owner) = type_named(inout project, 0, in type_name, 0) else {
+        return false;
+    };
     let name = name_at(in document, cursor);
-    let decl = member(in project, in owner, in name.as_slice(), called(in document, cursor));
+    let Option::Some(decl) = member(
+        inout project,
+        in owner,
+        in name.as_slice(),
+        called(in document, cursor),
+    ) else {
+        return false;
+    };
     put_declaration(in project, in decl, inout result)
 }

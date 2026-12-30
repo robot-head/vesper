@@ -11,16 +11,16 @@ use @vesper/stage2::linear::{LinearCode, check_owned_records, write_linear_fault
 use @vesper/check-data::util::push_decimal;
 use self::abi::owned_record_names;
 use self::layout_types::materialize_layout_types;
-use self::native::{NativeTarget, compile_object};
+use self::native::{NativeTarget, compile_linkable};
 use self::region::RegionShortfall;
 
 /// Exit codes, as `main` reports them (`code * EXIT_SCALE + value`, as
 /// Stage 2's own `main` does).
-const MISSING_ARGUMENTS: u64 = 10;
-const MISSING_PACKAGE: u64 = 11;
-const MISSING_OUTPUT: u64 = 12;
+const EXIT_MISSING_ARGUMENTS: u64 = 10;
+const EXIT_MISSING_PACKAGE: u64 = 11;
+const EXIT_MISSING_OUTPUT: u64 = 12;
 const OUTPUT_WRITE_FAILED: u64 = 4;
-const NATIVE_UNSUPPORTED: u64 = 7;
+pub const NATIVE_UNSUPPORTED: u64 = 7;
 const TYPECHECK_FAILED: u64 = 2;
 const SHARED_REFUSAL: Str = "a native build with a `region` block does not support `Shared`";
 const SHORT_REGION_PREFIX: Str = "a `region` block declared with ";
@@ -122,6 +122,21 @@ pub fn entry_object(
     target_format: u8,
     inout bytes: ChunkSeq[u8],
 ) -> (u64, u64) eff [Ffi[StdFs]] {
+    let mut runtime = false;
+    entry_linkable(in root_dir, in output, in entry_name, target_format, inout bytes, inout runtime)
+}
+
+/// Return the target's sequence runtime requirement alongside the object
+/// so the executable linker needs no object-file parsing or symbol guesses.
+pub fn entry_linkable(
+    in root_dir: Str,
+    in output: Str,
+    in entry_name: Str,
+    target_format: u8,
+    inout bytes: ChunkSeq[u8],
+    inout sequence_runtime: bool,
+) -> (u64, u64) eff [Ffi[StdFs]] {
+    sequence_runtime = false;
     bytes.clear();
     // Use the caller's buffer for diagnostics until object emission.
     let mut entry: u32 = 0;
@@ -159,12 +174,13 @@ pub fn entry_object(
     write_stage(false, in output, in "native_backend", inout bytes);
     let mut shared_refused = false;
     let mut shortfall = RegionShortfall { needed: 0, capacity: 0 };
-    bytes = compile_object(
+    bytes = compile_linkable(
         inout low,
         entry,
         in entry_name.as_bytes(),
         target_format,
         inout shared_refused,
+        inout sequence_runtime,
         inout shortfall,
     );
     if shared_refused {
@@ -190,23 +206,23 @@ pub fn entry_object(
 /// The entry defaults to `main` and the target defaults to x86-64 Linux.
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
     if arg_count() < MIN_ARGUMENTS {
-        return MISSING_ARGUMENTS;
+        return EXIT_MISSING_ARGUMENTS;
     }
     guard let Option::Some(root_dir) = arg(PACKAGE_ARGUMENT) else {
-        return MISSING_PACKAGE;
+        return EXIT_MISSING_PACKAGE;
     };
     guard let Option::Some(output) = arg(OUTPUT_ARGUMENT) else {
-        return MISSING_OUTPUT;
+        return EXIT_MISSING_OUTPUT;
     };
     let mut entries = arg_count();
     let mut target_format = NativeTarget::X86Elf;
     if entries >= (MIN_ARGUMENTS +% TARGET_ARGUMENTS) {
         let flag_at = entries -% TARGET_ARGUMENTS;
         guard let Option::Some(flag) = arg(flag_at) else {
-            return MISSING_ARGUMENTS;
+            return EXIT_MISSING_ARGUMENTS;
         };
         guard let Option::Some(target) = arg(flag_at +% 1) else {
-            return MISSING_ARGUMENTS;
+            return EXIT_MISSING_ARGUMENTS;
         };
         let format = hosted_target(in target.as_bytes());
         if flag_at > (ENTRY_ARGUMENT +% 1)
@@ -219,7 +235,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
                 in "expected --target x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-apple-darwin, aarch64-apple-darwin, or x86_64-pc-windows-msvc"
                     .as_bytes(),
             );
-            return MISSING_ARGUMENTS;
+            return EXIT_MISSING_ARGUMENTS;
         }
         target_format = format.unwrap_or(target_format);
         entries = flag_at;

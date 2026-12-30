@@ -176,6 +176,9 @@ pub copy struct Dev {
     pub api_version: u64,
     pub device_type: u64,
     pub max_invocations: u64,
+    pub max_group_x: u64,
+    pub max_group_y: u64,
+    pub max_group_z: u64,
     pub max_range: u64,
     // The loader (a `dlopen` handle).
     library: u64,
@@ -896,6 +899,7 @@ enum OverLimit: _ {
     Bindings = 2,
     Immediates = 3,
     Groups = 4,
+    Workgroup = 33,
 }
 
 // `Kind::NotSupported` details.
@@ -936,6 +940,9 @@ enum Properties2: _ {
     DeviceName = 36,
     MaxStorageBufferRange = 340,
     MaxComputeWorkGroupInvocations = 544,
+    MaxComputeWorkGroupSizeX = 548,
+    MaxComputeWorkGroupSizeY = 552,
+    MaxComputeWorkGroupSizeZ = 556,
     Bytes = 840,
 }
 
@@ -1627,6 +1634,9 @@ fn open_on(library: u64, instance: u64, in wanted: Str, profile: u32) -> Dev
                             in p,
                             Properties2::MaxComputeWorkGroupInvocations,
                         )),
+                        max_group_x: widen_u64(get32(in p, Properties2::MaxComputeWorkGroupSizeX)),
+                        max_group_y: widen_u64(get32(in p, Properties2::MaxComputeWorkGroupSizeY)),
+                        max_group_z: widen_u64(get32(in p, Properties2::MaxComputeWorkGroupSizeZ)),
                         max_range: widen_u64(get32(in p, Properties2::MaxStorageBufferRange)),
                         library,
                     });
@@ -2032,6 +2042,8 @@ enum Spv: _ {
     Magic = 119734787,
     MaxBound = 4194304,
     EntryPoint = 15,
+    ExecutionMode = 16,
+    LocalSize = 17,
     TypeInt = 21,
     TypeFloat = 22,
     TypeVector = 23,
@@ -2062,18 +2074,44 @@ const SPIRV_WORD_BYTES: u64 = 4;
 const SPIRV_WORD_COUNT_SHIFT: u32 = 16;
 const SPIRV_OPCODE_MASK: u32 = 0xffff;
 const SPIRV_VARIABLE_MIN_WORDS: u64 = 4;
-const UNSET: u32 = 4294967295;
 
-// A kernel module's binding interface: how many storage buffers it binds
-// (all in set 0 at 0..n) and the size of its immediate block.
+// The fewest words of an `OpEntryPoint` instruction, and the place of each
+// operand in it.
+const ENTRY_POINT_WORDS: u64 = 4;
+const ENTRY_POINT_MODEL: u64 = 1;
+const ENTRY_POINT_ID: u64 = 2;
+const ENTRY_POINT_NAME: u64 = 3;
+
+// The words of an `OpExecutionMode ... LocalSize x y z` instruction, and the
+// place of each operand in it.
+const LOCAL_SIZE_WORDS: u64 = 6;
+const LOCAL_SIZE_ENTRY: u64 = 1;
+const LOCAL_SIZE_MODE: u64 = 2;
+const LOCAL_SIZE_X: u64 = 3;
+const LOCAL_SIZE_Y: u64 = 4;
+const LOCAL_SIZE_Z: u64 = 5;
+
+// A kernel module's interface: how many storage buffers it binds (all in set
+// 0 at 0..n), the size of its immediate block, and the entry's workgroup size
+// (zeros when the module declares no literal one).
 pub copy struct SpirvInterface {
     pub bindings: u64,
     pub immediate_bytes: u64,
+    pub group_x: u64,
+    pub group_y: u64,
+    pub group_z: u64,
 }
 
 fn id_table(bound: u64, v: u32) -> ChunkSeq[u32] {
     let mut t: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](bound);
     t.resize(bound, v);
+    t
+}
+
+// A word for each id that no instruction has given one yet.
+fn id_words(bound: u64) -> ChunkSeq[Option[u32]] {
+    let mut t: ChunkSeq[Option[u32]] = ChunkSeq::with_capacity[Option[u32]](bound);
+    t.resize(bound, Option::None);
     t
 }
 
@@ -2122,18 +2160,18 @@ fn struct_bytes(
         if size == 0 {
             return 0;
         }
-        let mut offset: u64 = widen_u64(UNSET);
+        let mut found: Option[u64] = Option::None;
         for i in 0..offsets.len() {
             let w = offsets[i];
             if widen_u64(word_at(in spirv, w + 1)) == ty
                 && widen_u64(word_at(in spirv, w + 2)) == m
             {
-                offset = widen_u64(word_at(in spirv, w + 4));
+                found = Option::Some(widen_u64(word_at(in spirv, w + 4)));
             }
         }
-        if offset == widen_u64(UNSET) {
+        let Option::Some(offset) = found else {
             return 0;
-        }
+        };
         if offset + size > end {
             end = offset + size;
         }
@@ -2186,14 +2224,18 @@ fn reflect(
     }
     let words = len / SPIRV_WORD_BYTES;
     let name = entry.as_bytes();
-    let mut pointee = id_table(bound, UNSET);
+    let mut pointee = id_words(bound);
     let mut sizes = id_table(bound, 0);
     let mut is_struct = id_table(bound, 0);
     let mut image_types = id_table(bound, 0);
-    let mut set_of = id_table(bound, UNSET);
-    let mut binding_of = id_table(bound, UNSET);
+    let mut set_of = id_words(bound);
+    let mut binding_of = id_words(bound);
     let mut offsets: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut found = false;
+    let mut entry_id: Option[u32] = Option::None;
+    let mut group_x: u64 = 0;
+    let mut group_y: u64 = 0;
+    let mut group_z: u64 = 0;
     let mut at = SpirvHeader::Words;
     loop {
         if at >= words {
@@ -2205,12 +2247,21 @@ fn reflect(
         if count == 0 || count > words - at {
             return raise(Kind::Shader, BadSpirv::Malformed, 0);
         }
-        if op == Spv::EntryPoint && count >= 4 {
-            if word_at(in spirv, at + 1) == Spv::GlCompute
-                && names(in spirv, at + 3, at + count, in name)
+        if op == Spv::EntryPoint && count >= ENTRY_POINT_WORDS {
+            if word_at(in spirv, at + ENTRY_POINT_MODEL) == Spv::GlCompute
+                && names(in spirv, at + ENTRY_POINT_NAME, at + count, in name)
             {
                 found = true;
+                entry_id = Option::Some(word_at(in spirv, at + ENTRY_POINT_ID));
             }
+        } else if op == Spv::ExecutionMode
+            && count >= LOCAL_SIZE_WORDS
+            && entry_id == Option::Some(word_at(in spirv, at + LOCAL_SIZE_ENTRY))
+            && word_at(in spirv, at + LOCAL_SIZE_MODE) == Spv::LocalSize
+        {
+            group_x = widen_u64(word_at(in spirv, at + LOCAL_SIZE_X));
+            group_y = widen_u64(word_at(in spirv, at + LOCAL_SIZE_Y));
+            group_z = widen_u64(word_at(in spirv, at + LOCAL_SIZE_Z));
         } else if (op == Spv::TypeInt || op == Spv::TypeFloat) && count >= 3 {
             sizes.set(id_at(in spirv, at + 1, bound), word_at(in spirv, at + 2) / 8);
         } else if op == Spv::TypeVector && count >= 4 {
@@ -2249,14 +2300,15 @@ fn reflect(
                 sizes.set(id, narrow_u32(bytes));
             }
         } else if op == Spv::TypePointer && count >= 4 {
-            pointee.set(id_at(in spirv, at + 1, bound), narrow_u32(id_at(in spirv, at + 3, bound)));
+            let target = narrow_u32(id_at(in spirv, at + 3, bound));
+            pointee.set(id_at(in spirv, at + 1, bound), Option::Some(target));
         } else if op == Spv::Decorate && count >= 4 {
             let id = id_at(in spirv, at + 1, bound);
             let decoration = word_at(in spirv, at + 2);
             if decoration == Spv::Binding {
-                binding_of.set(id, word_at(in spirv, at + 3));
+                binding_of.set(id, Option::Some(word_at(in spirv, at + 3)));
             } else if decoration == Spv::DescriptorSet {
-                set_of.set(id, word_at(in spirv, at + 3));
+                set_of.set(id, Option::Some(word_at(in spirv, at + 3)));
             }
         } else if op == Spv::MemberDecorate
             && count >= 5
@@ -2294,11 +2346,13 @@ fn reflect(
             // One buffer per binding: the pointee must be the block struct
             // itself, not an array of them (a descriptor array, which the
             // runtime's descriptorCount of 1 cannot bind).
-            let block = pointee[ty];
-            let b = widen_u64(binding_of[id]);
-            if block == UNSET {
+            let Option::Some(block) = pointee[ty] else {
                 return raise(Kind::Shader, BadSpirv::Layout, 0);
-            }
+            };
+            let Option::Some(binding) = binding_of[id] else {
+                return raise(Kind::Shader, BadSpirv::Layout, 0);
+            };
+            let b = widen_u64(binding);
             if b == image_binding {
                 if class != Spv::UniformConstant || image_types[widen_u64(block)] != image_kind {
                     return raise(Kind::Shader, BadSpirv::Layout, 0);
@@ -2306,14 +2360,16 @@ fn reflect(
             } else if class != Spv::StorageBuffer || is_struct[widen_u64(block)] == 0 {
                 return raise(Kind::Shader, BadSpirv::Layout, 0);
             }
-            if set_of[id] != 0 || b >= Max::Bindings || mask & (one << b) != 0 {
+            if set_of[id] != Option::Some(0) || b >= Max::Bindings || mask & (one << b) != 0 {
                 return raise(Kind::Shader, BadSpirv::Layout, 0);
             }
             mask = mask | (one << b);
             bindings = bindings + 1;
         } else if class == Spv::PushConstant {
-            let block = pointee[ty];
-            if immediate_bytes != 0 || block == UNSET || sizes[widen_u64(block)] == 0 {
+            let Option::Some(block) = pointee[ty] else {
+                return raise(Kind::Shader, BadSpirv::Layout, 0);
+            };
+            if immediate_bytes != 0 || sizes[widen_u64(block)] == 0 {
                 return raise(Kind::Shader, BadSpirv::Layout, 0);
             }
             immediate_bytes = widen_u64(sizes[widen_u64(block)]);
@@ -2326,7 +2382,7 @@ fn reflect(
     {
         return raise(Kind::Shader, BadSpirv::Layout, 0);
     }
-    SpirvInterface { bindings, immediate_bytes }
+    SpirvInterface { bindings, immediate_bytes, group_x, group_y, group_z }
 }
 
 // A compute pipeline for entry point `entry` of the SPIR-V module `spirv`
@@ -2409,6 +2465,15 @@ fn kernel_build(
     }
     if interface.immediate_bytes > imm {
         return raise(Kind::Shader, BadSpirv::Immediates, wrapping_i64(interface.immediate_bytes));
+    }
+    // Vulkan guarantees only 128 invocations in a workgroup.
+    let invocations = interface.group_x *| interface.group_y *| interface.group_z;
+    if interface.group_x > d.max_group_x
+        || interface.group_y > d.max_group_y
+        || interface.group_z > d.max_group_z
+        || invocations > d.max_invocations
+    {
+        return raise(Kind::Limit, OverLimit::Workgroup, wrapping_i64(invocations));
     }
     // Set-layout bindings at 0 (24 each, up to 8), VkDescriptorSetLayoutCreateInfo
     // at 192, VkPushConstantRange at 224, the set layout at 240,

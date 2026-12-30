@@ -82,7 +82,6 @@ pub fn parse_presence_fields(
     };
     let mut output = ChunkSeq::new[u8]();
     let mut file: Option[FieldPresence] = Option::None;
-    let mut message: Option[FieldPresence] = Option::None;
     let mut overrides = ChunkSeq::new[ResolvedPresence]();
     let mut depth: u64 = 0;
     let mut index: u64 = 0;
@@ -177,17 +176,12 @@ pub fn parse_presence_fields(
                 if !word(in source, in tokens, end_index, in ";".as_bytes()) {
                     return Option::None;
                 }
-                if depth == 0 {
-                    if file != Option::None {
-                        return Option::None;
-                    }
-                    file = Option::Some(presence);
-                } else {
-                    if message != Option::None {
-                        return Option::None;
-                    }
-                    message = Option::Some(presence);
+                // `descriptor.proto` allows the feature on a file or a field, not
+                // on a message, and `protoc` refuses it there.
+                if depth != 0 || file != Option::None {
+                    return Option::None;
                 }
+                file = Option::Some(presence);
             }
             output.extend(in source[start..token.start]);
             for _ in token.start..end.end {
@@ -236,7 +230,6 @@ pub fn parse_presence_fields(
             parsed.syntax,
             field.optional,
             file,
-            message,
             selected,
         ) else {
             return Option::None;
@@ -250,28 +243,23 @@ pub fn parse_presence_fields(
 }
 
 // Resolve the supported scalar presence feature. Editions settings inherit
-// from file to message to field; proto3 optional always has explicit presence.
+// from file to field; proto3 optional always has explicit presence.
 // Repeated fields, oneofs, messages, and required fields require separate rules.
 pub fn resolve_scalar_presence(
     syntax: Syntax,
     optional: bool,
     file: Option[FieldPresence],
-    message: Option[FieldPresence],
     field: Option[FieldPresence],
 ) -> Option[FieldPresence] {
     match syntax {
         Syntax::Proto2 => {
-            if !optional
-                || file != Option::None
-                || message != Option::None
-                || field != Option::None
-            {
+            if !optional || file != Option::None || field != Option::None {
                 return Option::None;
             }
             Option::Some(FieldPresence::ExplicitPresence)
         },
         Syntax::Proto3 => {
-            if file != Option::None || message != Option::None || field != Option::None {
+            if file != Option::None || field != Option::None {
                 return Option::None;
             }
             if optional {
@@ -286,12 +274,9 @@ pub fn resolve_scalar_presence(
             }
             match field {
                 Option::Some(value) => Option::Some(value),
-                Option::None => match message {
+                Option::None => match file {
                     Option::Some(value) => Option::Some(value),
-                    Option::None => match file {
-                        Option::Some(value) => Option::Some(value),
-                        Option::None => Option::Some(FieldPresence::ExplicitPresence),
-                    },
+                    Option::None => Option::Some(FieldPresence::ExplicitPresence),
                 },
             }
         },
@@ -313,7 +298,7 @@ test {
     }
 
     fn test_parse_presence_inheritance_and_offsets() -> bool {
-        let schema = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { option features.field_presence = EXPLICIT; uint64 a = 1; uint64 b = 2 [features.field_presence = IMPLICIT]; }";
+        let schema = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { uint64 a = 1 [features.field_presence = EXPLICIT]; uint64 b = 2; }";
         guard let Option::Some(result) = parse_presence(in schema.as_bytes(), 256, 2) else {
             return false;
         };
@@ -342,42 +327,34 @@ test {
         let wrong = "syntax = \"proto3\"; message M { uint64 a = 1 [features.field_presence = EXPLICIT]; }";
         let duplicate = "edition = \"2024\"; option features.field_presence = IMPLICIT; option features.field_presence = EXPLICIT; message M { uint64 a = 1; }";
         let repeated = "edition = \"2024\"; message M { repeated uint64 a = 1 [features.field_presence = IMPLICIT]; }";
+        let on_message = "edition = \"2024\"; message M { option features.field_presence = IMPLICIT; uint64 a = 1; }";
         parse_presence(in required.as_bytes(), 256, 1) == Option::None
             && parse_presence(in wrong.as_bytes(), 256, 1) == Option::None
             && parse_presence(in duplicate.as_bytes(), 256, 1) == Option::None
             && parse_presence(in repeated.as_bytes(), 256, 1) == Option::None
+            && parse_presence(in on_message.as_bytes(), 256, 1) == Option::None
             && parse_presence(in required.as_bytes(), 1, 1) == Option::None
     }
 
     fn test_dialect_defaults_and_invalid_overrides() -> bool {
         let none: Option[FieldPresence] = Option::None;
         let implicit = Option::Some(FieldPresence::ImplicitPresence);
-        resolve_scalar_presence(Syntax::Proto2, true, none, none, none)
+        resolve_scalar_presence(Syntax::Proto2, true, none, none)
             == Option::Some(FieldPresence::ExplicitPresence)
-            && resolve_scalar_presence(Syntax::Proto3, false, none, none, none) == implicit
-            && resolve_scalar_presence(Syntax::Proto3, true, none, none, none)
+            && resolve_scalar_presence(Syntax::Proto3, false, none, none) == implicit
+            && resolve_scalar_presence(Syntax::Proto3, true, none, none)
                 == Option::Some(FieldPresence::ExplicitPresence)
-            && resolve_scalar_presence(Syntax::Editions, false, none, none, none)
+            && resolve_scalar_presence(Syntax::Editions, false, none, none)
                 == Option::Some(FieldPresence::ExplicitPresence)
-            && resolve_scalar_presence(Syntax::Proto3, false, implicit, none, none) == Option::None
-            && resolve_scalar_presence(Syntax::Editions, true, none, none, none) == Option::None
-            && resolve_scalar_presence(Syntax::Fragment, false, none, none, none) == Option::None
+            && resolve_scalar_presence(Syntax::Proto3, false, implicit, none) == Option::None
+            && resolve_scalar_presence(Syntax::Editions, true, none, none) == Option::None
+            && resolve_scalar_presence(Syntax::Fragment, false, none, none) == Option::None
     }
 
     fn test_editions_inheritance_and_field_override() -> bool {
         let implicit = Option::Some(FieldPresence::ImplicitPresence);
         let explicit = Option::Some(FieldPresence::ExplicitPresence);
-        resolve_scalar_presence(Syntax::Editions2024, false, implicit, Option::None, Option::None)
-            == implicit
-            && resolve_scalar_presence(
-                Syntax::Editions2024,
-                false,
-                implicit,
-                explicit,
-                Option::None,
-            )
-                == explicit
-            && resolve_scalar_presence(Syntax::Editions2024, false, implicit, explicit, implicit)
-                == implicit
+        resolve_scalar_presence(Syntax::Editions2024, false, implicit, Option::None) == implicit
+            && resolve_scalar_presence(Syntax::Editions2024, false, implicit, explicit) == explicit
     }
 }

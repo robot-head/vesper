@@ -60,6 +60,7 @@ use @vesper/ast::{
     generic_default_effects,
     generic_default_type,
     is_assoc_eq_type,
+    is_private_method,
     list_at,
     list_len,
     lit_at,
@@ -78,7 +79,8 @@ use @vesper/check-collect::{
     Norm,
     Srcs,
     checked_collected_of,
-    collected_of,
+    collected,
+    collected_owned,
     entry_at,
     generator_stream_conformance,
     key_text,
@@ -123,6 +125,8 @@ use self::closures::closure_free;
 const NONE64: u64 = 18446744073709551615;
 // Bit flags on a function signature's effectful word in `tail_section`.
 const FN_SIG_CONSTANT: u64 = 2;
+// A method private to its package.
+const FN_SIG_PRIVATE: u64 = 4;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_OTHER: u64 = 0;
@@ -943,14 +947,19 @@ fn fn_words(
     }
     let result = ty(inout e, in a, n.result, in nm);
     r#out.push(result);
+    let private: u64 = if x.imp != none() && is_private_method(in a, x.node) {
+        FN_SIG_PRIVATE
+    } else {
+        0
+    };
     if n.effects == none() {
-        r#out.push(0);
+        r#out.push(private);
         r#out.push(0);
         r#out.push(0);
     } else {
         let effs = effects_node(in a, n.effects);
         let m = list_len(in a, effs.instances);
-        r#out.push(flag(m > 0 || effs.tail != none()));
+        r#out.push(flag(m > 0 || effs.tail != none()) | private);
         r#out.push(m);
         for i in 0..m {
             let inst = effect_node(in a, list_at(in a, effs.instances, i));
@@ -2563,30 +2572,34 @@ fn declaration_tail(inout e: Enc, in a: Ast, inout words: ChunkSeq[u64]) -> Opti
     Option::Some(())
 }
 
+// Both Pact streams use the normalized declarations. Collection takes
+// ownership of the copy and keeps it in w.s.module. It can filter function
+// items, which declaration_functions reads from the collected tables.
+// The traits, conformances, ADTs and effects read by declaration_tail stay
+// in module order.
+fn pact_world(in module: Ast) -> Collected {
+    let mut normalized = ast_clone_in_heap(in module);
+    if !module.traits.is_empty() || needs_model_brands(in module) {
+        saturate_trait_defaults(inout normalized);
+    }
+    collected_owned(sink normalized)
+}
+
 // The common context and declaration section read by @vesper/check-pact.
 // The caller supplies the frontend's prepared AST, after any builtin-trait
 // injection or function-object lowering. Encoding declarations does not
 // check function bodies or prove trait dispatch.
-fn encode_pact_declaration_words(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
-    let w = collected_of(in module);
+pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
+    let w = pact_world(in module);
     let mut e = enc_new(false, false, false, false);
     let mut r#out = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout r#out);
     r#out.push(name_of(inout e, in identity));
     declaration_functions(inout e, in w, inout r#out);
-    declaration_tail(inout e, in module, inout r#out)?;
+    declaration_tail(inout e, in w.s.module, inout r#out)?;
     finish(inout e, 0, inout r#out);
 
     Option::Some(r#out)
-}
-
-pub fn pact_declaration_input_words_of(in module: Ast, in identity: Str) -> Option[ChunkSeq[u64]] {
-    if module.traits.is_empty() && !needs_model_brands(in module) {
-        return encode_pact_declaration_words(in module, in identity);
-    }
-    let mut normalized = ast_clone_in_heap(in module);
-    saturate_trait_defaults(inout normalized);
-    encode_pact_declaration_words(in normalized, in identity)
 }
 
 // `Frontend`'s session limits (`SolverConfig::default`) and the package
@@ -2689,28 +2702,47 @@ fn session_meta_words(
 // The input of a Pact session over `module` (`pact_words::session_input`):
 // the declaration section of `pact_declaration_input_words_of` followed by
 // the session metadata. `None` outside what the declaration encoder reads.
-fn encode_pact_session_words(in module: Ast) -> Option[ChunkSeq[u64]] {
-    let w = collected_of(in module);
-    let prelude = collected_of(in lower_source(in "").ast);
+pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
+    let w = pact_world(in module);
+    let prelude = collected(in "");
     let mut e = enc_new(false, false, false, false);
     let mut r#out = ChunkSeq::new[u64]();
     world_section(inout e, in w, inout r#out);
     r#out.push(name_of(inout e, in STANDALONE_PACT_IDENTITY));
     declaration_functions(inout e, in w, inout r#out);
-    declaration_tail(inout e, in module, inout r#out)?;
+    declaration_tail(inout e, in w.s.module, inout r#out)?;
     session_meta_words(inout e, in w, in prelude, inout r#out);
     finish(inout e, 0, inout r#out);
 
     Option::Some(r#out)
 }
 
-pub fn pact_session_input_words_of(in module: Ast) -> Option[ChunkSeq[u64]] {
-    if module.traits.is_empty() && !needs_model_brands(in module) {
-        return encode_pact_session_words(in module);
+test {
+    fn test_collected_pact_tail_keeps_normalized_declarations() -> bool {
+        let source = "struct K { v: i64 } trait R { fn r(in self) -> i64; } model M: R for K { fn r(in self) -> i64 { self.v } } fn id(x: u64) -> u64 { x }";
+        let mut a = lower_source(in source).ast;
+        let world = pact_world(in a);
+        saturate_trait_defaults(inout a);
+        let mut first = enc_new(false, false, false, false);
+        let mut second = enc_new(false, false, false, false);
+        let mut before = ChunkSeq::new[u64]();
+        let mut after = ChunkSeq::new[u64]();
+        if declaration_tail(inout first, in a, inout before).is_none()
+            || declaration_tail(inout second, in world.s.module, inout after).is_none()
+            || a.traits.is_empty()
+            || a.confs.is_empty()
+            || before.is_empty()
+            || before.len() != after.len()
+        {
+            return false;
+        }
+        for i in 0..before.len() {
+            if before.try_get(i) != after.try_get(i) {
+                return false;
+            }
+        }
+        true
     }
-    let mut normalized = ast_clone_in_heap(in module);
-    saturate_trait_defaults(inout normalized);
-    encode_pact_session_words(in normalized)
 }
 
 // Standalone counterpart for a source whose traits are already explicit.

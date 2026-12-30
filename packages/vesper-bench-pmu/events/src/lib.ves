@@ -257,7 +257,8 @@ const ASCII_N: u8 = 110;
 const ASCII_O: u8 = 111;
 const DECIMAL_BASE: u64 = 10;
 
-const ERR_NONE: u32 = 0;
+// The status of success, in every status space here.
+const STATUS_OK: u32 = 0;
 
 // PERF_FORMAT_GROUP with both time fields and event IDs. Linux returns
 // pairs in kernel order, which need not be the caller's event order.
@@ -350,7 +351,7 @@ pub fn pmu_decode_group(
         let value = bytes.try_read_u64_le(GROUP_HEADER +% source *% EVENT_BYTES).unwrap_or(0);
         let _ = values.try_set(slot, value);
     }
-    GroupHeader { status: ERR_NONE, enabled, running }
+    GroupHeader { status: STATUS_OK, enabled, running }
 }
 
 pub fn pmu_group_delta(
@@ -380,7 +381,7 @@ pub fn pmu_group_delta(
     for i in 0..before.len() {
         let _ = delta.try_set(i, after.try_get(i).unwrap_or(0) -% before.try_get(i).unwrap_or(0));
     }
-    ERR_NONE
+    STATUS_OK
 }
 
 // Shared RDPMC and KPC observation policy. The host supplies monotonic
@@ -393,6 +394,7 @@ pub const STALE_TOKEN: u32 = 4;
 pub const READ_FAILED: u32 = 5;
 pub const NOT_SCHEDULED: u32 = 6;
 pub const REGRESSION: u32 = 7;
+@allow(adhoc_sentinel_protocol, reason = "an error code of the window state")
 pub const NO_EVENTS: u32 = 8;
 
 pub copy struct WindowState {
@@ -858,7 +860,7 @@ pub fn pmu_table_add(inout table: EventTable, in name: Slice[u8], in text: Slice
         table.highs.push(wrapping_u32((packed >> PACKED_HI_SHIFT) & PACKED_MASK));
     }
     table.range_ends.push(table.lows.len());
-    ERR_NONE
+    STATUS_OK
 }
 
 pub fn pmu_table_encode(in table: EventTable, in text: Slice[u8]) -> EventWords {
@@ -1002,30 +1004,30 @@ fn encode_rows(
         }
         pos = stop +% 1;
     }
-    EventWords { status: ERR_NONE, config, config1 }
+    EventWords { status: STATUS_OK, config, config1 }
 }
 
 fn is_ws(b: u8) -> bool {
     b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR
 }
 
-fn parse_u64_dec(in s: Slice[u8], start: u64, end: u64) -> u64 {
+fn parse_u64_dec(in s: Slice[u8], start: u64, end: u64) -> Option[u64] {
     if start >= end {
-        return U64_MAX;
+        return Option::None;
     }
     let mut acc: u64 = 0;
     for i in start..end {
         let b: u8 = byte_at(in s, i);
         if b < ASCII_ZERO || b > ASCII_NINE {
-            return U64_MAX;
+            return Option::None;
         }
         let d: u64 = widen_u64(b -% ASCII_ZERO);
         if acc > ((U64_MAX -% 1) -% d) / DECIMAL_BASE {
-            return U64_MAX;
+            return Option::None;
         }
         acc = (acc *% DECIMAL_BASE) +% d;
     }
-    acc
+    Option::Some(acc)
 }
 
 pub copy struct ParseFormatResult {
@@ -1103,18 +1105,18 @@ pub fn pmu_parse_format(in text: Slice[u8], inout out_ranges: Slice[u64]) -> Par
                 break;
             }
         }
-        let mut lo: u64 = 0;
-        let mut hi: u64 = 0;
-        if found_dash {
-            lo = parse_u64_dec(in text, p, dash);
-            hi = parse_u64_dec(in text, dash +% 1, comma);
-        } else {
-            lo = parse_u64_dec(in text, p, comma);
-            hi = lo;
-        }
-        if lo == U64_MAX || hi == U64_MAX {
-            return ParseFormatResult { ok: false, err_code: ERR_FORMAT_BIT, word: 0, count: 0 };
-        }
+        let low_end = if found_dash { dash } else { comma };
+        let high_start = if found_dash { dash +% 1 } else { p };
+        let parsed = (
+            parse_u64_dec(in text, p, low_end),
+            parse_u64_dec(in text, high_start, comma),
+        );
+        let (lo, hi) = match parsed {
+            (Option::Some(lo), Option::Some(hi)) => (lo, hi),
+            _ => {
+                return ParseFormatResult { ok: false, err_code: ERR_FORMAT_BIT, word: 0, count: 0 };
+            },
+        };
         if lo > hi || hi >= U64_BITS {
             return ParseFormatResult { ok: false, err_code: ERR_FORMAT_RANGE, word: 0, count: 0 };
         }
@@ -1132,7 +1134,7 @@ pub fn pmu_parse_format(in text: Slice[u8], inout out_ranges: Slice[u64]) -> Par
     if count == 0 || count > MAX_FORMAT_RANGES {
         return ParseFormatResult { ok: false, err_code: ERR_FORMAT_RANGES, word: 0, count: 0 };
     }
-    ParseFormatResult { ok: true, err_code: ERR_NONE, word, count }
+    ParseFormatResult { ok: true, err_code: STATUS_OK, word, count }
 }
 
 // Counting-allocator delta and window transitions, matching vesper/alloc.

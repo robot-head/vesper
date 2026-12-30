@@ -16,9 +16,12 @@ use self::strs::{Strs, count, end, push, put_str, same, same_str, start, strs_ne
 // serde_json's recursion limit of 128: the tape refuses a container that
 // opens at depth 127, as serde_json refuses the 128th.
 const NESTING: u64 = 127;
-const NO_LIMIT: u64 = 4611686018427387904;
-pub const NONE: u64 = 18446744073709551615;
+// A limit no document reaches.
+const UNBOUNDED_LIMIT: u64 = 4611686018427387904;
 const U32_MAX: u64 = 4294967295;
+const U64_MAX: u64 = 18446744073709551615;
+// A token index past every document, which reads as no value.
+const PAST_TOKENS: u64 = 18446744073709551615;
 
 // A parsed document and the first error found reading it.
 pub struct Rd {
@@ -32,13 +35,13 @@ pub struct Rd {
 pub fn rd_parse(in input: Slice[u8]) -> Rd {
     let mut doc = doc_new();
     let lim = Limits {
-        max_input_bytes: NO_LIMIT,
+        max_input_bytes: UNBOUNDED_LIMIT,
         max_depth: NESTING,
-        max_tokens: NO_LIMIT,
-        max_string_bytes: NO_LIMIT,
-        max_total_string_bytes: NO_LIMIT,
-        max_work: NO_LIMIT,
-        max_index_bytes: NO_LIMIT,
+        max_tokens: UNBOUNDED_LIMIT,
+        max_string_bytes: UNBOUNDED_LIMIT,
+        max_total_string_bytes: UNBOUNDED_LIMIT,
+        max_work: UNBOUNDED_LIMIT,
+        max_index_bytes: UNBOUNDED_LIMIT,
     };
     let ok = handle Fail[Error] in {
         doc_parse(inout doc, in input, lim);
@@ -171,7 +174,7 @@ pub fn u32_at(inout r: Rd, i: u64, in field: Str) -> u64 {
 }
 
 pub fn u64_at(inout r: Rd, i: u64, in field: Str) -> u64 {
-    integer(inout r, i, NONE, in field)
+    integer(inout r, i, U64_MAX, in field)
 }
 
 pub fn boolean(inout r: Rd, i: u64, in field: Str) -> bool {
@@ -205,13 +208,18 @@ pub fn elements(inout r: Rd, i: u64, in field: Str) -> ChunkSeq[u64] {
     r#out
 }
 
-// The value index of each of `names` in the object at `i` (NONE when it is
-// absent). A key outside `names` fails unless `open`. `what` names the
+// The value index of each of `names` in the object at `i`, if it has one. A key outside `names` fails unless `open`. `what` names the
 // struct in errors.
-pub fn fields(inout r: Rd, i: u64, in names: Strs, open: bool, in what: Str) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+pub fn fields(
+    inout r: Rd,
+    i: u64,
+    in names: Strs,
+    open: bool,
+    in what: Str,
+) -> ChunkSeq[Option[u64]] {
+    let mut r#out: ChunkSeq[Option[u64]] = ChunkSeq::new[Option[u64]]();
     for _n in 0..count(in names) {
-        r#out.push(NONE);
+        r#out.push(Option::None);
     }
     let t = token(in r, i);
     if t.kind != Kind::Object {
@@ -231,7 +239,7 @@ pub fn fields(inout r: Rd, i: u64, in names: Strs, open: bool, in what: Str) -> 
             if !found
                 && same(in key[0..key.len()], in names.bytes[start(in names, n)..end(in names, n)])
             {
-                let _ = r#out.try_set(n, v);
+                let _ = r#out.try_set(n, Option::Some(v));
                 found = true;
             }
         }
@@ -247,21 +255,23 @@ pub fn fields(inout r: Rd, i: u64, in names: Strs, open: bool, in what: Str) -> 
     r#out
 }
 
-pub fn slot(in f: ChunkSeq[u64], n: u64) -> u64 {
-    f.try_get(n).unwrap_or(NONE)
+// The value of field `n` of `f`.
+pub fn slot(in f: ChunkSeq[Option[u64]], n: u64) -> Option[u64] {
+    f.try_get(n).unwrap_or(Option::None)
+}
+
+// Element `k` of the indices `items`.
+fn element(in items: Slice[u64], k: u64) -> u64 {
+    items.try_get(k).unwrap_or(PAST_TOKENS)
 }
 
 // Field `n` of `f`, required: a missing-field error naming `name`.
-pub fn need(inout r.{err, failed}: Rd, in f: ChunkSeq[u64], n: u64, in name: Str) -> u64 {
+pub fn need(inout r.{err, failed}: Rd, in f: ChunkSeq[Option[u64]], n: u64, in name: Str) -> u64 {
     let v = slot(in f, n);
-    if v == NONE {
+    if v.is_none() {
         fail_field(inout r, in "missing field", in name);
     }
-    v
-}
-
-pub fn absent(v: u64) -> bool {
-    v == NONE
+    v.unwrap_or(PAST_TOKENS)
 }
 
 pub fn names_of(
@@ -322,7 +332,7 @@ pub struct Raw {
 fn strings(inout r: Rd, i: u64, in field: Str, inout s: Strs) {
     let items = elements(inout r, i, in field);
     for k in 0..items.len() {
-        text_into(inout r, slot(in items, k), in field, inout s);
+        text_into(inout r, element(in items.as_slice(), k), in field, inout s);
     }
 }
 
@@ -348,8 +358,7 @@ fn theorem(
     strings(inout r, axioms, in "axioms", inout raw.axioms);
     raw.ax_ends.push(count(in raw.axioms));
     text_into(inout r, ty, in "type_repr", inout raw.th_types);
-    let deps = slot(in f, 3);
-    if !absent(deps) {
+    if let Option::Some(deps) = slot(in f, 3) {
         strings(inout r, deps, in "dependencies", inout raw.deps);
     }
     raw.dep_ends.push(count(in raw.deps));
@@ -404,13 +413,13 @@ pub fn raw_audit(inout r: Rd) -> Raw {
     raw.checked_constants = u64_at(inout r, cc, in "checked_constants");
     let ts = elements(inout r, th, in "theorems");
     for k in 0..ts.len() {
-        theorem(inout r, slot(in ts, k), inout raw);
+        theorem(inout r, element(in ts.as_slice(), k), inout raw);
     }
     let marks = elements(inout r, mm, in "macro_markers");
     for k in 0..marks.len() {
         let g = fields(
             inout r,
-            slot(in marks, k),
+            element(in marks.as_slice(), k),
             in names(in "name", in "value", in "", in "", in "", in "", in ""),
             false,
             in "RawMarker",
@@ -426,7 +435,7 @@ pub fn raw_audit(inout r: Rd) -> Raw {
     for k in 0..mods.len() {
         let g = fields(
             inout r,
-            slot(in mods, k),
+            element(in mods.as_slice(), k),
             in names(in "name", in "path", in "", in "", in "", in "", in ""),
             false,
             in "RawModule",
@@ -531,7 +540,7 @@ fn expansion(
     text_into(inout r, h, in "host_function", inout t.ex_hosts);
     let gs = elements(inout r, g, in "generated");
     for k in 0..gs.len() {
-        let (x, y) = range(inout r, slot(in gs, k));
+        let (x, y) = range(inout r, element(in gs.as_slice(), k));
         t.gen_starts.push(x);
         t.gen_ends.push(y);
     }
@@ -568,7 +577,7 @@ fn function(
     }
     let es = elements(inout r, e, in "expansions");
     for k in 0..es.len() {
-        t.fn_exps.push(u32_at(inout r, slot(in es, k), in "expansions"));
+        t.fn_exps.push(u32_at(inout r, element(in es.as_slice(), k), in "expansions"));
     }
     t.fn_cut.push(t.fn_exps.len());
     text_into(inout r, d, in "digest", inout t.fn_digests);
@@ -630,11 +639,11 @@ pub fn table(inout r: Rd) -> Table {
     t.expanded_blake3 = text(inout r, eb, in "expanded_blake3");
     let es = elements(inout r, ex, in "expansions");
     for k in 0..es.len() {
-        expansion(inout r, slot(in es, k), inout t);
+        expansion(inout r, element(in es.as_slice(), k), inout t);
     }
     let fns = elements(inout r, fs, in "functions");
     for k in 0..fns.len() {
-        function(inout r, slot(in fns, k), inout t);
+        function(inout r, element(in fns.as_slice(), k), inout t);
     }
     t.digest = text(inout r, dg, in "digest");
     t

@@ -69,6 +69,340 @@ fn region_per_iteration(rounds: u64) -> u64 {
     total
 }
 
+// The generator in main keeps this on the module backend. Every box
+// below shares its caller's record across a call or a loop back edge.
+fn put[r: Region](value: u64) -> RegionBox[r, u64] {
+    r.box(value)
+}
+
+fn transfer[source: Region, target: Region](
+    in cell: RegionBox[source, u64],
+) -> RegionBox[target, u64] {
+    put[target: Region](source.get(cell) +% 1)
+}
+
+fn two_records() -> u64 {
+    region a(8) {
+        let p = put[a: Region](25);
+        region b(8) {
+            let q = transfer[a: Region, b: Region](in p);
+            * q +% b.used() +% a.used()
+        }
+    }
+}
+
+fn read[r: Region](in cell: RegionBox[r, u64]) -> u64 {
+    * cell
+}
+
+fn shadow() -> u64 {
+    region r(8) {
+        let outer = r.box(1u64);
+        region r(8) {
+            let inner = r.box(41u64);
+            * outer +% read[r: Region](in inner)
+        }
+    }
+}
+
+copy struct Pair {
+    left: u64,
+    right: u64,
+}
+
+fn snapshots() -> u64 {
+    region rows(32) {
+        let cell = rows.box(Pair { left: 1, right: 2 });
+        let before = rows.get(cell);
+        rows.set(cell, Pair { left: 8, right: 4 });
+        let after = * cell;
+        before.left +% before.right +% after.left +% after.right +% rows.used()
+    }
+}
+
+fn nested_marks() -> u64 {
+    region r(24) {
+        let total = r.box(0u64);
+        for i in 0..16 {
+            let outer = r.checkpoint();
+            let one = r.box(i);
+            let inner = r.checkpoint();
+            let two = r.box(r.get(one));
+            r.commit(sink inner);
+            r.set(total, r.get(total) +% r.get(two));
+            r.rewind(sink outer);
+        }
+        r.get(total) +% r.used()
+    }
+}
+
+linear struct Ticket {
+    number: u64,
+}
+
+fn issue[r: Region](sink ticket: Ticket) -> RegionBox[r, Ticket] {
+    r.box(sink ticket)
+}
+
+// Each take has to reclaim the tip, or only the first ticket fits.
+fn tickets() -> u64 {
+    region r(8) {
+        let mut sum: u64 = 0;
+        for i in 0..16 {
+            let cell = issue[r: Region](Ticket { number: i });
+            let Ticket { number } = r.take(sink cell);
+            sum = sum +% number;
+        }
+        sum +% r.used()
+    }
+}
+
+// A returned descriptor owns its own length and capacity. Its region
+// record is shared, including after swap and inout growth.
+fn seeded[r: Region](n: u64) -> RegionSeq[r, u64] {
+    let mut xs = r.seq[u64]();
+    xs.push(n);
+    xs
+}
+
+fn append[r: Region](inout xs: RegionSeq[r, u64], n: u64) -> bool {
+    if !xs.try_reserve_exact(1) {
+        return false;
+    }
+    xs.push(n);
+    true
+}
+
+fn sequences() -> u64 {
+    region r(24) {
+        let mut first = seeded[r: Region](7);
+        let mut second = seeded[r: Region](9);
+        swap(inout first, inout second);
+        if append[r: Region](inout second, 1) || !append[r: Region](inout first, 2) {
+            0
+        } else {
+            second.try_get(0).unwrap_or(0)
+                +% first.try_get(0).unwrap_or(0)
+                +% first.try_get(1).unwrap_or(0)
+                +% r.used()
+        }
+    }
+}
+
+// The label follows an unlabelled effect. The handler body must pass
+// the enclosing record to this helper, and neither outcome closes it.
+fn read_at[r: Region](in seq: RegionSeq[r, u64], i: u64) -> u64
+    eff [Fail[RuntimeError], r: Region] {
+    seq[i]
+}
+
+fn caught_borrow(i: u64) -> u64 {
+    region scratch(24) {
+        let backup = scratch.box(11u64);
+        // `recover` and `again` read through `load` as it was bound when they
+        // were made: one through another closure while the sequence is live,
+        // the other from the clause, which reads the caller's record.
+        let load = || scratch.get(backup);
+        let recover = || load();
+        let again = load;
+        let load = || 10u64;
+        let mut seq = scratch.seq[u64]();
+        seq.push(load());
+        let first = recover();
+        let n = handle Fail[RuntimeError] in {
+            read_at[scratch: Region](in seq, i)
+        } with {
+            return v => v,
+            raise(_e, _k) => again(),
+        };
+        scratch.set(backup, n);
+        let last = scratch.box(n);
+        scratch.get(backup) +% * last +% (first -% 11u64)
+    }
+}
+
+// The handler can leave an inner region through its normal close or
+// through a failed read. It must preserve the enclosing record either way.
+fn caught_reads() -> u64 {
+    region outer(8) {
+        let total = outer.box(0u64);
+        for i in 0..12 {
+            let n = handle Fail[RuntimeError] in {
+                region inner(16) {
+                    let mut rows = inner.seq[Pair]();
+                    rows.push(Pair { left: 1, right: 5 });
+                    let old = rows[0];
+                    rows.set(0, Pair { left: 2, right: 6 });
+                    old.left +% rows[i % 2].right
+                }
+            } with {
+                return v => v,
+                raise(_e, _k) => 0,
+            };
+            outer.set(total, outer.get(total) +% n);
+        }
+        outer.get(total)
+    }
+}
+
+fn unit_views(inout dst: Slice[Unit], in src: Slice[Unit]) -> bool eff [Fail[RuntimeError]] {
+    dst.fill(());
+    dst.swap(0, 2);
+    dst.try_copy_from(0, in src)
+        && !dst.try_copy_from(1, in src)
+        && dst.try_fill(0, dst.len(), ())
+        && !dst.try_fill(2, 1, ())
+        && dst.try_copy_within(0, 2, 1)
+        && !dst.try_copy_within(0, 2, 2)
+}
+
+// Each buffer has its own logical length and no data pointer.
+fn zero_stride() -> u64 {
+    region r(1) {
+        let mut a = r.seq[Unit]();
+        a.push(());
+        a.push(());
+        a.push(());
+        let mut b = r.seq[Unit]();
+        b.extend(in a.as_slice());
+        let mut heap = ChunkSeq::new[Unit]();
+        heap.extend(in a.as_slice());
+        heap.extend_reversed(in b.as_slice());
+        let valid = handle Fail[RuntimeError] in {
+            unit_views(inout b.as_slice_mut(), in a.as_slice())
+        } with {
+            return v => v,
+            raise(_e, _k) => false,
+        };
+        if valid && r.used() == 0 {
+            b.len() +% heap.len()
+        } else {
+            0
+        }
+    }
+}
+
+fn renew[r: Region](arena: SlotArena[r, u64], key: NodeId[r]) -> NodeId[r] {
+    let n = r.remove(arena, key);
+    r.insert(arena, 1, n +% 1)
+}
+
+// Each replacement changes the generation at position one. The loan
+// at position zero and the backing store of a subslice must survive.
+fn graph() -> u64 {
+    region r(112) {
+        let slots = r.slots(16u64, 10u64);
+        let keys = r.slice(r.key(slots, 0), r.key(slots, 1));
+        let tail = r.subslice(keys, 1, 1);
+        let head = r.lookup(slots, r.get(keys));
+        for _ in 0..16 {
+            let next = renew[r: Region](slots, r.get(tail));
+            r.set(tail, next);
+        }
+        let key = r.get(r.at(keys, 1));
+        if r.len(tail) == 1 && r.used() == 112 {
+            * head +% r.get(r.lookup(slots, key))
+        } else {
+            0
+        }
+    }
+}
+
+// A unique table of two tickets moves out as a single product. Its
+// header and its payload must both be available on the next iteration.
+fn ticket_pairs() -> u64 {
+    region r(40) {
+        let mut sum = 0u64;
+        for _ in 0..3 {
+            let pair = r.slice(Ticket { number: 4 }, Ticket { number: 8 });
+            let count = r.len(pair);
+            let (left, right) = r.take(sink pair);
+            let Ticket { number: a } = left;
+            let Ticket { number: b } = right;
+            sum = sum +% a +% b +% count;
+        }
+        sum +% r.used()
+    }
+}
+
+// Each parcel owns two independent allocations. The ledger grows while
+// the first value is still live, and one take below the top leaves a
+// disarmed finalizer in the chain. A commit keeps its suffix for rewind.
+struct Parcel {
+    label: String,
+    weight: Box[u64],
+}
+
+fn parcel(n: u64) -> Parcel {
+    let mut label = String::new();
+    label.push_str("sample");
+    Parcel { label, weight: Box::new(n) }
+}
+
+fn store[r: Region](n: u64) -> RegionBox[r, Parcel] {
+    r.box(parcel(n))
+}
+
+fn owned_ledger() -> u64 {
+    region r(4096) {
+        let keep = store[r: Region](36);
+        let start = r.checkpoint();
+        let first = store[r: Region](1);
+        let more = r.checkpoint();
+        for n in 0..64 {
+            let other = store[r: Region](n);
+        }
+        let Parcel { label: old, weight: Box(x) } = r.take(sink first);
+        r.commit(sink more);
+        r.rewind(sink start);
+        if r.used() != 32 || old.len() != 6 || x != 1 {
+            0
+        } else {
+            let Parcel { label, weight: Box(n) } = r.take(sink keep);
+            label.len() +% n +% r.used()
+        }
+    }
+}
+
+fn owned_pair() -> u64 {
+    region r(88) {
+        let before = r.checkpoint();
+        let first = r.slice(parcel(1), parcel(2));
+        r.rewind(sink before);
+        let second = r.slice(parcel(5), parcel(7));
+        let bytes = r.used();
+        let (a, b) = r.take(sink second);
+        let Parcel { label: left, weight: Box(x) } = a;
+        let Parcel { label: right, weight: Box(y) } = b;
+        if bytes == 88 && r.used() == 0 {
+            x +% left.len() +% y +% right.len()
+        } else {
+            0
+        }
+    }
+}
+
+// The callback sees the innermost r by label. The dereference names
+// the outer record by the brand carried by first.
+fn captured_regions() -> u64 {
+    region r(8) {
+        let first = r.ref(20u64);
+        region r(8) {
+            let second = r.ref(22u64);
+            let read = || {
+                let load = || * first +% r.get(second);
+                load()
+            };
+            read()
+        }
+    }
+}
+
+fn capture_parameter[r: Region](x: RegionRef[r, u64]) -> u64 {
+    let read = || r.get(x);
+    read()
+}
+
 gen fn counting(upto: u64) -> u64 {
     let mut i: u64 = 0;
     while i < upto {
@@ -83,6 +417,46 @@ fn summed() -> u64 {
         total = total +% value;
     }
     total
+}
+
+struct Step[q: Region] {
+    value: RegionBox[q, u64],
+    next: fn(u64) -> u64 eff [q: Region],
+}
+
+fn advance[r: Region](sink step: Step[r]) -> u64 eff [r: Region] {
+    (step.next)(* step.value)
+}
+
+// The callback uses the region captured by the stored function field.
+fn stored_region() -> u64 {
+    region arena(64) {
+        let step = Step {
+            value: arena.box(41),
+            next: |x| {
+                let extra = arena.box(1u64);
+                x +% * extra
+            },
+        };
+        advance[arena: Region](sink step)
+    }
+}
+
+fn moved_into_nested_region() -> u64 {
+    region r(256) {
+        let mut rows = r.seq[u64]();
+        rows.push(42);
+        let answer = region b(128) {
+            let moved = rows;
+            let mark = b.checkpoint();
+            let n = moved.try_get(0).unwrap_or(0);
+            b.rewind(sink mark);
+            n
+        };
+        let mark = r.checkpoint();
+        r.rewind(sink mark);
+        answer
+    }
 }
 
 pub fn main() -> u64 {
@@ -100,6 +474,60 @@ pub fn main() -> u64 {
     }
     if region_per_iteration(100) != 4950 {
         return 5;
+    }
+    if two_records() != 42 {
+        return 8;
+    }
+    if shadow() != 42 {
+        return 9;
+    }
+    if snapshots() != 31 {
+        return 10;
+    }
+    if nested_marks() != 128 {
+        return 11;
+    }
+    if tickets() != 120 {
+        return 12;
+    }
+    if sequences() != 42 {
+        return 13;
+    }
+    if caught_reads() != 42 {
+        return 14;
+    }
+    if zero_stride() != 9 {
+        return 15;
+    }
+    if graph() != 42 {
+        return 16;
+    }
+    if ticket_pairs() != 42 {
+        return 17;
+    }
+    if owned_ledger() != 42 {
+        return 18;
+    }
+    if owned_pair() != 24 {
+        return 19;
+    }
+    if captured_regions() != 42 {
+        return 20;
+    }
+    let captured = region a(8) {
+        capture_parameter[a: Region](a.ref(42u64))
+    };
+    if captured != 42 {
+        return 21;
+    }
+    if caught_borrow(0) != 20 || caught_borrow(1) != 22 {
+        return 22;
+    }
+    if stored_region() != 42 {
+        return 23;
+    }
+    if moved_into_nested_region() != 42 {
+        return 24;
     }
     let cell: AtomicBox[u64] = AtomicBox::new(Box::new(summed()));
     match cell.take(MemoryOrder::SeqCst) {

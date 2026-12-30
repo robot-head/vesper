@@ -50,7 +50,8 @@ position s61f09fa680 w0,5 @09b8a1e136e155e7 n9 -> err w4,0
   golden), or `@<id>`.
 - A token longer than 48 characters is a blob, `@<FNV-1a 64 of the token>`,
   defined once on an `@` line.
-- The words are the export ABI's (see [porting a crate](porting-a-crate.md)),
+- The words are the export ABI's (see the manuscript, "Exporting Vesper
+  Libraries"),
   so a recorded value is exactly what the Rust binding passed to the Vesper
   object.
 
@@ -156,7 +157,9 @@ A replay that no change can fail proves nothing. `mutants.json` beside a
 replay lists edits to the Vesper source: the `file`, a `from` text that occurs
 once, the replacement `to`, and the tests that must then fail (`fails`). An edit to a file that one
 architecture builds, such as `stat-linux-x86_64.vsys`, names it in `arch` (`x86_64` or `aarch64`),
-and other hosts skip it.
+and other hosts skip it. An edit to code that runs only on a host with some feature names it in
+`needs` (`huge-pages` or `protection-keys`, or `no-protection-keys` for code that runs only without
+them), and other hosts skip it too.
 `aspect acceptance test-goldens` replays in scratch copies of the repository, one per worker,
 so it never edits the checkout. It applies each edit in a copy, runs the named tests, and
 restores the file there. A mutant counts as caught only when the failure is a
@@ -310,8 +313,9 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
 ## Command-line replays
 
 Most packages under `tests/cli/` hold `data/cli.calls` and a `main` that calls
-`replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
-`@vesper-test/cli` (`packages/vesper-test-cli`). A row holds one invocation
+`replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), rows)` from
+`@vesper-test/cli` (`packages/vesper-test-cli`). `rows` is the exact number of rows in the golden, so
+adding or deleting a row changes it in the same commit. A row holds one invocation
 (the compiler, a C compiler or archiver, or a program the build produced) with
 the files the run wrote. Behaviour that a row cannot hold, such as an answer
 that depends on the host, is checked by a driver that runs the compiler and
@@ -562,8 +566,23 @@ mark them:
   row there to differ, and names a row that starts to match
   (`cli declined row 7 now matches the recording: move it to cli.calls`).
 
+A row of either form also ends with a result token `a<16 hex digits>`, the
+digest of the status, standard output and standard error that the compiler
+gives today. The row fails when the answer changes while still differing from
+the recording, and when the token is missing. The failure prints
+`cli row's answer token: a...`: check the new answer, then put that token in the
+row.
+
 A row that cannot run at all (no scratch directory, fixture files not written,
 compiler not started) is not a decline: it fails the replay.
+
+### Recorded refusals
+
+A row whose recorded answer says `not yet supported by vesper`, or that
+`vesper test` is not available, holds a gap as the right answer. It ends with a
+result token `u<issue>` that names the issue tracking the gap, or with `d<issue>`
+when the compiler answers the row differently. `replay_all` fails when such a row
+has neither token, and when a row holds `u` without such a refusal.
 
 A fixture whose files embed an absolute path cannot replay on another host,
 because the replay restores file contents verbatim and expands `$R` and `$S`
@@ -676,5 +695,10 @@ Make the fields `pub` in the library when the replay must check them.
 With `BASE_SHA` set, as in pull request CI, the task runs a library replay
 only when a file it depends on changed since the merge base: its own package,
 the packages its `Loom.toml` reaches, or `.aspect/goldens.axl`. The
-command-line replays always run. Without `BASE_SHA` every replay runs. Keep
+command-line replays always run. A change to `packages/vesper-cli` or a
+package it reaches also runs a fixed sample of `tests/executable` programs
+(`_COMPILER_SAMPLE`), since no program depends on the compiler that builds it.
+Without `BASE_SHA` every replay runs: every `tests/cli` driver, every package
+with recorded data and every `tests/executable` program, except those in
+`_NOT_REPLAYED`. Keep
 the rows per function low: each replayed row is CI time.

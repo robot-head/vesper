@@ -6,6 +6,30 @@
 
 pub capability HostPulse = Ffi[PulseSys];
 
+pub use @vesper/pulse-seeded::{
+    CompletedFiber,
+    FailedFiber,
+    FiberId,
+    FiberTask,
+    PoolConfig,
+    PoolError,
+    PoolOutput,
+    Rng,
+    SeededPool,
+    TraceEntry,
+    TraceEvent,
+    WorkerStats,
+    cancel_pool,
+    default_pool_config,
+    max_workers,
+    new_seeded_pool,
+    rng_below,
+    rng_new,
+    rng_next,
+    run_seeded,
+    spawn_fiber,
+    spawn_pinned,
+};
 pub use @vesper-std/core::pulse::{Async, Cancel, Clock, Scope};
 pub use @vesper-std/io::{
     IoError,
@@ -43,6 +67,13 @@ pub use self::net_host::{with_blocking_pulse_net, with_pulse_net};
 pub use self::storage_host::with_pulse_storage;
 
 pub use self::sys::pulse_sys::{EBADF_ERR, F_GETFL, c_close, fcntl};
+pub use @vesper/alloc-dma::{
+    URING_CURRENT_OFFSET,
+    URING_MAX_PAGES,
+    URING_PAGE_BYTES,
+    uring_dma_fits,
+};
+use @vesper/alloc-dma::{can_lend_page, page_plan, pages_drained};
 use @vesper/ffi::OsError;
 use self::sys::pulse_sys::{
     CPU_SET_BYTES,
@@ -114,9 +145,13 @@ use self::sys::pulse_sys::{
     get_word,
     malloc,
     memalign,
+    memset,
     mmap,
     munmap,
     pipe2,
+    pkey_alloc,
+    pkey_free,
+    pkey_mprotect,
     pread,
     pthread_attr_destroy,
     pthread_attr_init,
@@ -1130,688 +1165,6 @@ pub fn host_order() -> ChunkSeq[DriverKind] {
     r#out
 }
 
-// Deterministic work-stealing fiber pool (§12.4).
-
-pub copy struct FiberId {
-    pub bits: u64,
-}
-
-pub copy struct PoolConfig {
-    pub workers: u64,
-    pub seed: u64,
-    pub lifo_slot: bool,
-    pub driver_wakeup: bool,
-    pub pin_cores: bool,
-    pub keep_results: bool,
-}
-
-pub fn max_workers() -> u64 { 1024 }
-
-pub fn default_pool_config(workers: u64) -> PoolConfig {
-    PoolConfig {
-        workers,
-        seed: 0,
-        lifo_slot: true,
-        driver_wakeup: true,
-        pin_cores: false,
-        keep_results: true,
-    }
-}
-
-pub copy struct WorkerStats {
-    pub resumed: u64,
-    pub stolen: u64,
-    pub steal_attempts: u64,
-    pub submitted: u64,
-    pub parked: u64,
-    pub pinned_core: Option[u64],
-}
-
-pub copy enum TraceEvent {
-    TraceStart,
-    TraceYield,
-    TraceIo,
-    TraceCancelled,
-}
-
-pub copy struct TraceEntry {
-    pub step: u64,
-    pub worker: u64,
-    pub fiber: FiberId,
-    pub event: TraceEvent,
-    pub stolen_from: Option[u64],
-}
-
-pub copy enum PoolError {
-    InvalidWorkers(u64),
-    NoSuchWorker(u64),
-    PoolClosed,
-}
-
-pub copy struct CompletedFiber {
-    pub id: FiberId,
-    pub tag: u64,
-}
-
-pub copy struct FailedFiber {
-    pub id: FiberId,
-    pub code: u64,
-}
-
-pub struct PoolOutput {
-    pub completed: ChunkSeq[CompletedFiber],
-    pub failures: ChunkSeq[FailedFiber],
-    pub workers: ChunkSeq[WorkerStats],
-    pub trace: ChunkSeq[TraceEntry],
-    pub abandoned: u64,
-}
-
-pub copy struct Rng {
-    pub rng_state: u64,
-}
-
-pub fn rng_next(inout r: Rng) -> u64 {
-    r.rng_state = r.rng_state +% 0x9e37_79b9_7f4a_7c15;
-    let mut z = r.rng_state;
-    z = (z ^ (z >> 30)) *% 0xbf58_476d_1ce4_e5b9;
-    z = (z ^ (z >> 27)) *% 0x94d0_49bb_1331_11eb;
-    z ^ (z >> 31)
-}
-
-pub fn rng_new(seed: u64, stream: u64) -> Rng {
-    let mut r = Rng { rng_state: seed ^ (stream *% 0xa076_1d64_78bd_642f) };
-    let _ = rng_next(inout r);
-    r
-}
-
-pub fn rng_below(inout r: Rng, n: u64) -> u64 {
-    if n == 0 {
-        return 0;
-    }
-    let v = rng_next(inout r);
-    v % n
-}
-
-pub copy struct FiberTask {
-    pub id: FiberId,
-    pub home: Option[u64],
-    pub remaining_yields: u64,
-    pub fail_on_complete: bool,
-    pub result_tag: u64,
-    pub spawn_child_yields: Option[u64],
-    pub event: TraceEvent,
-}
-
-struct WorkerState {
-    local: ChunkSeq[FiberTask],
-    pinned: ChunkSeq[FiberTask],
-    lifo: Option[FiberTask],
-    rng: Rng,
-    ticks: u64,
-    lifo_streak: u64,
-    stats: WorkerStats,
-}
-
-pub struct SeededPool {
-    pub config: PoolConfig,
-    workers: ChunkSeq[WorkerState],
-    injector: ChunkSeq[FiberTask],
-    next_id: u64,
-    live: u64,
-    cancelled: bool,
-    closed: bool,
-    trace_step: u64,
-    completed: ChunkSeq[CompletedFiber],
-    failures: ChunkSeq[FailedFiber],
-    trace: ChunkSeq[TraceEntry],
-}
-
-fn empty_stats() -> WorkerStats {
-    WorkerStats {
-        resumed: 0,
-        stolen: 0,
-        steal_attempts: 0,
-        submitted: 0,
-        parked: 0,
-        pinned_core: Option::None,
-    }
-}
-
-pub fn new_seeded_pool(config: PoolConfig) -> Result[SeededPool, PoolError] {
-    if config.workers == 0 || config.workers > max_workers() {
-        return Result::Err(PoolError::InvalidWorkers(config.workers));
-    }
-    let mut workers: ChunkSeq[WorkerState] = ChunkSeq::new();
-    let mut i: u64 = 0;
-    loop {
-        if i >= config.workers {
-            break;
-        }
-        workers.push(WorkerState {
-            local: ChunkSeq::new(),
-            pinned: ChunkSeq::new(),
-            lifo: Option::None,
-            rng: rng_new(config.seed, i +% 1),
-            ticks: 0,
-            lifo_streak: 0,
-            stats: empty_stats(),
-        });
-        i = i +% 1;
-    }
-    Result::Ok(SeededPool {
-        config,
-        workers,
-        injector: ChunkSeq::new(),
-        next_id: 1,
-        live: 0,
-        cancelled: false,
-        closed: false,
-        trace_step: 0,
-        completed: ChunkSeq::new(),
-        failures: ChunkSeq::new(),
-        trace: ChunkSeq::new(),
-    })
-}
-
-fn pop_front_task(inout q: ChunkSeq[FiberTask]) -> Option[FiberTask] {
-    let first = q.try_get(0)?;
-    for i in 1..q.len() {
-        let task = q.try_get(i)?;
-        q.try_set(i -% 1, task);
-    }
-    let _ = q.pop();
-    Option::Some(first)
-}
-
-pub fn spawn_fiber(
-    inout pool.{cancelled, closed, injector, live, next_id}: SeededPool,
-    yields: u64,
-    fail_on_complete: bool,
-    result_tag: u64,
-    spawn_child_yields: Option[u64],
-) -> Result[FiberId, PoolError] {
-    if pool.closed {
-        return Result::Err(PoolError::PoolClosed);
-    }
-    let id = FiberId { bits: pool.next_id };
-    pool.next_id = pool.next_id +% 1;
-    pool.live = pool.live +% 1;
-    let ev = if pool.cancelled {
-        TraceEvent::TraceCancelled
-    } else {
-        TraceEvent::TraceStart
-    };
-    pool.injector.push(FiberTask {
-        id,
-        home: Option::None,
-        remaining_yields: yields,
-        fail_on_complete,
-        result_tag,
-        spawn_child_yields,
-        event: ev,
-    });
-    Result::Ok(id)
-}
-
-pub fn spawn_pinned(
-    inout pool: SeededPool,
-    worker: u64,
-    yields: u64,
-    fail_on_complete: bool,
-    result_tag: u64,
-) -> Result[FiberId, PoolError] {
-    if pool.closed {
-        return Result::Err(PoolError::PoolClosed);
-    }
-    if worker >= pool.workers.len() {
-        return Result::Err(PoolError::NoSuchWorker(worker));
-    }
-    let id = FiberId { bits: pool.next_id };
-    pool.next_id = pool.next_id +% 1;
-    pool.live = pool.live +% 1;
-    let ev = if pool.cancelled {
-        TraceEvent::TraceCancelled
-    } else {
-        TraceEvent::TraceStart
-    };
-    let task = FiberTask {
-        id,
-        home: Option::Some(worker),
-        remaining_yields: yields,
-        fail_on_complete,
-        result_tag,
-        spawn_child_yields: Option::None,
-        event: ev,
-    };
-    let _ = handle Fail[RuntimeError] in {
-        pool.workers[worker].pinned.push(task);
-        0
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    };
-    Result::Ok(id)
-}
-
-pub fn cancel_pool(inout pool.{cancelled}: SeededPool) {
-    pool.cancelled = true;
-}
-
-fn mod_u64(a: u64, b: u64) -> u64 {
-    if b == 0 {
-        return 0;
-    }
-    a % b
-}
-
-fn div_u64(a: u64, b: u64) -> u64 {
-    if b == 0 {
-        return 0;
-    }
-    a / b
-}
-
-copy struct PickedJob {
-    found: bool,
-    task: FiberTask,
-    stolen_from: Option[u64],
-}
-
-fn empty_task() -> FiberTask {
-    FiberTask {
-        id: FiberId { bits: 0 },
-        home: Option::None,
-        remaining_yields: 0,
-        fail_on_complete: false,
-        result_tag: 0,
-        spawn_child_yields: Option::None,
-        event: TraceEvent::TraceStart,
-    }
-}
-
-fn try_steal_from(inout pool: SeededPool, thief: u64, victim: u64) -> PickedJob {
-    let vlen = handle Fail[RuntimeError] in {
-        pool.workers[victim].local.len()
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    };
-    if vlen == 0 {
-        return PickedJob { found: false, task: empty_task(), stolen_from: Option::None };
-    }
-    let half = div_u64(vlen +% 1, 2);
-    let take_n = if half > 32 {
-        32
-    } else if half == 0 {
-        1
-    } else {
-        half
-    };
-    let first = handle Fail[RuntimeError] in {
-        pop_front_task(inout pool.workers[victim].local)
-    } with {
-        return x => x,
-        raise(e, k) => Option::None,
-    };
-    let first = match first {
-        Option::Some(t) => t,
-        Option::None =>
-            return PickedJob { found: false, task: empty_task(), stolen_from: Option::None },
-    };
-    let mut extra: u64 = 0;
-    for i in 1..take_n {
-        let popped = handle Fail[RuntimeError] in {
-            pop_front_task(inout pool.workers[victim].local)
-        } with {
-            return x => x,
-            raise(e, k) => Option::None,
-        };
-        match popped {
-            Option::Some(t) => {
-                let _ = handle Fail[RuntimeError] in {
-                    pool.workers[thief].local.push(t);
-                    0
-                } with {
-                    return x => x,
-                    raise(e, k) => 0,
-                };
-                extra = extra +% 1;
-            }
-            Option::None => break,
-        }
-    }
-    let total_stolen = 1 +% extra;
-    let _ = handle Fail[RuntimeError] in {
-        pool.workers[thief]
-            .stats
-            .stolen = wrapping_add(pool.workers[thief].stats.stolen, total_stolen);
-        0
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    };
-    PickedJob { found: true, task: first, stolen_from: Option::Some(victim) }
-}
-
-fn exchange_lifo(
-    inout workers: ChunkSeq[WorkerState],
-    index: u64,
-    task: Option[FiberTask],
-) -> Option[FiberTask] {
-    handle Fail[RuntimeError] in {
-        let previous = workers[index].lifo;
-        workers[index].lifo = task;
-        previous
-    } with {
-        return value => value,
-        raise(_, _) => Option::None,
-    }
-}
-
-fn next_job(inout pool: SeededPool, w: u64) -> PickedJob {
-    let n = pool.workers.len();
-    let ticks = handle Fail[RuntimeError] in {
-        pool.workers[w].ticks = pool.workers[w].ticks +% 1;
-        pool.workers[w].ticks
-    } with {
-        return x => x,
-        raise(e, k) => 1,
-    };
-    if mod_u64(ticks, 61) == 0 {
-        match pop_front_task(inout pool.injector) {
-            Option::Some(t) => {
-                return PickedJob { found: true, task: t, stolen_from: Option::None };
-            }
-            Option::None => {}
-        }
-    }
-    let streak = handle Fail[RuntimeError] in {
-        pool.workers[w].lifo_streak
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    };
-    if streak < 3 {
-        let lifo_opt = exchange_lifo(inout pool.workers, w, Option::None);
-        match lifo_opt {
-            Option::Some(t) => {
-                let _ = handle Fail[RuntimeError] in {
-                    pool.workers[w].lifo_streak = streak +% 1;
-                    0
-                } with {
-                    return x => x,
-                    raise(e, k) => 0,
-                };
-                return PickedJob { found: true, task: t, stolen_from: Option::None };
-            }
-            Option::None => {}
-        }
-    }
-    let _ = handle Fail[RuntimeError] in {
-        pool.workers[w].lifo_streak = 0;
-        0
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    };
-    let even = mod_u64(ticks, 2) == 0;
-    let first_own = if even {
-        handle Fail[RuntimeError] in {
-            pop_front_task(inout pool.workers[w].pinned)
-        } with {
-            return x => x,
-            raise(e, k) => Option::None,
-        }
-    } else {
-        handle Fail[RuntimeError] in {
-            pop_front_task(inout pool.workers[w].local)
-        } with {
-            return x => x,
-            raise(e, k) => Option::None,
-        }
-    };
-    match first_own {
-        Option::Some(t) => {
-            return PickedJob { found: true, task: t, stolen_from: Option::None };
-        }
-        Option::None => {}
-    }
-    let second_own = if even {
-        handle Fail[RuntimeError] in {
-            pop_front_task(inout pool.workers[w].local)
-        } with {
-            return x => x,
-            raise(e, k) => Option::None,
-        }
-    } else {
-        handle Fail[RuntimeError] in {
-            pop_front_task(inout pool.workers[w].pinned)
-        } with {
-            return x => x,
-            raise(e, k) => Option::None,
-        }
-    };
-    match second_own {
-        Option::Some(t) => {
-            return PickedJob { found: true, task: t, stolen_from: Option::None };
-        }
-        Option::None => {}
-    }
-    let lifo_fb = exchange_lifo(inout pool.workers, w, Option::None);
-    match lifo_fb {
-        Option::Some(t) => {
-            return PickedJob { found: true, task: t, stolen_from: Option::None };
-        }
-        Option::None => {}
-    }
-    match pop_front_task(inout pool.injector) {
-        Option::Some(t) => {
-            return PickedJob { found: true, task: t, stolen_from: Option::None };
-        }
-        Option::None => {}
-    }
-    if n < 2 {
-        return PickedJob { found: false, task: empty_task(), stolen_from: Option::None };
-    }
-    let start = handle Fail[RuntimeError] in {
-        pool.workers[w].stats.steal_attempts = pool.workers[w].stats.steal_attempts +% 1;
-        rng_below(inout pool.workers[w].rng, n)
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    };
-    let mut k: u64 = 0;
-    loop {
-        if k >= n {
-            break;
-        }
-        let victim = mod_u64(start +% k, n);
-        if victim != w {
-            let stolen = try_steal_from(inout pool, w, victim);
-            if stolen.found {
-                return stolen;
-            }
-        }
-        k = k +% 1;
-    }
-    PickedJob { found: false, task: empty_task(), stolen_from: Option::None }
-}
-
-fn place_task(inout pool: SeededPool, w: u64, task: FiberTask, internal_spawn: bool) {
-    match task.home {
-        Option::Some(h) => {
-            let _ = handle Fail[RuntimeError] in {
-                pool.workers[h].pinned.push(task);
-                0
-            } with {
-                return x => x,
-                raise(e, k) => 0,
-            };
-        }
-        Option::None => {
-            if internal_spawn && pool.config.lifo_slot {
-                let prev_lifo = exchange_lifo(inout pool.workers, w, Option::Some(task));
-                match prev_lifo {
-                    Option::Some(displaced) => {
-                        let _ = handle Fail[RuntimeError] in {
-                            pool.workers[w].local.push(displaced);
-                            0
-                        } with {
-                            return x => x,
-                            raise(e, k) => 0,
-                        };
-                    }
-                    Option::None => {}
-                }
-            } else {
-                let _ = handle Fail[RuntimeError] in {
-                    pool.workers[w].local.push(task);
-                    0
-                } with {
-                    return x => x,
-                    raise(e, k) => 0,
-                };
-            }
-        }
-    }
-}
-
-fn worker_step(inout pool: SeededPool, w: u64) -> bool {
-    let job = next_job(inout pool, w);
-    if !job.found {
-        return false;
-    }
-    let t = job.task;
-    let ev = if pool.cancelled {
-        TraceEvent::TraceCancelled
-    } else {
-        t.event
-    };
-    let step_idx = pool.trace_step;
-    pool.trace_step = pool.trace_step +% 1;
-    pool.trace.push(TraceEntry {
-        step: step_idx,
-        worker: w,
-        fiber: t.id,
-        event: ev,
-        stolen_from: job.stolen_from,
-    });
-    let _ = handle Fail[RuntimeError] in {
-        pool.workers[w].stats.resumed = pool.workers[w].stats.resumed +% 1;
-        0
-    } with {
-        return x => x,
-        raise(e, k) => 0,
-    };
-    match t.spawn_child_yields {
-        Option::Some(cy) => {
-            let cid = FiberId { bits: pool.next_id };
-            pool.next_id = pool.next_id +% 1;
-            pool.live = pool.live +% 1;
-            let cev = if pool.cancelled {
-                TraceEvent::TraceCancelled
-            } else {
-                TraceEvent::TraceStart
-            };
-            place_task(
-                inout pool,
-                w,
-                FiberTask {
-                    id: cid,
-                    home: Option::None,
-                    remaining_yields: cy,
-                    fail_on_complete: false,
-                    result_tag: cid.bits,
-                    spawn_child_yields: Option::None,
-                    event: cev,
-                },
-                true,
-            );
-        }
-        Option::None => {}
-    }
-    if t.remaining_yields > 0 {
-        let next_t = FiberTask {
-            id: t.id,
-            home: t.home,
-            remaining_yields: t.remaining_yields -% 1,
-            fail_on_complete: t.fail_on_complete,
-            result_tag: t.result_tag,
-            spawn_child_yields: Option::None,
-            event: TraceEvent::TraceYield,
-        };
-        place_task(inout pool, w, next_t, false);
-    } else {
-        if pool.config.keep_results {
-            if t.fail_on_complete {
-                pool.failures.push(FailedFiber { id: t.id, code: t.result_tag });
-            } else {
-                pool.completed.push(CompletedFiber { id: t.id, tag: t.result_tag });
-            }
-        }
-        pool.live = pool.live -% 1;
-    }
-    true
-}
-
-// Steps the first worker that has a job, when one of them has.
-fn any_worker_steps(inout pool: SeededPool) -> bool {
-    for w in 0..pool.workers.len() {
-        if worker_step(inout pool, w) {
-            return true;
-        }
-    }
-    false
-}
-
-pub fn run_seeded(inout pool: SeededPool) -> PoolOutput {
-    pool.closed = true;
-    let n = pool.workers.len();
-    let mut chooser = rng_new(pool.config.seed, 0);
-    let mut idle_rounds: u64 = 0;
-    let limit = n *% 4;
-    loop {
-        if pool.live == 0 {
-            break;
-        }
-        let w = rng_below(inout chooser, n);
-        if worker_step(inout pool, w) {
-            idle_rounds = 0;
-            continue;
-        }
-        idle_rounds = idle_rounds +% 1;
-        if idle_rounds >= limit {
-            // Random picks can keep missing the one worker that has work.
-            if !any_worker_steps(inout pool) {
-                break;
-            }
-            idle_rounds = 0;
-        }
-    }
-    let mut wstats: ChunkSeq[WorkerStats] = ChunkSeq::new();
-    let mut i: u64 = 0;
-    loop {
-        if i >= n {
-            break;
-        }
-        let st = handle Fail[RuntimeError] in {
-            pool.workers[i].stats
-        } with {
-            return x => x,
-            raise(e, k) => empty_stats(),
-        };
-        wstats.push(st);
-        i = i +% 1;
-    }
-    PoolOutput {
-        completed: replace(inout pool.completed, ChunkSeq::new()),
-        failures: replace(inout pool.failures, ChunkSeq::new()),
-        workers: wstats,
-        trace: replace(inout pool.trace, ChunkSeq::new()),
-        abandoned: pool.live,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The epoll completion driver (`readiness.rs` over `epoll.rs`, #1938).
 //
@@ -2466,8 +1819,6 @@ pub fn io_error_buffer_too_long() -> u32 { 1000008 }
 // bytes within the file offsets `i64` holds.
 pub fn io_error_not_page_read() -> u32 { 1000009 }
 
-const MAX_FILE_OFFSET: u64 = 0x7fff_ffff_ffff_ffff;
-
 // A request the kernel owns: `buf` is its allocation of `max(len, 1)`
 // bytes.
 copy struct UringRequest {
@@ -2521,12 +1872,19 @@ pub struct UringDriver {
     cancellations: ChunkSeq[u64],
     cancel_requested: ChunkSeq[u64],
     eventfd: i32,
-    fixed_base: u64,
+    fixed: DmaSlab,
     fixed_free: ChunkSeq[u64],
-    // The registered 2 MiB pages of a page driver, at `fixed_base`; 0 for a
-    // driver with the small slab.
-    pages: u64,
 }
+
+// One contiguous registration per ring. A small slab has no huge pages.
+// The protected driver gives all pages a single shared I/O domain key.
+struct DmaSlab {
+    base: u64,
+    pages: u64,
+    key: i32,
+}
+
+const DEFAULT_KEY: i32 = 0;
 
 // One registered iovec per worker ring. Subranges all use buf_index
 // zero. A low memlock limit or an older kernel can refuse registration.
@@ -2534,12 +1892,6 @@ const FIXED_SLOTS: u64 = 4;
 const FIXED_SLOT_BYTES: u64 = 4096;
 const DIRECT_IO_SECTOR_BYTES: u64 = 512;
 
-// A page driver reads into registered 2 MiB hugetlb pages, one per read in
-// flight, and reports the OS error when the host cannot provide them.
-pub const URING_PAGE_BYTES: u64 = 2_097_152;
-pub const URING_MAX_PAGES: u32 = 256;
-// Each page's read and its cancellation.
-const URING_ENTRIES_PER_PAGE: u32 = 2;
 const MAP_PRIVATE_ANONYMOUS: i32 = 0x22;
 const MAP_HUGETLB: i32 = 0x40000;
 // The page size's base-2 logarithm, 21, in `MAP_HUGE_SHIFT` (26).
@@ -2595,9 +1947,95 @@ pub fn uring_driver_fixed_available(in d: UringDriver) -> u64 {
     d.fixed_free.len()
 }
 
-fn uring_release_buffer(inout d.{fixed_base, fixed_free, pages}: UringDriver, buf: u64)
+// The key number is local to the process. Callers use it to set the
+// permissions of Domain 1 while lending a buffer to a foreign library.
+pub fn uring_driver_dma_key(in d: UringDriver) -> Option[i32] {
+    if d.fixed.key == DEFAULT_KEY {
+        Option::None
+    } else {
+        Option::Some(d.fixed.key)
+    }
+}
+
+/// Owner of a Bridge call's registered byte slice. The driver moves
+/// with the page. Neither submission nor close can race a foreign loan.
+pub linear struct DmaPage {
+    driver: UringDriver,
+    length: u64,
+}
+
+fn loan_ready(in d: UringDriver, len: u64) -> bool {
+    d.fixed.base != 0
+        && can_lend_page(d.fixed.pages, d.fixed_free.len(), d.requests.len(), d.fixed.key, len)
+        && d.fixed_free.try_get(0) == Option::Some(d.fixed.base)
+}
+
+/// A refused loan returns its driver untouched. Clear every byte the
+/// protection key makes accessible, including the tail outside the slice.
+pub fn uring_lend_dma(sink driver: UringDriver, in bytes: Slice[u8]) -> Result[DmaPage, UringDriver]
     eff [Ffi[PulseSys]] {
-    if d.fixed_base != 0 && (buf -% d.fixed_base) < uring_region_bytes(d.pages) {
+    let length = bytes.len();
+    if !loan_ready(in driver, length) {
+        return Result::Err(driver);
+    }
+    let _ = memset(driver.fixed.base, 0, URING_PAGE_BYTES);
+    let _ = put_bytes(driver.fixed.base, in bytes);
+    Result::Ok(DmaPage { driver, length })
+}
+
+impl DmaPage {
+    /// Only for a nocapture CSlice[u8] argument for the life of this loan.
+    pub fn address(in self) -> u64 {
+        self.driver.fixed.base
+    }
+
+    pub fn len(in self) -> u64 {
+        self.length
+    }
+
+    pub fn key(in self) -> i32 {
+        self.driver.fixed.key
+    }
+
+    pub fn copy_to(in self, inout bytes: Slice[u8]) -> bool eff [Ffi[PulseSys]] {
+        if bytes.len() != self.length {
+            return false;
+        }
+        let _ = get_bytes(self.driver.fixed.base, inout bytes);
+        true
+    }
+
+    pub fn release(sink self) -> UringDriver {
+        let DmaPage { driver, length: _ } = self;
+        driver
+    }
+
+    /// Pass the very same page to WRITE_FIXED without copying it back
+    /// through an ordinary buffer. Both outcomes return the driver.
+    pub fn submit_write(
+        sink self,
+        fd: i32,
+        offset: u64,
+        token: u64,
+    ) -> (UringDriver, Result[RequestId, u32]) eff [Ffi[PulseSys]] {
+        let DmaPage { driver, length } = self;
+        let mut d = driver;
+        let issued = uring_submit_buffer(
+            inout d,
+            fd,
+            Operation::Write,
+            in "".as_bytes(),
+            Option::Some(length),
+            offset,
+            token,
+        );
+        (d, issued)
+    }
+}
+
+fn uring_release_buffer(inout d.{fixed.base, fixed.pages, fixed_free}: UringDriver, buf: u64)
+    eff [Ffi[PulseSys]] {
+    if d.fixed.base != 0 && (buf -% d.fixed.base) < uring_region_bytes(d.fixed.pages) {
         d.fixed_free.push(buf);
     } else {
         let _ = free(buf);
@@ -2681,7 +2119,7 @@ pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[Pulse
         Result::Ok(d) => d,
         Result::Err(e) => return Result::Err(e),
     };
-    d.fixed_base = uring_register_slab(d.fd, inout d.fixed_free);
+    d.fixed.base = uring_register_slab(d.fd, inout d.fixed_free);
     Result::Ok(d)
 }
 
@@ -2689,15 +2127,56 @@ pub fn uring_driver_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[Pulse
 // own registered 2 MiB hugetlb page, or `Err` with the error: the host must
 // reserve the pages and allow them to be locked.
 pub fn uring_driver_new_pages(pages: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
-    if pages == 0 || pages > URING_MAX_PAGES {
-        return Result::Err(io_error_invalid_entries());
+    registered_pages(pages, false)
+}
+
+// Domain 1 for network and storage I/O. Require huge pages, a hardware
+// protection key and fixed-buffer registration before accepting work.
+// On any failure report the OS error without falling back to the heap.
+pub fn uring_driver_new_dma(pages: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
+    registered_pages(pages, true)
+}
+
+fn protect_dma(base: u64, bytes: u64) -> Result[i32, u32] eff [Ffi[PulseSys]] {
+    let (key, e) = int_outcome(pkey_alloc(0, 0));
+    if key < 0 {
+        return Result::Err(e);
     }
-    let mut d = match uring_ring_new(pages *% URING_ENTRIES_PER_PAGE) {
+    if key == DEFAULT_KEY {
+        return Result::Err(io_error_unsupported());
+    }
+    let (rc, problem) = int_outcome(pkey_mprotect(base, bytes, PROT_READ_WRITE, key));
+    if rc < 0 {
+        let _ = pkey_free(key);
+        return Result::Err(problem);
+    }
+    Result::Ok(key)
+}
+
+fn release_pages(inout slab: DmaSlab) eff [Ffi[PulseSys]] {
+    let (rc, _) = int_outcome(munmap(slab.base, uring_region_bytes(slab.pages)));
+    // Releasing a key while any mapping still uses it would give that
+    // mapping to the next domain which receives the key.
+    if rc == 0 {
+        slab.base = 0;
+        slab.pages = 0;
+        if slab.key != DEFAULT_KEY {
+            let _ = pkey_free(slab.key);
+            slab.key = DEFAULT_KEY;
+        }
+    }
+}
+
+fn registered_pages(pages: u32, protected: bool) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] {
+    let Some(plan) = page_plan(pages) else {
+        return Result::Err(io_error_invalid_entries());
+    };
+    let mut d = match uring_ring_new(plan.entries) {
         Result::Ok(d) => d,
         Result::Err(e) => return Result::Err(e),
     };
     let count = widen_u64(pages);
-    let bytes = uring_region_bytes(count);
+    let bytes = plan.bytes;
     let (base, e) = address_outcome(mmap(
         0,
         bytes,
@@ -2710,14 +2189,26 @@ pub fn uring_driver_new_pages(pages: u32) -> Result[UringDriver, u32] eff [Ffi[P
         let _ = uring_driver_close(inout d);
         return Result::Err(e);
     }
+    let key = if protected {
+        match protect_dma(base, bytes) {
+            Result::Ok(key) => key,
+            Result::Err(problem) => {
+                uring_unmap(base, bytes);
+                let _ = uring_driver_close(inout d);
+                return Result::Err(problem);
+            },
+        }
+    } else {
+        DEFAULT_KEY
+    };
+    let mut slab = DmaSlab { base, pages: count, key };
     let refused = uring_register_region(d.fd, base, bytes);
     if refused != 0 {
         let _ = uring_driver_close(inout d);
-        uring_unmap(base, bytes);
+        release_pages(inout slab);
         return Result::Err(refused);
     }
-    d.fixed_base = base;
-    d.pages = count;
+    d.fixed = slab;
     for page in 0..count {
         d.fixed_free.push(base +% (page *% URING_PAGE_BYTES));
     }
@@ -2832,9 +2323,8 @@ fn uring_ring_new(entries: u32) -> Result[UringDriver, u32] eff [Ffi[PulseSys]] 
         cancellations: ChunkSeq::new[u64](),
         cancel_requested: ChunkSeq::new[u64](),
         eventfd: -1,
-        fixed_base: 0,
+        fixed: DmaSlab { base: 0, pages: 0, key: DEFAULT_KEY },
         fixed_free: ChunkSeq::new[u64](),
-        pages: 0,
     })
 }
 
@@ -2952,7 +2442,24 @@ pub fn uring_driver_submit(
     offset: u64,
     token: u64,
 ) -> Result[RequestId, u32] eff [Ffi[PulseSys]] {
-    let len = buffer.len();
+    uring_submit_buffer(inout d, fd, op, in buffer, Option::None, offset, token)
+}
+
+// A resident length is supplied only by a consumed DmaPage. Recheck
+// the page before popping it, so no substitute buffer is ever submitted.
+fn uring_submit_buffer(
+    inout d: UringDriver,
+    fd: i32,
+    op: Operation,
+    in buffer: Slice[u8],
+    resident: Option[u64],
+    offset: u64,
+    token: u64,
+) -> Result[RequestId, u32] eff [Ffi[PulseSys]] {
+    let len = resident.unwrap_or(buffer.len());
+    if resident.is_some() && (is_read(op) || !loan_ready(in d, len)) {
+        return Result::Err(io_error_invalid_length());
+    }
     if len > 4294967295 {
         return Result::Err(io_error_buffer_too_long());
     }
@@ -2968,11 +2475,16 @@ pub fn uring_driver_submit(
     if d.next >= uring_cancel_bit() {
         return Result::Err(io_error_ids_exhausted());
     }
-    let paged = d.pages != 0;
-    if paged
-        && (!is_read(op) || len == 0 || len > URING_PAGE_BYTES || offset > MAX_FILE_OFFSET -% len)
-    {
-        return Result::Err(io_error_not_page_read());
+    let paged = d.fixed.pages != 0;
+    if paged {
+        let fits = uring_dma_fits(len, offset);
+        if d.fixed.key == DEFAULT_KEY {
+            if !fits || !is_read(op) || offset == URING_CURRENT_OFFSET {
+                return Result::Err(io_error_not_page_read());
+            }
+        } else if !fits {
+            return Result::Err(io_error_invalid_length());
+        }
     }
     let fixed = if paged || (len > 0 && len <= FIXED_SLOT_BYTES) {
         d.fixed_free.pop().unwrap_or(0)
@@ -2993,7 +2505,7 @@ pub fn uring_driver_submit(
     if buf == 0 {
         return Result::Err(ENOMEM_ERR);
     }
-    if len > 0 {
+    if len > 0 && resident.is_none() {
         let _ = put_bytes(buf, in buffer);
     }
     let id = RequestId { bits: d.next };
@@ -3313,12 +2825,11 @@ pub fn uring_driver_close(inout d: UringDriver) -> u64 eff [Ffi[PulseSys]] {
     let _ = c_close(d.fd);
     // The last terminal CQE returns the last slot. Never free a slab
     // containing even one subrange the kernel could still access.
-    if d.pages != 0 && d.fixed_free.len() == d.pages {
-        uring_unmap(d.fixed_base, uring_region_bytes(d.pages));
-        d.fixed_base = 0;
-    } else if d.pages == 0 && d.fixed_base != 0 && d.fixed_free.len() == FIXED_SLOTS {
-        let _ = free(d.fixed_base);
-        d.fixed_base = 0;
+    if d.fixed.base != 0 && pages_drained(d.fixed.pages, d.fixed_free.len(), kept) {
+        release_pages(inout d.fixed);
+    } else if d.fixed.pages == 0 && d.fixed.base != 0 && d.fixed_free.len() == FIXED_SLOTS {
+        let _ = free(d.fixed.base);
+        d.fixed.base = 0;
     }
     kept
 }

@@ -1,0 +1,112 @@
+//! Remote frees in a fork-join job. The exit code identifies a failed check.
+use @vesper/alloc::{REMOTE_BATCH, SlabInbox, SlabKey, shard_slab, slab_inbox};
+
+const DESTINATION: u64 = 0;
+const SENDERS: u64 = 4;
+const WORKERS: u64 = SENDERS + 1;
+const CONTENDERS: u64 = 128;
+const SLOT_BYTES: u64 = 1024;
+const WORD_ALIGN: u64 = 8;
+const HEAP: u64 = 1;
+
+const PASS: u64 = 0;
+@allow(adhoc_sentinel_protocol, reason = "a code the program reports")
+const NO_SLAB: u64 = 1;
+@allow(adhoc_sentinel_protocol, reason = "a code the program reports")
+const NO_INBOX: u64 = 2;
+@allow(adhoc_sentinel_protocol, reason = "a code the program reports")
+const NO_SLOT: u64 = 3;
+const BAD_ROUTE: u64 = 4;
+const LOST_POST: u64 = 5;
+const BAD_COUNT: u64 = 6;
+const BAD_REUSE: u64 = 7;
+const OVERWRITE: u64 = 8;
+const REPLAY: u64 = 9;
+const BAD_IDENTITY: u64 = 10;
+
+struct Work {
+    keys: ChunkSeq[SlabKey],
+    inbox: SlabInbox,
+    sent: Atomic[u64],
+}
+
+fn producer(in work: Work, index: u64) {
+    let lo = index *% REMOTE_BATCH;
+    let hi = lo +% REMOTE_BATCH;
+    if work.inbox.post(index +% 1, in work.keys[lo..hi]) {
+        work.sent.fetch_add(1, MemoryOrder::Relaxed);
+    }
+}
+
+fn contend(in work: Work, index: u64) {
+    // Many attempts at one mailbox without an intervening receive.
+    if work.inbox.post(1, in work.keys[index..index +% 1]) {
+        work.sent.fetch_add(1, MemoryOrder::Relaxed);
+    }
+}
+
+fn main() -> u64 {
+    let mut slab = match shard_slab(HEAP, DESTINATION, SENDERS) {
+        Option::Some(pool) => pool,
+        Option::None => return NO_SLAB,
+    };
+    let Option::Some(inbox) = slab_inbox(in slab, WORKERS) else {
+        return NO_INBOX;
+    };
+    let mut keys = ChunkSeq::new[SlabKey]();
+    let total = SENDERS *% REMOTE_BATCH;
+    for _ in 0..total {
+        let Option::Some(key) = slab.allocate(SLOT_BYTES, WORD_ALIGN) else {
+            return NO_SLOT;
+        };
+        keys.push(key);
+    }
+    if inbox.post(DESTINATION, in keys[0..1])
+        || inbox.post(WORKERS, in keys[0..1])
+        || inbox.post(1, in keys[0..0])
+        || inbox.post(1, in keys.as_slice())
+    {
+        return BAD_ROUTE;
+    }
+    let work = Work { keys, inbox, sent: Atomic::new(0) };
+    parallel_for(in work, SENDERS, producer);
+    if work.sent.load(MemoryOrder::Acquire) != SENDERS || work.inbox.post(1, in work.keys[0..1]) {
+        return LOST_POST;
+    }
+    let mut other = match shard_slab(HEAP +% 1, DESTINATION, SENDERS) {
+        Option::Some(pool) => pool,
+        Option::None => return NO_SLAB,
+    };
+    if work.inbox.receive(inout other).is_some() {
+        return BAD_IDENTITY;
+    }
+    let Option::Some(result) = work.inbox.receive(inout slab) else {
+        return BAD_COUNT;
+    };
+    if result.released != total
+        || result.rejected != 0
+        || slab.stats().remote_batches != SENDERS
+        || slab.stats().live_blocks != 0
+        || slab.occupied_bytes() != 0
+    {
+        return BAD_COUNT;
+    }
+    // No page is left to grow into. All the original keys are stale.
+    for _ in 0..total {
+        if slab.allocate(SLOT_BYTES, WORD_ALIGN).is_none() {
+            return BAD_REUSE;
+        }
+    }
+    work.sent.store(0, MemoryOrder::Release);
+    parallel_for(in work, CONTENDERS, contend);
+    if work.sent.load(MemoryOrder::Acquire) != 1 {
+        return OVERWRITE;
+    }
+    let Option::Some(replay) = work.inbox.receive(inout slab) else {
+        return REPLAY;
+    };
+    if replay.released != 0 || replay.rejected != 1 || slab.stats().live_blocks != total {
+        return REPLAY;
+    }
+    PASS
+}

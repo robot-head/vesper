@@ -152,6 +152,7 @@ use @vesper/front::kinds::{
     k_wrap_sub_eq,
 };
 use @vesper/front::lex::{
+    follows_operand,
     lex,
     lex_raw,
     lex_sugar_with_limits,
@@ -176,6 +177,7 @@ use @vesper/front::parse::{
     REALTIME_ATTRIBUTE,
     SENTINEL_PACKED_ATTRIBUTE,
     TRUSTED_ATTRIBUTE,
+    block_arm_ends,
     bracket_member_at,
     bracket_type_at,
     dyn_trait_start,
@@ -244,6 +246,7 @@ use self::{
     ALIAS_PLAIN,
     ARRAY_LITERAL,
     ARRAY_REPEAT,
+    ARRAY_REPEAT_NAMED,
     ARRAY_TYPE,
     ASSOC_EQ_TYPE_NAME,
     AdtNode,
@@ -352,6 +355,7 @@ use self::{
     pat_at,
     set_generic_default_effects,
     set_generic_default_type,
+    stmt_at,
     type_at,
     type_name,
 };
@@ -362,6 +366,7 @@ use self::generators::{
     EX_INDEX,
     EX_MATCH,
     EX_STRUCT,
+    EX_TRY,
     GENERATOR_KEYWORD_NODE,
     GeneratorSource,
     INFERRED_TYPE,
@@ -401,7 +406,6 @@ use self::lazy::{
     forced_by,
     forced_in_place,
     forces_a_copy,
-    forces_first,
     forcing_variant,
     push_unreachable_arms,
 };
@@ -515,6 +519,9 @@ pub struct L {
     // End of the last consumed token (`Parser::end`).
     last: u64,
     no_struct: bool,
+    // Set for the expression that starts a statement, where `if` and `match`
+    // end at their `}`; elsewhere an operator may follow one.
+    statement_head: bool,
     // Type and row parameters in scope at an inline generator expression.
     inline_generics: u32,
     view_scopes: ChunkSeq[ViewScope],
@@ -541,6 +548,8 @@ pub struct L {
     // The capability labels in scope: those the enclosing function's and
     // closures' rows name, and those of the handlers around.
     labels: ChunkSeq[u32],
+    // The rows each method with type parameters of its own added.
+    method_rows: ChunkSeq[ItemRows],
     aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
@@ -3189,6 +3198,7 @@ const SYNTAX_DIAG: u8 = 2;
 const DUPLICATE_DISCRIMINANT_DIAG: u8 = 226;
 // E0228: a closed enum discriminant its representation type cannot hold.
 const DISCRIMINANT_RANGE_DIAG: u8 = 228;
+const ASSOCIATED_AXIS_MESSAGE: Str = "an associated type declares a usage bound: `copy`, `affine` or `linear`";
 
 // §43.1 gives the attribute and the row entry the same contract. Keep
 // explicit instances, labels and the row tail, and never add a second
@@ -3369,7 +3379,7 @@ fn quotient_decl(inout l: L, public: bool) -> u32 {
         if !at_method(in l) {
             break;
         }
-        let f = method(inout l, gs);
+        let f = method(inout l, gs, true);
         if attributes != 0 {
             has_attributes = true;
             let mut method = fn_at(in l, f);
@@ -3444,9 +3454,12 @@ fn impl_decl(inout l: L, start: u64) -> u32 {
                 bump(inout l);
             }
             let f = generator_method(inout l, start, t, gs, bounds);
+            if offset == 0 {
+                l.ast.private_methods.push(f);
+            }
             push(inout l, f);
         } else if at_method(in l) {
-            let f = method(inout l, gs);
+            let f = method(inout l, gs, true);
             push(inout l, f);
         } else {
             break;
@@ -3873,7 +3886,9 @@ fn at_method(in l: L) -> bool {
         || (at(in l, k_at()) && at_word(in l, 1, w_fip()))
 }
 
-fn method(inout l: L, impl_generics: u32) -> u32 {
+// A method of an `impl` or of a trait. An `inherent` one without `pub` is
+// private to its package.
+fn method(inout l: L, impl_generics: u32, inherent: bool) -> u32 {
     let mut realtime = false;
     let start = cur_start(in l);
     let mut fip = false;
@@ -3897,12 +3912,18 @@ fn method(inout l: L, impl_generics: u32) -> u32 {
     }
     let previous = l.inline_generics;
     l.inline_generics = impl_generics;
+    let before = rows_mark(in l);
     let f = function(inout l, false, fip);
+    let after = rows_mark(in l);
+    note_method_rows(inout l.method_rows, before, after);
     l.inline_generics = previous;
     if realtime {
         realtime_callback(inout l, f, start);
     } else if public || fip || inspect {
         set_fn_start(inout l, f, start);
+    }
+    if inherent && !public {
+        l.ast.private_methods.push(f);
     }
     f
 }
@@ -4981,7 +5002,6 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     let mut spines: u64 = 0;
     // The `!` child's parameter index and name.
     let mut spine_index = NO_SPINE;
-    let mut spine_name = none();
     loop {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
@@ -4995,7 +5015,6 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
         if spine {
             spines = inc(spines);
             spine_index = (mark(in l) -% parameters) / LAZY_PARAMETER_WORDS;
-            spine_name = name;
             check_spine(inout l, owner, t, bang, l.last);
         }
         val_declare(inout l, name, t, false, none(), false);
@@ -5050,12 +5069,7 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     }
     let params = list_from(inout l, param_mark);
     l.stk.truncate(parameters);
-    let first = if spine_index != NO_SPINE && forces_first(in l, value, spine_name) {
-        spine_index
-    } else {
-        NO_SPINE
-    };
-    describe_row(inout l, owner, variant, params, first);
+    describe_row(inout l, owner, variant, spine_index);
     let statements = mark(in l);
     let stmts = list_from(inout l, statements);
     let block = mk(inout l, EX_BLOCK, arrow, end, stmts, value, none());
@@ -5180,7 +5194,16 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
             i = inc(i);
         }
         rows.push(
-            LazyRow { owner, variant, path: none(), fields, delayed, params: 0, spine: NO_SPINE },
+            LazyRow {
+                owner,
+                variant,
+                path: none(),
+                fields,
+                delayed,
+                spine: NO_SPINE,
+                condition: Option::None,
+                split: false,
+            },
         );
         any = any || delayed;
         if significant_kind(in l, i) == k_comma() {
@@ -5194,17 +5217,7 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
         if let Option::Some(row) = rows.try_get(j) {
             // Interned only here, so that no other module's names move.
             let path = join_names(inout l, owner, in "::", row.variant);
-            l.lazy_rows.push(
-                LazyRow {
-                    owner,
-                    variant: row.variant,
-                    path,
-                    fields: row.fields,
-                    delayed: row.delayed,
-                    params: row.params,
-                    spine: row.spine,
-                },
-            );
+            l.lazy_rows.push(LazyRow { path, ..row });
         }
     }
     let mode = if copied { MODE_COPY } else { MODE_AFFINE };
@@ -5215,6 +5228,7 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
             generics: 0,
             declared: false,
             boxed: false,
+            refills: false,
             placed: false,
             placed_box: false,
         },
@@ -7173,6 +7187,20 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
                 if at_word(in l, 0, w_mod()) {
                     bump(inout l);
                 }
+                // The front end reads a bound on another axis for `migrate`.
+                // Nothing checks one on an associated type, so it is refused.
+                if node_ahead(in l, NodeKind::GenericModeAxis) {
+                    let start = cur_start(in l);
+                    bump(inout l);
+                    diag_push_limit(
+                        inout l.p.d,
+                        SYNTAX_DIAG,
+                        start,
+                        l.last,
+                        in ASSOCIATED_AXIS_MESSAGE.as_bytes(),
+                        max_diagnostics(),
+                    );
+                }
                 let md = mode(inout l);
                 if md == 3 { 2 } else { md }
             } else {
@@ -7185,7 +7213,10 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
             push(inout l, a.raw());
         } else if at(in l, k_fn()) {
             let bm = l.ast.m_bounds.len();
+            let before = rows_mark(in l);
             let f = function(inout l, true, false);
+            let after = rows_mark(in l);
+            note_method_rows(inout l.method_rows, before, after);
             later.push(f);
             unsupported_owned(inout l, bm);
         }
@@ -7297,7 +7328,7 @@ fn conformance_rest(
             push(inout l, a.raw());
         } else if at_method(in l) {
             let bm = l.ast.m_bounds.len();
-            let f = method(inout l, gs);
+            let f = method(inout l, gs, false);
             later.push(f);
             unsupported_owned(inout l, bm);
         }
@@ -7337,6 +7368,15 @@ fn is_block_like(k: u8) -> bool {
 }
 
 pub fn block(inout l: L) -> u32 {
+    // A block inside a header takes struct literals again.
+    let outer_struct = l.no_struct;
+    l.no_struct = false;
+    let e = block_body_expr(inout l);
+    l.no_struct = outer_struct;
+    e
+}
+
+fn block_body_expr(inout l: L) -> u32 {
     while lint_attr(inout l) {}
     let outer = vals_mark(in l);
     let start = cur_start(in l);
@@ -7465,6 +7505,7 @@ pub fn block(inout l: L) -> u32 {
             push(inout l, s);
         } else {
             let scoped_model = scoped_model_starts(in l);
+            l.statement_head = true;
             let e = expr(inout l);
             if eat(inout l, k_semi()) {
                 push_stmt(inout l, e);
@@ -7653,6 +7694,8 @@ fn core_while(in l: L) -> bool {
 
 pub fn expr(inout l: L) -> u32 {
     let k = kind(in l);
+    let statement = l.statement_head;
+    l.statement_head = false;
     if k == k_handle() && handle_starts(in l) {
         handle_expr(inout l)
     } else if scoped_model_starts(in l) {
@@ -7663,9 +7706,9 @@ pub fn expr(inout l: L) -> u32 {
         && (nth(in l, 2) == k_l_brace() || nth(in l, 2) == k_l_paren())
     {
         region(inout l)
-    } else if k == k_match() {
+    } else if k == k_match() && statement {
         match_expr(inout l)
-    } else if k == k_if() {
+    } else if k == k_if() && statement {
         if_expr(inout l)
     } else if k == k_lower() && at_word(in l, 0, w_loop()) && nth(in l, 1) == k_l_brace() {
         loop_expr(inout l)
@@ -8015,6 +8058,8 @@ fn match_expr(inout l: L) -> u32 {
     let writable = eat(inout l, k_inout());
     let mut value = restricted(inout l);
     expect(inout l, k_l_brace());
+    let outer_struct = l.no_struct;
+    l.no_struct = false;
     // Set by a first arm that names a variant of a lazy enum (`lazy.ves`).
     let mut scrutinee = Scrutinee { value, forced: Option::None, in_place: false };
     let mut first = true;
@@ -8051,7 +8096,11 @@ fn match_expr(inout l: L) -> u32 {
             none()
         };
         expect(inout l, k_fat_arrow());
-        let body = expr(inout l);
+        let body = if at(in l, k_l_brace()) && block_arm_ends(in l.p.t, idx(in l, 0), l.p.ntok) {
+            block(inout l)
+        } else {
+            expr(inout l)
+        };
         let block_body = ex(in l, body).kind == EX_BLOCK;
         let body = if guard == none() {
             body
@@ -8068,6 +8117,7 @@ fn match_expr(inout l: L) -> u32 {
             break;
         }
     }
+    l.no_struct = outer_struct;
     expect(inout l, k_r_brace());
     if let Option::Some(found) = scrutinee.forced {
         push_unreachable_arms(inout l, m, found, start);
@@ -8566,6 +8616,19 @@ fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u3
 const SCOPED_CALLEE: Str = "Region::scoped";
 const SCOPED_EXACT_CALLEE: Str = "Region::scoped_exact";
 const MAX_REGION_CAPACITY: u64 = 1073741824;
+// Where the parts of `const NAME: TYPE = NUMBER;` sit, in significant tokens
+// from `const`.
+const CONST_COLON_AT: u64 = 2;
+const CONST_EQ_AT: u64 = 4;
+const CONST_VALUE_AT: u64 = 5;
+const CONST_END_AT: u64 = 6;
+const UNIT_KIB: Str = "kib";
+const UNIT_MIB: Str = "mib";
+const UNIT_GIB: Str = "gib";
+const KIB_SHIFT: u32 = 10;
+const MIB_SHIFT: u32 = 20;
+const GIB_SHIFT: u32 = 30;
+const NO_UNIT: u32 = 64;
 const CLOSURE_EXPR_KIND: u8 = 15;
 const DECIMAL_ZERO_BYTE: u8 = 48;
 const DECIMAL_NINE_BYTE: u8 = 57;
@@ -8625,22 +8688,151 @@ fn type_arg_capacity(in l: L, ty_id: u32) -> u64 {
     0
 }
 
-fn expr_arg_capacity(in l: L, arg_id: u32) -> u64 {
-    if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
-        let e = ex(in l, arg.expr);
-        if e.kind == EX_LITERAL {
-            let v = lit_at(in l.ast, e.a);
-            if v.kind == LIT_INT
-                && !v.neg
-                && v.hi == 0
-                && v.bits > 0
-                && v.bits <= MAX_REGION_CAPACITY
-            {
-                return v.bits;
-            }
+// `bytes` units of `1 << shift`, or 0 outside 1 byte to 1 GiB.
+fn scaled_capacity(bytes: u64, shift: u32) -> u64 {
+    if bytes == 0 || bytes > wrapping_shr_u64(MAX_REGION_CAPACITY, shift) {
+        return 0;
+    }
+    wrapping_shl_u64(bytes, shift)
+}
+
+fn literal_capacity(in l: L, e: ExprNode) -> u64 {
+    if e.kind == EX_LITERAL {
+        let v = lit_at(in l.ast, e.a);
+        if v.kind == LIT_INT && !v.neg && v.hi == 0 {
+            return v.bits;
         }
     }
     0
+}
+
+// Both surface forms introduce the same lexical capability, including
+// the return clause that carries its capacity to the checked backends.
+fn region_handler(inout l: L, start: u64, end: u64, label: u32, marker: u32, body: u32) -> u32 {
+    let ret = identity_return(inout l, marker, body, false, l.s.ret);
+    let cm = mark(in l);
+    push(inout l, ret);
+    let clauses = list_from(inout l, cm);
+    let rg = l.s.region;
+    let eff_node = effect_node(inout l, label, rg, 0);
+    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
+}
+
+fn scoped_body(inout l: L, start: u64, end: u64, capacity: u64, closure_arg: u32) -> Option[u32] {
+    let arg = l.ast.args.get(idx_from_raw[ArgNode](closure_arg))?;
+    let mut clos = ex(in l, arg.expr);
+    if clos.kind == EX_BINARY && clos.a == l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id() {
+        clos = ex(in l, clos.b);
+    }
+    if clos.kind != CLOSURE_EXPR_KIND || list_len(in l.ast, clos.a) != 1 {
+        return Option::None;
+    }
+    let param = l.ast.params.get(idx_from_raw[ParamNode](list_at(in l.ast, clos.a, 0)))?;
+    let body_expr = ex(in l, clos.e);
+    let body = if body_expr.kind == EX_BLOCK {
+        clos.e
+    } else {
+        mk(inout l, EX_BLOCK, w(body_expr.start), w(body_expr.end), 0, clos.e, none())
+    };
+    let marker = generated_binder(inout l, in REGION_CAPACITY_PREFIX, capacity);
+    Option::Some(region_handler(inout l, start, end, param.name, marker, body))
+}
+
+// The shift of a byte unit, or `NO_UNIT`.
+fn unit_shift(in name: Slice[u8]) -> u32 {
+    if name.eq(in UNIT_KIB.as_bytes()) {
+        KIB_SHIFT
+    } else if name.eq(in UNIT_MIB.as_bytes()) {
+        MIB_SHIFT
+    } else if name.eq(in UNIT_GIB.as_bytes()) {
+        GIB_SHIFT
+    } else {
+        NO_UNIT
+    }
+}
+
+// The token index of the `s`th significant token, or the last token.
+fn sig_at(in l: L, s: u64) -> u64 {
+    match l.p.sig.try_get(s) {
+        Option::Some(i) => widen_u64(i),
+        Option::None => l.p.ntok -% 1,
+    }
+}
+
+// The capacity of the constant `name` of this file, when it is written
+// `const NAME: TYPE = NUMBER;` outside any braces, or 0. Constants may follow
+// their uses, so this reads the tokens. A constant's name starts with an upper
+// case letter, which no local can, so nothing shadows it.
+fn constant_capacity(in l: L, name: u32) -> u64 {
+    let count = l.p.sig.len();
+    let mut depth = 0u64;
+    for s in 0..count {
+        let token = sig_at(in l, s);
+        if tk(in l, token) == k_l_brace() {
+            depth = inc(depth);
+        }
+        if tk(in l, token) == k_r_brace() && depth > 0 {
+            depth = depth -% 1;
+        }
+        if depth != 0
+            || tword(in l, token) != w_const()
+            || tk(in l, sig_at(in l, s +% 1)) != k_upper()
+        {
+            continue;
+        }
+        let named = sig_at(in l, s +% 1);
+        if !l.ast.names
+            .symbol_eq(symbol_from_id(name), in l.text[tstart(in l, named)..tend(in l, named)])
+        {
+            continue;
+        }
+        // The type is one token: a capacity is a plain integer.
+        if tk(in l, sig_at(in l, s +% CONST_COLON_AT)) != k_colon()
+            || tk(in l, sig_at(in l, s +% CONST_EQ_AT)) != k_eq()
+        {
+            continue;
+        }
+        let number = sig_at(in l, s +% CONST_VALUE_AT);
+        let kind = tk(in l, number);
+        if kind != k_int() && kind != k_suffixed_int()
+            || tk(in l, sig_at(in l, s +% CONST_END_AT)) != k_semi()
+        {
+            return 0;
+        }
+        let start = tstart(in l, number);
+        let end = tend(in l, number);
+        let digits = if kind == k_suffixed_int() {
+            integer_suffix_start(in l.p.src.as_slice(), start, end)
+        } else {
+            end
+        };
+        let (ok, value) = integer_word(in l.p.src.as_slice(), start, digits);
+        return if ok { scaled_capacity(value, 0) } else { 0 };
+    }
+    0
+}
+
+// A region scope's capacity: a byte count, `n.kib()`, `n.mib()`, `n.gib()`, or a
+// constant of this file written as a byte count. 0 for anything else.
+fn capacity_expr(in l: L, expr: u32) -> u64 {
+    let e = ex(in l, expr);
+    if e.kind == EX_NAME {
+        return constant_capacity(in l, e.a);
+    }
+    if e.kind == EX_CALL && list_len(in l.ast, e.b) == 0 && list_len(in l.ast, e.c) == 0 {
+        let callee = ex(in l, e.a);
+        if callee.kind != EX_FIELD {
+            return 0;
+        }
+        let mut unit = String::new();
+        let _ = l.ast.names.resolve_into(symbol_from_id(callee.b), inout unit);
+        let shift = unit_shift(in unit.as_bytes());
+        if shift == NO_UNIT {
+            return 0;
+        }
+        return scaled_capacity(literal_capacity(in l, ex(in l, callee.a)), shift);
+    }
+    scaled_capacity(literal_capacity(in l, e), 0)
 }
 
 fn mk_call_or_scoped_region(
@@ -8662,69 +8854,47 @@ fn mk_call_or_scoped_region(
             return mk5(inout l, EX_CALL, start, end, callee, types, args, FORWARDED_CAP, none());
         }
     }
-    if target.kind == EX_NAME
-        && (l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_CALLEE)
-            || l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_EXACT_CALLEE))
+    // An integer on its own in brackets parses as an index. Only
+    // Region::scoped_exact[N](...) takes that index as a byte count.
+    let head = if target.kind == EX_INDEX {
+        ex(in l, target.a)
+    } else {
+        target
+    };
+    let exact = head.kind == EX_NAME
+        && l.ast.names.symbol_eq(symbol_from_id(head.a), in SCOPED_EXACT_CALLEE);
+    if exact
+        || (target.kind == EX_NAME
+            && l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_CALLEE))
     {
-        let mut cap_bytes: u64 = 0;
-        let mut closure_arg = none();
-        if list_len(in l.ast, types) == 1 && list_len(in l.ast, call_args) == 1 {
-            cap_bytes = type_arg_capacity(in l, list_at(in l.ast, types, 0));
-            closure_arg = list_at(in l.ast, call_args, 0);
-        } else if list_len(in l.ast, types) == 0 && list_len(in l.ast, call_args) == 2 {
-            cap_bytes = expr_arg_capacity(in l, list_at(in l.ast, call_args, 0));
-            closure_arg = list_at(in l.ast, call_args, 1);
-        }
-        if cap_bytes > 0 && closure_arg != none() {
-            if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](closure_arg)) {
-                let mut clos = ex(in l, arg.expr);
-                if clos.kind == EX_BINARY
-                    && clos.a == l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id()
-                {
-                    clos = ex(in l, clos.b);
-                }
-                if clos.kind == CLOSURE_EXPR_KIND && list_len(in l.ast, clos.a) == 1 {
-                    if let Option::Some(param) = l.ast.params
-                        .get(idx_from_raw[ParamNode](list_at(in l.ast, clos.a, 0)))
-                    {
-                        let body_expr = ex(in l, clos.e);
-                        let body = if body_expr.kind == EX_BLOCK {
-                            clos.e
-                        } else {
-                            mk(
-                                inout l,
-                                EX_BLOCK,
-                                w(body_expr.start),
-                                w(body_expr.end),
-                                0,
-                                clos.e,
-                                none(),
-                            )
-                        };
-                        l.buf.clear();
-                        l.buf.push_str(in REGION_CAPACITY_PREFIX);
-                        push_decimal(inout l.buf, cap_bytes);
-                        let marker = intern_buf(inout l);
-                        let ret = identity_return(inout l, marker, body, false, l.s.ret);
-                        let cm = mark(in l);
-                        push(inout l, ret);
-                        let clauses = list_from(inout l, cm);
-                        let rg = l.s.region;
-                        let eff_node = effect_node(inout l, param.name, rg, 0);
-                        return mk5(
-                            inout l,
-                            HANDLER_EXPR_KIND,
-                            start,
-                            end,
-                            eff_node,
-                            none(),
-                            none(),
-                            body,
-                            clauses,
-                        );
-                    }
-                }
+        let nt = list_len(in l.ast, types);
+        let na = list_len(in l.ast, call_args);
+        let mut capacity = 0u64;
+        if target.kind == EX_INDEX && nt == 0 && na == 1 {
+            capacity = capacity_expr(in l, target.b);
+        } else if target.kind == EX_NAME && nt == 1 && na == 1 {
+            capacity = type_arg_capacity(in l, list_at(in l.ast, types, 0));
+        } else if target.kind == EX_NAME && nt == 0 && na == 2 {
+            let first = list_at(in l.ast, call_args, 0);
+            if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](first)) {
+                capacity = capacity_expr(in l, arg.expr);
             }
+        }
+        if capacity != 0 {
+            let closure_arg = list_at(in l.ast, call_args, na -% 1);
+            if let Option::Some(body) = scoped_body(inout l, start, end, capacity, closure_arg) {
+                return body;
+            }
+        }
+        // The checker reports a scope call with a plain path that is left as
+        // it is (E0797). The indexed form has no path for it to match.
+        if target.kind == EX_INDEX {
+            declaration_error(
+                inout l,
+                start,
+                end,
+                in "region capacity must be between 1 byte and 1 GiB",
+            );
         }
     }
     if let Option::Some(receiver) = wire_view_receiver(inout l, callee, target, types, call_args) {
@@ -8780,25 +8950,20 @@ fn region(inout l: L) -> u32 {
         if at(in l, k_int()) {
             let li = literal(inout l);
             let v = lit_at(in l.ast, li);
-            if v.kind == 1 && !v.neg && v.hi == 0 && v.bits > 0 && v.bits <= 1073741824 {
+            if v.kind == LIT_INT
+                && !v.neg
+                && v.hi == 0
+                && v.bits > 0
+                && v.bits <= MAX_REGION_CAPACITY
+            {
                 capacity = v.bits;
             }
         }
         expect(inout l, k_r_paren());
-        l.buf.clear();
-        l.buf.push_str(in REGION_CAPACITY_PREFIX);
-        push_decimal(inout l.buf, capacity);
-        marker = intern_buf(inout l);
+        marker = generated_binder(inout l, in REGION_CAPACITY_PREFIX, capacity);
     }
     let body = block(inout l);
-    let end = l.last;
-    let ret = identity_return(inout l, marker, body, false, l.s.ret);
-    let cm = mark(in l);
-    push(inout l, ret);
-    let clauses = list_from(inout l, cm);
-    let rg = l.s.region;
-    let eff_node = effect_node(inout l, label, rg, 0);
-    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
+    region_handler(inout l, start, l.last, label, marker, body)
 }
 
 fn cast_operand(inout l: L, k: u8, lhs: u32) -> u32 {
@@ -9227,7 +9392,13 @@ fn postfix(inout l: L) -> u32 {
     let mut e = primary(inout l);
     loop {
         let k = kind(in l);
-        if !(k == k_l_paren() || k == k_l_bracket() || k == k_dot() || k == k_question()) {
+        let twice_tried = k == k_coalesce() && follows_operand(nth(in l, 1));
+        if !(k == k_l_paren()
+            || k == k_l_bracket()
+            || k == k_dot()
+            || k == k_question()
+            || twice_tried)
+        {
             break;
         }
         if k == k_dot() && nth(in l, 1) == k_l_brace() {
@@ -9318,10 +9489,17 @@ fn postfix(inout l: L) -> u32 {
             let f = lower(inout l);
             let end = l.last;
             e = mk(inout l, 7, start, end, e, f, none());
+        } else if twice_tried {
+            // Each `?` of the pair ends at its own character.
+            let first_end = cur_start(in l) +% 1;
+            bump(inout l);
+            let end = l.last;
+            let inner = mk(inout l, EX_TRY, start, first_end, e, none(), none());
+            e = mk(inout l, EX_TRY, start, end, inner, none(), none());
         } else {
             bump(inout l);
             let end = l.last;
-            e = mk(inout l, 9, start, end, e, none(), none());
+            e = mk(inout l, EX_TRY, start, end, e, none(), none());
         }
     }
     e
@@ -9553,13 +9731,20 @@ fn array_literal(inout l: L, start: u64) -> u32 {
         }
         let value = dexpr(inout l);
         if l.stk.len() == m && eat(inout l, k_semi()) {
+            if at_path_root(in l) || at(in l, k_lower()) || at(in l, k_upper()) {
+                let (count, _) = qualified_path(inout l);
+                expect(inout l, k_r_bracket());
+                let end = l.last;
+                return splat(inout l, value, 1, ARRAY_REPEAT_NAMED, count, start, end);
+            }
             let mut n = array_length(inout l);
             expect(inout l, k_r_bracket());
-            if saturating_mul_u64(expr_leaves(in l.ast, value), n) > max_array_length() {
+            let leaves = array_leaves(in l.ast, value, max_array_length());
+            if saturating_mul_u64(leaves, n) > max_array_length() {
                 n = 0;
             }
             let end = l.last;
-            return splat(inout l, value, n, start, end);
+            return splat(inout l, value, n, ARRAY_REPEAT, none(), start, end);
         }
         push(inout l, value);
         if !eat(inout l, k_comma()) {
@@ -9572,18 +9757,50 @@ fn array_literal(inout l: L, start: u64) -> u32 {
     mk(inout l, EX_TUPLE, start, end, values, ARRAY_LITERAL, none())
 }
 
-fn expr_leaves(in a: Ast, e: u32) -> u64 {
+// The scalar elements `e` gives an array: those of each element of a tuple or
+// array literal, and 1 for anything else. A `[x; n]` of an `x` with an effect
+// is a block that binds `x` once and writes its name `n` times. Counting
+// stops past `limit`, so it takes time by the limit, not by the elements.
+pub fn array_leaves(in a: Ast, e: u32, limit: u64) -> u64 {
     let n = expr_at(in a, e);
-    if n.kind == 3 {
+    if n.kind == EX_TUPLE {
         let mut sum: u64 = 0;
         for i in 0..list_len(in a, n.a) {
-            sum = saturating_add_u64(sum, expr_leaves(in a, list_at(in a, n.a, i)));
+            sum = saturating_add_u64(sum, array_leaves(in a, list_at(in a, n.a, i), limit));
+            if sum > limit {
+                break;
+            }
         }
         if sum == 0 { 1 } else { sum }
-    } else if n.kind == 5 && n.b != none() {
-        expr_leaves(in a, n.b)
+    } else if n.kind == EX_BLOCK && n.b != none() {
+        let value = repeated_value(in a, n);
+        if value == none() {
+            array_leaves(in a, n.b, limit)
+        } else {
+            let copies = list_len(in a, expr_at(in a, n.b).a);
+            saturating_mul_u64(array_leaves(in a, value, limit), copies)
+        }
     } else {
         1
+    }
+}
+
+// The `x` that the block `block` repeats, or none when it is not a `[x; n]`.
+pub fn repeated_value(in a: Ast, block: ExprNode) -> u32 {
+    let tail = expr_at(in a, block.b);
+    if tail.kind != EX_TUPLE
+        || (tail.b != ARRAY_REPEAT && tail.b != ARRAY_REPEAT_NAMED)
+        || list_len(in a, block.a) != 1
+        || list_len(in a, tail.a) == 0
+    {
+        return none();
+    }
+    let binding = stmt_at(in a, list_at(in a, block.a, 0));
+    let first = expr_at(in a, list_at(in a, tail.a, 0));
+    if first.kind == EX_NAME && pat_at(in a, binding.pat).a == first.a {
+        binding.value
+    } else {
+        none()
     }
 }
 
@@ -9609,15 +9826,17 @@ fn pure_operand(in a: Ast, e: u32) -> bool {
     }
 }
 
-// `[value; n]` as the `n`-tuple of `value` (`splat`).
-fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
+// `[value; n]` as the `n`-tuple of `value` (`splat`). `marker` is
+// `ARRAY_REPEAT`, or `ARRAY_REPEAT_NAMED` with `n` 1 and the length's name in
+// `count`.
+fn splat(inout l: L, value: u32, n: u64, marker: u32, count: u32, start: u64, end: u64) -> u32 {
     if pure_operand(in l.ast, value) {
         let m = mark(in l);
         for i in 0..n {
             push(inout l, value);
         }
         let values = list_from(inout l, m);
-        return mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
+        return mk(inout l, EX_TUPLE, start, end, values, marker, count);
     }
     let vs = espan_start(in l, value);
     let ve = espan_end(in l, value);
@@ -9634,7 +9853,7 @@ fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
         push(inout l, name);
     }
     let values = list_from(inout l, m);
-    let tail = mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
+    let tail = mk(inout l, EX_TUPLE, start, end, values, marker, count);
     mk(inout l, 5, start, end, stmts, tail, none())
 }
 
@@ -10327,6 +10546,7 @@ fn lower_permanent(
         pos: 0,
         last: 0,
         no_struct: false,
+        statement_head: false,
         inline_generics: 0,
         view_scopes: ChunkSeq::new[ViewScope](),
         conditional_pattern: false,
@@ -10344,6 +10564,7 @@ fn lower_permanent(
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -10877,6 +11098,7 @@ fn lower_core_bytes_limited(
         pos: 0,
         last: 0,
         no_struct: false,
+        statement_head: false,
         inline_generics: 0,
         view_scopes: ChunkSeq::new[ViewScope](),
         conditional_pattern: false,
@@ -10894,6 +11116,7 @@ fn lower_core_bytes_limited(
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -10917,7 +11140,9 @@ fn lower_core_bytes_limited(
         return l;
     }
     run(inout l);
-    if l.desync == 0 && l.p.d.code.is_empty() {
+    // A package's import names must be resolved before an instance can
+    // find its declaration. Its caller may live in a different file.
+    if constant_lowering == ConstantLowering::Standalone && l.desync == 0 && l.p.d.code.is_empty() {
         let _ = specialize_regions(inout l.ast);
     }
     l
@@ -11003,6 +11228,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
+        statement_head: false,
         inline_generics: 0,
         view_scopes: ChunkSeq::new[ViewScope](),
         conditional_pattern: false,
@@ -11020,6 +11246,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -11075,6 +11302,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         pos: 0,
         last: 0,
         no_struct: false,
+        statement_head: false,
         inline_generics: 0,
         view_scopes: ChunkSeq::new[ViewScope](),
         conditional_pattern: false,
@@ -11092,6 +11320,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -11110,6 +11339,195 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         lazy_enums: ChunkSeq::new[LazyEnum](),
         lazy_rows: ChunkSeq::new[LazyRow](),
         lazy_forced: ChunkSeq::new[ForcedMatch](),
+    }
+}
+
+// The arena rows one item with type parameters added.
+copy struct ItemRows {
+    generics_from: u64,
+    generics_to: u64,
+    types_from: u64,
+    types_to: u64,
+    bounds_from: u64,
+    bounds_to: u64,
+    exprs_from: u64,
+    exprs_to: u64,
+}
+
+// What follows a type parameter's name to make it a name of its own. No
+// source name holds it.
+const SHADOWING_PARAM_MARK: Str = "'";
+const PATH_SEPARATOR: Str = "::";
+// Where a projection's argument list names the member.
+const PROJECTION_MEMBER: u64 = 2;
+
+// Where the arenas that renaming a type parameter reads end now.
+fn rows_mark(in l: L) -> ItemRows {
+    let generics = l.ast.generics.len();
+    let types = l.ast.types.len();
+    let bounds = l.ast.bounds.len();
+    let exprs = l.ast.exprs.len();
+    ItemRows {
+        generics_from: generics,
+        generics_to: generics,
+        types_from: types,
+        types_to: types,
+        bounds_from: bounds,
+        bounds_to: bounds,
+        exprs_from: exprs,
+        exprs_to: exprs,
+    }
+}
+
+// Notes the rows a method with type parameters of its own added between the
+// marks `before` and `after`.
+fn note_method_rows(inout methods: ChunkSeq[ItemRows], before: ItemRows, after: ItemRows) {
+    if after.generics_from == before.generics_from {
+        return;
+    }
+    let mut rows = before;
+    rows.generics_to = after.generics_from;
+    rows.types_to = after.types_from;
+    rows.bounds_to = after.bounds_from;
+    rows.exprs_to = after.exprs_from;
+    methods.push(rows);
+}
+
+// A method's type parameter is in scope in that method only, so the item's own
+// rows end where its first method's parameters start.
+fn item_noting_params(inout l: L, inout noted: ChunkSeq[ItemRows]) {
+    let mut rows = rows_mark(in l);
+    let first_method = l.method_rows.len();
+    item(inout l);
+    if l.ast.generics.len() == rows.generics_from {
+        return;
+    }
+    let mut header_end = l.ast.generics.len();
+    for i in first_method..l.method_rows.len() {
+        if let Option::Some(method) = l.method_rows.try_get(i) {
+            if method.generics_from < header_end {
+                header_end = method.generics_from;
+            }
+        }
+    }
+    rows.generics_to = header_end;
+    rows.types_to = l.ast.types.len();
+    rows.bounds_to = l.ast.bounds.len();
+    rows.exprs_to = l.ast.exprs.len();
+    noted.push(rows);
+    for i in first_method..l.method_rows.len() {
+        if let Option::Some(method) = l.method_rows.try_get(i) {
+            noted.push(method);
+        }
+    }
+}
+
+// A type parameter named like a struct or enum of the module shadows it
+// inside its item. Types are told apart by name, so the parameter and each
+// use of it take a name of their own.
+fn shadow_declared_types(inout l: L, in noted: Slice[ItemRows]) {
+    for i in 0..noted.len() {
+        let Option::Some(rows) = noted.try_get(i) else {
+            continue;
+        };
+        for g in rows.generics_from..rows.generics_to {
+            let Option::Some(generic) = l.ast.generics.get(idx_from_raw[GenericNode](n32(g))) else {
+                continue;
+            };
+            if generic.row || !declares_type(in l, generic.name) {
+                continue;
+            }
+            let mark = l.ast.names.intern(in SHADOWING_PARAM_MARK).id();
+            let alias = join_names(inout l, generic.name, in "", mark);
+            rename_type_param(inout l, rows, generic.name, alias);
+        }
+    }
+}
+
+fn declares_type(in l: L, name: u32) -> bool {
+    for i in 0..l.ast.adts.len() {
+        if let Option::Some(adt) = l.ast.adts.get(idx_from_raw[AdtNode](n32(i))) {
+            if adt.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rename_type_param(inout l: L, rows: ItemRows, name: u32, alias: u32) {
+    for g in rows.generics_from..rows.generics_to {
+        let id = idx_from_raw[GenericNode](n32(g));
+        if let Option::Some(generic) = l.ast.generics.get(id) {
+            if generic.name == name {
+                l.ast.generics
+                    .set(id, GenericNode { name: alias, bound: generic.bound, row: generic.row });
+            }
+        }
+    }
+    // The last argument of a projection names a member of the trait, which
+    // keeps its name.
+    let mut members = ChunkSeq::new[u32]();
+    for t in rows.types_from..rows.types_to {
+        if let Option::Some(node) = l.ast.types.get(idx_from_raw[TypeNode](n32(t))) {
+            if node.kind == TYPE_NAMED && node.a == l.s.projection {
+                members.push(list_at(in l.ast, node.b, PROJECTION_MEMBER));
+            }
+        }
+    }
+    for t in rows.types_from..rows.types_to {
+        let id = idx_from_raw[TypeNode](n32(t));
+        let mut member = false;
+        for m in 0..members.len() {
+            member = member || w(u32_at(in members, m)) == t;
+        }
+        if member {
+            continue;
+        }
+        if let Option::Some(node) = l.ast.types.get(id) {
+            if node.kind == TYPE_NAMED && node.a == name {
+                let mut renamed = node;
+                renamed.a = alias;
+                l.ast.types.set(id, renamed);
+            }
+        }
+    }
+    for b in rows.bounds_from..rows.bounds_to {
+        let id = idx_from_raw[BoundNode](n32(b));
+        if let Option::Some(bound) = l.ast.bounds.get(id) {
+            if bound.param == name {
+                let mut renamed = bound;
+                renamed.param = alias;
+                l.ast.bounds.set(id, renamed);
+            }
+        }
+    }
+    // `T::item` names the parameter at the head of the path.
+    let mut head = String::new();
+    l.ast.names.resolve_into(symbol_from_id(name), inout head);
+    head.push_str(in PATH_SEPARATOR);
+    let mut path = String::new();
+    for e in rows.exprs_from..rows.exprs_to {
+        let id = idx_from_raw[ExprNode](n32(e));
+        let Option::Some(node) = l.ast.exprs.get(id) else {
+            continue;
+        };
+        // A call names its callee through an `EX_NAME` node of its own.
+        if node.kind != EX_NAME {
+            continue;
+        }
+        if !branch_name_has_prefix(in l, node.a, in head.as_str()) {
+            continue;
+        }
+        path.clear();
+        l.ast.names.resolve_into(symbol_from_id(node.a), inout path);
+        l.buf.clear();
+        push_name(inout l, alias);
+        l.buf.push_str(in PATH_SEPARATOR);
+        l.buf.push_str(in path.as_str()[head.len()..path.len()]);
+        let mut renamed = node;
+        renamed.a = intern_buf(inout l);
+        l.ast.exprs.set(id, renamed);
     }
 }
 
@@ -11133,19 +11551,18 @@ fn run(inout l: L) {
     // `contextual_item_names`: `fn break` and friends stay names.
     let mut prev_fn = false;
     let mut depth: u64 = 0;
-    let mut skipping_test = false;
+    let mut in_test = false;
     let nsig = l.p.sig.len();
     for j in 0..nsig {
         let i = w(u32_at(in l.p.sig, j));
         let k = tk(in l, i);
-        if !l.tests
-            && depth == 0
+        if depth == 0
             && k == k_lower()
             && tword(in l, i) == w_test()
             && inc(j) < nsig
             && tk(in l, w(u32_at(in l.p.sig, inc(j)))) == k_l_brace()
         {
-            skipping_test = true;
+            in_test = true;
         }
         if k == k_l_brace() {
             depth = inc(depth);
@@ -11154,10 +11571,12 @@ fn run(inout l: L) {
                 depth = depth -% 1;
             }
             if depth == 0 {
-                skipping_test = false;
+                in_test = false;
             }
         }
-        if !skipping_test && prev_fn && k == k_lower() {
+        // A method can only be named after a `.` or a path.
+        let free = depth == 0 || in_test && depth == 1;
+        if free && (l.tests || !in_test) && prev_fn && k == k_lower() {
             let wd = tword(in l, i);
             let contextual = wd == w_break()
                 || wd == w_continue()
@@ -11175,6 +11594,7 @@ fn run(inout l: L) {
     if !l.p.surface {
         scan_lazy_enums(inout l);
     }
+    let mut generic_items: ChunkSeq[ItemRows] = ChunkSeq::new[ItemRows]();
     loop {
         if at(in l, k_eof()) {
             break;
@@ -11189,7 +11609,7 @@ fn run(inout l: L) {
                 let before = l.pos;
                 let first_fn = l.ast.fns.len();
                 let first_expr = l.ast.exprs.len();
-                item(inout l);
+                item_noting_params(inout l, inout generic_items);
                 mark_ghost_tests(inout l, first_fn, first_expr);
                 if l.pos == before {
                     bump(inout l);
@@ -11199,12 +11619,13 @@ fn run(inout l: L) {
             continue;
         }
         let before = l.pos;
-        item(inout l);
+        item_noting_params(inout l, inout generic_items);
         if l.pos == before {
             bump(inout l);
         }
     }
     if !l.p.surface {
+        shadow_declared_types(inout l, in generic_items.as_slice());
         lower_simd_views(inout l);
         expand(inout l);
         // Package resolution binds a value enum's name itself (`bind_group`):
@@ -11220,6 +11641,7 @@ fn run(inout l: L) {
         if l.constant_lowering == ConstantLowering::Standalone {
             lower_const_uses(inout l);
             expand_constant_array_types(inout l);
+            expand_constant_repeats(inout l);
         }
         // As in Rust (`parser.rs`): aliases expand unless the parse halted, even
         // after a syntax error.
@@ -11474,6 +11896,126 @@ fn surface_macro_call(inout l: L, start: u64) -> u32 {
     let end = l.last;
     let values = list_from(inout l, m);
     mk(inout l, 3, start, end, values, none(), none())
+}
+
+// The `[x; N]` literals of a standalone module (`ARRAY_REPEAT_NAMED`) whose
+// `N` is a constant the module declares: each becomes the tuple of its
+// element, as the package renamer writes it. One left marked is refused by
+// `check` (E0221).
+fn expand_constant_repeats(inout l: L) {
+    if l.ast.constants.is_empty() {
+        return;
+    }
+    let mut lit_of = ChunkSeq::new[u32]();
+    lit_of.resize(l.ast.names.len(), none());
+    for i in 0..l.ast.constants.len() {
+        let declaration = constant_at(in l, i);
+        lit_of.try_set(w(declaration.name), declaration.literal);
+    }
+    // The constant that sized each repeat, by expression id.
+    let mut sized = ChunkSeq::new[u32]();
+    sized.resize(l.ast.exprs.len(), none());
+    let mut remaining = ARRAY_EXPANSION_LIMIT;
+    // An inner literal has a smaller id than the one that holds it.
+    for id in 0..l.ast.exprs.len() {
+        let mut node = ex(in l, n32(id));
+        if node.kind != EX_TUPLE || node.b != ARRAY_REPEAT_NAMED {
+            refuse_oversized_repeat(inout l, node, n32(id), in sized.as_slice());
+            continue;
+        }
+        sized.try_set(id, node.c);
+        let literal = match lit_of.try_get(w(node.c)) {
+            Option::Some(found) => found,
+            Option::None => none(),
+        };
+        if literal == none() {
+            continue;
+        }
+        let value = lit_at(in l.ast, literal);
+        if value.kind != LIT_INT || value.neg || value.hi != 0 {
+            continue;
+        }
+        let length = value.bits;
+        let element = list_at(in l.ast, node.a, 0);
+        let leaves = array_leaves(in l.ast, element, max_array_length());
+        let elements = saturating_mul_u64(leaves, length);
+        if length > max_array_length() || elements > max_array_length() || length > remaining {
+            continue;
+        }
+        remaining = remaining -% length;
+        let m = mark(in l);
+        for _ in 0..length {
+            push(inout l, element);
+        }
+        node.a = list_from(inout l, m);
+        node.b = ARRAY_REPEAT;
+        node.c = none();
+        l.ast.exprs.set(idx_from_raw[ExprNode](n32(id)), node);
+    }
+}
+
+// A `[x; n]` whose `x` holds constant-length repeats was sized before they
+// were: past the element limit it goes back to one copy, marked as the repeat
+// of an unusable length, which the checker reports (E0221).
+fn refuse_oversized_repeat(inout l: L, node: ExprNode, id: u32, in sized: Slice[u32]) {
+    let repeat = if node.kind == EX_TUPLE && node.b == ARRAY_REPEAT {
+        id
+    } else if node.kind == EX_BLOCK && node.b != none() {
+        if repeated_value(in l.ast, node) == none() {
+            return;
+        }
+        node.b
+    } else {
+        return;
+    };
+    if array_leaves(in l.ast, id, max_array_length()) <= max_array_length() {
+        return;
+    }
+    let length = inner_length(in l, id, in sized);
+    if length == none() {
+        return;
+    }
+    let mut copies = ex(in l, repeat);
+    let m = mark(in l);
+    push(inout l, list_at(in l.ast, copies.a, 0));
+    copies.a = list_from(inout l, m);
+    copies.b = ARRAY_REPEAT_NAMED;
+    copies.c = length;
+    l.ast.exprs.set(idx_from_raw[ExprNode](repeat), copies);
+}
+
+// The constant that sizes the outermost sized repeat at or inside `e`, or
+// none.
+fn inner_length(in l: L, e: u32, in sized: Slice[u32]) -> u32 {
+    let n = ex(in l, e);
+    let own = sized.try_get(w(e)).unwrap_or(none());
+    if own != none() {
+        own
+    } else if n.kind == EX_TUPLE && n.b == ARRAY_REPEAT && list_len(in l.ast, n.a) != 0 {
+        // Every copy is the same element.
+        inner_length(in l, list_at(in l.ast, n.a, 0), in sized)
+    } else if n.kind == EX_TUPLE {
+        let mut found = none();
+        for i in 0..list_len(in l.ast, n.a) {
+            found = inner_length(in l, list_at(in l.ast, n.a, i), in sized);
+            if found != none() {
+                break;
+            }
+        }
+        found
+    } else if n.kind == EX_BLOCK && n.b != none() {
+        let tail = sized.try_get(w(n.b)).unwrap_or(none());
+        let value = repeated_value(in l.ast, n);
+        if tail != none() {
+            tail
+        } else if value != none() {
+            inner_length(in l, value, in sized)
+        } else {
+            inner_length(in l, n.b, in sized)
+        }
+    } else {
+        none()
+    }
 }
 
 // The unexpanded array types (`unexpanded_array`) of a standalone module whose

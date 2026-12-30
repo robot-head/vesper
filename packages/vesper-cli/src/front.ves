@@ -124,6 +124,7 @@ use @vesper/lean-extract::{
 use @vesper/run-input::JIT_ENTRY_ARGUMENTS;
 use @vesper/stage2::stage2_lower_dir_for_evaluation;
 use @vesper/stage2::loader::PackageGraph;
+use self::verify_extract::{CONTRACTS_DROPPED, drops_contracts};
 use super::bpf::build_bpf;
 use super::build::{
     BuildUi,
@@ -144,7 +145,7 @@ use super::build::{
     park_build_frame,
     source_contract,
 };
-use super::schema_build::check_schema_package;
+use super::schema_build::{check_schema_package, generated_overlays};
 use super::single::{in_source_file, package_new, package_remove, scratch_directory};
 use super::verified::build_verified;
 use super::wasm::build_wasm;
@@ -709,7 +710,7 @@ fn checked_command(
     }
     if held
         && (o.command == cmd_run() || o.command == cmd_jit())
-        && source_needs_package_checker(in source, false)
+        && source_needs_package_checker(in source)
     {
         let path = value(in o, slot_input());
         let entry = value(in o, slot_entry());
@@ -784,6 +785,11 @@ fn checked_command(
         && (is(in o, slot_format(), in FORMAT_LEAN)
             || is(in o, slot_format(), in FORMAT_LEAN_REPORT))
     {
+        // `source` has its contracts erased; the session keeps it as written.
+        let written = s.original_source();
+        if drops_contracts(in written.as_slice()) {
+            print(stderr_stream(), in CONTRACTS_DROPPED.as_bytes());
+        }
         return emit_lean_checked(inout s, in o, in proofs);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_LEAN_NOTATIONS) {
@@ -813,7 +819,7 @@ fn retry_package_check(
     code: i64,
     base: u64,
     inout errors: bool,
-) -> i64 eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     // The Stage 2 front reads the package from disk, so it cannot answer for
     // buffers that stand in for its files.
     if !dh_overlays(in s).is_empty() {
@@ -888,7 +894,7 @@ fn stage2_front(
 }
 
 fn retry_loaded_package(in s: HostSession, in o: Options, code: i64, inout errors: bool) -> i64
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let path = value(in o, slot_input());
     let typed = typer_accepts(in s, in o, in path.as_slice(), code, inout errors);
     if typed != 0 {
@@ -983,7 +989,7 @@ fn jit_typed_source(in s: HostSession, in o: Options) -> i64
 // The session's `step_run`, then `run_objects` for a program with `dyn`
 // objects, or a source file with a generator, that it declines.
 fn run_on_evaluator(inout s: HostSession, in o: Options) -> i64
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let r = step(inout s, step_run());
     if !is_failure(r) {
         return 0;
@@ -999,7 +1005,7 @@ fn run_on_evaluator(inout s: HostSession, in o: Options) -> i64
 // since the Stage 2 compiler's lowering has the objects' vtables. A program it
 // cannot lower keeps the session's decline.
 fn run_objects(in s: HostSession, in o: Options) -> i64
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let triple = emit_host_triple();
     if triple.is_empty() {
         return pass_failed(in s, fail_code());
@@ -1134,9 +1140,20 @@ fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) 
         dh_set_overlays(inout s, sink records);
     }
     if schema_package(in o) {
-        let code = check_schema_package(in s, in o);
-        dh_close(in s);
-        return code;
+        if o.command != cmd_run() {
+            let code = check_schema_package(in s, in o);
+            dh_close(in s);
+            return code;
+        }
+        // `run` checks the package as `check` does, then runs it with the
+        // generated modules mounted.
+        match generated_overlays(in o) {
+            Result::Ok(records) => dh_set_overlays(inout s, sink records),
+            Result::Err(code) => {
+                dh_close(in s);
+                return code;
+            },
+        }
     }
     let show_build = o.command == cmd_build();
     let mut ui = build_ui(in o);

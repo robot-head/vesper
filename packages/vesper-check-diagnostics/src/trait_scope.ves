@@ -4,6 +4,7 @@
 // (the first-pass module has no bounds).
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::{Interner, interner_new};
 use @vesper/ast::{
     Ast,
     BoundNode,
@@ -29,6 +30,7 @@ use @vesper/ast::{
     type_name,
 };
 use @vesper/check-collect::name_text;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_count, slot_row};
 use @vesper/check-data::util::{u32_at, u8_at};
 use @vesper/check-pact::{
     EnvArg,
@@ -41,7 +43,7 @@ use @vesper/check-pact::{
     env_tuple_node,
     env_type_node,
 };
-use self::pact_ast::{bounded_conformance_of, impl_method_name};
+use self::pact_ast::{bounded_conformance_of, fn_at, impl_at, impl_method_name};
 use self::trace::same_bytes;
 
 // Whether the name `sym` is spelled `text`.
@@ -182,11 +184,49 @@ fn push_env_trait_ref_args(in a: Ast, r: TraitRefNode, inout args: ChunkSeq[EnvA
 const ITEM_FN: u8 = 2;
 const ITEM_IMPL: u8 = 4;
 
+// Group the module's bounds by their owner in the original interner.
+// The solver visits bounds in declaration order, including when two
+// owners share a bucket.
+pub struct ScopeBounds {
+    heads: RowSlots,
+    next: RowSlots,
+}
+
+fn scope_bound_at(in a: Ast, index: u64) -> BoundNode {
+    a.bounds.get_or(
+        idx_from_raw[BoundNode](u32_at(in a.m_bounds, index)),
+        BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
+    )
+}
+
+pub fn scope_bounds(in a: Ast, queries: u64) -> ScopeBounds {
+    let count = a.m_bounds.len();
+    if queries <= 1 || count <= 1 {
+        return ScopeBounds { heads: empty_slots(0), next: empty_slots(0) };
+    }
+    let mut heads = empty_slots(count);
+    let mut next = empty_slots(count);
+    for offset in 0..count {
+        let i = count -% 1 -% offset;
+        let bucket = widen_u64(scope_bound_at(in a, i).owner) % count;
+        if let Option::Some(first) = slot_row(in heads, bucket) {
+            set_slot(inout next, i, first);
+        }
+        set_slot(inout heads, bucket, i);
+    }
+    ScopeBounds { heads, next }
+}
+
 // The scope of the function spelled `function`, whose type parameters are
 // `generic_ids`: its parameters and the bounds the module puts on them. A bound
 // argument the scope cannot spell leaves the function with no scope, which
 // leaves its calls queried.
-fn scope_of(in a: Ast, in generic_ids: ChunkSeq[u32], in function: ChunkSeq[u8]) -> ResolveEnv {
+fn scope_of(
+    in a: Ast,
+    in bounds: ScopeBounds,
+    in generic_ids: ChunkSeq[u32],
+    in function: ChunkSeq[u8],
+) -> ResolveEnv {
     let mut env = env_empty();
     for g in 0..generic_ids.len() {
         let node = a.generics.get_or(
@@ -199,13 +239,37 @@ fn scope_of(in a: Ast, in generic_ids: ChunkSeq[u32], in function: ChunkSeq[u8])
             row: node.row,
         });
     }
-    for k in 0..a.m_bounds.len() {
-        let b = a.bounds.get_or(
-            idx_from_raw[BoundNode](u32_at(in a.m_bounds, k)),
-            BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
-        );
-        if !spelled(in a, b.owner, in function) {
-            continue;
+    let count = a.m_bounds.len();
+    // Empty spellings can stand for missing symbols. Keep the spelling
+    // comparison for these and for a single lookup.
+    let indexed = slot_count(in bounds.heads) != 0 && !function.is_empty();
+    let mut owner = none();
+    let mut at: u64 = 0;
+    if indexed {
+        owner = match a.names.lookup_view(in function.as_slice()) {
+            Option::Some(sym) => sym.id(),
+            Option::None => return env,
+        };
+        // An index exists only where the module has bounds.
+        let bucket = if count == 0 {
+            0
+        } else {
+            widen_u64(owner) % count
+        };
+        at = slot_row(in bounds.heads, bucket).unwrap_or(count);
+    }
+    while at < count {
+        let b = scope_bound_at(in a, at);
+        if indexed {
+            at = slot_row(in bounds.next, at).unwrap_or(count);
+            if b.owner != owner {
+                continue;
+            }
+        } else {
+            at = at +% 1;
+            if !spelled(in a, b.owner, in function) {
+                continue;
+            }
         }
         let r = a.trait_refs.get_or(
             idx_from_raw[TraitRefNode](b.trait_ref),
@@ -240,10 +304,107 @@ fn generic_ids_of(in a: Ast, leading: u32, f: FnNode) -> ChunkSeq[u32] {
     ids
 }
 
+copy struct ScopeEntry {
+    function: u32,
+    leading: u32,
+}
+
+// The function ID and the impl's generics suffice to rebuild a fresh
+// environment for each use, including its own model scopes.
+pub struct TraitScopes {
+    names: Interner,
+    entries: ChunkSeq[ScopeEntry],
+}
+
+fn add_scope(inout index: TraitScopes, in name: Str, function: u32, leading: u32) {
+    let sym = index.names.intern(in name);
+    // The module walk uses the first declaration of a spelling.
+    if widen_u64(sym.id()) == index.entries.len() {
+        index.entries.push(ScopeEntry { function, leading });
+    }
+}
+
+pub fn trait_scopes(in a: Ast, queries: u64) -> TraitScopes {
+    let mut index = TraitScopes { names: interner_new(), entries: ChunkSeq::new[ScopeEntry]() };
+    if queries <= 1 {
+        return index;
+    }
+    for id in a.m_items.as_slice() {
+        let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        if item.kind == ITEM_FN {
+            let f = fn_at(in a, item.node);
+            let name = name_text(in a, f.name);
+            add_scope(inout index, in name.as_str(), item.node, 0);
+        } else if item.kind == ITEM_IMPL {
+            let imp = impl_at(in a, item.node);
+            let head = type_name(in a, imp.ty);
+            if head == none() {
+                continue;
+            }
+            for j in 0..list_len(in a, imp.methods) {
+                let method = list_at(in a, imp.methods, j);
+                let f = fn_at(in a, method);
+                let name = impl_method_name(in a, head, f.name);
+                add_scope(inout index, in name.as_str(), method, imp.generics);
+            }
+        }
+    }
+    index
+}
+
+pub fn indexed_trait_scope(
+    in a: Ast,
+    in index: TraitScopes,
+    in bounds: ScopeBounds,
+    in function: ChunkSeq[u8],
+) -> ResolveEnv {
+    if index.entries.is_empty() {
+        return trait_scope(in a, in bounds, in function);
+    }
+    if let Option::Some(sym) = index.names.lookup_view(in function.as_slice()) {
+        if let Option::Some(entry) = index.entries.try_get(widen_u64(sym.id())) {
+            let f = fn_at(in a, entry.function);
+            return scope_of(
+                in a,
+                in bounds,
+                in generic_ids_of(in a, entry.leading, f),
+                in function,
+            );
+        }
+    }
+    generated_scope(in a, in function)
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_indexed_scope_keeps_first_definition_and_leading_parameters() -> bool {
+        let a = lower_source(
+            in "struct Boxed[T] { value: T } impl[T] Boxed[T] { fn pick[U](in self, x: U) -> U { x } } fn read[T](x: T) -> T where T: Eq { x } fn read(x: u64) -> u64 { x }",
+        )
+            .ast;
+        let index = trait_scopes(in a, 3);
+        let bounds = scope_bounds(in a, 3);
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in "read".as_bytes());
+        let first = indexed_trait_scope(in a, in index, in bounds, in name);
+        name.clear();
+        name.extend(in "Boxed::pick".as_bytes());
+        let method = indexed_trait_scope(in a, in index, in bounds, in name);
+        name.push(0);
+        let missing = indexed_trait_scope(in a, in index, in bounds, in name);
+        first.generics.len() == 1
+            && first.bounds.len() == 1
+            && method.generics.len() == 2
+            && missing.generics.is_empty()
+            && missing.bounds.is_empty()
+    }
+}
+
 // The scope of the function spelled `function`: empty when the module has no
 // such top-level function or inherent method, as for a generated conformance
 // function or a bound stub.
-pub fn trait_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
+pub fn trait_scope(in a: Ast, in bounds: ScopeBounds, in function: ChunkSeq[u8]) -> ResolveEnv {
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
             idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
@@ -266,7 +427,12 @@ pub fn trait_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
             );
             if spelled(in a, f.name, in function) {
                 let no_impl_generics: u32 = 0;
-                return scope_of(in a, in generic_ids_of(in a, no_impl_generics, f), in function);
+                return scope_of(
+                    in a,
+                    in bounds,
+                    in generic_ids_of(in a, no_impl_generics, f),
+                    in function,
+                );
             }
         } else if item.kind == ITEM_IMPL {
             let imp = a.impls.get_or(
@@ -294,14 +460,53 @@ pub fn trait_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
                 );
                 let name = impl_method_name(in a, head, f.name);
                 if same_bytes(name.as_bytes(), function.as_slice()) {
-                    return scope_of(in a, in generic_ids_of(in a, imp.generics, f), in function);
+                    return scope_of(
+                        in a,
+                        in bounds,
+                        in generic_ids_of(in a, imp.generics, f),
+                        in function,
+                    );
                 }
             }
         }
     }
+    generated_scope(in a, in function)
+}
+
+fn generated_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
     match String::from_utf8(in function.as_slice()) {
         Option::Some(text) => conformance_scope(in a, bounded_conformance_of(in a, text)),
         Option::None => env_empty(),
+    }
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_scope_bounds_stay_in_declaration_order() -> bool {
+        let a = lower_source(
+            in "fn read[T](x: T) -> T where T: Eq, T: Show { x } fn other[T](x: T) -> T where T: Eq { x } fn plain[T](x: T) -> T { x }",
+        )
+            .ast;
+        let index = scope_bounds(in a, a.fns.len());
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in "read".as_bytes());
+        let env = trait_scope(in a, in index, in name);
+        let mut i: u64 = 0;
+        for b in env.bounds.as_slice() {
+            let expected = if i == 0 { "Eq" } else { "Show" };
+            if b.generic != 0 || !same_bytes(b.trait_name.as_bytes(), expected.as_bytes()) {
+                return false;
+            }
+            i = i +% 1;
+        }
+        name.clear();
+        name.extend(in "other".as_bytes());
+        let other = trait_scope(in a, in index, in name);
+        name.clear();
+        name.extend(in "plain".as_bytes());
+        let plain = trait_scope(in a, in index, in name);
+        i == 2 && other.bounds.len() == 1 && plain.bounds.is_empty()
     }
 }
 

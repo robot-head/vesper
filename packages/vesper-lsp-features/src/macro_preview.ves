@@ -53,10 +53,11 @@ const K_NULL: u64 = 4;
 const K_ARRAY: u64 = 5;
 const K_OBJECT: u64 = 6;
 
-// Why the bounded writer refused: none, its work, or its output bytes.
-const R_NONE: u64 = 0;
-const R_WORK: u64 = 1;
-const R_OUTPUT: u64 = 2;
+// Why the bounded writer refused: its work, or its output bytes.
+copy enum WriteRefusal {
+    RefusedWork,
+    RefusedOutput,
+}
 
 // serde_json's escapes: `\"`, `\\` and the short control escapes take two
 // bytes, the other control bytes six (`\u00xx`).
@@ -479,22 +480,22 @@ struct Replay {
     work: u64,
     bytes: u64,
     cap: u64,
-    refused: u64,
+    refused: Option[WriteRefusal],
 }
 
 fn write(inout s.{bytes, refused, work, cap}: Replay, len: u64) {
-    if s.refused != R_NONE {
+    if let Option::Some(_) = s.refused {
         return;
     }
     // `Output::write` charges the bytes plus the call.
     let cost = len +% 1;
     if s.work < cost {
-        s.refused = R_WORK;
+        s.refused = Option::Some(WriteRefusal::RefusedWork);
         return;
     }
     s.work = s.work -% cost;
     if (s.bytes +% len) > s.cap {
-        s.refused = R_OUTPUT;
+        s.refused = Option::Some(WriteRefusal::RefusedOutput);
         return;
     }
     s.bytes = s.bytes +% len;
@@ -551,7 +552,7 @@ fn digits(n: u64) -> u64 {
 }
 
 fn replay(inout s: Replay, in t: Tree, in b: Slice[u8], id: u64) {
-    if s.refused != R_NONE {
+    if let Option::Some(_) = s.refused {
         return;
     }
     let kind = at(in t.kind.as_slice(), id);
@@ -960,15 +961,23 @@ pub fn macro_preview(inout o: ChunkSeq[u8], inout t: Tree, in b: Slice[u8], star
         field(inout t, in "audits", audits);
     }
     let root = close(inout t, K_OBJECT, p);
-    let mut s = Replay { work: max_work -% reserved, bytes: 0, cap: max_output, refused: R_NONE };
+    let mut s = Replay {
+        work: max_work -% reserved,
+        bytes: 0,
+        cap: max_output,
+        refused: Option::None,
+    };
     replay(inout s, in t, in b, root);
-    if s.refused == R_WORK {
-        refuse(inout o, in "macro preview resource limit: serialization work");
-        return;
-    }
-    if s.refused == R_OUTPUT {
-        refuse(inout o, in "macro preview resource limit: output bytes");
-        return;
+    match s.refused {
+        Option::Some(WriteRefusal::RefusedWork) => {
+            refuse(inout o, in "macro preview resource limit: serialization work");
+            return;
+        },
+        Option::Some(WriteRefusal::RefusedOutput) => {
+            refuse(inout o, in "macro preview resource limit: output bytes");
+            return;
+        },
+        Option::None => {},
     }
     render(inout o, in t, in b, root);
 }

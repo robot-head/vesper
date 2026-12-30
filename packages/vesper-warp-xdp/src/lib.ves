@@ -22,8 +22,19 @@ use self::sys::xdp_sys::{
 pub use @vesper/warp-umem::{UmemConfig};
 use @vesper/warp-umem::config_validate;
 use @vesper/warp-xdp-codec::{ADDRESS_STRIDE, DESCRIPTOR_BYTES, ring_bytes, write_desc};
-use @vesper/warp-xdp-codec::datagram::UNAVAILABLE as NONE;
-use self::queue::{Layout, completion, fill, pending, receive, replay_queue, send, send_frame};
+use self::leases::{LeaseIndex, add_lease, drop_lease, lease_index, lease_of, leased_frame};
+use self::queue::{
+    Layout,
+    QueueScratch,
+    completion,
+    fill,
+    pending,
+    queue_scratch,
+    receive,
+    replay_queue,
+    send,
+    send_frame,
+};
 const PASSED: Str = "AF_XDP descriptor replay passed\n";
 const STDOUT: i32 = 1;
 pub const ACQUIRE: i32 = 2;
@@ -230,6 +241,8 @@ pub linear struct Socket {
     config: UmemConfig,
     frames: ChunkSeq[Frame],
     available: ChunkSeq[u64],
+    leases: LeaseIndex,
+    scratch: QueueScratch,
     zero_copy: bool,
 }
 
@@ -391,6 +404,8 @@ fn activate(fd: i32, sink memory: XdpRing, in off: Offsets, config: UmemConfig) 
         config,
         frames,
         available,
+        leases: lease_index(count),
+        scratch: queue_scratch(widen_u64(config.frame_size)),
         zero_copy,
     })
 }
@@ -506,6 +521,8 @@ pub fn xdp_close(sink socket: Socket) eff [Ffi[XdpSys]] {
         config,
         frames,
         available,
+        leases,
+        scratch,
         zero_copy,
     } = socket;
     if fd != REPLAY_FD {
@@ -518,8 +535,9 @@ pub fn xdp_close(sink socket: Socket) eff [Ffi[XdpSys]] {
     unmap(sink memory);
 }
 
-fn free(in socket: Socket) -> u64 {
-    socket.available.try_get(socket.available.len() -% 1).unwrap_or(NONE)
+// The frame on top of the free stack.
+fn free(in socket: Socket) -> Option[u64] {
+    socket.available.try_get(socket.available.len() -% 1)
 }
 
 fn frame(in socket: Socket, i: u64) -> Frame {
@@ -577,44 +595,31 @@ pub fn xdp_counts(in socket: Socket) -> FrameCounts {
 
 // Reserve a frame for inbound datagrams. Leave free frames for TX.
 pub fn xdp_fill(inout socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let i = free(in socket);
-    if i == NONE
-        || !fill(
-            in socket.fill_ring,
-            socket.fill_layout,
-            i *% widen_u64(socket.config.frame_size),
-            socket.memory.length,
-            socket.config,
-        )
-    {
+    let i = match free(in socket) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    if !fill(
+        in socket.fill_ring,
+        socket.fill_layout,
+        i *% widen_u64(socket.config.frame_size),
+        socket.memory.length,
+        socket.config,
+        inout socket.scratch,
+    ) {
         return false;
     }
     reserve_frame(inout socket.frames, inout socket.available, i, Frame::Inbound)
 }
 
-fn lease_of(state: Frame) -> Option[Lease] {
-    match state {
-        Frame::LeasedTx(id) => Option::Some(id),
-        Frame::Retained(id) => Option::Some(id),
-        _ => Option::None,
-    }
-}
-
-fn find(in socket: Socket, lease: Lease) -> u64 {
-    for i in 0..socket.frames.len() {
-        if lease_of(frame(in socket, i)) == Option::Some(lease) {
-            return i;
-        }
-    }
-    NONE
-}
-
 fn retire(inout socket: Socket, i: u64) {
     match frame(in socket, i) {
-        Frame::LeasedTx(_) => {
+        Frame::LeasedTx(id) => {
+            drop_lease(inout socket.leases, id, i);
             transition(inout socket.frames, i, Frame::Outbound);
         },
-        Frame::Retained(_) => {
+        Frame::Retained(id) => {
+            drop_lease(inout socket.leases, id, i);
             release_frame(inout socket.frames, inout socket.available, i);
         },
         _ => {},
@@ -624,10 +629,10 @@ fn retire(inout socket: Socket, i: u64) {
 // The completion ring and QUIC recovery can return their interests
 // in either order. Only the final transition puts a frame back on the stack.
 pub fn xdp_retire(inout socket: Socket, lease: Lease) -> bool {
-    let i = find(in socket, lease);
-    if i == NONE {
-        return false;
-    }
+    let i = match leased_frame(in socket.leases, in socket.frames, lease) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
     retire(inout socket, i);
     true
 }
@@ -667,49 +672,60 @@ pub fn xdp_submit(
 ) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     match lease {
         Option::Some(id) => {
-            if find(in socket, id) != NONE {
+            if leased_frame(in socket.leases, in socket.frames, id).is_some() {
                 return false;
             }
         },
         Option::None => {},
     }
-    let i = free(in socket);
-    if i == NONE
-        || !send(
-            in socket.tx,
-            socket.tx_layout,
-            in socket.memory,
-            i *% widen_u64(socket.config.frame_size),
-            socket.config,
-            in local,
-            in remote,
-            in body,
-        )
-    {
+    let i = match free(in socket) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    if !send(
+        in socket.tx,
+        socket.tx_layout,
+        in socket.memory,
+        i *% widen_u64(socket.config.frame_size),
+        socket.config,
+        in local,
+        in remote,
+        in body,
+        inout socket.scratch,
+    ) {
         return false;
     }
     let state = match lease {
         Option::Some(id) => Frame::LeasedTx(id),
         Option::None => Frame::Outbound,
     };
-    reserve_frame(inout socket.frames, inout socket.available, i, state)
+    if !reserve_frame(inout socket.frames, inout socket.available, i, state) {
+        return false;
+    }
+    match lease {
+        Option::Some(id) => add_lease(inout socket.leases, id, i),
+        Option::None => {},
+    }
+    true
 }
 
 // Sends a prepared Ethernet frame unchanged. A false result has no effect on
 // the TX ring or the frame table.
 pub fn xdp_send_frame(inout socket: Socket, in frame: Slice[u8]) -> bool
     eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let i = free(in socket);
-    if i == NONE
-        || !send_frame(
-            in socket.tx,
-            socket.tx_layout,
-            in socket.memory,
-            i *% widen_u64(socket.config.frame_size),
-            socket.config,
-            in frame,
-        )
-    {
+    let i = match free(in socket) {
+        Option::Some(i) => i,
+        Option::None => return false,
+    };
+    if !send_frame(
+        in socket.tx,
+        socket.tx_layout,
+        in socket.memory,
+        i *% widen_u64(socket.config.frame_size),
+        socket.config,
+        in frame,
+        inout socket.scratch,
+    ) {
         return false;
     }
     reserve_frame(inout socket.frames, inout socket.available, i, Frame::Outbound)
@@ -768,7 +784,14 @@ pub fn xdp_wake_rx(in socket: Socket) -> Wake eff [Ffi[XdpSys], Ffi[Atomic]] {
 }
 
 pub fn xdp_complete(inout socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let address = completion(in socket.completion_ring, socket.completion_layout);
+    let address = match completion(
+        in socket.completion_ring,
+        socket.completion_layout,
+        inout socket.scratch,
+    ) {
+        Option::Some(address) => address,
+        Option::None => return false,
+    };
     let size = widen_u64(socket.config.frame_size);
     if size == 0 {
         return false;
@@ -797,7 +820,7 @@ pub fn xdp_read(
     inout remote: Slice[u8],
     inout dst: Slice[u8],
 ) -> u64 eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let (address, n) = receive(
+    let (recycle, n) = receive(
         in socket.rx,
         socket.rx_layout,
         in socket.memory,
@@ -805,11 +828,16 @@ pub fn xdp_read(
         in local,
         inout remote,
         inout dst,
+        inout socket.scratch,
     );
     let size = widen_u64(socket.config.frame_size);
     if size == 0 {
         return 0;
     }
+    let address = match recycle {
+        Option::Some(address) => address,
+        Option::None => return 0,
+    };
     if address >= socket.memory.length {
         return 0;
     }

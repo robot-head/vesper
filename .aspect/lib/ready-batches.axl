@@ -11,16 +11,22 @@ BATCH_INPUT = ".aspect/lib/ready-batches.axl"
 # The structured loops each have entry, test, body, exit and increment
 # blocks. Additional blocks handle matches and early error returns.
 _CANCEL = "cancel_ready"
+_COMPACT = "compact"
 _ENQUEUE = "enqueue"
 _READ = "read_payload"
-_BATCH_LOOPS = [_CANCEL, _ENQUEUE, _READ]
+_BATCH_LOOPS = [_CANCEL, _COMPACT, _ENQUEUE, _READ]
 BATCH_TOTALITY = [name + ": fuel" for name in _BATCH_LOOPS]
 _ITEM_BLOCKS = range(8)
 # Blocks 4 and 17 are unreachable after the two early returns.
 _PAYLOAD_BLOCKS = [i for i in range(22) if i not in [4, 17]]
+# The two early returns in compact skip blocks 4 and 11.
+_COMPACT_BLOCKS = [i for i in range(32) if i not in [4, 11]]
 BATCH_PARTIALS = _BATCH_LOOPS + [
     "$block_" + name + "_" + str(i)
-    for name, blocks in [(_CANCEL, _ITEM_BLOCKS), (_ENQUEUE, _ITEM_BLOCKS), (_READ, _PAYLOAD_BLOCKS)]
+    for name, blocks in [
+        (_CANCEL, _ITEM_BLOCKS), (_COMPACT, _COMPACT_BLOCKS),
+        (_ENQUEUE, _ITEM_BLOCKS), (_READ, _PAYLOAD_BLOCKS),
+    ]
     for i in blocks
 ]
 
@@ -55,7 +61,8 @@ def _cancel_projection(runtime):
 def _dispatch(runtime):
     _check_path(_function(runtime, "pub fn runtime_tick["), [
         "if !rt.driver_cancelled && rt.cancelled { let errno = runtime_cancel(inout rt, inout driver); " +
-        "if errno != 0 { return Result::Err(errno); } } compact(inout rt);",
+        "if errno != 0 { return Result::Err(errno); } } " +
+        "compact(inout rt.ready, inout rt.ready_head, inout rt.inbox);",
         "let errno = driver.poll(block, inout done); enqueue(inout rt, in done); let mut ran = false; " +
         "if errno == 0 { match pop_ready(inout rt) { Option::Some(event) => { " +
         "resume_task(inout rt, inout driver, event);",
@@ -75,7 +82,9 @@ def _dispatch(runtime):
 
 def ready_batches(runtime, piece):
     _dispatch(runtime)
-    constants = [piece(runtime, head) for head in ["pub const EIO:", "const EVENT_IO:"]]
+    constants = [piece(runtime, head) for head in [
+        "pub const EIO:", "const EVENT_IO:", "const COMPACT_AFTER:", "const INVALID_READ_START:",
+    ]]
     layouts = [piece(runtime, head) for head in [
         "pub copy struct Completion {", "pub struct Completions {", "copy struct Event {",
     ]]
@@ -83,7 +92,7 @@ def ready_batches(runtime, piece):
     fields = [piece(state, "    " + field + ":") for field in ["ready", "ready_head", "inbox"]]
     projection = "struct NativeRuntime {\n" + "\n".join(fields) + "\n}"
     operations = [_function(runtime, "fn " + name + "(") for name in [
-        "queued_completion", _READ, "ready_is_empty", "pop_ready", "compact", _ENQUEUE,
+        "queued_completion", _READ, "ready_is_empty", "pop_ready", _COMPACT, _ENQUEUE,
     ]]
     return "\n\n".join(["\n".join(constants)] + layouts + [projection] + operations + [_cancel_projection(runtime)]) + "\n"
 
@@ -91,6 +100,7 @@ def test_ready_batches(runtime, piece):
     source = ready_batches(runtime, piece)
     for original, changed in [
         ("if !rt.driver_cancelled && rt.cancelled", "if rt.cancelled"),
+        ("compact(inout rt.ready, inout rt.ready_head, inout rt.inbox);", ""),
         ("if errno == 0 {\n        match pop_ready", "if errno != 0 {\n        match pop_ready"),
         ("for i in rt.ready_head..", "for i in 0.."),
         ("rt.driver_cancelled = true;", "rt.driver_cancelled = false;"),

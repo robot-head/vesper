@@ -3,7 +3,6 @@
 // file's bounded no-follow read, the checked atomic replace, the status
 // lines and the JSON reports are here. The formatter is @vesper/fmt
 // (`fmt_commands::format_text` with `cli_limits()`).
-use @vesper-std/sugar::guard;
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{
     IoError,
@@ -29,6 +28,7 @@ use @vesper/fmt::{
     FmtFail,
     fail_code,
     fail_offset,
+    format,
     format_assembly,
     format_comments,
     format_recovery,
@@ -71,8 +71,8 @@ const VSYS_EXTENSION: Str = ".vsys";
 const FMT_MAX_WALK_ENTRIES: u64 = 200000;
 const FMT_STATS: u64 = 5;
 // The CLI sets no byte limit of its own (#5718): reads and the formatter's
-// byte limits are the 32-bit address space, as `fmt_commands::NO_BYTE_LIMIT`.
-const FMT_NO_BYTE_LIMIT: u64 = 4294967295;
+// byte limits are the 32-bit address space.
+const FMT_BYTE_LIMIT: u64 = 4294967295;
 
 // `format_one` statuses.
 fn fmt_unchanged() -> u32 { 0 }
@@ -95,7 +95,7 @@ fn stat_has_edits() -> u64 { 3 }
 fn stat_edits() -> u64 { 4 }
 
 fn fmt_help() -> Str {
-    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments | --fix] [--check] [--diff] [--json]\n                   [--exclude PATH]... [--exclude-from FILE]... [--no-default-excludes]\n       vesper fmt (- | --stdin) [--recovery | --proof-comments | --fix] [--check] [--diff]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves, .vsys and .vasm files in\nsorted order without following symlinks, skipping hidden, target/ and bazel-* directories, the paths of\n--exclude and --exclude-from (one path per line; # starts a comment) and, below a walked\ndirectory, the paths of its scripts/fmt-exclude.txt unless --no-default-excludes is given.\nPaths named on the command line are always formatted.\nWith - or --stdin the source is read from standard input and the formatted text written to\nstandard output.\nDiff mode (--diff) never writes: it prints a unified diff of each file that needs formatting and\nexits nonzero, as --check does.\nA syntax error names its line and column.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nA .vsys `sys module` file is laid out the same way in every mode.\nAssembly mode aligns four columns. --fix also corrects hazard sigils in .vasm files.\nRecovery mode formats only complete top-level declarations and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
+    "Usage: vesper fmt [PATH...] [--recovery | --proof-comments | --fix] [--check] [--diff] [--json]\n                   [--exclude PATH]... [--exclude-from FILE]... [--no-default-excludes]\n       vesper fmt (- | --stdin) [--recovery | --proof-comments | --fix] [--check] [--diff]\n\nWith no PATH the current directory is formatted. Directories are walked for .ves, .vsys and .vasm files in\nsorted order without following symlinks, skipping hidden, target/ and bazel-* directories, the paths of\n--exclude and --exclude-from (one path per line; # starts a comment) and, below a walked\ndirectory, the paths of its scripts/fmt-exclude.txt unless --no-default-excludes is given.\nPaths named on the command line are always formatted.\n--exclude compares paths as they are written: one which matches no walked path, such as an\nabsolute path under a relative PATH, is ignored.\nWith - or --stdin the source is read from standard input and the formatted text written to\nstandard output.\nDiff mode (--diff) never writes: it prints a unified diff of each file that needs formatting and\nexits nonzero, as --check does.\nA syntax error names its line and column.\nFormat supported Vesper source and expression macros with a canonical 100-column ribbon.\nA .vsys `sys module` file is laid out the same way in every mode.\nAssembly mode aligns four columns. --fix also corrects hazard sigils in .vasm files.\nRecovery mode formats only complete top-level declarations and preserves damaged or opaque source bytes.\nProof-comment mode formats standalone // @verify clauses and wraps long expressions with an indented // @verify continuation.\nCheck mode never writes and exits nonzero when formatting is needed.\nInputs are regular UTF-8 files without final symlinks, with no size limit beyond memory and the lexer token ceiling.\nDefault mode rejects invalid/incomplete source; failures always leave input unchanged.\nToken/string/comment bytes are preserved; indivisible leaves may exceed 100 columns.\n"
 }
 
 // A list of paths in one byte arena: path `i` is `bytes[start(i)..ends[i]]`.
@@ -610,7 +610,7 @@ fn fmt_open(in path: Slice[u8]) -> Opened eff [Ffi[StdFs], Fail[FmtStop]] {
         return Fail::raise(fmt_stop(FMT_NOT_FILE_NOFOLLOW));
     }
     let opened = handle Fail[IoError] in {
-        read_nofollow_limit(in path, FMT_NO_BYTE_LIMIT)
+        read_nofollow_limit(in path, FMT_BYTE_LIMIT)
     } with {
         return v => v,
         raise(e, _) => Fail::raise(fmt_io(e)),
@@ -758,7 +758,7 @@ fn fmt_run(in text: Str, mode: FormatMode) -> FmtRun {
         let output = if mode == FormatMode::ProofComments {
             format_comments(in text, FMT_LIMIT_INPUT, FMT_LIMIT_OUTPUT)
         } else {
-            format_with_proof_comments(
+            format(
                 in text,
                 FMT_LIMIT_INPUT,
                 FMT_LIMIT_OUTPUT,
@@ -1446,7 +1446,11 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
         if !is_dir(in only.as_slice()) {
             let status = format_one(in only.as_slice(), check, mode, inout stats, inout err, 0);
             if status == fmt_error() {
-                return fmt_failed(in err.as_slice(), json);
+                let mut named: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                named.extend(in only.as_slice());
+                named.extend(in ": ".as_bytes());
+                named.extend(in err.as_slice());
+                return fmt_failed(in named.as_slice(), json);
             }
             let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
             let mut shown_diff: ChunkSeq[u8] = ChunkSeq::new[u8]();

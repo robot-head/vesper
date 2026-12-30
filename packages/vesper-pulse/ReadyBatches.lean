@@ -379,7 +379,7 @@ theorem cancel_exact (s : NativeRuntime) (front pending : List Event) (k : Nat)
   exact result
 
 /-- Pending events form a suffix. Popping leaves the backing array and
-the inbox in place until the next empty-queue compaction. -/
+the inbox in place. The next tick can move the remaining suffix. -/
 def Pending (s : NativeRuntime) (xs : List Event) : Prop :=
   ∃ front, s.ready.toList = front ++ xs ∧ s.ready_head.toNat = front.length ∧
     s.ready.size < 2^64
@@ -411,13 +411,241 @@ private theorem pop_shape (s : NativeRuntime) :
 
 def cleared : NativeRuntime := ⟨#[], 0, #[]⟩
 
-private theorem compact_shape (s : NativeRuntime) :
-    compact s =
-      if decide (s.ready_head ≥ s.ready.size.toUInt64) then ((), cleared) else ((), s) := rfl
+-- The native compact loop reads from the pending suffix and writes rows
+-- from index zero. Its inner loop copies only the selected read interval.
+noncomputable abbrev moveRows (fuel : Nat) (i n head : UInt64)
+    (bytes inbox : Array UInt8) (ready : Array Event) :=
+  «$block_compact_12$fuel» (m := Option) fuel i n head n bytes inbox ready
+
+noncomputable abbrev moveBytes (fuel : Nat) (i n head j : UInt64)
+    (bytes : Array UInt8) (e : Event) (start : UInt64)
+    (inbox : Array UInt8) (ready : Array Event) :=
+  «$block_compact_27$fuel» (m := Option) fuel i n j e.len head n bytes i e start inbox ready
+
+private theorem byte_step (e : Event) (i n head j start : UInt64)
+    (bytes inbox : Array UInt8) (ready : Array Event) (k : Nat)
+    (more : j < e.len) (small : e.start.toNat + j.toNat < 2^64)
+    (valid : e.start.toNat + j.toNat < inbox.size) :
+    moveBytes (k + 3) i n head j bytes e start inbox ready =
+      moveBytes k i n head (j + 1) (bytes.push inbox[e.start.toNat + j.toNat]) e start inbox ready := by
+  unfold moveBytes
+  rw [«$block_compact_27$fuel»]
+  simp only [more, decide_true, ↓reduceIte, «$block_compact_28$fuel»,
+    UInt64.toNat_add, Nat.mod_eq_of_lt small, Array.getElem?_eq_getElem valid]
+  rfl
+
+private theorem bytes_exact (e : Event) (i n head : UInt64)
+    (bytes inbox : Array UInt8) (ready : Array Event) (k : Nat)
+    (fits : e.start.toNat + e.len.toNat ≤ inbox.size) (small : inbox.size < 2^64)
+    (remaining : Nat) (j : UInt64) (h : j.toNat + remaining = e.len.toNat) :
+    moveBytes (3 * remaining + 6 + k) i n head j
+        (bytes ++ inbox.extract e.start.toNat (e.start.toNat + j.toNat))
+        e bytes.size.toUInt64 inbox ready =
+      moveRows k (i + 1) n head
+        (bytes ++ inbox.extract e.start.toNat (e.start.toNat + e.len.toNat)) inbox
+        (ready.setIfInBounds i.toNat { e with start := bytes.size.toUInt64 }) := by
+  induction remaining generalizing j with
+  | zero =>
+    have eq : j = e.len := UInt64.toNat_inj.mp (by omega)
+    subst j
+    rw [show 3 * 0 + 6 + k = k + 6 by omega]
+    unfold moveBytes
+    rw [«$block_compact_27$fuel»]
+    rw [ite_eq_right (by simp)]
+    rfl
+  | succ m ih =>
+    have lt : j < e.len := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    have next := one_more j e.len lt
+    have idx : e.start.toNat + j.toNat < inbox.size := by omega
+    rw [show 3 * (m + 1) + 6 + k = (3 * m + 6 + k) + 3 by omega,
+      byte_step _ _ _ _ _ _ _ _ _ _ lt (by omega) idx, ← Array.append_push,
+      ← Array.extract_succ_right (by omega) idx, Nat.add_assoc e.start.toNat, ← next]
+    exact ih _ (by omega)
+
+def invalidStart : UInt64 := UInt64.ofNat (2^64 - 1)
+
+/-- Each valid I/O record keeps its bytes at the next free offset.
+Malformed intervals receive the reserved start value. -/
+def relocate (inbox bytes : Array UInt8) (e : Event) : Event × Array UInt8 :=
+  if e.kind = io then
+    if e.start.toNat + e.len.toNat ≤ inbox.size then
+      ({e with start := bytes.size.toUInt64},
+        bytes ++ inbox.extract e.start.toNat (e.start.toNat + e.len.toNat))
+    else ({e with start := invalidStart}, bytes)
+  else (e, bytes)
+
+private theorem move_step (e : Event) (i n head : UInt64)
+    (bytes inbox : Array UInt8) (ready : Array Event) (k : Nat)
+    (more : i < n) (read : ready[(head + i).toNat]? = some e) (small : inbox.size < 2^64) :
+    ∃ spare, moveRows (3 * e.len.toNat + 13 + k) i n head bytes inbox ready =
+      moveRows (k + spare) (i + 1) n head (relocate inbox bytes e).2 inbox
+        (ready.setIfInBounds i.toNat (relocate inbox bytes e).1) := by
+  have size : inbox.size.toUInt64.toNat = inbox.size := by
+    simp [Nat.toUInt64, Nat.mod_eq_of_lt small]
+  rw [show 3 * e.len.toNat + 13 + k = (3 * e.len.toNat + 6 + k) + 7 by omega]
+  unfold moveRows
+  rw [«$block_compact_12$fuel»]
+  simp only [more, decide_true, ↓reduceIte, «$block_compact_13$fuel», read,
+    «$block_compact_16$fuel», beq_iff_eq, relocate, io]
+  split
+  · rename_i kind
+    simp only [«$block_compact_18$fuel», decide_eq_true_eq,
+      show (e.kind = 2) = True from eq_true kind, ↓reduceIte]
+    split
+    · rename_i start
+      simp only [«$block_compact_21$fuel», «$block_compact_23$fuel», decide_eq_true_eq,
+        UInt64.le_iff_toNat_le, UInt64.toNat_sub_of_le _ _ start, size]
+      rw [UInt64.le_iff_toNat_le, size] at start
+      split
+      · have fits : e.start.toNat + e.len.toNat ≤ inbox.size := by omega
+        refine ⟨0, ?_⟩
+        rw [ite_eq_left fits]
+        have result := bytes_exact e i n head bytes inbox ready k fits small e.len.toNat 0 (by simp)
+        have empty : inbox.extract e.start.toNat e.start.toNat = #[] :=
+          Array.extract_eq_empty_iff.mpr (Nat.min_le_left _ _)
+        simpa [«$block_compact_24$fuel», empty, moveBytes, moveRows] using result
+      · rw [ite_eq_right (by omega)]
+        refine ⟨3 * e.len.toNat + 2, ?_⟩
+        rw [show 3 * e.len.toNat + 6 + k = k + (3 * e.len.toNat + 2) + 4 by omega]
+        rfl
+    · rename_i start
+      rw [UInt64.le_iff_toNat_le, size] at start
+      rw [ite_eq_right (by omega)]
+      refine ⟨3 * e.len.toNat + 2, ?_⟩
+      rw [show 3 * e.len.toNat + 6 + k = k + (3 * e.len.toNat + 2) + 4 by omega]
+      rfl
+  · rename_i kind
+    refine ⟨3 * e.len.toNat + 6, ?_⟩
+    simp only [kind, ↓reduceIte]
+    rw [Nat.add_comm (3 * e.len.toNat + 6) k]
+    rfl
+
+/-- Compact in order, accumulating rows and just the bytes selected by them. -/
+def repack (inbox : Array UInt8) : List Event → List Event → Array UInt8 → NativeRuntime
+  | [], done, bytes => ⟨done.toArray, 0, bytes⟩
+  | e :: tail, done, bytes =>
+    let (moved, data) := relocate inbox bytes e
+    repack inbox tail (done ++ [moved]) data
+
+/-- A row takes at most thirteen blocks plus three per copied byte.
+Two final blocks test the bound and truncate the array. -/
+def moveFuel : List Event → Nat
+  | [] => 2
+  | e :: tail => 3 * e.len.toNat + 13 + moveFuel tail
+
+def image (s : NativeRuntime) := ((), s.ready, s.ready_head, s.inbox)
+
+-- Each write consumes the first spare slot. The old source slot becomes
+-- the last spare slot, so later iterations still read the original suffix.
+private theorem rows_exact (n head : UInt64) (inbox : Array UInt8)
+    (small : inbox.size < 2^64) (positive : 0 < head.toNat) (xs done gap : List Event)
+    (bytes : Array UInt8) (ready : Array Event) (i : UInt64) (k : Nat)
+    (rows : ready.toList = done ++ gap ++ xs)
+    (fits : ready.size < 2^64) (idx : i.toNat = done.length)
+    (pad : head.toNat = gap.length) (size : n.toNat = done.length + xs.length) :
+    moveRows (moveFuel xs + k) i n head bytes inbox ready =
+      some (image (repack inbox xs done bytes)) := by
+  induction xs generalizing done gap bytes ready i k with
+  | nil =>
+    have eq : i = n := UInt64.toNat_inj.mp (by simp at size; omega)
+    subst i
+    have kept : ready.extract 0 n.toNat = done.toArray := by
+      apply Array.toList_inj.mp
+      rw [Array.toList_extract, rows, idx]
+      simp
+    rw [moveFuel, Nat.add_comm]
+    simp [moveRows, «$block_compact_12$fuel», «$block_compact_14$fuel», kept, repack, image]
+  | cons e rest ih =>
+    simp only [List.length_cons] at size
+    have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
+    have len := congrArg List.length rows
+    simp only [Array.length_toList, List.length_append, List.length_cons] at len
+    have offset : (head + i).toNat = (done ++ gap).length := by
+      rw [UInt64.toNat_add, idx, pad, List.length_append, Nat.mod_eq_of_lt (by omega)]
+      omega
+    have read : ready[(head + i).toNat]? = some e := by
+      rw [← Array.getElem?_toList, offset, rows]
+      simp
+    rw [moveFuel, Nat.add_assoc]
+    obtain ⟨spare, step⟩ := move_step e i n head bytes inbox ready (moveFuel rest + k) lt read small
+    rw [step, Nat.add_assoc]
+    cases gap with
+    | nil => simp at pad; omega
+    | cons x tail =>
+      let moved := relocate inbox bytes e
+      have update : (ready.setIfInBounds i.toNat moved.1).toList =
+          (done ++ [moved.1]) ++ (tail ++ [e]) ++ rest := by
+        rw [Array.toList_setIfInBounds, rows, idx, List.append_assoc,
+          List.set_append_right _ _ (Nat.le_refl _), Nat.sub_self]
+        simp
+      have next := one_more i n lt
+      exact ih (done ++ [moved.1]) (tail ++ [e]) moved.2 _ (i + 1) (k + spare) update
+        (by simpa using fits) (by simp [next, idx]) (by simpa using pad) (by simp; omega)
+
+/-- Eight entry blocks reach the loop. The two shorter exits either
+clear an empty queue or keep a small consumed prefix in place. -/
+def compactFuel (xs : List Event) := moveFuel xs + 8
+abbrev compactAfter : UInt64 := 64
+
+def compacted (s : NativeRuntime) (xs : List Event) : NativeRuntime :=
+  match xs with
+  | [] => cleared
+  | _ :: _ =>
+    if s.ready_head < compactAfter ∨ s.ready_head.toNat < xs.length then s
+    else repack s.inbox xs [] #[]
+
+theorem compact_pending (s : NativeRuntime) (xs : List Event) (k : Nat)
+    (h : Pending s xs) (small : s.inbox.size < 2^64) :
+    «compact$fuel» (m := Option) (compactFuel xs + k) s.ready s.ready_head s.inbox =
+      some (image (compacted s xs)) := by
+  obtain ⟨front, rows, head, fits⟩ := h
+  have size := congrArg List.length rows
+  simp only [Array.length_toList, List.length_append] at size
+  have length : s.ready.size.toUInt64.toNat = s.ready.size := by
+    simp [Nat.toUInt64, Nat.mod_eq_of_lt fits]
+  rw [show compactFuel xs + k = (moveFuel xs + k) + 8 by unfold compactFuel; omega]
+  simp only [«compact$fuel», «$block_compact_0$fuel», decide_eq_true_eq]
+  cases xs with
+  | nil =>
+    have empty : s.ready_head ≥ s.ready.size.toUInt64 := by
+      change s.ready.size.toUInt64 ≤ s.ready_head
+      rw [UInt64.le_iff_toNat_le]; simp at size; omega
+    rw [ite_eq_left empty]
+    rfl
+  | cons e tail =>
+    have more : ¬s.ready_head ≥ s.ready.size.toUInt64 := by
+      change ¬s.ready.size.toUInt64 ≤ s.ready_head
+      rw [UInt64.le_iff_toNat_le]; simp at size; omega
+    let n := s.ready.size.toUInt64 - s.ready_head
+    have count : n.toNat = (e :: tail).length := by
+      have le : s.ready_head ≤ s.ready.size.toUInt64 := UInt64.le_iff_toNat_le.mpr (by omega)
+      unfold n
+      rw [UInt64.toNat_sub_of_le _ _ le]
+      omega
+    rw [ite_eq_right more]
+    simp only [«$block_compact_2$fuel», «$block_compact_3$fuel», decide_eq_true_eq,
+      compacted, compactAfter]
+    split
+    · rename_i short
+      rw [ite_eq_left (Or.inl short)]
+      rfl
+    · rename_i long
+      simp only [«$block_compact_6$fuel», «$block_compact_7$fuel», decide_eq_true_eq]
+      split
+      · rename_i few
+        have lt : s.ready_head.toNat < n.toNat := UInt64.lt_iff_toNat_lt.mp few
+        rw [ite_eq_left (Or.inr (show s.ready_head.toNat < (e :: tail).length by omega))]
+        rfl
+      · rename_i enough
+        have ge : ¬s.ready_head.toNat < n.toNat := fun lt => enough (UInt64.lt_iff_toNat_lt.mpr lt)
+        have positive : 0 < s.ready_head.toNat := by simp at count; omega
+        rw [ite_eq_right (fun h => Or.elim h long (fun few => ge (by rwa [count])))]
+        exact rows_exact n s.ready_head s.inbox small positive (e :: tail) [] front #[] s.ready 0 k
+          (by simpa using rows) fits rfl head (by simpa using count)
 
 theorem pop_pending (s : NativeRuntime) (e : Event) (xs : List Event)
     (h : Pending s (e :: xs)) :
-    ready_is_empty s = false ∧ compact s = ((), s) ∧
+    ready_is_empty s = false ∧
       ∃ next, pop_ready s = (some e, next) ∧ Pending next xs ∧ next.inbox = s.inbox := by
   obtain ⟨front, rows, head, small⟩ := h
   have n := congrArg List.length rows
@@ -431,15 +659,16 @@ theorem pop_pending (s : NativeRuntime) (e : Event) (xs : List Event)
   have read : s.ready[s.ready_head.toNat]? = some e := by
     rw [← Array.getElem?_toList, rows, head]
     simp
-  rw [compact_shape, pop_shape]
-  simp only [lt, more, decide_true, decide_false, Bool.false_eq_true, ↓reduceIte, read]
-  refine ⟨?_, trivial, _, rfl, ⟨front ++ [e], ?_, ?_, small⟩, rfl⟩
+  rw [pop_shape]
+  simp only [lt, decide_true, ↓reduceIte, read]
+  refine ⟨?_, _, rfl, ⟨front ++ [e], ?_, ?_, small⟩, rfl⟩
   · exact decide_eq_false more
   · simp [rows]
   · simp [one_more _ _ lt, head]
 
 theorem compact_empty (s : NativeRuntime) (h : Pending s []) :
-    ready_is_empty s = true ∧ pop_ready s = (none, s) ∧ compact s = ((), cleared) ∧
+    ready_is_empty s = true ∧ pop_ready s = (none, s) ∧
+      (∀ k, «compact$fuel» (m := Option) (k + 3) s.ready s.ready_head s.inbox = some (image cleared)) ∧
       Pending cleared [] := by
   obtain ⟨front, rows, head, small⟩ := h
   have n := congrArg List.length rows
@@ -455,8 +684,8 @@ theorem compact_empty (s : NativeRuntime) (h : Pending s []) :
     simp [eq]
   · rw [pop_shape, read]
     simp [eq]
-  · rw [compact_shape]
-    simp [eq]
+  · intro k
+    simp [«compact$fuel», «$block_compact_0$fuel», «$block_compact_1$fuel», eq, image, cleared]
 
 /-- A proof witness records the bytes present before the poll and the bytes
 from that poll. The runtime itself still stores only the shifted event. -/
@@ -528,11 +757,11 @@ theorem tracked_cancel (s : NativeRuntime) (xs : List Ticket) (k : Nat) (h : Tra
 available before the resumer chooses between cancellation and delivery. -/
 theorem tracked_pop (s : NativeRuntime) (t : Ticket) (xs : List Ticket)
     (h : Tracked s (t :: xs)) :
-    compact s = ((), s) ∧ ∃ next, pop_ready s = (some t.event, next) ∧
+    ∃ next, pop_ready s = (some t.event, next) ∧
       Tracked next xs ∧ t.stored next.inbox ∧ next.inbox = s.inbox := by
-  obtain ⟨_, preserve, next, run, pending, same⟩ :=
+  obtain ⟨_, next, run, pending, same⟩ :=
     pop_pending s t.event (xs.map Ticket.event) h.1
-  refine ⟨preserve, next, run, ⟨pending, ?_⟩, ?_, same⟩
+  refine ⟨next, run, ⟨pending, ?_⟩, ?_, same⟩
   · intro u mem
     rw [same]
     exact h.2 u (List.mem_cons_of_mem _ mem)
@@ -577,14 +806,15 @@ theorem poll_success (s : NativeRuntime) (d : Completions) (xs : List Ticket)
       Tracked next rest ∧ t.stored next.inbox ∧ next.inbox = s.inbox ++ d.data := by
   obtain ⟨run, ready⟩ := tracked_enqueue s d xs k h room
   rw [fifo] at ready
-  obtain ⟨_, next, pop, tail, stored, same⟩ := tracked_pop _ _ _ ready
+  obtain ⟨next, pop, tail, stored, same⟩ := tracked_pop _ _ _ ready
   exact ⟨next, by simp [pollResult, run, pop], tail, stored, same⟩
 
 theorem poll_empty (s : NativeRuntime) (d : Completions) (xs : List Ticket)
     (k : Nat) (empty : xs ++ arrived s d = []) (h : Tracked s xs)
     (room : s.ready.size + d.items.size < 2^64) :
     ∃ next, pollResult s d 0 (queueFuel d.items.size + k) = some (none, next) ∧
-      Tracked next [] ∧ compact next = ((), cleared) := by
+      Tracked next [] ∧ ∀ spare, «compact$fuel» (m := Option) (spare + 3)
+        next.ready next.ready_head next.inbox = some (image cleared) := by
   obtain ⟨run, ready⟩ := tracked_enqueue s d xs k h room
   rw [empty] at ready
   obtain ⟨_, pop, reset, _⟩ := compact_empty _ ready.1

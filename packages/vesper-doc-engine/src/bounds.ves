@@ -1,10 +1,12 @@
 // Search only canonical conformances. A named model requires an explicit
 // choice at a call site and cannot witness an implicit trait bound.
-use @vesper/ast::{Ast, list_len, list_at, type_at, none, TYPE_NAMED, TYPE_TUPLE};
-use @vesper/check-collect::name_text;
-use @vesper/proof-audit::strs::{get, same_str};
-use self::emit::{JSON_COMMA, put};
+use @vesper-std/sugar::guard;
+use @vesper/ast::{Ast, TYPE_NAMED, TYPE_TUPLE, TypeNode, ast_new, list_at, list_len, none, type_at};
+use @vesper/check-collect::{Collected, closed_type_mode, name_text};
+use @vesper/proof-audit::strs::{Strs, contains, count, get, push, same_str, strs_new};
+use self::emit::{JSON_COMMA, put, put_json_string};
 use self::matcher::{Substitution, blank, match_type};
+use self::mode_evidence::{Modes, builtin, collect, constructors};
 use self::query::{ANY, Query, TUPLE, after, begin, empty, finish};
 use self::report::{generic_node, put_index_type, put_symbol, unit_type};
 use self::walk::{
@@ -20,7 +22,7 @@ use self::walk::{
 const MAX_STEPS: u64 = 256;
 const MAX_DEPTH: u64 = 16;
 const MAX_NODES: u64 = 512;
-// Canonical instances in @vesper-std/core/preludes/builtin_traits.ves.
+// Canonical scalar conformances in @vesper/check-pact::builtin_traits.
 const EQ: Str = "Eq";
 const ORD: Str = "Ord";
 const HASH: Str = "Hash";
@@ -139,7 +141,7 @@ fn concrete(inout goal: Query, in q: Query, in s: Substitution, node: u64, depth
     true
 }
 
-fn instantiate(
+pub fn instantiate(
     inout goal: Query,
     in q: Query,
     in s: Substitution,
@@ -181,11 +183,76 @@ fn instantiate(
     true
 }
 
+// Recreate a matched type for the compiler's field-sensitive [K-Adt]
+// calculation. Like canonical Pact evidence, a mode obligation requires
+// a complete binding after all occurrences of the variable are unified.
+// Treating a remaining hole as () would silently assume a copy type.
+pub fn materialize(
+    inout a: Ast,
+    in q: Query,
+    in filled: ChunkSeq[u64],
+    node: u64,
+    depth: u64,
+) -> Option[u32] {
+    if depth > MAX_DEPTH || node >= q.next.len() {
+        return Option::None;
+    }
+    let id = filled.try_get(node).unwrap_or(node);
+    let name = get(in q.types, id);
+    if same_str(in name.as_slice(), in ANY) {
+        return Option::None;
+    }
+    let mark = a.list_mark();
+    let mut child = id +% 1;
+    while child < after(in q, id) {
+        let ty = materialize(inout a, in q, in filled, child, depth +% 1)?;
+        a.list_word(ty);
+        child = after(in q, child);
+    }
+    let args = a.finish_list(mark);
+    if same_str(in name.as_slice(), in TUPLE) {
+        return Option::Some(
+            a.types.alloc(TypeNode { kind: TYPE_TUPLE, a: args, b: 0, c: 0, d: 0 }).raw()
+        );
+    }
+    let text = String::from_utf8(in name.as_slice())?;
+    let sym = a.names.intern(in text.as_str()).id();
+    Option::Some(a.types.alloc(TypeNode { kind: TYPE_NAMED, a: sym, b: args, c: 0, d: 0 }).raw())
+}
+
+fn modes(in world: Collected, in a: Ast, gens: u32, in q: Query, in s: Substitution) -> bool {
+    for i in 0..list_len(in a, gens) {
+        let g = generic_node(in a, list_at(in a, gens, i));
+        let binding = s.ids.try_get(i).unwrap_or(0);
+        if g.row || g.bound == self::report::MODE_LINEAR {
+            continue;
+        }
+        if binding == 0 {
+            return false;
+        }
+        let mut types = ast_new();
+        guard let Option::Some(ty) = materialize(
+            inout types,
+            in q,
+            in s.filled,
+            binding -% 1,
+            0,
+        ) else {
+            return false;
+        };
+        if closed_type_mode(in world, in types, ty) > g.bound {
+            return false;
+        }
+    }
+    true
+}
+
 struct Budget {
     remaining: u64,
 }
 
 fn satisfied(
+    in world: Collected,
     in a: Ast,
     gens: u32,
     in reqs: ChunkSeq[Requirement],
@@ -250,11 +317,20 @@ fn satisfied(
                 }
                 arg = after(in goal, arg);
             }
-            if arg != goal.next.len() {
+            if arg != goal.next.len() || !modes(in world, in a, c.generics, in goal, in local) {
                 continue;
             }
             let nested = conditions(in a, c.wheres);
-            if satisfied(in a, c.generics, in nested, in goal, in local, depth +% 1, inout budget) {
+            if satisfied(
+                in world,
+                in a,
+                c.generics,
+                in nested,
+                in goal,
+                in local,
+                depth +% 1,
+                inout budget,
+            ) {
                 if found {
                     return false;
                 }
@@ -268,10 +344,21 @@ fn satisfied(
     true
 }
 
-pub fn admits(in a: Ast, id: u32, receiver: u32, in q: Query, in s: Substitution) -> bool {
+pub fn admits(
+    in world: Collected,
+    in a: Ast,
+    id: u32,
+    receiver: u32,
+    in q: Query,
+    in s: Substitution,
+) -> bool {
+    let gens = fn_node(in a, id).generics;
+    if !modes(in world, in a, gens, in q, in s) {
+        return false;
+    }
     let reqs = requires(in a, id, receiver);
     let mut budget = Budget { remaining: MAX_STEPS };
-    satisfied(in a, fn_node(in a, id).generics, in reqs, in q, in s, 0, inout budget)
+    satisfied(in world, in a, gens, in reqs, in q, in s, 0, inout budget)
 }
 
 fn reference(inout o: ChunkSeq[u8], in a: Ast, gens: u32, id: u32) {
@@ -290,30 +377,86 @@ fn reference(inout o: ChunkSeq[u8], in a: Ast, gens: u32, id: u32) {
     put(inout o, in "]");
 }
 
-fn requirements(inout o: ChunkSeq[u8], in a: Ast, gens: u32, in reqs: ChunkSeq[Requirement]) {
+fn requirements(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    gens: u32,
+    in reqs: ChunkSeq[Requirement],
+    inout traits: Strs,
+) {
     put(inout o, in ",\"bounds\":[");
+    let first = o.len();
     for i in 0..reqs.len() {
         if i != 0 {
             o.push(JSON_COMMA);
         }
         let req = at(in reqs.as_slice(), i);
+        let tr = trait_ref_node(in a, req.reference);
+        if tr.package == none() && list_len(in a, tr.args) == 0 {
+            let name = name_text(in a, tr.name);
+            if (name.as_str() == EQ || name.as_str() == ORD || name.as_str() == HASH)
+                && !contains(in traits, in name.as_bytes())
+            {
+                push(inout traits, in name.as_bytes());
+            }
+        }
         put(inout o, in "{\"param\":");
         put_symbol(inout o, in a, req.param);
         reference(inout o, in a, gens, req.reference);
         put(inout o, in "}");
     }
+    self::mode_evidence::requirements(inout o, in a, gens, first);
     put(inout o, in "]");
 }
 
-pub fn metadata(inout o: ChunkSeq[u8], in a: Ast, id: u32, receiver: u32) {
+// The portable client knows the core scalar set. Supply Pact's additional
+// integer widths for each reachable builtin obligation, including where clauses.
+fn widths(inout o: ChunkSeq[u8], start: u64, in traits: Strs, in ty: Str) {
+    for i in 0..count(in traits) {
+        if o.len() != start {
+            o.push(JSON_COMMA);
+        }
+        put(inout o, in "{\"self\":{\"named\":{\"name\":");
+        put_json_string(inout o, in ty.as_bytes());
+        put(inout o, in ",\"args\":[]}},\"trait\":");
+        put_json_string(inout o, in get(in traits, i).as_slice());
+        put(inout o, in ",\"package\":null,\"args\":[],\"bounds\":[]}");
+    }
+}
+
+fn mode_heads(inout o: ChunkSeq[u8], start: u64, in world: Collected, bound: u8) {
+    builtin(inout o, start, in world, bound, in U8, 0);
+    builtin(inout o, start, in world, bound, in U16, 0);
+    builtin(inout o, start, in world, bound, in U32, 0);
+    builtin(inout o, start, in world, bound, in U64, 0);
+    builtin(inout o, start, in world, bound, in USIZE, 0);
+    builtin(inout o, start, in world, bound, in U128, 0);
+    builtin(inout o, start, in world, bound, in I8, 0);
+    builtin(inout o, start, in world, bound, in I16, 0);
+    builtin(inout o, start, in world, bound, in I32, 0);
+    builtin(inout o, start, in world, bound, in I64, 0);
+    builtin(inout o, start, in world, bound, in ISIZE, 0);
+    builtin(inout o, start, in world, bound, in I128, 0);
+    builtin(inout o, start, in world, bound, in BOOLEAN, 0);
+    constructors(inout o, start, in world, bound);
+}
+
+pub fn metadata(inout o: ChunkSeq[u8], in world: Collected, in a: Ast, id: u32, receiver: u32) {
     let reqs = requires(in a, id, receiver);
-    if reqs.is_empty() {
+    let gens = fn_node(in a, id).generics;
+    let mut modes = Modes { copying: false, owning: false };
+    collect(inout modes, in a, gens);
+    if reqs.is_empty() && !modes.copying && !modes.owning {
         return;
     }
-    requirements(inout o, in a, fn_node(in a, id).generics, in reqs);
+    let mut traits = strs_new();
+    requirements(inout o, in a, gens, in reqs, inout traits);
     put(inout o, in ",\"instances\":[");
     let start = o.len();
     for i in 0..a.m_items.len() {
+        if reqs.is_empty() {
+            break;
+        }
         let it = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if it.kind != ITEM_CONFORMANCE {
             continue;
@@ -329,8 +472,25 @@ pub fn metadata(inout o: ChunkSeq[u8], in a: Ast, id: u32, receiver: u32) {
         put_index_type(inout o, in a, c.generics, c.self_ty);
         reference(inout o, in a, c.generics, c.trait_ref);
         let nested = conditions(in a, c.wheres);
-        requirements(inout o, in a, c.generics, in nested);
+        collect(inout modes, in a, c.generics);
+        requirements(inout o, in a, c.generics, in nested, inout traits);
         put(inout o, in "}");
+    }
+    if count(in traits) != 0 {
+        widths(inout o, start, in traits, in U16);
+        widths(inout o, start, in traits, in USIZE);
+        widths(inout o, start, in traits, in U128);
+        widths(inout o, start, in traits, in I8);
+        widths(inout o, start, in traits, in I16);
+        widths(inout o, start, in traits, in I32);
+        widths(inout o, start, in traits, in ISIZE);
+        widths(inout o, start, in traits, in I128);
+    }
+    if modes.copying {
+        mode_heads(inout o, start, in world, self::report::MODE_COPY);
+    }
+    if modes.owning {
+        mode_heads(inout o, start, in world, self::report::MODE_AFFINE);
     }
     put(inout o, in "]");
 }

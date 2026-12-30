@@ -15,10 +15,11 @@
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, PREHEADER_VIEW, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, default_type};
+use @vesper/check-data::types::{STATE_CELL_PREFIX, TYPE_ID_PREFIX, TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
-use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
+use @vesper/codegen-seq::CAPTURE_SHARED;
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, field_binding, is_replace};
 use @vesper/place-ir::codes::{Op, Pat, Term};
 use super::{
     FnScan,
@@ -143,6 +144,9 @@ const CLOSURE_SCOPE_BINDINGS: u64 = 4;
 
 // The separator of an effect's name and its operation's in a callee.
 const EFFECT_SEPARATOR: Str = "::";
+
+// Set in a `Fail` handler's entry that names its type by id (`fail_key`).
+const FAIL_KEY_BY_ID: u64 = 2147483648;
 
 // A `Fail` instance's or handler's type name (or type id) sits below its
 // capability label (symbol + 1, 0 for none).
@@ -606,6 +610,7 @@ pub struct CallSlots {
 
 // The prefix of a handled body or clause graph's name.
 const HANDLER_GRAPH_PREFIX: Str = "$";
+const HANDLER_BODY_PREFIX: Str = "$handler_body_";
 
 // Whether `homed` (`body_homed`) names local `name`.
 fn homed_has(in homed: ChunkSeq[u64], name: u64) -> bool {
@@ -721,21 +726,7 @@ impl Gen {
                 } else if op == Op::Handle {
                     let r = self.handler_row(fi, hk);
                     hk = inc(hk);
-                    if r != NONE64 {
-                        let h = self.handler(r);
-                        n = add(n, self.graph_call_count_at(h.body, depth, in env));
-                        n = add(n, self.graph_call_count_at(h.ret_graph, depth, in env));
-                        for j in 0..h.op_n {
-                            n = add(
-                                n,
-                                self.graph_call_count_at(
-                                    self.handler_op(add(h.op_a, j)).graph,
-                                    depth,
-                                    in env,
-                                ),
-                            );
-                        }
-                    }
+                    n = add(n, self.handle_call_count(fi, x, r, depth, in env));
                 } else if op == Op::Data || op == Op::Write {
                     n = add(n, self.stored_call_count(fi, x, depth, in env));
                 }
@@ -744,8 +735,40 @@ impl Gen {
         n
     }
 
+    // The body and all clauses share the enclosing callable bindings.
+    fn handle_call_count(
+        in self,
+        fi: u64,
+        x: u64,
+        r: u64,
+        depth: u64,
+        in env: ChunkSeq[u64],
+    ) -> u64 {
+        if r == NONE64 {
+            return 0;
+        }
+        let h = self.handler(r);
+        let inner = handler_env(
+            in self.program,
+            in self.ctx,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            in self.fn_scan,
+            fi,
+            in env,
+            self.program.inst(x),
+        );
+        let body = self.graph_call_count_at(h.body, depth, in inner);
+        let mut count = add(body, self.graph_call_count_at(h.ret_graph, depth, in inner));
+        for j in 0..h.op_n {
+            let graph = self.handler_op(add(h.op_a, j)).graph;
+            count = add(count, self.graph_call_count_at(graph, depth, in inner));
+        }
+        count
+    }
+
     // The calls of the graphs of the closures instruction `x` stores in
-    // struct fields, listed as the instruction's (`stored_closures`).
+    // fields, listed as the instruction's (`stored_closures`).
     fn stored_call_count(in self, fi: u64, x: u64, depth: u64, in env: ChunkSeq[u64]) -> u64 {
         if depth >= INLINE_DEPTH {
             return 0;
@@ -985,17 +1008,7 @@ impl Gen {
                     hk = inc(hk);
                     grow_set(inout s.rows, off, if r == NONE64 { 0 } else { inc(r) });
                     grow_set(inout s.bases, off, n);
-                    if r != NONE64 {
-                        let h = self.handler(r);
-                        n = add(n, self.graph_call_count(h.body));
-                        n = add(n, self.graph_call_count(h.ret_graph));
-                        for j in 0..h.op_n {
-                            n = add(
-                                n,
-                                self.graph_call_count(self.handler_op(add(h.op_a, j)).graph),
-                            );
-                        }
-                    }
+                    n = add(n, self.handle_call_count(fi, x, r, 0, in self.fn_env));
                 }
             }
         }
@@ -1093,11 +1106,7 @@ impl Gen {
     // `label` (symbol + 1) takes only a handler with that label; an
     // unlabelled one (0) takes any.
     pub fn handled_raise(inout self.{ctx.types, hstack}, t: u32, label: u64) -> u64 {
-        let d = default_type(inout self.ctx.types, t);
-        let n = self.ctx.types.node(d);
-        if n.kind != TyKind::Named || n.n != 0 {
-            return NONE64;
-        }
+        let key = self.fail_key(t);
         let mut k = self.hstack.len();
         loop {
             if k == 0 {
@@ -1106,7 +1115,7 @@ impl Gen {
             k = k -% 1;
             let entry = u64_at(in self.hstack, k);
             if (entry & EFFECT_ENTRY) == 0
-                && widen_u64(n.name) == (entry & FAIL_NAME_MASK)
+                && key == (entry & FAIL_NAME_MASK)
                 && (label == 0 || entry >> FAIL_LABEL_SHIFT == label)
             {
                 return add(HANDLER_BASE, k);
@@ -1256,9 +1265,7 @@ impl Gen {
         }
         let h = self.body_header(f);
         for k in 0..h.fails.len() {
-            let t = default_type(inout self.ctx.types, n32(u64_at(in h.fails, k)));
-            let n = self.ctx.types.node(t);
-            if n.kind == TyKind::Named && widen_u64(n.name) == (entry & FAIL_NAME_MASK) {
+            if self.fail_key(n32(u64_at(in h.fails, k))) == (entry & FAIL_NAME_MASK) {
                 return true;
             }
         }
@@ -1312,8 +1319,26 @@ impl Gen {
     }
 
     // The type a handler's `Fail` argument names, as a type id.
-    fn handled_type(inout self.{ctx.types}, h: HandlerRow) -> u32 {
+    fn handled_type(inout self.{ctx.names, ctx.types}, h: HandlerRow) -> u32 {
+        if self.ctx.names.has_prefix(h.arg, in TYPE_ID_PREFIX.as_bytes()) {
+            let mut text = ChunkSeq::new[u8]();
+            self.ctx.names.write(h.arg, inout text);
+            let mut at = TYPE_ID_PREFIX.as_bytes().len();
+            return n32(decimal_at(in text.as_slice(), inout at));
+        }
         self.ctx.types.named0(h.arg)
+    }
+
+    // What a `Fail` entry of the handler stack names the type `t` by: the
+    // name of a named type with no arguments, else the type's id.
+    pub fn fail_key(inout self.{ctx.types}, t: u32) -> u64 {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        if n.kind == TyKind::Named && n.n == 0 {
+            widen_u64(n.name)
+        } else {
+            widen_u64(d) | FAIL_KEY_BY_ID
+        }
     }
 
     // A nested graph's plan (`ir_graph` with a join block): `[n, n words]`
@@ -1408,7 +1433,14 @@ impl Gen {
         // `body_nested` restores the lane of the graph around it.
         self.fn_lane = self.fn_lane || self.graph_holds_records(in h, f);
         let rl = self.body_lane(h.result);
-        if rl == 0 || self.body_never(h.result) {
+        // An unconditional raise leaves a handled body or a clause, the
+        // `return` clause among them, with no ordinary return. Its unreachable
+        // join still has the Never word lane.
+        if rl == 0
+            || (self.body_never(h.result)
+                && !self.ctx.names.has_prefix(f.name, in HANDLER_BODY_PREFIX.as_bytes())
+                && !self.ctx.names.has_prefix(f.name, in CLAUSE_GRAPH_PREFIX.as_bytes()))
+        {
             return self.handle_refused(HANDLE_NESTED_RESULT);
         }
         // A raise goes to a handler in scope or the function's own exits.
@@ -1421,7 +1453,7 @@ impl Gen {
         // function's while the graph is planned, so its reads move them as the
         // walk does.
         let mut owned: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if !self.body_drop_slots(f, in h, inout owned) {
+        if !self.body_drop_slots(fi, in h, inout owned) {
             owned.clear();
         }
         // A handled body or clause shares its captures with its function, and a
@@ -1560,6 +1592,7 @@ impl Gen {
             }
             o.push(lane);
         }
+        self.mark_region_registers(in h, f, inout o);
         if !self.body_layout_with(in h, f, in fn_layout, inout o) {
             return self.handle_refused(HANDLE_NESTED_LAYOUT);
         }
@@ -1621,11 +1654,58 @@ impl Gen {
         add(add(i.a, inc(HANDLE_ALIASES)), aliases *% PAIR_WORDS)
     }
 
-    fn handler_moved_names(in self, i: InstRow, inout names: ChunkSeq[u64]) {
-        let moves = self.handler_moves_at(i);
-        for k in 0..self.program.op(moves) {
-            let at = add(inc(moves), k *% PAIR_WORDS);
-            names.push(self.program.op(at));
+    // The locals of graph `gi` that a sink read moves in a clause of one of
+    // its handlers. A clause works on a copy of a capture, so the local's
+    // drop slot stays full and must not free what the clause consumed. With
+    // `all`, the moves of the graph's own reads and closures count too.
+    pub fn handler_clause_moves(inout self, gi: u64, all: bool, inout names: ChunkSeq[u64]) {
+        if gi == NO_GRAPH || gi >= self.program.fn_count() {
+            return;
+        }
+        let f = self.program.function(gi);
+        let mut hk: u64 = 0;
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let i = self.program.inst(x);
+                if all && i.op == Op::Read && self.program.op(add(i.a, READ_PASS)) == PASS_SINK {
+                    names.push(self.program.op(i.a));
+                }
+                if all && i.op == Op::Closure {
+                    let mut taken: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                    if self.body_closure_owned(f, x, inout taken) {
+                        names.extend(in taken.as_slice());
+                    }
+                }
+                if i.op != Op::Handle {
+                    continue;
+                }
+                let r = self.handler_row(gi, hk);
+                hk = inc(hk);
+                if r == NONE64 {
+                    continue;
+                }
+                let h = self.handler(r);
+                let mut moved: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                self.handler_clause_moves(h.body, all, inout moved);
+                self.handler_clause_moves(h.ret_graph, true, inout moved);
+                for j in 0..h.op_n {
+                    let graph = self.handler_op(add(h.op_a, j)).graph;
+                    self.handler_clause_moves(graph, true, inout moved);
+                }
+                let na = self.program.op(add(i.a, HANDLE_ALIASES));
+                for m in 0..moved.len() {
+                    let mut outer = u64_at(in moved, m);
+                    for k in 0..na {
+                        let at = add(add(i.a, inc(HANDLE_ALIASES)), k *% PAIR_WORDS);
+                        if self.program.op(at) == u64_at(in moved, m) {
+                            outer = self.program.op(inc(at));
+                        }
+                    }
+                    names.push(outer);
+                }
+            }
         }
     }
 
@@ -1636,6 +1716,40 @@ impl Gen {
     // for `_`); the `raise` clause's error name and plan; the handled
     // body's plan; the `return` clause's plan.
     pub fn body_handle(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        row: u64,
+        base: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let mut inner = handler_env(
+            in self.program,
+            in self.ctx,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            in self.fn_scan,
+            self.fi,
+            in self.fn_env,
+            i,
+        );
+        swap(inout inner, inout self.fn_env);
+        let ok = self.body_bound_handle(
+            in h,
+            i,
+            row,
+            base,
+            inout builtin_calls,
+            inout ops,
+            inout extra,
+        );
+        swap(inout inner, inout self.fn_env);
+        ok
+    }
+
+    fn body_bound_handle(
         inout self,
         in h: Header,
         i: InstRow,
@@ -1757,8 +1871,17 @@ impl Gen {
                     if l == LANE_PRODUCT && size == 0 {
                         return self.handle_refused(HANDLE_CAPTURE);
                     }
+                    let shared = if self.ctx.names
+                        .has_prefix(n32(name), in STATE_CELL_PREFIX.as_bytes())
+                    {
+                        CAPTURE_SHARED
+                    } else {
+                        0
+                    };
                     extra.push(name);
-                    extra.push(self.body_kind(t) | wrapping_shl_u64(size, CAPTURE_SIZE_SHIFT));
+                    extra.push(
+                        self.body_kind(t) | wrapping_shl_u64(size | shared, CAPTURE_SIZE_SHIFT)
+                    );
                 }
             }
         }
@@ -1793,6 +1916,11 @@ impl Gen {
         extra.push(cont_name);
         let outer_cont = self.bound_cont;
         self.bound_cont = cont_name;
+        // Each raise gives the clause the error, so the clause frees it.
+        self.clause_binds.clear();
+        if err_name != NO_LOCAL {
+            self.clause_binds.push(err_name);
+        }
         let ok = self.body_nested(op.graph, op_base, in h, inout builtin_calls, inout extra);
         self.bound_cont = outer_cont;
         if !ok {
@@ -1800,8 +1928,8 @@ impl Gen {
         }
         // The handled body, with this handler in scope.
         let handled = self.handled_type(r);
-        let handled_name = widen_u64(self.ctx.types.node(handled).name);
-        self.hstack.push(handled_name | wrapping_shl_u64(widen_u64(r.label), FAIL_LABEL_SHIFT));
+        let handled_key = self.fail_key(handled);
+        self.hstack.push(handled_key | wrapping_shl_u64(widen_u64(r.label), FAIL_LABEL_SHIFT));
         // The handled body shares its aliased locals with the enclosing graph.
         // A move through the lexical name must clear the outer slot even when
         // the enclosing graph renamed it.
@@ -2734,7 +2862,7 @@ impl Gen {
         let target = function_named(in self.fn_by_name, root);
         if target == 0
             || !graph_generic_free(in self.program, self.program.function(target -% 1))
-            || graph_binds(in self.program, f, root)
+            || graph_binds(in self.program, f, root, true)
         {
             return 0;
         }
@@ -2909,8 +3037,8 @@ const DISPATCH_TARGETS: u64 = 8;
 // through.
 const CHOICE_DEPTH: u64 = 8;
 
-// Whether function `f`'s header names a parameter or a local `name`.
-fn graph_binds(in program: Program, f: FnRow, name: u64) -> bool {
+// Whether function `f`'s header names a parameter or, if requested, a local.
+fn graph_binds(in program: Program, f: FnRow, name: u64, locals: bool) -> bool {
     let mut i = f.ha;
     let np = program.op(i);
     i = inc(i);
@@ -2920,6 +3048,9 @@ fn graph_binds(in program: Program, f: FnRow, name: u64) -> bool {
         }
         let nproj = program.op(add(i, HDR_PARAM_PROJECTIONS));
         i = add(add(i, HDR_PARAM_FIXED), nproj);
+    }
+    if !locals {
+        return false;
     }
     i = add(i, HDR_RESULT_WORDS);
     let nb = program.op(i);
@@ -3278,11 +3409,73 @@ fn static_function_scan(
     let target = function_named(in fns, root);
     if target == 0
         || !graph_generic_free(in program, program.function(target -% 1))
-        || graph_binds(in program, f, root)
+        || graph_binds(in program, f, root, true)
     {
         return 0;
     }
     inc(root)
+}
+
+// The instruction defining a single immutable binding. Writes and
+// conflicting definitions prevent a static resolution in every graph.
+fn bound_definition(in scan: FnScan, in program: Program, fi: u64, slot: u64) -> u64 {
+    let f = program.function(fi);
+    let value = scan_bound_once(in scan, in program, f, fi, slot);
+    if value == NONE64 {
+        return NONE64;
+    }
+    scan_def_index(in scan, in program, f, fi, value)
+}
+
+// A handler sees the enclosing bindings through its alias table. In
+// particular, a closure holding a region may be called in the body or
+// in a clause. Both the site count and the emitted plans must resolve
+// that call to the same literal. Only a single immutable binding can
+// establish a new static target.
+fn handler_env(
+    in program: Program,
+    in ctx: Ctx,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    in scan: FnScan,
+    fi: u64,
+    in env: ChunkSeq[u64],
+    i: InstRow,
+) -> ChunkSeq[u64] {
+    let mut inner = ChunkSeq::new[u64]();
+    let aliases = add(i.a, HANDLE_ALIASES);
+    for k in 0..program.op(aliases) {
+        let at = add(inc(aliases), k *% PAIR_WORDS);
+        let local = program.op(at);
+        let outer = program.op(inc(at));
+        if env_binds(in env, outer) {
+            for j in 0..env.len() / ENV_PAIR_WORDS {
+                let pair = j *% ENV_PAIR_WORDS;
+                if u64_at(in env, pair) == outer {
+                    inner.push(local);
+                    inner.push(u64_at(in env, inc(pair)));
+                }
+            }
+            continue;
+        }
+        let def = bound_definition(in scan, in program, fi, outer);
+        if def == NONE64 {
+            continue;
+        }
+        let source = program.inst(def);
+        if source.op != Op::Closure
+            && (source.op != Op::Read || ctx.types.kind(source.ty) != TyKind::Fn)
+        {
+            continue;
+        }
+        let v = widen_u64(source.dest);
+        let target = static_function_scan(in program, in inline, in fns, in scan, fi, in env, v);
+        if target != 0 {
+            inner.push(local);
+            inner.push(target);
+        }
+    }
+    inner
 }
 
 // `native::static_function`: the name + 1 of the function value `v` of graph
@@ -3545,6 +3738,22 @@ pub fn indirect_targets(
 ) -> ChunkSeq[u64] {
     let empty = fn_scan_empty();
     indirect_targets_scan(in program, in inline, in fns, in empty, fi, in env, x)
+}
+
+// A closure carries the alias table in force where it was created. Two
+// closures in the same block can thus capture different slots for the
+// same source name, even if the calls are both in a later handler.
+pub fn capture_slot(in program: Program, literal: InstRow, name: u64, fallback: u64) -> u64 {
+    let aliases = inc(literal.a);
+    let mut k = program.op(aliases);
+    while k > 0 {
+        k = k -% 1;
+        let at = add(inc(aliases), k *% PAIR_WORDS);
+        if program.op(at) == name {
+            return program.op(inc(at));
+        }
+    }
+    fallback
 }
 
 // Binds `name` in `r#out` to the functions value `v` of graph `fi` is known
@@ -4085,6 +4294,16 @@ fn graph_call_insts(
             } else if op == Op::Handle {
                 let r = handlers.row_of(fi, hk);
                 hk = inc(hk);
+                let inner = handler_env(
+                    in program,
+                    in ctx,
+                    in inline,
+                    in fns,
+                    in scan,
+                    fi,
+                    in env,
+                    program.inst(x),
+                );
                 handle_call_insts(
                     in program,
                     in ctx,
@@ -4095,7 +4314,7 @@ fn graph_call_insts(
                     in scan,
                     r,
                     depth,
-                    in env,
+                    in inner,
                     parent,
                     inout r#out,
                 );
@@ -4182,7 +4401,7 @@ fn stored_closures_scan(
             return found;
         }
         let adt = ctx.world.lookup(node.name);
-        if adt == NONE32 || ctx.world.adt(adt).is_enum {
+        if adt == NONE32 {
             return found;
         }
         for k in 0..program.op(inc(i.a)) {
@@ -4190,18 +4409,30 @@ fn stored_closures_scan(
             let value = program.op(inc(pair));
             add_closure(in program, in inline, in fns, in scan, fi, in env, value, inout found);
         }
-    } else if i.op == Op::Write
-        && n32(program.op(inc(i.a))) == assign
-        && field_place(in ctx.names, n32(program.op(i.a)))
-    {
+    } else if i.op == Op::Write && n32(program.op(inc(i.a))) == assign {
         let value = program.op(add(i.a, WRITE_VALUE));
+        let name = program.op(i.a);
+        let f = program.function(fi);
+        let def = scan_def_index(in scan, in program, f, fi, value);
+        if field_place(in ctx.names, n32(name))
+            || (def != NONE64
+                && ctx.types.kind(program.inst(def).ty) == TyKind::Fn
+                && (field_binding(in program, f, name) || graph_binds(in program, f, name, false)))
+        {
+            add_closure(in program, in inline, in fns, in scan, fi, in env, value, inout found);
+        }
+    } else if i.op == Op::Seq
+        && ctx.types.kind(i.ty) == TyKind::Fn
+        && is_replace(in program, in ctx.names, i)
+    {
+        let value = call_arg_value(in program, i.a, 1);
         add_closure(in program, in inline, in fns, in scan, fi, in env, value, inout found);
     }
     found
 }
 
-// The closures instruction `x` of graph `fi` stores in struct fields, at the
-// struct's build or in a write of a field. Each runs from a record, and the
+// The closures instruction `x` of graph `fi` stores in fields when building
+// a value or writing a field. Each runs from a record, and the
 // calls of its graph are listed as the instruction's.
 pub fn stored_closures(
     in program: Program,
@@ -4539,6 +4770,16 @@ pub fn nested_call_insts_with(
             if op == Op::Handle {
                 let r = handlers.row_of(fi, hk);
                 hk = inc(hk);
+                let inner = handler_env(
+                    in program,
+                    in ctx,
+                    in inline,
+                    in fns,
+                    in scan,
+                    fi,
+                    in none,
+                    program.inst(x),
+                );
                 handle_call_insts(
                     in program,
                     in ctx,
@@ -4549,7 +4790,7 @@ pub fn nested_call_insts_with(
                     in scan,
                     r,
                     0,
-                    in none,
+                    in inner,
                     0,
                     inout r#out,
                 );

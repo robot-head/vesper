@@ -46,10 +46,12 @@ use @vesper/check-data::util::{
 use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
 use @vesper/check-names-packages::load::{
+    NO_ALLOC_MODULE,
     PACKAGE_PRIVATE_MODULE,
     simd_catalog_directory,
     simd_catalog_name,
 };
+use @vesper/front::lex::literal_end;
 use @vesper/loom-sources::{
     Pinned,
     activates,
@@ -521,6 +523,7 @@ struct DepSpec {
 const MANIFEST_VERIFY_TABLE: Str = "verify";
 const MANIFEST_TRUSTED_KEY: Str = "trusted";
 const QUOTE_BYTE: u8 = 34;
+const LITERAL_QUOTE_BYTE: u8 = 39;
 // The bytes and the length of the `_f32` / `_f64` suffix of a transcendental
 // function's name.
 const UNDERSCORE_BYTE: u8 = 95;
@@ -535,6 +538,7 @@ const FLOAT_SUFFIX_TENS: u64 = 2;
 const FLOAT_SUFFIX_ONES: u64 = 3;
 
 struct Manifest {
+    capped: bool,
     name: ChunkSeq[u8],
     deps: ChunkSeq[DepSpec],
     dependency_names: ChunkSeq[ChunkSeq[u8]],
@@ -592,15 +596,7 @@ struct MountedModule {
 // Whether `a` sorts before `b` byte by byte (a prefix sorts first), the
 // order of the loader's package map.
 fn bytes_before(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() };
-    for i in 0..n {
-        let x = byte_at(in a, i);
-        let y = byte_at(in b, i);
-        if x != y {
-            return x < y;
-        }
-    }
-    a.len() < b.len()
+    a.cmp(in b) < 0
 }
 
 // Each of `paths` joined to the directory `dir`, or copied when it is empty.
@@ -812,6 +808,7 @@ fn parse_manifest(in text: Slice[u8]) -> Option[Manifest] {
     let doc = parse_toml(in text);
     let root = doc.root_id()?;
     let mut manifest = Manifest {
+        capped: ceiling_lists(in text, in HEAP_CAPABILITY) == Option::Some(false),
         name: ChunkSeq::new[u8](),
         deps: ChunkSeq::new[DepSpec](),
         dependency_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -955,6 +952,7 @@ fn scan_mods(
 }
 
 struct PkgNode {
+    capped: bool,
     name: ChunkSeq[u8],
     dir: ChunkSeq[u8],
     dep_names: ChunkSeq[ChunkSeq[u8]],
@@ -1203,6 +1201,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 let mut indices = ChunkSeq::with_capacity[u64](p.dep_indices.len());
                 indices.extend(in p.dep_indices.as_slice());
                 packages.push(sink PkgNode {
+                    capped: p.capped,
                     name: copy_bytes_seq(in p.name),
                     dir: copy_bytes_seq(in p.dir),
                     dep_names: copy_byte_seqs(in p.dep_names.as_slice()),
@@ -1455,6 +1454,9 @@ fn add_generated_modules(
 
 struct PackageKeys {
     directories: GraphKeys,
+    // The same directories with their symbolic links followed, so that two
+    // paths to one package find one node.
+    real_directories: GraphKeys,
     names: GraphKeys,
     // The first package read: its directory, whose `Loom.lock` (read at
     // most once) selects every registry release.
@@ -1466,6 +1468,7 @@ struct PackageKeys {
 fn package_keys() -> PackageKeys {
     PackageKeys {
         directories: graph_keys(),
+        real_directories: graph_keys(),
         names: graph_keys(),
         root: ChunkSeq::new[u8](),
         lock_read: false,
@@ -1474,18 +1477,66 @@ fn package_keys() -> PackageKeys {
 }
 
 fn record_package(
-    inout keys.{directories, names}: PackageKeys,
+    inout keys.{directories, names, real_directories}: PackageKeys,
     index: u64,
     in dir: Slice[u8],
     in name: Slice[u8],
-) {
+) eff [Ffi[StdFs]] {
     keys.directories.index_row(in dir, index);
+    let real = real_dir(in dir);
+    if !real.is_empty() {
+        keys.real_directories.index_row(in real.as_slice(), index);
+    }
     keys.names.index_row(in name, index);
+}
+
+// The package already read from the directory `dir`, under any path to it.
+fn package_at(in keys: PackageKeys, in dir: Slice[u8]) -> Option[u64] eff [Ffi[StdFs]] {
+    if let Option::Some(index) = keys.directories.find_row(in dir) {
+        return Option::Some(index);
+    }
+    let real = real_dir(in dir);
+    if real.is_empty() {
+        return Option::None;
+    }
+    keys.real_directories.find_row(in real.as_slice())
+}
+
+// The absolute path of the directory `path` with its symbolic links followed,
+// or empty when there is none.
+fn real_dir(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return real => real,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// The directory `path` names from the directory `base`. Folding `..` in the
+// text of a path through a symbolic link can name another directory than the
+// file system does. The file system's directory is the right one then.
+fn dependency_dir(in base: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let folded = normalize_dir(in base, in path);
+    if path_prefix_len(in path) > 0 {
+        return folded;
+    }
+    let base_slashed = slashed(in base);
+    let path_slashed = slashed(in path);
+    let written = join_path(in base_slashed.as_slice(), in path_slashed.as_slice());
+    let real = real_dir(in written.as_slice());
+    let same = real_dir(in folded.as_slice());
+    if real.is_empty() || eq_bytes(in real.as_slice(), in same.as_slice()) {
+        folded
+    } else {
+        real
+    }
 }
 
 // `deps` with each path resolved against the directory `base` of the
 // manifest that names it.
-fn resolved_deps(in base: Slice[u8], in deps: Slice[DepSpec]) -> ChunkSeq[DepSpec] {
+fn resolved_deps(in base: Slice[u8], in deps: Slice[DepSpec]) -> ChunkSeq[DepSpec]
+    eff [Ffi[StdFs]] {
     let mut r#out = ChunkSeq::new[DepSpec]();
     for i in 0..deps.len() {
         match deps.try_get(i) {
@@ -1495,7 +1546,7 @@ fn resolved_deps(in base: Slice[u8], in deps: Slice[DepSpec]) -> ChunkSeq[DepSpe
                 let path = if d.path.is_empty() {
                     ChunkSeq::new[u8]()
                 } else {
-                    normalize_dir(in base, in d.path.as_slice())
+                    dependency_dir(in base, in d.path.as_slice())
                 };
                 let requirement = copy_bytes_seq(in d.requirement);
                 r#out.push(sink DepSpec { name, path, requirement, optional: d.optional });
@@ -1602,11 +1653,8 @@ fn load_pkg_graph(
     inout pkgs: ChunkSeq[PkgNode],
 ) -> Option[u64] eff [Ffi[StdFs]] {
     let norm = normalize_dir(in ".".as_bytes(), in root_dir);
-    match keys.directories.find_row(in norm.as_slice()) {
-        Option::Some(idx) => {
-            return Option::Some(idx);
-        },
-        Option::None => {},
+    if let Option::Some(index) = package_at(in keys, in norm.as_slice()) {
+        return Option::Some(index);
     }
     let mpath = join_path(in norm.as_slice(), in "Loom.toml".as_bytes());
     let Option::Some(mbytes) = try_read_file(in mpath.as_slice()) else {
@@ -1673,6 +1721,7 @@ fn load_pkg_graph(
     let idx = pkgs.len();
     record_package(inout keys, idx, in norm.as_slice(), in manifest.name.as_slice());
     pkgs.push(sink PkgNode {
+        capped: manifest.capped,
         name: manifest.name,
         dir: norm,
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -1736,6 +1785,7 @@ fn load_pkg_graph(
     let _ = pkgs.try_set(
         idx,
         sink PkgNode {
+            capped: manifest.capped,
             name: name_copy,
             dir: dir_copy,
             dep_names,
@@ -1845,8 +1895,8 @@ fn expand_includes(in pkg_dir: Slice[u8], in s: Slice[u8]) -> Option[ChunkSeq[u8
             i = find_byte(in s, i, n, 10);
         } else if c == 47 && d == 42 {
             i = block_comment_end(in s, i);
-        } else if c == 34 {
-            i = string_literal_end(in s, i);
+        } else if literal_end(in s, i) != i {
+            i = literal_end(in s, i);
         } else if is_ident_byte(c) && (i == 0 || !is_ident_byte(byte_at(in s, i -% 1))) {
             let start = i;
             loop {
@@ -1918,22 +1968,6 @@ fn after_dot_or_colon(in s: Slice[u8], at: u64) -> bool {
     }
 }
 
-// One past the closing quote of the string literal opening at `s[start]`.
-fn string_literal_end(in s: Slice[u8], start: u64) -> u64 {
-    let n = s.len();
-    let mut i = start +% 1;
-    loop {
-        if i >= n {
-            return n;
-        }
-        let b = byte_at(in s, i);
-        if b == 34 {
-            return i +% 1;
-        }
-        i = i +% (if b == 92 { 2 } else { 1 });
-    }
-}
-
 // The literal for the call whose name ends at `end`, which moves one past
 // its `)`: `None` when it is not a call with a string literal, or when the
 // loader would reject it.
@@ -1947,11 +1981,11 @@ fn include_call(in pkg_dir: Slice[u8], in s: Slice[u8], inout end: u64) -> Optio
     if byte_at(in s, j) != 34 || j >= s.len() {
         return Option::None;
     }
-    let literal_end = string_literal_end(in s, j);
-    let Option::Some(path) = include_path(in s[j..literal_end]) else {
+    let path_end = literal_end(in s, j);
+    let Option::Some(path) = include_path(in s[j..path_end]) else {
         return Option::None;
     };
-    j = skip_spaces(in s, literal_end);
+    j = skip_spaces(in s, path_end);
     if byte_at(in s, j) != 41 || j >= s.len() {
         return Option::None;
     }
@@ -2283,12 +2317,7 @@ fn standard_root(in anchor: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     if !cwd.is_empty() {
         return cwd;
     }
-    let absolute = handle Fail[IoError] in {
-        canonicalize_path(in anchor)
-    } with {
-        return path => path,
-        raise(_e, _) => ChunkSeq::new[u8](),
-    };
+    let absolute = real_dir(in anchor);
     if absolute.is_empty() || eq_bytes(in absolute.as_slice(), in anchor) {
         return ChunkSeq::new[u8]();
     }
@@ -2388,7 +2417,7 @@ fn standard_dependency(
         return Option::None;
     }
     if keys.names.find_row(in manifest.name.as_slice()) != Option::None {
-        return keys.directories.find_row(in norm.as_slice());
+        return package_at(in keys, in norm.as_slice());
     }
     load_pkg_graph(in norm.as_slice(), false, inout keys, inout pkgs)
 }
@@ -2854,7 +2883,7 @@ fn scan_byte_orders(in src: Slice[u8]) -> u64 {
     let mut pos: u64 = 0;
     while pos < n {
         let b = byte_at(in src, pos);
-        if b == QUOTE_BYTE || b == SLASH_BYTE {
+        if may_skip(b) {
             let (next, skipped) = next_code_byte(in src, pos);
             if skipped != 0 {
                 pos = next;
@@ -2883,30 +2912,19 @@ fn scan_byte_orders(in src: Slice[u8]) -> u64 {
     used & ~defined
 }
 
+// The byte after the line comment or literal that starts at `pos0`, with 1,
+// or `pos0` with 0 when neither does.
 fn next_code_byte(in src: Slice[u8], pos0: u64) -> (u64, u64) {
-    let n = src.len();
-    let b = byte_at(in src, pos0);
-    if b == 47 && (pos0 +% 1) < n && byte_at(in src, pos0 +% 1) == 47 {
-        let nl = find_byte(in src, pos0, n, 10);
-        return (nl, 1);
+    if byte_at(in src, pos0) == SLASH_BYTE && byte_at(in src, pos0 +% 1) == SLASH_BYTE {
+        return (find_byte(in src, pos0, src.len(), b'\n'), 1);
     }
-    if b == 34 {
-        let mut p = pos0 +% 1;
-        loop {
-            if p >= n {
-                break;
-            }
-            let c = byte_at(in src, p);
-            p = p +% 1;
-            if c == 92 && p < n {
-                p = p +% 1;
-            } else if c == 34 {
-                break;
-            }
-        }
-        return (p, 1);
-    }
-    (pos0, 0)
+    let end = literal_end(in src, pos0);
+    (end, if end == pos0 { 0 } else { 1 })
+}
+
+// Whether a comment or a literal can start with `b`, the first byte of a token.
+fn may_skip(b: u8) -> bool {
+    b == SLASH_BYTE || b == QUOTE_BYTE || b == LITERAL_QUOTE_BYTE || b == b'b' || b == b'r'
 }
 
 // The SWAR masks are spelled in hex, so the intrinsic's spans stay
@@ -3220,12 +3238,12 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
     let mut pos: u64 = 0;
     while pos < src.len() {
         let b = byte_at(in src, pos);
-        if b == QUOTE_BYTE || b == SLASH_BYTE {
+        if may_skip(b) {
             let (next, skipped) = next_code_byte(in src, pos);
             if skipped != 0 {
                 // A string breaks paths and declarations. The intrinsic
                 // scanner has always kept its previous fn across a string.
-                if b == QUOTE_BYTE {
+                if b != SLASH_BYTE {
                     after_decl = false;
                     after_type = false;
                     after_gen = false;
@@ -3594,10 +3612,10 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
             break;
         }
         let b = byte_at(in src, pos);
-        if b == QUOTE_BYTE || b == SLASH_BYTE {
+        if may_skip(b) {
             let (next, skipped) = next_code_byte(in src, pos);
             if skipped != 0 {
-                if b == QUOTE_BYTE {
+                if b != SLASH_BYTE {
                     after_dot = false;
                     after_fn = false;
                     after_decl = false;
@@ -4646,6 +4664,7 @@ pub fn encode_discovered_graph_generated(
     in os: Slice[u8],
     in root_extra: Slice[u8],
     traits: bool,
+    workers: bool,
     in generated: ChunkSeq[GeneratedModule],
     inout first_generated: u64,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
@@ -4659,7 +4678,7 @@ pub fn encode_discovered_graph_generated(
         in generated,
         inout first_generated,
         in "".as_bytes(),
-        false,
+        workers,
         inout share,
         inout detail,
     )
@@ -4736,8 +4755,8 @@ pub fn load_lint_overlay(
     in discovered: Option[PackageGraph],
     in os: Slice[u8],
     in edits: Slice[ModuleOverlay],
+    in generated: ChunkSeq[GeneratedModule],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let generated = ChunkSeq::new[GeneratedModule]();
     let mut first_generated: u64 = 0;
     let mut share = false;
     let mut detail = ChunkSeq::new[u8]();
@@ -5239,6 +5258,7 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
     name.extend(in STANDALONE_PACKAGE.as_bytes());
     let mut pkgs = ChunkSeq::new[PkgNode]();
     pkgs.push(PkgNode {
+        capped: false,
         name,
         dir: ChunkSeq::new[u8](),
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -5593,10 +5613,16 @@ fn parsed_wire_decoders(in source: Slice[u8]) -> ChunkSeq[u8] {
 
 // Appends the decoders `text` still lacks for its wire structs.
 fn append_wire_decoders(inout text: ChunkSeq[u8]) {
+    // Looking for a decoder can parse an entire module, even when only a
+    // comment mentions wire. An empty result keeps no bytes, so none of that
+    // scratch stays on the heap.
+    let mark = stage2_heap_mark();
     let decoders = module_wire_decoders(in text.as_slice());
     if !decoders.is_empty() {
         text.push(ROOT_EXTRA_BREAK);
         text.extend(in decoders.as_slice());
+    } else if mark != 0 {
+        stage2_heap_reset(mark);
     }
 }
 
@@ -7101,11 +7127,16 @@ fn encode_package_graph(
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
+                let mut word = m.pkg;
                 if m.package_private {
-                    put_u64(inout r#out, m.pkg +% PACKAGE_PRIVATE_MODULE);
-                } else {
-                    put_u64(inout r#out, m.pkg);
+                    word = word | PACKAGE_PRIVATE_MODULE;
                 }
+                if let Option::Some(package) = pkgs.try_get(m.pkg) {
+                    if package.capped {
+                        word = word | NO_ALLOC_MODULE;
+                    }
+                }
+                put_u64(inout r#out, word);
                 put_u64(inout r#out, m.segs.len());
                 for si in 0..m.segs.len() {
                     match m.segs.try_get(si) {
@@ -7197,6 +7228,30 @@ fn encode_package_graph(
 }
 
 test {
+    fn test_package_allocation_ceiling() -> bool {
+        let absent = parse_manifest(in "[package]\nname = \"@test/ambient\"\n".as_bytes());
+        let empty = parse_manifest(in "[package]\ncapability_ceiling = []\n".as_bytes());
+        let capped = parse_manifest(
+            in "[package]\ncapability_ceiling = ['Ffi[Alloc]'] # Alloc\n".as_bytes(),
+        );
+        let heap = parse_manifest(
+            in "[package]\ncapability_ceiling = [\n  'Fail', # Alloc\n  'Alloc',\n]\n".as_bytes(),
+        );
+        let Option::Some(absent) = absent else {
+            return false;
+        };
+        let Option::Some(empty) = empty else {
+            return false;
+        };
+        let Option::Some(capped) = capped else {
+            return false;
+        };
+        let Option::Some(heap) = heap else {
+            return false;
+        };
+        !absent.capped && empty.capped && capped.capped && !heap.capped
+    }
+
     fn test_combined_prelude_scans_keep_distinct_comment_rules() -> bool {
         let text = "/* Stream Trace Atomic .unwrap_or() */ type Sink {} gen // comment\nfn items() {}";
         let masks = scan_lexical_preludes(in text.as_bytes(), 0, 0, 0);
@@ -7459,6 +7514,7 @@ test {
 
     fn fixture_package(in name: Str) -> PkgNode {
         PkgNode {
+            capped: false,
             name: fixture_bytes(in name),
             dir: ChunkSeq::new[u8](),
             dep_names: ChunkSeq::new[ChunkSeq[u8]](),

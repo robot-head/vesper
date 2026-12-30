@@ -15,7 +15,9 @@ use self::call_graph::{
     READ_PROJECTIONS,
     call_argument,
     call_arity,
+    write_place,
 };
+use self::native::{WRITE_VALUE, WRITE_WORDS};
 use self::patterns::{CONSTRUCTOR_PATTERN_COUNT, PATTERN_HEADER_WORDS, pattern_payload};
 use self::region::{
     REGION_WORD_BYTES,
@@ -26,8 +28,9 @@ use self::region::{
     region_call,
 };
 use self::region_collections::indexed_operation;
+use self::string_owners::string_new;
 
-const MAX_CHECKPOINTS: u64 = 256;
+pub const MAX_CHECKPOINTS: u64 = 256;
 const MAX_MODE_DEPTH: u64 = 32;
 const MAX_MODE_FIELDS: u64 = 4096;
 const EXPLICIT_COPY_FIELD: u8 = 1;
@@ -43,6 +46,7 @@ enum State: _ {
 
 copy struct Entry {
     previous: u64,
+    instruction: u64,
     bytes: u64,
     state: u8,
     copy_payload: bool,
@@ -63,6 +67,7 @@ copy struct Alias {
 
 pub copy struct RegionChange {
     instruction: u64,
+    origin: u64,
     used: u64,
 }
 
@@ -76,9 +81,15 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn push(inout self.{entries, top, used}, state: u8, bytes: u64, copy_payload: bool) -> u64 {
+    fn push(
+        inout self.{entries, top, used},
+        instruction: u64,
+        state: u8,
+        bytes: u64,
+        copy_payload: bool,
+    ) -> u64 {
         let id = self.entries.len();
-        self.entries.push(Entry { previous: self.top, bytes, state, copy_payload });
+        self.entries.push(Entry { previous: self.top, instruction, bytes, state, copy_payload });
         self.top = id;
         self.used = add(self.used, bytes);
         id
@@ -123,6 +134,9 @@ impl Timeline {
                 return false;
             }
             if entry.state == State::Watermark {
+                if id != mark {
+                    return false;
+                }
                 self.marks = self.marks -% 1;
             }
             self.forget(id, entry);
@@ -275,6 +289,9 @@ fn copy_payload(in low: L, ty: u32, depth: u64, inout nodes: u64) -> bool {
 // touching this region's cursor. Inout parameters could replace a known
 // binding. Do not propagate an allocation identity through the call result.
 fn preserves_timeline(in low: L, inst: InstRow) -> bool {
+    if string_new(in low, inst) {
+        return true;
+    }
     if call_arity(in low, inst) == NO_VALUE {
         return false;
     }
@@ -314,9 +331,19 @@ fn timeline_instruction(
             return false;
         }
         if inst.op == Op::Write {
-            // A write may replace a handle in a binding. Already evaluated
-            // operands are immutable, but a later read needs a fresh bind.
-            timeline.bindings.clear();
+            // Replacing an entire binding transfers the new identity. A
+            // field write invalidates that root alone, never other live
+            // marks and boxes. Already evaluated operands stay immutable.
+            if inst.n != WRITE_WORDS {
+                return false;
+            }
+            let (root, field) = write_place(in low, n32(low.program.op(inst.a)));
+            let origin = if field == NO_VALUE {
+                lookup(in timeline.values.as_slice(), low.program.op(add(inst.a, WRITE_VALUE)))
+            } else {
+                Origin::UnknownOrigin
+            };
+            timeline.bindings.push(Alias { source: w(root), origin });
         } else if inst.op == Op::Tuple {
             if inst.n == 0 || low.program.op(inst.a) != (inst.n -% 1) {
                 return false;
@@ -355,13 +382,13 @@ fn timeline_instruction(
             let ty = box_payload(in low, inst.ty);
             let mut nodes = MAX_MODE_FIELDS;
             let discard = copy_payload(in low, ty, MAX_MODE_DEPTH, inout nodes);
-            timeline.push(State::Box, bytes, discard)
+            timeline.push(inst.a, State::Box, bytes, discard)
         } else {
             if timeline.marks >= MAX_CHECKPOINTS {
                 return false;
             }
             timeline.marks = inc(timeline.marks);
-            timeline.push(State::Watermark, 0, false)
+            timeline.push(inst.a, State::Watermark, 0, false)
         };
         timeline.values.push(Alias { source: w(inst.dest), origin: Origin::Entry(id) });
         return true;
@@ -387,7 +414,11 @@ fn timeline_instruction(
         _ => false,
     };
     if applied {
-        plan.changes.push(RegionChange { instruction: inst.a, used: timeline.used });
+        plan.changes.push(RegionChange {
+            instruction: inst.a,
+            origin: entry.instruction,
+            used: timeline.used,
+        });
     }
     applied
 }

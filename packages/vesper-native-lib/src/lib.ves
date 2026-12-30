@@ -2,6 +2,7 @@ use @vesper-std/sugar::guard;
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/check-data::util::{
+    ORIGIN_AT_SEPARATOR,
     heap_profile_text,
     le_word_at,
     return_vector,
@@ -18,13 +19,27 @@ use @vesper/codegen-scalar-emit::HANDLED;
 use @vesper/codegen-scalar-emit::body::{
     DECLINE_BOX_FREESTANDING,
     DECLINE_EMPTY_HEADER_FREESTANDING,
+    DECLINE_EMPTY_HEADER_JIT,
+    DECLINE_EMPTY_HEADER_NO_RUNTIME,
     DECLINE_FREES_FREESTANDING,
+    DECLINE_FREES_NO_RUNTIME,
     DECLINE_GROWS_FREESTANDING,
+    DECLINE_GROWS_NO_RUNTIME,
+    DECLINE_INLINE_CALL,
+    DECLINE_NO_CALLEE,
+    DECLINE_RETURNED_WORDS,
+    DECLINE_TMC,
     NESTED_CALLS_SHIFT,
     emit_body_words_why,
 };
 use @vesper/codegen-scalar::box_drops::has_box_schedule;
-use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
+use @vesper/codegen-scalar::refusals::{
+    WHY_HEADER_HOIST,
+    WHY_NO_GRAPH,
+    push_why,
+    why_of,
+    why_source_at,
+};
 use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new};
 use @vesper/codegen-seq-emit::runtime_args;
 use @vesper/cranelift-native::api::{
@@ -34,6 +49,7 @@ use @vesper/cranelift-native::api::{
     Module,
     Packets,
     SigId,
+    Value,
     append_block_params_for_function_params,
     apply_edits,
     arch_aarch64,
@@ -64,6 +80,7 @@ use @vesper/cranelift-native::api::{
     has_fork_marks,
     ins_load,
     ins_stack_addr,
+    ins_uextend,
     invalid,
     isa_triple_arch,
     keep_packets,
@@ -82,7 +99,10 @@ use @vesper/cranelift-native::api::{
     seal_all_blocks,
     set_srcloc,
     switch_to_block,
+    ty_i16,
+    ty_i32,
     ty_i64,
+    ty_i8,
     value_type,
     words_shapes,
     words_simd,
@@ -90,7 +110,9 @@ use @vesper/cranelift-native::api::{
 use @vesper/cranelift-native::module::Encoder;
 use @vesper/lanes::{map as lanes_map, map_with as lanes_map_with};
 use @vesper/library-ir::{
+    MISSING_SLOT_DIAGNOSTIC,
     Status as IrStatus,
+    UNUSED_SLOT_DIAGNOSTIC,
     Walk,
     library_hoist_released,
     library_inline_apply,
@@ -124,6 +146,7 @@ use self::assembly::{clear_macho_flags, define_library_routines};
 use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
 use self::coverage::{Plan, emit_definition, start_coverage};
 use self::declare::{
+    BYTE_WIDTH,
     Declared,
     Exports,
     NEWLINE,
@@ -131,6 +154,7 @@ use self::declare::{
     RESULT_BUFFER,
     RESULT_SRET,
     RESULT_WORDS,
+    SHORT_WIDTH,
     copy_declared,
     declare_capability,
     declare_executable,
@@ -138,6 +162,7 @@ use self::declare::{
     declared_new,
     exports_new,
     param_load_ty,
+    param_load_width,
 };
 use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
 pub use self::freestanding::{FreestandingEntry, freestanding_entry};
@@ -261,10 +286,18 @@ const NOT_PLAIN: Str = "the body hook's plain gate refuses a definition: ";
 const NO_WALK_PROGRAM: Str = "the library IR pipeline refused the program: status ";
 const NO_CALL_WORDS: Str = "the walk's program has no call words for a definition: ";
 const NO_BUILDER: Str = "the function builder could not be made";
-const DECLINED_BODY: Str = "the body hook declined a definition: ";
-// Follows the name: which `DECLINE_*` check of the emitter declined (0: the
-// body error or none).
-const DECLINED_WHY: Str = ": emit check ";
+const DECLINED_BODY: Str = "the native build does not support this definition yet: ";
+// Follows the name and what is unsupported: the emitter's `DECLINE_*` check,
+// or for a body error the plan word it stopped at, for a bug report.
+const CHECK_OPEN: Str = " (emit check ";
+const CHECK_CLOSE: Str = ")";
+// What each `DECLINE_*` check stands for.
+const RETURN_UNSUPPORTED: Str = "the way it returns its value";
+const NO_CODE_FOR_CALL: Str = "it calls something the native build has no code for";
+const EXPANSION_UNSUPPORTED: Str = "one of its calls cannot be expanded in place";
+const LOOP_UNSUPPORTED: Str = "its recursion cannot be turned into a loop";
+const RUNTIME_MISSING: Str = "it needs the sequence runtime, which this build does not provide";
+const OPERATION_UNSUPPORTED: Str = "one of its operations";
 // Precedes the definition the emitter declined for reaching a runtime a
 // freestanding image lacks.
 const NEEDS_HEAP: Str = "a freestanding image has no heap, and a definition needs one: ";
@@ -283,7 +316,7 @@ const NO_POINTER_TYPE: u32 = 0;
 const NO_PLAN: u64 = 18446744073709551615;
 // A body plan entry's function and word count, before its words.
 const PLAN_HEADER_WORDS: u64 = 2;
-const NO_BODY_PLAN: Str = "no body plan for a definition: ";
+const NO_BODY_PLAN: Str = "the native build does not support this definition yet: ";
 // An executable's error ends with `<refused> of <count> definitions refused`.
 const REFUSED_OF: Str = " of ";
 const REFUSED_TAIL: Str = " definitions refused";
@@ -298,6 +331,32 @@ fn needs_heap(why: u64) -> bool {
         || why == DECLINE_BOX_FREESTANDING
         || why == DECLINE_GROWS_FREESTANDING
         || why == DECLINE_FREES_FREESTANDING
+}
+
+// What the emitter declined, after the definition's name.
+fn push_declined(inout err: ChunkSeq[u8], why: u64) {
+    let what = if why == DECLINE_RETURNED_WORDS {
+        RETURN_UNSUPPORTED
+    } else if why == DECLINE_NO_CALLEE {
+        NO_CODE_FOR_CALL
+    } else if why == DECLINE_INLINE_CALL {
+        EXPANSION_UNSUPPORTED
+    } else if why == DECLINE_TMC {
+        LOOP_UNSUPPORTED
+    } else if why == DECLINE_EMPTY_HEADER_JIT
+        || why == DECLINE_EMPTY_HEADER_NO_RUNTIME
+        || why == DECLINE_GROWS_NO_RUNTIME
+        || why == DECLINE_FREES_NO_RUNTIME
+    {
+        RUNTIME_MISSING
+    } else {
+        OPERATION_UNSUPPORTED
+    };
+    err.extend(in WHY_SEPARATOR.as_bytes());
+    err.extend(in what.as_bytes());
+    err.extend(in CHECK_OPEN.as_bytes());
+    push_dec(inout err, why);
+    err.extend(in CHECK_CLOSE.as_bytes());
 }
 
 pub struct Reader {
@@ -385,6 +444,16 @@ fn push_instance_name(inout err: ChunkSeq[u8], in d: Declared, index: u64) {
     err.extend(in NAME_OPEN.as_bytes());
     append_origin(inout err, in d, index);
     err.extend(in NAME_CLOSE.as_bytes());
+}
+
+// After a refused definition's name, the byte its refused instruction starts
+// at, when its reason `why` holds one.
+fn append_refused_at(inout origin: ChunkSeq[u8], why: u64) {
+    let at = why_source_at(why);
+    if at != 0 {
+        origin.push(ORIGIN_AT_SEPARATOR);
+        push_dec(inout origin, at);
+    }
 }
 
 fn append_origin(inout origin: ChunkSeq[u8], in d: Declared, index: u64) {
@@ -589,7 +658,7 @@ fn define_one(
         }
         let loaded = word != PARAM_VALUE && at < source_end(in d, index);
         if loaded {
-            let value = ins_load(inout b, param_load_ty(word), PLAIN_LOAD, v, 0);
+            let value = param_load(inout b, v, word);
             let value_ty = value_type(inout b, value);
             let var = declare_var(inout b, value_ty);
             def_var(inout b, var, value);
@@ -689,8 +758,7 @@ fn define_one(
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
         if !heap {
-            err.extend(in DECLINED_WHY.as_bytes());
-            push_dec(inout err, why);
+            push_declined(inout err, why);
         }
         return err;
     }
@@ -2797,8 +2865,14 @@ fn walk_refusal(status: u64, in detail: Slice[u8]) -> ChunkSeq[u8] {
 
 pub fn walk_error(status: u64) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    message.extend(in NO_WALK_PROGRAM.as_bytes());
-    push_dec(inout message, status);
+    if status == IrStatus::MissingSlot {
+        message.extend(in MISSING_SLOT_DIAGNOSTIC.as_bytes());
+    } else if status == IrStatus::UnusedSlot {
+        message.extend(in UNUSED_SLOT_DIAGNOSTIC.as_bytes());
+    } else {
+        message.extend(in NO_WALK_PROGRAM.as_bytes());
+        push_dec(inout message, status);
+    }
     message
 }
 
@@ -2870,6 +2944,25 @@ fn source_end(in d: Declared, index: u64) -> u64 {
 // The memory flags of a load through an `inout` parameter's address
 // (`MemFlags::new()`).
 const PLAIN_LOAD: u32 = 0;
+
+// An `inout` scalar's value at entry, loaded through its address `v`: a
+// packed one is read in its own bytes and zero-extended.
+fn param_load(inout b.{raw}: Builder, v: Value, word: u64) -> Value {
+    let ty = param_load_ty(word);
+    let width = param_load_width(word);
+    if width == 0 {
+        return ins_load(inout b, ty, PLAIN_LOAD, v, 0);
+    }
+    let narrow = if width == BYTE_WIDTH {
+        ty_i8()
+    } else if width == SHORT_WIDTH {
+        ty_i16()
+    } else {
+        ty_i32()
+    };
+    let held = ins_load(inout b, narrow, PLAIN_LOAD, v, 0);
+    ins_uextend(inout b, ty, held)
+}
 
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
@@ -3844,6 +3937,7 @@ pub fn define_into(
             if !err.is_empty() {
                 if refused == 0 {
                     append_origin(inout origin, in d, step);
+                    append_refused_at(inout origin, plans.why.try_get(step).unwrap_or(0));
                 }
                 failures = 1;
             }
