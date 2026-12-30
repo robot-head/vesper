@@ -14,6 +14,16 @@
 // from it when an inlined instruction is read back.
 
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    copy_slots,
+    empty_slots,
+    push_slot,
+    resize_slots,
+    set_slot,
+    slot_count,
+    slot_row,
+};
 use @vesper/check-data::types::{TyKind, Types, Vars, substitute, substitute_row, vars_new};
 use @vesper/check-data::util::{
     WorkVectors,
@@ -41,7 +51,6 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
 use self::facts::{FactNames, borrowed_match, fact_names, type_facts_with};
 
 const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
@@ -193,14 +202,19 @@ struct Enc {
     opq_at: ChunkSeq[u64],
     opq_len: ChunkSeq[u64],
     opq_keys: ChunkSeq[u64],
-    // the first instruction with the key (NONE64 before one), and the
+    // the first instruction with the key, once there is one, and the
     // key's literal (3 words) for a `lit` key
-    opq_inst: ChunkSeq[u64],
+    opq_inst: RowSlots,
     opq_lit: ChunkSeq[u64],
     key: ChunkSeq[u64],
     // Calls expression rows for handlers, in their original order.
     handler_rows: ChunkSeq[u64],
     handler_rows_ready: bool,
+}
+
+// The first instruction with opaque key `o`; row 0 before there is one.
+fn template_row(in slots: RowSlots, o: u64) -> u64 {
+    slot_row(in slots, o).unwrap_or(0)
 }
 
 fn enc_new(emit_wire: bool) -> Enc {
@@ -224,7 +238,7 @@ fn enc_new(emit_wire: bool) -> Enc {
         opq_at: ChunkSeq::new[u64](),
         opq_len: ChunkSeq::new[u64](),
         opq_keys: ChunkSeq::new[u64](),
-        opq_inst: ChunkSeq::new[u64](),
+        opq_inst: empty_slots(0),
         opq_lit: ChunkSeq::new[u64](),
         key: ChunkSeq::new[u64](),
         handler_rows: ChunkSeq::new[u64](),
@@ -252,8 +266,9 @@ fn enc_new_for(emit_wire: bool, in p: Program, in t: Types, in names: Names) -> 
     type_ids.reserve(t.size());
     let mut type_at = ChunkSeq::new[u64]();
     type_at.reserve(t.size());
-    let mut opq_inst = ChunkSeq::new[u64]();
-    opq_inst.reserve(opq_est);
+    // Filled and emptied, so the pushes stay within this allocation.
+    let mut opq_inst = empty_slots(opq_est);
+    resize_slots(inout opq_inst, 0);
     let mut r#out = ChunkSeq::new[u64]();
     if emit_wire {
         r#out.reserve(inst_est *% ENC_OUT_WORDS_PER_INST);
@@ -573,7 +588,7 @@ impl Enc {
         }
         self.opq_next.push(head);
         self.opq_map.set(hash, wrapping_u32(i));
-        self.opq_inst.push(NONE64);
+        push_slot(inout self.opq_inst);
         for k in 0..LIT_WORDS {
             self.opq_lit.push(0);
         }
@@ -1063,18 +1078,19 @@ pub fn nested_graphs(
     has_state: bool,
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut at = NONE64;
+    let mut found: Option[u64] = Option::None;
     for i in 0..rows.len() {
         let row = u64_at(in rows, i);
         let e = calls.expr(row);
         if e.s0 == s0 && e.s1 == s1 {
-            at = row;
+            found = Option::Some(row);
             break;
         }
     }
-    if at == NONE64 {
-        return r#out;
-    }
+    let at = match found {
+        Option::Some(at) => at,
+        Option::None => return r#out,
+    };
     let node = calls.expr(at);
     let mut child = inc(at);
     if node.kind == ExprKind::Closure {
@@ -1118,15 +1134,8 @@ fn instruction(
     e.put(flags);
     opaque_key(inout e.key, in p, inst);
     let o = e.opaque();
-    if (
-        match (e.opq_inst).try_get(o) {
-            Option::Some(val) => val,
-            Option::None => 0
-        }
-    )
-        == NONE64
-    {
-        set64(inout e.opq_inst, o, i);
+    if slot_row(in e.opq_inst, o).is_none() {
+        set_slot(inout e.opq_inst, o, i);
     }
     let op = inst.op;
     let a = inst.a;
@@ -2658,7 +2667,7 @@ fn read_instruction(
         p.put(w(back.sym(rd.next(in words))), Tag::Name);
         let path = read_path(inout p, inout rd, in words, in back);
         p.put(path, Tag::Path);
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         let projections = p.op(add(ta, 3));
         copy_ops(inout p, add(ta, 2), add(2, projections));
     } else if tag == IO_BIND {
@@ -2670,31 +2679,31 @@ fn read_instruction(
         p.put(w(back.sym(rd.next(in words))), Tag::Name);
         rd.skip(1);
         read_args(inout p, inout rd, in words, in back);
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         let after = args_end(in p, inc(ta));
         let types = p.op(after);
         copy_ops(inout p, after, add(types, 2));
     } else if tag == IO_PROJECT {
         op = Op::Project;
         p.put(rd.next(in words), Tag::Value);
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, inc(ta), 1);
     } else if tag == IO_SEQ || tag == IO_FIP {
         op = if tag == IO_SEQ { Op::Seq } else { Op::Fip };
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         read_args(inout p, inout rd, in words, in back);
     } else if tag == IO_BINARY {
         op = Op::Binary;
         rd.skip(1);
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         p.put(rd.next(in words), Tag::Value);
         p.put(rd.next(in words), Tag::Value);
     } else if tag == IO_DATA {
         op = Op::Data;
         rd.skip(1);
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         let n = rd.next(in words);
         p.put(n, Tag::Raw);
@@ -2719,13 +2728,13 @@ fn read_instruction(
             p.put(w(names.intern(in place.as_slice())), Tag::Name);
             return_vector[u8](inout rd.work.bytes, sink place);
         }
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, inc(ta), 1);
         p.put(value, Tag::Value);
     } else if tag == IO_UNARY {
         op = Op::Unary;
         rd.skip(1);
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         p.put(rd.next(in words), Tag::Value);
     } else if tag == IO_UNIT {
@@ -2744,12 +2753,12 @@ fn read_instruction(
         read_values(inout p, inout rd, in words);
     } else if tag == IO_VECTOR {
         op = Op::Vector;
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         read_values(inout p, inout rd, in words);
     } else if tag == IO_TILED {
         op = Op::Tiled;
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, ta, 1);
         read_args(inout p, inout rd, in words, in back);
         let capability = args_end(in p, inc(ta));
@@ -2767,7 +2776,7 @@ fn read_instruction(
         op = Op::Handle;
         p.put(rd.next(in words), Tag::Raw);
         p.put(rd.next(in words), Tag::Value);
-        let ta = p.inst(u64_at(in e.opq_inst, o)).a;
+        let ta = p.inst(template_row(in e.opq_inst, o)).a;
         copy_ops(inout p, add(ta, 2), 1);
         let pairs = rd.next(in words);
         p.put(pairs, Tag::Raw);
@@ -2793,7 +2802,7 @@ fn read_instruction(
     } else {
         // The inliner inlines no function that has a closure, so its operands
         // stand.
-        let template = p.inst(u64_at(in e.opq_inst, o));
+        let template = p.inst(template_row(in e.opq_inst, o));
         copy_ops(inout p, template.a, template.n);
     }
     p.insts.push(InstRow {
@@ -4150,7 +4159,7 @@ pub fn apply_tables(
 pub fn apply_tables_kept(in a: ApplyTables) -> ApplyTables {
     let mut e = enc_new(false);
     e.type_ids = dup_u32(in a.e.type_ids);
-    e.opq_inst = dup_u64(in a.e.opq_inst);
+    e.opq_inst = copy_slots(in a.e.opq_inst);
     e.opq_lit = dup_u64(in a.e.opq_lit);
     ApplyTables { e }
 }
@@ -4167,18 +4176,16 @@ pub struct Templates {
 }
 
 pub fn templates_of(in p: Program, in t: ApplyTables) -> Templates {
-    let n = t.e.opq_inst.len();
+    let n = slot_count(in t.e.opq_inst);
     let mut r#out = Templates {
         insts: ChunkSeq::with_capacity[InstRow](n),
         ops: ChunkSeq::new[u64](),
         tags: ChunkSeq::new[u8](),
     };
     for o in 0..n {
-        let i = u64_at(in t.e.opq_inst, o);
-        let x = if i == NONE64 {
-            no_template()
-        } else {
-            p.inst(i)
+        let x = match slot_row(in t.e.opq_inst, o) {
+            Option::Some(i) => p.inst(i),
+            Option::None => no_template(),
         };
         let a = r#out.ops.len();
         for k in x.a..add(x.a, x.n) {
@@ -4210,7 +4217,7 @@ pub fn templates_into(
     in tpl: Templates,
 ) {
     for o in 0..tpl.insts.len() {
-        if u64_at(in t.e.opq_inst, o) == NONE64 {
+        if slot_row(in t.e.opq_inst, o).is_none() {
             continue;
         }
         let x = match tpl.insts.try_get(o) {
@@ -4221,7 +4228,7 @@ pub fn templates_into(
         for k in x.a..add(x.a, x.n) {
             p.put(u64_at(in tpl.ops, k), u8_at(in tpl.tags, k));
         }
-        set64(inout t.e.opq_inst, o, p.insts.len());
+        set_slot(inout t.e.opq_inst, o, p.insts.len());
         p.insts.push(InstRow {
             dest: x.dest,
             ty: x.ty,
