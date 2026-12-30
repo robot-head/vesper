@@ -18,7 +18,7 @@ use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Pat, Tag, Term};
 use @vesper/place-ir-lower::ast::Pt;
 use @vesper/place-ir-lower::lower::L;
 use self::boolean_contract::{Report, unlocated};
-use self::record_layout::{Layout, NO_FIELD, Name, append};
+use self::record_layout::{Layout, Name, append};
 const MAX_VISITS: u64 = 64;
 const MAX_RECURSIVE_DEPTH: u64 = 4;
 const RIGHT: u64 = 2;
@@ -582,7 +582,7 @@ fn recursive_arguments(
     let mut values = ChunkSeq::new[u64]();
     let mut parameter = 0u64;
     let mut previous: Option[u32] = Option::None;
-    let mut scalar = NO_FIELD;
+    let mut scalar: Option[u64] = Option::None;
     for i in 0..layout.slots.len() {
         let slot = layout.slots.try_get(i)?;
         if previous != Option::Some(slot.root.sym) {
@@ -613,7 +613,7 @@ fn recursive_arguments(
                 {
                     return Option::None;
                 }
-                let expected = if slot.shape == NO_FIELD {
+                let expected = if slot.shape.is_none() {
                     Value::Word(state.slots.try_get(i)?)
                 } else {
                     Value::RecordLoan(root -% 1)
@@ -622,11 +622,11 @@ fn recursive_arguments(
                     return Option::None;
                 }
             } else {
-                if mode != TyPass::In || slot.shape != NO_FIELD {
+                if mode != TyPass::In || slot.shape.is_some() {
                     return Option::None;
                 }
                 scalar = match value {
-                    Value::Word(v) => v,
+                    Value::Word(v) => Option::Some(v),
                     _ => return Option::None,
                 };
             }
@@ -637,7 +637,7 @@ fn recursive_arguments(
             if slot.writable {
                 state.slots.try_get(i)?
             } else {
-                scalar
+                scalar?
             }
         );
     }
@@ -666,7 +666,14 @@ fn propagate_exit(inout exits: ChunkSeq[Exit], in exit: Exit) -> bool {
     true
 }
 
-fn index(in l: L, in t: Layout, in src: Slice[u8], root: u64, path: u64, write: bool) -> u64 {
+fn index(
+    in l: L,
+    in t: Layout,
+    in src: Slice[u8],
+    root: u64,
+    path: u64,
+    write: bool,
+) -> Option[u64] {
     for i in 0..t.slots.len() {
         match t.slots.try_get(i) {
             Option::Some(s) => {
@@ -674,18 +681,18 @@ fn index(in l: L, in t: Layout, in src: Slice[u8], root: u64, path: u64, write: 
                     if s.writable {
                         let mut b = ChunkSeq::new[u8]();
                         append(inout b, in src, s.root.start, s.root.end);
-                        if s.field != NO_FIELD {
+                        if s.field.is_some() {
                             b.push(DOT);
                             append(inout b, in src, s.member.start, s.member.end);
                         }
                         if l.ctx.names.spells(wrapping_u32(root), in b.as_slice()) {
-                            return i;
+                            return Option::Some(i);
                         }
                     }
                 } else if path < l.program.path_count() && named(in l, root, in src, s.root) {
                     let count = l.program.path(path).n;
-                    if (s.field == NO_FIELD && count == 0)
-                        || (s.field != NO_FIELD
+                    if (s.field.is_none() && count == 0)
+                        || (s.field.is_some()
                             && count == 1
                             && named(
                                 in l,
@@ -694,14 +701,14 @@ fn index(in l: L, in t: Layout, in src: Slice[u8], root: u64, path: u64, write: 
                                 s.member,
                             ))
                     {
-                        return i;
+                        return Option::Some(i);
                     }
                 }
             },
             Option::None => {},
         }
     }
-    NO_FIELD
+    Option::None
 }
 
 fn call_report(status: u64, in c: Context, inst: InstRow) -> Report {
@@ -730,8 +737,14 @@ fn written_slots(in l: L, in src: Slice[u8], in layout: Layout) -> ChunkSeq[bool
             for k in block.i0..(block.i0 +% block.ic) {
                 let inst = l.program.inst(k);
                 if inst.op == Op::Write {
-                    let slot = index(in l, in layout, in src, l.program.op(inst.a), 0, true);
-                    if slot != NO_FIELD {
+                    if let Option::Some(slot) = index(
+                        in l,
+                        in layout,
+                        in src,
+                        l.program.op(inst.a),
+                        0,
+                        true,
+                    ) {
                         let found = writes.try_set(slot, true);
                     }
                 }
@@ -767,17 +780,21 @@ fn abstract_outcomes(
     let mut arguments = ChunkSeq::new[u64]();
     let after = slots.len();
     let error_index = after +% slots.len();
-    arguments.resize(error_index +% 1, NO_FIELD);
+    // Every index is written below.
+    arguments.resize(error_index +% 1, c.zero);
     for i in 0..slots.len() {
+        let Option::Some(incoming) = slots.try_get(i) else {
+            return false;
+        };
         let value = if c.writes.try_get(i).unwrap_or(false) {
             match fresh_word(inout a, inout common, c.zero, c.top) {
                 Option::Some(v) => v,
                 Option::None => return false,
             }
         } else {
-            slots.try_get(i).unwrap_or(NO_FIELD)
+            incoming
         };
-        let _ = arguments.try_set(i, slots.try_get(i).unwrap_or(NO_FIELD));
+        let _ = arguments.try_set(i, incoming);
         let _ = arguments.try_set(after +% i, value);
     }
     let error = if layout.scalar_error {
@@ -871,8 +888,12 @@ fn recursive_call(
         }
         return call_report(UNKNOWN, in c, inst);
     }
-    let current = state.slots.try_get(rank.slot).unwrap_or(NO_FIELD);
-    let next = slots.try_get(rank.slot).unwrap_or(NO_FIELD);
+    let Option::Some(current) = state.slots.try_get(rank.slot) else {
+        return call_report(INVALID, in c, inst);
+    };
+    let Option::Some(next) = slots.try_get(rank.slot) else {
+        return call_report(INVALID, in c, inst);
+    };
     let nondecrease = Inequality { lhs: current, rhs: next, strict: false };
     let decrease = contradiction_with_receipts(
         in a,
@@ -976,10 +997,13 @@ fn recursive_call(
         let mut resumed = continue_with(in state, in outcome);
         for i in 0..layout.slots.len() {
             if let Option::Some(slot) = layout.slots.try_get(i) {
-                if !slot.writable
-                    && !resumed.slots.try_set(i, state.slots.try_get(i).unwrap_or(NO_FIELD))
-                {
-                    return call_report(INVALID, in c, inst);
+                if !slot.writable {
+                    let Option::Some(kept) = state.slots.try_get(i) else {
+                        return call_report(INVALID, in c, inst);
+                    };
+                    if !resumed.slots.try_set(i, kept) {
+                        return call_report(INVALID, in c, inst);
+                    }
                 }
             }
         }
@@ -1278,7 +1302,7 @@ fn walk(
                 let mut loan = false;
                 for slot in layout.slots {
                     if slot.writable
-                        && slot.shape != NO_FIELD
+                        && slot.shape.is_some()
                         && named(in l, root, in src, slot.root)
                     {
                         loan = true;
@@ -1293,8 +1317,11 @@ fn walk(
             if !word && !result_type(in l, inst.ty) {
                 return unlocated(INVALID);
             }
-            let slot = index(in l, in layout, in src, root, l.program.op(first), false);
-            match state.slots.try_get(slot) {
+            let held = match index(in l, in layout, in src, root, l.program.op(first), false) {
+                Option::Some(slot) => state.slots.try_get(slot),
+                Option::None => Option::None,
+            };
+            match held {
                 Option::Some(v) => if word {
                     Value::Word(v)
                 } else {
@@ -1323,7 +1350,9 @@ fn walk(
             && inst.n == BINARY_WORDS
             && l.ctx.names.spells(wrapping_u32(l.program.op(first)), in "=".as_bytes())
         {
-            let slot = index(in l, in layout, in src, root, 0, true);
+            let Option::Some(slot) = index(in l, in layout, in src, root, 0, true) else {
+                return unlocated(INVALID);
+            };
             match register(in state, l.program.op(second)) {
                 Value::Word(v) => if !state.slots.try_set(slot, v) {
                     return unlocated(INVALID);
@@ -1691,7 +1720,9 @@ pub fn check_with_receipts(
             Option::Some(v) => v,
             Option::None => return unlocated(INVALID),
         };
-        let word = entry.try_get(rank.slot).unwrap_or(NO_FIELD);
+        let Option::Some(word) = entry.try_get(rank.slot) else {
+            return unlocated(INVALID);
+        };
         // The concrete affine witness search samples 0 and 1. Check both
         // complete executions even when the general walk reaches its cutoff.
         let one_call = literal(inout a, 1);

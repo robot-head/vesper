@@ -31,7 +31,6 @@ use self::boolean_contract::{token_spells, unannotated};
 use self::logic_interface::kind;
 const MAX_ITEMS: u64 = 128;
 const MAX_REFERENCES: u64 = 1048576;
-const NO_GROUP: u64 = 18446744073709551615;
 const NEWLINE: u8 = 10;
 const EXEC: u8 = 0;
 const LOGIC: u8 = 1;
@@ -64,7 +63,8 @@ pub struct Batch {
     exports: ChunkSeq[self::boolean_contract::Export],
     induction_query: bool,
     items: ChunkSeq[Item],
-    mapping: ChunkSeq[u64],
+    // Each item's index in `groups`, if it has one.
+    mapping: ChunkSeq[Option[u64]],
     pub groups: ChunkSeq[Group],
     available_output: u64,
     pub input_bytes: u64,
@@ -79,7 +79,7 @@ pub fn empty() -> Batch {
         exports: ChunkSeq::new[self::boolean_contract::Export](),
         induction_query: false,
         items: ChunkSeq::new[Item](),
-        mapping: ChunkSeq::new[u64](),
+        mapping: ChunkSeq::new[Option[u64]](),
         groups: ChunkSeq::new[Group](),
         available_output: MAX_RECEIPT_BYTES,
         input_bytes: 0,
@@ -298,7 +298,7 @@ pub fn plan(in src: Slice[u8], budget: u64) -> Batch {
     let mut projected_bytes = 0u64;
     let graph = dependencies(in t, in batch.items.as_slice());
     let components = scc(in graph);
-    batch.mapping.resize(batch.items.len(), NO_GROUP);
+    batch.mapping.resize(batch.items.len(), Option::None);
     for id in 0..components.count() {
         let c = wrapping_u32(id);
         // Unannotated helpers remain in the dependency hash and executable
@@ -332,7 +332,7 @@ pub fn plan(in src: Slice[u8], budget: u64) -> Batch {
                         return empty();
                     };
                     if components.component(wrapping_u32(j)) == c {
-                        let ok = batch.mapping.try_set(j, batch.groups.len());
+                        let ok = batch.mapping.try_set(j, Option::Some(batch.groups.len()));
                     }
                     if v.kind == EXEC {
                         projected_bytes = projected_bytes +% (1 +% (v.end -% v.start));
@@ -376,7 +376,8 @@ pub fn named_group(in batch: Batch, in source: Slice[u8], in name: Slice[u8]) ->
             && item.name_end <= source.len()
             && source[item.name_start..item.name_end].eq(in name)
         {
-            let group = batch.mapping.try_get(i)?;
+            let slot = batch.mapping.try_get(i)?;
+            let group = slot?;
             if group < batch.groups.len() {
                 return Option::Some(group);
             }
@@ -460,20 +461,21 @@ pub fn exchange(
                 if v.kind != EXEC || v.name_start != start {
                     continue;
                 }
-                let id = batch.mapping.try_get(j).unwrap_or(NO_GROUP);
-                match batch.groups.try_get_mut(id) {
-                    Option::Some(group) => {
-                        if group.ready {
-                            if entering {
-                                group.tape.output_limit = group.tape.output.len()
-                                    +% batch.available_output;
-                            } else {
-                                batch.available_output = tape.output_limit -% tape.output.len();
+                if let Option::Some(Option::Some(id)) = batch.mapping.try_get(j) {
+                    match batch.groups.try_get_mut(id) {
+                        Option::Some(group) => {
+                            if group.ready {
+                                if entering {
+                                    group.tape.output_limit = group.tape.output.len()
+                                        +% batch.available_output;
+                                } else {
+                                    batch.available_output = tape.output_limit -% tape.output.len();
+                                }
+                                swap(inout group.tape, inout tape);
                             }
-                            swap(inout group.tape, inout tape);
-                        }
-                    },
-                    Option::None => {},
+                        },
+                        Option::None => {},
+                    }
                 }
                 return;
             },
