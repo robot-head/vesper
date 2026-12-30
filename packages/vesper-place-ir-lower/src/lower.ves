@@ -10420,18 +10420,36 @@ fn handler_tail_move(in l: L, body: u64) -> u32 {
     }
 }
 
-// Records under the handle at `ops_start` the places that its body always
-// assigns, which hold a value again after it.
+// Records the places that the body of the handle at `ops_start` always
+// assigns, which hold a value again after it. `ops_start` counts in the
+// function's own operands, so the entry stays pending until `flush` files it
+// (`file_restores`).
 fn record_restores(inout l: L, ops_start: u64, body: u64) {
     let mut places = ChunkSeq::new[u64]();
     let mut bound = ChunkSeq::new[u64]();
     assigned_places(inout l, body, inout bound, inout places);
-    if places.is_empty() {
-        return;
-    }
-    l.handler_restores.push(ops_start);
-    l.handler_restores.push(places.len() / 2);
+    l.handler_restores.push(ops_start | PENDING_RESTORE);
+    l.handler_restores.push(places.len() / RESTORE_WORDS);
     l.handler_restores.extend(in places.as_slice());
+}
+
+// Files the pending entry of the handle whose operands were at `local` under
+// `placed`, where they are in the program. The last such entry is this
+// function's: one a skipped function left stays pending.
+fn file_restores(inout restores: ChunkSeq[u64], local: u64, placed: u64) {
+    let key = local | PENDING_RESTORE;
+    let mut found = NONE64;
+    let mut at: u64 = 0;
+    while at < restores.len() {
+        if restores.try_get(at) == Option::Some(key) {
+            found = at;
+        }
+        let count = restores.try_get(inc(at)).unwrap_or(0);
+        at = add(add(at, RESTORE_WORDS), count *% RESTORE_WORDS);
+    }
+    if found != NONE64 {
+        let _ = restores.try_set(found, placed);
+    }
 }
 
 // The places `id` assigns whenever it runs: itself an assignment, or the
@@ -10926,6 +10944,7 @@ fn rebuild_low(
         fn_generic_count,
         lowered,
         skipped,
+        handler_restores,
     } = l;
     let Ctx { names, types, world, tmap, nmap } = ctx;
     let saved = stage2_heap_swap(low_perm);
@@ -10938,6 +10957,9 @@ fn rebuild_low(
     };
     let new_ast = ast.clone_tail_in_heap(n_ast_fns, n_ast_params);
     let new_program = program.clone_tail_in_heap(n_fns, n_blocks, n_insts, n_paths, n_pool);
+    // The IR check reads these once every batch is lowered.
+    let mut new_restores = ChunkSeq::new[u64]();
+    new_restores.extend(in handler_restores.as_slice());
     let next_perm = stage2_heap_swap(saved);
     if next_perm < low_perm_end {
         stage2_heap_reset(heap_mark);
@@ -11019,6 +11041,7 @@ fn rebuild_low(
         fn_generic_count,
         lowered,
         skipped,
+        handler_restores: new_restores,
     };
     (r#out, next_perm)
 }
@@ -11031,6 +11054,11 @@ const LOWER_NODES_HEADROOM: u64 = 32768;
 const LOWER_TYPE_ITEMS_HEADROOM: u64 = 32768;
 const LOWER_ROWS_HEADROOM: u64 = 16384;
 const LOWER_EFFS_HEADROOM: u64 = 8192;
+
+// The mark of a `handler_restores` entry `flush` has not filed, and the words
+// of an entry's head and of each of its places.
+const PENDING_RESTORE: u64 = 9223372036854775808;
+const RESTORE_WORDS: u64 = 2;
 
 // The region `lower_all` keeps the lowered tables in: each batch's rebuild
 // (`rebuild_low`) copies the batch's new rows there and frees the rest.
@@ -11730,6 +11758,9 @@ fn flush(inout l: L, func: FnR) {
             let inst = inst_at(in l, i);
             let ops_start = l.program.ops.len();
             let limit = inst.a +% inst.n;
+            if inst.op == Op::Handle {
+                file_restores(inout l.handler_restores, inst.a, ops_start);
+            }
             l.program.ops.extend(in l.operands[inst.a..limit]);
             l.program.tags.extend(in l.operand_tags[inst.a..limit]);
             let has_token = inst.action || inst.read;

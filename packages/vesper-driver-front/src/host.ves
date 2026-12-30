@@ -24,6 +24,7 @@ use @vesper/check-collect::{
     name_text,
     projected_exports,
     source_exports,
+    takes_type_parameter,
     typing_declined,
     typing_declined_with_lowered_generators,
 };
@@ -328,11 +329,11 @@ pub struct HostSession {
     // The check of a source file or a package declined for the Stage 2 typer
     // to answer.
     typer_check: bool,
-    // The last check of a package with libraries gave up as
-    // `ownership_unwalked` says, which does not stop a build or run.
-    unwalked: bool,
-    // The last check of a package with libraries gave up, and the typer's
-    // acceptance passes it with a warning (issue 11892).
+    // The last check of a package with libraries gave up, which does not stop
+    // a build or run (issue 11892).
+    gave_up: bool,
+    // The last check gave up, and the typer's acceptance passes it with a
+    // warning (issues 11892 and 11904).
     unchecked: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
@@ -401,7 +402,7 @@ pub fn host_session_new() -> HostSession {
         retry_package_check: false,
         refused: false,
         typer_check: false,
-        unwalked: false,
+        gave_up: false,
         unchecked: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
@@ -745,8 +746,36 @@ fn typer_answers_instead(in a: Ast, in reason: Slice[u8]) -> bool {
         && (has_row_generic_trait(in a) || has_implicit_row(in a))
 }
 
-// The one other give-up the typer answers, and that does not stop a build or
-// run: the ownership walk cannot prove some functions of the Ignis Windows
+// An ownership give-up in a function with a type parameter (issue 11904): the walk
+// takes the parameter's values as linear, so it cannot prove a function that
+// is only used with copy types. The typer's answer passes it with a warning.
+const OWNERSHIP_REASONS: Str = "ownership-";
+const REASON_IN: Str = " in ";
+const SPACE_BYTE: u8 = 32;
+
+fn generic_ownership_gap(in a: Ast, in reason: Slice[u8]) -> bool {
+    if !starts_with_prefix(in reason, in OWNERSHIP_REASONS.as_bytes()) {
+        return false;
+    }
+    // `<kind> in <function> at bytes ..`
+    let mut at: u64 = 0;
+    while at < reason.len() && reason.try_get(at) != Option::Some(SPACE_BYTE) {
+        at = at +% 1;
+    }
+    let word = REASON_IN.as_bytes();
+    if at +% word.len() > reason.len() || !same_bytes(in reason, at, in word) {
+        return false;
+    }
+    let from = at +% word.len();
+    let mut end = from;
+    while end < reason.len() && reason.try_get(end) != Option::Some(SPACE_BYTE) {
+        end = end +% 1;
+    }
+    takes_type_parameter(in a, in reason[from..end])
+}
+
+// The one other give-up of a package with libraries the typer always answers:
+// the ownership walk cannot prove some functions of the Ignis Windows
 // module (issue 11512). The reason names the function, by its mangled name
 // where the module is a dependency.
 const UNWALKED_DEPENDENCY: Str = "ownership-linear in vesper__ignis_2windows__";
@@ -2515,7 +2544,7 @@ impl HostSession {
     pub fn step(inout self, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
         self.retry_package_check = false;
         self.typer_check = false;
-        self.unwalked = false;
+        self.gave_up = false;
         self.unchecked = false;
         if which == STEP_CHECK_UNTYPED
             || which == STEP_CHECK_TENSOR
@@ -3735,7 +3764,8 @@ fn check_package(
         include_tests,
         retry_package_check,
         sugar,
-        typer_check
+        typer_check,
+        unchecked
     }: HostSession
 ) -> i64 {
     if s.include_tests {
@@ -3920,7 +3950,16 @@ fn graph_package_files(in graph: Slice[u8]) -> PackageFiles {
 }
 
 fn check_joined_package(
-    inout s.{count, explain, fields, text, merged, retry_package_check, typer_check}: HostSession,
+    inout s.{
+        count,
+        explain,
+        fields,
+        text,
+        merged,
+        retry_package_check,
+        typer_check,
+        unchecked
+    }: HostSession,
     in joined: Slice[u8],
     in capped: ChunkSeq[u64],
 ) -> i64 {
@@ -3946,7 +3985,13 @@ fn check_joined_package(
                 Option::Some(merged) => typer_answers_instead(in merged, in reason.as_slice()),
                 Option::None => false,
             };
-            s.typer_check = excepted || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            s.unchecked = retry && match s.merged.try_get(0) {
+                Option::Some(merged) => generic_ownership_gap(in merged, in reason.as_slice()),
+                Option::None => false,
+            };
+            s.typer_check = excepted
+                || s.unchecked
+                || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
     }
@@ -4108,12 +4153,12 @@ pub fn dh_build_needs_typer(in s: HostSession) -> bool {
 // Whether a build or run goes on past the last check's give-up, with a warning,
 // when the typer does not answer it.
 pub fn dh_may_go_unchecked(in s: HostSession) -> bool {
-    s.unwalked
+    s.gave_up
 }
 
 // The same where no typer is asked.
 pub fn dh_build_goes_unchecked(in s: HostSession) -> bool {
-    s.unwalked && !s.retry_package_check
+    s.gave_up && !s.retry_package_check
 }
 
 // A standalone file above the seed's aggregate budget still passes the
@@ -4613,7 +4658,7 @@ fn vsys_run(
         refused,
         retry_package_check,
         typer_check,
-        unwalked,
+        gave_up,
         unchecked,
         explain,
         text,
@@ -4661,7 +4706,7 @@ fn check_libraries(
         refused,
         retry_package_check,
         typer_check,
-        unwalked,
+        gave_up,
         unchecked,
         explain,
         text,
@@ -4760,12 +4805,13 @@ fn check_libraries(
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
             let excepted = retry && typer_answers_instead(in lowered, in reason.as_slice());
-            s.unwalked = ownership_unwalked(in reason.as_slice(), in s.graph.as_slice());
+            // The checker's view of a foreign library has gaps of its own, so a
+            // give-up here does not stop a build or run, and any it does not
+            // know passes a check the typer accepts, saying so.
+            s.gave_up = true;
             let known = excepted
-                || s.unwalked
+                || ownership_unwalked(in reason.as_slice(), in s.graph.as_slice())
                 || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
-            // The checker's view of a foreign library has gaps of its own, so
-            // any other give-up here passes too, and says so.
             s.unchecked = retry && !known;
             s.typer_check = known || s.unchecked;
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
