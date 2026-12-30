@@ -101,9 +101,6 @@ const RECEIVER: Str = "self";
 const UNBRANDED: u32 = 0;
 const CANONICAL: u32 = 1;
 const MODEL_BASE: u32 = 2;
-// No tracked value.
-const NO_SLOT: u32 = 4294967295;
-
 const ORDERED: u8 = 1;
 const HASHED: u8 = 2;
 
@@ -139,9 +136,9 @@ struct Flow {
     brand: ChunkSeq[u32],
     equality: ChunkSeq[u32],
     // The bindings in scope and their values; those below `base` belong to
-    // other functions.
+    // other functions. A binding holds no value when none is tracked for it.
     names: ChunkSeq[u32],
-    values: ChunkSeq[u32],
+    values: ChunkSeq[Option[u32]],
     base: u64,
     // By name symbol: the function item's node plus one.
     functions: ChunkSeq[u32],
@@ -167,7 +164,7 @@ struct Flow {
     // By function node: where its parameters' values and then its result's
     // start in `signature_values`, plus one.
     signatures: ChunkSeq[u32],
-    signature_values: ChunkSeq[u32],
+    signature_values: ChunkSeq[Option[u32]],
     // By function node: `ACTIVE` or `DONE`, and the conformances it calls.
     states: ChunkSeq[u32],
     evidence: ChunkSeq[u32],
@@ -175,8 +172,8 @@ struct Flow {
     // the enclosing loop breaks with, the conformances it calls, and whether it
     // has a report.
     name: u32,
-    result: u32,
-    broken: u32,
+    result: Option[u32],
+    broken: Option[u32],
     used: u32,
     reported: bool,
     conflicts: ChunkSeq[BrandConflict],
@@ -190,7 +187,7 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         brand: ChunkSeq::new[u32](),
         equality: ChunkSeq::new[u32](),
         names: ChunkSeq::new[u32](),
-        values: ChunkSeq::new[u32](),
+        values: ChunkSeq::new[Option[u32]](),
         base: 0,
         functions: ChunkSeq::new[u32](),
         methods: ChunkSeq::new[u32](),
@@ -204,12 +201,12 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         marks: ChunkSeq::new[u32](),
         callables: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
-        signature_values: ChunkSeq::new[u32](),
+        signature_values: ChunkSeq::new[Option[u32]](),
         states: ChunkSeq::new[u32](),
         evidence: ChunkSeq::new[u32](),
         name: none(),
-        result: NO_SLOT,
-        broken: NO_SLOT,
+        result: Option::None,
+        broken: Option::None,
         used: 0,
         reported: false,
         conflicts: ChunkSeq::new[BrandConflict](),
@@ -387,7 +384,7 @@ fn analyze(inout flow: Flow, in a: Ast, node: u32) {
         let reported = flow.reported;
         let base = flow.base;
         flow.name = f.name;
-        flow.broken = NO_SLOT;
+        flow.broken = Option::None;
         flow.used = 0;
         flow.reported = false;
         flow.base = flow.names.len();
@@ -440,8 +437,16 @@ fn check_body(inout flow: Flow, in a: Ast, body: u32) {
     join(inout flow, flow.result, value, at.start, at.end);
 }
 
-fn signature_value(in flow: Flow, at: u64) -> u32 {
-    flow.signature_values.try_get(at).unwrap_or(NO_SLOT)
+// The value at `at` of `values`, if the slot exists and holds one.
+fn value_at(in values: Slice[Option[u32]], at: u64) -> Option[u32] {
+    match values.try_get(at) {
+        Option::Some(value) => value,
+        Option::None => Option::None,
+    }
+}
+
+fn signature_value(in flow: Flow, at: u64) -> Option[u32] {
+    value_at(in flow.signature_values.as_slice(), at)
 }
 
 // Where the values of the function `node` start in `signature_values`.
@@ -467,19 +472,19 @@ fn signature(
     first
 }
 
-// The value of a parameter or result of `f` with the type `ty`: `NO_SLOT` when
-// it can hold no keyed collection. A type parameter of an unbounded generic
+// The value of a parameter or result of `f` with the type `ty`: none when it
+// can hold no keyed collection. A type parameter of an unbounded generic
 // function can hold one of any brand.
 fn position_value(
     inout flow.{brand, equality, parent}: Flow,
     in a: Ast,
     f: FnNode,
     ty: u32,
-) -> u32 {
+) -> Option[u32] {
     if collection_kind_of_type(in a, ty) == 0 && !is_type_parameter(in a, f, ty) {
-        return NO_SLOT;
+        return Option::None;
     }
-    new_slot(inout flow, written_brands(in a, ty))
+    Option::Some(new_slot(inout flow, written_brands(in a, ty)))
 }
 
 fn is_type_parameter(in a: Ast, f: FnNode, ty: u32) -> bool {
@@ -503,11 +508,11 @@ fn is_type_parameter(in a: Ast, f: FnNode, ty: u32) -> bool {
 }
 
 // A value of the brands `brands`, or no tracked value when it has none.
-fn slot_of(inout flow.{brand, equality, parent}: Flow, brands: Brands) -> u32 {
+fn slot_of(inout flow.{brand, equality, parent}: Flow, brands: Brands) -> Option[u32] {
     if brands.first == UNBRANDED && brands.second == UNBRANDED {
-        return NO_SLOT;
+        return Option::None;
     }
-    new_slot(inout flow, brands)
+    Option::Some(new_slot(inout flow, brands))
 }
 
 fn new_slot(inout flow.{brand, equality, parent}: Flow, brands: Brands) -> u32 {
@@ -547,21 +552,23 @@ fn differ(want: u32, have: u32) -> bool {
 // brands differ; the joined value.
 fn join(
     inout flow.{brand, conflicts, equality, parent, reported}: Flow,
-    expected: u32,
-    found: u32,
+    expected: Option[u32],
+    found: Option[u32],
     start: u32,
     end: u32,
-) -> u32 {
-    if expected == NO_SLOT {
-        return found;
-    }
-    if found == NO_SLOT {
-        return expected;
-    }
-    let left = root(inout flow, expected);
-    let right = root(inout flow, found);
+) -> Option[u32] {
+    let want_slot = match expected {
+        Option::Some(slot) => slot,
+        Option::None => return found,
+    };
+    let have_slot = match found {
+        Option::Some(slot) => slot,
+        Option::None => return expected,
+    };
+    let left = root(inout flow, want_slot);
+    let right = root(inout flow, have_slot);
     if left == right {
-        return left;
+        return Option::Some(left);
     }
     let want = Brands {
         first: flow.brand.try_get(widen_u64(left)).unwrap_or(UNBRANDED),
@@ -585,7 +592,7 @@ fn join(
             });
             flow.reported = true;
         }
-        return left;
+        return Option::Some(left);
     }
     let _ = flow.parent.try_set(widen_u64(right), left);
     if want.first == UNBRANDED {
@@ -594,7 +601,7 @@ fn join(
     if want.second == UNBRANDED {
         let _ = flow.equality.try_set(widen_u64(left), have.second);
     }
-    left
+    Option::Some(left)
 }
 
 fn model_of(brand: u32) -> u32 {
@@ -849,15 +856,15 @@ fn selected(in a: Ast, name: u32, model: u32) -> bool {
     false
 }
 
-fn lookup(in flow: Flow, name: u32) -> u32 {
+fn lookup(in flow: Flow, name: u32) -> Option[u32] {
     let mut at = flow.names.len();
     while at > flow.base {
         at = at -% 1;
         if flow.names.try_get(at) == Option::Some(name) {
-            return flow.values.try_get(at).unwrap_or(NO_SLOT);
+            return value_at(in flow.values.as_slice(), at);
         }
     }
-    NO_SLOT
+    Option::None
 }
 
 fn is_bound(in flow: Flow, name: u32) -> bool {
@@ -873,7 +880,7 @@ fn is_bound(in flow: Flow, name: u32) -> bool {
 
 // A named function used as a value: a call through a binding of it relates its
 // arguments and result as the function does.
-fn function_value(inout flow: Flow, in a: Ast, name: u32) -> u32 {
+fn function_value(inout flow: Flow, in a: Ast, name: u32) -> Option[u32] {
     let mut target = recorded(in flow.functions.as_slice(), name);
     if target == 0 {
         target = associated_target(
@@ -886,7 +893,7 @@ fn function_value(inout flow: Flow, in a: Ast, name: u32) -> u32 {
         );
     }
     if target == 0 {
-        return NO_SLOT;
+        return Option::None;
     }
     let node = target -% 1;
     analyze(inout flow, in a, node);
@@ -897,7 +904,7 @@ fn function_value(inout flow: Flow, in a: Ast, name: u32) -> u32 {
     let count = list_len(in a, fn_node_at(in a, node).params);
     record(inout flow.arities, value, wrapping_u32(count));
     flow.callables.push(value);
-    value
+    Option::Some(value)
 }
 
 fn walk_list(inout flow: Flow, in a: Ast, list: u32) {
@@ -906,10 +913,10 @@ fn walk_list(inout flow: Flow, in a: Ast, list: u32) {
     }
 }
 
-// The collection value of the expression `e`, or `NO_SLOT`.
-fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
+// The collection value of the expression `e`, if one is tracked.
+fn walk(inout flow: Flow, in a: Ast, e: u32) -> Option[u32] {
     if e == none() {
-        return NO_SLOT;
+        return Option::None;
     }
     let n = expr_at(in a, e);
     let k = n.kind;
@@ -943,7 +950,7 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         return join(inout flow, then, otherwise, n.start, n.end);
     } else if k == EX_MATCH {
         let _ = walk(inout flow, in a, n.a);
-        let mut value = NO_SLOT;
+        let mut value: Option[u32] = Option::None;
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
             let arm = list_at(in a, n.b, (i *% PAIR_WORDS) +% 1);
             let mark = flow.names.len();
@@ -974,7 +981,7 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
                 none(),
                 USES_ORD | USES_HASH | USES_EQ,
             );
-            return new_slot(inout flow, brands);
+            return Option::Some(new_slot(inout flow, brands));
         }
     } else if k == EX_FIELD || k == EX_TRY {
         let _ = walk(inout flow, in a, n.a);
@@ -991,7 +998,8 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         let _ = walk(inout flow, in a, n.c);
     } else if k == EX_LOOP {
         let outer = flow.broken;
-        flow.broken = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
+        let own = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
+        flow.broken = Option::Some(own);
         let _ = walk(inout flow, in a, n.a);
         let value = flow.broken;
         flow.broken = outer;
@@ -1006,19 +1014,19 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     } else if k == EX_HANDLE {
         return walk_handle(inout flow, in a, e);
     }
-    NO_SLOT
+    Option::None
 }
 
 // A closure's value is the value it returns. Its parameters' values and its
 // result's are its signature, kept for the calls to it.
-fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
+fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> Option[u32] {
     let n = expr_at(in a, e);
     let outer = flow.result;
     let broken = flow.broken;
     let mark = flow.names.len();
     let result = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
-    flow.result = result;
-    flow.broken = NO_SLOT;
+    flow.result = Option::Some(result);
+    flow.broken = Option::None;
     let count = list_len(in a, n.a);
     let first = wrapping_u32(flow.signature_values.len());
     record(inout flow.closures, result, first +% 1);
@@ -1034,27 +1042,27 @@ fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         };
         let value = new_slot(inout flow, brands);
         flow.names.push(p.name);
-        flow.values.push(value);
-        flow.signature_values.push(value);
+        flow.values.push(Option::Some(value));
+        flow.signature_values.push(Option::Some(value));
     }
-    flow.signature_values.push(result);
+    flow.signature_values.push(Option::Some(result));
     let value = walk(inout flow, in a, n.e);
-    let _ = join(inout flow, result, value, n.start, n.end);
+    let _ = join(inout flow, Option::Some(result), value, n.start, n.end);
     flow.names.truncate(mark);
     flow.values.truncate(mark);
     flow.result = outer;
     flow.broken = broken;
-    result
+    Option::Some(result)
 }
 
 // A call of a local value: a closure or function value relates the values of
 // each call apart from every other, as its body relates its own. A local that
 // may hold one of several relates them as each of those does.
-fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
+fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> Option[u32] {
     let n = expr_at(in a, e);
     let count = list_len(in a, n.c);
-    let mut values = ChunkSeq::new[u32]();
-    values.resize(count, NO_SLOT);
+    let mut values = ChunkSeq::new[Option[u32]]();
+    values.resize(count, Option::None);
     let mut starts = ChunkSeq::new[u32]();
     starts.resize(count, n.start);
     let mut ends = ChunkSeq::new[u32]();
@@ -1070,15 +1078,18 @@ fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
         let _ = starts.try_set(i, at.start);
         let _ = ends.try_set(i, at.end);
     }
-    let mut result = NO_SLOT;
+    let mut result: Option[u32] = Option::None;
     for c in 0..flow.callables.len() {
-        let callable = flow.callables.try_get(c).unwrap_or(NO_SLOT);
+        let Option::Some(callable) = flow.callables.try_get(c) else {
+            continue;
+        };
         let arity = widen_u64(recorded(in flow.arities.as_slice(), callable));
         if arity != count || root(inout flow, callable) != root(inout flow, value) {
             continue;
         }
-        if result == NO_SLOT {
-            result = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
+        if result.is_none() {
+            let own = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
+            result = Option::Some(own);
             values.push(result);
             starts.push(n.start);
             ends.push(n.end);
@@ -1089,10 +1100,14 @@ fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
         let mark = recorded(in flow.marks.as_slice(), callable);
         for i in 0..values.len() {
             let slot = signature_value(in flow, first +% i);
-            if captures(inout flow, slot, mark) {
+            let captured = match slot {
+                Option::Some(held) => captures(inout flow, held, mark),
+                Option::None => false,
+            };
+            if captured {
                 let start = starts.try_get(i).unwrap_or(n.start);
                 let end = ends.try_get(i).unwrap_or(n.end);
-                let found = values.try_get(i).unwrap_or(NO_SLOT);
+                let found = value_at(in values.as_slice(), i);
                 let _ = join(inout flow, slot, found, start, end);
             }
         }
@@ -1113,9 +1128,9 @@ fn captures(inout flow.{parent}: Flow, slot: u32, mark: u32) -> bool {
 
 // `swap(a, b)` and `replace(place, value)` exchange their operands' values;
 // `replace` answers the old value of the place.
-fn walk_exchange(inout flow: Flow, in a: Ast, e: u32, answers: bool) -> u32 {
+fn walk_exchange(inout flow: Flow, in a: Ast, e: u32, answers: bool) -> Option[u32] {
     let n = expr_at(in a, e);
-    let mut first = NO_SLOT;
+    let mut first: Option[u32] = Option::None;
     for i in 0..list_len(in a, n.c) {
         let argument = arg_at(in a, list_at(in a, n.c, i));
         let found = walk(inout flow, in a, argument.expr);
@@ -1123,16 +1138,16 @@ fn walk_exchange(inout flow: Flow, in a: Ast, e: u32, answers: bool) -> u32 {
             first = join(inout flow, first, found, n.start, n.end);
         }
     }
-    if answers { first } else { NO_SLOT }
+    if answers { first } else { Option::None }
 }
 
 // A handler answers what its clauses answer; without a `return` clause, also
 // what its body does.
-fn walk_handle(inout flow: Flow, in a: Ast, e: u32) -> u32 {
+fn walk_handle(inout flow: Flow, in a: Ast, e: u32) -> Option[u32] {
     let n = expr_at(in a, e);
     let _ = walk(inout flow, in a, n.c);
     let body = walk(inout flow, in a, n.d);
-    let mut answer = NO_SLOT;
+    let mut answer: Option[u32] = Option::None;
     let mut returns = false;
     for i in 0..list_len(in a, n.e) {
         let Option::Some(clause) = a.clauses
@@ -1156,7 +1171,7 @@ fn walk_handle(inout flow: Flow, in a: Ast, e: u32) -> u32 {
             }
         }
         let outer = flow.result;
-        flow.result = NO_SLOT;
+        flow.result = Option::None;
         let found = walk(inout flow, in a, clause.body);
         answer = join(inout flow, answer, found, n.start, n.end);
         flow.result = outer;
@@ -1177,7 +1192,7 @@ fn walk_statement(inout flow: Flow, in a: Ast, id: u32) {
     }
     if collection_kind_of_type(in a, statement.ty) != 0 {
         let annotated = slot_of(inout flow, written_brands(in a, statement.ty));
-        if annotated != NO_SLOT {
+        if annotated.is_some() {
             let at = expr_at(in a, statement.value);
             value = join(inout flow, annotated, value, at.start, at.end);
         }
@@ -1196,7 +1211,7 @@ fn shadow(inout flow: Flow, in a: Ast, pattern: u32) {
     let node = pat_at(in a, pattern);
     if node.kind == PAT_BIND {
         flow.names.push(node.a);
-        flow.values.push(NO_SLOT);
+        flow.values.push(Option::None);
     } else if node.kind == PAT_TUPLE {
         for i in 0..list_len(in a, node.a) {
             shadow(inout flow, in a, list_at(in a, node.a, i));
@@ -1208,14 +1223,15 @@ fn shadow(inout flow: Flow, in a: Ast, pattern: u32) {
     }
 }
 
-fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
+fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> Option[u32] {
     let n = expr_at(in a, e);
     let callee = expr_at(in a, n.a);
     let mut target = 0;
     let mut receiver = none();
-    if callee.kind == EX_NAME && lookup(in flow, callee.a) != NO_SLOT {
-        let value = lookup(in flow, callee.a);
-        return walk_local_call(inout flow, in a, e, value);
+    if callee.kind == EX_NAME {
+        if let Option::Some(value) = lookup(in flow, callee.a) {
+            return walk_local_call(inout flow, in a, e, value);
+        }
     }
     if callee.kind == EX_NAME {
         flow.used = flow.used | called_bit(in a, callee.a);
@@ -1238,7 +1254,7 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         }
     } else if callee.kind == EX_FIELD {
         let base = expr_at(in a, callee.a);
-        if base.kind == EX_NAME && lookup(in flow, base.a) == NO_SLOT {
+        if base.kind == EX_NAME && lookup(in flow, base.a).is_none() {
             target = path_target(in flow, in a, base.a, callee.b);
         }
         if target == 0 {
@@ -1253,13 +1269,13 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         for i in 0..list_len(in a, n.c) {
             let _ = walk(inout flow, in a, arg_at(in a, list_at(in a, n.c, i)).expr);
         }
-        return NO_SLOT;
+        return Option::None;
     }
     let node = target -% 1;
     let f = fn_node_at(in a, node);
     let count = list_len(in a, f.params);
-    let mut values = ChunkSeq::new[u32]();
-    values.resize(count, NO_SLOT);
+    let mut values = ChunkSeq::new[Option[u32]]();
+    values.resize(count, Option::None);
     let mut starts = ChunkSeq::new[u32]();
     starts.resize(count, n.start);
     let mut ends = ChunkSeq::new[u32]();
@@ -1293,15 +1309,15 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         for i in 0..count {
             let start = starts.try_get(i).unwrap_or(n.start);
             let end = ends.try_get(i).unwrap_or(n.end);
-            let value = values.try_get(i).unwrap_or(NO_SLOT);
+            let value = value_at(in values.as_slice(), i);
             let _ = join(inout flow, signature_value(in flow, first +% i), value, start, end);
         }
         return signature_value(in flow, first +% count);
     }
-    let result = if signature_value(in flow, first +% count) == NO_SLOT {
-        NO_SLOT
+    let result = if signature_value(in flow, first +% count).is_none() {
+        Option::None
     } else {
-        new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED })
+        Option::Some(new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED }))
     };
     values.push(result);
     starts.push(n.start);
@@ -1506,14 +1522,19 @@ fn method_target(in flow: Flow, in a: Ast, name: u32, arguments: u64) -> u32 {
 // Relates the values of one call, each with its span, as the body whose
 // signature values start at `first` relates its own: a branded position brands
 // its value, and positions of one class take values of one class.
-fn relate(inout flow: Flow, first: u64, values: Slice[u32], starts: Slice[u32], ends: Slice[u32]) {
+fn relate(
+    inout flow: Flow,
+    first: u64,
+    values: Slice[Option[u32]],
+    starts: Slice[u32],
+    ends: Slice[u32],
+) {
     for i in 0..values.len() {
-        let slot = signature_value(in flow, first +% i);
-        if slot == NO_SLOT {
+        let Option::Some(slot) = signature_value(in flow, first +% i) else {
             continue;
-        }
+        };
         let class = root(inout flow, slot);
-        let value = values.try_get(i).unwrap_or(NO_SLOT);
+        let value = value_at(in values, i);
         let start = starts.try_get(i).unwrap_or(0);
         let end = ends.try_get(i).unwrap_or(0);
         let brands = brands_of(in flow, class);
@@ -1522,11 +1543,12 @@ fn relate(inout flow: Flow, first: u64, values: Slice[u32], starts: Slice[u32], 
         let mut at = i;
         while at > 0 {
             at = at -% 1;
-            let earlier = signature_value(in flow, first +% at);
-            let other = values.try_get(at).unwrap_or(NO_SLOT);
-            if earlier != NO_SLOT && other != NO_SLOT && root(inout flow, earlier) == class {
-                let _ = join(inout flow, other, value, start, end);
-                break;
+            let other = value_at(in values, at);
+            if let Option::Some(earlier) = signature_value(in flow, first +% at) {
+                if other.is_some() && root(inout flow, earlier) == class {
+                    let _ = join(inout flow, other, value, start, end);
+                    break;
+                }
             }
         }
     }

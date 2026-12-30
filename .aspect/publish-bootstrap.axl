@@ -1,0 +1,129 @@
+"""Publish the host compilers that a `bootstrap/compiler.json` pins as a GitHub release.
+
+The publish workflow runs this with a token that may write releases
+(bootstrap/README.md, "Publishing a release"). It refuses unless the pin names
+one commit on main, each archive has its pinned digest and the tag is new."""
+
+load("@std//hash.axl", "sha256")
+load("./lib/process.axl", "capture", "check", "root_path")
+
+_USAGE = "usage: aspect ci publish-bootstrap -- COMPILER_JSON ASSETS_DIRECTORY"
+
+# The archive each host's release asset is.
+ARCHIVE_SUFFIXES = {
+    "x86_64-unknown-linux-gnu": ".tar.xz",
+    "aarch64-apple-darwin": ".tar.xz",
+    "x86_64-pc-windows-msvc": ".zip",
+}
+_ARCHIVE_PREFIX = "vesper-bootstrap-"
+_TAG_PREFIX = "bootstrap-vesper-"
+_NOTES = "notes.md"
+_COMMIT_HEX_LENGTH = 40
+_DIGEST_HEX_LENGTH = 64
+_HEX_DIGITS = "0123456789abcdef"
+
+# What `compare/SOURCE...main` answers when main contains SOURCE.
+_MAIN_CONTAINS = ["ahead", "identical"]
+
+def _is_hex(value, length):
+    return type(value) == "string" and len(value) == length and all([c in _HEX_DIGITS for c in value.elems()])
+
+def release_plan(pins):
+    """The release that `pins` describes, or a string that says why it describes none."""
+    version = pins.get("version")
+    if type(version) != "string" or not version.isdigit():
+        return "the version is not a number"
+    hosts = pins.get("hosts", {})
+    if sorted(hosts) != sorted(ARCHIVE_SUFFIXES):
+        return "expected one pin for each of " + ", ".join(sorted(ARCHIVE_SUFFIXES))
+    sources = {pin.get("source"): True for pin in hosts.values()}.keys()
+    if len(sources) != 1:
+        return "the hosts name different source commits"
+    source = list(sources)[0]
+    if not _is_hex(source, _COMMIT_HEX_LENGTH):
+        return "the source is not a full commit id"
+    files = {}
+    for host, suffix in ARCHIVE_SUFFIXES.items():
+        digest = hosts[host].get("sha256")
+        if not _is_hex(digest, _DIGEST_HEX_LENGTH):
+            return "no SHA-256 for " + host
+        files[_ARCHIVE_PREFIX + version + "-" + host + suffix] = digest
+    return struct(tag = _TAG_PREFIX + version, source = source, files = files)
+
+def _file_sha256(ctx, path):
+    digest = sha256()
+    for chunk in ctx.std.fs.open(path):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+def asset_problems(ctx, directory, files):
+    """Why the archives in `directory` are not the pinned `files`."""
+    problems = []
+    for name, digest in sorted(files.items()):
+        path = directory + "/" + name
+        if not ctx.std.fs.exists(path):
+            problems.append(name + " is missing")
+        elif _file_sha256(ctx, path) != digest:
+            problems.append(name + " does not have the pinned SHA-256")
+    if not ctx.std.fs.exists(directory + "/" + _NOTES):
+        problems.append(_NOTES + " is missing")
+    return problems
+
+def published_problems(assets, files):
+    """Why the assets that GitHub reports are not the pinned `files`."""
+    digests = {asset["name"]: asset.get("digest") for asset in assets}
+    return [name + " was not published with the pinned SHA-256" for name, digest in sorted(files.items()) if digests.get(name) != "sha256:" + digest]
+
+def main_contains(status):
+    return status in _MAIN_CONTAINS
+
+def tag_exists(refs, tag):
+    # GitHub matches refs by prefix: bootstrap-vesper-4 also lists -40.
+    return any([ref["ref"] == "refs/tags/" + tag for ref in refs])
+
+def _publish(ctx: TaskContext) -> int:
+    if len(ctx.args.tool_args) != 2:
+        ctx.std.process.exit(2, _USAGE)
+    repo = ctx.std.env.var("REPO")
+    if not repo:
+        ctx.std.process.exit(2, "REPO is required")
+    root = ctx.std.env.aspect_root_dir()
+    pins, directory = [root_path(root, path) for path in ctx.args.tool_args]
+    plan = release_plan(json.decode(ctx.std.fs.read_to_string(pins)))
+    if type(plan) == "string":
+        ctx.std.process.exit(1, "%s: %s" % (pins, plan))
+
+    def api(path):
+        return json.decode(capture(ctx, "gh", ["api", "repos/%s/%s" % (repo, path)], root))
+
+    if not main_contains(api("compare/%s...main" % plan.source)["status"]):
+        ctx.std.process.exit(1, "the source commit %s is not on main" % plan.source)
+    if tag_exists(api("git/matching-refs/tags/" + plan.tag), plan.tag):
+        ctx.std.process.exit(1, "the tag %s already exists" % plan.tag)
+    problems = asset_problems(ctx, directory, plan.files)
+    if problems:
+        ctx.std.process.exit(1, "\n".join(problems))
+    check(ctx, "gh", ["release", "create", plan.tag] + [directory + "/" + name for name in sorted(plan.files)] + [
+        "--repo",
+        repo,
+        "--target",
+        plan.source,
+        "--title",
+        plan.tag,
+        "--prerelease",
+        "--notes-file",
+        directory + "/" + _NOTES,
+    ], root)
+    problems = published_problems(api("releases/tags/" + plan.tag)["assets"], plan.files)
+    if problems:
+        ctx.std.process.exit(1, "\n".join(problems))
+    ctx.std.io.stdout.write("Published %s from %s\n" % (plan.tag, plan.source))
+    return 0
+
+publish_bootstrap = task(
+    kind = "publish-bootstrap",
+    group = ["ci"],
+    summary = "Publish the pinned host compilers as a GitHub release",
+    implementation = _publish,
+    args = {"tool_args": args.trailing_var_args(description = "COMPILER_JSON ASSETS_DIRECTORY.")},
+)

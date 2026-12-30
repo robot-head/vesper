@@ -180,11 +180,25 @@ fn total_order(b: u32) -> u32 {
 }
 
 // Node `i` of the merge list is `NODE_WORDS` words at `NODE_WORDS * i`: the token with the
-// node's version in the high half, then `prev` and `next` (`NONE` at the
+// node's version in the high half, then `prev` and `next` (`END_LINK` at the
 // ends). A merged-away node's `prev` is `DEAD`.
-fn none() -> u64 { LOW_32 }
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "the end mark of the links in the caller's flat work words"
+)
+const END_LINK: u64 = 4294967295;
 
 fn dead() -> u64 { LOW_32 + 1 }
+
+@allow(adhoc_sentinel_protocol, reason = "decodes the end mark of a link word")
+// The node a link word names, if it is not an end of the list.
+fn linked(word: u64) -> Option[u64] {
+    if word == END_LINK {
+        Option::None
+    } else {
+        Option::Some(word)
+    }
+}
 
 // Word `k` of node `i` (node offsets stay below `w.len()`, so the
 // arithmetic cannot wrap).
@@ -308,10 +322,10 @@ fn candidate(
     count: u64,
     i: u64,
 ) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    let j = w[node(i, NODE_NEXT)];
-    if j == none() {
-        return count;
-    }
+    let j = match linked(w[node(i, NODE_NEXT)]) {
+        Option::Some(j) => j,
+        Option::None => return count,
+    };
     let a = widen_u64(token_of(in w, i));
     let b = widen_u64(token_of(in w, j));
     let a_at = offsets[a];
@@ -335,7 +349,7 @@ fn candidate(
     if !(from_bits_f32(score) > never) {
         return count;
     }
-    let order = (widen_u64(total_order(score)) << HALF_BITS) | (none() - i);
+    let order = (widen_u64(total_order(score)) << HALF_BITS) | (LOW_32 - i);
     let versions = (version_of(in w, i) << HALF_BITS) | version_of(in w, j);
     heap_push(inout w, heap, count, order, (i << HALF_BITS) | j, versions, id)
 }
@@ -416,8 +430,8 @@ pub fn encode(
         }
     }
     for i in u64_zero()..n {
-        w.set(node(i, NODE_PREV), if i == 0 { none() } else { i - 1 });
-        w.set(node(i, NODE_NEXT), if i + 1 == n { none() } else { i + 1 });
+        w.set(node(i, NODE_PREV), if i == 0 { END_LINK } else { i - 1 });
+        w.set(node(i, NODE_NEXT), if i + 1 == n { END_LINK } else { i + 1 });
     }
     // Merge.
     let mut count: u64 = 0;
@@ -456,11 +470,10 @@ pub fn encode(
             w.set(node(j, NODE_PREV), dead());
             let after = w[node(j, NODE_NEXT)];
             w.set(node(i, NODE_NEXT), after);
-            if after != none() {
+            if let Option::Some(after) = linked(after) {
                 w.set(node(after, NODE_PREV), i);
             }
-            let before = w[node(i, NODE_PREV)];
-            if before != none() {
+            if let Option::Some(before) = linked(w[node(i, NODE_PREV)]) {
                 count = candidate(
                     in bytes,
                     in offsets,
@@ -497,9 +510,9 @@ pub fn encode(
         loop {
             r#out.set(k, token_of(in w, i));
             k = k + 1;
-            i = w[node(i, NODE_NEXT)];
-            if i == none() {
-                break;
+            match linked(w[node(i, NODE_NEXT)]) {
+                Option::Some(next) => i = next,
+                Option::None => break,
             }
         }
     }

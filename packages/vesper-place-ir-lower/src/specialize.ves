@@ -30,6 +30,9 @@ use @vesper/check-data::world::{SpanRow, World, bounds_new, is_copy_type, span_p
 use @vesper/place-ir::codes::Pat;
 use self::ast::{
     Ast,
+    BLOCK_STATEMENT_VALUE_OFFSET,
+    CALL_ARG_VALUE_OFFSET,
+    CALL_ARG_WORDS,
     Ex,
     FnR,
     PT_MUTABLE,
@@ -55,6 +58,7 @@ use self::ast::{
     X_TRY,
     X_TUPLE,
     X_UNARY,
+    call_arg_mode_pass,
     call_arg_mode_word,
     lent_function_type,
 };
@@ -76,6 +80,8 @@ const NONE32: u32 = 4294967295;
 // `_`, between the parts of a lifted function's name.
 const NAME_SEPARATOR: u8 = 95;
 const QUALIFIER: Str = "::";
+// `:`, the last byte of a qualifier.
+const QUALIFIER_END: u8 = 58;
 const NONE64: u64 = 18446744073709551615;
 // The deepest chain of functions a parameter is followed through.
 const FORWARD_LIMIT: u64 = 16;
@@ -100,6 +106,11 @@ const HELD_SUFFIX: Str = "$held";
 // Between a local and the fields in the name of a captured field's copy.
 const FIELD_SEPARATOR: Str = "$";
 const ATOMIC_NAME: Str = "Atomic";
+const ASSIGN_OPERATOR: Str = "=";
+// `TyPass::Inout`, as a call argument's mode word holds it.
+const LENT_PASS: u8 = 1;
+// Between a local and the number of the assignment that binds it anew.
+const REBOUND_SUFFIX: Str = "$rebound";
 
 // One captured local of the closure being built in: the name its body reads,
 // the name the copies pass it under, a use of it (for its span and type) and
@@ -223,7 +234,7 @@ fn pattern_names(in a: Ast, root: u64) -> ChunkSeq[u32] {
 
 // Every binding of a name in `f`: [`bound_names`] with the parameters of its
 // closures and the patterns of its handler clauses, one entry each.
-fn all_bindings(in l: L, f: FnR) -> ChunkSeq[u32] {
+pub fn all_bindings(in l: L, f: FnR) -> ChunkSeq[u32] {
     let mut names = bound_names(in l, f);
     let mut state = collecting_names_new();
     let nodes = nodes_of(in l, f.body);
@@ -713,7 +724,7 @@ pub fn binding_type(inout l: L, f: FnR, name: u32) -> u32 {
                     in l.ast,
                     in l.ctx.world,
                     inout l.ctx.types,
-                    l.ast.x(add(item, 2)),
+                    l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET)),
                 );
             }
         }
@@ -784,6 +795,43 @@ fn closure_captures_of(
         captures.push(Capture { name, passed: passed_sym, use_id, ty, pass });
     }
     true
+}
+
+// Appends the closure literal at `literal`, written in `from`, as the function
+// `lifted` of its captures, each passed by value, and then its own parameters.
+// Gives the captures, or none when one cannot be passed.
+pub fn lift_copied_closure(
+    inout l: L,
+    from: FnR,
+    literal: u64,
+    lifted: u32,
+    in locals: ChunkSeq[u32],
+) -> Option[ChunkSeq[Capture]] {
+    let ty = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, literal);
+    if ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Fn {
+        return Option::None;
+    }
+    let mut found = ChunkSeq::new[Capture]();
+    if !closure_captures_of(inout l, from, literal, false, in locals, inout found) {
+        return Option::None;
+    }
+    let mut captures = ChunkSeq::new[Capture]();
+    for i in 0..found.len() {
+        if let Option::Some(capture) = found.try_get(i) {
+            let mut copied = capture;
+            copied.pass = TyPass::In;
+            captures.push(copied);
+        }
+    }
+    let mut passed = ChunkSeq::new[Capture]();
+    for i in 0..captures.len() {
+        if let Option::Some(capture) = captures.try_get(i) {
+            passed.push(capture);
+        }
+    }
+    let target = Target { literal, ty, lifted, captures: passed, made: ChunkSeq::new[Made]() };
+    lift(inout l.ast, in l.ctx.types, in target, from);
+    Option::Some(captures)
 }
 
 // A new name expression reading `name`, typed as the expression `like`.
@@ -1498,6 +1546,16 @@ fn keep_row(
     }
 }
 
+// The row `declared`, with its tail, and the effects of the row `added`.
+pub fn row_with(inout l.{ctx.types}: L, declared: u32, added: u32) -> u32 {
+    let mut kept = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    keep_row(in l.ctx.types, declared, NONE32, inout kept, inout args);
+    keep_row(in l.ctx.types, added, NONE32, inout kept, inout args);
+    let tail = l.ctx.types.row(declared).tail;
+    l.ctx.types.mk_row(in kept, in args, tail)
+}
+
 // The closed row of what the closure of row `declared` and body at `root`
 // performs. A closure written for a parameter whose row is open has that
 // parameter's open row, so what the functions and operations its body names
@@ -1763,7 +1821,7 @@ fn named_closures(in l: L, in nodes: ChunkSeq[u64]) -> ChunkSeq[NamedClosure] {
             if l.ast.x(item) != LET_ITEM {
                 continue;
             }
-            let literal = l.ast.x(add(item, 2));
+            let literal = l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET));
             if l.ast.ex(literal).kind != X_CLOSURE {
                 continue;
             }
@@ -1838,7 +1896,7 @@ fn only_binding(inout l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u
         }
         for i in 0..node.n {
             let item = add(node.a, i *% 3);
-            let value = l.ast.x(add(item, 2));
+            let value = l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET));
             if l.ast.x(item) != LET_ITEM || l.ast.ex(value).kind != kind {
                 continue;
             }
@@ -2045,7 +2103,7 @@ fn let_of_name(in l: L, in nodes: ChunkSeq[u64], name: u32, kind: u8) -> Bound {
         }
         for i in 0..node.n {
             let item = add(node.a, i *% 3);
-            let value = l.ast.x(add(item, 2));
+            let value = l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET));
             if l.ast.x(item) != LET_ITEM || l.ast.ex(value).kind != kind {
                 continue;
             }
@@ -2645,7 +2703,9 @@ fn binding_of(in l: L, f: FnR, literal: u64) -> Bound {
         }
         for i in 0..node.n {
             let item = add(node.a, i *% BLOCK_ITEM_WORDS);
-            if l.ast.x(item) == LET_ITEM && l.ast.x(add(item, 2)) == literal {
+            if l.ast.x(item) == LET_ITEM
+                && l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET)) == literal
+            {
                 return Bound { block: id, item: i, literal };
             }
         }
@@ -2949,6 +3009,362 @@ fn specializes(f: FnR) -> bool {
     f.has_body && !f.constant && f.generic_count == 0 && f.body != NONE64
 }
 
+// The name a `let` pattern binds alone, or NONE.
+fn let_name(in l: L, pattern: u64) -> u32 {
+    let mut state = collecting_names_new();
+    free_pattern(in l.ast, inout state, pattern);
+    if state.bound_trail.len() == 1 {
+        u32_at(in state.bound_trail, 0)
+    } else {
+        NONE32
+    }
+}
+
+// Whether statement `j` of the block `block` assigns `name` a performing
+// function or closure literal.
+fn assigns_function(inout l: L, block: Ex, j: u64, name: u32, in locals: ChunkSeq[u32]) -> bool {
+    let item = add(block.a, j *% BLOCK_ITEM_WORDS);
+    let assign = l.ast.ex(l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET)));
+    if l.ast.x(item) == LET_ITEM || assign.kind != X_ASSIGN {
+        return false;
+    }
+    let target = l.ast.ex(assign.b);
+    let mut assign_operator = ChunkSeq::new[u8]();
+    assign_operator.extend(in ASSIGN_OPERATOR.as_bytes());
+    if target.kind != X_NAME
+        || n32(target.a) != name
+        || n32(assign.a) != intern_text(inout l, in assign_operator)
+    {
+        return false;
+    }
+    let value = l.ast.ex(assign.c);
+    if value.kind == X_CLOSURE {
+        return performing_literal(in l, assign.c);
+    }
+    value.kind == X_NAME
+        && !has_name(in locals, n32(value.a))
+        && performing_function(in l, n32(value.a))
+        && performing_literal(in l, assign.c)
+}
+
+// How many reads of `name` under `root` call it or pass it by value, pushing
+// the calls to `calls` and the arguments to `passed`.
+fn called_or_passed(
+    in l: L,
+    root: u64,
+    name: u32,
+    inout calls: ChunkSeq[u64],
+    inout passed: ChunkSeq[u64],
+) -> u64 {
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let node = l.ast.ex(id);
+        if node.kind != X_CALL {
+            continue;
+        }
+        let callee = l.ast.ex(node.a);
+        if callee.kind == X_NAME && n32(callee.a) == name {
+            calls.push(id);
+        }
+        for k in 0..node.n {
+            let at = add(node.b, k *% CALL_ARG_WORDS);
+            let value = l.ast.x(add(at, CALL_ARG_VALUE_OFFSET));
+            let argument = l.ast.ex(value);
+            let pass = call_arg_mode_pass(l.ast.x(at));
+            if argument.kind == X_NAME && n32(argument.a) == name && pass != LENT_PASS {
+                passed.push(value);
+            }
+        }
+    }
+    calls.len() +% passed.len()
+}
+
+// Makes every read of `name` under `root` read `fresh`.
+fn rename_reads(inout l: L, root: u64, name: u32, fresh: u32) {
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let mut node = l.ast.ex(id);
+        if node.kind == X_NAME && n32(node.a) == name {
+            node.a = w(fresh);
+            let _ = l.ast.exs.try_set(id, node);
+        }
+    }
+}
+
+// Whether each of the statements `assigned` of `block` assigns a function by
+// name.
+fn assigns_names(in l: L, block: Ex, in assigned: ChunkSeq[u64]) -> bool {
+    for k in 0..assigned.len() {
+        let item = add(block.a, u64_at(in assigned, k) *% BLOCK_ITEM_WORDS);
+        let assign = l.ast.ex(l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET)));
+        if l.ast.ex(assign.c).kind != X_NAME {
+            return false;
+        }
+    }
+    true
+}
+
+// Makes the assignment to `name` at statement `j` of the block at `block` a
+// `let` of a new name, which the statements after it read. As `vesper run`
+// takes it, the local holds handlers as its first value does: where that is a
+// closure literal (`holds`), a function assigned by name becomes a literal
+// written there, and otherwise it takes the handlers around each call.
+fn rebind_assignment(
+    inout l: L,
+    block: u64,
+    j: u64,
+    name: u32,
+    holds: bool,
+    in locals: ChunkSeq[u32],
+) {
+    let node = l.ast.ex(block);
+    let item = add(node.a, j *% BLOCK_ITEM_WORDS);
+    let assign = l.ast.ex(l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET)));
+    let target = l.ast.ex(assign.b);
+    let given = l.ast.ex(assign.c);
+    let value = if holds && given.kind == X_NAME {
+        calling_literal(inout l, l.ast.fn_index(n32(given.a)), assign.c, in locals)
+    } else {
+        assign.c
+    };
+    if value == NONE64 {
+        return;
+    }
+    let mut bytes = text_of(in l, name);
+    bytes.extend(in REBOUND_SUFFIX.as_bytes());
+    push_decimal(inout bytes, assign.b);
+    let fresh = intern_text(inout l, in bytes);
+    for m in inc(j)..node.n {
+        rename_reads(inout l, l.ast.x(add(add(node.a, m *% BLOCK_ITEM_WORDS), 2)), name, fresh);
+    }
+    if node.b != NONE64 {
+        rename_reads(inout l, node.b, name, fresh);
+    }
+    let pattern = l.ast.pts.len();
+    l.ast.pts.push(
+        Pt { kind: Pat::Bind, s0: target.s0, s1: target.s1, a: w(fresh), b: 0, c: 0, n: 0 },
+    );
+    let _kind = l.ast.xs.try_set(item, LET_ITEM);
+    let _pattern = l.ast.xs.try_set(inc(item), pattern);
+    let _value = l.ast.xs.try_set(add(item, BLOCK_STATEMENT_VALUE_OFFSET), value);
+}
+
+// Gives each assignment of a performing function value its own local, where
+// the local is only called, passed by value and assigned in the block that
+// binds it.
+fn rebind_assigned_functions(inout l: L, f: FnR) {
+    let nodes = nodes_of(in l, f.body);
+    let bindings = all_bindings(in l, f);
+    let locals = bound_names(in l, f);
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        let block = l.ast.ex(id);
+        if block.kind != X_BLOCK {
+            continue;
+        }
+        for i in 0..block.n {
+            let item = add(block.a, i *% BLOCK_ITEM_WORDS);
+            if l.ast.x(item) != LET_ITEM
+                || !performing_literal(in l, l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET)))
+            {
+                continue;
+            }
+            let name = let_name(in l, l.ast.x(inc(item)));
+            if name == NONE32 || rebound(in bindings, name) {
+                continue;
+            }
+            let mut assigned = ChunkSeq::new[u64]();
+            for j in inc(i)..block.n {
+                if assigns_function(inout l, block, j, name, in locals) {
+                    assigned.push(j);
+                }
+            }
+            let first = l.ast.ex(l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET))).kind;
+            // A first value that is neither leaves unknown what the local
+            // holds, and so does a literal assigned after a function's name.
+            if assigned.is_empty()
+                || (first != X_CLOSURE && first != X_NAME)
+                || (first == X_NAME && !assigns_names(in l, block, in assigned))
+            {
+                continue;
+            }
+            let mut calls = ChunkSeq::new[u64]();
+            let mut passed = ChunkSeq::new[u64]();
+            let used = called_or_passed(in l, f.body, name, inout calls, inout passed);
+            if reads_of(in l, f.body, name) != used +% assigned.len() {
+                continue;
+            }
+            // Last first, so that each rename covers the statements up to the
+            // next assignment.
+            let mut k = assigned.len();
+            while k > 0 {
+                k = k -% 1;
+                rebind_assignment(
+                    inout l,
+                    id,
+                    u64_at(in assigned, k),
+                    name,
+                    first == X_CLOSURE,
+                    in locals,
+                );
+            }
+        }
+    }
+}
+
+// The closure literal that function `g` does nothing but return, when the
+// literal performs an effect and `g` takes, captures and performs nothing, or
+// NONE. Calling `g` then makes a value that holds no handler.
+fn factory_literal(in l: L, g: FnR) -> u64 {
+    if !g.has_body || g.constant || g.generic_count != 0 || g.param_count != 0 {
+        return NONE64;
+    }
+    // A factory with effects of its own runs under handlers, and the closure
+    // it makes holds them.
+    let row = l.ctx.types.row(g.effects);
+    if row.n != 0 || row.tail != 0 {
+        return NONE64;
+    }
+    let mut body = g.body;
+    while body != NONE64 && l.ast.ex(body).kind == X_BLOCK && l.ast.ex(body).n == 0 {
+        body = l.ast.ex(body).b;
+    }
+    if body == NONE64 || !performing_closure(in l, body) {
+        return NONE64;
+    }
+    let nodes = nodes_of(in l, l.ast.ex(body).c);
+    for n in 0..nodes.len() {
+        let kind = l.ast.ex(u64_at(in nodes, n)).kind;
+        if kind == X_RETURN || kind == X_TRY || kind == X_CLOSURE {
+            return NONE64;
+        }
+    }
+    body
+}
+
+// Whether the closure literal `literal` reads a name, other than a parameter
+// of its own, that `bindings` also binds. A copy of it written among those
+// bindings would read them in place of what it read in its own function.
+fn reads_a_binding(in l: L, literal: u64, in bindings: ChunkSeq[u32]) -> bool {
+    let from = l.ast.ex(literal);
+    let nodes = nodes_of(in l, from.c);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_NAME || !has_name(in bindings, n32(node.a)) {
+            continue;
+        }
+        let mut own = false;
+        for i in 0..from.n {
+            if l.ast.param(add(from.b, i)).name == n32(node.a) {
+                own = true;
+            }
+        }
+        if !own {
+            return true;
+        }
+    }
+    false
+}
+
+// A copy of the closure literal `literal`, which captures nothing, written
+// where the expression `like` stands.
+fn literal_at(inout l.{ast, ctx.world}: L, literal: u64, like: u64) -> u64 {
+    let from = l.ast.ex(literal);
+    let place = l.ast.ex(like);
+    let param_start = l.ast.pms.len();
+    for i in 0..from.n {
+        let param = l.ast.param(add(from.b, i));
+        let _at = l.ast.add_param(param);
+    }
+    // A closure's graph is named by its body's span, which lies inside the
+    // literal's, so the body is a block of its own there.
+    let tail = copy_tree(inout l.ast, from.c, 0);
+    let mut block = l.ast.ex(tail);
+    let ty = l.ctx.world.expr_type(block.s0, block.s1);
+    block.kind = X_BLOCK;
+    block.s0 = inc(place.s0);
+    block.s1 = place.s1;
+    block.a = l.ast.xs.len();
+    block.b = tail;
+    block.c = 0;
+    block.n = 0;
+    block.m = 0;
+    block.x = 0;
+    record_type(inout l, block.s0, block.s1, ty);
+    let body = l.ast.exs.len();
+    l.ast.exs.push(block);
+    let mut here = place;
+    here.kind = X_CLOSURE;
+    here.a = l.ast.pool_count;
+    here.b = param_start;
+    here.c = body;
+    here.n = from.n;
+    here.m = from.m;
+    here.x = from.x;
+    l.ast.pool_count = inc(l.ast.pool_count);
+    let id = l.ast.exs.len();
+    l.ast.exs.push(here);
+    id
+}
+
+// Replaces each read of a local bound to a factory's value with what the value
+// does there: a call of it runs the literal's body, and passing it passes the
+// literal. Either takes the handlers in scope where it is written, as `vesper
+// run` gives them to a value that holds none. The `let` is then unused.
+fn inline_factory_values(inout l: L, f: FnR) {
+    let nodes = nodes_of(in l, f.body);
+    let bindings = all_bindings(in l, f);
+    let locals = bound_names(in l, f);
+    for n in 0..nodes.len() {
+        let id = u64_at(in nodes, n);
+        if l.ast.ex(id).kind != X_BLOCK {
+            continue;
+        }
+        // Last first, since a removed statement moves the ones after it.
+        let mut i = l.ast.ex(id).n;
+        while i > 0 {
+            i = i -% 1;
+            let item = add(l.ast.ex(id).a, i *% BLOCK_ITEM_WORDS);
+            let value = l.ast.ex(l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET)));
+            if l.ast.x(item) != LET_ITEM || value.kind != X_CALL || value.n != 0 {
+                continue;
+            }
+            let made = direct_callee(in l, value, in bindings);
+            let name = let_name(in l, l.ast.x(inc(item)));
+            if made == NONE64 || name == NONE32 || rebound(in bindings, name) {
+                continue;
+            }
+            let literal = factory_literal(in l, l.ast.function(made));
+            if literal == NONE64 || reads_a_binding(in l, literal, in bindings) {
+                continue;
+            }
+            let mut calls = ChunkSeq::new[u64]();
+            let mut passed = ChunkSeq::new[u64]();
+            let used = called_or_passed(in l, f.body, name, inout calls, inout passed);
+            // A call of a literal with parameters would need them bound.
+            if reads_of(in l, f.body, name) != used
+                || (!calls.is_empty() && l.ast.ex(literal).n != 0)
+            {
+                continue;
+            }
+            for c in 0..calls.len() {
+                let copy = copy_tree(inout l.ast, l.ast.ex(literal).c, 0);
+                let body = l.ast.ex(copy);
+                let _ = l.ast.exs.try_set(u64_at(in calls, c), body);
+            }
+            for p in 0..passed.len() {
+                let at = u64_at(in passed, p);
+                let written = literal_at(inout l, literal, at);
+                let here = l.ast.ex(written);
+                let _ = l.ast.exs.try_set(at, here);
+            }
+            remove_statement(inout l.ast, id, i);
+        }
+    }
+}
+
 // Makes each bound closure of `f` capture only what it reads.
 fn rewrite_bound_closures(inout l: L, f: FnR) {
     let nodes = nodes_of(in l, f.body);
@@ -3123,7 +3539,7 @@ fn handles_around(inout l: L, fi: u64, k: u64, effect: u32, inout seen: ChunkSeq
 // Whether a handler of `effect` is in scope at expression `id` of function
 // `f`: the function performs it, or a handler or a closure performing it is
 // around the expression.
-fn in_scope_at(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, effect: u32) -> bool {
+pub fn in_scope_at(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, effect: u32) -> bool {
     if performs(in l, f.effects, effect) {
         return true;
     }
@@ -3368,7 +3784,8 @@ fn yields_performing(
 }
 
 // Whether a function the method call `node` may name holds a handler of
-// `effect`.
+// `effect`: a method of the receiver's type, or where that type has none by
+// that name or is not known, a method of any type.
 fn method_handles(in l: L, node: Ex, effect: u32) -> bool {
     let callee = l.ast.ex(node.a);
     if callee.kind != X_FIELD {
@@ -3377,9 +3794,20 @@ fn method_handles(in l: L, node: Ex, effect: u32) -> bool {
     let mut suffix = ChunkSeq::new[u8]();
     suffix.extend(in QUALIFIER.as_bytes());
     suffix.extend(in text_of(in l, n32(callee.b)).as_slice());
+    let receiver = l.ast.ex(callee.a);
+    let ty = l.ctx.world.expr_type(receiver.s0, receiver.s1);
+    let mut own = ChunkSeq::new[u8]();
+    if ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Named {
+        own = text_of(in l, l.ctx.types.node(ty).name);
+        own.extend(in suffix.as_slice());
+    }
+    let typed = !own.is_empty() && some_method(in l, in own);
     for fi in 0..l.ast.fns.len() {
         let g = l.ast.function(fi);
         if !g.has_body || g.body == NONE64 || !ends_with(in l, g.name, in suffix) {
+            continue;
+        }
+        if typed && !names_method(in l, g.name, in own) {
             continue;
         }
         let nodes = nodes_of(in l, g.body);
@@ -3388,6 +3816,25 @@ fn method_handles(in l: L, node: Ex, effect: u32) -> bool {
             if held.kind == X_HANDLE && l.ast.handler(held.a).eff_name == effect {
                 return true;
             }
+        }
+    }
+    false
+}
+
+// Whether `name` is the method `own`, a type's name and a method's, in any
+// module.
+fn names_method(in l: L, name: u32, in own: ChunkSeq[u8]) -> bool {
+    let text = text_of(in l, name);
+    if !ends_with(in l, name, in own) {
+        return false;
+    }
+    text.len() == own.len() || u8_at(in text, text.len() -% own.len() -% 1) == QUALIFIER_END
+}
+
+fn some_method(in l: L, in own: ChunkSeq[u8]) -> bool {
+    for fi in 0..l.ast.fns.len() {
+        if names_method(in l, l.ast.function(fi).name, in own) {
+            return true;
         }
     }
     false
@@ -3462,6 +3909,8 @@ fn wrap_performing_arguments(
     inout refused: ChunkSeq[u64],
 ) {
     let nodes = nodes_of(in l, f.body);
+    // A closure's parameter or a clause's pattern hides a function's name too.
+    let bindings = all_bindings(in l, f);
     for n in 0..nodes.len() {
         let id = u64_at(in nodes, n);
         let node = l.ast.ex(id);
@@ -3492,20 +3941,20 @@ fn wrap_performing_arguments(
             if passed.kind == X_NAME {
                 let mut name = n32(passed.a);
                 // A local bound once to a named function is that function.
-                if has_name(in locals, name) {
-                    let statement = only_binding(inout l, f, name, in locals, X_NAME);
+                if has_name(in bindings, name) {
+                    let statement = only_binding(inout l, f, name, in bindings, X_NAME);
                     if statement.literal != NONE64 {
                         name = n32(l.ast.ex(statement.literal).a);
                     }
                 }
-                if !has_name(in locals, name) && performing_function(in l, name) {
+                if !has_name(in bindings, name) && performing_function(in l, name) {
                     named = name;
                 }
             }
             let literal = if named == NONE32 {
                 NONE64
             } else {
-                calling_literal(inout l, l.ast.fn_index(named), value, in locals)
+                calling_literal(inout l, l.ast.fn_index(named), value, in bindings)
             };
             if literal != NONE64 {
                 pass_literal(inout l.ast, id, k, literal);
@@ -3516,6 +3965,60 @@ fn wrap_performing_arguments(
                 refused.push(passed.s0);
                 refused.push(passed.s1);
             }
+        }
+    }
+}
+
+// Where each assignment inside a `handle` or closure to a function value bound
+// outside it starts and ends. The native build takes such a local, where it is
+// read elsewhere, for the value it was bound to.
+pub fn unfollowed_function_writes(in l: L) -> ChunkSeq[u64] {
+    let mut found = ChunkSeq::new[u64]();
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        if !f.has_body || f.body == NONE64 {
+            continue;
+        }
+        let nodes = nodes_of(in l, f.body);
+        for n in 0..nodes.len() {
+            let node = l.ast.ex(u64_at(in nodes, n));
+            if node.kind == X_CLOSURE {
+                writes_outer_function(in l, node.c, inout found);
+            } else if node.kind == X_HANDLE {
+                let handler = l.ast.handler(node.a);
+                writes_outer_function(in l, handler.body, inout found);
+                for i in 0..inc(handler.op_count) {
+                    let clause = l.ast.clause(add(handler.return_clause, i));
+                    writes_outer_function(in l, clause.body, inout found);
+                }
+            }
+        }
+    }
+    found
+}
+
+// Pushes where each assignment under `root` to a function value `root` does not
+// bind starts and ends.
+fn writes_outer_function(in l: L, root: u64, inout found: ChunkSeq[u64]) {
+    if root == NONE64 {
+        return;
+    }
+    let own = pattern_names(in l.ast, root);
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_ASSIGN {
+            continue;
+        }
+        let target = l.ast.ex(node.b);
+        if target.kind != X_NAME || has_name(in own, n32(target.a)) {
+            continue;
+        }
+        let value = l.ast.ex(node.c);
+        let ty = l.ctx.world.expr_type(value.s0, value.s1);
+        if ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Fn {
+            found.push(target.s0);
+            found.push(target.s1);
         }
     }
 }
@@ -3534,6 +4037,8 @@ pub fn specialize_closures(inout l: L) -> ChunkSeq[u64] {
     for fi in 0..count {
         let f = l.ast.function(fi);
         if specializes(f) {
+            rebind_assigned_functions(inout l, f);
+            inline_factory_values(inout l, f);
             rewrite_bound_closures(inout l, f);
         }
     }

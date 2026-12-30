@@ -167,7 +167,7 @@ use self::pedantic_items::{declaration_checks, inherent_methods};
 use self::pedantic_util::NO_FUNCTION;
 use self::restriction_items::restriction_items;
 use self::restriction_text::restriction_text;
-use self::sentinel_rules::{ADHOC_SENTINEL, MAGIC_LITERAL, sentinel_message};
+use self::sentinel_rules::{ADHOC_SENTINEL, MAGIC_LITERAL, sentinel_message, sentinel_syntax};
 use self::vesper_checks::{check_replacement, module_checks};
 pub use self::perf_lints::{OperatorIndex, operator_index, operator_storage, retain_operators};
 use self::perf_lints::{
@@ -2940,6 +2940,7 @@ fn surface_report(
     declaration_checks(in lowered.ast, in lowered.p.t, in bytes, inout items);
     documentation_checks(in lowered.p.t, in bytes, inout items);
     item_checks(in lowered.ast, in bytes, inout items);
+    sentinel_syntax(in lowered.ast, in bytes, inout items);
     comment_checks(in lowered.p.t, in bytes, inout items);
     let unsorted = ChunkSeq::new[u32]();
     restriction_text(in lowered.ast, in unsorted.as_slice(), in lowered.p.t, in bytes, inout items);
@@ -9457,7 +9458,7 @@ test {
     }
 
     fn test_sentinel_and_magic_rules_are_off_until_named() -> bool {
-        let source = "const LIMIT: u64 = 4096;\nconst GONE: u64 = 18446744073709551615;\nfn find(x: u64) -> u64 { if x == 0 { GONE } else { x } }\nfn low(x: u64) -> i64 { if x == 0 { return -1; } 1 }\nfn only(x: u64) -> u64 { if x == 0 { return u64::MAX; } u64::MAX }\nfn big(x: u64) -> bool { x > 4096 }\nfn hex(x: u64) -> u64 { x & 0xFF }\nfn plain(x: u64, s: Slice[u8]) -> u64 { let _ = s.try_get(x >> 32); x +% 1 +% 10 +% 16 +% LIMIT }\n";
+        let source = "const LIMIT: u64 = 4096;\nconst GONE: u64 = 18446744073709551615;\nfn find(x: u64) -> u64 { if x == 0 { GONE } else { x } }\nfn low(x: u64) -> i64 { if x == 0 { return -1; } 0 }\nfn order(x: u64) -> i64 { if x == 0 { return -1; } 1 }\nfn only(x: u64) -> u64 { if x == 0 { return u64::MAX; } u64::MAX }\nfn big(x: u64) -> bool { x > 4096 }\nfn hex(x: u64) -> u64 { x & 0xFF }\nfn plain(x: u64, s: Slice[u8]) -> u64 { let _ = s.try_get(x >> 32); x +% 1 +% 10 +% 16 +% LIMIT }\n";
         let quiet = lint_prepare(in source.as_bytes(), true, in "", false);
         let named = lint_prepare(
             in source.as_bytes(),
@@ -9480,10 +9481,61 @@ test {
             && named.denied
             && contains(in text, in "\"function\": \"find\"")
             && contains(in text, in "\"function\": \"low\"")
+            && !contains(in text, in "\"function\": \"order\"")
             && !contains(in text, in "\"function\": \"only\"")
             && contains(in text, in "\"function\": \"big\"")
             && contains(in text, in "\"function\": \"hex\"")
             && !contains(in text, in "\"function\": \"plain\"")
+    }
+
+    fn test_sentinel_rule_covers_comparisons_and_absence_names() -> bool {
+        let config = "[lints.vesper]\nadhoc_sentinel_protocol = 'warn'\n";
+        // The unresolved `use` leaves only syntax to read.
+        let source = "use self::gone::{there};\nfn seen(x: u64) -> bool { x == u64::MAX }\nfn minus(x: i64) -> bool { x != -1 }\nfn limit(x: u64) -> bool { x == MAX_ID }\nfn none_id() -> u64 { 0 }\nfn masked(x: u64) -> u64 { x & u64::MAX }\nconst MAX_ID: u64 = 18446744073709551615;\n";
+        let run = lint_prepare(in source.as_bytes(), true, in config, false);
+        let text = run.stdout.as_slice();
+        let absent = lint_prepare(
+            in "const NO_PARENT: u64 = 0;\n".as_bytes(),
+            true,
+            in config,
+            false,
+        );
+        // The `to_raw` of a closed enum is the parser's, with nothing to mark.
+        let derived = "copy enum Slot: repr u32 {\n    @sentinel(4294967295) Empty,\n    @sentinel(4294967294) Gone,\n    Held(u32 is 0..=9),\n}\n";
+        let closed = lint_prepare(in derived.as_bytes(), true, in config, false);
+        // A later "no" counts only beside a value nothing else would hold.
+        let answer = lint_prepare(
+            in "const BRANCH_NO: u64 = 2;\nconst E_MISSING_TYPE: u8 = 5;\n".as_bytes(),
+            true,
+            in config,
+            false,
+        );
+        let later = lint_prepare(
+            in "const PARENT_NO_ROW: u64 = 18446744073709551615;\n".as_bytes(),
+            true,
+            in config,
+            false,
+        );
+        let order = "fn order(a: u64, b: u64) -> i32 { if a < b { return -1; } if a > b { 1 } else { 0 } }\n";
+        let ordered = lint_prepare(in order.as_bytes(), true, in config, false);
+        let allowed = lint_prepare(
+            in "@allow(adhoc_sentinel_protocol, reason = \"wire value\")\nconst NO_VOTE: u64 = 0;\n"
+                .as_bytes(),
+            true,
+            in config,
+            false,
+        );
+        contains(in text, in "\"function\": \"seen\"")
+            && contains(in text, in "\"function\": \"minus\"")
+            && contains(in text, in "\"function\": \"none_id\"")
+            && !contains(in text, in "\"function\": \"limit\"")
+            && !contains(in text, in "\"function\": \"masked\"")
+            && contains(in absent.stdout.as_slice(), in "L0607")
+            && !contains(in allowed.stdout.as_slice(), in "L0607")
+            && !contains(in closed.stdout.as_slice(), in "L0607")
+            && !contains(in answer.stdout.as_slice(), in "L0607")
+            && contains(in later.stdout.as_slice(), in "L0607")
+            && !contains(in ordered.stdout.as_slice(), in "L0607")
     }
 
     fn test_total_math_rechecks_unused_effects() -> bool {
@@ -10551,9 +10603,11 @@ test {
     fn test_comprehension_advice_needs_the_corresponding_imports_for_repair() -> bool {
         let other = "use @private-std/core::iter::{any, all, max};\nuse @private-std/fmt::fmt;\n";
         let sibling = "use @vesper-std/core::iter::{any, all, max};\nuse @vesper-std/fmt::fmt;\n";
+        let test_only = "test {\n    use @vesper-std/core::iter::{any, all, max};\n    use @vesper-std/fmt::fmt;\n}\n";
         advice_without_repair(in comprehension_run(in "", 0))
             && advice_without_repair(in comprehension_run(in other, 0))
             && advice_without_repair(in comprehension_run(in sibling, sibling.as_bytes().len()))
+            && advice_without_repair(in comprehension_run(in test_only, 0))
     }
 
     fn test_comprehension_repairs_use_grouped_standard_tags_and_typed_zero() -> bool {

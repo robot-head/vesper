@@ -4335,19 +4335,34 @@ pub fn replace_drops(
     let nl = g.lsym.len();
     let mut borrowed = take_filled8(inout c.types.work.bytes, nl, 0);
     let mut cand = take_filled8(inout c.types.work.bytes, nl, 0);
+    // What a handled body or clause shares with its function.
+    let mut lent = take_filled8(inout c.types.work.bytes, nl, 0);
     let mut any = false;
-    // A handled body or clause shares its function's parameters, which are
-    // out of its reach (`fip::replace_drops`' `fresh` locals).
     let nested = c.names.has_prefix(g.name, in NESTED_GRAPH_PREFIX.as_bytes());
     for li in 0..nl {
         let sym = (g.lsym).try_get(li).unwrap_or(0);
-        if syms.has(sym, S_CAPTURE) || !may_need_drop(inout c, (g.lty).try_get(li).unwrap_or(0)) {
+        if !may_need_drop(inout c, (g.lty).try_get(li).unwrap_or(0)) {
+            continue;
+        }
+        // A handled body or clause writes what it captures, and the
+        // parameters it shares with its function, in that function's own
+        // storage, so the value a field write replaces there is dropped here
+        // or never. A whole value may have been moved out around the handler,
+        // so only a field write counts: a move out of a field leaves it
+        // zeroed.
+        let shared = syms.has(sym, S_CAPTURE)
+            || syms.has(sym, S_PARAM) && (syms.has(sym, S_INOUT) || syms.has(sym, S_SINK));
+        if nested && shared {
+            set8(inout lent, li, 1);
+            set8(inout borrowed, li, 1);
+            set8(inout cand, li, 1);
+            any = true;
+            continue;
+        }
+        if syms.has(sym, S_CAPTURE) || nested && syms.has(sym, S_PARAM) {
             continue;
         }
         if syms.has(sym, S_PARAM) {
-            if nested {
-                continue;
-            }
             if syms.has(sym, S_SINK) {
                 set8(inout cand, li, 1);
                 any = true;
@@ -4365,6 +4380,7 @@ pub fn replace_drops(
         }
     }
     if !any {
+        return_vector[u8](inout c.types.work.bytes, sink lent);
         return_vector[u8](inout c.types.work.bytes, sink cand);
         return_vector[u8](inout c.types.work.bytes, sink borrowed);
         return r#out;
@@ -4405,6 +4421,7 @@ pub fn replace_drops(
     if cand_count == 0 && !any_borrowed {
         return_vector[u64](inout c.types.work.words, sink cidx);
         return_vector[u8](inout c.types.work.bytes, sink refused);
+        return_vector[u8](inout c.types.work.bytes, sink lent);
         return_vector[u8](inout c.types.work.bytes, sink cand);
         return_vector[u8](inout c.types.work.bytes, sink borrowed);
         return r#out;
@@ -4422,7 +4439,11 @@ pub fn replace_drops(
                             let place = wrapping_u32(op_s(in ops_s, inst.a));
                             let root = place_root(inout c.names, place);
                             let li = syms.local_of(root);
-                            if li != NONE32_64 && (borrowed).try_get(li).unwrap_or(0) != 0 {
+                            if li != NONE32_64
+                                && ((lent).try_get(li).unwrap_or(0) == 0
+                                    || has_dot(in c.names, place))
+                                && (borrowed).try_get(li).unwrap_or(0) != 0
+                            {
                                 set8(inout r#out, ii -% g.i0, REPLACE_HELD);
                             }
                         }
@@ -4432,6 +4453,7 @@ pub fn replace_drops(
         }
         return_vector[u64](inout c.types.work.words, sink cidx);
         return_vector[u8](inout c.types.work.bytes, sink refused);
+        return_vector[u8](inout c.types.work.bytes, sink lent);
         return_vector[u8](inout c.types.work.bytes, sink cand);
         return_vector[u8](inout c.types.work.bytes, sink borrowed);
         return r#out;
@@ -4507,7 +4529,10 @@ pub fn replace_drops(
                             let place = wrapping_u32(op_s(in ops_s, inst.a));
                             let root = place_root(inout c.names, place);
                             let li = syms.local_of(root);
-                            if li != NONE32_64 {
+                            if li != NONE32_64
+                                && ((lent).try_get(li).unwrap_or(0) == 0
+                                    || has_dot(in c.names, place))
+                            {
                                 let ci = u64_s(in cidx_s, li);
                                 if (ci == NONE32_64 && (borrowed).try_get(li).unwrap_or(0) != 0)
                                     || (ci != NONE32_64
@@ -4537,6 +4562,7 @@ pub fn replace_drops(
     return_vector[u64](inout c.types.work.words, sink gen);
     return_vector[u64](inout c.types.work.words, sink cidx);
     return_vector[u8](inout c.types.work.bytes, sink refused);
+    return_vector[u8](inout c.types.work.bytes, sink lent);
     return_vector[u8](inout c.types.work.bytes, sink cand);
     return_vector[u8](inout c.types.work.bytes, sink borrowed);
     r#out

@@ -11,7 +11,7 @@ use self::builder::{Builder, new_builder, sign_extend_32};
 use self::clif_apply::{EDIT_APPLIED, apply_edits};
 use self::clif_codes::clif_type;
 use self::clif_outline::outline_cold;
-use self::clif_words::{NO_POINTER_TYPE, clif_function_words};
+use self::clif_words::{clif_function_words, trace_pointer_type};
 use self::func::{AbiParam, Func, NONE, NameKind, SigData, n32, new_func, w};
 use self::machine_cfg::machine_answer;
 use self::types::TY_I64;
@@ -95,10 +95,8 @@ const WORD_BYTES: u64 = 8;
 const MIN_EDITS_INPUT_WORDS: u64 = 3;
 pub const PTR_TYPE_SHIFT: u32 = 32;
 pub const LOW_WORD_MASK: u64 = 4294967295;
-// A call with no answer to compare, a call this replay does not know, and
-// a batch whose answers differ.
-const NO_ANSWER: u64 = 18446744073709551615;
-const UNKNOWN_CALL: u64 = 18446744073709551613;
+// Answered for an `emit` whose values differ from the trace's: a count no
+// call returns, so it diverges from any expected one.
 const EMIT_OUTPUT_DIFFERS: u64 = 18446744073709551614;
 
 // The lists a call's arguments are read into.
@@ -177,8 +175,8 @@ fn sig_at(
     pos
 }
 
-fn answer(got: u32) -> u64 {
-    w(got)
+fn answer(got: u32) -> Option[u64] {
+    Option::Some(w(got))
 }
 
 fn done(status: u64, in rest: ChunkSeq[u64]) -> ChunkSeq[u64] {
@@ -217,7 +215,7 @@ pub fn replay_clif(in trace: Slice[u8], nwords: u64, flags: u32, ptr_ty: u32) ->
         return done(built.status, in built.rest);
     }
     let mut f = built.func;
-    let bytes = clif_function_words(in f, flags, ptr_ty);
+    let bytes = clif_function_words(in f, flags, trace_pointer_type(ptr_ty));
     let view = bytes.as_slice();
     let mut words = built.rest;
     words.push(REPLAYED);
@@ -252,7 +250,7 @@ pub fn replay_clif_edits(in input: Slice[u8]) -> ChunkSeq[u64] {
     }
     let mut f = built.func;
     let flags = wrapping_u32(setting & LOW_WORD_MASK);
-    let ptr_ty = wrapping_u32(wrapping_shr_u64(setting, PTR_TYPE_SHIFT));
+    let ptr_ty = trace_pointer_type(wrapping_u32(wrapping_shr_u64(setting, PTR_TYPE_SHIFT)));
     let mut at = 1 +% trace_words;
     let count = word_at(in input, at);
     at = at +% 1;
@@ -321,7 +319,7 @@ fn entity_summary(in f: Func) -> ChunkSeq[u64] {
 
 // `[len, words..., len, summary...]` of `f`.
 fn push_function(inout answer: ChunkSeq[u64], in f: Func, flags: u32) {
-    let bytes = clif_function_words(in f, flags, NO_POINTER_TYPE);
+    let bytes = clif_function_words(in f, flags, Option::None);
     let view = bytes.as_slice();
     answer.push(view.len() / WORD_BYTES);
     for k in 0..view.len() / WORD_BYTES {
@@ -490,38 +488,40 @@ pub fn replay_built(in trace: Slice[u8], nwords: u64) -> Built {
         }
         let expected = word_at(in trace, (pos +% 2) +% n);
         pos = (pos +% 3) +% n;
-        let mut got = UNKNOWN_CALL;
-        if got == UNKNOWN_CALL {
-            got = step_0(inout b, code, expected, in args, inout s);
+        let mut step = step_0(inout b, code, expected, in args, inout s);
+        if step == Option::None {
+            step = step_1(inout b, code, expected, in args, in s);
         }
-        if got == UNKNOWN_CALL {
-            got = step_1(inout b, code, expected, in args, in s);
+        if step == Option::None {
+            step = step_2(inout b, code, expected, in args, inout s);
         }
-        if got == UNKNOWN_CALL {
-            got = step_2(inout b, code, expected, in args, inout s);
+        if step == Option::None {
+            step = step_3(inout b, code, expected, in args, inout s);
         }
-        if got == UNKNOWN_CALL {
-            got = step_3(inout b, code, expected, in args, inout s);
+        if step == Option::None {
+            step = step_4(inout b, code, expected, in args, inout s);
         }
-        if got == UNKNOWN_CALL {
-            got = step_4(inout b, code, expected, in args, inout s);
+        if step == Option::None {
+            step = step_5(inout b, code, expected, in args, inout s);
         }
-        if got == UNKNOWN_CALL {
-            got = step_5(inout b, code, expected, in args, inout s);
-        }
-        if got == UNKNOWN_CALL {
-            args.clear();
-            args.push(index);
-            args.push(code);
-            return failed(MALFORMED, sink args);
-        }
-        if got != NO_ANSWER && got != expected {
-            args.clear();
-            args.push(index);
-            args.push(code);
-            args.push(expected);
-            args.push(got);
-            return failed(DIVERGED, sink args);
+        let answered = match step {
+            Option::Some(known) => known,
+            Option::None => {
+                args.clear();
+                args.push(index);
+                args.push(code);
+                return failed(MALFORMED, sink args);
+            },
+        };
+        if let Option::Some(got) = answered {
+            if got != expected {
+                args.clear();
+                args.push(index);
+                args.push(code);
+                args.push(expected);
+                args.push(got);
+                return failed(DIVERGED, sink args);
+            }
         }
         if !b.ok() {
             args.clear();
@@ -553,8 +553,8 @@ fn step_0(
     expected: u64,
     in args: ChunkSeq[u64],
     inout s.{params, returns}: Scratch,
-) -> u64 {
-    let mut got: u64 = NO_ANSWER;
+) -> Option[Option[u64]] {
+    let mut got: Option[u64] = Option::None;
     if code == IMPORT_FUNCTION || code == IMPORT_FUNCTION_COLOCATED {
         let p = sig_at(in args, 2, inout s.params, inout s.returns);
         got = answer(
@@ -598,9 +598,9 @@ fn step_0(
     } else if code == DEF_VAR {
         b.def_var(a32(in args, 0), a32(in args, 1));
     } else {
-        return UNKNOWN_CALL;
+        return Option::None;
     }
-    got
+    Option::Some(got)
 }
 
 fn step_1(
@@ -609,8 +609,8 @@ fn step_1(
     expected: u64,
     in args: ChunkSeq[u64],
     in s: Scratch,
-) -> u64 {
-    let mut got: u64 = NO_ANSWER;
+) -> Option[Option[u64]] {
+    let mut got: Option[u64] = Option::None;
     if code == USE_VAR {
         got = answer(b.use_var(a32(in args, 0)));
     } else if code == STACK_SLOT {
@@ -636,9 +636,9 @@ fn step_1(
     } else if code == TERNARY {
         got = answer(b.ternary(a32(in args, 0), a32(in args, 1), a32(in args, 2), a32(in args, 3)));
     } else {
-        return UNKNOWN_CALL;
+        return Option::None;
     }
-    got
+    Option::Some(got)
 }
 
 fn step_2(
@@ -647,8 +647,8 @@ fn step_2(
     expected: u64,
     in args: ChunkSeq[u64],
     inout s.{bytes}: Scratch,
-) -> u64 {
-    let mut got: u64 = NO_ANSWER;
+) -> Option[Option[u64]] {
+    let mut got: Option[u64] = Option::None;
     if code == OVERFLOW {
         got = answer(b.overflow(a32(in args, 0), a32(in args, 1), a32(in args, 2)));
     } else if code == ICMP {
@@ -701,9 +701,9 @@ fn step_2(
         let p = list8(in args, 1, inout s.bytes);
         got = answer(b.vconst(a32(in args, 0), in s.bytes.as_slice()));
     } else {
-        return UNKNOWN_CALL;
+        return Option::None;
     }
-    got
+    Option::Some(got)
 }
 
 fn step_3(
@@ -712,8 +712,8 @@ fn step_3(
     expected: u64,
     in args: ChunkSeq[u64],
     inout s.{bytes, vals}: Scratch,
-) -> u64 {
-    let mut got: u64 = NO_ANSWER;
+) -> Option[Option[u64]] {
+    let mut got: Option[u64] = Option::None;
     if code == SHUFFLE {
         let p = list8(in args, 2, inout s.bytes);
         got = answer(b.shuffle(a32(in args, 0), a32(in args, 1), in s.bytes.as_slice()));
@@ -751,9 +751,9 @@ fn step_3(
         let p = list32(in args, 1, inout s.vals);
         got = answer(b.call(a32(in args, 0), in s.vals.as_slice()));
     } else {
-        return UNKNOWN_CALL;
+        return Option::None;
     }
-    got
+    Option::Some(got)
 }
 
 fn step_4(
@@ -762,8 +762,8 @@ fn step_4(
     expected: u64,
     in args: ChunkSeq[u64],
     inout s.{vals, vals2, words}: Scratch,
-) -> u64 {
-    let mut got: u64 = NO_ANSWER;
+) -> Option[Option[u64]] {
+    let mut got: Option[u64] = Option::None;
     if code == CALL_INDIRECT {
         let p = list32(in args, 2, inout s.vals);
         got = answer(b.call_indirect(a32(in args, 0), a32(in args, 1), in s.vals.as_slice()));
@@ -794,7 +794,7 @@ fn step_4(
         if count == n32(expected) {
             for k in 0..s.vals2.len() {
                 if s.vals.try_get(k).unwrap_or(NONE) != s.vals2.try_get(k).unwrap_or(NONE) {
-                    got = 18446744073709551614;
+                    got = Option::Some(EMIT_OUTPUT_DIFFERS);
                 }
             }
         }
@@ -807,9 +807,9 @@ fn step_4(
     } else if code == SET_FUNC_NAME {
         b.set_func_name(a32(in args, 0), a32(in args, 1));
     } else {
-        return UNKNOWN_CALL;
+        return Option::None;
     }
-    got
+    Option::Some(got)
 }
 
 fn step_5(
@@ -818,8 +818,8 @@ fn step_5(
     expected: u64,
     in args: ChunkSeq[u64],
     inout s.{vals, words}: Scratch,
-) -> u64 {
-    let mut got: u64 = NO_ANSWER;
+) -> Option[Option[u64]] {
+    let mut got: Option[u64] = Option::None;
     if code == SWITCH {
         let n_idx = arg(in args.as_slice(), 2);
         let p1 = list64(in args, 2, inout s.words);
@@ -842,7 +842,7 @@ fn step_5(
             a32(in args, 4),
         );
     } else {
-        return UNKNOWN_CALL;
+        return Option::None;
     }
-    got
+    Option::Some(got)
 }

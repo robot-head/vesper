@@ -1,6 +1,7 @@
 // The load and loop steps of the native CLIF optimizer:
 // share_invariant_loads and hoist_loop_invariants.
 
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, resize_slots, set_slot, slot_row};
 use @vesper/clif::{Func, inc, n32, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     M_CAN_MOVE,
@@ -75,8 +76,6 @@ use super::branches::{
 };
 use super::cleanup::common;
 
-// "No rank": a block not reachable from the entry.
-const NO_RANK: u64 = 18446744073709551615;
 // The flags a shared load needs.
 const SHAREABLE: u64 = M_READONLY | M_CAN_MOVE | M_NOTRAP;
 // A load's address argument.
@@ -261,7 +260,7 @@ pub fn share_invariant_loads_with(
         return;
     }
     cycle_cfg_dom(in f, inout cw);
-    let mut rank = ChunkSeq::new[u64]();
+    let mut rank = empty_slots(0);
     swap(inout rank, inout cw.rank);
     ranks_into(in f, in cw.dom, inout rank);
     let mut member = ChunkSeq::new[u8]();
@@ -288,7 +287,7 @@ pub fn share_invariant_loads_with(
                 if f.op(inst) == OP_LOAD {
                     let row = f.inst(w(inst));
                     if (row.mem & SHAREABLE) == SHAREABLE
-                        && g64(in rank.as_slice(), w(row.block)) != NO_RANK
+                        && slot_row(in rank, w(row.block)) != Option::None
                     {
                         let tr = type_rank(f.value_type(f.result(inst, 0)));
                         if tr != TY_OTHER {
@@ -354,7 +353,7 @@ pub fn share_invariant_loads_with(
 fn share(
     inout f: Func,
     in dom: Dom,
-    in rank: ChunkSeq[u64],
+    in rank: RowSlots,
     inout member: ChunkSeq[u8],
     in order: ChunkSeq[u64],
     in insts: ChunkSeq[u32],
@@ -410,27 +409,34 @@ const ARG_A: u64 = 0;
 const ARG_B: u64 = 1;
 
 // The ranks (reverse postorder numbers) of the reachable blocks.
-pub fn ranks_into(in f: Func, in dom: Dom, inout rank: ChunkSeq[u64]) {
-    rank.clear();
-    rank.resize(f.nblocks(), NO_RANK);
+pub fn ranks_into(in f: Func, in dom: Dom, inout rank: RowSlots) {
+    resize_slots(inout rank, 0);
+    resize_slots(inout rank, f.nblocks());
     let np = dom.post.len();
     for k in 0..np {
         let b = u32_at(in dom.post, k);
-        let ok = rank.try_set(w(b), (np -% 1) -% k);
+        set_slot(inout rank, w(b), (np -% 1) -% k);
     }
 }
 
-pub fn ranks(in f: Func, in dom: Dom) -> ChunkSeq[u64] {
-    let mut rank = ChunkSeq::new[u64]();
+pub fn ranks(in f: Func, in dom: Dom) -> RowSlots {
+    let mut rank = empty_slots(0);
     ranks_into(in f, in dom, inout rank);
     rank
 }
 
+// The rank of block `b`, which the caller knows to be reachable.
+pub fn rank_of(in rank: RowSlots, b: u32) -> u64 {
+    slot_row(in rank, w(b)).unwrap_or(0)
+}
+
 // `DominatorTree::block_dominates(a, b)` for a reachable `b`: false when
 // either block is unreachable.
-pub fn dominates(in dom: Dom, in rank: ChunkSeq[u64], a: u32, b: u32) -> bool {
-    let ra = g64(in rank.as_slice(), w(a));
-    if ra == NO_RANK || g64(in rank.as_slice(), w(b)) == NO_RANK {
+pub fn dominates(in dom: Dom, in rank: RowSlots, a: u32, b: u32) -> bool {
+    let Option::Some(ra) = slot_row(in rank, w(a)) else {
+        return false;
+    };
+    if slot_row(in rank, w(b)) == Option::None {
         return false;
     }
     let mut x = b;
@@ -438,7 +444,7 @@ pub fn dominates(in dom: Dom, in rank: ChunkSeq[u64], a: u32, b: u32) -> bool {
         if x == a {
             return true;
         }
-        if g64(in rank.as_slice(), w(x)) <= ra {
+        if rank_of(in rank, x) <= ra {
             return false;
         }
         x = u32_at(in dom.idom, w(x));
@@ -453,13 +459,7 @@ pub fn pred_block(in f: Func, in cfg: Cfg, k: u64) -> u32 {
 // `LoopAnalysis::compute`: headers in reverse postorder (a block that
 // dominates one of its predecessors), then each loop's blocks found
 // backwards from its back edges, the last loop first.
-pub fn loops_of_into(
-    in f: Func,
-    in cfg: Cfg,
-    in dom: Dom,
-    in rank: ChunkSeq[u64],
-    inout l: Loops,
-) {
+pub fn loops_of_into(in f: Func, in cfg: Cfg, in dom: Dom, in rank: RowSlots, inout l: Loops) {
     l.header.clear();
     l.parent.clear();
     l.innermost.clear();
@@ -528,7 +528,7 @@ pub fn loops_of_into(
     }
 }
 
-pub fn loops_of(in f: Func, in cfg: Cfg, in dom: Dom, in rank: ChunkSeq[u64]) -> Loops {
+pub fn loops_of(in f: Func, in cfg: Cfg, in dom: Dom, in rank: RowSlots) -> Loops {
     let mut l = loops_empty();
     loops_of_into(in f, in cfg, in dom, in rank, inout l);
     l
@@ -694,7 +694,7 @@ fn is_hoist_pure(op: u64) -> bool {
 // One loop being hoisted out of: the analyses, the loop and its preheader.
 struct Hoist {
     dom: Dom,
-    rank: ChunkSeq[u64],
+    rank: RowSlots,
     loops: Loops,
 }
 
@@ -845,7 +845,7 @@ pub fn hoist_loop_invariants_with(inout f: Func, inout cw: CycleWork) {
     cycle_cfg_dom(in f, inout cw);
     let mut dom = dom_empty();
     swap(inout dom, inout cw.dom);
-    let mut rank = ChunkSeq::new[u64]();
+    let mut rank = empty_slots(0);
     swap(inout rank, inout cw.rank);
     ranks_into(in f, in dom, inout rank);
     let mut loops = loops_empty();

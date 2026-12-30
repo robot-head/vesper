@@ -2,6 +2,7 @@
 // remove_dead and sink_slot_inits.
 
 use @vesper-std/sugar::guard;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, resize_slots, set_slot, slot_row};
 use @vesper/clif::{Func, inc, n32, u32_at, w};
 use @vesper/clif::codes::{
     F_BRANCH,
@@ -26,6 +27,7 @@ use @vesper/clif::codes::{
     OP_ULOAD32,
     OP_ULOAD8,
 };
+use self::loops::rank_of;
 use super::branches::{
     CycleWork,
     constant,
@@ -49,8 +51,6 @@ const INIT_CONST_DEPTH: u64 = 0;
 // A store's stored value and address arguments.
 const STORE_VALUE_ARG: u64 = 0;
 const STORE_ADDR_ARG: u64 = 1;
-// "No rank": a block not reachable from the entry.
-const NO_RANK: u64 = 18446744073709551615;
 
 fn g32(in s: Slice[u32], i: u64) -> u32 {
     match s.try_get(i) {
@@ -125,7 +125,7 @@ pub struct CleanupWork {
     use_slot: ChunkSeq[u32],
     use_block: ChunkSeq[u32],
     seen: ChunkSeq[u32],
-    rank: ChunkSeq[u64],
+    rank: RowSlots,
     cycle_seen: ChunkSeq[u8],
     cycle_work: ChunkSeq[u32],
 }
@@ -144,7 +144,7 @@ pub fn cleanup_work_new() -> CleanupWork {
         use_slot: ChunkSeq::new[u32](),
         use_block: ChunkSeq::new[u32](),
         seen: ChunkSeq::new[u32](),
-        rank: ChunkSeq::new[u64](),
+        rank: empty_slots(0),
         cycle_seen: ChunkSeq::new[u8](),
         cycle_work: ChunkSeq::new[u32](),
     }
@@ -598,12 +598,12 @@ pub fn sink_slot_inits_with(
     }
     cycle_cfg_dom(in f, inout cyc);
     let nb = f.nblocks();
-    cw.rank.clear();
-    cw.rank.resize(nb, NO_RANK);
+    resize_slots(inout cw.rank, 0);
+    resize_slots(inout cw.rank, nb);
     let np = cyc.dom.post.len();
     for k in 0..np {
         let b = u32_at(in cyc.dom.post, k);
-        let ok = cw.rank.try_set(w(b), (np -% 1) -% k);
+        set_slot(inout cw.rank, w(b), (np -% 1) -% k);
     }
     for s in 0..ns {
         let slot = n32(s);
@@ -626,7 +626,7 @@ pub fn sink_slot_inits_with(
                 continue;
             }
             let b = u32_at(in cw.use_block, k);
-            if g64(in cw.rank.as_slice(), w(b)) == NO_RANK {
+            if slot_row(in cw.rank, w(b)) == Option::None {
                 reachable = false;
                 break;
             }
@@ -657,14 +657,15 @@ pub fn sink_slot_inits_with(
 }
 
 // The nearest common dominator of two reachable blocks.
-pub fn common(in dom: super::branches::Dom, in rank: ChunkSeq[u64], a0: u32, b0: u32) -> u32 {
+pub fn common(in dom: super::branches::Dom, in rank: RowSlots, a0: u32, b0: u32) -> u32 {
     let mut a = a0;
     let mut b = b0;
     loop {
         if a == b {
             return a;
         }
-        if g64(in rank.as_slice(), w(a)) > g64(in rank.as_slice(), w(b)) {
+        // Both walk up from reachable blocks, so both have a rank.
+        if rank_of(in rank, a) > rank_of(in rank, b) {
             a = g32(in dom.idom.as_slice(), w(a));
         } else {
             b = g32(in dom.idom.as_slice(), w(b));

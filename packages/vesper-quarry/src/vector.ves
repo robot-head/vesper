@@ -38,7 +38,6 @@ use self::util::{
     new_d,
     new_q,
     node,
-    none,
     null_val,
     order,
     put,
@@ -49,8 +48,7 @@ use self::util::{
 use self::values::{
     bind_val,
     compare_vals,
-    dtab,
-    find_data,
+    data_of,
     size_value,
     size_vec,
     tick,
@@ -64,6 +62,8 @@ const ALL_ONES: u64 = 0xffffffffffffffff;
 const F64_EXP_BITS: u64 = 0x7ff0000000000000;
 const F64_MANT_BITS: u64 = 0x000fffffffffffff;
 const TY_BOOL: u64 = 3;
+// The `extra` word of `vexecute` that loads all of `prog`, not a prefix.
+const WHOLE_PROGRAM_WORD: u64 = 18446744073709551615;
 // Three-valued truth, ordered so that AND is the minimum, OR the maximum
 // and NOT is `T_TRUE - t`.
 const T_FALSE: u8 = 0;
@@ -127,27 +127,36 @@ fn new_v() -> V {
 }
 
 fn new_rel(mask: u64) -> Rel {
-    Rel { t: ChunkSeq::new[u64](), n: 0, mask }
+    Rel { t: ChunkSeq::new[Option[u64]](), n: 0, mask }
 }
 
 fn new_g() -> G {
     G {
-        gid: ChunkSeq::new[u64](),
+        gid: ChunkSeq::new[Option[u64]](),
         rep: ChunkSeq::new[u64](),
         count: ChunkSeq::new[u64](),
         start: ChunkSeq::new[u64](),
         members: ChunkSeq::new[u64](),
-        table: ChunkSeq::new[u64](),
+        table: ChunkSeq::new[Option[u64]](),
         size: 0,
     }
 }
 
 fn scalar(v: Val) -> Opd {
-    Opd { k: 0, v, s: 0, ty: if v.t == 0 { none() } else { v.t -% 1 } }
+    Opd {
+        k: 0,
+        v,
+        s: 0,
+        ty: if v.t == 0 {
+            Option::None
+        } else {
+            Option::Some(v.t -% 1)
+        },
+    }
 }
 
 fn tri_opd(off: u64) -> Opd {
-    Opd { k: 2, v: null_val(), s: off, ty: TY_BOOL }
+    Opd { k: 2, v: null_val(), s: off, ty: Option::Some(TY_BOOL) }
 }
 
 fn tri_of(b: bool) -> u8 {
@@ -162,27 +171,40 @@ fn tri_val(t: u8) -> Val {
     }
 }
 
+// Whether `o` has the data type `ty`; a NULL scalar has none.
+fn of_type(o: Opd, ty: u64) -> bool {
+    match o.ty {
+        Option::Some(x) => x == ty,
+        Option::None => false,
+    }
+}
+
+// The entry `i` of a column of optional rows, tuples or groups.
+fn entry(in s: ChunkSeq[Option[u64]], i: u64) -> Option[u64] {
+    s.try_get(i).unwrap_or(Option::None)
+}
+
 // ---------------------------------------------------------------------
 // Cells.
 
-// The input position of the value of slot `s` in tuple `ti` of `t`, or
-// none for NULL.
-fn cell_at(in v: V, in t: ChunkSeq[u64], ti: u64, s: u64) -> u64 {
-    let addr = cw(in t, (ti *% v.nb) +% cw(in v.sbind, s));
-    if addr == none() {
-        return none();
+// The input position of the value of slot `s` in tuple `ti` of `t`; none
+// for NULL.
+fn cell_at(in v: V, in t: ChunkSeq[Option[u64]], ti: u64, s: u64) -> Option[u64] {
+    match entry(in t, (ti *% v.nb) +% cw(in v.sbind, s)) {
+        Option::Some(addr) => Option::Some(inc(addr) +% (cw(in v.scol, s) *% 3)),
+        Option::None => Option::None,
     }
-    (inc(addr) +% (cw(in v.scol, s) *% 3))
 }
 
-fn val_in(in prog: Slice[u64], at: u64) -> Val {
-    if at == none() {
-        return null_val();
+fn val_in(in prog: Slice[u64], at: Option[u64]) -> Val {
+    match at {
+        Option::Some(at) =>
+            Val { t: sw(in prog, at), a: sw(in prog, inc(at)), b: sw(in prog, at +% 2) },
+        Option::None => null_val(),
     }
-    Val { t: sw(in prog, at), a: sw(in prog, inc(at)), b: sw(in prog, at +% 2) }
 }
 
-fn cell(in v: V, in prog: Slice[u64], in t: ChunkSeq[u64], ti: u64, s: u64) -> Val {
+fn cell(in v: V, in prog: Slice[u64], in t: ChunkSeq[Option[u64]], ti: u64, s: u64) -> Val {
     val_in(in prog, cell_at(in v, in t, ti, s))
 }
 
@@ -207,13 +229,13 @@ fn opd_tri(in v: V, in prog: Slice[u64], in r: Rel, ti0: u64, o: Opd, i: u64) ->
 }
 
 // `cell_bytes` summed over the slots of the bindings in `mask` for tuple
-// `ti` of `t` (none: a NULL-extended tuple, every cell NULL).
+// `ti` of `t` (no tuple: a NULL-extended one, every cell NULL).
 fn tuple_bytes(
     in v: V,
     in q: Q,
     in prog: Slice[u64],
-    in t: ChunkSeq[u64],
-    ti: u64,
+    in t: ChunkSeq[Option[u64]],
+    ti: Option[u64],
     mask: u64,
 ) -> u64 {
     let mut bytes: u64 = 0;
@@ -222,9 +244,8 @@ fn tuple_bytes(
         let b = cw(in v.sbind, s);
         if (mask & bit(b)) != 0 {
             bytes = bytes +% sv;
-            if ti != none() {
-                let at = cell_at(in v, in t, ti, s);
-                if at != none() {
+            if let Option::Some(ti) = ti {
+                if let Option::Some(at) = cell_at(in v, in t, ti, s) {
                     // Only text and bytes carry a nonzero `b` (their length).
                     bytes = bytes +% sw(in prog, at +% 2);
                 }
@@ -294,16 +315,16 @@ fn is_nan(bits: u64) -> bool {
     (bits & F64_EXP_BITS) == F64_EXP_BITS && (bits & F64_MANT_BITS) != 0
 }
 
-// `scalar_order` of two non-null values: 0 less, 1 equal, 2 greater, or
-// none after a failure.
+// `scalar_order` of two non-null values: 0 less, 1 equal, 2 greater. The
+// order is not read after a failure.
 fn scalar_order(inout q: Q, x: Val, y: Val) -> u64 {
     if x.t != y.t {
         fail(inout q, 5, "comparison mismatch");
-        return none();
+        return 0;
     }
     if x.t == 3 && (is_nan(x.a) || is_nan(y.a)) {
         fail(inout q, 8, "non-finite float");
-        return none();
+        return 0;
     }
     compare_vals(in q, x, y)
 }
@@ -313,7 +334,7 @@ fn as_bool(inout q.{err, msg}: Q, o: Opd) -> Opd {
     if o.k == 0 && o.v.t == 0 {
         return o;
     }
-    if o.ty != TY_BOOL {
+    if !of_type(o, TY_BOOL) {
         fail(inout q, 5, "non-boolean checked predicate");
     }
     o
@@ -348,15 +369,16 @@ fn to_tri(
     let nb = v.nb;
     let mut ti = (ti0 *% nb) +% bnd;
     for i in 0..n {
-        let addr = cw(in r.t, ti);
+        let addr = entry(in r.t, ti);
         ti = ti +% nb;
-        let t = if addr == none() {
-            T_NULL
-        } else {
-            let at = inc(addr) +% col;
-            let null = is_zero(sw(in prog, at));
-            // A boolean cell holds 0 or 1.
-            wrapping_u8(null | ((sw(in prog, inc(at)) & (null ^ 1)) *% 2))
+        let t = match addr {
+            Option::None => T_NULL,
+            Option::Some(addr) => {
+                let at = inc(addr) +% col;
+                let null = is_zero(sw(in prog, at));
+                // A boolean cell holds 0 or 1.
+                wrapping_u8(null | ((sw(in prog, inc(at)) & (null ^ 1)) *% 2))
+            },
         };
         v.tri.push(t);
     }
@@ -383,7 +405,7 @@ pub fn eval(
             fail(inout q, 10, "column of another binding");
             return scalar(null_val());
         }
-        Opd { k: 1, v: null_val(), s: slot, ty: cw(in v.sty, slot) }
+        Opd { k: 1, v: null_val(), s: slot, ty: Option::Some(cw(in v.sty, slot)) }
     } else if tag == 1 {
         scalar(bind_val(in ds, in q, ex(in q, p +% 3), ex(in q, p +% 4)))
     } else if tag == 2 {
@@ -452,8 +474,10 @@ pub fn eval(
             let is_null = if x.k == 2 {
                 cb(in v.tri, x.s +% i) == T_NULL
             } else {
-                cell_at(in v, in r.t, ti0 +% i, x.s) == none()
-                    || sw(in prog, cell_at(in v, in r.t, ti0 +% i, x.s)) == 0
+                match cell_at(in v, in r.t, ti0 +% i, x.s) {
+                    Option::Some(at) => sw(in prog, at) == 0,
+                    Option::None => true,
+                }
             };
             v.tri.push(tri_of(is_null != negated));
         }
@@ -515,7 +539,7 @@ fn compare(
         return scalar(null_val());
     }
     let ty = tw -% 1;
-    if a.ty != ty || b.ty != ty {
+    if !of_type(a, ty) || !of_type(b, ty) {
         fail(inout q, 5, "comparison mismatch");
         return scalar(null_val());
     }
@@ -533,17 +557,18 @@ fn compare(
         let ty_tag = b.v.t;
         let mut ti = (ti0 *% nb) +% bnd;
         for i in 0..n {
-            let addr = cw(in r.t, ti);
+            let addr = entry(in r.t, ti);
             ti = ti +% nb;
-            let t = if addr == none() {
-                T_NULL
-            } else {
-                let at = inc(addr) +% col;
-                let null = is_zero(sw(in prog, at));
-                let x = key_of(ty_tag, sw(in prog, inc(at)));
-                let holds = (c0 +% (cl *% lt_bit(x, y))) +% (cg *% lt_bit(y, x));
-                // NULL 1, else false 0 / true 2.
-                wrapping_u8(null | ((holds & (null ^ 1)) *% 2))
+            let t = match addr {
+                Option::None => T_NULL,
+                Option::Some(addr) => {
+                    let at = inc(addr) +% col;
+                    let null = is_zero(sw(in prog, at));
+                    let x = key_of(ty_tag, sw(in prog, inc(at)));
+                    let holds = (c0 +% (cl *% lt_bit(x, y))) +% (cg *% lt_bit(y, x));
+                    // NULL 1, else false 0 / true 2.
+                    wrapping_u8(null | ((holds & (null ^ 1)) *% 2))
+                },
             };
             v.tri.push(t);
         }
@@ -556,24 +581,25 @@ fn compare(
         let nb = v.nb;
         let mut ti = (ti0 *% nb) +% bnd;
         for i in 0..n {
-            let addr = cw(in r.t, ti);
+            let addr = entry(in r.t, ti);
             ti = ti +% nb;
-            let t = if addr == none() {
-                T_NULL
-            } else {
-                let at = inc(addr) +% col;
-                if sw(in prog, at) == 0 {
-                    T_NULL
-                } else {
-                    let o = order(
-                        in q.pool,
-                        sw(in prog, inc(at)),
-                        sw(in prog, at +% 2),
-                        b.v.a,
-                        b.v.b,
-                    );
-                    tri_of(holds_cmp(op, o))
-                }
+            let t = match addr {
+                Option::None => T_NULL,
+                Option::Some(addr) => {
+                    let at = inc(addr) +% col;
+                    if sw(in prog, at) == 0 {
+                        T_NULL
+                    } else {
+                        let o = order(
+                            in q.pool,
+                            sw(in prog, inc(at)),
+                            sw(in prog, at +% 2),
+                            b.v.a,
+                            b.v.b,
+                        );
+                        tri_of(holds_cmp(op, o))
+                    }
+                },
             };
             v.tri.push(t);
         }
@@ -820,8 +846,8 @@ fn acc_finish(inout q.{err, msg, words}: Q, a: Acc) {
                 }
                 r#out = Val { t: 1, a: a.lo, b: 0 };
             } else {
-                let fits = (a.hi == 0 && (a.lo >> 63) == 0)
-                    || (a.hi == ALL_ONES && (a.lo >> 63) == 1);
+                // The high word must be the sign extension of the low word.
+                let fits = a.hi == 0 -% (a.lo >> 63);
                 if !fits {
                     fail(inout q, 9, "SUM overflow");
                     return;
@@ -897,9 +923,9 @@ fn acc_column(
         // (+0.0 to a float sum that is never -0.0).
         let signed: u64 = if a.unsigned { 0 } else { 1 };
         for i in 0..n {
-            let addr = cw(in r.t, ti);
+            let addr = entry(in r.t, ti);
             ti = ti +% nb;
-            if addr != none() {
+            if let Option::Some(addr) = addr {
                 let at = inc(addr) +% col;
                 let live = widen_u64(cb(in v.sel, i)) & (is_zero(sw(in prog, at)) ^ 1);
                 let m = 0 -% live;
@@ -928,9 +954,12 @@ fn acc_column(
         return r#out;
     }
     for i in 0..n {
-        let addr = cw(in r.t, ti);
+        let addr = entry(in r.t, ti);
         ti = ti +% nb;
-        if cb(in v.sel, i) == 1 && addr != none() {
+        if cb(in v.sel, i) != 1 {
+            continue;
+        }
+        if let Option::Some(addr) = addr {
             let at = inc(addr) +% col;
             let tag = sw(in prog, at);
             if tag != 0 {
@@ -1003,9 +1032,9 @@ fn agg_batch(
                 if o.v.t != 0 {
                     a.n = a.n +% nsel;
                 }
-            } else if a.kind == 1 && o.k != 0 && o.ty != 0 && o.ty != 1 {
+            } else if a.kind == 1 && o.k != 0 && !of_type(o, 0) && !of_type(o, 1) {
                 fail(inout q, 5, "SUM input");
-            } else if a.kind == 2 && o.k != 0 && o.ty != 2 {
+            } else if a.kind == 2 && o.k != 0 && !of_type(o, 2) {
                 fail(inout q, 5, "SUM input");
             } else if o.k == 1 {
                 a = acc_column(in v, in q, in prog, in r, ti0, n, o.s, a);
@@ -1157,11 +1186,8 @@ fn predicates(in q: Q, n: u64) -> ChunkSeq[u64] {
     let mut preds = ChunkSeq::new[u64]();
     if x.kind == 0 {
         let mut l = x.f;
-        loop {
-            if l == none() {
-                break;
-            }
-            let k = link(in q, l);
+        while let Option::Some(at) = l {
+            let k = link(in q, at);
             preds.push(k.expr);
             l = k.next;
         }
@@ -1186,16 +1212,16 @@ fn flatten(in q: Q, n: u64) -> (u64, ChunkSeq[u64]) {
 // The rows of a data table as a relation of one binding.
 fn scan_rel(in v: V, in q: Q, in ds: D, in prog: Slice[u64], n: u64) -> Rel {
     let x = node(in q, n);
-    let t = dtab(in ds, in q, find_data(in ds, in q, x.a, x.b));
+    let t = data_of(in ds, in q, x.a, x.b);
     let mut r = new_rel(bit(x.c));
     let nb = v.nb;
     let mut at = t.start;
     for row in 0..t.n {
         for b in 0..nb {
             if b == x.c {
-                r.t.push(at);
+                r.t.push(Option::Some(at));
             } else {
-                r.t.push(none());
+                r.t.push(Option::None);
             }
         }
         at = inc(at) +% (sw(in prog, at) *% 3);
@@ -1323,7 +1349,7 @@ fn key_hash(
     in v: V,
     in q: Q,
     in prog: Slice[u64],
-    in t: ChunkSeq[u64],
+    in t: ChunkSeq[Option[u64]],
     in idx: ChunkSeq[u64],
     in slots: ChunkSeq[u64],
 ) -> (bool, u64) {
@@ -1350,10 +1376,10 @@ fn key_eq(
     in v: V,
     in q: Q,
     in prog: Slice[u64],
-    in ta: ChunkSeq[u64],
+    in ta: ChunkSeq[Option[u64]],
     in ia: ChunkSeq[u64],
     in sa: ChunkSeq[u64],
-    in tb: ChunkSeq[u64],
+    in tb: ChunkSeq[Option[u64]],
     in ib: ChunkSeq[u64],
     in sb: ChunkSeq[u64],
 ) -> bool {
@@ -1395,7 +1421,7 @@ fn groups(
     in v: V,
     in q: Q,
     in prog: Slice[u64],
-    in t: ChunkSeq[u64],
+    in t: ChunkSeq[Option[u64]],
     base: u64,
     n: u64,
     in slots: ChunkSeq[u64],
@@ -1409,7 +1435,7 @@ fn groups(
         size = size *% 2;
     }
     g.size = size;
-    g.table.resize(size, none());
+    g.table.resize(size, Option::None);
     let mut buckets = GroupIndex {
         ia: ChunkSeq::new[u64](),
         ib: ChunkSeq::new[u64](),
@@ -1420,19 +1446,21 @@ fn groups(
         fill_idx(inout buckets.ia, ns, base +% j);
         let (null, h) = key_hash(in v, in q, in prog, in t, in buckets.ia, in slots);
         if null {
-            g.gid.push(none());
+            g.gid.push(Option::None);
         } else {
             let mut at = h & (size -% 1);
             loop {
-                let e = cw(in g.table, at);
-                if e == none() {
-                    let id = g.rep.len();
-                    g.table.try_set(at, id);
-                    g.rep.push(j);
-                    g.count.push(1);
-                    g.gid.push(id);
-                    break;
-                }
+                let e = match entry(in g.table, at) {
+                    Option::Some(e) => e,
+                    Option::None => {
+                        let id = g.rep.len();
+                        g.table.try_set(at, Option::Some(id));
+                        g.rep.push(j);
+                        g.count.push(1);
+                        g.gid.push(Option::Some(id));
+                        break;
+                    },
+                };
                 fill_idx(inout buckets.ib, ns, base +% cw(in g.rep, e));
                 if key_eq(
                     in v,
@@ -1446,7 +1474,7 @@ fn groups(
                     in slots,
                 ) {
                     g.count.try_set(e, inc(cw(in g.count, e)));
-                    g.gid.push(e);
+                    g.gid.push(Option::Some(e));
                     break;
                 }
                 at = inc(at) & (size -% 1);
@@ -1461,8 +1489,7 @@ fn groups(
     }
     g.members.resize(s, 0);
     for j in 0..n {
-        let e = cw(in g.gid, j);
-        if e != none() {
+        if let Option::Some(e) = entry(in g.gid, j) {
             let c = cw(in buckets.cursor, e);
             g.members.try_set(c, j);
             buckets.cursor.try_set(e, inc(c));
@@ -1471,66 +1498,80 @@ fn groups(
     g
 }
 
-// The group of the key parts (`idx`, `slots`) of `t`, or none.
+// The group of the key parts (`idx`, `slots`) of `t`.
 fn lookup(
     in v: V,
     in q: Q,
     in prog: Slice[u64],
     in g: G,
-    in gt: ChunkSeq[u64],
+    in gt: ChunkSeq[Option[u64]],
     gbase: u64,
     in gslots: ChunkSeq[u64],
-    in t: ChunkSeq[u64],
+    in t: ChunkSeq[Option[u64]],
     in idx: ChunkSeq[u64],
     in slots: ChunkSeq[u64],
     inout scratch: ChunkSeq[u64],
-) -> u64 {
+) -> Option[u64] {
     let (null, h) = key_hash(in v, in q, in prog, in t, in idx, in slots);
     if null {
-        return none();
+        return Option::None;
     }
     let ns = gslots.len();
     let mut at = h & (g.size -% 1);
     loop {
-        let e = cw(in g.table, at);
-        if e == none() {
-            return none();
-        }
+        let e = match entry(in g.table, at) {
+            Option::Some(e) => e,
+            Option::None => {
+                return Option::None;
+            },
+        };
         fill_idx(inout scratch, ns, gbase +% cw(in g.rep, e));
         if key_eq(in v, in q, in prog, in t, in idx, in slots, in gt, in scratch, in gslots) {
-            return e;
+            return Option::Some(e);
         }
         at = inc(at) & (g.size -% 1);
     }
 }
 
-// Append tuple `ti` of `src` to `dst`, or an all-none tuple for none.
-fn push_tuple(in v: V, inout dst: ChunkSeq[u64], in src: ChunkSeq[u64], ti: u64) {
+// Append tuple `ti` of `src` to `dst`, or a tuple with nothing bound for
+// no tuple.
+fn push_tuple(
+    in v: V,
+    inout dst: ChunkSeq[Option[u64]],
+    in src: ChunkSeq[Option[u64]],
+    ti: Option[u64],
+) {
     let nb = v.nb;
-    if ti == none() {
-        for b in 0..nb {
-            dst.push(none());
-        }
-        return;
-    }
-    let base = ti *% nb;
-    for b in 0..nb {
-        dst.push(cw(in src, base +% b));
+    match ti {
+        Option::Some(ti) => {
+            let base = ti *% nb;
+            for b in 0..nb {
+                dst.push(entry(in src, base +% b));
+            }
+        },
+        Option::None => {
+            for b in 0..nb {
+                dst.push(Option::None);
+            }
+        },
     }
 }
 
 // Overlay the bound entries of tuple `ti` of `src` onto tuple `di` of
 // `dst`.
-fn merge_tuple(in v: V, inout dst: ChunkSeq[u64], di: u64, in src: ChunkSeq[u64], ti: u64) {
-    if ti == none() {
-        return;
-    }
+fn merge_tuple(
+    in v: V,
+    inout dst: ChunkSeq[Option[u64]],
+    di: u64,
+    in src: ChunkSeq[Option[u64]],
+    ti: u64,
+) {
     let nb = v.nb;
     let base = ti *% nb;
     let dbase = di *% nb;
     for b in 0..nb {
-        let x = cw(in src, base +% b);
-        if x != none() {
+        let x = entry(in src, base +% b);
+        if x.is_some() {
             dst.try_set(dbase +% b, x);
         }
     }
@@ -1618,12 +1659,12 @@ fn filter(
         for i in 0..n {
             if cb(in v.sel, i) == 1 {
                 let ti = start +% i;
-                let cells = tuple_bytes(in v, in q, in prog, in r.t, ti, r.mask);
+                let cells = tuple_bytes(in v, in q, in prog, in r.t, Option::Some(ti), r.mask);
                 materialize(inout v, inout q, 1, cells);
                 if q.err != 0 {
                     return r#out;
                 }
-                push_tuple(in v, inout r#out.t, in r.t, ti);
+                push_tuple(in v, inout r#out.t, in r.t, Option::Some(ti));
                 r#out.n = inc(r#out.n);
             }
         }
@@ -1649,15 +1690,17 @@ fn pair_batch(
     let n = li.len();
     let mut bytes = n *% size_vec(in q);
     for c in 0..n {
-        bytes = bytes +% tuple_bytes(in v, in q, in prog, in l.t, cw(in li, c), l.mask);
-        bytes = bytes +% tuple_bytes(in v, in q, in prog, in r.t, cw(in ri, c), r.mask);
+        let lt = Option::Some(cw(in li, c));
+        let rt = Option::Some(cw(in ri, c));
+        bytes = bytes +% tuple_bytes(in v, in q, in prog, in l.t, lt, l.mask);
+        bytes = bytes +% tuple_bytes(in v, in q, in prog, in r.t, rt, r.mask);
     }
     let mut r#out = new_rel(l.mask | r.mask);
     if !bound(inout q, bytes, 11, "intermediate byte limit of a candidate-pair batch") {
         return r#out;
     }
     for c in 0..n {
-        push_tuple(in v, inout r#out.t, in l.t, cw(in li, c));
+        push_tuple(in v, inout r#out.t, in l.t, Option::Some(cw(in li, c)));
         merge_tuple(in v, inout r#out.t, c, in r.t, cw(in ri, c));
     }
     r#out.n = n;
@@ -1679,8 +1722,9 @@ struct JoinKeys {
 }
 
 struct JoinRows {
-    out_l: ChunkSeq[u64],
-    out_r: ChunkSeq[u64],
+    // The tuples of each output row; no tuple on the NULL-extended side.
+    out_l: ChunkSeq[Option[u64]],
+    out_r: ChunkSeq[Option[u64]],
     right_hit: ChunkSeq[bool],
     left_hit: ChunkSeq[bool],
     cand_l: ChunkSeq[u64],
@@ -1750,8 +1794,8 @@ fn join(
     let outer_left = kind == 1 || kind == 3;
     let batch = v.batch;
     let mut rows = JoinRows {
-        out_l: ChunkSeq::new[u64](),
-        out_r: ChunkSeq::new[u64](),
+        out_l: ChunkSeq::new[Option[u64]](),
+        out_r: ChunkSeq::new[Option[u64]](),
         right_hit: ChunkSeq::new[bool](),
         left_hit: ChunkSeq::new[bool](),
         cand_l: ChunkSeq::with_capacity[u64](batch),
@@ -1794,12 +1838,15 @@ fn join(
                         in keys.lkeys,
                         inout rows.scratch,
                     );
-                    if e == none() {
-                        cur = 0;
-                        cur_n = 0;
-                    } else {
-                        cur = cw(in g.start, e);
-                        cur_n = cw(in g.count, e);
+                    match e {
+                        Option::Some(e) => {
+                            cur = cw(in g.start, e);
+                            cur_n = cw(in g.count, e);
+                        },
+                        Option::None => {
+                            cur = 0;
+                            cur_n = 0;
+                        },
                     }
                     tick(inout q, cur_n);
                     produced(inout v, inout q, cur_n);
@@ -1863,14 +1910,14 @@ fn join(
                     break;
                 }
                 if outer_left && !bget(in rows.left_hit.as_slice(), closed) {
-                    rows.out_l.push(closed);
-                    rows.out_r.push(none());
+                    rows.out_l.push(Option::Some(closed));
+                    rows.out_r.push(Option::None);
                 }
                 closed = inc(closed);
             }
             if cb(in v.sel, c) == 1 {
-                rows.out_l.push(li);
-                rows.out_r.push(rj);
+                rows.out_l.push(Option::Some(li));
+                rows.out_r.push(Option::Some(rj));
                 rows.left_hit.try_set(li, true);
                 rows.right_hit.try_set(rj, true);
             }
@@ -1881,16 +1928,16 @@ fn join(
             break;
         }
         if outer_left && !bget(in rows.left_hit.as_slice(), closed) {
-            rows.out_l.push(closed);
-            rows.out_r.push(none());
+            rows.out_l.push(Option::Some(closed));
+            rows.out_r.push(Option::None);
         }
         closed = inc(closed);
     }
     if kind == 2 || kind == 3 {
         for j in 0..r.n {
             if !bget(in rows.right_hit.as_slice(), j) {
-                rows.out_l.push(none());
-                rows.out_r.push(j);
+                rows.out_l.push(Option::None);
+                rows.out_r.push(Option::Some(j));
             }
         }
     }
@@ -1902,29 +1949,33 @@ fn join(
     }
     let mut cells: u64 = 0;
     for c in 0..m {
-        cells = cells +% tuple_bytes(in v, in q, in prog, in l.t, cw(in rows.out_l, c), l.mask);
-        cells = cells +% tuple_bytes(in v, in q, in prog, in r.t, cw(in rows.out_r, c), r.mask);
+        let lt = entry(in rows.out_l, c);
+        let rt = entry(in rows.out_r, c);
+        cells = cells +% tuple_bytes(in v, in q, in prog, in l.t, lt, l.mask);
+        cells = cells +% tuple_bytes(in v, in q, in prog, in r.t, rt, r.mask);
     }
     materialize(inout v, inout q, m, cells);
     if q.err != 0 {
         return r#out;
     }
     for c in 0..m {
-        push_tuple(in v, inout r#out.t, in l.t, cw(in rows.out_l, c));
-        merge_tuple(in v, inout r#out.t, c, in r.t, cw(in rows.out_r, c));
+        push_tuple(in v, inout r#out.t, in l.t, entry(in rows.out_l, c));
+        if let Option::Some(rt) = entry(in rows.out_r, c) {
+            merge_tuple(in v, inout r#out.t, c, in r.t, rt);
+        }
     }
     r#out.n = m;
     r#out
 }
 
-// The leaf whose bindings include binding b, or none.
-fn leaf_of(in lmask: ChunkSeq[u64], b: u64) -> u64 {
+// The leaf whose bindings include binding b.
+fn leaf_of(in lmask: ChunkSeq[u64], b: u64) -> Option[u64] {
     for i in 0..lmask.len() {
         if (cw(in lmask, i) & bit(b)) != 0 {
-            return i;
+            return Option::Some(i);
         }
     }
-    none()
+    Option::None
 }
 
 // `Run::join_order`: the greedy order of an inner chain (leaf positions).
@@ -1932,7 +1983,7 @@ fn join_order(
     in v: V,
     inout q: Q,
     in prog: Slice[u64],
-    in all: ChunkSeq[u64],
+    in all: ChunkSeq[Option[u64]],
     in lbase: ChunkSeq[u64],
     in ln: ChunkSeq[u64],
     in lmask: ChunkSeq[u64],
@@ -1964,9 +2015,8 @@ fn join_order(
                 for e in 0..on.len() {
                     let (eq, sa, ba, sb, bb) = column_equality(in q, cw(in on, e));
                     if eq {
-                        let la = leaf_of(in lmask, ba);
-                        let lb = leaf_of(in lmask, bb);
-                        if la != none() && lb != none() {
+                        let ends = (leaf_of(in lmask, ba), leaf_of(in lmask, bb));
+                        if let (Option::Some(la), Option::Some(lb)) = ends {
                             if (in_order & bit(la)) != 0 && lb == c {
                                 kslots.push(sb);
                             } else if (in_order & bit(lb)) != 0 && la == c {
@@ -2088,7 +2138,7 @@ fn sort_tuples(in t: ChunkSeq[u64], m: u64, inout idx: ChunkSeq[u64]) {
 // The chain-tuple batch of `keep`: each candidate's member leaves merged.
 fn chain_batch(
     in v: V,
-    in all: ChunkSeq[u64],
+    in all: ChunkSeq[Option[u64]],
     in lbase: ChunkSeq[u64],
     members: u64,
     m: u64,
@@ -2098,7 +2148,7 @@ fn chain_batch(
 ) -> Rel {
     let mut r#out = new_rel(mask);
     for c in 0..n {
-        push_tuple(in v, inout r#out.t, in all, none());
+        push_tuple(in v, inout r#out.t, in all, Option::None);
         for leaf in 0..m {
             if (members & bit(leaf)) != 0 {
                 let j = cw(in cand, (c *% m) +% leaf);
@@ -2117,7 +2167,7 @@ fn keep(
     inout q: Q,
     in ds: D,
     in prog: Slice[u64],
-    in all: ChunkSeq[u64],
+    in all: ChunkSeq[Option[u64]],
     in lbase: ChunkSeq[u64],
     in lmask: ChunkSeq[u64],
     members: u64,
@@ -2147,7 +2197,14 @@ fn keep(
             for c in 0..n {
                 let j = cw(in cand, (c *% m) +% leaf);
                 bytes = bytes
-                    +% tuple_bytes(in v, in q, in prog, in all, cw(in lbase, leaf) +% j, lm);
+                    +% tuple_bytes(
+                        in v,
+                        in q,
+                        in prog,
+                        in all,
+                        Option::Some(cw(in lbase, leaf) +% j),
+                        lm,
+                    );
             }
         }
     }
@@ -2174,7 +2231,7 @@ fn keep(
 }
 
 struct JoinInputs {
-    all: ChunkSeq[u64],
+    all: ChunkSeq[Option[u64]],
     lbase: ChunkSeq[u64],
     ln: ChunkSeq[u64],
     lmask: ChunkSeq[u64],
@@ -2207,7 +2264,7 @@ fn inner_chain(
     let nb = v.nb;
     // Every input materialized, one after the other in `all`.
     let mut inputs = JoinInputs {
-        all: ChunkSeq::new[u64](),
+        all: ChunkSeq::new[Option[u64]](),
         lbase: ChunkSeq::new[u64](),
         ln: ChunkSeq::new[u64](),
         lmask: ChunkSeq::new[u64](),
@@ -2222,7 +2279,7 @@ fn inner_chain(
         inputs.ln.push(r.n);
         inputs.lmask.push(bindings(in q, cw(in leaves, i)));
         for k in 0..r.t.len() {
-            inputs.all.push(cw(in r.t, k));
+            inputs.all.push(entry(in r.t, k));
         }
     }
     let mut stage = JoinStep {
@@ -2284,9 +2341,8 @@ fn inner_chain(
                 if !bget(in applied.as_slice(), e) {
                     let (eq, sa, ba, sb, bb) = column_equality(in q, cw(in on, e));
                     if eq {
-                        let la = leaf_of(in inputs.lmask, ba);
-                        let lb = leaf_of(in inputs.lmask, bb);
-                        if la != none() && lb != none() {
+                        let ends = (leaf_of(in inputs.lmask, ba), leaf_of(in inputs.lmask, bb));
+                        if let (Option::Some(la), Option::Some(lb)) = ends {
                             if (joined & bit(la)) != 0 && lb == c {
                                 stage.kleaf.push(la);
                                 stage.kslot.push(sa);
@@ -2355,11 +2411,14 @@ fn inner_chain(
                     inout stage.scratch,
                 );
                 grouped = true;
-                if e == none() {
-                    js_n = 0;
-                } else {
-                    js_start = cw(in g.start, e);
-                    js_n = cw(in g.count, e);
+                match e {
+                    Option::Some(e) => {
+                        js_start = cw(in g.start, e);
+                        js_n = cw(in g.count, e);
+                    },
+                    Option::None => {
+                        js_n = 0;
+                    },
                 }
                 let charge = if js_n > 1 { js_n } else { 1 };
                 tick(inout q, charge);
@@ -2378,7 +2437,8 @@ fn inner_chain(
                     if leaf == c {
                         stage.cand.push(j);
                     } else if step == 0 {
-                        stage.cand.push(none());
+                        // A leaf not yet joined holds 0, which nothing reads.
+                        stage.cand.push(0);
                     } else {
                         stage.cand.push(cw(in tuples, tpos +% leaf));
                     }
@@ -2452,7 +2512,7 @@ fn inner_chain(
                     in q,
                     in prog,
                     in inputs.all,
-                    cw(in inputs.lbase, leaf) +% j,
+                    Option::Some(cw(in inputs.lbase, leaf) +% j),
                     lm,
                 );
         }
@@ -2521,6 +2581,16 @@ fn project(
 // ---------------------------------------------------------------------
 // Entry points.
 
+// The words of `prog` that `extra` names; none for all of it.
+@allow(adhoc_sentinel_protocol, reason = "a word of the caller's `extra`")
+fn loaded_prefix(word: u64) -> Option[u64] {
+    if word == WHOLE_PROGRAM_WORD {
+        Option::None
+    } else {
+        Option::Some(word)
+    }
+}
+
 pub fn vexecute_q(in prog: Slice[u64], in text: Slice[u8], in extra: Slice[u64]) -> Q {
     let mut q = new_q();
     let mut ds = new_d();
@@ -2528,7 +2598,7 @@ pub fn vexecute_q(in prog: Slice[u64], in text: Slice[u8], in extra: Slice[u64])
     let stale = sw(in extra, 0) != 0;
     let mode = sw(in extra, 1);
     v.batch = sw(in extra, 2);
-    let data_at = sw(in extra, 3);
+    let data_at = loaded_prefix(sw(in extra, 3));
     let nslots = sw(in extra, 4);
     let mut p: u64 = 5;
     for k in 0..nslots {
@@ -2644,7 +2714,7 @@ pub fn vaggregate_rows_q(in prog: Slice[u64], in text: Slice[u8]) -> Q {
                 a = acc_push(inout q, a, false, null_val());
             } else {
                 let x = if a.idx < nvals {
-                    val_in(in prog, inc(p) +% (a.idx *% 3))
+                    val_in(in prog, Option::Some(inc(p) +% (a.idx *% 3)))
                 } else {
                     null_val()
                 };

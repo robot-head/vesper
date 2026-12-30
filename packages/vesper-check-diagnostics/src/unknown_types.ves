@@ -27,6 +27,7 @@ use @vesper/ast::{
     FnNode,
     GenericNode,
     ItemNode,
+    PROJECTION_TYPE_NAME,
     ParamNode,
     ROW_VAR_EFFECT_NAME,
     StmtNode,
@@ -70,6 +71,7 @@ use self::effects::{
     PROFILE_SVE2,
 };
 use self::linear::FAIL_EFFECT;
+use self::pact_ast::PROJECTION_SELF;
 use self::scopes::{MASK_TYPE, SHAPE_ARGS, VECTOR_TYPE, type_uses_outside};
 
 const NONE32: u32 = 4294967295;
@@ -577,6 +579,12 @@ pub fn type_names(
     if n.kind != TYPE_NAMED {
         return true;
     }
+    // An associated type, `T::Item`: only the type it is read from is a name
+    // here.
+    if name_is(in a, n.a, PROJECTION_TYPE_NAME) && list_len(in a, n.b) != 0 {
+        let receiver = list_at(in a, n.b, PROJECTION_SELF);
+        return type_names(in a, in ck, receiver, generics, inout found);
+    }
     let k = ck.ctx.world.k;
     // A vector spelling is checked as a whole (E1401) and its arguments are
     // never read.
@@ -929,7 +937,10 @@ pub const TYPE_INFER: u8 = 5;
 // Keep each kind in arena order, including for generated functions that
 // share a span. Both the name walk and the reporting walk use these lists.
 pub struct BodySites {
-    pub operation: bool,
+    // An effect's operation, whose types are walked with the effect, or a
+    // method, whose sites are not modeled: a name written there keeps the
+    // other uses of it from accounting for every one.
+    pub unwalked: bool,
     pub lets: ChunkSeq[u32],
     pub handlers: ChunkSeq[u32],
     pub closures: ChunkSeq[u32],
@@ -971,12 +982,24 @@ fn add_site(
     }
 }
 
+fn mark_unwalked(inout bodies: ChunkSeq[BodySites], function: u32) {
+    if let Option::Some(body) = bodies.try_get_mut(widen_u64(function)) {
+        body.unwalked = true;
+    }
+}
+
+fn mark_methods(in a: Ast, list: u32, inout bodies: ChunkSeq[BodySites]) {
+    for i in 0..list_len(in a, list) {
+        mark_unwalked(inout bodies, list_at(in a, list, i));
+    }
+}
+
 fn body_sites(in a: Ast) -> ChunkSeq[BodySites] {
     let mut bodies = ChunkSeq::with_capacity[BodySites](a.fns.len());
     let mut spans = ChunkSeq::with_capacity[u64](a.fns.len() *% FUNCTION_SPAN_WIDTH);
     for f in a.fns.items.as_slice() {
         bodies.push(BodySites {
-            operation: false,
+            unwalked: false,
             lets: ChunkSeq::new[u32](),
             handlers: ChunkSeq::new[u32](),
             closures: ChunkSeq::new[u32](),
@@ -989,9 +1012,22 @@ fn body_sites(in a: Ast) -> ChunkSeq[BodySites] {
         let effect = effect_decl_node(in a, i);
         for o in 0..list_len(in a, effect.ops) {
             let op = list_at(in a, effect.ops, o);
-            if let Option::Some(body) = bodies.try_get_mut(widen_u64(op)) {
-                body.operation = true;
-            }
+            mark_unwalked(inout bodies, op);
+        }
+    }
+    for i in 0..a.traits.len() {
+        if let Option::Some(t) = a.traits.get(idx_from_raw[TraitNode](wrapping_u32(i))) {
+            mark_methods(in a, t.methods, inout bodies);
+        }
+    }
+    for i in 0..a.impls.len() {
+        if let Option::Some(block) = a.impls.at(i) {
+            mark_methods(in a, block.methods, inout bodies);
+        }
+    }
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            mark_methods(in a, conf.methods, inout bodies);
         }
     }
     let index = index_spans(in spans, FUNCTION_SPAN_WIDTH);
@@ -1105,7 +1141,7 @@ fn all_names(
     for body in bodies {
         let f = fn_node(in a, n32(i));
         i = i +% 1;
-        if body.operation {
+        if body.unwalked {
             continue;
         }
         if !signature_names(in a, in ck, f, inout found) {
@@ -1296,12 +1332,6 @@ pub fn unknown_names(
     in a: Ast,
     inout ck: Ck,
 ) -> Option[(ChunkSeq[u32], ChunkSeq[BodySites])] {
-    // Trait declarations, inherent impls and conformances hold methods in
-    // `a.fns` that Rust does not check as functions (unused traits are
-    // dropped, conformances are rewritten): their sites are not modeled.
-    if a.traits.len() > 0 || a.impls.len() > 0 || a.confs.len() > 0 {
-        return Option::None;
-    }
     let mut found = ChunkSeq::new[TypeFinding]();
     let bodies = body_sites(in a);
     if !all_names(in a, in ck, in bodies.as_slice(), inout found)

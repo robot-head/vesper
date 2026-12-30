@@ -1,6 +1,8 @@
 // The stack-slot steps of src/native_clif_opt.rs in Vesper (#2362 part 3):
 // split_join_slots and promote_slots (mem2reg).
 
+use @vesper-std/sugar::guard;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, resize_slots, set_slot, slot_row};
 use @vesper/clif::{Func, inc, n32, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     F_BRANCH,
@@ -69,10 +71,16 @@ const STORE_ADDR_ARG: u64 = 1;
 const SIGN_BIT: u64 = 9223372036854775808;
 // Bits in a liveness word.
 const WORD_BITS: u64 = 64;
-// An access's kind.
-const ACC_NONE: u8 = 0;
-const ACC_LOAD: u8 = 1;
-const ACC_STORE: u8 = 2;
+// What an instruction does to a stack cell.
+copy enum CellAccess {
+    CellUntouched,
+    CellLoad,
+    CellStore,
+}
+
+fn access_at(in kinds: ChunkSeq[CellAccess], inst: u32) -> CellAccess {
+    kinds.try_get(w(inst)).unwrap_or(CellAccess::CellUntouched)
+}
 
 fn g32(in s: Slice[u32], i: u64) -> u32 {
     match s.try_get(i) {
@@ -230,7 +238,7 @@ pub struct SlotWork {
     iadd_insts: ChunkSeq[u32],
     cells: Cells,
     acc_list: ChunkSeq[u32],
-    acc_kind_c: ChunkSeq[u8],
+    acc_kind_c: ChunkSeq[CellAccess],
     acc_slot_c: ChunkSeq[u32],
     acc_off_c: ChunkSeq[u64],
     acc_ty_c: ChunkSeq[u64],
@@ -238,10 +246,10 @@ pub struct SlotWork {
     acc_cell_c: ChunkSeq[u32],
     cell_types: ChunkSeq[u64],
     sorted: ChunkSeq[u32],
-    acc_kind: ChunkSeq[u8],
+    acc_kind: ChunkSeq[CellAccess],
     acc_cell: ChunkSeq[u32],
     acc_value: ChunkSeq[u32],
-    index: ChunkSeq[u64],
+    index: RowSlots,
     defs: ChunkSeq[u64],
     upward: ChunkSeq[u64],
     live_in: ChunkSeq[u64],
@@ -304,7 +312,7 @@ pub fn slot_work_new() -> SlotWork {
             id: ChunkSeq::new[u32](),
         },
         acc_list: ChunkSeq::new[u32](),
-        acc_kind_c: ChunkSeq::new[u8](),
+        acc_kind_c: ChunkSeq::new[CellAccess](),
         acc_slot_c: ChunkSeq::new[u32](),
         acc_off_c: ChunkSeq::new[u64](),
         acc_ty_c: ChunkSeq::new[u64](),
@@ -312,10 +320,10 @@ pub fn slot_work_new() -> SlotWork {
         acc_cell_c: ChunkSeq::new[u32](),
         cell_types: ChunkSeq::new[u64](),
         sorted: ChunkSeq::new[u32](),
-        acc_kind: ChunkSeq::new[u8](),
+        acc_kind: ChunkSeq::new[CellAccess](),
         acc_cell: ChunkSeq::new[u32](),
         acc_value: ChunkSeq::new[u32](),
-        index: ChunkSeq::new[u64](),
+        index: empty_slots(0),
         defs: ChunkSeq::new[u64](),
         upward: ChunkSeq::new[u64](),
         live_in: ChunkSeq::new[u64](),
@@ -384,17 +392,14 @@ fn derive(in f: Func, in all: ChunkSeq[u32], inout seeds: Addrs) {
 
 // ----- split_join_slots ------------------------------------------------------
 
-fn reads_find_seq(in offs: ChunkSeq[u64], off: u64) -> u64 {
+fn reads_find_seq(in offs: ChunkSeq[u64], off: u64) -> Option[u64] {
     for k in 0..offs.len() {
         if u64_at(in offs, k) == off {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE_INDEX
+    Option::None
 }
-
-// "No entry" for an index.
-const NONE_INDEX: u64 = 18446744073709551615;
 
 // Insertion sort by signed offset.
 fn sort_reads_seqs(inout offs: ChunkSeq[u64], inout tys: ChunkSeq[u64]) {
@@ -1087,8 +1092,8 @@ fn split_one_join_slot_with(inout f: Func, inout sw: SlotWork) -> bool {
                         } else {
                             let off = addr_off(in sw.through, arg) +% row.off;
                             let at = reads_find_seq(in sw.reads_off, off);
-                            if at != NONE_INDEX {
-                                if u64_at(in sw.reads_ty, at) != ty {
+                            if let Option::Some(found) = at {
+                                if u64_at(in sw.reads_ty, found) != ty {
                                     ok = false;
                                 }
                             } else {
@@ -1403,7 +1408,7 @@ fn collect_promote_accesses(
     in slot_addr: Addrs,
     inout escaped: ChunkSeq[u8],
     inout acc_list: ChunkSeq[u32],
-    inout acc_kind_c: ChunkSeq[u8],
+    inout acc_kind_c: ChunkSeq[CellAccess],
     inout acc_slot_c: ChunkSeq[u32],
     inout acc_off_c: ChunkSeq[u64],
     inout acc_ty_c: ChunkSeq[u64],
@@ -1482,7 +1487,7 @@ fn collect_promote_accesses(
                         }
                     }
                     acc_list.push(inst);
-                    acc_kind_c.push(ACC_LOAD);
+                    acc_kind_c.push(CellAccess::CellLoad);
                     acc_slot_c.push(slot);
                     acc_off_c.push(
                         (
@@ -1537,7 +1542,7 @@ fn collect_promote_accesses(
                         ty = vd.ty;
                     }
                     acc_list.push(inst);
-                    acc_kind_c.push(ACC_STORE);
+                    acc_kind_c.push(CellAccess::CellStore);
                     acc_slot_c.push(slot);
                     acc_off_c.push(
                         (
@@ -1964,7 +1969,7 @@ fn promote_slots_with(
     }
     let ni = f.ninsts();
     sw.acc_kind.clear();
-    sw.acc_kind.resize(ni, ACC_NONE);
+    sw.acc_kind.resize(ni, CellAccess::CellUntouched);
     sw.acc_cell.clear();
     sw.acc_cell.resize(ni, NONE);
     sw.acc_value.clear();
@@ -1978,8 +1983,8 @@ fn promote_slots_with(
                 }
             )
         );
-        let kind_k = g8(in sw.acc_kind_c.as_slice(), k);
-        s8(inout sw.acc_kind, inst, kind_k);
+        let kind_k = sw.acc_kind_c.try_get(k).unwrap_or(CellAccess::CellUntouched);
+        let _ = sw.acc_kind.try_set(inst, kind_k);
         let acc_cell_val = match sw.acc_cell_c.as_slice().try_get(k) {
             Option::Some(val) => val,
             Option::None => NONE,
@@ -1995,14 +2000,14 @@ fn promote_slots_with(
     cycle_cfg_dom(in f, inout cw);
     layout_blocks_into(in f, inout sw.blocks);
     let nbl = sw.blocks.len();
-    sw.index.clear();
-    sw.index.resize(f.nblocks(), NONE_INDEX);
+    resize_slots(inout sw.index, 0);
+    resize_slots(inout sw.index, f.nblocks());
     for k in 0..nbl {
         let blk = match sw.blocks.try_get(k) {
             Option::Some(val) => val,
             Option::None => 0,
         };
-        s64(inout sw.index, widen_u64(blk), k);
+        set_slot(inout sw.index, widen_u64(blk), k);
     }
     let words = ((n +% WORD_BITS) -% 1) / WORD_BITS;
     sw.defs.clear();
@@ -2026,7 +2031,7 @@ fn promote_slots_with(
             if c == NONE {
                 continue;
             }
-            if g8(in sw.acc_kind.as_slice(), widen_u64(inst)) == ACC_LOAD {
+            if access_at(in sw.acc_kind, inst) == CellAccess::CellLoad {
                 if !has_bit(in sw.defs, words, bi, widen_u64(c)) {
                     set_bit(inout sw.upward, words, bi, widen_u64(c));
                 }
@@ -2051,14 +2056,14 @@ fn promote_slots_with(
                     Option::None => 0
                 }
             );
-            let bi = g64(in sw.index.as_slice(), widen_u64(block));
+            let bi = slot_row(in sw.index, widen_u64(block)).unwrap_or(0);
             let last = f.last_inst(block);
             for x in 0..words {
                 let mut r#out: u64 = 0;
                 if last != NONE {
                     for d in 0..f.ndests(last) {
-                        let si = g64(in sw.index.as_slice(), widen_u64(f.dest_block(last, d)));
-                        if si != NONE_INDEX {
+                        let dest = widen_u64(f.dest_block(last, d));
+                        if let Option::Some(si) = slot_row(in sw.index, dest) {
                             r#out = r#out | g64(in sw.live_in.as_slice(), (si *% words) +% x);
                         }
                     }
@@ -2105,7 +2110,7 @@ fn promote_slots_with(
                 if runner == idom {
                     break;
                 }
-                let ri = g64(in sw.index.as_slice(), widen_u64(runner));
+                let ri = slot_row(in sw.index, widen_u64(runner)).unwrap_or(0);
                 if !list_has(in sw.frontier, ri, bi) {
                     let e = list_push(inout sw.frontier, ri, bi);
                 }
@@ -2294,7 +2299,7 @@ fn promote_slots_with(
             ),
         );
         if idom != NONE {
-            let idom_idx = g64(in sw.index.as_slice(), widen_u64(idom));
+            let idom_idx = slot_row(in sw.index, widen_u64(idom)).unwrap_or(0);
             let e = list_push(inout sw.kids, idom_idx, bi);
         }
     }
@@ -2372,7 +2377,7 @@ fn promote_slots_with(
             let cell = access_cell(in sw.acc_kind, in sw.acc_cell, in sw.cells, inst);
             if cell != NONE {
                 let c = widen_u64(cell);
-                if g8(in sw.acc_kind.as_slice(), widen_u64(inst)) == ACC_LOAD {
+                if access_at(in sw.acc_kind, inst) == CellAccess::CellLoad {
                     let r = f.result(inst, 0);
                     f.detach_results(inst);
                     f.remove_inst(inst);
@@ -2403,10 +2408,10 @@ fn promote_slots_with(
             }
             if (f.inst(widen_u64(inst)).eff & F_BRANCH) != 0 {
                 for d in 0..f.ndests(inst) {
-                    let ti = g64(in sw.index.as_slice(), widen_u64(f.dest_block(inst, d)));
-                    if ti == NONE_INDEX {
+                    let dest = widen_u64(f.dest_block(inst, d));
+                    guard let Option::Some(ti) = slot_row(in sw.index, dest) else {
                         continue;
-                    }
+                    };
                     let mut te = (
                         match sw.phis.first.as_slice().try_get(ti) {
                             Option::Some(val) => val,
@@ -2478,8 +2483,13 @@ fn promote_slots_with(
 const ALL_ONES: u64 = 18446744073709551615;
 
 // The cell id an access of `inst` goes to, or NONE.
-fn access_cell(in kind: ChunkSeq[u8], in cell: ChunkSeq[u32], in cells: Cells, inst: u32) -> u32 {
-    if g8(in kind.as_slice(), w(inst)) == ACC_NONE {
+fn access_cell(
+    in kind: ChunkSeq[CellAccess],
+    in cell: ChunkSeq[u32],
+    in cells: Cells,
+    inst: u32,
+) -> u32 {
+    if access_at(in kind, inst) == CellAccess::CellUntouched {
         return NONE;
     }
     let e = g32(in cell.as_slice(), w(inst));

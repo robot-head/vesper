@@ -40,7 +40,7 @@ const AFTER: u64 = 2;
 const BOUNDARIES: u64 = 5;
 const SIZES: u64 = 9;
 const FILL: u8 = 90;
-const GPA_LIMIT: u64 = 18446744073709551615;
+const MAX_GPA: u64 = 18446744073709551615;
 // Exit statuses.
 const BAD_LAYOUT: u64 = 1;
 const BAD_TRANSFER: u64 = 2;
@@ -93,7 +93,7 @@ fn layouts() -> bool {
     let none = ChunkSeq::new[u64]();
     let empty = pair(0, 0);
     let unaligned = pair(1, PAGE);
-    let wraps = pair(GPA_LIMIT -% 4095, PAGE);
+    let wraps = pair(MAX_GPA -% 4095, PAGE);
     let huge = pair(0, 1073741824 +% PAGE);
     let mut odd = pair(0, PAGE);
     odd.push(2 *% PAGE);
@@ -114,20 +114,20 @@ fn layouts() -> bool {
 }
 
 // The model: the host offset of `[gpa, gpa + len)` in regions at 0, 4096 and
-// 16384, or `GPA_LIMIT`.
-fn model(gpa: u64, len: u64) -> u64 {
+// 16384, when it is mapped.
+fn model(gpa: u64, len: u64) -> Option[u64] {
     if gpa +% len < gpa {
-        return GPA_LIMIT;
+        return Option::None;
     }
     let end = gpa +% len;
     if end <= PAGE {
-        gpa
+        Option::Some(gpa)
     } else if gpa >= PAGE && end <= 2 *% PAGE {
-        gpa
+        Option::Some(gpa)
     } else if gpa >= 4 *% PAGE && end <= 5 *% PAGE {
-        gpa -% 2 *% PAGE
+        Option::Some(gpa -% 2 *% PAGE)
     } else {
-        GPA_LIMIT
+        Option::None
     }
 }
 
@@ -170,7 +170,7 @@ fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // RAM against `shadow` after each.
 fn transfer(inout memory: GuestMemory, inout shadow: ChunkSeq[u8], gpa: u64, size: u64) -> bool {
     let at = model(gpa, size);
-    let mapped = at != GPA_LIMIT;
+    let mapped = at.is_some();
     let mut data = zeroes(size);
     for i in 0..size {
         data.try_set(i, wrapping_u8(i +% gpa +% 1));
@@ -179,9 +179,9 @@ fn transfer(inout memory: GuestMemory, inout shadow: ChunkSeq[u8], gpa: u64, siz
         Result::Ok(_) => true,
         Result::Err(_) => false,
     };
-    if mapped {
+    if let Option::Some(base) = at {
         for i in 0..size {
-            shadow.try_set(at +% i, data.try_get(i).unwrap_or(0));
+            shadow.try_set(base +% i, data.try_get(i).unwrap_or(0));
         }
     }
     if wrote != mapped || !same(in memory.bytes.as_slice(), in shadow.as_slice()) {
@@ -212,14 +212,15 @@ fn transfer(inout memory: GuestMemory, inout shadow: ChunkSeq[u8], gpa: u64, siz
         Result::Ok(_) => true,
         Result::Err(_) => false,
     };
-    if mapped {
+    if let Option::Some(base) = at {
         for i in 0..size {
-            shadow.try_set(at +% i, 0);
+            shadow.try_set(base +% i, 0);
         }
     }
     zeroed == mapped && same(in memory.bytes.as_slice(), in shadow.as_slice())
 }
 
+@allow(adhoc_sentinel_protocol, reason = "the greatest guest address is one of the boundary inputs")
 fn boundary(i: u64) -> u64 {
     if i == 0 {
         PAGE
@@ -230,7 +231,7 @@ fn boundary(i: u64) -> u64 {
     } else if i == 3 {
         5 *% PAGE
     } else {
-        GPA_LIMIT
+        MAX_GPA
     }
 }
 
@@ -275,10 +276,10 @@ fn typed_reads(inout memory: GuestMemory) -> bool {
         Result::Err(_) => true,
     };
     // A length that wraps the address space reaches no byte.
-    let wrapped = match guest_memory_zero(inout memory, 8184, GPA_LIMIT) {
+    let wrapped = match guest_memory_zero(inout memory, 8184, MAX_GPA) {
         Result::Ok(_) => false,
         Result::Err(fault) => match fault {
-            MemFault::OutOfBounds { gpa, len } => gpa == 8184 && len == GPA_LIMIT,
+            MemFault::OutOfBounds { gpa, len } => gpa == 8184 && len == MAX_GPA,
             _ => false,
         },
     };
