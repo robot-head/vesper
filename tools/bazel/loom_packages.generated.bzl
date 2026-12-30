@@ -63,6 +63,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-aura-gtk/probe",
     "packages/vesper-aura-swiftui",
     "packages/vesper-aura-swiftui/probe",
+    "packages/vesper-aura-web",
     "packages/vesper-aura/examples/kitchen-sink",
     "packages/vesper-aura/winui-probe",
     "packages/vesper-backend-checks",

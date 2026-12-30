@@ -1,0 +1,685 @@
+// Arena-indexed three-color push-pull reactive signal graph (manuscript §40.8).
+// Combines Reactively's Clean/Check/Dirty coloring with alien-signals' four-way
+// intrusive Link cursor reuse (`deps_tail` + `purge_trailing_deps`), Adapton
+// inner/outer phase separation, and top-down ownership-depth effect flushing.
+
+use self::codes::{
+    ERR_BUDGET_EXCEEDED,
+    ERR_NONE,
+    ERR_REENTRANT_SIGNAL,
+    LINK_NONE,
+    MAX_SIGNAL_LINKS,
+    MAX_SIGNAL_NODES,
+};
+
+pub const COLOR_CLEAN: u8 = 0;
+pub const COLOR_CHECK: u8 = 1;
+pub const COLOR_DIRTY: u8 = 2;
+
+pub const KIND_STATE: u8 = 0;
+pub const KIND_MEMO: u8 = 1;
+pub const KIND_EFFECT: u8 = 2;
+
+pub const PHASE_IDLE: u8 = 0;
+pub const PHASE_PULLING_MEMO: u8 = 1;
+pub const PHASE_FROZEN_NOTIFY: u8 = 2;
+
+// Built-in pure derivation combiner tags for arena-evaluated memo nodes.
+pub const COMBINE_IDENTITY: u8 = 0;
+pub const COMBINE_SUM: u8 = 1;
+pub const COMBINE_DIFF: u8 = 2;
+pub const COMBINE_CLAMP_NONNEG: u8 = 3;
+pub const COMBINE_PARITY: u8 = 4;
+
+const MAX_OWNER_DEPTH: u16 = 0xFFFF;
+const PARITY_MASK_I64: i64 = 1;
+
+pub copy struct SignalId {
+    pub index: u32,
+}
+
+pub copy struct SignalNode {
+    pub kind: u8,
+    pub color: u8,
+    pub combine_op: u8,
+    pub disposed: bool,
+    pub owner_depth: u16,
+    pub value: i64,
+    pub first_dep: u32,
+    pub last_dep: u32,
+    pub deps_tail: u32,
+    pub first_sub: u32,
+    pub last_sub: u32,
+    pub eval_count: u32,
+}
+
+// Four-way intrusive doubly-linked edge threading `dep`'s subscriber list
+// and `sub`'s dependency list without per-edge heap closures.
+pub copy struct SignalLink {
+    pub dep_id: u32,
+    pub sub_id: u32,
+    pub prev_dep: u32,
+    pub next_dep: u32,
+    pub prev_sub: u32,
+    pub next_sub: u32,
+    pub active: bool,
+}
+
+copy struct ColorWorkItem {
+    node_id: u32,
+    target_color: u8,
+}
+
+pub struct SignalGraph {
+    pub nodes: ChunkSeq[SignalNode],
+    pub links: ChunkSeq[SignalLink],
+    pub free_links: ChunkSeq[u32],
+    pub pending_effects: ChunkSeq[u32],
+    pub active_observer: u32,
+    pub phase: u8,
+    pub last_error: u32,
+}
+
+fn pop_u32(inout stack: ChunkSeq[u32]) -> Option[u32] {
+    let n = stack.len();
+    if n == 0 {
+        return Option::None;
+    }
+    let last = n -% 1;
+    let val = stack.try_get(last);
+    stack.truncate(last);
+    val
+}
+
+fn pop_work(inout stack: ChunkSeq[ColorWorkItem]) -> Option[ColorWorkItem] {
+    let n = stack.len();
+    if n == 0 {
+        return Option::None;
+    }
+    let last = n -% 1;
+    let val = stack.try_get(last);
+    stack.truncate(last);
+    val
+}
+
+pub fn graph_new() -> SignalGraph {
+    SignalGraph {
+        nodes: ChunkSeq::new[SignalNode](),
+        links: ChunkSeq::new[SignalLink](),
+        free_links: ChunkSeq::new[u32](),
+        pending_effects: ChunkSeq::new[u32](),
+        active_observer: LINK_NONE,
+        phase: PHASE_IDLE,
+        last_error: ERR_NONE,
+    }
+}
+
+pub fn create_state(inout g: SignalGraph, initial: i64) -> Option[SignalId] {
+    if g.nodes.len() >= widen_u64(MAX_SIGNAL_NODES) {
+        g.last_error = ERR_BUDGET_EXCEEDED;
+        return Option::None;
+    }
+    let idx = wrapping_u32(g.nodes.len());
+    g.nodes.push(SignalNode {
+        kind: KIND_STATE,
+        color: COLOR_CLEAN,
+        combine_op: COMBINE_IDENTITY,
+        disposed: false,
+        owner_depth: 0,
+        value: initial,
+        first_dep: LINK_NONE,
+        last_dep: LINK_NONE,
+        deps_tail: LINK_NONE,
+        first_sub: LINK_NONE,
+        last_sub: LINK_NONE,
+        eval_count: 0,
+    });
+    Option::Some(SignalId { index: idx })
+}
+
+pub fn create_memo(
+    inout g: SignalGraph,
+    combine_op: u8,
+    owner_depth: u16,
+) -> Option[SignalId] {
+    if g.nodes.len() >= widen_u64(MAX_SIGNAL_NODES) {
+        g.last_error = ERR_BUDGET_EXCEEDED;
+        return Option::None;
+    }
+    let idx = wrapping_u32(g.nodes.len());
+    g.nodes.push(SignalNode {
+        kind: KIND_MEMO,
+        color: COLOR_DIRTY,
+        combine_op,
+        disposed: false,
+        owner_depth,
+        value: 0,
+        first_dep: LINK_NONE,
+        last_dep: LINK_NONE,
+        deps_tail: LINK_NONE,
+        first_sub: LINK_NONE,
+        last_sub: LINK_NONE,
+        eval_count: 0,
+    });
+    Option::Some(SignalId { index: idx })
+}
+
+pub fn create_effect(
+    inout g: SignalGraph,
+    combine_op: u8,
+    owner_depth: u16,
+) -> Option[SignalId] {
+    if g.nodes.len() >= widen_u64(MAX_SIGNAL_NODES) {
+        g.last_error = ERR_BUDGET_EXCEEDED;
+        return Option::None;
+    }
+    let idx = wrapping_u32(g.nodes.len());
+    g.nodes.push(SignalNode {
+        kind: KIND_EFFECT,
+        color: COLOR_DIRTY,
+        combine_op,
+        disposed: false,
+        owner_depth,
+        value: 0,
+        first_dep: LINK_NONE,
+        last_dep: LINK_NONE,
+        deps_tail: LINK_NONE,
+        first_sub: LINK_NONE,
+        last_sub: LINK_NONE,
+        eval_count: 0,
+    });
+    g.pending_effects.push(idx);
+    Option::Some(SignalId { index: idx })
+}
+
+// Reuses an existing Link at the cursor when dep_id matches in-order, or links
+// a new/recycled slot from the free list (zero allocation in steady state).
+pub fn link_dep(inout g: SignalGraph, dep: SignalId, sub: SignalId) -> bool {
+    let dep_idx = dep.index;
+    let sub_idx = sub.index;
+    let sub_node = match g.nodes.try_get(widen_u64(sub_idx)) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+
+    let next_expected = if sub_node.deps_tail == LINK_NONE {
+        sub_node.first_dep
+    } else {
+        match g.links.try_get(widen_u64(sub_node.deps_tail)) {
+            Option::Some(lnk) => lnk.next_dep,
+            Option::None => LINK_NONE,
+        }
+    };
+
+    if next_expected != LINK_NONE {
+        if let Option::Some(existing) = g.links.try_get(widen_u64(next_expected)) {
+            if existing.active && existing.dep_id == dep_idx {
+                let mut updated_sub = sub_node;
+                updated_sub.deps_tail = next_expected;
+                let _ = g.nodes.try_set(widen_u64(sub_idx), updated_sub);
+                return true;
+            }
+        }
+    }
+
+    let dep_node = match g.nodes.try_get(widen_u64(dep_idx)) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+
+    let link_idx = match pop_u32(inout g.free_links) {
+        Option::Some(recycled) => recycled,
+        Option::None => {
+            if g.links.len() >= widen_u64(MAX_SIGNAL_LINKS) {
+                g.last_error = ERR_BUDGET_EXCEEDED;
+                return false;
+            }
+            let fresh = wrapping_u32(g.links.len());
+            g.links.push(SignalLink {
+                dep_id: dep_idx,
+                sub_id: sub_idx,
+                prev_dep: LINK_NONE,
+                next_dep: LINK_NONE,
+                prev_sub: LINK_NONE,
+                next_sub: LINK_NONE,
+                active: true,
+            });
+            fresh
+        },
+    };
+
+    let prev_dep = sub_node.last_dep;
+    let prev_sub = dep_node.last_sub;
+    let _ = g.links.try_set(
+        widen_u64(link_idx),
+        SignalLink {
+            dep_id: dep_idx,
+            sub_id: sub_idx,
+            prev_dep,
+            next_dep: LINK_NONE,
+            prev_sub,
+            next_sub: LINK_NONE,
+            active: true,
+        },
+    );
+
+    if prev_dep != LINK_NONE {
+        if let Option::Some(found_pd) = g.links.try_get(widen_u64(prev_dep)) {
+            let mut pd = found_pd;
+            pd.next_dep = link_idx;
+            let _ = g.links.try_set(widen_u64(prev_dep), pd);
+        }
+    }
+    if prev_sub != LINK_NONE {
+        if let Option::Some(found_ps) = g.links.try_get(widen_u64(prev_sub)) {
+            let mut ps = found_ps;
+            ps.next_sub = link_idx;
+            let _ = g.links.try_set(widen_u64(prev_sub), ps);
+        }
+    }
+
+    let mut new_sub = sub_node;
+    if new_sub.first_dep == LINK_NONE {
+        new_sub.first_dep = link_idx;
+    }
+    new_sub.last_dep = link_idx;
+    new_sub.deps_tail = link_idx;
+    let _ = g.nodes.try_set(widen_u64(sub_idx), new_sub);
+
+    if let Option::Some(found_dep) = g.nodes.try_get(widen_u64(dep_idx)) {
+        let mut new_dep = found_dep;
+        if new_dep.first_sub == LINK_NONE {
+            new_dep.first_sub = link_idx;
+        }
+        new_dep.last_sub = link_idx;
+        let _ = g.nodes.try_set(widen_u64(dep_idx), new_dep);
+    }
+    true
+}
+
+fn unlink_single_edge(inout g: SignalGraph, link_idx: u32) {
+    let lnk = match g.links.try_get(widen_u64(link_idx)) {
+        Option::Some(l) => l,
+        Option::None => return,
+    };
+    if !lnk.active {
+        return;
+    }
+
+    if lnk.prev_sub != LINK_NONE {
+        if let Option::Some(found_ps) = g.links.try_get(widen_u64(lnk.prev_sub)) {
+            let mut ps = found_ps;
+            ps.next_sub = lnk.next_sub;
+            let _ = g.links.try_set(widen_u64(lnk.prev_sub), ps);
+        }
+    } else if let Option::Some(found_dep) = g.nodes.try_get(widen_u64(lnk.dep_id)) {
+        let mut dep_node = found_dep;
+        dep_node.first_sub = lnk.next_sub;
+        let _ = g.nodes.try_set(widen_u64(lnk.dep_id), dep_node);
+    }
+
+    if lnk.next_sub != LINK_NONE {
+        if let Option::Some(found_ns) = g.links.try_get(widen_u64(lnk.next_sub)) {
+            let mut ns = found_ns;
+            ns.prev_sub = lnk.prev_sub;
+            let _ = g.links.try_set(widen_u64(lnk.next_sub), ns);
+        }
+    } else if let Option::Some(found_dep) = g.nodes.try_get(widen_u64(lnk.dep_id)) {
+        let mut dep_node = found_dep;
+        dep_node.last_sub = lnk.prev_sub;
+        let _ = g.nodes.try_set(widen_u64(lnk.dep_id), dep_node);
+    }
+
+    if lnk.prev_dep != LINK_NONE {
+        if let Option::Some(found_pd) = g.links.try_get(widen_u64(lnk.prev_dep)) {
+            let mut pd = found_pd;
+            pd.next_dep = lnk.next_dep;
+            let _ = g.links.try_set(widen_u64(lnk.prev_dep), pd);
+        }
+    } else if let Option::Some(found_sub) = g.nodes.try_get(widen_u64(lnk.sub_id)) {
+        let mut sub_node = found_sub;
+        sub_node.first_dep = lnk.next_dep;
+        let _ = g.nodes.try_set(widen_u64(lnk.sub_id), sub_node);
+    }
+
+    if lnk.next_dep != LINK_NONE {
+        if let Option::Some(found_nd) = g.links.try_get(widen_u64(lnk.next_dep)) {
+            let mut nd = found_nd;
+            nd.prev_dep = lnk.prev_dep;
+            let _ = g.links.try_set(widen_u64(lnk.next_dep), nd);
+        }
+    } else if let Option::Some(found_sub) = g.nodes.try_get(widen_u64(lnk.sub_id)) {
+        let mut sub_node = found_sub;
+        sub_node.last_dep = lnk.prev_dep;
+        let _ = g.nodes.try_set(widen_u64(lnk.sub_id), sub_node);
+    }
+
+    let mut cleared = lnk;
+    cleared.active = false;
+    cleared.prev_dep = LINK_NONE;
+    cleared.next_dep = LINK_NONE;
+    cleared.prev_sub = LINK_NONE;
+    cleared.next_sub = LINK_NONE;
+    let _ = g.links.try_set(widen_u64(link_idx), cleared);
+    g.free_links.push(link_idx);
+}
+
+// Prunes stale trailing dependencies after conditional branch switches (`purgeDeps`).
+pub fn purge_trailing_deps(inout g: SignalGraph, sub: SignalId) {
+    let sub_node = match g.nodes.try_get(widen_u64(sub.index)) {
+        Option::Some(n) => n,
+        Option::None => return,
+    };
+    let mut cursor = if sub_node.deps_tail == LINK_NONE {
+        sub_node.first_dep
+    } else {
+        match g.links.try_get(widen_u64(sub_node.deps_tail)) {
+            Option::Some(l) => l.next_dep,
+            Option::None => LINK_NONE,
+        }
+    };
+    while cursor != LINK_NONE {
+        let next_cursor = match g.links.try_get(widen_u64(cursor)) {
+            Option::Some(l) => l.next_dep,
+            Option::None => LINK_NONE,
+        };
+        unlink_single_edge(inout g, cursor);
+        cursor = next_cursor;
+    }
+}
+
+// Disposes a reactive scope/effect node (`Mode::Linear` scope teardown), detaching
+// all incoming dependency edges so unmounted conditional children never leak or run.
+pub fn dispose_node(inout g: SignalGraph, target: SignalId) {
+    if let Option::Some(found) = g.nodes.try_get(widen_u64(target.index)) {
+        let mut node = found;
+        node.disposed = true;
+        node.deps_tail = LINK_NONE;
+        let _ = g.nodes.try_set(widen_u64(target.index), node);
+    }
+    purge_trailing_deps(inout g, target);
+}
+
+// Phase 1 (Push): marks direct dependents Dirty and transitive dependents Check,
+// performing zero user-function evaluations and zero Link allocations.
+fn mark_dependents(inout g: SignalGraph, root_idx: u32) {
+    let mut work = ChunkSeq::new[ColorWorkItem]();
+    if let Option::Some(root) = g.nodes.try_get(widen_u64(root_idx)) {
+        let mut sub_link = root.first_sub;
+        while sub_link != LINK_NONE {
+            match g.links.try_get(widen_u64(sub_link)) {
+                Option::Some(lnk) => {
+                    work.push(ColorWorkItem {
+                        node_id: lnk.sub_id,
+                        target_color: COLOR_DIRTY,
+                    });
+                    sub_link = lnk.next_sub;
+                },
+                Option::None => break,
+            }
+        }
+    }
+
+    loop {
+        let Option::Some(item) = pop_work(inout work) else {
+            break;
+        };
+        if let Option::Some(found) = g.nodes.try_get(widen_u64(item.node_id)) {
+            if !found.disposed && found.color < item.target_color {
+                let mut node = found;
+                let was_clean = node.color == COLOR_CLEAN;
+                node.color = item.target_color;
+                let is_effect = node.kind == KIND_EFFECT;
+                let mut sub_cursor = node.first_sub;
+                let _ = g.nodes.try_set(widen_u64(item.node_id), node);
+                if is_effect && was_clean {
+                    g.pending_effects.push(item.node_id);
+                }
+                while sub_cursor != LINK_NONE {
+                    match g.links.try_get(widen_u64(sub_cursor)) {
+                        Option::Some(lnk) => {
+                            work.push(ColorWorkItem {
+                                node_id: lnk.sub_id,
+                                target_color: COLOR_CHECK,
+                            });
+                            sub_cursor = lnk.next_sub;
+                        },
+                        Option::None => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn write_state(inout g: SignalGraph, id: SignalId, next_val: i64) -> bool {
+    if g.phase != PHASE_IDLE {
+        g.last_error = ERR_REENTRANT_SIGNAL;
+        return false;
+    }
+    let node = match g.nodes.try_get(widen_u64(id.index)) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    if node.kind != KIND_STATE || node.disposed {
+        return false;
+    }
+    if node.value == next_val {
+        return true;
+    }
+    let mut updated = node;
+    updated.value = next_val;
+    updated.eval_count = updated.eval_count +% 1;
+    let _ = g.nodes.try_set(widen_u64(id.index), updated);
+    mark_dependents(inout g, id.index);
+    true
+}
+
+fn eval_combine(op: u8, in g: SignalGraph, first_dep: u32) -> i64 {
+    let mut acc: i64 = 0;
+    let mut idx: u32 = 0;
+    let mut cursor = first_dep;
+    while cursor != LINK_NONE {
+        match g.links.try_get(widen_u64(cursor)) {
+            Option::Some(lnk) => {
+                let dep_val = match g.nodes.try_get(widen_u64(lnk.dep_id)) {
+                    Option::Some(dn) => dn.value,
+                    Option::None => 0,
+                };
+                if op == COMBINE_IDENTITY {
+                    if idx == 0 {
+                        acc = dep_val;
+                    }
+                } else if op == COMBINE_SUM {
+                    acc = acc +% dep_val;
+                } else if op == COMBINE_DIFF {
+                    if idx == 0 {
+                        acc = dep_val;
+                    } else {
+                        acc = acc -% dep_val;
+                    }
+                } else if op == COMBINE_CLAMP_NONNEG {
+                    let sum_val = acc +% dep_val;
+                    acc = if sum_val < 0 { 0 } else { sum_val };
+                } else if op == COMBINE_PARITY {
+                    acc = (acc +% dep_val) & PARITY_MASK_I64;
+                }
+                idx = idx +% 1;
+                cursor = lnk.next_dep;
+            },
+            Option::None => break,
+        }
+    }
+    acc
+}
+
+fn mark_direct_children_dirty(inout g: SignalGraph, parent_idx: u32) {
+    let first_sub = match g.nodes.try_get(widen_u64(parent_idx)) {
+        Option::Some(n) => n.first_sub,
+        Option::None => LINK_NONE,
+    };
+    let mut cursor = first_sub;
+    while cursor != LINK_NONE {
+        match g.links.try_get(widen_u64(cursor)) {
+            Option::Some(lnk) => {
+                if let Option::Some(found_child) = g.nodes.try_get(widen_u64(lnk.sub_id)) {
+                    if !found_child.disposed && found_child.color == COLOR_CHECK {
+                        let mut child = found_child;
+                        child.color = COLOR_DIRTY;
+                        let _ = g.nodes.try_set(widen_u64(lnk.sub_id), child);
+                    }
+                }
+                cursor = lnk.next_sub;
+            },
+            Option::None => break,
+        }
+    }
+}
+
+// Phase 2 (Pull): reconciles upstream Check/Dirty ancestors before recomputing,
+// guaranteeing diamond glitch-freedom and early cutoff when values stay equal.
+pub fn pull_node(inout g: SignalGraph, id: SignalId) -> i64 {
+    let node0 = match g.nodes.try_get(widen_u64(id.index)) {
+        Option::Some(n) => n,
+        Option::None => return 0,
+    };
+    if node0.disposed || node0.kind == KIND_STATE || node0.color == COLOR_CLEAN {
+        return node0.value;
+    }
+
+    if node0.color == COLOR_CHECK || node0.color == COLOR_DIRTY {
+        let mut cursor = node0.first_dep;
+        while cursor != LINK_NONE {
+            let Option::Some(lnk) = g.links.try_get(widen_u64(cursor)) else {
+                break;
+            };
+            let _ = pull_node(inout g, SignalId { index: lnk.dep_id });
+            cursor = lnk.next_dep;
+        }
+    }
+
+    let refreshed = match g.nodes.try_get(widen_u64(id.index)) {
+        Option::Some(n) => n,
+        Option::None => return 0,
+    };
+    if refreshed.color != COLOR_DIRTY {
+        let mut cleaned = refreshed;
+        cleaned.color = COLOR_CLEAN;
+        let _ = g.nodes.try_set(widen_u64(id.index), cleaned);
+        return cleaned.value;
+    }
+
+    let saved_phase = g.phase;
+    g.phase = PHASE_PULLING_MEMO;
+    let next_val = eval_combine(refreshed.combine_op, in g, refreshed.first_dep);
+    g.phase = saved_phase;
+
+    let changed = next_val != refreshed.value || refreshed.eval_count == 0;
+    let mut done = refreshed;
+    done.value = next_val;
+    done.color = COLOR_CLEAN;
+    done.eval_count = done.eval_count +% 1;
+    let _ = g.nodes.try_set(widen_u64(id.index), done);
+
+    if changed {
+        mark_direct_children_dirty(inout g, id.index);
+    }
+    next_val
+}
+
+// Flushes queued effect sinks top-down by `owner_depth` so parent structural
+// effects dispose unmounted child scopes before child effects execute.
+pub fn flush_effects(inout g: SignalGraph) -> u32 {
+    let mut executed: u32 = 0;
+    while !g.pending_effects.is_empty() {
+        let mut best_pos: u64 = 0;
+        let mut best_depth: u16 = MAX_OWNER_DEPTH;
+        for i in 0..g.pending_effects.len() {
+            if let Option::Some(eid) = g.pending_effects.try_get(i) {
+                if let Option::Some(enode) = g.nodes.try_get(widen_u64(eid)) {
+                    if enode.owner_depth < best_depth {
+                        best_depth = enode.owner_depth;
+                        best_pos = i;
+                    }
+                }
+            }
+        }
+
+        let last_pos = g.pending_effects.len() -% 1;
+        let Option::Some(chosen) = g.pending_effects.try_get(best_pos) else {
+            break;
+        };
+        if best_pos != last_pos {
+            if let Option::Some(tail_val) = g.pending_effects.try_get(last_pos) {
+                let _ = g.pending_effects.try_set(best_pos, tail_val);
+            }
+        }
+        g.pending_effects.truncate(last_pos);
+
+        if let Option::Some(node) = g.nodes.try_get(widen_u64(chosen)) {
+            if !node.disposed && node.color != COLOR_CLEAN {
+                let _ = pull_node(inout g, SignalId { index: chosen });
+                executed = executed +% 1;
+            }
+        }
+    }
+    executed
+}
+
+test {
+    @test
+    fn diamond_glitch_freedom_and_early_cutoff() -> bool {
+        let mut g = graph_new();
+        let Option::Some(src) = create_state(inout g, 2) else {
+            return false;
+        };
+        let Option::Some(left_parity) = create_memo(inout g, COMBINE_PARITY, 1) else {
+            return false;
+        };
+        let Option::Some(right_parity) = create_memo(inout g, COMBINE_PARITY, 1) else {
+            return false;
+        };
+        let Option::Some(sink_sum) = create_memo(inout g, COMBINE_SUM, 2) else {
+            return false;
+        };
+
+        let _ = link_dep(inout g, src, left_parity);
+        let _ = link_dep(inout g, src, right_parity);
+        let _ = link_dep(inout g, left_parity, sink_sum);
+        let _ = link_dep(inout g, right_parity, sink_sum);
+
+        let initial_val = pull_node(inout g, sink_sum);
+        if initial_val != 0 {
+            return false;
+        }
+
+        // Updating 2 -> 4 preserves parity (0 == 0) on both branches: early cutoff skips sink_sum.
+        let _ = write_state(inout g, src, 4);
+        let after_even = pull_node(inout g, sink_sum);
+        let evals_after_cutoff = match g.nodes.try_get(widen_u64(sink_sum.index)) {
+            Option::Some(n) => n.eval_count,
+            Option::None => 99,
+        };
+
+        // Updating 4 -> 5 flips both branches to 1; sink_sum evaluates once to 2 (never sees 1).
+        let _ = write_state(inout g, src, 5);
+        let after_odd = pull_node(inout g, sink_sum);
+        let evals_after_odd = match g.nodes.try_get(widen_u64(sink_sum.index)) {
+            Option::Some(n) => n.eval_count,
+            Option::None => 99,
+        };
+
+        after_even == 0 && evals_after_cutoff == 1 && after_odd == 2 && evals_after_odd == 2
+    }
+
+    @test
+    fn reentrant_write_rejected_when_frozen() -> bool {
+        let mut g = graph_new();
+        let Option::Some(src) = create_state(inout g, 10) else {
+            return false;
+        };
+        g.phase = PHASE_FROZEN_NOTIFY;
+        let accepted = write_state(inout g, src, 20);
+        !accepted && g.last_error == ERR_REENTRANT_SIGNAL
+    }
+}

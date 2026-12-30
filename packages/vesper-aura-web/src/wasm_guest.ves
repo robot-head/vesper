@@ -1,0 +1,316 @@
+// Standalone scalar-ABI WebAssembly guest exports (`VESPER_WASM_LIBRARY=1`,
+// manuscript §21 & §40.9). Exposes zero-import linear-memory entry points over
+// `@vesper-std/wasm`'s four 64-bit state cells (`0..3`) so browser hosts drive
+// mounts, resumable attachment, and synchronous event dispatch in one call per batch.
+
+use @vesper-std/wasm::{
+    wasm_memory_address,
+    wasm_memory_cell,
+    wasm_memory_copy,
+    wasm_memory_mark,
+    wasm_memory_reset,
+    wasm_memory_retain,
+    wasm_memory_set_cell,
+};
+use self::codes::{
+    ATTR_ARIA_LABEL,
+    ATTR_CLASS,
+    DISPATCH_FAULT,
+    DISPATCH_HAS_BATCH,
+    DISPATCH_OK,
+    DISPATCH_PREVENT_DEFAULT,
+    DISPATCH_STALE_HANDLE,
+    ERR_BAD_MAGIC,
+    ERR_BAD_VERSION,
+    ERR_BUDGET_EXCEEDED,
+    ERR_FORBIDDEN_ATTR,
+    ERR_FORBIDDEN_TAG,
+    ERR_NONE,
+    ERR_TRUNCATED_WIRE,
+    ERR_UNSAFE_URI,
+    EVENT_HEADER_BYTES,
+    EVT_CLICK,
+    INITIAL_GENERATION,
+    LISTEN_CLICK_BIT,
+    MAX_EVENT_PAYLOAD_BYTES,
+    OP_SET_ATTR,
+    ROOT_SLOT,
+    TAG_BUTTON,
+    TAG_MAIN,
+    TAG_SPAN,
+    WebFault,
+};
+use self::reconcile::{
+    DomHandle,
+    begin_frame,
+    commit_frame,
+    mount_element,
+    session_new,
+    set_event_subscriptions,
+    set_text,
+};
+use self::ssr::append_decimal_u64;
+use self::wire::{decode_event_wire, push_checked_attr_cmd};
+
+// `@vesper-std/wasm` exposes 4 persistent 64-bit cells (`CELL_COUNT = 4`):
+// - CELL_RESULT (0): high 32 bits = error code, low 32 bits = batch wire pointer.
+// - CELL_BATCH_META (1): high 32 bits = batch wire byte length, low 32 bits = counter state.
+// - CELL_ARENA (2): high 32 bits = event ingress buffer pointer, low 32 bits = scratch mark.
+// - CELL_HANDLES (3): bits 48..63 = label slot, bits 32..47 = button slot, low 32 bits = button gen.
+const CELL_RESULT: u64 = 0;
+const CELL_BATCH_META: u64 = 1;
+const CELL_ARENA: u64 = 2;
+const CELL_HANDLES: u64 = 3;
+
+const SHIFT_32: u64 = 32;
+const SHIFT_48: u64 = 48;
+const LOW_32_MASK: u64 = 0xFFFFFFFF;
+const LOW_16_MASK: u64 = 0xFFFF;
+const EVENT_SCRATCH_CAP: u64 = 4120;
+
+fn fault_to_code(f: WebFault) -> u32 {
+    match f {
+        WebFault::BadMagic => ERR_BAD_MAGIC,
+        WebFault::BadVersion => ERR_BAD_VERSION,
+        WebFault::TruncatedWire => ERR_TRUNCATED_WIRE,
+        WebFault::BudgetExceeded => ERR_BUDGET_EXCEEDED,
+        WebFault::ForbiddenTag => ERR_FORBIDDEN_TAG,
+        WebFault::ForbiddenAttr => ERR_FORBIDDEN_ATTR,
+        WebFault::UnsafeUri => ERR_UNSAFE_URI,
+        _ => ERR_BUDGET_EXCEEDED,
+    }
+}
+
+fn store_error(code: u32) {
+    let ptr_low = wasm_memory_cell(CELL_RESULT) & LOW_32_MASK;
+    wasm_memory_set_cell(CELL_RESULT, (widen_u64(code) << SHIFT_32) | ptr_low);
+}
+
+fn store_batch_result(batch_ptr: u32, batch_len: u32, counter_val: u32) {
+    wasm_memory_set_cell(CELL_RESULT, widen_u64(batch_ptr));
+    wasm_memory_set_cell(
+        CELL_BATCH_META,
+        (widen_u64(batch_len) << SHIFT_32) | widen_u64(counter_val),
+    );
+}
+
+fn pack_handles(label_slot: u32, btn_slot: u32, btn_gen: u32) -> u64 {
+    ((widen_u64(label_slot) & LOW_16_MASK) << SHIFT_48)
+        | ((widen_u64(btn_slot) & LOW_16_MASK) << SHIFT_32)
+        | widen_u64(btn_gen)
+}
+
+fn unpack_label_slot(word: u64) -> u32 {
+    wrapping_u32((word >> SHIFT_48) & LOW_16_MASK)
+}
+
+fn unpack_button_slot(word: u64) -> u32 {
+    wrapping_u32((word >> SHIFT_32) & LOW_16_MASK)
+}
+
+fn unpack_button_gen(word: u64) -> u32 {
+    wrapping_u32(word & LOW_32_MASK)
+}
+
+fn format_counter_label(count: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "Count: ".as_bytes());
+    append_decimal_u64(inout text, count);
+    text
+}
+
+pub fn aura_web_batch_ptr() -> u32 {
+    wrapping_u32(wasm_memory_cell(CELL_RESULT))
+}
+
+pub fn aura_web_batch_len() -> u32 {
+    wrapping_u32(wasm_memory_cell(CELL_BATCH_META) >> SHIFT_32)
+}
+
+pub fn aura_web_error() -> u32 {
+    wrapping_u32(wasm_memory_cell(CELL_RESULT) >> SHIFT_32)
+}
+
+pub fn aura_web_alloc_event(byte_len: u32) -> u32 {
+    let max_frame = wrapping_u32(EVENT_HEADER_BYTES) +% MAX_EVENT_PAYLOAD_BYTES;
+    if widen_u64(byte_len) > EVENT_SCRATCH_CAP || byte_len > max_frame {
+        store_error(ERR_BUDGET_EXCEEDED);
+        return 0;
+    }
+    let arena_word = wasm_memory_cell(CELL_ARENA);
+    let existing_ptr = wrapping_u32(arena_word >> SHIFT_32);
+    if existing_ptr != 0 {
+        store_error(ERR_NONE);
+        return existing_ptr;
+    }
+    let mut buf = ChunkSeq::with_capacity[u8](EVENT_SCRATCH_CAP);
+    buf.resize(EVENT_SCRATCH_CAP, 0);
+    let ptr = wasm_memory_address(in buf.as_slice());
+    let scratch_mark = wasm_memory_mark();
+    wasm_memory_set_cell(
+        CELL_ARENA,
+        (widen_u64(ptr) << SHIFT_32) | (scratch_mark & LOW_32_MASK),
+    );
+    store_error(ERR_NONE);
+    wasm_memory_retain();
+    ptr
+}
+
+// Mounts a baseline interactive counter shell and publishes the initial binary
+// mutation command batch in guest linear memory (1 boundary crossing).
+pub fn aura_web_init(initial_count: u32) -> u32 {
+    let arena_word = wasm_memory_cell(CELL_ARENA);
+    let scratch_mark = arena_word & LOW_32_MASK;
+    if scratch_mark != 0 {
+        wasm_memory_reset(scratch_mark);
+    }
+
+    let mut sess = session_new();
+    begin_frame(inout sess, false);
+    let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+
+    let main_h = match mount_element(inout sess, root, TAG_MAIN) {
+        Result::Ok(h) => h,
+        Result::Err(f) => {
+            store_error(fault_to_code(f));
+            return 0;
+        },
+    };
+    let _ = push_checked_attr_cmd(
+        inout sess.writer,
+        OP_SET_ATTR,
+        ATTR_CLASS,
+        main_h.slot,
+        main_h.generation,
+        in "vesper-aura-shell".as_bytes(),
+    );
+
+    let label_h = match mount_element(inout sess, main_h, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(f) => {
+            store_error(fault_to_code(f));
+            return 0;
+        },
+    };
+    let label_bytes = format_counter_label(widen_u64(initial_count));
+    let _ = set_text(inout sess, label_h, in label_bytes.as_slice());
+
+    let btn_h = match mount_element(inout sess, main_h, TAG_BUTTON) {
+        Result::Ok(h) => h,
+        Result::Err(f) => {
+            store_error(fault_to_code(f));
+            return 0;
+        },
+    };
+    let _ = push_checked_attr_cmd(
+        inout sess.writer,
+        OP_SET_ATTR,
+        ATTR_ARIA_LABEL,
+        btn_h.slot,
+        btn_h.generation,
+        in "Increment counter".as_bytes(),
+    );
+    let _ = set_text(inout sess, btn_h, in "Increment".as_bytes());
+    let _ = set_event_subscriptions(inout sess, btn_h, LISTEN_CLICK_BIT, LISTEN_CLICK_BIT);
+
+    let written = wrapping_u32(commit_frame(inout sess));
+    let batch_addr = wasm_memory_address(in sess.writer.wire_bytes.as_slice());
+
+    store_batch_result(batch_addr, written, initial_count);
+    wasm_memory_set_cell(CELL_HANDLES, pack_handles(label_h.slot, btn_h.slot, btn_h.generation));
+    wasm_memory_retain();
+    written
+}
+
+// Processes one 24-byte `WebEventWire` frame synchronously, validating the
+// generational `(slot, gen)` target and publishing an O(Delta) patch batch.
+pub fn aura_web_dispatch_event(ptr: u32, byte_len: u32) -> u32 {
+    if widen_u64(byte_len) < EVENT_HEADER_BYTES || widen_u64(byte_len) > EVENT_SCRATCH_CAP {
+        store_error(ERR_TRUNCATED_WIRE);
+        return DISPATCH_FAULT;
+    }
+    if ptr == 0 {
+        store_error(ERR_TRUNCATED_WIRE);
+        return DISPATCH_FAULT;
+    }
+
+    let arena_word = wasm_memory_cell(CELL_ARENA);
+    let event_buf_ptr = wrapping_u32(arena_word >> SHIFT_32);
+    if event_buf_ptr != 0 {
+        let start = widen_u64(event_buf_ptr);
+        let at = widen_u64(ptr);
+        if at < start || (at +% widen_u64(byte_len)) > (start +% EVENT_SCRATCH_CAP) {
+            store_error(ERR_BUDGET_EXCEEDED);
+            return DISPATCH_FAULT;
+        }
+    }
+
+    let scratch_mark = arena_word & LOW_32_MASK;
+    if scratch_mark != 0 {
+        wasm_memory_reset(scratch_mark);
+    }
+
+    let mut local_wire = ChunkSeq::with_capacity[u8](widen_u64(byte_len));
+    local_wire.resize(widen_u64(byte_len), 0);
+    wasm_memory_copy(ptr, wasm_memory_address(in local_wire.as_slice()), byte_len);
+
+    let ev = match decode_event_wire(in local_wire.as_slice()) {
+        Result::Ok(d) => d,
+        Result::Err(f) => {
+            store_error(fault_to_code(f));
+            return DISPATCH_FAULT;
+        },
+    };
+
+    let handles = wasm_memory_cell(CELL_HANDLES);
+    let label_slot = unpack_label_slot(handles);
+    let btn_slot = unpack_button_slot(handles);
+    let btn_gen = unpack_button_gen(handles);
+    if ev.target_slot != btn_slot || ev.target_gen != btn_gen {
+        return DISPATCH_STALE_HANDLE;
+    }
+    if ev.event_kind != EVT_CLICK {
+        return DISPATCH_OK;
+    }
+
+    let prev_count = wrapping_u32(wasm_memory_cell(CELL_BATCH_META) & LOW_32_MASK);
+    let next_count = prev_count +% 1;
+
+    let mut sess = session_new();
+    begin_frame(inout sess, false);
+    while sess.slots.len() <= widen_u64(label_slot) {
+        let _ = mount_element(
+            inout sess,
+            DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION },
+            TAG_SPAN,
+        );
+    }
+    sess.writer.commands.clear();
+    let label_bytes = format_counter_label(widen_u64(next_count));
+    let _ = set_text(
+        inout sess,
+        DomHandle { slot: label_slot, generation: INITIAL_GENERATION },
+        in label_bytes.as_slice(),
+    );
+    let written = wrapping_u32(commit_frame(inout sess));
+    let batch_addr = wasm_memory_address(in sess.writer.wire_bytes.as_slice());
+
+    store_batch_result(batch_addr, written, next_count);
+    wasm_memory_retain();
+    DISPATCH_PREVENT_DEFAULT | DISPATCH_HAS_BATCH
+}
+
+// Attaches an SSR-rendered interactive `[data-v="slot:gen"]` slot in O(1)
+// so early queued events and live delegated clicks target the resumed generation.
+pub fn aura_web_resume_slot(slot: u32, generation: u32, listen_mask: u32) {
+    let handles = wasm_memory_cell(CELL_HANDLES);
+    let cur_label = unpack_label_slot(handles);
+    let cur_btn = unpack_button_slot(handles);
+    let cur_gen = unpack_button_gen(handles);
+    if (listen_mask & widen_u32(LISTEN_CLICK_BIT)) != 0 {
+        wasm_memory_set_cell(CELL_HANDLES, pack_handles(cur_label, slot, generation));
+    } else {
+        wasm_memory_set_cell(CELL_HANDLES, pack_handles(slot, cur_btn, cur_gen));
+    }
+    store_error(ERR_NONE);
+}
