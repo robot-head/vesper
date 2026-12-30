@@ -36,7 +36,7 @@ pub use @vesper/codegen-control-emit::{
     session_data_addr_v2,
 };
 use @vesper/codegen-control-emit::{emit_session_exit, emit_session_violation};
-use @vesper/codegen-scalar::{SESSION_RECURSION, codegen_scalar_session_plan};
+use @vesper/codegen-scalar::codegen_scalar_session_plan;
 use @vesper/codegen-scalar-emit::body::{SessionEmit, emit_session_body_words_why};
 use @vesper/codegen-scalar::body::SessionOpSpec;
 use @vesper/cranelift-native::api::{
@@ -228,19 +228,17 @@ pub fn define_session_main(
     sig_param(inout m, run_sig, i32_ty);
     sig_param(inout m, run_sig, i32_ty);
     sig_param(inout m, run_sig, i32_ty);
-    // A scalar session has no descriptor. An empty local symbol would
-    // refer to an absent read-only section in the ELF object.
-    let desc = if has_desc {
-        let data = intern_readonly_data(inout m, in descriptor, WORD_BYTES);
-        if is_invalid_data(data) {
+    // Only a typed run reads the descriptor, and an empty one has nowhere to go
+    // in the object file.
+    let mut desc_id = DataId { id: 0 };
+    if has_desc {
+        desc_id = intern_readonly_data(inout m, in descriptor, WORD_BYTES);
+        if is_invalid_data(desc_id) {
             return module_error_text(in m);
         }
         sig_param(inout m, run_sig, ptr);
         sig_param(inout m, run_sig, i32_ty);
-        Option::Some(data)
-    } else {
-        Option::None
-    };
+    }
     sig_return(inout m, run_sig, i32_ty);
     let run_sym = if has_desc {
         TYPED_RUN_SYMBOL
@@ -275,7 +273,7 @@ pub fn define_session_main(
     args.push(bytes_val.id);
     args.push(effects_val.id);
     args.push(reads_val.id);
-    if let Option::Some(desc_id) = desc {
+    if has_desc {
         let gv = import_data(inout b, in m, desc_id);
         args.push(ins_symbol_value(inout b, ptr, gv).id);
         args.push(ins_iconst(inout b, i32_ty, wrapping_i64(descriptor.len())).id);
@@ -285,11 +283,7 @@ pub fn define_session_main(
     let status = inst_result(inout b, 0);
     ins_return1(inout b, status);
     seal_all_blocks(inout b);
-    if !builder_finalize(inout b) {
-        let why = b.raw.error_text();
-        builder_free(sink b);
-        return why;
-    }
+    builder_finalize(inout b);
     let ok = define_function(inout m, main_id, sink b);
     if !ok {
         return module_error_text(in m);
@@ -498,10 +492,6 @@ pub fn define_session_entry(
     return_vector(inout m.raw.work.ids, sink session_effects);
     if !planned {
         let mut err = ChunkSeq::new[u8]();
-        if plan_why == SESSION_RECURSION {
-            err.extend(in "a recursive session helper cannot be inlined".as_bytes());
-            return (false, FuncId { id: 0 }, err);
-        }
         err.extend(in "session entry planning failed (why=".as_bytes());
         push_decimal(inout err, plan_why);
         err.push(ASCII_CLOSE_PAREN);
@@ -619,11 +609,6 @@ pub fn define_session_entry(
     session_complete(inout b, ctx, scalar, res_kind, val, violation);
     seal_all_blocks(inout b);
     builder_finalize(inout b);
-    if !b.raw.is_finalized() {
-        let why = b.raw.error_text();
-        builder_free(sink b);
-        return (false, FuncId { id: 0 }, why);
-    }
     let fresh_words = builder_freshness_words(inout b, ctx, park_fn);
     let mut fresh_err = ChunkSeq::new[u8]();
     if !check_words(in fresh_words.as_slice(), inout fresh_err) {

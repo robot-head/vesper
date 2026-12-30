@@ -14,7 +14,6 @@ use @vesper/native-lib::verification::VERIFY_SOURCE;
 // there, or an empty file when native-lib refused it.
 use self::assembly::{assemble_plan, bound_functions};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, u64_at};
-use @vesper/driver::pulse_link::plan_workers;
 use @vesper/export-build::{EXTERN_SYMBOL_PREFIX, link_target_known, plan_unresolved, target_os};
 use @vesper/export-build::calls_input::{
     CALLS_OK,
@@ -37,7 +36,8 @@ use @vesper/native-lib::{
     executable_inline_words,
     executable_instance_batch,
     executable_main,
-    executable_object_planned,
+    executable_object_batched,
+    executable_object_walked,
     executable_plans_probe,
     executable_refusals,
     executable_walk,
@@ -255,12 +255,6 @@ fn park_request_file(
     }
 }
 
-enum RequestKind: _ {
-    Build = 0,
-    Emit = 1,
-    Standalone = 2,
-}
-
 // The front end's step: the request (`OBJECT_BUILT`) or the front end's
 // error (`OBJECT_NO_CALLS`) at `object`, or `STEP_IO`.
 fn request_step(
@@ -270,7 +264,7 @@ fn request_step(
     in object: Slice[u8],
     profile: bool,
     keep_clif: bool,
-    kind: u8,
+    emit: bool,
     optimize: bool,
     verifiers: u64,
     in policy: Slice[u8],
@@ -290,11 +284,9 @@ fn request_step(
     );
     profile_heap(profile, in "park_native_request");
     region_entry = calls.region_entry;
-    if kind == RequestKind::Emit && calls.declined == CALLS_OK {
+    if emit && calls.declined == CALLS_OK {
         mark_emit_entry(inout calls);
     }
-    let eligible = calls.worker_eligible;
-    plan_workers(inout calls.links, eligible, kind == RequestKind::Build);
     park_calls(in calls, in triple, in entry, in object, keep_clif, optimize)
 }
 
@@ -380,7 +372,7 @@ pub fn park_request_optimized(
         in object,
         false,
         false,
-        RequestKind::Build,
+        false,
         optimize,
         EMPTY_VERIFIER_SET,
         in "".as_bytes(),
@@ -407,7 +399,7 @@ pub fn park_request_verified(
         in object,
         false,
         false,
-        RequestKind::Build,
+        false,
         optimize,
         verifiers,
         in policy,
@@ -434,7 +426,7 @@ pub fn park_request_emit(
         in object,
         false,
         false,
-        RequestKind::Emit,
+        true,
         optimize,
         EMPTY_VERIFIER_SET,
         in "".as_bytes(),
@@ -461,7 +453,7 @@ pub fn park_request_clif(
         in object,
         false,
         true,
-        RequestKind::Emit,
+        true,
         optimize,
         EMPTY_VERIFIER_SET,
         in "".as_bytes(),
@@ -475,16 +467,6 @@ pub fn park_request_profiled(
     in object: Slice[u8],
     profile: bool,
 ) -> u64 eff [Ffi[StdFs]] {
-    park_builder_request(in root, in triple, in object, profile, false)
-}
-
-pub fn park_builder_request(
-    in root: Slice[u8],
-    in triple: Slice[u8],
-    in object: Slice[u8],
-    profile: bool,
-    worker_hint: bool,
-) -> u64 eff [Ffi[StdFs]] {
     let mut region_entry = false;
     park_request_kept(
         in root,
@@ -493,11 +475,7 @@ pub fn park_builder_request(
         in object,
         profile,
         false,
-        if worker_hint {
-            RequestKind::Build
-        } else {
-            RequestKind::Standalone
-        },
+        false,
         OPTIMIZE,
         EMPTY_VERIFIER_SET,
         in "".as_bytes(),
@@ -512,7 +490,7 @@ fn park_request_kept(
     in object: Slice[u8],
     profile: bool,
     keep_clif: bool,
-    kind: u8,
+    emit: bool,
     optimize: bool,
     verifiers: u64,
     in policy: Slice[u8],
@@ -526,7 +504,7 @@ fn park_request_kept(
         in object,
         profile,
         keep_clif,
-        kind,
+        emit,
         optimize,
         verifiers,
         in policy,
@@ -1002,11 +980,6 @@ fn refusals_phase(in object: Slice[u8]) -> Built eff [Ffi[StdFs], Ffi[CodegenPro
 // object; the others leave the parked request), or `STEP_IO`.
 pub fn object_phase(in object: Slice[u8], phase: u64) -> Built
     eff [Ffi[StdFs], Ffi[CodegenProgress]] {
-    object_phase_with_workers(in object, phase, false)
-}
-
-pub fn object_phase_with_workers(in object: Slice[u8], phase: u64, workers: bool) -> Built
-    eff [Ffi[StdFs], Ffi[CodegenProgress]] {
     let walk_path = beside(in object, in WALK_SUFFIX);
     if phase == PHASE_REFUSALS {
         return refusals_phase(in object);
@@ -1056,22 +1029,17 @@ pub fn object_phase_with_workers(in object: Slice[u8], phase: u64, workers: bool
                     in main.as_slice(),
                     in batches.as_slice(),
                 )
-            } else {
-                let batched = phase == PHASE_OBJECT_BATCHED;
-                let batches = if batched {
-                    let path = beside(in object, in INSTANCES_SUFFIX);
-                    read_path(in path.as_slice())
-                } else {
-                    ChunkSeq::new[u8]()
-                };
-                executable_object_planned(
+            } else if phase == PHASE_OBJECT_BATCHED {
+                let path = beside(in object, in INSTANCES_SUFFIX);
+                let batches = read_path(in path.as_slice());
+                executable_object_batched(
                     in req.as_slice(),
                     in walk.as_slice(),
                     in main.as_slice(),
                     in batches.as_slice(),
-                    batched,
-                    workers,
                 )
+            } else {
+                executable_object_walked(in req.as_slice(), in walk.as_slice(), in main.as_slice())
             }
         };
         // Written from where the bytes are: a compiler-sized walk file is

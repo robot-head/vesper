@@ -36,10 +36,6 @@ use @vesper/check-data::names::{
     OUT_INITIALIZE,
     OUT_STORAGE,
     PATTERN_REST,
-    PULSE_JOIN_HANDLE,
-    PULSE_PRIVATE,
-    PULSE_SCHEDULER,
-    PULSE_WITH_SCOPE,
     REGION_DEREF_WORD,
     STRUCT_BASE,
 };
@@ -4434,11 +4430,6 @@ fn resolve_label(inout ck: Ck, inst: Inst, in args: ChunkSeq[u32]) -> u32 {
                 return cap_label(inout ck, i);
             }
         }
-        // A closure can pass a differently typed request on to its
-        // installer. It cannot take the brand of an unrelated nursery.
-        if ck.ctx.names.spells(inst.name, in PULSE_SCHEDULER.as_bytes()) {
-            return 0;
-        }
     }
     for i in 0..total {
         if cap_at(in ck, i).name == inst.name {
@@ -5132,9 +5123,6 @@ fn construct(
     };
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
     let variant = ck.ctx.world.variant(ctor & 4294967295);
-    if private_protocol(in ck, adt.name) {
-        error(inout ck, PULSE_PRIVATE, start, end);
-    }
     if is_prelude_box(in ck, adt) {
         error(
             inout ck,
@@ -5452,17 +5440,14 @@ pub fn place_of(in ck: Ck, e: u32, inout path: ChunkSeq[u32]) -> u32 {
     NONE32
 }
 
-fn private_protocol(in ck: Ck, owner: u32) -> bool {
-    ck.ctx.names.private_pulse(owner, ck.fsig(ck.current).name)
-}
-
 // `World::field(ty, path)`.
-pub fn field_path(inout ck: Ck, ty: u32, in path: ChunkSeq[u32]) -> Option[u32] {
+pub fn field_path(
+    inout ck.{ctx.names, ctx.types, ctx.world}: Ck,
+    ty: u32,
+    in path: ChunkSeq[u32],
+) -> Option[u32] {
     let mut field_ty = ty;
     for i in 0..path.len() {
-        if private_protocol(in ck, ck.ctx.types.name(field_ty)) {
-            return Option::None;
-        }
         field_ty = field_step(
             inout ck.ctx.types,
             in ck.ctx.names,
@@ -5482,16 +5467,19 @@ const REPR_FIELD: Str = "repr";
 const PRIVATE_REPR_FIELD: Str = "$repr";
 const PRIVATE_PROJECTION: Str = "E1598 private quotient representation";
 
-// Distinguish private projections from an unknown field. Only a failed
-// public lookup can expose a quotient's hidden representation.
-fn report_private_projection(inout ck: Ck, base: u32, in path: ChunkSeq[u32], ex: Ex) -> bool {
+// Only a failed public lookup can expose the hidden field installed by
+// quotient elaboration. Ordinary records can have a public repr field.
+fn private_projection(
+    inout ck.{ctx.names, ctx.types, ctx.world}: Ck,
+    base: u32,
+    in path: ChunkSeq[u32],
+) -> bool {
     let private = ck.ctx.names.lookup(in PRIVATE_REPR_FIELD.as_bytes());
+    if private == NONE32 {
+        return false;
+    }
     let mut ty = base;
     for name in path.as_slice() {
-        if private_protocol(in ck, ck.ctx.types.name(ty)) {
-            error(inout ck, PULSE_PRIVATE, ex.start, ex.end);
-            return true;
-        }
         let next = field_step(
             inout ck.ctx.types,
             in ck.ctx.names,
@@ -5501,8 +5489,7 @@ fn report_private_projection(inout ck: Ck, base: u32, in path: ChunkSeq[u32], ex
             false,
         );
         if next == NONE32 {
-            if private != NONE32
-                && ck.ctx.names.spells(name, in REPR_FIELD.as_bytes())
+            return ck.ctx.names.spells(name, in REPR_FIELD.as_bytes())
                 && field_step(
                     inout ck.ctx.types,
                     in ck.ctx.names,
@@ -5511,12 +5498,7 @@ fn report_private_projection(inout ck: Ck, base: u32, in path: ChunkSeq[u32], ex
                     private,
                     false,
                 )
-                    != NONE32
-            {
-                error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
-                return true;
-            }
-            return false;
+                    != NONE32;
         }
         ty = next;
     }
@@ -5625,7 +5607,8 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
         if let Option::Some(path_ty) = field_path(inout ck, root_ty, in path) {
             return path_ty;
         }
-        if report_private_projection(inout ck, root_ty, in path, ex) {
+        if private_projection(inout ck, root_ty, in path) {
+            error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
             return hole;
         }
         if string_update_on_str(inout ck, root_ty, in path) {
@@ -5669,7 +5652,8 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let mut step: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     step.push(ex.y);
     let Option::Some(field_ty) = field_path(inout ck, base_ty, in step) else {
-        if report_private_projection(inout ck, base_ty, in step, ex) {
+        if private_projection(inout ck, base_ty, in step) {
+            error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
             return hole;
         }
         let follows = untyped(in ck, base_ty);
@@ -6569,9 +6553,6 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
     };
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
     let variant = ck.ctx.world.variant(ctor & 4294967295);
-    if private_protocol(in ck, adt.name) {
-        error(inout ck, PULSE_PRIVATE, extra.start, extra.end);
-    }
     let ty_node = ck.ctx.types.node(ty);
     let generics = generic_names(in ck, adt);
     let mut vars = vars_new();
@@ -7488,10 +7469,10 @@ pub fn match_guard(in ck: Ck, body: u32) -> u32 {
 
 // ----- closures ---------------------------------------------------------------
 
-// `ty` with the callback's mode and effect row.
-fn with_arrow(inout ck.{ctx.types, work.ids, work.bytes}: Ck, ty: u32, m: u8, row: u32) -> u32 {
+// `ty` (a function type) with mode `m`.
+fn with_mode(inout ck.{ctx.types, work.ids, work.bytes}: Ck, ty: u32, m: u8) -> u32 {
     let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Fn || (node.mode == m && node.r2 == row) {
+    if node.kind != TyKind::Fn || node.mode == m {
         return ty;
     }
     let mut items = take_vector[u32](inout ck.work.ids);
@@ -7501,7 +7482,7 @@ fn with_arrow(inout ck.{ctx.types, work.ids, work.bytes}: Ck, ty: u32, m: u8, ro
         passes.push(ck.ctx.types.param_pass(ty, i));
     }
     let updated = ck.ctx.types
-        .mk_with(TyKind::Fn, m, node.name, in items, in passes, node.r, row, node.lit);
+        .mk_with(TyKind::Fn, m, node.name, in items, in passes, node.r, node.r2, node.lit);
     return_vector[u32](inout ck.work.ids, sink items);
     return_vector[u8](inout ck.work.bytes, sink passes);
     updated
@@ -7817,12 +7798,6 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         }
     } else {
         row_insts = resolved;
-        for i in 0..w(sig.inst_count) {
-            let inst = ck.inst(add(w(sig.inst_start), i));
-            if ck.ctx.types.is_row_var_effect(inst.name) {
-                row_insts.push(inst);
-            }
-        }
     }
     if !infer_row {
         closure_observed(inout ck, frame.obs_start);
@@ -7839,23 +7814,18 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     };
     let mut effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
     let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-    let mut tail = if infer_row { frame.tail } else { sig.row_tail };
     for i in 0..row_insts.len() {
         let inst = match row_insts.try_get(i) {
             Option::Some(r) => r,
             Option::None => continue,
         };
-        if ck.ctx.types.is_row_var_effect(inst.name) && tail == 0 {
-            tail = inst.label;
-            continue;
-        }
         let arg_start = n32(args.len());
         for j in 0..w(inst.arg_count) {
             args.push(u32_at(in ck.inst_args, add(w(inst.arg_start), j)));
         }
         effs.push(EffNode { label: inst.label, name: inst.name, a: arg_start, n: inst.arg_count });
     }
-    let row = ck.ctx.types.mk_row(in effs, in args, tail);
+    let row = ck.ctx.types.mk_row(in effs, in args, frame.tail);
     let checked_result = ck.ctx.types
         .mk_with(TyKind::Fn, closure_mode, 0, in params, in passes, closure_result, row, 0);
     return_vector[u32](inout ck.work.ids, sink params);
@@ -8358,9 +8328,9 @@ fn require_non_var_row_effects(inout ck: Ck, row_var_1based: u32, in vars: Vars)
 
 // The innermost closure performs the effects of the row variable `tail` (its
 // name + 1), at the span `start..end`: its inferred row carries it. A variable
-// the checked function's row does not declare is E0406. The first variable
-// goes in the tail and any additional ones in the effect list, as in a
-// written row. The closure requires these capabilities at invocation.
+// the checked function's row does not declare is E0406. A closure with a
+// written row, a second variable, or a handler inside the closure is not
+// handled.
 fn closure_tail(inout ck: Ck, tail: u32, start: u64, end: u64) {
     if !sig_has_row_var(in ck, ck.fsig(ck.current), tail) {
         cannot_infer_row(inout ck, tail, start, end);
@@ -8371,28 +8341,8 @@ fn closure_tail(inout ck: Ck, tail: u32, start: u64, end: u64) {
         ck.skip = true;
         return;
     };
-    if handler_observing(in ck) {
-        observe_tail(inout ck, tail);
-    }
-    if !frame.infer {
-        if !sig_has_row_var(in ck, ck.fsig(frame.sig), tail) {
-            ck.skip = true;
-        }
-        return;
-    }
-    if frame.tail == tail {
-        return;
-    }
-    if frame.tail != 0 {
-        for i in frame.obs_start..ck.observed.len() {
-            if let Option::Some(seen) = ck.observed.try_get(i) {
-                if ck.ctx.types.is_row_var_effect(seen.name) && seen.label == tail {
-                    return;
-                }
-            }
-        }
-        ck.observed
-            .push(Inst { name: ck.ctx.types.s_row_var, label: tail, arg_start: 0, arg_count: 0 });
+    if !frame.infer || handler_observing(in ck) || (frame.tail != 0 && frame.tail != tail) {
+        ck.skip = true;
         return;
     }
     let marked = Frame {
@@ -8486,9 +8436,9 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
                 }
             } else {
                 require_bound_row_effects(inout ck, extra);
-            }
-            if ck.skip {
-                return;
+                if ck.skip {
+                    return;
+                }
             }
             continue;
         }
@@ -8760,11 +8710,6 @@ fn active_cap(inout ck: Ck, request: Inst) -> u64 {
             {
                 return i;
             }
-        }
-        // The caller's Scope[A] can coexist with the callback's
-        // Scope[B]. Leave B latent if only A is active at this site.
-        if ck.ctx.names.spells(request.name, in PULSE_SCHEDULER.as_bytes()) {
-            return NONE64;
         }
     }
     for i in 0..total {
@@ -10867,7 +10812,9 @@ fn unknown_field_write(
     let column = tiled_column_read(inout ck, root_ty, in path);
     if column != NONE32 {
         tiled_field_error(inout ck, column, ex);
-    } else if !report_private_projection(inout ck, root_ty, in path, ex) {
+    } else if private_projection(inout ck, root_ty, in path) {
+        error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
+    } else {
         let follows = untyped(in ck, root_ty) || lost(in ck, root);
         fail_if(
             inout ck,
@@ -11069,14 +11016,15 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     }
     let target_ex = ck.ex(ex.x);
     let target_bind = binding(in ck, bind_index);
-    // A previous statement may already have joined the child. Only
-    // the nursery ownership walk knows if this slot still owes a join.
-    let can_reinitialize = path.is_empty()
+    let reinitializes_consumed = path.is_empty()
         && ex.y == 0
+        && target_bind.mutable
         && target_bind.pass == P_SINK
-        && (is_join_handle(in ck, expected)
-            || (target_bind.mutable && expr_consumes_name(in ck, ex.z, root)));
-    if ex.b != OUT_INITIALIZE && mode(in ck, expected) == TyMode::Linear && !can_reinitialize {
+        && expr_consumes_name(in ck, ex.z, root);
+    if ex.b != OUT_INITIALIZE
+        && mode(in ck, expected) == TyMode::Linear
+        && !reinitializes_consumed
+    {
         error(
             inout ck,
             "E0302 assignment cannot discard an existing linear value",
@@ -11088,10 +11036,6 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let checked_result = ck.ctx.types.unit;
     return_vector[u32](inout ck.work.ids, sink path);
     checked_result
-}
-
-pub fn is_join_handle(in ck: Ck, ty: u32) -> bool {
-    ty != NONE32 && ck.ctx.names.spells(ck.ctx.types.name(ty), in PULSE_JOIN_HANDLE.as_bytes())
 }
 
 // Whether `expr_id` unconditionally consumes local binding `name` via an
@@ -14002,122 +13946,6 @@ fn apply_defaults(inout ck: Ck, sig: FnSig, inout vars: Vars) {
     }
 }
 
-// A handler can bind a type parameter solely through the instance it
-// supplies for a callback. Match only a unique instance on either side.
-// A named request must not be solved by an unrelated default handler.
-fn callback_instance(in ck: Ck, row_id: u32, head: EffNode) -> u32 {
-    let row = ck.ctx.types.row(row_id);
-    let mut found = NONE32;
-    for i in 0..w(row.n) {
-        let index = add(w(row.a), i);
-        let inst = ck.ctx.types.effect_at(index);
-        if inst.name != head.name || inst.n != head.n {
-            continue;
-        }
-        if inst.label != head.label {
-            if head.label != 0 || !is_latent_request(in ck, inst.label) {
-                continue;
-            }
-            let mut text = ChunkSeq::new[u8]();
-            ck.ctx.names.write(inst.label -% 1, inout text);
-            if !latent_label_part(in text).is_empty() {
-                continue;
-            }
-        }
-        if found != NONE32 {
-            return NONE32;
-        }
-        found = n32(index);
-    }
-    found
-}
-
-// A bare Scope with no concrete request is a requirement for a
-// nursery. Only an unlabelled or latent marker can use the instance
-// supplied by with_scope[T]. A concrete request keeps its own T.
-pub const SCOPE_RESULT_ARGS: u32 = 1;
-
-fn bind_scope_marker(inout ck: Ck, actual: u32, target: u32) -> u32 {
-    let got = ck.ctx.types.node(actual);
-    let wanted = ck.ctx.types.node(target);
-    if got.kind != TyKind::Fn || wanted.kind != TyKind::Fn {
-        return actual;
-    }
-    let name = ck.ctx.names.lookup(in PULSE_SCHEDULER.as_bytes());
-    let marker = EffNode { label: 0, name, a: 0, n: 0 };
-    let at = callback_instance(in ck, got.r2, marker);
-    if at == NONE32 {
-        return actual;
-    }
-    let head = EffNode { label: 0, name, a: 0, n: SCOPE_RESULT_ARGS };
-    let supply = callback_instance(in ck, wanted.r2, head);
-    if supply == NONE32 {
-        return actual;
-    }
-    let instance = ck.ctx.types.effect_at(w(supply));
-    if open_type(in ck, item(in ck.ctx.types, w(instance.a))) {
-        return actual;
-    }
-    let row = ck.ctx.types.row(got.r2);
-    let mut bound = row_buf(in ck.ctx.types, ck.ctx.types.empty_row);
-    bound.tail = row.tail;
-    for i in 0..w(row.n) {
-        let index = add(w(row.a), i);
-        let entry = if index == w(at) {
-            instance
-        } else {
-            ck.ctx.types.effect_at(index)
-        };
-        if !bound.contains(in ck.ctx.types, entry) {
-            bound.push(in ck.ctx.types, entry);
-        }
-    }
-    let row_id = bound.finish(inout ck.ctx.types);
-    with_arrow(inout ck, actual, got.mode, row_id)
-}
-
-// Solve the arguments of the supplied instance (e.g. Scope[T]) before
-// inferring the open tail. Once T is known, instantiate_latent can remove
-// exactly that request from the effects that the caller must supply.
-fn infer_callback(
-    inout ck: Ck,
-    formal: u32,
-    actual: u32,
-    in generics: ChunkSeq[u32],
-    inout vars: Vars,
-) -> u32 {
-    let want = ck.ctx.types.node(formal);
-    let got = ck.ctx.types.node(actual);
-    if want.kind != TyKind::Fn || got.kind != TyKind::Fn {
-        return actual;
-    }
-    let row = ck.ctx.types.row(want.r2);
-    let known = ck.ctx.world.k;
-    let mut matched = false;
-    for i in 0..w(row.n) {
-        let head = ck.ctx.types.effect_at(add(w(row.a), i));
-        if head.n == 0 || callback_instance(in ck, want.r2, head) == NONE32 {
-            continue;
-        }
-        let at = callback_instance(in ck, got.r2, head);
-        if at == NONE32 {
-            continue;
-        }
-        let inst = ck.ctx.types.effect_at(w(at));
-        for j in 0..w(head.n) {
-            let pattern = item(in ck.ctx.types, add(w(head.a), j));
-            let value = item(in ck.ctx.types, add(w(inst.a), j));
-            infer(inout ck.ctx.types, known, pattern, value, in generics, inout vars);
-        }
-        matched = true;
-    }
-    if !matched {
-        return actual;
-    }
-    let target = substitute(inout ck.ctx.types, formal, in vars);
-    instantiate_latent(inout ck, actual, target)
-}
-
 fn apply_args_loaned(
     inout ck: Ck,
     sig: FnSig,
@@ -14296,24 +14124,7 @@ fn apply_args_loaned(
         if param.pass == P_INOUT && place == NONE32 && !lent_literal && !lent_value {
             error(inout ck, E0300_INOUT_PLACE, arg_ex.start, arg_ex.end);
         }
-        let mut context = with_infer(in ck, in vars, in generics);
-        // Sibling callbacks can contribute different effects to a shared
-        // row. Keep its tail open while checking each argument. Inference
-        // combines their effects in vars, and the final pass checks
-        // every callback against the union. A written row stays fixed.
-        let formal = ck.ctx.types.node(param.ty);
-        if formal.kind == TyKind::Fn {
-            let tail = ck.ctx.types.row(formal.r2).tail;
-            if tail != 0 {
-                let name = tail -% 1;
-                if vars.get(name) != NONE32
-                    && has_label(in generics, name)
-                    && !has_label(in fixed_names, name)
-                {
-                    context.set(name, hole);
-                }
-            }
-        }
+        let context = with_infer(in ck, in vars, in generics);
         enter_regions(inout ck, sig, ex, false);
         let target = capability_target(inout ck, sig, param.ty, in context);
         leave_regions(inout ck);
@@ -14415,8 +14226,7 @@ fn apply_args_loaned(
             mark_shared_view_operand(inout ck, arg.expr, checked_arg);
         }
         let checked = if lent {
-            let row = ck.ctx.types.node(checked_arg).r2;
-            with_arrow(inout ck, checked_arg, target_node.mode, row)
+            with_mode(inout ck, checked_arg, target_node.mode)
         } else {
             checked_arg
         };
@@ -14442,13 +14252,6 @@ fn apply_args_loaned(
             checked
         };
         let actual = generic_option_argument(inout ck, sig, param.ty, actual);
-        let actual = if target_node.kind == TyKind::Fn
-            && ck.ctx.names.spells(sig.name, in PULSE_WITH_SCOPE.as_bytes())
-        {
-            bind_scope_marker(inout ck, actual, target)
-        } else {
-            actual
-        };
         // A lent closure owns nothing. Its linear mode above belongs to
         // the parameter, so the caller has no temporary to consume.
         if param.pass != P_SINK
@@ -14458,11 +14261,6 @@ fn apply_args_loaned(
         {
             borrowed_temporary_error(inout ck, arg.expr);
         }
-        let actual = if open && target_node.kind == TyKind::Fn {
-            infer_callback(inout ck, param.ty, actual, in generics, inout vars)
-        } else {
-            actual
-        };
         infer(inout ck.ctx.types, known, param.ty, actual, in generics, inout vars);
         for fi in 0..fixed_names.len() {
             restore_fixed_row(

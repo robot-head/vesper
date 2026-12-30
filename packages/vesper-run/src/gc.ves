@@ -139,7 +139,7 @@ fn reach_all(in m: M, inout live: Live, in values: Slice[Val]) {
     }
 }
 
-fn trace_table(in m: M) -> Live {
+fn traced(in m: M) -> Live {
     let mut live = Live {
         seqs: ChunkSeq::new[u8](),
         aggs: ChunkSeq::new[u8](),
@@ -149,11 +149,6 @@ fn trace_table(in m: M) -> Live {
     live.seqs.resize(m.seqs.len(), 0);
     live.aggs.resize(m.heap.len(), 0);
     live.slices.resize(m.slices.len(), 0);
-    live
-}
-
-fn traced(in m: M) -> Live {
-    let mut live = trace_table(in m);
     reach(in m, inout live, m.ret_value);
     reach_all(in m, inout live, in m.vals.as_slice());
     reach_all(in m, inout live, in m.cells.as_slice());
@@ -172,11 +167,6 @@ fn traced(in m: M) -> Live {
             reach(in m, inout live, boxed.value);
         }
     }
-    follow(in m, inout live);
-    live
-}
-
-fn follow(in m: M, inout live: Live) {
     while let Option::Some(row) = live.pending.pop() {
         let id = row / ROW_KINDS;
         if row % ROW_KINDS == AGG_ROW {
@@ -197,6 +187,7 @@ fn follow(in m: M, inout live: Live) {
             }
         }
     }
+    live
 }
 
 // Values are never changed in place, so a run of equal values shares one
@@ -260,7 +251,7 @@ fn aggregates(
             names.push(m.kid_names.try_get(i).unwrap_or(0));
         }
     }
-    let dead = Agg { ctor: 0, resource: 0, kid_start: 0, kid_count: 0 };
+    let dead = Agg { ctor: 0, kid_start: 0, kid_count: 0 };
     for i in 0..m.heap.len() {
         if let Option::Some(agg) = m.heap.try_get(i) {
             if live.aggs.try_get(i).unwrap_or(0) != LIVE {
@@ -276,12 +267,7 @@ fn aggregates(
                     names.push(m.kid_names.try_get(at).unwrap_or(0));
                 }
             }
-            rows.push(Agg {
-                ctor: agg.ctor,
-                resource: agg.resource,
-                kid_start,
-                kid_count: agg.kid_count,
-            });
+            rows.push(Agg { ctor: agg.ctor, kid_start, kid_count: agg.kid_count });
         }
     }
 }
@@ -408,10 +394,8 @@ fn closure_rows(in source: Slice[Cl]) -> ChunkSeq[Cl] {
         if let Option::Some(c) = source.try_get(i) {
             copy.push(Cl {
                 site: c.site,
-                ty: c.ty,
                 cap_start: c.cap_start,
                 cap_count: c.cap_count,
-                cancel_at_call: c.cancel_at_call,
                 ev_start: c.ev_start,
                 ev_count: c.ev_count,
             });
@@ -536,44 +520,6 @@ fn tiled_rows(in source: Slice[Ts]) -> ChunkSeq[Ts] {
         }
     }
     copy
-}
-
-// Worker arguments carry stable aggregate, slice, sequence and string
-// indices. Only value storage follows them into a freshly loaded machine.
-// No stack, handler, continuation or region allocator is inherited.
-pub fn worker_store(
-    in source: M,
-    argument: Val,
-    inout worker.{
-        heap,
-        kid_names,
-        kids,
-        lit_strs,
-        seq_items,
-        seqs,
-        slices,
-        str_bytes,
-        strs,
-        wides
-    }: M,
-) {
-    let mut live = trace_table(in source);
-    reach(in source, inout live, argument);
-    follow(in source, inout live);
-    sequences(in source, in live, inout worker.seqs, inout worker.seq_items);
-    aggregates(
-        in source,
-        in live,
-        inout worker.heap,
-        inout worker.kids,
-        inout worker.kid_names,
-        false,
-    );
-    worker.slices = slice_rows(in source, in live);
-    worker.strs = strings(in source.strs.as_slice());
-    worker.str_bytes = copy_seq[u8](in source.str_bytes);
-    worker.lit_strs = copy_seq[u64](in source.lit_strs);
-    worker.wides = wide_values(in source.wides.as_slice());
 }
 
 // The machine rebuilt in the heap's current top, sharing nothing with `m`.
@@ -705,8 +651,6 @@ pub fn compacted(inout m: M) -> M {
         flushes: copy_seq[bool](in m.flushes),
         float_modes: m.float_modes,
         atomic_fns: copy_seq[u64](in m.atomic_fns),
-        worker_mode: m.worker_mode,
-        work_request: m.work_request,
         vtab_starts: copy_seq[u64](in m.vtab_starts),
         vtab_slots: copy_seq[u64](in m.vtab_slots),
         slot_labels: copy_seq[u64](in m.slot_labels),
@@ -721,9 +665,6 @@ pub fn compacted(inout m: M) -> M {
         foreign_effect: m.foreign_effect,
         foreign_op: m.foreign_op,
         task_host: m.task_host,
-        nursery_host: m.nursery_host,
-        shared_arena: m.shared_arena,
-        empty_exchange: m.empty_exchange,
         task_effects: copy_seq[u32](in m.task_effects),
         probing: m.probing,
         probe_hits: copy_seq[u32](in m.probe_hits),
