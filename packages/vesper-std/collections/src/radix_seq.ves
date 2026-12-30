@@ -13,8 +13,6 @@
 // A snapshot is a handle into the sequence that made it and is meaningful
 // only with that sequence.
 
-fn none_id() -> u64 { 18446744073709551615 }
-
 // `x >> s`, and 0 when `s >= 64`.
 fn shr(x: u64, s: u64) -> u64 {
     if s >= 64 {
@@ -30,7 +28,7 @@ fn shr(x: u64, s: u64) -> u64 {
 
 // An immutable view of a `RadixSeq` at the moment of `freeze`.
 pub copy struct SeqSnapshot {
-    root: u64,
+    root: Option[u64],
     height: u64,
     len: u64,
 }
@@ -38,9 +36,9 @@ pub copy struct SeqSnapshot {
 pub struct RadixSeq[T] {
     elems: ChunkSeq[T],
     leaf_epoch: ChunkSeq[u64],
-    kids: ChunkSeq[u64],
+    kids: ChunkSeq[Option[u64]],
     node_epoch: ChunkSeq[u64],
-    root: u64,
+    root: Option[u64],
     height: u64,
     len: u64,
     epoch: u64,
@@ -58,9 +56,9 @@ pub fn radix_seq_new[T: mod copy]() -> RadixSeq[T] {
     RadixSeq {
         elems: ChunkSeq::new[T](),
         leaf_epoch: ChunkSeq::new[u64](),
-        kids: ChunkSeq::new[u64](),
+        kids: ChunkSeq::new[Option[u64]](),
         node_epoch: ChunkSeq::new[u64](),
-        root: none_id(),
+        root: Option::None,
         height: 0,
         len: 0,
         epoch: 0,
@@ -82,7 +80,7 @@ impl [T: mod copy] RadixSeq[T] {
 
     // Remove every element (snapshots are unaffected).
     pub fn clear(inout self.{height, len, root}) {
-        self.root = none_id();
+        self.root = Option::None;
         self.height = 0;
         self.len = 0;
     }
@@ -128,7 +126,7 @@ impl [T: mod copy] RadixSeq[T] {
             if i >= 32 {
                 break;
             }
-            self.kids.push(none_id());
+            self.kids.push(Option::None);
             i = i +% 1;
         }
         self.node_epoch.push(self.epoch);
@@ -177,7 +175,7 @@ impl [T: mod copy] RadixSeq[T] {
             if i >= 32 {
                 break;
             }
-            let x = at(in self.kids.as_slice(), base +% i, none_id());
+            let x = at(in self.kids.as_slice(), base +% i, Option::None);
             self.kids.push(x);
             i = i +% 1;
         }
@@ -190,14 +188,17 @@ impl [T: mod copy] RadixSeq[T] {
         if i >= s.len {
             return Option::None;
         }
-        let mut node = s.root;
+        let mut next = s.root;
         let mut level = s.height;
         loop {
+            let Option::Some(node) = next else {
+                break Option::None;
+            };
             if level == 0 {
                 break self.elems.try_get((node *% 32) +% (i & 31));
             }
             let slot = shr(i, level *% 5) & 31;
-            node = at(in self.kids.as_slice(), (node *% 32) +% slot, none_id());
+            next = at(in self.kids.as_slice(), (node *% 32) +% slot, Option::None);
             level = level -% 1;
         }
     }
@@ -221,13 +222,15 @@ impl [T: mod copy] RadixSeq[T] {
         fresh: bool,
     ) {
         let mut level = self.height;
-        let root = self.root;
+        let Option::Some(root) = self.root else {
+            return;
+        };
         let top = if level == 0 {
             self.own_leaf(root, v)
         } else {
             self.own_node(root)
         };
-        self.root = top;
+        self.root = Option::Some(top);
         let mut node = top;
         loop {
             if level == 0 {
@@ -239,21 +242,27 @@ impl [T: mod copy] RadixSeq[T] {
             let below = i & shr(18446744073709551615, 64 -% shift);
             let at_start = fresh && below == 0;
             let index = (node *% 32) +% slot;
-            let old = at(in self.kids.as_slice(), index, none_id());
             // Past the end, a node this epoch owns is one that `pop` left
             // behind: it is written over. A shared one is left as it is.
-            let child = if level == 1 {
-                if old == none_id() || (at_start && !self.owns_leaf(old)) {
+            let child = match at(in self.kids.as_slice(), index, Option::None) {
+                Option::Some(old) => if level == 1 {
+                    if at_start && !self.owns_leaf(old) {
+                        self.new_leaf(v)
+                    } else {
+                        self.own_leaf(old, v)
+                    }
+                } else if at_start && !self.owns_node(old) {
+                    self.new_node()
+                } else {
+                    self.own_node(old)
+                },
+                Option::None => if level == 1 {
                     self.new_leaf(v)
                 } else {
-                    self.own_leaf(old, v)
-                }
-            } else if old == none_id() || (at_start && !self.owns_node(old)) {
-                self.new_node()
-            } else {
-                self.own_node(old)
+                    self.new_node()
+                },
             };
-            self.kids.try_set(index, child);
+            self.kids.try_set(index, Option::Some(child));
             node = child;
             level = level -% 1;
         }
@@ -261,8 +270,8 @@ impl [T: mod copy] RadixSeq[T] {
 
     // Append `v`.
     pub fn push(inout self, v: T) {
-        if self.root == none_id() {
-            self.root = self.new_leaf(v);
+        if self.root.is_none() {
+            self.root = Option::Some(self.new_leaf(v));
             self.height = 0;
         } else {
             // Grow a level when the tree is full: 32^(height + 1) elements.
@@ -271,7 +280,7 @@ impl [T: mod copy] RadixSeq[T] {
                 let top = self.new_node();
                 let old = self.root;
                 self.kids.try_set(top *% 32, old);
-                self.root = top;
+                self.root = Option::Some(top);
                 self.height = self.height +% 1;
             }
         }
