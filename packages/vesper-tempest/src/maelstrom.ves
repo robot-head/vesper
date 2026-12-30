@@ -95,9 +95,50 @@ fn put_string_node(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node) {
     put_string(inout r#out, in text.as_slice());
 }
 
-// `node` written again without spaces. Equal values give equal text, except
-// that objects keep their members' order.
-fn put_value(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node) {
+fn precedes(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    for byte in left {
+        let Option::Some(other) = right.try_get(i) else {
+            return false;
+        };
+        if byte != other {
+            return byte < other;
+        }
+        i = i +% 1;
+    }
+    i < right.len()
+}
+
+// An object's member indices in the order of their written keys, so that equal
+// objects give equal text.
+fn member_order(in doc: Doc, node: Node) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..entries(in doc, node) {
+        let mut key = ChunkSeq::new[u8]();
+        put_string_node(inout key, in doc, entry_key(in doc, node, i));
+        let mut at = order.len();
+        order.push(i);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let earlier = order.try_get(at -% 1).unwrap_or(i);
+            let mut other = ChunkSeq::new[u8]();
+            put_string_node(inout other, in doc, entry_key(in doc, node, earlier));
+            if !precedes(in key.as_slice(), in other.as_slice()) {
+                break;
+            }
+            order.try_set(at, earlier);
+            at = at -% 1;
+        }
+        order.try_set(at, i);
+    }
+    order
+}
+
+// `node` written again without spaces. With `sorted`, objects have their members
+// in key order, so equal strings, arrays and objects give equal text.
+fn put_value(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node, sorted: bool) {
     let tag = kind(in doc, node);
     if tag == BOOL {
         if is_true(in doc, node) {
@@ -121,18 +162,24 @@ fn put_value(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node) {
             if i > 0 {
                 r#out.push(COMMA);
             }
-            put_value(inout r#out, in doc, item(in doc, node, i));
+            put_value(inout r#out, in doc, item(in doc, node, i), sorted);
         }
         r#out.push(RIGHT_BRACKET);
     } else if tag == OBJECT {
         r#out.push(LEFT_BRACE);
-        for i in 0..entries(in doc, node) {
-            if i > 0 {
+        let order = member_order(in doc, node);
+        for at in 0..order.len() {
+            if at > 0 {
                 r#out.push(COMMA);
             }
+            let i = if sorted {
+                order.try_get(at).unwrap_or(at)
+            } else {
+                at
+            };
             put_string_node(inout r#out, in doc, entry_key(in doc, node, i));
             r#out.push(COLON);
-            put_value(inout r#out, in doc, entry_value(in doc, node, i));
+            put_value(inout r#out, in doc, entry_value(in doc, node, i), sorted);
         }
         r#out.push(RIGHT_BRACE);
     } else {
@@ -142,7 +189,7 @@ fn put_value(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node) {
 
 fn text_of(in doc: Doc, node: Node) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
-    put_value(inout r#out, in doc, node);
+    put_value(inout r#out, in doc, node, true);
     r#out
 }
 
@@ -186,7 +233,7 @@ fn reply(in doc: Doc, request: Node, in name: Str) -> ChunkSeq[u8] {
     if id.is_some() {
         body.push(COMMA);
         member(inout body, in "in_reply_to");
-        put_value(inout body, in doc, id);
+        put_value(inout body, in doc, id, false);
     }
     body
 }
@@ -300,7 +347,7 @@ impl Server {
                 body.push(COMMA);
             }
             body.push(LEFT_BRACKET);
-            put_value(inout body, in doc, item(in doc, op, 0));
+            put_value(inout body, in doc, item(in doc, op, 0), false);
             body.push(COMMA);
             body.extend(in key.as_slice());
             body.push(COMMA);
@@ -421,7 +468,8 @@ impl Server {
             envelope(inout r#out, in self.id.as_slice(), in from.as_slice(), in body.as_slice());
         } else if str_is(in doc, name, in "forwarded".as_bytes()) {
             let client = string_of(in doc, field(in doc, request, in "client"));
-            let answer = text_of(in doc, field(in doc, request, in "reply"));
+            let mut answer = ChunkSeq::new[u8]();
+            put_value(inout answer, in doc, field(in doc, request, in "reply"), false);
             envelope(
                 inout r#out,
                 in self.id.as_slice(),
@@ -432,7 +480,7 @@ impl Server {
             let mut body = reply(in doc, request, in "echo_ok");
             body.push(COMMA);
             member(inout body, in "echo");
-            put_value(inout body, in doc, field(in doc, request, in "echo"));
+            put_value(inout body, in doc, field(in doc, request, in "echo"), false);
             let done = closed(sink body);
             envelope(inout r#out, in self.id.as_slice(), in from.as_slice(), in done.as_slice());
         } else if self.id.as_slice().eq(in self.primary.as_slice()) {
@@ -444,7 +492,7 @@ impl Server {
             put_string(inout body, in from.as_slice());
             body.push(COMMA);
             member(inout body, in "request");
-            put_value(inout body, in doc, request);
+            put_value(inout body, in doc, request, false);
             body.push(RIGHT_BRACE);
             envelope(
                 inout r#out,
@@ -512,6 +560,20 @@ test {
                 inout node,
                 in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"read\",\"msg_id\":6,\"key\":0}}",
                 in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"read_ok\",\"in_reply_to\":6,\"value\":-5}}",
+            )
+    }
+
+    fn test_cas_compares_objects_without_member_order() -> bool {
+        let mut node = started(in "n1");
+        says(
+            inout node,
+            in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"write\",\"msg_id\":2,\"key\":0,\"value\":{\"b\":2,\"a\":1}}}",
+            in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"write_ok\",\"in_reply_to\":2}}",
+        )
+            && says(
+                inout node,
+                in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"cas\",\"msg_id\":3,\"key\":0,\"from\":{\"a\":1,\"b\":2},\"to\":3}}",
+                in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"cas_ok\",\"in_reply_to\":3}}",
             )
     }
 

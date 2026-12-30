@@ -422,9 +422,13 @@ struct Lists {
 }
 
 impl Lists {
-    // The operations of a `value` list. A read without a list, as an
-    // invocation has, is left out.
-    fn read_ops(inout self.{keys, ops, observed}: Lists, in doc: Doc) -> Option[(u64, u64)] {
+    // The operations of a `value` list. An invocation's read has no result yet
+    // and is left out; a completed read of null saw an empty list.
+    fn read_ops(
+        inout self.{keys, ops, observed}: Lists,
+        in doc: Doc,
+        completed: bool,
+    ) -> Option[(u64, u64)] {
         let value = field(in doc, root(in doc), in "value");
         if kind(in doc, value) != ARRAY {
             return Option::None;
@@ -447,6 +451,9 @@ impl Lists {
                 self.ops.push(MicroOp::Append(key, appended));
             } else if str_is(in doc, function, in "r".as_bytes()) {
                 if kind(in doc, third) == NULL {
+                    if completed {
+                        self.ops.push(MicroOp::Read(key, self.observed.len(), 0));
+                    }
                     continue;
                 }
                 if kind(in doc, third) != ARRAY {
@@ -489,7 +496,7 @@ impl Lists {
             if pending.is_some() || head.process > widen_u64(wrapping_u32(head.process)) {
                 return false;
             }
-            let Option::Some((first, count)) = self.read_ops(in doc) else {
+            let Option::Some((first, count)) = self.read_ops(in doc, false) else {
                 return false;
             };
             let start = self.asked.len();
@@ -537,7 +544,7 @@ impl Lists {
         }
         txn.commit_ns = head.time;
         if head.phase == Phase::Answered {
-            let Option::Some((first, count)) = self.read_ops(in doc) else {
+            let Option::Some((first, count)) = self.read_ops(in doc, true) else {
                 return false;
             };
             txn.first_op = first;
@@ -691,6 +698,13 @@ test {
             ConsistencyModel::SnapshotIsolation,
         );
         serial.outcome == Outcome::Broken && snapshot.outcome == Outcome::Passed
+    }
+
+    // The second transaction starts after the append completes and reads null.
+    fn test_a_completed_null_read_saw_an_empty_list() -> bool {
+        let history = "{\"process\":0,\"type\":\"invoke\",\"f\":\"txn\",\"value\":[[\"append\",1,1]],\"time\":1}\n{\"process\":0,\"type\":\"ok\",\"f\":\"txn\",\"value\":[[\"append\",1,1]],\"time\":2}\n{\"process\":1,\"type\":\"invoke\",\"f\":\"txn\",\"value\":[[\"r\",1,null]],\"time\":3}\n{\"process\":1,\"type\":\"ok\",\"f\":\"txn\",\"value\":[[\"r\",1,null]],\"time\":4}\n";
+        judge_list_append(in history.as_bytes(), ConsistencyModel::StrictSerializable).outcome
+            == Outcome::Broken
     }
 
     fn test_an_unknown_transaction_leaves_the_verdict_open() -> bool {

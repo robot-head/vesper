@@ -2,6 +2,7 @@
 // Each invocation starts at a delivery or timer. Its first perform is
 // applied immediately. Later performs are separate suspension points so
 // a crash can intervene between append, flush and reply.
+use @vesper-std/hash::fast::hash_pair;
 use @vesper-std/sugar::guard;
 use self::capture::{ActorEvent, Capture, EventKind, OutCmd};
 use self::epoch::{append, crash_and_recover, finish_flush, open_log, start_flush};
@@ -327,7 +328,25 @@ pub fn enabled(in w: TempestWorld, spec: ActorClusterSpec) -> Option[ChunkSeq[Ac
     }
 }
 
-// Faults are optional. Fair classes are invariant under id permutations.
+// Marks the fairness class of one message, above the `FairClass` numbers.
+const MESSAGE_CLASS: u64 = 0x8000000000000000;
+
+// The class of the message that `Deliver(index)` delivers: its sender,
+// receiver, client and payload.
+fn message_class(in w: TempestWorld, index: u64) -> Option[u64] {
+    let Option::Some(f) = w.facts.try_get(index) else {
+        return Option::None;
+    };
+    let link = hash_pair(value(f.owner), value(f.peer));
+    let (issuer, id) = parts(f.token);
+    let body = hash_pair(hash_pair(issuer, id), value(f.data));
+    Option::Some(hash_pair(link, body) | MESSAGE_CLASS)
+}
+
+// Faults are optional. Fair classes are invariant under id permutations, so
+// with symmetry reduction all deliveries share one class, and a fair lasso may
+// deliver one message forever while another waits. Without it, each message has
+// its own class.
 enum FairClass: _ {
     Delivery,
     Tick,
@@ -336,9 +355,13 @@ enum FairClass: _ {
     Continuation,
 }
 
-pub fn action(step: ActorStep, id: u64) -> Action {
+pub fn action(step: ActorStep, id: u64, in w: TempestWorld, symmetry: bool) -> Action {
     let fairness: Option[u64] = match step {
-        ActorStep::Deliver(_) => Option::Some(FairClass::Delivery),
+        ActorStep::Deliver(at) => if symmetry {
+            Option::Some(FairClass::Delivery)
+        } else {
+            message_class(in w, at)
+        },
         ActorStep::FireTimer(_) => Option::Some(FairClass::Tick),
         ActorStep::RecoverEpoch(_) => Option::Some(FairClass::Restart),
         ActorStep::HealLink(_) => Option::Some(FairClass::Healing),

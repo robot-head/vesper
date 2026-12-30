@@ -50,7 +50,13 @@ pub fn check_state_space(
             let id = memory.intern(in target);
             let mut p = properties(in target.representative);
             p.always = p.always && valid(in target.representative);
-            search.transition(from, action(choice, index), id, target.fingerprint, p);
+            search.transition(
+                from,
+                action(choice, index, in source, spec.symmetry),
+                id,
+                target.fingerprint,
+                p,
+            );
             index = index +% 1;
         }
     }
@@ -100,7 +106,7 @@ use self::actor::{
     packet,
     partition,
 };
-use self::capture::{EventKind, KvStoreError, Storage, capture_step};
+use self::capture::{ChorusNet, EventKind, KvStoreError, Storage, capture_step};
 use self::explore::{Explorer, Limits};
 use self::nemesis::{CrashChoice, GrudgeTopology};
 use self::register::{dispatch_early, dispatch_write};
@@ -225,6 +231,54 @@ test {
         local(in w, 0) == Option::Some(expected)
             && choices.is_empty()
             && lookup(in w, Relation::Receipt, Atom::ClientId(0)).is_none()
+    }
+
+    const SPIN: u64 = 1;
+
+    // Answers a client's request and keeps sending itself `SPIN`.
+    fn spin(initial: u64, event: ActorEvent, now: u64, durable: u64) -> Capture[u64] {
+        capture_step[u64, KvStoreError](
+            initial,
+            event,
+            now,
+            durable,
+            |inout value: u64, ev: ActorEvent| {
+                if ev.payload == SPIN {
+                    ChorusNet::send(ev.node, SPIN);
+                } else {
+                    ChorusNet::reply(ev.payload);
+                }
+            },
+        )
+    }
+
+    fn answered(in w: TempestWorld) -> Properties {
+        let replied = lookup(in w, Relation::Receipt, Atom::ClientId(0)).is_some();
+        Properties { always: true, sometimes: replied, eventually_fair: replied }
+    }
+
+    // With symmetry reduction all deliveries are one class, so delivering the
+    // self-message forever is fair.
+    // @case each_message(false)
+    // @case one_class(true)
+    fn test_a_repeating_message_and_a_waiting_one(symmetry: bool) -> bool {
+        let mut cfg = spec();
+        cfg.symmetry = symmetry;
+        cfg.network = Network::UnorderedNonDuplicating;
+        let mut w = homogeneous(1, 1, 0, 0, 0);
+        packet(inout w, 0, 0, Option::None, SPIN, cfg.network);
+        packet(inout w, 0, 0, Option::Some(0), 7, cfg.network);
+        let config = Config {
+            order: Explorer::Bfs,
+            limits: Limits { max_states: 32, max_depth: 8 },
+            recurrent: true,
+            fair_budget: 256,
+        };
+        match check_state_space(in w, cfg, config, spin, answered) {
+            ExploreVerdict::Complete(_) => !symmetry,
+            ExploreVerdict::FairLasso(_, _) => symmetry,
+            _ => false,
+        }
     }
 
     fn acquire(initial: u64, event: ActorEvent, now: u64, durable: u64) -> Capture[u64] {
