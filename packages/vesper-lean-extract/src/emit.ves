@@ -146,7 +146,6 @@ use self::cfg::{
     reachable_blocks,
     row_aborts,
     row_operation,
-    set_next,
     takes,
 };
 use self::fn_input::{Fns, Sig, SigParam};
@@ -250,7 +249,7 @@ pub struct S {
     sync: bool,
     // whether `sync` reports the `inout` parameters and not a generator's frame
     sync_inout: bool,
-    frame_slot: u64,
+    frame_slot: Option[u64],
     // the loops written with a termination proof
     plan: LoopPlan,
     // the loop header whose calls name its unchecked copy, or NONE64
@@ -551,13 +550,15 @@ fn result_check(inout builder: B, in types: Types, in env: X, in func: Fun) {
 // The number of live locals of block `block_index`.
 fn live_count(in emitter: S, block_index: u64) -> u64 {
     let mut count: u64 = 0;
-    let mut bit = set_next_in(in emitter, block_index, 0);
+    let mut next = set_next_in(in emitter, block_index, 0);
     loop {
-        if bit == NONE64 {
-            break;
+        match next {
+            Option::None => break,
+            Option::Some(bit) => {
+                count = inc(count);
+                next = set_next_in(in emitter, block_index, inc(bit));
+            }
         }
-        count = inc(count);
-        bit = set_next_in(in emitter, block_index, inc(bit));
     }
     count
 }
@@ -566,28 +567,30 @@ fn live_count(in emitter: S, block_index: u64) -> u64 {
 // report.
 fn synced(in emitter: S, bit: u64) -> bool {
     if !emitter.sync_inout {
-        return bit == emitter.frame_slot;
+        return emitter.frame_slot == Option::Some(bit);
     }
     for k in 0..emitter.func.params.len() {
         let param_row = emitter.func.param(k);
-        if param_row.pass == TyPass::Inout && emitter.func.slot_bit(param_row.name) == bit {
+        if param_row.pass == TyPass::Inout
+            && emitter.func.slot_bit(param_row.name) == Option::Some(bit)
+        {
             return true;
         }
     }
     false
 }
 
-// The next live local of block `block_index` at or after bit `from`, or NONE64.
-fn set_next_in(in emitter: S, block_index: u64, from: u64) -> u64 {
+// The next live local of block `block_index` at or after bit `from`.
+fn set_next_in(in emitter: S, block_index: u64, from: u64) -> Option[u64] {
     let mut bit = from;
     loop {
         if bit >= emitter.func.set_bits {
-            return NONE64;
+            return Option::None;
         }
         if synced(in emitter, bit)
             || block_has(in emitter.live, block_index, emitter.func.set_words, bit)
         {
-            return bit;
+            return Option::Some(bit);
         }
         bit = inc(bit);
     }
@@ -641,29 +644,34 @@ fn call_block(inout builder: B, in env: X, in emitter: S, block_index: u64, args
     }
     let target_block = emitter.func.block(in env.program, block_index);
     let params_at = block_params(in env.program, target_block);
-    let mut bit = set_next_in(in emitter, block_index, 0);
+    let mut next = set_next_in(in emitter, block_index, 0);
     loop {
-        if bit == NONE64 {
-            break;
-        }
-        builder.arg();
-        let mut done = false;
-        if bit >= emitter.func.nlocals() && args != NONE64 {
-            let value_id = u64_at(in emitter.func.value_ids, bit -% emitter.func.nlocals());
-            let jump_arg_count = env.program.op(args);
-            let param_count = env.program.op(params_at);
-            for j in 0..jump_arg_count {
-                if !done && j < param_count && env.program.op(add(inc(params_at), j)) == value_id {
-                    value(inout builder, env.program.op(add(inc(args), j)));
-                    done = true;
+        match next {
+            Option::None => break,
+            Option::Some(bit) => {
+                builder.arg();
+                let mut done = false;
+                if bit >= emitter.func.nlocals() && args != NONE64 {
+                    let value_id = u64_at(in emitter.func.value_ids, bit -% emitter.func.nlocals());
+                    let jump_arg_count = env.program.op(args);
+                    let param_count = env.program.op(params_at);
+                    for j in 0..jump_arg_count {
+                        if !done
+                            && j < param_count
+                            && env.program.op(add(inc(params_at), j)) == value_id
+                        {
+                            value(inout builder, env.program.op(add(inc(args), j)));
+                            done = true;
+                        }
+                    }
                 }
+                if !done {
+                    let local_name = local_sym(inout builder, in emitter, bit);
+                    builder.sref(local_name);
+                }
+                next = set_next_in(in emitter, block_index, inc(bit));
             }
         }
-        if !done {
-            let local_name = local_sym(inout builder, in emitter, bit);
-            builder.sref(local_name);
-        }
-        bit = set_next_in(in emitter, block_index, inc(bit));
     }
     if emitter.sync {
         builder.arg();
@@ -713,9 +721,8 @@ fn result_bits(in env: X, in emitter: S, header: u64) -> ChunkSeq[u64] {
     let exit = emitter.plan.exit_of(header);
     let params_at = block_params(in env.program, emitter.func.block(in env.program, exit));
     for j in 0..param_total(in env, in emitter, exit) {
-        let bit = emitter.func.value_bit(env.program.op(add(inc(params_at), j)));
         // A parameter nothing reads has no bit and is not returned.
-        if bit != NONE64 {
+        if let Option::Some(bit) = emitter.func.value_bit(env.program.op(add(inc(params_at), j))) {
             bits.push(bit);
         }
     }
@@ -740,7 +747,8 @@ fn loop_result(inout builder: B, in env: X, in emitter: S, args: u64) {
             for j in 0..env.program.op(args) {
                 if !passed
                     && j < param_count
-                    && emitter.func.value_bit(env.program.op(add(inc(params_at), j))) == bit
+                    && emitter.func.value_bit(env.program.op(add(inc(params_at), j)))
+                        == Option::Some(bit)
                 {
                     value(inout builder, env.program.op(add(inc(args), j)));
                     passed = true;
@@ -2822,12 +2830,12 @@ fn instruction(
         inst,
         failure,
     );
-    let published = if divisor != NONE64 || overflow {
+    let published = if divisor.is_some() || overflow {
         sync_frame(inout builder, in emitter)
     } else {
         0
     };
-    if divisor != NONE64 {
+    if let Option::Some(divisor) = divisor {
         builder.zero_divisor_prefix();
         value(inout builder, divisor);
         builder.zero_divisor_end();
@@ -2844,7 +2852,7 @@ fn instruction(
     } else if op == Op::Read {
         let root = n32(env.program.op(operand_at));
         let callee = env.fns.find(root);
-        if callee != NONE32 && emitter.func.slot_bit(root) == NONE64 {
+        if callee != NONE32 && emitter.func.slot_bit(root).is_none() {
             if env.fns.sig(w(callee)).param_count == 0 {
                 builder.w(T_FUN);
                 builder.w(1);
@@ -3008,7 +3016,7 @@ fn instruction(
         }
     }
     let_dest_end(inout builder, in types, in env, inst);
-    if divisor == NONE64 && !overflow {
+    if divisor.is_none() && !overflow {
         1
     } else {
         add(published, SYNC_AND_CALL_STATEMENTS)
@@ -4190,17 +4198,19 @@ fn block_definition(
     ));
     type_params(inout builder, in env, emitter.sig);
     effect_params(inout builder, in types, in env, in emitter);
-    let mut bit = set_next_in(in emitter, block_index, 0);
+    let mut next = set_next_in(in emitter, block_index, 0);
     loop {
-        if bit == NONE64 {
-            break;
+        match next {
+            Option::None => break,
+            Option::Some(bit) => {
+                builder.w(B_EXPLICIT);
+                builder.w(1);
+                let local_name = local_sym(inout builder, in emitter, bit);
+                builder.ident(local_name);
+                typ(inout builder, in types, in env, emitter.func.bit_ty(bit));
+                next = set_next_in(in emitter, block_index, inc(bit));
+            }
         }
-        builder.w(B_EXPLICIT);
-        builder.w(1);
-        let local_name = local_sym(inout builder, in emitter, bit);
-        builder.ident(local_name);
-        typ(inout builder, in types, in env, emitter.func.bit_ty(bit));
-        bit = set_next_in(in emitter, block_index, inc(bit));
     }
     sync_param(inout builder, in types, in env, in emitter, false);
     if emitter.looping == NONE64 {
@@ -4362,7 +4372,7 @@ pub fn extract(
         }
     }
     let frame_slot = if !monadic || (effects && !generator) {
-        NONE64
+        Option::None
     } else {
         func.slot_bit(func.param(0).name)
     };
