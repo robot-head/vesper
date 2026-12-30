@@ -13,10 +13,15 @@ export function formatMacroVarName(name) {
 }
 
 export function indexProgram(tracer, ast) {
+  tracer.consts.set('u128::MIN', mkInt(0n, 'u128'));
   tracer.consts.set('u128::MAX', mkInt((1n << 128n) - 1n, 'u128'));
+  tracer.consts.set('u64::MIN', mkInt(0n, 'u64'));
   tracer.consts.set('u64::MAX', mkInt(0xffff_ffff_ffff_ffffn, 'u64'));
+  tracer.consts.set('u32::MIN', mkInt(0n, 'u32'));
   tracer.consts.set('u32::MAX', mkInt(0xffff_ffffn, 'u32'));
+  tracer.consts.set('u16::MIN', mkInt(0n, 'u16'));
   tracer.consts.set('u16::MAX', mkInt(0xffffn, 'u16'));
+  tracer.consts.set('u8::MIN', mkInt(0n, 'u8'));
   tracer.consts.set('u8::MAX', mkInt(0xffn, 'u8'));
   tracer.consts.set('i128::MAX', mkInt((1n << 127n) - 1n, 'i128'));
   tracer.consts.set('i128::MIN', mkInt(-(1n << 127n), 'i128'));

@@ -321,7 +321,7 @@ export class Tracer {
         set: v => {
           const cur = base.get();
           if (cur?.tag === 'seq') this.heap.get(cur.heapId).items[idx] = v;
-          else if (cur?.tag === 'slice') cur.setItem?.(idx, v);
+          else if (cur?.tag === 'slice') cur.setItem?.(cur.start + idx, v);
           else if (cur?.tag === 'array') {
             const items = [...cur.items];
             items[idx] = v;
@@ -788,6 +788,79 @@ export class Tracer {
       }
 
       case 'for': {
+        if (expr.iter?.kind === 'mode' && expr.iter.mode === 'inout') {
+          const basePlace = this.resolvePlace(expr.iter.expr, frame);
+          const cur = basePlace.get();
+          const len = cur?.tag === 'seq' ? this.heap.get(cur.heapId).items.length
+            : cur?.tag === 'slice' ? (cur.end - cur.start)
+              : cur?.tag === 'array' ? cur.items.length
+                : null;
+          if (len !== null) {
+            const lockKey = basePlace.path?.length ? basePlace.path.join('.') : '(self)';
+            if (basePlace.rootBinding) {
+              basePlace.rootBinding.locks = basePlace.rootBinding.locks || {};
+              basePlace.rootBinding.locks[lockKey] = 'inout';
+            }
+            try {
+              for (let idx = 0; idx < len; idx++) {
+                this.tick();
+                const elemPlace = {
+                  rootBinding: basePlace.rootBinding,
+                  path: [...(basePlace.path || []), `[${idx}]`],
+                  mode: 'inout',
+                  get: () => {
+                    const v = basePlace.get();
+                    if (v?.tag === 'seq') return this.heap.get(v.heapId).items[idx];
+                    if (v?.tag === 'slice') return (v.getItems ? v.getItems() : v.items)[v.start + idx];
+                    if (v?.tag === 'array') return v.items[idx];
+                    return undefined;
+                  },
+                  set: nv => {
+                    const v = basePlace.get();
+                    if (v?.tag === 'seq') this.heap.get(v.heapId).items[idx] = nv;
+                    else if (v?.tag === 'slice') v.setItem?.(v.start + idx, nv);
+                    else if (v?.tag === 'array') {
+                      const items = [...v.items];
+                      items[idx] = nv;
+                      basePlace.set({ ...v, items });
+                    }
+                  },
+                  markMoved: () => {},
+                };
+                const matched = new Map();
+                this.matchPattern(expr.pat, elemPlace.get(), matched, { isBorrow: true, place: elemPlace });
+                const saved = new Set(frame.bindings.keys());
+                const shadowed = new Map();
+                for (const [k, info] of matched) {
+                  if (frame.bindings.has(k)) shadowed.set(k, frame.bindings.get(k));
+                  this.defineBinding(frame, k, info.value, {
+                    isMut: true,
+                    placeRef: info.placeRef,
+                    passMode: 'inout',
+                  });
+                }
+                try {
+                  this.execBlock(expr.body, frame);
+                } catch (sig) {
+                  if (sig instanceof ContinueSignal) continue;
+                  if (sig instanceof BreakSignal) return sig.value;
+                  throw sig;
+                } finally {
+                  for (const k of [...frame.bindings.keys()]) {
+                    if (shadowed.has(k)) frame.bindings.set(k, shadowed.get(k));
+                    else if (!saved.has(k)) frame.bindings.delete(k);
+                  }
+                }
+              }
+              return mkUnit();
+            } finally {
+              if (basePlace.rootBinding?.locks) {
+                delete basePlace.rootBinding.locks[lockKey];
+                if (!Object.keys(basePlace.rootBinding.locks).length) basePlace.rootBinding.locks = null;
+              }
+            }
+          }
+        }
         const iterVal = this.evalExpr(expr.iter, frame);
         let elements = [];
         if (iterVal.tag === 'range') {

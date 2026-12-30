@@ -608,10 +608,16 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
         setItem: (i, v) => { backing.items[i] = v; },
       };
     }
-    if (method === 'try_get') {
+    if (method === 'try_get' || method === 'try_get_mut') {
       const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
       if (idx < 0 || idx >= len) return noneVal();
       return someVal(deepCloneValue(backing.items[backing.start + idx]));
+    }
+    if (method === 'set') {
+      const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const val = tracer.evalArgValue(argExprs[1], frame, 'sink');
+      if (idx >= 0 && idx < len) backing.items[backing.start + idx] = deepCloneValue(val);
+      return mkUnit();
     }
     if (method === 'try_set') {
       const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
@@ -805,6 +811,12 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
     if (method === 'count_ones') {
       return mkInt(BigInt(recvVal.items.filter(x => x.val).length), 'u64');
     }
+  }
+
+  if (recvVal?.tag === 'int') {
+    if (method === 'kib') return mkInt(BigInt(recvVal.val) * 1024n, 'u64');
+    if (method === 'mib') return mkInt(BigInt(recvVal.val) * 1048576n, 'u64');
+    if (method === 'gib') return mkInt(BigInt(recvVal.val) * 1073741824n, 'u64');
   }
 
   return undefined;
