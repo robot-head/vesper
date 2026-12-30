@@ -8,7 +8,9 @@
 //   effect item, handler package, handler item] a handler construction or
 //   [2, note] an unresolved edge (`Edge`).
 
-// An absent index: no node, rule, parent, policy or ceiling.
+// The word of an absent link in the gate's fragment table: an expansion's
+// parent, policy or ceiling, or an origin outside every expansion.
+@allow(adhoc_sentinel_protocol, reason = "the fragment table's word of an absent link")
 pub const NONE: u64 = 4294967295;
 
 // The operation kinds `requirements` takes (`OperationKind`).
@@ -74,14 +76,14 @@ fn find_definition(
     in items: ChunkSeq[u64],
     pkg: u64,
     item: u64,
-) -> u64 {
+) -> Option[u64] {
     let n = packages.len();
     for i in 0..n {
         if at_c(in packages.as_slice(), i) == pkg && at_c(in items.as_slice(), i) == item {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 struct Reqs {
@@ -117,10 +119,14 @@ fn add_rule(
     in pi: ChunkSeq[u64],
     inout r: Reqs,
 ) -> bool {
-    let ri = find_definition(in gi.rule_pkg, in gi.rule_item, eff_pkg, eff_item);
-    if ri == NONE {
+    let Option::Some(ri) = find_definition(
+        in gi.rule_pkg,
+        in gi.rule_item,
+        eff_pkg,
+        eff_item,
+    ) else {
         return false;
-    }
+    };
     let mut pos = at_c(in gi.rule_pos.as_slice(), ri);
     let na = at_s(in g, pos);
     pos = pos +% 1;
@@ -134,21 +140,22 @@ fn add_rule(
 fn build_path(
     in par_pkg: ChunkSeq[u64],
     in par_item: ChunkSeq[u64],
-    in par_parent: ChunkSeq[u64],
+    in par_parent: ChunkSeq[Option[u64]],
     idx: u64,
     inout pp: ChunkSeq[u64],
     inout pi: ChunkSeq[u64],
 ) {
     pp.clear();
     pi.clear();
-    let mut cur = idx;
+    let mut cur = Option::Some(idx);
     loop {
-        if cur == NONE {
+        if let Option::Some(i) = cur {
+            pp.push(at_c(in par_pkg.as_slice(), i));
+            pi.push(at_c(in par_item.as_slice(), i));
+            cur = par_parent.try_get(i).unwrap_or(Option::None);
+        } else {
             break;
         }
-        pp.push(at_c(in par_pkg.as_slice(), cur));
-        pi.push(at_c(in par_item.as_slice(), cur));
-        cur = at_c(in par_parent.as_slice(), cur);
     }
     reverse(inout pp);
     reverse(inout pi);
@@ -225,7 +232,7 @@ pub struct Bfs {
     r: Reqs,
     par_pkg: ChunkSeq[u64],
     par_item: ChunkSeq[u64],
-    par_parent: ChunkSeq[u64],
+    par_parent: ChunkSeq[Option[u64]],
     q: ChunkSeq[u64],
     pp: ChunkSeq[u64],
     pi: ChunkSeq[u64],
@@ -242,7 +249,7 @@ pub fn bfs_new() -> Bfs {
         },
         par_pkg: ChunkSeq::new[u64](),
         par_item: ChunkSeq::new[u64](),
-        par_parent: ChunkSeq::new[u64](),
+        par_parent: ChunkSeq::new[Option[u64]](),
         q: ChunkSeq::new[u64](),
         pp: ChunkSeq::new[u64](),
         pi: ChunkSeq::new[u64](),
@@ -279,8 +286,13 @@ fn bfs_clear(
 
 // The first visit fixes the parent and queue position together. The root
 // has no parent and uses the same insertion path after bfs_clear.
-fn enqueue(inout b.{par_item, par_parent, par_pkg, q}: Bfs, pkg: u64, item: u64, parent: u64) {
-    if find_definition(in b.par_pkg, in b.par_item, pkg, item) == NONE {
+fn enqueue(
+    inout b.{par_item, par_parent, par_pkg, q}: Bfs,
+    pkg: u64,
+    item: u64,
+    parent: Option[u64],
+) {
+    if find_definition(in b.par_pkg, in b.par_item, pkg, item).is_none() {
         let index = b.par_pkg.len();
         b.par_pkg.push(pkg);
         b.par_item.push(item);
@@ -325,7 +337,7 @@ pub fn requirements_in(
     }
     bfs_clear(inout b);
     if op_kind == Op::Use {
-        enqueue(inout b, op_a, op_b, NONE);
+        enqueue(inout b, op_a, op_b, Option::None);
     } else {
         if !add_rule(in g, in gi, op_a, op_b, in b.pp, in b.pi, inout b.r) {
             r#out.push(Req::MissingHandlerRule);
@@ -334,7 +346,7 @@ pub fn requirements_in(
             r#out.push(0);
             return r#out;
         }
-        enqueue(inout b, op_c, op_d, NONE);
+        enqueue(inout b, op_c, op_d, Option::None);
     }
     let mut qhead: u64 = 0;
     loop {
@@ -346,14 +358,18 @@ pub fn requirements_in(
         let d_pkg = at_c(in b.par_pkg.as_slice(), qi);
         let d_item = at_c(in b.par_item.as_slice(), qi);
         build_path(in b.par_pkg, in b.par_item, in b.par_parent, qi, inout b.pp, inout b.pi);
-        let ni = find_definition(in gi.node_pkg, in gi.node_item, d_pkg, d_item);
-        if ni == NONE {
+        let Option::Some(ni) = find_definition(
+            in gi.node_pkg,
+            in gi.node_item,
+            d_pkg,
+            d_item,
+        ) else {
             r#out.push(Req::MissingNode);
             r#out.push(d_pkg);
             r#out.push(d_item);
             push_path(inout r#out, in b.pp, in b.pi);
             return r#out;
-        }
+        };
         let mut np = at_c(in gi.node_pos.as_slice(), ni);
         let nd = at_s(in g, np);
         np = np +% 1;
@@ -393,7 +409,7 @@ pub fn requirements_in(
                 push_path(inout r#out, in b.pp, in b.pi);
                 return r#out;
             }
-            enqueue(inout b, next_pkg, next_item, qi);
+            enqueue(inout b, next_pkg, next_item, Option::Some(qi));
         }
     }
     r#out.push(Req::Ok);
