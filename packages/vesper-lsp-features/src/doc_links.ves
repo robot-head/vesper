@@ -222,14 +222,14 @@ fn pool_eq(in facts: DocFacts, text_at: u64, text_len: u64, in name: ChunkSeq[u8
     true
 }
 
-// The row of `table` (offsets `offsets`, lengths `lengths`) spelling `name`, or
-// NOT_FOUND (`BTreeMap::get` by name).
+// The row of `table` (offsets `offsets`, lengths `lengths`) spelling `name`
+// (`BTreeMap::get` by name).
 fn find(
     in facts: DocFacts,
     in offsets: ChunkSeq[u64],
     in lengths: ChunkSeq[u64],
     in name: ChunkSeq[u8],
-) -> u64 {
+) -> Option[u64] {
     for i in 0..offsets.len() {
         if pool_eq(
             in facts,
@@ -237,10 +237,10 @@ fn find(
             u64_at(in lengths.as_slice(), i),
             in name,
         ) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 // ------------------------------------------------------------ inventory
@@ -291,20 +291,20 @@ fn inv_lookup(inout inventory.{err, work}: Inv, entries: u64, key: u64) -> bool 
 }
 
 // `Budget::reserve` of a vector of `len` values of `size` bytes whose
-// capacity is `cap`; returns the new capacity, or NOT_FOUND on failure.
+// capacity is `cap`; returns the new capacity, unless the budget is spent.
 fn inv_reserve(
     inout inventory.{err, metadata, work}: Inv,
     len: u64,
     cap: u64,
     size: u64,
     limit: u64,
-) -> u64 {
+) -> Option[u64] {
     if len >= limit {
         inv_fail(inout inventory, ERR_DOC_INVENTORY);
-        return NOT_FOUND;
+        return Option::None;
     }
     if len != cap {
-        return cap;
+        return Option::Some(cap);
     }
     let base = if cap < 2 { 2 } else { cap };
     let mut next = base *% 2;
@@ -312,12 +312,12 @@ fn inv_reserve(
         next = limit;
     }
     if !inv_metadata(inout inventory, next *% size) {
-        return NOT_FOUND;
+        return Option::None;
     }
     if !inv_work(inout inventory, len *% size) {
-        return NOT_FOUND;
+        return Option::None;
     }
-    next
+    Option::Some(next)
 }
 
 fn identifier(in name: ChunkSeq[u8]) -> bool {
@@ -505,14 +505,14 @@ fn inv_push(
         SIZE_LINK_TARGET,
         MAX_SYMBOLS,
     );
-    if names_cap == NOT_FOUND {
+    let Option::Some(names_cap) = names_cap else {
         return false;
-    }
+    };
     inventory.names_cap = names_cap;
     let spans_cap = inv_reserve(inout inventory, len, inventory.spans_cap, SIZE_SPAN, MAX_SYMBOLS);
-    if spans_cap == NOT_FOUND {
+    let Option::Some(spans_cap) = spans_cap else {
         return false;
-    }
+    };
     inventory.spans_cap = spans_cap;
     inventory.path_at.push(inventory.paths.len());
     inventory.path_len.push(path.len());
@@ -557,10 +557,9 @@ fn inv_function(
     if !inv_lookup(inout inventory, facts.fn_name_at.len(), path.len()) {
         return false;
     }
-    let i = find(in facts, in facts.fn_name_at, in facts.fn_name_len, in path);
-    if i == NOT_FOUND {
+    let Option::Some(i) = find(in facts, in facts.fn_name_at, in facts.fn_name_len, in path) else {
         return inv_fail(inout inventory, ERR_INVALID_SPAN);
-    }
+    };
     if u64_at(in facts.fn_start.as_slice(), i) != w(node.start)
         || u64_at(in facts.fn_end.as_slice(), i) != w(node.end)
     {
@@ -569,7 +568,7 @@ fn inv_function(
     if !inv_lookup(inout inventory, facts.gen_name_at.len(), path.len()) {
         return false;
     }
-    if find(in facts, in facts.gen_name_at, in facts.gen_name_len, in path) != NOT_FOUND {
+    if find(in facts, in facts.gen_name_at, in facts.gen_name_len, in path) != Option::None {
         return true;
     }
     inv_push(
@@ -628,9 +627,15 @@ fn collect(
             if !inv_lookup(inout inventory, facts.adt_name_at.len(), name.len()) {
                 return false;
             }
-            let i = find(in facts, in facts.adt_name_at, in facts.adt_name_len, in name);
-            if i == NOT_FOUND
-                || u64_at(in facts.adt_start.as_slice(), i) != w(adt.start)
+            let Option::Some(i) = find(
+                in facts,
+                in facts.adt_name_at,
+                in facts.adt_name_len,
+                in name,
+            ) else {
+                return inv_fail(inout inventory, ERR_INVALID_SPAN);
+            };
+            if u64_at(in facts.adt_start.as_slice(), i) != w(adt.start)
                 || u64_at(in facts.adt_end.as_slice(), i) != w(adt.end)
             {
                 return inv_fail(inout inventory, ERR_INVALID_SPAN);
@@ -663,10 +668,14 @@ fn collect(
             if !inv_lookup(inout inventory, facts.eff_name_at.len(), name.len()) {
                 return false;
             }
-            let i = find(in facts, in facts.eff_name_at, in facts.eff_name_len, in name);
-            if i == NOT_FOUND {
+            let Option::Some(i) = find(
+                in facts,
+                in facts.eff_name_at,
+                in facts.eff_name_len,
+                in name,
+            ) else {
                 return inv_fail(inout inventory, ERR_INVALID_SPAN);
-            }
+            };
             if u64_at(in facts.eff_start.as_slice(), i) != w(eff_decl.start)
                 || u64_at(in facts.eff_end.as_slice(), i) != w(eff_decl.end)
             {
@@ -988,18 +997,18 @@ pub fn doc_target(in index: Ix, in facts: DocFacts, at: u64, inout err: u64) -> 
         err = inventory.err;
         return NOT_FOUND;
     }
-    let mut ref_index = NOT_FOUND;
+    let mut ref_index: Option[u64] = Option::None;
     for j in 0..link.ref_start.len() {
         if u64_at(in link.ref_start.as_slice(), j) <= at
             && at < u64_at(in link.ref_end.as_slice(), j)
         {
-            ref_index = j;
+            ref_index = Option::Some(j);
             break;
         }
     }
-    if ref_index == NOT_FOUND {
+    let Option::Some(ref_index) = ref_index else {
         return 0;
-    }
+    };
     let target = u64_at(in link.ref_target.as_slice(), ref_index);
     let target_at = u64_at(in link.path_at.as_slice(), target);
     let target_len = u64_at(in link.path_len.as_slice(), target);
