@@ -13,10 +13,10 @@ use @vesper/shot-core::directives::{
 use @vesper/shot-core::faces::{Faces, faces_new, load_faces, used_faces};
 use @vesper/shot-core::fixed::at_f32;
 use @vesper/shot-core::font::{Font, font_empty, open, shaped_new};
-use @vesper/shot-core::png::encode_png;
+use @vesper/shot-core::png::{begin_png, block, encode_png, feed_png, finish_blocks};
 use @vesper/shot-core::raster::{paint_png, paint_scene};
 use @vesper/shot-core::rgba::BYTES_PER_PIXEL;
-use @vesper/shot-core::rpath::{path_push_circle, path_push_rect, rpath_new};
+use @vesper/shot-core::rpath::{path_move_to, path_push_circle, path_push_rect, rpath_new};
 use @vesper/shot-core::rscan::{fill_path, paint_rgba8, pixmap_fill, pixmap_new};
 use @vesper/shot-core::scene::{
     PRIM_SLOTS,
@@ -168,6 +168,37 @@ fn check_coverage() -> bool {
 
 const RETINA_SCALE: u64 = 4;
 
+// A final move widens the path without adding ink, so the same shape
+// goes through the general edge walker. Compare the whole surface,
+// including the last column of the packed representation. Three stems
+// fill all six crossings. A fourth must fall back before painting.
+fn narrow_coverage() -> bool {
+    let canvas: u64 = 80;
+    let bg = paint_rgba8(0x24618b, 131);
+    let ink = paint_rgba8(0xd78123, 219);
+    for count in 1..5 {
+        for parity in 0..2 {
+            let mut path = rpath_new();
+            path_push_rect(inout path, 0.25, 1.25, 62.75, 2.5);
+            for i in 0..count {
+                let x = 7.25 + 15.0 * nearest_f32(i);
+                path_push_circle(inout path, x, 12.75, 6.5);
+            }
+            let mut narrow = pixmap_new(canvas, 20);
+            let mut wide = pixmap_new(canvas, 20);
+            pixmap_fill(inout narrow, in bg);
+            pixmap_fill(inout wide, in bg);
+            fill_path(inout narrow, in path, parity == 1, in ink, true);
+            path_move_to(inout path, nearest_f32(canvas), 12.75);
+            fill_path(inout wide, in path, parity == 1, in ink, true);
+            if !narrow.data.as_slice().eq(in wide.data.as_slice()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // A clipped edge can contribute to a column that the following span
 // also covers. Rounding once at the end changes its red channel to 75.
 fn clipped_circle() -> bool {
@@ -221,6 +252,56 @@ fn paired_pixels() -> bool {
         }
     }
     true
+}
+
+// The final IDAT ends with the zlib checksum and a chunk CRC. The
+// empty IEND chunk follows. Compute the checksum independently, one
+// byte at a time, including each row's zero filter byte.
+const ZLIB_MODULUS: u64 = 65521;
+const ZLIB_HIGH_SHIFT: u32 = 16;
+const CHECKSUM_BYTES: u64 = 4;
+const CHUNK_CRC_BYTES: u64 = 4;
+const EMPTY_CHUNK_BYTES: u64 = 12;
+const TEST_ROWS: u64 = 9;
+const HALVES: u64 = 2;
+
+fn repeated_margins(width: u64) -> bool {
+    let stride = width *% BYTES_PER_PIXEL;
+    let mut pixels = ChunkSeq::with_capacity[u8](stride *% TEST_ROWS);
+    let mut rows = begin_png(width, TEST_ROWS);
+    let mut a: u64 = 1;
+    let mut b: u64 = 0;
+    for y in 0..TEST_ROWS {
+        let start = pixels.len();
+        b = (a +% b) % ZLIB_MODULUS;
+        for x in 0..width {
+            // Change the center on every row and one margin at a time.
+            let channel = if x == width / HALVES {
+                y
+            } else if x == 0 && y == 3 || x +% 1 == width && y == 6 {
+                255
+            } else {
+                x
+            };
+            pixels.push(wrapping_u8(channel));
+            pixels.push(wrapping_u8(x));
+            pixels.push(101);
+            pixels.push(255);
+        }
+        let row = pixels[start..pixels.len()];
+        for byte in row {
+            a = (a +% widen_u64(byte)) % ZLIB_MODULUS;
+            b = (b +% a) % ZLIB_MODULUS;
+        }
+        rows = feed_png(sink rows, in row, 1);
+    }
+    let parts = finish_blocks(block(sink rows), width, TEST_ROWS);
+    let whole = encode_png(in pixels.as_slice(), width, TEST_ROWS);
+    let tail = EMPTY_CHUNK_BYTES +% CHUNK_CRC_BYTES +% CHECKSUM_BYTES;
+    parts.as_slice().eq(in whole.as_slice())
+        && whole.len() >= tail
+        && whole.as_slice().try_read_u32_be(whole.len() -% tail)
+            == Option::Some(wrapping_u32(wrapping_shl_u64(b, ZLIB_HIGH_SHIFT) +% a))
 }
 
 // The strip renderer must preserve subpixel rounding, both sides of
@@ -428,6 +509,15 @@ pub fn check_library(in font: Font, inout error: ChunkSeq[u8]) -> Str {
     if !check_header(inout error) {
         return "header and callout coordinates";
     }
+    // Either side of the two-margin width and the DEFLATE window.
+    if !repeated_margins(257)
+        || !repeated_margins(258)
+        || !repeated_margins(259)
+        || !repeated_margins(8191)
+        || !repeated_margins(8192)
+    {
+        return "repeated margins or row checksum";
+    }
     if !paired_pixels() {
         return "paired full-coverage pixels";
     }
@@ -436,6 +526,9 @@ pub fn check_library(in font: Font, inout error: ChunkSeq[u8]) -> Str {
     }
     if !check_coverage() {
         return "antialiased coverage at sub-row boundaries";
+    }
+    if !narrow_coverage() {
+        return "narrow path coverage differs from the general edge walker";
     }
     check_scene(in font, inout error)
 }
