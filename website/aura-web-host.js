@@ -1,4 +1,4 @@
-// website/aura-web-host.mjs
+// website/aura-web-host.js
 // Capability-attenuated browser host runtime for @vesper/aura-web (manuscript §40.9–§40.10).
 // Interprets non-malleable AWB1 binary DOM command batches in a single Wasm-to-JS pass,
 // refreshes views across WebAssembly.Memory.prototype.grow, preserves controlled-input
@@ -94,7 +94,7 @@ const MAX_EARLY_EVENT_QUEUE = 256;
 const MAX_EVENT_PAYLOAD_BYTES = 4096;
 
 // Closed tag lookup table matching packages/vesper-aura-web/src/codes.ves (indices 1..18).
-const ALLOWED_TAGS = Object.freeze([
+export const ALLOWED_TAGS = Object.freeze([
   null,
   "div",
   "span",
@@ -116,8 +116,8 @@ const ALLOWED_TAGS = Object.freeze([
   "a",
 ]);
 
-// Closed attribute lookup table matching src/codes.ves (indices 1..16, zero on* handlers).
-const ALLOWED_ATTRS = Object.freeze([
+// Closed attribute lookup table matching src/codes.ves (indices 1..17, zero on* handlers).
+export const ALLOWED_ATTRS = Object.freeze([
   null,
   "class",
   "id",
@@ -135,14 +135,16 @@ const ALLOWED_ATTRS = Object.freeze([
   "for",
   "title",
   "data-key",
+  "data-width-px",
 ]);
 
-const ALLOWED_BOOL_PROPS = Object.freeze([
+export const ALLOWED_BOOL_PROPS = Object.freeze([
   null,
   "disabled",
   "checked",
   "readOnly",
   "required",
+  "hidden",
 ]);
 
 const SELECTABLE_INPUT_TYPES = new Set(["text", "search", "url", "tel", "password"]);
@@ -268,10 +270,11 @@ export function createEarlyEventBuffer(rootEl, maxQueue = MAX_EARLY_EVENT_QUEUE)
 }
 
 export class AuraWebHost {
-  constructor({ documentRef, rootElement, wasmExports }) {
+  constructor({ documentRef, rootElement, wasmExports, onBatchApplied = null }) {
     this.doc = documentRef;
     this.root = rootElement;
     this.exports = wasmExports;
+    this.onBatchApplied = onBatchApplied;
 
     this.cachedBuffer = null;
     this.u8 = null;
@@ -385,7 +388,7 @@ export class AuraWebHost {
     if (version !== PROTOCOL_VERSION) {
       throw new Error(`AuraWeb WireFault: unsupported protocol version ${version}`);
     }
-    const _batchFlags = this.dv.getUint16(batchPtr + HDR_OFF_FLAGS, true);
+    const batchFlags = this.dv.getUint16(batchPtr + HDR_OFF_FLAGS, true);
     const cmdCount = this.dv.getUint32(batchPtr + HDR_OFF_CMD_COUNT, true);
     const strCount = this.dv.getUint32(batchPtr + HDR_OFF_STR_COUNT, true);
     const utf8Len = this.dv.getUint32(batchPtr + HDR_OFF_UTF8_LEN, true);
@@ -466,6 +469,12 @@ export class AuraWebHost {
           const node = this.resolveLiveNode(targetSlot, targetGen);
           if (node) {
             node.setAttribute(attrName, attrVal);
+            if (attrName === "data-width-px" && node.style) {
+              const px = Number(attrVal);
+              if (Number.isFinite(px) && px >= 0) {
+                node.style.width = `${px}px`;
+              }
+            }
             applied += 1;
           }
           break;
@@ -631,6 +640,18 @@ export class AuraWebHost {
     }
 
     this.lastRevision = revision;
+    if (typeof this.onBatchApplied === "function") {
+      this.onBatchApplied({
+        batchPtr,
+        batchByteLen,
+        revision,
+        batchFlags,
+        cmdCount,
+        strCount,
+        utf8Len,
+        applied,
+      });
+    }
     return applied;
   }
 
@@ -650,11 +671,15 @@ export class AuraWebHost {
               kindCode === EVT_INPUT || kindCode === EVT_CHANGE
                 ? String(cur.value ?? "")
                 : "";
+            const keyDetail =
+              kindCode === EVT_KEYDOWN
+                ? Number(ev.keyCode || (ev.key === "Escape" ? 27 : ev.key === "ArrowRight" ? 39 : ev.key === "ArrowLeft" ? 37 : 0)) >>> 0
+                : Number(ev.keyCode ?? 0) >>> 0;
             const flags = this.dispatchEventToWasm(
               kindCode,
               slot,
               generation,
-              Number(ev.keyCode ?? 0) >>> 0,
+              keyDetail,
               payload
             );
             if ((flags & DISPATCH_PREVENT_DEFAULT) !== 0 && typeof ev.preventDefault === "function") {

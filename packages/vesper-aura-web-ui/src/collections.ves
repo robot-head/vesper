@@ -1,0 +1,585 @@
+// Collection, navigation, live-region alert, and focus-restoring dialog components
+// for @vesper/aura-web-ui, backed by Patience LIS minimal-move keyed reconciliation.
+
+use @vesper/aura-web::{
+    ATTR_ARIA_EXPANDED,
+    ATTR_ARIA_LABEL,
+    ATTR_ARIA_LIVE,
+    ATTR_ARIA_SELECTED,
+    ATTR_CLASS,
+    ATTR_DATA_KEY,
+    ATTR_ID,
+    ATTR_ROLE,
+    ATTR_TYPE,
+    CMD_FLAG_NONE,
+    DomHandle,
+    KeyedItem,
+    LISTEN_CLICK_BIT,
+    LISTEN_KEYDOWN_BIT,
+    OP_FOCUS_NODE,
+    PROP_HIDDEN,
+    SsrAttr,
+    TAG_BUTTON,
+    TAG_DIV,
+    TAG_H2,
+    TAG_LI,
+    TAG_P,
+    TAG_SECTION,
+    TAG_SPAN,
+    TAG_UL,
+    WebDomSession,
+    WebFault,
+    WebPatchCmd,
+    append_decimal_u64,
+    is_live_handle,
+    mount_element,
+    push_raw_cmd,
+    reconcile_keyed_children,
+    set_event_subscriptions,
+    set_text,
+};
+use self::controls::{ButtonVariant, mount_button};
+use self::primitives::{
+    SsrTreeBuilder,
+    dom_set_attr,
+    dom_set_bool_prop,
+    mount_badge,
+    ssr_add_node,
+    ssr_append_child,
+    ssr_badge,
+    ssr_make_attr,
+};
+use self::tokens::Tone;
+
+pub copy struct NavItemSpec {
+    pub item_id: Str,
+    pub label: Str,
+    pub count_badge: Str,
+    pub active: bool,
+}
+
+pub copy struct TableRowSpec {
+    pub key: u64,
+    pub primary_cell: Str,
+    pub secondary_cell: Str,
+    pub metric_cell: Str,
+    pub status_label: Str,
+    pub status_tone: Tone,
+}
+
+pub struct DataTableHandles {
+    pub container: DomHandle,
+    pub header_row: DomHandle,
+    pub list_body: DomHandle,
+    pub sort_buttons: ChunkSeq[DomHandle],
+    pub keyed_rows: ChunkSeq[KeyedItem],
+}
+
+pub copy struct ModalDialogHandles {
+    pub backdrop: DomHandle,
+    pub dialog: DomHandle,
+    pub close_btn: DomHandle,
+    pub confirm_btn: DomHandle,
+    pub return_focus: DomHandle,
+}
+
+// Mounts dense 36px navigation items inside an AppShell sidebar.
+pub fn mount_sidebar_nav(
+    inout sess: WebDomSession,
+    sidebar: DomHandle,
+    in section_heading: Slice[u8],
+    in items: Slice[NavItemSpec],
+) -> Result[ChunkSeq[DomHandle], WebFault] {
+    if !section_heading.is_empty() {
+        let heading = match mount_element(inout sess, sidebar, TAG_P) {
+            Result::Ok(h) => h,
+            Result::Err(e) => return Result::Err(e),
+        };
+        let _ = dom_set_attr(inout sess, heading, ATTR_CLASS, in "aw-nav-heading".as_bytes());
+        let _ = set_text(inout sess, heading, in section_heading);
+    }
+
+    let list = match mount_element(inout sess, sidebar, TAG_UL) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, list, ATTR_CLASS, in "aw-nav-list".as_bytes());
+
+    let mut buttons = ChunkSeq::new[DomHandle]();
+    for i in 0..items.len() {
+        if let Option::Some(item) = items.try_get(i) {
+            if item.label.as_bytes().is_empty() {
+                return Result::Err(WebFault::WcagMissingLabel);
+            }
+            let li = match mount_element(inout sess, list, TAG_LI) {
+                Result::Ok(h) => h,
+                Result::Err(e) => return Result::Err(e),
+            };
+            let _ = dom_set_attr(inout sess, li, ATTR_CLASS, in "aw-nav-item".as_bytes());
+
+            let btn = match mount_element(inout sess, li, TAG_BUTTON) {
+                Result::Ok(h) => h,
+                Result::Err(e) => return Result::Err(e),
+            };
+            let _ = dom_set_attr(inout sess, btn, ATTR_TYPE, in "button".as_bytes());
+            let cls = if item.active {
+                "aw-nav-btn aw-nav-active"
+            } else {
+                "aw-nav-btn"
+            };
+            let _ = dom_set_attr(inout sess, btn, ATTR_CLASS, in cls.as_bytes());
+            let sel = if item.active { "true" } else { "false" };
+            let _ = dom_set_attr(inout sess, btn, ATTR_ARIA_SELECTED, in sel.as_bytes());
+            let _ = dom_set_attr(inout sess, btn, ATTR_ARIA_LABEL, in item.label.as_bytes());
+
+            let lbl_span = match mount_element(inout sess, btn, TAG_SPAN) {
+                Result::Ok(h) => h,
+                Result::Err(e) => return Result::Err(e),
+            };
+            let _ = set_text(inout sess, lbl_span, in item.label.as_bytes());
+
+            if !item.count_badge.as_bytes().is_empty() {
+                let meta_span = match mount_element(inout sess, btn, TAG_SPAN) {
+                    Result::Ok(h) => h,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                let _ = dom_set_attr(inout sess, meta_span, ATTR_CLASS, in "aw-nav-count".as_bytes());
+                let _ = set_text(inout sess, meta_span, in item.count_badge.as_bytes());
+            }
+
+            let _ = set_event_subscriptions(inout sess, btn, LISTEN_CLICK_BIT, 0);
+            buttons.push(btn);
+        }
+    }
+    Result::Ok(buttons)
+}
+
+fn mount_single_table_row(
+    inout sess: WebDomSession,
+    list_body: DomHandle,
+    row: TableRowSpec,
+) -> Result[DomHandle, WebFault] {
+    let row_el = match mount_element(inout sess, list_body, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, row_el, ATTR_CLASS, in "aw-table-row".as_bytes());
+    let _ = dom_set_attr(inout sess, row_el, ATTR_ROLE, in "row".as_bytes());
+
+    let mut key_txt = ChunkSeq::new[u8]();
+    append_decimal_u64(inout key_txt, row.key);
+    let _ = dom_set_attr(inout sess, row_el, ATTR_DATA_KEY, in key_txt.as_slice());
+
+    let c1 = match mount_element(inout sess, row_el, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, c1, ATTR_CLASS, in "aw-cell aw-cell-primary".as_bytes());
+    let _ = dom_set_attr(inout sess, c1, ATTR_ROLE, in "cell".as_bytes());
+    let _ = set_text(inout sess, c1, in row.primary_cell.as_bytes());
+
+    let c2 = match mount_element(inout sess, row_el, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, c2, ATTR_CLASS, in "aw-cell aw-cell-secondary".as_bytes());
+    let _ = dom_set_attr(inout sess, c2, ATTR_ROLE, in "cell".as_bytes());
+    let _ = set_text(inout sess, c2, in row.secondary_cell.as_bytes());
+
+    let c3 = match mount_element(inout sess, row_el, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, c3, ATTR_CLASS, in "aw-cell aw-cell-num".as_bytes());
+    let _ = dom_set_attr(inout sess, c3, ATTR_ROLE, in "cell".as_bytes());
+    let _ = set_text(inout sess, c3, in row.metric_cell.as_bytes());
+
+    let c4 = match mount_element(inout sess, row_el, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, c4, ATTR_CLASS, in "aw-cell aw-cell-status".as_bytes());
+    let _ = dom_set_attr(inout sess, c4, ATTR_ROLE, in "cell".as_bytes());
+    let _ = mount_badge(inout sess, c4, row.status_tone, in row.status_label.as_bytes());
+
+    Result::Ok(row_el)
+}
+
+// Mounts an accessible ARIA grid/table (`role="table"`) with sortable column buttons
+// and keyed row handles ready for Patience LIS minimal-move reordering.
+pub fn mount_data_table(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    in table_label: Slice[u8],
+    in column_headers: Slice[Str],
+    in initial_rows: Slice[TableRowSpec],
+) -> Result[DataTableHandles, WebFault] {
+    if table_label.is_empty() || column_headers.is_empty() {
+        return Result::Err(WebFault::WcagMissingLabel);
+    }
+    let container = match mount_element(inout sess, parent, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, container, ATTR_CLASS, in "aw-table".as_bytes());
+    let _ = dom_set_attr(inout sess, container, ATTR_ROLE, in "table".as_bytes());
+    let _ = dom_set_attr(inout sess, container, ATTR_ARIA_LABEL, in table_label);
+
+    let header_row = match mount_element(inout sess, container, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, header_row, ATTR_CLASS, in "aw-table-head".as_bytes());
+    let _ = dom_set_attr(inout sess, header_row, ATTR_ROLE, in "row".as_bytes());
+
+    let mut sort_buttons = ChunkSeq::new[DomHandle]();
+    for ci in 0..column_headers.len() {
+        if let Option::Some(col_title) = column_headers.try_get(ci) {
+            if col_title.as_bytes().is_empty() {
+                return Result::Err(WebFault::WcagMissingLabel);
+            }
+            let btn = match mount_element(inout sess, header_row, TAG_BUTTON) {
+                Result::Ok(h) => h,
+                Result::Err(e) => return Result::Err(e),
+            };
+            let _ = dom_set_attr(inout sess, btn, ATTR_TYPE, in "button".as_bytes());
+            let _ = dom_set_attr(inout sess, btn, ATTR_CLASS, in "aw-th-btn".as_bytes());
+            let _ = dom_set_attr(inout sess, btn, ATTR_ROLE, in "columnheader".as_bytes());
+            let _ = set_text(inout sess, btn, in col_title.as_bytes());
+            let _ = set_event_subscriptions(inout sess, btn, LISTEN_CLICK_BIT, 0);
+            sort_buttons.push(btn);
+        }
+    }
+
+    let list_body = match mount_element(inout sess, container, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, list_body, ATTR_CLASS, in "aw-table-body".as_bytes());
+
+    let mut keyed_rows = ChunkSeq::new[KeyedItem]();
+    for ri in 0..initial_rows.len() {
+        if let Option::Some(row_spec) = initial_rows.try_get(ri) {
+            let row_h = match mount_single_table_row(inout sess, list_body, row_spec) {
+                Result::Ok(h) => h,
+                Result::Err(e) => return Result::Err(e),
+            };
+            keyed_rows.push(KeyedItem { key: row_spec.key, slot: row_h.slot });
+        }
+    }
+
+    Result::Ok(DataTableHandles {
+        container,
+        header_row,
+        list_body,
+        sort_buttons,
+        keyed_rows,
+    })
+}
+
+fn find_existing_slot_for_key(in items: Slice[KeyedItem], key: u64) -> Option[u32] {
+    for i in 0..items.len() {
+        if let Option::Some(it) = items.try_get(i) {
+            if it.key == key {
+                return Option::Some(it.slot);
+            }
+        }
+    }
+    Option::None
+}
+
+// Reorders, inserts, and unmounts table rows using `@vesper/aura-web`'s Patience LIS
+// minimal-move planner (`reconcile_keyed_children`), preserving DOM node identity
+// and focus across arbitrary sorts and filters.
+pub fn reorder_data_table_rows(
+    inout sess: WebDomSession,
+    inout table: DataTableHandles,
+    in next_order_keys: Slice[u64],
+) -> Result[u32, WebFault] {
+    let mut next_items = ChunkSeq::new[KeyedItem]();
+    for i in 0..next_order_keys.len() {
+        if let Option::Some(k) = next_order_keys.try_get(i) {
+            if let Option::Some(existing_slot) =
+                find_existing_slot_for_key(in table.keyed_rows.as_slice(), k)
+            {
+                next_items.push(KeyedItem { key: k, slot: existing_slot });
+            }
+        }
+    }
+    let edits = match reconcile_keyed_children(
+        inout sess,
+        table.list_body,
+        in table.keyed_rows.as_slice(),
+        in next_items.as_slice(),
+    ) {
+        Result::Ok(cnt) => cnt,
+        Result::Err(e) => return Result::Err(e),
+    };
+    table.keyed_rows = next_items;
+    Result::Ok(edits)
+}
+
+pub fn ssr_data_table(
+    inout b: SsrTreeBuilder,
+    in table_label: Slice[u8],
+    in column_headers: Slice[Str],
+    in rows: Slice[TableRowSpec],
+) -> Result[u32, WebFault] {
+    if table_label.is_empty() || column_headers.is_empty() {
+        return Result::Err(WebFault::WcagMissingLabel);
+    }
+    let mut tbl_attrs = ChunkSeq::new[SsrAttr]();
+    tbl_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-table".as_bytes()));
+    tbl_attrs.push(ssr_make_attr(inout b, ATTR_ROLE, in "table".as_bytes()));
+    tbl_attrs.push(ssr_make_attr(inout b, ATTR_ARIA_LABEL, in table_label));
+    let tbl_idx = ssr_add_node(inout b, TAG_DIV, 0, false, in "".as_bytes(), tbl_attrs);
+
+    let mut head_attrs = ChunkSeq::new[SsrAttr]();
+    head_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-table-head".as_bytes()));
+    head_attrs.push(ssr_make_attr(inout b, ATTR_ROLE, in "row".as_bytes()));
+    let head_idx = ssr_add_node(inout b, TAG_DIV, 0, false, in "".as_bytes(), head_attrs);
+
+    for ci in 0..column_headers.len() {
+        if let Option::Some(col_name) = column_headers.try_get(ci) {
+            if col_name.as_bytes().is_empty() {
+                return Result::Err(WebFault::WcagMissingLabel);
+            }
+            let mut th_attrs = ChunkSeq::new[SsrAttr]();
+            th_attrs.push(ssr_make_attr(inout b, ATTR_TYPE, in "button".as_bytes()));
+            th_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-th-btn".as_bytes()));
+            let th_idx = ssr_add_node(
+                inout b,
+                TAG_BUTTON,
+                LISTEN_CLICK_BIT,
+                true,
+                in col_name.as_bytes(),
+                th_attrs,
+            );
+            let _ = ssr_append_child(inout b, head_idx, th_idx);
+        }
+    }
+    let _ = ssr_append_child(inout b, tbl_idx, head_idx);
+
+    let mut body_attrs = ChunkSeq::new[SsrAttr]();
+    body_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-table-body".as_bytes()));
+    let body_idx = ssr_add_node(inout b, TAG_DIV, 0, false, in "".as_bytes(), body_attrs);
+
+    for ri in 0..rows.len() {
+        if let Option::Some(r) = rows.try_get(ri) {
+            let mut key_buf = ChunkSeq::new[u8]();
+            append_decimal_u64(inout key_buf, r.key);
+            let mut r_attrs = ChunkSeq::new[SsrAttr]();
+            r_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-table-row".as_bytes()));
+            r_attrs.push(ssr_make_attr(inout b, ATTR_ROLE, in "row".as_bytes()));
+            r_attrs.push(ssr_make_attr(inout b, ATTR_DATA_KEY, in key_buf.as_slice()));
+            let r_idx = ssr_add_node(inout b, TAG_DIV, 0, false, in "".as_bytes(), r_attrs);
+
+            let c1 = ssr_add_node(
+                inout b,
+                TAG_SPAN,
+                0,
+                false,
+                in r.primary_cell.as_bytes(),
+                ChunkSeq::new[SsrAttr](),
+            );
+            let c2 = ssr_add_node(
+                inout b,
+                TAG_SPAN,
+                0,
+                false,
+                in r.secondary_cell.as_bytes(),
+                ChunkSeq::new[SsrAttr](),
+            );
+            let c3 = ssr_add_node(
+                inout b,
+                TAG_SPAN,
+                0,
+                false,
+                in r.metric_cell.as_bytes(),
+                ChunkSeq::new[SsrAttr](),
+            );
+            let badge_idx = ssr_badge(inout b, r.status_tone, in r.status_label.as_bytes());
+
+            let _ = ssr_append_child(inout b, r_idx, c1);
+            let _ = ssr_append_child(inout b, r_idx, c2);
+            let _ = ssr_append_child(inout b, r_idx, c3);
+            let _ = ssr_append_child(inout b, r_idx, badge_idx);
+            let _ = ssr_append_child(inout b, body_idx, r_idx);
+        }
+    }
+    let _ = ssr_append_child(inout b, tbl_idx, body_idx);
+    Result::Ok(tbl_idx)
+}
+
+// Mounts a live-region status or critical alert banner (`aria-live="polite"` or `"assertive"`).
+pub fn mount_alert_banner(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    tone: Tone,
+    assertive: bool,
+    in title_text: Slice[u8],
+    in detail_text: Slice[u8],
+) -> Result[DomHandle, WebFault] {
+    let banner = match mount_element(inout sess, parent, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let mut cls = ChunkSeq::new[u8]();
+    cls.extend(in "aw-alert ".as_bytes());
+    cls.extend(in self::tokens::tone_css_class(tone).as_bytes());
+    let _ = dom_set_attr(inout sess, banner, ATTR_CLASS, in cls.as_slice());
+
+    let role_val = if assertive { "alert" } else { "status" };
+    let live_val = if assertive { "assertive" } else { "polite" };
+    let _ = dom_set_attr(inout sess, banner, ATTR_ROLE, in role_val.as_bytes());
+    let _ = dom_set_attr(inout sess, banner, ATTR_ARIA_LIVE, in live_val.as_bytes());
+
+    let title_el = match mount_element(inout sess, banner, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, title_el, ATTR_CLASS, in "aw-alert-title".as_bytes());
+    let _ = set_text(inout sess, title_el, in title_text);
+
+    let body_el = match mount_element(inout sess, banner, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, body_el, ATTR_CLASS, in "aw-alert-detail".as_bytes());
+    let _ = set_text(inout sess, body_el, in detail_text);
+    Result::Ok(banner)
+}
+
+// Mounts a modal dialog (`role="dialog"`) recording the opener trigger handle
+// so closing the dialog restores keyboard focus deterministically via `OP_FOCUS_NODE`.
+pub fn mount_modal_dialog(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    return_focus: DomHandle,
+    in dialog_id: Slice[u8],
+    in title_text: Slice[u8],
+    in description_text: Slice[u8],
+    in confirm_label: Slice[u8],
+    open: bool,
+) -> Result[ModalDialogHandles, WebFault] {
+    if title_text.is_empty() || confirm_label.is_empty() {
+        return Result::Err(WebFault::WcagMissingLabel);
+    }
+    let backdrop = match mount_element(inout sess, parent, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, backdrop, ATTR_CLASS, in "aw-modal-backdrop".as_bytes());
+    if !open {
+        let _ = dom_set_bool_prop(inout sess, backdrop, PROP_HIDDEN, true);
+    }
+
+    let dialog = match mount_element(inout sess, backdrop, TAG_SECTION) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, dialog, ATTR_CLASS, in "aw-modal".as_bytes());
+    let _ = dom_set_attr(inout sess, dialog, ATTR_ROLE, in "dialog".as_bytes());
+    let _ = dom_set_attr(inout sess, dialog, ATTR_ARIA_LABEL, in title_text);
+    if !dialog_id.is_empty() {
+        let _ = dom_set_attr(inout sess, dialog, ATTR_ID, in dialog_id);
+    }
+    let exp_val = if open { "true" } else { "false" };
+    let _ = dom_set_attr(inout sess, dialog, ATTR_ARIA_EXPANDED, in exp_val.as_bytes());
+
+    let heading = match mount_element(inout sess, dialog, TAG_H2) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, heading, ATTR_CLASS, in "aw-modal-title".as_bytes());
+    let _ = set_text(inout sess, heading, in title_text);
+
+    let desc = match mount_element(inout sess, dialog, TAG_P) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, desc, ATTR_CLASS, in "aw-modal-desc".as_bytes());
+    let _ = set_text(inout sess, desc, in description_text);
+
+    let actions = match mount_element(inout sess, dialog, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, actions, ATTR_CLASS, in "aw-modal-actions".as_bytes());
+
+    let close_btn = match mount_button(
+        inout sess,
+        actions,
+        ButtonVariant::Secondary,
+        in "Cancel".as_bytes(),
+        in "Close dialog".as_bytes(),
+        false,
+    ) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let confirm_btn = match mount_button(
+        inout sess,
+        actions,
+        ButtonVariant::Primary,
+        in confirm_label,
+        in "".as_bytes(),
+        false,
+    ) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+
+    let _ = set_event_subscriptions(inout sess, dialog, LISTEN_KEYDOWN_BIT, 0);
+    if open {
+        let _ = push_raw_cmd(
+            inout sess.writer,
+            WebPatchCmd {
+                opcode: OP_FOCUS_NODE,
+                cmd_flags: CMD_FLAG_NONE,
+                code: 0,
+                target_slot: confirm_btn.slot,
+                target_gen: confirm_btn.generation,
+                aux_word: 0,
+            },
+        );
+    }
+
+    Result::Ok(ModalDialogHandles {
+        backdrop,
+        dialog,
+        close_btn,
+        confirm_btn,
+        return_focus,
+    })
+}
+
+pub fn set_modal_open(
+    inout sess: WebDomSession,
+    modal: ModalDialogHandles,
+    open: bool,
+) -> Result[(), WebFault] {
+    let _ = dom_set_bool_prop(inout sess, modal.backdrop, PROP_HIDDEN, !open);
+    let exp_val = if open { "true" } else { "false" };
+    let _ = dom_set_attr(inout sess, modal.dialog, ATTR_ARIA_EXPANDED, in exp_val.as_bytes());
+    let focus_target = if open {
+        modal.confirm_btn
+    } else {
+        modal.return_focus
+    };
+    if is_live_handle(in sess, focus_target) {
+        sess.active_focus = focus_target;
+        return push_raw_cmd(
+            inout sess.writer,
+            WebPatchCmd {
+                opcode: OP_FOCUS_NODE,
+                cmd_flags: CMD_FLAG_NONE,
+                code: 0,
+                target_slot: focus_target.slot,
+                target_gen: focus_target.generation,
+                aux_word: 0,
+            },
+        );
+    }
+    Result::Ok(())
+}

@@ -1,0 +1,473 @@
+// Layout, surface, badge, metric, and meter primitives for @vesper/aura-web-ui.
+// Supports both O(K) resumable SSR (`SsrTreeBuilder`) and incremental binary
+// `AWB1` DOM mounting (`WebDomSession`).
+
+use @vesper/aura-web::{
+    ATTR_ARIA_LABEL,
+    ATTR_CLASS,
+    ATTR_ID,
+    ATTR_ROLE,
+    ATTR_STYLE_WIDTH_PX,
+    CMD_FLAG_BOOL_TRUE,
+    CMD_FLAG_NONE,
+    DomHandle,
+    INITIAL_GENERATION,
+    OP_SET_ATTR,
+    OP_SET_BOOL_PROP,
+    SsrAttr,
+    SsrNodeSpec,
+    SsrOutput,
+    TAG_DIV,
+    TAG_H2,
+    TAG_HEADER,
+    TAG_MAIN,
+    TAG_NAV,
+    TAG_P,
+    TAG_SECTION,
+    TAG_SPAN,
+    WebDomSession,
+    WebFault,
+    WebPatchCmd,
+    append_decimal_u64,
+    mount_element,
+    push_checked_attr_cmd,
+    push_raw_cmd,
+    render_resumable_ssr,
+    set_text,
+};
+use self::tokens::{ThemeMode, Tone, theme_css_class, tone_css_class};
+
+pub const PERCENT_MAX: u32 = 100;
+pub const METER_TRACK_PX: u32 = 200;
+
+pub struct SsrTreeBuilder {
+    pub nodes: ChunkSeq[SsrNodeSpec],
+    pub str_arena: ChunkSeq[u8],
+    pub next_slot: u32,
+}
+
+pub copy struct AppShellHandles {
+    pub root: DomHandle,
+    pub topbar: DomHandle,
+    pub sidebar: DomHandle,
+    pub main_area: DomHandle,
+}
+
+pub copy struct SurfaceCardHandles {
+    pub card: DomHandle,
+    pub title: DomHandle,
+    pub body: DomHandle,
+}
+
+pub copy struct KpiStatHandles {
+    pub card: DomHandle,
+    pub label: DomHandle,
+    pub value: DomHandle,
+    pub delta: DomHandle,
+}
+
+pub copy struct MeterBarHandles {
+    pub track: DomHandle,
+    pub fill: DomHandle,
+}
+
+pub fn ssr_builder_new() -> SsrTreeBuilder {
+    SsrTreeBuilder {
+        nodes: ChunkSeq::new[SsrNodeSpec](),
+        str_arena: ChunkSeq::new[u8](),
+        next_slot: 1,
+    }
+}
+
+pub fn ssr_intern_bytes(inout b: SsrTreeBuilder, in bytes: Slice[u8]) -> (u32, u32) {
+    let start = wrapping_u32(b.str_arena.len());
+    b.str_arena.extend(in bytes);
+    let len = wrapping_u32(bytes.len());
+    (start, len)
+}
+
+pub fn ssr_make_attr(inout b: SsrTreeBuilder, code: u16, in val: Slice[u8]) -> SsrAttr {
+    let (val_start, val_len) = ssr_intern_bytes(inout b, in val);
+    SsrAttr { code, val_start, val_len }
+}
+
+pub fn ssr_add_node(
+    inout b: SsrTreeBuilder,
+    tag_code: u16,
+    event_mask: u16,
+    dynamic_binding: bool,
+    in text: Slice[u8],
+    attrs: ChunkSeq[SsrAttr],
+) -> u32 {
+    let slot = b.next_slot;
+    b.next_slot = b.next_slot +% 1;
+    let (text_start, text_len) = if text.is_empty() {
+        (0_u32, 0_u32)
+    } else {
+        ssr_intern_bytes(inout b, in text)
+    };
+    let idx = wrapping_u32(b.nodes.len());
+    b.nodes.push(SsrNodeSpec {
+        slot,
+        generation: INITIAL_GENERATION,
+        tag_code,
+        event_mask,
+        dynamic_binding,
+        text_start,
+        text_len,
+        attrs,
+        children: ChunkSeq::new[u32](),
+    });
+    idx
+}
+
+pub fn ssr_append_child(inout b: SsrTreeBuilder, parent_idx: u32, child_idx: u32) -> bool {
+    let Option::Some(parent) = b.nodes.try_get(widen_u64(parent_idx)) else {
+        return false;
+    };
+    let mut updated = parent;
+    updated.children.push(child_idx);
+    b.nodes.try_set(widen_u64(parent_idx), updated)
+}
+
+pub fn ssr_finish(
+    in b: SsrTreeBuilder,
+    root_idx: u32,
+    state_epoch: u64,
+    in state_label: Slice[u8],
+) -> Result[SsrOutput, WebFault] {
+    render_resumable_ssr(
+        in b.nodes.as_slice(),
+        in b.str_arena.as_slice(),
+        root_idx,
+        state_epoch,
+        in state_label,
+    )
+}
+
+pub fn dom_set_attr(
+    inout sess: WebDomSession,
+    h: DomHandle,
+    attr_code: u16,
+    in val: Slice[u8],
+) -> Result[(), WebFault] {
+    push_checked_attr_cmd(
+        inout sess.writer,
+        OP_SET_ATTR,
+        attr_code,
+        h.slot,
+        h.generation,
+        in val,
+    )
+}
+
+pub fn dom_set_bool_prop(
+    inout sess: WebDomSession,
+    h: DomHandle,
+    prop_code: u16,
+    enabled: bool,
+) -> Result[(), WebFault] {
+    let flags = if enabled { CMD_FLAG_BOOL_TRUE } else { CMD_FLAG_NONE };
+    push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_SET_BOOL_PROP,
+            cmd_flags: flags,
+            code: prop_code,
+            target_slot: h.slot,
+            target_gen: h.generation,
+            aux_word: 0,
+        },
+    )
+}
+
+// Mounts a full desktop-proportioned application shell (`topbar`, 248px `nav` sidebar,
+// and landmark `main` workspace) under `parent`.
+pub fn mount_app_shell(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    mode: ThemeMode,
+    in app_title: Slice[u8],
+    in nav_label: Slice[u8],
+) -> Result[AppShellHandles, WebFault] {
+    let root = match mount_element(inout sess, parent, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let mut shell_cls = ChunkSeq::new[u8]();
+    shell_cls.extend(in "aw-shell ".as_bytes());
+    shell_cls.extend(in theme_css_class(mode).as_bytes());
+    match dom_set_attr(inout sess, root, ATTR_CLASS, in shell_cls.as_slice()) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+
+    let topbar = match mount_element(inout sess, root, TAG_HEADER) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, topbar, ATTR_CLASS, in "aw-topbar".as_bytes());
+    let brand = match mount_element(inout sess, topbar, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, brand, ATTR_CLASS, in "aw-brand".as_bytes());
+    let _ = set_text(inout sess, brand, in app_title);
+
+    let body_grid = match mount_element(inout sess, root, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, body_grid, ATTR_CLASS, in "aw-shell-body".as_bytes());
+
+    let sidebar = match mount_element(inout sess, body_grid, TAG_NAV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, sidebar, ATTR_CLASS, in "aw-sidebar".as_bytes());
+    let _ = dom_set_attr(inout sess, sidebar, ATTR_ARIA_LABEL, in nav_label);
+
+    let main_area = match mount_element(inout sess, body_grid, TAG_MAIN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, main_area, ATTR_CLASS, in "aw-main".as_bytes());
+
+    Result::Ok(AppShellHandles { root, topbar, sidebar, main_area })
+}
+
+pub fn ssr_app_shell(
+    inout b: SsrTreeBuilder,
+    mode: ThemeMode,
+    in app_title: Slice[u8],
+    in nav_label: Slice[u8],
+) -> (u32, u32, u32) {
+    let mut shell_cls = ChunkSeq::new[u8]();
+    shell_cls.extend(in "aw-shell ".as_bytes());
+    shell_cls.extend(in theme_css_class(mode).as_bytes());
+
+    let mut root_attrs = ChunkSeq::new[SsrAttr]();
+    root_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in shell_cls.as_slice()));
+    let root_idx = ssr_add_node(inout b, TAG_DIV, 0, false, in "".as_bytes(), root_attrs);
+
+    let mut top_attrs = ChunkSeq::new[SsrAttr]();
+    top_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-topbar".as_bytes()));
+    let top_idx = ssr_add_node(inout b, TAG_HEADER, 0, false, in "".as_bytes(), top_attrs);
+
+    let mut brand_attrs = ChunkSeq::new[SsrAttr]();
+    brand_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-brand".as_bytes()));
+    let brand_idx = ssr_add_node(inout b, TAG_SPAN, 0, false, in app_title, brand_attrs);
+    let _ = ssr_append_child(inout b, top_idx, brand_idx);
+    let _ = ssr_append_child(inout b, root_idx, top_idx);
+
+    let mut body_attrs = ChunkSeq::new[SsrAttr]();
+    body_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-shell-body".as_bytes()));
+    let body_idx = ssr_add_node(inout b, TAG_DIV, 0, false, in "".as_bytes(), body_attrs);
+
+    let mut nav_attrs = ChunkSeq::new[SsrAttr]();
+    nav_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-sidebar".as_bytes()));
+    nav_attrs.push(ssr_make_attr(inout b, ATTR_ARIA_LABEL, in nav_label));
+    let nav_idx = ssr_add_node(inout b, TAG_NAV, 0, false, in "".as_bytes(), nav_attrs);
+
+    let mut main_attrs = ChunkSeq::new[SsrAttr]();
+    main_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-main".as_bytes()));
+    let main_idx = ssr_add_node(inout b, TAG_MAIN, 0, false, in "".as_bytes(), main_attrs);
+
+    let _ = ssr_append_child(inout b, body_idx, nav_idx);
+    let _ = ssr_append_child(inout b, body_idx, main_idx);
+    let _ = ssr_append_child(inout b, root_idx, body_idx);
+    (root_idx, nav_idx, main_idx)
+}
+
+pub fn mount_surface_card(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    in card_id: Slice[u8],
+    in heading: Slice[u8],
+) -> Result[SurfaceCardHandles, WebFault] {
+    let card = match mount_element(inout sess, parent, TAG_SECTION) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, card, ATTR_CLASS, in "aw-card".as_bytes());
+    if !card_id.is_empty() {
+        let _ = dom_set_attr(inout sess, card, ATTR_ID, in card_id);
+    }
+    let title = match mount_element(inout sess, card, TAG_H2) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, title, ATTR_CLASS, in "aw-card-title".as_bytes());
+    let _ = set_text(inout sess, title, in heading);
+
+    let body = match mount_element(inout sess, card, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, body, ATTR_CLASS, in "aw-card-body".as_bytes());
+    Result::Ok(SurfaceCardHandles { card, title, body })
+}
+
+// Mounts a quiet status badge with a semantic status dot and sentence-case label.
+pub fn mount_badge(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    tone: Tone,
+    in label: Slice[u8],
+) -> Result[DomHandle, WebFault] {
+    let badge = match mount_element(inout sess, parent, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let mut cls = ChunkSeq::new[u8]();
+    cls.extend(in "aw-badge ".as_bytes());
+    cls.extend(in tone_css_class(tone).as_bytes());
+    let _ = dom_set_attr(inout sess, badge, ATTR_CLASS, in cls.as_slice());
+
+    let dot = match mount_element(inout sess, badge, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, dot, ATTR_CLASS, in "aw-status-dot".as_bytes());
+
+    let txt = match mount_element(inout sess, badge, TAG_SPAN) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = set_text(inout sess, txt, in label);
+    Result::Ok(badge)
+}
+
+pub fn ssr_badge(inout b: SsrTreeBuilder, tone: Tone, in label: Slice[u8]) -> u32 {
+    let mut cls = ChunkSeq::new[u8]();
+    cls.extend(in "aw-badge ".as_bytes());
+    cls.extend(in tone_css_class(tone).as_bytes());
+
+    let mut attrs = ChunkSeq::new[SsrAttr]();
+    attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in cls.as_slice()));
+    let badge_idx = ssr_add_node(inout b, TAG_SPAN, 0, false, in "".as_bytes(), attrs);
+
+    let mut dot_attrs = ChunkSeq::new[SsrAttr]();
+    dot_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-status-dot".as_bytes()));
+    let dot_idx = ssr_add_node(inout b, TAG_SPAN, 0, false, in "".as_bytes(), dot_attrs);
+
+    let txt_idx = ssr_add_node(
+        inout b,
+        TAG_SPAN,
+        0,
+        false,
+        in label,
+        ChunkSeq::new[SsrAttr](),
+    );
+    let _ = ssr_append_child(inout b, badge_idx, dot_idx);
+    let _ = ssr_append_child(inout b, badge_idx, txt_idx);
+    badge_idx
+}
+
+// Mounts a tabular-numeral KPI stat card (label, primary figure, and explicit baseline comparison).
+pub fn mount_kpi_stat(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    in label_text: Slice[u8],
+    in value_text: Slice[u8],
+    in delta_text: Slice[u8],
+    delta_tone: Tone,
+) -> Result[KpiStatHandles, WebFault] {
+    let card = match mount_element(inout sess, parent, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, card, ATTR_CLASS, in "aw-stat-card".as_bytes());
+
+    let label = match mount_element(inout sess, card, TAG_P) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, label, ATTR_CLASS, in "aw-stat-label".as_bytes());
+    let _ = set_text(inout sess, label, in label_text);
+
+    let value = match mount_element(inout sess, card, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, value, ATTR_CLASS, in "aw-stat-value".as_bytes());
+    let _ = set_text(inout sess, value, in value_text);
+
+    let delta = match mount_element(inout sess, card, TAG_P) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let mut delta_cls = ChunkSeq::new[u8]();
+    delta_cls.extend(in "aw-stat-delta ".as_bytes());
+    delta_cls.extend(in tone_css_class(delta_tone).as_bytes());
+    let _ = dom_set_attr(inout sess, delta, ATTR_CLASS, in delta_cls.as_slice());
+    let _ = set_text(inout sess, delta, in delta_text);
+
+    Result::Ok(KpiStatHandles { card, label, value, delta })
+}
+
+pub fn ssr_kpi_stat(
+    inout b: SsrTreeBuilder,
+    in label_text: Slice[u8],
+    in value_text: Slice[u8],
+    in delta_text: Slice[u8],
+    delta_tone: Tone,
+    dynamic_value: bool,
+) -> u32 {
+    let mut card_attrs = ChunkSeq::new[SsrAttr]();
+    card_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-stat-card".as_bytes()));
+    let card_idx = ssr_add_node(inout b, TAG_DIV, 0, false, in "".as_bytes(), card_attrs);
+
+    let mut lbl_attrs = ChunkSeq::new[SsrAttr]();
+    lbl_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-stat-label".as_bytes()));
+    let lbl_idx = ssr_add_node(inout b, TAG_P, 0, false, in label_text, lbl_attrs);
+
+    let mut val_attrs = ChunkSeq::new[SsrAttr]();
+    val_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in "aw-stat-value".as_bytes()));
+    let val_idx = ssr_add_node(inout b, TAG_DIV, 0, dynamic_value, in value_text, val_attrs);
+
+    let mut delta_cls = ChunkSeq::new[u8]();
+    delta_cls.extend(in "aw-stat-delta ".as_bytes());
+    delta_cls.extend(in tone_css_class(delta_tone).as_bytes());
+    let mut d_attrs = ChunkSeq::new[SsrAttr]();
+    d_attrs.push(ssr_make_attr(inout b, ATTR_CLASS, in delta_cls.as_slice()));
+    let d_idx = ssr_add_node(inout b, TAG_P, 0, false, in delta_text, d_attrs);
+
+    let _ = ssr_append_child(inout b, card_idx, lbl_idx);
+    let _ = ssr_append_child(inout b, card_idx, val_idx);
+    let _ = ssr_append_child(inout b, card_idx, d_idx);
+    card_idx
+}
+
+// Mounts a single-goal accessible progress meter (`role="progressbar"`).
+pub fn mount_meter_bar(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    in aria_label: Slice[u8],
+    percent: u32,
+) -> Result[MeterBarHandles, WebFault] {
+    if aria_label.is_empty() {
+        return Result::Err(WebFault::WcagMissingLabel);
+    }
+    let clamped = if percent > PERCENT_MAX { PERCENT_MAX } else { percent };
+    let px_width = (clamped *% METER_TRACK_PX) / PERCENT_MAX;
+
+    let track = match mount_element(inout sess, parent, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, track, ATTR_CLASS, in "aw-meter-track".as_bytes());
+    let _ = dom_set_attr(inout sess, track, ATTR_ROLE, in "progressbar".as_bytes());
+    let _ = dom_set_attr(inout sess, track, ATTR_ARIA_LABEL, in aria_label);
+
+    let fill = match mount_element(inout sess, track, TAG_DIV) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = dom_set_attr(inout sess, fill, ATTR_CLASS, in "aw-meter-fill".as_bytes());
+    let mut width_buf = ChunkSeq::new[u8]();
+    append_decimal_u64(inout width_buf, widen_u64(px_width));
+    let _ = dom_set_attr(inout sess, fill, ATTR_STYLE_WIDTH_PX, in width_buf.as_slice());
+
+    Result::Ok(MeterBarHandles { track, fill })
+}

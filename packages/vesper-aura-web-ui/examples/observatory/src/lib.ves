@@ -1,0 +1,454 @@
+// @vesper-example/aura-web-observatory: Complete Vesper Web application built
+// with @vesper/aura-web-ui and @vesper/aura-web.
+// Renders a Quorum & Flux cluster telemetry console supporting both streaming
+// O(K) resumable SSR and incremental binary AWB1 WebAssembly DOM updates.
+
+use @vesper/aura-web::{
+    BATCH_HEADER_BYTES,
+    DomHandle,
+    INITIAL_GENERATION,
+    ROOT_SLOT,
+    SsrOutput,
+    WebDomSession,
+    WebFault,
+    begin_frame,
+    commit_frame,
+    session_new,
+    sync_controlled_value,
+};
+use @vesper/aura-web-ui::{
+    AppShellHandles,
+    ButtonVariant,
+    DataTableHandles,
+    ModalDialogHandles,
+    NavItemSpec,
+    TabDescriptor,
+    TableRowSpec,
+    TextFieldHandles,
+    ThemeMode,
+    Tone,
+    mount_alert_banner,
+    mount_app_shell,
+    mount_button,
+    mount_data_table,
+    mount_kpi_stat,
+    mount_meter_bar,
+    mount_modal_dialog,
+    mount_segmented_control,
+    mount_sidebar_nav,
+    mount_surface_card,
+    mount_tabs,
+    mount_text_field,
+    reorder_data_table_rows,
+    set_modal_open,
+    ssr_app_shell,
+    ssr_append_child,
+    ssr_builder_new,
+    ssr_button,
+    ssr_data_table,
+    ssr_finish,
+    ssr_kpi_stat,
+    ssr_text_field,
+};
+
+pub const PARTITION_WEST_01: u64 = 101;
+pub const PARTITION_WEST_02: u64 = 102;
+pub const PARTITION_EAST_01: u64 = 103;
+pub const PARTITION_EU_01: u64 = 104;
+pub const WAL_UTILIZATION_PERCENT: u32 = 68;
+
+pub struct ObservatoryApp {
+    pub session: WebDomSession,
+    pub shell: AppShellHandles,
+    pub search_field: TextFieldHandles,
+    pub table: DataTableHandles,
+    pub checkpoint_modal: ModalDialogHandles,
+    pub checkpoint_trigger: DomHandle,
+    pub sort_descending: bool,
+    pub modal_open: bool,
+}
+
+fn default_partition_rows() -> ChunkSeq[TableRowSpec] {
+    let mut rows = ChunkSeq::new[TableRowSpec]();
+    rows.push(TableRowSpec {
+        key: PARTITION_WEST_01,
+        primary_cell: "quorum-west-01",
+        secondary_cell: "sf-ord-leader-a",
+        metric_cell: "1.2 ms",
+        status_label: "Healthy",
+        status_tone: Tone::Positive,
+    });
+    rows.push(TableRowSpec {
+        key: PARTITION_WEST_02,
+        primary_cell: "quorum-west-02",
+        secondary_cell: "sf-ord-leader-b",
+        metric_cell: "3.4 ms",
+        status_label: "Compacting",
+        status_tone: Tone::Warning,
+    });
+    rows.push(TableRowSpec {
+        key: PARTITION_EAST_01,
+        primary_cell: "quorum-east-01",
+        secondary_cell: "ny-iad-leader-a",
+        metric_cell: "0.9 ms",
+        status_label: "Healthy",
+        status_tone: Tone::Positive,
+    });
+    rows.push(TableRowSpec {
+        key: PARTITION_EU_01,
+        primary_cell: "quorum-eu-01",
+        secondary_cell: "fra-ams-leader-c",
+        metric_cell: "1.6 ms",
+        status_label: "Healthy",
+        status_tone: Tone::Positive,
+    });
+    rows
+}
+
+fn partition_columns() -> ChunkSeq[Str] {
+    let mut cols = ChunkSeq::new[Str]();
+    cols.push("Partition");
+    cols.push("Lease leader");
+    cols.push("Commit p99");
+    cols.push("Quorum state");
+    cols
+}
+
+// Mounts the complete Vesper Observatory application into a binary `AWB1` frame.
+pub fn mount_observatory(mode: ThemeMode) -> Result[(ObservatoryApp, u64), WebFault] {
+    let mut session = session_new();
+    begin_frame(inout session, false);
+    let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+
+    let shell = match mount_app_shell(
+        inout session,
+        root,
+        mode,
+        in "Vesper Observatory".as_bytes(),
+        in "Observatory navigation".as_bytes(),
+    ) {
+        Result::Ok(s) => s,
+        Result::Err(e) => return Result::Err(e),
+    };
+
+    let checkpoint_trigger = match mount_button(
+        inout session,
+        shell.topbar,
+        ButtonVariant::Primary,
+        in "Seal checkpoint".as_bytes(),
+        in "Open epoch checkpoint dialog".as_bytes(),
+        false,
+    ) {
+        Result::Ok(b) => b,
+        Result::Err(e) => return Result::Err(e),
+    };
+
+    let mut nav = ChunkSeq::new[NavItemSpec]();
+    nav.push(NavItemSpec {
+        item_id: "overview",
+        label: "Cluster overview",
+        count_badge: "4",
+        active: true,
+    });
+    nav.push(NavItemSpec {
+        item_id: "partitions",
+        label: "Quorum partitions",
+        count_badge: "4",
+        active: false,
+    });
+    nav.push(NavItemSpec {
+        item_id: "wal",
+        label: "WAL & snapshots",
+        count_badge: "68%",
+        active: false,
+    });
+    let _ = mount_sidebar_nav(
+        inout session,
+        shell.sidebar,
+        in "Control plane".as_bytes(),
+        in nav.as_slice(),
+    );
+
+    let _ = mount_alert_banner(
+        inout session,
+        shell.main_area,
+        Tone::Neutral,
+        false,
+        in "Epoch 1,408 quorum stable".as_bytes(),
+        in "All 4 Raft lease groups committed within the 5.0 ms SLA budget".as_bytes(),
+    );
+
+    let _ = mount_kpi_stat(
+        inout session,
+        shell.main_area,
+        in "Commit latency p99".as_bytes(),
+        in "1.6 ms".as_bytes(),
+        in "-0.4 ms vs prior 15m window".as_bytes(),
+        Tone::Positive,
+    );
+    let _ = mount_kpi_stat(
+        inout session,
+        shell.main_area,
+        in "Write throughput".as_bytes(),
+        in "184,200 ops/s".as_bytes(),
+        in "+11% vs prior 15m window".as_bytes(),
+        Tone::Positive,
+    );
+    let _ = mount_kpi_stat(
+        inout session,
+        shell.main_area,
+        in "Active lease groups".as_bytes(),
+        in "4 / 4".as_bytes(),
+        in "0 degraded replicas".as_bytes(),
+        Tone::Neutral,
+    );
+
+    let card = match mount_surface_card(
+        inout session,
+        shell.main_area,
+        in "partitions-panel".as_bytes(),
+        in "Quorum partition health".as_bytes(),
+    ) {
+        Result::Ok(c) => c,
+        Result::Err(e) => return Result::Err(e),
+    };
+
+    let search_field = match mount_text_field(
+        inout session,
+        card.body,
+        in "observatory-filter".as_bytes(),
+        in "search".as_bytes(),
+        in "Filter partitions".as_bytes(),
+        in "Filter by region or leader".as_bytes(),
+        in "".as_bytes(),
+        in "Normalized lowercase prefix match".as_bytes(),
+    ) {
+        Result::Ok(f) => f,
+        Result::Err(e) => return Result::Err(e),
+    };
+
+    let mut region_filters = ChunkSeq::new[Str]();
+    region_filters.push("All regions");
+    region_filters.push("US West");
+    region_filters.push("US East");
+    region_filters.push("Europe");
+    let _ = mount_segmented_control(
+        inout session,
+        card.body,
+        in "Region filter".as_bytes(),
+        in region_filters.as_slice(),
+        0,
+    );
+
+    let cols = partition_columns();
+    let rows = default_partition_rows();
+    let table = match mount_data_table(
+        inout session,
+        card.body,
+        in "Quorum partition latency table".as_bytes(),
+        in cols.as_slice(),
+        in rows.as_slice(),
+    ) {
+        Result::Ok(t) => t,
+        Result::Err(e) => return Result::Err(e),
+    };
+
+    let _ = mount_meter_bar(
+        inout session,
+        card.body,
+        in "WAL segment arena occupancy".as_bytes(),
+        WAL_UTILIZATION_PERCENT,
+    );
+
+    let mut tabs = ChunkSeq::new[TabDescriptor]();
+    tabs.push(TabDescriptor {
+        tab_id: "tab-replica-log",
+        panel_id: "partitions-panel",
+        label: "Replica commit log",
+        selected: true,
+    });
+    tabs.push(TabDescriptor {
+        tab_id: "tab-wire-telemetry",
+        panel_id: "partitions-panel",
+        label: "AWB1 frame telemetry",
+        selected: false,
+    });
+    let _ = mount_tabs(
+        inout session,
+        shell.main_area,
+        in "Inspector views".as_bytes(),
+        in tabs.as_slice(),
+    );
+
+    let checkpoint_modal = match mount_modal_dialog(
+        inout session,
+        shell.root,
+        checkpoint_trigger,
+        in "checkpoint-modal".as_bytes(),
+        in "Seal quorum checkpoint".as_bytes(),
+        in "rotates active WAL segments and broadcasts epoch 1,409 across all lease leaders.".as_bytes(),
+        in "Confirm checkpoint".as_bytes(),
+        false,
+    ) {
+        Result::Ok(m) => m,
+        Result::Err(e) => return Result::Err(e),
+    };
+
+    let total_bytes = commit_frame(inout session);
+    Result::Ok((
+        ObservatoryApp {
+            session,
+            shell,
+            search_field,
+            table,
+            checkpoint_modal,
+            checkpoint_trigger,
+            sort_descending: false,
+            modal_open: false,
+        },
+        total_bytes,
+    ))
+}
+
+// Toggles latency sort order on the partition table using Patience LIS minimal moves.
+pub fn observatory_sort_by_latency(inout app: ObservatoryApp) -> Result[(u32, u64), WebFault] {
+    app.sort_descending = !app.sort_descending;
+    let mut keys = ChunkSeq::new[u64]();
+    if app.sort_descending {
+        // 3.4 ms, 1.6 ms, 1.2 ms, 0.9 ms
+        keys.push(PARTITION_WEST_02);
+        keys.push(PARTITION_EU_01);
+        keys.push(PARTITION_WEST_01);
+        keys.push(PARTITION_EAST_01);
+    } else {
+        // 0.9 ms, 1.2 ms, 1.6 ms, 3.4 ms
+        keys.push(PARTITION_EAST_01);
+        keys.push(PARTITION_WEST_01);
+        keys.push(PARTITION_EU_01);
+        keys.push(PARTITION_WEST_02);
+    }
+    begin_frame(inout app.session, false);
+    let moves = match reorder_data_table_rows(
+        inout app.session,
+        inout app.table,
+        in keys.as_slice(),
+    ) {
+        Result::Ok(m) => m,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let frame_bytes = commit_frame(inout app.session);
+    Result::Ok((moves, frame_bytes))
+}
+
+// Updates the controlled filter field and toggles the checkpoint modal dialog.
+pub fn observatory_set_filter_and_modal(
+    inout app: ObservatoryApp,
+    in normalized_query: Slice[u8],
+    open_modal: bool,
+) -> Result[u64, WebFault] {
+    app.modal_open = open_modal;
+    begin_frame(inout app.session, false);
+    let _ = sync_controlled_value(
+        inout app.session,
+        app.search_field.input_el,
+        in normalized_query,
+    );
+    let _ = set_modal_open(inout app.session, app.checkpoint_modal, open_modal);
+    Result::Ok(commit_frame(inout app.session))
+}
+
+// Renders the initial SSR snapshot + O(K) resume sidecar for Vesper Observatory.
+pub fn render_observatory_ssr(mode: ThemeMode, epoch: u64) -> Result[SsrOutput, WebFault] {
+    let mut b = ssr_builder_new();
+    let (root_idx, _nav_idx, main_idx) = ssr_app_shell(
+        inout b,
+        mode,
+        in "Vesper Observatory".as_bytes(),
+        in "Observatory navigation".as_bytes(),
+    );
+    let kpi_idx = ssr_kpi_stat(
+        inout b,
+        in "Commit latency p99".as_bytes(),
+        in "1.6 ms".as_bytes(),
+        in "-0.4 ms vs prior 15m window".as_bytes(),
+        Tone::Positive,
+        true,
+    );
+    let _ = ssr_append_child(inout b, main_idx, kpi_idx);
+
+    let search_idx = match ssr_text_field(
+        inout b,
+        in "observatory-filter".as_bytes(),
+        in "search".as_bytes(),
+        in "Filter partitions".as_bytes(),
+        in "Filter by region or leader".as_bytes(),
+    ) {
+        Result::Ok(idx) => idx,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = ssr_append_child(inout b, main_idx, search_idx);
+
+    let cols = partition_columns();
+    let rows = default_partition_rows();
+    let tbl_idx = match ssr_data_table(
+        inout b,
+        in "Quorum partition latency table".as_bytes(),
+        in cols.as_slice(),
+        in rows.as_slice(),
+    ) {
+        Result::Ok(idx) => idx,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = ssr_append_child(inout b, main_idx, tbl_idx);
+
+    let action_idx = match ssr_button(
+        inout b,
+        ButtonVariant::Primary,
+        in "Seal checkpoint".as_bytes(),
+        in "Open epoch checkpoint dialog".as_bytes(),
+    ) {
+        Result::Ok(idx) => idx,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = ssr_append_child(inout b, main_idx, action_idx);
+
+    ssr_finish(in b, root_idx, epoch, in "observatory-quorum-stable".as_bytes())
+}
+
+test {
+    @test
+    fn observatory_mounts_sorts_via_lis_and_streams_resumable_ssr() -> bool {
+        let Result::Ok((mut app, mount_bytes)) = mount_observatory(ThemeMode::Dusk) else {
+            return false;
+        };
+        let Result::Ok((desc_moves, sort_bytes)) = observatory_sort_by_latency(inout app) else {
+            return false;
+        };
+        let Result::Ok(modal_bytes) = observatory_set_filter_and_modal(
+            inout app,
+            in "quorum-west".as_bytes(),
+            true,
+        ) else {
+            return false;
+        };
+        let Result::Ok(close_bytes) = observatory_set_filter_and_modal(
+            inout app,
+            in "quorum-west".as_bytes(),
+            false,
+        ) else {
+            return false;
+        };
+        let Result::Ok(ssr) = render_observatory_ssr(ThemeMode::Dusk, 1408) else {
+            return false;
+        };
+
+        mount_bytes > BATCH_HEADER_BYTES
+            && desc_moves > 0
+            && desc_moves < 4
+            && sort_bytes > BATCH_HEADER_BYTES
+            && modal_bytes > BATCH_HEADER_BYTES
+            && close_bytes > BATCH_HEADER_BYTES
+            && app.session.active_focus.slot == app.checkpoint_trigger.slot
+            && ssr.bindings.len() == 7
+    }
+}
