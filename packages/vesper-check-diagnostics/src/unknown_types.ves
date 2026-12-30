@@ -58,7 +58,7 @@ use @vesper/check-core-typing::methods::is_str;
 use @vesper/check-core-typing::regions::region_declared;
 use @vesper/check-core-typing::str_results::str_results_except;
 use @vesper/check-data::types::TyKind;
-use @vesper/check-data::util::{n32, u32_at, u64_at};
+use @vesper/check-data::util::{n32, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at};
 use @vesper/check-data::world::{REGION_GENERIC_BOUND, constructor};
 use self::callbacks::printable_type;
 use self::effects::{
@@ -87,6 +87,7 @@ const LOWER_Z: u8 = 122;
 // The type arguments of `ChunkSeq` and `Slice`, and of the region handles
 // `RegionBox[r, T]` and `Watermark[r]` (`regions::validate_type`).
 const SEQ_ARGS: u64 = 1;
+const BOX_ARGS: u64 = 1;
 const REGION_BOX_ARGS: u64 = 2;
 const WATERMARK_ARGS: u64 = 1;
 // The label of a region handle is its first argument.
@@ -103,7 +104,8 @@ pub const FINDING_REGION_LABEL: u8 = 2;
 // holds: `valid_effects` reads none of its arguments.
 pub const FINDING_UNKNOWN_EFFECT: u8 = 3;
 // A type name written in an argument of an unknown effect: `valid_effects`
-// reads none of its arguments, so the name is no row (`name`).
+// reads none of its arguments, so the name is no row (`name`). Also a number
+// that may be a lane count, or an argument of a type that is itself an error.
 pub const FINDING_UNREAD: u8 = 4;
 // E1401 for a vector spelling that is no valid shape (`name` is the AST type
 // node, `count` its `VECTOR_BAD_*` status).
@@ -111,6 +113,9 @@ pub const FINDING_VECTOR: u8 = 5;
 // E1404 for an `Isa` entry of an effect row that is no profile (`name` is the
 // AST effect node).
 pub const FINDING_ISA_ENTRY: u8 = 6;
+// E0205 for the type `name` given `count` type arguments where its
+// declaration takes `other`.
+pub const FINDING_TYPE_ARITY: u8 = 7;
 
 // `vector::is_vector_spelling` and `vector::type_error` of a type: no
 // vector spelling, a valid shape, an unsupported lane type
@@ -601,7 +606,8 @@ pub fn type_names(
         }
         if known == k.chunk_seq || known == k.slice {
             if args != SEQ_ARGS {
-                return false;
+                found.push(arity_finding(n.a, SEQ_ARGS, args));
+                return type_args(in a, in ck, n.b, generics, inout found);
             }
             let element = list_at(in a, n.b, 0);
             if type_at(in a, element).kind == TYPE_FUNCTION
@@ -614,22 +620,40 @@ pub fn type_names(
         if k.region_handle(known) {
             return handle_names(in a, in ck, n, k.region_storage(known), generics, inout found);
         }
-        // `dyn`, `TiledSeq`, `Box` and `Region` have rules of their own.
-        if known == k.dyn_ || known == k.tiled_seq || known == k.box_ || known == k.region {
+        // A module's own `Box` is an ordinary declaration.
+        if known == k.box_ && ck.ctx.world.box_active {
+            if args != BOX_ARGS {
+                return false;
+            }
+            let boxed = list_at(in a, n.b, 0);
+            if type_at(in a, boxed).kind == TYPE_FUNCTION || mentions_slice(in a, in ck, boxed) {
+                return false;
+            }
+            return type_names(in a, in ck, boxed, generics, inout found);
+        }
+        // `dyn`, `TiledSeq` and `Region` have rules of their own.
+        if known == k.dyn_ || known == k.tiled_seq || known == k.region {
             return false;
         }
         let adt = ck.ctx.world.lookup(known);
         if adt != NO_ADT {
-            if widen_u64(ck.ctx.world.adt(adt).gn) != args
-                || !region_arguments(in a, in ck, adt, n.b, generics)
-            {
+            let takes = widen_u64(ck.ctx.world.adt(adt).gn);
+            if takes != args {
+                // A declaration with default arguments takes fewer.
+                if !a.generic_defaults.is_empty() || !a.generic_type_defaults.is_empty() {
+                    return false;
+                }
+                found.push(arity_finding(n.a, takes, args));
+                return type_args(in a, in ck, n.b, generics, inout found);
+            }
+            if !region_arguments(in a, in ck, adt, n.b, generics) {
                 return false;
             }
             return instance_args(in a, in ck, adt, n.b, generics, inout found);
         }
         if k.is_scalar(known) || known == k.string || known == k.str_ {
             if args != 0 {
-                return false;
+                found.push(arity_finding(n.a, 0, args));
             }
             return true;
         }
@@ -649,6 +673,10 @@ pub fn type_names(
     }
     found.push(TypeFinding { kind: FINDING_UNKNOWN, name: n.a, other: none(), count: 0 });
     type_args(in a, in ck, n.b, generics, inout found)
+}
+
+fn arity_finding(name: u32, takes: u64, given: u64) -> TypeFinding {
+    TypeFinding { kind: FINDING_TYPE_ARITY, name, other: wrapping_u32(takes), count: given }
 }
 
 // `regions::validate_type` of `RegionBox[r, T]` (`plain`: two arguments) or
@@ -756,6 +784,12 @@ fn instance_args(
         {
             continue;
         }
+        // A number can be the lane count of a parameter that no field writes
+        // as a type.
+        if is_number(in a, arg) && !written_as_type(in ck, adt, i) {
+            unread_number(in a, arg, inout found);
+            continue;
+        }
         if !type_names(in a, in ck, arg, generics, inout found) {
             return false;
         }
@@ -763,6 +797,69 @@ fn instance_args(
     true
 }
 
+fn is_number(in a: Ast, t: u32) -> bool {
+    let n = type_at(in a, t);
+    if n.kind != TYPE_NAMED || n.a == none() || list_len(in a, n.b) != 0 {
+        return false;
+    }
+    let text = name_text(in a, n.a);
+    starts_with_digit(in text.as_bytes())
+}
+
+fn starts_with_digit(in word: Slice[u8]) -> bool {
+    let first = word.try_get(0).unwrap_or(0);
+    first >= DIGIT_ZERO && first <= DIGIT_NINE
+}
+
+// A number that is no error of its own: `FINDING_UNREAD` accounts for it.
+fn unread_number(in a: Ast, t: u32, inout found: ChunkSeq[TypeFinding]) {
+    let name = type_at(in a, t).a;
+    found.push(TypeFinding { kind: FINDING_UNREAD, name, other: none(), count: 0 });
+}
+
+// Whether a field of `adt` writes its parameter `index` where only a type can
+// stand: by itself, in a tuple, or as the element of `ChunkSeq`, `Slice` or
+// `Box`.
+fn written_as_type(in ck: Ck, adt: u32, index: u64) -> bool {
+    let decl = ck.ctx.world.adt(adt);
+    let param = ck.ctx.world.generic(widen_u64(decl.ga) +% index).name;
+    for v in 0..widen_u64(decl.vn) {
+        let variant = ck.ctx.world.variant(widen_u64(decl.va) +% v);
+        for f in 0..widen_u64(variant.fc) {
+            let field = ck.ctx.world.field(widen_u64(variant.fa) +% f);
+            if type_holds(in ck, field.ty, param) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn type_holds(in ck: Ck, ty: u32, param: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    let k = ck.ctx.world.k;
+    if node.kind == TyKind::Tuple {
+        for i in 0..widen_u64(node.n) {
+            if type_holds(in ck, ck.ctx.types.arg(ty, i), param) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    if node.name == param && node.n == 0 {
+        return true;
+    }
+    let builtin_box = node.name == k.box_ && ck.ctx.world.box_active;
+    (node.name == k.chunk_seq || node.name == k.slice || builtin_box)
+        && node.n != 0
+        && type_holds(in ck, ck.ctx.types.arg(ty, 0), param)
+}
+
+// The arguments of a type that is itself the error, or whose parameters are
+// unknown here: a number among them is not reported.
 fn type_args(
     in a: Ast,
     in ck: Ck,
@@ -771,7 +868,12 @@ fn type_args(
     inout found: ChunkSeq[TypeFinding],
 ) -> bool {
     for i in 0..list_len(in a, list) {
-        if !type_names(in a, in ck, list_at(in a, list, i), generics, inout found) {
+        let arg = list_at(in a, list, i);
+        if is_number(in a, arg) {
+            unread_number(in a, arg, inout found);
+            continue;
+        }
+        if !type_names(in a, in ck, arg, generics, inout found) {
             return false;
         }
     }
@@ -1174,6 +1276,16 @@ test {
     }
 }
 
+// Whether no finding is an error.
+fn only_unread(in found: Slice[TypeFinding]) -> bool {
+    for finding in found {
+        if finding.kind != FINDING_UNREAD {
+            return false;
+        }
+    }
+    true
+}
+
 // The checker's symbols of the unknown type names `valid_type` rejects in
 // the declared sites of `a`, when those sites account for every occurrence
 // of each name in `source`; none (`Option::None`) when a site is not
@@ -1192,7 +1304,9 @@ pub fn unknown_names(
     }
     let mut found = ChunkSeq::new[TypeFinding]();
     let bodies = body_sites(in a);
-    if !all_names(in a, in ck, in bodies.as_slice(), inout found) || found.is_empty() {
+    if !all_names(in a, in ck, in bodies.as_slice(), inout found)
+        || only_unread(in found.as_slice())
+    {
         return Option::None;
     }
     let bytes = source.as_bytes();
@@ -1231,7 +1345,8 @@ pub fn unknown_names(
         // The spelling that must appear nowhere else: the unknown type, or
         // the label of a handle, or the handle name for an arity error.
         let sym = counted_name(finding);
-        if finding.kind == FINDING_UNREAD {
+        // An arity error is at a site, whatever the name's other uses say.
+        if finding.kind == FINDING_UNREAD || finding.kind == FINDING_TYPE_ARITY {
             let unread = name_text(in a, finding.name);
             explained.push(ck.ctx.names.intern(in unread.as_bytes()));
             continue;
@@ -1240,6 +1355,11 @@ pub fn unknown_names(
             continue;
         }
         let text = name_text(in a, sym);
+        // A number where only a type can stand is an error at its site.
+        if starts_with_digit(in text.as_bytes()) {
+            explained.push(ck.ctx.names.intern(in text.as_bytes()));
+            continue;
+        }
         let spelled = ck.ctx.names.intern(in text.as_bytes());
         let mut visits = first_visits(in found.as_slice(), i, finding, sym);
         if visits == 0 {
@@ -1251,12 +1371,6 @@ pub fn unknown_names(
             return Option::None;
         }
         visits = visits +% ctors;
-        // A bare number is a lane count, not a type name: `valid_type` and
-        // the shape rules own it.
-        let first = text.as_bytes().try_get(0).unwrap_or(0);
-        if first >= DIGIT_ZERO && first <= DIGIT_NINE {
-            return Option::None;
-        }
         // Region labels in types are row variables. As in the scope
         // check, only bracketed occurrences can name one. The same
         // spelling may introduce a lexical region in the function body.
@@ -1449,9 +1563,9 @@ fn is_trait_requirement(in a: Ast, index: u64) -> bool {
     false
 }
 
-// A plain `Str` is legal as the whole type of an `in` parameter or as a
-// function result returning only static text (`strings::check_world`, E1530).
-pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
+// Reject malformed signatures. For valid ones, record whether any body
+// returns `Str` and which bound stubs have no body to check.
+fn str_signatures(in a: Ast, in ck: Ck) -> Option[(bool, ChunkSeq[u32])] {
     let mut has_result = false;
     // The signatures of the bound stubs that return `Str`.
     let mut declared = ChunkSeq::new[u32]();
@@ -1463,14 +1577,14 @@ pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
             declared.push(fn_signature(in a, in ck, f));
         } else if returns_str && !is_trait_requirement(in a, i) {
             if list_len(in a, n.b) != 0 || is_effect_op(in a, i) {
-                return false;
+                return Option::None;
             }
             let idx = fn_signature(in a, in ck, f);
             if idx == NONE32
                 || ck.fsig(idx).effect != NONE32
                 || !is_str(in ck, ck.fsig(idx).result)
             {
-                return false;
+                return Option::None;
             }
             has_result = true;
         }
@@ -1481,18 +1595,34 @@ pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
                 && ck_name(in a, in ck, pn.a) == ck.ctx.world.k.str_
                 && (is_effect_op(in a, i) || param.pass != PARAM_IN || list_len(in a, pn.b) != 0)
             {
-                return false;
+                return Option::None;
             }
         }
     }
-    if !str_placements_sound(in ck) {
-        return false;
-    }
-    if !has_result {
-        return true;
-    }
-    let results = str_results_except(in ck, in declared.as_slice());
-    !results.unknown && results.rows.is_empty()
+    Option::Some((has_result, declared))
+}
+
+// A plain `Str` is legal as the whole type of an `in` parameter or as a
+// function result returning only static text (`strings::check_world`, E1530).
+pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
+    // The signature list and body walk are local to this graph check. Only
+    // a boolean crosses into the caller, including on early failure.
+    let mark = stage2_heap_mark();
+    let sound = match str_signatures(in a, in ck) {
+        Option::None => false,
+        Option::Some((has_result, declared)) => {
+            if !str_placements_sound(in ck) {
+                false
+            } else if !has_result {
+                true
+            } else {
+                let results = str_results_except(in ck, in declared.as_slice());
+                !results.unknown && results.rows.is_empty()
+            }
+        },
+    };
+    stage2_heap_reset(mark);
+    sound
 }
 
 // A lower-case name no declaration has, written where a generic takes a type:
@@ -1633,18 +1763,23 @@ fn in_a_dropped_function(in a: Ast, in dropped: Slice[bool], start: u32, end: u3
     false
 }
 
-// The annotated `let`s of the module, in statement order, that write an
-// undeclared row as a type argument. Found once, so each function looks only
-// at these and not at every statement.
-fn lets_writing_rows(in a: Ast, in ck: Ck) -> ChunkSeq[u32] {
-    let mut lets = ChunkSeq::new[u32]();
+// The checked module resolves row arguments uniformly across functions.
+// Inspect each annotation once during graph replay. Keep failures
+// in statement order so overlapping and generated spans retain their order.
+fn unresolved_let_rows(in a: Ast, in ck: Ck) -> ChunkSeq[RowAsType] {
+    let mut rows = ChunkSeq::new[RowAsType]();
     for i in 0..a.stmts.len() {
         let st = stmt_node(in a, wrapping_u32(i));
-        if st.kind == STMT_LET && row_in_type(in a, in ck, st.ty) != none() {
-            lets.push(wrapping_u32(i));
+        if st.kind != STMT_LET || !type_written(in a, st.ty) {
+            continue;
+        }
+        let name = row_in_type(in a, in ck, st.ty);
+        if name != none() {
+            let value = expr_at(in a, st.value);
+            rows.push(RowAsType { name, start: widen_u64(value.start), end: widen_u64(value.end) });
         }
     }
-    lets
+    rows
 }
 
 // The first name a signature, field, `let` annotation or handler head writes
@@ -1675,7 +1810,7 @@ pub fn row_as_type_argument(in a: Ast, in ck: Ck) -> Option[RowAsType] {
             }
         }
     }
-    let writing = lets_writing_rows(in a, in ck);
+    let lets = unresolved_let_rows(in a, in ck);
     for i in 0..a.fns.len() {
         if dropped.try_get(i).unwrap_or(false) {
             continue;
@@ -1690,11 +1825,9 @@ pub fn row_as_type_argument(in a: Ast, in ck: Ck) -> Option[RowAsType] {
             found = row_in_type(in a, in ck, param.ty);
         }
         if found == none() {
-            for l in 0..writing.len() {
-                let st = stmt_node(in a, writing.try_get(l).unwrap_or(0));
-                let value = expr_at(in a, st.value);
-                if value.start >= f.start && value.end <= f.end {
-                    found = row_in_type(in a, in ck, st.ty);
+            for site in lets.as_slice() {
+                if site.start >= widen_u64(f.start) && site.end <= widen_u64(f.end) {
+                    found = site.name;
                     break;
                 }
             }

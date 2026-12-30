@@ -1,6 +1,6 @@
-// LSP semantic tokens from Vesper Chroma (design §43.2; #594): the Tier 0
-// classes of @vesper/highlight (`tier0`, the parser's CST leaves) as the
-// `textDocument/semanticTokens/full` result.
+// Chroma spans for textDocument/semanticTokens/full. Checked snapshots
+// share the tool's semantic decoration. Damaged snapshots use the lossless
+// CST, so a keystroke never keeps stale ownership information alive.
 //
 // The legend is Chroma's: token type `i` is the `VesperTokenClass` with
 // discriminant `i` (named as `VesperTokenClass::name`, the `class` field of
@@ -15,17 +15,17 @@
 // line delta, start delta (from the previous token's start on the same
 // line, else from column 0), length, type and modifiers.
 use @vesper/highlight::{Refused, tier0};
+pub use @vesper/highlight::directives::card_analysis_source;
+use @vesper/highlight::facts::semantic_highlight;
+use @vesper/highlight::model::{
+    CLASS_MASK,
+    CLASS_SHIFT,
+    CLASS_WHITESPACE,
+    END_MASK,
+    FLAGS_SHIFT,
+    semantic_flags,
+};
 use self::json::{byte, put, put_u64};
-
-// A Tier 0 word: `end | class << 32 | flags << 48` (@vesper/highlight).
-const END_MASK: u64 = 4294967295;
-const CLASS_SHIFT: u64 = 32;
-const CLASS_MASK: u64 = 65535;
-const FLAGS_SHIFT: u64 = 48;
-const FLAGS_MASK: u64 = 65535;
-
-// `VesperTokenClass::Whitespace`, the one class with no token.
-const CLASS_WHITESPACE: u64 = 17;
 
 const LINE_FEED: u8 = 10;
 const CARRIAGE_RETURN: u8 = 13;
@@ -44,7 +44,7 @@ const SURROGATE_PAIR_UNITS: u64 = 2;
 
 // The legend, in the discriminant order of @vesper/highlight's token classes,
 // with its flag bits as the modifiers.
-const LEGEND: Str = "{\"tokenModifiers\":[\"linear-underline\",\"mutated-leaf\",\"ligature\",\"recovered\"],\"tokenTypes\":[\"keyword-control\",\"modal-specifier\",\"pass-mode-in\",\"pass-mode-inout\",\"pass-mode-sink\",\"linear-binding\",\"field-leaf-mut\",\"field-leaf-read\",\"effect-linear\",\"effect-abortable\",\"type-nominal\",\"wire-endian-scalar\",\"function-ident\",\"literal-scalar\",\"doc-proof-anchor\",\"punct-ligature\",\"comment-trivia\"]}";
+pub const LEGEND: Str = "{\"tokenModifiers\":[\"linear-underline\",\"mutated-leaf\",\"ligature\",\"recovered\"],\"tokenTypes\":[\"keyword-control\",\"modal-specifier\",\"pass-mode-in\",\"pass-mode-inout\",\"pass-mode-sink\",\"linear-binding\",\"field-leaf-mut\",\"field-leaf-read\",\"effect-linear\",\"effect-abortable\",\"type-nominal\",\"wire-endian-scalar\",\"function-ident\",\"literal-scalar\",\"doc-proof-anchor\",\"punct-ligature\",\"comment-trivia\"]}";
 
 // The UTF-16 code units byte `b` adds to a column: none for a continuation
 // byte, two for a four-byte lead, else one.
@@ -134,8 +134,29 @@ fn encode_span(inout e: Encoder, in text: Slice[u8], a: u64, z: u64, class: u64,
     }
 }
 
-// The `SemanticTokens` result for `source`, or `None` when the classifier
-// refuses it (past @vesper/front's lexer ceilings; Rust classifies those).
+fn finish(sink e: Encoder) -> ChunkSeq[u8] {
+    let mut data = e.data;
+    data.push(CLOSE_BRACKET);
+    data.push(CLOSE_BRACE);
+    data
+}
+
+// Positions are projected only after decoration. Class and modifier bits
+// therefore describe the same byte intervals as the 16-byte wire records.
+pub fn semantic_tokens_with_facts(in source: Str, in answer: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let h = semantic_highlight(in source, in answer)?;
+    let text = source.as_bytes();
+    let mut e = encoder_new();
+    for i in 0..h.starts.len() {
+        let start = h.starts.try_get(i)?;
+        let end = h.ends.try_get(i)?;
+        let class = h.classes.try_get(i)?;
+        encode_span(inout e, in text, start, end, class, widen_u64(semantic_flags(in h, i)));
+    }
+    Option::Some(finish(sink e))
+}
+
+// The syntax-only path streams the compact Tier 0 words.
 pub fn semantic_tokens(in source: Str) -> Option[ChunkSeq[u8]] {
     handle Fail[Refused] in {
         let words = tier0(in source);
@@ -146,13 +167,11 @@ pub fn semantic_tokens(in source: Str) -> Option[ChunkSeq[u8]] {
             let w = words.try_get(i).unwrap_or(0);
             let end = w & END_MASK;
             let class = (w >> CLASS_SHIFT) & CLASS_MASK;
-            let flags = (w >> FLAGS_SHIFT) & FLAGS_MASK;
+            let flags = w >> FLAGS_SHIFT;
             encode_span(inout e, in text, start, end, class, flags);
             start = end;
         }
-        e.data.push(CLOSE_BRACKET);
-        e.data.push(CLOSE_BRACE);
-        Option::Some(e.data)
+        Option::Some(finish(sink e))
     } with {
         return v => v,
         raise(_e, _k) => Option::None,
@@ -173,5 +192,25 @@ test {
     // @case four_byte_lead(240, 2)
     fn test_utf16_units(b: u8, want: u64) -> bool {
         utf16_units(b) == want
+    }
+
+    fn test_checked_utf16_tokens() -> bool {
+        let source = "// 🦀\r\nx.y";
+        let facts = r#"{"facts":{"effects":[],"hovers":[],
+          "linear_bindings":[{"mint":{"start":9,"end":10},"occurrences":[]}],
+          "field_leaves":[{"span":{"start":11,"end":12},"mutated":true}]}}"#;
+        let Option::Some(result) = semantic_tokens_with_facts(in source, in facts.as_bytes()) else {
+            return false;
+        };
+        result.as_slice().eq(in "{\"data\":[0,0,5,16,0,1,0,1,5,1,0,1,1,15,0,0,1,1,6,2]}".as_bytes())
+    }
+
+    fn test_checked_utf16_refuses_split_codepoints() -> bool {
+        let facts = r#"{"facts":{"effects":[],"hovers":[],"linear_bindings":[],
+          "field_leaves":[{"span":{"start":2,"end":4},"mutated":true}]}}"#;
+        match semantic_tokens_with_facts(in "🦀", in facts.as_bytes()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
     }
 }

@@ -453,6 +453,9 @@ copy struct LitUse {
     ty: u32,
 }
 
+// How far the state's pattern sits from the end of an operation clause's
+// patterns, whose last is the continuation.
+const STATE_FROM_END: u64 = 2;
 // How many probe runs may refine the hints (`PROBE_ROUNDS`).
 const LITERAL_PROBE_ROUNDS: u64 = 4;
 // The literal-typing rows reserved before the functions are checked.
@@ -652,6 +655,10 @@ pub struct Tc {
     lit_uses: ChunkSeq[LitUse],
     lit_hints: ChunkSeq[LitUse],
     lit_probe: bool,
+    // A handler left a literal's kind to its uses, which only a probe run
+    // collects: a state that starts as a literal, or a literal body that the
+    // return clause passes on.
+    lit_handler: bool,
     // The first integer use of a kind its context does not take.
     lit_mismatch: Option[(u64, u64)],
     lit_peak: u64,
@@ -749,6 +756,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         lit_uses: ChunkSeq::new[LitUse](),
         lit_hints: ChunkSeq::new[LitUse](),
         lit_probe: false,
+        lit_handler: false,
         lit_mismatch: Option::None,
         lit_peak: 0,
         lit_never: ChunkSeq::new[u64](),
@@ -7314,6 +7322,13 @@ fn passes_binding(in a: Ast, pid: u64, body: u64) -> bool {
     false
 }
 
+// Whether the pattern `pid` is a tuple whose last part is a name, the `c` of
+// a return clause's `(v, c)`, so that name is the innermost binding.
+fn pattern_ends_in_binding(in a: Ast, pid: u64) -> bool {
+    let p = a.pt(pid);
+    p.kind == Pat::Tuple && p.n > 0 && a.pt(u64_at(in a.pxs, p.b +% (p.n -% 1))).kind == Pat::Bind
+}
+
 // The pattern that binds the result of the handler `h` in its return clause,
 // when that result is an integer literal; otherwise NONE64.
 fn literal_return(in tc: Tc, in a: Ast, h: Hd) -> u64 {
@@ -7441,6 +7456,33 @@ pub fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
 // `0.5 == x` compares as `x`'s float kind.
 fn is_num_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     is_int_lit_expr(in tc, in a, eid) || is_float_lit_expr(in tc, in a, eid)
+}
+
+// Whether `eid` is a tuple with an integer or float literal tree among its
+// elements, at any depth.
+fn tuple_holds_num_lit(in tc: Tc, in a: Ast, eid: u64) -> bool {
+    let e = match a.exs.try_get(eid) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    if e.kind != X_TUPLE {
+        return false;
+    }
+    for i in 0..e.n {
+        let element = u64_at(in a.xs, e.a +% i);
+        if is_num_lit_expr(in tc, in a, element) || tuple_holds_num_lit(in tc, in a, element) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the left operand of a comparison takes the right one's type: a
+// literal, or a tuple holding one (`(y, 1) == x`), beside an operand that
+// holds none.
+fn typed_by_right_operand(in tc: Tc, in a: Ast, left: u64, right: u64) -> bool {
+    let literal = is_num_lit_expr(in tc, in a, left) || tuple_holds_num_lit(in tc, in a, left);
+    literal && !is_num_lit_expr(in tc, in a, right) && !tuple_holds_num_lit(in tc, in a, right)
 }
 
 fn conversion_operand_type(inout tc: Tc, in a: Ast, name: u32, argument: u64) -> u32 {
@@ -8458,7 +8500,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             || is_op(in tc, op, in "<=")
             || is_op(in tc, op, in ">=")
         {
-            if is_num_lit_expr(in tc, in a, e.b) && !is_num_lit_expr(in tc, in a, e.c) {
+            if typed_by_right_operand(in tc, in a, e.b, e.c) {
                 let rt = check_expr(inout tc, in a, e.c, tc.infer_ty);
                 let _lt = check_expr(inout tc, in a, e.b, rt);
             } else {
@@ -9271,8 +9313,18 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     note_region_form(inout tc, RegionProblem::RegionManualHandler, h.eff_name, e);
                     return tc.infer_ty;
                 }
+                // A state that starts as a literal takes the integer kind
+                // its uses in the clauses have.
+                let literal_state = h.has_state && is_int_lit_expr(in tc, in a, h.state_expr);
                 let state = if h.has_state {
-                    let st = check_owned_expr(inout tc, in a, h.state_expr, tc.infer_ty);
+                    let used = if literal_state {
+                        tc.lit_handler = true;
+                        lit_hint(in tc, h.state_pattern)
+                    } else {
+                        NONE32
+                    };
+                    let goal = if used == NONE32 { tc.infer_ty } else { used };
+                    let st = check_owned_expr(inout tc, in a, h.state_expr, goal);
                     // The state's own name is in no scope: each clause names
                     // the state in its patterns, and an outer binding of the
                     // same name stays visible in the body and the clauses.
@@ -9353,7 +9405,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 input,
                             );
                             if returned != NONE64 && hint == NONE32 {
+                                tc.lit_handler = true;
                                 open_last(inout tc, returned);
+                            }
+                            if literal_state
+                                && pattern_ends_in_binding(in a, u64_at(in a.xs, rc.pattern_start))
+                            {
+                                open_last(inout tc, h.state_pattern);
                             }
                         }
                         rt = check_owned_expr(inout tc, in a, rc.body, expected);
@@ -9415,12 +9473,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             }
                             for pi in 0..oc.pattern_count {
                                 let pty = params.try_get(pi).unwrap_or(tc.infer_ty);
-                                bind_irrefutable_pat(
-                                    inout tc,
-                                    in a,
-                                    u64_at(in a.xs, oc.pattern_start +% pi),
-                                    pty,
-                                );
+                                let pattern = u64_at(in a.xs, oc.pattern_start +% pi);
+                                bind_irrefutable_pat(inout tc, in a, pattern, pty);
+                                // The state comes just before the continuation.
+                                if literal_state
+                                    && pi +% STATE_FROM_END == oc.pattern_count
+                                    && a.pt(pattern).kind == Pat::Bind
+                                {
+                                    open_last(inout tc, h.state_pattern);
+                                }
                             }
                             // Rust unifies the literal a literal handler's operation
                             // clause makes with its other operands: `wrapping_add(1000,
@@ -11004,6 +11065,7 @@ fn check_fn_with_literal_typing(
     tc.lit_uses.clear();
     tc.lit_hints.clear();
     tc.lit_probe = false;
+    tc.lit_handler = false;
     tc.lit_mismatch = Option::None;
     let mut saved = faults_of(in tc);
     // The trait calls the run records, dropped with its spans on a rerun.
@@ -11014,7 +11076,7 @@ fn check_fn_with_literal_typing(
         tc.trait_calls.cos.len(),
     );
     check_fn_body(inout tc, in a, f);
-    if tc.lit_mismatch.is_none() {
+    if tc.lit_mismatch.is_none() && !tc.lit_handler {
         return;
     }
     if !tc.lit_open.is_empty() {
@@ -11242,6 +11304,7 @@ fn copy_checked_rows(
         lit_uses: tc_lit_uses,
         lit_hints: tc_lit_hints,
         lit_probe: tc_lit_probe,
+        lit_handler: tc_lit_handler,
         lit_mismatch: tc_lit_mismatch,
         lit_peak: tc_lit_peak,
         lit_never: tc_lit_never,
@@ -11341,6 +11404,7 @@ fn copy_checked_rows(
         lit_uses: tc_lit_uses,
         lit_hints: tc_lit_hints,
         lit_probe: tc_lit_probe,
+        lit_handler: tc_lit_handler,
         lit_mismatch: tc_lit_mismatch,
         lit_peak: tc_lit_peak,
         lit_never: tc_lit_never,
