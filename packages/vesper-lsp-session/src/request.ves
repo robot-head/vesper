@@ -8,7 +8,7 @@
 // capabilities to `session_request`, which answers with a result, an error
 // object or a decline (the whole-session decline of the loop).
 use @vesper/lsp::{Env, Envelope, Perr, decoded, default_limits, new_doc, parse_envelope};
-use @vesper/lsp::commands::{get, int32, method_is};
+use @vesper/lsp::commands::{SEMANTIC_TOKENS_FULL, get, int32, method_is};
 use @vesper/serde::Doc;
 use self::actions::{PackageSelection, code_action_result};
 use self::answer::{Answer, document_uri, find_document};
@@ -29,6 +29,7 @@ use self::recovery_status::recovery_status_result;
 use self::references::{ReferencesSelection, references_in_document, references_selection};
 use self::rename::{RenameSelection, prepare_rename, rename_in_document, rename_selection};
 use self::search::search_answer;
+use self::semantic_tokens::semantic_tokens_result;
 
 // The envelope of `body` with its tape in `doc`, when it is a request.
 pub fn parse_request(inout doc: Doc, in body: Slice[u8]) -> Option[Env] {
@@ -195,38 +196,43 @@ pub fn session_request(
     inout record: ChunkSeq[u8],
 ) -> u64 {
     let mut doc = new_doc();
-    let env = match parse_request(inout doc, in body) {
-        Option::Some(e) => e,
+    let mut method = ChunkSeq::new[u8]();
+    let params = match parse_request(inout doc, in body) {
+        Option::Some(env) => {
+            decoded(in doc, in body, env.method, inout method);
+            env.params
+        },
         Option::None => return Answer::AnsDeclined,
     };
-    let mut method = ChunkSeq::new[u8]();
-    decoded(in doc, in body, env.method, inout method);
     if method_is(in method.as_slice(), in "vesper/signatureSearch") {
-        let answer = search_answer(in doc, in body, env.params, in docs, inout result);
+        let answer = search_answer(in doc, in body, params, in docs, inout result);
         if answer != Answer::AnsDeclined {
             return answer;
         }
     }
+    if method_is(in method.as_slice(), in SEMANTIC_TOKENS_FULL) {
+        return semantic_tokens_result(in doc, in body, params, in docs, inout result);
+    }
     if method_is(in method.as_slice(), in "textDocument/formatting") {
-        return formatting_result(in doc, in body, env.params, in docs, inout result);
+        return formatting_result(in doc, in body, params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/rangeFormatting") {
-        return range_formatting_result(in doc, in body, env.params, in docs, inout result);
+        return range_formatting_result(in doc, in body, params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/documentSymbol") {
-        return document_error(in doc, in body, env.params, in docs, false, inout result);
+        return document_error(in doc, in body, params, in docs, false, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/definition") {
-        let answer = document_error(in doc, in body, env.params, in docs, true, inout result);
+        let answer = document_error(in doc, in body, params, in docs, true, inout result);
         if answer == Answer::AnsDeclined
-            && member_definition(in doc, in body, env.params, in docs, inout result)
+            && member_definition(in doc, in body, params, in docs, inout result)
         {
             return Answer::AnsResult;
         }
         return answer;
     }
     if method_is(in method.as_slice(), in "textDocument/references") {
-        return match references_selection(in doc, in body, env.params, in docs, inout result) {
+        return match references_selection(in doc, in body, params, in docs, inout result) {
             Option::Some(selection) =>
                 match member_search_new(in selection, in "".as_bytes(), false)
             {
@@ -237,7 +243,7 @@ pub fn session_request(
         };
     }
     if method_is(in method.as_slice(), in "textDocument/prepareRename") {
-        return match references_selection(in doc, in body, env.params, in docs, inout result) {
+        return match references_selection(in doc, in body, params, in docs, inout result) {
             Option::Some(selection) =>
                 match member_search_new(in selection, in "".as_bytes(), false)
             {
@@ -248,7 +254,7 @@ pub fn session_request(
         };
     }
     if method_is(in method.as_slice(), in "textDocument/rename") {
-        return match rename_selection(in doc, in body, env.params, in docs, inout result) {
+        return match rename_selection(in doc, in body, params, in docs, inout result) {
             Option::Some(selection) =>
                 match member_search_new(in selection.at, in selection.new_name.as_slice(), true)
             {
@@ -259,30 +265,23 @@ pub fn session_request(
         };
     }
     if method_is(in method.as_slice(), in "vesper/signatureSearch") {
-        return signature_answer(in doc, in body, env.params, in docs, inout result);
+        return signature_answer(in doc, in body, params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "workspace/symbol") {
-        return workspace_error(in doc, in body, env.params, in docs, inout result);
+        return workspace_error(in doc, in body, params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/completion") {
-        return completion_result(
-            in doc,
-            in body,
-            env.params,
-            in docs,
-            in no_ceiling(),
-            inout result,
-        );
+        return completion_result(in doc, in body, params, in docs, in no_ceiling(), inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/inlayHint") {
-        return inlay_result(in doc, in body, env.params, in docs, inout result);
+        return inlay_result(in doc, in body, params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/codeAction") {
         let mut selected: Option[PackageSelection] = Option::None;
         return code_action_result(
             in doc,
             in body,
-            env.params,
+            params,
             in docs,
             flags,
             false,
@@ -291,19 +290,19 @@ pub fn session_request(
         );
     }
     if method_is(in method.as_slice(), in "vesper/macroPreview") {
-        return macro_preview_result(in doc, in body, env.params, in docs, inout result);
+        return macro_preview_result(in doc, in body, params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "vesper/recoveryStatus") {
-        return recovery_status_result(in doc, in body, env.params, in docs, inout result);
+        return recovery_status_result(in doc, in body, params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/hover") {
-        return hover_result(in doc, in body, env.params, in docs, inout result);
+        return hover_result(in doc, in body, params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/codeLens") {
         return code_lens_result(
             in doc,
             in body,
-            env.params,
+            params,
             in docs,
             in ledger,
             in last_benchmark,
@@ -311,7 +310,7 @@ pub fn session_request(
         );
     }
     if method_is(in method.as_slice(), in "workspace/executeCommand") {
-        return command_result(in doc, in body, env.params, in docs, inout result, inout record);
+        return command_result(in doc, in body, params, in docs, inout result, inout record);
     }
     Answer::AnsDeclined
 }
