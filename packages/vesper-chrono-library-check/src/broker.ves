@@ -1,0 +1,217 @@
+// The application's own effects are independent of how their handlers
+// obtain a completion. Only the adapters know about the recorder.
+use @vesper/chrono::flight::{
+    Capability,
+    Chrono,
+    Clock,
+    ClockSample,
+    ClockSource,
+    FlightError,
+    FlightLog,
+    Site,
+    effect_id,
+    effect_word,
+    effect_bytes,
+    new_shard,
+    prepare_tape,
+    replay_lexical,
+    seal_shard,
+    with_clock,
+};
+use @vesper/chrono::redact::{FieldRule, add_pii_field, new_policy};
+use @vesper/chrono::ring::small_config;
+use @vesper/chrono::session::{close_session, open_bundle};
+use @vesper/chrono::wire::op_tag_digest;
+
+linear effect Transport {
+    fn receive_frame() -> u64;
+}
+
+linear effect Store {
+    fn read_block(page: u64) -> u64;
+}
+
+linear effect QueuePair {
+    fn completion_index() -> u64;
+}
+
+linear effect Device {
+    fn device_status() -> u64;
+}
+
+fn serve() -> u64 eff [Clock, Transport, Store, QueuePair, Device] {
+    let now = Clock::now();
+    let page = Transport::receive_frame();
+    let block = Store::read_block(page);
+    let done = QueuePair::completion_index();
+    let status = Device::device_status();
+    now +% block +% done +% status
+}
+
+const WORKER: u64 = 17;
+const OP: u16 = 3;
+const KEY: Str = "0123456789abcdef0123456789abcdef";
+const EXPECTED: u64 = 42 + 11 + 23 + 7;
+
+fn site(anchor: u64) -> Site {
+    Site { fiber_id: WORKER, anchor }
+}
+
+fn answer(result: Result[u64, FlightError]) -> u64 {
+    match result {
+        Result::Ok(value) => value,
+        Result::Err(_) => 0,
+    }
+}
+
+fn adapted(live: bool) -> u64 eff [Clock, FlightLog] {
+    handle Transport in {
+        handle Store in {
+            handle QueuePair in {
+                handle Device in {
+                    serve()
+                } with {
+                    return value => value,
+                    device_status(k) => {
+                        let mut bytes: [u8; 3] = [0; 3];
+                        let mut touched = false;
+                        let result = effect_bytes(site(5), Capability::Ffi, OP, inout bytes[0..3]) {
+                            touched = true;
+                            if live {
+                                bytes[0..3].try_set(0, 7);
+                                bytes[0..3].try_set(1, 11);
+                                2
+                            } else {
+                                4
+                            }
+                        };
+                        let value = if touched == live
+                            && answer(result) == 2
+                            && bytes[0..3].try_get(1) == Option::Some(11)
+                        {
+                            widen_u64(bytes[0..3].try_get(0).unwrap_or(0))
+                        } else {
+                            0
+                        };
+                        k(value)
+                    },
+                }
+            } with {
+                return value => value,
+                completion_index(k) => {
+                    let result = effect_word(site(4), Capability::RdmaQp, OP) {
+                        if live {
+                            23
+                        } else {
+                            0
+                        }
+                    };
+                    k(answer(result))
+                },
+            }
+        } with {
+            return value => value,
+            read_block(page, k) => {
+                let result = effect_word(site(3), Capability::Storage, OP) {
+                    if live {
+                        page +% 1
+                    } else {
+                        0
+                    }
+                };
+                k(answer(result))
+            },
+        }
+    } with {
+        return value => value,
+        receive_frame(k) => {
+            let result = effect_word(site(2), Capability::Net, OP) {
+                if live {
+                    10
+                } else {
+                    0
+                }
+            };
+            k(answer(result))
+        },
+    }
+}
+
+fn worker(live: bool) -> Result[u64, FlightError] eff [FlightLog] {
+    handle ClockSource in {
+        with_clock(WORKER, || adapted(live))
+    } with {
+        return value => value,
+        sample(k) => k(ClockSample { ticks: if live { 42 } else { 0 }, anchor: 1 }),
+    }
+}
+
+fn broker(masked: bool) -> bool {
+    let mut policy = new_policy();
+    if masked {
+        add_pii_field(
+            inout policy,
+            FieldRule { effect_id: effect_id(Capability::Storage), op_tag: OP, offset: 0, len: 1 },
+        );
+    }
+    let mut shard = match new_shard(small_config(), sink policy) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_flight_recorder[u64](inout shard, || worker(true)) != Result::Ok(EXPECTED) {
+        return false;
+    }
+    let bytes = match seal_shard(in shard, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(b) => b,
+        Result::Err(_) => return false,
+    };
+    let session = match open_bundle(in bytes.as_slice(), in KEY.as_bytes()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let valid = match session.index.bundle.records.try_get(2) {
+        Option::Some(event) =>
+            event.time_ns == 3
+                && event.effect_id == effect_id(Capability::Storage)
+                && event.payload.try_read_u64_le(0) == Option::Some(if masked { 0 } else { 11 }),
+        Option::None => false,
+    };
+    let short_reply = match session.index.bundle.records.try_get(4) {
+        Option::Some(event) =>
+            event.effect_id == effect_id(Capability::Ffi) && event.payload.len() == 2,
+        Option::None => false,
+    };
+    if !valid || !short_reply {
+        close_session(sink session);
+        return false;
+    }
+    let tape = match prepare_tape(sink session, 5, false) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let result = replay_lexical[u64](sink tape, || worker(false));
+    if masked {
+        result == Result::Err(FlightError::OpaqueRecord(3))
+    } else {
+        result == Result::Ok(EXPECTED)
+    }
+}
+
+pub fn broker_check() -> bool {
+    if !broker(false) || !broker(true) {
+        return false;
+    }
+    let mut shard = match new_shard(small_config(), new_policy()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let refused = Chrono::with_flight_recorder[u64](
+        inout shard,
+        || {
+            effect_word(site(1), Capability::Ffi, op_tag_digest()) {
+                7
+            }
+        },
+    );
+    refused == Result::Err(FlightError::InvalidOperation)
+}

@@ -1,8 +1,9 @@
-// Native activation checkpoints as Chrono snapshot epochs (§31.1 item 2).
+// Native activation checkpoints as Chrono snapshot epochs (§23.1).
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use self::arena::{body_matches, byte_at, push_u32_le, push_u64_le, read_u32_le, read_u64_le};
 use self::bundle::{Bundle, capture_bundle};
 use self::redact::new_policy;
+use self::replay::snapshot_is_redacted;
 use self::wire::digest_bytes as digest_size;
 use super::ring::{FlightRecorder, RecorderConfig, capture_snapshot, new_recorder};
 
@@ -180,12 +181,9 @@ pub fn encode_checkpoint(in cp: ActivationCheckpoint) -> ChunkSeq[u8] {
         push_u64_le(inout dest, cp.stack.anchor);
         push_u32_le(inout dest, wrapping_u32(cp.stack.words.len()));
         for i in 0..cp.stack.words.len() {
-            match cp.stack.words.try_get(i) {
-                Option::Some(word) => {
-                    push_u64_le(inout dest, word.slot);
-                    push_u64_le(inout dest, word.target);
-                },
-                Option::None => break,
+            if let Option::Some(word) = cp.stack.words.try_get(i) {
+                push_u64_le(inout dest, word.slot);
+                push_u64_le(inout dest, word.target);
             }
         }
     } else {
@@ -194,14 +192,11 @@ pub fn encode_checkpoint(in cp: ActivationCheckpoint) -> ChunkSeq[u8] {
     push_u32_le(inout dest, wrapping_u32(cp.journal.len()));
     let entries = cp.journal.as_slice();
     for i in 0..entries.len() {
-        match entries.try_get(i) {
-            Option::Some(entry) => {
-                put_park(inout dest, entry.park);
-                dest.push(entry.tag);
-                push_u64_le(inout dest, entry.value);
-                push_frame(inout dest, in entry.data.as_slice());
-            },
-            Option::None => break,
+        if let Option::Some(entry) = entries.try_get(i) {
+            put_park(inout dest, entry.park);
+            dest.push(entry.tag);
+            push_u64_le(inout dest, entry.value);
+            push_frame(inout dest, in entry.data.as_slice());
         }
     }
     if cp.has_image {
@@ -449,6 +444,11 @@ pub fn checkpoint_from_bundle(
         match snapshots.try_get(i) {
             Option::Some(s) => {
                 if s.epoch_id == epoch {
+                    if snapshot_is_redacted(in bundle.redactions.as_slice(), epoch) {
+                        // Redaction can leave the digest unchanged when the
+                        // masked bytes were zero. The image is still incomplete.
+                        return Result::Err(CheckpointFault::Corrupt);
+                    }
                     let cp = decode_checked(in s.image.as_slice(), limits)?;
                     start_seq = s.start_lamport_seq;
                     return Result::Ok(cp);

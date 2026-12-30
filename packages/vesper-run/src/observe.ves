@@ -1,3 +1,7 @@
+// The Chrono mode observes all declared linear ADTs, including generic,
+// field-bearing and variant constructors. The ordinary top observer
+// retains its selected-kind behavior and does not allocate a journal.
+//
 // The evaluator's resource observer: `Runtime::observe_resources` of
 // src/runtime/resource_trace.rs for the empty linear structs `vesper top`
 // selects, in its best-effort mode. A construction of a selected struct
@@ -27,7 +31,34 @@ const NOT_FOUND: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const ENTRY_LIVE: u8 = 1;
 const ENTRY_CONSUMED: u8 = 0;
 
+// The private tool-facts journal contains only structural events. Keep
+// the wire-level encoding and authentication in the portable Chrono package.
+const MINT: u64 = 0;
+const SINK_MOVE: u64 = 1;
+const UNPACK: u64 = 3;
+const WRITE: u64 = 4;
+const MAX_ROWS: u64 = MAX_EVENTS + MAX_RESOURCES;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x100_0000_01b3;
+
+pub copy struct Observation {
+    tag: u64,
+    target: u64,
+    span: u32,
+}
+
 pub struct Obs {
+    chrono: bool,
+    span: u32,
+    history: ChunkSeq[Observation],
+    // A field update rebuilds its enclosing aggregate. Keep the identity
+    // of the value through all such rows without changing ordinary values.
+    owners: ChunkSeq[u64],
+    places: ChunkSeq[u64],
+    // A borrowed slice refers to its backing sequence even after it is
+    // passed to another function. The row survives arena compaction.
+    sequences: ChunkSeq[u64],
+    changed_sequence: u64,
     on: bool,
     // The constructor symbols of the selected structs.
     kinds: ChunkSeq[u32],
@@ -49,6 +80,13 @@ pub struct Obs {
 pub fn obs_copy(in o: Obs) -> Obs {
     Obs {
         on: o.on,
+        chrono: o.chrono,
+        span: o.span,
+        history: copy_seq[Observation](in o.history),
+        owners: copy_seq[u64](in o.owners),
+        places: copy_seq[u64](in o.places),
+        sequences: copy_seq[u64](in o.sequences),
+        changed_sequence: o.changed_sequence,
         kinds: copy_seq[u32](in o.kinds),
         borrow_func: o.borrow_func,
         matched: copy_seq[u64](in o.matched),
@@ -65,6 +103,13 @@ pub fn obs_copy(in o: Obs) -> Obs {
 pub fn obs_new() -> Obs {
     Obs {
         on: false,
+        chrono: false,
+        span: 0,
+        history: ChunkSeq::new(),
+        owners: ChunkSeq::new(),
+        places: ChunkSeq::new(),
+        sequences: ChunkSeq::new(),
+        changed_sequence: NOT_FOUND,
         kinds: ChunkSeq::new[u32](),
         borrow_func: NOT_FOUND,
         matched: ChunkSeq::new[u64](),
@@ -89,13 +134,21 @@ pub fn obs_selects(in o: Obs, ctor: u32) -> bool {
 }
 
 // A construction of the selected struct `kind` in data row `row`.
-pub fn obs_mint(inout o.{entry_kinds, events, rows, states, truncated}: Obs, row: u64, kind: u32) {
+pub fn obs_mint(
+    inout o.{chrono, entry_kinds, events, history, owners, rows, span, states, truncated}: Obs,
+    row: u64,
+    kind: u32,
+) {
     if o.truncated {
         return;
     }
-    if o.rows.len() >= MAX_RESOURCES || o.events >= MAX_EVENTS {
+    if o.states.len() >= MAX_RESOURCES || o.events >= MAX_EVENTS {
         o.truncated = true;
         return;
+    }
+    if o.chrono {
+        o.owners.push(o.states.len());
+        journal(inout o, MINT, inc(o.states.len()));
     }
     o.rows.push(row);
     o.entry_kinds.push(kind);
@@ -113,6 +166,9 @@ fn find(in o: Obs, row: u64) -> u64 {
             return NOT_FOUND;
         };
         if at == row {
+            if o.chrono {
+                return o.owners.try_get(mid).unwrap_or(NOT_FOUND);
+            }
             return mid;
         }
         if at < row {
@@ -133,6 +189,9 @@ pub fn obs_consume(inout o: Obs, row: u64) {
     if u8_at(in o.states, at) != ENTRY_LIVE {
         return;
     }
+    if o.chrono {
+        journal(inout o, UNPACK, inc(at));
+    }
     let marked = o.states.try_set(at, ENTRY_CONSUMED);
     if o.events >= MAX_EVENTS {
         o.truncated = true;
@@ -144,7 +203,7 @@ pub fn obs_consume(inout o: Obs, row: u64) {
 // The entries minted so far, and the symbol of one's kind and whether it is
 // live.
 pub fn obs_entries(in o: Obs) -> u64 {
-    o.rows.len()
+    o.states.len()
 }
 
 pub fn obs_entry_kind(in o: Obs, at: u64) -> u32 {
@@ -153,4 +212,98 @@ pub fn obs_entry_kind(in o: Obs, at: u64) -> u32 {
 
 pub fn obs_entry_live(in o: Obs, at: u64) -> bool {
     u8_at(in o.states, at) == ENTRY_LIVE
+}
+
+pub fn begin_chrono(inout o.{chrono, entry_kinds, history, on, owners, rows, states}: Obs) {
+    o.on = true;
+    o.chrono = true;
+    o.history = ChunkSeq::with_capacity[Observation](MAX_EVENTS);
+    o.owners = ChunkSeq::with_capacity[u64](MAX_ROWS);
+    o.rows = ChunkSeq::with_capacity[u64](MAX_ROWS);
+    o.states = ChunkSeq::with_capacity[u8](MAX_RESOURCES);
+    o.entry_kinds = ChunkSeq::with_capacity[u32](MAX_RESOURCES);
+}
+
+fn journal(inout o.{history, span, truncated}: Obs, tag: u64, target: u64) {
+    if o.truncated || o.history.len() >= MAX_EVENTS {
+        o.truncated = true;
+        return;
+    }
+    o.history.push(Observation { tag, target, span: o.span });
+}
+
+pub fn obs_rebuild(inout o: Obs, original: u64, updated: u64) {
+    let at = find(in o, original);
+    if at == NOT_FOUND || o.truncated {
+        return;
+    }
+    if o.rows.len() >= MAX_ROWS || !obs_entry_live(in o, at) {
+        o.truncated = true;
+        return;
+    }
+    o.rows.push(updated);
+    o.owners.push(at);
+}
+
+pub fn obs_sink(inout o: Obs, row: u64) {
+    let at = find(in o, row);
+    if at != NOT_FOUND && obs_entry_live(in o, at) {
+        journal(inout o, SINK_MOVE, inc(at));
+    }
+}
+
+// A source binding is identified by its declaration site and symbol.
+// An inout argument aliases its caller's cell, including its projection.
+// No addresses, field values or user strings enter the journal.
+pub fn obs_bind_place(inout o.{places, span}: Obs, cell: u64, name: u32) {
+    if cell >= o.places.len() {
+        o.places.resize(inc(cell), 0);
+    }
+    let root = (FNV_OFFSET ^ widen_u64(o.span)) *% FNV_PRIME;
+    o.places.try_set(cell, (root ^ widen_u64(name)) *% FNV_PRIME);
+}
+
+fn place_hash(in places: Slice[u64], cell: u64, in path: Slice[u32]) -> u64 {
+    let mut hash = places.try_get(cell).unwrap_or(0);
+    if hash == 0 {
+        // A temporary with no source binding has no stable watchpoint.
+        return 0;
+    }
+    for i in 0..path.len() {
+        hash = (hash ^ widen_u64(path.try_get(i).unwrap_or(0))) *% FNV_PRIME;
+    }
+    hash
+}
+
+pub fn obs_write(inout o.{history, places, span, truncated}: Obs, cell: u64, in path: Slice[u32]) {
+    let hash = place_hash(in o.places.as_slice(), cell, in path);
+    if hash != 0 {
+        journal(inout o, WRITE, hash);
+    }
+}
+
+pub fn obs_sequence_place(
+    inout o.{places, sequences}: Obs,
+    id: u64,
+    cell: u64,
+    in path: Slice[u32],
+) {
+    let hash = place_hash(in o.places.as_slice(), cell, in path);
+    if hash == 0 {
+        return;
+    }
+    if o.sequences.len() <= id {
+        o.sequences.resize(inc(id), 0);
+    }
+    o.sequences.try_set(id, hash);
+}
+
+// One write per committed receiver operation, even for a bulk fill or
+// copy. Array-backed slices already report the precise array element
+// through write_path and their temporary sequence has no binding.
+pub fn obs_sequence_write(inout o.{history, sequences, span, truncated}: Obs, id: u64) {
+    let hash = o.sequences.try_get(id).unwrap_or(0);
+    if hash != 0 {
+        journal(inout o, WRITE, hash);
+    }
 }

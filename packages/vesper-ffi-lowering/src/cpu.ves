@@ -166,6 +166,14 @@ fn encode_leaf(in symbol: Slice[u8], inout code: ChunkSeq[u8]) -> u64 {
         hex(inout code, "0faee80f3148c1e2204809d0c3");
         return ARCH_X86_64;
     }
+    if rest_is(in symbol, name_start, "rdtscp") {
+        // Chrono's Intel PT anchor. RDTSCP waits for preceding loads,
+        // returning the TSC in EDX:EAX and TSC_AUX in volatile ECX.
+        // LFENCE keeps later instructions from passing the read.
+        // rdtscp; lfence; shl rdx, 32; or rax, rdx; ret
+        hex(inout code, "0f01f90faee848c1e2204809d0c3");
+        return ARCH_X86_64;
+    }
     if rest_is(in symbol, name_start, "rdpmc") {
         // mov ecx, edi; lfence; rdpmc; lfence; shl rdx, 32; or rax, rdx; ret
         hex(inout code, "89f90faee80f330faee848c1e2204809d0c3");
@@ -276,10 +284,15 @@ fn append_text(inout words: ChunkSeq[u64], in text: Slice[u8]) {
     }
 }
 
-// Emit the probe wire format directly.
-pub fn cpu_words(in symbol: Slice[u8], target: u64, in target_name: Slice[u8]) -> ChunkSeq[u64] {
+fn encoded_leaf(in symbol: Slice[u8]) -> (u64, ChunkSeq[u8]) {
     let mut code = ChunkSeq::new[u8]();
     let arch = encode_leaf(in symbol, inout code);
+    (arch, code)
+}
+
+// Emit the probe wire format directly.
+pub fn cpu_words(in symbol: Slice[u8], target: u64, in target_name: Slice[u8]) -> ChunkSeq[u64] {
+    let (arch, code) = encoded_leaf(in symbol);
     let mut words = ChunkSeq::new[u64]();
     if arch != ARCH_NONE && arch == target {
         words.push(arch);
@@ -355,4 +368,20 @@ pub fn check_target(
         return ARCH_NONE;
     }
     want
+}
+
+test {
+    fn test_chrono_rdtscp_is_serialized_and_x86_only() -> bool {
+        let symbol = "vstd_cpu_rdtscp".as_bytes();
+        let (arch, bytes) = encoded_leaf(in symbol);
+        let expected: [u8; 14] = [
+            0x0f, 0x01, 0xf9, 0x0f, 0xae, 0xe8, 0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3,
+        ];
+        let mut error = ChunkSeq::new[u8]();
+        arch == ARCH_X86_64
+            && bytes.as_slice().eq(in expected[0..14])
+            && check_target(in symbol, arch, ARCH_AARCH64, in "aarch64".as_bytes(), inout error)
+                == ARCH_NONE
+            && !error.is_empty()
+    }
 }

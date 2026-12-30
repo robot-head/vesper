@@ -1,0 +1,116 @@
+// The worker transfers a real linear value. Its storage, log identity
+// and source-level write must agree on both sides of the handoff.
+use @vesper/chrono-bundle::redact::new_policy;
+use @vesper/chrono-bundle::ring::small_config;
+use @vesper/chrono::flight::{
+    Chrono,
+    FlightError,
+    FlightLog,
+    Site,
+    new_shard,
+    prepare_tape,
+    replay_lexical,
+    seal_shard,
+};
+use @vesper/chrono::lineage::{ObligationHop, hop_mint};
+use @vesper/chrono::resource::{
+    handoff_tracked,
+    move_tracked,
+    mutate_tracked,
+    track,
+    tracked_id,
+    unpack_tracked,
+};
+use @vesper/chrono::session::{diagnose, open_bundle, reverse_watch_inout};
+
+const KEY: Str = "0123456789abcdef0123456789abcdef";
+const PLACE: u64 = 0x10000000001;
+const OLD: u64 = 12;
+const NEW: u64 = 13;
+const END: u64 = 5;
+const DESTINATION: u64 = 70;
+
+linear struct Lease {
+    page: u64,
+}
+
+fn advance(inout lease: Lease) -> bool {
+    if lease.page != OLD {
+        return false;
+    }
+    lease.page = NEW;
+    true
+}
+
+fn worker(bad_owner: bool) -> Result[Unit, FlightError] eff [FlightLog] {
+    let sender = Site { fiber_id: 1, anchor: 100 };
+    let receiver = Site { fiber_id: if bad_owner { 1 } else { DESTINATION }, anchor: 101 };
+    let tracked = track(Lease { page: OLD }, sender, 24, 0);
+    let original = tracked_id(in tracked);
+    let moved = move_tracked(sink tracked, sender, 25);
+    let mut delivered = handoff_tracked(sink moved, sender, 26, DESTINATION);
+    let received = tracked_id(in delivered);
+    let changed = mutate_tracked(inout delivered, receiver, PLACE, 27, advance);
+    let twice = mutate_tracked(inout delivered, receiver, PLACE, 28, advance);
+    let Lease { page } = unpack_tracked(sink delivered, receiver, 29);
+    if original != Result::Ok(1) || received != original || !changed || twice || page != NEW {
+        return Result::Err(FlightError::InvalidOperation);
+    }
+    Result::Ok(())
+}
+
+fn check_session(in bytes: Slice[u8]) -> bool {
+    let mut session = match open_bundle(in bytes, in KEY.as_bytes()) {
+        Result::Ok(verified) => verified,
+        Result::Err(_) => return false,
+    };
+    let mut hops = ChunkSeq::new[ObligationHop]();
+    hops.resize(
+        4,
+        ObligationHop { lamport_seq: 0, fiber_id: 0, source_span_id: 0, kind: hop_mint(0) },
+    );
+    let exact = match diagnose(inout session, PLACE, 1, inout hops.as_slice_mut()) {
+        Result::Ok(hit) =>
+            hit.cursor.lamport_seq == 4
+                && hit.write.fiber_id == DESTINATION
+                && hit.write.span_id == 27
+                && hit.hop_count == 4,
+        Result::Err(_) => false,
+    };
+    let once = match reverse_watch_inout(inout session, PLACE) {
+        Result::Err(_) => true,
+        Result::Ok(_) => false,
+    };
+    let tape = match prepare_tape(sink session, END, false) {
+        Result::Ok(tape) => tape,
+        Result::Err(_) => return false,
+    };
+    let replay = replay_lexical[Unit](sink tape, || worker(false));
+    exact && once && replay == Result::Ok(())
+}
+
+pub fn resource_check() -> bool {
+    let mut ring = match new_shard(small_config(), new_policy()) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_flight_recorder[Unit](inout ring, || worker(false)) != Result::Ok(()) {
+        return false;
+    }
+    let bytes = match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return false,
+    };
+    let mut broken = match new_shard(small_config(), new_policy()) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    let refused = Chrono::with_flight_recorder[Unit](inout broken, || worker(true));
+    let unsealable = match seal_shard(in broken, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Err(FlightError::InvalidOperation) => true,
+        _ => false,
+    };
+    refused == Result::Err(FlightError::InvalidOperation)
+        && unsealable
+        && check_session(in bytes.as_slice())
+}
