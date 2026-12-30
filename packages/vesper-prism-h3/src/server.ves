@@ -14,6 +14,7 @@ use self::{
     Huff,
     MessageError,
     QpackError,
+    ReplyState,
     RequestParts,
     SendError,
     ServerCore,
@@ -45,11 +46,7 @@ use self::message::{HttpStatus, message_check_trailers, message_parse_request};
 use self::pool::{
     CMD_RESET,
     CMD_STOP_SENDING,
-    FRAME_DATA,
-    FRAME_HEADERS,
-    FRAME_NONE,
-    FRAME_UNKNOWN,
-    FRAME_WT_STREAM,
+    FrameStepKind,
     HEV_BODY_READABLE,
     HEV_CONNECT,
     HEV_GOAWAY,
@@ -113,11 +110,6 @@ const PHASE_DELIVERED: u64 = 5;
 const PHASE_STREAMING: u64 = 6;
 const PHASE_TUNNEL: u64 = 7;
 
-const REPLY_NONE: u64 = 0;
-const REPLY_HEADERS: u64 = 1;
-const REPLY_FINISHED: u64 = 2;
-const REPLY_GONE: u64 = 3;
-
 const RF_FIN: u64 = 1;
 const RF_HAS_CL: u64 = 2;
 const RF_REPLY_HAS_CL: u64 = 4;
@@ -136,7 +128,7 @@ pub fn server_core_new(cfg: H3ConfigAbi) -> ServerCore {
         conn: conn_core_new(cfg, true),
         r_id: ChunkSeq::new[u64](),
         r_phase: ChunkSeq::new[u64](),
-        r_reply: ChunkSeq::new[u64](),
+        r_reply: ChunkSeq::new[ReplyState](),
         r_flags: ChunkSeq::new[u64](),
         r_rx_q: ChunkSeq::new[u64](),
         r_fr_mode: ChunkSeq::new[u64](),
@@ -349,7 +341,7 @@ pub fn server_accept(
     if !f.found {
         insert_word(inout s.r_id, f.idx, id);
         insert_word(inout s.r_phase, f.idx, PHASE_HEADERS);
-        insert_word(inout s.r_reply, f.idx, REPLY_NONE);
+        insert_word(inout s.r_reply, f.idx, ReplyState::ReplyUnsent);
         insert_word(inout s.r_flags, f.idx, 0);
         insert_word(inout s.r_rx_q, f.idx, 0);
         insert_word(inout s.r_fr_mode, f.idx, MODE_HEADER);
@@ -365,6 +357,11 @@ pub fn server_accept(
         insert_word(inout s.r_reply_sent, f.idx, 0);
     }
     Result::Ok(())
+}
+
+// The reply state of request `i`; a row that does not exist has sent nothing.
+fn reply_at(in replies: Slice[ReplyState], i: u64) -> ReplyState {
+    replies.try_get(i).unwrap_or(ReplyState::ReplyUnsent)
 }
 
 // An update for a request that has finished adds a priority that nothing else
@@ -1372,14 +1369,18 @@ fn request_frames(
         let _rt = s.r_fr_ty.try_set(f.idx, step.ty);
         let _rl = s.r_fr_len.try_set(f.idx, step.flen);
 
-        if step.kind == FRAME_NONE {
+        if step.kind == Option::None {
             return Result::Ok(());
         }
         let flags = word(in s.r_flags.as_slice(), f.idx);
         let first = (flags & RF_FRAMED) == 0;
         let _sf = s.r_flags.try_set(f.idx, flags | RF_FRAMED);
 
-        if step.kind == FRAME_WT_STREAM && phase == PHASE_HEADERS && first && has_wt {
+        if step.kind == Option::Some(FrameStepKind::StepWtStreamFrame)
+            && phase == PHASE_HEADERS
+            && first
+            && has_wt
+        {
             let session = step.val;
             let rest_q = word(in s.r_rx_q.as_slice(), f.idx);
             let _zr = s.r_rx_q.try_set(f.idx, 0);
@@ -1412,9 +1413,9 @@ fn request_frames(
             );
         }
 
-        if step.kind == FRAME_UNKNOWN {
+        if step.kind == Option::Some(FrameStepKind::StepUnknownFrame) {
             s.conn.stats.unknown_frames = inc(s.conn.stats.unknown_frames);
-        } else if step.kind == FRAME_HEADERS {
+        } else if step.kind == Option::Some(FrameStepKind::StepHeadersFrame) {
             if phase == PHASE_STREAMING && (flags & RF_TRAILERS_SEEN) != 0 {
                 if !step.in_scratch {
                     let next_q = q_consume(inout s.conn.pool, step.rx_q, step.len);
@@ -1456,7 +1457,7 @@ fn request_frames(
                     frame_type: headers_type(),
                 });
             }
-        } else if step.kind == FRAME_DATA {
+        } else if step.kind == Option::Some(FrameStepKind::StepDataFrame) {
             let dlen = step.len;
             if phase == PHASE_STREAMING && (flags & RF_TRAILERS_SEEN) != 0 {
                 let next_q = q_consume(inout s.conn.pool, step.rx_q, dlen);
@@ -1883,9 +1884,9 @@ pub fn server_on_peer_reset(
         let bq = word(in s.r_body_q.as_slice(), f.idx);
         let _cb = q_clear(inout s.conn.pool, bq);
         let _ub = s.r_body_q.try_set(f.idx, 0);
-        let reply = word(in s.r_reply.as_slice(), f.idx);
-        if reply != REPLY_FINISHED {
-            let _sr = s.r_reply.try_set(f.idx, REPLY_GONE);
+        let reply = reply_at(in s.r_reply.as_slice(), f.idx);
+        if reply != ReplyState::ReplyComplete {
+            let _sr = s.r_reply.try_set(f.idx, ReplyState::ReplyAbandoned);
             out_discard(inout s.conn.r#out, inout s.conn.pool, id);
             push_cmd(inout s.conn.cmd, CMD_RESET, id, CODE_REQUEST_CANCELLED);
             push_hev_2(inout s, HEV_RESPONSE_ABANDONED, id, code);
@@ -1980,9 +1981,9 @@ pub fn server_on_write_failures(
         let code = word(in s.conn.write_fail_codes.as_slice(), i);
         let f = bsearch_u64(in s.r_id.as_slice(), id);
         if f.found {
-            let reply = word(in s.r_reply.as_slice(), f.idx);
-            if reply != REPLY_GONE {
-                let _sr = s.r_reply.try_set(f.idx, REPLY_GONE);
+            let reply = reply_at(in s.r_reply.as_slice(), f.idx);
+            if reply != ReplyState::ReplyAbandoned {
+                let _sr = s.r_reply.try_set(f.idx, ReplyState::ReplyAbandoned);
                 let flags = word(in s.r_flags.as_slice(), f.idx);
                 let _sf = s.r_flags.try_set(f.idx, flags | RF_FIN);
                 if word(in s.r_phase.as_slice(), f.idx) == PHASE_TUNNEL {
@@ -2098,9 +2099,9 @@ pub fn server_retire(
         }
         let id = word(in s.r_id.as_slice(), i);
         let flags = word(in s.r_flags.as_slice(), i);
-        let reply = word(in s.r_reply.as_slice(), i);
+        let reply = reply_at(in s.r_reply.as_slice(), i);
         let fin = (flags & RF_FIN) != 0;
-        let rdone = reply == REPLY_FINISHED || reply == REPLY_GONE;
+        let rdone = reply == ReplyState::ReplyComplete || reply == ReplyState::ReplyAbandoned;
         if fin && rdone && out_queued(in s.conn.r#out, in s.conn.pool, id) == 0 {
             remove_request_at(inout s, i);
             forget_session(inout s.conn.sess, inout s.conn.pool, id);
@@ -2143,8 +2144,8 @@ pub fn server_read_body_pre(
         return Result::Err(SendError::StreamGone);
     }
     let phase = word(in s.r_phase.as_slice(), f.idx);
-    let reply = word(in s.r_reply.as_slice(), f.idx);
-    if phase != PHASE_STREAMING || reply == REPLY_GONE {
+    let reply = reply_at(in s.r_reply.as_slice(), f.idx);
+    if phase != PHASE_STREAMING || reply == ReplyState::ReplyAbandoned {
         return Result::Err(SendError::StreamGone);
     }
     let bq = word(in s.r_body_q.as_slice(), f.idx);
@@ -2202,7 +2203,7 @@ pub fn server_check_responder(in s: ServerCore, id: u64) -> Result[Unit, SendErr
     if !f.found {
         return Result::Err(SendError::StreamGone);
     }
-    if word(in s.r_reply.as_slice(), f.idx) == REPLY_GONE {
+    if reply_at(in s.r_reply.as_slice(), f.idx) == ReplyState::ReplyAbandoned {
         return Result::Err(SendError::StreamGone);
     }
     Result::Ok(())
@@ -2398,7 +2399,7 @@ pub fn server_send_headers(
         Result::Err(e) => return Result::Err(e),
     }
     let idx = bsearch_u64(in s.r_id.as_slice(), id).idx;
-    let _sr = s.r_reply.try_set(idx, REPLY_HEADERS);
+    let _sr = s.r_reply.try_set(idx, ReplyState::ReplyHeadersSent);
     let mut flags = word(in s.r_flags.as_slice(), idx);
     if bodyless {
         flags = flags | RF_REPLY_HAS_CL;
@@ -2428,7 +2429,7 @@ pub fn server_send_data(
     if (flags & RF_HEAD_REQ) != 0 && data.len() > 0 {
         return Result::Err(SendError::InvalidResponse(MessageError::ContentLengthMismatch));
     }
-    if word(in s.r_reply.as_slice(), idx) != REPLY_HEADERS {
+    if reply_at(in s.r_reply.as_slice(), idx) != ReplyState::ReplyHeadersSent {
         return Result::Err(SendError::StreamGone);
     }
     if data.is_empty() {
@@ -2466,7 +2467,7 @@ pub fn server_finish_response(
         Result::Err(e) => return Result::Err(e),
     }
     let idx = bsearch_u64(in s.r_id.as_slice(), id).idx;
-    if word(in s.r_reply.as_slice(), idx) != REPLY_HEADERS {
+    if reply_at(in s.r_reply.as_slice(), idx) != ReplyState::ReplyHeadersSent {
         return Result::Err(SendError::StreamGone);
     }
     let flags = word(in s.r_flags.as_slice(), idx);
@@ -2489,7 +2490,7 @@ pub fn server_finish_response(
         let _ok = put_record(inout s.conn.scratch, headers_type(), in block.as_slice());
         out_queue(inout s.conn.r#out, inout s.conn.pool, id, in s.conn.scratch.as_slice());
     }
-    let _sr = s.r_reply.try_set(idx, REPLY_FINISHED);
+    let _sr = s.r_reply.try_set(idx, ReplyState::ReplyComplete);
     let phase = word(in s.r_phase.as_slice(), idx);
     let fin = (flags & RF_FIN) != 0;
     if !fin && phase != PHASE_TUNNEL {
@@ -2665,8 +2666,8 @@ pub fn server_close_session(
         Option::None => true,
     };
     let live = if f.found && err_absent {
-        let rep = word(in s.r_reply.as_slice(), f.idx);
-        rep != REPLY_GONE && rep != REPLY_FINISHED
+        let rep = reply_at(in s.r_reply.as_slice(), f.idx);
+        rep != ReplyState::ReplyAbandoned && rep != ReplyState::ReplyComplete
     } else {
         false
     };
@@ -2714,7 +2715,7 @@ pub fn server_close_session(
         false,
     );
     let idx = bsearch_u64(in s.r_id.as_slice(), id).idx;
-    let _sr = s.r_reply.try_set(idx, REPLY_FINISHED);
+    let _sr = s.r_reply.try_set(idx, ReplyState::ReplyComplete);
     s.conn.stats.responses = inc(s.conn.stats.responses);
     Result::Ok(Option::None)
 }
@@ -2763,9 +2764,9 @@ pub fn server_reset_request(
     out_discard(inout s.conn.r#out, inout s.conn.pool, id);
     let f = bsearch_u64(in s.r_id.as_slice(), id);
     if f.found {
-        let reply = word(in s.r_reply.as_slice(), f.idx);
+        let reply = reply_at(in s.r_reply.as_slice(), f.idx);
         let flags = word(in s.r_flags.as_slice(), f.idx);
-        if reply != REPLY_GONE {
+        if reply != ReplyState::ReplyAbandoned {
             push_cmd(inout s.conn.cmd, CMD_RESET, id, code);
             if (flags & RF_FIN) == 0 {
                 push_cmd(inout s.conn.cmd, CMD_STOP_SENDING, id, code);
@@ -2773,7 +2774,7 @@ pub fn server_reset_request(
             }
             s.conn.stats.resets_sent = inc(s.conn.stats.resets_sent);
         }
-        let _sr = s.r_reply.try_set(f.idx, REPLY_GONE);
+        let _sr = s.r_reply.try_set(f.idx, ReplyState::ReplyAbandoned);
         let _sf = s.r_flags.try_set(f.idx, flags | RF_FIN);
         let bq = word(in s.r_body_q.as_slice(), f.idx);
         let _cb = q_clear(inout s.conn.pool, bq);

@@ -169,8 +169,6 @@ enum Tag: _ {
     Global = 1,
 }
 
-// No row, token or label.
-const NONE: u64 = 18446744073709551615;
 // Marks a definition row of the host's table `g` (else of the call's `w`):
 // bit 62.
 const IN_HOST: u64 = 4611686018427387904;
@@ -456,20 +454,20 @@ pub fn parameters(
 }
 
 // The row at of (package, item) in a table of `n` `Def` rows from `base`
-// sorted by id, or `none`.
-fn find_row(in t: Slice[u64], base: u64, n: u64, pkg: u64, item: u64) -> u64 {
+// sorted by id, if it has one.
+fn find_row(in t: Slice[u64], base: u64, n: u64, pkg: u64, item: u64) -> Option[u64] {
     let mut lo: u64 = 0;
     let mut hi = n;
     loop {
         if lo >= hi {
-            return NONE;
+            return Option::None;
         }
         let mid = lo +% ((hi -% lo) >> 1);
         let at = base +% (mid *% Def::Words);
         let p = wd(in t, at);
         let i = wd(in t, at +% Def::Item);
         if p == pkg && i == item {
-            return at;
+            return Option::Some(at);
         }
         if p < pkg || (p == pkg && i < item) {
             lo = mid +% 1;
@@ -481,13 +479,12 @@ fn find_row(in t: Slice[u64], base: u64, n: u64, pkg: u64, item: u64) -> u64 {
 
 // The definition of (package, item): its row in the host's table (the
 // globals' definitions, marked with `IN_HOST`) or in the call's (the
-// other claimed definitions), or `none`.
-fn def_row(in w: Slice[u64], in g: Slice[u64], pkg: u64, item: u64) -> u64 {
-    let at = find_row(in g, wd(in g, G::DefBase), wd(in g, G::Defs), pkg, item);
-    if at != NONE {
-        return (at +% IN_HOST);
+// other claimed definitions), if either has it.
+fn def_row(in w: Slice[u64], in g: Slice[u64], pkg: u64, item: u64) -> Option[u64] {
+    match find_row(in g, wd(in g, G::DefBase), wd(in g, G::Defs), pkg, item) {
+        Option::Some(at) => Option::Some(at +% IN_HOST),
+        Option::None => find_row(in w, wd(in w, W::DefBase), wd(in w, W::Defs), pkg, item),
     }
-    find_row(in w, wd(in w, W::DefBase), wd(in w, W::Defs), pkg, item)
 }
 
 // Word k of the definition row `d`.
@@ -499,20 +496,20 @@ fn def_word(in w: Slice[u64], in g: Slice[u64], d: u64, k: u64) -> u64 {
     }
 }
 
-// The package row of `id` in the host's table, or `none`.
-fn package_row(in g: Slice[u64], id: u64) -> u64 {
+// The package row of `id` in the host's table, if it has one.
+fn package_row(in g: Slice[u64], id: u64) -> Option[u64] {
     let base = wd(in g, G::PackageBase);
     let mut lo: u64 = 0;
     let mut hi = wd(in g, G::Packages);
     loop {
         if lo >= hi {
-            return NONE;
+            return Option::None;
         }
         let mid = lo +% ((hi -% lo) >> 1);
         let at = base +% (mid *% Package::Words);
         let p = wd(in g, at);
         if p == id {
-            return at;
+            return Option::Some(at);
         }
         if p < id {
             lo = mid +% 1;
@@ -531,19 +528,17 @@ fn visible_from(
     pkg: u64,
     item: u64,
 ) -> bool {
-    let d = def_row(in w, in g, pkg, item);
-    if d == NONE {
+    let Option::Some(d) = def_row(in w, in g, pkg, item) else {
         raise(inout r, Code::UnknownDefinition, pkg, item, 0, 0);
         return false;
-    }
+    };
     if pkg == from {
         return true;
     }
-    let p = package_row(in g, from);
-    if p == NONE {
+    let Option::Some(p) = package_row(in g, from) else {
         raise(inout r, Code::UnknownPackage, from, 0, 0, 0);
         return false;
-    }
+    };
     let deps = wd(in g, p +% Package::Deps);
     let ndeps = wd(in g, p +% Package::DepsLen);
     let mut found = false;
@@ -812,7 +807,11 @@ fn path(
         if !visible_from(in w, in g, inout r, from, cp, ci) {
             return none;
         }
-        let d = def_row(in w, in g, cp, ci);
+        // `visible_from` found the row.
+        let Option::Some(d) = def_row(in w, in g, cp, ci) else {
+            raise(inout r, Code::UnknownDefinition, cp, ci, 0, 0);
+            return none;
+        };
         let start = def_word(in w, in g, d, Def::PathStart);
         let len = def_word(in w, in g, d, Def::PathLen);
         let spelled = if d >= IN_HOST {
@@ -876,18 +875,20 @@ fn push_op(
     r.apool.truncate(from);
 }
 
-// `first_token` of the term at `at`, or `none`.
-fn first_token(in w: Slice[u64], at: u64) -> u64 {
+// `first_token` of the term at `at`, if it has one.
+fn first_token(in w: Slice[u64], at: u64) -> Option[u64] {
     let k = wd(in w, at);
     if k == Node::Ref {
-        wd(in w, at +% 2)
+        Option::Some(wd(in w, at +% 2))
     } else if k == Node::Lit || k == Node::Let || k == Node::Handle {
-        wd(in w, at +% 1)
+        Option::Some(wd(in w, at +% 1))
     } else if k == Node::Call {
-        let f = first_token(in w, at +% Call::Callee);
-        if f == NONE { wd(in w, at +% 1) } else { f }
+        match first_token(in w, at +% Call::Callee) {
+            Option::Some(token) => Option::Some(token),
+            Option::None => Option::Some(wd(in w, at +% 1)),
+        }
     } else if wd(in w, at +% 1) == 0 {
-        NONE
+        Option::None
     } else {
         first_token(in w, at +% 2)
     }
@@ -950,8 +951,11 @@ fn global_of_kind(
     }
     let first = wd(in w, at +% 1);
     if res.tag == Tag::Global {
-        let d = def_row(in w, in g, res.a, res.b);
-        if d == NONE || def_word(in w, in g, d, Def::Kind) != kind {
+        let fits = match def_row(in w, in g, res.a, res.b) {
+            Option::Some(d) => def_word(in w, in g, d, Def::Kind) == kind,
+            Option::None => false,
+        };
+        if !fits {
             raise(inout r, Code::WrongKind, first, res.a, res.b, kind);
         }
     } else {
@@ -1061,10 +1065,7 @@ pub fn term(
         let close = wd(in w, at +% Call::Close);
         let nargs = wd(in w, at +% Call::Nargs);
         let callee = at +% Call::Callee;
-        let mut first = first_token(in w, callee);
-        if first == NONE {
-            first = open;
-        }
+        let first = first_token(in w, callee).unwrap_or(open);
         let mut next: u64 = 0;
         if wd(in w, callee) == Node::Ref {
             // The call syntax contributes provenance too: generated

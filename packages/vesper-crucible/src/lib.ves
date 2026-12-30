@@ -1943,8 +1943,6 @@ pub enum Choose: _ {
     Quiesced,
 }
 
-fn none() -> u64 { max_u64() }
-
 fn proc_tag(p: u64) -> u64 {
     p >> PROC_TAG_SHIFT
 }
@@ -2079,10 +2077,10 @@ pub struct Search {
     n_sl_len: ChunkSeq[u64],
     n_sm: ChunkSeq[u64],
     n_cl: ChunkSeq[u64],
-    n_chosen: ChunkSeq[u64],
-    n_running: ChunkSeq[u64],
+    n_chosen: ChunkSeq[Option[u64]],
+    n_running: ChunkSeq[Option[u64]],
     n_pre: ChunkSeq[u64],
-    n_key: ChunkSeq[u64],
+    n_key: ChunkSeq[Option[u64]],
     en: ChunkSeq[u64],
     en_ord: ChunkSeq[u64],
     nx_proc: ChunkSeq[u64],
@@ -2154,10 +2152,10 @@ pub fn search_new(dpor: bool, has_bound: bool, bound: u64, caching: bool) -> Sea
         n_sl_len: ChunkSeq::new[u64](),
         n_sm: ChunkSeq::new[u64](),
         n_cl: ChunkSeq::new[u64](),
-        n_chosen: ChunkSeq::new[u64](),
-        n_running: ChunkSeq::new[u64](),
+        n_chosen: ChunkSeq::new[Option[u64]](),
+        n_running: ChunkSeq::new[Option[u64]](),
         n_pre: ChunkSeq::new[u64](),
-        n_key: ChunkSeq::new[u64](),
+        n_key: ChunkSeq::new[Option[u64]](),
         en: ChunkSeq::new[u64](),
         en_ord: ChunkSeq::new[u64](),
         nx_proc: ChunkSeq::new[u64](),
@@ -2289,49 +2287,49 @@ impl Search {
         at(in self.n_en.as_slice(), n) +% at(in self.n_en_len.as_slice(), n)
     }
 
-    // The position of `q` in node `n`'s enabled list, or `none`.
-    fn en_find(in self, n: u64, q: u64) -> u64 {
+    // The position of `q` in node `n`'s enabled list.
+    fn en_find(in self, n: u64, q: u64) -> Option[u64] {
         let start = self.en_start(n);
         let end = self.en_end(n);
         let mut i = start;
         loop {
             if i >= end {
-                break none();
+                break Option::None;
             }
             if at(in self.en.as_slice(), i) == q {
-                break i;
+                break Option::Some(i);
             }
             i = inc(i);
         }
     }
 
-    // The position of `q` in node `n`'s next transitions, or `none`.
-    fn nx_find(in self, n: u64, q: u64) -> u64 {
+    // The position of `q` in node `n`'s next transitions.
+    fn nx_find(in self, n: u64, q: u64) -> Option[u64] {
         let start = at(in self.n_nx.as_slice(), n);
         let end = start +% at(in self.n_nx_len.as_slice(), n);
         let mut i = start;
         loop {
             if i >= end {
-                break none();
+                break Option::None;
             }
             if at(in self.nx_proc.as_slice(), i) == q {
-                break i;
+                break Option::Some(i);
             }
             i = inc(i);
         }
     }
 
-    // The position of `q` among the process clocks `start..end`, or `none`.
-    fn pc_find_in(in self, start: u64, end: u64, q: u64) -> u64 {
+    // The position of `q` among the process clocks `start..end`.
+    fn pc_find_in(in self, start: u64, end: u64, q: u64) -> Option[u64] {
         let pos = lower_bound_in(in self.pc_proc.as_slice(), start, end, q);
         if pos < end && at(in self.pc_proc.as_slice(), pos) == q {
-            pos
+            Option::Some(pos)
         } else {
-            none()
+            Option::None
         }
     }
 
-    fn pc_find(in self, n: u64, q: u64) -> u64 {
+    fn pc_find(in self, n: u64, q: u64) -> Option[u64] {
         let start = at(in self.n_pc.as_slice(), n);
         let end = start +% at(in self.n_pc_len.as_slice(), n);
         self.pc_find_in(start, end, q)
@@ -2354,16 +2352,30 @@ impl Search {
         if range_has(in self.sl.as_slice(), start, end, q) {
             return true;
         }
-        let i = self.en_find(n, q);
-        i != none() && atb(in self.en_slept.as_slice(), i)
+        match self.en_find(n, q) {
+            Option::Some(i) => atb(in self.en_slept.as_slice(), i),
+            Option::None => false,
+        }
+    }
+
+    // The process node `n` chose to run.
+    fn chosen_at(in self, n: u64) -> Option[u64] {
+        self.n_chosen.try_get(n).unwrap_or(Option::None)
+    }
+
+    // The task that was running at node `n`.
+    fn running_at(in self, n: u64) -> Option[u64] {
+        self.n_running.try_get(n).unwrap_or(Option::None)
     }
 
     fn preempts(in self, n: u64, p: u64) -> bool {
-        let r = at(in self.n_running.as_slice(), n);
-        if r == none() || proc_tag(p) != 0 {
+        let Option::Some(r) = self.running_at(n) else {
+            return false;
+        };
+        if proc_tag(p) != 0 {
             return false;
         }
-        p != r && self.en_find(n, r) != none()
+        p != r && self.en_find(n, r).is_some()
     }
 
     fn allowed(in self, n: u64, p: u64) -> bool {
@@ -2375,8 +2387,7 @@ impl Search {
     }
 
     fn bt_insert(inout self, n: u64, q: u64) {
-        let i = self.en_find(n, q);
-        if i != none() {
+        if let Option::Some(i) = self.en_find(n, q) {
             self.en_bt.try_set(i, true);
         }
     }
@@ -2407,15 +2418,14 @@ impl Search {
     }
 
     // The next unexplored, awake, allowed process of node `n`, from its
-    // enabled list or (in order) its backtrack set; `none` when there is
-    // none.
-    fn pick(inout self, n: u64, from_bt: bool) -> u64 {
+    // enabled list or (in order) its backtrack set.
+    fn pick(inout self, n: u64, from_bt: bool) -> Option[u64] {
         let start = self.en_start(n);
         let len = at(in self.n_en_len.as_slice(), n);
         let mut k: u64 = 0;
         loop {
             if k >= len {
-                break none();
+                break Option::None;
             }
             let i = if from_bt {
                 start +% at(in self.en_ord.as_slice(), start +% k)
@@ -2432,17 +2442,18 @@ impl Search {
                     self.en_done.try_set(i, true);
                     self.stats.bound_pruned = inc(self.stats.bound_pruned);
                 } else {
-                    self.n_chosen.try_set(n, p);
+                    self.n_chosen.try_set(n, Option::Some(p));
                     self.en_done.try_set(i, true);
                     self.en_bt.try_set(i, true);
                     if self.dpor {
                         self.add_siblings(n, p);
-                        let r = at(in self.n_running.as_slice(), n);
-                        if self.has_bound && self.preempts(n, p) && r != none() {
-                            self.bt_insert(n, r);
+                        if self.has_bound && self.preempts(n, p) {
+                            if let Option::Some(r) = self.running_at(n) {
+                                self.bt_insert(n, r);
+                            }
                         }
                     }
-                    break p;
+                    break Option::Some(p);
                 }
             }
         }
@@ -2455,14 +2466,14 @@ impl Search {
     // `hb_len` are `p`'s clock.
     fn add_at(inout self, n: u64, p: u64, hb_off: u64, hb_len: u64) {
         self.t3.clear();
-        if self.en_find(n, p) != none() {
+        if self.en_find(n, p).is_some() {
             self.t3.push(p);
         }
         let m = self.ev_proc.len();
         for j in inc(n)..m {
             let e = at(in self.ev_proc.as_slice(), j);
             if self.clock_get(hb_off, hb_len, e) > j
-                && self.en_find(n, e) != none()
+                && self.en_find(n, e).is_some()
                 && !seq_has(in self.t3.as_slice(), e)
             {
                 self.t3.push(e);
@@ -2483,7 +2494,7 @@ impl Search {
 
     fn switches(in self, k: u64) -> bool {
         let e = at(in self.ev_proc.as_slice(), k);
-        proc_tag(e) == 0 && at(in self.n_running.as_slice(), k) != e
+        proc_tag(e) == 0 && self.running_at(k) != Option::Some(e)
     }
 
     fn backtrack_for(inout self, p: u64, next: u64, hb_off: u64, hb_len: u64, all: bool) {
@@ -2521,11 +2532,11 @@ impl Search {
     }
 
     fn backtrack_one(inout self, cur: u64, p: u64, next: u64, all: bool) {
-        let pci = self.pc_find(cur, p);
-        let (off, len) = if pci == none() {
-            (0, 0)
-        } else {
-            (at(in self.pc_off.as_slice(), pci), at(in self.pc_len.as_slice(), pci))
+        let (off, len) = match self.pc_find(cur, p) {
+            Option::Some(pci) => {
+                (at(in self.pc_off.as_slice(), pci), at(in self.pc_len.as_slice(), pci))
+            },
+            Option::None => (0, 0),
         };
         self.backtrack_for(p, next, off, len, all);
     }
@@ -2568,16 +2579,9 @@ impl Search {
             if i >= n1 && j >= len {
                 break;
             }
-            let ap = if i < n1 {
-                at(in self.t1.as_slice(), i +% i)
-            } else {
-                none()
-            };
-            let bp = if j < len {
-                at(in self.cl_proc.as_slice(), off +% j)
-            } else {
-                none()
-            };
+            // A side that has run out is not compared or copied below.
+            let ap = at(in self.t1.as_slice(), i +% i);
+            let bp = at(in self.cl_proc.as_slice(), off +% j);
             let av = at(in self.t1.as_slice(), inc(i +% i));
             let bv = at(in self.cl_val.as_slice(), off +% j);
             if i < n1 && (j >= len || ap < bp) {
@@ -2702,7 +2706,7 @@ impl Search {
         },
         in enabled: Slice[u64],
         in nexts: Slice[u64],
-        running: u64,
+        running: Option[u64],
         pre: u64,
         mark: u64,
     ) {
@@ -2742,10 +2746,10 @@ impl Search {
         }
         self.p_sleep.clear();
         self.n_cl.push(mark);
-        self.n_chosen.push(none());
+        self.n_chosen.push(Option::None);
         self.n_running.push(running);
         self.n_pre.push(pre);
-        self.n_key.push(none());
+        self.n_key.push(Option::None);
         self.n_hit.push(false);
         let sm_start = self.sm_proc.len();
         self.n_sm.push(sm_start);
@@ -2787,8 +2791,10 @@ impl Search {
         },
         n: u64,
     ) {
-        let key = at(in self.n_key.as_slice(), n);
-        if key == none() || atb(in self.n_hit.as_slice(), n) {
+        let Option::Some(key) = self.n_key.try_get(n).unwrap_or(Option::None) else {
+            return;
+        };
+        if atb(in self.n_hit.as_slice(), n) {
             return;
         }
         loop {
@@ -2965,12 +2971,12 @@ pub fn search_root(
     }: Search,
     in enabled: Slice[u64],
     in nexts: Slice[u64],
-    key: u64,
+    key: Option[u64],
 ) {
     s.p_sleep.clear();
     s.n_pc.push(0);
     s.n_pc_len.push(0);
-    s.push_node(in enabled, in nexts, none(), 0, 0);
+    s.push_node(in enabled, in nexts, Option::None, 0, 0);
     s.n_key.try_set(0, key);
 }
 
@@ -2995,18 +3001,21 @@ pub fn search_same_enabled(in s: Search, in enabled: Slice[u64]) -> bool {
 // 0 the event is recorded; execute it, then call `search_child`.
 pub fn search_choose(inout s: Search) -> Draw {
     let d = s.ev_proc.len();
-    let mut p = at(in s.n_chosen.as_slice(), d);
-    if p == none() {
-        p = s.pick(d, false);
+    let mut chosen = s.chosen_at(d);
+    if chosen.is_none() {
+        chosen = s.pick(d, false);
     }
-    if p == none() {
+    let Option::Some(p) = chosen else {
         if at(in s.n_en_len.as_slice(), d) == 0 {
             return Draw { code: Choose::Quiesced, value: 0 };
         }
         s.stats.sleep_blocked = inc(s.stats.sleep_blocked);
         return Draw { code: Choose::AllSleep, value: 0 };
-    }
-    let next = at(in s.nx_next.as_slice(), s.nx_find(d, p));
+    };
+    let next = match s.nx_find(d, p) {
+        Option::Some(i) => at(in s.nx_next.as_slice(), i),
+        Option::None => 0,
+    };
     // The child's sleep set: sleeping processes independent of `p`.
     s.p_sleep.clear();
     if s.sleeping {
@@ -3029,8 +3038,7 @@ pub fn search_choose(inout s: Search) -> Draw {
     s.p_pre = at(in s.n_pre.as_slice(), d) +% extra;
     // The happens-before clock of the new event.
     s.t1.clear();
-    let pci = s.pc_find(d, p);
-    if pci != none() {
+    if let Option::Some(pci) = s.pc_find(d, p) {
         let off = at(in s.pc_off.as_slice(), pci);
         let len = at(in s.pc_len.as_slice(), pci);
         for k in off..(off +% len) {
@@ -3073,10 +3081,9 @@ impl Search {
         if q == p {
             return;
         }
-        let i = self.nx_find(d, q);
-        if i == none() {
+        let Option::Some(i) = self.nx_find(d, q) else {
             return;
-        }
+        };
         let nq = at(in self.nx_next.as_slice(), i);
         if !self.dep(q, nq, p, next) {
             set_insert(inout self.p_sleep, q);
@@ -3095,9 +3102,13 @@ pub fn search_child(
     let d = s.ev_proc.len() -% 1;
     let p = s.p_proc;
     let running = if proc_tag(p) == Proc::Task {
-        if still_ready { p } else { none() }
+        if still_ready {
+            Option::Some(p)
+        } else {
+            Option::None
+        }
     } else {
-        at(in s.n_running.as_slice(), d)
+        s.running_at(d)
     };
     // Process clocks: the parent's, `p`'s new clock, and the new clock for
     // every process the step created.
@@ -3118,7 +3129,7 @@ pub fn search_child(
     let pairs = nexts.len() >> 1;
     for i in 0..pairs {
         let q = at(in nexts, i +% i);
-        if s.nx_find(d, q) == none() {
+        if s.nx_find(d, q).is_none() {
             s.pc_insert(start, q, coff, clen, false);
         }
     }
@@ -3130,10 +3141,9 @@ pub fn search_child(
     s.push_node(in enabled, in nexts, running, pre, mark);
 }
 
-// The newest state's running fiber (`none` when none) and preemptions, for
-// its key.
-pub fn search_running(in s: Search) -> u64 {
-    at(in s.n_running.as_slice(), s.n_running.len() -% 1)
+// The newest state's running fiber and preemptions, for its key.
+pub fn search_running(in s: Search) -> Option[u64] {
+    s.running_at(s.n_running.len() -% 1)
 }
 
 pub fn search_preemptions(in s: Search) -> u64 {
@@ -3142,31 +3152,33 @@ pub fn search_preemptions(in s: Search) -> u64 {
 
 // The newest state's key; adds the backtracking points. True when the
 // state was already explored (abandon the execution).
-pub fn search_key(inout s: Search, key: u64) -> bool {
+pub fn search_key(inout s: Search, key: Option[u64]) -> bool {
     let n = s.ev_proc.len();
     s.n_key.try_set(n, key);
     let mut hit = false;
-    if key != none() && s.caching && key < s.ca_set.len() && atb(in s.ca_set.as_slice(), key) {
-        let sl0 = at(in s.n_sl.as_slice(), n);
-        let sl1 = sl0 +% at(in s.n_sl_len.as_slice(), n);
-        let c0 = at(in s.ca_sl_off.as_slice(), key);
-        let c1 = c0 +% at(in s.ca_sl_len.as_slice(), key);
-        hit = !s.dpor
-            || (!s.bounded
-                && range_subset(in s.ca_sl.as_slice(), c0, c1, in s.sl.as_slice(), sl0, sl1));
-    }
-    if hit {
-        s.n_hit.try_set(n, true);
-        let sm0 = at(in s.n_sm.as_slice(), n);
-        s.sm_proc.truncate(sm0);
-        s.sm_next.truncate(sm0);
-        let off = at(in s.ca_sm_off.as_slice(), key);
-        let len = at(in s.ca_sm_len.as_slice(), key);
-        for k in off..(off +% len) {
-            let p = at(in s.ca_smp.as_slice(), k);
-            let next = at(in s.ca_smn.as_slice(), k);
-            s.sm_proc.push(p);
-            s.sm_next.push(next);
+    if let Option::Some(state) = key {
+        if s.caching && state < s.ca_set.len() && atb(in s.ca_set.as_slice(), state) {
+            let sl0 = at(in s.n_sl.as_slice(), n);
+            let sl1 = sl0 +% at(in s.n_sl_len.as_slice(), n);
+            let c0 = at(in s.ca_sl_off.as_slice(), state);
+            let c1 = c0 +% at(in s.ca_sl_len.as_slice(), state);
+            hit = !s.dpor
+                || (!s.bounded
+                    && range_subset(in s.ca_sl.as_slice(), c0, c1, in s.sl.as_slice(), sl0, sl1));
+        }
+        if hit {
+            s.n_hit.try_set(n, true);
+            let sm0 = at(in s.n_sm.as_slice(), n);
+            s.sm_proc.truncate(sm0);
+            s.sm_next.truncate(sm0);
+            let off = at(in s.ca_sm_off.as_slice(), state);
+            let len = at(in s.ca_sm_len.as_slice(), state);
+            for k in off..(off +% len) {
+                let p = at(in s.ca_smp.as_slice(), k);
+                let next = at(in s.ca_smn.as_slice(), k);
+                s.sm_proc.push(p);
+                s.sm_next.push(next);
+            }
         }
     }
     if s.dpor {
@@ -3190,23 +3202,21 @@ pub fn search_backtrack(inout s: Search) -> bool {
             break false;
         }
         let last = n -% 1;
-        let prev = at(in s.n_chosen.as_slice(), last);
-        if prev != none() {
-            s.n_chosen.try_set(last, none());
+        if let Option::Some(prev) = s.chosen_at(last) {
+            s.n_chosen.try_set(last, Option::None);
             if s.sleeping {
-                let i = s.en_find(last, prev);
-                if i != none() {
+                if let Option::Some(i) = s.en_find(last, prev) {
                     s.en_slept.try_set(i, true);
                 }
             }
         }
         let found = if atb(in s.n_hit.as_slice(), last) {
-            none()
+            Option::None
         } else {
             let dpor = s.dpor;
             s.pick(last, dpor)
         };
-        if found != none() {
+        if found.is_some() {
             s.ev_truncate(last);
             break true;
         }
@@ -3367,7 +3377,7 @@ test {
         transitions.push(footprint);
         transitions.push(2);
         transitions.push(footprint);
-        search_root(inout search, in enabled.as_slice(), in transitions.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in transitions.as_slice(), Option::None);
         if !search_same_enabled(in search, in enabled.as_slice()) || search_nodes(in search) != 1 {
             return false;
         }
@@ -3381,7 +3391,7 @@ test {
         if done.code != 2
             || prefix.len() != 1
             || prefix.try_get(0) != Option::Some(1)
-            || search_running(in search) != none()
+            || search_running(in search).is_some()
             || search_preemptions(in search) != 0
             || !search_backtrack(inout search)
             || search_nodes(in search) != 1
@@ -3636,35 +3646,36 @@ test {
         nexts.push(0);
         nexts.push(2);
         nexts.push(0);
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         if search_choose(inout search).code != 0 {
             return false;
         }
         search_child(inout search, false, in empty.as_slice(), in empty.as_slice());
-        if search_key(inout search, 2)
+        if search_key(inout search, Option::Some(2))
             || !search_backtrack(inout search)
             || search_choose(inout search).code != 0
         {
             return false;
         }
         search_child(inout search, false, in empty.as_slice(), in empty.as_slice());
-        if search_key(inout search, 1) {
+        if search_key(inout search, Option::Some(1)) {
             return false;
         }
-        let hit = search_key(inout search, 2);
+        let hit = search_key(inout search, Option::Some(2));
         hit == expected_hit
             && search_stats(in search).cache_hits == hits
             && !search_backtrack(inout search)
     }
 
-    // @case same_task(1, true, 0, 1, false, true)
-    // @case no_running_task(18446744073709551615, true, 0, 2, false, true)
-    // @case disabled_running_task(3, true, 0, 2, false, true)
-    // @case switches_at_bound(1, true, 0, 2, true, false)
-    // @case switches_with_budget(1, true, 1, 2, true, true)
-    // @case switches_without_bound(1, false, 0, 2, true, true)
-    // @case io_does_not_preempt(1, true, 0, 4611687117939015680, false, true)
+    // @case same_task(true, 1, true, 0, 1, false, true)
+    // @case no_running_task(false, 0, true, 0, 2, false, true)
+    // @case disabled_running_task(true, 3, true, 0, 2, false, true)
+    // @case switches_at_bound(true, 1, true, 0, 2, true, false)
+    // @case switches_with_budget(true, 1, true, 1, 2, true, true)
+    // @case switches_without_bound(true, 1, false, 0, 2, true, true)
+    // @case io_does_not_preempt(true, 1, true, 0, 4611687117939015680, false, true)
     fn test_preemption_budget(
+        has_running: bool,
         running: u64,
         bounded: bool,
         limit: u64,
@@ -3677,8 +3688,13 @@ test {
         enabled.push(1);
         enabled.push(2);
         let nexts = ChunkSeq::new[u64]();
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
-        search.n_running.try_set(0, running);
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
+        let task: Option[u64] = if has_running {
+            Option::Some(running)
+        } else {
+            Option::None
+        };
+        search.n_running.try_set(0, task);
         search.preempts(0, next) == preempts && search.allowed(0, next) == allowed
     }
 
@@ -4331,7 +4347,7 @@ test {
         nexts.push(first_fp);
         nexts.push(2);
         nexts.push(second_fp);
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         let empty = ChunkSeq::new[u64]();
         let mut explored: u64 = 0;
         loop {
@@ -4353,7 +4369,7 @@ test {
                 in remaining.as_slice(),
                 in last_transition.as_slice(),
             );
-            search_key(inout search, none());
+            search_key(inout search, Option::None);
             let second = search_choose(inout search);
             if second.code != 0 || second.value != other {
                 return false;
@@ -4392,7 +4408,7 @@ test {
             nexts.push(at(in enabled.as_slice(), i));
             nexts.push(0);
         }
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         let initial = search_choose(inout search);
         let empty = ChunkSeq::new[u64]();
         if initial.code != 0 || initial.value != first {
@@ -4417,7 +4433,7 @@ test {
         first.push(1);
         first_next.push(1);
         first_next.push(4);
-        search_root(inout search, in first.as_slice(), in first_next.as_slice(), none());
+        search_root(inout search, in first.as_slice(), in first_next.as_slice(), Option::None);
         let choice = search_choose(inout search);
         if choice.code != 0 || choice.value != 1 {
             return false;
@@ -4428,9 +4444,13 @@ test {
         second_next.push(2);
         second_next.push(5);
         search_child(inout search, false, in second.as_slice(), in second_next.as_slice());
-        let present = search.en_find(0, 1) == 0 && search.nx_find(0, 1) == 0;
-        let absent = search.en_find(0, 2) == none() && search.nx_find(0, 2) == none();
-        present && absent && search.nx_find(1, 2) == 1 && search.en_find(1, 2) == 1
+        let present = search.en_find(0, 1) == Option::Some(0)
+            && search.nx_find(0, 1) == Option::Some(0);
+        let absent = search.en_find(0, 2).is_none() && search.nx_find(0, 2).is_none();
+        present
+            && absent
+            && search.nx_find(1, 2) == Option::Some(1)
+            && search.en_find(1, 2) == Option::Some(1)
     }
 
     fn test_clock_lookups_respect_block_bounds() -> bool {
@@ -4442,9 +4462,9 @@ test {
         search.cl_proc.push(2);
         search.cl_val.push(3);
         search.cl_val.push(5);
-        let process_index = search.pc_find_in(0, 1, 1) == 0
-            && search.pc_find_in(0, 1, 2) == none()
-            && search.pc_find_in(0, 1, 0) == none();
+        let process_index = search.pc_find_in(0, 1, 1) == Option::Some(0)
+            && search.pc_find_in(0, 1, 2).is_none()
+            && search.pc_find_in(0, 1, 0).is_none();
         let clock = search.clock_get(0, 1, 1) == 3
             && search.clock_get(0, 1, 2) == 0
             && search.clock_get(0, 1, 0) == 0;
@@ -4458,7 +4478,7 @@ test {
         processes.push(3);
         search.p_sleep.push(5);
         let nexts = ChunkSeq::new[u64]();
-        search.push_node(in processes.as_slice(), in nexts.as_slice(), none(), 0, 0);
+        search.push_node(in processes.as_slice(), in nexts.as_slice(), Option::None, 0, 0);
         search.en_slept.try_set(1, true);
         let from_sleep_set = search.in_sleep(0, 5);
         let from_sibling = search.in_sleep(0, 3);
@@ -4479,8 +4499,8 @@ test {
         let mut search = search_new(dpor, bounded, 1, true);
         let empty = ChunkSeq::new[u64]();
         search.p_sleep.push(1);
-        search.push_node(in empty.as_slice(), in empty.as_slice(), none(), 0, 0);
-        search.n_key.try_set(0, 2);
+        search.push_node(in empty.as_slice(), in empty.as_slice(), Option::None, 0, 0);
+        search.n_key.try_set(0, Option::Some(2));
         search.pop_node();
         search.p_sleep.push(sleep);
         if sleep == 1 {
@@ -4491,8 +4511,8 @@ test {
         let mut steps = ChunkSeq::new[u64]();
         steps.push(3);
         steps.push(0);
-        search.push_node(in enabled.as_slice(), in steps.as_slice(), none(), 0, 0);
-        let hit = search_key(inout search, 2);
+        search.push_node(in enabled.as_slice(), in steps.as_slice(), Option::None, 0, 0);
+        let hit = search_key(inout search, Option::Some(2));
         if hit != expected_hit || atb(in search.n_hit.as_slice(), 0) != expected_hit {
             return false;
         }
@@ -4509,7 +4529,7 @@ test {
         enabled.push(1);
         enabled.push(3);
         let nexts = ChunkSeq::new[u64]();
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         let matches = search_same_enabled(in search, in enabled.as_slice());
         enabled.try_set(0, 3);
         enabled.try_set(1, 1);
@@ -4532,7 +4552,7 @@ test {
         nexts.push(first_fp);
         nexts.push(2);
         nexts.push(other_fp);
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         search.sleep_keep(0, 1, 1, first_fp);
         search.sleep_keep(0, 3, 1, first_fp);
         if search.p_sleep.len() != 0 {
@@ -4550,7 +4570,7 @@ test {
         let mut nexts = ChunkSeq::new[u64]();
         nexts.push(1);
         nexts.push(0);
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         let first = search_choose(inout search);
         if first.code != 0 || first.value != 1 {
             return false;
@@ -4559,8 +4579,10 @@ test {
         nexts.push(2);
         nexts.push(0);
         search_child(inout search, true, in enabled.as_slice(), in nexts.as_slice());
-        let child = search.pc_find(1, 2);
-        if child == none() || search_running(in search) != 1 {
+        let Option::Some(child) = search.pc_find(1, 2) else {
+            return false;
+        };
+        if search_running(in search) != Option::Some(1) {
             return false;
         }
         let child_clock = at(in search.pc_off.as_slice(), child);
@@ -4573,10 +4595,9 @@ test {
             return false;
         }
         search_child(inout search, true, in enabled.as_slice(), in nexts.as_slice());
-        let running = search.pc_find(2, 1);
-        if running == none() {
+        let Option::Some(running) = search.pc_find(2, 1) else {
             return false;
-        }
+        };
         let clock = at(in search.pc_off.as_slice(), running);
         let length = at(in search.pc_len.as_slice(), running);
         search.clock_get(clock, length, 1) == 2
@@ -4608,7 +4629,7 @@ test {
         steps.push(first_fp);
         steps.push(2);
         steps.push(second_fp);
-        search_root(inout search, in enabled.as_slice(), in steps.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in steps.as_slice(), Option::None);
         let first = search_choose(inout search);
         if first.code != 0 || first.value != 1 {
             return false;
@@ -4799,7 +4820,7 @@ test {
         enabled.push(1);
         enabled.push(2);
         let nexts = ChunkSeq::new[u64]();
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         search.add_at(0, 3, 0, 0);
         atb(in search.en_bt.as_slice(), 0) && atb(in search.en_bt.as_slice(), 1)
     }
@@ -4820,7 +4841,7 @@ test {
         enabled.push(3);
         enabled.push(4);
         let nexts = ChunkSeq::new[u64]();
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         search.en_slept.try_set(1, asleep);
         search.ev_proc.push(1);
         search.ev_proc.push(3);
@@ -4859,13 +4880,16 @@ test {
         enabled.push(2);
         enabled.push(1);
         let nexts = ChunkSeq::new[u64]();
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
-        search.n_running.try_set(0, 1);
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
+        search.n_running.try_set(0, Option::Some(1));
         let picked = search.pick(0, false);
         let stats = search_stats(in search);
         let ready = atb(in search.en_done.as_slice(), 0) && stats.bound_pruned == pruned;
-        let chosen = search.n_chosen.try_get(0) == Option::Some(choice);
-        picked == choice && chosen && ready && atb(in search.en_bt.as_slice(), 1) == adds_running
+        let chosen = search.chosen_at(0) == Option::Some(choice);
+        picked == Option::Some(choice)
+            && chosen
+            && ready
+            && atb(in search.en_bt.as_slice(), 1) == adds_running
     }
 
     fn test_switch_marks_only_newly_running_tasks() -> bool {
@@ -4873,9 +4897,9 @@ test {
         search.ev_proc.push(1);
         search.ev_proc.push(1);
         search.ev_proc.push(4611687117939015680);
-        search.n_running.push(none());
-        search.n_running.push(1);
-        search.n_running.push(1);
+        search.n_running.push(Option::None);
+        search.n_running.push(Option::Some(1));
+        search.n_running.push(Option::Some(1));
         search.switches(0) && !search.switches(1) && !search.switches(2)
     }
 
@@ -4886,7 +4910,7 @@ test {
         root.push(2);
         root_steps.push(2);
         root_steps.push(0);
-        search_root(inout search, in root.as_slice(), in root_steps.as_slice(), none());
+        search_root(inout search, in root.as_slice(), in root_steps.as_slice(), Option::None);
         let first = search_choose(inout search);
         if first.code != 0 || first.value != 2 {
             return false;
@@ -4913,7 +4937,7 @@ test {
         enabled.push(1);
         steps.push(1);
         steps.push(footprint);
-        search_root(inout search, in enabled.as_slice(), in steps.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in steps.as_slice(), Option::None);
         let first = search_choose(inout search);
         if first.code != 0 || first.value != 1 {
             return false;
@@ -4938,7 +4962,7 @@ test {
         enabled.push(1);
         steps.push(1);
         steps.push(footprint);
-        search_root(inout search, in enabled.as_slice(), in steps.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in steps.as_slice(), Option::None);
         let mut both = ChunkSeq::new[u64]();
         both.extend(in enabled.as_slice());
         both.push(2);
@@ -4952,8 +4976,10 @@ test {
         search_child(inout search, true, in enabled.as_slice(), in steps.as_slice());
         let third = search_choose(inout search);
         search_child(inout search, true, in both.as_slice(), in both_steps.as_slice());
-        let index = search.pc_find(3, 2);
-        if index == none() || first.value != 1 || second.value != 1 || third.value != 1 {
+        let Option::Some(index) = search.pc_find(3, 2) else {
+            return false;
+        };
+        if first.value != 1 || second.value != 1 || third.value != 1 {
             return false;
         }
         let off = at(in search.pc_off.as_slice(), index);
@@ -4973,9 +4999,9 @@ test {
             && search.t1.try_get(0) == Option::Some(0)
             && search.t1.try_get(2) == Option::Some(2)
             && search.t1.try_get(4) == Option::Some(3);
-        let indices = search.pc_find_in(0, 3, 0) == 0
-            && search.pc_find_in(0, 3, 2) == 1
-            && search.pc_find_in(0, 3, 3) == 2;
+        let indices = search.pc_find_in(0, 3, 0) == Option::Some(0)
+            && search.pc_find_in(0, 3, 2) == Option::Some(1)
+            && search.pc_find_in(0, 3, 3) == Option::Some(2);
         clock && indices && search.pc_off.try_get(1) == Option::Some(5)
     }
 
@@ -5003,7 +5029,7 @@ test {
         enabled.push(4);
         enabled.push(2);
         let nexts = ChunkSeq::new[u64]();
-        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), Option::None);
         search.en_ord.len() == 4
             && search.en_ord.try_get(0) == Option::Some(1)
             && search.en_ord.try_get(1) == Option::Some(3)
@@ -5069,7 +5095,7 @@ test {
         steps.push(writes);
         steps.push(3);
         steps.push(writes);
-        search_root(inout search, in enabled.as_slice(), in steps.as_slice(), none());
+        search_root(inout search, in enabled.as_slice(), in steps.as_slice(), Option::None);
         let first = search_choose(inout search);
         if first.code != 0 || first.value != 1 {
             return false;

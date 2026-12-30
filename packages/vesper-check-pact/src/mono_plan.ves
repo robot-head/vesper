@@ -78,7 +78,6 @@ const K_ROW: u8 = TyKind::Row;
 const K_TUPLE: u8 = TyKind::Tuple;
 
 const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 
 const ST_OK: u8 = 0;
 const ST_ERR: u8 = 1;
@@ -201,14 +200,14 @@ fn plan_state_new() -> PlanState {
     }
 }
 
-// The index of the vtable of `ty` as `dyn tr` in `plan`, or `NONE32`.
+// The index of the vtable of `ty` as `dyn tr` in `plan`.
 fn find_vtable(
     in sess: PactSession,
     in plan: PlanState,
     tr: u32,
     ty: u32,
     application: u32,
-) -> u32 {
+) -> Option[u32] {
     for i in 0..plan.vt_trait.len() {
         let other = u32_at(in plan.vt_application, i);
         if other != application
@@ -221,10 +220,10 @@ fn find_vtable(
         if u32_at(in plan.vt_trait, i) == tr
             && same_type(in sess.ctx.types, sess.syms, u32_at(in plan.vt_ty, i), ty)
         {
-            return n32(i);
+            return Option::Some(n32(i));
         }
     }
-    NONE32
+    Option::None
 }
 
 fn has_generic_name(in decls: Decls, gen_start: u64, gen_count: u64, name: u32) -> bool {
@@ -310,16 +309,21 @@ fn match_type(
     same_type(in types, syms, pattern, actual)
 }
 
-fn find_fn_idx(in mono: MonoTables, name: u32) -> u64 {
+fn find_fn_idx(in mono: MonoTables, name: u32) -> Option[u64] {
     for i in 0..mono.fn_names.len() {
         if u32_at(in mono.fn_names, i) == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
-fn find_inst(in plan: PlanState, origin: u32, in tys: ChunkSeq[u32], in evs: ChunkSeq[u64]) -> u32 {
+fn find_inst(
+    in plan: PlanState,
+    origin: u32,
+    in tys: ChunkSeq[u32],
+    in evs: ChunkSeq[u64],
+) -> Option[u32] {
     let ty_count = tys.len();
     let ev_count = evs.len();
     let mut link = u32_at(in plan.index.heads, w(origin));
@@ -350,10 +354,10 @@ fn find_inst(in plan: PlanState, origin: u32, in tys: ChunkSeq[u32], in evs: Chu
             }
         }
         if eq {
-            return u32_at(in plan.inst_name, i);
+            return Option::Some(u32_at(in plan.inst_name, i));
         }
     }
-    NONE32
+    Option::None
 }
 
 const STUB_PREFIX_LEN: u64 = 6;
@@ -386,27 +390,28 @@ fn split_stub_sym(inout names: Names, symbol: u32) -> (bool, u32, u32, u8, u64) 
         return (false, NONE32, NONE32, STUB_KIND_PLAIN, 0);
     }
     let sym_len = names.size(symbol);
-    let mut sep = NONE64;
+    let mut found: Option[u64] = Option::None;
     for i in STUB_PREFIX_LEN..sym_len {
         if names.byte(symbol, i) == ASCII_DOLLAR {
-            sep = i;
+            found = Option::Some(i);
             break;
         }
     }
-    if sep == NONE64 {
-        return (false, NONE32, NONE32, STUB_KIND_PLAIN, 0);
-    }
-    let mut tag_sep = NONE64;
+    let sep = match found {
+        Option::Some(at) => at,
+        Option::None => return (false, NONE32, NONE32, STUB_KIND_PLAIN, 0),
+    };
+    let mut tag_sep: Option[u64] = Option::None;
     for i in add(sep, 1)..sym_len {
         if add(i, 1) < sym_len
             && names.byte(symbol, i) == ASCII_DOLLAR
             && names.byte(symbol, add(i, 1)) == ASCII_DOLLAR
         {
-            tag_sep = i;
+            tag_sep = Option::Some(i);
             break;
         }
     }
-    let method_end = if tag_sep == NONE64 { sym_len } else { tag_sep };
+    let method_end = tag_sep.unwrap_or(sym_len);
     let mut trait_bytes = ChunkSeq::with_capacity[u8](sep);
     for i in STUB_PREFIX_LEN..sep {
         trait_bytes.push(names.byte(symbol, i));
@@ -417,10 +422,11 @@ fn split_stub_sym(inout names: Names, symbol: u32) -> (bool, u32, u32, u8, u64) 
     }
     let trait_sym = names.intern(in trait_bytes.as_slice());
     let method_sym = names.intern(in method_bytes.as_slice());
-    if tag_sep == NONE64 {
-        return (true, trait_sym, method_sym, STUB_KIND_PLAIN, 0);
-    }
-    let payload_start = add(tag_sep, 2);
+    let tag_at = match tag_sep {
+        Option::Some(at) => at,
+        Option::None => return (true, trait_sym, method_sym, STUB_KIND_PLAIN, 0),
+    };
+    let payload_start = add(tag_at, 2);
     if payload_start < sym_len && names.byte(symbol, payload_start) == ASCII_W {
         let (ok, idx) = parse_stub_decimal(in names, symbol, add(payload_start, 1), sym_len);
         if ok {
@@ -494,23 +500,26 @@ fn select_evidence_with_buffers(
         let arg = args.try_get(i).unwrap_or(0);
         if !is_assoc_eq(in sess.ctx.types, sess.syms, arg) {
             let mut norm = arg;
-            if arg != sess.ctx.types.infer && tr_idx != NONE64 {
-                let trait_row = trait_at(in sess.decls, tr_idx);
-                if pos_args.len() < w(trait_row.gen_count)
-                    && gen_at(in sess.decls.gens, add(w(trait_row.gen_start), pos_args.len())).row
-                {
-                    norm = row_arg_in_env(
-                        inout sess.ctx.types,
-                        sess.syms,
-                        in context.env_params,
-                        arg,
-                    );
+            if let Option::Some(tr_idx) = tr_idx {
+                if arg != sess.ctx.types.infer {
+                    let trait_row = trait_at(in sess.decls, tr_idx);
+                    if pos_args.len() < w(trait_row.gen_count)
+                        && gen_at(in sess.decls.gens, add(w(trait_row.gen_start), pos_args.len()))
+                            .row
+                    {
+                        norm = row_arg_in_env(
+                            inout sess.ctx.types,
+                            sess.syms,
+                            in context.env_params,
+                            arg,
+                        );
+                    }
                 }
             }
             pos_args.push(norm);
         }
     }
-    if origin_idx != NONE64 {
+    if origin_idx < mono.fn_bound_start.len() {
         let bound_start = w(u32_at(in mono.fn_bound_start, origin_idx));
         let bound_count = w(u32_at(in mono.fn_bound_count, origin_idx));
         for bi in 0..bound_count {
@@ -534,7 +543,7 @@ fn select_evidence_with_buffers(
                 let raw_arg = u32_at(in mono.bnd_args, add(targ_start, ai));
                 if !is_assoc_eq(in sess.ctx.types, sess.syms, raw_arg) {
                     let mut sub_arg = substitute(inout sess.ctx.types, raw_arg, in origin_vars);
-                    if tr_idx != NONE64 {
+                    if let Option::Some(tr_idx) = tr_idx {
                         let trait_row = trait_at(in sess.decls, tr_idx);
                         if bnd_pos.len() < w(trait_row.gen_count)
                             && gen_at(
@@ -703,7 +712,7 @@ fn plan_instance(
     }
     types.truncate(type_count);
     let cached = find_inst(in plan, n32(origin_idx), in types, in evidence);
-    if cached != NONE32 {
+    if let Option::Some(cached) = cached {
         return cached;
     }
     let mut remaining = MAX_MONO_TYPE_SIZE;
@@ -899,7 +908,16 @@ fn conformance_target_with_buffers(
             inout conf_vars,
         );
     }
-    let target = if gen_idx != NONE64 && u8_at(in bounded, gen_idx) != 0 {
+    // The generated function, when it has bounds of its own.
+    let bounded_gen = match gen_idx {
+        Option::Some(index) => if u8_at(in bounded, index) != 0 {
+            gen_idx
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    };
+    let target = if let Option::Some(gen_idx) = bounded_gen {
         let callee_ev = callee_evidence(
             inout sess,
             in mono,
@@ -950,9 +968,9 @@ fn symbol_before(in names: Names, x: u32, y: u32) -> bool {
     nx < ny
 }
 
-// The trait the `dyn` parameter `generic` is bounded by in `context`, or
-// NONE32 (`dyn_params_of`; a `dyn` trait has no arguments here).
-fn dyn_trait_of(in sess: PactSession, in context: CxHeader, generic: u32) -> u32 {
+// The trait the `dyn` parameter `generic` is bounded by in `context`
+// (`dyn_params_of`; a `dyn` trait has no arguments here).
+fn dyn_trait_of(in sess: PactSession, in context: CxHeader, generic: u32) -> Option[u32] {
     for i in 0..context.assumptions.len() {
         let goal = match context.assumptions.try_get(i) {
             Option::Some(v) => v,
@@ -960,10 +978,10 @@ fn dyn_trait_of(in sess: PactSession, in context: CxHeader, generic: u32) -> u32
         };
         let node = sess.ctx.types.node(goal.self_ty);
         if node.kind == K_NAMED && node.n == 0 && node.name == generic {
-            return goal.trait_name;
+            return Option::Some(goal.trait_name);
         }
     }
-    NONE32
+    Option::None
 }
 
 // `Mono::dyn_coercions`: the types a call gives the callee's `dyn`
@@ -997,31 +1015,34 @@ fn plan_dyn_coercions(
     taken.resize(dyn_names.len(), false);
     // The parameters in generic-name order.
     for _ in 0..dyn_names.len() {
-        let mut best = NONE64;
+        let mut first: Option[u64] = Option::None;
         for k in 0..dyn_names.len() {
             if taken.try_get(k).unwrap_or(true) {
                 continue;
             }
-            if best == NONE64
-                || symbol_before(
+            let earlier = match first {
+                Option::Some(other) => symbol_before(
                     in sess.ctx.names,
                     u32_at(in dyn_names, k),
-                    u32_at(in dyn_names, best),
-                )
-            {
-                best = k;
+                    u32_at(in dyn_names, other),
+                ),
+                Option::None => true,
+            };
+            if earlier {
+                first = Option::Some(k);
             }
         }
-        if best == NONE64 {
-            break;
-        }
+        let best = match first {
+            Option::Some(k) => k,
+            Option::None => break,
+        };
         let ok = taken.try_set(best, true);
         let generic = u32_at(in dyn_names, best);
         let ty = u32_at(in dyn_tys, best);
-        let tr = dyn_trait_of(in sess, in callee_cx, generic);
-        if tr == NONE32 {
-            continue;
-        }
+        let tr = match dyn_trait_of(in sess, in callee_cx, generic) {
+            Option::Some(found) => found,
+            Option::None => continue,
+        };
         let node = sess.ctx.types.node(ty);
         if node.kind == K_NAMED && node.n == 0 && is_dyn_generic(in sess.ctx.names, node.name) {
             // Forwarding a `dyn` parameter: its caller chose the vtable,
@@ -1037,13 +1058,13 @@ fn plan_dyn_coercions(
                 DYN_FORWARD,
                 node.name,
             );
-            if source != tr {
+            if source != Option::Some(tr) {
                 let message_start = errors.msg_bytes.len();
                 put_str(inout errors.msg_bytes, "cannot pass `dyn ");
-                if source == NONE32 {
-                    put_str(inout errors.msg_bytes, "?");
-                } else {
-                    put_sym_bytes(in sess.ctx.names, source, inout errors.msg_bytes);
+                match source {
+                    Option::Some(source) =>
+                        put_sym_bytes(in sess.ctx.names, source, inout errors.msg_bytes),
+                    Option::None => put_str(inout errors.msg_bytes, "?"),
                 }
                 put_str(inout errors.msg_bytes, "` as `dyn ");
                 put_sym_bytes(in sess.ctx.names, tr, inout errors.msg_bytes);
@@ -1102,7 +1123,10 @@ fn plan_dyn_coercions(
             inout plan,
             inout errors,
         );
-        let vtable = find_vtable(in sess, in plan, tr, ty, NONE32);
+        let (how, vtable) = match find_vtable(in sess, in plan, tr, ty, NONE32) {
+            Option::Some(found) => (DYN_VTABLE, found),
+            Option::None => (DYN_UNRESOLVED, NONE32),
+        };
         record_dyn_param(
             inout plan,
             caller_sym,
@@ -1110,11 +1134,7 @@ fn plan_dyn_coercions(
             span_end,
             u32_at(in mono.fn_names, callee),
             generic,
-            if vtable == NONE32 {
-                DYN_UNRESOLVED
-            } else {
-                DYN_VTABLE
-            },
+            how,
             vtable,
         );
     }
@@ -1273,10 +1293,9 @@ fn plan_dyn_vtable(
         finish_diag(inout errors, CODE_E0633, span_start, span_end, message_start);
         return;
     }
-    let tr_idx = find_trait_idx(in sess.decls, tr);
-    if tr_idx == NONE64 {
+    let Option::Some(tr_idx) = find_trait_idx(in sess.decls, tr) else {
         return;
-    }
+    };
     let mut args = ChunkSeq::new[u32]();
     if application != NONE32 {
         args.resize(w(sess.ctx.types.node(application).n), 0);
@@ -1302,7 +1321,7 @@ fn plan_dyn_vtable(
         return;
     }
     let existing = find_vtable(in sess, in plan, tr, ty, application);
-    if existing != NONE32 {
+    if let Option::Some(existing) = existing {
         let i = w(existing);
         if u64_at(in plan.vt_conf, i) != conf_idx {
             let message_start = errors.msg_bytes.len();
@@ -1499,7 +1518,7 @@ fn plan_body_with_buffers(
                     let sub_param = substitute(inout sess.ctx.types, named_param, in origin_vars);
                     default_type(inout sess.ctx.types, sub_param)
                 };
-                if tr_idx != NONE64 {
+                if let Option::Some(tr_idx) = tr_idx {
                     let trait_row = trait_at(in sess.decls, tr_idx);
                     let tref = tref_at(in sess.decls, w(bsyn.tref));
                     let pos_n = tref_pos_count(in sess.ctx.types, sess.syms, in sess.decls, tref);
@@ -1530,7 +1549,7 @@ fn plan_body_with_buffers(
                 let wh = sess.decls.where_row(stub_tag_idx);
                 let sub_wh_ty = substitute(inout sess.ctx.types, wh.ty, in origin_vars);
                 self_ty = default_type(inout sess.ctx.types, sub_wh_ty);
-                if tr_idx != NONE64 {
+                if let Option::Some(tr_idx) = tr_idx {
                     let trait_row = trait_at(in sess.decls, tr_idx);
                     let tref = tref_at(in sess.decls, w(wh.tref));
                     let pos_n = tref_pos_count(in sess.ctx.types, sess.syms, in sess.decls, tref);
@@ -1566,7 +1585,7 @@ fn plan_body_with_buffers(
                 } else {
                     named_self
                 };
-                if tr_idx != NONE64 {
+                if let Option::Some(tr_idx) = tr_idx {
                     let trait_row = trait_at(in sess.decls, tr_idx);
                     let infer_ty = sess.ctx.types.infer;
                     args.resize(w(trait_row.gen_count), 0);
@@ -1590,7 +1609,7 @@ fn plan_body_with_buffers(
             plan.sc_trait.push(trait_sym);
             plan.sc_method.push(method_sym);
             plan.sc_self.push(self_name);
-            if self_ty == NONE32 || tr_idx == NONE64 {
+            if self_ty == NONE32 || tr_idx.is_none() {
                 continue;
             }
             let context = get_call_cx(in pool, in mono, origin_idx, call_idx);
@@ -1747,7 +1766,8 @@ fn plan_body_with_buffers(
             plan.bx_caller.push(caller_sym);
             plan.bx_span_start.push(u64_at(in mono.box_span_start, at));
             plan.bx_span_end.push(u64_at(in mono.box_span_end, at));
-            plan.bx_vtable.push(find_vtable(in sess, in plan, box_trait, box_ty, application));
+            let vtable = find_vtable(in sess, in plan, box_trait, box_ty, application);
+            plan.bx_vtable.push(vtable.unwrap_or(NONE32));
         }
     }
     for i in 0..rewrite_count {
@@ -1982,9 +2002,13 @@ pub fn mono_code_text(code: u8) -> Str {
     }
 }
 
-fn find_inst_named(in plan: PlanState, name: u32) -> u64 {
+fn find_inst_named(in plan: PlanState, name: u32) -> Option[u64] {
     let link = u32_at(in plan.index.by_name, w(name));
-    if link == 0 { NONE64 } else { w(link) -% 1 }
+    if link == 0 {
+        Option::None
+    } else {
+        Option::Some(w(link) -% 1)
+    }
 }
 
 // `mono_plan_body` over an open session, answering the plan: `bytes` is
@@ -2089,8 +2113,11 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
         result.clone_var_start.push(n32(result.var_name.len()));
         let gen_start = w(u32_at(in mono.fn_gen_start, origin));
         let gen_count = w(u32_at(in mono.fn_gen_count, origin));
-        let ty_start = w(u32_at(in plan.inst_ty_start, inst));
-        let ty_count = w(u32_at(in plan.inst_ty_count, inst));
+        let (ty_start, ty_count) = match inst {
+            Option::Some(inst) =>
+                (w(u32_at(in plan.inst_ty_start, inst)), w(u32_at(in plan.inst_ty_count, inst))),
+            Option::None => (0, 0),
+        };
         // The instance's types follow the origin's generics, but for a `dyn`
         // parameter's, which the instance keeps; one that binds fewer
         // cannot be told apart by name.
@@ -2100,7 +2127,7 @@ pub fn session_mono_plan(inout sess: PactSession, in bytes: Slice[u8]) -> MonoPl
                 dyn_generics = add(dyn_generics, 1);
             }
         }
-        if inst == NONE64 || add(ty_count, dyn_generics) != gen_count {
+        if inst.is_none() || add(ty_count, dyn_generics) != gen_count {
             result.ok = false;
             return result;
         }
@@ -2166,20 +2193,20 @@ test {
             plan.inst_ev_count.push(1);
             plan.inst_evs.push(if i == 2 { 6 } else { 5 });
         }
-        if find_inst(in plan, 7, in types, in evidence) != 20
-            || find_inst(in plan, 9, in types, in evidence) != 21
-            || find_inst_named(in plan, 20) != 0
-            || find_inst_named(in plan, 9) != NONE64
+        if find_inst(in plan, 7, in types, in evidence) != Option::Some(20)
+            || find_inst(in plan, 9, in types, in evidence) != Option::Some(21)
+            || find_inst_named(in plan, 20) != Option::Some(0)
+            || find_inst_named(in plan, 9).is_some()
         {
             return false;
         }
         let _ = evidence.try_set(0, 6);
-        if find_inst(in plan, 7, in types, in evidence) != 22
-            || find_inst(in plan, 9, in types, in evidence) != NONE32
+        if find_inst(in plan, 7, in types, in evidence) != Option::Some(22)
+            || find_inst(in plan, 9, in types, in evidence).is_some()
         {
             return false;
         }
         let _ = types.try_set(0, 4);
-        find_inst(in plan, 7, in types, in evidence) == NONE32
+        find_inst(in plan, 7, in types, in evidence).is_none()
     }
 }

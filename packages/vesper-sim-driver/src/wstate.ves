@@ -52,13 +52,12 @@ use self::umem::{
     ARRIVE_NO_FILL_FRAME,
     ARRIVE_RX_RING_FULL,
     Accounting,
+    CALL_OK,
     ERR_BUDGET,
     ERR_CONSERVATION,
-    ERR_NONE,
     Frame,
     Header,
     LeaseDesc,
-    NO_VALUE,
     Umem,
     View,
     lease_acks,
@@ -179,7 +178,7 @@ const POS_REBIND_PORT: u64 = 2;
 const FLOW_SEED_SALT: u64 = 0x57415250;
 // The packet-kind codes of `sim_warp_burst_packet`, and the peer actions of
 // `warp_peer_on_recv`.
-const PEER_ACTION_NONE: u8 = 0;
+const PEER_ACTION_IDLE: u8 = 0;
 const PEER_ACTION_SEND_ACK: u8 = 1;
 const PEER_ACTION_ARM_DELAY: u8 = 2;
 const PEER_ACTION_DELAY_OVERFLOW: u8 = 3;
@@ -898,7 +897,7 @@ fn admit_with_buffers(
             w.pk_addr.push(0);
             w.pk_port.push(0);
             w.pk_len.push(0);
-            w.pk_flow.push(NO_VALUE);
+            w.pk_flow.push(0);
             w.pk_head.push(ChunkSeq::new[u8]());
         }
         let i = id -% 1;
@@ -1063,7 +1062,7 @@ fn conserve_with_buffers(
                 err.clear();
                 let status = umem_check_conservation(inout u, inout err);
                 let _ = w.nics.insert(k, sink u);
-                if status != ERR_NONE {
+                if status != CALL_OK {
                     fail(
                         inout o,
                         STEP_CONSERVATION,
@@ -1600,13 +1599,13 @@ fn fire_launch_with_buffers(
     let mut parked = false;
     let mut tx_len: u64 = 0;
     let mut pkt: u64 = 0;
-    let mut flow: u64 = NO_VALUE;
+    let mut flow: Option[u64] = Option::None;
     match w.nics.remove(nic) {
         Option::Some(u) => {
             parked = lease_parked(in u, lease);
             tx_len = lease_tx_len(in u, lease);
             pkt = lease_pkt(in u, lease);
-            flow = lease_flow(in u, lease);
+            flow = Option::Some(lease_flow(in u, lease));
             let _ = w.nics.insert(nic, sink u);
         },
         Option::None => (),
@@ -1633,9 +1632,11 @@ fn fire_launch_with_buffers(
     acks.clear();
     let mut peers: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if datagram_acks {
-        for k in 0..arrivals.len() {
-            let arrive = at(in arrivals.as_slice(), k);
-            push_timer(inout o.timers, TIMER_WARP_PEER, flow, pkt, 0, 0, 0, arrive);
+        if let Option::Some(flow) = flow {
+            for k in 0..arrivals.len() {
+                let arrive = at(in arrivals.as_slice(), k);
+                push_timer(inout o.timers, TIMER_WARP_PEER, flow, pkt, 0, 0, 0, arrive);
+            }
         }
         peers.extend(in arrivals.as_slice());
     } else {
@@ -1670,7 +1671,7 @@ fn fire_launch_with_buffers(
             err.clear();
             let status = umem_launch(inout u, lease, in acks.as_slice(), inout err);
             let _ = w.nics.insert(nic, sink u);
-            if status != ERR_NONE {
+            if status != CALL_OK {
                 fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
                 return;
             }
@@ -1728,7 +1729,7 @@ fn fire_peer(
     let every = at(in w.nic_ack_every.as_slice(), nic);
     let delay = at(in w.nic_ack_delay.as_slice(), nic);
     let ranges = at(in w.nic_ack_ranges.as_slice(), nic);
-    let mut action = PEER_ACTION_NONE;
+    let mut action = PEER_ACTION_IDLE;
     let mut generation: u64 = 0;
     let mut arm_at: u64 = 0;
     match w.peers.remove(flow) {
@@ -1845,7 +1846,7 @@ fn fire_lease_with_buffers(
             let status = umem_retire(inout u, lease, inout err, inout done);
             let chunk = lease_chunk(in u, lease);
             let _ = w.nics.insert(nic, sink u);
-            if status != ERR_NONE {
+            if status != CALL_OK {
                 fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
             } else if done {
                 ev_retired(inout o, in name.as_slice(), lease, chunk, timer, now);
@@ -2113,7 +2114,7 @@ fn run_op_with_buffers(
             inout frame,
             inout datagram,
         );
-        if status != ERR_NONE {
+        if status != CALL_OK {
             fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
         } else if !found {
             put_text(inout o.response, in "\"None\"");
@@ -2134,7 +2135,7 @@ fn run_op_with_buffers(
     } else if action == ACT_XDP_VIEW {
         let mut view = View { chunk: 0, generation: 0, offset: 0, len: 0 };
         let status = umem_view(in u, tid, frame_at(in d, first), inout err, inout view);
-        if status != ERR_NONE {
+        if status != CALL_OK {
             fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
         } else {
             put_view(inout o.response, view);
@@ -2157,7 +2158,7 @@ fn run_op_with_buffers(
             inout code,
             inout header,
         );
-        if status != ERR_NONE {
+        if status != CALL_OK {
             fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
         } else if code != 0 {
             put_text(inout o.response, in "{\"Err\":");
@@ -2176,7 +2177,7 @@ fn run_op_with_buffers(
     } else if action == ACT_XDP_RECYCLE {
         let frame = frame_at(in d, first);
         let status = umem_recycle(inout u, tid, frame, inout err);
-        if status != ERR_NONE {
+        if status != CALL_OK {
             fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
         } else {
             ev_task_chunk(inout o, in "recycled", in name.as_slice(), in task, frame.chunk, now);
@@ -2193,7 +2194,7 @@ fn run_op_with_buffers(
         }
         let mut staged = Frame { chunk: 0, offset: 0, len: 0 };
         let status = umem_turn_around(inout u, tid, frame, length, inout err, inout staged);
-        if status != ERR_NONE {
+        if status != CALL_OK {
             fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
         } else {
             let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2281,7 +2282,7 @@ fn run_submit_with_buffers(
     err.clear();
     let mut tx_len: u64 = 0;
     let checked = umem_check_submit(in u, tid, frame, pkt, inout err, inout tx_len);
-    if checked != ERR_NONE {
+    if checked != CALL_OK {
         fail_umem(inout o, checked, in name.as_slice(), in err.as_slice());
         return;
     }
@@ -2295,7 +2296,7 @@ fn run_submit_with_buffers(
     }
     let mut lease: u64 = 0;
     let status = umem_submit(inout u, tid, frame, pkt, edt, pto_at, inout err, inout lease);
-    if status != ERR_NONE {
+    if status != CALL_OK {
         fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
         return;
     }
@@ -2358,7 +2359,7 @@ fn run_park_with_buffers(
     let mut lease: u64 = 0;
     let mut retired: Option[u64] = Option::None;
     let status = umem_park(inout u, tid, desc, inout err, inout lease, inout retired);
-    if status != ERR_NONE {
+    if status != CALL_OK {
         fail_umem(inout o, status, in name.as_slice(), in err.as_slice());
         return;
     }
@@ -2447,7 +2448,7 @@ fn run_on_ack_with_buffers(
         inout largest,
         inout retired,
     );
-    if status != ERR_NONE {
+    if status != CALL_OK {
         fail_umem(inout o, status, in name, in err.as_slice());
         return;
     }
