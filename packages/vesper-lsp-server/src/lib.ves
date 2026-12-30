@@ -66,7 +66,7 @@ use @vesper/lsp-features::{
 };
 use @vesper/lsp-features::benchmark::benchmark_key;
 use @vesper/lsp-features::json::put_string as put_json_string;
-use @vesper/lsp-features::semantic_tokens::{semantic_tokens, semantic_tokens_legend};
+use @vesper/lsp-features::semantic_tokens::{LEGEND, semantic_tokens};
 use @vesper/lsp-proof-run::run_benchmark;
 use @vesper/lsp-proof-run::source::{Lens, premise_title, title};
 use @vesper/lsp-proof-run::source_documents::{
@@ -86,6 +86,7 @@ use @vesper/lsp-proof-run::source_documents::{
     text_by_uri,
 };
 use @vesper/lsp::commands::{
+    SEMANTIC_TOKENS_FULL,
     SESSION_CODE_ACTIONS,
     SESSION_LENS_REFRESH,
     gate_execute_command,
@@ -105,10 +106,12 @@ use @vesper/vsys::module_parse::reads_as_sys_module;
 use self::mirrors::{book_next, mirror_forget, mirror_pack, mirror_ready, mirror_set};
 use self::package_check::{
     PackageChecks,
+    PackageNotice,
     advance,
     close,
     forget_documents,
     package_checks,
+    package_notice,
     route_change,
     route_close,
     wait_millis,
@@ -314,8 +317,8 @@ struct Server {
     // The params last published for each document, as records by URI, which
     // the quick fixes read (quick_fix.ves).
     published: ChunkSeq[u8],
-    // The checks of the packages that hold open documents (package_check.ves).
-    packages: PackageChecks,
+    // A document notification for the live package checker.
+    packages: PackageNotice,
     // The proof ledger's records, which `vesper.proofAudit` commands added
     // (the session's `record`s back to back), and how many there are.
     proof_ledger: ChunkSeq[u8],
@@ -329,39 +332,6 @@ struct Server {
     reply_id: ChunkSeq[u8],
     dynamic_views: SchemaViews,
     client: Client,
-}
-
-// Takes the server apart once its loop has ended.
-fn end(sink s: Server) eff [Ffi[StdProcess]] {
-    let Server {
-        packages,
-        payload: _,
-        r#out: _,
-        error: _,
-        state: _,
-        gate: _,
-        snapshots: _,
-        checked_docs: _,
-        formatting_docs: _,
-        mirrors: _,
-        revisions: _,
-        mirrors_lost: _,
-        hierarchical: _,
-        publication: _,
-        pending_action: _,
-        pending_publish: _,
-        published: _,
-        proof_ledger: _,
-        proof_records: _,
-        last_benchmark: _,
-        benchmark: _,
-        refreshes: _,
-        method: _,
-        reply_id: _,
-        dynamic_views: _,
-        client: _,
-    } = s;
-    close(sink packages);
 }
 
 struct BenchJob {
@@ -818,7 +788,7 @@ fn engine(
     in body: Slice[u8],
     env: Env,
     limits: Plimits,
-) -> Next eff [Ffi[HybridCommands]] {
+) -> Next {
     if s.client.native {
         return session_answer(inout s, in doc, in body, env, limits);
     }
@@ -826,9 +796,7 @@ fn engine(
     answered(inout s, n)
 }
 
-// The Vesper session's answer to a frame that passed the gates: the
-// `initialize` result, and a decline for everything that needs the
-// checked document.
+// The Vesper session's answer to a frame that passed the gates.
 fn session_answer(
     inout s.{
         payload,
@@ -862,19 +830,18 @@ fn session_answer(
             s.packages.enabled = false;
         }
         s.payload.clear();
-        let mut legend = ChunkSeq::new[u8]();
-        semantic_tokens_legend(inout legend);
         if initialize_result(
             in doc,
             in body,
             env.params,
             in SERVER_VERSION.as_bytes(),
-            in legend.as_slice(),
+            in LEGEND.as_bytes(),
             inout s.payload,
         ) {
             return answer_json_result(inout s, limits, in s.payload.as_slice());
         }
     }
+    let tokens = method_is(in s.method.as_slice(), in SEMANTIC_TOKENS_FULL);
     if env.kind == Envelope::Request {
         // The live loop answers these, with the filesystem to read.
         if s.client.chunk != 0
@@ -890,9 +857,10 @@ fn session_answer(
         let docs = if method_is(in s.method.as_slice(), in "textDocument/formatting")
             || method_is(in s.method.as_slice(), in "textDocument/rangeFormatting")
             || method_is(in s.method.as_slice(), in "textDocument/prepareRename")
+            || tokens
         {
-            // Formatting and renaming read the 1 MiB documents and no
-            // recovery record.
+            // Formatting, renaming and semantic tokens read the current 1 MiB
+            // document snapshots, never a recovery mirror from an earlier edit.
             let no_book = ChunkSeq::new[u8]();
             pack_documents(in s.formatting_docs, in no_book.as_slice())
         } else {
@@ -973,7 +941,7 @@ fn put_word(inout dst: ChunkSeq[u8], value: u64) {
 
 // Run the timers that fired and write what they answered. The Vesper
 // session arms none.
-fn tick(inout s.{error, r#out, client.native}: Server) -> Next eff [Ffi[HybridCommands]] {
+fn tick(inout s.{error, r#out, client.native}: Server) -> Next {
     if s.client.native {
         return Next::NextGo;
     }
@@ -982,7 +950,7 @@ fn tick(inout s.{error, r#out, client.native}: Server) -> Next eff [Ffi[HybridCo
 }
 
 // Copy the engine's `n` bytes of frames out and act on how it ended.
-fn answered(inout s.{error, r#out}: Server, n: u64) -> Next eff [Ffi[HybridCommands]] {
+fn answered(inout s.{error, r#out}: Server, n: u64) -> Next {
     if n > 0 {
         let _copied = lsp_engine_take(inout s.r#out, n);
     }
@@ -1001,7 +969,7 @@ fn answered(inout s.{error, r#out}: Server, n: u64) -> Next eff [Ffi[HybridComma
 }
 
 // Append the host's error text to the loop's.
-fn host_error(inout s.{error}: Server) eff [Ffi[HybridCommands]] {
+fn host_error(inout s.{error}: Server) {
     let text = lsp_engine_error_text();
     s.error.extend(in text[0..text.len()]);
 }
@@ -1170,19 +1138,21 @@ fn drop_all(
         formatting_docs,
         mirrors,
         r#out,
-        packages.loose,
-        packages.queue,
-        packages.reported,
-        packages.running,
-        packages.running_root,
-        packages.settled,
-        packages.shown,
-        packages.unparsed,
         payload,
         published,
         revisions,
         snapshots
     }: Server,
+    inout checks.{
+        loose,
+        queue,
+        reported,
+        running,
+        running_root,
+        settled,
+        shown,
+        unparsed
+    }: PackageChecks,
     limits: Plimits,
 ) -> Next eff [Ffi[StdProcess]] {
     s.snapshots = documents();
@@ -1190,7 +1160,7 @@ fn drop_all(
     s.formatting_docs = formatting_documents();
     reset_mirrors(inout s);
     let mut outbox = ChunkSeq::new[u8]();
-    forget_documents(inout s.packages, inout outbox);
+    forget_documents(inout checks, inout outbox);
     match send_outbox(inout s, limits, in outbox.as_slice()) {
         Next::NextGo => {},
         other => return other,
@@ -1482,7 +1452,7 @@ fn frame(
     inout doc: Doc,
     in body: Slice[u8],
     limits: Plimits,
-) -> Next eff [Ffi[HybridCommands]] {
+) -> Next {
     let parsed = parse_step(inout doc, in body, limits);
     let env = parsed.env;
     if !parsed.ok {
@@ -1651,7 +1621,9 @@ fn frame(
                 }
             }
         }
-        if method_is(in s.method.as_slice(), in "textDocument/semanticTokens/full") {
+        // The buffered engine only has syntax. The Vesper session below
+        // can check the open document and return Tier 1 on the same request.
+        if !s.client.native && method_is(in s.method.as_slice(), in SEMANTIC_TOKENS_FULL) {
             let mut doc_uri = ChunkSeq::new[u8]();
             let mut doc_src = ChunkSeq::new[u8]();
             if lookup_text(
@@ -1821,7 +1793,7 @@ pub fn serve(
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[HybridCommands], Ffi[StdProcess]] {
+) -> bool {
     serve_stream(false, in no_views(), in stream, limits, inout r#out, inout error)
 }
 
@@ -1831,7 +1803,7 @@ pub fn serve_native(
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[HybridCommands], Ffi[StdProcess]] {
+) -> bool {
     serve_native_with_views(in no_views(), in stream, limits, inout r#out, inout error)
 }
 
@@ -1841,7 +1813,7 @@ pub fn serve_native_with_views(
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[HybridCommands], Ffi[StdProcess]] {
+) -> bool {
     serve_stream(true, in schema, in stream, limits, inout r#out, inout error)
 }
 
@@ -1852,7 +1824,7 @@ fn serve_stream(
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[HybridCommands], Ffi[StdProcess]] {
+) -> bool {
     let mut s = Server {
         payload: ChunkSeq::new[u8](),
         r#out: ChunkSeq::new(),
@@ -1870,7 +1842,7 @@ fn serve_stream(
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
         published: ChunkSeq::new[u8](),
-        packages: package_checks(),
+        packages: package_notice(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
         last_benchmark: ChunkSeq::new[u8](),
@@ -1908,7 +1880,6 @@ fn serve_stream(
     }
     r#out.extend(in s.r#out[0..s.r#out.len()]);
     error.extend(in s.error[0..s.error.len()]);
-    end(sink s);
     ok
 }
 
@@ -1922,17 +1893,10 @@ copy enum Fill {
 
 // Wait for more client bytes, at most until the engine's next timer.
 fn fill(
-    inout s.{
-        client.native,
-        client.ticked,
-        error,
-        client.chunk,
-        client.input,
-        client.ticks,
-        packages
-    }: Server,
+    inout s.{client.native, client.ticked, error, client.chunk, client.input, client.ticks}: Server,
+    in checks: PackageChecks,
     inout pending: ChunkSeq[u8],
-) -> Fill eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
+) -> Fill eff [Ffi[StdFs], Ffi[StdProcess]] {
     if s.client.ticks && !s.client.ticked {
         s.client.ticked = true;
         return Fill::FillTick;
@@ -1941,7 +1905,7 @@ fn fill(
     let deadline = if s.client.ticks {
         0
     } else if s.client.native {
-        wait_millis(in s.packages)
+        wait_millis(in checks)
     } else {
         lsp_engine_deadline()
     };
@@ -2003,7 +1967,7 @@ fn flush(inout s.{client.native, error, r#out, client.output}: Server) -> bool
 // one as truncated, and the client's later bytes never turn an error into
 // success), so chunking does not change what the client sees.
 pub fn serve_live(client: Client, limits: Plimits, inout error: ChunkSeq[u8]) -> bool
-    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     serve_live_with_views(in no_views(), client, limits, inout error)
 }
 
@@ -2012,7 +1976,7 @@ fn serve_live_with_views(
     client: Client,
     limits: Plimits,
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut s = Server {
         payload: ChunkSeq::new[u8](),
         r#out: ChunkSeq::new(),
@@ -2030,7 +1994,7 @@ fn serve_live_with_views(
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
         published: ChunkSeq::new[u8](),
-        packages: package_checks(),
+        packages: package_notice(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
         last_benchmark: ChunkSeq::new[u8](),
@@ -2042,6 +2006,7 @@ fn serve_live_with_views(
         client,
     };
     s.packages.enabled = client.checks_packages;
+    let mut checks = package_checks();
     let mut pending: ChunkSeq[u8] = ChunkSeq::new();
     let mut start: u64 = 0;
     let mut ended = false;
@@ -2053,9 +2018,9 @@ fn serve_live_with_views(
     framing.max_body_bytes = hard().max_body_bytes;
     loop {
         if s.packages.enabled {
-            s.packages.flags = s.publication;
+            checks.flags = s.publication;
             let mut outbox = ChunkSeq::new[u8]();
-            advance(inout s.packages, in s.snapshots, inout outbox);
+            advance(inout checks, in s.snapshots, inout outbox);
             match send_outbox(inout s, limits, in outbox.as_slice()) {
                 Next::NextGo => {}
                 _ => {
@@ -2085,7 +2050,7 @@ fn serve_live_with_views(
             },
         };
         if partial && !ended {
-            match fill(inout s, inout pending) {
+            match fill(inout s, in checks, inout pending) {
                 Fill::FillMore => {}
                 Fill::FillEnd => ended = true,
                 Fill::FillTick => match tick(inout s) {
@@ -2121,7 +2086,7 @@ fn serve_live_with_views(
         let end = from +% read.len;
         start = start +% cursor.pos;
         if read.len > limits.max_body_bytes {
-            match drop_all(inout s, limits) {
+            match drop_all(inout s, inout checks, limits) {
                 Next::NextGo => {},
                 _ => {
                     ok = false;
@@ -2165,7 +2130,7 @@ fn serve_live_with_views(
             next = finish_benchmark(inout s, limits);
         }
         if !s.packages.noted_uri.is_empty() || !s.packages.closed_uri.is_empty() {
-            let routed = route_packages(inout s, limits);
+            let routed = route_packages(inout s, inout checks, limits);
             match routed {
                 Next::NextGo => {}
                 _ => next = routed,
@@ -2238,40 +2203,33 @@ fn serve_live_with_views(
             }
         }
     }
+    let drained = close(sink checks);
     let _flushed = flush(inout s);
     error.extend(in s.error[0..s.error.len()]);
-    end(sink s);
-    ok
+    ok && drained
 }
 
 // The notification the frame noted, for the package checks. A document a
 // package holds is published by them; any other keeps the one-file answer.
 fn route_packages(
-    inout s.{
-        error,
-        r#out,
-        pending_publish,
-        snapshots,
-        packages.closed_uri,
-        packages.declined,
-        packages.due,
-        packages.loose,
-        packages.noted_params,
-        packages.noted_uri,
-        packages.queue,
-        packages.reported,
-        packages.running,
-        packages.running_input,
-        packages.running_root,
-        packages.settled,
-        packages.shown,
-        packages.unparsed,
-        published
-    }: Server,
+    inout s.{error, r#out, pending_publish, snapshots, packages, published}: Server,
+    inout checks.{
+        declined,
+        due,
+        loose,
+        queue,
+        reported,
+        running,
+        running_input,
+        running_root,
+        settled,
+        shown,
+        unparsed
+    }: PackageChecks,
     limits: Plimits,
 ) -> Next eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut outbox = ChunkSeq::new[u8]();
-    route_close(inout s.packages, in s.snapshots, inout outbox);
+    route_close(inout checks, in s.snapshots, inout s.packages, inout outbox);
     let waits = !s.pending_publish.is_empty();
     if waits {
         s.packages.noted_params.clear();
@@ -2279,7 +2237,14 @@ fn route_packages(
     }
     let parse_failed = ends_with(in s.packages.noted_params.as_slice(), in PARSE_PARAMS_END);
     let passed = ends_with(in s.packages.noted_params.as_slice(), in CHECKED_PARAMS_END);
-    let held = route_change(inout s.packages, in s.snapshots, parse_failed, passed, inout outbox);
+    let held = route_change(
+        inout checks,
+        in s.snapshots,
+        in s.packages,
+        parse_failed,
+        passed,
+        inout outbox,
+    );
     if held {
         s.pending_publish.clear();
     } else if !waits && !s.packages.noted_params.is_empty() {
@@ -2384,7 +2349,7 @@ fn tail_word(in bytes: Slice[u8], k: u64) -> u64 {
 // Task "server": the input is the limits, then the client byte stream. The
 // result is `OUTCOME_OK` or `OUTCOME_ERR`, the frames written and the error
 // text (each a length word, then eight bytes per word).
-pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands], Ffi[StdProcess]] {
+pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
@@ -2400,7 +2365,7 @@ pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands], 
 
 // Task "session": `lsp_server_run` with the Vesper session answering the
 // engine seam.
-pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands], Ffi[StdProcess]] {
+pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
@@ -2417,7 +2382,7 @@ pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands],
 // `vesper lsp`: start the engine, then serve the client on stdin and
 // stdout. The error text when the server stops with an error.
 pub fn serve_stdio(inout error: ChunkSeq[u8]) -> bool
-    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     if lsp_engine_start() != ENGINE_STARTED {
         let text = lsp_engine_error_text();
         error.extend(in text[0..text.len()]);
@@ -2439,12 +2404,12 @@ pub fn serve_stdio(inout error: ChunkSeq[u8]) -> bool
 // client on stdin and stdout, and declines what it cannot answer
 // (see `refused`).
 pub fn serve_stdio_native(inout error: ChunkSeq[u8]) -> bool
-    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     serve_stdio_with_views(in no_views(), inout error)
 }
 
 pub fn serve_stdio_with_views(in schema: SchemaViews, inout error: ChunkSeq[u8]) -> bool
-    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let client = Client {
         input: stdin_handle(),
         output: stdout_handle(),
@@ -2465,7 +2430,7 @@ pub fn lsp_declined() -> Str { DECLINED }
 // engine ticks between reads (`Client`). The result is `OUTCOME_OK` or
 // `OUTCOME_ERR`, then the error text.
 pub fn lsp_server_live(in input: Str) -> ChunkSeq[u64]
-    eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
     let client = Client {
@@ -2500,6 +2465,62 @@ fn client_word(in bytes: Slice[u8], w: u64) -> u64 {
 }
 
 test {
+    // Reuse the transport parser to read the negotiated provider. Its
+    // result is wrapped as params to keep the same document coordinates.
+    fn advertises_chroma(in text: Str, want: bool) -> bool {
+        let mut doc = new_doc();
+        let request = parse_step(inout doc, in text.as_bytes(), default_limits());
+        let mut reply = ChunkSeq::new[u8]();
+        reply.extend(in r#"{"jsonrpc":"2.0","method":"inspect","params":"#.as_bytes());
+        if !request.ok
+            || !initialize_result(
+                in doc,
+                in text.as_bytes(),
+                request.env.params,
+                in SERVER_VERSION.as_bytes(),
+                in LEGEND.as_bytes(),
+                inout reply,
+            )
+        {
+            return false;
+        }
+        reply.push(OBJECT_END);
+        let body = reply.as_slice();
+        let parsed = parse_step(inout doc, in body, default_limits());
+        if !parsed.ok {
+            return false;
+        }
+        let caps = get(in doc, in body, parsed.env.params, in "capabilities");
+        let provider = get(in doc, in body, caps, in "semanticTokensProvider");
+        if !want {
+            return provider == NO_TOKEN;
+        }
+        let full = get(in doc, in body, provider, in "full");
+        let legend = get(in doc, in body, provider, in "legend");
+        let kinds = get(in doc, in body, legend, in "tokenTypes");
+        let flags = get(in doc, in body, legend, in "tokenModifiers");
+        let value = token(in doc, full);
+        kind_is(in doc, full, Kind::Bool)
+            && body[value.start..value.end].eq(in "true".as_bytes())
+            && kind_is(in doc, kinds, Kind::Array)
+            && kind_is(in doc, flags, Kind::Array)
+    }
+
+    fn test_chroma_full_negotiation() -> bool {
+        advertises_chroma(
+            in r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"textDocument":{"semanticTokens":{"requests":{"full":true}}}}}}"#,
+            true,
+        )
+            && advertises_chroma(
+                in r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"capabilities":{"textDocument":{"semanticTokens":{"requests":{"full":{"delta":true}}}}}}}"#,
+                true,
+            )
+            && advertises_chroma(
+                in r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"capabilities":{"textDocument":{"semanticTokens":{"requests":{"range":true,"full":false}}}}}}"#,
+                false,
+            )
+    }
+
     fn matches_preview_reply(in id: Str, in expected: Str) -> bool {
         let mut dst = ChunkSeq::new[u8]();
         let mut limits = default_limits();

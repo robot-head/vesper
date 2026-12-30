@@ -15,9 +15,29 @@ effect Stop {
     fn stop(v: u64) -> Never;
 }
 
+effect Cap {
+    fn cap(v: u64) -> u64;
+}
+
+effect Tally {
+    fn tally(v: u64) -> ();
+}
+
+effect Halt {
+    fn halt(v: u64) -> u64;
+}
+
 effect Search {
     fn found(v: u64) -> bool;
     fn step(v: u64) -> u64;
+}
+
+const LARGEST: u64 = 18446744073709551615;
+const DEPTH_SHORT: u64 = 4;
+
+copy struct Span {
+    at: u64,
+    len: u64,
 }
 
 copy struct Scale {
@@ -376,6 +396,358 @@ fn fails_past_the_abort() -> bool {
     guarded_run(2) == 502 && guarded_run(7) == 109 && guarded_run(100) == 1
 }
 
+fn climb(n: u64) -> u64 eff [Fail[ArithOverflow], Cap] {
+    if n == 0 {
+        Cap::cap(7)
+    } else {
+        climb(n - 1) + 1
+    }
+}
+
+fn walk(n: u64) -> u64 eff [Fail[ArithOverflow], Halt] {
+    if n == 5 {
+        Halt::halt(n)
+    } else {
+        walk(n + 1) + 1
+    }
+}
+
+// A clause's own arithmetic can overflow, which the handler around it catches.
+fn resumed_with_sum(by: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        handle Cap in {
+            climb(3)
+        } with {
+            return r => r,
+            cap(v, resume) => resume(v + by),
+        }
+    } with {
+        return r => r,
+        raise(_, _) => 0,
+    }
+}
+
+fn abandoned_with_sum(by: u64) -> u64 {
+    handle Fail[ArithOverflow] in {
+        handle Halt in {
+            walk(0)
+        } with {
+            return r => r,
+            halt(v, _) => v + by,
+        }
+    } with {
+        return r => r,
+        raise(_, _) => 0,
+    }
+}
+
+fn clauses_that_overflow() -> bool {
+    resumed_with_sum(1) == 11
+        && resumed_with_sum(LARGEST) == 0
+        && abandoned_with_sum(100) == 105
+        && abandoned_with_sum(LARGEST) == 0
+}
+
+// A handler's answer of any type leaves the recursion.
+fn found_struct(limit: u64) -> u64 {
+    let got = handle Halt in {
+        seek_struct(limit)
+    } with {
+        return r => r,
+        halt(v, _) => Span { at: v, len: 7 },
+    };
+    got.at *% 10 +% got.len
+}
+
+fn seek_struct(n: u64) -> Span eff [Halt] {
+    if n == 0 {
+        let _ = Halt::halt(3);
+        Span { at: 0, len: 0 }
+    } else {
+        seek_struct(n -% 1)
+    }
+}
+
+fn seek_option(n: u64) -> Option[u64] eff [Halt] {
+    if n == 0 {
+        Option::Some(Halt::halt(4))
+    } else {
+        seek_option(n -% 1)
+    }
+}
+
+fn found_option(limit: u64) -> u64 {
+    let got = handle Halt in {
+        seek_option(limit)
+    } with {
+        return r => r,
+        halt(_, _) => Option::None,
+    };
+    got.unwrap_or(11)
+}
+
+fn seek_pair(n: u64) -> (u64, u64) eff [Halt] {
+    if n == 0 {
+        let v = Halt::halt(5);
+        (v, 0)
+    } else {
+        seek_pair(n -% 1)
+    }
+}
+
+fn found_pair(limit: u64) -> u64 {
+    let (a, b) = handle Halt in {
+        seek_pair(limit)
+    } with {
+        return r => r,
+        halt(v, _) => (v, 2),
+    };
+    a *% 10 +% b
+}
+
+fn seek_unit(n: u64) -> () eff [Halt] {
+    if n == 0 {
+        let _ = Halt::halt(6);
+    } else {
+        seek_unit(n -% 1)
+    }
+}
+
+fn found_unit(limit: u64) -> u64 {
+    handle Halt in {
+        seek_unit(limit)
+    } with {
+        return r => r,
+        halt(_, _) => (),
+    }
+    9
+}
+
+fn count_to(n: u64) -> u64 eff [Fail[Option[u64]]] {
+    if n == 3 {
+        Fail::raise[Option[u64]](Option::Some(n))
+    } else {
+        count_to(n +% 1)
+    }
+}
+
+fn count_past(n: u64) -> u64 eff [Fail[()]] {
+    if n == 3 {
+        Fail::raise[()](())
+    } else {
+        count_past(n +% 1)
+    }
+}
+
+fn failures_of_any_type() -> bool {
+    let some = handle Fail[Option[u64]] in {
+        count_to(0)
+    } with {
+        return r => r,
+        raise(e, _) => match e {
+            Option::Some(v) => v *% 2,
+            Option::None => 0,
+        },
+    };
+    let unit = handle Fail[()] in {
+        count_past(0)
+    } with {
+        return r => r,
+        raise(_, _) => 8,
+    };
+    some == 6 && unit == 8
+}
+
+fn answers_of_any_type() -> bool {
+    found_struct(DEPTH_SHORT) == 37
+        && found_option(DEPTH_SHORT) == 11
+        && found_pair(DEPTH_SHORT) == 52
+        && found_unit(DEPTH_SHORT) == 9
+}
+
+// A clause performs another effect, from under recursion.
+fn climb_noting(n: u64) -> u64 eff [Cap] {
+    if n == 3 {
+        Cap::cap(n)
+    } else {
+        let a = Cap::cap(n);
+        a +% climb_noting(n +% 1)
+    }
+}
+
+fn halt_noting(n: u64) -> u64 eff [Halt] {
+    if n == 3 {
+        Halt::halt(n)
+    } else {
+        halt_noting(n +% 1)
+    }
+}
+
+fn resumes_noting() -> u64 eff [Tally] {
+    handle Cap in {
+        climb_noting(0)
+    } with {
+        return r => r,
+        cap(v, resume) => {
+            Tally::tally(v);
+            resume(v)
+        },
+    }
+}
+
+fn aborts_noting() -> u64 eff [Tally] {
+    handle Halt in {
+        halt_noting(0)
+    } with {
+        return r => r,
+        halt(v, _) => {
+            Tally::tally(100);
+            v
+        },
+    }
+}
+
+fn clauses_that_perform() -> bool {
+    let resumed = handle Tally state sum = 0u64 in {
+        resumes_noting()
+    } with {
+        return (x, s) => s *% 10 +% x,
+        tally(v, sum, resume) => resume((), sum +% v),
+    };
+    let aborted = handle Tally state sum = 0u64 in {
+        aborts_noting()
+    } with {
+        return (x, s) => s *% 10 +% x,
+        tally(v, sum, resume) => resume((), sum +% v),
+    };
+    resumed == 66 && aborted == 1003
+}
+
+// The clauses of a `Fail` handler write through a handler that keeps state.
+fn tally_down(n: u64) -> () eff [Tally] {
+    if n != 0 {
+        Tally::tally(n);
+        tally_down(n -% 1)
+    }
+}
+
+fn tally_and_fail(n: u64) -> u64 eff [Tally, Fail[u64]] {
+    Tally::tally(n);
+    Fail::raise(n)
+}
+
+fn caught_noting() -> u64 eff [Tally] {
+    tally_down(2);
+    let got = handle Fail[u64] in {
+        tally_and_fail(5)
+    } with {
+        return x => {
+            Tally::tally(7);
+            x
+        },
+        raise(e, _) => {
+            Tally::tally(100);
+            e
+        },
+    };
+    Tally::tally(1000);
+    got
+}
+
+fn nonzero(n: u64) -> u64 eff [Fail[u64]] {
+    if n == 0 { Fail::raise(n) } else { n }
+}
+
+fn returned_noting() -> u64 eff [Tally] {
+    tally_down(2);
+    handle Fail[u64] in {
+        nonzero(4)
+    } with {
+        return x => {
+            Tally::tally(20);
+            x
+        },
+        raise(e, _) => e,
+    }
+}
+
+fn failure_clauses_that_write() -> bool {
+    let caught = handle Tally state sum = 0u64 in {
+        caught_noting()
+    } with {
+        return (x, s) => s *% 10 +% x,
+        tally(v, sum, resume) => resume((), sum +% v),
+    };
+    let returned = handle Tally state sum = 0u64 in {
+        returned_noting()
+    } with {
+        return (x, s) => s *% 10 +% x,
+        tally(v, sum, resume) => resume((), sum +% v),
+    };
+    caught == 11085 && returned == 234
+}
+
+// A clause performs what another clause forwards, written before it.
+fn forwarded_twice() -> u64 eff [Tally] {
+    handle Halt in {
+        forwarded_once()
+    } with {
+        return r => r,
+        halt(v, resume) => {
+            Tally::tally(v);
+            resume(v)
+        },
+    }
+}
+
+fn forwarded_once() -> u64 eff [Halt] {
+    handle Cap in {
+        climb_noting(0)
+    } with {
+        return r => r,
+        cap(v, resume) => {
+            let got = Halt::halt(v);
+            resume(got)
+        },
+    }
+}
+
+fn clauses_that_forward() -> bool {
+    let chained = handle Tally state sum = 0u64 in {
+        forwarded_twice()
+    } with {
+        return (x, s) => s *% 10 +% x,
+        tally(v, sum, resume) => resume((), sum +% v),
+    };
+    chained == 66
+}
+
+fn note_down(n: u64, f: fn(u64) -> () eff [Tally]) -> () eff [Tally] {
+    if n != 0 {
+        f(n);
+        note_down(n -% 1, f)
+    }
+}
+
+// A bound closure that performs an effect, passed to two calls and called.
+fn noting_twice(k: u64) -> u64 eff [Tally] {
+    let note = |v: u64| eff [Tally] Tally::tally(v +% k);
+    note_down(k, note);
+    note_down(k, note);
+    note(100);
+    1
+}
+
+fn closures_passed_twice() -> bool {
+    let tallied = handle Tally state sum = 0u64 in {
+        noting_twice(3)
+    } with {
+        return (x, s) => s *% 10 +% x,
+        tally(v, sum, resume) => resume((), sum +% v),
+    };
+    tallied == 1331
+}
+
 pub fn main() -> u64 eff [Alloc] {
     if !captured_scalar() {
         return 1;
@@ -415,6 +787,27 @@ pub fn main() -> u64 eff [Alloc] {
     }
     if !fails_past_the_abort() {
         return 13;
+    }
+    if !clauses_that_overflow() {
+        return 14;
+    }
+    if !answers_of_any_type() {
+        return 15;
+    }
+    if !failures_of_any_type() {
+        return 16;
+    }
+    if !clauses_that_perform() {
+        return 17;
+    }
+    if !clauses_that_forward() {
+        return 18;
+    }
+    if !failure_clauses_that_write() {
+        return 19;
+    }
+    if !closures_passed_twice() {
+        return 20;
     }
     0
 }

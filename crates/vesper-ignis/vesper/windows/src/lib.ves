@@ -244,6 +244,7 @@ use self::sys::win32::{
     close_handle,
     create_event_w,
     free_library,
+    get_environment_variable_a,
     get_proc_address,
     get_tick_count64,
     load_bytes,
@@ -394,8 +395,16 @@ const DEVICE_CHECK_FEATURE_SUPPORT_SLOT: u64 = 13;
 const FENCE_GET_COMPLETED_VALUE_SLOT: u64 = 8;
 const FENCE_SET_EVENT_SLOT: u64 = 9;
 const FENCE_CPU_SIGNAL_SLOT: u64 = 10;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const D3D12_FENCE_FLAG_NONE: u32 = 0;
 const D3D12_DEVICE_REMOVED_VALUE: u64 = 18446744073709551615;
+
+// D3D12 completes a removed device's fences with this value.
+@allow(adhoc_sentinel_protocol, reason = "the value D3D12 gives a removed device")
+fn removed_device(value: u64) -> bool {
+    value == D3D12_DEVICE_REMOVED_VALUE
+}
+
 const D3D12_FEATURE_OPTIONS12: u32 = 41;
 const D3D12_FEATURE_BINDING_OPTIONS: u32 = 0;
 const DEVICE_BINDING_OPTIONS_BYTES: u32 = 60;
@@ -470,12 +479,15 @@ fn read_pointer(address: u64) -> Option[u64] eff [Ffi[IgnisWin32]] {
 }
 
 // Read only ABI-defined slots on live interfaces returned by D3D12.
-fn vtable_method(object: u64, slot: u64) -> Option[u64] eff [Ffi[IgnisWin32]] {
+fn vtable_method(object: u64, slot: u64) -> Option[usize] eff [Ffi[IgnisWin32]] {
     let table = match read_pointer(object) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    read_pointer(table +% slot *% POINTER_BYTES)
+    match read_pointer(table +% slot *% POINTER_BYTES) {
+        Option::Some(method) => Option::Some(wrapping_usize(method)),
+        Option::None => Option::None,
+    }
 }
 
 // Takes over the COM reference at `word`: dropping the result releases it.
@@ -541,7 +553,7 @@ fn release_listed(sink owned: ChunkSeq[IUnknown]) eff [Ffi[IgnisWin32]] {}
 
 // Gives up the references without releasing them, for objects the GPU may
 // still use.
-fn abandon_listed(inout owned: ChunkSeq[IUnknown]) eff [Ffi[IgnisWin32]] {
+fn abandon_listed(inout owned: ChunkSeq[IUnknown]) {
     loop {
         match owned.pop() {
             Option::Some(object) => abandon_object(sink object),
@@ -597,7 +609,7 @@ fn completed_value(fence: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin
         Option::None => return Result::Err(FenceProbeError::InvalidInterface),
     };
     let value = get_value.call(fence);
-    if value == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(value) {
         return Result::Err(FenceProbeError::DeviceRemoved);
     }
     Result::Ok(value)
@@ -1366,7 +1378,7 @@ fn submit_composition_slot(
     }
     let prepared = prepare_copy_dispatch(queue, list)?;
     let terminal = slot.terminal +% 1;
-    if terminal == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(terminal) {
         return Result::Err(FenceProbeError::InvalidInterface);
     }
     submit_copy(in slot.work, prepared, terminal)?;
@@ -1915,7 +1927,7 @@ pub fn probe_enhanced_barriers() -> Result[bool, FenceProbeError] eff [Ffi[Ignis
 
 /// Opens a Windows D3D12 device and reads back the initial value of a new fence.
 pub fn probe_native_fence(initial: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    if initial == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(initial) {
         return Result::Err(FenceProbeError::InvalidInitialValue);
     }
     let module = match load_library(in D3D12_DLL, SEARCH_SYSTEM32) {
@@ -1940,12 +1952,23 @@ const COMMAND_LIST_DIRECT: i32 = 0;
 const COMMAND_LIST_COMPUTE: i32 = 2;
 const COMMAND_LIST_COPY: i32 = 3;
 const COMMAND_QUEUE_PRIORITY_NORMAL: i32 = 0;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const COMMAND_QUEUE_FLAG_NONE: i32 = 0;
 const DEFAULT_NODE_MASK: u32 = 0;
-// How long one wait for GPU or storage work lasts before it is given up and the
-// objects in use are kept. Long dispatches, big loads and software adapters
-// need tens of seconds; a hung GPU is reset by Windows well before this.
-const QUEUE_COMPLETION_TIMEOUT_MS: u64 = 60000;
+// How long, in milliseconds, one wait for GPU or storage work lasts before it
+// is given up and the objects in use are kept, unless `WAIT_LIMIT_VARIABLE`
+// sets another limit. Long dispatches, big loads and software adapters need
+// tens of seconds; a hung GPU is reset by Windows well before this.
+const DEFAULT_WAIT_LIMIT_MS: u64 = 60000;
+// The environment variable that sets the limit: a count of milliseconds, of at
+// most seven digits.
+const WAIT_LIMIT_VARIABLE: Str = "VESPER_IGNIS_GPU_WAIT_MS";
+// One word holds the value's digits and the closing NUL.
+const WAIT_LIMIT_TEXT_BYTES: u64 = 8;
+const BYTE_VALUES: u64 = 256;
+const ASCII_ZERO: u64 = 48;
+const ASCII_NINE: u64 = 57;
+const DECIMAL_BASE: u64 = 10;
 const CROSS_QUEUE_COPY_PRODUCER: u32 = 1;
 const CROSS_QUEUE_COPY_CONSUMER: u32 = 0;
 const CROSS_QUEUE_POLL_INTERVAL_MS: u32 = 1;
@@ -2001,7 +2024,39 @@ fn queue_fence_method(queue: u64, slot: u64) -> Option[QueueFenceOperation] eff 
     QueueFenceOperation::from_raw(method)
 }
 
+// The limit that the first `length` bytes of `text` spell, lowest byte first, or
+// the default where they are not a whole number above 0. An unset variable has
+// length 0, and a value too long for the word reports the room it needs.
+fn parsed_wait_limit(text: u64, length: u64) -> u64 {
+    if length >= WAIT_LIMIT_TEXT_BYTES {
+        return DEFAULT_WAIT_LIMIT_MS;
+    }
+    let mut rest = text;
+    let mut limit: u64 = 0;
+    for _ in 0..length {
+        let byte = rest % BYTE_VALUES;
+        rest = rest / BYTE_VALUES;
+        if byte < ASCII_ZERO || byte > ASCII_NINE {
+            return DEFAULT_WAIT_LIMIT_MS;
+        }
+        limit = limit *% DECIMAL_BASE +% (byte -% ASCII_ZERO);
+    }
+    if limit == 0 {
+        return DEFAULT_WAIT_LIMIT_MS;
+    }
+    limit
+}
+
+fn wait_limit_ms() -> u64 eff [Ffi[IgnisWin32]] {
+    let name = c_name(WAIT_LIMIT_VARIABLE);
+    let mut text = 0;
+    let size = wrapping_u32(WAIT_LIMIT_TEXT_BYTES);
+    let length = get_environment_variable_a(in name, inout text, size);
+    parsed_wait_limit(text, widen_u64(length))
+}
+
 fn await_probe_fence(fence: u64, value: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let limit = wait_limit_ms();
     let started = get_tick_count64();
     loop {
         match completed_value(fence) {
@@ -2014,7 +2069,7 @@ fn await_probe_fence(fence: u64, value: u64) -> Result[u64, FenceProbeError] eff
                 return Result::Err(FenceProbeError::DeviceRemoved),
             Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
         }
-        if (get_tick_count64() -% started) >= QUEUE_COMPLETION_TIMEOUT_MS {
+        if (get_tick_count64() -% started) >= limit {
             return Result::Err(FenceProbeError::QueueCompletionTimeout);
         }
         sleep(CROSS_QUEUE_POLL_INTERVAL_MS);
@@ -2653,15 +2708,13 @@ fn run_bound_buffer_copy_graph(
                         }
                     }
                 }
-                objects.resources.push(keep_object(
-                    inout objects.owned,
-                    sink create_committed_resource(
-                        device,
-                        HEAP_DEFAULT,
-                        RESOURCE_STATE_COMMON,
-                        in desc,
-                    )?,
-                ));
+                let created_resource = create_committed_resource(
+                    device,
+                    HEAP_DEFAULT,
+                    RESOURCE_STATE_COMMON,
+                    in desc,
+                )?;
+                objects.resources.push(keep_object(inout objects.owned, sink created_resource));
                 continue;
             }
             let (heap, state) = match resource.allocation {
@@ -2684,10 +2737,8 @@ fn run_bound_buffer_copy_graph(
             if let BufferGraphAllocation::BufferGraphUnordered = resource.allocation {
                 desc.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             }
-            let buffer = keep_object(
-                inout objects.owned,
-                sink create_committed_resource(device, heap, state, in desc)?,
-            );
+            let created_resource = create_committed_resource(device, heap, state, in desc)?;
+            let buffer = keep_object(inout objects.owned, sink created_resource);
             objects.resources.push(buffer);
             if let BufferGraphAllocation::BufferGraphUpload(word) = resource.allocation {
                 let _ = transfer_cpu_word(buffer, true, word)?;
@@ -2862,11 +2913,10 @@ fn record_buffer_graph_barriers(
         {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
         }
-        let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
-        let list = keep_object(
-            inout objects.owned,
-            sink create_list(device, allocator, kind, enhanced, false)?,
-        );
+        let created_allocator = create_allocator(device, kind)?;
+        let allocator = keep_object(inout objects.owned, sink created_allocator);
+        let created_list = create_list(device, allocator, kind, enhanced, false)?;
+        let list = keep_object(inout objects.owned, sink created_list);
         let binding = RecordedList { queue: batch.queue, list };
         objects.lists.push(binding);
         let end = batch.first +% batch.count;
@@ -3029,11 +3079,10 @@ fn run_scoped_buffer_graph(
                 Option::Some(queue) => queue.kind,
                 Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
             };
-            let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
-            list = keep_object(
-                inout objects.owned,
-                sink create_list(device, allocator, kind, true, true)?,
-            );
+            let created_allocator = create_allocator(device, kind)?;
+            let allocator = keep_object(inout objects.owned, sink created_allocator);
+            let created_list = create_list(device, allocator, kind, true, true)?;
+            list = keep_object(inout objects.owned, sink created_list);
             let binding = objects.lists.len();
             objects.lists.push(RecordedList { queue: current_queue, list });
             grouped.push(CopyPlanCommand {
@@ -3146,10 +3195,12 @@ fn record_scoped_buffer_graph_barrier(
                 full,
             )?;
             part.sync_after = BARRIER_SYNC_NONE;
-            let fence = keep_object(
-                inout objects.owned,
-                sink create_fence_with_flags(device, 0, FENCE_ALLOW_COMMAND_LIST_BARRIERS)?,
-            );
+            let created_fence = create_fence_with_flags(
+                device,
+                0,
+                FENCE_ALLOW_COMMAND_LIST_BARRIERS,
+            )?;
+            let fence = keep_object(inout objects.owned, sink created_fence);
             open.try_set((open.len() -% 1), OpenBufferGraphSplit { queue: 0, barrier, fence });
             record_graph_fence_barrier(list, in part, fence, true)
         },
@@ -3465,11 +3516,10 @@ fn record_buffer_graph_compute(
         Option::Some(pipeline) => pipeline,
         Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
-    let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
-    let list = keep_object(
-        inout objects.owned,
-        sink create_list(device, allocator, kind, false, false)?,
-    );
+    let created_allocator = create_allocator(device, kind)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
+    let created_list = create_list(device, allocator, kind, false, false)?;
+    let list = keep_object(inout objects.owned, sink created_list);
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let output = objects.resources.try_get(index).unwrap_or(0);
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
@@ -3607,21 +3657,15 @@ fn prepare_render_target_pass(
     };
     let resource = objects.resources.try_get(index).unwrap_or(0);
     view.call(device, resource, in desc, handle);
-    let allocator = keep_object(
-        inout objects.owned,
-        sink create_allocator(device, COMMAND_LIST_DIRECT)?,
-    );
+    let created_allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
     let list = if mesh {
         let iid = mesh_work_graph_list_iid();
-        keep_object(
-            inout objects.owned,
-            sink create_list_with_iid(device, allocator, COMMAND_LIST_DIRECT, in iid)?,
-        )
+        let created_list = create_list_with_iid(device, allocator, COMMAND_LIST_DIRECT, in iid)?;
+        keep_object(inout objects.owned, sink created_list)
     } else {
-        keep_object(
-            inout objects.owned,
-            sink create_list(device, allocator, COMMAND_LIST_DIRECT, false, false)?,
-        )
+        let created_list = create_list(device, allocator, COMMAND_LIST_DIRECT, false, false)?;
+        keep_object(inout objects.owned, sink created_list)
     };
     objects.lists.push(RecordedList { queue, list });
     Result::Ok((list, handle))
@@ -3827,14 +3871,13 @@ fn record_buffer_graph_texture(
         ) => RESOURCE_STATE_COPY_SOURCE,
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
-    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
+    let created_allocator = create_allocator(device, queue.kind)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
     // Copy queues keep textures in COMMON and cannot record layout transitions.
     let transition = !planned && queue.kind != COMMAND_LIST_COPY;
     let enhanced = transition && !objects.force_legacy_barriers && query_enhanced_barriers(device)?;
-    let list = keep_object(
-        inout objects.owned,
-        sink create_list(device, allocator, queue.kind, enhanced, false)?,
-    );
+    let created_list = create_list(device, allocator, queue.kind, enhanced, false)?;
+    let list = keep_object(inout objects.owned, sink created_list);
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let method = match vtable_method(list, LIST_COPY_TEXTURE_REGION_SLOT) {
         Option::Some(pointer) => CopyTextureRegion::from_raw(pointer),
@@ -3924,11 +3967,10 @@ fn record_buffer_graph_pass(
         Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
     let region = buffer_graph_region(in objects.resources.as_slice(), in resources, pass)?;
-    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
-    let list = keep_object(
-        inout objects.owned,
-        sink create_list(device, allocator, queue.kind, false, false)?,
-    );
+    let created_allocator = create_allocator(device, queue.kind)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
+    let created_list = create_list(device, allocator, queue.kind, false, false)?;
+    let list = keep_object(inout objects.owned, sink created_list);
     objects.lists.push(RecordedList { queue: pass.queue, list });
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
     write_buffer_copy_region(list, region)?;
@@ -4268,7 +4310,7 @@ fn await_graph_fence_packet(
         inout dispatcher,
         GRAPH_FENCE_COMPLETION_KEY,
         token,
-        wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS),
+        wrapping_u32(wait_limit_ms()),
     ) {
         Result::Ok(Option::Some(packet)) => {
             let _ = iocp_close_event_watch(sink watch, true);
@@ -4858,6 +4900,13 @@ const HEAP_ALLOW_ONLY_NON_RENDER_TARGET_TEXTURES: u32 = 0x44;
 pub const BUFFER_PLACEMENT_ALIGNMENT: u64 = 65536;
 const SINGLE_RESOURCE_DESCRIPTION: u32 = 1;
 const INVALID_ALLOCATION_BYTES: u64 = 0xffffffffffffffff;
+
+// The size D3D12 answers for a resource it cannot allocate.
+@allow(adhoc_sentinel_protocol, reason = "D3D12's answer for a refused allocation")
+fn refused_allocation(value: u64) -> bool {
+    value == INVALID_ALLOCATION_BYTES
+}
+
 const QUEUE_EXECUTE_LISTS_SLOT: u64 = 10;
 const LIST_CLOSE_SLOT: u64 = 9;
 const LIST_COPY_BUFFER_REGION_SLOT: u64 = 15;
@@ -4869,6 +4918,7 @@ const LIST11_SIGNAL_BARRIER_SLOT: u64 = 87;
 const FENCE_ALLOW_COMMAND_LIST_BARRIERS: u32 = 8;
 const COPY_SPLIT_FENCE_VALUE: u64 = 1;
 const SINGLE_FENCE: u32 = 1;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const BARRIER_SYNC_NONE: u32 = 0;
 const RESOURCE_MAP_SLOT: u64 = 8;
 const RESOURCE_UNMAP_SLOT: u64 = 9;
@@ -4902,6 +4952,7 @@ const BARRIER_LAYOUT_COPY_SOURCE: u32 = 7;
 const BARRIER_LAYOUT_COPY_DEST: u32 = 8;
 const BARRIER_ACCESS_NO_ACCESS: u32 = 0x80000000;
 const RESOURCE_BARRIER_TYPE_TRANSITION: u32 = 0;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const RESOURCE_BARRIER_FLAG_NONE: u32 = 0;
 const RESOURCE_BARRIER_ALL_SUBRESOURCES: u32 = 4294967295;
 const BUFFER_BARRIER_BYTES: u64 = 40;
@@ -4967,7 +5018,7 @@ pub fn queue_submission_order_after(
     for q in 0..widen_u64(queue_count) {
         let first = offset;
         let baseline = submitted.try_get(q).unwrap_or(0);
-        if baseline == D3D12_DEVICE_REMOVED_VALUE {
+        if removed_device(baseline) {
             return Result::Err(QueuePlanError::QueuePlanInvalidBaseline);
         }
         let mut last_signal = baseline;
@@ -4984,16 +5035,13 @@ pub fn queue_submission_order_after(
                     if command.a >= widen_u64(queue_count)
                         || command.a == q
                         || command.b == 0
-                        || command.b == D3D12_DEVICE_REMOVED_VALUE
+                        || removed_device(command.b)
                     {
                         return Result::Err(QueuePlanError::QueuePlanInvalidCommand(offset));
                     }
                 },
                 IGNIS_COMMAND_SIGNAL => {
-                    if command.a != 0
-                        || command.b <= last_signal
-                        || command.b == D3D12_DEVICE_REMOVED_VALUE
-                    {
+                    if command.a != 0 || command.b <= last_signal || removed_device(command.b) {
                         return Result::Err(QueuePlanError::QueuePlanInvalidSignal(offset));
                     }
                     last_signal = command.b;
@@ -5375,7 +5423,7 @@ fn normalize_readback_submission(
     let terminal = match commands.try_get(terminal_index) {
         Option::Some(command) if copy_plan_command(command, IGNIS_COMMAND_SIGNAL, 0, command.b)
             && command.b != 0
-            && command.b != D3D12_DEVICE_REMOVED_VALUE => command.b,
+            && !removed_device(command.b) => command.b,
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
     let mut native = ChunkSeq::new[CopyPlanCommand]();
@@ -6160,7 +6208,7 @@ fn create_storage_placed_texture(device: u64, in desc: BufferDesc) -> Result[u64
         in desc,
     );
     if result == 0
-        || allocation.bytes == INVALID_ALLOCATION_BYTES
+        || refused_allocation(allocation.bytes)
         || allocation.bytes == 0
         || allocation.alignment == 0
     {
@@ -7589,6 +7637,7 @@ const STORAGE_DESTINATION_BUFFER_OPTIONS: u64 = 2;
 const STORAGE_DESTINATION_SUBRESOURCE_RANGE_OPTIONS: u64 = 10;
 const STORAGE_SUBRESOURCE_COUNT_SHIFT: u32 = 32;
 const TEXTURE_COPY_SUBRESOURCE_ALIGNMENT: u64 = 512;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const STORAGE_COMPRESSION_NONE: u8 = 0;
 const STORAGE_STATUS_COUNT: u32 = 1;
 const STORAGE_STATUS_INDEX: u32 = 0;
@@ -7715,7 +7764,8 @@ fn storage_create_status(factory: u64) -> Result[u64, StorageNativeError] eff [F
     Result::Ok(array)
 }
 
-fn storage_method(queue: u64, slot: u64) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+fn storage_method(queue: u64, slot: u64) -> Result[usize, StorageNativeError]
+    eff [Ffi[IgnisWin32]] {
     match vtable_method(queue, slot) {
         Option::Some(method) => Result::Ok(method),
         Option::None => Result::Err(StorageNativeError::InvalidStorageInterface),
@@ -7932,8 +7982,9 @@ fn finish_observed_storage_buffer(
 fn await_storage_pair_first(
     inout dispatcher: IocpDispatcher,
     inout scheduler.{in_flight, ready, ready_head}: SchedulerState,
-) -> Result[(u64, Result[Unit, FenceProbeError]), FenceProbeError] eff [Ffi[PulseSys]] {
-    match iocp_dispatch_poll_next(inout dispatcher, wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS)) {
+) -> Result[(u64, Result[Unit, FenceProbeError]), FenceProbeError]
+    eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    match iocp_dispatch_poll_next(inout dispatcher, wrapping_u32(wait_limit_ms())) {
         Result::Ok(Option::Some(packet)) if packet.key == STORAGE_COMPLETION_KEY => {
             scheduler_enqueue_io(
                 inout scheduler,
@@ -7963,6 +8014,7 @@ fn await_storage_packet(
     inout scheduler.{in_flight, ready, ready_head}: SchedulerState,
     generation: u64,
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let limit = wait_limit_ms();
     let started = get_tick_count64();
     let mut timeout_ms = 0;
     loop {
@@ -7985,10 +8037,10 @@ fn await_storage_packet(
             Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
         }
         let elapsed = get_tick_count64() -% started;
-        if elapsed >= QUEUE_COMPLETION_TIMEOUT_MS {
+        if elapsed >= limit {
             return Result::Err(FenceProbeError::QueueCompletionTimeout);
         }
-        timeout_ms = wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS -% elapsed);
+        timeout_ms = wrapping_u32(limit -% elapsed);
     }
 }
 
@@ -8488,7 +8540,7 @@ fn begin_agility_storage_file_resource(
     in table_fallback: Slice[u8],
 ) -> Result[PendingStorageFileReadback, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if generation == 0
-        || generation == D3D12_DEVICE_REMOVED_VALUE
+        || removed_device(generation)
         || !storage_range_valid(range, range.buffer_bytes)
     {
         return Result::Err(StorageNativeError::InvalidRequestSize);
@@ -9146,9 +9198,7 @@ pub fn reload_resident_storage_buffer(
     generation: u64,
     range: StorageBufferRange,
 ) -> StorageFileReloadOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    if generation == D3D12_DEVICE_REMOVED_VALUE
-        || !storage_range_valid(range, asset.range.buffer_bytes)
-    {
+    if removed_device(generation) || !storage_range_valid(range, asset.range.buffer_bytes) {
         return StorageFileReloadOutcome::StorageFileReloadRejected(
             StorageNativeError::InvalidRequestSize,
             asset,
@@ -9707,7 +9757,7 @@ fn set_storage_heap_indices(list: u64, indices: HeapIndices) -> Result[Unit, Fen
     }
 }
 
-fn compute_method(object: u64, slot: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+fn compute_method(object: u64, slot: u64) -> Result[usize, FenceProbeError] eff [Ffi[IgnisWin32]] {
     match vtable_method(object, slot) {
         Option::Some(method) => Result::Ok(method),
         Option::None => Result::Err(FenceProbeError::InvalidInterface),
@@ -10069,6 +10119,7 @@ const DESCRIPTOR_HEAP_CPU_START_SLOT: u64 = 9;
 const SHADER_VIEW_HEAP_KIND: u32 = 0;
 const SHADER_VISIBLE_HEAP: u32 = 1;
 const RENDER_TARGET_VIEW_HEAP_KIND: u32 = 2;
+@allow(adhoc_sentinel_protocol, reason = "a value the D3D12 interface takes")
 const DESCRIPTOR_HEAP_FLAG_NONE: u32 = 0;
 const RTV_TEXTURE_2D: u32 = 4;
 const RTV_TEXTURE_2D_ARRAY: u32 = 5;
@@ -11111,7 +11162,7 @@ fn storage_pool_consumer_submitted(
 }
 
 fn fail_storage_pool_submit(
-    inout pool: StorageBufferPool,
+    inout pool.{leases, slots}: StorageBufferPool,
     index: u64,
     generation: u64,
     error: StorageNativeError,
@@ -11343,7 +11394,7 @@ fn release_storage_pool_slot(
 /// Abandons a request when its original pool cannot be recovered. The native
 /// event and allocation remain reserved because the request may still signal them.
 pub fn quarantine_storage_pool_readback(sink request: PendingStoragePoolReadback)
-    eff [Ffi[PulseSys]] {
+    eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let PendingStoragePoolReadback {
         port: _,
         slot: _,
@@ -12034,14 +12085,15 @@ fn reserve_texture_descriptors(
         if graph_descriptor_ceiling(index) <= widen_u64(STORAGE_SHADER_DESCRIPTOR_COUNT) {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
         }
-        let fence = keep_object(inout session.fences, sink create_fence(session.device, 0)?);
+        let created_fence = create_fence(session.device, 0)?;
+        let fence = keep_object(inout session.fences, sink created_fence);
         session.pairs.push(DescriptorRetirement { fence, generation: 0 });
     }
     let Option::Some(previous) = session.pairs.try_get(index) else {
         return Result::Err(FenceProbeError::InvalidInterface);
     };
     let generation = previous.generation +% 1;
-    if generation == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(generation) {
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     }
     let iid = fence_iid();
@@ -12160,7 +12212,7 @@ pub fn begin_session_storage_texture_load(
         read_offset: storage_texture_read_offset(binding),
     };
     if generation == 0
-        || generation == D3D12_DEVICE_REMOVED_VALUE
+        || removed_device(generation)
         || !storage_range_valid(range, range.buffer_bytes)
     {
         return Result::Err(StorageNativeError::InvalidRequestSize);
@@ -13133,9 +13185,7 @@ fn probe_storage_words_with_shader(
         Option::Some(range) => range,
         Option::None => return Result::Ok(ChunkSeq::new[u64]()),
     };
-    if ranges.len() == D3D12_DEVICE_REMOVED_VALUE
-        || (parallel && ranges.len() != PARALLEL_STORAGE_REQUESTS)
-    {
+    if removed_device(ranges.len()) || (parallel && ranges.len() != PARALLEL_STORAGE_REQUESTS) {
         return Result::Err(StorageNativeError::InvalidRequestSize);
     }
     let second_range = if parallel {
@@ -13398,7 +13448,7 @@ fn dxc_target(stage: DxcStage) -> Result[u64, DxcError] eff [Ffi[IgnisWin32]] {
     }
 }
 
-fn dxc_method(object: u64, slot: u64) -> Result[u64, DxcError] eff [Ffi[IgnisWin32]] {
+fn dxc_method(object: u64, slot: u64) -> Result[usize, DxcError] eff [Ffi[IgnisWin32]] {
     match vtable_method(object, slot) {
         Option::Some(method) => Result::Ok(method),
         Option::None => Result::Err(DxcError::DxcInvalidInterface),
@@ -13591,6 +13641,7 @@ const SHADER_CACHE_FILE_DESC_BYTES: u64 = 24;
 const SHADER_CACHE_OBJECT_AND_METADATA: u32 = 3;
 const SHADER_CACHE_READ_ONLY_EXISTING: u32 = 9;
 const SINGLE_SHADER_CACHE_FILE: u32 = 1;
+@allow(adhoc_sentinel_protocol, reason = "DXGI's error code")
 const DXGI_ERROR_NOT_FOUND: i32 = -2005270526;
 const DXGI_ERROR_CACHE_CORRUPT: i32 = -2005270477;
 const IUNKNOWN_QUERY_INTERFACE_SLOT: u64 = 0;
@@ -15446,6 +15497,13 @@ const NATIVE_WORK_GRAPH_PROGRAM_KIND: u32 = 5;
 const NATIVE_WORK_GRAPH_INITIALIZE: u32 = 1;
 const NATIVE_WORK_GRAPH_CPU_INPUT: u32 = 0;
 const INVALID_GRAPH_INDEX: u32 = 0xffffffff;
+
+// The index D3D12 answers for a graph it does not hold.
+@allow(adhoc_sentinel_protocol, reason = "D3D12's answer for a graph it lacks")
+fn invalid_graph(index: u32) -> bool {
+    index == INVALID_GRAPH_INDEX
+}
+
 const LIBRARY_SHADER_KIND: u64 = 6;
 const TARGET_SHADER_MODEL: u64 = 0x69;
 const STATE_OBJECT_EXECUTABLE: u32 = 4;
@@ -15817,7 +15875,7 @@ pub linear struct NativeWorkGraph {
     mesh_record_limit: u32,
 }
 
-fn work_graph_method(object: u64, slot: u64) -> Result[u64, ShaderDeliveryError]
+fn work_graph_method(object: u64, slot: u64) -> Result[usize, ShaderDeliveryError]
     eff [Ffi[IgnisWin32]] {
     match vtable_method(object, slot) {
         Option::Some(method) => Result::Ok(method),
@@ -16176,7 +16234,7 @@ fn inspect_graph_in_state(
             Option::Some(record_size),
         ) => {
             let graph = index.call(properties, name);
-            if graph == INVALID_GRAPH_INDEX {
+            if invalid_graph(graph) {
                 return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
             }
             let count = entries.call(properties, graph);
@@ -16422,7 +16480,7 @@ fn apply_mesh_record_limit(
     match (get, set) {
         (Option::Some(get), Option::Some(set)) => {
             let index = get.call(properties, name);
-            if index == INVALID_GRAPH_INDEX {
+            if invalid_graph(index) {
                 return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
             }
             set.call(properties, index, record_limit, MESH_GRAPH_INPUT_LIMIT);
@@ -17762,11 +17820,10 @@ fn record_buffer_graph_raygen(
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     };
     let iid = command_list4_iid();
-    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
-    let list = keep_object(
-        inout objects.owned,
-        sink create_list_with_iid(device, allocator, queue.kind, in iid)?,
-    );
+    let created_allocator = create_allocator(device, queue.kind)?;
+    let allocator = keep_object(inout objects.owned, sink created_allocator);
+    let created_list = create_list_with_iid(device, allocator, queue.kind, in iid)?;
+    let list = keep_object(inout objects.owned, sink created_list);
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let output = objects.resources.try_get(index).unwrap_or(0);
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
@@ -17950,7 +18007,7 @@ fn run_raygen_target(
     if pipeline.quarantined || constants.len() != widen_u64(RAY_CONSTANT_COUNT) {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    if (pipeline.terminal +% 1) == D3D12_DEVICE_REMOVED_VALUE {
+    if removed_device(pipeline.terminal +% 1) {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
     let bytes = widen_u64(width) *% widen_u64(height) *% BUFFER_BYTES;
@@ -19155,7 +19212,7 @@ fn run_mesh_frame(
     };
     if graph.mesh_width != extent.width
         || graph.mesh_height != extent.height
-        || (graph.mesh_terminal +% 1) == D3D12_DEVICE_REMOVED_VALUE
+        || removed_device(graph.mesh_terminal +% 1)
     {
         clear_copy_objects(inout graph.mesh_dispatch);
         graph.mesh_terminal = 0;

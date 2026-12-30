@@ -100,7 +100,11 @@ const S_LEFT: u64 = 0;
 const S_SLOT: u64 = 1;
 const S_SEEN: u64 = 2;
 const S_KIND: u64 = 3;
+// The stack is the caller's buffer, and the recorded calls hold its words.
+@allow(adhoc_sentinel_protocol, reason = "the stored count of a container that a break ends")
 const INDEFINITE: u64 = 18446744073709551615;
+// Every bit set: xor with it complements a word.
+const ALL_BITS: u64 = 18446744073709551615;
 
 // Float widening.
 const F16_SIGN: u64 = 32768;
@@ -115,6 +119,12 @@ const F64_MAN: u64 = 4503599627370495;
 // The f64 exponent bias less the f16 and f32 ones.
 const F16_REBIAS: u64 = 1008;
 const F32_REBIAS: u64 = 896;
+
+// Whether a stack entry's count says a break ends its container.
+@allow(adhoc_sentinel_protocol, reason = "the stored count of a container that a break ends")
+fn ends_at_break(left: u64) -> bool {
+    left == INDEFINITE
+}
 
 // ParseError::Cbor (kind 5): `field` indexes CBOR_FIELDS and `a`
 // CBOR_REASONS of src/port.rs. A malformed item is reported with the
@@ -463,7 +473,7 @@ pub fn decode_at(
         let h = head(in b, p, field);
         if h.major == CborMajor::Other && h.ai == CborAdditional::Indefinite {
             // A break ends an indefinite array, or a map between entries.
-            if depth == 0 || st_get(in st, depth, S_LEFT) != INDEFINITE {
+            if depth == 0 || !ends_at_break(st_get(in st, depth, S_LEFT)) {
                 bad(field);
             }
             let kind = st_get(in st, depth, S_KIND);
@@ -477,7 +487,7 @@ pub fn decode_at(
         if depth != 0 {
             st_set(inout st, depth, S_SEEN, st_get(in st, depth, S_SEEN) +% 1);
             let left = st_get(in st, depth, S_LEFT);
-            if left != INDEFINITE {
+            if !ends_at_break(left) {
                 st_set(inout st, depth, S_LEFT, left -% 1);
             }
         }
@@ -600,12 +610,19 @@ pub fn need_scratch(need: u64) -> Never eff [Fail[AErr]] {
     Fail::raise(AErr { kind: K_NEED_SCRATCH, format: 0, field: 0, a: need, b: 0 })
 }
 
-// The node kind at `i`.
-pub fn kind(in n: Slice[u64], i: u64) -> u64 {
-    match n.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => INDEFINITE,
-    }
+// The node kind at `i`, `None` past the tree.
+pub fn kind(in n: Slice[u64], i: u64) -> Option[u64] {
+    n.try_get(i)
+}
+
+// Whether the node at `i` is of kind `want`.
+pub fn is_kind(in n: Slice[u64], i: u64, want: u64) -> bool {
+    kind(in n, i) == Option::Some(want)
+}
+
+// The word at `i`, 0 past the tree: a string chunk's offset.
+pub fn word(in n: Slice[u64], i: u64) -> u64 {
+    n.try_get(i).unwrap_or(0)
 }
 
 // The node's first argument: an integer, a count, a tag or float bits.
@@ -624,18 +641,18 @@ pub fn skip(in n: Slice[u64], i: u64) -> u64 {
         pending = pending -% 1;
         let k = kind(in n, at);
         let a = arg(in n, at);
-        if k == K_BYTES || k == K_TEXT {
+        if k == Option::Some(K_BYTES) || k == Option::Some(K_TEXT) {
             at = at +% (2 +% (a *% 2));
-        } else if k == K_ARRAY {
+        } else if k == Option::Some(K_ARRAY) {
             pending = pending +% a;
             at = at +% 2;
-        } else if k == K_MAP {
+        } else if k == Option::Some(K_MAP) {
             pending = pending +% (a *% 2);
             at = at +% 2;
-        } else if k == K_TAG {
+        } else if k == Option::Some(K_TAG) {
             pending = pending +% 1;
             at = at +% 2;
-        } else if k == K_BIGNUM {
+        } else if k == Option::Some(K_BIGNUM) {
             at = at +% 4;
         } else {
             at = at +% 2;
@@ -681,7 +698,7 @@ pub fn text_eq_s(
     i: u64,
     in lit: Slice[u8],
 ) -> bool {
-    if kind(in n, i) != K_TEXT || str_len(in n, i) != lit.len() {
+    if !is_kind(in n, i, K_TEXT) || str_len(in n, i) != lit.len() {
         return false;
     }
     let k = arg(in n, i);
@@ -692,7 +709,7 @@ pub fn text_eq_s(
             return true;
         }
         let slot = i +% (2 +% (c *% 2));
-        let off = kind(in n, slot);
+        let off = word(in n, slot);
         let len = arg(in n, slot);
         let mut j = 0;
         loop {
@@ -740,7 +757,7 @@ pub fn str_nodes_eq(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], a: u64, 
             return true;
         }
         let sa = a +% (2 +% (ca *% 2));
-        let oa = kind(in n, sa);
+        let oa = word(in n, sa);
         let la = arg(in n, sa);
         if ja == la {
             ca = ca +% 1;
@@ -748,7 +765,7 @@ pub fn str_nodes_eq(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], a: u64, 
             continue;
         }
         let sc = c +% (2 +% (cc *% 2));
-        let oc = kind(in n, sc);
+        let oc = word(in n, sc);
         let lc = arg(in n, sc);
         if jc == lc {
             cc = cc +% 1;
@@ -777,7 +794,7 @@ pub fn materialize_bytes(
     }
     if k == 1 {
         let slot = node +% 2;
-        let off = kind(in n, slot);
+        let off = word(in n, slot);
         let len = arg(in n, slot);
         if off >= SCRATCH_BIT {
             return BytesSpan { in_scratch: true, off: off -% SCRATCH_BIT, len, base: off };
@@ -799,7 +816,7 @@ pub fn materialize_bytes(
             break;
         }
         let slot = node +% (2 +% (c *% 2));
-        let off = kind(in n, slot);
+        let off = word(in n, slot);
         let len = arg(in n, slot);
         if len > 0 {
             if off >= SCRATCH_BIT {
@@ -846,14 +863,14 @@ pub fn decode_span(
 // Whether node `i` is an integer that fits in `i64`.
 pub fn is_i64(in n: Slice[u64], i: u64) -> bool {
     let k = kind(in n, i);
-    (k == K_UINT || k == K_NINT) && arg(in n, i) <= I64_MAX
+    (k == Option::Some(K_UINT) || k == Option::Some(K_NINT)) && arg(in n, i) <= I64_MAX
 }
 
 // Two's complement `i64` bits of integer node `i` (caller checked `is_i64`).
 pub fn i64_bits(in n: Slice[u64], i: u64) -> u64 {
     let a = arg(in n, i);
-    if kind(in n, i) == K_NINT {
-        a ^ INDEFINITE
+    if is_kind(in n, i, K_NINT) {
+        a ^ ALL_BITS
     } else {
         a
     }
@@ -875,7 +892,7 @@ pub fn put_str(in n: Slice[u64], i: u64, inout w: Slice[u64]) {
             return;
         }
         let slot = i +% (2 +% (c *% 2));
-        put(inout w, kind(in n, slot));
+        put(inout w, word(in n, slot));
         put(inout w, arg(in n, slot));
         c = c +% 1;
     }

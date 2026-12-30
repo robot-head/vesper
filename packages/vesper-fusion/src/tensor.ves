@@ -18,6 +18,7 @@ const OP_SHAPE_LEN: u64 = 3;
 
 // `tensor_lengths` node encoding (6 words per node) and constructor codes.
 const T_NODE_STRIDE: u64 = 6;
+@allow(adhoc_sentinel_protocol, reason = "the length and size word that node records use for none")
 const T_NONE: u64 = 18446744073709551615;
 
 const T_HEAD_MAT: u64 = 0;
@@ -214,24 +215,19 @@ fn kid_len(
     id: u64,
     inout err_code: u64,
     inout err_node: u64,
-) -> u64 {
-    if i >= kl {
-        err_code = LEN_ERR_EXTRACTION;
-        err_node = id;
-        return T_NONE;
+) -> Option[u64] {
+    if i < kl {
+        let child: u64 = word_u64(in kids, ks +% i);
+        if child < lens.len() {
+            let v: u64 = lens.try_get(child).unwrap_or(T_NONE);
+            if v != T_NONE {
+                return Option::Some(v);
+            }
+        }
     }
-    let child: u64 = word_u64(in kids, ks +% i);
-    if child >= lens.len() {
-        err_code = LEN_ERR_EXTRACTION;
-        err_node = id;
-        return T_NONE;
-    }
-    let v: u64 = lens.try_get(child).unwrap_or(T_NONE);
-    if v == T_NONE {
-        err_code = LEN_ERR_EXTRACTION;
-        err_node = id;
-    }
-    v
+    err_code = LEN_ERR_EXTRACTION;
+    err_node = id;
+    Option::None
 }
 
 fn matrix_dims(
@@ -243,33 +239,33 @@ fn matrix_dims(
     n_nodes: u64,
     inout err_code: u64,
     inout err_node: u64,
-) -> (u64, u64) {
+) -> Option[(u64, u64)] {
     if i >= kl {
         err_code = LEN_ERR_EXTRACTION;
         err_node = 0;
-        return (T_NONE, T_NONE);
+        return Option::None;
     }
     let m: u64 = word_u64(in kids, ks +% i);
     if m >= n_nodes || tnode_field(in nodes, m, 0) == 0 {
         err_code = LEN_ERR_EXTRACTION;
         err_node = m;
-        return (T_NONE, T_NONE);
+        return Option::None;
     }
     let head: u64 = tnode_field(in nodes, m, 1);
     let m_kl: u64 = tnode_field(in nodes, m, 3);
     if (head != T_HEAD_MAT && head != T_HEAD_DEQ && head != T_HEAD_Q_VIEW) || m_kl != 1 {
         err_code = LEN_ERR_EXTRACTION;
         err_node = m;
-        return (T_NONE, T_NONE);
+        return Option::None;
     }
     let rows: u64 = tnode_field(in nodes, m, 4);
     let cols: u64 = tnode_field(in nodes, m, 5);
     if rows == T_NONE || cols == T_NONE {
         err_code = LEN_ERR_EXTRACTION;
         err_node = m;
-        return (T_NONE, T_NONE);
+        return Option::None;
     }
-    (rows, cols)
+    Option::Some((rows, cols))
 }
 
 // Validates the grammar and computes the length of every `T`/`E` node
@@ -299,7 +295,7 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
             }
             out_len = decl_a;
         } else if head == T_HEAD_MAT_VEC || head == T_HEAD_DOT {
-            let (r, c) = matrix_dims(
+            let dims = matrix_dims(
                 in nodes,
                 in kids,
                 ks,
@@ -309,10 +305,11 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
-            let x_len: u64 = kid_len(
+            let (r, c) = match dims {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
+            let x_len_found = kid_len(
                 in nodes,
                 in kids,
                 in lens.as_slice(),
@@ -323,15 +320,16 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
+            let x_len = match x_len_found {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
             if x_len != c {
                 return len_err(LEN_ERR_SHAPE, id);
             }
             out_len = r;
         } else if head == T_HEAD_RMS_MAT_VEC {
-            let (r, c) = matrix_dims(
+            let dims = matrix_dims(
                 in nodes,
                 in kids,
                 ks,
@@ -341,10 +339,11 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
-            let x_len: u64 = kid_len(
+            let (r, c) = match dims {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
+            let x_len_found = kid_len(
                 in nodes,
                 in kids,
                 in lens.as_slice(),
@@ -355,10 +354,11 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
-            let w_len: u64 = kid_len(
+            let x_len = match x_len_found {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
+            let w_len_found = kid_len(
                 in nodes,
                 in kids,
                 in lens.as_slice(),
@@ -369,9 +369,10 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
+            let w_len = match w_len_found {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
             if x_len != w_len || x_len != c {
                 return len_err(LEN_ERR_SHAPE, id);
             }
@@ -382,7 +383,7 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
             || head == T_HEAD_E_ADD
             || head == T_HEAD_E_MUL
         {
-            let a_len: u64 = kid_len(
+            let a_len_found = kid_len(
                 in nodes,
                 in kids,
                 in lens.as_slice(),
@@ -393,10 +394,11 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
-            let b_len: u64 = kid_len(
+            let a_len = match a_len_found {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
+            let b_len_found = kid_len(
                 in nodes,
                 in kids,
                 in lens.as_slice(),
@@ -407,9 +409,10 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
+            let b_len = match b_len_found {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
             if a_len != b_len {
                 return len_err(LEN_ERR_SHAPE, id);
             }
@@ -419,7 +422,7 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
             || head == T_HEAD_E_ACT
             || head == T_HEAD_E_SCALE
         {
-            let x_len: u64 = kid_len(
+            let x_len_found = kid_len(
                 in nodes,
                 in kids,
                 in lens.as_slice(),
@@ -430,12 +433,13 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
+            let x_len = match x_len_found {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
             out_len = x_len;
         } else if head == T_HEAD_FUSE || head == T_HEAD_LANE {
-            let x_len: u64 = kid_len(
+            let x_len_found = kid_len(
                 in nodes,
                 in kids,
                 in lens.as_slice(),
@@ -446,9 +450,10 @@ pub fn tensor_lengths(in nodes: Slice[u64], in kids: Slice[u64], root: u64) -> C
                 inout err_code,
                 inout err_node,
             );
-            if err_code != LEN_OK {
-                return len_err(err_code, err_node);
-            }
+            let x_len = match x_len_found {
+                Option::Some(found) => found,
+                Option::None => return len_err(err_code, err_node),
+            };
             out_len = x_len;
         } else {
             return len_err(LEN_ERR_UNKNOWN, id);

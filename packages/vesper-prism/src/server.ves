@@ -259,6 +259,9 @@ copy struct Body {
     phase: BodyPhase,
     // The last call wrote something, so there may be more to ask for.
     fed: bool,
+    // Whether an HTTP/1.1 body goes in chunks. For an HTTP/1.0 client it goes
+    // as it is, and the close of the connection ends it.
+    chunked: bool,
 }
 
 // When a handler called in the turn that began at `now` is out of time.
@@ -721,6 +724,15 @@ fn server_bodies[S, e: eff](
     server_restore(inout server);
 }
 
+// A part of a streamed body, in a chunk of its own when the body is chunked.
+fn push_part(inout r#out: ChunkSeq[u8], in part: Slice[u8], chunked: bool) {
+    if chunked {
+        push_chunk(inout r#out, in part);
+    } else {
+        r#out.extend(in part);
+    }
+}
+
 // One chunk of an HTTP/1.1 body (RFC 9112 section 7.1). Nothing for no bytes,
 // which would end the body.
 fn push_chunk(inout r#out: ChunkSeq[u8], in chunk: Slice[u8]) {
@@ -780,11 +792,13 @@ fn h1_body[S, e: eff](
                     body.phase = BodyPhase::PhaseDraining;
                 },
                 BodyEnd::BodyKept => {
-                    push_chunk(inout client.socket.outbound, in chunk.as_slice());
+                    push_part(inout client.socket.outbound, in chunk.as_slice(), body.chunked);
                 },
                 BodyEnd::BodyFinished => {
-                    push_chunk(inout client.socket.outbound, in chunk.as_slice());
-                    client.socket.outbound.extend(in LAST_CHUNK.as_bytes());
+                    push_part(inout client.socket.outbound, in chunk.as_slice(), body.chunked);
+                    if body.chunked {
+                        client.socket.outbound.extend(in LAST_CHUNK.as_bytes());
+                    }
                     body.phase = BodyPhase::PhaseDraining;
                 },
             }
@@ -1268,7 +1282,7 @@ fn h2_stream[S, e: eff](
         Parsing::ParsedWell(parsed) => {
             let head = parsed.request.head.is_head;
             let id = request_id(client, widen_u64(stream));
-            let responder = responder_new(id, peer, expiry(config, now));
+            let responder = responder_new(id, Option::Some(peer), expiry(config, now));
             let sent = handler(inout state, in parsed, sink responder);
             let (_, response, upgrade, kind) = response_sent_take(sink sent);
             let streamed = kind == SentKind::SentStreamed;
@@ -1295,7 +1309,9 @@ fn h2_stream[S, e: eff](
                 } else {
                     BodyPhase::PhaseDropped
                 };
-                return Option::Some(Body { request: id, stream, phase, fed: false });
+                return Option::Some(
+                    Body { request: id, stream, phase, fed: false, chunked: false },
+                );
             } else if !h2_reply(inout h2, stream, in response, head, config.connection.response) {
                 h2_refuse(inout h2, stream, INTERNAL_ERROR);
             } else if response.close {
@@ -1551,7 +1567,8 @@ fn request_answer[S, e: eff](
     match parsed_request(sink request, config.target) {
         Parsing::ParsedWell(parsed) => {
             let head = parsed.request.head.is_head;
-            let responder = responder_new(id, client.fd, expiry(config, now));
+            let chunked = !parsed.request.head.http10;
+            let responder = responder_new(id, Option::Some(client.fd), expiry(config, now));
             let sent = handler(inout state, in parsed, sink responder);
             let (answered, response, upgrade, kind) = response_sent_take(sink sent);
             if kind == SentKind::SentAborted {
@@ -1571,7 +1588,7 @@ fn request_answer[S, e: eff](
             }
             if kind == SentKind::SentStreamed {
                 if takes.bodies {
-                    client_stream(inout client, answered, in response, head);
+                    client_stream(inout client, answered, in response, head, chunked);
                 } else {
                     client_fail(inout client, id, NOT_IMPLEMENTED);
                 }
@@ -1596,11 +1613,13 @@ fn client_stream(
         http.core,
         http.limits.response,
         http.ready,
+        http.unchunked,
         http.wire
     }: Client,
     id: RequestId,
     in response: Response,
     head: bool,
+    chunked: bool,
 ) {
     let refused = connection_submit_head(inout client.http, id, in response).is_some();
     if refused {
@@ -1611,7 +1630,7 @@ fn client_stream(
     } else {
         BodyPhase::PhaseOpen
     };
-    client.bodies.push(Body { request: id, stream: 0, phase, fed: false });
+    client.bodies.push(Body { request: id, stream: 0, phase, fed: false, chunked });
 }
 
 // The status that answers a target that does not decode.
@@ -1679,6 +1698,7 @@ fn client_fail(
         http.core,
         http.limits.response,
         http.ready,
+        http.unchunked,
         http.wire
     }: Client,
     id: RequestId,

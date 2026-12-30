@@ -246,6 +246,7 @@ use self::{
     ALIAS_PLAIN,
     ARRAY_LITERAL,
     ARRAY_REPEAT,
+    ARRAY_REPEAT_NAMED,
     ARRAY_TYPE,
     ASSOC_EQ_TYPE_NAME,
     AdtNode,
@@ -354,6 +355,7 @@ use self::{
     pat_at,
     set_generic_default_effects,
     set_generic_default_type,
+    stmt_at,
     type_at,
     type_name,
 };
@@ -3196,6 +3198,7 @@ const SYNTAX_DIAG: u8 = 2;
 const DUPLICATE_DISCRIMINANT_DIAG: u8 = 226;
 // E0228: a closed enum discriminant its representation type cannot hold.
 const DISCRIMINANT_RANGE_DIAG: u8 = 228;
+const ASSOCIATED_AXIS_MESSAGE: Str = "an associated type declares a usage bound: `copy`, `affine` or `linear`";
 
 // §43.1 gives the attribute and the row entry the same contract. Keep
 // explicit instances, labels and the row tail, and never add a second
@@ -7184,6 +7187,20 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
                 if at_word(in l, 0, w_mod()) {
                     bump(inout l);
                 }
+                // The front end reads a bound on another axis for `migrate`.
+                // Nothing checks one on an associated type, so it is refused.
+                if node_ahead(in l, NodeKind::GenericModeAxis) {
+                    let start = cur_start(in l);
+                    bump(inout l);
+                    diag_push_limit(
+                        inout l.p.d,
+                        SYNTAX_DIAG,
+                        start,
+                        l.last,
+                        in ASSOCIATED_AXIS_MESSAGE.as_bytes(),
+                        max_diagnostics(),
+                    );
+                }
                 let md = mode(inout l);
                 if md == 3 { 2 } else { md }
             } else {
@@ -9714,13 +9731,20 @@ fn array_literal(inout l: L, start: u64) -> u32 {
         }
         let value = dexpr(inout l);
         if l.stk.len() == m && eat(inout l, k_semi()) {
+            if at_path_root(in l) || at(in l, k_lower()) || at(in l, k_upper()) {
+                let (count, _) = qualified_path(inout l);
+                expect(inout l, k_r_bracket());
+                let end = l.last;
+                return splat(inout l, value, 1, ARRAY_REPEAT_NAMED, count, start, end);
+            }
             let mut n = array_length(inout l);
             expect(inout l, k_r_bracket());
-            if saturating_mul_u64(expr_leaves(in l.ast, value), n) > max_array_length() {
+            let leaves = array_leaves(in l.ast, value, max_array_length());
+            if saturating_mul_u64(leaves, n) > max_array_length() {
                 n = 0;
             }
             let end = l.last;
-            return splat(inout l, value, n, start, end);
+            return splat(inout l, value, n, ARRAY_REPEAT, none(), start, end);
         }
         push(inout l, value);
         if !eat(inout l, k_comma()) {
@@ -9733,18 +9757,50 @@ fn array_literal(inout l: L, start: u64) -> u32 {
     mk(inout l, EX_TUPLE, start, end, values, ARRAY_LITERAL, none())
 }
 
-fn expr_leaves(in a: Ast, e: u32) -> u64 {
+// The scalar elements `e` gives an array: those of each element of a tuple or
+// array literal, and 1 for anything else. A `[x; n]` of an `x` with an effect
+// is a block that binds `x` once and writes its name `n` times. Counting
+// stops past `limit`, so it takes time by the limit, not by the elements.
+pub fn array_leaves(in a: Ast, e: u32, limit: u64) -> u64 {
     let n = expr_at(in a, e);
-    if n.kind == 3 {
+    if n.kind == EX_TUPLE {
         let mut sum: u64 = 0;
         for i in 0..list_len(in a, n.a) {
-            sum = saturating_add_u64(sum, expr_leaves(in a, list_at(in a, n.a, i)));
+            sum = saturating_add_u64(sum, array_leaves(in a, list_at(in a, n.a, i), limit));
+            if sum > limit {
+                break;
+            }
         }
         if sum == 0 { 1 } else { sum }
-    } else if n.kind == 5 && n.b != none() {
-        expr_leaves(in a, n.b)
+    } else if n.kind == EX_BLOCK && n.b != none() {
+        let value = repeated_value(in a, n);
+        if value == none() {
+            array_leaves(in a, n.b, limit)
+        } else {
+            let copies = list_len(in a, expr_at(in a, n.b).a);
+            saturating_mul_u64(array_leaves(in a, value, limit), copies)
+        }
     } else {
         1
+    }
+}
+
+// The `x` that the block `block` repeats, or none when it is not a `[x; n]`.
+pub fn repeated_value(in a: Ast, block: ExprNode) -> u32 {
+    let tail = expr_at(in a, block.b);
+    if tail.kind != EX_TUPLE
+        || (tail.b != ARRAY_REPEAT && tail.b != ARRAY_REPEAT_NAMED)
+        || list_len(in a, block.a) != 1
+        || list_len(in a, tail.a) == 0
+    {
+        return none();
+    }
+    let binding = stmt_at(in a, list_at(in a, block.a, 0));
+    let first = expr_at(in a, list_at(in a, tail.a, 0));
+    if first.kind == EX_NAME && pat_at(in a, binding.pat).a == first.a {
+        binding.value
+    } else {
+        none()
     }
 }
 
@@ -9770,15 +9826,17 @@ fn pure_operand(in a: Ast, e: u32) -> bool {
     }
 }
 
-// `[value; n]` as the `n`-tuple of `value` (`splat`).
-fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
+// `[value; n]` as the `n`-tuple of `value` (`splat`). `marker` is
+// `ARRAY_REPEAT`, or `ARRAY_REPEAT_NAMED` with `n` 1 and the length's name in
+// `count`.
+fn splat(inout l: L, value: u32, n: u64, marker: u32, count: u32, start: u64, end: u64) -> u32 {
     if pure_operand(in l.ast, value) {
         let m = mark(in l);
         for i in 0..n {
             push(inout l, value);
         }
         let values = list_from(inout l, m);
-        return mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
+        return mk(inout l, EX_TUPLE, start, end, values, marker, count);
     }
     let vs = espan_start(in l, value);
     let ve = espan_end(in l, value);
@@ -9795,7 +9853,7 @@ fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
         push(inout l, name);
     }
     let values = list_from(inout l, m);
-    let tail = mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
+    let tail = mk(inout l, EX_TUPLE, start, end, values, marker, count);
     mk(inout l, 5, start, end, stmts, tail, none())
 }
 
@@ -11583,6 +11641,7 @@ fn run(inout l: L) {
         if l.constant_lowering == ConstantLowering::Standalone {
             lower_const_uses(inout l);
             expand_constant_array_types(inout l);
+            expand_constant_repeats(inout l);
         }
         // As in Rust (`parser.rs`): aliases expand unless the parse halted, even
         // after a syntax error.
@@ -11837,6 +11896,126 @@ fn surface_macro_call(inout l: L, start: u64) -> u32 {
     let end = l.last;
     let values = list_from(inout l, m);
     mk(inout l, 3, start, end, values, none(), none())
+}
+
+// The `[x; N]` literals of a standalone module (`ARRAY_REPEAT_NAMED`) whose
+// `N` is a constant the module declares: each becomes the tuple of its
+// element, as the package renamer writes it. One left marked is refused by
+// `check` (E0221).
+fn expand_constant_repeats(inout l: L) {
+    if l.ast.constants.is_empty() {
+        return;
+    }
+    let mut lit_of = ChunkSeq::new[u32]();
+    lit_of.resize(l.ast.names.len(), none());
+    for i in 0..l.ast.constants.len() {
+        let declaration = constant_at(in l, i);
+        lit_of.try_set(w(declaration.name), declaration.literal);
+    }
+    // The constant that sized each repeat, by expression id.
+    let mut sized = ChunkSeq::new[u32]();
+    sized.resize(l.ast.exprs.len(), none());
+    let mut remaining = ARRAY_EXPANSION_LIMIT;
+    // An inner literal has a smaller id than the one that holds it.
+    for id in 0..l.ast.exprs.len() {
+        let mut node = ex(in l, n32(id));
+        if node.kind != EX_TUPLE || node.b != ARRAY_REPEAT_NAMED {
+            refuse_oversized_repeat(inout l, node, n32(id), in sized.as_slice());
+            continue;
+        }
+        sized.try_set(id, node.c);
+        let literal = match lit_of.try_get(w(node.c)) {
+            Option::Some(found) => found,
+            Option::None => none(),
+        };
+        if literal == none() {
+            continue;
+        }
+        let value = lit_at(in l.ast, literal);
+        if value.kind != LIT_INT || value.neg || value.hi != 0 {
+            continue;
+        }
+        let length = value.bits;
+        let element = list_at(in l.ast, node.a, 0);
+        let leaves = array_leaves(in l.ast, element, max_array_length());
+        let elements = saturating_mul_u64(leaves, length);
+        if length > max_array_length() || elements > max_array_length() || length > remaining {
+            continue;
+        }
+        remaining = remaining -% length;
+        let m = mark(in l);
+        for _ in 0..length {
+            push(inout l, element);
+        }
+        node.a = list_from(inout l, m);
+        node.b = ARRAY_REPEAT;
+        node.c = none();
+        l.ast.exprs.set(idx_from_raw[ExprNode](n32(id)), node);
+    }
+}
+
+// A `[x; n]` whose `x` holds constant-length repeats was sized before they
+// were: past the element limit it goes back to one copy, marked as the repeat
+// of an unusable length, which the checker reports (E0221).
+fn refuse_oversized_repeat(inout l: L, node: ExprNode, id: u32, in sized: Slice[u32]) {
+    let repeat = if node.kind == EX_TUPLE && node.b == ARRAY_REPEAT {
+        id
+    } else if node.kind == EX_BLOCK && node.b != none() {
+        if repeated_value(in l.ast, node) == none() {
+            return;
+        }
+        node.b
+    } else {
+        return;
+    };
+    if array_leaves(in l.ast, id, max_array_length()) <= max_array_length() {
+        return;
+    }
+    let length = inner_length(in l, id, in sized);
+    if length == none() {
+        return;
+    }
+    let mut copies = ex(in l, repeat);
+    let m = mark(in l);
+    push(inout l, list_at(in l.ast, copies.a, 0));
+    copies.a = list_from(inout l, m);
+    copies.b = ARRAY_REPEAT_NAMED;
+    copies.c = length;
+    l.ast.exprs.set(idx_from_raw[ExprNode](repeat), copies);
+}
+
+// The constant that sizes the outermost sized repeat at or inside `e`, or
+// none.
+fn inner_length(in l: L, e: u32, in sized: Slice[u32]) -> u32 {
+    let n = ex(in l, e);
+    let own = sized.try_get(w(e)).unwrap_or(none());
+    if own != none() {
+        own
+    } else if n.kind == EX_TUPLE && n.b == ARRAY_REPEAT && list_len(in l.ast, n.a) != 0 {
+        // Every copy is the same element.
+        inner_length(in l, list_at(in l.ast, n.a, 0), in sized)
+    } else if n.kind == EX_TUPLE {
+        let mut found = none();
+        for i in 0..list_len(in l.ast, n.a) {
+            found = inner_length(in l, list_at(in l.ast, n.a, i), in sized);
+            if found != none() {
+                break;
+            }
+        }
+        found
+    } else if n.kind == EX_BLOCK && n.b != none() {
+        let tail = sized.try_get(w(n.b)).unwrap_or(none());
+        let value = repeated_value(in l.ast, n);
+        if tail != none() {
+            tail
+        } else if value != none() {
+            inner_length(in l, value, in sized)
+        } else {
+            inner_length(in l, n.b, in sized)
+        }
+    } else {
+        none()
+    }
 }
 
 // The unexpanded array types (`unexpanded_array`) of a standalone module whose

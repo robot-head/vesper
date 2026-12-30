@@ -1,0 +1,80 @@
+// A request uses one open snapshot for checking, decoration and UTF-16
+// projection. Syntax errors, a declined checker or exhaustion of the Lens
+// analysis budget leave a useful Tier 0 result.
+use @vesper/ast::lower::lower_source;
+use @vesper/check-lower-input::editor_chroma_facts;
+use @vesper/editor-guard::lexical_trip;
+use @vesper/forge-engine::chroma::checked_sugar_chroma;
+use @vesper/lsp-features::semantic_tokens::{
+    card_analysis_source,
+    semantic_tokens,
+    semantic_tokens_with_facts,
+};
+use @vesper/serde::Doc;
+use self::answer::{
+    Answer,
+    analysis_unavailable_status,
+    document_uri,
+    find_document,
+    invalid_params,
+};
+use self::publish::{checked_for_chroma, lens_large_bound_bytes, lens_limits};
+
+fn checked_facts(in source: Str) -> Option[ChunkSeq[u8]] {
+    if !checked_for_chroma(in source) {
+        if source.len() > lens_large_bound_bytes() || lexical_trip(in source, lens_limits()) != 0 {
+            return Option::None;
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in source.as_bytes());
+        return checked_sugar_chroma(in bytes, lens_limits());
+    }
+    let ast = lower_source(in source).ast;
+    let mut code: u64 = 0;
+    editor_chroma_facts(in source, in ast, inout code)
+}
+
+fn checked_tokens(in source: Str) -> Option[ChunkSeq[u8]] {
+    let facts = match card_analysis_source(in source.as_bytes()) {
+        Option::Some(card) => {
+            let text = String::from_utf8(in card.as_slice())?;
+            checked_facts(in text.as_str())?
+        },
+        Option::None => checked_facts(in source)?,
+    };
+    semantic_tokens_with_facts(in source, in facts.as_slice())
+}
+
+pub fn semantic_tokens_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8],
+) -> u64 {
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    let bytes = docs[found.text_at..(found.text_at +% found.text_len)];
+    let Option::Some(source) = String::from_utf8(in bytes) else {
+        return invalid_params(inout result, in "document is not UTF-8".as_bytes());
+    };
+    let answer = match checked_tokens(in source.as_str()) {
+        Option::Some(tokens) => tokens,
+        Option::None => match semantic_tokens(in source.as_str()) {
+            Option::Some(tokens) => tokens,
+            Option::None =>
+                return analysis_unavailable_status(
+                    inout result,
+                    in "document exceeds the highlighting budget".as_bytes(),
+                ),
+        },
+    };
+    result = answer;
+    Answer::AnsResult
+}

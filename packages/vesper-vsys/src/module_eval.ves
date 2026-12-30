@@ -4,7 +4,7 @@
 // declaration that needs itself is refused.
 use self::module_error::{ModuleError, SysRefusal, refuse, refuse_name};
 use self::module_ir::{
-    SYS_NONE,
+    PAST_ANY_TABLE,
     SysExpr,
     SysExprKind,
     SysInt,
@@ -139,11 +139,12 @@ fn integer(negative: bool, magnitude: u64) -> SysInt {
 }
 
 pub fn low_bits(bits: u64) -> u64 {
-    if bits >= WORD_BITS {
-        ALL_ONES
+    let unused = if bits >= WORD_BITS {
+        0
     } else {
-        wrapping_shl_u64(1, wrapping_u32(bits)) -% 1
-    }
+        WORD_BITS -% bits
+    };
+    wrapping_shr_u64(ALL_ONES, wrapping_u32(unused))
 }
 
 // The two's complement word of `value`.
@@ -314,7 +315,7 @@ pub fn constant_value(inout e: Evaluator, index: u64) -> SysInt eff [Fail[Module
     mark(inout e.constants, index, VISITING);
     enter(inout e.depth, constant.span);
     let width = integer_width(in e, constant.ty);
-    let value = evaluate(inout e, constant.expr, width, SYS_NONE);
+    let value = evaluate(inout e, constant.expr, width, Option::None);
     if !fits(value, width) {
         return refuse_name(SysRefusal::YrConstRange, constant.span, constant.name);
     }
@@ -341,7 +342,7 @@ pub fn variant_value(inout e: Evaluator, owner: u64, index: u64) -> SysInt eff [
     enter(inout e.depth, variant.span);
     let enumeration = enum_at(in e.ir, owner);
     let width = integer_width(in e, enumeration.ty);
-    let value = evaluate(inout e, variant.expr, width, owner);
+    let value = evaluate(inout e, variant.expr, width, Option::Some(owner));
     if !fits(value, width) {
         return refuse_name(SysRefusal::YrConstRange, variant.span, variant.name);
     }
@@ -354,9 +355,9 @@ pub fn variant_value(inout e: Evaluator, owner: u64, index: u64) -> SysInt eff [
 }
 
 // An identifier: a variant of the enclosing enum `owner`, else a constant.
-fn named_value(inout e: Evaluator, name: SysName, owner: u64, span: SysSpan) -> SysInt
+fn named_value(inout e: Evaluator, name: SysName, owner: Option[u64], span: SysSpan) -> SysInt
     eff [Fail[ModuleError]] {
-    if owner != SYS_NONE {
+    if let Option::Some(owner) = owner {
         let enumeration = enum_at(in e.ir, owner);
         match find_variant(in e.ir, enumeration.variants, name) {
             Option::Some(index) => return variant_value(inout e, owner, index),
@@ -369,7 +370,7 @@ fn named_value(inout e: Evaluator, name: SysName, owner: u64, span: SysSpan) -> 
     }
 }
 
-pub fn evaluate(inout e: Evaluator, expr: u64, width: SysWidth, owner: u64) -> SysInt
+pub fn evaluate(inout e: Evaluator, expr: u64, width: SysWidth, owner: Option[u64]) -> SysInt
     eff [Fail[ModuleError]] {
     let node = expr_at(in e.ir, expr);
     match node.kind {
@@ -405,7 +406,7 @@ pub fn evaluate(inout e: Evaluator, expr: u64, width: SysWidth, owner: u64) -> S
 // An expression that counts bytes or elements.
 pub fn evaluate_count(inout e: Evaluator, expr: u64) -> u64 eff [Fail[ModuleError]] {
     let width = index_width(in e);
-    let value = evaluate(inout e, expr, width, SYS_NONE);
+    let value = evaluate(inout e, expr, width, Option::None);
     let span = expr_at(in e.ir, expr).span;
     if !fits(value, width) {
         return refuse(SysRefusal::YrConstRange, span);
@@ -573,8 +574,8 @@ pub fn struct_layout(inout e: Evaluator, index: u64) -> SysLayout eff [Fail[Modu
     mark(inout e.structs, index, VISITING);
     enter(inout e.depth, decl.span);
     let layout = if decl.kind == SysStructKind::YsOpaqueStruct {
-        let size = evaluate_count(inout e, decl.size_expr);
-        let align = alignment(inout e, decl.align_expr);
+        let size = evaluate_count(inout e, decl.size_expr.unwrap_or(PAST_ANY_TABLE));
+        let align = alignment(inout e, decl.align_expr.unwrap_or(PAST_ANY_TABLE));
         if size == 0 || size > MAX_STRUCT_BYTES || (size & (align -% 1)) != 0 {
             return refuse_name(SysRefusal::YrAlignment, decl.span, decl.name);
         }
@@ -594,10 +595,9 @@ fn field_layout(inout e: Evaluator, index: u64) -> SysLayout eff [Fail[ModuleErr
         return refuse_name(SysRefusal::YrLayoutSize, decl.span, decl.name);
     }
     let union = decl.kind == SysStructKind::YsCUnion;
-    let packed = if decl.packed_expr == SYS_NONE {
-        MAX_STRUCT_BYTES
-    } else {
-        alignment(inout e, decl.packed_expr)
+    let packed = match decl.packed_expr {
+        Option::Some(expr) => alignment(inout e, expr),
+        Option::None => MAX_STRUCT_BYTES,
     };
     let mut cursor: u64 = 0;
     let mut widest: u64 = 1;
@@ -613,8 +613,10 @@ fn field_layout(inout e: Evaluator, index: u64) -> SysLayout eff [Fail[ModuleErr
         if offset > MAX_STRUCT_BYTES || layout.size > MAX_STRUCT_BYTES -% offset {
             return refuse_name(SysRefusal::YrLayoutOverflow, field.span, field.name);
         }
-        if field.offset_expr != SYS_NONE && evaluate_count(inout e, field.offset_expr) != offset {
-            return refuse_name(SysRefusal::YrLayoutAssertion, field.span, field.name);
+        if let Option::Some(expr) = field.offset_expr {
+            if evaluate_count(inout e, expr) != offset {
+                return refuse_name(SysRefusal::YrLayoutAssertion, field.span, field.name);
+            }
         }
         let mut updated = field;
         updated.offset = offset;
@@ -627,16 +629,18 @@ fn field_layout(inout e: Evaluator, index: u64) -> SysLayout eff [Fail[ModuleErr
             widest = align;
         }
     }
-    if decl.align_expr != SYS_NONE {
-        let requested = alignment(inout e, decl.align_expr);
+    if let Option::Some(expr) = decl.align_expr {
+        let requested = alignment(inout e, expr);
         if requested < widest {
             return refuse_name(SysRefusal::YrLayoutAssertion, decl.span, decl.name);
         }
         widest = requested;
     }
     let size = align_up(cursor, widest);
-    if decl.size_expr != SYS_NONE && evaluate_count(inout e, decl.size_expr) != size {
-        return refuse_name(SysRefusal::YrLayoutAssertion, decl.span, decl.name);
+    if let Option::Some(expr) = decl.size_expr {
+        if evaluate_count(inout e, expr) != size {
+            return refuse_name(SysRefusal::YrLayoutAssertion, decl.span, decl.name);
+        }
     }
     SysLayout { size, align: widest }
 }

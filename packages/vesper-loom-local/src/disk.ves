@@ -4,7 +4,7 @@
 // registry's metadata also says until when it is good, so rebuilding it in a
 // later period signs a later copy. `public/` holds the files it serves, and
 // nothing else in the directory is served.
-use self::keys::{ring_seeds, root_expires, root_seed, settings, test_witness};
+use self::keys::{TIMESTAMP_PERIOD, ring_seeds, root_expires, root_seed, settings, test_witness};
 use @vesper-std/fs::{
     IoError,
     create_dir,
@@ -27,13 +27,17 @@ use @vesper/loom-publish::{
     RootFault,
     Seeds,
     TestRegistry,
+    compact_files,
     create,
     daily_public,
     defer_metadata,
+    drop_stored,
     file,
     publish,
     root_fault,
-    served_paths,
+    served_bytes,
+    served_count,
+    served_path,
     settle,
     sign_metadata,
     sign_root,
@@ -300,38 +304,39 @@ fn unchanged(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 // order above.
 pub fn write_public(
     in directory: Slice[u8],
-    in registry: TestRegistry,
+    inout registry: TestRegistry,
     inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
-    let paths = served_paths(in registry);
+    compact_files(inout registry);
+    let files = served_count(in registry);
     for stage in STAGE_NAMED..STAGE_TIMESTAMP +% 1 {
-        for i in 0..paths.len() {
-            if let Option::Some(path) = paths.try_get(i) {
-                if stage_of(in path.as_slice()) != stage {
-                    continue;
+        for i in 0..files {
+            let path = served_path(in registry, i);
+            if stage_of(in path.as_slice()) != stage {
+                continue;
+            }
+            let mut full = joined(in directory, in PUBLIC);
+            full.extend(in path.as_slice());
+            let mut slash: u64 = 0;
+            for at in 0..full.len() {
+                if full.try_get(at) == Option::Some(SLASH) {
+                    slash = at;
                 }
-                let mut full = joined(in directory, in PUBLIC);
-                full.extend(in path.as_slice());
-                let mut slash: u64 = 0;
-                for at in 0..full.len() {
-                    if full.try_get(at) == Option::Some(SLASH) {
-                        slash = at;
-                    }
-                }
-                if !made(in full.as_slice()[0..slash]) {
-                    say(inout message, in "cannot write under public/");
-                    return false;
-                }
-                let bytes = file(in registry, in path.as_slice());
-                if unchanged(in full.as_slice(), in bytes.as_slice()) {
-                    continue;
-                }
-                if !atomic_write(in full.as_slice(), in bytes.as_slice(), inout message) {
-                    return false;
-                }
+            }
+            if !made(in full.as_slice()[0..slash]) {
+                say(inout message, in "cannot write under public/");
+                return false;
+            }
+            let bytes = served_bytes(in registry, i);
+            if unchanged(in full.as_slice(), in bytes.as_slice()) {
+                continue;
+            }
+            if !atomic_write(in full.as_slice(), in bytes.as_slice(), inout message) {
+                return false;
             }
         }
     }
+    drop_stored(inout registry);
     true
 }
 
@@ -529,6 +534,83 @@ pub fn load(
     true
 }
 
+// The registry of a directory as its journal gives it, kept by a process that
+// changes it more than once, so that a change does not do the whole journal
+// again.
+pub struct Loaded {
+    // Empty, or the registry.
+    pub held: ChunkSeq[TestRegistry],
+    // How many of the journal's entries it holds.
+    pub count: u64,
+    // The signing period, the root and the URL it was made with.
+    period: u64,
+    root: ChunkSeq[u8],
+    url: ChunkSeq[u8],
+}
+
+pub fn unloaded() -> Loaded {
+    Loaded {
+        held: ChunkSeq::new[TestRegistry](),
+        count: 0,
+        period: 0,
+        root: ChunkSeq::new[u8](),
+        url: ChunkSeq::new[u8](),
+    }
+}
+
+// The period a registry whose URL is `url` signs its metadata for now; a test
+// registry has one for good.
+fn signing_period(in url: Slice[u8]) -> u64 eff [Ffi[StdProcess]] {
+    if url.is_empty() {
+        return 0;
+    }
+    match unix_seconds() {
+        Option::Some(now) => now / TIMESTAMP_PERIOD,
+        Option::None => 0,
+    }
+}
+
+// Whether the registry kept in `loaded` is still what `directory` gives:
+// nothing was added to the journal, and it would be signed the same.
+fn stands(in directory: Slice[u8], in loaded: Loaded) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if loaded.held.is_empty() || entry_there(in directory, loaded.count) {
+        return false;
+    }
+    if loaded.count != 0 && !entry_there(in directory, loaded.count -% 1) {
+        return false;
+    }
+    let url = public_url(in directory);
+    let root_path = joined(in directory, in ROOT);
+    let mut root = ChunkSeq::new[u8]();
+    reads(in root_path.as_slice(), inout root)
+        && same(in root.as_slice(), in loaded.root.as_slice())
+        && same(in url.as_slice(), in loaded.url.as_slice())
+        && signing_period(in url.as_slice()) == loaded.period
+}
+
+// Puts the registry of `directory` in `loaded`, doing its journal again only
+// when what is kept there no longer stands. The caller holds the directory's
+// lock.
+pub fn kept_current(
+    in directory: Slice[u8],
+    inout loaded: Loaded,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    if stands(in directory, in loaded) {
+        return true;
+    }
+    loaded.held.clear();
+    loaded.url = public_url(in directory);
+    loaded.period = signing_period(in loaded.url.as_slice());
+    let root_path = joined(in directory, in ROOT);
+    loaded.root.clear();
+    let mut root = ChunkSeq::new[u8]();
+    if reads(in root_path.as_slice(), inout root) {
+        loaded.root = root;
+    }
+    load(in directory, inout loaded.held, inout loaded.count, inout message)
+}
+
 // A test registry's offline step: signs a root naming the daily key and writes it to
 // `directory`. False when it cannot.
 fn signs_root(in directory: Slice[u8]) -> bool
@@ -572,7 +654,10 @@ fn first_served(in directory: Slice[u8], inout message: ChunkSeq[u8]) -> bool
         return false;
     }
     match held.pop() {
-        Option::Some(registry) => write_public(in directory, in registry, inout message),
+        Option::Some(found) => {
+            let mut registry = found;
+            write_public(in directory, inout registry, inout message)
+        },
         Option::None => false,
     }
 }

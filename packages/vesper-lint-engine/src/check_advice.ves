@@ -42,6 +42,7 @@ use @vesper/lint::checks::{
     UnusedEffectCheck,
     check_id,
 };
+use @vesper/place-ir-lower::lower::NONE64;
 use self::check_support::{
     EX_ASSIGN,
     EX_BLOCK,
@@ -690,16 +691,43 @@ fn self_name(in ast: Ast, ty: u32) -> u32 {
     }
 }
 
-// A private one-field struct that has trait implementations and nothing else.
-pub fn newtype_model(
-    in ast: Ast,
-    in tokens: Tokens,
-    in bytes: Slice[u8],
-    in sorted: Slice[u32],
-    f: FnNode,
-    fi: u64,
-    inout found: ChunkSeq[IdiomFinding],
-) {
+// Trait methods have no entry in the free-function facts. Index the
+// eligible structures by symbol so declaration order does not matter and
+// each private wrapper contributes at most one finding.
+pub fn newtype_models(in ast: Ast, inout found: ChunkSeq[IdiomFinding]) {
+    if ast.confs.len() == 0 || ast.adts.len() == 0 {
+        return;
+    }
+    let mut wrappers = ChunkSeq::new[bool]();
+    wrappers.resize(ast.names.len(), false);
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        let adt = match ast.adts.get(idx_from_raw[AdtNode](item.node)) {
+            Option::Some(adt) => adt,
+            Option::None => continue,
+        };
+        if adt.is_enum || list_len(in ast, adt.variants) != 1 {
+            continue;
+        }
+        let id = list_at(in ast, adt.variants, 0);
+        if let Option::Some(variant) = ast.variants.get(idx_from_raw[VariantNode](id)) {
+            let _ = wrappers.try_set(widen_u64(adt.name), list_len(in ast, variant.fields) == 1);
+        }
+    }
+    for name in ast.m_public.as_slice() {
+        let _ = wrappers.try_set(widen_u64(name), false);
+    }
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind == ITEM_IMPL {
+            if let Option::Some(block) = ast.impls.get(idx_from_raw[ImplNode](item.node)) {
+                let _ = wrappers.try_set(widen_u64(self_name(in ast, block.ty)), false);
+            }
+        }
+    }
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
         if item.kind != ITEM_CONFORMANCE {
@@ -709,59 +737,24 @@ pub fn newtype_model(
             Option::Some(conf) => conf,
             Option::None => continue,
         };
-        if conf.model != none() || conf.methods == none() || list_len(in ast, conf.methods) == 0 {
+        let name = widen_u64(self_name(in ast, conf.self_ty));
+        if !wrappers.try_get(name).unwrap_or(false)
+            || conf.model != none()
+            || conf.methods == none()
+            || list_len(in ast, conf.methods) == 0
+        {
             continue;
         }
-        let first = list_at(in ast, conf.methods, 0);
-        let start = widen_u64(f.start);
-        if start < widen_u64(conf.start) || widen_u64(f.end) > widen_u64(conf.end) {
-            continue;
-        }
-        // Report each wrapper once, at its first method.
-        for other in 0..sorted.len() {
-            let g = lint_fn_node(in ast, sorted.try_get(other).unwrap_or(0));
-            if widen_u64(g.start) >= widen_u64(conf.start) && widen_u64(g.start) < start {
-                return;
-            }
-        }
-        let name = self_name(in ast, conf.self_ty);
-        if name == none() || !is_private(in ast, name) || first == none() {
-            continue;
-        }
-        let spelled = lint_name_bytes(in ast, name);
-        let adt = match adt_named(in ast, in spelled.as_slice()) {
-            Option::Some(adt) => adt,
-            Option::None => continue,
-        };
-        if adt.is_enum || list_len(in ast, adt.variants) != 1 {
-            continue;
-        }
-        let mut fields: u64 = 0;
-        if let Option::Some(variant) = ast.variants.get(
-            idx_from_raw[VariantNode](list_at(in ast, adt.variants, 0)),
-        ) {
-            fields = list_len(in ast, variant.fields);
-        }
-        let mut inherent = false;
-        for j in 0..ast.m_items.len() {
-            let other = item_at(in ast, j);
-            if other.kind == ITEM_IMPL {
-                if let Option::Some(block) = ast.impls.get(idx_from_raw[ImplNode](other.node)) {
-                    let target = self_name(in ast, block.ty);
-                    if target != none() {
-                        let shown = lint_name_bytes(in ast, target);
-                        inherent = inherent || shown.as_slice().eq(in spelled.as_slice());
-                    }
-                }
-            }
-        }
-        if fields == 1 && !inherent {
+        // Report the authored header even when dispatch generates the body.
+        let first = lint_fn_node(in ast, list_at(in ast, conf.methods, 0));
+        if conf.start < first.start && first.start < conf.end {
+            let _ = wrappers.try_set(name, false);
             advise(
                 inout found,
                 check_id(CheckedRule::RedundantFlow, FlowCheck::WrapperOnlyForTraits),
-                fi,
-                start,
-                widen_u64(expr_at(in ast, f.body).start),
+                NONE64,
+                widen_u64(conf.start),
+                widen_u64(first.start),
             );
         }
     }
@@ -798,6 +791,7 @@ fn contract_ranges(
         if at < body
             && (token_is(in tokens, in bytes, i, in "requires")
                 || token_is(in tokens, in bytes, i, in "ensures")
+                || token_is(in tokens, in bytes, i, in "try_ensures")
                 || token_is(in tokens, in bytes, i, in "decreases"))
         {
             ranges.starts.push(at);

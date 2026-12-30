@@ -28,10 +28,10 @@ const MAX_IR_INSTRUCTIONS: u64 = 50000;
 const MAX_IR_BLOCKS: u64 = 4096;
 const MAX_CALL_DEPTH: u64 = 32;
 const MAX_EXECUTION_WORK: u64 = 100000;
+@allow(adhoc_sentinel_protocol, reason = "the name interner's answer for a name it does not hold")
 // `Names::lookup` of a name the table does not hold.
 const NO_SYMBOL: u32 = 4294967295;
 // A function's slot in `Walk::slots`: none yet, else its plan index + 1.
-const NO_SLOT: u64 = 0;
 // The type of `break`, `continue` and `return`.
 const NEVER_TYPE: Str = "Never";
 // The width of `usize` and `isize`.
@@ -204,7 +204,7 @@ struct Walk {
     pending: ChunkSeq[u32],
     blocks: ChunkSeq[u64],
     degrees: ChunkSeq[u64],
-    slots: ChunkSeq[u64],
+    slots: ChunkSeq[Option[u64]],
     function: ChunkSeq[u64],
     own: ChunkSeq[u64],
     calls_at: ChunkSeq[u64],
@@ -212,26 +212,29 @@ struct Walk {
     calls: ChunkSeq[u32],
 }
 
-fn slot(in table: Slice[u64], sym: u32) -> u64 {
-    table.try_get(widen_u64(sym)).unwrap_or(NO_SLOT)
+fn slot(in table: Slice[Option[u64]], sym: u32) -> Option[u64] {
+    match table.try_get(widen_u64(sym)) {
+        Option::Some(entry) => entry,
+        Option::None => Option::None,
+    }
 }
 
-fn set_slot(inout table: ChunkSeq[u64], sym: u32, value: u64) {
+fn set_slot(inout table: ChunkSeq[Option[u64]], sym: u32, value: u64) {
     let at = widen_u64(sym);
     loop {
         if table.len() > at {
             break;
         }
-        table.push(NO_SLOT);
+        table.push(Option::None);
     }
-    let _ = table.try_set(at, value);
+    let _ = table.try_set(at, Option::Some(value));
 }
 
-// Each Program function by name: its index + 1.
-fn functions_by_name(in p: Program) -> ChunkSeq[u64] {
-    let mut table = ChunkSeq::new[u64]();
+// Each Program function's index, by name.
+fn functions_by_name(in p: Program) -> ChunkSeq[Option[u64]] {
+    let mut table = ChunkSeq::new[Option[u64]]();
     for f in 0..p.fn_count() {
-        set_slot(inout table, p.function(f).name, f +% 1);
+        set_slot(inout table, p.function(f).name, f);
     }
     table
 }
@@ -339,7 +342,7 @@ fn path_nonempty(in p: Program, index: u64) -> bool {
 // with the callee of a call pushed for the walk.
 fn instruction_refusal(
     in p: Program,
-    in by_name: ChunkSeq[u64],
+    in by_name: ChunkSeq[Option[u64]],
     inst: InstRow,
     inout todo: ChunkSeq[u32],
     inout calls: ChunkSeq[u32],
@@ -365,7 +368,7 @@ fn instruction_refusal(
         if capability != 0 || types != 0 || inout_arg {
             return refused(EFFECT_CALL, 0, 0);
         }
-        if slot(in by_name.as_slice(), callee) == NO_SLOT {
+        if slot(in by_name.as_slice(), callee).is_none() {
             return refused(UNRESOLVED_CALL, callee, 0);
         }
         calls.push(callee);
@@ -399,7 +402,7 @@ fn instruction_refusal(
         let projections = p.op(inst.a +% 3);
         if path_nonempty(in p, path)
             || projections != 0
-            || slot(in by_name.as_slice(), root) != NO_SLOT
+            || slot(in by_name.as_slice(), root).is_some()
         {
             return refused(PROJECTED_READ, 0, 0);
         }
@@ -473,7 +476,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         pending: ChunkSeq::new[u32](),
         blocks: ChunkSeq::new[u64](),
         degrees: ChunkSeq::new[u64](),
-        slots: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[Option[u64]](),
         function: ChunkSeq::new[u64](),
         own: ChunkSeq::new[u64](),
         calls_at: ChunkSeq::new[u64](),
@@ -489,21 +492,22 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
             Option::Some(n) => n,
             Option::None => break,
         };
-        if name != NO_SYMBOL && slot(in walk.slots.as_slice(), name) != NO_SLOT {
+        if name != NO_SYMBOL && slot(in walk.slots.as_slice(), name).is_some() {
             continue;
         }
         if walk.function.len() == MAX_FUNCTIONS {
             return refused(FUNCTION_LIMIT, 0, 0);
         }
-        let index = if name == NO_SYMBOL {
-            NO_SLOT
+        let found = if name == NO_SYMBOL {
+            Option::None
         } else {
             slot(in by_name.as_slice(), name)
         };
-        if index == NO_SLOT {
-            return refused(UNKNOWN_FUNCTION, name, 0);
-        }
-        let row = l.program.function(index -% 1);
+        let index = match found {
+            Option::Some(index) => index,
+            Option::None => return refused(UNKNOWN_FUNCTION, name, 0),
+        };
+        let row = l.program.function(index);
         let header = header_refusal(in l, row, name == entry_sym);
         if header.refusal != PLANNED {
             return header;
@@ -540,8 +544,8 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
             }
         }
         loops = loops || !acyclic(in l.program, row, inout walk.degrees, inout walk.blocks);
-        walk.function.push(index);
         set_slot(inout walk.slots, name, walk.function.len());
+        walk.function.push(index);
         walk.own.push(cost);
         walk.calls_at.push(calls_at);
         walk.calls_len.push(walk.calls.len() -% calls_at);
@@ -575,7 +579,7 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             let mut ready = true;
             for k in at..(at +% len) {
                 let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
-                    -% 1;
+                    .unwrap_or(n);
                 ready = ready && walk.blocks.try_get(callee).unwrap_or(0) != 0;
             }
             if !ready {
@@ -585,7 +589,7 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             let mut deepest: u64 = 1;
             for k in at..(at +% len) {
                 let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
-                    -% 1;
+                    .unwrap_or(n);
                 total = total +% walk.own.try_get(callee).unwrap_or(0);
                 let d = walk.blocks.try_get(callee).unwrap_or(0) +% 1;
                 if d > deepest {
@@ -603,8 +607,8 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             return refused(RECURSION, 0, 0);
         }
     }
-    let entry = slot(in walk.slots.as_slice(), entry_sym) -% 1;
-    let row = l.program.function(walk.function.try_get(entry).unwrap_or(1) -% 1);
+    let entry = slot(in walk.slots.as_slice(), entry_sym).unwrap_or(n);
+    let row = l.program.function(walk.function.try_get(entry).unwrap_or(0));
     Plan {
         refusal: PLANNED,
         refusal_name: 0,

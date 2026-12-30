@@ -539,16 +539,7 @@ fn read_text(in input: Slice[u8], inout c.{at}: Cursor, inout r#out: ChunkSeq[u8
 }
 
 fn same(in a: Slice[u8], in b: Str) -> bool {
-    let bytes = b.as_bytes();
-    if a.len() != bytes.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i) != bytes.try_get(i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b.as_bytes())
 }
 
 // An unsigned 32-bit integer. Negative numbers, fractions, exponents and
@@ -1176,15 +1167,7 @@ fn push_name(in o: Outputs, inout r#out: ChunkSeq[u8], at: u32, len: u32) {
 }
 
 fn name_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    let common = if a.len() < b.len() { a.len() } else { b.len() };
-    for i in 0..common {
-        let x = a.try_get(i).unwrap_or(0);
-        let y = b.try_get(i).unwrap_or(0);
-        if x != y {
-            return x < y;
-        }
-    }
-    a.len() < b.len()
+    a.cmp(in b) < 0
 }
 
 fn slot_at(in o: Outputs, index: u64) -> Slot {
@@ -1530,17 +1513,14 @@ fn exit_data(in fibers: Fibers, handle: u64) -> ChunkSeq[u8] eff [Ffi[FiberSys]]
 
 // The session's input: a duplicate of standard input the runner owns, or none.
 copy struct Input {
-    source: i64,
+    source: Option[i64],
     // A regular file is read at the offset the runner keeps; a pipe or a
     // terminal is read in order.
     is_file: bool,
 }
 
-/// `Input::source` of a session without input.
-const NO_SOURCE: i64 = -1;
-
 fn no_input() -> Input {
-    Input { source: NO_SOURCE, is_file: false }
+    Input { source: Option::None, is_file: false }
 }
 
 // Duplicate the process's input for the session when it reads.
@@ -1548,11 +1528,10 @@ fn open_input(reads: u64) -> Input eff [Ffi[SessionOs], Ffi[PulseSys]] {
     if reads == 0 {
         return no_input();
     }
-    let source = input_open();
-    if source < 0 {
+    let Option::Some(source) = input_open() else {
         return no_input();
-    }
-    Input { source, is_file: is_regular_file(wrapping_u64(source)) }
+    };
+    Input { source: Option::Some(source), is_file: is_regular_file(wrapping_u64(source)) }
 }
 
 // Answer a read the fiber parked on, at `offset` of a file. Returns the
@@ -1566,16 +1545,16 @@ fn answer_read(
     data_len: u64,
     offset: u64,
 ) -> (u64, u64) eff [Ffi[FiberSys], Ffi[Switch], Ffi[SessionOs]] {
-    if input.source < 0 {
+    let Option::Some(source) = input.source else {
         return (refuse_read(inout fibers, handle, EBADF), offset);
-    }
+    };
     // Reject the destination before any I/O.
     let end = dest +% len;
     if end < dest || end > data_len {
         return (refuse_read(inout fibers, handle, EFAULT), offset);
     }
     let mut buf = zeroed(len);
-    let n = input_read(input.source, input.is_file, inout buf.as_slice_mut(), offset);
+    let n = input_read(source, input.is_file, inout buf.as_slice_mut(), offset);
     if n < 0 {
         return (refuse_read(inout fibers, handle, wrapping_u64(0 -% n)), offset);
     }
@@ -1859,6 +1838,7 @@ const TAB: u64 = 9;
 const NEW_LINE: u64 = 10;
 const CARRIAGE_RETURN: u64 = 13;
 const NEXT_LINE: u64 = 133;
+@allow(adhoc_sentinel_protocol, reason = "the no-break space character")
 const NO_BREAK_SPACE: u64 = 160;
 const OGHAM_SPACE: u64 = 5760;
 const EN_QUAD: u64 = 8192;
@@ -2199,7 +2179,9 @@ fn run_entry(
     }
     let input = open_input(reads);
     let fin = session_run(inout fibers, handle, in input, in descriptor, has_descriptor);
-    input_close(input.source);
+    if let Option::Some(source) = input.source {
+        input_close(source);
+    }
     let _ = fiber_destroy(inout fibers, handle);
     fibers_close(inout fibers);
     if !fin.error.is_empty() {

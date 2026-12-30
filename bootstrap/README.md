@@ -66,3 +66,17 @@ and [Windows x86-64](https://github.com/robot-head/vesper/actions/runs/525428987
 workflows link and test each executable on its host. The macOS executable
 targets macOS 26 or later and must remain unstripped to preserve its ad hoc
 signature.
+
+### Publishing a release
+
+The `Publish bootstrap compiler` workflow creates the release. Start it by hand
+from `main`, once a maintainer agrees to that release. It takes two inputs.
+
+- `pin_ref`: a commit or branch whose `compiler.json` describes the release.
+- `assets_ref`: a branch that holds the three archives and the release text,
+  `notes.md`, at its root. Delete the branch after the release exists.
+
+The run waits for the [manual approval](../docs/ci-platforms.md#manual-approval).
+It then checks that the source commit is on `main`, that each archive has its
+pinned SHA-256 and that the tag is new, and creates the prerelease
+`bootstrap-vesper-<version>` at the source commit.

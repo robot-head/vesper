@@ -4,7 +4,15 @@
 // transparency-log leaf.
 use @vesper/loom-calculus::check::name_valid;
 use @vesper/loom-calculus::manifest_toml::{json_str, put_dec};
-use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+use @vesper/loom-calculus::seed_json::{
+    SKind,
+    SNode,
+    SeedDoc,
+    SeedLimits,
+    seed_node,
+    seed_parse,
+    seed_value,
+};
 use @vesper/loom-calculus::semver_text::version_result;
 
 pub const MAX_RECORD_BYTES: u64 = 65536;
@@ -161,15 +169,7 @@ fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
 }
 
 pub fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if byte_at(in a, i) != byte_at(in b, i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 pub fn fault(kind: RecordFault, in member: Str) -> RecordError {
@@ -179,7 +179,8 @@ pub fn fault(kind: RecordFault, in member: Str) -> RecordError {
 pub fn node(in doc: SeedDoc, i: u64) -> SNode {
     match doc.nodes.try_get(i) {
         Option::Some(n) => n,
-        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+        Option::None =>
+            SNode { kind: SKind::Null, a: 0, b: 0, first: Option::None, next: Option::None },
     }
 }
 
@@ -188,22 +189,22 @@ pub fn text_is(in doc: SeedDoc, i: u64, in want: Str) -> bool {
     same_bytes(in doc.st[n.a..n.b], in want.as_bytes())
 }
 
-// The value of member `name` of the object `obj`, or `SEED_NONE`.
-pub fn member(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
-    let mut key = node(in doc, obj).first;
-    while key != SEED_NONE {
-        let value = node(in doc, key).next;
-        if text_is(in doc, key, in name) {
-            return value;
+// The value of member `name` of the object `obj`, if it has one.
+pub fn member(in doc: SeedDoc, obj: Option[u64], in name: Str) -> Option[u64] {
+    let mut key = seed_node(in doc, obj).first;
+    while let Option::Some(key_node) = key {
+        let value = seed_value(in doc, key_node);
+        if text_is(in doc, key_node, in name) {
+            return Option::Some(value);
         }
         key = node(in doc, value).next;
     }
-    SEED_NONE
+    Option::None
 }
 
 // 1 when the object `obj` has the member `name`, else 0.
 pub fn held(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
-    if member(in doc, obj, in name) == SEED_NONE {
+    if member(in doc, Option::Some(obj), in name).is_none() {
         0
     } else {
         1
@@ -212,14 +213,15 @@ pub fn held(in doc: SeedDoc, obj: u64, in name: Str) -> u64 {
 
 // The member `name` of `obj`, which must be there with kind `kind`.
 pub fn required(in doc: SeedDoc, obj: u64, in name: Str, kind: u64) -> Result[u64, RecordError] {
-    let at = member(in doc, obj, in name);
-    if at == SEED_NONE {
-        return Result::Err(fault(RecordFault::RecordMissing, in name));
+    match member(in doc, Option::Some(obj), in name) {
+        Option::Some(at) => {
+            if node(in doc, at).kind != kind {
+                return Result::Err(fault(RecordFault::RecordType, in name));
+            }
+            Result::Ok(at)
+        },
+        Option::None => Result::Err(fault(RecordFault::RecordMissing, in name)),
     }
-    if node(in doc, at).kind != kind {
-        return Result::Err(fault(RecordFault::RecordType, in name));
-    }
-    Result::Ok(at)
 }
 
 pub fn text_of(in doc: SeedDoc, i: u64) -> ChunkSeq[u8] {
@@ -234,24 +236,25 @@ pub fn text_member(in doc: SeedDoc, obj: u64, in name: Str) -> Result[ChunkSeq[u
 
 // A text member that may be absent, which reads as empty.
 fn optional_text(in doc: SeedDoc, obj: u64, in name: Str) -> Result[ChunkSeq[u8], RecordError] {
-    if member(in doc, obj, in name) == SEED_NONE {
+    if member(in doc, Option::Some(obj), in name).is_none() {
         return Result::Ok(ChunkSeq::new[u8]());
     }
     text_member(in doc, obj, in name)
 }
 
 fn bool_member(in doc: SeedDoc, obj: u64, in name: Str) -> Result[bool, RecordError] {
-    let at = member(in doc, obj, in name);
-    if at == SEED_NONE {
-        return Result::Err(fault(RecordFault::RecordMissing, in name));
-    }
-    let kind = node(in doc, at).kind;
-    if kind == SKind::True {
-        Result::Ok(true)
-    } else if kind == SKind::False {
-        Result::Ok(false)
-    } else {
-        Result::Err(fault(RecordFault::RecordType, in name))
+    match member(in doc, Option::Some(obj), in name) {
+        Option::Some(at) => {
+            let kind = node(in doc, at).kind;
+            if kind == SKind::True {
+                Result::Ok(true)
+            } else if kind == SKind::False {
+                Result::Ok(false)
+            } else {
+                Result::Err(fault(RecordFault::RecordType, in name))
+            }
+        },
+        Option::None => Result::Err(fault(RecordFault::RecordMissing, in name)),
     }
 }
 
@@ -269,12 +272,12 @@ pub fn strings_member(
     let at = required(in doc, obj, in name, SKind::Array)?;
     let mut r#out: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     let mut item = node(in doc, at).first;
-    while item != SEED_NONE {
-        if node(in doc, item).kind != SKind::Text {
+    while let Option::Some(item_node) = item {
+        if node(in doc, item_node).kind != SKind::Text {
             return Result::Err(fault(RecordFault::RecordType, in name));
         }
-        r#out.push(text_of(in doc, item));
-        item = node(in doc, item).next;
+        r#out.push(text_of(in doc, item_node));
+        item = node(in doc, item_node).next;
     }
     Result::Ok(r#out)
 }
@@ -299,10 +302,10 @@ fn decode_deps(in doc: SeedDoc, root: u64) -> Result[ChunkSeq[RecordDep], Record
     let at = required(in doc, root, in KEY_DEPS, SKind::Array)?;
     let mut r#out: ChunkSeq[RecordDep] = ChunkSeq::new[RecordDep]();
     let mut item = node(in doc, at).first;
-    while item != SEED_NONE {
-        let dep = decode_dep(in doc, item)?;
+    while let Option::Some(item_node) = item {
+        let dep = decode_dep(in doc, item_node)?;
         r#out.push(sink dep);
-        item = node(in doc, item).next;
+        item = node(in doc, item_node).next;
     }
     Result::Ok(r#out)
 }
@@ -313,7 +316,7 @@ fn feature_list(
     at: u64,
     in name: Str,
 ) -> Result[ChunkSeq[ChunkSeq[u8]], RecordError] {
-    if member(in doc, at, in name) == SEED_NONE {
+    if member(in doc, Option::Some(at), in name).is_none() {
         return Result::Ok(ChunkSeq::new[ChunkSeq[u8]]());
     }
     strings_member(in doc, at, in name)
@@ -343,9 +346,9 @@ fn decode_features(in doc: SeedDoc, root: u64) -> Result[ChunkSeq[RecordFeature]
     let at = required(in doc, root, in KEY_FEATURES, SKind::Object)?;
     let mut r#out: ChunkSeq[RecordFeature] = ChunkSeq::new[RecordFeature]();
     let mut key = node(in doc, at).first;
-    while key != SEED_NONE {
-        let value = node(in doc, key).next;
-        let feature = decode_feature(in doc, key, value)?;
+    while let Option::Some(key_node) = key {
+        let value = seed_value(in doc, key_node);
+        let feature = decode_feature(in doc, key_node, value)?;
         r#out.push(sink feature);
         key = node(in doc, value).next;
     }
@@ -439,28 +442,28 @@ fn render(in doc: SeedDoc, at: u64, inout r#out: ChunkSeq[u8]) -> bool {
         r#out.push(OPEN_BRACKET);
         let mut item = n.first;
         let mut first = true;
-        while item != SEED_NONE {
+        while let Option::Some(item_node) = item {
             if !first {
                 r#out.push(COMMA);
             }
             first = false;
-            if !render(in doc, item, inout r#out) {
+            if !render(in doc, item_node, inout r#out) {
                 return false;
             }
-            item = node(in doc, item).next;
+            item = node(in doc, item_node).next;
         }
         r#out.push(CLOSE_BRACKET);
     } else if n.kind == SKind::Object {
         r#out.push(OPEN_BRACE);
         let mut key = n.first;
         let mut first = true;
-        while key != SEED_NONE {
-            let value = node(in doc, key).next;
+        while let Option::Some(key_node) = key {
+            let value = seed_value(in doc, key_node);
             if !first {
                 r#out.push(COMMA);
             }
             first = false;
-            if !render(in doc, key, inout r#out) {
+            if !render(in doc, key_node, inout r#out) {
                 return false;
             }
             r#out.push(COLON);
@@ -482,14 +485,14 @@ fn render_record(in doc: SeedDoc, omit: Omit) -> Result[ChunkSeq[u8], RecordErro
     r#out.push(OPEN_BRACE);
     let mut key = node(in doc, 0).first;
     let mut first = true;
-    while key != SEED_NONE {
-        let value = node(in doc, key).next;
-        if !omitted(in doc, key, omit) {
+    while let Option::Some(key_node) = key {
+        let value = seed_value(in doc, key_node);
+        if !omitted(in doc, key_node, omit) {
             if !first {
                 r#out.push(COMMA);
             }
             first = false;
-            let key_ok = render(in doc, key, inout r#out);
+            let key_ok = render(in doc, key_node, inout r#out);
             r#out.push(COLON);
             if !key_ok || !render(in doc, value, inout r#out) {
                 return Result::Err(fault(RecordFault::RecordType, in ""));

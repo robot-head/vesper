@@ -938,19 +938,23 @@ fn ruv(in b: Slice[u8], inout at: u64) -> u64 eff [Fail[KwErr]] {
     0
 }
 
-// `R::len`: -1 for null, else a length no larger than the bytes left.
-fn rlen(in b: Slice[u8], inout at: u64, flex: bool) -> i64 eff [Fail[KwErr]] {
+// Kafka writes a null length as -1, and a compact one as 0.
+const NULL_LENGTH: i64 = -1;
+
+// `R::len`: none for null, else a length no larger than the bytes left.
+@allow(adhoc_sentinel_protocol, reason = "Kafka writes a null length as -1")
+fn rlen(in b: Slice[u8], inout at: u64, flex: bool) -> Option[u64] eff [Fail[KwErr]] {
     let mut n: u64 = 0;
     if flex {
         let v = ruv(in b, inout at);
         if v == 0 {
-            return -1;
+            return Option::None;
         }
         n = (v -% 1);
     } else {
         let v = r32(in b, inout at);
-        if v == -1 {
-            return -1;
+        if v == NULL_LENGTH {
+            return Option::None;
         }
         if v < 0 {
             malformed();
@@ -960,28 +964,28 @@ fn rlen(in b: Slice[u8], inout at: u64, flex: bool) -> i64 eff [Fail[KwErr]] {
     if n > (b.len() -% at) {
         malformed();
     }
-    wrapping_i64(n)
+    Option::Some(n)
 }
 
 fn rarray(in b: Slice[u8], inout at: u64, flex: bool) -> u64 eff [Fail[KwErr]] {
-    let n = rlen(in b, inout at, flex);
-    if n < 0 { 0 } else { wrapping_u64(n) }
+    rlen(in b, inout at, flex).unwrap_or(0)
 }
 
-// `R::nstr`: the string's length, -1 for null; it starts at `at` minus
+// `R::nstr`: the string's length, none for null; it starts at `at` minus
 // the length on return.
-fn rnstr(in b: Slice[u8], inout at: u64, flex: bool) -> i64 eff [Fail[KwErr]] {
+@allow(adhoc_sentinel_protocol, reason = "Kafka writes a null string as -1")
+fn rnstr(in b: Slice[u8], inout at: u64, flex: bool) -> Option[u64] eff [Fail[KwErr]] {
     let mut n: u64 = 0;
     if flex {
         let v = ruv(in b, inout at);
         if v == 0 {
-            return -1;
+            return Option::None;
         }
         n = (v -% 1);
     } else {
         let v = r16(in b, inout at);
-        if v == -1 {
-            return -1;
+        if v == NULL_LENGTH {
+            return Option::None;
         }
         if v < 0 {
             malformed();
@@ -992,32 +996,37 @@ fn rnstr(in b: Slice[u8], inout at: u64, flex: bool) -> i64 eff [Fail[KwErr]] {
     if !utf8_ok(in b, start, at) {
         malformed();
     }
-    wrapping_i64(n)
+    Option::Some(n)
 }
 
 // `R::str`: the string's start (its length is `at` minus it).
 fn rstr(in b: Slice[u8], inout at: u64, flex: bool) -> u64 eff [Fail[KwErr]] {
     let n = rnstr(in b, inout at, flex);
-    if n < 0 {
+    if n.is_none() {
         malformed();
     }
-    (at -% wrapping_u64(n))
+    (at -% n.unwrap_or(0))
 }
 
 fn skip_str(in b: Slice[u8], inout at: u64, flex: bool) eff [Fail[KwErr]] {
     let _ = rstr(in b, inout at, flex);
 }
 
-// A string's (start, length) words; a null string is (0, -1).
+// A string's (start, length) words for a length read at `at`; a null string
+// is (0, `NULL_LENGTH`).
+fn span_at(at: u64, len: Option[u64]) -> (u64, i64) {
+    match len {
+        Option::Some(n) => (at -% n, wrapping_i64(n)),
+        Option::None => (0, NULL_LENGTH),
+    }
+}
+
 fn push_nstr(in b: Slice[u8], inout at: u64, flex: bool, inout r#out: ChunkSeq[i64])
     eff [Fail[KwErr]] {
     let n = rnstr(in b, inout at, flex);
-    if n < 0 {
-        r#out.push(0);
-    } else {
-        r#out.push(wrapping_i64((at -% wrapping_u64(n))));
-    }
-    r#out.push(n);
+    let (start, len) = span_at(at, n);
+    r#out.push(wrapping_i64(start));
+    r#out.push(len);
 }
 
 fn push_str(in b: Slice[u8], inout at: u64, flex: bool, inout r#out: ChunkSeq[i64])
@@ -1030,14 +1039,16 @@ fn push_str(in b: Slice[u8], inout at: u64, flex: bool, inout r#out: ChunkSeq[i6
 // `R::bytes`: (start, length), null read as empty.
 fn push_bytes(in b: Slice[u8], inout at: u64, flex: bool, inout r#out: ChunkSeq[i64])
     eff [Fail[KwErr]] {
-    let n = rlen(in b, inout at, flex);
-    if n < 0 {
-        r#out.push(0);
-        r#out.push(0);
-    } else {
-        let s = take(in b, inout at, wrapping_u64(n));
-        r#out.push(wrapping_i64(s));
-        r#out.push(n);
+    match rlen(in b, inout at, flex) {
+        Option::Some(n) => {
+            let s = take(in b, inout at, n);
+            r#out.push(wrapping_i64(s));
+            r#out.push(wrapping_i64(n));
+        },
+        Option::None => {
+            r#out.push(0);
+            r#out.push(0);
+        },
     }
 }
 
@@ -1103,7 +1114,8 @@ pub fn resp_sasl_authenticate(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]
     let code = r16(in b, inout at);
     let m = rnstr(in b, inout at, false);
     if code != 0 {
-        code_msg(code, (at -% if m < 0 { 0 } else { wrapping_u64(m) }), m);
+        let (start, len) = span_at(at, m);
+        code_msg(code, start, len);
     }
     let mut r#out = ChunkSeq::with_capacity[i64](2);
     push_bytes(in b, inout at, false, inout r#out);
@@ -1231,7 +1243,8 @@ pub fn resp_create_topic(in b: Slice[u8]) eff [Fail[KwErr]] {
         let code = r16(in b, inout at);
         let m = rnstr(in b, inout at, false);
         if code != 0 {
-            code_msg(code, (at -% if m < 0 { 0 } else { wrapping_u64(m) }), m);
+            let (start, len) = span_at(at, m);
+            code_msg(code, start, len);
         }
     }
 }
@@ -1319,8 +1332,8 @@ fn fetch_in(in b: Slice[u8], partition: i64, inout r#out: ChunkSeq[i64], inout k
             let n = rlen(in b, inout at, false);
             let mut rs: u64 = 0;
             let mut rl: u64 = 0;
-            if n >= 0 {
-                rl = wrapping_u64(n);
+            if let Option::Some(length) = n {
+                rl = length;
                 rs = take(in b, inout at, rl);
             }
             if code != 0 || p != partition {
@@ -1406,15 +1419,9 @@ pub fn resp_produce(in b: Slice[u8], partition: i64) -> ChunkSeq[i64] eff [Fail[
                 let _ = r#out.try_set(0, 1);
                 let _ = r#out.try_set(1, code);
                 let _ = r#out.try_set(2, base);
-                let _ = r#out.try_set(
-                    3,
-                    if m < 0 {
-                        0
-                    } else {
-                        wrapping_i64((at -% wrapping_u64(m)))
-                    },
-                );
-                let _ = r#out.try_set(4, m);
+                let (start, len) = span_at(at, m);
+                let _ = r#out.try_set(3, wrapping_i64(start));
+                let _ = r#out.try_set(4, len);
             }
         }
     }
@@ -1428,13 +1435,13 @@ pub fn resp_find_coordinator(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]]
     let _ = r32(in b, inout at);
     let code = r16(in b, inout at);
     let m = rnstr(in b, inout at, false);
-    let ms = if m < 0 { 0 } else { (at -% wrapping_u64(m)) };
+    let (ms, len) = span_at(at, m);
     let mut r#out = ChunkSeq::with_capacity[i64](4);
     r#out.push(r32(in b, inout at));
     push_str(in b, inout at, false, inout r#out);
     r#out.push(r32(in b, inout at));
     if code != 0 {
-        code_msg(code, ms, m);
+        code_msg(code, ms, len);
     }
     r#out
 }
@@ -1455,7 +1462,7 @@ pub fn resp_offset_fetch(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
             let offset = r64(in b, inout at);
             let _ = r32(in b, inout at);
             let m = rnstr(in b, inout at, true);
-            let ms = if m < 0 { 0 } else { (at -% wrapping_u64(m)) };
+            let (ms, len) = span_at(at, m);
             let code = r16(in b, inout at);
             rtags(in b, inout at, true);
             if code != 0 && first_err == 0 {
@@ -1464,13 +1471,9 @@ pub fn resp_offset_fetch(in b: Slice[u8]) -> ChunkSeq[i64] eff [Fail[KwErr]] {
             if offset >= 0 {
                 r#out.push(p);
                 r#out.push(offset);
-                if m < 0 {
-                    r#out.push(0);
-                    r#out.push(0);
-                } else {
-                    r#out.push(wrapping_i64(ms));
-                    r#out.push(m);
-                }
+                // Null metadata is empty.
+                r#out.push(wrapping_i64(ms));
+                r#out.push(wrapping_i64(m.unwrap_or(0)));
             }
         }
         rtags(in b, inout at, true);

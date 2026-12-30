@@ -26,7 +26,7 @@ use @vesper/ast::{
 use @vesper/check-data::names::STRUCT_BASE;
 use @vesper/check-data::types::TyPass;
 use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
-use @vesper/check-lower-input::lint_input::lint_checked_parameter_type;
+use @vesper/check-lower-input::lint_input::{lint_checked_parameter_type, lint_offset};
 use @vesper/front::Tokens;
 use @vesper/front::lex::token_end;
 use @vesper/lint::checks::{
@@ -37,6 +37,8 @@ use @vesper/lint::checks::{
     OperatorCheck,
     check_id,
 };
+use @vesper/place-ir-lower::lower::NONE64;
+use @vesper/place-ir::codes::Op;
 use self::check_support::{
     Checks,
     EX_ASSIGN,
@@ -57,6 +59,8 @@ use self::check_support::{
     PAT_TUPLE,
     STMT_EXPR,
     STMT_LET,
+    TagImports,
+    U128_BITS,
     U16_BITS,
     U32_BITS,
     U64_BITS,
@@ -71,7 +75,6 @@ use self::check_support::{
     exits,
     has_comment,
     has_elements,
-    imports,
     int_bits,
     is_array,
     is_binary,
@@ -105,7 +108,7 @@ use self::check_support::{
     uses,
     writes_through_calls,
 };
-use self::idioms::{IdiomFinding, expression_walk, token_at, tokens_start};
+use self::idioms::{IdiomFinding, expression_walk, is_zero_literal, token_at, tokens_start};
 
 const MIN_FMT_WRITES: u64 = 3;
 const MIN_COPIED_FIELDS: u64 = 2;
@@ -261,6 +264,7 @@ fn replace_expr(
     }
 }
 
+// The width a scalar type name such as `u32` gives, or 0.
 fn suffix_bits(in suffix: Slice[u8]) -> u64 {
     if suffix.eq(in "u8".as_bytes()) || suffix.eq(in "i8".as_bytes()) {
         U8_BITS
@@ -270,13 +274,11 @@ fn suffix_bits(in suffix: Slice[u8]) -> u64 {
         U32_BITS
     } else if suffix.eq(in "u64".as_bytes()) || suffix.eq(in "i64".as_bytes()) {
         U64_BITS
+    } else if suffix.eq(in "u128".as_bytes()) || suffix.eq(in "i128".as_bytes()) {
+        U128_BITS
     } else {
         0
     }
-}
-
-fn signed_suffix(in suffix: Slice[u8]) -> bool {
-    !suffix.is_empty() && suffix[0..1].eq(in "i".as_bytes())
 }
 
 // The single plain argument of a call without type arguments, or `none()`.
@@ -295,6 +297,7 @@ fn sole_argument(in ast: Ast, e: ExprNode) -> u32 {
 fn conversion_call(
     in ast: Ast,
     in world: LintWorld,
+    in sites: Slice[u32],
     in tokens: Tokens,
     in bytes: Slice[u8],
     fi: u64,
@@ -321,7 +324,8 @@ fn conversion_call(
     };
     let suffix = spelled[skip..spelled.len()];
     let bits = suffix_bits(in suffix);
-    if bits == 0 || declares(in tokens, in bytes, in spelled.as_slice()) {
+    let op = operator_at(in world, in sites, e);
+    if bits == 0 || op == none() || !world.l.ctx.names.spells(op, in spelled.as_slice()) {
         return;
     }
     let value = expr_at(in ast, arg);
@@ -330,8 +334,8 @@ fn conversion_call(
     if from_bits == 0 {
         return;
     }
-    // `:>` only widens within one signedness; `as%` truncates any integer.
-    if widen && (from_bits >= bits || is_signed(in world, from) != signed_suffix(in suffix)) {
+    // The checked intrinsic also admits unsigned to strictly wider signed.
+    if widen && from_bits >= bits {
         return;
     }
     let operator = if widen { " :> " } else { " as% " };
@@ -354,24 +358,84 @@ fn conversion_call(
     );
 }
 
+// The package resolver escapes a hyphen as _2 and an underscore as _1.
+// Only a checked direct call to the standard definition is interchangeable
+// with an operator. A local name or an unrelated import is insufficient.
+const SATURATING_HELPER: Str = "vesper_2std__core__saturating__saturating_1";
+
+// A root module can declare a function with the very same spelling as
+// an encoded import. Require a definition in a separate source window.
+fn external_helper(in world: LintWorld, name: u32, local: Option[(u64, u64)]) -> bool {
+    guard let Option::Some((lo, hi)) = local else {
+        return false;
+    };
+    let index = world.l.ast.fn_index(name);
+    if lo >= hi || index == NONE64 {
+        return false;
+    }
+    let f = world.l.ast.function(index);
+    if !f.has_body {
+        return false;
+    }
+    let body = world.l.ast.ex(f.body);
+    let start = lint_offset(body.s0, world.modules);
+    let end = lint_offset(body.s1, world.modules);
+    start < end && (end <= lo || hi <= start)
+}
+
+// Index resolved operators once by the checker's expression spans. A
+// conversion intrinsic lowers to Unary. A function with the same spelling
+// lowers to Call or Indirect, and must keep its own semantics.
+pub fn operator_sites(in world: LintWorld, local: Option[(u64, u64)]) -> ChunkSeq[u32] {
+    let mut sites = ChunkSeq::new[u32]();
+    for inst in world.l.program.insts.as_slice() {
+        if (inst.op != Op::Unary && inst.op != Op::Call) || inst.n == 0 || inst.s0 >= inst.s1 {
+            continue;
+        }
+        let op = wrapping_u32(world.l.program.op(inst.a));
+        if inst.op == Op::Unary {
+            if !world.l.ctx.names.has_prefix(op, in "widen_".as_bytes())
+                && !world.l.ctx.names.has_prefix(op, in "wrapping_".as_bytes())
+            {
+                continue;
+            }
+        } else if !world.l.ctx.names.has_prefix(op, in SATURATING_HELPER.as_bytes())
+            || !external_helper(in world, op, local)
+        {
+            continue;
+        }
+        if sites.is_empty() {
+            sites.resize(world.l.ctx.world.expr_types.len(), none());
+        }
+        let index = world.l.ctx.world.expr_type_index(inst.s0, inst.s1);
+        let _ = sites.try_set(index, op);
+    }
+    sites
+}
+
+fn operator_at(in world: LintWorld, in sites: Slice[u32], e: ExprNode) -> u32 {
+    let index = world.l.ctx.world.expr_type_index(widen_u64(e.start), widen_u64(e.end));
+    sites.try_get(index).unwrap_or(none())
+}
+
 fn saturating_operator(in name: Slice[u8]) -> Str {
-    let prefix = "saturating_".as_bytes();
+    let prefix = SATURATING_HELPER.as_bytes();
     if name.len() <= prefix.len() || !name[0..prefix.len()].eq(in prefix) {
         return "";
     }
     let rest = name[prefix.len()..name.len()];
-    if operation_on(in rest, in "add_") {
+    if operation_on(in rest, in "add_1") {
         " +| "
-    } else if operation_on(in rest, in "sub_") {
+    } else if operation_on(in rest, in "sub_1") {
         " -| "
-    } else if operation_on(in rest, in "mul_") {
+    } else if operation_on(in rest, in "mul_1") {
         " *| "
     } else {
         ""
     }
 }
 
-// Whether `name` is `head` followed by an unsigned width, as `add_u32` is.
+// Whether the escaped operation name ends with a supported integer type.
 fn operation_on(in name: Slice[u8], in head: Str) -> bool {
     let start = head.as_bytes();
     name.len() > start.len()
@@ -382,28 +446,25 @@ fn operation_on(in name: Slice[u8], in head: Str) -> bool {
 // The `@vesper-std/core::saturating` functions are the saturating operators.
 fn saturating_call(
     in ast: Ast,
+    in world: LintWorld,
+    in sites: Slice[u32],
     in tokens: Tokens,
     in bytes: Slice[u8],
     fi: u64,
     e: ExprNode,
     inout checks: Checks,
 ) {
-    let name = called(in ast, e);
-    if name == none() || list_len(in ast, e.c) != 2 {
+    if sites.is_empty() || called(in ast, e) == none() || list_len(in ast, e.c) != 2 {
         return;
     }
-    let spelled = lint_name_bytes(in ast, name);
-    let op = saturating_operator(in spelled.as_slice());
-    if op.as_bytes().is_empty() || declares(in tokens, in bytes, in spelled.as_slice()) {
+    let symbol = operator_at(in world, in sites, e);
+    if symbol == none() {
         return;
     }
-    let mut full = false;
-    let mut i: u64 = 0;
-    while i < tokens.start.len() && !full {
-        full = token_is(in tokens, in bytes, i, in "saturating");
-        i = i +% 1;
-    }
-    if !full {
+    let lo = world.l.ctx.names.start(symbol);
+    let hi = world.l.ctx.names.end(symbol);
+    let op = saturating_operator(in world.l.ctx.names.text[lo..hi]);
+    if op.as_bytes().is_empty() {
         return;
     }
     let left = argument(in ast, e, 0);
@@ -438,6 +499,8 @@ fn unsigned_name(bits: u64) -> Str {
         "u32"
     } else if bits == U64_BITS {
         "u64"
+    } else if bits == U128_BITS {
+        "u128"
     } else {
         ""
     }
@@ -452,6 +515,8 @@ fn unsigned_maximum(bits: u64) -> Str {
         "4294967295"
     } else if bits == U64_BITS {
         "18446744073709551615"
+    } else if bits == U128_BITS {
+        "340282366920938463463374607431768211455"
     } else {
         ""
     }
@@ -489,6 +554,7 @@ fn is_maximum(in text: ChunkSeq[u8], bits: u64) -> bool {
 fn clamp_cast(
     in ast: Ast,
     in world: LintWorld,
+    in sites: Slice[u32],
     in tokens: Tokens,
     in bytes: Slice[u8],
     fi: u64,
@@ -514,7 +580,11 @@ fn clamp_cast(
     let subject = squeeze_expr(in tokens, in bytes, value);
     let yes = unbraced(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.b)));
     let no = unbraced(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.c)));
-    for bits in [U8_BITS, U16_BITS, U32_BITS] {
+    let op = operator_at(in world, in sites, expr_at(in ast, sole(in ast, e.c)));
+    if op == none() {
+        return;
+    }
+    for bits in [U8_BITS, U16_BITS, U32_BITS, U64_BITS] {
         if int_bits(in world, from) <= bits
             || !is_maximum(in bound, bits)
             || !is_maximum(in yes, bits)
@@ -529,6 +599,9 @@ fn clamp_cast(
         let mut call = ChunkSeq::new[u8]();
         put(inout call, in "wrapping_");
         put(inout call, in ty);
+        if !world.l.ctx.names.spells(op, in call.as_slice()) {
+            continue;
+        }
         put(inout call, in "(");
         call.extend(in subject.as_slice());
         put(inout call, in ")");
@@ -566,11 +639,8 @@ fn complement(
     if int_bits(in world, ty) == 0 || is_signed(in world, ty) {
         return;
     }
-    let name = unsigned_name(int_bits(in world, ty));
-    let mut mask = ChunkSeq::new[u8]();
-    put(inout mask, in name);
-    put(inout mask, in "::MAX");
-    if !same_bytes(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.c)), in mask) {
+    let mask = squeeze_expr(in tokens, in bytes, expr_at(in ast, e.c));
+    if !is_maximum(in mask, int_bits(in world, ty)) {
         return;
     }
     let text = complement_text(in bytes, value);
@@ -1358,6 +1428,7 @@ fn quantifier(
     in bytes: Slice[u8],
     f: FnNode,
     fi: u64,
+    tags: TagImports,
     inout checks: Checks,
 ) {
     let body = expr_at(in ast, f.body);
@@ -1393,7 +1464,7 @@ fn quantifier(
     if found == fallback {
         return;
     }
-    let name = if found { "any" } else { "all" };
+    let imported = if found { tags.any } else { tags.all };
     let check = check_id(
         CheckedRule::Comprehension,
         if found {
@@ -1405,10 +1476,7 @@ fn quantifier(
     let start = widen_u64(looped.start);
     let end = widen_u64(expr_at(in ast, body.b).end);
     let text = quantifier_text(in ast, in bytes, looped, test, found);
-    if !imports(in tokens, in bytes, in "core::iter", in name)
-        || has_comment(in tokens, start, end)
-        || !balanced(in bytes, start, end)
-    {
+    if !imported || has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
         advise(inout checks.found, check, fi, start, end);
     } else {
         repair(inout checks, check, fi, start, end, in text.as_slice());
@@ -1459,6 +1527,7 @@ fn running_maximum(
     f: FnNode,
     fi: u64,
     block: ExprNode,
+    max_imported: bool,
     inout checks: Checks,
 ) {
     let count = list_len(in ast, block.a);
@@ -1474,13 +1543,7 @@ fn running_maximum(
         }
         let best = binding(in ast, start_value.pat);
         let looped = expr_at(in ast, loop_statement.value);
-        if best == none()
-            || looped.kind != EX_FOR
-            || !text_is(
-                in squeeze_expr(in tokens, in bytes, expr_at(in ast, start_value.value)),
-                in "0",
-            )
-        {
+        if best == none() || looped.kind != EX_FOR || !is_zero_literal(in ast, start_value.value) {
             continue;
         }
         let inner = expr_at(in ast, looped.c);
@@ -1580,7 +1643,7 @@ fn running_maximum(
         put_expr(inout text, in bytes, expr_at(in ast, looped.b));
         put(inout text, in " } ?? 0;");
         if !once
-            || !imports(in tokens, in bytes, in "core::iter", in "max")
+            || !max_imported
             || has_comment(in tokens, start, end)
             || !balanced(in bytes, start, end)
         {
@@ -1656,6 +1719,7 @@ fn append_run(
     in bytes: Slice[u8],
     fi: u64,
     block: ExprNode,
+    fmt_imported: bool,
     inout checks: Checks,
 ) {
     let count = list_len(in ast, block.a);
@@ -1717,7 +1781,7 @@ fn append_run(
         put(inout calls, in " };");
         let start = widen_u64(new_value.start);
         if !writers
-            || !imports(in tokens, in bytes, in "std/fmt", in "fmt")
+            || !fmt_imported
             || has_comment(in tokens, start, end)
             || !balanced(in bytes, start, end)
         {
@@ -1917,9 +1981,6 @@ fn plain_arm(
         return false;
     }
     let value = expr_at(in ast, body);
-    if value.kind == EX_LITERAL {
-        return false;
-    }
     let start = widen_u64(p.end);
     let end = widen_u64(value.start);
     if start > end || !text_is(in squeeze(in tokens, in bytes, start, end), in "=>") {
@@ -2116,27 +2177,30 @@ pub fn rewrite_function(
     in bytes: Slice[u8],
     f: FnNode,
     fi: u64,
+    tags: TagImports,
     inout checks: Checks,
 ) {
-    quantifier(in ast, in tokens, in bytes, f, fi, inout checks);
+    quantifier(in ast, in tokens, in bytes, f, fi, tags, inout checks);
 }
 
 pub fn rewrite_expression(
     in ast: Ast,
     in world: LintWorld,
+    in sites: Slice[u32],
     in tokens: Tokens,
     in bytes: Slice[u8],
     f: FnNode,
     fi: u64,
     e: ExprNode,
+    tags: TagImports,
     inout checks: Checks,
 ) {
     if e.kind == EX_CALL {
-        conversion_call(in ast, in world, in tokens, in bytes, fi, e, inout checks);
-        saturating_call(in ast, in tokens, in bytes, fi, e, inout checks);
+        conversion_call(in ast, in world, in sites, in tokens, in bytes, fi, e, inout checks);
+        saturating_call(in ast, in world, in sites, in tokens, in bytes, fi, e, inout checks);
         checked_read(in ast, in world, in tokens, in bytes, fi, e, inout checks);
     } else if e.kind == EX_IF {
-        clamp_cast(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+        clamp_cast(in ast, in world, in sites, in tokens, in bytes, fi, e, inout checks);
         guarded_index(in ast, in world, in tokens, in bytes, fi, e, inout checks);
     } else if e.kind == EX_BINARY {
         complement(in ast, in world, in tokens, in bytes, fi, e, inout checks);
@@ -2147,8 +2211,18 @@ pub fn rewrite_expression(
         index_loop(in ast, in world, in tokens, in bytes, f, fi, e, inout checks);
         push_loop(in ast, in world, in tokens, in bytes, f, fi, e, inout checks);
     } else if e.kind == EX_BLOCK {
-        running_maximum(in ast, in world, in tokens, in bytes, f, fi, e, inout checks);
-        append_run(in ast, in tokens, in bytes, fi, e, inout checks);
+        running_maximum(
+            in ast,
+            in world,
+            in tokens,
+            in bytes,
+            f,
+            fi,
+            e,
+            tags.maximum,
+            inout checks,
+        );
+        append_run(in ast, in tokens, in bytes, fi, e, tags.fmt, inout checks);
     } else if e.kind == EX_STRUCT {
         partial_base(in ast, in world, in tokens, in bytes, f, fi, e, inout checks.found);
     } else if e.kind == EX_MATCH {

@@ -248,7 +248,7 @@ The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fe
 - `init` makes an empty registry and signs its TUF root into `root.json`. The root names a key of its own for the targets, snapshot and timestamp metadata, and only `init` reads the root key's seed: the registry runs on the daily keys and the signed root, as it would with the root key kept offline.
 - `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead. The gate compares a release with the highest stable release below it that has its major number, and a prerelease is not compared. When a higher stable release with that major number is published, the new version has to be a patch of an earlier release with its minor number.
 - `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
-- `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
+- `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart. The server holds the registry it has read, so what it publishes or yanks itself does not rebuild the registry from the whole journal. It reads the journal afresh after a command changes the directory, after a new root and in a new signing period.
 
 `init DIR --kms RING` makes a registry whose daily keys are in the Google Cloud KMS key ring `RING`, `projects/P/locations/L/keyRings/R`, in place of the test seeds. The ring holds a signing key for each of `loom-metadata`, `loom-package`, `loom-countersign` and `loom-log`, each used at version 1: an ECDSA P-256 key with SHA-256 for `loom-metadata`, and Ed25519 keys for the others. The tool reaches them through `gcloud`, the one `VESPER_GCLOUD` names or the one on `PATH`, signed in as an account that may sign with the keys and read their public halves. It keeps what Cloud KMS gives in `DIR/kms`, so rebuilding the registry from its journal asks for nothing again. Keep that directory with the registry: an ECDSA signature differs each time it is made, so without it a rebuild serves other bytes under the same metadata versions. Without `--public-url` the root and witness keys are still the test ones, so such a registry is for testing too.
 
@@ -384,9 +384,10 @@ admitted component. Packages without steps need no build context.
 
 `vesper test` and `vesper lint` run the steps only for the package directory,
 not for a file inside it. `vesper lint` reports on the authored files and leaves
-out the generated modules. It runs no steps under `--fix` or `--isolated`, so
-`vesper lint --fix` does not apply to a package with steps. `vesper lint` with
-no path runs them when the current directory is the package directory.
+out the generated modules. `vesper lint --fix` repairs the authored files the same
+way and never writes a generated module. `--isolated` runs no steps. `vesper
+lint` with no path runs them when the current directory is the package
+directory.
 
 ### Declare the inputs and the generated module
 
