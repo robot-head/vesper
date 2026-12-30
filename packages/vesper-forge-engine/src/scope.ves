@@ -15,10 +15,10 @@ use self::expand::{
     N_REF,
     N_STMT,
     N_TUPLE,
-    NONE,
-    SYNTHETIC,
     Tree,
     field,
+    raw_kind,
+    synthetic,
 };
 use @vesper/ast::text::{push_string_literal, try_decode_string};
 use @vesper/front::kinds::k_lower;
@@ -44,7 +44,7 @@ pub struct Defs {
     pub pkg: ChunkSeq[u64],
     pub item: ChunkSeq[u64],
     // A function's row in the parse, a macro's definition number, an
-    // operation's effect (a definition number).
+    // operation's effect (a definition number), 0 where neither applies.
     pub aux: ChunkSeq[u64],
 }
 
@@ -94,13 +94,13 @@ pub fn bytes_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
     a.cmp(in b) < 0
 }
 
-pub fn def_find(in d: Defs, in name: Slice[u8]) -> u64 {
+pub fn def_find(in d: Defs, in name: Slice[u8]) -> Option[u64] {
     for i in 0..d.s.len() {
         if bytes_equal(in d.buf[field(d.s, i)..field(d.e, i)], in name) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 // The builtin definitions of `bind_source`, in item order.
@@ -108,11 +108,11 @@ pub const BUILTIN_FAIL: u64 = 0;
 pub const BUILTIN_FAIL_RAISE: u64 = 1;
 
 pub fn builtin_defs(inout d: Defs) {
-    def_add(inout d, in "Fail".as_bytes(), D_EFFECT, PACKAGE_BUILTIN, 0, NONE);
+    def_add(inout d, in "Fail".as_bytes(), D_EFFECT, PACKAGE_BUILTIN, 0, 0);
     def_add(inout d, in "Fail::raise".as_bytes(), D_OP, PACKAGE_BUILTIN, 1, 0);
-    def_add(inout d, in "wrapping_add".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 2, NONE);
-    def_add(inout d, in "wrapping_mul".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 3, NONE);
-    def_add(inout d, in "wrapping_sub".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 4, NONE);
+    def_add(inout d, in "wrapping_add".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 2, 0);
+    def_add(inout d, in "wrapping_mul".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 3, 0);
+    def_add(inout d, in "wrapping_sub".as_bytes(), D_FUNCTION, PACKAGE_BUILTIN, 4, 0);
 }
 
 // The names `reserved` refuses to a function, macro, type or effect.
@@ -167,9 +167,8 @@ pub struct Walk {
     // origins, then three origin slots.
     pub ops: ChunkSeq[u64],
     pub failed: bool,
-    // The first path that names nothing: its first token and token count
-    // (`NONE` when there is none).
-    pub unbound_first: u64,
+    // The first path that names nothing: its first token and token count.
+    pub unbound_first: Option[u64],
     pub unbound_count: u64,
 }
 
@@ -184,7 +183,7 @@ pub fn walk_new() -> Walk {
         b_tok: ChunkSeq::new[u64](),
         ops: ChunkSeq::new[u64](),
         failed: false,
-        unbound_first: NONE,
+        unbound_first: Option::None,
         unbound_count: 0,
     }
 }
@@ -240,7 +239,7 @@ pub fn path_key(in f: Frag, in src: Slice[u8], first: u64, count: u64) -> ChunkS
 
 // A simple name is already contiguous. Qualified paths need a key
 // without the trivia between their components.
-fn lookup_global(in d: Defs, in f: Frag, in src: Slice[u8], first: u64, count: u64) -> u64 {
+fn lookup_global(in d: Defs, in f: Frag, in src: Slice[u8], first: u64, count: u64) -> Option[u64] {
     if count == 1 {
         return def_find(in d, in src[field(f.s, first)..field(f.e, first)]);
     }
@@ -249,7 +248,7 @@ fn lookup_global(in d: Defs, in f: Frag, in src: Slice[u8], first: u64, count: u
 }
 
 // The nearest binder in scope with the token's origin and spelling.
-fn lookup_local(in w: Walk, in f: Frag, in src: Slice[u8], token: u64) -> u64 {
+fn lookup_local(in w: Walk, in f: Frag, in src: Slice[u8], token: u64) -> Option[u64] {
     let origin = field(f.origin, token);
     let name = src[field(f.s, token)..field(f.e, token)];
     let mut i = w.sc_tok.len();
@@ -261,22 +260,22 @@ fn lookup_local(in w: Walk, in f: Frag, in src: Slice[u8], token: u64) -> u64 {
         if field(w.sc_org, i) == origin {
             let other = field(w.sc_tok, i);
             if bytes_equal(in src[field(f.s, other)..field(f.e, other)], in name) {
-                return field(w.sc_bid, i);
+                return Option::Some(field(w.sc_bid, i));
             }
         }
     }
-    NONE
+    Option::None
 }
 
 fn note_unbound(inout w.{unbound_count, unbound_first}: Walk, first: u64, count: u64) {
-    if w.unbound_first == NONE {
-        w.unbound_first = first;
+    if !w.unbound_first.is_some() {
+        w.unbound_first = Option::Some(first);
         w.unbound_count = count;
     }
 }
 
-// Resolves the path of the reference node `n`; a global is a call target
-// the caller records.
+// Resolves the path of the reference node `n`. A global is a call target
+// the caller records, so its definition number is returned.
 fn resolve_path(
     inout w: Walk,
     in f: Frag,
@@ -285,67 +284,63 @@ fn resolve_path(
     inout t.{c, d, a, b}: Tree,
     n: u64,
     callee: bool,
-) -> u64 {
+) -> Option[u64] {
     let first = field(t.a, n);
     let count = field(t.b, n);
     let origin = field(f.origin, first);
     for k in 0..count {
         let at = first +% (k *% 2);
-        if field(f.origin, at) != origin || field(f.s, at) == SYNTHETIC {
+        if field(f.origin, at) != origin || synthetic(in f, at) {
             w.failed = true;
-            return NONE;
+            return Option::None;
         }
     }
     if count == 1 && !callee {
-        let bid = lookup_local(in w, in f, in src, first);
-        if bid != NONE {
+        if let Option::Some(bid) = lookup_local(in w, in f, in src, first) {
             t.c.try_set(n, RES_LOCAL);
             t.d.try_set(n, bid);
-            return NONE;
+            return Option::None;
         }
     }
     if !callee {
         // A global used as a value is not a call target; a name that is
         // nothing at all is unbound.
-        if lookup_global(in d, in f, in src, first, count) == NONE {
+        if !lookup_global(in d, in f, in src, first, count).is_some() {
             note_unbound(inout w, first, count);
         }
         w.failed = true;
-        return NONE;
+        return Option::None;
     }
     if count == 1 {
-        let bid = lookup_local(in w, in f, in src, first);
-        if bid != NONE {
+        if lookup_local(in w, in f, in src, first).is_some() {
             // A call through a local: an indirect call.
             w.failed = true;
-            return NONE;
+            return Option::None;
         }
     }
-    let def = lookup_global(in d, in f, in src, first, count);
-    if def == NONE {
+    let Option::Some(def) = lookup_global(in d, in f, in src, first, count) else {
         note_unbound(inout w, first, count);
         w.failed = true;
-        return NONE;
-    }
+        return Option::None;
+    };
     let kind = field(d.kind, def);
     if kind != D_FUNCTION && kind != D_OP {
         w.failed = true;
-        return NONE;
+        return Option::None;
     }
     // The built-in `Fail::raise` carries a type argument the port does not
     // resolve.
     if field(d.pkg, def) == PACKAGE_BUILTIN && field(d.item, def) == BUILTIN_FAIL_RAISE {
         w.failed = true;
-        return NONE;
+        return Option::None;
     }
     t.c.try_set(n, RES_GLOBAL);
     t.d.try_set(n, def);
-    def
+    Option::Some(def)
 }
 
 pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout t: Tree, n: u64) {
-    if w.failed || n == NONE {
-        w.failed = true;
+    if w.failed {
         return;
     }
     let kind = field(t.kind, n);
@@ -369,11 +364,11 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
             w.failed = true;
             return;
         }
-        let def = resolve_path(inout w, in f, in src, in d, inout t, callee, true);
-        if w.failed || def == NONE {
+        let resolved = resolve_path(inout w, in f, in src, in d, inout t, callee, true);
+        let Option::Some(def) = resolved else {
             w.failed = true;
             return;
-        }
+        };
         let open = field(t.b, n);
         let close = field(t.c, n);
         let first_token = field(t.a, callee);
@@ -381,9 +376,9 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
         w.ops.push(first_token);
         w.ops.push(def);
         w.ops.push(0);
-        w.ops.push(NONE);
-        w.ops.push(NONE);
-        w.ops.push(NONE);
+        for _ in 0..OP_ORIGIN_SLOTS {
+            w.ops.push(0);
+        }
         add_origin(inout w, at, field(f.origin, open));
         add_origin(inout w, at, field(f.origin, close));
         let path_count = field(t.b, callee);
@@ -414,8 +409,8 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
                 walk_node(inout w, in f, in src, in d, inout t, field(t.a, s));
             }
         }
-        let tail = field(t.e, n);
-        if tail != NONE {
+        for i in 0..field(t.e, n) {
+            let tail = field(t.kids, (first +% field(t.d, n)) +% i);
             walk_node(inout w, in f, in src, in d, inout t, tail);
         }
         w.sc_tok.truncate(mark);
@@ -428,7 +423,7 @@ pub fn walk_node(inout w: Walk, in f: Frag, in src: Slice[u8], in d: Defs, inout
 
 // Whether a binder spelling is one `validate_binder` accepts.
 pub fn binder_ok(in f: Frag, in src: Slice[u8], token: u64) -> bool {
-    if field(f.raw, token) != widen_u64(k_lower()) {
+    if raw_kind(in f, token).unwrap_or(0) != widen_u64(k_lower()) {
         return false;
     }
     let text = src[field(f.s, token)..field(f.e, token)];
@@ -466,10 +461,6 @@ pub fn out_new() -> Out {
 }
 
 fn emit(inout o.{failed, seg_e, seg_s, seg_tok, text}: Out, in text: Slice[u8], token: u64) {
-    if token == NONE {
-        o.failed = true;
-        return;
-    }
     let start = o.text.len();
     o.text.extend(in text);
     record_segment(inout o, start, token);
@@ -535,7 +526,7 @@ pub fn fresh_numbers(in f: Frag, in src: Slice[u8], in d: Defs, count: u64) -> C
         reserve_local(inout taken, in d.buf[field(d.s, i)..field(d.e, i)]);
     }
     for i in 0..f.class.len() {
-        if field(f.class, i) == F_IDENT && field(f.s, i) != SYNTHETIC {
+        if field(f.class, i) == F_IDENT && !synthetic(in f, i) {
             reserve_local(inout taken, in src[field(f.s, i)..field(f.e, i)]);
         }
     }
@@ -566,12 +557,11 @@ fn narrow_u8(n: u64) -> u8 {
 }
 
 fn anchor_ok(in f: Frag, token: u64) -> bool {
-    token != NONE && field(f.s, token) != SYNTHETIC
+    !synthetic(in f, token)
 }
 
 pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: Tree, n: u64) {
-    if o.failed || n == NONE {
-        o.failed = true;
+    if o.failed {
         return;
     }
     let kind = field(t.kind, n);
@@ -698,8 +688,8 @@ pub fn emit_node(inout o: Out, in f: Frag, in src: Slice[u8], in d: Defs, in t: 
                 emit(inout o, in ";".as_bytes(), open);
             }
         }
-        let tail = field(t.e, n);
-        if tail != NONE {
+        for i in 0..field(t.e, n) {
+            let tail = field(t.kids, (first +% field(t.d, n)) +% i);
             emit(inout o, in " ".as_bytes(), open);
             emit_node(inout o, in f, in src, in d, in t, tail);
         }
