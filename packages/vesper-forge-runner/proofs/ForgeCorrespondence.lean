@@ -3509,7 +3509,7 @@ theorem indexed_gate {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow
 
 open ForgeHost
 
-abbrev FindResume := UInt64 → UInt64 → UInt64 → Words → Words → UInt64 → UInt64
+abbrev FindResume := UInt64 → UInt64 → UInt64 → Words → Words → UInt64 → Option UInt64
 
 def runFind (stop : FindResume) : Nat → FindResume
   | 0 => stop
@@ -3521,10 +3521,10 @@ def runFind (stop : FindResume) : Nat → FindResume
       («open_$block_find_definition_5» check)
     «open_$block_find_definition_1» pkg «open_$block_find_definition_3»
 
-def scanDefinitions (pkgs items : Words) (key : DefinitionId) : Nat → UInt64 → UInt64
-  | 0, _ => GATE_NONE
+def scanDefinitions (pkgs items : Words) (key : DefinitionId) : Nat → UInt64 → Option UInt64
+  | 0, _ => none
   | r + 1, i =>
-    if at_c pkgs i = key.pkg ∧ at_c items i = key.item then i
+    if at_c pkgs i = key.pkg ∧ at_c items i = key.item then some i
     else scanDefinitions pkgs items key r (i + 1)
 
 abbrev findStride : Nat := 7
@@ -3572,7 +3572,7 @@ theorem find_loop (stop : FindResume) (pkgs items : Words) (key : DefinitionId)
           true_and, false_and, Bool.false_eq_true, ↓reduceIte]
       all_goals first | rfl | exact fuel (f - findStride) (by omega)
 
-def findDefinition (stop : FindResume) (pkgs items : Words) (key : DefinitionId) : UInt64 :=
+def findDefinition (stop : FindResume) (pkgs items : Words) (key : DefinitionId) : Option UInt64 :=
   open_find_definition («open_$block_find_definition_0» (runFind stop (pkgs.size.toUInt64.toNat + 1)))
     pkgs items key.pkg key.item
 
@@ -3595,10 +3595,8 @@ theorem emitted_find (stop : FindResume) (pkgs items : Words) (key : DefinitionI
 def sameDefinition (key d : DefinitionId) : Bool :=
   d.pkg == key.pkg && d.item == key.item
 
-def firstDefinition (keys : List DefinitionId) (key : DefinitionId) (start : Nat) : UInt64 :=
-  match keys.findIdx? (sameDefinition key) with
-  | none => GATE_NONE
-  | some j => (start + j).toUInt64
+def firstDefinition (keys : List DefinitionId) (key : DefinitionId) (start : Nat) : Option UInt64 :=
+  (keys.findIdx? (sameDefinition key)).map fun j => (start + j).toUInt64
 
 theorem scan_first {keys : List DefinitionId} {pkgs items : Words} {i : UInt64}
     (left : Segment pkgs i.toNat (keys.map (·.pkg)))
@@ -3616,7 +3614,12 @@ theorem scan_first {keys : List DefinitionId} {pkgs items : Words} {i : UInt64}
     · simp
     · rw [next, (segment_tail left).2]
       unfold firstDefinition
-      cases rest.findIdx? (sameDefinition key) <;> simp [Nat.add_assoc, Nat.add_comm]
+      cases rest.findIdx? (sameDefinition key) with
+      | none => rfl
+      | some j =>
+        simp only [Option.map_some, Option.map_map, Function.comp_apply, Option.some.injEq]
+        congr 1
+        omega
 
 theorem find_first (stop : FindResume) (keys : List DefinitionId) (key : DefinitionId)
     (fits : keys.length < 2^64) :
@@ -3634,49 +3637,41 @@ theorem same_definition {key d : DefinitionId} : sameDefinition key d = true ↔
   simp [sameDefinition]
 
 theorem first_missing {keys : List DefinitionId} {key : DefinitionId}
-    (room : keys.length ≤ GATE_NONE.toNat) :
-    firstDefinition keys key 0 = GATE_NONE ↔ key ∉ keys := by
-  unfold firstDefinition
-  cases result : keys.findIdx? (sameDefinition key) with
-  | none =>
-    simp only [eq_self, true_iff]
-    intro h
-    have absent := (List.findIdx?_eq_none_iff.mp result) key h
-    simp [sameDefinition] at absent
-  | some j =>
-    obtain ⟨bound, found, _⟩ := List.findIdx?_eq_some_iff_getElem.mp result
-    have equal : keys[j] = key := same_definition.mp found
-    have present : key ∈ keys := equal ▸ List.getElem_mem bound
-    have fits := UInt64.toNat_lt GATE_NONE
-    have size : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
-    simp only [Nat.zero_add, present, not_true_eq_false, iff_false, ← UInt64.toNat_inj, size]
-    omega
+    (_room : keys.length ≤ GATE_NONE.toNat) :
+    firstDefinition keys key 0 = none ↔ key ∉ keys := by
+  rw [firstDefinition, Option.map_eq_none_iff, List.findIdx?_eq_none_iff]
+  constructor
+  · intro absent present
+    have := absent key present
+    simp [sameDefinition] at this
+  · intro absent d present
+    cases result : sameDefinition key d with
+    | false => rfl
+    | true => exact absurd (same_definition.mp result ▸ present) absent
 
 theorem first_present {keys : List DefinitionId} {key : DefinitionId}
     (room : keys.length ≤ GATE_NONE.toNat) {j : Nat} (bound : j < keys.length) :
-    firstDefinition keys key 0 = j.toUInt64 ↔
+    firstDefinition keys key 0 = some j.toUInt64 ↔
       keys[j] = key ∧ ∀ i, (h : i < j) → keys[i] ≠ key := by
   have fits := UInt64.toNat_lt GATE_NONE
   have size : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
-  suffices firstDefinition keys key 0 = j.toUInt64 ↔ keys.findIdx? (sameDefinition key) = some j by
+  suffices firstDefinition keys key 0 = some j.toUInt64 ↔ keys.findIdx? (sameDefinition key) = some j by
     rw [this, List.findIdx?_eq_some_iff_getElem]
     simp [bound, same_definition]
   unfold firstDefinition
   cases result : keys.findIdx? (sameDefinition key) with
-  | none =>
-    simp only [reduceCtorEq, iff_false, ← UInt64.toNat_inj, size]
-    omega
+  | none => simp
   | some k =>
     obtain ⟨lt, _⟩ := List.findIdx?_eq_some_iff_getElem.mp result
     have len : k.toUInt64.toNat = k := Nat.mod_eq_of_lt (show k < 2^64 by omega)
-    simp only [Nat.zero_add, Option.some.injEq, ← UInt64.toNat_inj, size, len]
+    simp only [Option.map_some, Nat.zero_add, Option.some.injEq, ← UInt64.toNat_inj, size, len]
 
 def DefinitionSearch (stop : FindResume) (pkgs items : Words)
     (keys : List DefinitionId) (key : DefinitionId) : Prop :=
   let result := findDefinition stop pkgs items key
   Sufficient (fun f => «find_definition$fuel» f pkgs items key.pkg key.item) result ∧
-  (result = GATE_NONE ↔ key ∉ keys) ∧
-  (∀ j, (h : j < keys.length) → (result = j.toUInt64 ↔
+  (result = none ↔ key ∉ keys) ∧
+  (∀ j, (h : j < keys.length) → (result = some j.toUInt64 ↔
     keys[j] = key ∧ ∀ i, (lt : i < j) → keys[i] ≠ key))
 
 theorem definition_search (stop : FindResume) (keys : List DefinitionId) (key : DefinitionId)
@@ -3703,45 +3698,48 @@ theorem indexed_search (stop : FindResume) (stops : IndexStops)
 
 open ForgeHost
 
-def runEnqueue (stop : FindResume) (b : Bfs) (key : DefinitionId) (parent : UInt64) : Unit × Bfs :=
+def runEnqueue (stop : FindResume) (b : Bfs) (key : DefinitionId) (parent : Option UInt64) : Unit × Bfs :=
   let search := fun packages items pkg item => findDefinition stop packages items ⟨pkg, item⟩
   let add := «open_$block_enqueue_1» «open_$block_enqueue_3»
   let skip := «open_$block_enqueue_2» «open_$block_enqueue_3»
   open_enqueue («open_$block_enqueue_0» search add skip) b key.pkg key.item parent
 
-def insertVisit (b : Bfs) (key : DefinitionId) (parent : UInt64) : Bfs :=
+def insertVisit (b : Bfs) (key : DefinitionId) (parent : Option UInt64) : Bfs :=
   { b with
     par_pkg := b.par_pkg.push key.pkg
     par_item := b.par_item.push key.item
     par_parent := b.par_parent.push parent
     q := b.q.push b.par_pkg.size.toUInt64 }
 
-abbrev enqueueBranches : Nat := 2
-abbrev enqueueCost : Nat := 2 + enqueueBranches
+abbrev enqueueCost : Nat := 1
 
-theorem emitted_enqueue (stop : FindResume) (b : Bfs) (key : DefinitionId) (parent : UInt64) :
+theorem emitted_enqueue (stop : FindResume) (b : Bfs) (key : DefinitionId) (parent : Option UInt64) :
     let result := runEnqueue stop b key parent
     let found := findDefinition stop b.par_pkg b.par_item key
-    result = ((), if found = GATE_NONE then insertVisit b key parent else b) ∧
+    result = ((), if found = none then insertVisit b key parent else b) ∧
     Sufficient (fun f => «enqueue$fuel» f b key.pkg key.item parent) result := by
   obtain ⟨cost, fuel⟩ := (emitted_find stop b.par_pkg b.par_item key).2
   constructor
   · simp only [runEnqueue, open_enqueue, «open_$block_enqueue_0», «open_$block_enqueue_1»,
-      «open_$block_enqueue_2», «open_$block_enqueue_3», Id.run, pure, beq_iff_eq]
-    split <;> split <;> first | rfl | contradiction
+      «open_$block_enqueue_2», «open_$block_enqueue_3», «Option::is_none», «$block_Option::is_none_0»,
+      «$block_Option::is_none_1», «$block_Option::is_none_2», «$block_Option::is_none_3»,
+      Id.run, pure]
+    rcases (findDefinition stop b.par_pkg b.par_item ⟨key.pkg, key.item⟩).eq_none_or_eq_some with
+      h | ⟨j, h⟩ <;> simp [h, insertVisit]
   · refine ⟨cost + enqueueCost, ?_⟩
     intro f enough
     let spare := f - enqueueCost
     have total : f = spare + enqueueCost := by unfold spare; omega
-    have lookup := fuel (spare + enqueueBranches) (by unfold spare; omega)
+    have lookup := fuel spare (by unfold spare; omega)
     rw [total]
-    simp only [«enqueue$fuel», «$block_enqueue_0$fuel», lookup, Option.bind_eq_bind, Option.bind_some,
-      «$block_enqueue_1$fuel», «$block_enqueue_2$fuel», «$block_enqueue_3$fuel», runEnqueue,
+    simp only [«enqueue$fuel», lookup, Option.bind_eq_bind, Option.bind_some, runEnqueue,
       open_enqueue, «open_$block_enqueue_0», «open_$block_enqueue_1», «open_$block_enqueue_2»,
-      «open_$block_enqueue_3», Id.run, pure, beq_iff_eq]
-    split <;> rfl
+      «open_$block_enqueue_3», «Option::is_none», «$block_Option::is_none_0»,
+      «$block_Option::is_none_1», «$block_Option::is_none_2», «$block_Option::is_none_3», Id.run, pure]
+    rcases (findDefinition stop b.par_pkg b.par_item ⟨key.pkg, key.item⟩).eq_none_or_eq_some with
+      h | ⟨j, h⟩ <;> simp [h]
 
-structure QueueColumns (b : Bfs) (ids : List DefinitionId) (parents : List UInt64) : Prop where
+structure QueueColumns (b : Bfs) (ids : List DefinitionId) (parents : List (Option UInt64)) : Prop where
   packages : b.par_pkg = (ids.map (·.pkg)).toArray
   items : b.par_item = (ids.map (·.item)).toArray
   ancestors : b.par_parent = parents.toArray
@@ -3750,15 +3748,15 @@ structure QueueColumns (b : Bfs) (ids : List DefinitionId) (parents : List UInt6
 theorem empty_queue (b : Bfs) : QueueColumns (bfs_clear b).2 [] [] :=
   ⟨rfl, rfl, rfl, rfl⟩
 
-theorem extend_queue {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
-    (columns : QueueColumns b ids parents) (key : DefinitionId) (parent : UInt64) :
+theorem extend_queue {b : Bfs} {ids : List DefinitionId} {parents : List (Option UInt64)}
+    (columns : QueueColumns b ids parents) (key : DefinitionId) (parent : Option UInt64) :
     QueueColumns (insertVisit b key parent) (ids ++ [key]) (parents ++ [parent]) := by
   constructor <;> simp [insertVisit, columns.packages, columns.items, columns.ancestors, columns.queue,
     List.range_succ]
 
-theorem enqueue_first {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+theorem enqueue_first {b : Bfs} {ids : List DefinitionId} {parents : List (Option UInt64)}
     (columns : QueueColumns b ids parents) (room : ids.length ≤ GATE_NONE.toNat)
-    (stop : FindResume) (key : DefinitionId) (parent : UInt64) :
+    (stop : FindResume) (key : DefinitionId) (parent : Option UInt64) :
     let result := runEnqueue stop b key parent
     (key ∈ ids → result.2 = b) ∧
     (key ∉ ids → result.2 = insertVisit b key parent ∧
@@ -3780,16 +3778,16 @@ inductive ReachableId (edge : GraphStep) (root : DefinitionId) : DefinitionId �
   | link {a b} : ReachableId edge root a → edge a b → ReachableId edge root b
 
 inductive Discovery (edge : GraphStep) (root : DefinitionId) :
-    List DefinitionId → List UInt64 → Prop where
-  | start : Discovery edge root [root] [GATE_NONE]
+    List DefinitionId → List (Option UInt64) → Prop where
+  | start : Discovery edge root [root] [none]
   | step {ids parents parent src dst} :
       Discovery edge root ids parents → ids[UInt64.toNat parent]? = some src →
-      edge src dst → dst ∉ ids → Discovery edge root (ids ++ [dst]) (parents ++ [parent])
+      edge src dst → dst ∉ ids → Discovery edge root (ids ++ [dst]) (parents ++ [some parent])
 
 theorem discovery_order {edge : GraphStep} {root : DefinitionId}
-    {ids : List DefinitionId} {parents : List UInt64} (tree : Discovery edge root ids parents) :
+    {ids : List DefinitionId} {parents : List (Option UInt64)} (tree : Discovery edge root ids parents) :
     ids.Nodup ∧ parents.length = ids.length ∧ root ∈ ids ∧
-    ∀ i p, parents[i]? = some p → (i = 0 ∧ p = GATE_NONE) ∨ p.toNat < i := by
+    ∀ i p, parents[i]? = some p → (i = 0 ∧ p = none) ∨ ∃ q, p = some q ∧ q.toNat < i := by
   induction tree with
   | start =>
     refine ⟨by simp, rfl, by simp, ?_⟩
@@ -3814,11 +3812,10 @@ theorem discovery_order {edge : GraphStep} {root : DefinitionId}
           omega
         simp [last] at h
         subst p
-        right
-        omega
+        exact Or.inr ⟨parent, rfl, by omega⟩
 
 theorem discovery_sound {edge : GraphStep} {root : DefinitionId}
-    {ids : List DefinitionId} {parents : List UInt64} (tree : Discovery edge root ids parents) :
+    {ids : List DefinitionId} {parents : List (Option UInt64)} (tree : Discovery edge root ids parents) :
     ∀ key ∈ ids, ReachableId edge root key := by
   induction tree with
   | start => simpa using ReachableId.start (edge := edge) (root := root)
@@ -3830,35 +3827,35 @@ theorem discovery_sound {edge : GraphStep} {root : DefinitionId}
     · exact .link (ih _ (List.mem_of_getElem? fromId)) link
 
 structure Visited (edge : GraphStep) (root : DefinitionId) (b : Bfs)
-    (ids : List DefinitionId) (parents : List UInt64) : Prop where
+    (ids : List DefinitionId) (parents : List (Option UInt64)) : Prop where
   columns : QueueColumns b ids parents
   tree : Discovery edge root ids parents
 
 theorem root_visit (stop : FindResume) (edge : GraphStep) (root : DefinitionId) (b : Bfs) :
-    Visited edge root (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2 [root] [GATE_NONE] := by
-  have insert := (enqueue_first (empty_queue b) (by simp) stop root GATE_NONE).2 (by simp)
+    Visited edge root (runEnqueue stop (bfs_clear b).2 root none).2 [root] [none] := by
+  have insert := (enqueue_first (empty_queue b) (by simp) stop root none).2 (by simp)
   exact ⟨insert.2, .start⟩
 
 theorem next_visit {edge : GraphStep} {root : DefinitionId} {b : Bfs}
-    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    {ids : List DefinitionId} {parents : List (Option UInt64)} (h : Visited edge root b ids parents)
     (room : ids.length ≤ GATE_NONE.toNat) (stop : FindResume)
     (parent : UInt64) {src dst : DefinitionId}
     (fromId : ids[parent.toNat]? = some src) (link : edge src dst) :
-    let result := runEnqueue stop b dst parent
-    Sufficient (fun f => «enqueue$fuel» f b dst.pkg dst.item parent) result ∧
+    let result := runEnqueue stop b dst (some parent)
+    Sufficient (fun f => «enqueue$fuel» f b dst.pkg dst.item (some parent)) result ∧
     ∃ more previous, Visited edge root result.2 more previous ∧ ids <+: more ∧
       (∀ key, key ∈ more ↔ key ∈ ids ∨ key = dst) ∧
       (dst ∈ ids → result.2 = b) := by
-  have put := enqueue_first h.columns room stop dst parent
-  refine ⟨(emitted_enqueue stop b dst parent).2, ?_⟩
+  have put := enqueue_first h.columns room stop dst (some parent)
+  refine ⟨(emitted_enqueue stop b dst (some parent)).2, ?_⟩
   by_cases old : dst ∈ ids
   · refine ⟨ids, parents, by rwa [put.1 old], by simp, ?_, put.1⟩
     intro key
     exact ⟨Or.inl, fun p => p.elim id (fun eq => eq.symm ▸ old)⟩
-  · exact ⟨ids ++ [dst], parents ++ [parent], ⟨(put.2 old).2, .step h.tree fromId link old⟩,
+  · exact ⟨ids ++ [dst], parents ++ [some parent], ⟨(put.2 old).2, .step h.tree fromId link old⟩,
       by simp, by simp, put.1⟩
 
-theorem queue_head {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+theorem queue_head {b : Bfs} {ids : List DefinitionId} {parents : List (Option UInt64)}
     (columns : QueueColumns b ids parents) (room : ids.length ≤ GATE_NONE.toNat) (i : UInt64) :
     (i < b.q.size.toUInt64 ↔ i.toNat < ids.length) ∧
     ∀ src, ids[i.toNat]? = some src →
@@ -3874,7 +3871,7 @@ theorem queue_head {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
     refine ⟨?_, ?_, ?_⟩ <;> apply word_present <;> simp [lt, eq]
 
 theorem discovery_closed {edge : GraphStep} {root : DefinitionId} {ids : List DefinitionId}
-    {parents : List UInt64} (tree : Discovery edge root ids parents)
+    {parents : List (Option UInt64)} (tree : Discovery edge root ids parents)
     (closed : ∀ src ∈ ids, ∀ dst, edge src dst → dst ∈ ids) :
     ∀ key, key ∈ ids ↔ ReachableId edge root key := by
   intro key
@@ -3892,7 +3889,7 @@ structure GraphDomain (edge : GraphStep) (root : DefinitionId) where
   room : keys.length ≤ GATE_NONE.toNat
 
 theorem discovery_bound {edge : GraphStep} {root : DefinitionId} {ids : List DefinitionId}
-    {parents : List UInt64} (tree : Discovery edge root ids parents) (domain : GraphDomain edge root) :
+    {parents : List (Option UInt64)} (tree : Discovery edge root ids parents) (domain : GraphDomain edge root) :
     ids.length ≤ domain.keys.length := by
   apply (discovery_order tree).1.length_le_of_subset
   intro key member
@@ -3904,7 +3901,7 @@ def runChildren (stop : FindResume) (b : Bfs) (parent : UInt64) (children : List
   children.foldl (fun state dst => (runEnqueue stop state dst parent).2) b
 
 theorem visit_children {edge : GraphStep} {root : DefinitionId} {b : Bfs}
-    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    {ids : List DefinitionId} {parents : List (Option UInt64)} (h : Visited edge root b ids parents)
     (domain : GraphDomain edge root) (stop : FindResume) (parent : UInt64)
     {src : DefinitionId} (fromId : ids[parent.toNat]? = some src)
     (children : List DefinitionId) (links : ∀ dst ∈ children, edge src dst) :
@@ -3930,7 +3927,7 @@ def Processed (edge : GraphStep) (ids : List DefinitionId) (head : Nat) : Prop :
   ∀ i < head, ∀ src, ids[i]? = some src → ∀ dst, edge src dst → dst ∈ ids
 
 theorem process_head {edge : GraphStep} {root : DefinitionId} {b : Bfs}
-    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    {ids : List DefinitionId} {parents : List (Option UInt64)} (h : Visited edge root b ids parents)
     (domain : GraphDomain edge root) (stop : FindResume) (head : UInt64)
     (done : Processed edge ids head.toNat)
     {src : DefinitionId} (fromId : ids[head.toNat]? = some src)
@@ -3960,7 +3957,7 @@ theorem process_head {edge : GraphStep} {root : DefinitionId} {b : Bfs}
   · exact Or.inl (done i (by omega) origin hi dst link)
 
 theorem queue_complete {edge : GraphStep} {root : DefinitionId} {b : Bfs}
-    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    {ids : List DefinitionId} {parents : List (Option UInt64)} (h : Visited edge root b ids parents)
     (domain : GraphDomain edge root) (head : UInt64)
     (done : Processed edge ids head.toNat) (exit : ¬ head < b.q.size.toUInt64) :
     ∀ key, key ∈ ids ↔ ReachableId edge root key := by
@@ -3987,7 +3984,7 @@ def visitQueue (stop : FindResume) (children : Children) : Nat → UInt64 → Bf
     else b
 
 theorem visit_closure {children : Children} {root : DefinitionId} {b : Bfs}
-    {ids : List DefinitionId} {parents : List UInt64} (h : Visited (childStep children) root b ids parents)
+    {ids : List DefinitionId} {parents : List (Option UInt64)} (h : Visited (childStep children) root b ids parents)
     (domain : GraphDomain (childStep children) root) (stop : FindResume) (head : UInt64)
     (done : Processed (childStep children) ids head.toNat)
     (rounds : Nat) (enough : domain.keys.length - head.toNat < rounds) :
@@ -4016,7 +4013,7 @@ theorem visit_closure {children : Children} {root : DefinitionId} {b : Bfs}
 noncomputable def fuelChildren (f : Nat) (parent : UInt64) : List DefinitionId → Bfs → Option Bfs
   | [], b => some b
   | child :: rest, b => do
-    let result ← «enqueue$fuel» f b child.pkg child.item parent
+    let result ← «enqueue$fuel» f b child.pkg child.item (some parent)
     fuelChildren f parent rest result.2
 
 theorem children_ready (stop : FindResume) (parent : UInt64) (children : List DefinitionId) (b : Bfs) :
@@ -4024,8 +4021,8 @@ theorem children_ready (stop : FindResume) (parent : UInt64) (children : List De
   induction children generalizing b with
   | nil => exact ⟨0, fun _ _ => rfl⟩
   | cons child rest ih =>
-    obtain ⟨start, visit⟩ := (emitted_enqueue stop b child parent).2
-    obtain ⟨later, tail⟩ := ih (runEnqueue stop b child parent).2
+    obtain ⟨start, visit⟩ := (emitted_enqueue stop b child (some parent)).2
+    obtain ⟨later, tail⟩ := ih (runEnqueue stop b child (some parent)).2
     refine ⟨start + later, ?_⟩
     intro f enough
     have found := visit f (by omega)
@@ -4068,18 +4065,18 @@ theorem queue_ready (stop : FindResume) (children : Children) (rounds : Nat) (he
 theorem enqueue_closure (children : Children) (root : DefinitionId)
     (domain : GraphDomain (childStep children) root) (stop : FindResume) (b : Bfs)
     (rounds : Nat) (enough : domain.keys.length < rounds) :
-    let initial := (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2
+    let initial := (runEnqueue stop (bfs_clear b).2 root none).2
     let result := visitQueue stop children rounds 0 initial
     Sufficient (fun f => do
-      let first ← «enqueue$fuel» f (bfs_clear b).2 root.pkg root.item GATE_NONE
+      let first ← «enqueue$fuel» f (bfs_clear b).2 root.pkg root.item none
       fuelQueue f children rounds 0 first.2) result ∧
     ∃ ids parents, QueueColumns result ids parents ∧ ids.Nodup ∧
-      (∀ i p, parents[i]? = some p → (i = 0 ∧ p = GATE_NONE) ∨ p.toNat < i) ∧
+      (∀ i p, parents[i]? = some p → (i = 0 ∧ p = none) ∨ ∃ q, p = some q ∧ q.toNat < i) ∧
       ∀ key, key ∈ ids ↔ ReachableId (childStep children) root key := by
   constructor
-  · obtain ⟨initial, visit⟩ := (emitted_enqueue stop (bfs_clear b).2 root GATE_NONE).2
+  · obtain ⟨initial, visit⟩ := (emitted_enqueue stop (bfs_clear b).2 root none).2
     obtain ⟨later, run⟩ := queue_ready stop children rounds 0
-      (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2
+      (runEnqueue stop (bfs_clear b).2 root none).2
     refine ⟨initial + later, ?_⟩
     intro f enough
     have found := visit f (by omega)
@@ -4122,13 +4119,13 @@ theorem graph_visits (nodes : List NodeRow) (root : DefinitionId)
     (room : (graphTargets nodes).length < GATE_NONE.toNat)
     (stop : FindResume) (b : Bfs) :
     let rounds := (graphDomain nodes root room).keys.length + 1
-    let initial := (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2
+    let initial := (runEnqueue stop (bfs_clear b).2 root none).2
     let result := visitQueue stop (graphChildren nodes) rounds 0 initial
     Sufficient (fun f => do
-      let first ← «enqueue$fuel» f (bfs_clear b).2 root.pkg root.item GATE_NONE
+      let first ← «enqueue$fuel» f (bfs_clear b).2 root.pkg root.item none
       fuelQueue f (graphChildren nodes) rounds 0 first.2) result ∧
     ∃ ids parents, QueueColumns result ids parents ∧ ids.Nodup ∧
-      (∀ i p, parents[i]? = some p → (i = 0 ∧ p = GATE_NONE) ∨ p.toNat < i) ∧
+      (∀ i p, parents[i]? = some p → (i = 0 ∧ p = none) ∨ ∃ q, p = some q ∧ q.toNat < i) ∧
       ∀ key, key ∈ ids ↔ ReachableId (childStep (graphChildren nodes)) root key :=
   enqueue_closure _ root (graphDomain nodes root room) stop b _ (Nat.lt_succ_self _)
 
@@ -4266,50 +4263,49 @@ inductive Walk (edge : GraphStep) (root : DefinitionId) : DefinitionId → List 
   | start : Walk edge root root [root]
   | step {src dst trail} : Walk edge root src trail → edge src dst → Walk edge root dst (trail ++ [dst])
 
-inductive RecordedPath (ids : List DefinitionId) (parents : List UInt64) :
-    UInt64 → List DefinitionId → Prop where
-  | stop : RecordedPath ids parents GATE_NONE []
+inductive RecordedPath (ids : List DefinitionId) (parents : List (Option UInt64)) :
+    Option UInt64 → List DefinitionId → Prop where
+  | stop : RecordedPath ids parents none []
   | visit {i p d rest} :
-      i ≠ GATE_NONE → ids[i.toNat]? = some d → parents[i.toNat]? = some p →
-      RecordedPath ids parents p rest → RecordedPath ids parents i (d :: rest)
+      ids[(UInt64.toNat i)]? = some d → parents[i.toNat]? = some p →
+      RecordedPath ids parents p rest → RecordedPath ids parents (some i) (d :: rest)
 
-theorem keep_path {ids : List DefinitionId} {parents : List UInt64} {i : UInt64}
+theorem keep_path {ids : List DefinitionId} {parents : List (Option UInt64)} {i : Option UInt64}
     {trail : List DefinitionId} (path : RecordedPath ids parents i trail)
-    (key : DefinitionId) (parent : UInt64) :
+    (key : DefinitionId) (parent : Option UInt64) :
     RecordedPath (ids ++ [key]) (parents ++ [parent]) i trail := by
   induction path with
   | stop => exact .stop
-  | visit real idAt parentAt _ ih =>
-    refine .visit real ?_ ?_ ih
+  | visit idAt parentAt _ ih =>
+    refine .visit ?_ ?_ ih
     · rwa [List.getElem?_append_left (List.getElem?_eq_some_iff.mp idAt).choose]
     · rwa [List.getElem?_append_left (List.getElem?_eq_some_iff.mp parentAt).choose]
 
 theorem discovery_path {edge : GraphStep} {root key : DefinitionId}
-    {ids : List DefinitionId} {parents : List UInt64}
+    {ids : List DefinitionId} {parents : List (Option UInt64)}
     (tree : Discovery edge root ids parents) (room : ids.length ≤ GATE_NONE.toNat)
     {i : UInt64} (found : ids[i.toNat]? = some key) :
-    ∃ trail, Walk edge root key trail ∧ RecordedPath ids parents i trail.reverse ∧
+    ∃ trail, Walk edge root key trail ∧ RecordedPath ids parents (some i) trail.reverse ∧
       trail.length ≤ i.toNat + 1 := by
   have before := (List.getElem?_eq_some_iff.mp found).choose
-  have real : i ≠ GATE_NONE := by intro eq; subst i; omega
   induction tree generalizing key i with
   | start =>
     simp only [List.length_singleton] at before
     have zero : i.toNat = 0 := by omega
     simp [zero] at found
     subst key
-    exact ⟨[root], .start, .visit real (by simp [zero]) (by simp [zero]) .stop, by simp⟩
+    exact ⟨[root], .start, .visit (by simp [zero]) (by simp [zero]) .stop, by simp⟩
   | @step ids parents parent src dst prev fromId link _ ih =>
     simp only [List.length_append, List.length_singleton] at room before
     by_cases old : i.toNat < ids.length
     · rw [List.getElem?_append_left old] at found
-      obtain ⟨trail, walk, path, len⟩ := ih (by omega) found old real
-      exact ⟨trail, walk, keep_path path dst parent, len⟩
+      obtain ⟨trail, walk, path, len⟩ := ih (by omega) found old
+      exact ⟨trail, walk, keep_path path dst (some parent), len⟩
     · have last : i.toNat = ids.length := by omega
       have count := (discovery_order prev).2.1
       have p := (List.getElem?_eq_some_iff.mp fromId).choose
-      obtain ⟨trail, walk, path, len⟩ := ih (by omega) fromId p (by intro eq; subst parent; omega)
-      have atEnd : (parents ++ [parent])[i.toNat]? = some parent := by
+      obtain ⟨trail, walk, path, len⟩ := ih (by omega) fromId p
+      have atEnd : (parents ++ [some parent])[i.toNat]? = some (some parent) := by
         rw [List.getElem?_append_right (by omega)]
         simp [last, count]
       have same : dst = key := by
@@ -4318,9 +4314,9 @@ theorem discovery_path {edge : GraphStep} {root key : DefinitionId}
       subst key
       refine ⟨trail ++ [dst], .step walk link, ?_, by simp; omega⟩
       rw [List.reverse_append]
-      exact .visit real found atEnd (keep_path path dst parent)
+      exact .visit found atEnd (keep_path path dst (some parent))
 
-abbrev PathResume := UInt64 → Words → Words → Words → Words → Words → Unit × Words × Words
+abbrev PathResume := Option UInt64 → Words → Array (Option UInt64) → Words → Words → Words → Unit × Words × Words
 
 structure PathStops where
   path : PathResume
@@ -4329,8 +4325,8 @@ structure PathStops where
 def runPath (z : PathStops) : Nat → PathResume
   | 0 => z.path
   | r + 1 =>
-    let finish := «open_$block_build_path_3» («open_$block_build_path_2» (reverseWords z.reverse))
-    let visit := «open_$block_build_path_4» («open_$block_build_path_5» (runPath z r))
+    let finish := «open_$block_build_path_5» («open_$block_build_path_2» (reverseWords z.reverse))
+    let visit := «open_$block_build_path_4» («open_$block_build_path_3» (runPath z r))
     «open_$block_build_path_1» finish visit
 
 abbrev pathStride : Nat := 3
@@ -4339,9 +4335,9 @@ abbrev pathExit : Nat := 3
 def reversePath (pp pi : Words) (trail : List DefinitionId) : Unit × Words × Words :=
   ((), (pp ++ (trail.map (·.pkg)).toArray).reverse, (pi ++ (trail.map (·.item)).toArray).reverse)
 
-theorem path_loop {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+theorem path_loop {b : Bfs} {ids : List DefinitionId} {parents : List (Option UInt64)}
     (columns : QueueColumns b ids parents) (z : PathStops)
-    {i : UInt64} {trail : List DefinitionId} (path : RecordedPath ids parents i trail)
+    {i : Option UInt64} {trail : List DefinitionId} (path : RecordedPath ids parents i trail)
     (pp pi : Words) (r : Nat) (room : trail.length < r)
     (pkgSize : pp.size + trail.length < 2^64) (itemSize : pi.size + trail.length < 2^64) :
     runPath z r i b.par_item b.par_parent b.par_pkg pi pp = reversePath pp pi trail ∧
@@ -4355,9 +4351,8 @@ theorem path_loop {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
     simp only [reversePath, List.map_nil, Array.append_empty]
     constructor
     · rw [hp, runPath]
-      simp only [«open_$block_build_path_1», «open_$block_build_path_3», «open_$block_build_path_2»,
-        Id.run, pure, GATE_NONE, runP, runI]
-      rfl
+      simp only [«open_$block_build_path_1», «open_$block_build_path_5», «open_$block_build_path_2»,
+        Id.run, pure, runP, runI]
     · refine ⟨costP + costI + pathExit, ?_⟩
       intro f enough
       let spare := f - pathExit
@@ -4365,14 +4360,14 @@ theorem path_loop {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
       have pRun := fuelP spare (by unfold spare; omega)
       have iRun := fuelI spare (by unfold spare; omega)
       rw [total]
-      simp only [«$block_build_path_1$fuel», «$block_build_path_3$fuel», «$block_build_path_2$fuel»,
-        GATE_NONE, pRun, iRun, Option.bind_eq_bind, Option.bind_some]
+      simp only [«$block_build_path_1$fuel», «$block_build_path_5$fuel», «$block_build_path_2$fuel»,
+        pRun, iRun, Option.bind_eq_bind, Option.bind_some]
       rfl
-  | @visit i p d rest real idAt parentAt _ ih =>
+  | @visit i p d rest idAt parentAt _ ih =>
     obtain ⟨pops, eq⟩ := Nat.exists_eq_succ_of_ne_zero (show r ≠ 0 by omega)
     have pkg : at_c b.par_pkg i = d.pkg := by apply word_present; simp [columns.packages, idAt]
     have item : at_c b.par_item i = d.item := by apply word_present; simp [columns.items, idAt]
-    have parent : at_c b.par_parent i = p := by apply word_present; simp [columns.ancestors, parentAt]
+    have parent : b.par_parent[i.toNat]? = some p := by simp [columns.ancestors, parentAt]
     simp only [List.length_cons] at room pkgSize itemSize
     obtain ⟨next, cost, fuel⟩ := ih (pp.push d.pkg) (pi.push d.item) pops
       (by omega) (by rw [Array.size_push]; omega) (by rw [Array.size_push]; omega)
@@ -4381,18 +4376,16 @@ theorem path_loop {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
     rw [pathEq]
     constructor
     · rw [eq, runPath]
-      simp only [«open_$block_build_path_1», «open_$block_build_path_4», «open_$block_build_path_5»,
-        Id.run, pure, beq_iff_eq, pkg, item, parent]
-      split
-      · rename_i same; exact (real same).elim
+      simp only [«open_$block_build_path_1», «open_$block_build_path_4», «open_$block_build_path_3»,
+        «Option::unwrap_or», «$block_Option::unwrap_or_0», «$block_Option::unwrap_or_2»,
+        «$block_Option::unwrap_or_3», Id.run, pure, pkg, item, parent]
       exact next
     · refine ⟨cost + pathStride, ?_⟩
       intro f enough
       rw [← Nat.sub_add_cancel (show pathStride ≤ f by omega)]
-      simp only [«$block_build_path_1$fuel», «$block_build_path_4$fuel», «$block_build_path_5$fuel»,
-        beq_iff_eq, pkg, item, parent]
-      split
-      · rename_i same; exact (real same).elim
+      simp only [«$block_build_path_1$fuel», «$block_build_path_4$fuel», «$block_build_path_3$fuel»,
+        «Option::unwrap_or», «$block_Option::unwrap_or_0», «$block_Option::unwrap_or_2»,
+        «$block_Option::unwrap_or_3», Id.run, pure, pkg, item, parent]
       exact fuel _ (by omega)
 
 def pathWords (z : PathStops) (b : Bfs) (i : UInt64) : Unit × Words × Words :=
@@ -4405,10 +4398,10 @@ def pathColumns (trail : List DefinitionId) : Unit × Words × Words :=
 abbrev pathEntry : Nat := 2
 
 theorem emitted_path {edge : GraphStep} {root : DefinitionId} {b : Bfs}
-    {ids : List DefinitionId} {parents : List UInt64} (h : Visited edge root b ids parents)
+    {ids : List DefinitionId} {parents : List (Option UInt64)} (h : Visited edge root b ids parents)
     (room : ids.length ≤ GATE_NONE.toNat) (z : PathStops) {key : DefinitionId} {i : UInt64}
     (found : ids[i.toNat]? = some key) :
-    ∃ trail, Walk edge root key trail ∧ RecordedPath ids parents i trail.reverse ∧
+    ∃ trail, Walk edge root key trail ∧ RecordedPath ids parents (some i) trail.reverse ∧
       trail.length ≤ i.toNat + 1 ∧ pathWords z b i = pathColumns trail ∧
       Sufficient (fun f => «build_path$fuel» f b.par_pkg b.par_item b.par_parent i b.pp b.pi)
         (pathColumns trail) := by
@@ -4432,13 +4425,13 @@ theorem emitted_path {edge : GraphStep} {root : DefinitionId} {b : Bfs}
 theorem queue_witnesses (children : Children) (root : DefinitionId)
     (domain : GraphDomain (childStep children) root) (stop : FindResume) (z : PathStops)
     (b : Bfs) (rounds : Nat) (enough : domain.keys.length < rounds) :
-    let initial := (runEnqueue stop (bfs_clear b).2 root GATE_NONE).2
+    let initial := (runEnqueue stop (bfs_clear b).2 root none).2
     let result := visitQueue stop children rounds 0 initial
     ∃ ids parents, Visited (childStep children) root result ids parents ∧
       ∀ key, ReachableId (childStep children) root key ↔
         ∃ i trail, ids[UInt64.toNat i]? = some key ∧
           Walk (childStep children) root key trail ∧
-          RecordedPath ids parents i trail.reverse ∧
+          RecordedPath ids parents (some i) trail.reverse ∧
           trail.length ≤ i.toNat + 1 ∧ pathWords z result i = pathColumns trail ∧
           Sufficient (fun f => «build_path$fuel» f result.par_pkg result.par_item result.par_parent
             i result.pp result.pi) (pathColumns trail) := by
@@ -4726,8 +4719,8 @@ def runRule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : DefinitionId)
     (pp pi : Words) (r : Reqs) : Bool × Reqs :=
   let search := fun packages items pkg item => findDefinition z.find packages items ⟨pkg, item⟩
   let scan : RuleScan := fun i n => collectRule z (n.toNat + 1) i n
-  let hit := «open_$block_add_rule_2» («open_$block_add_rule_3» scan)
-  open_add_rule («open_$block_add_rule_0» search «open_$block_add_rule_1» hit)
+  let hit := «open_$block_add_rule_2» («open_$block_add_rule_1» scan)
+  open_add_rule («open_$block_add_rule_0» search «open_$block_add_rule_3» hit)
     g gi key.pkg key.item pp pi r
 
 abbrev ruleMissCost : Nat := 3
@@ -4736,14 +4729,13 @@ abbrev ruleHitCost : Nat := 2 + ruleAfterLookup
 
 theorem omitted_rule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : DefinitionId)
     (pp pi : Words) (r : Reqs)
-    (missing : findDefinition z.find gi.rule_pkg gi.rule_item key = GATE_NONE) :
+    (missing : findDefinition z.find gi.rule_pkg gi.rule_item key = none) :
     runRule z g gi key pp pi r = (false, r) ∧
     Sufficient (fun f => «add_rule$fuel» f g gi key.pkg key.item pp pi r) (false, r) := by
   obtain ⟨cost, ready⟩ := (emitted_find z.find gi.rule_pkg gi.rule_item key).2
   constructor
-  · simp only [runRule, open_add_rule, «open_$block_add_rule_0», «open_$block_add_rule_1»,
+  · simp only [runRule, open_add_rule, «open_$block_add_rule_0», «open_$block_add_rule_3»,
       Id.run, pure, missing]
-    rfl
   · refine ⟨cost + ruleMissCost, ?_⟩
     intro f enough
     let spare := f - ruleMissCost
@@ -4751,7 +4743,7 @@ theorem omitted_rule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : Definiti
     have found := ready (spare + 1) (by unfold spare; omega)
     rw [missing] at found
     rw [total]
-    simp only [«add_rule$fuel», «$block_add_rule_0$fuel», «$block_add_rule_1$fuel»,
+    simp only [«add_rule$fuel», «$block_add_rule_0$fuel», «$block_add_rule_3$fuel»,
       found, Option.bind_eq_bind, Option.bind_some]
     rfl
 
@@ -4760,8 +4752,8 @@ def DirectWords (g : Words) (pos : UInt64) (auths : List UInt64) : Prop :=
 
 theorem emitted_rule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : DefinitionId)
     (trail : List DefinitionId) (r : Reqs) (auths : List UInt64) (j : UInt64)
-    (present : findDefinition z.find gi.rule_pkg gi.rule_item key = j)
-    (valid : j ≠ GATE_NONE) (input : DirectWords g (at_c gi.rule_pos j) auths)
+    (present : findDefinition z.find gi.rule_pkg gi.rule_item key = some j)
+    (input : DirectWords g (at_c gi.rule_pos j) auths)
     (fits : trail.length < 2^64) (rows : r.auth.size + auths.length < 2^64) :
     let pp := (trail.map (·.pkg)).toArray
     let pi := (trail.map (·.item)).toArray
@@ -4776,9 +4768,7 @@ theorem emitted_rule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : Definiti
     (at_c gi.rule_pos j + 1) r (segment_tail input).1 (by simp [size]) rows
   constructor
   · simp only [runRule, open_add_rule, «open_$block_add_rule_0», «open_$block_add_rule_2»,
-      «open_$block_add_rule_3», Id.run, pure, present, beq_iff_eq, read, size]
-    split
-    · rename_i same; exact (valid same).elim
+      «open_$block_add_rule_1», Id.run, pure, present, beq_iff_eq, read, size]
     exact scan
   · refine ⟨start + cost + ruleHitCost, ?_⟩
     intro f enough
@@ -4788,9 +4778,7 @@ theorem emitted_rule (z : RuleStops) (g : Words) (gi : GraphIdx) (key : Definiti
     rw [present] at found
     rw [total]
     simp only [«add_rule$fuel», «$block_add_rule_0$fuel», «$block_add_rule_2$fuel»,
-      «$block_add_rule_3$fuel», found, Option.bind_eq_bind, Option.bind_some, beq_iff_eq, read]
-    split
-    · rename_i same; exact (valid same).elim
+      «$block_add_rule_1$fuel», found, Option.bind_eq_bind, Option.bind_some, read]
     exact fuel spare (by unfold spare; omega)
 
 theorem rule_body {g : Words} {p : UInt64} {rules : List RuleRow}
@@ -4869,12 +4857,9 @@ theorem packed_handler (nodes : List NodeRow) (rules : List RuleRow)
     intro j h matchId before row
     have size : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
     have pos : rules[j]? = some row := List.getElem?_eq_getElem (by omega)
-    have valid : j.toUInt64 ≠ GATE_NONE := by
-      rw [Ne, ← UInt64.toNat_inj, size]
-      omega
     have encoded := packed_rule_body nodes rules fits (by omega) pos
     obtain ⟨run, ready⟩ := emitted_rule z g gi key trail r row.direct j.toUInt64
-      ((defn.2.2 j h).mpr ⟨matchId, before⟩) valid encoded short (space row (List.mem_of_getElem? pos))
+      ((defn.2.2 j h).mpr ⟨matchId, before⟩) encoded short (space row (List.mem_of_getElem? pos))
     have eq : result = (true, rememberAll r trail row.direct) := run
     exact ⟨eq, by rwa [eq]⟩
   have settled : Sufficient (fun f => «add_rule$fuel» f g gi key.pkg key.item pp pi r) result ∧
@@ -5432,12 +5417,12 @@ theorem missing_node (stop : PushResume) (b : Bfs) (g : Words) (d : DefinitionId
     (trail : List DefinitionId) (fits : trail.length < 2^64)
     (pkg : b.pp = (trail.map (·.pkg)).toArray) (item : b.pi = (trail.map (·.item)).toArray) :
     let result := (faultWords (faultHeader REQ_MISSING_NODE d) trail, b)
-    «open_$block_requirements_in_18» (pushPath stop) #[] d.pkg d.item b = result ∧
-    Sufficient (fun f => «$block_requirements_in_18$fuel» f #[] d.pkg d.item b g) result := by
+    «open_$block_requirements_in_20» (pushPath stop) #[] d.pkg d.item b = result ∧
+    Sufficient (fun f => «$block_requirements_in_20$fuel» f #[] d.pkg d.item b g) result := by
   obtain ⟨push, cost, fuel⟩ := emitted_push stop (faultHeader REQ_MISSING_NODE d) trail fits
   rw [← pkg, ← item] at push fuel
   constructor
-  · simp only [«open_$block_requirements_in_18», Id.run, pure]
+  · simp only [«open_$block_requirements_in_20», Id.run, pure]
     erw [push]
     rfl
   · refine ⟨cost + 1, ?_⟩
@@ -5445,7 +5430,7 @@ theorem missing_node (stop : PushResume) (b : Bfs) (g : Words) (d : DefinitionId
     have done := fuel (f - 1) (by omega)
     dsimp only at done
     rw [← Nat.sub_add_cancel (show 1 ≤ f by omega)]
-    simp only [«$block_requirements_in_18$fuel», Option.bind_eq_bind]
+    simp only [«$block_requirements_in_20$fuel», Option.bind_eq_bind]
     erw [done]
     rfl
 
@@ -5550,7 +5535,7 @@ structure WalkStops where
   direct : NodeScan
   queue : QueueResume
 
-def visitChild (z : WalkStops) (b : Bfs) (pkg item parent : UInt64) :=
+def visitChild (z : WalkStops) (b : Bfs) (pkg item : UInt64) (parent : Option UInt64) :=
   runEnqueue z.rules.find b ⟨pkg, item⟩ parent
 
 def visitRule (z : WalkStops) (g : Words) (gi : GraphIdx) (pkg item : UInt64) :=
@@ -5578,7 +5563,8 @@ def scanDirect (z : WalkStops) (resume : QueueResume) : Nat → NodeScan
     let edges : NodeScan := fun i n => scanEdges z resume (n.toNat + 1) i n
     «open_$block_requirements_in_22» add («open_$block_requirements_in_24» edges)
 
-def readVisit (z : WalkStops) (packages items parents : Words) (i : UInt64) (pp pi : Words) :=
+def readVisit (z : WalkStops) (packages items : Words) (parents : Array (Option UInt64))
+    (i : UInt64) (pp pi : Words) :=
   open_build_path («open_$block_build_path_0» (runPath z.paths (packages.size + 1)))
     packages items parents i pp pi
 
@@ -5587,12 +5573,12 @@ def findVisit (z : WalkStops) (packages items : Words) (pkg item : UInt64) :=
 
 def nodeHit (z : WalkStops) (resume : QueueResume) :=
   let direct : NodeScan := fun i n => scanDirect z resume (n.toNat + 1) i n
-  «open_$block_requirements_in_19» («open_$block_requirements_in_20» direct)
+  «open_$block_requirements_in_19» («open_$block_requirements_in_18» direct)
 
 def scanQueue (z : WalkStops) : Nat → QueueResume
   | 0 => z.queue
   | k + 1 =>
-    let missing := «open_$block_requirements_in_18» (pushPath z.push)
+    let missing := «open_$block_requirements_in_20» (pushPath z.push)
     let step := «open_$block_requirements_in_16» (readVisit z) (findVisit z) missing
       (nodeHit z (scanQueue z k))
     «open_$block_requirements_in_12» (sendSuccess z.reports) («open_$block_requirements_in_15» step)
@@ -5722,15 +5708,15 @@ theorem enqueue_edge (z : WalkStops) (resume : QueueResume) (g : Words) (gi : Gr
     (r : Nat) (i n pos head parent : UInt64) (src target : DefinitionId)
     (b : Bfs) (result : Words × Bfs)
     (tail : EdgeRun z resume g gi r (i + 1) n pos head parent src
-      (runEnqueue z.rules.find b target parent).2 result) :
+      (runEnqueue z.rules.find b target (some parent)).2 result) :
     enqueueEdge z resume r i n pos #[] target.pkg target.item head parent src.pkg src.item b g gi = result ∧
     Sufficient (fun f => «$block_requirements_in_31$fuel» f i n pos #[] target.pkg target.item
       head parent src.pkg src.item b g gi) result := by
   obtain ⟨run, cost, fuel⟩ := tail
-  obtain ⟨start, visit⟩ := (emitted_enqueue z.rules.find b target parent).2
-  have frame : let next := (runEnqueue z.rules.find b target parent).2
+  obtain ⟨start, visit⟩ := (emitted_enqueue z.rules.find b target (some parent)).2
+  have frame : let next := (runEnqueue z.rules.find b target (some parent)).2
                {b with par_pkg := next.par_pkg, par_item := next.par_item, par_parent := next.par_parent, q := next.q} = next := by
-    rw [(emitted_enqueue z.rules.find b target parent).1]
+    rw [(emitted_enqueue z.rules.find b target (some parent)).1]
     split <;> rfl
   constructor
   · simp only [enqueueEdge, «open_$block_requirements_in_31», «open_$block_requirements_in_40»,
@@ -5959,14 +5945,14 @@ theorem node_direct (z : WalkStops) (resume : QueueResume) (g : Words) (gi : Gra
     (segment_tail input).1 (by simp [size]) fits space
   rw [edges.1] at run ready
   constructor
-  · simp only [nodeHit, «open_$block_requirements_in_19», «open_$block_requirements_in_20»,
+  · simp only [nodeHit, «open_$block_requirements_in_19», «open_$block_requirements_in_18»,
       Id.run, pure, read, size]
     exact run
   · obtain ⟨cost, fuel⟩ := ready edges.2
     refine ⟨cost + nodeReadCost, ?_⟩
     intro f enough
     rw [← Nat.sub_add_cancel (show nodeReadCost ≤ f by omega)]
-    simp only [«$block_requirements_in_19$fuel», «$block_requirements_in_20$fuel», read]
+    simp only [«$block_requirements_in_19$fuel», «$block_requirements_in_18$fuel», read]
     exact fuel _ (by omega)
 
 def withTrail (b : Bfs) (trail : List DefinitionId) : Bfs :=
@@ -5983,12 +5969,12 @@ theorem queue_visit (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
     (head : UInt64) (b : Bfs) (result : Words × Bfs) (src : DefinitionId) (trail : List DefinitionId)
     (live : head < b.q.size.toUInt64) (qi : at_c b.q head = head)
     (pkg : at_c b.par_pkg head = src.pkg) (item : at_c b.par_item head = src.item)
-    (path : PathReady z b head trail) (j : UInt64)
+    (path : PathReady z b head trail) (j : Option UInt64)
     (lookup : findDefinition z.rules.find gi.node_pkg gi.node_item src = j)
-    (miss : j = GATE_NONE →
-      «open_$block_requirements_in_18» (pushPath z.push) #[] src.pkg src.item (withTrail b trail) = result ∧
-      Sufficient (fun f => «$block_requirements_in_18$fuel» f #[] src.pkg src.item (withTrail b trail) g) result)
-    (hit : j ≠ GATE_NONE → NodeRun z (scanQueue z rounds) g gi (head + 1) head j src
+    (miss : j = none →
+      «open_$block_requirements_in_20» (pushPath z.push) #[] src.pkg src.item (withTrail b trail) = result ∧
+      Sufficient (fun f => «$block_requirements_in_20$fuel» f #[] src.pkg src.item (withTrail b trail) g) result)
+    (hit : ∀ k, j = some k → NodeRun z (scanQueue z rounds) g gi (head + 1) head k src
       (withTrail b trail) result) :
     QueueRun z (rounds + 1) g gi head b result := by
   have more : ¬ head ≥ b.q.size.toUInt64 := by
@@ -6003,12 +5989,13 @@ theorem queue_visit (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
   · rw [scanQueue]
     simp only [«open_$block_requirements_in_12», «open_$block_requirements_in_15»,
       «open_$block_requirements_in_16», Id.run, pure, more, decide_false, Bool.false_eq_true, ↓reduceIte,
-      qi, pkg, item, run, found, beq_iff_eq]
-    split
-    · rename_i h; exact (miss h).1
-    · rename_i h; exact (hit h).1
-  · by_cases absent : j = GATE_NONE
-    · obtain ⟨cost, fuel⟩ := (miss absent).2
+      qi, pkg, item, run, found]
+    cases j with
+    | none => exact (miss rfl).1
+    | some k => exact (hit k rfl).1
+  · cases j with
+    | none =>
+      obtain ⟨cost, fuel⟩ := (miss rfl).2
       refine ⟨pathCost + findCost + cost + visitCost, ?_⟩
       intro f enough
       let spare := f - visitCost
@@ -6018,11 +6005,10 @@ theorem queue_visit (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
       rw [total]
       simp only [«$block_requirements_in_12$fuel», «$block_requirements_in_15$fuel»,
         «$block_requirements_in_16$fuel», more, decide_false, Bool.false_eq_true, ↓reduceIte, qi,
-        pkg, item, copied, selected, Option.bind_eq_bind, Option.bind_some, beq_iff_eq]
-      split
-      · exact fuel spare (by unfold spare; omega)
-      · rename_i different; exact (different absent).elim
-    · obtain ⟨cost, fuel⟩ := (hit absent).2
+        pkg, item, copied, selected, Option.bind_eq_bind, Option.bind_some]
+      exact fuel spare (by unfold spare; omega)
+    | some k =>
+      obtain ⟨cost, fuel⟩ := (hit k rfl).2
       refine ⟨pathCost + findCost + cost + visitCost, ?_⟩
       intro f enough
       let spare := f - visitCost
@@ -6032,10 +6018,8 @@ theorem queue_visit (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
       rw [total]
       simp only [«$block_requirements_in_12$fuel», «$block_requirements_in_15$fuel»,
         «$block_requirements_in_16$fuel», more, decide_false, Bool.false_eq_true, ↓reduceIte, qi,
-        pkg, item, copied, selected, Option.bind_eq_bind, Option.bind_some, beq_iff_eq]
-      split
-      · rename_i same; exact (absent same).elim
-      · exact fuel spare (by unfold spare; omega)
+        pkg, item, copied, selected, Option.bind_eq_bind, Option.bind_some]
+      exact fuel spare (by unfold spare; omega)
 
 def LookupRun (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx) (b : Bfs)
     (kind a i c d : UInt64) (result : Words × Bfs) : Prop :=
@@ -6043,7 +6027,7 @@ def LookupRun (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx) (b : Bf
   Sufficient (fun f => «requirements_in$fuel» f g gi b kind a i c d) result
 
 def queueRoot (z : WalkStops) (b : Bfs) (src : DefinitionId) : Bfs :=
-  (runEnqueue z.rules.find b src GATE_NONE).2
+  (runEnqueue z.rules.find b src none).2
 
 abbrev indirectEntry : Nat := 2
 
@@ -6069,7 +6053,7 @@ theorem lookup_use (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx)
     (next : QueueRun z rounds g gi 0 (queueRoot z (bfs_clear b).2 src) result) :
     LookupRun z rounds g gi b AUTH_OP_USE src.pkg src.item c d result := by
   obtain ⟨run, cost, fuel⟩ := next
-  obtain ⟨start, ready⟩ := (emitted_enqueue z.rules.find (bfs_clear b).2 src GATE_NONE).2
+  obtain ⟨start, ready⟩ := (emitted_enqueue z.rules.find (bfs_clear b).2 src none).2
   constructor
   · simp only [lookupGraph, open_requirements_in, «open_$block_requirements_in_0»,
       «open_$block_requirements_in_2», «open_$block_requirements_in_3», «open_$block_requirements_in_5»,
@@ -6125,7 +6109,7 @@ theorem lookup_handler (z : WalkStops) (rounds : Nat) (g : Words) (gi : GraphIdx
     LookupRun z rounds g gi b AUTH_OP_HANDLER eff.pkg eff.item src.pkg src.item result := by
   obtain ⟨check, start, ready⟩ := rule
   obtain ⟨run, cost, fuel⟩ := next
-  obtain ⟨init, seed⟩ := (emitted_enqueue z.rules.find { (bfs_clear b).2 with r := r } src GATE_NONE).2
+  obtain ⟨init, seed⟩ := (emitted_enqueue z.rules.find { (bfs_clear b).2 with r := r } src none).2
   constructor
   · simp only [lookupGraph, open_requirements_in, «open_$block_requirements_in_0»,
       «open_$block_requirements_in_2», «open_$block_requirements_in_3», «open_$block_requirements_in_6»,
@@ -6339,7 +6323,7 @@ theorem rule_missing (z : WalkStops) (b : Bfs) (l : GraphLayout)
 
 theorem node_selected (z : WalkStops) (l : GraphLayout) (src : DefinitionId)
     {node : NodeRow} (picked : PickNode l.nodes src node) :
-    ∃ j, findDefinition z.rules.find l.index.node_pkg l.index.node_item src = j ∧ j ≠ GATE_NONE ∧
+    ∃ j, findDefinition z.rules.find l.index.node_pkg l.index.node_item src = some j ∧
       ∃ k : Nat, j.toNat = k ∧ l.nodes[k]? = some node := by
   obtain ⟨j, hj, rfl, key, first⟩ := picked
   have search := definition_search z.rules.find (l.nodes.map (·.id)) src
@@ -6350,13 +6334,13 @@ theorem node_selected (z : WalkStops) (l : GraphLayout) (src : DefinitionId)
   have room := l.nodeRoom
   have bound := UInt64.toNat_lt GATE_NONE
   have fit : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (show j < 2^64 by omega)
-  refine ⟨j.toUInt64, ?_, by rw [Ne, ← UInt64.toNat_inj, fit]; omega, j, fit, List.getElem?_eq_getElem hj⟩
+  refine ⟨j.toUInt64, ?_, j, fit, List.getElem?_eq_getElem hj⟩
   simpa only [GraphLayout.index, graphColumns, withNodes, withRules, emptyIndex, Array.empty_append,
     List.map_map, Function.comp_def] using same
 
 theorem node_missing (z : WalkStops) (l : GraphLayout) (src : DefinitionId)
     (missing : src ∉ l.nodes.map (·.id)) :
-    findDefinition z.rules.find l.index.node_pkg l.index.node_item src = GATE_NONE := by
+    findDefinition z.rules.find l.index.node_pkg l.index.node_item src = none := by
   have search := definition_search z.rules.find (l.nodes.map (·.id)) src (by simpa using l.nodeRoom)
   simpa only [GraphLayout.index, graphColumns, withNodes, withRules, emptyIndex, Array.empty_append,
     List.map_map, Function.comp_def] using search.2.1.mpr missing
@@ -6404,9 +6388,9 @@ theorem node_body {g : Words} {p : UInt64} {nodes : List NodeRow}
 
 theorem selected_body (z : WalkStops) (l : GraphLayout) (src : DefinitionId)
     {node : NodeRow} (picked : PickNode l.nodes src node) :
-    ∃ j, findDefinition z.rules.find l.index.node_pkg l.index.node_item src = j ∧
-      j ≠ GATE_NONE ∧ NodeBody l.words (at_c l.index.node_pos j) node := by
-  obtain ⟨j, same, valid, k, eq, which⟩ := node_selected z l src picked
+    ∃ j, findDefinition z.rules.find l.index.node_pkg l.index.node_item src = some j ∧
+      NodeBody l.words (at_c l.index.node_pos j) node := by
+  obtain ⟨j, same, k, eq, which⟩ := node_selected z l src picked
   have table : Segment l.words graphStart.toNat (l.nodes.flatMap NodeRow.pack ++ l.rules.flatMap RuleRow.pack) :=
     ⟨l.fits, [l.nodes.length.toUInt64, l.rules.length.toUInt64], [],
       by simp [GraphLayout.words, packGraph], rfl⟩
@@ -6416,14 +6400,14 @@ theorem selected_body (z : WalkStops) (l : GraphLayout) (src : DefinitionId)
     simp only [GraphLayout.index, graphColumns, withRules, withNodes, emptyIndex, Array.empty_append,
       eq, List.getElem?_toArray]
     exact read
-  exact ⟨j, same, valid, address.symm ▸ result⟩
+  exact ⟨j, same, address.symm ▸ result⟩
 
 structure LiveState (l : GraphLayout) (root : DefinitionId) (domain : SearchSpace l root)
-    (b : Bfs) (ids : List DefinitionId) (parents : List UInt64) (entries : List AuthorityWitness) : Prop where
+    (b : Bfs) (ids : List DefinitionId) (parents : List (Option UInt64)) (entries : List AuthorityWitness) : Prop where
   visited : Visited (follows l.nodes) root b ids parents
   stored : Stored l root domain b.r entries
 
-variable {b : Bfs} {ids : List DefinitionId} {parents : List UInt64}
+variable {b : Bfs} {ids : List DefinitionId} {parents : List (Option UInt64)}
 
 theorem update_records (state : LiveState layout root domain b ids parents entries)
     (auths : List UInt64) (known : auths ⊆ layout.auths)
@@ -6662,10 +6646,10 @@ theorem process_node (state : LiveState layout root domain b ids parents entries
     {node : NodeRow} (picked : PickNode layout.nodes src node) (claim : Words × Bfs → Prop)
     (bad : ¬nodeValid layout.nodes layout.rules src → ∀ result, BadReport result → GraphFailure layout result.1 → claim result)
     (done : AfterNode layout root domain z rounds head claim ids entries src) :
-    ∃ j result, findDefinition z.rules.find layout.index.node_pkg layout.index.node_item src = j ∧
-      j ≠ GATE_NONE ∧ NodeRun z (scanQueue z rounds) layout.words layout.index head parent j src b result ∧
+    ∃ j result, findDefinition z.rules.find layout.index.node_pkg layout.index.node_item src = some j ∧
+      NodeRun z (scanQueue z rounds) layout.words layout.index head parent j src b result ∧
       claim result := by
-  obtain ⟨j, found, hit, direct, count, edgeSize, packed⟩ := selected_body z layout src picked
+  obtain ⟨j, found, direct, count, edgeSize, packed⟩ := selected_body z layout src picked
   have known := layout.direct node (selected_member picked).1
   have space : b.r.auth.size + node.direct.length < 2^64 := by
     have bound := layout.directRoom node (selected_member picked).1
@@ -6695,7 +6679,7 @@ theorem process_node (state : LiveState layout root domain b ids parents entries
   obtain ⟨result, run, good⟩ := process_edges records z rounds head parent src idAt trail len
     left right node.edges 0 node.edges.length.toUInt64 _ (by simp [fits]) packed
     (fun _ h => ⟨node, picked, h⟩) (fun _ h => ⟨node, picked, h⟩) claim invalid tail
-  refine ⟨j, result, found, hit, node_direct z _ _ _ head parent j src b result trail node.direct
+  refine ⟨j, result, found, node_direct z _ _ _ head parent j src b result trail node.direct
     left right short space direct ?_, good⟩
   rw [count, fits]
   exact run
@@ -6827,8 +6811,8 @@ theorem walk_complete (z : WalkStops) (rounds : Nat)
         have invalid : ¬nodeValid layout.nodes layout.rules src := by
           rintro ⟨_, selected, _⟩
           exact missing (selected_member selected).2
-        exact ⟨_, queue_visit z rounds _ _ head b _ src trail live qi pkg item pathReady _
-          (node_missing z layout src missing) (fun _ => fault) (fun ne => False.elim (ne rfl)),
+        exact ⟨_, queue_visit z rounds _ _ head b _ src trail live qi pkg item pathReady none
+          (node_missing z layout src missing) (fun _ => fault) (fun _ eq => nomatch eq),
           bad invalid _ (fault_bad REQ_MISSING_NODE (by decide) src trail _)
           (.missingNode src trail missing (Nat.le_trans len domain.room))⟩
       have done : AfterNode layout root domain z rounds (head + 1)
@@ -6839,10 +6823,10 @@ theorem walk_complete (z : WalkStops) (rounds : Nat)
           exact progress_advance progress idAt valid ext cover added
         · rw [index_next live]
           omega
-      obtain ⟨j, result, found, hit, run, outcome⟩ := process_node (update_path state trail)
+      obtain ⟨j, result, found, run, outcome⟩ := process_node (update_path state trail)
         z rounds (head + 1) head src idAt trail len rfl rfl picked _ bad done
-      exact ⟨result, queue_visit z rounds _ _ head b _ src trail live qi pkg item pathReady j found
-        (fun eq => False.elim (hit eq)) (fun _ => run), outcome⟩
+      exact ⟨result, queue_visit z rounds _ _ head b _ src trail live qi pkg item pathReady (some j) found
+        (fun eq => nomatch eq) (fun _ eq => Option.some.inj eq ▸ run), outcome⟩
     · exact ⟨_, queue_exit z rounds _ _ head b entries (UInt64.not_lt.mp live) state.stored.columns
         (stored_room state.stored), progress_exit state head progress live⟩
 
@@ -6856,8 +6840,8 @@ theorem walk_start (z : WalkStops) (rounds : Nat) (b : Bfs)
     (enough : domain.keys.length < rounds) :
     ∃ result, QueueRun z rounds layout.words layout.index 0 (queueRoot z b root) result ∧
       SearchOutcome layout root seeds result := by
-  obtain ⟨eq, columns⟩ := (enqueue_first empty (by simp) z.rules.find root GATE_NONE).2 (by simp)
-  have state : LiveState layout root domain (queueRoot z b root) [root] [GATE_NONE] entries :=
+  obtain ⟨eq, columns⟩ := (enqueue_first empty (by simp) z.rules.find root none).2 (by simp)
+  have state : LiveState layout root domain (queueRoot z b root) [root] [none] entries :=
     ⟨⟨columns, .start⟩, by rw [queueRoot, eq]; exact stored⟩
   apply walk_complete z rounds state
   · exact ⟨by simp [Processed], by simp, by simpa using keys⟩

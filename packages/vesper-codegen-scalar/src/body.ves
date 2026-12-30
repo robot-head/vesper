@@ -276,12 +276,6 @@ pub const LANE_PRODUCT: u64 = 5;
 // never reads; its words are values of their own.
 pub const LANE_WORDS: u64 = 6;
 
-// The receiver of a lowered generator's step (@vesper/ast's
-// `GENERATOR_RECEIVER`).
-const GENERATOR_RECEIVER: Str = "$generator_self";
-
-// What the name of a generic function's instance holds (`f$mono$<keys>`).
-const MONO_INSTANCE_MARK: Str = "$mono$";
 // The workers prelude's scheduler (src/atomics.rs `PARALLEL_FOR`).
 const PARALLEL_FOR: Str = "parallel_for";
 const PARALLEL_FOR_LEN: u64 = 12;
@@ -3314,6 +3308,16 @@ impl Gen {
             for k in 0..n {
                 extra.push(u64_at(in ch.params, k));
             }
+            // Its row's capability labels name handlers only an expanded
+            // call takes (`bind_captured`).
+            let method_row = function_effects(
+                in self.program,
+                in self.ctx,
+                self.program.function(fi),
+            );
+            if self.captures_handler(method_row) {
+                return false;
+            }
             // The method's graph binds no function values.
             let mut env: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut records = ChunkSeq::new[u64]();
@@ -4106,12 +4110,18 @@ impl Gen {
         swap(inout taken, inout self.taken_names);
         let outer_scope = self.scope_fn;
         let outer_base = self.scope_base;
+        self.callers.push(outer_scope);
+        self.callers.push(outer_base);
         self.scope_fn = fi;
         self.scope_base = self.hstack.len();
         let bound = self.bindings.len();
-        self.bind_labels(effects);
-        let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        let mut shadowing = ChunkSeq::new[u64]();
+        let planned = self.bind_captured(effects, inout shadowing)
+            && self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.unmask(in shadowing);
         self.bindings.truncate(bound);
+        let _ = self.callers.pop();
+        let _ = self.callers.pop();
         self.scope_fn = outer_scope;
         self.scope_base = outer_base;
         swap(inout taken, inout self.taken_names);
@@ -17309,49 +17319,9 @@ pub fn function_effects(in program: Program, in ctx: Ctx, f: FnRow) -> u32 {
     ctx.types.node(effects).r2
 }
 
-// Whether some function of `program` is the step of a generic generator,
-// whose row may come from a row argument.
-fn has_generic_generators(in program: Program, in names: Names) -> bool {
-    for fi in 0..program.fn_count() {
-        let f = program.function(fi);
-        if program.op(f.ha) != 0
-            && names.spells(n32(program.op(inc(f.ha))), in GENERATOR_RECEIVER.as_bytes())
-            && names.contains(f.name, in MONO_INSTANCE_MARK.as_bytes())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether the row `effects` names a capability label.
-fn labelled_row(in types: Types, effects: u32) -> bool {
-    let row = types.row(effects);
-    for k in 0..widen_u64(row.n) {
-        if types.effect_at(add(widen_u64(row.a), k)).label != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-// A generator's operations go to the handlers its row arguments named where
-// it was made, not the ones around the step that runs them, so a program with
-// generic generators expands no labelled row: such an instance can name one.
-// The operations of a generator that is not generic go to the handlers around
-// its step, as a call's do.
-fn inline_effect_row(
-    in program: Program,
-    in ctx: Ctx,
-    ops: Ops,
-    syms: Syms,
-    f: FnRow,
-    generators: bool,
-) -> bool {
+fn inline_effect_row(in program: Program, in ctx: Ctx, ops: Ops, syms: Syms, f: FnRow) -> bool {
     let effects = function_effects(in program, in ctx, f);
-    if handler_inline_row(in ctx.types, in ctx.names, in ctx.world, syms, effects)
-        && !(generators && labelled_row(in ctx.types, effects))
-    {
+    if handler_inline_row(in ctx.types, in ctx.names, in ctx.world, syms, effects) {
         return true;
     }
     fail_capability_row(in ctx.types, ops, effects)
@@ -17549,10 +17519,9 @@ pub fn fn_rows(in program: Program) -> ChunkSeq[u64] {
 pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let syms = syms_new(inout ctx.names, in ctx.world);
-    let generators = has_generic_generators(in program, in ctx.names);
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
-        if inline_effect_row(in program, in ctx, ops, syms, f, generators)
+        if inline_effect_row(in program, in ctx, ops, syms, f)
             || inline_function_param(in program, inout ctx, ops, f)
         {
             grow_set(inout rows, widen_u64(f.name), inc(fi));

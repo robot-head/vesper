@@ -15,11 +15,13 @@ use self::util::{
     at,
     div,
     filled,
+    link_of,
+    link_word,
     max,
     max_capacity,
     max_time_ns,
     min,
-    nil,
+    no_link,
     saturating_mul,
     shl,
     u64_max,
@@ -86,13 +88,13 @@ pub fn build_wheel(config: WheelConfig) -> WheelCore {
     let mut e: ChunkSeq[u64] = filled(cap *% 8, 0);
     for i in 0..cap {
         let after = i +% 1;
-        e.try_set(ix(i, 4), nil());
+        e.try_set(ix(i, 4), no_link());
         if after < cap {
             e.try_set(ix(i, 5), after);
         } else {
-            e.try_set(ix(i, 5), nil());
+            e.try_set(ix(i, 5), no_link());
         }
-        e.try_set(ix(i, 6), nil());
+        e.try_set(ix(i, 6), no_link());
     }
     let lists = (levels *% slots) +% 2;
     let mut level_of_bit: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](64);
@@ -101,7 +103,7 @@ pub fn build_wheel(config: WheelConfig) -> WheelCore {
     }
     WheelCore {
         e,
-        l: filled(lists *% 2, nil()),
+        l: filled(lists *% 2, no_link()),
         occupied: filled(levels, 0),
         level_of_bit,
         tick_ns: config.tick_ns,
@@ -135,20 +137,20 @@ impl WheelCore {
         at(in self.e.as_slice(), ix(index, 0))
     }
 
-    fn next_of(in self, index: u64) -> u64 {
-        at(in self.e.as_slice(), ix(index, 5))
+    fn next_of(in self, index: u64) -> Option[u64] {
+        link_of(at(in self.e.as_slice(), ix(index, 5)))
     }
 
-    fn prev_of(in self, index: u64) -> u64 {
-        at(in self.e.as_slice(), ix(index, 4))
+    fn prev_of(in self, index: u64) -> Option[u64] {
+        link_of(at(in self.e.as_slice(), ix(index, 4)))
     }
 
-    fn head_of(in self, list: u64) -> u64 {
-        at(in self.l.as_slice(), lx(list, 0))
+    fn head_of(in self, list: u64) -> Option[u64] {
+        link_of(at(in self.l.as_slice(), lx(list, 0)))
     }
 
-    fn tail_of(in self, list: u64) -> u64 {
-        at(in self.l.as_slice(), lx(list, 1))
+    fn tail_of(in self, list: u64) -> Option[u64] {
+        link_of(at(in self.l.as_slice(), lx(list, 1)))
     }
 
     // `(deadline, sequence)` of `a` is `<=` that of `b`.
@@ -184,7 +186,7 @@ impl WheelCore {
         if index >= self.capacity {
             return Option::Some(HandleError::Foreign);
         }
-        if at(in self.e.as_slice(), ix(index, 6)) == nil()
+        if !link_of(at(in self.e.as_slice(), ix(index, 6))).is_some()
             || at(in self.e.as_slice(), ix(index, 3)) != generation
         {
             return Option::Some(HandleError::Stale);
@@ -197,15 +199,14 @@ impl WheelCore {
         if deadline_ns > max_time_ns() {
             return Result::Err(InsertErrorKind::DeadlineOutOfRange);
         }
-        let index = self.free_head;
-        if index == nil() {
+        let Option::Some(index) = link_of(self.free_head) else {
             return Result::Err(InsertErrorKind::Full);
-        }
+        };
         let seq = self.next_seq;
         // A u64 sequence cannot be exhausted by inserts in practice.
         self.next_seq = seq +% 1;
         let tick = div(deadline_ns, self.tick_ns);
-        self.free_head = self.next_of(index);
+        self.free_head = link_word(self.next_of(index));
         self.e.try_set(ix(index, 0), deadline_ns);
         self.e.try_set(ix(index, 1), tick);
         self.e.try_set(ix(index, 2), seq);
@@ -218,8 +219,8 @@ impl WheelCore {
     fn release(inout self.{e, free_head, len}, index: u64) {
         let generation = at(in self.e.as_slice(), ix(index, 3));
         self.e.try_set(ix(index, 3), generation +% 1);
-        self.e.try_set(ix(index, 6), nil());
-        self.e.try_set(ix(index, 4), nil());
+        self.e.try_set(ix(index, 6), no_link());
+        self.e.try_set(ix(index, 4), no_link());
         self.e.try_set(ix(index, 5), self.free_head);
         self.free_head = index;
         self.len = self.len -% 1;
@@ -267,28 +268,29 @@ impl WheelCore {
     // The earliest due entry, as `(deadline, index)`, released.
     fn pop_due(inout self) -> Option[(u64, u64)] {
         let ready = self.ready_list();
-        let head = self.head_of(ready);
-        if head == nil() {
+        let Option::Some(head) = self.head_of(ready) else {
             return Option::None;
-        }
+        };
         let deadline = self.deadline_of(head);
         if deadline > self.now_ns {
             return Option::None;
         }
         let next = self.next_of(head);
-        self.l.try_set(lx(ready, 0), next);
-        if next == nil() {
-            self.l.try_set(lx(ready, 1), nil());
-        } else {
-            self.e.try_set(ix(next, 4), nil());
+        self.l.try_set(lx(ready, 0), link_word(next));
+        match next {
+            Option::None => {
+                self.l.try_set(lx(ready, 1), no_link());
+            },
+            Option::Some(second) => {
+                self.e.try_set(ix(second, 4), no_link());
+            },
         }
         self.release(head);
         Option::Some((deadline, head))
     }
 
     fn next_wake_hint(in self) -> Option[u64] {
-        let ready = self.head_of(self.ready_list());
-        if ready != nil() {
+        if let Option::Some(ready) = self.head_of(self.ready_list()) {
             return Option::Some(self.deadline_of(ready));
         }
         match self.next_work_tick() {
@@ -305,7 +307,7 @@ impl WheelCore {
     fn drain(inout self) -> ChunkSeq[u64] {
         let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for index in 0..self.capacity {
-            if at(in self.e.as_slice(), ix(index, 6)) != nil() {
+            if link_of(at(in self.e.as_slice(), ix(index, 6))).is_some() {
                 let deadline = self.deadline_of(index);
                 self.unlink(index);
                 self.release(index);
