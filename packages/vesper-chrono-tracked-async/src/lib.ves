@@ -3,6 +3,10 @@
 // and PAGEMAP_SCAN; an arena on a kernel without them is not made.
 use @vesper/chrono-tracked::{
     TrackedArena,
+    TrackedEpochs,
+    YieldError,
+    tracked_pages_yield,
+    matches_mapping,
     TrackedCheckpoint,
     TrackedError,
     CaptureError,
@@ -20,13 +24,24 @@ use @vesper/chrono-tracked::{
     tracked_wants_keyframe,
     tracked_record_image,
 };
-use @vesper/chrono-watch::{WatchStart, WriteWatch, watch_end, watch_start, watch_take};
+use @vesper/chrono-watch::{
+    ScanBuffer,
+    WatchStart,
+    WriteWatch,
+    new_scan_buffer,
+    release_scan_buffer,
+    watch_end,
+    watch_start,
+    watch_take_into,
+};
 use @vesper/chrono::arena::ArenaDelta;
+use @vesper/chrono::flight::EvidenceVector;
 use @vesper/chrono::ring::FlightRecorder;
 
 // The watch must be closed before its mapping: `async_close` does both.
 pub linear struct AsyncTrackedArena {
     watch: WriteWatch,
+    scan: ScanBuffer,
     pub arena: TrackedArena,
 }
 
@@ -34,7 +49,14 @@ pub fn new_async_tracked(len: u64, shard_len: u64) -> Result[AsyncTrackedArena, 
     eff [Ffi[TrackedSys], Ffi[WatchSys]] {
     let arena = new_unarmed(len, shard_len)?;
     match watch_start(tracked_base(in arena), tracked_mapped_len(in arena)) {
-        WatchStart::Ready(watch) => Result::Ok(AsyncTrackedArena { watch, arena }),
+        WatchStart::Ready(watch) => match new_scan_buffer() {
+            Result::Ok(scan) => Result::Ok(AsyncTrackedArena { watch, scan, arena }),
+            Result::Err(code) => {
+                let _ = watch_end(in watch);
+                tracked_close(sink arena);
+                Result::Err(TrackedError::TrackedOs(widen_u64(code)))
+            },
+        },
         WatchStart::Unavailable(code) => {
             tracked_close(sink arena);
             Result::Err(TrackedError::TrackedOs(widen_u64(code)))
@@ -47,14 +69,17 @@ pub fn new_async_tracked(len: u64, shard_len: u64) -> Result[AsyncTrackedArena, 
 }
 
 pub fn async_close(sink tracked: AsyncTrackedArena) eff [Ffi[TrackedSys], Ffi[WatchSys]] {
-    let AsyncTrackedArena { watch, arena } = tracked;
+    let AsyncTrackedArena { watch, scan, arena } = tracked;
+    release_scan_buffer(sink scan);
     let _ = watch_end(in watch);
     tracked_close(sink arena);
 }
 
-fn async_pages(in tracked: AsyncTrackedArena) -> Result[ChunkSeq[u64], TrackedError]
-    eff [Ffi[WatchSys]] {
-    let (error, pages) = watch_take(in tracked.watch);
+fn async_pages(
+    inout tracked.{scan, watch}: AsyncTrackedArena
+) -> Result[ChunkSeq[u64], TrackedError] eff [Ffi[WatchSys]] {
+    let mut pages = ChunkSeq::new[u64]();
+    let error = watch_take_into(in tracked.watch, inout tracked.scan, inout pages);
     if error != 0 {
         return Result::Err(TrackedError::TrackedOs(widen_u64(error)));
     }
@@ -63,39 +88,39 @@ fn async_pages(in tracked: AsyncTrackedArena) -> Result[ChunkSeq[u64], TrackedEr
 
 pub fn async_checkpoint(inout tracked: AsyncTrackedArena) -> Result[ArenaDelta, TrackedError]
     eff [Ffi[TrackedSys], Ffi[WatchSys]] {
-    let pages = async_pages(in tracked)?;
+    let pages = async_pages(inout tracked)?;
     tracked_checkpoint_pages(inout tracked.arena, in pages.as_slice())
 }
 
 pub fn async_keyframe(inout tracked: AsyncTrackedArena) -> Result[ArenaDelta, TrackedError]
     eff [Ffi[TrackedSys], Ffi[WatchSys]] {
-    let pages = async_pages(in tracked)?;
+    let pages = async_pages(inout tracked)?;
     tracked_keyframe_pages(inout tracked.arena, in pages.as_slice())
 }
 
 pub fn async_checkpoint_shared(
     inout tracked: AsyncTrackedArena,
 ) -> Result[TrackedCheckpoint, TrackedError] eff [Ffi[TrackedSys], Ffi[WatchSys]] {
-    let pages = async_pages(in tracked)?;
+    let pages = async_pages(inout tracked)?;
     tracked_checkpoint_shared_pages(inout tracked.arena, in pages.as_slice())
 }
 
 pub fn async_apply(
-    inout tracked: AsyncTrackedArena,
+    inout tracked.{arena, scan, watch}: AsyncTrackedArena,
     in delta: ArenaDelta,
 ) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys], Ffi[WatchSys]] {
     tracked_apply_writes(in tracked.arena, in delta)?;
-    let _ = async_pages(in tracked)?;
+    let _ = async_pages(inout tracked)?;
     tracked_replayed(inout tracked.arena, delta.epoch);
     Result::Ok(())
 }
 
 pub fn async_restore(
-    inout tracked: AsyncTrackedArena,
+    inout tracked.{arena, scan, watch}: AsyncTrackedArena,
     in image: ArenaDelta,
 ) -> Result[Unit, TrackedError] eff [Ffi[TrackedSys], Ffi[WatchSys]] {
     tracked_restore_writes(in tracked.arena, in image)?;
-    let _ = async_pages(in tracked)?;
+    let _ = async_pages(inout tracked)?;
     tracked_replayed(inout tracked.arena, image.epoch);
     Result::Ok(())
 }
@@ -137,4 +162,23 @@ pub fn async_capture(
         Result::Ok(image) => tracked_record_image(inout recorder, time_ns, sink image),
         Result::Err(error) => Result::Err(CaptureError::CaptureFailed(error)),
     }
+}
+
+// Quiesce the worker before collecting the page indices. The async
+// write-protect and fault-based trackers feed the same epoch encoder.
+pub fn async_yield(
+    inout tracked.{arena, scan, watch}: AsyncTrackedArena,
+    inout epochs: TrackedEpochs,
+    inout vector: EvidenceVector,
+    anchor: u64,
+    keyframe_every: u64,
+) -> Result[u64, YieldError] eff [Ffi[TrackedSys], Ffi[WatchSys]] {
+    if !matches_mapping(in epochs, in tracked.arena) {
+        return Result::Err(YieldError::YieldTracking(TrackedError::TrackedShapeMismatch));
+    }
+    let error = watch_take_into(in tracked.watch, inout tracked.scan, inout epochs.pages);
+    if error != 0 {
+        return Result::Err(YieldError::YieldTracking(TrackedError::TrackedOs(widen_u64(error))));
+    }
+    tracked_pages_yield(inout tracked.arena, inout epochs, inout vector, anchor, keyframe_every)
 }

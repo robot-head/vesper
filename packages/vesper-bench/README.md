@@ -254,7 +254,7 @@ returning an already computed result. The runner rejects ambiguous,
 conditional or empty markers. The curve
 describes this workload and scheduling experiment. To measure application
 fibers, use `runtime_tick_profiled` in `@vesper/pulse-native` with a
-`PulseWorkerShard` and a monotonic clock.
+`CausalShard` and a monotonic clock.
 
 ## Bounded statistics
 

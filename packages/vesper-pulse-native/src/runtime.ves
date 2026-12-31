@@ -41,6 +41,7 @@ use @vesper/fiber-abi::{
     WORD_FIBER_ID,
     WORD_OP,
     WORD_PARKS,
+    WORD_PARK_COUNT,
     WORD_RESULT,
     WORD_STATE,
     fiber_begin,
@@ -48,12 +49,32 @@ use @vesper/fiber-abi::{
     fiber_data_read,
     fiber_data_write,
     fiber_destroy,
+    fiber_evidence_slot,
+    fiber_live_word,
     fiber_resume,
     fiber_word,
     fibers_close,
     fibers_new,
 };
-use @vesper/pulse-shard::{Boundary, PulseWorkerShard, ShardError};
+use @vesper/pulse-causal::{Boundary, CausalShard, ShardError};
+use @vesper/pulse-recorder::TelemetryPulse;
+use @vesper/pulse-telemetry::{
+    ASYNC,
+    COMPLETED,
+    LEASE,
+    MAX_EFFECTS,
+    MAX_OBS,
+    PARKED,
+    READ,
+    RUNNABLE,
+    RUNNING,
+    STACK_ENTRY_WORDS,
+    STACK_OWNER,
+    STACK_SLOT_BITS,
+    STORAGE,
+    Timing,
+    ready_at,
+};
 use @vesper/pulse::select::is_regular_file;
 use self::escrow::{
     EscrowPool,
@@ -111,6 +132,8 @@ pub const FAULT_YIELD_TO_READ: u64 = 3;
 pub const FAULT_IO_TO_YIELD: u64 = 4;
 pub const FAULT_REJECTED_RESUME: u64 = 5;
 pub const FAULT_NO_FIBER: u64 = 6;
+/// An old, duplicate or unsolicited terminal cannot release a newer read.
+pub const FAULT_STALE_READ: u64 = 7;
 
 /// Why a drain stopped before every task was resolved.
 pub const INCOMPLETE_BUDGET: u64 = 1;
@@ -122,10 +145,16 @@ pub const INCOMPLETE_LOST: u64 = 5;
 const EVENT_START: u64 = 0;
 const EVENT_YIELD: u64 = 1;
 const EVENT_IO: u64 = 2;
+// An unsolicited completion that arrived before the task's first dispatch.
+// Keep its arrival order for yield/IO mismatch diagnostics. It cannot
+// satisfy a read the start event is about to submit.
+const EVENT_UNSUBMITTED: u64 = 3;
 
 const TASK_LIVE: u64 = 0;
 const TASK_RETAINED: u64 = 1;
 const TASK_ENDED: u64 = 2;
+
+const MAX_U64: u64 = 18446744073709551615;
 
 /// The id of a pool that no runtime uses.
 const NO_POOL: u64 = 0;
@@ -143,6 +172,7 @@ pub copy struct Request {
 /// data.
 pub copy struct Completion {
     pub task: u64,
+    pub generation: u64,
     pub errno: u32,
     pub start: u64,
     pub len: u64,
@@ -152,11 +182,18 @@ pub copy struct Completion {
 pub struct Completions {
     pub items: ChunkSeq[Completion],
     pub data: ChunkSeq[u8],
+    // A bounded wait expired with requests still in the kernel. Check
+    // for a new observer without spending a tick or resuming a task.
+    pub retry_wait: bool,
 }
 
 /// A completion driver. A call that fails returns its errno; `poll` still
 /// hands over whatever it harvested.
 pub trait Driver {
+    /// Monotonically increasing serial of the last accepted request. Only
+    /// a successful submit changes this. Echo that serial as the completion
+    /// generation, even when completions are reordered by the kernel.
+    fn issued(in self) -> u64;
     fn submit(inout self, request: Request) -> u32 eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]];
     fn poll(inout self, wait: bool, inout done: Completions) -> u32
         eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]];
@@ -228,10 +265,16 @@ pub struct Incomplete {
 copy struct Task {
     fiber: u64,
     fiber_id: u64,
+    timing: Timing,
+    read_id: u64,
+    lease_id: u64,
     phase: u64,
     has_file: bool,
     file: u64,
     read_offset: u64,
+    generation: u64,
+    pending: bool,
+    parks: u64,
     stream: bool,
     typed_failures: bool,
     cancel: u64,
@@ -262,6 +305,7 @@ pub struct NativeRuntime {
     /// The fibers the runtime schedules and their evidence. Make a fiber here
     /// before spawning it.
     pub fibers: Fibers,
+    observer: TelemetryPulse,
     tasks: ChunkSeq[Task],
     ready: ChunkSeq[Event],
     ready_head: u64,
@@ -284,6 +328,7 @@ pub struct NativeRuntime {
 fn runtime_over(sink pool: EscrowPool, has_pool: bool) -> NativeRuntime {
     NativeRuntime {
         fibers: fibers_new(),
+        observer: TelemetryPulse::new(),
         tasks: ChunkSeq::new[Task](),
         ready: ChunkSeq::new[Event](),
         ready_head: 0,
@@ -315,24 +360,31 @@ pub fn runtime_with_escrow(sink pool: EscrowPool) -> NativeRuntime {
     runtime_over(sink pool, true)
 }
 
-fn task_at(in rt: NativeRuntime, task: u64) -> Task {
-    match rt.tasks.try_get(task) {
-        Option::Some(found) => found,
-        Option::None => Task {
-            fiber: 0,
-            fiber_id: 0,
-            phase: TASK_ENDED,
-            has_file: false,
-            file: 0,
-            read_offset: 0,
-            stream: false,
-            typed_failures: false,
-            cancel: CANCEL_NONE,
-            park_depth: NONE,
-            bound: false,
-            leased: false,
-        },
+fn empty_task() -> Task {
+    Task {
+        fiber: 0,
+        fiber_id: 0,
+        timing: ready_at(0),
+        read_id: 0,
+        lease_id: 0,
+        phase: TASK_ENDED,
+        has_file: false,
+        file: 0,
+        read_offset: 0,
+        generation: 0,
+        pending: false,
+        parks: 0,
+        stream: false,
+        typed_failures: false,
+        cancel: CANCEL_NONE,
+        park_depth: NONE,
+        bound: false,
+        leased: false,
     }
+}
+
+fn task_at(in rt.{tasks}: NativeRuntime, task: u64) -> Task {
+    rt.tasks.try_get(task).unwrap_or(empty_task())
 }
 
 fn set_task(inout rt.{tasks}: NativeRuntime, task: u64, value: Task) {
@@ -348,8 +400,131 @@ fn task_of(in rt: NativeRuntime, fiber_id: u64) -> Option[u64] {
     Option::None
 }
 
+// Only the worker reads the parked stack. The ring receives the source
+// slot and its type name. It never contains addresses into the worker.
+fn observe_stack(inout rt.{fibers, observer.obligations, observer.slot}: NativeRuntime, owner: Task)
+    eff [Ffi[FiberSys], Ffi[PulseSys]] {
+    let words = fiber_live_word(in rt.fibers, owner.fiber, 0);
+    let count = words / STACK_ENTRY_WORDS;
+    for i in 0..count {
+        if i == MAX_OBS {
+            break;
+        }
+        let at = 1 +% i *% STACK_ENTRY_WORDS;
+        let slot = fiber_live_word(in rt.fibers, owner.fiber, at);
+        let first = fiber_live_word(in rt.fibers, owner.fiber, at +% 1);
+        let last = fiber_live_word(in rt.fibers, owner.fiber, at +% STACK_ENTRY_WORDS -% 1);
+        let id = wrapping_shl_u64(owner.fiber_id, STACK_SLOT_BITS) | slot;
+        rt.observer.obligation(STACK_OWNER, id, first, last);
+    }
+    if words % STACK_ENTRY_WORDS != 0 || count > MAX_OBS {
+        rt.observer.obligation(STACK_OWNER, 0, 0, 0);
+    }
+}
+
+/// One native runtime drives one worker. Evidence identities distinguish
+/// shadowing even when two slots have the same effect tag.
+fn observe(inout rt.{fibers, observer, tasks}: NativeRuntime, task: u64, status: u64)
+    eff [Ffi[FiberSys], Ffi[PulseSys]] {
+    if !rt.observer.active() || task >= rt.tasks.len() {
+        return;
+    }
+    let mut owner = task_at(in rt, task);
+    let now = rt.observer.now();
+    let interval = if owner.timing.since == 0 {
+        owner.timing.start(status, now)
+    } else {
+        owner.timing.transition(status, now)
+    };
+    if owner.pending && owner.read_id == 0 {
+        owner.read_id = rt.observer.claim();
+    }
+    if owner.leased && owner.lease_id == 0 {
+        owner.lease_id = rt.observer.claim();
+    }
+    set_task(inout rt, task, owner);
+    rt.observer.begin(owner.fiber_id, 0, owner.timing, interval, 0);
+    if status != COMPLETED {
+        for depth in 0..MAX_EFFECTS +% 1 {
+            let Option::Some(slot) = fiber_evidence_slot(in rt.fibers, owner.fiber, depth) else {
+                break;
+            };
+            let mut tag = widen_u64(slot.effect_tag);
+            if depth == owner.park_depth {
+                let op = fiber_word(in rt.fibers, owner.fiber, WORD_OP);
+                if op == OP_YIELD {
+                    tag = ASYNC;
+                }
+                if op == OP_READ {
+                    tag = STORAGE;
+                }
+            }
+            rt.observer.evidence(tag, slot.identity);
+        }
+        if owner.pending {
+            rt.observer.obligation(READ, owner.read_id, 0, 0);
+        }
+        if owner.leased {
+            rt.observer.obligation(LEASE, owner.lease_id, 0, 0);
+        }
+        observe_stack(inout rt, owner);
+    }
+    rt.observer.finish();
+}
+
+fn settled_state(owner: Task) -> u64 {
+    if owner.phase == TASK_ENDED {
+        COMPLETED
+    } else if owner.pending || owner.phase == TASK_RETAINED {
+        PARKED
+    } else {
+        RUNNABLE
+    }
+}
+
+fn observe_settled(inout rt.{fibers, observer, tasks}: NativeRuntime, task: u64)
+    eff [Ffi[FiberSys], Ffi[PulseSys]] {
+    if rt.observer.active() {
+        let state = settled_state(task_at(in rt, task));
+        observe(inout rt, task, state);
+    }
+}
+
+fn enable_observer(inout rt.{fibers, observer, tasks}: NativeRuntime)
+    eff [Ffi[FiberSys], Ffi[PulseSys]] {
+    if !rt.observer.active() && rt.observer.poll() {
+        for i in 0..rt.tasks.len() {
+            observe_settled(inout rt, i);
+        }
+    }
+}
+
+fn new_task(
+    fiber: u64,
+    fiber_id: u64,
+    file: Option[u64],
+    typed_failures: bool,
+    bound: bool,
+    leased: bool,
+) -> Task eff [Ffi[PulseSys]] {
+    let mut owner = empty_task();
+    owner.fiber = fiber;
+    owner.fiber_id = fiber_id;
+    owner.phase = TASK_LIVE;
+    if let Option::Some(word) = file {
+        owner.has_file = true;
+        owner.file = word;
+        // A driver refuses positional reads on pipes and terminals.
+        owner.stream = !is_regular_file(word);
+    }
+    owner.typed_failures = typed_failures;
+    owner.bound = bound;
+    owner.leased = leased;
+    owner
+}
+
 fn add_task(
-    inout rt.{fibers, ready, tasks}: NativeRuntime,
+    inout rt.{fibers, observer, ready, tasks}: NativeRuntime,
     fiber: u64,
     file: Option[u64],
     typed_failures: bool,
@@ -357,28 +532,12 @@ fn add_task(
     leased: bool,
 ) -> u64 eff [Ffi[FiberSys], Ffi[PulseSys]] {
     let fiber_id = fiber_word(in rt.fibers, fiber, WORD_FIBER_ID);
-    let (has_file, file_word) = match file {
-        Option::Some(word) => (true, word),
-        Option::None => (false, 0),
-    };
-    // A driver refuses positional reads on pipes and terminals.
-    let stream = has_file && !is_regular_file(file_word);
     let task = rt.tasks.len();
-    rt.tasks.push(Task {
-        fiber,
-        fiber_id,
-        phase: TASK_LIVE,
-        has_file,
-        file: file_word,
-        read_offset: 0,
-        stream,
-        typed_failures,
-        cancel: CANCEL_NONE,
-        park_depth: NONE,
-        bound,
-        leased,
-    });
+    rt.tasks.push(new_task(fiber, fiber_id, file, typed_failures, bound, leased));
     rt.ready.push(Event { task, kind: EVENT_START, cancelled: false, errno: 0, start: 0, len: 0 });
+    if rt.observer.poll() {
+        observe(inout rt, task, RUNNABLE);
+    }
     fiber_id
 }
 
@@ -386,7 +545,7 @@ fn add_task(
 /// id. A fiber spawned after a cancel is cancelled before it starts. The
 /// caller keeps the file open until the task has ended.
 pub fn runtime_spawn(
-    inout rt.{fibers, ready, tasks}: NativeRuntime,
+    inout rt.{fibers, observer, ready, tasks}: NativeRuntime,
     fiber: u64,
     file: Option[u64],
 ) -> u64 eff [Ffi[FiberSys], Ffi[PulseSys]] {
@@ -396,7 +555,7 @@ pub fn runtime_spawn(
 /// [`runtime_spawn`] for a fiber whose declared failure is a completion that
 /// keeps its data frame.
 pub fn runtime_spawn_fallible(
-    inout rt.{fibers, ready, tasks}: NativeRuntime,
+    inout rt.{fibers, observer, ready, tasks}: NativeRuntime,
     fiber: u64,
     file: Option[u64],
 ) -> u64 eff [Ffi[FiberSys], Ffi[PulseSys]] {
@@ -406,7 +565,7 @@ pub fn runtime_spawn_fallible(
 /// Schedule a fiber outside the runtime's scope: only a queued event carries
 /// its cancellation, a fault destroys it, and it leaves no record.
 pub fn runtime_spawn_unscoped(
-    inout rt.{fibers, ready, tasks}: NativeRuntime,
+    inout rt.{fibers, observer, ready, tasks}: NativeRuntime,
     fiber: u64,
     file: Option[u64],
 ) -> u64 eff [Ffi[FiberSys], Ffi[PulseSys]] {
@@ -439,7 +598,7 @@ pub fn runtime_payload_write(
 /// Schedule a fiber holding a reservation of `operations` operations, and
 /// return its fiber id and the token the driver completes.
 pub fn runtime_spawn_leased(
-    inout rt.{fibers, held, pool, ready, tasks}: NativeRuntime,
+    inout rt.{fibers, held, observer, pool, ready, tasks}: NativeRuntime,
     sink reservation: Reservation,
     fiber: u64,
     file: Option[u64],
@@ -472,29 +631,24 @@ pub fn runtime_pending_reapers(in rt: NativeRuntime) -> u64 {
 
 /// Take the lease a task holds out of the held list.
 fn take_held(inout rt.{held}: NativeRuntime, task: u64) -> Option[Held] {
-    // A lease is linear, so the entries above the task's come off the list and
-    // go back in their order.
-    let mut later = ChunkSeq::new[Held]();
-    let mut taken: Option[Held] = Option::None;
-    loop {
-        match rt.held.pop() {
-            Option::Some(entry) => {
-                if entry.task == task {
-                    taken = Option::Some(sink entry);
-                    break;
-                }
-                later.push(sink entry);
-            },
-            Option::None => break,
+    // The list is keyed by task. Fill the vacated slot with the last
+    // lease so removal neither copies an owner nor allocates scratch.
+    let last = match rt.held.pop() {
+        Option::Some(entry) => entry,
+        Option::None => return Option::None,
+    };
+    if last.task == task {
+        return Option::Some(sink last);
+    }
+    for i in 0..rt.held.len() {
+        if let Option::Some(slot) = rt.held.try_get_mut(i) {
+            if slot.task == task {
+                return Option::Some(replace(inout slot, sink last));
+            }
         }
     }
-    loop {
-        match later.pop() {
-            Option::Some(entry) => rt.held.push(sink entry),
-            Option::None => break,
-        }
-    }
-    taken
+    rt.held.push(sink last);
+    Option::None
 }
 
 fn detach_lease(
@@ -519,7 +673,8 @@ fn record_failure(
 
 /// Report a fault. A task in the runtime's scope is kept for the caller; any
 /// other is destroyed.
-fn fault(inout rt: NativeRuntime, task: u64, reason: u64) eff [Ffi[FiberSys], Ffi[Switch]] {
+fn fault(inout rt.{failures, fibers, retained, tasks}: NativeRuntime, task: u64, reason: u64)
+    eff [Ffi[FiberSys], Ffi[Switch]] {
     let mut held = task_at(in rt, task);
     if held.bound {
         held.bound = false;
@@ -690,7 +845,7 @@ fn read_payload(
 }
 
 /// Answer a read's completion.
-fn deliver_read(inout rt: NativeRuntime, task: u64, event: Event) -> u64
+fn deliver_read(inout rt.{fibers, tasks, inbox}: NativeRuntime, task: u64, event: Event) -> u64
     eff [Ffi[FiberSys], Ffi[Switch]] {
     let mut owner = task_at(in rt, task);
     let fiber = owner.fiber;
@@ -786,12 +941,61 @@ fn ready_is_empty(in rt: NativeRuntime) -> bool {
     rt.ready_head >= rt.ready.len()
 }
 
+// The driver advances the serial once per accepted read. A dispatch may
+// resume immediately on bad input, but stops at its first submission.
+// Refusals and cancellations that only yield leave the serial unchanged.
+fn parked(inout rt.{fibers, observer, tasks}: NativeRuntime, task: u64, before: u64, after: u64)
+    eff [Ffi[FiberSys], Ffi[PulseSys]] {
+    let mut owner = task_at(in rt, task);
+    if owner.phase == TASK_LIVE {
+        owner.parks = fiber_word(in rt.fibers, owner.fiber, WORD_PARK_COUNT);
+        if before != after {
+            owner.generation = after;
+            owner.read_id = 0;
+            owner.pending = true;
+        }
+        set_task(inout rt, task, owner);
+    }
+    observe_settled(inout rt, task);
+}
+
 fn pop_ready(inout rt.{ready, ready_head}: NativeRuntime) -> Option[Event] {
     let next = rt.ready.try_get(rt.ready_head);
     if rt.ready_head < rt.ready.len() {
         rt.ready_head = rt.ready_head +% 1;
     }
     next
+}
+
+// Whether a popped event may resume its task. An answer the current
+// suspension did not ask for records a failure instead.
+fn admit(
+    inout rt.{failures, fibers, observer, retained, tasks}: NativeRuntime,
+    event: Event,
+) -> bool eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
+    let task = event.task;
+    let owner = task_at(in rt, task);
+    if owner.phase == TASK_LIVE {
+        let fiber = owner.fiber;
+        let created = fiber_word(in rt.fibers, fiber, WORD_STATE) == STATE_CREATED;
+        // An event already queued before the first submission cannot
+        // answer that submission, even if START ran in the meantime.
+        if !created
+            && event.kind == EVENT_UNSUBMITTED
+            && fiber_word(in rt.fibers, fiber, WORD_OP) == OP_READ
+        {
+            record_failure(inout rt, owner.fiber_id, FAILURE_FAULT, FAULT_STALE_READ, false);
+            return false;
+        }
+        // Depth alone cannot distinguish successive parks on the same
+        // installation. Check the suspension before passing on the event.
+        if !created && fiber_word(in rt.fibers, fiber, WORD_PARK_COUNT) != owner.parks {
+            fault(inout rt, task, FAULT_REJECTED_RESUME);
+            return false;
+        }
+        observe(inout rt, task, RUNNING);
+    }
+    true
 }
 
 // The fewest taken entries worth moving the waiting ones for.
@@ -842,6 +1046,52 @@ fn compact(inout ready: ChunkSeq[Event], inout ready_head: u64, inout inbox: Chu
     inbox.extend(in bytes.as_slice());
 }
 
+fn claim_read(
+    inout rt.{fibers, observer, ready, tasks, failures}: NativeRuntime,
+    item: Completion,
+) -> bool eff [Ffi[FiberSys], Ffi[PulseSys]] {
+    let mut owner = task_at(in rt, item.task);
+    if owner.generation == 0 {
+        rt.ready.push(Event {
+            task: item.task,
+            kind: EVENT_UNSUBMITTED,
+            cancelled: false,
+            errno: 0,
+            start: 0,
+            len: 0,
+        });
+        return false;
+    }
+    if !owner.pending || owner.generation != item.generation {
+        record_failure(inout rt, owner.fiber_id, FAILURE_FAULT, FAULT_STALE_READ, false);
+        return false;
+    }
+    // Retire this generation before the next completion can claim it.
+    // A cancellation ACK never reaches here.
+    owner.pending = false;
+    set_task(inout rt, item.task, owner);
+    observe(inout rt, item.task, RUNNABLE);
+    true
+}
+
+// Keep the completions that answer a task's outstanding read, in arrival
+// order, before their bytes join the queue.
+fn claim_reads(
+    inout rt.{fibers, observer, ready, tasks, failures}: NativeRuntime,
+    inout done: Completions,
+) eff [Ffi[FiberSys], Ffi[PulseSys]] {
+    let mut kept: u64 = 0;
+    for i in 0..done.items.len() {
+        if let Option::Some(item) = done.items.try_get(i) {
+            if claim_read(inout rt, item) {
+                let _ = done.items.try_set(kept, item);
+                kept = kept +% 1;
+            }
+        }
+    }
+    done.items.truncate(kept);
+}
+
 // A failed poll can leave a completion in the ready queue until more
 // polls append bytes. Check the whole range against its own batch before
 // translating it into an inbox offset. Keep the driver's error if any.
@@ -850,9 +1100,21 @@ fn queued_completion(base: u64, size: u64, item: Completion) -> Completion {
         return item;
     }
     if item.start > size || item.len > size -% item.start || base +% size < base {
-        return Completion { task: item.task, errno: wrapping_u32(EIO), start: 0, len: 0 };
+        return Completion {
+            task: item.task,
+            generation: item.generation,
+            errno: wrapping_u32(EIO),
+            start: 0,
+            len: 0,
+        };
     }
-    Completion { task: item.task, errno: 0, start: base +% item.start, len: item.len }
+    Completion {
+        task: item.task,
+        generation: item.generation,
+        errno: 0,
+        start: base +% item.start,
+        len: item.len,
+    }
 }
 
 fn enqueue(inout rt.{ready, inbox}: NativeRuntime, in done: Completions) {
@@ -892,6 +1154,28 @@ fn reap_one[R: Reaper](inout rt.{has_pool, pool}: NativeRuntime, inout reaper: R
         }
         _ => false,
     }
+}
+
+pub fn runtime_completed_count(in rt: NativeRuntime) -> u64 {
+    rt.completed.len()
+}
+
+pub fn runtime_completed(in rt: NativeRuntime, i: u64) -> Option[Completed] {
+    rt.completed.try_get(i)
+}
+
+/// The final data frame of the `i`th completion.
+pub fn runtime_completed_data(in rt: NativeRuntime, i: u64) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    match rt.completed.try_get(i) {
+        Option::Some(done) => {
+            for k in 0..done.len {
+                data.push(rt.completed_data.try_get(done.start +% k).unwrap_or(0));
+            }
+        }
+        Option::None => {}
+    }
+    data
 }
 
 /// Cancel every task, each at most once. A driver error leaves the runtime
@@ -938,25 +1222,43 @@ pub fn runtime_tick[D: Driver, R: Reaper](
         }
     }
     compact(inout rt.ready, inout rt.ready_head, inout rt.inbox);
+    enable_observer(inout rt);
     let block = wait && runtime_pending_reapers(in rt) == 0 && ready_is_empty(in rt);
-    let mut done = Completions { items: ChunkSeq::new[Completion](), data: ChunkSeq::new[u8]() };
-    let errno = driver.poll(block, inout done);
-    enqueue(inout rt, in done);
-    let mut ran = false;
-    if errno == 0 {
-        match pop_ready(inout rt) {
-            Option::Some(event) => {
-                resume_task(inout rt, inout driver, event);
-                ran = true;
+    let mut done = Completions {
+        items: ChunkSeq::new[Completion](),
+        data: ChunkSeq::new[u8](),
+        retry_wait: false,
+    };
+    let before = driver.issued();
+    loop {
+        let errno = driver.poll(block, inout done);
+        claim_reads(inout rt, inout done);
+        enqueue(inout rt, in done);
+        let mut ran = false;
+        if errno == 0 {
+            match pop_ready(inout rt) {
+                Option::Some(event) => {
+                    if admit(inout rt, event) {
+                        resume_task(inout rt, inout driver, event);
+                        parked(inout rt, event.task, before, driver.issued());
+                        ran = true;
+                    }
+                }
+                Option::None => {}
             }
-            Option::None => {}
         }
-    }
-    let reaped = reap_one(inout rt, inout reaper);
-    if errno != 0 {
-        Result::Err(errno)
-    } else {
-        Result::Ok(ran || reaped)
+        if block && done.retry_wait && !ran && errno == 0 && done.items.is_empty() {
+            rt.observer.after_wait();
+            enable_observer(inout rt);
+            done.retry_wait = false;
+            continue;
+        }
+        let reaped = reap_one(inout rt, inout reaper);
+        return if errno != 0 {
+            Result::Err(errno)
+        } else {
+            Result::Ok(ran || reaped)
+        };
     }
 }
 
@@ -1001,28 +1303,6 @@ pub fn runtime_record_count(in rt: NativeRuntime) -> u64 {
 /// The `i`th record, in exit order.
 pub fn runtime_record(in rt: NativeRuntime, i: u64) -> Option[TaskRecord] {
     rt.records.try_get(i)
-}
-
-pub fn runtime_completed_count(in rt: NativeRuntime) -> u64 {
-    rt.completed.len()
-}
-
-pub fn runtime_completed(in rt: NativeRuntime, i: u64) -> Option[Completed] {
-    rt.completed.try_get(i)
-}
-
-/// The final data frame of the `i`th completion.
-pub fn runtime_completed_data(in rt: NativeRuntime, i: u64) -> ChunkSeq[u8] {
-    let mut data = ChunkSeq::new[u8]();
-    match rt.completed.try_get(i) {
-        Option::Some(done) => {
-            for k in 0..done.len {
-                data.push(rt.completed_data.try_get(done.start +% k).unwrap_or(0));
-            }
-        }
-        Option::None => {}
-    }
-    data
 }
 
 pub fn runtime_failure_count(in rt: NativeRuntime) -> u64 {
@@ -1101,8 +1381,9 @@ pub fn runtime_discard(inout rt: NativeRuntime, fiber_id: u64) -> bool
 
 /// Destroy every fiber the runtime still holds, without running it to its
 /// exit.
-pub fn runtime_close(sink rt: NativeRuntime) eff [Ffi[FiberSys], Ffi[Switch]] {
+pub fn runtime_close(sink rt: NativeRuntime) eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
     let mut rt = rt;
+    rt.observer.close();
     for i in 0..rt.tasks.len() {
         let task = task_at(in rt, i);
         if task.phase != TASK_ENDED {
@@ -1225,10 +1506,7 @@ fn restore_profiled(inout rt.{ready, ready_head}: NativeRuntime, position: u64, 
     let _ = rt.ready.try_set(position, event);
 }
 
-fn register_fibers(
-    in rt: NativeRuntime,
-    inout shard: PulseWorkerShard,
-) -> Result[Unit, ProfileError] {
+fn register_fibers(in rt: NativeRuntime, inout shard: CausalShard) -> Result[Unit, ProfileError] {
     for i in 0..rt.tasks.len() {
         let task = task_at(in rt, i);
         let participant = shard.participant(task.fiber_id);
@@ -1249,7 +1527,7 @@ fn register_fibers(
 
 fn next_profiled(
     in rt: NativeRuntime,
-    inout shard: PulseWorkerShard,
+    inout shard: CausalShard,
     now: u64,
     inout deadline: Option[u64],
 ) -> Result[Option[u64], ProfileError] {
@@ -1268,7 +1546,7 @@ fn next_profiled(
             Option::None => Result::Err(ShardError::StaleFiber),
         };
         match boundary {
-            Result::Ok(Boundary::Runnable) => return Result::Ok(Option::Some(i)),
+            Result::Ok(Boundary::Proceed) => return Result::Ok(Option::Some(i)),
             Result::Ok(Boundary::Deferred(until)) => {
                 let sooner = match deadline {
                     Option::Some(at) => until < at,
@@ -1292,7 +1570,7 @@ pub fn runtime_tick_profiled[D: Driver, R: Reaper, r: eff, C: ShardClock[r]](
     inout rt: NativeRuntime,
     inout driver: D,
     inout reaper: R,
-    inout shard: PulseWorkerShard,
+    inout shard: CausalShard,
     target_fiber: u64,
     inout clock: C,
 ) -> Result[ProfileTick, ProfileError]
@@ -1304,8 +1582,15 @@ pub fn runtime_tick_profiled[D: Driver, R: Reaper, r: eff, C: ShardClock[r]](
         }
     }
     compact(inout rt.ready, inout rt.ready_head, inout rt.inbox);
-    let mut done = Completions { items: ChunkSeq::new[Completion](), data: ChunkSeq::new[u8]() };
+    enable_observer(inout rt);
+    let mut done = Completions {
+        items: ChunkSeq::new[Completion](),
+        data: ChunkSeq::new[u8](),
+        retry_wait: false,
+    };
+    let before = driver.issued();
     let errno = driver.poll(false, inout done);
+    claim_reads(inout rt, inout done);
     enqueue(inout rt, in done);
     if errno != 0 {
         let _ = reap_one(inout rt, inout reaper);
@@ -1341,9 +1626,12 @@ pub fn runtime_tick_profiled[D: Driver, R: Reaper, r: eff, C: ShardClock[r]](
             }
             start = at;
         }
-        resume_task(inout rt, inout driver, event);
+        if admit(inout rt, event) {
+            resume_task(inout rt, inout driver, event);
+            parked(inout rt, event.task, before, driver.issued());
+            resumed = Option::Some(id);
+        }
         let stop = if measure { clock.now() } else { Option::None };
-        resumed = Option::Some(id);
         if let Option::Some(fiber) = shard.participant(id) {
             let mut fault: Option[ProfileError] = Option::None;
             if measure {

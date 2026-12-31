@@ -36,10 +36,12 @@ use @vesper/chrono-perf::{
     Capture,
     CaptureResult,
     CaptureStart,
+    finish_child_exec,
     perf_drain_child,
     perf_end,
     perf_read_attribute,
     perf_start,
+    watch_child_exec,
 };
 
 // The sysfs directory of the perf PMUs.
@@ -345,6 +347,7 @@ fn trace_child(
     event_config: u64,
     inout child: ProcChild,
     config: CaptureConfig,
+    exec_stop: bool,
 ) -> Result[CapturedTrace, CaptureError] eff [Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let pid = child_id(in child);
     let user_only: u64 = if config.user_only { 1 } else { 0 };
@@ -364,17 +367,9 @@ fn trace_child(
         CaptureStart::AuxFailed(e) =>
             return Result::Err(CaptureError::Os(OsCall::MapAux, negated(e))),
     };
-    let line = text_of(in RELEASE_LINE);
-    let released = match send_input(inout child, in line.as_slice(), RELEASE_TIMEOUT_MS) {
-        Result::Ok(sent) => sent == line.len(),
-        Result::Err(_) => false,
-    };
-    close_input(inout child);
-    if !released {
+    if let Result::Err(error) = release_gate(inout child, exec_stop) {
         perf_end(session);
-        return Result::Err(CaptureError::Child(text_of(
-            in "the child did not take the release line"
-        )));
+        return Result::Err(error);
     }
     let mut aux = ChunkSeq::new[u8]();
     let wrapped = match perf_drain_child(session, wrapping_u32(pid), inout aux) {
@@ -405,6 +400,27 @@ pub fn capture_command(
     in args: Slice[ChunkSeq[u8]],
     config: CaptureConfig,
 ) -> Result[CapturedTrace, CaptureError] eff [Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+    capture(in root, in program, in args, config, false)
+}
+
+// Require a confirmed exec trap before accepting any AUX trace. This is
+// useful when a failing exec must be distinguished from the program exiting.
+pub fn capture_at_exec(
+    in root: Slice[u8],
+    in program: Str,
+    in args: Slice[ChunkSeq[u8]],
+    config: CaptureConfig,
+) -> Result[CapturedTrace, CaptureError] eff [Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+    capture(in root, in program, in args, config, true)
+}
+
+fn capture(
+    in root: Slice[u8],
+    in program: Str,
+    in args: Slice[ChunkSeq[u8]],
+    config: CaptureConfig,
+    exec_stop: bool,
+) -> Result[CapturedTrace, CaptureError] eff [Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let found = match probe(in root) {
         Result::Ok(found) => found,
         Result::Err(e) => return Result::Err(e),
@@ -412,6 +428,22 @@ pub fn capture_command(
     if !chrono_capture_pages(config.data_pages, config.aux_pages) {
         return Result::Err(CaptureError::InvalidRingSize);
     }
+    let mut child = waiting_child(in program, in args)?;
+    let traced = trace_child(
+        found.pmu,
+        found.event_type,
+        found.config,
+        inout child,
+        config,
+        exec_stop,
+    );
+    // A child that was not waited for is killed and reaped.
+    release(sink child);
+    traced
+}
+
+fn waiting_child(in program: Str, in args: Slice[ChunkSeq[u8]]) -> Result[ProcChild, CaptureError]
+    eff [Ffi[StdProcess]] {
     let mut gate = command(in SHELL);
     arg(inout gate, in SHELL_COMMAND_FLAG);
     arg(inout gate, in GATE_SCRIPT);
@@ -423,13 +455,73 @@ pub fn capture_command(
         }
     }
     let _ = pipe_input(inout gate);
-    let mut child = match spawn(sink gate) {
-        Result::Ok(c) => c,
-        Result::Err(_) =>
-            return Result::Err(CaptureError::Child(text_of(in "cannot start the child"))),
+    match spawn(sink gate) {
+        Result::Ok(c) => Result::Ok(c),
+        Result::Err(_) => Result::Err(CaptureError::Child(text_of(in "cannot start the child"))),
+    }
+}
+
+fn release_line(
+    inout child.{cut, err, err_fd, input_fd, limit, r#out, out_fd, pid, reaped}: ProcChild
+) -> bool eff [Ffi[StdProcess]] {
+    let line = text_of(in RELEASE_LINE);
+    let released = match send_input(inout child, in line.as_slice(), RELEASE_TIMEOUT_MS) {
+        Result::Ok(sent) => sent == line.len(),
+        Result::Err(_) => false,
     };
-    let traced = trace_child(found.pmu, found.event_type, found.config, inout child, config);
-    // A child that was not waited for is killed and reaped.
+    close_input(inout child);
+    released
+}
+
+fn release_gate(inout child: ProcChild, exec_stop: bool) -> Result[Unit, CaptureError]
+    eff [Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+    if !exec_stop {
+        if release_line(inout child) {
+            return Result::Ok(());
+        }
+        return Result::Err(CaptureError::Child(text_of(
+            in "the child did not take the release line"
+        )));
+    }
+    let gate = match watch_child_exec(child_id(in child)) {
+        Result::Ok(armed) => armed,
+        Result::Err(code) => {
+            let mut reason = text_of(in "cannot observe the child's exec (errno ");
+            write_i64(inout reason, negated(code));
+            write_str(inout reason, in ")");
+            return Result::Err(CaptureError::Unavailable(reason));
+        }
+    };
+    let released = release_line(inout child);
+    let code = finish_child_exec(sink gate, released);
+    if code != 0 {
+        return Result::Err(child_error(in "cannot confirm the child's exec", negated(code)));
+    }
+    Result::Ok(())
+}
+
+const EXEC_PROBE: Str = "/bin/true";
+
+// Exercise the exec gate independently of PMU availability. Never trace
+// the caller or a process selected from outside the child handle.
+pub fn probe_exec_stop() -> Result[Unit, CaptureError] eff [Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+    let args = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut child = waiting_child(in EXEC_PROBE, in args.as_slice())?;
+    let observed = release_gate(inout child, true);
+    let outcome = match observed {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(_) => {
+            let ok = match wait(inout child) {
+                Result::Ok(status) => status.exited && status.code == 0,
+                Result::Err(_) => false,
+            };
+            if ok {
+                Result::Ok(())
+            } else {
+                Result::Err(CaptureError::Child(text_of(in "exec probe failed")))
+            }
+        },
+    };
     release(sink child);
-    traced
+    outcome
 }

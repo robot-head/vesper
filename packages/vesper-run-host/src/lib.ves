@@ -18,7 +18,7 @@
 // `HostState::evaluate` drives the evaluator: it steps it until it finishes,
 // fails, is declined, or reaches a library's operation.
 
-use @vesper/check-data::util::{add, inc, u64_at, u8_at};
+use @vesper/check-data::util::{add, copy_seq, inc, u64_at, u8_at};
 use @vesper/ffi::c_str;
 use @vesper/run::{
     ForeignCall,
@@ -1048,6 +1048,47 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
 // How `FfiError` shows a failure of the evaluator or of a host call.
 const ERROR_PREFIX: Str = "Codegen: ";
 
+// The JIT binds the entire library table before any worker can start.
+// Each worker gets the approved addresses and its own argument buffers.
+pub const WORKER_CALLS: bool = true;
+
+impl HostState {
+    pub fn worker(in self) -> HostState {
+        let mut host = jit_host_new();
+        host.symbols = Strings {
+            data: copy_seq[u8](in self.symbols.data),
+            starts: copy_seq[u64](in self.symbols.starts),
+            ends: copy_seq[u64](in self.symbols.ends),
+        };
+        host.addresses = copy_seq[u64](in self.addresses);
+        host
+    }
+
+    pub fn prepare(inout self, inout machine: M) eff [Ffi[RunHost]] {
+        if self.checked_object_providers && !machine.declined && !machine.failed {
+            let why = bind_libraries(inout self, in machine);
+            if !why.is_empty() {
+                fail_foreign(inout machine, in why);
+            }
+        }
+    }
+
+    pub fn respond(inout self, inout machine: M) eff [Ffi[RunHost]] {
+        let mut call = take_foreign_call(inout machine);
+        if machine.failed || machine.declined {
+            return;
+        }
+        if !call.refused && !call.copies {
+            let why = host_call(inout self, in machine, inout call);
+            if !why.is_empty() {
+                fail_foreign(inout machine, in why);
+                return;
+            }
+        }
+        answer_foreign_call(inout machine, in call);
+    }
+}
+
 // Runs the entry of `bytes` (`@vesper/run`'s input) over `libraries` (the
 // descriptors' words), answering every operation of a library through the
 // host: the status and the text of `evaluate`.
@@ -1058,35 +1099,12 @@ impl HostState {
         if self.observe_resources {
             observe_tests(inout machine);
         }
-        if self.checked_object_providers && !machine.declined && !machine.failed {
-            let why = bind_libraries(inout self, in machine);
-            if !why.is_empty() {
-                fail_foreign(inout machine, in why);
-            }
-        }
-        loop {
-            if machine.failed || machine.declined {
+        self.prepare(inout machine);
+        while !machine.failed && !machine.declined {
+            if run_foreign(inout machine) != STOP_CALL {
                 break;
             }
-            let stop = run_foreign(inout machine);
-            if stop != STOP_CALL {
-                break;
-            }
-            let mut call = take_foreign_call(inout machine);
-            if machine.failed || machine.declined {
-                break;
-            }
-            if !call.refused && !call.copies {
-                let why = host_call(inout self, in machine, inout call);
-                if !why.is_empty() {
-                    fail_foreign(inout machine, in why);
-                    break;
-                }
-            }
-            answer_foreign_call(inout machine, in call);
-            if machine.failed || machine.declined {
-                break;
-            }
+            self.respond(inout machine);
         }
         if self.observe_resources {
             check_obligations(inout machine);

@@ -2,18 +2,21 @@
 // Authenticate the bundle before serving Lens DAP or inspecting the
 // recording. The CLI preserves the error texts in the replay goldens.
 use self::dap::serve;
-use @vesper-std/hash::blake3::{blake3, digest_bytes};
-use @vesper/chrono-bundle::bundle::{MALFORMED_REDACTION_TARGET, default_limits, open_bundle_detail};
+use @vesper-std/hash::blake3::{Blake3, blake3_preallocated};
+use @vesper/chrono-bundle::bundle::{default_limits, open_bundle_detail};
 use @vesper/chrono-bundle::ring::FlightEvent;
 use @vesper/chrono::lineage::{audit_complete, chain, leaked, open_obligations, provenance_ids};
 use @vesper/chrono::replay::{
-    ReplayBundle,
-    ReplayDetail,
+    REDACTED_INDEX,
     ReplaySession,
-    build_session,
-    reverse_watch_inout,
+    back_instruction,
+    record_is_redacted,
+    reverse_watch_write,
     seek,
 };
+use @vesper/chrono::session::{ReplayError, close_session, open_verified};
+use @vesper/chrono::trace::{TraceSource, source_interrupted, trace_source};
+use @vesper/chrono::wire::{decode_inout_write, decode_obligation_record};
 use @vesper/tool-chrono::{
     BITS_PER_BYTE,
     BRACKET_CLOSE,
@@ -51,7 +54,6 @@ use @vesper/tool-chrono::{
     OPTION_START,
     PAREN_CLOSE,
     PLUS,
-    REDACTS_RECORD,
     REPLAY_ERROR,
     SEQ_WIDTH,
     SPACE,
@@ -66,7 +68,6 @@ use @vesper/tool-chrono::{
     put,
     put_bundle_error,
     put_lineage_error,
-    read_file,
 };
 use @vesper/tool-kit::{
     Arguments,
@@ -80,16 +81,24 @@ use @vesper/tool-kit::{
     print,
     push_decimal,
     push_hex,
+    read_limited,
     report_error,
     same,
     starts_with_byte,
 };
+use self::navigation::{Backward, describe, trace_error};
 
 const HELP: Str = "Usage: vesper replay <bundle.vchrono> (--key <hex> | --key-file <path>) [options]\n\nAuthenticate, inspect and replay a Chrono flight-log bundle.\n\nOptions:\n  --key <hex>          32-byte bundle key as 64 hex digits\n  --key-file <path>    File holding the key (32 raw bytes or 64 hex digits)\n  --dap                Serve Lens reverse watchpoints over standard input and output\n  --timeline           List every retained record\n  --watch <place>      Last write to this inout place hash before the cursor\n  --before <seq>       Cursor for --watch (default: end of the recording)\n  --lineage <id>       Obligation lineage (hops and ancestors)\n";
+const NAVIGATION_HELP: Str = "\nInstruction navigation and detail:\n  --reverse-step       Step back one traced instruction (repeatable)\n  --reverse-next       Step back over a completed call (repeatable)\n  --details            Show writer spans and unavailable outcomes\n  --help-all           Show this extended help\n\nUse --before <seq> to start navigation at an effect boundary. A watch first\nselects the write. Instruction steps then move back from that write.\n";
+const HELP_ALL: Str = "--help-all";
+const DETAILS: Str = "--details";
 const HELP_LONG: Str = "--help";
 const HELP_SHORT: Str = "-h";
 const FLAG_KEY: Str = "--key";
 const FLAG_KEY_FILE: Str = "--key-file";
+const REVERSE_STEP: Str = "--reverse-step";
+const REVERSE_NEXT: Str = "--reverse-next";
+const KEY_FILE_LIMIT: u64 = 4096;
 const FLAG_DAP: Str = "--dap";
 const FLAG_TIMELINE: Str = "--timeline";
 const FLAG_WATCH: Str = "--watch";
@@ -129,7 +138,7 @@ fn put_padded(inout r#out: ChunkSeq[u8], value: u64, width: u64) {
 }
 
 // `{value:#x}` when `least` is 1 and `{value:#06x}` when it is 4.
-fn put_hex_alt(inout r#out: ChunkSeq[u8], value: u64, least: u64) {
+pub fn put_hex_alt(inout r#out: ChunkSeq[u8], value: u64, least: u64) {
     let mut width: u64 = 1;
     let mut rest = value >> NIBBLE_SHIFT;
     while rest != 0 {
@@ -201,6 +210,28 @@ pub fn parse_u64(in text: Slice[u8], inout value: u64) -> bool {
     true
 }
 
+// A source recording is useful without a prior breakpoint. Expose the
+// exact hash to watch and IDs to query, never arbitrary payload bytes.
+fn put_record_site(inout r#out: ChunkSeq[u8], in record: FlightEvent) {
+    if record.effect_id == EFFECT_INOUT_WRITE {
+        if let Option::Some(write) = decode_inout_write(in record.payload.as_slice()) {
+            put(inout r#out, in " place ");
+            put_hex_alt(inout r#out, write.place_hash, 1);
+            put(inout r#out, in " span ");
+            push_decimal(inout r#out, widen_u64(write.source_span_id));
+        }
+    } else if record.effect_id == EFFECT_OBLIGATION {
+        if let Option::Some(hop) = decode_obligation_record(in record.payload.as_slice()) {
+            put(inout r#out, in " id ");
+            push_decimal(inout r#out, hop.obligation_id);
+            put(inout r#out, in " ");
+            put_hop_kind(inout r#out, hop.hop_kind_tag, hop.aux);
+            put(inout r#out, in " span ");
+            push_decimal(inout r#out, widen_u64(hop.source_span_id));
+        }
+    }
+}
+
 fn effect_name(inout r#out: ChunkSeq[u8], id: u16) {
     if id == EFFECT_INOUT_WRITE {
         put(inout r#out, in "inout-write");
@@ -252,7 +283,9 @@ struct Options {
     has_key: bool,
     key: ChunkSeq[u8],
     dap: bool,
+    motions: ChunkSeq[Backward],
     timeline: bool,
+    details: bool,
     has_watch: bool,
     watch: u64,
     has_before: bool,
@@ -266,6 +299,7 @@ struct Options {
 // carry on.
 enum Parsed {
     Help,
+    HelpAll,
     Failed,
     Go,
 }
@@ -280,6 +314,7 @@ fn parse_options(
     inout options.{
         before,
         dap,
+        details,
         has_before,
         has_input,
         has_key,
@@ -288,6 +323,7 @@ fn parse_options(
         input,
         key,
         lineage,
+        motions,
         timeline,
         watch
     }: Options,
@@ -299,6 +335,9 @@ fn parse_options(
         let arg = argument(in args, i);
         let a = arg.as_slice();
         i = i +% 1;
+        if same(in a, in HELP_ALL.as_bytes()) {
+            return Parsed::HelpAll;
+        }
         if is_help(in a) {
             return Parsed::Help;
         }
@@ -324,7 +363,7 @@ fn parse_options(
                 options.has_key = true;
             } else if is_key_file {
                 let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                match read_file(in value.as_slice(), inout data) {
+                match read_limited(in value.as_slice(), KEY_FILE_LIMIT, inout data) {
                     Option::Some(e) => {
                         io_message(in value.as_slice(), e, inout error);
                         return Parsed::Failed;
@@ -332,6 +371,10 @@ fn parse_options(
                     Option::None => (),
                 }
                 let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+                if data.len() > KEY_FILE_LIMIT {
+                    error.extend(in BAD_KEY.as_bytes());
+                    return Parsed::Failed;
+                }
                 if data.len() == KEY_BYTES {
                     key.extend(in data.as_slice());
                 } else if !parse_key(in data.as_slice(), inout key) {
@@ -357,8 +400,14 @@ fn parse_options(
                     options.has_lineage = true;
                 }
             }
+        } else if same(in a, in REVERSE_STEP.as_bytes()) {
+            options.motions.push(Backward::Into);
+        } else if same(in a, in REVERSE_NEXT.as_bytes()) {
+            options.motions.push(Backward::Over);
         } else if same(in a, in FLAG_DAP.as_bytes()) {
             options.dap = true;
+        } else if same(in a, in DETAILS.as_bytes()) {
+            options.details = true;
         } else if same(in a, in FLAG_TIMELINE.as_bytes()) {
             options.timeline = true;
         } else {
@@ -388,36 +437,35 @@ fn push_u64_le(inout r#out: ChunkSeq[u8], value: u64, bytes: u64) {
 
 // The transcript replayer's step: `H(state || seq || fiber || time || effect ||
 // op || digest || payload length || payload)`.
-fn transcript_step(inout state: ChunkSeq[u8], in e: FlightEvent) {
-    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    data.extend(in state.as_slice());
-    push_u64_le(inout data, e.lamport_seq, U64_BYTES);
-    push_u64_le(inout data, e.fiber_id, U64_BYTES);
-    push_u64_le(inout data, e.time_ns, U64_BYTES);
-    push_u64_le(inout data, widen_u64(e.effect_id), U16_BYTES);
-    push_u64_le(inout data, widen_u64(e.op_tag), U16_BYTES);
-    data.push(if e.digest { 1 } else { 0 });
-    push_u64_le(inout data, e.payload.len(), U64_BYTES);
-    data.extend(in e.payload.as_slice());
-    let digest = blake3(in data.as_slice());
-    let mut fresh: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    digest_bytes(digest, inout fresh);
-    state = fresh;
+// Keep the digest and fixed fields in a reusable buffer. Feed the
+// possibly large payload directly from the authenticated recording.
+fn transcript_step(inout hash: Blake3, inout state: ChunkSeq[u8], in e: FlightEvent) {
+    push_u64_le(inout state, e.lamport_seq, U64_BYTES);
+    push_u64_le(inout state, e.fiber_id, U64_BYTES);
+    push_u64_le(inout state, e.time_ns, U64_BYTES);
+    push_u64_le(inout state, widen_u64(e.effect_id), U16_BYTES);
+    push_u64_le(inout state, widen_u64(e.op_tag), U16_BYTES);
+    state.push(if e.digest { 1 } else { 0 });
+    push_u64_le(inout state, e.payload.len(), U64_BYTES);
+    hash.update(in state.as_slice());
+    hash.update(in e.payload.as_slice());
+    state.truncate(DIGEST_BYTES);
+    let _ = hash.finalize_reset_into(inout state.as_slice_mut());
 }
 
-fn is_redacted(in b: ReplayBundle, seq: u64) -> bool {
-    let reds = b.redactions.as_slice();
-    for i in 0..reds.len() {
-        match reds.try_get(i) {
-            Option::Some(e) => {
-                if e.target_tag == REDACTS_RECORD && e.target_val == seq {
-                    return true;
-                }
-            },
-            Option::None => (),
-        }
+fn put_time(inout r#out: ChunkSeq[u8], source: Option[TraceSource], time: u64) {
+    match source {
+        Option::Some(TraceSource::PtPackets) => put(inout r#out, in " tsc="),
+        Option::Some(TraceSource::EtmPackets(_)) => put(inout r#out, in " cntvct="),
+        Option::None => {
+            put(inout r#out, in " t=");
+            push_decimal(inout r#out, time);
+            put(inout r#out, in "ns ");
+            return;
+        },
     }
-    false
+    push_decimal(inout r#out, time);
+    r#out.push(SPACE);
 }
 
 fn put_cursor(inout r#out: ChunkSeq[u8], epoch: u32, seq: u64) {
@@ -443,22 +491,10 @@ fn put_ids(inout r#out: ChunkSeq[u8], in ids: Slice[u64]) {
     r#out.push(BRACKET_CLOSE);
 }
 
-// The fiber of the retained record `seq`, or 0.
-fn fiber_of(in b: ReplayBundle, seq: u64) -> u64 {
-    if seq < b.first_seq {
-        return 0;
-    }
-    let recs = b.records.as_slice();
-    match recs.try_get(seq -% b.first_seq) {
-        Option::Some(r) => r.fiber_id,
-        Option::None => 0,
-    }
-}
-
 // `inspect`: everything after the session is open. False when it ended in
 // an error (`error` holds the text).
 fn inspect(
-    inout session.{cursor, timeline, bundle, lineage}: ReplaySession,
+    inout session: ReplaySession,
     in options: Options,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
@@ -481,6 +517,11 @@ fn inspect(
     put(inout r#out, in " redaction(s), ");
     push_decimal(inout r#out, options.metadata_len);
     put_line(inout r#out, in " metadata byte(s)");
+    if source_interrupted(in session.hardware) {
+        put_line(inout r#out, in "interrupted source run, showing the recorded prefix");
+    }
+    let source = trace_source(in session.hardware);
+    let detailed = options.details || source.is_some();
     if options.timeline {
         let recs = session.bundle.records.as_slice();
         for i in 0..recs.len() {
@@ -490,17 +531,17 @@ fn inspect(
                     put_padded(inout r#out, r.lamport_seq, SEQ_WIDTH);
                     put(inout r#out, in " fiber ");
                     put_padded(inout r#out, r.fiber_id, FIBER_WIDTH);
-                    put(inout r#out, in " t=");
-                    push_decimal(inout r#out, r.time_ns);
-                    put(inout r#out, in "ns ");
+                    put_time(inout r#out, source, r.time_ns);
                     effect_name(inout r#out, r.effect_id);
                     put(inout r#out, in " op ");
                     push_decimal(inout r#out, widen_u64(r.op_tag));
                     if r.digest {
                         put(inout r#out, in " digest");
                     }
-                    if is_redacted(in session.bundle, r.lamport_seq) {
+                    if record_is_redacted(in session, r.lamport_seq) {
                         put(inout r#out, in " redacted");
+                    } else if options.details && !r.digest {
+                        put_record_site(inout r#out, in r);
                     }
                     put(inout r#out, in " (");
                     push_decimal(inout r#out, r.payload.len());
@@ -514,10 +555,17 @@ fn inspect(
         if evicted == 0 {
             let mut state: ChunkSeq[u8] = ChunkSeq::new[u8]();
             state.resize(DIGEST_BYTES, 0);
+            let mut hash = blake3_preallocated();
+            let mut opaque: u64 = 0;
             let recs = session.bundle.records.as_slice();
             for i in 0..recs.len() {
                 match recs.try_get(i) {
-                    Option::Some(r) => transcript_step(inout state, in r),
+                    Option::Some(r) => {
+                        transcript_step(inout hash, inout state, in r);
+                        if r.digest || record_is_redacted(in session, r.lamport_seq) {
+                            opaque = opaque +% 1;
+                        }
+                    },
                     Option::None => (),
                 }
             }
@@ -526,6 +574,14 @@ fn inspect(
             put(inout r#out, in " record(s) from the initial state; transcript ");
             put_hex_digest(inout r#out, in state.as_slice());
             r#out.push(LINE_FEED);
+            if detailed && opaque > 0 {
+                put(inout r#out, in "transcript only: ");
+                push_decimal(inout r#out, opaque);
+                put_line(
+                    inout r#out,
+                    in " digest-only or redacted record(s) cannot supply exact outcomes",
+                );
+            }
         } else {
             put(inout r#out, in "full replay unavailable: ");
             push_decimal(inout r#out, evicted);
@@ -553,8 +609,9 @@ fn inspect(
             },
         }
         let before_seq = session.cursor.lamport_seq;
-        match reverse_watch_inout(inout session, options.watch) {
-            Result::Ok(found) => {
+        match reverse_watch_write(inout session, options.watch) {
+            Result::Ok(write) => {
+                let found = session.cursor;
                 put(inout r#out, in "watch ");
                 put_hex_alt(inout r#out, options.watch, 1);
                 put(inout r#out, in ": last write before seq ");
@@ -562,7 +619,11 @@ fn inspect(
                 put(inout r#out, in " at ");
                 put_cursor(inout r#out, found.epoch_id, found.lamport_seq);
                 put(inout r#out, in " by fiber ");
-                push_decimal(inout r#out, fiber_of(in session.bundle, found.lamport_seq));
+                push_decimal(inout r#out, write.fiber_id);
+                if detailed {
+                    put(inout r#out, in " span ");
+                    push_decimal(inout r#out, widen_u64(write.span_id));
+                }
                 r#out.push(LINE_FEED);
             },
             Result::Err(_) => {
@@ -575,6 +636,25 @@ fn inspect(
                 put(inout error, in ", before_seq: ");
                 push_decimal(inout error, before_seq);
                 put(inout error, in " }");
+                return false;
+            },
+        }
+    }
+    if !options.motions.is_empty() && options.has_before && !options.has_watch {
+        if let Result::Err(_) = seek(inout session, options.before) {
+            put(inout error, in "chrono replay: instruction anchor outside retained history");
+            return false;
+        }
+    }
+    for i in 0..options.motions.len() {
+        let Option::Some(direction) = options.motions.try_get(i) else {
+            return false;
+        };
+        match back_instruction(inout session, direction == Backward::Over) {
+            Result::Ok(point) => describe(inout r#out, direction, point),
+            Result::Err(problem) => {
+                put(inout error, in REPLAY_ERROR);
+                put(inout error, in trace_error(problem));
                 return false;
             },
         }
@@ -666,7 +746,9 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
         has_key: false,
         key: ChunkSeq::new[u8](),
         dap: false,
+        motions: ChunkSeq::new(),
         timeline: false,
+        details: false,
         has_watch: false,
         watch: 0,
         has_before: false,
@@ -676,6 +758,11 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
         metadata_len: 0,
     };
     match parse_options(in args, inout options, inout error) {
+        Parsed::HelpAll => {
+            r#out.extend(in HELP.as_bytes());
+            r#out.extend(in NAVIGATION_HELP.as_bytes());
+            return true;
+        },
         Parsed::Help => {
             r#out.extend(in HELP.as_bytes());
             return true;
@@ -692,24 +779,29 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
         return false;
     }
     if options.dap
-        && (options.timeline || options.has_watch || options.has_lineage || options.has_before)
+        && (options.timeline
+            || options.details
+            || options.has_watch
+            || options.has_lineage
+            || options.has_before
+            || !options.motions.is_empty())
     {
         put(inout error, in "--dap cannot be combined with inspection options");
         return false;
     }
-    if options.has_before && !options.has_watch {
+    if options.has_before && !options.has_watch && options.motions.is_empty() {
         error.extend(in BEFORE_NEEDS_WATCH.as_bytes());
         return false;
     }
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    match read_file(in options.input.as_slice(), inout bytes) {
+    let limits = default_limits();
+    match read_limited(in options.input.as_slice(), limits.max_bytes, inout bytes) {
         Option::Some(e) => {
             io_message(in options.input.as_slice(), e, inout error);
             return false;
         },
         Option::None => (),
     }
-    let limits = default_limits();
     let mut detail: u64 = 0;
     let opened = open_bundle_detail(
         in bytes.as_slice(),
@@ -728,35 +820,29 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
         },
     };
     options.metadata_len = bundle.metadata.len();
-    let replay_bundle = ReplayBundle {
-        first_seq: bundle.first_seq,
-        next_seq: bundle.next_seq,
-        evicted_records: bundle.evicted_records,
-        records: bundle.records,
-        snapshots: bundle.snapshots,
-        redactions: bundle.redactions,
-    };
-    let mut info = ReplayDetail { err: 0, first: 0, second: 0 };
-    match build_session(sink replay_bundle, inout info) {
+    match open_verified(sink bundle) {
         Result::Ok(session) => {
             let mut live = session;
-            if options.dap {
-                return serve(inout live, inout error);
-            }
-            return inspect(inout live, in options, inout r#out, inout error);
+            let success = if options.dap {
+                serve(inout live.index, inout error)
+            } else {
+                inspect(inout live.index, in options, inout r#out, inout error)
+            };
+            close_session(sink live);
+            return success;
         },
-        Result::Err(code) => {
+        Result::Err(ReplayError::Index { code, lineage, first, second }) => {
             error.extend(in options.input.as_slice());
             error.push(COLON);
             error.push(SPACE);
             put(inout error, in REPLAY_ERROR);
             if code == INDEX_LINEAGE {
                 put(inout error, in LINEAGE_ERROR_OPEN);
-                let lineage_code = widen_u64(info.err);
-                let first = info.first;
-                let second = info.second;
-                put_lineage_error(inout error, lineage_code, first, second);
+                put_lineage_error(inout error, widen_u64(lineage), first, second);
                 error.push(PAREN_CLOSE);
+            } else if code == REDACTED_INDEX {
+                put(inout error, in "redacted index record at sequence ");
+                push_decimal(inout error, first);
             } else if code == INDEX_TIMELINE {
                 put(inout error, in TIMELINE_ERROR_OPEN);
                 put(inout error, in "SnapshotOutOfOrder");
@@ -768,6 +854,11 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
                 put(inout error, in "\")");
                 error.push(PAREN_CLOSE);
             }
+            return false;
+        },
+        Result::Err(_) => {
+            put(inout error, in REPLAY_ERROR);
+            put(inout error, in "cannot open replay session");
             return false;
         },
     }

@@ -99,6 +99,7 @@ use @vesper/build-viz::{
     resolve_ui_mode,
     resume_hud,
 };
+use @vesper/check-data::names::{SCOPE_RELEASE, SCOPE_SHUTDOWN, SCOPE_SUBMIT, SCOPE_WAIT};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-lower-input::{
     TensorModule,
@@ -160,6 +161,7 @@ use @vesper/driver-front::check::report_text;
 use @vesper/driver-front::front::{report_function_failure, source_has_pub_fn};
 use @vesper/driver-front::host::{HostSession, host_session_new, package_interface};
 use @vesper/driver::cli::cli_help;
+use @vesper/driver::pulse_link::{PLAN_PULSE_WORKERS, PULSE_RUNTIME_ENV};
 use @vesper/driver::triple::{is_freestanding, is_wasi_target, is_windows};
 use @vesper/exe-builder::object::{
     BuildStats,
@@ -547,6 +549,9 @@ const STATIC_LIB_PREFIX: Str = "lib";
 const STATIC_LIB_SUFFIX: Str = ".a";
 const SLASH_BYTE: u8 = 47;
 const BACKSLASH_BYTE: u8 = 92;
+const LINK_ICONV: Str = "-liconv";
+const LINK_UTIL: Str = "-lutil";
+const LINK_REALTIME: Str = "-lrt";
 const LINK_PTHREAD: Str = "-lpthread";
 const LINK_DL: Str = "-ldl";
 // A compiled package object beside the executable's object: `<object>.pkg<n>.o`.
@@ -1032,7 +1037,6 @@ fn read_plan(in object: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 }
 
 const PLAN_PULSE_SESSION: Str = "pulse_session";
-const PULSE_RUNTIME_ENV: Str = "VESPER_PULSE_RT";
 const PULSE_RUNTIME_UNIX: Str = "libvesper_pulse_rt.a";
 const PULSE_RUNTIME_WINDOWS: Str = "vesper_pulse_rt.lib";
 const PULSE_SESSION_RUN_SYM: Str = "vesper_pulse_run_v2";
@@ -1050,7 +1054,7 @@ const WIN_SYS_MSVCRT: Str = "msvcrt.lib";
 const WIN_SYS_UCRT: Str = "ucrt.lib";
 const WIN_SYS_VCRUNTIME: Str = "vcruntime.lib";
 
-fn is_pulse_session(in plan: Slice[u8]) -> bool {
+fn has_plan_line(in plan: Slice[u8], in name: Str) -> bool {
     let mut at: u64 = 0;
     loop {
         if at >= plan.len() {
@@ -1059,7 +1063,7 @@ fn is_pulse_session(in plan: Slice[u8]) -> bool {
         let end = line_end(in plan, at);
         let line = plan[at..end];
         at = end +% 1;
-        if eq(in line, in PLAN_PULSE_SESSION) {
+        if eq(in line, in name) {
             return true;
         }
     }
@@ -1075,7 +1079,10 @@ fn has_vsys_plan(in plan: Slice[u8]) -> bool {
         let end = line_end(in plan, at);
         let line = plan[at..end];
         at = end +% 1;
-        if !line.is_empty() && !eq(in line, in PLAN_PULSE_SESSION) {
+        if !line.is_empty()
+            && !eq(in line, in PLAN_PULSE_SESSION)
+            && !eq(in line, in PLAN_PULSE_WORKERS)
+        {
             return true;
         }
     }
@@ -1112,6 +1119,35 @@ fn pulse_runtime_path(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     }
     r#out.extend(in name.as_bytes());
     r#out
+}
+
+// A native nursery can also be built with just the platform thread
+// library. Only request worker imports when the matching runtime supplies
+// that ABI. In particular, never pass a host archive to a cross linker.
+fn worker_runtime(in plan: Slice[u8], in triple: Slice[u8], windows_host: bool) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if !has_plan_line(in plan, in PLAN_PULSE_WORKERS) || !triple.eq(in host_triple().as_slice()) {
+        return ChunkSeq::new[u8]();
+    }
+    let path = pulse_runtime_path(windows_host);
+    if !is_file_path(in path.as_slice()) {
+        return ChunkSeq::new[u8]();
+    }
+    let archive = handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return bytes => bytes,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if contains_bytes(in archive.as_slice(), in SCOPE_SUBMIT.as_bytes())
+        && contains_bytes(in archive.as_slice(), in SCOPE_WAIT.as_bytes())
+        && contains_bytes(in archive.as_slice(), in SCOPE_RELEASE.as_bytes())
+        && contains_bytes(in archive.as_slice(), in SCOPE_SHUTDOWN.as_bytes())
+    {
+        path
+    } else {
+        ChunkSeq::new[u8]()
+    }
 }
 
 fn missing_pulse_runtime_error(in runtime: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
@@ -1171,6 +1207,20 @@ fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     error(in m.as_slice())
 }
 
+fn pulse_unix_inputs(inout command: ProcCommand, in runtime: Slice[u8], mode: u64) {
+    arg_bytes(inout command, in runtime);
+    if mode != LINK_MODE_UNIX {
+        arg_bytes(inout command, in LINK_ICONV.as_bytes());
+        arg_bytes(inout command, in LINK_LIBM.as_bytes());
+    } else {
+        arg_bytes(inout command, in LINK_UTIL.as_bytes());
+        arg_bytes(inout command, in LINK_REALTIME.as_bytes());
+        arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
+        arg_bytes(inout command, in LINK_LIBM.as_bytes());
+        arg_bytes(inout command, in LINK_DL.as_bytes());
+    }
+}
+
 fn link_pulse_session(
     in linker: Slice[u8],
     in object: Slice[u8],
@@ -1192,17 +1242,7 @@ fn link_pulse_session(
         }
         at = end +% 1;
     }
-    arg_bytes(inout command, in runtime);
-    if mode != LINK_MODE_UNIX {
-        arg_bytes(inout command, in "-liconv".as_bytes());
-        arg_bytes(inout command, in "-lm".as_bytes());
-    } else {
-        arg_bytes(inout command, in "-lutil".as_bytes());
-        arg_bytes(inout command, in "-lrt".as_bytes());
-        arg_bytes(inout command, in "-lpthread".as_bytes());
-        arg_bytes(inout command, in "-lm".as_bytes());
-        arg_bytes(inout command, in "-ldl".as_bytes());
-    }
+    pulse_unix_inputs(inout command, in runtime, mode);
     arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
     arg_bytes(inout command, in path);
     stdio(inout command, stdout_stream(), capture());
@@ -1230,6 +1270,22 @@ fn link_pulse_session(
             pulse_link_error(in text.as_slice())
         },
     }
+}
+
+fn pulse_windows_inputs(inout command: ProcCommand, in runtime: Slice[u8]) {
+    arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_CFGMGR32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_KERNEL32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_USER32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_MSVCRT.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_UCRT.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_VCRUNTIME.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_NTDLL.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_USERENV.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_WS2_32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_DBGHELP.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_SYNCHRONIZATION.as_bytes());
+    arg_bytes(inout command, in runtime);
 }
 
 fn link_pulse_session_windows(
@@ -1267,19 +1323,7 @@ fn link_pulse_session_windows(
     } else {
         command
     };
-    arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_CFGMGR32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_KERNEL32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_USER32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_MSVCRT.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_UCRT.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_VCRUNTIME.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_NTDLL.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_USERENV.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_WS2_32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_DBGHELP.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_SYNCHRONIZATION.as_bytes());
-    arg_bytes(inout command, in runtime);
+    pulse_windows_inputs(inout command, in runtime);
     stdio(inout command, stdout_stream(), capture());
     stdio(inout command, stderr_stream(), capture());
     let mut child = match spawn(sink command) {
@@ -1696,6 +1740,7 @@ fn link(
     in path: Slice[u8],
     in plan: Slice[u8],
     in locked: Slice[u8],
+    in workers: Slice[u8],
     in o: Options,
     mode: u64,
 ) -> u64 eff [Ffi[StdFs], NativeProcess, Fail[IoError]] {
@@ -1842,11 +1887,15 @@ fn link(
         arg_bytes(inout command, in FRAMEWORK_FLAG.as_bytes());
         arg_bytes(inout command, in CORE_FOUNDATION.as_bytes());
     }
-    if libraries && !macos {
-        arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
-        arg_bytes(inout command, in LINK_DL.as_bytes());
+    if !workers.is_empty() {
+        pulse_unix_inputs(inout command, in workers, mode);
+    } else {
+        if libraries && !macos {
+            arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
+            arg_bytes(inout command, in LINK_DL.as_bytes());
+        }
+        arg_bytes(inout command, in LINK_LIBM.as_bytes());
     }
-    arg_bytes(inout command, in LINK_LIBM.as_bytes());
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => {
@@ -1990,6 +2039,7 @@ pub fn link_verified_windows(
             in object.as_slice(),
             in path,
             in "".as_bytes(),
+            in "".as_bytes(),
             in o,
             eq(in host.as_bytes(), in OS_WINDOWS),
             subsystem,
@@ -2013,6 +2063,7 @@ fn link_windows(
     in object: Slice[u8],
     in path: Slice[u8],
     in plan: Slice[u8],
+    in workers: Slice[u8],
     in o: Options,
     windows_host: bool,
     subsystem: u8,
@@ -2169,6 +2220,9 @@ fn link_windows(
             Option::Some(o) => arg_bytes(inout command, in o.as_slice()),
             Option::None => {},
         }
+    }
+    if !workers.is_empty() {
+        pulse_windows_inputs(inout command, in workers);
     }
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
@@ -2739,7 +2793,7 @@ fn build_executable(
         remove_quietly(in plan_path.as_slice());
         return error(in refused.as_slice());
     }
-    let pulse_session = is_pulse_session(in plan.as_slice());
+    let pulse_session = has_plan_line(in plan.as_slice(), in PLAN_PULSE_SESSION);
     if o.tee && has_vsys_plan(in plan.as_slice()) {
         // Package `.vsys` imports, or `.vsys` imports of a source file,
         // which the branches below answer differently.
@@ -2756,7 +2810,13 @@ fn build_executable(
         return not_yet_str(in NOT_YET_FEATURES);
     }
     build_progress(inout ui, Event::BuildVizCodegen);
+    let workers = if o.tee || pulse_session {
+        ChunkSeq::new[u8]()
+    } else {
+        worker_runtime(in plan.as_slice(), in triple.as_slice(), windows_host)
+    };
     let mut stats = build_stats();
+    stats.pulse_workers = !workers.is_empty();
     let progress = begin_codegen_progress(inout ui);
     stats.reporting = progress;
     let hosted = if region_entry && !has(in o, slot_target_features()) {
@@ -2878,6 +2938,7 @@ fn build_executable(
             in object.as_slice(),
             in path.as_slice(),
             in plan.as_slice(),
+            in workers.as_slice(),
             in o,
             windows_host,
             subsystem,
@@ -2889,6 +2950,7 @@ fn build_executable(
             in path.as_slice(),
             in plan.as_slice(),
             in locked.as_slice(),
+            in workers.as_slice(),
             in o,
             mode,
         )

@@ -1,0 +1,199 @@
+// Chrono's source observer has one logical fiber and a Lamport order.
+// There is no OS clock in the pure evaluator. A zero anchor represents
+// an unsampled time, never an estimate derived from the run duration.
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, canonicalize_path};
+use @vesper/chrono::{close_session, open_bundle};
+use @vesper/chrono::bundle::export_bundle;
+use @vesper/chrono::lineage::{hop_sink_move, hop_to_record, hop_unpack_discharge};
+use @vesper/chrono::redact::new_policy;
+use @vesper/chrono::ring::{
+    FlightRecorder,
+    mint_obligation,
+    new_recorder,
+    production_config,
+    record_inout_write,
+    record_obligation_internal,
+};
+use @vesper/chrono::trace::{SOURCE_INTERRUPTED, SOURCE_METADATA};
+use @vesper/loom-calculus::seed_json::SeedDoc;
+use @vesper/tool-facts::{as_bool, as_u64, first_element, is_array, member, node};
+use @vesper/tool-kit::byte_at;
+
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+const DRIVE_COLON: u8 = 58;
+
+// Keep the trailing separator for roots. A backslash and the prefix
+// of a drive-relative path delimit names only on Windows.
+fn directory_len(in path: Slice[u8]) -> u64 {
+    let windows = os() == os_windows();
+    let mut cut = path.len();
+    while cut > 0 {
+        let i = cut -% 1;
+        let b = byte_at(in path, i);
+        if b == SLASH || (windows && (b == BACKSLASH || (i == 1 && b == DRIVE_COLON))) {
+            return cut;
+        }
+        cut = i;
+    }
+    0
+}
+
+fn resolved(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        return absolute => absolute,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn directory(in path: Slice[u8], cut: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if cut == 0 {
+        resolved(in ".".as_bytes())
+    } else {
+        resolved(in path[0..cut])
+    }
+}
+
+// Existing targets can be symlinks. When both files are new, resolve
+// their parent directories so e.g. a.vchrono and ./a.vchrono still
+// conflict before either publication.
+pub fn same_destination(in path: Slice[u8], in other: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if other.is_empty() {
+        return false;
+    }
+    if path.eq(in other) {
+        return true;
+    }
+    if let Option::Some(a) = resolved(in path) {
+        if let Option::Some(b) = resolved(in other) {
+            return a.as_slice().eq(in b.as_slice());
+        }
+    }
+    let left = directory_len(in path);
+    let right = directory_len(in other);
+    if !path[left..path.len()].eq(in other[right..other.len()]) {
+        return false;
+    }
+    let Option::Some(a) = directory(in path, left) else {
+        return false;
+    };
+    let Option::Some(b) = directory(in other, right) else {
+        return false;
+    };
+    a.as_slice().eq(in b.as_slice())
+}
+
+const MINT: u64 = 0;
+const SINK_MOVE: u64 = 1;
+const UNPACK: u64 = 3;
+const WRITE: u64 = 4;
+const UNSAMPLED: u64 = 0;
+const MAX_SPAN: u64 = 0xffff_ffff;
+
+fn take(in doc: SeedDoc, inout cursor: Option[u64]) -> Option[u64] {
+    let at = cursor?;
+    let word = as_u64(in doc, Option::Some(at))?;
+    cursor = node(in doc, at).next;
+    Option::Some(word)
+}
+
+fn collect(
+    inout ring.{
+        buf,
+        config.max_payload,
+        config.max_records,
+        config.ring_bytes,
+        evicted_records,
+        head,
+        last_time_ns,
+        next_obligation,
+        next_seq,
+        slot_head,
+        slot_len,
+        slots,
+        tail
+    }: FlightRecorder,
+    fiber: u64,
+    tag: u64,
+    target: u64,
+    span: u32,
+) -> bool {
+    if tag == MINT {
+        return mint_obligation(inout ring, fiber, UNSAMPLED, span, false, 0) == Result::Ok(target);
+    }
+    if tag == WRITE {
+        return match record_inout_write(inout ring, fiber, UNSAMPLED, target, span) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+    }
+    let hop = if tag == SINK_MOVE {
+        hop_sink_move()
+    } else if tag == UNPACK {
+        hop_unpack_discharge()
+    } else {
+        return false;
+    };
+    let record = hop_to_record(hop, target, span);
+    match record_obligation_internal(inout ring, fiber, UNSAMPLED, record) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// Only the local tool sees the key. A missing, malformed or truncated
+// journal cannot be mistaken for a complete source execution.
+pub fn source_recording(
+    in doc: SeedDoc,
+    fiber: u64,
+    in key: Slice[u8],
+    interrupted: bool,
+) -> Option[ChunkSeq[u8]] {
+    let history = member(in doc, Option::Some(0), "chrono");
+    if !is_array(in doc, history)
+        || as_bool(in doc, member(in doc, Option::Some(0), "observer_truncated"))
+            != Option::Some(false)
+    {
+        return Option::None;
+    }
+    let mut ring = match new_recorder(production_config()) {
+        Result::Ok(recorder) => recorder,
+        Result::Err(_) => return Option::None,
+    };
+    let mut cursor = first_element(in doc, history);
+    while cursor.is_some() {
+        let tag = take(in doc, inout cursor)?;
+        let target = take(in doc, inout cursor)?;
+        let span = take(in doc, inout cursor)?;
+        if span > MAX_SPAN
+            || !collect(inout ring, fiber, tag, target, wrapping_u32(span))
+            || ring.evicted_records != 0
+        {
+            return Option::None;
+        }
+    }
+    if interrupted && ring.next_seq == 1 {
+        return Option::None;
+    }
+    let metadata = if interrupted {
+        SOURCE_INTERRUPTED
+    } else {
+        SOURCE_METADATA
+    };
+    let policy = new_policy();
+    let bytes = match export_bundle(in ring, in policy, in metadata.as_bytes(), in key) {
+        Result::Ok(data) => data,
+        Result::Err(_) => return Option::None,
+    };
+    // Check that all non-mint hops name an existing, still live ID.
+    match open_bundle(in bytes.as_slice(), in key) {
+        Result::Ok(session) => {
+            close_session(sink session);
+            Option::Some(bytes)
+        },
+        Result::Err(_) => Option::None,
+    }
+}

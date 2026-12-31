@@ -17,7 +17,7 @@ use @vesper/tool-kit::json_out::{
     string_bytes,
     unsigned,
 };
-use self::analysis::{BUCKET_COUNT, Latency, Report, bucket_count, bucket_label};
+use self::analysis::{BUCKET_COUNT, Latency, Report, bucket_count, bucket_label, compute_latency};
 use self::snapshot::{Fiber, Snapshot, at, status_name};
 
 const LINE_FEED: u8 = 10;
@@ -122,6 +122,33 @@ fn write_optional(inout w.{bytes}: JsonOut, present: bool, value: u64) {
     }
 }
 
+fn distribution(inout w: JsonOut, stats: Latency) {
+    begin_object(inout w);
+    key(inout w, "buckets");
+    begin_array(inout w);
+    for i in 0..BUCKET_COUNT {
+        item(inout w);
+        begin_array(inout w);
+        item(inout w);
+        string_bytes(inout w, in bucket_label(i).as_bytes());
+        item(inout w);
+        unsigned(inout w, bucket_count(stats, i));
+        end_array(inout w);
+    }
+    end_array(inout w);
+    key(inout w, "max_ns");
+    unsigned(inout w, stats.max_ns);
+    key(inout w, "min_ns");
+    unsigned(inout w, stats.min_ns);
+    key(inout w, "p50_ns");
+    unsigned(inout w, stats.p50_ns);
+    key(inout w, "p95_ns");
+    unsigned(inout w, stats.p95_ns);
+    key(inout w, "samples");
+    unsigned(inout w, stats.samples);
+    end_object(inout w);
+}
+
 // The report as pretty JSON with sorted keys, without the final line feed.
 pub fn report_json(in snap: Snapshot, in r: Report) -> ChunkSeq[u8] {
     let mut w = json_out(true);
@@ -154,12 +181,20 @@ pub fn report_json(in snap: Snapshot, in r: Report) -> ChunkSeq[u8] {
         write_effects(inout w, in snap, f);
         key(inout w, "fiber_id");
         unsigned(inout w, f.fiber_id);
+        if f.idle_end > f.idle_start {
+            key(inout w, "idle_intervals");
+            distribution(inout w, compute_latency(in snap.idles[f.idle_start..f.idle_end]));
+        }
         key(inout w, "idle_ns");
         unsigned(inout w, f.idle_ns);
         key(inout w, "live_linear_obligations");
         unsigned(inout w, f.ob_end -% f.ob_start);
         key(inout w, "p95_wake_to_poll_ns");
         unsigned(inout w, at(in r.p95_wake, k));
+        if f.run_end > f.run_start {
+            key(inout w, "run_intervals");
+            distribution(inout w, compute_latency(in snap.runs[f.run_start..f.run_end]));
+        }
         key(inout w, "run_ns");
         unsigned(inout w, f.run_ns);
         key(inout w, "run_percent_tenths");
@@ -230,35 +265,30 @@ pub fn report_json(in snap: Snapshot, in r: Report) -> ChunkSeq[u8] {
     }
     end_array(inout w);
     key(inout w, "wake_to_poll");
-    begin_object(inout w);
-    key(inout w, "buckets");
-    begin_array(inout w);
-    for i in 0..BUCKET_COUNT {
-        item(inout w);
-        begin_array(inout w);
-        item(inout w);
-        string_bytes(inout w, in bucket_label(i).as_bytes());
-        item(inout w);
-        unsigned(inout w, bucket_count(r.wake, i));
-        end_array(inout w);
-    }
-    end_array(inout w);
-    key(inout w, "max_ns");
-    unsigned(inout w, r.wake.max_ns);
-    key(inout w, "min_ns");
-    unsigned(inout w, r.wake.min_ns);
-    key(inout w, "p50_ns");
-    unsigned(inout w, r.wake.p50_ns);
-    key(inout w, "p95_ns");
-    unsigned(inout w, r.wake.p95_ns);
-    key(inout w, "samples");
-    unsigned(inout w, r.wake.samples);
-    end_object(inout w);
+    distribution(inout w, r.wake);
     end_object(inout w);
     w.bytes
 }
 
 // ------------------------------------------------------------------ human
+
+fn interval_counts(inout m: ChunkSeq[u8], in snap: Snapshot, f: Fiber) {
+    if f.run_start == f.run_end && f.idle_start == f.idle_end {
+        return;
+    }
+    let run = compute_latency(in snap.runs[f.run_start..f.run_end]);
+    let idle = compute_latency(in snap.idles[f.idle_start..f.idle_end]);
+    put(inout m, "       intervals (run/idle)");
+    for i in 0..BUCKET_COUNT {
+        put(inout m, "  ");
+        put(inout m, in bucket_label(i));
+        put(inout m, " ");
+        push_number(inout m, bucket_count(run, i));
+        put(inout m, "/");
+        push_number(inout m, bucket_count(idle, i));
+    }
+    m.push(LINE_FEED);
+}
 
 fn put_banner(inout m: ChunkSeq[u8]) {
     put(inout m, "  \\\\    //   vesper ");
@@ -378,6 +408,7 @@ pub fn report_human(in snap: Snapshot, in r: Report, no_banner: bool) -> ChunkSe
             }
         }
         put(inout m, "]\n");
+        interval_counts(inout m, in snap, f);
     }
     if !r.live.is_empty() {
         put(inout m, "\nLive Linear Obligations:\n");

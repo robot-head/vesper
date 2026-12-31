@@ -1,4 +1,4 @@
-// `ObligationLineage` (§31.1 item 4): provenance of `Mode::Linear` obligations.
+// `ObligationLineage` (§23.1): provenance of `Mode::Linear` obligations.
 use super::wire::ObligationRecord;
 
 const U64_MAX: u64 = 18446744073709551615;
@@ -11,6 +11,18 @@ const U64_MAX: u64 = 18446744073709551615;
 // 4 = Projection { place_hash }
 // 5 = Leak
 const HOP_MINT_TAG: u8 = 0;
+const HOP_MOVE_TAG: u8 = 1;
+const HOP_HANDOFF_TAG: u8 = 2;
+const HOP_DISCHARGE_TAG: u8 = 3;
+const HOP_PROJECTION_TAG: u8 = 4;
+const HOP_LEAK_TAG: u8 = 5;
+const ERR_DOUBLE_MINT: u32 = 4;
+const ERR_AFTER_TERMINAL: u32 = 5;
+const ERR_EXHAUSTED: u32 = 8;
+const ERR_INVALID_HOP: u32 = 9;
+const LIVE: u32 = 0;
+const DISCHARGED: u32 = 1;
+const LEAKED: u32 = 2;
 const ERR_UNKNOWN: u32 = 1;
 const ERR_EVICTED: u32 = 2;
 const ERR_UNKNOWN_PARENT: u32 = 6;
@@ -23,38 +35,41 @@ pub copy struct HopKind {
 }
 
 pub fn hop_mint(parent: u64) -> HopKind {
-    HopKind { tag: 0, aux: parent }
+    HopKind { tag: HOP_MINT_TAG, aux: parent }
 }
 
 pub fn hop_sink_move() -> HopKind {
-    HopKind { tag: 1, aux: 0 }
+    HopKind { tag: HOP_MOVE_TAG, aux: 0 }
 }
 
 pub fn hop_channel_handoff(to_fiber: u64) -> HopKind {
-    HopKind { tag: 2, aux: to_fiber }
+    HopKind { tag: HOP_HANDOFF_TAG, aux: to_fiber }
 }
 
 pub fn hop_unpack_discharge() -> HopKind {
-    HopKind { tag: 3, aux: 0 }
+    HopKind { tag: HOP_DISCHARGE_TAG, aux: 0 }
 }
 
 pub fn hop_projection(place_hash: u64) -> HopKind {
-    HopKind { tag: 4, aux: place_hash }
+    HopKind { tag: HOP_PROJECTION_TAG, aux: place_hash }
 }
 
 pub fn hop_leak() -> HopKind {
-    HopKind { tag: 5, aux: 0 }
+    HopKind { tag: HOP_LEAK_TAG, aux: 0 }
 }
 
 pub fn is_terminal_hop(k: HopKind) -> bool {
-    k.tag == 3 || k.tag == 5
+    k.tag == HOP_DISCHARGE_TAG || k.tag == HOP_LEAK_TAG
 }
 
 pub fn hop_from_record(r: ObligationRecord) -> Option[HopKind] {
     if r.hop_kind_tag == 0 || r.hop_kind_tag == 2 || r.hop_kind_tag == 4 {
         return Option::Some(HopKind { tag: r.hop_kind_tag, aux: r.aux });
     }
-    if r.hop_kind_tag == 1 || r.hop_kind_tag == 3 || r.hop_kind_tag == 5 {
+    if r.hop_kind_tag == HOP_MOVE_TAG
+        || r.hop_kind_tag == HOP_DISCHARGE_TAG
+        || r.hop_kind_tag == HOP_LEAK_TAG
+    {
         if r.aux != 0 {
             return Option::None;
         }
@@ -74,198 +89,210 @@ pub copy struct ObligationHop {
     pub kind: HopKind,
 }
 
-copy struct StoredHop {
-    obligation_id: u64,
-    hop: ObligationHop,
+// Retained mint IDs form a dense range even after the ring wraps. Each
+// chain is itself an ordered log. Seeking a hop never scans unrelated IDs.
+struct History {
+    hops: ChunkSeq[ObligationHop],
 }
 
-// ObligationStatus: 0 = Live, 1 = Discharged, 2 = Leaked.
-// LineageError codes:
-// 0 = Ok
-// 1 = UnknownObligation
-// 2 = CreationEvicted
-// 3 = NonMonotonicId
-// 4 = DoubleMint
-// 5 = AfterTerminal
-// 6 = UnknownParent
-// 7 = OutOfOrder
-// 8 = IdExhausted
+// A truncated log may reference old obligations in any order, with large
+// gaps between IDs. A compressed binary trie adds two nodes per distinct
+// ID after the first. Split masks strictly decrease on each path, bounding
+// both insertion and lookup by the width of an ObligationId.
+const HIGH_BIT: u64 = 0x8000_0000_0000_0000;
+
+copy enum PrefixNode {
+    EvictedId {
+        id: u64,
+        terminal: bool,
+    },
+    IdSplit {
+        mask: u64,
+        zero: u64,
+        one: u64,
+    },
+}
+
+struct PrefixIndex {
+    nodes: ChunkSeq[PrefixNode],
+    largest: u64,
+}
+
 pub struct ObligationLineage {
-    next_id: u64,
-    minted_ids: ChunkSeq[u64],
-    hops: ChunkSeq[StoredHop],
-    truncated: ChunkSeq[u64],
+    chains: ChunkSeq[History],
+    truncated: PrefixIndex,
     allow_truncated_prefix: bool,
-    has_base: bool,
     base: u64,
-    has_last_seq: bool,
-    last_seq: u64,
+    last_seq: Option[u64],
 }
 
 pub fn new_lineage() -> ObligationLineage {
     ObligationLineage {
-        next_id: 1,
-        minted_ids: ChunkSeq::new(),
-        hops: ChunkSeq::new(),
-        truncated: ChunkSeq::new(),
+        chains: ChunkSeq::new(),
+        truncated: PrefixIndex { nodes: ChunkSeq::new(), largest: 0 },
         allow_truncated_prefix: false,
-        has_base: false,
-        base: 0,
-        has_last_seq: false,
-        last_seq: 0,
+        base: 1,
+        last_seq: Option::None,
     }
 }
 
 pub fn for_truncated_log() -> ObligationLineage {
-    ObligationLineage {
-        next_id: 1,
-        minted_ids: ChunkSeq::new(),
-        hops: ChunkSeq::new(),
-        truncated: ChunkSeq::new(),
-        allow_truncated_prefix: true,
-        has_base: false,
-        base: 0,
-        has_last_seq: false,
-        last_seq: 0,
-    }
+    let mut lineage = new_lineage();
+    lineage.allow_truncated_prefix = true;
+    lineage
 }
 
-fn contains_u64(in s: Slice[u64], target: u64) -> bool {
-    let mut i: u64 = 0;
-    loop {
-        if i >= s.len() {
-            break;
-        }
-        match s.try_get(i) {
-            Option::Some(v) => {
-                if v == target {
-                    return true;
-                }
-            }
-            Option::None => {}
-        }
-        i = i +% 1;
-    }
-    false
-}
-
-fn max_u64(in s: Slice[u64]) -> (bool, u64) {
-    if s.is_empty() {
-        return (false, 0);
-    }
-    let mut best: u64 = 0;
-    let mut i: u64 = 0;
-    loop {
-        if i >= s.len() {
-            break;
-        }
-        match s.try_get(i) {
-            Option::Some(v) => {
-                if v > best {
-                    best = v;
-                }
-            }
-            Option::None => {}
-        }
-        i = i +% 1;
-    }
-    (true, best)
+fn retained(in l: ObligationLineage, id: u64) -> bool {
+    id >= l.base && id -% l.base < l.chains.len()
 }
 
 fn is_pre_window(in l: ObligationLineage, id: u64) -> bool {
-    if !l.allow_truncated_prefix {
-        return false;
+    l.allow_truncated_prefix && (l.chains.is_empty() || id < l.base)
+}
+
+// A zero mask descends to a leaf. Otherwise stop just above the first
+// less significant bit, where a new pair of children must be spliced in.
+fn prefix_position(in nodes: Slice[PrefixNode], id: u64, until: u64) -> u64 {
+    let mut at: u64 = 0;
+    loop {
+        let Option::Some(PrefixNode::IdSplit { mask, zero, one }) = nodes.try_get(at) else {
+            return at;
+        };
+        if mask <= until {
+            return at;
+        }
+        at = if (id & mask) == 0 { zero } else { one };
     }
-    if !l.has_base { true } else { id < l.base }
+}
+
+fn creation_evicted(in l: ObligationLineage, id: u64) -> bool {
+    let at = prefix_position(in l.truncated.nodes.as_slice(), id, 0);
+    match l.truncated.nodes.try_get(at) {
+        Option::Some(PrefixNode::EvictedId { id: found, terminal: _ }) => found == id,
+        _ => false,
+    }
+}
+
+fn remember_prefix(inout index: PrefixIndex, id: u64, terminal: bool) -> u32 {
+    let leaf = PrefixNode::EvictedId { id, terminal };
+    if index.nodes.is_empty() {
+        index.nodes.push(leaf);
+        index.largest = id;
+        return 0;
+    }
+    let at = prefix_position(in index.nodes.as_slice(), id, 0);
+    let different = match index.nodes.try_get(at) {
+        Option::Some(PrefixNode::EvictedId { id: previous, terminal: ended }) => {
+            if previous == id {
+                if ended {
+                    return ERR_AFTER_TERMINAL;
+                }
+                index.nodes.try_set(at, leaf);
+                return 0;
+            }
+            previous ^ id
+        },
+        _ => return ERR_UNKNOWN,
+    };
+    let mask = wrapping_shr_u64(HIGH_BIT, leading_zeros_u64(different));
+    let split = prefix_position(in index.nodes.as_slice(), id, mask);
+    let Option::Some(subtree) = index.nodes.try_get(split) else {
+        return ERR_UNKNOWN;
+    };
+    let old = index.nodes.len();
+    index.nodes.push(subtree);
+    let fresh = index.nodes.len();
+    index.nodes.push(leaf);
+    let zero = if (id & mask) == 0 { fresh } else { old };
+    let one = if (id & mask) == 0 { old } else { fresh };
+    index.nodes.try_set(split, PrefixNode::IdSplit { mask, zero, one });
+    if id > index.largest {
+        index.largest = id;
+    }
+    0
 }
 
 fn next_mint_id(in l: ObligationLineage, proposed: u64) -> u64 {
-    if !l.has_base && l.allow_truncated_prefix {
-        let (has_max, mx) = max_u64(in l.truncated.as_slice());
-        if has_max && proposed <= mx {
-            return mx +% 1;
+    if l.chains.is_empty() && l.allow_truncated_prefix {
+        if l.truncated.largest == U64_MAX {
+            return U64_MAX;
+        }
+        if proposed <= l.truncated.largest {
+            return l.truncated.largest +% 1;
         }
         return proposed;
     }
-    if l.next_id < 1 { 1 } else { l.next_id }
+    l.base +% l.chains.len()
 }
 
-fn last_hop_for(in l: ObligationLineage, id: u64) -> Option[ObligationHop] {
-    let s = l.hops.as_slice();
-    let mut i = s.len();
-    loop {
-        if i == 0 {
-            break;
-        }
-        i = i -% 1;
-        match s.try_get(i) {
-            Option::Some(sh) => {
-                if sh.obligation_id == id {
-                    return Option::Some(sh.hop);
-                }
-            }
-            Option::None => {}
-        }
+fn missing(in l: ObligationLineage, id: u64) -> u32 {
+    if creation_evicted(in l, id) {
+        ERR_EVICTED
+    } else {
+        ERR_UNKNOWN
     }
-    Option::None
 }
 
 pub fn record(inout l: ObligationLineage, id: u64, hop: ObligationHop) -> u32 {
-    if l.has_last_seq && hop.lamport_seq <= l.last_seq {
-        return 7;
+    match l.last_seq {
+        Option::Some(seq) => {
+            if hop.lamport_seq <= seq {
+                return ERR_OUT_OF_ORDER;
+            }
+        },
+        Option::None => (),
     }
     if id == 0 {
-        return 1;
+        return ERR_UNKNOWN;
     }
-    if hop.kind.tag == 0 {
-        if contains_u64(in l.minted_ids.as_slice(), id)
-            || contains_u64(in l.truncated.as_slice(), id)
-        {
-            return 4;
+    if !hop_from_record(hop_to_record(hop.kind, id, hop.source_span_id)).is_some() {
+        return ERR_INVALID_HOP;
+    }
+    if hop.kind.tag == HOP_MINT_TAG {
+        if retained(in l, id) || creation_evicted(in l, id) {
+            return ERR_DOUBLE_MINT;
         }
-        let expected = next_mint_id(in l, id);
-        if id != expected {
-            return 3;
+        if id != next_mint_id(in l, id) {
+            return ERR_NON_MONOTONIC_ID;
         }
         let parent = hop.kind.aux;
         if parent != 0
-            && (parent >= id
-                || !(contains_u64(in l.minted_ids.as_slice(), parent)
-                    || is_pre_window(in l, parent)))
+            && (parent >= id || !(retained(in l, parent) || is_pre_window(in l, parent)))
         {
-            return 6;
+            return ERR_UNKNOWN_PARENT;
         }
         if id == U64_MAX {
-            return 8;
+            return ERR_EXHAUSTED;
         }
-        if !l.has_base {
-            l.has_base = true;
+        if l.chains.is_empty() {
             l.base = id;
         }
-        l.next_id = id +% 1;
-        l.minted_ids.push(id);
-        l.hops.push(StoredHop { obligation_id: id, hop });
-    } else {
-        if contains_u64(in l.minted_ids.as_slice(), id) {
-            match last_hop_for(in l, id) {
-                Option::Some(last) => {
+        let mut hops = ChunkSeq::new[ObligationHop]();
+        hops.push(hop);
+        l.chains.push(History { hops });
+    } else if retained(in l, id) {
+        match l.chains.try_get_mut(id -% l.base) {
+            Option::Some(history) => {
+                // A retained chain starts with a mint. Its terminal
+                // status is final (lineage error 5, ERR_AFTER_TERMINAL).
+                if let Option::Some(last) = history.hops.try_get(history.hops.len() -% 1) {
                     if is_terminal_hop(last.kind) {
                         return 5;
                     }
                 }
-                Option::None => {}
-            }
-            l.hops.push(StoredHop { obligation_id: id, hop });
-        } else if is_pre_window(in l, id) {
-            if !contains_u64(in l.truncated.as_slice(), id) {
-                l.truncated.push(id);
-            }
-        } else {
-            return 1;
+                history.hops.push(hop);
+            },
+            Option::None => return ERR_UNKNOWN,
         }
+    } else if is_pre_window(in l, id) {
+        let err = remember_prefix(inout l.truncated, id, is_terminal_hop(hop.kind));
+        if err != 0 {
+            return err;
+        }
+    } else {
+        return ERR_UNKNOWN;
     }
-    l.has_last_seq = true;
-    l.last_seq = hop.lamport_seq;
+    l.last_seq = Option::Some(hop.lamport_seq);
     0
 }
 
@@ -276,12 +303,10 @@ pub fn mint(
     source_span_id: u32,
     parent: u64,
 ) -> Result[u64, u32] {
-    let id = if !l.has_base && l.allow_truncated_prefix {
-        let (has_max, mx) = max_u64(in l.truncated.as_slice());
-        if has_max { mx +% 1 } else { 1 }
-    } else {
-        if l.next_id < 1 { 1 } else { l.next_id }
-    };
+    let id = next_mint_id(in l, 1);
+    if id == U64_MAX {
+        return Result::Err(ERR_EXHAUSTED);
+    }
     let err = record(
         inout l,
         id,
@@ -351,151 +376,135 @@ pub fn retained_ancestry(
     Result::Ok(current)
 }
 
-pub fn chain(in l: ObligationLineage, id: u64) -> Result[ChunkSeq[ObligationHop], u32] {
-    if contains_u64(in l.truncated.as_slice(), id) {
-        return Result::Err(2);
+pub fn hop_count(in l: ObligationLineage, id: u64) -> Result[u64, u32] {
+    match l.chains.try_get(id -% l.base) {
+        Option::Some(history) => Result::Ok(history.hops.len()),
+        Option::None => Result::Err(missing(in l, id)),
     }
-    if !contains_u64(in l.minted_ids.as_slice(), id) {
-        return Result::Err(1);
-    }
-    let mut r#out: ChunkSeq[ObligationHop] = ChunkSeq::new();
-    let s = l.hops.as_slice();
-    let mut i: u64 = 0;
-    loop {
-        if i >= s.len() {
-            break;
-        }
-        match s.try_get(i) {
-            Option::Some(sh) => {
-                if sh.obligation_id == id {
-                    r#out.push(sh.hop);
-                }
+}
+
+// Return the space required, writing only a complete retained history.
+pub fn copy_hops(
+    in l: ObligationLineage,
+    id: u64,
+    inout dest: Slice[ObligationHop],
+) -> Result[u64, u32] {
+    match l.chains.try_get(id -% l.base) {
+        Option::Some(history) => {
+            let count = history.hops.len();
+            if count <= dest.len() {
+                dest.try_copy_from(0, in history.hops.as_slice());
             }
-            Option::None => {}
-        }
-        i = i +% 1;
+            Result::Ok(count)
+        },
+        Option::None => Result::Err(missing(in l, id)),
     }
-    Result::Ok(r#out)
+}
+
+pub fn hop_at(in l: ObligationLineage, id: u64, index: u64) -> Option[ObligationHop] {
+    match l.chains.try_get(id -% l.base) {
+        Option::Some(history) => history.hops.try_get(index),
+        Option::None => Option::None,
+    }
+}
+
+// The strict bound matches reverse_watch_inout: a hit can be used directly
+// as the next query, even with two adjacent hops on the same fiber.
+pub fn last_hop_before(
+    in l: ObligationLineage,
+    id: u64,
+    before: u64,
+) -> Result[Option[ObligationHop], u32] {
+    let mut hi = hop_count(in l, id)?;
+    let mut lo: u64 = 0;
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) >> 1);
+        match hop_at(in l, id, mid) {
+            Option::Some(hop) => {
+                if hop.lamport_seq < before {
+                    lo = mid +% 1;
+                } else {
+                    hi = mid;
+                }
+            },
+            Option::None => return Result::Err(ERR_UNKNOWN),
+        }
+    }
+    Result::Ok(hop_at(in l, id, lo -% 1))
+}
+
+pub fn chain(in l: ObligationLineage, id: u64) -> Result[ChunkSeq[ObligationHop], u32] {
+    match l.chains.try_get(id -% l.base) {
+        Option::Some(history) => {
+            let mut hops = ChunkSeq::with_capacity[ObligationHop](history.hops.len());
+            hops.extend(in history.hops.as_slice());
+            Result::Ok(hops)
+        },
+        Option::None => Result::Err(missing(in l, id)),
+    }
 }
 
 pub fn status(in l: ObligationLineage, id: u64) -> Result[u32, u32] {
-    if contains_u64(in l.truncated.as_slice(), id) {
-        return Result::Err(2);
-    }
-    if !contains_u64(in l.minted_ids.as_slice(), id) {
-        return Result::Err(1);
-    }
-    match last_hop_for(in l, id) {
+    let n = hop_count(in l, id)?;
+    match hop_at(in l, id, n -% 1) {
         Option::Some(last) => {
-            if last.kind.tag == 3 {
-                Result::Ok(1)
-            } else if last.kind.tag == 5 {
-                Result::Ok(2)
+            if last.kind.tag == HOP_DISCHARGE_TAG {
+                Result::Ok(DISCHARGED)
+            } else if last.kind.tag == HOP_LEAK_TAG {
+                Result::Ok(LEAKED)
             } else {
-                Result::Ok(0)
+                Result::Ok(LIVE)
             }
-        }
-        Option::None => Result::Ok(0),
+        },
+        Option::None => Result::Err(ERR_UNKNOWN),
     }
+}
+
+fn ids_with_status(in l: ObligationLineage, wanted: u32) -> ChunkSeq[u64] {
+    let mut ids = ChunkSeq::new[u64]();
+    for offset in 0..l.chains.len() {
+        let id = l.base +% offset;
+        if status(in l, id) == Result::Ok(wanted) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 pub fn open_obligations(in l: ObligationLineage) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new();
-    let ids = l.minted_ids.as_slice();
-    let mut i: u64 = 0;
-    loop {
-        if i >= ids.len() {
-            break;
-        }
-        match ids.try_get(i) {
-            Option::Some(id) => {
-                match last_hop_for(in l, id) {
-                    Option::Some(last) => {
-                        if !is_terminal_hop(last.kind) {
-                            r#out.push(id);
-                        }
-                    }
-                    Option::None => r#out.push(id),
-                }
-            }
-            Option::None => {}
-        }
-        i = i +% 1;
-    }
-    r#out
+    ids_with_status(in l, LIVE)
 }
 
 pub fn leaked(in l: ObligationLineage) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new();
-    let ids = l.minted_ids.as_slice();
-    let mut i: u64 = 0;
-    loop {
-        if i >= ids.len() {
-            break;
-        }
-        match ids.try_get(i) {
-            Option::Some(id) => {
-                match last_hop_for(in l, id) {
-                    Option::Some(last) => {
-                        if last.kind.tag == 5 {
-                            r#out.push(id);
-                        }
-                    }
-                    Option::None => {}
-                }
-            }
-            Option::None => {}
-        }
-        i = i +% 1;
-    }
-    r#out
+    ids_with_status(in l, LEAKED)
 }
 
 pub fn audit_complete(in l: ObligationLineage) -> bool {
-    let ids = l.minted_ids.as_slice();
-    let mut i: u64 = 0;
-    loop {
-        if i >= ids.len() {
-            break;
-        }
-        let id = match ids.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => 0,
-        };
-        match chain(in l, id) {
-            Result::Err(_) => return false,
-            Result::Ok(c) => {
-                let cs = c.as_slice();
-                if cs.is_empty() {
+    for index in 0..l.chains.len() {
+        match l.chains.try_get(index) {
+            Option::Some(history) => {
+                let n = history.hops.len();
+                if n == 0 {
                     return false;
                 }
-                let first = match cs.try_get(0) {
-                    Option::Some(h) => h,
-                    Option::None => return false,
-                };
-                if first.kind.tag != 0 {
-                    return false;
-                }
-                let mut k: u64 = 1;
-                loop {
-                    if k >= cs.len() {
-                        break;
-                    }
-                    let h = match cs.try_get(k) {
-                        Option::Some(v) => v,
+                let mut previous: u64 = 0;
+                for i in 0..n {
+                    match history.hops.try_get(i) {
+                        Option::Some(hop) => {
+                            if (hop.kind.tag == HOP_MINT_TAG) != (i == 0)
+                                || (i > 0 && hop.lamport_seq <= previous)
+                                || (i +% 1 < n && is_terminal_hop(hop.kind))
+                            {
+                                return false;
+                            }
+                            previous = hop.lamport_seq;
+                        },
                         Option::None => return false,
-                    };
-                    if h.kind.tag == 0 {
-                        return false;
                     }
-                    if (k +% 1) < cs.len() && is_terminal_hop(h.kind) {
-                        return false;
-                    }
-                    k = k +% 1;
                 }
-            }
+            },
+            Option::None => return false,
         }
-        i = i +% 1;
     }
     true
 }
@@ -520,7 +529,7 @@ pub fn record_error_words(
         return (hop.kind.aux, 0);
     }
     if code == ERR_OUT_OF_ORDER {
-        return (l.last_seq, hop.lamport_seq);
+        return (l.last_seq.unwrap_or(0), hop.lamport_seq);
     }
     (id, 0)
 }
@@ -539,35 +548,89 @@ pub fn provenance_ids(
     evicted = 0;
     let mut current = id;
     loop {
-        if current != id
-            && !contains_u64(in l.minted_ids.as_slice(), current)
-            && is_pre_window(in l, current)
-        {
+        if current != id && is_pre_window(in l, current) {
             evicted = current;
-            break;
+            return 0;
         }
-        let mut parent: u64 = 0;
-        match chain(in l, current) {
-            Result::Err(code) => {
-                evicted = current;
-                return code;
-            }
-            Result::Ok(c) => {
+        match hop_at(in l, current, 0) {
+            Option::Some(first) => {
                 ids.push(current);
-                match c.as_slice().try_get(0) {
-                    Option::Some(first) => {
-                        if first.kind.tag == HOP_MINT_TAG {
-                            parent = first.kind.aux;
-                        }
-                    }
-                    Option::None => {}
+                current = first.kind.aux;
+                if current == 0 {
+                    return 0;
                 }
+            },
+            Option::None => {
+                evicted = current;
+                return missing(in l, current);
             }
         }
-        if parent == 0 {
-            break;
-        }
-        current = parent;
     }
-    0
+}
+
+test {
+    fn event(seq: u64, kind: HopKind) -> ObligationHop {
+        ObligationHop { lamport_seq: seq, fiber_id: 9, source_span_id: 7, kind }
+    }
+
+    fn test_truncated_prefix_high_bit_splits_and_terminal_rejection() -> bool {
+        let mut history = for_truncated_log();
+        for i in 0..128 {
+            let id = (128 -% i) *% 17;
+            if record(inout history, id, event(i, hop_sink_move())) != 0 {
+                return false;
+            }
+        }
+        let high = HIGH_BIT +% 1;
+        if record(inout history, high, event(128, hop_leak())) != 0
+            || record(inout history, high, event(129, hop_sink_move())) != ERR_AFTER_TERMINAL
+            || record(inout history, 17, event(129, hop_unpack_discharge())) != 0
+            || record(inout history, 17, event(130, hop_leak())) != ERR_AFTER_TERMINAL
+            || record(inout history, 2, event(130, hop_mint(0))) != ERR_NON_MONOTONIC_ID
+            || record(inout history, high, event(130, hop_mint(0))) != ERR_DOUBLE_MINT
+            || mint(inout history, 130, 9, 1, 17) != Result::Ok(high +% 1)
+        {
+            return false;
+        }
+        for i in 1..129 {
+            if status(in history, i *% 17) != Result::Err(ERR_EVICTED)
+                || status(in history, i *% 17 +% 1) != Result::Err(ERR_UNKNOWN)
+            {
+                return false;
+            }
+        }
+        let mut ids = ChunkSeq::new[u64]();
+        let mut evicted: u64 = 0;
+        provenance_ids(in history, high +% 1, inout ids, inout evicted) == 0
+            && evicted == 17
+            && ids.len() == 1
+            && ids.try_get(0) == Option::Some(high +% 1)
+    }
+
+    fn test_strict_predecessor_in_interleaved_chains() -> bool {
+        let mut history = new_lineage();
+        for i in 1..129 {
+            if mint(inout history, i, 9, 1, i -% 1) != Result::Ok(i) {
+                return false;
+            }
+        }
+        for i in 1..129 {
+            let seq = 128 +% i;
+            if record(inout history, i, event(seq, hop_sink_move())) != 0
+                || record(inout history, i, event(seq, hop_leak())) != ERR_OUT_OF_ORDER
+                || last_hop_before(in history, i, i) != Result::Ok(Option::None)
+                || last_hop_before(in history, i, seq +% 1)
+                    != Result::Ok(Option::Some(event(seq, hop_sink_move())))
+            {
+                return false;
+            }
+            match last_hop_before(in history, i, seq) {
+                Result::Ok(Option::Some(h)) => if h.lamport_seq != i {
+                    return false;
+                },
+                _ => return false,
+            }
+        }
+        audit_complete(in history)
+    }
 }
