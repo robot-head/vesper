@@ -10,7 +10,7 @@ load("./lib/verify-comments.axl", "adjacent_clauses")
 load("./native-verifier-refinements.axl", "replay_refinements")
 load("./certificate-replay.axl", "build_receipt_checker")
 load("./expanded-verifier-coverage.axl", "CHECKER_UNIT", "coverage_mutation", "expanded_coverage")
-load("./lib/verify-coverage.axl", "GOAL_KINDS", "count_goals", "coverage_summary", "lift_corpus_declaration", "run_shipped_contract")
+load("./lib/verify-coverage.axl", "GOAL_KINDS", "count_goals", "coverage_summary", "inventory_command", "inventory_output", "lift_corpus_declaration", "run_shipped_contract")
 load("./collection-readback.axl", "bounded_collection_checks")
 load("./bounded-stdio.axl", "bounded_run", "utf8")
 load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_witness", "witness_reproduced")
@@ -215,7 +215,7 @@ def _sort_closure(ctx, root, wasmtime, inventory, key, blobs):
     for path, symbol, kind in _SORT_HELPERS[key] + [(_SORT_SUGAR, name, "sugar") for name in ["guard", "when", "while"]]:
         if path not in blobs:
             blobs[path] = capture(ctx, "git", ["hash-object", "--", path], root).strip()
-        span = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", path, symbol, kind], root)
+        span = inventory_output(ctx, root, wasmtime, inventory, ["--locate", path, symbol, kind])
         start, _, end = [int(n) for n in span.split()]
         source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
         if not (0 <= start and start < end and end <= len(source)):
@@ -226,8 +226,9 @@ def _sort_closure(ctx, root, wasmtime, inventory, key, blobs):
 
 def _member(ctx, root, work, wasmtime, artifact, path, name, expected, scan):
     source = bytes(ctx.std.fs.read_to_string(root + "/" + path))
+    program, prefix = inventory_command(wasmtime, artifact, root)
     locate = bounded_run(
-        ctx, root, work, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", artifact, "--locate", path, name],
+        ctx, root, work, program, prefix + ["--locate", path, name],
         timeout = _SCAN_TIMEOUT_SECONDS, stdout_limit = _SCAN_STDERR_LIMIT,
         stderr_limit = _SCAN_STDERR_LIMIT, label = name,
     )
@@ -374,8 +375,9 @@ def _inventory(ctx, root, work, wasmtime, artifact, project):
     paths = sorted([path for path in capture(ctx, "git", ["ls-files", "--deduplicate", "-z", "--", project], root).split("\x00") if path.endswith(".ves")])
     if not paths:
         fail("No tracked Vesper sources under " + project)
+    program, prefix = inventory_command(wasmtime, artifact, root)
     result = bounded_run(
-        ctx, root, work, wasmtime, ["run"] + (["--allow-precompiled"] if artifact.endswith(".cwasm") else []) + ["--dir", root + "::.", artifact] + paths,
+        ctx, root, work, program, prefix + paths,
         timeout = _SCAN_TIMEOUT_SECONDS, stdout_limit = _SCAN_OUTPUT_LIMIT,
         stderr_limit = _SCAN_STDERR_LIMIT, label = project,
     )
@@ -562,6 +564,41 @@ def _measure_coverage(ctx: TaskContext) -> int:
         ctx.std.io.stderr.write("Certified coverage must exceed %d%% for both functions and written postconditions.\n" % _COVERAGE_PERCENT)
         return 1
     return 0
+
+_VERIFIED_STATUS = "verified"
+
+def _count_coverage(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    paths = [root_path(ctx.std.env.current_dir(), value) for value in ctx.args.tool_args]
+    if len(paths) not in [1, 2]:
+        fail("Pass a native vesper, and optionally an inventory it built earlier")
+    vesper = paths[0]
+    work = scratch_dir(ctx, "vesper-coverage-count-")
+    ctx.std.fs.create_dir_all(work + "/home")
+    if len(paths) == 2:
+        inventory = paths[1]
+    else:
+        inventory = work + "/inventory"
+        check(ctx, vesper, ["build", _PACKAGE, "-o", inventory], root)
+    runtime = struct(cli = vesper, root = root)
+    selected = _selected_coverage(ctx, root, work, None, inventory, runtime)
+    expansion = expanded_coverage(ctx, root, work, None, inventory, runtime)
+    members = selected["members"] + expansion["members"]
+    summary = coverage_summary(members)
+    lines = sorted(["%s %s %s" % (member["status"], member["path"], member["function"]) for member in members if member["status"] != _VERIFIED_STATUS])
+    lines.append("verified %d of %d functions, %d of %d postconditions" % (
+        summary["verified"], summary["selected"], summary["postconditions_in_verified_functions"], summary["postconditions"],
+    ))
+    ctx.std.io.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+count_verifier_coverage = task(
+    kind = "count-verifier-coverage",
+    group = ["ci"],
+    summary = "Count the sampled functions a native vesper verifies, without receipts or mutation controls",
+    implementation = _count_coverage,
+    args = {"tool_args": args.trailing_var_args(description = "A native vesper, and optionally an inventory executable it built earlier.")},
+)
 
 measure_verifier_coverage = task(
     kind = "measure-verifier-coverage",
