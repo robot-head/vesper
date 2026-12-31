@@ -1,0 +1,62 @@
+// A terminal supplies one line per read. Park a live transaction,
+// sender and nursery handle on the first read. The second suspension
+// is in a helper while the caller still owes the send.
+use @vesper-std/pulse::{JoinHandle, begin_txn};
+use @vesper-std/pulse::Pulse as NurseryOps;
+
+copy enum Io {
+    Got(u64),
+    IoFailed(u64),
+    IoCancelled,
+}
+
+linear effect Pulse {
+    fn read(inout word: u64) -> Io;
+}
+
+linear struct ReadPermit {
+    bytes: u64,
+}
+
+struct Jobs {
+    ready: JoinHandle[u64],
+    work: JoinHandle[u64],
+}
+
+fn next() -> u64 eff [Pulse] {
+    let ticket = ReadPermit { bytes: 0 };
+    let mut word: u64 = 0;
+    let second = match Pulse::read(inout word) {
+        Got(n) => n,
+        _ => 0,
+    };
+    let ReadPermit { bytes } = ticket;
+    second +% bytes
+}
+
+pub fn main() -> u64 eff [Pulse] {
+    NurseryOps::scope(|inout s| {
+        let mut draft = begin_txn(1, 30);
+        let prepared = draft.append(in "checkpoint");
+        let ready = s.spawn_local(|| 0u64);
+        let work = s.spawn(|| 7u64);
+        let jobs = Jobs { ready, work };
+        // Only the second field should be visible at the first park.
+        let initial = jobs.ready.join();
+        let (sender, _) = NurseryOps::linear_oneshot[u64]();
+        let mut word: u64 = 0;
+        let first = match Pulse::read(inout word) {
+            Got(n) => n,
+            _ => 0,
+        };
+        draft.abort();
+        let value = jobs.work.join();
+        let second = next();
+        sender.send(1);
+        if prepared {
+            31 +% initial +% value +% first +% second
+        } else {
+            0
+        }
+    })
+}

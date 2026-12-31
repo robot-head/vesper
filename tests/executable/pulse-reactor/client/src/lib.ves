@@ -1,0 +1,239 @@
+//! Identical code runs over the native driver and the simulator.
+use @vesper-std/pulse::{
+    Async,
+    ByteSlice,
+    Cancel,
+    Clock,
+    FrameWriter,
+    Net,
+    PinnedBuf,
+    Pulse,
+    Storage,
+    TcpListener,
+    TcpStream,
+    begin_txn,
+    submit_read,
+};
+
+const PAUSE_NS: u64 = 1_000_000;
+pub const FIRST: u8 = 40;
+pub const SECOND: u8 = 2;
+
+pub fn bytes() -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    data.push(FIRST);
+    data.push(SECOND);
+    data
+}
+
+const MAX_RECORD: u64 = 8;
+const RECORD_SIZE: u64 = 2;
+
+/// One complete record from two appends. An I/O error returns no receipt.
+pub fn record(file: u64) -> Option[u64] eff [Storage] {
+    let mut tx = begin_txn(file, MAX_RECORD);
+    let a = tx.append(in "4");
+    let b = tx.append(in "2");
+    match tx.commit() {
+        Result::Ok(receipt) => {
+            if a && b && receipt.bytes == RECORD_SIZE {
+                Option::Some(receipt.lsn)
+            } else {
+                Option::None
+            }
+        }
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Neither the abandoned draft nor a batch that exceeds its bound may
+// persist a prefix, consume a sequence number, or flush the medium.
+pub fn transactions(file: u64) -> bool eff [Storage] {
+    let mut drop = begin_txn(file, MAX_RECORD);
+    let drafted = drop.append(in "0");
+    drop.abort();
+    let mut invalid = begin_txn(file, 1);
+    let accepted = invalid.append(in "4");
+    let rejected = !invalid.append(in "2");
+    let refused = match invalid.commit() {
+        Result::Err(_) => true,
+        Result::Ok(_) => false,
+    };
+    drafted && accepted && rejected && refused && record(file) == Option::Some(1)
+}
+
+pub fn storage(file: u64) -> bool eff [Storage] {
+    let Result::Ok(_) = Storage::flush_wal(file) else {
+        return false;
+    };
+    match submit_read(file, 1, PinnedBuf::pin(bytes())) {
+        Result::Err((_, buf)) => {
+            let _ = buf.into_seq();
+            false
+        }
+        Result::Ok(ticket) => {
+            let (count, buf) = ticket.await_cqe();
+            let data = buf.into_seq();
+            match count {
+                Result::Ok(n) => n == 1 && data.try_get(0).unwrap_or(0) == SECOND,
+                Result::Err(_) => false,
+            }
+        }
+    }
+}
+
+pub const FRAME_SIZE: u64 = 6;
+const HEADER_BYTES: u64 = 4;
+
+pub fn response_buffer() -> ChunkSeq[u8] {
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.resize(FRAME_SIZE, 0);
+    buffer
+}
+
+pub fn frame_ok(in data: Slice[u8]) -> bool {
+    data.len() == FRAME_SIZE
+        && data.try_read_u32_be(0) == Option::Some(wrapping_u32(RECORD_SIZE))
+        && data.try_get(HEADER_BYTES) == Option::Some(FIRST)
+        && data.try_get(HEADER_BYTES +% 1) == Option::Some(SECOND)
+}
+
+fn send_frame(sink stream: TcpStream) -> bool eff [Net] {
+    let data = bytes();
+    let unmoved = match FrameWriter::begin(sink stream, in data.as_slice()) {
+        Result::Ok(draft) => draft.abort(),
+        Result::Err((_, socket)) => {
+            let _ = Net::close(sink socket);
+            return false;
+        }
+    };
+    match FrameWriter::begin(sink unmoved, in data.as_slice()) {
+        Result::Ok(frame) => match frame.finish() {
+            Result::Err(_) => false,
+            Result::Ok(socket) => match Net::close(sink socket) {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            },
+        },
+        Result::Err((_, socket)) => {
+            let _ = Net::close(sink socket);
+            false
+        }
+    }
+}
+
+pub fn peer_failure(file: u64) -> bool eff [Net] {
+    let data = bytes();
+    let stream = TcpStream { file };
+    match FrameWriter::begin(sink stream, in data.as_slice()) {
+        Result::Ok(frame) => match frame.finish() {
+            Result::Err(_) => true,
+            Result::Ok(socket) => {
+                let _ = Net::close(sink socket);
+                false
+            }
+        },
+        Result::Err((_, socket)) => {
+            let _ = Net::close(sink socket);
+            false
+        }
+    }
+}
+
+pub fn echo(file: u64) -> bool eff [Net] {
+    echo_connection(sink TcpStream { file })
+}
+
+pub fn accept_echo(file: u64) -> Option[u64] eff [Net] {
+    let listener = TcpListener { file };
+    match Net::accept(in listener) {
+        Result::Ok(stream) => {
+            let peer = stream.file;
+            if echo_connection(sink stream) {
+                Option::Some(peer)
+            } else {
+                Option::None
+            }
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn echo_connection(sink connection: TcpStream) -> bool eff [Net] {
+    let mut stream = connection;
+    let mut buf = ByteSlice::new(bytes());
+    buf.bytes.data.try_set(0, 0);
+    let received = match Net::read_some(inout stream, inout buf) {
+        Result::Ok(n) => n == 2 && buf.bytes.data.try_get(0).unwrap_or(0) == FIRST,
+        Result::Err(_) => false,
+    };
+    buf.bytes.data.try_set(1, FIRST);
+    let sent = match Net::write_all(inout stream, in buf) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let _ = buf.into_seq();
+    send_frame(sink stream) && sent && received
+}
+
+pub fn elapsed() -> bool eff [Async, Clock] {
+    let start = Clock::now_ns();
+    Async::yield_now();
+    Clock::sleep_ns(PAUSE_NS);
+    Clock::now_ns() -% start >= PAUSE_NS
+}
+
+// Both installations run this client. Only the checkpoint precedes
+// ownership of the draft and the frame. Publication follows both joins.
+affine struct Broker {
+    stream: TcpStream,
+    index: u64,
+    batches: u64,
+}
+
+fn replicate_and_commit(
+    inout broker.{batches, index, stream}: Broker,
+    log: u64,
+    in record: Str,
+) -> bool eff [Cancel, Net, Storage] {
+    Cancel::check();
+    let mut tx = begin_txn(log, MAX_RECORD);
+    if !tx.append(in record) {
+        tx.abort();
+        return false;
+    }
+    let mut bytes = ChunkSeq::with_capacity[u8](record.as_bytes().len());
+    bytes.extend(in record.as_bytes());
+    let wire = ByteSlice::new(sink bytes);
+    let (local, remote) = Pulse::scope(|inout s| {
+        let wal = s.spawn(|| tx.commit());
+        let net = s.spawn_local(|| Net::write_all(inout broker.stream, in wire));
+        (wal.join(), net.join())
+    });
+    let _ = wire.into_seq();
+    let Result::Ok(receipt) = local else {
+        return false;
+    };
+    let Result::Ok(_) = remote else {
+        return false;
+    };
+    broker.index = receipt.lsn;
+    broker.batches = broker.batches +% 1;
+    true
+}
+
+pub const BATCH: Str = "42";
+
+pub fn replicate(log: u64, socket: u64, expected: bool) -> bool eff [Net, Storage] {
+    let mut broker = Broker { stream: TcpStream { file: socket }, index: 0, batches: 0 };
+    let committed = handle Cancel in {
+        replicate_and_commit(inout broker, log, in BATCH)
+    } with {
+        return answer => answer,
+        check(resume) => resume(()),
+    };
+    let count = if expected { 1u64 } else { 0u64 };
+    let Broker { stream, index, batches } = broker;
+    let _ = Net::close(sink stream);
+    committed == expected && index == count && batches == count
+}

@@ -20,6 +20,8 @@ use @vesper/json-doc::json::{
     str_is,
     u64_value,
 };
+use self::owners::{FIBERS, IDLES, RUNS, SAMPLES, live_owners};
+use self::ring::{CUSTOM_TICKET, DISPATCH_NS, WORK_NS, migrated_trace, ring_trace};
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
@@ -37,6 +39,7 @@ const TIMEOUT_MS: u64 = 30000;
 const CAPTURE_BYTES: u64 = 1048576;
 const SINGLE: Str = "prog.ves";
 const RESOURCE: Str = "resource.ves";
+const PROTOCOLS: Str = "protocols.ves";
 const OVERFLOW: Str = "many_tickets.ves";
 const TOTAL: Str = "total_fibers";
 const DEADLOCKS: Str = "deadlock_cycles";
@@ -44,9 +47,18 @@ const LINEAR: Str = "total_live_obligations";
 const OBLIGATIONS: Str = "live_obligations";
 const KIND: Str = "kind";
 const TICKET: Str = "Ticket";
-const FIBERS: Str = "fibers";
 const EFFECTS: Str = "effect_stack";
 const TRUNCATED: Str = "observer_truncated";
+const RING: Str = "worker.ring";
+const MIGRATED: Str = "pool.ring";
+const REPLAY: Str = "pool.json";
+const READ: Str = "InFlightRead";
+const LATENCY: Str = "wake_to_poll";
+const MAX_NS: Str = "max_ns";
+const BUCKETS: Str = "buckets";
+const WORK_BUCKET: u64 = 2;
+const COUNT: u64 = 1;
+const STORAGE: Str = "Storage#17";
 
 fn location(in dir: Str, in name: Str) -> String {
     let mut file = String::new();
@@ -60,11 +72,57 @@ fn empty(in doc: Doc, id: Node) -> bool {
     kind(in doc, id) == ARRAY && items(in doc, id) == 0
 }
 
+fn cycle_fixture(in input: Str) -> bool {
+    input == RING || input == MIGRATED || input == REPLAY
+}
+
 fn matches_report(in doc: Doc, in input: Str) -> bool {
     if failed(in doc) {
         return false;
     }
     let at = root(in doc);
+    if cycle_fixture(in input) {
+        let fiber = item(in doc, field(in doc, at, in FIBERS), 0);
+        let effect = item(in doc, field(in doc, fiber, in EFFECTS), 0);
+        let first = item(in doc, field(in doc, at, in OBLIGATIONS), 0);
+        let ticket = item(in doc, field(in doc, at, in OBLIGATIONS), 1);
+        let latency = field(in doc, at, in LATENCY);
+        let runs = field(in doc, fiber, in RUNS);
+        let idles = field(in doc, fiber, in IDLES);
+        let bucket = item(in doc, field(in doc, runs, in BUCKETS), WORK_BUCKET);
+        return u64_value(in doc, field(in doc, at, in TOTAL)) == Option::Some(2u64)
+            && u64_value(in doc, field(in doc, at, in LINEAR)) == Option::Some(3u64)
+            && u64_value(in doc, field(in doc, latency, in SAMPLES)) == Option::Some(2u64)
+            && u64_value(in doc, field(in doc, runs, in MAX_NS)) == Option::Some(WORK_NS)
+            && u64_value(in doc, field(in doc, idles, in MAX_NS)) == Option::Some(DISPATCH_NS)
+            && u64_value(in doc, item(in doc, bucket, COUNT)) == Option::Some(1u64)
+            && items(in doc, field(in doc, at, in DEADLOCKS)) == 1
+            && is_true(in doc, field(in doc, at, in TRUNCATED))
+            && str_is(in doc, field(in doc, first, in KIND), in READ.as_bytes())
+            && str_is(in doc, field(in doc, ticket, in KIND), in CUSTOM_TICKET.as_bytes())
+            && str_is(in doc, effect, in STORAGE.as_bytes());
+    }
+    if input == PROTOCOLS {
+        let live = field(in doc, at, in OBLIGATIONS);
+        return items(in doc, live) == 4
+            && str_is(
+                in doc,
+                field(in doc, item(in doc, live, 0), in KIND),
+                in "LinearTx".as_bytes(),
+            )
+            && str_is(in doc, field(in doc, item(in doc, live, 1), in KIND), in READ.as_bytes())
+            && str_is(
+                in doc,
+                field(in doc, item(in doc, live, 2), in KIND),
+                in "JoinHandle".as_bytes(),
+            )
+            && str_is(
+                in doc,
+                field(in doc, item(in doc, live, 3), in KIND),
+                in "WriteTxn".as_bytes(),
+            )
+            && !is_true(in doc, field(in doc, at, in TRUNCATED));
+    }
     if input == RESOURCE {
         let obligation = item(in doc, field(in doc, at, in OBLIGATIONS), 0);
         let fiber = item(in doc, field(in doc, at, in FIBERS), 0);
@@ -81,9 +139,12 @@ fn matches_report(in doc: Doc, in input: Str) -> bool {
     empty(in doc, field(in doc, at, in DEADLOCKS))
 }
 
+fn limits() -> Limits {
+    Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES }
+}
+
 fn observe(in compiler: Str, in dir: Str, in input: Str) -> bool eff [Ffi[StdProcess]] {
-    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
-    let mut spec = match prepare(in compiler, in dir, limits) {
+    let mut spec = match prepare(in compiler, in dir, limits()) {
         Result::Ok(spec) => spec,
         Result::Err(_) => return false,
     };
@@ -91,9 +152,12 @@ fn observe(in compiler: Str, in dir: Str, in input: Str) -> bool eff [Ffi[StdPro
         discard(sink spec);
         return false;
     }
-    let configured = if input == CAPTURE {
-        set_env(inout spec, in TRACE_ENV, in CAPTURE) == Result::Ok(())
+    let configured = if input == CAPTURE || cycle_fixture(in input) {
+        set_env(inout spec, in TRACE_ENV, in input) == Result::Ok(())
             && add_arg(inout spec, in CYCLE_FLAG) == Result::Ok(())
+            && (input != MIGRATED
+                || (add_arg(inout spec, in TRACE_FLAG) == Result::Ok(())
+                    && add_arg(inout spec, in REPLAY) == Result::Ok(())))
     } else {
         add_arg(inout spec, in input) == Result::Ok(())
             && (input != SINGLE
@@ -114,7 +178,7 @@ fn observe(in compiler: Str, in dir: Str, in input: Str) -> bool eff [Ffi[StdPro
     };
     !output.truncated
         && status.exited
-        && status.code == 0
+        && status.code == (if cycle_fixture(in input) { 1 } else { 0 })
         && matches_report(in parse(in output.stdout_bytes.as_slice()), in input)
 }
 
@@ -128,22 +192,30 @@ fn live(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess],
         in location(in dir, in OVERFLOW).as_str(),
         in include_str("data/many_tickets.ves.txt").as_bytes(),
     );
+    write(
+        in location(in dir, in PROTOCOLS).as_str(),
+        in include_str("data/protocols.ves.txt").as_bytes(),
+    );
     let capture = location(in dir, in CAPTURE);
+    write(in location(in dir, in RING).as_str(), in ring_trace().as_slice());
+    write(in location(in dir, in MIGRATED).as_str(), in migrated_trace().as_slice());
     observe(in compiler, in dir, in SINGLE)
         && is_file_path(in capture.as_bytes())
         && observe(in compiler, in dir, in CAPTURE)
         && observe(in compiler, in dir, in RESOURCE)
+        && observe(in compiler, in dir, in PROTOCOLS)
         && observe(in compiler, in dir, in OVERFLOW)
+        && observe(in compiler, in dir, in RING)
+        && observe(in compiler, in dir, in MIGRATED)
+        && observe(in compiler, in dir, in REPLAY)
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    let compiler = match var(in COMPILER) {
-        Option::Some(value) => value,
-        Option::None => return FAILED,
+    let Option::Some(compiler) = var(in COMPILER) else {
+        return FAILED;
     };
-    let repo = match var(in REPOSITORY) {
-        Option::Some(value) => value,
-        Option::None => return FAILED,
+    let Option::Some(repo) = var(in REPOSITORY) else {
+        return FAILED;
     };
     if !inputs_match(in repo.as_str(), include_str("data/inputs.calls").as_bytes(), INPUTS)
         || !replay_all(
@@ -162,6 +234,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let directory = path(in scratch);
     let matched = handle Fail[IoError] in {
         live(in compiler.as_str(), in directory.as_str())
+            && live_owners(in compiler.as_str(), in directory.as_str(), in repo.as_str(), limits())
     } with {
         return ok => ok,
         raise(_, _) => false,

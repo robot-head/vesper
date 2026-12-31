@@ -97,6 +97,7 @@ use self::load::{
 use self::rename::{
     assoc_decl_at,
     effects,
+    forward_result,
     item,
     owner,
     scoped_name,
@@ -1801,12 +1802,60 @@ pub fn assemble_next_bytes(
     Option::Some(assemble_module_bytes(inout assembly.loader, in input, module))
 }
 
+// Package names are available before binding the first module. The
+// internal name of Scope itself is made only when that module binds it.
+pub const PULSE_PACKAGE: Str = "@vesper-std/pulse";
+
+pub fn assembly_has_scope(in assembly: Assembly) -> bool {
+    let Option::Some(package) = assembly.loader.interner.lookup(in PULSE_PACKAGE) else {
+        return false;
+    };
+    for name in assembly.loader.pkg_name.as_slice() {
+        if name == package.id() {
+            return true;
+        }
+    }
+    false
+}
+
+// A caller can precede a callee or live in another module. Forward the
+// latter's concrete Scope instances through each unhandled call, keeping
+// the caller's own arena indices.
+fn close_scope_rows(
+    inout loader.{interner, scopes_to_expand}: St,
+    inout modules: ChunkSeq[AssembledModule],
+    first: u64,
+) {
+    let mut cursor: u64 = 0;
+    while cursor < loader.scopes_to_expand.results.len() {
+        let Option::Some(result) = loader.scopes_to_expand.results.try_get(cursor) else {
+            break;
+        };
+        cursor = inc(cursor);
+        for i in 0..loader.scopes_to_expand.rows.len() {
+            let Option::Some(row) = loader.scopes_to_expand.rows.try_get(i) else {
+                continue;
+            };
+            if w(row.module) < first || !loader.scopes_to_expand.forwards(row, result) {
+                continue;
+            }
+            loader.scopes_to_expand.remember(row.owner, result.result);
+            if let Option::Some(m) = modules.try_get_mut(w(row.module) -% first) {
+                let arg = m.ast.names
+                    .intern_symbol_of(in loader.interner, symbol_from_id(result.result));
+                forward_result(inout m.ast, row.row, row.scope, arg.id());
+            }
+        }
+    }
+}
+
 /// Drain a package in load order.
 pub fn assemble_all_bytes(
     inout assembly: Assembly,
     in input: Slice[u8],
 ) -> ChunkSeq[AssembledModule] {
     let count = assembly_module_count(in assembly);
+    let first = assembly.next_module;
     let mut modules = ChunkSeq::with_capacity[AssembledModule](count -% assembly.next_module);
     loop {
         match assemble_next_bytes(inout assembly, in input) {
@@ -1814,6 +1863,7 @@ pub fn assemble_all_bytes(
             Option::None => break,
         }
     }
+    close_scope_rows(inout assembly.loader, inout modules, first);
     modules
 }
 
