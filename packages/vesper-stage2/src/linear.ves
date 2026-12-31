@@ -165,7 +165,15 @@ use self::linear_transfer::{
 use self::region_flow::builtin_region;
 use self::region_signatures::has_region;
 use self::traits::split_last_colon;
-use self::typecheck::{PLACE_SECOND_ARG, REPLACE_OPERATION, effect_with_label, find_eop};
+use self::typecheck::{
+    CLOSURE_INFER_EFFECTS,
+    CLOSURE_MODE_FLAGS,
+    CLOSURE_MODE_MASK,
+    PLACE_SECOND_ARG,
+    REPLACE_OPERATION,
+    effect_with_label,
+    find_eop,
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -5000,8 +5008,8 @@ fn forwarded_call(in a: Ast, in types: Types, site: Ex, resume: u64) -> Option[E
 
 // Whether the closure literal `closure` takes nothing and only applies
 // `resume` to literals: the call it makes.
-fn closure_resumption(in a: Ast, closure: Ex, resume: u64) -> Option[Ex] {
-    if closure.kind != X_CLOSURE || closure.n != 0 {
+fn closure_resumption(in a: Ast, in types: Types, closure: Ex, resume: u64) -> Option[Ex] {
+    if closure.kind != X_CLOSURE || closure.n != 0 || signed(in a, in types, closure) {
         return Option::None;
     }
     let mut body = a.ex(closure.c);
@@ -5021,6 +5029,35 @@ fn closure_resumption(in a: Ast, closure: Ex, resume: u64) -> Option[Ex] {
         }
     }
     Option::Some(body)
+}
+
+// Whether the closure literal writes a result type, a row or `@copy`, each of
+// which is checked against the closure and so needs it to stay.
+fn signed(in a: Ast, in types: Types, closure: Ex) -> bool {
+    let flags = a.x(add(closure.x, CLOSURE_MODE_FLAGS));
+    types.kind(n32(a.x(closure.x))) != TyKind::Infer
+        || (flags & CLOSURE_INFER_EFFECTS) == 0
+        || wrapping_u8(flags & CLOSURE_MODE_MASK) == TyMode::Copy
+}
+
+// Whether a pattern or a closure parameter written inside `body` takes `name`,
+// so that a use of it there need not be the binding from outside.
+fn binds_again(in a: Ast, body: Ex, name: u64) -> bool {
+    if rebinds(in a, body, n32(name)) {
+        return true;
+    }
+    for i in 0..a.exs.len() {
+        let e = a.ex(i);
+        if e.kind != X_CLOSURE || e.s0 < body.s0 || e.s1 > body.s1 {
+            continue;
+        }
+        for j in 0..e.n {
+            if widen_u64(a.param(add(e.b, j)).name) == name {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // The one call `name()` among the expressions `roots`, where it is the only
@@ -5103,7 +5140,7 @@ fn erase_closure(inout a: Ast, id: u64) {
 // that only applies the clause's continuation holds no frame of its own. Make
 // the application at its one call, so the one-shot check and the CPS split see
 // it.
-fn expose_closure_resumption(inout a: Ast, inout types: Types, id: u64, resume: u64) {
+fn expose_closure_resumption(inout a: Ast, inout types: Types, body: Ex, id: u64, resume: u64) {
     let mut block = a.ex(id);
     // A generator's blocks also record loans.
     if block.kind != X_BLOCK || block.c != 0 || block.m != 0 {
@@ -5122,10 +5159,16 @@ fn expose_closure_resumption(inout a: Ast, inout types: Types, id: u64, resume: 
         {
             continue;
         }
-        let resumed = match closure_resumption(in a, a.ex(a.x(add(at, PAIR_WORDS))), resume) {
+        let literal = a.ex(a.x(add(at, PAIR_WORDS)));
+        let resumed = match closure_resumption(in a, in types, literal, resume) {
             Option::Some(call) => call,
             Option::None => continue,
         };
+        // A clause that binds the continuation's name again can call
+        // something else by it.
+        if binds_again(in a, body, resume) {
+            return;
+        }
         let mut roots = ChunkSeq::new[u64]();
         // A later statement that could give either name another meaning.
         let mut rebound = false;
@@ -5192,7 +5235,7 @@ pub fn inline_closure_resumptions(inout a: Ast, inout types: Types) {
             while cursor < pending.len() {
                 let id = u64_at(in pending, cursor);
                 cursor = inc(cursor);
-                expose_closure_resumption(inout a, inout types, id, k.a);
+                expose_closure_resumption(inout a, inout types, a.ex(clause.body), id, k.a);
                 let site = a.ex(id);
                 if site.kind != X_CLOSURE && site.kind != X_HANDLE {
                     children(in a, site, inout pending);
