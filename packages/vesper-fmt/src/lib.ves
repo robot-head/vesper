@@ -20,7 +20,7 @@ use @vesper-std/hash-sys::hash;
 use @vesper-std/hash::blake3::Digest;
 use @vesper/front::{Diags, P, Tokens};
 use @vesper/front::diag::diags_new;
-use @vesper/front::kinds::{k_reap, k_spec_hash, k_strong_update};
+use @vesper/front::kinds::{k_bom, k_reap, k_shebang, k_spec_hash, k_strong_update};
 use @vesper/vasm::{GridStatus, format_file};
 pub use @vesper/vasm::is_assembly_path;
 pub use @vesper/vasm::style::is_assembly;
@@ -84,7 +84,9 @@ const NODE_TYPE: u64 = 204;
 // The nodes after the surface macros, from `ScriptCliAttribute` to
 // `QuotientMethodAttribute`: attributes, lint blocks, clocks, ghost terms,
 // refinements, `ensures` and `where` clauses and quotients.
-const NODE_FIRST_EXTENSION: u64 = 227;
+const NODE_SCRIPT_CLI_ATTRIBUTE: u64 = 227;
+const NODE_SCRIPT_CLI_RANGE: u64 = 228;
+const NODE_FIRST_EXTENSION: u64 = NODE_SCRIPT_CLI_ATTRIBUTE;
 const NODE_LAST_EXTENSION: u64 = 253;
 // The surface CST's sugar and expression macro nodes
 // (`parser::is_sugar_node`, `SURFACE_MACRO_*`).
@@ -1577,7 +1579,10 @@ fn gap(p: u8, c: u8, block: bool, after_block: bool) -> u8 {
     if p == K_DOLLAR || c == K_BANG && (p == K_LOWER || p == K_UPPER) {
         return G_GLUED;
     }
-    if p == K_COMMENT || p == K_SEMI {
+    if p == k_bom() {
+        return G_GLUED;
+    }
+    if p == K_COMMENT || p == K_SEMI || p == k_shebang() {
         return G_HARD;
     }
     if p == K_COMMA {
@@ -1699,7 +1704,7 @@ fn chain_push(
     width: u64,
     call: bool,
     kind: u8,
-) eff [Fail[FmtFail]] {
+) {
     chain.width = chain.width +| width;
     if call && !chain.dots.is_empty() {
         chain.calls = chain.calls +% 1;
@@ -2667,8 +2672,7 @@ fn arm_body(in at: Atoms, start: u64, end: Option[u8]) -> Option[(u64, u64)] {
 
 // The flat width of `line[from..to]` after `base` columns, or MAX_WIDTH when
 // one of them holds a line break.
-fn span_width(in d: Doc, in line: ChunkSeq[u32], from: u64, to: u64, base: u64) -> u64
-    eff [Fail[FmtFail]] {
+fn span_width(in d: Doc, in line: ChunkSeq[u32], from: u64, to: u64, base: u64) -> u64 {
     let mut total = base;
     for i in from..to {
         total = total +| width_at(in d, w32(in line.as_slice(), i));
@@ -4268,7 +4272,7 @@ fn has_kind(in t: Tokens, k: u8) -> bool {
 // The profile's nodes (`Profile::nodes`): each sugar or expression macro
 // node of the CST in preorder as three words, its kind and the ordinals
 // of the significant tokens where it starts and ends.
-fn surface_nodes(inout w.{words}: Work, in ev: ChunkSeq[u32], in t: Tokens) -> ChunkSeq[u64] {
+fn surface_nodes(in ev: ChunkSeq[u32], in t: Tokens) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
     // Per open node: the index of its row in `out`, when it is tracked.
     let mut open = ChunkSeq::new[Option[u64]]();
@@ -4290,7 +4294,9 @@ fn surface_nodes(inout w.{words}: Work, in ev: ChunkSeq[u32], in t: Tokens) -> C
         } else if e >= EV_START_BASE {
             let kind = e -% EV_START_BASE;
             let tracked = (kind >= NODE_SUGAR_ITEM && kind <= NODE_SUGAR_PAT)
-                || (kind >= NODE_SUGAR_OPERATOR && kind <= NODE_SURFACE_MACRO_ARG);
+                || (kind >= NODE_SUGAR_OPERATOR && kind <= NODE_SURFACE_MACRO_ARG)
+                || kind == NODE_SCRIPT_CLI_ATTRIBUTE
+                || kind == NODE_SCRIPT_CLI_RANGE;
             if tracked {
                 open.push(Option::Some(r#out.len()));
                 r#out.push(kind);
@@ -4309,7 +4315,7 @@ fn surface_nodes(inout w.{words}: Work, in ev: ChunkSeq[u32], in t: Tokens) -> C
     r#out
 }
 
-// Whether `nodes` holds a sugar node (`parser::is_sugar_node`).
+// Sugar and script attributes both require the surface parser's CST.
 fn has_sugar(in nodes: Slice[u64]) -> bool {
     let mut i: u64 = 0;
     loop {
@@ -4317,7 +4323,7 @@ fn has_sugar(in nodes: Slice[u64]) -> bool {
             break;
         }
         let k = nodes.try_get(i).unwrap_or(0);
-        if k < NODE_SURFACE_MACRO_DECL {
+        if k < NODE_SURFACE_MACRO_DECL || k == NODE_SCRIPT_CLI_ATTRIBUTE {
             return true;
         }
         i = i +% 3;
@@ -4598,7 +4604,17 @@ fn annotate(
         if start >= end {
             continue;
         }
-        if kind == NODE_TAGGED_LITERAL {
+        if kind == NODE_SCRIPT_CLI_ATTRIBUTE {
+            join(inout at, start +% 1, G_GLUED);
+            set_gap(inout at, end, G_HARD, 0);
+        } else if kind == NODE_SCRIPT_CLI_RANGE {
+            // The first minus follows the contextual word `is`, not an operand.
+            for i in (start +% 1)..end {
+                if akind(in at, i -% 1) == K_MINUS && akind(in at, i) == K_INT {
+                    join(inout at, i, G_GLUED);
+                }
+            }
+        } else if kind == NODE_TAGGED_LITERAL {
             join(inout at, start +% 1, G_GLUED);
             if akind(in at, start +% 1) == K_L_BRACE {
                 mark_tagged(inout at, start +% 1);
@@ -4914,7 +4930,7 @@ fn once_tokens(
         }
         fail_at(first_diag(in p));
     }
-    let nodes = surface_nodes(inout w, in p.ev, in p.t);
+    let nodes = surface_nodes(in p.ev, in p.t);
     if nodes.is_empty() {
         if let Option::Some(error) = core_error {
             fail_at(error);
@@ -5185,7 +5201,7 @@ fn once_macro(
         true,
         ml,
     );
-    let nodes = surface_nodes(inout w, in p.ev, in p.t);
+    let nodes = surface_nodes(in p.ev, in p.t);
     if has_macro_node(in nodes.as_slice()) {
         charge_profile(ntok, in ml, inout w);
     }

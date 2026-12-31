@@ -3,10 +3,14 @@
 use @vesper-std/core::iter::all;
 use @vesper-std/env::{arg_bytes, arg_count};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
-pub use @vesper-std/fmt::{parse_i64, parse_u64};
+pub use @vesper-std/fmt::{ParseIntError, parse_i64, parse_u64};
 
 const DASH: u8 = 45;
+const PLUS: u8 = 43;
+const DECIMAL_BASE: u8 = 10;
 const EQUAL: u8 = 61;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
 const CUTOFF: Str = "--";
 const FIRST_ARGUMENT: u64 = 1;
 const HELP_STATUS: i64 = 0;
@@ -25,6 +29,7 @@ pub enum Arguments {
     CliValues(ChunkSeq[Option[ChunkSeq[u8]]]),
 }
 
+// The names include their leading dashes. An empty short name disables it.
 pub fn field_spec(sink long: String, sink short: String, flag: bool) -> FieldSpec {
     FieldSpec { long, short, flag }
 }
@@ -34,11 +39,16 @@ fn byte(in bytes: Slice[u8], offset: u64) -> u8 {
 }
 
 fn matches_name(in argument: Slice[u8], end: u64, in name: Str) -> bool {
-    let expected = name.as_bytes();
-    if expected.len() != end || end == 0 {
+    end != 0 && argument[0..end].eq(in name.as_bytes())
+}
+
+// A decimal sign belongs to its number. Other dash-leading values must
+// use an attached '=' or follow the end of options.
+fn is_option(in argument: Slice[u8]) -> bool {
+    if argument.len() <= 1 || byte(in argument, 0) != DASH {
         return false;
     }
-    all{ { byte(in argument, index) == byte(in expected, index) } | index in 0..end }
+    !all{ { digit >= ZERO && digit <= NINE } | digit in argument[1..argument.len()] }
 }
 
 fn equals_offset(in bytes: Slice[u8]) -> u64 {
@@ -52,9 +62,7 @@ fn equals_offset(in bytes: Slice[u8]) -> u64 {
 
 fn tail(in bytes: Slice[u8], start: u64) -> ChunkSeq[u8] {
     let mut value = ChunkSeq::with_capacity[u8](bytes.len() -| start);
-    for index in start..bytes.len() {
-        value.push(byte(in bytes, index));
-    }
+    value.extend(in bytes[start..bytes.len()]);
     value
 }
 
@@ -78,112 +86,221 @@ pub fn field_bytes(in entries: Slice[Option[ChunkSeq[u8]]], index: u64) -> Optio
     }
 }
 
-fn find_field(
+// The wide conversions follow fmt's decimal grammar.
+pub fn parse_u128(in bytes: Slice[u8]) -> Result[u128, ParseIntError] {
+    if bytes.is_empty() {
+        return Result::Err(ParseIntError::EmptyInput);
+    }
+    let mut value: u128 = 0;
+    for digit in bytes {
+        if digit < ZERO || digit > NINE {
+            return Result::Err(ParseIntError::InvalidDigit);
+        }
+        let product = match checked_mul_u128(value, widen_u128(DECIMAL_BASE)) {
+            Option::Some(n) => n,
+            Option::None => return Result::Err(ParseIntError::OutOfRange),
+        };
+        value = match checked_add_u128(product, widen_u128(digit -| ZERO)) {
+            Option::Some(n) => n,
+            Option::None => return Result::Err(ParseIntError::OutOfRange),
+        };
+    }
+    Result::Ok(value)
+}
+
+pub fn parse_i128(in bytes: Slice[u8]) -> Result[i128, ParseIntError] {
+    let first = byte(in bytes, 0);
+    let negative = first == DASH;
+    let start: u64 = if negative || first == PLUS { 1 } else { 0 };
+    if start == bytes.len() {
+        return Result::Err(ParseIntError::EmptyInput);
+    }
+    // Subtract each digit for negative inputs. The magnitude of i128::MIN
+    // would overflow a positive signed accumulator.
+    let mut value: i128 = 0;
+    for digit in bytes[start..bytes.len()] {
+        if digit < ZERO || digit > NINE {
+            return Result::Err(ParseIntError::InvalidDigit);
+        }
+        let product = match checked_mul_i128(value, widen_i128(DECIMAL_BASE)) {
+            Option::Some(n) => n,
+            Option::None => return Result::Err(ParseIntError::OutOfRange),
+        };
+        let amount = widen_i128(digit -| ZERO);
+        let next = if negative {
+            checked_sub_i128(product, amount)
+        } else {
+            checked_add_i128(product, amount)
+        };
+        value = match next {
+            Option::Some(n) => n,
+            Option::None => return Result::Err(ParseIntError::OutOfRange),
+        };
+    }
+    Result::Ok(value)
+}
+
+// Only a field waiting for its separate value can span two arguments.
+// The positional cursor never goes back, even when options arrive out of order.
+struct Parser {
+    entries: ChunkSeq[Option[ChunkSeq[u8]]],
+    positional: u64,
+    positional_only: bool,
+    pending: Option[u64],
+}
+
+fn parser(count: u64) -> Parser {
+    let mut entries = ChunkSeq::with_capacity[Option[ChunkSeq[u8]]](count);
+    for _ in 0..count {
+        entries.push(Option::None);
+    }
+    Parser { entries, positional: 0, positional_only: false, pending: Option::None }
+}
+
+fn find_option(
     in specs: Slice[FieldSpec],
-    in entries: Slice[Option[ChunkSeq[u8]]],
     in argument: Slice[u8],
-    name_end: u64,
-    option: bool,
-) -> Option[u64] {
+    end: u64,
+) -> Option[(u64, bool)] {
     for index in 0..specs.len() {
-        match specs.try_get(index) {
-            Option::Some(spec) => {
-                if option {
-                    if matches_name(in argument, name_end, in spec.long)
-                        || matches_name(in argument, name_end, in spec.short)
-                    {
-                        return Option::Some(index);
-                    }
-                } else if !spec.flag && !supplied(in entries, index) {
-                    return Option::Some(index);
-                }
-            },
-            Option::None => {},
+        if let Option::Some(spec) = specs.try_get(index) {
+            if matches_name(in argument, end, in spec.long)
+                || matches_name(in argument, end, in spec.short)
+            {
+                return Option::Some((index, spec.flag));
+            }
         }
     }
     Option::None
 }
 
+fn positional_field(
+    inout p.{entries, positional}: Parser,
+    in specs: Slice[FieldSpec],
+) -> Option[u64] {
+    while p.positional < specs.len() {
+        let index = p.positional;
+        p.positional = index +| 1;
+        if let Option::Some(spec) = specs.try_get(index) {
+            if !spec.flag && !supplied(in p.entries.as_slice(), index) {
+                return Option::Some(index);
+            }
+        }
+    }
+    Option::None
+}
+
+// A complete answer stops the scan. Do not interpret bytes following '='
+// or a positional '--' as another option, even when they spell '--help'.
+fn accept(
+    inout p: Parser,
+    in specs: Slice[FieldSpec],
+    in help: Str,
+    in help_short: Str,
+    sink argument: ChunkSeq[u8],
+) -> Option[Arguments] {
+    let size = argument.len();
+    let option = !p.positional_only && is_option(in argument.as_slice());
+    if option
+        && (matches_name(in argument.as_slice(), size, in help)
+            || matches_name(in argument.as_slice(), size, in help_short))
+    {
+        return Option::Some(Arguments::CliHelp);
+    }
+    if let Option::Some(index) = p.pending {
+        if option {
+            return Option::Some(Arguments::CliInvalid("option requires a value"));
+        }
+        p.entries.try_set(index, Option::Some(argument));
+        p.pending = Option::None;
+        return Option::None;
+    }
+    if !option {
+        match positional_field(inout p, in specs) {
+            Option::Some(index) => {
+                p.entries.try_set(index, Option::Some(argument));
+                return Option::None;
+            },
+            Option::None =>
+                return Option::Some(Arguments::CliInvalid("unexpected positional argument")),
+        }
+    }
+    if matches_name(in argument.as_slice(), size, in CUTOFF) {
+        p.positional_only = true;
+        return Option::None;
+    }
+    let end = equals_offset(in argument.as_slice());
+    let (index, flag) = match find_option(in specs, in argument.as_slice(), end) {
+        Option::Some(found) => found,
+        Option::None => return Option::Some(Arguments::CliInvalid("unknown option")),
+    };
+    if supplied(in p.entries.as_slice(), index) {
+        return Option::Some(Arguments::CliInvalid("option supplied more than once"));
+    }
+    if flag {
+        if end != size {
+            return Option::Some(Arguments::CliInvalid("switch does not take a value"));
+        }
+        p.entries.try_set(index, Option::Some(ChunkSeq::new[u8]()));
+    } else if end != size {
+        p.entries.try_set(index, Option::Some(tail(in argument.as_slice(), end +| 1)));
+    } else {
+        p.pending = Option::Some(index);
+    }
+    Option::None
+}
+
+fn finish(sink p: Parser) -> Arguments {
+    if p.pending.is_some() {
+        return Arguments::CliInvalid("option requires a value");
+    }
+    Arguments::CliValues(p.entries)
+}
+
+// Parse a supplied argument vector, excluding the program name. As with
+// collect, the entries in CliValues correspond to the specs in order.
+pub fn parse_args(
+    in specs: Slice[FieldSpec],
+    in args: Slice[ChunkSeq[u8]],
+    in help: Str,
+    in help_short: Str,
+) -> Arguments {
+    let mut p = parser(specs.len());
+    for arg in args {
+        let argument = tail(in arg.as_slice(), 0);
+        if let Option::Some(answer) = accept(
+            inout p,
+            in specs,
+            in help,
+            in help_short,
+            sink argument,
+        ) {
+            return answer;
+        }
+    }
+    finish(sink p)
+}
+
+// Read argv as native bytes so an OsStr need never round-trip through UTF-8.
 pub fn collect(in specs: Slice[FieldSpec], in help: Str, in help_short: Str) -> Arguments
     eff [Ffi[StdEnv]] {
-    let mut entries = ChunkSeq::with_capacity[Option[ChunkSeq[u8]]](specs.len());
-    for index in 0..specs.len() {
-        entries.push(Option::None);
-    }
-    let mut positional_only = false;
-    let mut at = FIRST_ARGUMENT;
-    let count = arg_count();
-    loop {
-        if at >= count {
-            break;
-        }
+    let mut p = parser(specs.len());
+    for at in FIRST_ARGUMENT..arg_count() {
         let argument = match arg_bytes(at) {
-            Option::Some(argument) => argument,
+            Option::Some(bytes) => bytes,
             Option::None => return Arguments::CliInvalid("could not read argument"),
         };
-        at = at +| 1;
-        let size = argument.len();
-        if !positional_only && matches_name(in argument.as_slice(), size, in CUTOFF) {
-            positional_only = true;
-            continue;
-        }
-        let option = !positional_only && size > 1 && byte(in argument.as_slice(), 0) == DASH;
-        if option
-            && (matches_name(in argument.as_slice(), size, in help)
-                || matches_name(in argument.as_slice(), size, in help_short))
-        {
-            return Arguments::CliHelp;
-        }
-        let name_end = if option {
-            equals_offset(in argument.as_slice())
-        } else {
-            size
-        };
-        let index = match find_field(
+        if let Option::Some(answer) = accept(
+            inout p,
             in specs,
-            in entries.as_slice(),
-            in argument.as_slice(),
-            name_end,
-            option,
+            in help,
+            in help_short,
+            sink argument,
         ) {
-            Option::Some(index) => index,
-            Option::None => {
-                if option {
-                    return Arguments::CliInvalid("unknown option");
-                }
-                return Arguments::CliInvalid("unexpected positional argument");
-            },
-        };
-        if supplied(in entries.as_slice(), index) {
-            return Arguments::CliInvalid("option supplied more than once");
+            return answer;
         }
-        let flag = match specs.try_get(index) {
-            Option::Some(spec) => spec.flag,
-            Option::None => return Arguments::CliInvalid("invalid option index"),
-        };
-        let value = if !option {
-            argument
-        } else if flag {
-            if name_end != size {
-                return Arguments::CliInvalid("switch does not take a value");
-            }
-            ChunkSeq::new[u8]()
-        } else if name_end != size {
-            tail(in argument.as_slice(), name_end +| 1)
-        } else {
-            let next = match arg_bytes(at) {
-                Option::Some(next) => next,
-                Option::None => return Arguments::CliInvalid("option requires a value"),
-            };
-            if matches_name(in next.as_slice(), next.len(), in CUTOFF) {
-                return Arguments::CliInvalid("option requires a value");
-            }
-            at = at +| 1;
-            next
-        };
-        entries.try_set(index, Option::Some(value));
     }
-    Arguments::CliValues(entries)
+    finish(sink p)
 }
 
 pub fn show_help(in text: Str) -> i64 eff [Ffi[StdFs]] {
@@ -205,5 +322,180 @@ pub fn usage_error(in message: Str) -> i64 eff [Ffi[StdFs]] {
     } with {
         return status => status,
         raise(error, resume) => USAGE_STATUS,
+    }
+}
+
+test {
+    fn example(in args: ChunkSeq[ChunkSeq[u8]]) -> Arguments {
+        let mut specs = ChunkSeq::new[FieldSpec]();
+        specs.push(field_spec("--verbose", "-v", true));
+        specs.push(field_spec("--out-path", "-o", false));
+        specs.push(field_spec("--count", "-c", false));
+        specs.push(field_spec("--host", "", false));
+        parse_args(in specs.as_slice(), in args.as_slice(), in "--help", in "-h")
+    }
+
+    fn word(in text: Str) -> ChunkSeq[u8] {
+        tail(in text.as_bytes(), 0)
+    }
+
+    fn value_is(in entries: Slice[Option[ChunkSeq[u8]]], index: u64, in expected: Str) -> bool {
+        match field_bytes(in entries, index) {
+            Option::Some(value) => value.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_mixed_options_and_positionals() -> bool {
+        let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+        args.push(word(in "--count"));
+        args.push(word(in "-3"));
+        args.push(word(in "two words"));
+        args.push(word(in "-v"));
+        args.push(word(in "--"));
+        args.push(word(in "--help"));
+        match example(in args) {
+            Arguments::CliValues(values) => {
+                let entries = values.as_slice();
+                supplied(in entries, 0)
+                    && value_is(in entries, 1, in "two words")
+                    && value_is(in entries, 2, in "-3")
+                    && value_is(in entries, 3, in "--help")
+            },
+            _ => false,
+        }
+    }
+
+    fn test_first_equals_only_and_empty_is_present() -> bool {
+        let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+        args.push(word(in "-o=a=b"));
+        args.push(word(in "--host="));
+        match example(in args) {
+            Arguments::CliValues(values) => {
+                let entries = values.as_slice();
+                !supplied(in entries, 0)
+                    && value_is(in entries, 1, in "a=b")
+                    && !supplied(in entries, 2)
+                    && value_is(in entries, 3, in "")
+            },
+            _ => false,
+        }
+    }
+
+    fn test_single_dash_negative_and_literal_separator() -> bool {
+        let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+        args.push(word(in "-"));
+        args.push(word(in "-42"));
+        args.push(word(in "--"));
+        args.push(word(in "--"));
+        match example(in args) {
+            Arguments::CliValues(values) => {
+                let entries = values.as_slice();
+                !supplied(in entries, 0)
+                    && value_is(in entries, 1, in "-")
+                    && value_is(in entries, 2, in "-42")
+                    && value_is(in entries, 3, in "--")
+            },
+            _ => false,
+        }
+    }
+
+    fn test_attached_help_is_data() -> bool {
+        let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+        args.push(word(in "--out-path=--help"));
+        args.push(word(in "-c"));
+        args.push(word(in "+1"));
+        match example(in args) {
+            Arguments::CliValues(values) =>
+                value_is(in values.as_slice(), 1, in "--help")
+                    && value_is(in values.as_slice(), 2, in "+1"),
+            _ => false,
+        }
+    }
+
+    fn test_extra_value_after_all_positionals() -> bool {
+        let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+        args.push(word(in "--host=localhost"));
+        args.push(word(in "a"));
+        args.push(word(in "1"));
+        args.push(word(in "extra"));
+        match example(in args) {
+            Arguments::CliInvalid(error) => error == "unexpected positional argument",
+            _ => false,
+        }
+    }
+
+    fn test_native_bytes_are_opaque() -> bool {
+        let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+        let mut native = word(in "--out-path=");
+        native.push(255);
+        native.push(128);
+        args.push(sink native);
+        match example(in args) {
+            Arguments::CliValues(values) => match field_bytes(in values.as_slice(), 1) {
+                Option::Some(raw) =>
+                    raw.len() == 2
+                        && raw.try_get(0) == Option::Some(255)
+                        && raw.try_get(1) == Option::Some(128),
+                Option::None => false,
+            },
+            _ => false,
+        }
+    }
+
+    // @case long_help(in "--help")
+    // @case short_help(in "-h")
+    fn test_help_never_becomes_a_separate_value(in help: Str) -> bool {
+        let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+        args.push(word(in "-o"));
+        args.push(word(in help));
+        match example(in args) {
+            Arguments::CliHelp => true,
+            _ => false,
+        }
+    }
+
+    // @case duplicate_switch(in "--verbose", in "-v", in "option supplied more than once")
+    // @case duplicate_value(in "-o=one", in "--out-path=two", in "option supplied more than once")
+    // @case positional_twice(in "one", in "-o=two", in "option supplied more than once")
+    // @case missing_last(in "-v", in "--count", in "option requires a value")
+    // @case next_option(in "-o", in "--verbose", in "option requires a value")
+    // @case cutoff(in "-o", in "--", in "option requires a value")
+    // @case attached_to_switch(in "-v", in "--verbose=false", in "option supplied more than once")
+    // @case switch_value(in "one", in "--verbose=", in "switch does not take a value")
+    // @case unknown(in "one", in "--verb", in "unknown option")
+    // @case clustered(in "one", in "-vc", in "unknown option")
+    // @case bad_value(in "--count", in "--unknown", in "option requires a value")
+    fn test_usage_errors(in first: Str, in second: Str, in message: Str) -> bool {
+        let mut args = ChunkSeq::new[ChunkSeq[u8]]();
+        args.push(word(in first));
+        args.push(word(in second));
+        match example(in args) {
+            Arguments::CliInvalid(error) => error.as_bytes().eq(in message.as_bytes()),
+            _ => false,
+        }
+    }
+
+    fn test_wide_extremes() -> bool {
+        parse_i128(in "-170141183460469231731687303715884105728".as_bytes())
+            == Result::Ok(-170141183460469231731687303715884105728)
+            && parse_i128(in "+170141183460469231731687303715884105727".as_bytes())
+                == Result::Ok(170141183460469231731687303715884105727)
+            && parse_u128(in "340282366920938463463374607431768211455".as_bytes())
+                == Result::Ok(340282366920938463463374607431768211455)
+    }
+
+    fn test_wide_overflow_and_syntax() -> bool {
+        parse_i128(in "-170141183460469231731687303715884105729".as_bytes())
+            == Result::Err(ParseIntError::OutOfRange)
+            && parse_i128(in "170141183460469231731687303715884105728".as_bytes())
+                == Result::Err(ParseIntError::OutOfRange)
+            && parse_u128(in "340282366920938463463374607431768211456".as_bytes())
+                == Result::Err(ParseIntError::OutOfRange)
+            && parse_u128(in "3402823669209384634633746074317682114550".as_bytes())
+                == Result::Err(ParseIntError::OutOfRange)
+            && parse_u128(in "-1".as_bytes()) == Result::Err(ParseIntError::InvalidDigit)
+            && parse_i128(in "+".as_bytes()) == Result::Err(ParseIntError::EmptyInput)
+            && parse_i128(in "1_2".as_bytes()) == Result::Err(ParseIntError::InvalidDigit)
     }
 }

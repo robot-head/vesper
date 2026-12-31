@@ -1,15 +1,7 @@
-// Scripts that import the standard scripting libraries (`@vesper-std/env`,
-// `fs`, `process`, #6624 slice 5). Those scripts perform effects, which the
-// evaluator does not host, so the launcher does what the Rust one does for
-// the default `--aot` tier: it builds the script natively and runs the
-// result with the script's path as its program name and the script's
-// arguments. The build goes through this executable's own `build` on a
-// scratch package whose manifest carries the launcher's default capability
-// ceiling and the libraries as path dependencies (the implicit standard
-// dependencies of a script with no fence); the front end of that build is
-// the check. Whatever does not build is a decline.
-use @vesper-std/sugar::guard;
-use @vesper-std/env::{current_dir_bytes, current_exe_bytes, var_bytes};
+// Native script execution. Build a temporary package with the script's
+// standard dependencies and capability ceiling. Pass the original script
+// path as argv[0] and preserve the native bytes of each argument.
+use @vesper-std/env::{current_dir_bytes, current_exe_bytes, os, os_windows, var_bytes};
 use @vesper-std/fs::{IoError, is_file_path, remove_file};
 use @vesper-std/process::{
     arg_bytes,
@@ -37,9 +29,19 @@ use @vesper/driver-front::host::{
 };
 use @vesper/driver-front::load::{GraphRead, read_graph};
 use @vesper/front::diag::diags_new;
-use @vesper/front::kinds::k_colon_colon;
+use @vesper/front::kinds::{
+    k_at,
+    k_colon_colon,
+    k_comma,
+    k_eff,
+    k_l_bracket,
+    k_lower,
+    k_r_bracket,
+    k_upper,
+};
 use @vesper/front::lex::{lex, token_end, trivia_kind};
-use super::frontmatter::{Front, starts_with, trim_bounds};
+use super::frontmatter::{Front, contains, starts_with};
+use super::script_cli::{ANNOTATION_CLI, cli_attribute_at};
 use super::script_diagnostics::script_package_error;
 use super::script_lock::name_before;
 use super::single::{package_new_with, package_remove, scratch_directory};
@@ -52,6 +54,7 @@ native_effect NativeProcess {
 }
 
 const STD_SCOPE: Str = "@vesper-std/";
+const STD_MODULE_SCOPE: Str = "@vesper-std::";
 const LIBRARY_CLI: Str = "cli";
 const LIBRARY_ENV: Str = "env";
 const LIBRARY_FS: Str = "fs";
@@ -66,14 +69,13 @@ const LIBRARY_MANIFEST: Str = "Loom.toml";
 const BUILD_COMMAND: Str = "build";
 const OUTPUT_FLAG: Str = "-o";
 const EXECUTABLE_SUFFIX: Str = ".exe";
-// The default capability ceiling of a script with no fence: `Fail`, `Alloc`
-// and the capability of each standard scripting library (the Rust loader's
-// `default_ceiling`).
 const DEPENDENCY_OPEN: Str = " = { version = \"^0.1\", path = \"";
 const DEPENDENCY_CLOSE: Str = "\" }\n";
 const NAME_QUOTE: u8 = 34;
 const SEPARATOR: u8 = 47;
 const BACKSLASH: u8 = 92;
+const DRIVE_COLON: u8 = 58;
+const DRIVE_ROOT: u64 = 2;
 const DASH: u8 = 45;
 const UNDERSCORE: u8 = 95;
 const DIGIT_ZERO: u8 = 48;
@@ -104,19 +106,13 @@ const MANIFEST_ERROR: Str = "E0115: ";
 const REQUESTS: Str = " requests ";
 const OUTSIDE_CEILING: Str = " outside its capability ceiling";
 const SCRIPT_MANIFEST: Str = "script manifest";
-const ROW_KEYWORD: Str = "eff";
+const SYNTAX_COMMAND_TAG: Str = "cmd\"";
+const SYNTAX_OS_STR_VIEW: Str = "OsStrView";
 const SYS_MODULE: Str = "sys";
 const STD_FS_LIBRARY: Str = "StdFs";
 const STD_ENV_LIBRARY: Str = "StdEnv";
 const STD_PROCESS_LIBRARY: Str = "StdProcess";
 const RENAME_KEYWORD: Str = "as";
-const OPEN_BRACKET: u8 = 91;
-const CLOSE_BRACKET: u8 = 93;
-const COMMA: u8 = 44;
-const SPACE: u8 = 32;
-const TAB: u8 = 9;
-const NEWLINE: u8 = 10;
-const CARRIAGE_RETURN: u8 = 13;
 const MANIFEST_CEILING_OPEN: Str = "capability_ceiling = [";
 const MANIFEST_FORBID_FALSE: Str = "forbid_unsafe_ffi = false\n";
 const MANIFEST_PACKAGE: Str = "[package]\nname = \"@script/root\"\nversion = \"0.0.0\"\nedition = \"2026\"\n";
@@ -150,8 +146,27 @@ fn same(in a: Slice[u8], in b: Str) -> bool {
     a.eq(in b.as_bytes())
 }
 
-// Every `@vesper-std/NAME` of `source`.
-pub fn std_use(in source: Slice[u8]) -> StdUse {
+// A file without a shebang or fence can select the native launcher.
+// Check the actual tokens before treating a marker in a comment, a string
+// or the scope of a package name as script syntax.
+pub fn may_have_script_syntax(in source: Slice[u8]) -> bool {
+    if !contains(in source, in SYNTAX_COMMAND_TAG)
+        && !contains(in source, in ANNOTATION_CLI)
+        && !contains(in source, in SYNTAX_OS_STR_VIEW)
+        && !contains(in source, in STD_SCOPE)
+        && !contains(in source, in STD_MODULE_SCOPE)
+    {
+        return false;
+    }
+    match std_use(in source) {
+        Option::Some(used) => used.cli || used.env || used.fs || used.process || used.script,
+        Option::None => true,
+    }
+}
+
+// Read imports and any unlowered script syntax from tokens. Documentation
+// and the derived help string can mention packages and `cmd` literally.
+pub fn std_use(in source: Slice[u8]) -> Option[StdUse] {
     let mut found = StdUse {
         cli: false,
         env: false,
@@ -161,16 +176,35 @@ pub fn std_use(in source: Slice[u8]) -> StdUse {
         script: false,
         other: false,
     };
-    let marker = STD_SCOPE.as_bytes();
-    let mut i: u64 = 0;
-    loop {
-        if i >= source.len() {
-            break;
+    let mut diagnostics = diags_new();
+    let tokens = lex(in source, inout diagnostics);
+    if tokens.rejected || tokens.limited {
+        return Option::None;
+    }
+    for index in 0..tokens.kind.len() {
+        let kind = tokens.kind.try_get(index).unwrap_or(0);
+        if kind != k_at() && kind != k_lower() && kind != k_upper() {
+            continue;
         }
-        if source.try_get(i).unwrap_or(0) == marker.try_get(0).unwrap_or(1)
-            && starts_with(in source[i..source.len()], in STD_SCOPE)
+        let i = widen_u64(tokens.start.try_get(index).unwrap_or(0));
+        if kind == k_lower() && starts_with(in source[i..source.len()], in SYNTAX_COMMAND_TAG)
+            || kind == k_upper()
+                && same(in source[i..token_end(in tokens, index)], in SYNTAX_OS_STR_VIEW)
         {
-            let start = i +% marker.len();
+            return Option::None;
+        }
+        if kind == k_at() {
+            if cli_attribute_at(in source, in tokens, index) {
+                return Option::None;
+            }
+            let rest = source[i..source.len()];
+            let start = if starts_with(in rest, in STD_SCOPE) {
+                i +% STD_SCOPE.len()
+            } else if starts_with(in rest, in STD_MODULE_SCOPE) {
+                i +% STD_MODULE_SCOPE.len()
+            } else {
+                continue;
+            };
             let mut end = start;
             loop {
                 if end >= source.len() || !is_name_byte(source.try_get(end).unwrap_or(0)) {
@@ -194,20 +228,35 @@ pub fn std_use(in source: Slice[u8]) -> StdUse {
             } else {
                 found.other = true;
             }
-            i = end;
-        } else {
-            i = i +% 1;
         }
     }
-    found
+    Option::Some(found)
 }
 
 fn push_str(inout target: ChunkSeq[u8], in text: Str) {
     target.extend(in text.as_bytes());
 }
 
-fn is_absolute(in path: Slice[u8]) -> bool {
-    path.len() > 0 && path.try_get(0).unwrap_or(0) == SEPARATOR
+// Forward slashes work for Windows paths and need no TOML escaping. Keep
+// backslashes in Unix filenames distinct from directory separators.
+fn manifest_path(sink path: ChunkSeq[u8], windows: bool) -> ChunkSeq[u8] {
+    if windows {
+        for i in 0..path.len() {
+            if path.try_get(i) == Option::Some(BACKSLASH) {
+                path.try_set(i, SEPARATOR);
+            }
+        }
+    }
+    path
+}
+
+fn is_absolute(in path: Slice[u8], windows: bool) -> bool {
+    let first = path.try_get(0).unwrap_or(0);
+    first == SEPARATOR
+        || windows
+            && ((first >= LOWER_A && first <= LOWER_Z) || (first >= UPPER_A && first <= UPPER_Z))
+            && path.try_get(1) == Option::Some(DRIVE_COLON)
+            && path.try_get(DRIVE_ROOT) == Option::Some(SEPARATOR)
 }
 
 fn plain_path(in path: Slice[u8]) -> bool {
@@ -307,13 +356,16 @@ fn exe() -> Option[ChunkSeq[u8]] eff [NativeEnv] {
 // above the executable, in the source checkout, or above the working
 // directory. Absolute, or None when it cannot be found.
 fn standard_path(in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let windows = os() == os_windows();
     match var_bytes(in STD_OVERRIDE) {
-        Option::Some(base) => {
+        Option::Some(raw) => {
+            let base = manifest_path(sink raw, windows);
             let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            if !is_absolute(in base.as_slice()) {
+            if !is_absolute(in base.as_slice(), windows) {
                 match cwd() {
                     Option::Some(here) => {
-                        dir.extend(in here.as_slice());
+                        let normalized = manifest_path(sink here, windows);
+                        dir.extend(in normalized.as_slice());
                         dir.push(SEPARATOR);
                     },
                     Option::None => return Option::None,
@@ -334,21 +386,26 @@ fn standard_path(in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[S
         Option::None => (),
     }
     match exe() {
-        Option::Some(path) => match library_above(in path.as_slice(), in library) {
+        Option::Some(path) =>
+            match library_above(in manifest_path(sink path, windows).as_slice(), in library)
+        {
             Option::Some(dir) => return Option::Some(dir),
             Option::None => (),
         },
         Option::None => (),
     }
     match var_bytes(in SOURCE_CHECKOUT) {
-        Option::Some(base) => match library_under(in base.as_slice(), in library) {
+        Option::Some(base) =>
+            match library_under(in manifest_path(sink base, windows).as_slice(), in library)
+        {
             Option::Some(dir) => return Option::Some(dir),
             Option::None => (),
         },
         Option::None => (),
     }
     match cwd() {
-        Option::Some(here) => library_above(in here.as_slice(), in library),
+        Option::Some(here) =>
+            library_above(in manifest_path(sink here, windows).as_slice(), in library),
         Option::None => Option::None,
     }
 }
@@ -592,6 +649,43 @@ test {
             && !names_foreign(in "// see fs::sys\nlet text = \"::sys\"; let sys = 1;".as_bytes())
     }
 
+    fn test_cli_library_paths_follow_the_host() -> bool {
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in "C:\\Vesper SDK\\std".as_bytes());
+        let normalized = manifest_path(sink path, true);
+        same(in normalized.as_slice(), in "C:/Vesper SDK/std")
+            && is_absolute(in normalized.as_slice(), true)
+            && !is_absolute(in normalized.as_slice(), false)
+            && !is_absolute(in "C:relative".as_bytes(), true)
+            && is_absolute(in "//server/share/std".as_bytes(), true)
+    }
+
+    fn test_cli_selects_scripts_by_syntax() -> bool {
+        may_have_script_syntax(in "@cli struct Args { x: i8 }".as_bytes())
+            && may_have_script_syntax(in "use @vesper-std::cli::collect;".as_bytes())
+            && !may_have_script_syntax(in "use @cli::utils::f; use @cli-tools/math::g;".as_bytes())
+            && !may_have_script_syntax(in "/// @cli\nlet name = \"@vesper-std/cli\";".as_bytes())
+    }
+
+    fn test_cli_documentation_does_not_import_packages_or_request_effects() -> bool {
+        let source = "/// @vesper-std/other, cmd\"text\", OsStrView and eff [Ffi[Other]]\nuse @vesper-std/cli::collect;\nlet help = \"@vesper-std/env eff [HostEnv]\";";
+        guard let Option::Some(used) = std_use(in source.as_bytes()) else {
+            return false;
+        };
+        used.cli
+            && !used.other
+            && !used.env
+            && effects_ok(in source.as_bytes(), in "".as_bytes(), true)
+    }
+
+    fn test_cli_effects_require_both_capabilities() -> bool {
+        let row = "fn main() -> i64 eff /* comment */ [Ffi[StdEnv], Ffi[StdFs]] { 0 }";
+        let both = "Ffi[StdEnv]\0Ffi[StdFs]\0";
+        effects_ok(in row.as_bytes(), in both.as_bytes(), true)
+            && !effects_ok(in row.as_bytes(), in "Ffi[StdEnv]\0".as_bytes(), true)
+            && !effects_ok(in row.as_bytes(), in "Ffi[StdFs]\0".as_bytes(), true)
+    }
+
     fn test_std_ceiling_selects_package_then_effect() -> bool {
         let mut front = front_new(front_unfenced());
         front.std_deps.extend(in "@vesper-std/fs\0Ffi[StdFs]\0Alloc\0\0".as_bytes());
@@ -631,12 +725,8 @@ pub fn default_ceiling() -> ChunkSeq[u8] {
     list
 }
 
-// Whether `entry` (one element of an `eff [..]` row) is an effect the
-// ceiling allows. Only the effects of the standard scripting libraries are
-// known here; any other leaves the check to the Rust launcher.
-fn row_entry_ok(in raw: Slice[u8], in ceiling: Slice[u8]) -> bool {
-    let (from, to) = trim_bounds(in raw);
-    let entry = raw[from..to];
+// The entry consists of the code tokens of one effect, without trivia.
+fn row_entry_ok(in entry: Slice[u8], in ceiling: Slice[u8]) -> bool {
     if entry.is_empty() {
         return true;
     }
@@ -671,10 +761,6 @@ fn row_entry_ok(in raw: Slice[u8], in ceiling: Slice[u8]) -> bool {
         return has_name(in ceiling, in entry);
     }
     false
-}
-
-fn is_space(c: u8) -> bool {
-    c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN
 }
 
 // Whether `source` names a foreign module or library in a path or a rename,
@@ -722,56 +808,45 @@ fn effects_ok(in source: Slice[u8], in ceiling: Slice[u8], forbid: bool) -> bool
     if forbid && names_foreign(in source) {
         return false;
     }
-    let mut i: u64 = 0;
-    loop {
-        if i >= source.len() {
-            return true;
-        }
-        let at_keyword = starts_with(in source[i..source.len()], in ROW_KEYWORD)
-            && (i == 0 || !is_name_byte(source.try_get(i -% 1).unwrap_or(0)));
-        if !at_keyword {
-            i = i +% 1;
+    let mut diagnostics = diags_new();
+    let tokens = lex(in source, inout diagnostics);
+    if tokens.rejected || tokens.limited {
+        return false;
+    }
+    let mut after_eff = false;
+    let mut depth: u64 = 0;
+    let mut entry = ChunkSeq::new[u8]();
+    for i in 0..tokens.kind.len() {
+        let kind = tokens.kind.try_get(i).unwrap_or(0);
+        if trivia_kind(kind) {
             continue;
         }
-        let mut j = i +% ROW_KEYWORD.len();
-        loop {
-            if j >= source.len() || !is_space(source.try_get(j).unwrap_or(0)) {
-                break;
+        if depth == 0 {
+            if after_eff && kind == k_l_bracket() {
+                depth = 1;
             }
-            j = j +% 1;
-        }
-        if j >= source.len() || source.try_get(j).unwrap_or(0) != OPEN_BRACKET {
-            i = i +% 1;
+            after_eff = kind == k_eff();
             continue;
         }
-        let mut depth: u64 = 1;
-        let mut start = j +% 1;
-        let mut k = start;
-        loop {
-            if k >= source.len() {
+        if depth == 1 && (kind == k_comma() || kind == k_r_bracket()) {
+            if !row_entry_ok(in entry.as_slice(), in ceiling) {
                 return false;
             }
-            let c = source.try_get(k).unwrap_or(0);
-            if c == OPEN_BRACKET {
-                depth = depth +% 1;
-            } else if c == CLOSE_BRACKET {
-                depth = depth -% 1;
-                if depth == 0 {
-                    if !row_entry_ok(in source[start..k], in ceiling) {
-                        return false;
-                    }
-                    break;
-                }
-            } else if c == COMMA && depth == 1 {
-                if !row_entry_ok(in source[start..k], in ceiling) {
-                    return false;
-                }
-                start = k +% 1;
+            entry.truncate(0);
+            if kind == k_r_bracket() {
+                depth = 0;
             }
-            k = k +% 1;
+            continue;
         }
-        i = k +% 1;
+        if kind == k_l_bracket() {
+            depth = depth +% 1;
+        } else if kind == k_r_bracket() {
+            depth = depth -% 1;
+        }
+        let start = widen_u64(tokens.start.try_get(i).unwrap_or(0));
+        entry.extend(in source[start..token_end(in tokens, i)]);
     }
+    depth == 0
 }
 
 // The libraries a fence declares: each `name NUL (effect NUL)* NUL` of
@@ -820,10 +895,13 @@ fn fence_libraries(in front: Front) -> Option[StdUse] {
         }
         let library = name[scope..name.len()];
         let mut capability = EFFECT_FS;
-        let mut pure_io = false;
+        let mut pure = false;
         if same(in library, in LIBRARY_CLI) {
             declared.cli = true;
             capability = EFFECT_ENV;
+            if !has_effect(in effects.as_slice(), in EFFECT_FS) {
+                return Option::None;
+            }
         } else if same(in library, in LIBRARY_ENV) {
             declared.env = true;
             capability = EFFECT_ENV;
@@ -831,7 +909,10 @@ fn fence_libraries(in front: Front) -> Option[StdUse] {
             declared.fs = true;
         } else if same(in library, in LIBRARY_IO) {
             declared.io = true;
-            pure_io = true;
+            pure = true;
+        } else if same(in library, in LIBRARY_SCRIPT) {
+            declared.script = true;
+            pure = true;
         } else if same(in library, in LIBRARY_PROCESS) {
             declared.process = true;
             capability = EFFECT_PROCESS;
@@ -840,7 +921,7 @@ fn fence_libraries(in front: Front) -> Option[StdUse] {
         }
         if !has_effect(in effects.as_slice(), in EFFECT_FAIL)
             || !has_effect(in effects.as_slice(), in EFFECT_ALLOC)
-            || (!pure_io && !has_effect(in effects.as_slice(), in capability))
+            || (!pure && !has_effect(in effects.as_slice(), in capability))
         {
             return Option::None;
         }
@@ -955,7 +1036,7 @@ pub fn run_native(
             || (used.fs && !declared.fs)
             || (used.io && !declared.io)
             || (used.process && !declared.process)
-            || used.script
+            || (used.script && !declared.script)
         {
             return Option::None;
         }
