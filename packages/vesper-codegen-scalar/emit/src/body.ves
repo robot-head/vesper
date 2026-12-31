@@ -3366,16 +3366,94 @@ impl Body {
         let var = at32(in self.locals.as_slice(), local);
         for k in 0..self.drops.len() {
             let slot = at64(in self.drops.as_slice(), k);
-            held.push(
-                if slot >= REGION_DROP_BASE {
-                    // A region's entry is its record variable.
-                    let var = Var { id: wrapping_u32(slot -% REGION_DROP_BASE) };
-                    widen_u64(use_var(inout b, var).id)
-                } else if self.unbound.try_get(slot).unwrap_or(0) == 0 {
-                    widen_u64(self.drop_value(inout b, slot).id)
-                } else {
-                    NO_LOCAL
-                }
+            if slot < REGION_DROP_BASE && at32(in self.fn_locals.as_slice(), slot) == var {
+                return slot;
+            }
+        }
+        NO_LOCAL
+    }
+
+    // Whether the struct slot at `at` is a sequence's: a tree headed by
+    // `NODE_SEQ`, over the handle itself with no storage of its own.
+    fn field_slot_is_seq(in self, at: u64) -> bool {
+        let start = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE);
+        let tag = at64(in self.field_trees.as_slice(), start);
+        tag == NODE_SEQ || tag == NODE_TILED
+    }
+
+    // Only a slot with its own storage copies a binding. The function's
+    // owned parameters and sequence handles take the incoming value directly.
+    fn binding_storage(in self, dropped: u64) -> u64 {
+        if dropped == NO_LOCAL {
+            return NO_LOCAL;
+        }
+        let at = self.field_slot(dropped);
+        if at == NO_LOCAL
+            || at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) == OWNED_SLOT_SIZE
+            || self.field_slot_is_seq(at)
+        {
+            return NO_LOCAL;
+        }
+        at
+    }
+
+    // Whether the struct slot at `at` is a string's: a tree of the one
+    // `NODE_STR` word.
+    fn field_slot_is_string(in self, at: u64) -> bool {
+        let start = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE);
+        at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE_LEN) == STRING_SLOT_TREE_WORDS
+            && at64(in self.field_trees.as_slice(), start) == NODE_STR
+    }
+
+    // `seq_drop_free` of sequence slot `local`: unless it is empty (0),
+    // `emit_drop_glue` of its handle, which tests it again and calls
+    // `vesper_seq_free`.
+    fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) {
+        let value = self.drop_value(inout b, local);
+        self.drop_free_value(inout b, inout m, local, value);
+    }
+
+    // What `drop_free` tests and frees for slot `local`, read here.
+    fn drop_value(inout self, inout b.{raw}: Builder, local: u64) -> Value {
+        let at = self.field_slot(local);
+        // A string slot frees its own storage and never reads the slot's
+        // variable: an unused `use_var` shifts value numbers. The storage is
+        // always there (`seq_drop_free`'s `SeqDrop::Str`). A `sink`
+        // parameter's slot has no storage of its own (`OWNED_SLOT_SIZE`):
+        // its variable is the header's pointer, read like an owned
+        // aggregate parameter's.
+        if at != NO_LOCAL
+            && self.field_slot_is_string(at)
+            && at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) != OWNED_SLOT_SIZE
+        {
+            return Value {
+                id: wrapping_u32(at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_STORAGE)),
+            };
+        }
+        self.slot_value(inout b, local)
+    }
+
+    // `drop_free` of slot `local`, whose `drop_value` is `value`.
+    fn drop_free_value(inout self, inout b: Builder, inout m: Module, local: u64, value: Value) {
+        self.ensure_runtime(inout m);
+        let at = self.field_slot(local);
+        if at != NO_LOCAL {
+            // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
+            // is empty (0).
+            let start = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE);
+            let len = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE_LEN);
+            let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
+            let free = create_block(inout b);
+            let done = create_block(inout b);
+            ins_brif0(inout b, present, free, done);
+            switch_to_block(inout b, free);
+            let mut pos: u64 = 0;
+            emit_drop_tree_words(
+                in self.field_trees[start..(start +% len)],
+                inout pos,
+                inout b,
+                inout m,
+                value,
             );
             let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
             ins_jump(inout b, done, in no_args.as_slice());
@@ -4243,7 +4321,11 @@ impl Body {
         for k in from..self.drops.len() {
             let slot = at64(in self.drops.as_slice(), k);
             held.push(
-                if self.unbound.try_get(slot).unwrap_or(0) == 0 {
+                if slot >= REGION_DROP_BASE {
+                    // A region's entry is its record variable.
+                    let var = Var { id: wrapping_u32(slot -% REGION_DROP_BASE) };
+                    widen_u64(use_var(inout b, var).id)
+                } else if self.unbound.try_get(slot).unwrap_or(0) == 0 {
                     widen_u64(self.drop_value(inout b, slot).id)
                 } else {
                     NO_LOCAL
