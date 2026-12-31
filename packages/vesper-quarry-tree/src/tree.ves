@@ -95,12 +95,6 @@ fn count_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
     Result::Ok(count(in b))
 }
 
-fn kind_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
-    let off = p.map.find(id)?;
-    let b = p.frames[off..off +% PAGE_SIZE];
-    Result::Ok(kind(in b))
-}
-
 fn level_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
     let off = p.map.find(id)?;
     let b = p.frames[off..off +% PAGE_SIZE];
@@ -1035,7 +1029,7 @@ pub fn tree_check[M: PageMap](
         links: ChunkSeq::new[u64](),
     };
     let min = Key { rowid: 0, inv_ts: 0 };
-    let _ = check_at(in p, inout st, in tags, root, min, false, min, 0)?;
+    let _ = check_at(in p, inout st, in tags, root, min, false, min, Option::None, 0)?;
     let nlinks = st.links.len() / LINK_PAIR;
     for i in 1..nlinks {
         let prev_next = word(st.links.as_slice(), ((i -% 1) *% LINK_PAIR) +% 1);
@@ -1064,6 +1058,7 @@ fn check_at[M: PageMap](
     lo: Key,
     has_hi: bool,
     hi: Key,
+    expect: Option[u64],
     depth: u64,
 ) -> Result[bool, TreeError] {
     if tree_depth_exceeded(depth) {
@@ -1071,11 +1066,23 @@ fn check_at[M: PageMap](
     }
     // The pager vouches for the page before it is marked, so the bitmap only
     // grows to ids that exist and a corrupt child pointer cannot size it.
-    let k = kind_of(in p, id)?;
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
+    let k = kind(in b);
+    let lvl = level(in b);
     if !mark_seen(inout st.seen, id) {
         return Result::Err(tree_corrupt(Why::CycleOrDeep));
     }
+    if let Option::Some(promised) = expect {
+        if promised != lvl {
+            return Result::Err(tree_corrupt(Why::ChildLevel));
+        }
+    }
     if k == KIND_INTERNAL {
+        if lvl == 0 {
+            return Result::Err(tree_corrupt(Why::ChildLevel));
+        }
+        let child_expect = Option::Some(lvl -% 1);
         st.internal = st.internal +% 1;
         let parts = parts_of(in p, id)?;
         for i in 0..parts.children.len() {
@@ -1097,7 +1104,17 @@ fn check_at[M: PageMap](
                     return Result::Err(tree_corrupt(Why::SeparatorRange));
                 }
             }
-            let _ = check_at(in p, inout st, in tags, c, clo, has_chi, chi, depth +% 1)?;
+            let _ = check_at(
+                in p,
+                inout st,
+                in tags,
+                c,
+                clo,
+                has_chi,
+                chi,
+                child_expect,
+                depth +% 1,
+            )?;
         }
         return Result::Ok(true);
     }
