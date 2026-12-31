@@ -35,6 +35,10 @@ const CODEC_WORDS: usize = 256;
 const WORD_BYTES: usize = 8;
 const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
+const INTERN_FOLD_SHIFT: u32 = 32;
+const INTERN_MIX_MULTIPLIER: u64 = 13_787_848_793_156_543_929;
+const INTERN_MIX_SHIFT: u32 = 29;
+const INTERN_MIN_SLOTS: usize = 16;
 
 const HASH_BUF_BYTES: usize = 4096;
 const BLAKE3_PASSES: usize = 8;
@@ -342,8 +346,8 @@ fn intern_hash_bytes(b: &[u8]) -> u64 {
     for &x in rem {
         h = (h ^ u64::from(x)).wrapping_mul(FNV1A64_PRIME);
     }
-    let a = (h ^ (h >> 32)).wrapping_mul(13_787_848_793_156_543_929);
-    a ^ (a >> 29)
+    let a = (h ^ (h >> INTERN_FOLD_SHIFT)).wrapping_mul(INTERN_MIX_MULTIPLIER);
+    a ^ (a >> INTERN_MIX_SHIFT)
 }
 
 struct ArenaInterner {
@@ -356,7 +360,7 @@ struct ArenaInterner {
 
 impl ArenaInterner {
     fn with_capacity(cap: usize) -> Self {
-        let slot_cap = (cap * 2).next_power_of_two().max(16);
+        let slot_cap = (cap * 2).next_power_of_two().max(INTERN_MIN_SLOTS);
         let mut starts = Vec::with_capacity(cap + 1);
         starts.push(0);
         Self {
