@@ -1,7 +1,8 @@
 // An XDP program that reads kernel structs through `@btf_core` views: it
 // drops a packet handled in the context of a task whose parent leads no
-// thread group. The loader replaces each field's offset with the one the
-// running kernel has.
+// thread group, or of a thread that resets its scheduling policy on fork.
+// The loader gives each field the offset, size, signedness and bit position
+// the running kernel has.
 
 copy enum XdpAction {
     Aborted,
@@ -28,6 +29,10 @@ struct Task {
     pid: u32,
     tgid: u32,
     real_parent: u64,
+    // The kernel's `int`, -1 in a thread.
+    exit_signal: i64,
+    // A one-bit field of the kernel's.
+    sched_reset_on_fork: u32,
 }
 
 fn leads_group(address: u64) -> bool {
@@ -41,7 +46,9 @@ fn leads_group(address: u64) -> bool {
 fn pass_leaders(in pkt: XdpPacketCtx) -> XdpAction eff [Bpf] {
     match Task::view_kernel(Bpf::get_current_task()) {
         Option::Some(task) => {
-            if task.thread_info.flags == 0 || leads_group(task.real_parent) {
+            if task.exit_signal < 0 && task.sched_reset_on_fork == 1 {
+                XdpAction::Drop
+            } else if task.thread_info.flags == 0 || leads_group(task.real_parent) {
                 XdpAction::Pass
             } else {
                 XdpAction::Drop

@@ -38,6 +38,7 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{Adt, Variant, World, set_by_symbol};
+use @vesper/ebpf::core::CoreReloc;
 use @vesper/ebpf::helpers::{Helper, allowed};
 use @vesper/ebpf::insn::{AluOp, Endian, JmpOp, Operand, Size};
 use @vesper/ebpf::program::{ProgramType, RINGBUF_MIN_SIZE, xdp_section};
@@ -4770,7 +4771,7 @@ fn kernel_field_read(
         st_imm(inout backend, dest, 0);
         backend.asm.mov_reg(R1, backend.base);
         backend.asm.add_i(R1, widen_i32(slot_off(dest)));
-        backend.asm.relocate_field_size(root.name, in members);
+        backend.asm.relocate_value(root.name, in members, CoreReloc::FieldByteSize);
         backend.asm.mov_i(R2, wrapping_i32(wrapping_i64(field.width)));
     }
     ld_slot(inout backend, R3, root_slot);
@@ -4780,8 +4781,49 @@ fn kernel_field_read(
         st(inout backend, dest, R3);
     } else {
         backend.asm.call(Helper::ProbeReadKernel);
+        if field.kind != XWireKind::XFieldPointer {
+            extend_kernel_field(inout backend, root.name, in members, field, dest);
+        }
     }
     true
+}
+
+// Turns the bytes read into `dest` into the value of the declared `field`.
+// The running kernel's field may be narrower or wider than the declaration,
+// signed, or a bitfield inside those bytes, so the loader patches in its
+// signedness and the shifts that isolate it (libbpf's
+// `BPF_CORE_READ_BITFIELD_PROBED`).
+fn extend_kernel_field(
+    inout backend.{asm.core_path, asm.cores, asm.fixes, asm.labels, asm.slots, base}: G,
+    root: u32,
+    in members: ChunkSeq[u32],
+    field: XWireField,
+    dest: u32,
+) {
+    let signed = field.kind == XWireKind::XFieldSigned;
+    // The bits of the slot above the declared field.
+    let above = wrapping_i32(wrapping_i64((DOUBLE_WIDTH -% field.width) *% BITS_PER_BYTE));
+    let unsigned_shift = backend.asm.label();
+    let done = backend.asm.label();
+    ld_slot(inout backend, R1, dest);
+    backend.asm.relocate_value(root, in members, CoreReloc::FieldSigned);
+    backend.asm.mov_i(R2, if signed { 1 } else { 0 });
+    backend.asm.relocate_value(root, in members, CoreReloc::FieldLshiftU64);
+    backend.asm.alu64(AluOp::Lsh, R1, Operand::Imm(above));
+    backend.asm.jmp_i(JmpOp::Eq, R2, 0, unsigned_shift);
+    backend.asm.relocate_value(root, in members, CoreReloc::FieldRshiftU64);
+    backend.asm.alu64(AluOp::Arsh, R1, Operand::Imm(above));
+    backend.asm.ja(done);
+    let _first = backend.asm.bind(unsigned_shift);
+    backend.asm.relocate_value(root, in members, CoreReloc::FieldRshiftU64);
+    backend.asm.alu64(AluOp::Rsh, R1, Operand::Imm(above));
+    let _second = backend.asm.bind(done);
+    // A wider kernel value is cut to the declared width.
+    if above != 0 && !signed {
+        backend.asm.alu64(AluOp::Lsh, R1, Operand::Imm(above));
+        backend.asm.alu64(AluOp::Rsh, R1, Operand::Imm(above));
+    }
+    st(inout backend, dest, R1);
 }
 
 // The field `name` of wire struct `of`.
