@@ -362,7 +362,7 @@ use self::source_contracts::{
     verify_contracts,
     verify_whole_module,
 };
-use self::source_proof::nonzero_reserved_ok;
+use self::source_proof::{nonzero_reserved_ok, refines_only_signatures};
 use self::type_alias::{
     ALIAS_ERROR_CODE,
     ALIAS_RELATED,
@@ -6774,14 +6774,39 @@ fn checked_ghost_projection(in source: Str, in a: Ast, inout detail: ChunkSeq[u8
         }
         return false;
     }
-    // The proof projection sees the types and signatures the contracts leave,
-    // as `checked_modal` does. A contract the verifier cannot prove stays, and
-    // the check below refuses it.
-    let projected = match erased_contracts(in a) {
-        ErasedContracts::ContractsErased(erased) => project(in erased, source.len(), false),
-        ErasedContracts::NoContracts | ErasedContracts::ContractsRefused =>
-            project(in a, source.len(), false),
-    };
+    let mut refusal = ChunkSeq::new[u8]();
+    let projected = project(in a, source.len(), false);
+    if checked_proof(in source, in a, sink projected, inout d, inout refusal) {
+        return true;
+    }
+    // A predicate on a signature is the verifier's to prove, so a module it
+    // proves whole is read at the types the predicates leave. Ghost code can
+    // owe a predicate on a field or a local that the verifier does not read.
+    if refines_only_signatures(in a) {
+        if let ErasedContracts::ContractsErased(erased) = erased_contracts(in a) {
+            let mut again = diags_new();
+            let mut retried = ChunkSeq::new[u8]();
+            let projected = project(in erased, source.len(), false);
+            if !check_modal(in a, inout gate, inout again.proof_ops)
+                && checked_proof(in source, in a, sink projected, inout again, inout retried)
+            {
+                return true;
+            }
+        }
+    }
+    detail.extend(in refusal.as_slice());
+    false
+}
+
+// Checks one proof projection of the module `a`, and says why where it is
+// refused.
+fn checked_proof(
+    in source: Str,
+    in a: Ast,
+    sink projected: Ast,
+    inout d: Diags,
+    inout detail: ChunkSeq[u8],
+) -> bool {
     // As the ordinary check does (`checked_gated`), type storage bound without
     // a value through the destination rewrite, and then a `~>` update as the
     // storage it starts from. A module the rewrite declines is typed as it is.
@@ -11677,6 +11702,12 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         // Stage 2 typer (`view_push_shells`), so with nothing found, decline
         // for that to answer.
         if pushed && d.rows.is_empty() {
+            let mut why = ChunkSeq::new[u8]();
+            why.extend(in "dbg reason=".as_bytes());
+            why.extend(in reason.as_slice());
+            if !d.world_pending.is_empty() { why.extend(in " pending=".as_bytes()); why.extend(in d.world_pending.as_slice()); }
+            if d.unported { why.extend(in " unported".as_bytes()); }
+            if d.unhandled { why.extend(in " unhandled".as_bytes()); }
             let read = (reason.is_empty() || is_clean_decline(in reason.as_slice()))
                 && d.world_pending.is_empty()
                 && !d.unported
@@ -11684,6 +11715,9 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
             d.world_pending.clear();
             d.unported = false;
             d.unhandled = false;
+            if !read {
+                return why;
+            }
             return reason_text(
                 in if read {
                     REASON_PUSH_GENERATOR

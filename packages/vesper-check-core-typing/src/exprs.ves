@@ -1230,6 +1230,9 @@ pub struct Ck {
     lt_uses: ChunkSeq[u32],
     lt_hints: ChunkSeq[u32],
     lt_probe: bool,
+    // In a probe run, the continuations that take an open handler state:
+    // where the clause binds one, and the clause's state pattern.
+    lt_resumes: ChunkSeq[u32],
     loops: ChunkSeq[LoopF],
     loop_values: ChunkSeq[u32],
     // Types the checker records at spans that are not expressions (a
@@ -1484,6 +1487,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         lt_uses: copy_seq[u32](in ck.lt_uses),
         lt_hints: copy_seq[u32](in ck.lt_hints),
         lt_probe: ck.lt_probe,
+        lt_resumes: copy_seq[u32](in ck.lt_resumes),
         loops: loop_f_rows_clone(in ck.loops.as_slice()),
         loop_values: copy_seq[u32](in ck.loop_values),
         extra_rows: copy_seq[u64](in ck.extra_rows),
@@ -1987,6 +1991,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         lt_uses: ChunkSeq::new[u32](),
         lt_hints: ChunkSeq::new[u32](),
         lt_probe: false,
+        lt_resumes: ChunkSeq::new[u32](),
         loops: ChunkSeq::new[LoopF](),
         loop_values: ChunkSeq::new[u32](),
         extra_rows: ChunkSeq::new[u64](),
@@ -3407,7 +3412,7 @@ fn boxed_object(in ck: Ck, ty: u32) -> u32 {
 
 // `dyn_trait::is_dyn_generic` of an argumentless named type: a `dyn`
 // parameter's hidden type parameter.
-fn is_dyn_generic(in ck: Ck, ty: u32) -> bool {
+pub fn is_dyn_generic(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
     if node.kind != TyKind::Named || node.n != 0 {
         return false;
@@ -6409,6 +6414,65 @@ fn literal_assignment(
     ck.lt_uses.push(value);
     ck.lt_uses.push(pat);
     ck.ctx.types.infer
+}
+
+// In a probe run, the state that call `ex` of a handler continuation `node`
+// hands on is a use of the clause's open state binding. True when it is one,
+// so that the call types the argument from its own operands.
+fn open_state_argument(inout ck: Ck, ex: Ex, node: TypeNode) -> bool {
+    if !ck.lt_probe
+        || ck.lt_resumes.is_empty()
+        || node.name != HANDLER_CONTINUATION
+        || ex.n != node.n
+        || ex.n == 0
+        || ck.ex_kind(ex.x) != E_NAME
+    {
+        return false;
+    }
+    let bound = lookup(in ck, ck.ex(ex.x).x);
+    if bound == NONE32 {
+        return false;
+    }
+    let site = n32(binding(in ck, bound).site);
+    for i in 0..ck.lt_resumes.len() / LT_PAIR {
+        let at = i *% LT_PAIR;
+        if u32_at(in ck.lt_resumes, at) == site {
+            let value = ck.arg(add(w(ex.a), w(ex.n) -% 1)).expr;
+            let pat = u32_at(in ck.lt_resumes, add(at, 1));
+            open_state_uses(inout ck, value, pat);
+            return true;
+        }
+    }
+    false
+}
+
+// `value`, or the parts of the tuple it builds, as uses of the open bindings
+// of the state pattern `pat`.
+fn open_state_uses(inout ck: Ck, value: u32, pat: u32) {
+    if is_open(in ck, pat) {
+        ck.lt_uses.push(value);
+        ck.lt_uses.push(pat);
+        return;
+    }
+    let row = ck.pats.pat(pat);
+    let ex = ck.ex(value);
+    if row.kind != P_TUPLE || ex.kind != E_TUPLE || row.kid_count != ex.n {
+        return;
+    }
+    for i in 0..w(ex.n) {
+        let part = u32_at(in ck.kids, add(w(ex.a), i));
+        let kid = ck.pats.kid(add(w(row.kid_start), i));
+        open_state_uses(inout ck, part, kid);
+    }
+}
+
+// Notes that the continuation bound at `site` takes the state that `pat`
+// binds.
+pub fn resumes_open_state(inout ck.{lt_resumes, lt_probe}: Ck, site: u64, pat: u32) {
+    if ck.lt_probe {
+        ck.lt_resumes.push(n32(site));
+        ck.lt_resumes.push(pat);
+    }
 }
 
 // `Checker::literal_unconstrained`: a use at `e` accepts any kind (a
@@ -11495,12 +11559,18 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return hole;
     }
     let param_start = ck.params.len();
+    let open_state = open_state_argument(inout ck, ex, node);
     for i in 0..w(node.n) {
         let at = add(w(node.a), i);
+        let ty = if open_state && inc(i) == w(node.n) {
+            hole
+        } else {
+            item(in ck.ctx.types, at)
+        };
         ck.params.push(ParamSig {
             pass: ck.ctx.types.param_pass(t, i),
             name: 0,
-            ty: item(in ck.ctx.types, at),
+            ty,
             projections: 0,
             start: ex.start,
             end: ex.end,
@@ -14764,6 +14834,7 @@ fn run_body_once(
     ck.free_literal = false;
     ck.lt_open.truncate(0);
     ck.lt_uses.truncate(0);
+    ck.lt_resumes.truncate(0);
     ck.lt_hints.truncate(0);
     ck.lt_hints.extend(in hints.as_slice());
     ck.lt_probe = probe;
