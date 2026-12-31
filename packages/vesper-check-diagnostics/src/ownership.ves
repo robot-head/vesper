@@ -95,6 +95,7 @@ use self::projections::{
     field_chain,
     field_parents,
     field_root,
+    method_argument_projection,
     name_uses,
     overlaps,
     path_count,
@@ -3474,10 +3475,12 @@ fn disjoint_nested_call(
     i: u64,
     j: u64,
 ) -> bool {
-    if argument_projection(in ck, in proj, call_id, i) == NONE64 {
+    let call = ck.ex(call_id);
+    if argument_projection(in ck, in proj, call_id, i) == NONE64
+        && !lends_a_projection(in ck, in proj, arg_at(in ck, widen_u64(call.a) +% j).expr)
+    {
         return false;
     }
-    let call = ck.ex(call_id);
     for k in 0..widen_u64(call.n) {
         if k == i || k == j {
             continue;
@@ -3501,6 +3504,24 @@ fn disjoint_nested_call(
 
 // Whether the call `inner_id` lends of `root` only places argument `i` of the
 // call `call_id` does not cover, or only reads it, and its result keeps no view.
+// Whether `id` calls a declared function that takes one of its arguments by
+// declared paths.
+fn lends_a_projection(in ck: Ck, in proj: Projections, id: u32) -> bool {
+    if widen_u64(id) >= ck.exs.len() {
+        return false;
+    }
+    let call = ck.ex(id);
+    if call.kind != E_CALL {
+        return false;
+    }
+    for k in 0..widen_u64(call.n) {
+        if argument_projection(in ck, in proj, id, k) != NONE64 {
+            return true;
+        }
+    }
+    false
+}
+
 fn lends_apart(
     inout ck: Ck,
     in uses: NameUses,
@@ -4167,28 +4188,53 @@ fn disjoint_projected_arg(
     call: u32,
     i: u64,
 ) -> bool {
-    if arg.kind != E_NAME || arg.y != 0 {
+    if (arg.kind != E_NAME || arg.y != 0) && arg.kind != E_FIELD {
         return false;
     }
-    let pi = argument_projection(in ck, in proj, call, i);
+    let mut pi = argument_projection(in ck, in proj, call, i);
     if pi == NONE64 {
-        return false;
+        pi = method_argument_projection(in ck, in proj, call, i);
     }
-    let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
-    let root = field_chain(in ck, receiver_id, inout path);
-    let mut disjoint = root != NONE32
-        && !path.is_empty()
-        && ck.ex(root).x == arg.x
-        && ex_site(in ck, root) == ex_site(in ck, arg_id);
-    if disjoint {
+    pi != NONE64 && projection_misses(inout ck, in proj, pi, receiver_id, arg_id)
+}
+
+// Whether every path of the projection `pi`, taken from the place `lent_id`
+// (the binding the reserved receiver `receiver_id` is a field of, or a field
+// on the way to it), misses the receiver's field.
+fn projection_misses(
+    inout ck: Ck,
+    in proj: Projections,
+    pi: u64,
+    receiver_id: u32,
+    lent_id: u32,
+) -> bool {
+    let mut held: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    let mut lent: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    let held_root = field_chain(in ck, receiver_id, inout held);
+    let lent_root = field_chain(in ck, lent_id, inout lent);
+    let mut misses = held_root != NONE32
+        && lent_root != NONE32
+        && lent.len() < held.len()
+        && ck.ex(held_root).x == ck.ex(lent_root).x
+        && ex_site(in ck, held_root) == ex_site(in ck, lent_root);
+    if misses {
+        let mut rest: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        for k in 0..held.len() {
+            if k >= lent.len() {
+                rest.push(u32_at(in held, k));
+            } else if u32_at(in held, k) != u32_at(in lent, k) {
+                misses = false;
+            }
+        }
         for k in 0..path_count(in proj, pi) {
-            if overlaps(in declared_path(in proj, pi, k), in path) {
-                disjoint = false;
+            if overlaps(in declared_path(in proj, pi, k), in rest) {
+                misses = false;
             }
         }
     }
-    return_vector[u32](inout ck.work.ids, sink path);
-    disjoint
+    return_vector[u32](inout ck.work.ids, sink held);
+    return_vector[u32](inout ck.work.ids, sink lent);
+    misses
 }
 
 // Whether `arg` is an interval of something other than `root`
@@ -4346,6 +4392,14 @@ fn disjoint_method_arg(
         }
         current_id = callee.x;
         current = ck.ex(callee.x);
+        // The first method of the chain lends only the fields its `self`
+        // projection declares.
+        if current.kind != E_CALL {
+            let pi = receiver_projection(in ck, in proj, ex_type(in ck, current_id), callee.y);
+            if pi != NONE64 && projection_misses(inout ck, in proj, pi, receiver_id, current_id) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -4589,6 +4643,15 @@ fn call_conflicts(
                                 arg.expr,
                             )
                             && !disjoint_literal_arg(inout ck, in uses, in proj, callee, root, a)
+                            && !disjoint_projected_arg(
+                                inout ck,
+                                in proj,
+                                callee.x,
+                                a,
+                                arg.expr,
+                                e,
+                                i,
+                            )
                             && !disjoint_uses_arg(inout ck, in uses, callee.x, arg.expr)
                             && !disjoint_projected_receiver(
                                 inout ck,
