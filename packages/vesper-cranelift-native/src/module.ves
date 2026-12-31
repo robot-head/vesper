@@ -50,7 +50,11 @@ use @vesper/native-backend::elf::{
     write_riscv64_elf,
     write_riscv64gc_linux_elf,
 };
-use @vesper/native-backend::macho::MACHO_SECTION_EH_FRAME;
+use @vesper/native-backend::macho::{
+    MACHO_SECTION_EH_FRAME,
+    MACOS_ARM_MIN_VERSION,
+    MACOS_X86_MIN_VERSION,
+};
 use self::bare::{BareTarget, Failure, bare_code};
 use self::builder::{Builder, new_builder};
 use self::codes::{RelocKind as K, RelocLibcall as L, RelocTarget as T};
@@ -287,6 +291,7 @@ const MACHO_HEADER_WORDS: u64 = 6;
 const MACHO_SECTIONS_AT: u64 = 1;
 const MACHO_SYMBOLS_AT: u64 = 2;
 const MACHO_RELOCS_AT: u64 = 3;
+const MACHO_MINOS_AT: u64 = 4;
 const MACHO_FLAGS_AT: u64 = 5;
 
 // Per-signature chains permit interleaved declarations. Importing a
@@ -2735,6 +2740,13 @@ impl Module {
         words[? MACHO_SECTIONS_AT] = kept;
         words[? MACHO_SYMBOLS_AT] = position;
         words[? MACHO_RELOCS_AT] = (words.len() -% relocations_at) / MACHO_RELOC_WORDS;
+        // Without a minimum version the object has no platform load command,
+        // and `ld` warns on every link.
+        words[? MACHO_MINOS_AT] = if self.aarch64 {
+            MACOS_ARM_MIN_VERSION
+        } else {
+            MACOS_X86_MIN_VERSION
+        };
         words[? MACHO_FLAGS_AT] = MACHO_SUBSECTIONS_VIA_SYMBOLS;
 
         // The text section moves in whole; the rest append after one
@@ -3793,9 +3805,40 @@ test {
         wrapping_shr_u64(head, CPU_TYPE_SHIFT)
     }
 
+    const MACHO_HEADER_BYTES: u64 = 32;
+    const MACHO_COMMAND_COUNT_AT: u64 = 16;
+    const LC_BUILD_VERSION: u64 = 50;
+    // Where a build version command holds its platform and minimum version.
+    const BUILD_PLATFORM_AT: u64 = 8;
+    const COMMAND_SIZE_SHIFT: u32 = 32;
+    const PLATFORM_MACOS: u64 = 1;
+    const BUILD_MINOS_SHIFT: u32 = 32;
+
+    // The platform, and above it the minimum version, of the object's build
+    // version command. 0 when it has none.
+    fn macho_build_version(in object: ChunkSeq[u8]) -> u64 {
+        let bytes = object.as_slice();
+        let commands = bytes.try_read_u64_le(MACHO_COMMAND_COUNT_AT).unwrap_or(0) & LOW_32;
+        let mut at = MACHO_HEADER_BYTES;
+        for _ in 0..commands {
+            // A command starts with its kind and, above it, its size.
+            let head = bytes.try_read_u64_le(at).unwrap_or(0);
+            if head & LOW_32 == LC_BUILD_VERSION {
+                return bytes.try_read_u64_le(at +% BUILD_PLATFORM_AT).unwrap_or(0);
+            }
+            at = at +% wrapping_shr_u64(head, COMMAND_SIZE_SHIFT);
+        }
+        0
+    }
+
+    fn macos_at_least(minos: u64) -> u64 {
+        PLATFORM_MACOS | wrapping_shl_u64(minos, BUILD_MINOS_SHIFT)
+    }
+
     fn test_x86_64_object_is_a_macho_with_underscored_symbols() -> bool {
         let object = object_in(TARGET_X86 | TARGET_HARDWARE_FAULTS, FORMAT_MACHO);
         macho_cpu(in object) == CPU_X86_64
+            && macho_build_version(in object) == macos_at_least(MACOS_X86_MIN_VERSION)
             && contains(in object.as_slice(), in "_answer".as_bytes())
             && contains(in object.as_slice(), in "_caller".as_bytes())
             && contains(in object.as_slice(), in "_table".as_bytes())
@@ -3805,6 +3848,7 @@ test {
     fn test_aarch64_object_is_a_macho_with_underscored_symbols() -> bool {
         let object = object_in(TARGET_AARCH64 | TARGET_HARDWARE_FAULTS, FORMAT_MACHO);
         macho_cpu(in object) == CPU_ARM64
+            && macho_build_version(in object) == macos_at_least(MACOS_ARM_MIN_VERSION)
             && contains(in object.as_slice(), in "_answer".as_bytes())
             && contains(in object.as_slice(), in "_caller".as_bytes())
     }
