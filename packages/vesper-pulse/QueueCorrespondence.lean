@@ -1944,7 +1944,7 @@ def parseReturn (bodies : List (List String)) : Option ReturnPath := do
     "#16" :: "x0" :: "<-" :: "mov.u64" :: "sp" :: "x1" :: "<-" :: "ldr.u64" :: "[x19" :: "+" ::
     "Context.scheduler_sp]" :: "x2" :: "<-" :: "mov.u64" :: "#0" :: ">>" :: "caller_saved" ::
     "<-" :: "bl" :: "swap_stacks" :: "@returned:" :: "!!" :: "--" :: "brk" :: "#0" :: [] := arm | none
-  let "inout" :: "fibers.{idle," :: "records}:" :: "Fibers," :: "record:" :: "Record," ::
+  let "inout" :: "fibers.{idle," :: "records," :: "cache_sizes}:" :: "Fibers," :: "record:" :: "Record," ::
     "kind:" :: "u64," :: "value:" :: "u64," ::
     "identity:" :: "u64," :: ")" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," :: "Ffi[Switch]]" ::
     "{" :: "let" :: "ctx" :: "=" :: "record.ctx;" :: "write_word(ctx" :: "+%" :: "AT_RESUME," ::

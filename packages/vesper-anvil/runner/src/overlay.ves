@@ -17,12 +17,16 @@ const DEV_DEPS: Str = "dev-dependencies";
 const FEATURES: Str = "features";
 const OPTIONAL: Str = "optional";
 const EFFECTS: Str = "effects";
+// The heads `forbid_unsafe_ffi` refuses; a head ends before its first `[`.
+const FFI_HEAD: Str = "Ffi";
+const UNSAFE_FFI_HEAD: Str = "UnsafeFfi";
 
 enum TextByte: _ {
     Space = 32,
     Quote = 34,
     Slash = 47,
     Colon = 58,
+    LeftBracket = 91,
     Backslash = 92,
     Delete = 127,
 }
@@ -217,6 +221,45 @@ pub fn check_suite_ceiling(
     }
 }
 
+// A test may call foreign code only when its ceiling lists it, so the
+// consumer package forbids unsafe FFI unless one of the entries is foreign.
+fn foreign_entry(in doc: Doc, list: u32) -> bool {
+    let Option::Some(items) = doc.array_values(list) else {
+        return false;
+    };
+    for item in items.as_slice() {
+        if let Option::Some(value) = doc.string_bytes(item) {
+            let mut head = ChunkSeq::new[u8]();
+            for byte in value.as_slice() {
+                if byte == TextByte::LeftBracket {
+                    break;
+                }
+                head.push(byte);
+            }
+            if same(in head.as_slice(), in FFI_HEAD)
+                || same(in head.as_slice(), in UNSAFE_FFI_HEAD)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn write_ceiling(inout r#out: ChunkSeq[u8], in doc: Doc, list: u32) -> bool {
+    put(inout r#out, in "\nforbid_unsafe_ffi = ");
+    put(
+        inout r#out,
+        in if foreign_entry(in doc, list) {
+            "false"
+        } else {
+            "true"
+        },
+    );
+    put(inout r#out, in "\ncapability_ceiling = ");
+    write_string_array(inout r#out, in doc, list)
+}
+
 fn ceiling(
     inout r#out: ChunkSeq[u8],
     in production: Doc,
@@ -224,7 +267,6 @@ fn ceiling(
     in config: Doc,
     root: u32,
 ) -> bool {
-    put(inout r#out, in "capability_ceiling = ");
     match config.field(root, in "test-sandbox") {
         Option::Some(sandbox) => {
             if !supported_sandbox(in config, sandbox) {
@@ -232,7 +274,7 @@ fn ceiling(
             }
             match config.field(sandbox, in TEST_CEILING) {
                 Option::Some(id) => {
-                    return write_string_array(inout r#out, in config, id);
+                    return write_ceiling(inout r#out, in config, id);
                 },
                 Option::None => {},
             }
@@ -240,9 +282,9 @@ fn ceiling(
         Option::None => {},
     }
     match production.field(package, in PACKAGE_CEILING) {
-        Option::Some(id) => write_string_array(inout r#out, in production, id),
+        Option::Some(id) => write_ceiling(inout r#out, in production, id),
         Option::None => {
-            put(inout r#out, in "[]");
+            put(inout r#out, in "\nforbid_unsafe_ffi = true\ncapability_ceiling = []");
             true
         },
     }
@@ -411,7 +453,6 @@ pub fn consumer_manifest(
     if !write_quoted(inout r#out, in edition.as_slice(), false) {
         return Result::Err(OverlayError::InvalidProductionManifest);
     }
-    put(inout r#out, in "\nforbid_unsafe_ffi = true\n");
     if !ceiling(inout r#out, in prod, package, in config, cfg) {
         return Result::Err(OverlayError::InvalidTestCeiling);
     }
@@ -447,6 +488,33 @@ test {
             Result::Err(OverlayError::InvalidDevelopmentDependency) => true,
             _ => false,
         }
+    }
+
+    fn forbids_ffi(in test_config: Str) -> Option[bool] {
+        match consumer_manifest(in LIBRARY.as_bytes(), in test_config.as_bytes(), false) {
+            Result::Ok(text) => {
+                let doc = parse(in text.as_slice());
+                let Option::Some(root) = doc.root_id() else {
+                    return Option::None;
+                };
+                let Option::Some(package) = doc.field(root, in "package") else {
+                    return Option::None;
+                };
+                let Option::Some(field) = doc.field(package, in "forbid_unsafe_ffi") else {
+                    return Option::None;
+                };
+                doc.boolean(field)
+            },
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    fn test_consumer_forbids_ffi_unless_the_test_ceiling_lists_it() -> bool {
+        let foreign = "[test-sandbox]\ntest_capability_ceiling = ['Alloc', 'Ffi[StdEnv]']\n";
+        let lookalike = "[test-sandbox]\ntest_capability_ceiling = ['FfiLog']\n";
+        forbids_ffi(in foreign) == Option::Some(false)
+            && forbids_ffi(in lookalike) == Option::Some(true)
+            && forbids_ffi(in "") == Option::Some(true)
     }
 
     fn test_unsupported_sandbox_constraint_is_rejected() -> bool {
