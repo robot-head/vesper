@@ -37,25 +37,22 @@ use @vesper/json-doc::json::{
     NUMBER,
     OBJECT,
     STRING,
-    failed,
-    parse,
-    put,
-    put_error,
-    put_string,
-    put_u64,
-};
-use @vesper/json-doc::raw::{
-    NONE,
     entries,
     entry_key,
     entry_value,
+    failed,
     field,
     i64_value,
     is_true,
     item,
     items,
     kind,
+    parse,
+    put,
+    put_error,
     put_str_of,
+    put_string,
+    put_u64,
     root,
     str_is,
     u64_value,
@@ -321,7 +318,7 @@ fn is_blank(in line: Slice[u8]) -> bool {
 // ----------------------------------------------------------- JSON values
 
 // `value.as_str()`: the string's bytes, or None.
-fn string_of(in doc: Doc, node: u64) -> Option[ChunkSeq[u8]] {
+fn string_of(in doc: Doc, node: Option[u64]) -> Option[ChunkSeq[u8]] {
     if kind(in doc, node) != STRING {
         return Option::None;
     }
@@ -329,14 +326,14 @@ fn string_of(in doc: Doc, node: u64) -> Option[ChunkSeq[u8]] {
 }
 
 // Object keys and nodes already checked as STRING always carry text.
-fn string_bytes(in doc: Doc, node: u64) -> ChunkSeq[u8] {
+fn string_bytes(in doc: Doc, node: Option[u64]) -> ChunkSeq[u8] {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_str_of(inout bytes, in doc, node);
     bytes
 }
 
 // Whether the key node `a` orders before `b` (`String`'s order).
-fn key_before(in doc: Doc, a: u64, b: u64) -> bool {
+fn key_before(in doc: Doc, a: Option[u64], b: Option[u64]) -> bool {
     let left = string_bytes(in doc, a);
     let right = string_bytes(in doc, b);
     let shared = if left.len() < right.len() {
@@ -354,15 +351,23 @@ fn key_before(in doc: Doc, a: u64, b: u64) -> bool {
     left.len() < right.len()
 }
 
-fn same_key(in doc: Doc, a: u64, b: u64) -> bool {
+fn same_key(in doc: Doc, a: Option[u64], b: Option[u64]) -> bool {
     !key_before(in doc, a, b) && !key_before(in doc, b, a)
+}
+
+// The node at `i` of a list of nodes, none past its end.
+fn node_at(in nodes: Slice[Option[u64]], i: u64) -> Option[u64] {
+    match nodes.try_get(i) {
+        Option::Some(node) => node,
+        Option::None => Option::None,
+    }
 }
 
 // The members of an object as a `serde_json::Map` holds them: one per key
 // (the last value of a repeated key wins), in key order. Pairs of (key node,
 // value node).
-fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
-    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+fn members(in doc: Doc, object: Option[u64]) -> ChunkSeq[Option[u64]] {
+    let mut sorted: ChunkSeq[Option[u64]] = ChunkSeq::new[Option[u64]]();
     for i in 0..entries(in doc, object) {
         let key = entry_key(in doc, object, i);
         let value = entry_value(in doc, object, i);
@@ -374,7 +379,7 @@ fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
             if at >= count {
                 break;
             }
-            let other = sorted.try_get(at *% PAIR_ITEMS).unwrap_or(NONE);
+            let other = node_at(in sorted.as_slice(), at *% PAIR_ITEMS);
             if same_key(in doc, other, key) {
                 let _ = sorted.try_set((at *% PAIR_ITEMS) +% 1, value);
                 placed = true;
@@ -386,14 +391,14 @@ fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
             at = at +% 1;
         }
         if !placed {
-            let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut next: ChunkSeq[Option[u64]] = ChunkSeq::new[Option[u64]]();
             for j in 0..(at *% PAIR_ITEMS) {
-                next.push(sorted.try_get(j).unwrap_or(NONE));
+                next.push(node_at(in sorted.as_slice(), j));
             }
             next.push(key);
             next.push(value);
             for j in (at *% PAIR_ITEMS)..sorted.len() {
-                next.push(sorted.try_get(j).unwrap_or(NONE));
+                next.push(node_at(in sorted.as_slice(), j));
             }
             sorted = next;
         }
@@ -403,7 +408,7 @@ fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
 
 // `value.to_string()`: the compact JSON of `node`, false for a number this
 // document model cannot print.
-fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
+fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: Option[u64]) -> bool {
     let k = kind(in doc, node);
     if k == BOOL {
         if is_true(in doc, node) {
@@ -451,11 +456,11 @@ fn put_json(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
             if i != 0 {
                 r#out.push(COMMA);
             }
-            let key = pairs.try_get(i *% PAIR_ITEMS).unwrap_or(NONE);
+            let key = node_at(in pairs.as_slice(), i *% PAIR_ITEMS);
             let name = string_bytes(in doc, key);
             put_string(inout r#out, in name.as_slice());
             r#out.push(COLON);
-            let value = pairs.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE);
+            let value = node_at(in pairs.as_slice(), (i *% PAIR_ITEMS) +% 1);
             if !put_json(inout r#out, in doc, value) {
                 return false;
             }
@@ -474,18 +479,18 @@ enum Wire {
     // A value the host can rebuild.
     WireOk,
     // `malformed sim-host value` of this node.
-    WireBad(u64),
+    WireBad(Option[u64]),
     // The tracked-resource error.
     WireTracked,
 }
 
 // Whether `node` is an `i64` (`value.as_i64()`).
-fn int_slot(in doc: Doc, node: u64) -> bool {
+fn int_slot(in doc: Doc, node: Option[u64]) -> bool {
     i64_value(in doc, node).is_some()
 }
 
 // `value.as_u64()` fitting `limit`.
-fn uint_slot(in doc: Doc, node: u64, limit: u64) -> bool {
+fn uint_slot(in doc: Doc, node: Option[u64], limit: u64) -> bool {
     match u64_value(in doc, node) {
         Option::Some(n) => n <= limit,
         Option::None => false,
@@ -494,19 +499,19 @@ fn uint_slot(in doc: Doc, node: u64, limit: u64) -> bool {
 
 // The `(value, bits)` pair of a `u` or `s` body: whether its width is a
 // `u32` and the body an array of two.
-fn pair_ok(in doc: Doc, body: u64) -> bool {
+fn pair_ok(in doc: Doc, body: Option[u64]) -> bool {
     kind(in doc, body) == ARRAY
         && items(in doc, body) == PAIR_ITEMS
         && uint_slot(in doc, item(in doc, body, PAIR_BITS), U32_MAX)
 }
 
-fn wire_value(in doc: Doc, node: u64) -> Wire {
+fn wire_value(in doc: Doc, node: Option[u64]) -> Wire {
     let pairs = members(in doc, node);
     if kind(in doc, node) != OBJECT || pairs.len() != PAIR_ITEMS {
         return Wire::WireBad(node);
     }
-    let tag = pairs.try_get(0).unwrap_or(NONE);
-    let body = pairs.try_get(1).unwrap_or(NONE);
+    let tag = node_at(in pairs.as_slice(), 0);
+    let body = node_at(in pairs.as_slice(), 1);
     if str_is(in doc, tag, in TAG_INT.as_bytes()) {
         return if int_slot(in doc, body) {
             Wire::WireOk
@@ -577,7 +582,7 @@ fn wire_value(in doc: Doc, node: u64) -> Wire {
         }
         let named = members(in doc, fields);
         for i in 0..named.len() / PAIR_ITEMS {
-            match wire_value(in doc, named.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE)) {
+            match wire_value(in doc, node_at(in named.as_slice(), (i *% PAIR_ITEMS) +% 1)) {
                 Wire::WireOk => {},
                 other => return other,
             }
@@ -663,7 +668,7 @@ fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
 fn load_request(
     inout host.{facts, input_keys, inputs, loaded, source, tests}: SimHost,
     in doc: Doc,
-    body: u64,
+    body: Option[u64],
 ) -> SimStep {
     if host.loaded {
         return error_text(MSG_LOADS_ONE);
@@ -730,10 +735,10 @@ fn load_request(
 // The value a wire node denotes, built in `machine` (`json_value` of
 // the host, after `wire_value` accepted it). None for what the
 // evaluator cannot take: a width or a name the program does not have.
-fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
+fn wire_val(inout machine: M, in doc: Doc, node: Option[u64]) -> Option[Val] {
     let pairs = members(in doc, node);
-    let tag = pairs.try_get(0).unwrap_or(NONE);
-    let body = pairs.try_get(1).unwrap_or(NONE);
+    let tag = node_at(in pairs.as_slice(), 0);
+    let body = node_at(in pairs.as_slice(), 1);
     if str_is(in doc, tag, in TAG_INT.as_bytes()) {
         let n = i64_value(in doc, body)?;
         return Option::Some(int_val(K_I64, widen_i128(n)));
@@ -796,14 +801,14 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
     let named = members(in doc, item(in doc, body, DATA_FIELDS));
     let mut fields = DataFields { names: ChunkSeq::new[u32](), values: ChunkSeq::new[Val]() };
     for i in 0..named.len() / PAIR_ITEMS {
-        let key = string_of(in doc, named.try_get(i *% PAIR_ITEMS).unwrap_or(NONE))?;
+        let key = string_of(in doc, node_at(in named.as_slice(), i *% PAIR_ITEMS))?;
         let sym = name_of(in machine, in key.as_slice());
         if sym == NONE_SYMBOL {
             return Option::None;
         }
         fields.names.push(sym);
         fields.values.push(
-            wire_val(inout machine, in doc, named.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE))?
+            wire_val(inout machine, in doc, node_at(in named.as_slice(), (i *% PAIR_ITEMS) +% 1))?
         );
     }
     make_data(inout machine, named_type, ctor, in fields.names, in fields.values)
@@ -846,13 +851,13 @@ fn entry_effects(
 ) -> bool {
     let facts = parse(in host.facts.as_slice());
     let functions = field(in facts, root(in facts), MEMBER_FUNCTIONS);
-    let mut found = NONE;
+    let mut found: Option[u64] = Option::None;
     for i in 0..entries(in facts, functions) {
         if str_is(in facts, entry_key(in facts, functions, i), in entry) {
             found = entry_value(in facts, functions, i);
         }
     }
-    if found == NONE {
+    if found.is_none() {
         step = error_text(MSG_MISSING_ENTRY);
         return false;
     }
@@ -865,13 +870,13 @@ fn entry_effects(
     let instances = field(in facts, row, MEMBER_INSTANCES);
     for i in 0..items(in facts, instances) {
         let name = field(in facts, item(in facts, instances, i), MEMBER_NAME);
-        let mut decl = NONE;
+        let mut decl: Option[u64] = Option::None;
         for j in 0..entries(in facts, declared) {
             if same_key(in facts, entry_key(in facts, declared, j), name) {
                 decl = entry_value(in facts, declared, j);
             }
         }
-        if decl == NONE {
+        if decl.is_none() {
             step = SimStep::SimDeclined;
             return false;
         }
@@ -932,7 +937,7 @@ fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // `Host::begin`: the members and the arguments are checked, then
 // the machine starts at the entry with the entry's linear effects
 // at the host boundary.
-fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
+fn begin(inout host: SimHost, in doc: Doc, body: Option[u64]) -> SimStep {
     if !host.loaded {
         return error_text(MSG_BEGIN_FIRST);
     }
@@ -1021,7 +1026,7 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
 
 // `Host::write`: a write to an `inout` argument of the machine's pending
 // operation.
-fn write(inout host.{machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
+fn write(inout host.{machines}: SimHost, in doc: Doc, body: Option[u64]) -> SimStep {
     guard let Option::Some(id) = u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) else {
         return error_text(MSG_NO_WRITE_MACHINE);
     };
@@ -1060,7 +1065,7 @@ fn write(inout host.{machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
 }
 
 // `Host::resume`.
-fn resume(inout host.{machines}: SimHost, in doc: Doc, body: u64) -> SimStep {
+fn resume(inout host.{machines}: SimHost, in doc: Doc, body: Option[u64]) -> SimStep {
     guard let Option::Some(id) = u64_value(in doc, field(in doc, body, MEMBER_MACHINE)) else {
         return error_text(MSG_RESUME_MACHINE);
     };
@@ -1088,8 +1093,8 @@ fn handle(inout host: SimHost, in doc: Doc) -> SimStep {
     if kind(in doc, request) != OBJECT || pairs.is_empty() {
         return error_text(MSG_ONE_MEMBER);
     }
-    let name = pairs.try_get(0).unwrap_or(NONE);
-    let body = pairs.try_get(1).unwrap_or(NONE);
+    let name = node_at(in pairs.as_slice(), 0);
+    let body = node_at(in pairs.as_slice(), 1);
     if str_is(in doc, name, in REQUEST_LOAD.as_bytes()) {
         return load_request(inout host, in doc, body);
     }
@@ -1236,7 +1241,7 @@ struct DataFields {
     values: ChunkSeq[Val],
 }
 
-fn request_error(in doc: Doc, node: u64, malformed: bool) -> Option[ChunkSeq[u8]] {
+fn request_error(in doc: Doc, node: Option[u64], malformed: bool) -> Option[ChunkSeq[u8]] {
     let mut message = ChunkSeq::new[u8]();
     if malformed {
         put_text(inout message, MSG_MALFORMED_VALUE);
