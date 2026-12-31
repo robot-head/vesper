@@ -380,6 +380,29 @@ pub fn float_suffix_end(in src: Slice[u8], at: u64) -> u64 {
     }
 }
 
+// Multiply a 128-bit magnitude by its radix and append a digit. The low
+// word is split into 32-bit limbs: each limb product plus carry fits in
+// 36 bits for the supported radices. The high word is checked separately
+// so a magnitude beyond u128::MAX is never truncated.
+pub fn magnitude_step(hi: u64, lo: u64, radix: u64, digit: u64) -> Option[(u64, u64)] {
+    if (radix != 2 && radix != 8 && radix != 10 && radix != 16) || digit >= radix {
+        return Option::None;
+    }
+    let limb_bits: u32 = 32;
+    let limb_mask: u64 = 0xffffffff;
+    let lower = ((lo & limb_mask) *% radix) +% digit;
+    let upper = ((lo >>% limb_bits) *% radix) +% (lower >>% limb_bits);
+    let next_lo = (upper <<% limb_bits) | (lower & limb_mask);
+    let product = match checked_mul_u64(hi, radix) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    match checked_add_u64(product, upper >>% limb_bits) {
+        Option::Some(next_hi) => Option::Some((next_hi, next_lo)),
+        Option::None => Option::None,
+    }
+}
+
 // Radix selected by the byte immediately after an initial zero.
 pub fn integer_radix(prefix: u8) -> u64 {
     let upper_b: u8 = 66;
@@ -485,6 +508,66 @@ pub fn saturating_mul_u64(a: u64, b: u64) -> u64 {
 }
 
 test {
+    // Compare the actual two-word decoder step against independent checked
+    // u128 arithmetic, including carries across both word boundaries.
+    // @case radix_2_0(0, 0, 2, 0)
+    // @case radix_2_1(0, 4294967295, 2, 1)
+    // @case radix_2_2(0, 18446744073709551615, 2, 1)
+    // @case radix_2_3(1, 4294967296, 2, 1)
+    // @case radix_2_4(9223372036854775806, 18446744073709551615, 2, 1)
+    // @case radix_2_5(9223372036854775807, 18446744073709551615, 2, 1)
+    // @case radix_2_6(9223372036854775807, 9223372036854775807, 2, 1)
+    // @case radix_2_7(9223372036854775807, 0, 2, 0)
+    // @case radix_2_8(18446744073709551615, 18446744073709551615, 2, 0)
+    // @case radix_8_0(0, 0, 8, 0)
+    // @case radix_8_1(0, 4294967295, 8, 7)
+    // @case radix_8_2(0, 18446744073709551615, 8, 7)
+    // @case radix_8_3(1, 4294967296, 8, 7)
+    // @case radix_8_4(2305843009213693950, 18446744073709551615, 8, 7)
+    // @case radix_8_5(2305843009213693951, 18446744073709551615, 8, 7)
+    // @case radix_8_6(2305843009213693951, 9223372036854775807, 8, 7)
+    // @case radix_8_7(2305843009213693951, 0, 8, 0)
+    // @case radix_8_8(18446744073709551615, 18446744073709551615, 8, 0)
+    // @case radix_10_0(0, 0, 10, 0)
+    // @case radix_10_1(0, 4294967295, 10, 9)
+    // @case radix_10_2(0, 18446744073709551615, 10, 9)
+    // @case radix_10_3(1, 4294967296, 10, 9)
+    // @case radix_10_4(1844674407370955160, 18446744073709551615, 10, 9)
+    // @case radix_10_5(1844674407370955161, 18446744073709551615, 10, 9)
+    // @case radix_10_6(1844674407370955161, 9223372036854775807, 10, 9)
+    // @case radix_10_7(1844674407370955161, 0, 10, 0)
+    // @case radix_10_8(18446744073709551615, 18446744073709551615, 10, 0)
+    // @case radix_16_0(0, 0, 16, 0)
+    // @case radix_16_1(0, 4294967295, 16, 15)
+    // @case radix_16_2(0, 18446744073709551615, 16, 15)
+    // @case radix_16_3(1, 4294967296, 16, 15)
+    // @case radix_16_4(1152921504606846974, 18446744073709551615, 16, 15)
+    // @case radix_16_5(1152921504606846975, 18446744073709551615, 16, 15)
+    // @case radix_16_6(1152921504606846975, 9223372036854775807, 16, 15)
+    // @case radix_16_7(1152921504606846975, 0, 16, 0)
+    // @case radix_16_8(18446744073709551615, 18446744073709551615, 16, 0)
+    fn test_magnitude_step(hi: u64, lo: u64, radix: u64, digit: u64) -> bool {
+        let initial = (widen_u128(hi) << 64) | widen_u128(lo);
+        let want = match checked_mul_u128(initial, widen_u128(radix)) {
+            Option::Some(product) => checked_add_u128(product, widen_u128(digit)),
+            Option::None => Option::None,
+        };
+        let got = match magnitude_step(hi, lo, radix, digit) {
+            Option::Some((next_hi, next_lo)) =>
+                Option::Some((widen_u128(next_hi) << 64) | widen_u128(next_lo)),
+            Option::None => Option::None,
+        };
+        got == want
+    }
+
+    // @case invalid_radix(3, 1)
+    // @case invalid_digit(2, 2)
+    // @case invalid_hex(16, 16)
+    // @case zero_radix(0, 0)
+    fn test_magnitude_step_invalid(radix: u64, digit: u64) -> bool {
+        magnitude_step(0, 0, radix, digit).is_none()
+    }
+
     // @case zero(0, 0, 0, 1, 0, 0)
     // @case small(2, 9, 11, 3, 9, 2)
     // @case narrow_loses_high_bits(4294967300, 2, 4294967302, 4294967301, 4294967300, 4)
