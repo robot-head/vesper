@@ -158,36 +158,40 @@ fn field_integer(in state: St, name: u32) -> Option[Integer] {
 }
 
 // The outcome of reading the one argument of `ByteArray[N]` or `ZeroPad[N]`.
-// `bytes`: a decimal in `1..=MAX_WIRE_BYTES` is its value; `LENGTH_RANGE` is a
-// decimal outside it; `LENGTH_SHAPE` is any other argument list.
-const LENGTH_SHAPE: u64 = 0;
-const LENGTH_RANGE: u64 = 18446744073709551615;
+enum WireLength {
+    // A decimal in `1..=MAX_WIRE_BYTES`.
+    WireLengthBytes(u64),
+    // A decimal outside that range.
+    WireLengthRange,
+    // Any other argument list.
+    WireLengthShape,
+}
 
-fn length_arg(in state: St, in ast: Ast, ty: u32) -> u64 {
+fn length_arg(in state: St, in ast: Ast, ty: u32) -> WireLength {
     let node = type_at(in ast, ty);
     if list_len(in ast, node.b) != LENGTH_ARGS {
-        return LENGTH_SHAPE;
+        return WireLength::WireLengthShape;
     }
     let arg = type_at(in ast, list_at(in ast, node.b, 0));
     if arg.kind != TYPE_NAMED || list_len(in ast, arg.b) != 0 {
-        return LENGTH_SHAPE;
+        return WireLength::WireLengthShape;
     }
     let digits = nm(in state, arg.a);
     if !is_digits(in state, digits) {
-        return LENGTH_SHAPE;
+        return WireLength::WireLengthShape;
     }
     let mut value: u64 = 0;
     for i in 0.. state.names.size(digits) {
         let digit = widen_u64(state.names.byte(digits, i) -% DIGIT_ZERO);
         value = add(value *% DECIMAL, digit);
         if value > MAX_WIRE_BYTES {
-            return LENGTH_RANGE;
+            return WireLength::WireLengthRange;
         }
     }
     if value == 0 {
-        return LENGTH_RANGE;
+        return WireLength::WireLengthRange;
     }
-    value
+    WireLength::WireLengthBytes(value)
 }
 
 fn put_display_list(
@@ -315,21 +319,24 @@ fn field_layout(
         return field_error();
     }
     if name == state.byte_array_name || name == state.zero_pad_name {
-        let size = length_arg(in state, in ast, ty);
-        if size == LENGTH_SHAPE {
-            put(inout message, in MSG_ARG_COUNT);
-            return field_error();
+        match length_arg(in state, in ast, ty) {
+            WireLength::WireLengthShape => {
+                put(inout message, in MSG_ARG_COUNT);
+                return field_error();
+            }
+            WireLength::WireLengthRange => {
+                put(inout message, in MSG_RANGE);
+                return field_error();
+            }
+            WireLength::WireLengthBytes(size) => {
+                let kind = if name == state.byte_array_name {
+                    FIELD_BYTES
+                } else {
+                    FIELD_PADDING
+                };
+                return field_ok(kind, size, 1);
+            }
         }
-        if size == LENGTH_RANGE {
-            put(inout message, in MSG_RANGE);
-            return field_error();
-        }
-        let kind = if name == state.byte_array_name {
-            FIELD_BYTES
-        } else {
-            FIELD_PADDING
-        };
-        return field_ok(kind, size, 1);
     }
     not_wire_field(in state, in ast, ty, inout message)
 }

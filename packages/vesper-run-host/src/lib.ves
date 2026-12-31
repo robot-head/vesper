@@ -35,6 +35,7 @@ use @vesper/run::{
     buffer_word,
     call_is_indirect,
     call_symbol,
+    call_variadic_word,
     check_obligations,
     fail_foreign,
     foreign_message,
@@ -59,6 +60,7 @@ use @vesper/vasm::symbols::symbol_named;
 use self::assembly::{Mapping, host_target, install, release};
 use self::sys::os::{
     DARWIN,
+    HOST_ARM,
     RTLD_DEFAULT,
     RTLD_GLOBAL,
     RTLD_NOW,
@@ -249,6 +251,27 @@ fn symbol_address(handle: u64, in name: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
         },
         Option::None => 0,
     }
+}
+
+// Apple arm64 passes every variadic argument on the stack. A call through a
+// function pointer of integer words fills the argument registers first.
+const APPLE_ARGUMENT_REGISTERS: u64 = 8;
+
+// The words to call with: `words`, whose variadic tail starts at `tail`. On
+// Apple arm64 zero words fill the registers the fixed arguments leave, so the
+// tail lands on the stack.
+fn abi_words(in words: Slice[u64], tail: u64) -> ChunkSeq[u64] {
+    let apple = DARWIN != 0 && HOST_ARM != 0;
+    let mut placed = ChunkSeq::new[u64]();
+    for i in 0..words.len() {
+        if apple && i == tail {
+            while placed.len() < APPLE_ARGUMENT_REGISTERS {
+                placed.push(0);
+            }
+        }
+        placed.push(word(in words, i));
+    }
+    placed
 }
 
 // Calls the C function at `symbol` of `handle` (or, for a function pointer's
@@ -917,6 +940,19 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
             },
         }
     }
+    let first: u64 = if indirect { 1 } else { 0 };
+    let tail = call_variadic_word(in call) -% first;
+    if abi_words(in call.words[first..call.words.len()], tail).len() > MAX_WORDS {
+        why.extend(in "run: ".as_bytes());
+        why.extend(in lib_text.as_slice());
+        why.extend(in "::".as_bytes());
+        why.extend(in fun_text.as_slice());
+        why.extend(
+            in " passes more variadic arguments than `vesper run` and `vesper jit` can on this host; build the program with `vesper build`"
+                .as_bytes()
+        );
+        return why;
+    }
     // The buffers' C copies, and the words with their addresses.
     for i in 0..call.buf_starts.len() {
         let address = to_c(
@@ -941,18 +977,16 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
             let _ = call.words.try_set(i, u64_at(in host.buffers, buffer));
         }
     }
-    let mut first: u64 = 0;
     if indirect {
         callee = word(in call.words.as_slice(), 0);
-        first = 1;
     }
-    let count = call.words.len() -% first;
+    let placed = abi_words(in call.words[first..call.words.len()], tail);
     let result = call_words(
-        count,
+        placed.len(),
         handle,
         callee,
         in symbol.as_slice(),
-        in call.words[first..call.words.len()],
+        in placed.as_slice(),
     );
     for i in 0..call.words.len() {
         if buffer_word(in call, i).is_some() {
@@ -1155,6 +1189,20 @@ test {
         match result {
             Option::Some((length, _)) => length == 5,
             Option::None => false,
+        }
+    }
+
+    fn test_a_variadic_tail_goes_on_the_stack_of_apple_arm64() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(1);
+        words.push(2);
+        words.push(3);
+        let placed = abi_words(in words.as_slice(), 2);
+        if DARWIN != 0 && HOST_ARM != 0 {
+            placed.len() == APPLE_ARGUMENT_REGISTERS +% 1
+                && word(in placed.as_slice(), APPLE_ARGUMENT_REGISTERS) == 3
+        } else {
+            placed.len() == 3 && word(in placed.as_slice(), 2) == 3
         }
     }
 
