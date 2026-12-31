@@ -1234,8 +1234,6 @@ fn push_performers(
 // native build's passes take time that grows with the square of a function's
 // size.
 const EXPANDED_LIMIT: u64 = 4096;
-// Marks a function whose expanded size is not counted yet.
-const UNCOUNTED: u64 = 18446744073709551615;
 
 // Whether expanding the functions that perform effects under `root`, each at
 // every call, copies more than `EXPANDED_LIMIT` expressions, one of them
@@ -1273,8 +1271,9 @@ pub fn expands_widely(inout l: L, root: u64, in locals: ChunkSeq[u32], effect: u
     if !performed {
         return false;
     }
-    let mut sizes = ChunkSeq::new[u64]();
-    sizes.resize(reached.len(), UNCOUNTED);
+    // The expanded size of each reached function, once counted.
+    let mut sizes = ChunkSeq::new[Option[u64]]();
+    sizes.resize(reached.len(), Option::None);
     calls_size(inout l, in nodes, in locals, in reached, inout sizes) > EXPANDED_LIMIT
 }
 
@@ -1285,7 +1284,7 @@ fn calls_size(
     in nodes: ChunkSeq[u64],
     in locals: ChunkSeq[u32],
     in reached: ChunkSeq[u64],
-    inout sizes: ChunkSeq[u64],
+    inout sizes: ChunkSeq[Option[u64]],
 ) -> u64 {
     let mut total: u64 = 0;
     for n in 0..nodes.len() {
@@ -1304,22 +1303,30 @@ fn calls_size(
             if u64_at(in reached, i) != callee {
                 continue;
             }
-            let mut size = u64_at(in sizes, i);
-            if size == UNCOUNTED {
-                // A call back to a function being counted adds nothing: a
-                // recursion is rewritten whatever its size.
-                let _set = sizes.try_set(i, 0);
-                let g = l.ast.function(callee);
-                if g.has_body && g.body != NONE64 {
-                    let inner = bound_names(in l, g);
-                    let body = nodes_of(in l, g.body);
-                    let called = calls_size(inout l, in body, in inner, in reached, inout sizes);
-                    size = add(body.len(), called);
-                } else {
-                    size = 0;
-                }
-                let _counted = sizes.try_set(i, size);
-            }
+            let size = match sizes.try_get(i).unwrap_or(Option::None) {
+                Option::Some(counted) => counted,
+                Option::None => {
+                    // A call back to a function being counted adds nothing: a
+                    // recursion is rewritten whatever its size.
+                    let _set = sizes.try_set(i, Option::Some(0));
+                    let g = l.ast.function(callee);
+                    let mut counted: u64 = 0;
+                    if g.has_body && g.body != NONE64 {
+                        let inner = bound_names(in l, g);
+                        let body = nodes_of(in l, g.body);
+                        let called = calls_size(
+                            inout l,
+                            in body,
+                            in inner,
+                            in reached,
+                            inout sizes,
+                        );
+                        counted = add(body.len(), called);
+                    }
+                    let _counted = sizes.try_set(i, Option::Some(counted));
+                    counted
+                },
+            };
             total = add(total, size);
             break;
         }
@@ -1412,7 +1419,7 @@ fn holds_handler_body(in l: L, fi: u64) -> bool {
 // itself and performs the effect, which cannot expand, or expanding it would
 // copy too much, or it holds a closure already built into another handler, or
 // the call is one link of a chain of wrappers (`chained`), which is rewritten
-// only when each link is built. Else NONE. `fi` is taken only when it is named
+// only when each link is built. Else none. `fi` is taken only when it is named
 // once, so that it can be rewritten for that one closure, and only calls the
 // parameter.
 fn threaded_effect(
@@ -1422,14 +1429,14 @@ fn threaded_effect(
     root: u64,
     in locals: ChunkSeq[u32],
     chained: bool,
-) -> u32 {
+) -> Option[u32] {
     let f = l.ast.function(fi);
     if !f.has_body || f.constant || f.body == NONE64 {
-        return NONE32;
+        return Option::None;
     }
     let held = l.ast.param(add(f.param_start, k)).name;
     let nodes = nodes_of(in l, f.body);
-    let mut effect = NONE32;
+    let mut effect: Option[u32] = Option::None;
     let mut uses: u64 = 0;
     let mut calls: u64 = 0;
     for n in 0..nodes.len() {
@@ -1441,7 +1448,7 @@ fn threaded_effect(
             calls = inc(calls);
         }
         if node.kind == X_CLOSURE && uses_name(in l, node.c, held) {
-            return NONE32;
+            return Option::None;
         }
         if node.kind != X_HANDLE {
             continue;
@@ -1450,29 +1457,32 @@ fn threaded_effect(
         if h.label != 0 || !uses_name(in l, h.body, held) {
             continue;
         }
-        if effect != NONE32 {
-            return NONE32;
+        if effect.is_some() {
+            return Option::None;
         }
-        effect = h.eff_name;
+        effect = Option::Some(h.eff_name);
     }
-    if effect == NONE32 || uses != calls || times_named(in l, f.name) != 1 {
-        return NONE32;
+    let Option::Some(handled) = effect else {
+        return Option::None;
+    };
+    if uses != calls || times_named(in l, f.name) != 1 {
+        return Option::None;
     }
     // `handler_copies` rewrites nothing that holds a closure.
     let body = nodes_of(in l, root);
     for n in 0..body.len() {
         if l.ast.ex(u64_at(in body, n)).kind == X_CLOSURE {
-            return NONE32;
+            return Option::None;
         }
     }
     if chained
-        || reaches_recursion(inout l, root, in locals, effect)
-        || expands_widely(inout l, root, in locals, effect)
+        || reaches_recursion(inout l, root, in locals, handled)
+        || expands_widely(inout l, root, in locals, handled)
         || calls_built(in l, root, in locals)
     {
         effect
     } else {
-        NONE32
+        Option::None
     }
 }
 
@@ -1599,8 +1609,7 @@ fn performed_row(inout l: L, declared: u32, root: u64, in locals: ChunkSeq[u32])
                 }
                 continue;
             }
-            let effect = operation_effect(inout l, node);
-            if effect != NONE32 {
+            if let Option::Some(effect) = operation_effect(inout l, node) {
                 let request = EffNode { label: 0, name: effect, a: 0, n: 0 };
                 if !taken_inside(in l, in nodes, id, request) {
                     keep_effect(in l.ctx.types, request, inout kept, inout args);
@@ -1645,11 +1654,11 @@ fn taken_inside(in l: L, in nodes: ChunkSeq[u64], id: u64, eff: EffNode) -> bool
     false
 }
 
-// The declared effect the call `node` performs an operation of, else NONE.
-fn operation_effect(inout l: L, node: Ex) -> u32 {
+// The declared effect the call `node` performs an operation of.
+fn operation_effect(inout l: L, node: Ex) -> Option[u32] {
     let callee = l.ast.ex(node.a);
     if callee.kind != X_NAME {
-        return NONE32;
+        return Option::None;
     }
     for e in 0..l.ast.effs.len() {
         let effect = l.ast.effect_decl(e);
@@ -1659,11 +1668,11 @@ fn operation_effect(inout l: L, node: Ex) -> u32 {
             bytes.extend(in QUALIFIER.as_bytes());
             bytes.extend(in text_of(in l, op.name).as_slice());
             if intern_text(inout l, in bytes) == n32(callee.a) {
-                return effect.name;
+                return Option::Some(effect.name);
             }
         }
     }
-    NONE32
+    Option::None
 }
 
 // The row of a function that itself performs what `outer` lists and runs a
@@ -1856,16 +1865,16 @@ fn named_closures(in l: L, in nodes: ChunkSeq[u64]) -> ChunkSeq[NamedClosure] {
     found
 }
 
-// The first closure literal `closures` binds to `name`, or NONE.
-fn first_named(in closures: Slice[NamedClosure], name: u32) -> u64 {
+// The first closure literal `closures` binds to `name`.
+fn first_named(in closures: Slice[NamedClosure], name: u32) -> Option[u64] {
     for i in 0..closures.len() {
         if let Option::Some(closure) = closures.try_get(i) {
             if closure.name == name {
-                return closure.literal;
+                return Option::Some(closure.literal);
             }
         }
     }
-    NONE64
+    Option::None
 }
 
 // The statement of `f` that binds the local `name` to an expression of kind
@@ -2328,10 +2337,10 @@ fn pass_on(
     let f = l.ast.function(callee);
     let bound = bound_names(in l, f);
     let taker = direct_callee(in l, l.ast.ex(inner), in bound);
-    let threaded = threaded_effect(inout l, taker, at, literal.c, in locals, true);
-    if threaded == NONE32 {
+    let found = threaded_effect(inout l, taker, at, literal.c, in locals, true);
+    let Option::Some(threaded) = found else {
         return false;
-    }
+    };
     let mut captures = ChunkSeq::new[Capture]();
     if !closure_captures_of(inout l, from, value, lent, in locals, inout captures) {
         return false;
@@ -2445,7 +2454,7 @@ fn specialize_argument(
             specialize_named(inout l, id, k, n32(passed.a), in locals);
             return;
         }
-        if first_named(in closures, n32(passed.a)) == NONE64 {
+        if first_named(in closures, n32(passed.a)).is_none() {
             return;
         }
         statement = bound_value(inout l, from, n32(passed.a), in locals, X_CLOSURE);
@@ -2489,7 +2498,7 @@ fn specialize_argument(
     let threaded = threaded_effect(inout l, callee, k, literal.c, in locals, chained);
     // A closure written as the argument of an `inout` parameter is called
     // nowhere else, so it may be taken as a `sink` one while it writes nothing.
-    let single = threaded != NONE32
+    let single = threaded.is_some()
         && statement.block == NONE64
         && param.pass == TyPass::Inout
         && closure_written_names(inout l, literal).is_empty();
@@ -2529,7 +2538,7 @@ fn specialize_argument(
         captures,
         made: ChunkSeq::new[Made](),
     };
-    if threaded != NONE32 {
+    if let Option::Some(threaded) = threaded {
         let performed = performed_row(inout l, l.ctx.types.node(ty).r2, literal.c, in locals);
         let effects = row_handling(inout l, f.effects, performed, threaded);
         lift(inout l.ast, in l.ctx.types, in target, from);
@@ -2624,31 +2633,34 @@ fn takes_parameter(in a: Ast, closure: Ex, name: u32) -> bool {
     false
 }
 
-// A read of `name` among `nodes` whose local has a `copy` type, or NONE.
-fn copy_use(inout l: L, from: FnR, in nodes: ChunkSeq[u64], name: u32) -> u64 {
-    let mut use_id = NONE64;
+// A read of `name` among `nodes` whose local has a `copy` type.
+fn copy_use(inout l: L, from: FnR, in nodes: ChunkSeq[u64], name: u32) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
     let mut ty = NONE32;
     for n in 0..nodes.len() {
         let id = u64_at(in nodes, n);
         if !names_param(in l, id, name) {
             continue;
         }
-        use_id = id;
+        found = Option::Some(id);
         ty = expr_known_type(in l.ast, in l.ctx.world, inout l.ctx.types, id);
         if ty != NONE32 {
             break;
         }
     }
-    if use_id != NONE64 && ty == NONE32 {
+    let Option::Some(use_id) = found else {
+        return Option::None;
+    };
+    if ty == NONE32 {
         ty = binding_type(inout l, from, name);
     }
     let bounds = bounds_new();
     if ty == NONE32
         || !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds)
     {
-        return NONE64;
+        return Option::None;
     }
-    use_id
+    Option::Some(use_id)
 }
 
 // The symbol spelled as `name` followed by `suffix`.
@@ -2684,10 +2696,9 @@ fn copy_written_captures(inout l: L, from: FnR, literal: u64, in locals: ChunkSe
         {
             continue;
         }
-        let use_id = copy_use(inout l, from, in nodes, name);
-        if use_id == NONE64 {
+        let Option::Some(use_id) = copy_use(inout l, from, in nodes, name) else {
             continue;
-        }
+        };
         copied.push(name);
         // The read of the captured name comes first: it keeps that name.
         let value = name_ex(inout l.ast, name, use_id);
@@ -2808,10 +2819,9 @@ fn hold_written_captures(
         if !has_name(in locals, name) || !changes {
             continue;
         }
-        let use_id = copy_use(inout l, from, in nodes, name);
-        if use_id == NONE64 {
+        let Option::Some(use_id) = copy_use(inout l, from, in nodes, name) else {
             continue;
-        }
+        };
         // Read under the captured name before the closure's reads change.
         let value = name_ex(inout l.ast, name, use_id);
         place_ahead(inout l.ast, value, closure);
@@ -3059,14 +3069,14 @@ fn specializes(f: FnR) -> bool {
     f.has_body && !f.constant && f.generic_count == 0 && f.body != NONE64
 }
 
-// The name a `let` pattern binds alone, or NONE.
-fn let_name(in l: L, pattern: u64) -> u32 {
+// The name a `let` pattern binds alone.
+fn let_name(in l: L, pattern: u64) -> Option[u32] {
     let mut state = collecting_names_new();
     free_pattern(in l.ast, inout state, pattern);
     if state.bound_trail.len() == 1 {
-        u32_at(in state.bound_trail, 0)
+        Option::Some(u32_at(in state.bound_trail, 0))
     } else {
-        NONE32
+        Option::None
     }
 }
 
@@ -3174,14 +3184,14 @@ fn rebind_assignment(
     let assign = l.ast.ex(l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET)));
     let target = l.ast.ex(assign.b);
     let given = l.ast.ex(assign.c);
-    let value = if holds && given.kind == X_NAME {
+    let found: Option[u64] = if holds && given.kind == X_NAME {
         calling_literal(inout l, l.ast.fn_index(n32(given.a)), assign.c, in locals)
     } else {
-        assign.c
+        Option::Some(assign.c)
     };
-    if value == NONE64 {
+    let Option::Some(value) = found else {
         return;
-    }
+    };
     let mut bytes = text_of(in l, name);
     bytes.extend(in REBOUND_SUFFIX.as_bytes());
     push_decimal(inout bytes, assign.b);
@@ -3221,8 +3231,10 @@ fn rebind_assigned_functions(inout l: L, f: FnR) {
             {
                 continue;
             }
-            let name = let_name(in l, l.ast.x(inc(item)));
-            if name == NONE32 || rebound(in bindings, name) {
+            let Option::Some(name) = let_name(in l, l.ast.x(inc(item))) else {
+                continue;
+            };
+            if rebound(in bindings, name) {
                 continue;
             }
             let mut assigned = ChunkSeq::new[u64]();
@@ -3265,33 +3277,33 @@ fn rebind_assigned_functions(inout l: L, f: FnR) {
 }
 
 // The closure literal that function `g` does nothing but return, when the
-// literal performs an effect and `g` takes, captures and performs nothing, or
-// NONE. Calling `g` then makes a value that holds no handler.
-fn factory_literal(in l: L, g: FnR) -> u64 {
+// literal performs an effect and `g` takes, captures and performs nothing.
+// Calling `g` then makes a value that holds no handler.
+fn factory_literal(in l: L, g: FnR) -> Option[u64] {
     if !g.has_body || g.constant || g.generic_count != 0 || g.param_count != 0 {
-        return NONE64;
+        return Option::None;
     }
     // A factory with effects of its own runs under handlers, and the closure
     // it makes holds them.
     let row = l.ctx.types.row(g.effects);
     if row.n != 0 || row.tail != 0 {
-        return NONE64;
+        return Option::None;
     }
     let mut body = g.body;
     while body != NONE64 && l.ast.ex(body).kind == X_BLOCK && l.ast.ex(body).n == 0 {
         body = l.ast.ex(body).b;
     }
     if body == NONE64 || !performing_closure(in l, body) {
-        return NONE64;
+        return Option::None;
     }
     let nodes = nodes_of(in l, l.ast.ex(body).c);
     for n in 0..nodes.len() {
         let kind = l.ast.ex(u64_at(in nodes, n)).kind;
         if kind == X_RETURN || kind == X_TRY || kind == X_CLOSURE {
-            return NONE64;
+            return Option::None;
         }
     }
-    body
+    Option::Some(body)
 }
 
 // Whether the closure literal `literal` reads a name, other than a parameter
@@ -3382,12 +3394,16 @@ fn inline_factory_values(inout l: L, f: FnR) {
                 continue;
             }
             let made = direct_callee(in l, value, in bindings);
-            let name = let_name(in l, l.ast.x(inc(item)));
-            if made == NONE64 || name == NONE32 || rebound(in bindings, name) {
+            let Option::Some(name) = let_name(in l, l.ast.x(inc(item))) else {
+                continue;
+            };
+            if made == NONE64 || rebound(in bindings, name) {
                 continue;
             }
-            let literal = factory_literal(in l, l.ast.function(made));
-            if literal == NONE64 || reads_a_binding(in l, literal, in bindings) {
+            let Option::Some(literal) = factory_literal(in l, l.ast.function(made)) else {
+                continue;
+            };
+            if reads_a_binding(in l, literal, in bindings) {
                 continue;
             }
             let mut calls = ChunkSeq::new[u64]();
@@ -3698,15 +3714,15 @@ fn call_through(inout l: L, g: FnR, named: Ex, like: u64) -> u64 {
 }
 
 // A closure literal that does what the named function `fi` does, written where
-// the expression `like` names it. NONE when that expression has no function
+// the expression `like` names it. None when that expression has no function
 // type. A closure's graph is named by its body's span, which lies inside the
 // literal's, so the body takes the name's span less its first byte.
-fn calling_literal(inout l: L, fi: u64, like: u64, in locals: ChunkSeq[u32]) -> u64 {
+fn calling_literal(inout l: L, fi: u64, like: u64, in locals: ChunkSeq[u32]) -> Option[u64] {
     let g = l.ast.function(fi);
     let named = l.ast.ex(like);
     let ty = l.ctx.world.expr_type(named.s0, named.s1);
     if ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Fn || g.body == NONE64 {
-        return NONE64;
+        return Option::None;
     }
     let param_start = l.ast.pms.len();
     for i in 0..g.param_count {
@@ -3736,7 +3752,7 @@ fn calling_literal(inout l: L, fi: u64, like: u64, in locals: ChunkSeq[u32]) -> 
     l.ast.pool_count = inc(l.ast.pool_count);
     let id = l.ast.exs.len();
     l.ast.exs.push(literal);
-    id
+    Option::Some(id)
 }
 
 // Whether function `g` returns a closure literal that performs an effect.
@@ -3988,7 +4004,7 @@ fn wrap_performing_arguments(
             {
                 continue;
             }
-            let mut named = NONE32;
+            let mut named: Option[u32] = Option::None;
             if passed.kind == X_NAME {
                 let mut name = n32(passed.a);
                 // A local bound once to a named function is that function.
@@ -3999,15 +4015,16 @@ fn wrap_performing_arguments(
                     }
                 }
                 if !has_name(in bindings, name) && performing_function(in l, name) {
-                    named = name;
+                    named = Option::Some(name);
                 }
             }
-            let literal = if named == NONE32 {
-                NONE64
-            } else {
-                calling_literal(inout l, l.ast.fn_index(named), value, in bindings)
+            let literal: Option[u64] = match named {
+                Option::Some(name) => {
+                    calling_literal(inout l, l.ast.fn_index(name), value, in bindings)
+                },
+                Option::None => Option::None,
             };
-            if literal != NONE64 {
+            if let Option::Some(literal) = literal {
                 pass_literal(inout l.ast, id, k, literal);
                 continue;
             }
