@@ -394,15 +394,63 @@ pub fn server_port(in server: Server) -> u16 {
     server.listener.port
 }
 
+// The listening socket, for a transport that accepts itself.
+pub fn server_listener(in server: Server) -> i32 {
+    server.listener.fd
+}
+
+// Whether the server takes another connection.
+pub fn server_has_room(in server: Server) -> bool {
+    server.clients.len() < server.config.max_connections
+}
+
+// Whether a connection has work that no byte from its peer will bring up, so
+// that a transport must not wait.
+pub fn server_stirs(in server: Server) -> bool {
+    for i in 0..server.clients.len() {
+        if let Option::Some(client) = server.clients.try_get(i) {
+            if client_stirs(in client) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Take a connection that a transport of the program's accepted, and answer its
+// number, which `server_pump` names it by. The transport moves its bytes
+// through the pipe and closes the socket once the number no longer comes up:
+// the server does neither. `None` if there is no room, and the socket is then
+// still the caller's to close.
+pub fn server_adopt(inout server.{clients, config, next_id}: Server, fd: i32) -> Option[u64]
+    eff [Ffi[TcpNet]] {
+    if server.clients.len() >= server.config.max_connections {
+        return Option::None;
+    }
+    match new_connection(server.next_id, server.config.connection) {
+        Option::Some(http) => {
+            let id = server.next_id;
+            server.next_id = id +% 1;
+            let mut pipe = pipe_new(true);
+            pipe.outside = true;
+            let now = socket_now_ms();
+            server.clients.push(new_client(id, fd, sink pipe, sink http, server.config, now));
+            Option::Some(id)
+        },
+        Option::None => Option::None,
+    }
+}
+
 pub fn server_connections(in server: Server) -> u64 {
     server.clients.len()
 }
 
-// Close the listener and every connection, sent or not.
+// Close the listener and every connection, sent or not. A transport closes the
+// connections it adopted.
 pub fn server_close(inout server.{clients, listener}: Server) eff [Ffi[TcpNet]] {
     loop {
         match server.clients.pop() {
-            Option::Some(client) => socket_close_fd(client.fd),
+            Option::Some(client) => client_close(in client),
             Option::None => break,
         }
     }
@@ -741,7 +789,7 @@ pub fn server_receive(
 // first, and give the server what was decoded. A number is not used twice, so
 // one that does not come again names a connection that is gone.
 pub fn server_pump[T, e: eff](
-    inout server.{clients, served}: Server,
+    inout server.{clients, config, served}: Server,
     inout layer: T,
     in carry: fn(inout T, u64, inout Pipe) eff [e],
 ) eff [Ffi[TcpNet], e] {
@@ -757,6 +805,9 @@ pub fn server_pump[T, e: eff](
             Option::Some(popped) => {
                 let mut client = popped;
                 if client.pipe.carried && !client.dead {
+                    if client.pipe.outside {
+                        client.pipe.wants = client_wants_input(in client, server.config);
+                    }
                     carry(inout layer, client.id, inout client.pipe);
                     client_carried(inout client, now);
                 }
@@ -771,14 +822,19 @@ pub fn server_pump[T, e: eff](
 fn client_carried(
     inout client.{
         active_ms,
+        dead,
         fd,
         http.core.input_ended,
         http.decoder.core.ended,
         input,
         lingering,
         peer_ended,
+        pipe.arrived,
+        pipe.broken,
         pipe.carried,
+        pipe.closed,
         pipe.decoded,
+        pipe.departed,
         pipe.ending,
         pipe.failed,
         pipe.heard_end,
@@ -786,13 +842,25 @@ fn client_carried(
     }: Client,
     now: u64,
 ) eff [Ffi[TcpNet]] {
+    if client.pipe.broken {
+        client.dead = true;
+        return;
+    }
+    // As with a socket the server reads and writes itself: what a lingering
+    // connection sends counts, what it receives does not.
+    if client.pipe.departed || (client.pipe.arrived && !client.lingering) {
+        client.active_ms = now;
+    }
+    client.pipe.arrived = false;
+    client.pipe.departed = false;
     if !client.pipe.decoded.is_empty() && !client.lingering {
         client.input.extend(in client.pipe.decoded.as_slice());
         client.active_ms = now;
     }
     client.pipe.decoded.clear();
     // The end is told once what came before it has been taken.
-    if client.pipe.heard_end && !client.peer_ended && client.input.is_empty() {
+    let ended = client.pipe.heard_end || client.pipe.closed;
+    if ended && !client.peer_ended && client.input.is_empty() {
         client.peer_ended = true;
         connection_end_input(inout client.http);
     }
@@ -841,7 +909,7 @@ fn server_serve_clients[S, e: eff](
                 let mut client = popped;
                 client_serve(inout client, inout state, handler, server.config, takes, now);
                 if client.dead {
-                    socket_close_fd(client.fd);
+                    client_close(in client);
                     if client.socket.opened && !client.socket.over {
                         server.ended.push(Ended { id: client.id, code: CLOSE_ABNORMAL });
                     }
@@ -858,6 +926,13 @@ fn server_serve_clients[S, e: eff](
         }
     }
     server_restore(inout server);
+}
+
+// Close a connection's socket, unless a transport of the program's owns it.
+fn client_close(in client: Client) eff [Ffi[TcpNet]] {
+    if !client.pipe.outside {
+        socket_close_fd(client.fd);
+    }
 }
 
 // Whether a connection has work that no byte from its peer will bring up.
@@ -1246,16 +1321,35 @@ fn session_run[S, e: eff](
     }
 }
 
+fn new_client(
+    id: u64,
+    fd: i32,
+    sink pipe: Pipe,
+    sink http: Connection,
+    config: ServerConfig,
+    now: u64,
+) -> Client {
+    Client {
+        id,
+        fd,
+        pipe,
+        http,
+        socket: new_socket(config.max_message_bytes),
+        input: ChunkSeq::new[u8](),
+        taken: 0,
+        active_ms: now,
+        partial_ms: 0,
+        peer_ended: false,
+        sniffed: false,
+        h2: ChunkSeq::new[Http2Connection](),
+        bodies: ChunkSeq::new[Body](),
+        lingering: false,
+        dead: false,
+    }
+}
+
 fn server_accept(
-    inout server.{
-        accept_after_ms,
-        clients,
-        config.connection,
-        config.max_message_bytes,
-        carried,
-        listener.fd,
-        next_id
-    }: Server,
+    inout server.{accept_after_ms, clients, config, carried, listener.fd, next_id}: Server,
     now: u64,
 ) eff [Ffi[TcpNet]] {
     match socket_accept(server.listener.fd) {
@@ -1263,25 +1357,8 @@ fn server_accept(
             Option::Some(http) => {
                 let id = server.next_id;
                 server.next_id = id +% 1;
-                server.clients.push(
-                    Client {
-                        id,
-                        fd,
-                        pipe: pipe_new(server.carried),
-                        http,
-                        socket: new_socket(server.config.max_message_bytes),
-                        input: ChunkSeq::new[u8](),
-                        taken: 0,
-                        active_ms: now,
-                        partial_ms: 0,
-                        peer_ended: false,
-                        sniffed: false,
-                        h2: ChunkSeq::new[Http2Connection](),
-                        bodies: ChunkSeq::new[Body](),
-                        lingering: false,
-                        dead: false,
-                    },
-                );
+                let pipe = pipe_new(server.carried);
+                server.clients.push(new_client(id, fd, sink pipe, sink http, server.config, now));
             },
             Option::None => socket_close_fd(fd),
         },
