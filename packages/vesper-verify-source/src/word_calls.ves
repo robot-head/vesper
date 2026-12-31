@@ -1,0 +1,258 @@
+// A call to a helper of the same file is checked by running the helper's body
+// on the arguments. Its source joins the projection of the calling function
+// when the declaration states no precondition in any clause, takes words and
+// returns a word or an Option of one.
+use @vesper/front::kinds::{
+    k_arrow,
+    k_colon,
+    k_comma,
+    k_affine,
+    k_at,
+    k_copy,
+    k_effect,
+    k_enum,
+    k_eof,
+    k_fn,
+    k_impl,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_linear,
+    k_lower,
+    k_mod,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_semi,
+    k_struct,
+};
+use @vesper/front::lex::{token_end, token_sym, trivia_kind};
+use @vesper/front::util::w32;
+use self::boolean_contract::{Parser, advance, kind, spells, take, take_word, token_spells};
+use self::record_layout::{append, name};
+use self::word_contract::{POST, PRE, take_type};
+use self::word_effects::{EFFECT_ROW, PRIMITIVE_ROW};
+use self::word_option::OPTION;
+
+const HANDLE: Str = "handle";
+const FAIL_EFFECT: Str = "Fail";
+// The token positions of one helper declaration.
+copy struct HelperSource {
+    symbol: u32,
+    signature_end: u64,
+    body: u64,
+}
+
+// Whether the next token can begin a top-level item, so that the block before
+// it ends a declaration.
+fn starts_item(in p: Parser, in src: Slice[u8]) -> bool {
+    let token = kind(in p);
+    token == k_eof()
+        || token == k_fn()
+        || token == k_struct()
+        || token == k_enum()
+        || token == k_effect()
+        || token == k_impl()
+        || token == k_mod()
+        || token == k_copy()
+        || token == k_affine()
+        || token == k_linear()
+        || token == k_at()
+        || spells(in p, in src, in "pub")
+        || spells(in p, in src, in "use")
+        || spells(in p, in src, in "const")
+        || spells(in p, in src, in "type")
+        || spells(in p, in src, in "trait")
+        || spells(in p, in src, in "test")
+        || spells(in p, in src, in "capability")
+        || spells(in p, in src, in "model")
+        || spells(in p, in src, in "tiled")
+        || spells(in p, in src, in "wire")
+        || spells(in p, in src, in "quotient")
+        || spells(in p, in src, in "ghost")
+        || spells(in p, in src, in "open")
+        || spells(in p, in src, in "gen")
+}
+
+// The clauses after a signature, then the body: the first top-level block that
+// the next item follows. A clause may hold blocks of its own, and more of the
+// clause or the body follows each of those. A precondition in any clause
+// refuses the helper. Returns the body's first token and leaves the parser
+// after the body.
+fn clauses_and_body(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    let mut depth = 0u64;
+    let mut block = p.pos;
+    while kind(in p) != k_eof() {
+        let token = kind(in p);
+        // A `fn` or `;` outside a block means this declaration has no body.
+        if depth == 0 && (spells(in p, in src, in PRE) || token == k_fn() || token == k_semi()) {
+            return Option::None;
+        }
+        if token == k_l_brace() {
+            if depth == 0 {
+                block = p.pos;
+            }
+            depth = depth +% 1;
+        } else if token == k_r_brace() {
+            if depth == 0 {
+                return Option::None;
+            }
+            depth = depth -% 1;
+        }
+        advance(inout p);
+        if token == k_r_brace() && depth == 0 && starts_item(in p, in src) {
+            return Option::Some(block);
+        }
+    }
+    Option::None
+}
+
+// `[pub] fn name([in] a: W, ...) -> R`, then postconditions and a body.
+fn header(inout p: Parser, in src: Slice[u8], width: u64, signed: bool) -> Option[HelperSource] {
+    let public = take_word(inout p, in src, in "pub");
+    if !take(inout p, k_fn()) {
+        return Option::None;
+    }
+    let function = name(inout p, k_lower())?;
+    if !take(inout p, k_l_paren()) {
+        return Option::None;
+    }
+    loop {
+        let borrowed = take_word(inout p, in src, in "in");
+        if !take(inout p, k_lower())
+            || !take(inout p, k_colon())
+            || !take_type(inout p, in src, width, signed)
+        {
+            return Option::None;
+        }
+        if !take(inout p, k_comma()) || kind(in p) == k_r_paren() {
+            break;
+        }
+    }
+    if !take(inout p, k_r_paren()) || !take(inout p, k_arrow()) {
+        return Option::None;
+    }
+    if take_word(inout p, in src, in OPTION) {
+        if !take(inout p, k_l_bracket())
+            || !take_type(inout p, in src, width, signed)
+            || !take(inout p, k_r_bracket())
+        {
+            return Option::None;
+        }
+    } else if !take_type(inout p, in src, width, signed) {
+        return Option::None;
+    }
+    let signature_end = p.last_end;
+    // The projection states the effects a helper may have, so a written row is
+    // left out of it and a helper which needs more does not lower.
+    if take_word(inout p, in src, in EFFECT_ROW) && !failure_row(inout p, in src) {
+        return Option::None;
+    }
+    if kind(in p) != k_l_brace() && !spells(in p, in src, in POST) {
+        return Option::None;
+    }
+    let body = clauses_and_body(inout p, in src)?;
+    Option::Some(HelperSource { symbol: function.sym, signature_end, body })
+}
+
+// `[Fail[..], ...]`: a helper may abort, which the verification copy admits,
+// and may have no other effect.
+fn failure_row(inout p: Parser, in src: Slice[u8]) -> bool {
+    if !take(inout p, k_l_bracket()) {
+        return false;
+    }
+    while kind(in p) != k_r_bracket() {
+        if !take_word(inout p, in src, in FAIL_EFFECT) || !take(inout p, k_l_bracket()) {
+            return false;
+        }
+        if !take(inout p, @vesper/front::kinds::k_upper()) || !take(inout p, k_r_bracket()) {
+            return false;
+        }
+        if !take(inout p, k_comma()) {
+            break;
+        }
+    }
+    take(inout p, k_r_bracket())
+}
+
+// Whether the tokens from `body` to `after_body` call `symbol` by name.
+fn calls(in p: Parser, in src: Slice[u8], symbol: u32, body: u64, after_body: u64) -> bool {
+    let mut previous = k_eof();
+    let mut called = false;
+    for token in body..after_body {
+        let current = p.tokens.kind.try_get(token).unwrap_or(k_eof());
+        if trivia_kind(current) {
+            continue;
+        }
+        if called && current == k_l_paren() {
+            return true;
+        }
+        called = current == k_lower()
+            && token_sym(in p.tokens, token) == symbol
+            && !token_spells(in p.tokens, token, in src, in "fn")
+            && previous != @vesper/front::kinds::k_dot()
+            && previous != @vesper/front::kinds::k_colon_colon();
+        previous = current;
+    }
+    false
+}
+
+// Copy each top-level helper that the selected body calls. `own` is the name
+// token of the selected function, which is not its own helper.
+pub fn include_helpers(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout declarations: ChunkSeq[u8],
+    own: u32,
+    body: u64,
+    after_body: u64,
+    width: u64,
+    signed: bool,
+) {
+    // A body with a handler is read by the handler checks, which place their
+    // own copies of the functions it calls.
+    for token in body..after_body {
+        if token_spells(in p.tokens, token, in src, in HANDLE) {
+            return;
+        }
+    }
+    let saved = p.pos;
+    let saved_end = p.last_end;
+    p.pos = 0;
+    while trivia_kind(kind(in p)) {
+        advance(inout p);
+    }
+    let mut depth = 0u64;
+    let mut boundary = true;
+    while kind(in p) != k_eof() {
+        let start = p.pos;
+        if boundary {
+            if let Option::Some(helper) = header(inout p, in src, width, signed) {
+                if helper.symbol != own && calls(in p, in src, helper.symbol, body, after_body) {
+                    let first = w32(in p.tokens.start, start);
+                    append(inout declarations, in src, first, helper.signature_end);
+                    declarations.extend(in PRIMITIVE_ROW.as_bytes());
+                    append(
+                        inout declarations,
+                        in src,
+                        w32(in p.tokens.start, helper.body),
+                        p.last_end,
+                    );
+                    declarations.extend(in "\n".as_bytes());
+                }
+                continue;
+            }
+            p.pos = start;
+        }
+        let token = kind(in p);
+        if token == k_l_brace() {
+            depth = depth +% 1;
+        } else if token == k_r_brace() && depth != 0 {
+            depth = depth -% 1;
+        }
+        boundary = depth == 0 && (token == k_r_brace() || token == k_semi());
+        advance(inout p);
+    }
+    p.pos = saved;
+    p.last_end = saved_end;
+}
