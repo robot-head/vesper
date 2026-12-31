@@ -12111,7 +12111,7 @@ Aura Web encodes reactive state and derivations in a flat `u32`-indexed `SignalG
 #_infer(
   "[T-MemoPull]",
   $u(bold(m)_tau) = upright("copy") quad w in.not upright("dom")(Sigma) \ Delta ; (Sigma, r : upright("Cap")_(upright("linear")) [upright("ReactiveRead")]) ; Phi ; Gamma tack.r e : tau @ (1, bold(m)_tau) divides { r : upright("ReactiveRead")^(upright("linear")) }$,
-  $Delta ; Sigma ; Phi ; Gamma tack.r upright("memo")(|cap r| med e) : upright("Memo")[tau] @ (1, upright("copy") + upright("pinned")) divides emptyset$,
+  $Delta ; Sigma ; Phi ; Gamma tack.r upright("memo")(|upright("cap") med r| med e) : upright("Memo")[tau] @ (1, upright("copy") + upright("pinned")) divides emptyset$,
 )
 
 #_infer(
