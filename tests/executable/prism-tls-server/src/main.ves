@@ -50,8 +50,22 @@ use @vesper/prism-tls::{
     secure_step_all,
     server_identity,
 };
+use @vesper/prism::pipe::Pipe;
 use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent, StreamingBody};
-use @vesper/prism::server::{ServerConfig, server_config, server_connections};
+use @vesper/prism::server::{
+    Server,
+    ServerConfig,
+    server_answer,
+    server_carry,
+    server_close,
+    server_config,
+    server_connections,
+    server_flush,
+    server_listen,
+    server_port,
+    server_pump,
+    server_receive,
+};
 use @vesper/prism::stream::{BodyEvent, BodyReply};
 use @vesper/prism::websocket::{WsEvent, WsReply, WsSession};
 use @vesper/tcp::{
@@ -84,6 +98,13 @@ const POST_BYTES: u64 = 50000;
 // A client's streams have odd numbers.
 const STREAM_STEP: u32 = 2;
 const FILL: u8 = 120;
+// Longer than a server waits for the peer of a connection it has shut.
+const HOLD_MS: u64 = 2500;
+// A sealed alert: its two bytes, the record type and the tag.
+const SEALED_ALERT_BYTES: u64 = 19;
+const LENGTH_HIGH: u64 = 3;
+const LENGTH_LOW: u64 = 4;
+const LENGTH_RADIX: u64 = 256;
 // The type of a TLS alert record.
 const ALERT_RECORD: u8 = 21;
 // A TLS record's header.
@@ -957,6 +978,167 @@ fn stalls(inout server: SecureServer, inout app: App, in alpn: Str) -> u64
     }
 }
 
+// Whether `bytes` is whole TLS records, the last of them the size of a sealed
+// alert, which is what a goodbye is.
+fn ends_with_goodbye(in bytes: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    let mut last: u64 = 0;
+    while at +% RECORD_HEADER <= bytes.len() {
+        let high = widen_u64(bytes.try_get(at +% LENGTH_HIGH).unwrap_or(0));
+        let low = widen_u64(bytes.try_get(at +% LENGTH_LOW).unwrap_or(0));
+        last = high *% LENGTH_RADIX +% low;
+        at = at +% RECORD_HEADER +% last;
+    }
+    at == bytes.len() && last == SEALED_ALERT_BYTES
+}
+
+// Say goodbye behind what `peer` has to send, and take what comes back until
+// the server closes. The client forgets its keys with its goodbye, so the
+// records are not opened.
+fn leave(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, fd, sent, tls, wire}: Peer,
+    inout raw: ChunkSeq[u8],
+) -> bool eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    tls_close(inout peer.tls);
+    let records = tls_drain(inout peer.tls);
+    peer.wire.extend(in records.as_slice());
+    let start = socket_now_ms();
+    while socket_now_ms() -% start <= PATIENCE_MS {
+        flush(inout peer);
+        turn(inout server, inout app);
+        match socket_receive(peer.fd, inout raw, READ_BYTES) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return true,
+        }
+    }
+    false
+}
+
+// A client that says goodbye behind its request is still sent the response, and
+// then the server's goodbye. One with nothing outstanding is sent the goodbye.
+fn half_closed(inout server: SecureServer, inout app: App) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let port = secure_port(in server);
+    let mut asking = open(port, in "http/1.1");
+    if !handshake(inout server, inout app, inout asking) {
+        return 70;
+    }
+    tls_send(inout asking.tls, in "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n".as_bytes());
+    let mut answered = ChunkSeq::new[u8]();
+    if !leave(inout server, inout app, inout asking, inout answered) || answered.len() < BIG_BYTES {
+        return 71;
+    }
+    if !ends_with_goodbye(in answered.as_slice()) {
+        return 72;
+    }
+    socket_close_fd(asking.fd);
+    let mut idle = open(port, in "http/1.1");
+    if !handshake(inout server, inout app, inout idle) {
+        return 73;
+    }
+    let mut farewell = ChunkSeq::new[u8]();
+    if !leave(inout server, inout app, inout idle, inout farewell)
+        || !ends_with_goodbye(in farewell.as_slice())
+    {
+        return 74;
+    }
+    socket_close_fd(idle.fd);
+    let mut framed = open(port, in "h2");
+    if !handshake(inout server, inout app, inout framed) {
+        return 75;
+    }
+    let mut greeting = ChunkSeq::new[u8]();
+    push_greeting(inout greeting);
+    if !send(inout server, inout app, inout framed, in greeting.as_slice()) {
+        return 76;
+    }
+    for _ in 0..SETTLE_TURNS {
+        drive(inout server, inout app, inout framed);
+    }
+    let mut parting = ChunkSeq::new[u8]();
+    if !leave(inout server, inout app, inout framed, inout parting)
+        || !ends_with_goodbye(in parting.as_slice())
+    {
+        return 77;
+    }
+    socket_close_fd(framed.fd);
+    0
+}
+
+// A layer that passes bytes through, and holds what is to be sent while shut.
+struct Gate {
+    open: bool,
+    // The bytes it has let out.
+    passed: u64,
+}
+
+fn gated(
+    inout gate.{open, passed}: Gate,
+    _connection: u64,
+    inout pipe.{decoded, queued, ready, received, wire}: Pipe,
+) {
+    pipe.ready = true;
+    pipe.decoded.extend(in pipe.received.as_slice());
+    pipe.received.clear();
+    if gate.open {
+        gate.passed = gate.passed +% pipe.queued.len();
+        pipe.wire.extend(in pipe.queued.as_slice());
+        pipe.queued.clear();
+    }
+}
+
+fn carried_turn(inout server: Server, inout app: App, inout gate: Gate) eff [Ffi[TcpNet]] {
+    let _ = server_receive(inout server, STEP_MS);
+    server_pump(inout server, inout gate, gated);
+    server_answer(inout server, inout app, answer);
+    server_pump(inout server, inout gate, gated);
+    server_flush(inout server);
+}
+
+// A response that a layer still holds when its connection is shut is not given
+// up for the time a peer has to close after it.
+fn held_output(inout app: App) -> u64 eff [Ffi[TcpNet]] {
+    let mut server = match server_listen(in loopback(ANY_PORT), server_config()) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 80,
+    };
+    server_carry(inout server);
+    let fd = match socket_connect(in loopback(server_port(in server)), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return 81,
+    };
+    let request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes();
+    let mut gate = Gate { open: false, passed: 0 };
+    let mut got = ChunkSeq::new[u8]();
+    let mut sent: u64 = 0;
+    let start = socket_now_ms();
+    let mut closed = false;
+    while !closed && socket_now_ms() -% start <= PATIENCE_MS {
+        gate.open = socket_now_ms() -% start >= HOLD_MS;
+        if sent < request.len() {
+            match socket_transmit(fd, in request, inout sent) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return 82,
+            }
+        }
+        carried_turn(inout server, inout app, inout gate);
+        match socket_receive(fd, inout got, READ_BYTES) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                closed = true;
+            },
+        }
+    }
+    socket_close_fd(fd);
+    server_close(inout server);
+    if !holds(in got.as_slice(), in "\r\n\r\nhi") || gate.passed != got.len() {
+        return 83;
+    }
+    0
+}
+
 fn run(inout server: SecureServer, inout app: App) -> u64
     eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
     let mut failed = over_http2(inout server, inout app);
@@ -971,6 +1153,9 @@ fn run(inout server: SecureServer, inout app: App) -> u64
     }
     if failed == 0 {
         failed = refusals(inout server, inout app);
+    }
+    if failed == 0 {
+        failed = half_closed(inout server, inout app);
     }
     failed
 }
@@ -990,6 +1175,10 @@ fn main() -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
     secure_close(inout server);
     if failed != 0 {
         return failed;
+    }
+    let held = held_output(inout app);
+    if held != 0 {
+        return held;
     }
     let mut config = server_config();
     config.request_ms = SHORT_MS;

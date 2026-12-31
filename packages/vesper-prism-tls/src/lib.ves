@@ -49,7 +49,9 @@ use @vesper/tls-server::{
     tls_server_drain,
     tls_server_fallback,
     tls_server_feed,
+    tls_server_half_close,
     tls_server_mid_message,
+    tls_server_peer_closed,
     tls_server_send,
 };
 
@@ -280,6 +282,8 @@ fn session_of(inout layer.{ahead}: Layer, id: u64) -> Session eff [Ffi[TcpNet], 
     }
     let mut tls = tls_server(socket_now_secs());
     tls_server_fallback(inout tls, in ALPN_HTTP1.as_bytes());
+    // A client that has said goodbye may still be reading its responses.
+    tls_server_half_close(inout tls);
     Session { id, tls }
 }
 
@@ -315,13 +319,15 @@ fn session_carry(inout session.{tls}: Session, in identity: ServerIdentity, inou
             pipe.queued.clear();
         }
     }
-    if tls_server_closed(in session.tls) {
-        // Nothing more can be said. The peer's goodbye ends the connection as
-        // the end of its stream would.
+    // The peer's goodbye ends its side as the end of its stream would, and what
+    // it is owed still goes unless the handshake was not over.
+    let over = tls_server_closed(in session.tls);
+    if !pipe.failed && !pipe.ending && (over || tls_server_peer_closed(in session.tls)) {
+        pipe.heard_end = true;
+    }
+    if over {
+        // Nothing more can be said.
         pipe.queued.clear();
-        if !pipe.failed && !pipe.ending {
-            pipe.heard_end = true;
-        }
     } else if pipe.ending && pipe.queued.is_empty() {
         close(inout session.tls);
     }

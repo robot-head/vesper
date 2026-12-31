@@ -1569,13 +1569,18 @@ fn h2_settle(
     }
     let idle = now -% client.active_ms;
     if client.lingering {
-        client.dead = (client.peer_ended && !pipe_waiting(in client.pipe)) || idle >= LINGER_MS;
+        client.dead = linger_over(client.peer_ended, pipe_waiting(in client.pipe), idle, config);
         return;
     }
     let drained = h2.sent == h2.output.len();
-    if drained && client.peer_ended && !pipe_waiting(in client.pipe) {
-        // No window can open for what is still to be sent.
-        client.dead = true;
+    if drained && client.peer_ended {
+        // No window can open for what is still to be sent. A layer says its own
+        // goodbye first.
+        if client.pipe.carried {
+            client_linger(inout client, now);
+        } else {
+            client.dead = true;
+        }
         return;
     }
     if drained && http2_finished(in h2) {
@@ -2018,6 +2023,17 @@ fn client_linger(
     client.taken = 0;
 }
 
+// Whether a connection that has shut its side has waited long enough. What a
+// layer still holds has not left: it is under the limit of any send, and the
+// wait for the peer starts once it has gone.
+fn linger_over(peer_ended: bool, holding: bool, idle: u64, config: ServerConfig) -> bool {
+    if holding {
+        config.idle_ms != 0 && idle >= config.idle_ms
+    } else {
+        peer_ended || idle >= LINGER_MS
+    }
+}
+
 // Whether the layer holds part of what the server is waiting for. What the
 // server is not reading is not the peer's delay.
 fn part_held(in client: Client) -> bool {
@@ -2034,7 +2050,7 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
     }
     let idle = now -% client.active_ms;
     if client.lingering {
-        client.dead = (client.peer_ended && !pipe_waiting(in client.pipe)) || idle >= LINGER_MS;
+        client.dead = linger_over(client.peer_ended, pipe_waiting(in client.pipe), idle, config);
         return;
     }
     if client.socket.upgraded {
@@ -2054,7 +2070,9 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
     if connection_state(in client.http) == ConnectionState::StateClosed
         && connection_pending_len(in client.http) == 0
     {
-        if client.peer_ended && !pipe_waiting(in client.pipe) {
+        // A layer says its own goodbye, which lingering asks it for, before
+        // even a peer that has ended is left.
+        if client.peer_ended && !client.pipe.carried {
             client.dead = true;
         } else {
             client_linger(inout client, now);
