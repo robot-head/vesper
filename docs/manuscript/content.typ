@@ -5807,17 +5807,32 @@ A module of the package imports the functions with `use self::sys::stdio::{fclos
 
 *Review limitation:* MPK and Arm permission overlays alone are fault-containment mechanisms, not sandboxes against hostile native code: unprivileged instructions, signal paths, and system calls can change access rights. An adversarial boundary requires independently verified instruction and control-flow restrictions plus syscall confinement, or process/Wasm isolation.
 
-To get Omniglot-style spatial memory safety without copying multi-megabyte storage or network buffers across IPC boundaries, Vesper Bridge provides two handler tiers for `handle Ffi[Lib]`.
+To give foreign code Omniglot-style spatial memory safety without moving it into another process, Vesper Bridge has two tiers for a library's calls, `direct` and `isolated(mpk)`. The tier is a setting of the build, not of a handler: source code calls a module's functions the same way in both, under `eff [Ffi[<name>]]`, and no `handle` form selects a tier. A comment line in the root module of the package being built (`src/lib.ves`, or `src/main.ves` when there is no `src/lib.ves`) sets the tier of one system module:
 
-The *direct native handler* (`unsafe handle Ffi[Lib] direct`) emits a raw System V or AAPCS64 `call` instruction directly on the current fiber's 64 KiB virtual stack slab (\~0 ns overhead). It is reserved for kernel VDSO/`liburing` syscalls and verified libraries.
+```vesper
+// @export vsys codec isolated(mpk)
+```
 
-The *hardware domain-isolated handler* (`handle Ffi[Lib] isolated(mpk)`) uses *Intel Memory Protection Keys (`WRPKRU`)* on `x86_64` and *Arm Permission Overlay Extension (`POR_EL0`)* on `AArch64` to partition virtual memory into three hardware page-table domains inside one address space:
+The *direct tier*, which a module with no such line has, is a plain native call of the C function on the caller's stack. It suits kernel VDSO and `liburing` calls and verified libraries.
 
-- *Domain 0 (Vesper Host):* Fiber stacks (`FiberHeader`), evidence vectors, and private Vesper structs.
-- *Domain 1 (Shared Zero-Copy I/O Arena):* Registered `ByteSlice`, Arrow, and `io_uring` buffers passed as `in` (mapped read-only in C's key mask) or `inout` (mapped read-write in C's key mask).
-- *Domain 2 (Foreign Sandbox Heap):* Private allocator heap, stack, and globals belonging to `Lib`.
+The *hardware domain-isolated tier* uses *Intel Memory Protection Keys (`WRPKRU`)* on `x86_64` and *Arm Permission Overlay Extension (`POR_EL0`)* on `AArch64` to keep C out of Vesper's memory inside one address space. The program takes three protection keys when it starts:
 
-At the FFI trampoline (on Linux `x86_64` with `OSPKE`, supporting 16 protection keys at 4 KiB page granularity, or `AArch64` kernels exposing `FEAT_S1POE`; macOS and Windows fall back to direct or out-of-process execution), codegen emits a serializing `WRPKRU` (~20--35 cycles on modern Intel/AMD cores) or `MSR POR_EL0; ISB` sequence revoking accidental read/write access to Domain 0 pages, pivots `rsp`/`sp` to Domain 2's stack, invokes C on page-aligned Domain 1 buffers, restores Domain 0 permissions on return, and validates the result. Because unprivileged foreign machine code could itself execute `WRPKRU`, `isolated(mpk)` is strictly a zero-copy bug-containment fence for trusted C libraries, whereas untrusted third-party plugins run inside *Vesper Nexus* WebAssembly sandboxes (#link(<ch-16>)[Chapter 17]).
+- *Host:* Vesper's heap allocations, stacks and global data. C can neither read nor write them.
+- *Loans:* Memory C may read and not write.
+- *Foreign:* The library's own allocations and the stack its calls run on.
+
+Each call runs C on a fresh stack with guard pages, under the restricted rights, and restores the host's rights on return. A call maps and protects that stack with system calls, so it costs far more than a direct call. Memory that none of the three keys tags, such as the C library's own data, stays accessible to C.
+
+An argument is a number, a `bool`, an `enum`, a handle, or a pointer to one integer or `c struct` value. A pointer argument is lent for the call: C can read what it points to, and can write it only for `inout` and `out`, whose writes the caller sees on return. A write through an `in` pointer faults. A slice, string, mapping, callback or variadic parameter cannot cross the fence, and the build refuses a program that calls such a function in this tier.
+
+The tier needs the following, and `vesper build` refuses a program that lacks one of the first three:
+
+- An executable built by `vesper build` for Linux on `x86_64` or `AArch64`. `vesper build --lib`, `vesper jit` and `vesper run` do not accept the tier.
+- A `link static` module whose archive is in a `--link-search` directory and has its BLAKE3 digest in a `vsys_artifact` record of `Loom.lock`. An archive that the workspace or the package's own objects provide does not qualify.
+- Archive members that are relocatable ELF objects without link-time optimization and without a `WRPKRU`, `XRSTOR` or `MSR POR_EL0` instruction.
+- A processor and kernel with protection keys (`OSPKE` on `x86_64`, `FEAT_S1POE` on `AArch64`). Without them, the program stops at its first isolated call with `vesper: isolated(mpk) cannot establish hardware domains`.
+
+The instruction scan reads the archive alone, so C that changes page rights through another library or a system call escapes the fence. `isolated(mpk)` is a bug-containment fence for trusted C libraries, whereas untrusted third-party plugins run inside *Vesper Nexus* WebAssembly sandboxes (#link(<ch-16>)[Chapter 17]).
 
 === 16.5 Self-Hosted Wire Layout and ABI Verifier (`@vesper/bridge`)
 <ch-15-5>
@@ -6791,7 +6806,14 @@ The language server is factored across self-hosted Vesper packages (`packages/ve
 
 === 19.1 Canonical Formatting and Substructural Static-Analysis Guarantees
 <ch-18-1>
-Stylus uses the lossless concrete syntax tree to retain comments, blank lines, and attributes while formatting code. The formatter lowers nodes to a Wadler-Lindig / Oppen document algebra, handling unexpanded `sugar` `PhraseSkeleton` clauses, lexically tiered operators, tagged literals (#link(<ch-6-sugar>)[Section 7.5]), `macro { ... }` quotations (#link(<ch-6-4>)[Section 7.4]), and partial IDE buffers without resolving imports or running macro plugins. Its contract requires zero configuration, deterministic output, idempotence (`fmt(fmt(src)) == fmt(src)`), and preservation of the non-trivia token stream and every comment. These formatting obligations are distinct from the LL(2) surface-grammar guarantees in #link(<ch-2>)[Chapter 2].
+Stylus uses the lossless concrete syntax tree to retain comments, blank lines, and attributes while formatting code. The formatter lowers nodes to a Wadler-Lindig / Oppen document algebra, handling unexpanded `sugar` `PhraseSkeleton` clauses, lexically tiered operators, tagged literals (#link(<ch-6-sugar>)[Section 7.5]), `macro { ... }` quotations (#link(<ch-6-4>)[Section 7.4]), and partial IDE buffers without resolving imports or running macro plugins. Its contract requires zero configuration, deterministic output, idempotence (`fmt(fmt(src)) == fmt(src)`), and preservation of every comment. These formatting obligations are distinct from the LL(2) surface-grammar guarantees in #link(<ch-2>)[Chapter 2].
+
+`vesper fmt` changes whitespace and makes two normalizations to the non-trivia token stream:
+
++ *Trailing commas.* A delimited list ends in a comma when it breaks across lines and has none when it fits on one line. A list keeps its commas as written where a comment follows its last element, where it is a parenthesized list of fewer than two elements (`(a,)` is a tuple), and in `match` arms, `eff [...]` rows, index brackets, `Later[k, T]` types and the patterns of `sugar` rules.
++ *Imports.* Module-level `use` statements with no blank line or comment between them form a run. Within a run, statements that import from the same module merge into one, duplicate names are dropped, a single name loses its braces, and names and then modules sort by their bytes. A braced list that does not fit on one line takes one name per line. The formatter does not merge or sort a `pub use`, a `use model`, a statement with a comment directly above it or on its line, or an import inside a `test` block.
+
+`vesper fmt --proof-comments` formats only the `// @verify` clauses, wrapping long expressions inside their comments.
 
 Rust's `cargo clippy` runs on HIR and MIR without modal kinds, disjoint field-tree projections, or lexical effect rows, so it cannot flag over-broad struct borrows, redundant heap authority, or sub-optimal modal bounds. Vesper Lint queries the checked HIR and place-capability state directly to report five substructural systems lints:
 
@@ -8209,7 +8231,7 @@ Before investing tactic effort proving a candidate invariant in `Specs.lean` (#l
 
 Adopting Vesper in existing C and Rust codebases requires incremental module-by-module migration. `vesper migrate` uses Vesper C and Rust readers plus borrow summaries to synthesize declarative `.vsys` ABI manifests (#link(<ch-15-3>)[Section 16.3]), padding-verified `wire struct` layouts, Vesper functions that lift `&'a mut self` field accesses into lifetime-free disjoint `inout self.{f1, f2}` projections (`[T-CallProj]`), and `Mode::Linear` obligations for `#[must_use]` handles and RAII transaction guards.
 
-During incremental migration from C or Rust, `@differential_shadow` executes the legacy foreign function inside #link(<ch-15-4>)[Section 16.4]'s 1.5 ns Hardware MPK/PKRU sandbox side-by-side with the migrated Vesper function across millions of concolic fuzz inputs, verifying bit-identical outputs and buffer mutations before retiring legacy code. For Vesper's own compiler and runtime differential testing, `crates/vesper-oracles` (`*42` arithmetic, resource, Lean, and lexer oracles) remains intentionally written in Rust so oracle bugs do not correlate with the self-hosted Vesper implementation.
+During incremental migration from C or Rust, `@differential_shadow` executes the legacy foreign function side-by-side with the migrated Vesper function across millions of concolic fuzz inputs, verifying bit-identical outputs and buffer mutations before retiring legacy code. For Vesper's own compiler and runtime differential testing, `crates/vesper-oracles` (`*42` arithmetic, resource, Lean, and lexer oracles) remains intentionally written in Rust so oracle bugs do not correlate with the self-hosted Vesper implementation.
 
 === 22.2 `ChoiceTape` Property Tests and `Arbitrary`
 <ch-21-2>
@@ -8355,7 +8377,7 @@ fn vesper_parse_batch_header(
     Ok(hdr.base_offset.to_native())
 }
 
-// 3. Hardware MPK-isolated differential fuzz harness (vesper fuzz --differential):
+// 3. Differential fuzz harness (vesper fuzz --differential):
 @differential_shadow
 fn shadow_verify_legacy_vs_vesper(
     in raw_input: ByteSlice,
@@ -8363,10 +8385,8 @@ fn shadow_verify_legacy_vs_vesper(
     let mut legacy_crc: u32 = 0;
     let mut legacy_cnt: i32 = 0;
 
-    // Executes C/Rust inside Hardware Domain 2 (~20-35 cycle WRPKRU / POR_EL0 fence, Section 16.4):
-    let legacy_rc = handle Ffi[LegacyCodecAbi] isolated(mpk) in {
-        legacy_parse_batch_header(in raw_input.as_slice(), inout legacy_crc, inout legacy_cnt)
-    };
+    // Calls the C/Rust implementation:
+    let legacy_rc = legacy_parse_batch_header(in raw_input.as_slice(), inout legacy_crc, inout legacy_cnt);
 
     let mut v_stats = DecoderStats { last_crc: 0, record_count: 0 };
     let vesper_res = handle Fail[WireLayoutError] in {

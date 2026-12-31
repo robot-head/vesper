@@ -30,7 +30,7 @@ use self::exprs::{Ex, Hx, P_BIND, P_WILD, X_HANDLE, nested_instance, nested_name
 use self::lower::{E_INVALID, U_EFFECT, U_MATCH, VErr, ap, err, tx, unsup};
 
 const NONE32: u32 = 4294967295;
-const NONE: u64 = 18446744073709551615;
+const U64_MAX: u64 = 18446744073709551615;
 // An `Exit`'s words: the value returned and the owner it leaves.
 const EXIT_WORDS: u64 = 2;
 
@@ -308,18 +308,22 @@ fn alias_or(in p: Program, at: u64, s: u32) -> u32 {
 // ----- rewriting functions --------------------------------------------------------
 
 // A row for function `name` with header `(ha, hn)` and the blocks of `f`,
-// where instruction `(eb, ek)` (NONE: none) gets operands `(ea, en)` and
-// instructions whose destination `dead` holds are dropped.
+// where the instruction `rewrite` names gets its new operands and instructions
+// whose destination `dead` holds are dropped.
+copy struct OperandRewrite {
+    block: u64,
+    instruction: u64,
+    args: u64,
+    count: u64,
+}
+
 fn rebuild(
     inout p: Program,
     f: FnRow,
     name: u32,
     ha: u64,
     hn: u64,
-    eb: u64,
-    ek: u64,
-    ea: u64,
-    en: u64,
+    rewrite: Option[OperandRewrite],
     in dead: ChunkSeq[u32],
 ) -> FnRow {
     let b0 = p.blocks.len();
@@ -331,9 +335,11 @@ fn rebuild(
             if has32(in dead, i.dest) {
                 continue;
             }
-            if bi == eb && k == ek {
-                i.a = ea;
-                i.n = en;
+            if let Option::Some(to) = rewrite {
+                if bi == to.block && k == to.instruction {
+                    i.a = to.args;
+                    i.n = to.count;
+                }
             }
             p.insts.push(i);
         }
@@ -865,24 +871,21 @@ fn specialize_function_arguments(
             }
             let en = p.ops.len() -% a;
             let none = ChunkSeq::new[u32]();
-            let row = rebuild(inout p, cur, name, cur.ha, cur.hn, b, k, a, en, in none);
-            install(inout p, inout idx, row);
-            queue.push(name);
-        }
-        if scratch.dead.len() > 0 {
-            let cur = fn_at(in p.fns.as_slice(), w(u32_at(in idx, w(name))) -% 1);
             let row = rebuild(
                 inout p,
                 cur,
                 name,
                 cur.ha,
                 cur.hn,
-                NONE,
-                NONE,
-                0,
-                0,
-                in scratch.dead,
+                Option::Some(OperandRewrite { block: b, instruction: k, args: a, count: en }),
+                in none,
             );
+            install(inout p, inout idx, row);
+            queue.push(name);
+        }
+        if scratch.dead.len() > 0 {
+            let cur = fn_at(in p.fns.as_slice(), w(u32_at(in idx, w(name))) -% 1);
+            let row = rebuild(inout p, cur, name, cur.ha, cur.hn, Option::None, in scratch.dead);
             install(inout p, inout idx, row);
         }
     }
@@ -1115,14 +1118,14 @@ fn exists(in idx: ChunkSeq[u32], name: u32) -> bool {
     u32_at(in idx, w(name)) != 0
 }
 
-// The type of value `v` in the value table, or NONE32.
-fn ef_value(in ef: EF, v: u32) -> u32 {
+// The type of value `v` in the value table.
+fn ef_value(in ef: EF, v: u32) -> Option[u32] {
     for i in 0..ef.vv.len() {
         if u32_at(in ef.vv, i) == v {
-            return u32_at(in ef.vt, i);
+            return Option::Some(u32_at(in ef.vt, i));
         }
     }
-    NONE32
+    Option::None
 }
 
 // `values.insert(v, t)`.
@@ -1473,30 +1476,30 @@ fn why_text(k: u8) -> Str {
     }
 }
 
-fn find32(in keys: ChunkSeq[u32], x: u32) -> u64 {
+fn find32(in keys: ChunkSeq[u32], x: u32) -> Option[u64] {
     for i in 0..keys.len() {
         if u32_at(in keys, i) == x {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 // The type of value `v` in block `bi` of `ef`: the value table, else the
-// block's instruction that defines it, or NONE32.
-fn block_value_type(in ef: EF, bi: u64, v: u32) -> u32 {
+// block's instruction that defines it.
+fn block_value_type(in ef: EF, bi: u64, v: u32) -> Option[u32] {
     let t = ef_value(in ef, v);
-    if t != NONE32 {
+    if t.is_some() {
         return t;
     }
     let blk = blk_at(in ef.blocks.as_slice(), bi);
     for k in 0..blk.ic {
         let i = ins_at(in ef.ins.as_slice(), add(blk.i0, k));
         if i.dest == v {
-            return i.ty;
+            return Option::Some(i.ty);
         }
     }
-    NONE32
+    Option::None
 }
 
 // Retain capacity across clauses. Calls and their resumed values, tails and
@@ -1596,12 +1599,14 @@ fn tail_resumptive(
                 if u32_at(in work.counts, w(callee)) != 1 || has32(in work.reads, arg) {
                     return 6;
                 }
-                let at = find32(in work.calls, i.dest);
-                if at == NONE {
-                    work.calls.push(i.dest);
-                    work.values.push(arg);
-                } else {
-                    let ok = work.values.try_set(at, arg);
+                match find32(in work.calls, i.dest) {
+                    Option::Some(at) => {
+                        let ok = work.values.try_set(at, arg);
+                    }
+                    Option::None => {
+                        work.calls.push(i.dest);
+                        work.values.push(arg);
+                    }
                 }
             }
         }
@@ -1667,8 +1672,11 @@ fn tail_resumptive(
             }
         }
         if is_return && !has32(in work.tails, r) {
-            let t = block_value_type(in ef, bi, r);
-            if t == NONE32 || c.types.name(t) != never {
+            let returns_never = match block_value_type(in ef, bi, r) {
+                Option::Some(t) => c.types.name(t) == never,
+                Option::None => false,
+            };
+            if !returns_never {
                 return 8;
             }
         }
@@ -1686,8 +1694,7 @@ fn tail_resumptive(
                 continue;
             }
             if i.op == Op::Bind {
-                let at = find32(in work.calls, n32(p.op(i.a)));
-                if at != NONE {
+                if let Option::Some(at) = find32(in work.calls, n32(p.op(i.a))) {
                     let a = p.ops.len();
                     p.put(w(u32_at(in work.values, at)), Tag::Value);
                     for q in inc(i.a)..add(i.a, i.n) {
@@ -1701,15 +1708,14 @@ fn tail_resumptive(
         blk.i0 = i0;
         blk.ic = ins.len() -% i0;
         if blk.term == Term::Return {
-            let at = find32(in work.calls, n32(p.op(blk.ta)));
-            if at != NONE {
+            if let Option::Some(at) = find32(in work.calls, n32(p.op(blk.ta))) {
                 let v = u32_at(in work.values, at);
                 let ta = p.ops.len();
                 p.put(w(v), Tag::Value);
                 blk.ta = ta;
                 blk.tn = 1;
                 if result == NONE32 {
-                    result = ef_value(in ef, v);
+                    result = ef_value(in ef, v).unwrap_or(NONE32);
                     if result == NONE32 {
                         for q in i0..ins.len() {
                             let x = ins_at(in ins.as_slice(), q);
@@ -1783,7 +1789,7 @@ pub struct Site {
     caps: ChunkSeq[u32],
 }
 
-fn ev_param(in s: Site, capture: u32) -> u64 {
+fn ev_param(in s: Site, capture: u32) -> Option[u64] {
     find32(in s.evc, capture)
 }
 
@@ -1810,13 +1816,13 @@ fn d_eff(in names: Names, in a: Str, e: u32, in b: Str) -> ChunkSeq[u8] {
     d
 }
 
-// The clause of operation `op` (symbol) at `s`, or NONE.
-fn clause_of(in s: Site, op: u32) -> u64 {
+// The clause of operation `op` (symbol) at `s`.
+fn clause_of(in s: Site, op: u32) -> Option[u64] {
     // a map: the last clause of a name wins
-    let mut at = NONE;
+    let mut at: Option[u64] = Option::None;
     for i in 0..s.on.len() {
         if u32_at(in s.on, i) == op {
-            at = i;
+            at = Option::Some(i);
         }
     }
     at
@@ -1888,23 +1894,27 @@ fn specialize(
                         opn.push(c.names.byte(callee, q));
                     }
                     let op = c.names.intern(in opn.as_slice());
-                    let ci = clause_of(in s, op);
-                    if ci == NONE {
-                        let mut d = tx("operation ");
-                        c.names.write(callee, inout d);
-                        ap(inout d, " without a clause");
-                        Fail::raise(uerr(in c.names, old, sink d));
-                    }
+                    let ci = match clause_of(in s, op) {
+                        Option::Some(ci) => ci,
+                        Option::None => {
+                            let mut d = tx("operation ");
+                            c.names.write(callee, inout d);
+                            ap(inout d, " without a clause");
+                            Fail::raise(uerr(in c.names, old, sink d))
+                        }
+                    };
                     arguments.clear();
                     let ca = u64_at(in s.oca, ci);
                     for q in ca..add(ca, u64_at(in s.ocn, ci)) {
                         let cn = u32_at(in s.cap, q);
-                        let e = ev_param(in s, cn);
-                        if e == NONE {
-                            let mut d = tx("no evidence for capture ");
-                            c.names.write(cn, inout d);
-                            Fail::raise(err(E_INVALID, sink d));
-                        }
+                        let e = match ev_param(in s, cn) {
+                            Option::Some(e) => e,
+                            Option::None => {
+                                let mut d = tx("no evidence for capture ");
+                                c.names.write(cn, inout d);
+                                Fail::raise(err(E_INVALID, sink d))
+                            }
+                        };
                         let at = read_argument(
                             inout p,
                             inout ef,
@@ -1998,7 +2008,7 @@ fn specialize(
                 nested_of(inout c.names, in p, in ex, new, i, inout news);
             } else if i.op == Op::Indirect {
                 let callee = n32(p.op(i.a));
-                let mut ty = ef_value(in ef, callee);
+                let mut ty = ef_value(in ef, callee).unwrap_or(NONE32);
                 if ty == NONE32 {
                     for q in 0..r#out.len() {
                         let x = ins_at(in r#out.as_slice(), q);
@@ -2324,7 +2334,7 @@ fn site(
         let capture_count = s.cap.len() -% first_capture;
         for q in 0..capture_count {
             let pn = u32_at(in cf.pn, q);
-            if ev_param(in s, pn) == NONE {
+            if ev_param(in s, pn).is_none() {
                 let local = alias_or(in p, aliases, pn);
                 let mut t = tx("$ev");
                 t.extend(in work.number.as_slice());
@@ -2417,11 +2427,9 @@ fn site(
     work.arguments.clear();
     for q in 0..bf.pn.len() {
         let pn = u32_at(in bf.pn, q);
-        let ei = find32(in s.evn, pn);
-        let root = if ei != NONE {
-            u32_at(in s.evl, ei)
-        } else {
-            alias_or(in p, aliases, pn)
+        let root = match find32(in s.evn, pn) {
+            Option::Some(ei) => u32_at(in s.evl, ei),
+            Option::None => alias_or(in p, aliases, pn),
         };
         let at = read_argument(
             inout p,
@@ -2552,7 +2560,7 @@ fn is_region_block(in names: Names, in ex: Ex, x: Hx, region: u32, active: bool)
             return false;
         }
         let d = widen_u64(c -% 48);
-        if v > (NONE -% d) / 10 {
+        if v > (U64_MAX -% d) / 10 {
             return false;
         }
         v = (v *% 10) +% d;
@@ -2590,7 +2598,7 @@ pub fn evidence(
     let mut entries = take_vector[u32](inout c.types.work.ids);
     entries.push(entry);
     let skip = ChunkSeq::new[u64]();
-    let mut at: u64 = 0;
+    let mut at: Option[u64] = Option::None;
     let sites = evidence_from(
         inout c,
         inout p,
@@ -2622,7 +2630,7 @@ pub fn evidence_from(
     in entries: ChunkSeq[u32],
     regions_active: bool,
     in skip: ChunkSeq[u64],
-    inout at: u64,
+    inout at: Option[u64],
 ) -> Sites eff [Fail[VErr]] {
     let mut idx = take_vector[u32](inout c.types.work.ids);
     for i in 0..p.fns.len() {
@@ -2673,12 +2681,14 @@ pub fn evidence_from(
                     let mut t = tx("$cap");
                     push_decimal(inout t, x.s0);
                     let cs = c.names.intern(in t.as_slice());
-                    let at = find32(in work.rows.capabilities, cs);
-                    if at == NONE {
-                        work.rows.capabilities.push(cs);
-                        work.rows.regions.push(x.label -% 1);
-                    } else {
-                        let ok = work.rows.regions.try_set(at, x.label -% 1);
+                    match find32(in work.rows.capabilities, cs) {
+                        Option::Some(at) => {
+                            let ok = work.rows.regions.try_set(at, x.label -% 1);
+                        }
+                        Option::None => {
+                            work.rows.capabilities.push(cs);
+                            work.rows.regions.push(x.label -% 1);
+                        }
                     }
                 }
                 if x.effect != fail && x.effect != region {
@@ -2705,7 +2715,7 @@ pub fn evidence_from(
             Option::None => Fail::raise(err(E_INVALID, tx("missing handler position"))),
         };
         let name = position.function;
-        at = (w(name) << 32) | n;
+        at = Option::Some((w(name) << 32) | n);
         let b = position.block;
         let k = position.instruction;
         let f = load_fn(in p, in idx, name);

@@ -610,9 +610,17 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
 
   for (const representative of [
     'pkgs/warp.html',
+    'pkgs/warp-wheel.html',
+    'pkgs/warp-shard.html',
+    'pkgs/tcp.html',
+    'pkgs/prism.html',
+    'pkgs/prism-region.html',
     'pkgs/prism-h3.html',
+    'pkgs/prism-websocket.html',
     'pkgs/quarry-txn.html',
     'pkgs/aether-kvm.html',
+    'pkgs/alloc-dma.html',
+    'pkgs/alloc-vm.html',
     'pkgs/chorus.html',
     'pkgs/chrono.html',
     'pkgs/flux.html',
@@ -620,13 +628,20 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
     'pkgs/aura.html',
     'pkgs/tensor.html',
     'pkgs/crypto.html',
+    'pkgs/vault-cpu.html',
+    'pkgs/grammar.html',
+    'pkgs/grammar-secret.html',
     'pkgs/anvil.html',
     'pkgs/tempest.html',
     'pkgs/doc.html',
     'pkgs/egraph.html',
     'pkgs/compiler.html',
     'pkgs/lanes.html',
+    'pkgs/tool-confine.html',
+    'pkgs/tool-gvisor.html',
     'pkgs/tool-fetch.html',
+    'pkgs/tool-registry.html',
+    'pkgs/loom-local.html',
     'pkgs/loom-sources.html',
     'pkgs/loom-verify.html',
   ]) {
@@ -729,6 +744,8 @@ test('debugger scopes, types and fails like the compiler', () => {
     ['enum Problem { Bad } type Alias = Problem; type Again = Alias; fn main() -> i64 { handle Fail[Again] in { Fail::raise(Problem::Bad) } with { return v => v, raise(e, _) => 42 } }', '42'],
     ['fn catch[E: copy](e: E) -> i64 { handle Fail[E] in { Fail::raise(e) } with { return v => v, raise(_e, _) => 42 } } fn main() -> i64 { catch[Option[i64]](Option::Some(1)) }', '42'],
     ['type R = Result[i64, i64]; fn f() -> R { let x: Result[i64, i64] = Err(42); let y = x?; Ok(y) } fn main() -> i64 { match f() { Ok(v) => v, Err(e) => e +% 1 } }', '43'],
+    ['fn main() -> i64 { let mut a = [10, 12, 14]; for x in inout a { x +%= 2; } a[0] +% a[1] +% a[2] }', '42'],
+    ['copy struct Cell { v: u64 } fn bump(inout s: Slice[Cell]) { for c in inout s { c.v +%= 5; } } fn main() -> u64 { let mut q = ChunkSeq::new[Cell](); q.push(Cell { v: 10 }); q.push(Cell { v: 17 }); q.push(Cell { v: 10 }); let end = q.len(); bump(inout q[1..end]); (q.try_get(0) ?? Cell { v: 0 }).v +% (q.try_get(1) ?? Cell { v: 0 }).v +% (q.try_get(2) ?? Cell { v: 0 }).v +% u64::MIN }', '47'],
   ];
   for (const [program, expected] of cases) {
     assert.equal(traceProgram(program).output, expected, program);
