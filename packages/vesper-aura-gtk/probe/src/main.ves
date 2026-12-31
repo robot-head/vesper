@@ -112,6 +112,7 @@ use @vesper/aura-gtk::{
     inbox_try_recv,
     intern,
     layout_none,
+    layout_of,
     list_stats,
     live_widgets,
     load_css,
@@ -126,6 +127,7 @@ use @vesper/aura-gtk::{
     press_close,
     pump,
     render,
+    render_view,
     resolve_close,
     save_png,
     screenshot,
@@ -142,10 +144,19 @@ use @vesper/aura-gtk::{
     visible_rows,
     write,
 };
+use @vesper/aura::builder::{VIEW_ROOT, View, button, encode_view, label, row, text_input, view};
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
 const SESSION: u64 = 1;
 const LIST_SESSION: u64 = 2;
+const VIEW_SESSION: u64 = 13;
+// The keys and handlers of the view the view session builds.
+const VIEW_NAME: u64 = 1;
+const VIEW_ROW: u64 = 2;
+const VIEW_SAVE: u64 = 3;
+const VIEW_STATUS: u64 = 4;
+const VIEW_NAME_HANDLER: u64 = 301;
+const VIEW_SAVE_HANDLER: u64 = 302;
 
 // @vesper/aura's default limits: nodes, children, depth, properties,
 // subscriptions, text bytes, total text bytes, patches.
@@ -1324,6 +1335,83 @@ fn check_grid_pixels(in shot: Image) -> bool eff [Ffi[StdFs]] {
 }
 
 // A second window for the virtual list checks: its own session, closed clean.
+// A name field over a row of a button and its status. Without `side_by_side`
+// the row's key names a label instead.
+fn sample_view(side_by_side: bool) -> View {
+    let mut v = view();
+    text_input(inout v, VIEW_ROOT, VIEW_NAME, in "Name", in "Ada".as_bytes(), VIEW_NAME_HANDLER);
+    if side_by_side {
+        row(inout v, VIEW_ROOT, VIEW_ROW, in "Actions");
+        button(inout v, VIEW_ROW, VIEW_SAVE, in "Save", VIEW_SAVE_HANDLER);
+        label(inout v, VIEW_ROW, VIEW_STATUS, in "Unsaved");
+    } else {
+        label(inout v, VIEW_ROOT, VIEW_ROW, in "Saved");
+    }
+    v
+}
+
+// `v` renders, GTK holds its tree and every group's layout.
+fn shows(inout ui: Gtk, in v: View) -> bool
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    match render_view(inout ui, in v) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return false,
+    }
+    pump(inout ui);
+    let tree = encode_view(in v);
+    audit(in ui, tree.words.as_slice(), tree.text.as_slice())
+}
+
+fn check_view(inout ui: Gtk) -> bool
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let with_row = sample_view(true);
+    if !shows(inout ui, in with_row) {
+        return failure(in "a built view did not reach GTK");
+    }
+    if layout_of(in ui, VIEW_ROOT).kind != LAYOUT_VSTACK
+        || layout_of(in ui, VIEW_ROW).kind != LAYOUT_HSTACK
+    {
+        return failure(in "a built view's groups were not arranged");
+    }
+    if !click(inout ui, VIEW_SAVE) {
+        return failure(in "the view's button refused a click");
+    }
+    pump(inout ui);
+    match next_event(inout ui) {
+        Option::Some(e) => {
+            if e.handler != VIEW_SAVE_HANDLER {
+                return failure(in "the view's click reached the wrong handler");
+            }
+        },
+        Option::None => return failure(in "the view's click was not routed"),
+    }
+    let without_row = sample_view(false);
+    if !shows(inout ui, in without_row) {
+        return failure(in "a key that stopped being a row was refused");
+    }
+    let again = sample_view(true);
+    if !shows(inout ui, in again) || layout_of(in ui, VIEW_ROW).kind != LAYOUT_HSTACK {
+        return failure(in "a row that came back was not arranged");
+    }
+    true
+}
+
+fn view_session() -> bool
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let l = limits();
+    let mut ui = match open(VIEW_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the view window"),
+    };
+    present(in ui);
+    let passed = check_view(inout ui);
+    let report = close(sink ui);
+    if passed && report.still_alive != 0 {
+        return failure(in "the view session left GTK widgets alive");
+    }
+    passed
+}
+
 fn list_session() -> bool
     eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
     let l = limits();
@@ -1751,6 +1839,7 @@ const NUL_SESSION: u64 = 9;
 const CLEARED_SESSION: u64 = 12;
 // The probe's exit statuses for the groups after the first session.
 const EXIT_DISPATCH: i64 = 8;
+const EXIT_VIEW: i64 = 11;
 const EXIT_TREE: i64 = 9;
 const KEY_BASE: u64 = 1;
 const KEY_LIMIT: u64 = 5;
@@ -3083,6 +3172,9 @@ fn main() -> i64
     }
     if !list_session() {
         return 5;
+    }
+    if !view_session() {
+        return EXIT_VIEW;
     }
     if !shot_session() {
         return 6;
