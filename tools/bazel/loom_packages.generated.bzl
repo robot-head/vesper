@@ -344,6 +344,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-prism-response-wire",
     "packages/vesper-prism-router",
     "packages/vesper-prism-target",
+    "packages/vesper-prism-tls",
     "packages/vesper-prism-warp-endpoint-alloc",
     "packages/vesper-prism-warp-endpoint-check",
     "packages/vesper-prism-warp-live",

@@ -1,0 +1,1003 @@
+// A @vesper/prism-tls server and its TLS clients over loopback, in one thread:
+// neither side blocks, so each helper turns the server while it sends or waits.
+use @vesper/flux-tls::{
+    TlsClient,
+    TlsError,
+    tls_client_trusted,
+    tls_close,
+    tls_closed,
+    tls_connected,
+    tls_drain,
+    tls_feed,
+    tls_send,
+    trust_pem,
+    trust_store_new,
+};
+use @vesper/prism-hpack::{
+    HpackHeaderBlock,
+    HpackLimits,
+    HpackZeroDecoder,
+    decode_hpack_zero,
+    hpack_zero_decoder,
+};
+use @vesper/prism-hpack::encoder::hpack_write_field;
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-http2::{
+    HTTP2_ACK,
+    HTTP2_CLIENT_PREFACE,
+    HTTP2_DATA_FRAME,
+    HTTP2_END_HEADERS,
+    HTTP2_END_STREAM,
+    HTTP2_FRAME_HEADER_BYTES,
+    HTTP2_HEADERS_FRAME,
+    HTTP2_INITIAL_WINDOW,
+    HTTP2_INITIAL_WINDOW_SIZE,
+    HTTP2_MAX_WINDOW,
+    HTTP2_SETTINGS_FRAME,
+    HTTP2_SETTING_BYTES,
+    HTTP2_SETTING_ID_BYTES,
+    HTTP2_WINDOW_UPDATE_FRAME,
+    append_http2_frame_header,
+    append_http2_number,
+    append_http2_window_update,
+    read_http2_frame,
+};
+use @vesper/prism-tls::{
+    SecureServer,
+    secure_close,
+    secure_listen,
+    secure_port,
+    secure_step_all,
+    server_identity,
+};
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent, StreamingBody};
+use @vesper/prism::server::{ServerConfig, server_config, server_connections};
+use @vesper/prism::stream::{BodyEvent, BodyReply};
+use @vesper/prism::websocket::{WsEvent, WsReply, WsSession};
+use @vesper/tcp::{
+    NetError,
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+// How long a helper waits for what it expects.
+const PATIENCE_MS: u64 = 20000;
+const READ_BYTES: u64 = 65536;
+const MAX_FRAME: u64 = 16384;
+const SHORT_MS: u64 = 200;
+// Turns enough for the server to do all it can with what it was sent.
+const SETTLE_TURNS: u64 = 200;
+// A time inside the validity of the certificates in `data`.
+const NOW: u64 = 1830000000;
+const BIG_BYTES: u64 = 1048576;
+// More 1 MiB responses than the server's queue and the socket buffers hold.
+const BIG_REQUESTS: u64 = 16;
+// A request body of several TLS records and HTTP/2 frames.
+const POST_BYTES: u64 = 50000;
+// A client's streams have odd numbers.
+const STREAM_STEP: u32 = 2;
+const FILL: u8 = 120;
+// The type of a TLS alert record.
+const ALERT_RECORD: u8 = 21;
+// A TLS record's header.
+const RECORD_HEADER: u64 = 5;
+// More than the head of a response here takes.
+const HEAD_BYTES: u64 = 200;
+
+// A masked, final text frame's first byte, and the mask bit of its second.
+const WS_TEXT: u8 = 129;
+const WS_MASKED: u8 = 128;
+const WS_MASK_BYTES: u64 = 4;
+
+const BLOCK_BYTES: u64 = 65536;
+const BLOCK_FIELDS: u64 = 64;
+// A dynamic table size update to zero, which starts a client's first block
+// once the server has advertised no table.
+const EMPTY_TABLE_UPDATE: u8 = 0x20;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+
+// The first byte of the path picks what the handler does.
+const AT_BIG: u8 = 98;
+const AT_CLOSE: u8 = 99;
+const AT_STREAM: u8 = 115;
+const AT_WEBSOCKET: u8 = 119;
+
+struct App {
+    // Calls to the handlers, counted from the start of a streamed response.
+    calls: u64,
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink res: Responder[HeadersPending],
+) -> ResponseSent {
+    app.calls = app.calls +% 1;
+    let kind = request.target.bytes.try_get(0).unwrap_or(0);
+    if kind == AT_BIG {
+        let mut body = ChunkSeq::new[u8]();
+        body.resize(BIG_BYTES, FILL);
+        return res.send(200, in "", in body.as_slice());
+    }
+    if kind == AT_CLOSE {
+        let mut reply = res;
+        reply.close_connection();
+        return reply.text(200, in "bye");
+    }
+    if kind == AT_STREAM {
+        app.calls = 0;
+        return res.stream(200, in "text/plain");
+    }
+    if kind == AT_WEBSOCKET {
+        return res.upgrade_websocket(in request);
+    }
+    let body = request.request.body.as_slice();
+    if body.is_empty() {
+        res.text(200, in "hi")
+    } else {
+        res.send(200, in "", in body)
+    }
+}
+
+fn on_event(inout app: App, in event: WsEvent, sink ws: WsSession) -> WsReply {
+    let mut session = ws;
+    if let WsEvent::WsText(body) = event {
+        app.calls = app.calls +% 1;
+        session.send_text(in body.as_slice());
+    }
+    session.keep()
+}
+
+// Two parts, `one` and `two`, then the end.
+fn on_body(inout app: App, event: BodyEvent, sink res: Responder[StreamingBody]) -> BodyReply {
+    let mut body = res;
+    app.calls = app.calls +% 1;
+    if app.calls == 1 {
+        body.write(in "one".as_bytes());
+        return body.keep();
+    }
+    body.write(in "two".as_bytes());
+    body.finish()
+}
+
+struct Peer {
+    fd: i32,
+    tls: TlsClient,
+    // Plaintext the server sent.
+    got: ChunkSeq[u8],
+    // Records on their way to the server, of which `sent` have left.
+    wire: ChunkSeq[u8],
+    sent: u64,
+    closed: bool,
+    // The client refused what the server sent.
+    failed: bool,
+    decoder: HpackZeroDecoder,
+    emptied: bool,
+}
+
+struct Reply {
+    status: u64,
+    body: ChunkSeq[u8],
+}
+
+struct Frame {
+    kind: Option[u8],
+    flags: u8,
+    stream: u32,
+    payload: ChunkSeq[u8],
+}
+
+fn listen(config: ServerConfig) -> Option[SecureServer] eff [Ffi[TcpNet]] {
+    let Option::Some(identity) = server_identity(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    ) else {
+        return Option::None;
+    };
+    match secure_listen(in loopback(ANY_PORT), config, sink identity) {
+        Result::Ok(server) => Option::Some(server),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn turn(inout server: SecureServer, inout app: App) eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let _ = secure_step_all(inout server, inout app, answer, on_event, on_body, STEP_MS);
+}
+
+fn settle(inout server: SecureServer, inout app: App) eff [Ffi[TcpNet], Ffi[Crypto]] {
+    for _ in 0..SETTLE_TURNS {
+        turn(inout server, inout app);
+    }
+}
+
+fn open(port: u16, in alpn: Str) -> Peer eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => -1,
+    };
+    let mut trust = trust_store_new(false);
+    let _ = trust_pem(inout trust, in include_str("data/ca.pem").as_bytes());
+    let mut tls = tls_client_trusted(
+        in "localhost".as_bytes(),
+        in alpn.as_bytes(),
+        inout trust,
+        NOW,
+    );
+    let hello = tls_drain(inout tls);
+    Peer {
+        fd,
+        tls,
+        got: ChunkSeq::new[u8](),
+        wire: hello,
+        sent: 0,
+        closed: fd < 0,
+        failed: false,
+        decoder: hpack_zero_decoder(),
+        emptied: false,
+    }
+}
+
+// Send what the socket will take of what waits.
+fn flush(inout peer.{fd, wire, sent, closed}: Peer) eff [Ffi[TcpNet]] {
+    if peer.closed || peer.sent == peer.wire.len() {
+        return;
+    }
+    match socket_transmit(peer.fd, in peer.wire.as_slice(), inout peer.sent) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            peer.closed = true;
+        },
+    }
+}
+
+fn receive(inout peer.{closed, failed, fd, got, wire, tls}: Peer) eff [Ffi[TcpNet], Ffi[Crypto]] {
+    if peer.closed {
+        return;
+    }
+    let mut raw = ChunkSeq::new[u8]();
+    match socket_receive(peer.fd, inout raw, READ_BYTES) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            peer.closed = true;
+        },
+    }
+    if raw.is_empty() || peer.failed {
+        return;
+    }
+    match take(inout peer.tls, in raw.as_slice()) {
+        Option::Some(plain) => peer.got.extend(in plain.as_slice()),
+        Option::None => {
+            peer.failed = true;
+        },
+    }
+    let answers = tls_drain(inout peer.tls);
+    peer.wire.extend(in answers.as_slice());
+}
+
+fn take(inout tls: TlsClient, in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        Option::Some(tls_feed(inout tls, in bytes))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+// One turn of the server and of one client.
+fn drive(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+) eff [Ffi[TcpNet], Ffi[Crypto]] {
+    flush(inout peer);
+    turn(inout server, inout app);
+    receive(inout peer);
+}
+
+fn handshake(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+) -> bool eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    while !tls_connected(in peer.tls) || peer.sent < peer.wire.len() {
+        if peer.closed || peer.failed || socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        drive(inout server, inout app, inout peer);
+    }
+    true
+}
+
+// Encrypt `bytes` and send all of it.
+fn send(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+    in bytes: Slice[u8],
+) -> bool eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    tls_send(inout peer.tls, in bytes);
+    let records = tls_drain(inout peer.tls);
+    peer.wire.extend(in records.as_slice());
+    let start = socket_now_ms();
+    while peer.sent < peer.wire.len() {
+        if peer.closed || socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        drive(inout server, inout app, inout peer);
+    }
+    true
+}
+
+// Wait until the server has sent `count` bytes of plaintext in all.
+fn await_bytes(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+    count: u64,
+) -> bool eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    while peer.got.len() < count {
+        if peer.closed || peer.failed || socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        drive(inout server, inout app, inout peer);
+    }
+    true
+}
+
+fn holds(in bytes: Slice[u8], in what: Str) -> bool {
+    let wanted = what.as_bytes();
+    if wanted.len() > bytes.len() {
+        return false;
+    }
+    let last = bytes.len() -% wanted.len();
+    for at in 0..last +% 1 {
+        let end = at +% wanted.len();
+        if bytes[at..end].eq(in wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+// Wait until the server has sent `what`.
+fn await_text(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+    in what: Str,
+) -> bool eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    while !holds(in peer.got.as_slice(), in what) {
+        if peer.closed || peer.failed || socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        drive(inout server, inout app, inout peer);
+    }
+    true
+}
+
+// Wait until the server has closed the connection.
+fn await_close(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+) -> bool eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    while !peer.closed {
+        if socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        drive(inout server, inout app, inout peer);
+    }
+    true
+}
+
+// Wait until the server holds `count` connections.
+fn await_connections(inout server: SecureServer, inout app: App, count: u64) -> bool
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    while server_connections(in server.server) != count {
+        if socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        turn(inout server, inout app);
+    }
+    true
+}
+
+fn get(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+    in line: Str,
+) -> bool eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    peer.got.clear();
+    send(inout server, inout app, inout peer, in line.as_bytes())
+}
+
+fn push_frame(inout wire: ChunkSeq[u8], stream: u32, kind: u8, flags: u8, in payload: Slice[u8]) {
+    append_http2_frame_header(inout wire, stream, payload.len(), kind, flags);
+    wire.extend(in payload);
+}
+
+fn push_setting(inout settings: ChunkSeq[u8], id: u64, value: u64) {
+    append_http2_number(inout settings, id, HTTP2_SETTING_ID_BYTES);
+    append_http2_number(inout settings, value, HTTP2_SETTING_BYTES -% HTTP2_SETTING_ID_BYTES);
+}
+
+fn request_block(inout peer.{emptied}: Peer, in method: Str, in path: Str) -> ChunkSeq[u8] {
+    let mut block = ChunkSeq::new[u8]();
+    if !peer.emptied {
+        block.push(EMPTY_TABLE_UPDATE);
+        peer.emptied = true;
+    }
+    hpack_write_field(inout block, in ":method".as_bytes(), in method.as_bytes());
+    hpack_write_field(inout block, in ":scheme".as_bytes(), in "https".as_bytes());
+    hpack_write_field(inout block, in ":authority".as_bytes(), in "localhost".as_bytes());
+    hpack_write_field(inout block, in ":path".as_bytes(), in path.as_bytes());
+    block
+}
+
+// A request for `path` with `length` bytes of body.
+fn push_request(
+    inout wire: ChunkSeq[u8],
+    inout peer.{emptied}: Peer,
+    stream: u32,
+    in path: Str,
+    length: u64,
+) {
+    let method = if length == 0 { "GET" } else { "POST" };
+    let block = request_block(inout peer, in method, in path);
+    let flags = if length == 0 {
+        HTTP2_END_HEADERS | HTTP2_END_STREAM
+    } else {
+        HTTP2_END_HEADERS
+    };
+    push_frame(inout wire, stream, HTTP2_HEADERS_FRAME, flags, in block.as_slice());
+    let mut left = length;
+    while left > 0 {
+        let size = if left < MAX_FRAME { left } else { MAX_FRAME };
+        let mut part = ChunkSeq::new[u8]();
+        part.resize(size, FILL);
+        left = left -% size;
+        let ends = if left == 0 { HTTP2_END_STREAM } else { 0 };
+        push_frame(inout wire, stream, HTTP2_DATA_FRAME, ends, in part.as_slice());
+    }
+}
+
+// The preface and our SETTINGS, with windows that take any response here.
+fn push_greeting(inout wire: ChunkSeq[u8]) {
+    wire.extend(in HTTP2_CLIENT_PREFACE.as_bytes());
+    let mut settings = ChunkSeq::new[u8]();
+    push_setting(inout settings, HTTP2_INITIAL_WINDOW_SIZE, HTTP2_MAX_WINDOW);
+    push_frame(inout wire, 0, HTTP2_SETTINGS_FRAME, 0, in settings.as_slice());
+    let none = ChunkSeq::new[u8]();
+    push_frame(inout wire, 0, HTTP2_SETTINGS_FRAME, HTTP2_ACK, in none.as_slice());
+    append_http2_window_update(inout wire, 0, HTTP2_MAX_WINDOW -% HTTP2_INITIAL_WINDOW);
+}
+
+fn no_frame() -> Frame {
+    Frame { kind: Option::None, flags: 0, stream: 0, payload: ChunkSeq::new[u8]() }
+}
+
+// The next frame from `at` in what the server sent, which `at` then passes.
+fn next_frame(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+    inout at: u64,
+) -> Frame eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    loop {
+        let held = peer.got.len();
+        match read_http2_frame(in peer.got[at..held], MAX_FRAME) {
+            Result::Ok(Option::Some(f)) => {
+                let mut payload = ChunkSeq::new[u8]();
+                let body = at +% HTTP2_FRAME_HEADER_BYTES;
+                let next = at +% f.next;
+                payload.extend(in peer.got[body..next]);
+                at = next;
+                return Frame {
+                    kind: Option::Some(f.kind),
+                    flags: f.flags,
+                    stream: f.stream_id,
+                    payload,
+                };
+            },
+            Result::Ok(Option::None) => {},
+            Result::Err(_) => return no_frame(),
+        }
+        if peer.closed || peer.failed || socket_now_ms() -% start > PATIENCE_MS {
+            return no_frame();
+        }
+        drive(inout server, inout app, inout peer);
+    }
+}
+
+// The `:status` of a response's block, or 0.
+fn status_of(inout peer.{decoder}: Peer, in block: Slice[u8]) -> u64 {
+    let limits = HpackLimits {
+        max_block_bytes: BLOCK_BYTES,
+        max_fields: BLOCK_FIELDS,
+        max_header_list_bytes: BLOCK_BYTES,
+    };
+    let Result::Ok(decoded) = decode_hpack_zero(inout peer.decoder, in block, limits) else {
+        return 0;
+    };
+    let mut status: u64 = 0;
+    for i in 0..decoded.fields.len() {
+        if let Option::Some(found) = decoded.fields.try_get(i) {
+            let name = found.name_start;
+            let value = found.value_start;
+            let end = found.value_end;
+            if decoded.bytes[name..value].eq(in ":status".as_bytes()) {
+                for k in value..end {
+                    let digit = decoded.bytes.try_get(k).unwrap_or(0) -% DIGIT_ZERO;
+                    status = status *% DECIMAL_BASE +% widen_u64(digit);
+                }
+            }
+        }
+    }
+    status
+}
+
+// The whole response of `stream`, passing over what is not part of it.
+fn reply(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, decoder, failed, fd, got, sent, tls, wire}: Peer,
+    inout at: u64,
+    stream: u32,
+) -> Reply eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut body = ChunkSeq::new[u8]();
+    let mut status: u64 = 0;
+    loop {
+        let frame = next_frame(inout server, inout app, inout peer, inout at);
+        let Option::Some(kind) = frame.kind else {
+            return Reply { status: 0, body };
+        };
+        if frame.stream != stream {
+            continue;
+        }
+        if kind == HTTP2_HEADERS_FRAME {
+            status = status_of(inout peer, in frame.payload.as_slice());
+        } else if kind == HTTP2_DATA_FRAME {
+            body.extend(in frame.payload.as_slice());
+        } else {
+            continue;
+        }
+        if (frame.flags & HTTP2_END_STREAM) != 0 {
+            return Reply { status, body };
+        }
+    }
+}
+
+fn all_fill(in bytes: Slice[u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) != Option::Some(FILL) {
+            return false;
+        }
+    }
+    true
+}
+
+// The body bytes of the large responses, which come beside each other, or 0 if
+// one of them holds something else.
+fn big_bytes(
+    inout server: SecureServer,
+    inout app: App,
+    inout peer.{closed, failed, fd, got, sent, tls, wire}: Peer,
+    inout at: u64,
+) -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut total: u64 = 0;
+    let mut ended: u64 = 0;
+    while ended < BIG_REQUESTS {
+        let frame = next_frame(inout server, inout app, inout peer, inout at);
+        let Option::Some(kind) = frame.kind else {
+            return 0;
+        };
+        if kind != HTTP2_DATA_FRAME && kind != HTTP2_HEADERS_FRAME {
+            continue;
+        }
+        if kind == HTTP2_DATA_FRAME {
+            if !all_fill(in frame.payload.as_slice()) {
+                return 0;
+            }
+            total = total +% frame.payload.len();
+        }
+        if (frame.flags & HTTP2_END_STREAM) != 0 {
+            ended = ended +% 1;
+        }
+    }
+    total
+}
+
+// HTTP/2 agreed by ALPN: requests beside each other, a body each way and a
+// streamed response.
+fn over_http2(inout server: SecureServer, inout app: App) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let port = secure_port(in server);
+    let mut peer = open(port, in "h2");
+    if !handshake(inout server, inout app, inout peer) {
+        return 1;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    push_greeting(inout wire);
+    push_request(inout wire, inout peer, 1, in "/", 0);
+    push_request(inout wire, inout peer, 3, in "/", POST_BYTES);
+    if !send(inout server, inout app, inout peer, in wire.as_slice()) {
+        return 2;
+    }
+    let mut at: u64 = 0;
+    let first = reply(inout server, inout app, inout peer, inout at, 1);
+    if first.status != 200 || !first.body.as_slice().eq(in "hi".as_bytes()) {
+        return 3;
+    }
+    let echo = reply(inout server, inout app, inout peer, inout at, 3);
+    if echo.status != 200 || echo.body.len() != POST_BYTES || !all_fill(in echo.body.as_slice()) {
+        return 4;
+    }
+    wire.clear();
+    let mut stream: u32 = 5;
+    for _ in 0..BIG_REQUESTS {
+        push_request(inout wire, inout peer, stream, in "/big", 0);
+        stream = stream +% STREAM_STEP;
+    }
+    if !send(inout server, inout app, inout peer, in wire.as_slice()) {
+        return 5;
+    }
+    // A client that does not read for a while loses nothing.
+    settle(inout server, inout app);
+    let bodies = big_bytes(inout server, inout app, inout peer, inout at);
+    if bodies != BIG_REQUESTS *% BIG_BYTES {
+        return 6;
+    }
+    wire.clear();
+    push_request(inout wire, inout peer, stream, in "/stream", 0);
+    if !send(inout server, inout app, inout peer, in wire.as_slice()) {
+        return 7;
+    }
+    let streamed = reply(inout server, inout app, inout peer, inout at, stream);
+    if streamed.status != 200 || !streamed.body.as_slice().eq(in "onetwo".as_bytes()) {
+        return 8;
+    }
+    socket_close_fd(peer.fd);
+    if !await_connections(inout server, inout app, 0) {
+        return 9;
+    }
+    0
+}
+
+fn count_fill(in bytes: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) == Option::Some(FILL) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// HTTP/1.1 agreed by ALPN: requests one after another, a long response read
+// late, and the goodbye of a connection that ends.
+fn over_http1(inout server: SecureServer, inout app: App) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let port = secure_port(in server);
+    let mut peer = open(port, in "http/1.1");
+    if !handshake(inout server, inout app, inout peer) {
+        return 11;
+    }
+    let line = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for _ in 0..3 {
+        if !get(inout server, inout app, inout peer, in line)
+            || !await_text(inout server, inout app, inout peer, in "\r\n\r\nhi")
+            || !holds(in peer.got.as_slice(), in "HTTP/1.1 200 OK")
+        {
+            return 12;
+        }
+    }
+    let mut pipelined = ChunkSeq::new[u8]();
+    for _ in 0..BIG_REQUESTS {
+        pipelined.extend(in "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n".as_bytes());
+    }
+    peer.got.clear();
+    if !send(inout server, inout app, inout peer, in pipelined.as_slice()) {
+        return 13;
+    }
+    settle(inout server, inout app);
+    // Each response is a short head and the body.
+    if !await_bytes(inout server, inout app, inout peer, BIG_REQUESTS *% BIG_BYTES) {
+        return 14;
+    }
+    settle(inout server, inout app);
+    receive(inout peer);
+    let filled = count_fill(in peer.got.as_slice());
+    let heads = peer.got.len() -% BIG_REQUESTS *% BIG_BYTES;
+    if filled < BIG_REQUESTS *% BIG_BYTES || heads >= BIG_REQUESTS *% HEAD_BYTES {
+        return 15;
+    }
+    if !get(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+        || !await_text(inout server, inout app, inout peer, in "0\r\n\r\n")
+        || !holds(in peer.got.as_slice(), in "one")
+        || !holds(in peer.got.as_slice(), in "two")
+    {
+        return 17;
+    }
+    if !get(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /close HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+        || !await_text(inout server, inout app, inout peer, in "bye")
+    {
+        return 18;
+    }
+    // The server says goodbye before it ends its side.
+    if !await_close(inout server, inout app, inout peer)
+        || !tls_closed(in peer.tls)
+        || peer.failed
+    {
+        return 19;
+    }
+    socket_close_fd(peer.fd);
+    if !await_connections(inout server, inout app, 0) {
+        return 20;
+    }
+    0
+}
+
+fn over_websocket(inout server: SecureServer, inout app: App) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let port = secure_port(in server);
+    let mut peer = open(port, in "http/1.1");
+    if !handshake(inout server, inout app, inout peer) {
+        return 21;
+    }
+    let hello = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    if !get(inout server, inout app, inout peer, in hello)
+        || !await_text(inout server, inout app, inout peer, in "\r\n\r\n")
+        || !holds(in peer.got.as_slice(), in "101 Switching Protocols")
+    {
+        return 22;
+    }
+    let text = "over tls".as_bytes();
+    let mut frame = ChunkSeq::new[u8]();
+    frame.push(WS_TEXT);
+    frame.push(WS_MASKED | wrapping_u8(text.len()));
+    // A mask of zeros leaves the text as it is.
+    frame.resize(frame.len() +% WS_MASK_BYTES, 0);
+    frame.extend(in text);
+    peer.got.clear();
+    if !send(inout server, inout app, inout peer, in frame.as_slice())
+        || !await_text(inout server, inout app, inout peer, in "over tls")
+    {
+        return 23;
+    }
+    // The client's goodbye ends the connection.
+    tls_close(inout peer.tls);
+    let records = tls_drain(inout peer.tls);
+    peer.wire.extend(in records.as_slice());
+    if !await_close(inout server, inout app, inout peer)
+        || !await_connections(inout server, inout app, 0)
+    {
+        return 24;
+    }
+    socket_close_fd(peer.fd);
+    0
+}
+
+// Several connections, the middle ones closed: each keeps its own keys.
+fn many(inout server: SecureServer, inout app: App) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let port = secure_port(in server);
+    let line = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let mut a = open(port, in "http/1.1");
+    let mut b = open(port, in "http/1.1");
+    let mut c = open(port, in "http/1.1");
+    let mut d = open(port, in "http/1.1");
+    let mut e = open(port, in "http/1.1");
+    if !handshake(inout server, inout app, inout a)
+        || !handshake(inout server, inout app, inout b)
+        || !handshake(inout server, inout app, inout c)
+        || !handshake(inout server, inout app, inout d)
+        || !handshake(inout server, inout app, inout e)
+    {
+        return 31;
+    }
+    socket_close_fd(b.fd);
+    socket_close_fd(d.fd);
+    if !await_connections(inout server, inout app, 3) {
+        return 32;
+    }
+    if !get(inout server, inout app, inout e, in line)
+        || !await_text(inout server, inout app, inout e, in "\r\n\r\nhi")
+        || !get(inout server, inout app, inout a, in line)
+        || !await_text(inout server, inout app, inout a, in "\r\n\r\nhi")
+        || !get(inout server, inout app, inout c, in line)
+        || !await_text(inout server, inout app, inout c, in "\r\n\r\nhi")
+    {
+        return 33;
+    }
+    socket_close_fd(a.fd);
+    socket_close_fd(c.fd);
+    socket_close_fd(e.fd);
+    if !await_connections(inout server, inout app, 0) {
+        return 34;
+    }
+    0
+}
+
+// What the server turns away.
+fn refusals(inout server: SecureServer, inout app: App) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let port = secure_port(in server);
+    // A protocol the server does not speak.
+    let mut stranger = open(port, in "spdy/3");
+    if handshake(inout server, inout app, inout stranger) || !stranger.failed {
+        return 41;
+    }
+    if !await_close(inout server, inout app, inout stranger) {
+        return 42;
+    }
+    socket_close_fd(stranger.fd);
+    // A client that does not speak TLS gets an alert, and no handler runs.
+    let before = app.calls;
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return 43,
+    };
+    let mut sent: u64 = 0;
+    let plain = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".as_bytes();
+    let _ = socket_transmit(fd, in plain, inout sent);
+    let mut back = ChunkSeq::new[u8]();
+    let start = socket_now_ms();
+    let mut ended = false;
+    while !ended && socket_now_ms() -% start < PATIENCE_MS {
+        turn(inout server, inout app);
+        match socket_receive(fd, inout back, READ_BYTES) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                ended = true;
+            },
+        }
+    }
+    if !ended || back.try_get(0) != Option::Some(ALERT_RECORD) || app.calls != before {
+        return 44;
+    }
+    socket_close_fd(fd);
+    // A record that does not authenticate ends its connection.
+    let mut peer = open(port, in "http/1.1");
+    if !handshake(inout server, inout app, inout peer) {
+        return 45;
+    }
+    tls_send(inout peer.tls, in "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".as_bytes());
+    let mut records = tls_drain(inout peer.tls);
+    let body = records.try_get(RECORD_HEADER).unwrap_or(0);
+    let _ = records.try_set(RECORD_HEADER, body ^ 1);
+    peer.wire.extend(in records.as_slice());
+    if !await_close(inout server, inout app, inout peer) || app.calls != before {
+        return 46;
+    }
+    socket_close_fd(peer.fd);
+    // A client that leaves in the middle of its handshake is forgotten.
+    let leaving = open(port, in "h2");
+    let mut half: u64 = 0;
+    let _ = socket_transmit(leaving.fd, in leaving.wire.as_slice(), inout half);
+    settle(inout server, inout app);
+    socket_close_fd(leaving.fd);
+    if !await_connections(inout server, inout app, 0) {
+        return 47;
+    }
+    0
+}
+
+// A handshake has `request_ms`, and a connection that says nothing gets no more.
+fn silent(inout server: SecureServer, inout app: App) -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let fd = match socket_connect(in loopback(secure_port(in server)), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return 51,
+    };
+    if !await_connections(inout server, inout app, 1)
+        || !await_connections(inout server, inout app, 0)
+    {
+        return 52;
+    }
+    socket_close_fd(fd);
+    // Nor does a record that stops part way, over either protocol.
+    if stalls(inout server, inout app, "http/1.1") != 0 {
+        return 53;
+    }
+    if stalls(inout server, inout app, "h2") != 0 {
+        return 54;
+    }
+    0
+}
+
+fn stalls(inout server: SecureServer, inout app: App, in alpn: Str) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        let mut peer = open(secure_port(in server), in alpn);
+        if !handshake(inout server, inout app, inout peer) {
+            return 1;
+        }
+        if alpn.as_bytes().eq(in "h2".as_bytes()) {
+            let mut wire = ChunkSeq::new[u8]();
+            push_greeting(inout wire);
+            if !send(inout server, inout app, inout peer, in wire.as_slice()) {
+                return 2;
+            }
+        }
+        tls_send(inout peer.tls, in "GET / HTTP/1.1".as_bytes());
+        let records = tls_drain(inout peer.tls);
+        peer.wire.extend(in records[0..RECORD_HEADER]);
+        if !await_close(inout server, inout app, inout peer) {
+            return 3;
+        }
+        socket_close_fd(peer.fd);
+        0
+    } with {
+        return value => value,
+        raise(_, _) => 4,
+    }
+}
+
+fn run(inout server: SecureServer, inout app: App) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let mut failed = over_http2(inout server, inout app);
+    if failed == 0 {
+        failed = over_http1(inout server, inout app);
+    }
+    if failed == 0 {
+        failed = over_websocket(inout server, inout app);
+    }
+    if failed == 0 {
+        failed = many(inout server, inout app);
+    }
+    if failed == 0 {
+        failed = refusals(inout server, inout app);
+    }
+    failed
+}
+
+fn main() -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut app = App { calls: 0 };
+    let Option::Some(listening) = listen(server_config()) else {
+        return 60;
+    };
+    let mut server = listening;
+    let failed = handle Fail[TlsError] in {
+        run(inout server, inout app)
+    } with {
+        return value => value,
+        raise(_, _) => 61,
+    };
+    secure_close(inout server);
+    if failed != 0 {
+        return failed;
+    }
+    let mut config = server_config();
+    config.request_ms = SHORT_MS;
+    let Option::Some(short) = listen(config) else {
+        return 62;
+    };
+    let mut hurried = short;
+    let timed = silent(inout hurried, inout app);
+    secure_close(inout hurried);
+    timed
+}
