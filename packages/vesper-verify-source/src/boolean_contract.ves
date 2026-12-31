@@ -323,10 +323,6 @@ fn next_word(in text: Slice[u8], first: u64) -> u64 {
     if end < text.len() { end +% 1 } else { end }
 }
 
-fn word_at_first(in text: Slice[u8], first: u64) -> Slice[u8] {
-    text[first..word_end(in text, first)]
-}
-
 fn next_significant(in tokens: Tokens, from: u64) -> u64 {
     let mut pos = from;
     while trivia_kind(tokens.kind.try_get(pos).unwrap_or(k_eof())) {
@@ -487,19 +483,16 @@ fn projections_hold(in source: Str) -> bool {
     }
 }
 
-fn token_word(in tokens: Tokens, pos: u64, in src: Slice[u8]) -> Slice[u8] {
-    src[w32(in tokens.start, pos)..token_end(in tokens, pos)]
-}
-
-fn previous_word(in p: Parser, in src: Slice[u8]) -> Slice[u8] {
+// The significant token before the cursor.
+fn previous_significant(in p: Parser) -> Option[u64] {
     let mut pos = p.pos;
     while pos > 0 {
         pos = pos -% 1;
         if !trivia_kind(p.tokens.kind.try_get(pos).unwrap_or(k_eof())) {
-            return token_word(in p.tokens, pos, in src);
+            return Option::Some(pos);
         }
     }
-    src[0..0]
+    Option::None
 }
 
 fn opens(in word: Slice[u8]) -> bool {
@@ -545,23 +538,20 @@ fn operator_level(in word: Slice[u8]) -> u64 {
 }
 
 fn wraps(in word: Slice[u8]) -> bool {
-    if let Option::Some(_) = wrapping_operator(in word) {
-        true
-    } else {
-        false
-    }
+    text_is(in word, in WRAPPING_ADD_WORD)
+        || text_is(in word, in WRAPPING_SUB_WORD)
+        || text_is(in word, in WRAPPING_MUL_WORD)
 }
 
-// The operator a `wrapping_*` call name stands for.
-fn wrapping_operator(in word: Slice[u8]) -> Option[Str] {
+// The operator the `wrapping_*` call name `word`, one `wraps` accepts, stands
+// for.
+fn wrapping_operator(in word: Slice[u8]) -> Str {
     if text_is(in word, in WRAPPING_ADD_WORD) {
-        Option::Some(ADD_OPERATOR)
+        ADD_OPERATOR
     } else if text_is(in word, in WRAPPING_SUB_WORD) {
-        Option::Some(SUB_OPERATOR)
-    } else if text_is(in word, in WRAPPING_MUL_WORD) {
-        Option::Some(MUL_OPERATOR)
+        SUB_OPERATOR
     } else {
-        Option::None
+        MUL_OPERATOR
     }
 }
 
@@ -570,7 +560,7 @@ fn operand_end(in text: Slice[u8], first: u64) -> Option[u64] {
     let mut at = first;
     let mut depth: u64 = 0;
     while at < text.len() {
-        let word = word_at_first(in text, at);
+        let word = text[at..word_end(in text, at)];
         if depth == 0 && (text_is(in word, in COMMA_WORD) || closes(in word)) {
             return Option::Some(at);
         }
@@ -590,7 +580,7 @@ fn atomic(in text: Slice[u8], first: u64, end: u64) -> bool {
     let mut at = first;
     let mut depth: u64 = 0;
     while at < end {
-        let word = word_at_first(in text, at);
+        let word = text[at..word_end(in text, at)];
         if opens(in word) {
             depth = depth +% 1;
         } else if closes(in word) {
@@ -606,12 +596,12 @@ fn atomic(in text: Slice[u8], first: u64, end: u64) -> bool {
     true
 }
 
-// The source word that follows the delimiter closing the `(` at the cursor.
-fn after_group(in p: Parser, in src: Slice[u8]) -> Slice[u8] {
+// Whether `expected` follows the delimiter closing the `(` at the cursor.
+fn follows_group(in p: Parser, in src: Slice[u8], in expected: Str) -> bool {
     let mut pos = p.pos;
     let mut depth: u64 = 0;
     loop {
-        let word = token_word(in p.tokens, pos, in src);
+        let word = src[w32(in p.tokens.start, pos)..token_end(in p.tokens, pos)];
         if opens(in word) {
             depth = depth +% 1;
         } else if closes(in word) {
@@ -619,7 +609,10 @@ fn after_group(in p: Parser, in src: Slice[u8]) -> Slice[u8] {
         }
         pos = next_significant(in p.tokens, pos +% 1);
         if depth == 0 || p.tokens.kind.try_get(pos).unwrap_or(k_eof()) == k_eof() {
-            return token_word(in p.tokens, pos, in src);
+            return text_is(
+                in src[w32(in p.tokens.start, pos)..token_end(in p.tokens, pos)],
+                in expected,
+            );
         }
     }
 }
@@ -629,7 +622,7 @@ fn group_end(in text: Slice[u8], first: u64) -> u64 {
     let mut at = first;
     let mut depth: u64 = 0;
     while at < text.len() {
-        let word = word_at_first(in text, at);
+        let word = text[at..word_end(in text, at)];
         at = next_word(in text, at);
         if opens(in word) {
             depth = depth +% 1;
@@ -653,9 +646,9 @@ fn operand(
     level: u64,
 ) -> bool {
     let next = next_word(in text, first);
-    if wraps(in word_at_first(in text, first))
+    if wraps(in text[first..word_end(in text, first)])
         && next < end
-        && text_is(in word_at_first(in text, next), in OPEN_PAREN_WORD)
+        && text_is(in text[next..word_end(in text, next)], in OPEN_PAREN_WORD)
         && group_end(in text, next) == end
     {
         return nested_operation(inout p, in src, in text, first, end, level);
@@ -701,25 +694,31 @@ fn operation(
     first: u64,
     required: u64,
 ) -> Option[u64] {
-    let symbol = wrapping_operator(in word_at_first(in text, first))?;
+    if !wraps(in text[first..word_end(in text, first)]) {
+        return Option::None;
+    }
+    let symbol = wrapping_operator(in text[first..word_end(in text, first)]);
     let level = operator_level(in symbol.as_bytes());
     let left = next_word(in text, next_word(in text, first));
     let comma = operand_end(in text, left)?;
-    if !text_is(in word_at_first(in text, comma), in COMMA_WORD) {
+    if !text_is(in text[comma..word_end(in text, comma)], in COMMA_WORD) {
         return Option::None;
     }
     let right = next_word(in text, comma);
     let right_end = operand_end(in text, right)?;
     let mut close = right_end;
-    if text_is(in word_at_first(in text, close), in COMMA_WORD) {
+    if text_is(in text[close..word_end(in text, close)], in COMMA_WORD) {
         close = next_word(in text, close);
     }
-    if !text_is(in word_at_first(in text, close), in CLOSE_PAREN_WORD) {
+    if !text_is(in text[close..word_end(in text, close)], in CLOSE_PAREN_WORD) {
         return Option::None;
     }
     // Parentheses around the whole operation rather than its left operand.
-    if text_is(in token_word(in p.tokens, p.pos, in src), in OPEN_PAREN_WORD)
-        && !text_is(in after_group(in p, in src), in symbol)
+    if text_is(
+        in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)],
+        in OPEN_PAREN_WORD,
+    )
+        && !follows_group(in p, in src, in symbol)
     {
         advance(inout p);
         if operation(inout p, in src, in text, first, NO_LEVEL) == Option::None
@@ -756,12 +755,21 @@ fn spelled_operation(
     in text: Slice[u8],
     first: u64,
 ) -> Option[u64] {
-    let symbol = wrapping_operator(in word_at_first(in text, first))?;
+    if !wraps(in text[first..word_end(in text, first)]) {
+        return Option::None;
+    }
+    let symbol = wrapping_operator(in text[first..word_end(in text, first)]);
     // Parentheses around the whole operation, as `operation` reads them. A
     // parenthesized left operand alone protects nothing.
-    let grouped = text_is(in token_word(in p.tokens, p.pos, in src), in OPEN_PAREN_WORD)
-        && !text_is(in after_group(in p, in src), in symbol);
-    let before = previous_word(in p, in src);
+    let grouped = text_is(
+        in src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)],
+        in OPEN_PAREN_WORD,
+    )
+        && !follows_group(in p, in src, in symbol);
+    let before = match previous_significant(in p) {
+        Option::Some(pos) => src[w32(in p.tokens.start, pos)..token_end(in p.tokens, pos)],
+        Option::None => src[0..0],
+    };
     let beside = operator_level(in before);
     let required = if text_is(in before, in NOT_OPERATOR)
         || text_is(in before, in COMPLEMENT_OPERATOR)
@@ -772,7 +780,7 @@ fn spelled_operation(
         NO_LEVEL
     };
     let after = operation(inout p, in src, in text, first, required)?;
-    let follower = token_word(in p.tokens, p.pos, in src);
+    let follower = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
     if !grouped
         && (operator_level(in follower) >= operator_level(in symbol.as_bytes())
             || binds_suffix(in follower))
@@ -793,15 +801,16 @@ fn words_between(
     let mut previous = start;
     let mut matched = false;
     while first < limit {
-        let word = word_at_first(in text, first);
+        let word = text[first..word_end(in text, first)];
         let following = next_word(in text, first);
-        let current = token_word(in p.tokens, p.pos, in src);
-        let after = token_word(in p.tokens, next_significant(in p.tokens, p.pos +% 1), in src);
+        let current = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
+        let after_pos = next_significant(in p.tokens, p.pos +% 1);
+        let after = src[w32(in p.tokens.start, after_pos)..token_end(in p.tokens, after_pos)];
         if text_is(in current, in DOT_WORD)
             && text_is(in after, in AS_SLICE_WORD)
             && !(text_is(in word, in DOT_WORD)
                 && following < limit
-                && text_is(in word_at_first(in text, following), in AS_SLICE_WORD))
+                && text_is(in text[following..word_end(in text, following)], in AS_SLICE_WORD))
             && intrinsic_method(
                 in p,
                 in src,
@@ -811,10 +820,12 @@ fn words_between(
             )
         {
             // A slice view reads the sequence it borrows from.
-            for expected in [DOT_WORD, AS_SLICE_WORD, OPEN_PAREN_WORD, CLOSE_PAREN_WORD] {
-                if !take_word(inout p, in src, in expected) {
-                    return false;
-                }
+            if !(take_word(inout p, in src, in DOT_WORD)
+                && take_word(inout p, in src, in AS_SLICE_WORD)
+                && take_word(inout p, in src, in OPEN_PAREN_WORD)
+                && take_word(inout p, in src, in CLOSE_PAREN_WORD))
+            {
+                return false;
             }
             continue;
         }
@@ -826,13 +837,13 @@ fn words_between(
             continue;
         }
         let last = if matched {
-            word_at_first(in text, previous)
+            text[previous..word_end(in text, previous)]
         } else {
             text[0..0]
         };
         if wraps(in word)
             && following < limit
-            && text_is(in word_at_first(in text, following), in OPEN_PAREN_WORD)
+            && text_is(in text[following..word_end(in text, following)], in OPEN_PAREN_WORD)
         {
             let Option::Some(next) = spelled_operation(inout p, in src, in text, first) else {
                 return false;
@@ -841,7 +852,7 @@ fn words_between(
             matched = false;
         } else if text_is(in word, in EFFECT_WORD)
             && following < limit
-            && text_is(in word_at_first(in text, following), in OPEN_BRACKET_WORD)
+            && text_is(in text[following..word_end(in text, following)], in OPEN_BRACKET_WORD)
         {
             // A signature without a row leaves its effects to `check`.
             first = group_end(in text, following);
@@ -890,15 +901,15 @@ fn words_between(
             advance(inout p);
         } else if text_is(in word, in COMMA_WORD)
             && (following < limit
-                && closes(in word_at_first(in text, following))
-                && current.eq(in word_at_first(in text, following))
+                && closes(in text[following..word_end(in text, following)])
+                && current.eq(in text[following..word_end(in text, following)])
                 || following >= limit && text_is(in current, in CLOSE_BRACE_WORD))
         {
             first = following;
         } else if text_is(in word, in COLON_WORD)
             && matched
             && following < limit
-            && word_at_first(in text, following).eq(in last)
+            && text[following..word_end(in text, following)].eq(in last)
         {
             first = next_word(in text, following);
         } else if text_is(in current, in COLON_WORD) && matched && after.eq(in last) {
@@ -927,14 +938,14 @@ fn let_else_binding(
     in text: Slice[u8],
     first: u64,
 ) -> Option[u64] {
-    let name = word_at_first(in text, first);
+    let name = text[first..word_end(in text, first)];
     let assigned = next_word(in text, first);
     let matching = past(in text, assigned, in EQUALS_WORD)?;
     let value = past(in text, matching, in MATCH_WORD)?;
     if !take_word(inout p, in src, in OPTION_WORD) || !words(inout p, in src, in SOME_PREFIX) {
         return Option::None;
     }
-    if !token_word(in p.tokens, p.pos, in src).eq(in name) {
+    if !src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)].eq(in name) {
         return Option::None;
     }
     advance(inout p);
@@ -958,7 +969,7 @@ fn let_else_rejection(
     let closed = next_word(in text, bound);
     let arrow = past(in text, closed, in CLOSE_PAREN_WORD)?;
     let used = past(in text, arrow, in ARM_ARROW)?;
-    if !word_at_first(in text, used).eq(in word_at_first(in text, bound)) {
+    if !text[used..word_end(in text, used)].eq(in text[bound..word_end(in text, bound)]) {
         return Option::None;
     }
     let comma = past(in text, next_word(in text, used), in COMMA_WORD)?;
@@ -1019,7 +1030,10 @@ fn intrinsic_method(
         if seen % 2 == 1 {
             if k != k_dot() {
                 return seen > 1
-                    && !text_is(in token_word(in p.tokens, pos, in src), in PATH_OPERATOR);
+                    && !text_is(
+                        in src[w32(in p.tokens.start, pos)..token_end(in p.tokens, pos)],
+                        in PATH_OPERATOR,
+                    );
             }
         } else if k != k_lower() && k != k_self_kw() {
             return false;
