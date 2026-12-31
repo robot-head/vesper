@@ -1,0 +1,345 @@
+//! Decode a copy of a live TelemetryPulse ring. Group samples stably so
+//! the last complete transition supplies each fiber's current state while
+//! every retained interval contributes to its fiber's histogram.
+use @vesper/pulse-telemetry::{
+    BEGIN,
+    CAPACITY,
+    EFFECTS,
+    EFFECT_BASE,
+    EFFECT_WORDS,
+    END,
+    FIBER,
+    HAS_WAKE,
+    H_CAPACITY,
+    H_MAGIC,
+    H_SEQUENCE,
+    H_SHARDS,
+    REVISION,
+    H_VERSION,
+    H_WIDTH,
+    IDLE_INTERVAL,
+    IDLE_NS,
+    INTERVAL_KIND,
+    INTERVAL_NS,
+    MAGIC,
+    MAX_EFFECTS,
+    MAX_OBS,
+    OBLIGATIONS,
+    OBS_BASE,
+    OBS_ID,
+    OBS_WAIT_FIBER,
+    OBS_WAIT_ID,
+    OBS_WORDS,
+    RING_BYTES,
+    RUN_INTERVAL,
+    RUN_NS,
+    SLOT_WORDS,
+    STACK_LABEL_AT,
+    STACK_LABEL_BYTES,
+    STACK_OWNER,
+    STATUS,
+    TRUNCATED,
+    VERSION,
+    WAIT_FIBER,
+    WAKE_NS,
+    WORD_BYTES,
+    WORKER,
+    effect_name,
+    cursor,
+    shard_capacity,
+    shard_slot,
+    obligation_name,
+    slot,
+};
+use @vesper/tool-kit::push_decimal;
+use self::analysis::stable_order;
+use self::snapshot::{
+    Fiber,
+    Obligation,
+    Read,
+    SCHEMA_VERSION,
+    STATUS_COMPLETED,
+    STATUS_PARKED,
+    Snapshot,
+    at,
+    read_snapshot,
+    snapshot_new,
+};
+
+const MAX_CORE: u64 = 0xffff;
+const SEPARATOR: Str = "#";
+
+pub fn field(in bytes: Slice[u8], index: u64) -> u64 {
+    bytes.try_read_u64_le(index *% WORD_BYTES).unwrap_or(0)
+}
+
+fn invalid(in message: Str) -> Read {
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in message.as_bytes());
+    Read { ok: false, error, schema_version: SCHEMA_VERSION, snapshot: snapshot_new() }
+}
+
+fn valid_sample(in bytes: Slice[u8], base: u64) -> bool {
+    field(in bytes, base +% STATUS) <= STATUS_COMPLETED
+        && field(in bytes, base +% WORKER) <= MAX_CORE
+        && field(in bytes, base +% HAS_WAKE) <= 1
+        && field(in bytes, base +% INTERVAL_KIND) <= IDLE_INTERVAL
+        && field(in bytes, base +% EFFECTS) <= MAX_EFFECTS
+        && field(in bytes, base +% OBLIGATIONS) <= MAX_OBS
+}
+
+fn effects(in bytes: Slice[u8], base: u64, inout s.{effs, pool}: Snapshot) {
+    let count = field(in bytes, base +% EFFECTS);
+    for i in 0..count {
+        let p = base +% EFFECT_BASE +% i *% EFFECT_WORDS;
+        s.effs.push(s.pool.len());
+        let tag = field(in bytes, p);
+        let identity = field(in bytes, p +% 1);
+        s.pool.extend(in effect_name(tag).as_bytes());
+        if identity != 0 {
+            s.pool.extend(in SEPARATOR.as_bytes());
+            push_decimal(inout s.pool, identity);
+        }
+        s.effs.push(s.pool.len());
+    }
+}
+
+const SPACE: u8 = 32;
+const ASCII_END: u8 = 127;
+
+fn stack_name(in bytes: Slice[u8], p: u64, inout pool: ChunkSeq[u8]) {
+    let at = (p +% STACK_LABEL_AT) *% WORD_BYTES;
+    let start = pool.len();
+    for j in 0..STACK_LABEL_BYTES {
+        let byte = bytes.try_get(at +% j).unwrap_or(0);
+        if byte == 0 {
+            break;
+        }
+        if byte < SPACE || byte >= ASCII_END {
+            break;
+        }
+        pool.push(byte);
+    }
+    if pool.len() == start {
+        pool.extend(in obligation_name(STACK_OWNER).as_bytes());
+    }
+}
+
+fn obligations(in bytes: Slice[u8], base: u64, parked: bool, inout s.{obs, pool}: Snapshot) {
+    let count = field(in bytes, base +% OBLIGATIONS);
+    for i in 0..count {
+        let p = base +% OBS_BASE +% i *% OBS_WORDS;
+        let kind_start = s.pool.len();
+        let tag = field(in bytes, p);
+        let mut wait_fiber: u64 = 0;
+        let mut wait_obligation: u64 = 0;
+        if tag == STACK_OWNER {
+            stack_name(in bytes, p, inout s.pool);
+        } else {
+            s.pool.extend(in obligation_name(tag).as_bytes());
+            wait_fiber = field(in bytes, p +% OBS_WAIT_FIBER);
+            wait_obligation = field(in bytes, p +% OBS_WAIT_ID);
+        }
+        s.obs.push(Obligation {
+            obligation_id: field(in bytes, p +% OBS_ID),
+            kind_start,
+            kind_end: s.pool.len(),
+            parked,
+            has_wait_fiber: wait_fiber != 0,
+            wait_fiber,
+            has_wait_obligation: wait_obligation != 0,
+            wait_obligation,
+        });
+    }
+}
+
+fn latest(
+    in bytes: Slice[u8],
+    base: u64,
+    run_start: u64,
+    idle_start: u64,
+    wake_start: u64,
+    inout s.{effs, fibers, idles, obs, pool, runs, wakes}: Snapshot,
+) {
+    let status = field(in bytes, base +% STATUS);
+    let wait_fiber = field(in bytes, base +% WAIT_FIBER);
+    let eff_start = s.effs.len();
+    let ob_start = s.obs.len();
+    effects(in bytes, base, inout s);
+    obligations(in bytes, base, status == STATUS_PARKED, inout s);
+    s.fibers.push(Fiber {
+        fiber_id: field(in bytes, base +% FIBER),
+        worker_core: field(in bytes, base +% WORKER),
+        status,
+        run_ns: field(in bytes, base +% RUN_NS),
+        idle_ns: field(in bytes, base +% IDLE_NS),
+        run_start,
+        run_end: s.runs.len(),
+        idle_start,
+        idle_end: s.idles.len(),
+        wake_start,
+        wake_end: s.wakes.len(),
+        eff_start,
+        eff_end: s.effs.len(),
+        ob_start,
+        ob_end: s.obs.len(),
+        has_wait: wait_fiber != 0,
+        wait_fiber,
+    });
+}
+
+fn group(
+    in bytes: Slice[u8],
+    in ids: ChunkSeq[u64],
+    in offsets: ChunkSeq[u64],
+    inout s.{effs, fibers, idles, obs, pool, runs, wakes}: Snapshot,
+) {
+    let order = stable_order(in ids);
+    let mut run_start = s.runs.len();
+    let mut idle_start = s.idles.len();
+    let mut wake_start = s.wakes.len();
+    for i in 0..order.len() {
+        let index = at(in order, i);
+        let base = at(in offsets, index);
+        let interval = field(in bytes, base +% INTERVAL_KIND);
+        if interval == RUN_INTERVAL {
+            s.runs.push(field(in bytes, base +% INTERVAL_NS));
+        } else if interval == IDLE_INTERVAL {
+            s.idles.push(field(in bytes, base +% INTERVAL_NS));
+        }
+        if field(in bytes, base +% HAS_WAKE) != 0 {
+            s.wakes.push(field(in bytes, base +% WAKE_NS));
+        }
+        if i +% 1 == order.len() || at(in ids, index) != at(in ids, at(in order, i +% 1)) {
+            latest(in bytes, base, run_start, idle_start, wake_start, inout s);
+            run_start = s.runs.len();
+            idle_start = s.idles.len();
+            wake_start = s.wakes.len();
+        }
+    }
+}
+
+struct Index {
+    keys: ChunkSeq[u64],
+    offsets: ChunkSeq[u64],
+    truncated: bool,
+}
+
+fn partition(in bytes: Slice[u8], worker: u64, shards: u64, inout index: Index) -> bool {
+    let shared = shards != 0;
+    let head = if shared { cursor(worker) } else { H_SEQUENCE };
+    let last = field(in bytes, head);
+    let width = if shared {
+        shard_capacity(worker, shards)
+    } else {
+        CAPACITY
+    };
+    if last > width {
+        index.truncated = true;
+    }
+    // Bound the scan by capacity even at the sequence limit.
+    let count = if last > width { width } else { last };
+    let first = last -% count +% 1;
+    for i in 0..count {
+        let sequence = first +% i;
+        let base = if shared {
+            shard_slot(sequence, worker, shards)
+        } else {
+            slot(sequence)
+        };
+        if field(in bytes, base +% BEGIN) != sequence || field(in bytes, base +% END) != sequence {
+            index.truncated = true;
+            continue;
+        }
+        if !valid_sample(in bytes, base) {
+            return false;
+        }
+        if shared
+            && (field(in bytes, base +% WORKER) != worker || field(in bytes, base +% REVISION) == 0)
+        {
+            return false;
+        }
+        if field(in bytes, base +% TRUNCATED) != 0 {
+            index.truncated = true;
+        }
+        let key = if shards > 1 { REVISION } else { FIBER };
+        index.keys.push(field(in bytes, base +% key));
+        index.offsets.push(base);
+    }
+    true
+}
+
+// A migrated fiber can return to an earlier worker. Sequence numbers
+// are local to each worker, so first establish the order of transitions
+// within a fiber, then group by ID using the same stable sort.
+fn by_revision(in bytes: Slice[u8], in index: Index) -> Index {
+    let n = index.offsets.len();
+    let order = stable_order(in index.keys);
+    let mut ids = ChunkSeq::with_capacity[u64](n);
+    let mut offsets = ChunkSeq::with_capacity[u64](n);
+    for i in 0..n {
+        let source = at(in order, i);
+        ids.push(field(in bytes, at(in index.offsets, source) +% FIBER));
+        offsets.push(at(in index.offsets, source));
+    }
+    Index { keys: ids, offsets, truncated: index.truncated }
+}
+
+pub fn published(in bytes: Slice[u8]) -> bool {
+    let shards = field(in bytes, H_SHARDS);
+    if shards == 0 {
+        return field(in bytes, H_SEQUENCE) != 0;
+    }
+    if shards > CAPACITY {
+        return true;
+    }
+    for worker in 0..shards {
+        if field(in bytes, cursor(worker)) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan(in bytes: Slice[u8]) -> Option[Index] {
+    let shards = field(in bytes, H_SHARDS);
+    if shards > CAPACITY {
+        return Option::None;
+    }
+    let mut index = Index {
+        keys: ChunkSeq::new[u64](),
+        offsets: ChunkSeq::new[u64](),
+        truncated: false,
+    };
+    let workers = if shards == 0 { 1 } else { shards };
+    for worker in 0..workers {
+        if !partition(in bytes, worker, shards, inout index) {
+            return Option::None;
+        }
+    }
+    if shards > 1 {
+        Option::Some(by_revision(in bytes, in index))
+    } else {
+        Option::Some(index)
+    }
+}
+
+pub fn read_trace(in bytes: Slice[u8]) -> Read {
+    if field(in bytes, H_MAGIC) != MAGIC {
+        return read_snapshot(in bytes);
+    }
+    if bytes.len() != RING_BYTES
+        || field(in bytes, H_VERSION) != VERSION
+        || field(in bytes, H_CAPACITY) != CAPACITY
+        || field(in bytes, H_WIDTH) != SLOT_WORDS
+    {
+        return invalid(in "invalid TelemetryPulse ring header");
+    }
+    let Option::Some(index) = scan(in bytes) else {
+        return invalid(in "invalid TelemetryPulse sample");
+    };
+    let mut snapshot = snapshot_new();
+    snapshot.observer_truncated = index.truncated;
+    group(in bytes, in index.keys, in index.offsets, inout snapshot);
+    Read { ok: true, error: ChunkSeq::new[u8](), schema_version: SCHEMA_VERSION, snapshot }
+}

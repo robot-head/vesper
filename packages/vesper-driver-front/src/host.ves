@@ -24,7 +24,7 @@ use @vesper/check-collect::{
 };
 use @vesper/check-collect::widths::width_source;
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
+use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, PULSE_SCHEDULER};
 use @vesper/check-diagnostics::{
     CheckedFields,
     DeferredFields,
@@ -94,7 +94,12 @@ use @vesper/check-lower-input::{
     tensor_module_of,
 };
 use @vesper/check-lower-input::wire::before_optimization;
-use @vesper/check-names-packages::load::{NO_ALLOC_MODULE, module_owner_word};
+use @vesper/check-names-packages::load::{
+    NO_ALLOC_MODULE,
+    PACKAGE_PRIVATE_MODULE,
+    module_owner_word,
+    module_package_index,
+};
 use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
@@ -182,6 +187,7 @@ use self::front::{
     report_of_colored,
     report_of_mapped,
 };
+use self::lean_client::client_module;
 use super::{
     error_word,
     io_error_text,
@@ -1885,6 +1891,21 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if generators && s.vsys {
         return declined(inout s, WHY_LEAN_LOWERING_DECLINED);
     }
+    let parsed = if s.packaged && !s.vsys && !generators {
+        if let Option::Some(scheduler) = parsed.names.lookup(in PULSE_SCHEDULER) {
+            let ranges = client_ranges(in s.graph.as_slice());
+            client_module(
+                sink parsed,
+                scheduler.id(),
+                in ranges.as_slice(),
+                in s.root_public.as_slice(),
+            )
+        } else {
+            parsed
+        }
+    } else {
+        parsed
+    };
     // A linear generator's frame holds its owned values in `Option` captures
     // that its `next` takes with a one-armed `match`; the extraction writes the
     // `none` case itself (an exhausted poll, `slot_take_gap` of lean-extract).
@@ -2946,9 +2967,15 @@ pub fn dh_root_files(in s: HostSession) -> ChunkSeq[u8] {
         }
         let module_file = read_word(in input, inout at);
         let _ = read_range(in input, inout at);
+        // The test runner opens every listed file as Vesper source.
+        // An empty ceiling keeps the root's sources visible, while the
+        // generated private [embed] module has no source file on disk.
         if package == ROOT_PACKAGE_INDEX {
             let start = starts.try_get(module_file).unwrap_or(0);
             let end = ends.try_get(module_file).unwrap_or(0);
+            if is_mounted_module(in input[start..end]) {
+                continue;
+            }
             put_len_bytes(inout names, in input[start..end]);
             count = count +% 1;
         }
@@ -3232,6 +3259,23 @@ fn seal_open_enums(inout open: ChunkSeq[u32], in adts: Arena[AdtNode], in graph:
         k = k +% OPEN_ENUM_WORDS;
     }
     open = sealed;
+}
+
+// The ranges use the same joined-source offsets as each declaration.
+fn client_ranges(in graph: Slice[u8]) -> ChunkSeq[(u64, u64)] {
+    let bytes = graph_text(in graph, GraphText::PackageRanges);
+    let words = bytes.len() / WORD_BYTES;
+    let mut ranges = ChunkSeq::new[(u64, u64)]();
+    let mut file = 0u64;
+    while file +% PACKAGE_RANGE_WORDS <= words {
+        if word_at(in bytes.as_slice(), file) == ROOT_PACKAGE_INDEX {
+            let lo = word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD);
+            let hi = word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD);
+            ranges.push((lo, hi));
+        }
+        file = file +% PACKAGE_RANGE_WORDS;
+    }
+    ranges
 }
 
 // Word `index` of the little-endian words `bytes`.
@@ -3988,22 +4032,24 @@ pub fn dh_typer_check(in s: HostSession) -> bool {
     s.typer_check && !s.packaged && !s.include_tests
 }
 
-// The same before an interface is exported, of a source file or a package:
-// the export reads the declarations once the typer has accepted them.
+// Effect-polymorphic package bodies can need the same Stage 2 check as
+// a build. Export only after the typer accepts the whole graph. A real
+// diagnostic or an unresolved import makes the first check final.
 pub fn dh_typer_interface(in s: HostSession) -> bool {
-    s.typer_check && !s.include_tests
+    (s.typer_check && !s.include_tests) || can_retry_package(in s)
+}
+
+fn can_retry_package(in s: HostSession) -> bool {
+    s.retry_package_check
+    // The retry loads the package by its `path` dependencies.
+    && !s.as_published && s.packaged && !s.include_tests && !s.exclusive
 }
 
 pub fn dh_retry_package_check(in s: HostSession) -> bool {
-    s.retry_package_check
-    // The retry loads the package by its `path` dependencies.
-    && !s.as_published
-        && s.packaged
+    can_retry_package(in s)
         && (s.command == cmd_check()
             || s.command == cmd_jit()
             || (s.command == cmd_run() && dh_writes_objects(in s)))
-        && !s.include_tests
-        && !s.exclusive
 }
 
 // Whether the last check of a package with libraries failed with a report that
@@ -5201,11 +5247,14 @@ test {
         put_u64(inout graph, 3);
         put_u64(inout graph, 4);
         for i in 0..4 {
-            let flags = if i == 0 {
-                NO_ALLOC_MODULE
-            } else {
-                NO_ALLOC_MODULE | 1
-            };
+            // A pure root and a private override still belong to their
+            // packages when the lint driver selects files to inspect.
+            let flags = NO_ALLOC_MODULE
+                | @vesper/check-names-packages::load::module_owner(
+                    if i == 0 { 0 } else { 1 },
+                    i == 3,
+                    i == 0,
+                );
             put_u64(inout graph, flags);
             put_u64(inout graph, 0);
             put_u64(inout graph, i);

@@ -1,0 +1,457 @@
+// Shard-local Coz accounting. The scheduler supplies a monotone clock.
+// No system sleep occurs here. A delayed fiber leaves the ready queue
+// until its deadline, so another continuation on the same worker can run.
+const PERCENT: u64 = 100;
+const MAX_TIME: u64 = 18446744073709551615;
+
+pub copy enum ShardError {
+    InvalidSpeedup,
+    AlreadyActive,
+    StaleFiber,
+    ClockRegression,
+    DelayOverflow,
+    InvalidInterval,
+}
+
+pub copy struct FiberStamp {
+    pub worker: u64,
+    pub id: u64,
+    slot: u64,
+    generation: u64,
+}
+
+copy struct Sibling {
+    id: u64,
+    generation: u64,
+    active: bool,
+    credit: u64,
+    resume_at: u64,
+}
+
+pub struct CausalShard {
+    worker: u64,
+    percent: u32,
+    generation: u64,
+    active: u64,
+    fibers: ChunkSeq[Sibling],
+    clock: u64,
+    delay: u64,
+    charged: u64,
+    visits: u64,
+    progress: u64,
+}
+
+pub fn worker_shard(worker: u64, percent: u32) -> Result[CausalShard, ShardError] {
+    if widen_u64(percent) > PERCENT {
+        return Result::Err(ShardError::InvalidSpeedup);
+    }
+    Result::Ok(CausalShard {
+        worker,
+        percent,
+        generation: 0,
+        active: 0,
+        fibers: ChunkSeq::new[Sibling](),
+        clock: 0,
+        delay: 0,
+        charged: 0,
+        visits: 0,
+        progress: 0,
+    })
+}
+
+pub copy struct ShardCounts {
+    pub active: u64,
+    pub visits: u64,
+    pub progress: u64,
+    pub virtual_delay_ns: u64,
+    pub sibling_delay_ns: u64,
+}
+
+// A request's wall time and virtual time share this one origin.
+pub struct ProgressStart {
+    worker: u64,
+    generation: u64,
+    at: u64,
+    delay: u64,
+}
+
+pub copy enum Boundary {
+    Proceed,
+    Deferred(u64),
+}
+
+fn alive(in s: CausalShard, f: FiberStamp) -> Option[Sibling] {
+    let state = s.fibers.try_get(f.slot)?;
+    if f.worker != s.worker
+        || !state.active
+        || state.id != f.id
+        || state.generation != f.generation
+    {
+        return Option::None;
+    }
+    Option::Some(state)
+}
+
+// floor(elapsed * pct / 100) without overflowing the product. A shard
+// admits 0..100 percent, including the unperturbed baseline.
+fn delay_of(elapsed: u64, pct: u32) -> u64 {
+    let rate = widen_u64(pct);
+    (elapsed / PERCENT) *% rate +% ((elapsed % PERCENT) *% rate / PERCENT)
+}
+
+impl CausalShard {
+    pub fn counts(in self) -> ShardCounts {
+        ShardCounts {
+            active: self.active,
+            visits: self.visits,
+            progress: self.progress,
+            virtual_delay_ns: self.delay,
+            sibling_delay_ns: self.charged,
+        }
+    }
+
+    pub fn participant(in self, id: u64) -> Option[FiberStamp] {
+        for slot in 0..self.fibers.len() {
+            if let Option::Some(state) = self.fibers.try_get(slot) {
+                if state.active && state.id == id {
+                    return Option::Some(FiberStamp {
+                        worker: self.worker,
+                        id,
+                        slot,
+                        generation: state.generation,
+                    });
+                }
+            }
+        }
+        Option::None
+    }
+
+    // A late arrival starts at the current virtual clock. Reusing a slot
+    // cannot transfer old delay or accept an old completion.
+    pub fn activate(
+        inout self.{active, delay, fibers, generation, worker},
+        id: u64,
+    ) -> Result[FiberStamp, ShardError] {
+        if self.generation == MAX_TIME {
+            return Result::Err(ShardError::DelayOverflow);
+        }
+        let mut slot = self.fibers.len();
+        for i in 0..self.fibers.len() {
+            if let Option::Some(state) = self.fibers.try_get(i) {
+                if state.active && state.id == id {
+                    return Result::Err(ShardError::AlreadyActive);
+                }
+                if !state.active {
+                    slot = i;
+                }
+            }
+        }
+        self.generation = self.generation +% 1;
+        self.active = self.active +% 1;
+        let generation = self.generation;
+        let state = Sibling { id, generation, active: true, credit: self.delay, resume_at: 0 };
+        if slot == self.fibers.len() {
+            self.fibers.push(state);
+        } else {
+            let _ = self.fibers.try_set(slot, state);
+        }
+        Result::Ok(FiberStamp { worker: self.worker, id, slot, generation })
+    }
+
+    pub fn retire(inout self, fiber: FiberStamp) -> bool {
+        if let Option::Some(entry) = alive(in self, fiber) {
+            let mut state = entry;
+            state.active = false;
+            let _ = self.fibers.try_set(fiber.slot, state);
+            self.active = self.active -% 1;
+            return true;
+        }
+        false
+    }
+
+    // Each completed target interval advances the global delay exactly
+    // once. Its running fiber earns the same credit, retaining any debt
+    // from other targets. Siblings collect at their own boundaries.
+    pub fn complete_target(inout self, fiber: FiberStamp, elapsed: u64) -> Result[u64, ShardError] {
+        let mut state = match alive(in self, fiber) {
+            Option::Some(entry) => entry,
+            Option::None => return Result::Err(ShardError::StaleFiber),
+        };
+        let delta = delay_of(elapsed, self.percent);
+        if self.delay > MAX_TIME -% delta || self.visits == MAX_TIME {
+            return Result::Err(ShardError::DelayOverflow);
+        }
+        self.delay = self.delay +% delta;
+        self.visits = self.visits +% 1;
+        state.credit = state.credit +% delta;
+        let _ = self.fibers.try_set(fiber.slot, state);
+        Result::Ok(delta)
+    }
+
+    // A worker measuring both endpoints must also detect a clock that
+    // moves backwards between dispatches. Do not record a partial visit.
+    pub fn measured_target(
+        inout self,
+        fiber: FiberStamp,
+        begin: u64,
+        end: u64,
+    ) -> Result[u64, ShardError] {
+        if begin < self.clock || end < begin {
+            return Result::Err(ShardError::ClockRegression);
+        }
+        let delta = self.complete_target(fiber, end -% begin)?;
+        self.clock = end;
+        Result::Ok(delta)
+    }
+
+    pub fn effect_boundary(
+        inout self,
+        fiber: FiberStamp,
+        now: u64,
+    ) -> Result[Boundary, ShardError] {
+        let mut state = match alive(in self, fiber) {
+            Option::Some(entry) => entry,
+            Option::None => return Result::Err(ShardError::StaleFiber),
+        };
+        if now < self.clock {
+            return Result::Err(ShardError::ClockRegression);
+        }
+        let due = self.delay -% state.credit;
+        // Extend an outstanding pause from its deadline, even if the
+        // worker polls late because another continuation was running.
+        // Starting each extension at 'now' would make a perpetually
+        // runnable target starve every sibling at any nonzero speedup.
+        let start = if state.resume_at == 0 {
+            now
+        } else {
+            state.resume_at
+        };
+        if start > MAX_TIME -% due || self.charged > MAX_TIME -% due {
+            return Result::Err(ShardError::DelayOverflow);
+        }
+        self.clock = now;
+        self.charged = self.charged +% due;
+        state.credit = self.delay;
+        let until = start +% due;
+        state.resume_at = if until > now { until } else { 0 };
+        let _ = self.fibers.try_set(fiber.slot, state);
+        if state.resume_at > now {
+            return Result::Ok(Boundary::Deferred(state.resume_at));
+        }
+        Result::Ok(Boundary::Proceed)
+    }
+
+    pub fn start_progress(
+        in self,
+        fiber: FiberStamp,
+        now: u64,
+    ) -> Result[ProgressStart, ShardError] {
+        if alive(in self, fiber).is_none() {
+            return Result::Err(ShardError::StaleFiber);
+        }
+        if now < self.clock {
+            return Result::Err(ShardError::ClockRegression);
+        }
+        Result::Ok(ProgressStart {
+            worker: self.worker,
+            generation: fiber.generation,
+            at: now,
+            delay: self.delay,
+        })
+    }
+
+    // Effective end-to-end latency subtracts the *global* perturbation
+    // once, independent of the number of siblings which actually parked.
+    pub fn progress_point(
+        inout self,
+        fiber: FiberStamp,
+        sink start: ProgressStart,
+        now: u64,
+    ) -> Result[u64, ShardError] {
+        let state = match alive(in self, fiber) {
+            Option::Some(s) => s,
+            Option::None => return Result::Err(ShardError::StaleFiber),
+        };
+        if start.worker != self.worker || start.generation != fiber.generation {
+            return Result::Err(ShardError::StaleFiber);
+        }
+        if now < self.clock || now < start.at {
+            return Result::Err(ShardError::ClockRegression);
+        }
+        let wall = now -% start.at;
+        let delay = self.delay -% start.delay;
+        if state.credit != self.delay || state.resume_at > now || wall <= delay {
+            return Result::Err(ShardError::InvalidInterval);
+        }
+        if self.progress == MAX_TIME {
+            return Result::Err(ShardError::DelayOverflow);
+        }
+        self.clock = now;
+        self.progress = self.progress +% 1;
+        Result::Ok(wall -% delay)
+    }
+}
+
+test {
+    @test
+    fn charges_active_siblings_once_and_preserves_prior_debt() -> bool {
+        let mut s = match worker_shard(3, 25) {
+            Result::Ok(shard) => shard,
+            _ => return false,
+        };
+        let a = match s.activate(10) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let b = match s.activate(11) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let c = match s.activate(12) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let start = match s.start_progress(a, 100) {
+            Result::Ok(p) => p,
+            _ => return false,
+        };
+        if s.complete_target(a, 20) != Result::Ok(5)
+            || s.complete_target(b, 12) != Result::Ok(3)
+            || s.effect_boundary(a, 140) != Result::Ok(Boundary::Deferred(143))
+            || s.effect_boundary(b, 140) != Result::Ok(Boundary::Deferred(145))
+            || s.effect_boundary(c, 140) != Result::Ok(Boundary::Deferred(148))
+            || s.effect_boundary(c, 141) != Result::Ok(Boundary::Deferred(148))
+            || s.effect_boundary(a, 143) != Result::Ok(Boundary::Proceed)
+        {
+            return false;
+        }
+        let counts = s.counts();
+        counts.virtual_delay_ns == 8
+            && counts.sibling_delay_ns == 16
+            && s.progress_point(a, sink start, 160) == Result::Ok(52)
+            && s.counts().progress == 1
+    }
+
+    @test
+    fn overdue_pause_charges_new_debt_without_restarting_the_clock() -> bool {
+        let mut s = match worker_shard(0, 50) {
+            Result::Ok(v) => v,
+            _ => return false,
+        };
+        let a = match s.activate(1) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let b = match s.activate(2) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        s.complete_target(a, 10) == Result::Ok(5)
+            && s.effect_boundary(b, 10) == Result::Ok(Boundary::Deferred(15))
+            && s.complete_target(a, 10) == Result::Ok(5)
+            && s.effect_boundary(b, 20) == Result::Ok(Boundary::Proceed)
+            && s.complete_target(a, 8) == Result::Ok(4)
+            && s.effect_boundary(b, 28) == Result::Ok(Boundary::Deferred(32))
+            && s.counts().sibling_delay_ns == 14
+    }
+
+    @test
+    fn late_arrivals_and_recycled_handles_are_isolated() -> bool {
+        let mut s = match worker_shard(1, 50) {
+            Result::Ok(v) => v,
+            _ => return false,
+        };
+        let a = match s.activate(4) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let b = match s.activate(5) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let _ = s.complete_target(a, 100);
+        if !s.retire(b) || s.retire(b) {
+            return false;
+        }
+        let c = match s.activate(5) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let mut other = match worker_shard(2, 50) {
+            Result::Ok(v) => v,
+            _ => return false,
+        };
+        s.effect_boundary(c, 110) == Result::Ok(Boundary::Proceed)
+            && s.effect_boundary(a, 110) == Result::Ok(Boundary::Proceed)
+            && s.complete_target(b, 1) == Result::Err(ShardError::StaleFiber)
+            && other.complete_target(a, 1) == Result::Err(ShardError::StaleFiber)
+            && s.effect_boundary(a, 109) == Result::Err(ShardError::ClockRegression)
+            && s.counts().sibling_delay_ns == 0
+    }
+
+    @test
+    fn deadline_and_delay_overflow_do_not_lose_debt() -> bool {
+        let mut s = match worker_shard(0, 100) {
+            Result::Ok(v) => v,
+            _ => return false,
+        };
+        let a = match s.activate(1) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let b = match s.activate(2) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        s.complete_target(a, MAX_TIME) == Result::Ok(MAX_TIME)
+            && s.complete_target(a, 1) == Result::Err(ShardError::DelayOverflow)
+            && s.effect_boundary(b, 1) == Result::Err(ShardError::DelayOverflow)
+            && s.counts().sibling_delay_ns == 0
+            && s.effect_boundary(b, 0) == Result::Ok(Boundary::Deferred(MAX_TIME))
+            && s.counts().visits == 1
+    }
+
+    @test
+    fn monotone_intervals_charge_only_complete_visits() -> bool {
+        let mut s = match worker_shard(1, 50) {
+            Result::Ok(shard) => shard,
+            _ => return false,
+        };
+        let f = match s.activate(0) {
+            Result::Ok(token) => token,
+            _ => return false,
+        };
+        s.measured_target(f, 10, 20) == Result::Ok(5)
+            && s.measured_target(f, 19, 30) == Result::Err(ShardError::ClockRegression)
+            && s.effect_boundary(f, 19) == Result::Err(ShardError::ClockRegression)
+            && s.measured_target(f, 20, 19) == Result::Err(ShardError::ClockRegression)
+            && s.measured_target(f, 20, 28) == Result::Ok(4)
+            && s.counts().visits == 2
+            && s.counts().virtual_delay_ns == 9
+    }
+
+    @test
+    fn baseline_and_sibling_progress() -> bool {
+        let mut s = match worker_shard(2, 0) {
+            Result::Ok(v) => v,
+            _ => return false,
+        };
+        let a = match s.activate(1) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let b = match s.activate(2) {
+            Result::Ok(f) => f,
+            _ => return false,
+        };
+        let _ = s.complete_target(a, 50);
+        let point = match s.start_progress(b, 5) {
+            Result::Ok(p) => p,
+            _ => return false,
+        };
+        s.effect_boundary(b, 55) == Result::Ok(Boundary::Proceed)
+            && s.progress_point(b, sink point, 55) == Result::Ok(50)
+            && s.counts().virtual_delay_ns == 0
+            && s.counts().sibling_delay_ns == 0
+    }
+}
