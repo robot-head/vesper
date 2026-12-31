@@ -156,6 +156,9 @@ struct Rewrite {
     elements: ChunkSeq[u64],
     // The names of the methods some declaration of which takes `inout self`.
     inouts: ChunkSeq[u32],
+    // The view calls under the method calls being rewritten, which borrow
+    // through them.
+    lent: ChunkSeq[u32],
     next: u64,
     // The `after` of this pass: names of one pass stay unique across passes.
     pass: u64,
@@ -525,7 +528,18 @@ fn rewrite_expr(inout r: Rewrite, id: u32) {
         return;
     }
     let node = expr_at(in r.ast, id);
+    let view = if r.elements.is_empty() {
+        none()
+    } else {
+        viewed_receiver(inout r, node)
+    };
+    if view != none() {
+        r.lent.push(view);
+    }
     rewrite_children(inout r, node);
+    if view != none() {
+        let _ = r.lent.pop();
+    }
     if node.kind == EX_TRY {
         if let Option::Some(at) = registered(in r, node.start, node.end) {
             rewrite_try(inout r, id, node, at);
@@ -539,7 +553,10 @@ fn rewrite_expr(inout r: Rewrite, id: u32) {
     if !r.views.is_empty() && viewed(in r, node.start, node.end) {
         rewrite_view(inout r, id, node);
     }
-    if !r.elements.is_empty() && (node.kind == EX_ASSIGN || node.kind == EX_CALL) {
+    if !r.elements.is_empty()
+        && (node.kind == EX_ASSIGN || node.kind == EX_CALL)
+        && !has_name(in r.lent.as_slice(), id)
+    {
         rewrite_element_anchor(inout r, id, node);
     }
 }
@@ -789,6 +806,7 @@ pub fn desugar_option_tries(in a: Ast, in tries: Slice[u64], after: u64) -> Ast 
         as_slice: 0,
         elements: ChunkSeq::new[u64](),
         inouts: ChunkSeq::new[u32](),
+        lent: ChunkSeq::new[u32](),
         pass: after,
         next: after,
         count: 0,
@@ -821,6 +839,7 @@ pub fn desugar_packed_unpacks(in a: Ast, in sites: ChunkSeq[u64], after: u64) ->
         as_slice: 0,
         elements: ChunkSeq::new[u64](),
         inouts: ChunkSeq::new[u32](),
+        lent: ChunkSeq::new[u32](),
         pass: after,
         next: after,
         count: 0,
@@ -1007,6 +1026,7 @@ pub fn desugar_struct_updates(sink ast: Ast, in plan: ChunkSeq[u64], after: u64)
         as_slice: 0,
         elements: ChunkSeq::new[u64](),
         inouts: ChunkSeq::new[u32](),
+        lent: ChunkSeq::new[u32](),
         pass: after,
         next: after,
         count: 0,
@@ -1038,6 +1058,7 @@ pub fn desugar_view_args(in a: Ast, in views: ChunkSeq[u64], after: u64) -> Opti
         as_slice,
         elements: ChunkSeq::new[u64](),
         inouts: ChunkSeq::new[u32](),
+        lent: ChunkSeq::new[u32](),
         pass: after,
         next: after,
         count: 0,
@@ -1089,6 +1110,9 @@ const COPY_ELEMENTS: u64 = 1;
 const IN_PASS: u8 = 0;
 const INOUT_PASS: u8 = 1;
 
+// The method that views a `String`'s bytes.
+const TEXT_BYTES_METHOD: Str = "as_bytes";
+const VIEW_MUTABLE_METHOD: Str = "as_slice_mut";
 const VIEW_PREFIX: Str = "$elem";
 const OPERAND_PREFIX: Str = "$operand";
 const VIEW_MUT_METHOD: Str = "try_get_mut";
@@ -1509,8 +1533,54 @@ fn wrap_element_sites(
 
 // `Rewriter::rewrite` for an assignment, and for a call whose receiver or
 // explicit argument is a path through an element.
+// The method name of `node` when it is a call with no arguments on a
+// receiver, as `s.as_bytes()` is, else none.
+fn view_method(in r: Rewrite, node: ExprNode) -> u32 {
+    if node.kind != EX_CALL || list_len(in r.ast, node.c) != 0 {
+        return none();
+    }
+    let method = expr_at(in r.ast, node.a);
+    if method.kind != EX_FIELD {
+        return none();
+    }
+    method.b
+}
+
+// The view the method call `node` is made on, else none. A `String` view is
+// read where it is taken, and a byte or sequence view borrows through `node`.
+fn viewed_receiver(inout r: Rewrite, node: ExprNode) -> u32 {
+    if node.kind != EX_CALL {
+        return none();
+    }
+    let callee = expr_at(in r.ast, node.a);
+    if callee.kind != EX_FIELD {
+        return none();
+    }
+    let receiver = expr_at(in r.ast, callee.a);
+    if view_method(in r, receiver) != r.ast.names.intern(in TEXT_BYTES_METHOD).id()
+        && !is_sequence_view(inout r, receiver)
+    {
+        return none();
+    }
+    callee.a
+}
+
+// Whether `node` is a sequence's view. One of an element is rewritten only
+// under the method that reads it: on its own it would outlive the borrow.
+fn is_sequence_view(inout r: Rewrite, node: ExprNode) -> bool {
+    let method = view_method(in r, node);
+    // The names are compared first: looking a fact up walks all of them.
+    method != none()
+        && (method == r.ast.names.intern(in VIEW_METHOD).id()
+            || method == r.ast.names.intern(in VIEW_MUTABLE_METHOD).id())
+        && element_fact(in r, FACT_SEQ_VIEW, node.start, node.end) != Option::None
+}
+
 fn rewrite_element_anchor(inout r: Rewrite, id: u32, node: ExprNode) {
     if node.kind == EX_CALL {
+        if is_sequence_view(inout r, node) {
+            return;
+        }
         if is_sequence_swap(in r, node) {
             rewrite_sequence_swap(inout r, id, node);
             return;
@@ -1528,11 +1598,22 @@ fn rewrite_element_anchor(inout r: Rewrite, id: u32, node: ExprNode) {
             passes.push(INOUT_PASS);
         }
     } else {
-        let callee = expr_at(in r.ast, node.a);
+        let mut lender = node;
+        let mut callee = expr_at(in r.ast, node.a);
+        // `xs[i].s.as_bytes().len()` borrows the element for as long as `len`
+        // runs, so the outer call is the one rewritten.
+        for _ in 0..r.ast.exprs.len() {
+            let view = viewed_receiver(inout r, lender);
+            if view == none() {
+                break;
+            }
+            lender = expr_at(in r.ast, view);
+            callee = expr_at(in r.ast, lender.a);
+        }
         if callee.kind == EX_FIELD {
             let site = element_bottom(in r, callee.a);
             if site != none() {
-                let pass = element_receiver_pass(in r, node, callee);
+                let pass = element_receiver_pass(in r, lender, callee);
                 if pass == INOUT_PASS || !element_copy(in r, site) {
                     sites.push(site);
                     passes.push(pass);
@@ -1571,6 +1652,8 @@ fn rewrite_element_anchor(inout r: Rewrite, id: u32, node: ExprNode) {
 
 // A method call whose receiver is a sequence or slice place.
 pub const FACT_SEQ_RECEIVER: u64 = 4;
+// A call that takes a sequence's whole view (`v.as_slice()`).
+pub const FACT_SEQ_VIEW: u64 = 5;
 const DISTINCT_PREFIX: Str = "$ix";
 const GROUP_SEPARATOR: Str = "x";
 const MEMBER_SEPARATOR: Str = "_";
@@ -2034,6 +2117,7 @@ pub fn desugar_element_paths(in a: Ast, in facts: ChunkSeq[u64], after: u64) -> 
         as_slice: 0,
         elements: copied,
         inouts,
+        lent: ChunkSeq::new[u32](),
         next: after,
         pass: after,
         count: 0,
