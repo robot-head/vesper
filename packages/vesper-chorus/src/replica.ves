@@ -253,8 +253,14 @@ pub fn replica_vote_on(inout r: Replica, in frame: Slice[u8]) -> bool {
 }
 
 // The caller counts the distinct grants for the campaign, itself included.
+// Only the candidate of the node's current term can win it: a node that has
+// voted for another node or moved to a later term since it campaigned refuses,
+// whatever grants arrive late.
 pub fn replica_elect(inout r.{core, id, led_term}: Replica, votes: u64, now: u64) -> bool {
     let id = r.id;
+    if opt(in r.core.nd_voted_for, id) != Option::Some(id) {
+        return false;
+    }
     let term = sw(in r.core.nd_term, id);
     let elected = replog_finish_elect(inout r.core, now, id, term, votes);
     if elected {
@@ -402,5 +408,37 @@ pub fn replica_acknowledge(
             ack_word(in frame, WORD_FIRST),
             ack_word(in frame, WORD_SECOND),
         ),
+    }
+}
+
+test {
+    fn fresh(id: u64) -> Option[Replica] {
+        let log = ChunkSeq::new[RaftEntry]();
+        match replica_recover(3, id, 0, 0, Option::None, 0, 0, 0, in log.as_slice()) {
+            Result::Ok(replica) => Option::Some(replica),
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    // Node 0 campaigns, then votes for node 1's later campaign. The grant for
+    // its own campaign arrives after that.
+    fn test_a_late_grant_does_not_make_a_second_leader() -> bool {
+        let Option::Some(a) = fresh(0) else {
+            return false;
+        };
+        let Option::Some(b) = fresh(1) else {
+            return false;
+        };
+        let mut first = a;
+        let mut second = b;
+        let mut early = ChunkSeq::new[u8]();
+        let mut later = ChunkSeq::new[u8]();
+        if !replica_campaign(inout first, 1, inout early)
+            || !replica_campaign(inout second, 2, inout later)
+            || !replica_vote_on(inout first, in later.as_slice())
+        {
+            return false;
+        }
+        !replica_elect(inout first, 2, 0) && replica_elect(inout second, 2, 0)
     }
 }
