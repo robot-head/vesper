@@ -135,6 +135,7 @@ use self::linear::{
     FINDING_VIEW_ESCAPE,
     FINDING_VIEW_SOURCE,
     clause_resumes,
+    continuation,
     FailUnwind,
     VIEW_SOURCE_MOVED,
     VIEW_SOURCE_WRITTEN,
@@ -223,6 +224,7 @@ const E_RANGE: u8 = 18;
 const E_LOOP: u8 = 19;
 const E_BREAK: u8 = 20;
 const E_CONTINUE: u8 = 21;
+const E_TRY: u8 = 23;
 const E_ASSIGN: u8 = 16;
 const E_HANDLE: u8 = 22;
 const E_CLOSURE: u8 = 24;
@@ -6834,6 +6836,83 @@ fn jumps_between(in ck: Ck, from: u64, to: u64, breaks: bool) -> bool {
     false
 }
 
+// Whether every path through operation clause `c` of the handler `ex` calls
+// its continuation, so that the clause never cuts the handled body short. A
+// clause that can leave by `return`, `?`, `break` or `continue` does not count.
+fn clause_always_resumes(in ck: Ck, ex: Ex, c: u64) -> bool {
+    let pat = match continuation(in ck, ex, c) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let name = match ck.pat_extras.try_get(widen_u64(pat)) {
+        Option::Some(x) => x.name,
+        Option::None => return false,
+    };
+    let body = match ck.clauses.try_get(widen_u64(ex.a) +% c) {
+        Option::Some(cl) => cl.body,
+        Option::None => return false,
+    };
+    let span = ck.ex(body);
+    let mut i = ck.next_inside(0, span.start, span.end);
+    while i < ck.exs.len() {
+        let kind = ck.ex_kind(wrapping_u32(i));
+        if kind == E_RETURN || kind == E_TRY || kind == E_BREAK || kind == E_CONTINUE {
+            return false;
+        }
+        i = ck.next_inside(i +% 1, span.start, span.end);
+    }
+    calls_on_every_path(in ck, body, name)
+}
+
+// Whether every path through `at` calls the continuation `resume`.
+fn calls_on_every_path(in ck: Ck, at: u32, resume: u32) -> bool {
+    if at == NONE32 {
+        return false;
+    }
+    let x = ck.ex(at);
+    if x.kind == E_CALL {
+        let callee = ck.ex(x.x);
+        if callee.kind == E_NAME && callee.x == resume {
+            return true;
+        }
+        for k in 0..widen_u64(x.n) {
+            let arg = arg_at(in ck, widen_u64(x.a) +% k);
+            if calls_on_every_path(in ck, arg.expr, resume) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if x.kind == E_BINARY {
+        return calls_on_every_path(in ck, x.x, resume);
+    }
+    if x.kind == E_IF {
+        return calls_on_every_path(in ck, x.x, resume)
+            || (calls_on_every_path(in ck, x.y, resume) && calls_on_every_path(in ck, x.z, resume));
+    }
+    if x.kind == E_MATCH {
+        for k in 0..widen_u64(x.n) {
+            let arm = match ck.arms.try_get(widen_u64(x.a) +% k) {
+                Option::Some(arm) => arm,
+                Option::None => return false,
+            };
+            if !calls_on_every_path(in ck, arm.body, resume) {
+                return false;
+            }
+        }
+        return x.n != 0;
+    }
+    if x.kind != E_BLOCK {
+        return false;
+    }
+    for j in 0..(widen_u64(x.n) +% 1) {
+        if calls_on_every_path(in ck, block_item(in ck, x, j), resume) {
+            return true;
+        }
+    }
+    false
+}
+
 // The assignment that gives the moved place `e` a new value before anything
 // can read it: one of exactly that place which a later statement of the move's
 // own block runs, with no `break`, `continue` or closure in between.
@@ -6862,8 +6941,8 @@ fn reinit_assign(in ck: Ck, e: u32, root: u32, site: u64) -> u32 {
 
 // The assignment of exactly the place moved by `e` that running `at` always
 // reaches: `at` itself, or one in the blocks and handled bodies it runs. A
-// handled body counts when every operation clause resumes it and none names
-// the moved binding, so no clause can leave it unassigned or read it first.
+// handled body counts when every operation clause always resumes it and none
+// names the moved binding, so no clause can leave it unassigned or read it first.
 fn assignment_run(in ck: Ck, at: u32, e: u32, root: u32, site: u64) -> u32 {
     let x = ck.ex(at);
     let moved = ck.ex(e);
@@ -6877,7 +6956,7 @@ fn assignment_run(in ck: Ck, at: u32, e: u32, root: u32, site: u64) -> u32 {
                 Option::Some(cl) => ck.ex(cl.body),
                 Option::None => return NONE32,
             };
-            if !clause_resumes(in ck, x, c)
+            if !clause_always_resumes(in ck, x, c)
                 || names_binding_overlapping(in ck, root, site, clause.start, clause.end, moved, e)
             {
                 return NONE32;

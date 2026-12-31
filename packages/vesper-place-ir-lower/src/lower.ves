@@ -10421,13 +10421,17 @@ fn handler_tail_move(in l: L, body: u64) -> u32 {
 }
 
 // Records the places that the body of the handle at `ops_start` always
-// assigns, which hold a value again after it. `ops_start` counts in the
-// function's own operands, so the entry stays pending until `flush` files it
-// (`file_restores`).
-fn record_restores(inout l: L, ops_start: u64, body: u64) {
+// assigns, which hold a value again after it. A clause that can end without
+// resuming cuts the body short, so then there are none. `ops_start` counts in
+// the function's own operands, so the entry stays pending until `flush` files
+// it (`file_restores`).
+fn record_restores(inout l: L, ops_start: u64, handler_row: Hd) {
     let mut places = ChunkSeq::new[u64]();
     let mut bound = ChunkSeq::new[u64]();
-    assigned_places(inout l, body, inout bound, inout places);
+    assigned_places(inout l, handler_row.body, inout bound, inout places);
+    if !places.is_empty() && !clauses_always_resume(in l, handler_row) {
+        places = ChunkSeq::new[u64]();
+    }
     l.handler_restores.push(ops_start | PENDING_RESTORE);
     l.handler_restores.push(places.len() / RESTORE_WORDS);
     l.handler_restores.extend(in places.as_slice());
@@ -10450,6 +10454,106 @@ fn file_restores(inout restores: ChunkSeq[u64], local: u64, placed: u64) {
     if found != NONE64 {
         let _ = restores.try_set(found, placed);
     }
+}
+
+// Whether every operation clause of `handler_row` calls its continuation on
+// every path and cannot leave by `return`, `?`, `break` or `continue`, so that
+// the handled body always completes.
+fn clauses_always_resume(in l: L, handler_row: Hd) -> bool {
+    let eff_index = l.ast.effect_index(handler_row.eff_name);
+    if eff_index == NONE64 {
+        return handler_row.op_count == 0;
+    }
+    let eff_decl = l.ast.effect_decl(eff_index);
+    for j in 0..handler_row.op_count {
+        let clause = l.ast.clause(add(inc(handler_row.return_clause), j));
+        let mut at = NONE64;
+        for k in 0..eff_decl.op_count {
+            let op = l.ast.eop(add(eff_decl.op_start, k));
+            if op.name == clause.name {
+                at = op.param_count;
+            }
+        }
+        if at == NONE64 {
+            return false;
+        }
+        // The continuation follows the operation's arguments and the state.
+        if handler_row.has_state {
+            at = inc(at);
+        }
+        if clause.pattern_count <= at {
+            return false;
+        }
+        let pat = l.ast.pt(l.ast.x(add(clause.pattern_start, at)));
+        if pat.kind != Pat::Bind
+            || !calls_on_every_path(in l, clause.body, n32(pat.a))
+            || may_leave(in l, clause.body)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether every path through `id` calls the continuation `resume`.
+fn calls_on_every_path(in l: L, id: u64, resume: u32) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    let ex = l.ast.ex(id);
+    if ex.kind == X_CALL {
+        let callee = l.ast.ex(ex.a);
+        if callee.kind == X_NAME && n32(callee.a) == resume {
+            return true;
+        }
+        for i in 0..ex.n {
+            if calls_on_every_path(in l, call_argument(in l, ex, i), resume) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ex.kind == X_BLOCK {
+        for i in 0..ex.n {
+            let stmt_at = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
+            let value = l.ast.x(add(stmt_at, BLOCK_STATEMENT_VALUE_OFFSET));
+            if calls_on_every_path(in l, value, resume) {
+                return true;
+            }
+        }
+        return calls_on_every_path(in l, ex.b, resume);
+    }
+    if ex.kind == X_BINARY {
+        return calls_on_every_path(in l, ex.b, resume);
+    }
+    if ex.kind == X_IF {
+        return calls_on_every_path(in l, ex.a, resume)
+            || (calls_on_every_path(in l, ex.b, resume) && calls_on_every_path(in l, ex.c, resume));
+    }
+    if ex.kind == X_MATCH {
+        for arm in 0..ex.n {
+            if !calls_on_every_path(in l, l.ast.match_body(ex, arm), resume) {
+                return false;
+            }
+        }
+        return ex.n != 0;
+    }
+    false
+}
+
+// Whether `id` holds an expression that can leave it early.
+fn may_leave(in l: L, id: u64) -> bool {
+    let outer = l.ast.ex(id);
+    for i in 0..l.ast.exs.len() {
+        let ex = l.ast.ex(i);
+        if (ex.kind == X_RETURN || ex.kind == X_TRY || ex.kind == X_BREAK || ex.kind == X_CONTINUE)
+            && ex.s0 >= outer.s0
+            && ex.s1 <= outer.s1
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // The places `id` assigns whenever it runs: itself an assignment, or the
@@ -10544,7 +10648,7 @@ fn handler(inout l: L, ex: Ex) -> u32 {
         // Path zero is the whole binding.
         put(inout l, 0, Tag::Path);
     }
-    record_restores(inout l, ops_start, handler_row.body);
+    record_restores(inout l, ops_start, handler_row);
     // A handler a rewrite synthesizes can have a span the checker gave no
     // type: it takes the type its row names.
     let named = hd_out_ty(handler_row);
