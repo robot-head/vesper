@@ -57,9 +57,12 @@ vesper copies.ves 3 -- -output
 
 ## Dependencies
 
-The default launcher and `run --aot` support native scripts. If necessary,
-set `VESPER_STD_PATH` to the directory containing the standard packages.
-An unfenced script gets its standard dependencies automatically.
+The default launcher and `run --aot` support native scripts. An unfenced
+script gets its standard dependencies automatically. If the launcher
+cannot find them, set `VESPER_STD_PATH` to the checkout's
+`packages/vesper-std` directory. If you copy that directory, keep
+`vesper-ffi` beside it. The native `env`, `fs` and `process` packages
+resolve `../../vesper-ffi` from their manifests.
 
 A fenced script declares the generated dependency and grants its effects.
 For the example above, put this block after the shebang and before the
