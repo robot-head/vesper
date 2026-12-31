@@ -209,7 +209,7 @@ pub fn stream_pending(in stream: AssetStream) -> u64 {
 }
 
 fn submit_read(
-    inout stream: AssetStream,
+    inout stream.{epoll, uring}: AssetStream,
     fd: i32,
     in buffer: Slice[u8],
     offset: u64,
@@ -232,7 +232,7 @@ fn submit_read(
 
 // Start a read of `read.bytes` bytes of `fd` at `offset` and record it.
 fn start(
-    inout stream: AssetStream,
+    inout stream.{epoll, pending, uring}: AssetStream,
     fd: i32,
     offset: u64,
     read: PendingRead,
@@ -264,7 +264,7 @@ fn start(
 // Read `triangles` densely packed triangles of `fd` at `offset`, the format
 // `scene_read` accepts. The caller may close `fd` once this returns.
 pub fn stream_request(
-    inout stream: AssetStream,
+    inout stream.{capacity, epoll, instances, pending, uring}: AssetStream,
     fd: i32,
     offset: u64,
     triangles: u32,
@@ -310,7 +310,7 @@ pub fn page_extent_fits(bytes: u64, decoded: u64) -> bool {
 // Read a raw GDeflate page. The caller chooses the GPU batch and its order
 // after polling.
 pub fn stream_request_page(
-    inout stream: AssetStream,
+    inout stream.{capacity, epoll, pending, uring}: AssetStream,
     fd: i32,
     offset: u64,
     bytes: u32,
@@ -336,8 +336,10 @@ pub fn stream_request_page(
 }
 
 // Ask for a read to be cancelled; its completion still has to be polled.
-pub fn stream_cancel(inout stream: AssetStream, id: RequestId) -> Result[bool, StreamError]
-    eff [Ffi[PulseSys]] {
+pub fn stream_cancel(
+    inout stream.{epoll, uring}: AssetStream,
+    id: RequestId,
+) -> Result[bool, StreamError] eff [Ffi[PulseSys]] {
     match stream.uring.try_get_mut(0) {
         Option::Some(driver) => {
             return match uring_driver_cancel(inout driver, id) {
@@ -360,7 +362,8 @@ pub fn stream_cancel(inout stream: AssetStream, id: RequestId) -> Result[bool, S
 }
 
 // Take the record of request `id`, closing its descriptor.
-fn retire(inout stream: AssetStream, id: RequestId) -> Option[PendingRead] eff [Ffi[PulseSys]] {
+fn retire(inout stream.{pending}: AssetStream, id: RequestId) -> Option[PendingRead]
+    eff [Ffi[PulseSys]] {
     let mut kept = ChunkSeq::new[PendingRead]();
     let mut found: Option[PendingRead] = Option::None;
     for read in stream.pending {
@@ -379,7 +382,7 @@ fn retire(inout stream: AssetStream, id: RequestId) -> Option[PendingRead] eff [
 }
 
 // Drop the instance ranges that no outstanding read owns.
-fn compact(inout stream: AssetStream) {
+fn compact(inout stream.{instances, pending}: AssetStream) {
     let mut instances = ChunkSeq::new[Instance]();
     for i in 0..stream.pending.len() {
         match stream.pending.try_get(i) {
@@ -407,7 +410,7 @@ fn completed_bytes(completion: IoCompletion, read: PendingRead) -> Result[u64, S
 }
 
 fn finish(
-    inout stream: AssetStream,
+    inout stream.{instances, pending}: AssetStream,
     inout ids: SceneIds,
     completion: IoCompletion,
     in data: Slice[u8],
@@ -448,8 +451,11 @@ fn finish(
 
 // Collect finished reads; with `wait`, block until at least one finishes if
 // any is outstanding. A nonblocking poll never waits for anything.
-pub fn stream_poll(inout stream: AssetStream, wait: bool, inout ids: SceneIds) -> LoadBatch
-    eff [Ffi[PulseSys]] {
+pub fn stream_poll(
+    inout stream.{epoll, instances, pending, uring}: AssetStream,
+    wait: bool,
+    inout ids: SceneIds,
+) -> LoadBatch eff [Ffi[PulseSys]] {
     let mut completions = ChunkSeq::new[IoCompletion]();
     let mut data = ChunkSeq::new[u8]();
     let mut failed: u32 = 0;
