@@ -1,0 +1,68 @@
+//! One producer and one consumer. Neither endpoint can be cloned. The
+//! producer has to publish, even when the value is a protocol failure.
+use self::{Async, Cancel};
+
+pub linear struct LinearTx[T: mod affine + portable + unordered] {
+    cell: Shared[AtomicBox[T]],
+}
+
+pub affine struct LinearRx[T: mod affine + portable + unordered] {
+    cell: Shared[AtomicBox[T]],
+}
+
+pub fn oneshot[T: mod affine + portable + unordered]() -> (LinearTx[T], LinearRx[T]) {
+    let cell: Shared[AtomicBox[T]] = Shared::new(AtomicBox::empty[T]());
+    (LinearTx { cell: cell.clone() }, LinearRx { cell })
+}
+
+impl [T: mod affine + portable + unordered] LinearTx[T] {
+    pub fn send(sink self, sink value: T) {
+        let LinearTx { cell } = self;
+        match cell {
+            Shared(slot) => {
+                let _ = slot.swap(Option::Some(Box::new(sink value)), MemoryOrder::Release);
+            },
+        }
+    }
+
+    // For a fallible protocol T is Result[Value, Error]. The producer
+    // supplies the full error value, and the consumer still receives T.
+    pub fn abort_with(sink self, sink error: T) {
+        self.send(sink error);
+    }
+}
+
+fn take[T: mod affine + portable + unordered](in cell: Shared[AtomicBox[T]]) -> Option[T] {
+    match cell {
+        Shared(slot) => match slot.take(MemoryOrder::Acquire) {
+            Option::Some(held) => {
+                let Box(value) = held;
+                Option::Some(value)
+            },
+            Option::None => Option::None,
+        },
+    }
+}
+
+impl [T: mod affine + portable + unordered] LinearRx[T] {
+    pub fn recv(sink self) -> T eff [Async] {
+        let LinearRx { cell } = self;
+        loop {
+            if let Option::Some(value) = take(in cell) {
+                return value;
+            }
+            Async::yield_now();
+        }
+    }
+
+    pub fn recv_cancel(sink self) -> T eff [Async, Cancel] {
+        let LinearRx { cell } = self;
+        loop {
+            Cancel::check();
+            if let Option::Some(value) = take(in cell) {
+                return value;
+            }
+            Async::yield_now();
+        }
+    }
+}

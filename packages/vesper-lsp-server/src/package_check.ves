@@ -15,8 +15,9 @@
 // `DEBOUNCE_MILLIS`. A check that gives no answer leaves the open documents
 // with their one-file answers.
 //
-// While a check is due, editing the primary or a related location
-// withdraws a diagnostic. Unaffected diagnostics move with their lines.
+// While a check is due, a token-changing edit invalidates the package's
+// diagnostic report, including errors whose source locations did not move.
+// Trivia-only edits preserve diagnostics that can move with their lines.
 //
 // An edit of only white space and comments (trivia.ves) starts no check while
 // none is waiting or running: the last check's diagnostics move with their
@@ -544,6 +545,82 @@ fn retire(
     checks.reported = kept;
 }
 
+// The package's settled report was computed from an older source snapshot.
+// An unchanged primary range does not establish semantic validity: editing
+// a definition elsewhere can fix the error without touching any label.
+// Only invalidate an existing report, and leave a proven trivia edit alone.
+fn invalidates_report(
+    in settled: Slice[u8],
+    in reported: Slice[u8],
+    in docs: Documents,
+    in uri: Slice[u8],
+    in root_dir: Slice[u8],
+    trivia: bool,
+) -> bool {
+    if trivia || !any_value(in reported, in root_dir) {
+        return false;
+    }
+    let Option::Some((start, past)) = book_span(in settled, in root_dir) else {
+        return true;
+    };
+    let input = settled[start +% STATUS_BYTES..past];
+    let Option::Some((first, end)) = book_span(in input, in uri) else {
+        // A newly opened document may overlay the disk source the check read.
+        return true;
+    };
+    let Option::Some(at) = doc_index(in docs, in uri) else {
+        return true;
+    };
+    let old = input[first..end];
+    if doc_matches_at(in docs, at, in uri, in old) {
+        return false;
+    }
+    if !ends_in(in uri, in SOURCE_EXTENSION) || reads_as_sys_module(in uri) {
+        return true;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    doc_text_at(in docs, at, inout text);
+    !pair_texts(in old, in text.as_slice()).same
+}
+
+// Withdraw only the previous report of the package being checked. An open
+// document carries its current version and digest, and a document with a
+// syntax error retains its independently computed one-file answer.
+@allow(demote_alloc_to_region)
+fn withdraw_package(
+    inout reported: ChunkSeq[u8],
+    inout shown: ChunkSeq[u8],
+    in unparsed: Slice[u8],
+    in docs: Documents,
+    in root_dir: Slice[u8],
+    inout outbox: ChunkSeq[u8],
+) {
+    let mut kept = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let mut uri = ChunkSeq::new[u8]();
+    let mut owner = ChunkSeq::new[u8]();
+    while book_next(in reported.as_slice(), inout at, inout uri, inout owner) {
+        if !owner.as_slice().eq(in root_dir) {
+            mirror_append(inout kept, in uri.as_slice(), in owner.as_slice());
+            continue;
+        }
+        mirror_forget(inout shown, in uri.as_slice());
+        if book_has(in unparsed, in uri.as_slice()) {
+            continue;
+        }
+        if doc_index(in docs, in uri.as_slice()).is_some() {
+            withdraw_all(in docs, in uri.as_slice(), inout outbox);
+        } else {
+            let mut params = ChunkSeq::new[u8]();
+            put(inout params, in "{\"diagnostics\":[],\"uri\":");
+            put_string(inout params, in uri.as_slice());
+            put(inout params, in "}");
+            mirror_set(inout outbox, in uri.as_slice(), in params.as_slice());
+        }
+    }
+    reported = kept;
+}
+
 // Routes the noted notification: publishes its one-file params unless a check
 // has to answer for the document, and queues that check. Answers whether a
 // check answers for the document.
@@ -623,12 +700,33 @@ pub fn route_change(
     } else {
         mirror_forget(inout checks.unparsed, in uri.as_slice());
     }
-    withdraw_edited(inout checks.shown, in docs, in uri.as_slice(), inout outbox);
+    let invalidated = invalidates_report(
+        in checks.settled.as_slice(),
+        in checks.reported.as_slice(),
+        in docs,
+        in uri.as_slice(),
+        in found.as_slice(),
+        saved.same,
+    );
+    let was_reported = book_has(in checks.reported.as_slice(), in uri.as_slice());
+    if invalidated {
+        withdraw_package(
+            inout checks.reported,
+            inout checks.shown,
+            in checks.unparsed.as_slice(),
+            in docs,
+            in found.as_slice(),
+            inout outbox,
+        );
+    } else {
+        withdraw_edited(inout checks.shown, in docs, in uri.as_slice(), inout outbox);
+    }
     let reported = !parse_failed && book_has(in checks.reported.as_slice(), in uri.as_slice());
-    // A syntax error is the package's answer too.
+    // A syntax error is the package's answer too. A one-file pass does not
+    // replace an explicitly withdrawn package error with a clean report.
     if parse_failed
         || book_has(in checks.declined.as_slice(), in found.as_slice())
-        || (passed && !reported)
+        || (passed && !reported && !(invalidated && was_reported))
     {
         mirror_set(inout outbox, in uri.as_slice(), in notice.noted_params.as_slice());
     } else if mended || (reported && !book_has(in checks.shown.as_slice(), in uri.as_slice())) {

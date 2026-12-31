@@ -1,3 +1,5 @@
+use @vesper-std/sugar::guard;
+
 pub const ERR_TIMEOUT: u16 = 0;
 @allow(adhoc_sentinel_protocol, reason = "history error code")
 pub const ERR_NODE_NOT_FOUND: u16 = 1;
@@ -5,6 +7,8 @@ pub const ERR_NOT_SUPPORTED: u16 = 10;
 pub const ERR_TEMPORARILY_UNAVAILABLE: u16 = 11;
 pub const ERR_CRASH_UNCERTAIN: u16 = 13;
 pub const ERR_DEFINITE_ABORT: u16 = 14;
+pub const ERR_KEY_DOES_NOT_EXIST: u16 = 20;
+pub const ERR_KEY_ALREADY_EXISTS: u16 = 21;
 pub const ERR_PRECONDITION_FAILED: u16 = 22;
 pub const ERR_TXN_CONFLICT: u16 = 30;
 
@@ -35,6 +39,8 @@ pub fn classify_maelstrom(code: u16) -> OutcomeKind {
         | ERR_NOT_SUPPORTED
         | ERR_TEMPORARILY_UNAVAILABLE
         | ERR_DEFINITE_ABORT
+        | ERR_KEY_DOES_NOT_EXIST
+        | ERR_KEY_ALREADY_EXISTS
         | ERR_PRECONDITION_FAILED
         | ERR_TXN_CONFLICT => OutcomeKind::DefiniteFail(code),
         _ => OutcomeKind::IndeterminateInfo(code),
@@ -42,6 +48,18 @@ pub fn classify_maelstrom(code: u16) -> OutcomeKind {
 }
 
 pub const RECORD_BYTES: u64 = 40;
+const INDEX: u64 = 0;
+const TIME_NS: u64 = 8;
+const PROCESS: u64 = 16;
+const OP_KIND: u64 = 20;
+const PHASE: u64 = 21;
+const ERROR_CODE: u64 = 22;
+const KEY: u64 = 24;
+const PAYLOAD: u64 = 32;
+const INVOKE: u8 = 0;
+const OK: u8 = 1;
+const FAIL: u8 = 2;
+const INFO: u8 = 3;
 
 pub copy enum EventPhase {
     Invoke,
@@ -66,23 +84,245 @@ pub fn encode(in event: HistoryEvent) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.resize(RECORD_BYTES, 0);
     let phase: u8 = match event.phase {
-        EventPhase::Invoke => 0,
-        EventPhase::Succeeded => 1,
-        EventPhase::Failed => 2,
-        EventPhase::Indeterminate => 3,
+        EventPhase::Invoke => INVOKE,
+        EventPhase::Succeeded => OK,
+        EventPhase::Failed => FAIL,
+        EventPhase::Indeterminate => INFO,
     };
-    bytes.try_write_u64_le(0, event.op_index);
-    bytes.try_write_u64_le(8, event.virtual_time_ns);
-    bytes.try_write_u32_le(16, event.logical_process);
-    bytes.try_set(20, event.op_kind_tag);
-    bytes.try_set(21, phase);
-    bytes.try_write_u16_le(22, event.error_code);
-    bytes.try_write_u64_le(24, event.target_key_hash);
-    bytes.try_write_u64_le(32, event.payload_digest);
+    bytes.try_write_u64_le(INDEX, event.op_index);
+    bytes.try_write_u64_le(TIME_NS, event.virtual_time_ns);
+    bytes.try_write_u32_le(PROCESS, event.logical_process);
+    bytes.try_set(OP_KIND, event.op_kind_tag);
+    bytes.try_set(PHASE, phase);
+    bytes.try_write_u16_le(ERROR_CODE, event.error_code);
+    bytes.try_write_u64_le(KEY, event.target_key_hash);
+    bytes.try_write_u64_le(PAYLOAD, event.payload_digest);
     bytes
 }
 
+// An unrecognized error is never evidence that an operation did not take
+// effect. A transport failure overrides even an application's abort reply.
+pub copy enum Transport {
+    Delivered,
+    TimedOut,
+    Disconnected,
+}
+
+pub fn classify_op[E: OutcomeClass](in error: E, transport: Transport) -> OutcomeKind {
+    match transport {
+        Transport::TimedOut => OutcomeKind::IndeterminateInfo(ERR_TIMEOUT),
+        Transport::Disconnected => OutcomeKind::IndeterminateInfo(ERR_CRASH_UNCERTAIN),
+        Transport::Delivered => match error.classify_error() {
+            OutcomeKind::DefiniteFail(code) => classify_maelstrom(code),
+            uncertain => uncertain,
+        },
+    }
+}
+
+pub fn decode(in bytes: Slice[u8]) -> Option[HistoryEvent] {
+    if bytes.len() != RECORD_BYTES {
+        return Option::None;
+    }
+    let code = bytes.try_read_u16_le(ERROR_CODE).unwrap_or(0);
+    let phase = match bytes.try_get(PHASE) {
+        Option::Some(INVOKE) => EventPhase::Invoke,
+        Option::Some(OK) => EventPhase::Succeeded,
+        Option::Some(FAIL) => EventPhase::Failed,
+        Option::Some(INFO) => EventPhase::Indeterminate,
+        _ => return Option::None,
+    };
+    match phase {
+        EventPhase::Failed => {
+            if let OutcomeKind::IndeterminateInfo(_) = classify_maelstrom(code) {
+                return Option::None;
+            }
+        },
+        EventPhase::Indeterminate => {},
+        _ => {
+            if code != 0 {
+                return Option::None;
+            }
+        },
+    }
+    Option::Some(HistoryEvent {
+        op_index: bytes.try_read_u64_le(INDEX).unwrap_or(0),
+        virtual_time_ns: bytes.try_read_u64_le(TIME_NS).unwrap_or(0),
+        logical_process: bytes.try_read_u32_le(PROCESS).unwrap_or(0),
+        op_kind_tag: bytes.try_get(OP_KIND).unwrap_or(0),
+        phase,
+        error_code: code,
+        target_key_hash: bytes.try_read_u64_le(KEY).unwrap_or(0),
+        payload_digest: bytes.try_read_u64_le(PAYLOAD).unwrap_or(0),
+    })
+}
+
+// The pool reuses physical slots. A process that received Info cannot be
+// issued another request, even when the operation later proves durable.
+pub copy struct ReusableClient {
+    pub process: u32,
+    pub pending: Option[HistoryEvent],
+}
+
+pub struct Clients {
+    slots: ChunkSeq[ReusableClient],
+    next_process: u64,
+    next_op: u64,
+    pub events: ChunkSeq[HistoryEvent],
+}
+
+pub fn clients(count: u32) -> Clients {
+    let mut slots = ChunkSeq::new[ReusableClient]();
+    for i in 0..widen_u64(count) {
+        slots.push(ReusableClient { process: wrapping_u32(i), pending: Option::None });
+    }
+    Clients {
+        slots,
+        next_process: widen_u64(count),
+        next_op: 0,
+        events: ChunkSeq::new[HistoryEvent](),
+    }
+}
+
+pub copy enum Reply {
+    Success(u64),
+    Error(OutcomeKind),
+}
+
+const LAST_PROCESS: u64 = 0xffffffff;
+
+impl Clients {
+    pub fn slot(in self, index: u64) -> Option[ReusableClient] {
+        self.slots.try_get(index)
+    }
+
+    pub fn invoke(
+        inout self,
+        index: u64,
+        now: u64,
+        kind: u8,
+        key: u64,
+        payload: u64,
+    ) -> Option[HistoryEvent] {
+        guard let Option::Some(client) = self.slot(index) else {
+            return Option::None;
+        };
+        if client.pending.is_some() {
+            return Option::None;
+        }
+        let event = HistoryEvent {
+            op_index: self.next_op,
+            virtual_time_ns: now,
+            logical_process: client.process,
+            op_kind_tag: kind,
+            phase: EventPhase::Invoke,
+            error_code: 0,
+            target_key_hash: key,
+            payload_digest: payload,
+        };
+        self.next_op = self.next_op +% 1;
+        self.slots.try_set(
+            index,
+            ReusableClient { process: client.process, pending: Option::Some(event) },
+        );
+        self.events.push(event);
+        Option::Some(event)
+    }
+
+    pub fn complete(inout self, index: u64, op: u64, now: u64, reply: Reply) -> bool {
+        guard let Option::Some(client) = self.slot(index) else {
+            return false;
+        };
+        let mut event = match client.pending {
+            Option::Some(e) => e,
+            Option::None => return false,
+        };
+        if event.op_index != op || event.virtual_time_ns > now {
+            return false;
+        }
+        event.virtual_time_ns = now;
+        let mut process = client.process;
+        match reply {
+            Reply::Success(payload) => {
+                event.payload_digest = payload;
+                event.phase = EventPhase::Succeeded;
+            },
+            Reply::Error(outcome) => {
+                let checked = match outcome {
+                    OutcomeKind::DefiniteFail(code) => classify_maelstrom(code),
+                    info => info,
+                };
+                match checked {
+                    OutcomeKind::DefiniteFail(code) => {
+                        event.phase = EventPhase::Failed;
+                        event.error_code = code;
+                    },
+                    OutcomeKind::IndeterminateInfo(code) => {
+                        if self.next_process > LAST_PROCESS {
+                            return false;
+                        }
+                        event.phase = EventPhase::Indeterminate;
+                        event.error_code = code;
+                        process = wrapping_u32(self.next_process);
+                        self.next_process = self.next_process +% 1;
+                    },
+                }
+            },
+        }
+        self.events.push(event);
+        self.slots.try_set(index, ReusableClient { process, pending: Option::None })
+    }
+}
+
 test {
+    copy struct Abort {}
+
+    impl OutcomeClass for Abort {
+        fn classify_error(in self) -> OutcomeKind {
+            OutcomeKind::DefiniteFail(ERR_DEFINITE_ABORT)
+        }
+    }
+
+    fn test_retire_only_on_uncertainty() -> bool {
+        let mut pool = clients(2);
+        let aborted = Abort {};
+        let reply = Reply::Error(classify_op(in aborted, Transport::Delivered));
+        let timeout = Reply::Error(classify_op(in aborted, Transport::TimedOut));
+        if pool.invoke(0, 1, 1, 0, 7).is_none()
+            || pool.invoke(0, 1, 1, 0, 7).is_some()
+            || !pool.complete(0, 0, 2, reply)
+            || pool.invoke(0, 3, 1, 0, 8).is_none()
+            || pool.complete(0, 0, 4, reply)
+            || !pool.complete(0, 1, 4, timeout)
+        {
+            return false;
+        }
+        match (pool.events.try_get(3), pool.invoke(0, 5, 1, 0, 9)) {
+            (Option::Some(info), Option::Some(next)) =>
+                info.logical_process == 0
+                    && info.phase == EventPhase::Indeterminate
+                    && next.logical_process == 2
+                    && next.op_index == 2,
+            _ => false,
+        }
+    }
+
+    fn test_reject_indefinite_code_on_failed_record() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(RECORD_BYTES, 0);
+        bytes.try_set(PHASE, FAIL);
+        if decode(in bytes.as_slice()).is_some() {
+            return false;
+        }
+        bytes.try_write_u16_le(ERROR_CODE, ERR_CRASH_UNCERTAIN);
+        if decode(in bytes.as_slice()).is_some() {
+            return false;
+        }
+        bytes.try_set(PHASE, INFO);
+        let parsed = decode(in bytes.as_slice());
+        bytes.push(0);
+        parsed.is_some() && decode(in bytes.as_slice()).is_none()
+    }
+
     // @case timeout(0, false)
     // @case uncertain_crash(13, false)
     // @case definite_abort(14, true)
@@ -106,7 +346,8 @@ test {
             payload_digest: 65536,
         };
         let bytes = encode(in event);
-        bytes.len() == RECORD_BYTES
+        decode(in bytes.as_slice()) == Option::Some(event)
+            && bytes.len() == RECORD_BYTES
             && bytes.try_get(0) == Option::Some(2)
             && bytes.try_get(1) == Option::Some(1)
             && bytes.try_read_u64_le(8) == Option::Some(513)

@@ -457,8 +457,8 @@ pub fn col(in b: Bindings, at: u64) -> u64 {
     b.cols.try_get(at).unwrap_or(0)
 }
 
-// The index of the binding of `effect::operation`, or NONE.
-pub fn bindings_find(in b: Bindings, in effect: Slice[u8], in operation: Slice[u8]) -> u64 {
+// The index of the binding of `effect::operation`.
+pub fn bindings_find(in b: Bindings, in effect: Slice[u8], in operation: Slice[u8]) -> Option[u64] {
     let count = b.cols.len() / BIND_WORDS;
     for i in 0..count {
         let at = i *% BIND_WORDS;
@@ -475,10 +475,10 @@ pub fn bindings_find(in b: Bindings, in effect: Slice[u8], in operation: Slice[u
                 in operation,
             )
         {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 fn bindings_add(
@@ -842,19 +842,19 @@ fn payloads_new() -> Payloads {
     Payloads { keys: ChunkSeq::new[ChunkSeq[u8]](), types: ChunkSeq::new[ChunkSeq[u8]]() }
 }
 
-// The index of `key` in the payloads, or NONE.
-fn payloads_find(in p: Payloads, in key: Slice[u8]) -> u64 {
+// The index of `key` in the payloads.
+fn payloads_find(in p: Payloads, in key: Slice[u8]) -> Option[u64] {
     for i in 0..p.keys.len() {
         match p.keys.try_get(i) {
             Option::Some(k) => {
                 if same(in k.as_slice(), in key) {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => {},
         }
     }
-    NONE
+    Option::None
 }
 
 // `{action:?}`: the derived `Debug` of the binding's action.
@@ -1179,10 +1179,7 @@ fn check_binding_with_buffers(
             key.extend(in value_text.as_slice());
             let carried = type_name_text(in t, payload);
             let seen = payloads_find(in payloads, in key.as_slice());
-            if seen == NONE {
-                payloads.keys.push(sink key);
-                payloads.types.push(sink carried);
-            } else {
+            if let Option::Some(seen) = seen {
                 let mut fixed: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 match payloads.types.try_get(seen) {
                     Option::Some(kept) => fixed.extend(in kept.as_slice()),
@@ -1198,6 +1195,9 @@ fn check_binding_with_buffers(
                     message.extend(in carried.as_slice());
                     return false;
                 }
+            } else {
+                payloads.keys.push(sink key);
+                payloads.types.push(sink carried);
             }
         }
     }
@@ -1208,7 +1208,7 @@ fn check_binding_with_buffers(
         message.extend(in signature.as_slice());
         return false;
     }
-    if bindings_find(in bound, in effect.as_slice(), in operation.as_slice()) != NONE {
+    if bindings_find(in bound, in effect.as_slice(), in operation.as_slice()).is_some() {
         put_text(inout message, in "duplicate binding for ");
         put_path(inout message, in effect.as_slice(), in operation.as_slice());
         return false;
@@ -1261,10 +1261,10 @@ fn names_has(in names: Slice[ChunkSeq[u8]], in name: Slice[u8]) -> bool {
 }
 
 // `task NAME: ` or, for script entry `index`, `task NAME script entry I: `.
-fn put_context(inout message: ChunkSeq[u8], in name: Slice[u8], index: u64) {
+fn put_context(inout message: ChunkSeq[u8], in name: Slice[u8], index: Option[u64]) {
     put_text(inout message, in "task ");
     message.extend(in name);
-    if index != NONE {
+    if let Option::Some(index) = index {
         put_text(inout message, in " script entry ");
         push_decimal(inout message, index);
     }
@@ -1276,7 +1276,7 @@ fn put_context(inout message: ChunkSeq[u8], in name: Slice[u8], index: u64) {
 fn value_failed(
     inout message: ChunkSeq[u8],
     in name: Slice[u8],
-    index: u64,
+    index: Option[u64],
     status: u64,
     in error: Slice[u8],
 ) -> u64 {
@@ -1358,17 +1358,28 @@ fn check_entry_with_buffers(
             installed = true;
         }
     }
-    if at == NONE || !installed || col(in bound, at *% BIND_WORDS +% BIND_ACTION) != ACT_SCRIPT {
-        put_context(inout message, in name, index);
+    // The binding's index, when it is a script this task installs.
+    let scripted: Option[u64] = match at {
+        Option::Some(at) => {
+            if installed && col(in bound, at *% BIND_WORDS +% BIND_ACTION) == ACT_SCRIPT {
+                Option::Some(at)
+            } else {
+                Option::None
+            }
+        },
+        Option::None => Option::None,
+    };
+    let Option::Some(at) = scripted else {
+        put_context(inout message, in name, Option::Some(index));
         put_path(inout message, in effect.as_slice(), in operation.as_slice());
         put_text(inout message, in " is not a scripted operation of this task");
         return REJECTED;
-    }
+    };
     let count = col(in bound, at *% BIND_WORDS +% BIND_PARAMS);
     let first = col(in bound, at *% BIND_WORDS +% BIND_KIDS);
     let given = sfield(in s, entry, in MEMBER_ARGUMENTS, POS_ENTRY_ARGUMENTS);
     if items(in s, given) != count {
-        put_context(inout message, in name, index);
+        put_context(inout message, in name, Option::Some(index));
         put_text(inout message, in "argument count differs from the signature");
         return REJECTED;
     }
@@ -1392,7 +1403,13 @@ fn check_entry_with_buffers(
             inout error,
         );
         if status != DECODED {
-            return value_failed(inout message, in name, index, status, in error.as_slice());
+            return value_failed(
+                inout message,
+                in name,
+                Option::Some(index),
+                status,
+                in error.as_slice(),
+            );
         }
     }
     let result = col(in bound, at *% BIND_WORDS +% BIND_RESULT);
@@ -1412,7 +1429,13 @@ fn check_entry_with_buffers(
         inout error,
     );
     if status != DECODED {
-        return value_failed(inout message, in name, index, status, in error.as_slice());
+        return value_failed(
+            inout message,
+            in name,
+            Option::Some(index),
+            status,
+            in error.as_slice(),
+        );
     }
     let writes = sfield(in s, entry, in MEMBER_WRITES, POS_ENTRY_WRITES);
     written.clear();
@@ -1421,7 +1444,7 @@ fn check_entry_with_buffers(
         let argument = u64_value(in s, sfield(in s, write, in MEMBER_ARGUMENT, POS_WRITE_ARGUMENT))
             .unwrap_or(NONE);
         if argument >= count {
-            put_context(inout message, in name, index);
+            put_context(inout message, in name, Option::Some(index));
             put_text(inout message, in "no argument ");
             push_decimal(inout message, argument);
             return REJECTED;
@@ -1436,7 +1459,7 @@ fn check_entry_with_buffers(
             }
         }
         if pass != PASS_INOUT || repeated {
-            put_context(inout message, in name, index);
+            put_context(inout message, in name, Option::Some(index));
             put_text(inout message, in "argument ");
             push_decimal(inout message, argument);
             put_text(inout message, in " is not a distinct inout parameter");
@@ -1460,7 +1483,13 @@ fn check_entry_with_buffers(
             inout error,
         );
         if status != DECODED {
-            return value_failed(inout message, in name, index, status, in error.as_slice());
+            return value_failed(
+                inout message,
+                in name,
+                Option::Some(index),
+                status,
+                in error.as_slice(),
+            );
         }
     }
     CHECKED
@@ -1471,16 +1500,16 @@ fn process_node(in s: Doc, model: u64, index: u64) -> u64 {
     item(in s, sfield(in s, model, in MEMBER_PROCESSES, POS_MODEL_PROCESSES), index)
 }
 
-// The index of the process called `name`, or NONE.
-fn find_process(in s: Doc, model: u64, in name: Slice[u8]) -> u64 {
+// The index of the process called `name`.
+fn find_process(in s: Doc, model: u64, in name: Slice[u8]) -> Option[u64] {
     let processes = sfield(in s, model, in MEMBER_PROCESSES, POS_MODEL_PROCESSES);
     for i in 0..items(in s, processes) {
         let at = sfield(in s, item(in s, processes, i), in MEMBER_NAME, POS_PROCESS_NAME);
         if str_is(in s, at, in name) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 // Whether process `index` owns the network (an endpoint on it) or the log
@@ -1528,7 +1557,7 @@ fn check_task(
     node: u64,
     in bound: Bindings,
     model: u64,
-    process: u64,
+    process: Option[u64],
     inout names: ChunkSeq[ChunkSeq[u8]],
     inout t: Types,
     inout message: ChunkSeq[u8],
@@ -1571,7 +1600,7 @@ fn check_task_with_buffers(
     node: u64,
     in bound: Bindings,
     model: u64,
-    process: u64,
+    process: Option[u64],
     inout names: ChunkSeq[ChunkSeq[u8]],
     inout t: Types,
     inout message: ChunkSeq[u8],
@@ -1620,14 +1649,14 @@ fn check_task_with_buffers(
                 in instance_name.as_slice(),
                 in op_name.as_slice(),
             );
-            if bound_at == NONE {
+            let Option::Some(bound_at) = bound_at else {
                 put_task(inout message, in name.as_slice());
                 put_text(inout message, in "no binding for ");
                 put_path(inout message, in instance_name.as_slice(), in op_name.as_slice());
                 put_text(inout message, in " installed by ");
                 message.extend(in entry.as_slice());
                 return REJECTED;
-            }
+            };
             if is_model_action(col(in bound, bound_at *% BIND_WORDS +% BIND_ACTION)) {
                 let mut signature: ChunkSeq[u8] = ChunkSeq::new[u8]();
                 match bound.sigs.try_get(bound_at) {
@@ -1640,12 +1669,12 @@ fn check_task_with_buffers(
                     Option::None => {},
                 }
                 let action = col(in bound, bound_at *% BIND_WORDS +% BIND_ACTION);
-                if process == NONE {
+                let Option::Some(process) = process else {
                     put_task(inout message, in name.as_slice());
                     message.extend(in signature.as_slice());
                     put_text(inout message, in " uses a model action but the task has no process");
                     return REJECTED;
-                }
+                };
                 if !process_owns(in s, model, process, action, in target.as_slice()) {
                     put_task(inout message, in name.as_slice());
                     message.extend(in signature.as_slice());
@@ -1687,7 +1716,7 @@ fn check_task_with_buffers(
     for i in 0..items(in f, params) {
         let param = item(in f, params, i);
         if pass_of(in f, field(in f, param, in MEMBER_PASS)) == PASS_INOUT {
-            put_context(inout message, in name.as_slice(), NONE);
+            put_context(inout message, in name.as_slice(), Option::None);
             put_text(inout message, in "entry parameters cannot be inout");
             return REJECTED;
         }
@@ -1711,7 +1740,7 @@ fn check_task_with_buffers(
             return value_failed(
                 inout message,
                 in name.as_slice(),
-                NONE,
+                Option::None,
                 status,
                 in error.as_slice(),
             );
@@ -1816,7 +1845,7 @@ pub fn validate_docs(
     let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     for i in 0..items(in s, tasks) {
         let task = item(in s, tasks, i);
-        let mut process = NONE;
+        let mut process: Option[u64] = Option::None;
         let process_name = sfield(in s, task, in MEMBER_PROCESS, POS_TASK_PROCESS);
         if kind(in s, process_name) == STRING {
             let name = text_of(in s, sfield(in s, task, in MEMBER_NAME, POS_TASK_NAME));
@@ -1827,7 +1856,7 @@ pub fn validate_docs(
             }
             let wanted = text_of(in s, process_name);
             process = find_process(in s, model, in wanted.as_slice());
-            if process == NONE {
+            if process.is_none() {
                 put_text(inout message, in "task ");
                 message.extend(in name.as_slice());
                 put_text(inout message, in " names unknown process ");
@@ -1873,7 +1902,7 @@ pub fn validate_docs(
                     item(in s, restart, i),
                     in bound,
                     model,
-                    p,
+                    Option::Some(p),
                     inout names,
                     inout t,
                     inout message,

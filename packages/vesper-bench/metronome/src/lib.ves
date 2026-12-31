@@ -1,0 +1,392 @@
+pub use @vesper/bench::{PmuSampleWire, wire_encode, wire_decode, wire_validate};
+
+// Direct calls to black_box and Metronome::black_box are intrinsic. A
+// renamed Loom import still crosses the same barrier via this function.
+pub fn black_box[T: mod linear](sink val: T) -> T eff [] {
+    Metronome::black_box(sink val)
+}
+
+// A single reservation supplies every input. Setup runs in reverse index
+// order so a stack drain visits the original indices in increasing order.
+pub copy struct BenchCtx { pub iterations: u64 }
+
+// The borrowed capability describes the reserved slots of this batch.
+// The linear queue owns their payloads. A slot cannot escape in a borrow.
+// Both capacity and used count whole obligations.
+pub copy struct RegionCap {
+    pub capacity: u64,
+    pub used: u64,
+}
+
+pub linear effect BenchHarness[In: mod linear, Out: mod affine] {
+    fn iter_linear_batched(
+        setup: fn(in RegionCap, usize) -> In,
+        body: fn(sink In) -> Out,
+    ) -> PmuSampleWire;
+    fn iter_linear_with_teardown(
+        setup: fn(in RegionCap, usize) -> In,
+        body: fn(sink In) -> Out,
+        teardown: fn(sink In) -> Unit,
+    ) -> PmuSampleWire;
+    fn causal_progress_point(in point_name: Str) -> Unit;
+}
+
+// A host supplies the clock/counter edges and the actual operation.
+// Returning None stops a run without unwinding over outstanding inputs.
+// 'consume' owns even the item which signals the stop. 'teardown' gets
+// only the untouched suffix, after 'end'. Setup failure never opens an edge.
+pub trait BatchHost[T: mod linear, Output: mod affine, r: eff] {
+    fn setup(inout self, in arena: RegionCap, index: usize) -> Option[T] eff [r];
+    fn begin(inout self) -> bool eff [r];
+    fn consume(inout self, sink value: T) -> Option[Output] eff [r];
+    fn end(inout self) -> Option[PmuSampleWire] eff [r];
+    fn teardown(inout self, sink value: T) eff [r];
+}
+
+pub copy enum BatchFault {
+    Empty,
+    Setup,
+    Begin,
+    Body,
+    End,
+    Drain,
+    Capacity,
+}
+
+// An exclusive, fixed-size store. A host can reserve one before warmup
+// and reuse it across all windows, including windows that stop early.
+pub linear struct TicketArena[T: mod linear] {
+    slots: ChunkSeq[T],
+    capacity: u64,
+}
+
+pub fn reserve_tickets[T: mod linear](capacity: u64) -> TicketArena[T] {
+    TicketArena { slots: ChunkSeq::with_capacity[T](capacity), capacity }
+}
+
+pub fn close_tickets[T: mod linear, O: mod affine, r: eff, H: BatchHost[T, O, r]](
+    sink arena: TicketArena[T],
+    inout host: H,
+) -> bool eff [r] {
+    let TicketArena { slots, capacity: _ } = arena;
+    let mut staged = slots;
+    loop {
+        match staged.pop() {
+            Option::Some(value) => host.teardown(sink value),
+            Option::None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(sink staged);
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+impl BenchCtx {
+    pub fn iter_linear[T: mod linear, O: mod affine, r: eff, H: BatchHost[T, O, r]](
+        in self,
+        inout host: H,
+    ) -> Result[PmuSampleWire, BatchFault] eff [r] {
+        if self.iterations == 0 {
+            return Result::Err(BatchFault::Empty);
+        }
+        let mut arena = reserve_tickets[T](self.iterations);
+        let result = self.iter_linear_in[T, O, r, H](inout host, inout arena);
+        if !close_tickets[T, O, r, H](sink arena, inout host) {
+            return Result::Err(BatchFault::Drain);
+        }
+        result
+    }
+
+    pub fn iter_linear_in[T: mod linear, O: mod affine, r: eff, H: BatchHost[T, O, r]](
+        in self,
+        inout host: H,
+        inout arena.{slots, capacity}: TicketArena[T],
+    ) -> Result[PmuSampleWire, BatchFault] eff [r] {
+        let count = self.iterations;
+        if count == 0 {
+            return Result::Err(BatchFault::Empty);
+        }
+        if count > arena.capacity || !arena.slots.is_empty() {
+            return Result::Err(BatchFault::Capacity);
+        }
+        let mut failed: Option[BatchFault] = Option::None;
+        for i in 0..count {
+            let region_slot = RegionCap { capacity: count, used: arena.slots.len() };
+            match host.setup(in region_slot, wrapping_usize(count -% i -% 1)) {
+                Option::Some(value) => {
+                    arena.slots.push(sink value);
+                },
+                Option::None => {
+                    failed = Option::Some(BatchFault::Setup);
+                    break;
+                },
+            }
+        }
+        let mut sample: Option[PmuSampleWire] = Option::None;
+        if failed.is_none() {
+            if host.begin() {
+                loop {
+                    match arena.slots.pop() {
+                        Option::Some(slot) => {
+                            match host.consume(sink slot) {
+                                Option::Some(_) => (),
+                                Option::None => {
+                                    failed = Option::Some(BatchFault::Body);
+                                    break;
+                                },
+                            }
+                        },
+                        Option::None => break,
+                    }
+                }
+                sample = host.end();
+            } else {
+                failed = Option::Some(BatchFault::Begin);
+            }
+        }
+        loop {
+            match arena.slots.pop() {
+                Option::Some(slot) => {
+                    host.teardown(sink slot);
+                },
+                Option::None => break,
+            }
+        }
+        match failed {
+            Option::Some(fault) => Result::Err(fault),
+            Option::None => match sample {
+                Option::Some(s) => Result::Ok(s),
+                Option::None => Result::Err(BatchFault::End),
+            },
+        }
+    }
+}
+
+test {
+    linear struct Ticket {
+        index: u64,
+    }
+
+    @test
+    fn barrier_transfers_the_ticket() -> bool {
+        let ticket = Ticket { index: 23 };
+        let moved = black_box[Ticket](sink ticket);
+        let Ticket { index } = moved;
+        index == 23
+    }
+
+    fn reading(cycles: u64) -> PmuSampleWire {
+        PmuSampleWire {
+            ref_cycles: cycles,
+            instructions_retired: 55,
+            l1d_read_misses: 0,
+            llc_misses: 0,
+            branch_mispredicts: 0,
+            simd_vec_uops_retired: 0,
+            arena_bump_bytes: 0,
+            tma_backend_bound_slots_bp: 0,
+            icache_rand_offset_bytes: 0,
+        }
+    }
+
+    fn staged(in arena: RegionCap, index: usize) -> Ticket {
+        Ticket { index: arena.capacity +% wrapping_u64(index) }
+    }
+
+    fn finish_ticket(sink ticket: Ticket) -> u64 {
+        let Ticket { index } = ticket;
+        black_box(index)
+    }
+
+    fn request() -> PmuSampleWire eff [BenchHarness[Ticket, u64]] {
+        BenchHarness::causal_progress_point(in "request");
+        BenchHarness::iter_linear_batched(
+            |in arena, index| staged(in arena, index),
+            |sink ticket: Ticket| finish_ticket(sink ticket),
+        )
+    }
+
+    // An explicit interpreter exercises the public effect independently
+    // of the compiler-provided native benchmark runner.
+    @test
+    fn handler_receives_both_callbacks_and_returns_the_sample() -> bool {
+        handle BenchHarness[Ticket, u64] in {
+            request()
+        } with {
+            return sample => sample.ref_cycles == 9,
+            causal_progress_point(name, resume) => {
+                let ok = resume(());
+                ok && name == "request"
+            },
+            iter_linear_batched(setup, body, resume) => {
+                let arena = RegionCap { capacity: 7, used: 0 };
+                let ticket = setup(in arena, 2);
+                resume(reading(body(sink ticket)))
+            },
+            iter_linear_with_teardown(setup, _, teardown, resume) => {
+                let arena = RegionCap { capacity: 7, used: 0 };
+                let ticket = setup(in arena, 2);
+                teardown(sink ticket);
+                resume(reading(0))
+            },
+        }
+    }
+
+    enum Phase: _ {
+        Setup,
+        Measured,
+        Closed,
+    }
+
+    struct Probe {
+        phase: u64,
+        staged: u64,
+        consumed: u64,
+        released: u64,
+        valid: bool,
+        fault: Option[BatchFault],
+    }
+
+    impl BatchHost[Ticket, u64, []] for Probe {
+        fn setup(inout self, in arena: RegionCap, index: usize) -> Option[Ticket] {
+            self.valid = self.valid
+                && self.phase == Phase::Setup
+                && self.staged == arena.used
+                && arena.capacity == 8;
+            if self.fault == Option::Some(BatchFault::Setup) && self.staged == 3 {
+                return Option::None;
+            }
+            self.staged = self.staged +% 1;
+            Option::Some(Ticket { index: wrapping_u64(index) })
+        }
+
+        fn begin(inout self) -> bool {
+            self.valid = self.valid && self.phase == Phase::Setup && self.staged == 8;
+            if self.fault == Option::Some(BatchFault::Begin) {
+                return false;
+            }
+            self.phase = Phase::Measured;
+            true
+        }
+
+        fn consume(inout self, sink value: Ticket) -> Option[u64] {
+            let Ticket { index } = value;
+            self.valid = self.valid && self.phase == Phase::Measured && index == self.consumed;
+            self.consumed = self.consumed +% 1;
+            if self.fault == Option::Some(BatchFault::Body) && index == 2 {
+                return Option::None;
+            }
+            Option::Some(index)
+        }
+
+        fn end(inout self) -> Option[PmuSampleWire] {
+            self.valid = self.valid && self.phase == Phase::Measured;
+            self.phase = Phase::Closed;
+            if self.fault == Option::Some(BatchFault::End) {
+                return Option::None;
+            }
+            Option::Some(reading(42))
+        }
+
+        fn teardown(inout self, sink value: Ticket) {
+            let Ticket { index } = value;
+            self.valid = self.valid
+                && self.phase != Phase::Measured
+                && index == (8 -% self.staged) +% self.consumed +% self.released;
+            self.released = self.released +% 1;
+        }
+    }
+
+    fn exact(fault: Option[BatchFault], consumed: u64, released: u64) -> bool {
+        let ctx = BenchCtx {
+            iterations: if fault == Option::Some(BatchFault::Empty) {
+                0
+            } else {
+                8
+            },
+        };
+        let mut h = Probe {
+            phase: Phase::Setup,
+            staged: 0,
+            consumed: 0,
+            released: 0,
+            valid: true,
+            fault,
+        };
+        let expected = match ctx.iter_linear(inout h) {
+            Result::Ok(sample) => fault.is_none() && sample.ref_cycles == 42,
+            Result::Err(e) => fault == Option::Some(e),
+        };
+        expected
+            && h.valid
+            && h.consumed == consumed
+            && h.released == released
+            && h.staged == consumed +% released
+            && h.phase != Phase::Measured
+    }
+
+    @test
+    fn reuse_after_failure() -> bool {
+        let mut arena = reserve_tickets[Ticket](8);
+        let ctx = BenchCtx { iterations: 8 };
+        let mut good = true;
+        let mut host = Probe {
+            phase: Phase::Setup,
+            staged: 0,
+            consumed: 0,
+            released: 0,
+            valid: true,
+            fault: Option::None,
+        };
+        for turn in 0..3 {
+            let fault = if turn == 0 {
+                Option::Some(BatchFault::Body)
+            } else {
+                Option::None
+            };
+            host = Probe {
+                phase: Phase::Setup,
+                staged: 0,
+                consumed: 0,
+                released: 0,
+                valid: true,
+                fault,
+            };
+            let run = if turn == 1 {
+                BenchCtx { iterations: 9 }
+            } else {
+                ctx
+            };
+            let result = run.iter_linear_in(inout host, inout arena);
+            good = good && host.valid && match result {
+                Result::Ok(_) => turn == 2 && host.consumed == 8 && host.released == 0,
+                Result::Err(BatchFault::Body) =>
+                    turn == 0 && host.consumed == 3 && host.released == 5,
+                Result::Err(BatchFault::Capacity) => turn == 1 && host.staged == 0,
+                Result::Err(_) => false,
+            };
+        }
+        close_tickets(sink arena, inout host) && good
+    }
+
+    @test
+    fn every_ticket_is_consumed_in_order() -> bool {
+        exact(Option::None, 8, 0)
+    }
+
+    @test
+    fn aborted_setup_and_refused_counter_drain_before_return() -> bool {
+        exact(Option::Some(BatchFault::Empty), 0, 0)
+            && exact(Option::Some(BatchFault::Setup), 0, 3)
+            && exact(Option::Some(BatchFault::Begin), 0, 8)
+    }
+
+    @test
+    fn partial_body_closes_the_window_before_teardown() -> bool {
+        exact(Option::Some(BatchFault::Body), 3, 5) && exact(Option::Some(BatchFault::End), 8, 0)
+    }
+}

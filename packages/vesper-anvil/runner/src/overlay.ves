@@ -1,17 +1,32 @@
 use @vesper-std/toml::{Doc, parse};
-use @vesper-test/anvil::{CapabilitySet, NetworkPolicy, capability_set, verify_capability_isolation};
-use @vesper-test/anvil::manifest::{HARDWARE_PMU_FIELD, REQUIRE_KVM_FIELD, REQUIRE_PMU_FIELD};
+use @vesper-test/anvil::{CapabilitySet, capability_set, verify_capability_isolation};
+use @vesper-test/anvil::manifest::{
+    HARDWARE_PMU_FIELD,
+    HERMETIC_FIELD,
+    NETWORK_FIELD,
+    REQUIRE_KVM_FIELD,
+    REQUIRE_PMU_FIELD,
+};
 use self::filesystem::FS_INPUTS;
 
 const CONSUMER_NAME: Str = "@vesper-test/anvil-consumer";
 const TEST_CEILING: Str = "test_capability_ceiling";
 const PACKAGE_CEILING: Str = "capability_ceiling";
+const LIB_DEPS: Str = "dependencies";
+const DEV_DEPS: Str = "dev-dependencies";
+const FEATURES: Str = "features";
+const OPTIONAL: Str = "optional";
+const EFFECTS: Str = "effects";
+// The heads `forbid_unsafe_ffi` refuses; a head ends before its first `[`.
+const FFI_HEAD: Str = "Ffi";
+const UNSAFE_FFI_HEAD: Str = "UnsafeFfi";
 
 enum TextByte: _ {
     Space = 32,
     Quote = 34,
     Slash = 47,
     Colon = 58,
+    LeftBracket = 91,
     Backslash = 92,
     Delete = 127,
 }
@@ -60,20 +75,14 @@ fn field_string(in doc: Doc, parent: u32, in key: Str) -> Option[ChunkSeq[u8]] {
 }
 
 fn write_string_array(inout r#out: ChunkSeq[u8], in doc: Doc, id: u32) -> bool {
-    let items = match doc.array_values(id) {
-        Option::Some(ids) => ids,
-        Option::None => {
-            return false;
-        },
+    let Option::Some(items) = doc.array_values(id) else {
+        return false;
     };
     put(inout r#out, in "[");
     let mut first = true;
     for item in items.as_slice() {
-        let value = match doc.string_bytes(item) {
-            Option::Some(bytes) => bytes,
-            Option::None => {
-                return false;
-            },
+        let Option::Some(value) = doc.string_bytes(item) else {
+            return false;
         };
         if !first {
             put(inout r#out, in ", ");
@@ -87,43 +96,9 @@ fn write_string_array(inout r#out: ChunkSeq[u8], in doc: Doc, id: u32) -> bool {
     true
 }
 
-pub fn network_policy(in source: Slice[u8]) -> Option[NetworkPolicy] {
-    let doc = parse(in source);
-    let root = match doc.root_id() {
-        Option::Some(root) => root,
-        Option::None => {
-            return Option::None;
-        },
-    };
-    let sandbox = match doc.field(root, in "test-sandbox") {
-        Option::Some(sandbox) => sandbox,
-        Option::None => {
-            return Option::Some(NetworkPolicy::HostLoopback);
-        },
-    };
-    match doc.field(sandbox, in "network_policy") {
-        Option::None => Option::Some(NetworkPolicy::HostLoopback),
-        Option::Some(field) => match doc.string_bytes(field) {
-            Option::Some(value) => {
-                if same(in value.as_slice(), in "hermetic_netns") {
-                    Option::Some(NetworkPolicy::IsolatedNetwork)
-                } else if same(in value.as_slice(), in "host_loopback") {
-                    Option::Some(NetworkPolicy::HostLoopback)
-                } else {
-                    Option::None
-                }
-            },
-            Option::None => Option::None,
-        },
-    }
-}
-
 fn read_ceiling(in doc: Doc, field: u32) -> Option[CapabilitySet] {
-    let names = match doc.array_values(field) {
-        Option::Some(names) => names,
-        Option::None => {
-            return Option::None;
-        },
+    let Option::Some(names) = doc.array_values(field) else {
+        return Option::None;
     };
     let mut capabilities = capability_set();
     for name in names {
@@ -144,13 +119,11 @@ fn read_ceiling(in doc: Doc, field: u32) -> Option[CapabilitySet] {
 
 pub fn inline_configuration(in source: Str) -> Result[bool, OverlayError] {
     let doc = parse(in source.as_bytes());
-    let root = match doc.root_id() {
-        Option::Some(root) => root,
-        Option::None => return Result::Err(OverlayError::InvalidProductionManifest),
+    let Option::Some(root) = doc.root_id() else {
+        return Result::Err(OverlayError::InvalidProductionManifest);
     };
-    let fields = match doc.table_fields(root) {
-        Option::Some(fields) => fields,
-        Option::None => return Result::Err(OverlayError::InvalidProductionManifest),
+    let Option::Some(fields) = doc.table_fields(root) else {
+        return Result::Err(OverlayError::InvalidProductionManifest);
     };
     let mut configured = false;
     for field in fields {
@@ -170,15 +143,15 @@ pub fn inline_configuration(in source: Str) -> Result[bool, OverlayError] {
 }
 
 fn supported_sandbox(in doc: Doc, sandbox: u32) -> bool {
-    let fields = match doc.table_fields(sandbox) {
-        Option::Some(values) => values,
-        Option::None => return false,
+    let Option::Some(fields) = doc.table_fields(sandbox) else {
+        return false;
     };
     for field in fields {
         let name = field.name.as_slice();
         if !same(in name, in TEST_CEILING)
             && !same(in name, in "ci_missing_service")
-            && !same(in name, in "network_policy")
+            && !same(in name, in NETWORK_FIELD)
+            && !same(in name, in HERMETIC_FIELD)
             && !same(in name, in "scratch_quota_mib")
             && !same(in name, in HARDWARE_PMU_FIELD)
             && !same(in name, in REQUIRE_KVM_FIELD)
@@ -195,17 +168,11 @@ pub fn configured_test_ceiling(
     in source: Slice[u8]
 ) -> Result[Option[CapabilitySet], OverlayError] {
     let doc = parse(in source);
-    let root = match doc.root_id() {
-        Option::Some(root) => root,
-        Option::None => {
-            return Result::Err(OverlayError::InvalidTestManifest);
-        },
+    let Option::Some(root) = doc.root_id() else {
+        return Result::Err(OverlayError::InvalidTestManifest);
     };
-    let sandbox = match doc.field(root, in "test-sandbox") {
-        Option::Some(sandbox) => sandbox,
-        Option::None => {
-            return Result::Ok(Option::None);
-        },
+    let Option::Some(sandbox) = doc.field(root, in "test-sandbox") else {
+        return Result::Ok(Option::None);
     };
     if !supported_sandbox(in doc, sandbox) {
         return Result::Err(OverlayError::InvalidTestManifest);
@@ -254,6 +221,45 @@ pub fn check_suite_ceiling(
     }
 }
 
+// A test may call foreign code only when its ceiling lists it, so the
+// consumer package forbids unsafe FFI unless one of the entries is foreign.
+fn foreign_entry(in doc: Doc, list: u32) -> bool {
+    let Option::Some(items) = doc.array_values(list) else {
+        return false;
+    };
+    for item in items.as_slice() {
+        if let Option::Some(value) = doc.string_bytes(item) {
+            let mut head = ChunkSeq::new[u8]();
+            for byte in value.as_slice() {
+                if byte == TextByte::LeftBracket {
+                    break;
+                }
+                head.push(byte);
+            }
+            if same(in head.as_slice(), in FFI_HEAD)
+                || same(in head.as_slice(), in UNSAFE_FFI_HEAD)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn write_ceiling(inout r#out: ChunkSeq[u8], in doc: Doc, list: u32) -> bool {
+    put(inout r#out, in "\nforbid_unsafe_ffi = ");
+    put(
+        inout r#out,
+        in if foreign_entry(in doc, list) {
+            "false"
+        } else {
+            "true"
+        },
+    );
+    put(inout r#out, in "\ncapability_ceiling = ");
+    write_string_array(inout r#out, in doc, list)
+}
+
 fn ceiling(
     inout r#out: ChunkSeq[u8],
     in production: Doc,
@@ -261,7 +267,6 @@ fn ceiling(
     in config: Doc,
     root: u32,
 ) -> bool {
-    put(inout r#out, in "capability_ceiling = ");
     match config.field(root, in "test-sandbox") {
         Option::Some(sandbox) => {
             if !supported_sandbox(in config, sandbox) {
@@ -269,7 +274,7 @@ fn ceiling(
             }
             match config.field(sandbox, in TEST_CEILING) {
                 Option::Some(id) => {
-                    return write_string_array(inout r#out, in config, id);
+                    return write_ceiling(inout r#out, in config, id);
                 },
                 Option::None => {},
             }
@@ -277,20 +282,17 @@ fn ceiling(
         Option::None => {},
     }
     match production.field(package, in PACKAGE_CEILING) {
-        Option::Some(id) => write_string_array(inout r#out, in production, id),
+        Option::Some(id) => write_ceiling(inout r#out, in production, id),
         Option::None => {
-            put(inout r#out, in "[]");
+            put(inout r#out, in "\nforbid_unsafe_ffi = true\ncapability_ceiling = []");
             true
         },
     }
 }
 
 fn dependency(inout r#out: ChunkSeq[u8], in doc: Doc, in name: Slice[u8], id: u32) -> bool {
-    let fields = match doc.table_fields(id) {
-        Option::Some(entries) => entries,
-        Option::None => {
-            return false;
-        },
+    let Option::Some(fields) = doc.table_fields(id) else {
+        return false;
     };
     if !write_quoted(inout r#out, in name, false) {
         return false;
@@ -306,11 +308,8 @@ fn dependency(inout r#out: ChunkSeq[u8], in doc: Doc, in name: Slice[u8], id: u3
         }
         first = false;
         if same(in key, in "version") || same(in key, in "path") {
-            let value = match doc.string_bytes(field.value) {
-                Option::Some(bytes) => bytes,
-                Option::None => {
-                    return false;
-                },
+            let Option::Some(value) = doc.string_bytes(field.value) else {
+                return false;
             };
             let path = same(in key, in "path");
             if path {
@@ -331,8 +330,15 @@ fn dependency(inout r#out: ChunkSeq[u8], in doc: Doc, in name: Slice[u8], id: u3
             if !write_quoted(inout r#out, in value.as_slice(), path) {
                 return false;
             }
-        } else if same(in key, in "effects") {
-            put(inout r#out, in "effects = ");
+        } else if same(in key, in OPTIONAL) {
+            match doc.boolean(field.value) {
+                Option::Some(true) => put(inout r#out, in "optional = true"),
+                Option::Some(false) => put(inout r#out, in "optional = false"),
+                Option::None => return false,
+            }
+        } else if same(in key, in EFFECTS) || same(in key, in FEATURES) {
+            r#out.extend(in key);
+            put(inout r#out, in " = ");
             if !write_string_array(inout r#out, in doc, field.value) {
                 return false;
             }
@@ -344,44 +350,46 @@ fn dependency(inout r#out: ChunkSeq[u8], in doc: Doc, in name: Slice[u8], id: u3
     has_path && has_version
 }
 
-fn dev_dependencies(
+fn dependencies(
     inout r#out: ChunkSeq[u8],
+    inout declared: ChunkSeq[ChunkSeq[u8]],
+    in section: Str,
     in config: Doc,
     root: u32,
     in owner: Slice[u8],
 ) -> bool {
-    let table = match config.field(root, in "dev-dependencies") {
-        Option::Some(id) => id,
-        Option::None => {
-            return true;
-        },
+    let Option::Some(table) = config.field(root, in section) else {
+        return true;
     };
-    let fields = match config.table_fields(table) {
-        Option::Some(entries) => entries,
-        Option::None => {
-            return false;
-        },
+    let Option::Some(fields) = config.table_fields(table) else {
+        return false;
     };
-    let owner_text = match String::from_utf8(in owner) {
-        Option::Some(text) => text,
-        Option::None => {
-            return false;
-        },
+    let Option::Some(owner_text) = String::from_utf8(in owner) else {
+        return false;
     };
     for field in fields {
         let name = field.name.as_slice();
+        for other in declared {
+            if other.as_slice().eq(in name) {
+                return false;
+            }
+        }
         if same(in name, in owner_text.as_str())
             || same(in name, in CONSUMER_NAME)
             || !dependency(inout r#out, in config, in name, field.value)
         {
             return false;
         }
+        let mut recorded = ChunkSeq::new[u8]();
+        recorded.extend(in name);
+        declared.push(sink recorded);
     }
     true
 }
 
-// Emit a production-agnostic consumer manifest for a staging directory
-// directly inside the project. Dev paths in Anvil.toml are project-relative.
+// The consumer is a separate root under the project. It sees the owner's
+// public surface, its direct production dependencies and the development
+// edges, all resolved relative to the owner. Shadowing an edge is an error.
 pub fn consumer_manifest(
     in production: Slice[u8],
     in settings: Slice[u8],
@@ -412,23 +420,16 @@ pub fn consumer_manifest(
             return Result::Err(OverlayError::InvalidProductionManifest);
         },
     };
-    let edition = match field_string(in prod, package, in "edition") {
-        Option::Some(bytes) => bytes,
-        Option::None => {
-            return Result::Err(OverlayError::InvalidProductionManifest);
-        },
+    let Option::Some(edition) = field_string(in prod, package, in "edition") else {
+        return Result::Err(OverlayError::InvalidProductionManifest);
     };
     let config = parse(in settings);
-    let cfg = match config.root_id() {
-        Option::Some(id) => id,
-        Option::None => {
-            return Result::Err(OverlayError::InvalidTestManifest);
-        },
+    let Option::Some(cfg) = config.root_id() else {
+        return Result::Err(OverlayError::InvalidTestManifest);
     };
     if !inline_config {
-        let tables = match config.table_fields(cfg) {
-            Option::Some(values) => values,
-            Option::None => return Result::Err(OverlayError::InvalidTestManifest),
+        let Option::Some(tables) = config.table_fields(cfg) else {
+            return Result::Err(OverlayError::InvalidTestManifest);
         };
         for table in tables {
             let name = table.name.as_slice();
@@ -452,7 +453,6 @@ pub fn consumer_manifest(
     if !write_quoted(inout r#out, in edition.as_slice(), false) {
         return Result::Err(OverlayError::InvalidProductionManifest);
     }
-    put(inout r#out, in "\nforbid_unsafe_ffi = true\n");
     if !ceiling(inout r#out, in prod, package, in config, cfg) {
         return Result::Err(OverlayError::InvalidTestCeiling);
     }
@@ -469,7 +469,11 @@ pub fn consumer_manifest(
         return Result::Err(OverlayError::InvalidProductionManifest);
     }
     put(inout r#out, in " }\n");
-    if !dev_dependencies(inout r#out, in config, cfg, in name.as_slice()) {
+    let mut declared = ChunkSeq::new[ChunkSeq[u8]]();
+    if !dependencies(inout r#out, inout declared, in LIB_DEPS, in prod, root, in name.as_slice()) {
+        return Result::Err(OverlayError::InvalidProductionManifest);
+    }
+    if !dependencies(inout r#out, inout declared, in DEV_DEPS, in config, cfg, in name.as_slice()) {
         return Result::Err(OverlayError::InvalidDevelopmentDependency);
     }
     Result::Ok(r#out)
@@ -486,6 +490,33 @@ test {
         }
     }
 
+    fn forbids_ffi(in test_config: Str) -> Option[bool] {
+        match consumer_manifest(in LIBRARY.as_bytes(), in test_config.as_bytes(), false) {
+            Result::Ok(text) => {
+                let doc = parse(in text.as_slice());
+                let Option::Some(root) = doc.root_id() else {
+                    return Option::None;
+                };
+                let Option::Some(package) = doc.field(root, in "package") else {
+                    return Option::None;
+                };
+                let Option::Some(field) = doc.field(package, in "forbid_unsafe_ffi") else {
+                    return Option::None;
+                };
+                doc.boolean(field)
+            },
+            Result::Err(_) => Option::None,
+        }
+    }
+
+    fn test_consumer_forbids_ffi_unless_the_test_ceiling_lists_it() -> bool {
+        let foreign = "[test-sandbox]\ntest_capability_ceiling = ['Alloc', 'Ffi[StdEnv]']\n";
+        let lookalike = "[test-sandbox]\ntest_capability_ceiling = ['FfiLog']\n";
+        forbids_ffi(in foreign) == Option::Some(false)
+            && forbids_ffi(in lookalike) == Option::Some(true)
+            && forbids_ffi(in "") == Option::Some(true)
+    }
+
     fn test_unsupported_sandbox_constraint_is_rejected() -> bool {
         let test_config = "[test-sandbox]\nreuse_scope = 128\n";
         match (
@@ -500,6 +531,33 @@ test {
         }
     }
 
+    fn both_edges(in text: Slice[u8]) -> bool {
+        let doc = parse(in text);
+        let Option::Some(root) = doc.root_id() else {
+            return false;
+        };
+        let Option::Some(deps) = doc.field(root, in LIB_DEPS) else {
+            return false;
+        };
+        doc.field(deps, in "@vesper-test/prod").is_some()
+            && doc.field(deps, in "@vesper-test/dev").is_some()
+            && doc.field(deps, in "@vesper-test/library").is_some()
+    }
+
+    fn test_development_edges_cannot_redirect_direct_dependencies() -> bool {
+        let mut production = ChunkSeq::new[u8]();
+        production.extend(in LIBRARY.as_bytes());
+        production.extend(
+            in "[dependencies]\n'@fixture/shared' = { version = '^0.1', path = '../lib', optional = false, features = ['a'] }\n"
+                .as_bytes()
+        );
+        let config = "[dev-dependencies]\n'@fixture/shared' = { version = '^0.1', path = '../other' }\n";
+        match consumer_manifest(in production.as_slice(), in config.as_bytes(), false) {
+            Result::Err(OverlayError::InvalidDevelopmentDependency) => true,
+            _ => false,
+        }
+    }
+
     fn test_inline_settings_generate_the_same_loose_consumer_as_overlay() -> bool {
         let config = "[test-sandbox]\ntest_capability_ceiling = ['Fail', 'Alloc']\n[dev-dependencies]\n'@vesper-test/dev' = { version = '^0.1', path = '../dev' }\n";
         let mut inline_source = ChunkSeq::new[u8]();
@@ -508,13 +566,18 @@ test {
             in "[dependencies]\n'@vesper-test/prod' = { version = '^0.1', path = '../prod' }\n"
                 .as_bytes()
         );
+        let production_end = inline_source.len();
         inline_source.extend(in config.as_bytes());
         match (
-            consumer_manifest(in LIBRARY.as_bytes(), in config.as_bytes(), false),
+            consumer_manifest(
+                in inline_source.as_slice()[0..production_end],
+                in config.as_bytes(),
+                false,
+            ),
             consumer_manifest(in inline_source.as_slice(), in inline_source.as_slice(), true),
         ) {
             (Result::Ok(overlay), Result::Ok(inline)) =>
-                overlay.as_slice().eq(in inline.as_slice()),
+                overlay.as_slice().eq(in inline.as_slice()) && both_edges(in inline.as_slice()),
             _ => false,
         }
     }

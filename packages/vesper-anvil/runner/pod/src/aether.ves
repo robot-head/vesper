@@ -2,9 +2,8 @@
 // memory backend (private, copy-on-write on load). The seed and every clone
 // live in separate PID and network namespaces. Only the read-only input disk,
 // VM state and RAM survive the seed. No writable host drive is attached.
-use @vesper-std/env::{var};
+use @vesper-std/io::{Env, Fs, IoError, Process, Stdio, rename, var, write_stderr, write_stdout};
 use @vesper-std/fmt::text::push_u64;
-use @vesper-std/fs::{IoError, rename, write_stderr, write_stdout};
 use @vesper-std/fs::sys::{os_close, os_file_id, os_open_nofollow, os_read};
 use @vesper-std/hash-sys::{finalize, hasher_free, hasher_new, update};
 use @vesper-std/hash::blake3::digest_hex;
@@ -60,14 +59,14 @@ const PATCH: Str = "PATCH";
 const HASH_CHUNK_BYTES: u64 = 65536;
 const NO_CONTENT: Str = "204";
 
-pub fn selected() -> bool eff [Ffi[StdEnv]] {
+pub fn selected() -> bool eff [Env] {
     match var(in AETHER_STORE) {
         Option::Some(_) => true,
         Option::None => false,
     }
 }
 
-fn setting(in name: Str) -> String eff [Ffi[StdEnv]] {
+fn setting(in name: Str) -> String eff [Env] {
     match var(in name) {
         Option::Some(value) => value,
         Option::None => String::new(),
@@ -86,7 +85,7 @@ fn add(inout spec.{process}: CommandSpec, in value: Str) -> bool {
     add_arg(inout spec, in value) == Result::Ok(())
 }
 
-fn output(sink spec: CommandSpec) -> Option[ChunkSeq[u8]] eff [Ffi[StdProcess]] {
+fn output(sink spec: CommandSpec) -> Option[ChunkSeq[u8]] eff [Process] {
     if let Result::Ok(result) = run(sink spec) {
         if let Completion::Exited(status) = result.completion {
             if status.exited && status.code == 0 && !result.truncated {
@@ -118,8 +117,7 @@ fn descriptor(inout spec.{process}: CommandSpec, in digest: Str) -> bool {
 }
 
 // Give the guest only the pinned closure, never a host directory mount.
-fn pack(in options: PodOptions, in services: Slice[PodService]) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess]] {
+fn pack(in options: PodOptions, in services: Slice[PodService]) -> bool eff [Ffi[StdFs], Process] {
     let mut spec = match prepare(in AETHER_TAR, in options.workspace.as_str(), limits()) {
         Result::Ok(spec) => spec,
         Result::Err(_) => return false,
@@ -230,7 +228,7 @@ fn identify(in root: Str, in ram: Str, memory_mib: u64) -> Option[String]
     }
 }
 
-fn api(in cwd: Str, in method: Str, in resource: Str, in body: Str) -> bool eff [Ffi[StdProcess]] {
+fn api(in cwd: Str, in method: Str, in resource: Str, in body: Str) -> bool eff [Process] {
     let mut spec = match prepare(in AETHER_CURL, in cwd, limits()) {
         Result::Ok(spec) => spec,
         Result::Err(_) => return false,
@@ -263,7 +261,7 @@ fn api(in cwd: Str, in method: Str, in resource: Str, in body: Str) -> bool eff 
     }
 }
 
-fn boot(in root: Str, memory_mib: u64) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+fn boot(in root: Str, memory_mib: u64) -> bool eff [Env, Process] {
     let kernel = setting(in AETHER_KERNEL);
     let initrd = setting(in AETHER_INITRD);
     if !safe_path(in kernel.as_str()) || !safe_path(in initrd.as_str()) {
@@ -300,7 +298,7 @@ fn boot(in root: Str, memory_mib: u64) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]
         && api(in root, in PUT, in "/actions", in "{\"action_type\":\"InstanceStart\"}")
 }
 
-fn checkpoint(in root: Str) -> bool eff [Ffi[StdProcess]] {
+fn checkpoint(in root: Str) -> bool eff [Process] {
     let mut body = String::new();
     body.push_str(in "{\"snapshot_type\":\"Full\",\"snapshot_path\":\"");
     body.push_str(in STATE);
@@ -311,7 +309,7 @@ fn checkpoint(in root: Str) -> bool eff [Ffi[StdProcess]] {
         && api(in root, in PUT, in "/snapshot/create", in body.as_str())
 }
 
-fn restore(in cwd: Str, in store: Str, in ram: Str) -> bool eff [Ffi[StdProcess]] {
+fn restore(in cwd: Str, in store: Str, in ram: Str) -> bool eff [Process] {
     let mut body = String::new();
     body.push_str(in "{\"snapshot_path\":\"");
     body.push_str(in path(in store, in STATE).as_str());
@@ -321,14 +319,14 @@ fn restore(in cwd: Str, in store: Str, in ram: Str) -> bool eff [Ffi[StdProcess]
     api(in cwd, in PUT, in "/snapshot/load", in body.as_str())
 }
 
-fn live(inout vm.{child, exit_status}: BlackBoxProc, wait_ms: u64) -> bool eff [Ffi[StdProcess]] {
+fn live(inout vm.{child, exit_status}: BlackBoxProc, wait_ms: u64) -> bool eff [Process] {
     match poll(inout vm, wait_ms) {
         Result::Ok(Option::None) => true,
         _ => false,
     }
 }
 
-fn launch(in options: PodOptions) -> Option[BlackBoxProc] eff [Ffi[StdFs], Ffi[StdProcess]] {
+fn launch(in options: PodOptions) -> Option[BlackBoxProc] eff [Fs, Process] {
     let cwd = options.workspace.as_str();
     let mut spec = match prepare(in options.umoci.as_str(), in cwd, limits()) {
         Result::Ok(spec) => spec,
@@ -347,7 +345,7 @@ fn launch(in options: PodOptions) -> Option[BlackBoxProc] eff [Ffi[StdFs], Ffi[S
         if !live(inout vm, POLL_MS) {
             break;
         }
-        if @vesper-std/fs::exists(in socket.as_str()) {
+        if @vesper-std/io::exists(in socket.as_str()) {
             return Option::Some(vm);
         }
     }
@@ -359,7 +357,7 @@ fn ready(
     inout vm.{child, exit_status}: BlackBoxProc,
     in options: PodOptions,
     in services: Slice[PodService],
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[AnvilBundle]] {
+) -> bool eff [Fs, Process, Ffi[AnvilBundle]] {
     for service in services {
         if let Result::Err(_) = await_tcp(
             inout vm,
@@ -375,7 +373,7 @@ fn ready(
     !services.is_empty() && live(inout vm, 0)
 }
 
-fn close_vm(sink vm: BlackBoxProc, inout logs: ContainerLogs) -> bool eff [Ffi[StdProcess]] {
+fn close_vm(sink vm: BlackBoxProc, inout logs: ContainerLogs) -> bool eff [Process] {
     match stop(sink vm) {
         Result::Ok(result) => {
             let stopped = match result.completion {
@@ -394,8 +392,7 @@ pub fn capture(
     in services: ChunkSeq[PodService],
     memory_mib: u64,
     inout logs: ContainerLogs,
-) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[AnvilBundle], Ffi[Blake3], Fail[IoError]] {
+) -> bool eff [Env, Fs, Stdio, Ffi[StdFs], Process, Ffi[AnvilBundle], Ffi[Blake3], Fail[IoError]] {
     let root = options.workspace.as_str();
     if !safe_path(in root) || !pack(in options, in services.as_slice()) {
         return false;
@@ -425,7 +422,7 @@ fn watch(
     inout test.{child, exit_status}: BlackBoxProc,
     started: u64,
     deadline: u64,
-) -> Result[Unit, PodError] eff [Ffi[AnvilBundle], Ffi[StdProcess]] {
+) -> Result[Unit, PodError] eff [Ffi[AnvilBundle], Process] {
     loop {
         if !live(inout vm, 0) {
             return Result::Err(PodError::PodServiceUnavailable);
@@ -449,7 +446,7 @@ fn watch(
 fn run_case(
     inout vm.{child, exit_status}: BlackBoxProc,
     sink spec: CommandSpec,
-) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdProcess]] {
+) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Process] {
     let deadline = command_timeout(in spec);
     let started = match monotonic_ms() {
         Option::Some(now) => now,
@@ -474,7 +471,7 @@ fn run_case(
 
 // Include digest verification, monitor launch, snapshot load and readiness.
 // Keep timing off the stdout protocol and independent of the case verdict.
-fn report_reset(start: Option[u64]) eff [Ffi[AnvilBundle], Ffi[StdFs]] {
+fn report_reset(start: Option[u64]) eff [Ffi[AnvilBundle], Stdio] {
     if let Option::Some(before) = start {
         if let Option::Some(after) = monotonic_ms() {
             let mut line = String::new();
@@ -498,7 +495,7 @@ pub fn fork_case(
     memory_mib: u64,
     inout logs: ContainerLogs,
 ) -> Result[Captured, PodError]
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[AnvilBundle], Ffi[Blake3]] {
+    eff [Env, Fs, Stdio, Ffi[StdFs], Process, Ffi[AnvilBundle], Ffi[Blake3]] {
     let store = setting(in AETHER_STORE);
     let key = setting(in AETHER_KEY);
     let ram = match memory_name(in key.as_str()) {

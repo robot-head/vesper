@@ -78,6 +78,16 @@ pub fn comparator(inout p: Parser, in src: Slice[u8]) -> Option[(bool, bool)] {
     Option::Some((on_less, otherwise))
 }
 
+// Both arms are closed: preserve the observed predecessor on Some,
+// and use the held insertion item only when the read is absent.
+fn predecessor_read(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "let k = wrapping_sub ( j , 1 ) ; let y = match s . try_get ( k ) { Option :: Some ( v ) => v , Option :: None => x , } ;",
+    )
+}
+
 pub fn insertion(inout p: Parser, in src: Slice[u8], stable: bool) -> Option[Insertion] {
     if !words(inout p, in src, in COMPARE_HEADER) {
         return Option::None;
@@ -103,11 +113,7 @@ pub fn insertion(inout p: Parser, in src: Slice[u8], stable: bool) -> Option[Ins
             in src,
             in "when let Option :: Some ( x ) = s . try_get ( i ) { let mut j = i ; while lo < j {",
         )
-        || !words(
-            inout p,
-            in src,
-            in "let k = wrapping_sub ( j , 1 ) ; let y = s . try_get ( k ) . unwrap_or ( x ) ;",
-        )
+        || !predecessor_read(inout p, in src)
         || !words(inout p, in src, in "if ! lt ( x , y ) { break ; } s . try_set ( j ,")
     {
         return Option::None;
@@ -419,15 +425,40 @@ pub fn quick(inout p: Parser, in src: Slice[u8]) -> bool {
 // The control constructs must denote the actual hygienic templates.
 // The proof never assumes that a caller-supplied sugar has its usual meaning.
 pub fn guard_rule(inout p: Parser, in src: Slice[u8]) -> bool {
-    words(
-        inout p,
-        in src,
-        in "pub sugar guard : stmt { rule ( guard let $ pat : pat = $ rhs : expr else $ diverge : block ; $ .. rest : stmts ) => {",
-    )
+    words(inout p, in src, in "pub sugar guard : stmt {")
+        && option_guard(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "rule ( guard let $ pat : pat = $ rhs : expr else $ diverge : block ; $ .. rest : stmts ) => {",
+        )
         && words(
             inout p,
             in src,
             in "match $ rhs { $ pat => { $ .. rest } , _ => { let rejected : Never = $ diverge ; rejected } , } } }",
+        )
+}
+
+// The rule for a guard that returns on `None`, where the sugar has one: it
+// binds the payload, or returns what the guard names.
+fn option_guard(inout p: Parser, in src: Slice[u8]) -> bool {
+    let saved = p.pos;
+    let last_end = p.last_end;
+    if !words(inout p, in src, in "rule ( guard let Option :: Some (") {
+        // The general rule comes first.
+        p.pos = saved;
+        p.last_end = last_end;
+        return true;
+    }
+    words(
+        inout p,
+        in src,
+        in "$ name : ident ) = $ rhs : expr else { return $ error : expr ; } ; $ .. rest : stmts ) => {",
+    )
+        && words(
+            inout p,
+            in src,
+            in "let $ name = match $ rhs { Option :: Some ( payload ) => payload , Option :: None => { return $ error ; } , } ; $ .. rest }",
         )
 }
 
@@ -450,4 +481,34 @@ pub fn standard_control(inout p: Parser, in src: Slice[u8]) -> bool {
             in "rule ( while ( $ condition : block ) $ body : block ) => { loop { if ! ( $ condition ) { break ; } $ body ; } } }",
         )
         && kind(in p) == k_eof()
+}
+
+test {
+    fn insertion_match_contract(in payload: Str, in fallback: Str) -> bool {
+        let mut source = String::new();
+        source.push_str(
+            in "let k = wrapping_sub(j, 1); let y = match s.try_get(k) { Option::Some(v) => "
+        );
+        source.push_str(in payload);
+        source.push_str(in ", Option::None => ");
+        source.push_str(in fallback);
+        source.push_str(in ", };");
+        let mut p = match self::boolean_contract::spec_parser(in source.as_bytes(), false) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        predecessor_read(inout p, in source.as_bytes())
+    }
+
+    fn test_insertion_match_keeps_exact_payload_and_fallback() -> bool {
+        insertion_match_contract(in "v", in "x")
+    }
+
+    fn test_insertion_match_refuses_overwritten_payload() -> bool {
+        !insertion_match_contract(in "x", in "x")
+    }
+
+    fn test_insertion_match_refuses_wrong_fallback() -> bool {
+        !insertion_match_contract(in "v", in "v")
+    }
 }

@@ -1,16 +1,7 @@
 // Runtime driver selection: the Linux drivers behind one type, tried in the
 // host's preference order (io_uring, then epoll), with every driver that could
 // not start and the error that ruled it out.
-use self::sys::pulse_sys::{
-    STAT_BYTES,
-    STAT_MODE_AT,
-    S_IFMT,
-    S_IFREG,
-    c_string_length,
-    fstat,
-    get_bytes,
-    strerror,
-};
+use @vesper/ffi::PinnedBuf;
 use self::{
     DriverKind,
     EpollDriver,
@@ -38,6 +29,7 @@ use self::{
     io_error_unexpected_cancel,
     io_error_unknown_event,
     io_error_unsupported,
+    uring_accept,
     uring_driver_cancel,
     uring_driver_cancel_all,
     uring_driver_close,
@@ -46,6 +38,21 @@ use self::{
     uring_driver_pending,
     uring_driver_poll,
     uring_driver_submit,
+    uring_read_into,
+    uring_write_from,
+};
+use self::sys::pulse_sys::{
+    DriverWait,
+    POLLIN,
+    STAT_BYTES,
+    STAT_MODE_AT,
+    S_IFMT,
+    S_IFREG,
+    c_string_length,
+    fstat,
+    get_bytes,
+    strerror,
+    wait_driver,
 };
 
 const QUEUE_FULL_TEXT: Str = "I/O submission queue is full";
@@ -182,6 +189,64 @@ pub fn any_driver_pending(in d: AnyDriver) -> u64 {
     }
 }
 
+pub fn any_driver_accept(inout d: AnyDriver, fd: i32) -> Option[Result[u32, u32]]
+    eff [Ffi[PulseSys]] {
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::RingBackend(ring) => {
+            let mut ring = ring;
+            let result = uring_accept(inout ring, fd);
+            d.backend = DriverBackend::RingBackend(ring);
+            result
+        },
+        DriverBackend::PollerBackend(poller) => {
+            d.backend = DriverBackend::PollerBackend(poller);
+            Option::None
+        },
+        DriverBackend::NoBackend => Option::Some(Result::Err(io_error_invalid_entries())),
+    }
+}
+
+pub fn any_driver_read_into(
+    inout d: AnyDriver,
+    fd: i32,
+    sink buf: PinnedBuf[u8],
+) -> (PinnedBuf[u8], Option[Result[u32, u32]]) eff [Ffi[PulseSys]] {
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::RingBackend(ring) => {
+            let mut ring = ring;
+            let result = uring_read_into(inout ring, fd, sink buf);
+            d.backend = DriverBackend::RingBackend(ring);
+            result
+        },
+        DriverBackend::PollerBackend(poller) => {
+            d.backend = DriverBackend::PollerBackend(poller);
+            (buf, Option::None)
+        },
+        DriverBackend::NoBackend => (buf, Option::Some(Result::Err(io_error_invalid_entries()))),
+    }
+}
+
+pub fn any_driver_write_from(
+    inout d: AnyDriver,
+    fd: i32,
+    in buf: PinnedBuf[u8],
+    start: u64,
+) -> Option[Result[u32, u32]] eff [Ffi[PulseSys]] {
+    match replace(inout d.backend, DriverBackend::NoBackend) {
+        DriverBackend::RingBackend(ring) => {
+            let mut ring = ring;
+            let result = uring_write_from(inout ring, fd, in buf, start);
+            d.backend = DriverBackend::RingBackend(ring);
+            result
+        },
+        DriverBackend::PollerBackend(poller) => {
+            d.backend = DriverBackend::PollerBackend(poller);
+            Option::None
+        },
+        DriverBackend::NoBackend => Option::Some(Result::Err(io_error_invalid_entries())),
+    }
+}
+
 // Start a read into `buffer.len()` bytes, or a write of `buffer`, on `fd` at
 // `offset` (-1 for the current position of a stream).
 pub fn any_driver_submit(
@@ -274,10 +339,30 @@ pub fn any_driver_pollable_fd(inout d: AnyDriver) -> Result[i32, u32] eff [Ffi[P
 // completion, so it answers false.
 pub fn any_driver_has_ready(in d: AnyDriver) -> bool {
     match d.backend {
-        DriverBackend::RingBackend(_) => false,
         DriverBackend::PollerBackend(poller) => epoll_driver_has_ready(in poller),
-        DriverBackend::NoBackend => false,
+        _ => false,
     }
+}
+
+// Interrupt a long wait for scheduler maintenance without touching the
+// outstanding requests. Polling the driver afterwards handles synchronous
+// completions and drains the notification before observing new CQEs.
+const PARK_MS: i32 = 50;
+const RETRY_MS: i32 = 1;
+
+pub fn scheduler_poll(inout d: AnyDriver, wait: bool) -> AnyPoll eff [Ffi[PulseSys]] {
+    if wait && any_driver_pending(in d) != 0 && !any_driver_has_ready(in d) {
+        let fd = match any_driver_pollable_fd(inout d) {
+            Result::Ok(fd) => fd,
+            Result::Err(_) => -1,
+        };
+        // poll ignores negative descriptors. Back off briefly if the
+        // kernel cannot allocate the notification descriptor.
+        let mut slot = DriverWait { fd, events: POLLIN, revents: 0 };
+        let ms = if fd < 0 { RETRY_MS } else { PARK_MS };
+        let _ = wait_driver(inout slot, 1, ms);
+    }
+    any_driver_poll(inout d, false)
 }
 
 // Collect completions, waiting for one when `wait` is set and a request is
@@ -358,7 +443,7 @@ fn driver_message(errno: u32) -> Str {
 pub fn io_error_text(errno: u32) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let own = driver_message(errno);
-    if own.as_bytes().len() != 0 {
+    if !own.as_bytes().is_empty() {
         text.extend(in own.as_bytes());
         return text;
     }

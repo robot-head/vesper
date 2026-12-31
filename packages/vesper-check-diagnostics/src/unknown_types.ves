@@ -937,9 +937,10 @@ pub const TYPE_INFER: u8 = 5;
 // Keep each kind in arena order, including for generated functions that
 // share a span. Both the name walk and the reporting walk use these lists.
 pub struct BodySites {
-    // An effect's operation, whose types are walked with the effect, or a
-    // method, whose sites are not modeled: a name written there keeps the
-    // other uses of it from accounting for every one.
+    // An effect's operation, whose types are walked with the effect, a
+    // method, whose sites are not modeled (a name written there keeps the
+    // other uses of it from accounting for every one), or a function that a
+    // rewrite replaced with the copy the module's items name.
     pub unwalked: bool,
     pub lets: ChunkSeq[u32],
     pub handlers: ChunkSeq[u32],
@@ -963,6 +964,7 @@ fn add_site(
     id: u32,
     start: u32,
     end: u32,
+    once: bool,
 ) {
     let mut link = first_span(in index, widen_u64(start));
     while link != NONE64 {
@@ -973,6 +975,9 @@ fn add_site(
             continue;
         }
         if let Option::Some(body) = bodies.try_get_mut(owner) {
+            if once && holds_site(in a, in body, kind, start, end) {
+                continue;
+            }
             match kind {
                 SiteKind::AnnotatedLetSite => body.lets.push(id),
                 SiteKind::HandlerTypeSite => body.handlers.push(id),
@@ -980,6 +985,55 @@ fn add_site(
             }
         }
     }
+}
+
+// Whether `body` already holds a site of `kind` written at `start..end`: a
+// copy of a function copies its sites too.
+fn holds_site(in a: Ast, in body: BodySites, kind: SiteKind, start: u32, end: u32) -> bool {
+    let ids = match kind {
+        SiteKind::AnnotatedLetSite => body.lets.as_slice(),
+        SiteKind::HandlerTypeSite => body.handlers.as_slice(),
+        SiteKind::ClosureTypeSite => body.closures.as_slice(),
+    };
+    for id in ids {
+        let at = match kind {
+            SiteKind::AnnotatedLetSite => expr_at(in a, stmt_node(in a, id).value),
+            _ => expr_at(in a, id),
+        };
+        if at.start == start && at.end == end {
+            return true;
+        }
+    }
+    false
+}
+
+// Marks each function that a rewrite replaced with a copy: no listed item
+// declares it, and another function has its name and place. Walking both
+// would count each name written in it twice. Whether there is one.
+fn mark_replaced(in a: Ast, in index: SpanIndex, inout bodies: ChunkSeq[BodySites]) -> bool {
+    let dropped = dropped_functions(in a);
+    let mut replaced = false;
+    for i in 0..a.fns.len() {
+        if !dropped.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let f = fn_node(in a, n32(i));
+        let mut link = first_span(in index, widen_u64(f.start));
+        while link != NONE64 {
+            let other = u64_at(in index.offsets, link) / FUNCTION_SPAN_WIDTH;
+            link = u64_at(in index.links, link);
+            if dropped.try_get(other).unwrap_or(true) {
+                continue;
+            }
+            let copy = fn_node(in a, n32(other));
+            if copy.start == f.start && copy.name == f.name {
+                mark_unwalked(inout bodies, n32(i));
+                replaced = true;
+                break;
+            }
+        }
+    }
+    replaced
 }
 
 fn mark_unwalked(inout bodies: ChunkSeq[BodySites], function: u32) {
@@ -1031,6 +1085,7 @@ fn body_sites(in a: Ast) -> ChunkSeq[BodySites] {
         }
     }
     let index = index_spans(in spans, FUNCTION_SPAN_WIDTH);
+    let once = mark_replaced(in a, in index, inout bodies);
     for i in 0..a.stmts.len() {
         let st = stmt_node(in a, n32(i));
         if st.kind == STMT_LET && type_written(in a, st.ty) {
@@ -1043,6 +1098,7 @@ fn body_sites(in a: Ast) -> ChunkSeq[BodySites] {
                 n32(i),
                 e.start,
                 e.end,
+                once,
             );
         }
     }
@@ -1054,7 +1110,7 @@ fn body_sites(in a: Ast) -> ChunkSeq[BodySites] {
             } else {
                 SiteKind::ClosureTypeSite
             };
-            add_site(in a, in index, inout bodies, kind, n32(i), e.start, e.end);
+            add_site(in a, in index, inout bodies, kind, n32(i), e.start, e.end, once);
         }
     }
     bodies
@@ -1711,13 +1767,18 @@ fn row_in_type(in a: Ast, in ck: Ck, t: u32) -> u32 {
     if n.kind != TYPE_NAMED {
         return none();
     }
+    let args = list_len(in a, n.b);
+    // A named leaf cannot write a row as an argument. In particular, do not
+    // resolve or allocate the name of every primitive and ordinary field.
+    if args == 0 {
+        return none();
+    }
     let known = ck_name(in a, in ck, n.a);
     let adt = if known == NONE32 {
         NO_ADT
     } else {
         ck.ctx.world.lookup(known)
     };
-    let args = list_len(in a, n.b);
     for i in 0..args {
         let arg = list_at(in a, n.b, i);
         if type_at(in a, arg).kind == TYPE_ROW {
@@ -1812,9 +1873,43 @@ fn unresolved_let_rows(in a: Ast, in ck: Ck) -> ChunkSeq[RowAsType] {
     rows
 }
 
+// Every path to an undeclared row goes through a TYPE_ROW node. Scan the
+// densely stored kinds first; if none exists, no signature, field, statement
+// or handler can report a row written as a type.
+fn has_row_type(in nodes: Slice[TypeNode]) -> bool {
+    for node in nodes {
+        if node.kind == TYPE_ROW {
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    fn test_row_type_preflight_keeps_every_row_candidate() -> bool {
+        let mut nodes = ChunkSeq::new[TypeNode]();
+        if has_row_type(in nodes.as_slice()) {
+            return false;
+        }
+        nodes.resize(4096, TypeNode { kind: TYPE_NAMED, a: 0, b: 0, c: 0, d: 0 });
+        nodes.push(TypeNode { kind: TYPE_FUNCTION, a: 0, b: 0, c: 0, d: 0 });
+        nodes.push(TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 });
+        if has_row_type(in nodes.as_slice()) {
+            return false;
+        }
+        // Even an unresolved or synthetic row reference forces the full
+        // diagnostic walk; the preflight does not interpret its effects.
+        nodes.push(TypeNode { kind: TYPE_ROW, a: none(), b: 0, c: 0, d: 0 });
+        has_row_type(in nodes.as_slice())
+    }
+}
+
 // The first name a signature, field, `let` annotation or handler head writes
 // as a type argument that names no type.
 pub fn row_as_type_argument(in a: Ast, in ck: Ck) -> Option[RowAsType] {
+    if !has_row_type(in a.types.items.as_slice()) {
+        return Option::None;
+    }
     let dropped = dropped_functions(in a);
     for h in 0..a.exprs.len() {
         let handler = expr_at(in a, wrapping_u32(h));

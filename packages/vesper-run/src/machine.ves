@@ -33,7 +33,22 @@ use @vesper/alloc::{
     book_view,
 };
 use @vesper/check-data::input::{Ctx, Reader};
-use @vesper/check-data::names::{Names, OUT_STORAGE};
+use @vesper/check-data::names::{
+    ATOMIC_NAME,
+    BLACK_BOX,
+    Names,
+    OUT_STORAGE,
+    PULSE_ASYNC,
+    PULSE_CANCEL,
+    PULSE_JOIN,
+    PULSE_RECEIVER,
+    PULSE_RECV,
+    PULSE_RECV_CANCEL,
+    PULSE_SCHEDULER,
+    PULSE_SENDER,
+    PULSE_SPAWN,
+    PULSE_SPAWN_LOCAL,
+};
 use @vesper/check-data::types::{EffNode, TyKind, TyPass, Types, substitute};
 use @vesper/check-data::util::{
     add,
@@ -47,7 +62,7 @@ use @vesper/check-data::util::{
     u8_at,
     w,
 };
-use @vesper/check-data::world::{Adt, constructor};
+use @vesper/check-data::world::{Adt, bounds_new, constructor, is_copy_type};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/ffi-lowering::{S, s_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PATTERN_HEAD_WORDS, Program, pattern_end};
@@ -151,13 +166,17 @@ use self::gc::{can_compact, compacted};
 use self::observe::{
     MAX_KINDS,
     Obs,
+    obs_bind_place,
     obs_consume,
     obs_entries,
     obs_entry_kind,
     obs_entry_live,
     obs_mint,
     obs_new,
-    obs_selects,
+    obs_sequence_place,
+    obs_sequence_write,
+    obs_sink,
+    obs_write,
 };
 use self::probe::{PROBE_EQ, record_comparison, record_edge};
 use self::regions::{
@@ -247,12 +266,22 @@ pub const T_F32: u8 = 19;
 // A `dyn` parameter's vtable (`Value::Tuple` of its slot functions, held
 // in the callee's environment): its index in `vtab_starts`.
 pub const T_VTAB: u8 = 20;
+// In a handler's captured environment: a binding the clauses borrow, by the
+// name the installing activation has it under.
+const T_BORROW: u8 = 21;
+// Wide integers use tags 20 and 21. A simulated handle stores just the
+// scheduler's child index. Only the resolved join method may redeem it.
+pub const T_FIBER_JOIN: u8 = 22;
+// A stack slot lent to a checked nursery points into the family's arena.
+// This tag is private to cells and never escapes into a program value.
+const T_TASK_CELL: u8 = 23;
 pub const T_UNDEF: u8 = 255;
 
 // Unary codes; a conversion is U_CONV + family * CONV_STRIDE + target kind.
 const U_NEG: u64 = 1;
 const U_NOT: u64 = 2;
 const U_INV: u64 = 3;
+const U_BLACK_BOX: u64 = 4;
 const U_CONV: u64 = 16;
 // The codes of one conversion family: one per integer kind.
 const CONV_STRIDE: u64 = 32;
@@ -389,6 +418,8 @@ pub copy struct Val {
 
 pub copy struct Agg {
     ctor: u32,
+    // Ledger index plus one. A field update keeps the enclosing value.
+    resource: u32,
     kid_start: u64,
     kid_count: u64,
 }
@@ -494,8 +525,12 @@ pub copy struct Bd {
 // `clos_*[cap_start..cap_start + cap_count]`.
 pub copy struct Cl {
     site: u64,
+    ty: u32,
     cap_start: u64,
     cap_count: u64,
+    // Re-lending a Pulse block to a race candidate must not reattach
+    // its creator's unlabelled Cancel before the candidate installs one.
+    cancel_at_call: bool,
     // its evidence `evs[ev_start..ev_start + ev_count]`
     ev_start: u64,
     ev_count: u64,
@@ -571,6 +606,15 @@ pub copy struct Kt {
     // The stack depth of the handler when captured: the coordinate of the
     // frames in the snapshot, which `depth` (kept current) can leave behind.
     snap_depth: u64,
+}
+
+// Ordinary evaluation and nested loops follow the prelude's sequential
+// schedule. A JIT coordinator stops at a checked worker call. Its workers
+// stop only at operations on integer and boolean cells.
+pub enum WorkerMode: _ {
+    Sequential = 0,
+    Coordinator = 1,
+    Worker = 2,
 }
 
 pub struct M {
@@ -737,6 +781,9 @@ pub struct M {
     float_modes: bool,
     // The atomic prelude's intercepted functions: pairs of (function index, `AT_*` code).
     atomic_fns: ChunkSeq[u64],
+    worker_mode: u8,
+    // Function index plus one for a loop, AT_* for a worker, zero otherwise.
+    work_request: u64,
     // The vtables the effect table names: per vtable the offset in `vtab_slots`
     // of its slot count, then its slot function indices (NONE64 when the
     // program lacks the function); and the call site whose `dyn` parameters
@@ -767,6 +814,12 @@ pub struct M {
     // unhandled operations stop the machine at the host boundary like a
     // library's (`Runtime::begin_external`).
     task_host: bool,
+    nursery_host: bool,
+    // Channel endpoints and atomic cells share an arena with their parent.
+    shared_arena: bool,
+    // Index plus one of the last empty AtomicBox exchange. Only a
+    // yield from the standard receiver turns this into a wait.
+    empty_exchange: u64,
     task_effects: ChunkSeq[u32],
     // `vesper fuzz` (probe.ves): the block transitions and comparisons of
     // this run, recorded while `probing`.
@@ -915,6 +968,8 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         flushes: ChunkSeq::new[bool](),
         float_modes: false,
         atomic_fns: ChunkSeq::new[u64](),
+        worker_mode: WorkerMode::Sequential,
+        work_request: 0,
         vtab_starts: ChunkSeq::new[u64](),
         vtab_slots: ChunkSeq::new[u64](),
         slot_labels: ChunkSeq::new[u64](),
@@ -929,6 +984,9 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         foreign_effect: 0,
         foreign_op: 0,
         task_host: false,
+        nursery_host: false,
+        shared_arena: false,
+        empty_exchange: 0,
         task_effects: ChunkSeq::new[u32](),
         probing: false,
         probe_hits: ChunkSeq::new[u32](),
@@ -1097,6 +1155,9 @@ const STATE_INIT_STEPS: u64 = 2;
 // alias count and (name, slot) pairs.
 const HO_STATE_VALUE: u64 = 1;
 const HO_ALIAS_COUNT: u64 = 3;
+// Added to a captured name of a `SITE_HANDLE` whose binding the clauses
+// borrow rather than copy.
+pub const SITE_BORROWED: u64 = 4294967296;
 // The width of one (name, slot) alias pair in `Op::Handle` and
 // `Op::Closure` operands.
 const ALIAS_PAIR_WORDS: u64 = 2;
@@ -1171,8 +1232,9 @@ pub fn read_sites(inout machine: M, inout reader: Reader, in bytes: Slice[u8]) {
             let free_count = reader.word(in bytes);
             machine.sites.push(free_count);
             for j in 0..free_count {
-                let name = name_word(in machine, reader.word(in bytes));
-                machine.sites.push(name);
+                let word = reader.word(in bytes);
+                let name = name_word(in machine, word % SITE_BORROWED);
+                machine.sites.push(add(name, word -% word % SITE_BORROWED));
             }
             let body = opt_name_word(in machine, reader.word(in bytes));
             machine.sites.push(body);
@@ -1484,10 +1546,12 @@ fn install(inout machine: M) {
             });
         }
     }
-    // `handler_environment`: the clauses' free names, by value.
+    // `handler_environment`: the clauses' free names, by value, but for the
+    // bindings they borrow.
     let hcap_start = machine.hcap_names.len();
     for i in 0..site_word(in machine, add(at, HS_FREE_COUNT)) {
-        let name = n32(site_word(in machine, add(add(at, HS_FREE), i)));
+        let word = site_word(in machine, add(add(at, HS_FREE), i));
+        let name = n32(word % SITE_BORROWED);
         let mut k = slots.len();
         loop {
             if k == 0 {
@@ -1500,9 +1564,13 @@ fn install(inout machine: M) {
             };
             if slot.name == name {
                 slot_path(inout machine, slot);
-                let value = read_path(inout machine, slot.cell);
+                let mut value = read_path(inout machine, slot.cell);
                 if machine.failed {
                     return;
+                }
+                if word >= SITE_BORROWED {
+                    let outer = alias_source(in machine, inst, name);
+                    value = Val { tag: T_BORROW, payload: w(outer), sym: 0 };
                 }
                 machine.hcap_names.push(name);
                 machine.hcap_vals.push(value);
@@ -1557,9 +1625,42 @@ fn install(inout machine: M) {
     machine.control = C_IR;
 }
 
+// The name the installing activation of the handle `inst` has the alias
+// `name` under.
+fn alias_source(in machine: M, inst: InstRow, name: u32) -> u32 {
+    let alias_at = add(inst.a, HO_ALIAS_COUNT);
+    for i in 0..machine.program.op(alias_at) {
+        let pair_at = add(inc(alias_at), i *% ALIAS_PAIR_WORDS);
+        if n32(machine.program.op(pair_at)) == name {
+            return n32(machine.program.op(inc(pair_at)));
+        }
+    }
+    name
+}
+
+// The entry `name` of the capture a clause borrows: the place the installing
+// activation, the newest below `env_base`, has as `source`.
+fn borrowed_entry(in machine: M, name: u32, source: u32, env_base: u64) -> En {
+    let mut k = env_base;
+    while k > 0 {
+        k = k -% 1;
+        let found = entry(in machine, k);
+        if found.name == source {
+            return En {
+                name,
+                cell: found.cell,
+                seg_start: found.seg_start,
+                seg_count: found.seg_count,
+            };
+        }
+    }
+    En { name, cell: 0, seg_start: 0, seg_count: 0 }
+}
+
 // A clause's activation of function `func_index` where `handler` was
 // installed, over a copy of its captured environment
-// (`snapshot_environment`); the handler's captures are released.
+// (`snapshot_environment`) and the places it borrows; the handler's
+// captures are released.
 fn clause_frame(inout machine: M, handler: Fr, func_index: u64) {
     hold_writers(inout machine, handler, HOLDER_DROPPED);
     machine.vals.truncate(handler.val_base);
@@ -1567,17 +1668,20 @@ fn clause_frame(inout machine: M, handler: Fr, func_index: u64) {
     machine.cells.truncate(handler.cell_base);
     machine.segs.truncate(handler.seg_base);
     for i in 0..handler.ip {
-        let cell = machine.cells.len();
-        machine.cells.push(match machine.hcap_vals.try_get(add(handler.block, i)) {
+        let name = u32_at(in machine.hcap_names, add(handler.block, i));
+        let value = match machine.hcap_vals.try_get(add(handler.block, i)) {
             Option::Some(value) => value,
             Option::None => undef(),
-        });
-        machine.env.push(En {
-            name: u32_at(in machine.hcap_names, add(handler.block, i)),
-            cell,
-            seg_start: 0,
-            seg_count: 0,
-        });
+        };
+        if value.tag == T_BORROW {
+            let source = n32(value.payload);
+            let borrowed = borrowed_entry(in machine, name, source, handler.env_base);
+            machine.env.push(borrowed);
+            continue;
+        }
+        let cell = machine.cells.len();
+        machine.cells.push(value);
+        machine.env.push(En { name, cell, seg_start: 0, seg_count: 0 });
     }
     machine.hcap_names.truncate(handler.block);
     machine.hcap_vals.truncate(handler.block);
@@ -3016,6 +3120,9 @@ fn has_prefix(in machine: M, sym: u32, in prefix: Str) -> bool {
 }
 
 fn unary_code(in machine: M, sym: u32) -> u64 {
+    if spells(in machine, sym, BLACK_BOX) {
+        return U_BLACK_BOX;
+    }
     if spells(in machine, sym, "-") {
         return U_NEG;
     }
@@ -3239,14 +3346,16 @@ pub fn load(
         let ok = machine.fn_of.try_set(w(fn_row.name), n32(inc(func_index)));
     }
     let entry_slot = u32_at(in machine.fn_of, w(entry_sym));
-    if entry_index == NONE64 || entry_slot == 0 {
+    // A later test can name an entry absent from the shared module.
+    // The out-of-range default of u32_at must not select symbol zero.
+    if entry_index >= machine.ctx.nmap.len() || entry_slot == 0 {
         decline(inout machine, "the entry has no lowered body", NONE32);
         return;
     }
     machine.entry = w(entry_slot -% 1);
 }
 
-fn fn_index(in machine: M, sym: u32) -> u64 {
+pub fn fn_index(in machine: M, sym: u32) -> u64 {
     let slot = u32_at(in machine.fn_of, w(sym));
     if slot == 0 { NONE64 } else { w(slot -% 1) }
 }
@@ -3723,11 +3832,11 @@ pub fn scan(inout machine: M) {
 
 pub fn agg(in machine: M, value: Val) -> Agg {
     if value.payload == NONE64 {
-        return Agg { ctor: 0, kid_start: 0, kid_count: 0 };
+        return Agg { ctor: 0, resource: 0, kid_start: 0, kid_count: 0 };
     }
     match machine.heap.try_get(value.payload) {
         Option::Some(found) => found,
-        Option::None => Agg { ctor: 0, kid_start: 0, kid_count: 0 },
+        Option::None => Agg { ctor: 0, resource: 0, kid_start: 0, kid_count: 0 },
     }
 }
 
@@ -3740,12 +3849,22 @@ pub fn kid(in machine: M, kid_index: u64) -> Val {
 
 // A new aggregate from `kids[a..]` (appended by the caller).
 pub fn make(inout machine.{heap, kids}: M, tag: u8, ctor: u32, kid_start: u64) -> Val {
+    make_tracked(inout machine, tag, ctor, kid_start, 0)
+}
+
+fn make_tracked(
+    inout machine.{heap, kids}: M,
+    tag: u8,
+    ctor: u32,
+    kid_start: u64,
+    resource: u32,
+) -> Val {
     let kid_count = machine.kids.len() -% kid_start;
     if tag == T_TUPLE && kid_count == 0 {
         return unit();
     }
     let heap_index = machine.heap.len();
-    machine.heap.push(Agg { ctor, kid_start, kid_count });
+    machine.heap.push(Agg { ctor, resource, kid_start, kid_count });
     Val { tag, payload: heap_index, sym: 0 }
 }
 
@@ -4170,12 +4289,17 @@ fn element_index(in machine: M, seg: u32) -> Option[u64] {
     Option::Some(value)
 }
 
+fn cell_value(in machine: M, slot: Val) -> Val {
+    if slot.tag == T_TASK_CELL {
+        kid(in machine, slot.payload)
+    } else {
+        slot
+    }
+}
+
 // `slot_get` of `cells[cell]` along `machine.path`.
 fn read_path(inout machine: M, cell: u64) -> Val {
-    let mut value = match machine.cells.try_get(cell) {
-        Option::Some(value) => value,
-        Option::None => undef(),
-    };
+    let mut value = cell_value(in machine, val_at(in machine.cells, cell));
     for i in 0..machine.path.len() {
         let seg = u32_at(in machine.path, i);
         if value.tag == T_SEQ {
@@ -4277,17 +4401,26 @@ fn put_path(inout machine: M, value: Val, seg_index: u64, new: Val) -> Val {
             push_kid(inout machine, name, kid(in machine, add(aggregate.kid_start, j)));
         }
     }
-    make(inout machine, value.tag, aggregate.ctor, kid_start)
+    make_tracked(inout machine, value.tag, aggregate.ctor, kid_start, aggregate.resource)
 }
 
 fn write_path(inout machine: M, cell: u64, new: Val) {
-    let old = match machine.cells.try_get(cell) {
-        Option::Some(value) => value,
-        Option::None => undef(),
-    };
+    let slot = val_at(in machine.cells, cell);
+    let old = cell_value(in machine, slot);
     let updated = put_path(inout machine, old, 0, new);
     if !machine.failed {
-        let ok = machine.cells.try_set(cell, updated);
+        if slot.tag == T_TASK_CELL {
+            let _ = machine.kids.try_set(slot.payload, updated);
+        } else {
+            let ok = machine.cells.try_set(cell, updated);
+            if ok && machine.obs.chrono {
+                if old.tag == T_SEQ && !machine.path.is_empty() {
+                    obs_sequence_write(inout machine.obs, old.payload);
+                } else {
+                    obs_write(inout machine.obs, cell, in machine.path.as_slice());
+                }
+            }
+        }
     }
 }
 
@@ -4334,14 +4467,23 @@ fn bind_new(inout machine: M, name: u32, value: Val) {
         let env_entry = entry(in machine, bound_index);
         if env_entry.seg_count == 0 && env_entry.cell >= machine.frame.cell_base {
             let ok = machine.cells.try_set(env_entry.cell, value);
+            if machine.obs.chrono {
+                obs_bind_place(inout machine.obs, env_entry.cell, name);
+            }
             return;
         }
         let cell = machine.cells.len();
+        if machine.obs.chrono {
+            obs_bind_place(inout machine.obs, cell, name);
+        }
         machine.cells.push(value);
         let ok = machine.env.try_set(bound_index, En { name, cell, seg_start: 0, seg_count: 0 });
         return;
     }
     let cell = machine.cells.len();
+    if machine.obs.chrono {
+        obs_bind_place(inout machine.obs, cell, name);
+    }
     machine.cells.push(value);
     machine.env.push(En { name, cell, seg_start: 0, seg_count: 0 });
 }
@@ -4715,21 +4857,69 @@ const TUPLE_FIELDS_AT: u64 = 1;
 const READ_PASS_AT: u64 = 2;
 const PASS_IN: u64 = 0;
 
-// Starts observing the selected structs: the world's linear structs with one
-// variant of their own name and no fields or generics (`top` in
-// src/tool_facts.rs). More than `MAX_KINDS` of them is declined: Rust keeps
-// the first ones in name order.
-pub fn observe_begin(
-    inout machine.{ctx.names, declined, message, obs.kinds, obs.on, ctx.world}: M
+const SECRET_SLOT_KIND: Str = "SecretSlot";
+const SESSION_KIND: Str = "Session";
+const IO_URING_KIND: Str = "IoUring";
+const BLACK_BOX_KIND: Str = "BlackBoxProc";
+const SCRATCH_KIND: Str = "ScratchDir";
+const CONTAINER_KIND: Str = "ContainerLease";
+const PACKAGE_SEPARATOR: Str = "__";
+const LIVE_RESOURCES: Str = "unconsumed linear resources: ";
+const LEDGER_OVERFLOW: Str = "resource observation exceeded its limit";
+const EMPTY_LEDGER: Str = "[]";
+
+// Anvil also follows the resource-bearing linear structs. The loader
+// qualifies their constructor names with a package and module prefix.
+fn resource_kind(in names: Names, sym: u32) -> bool {
+    let text = names.text.as_slice()[names.start(sym)..names.end(sym)];
+    resource_name(in text, in SECRET_SLOT_KIND)
+        || resource_name(in text, in SESSION_KIND)
+        || resource_name(in text, in IO_URING_KIND)
+        || resource_name(in text, in BLACK_BOX_KIND)
+        || resource_name(in text, in SCRATCH_KIND)
+        || resource_name(in text, in CONTAINER_KIND)
+}
+
+fn resource_name(in text: Slice[u8], in kind: Str) -> bool {
+    if text.len() < kind.len() {
+        return false;
+    }
+    let at = text.len() -% kind.len();
+    text[at..text.len()].eq(in kind.as_bytes())
+        && (at == 0
+            || (at >= PACKAGE_SEPARATOR.len()
+                && text[(at -% PACKAGE_SEPARATOR.len())..at].eq(in PACKAGE_SEPARATOR.as_bytes())))
+}
+
+// A test run follows only the structs a test must leave consumed: the linear
+// structs with one variant of their own name and no fields or generics, and
+// Anvil's resource-bearing ones. More than `MAX_KINDS` of them is declined.
+pub fn observe_tests(
+    inout machine.{
+        ctx.names,
+        ctx.world,
+        declined,
+        failed,
+        message,
+        obs.kinds,
+        obs.on,
+        obs.selective
+    }: M
 ) {
+    if machine.failed || machine.declined {
+        return;
+    }
     machine.obs.on = true;
+    machine.obs.selective = true;
     for i in 0..machine.ctx.world.adts.len() {
         let adt = machine.ctx.world.adt(n32(i));
-        if adt.mode != MODE_LINEAR || adt.is_enum || adt.gn != 0 || adt.vn != 1 {
+        if adt.mode != MODE_LINEAR || adt.is_enum || adt.vn != 1 {
             continue;
         }
         let variant = machine.ctx.world.variant(w(adt.va));
-        if variant.name != adt.name || variant.fc != 0 {
+        if variant.name != adt.name
+            || ((adt.gn != 0 || variant.fc != 0) && !resource_kind(in machine.ctx.names, adt.name))
+        {
             continue;
         }
         if machine.obs.kinds.len() >= MAX_KINDS {
@@ -4740,7 +4930,67 @@ pub fn observe_begin(
     }
 }
 
-// `consume_owned_patterns`: the selected structs an owned pattern binds.
+// Every test starts in a fresh machine. A normal return must bring the
+// ledger back to its initial empty state. Keep an earlier failure intact.
+pub fn check_obligations(inout machine: M) {
+    if machine.failed || machine.declined || !machine.obs.on {
+        return;
+    }
+    if observed_truncated(in machine) {
+        fail(inout machine, LEDGER_OVERFLOW);
+        return;
+    }
+    let live = observed_obligations(in machine);
+    if !live.as_slice().eq(in EMPTY_LEDGER.as_bytes()) {
+        fail(inout machine, LIVE_RESOURCES);
+        machine.message.extend(in live.as_slice());
+    }
+}
+
+// Use the declared mode rather than the shape or spelling of a value.
+// Generic handles and protocols with payload fields share this path with
+// empty linear tokens.
+pub fn observe_begin(inout machine.{obs.on, ctx.world}: M) {
+    for i in 0..machine.ctx.world.adts.len() {
+        if machine.ctx.world.adt(n32(i)).mode == MODE_LINEAR {
+            machine.obs.on = true;
+            return;
+        }
+    }
+}
+
+fn observe_construct(
+    inout machine.{
+        ctx.types,
+        ctx.world,
+        obs.chrono,
+        obs.entry_kinds,
+        obs.events,
+        obs.history,
+        obs.kinds,
+        obs.on,
+        obs.selective,
+        obs.span,
+        obs.states,
+        obs.truncated
+    }: M,
+    ty: u32,
+) -> u32 {
+    if !machine.obs.on || ty == NONE32 || machine.ctx.types.kind(ty) != TyKind::Named {
+        return 0;
+    }
+    let name = machine.ctx.types.name(ty);
+    let index = machine.ctx.world.lookup(name);
+    if index == NONE32 || machine.ctx.world.adt(index).mode != MODE_LINEAR {
+        return 0;
+    }
+    if machine.obs.selective && !has_symbol(in machine.obs.kinds, name) {
+        return 0;
+    }
+    obs_mint(inout machine.obs, name)
+}
+
+// Nested patterns can discharge both an envelope and a linear field.
 fn observe_bind(inout machine: M, at: u64, value: Val) {
     let kind = machine.program.op(at);
     let body_at = add(at, PATTERN_BODY_AT);
@@ -4754,10 +5004,13 @@ fn observe_bind(inout machine: M, at: u64, value: Val) {
         }
     } else if kind == widen_u64(Pat::Constructor) {
         let aggregate = agg(in machine, value);
-        if obs_selects(in machine.obs, aggregate.ctor) {
-            obs_consume(inout machine.obs, value.payload);
-            return;
+        if machine.obs.chrono {
+            // A nested unpack can discharge both a container and its contents.
+            // The Bind instruction points to the scrutinee. Its pattern
+            // carries the location of the actual consuming constructor.
+            machine.obs.span = Option::Some(n32(machine.program.op(inc(at))));
         }
+        obs_consume(inout machine.obs, aggregate.resource);
         let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
         let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
         for i in 0..n {
@@ -4781,6 +5034,50 @@ fn observe_bind(inout machine: M, at: u64, value: Val) {
 }
 
 const PASS_SINK: u64 = 2;
+
+// Whether a sunk value can own an obligation: a struct or enum, or a tuple,
+// array or sequence that may hold one.
+fn holds_values(value: Val) -> bool {
+    value.tag == T_DATA || value.tag == T_TUPLE || value.tag == T_SEQ
+}
+
+// Inspect the actual argument at the call boundary. A read used to
+// assemble an argument, or a match on a borrow, is not itself a move.
+fn observe_sink(inout machine: M, value: Val, depth: u64, inout visited: u64) {
+    if !holds_values(value) {
+        return;
+    }
+    if depth > MAX_VALUE_DEPTH || visited >= MAX_VALUE_NODES {
+        machine.obs.truncated = true;
+        return;
+    }
+    visited = inc(visited);
+    if value.tag == T_SEQ {
+        let seq = sq_at(in machine, value.payload);
+        for i in 0..seq.len {
+            let element = seq_element(in machine, seq, i);
+            // A sequence has one element type: a long byte buffer is not
+            // walked and does not use up the node budget.
+            if !holds_values(element) || machine.obs.truncated {
+                return;
+            }
+            observe_sink(inout machine, element, inc(depth), inout visited);
+        }
+        return;
+    }
+    let parent = agg(in machine, value);
+    if value.tag == T_DATA {
+        obs_sink(inout machine.obs, parent.resource);
+    }
+    if parent.kid_count > MAX_VALUE_NODES -% visited {
+        machine.obs.truncated = true;
+        return;
+    }
+    for i in 0..parent.kid_count {
+        let child = kid(in machine, add(parent.kid_start, i));
+        observe_sink(inout machine, child, inc(depth), inout visited);
+    }
+}
 
 // Whether the value `value_id` that a binding of function `func_index`
 // matches is read from a borrowed place (`fip::borrowed_scrutinees`): matched
@@ -4913,7 +5210,7 @@ fn pattern_names(inout machine: M, at: u64) -> bool {
 
 // Rust's `validate_values` bounds on the entry's result.
 const MAX_VALUE_NODES: u64 = 65536;
-const MAX_VALUE_DEPTH: u64 = 256;
+pub const MAX_VALUE_DEPTH: u64 = 256;
 
 // Whether the observer can walk a value of this tag without children: the
 // integers Rust keeps as `Int` and `UInt`, floats, booleans and strings. Any
@@ -4970,6 +5267,30 @@ pub fn observed_truncated(in machine: M) -> bool {
     machine.obs.truncated
 }
 
+// Flat triples are private to tool-facts top --chrono. Serialize at
+// the end of the run, outside the evaluator's instruction loop.
+pub fn observed_history(in machine: M) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if !machine.obs.chrono {
+        return bytes;
+    }
+    bytes.push(OBS_OPEN_ARRAY);
+    for i in 0..machine.obs.history.len() {
+        if let Option::Some(event) = machine.obs.history.try_get(i) {
+            if i != 0 {
+                bytes.push(OBS_COMMA);
+            }
+            push_decimal(inout bytes, event.tag);
+            bytes.push(OBS_COMMA);
+            push_decimal(inout bytes, event.target);
+            bytes.push(OBS_COMMA);
+            push_decimal(inout bytes, w(event.span.unwrap_or(0)));
+        }
+    }
+    bytes.push(OBS_CLOSE_ARRAY);
+    bytes
+}
+
 // The live obligations as a JSON array of `{"kind":..,"serial":..}` objects
 // in the order they were minted.
 pub fn observed_obligations(in machine: M) -> ChunkSeq[u8] {
@@ -4986,9 +5307,7 @@ pub fn observed_obligations(in machine: M) -> ChunkSeq[u8] {
         first = false;
         r#out.extend(in OBS_KIND_KEY.as_bytes());
         let kind = obs_entry_kind(in machine.obs, i);
-        for j in machine.ctx.names.start(kind)..machine.ctx.names.end(kind) {
-            r#out.push(u8_at(in machine.ctx.names.text, j));
-        }
+        machine.ctx.names.write_owner_name(kind, inout r#out);
         r#out.extend(in OBS_SERIAL_KEY.as_bytes());
         push_decimal(inout r#out, i);
         r#out.push(OBS_CLOSE_OBJECT);
@@ -5222,6 +5541,9 @@ fn binary_moded(
 // reinterpretation is exact; a conversion between `f32` and `f64`
 // canonicalises; `-x` is a sign-bit operation.
 fn unary_at(inout machine: M, inst_id: u64, code: u64, value: Val, inout failure: u8) -> Val {
+    if code == U_BLACK_BOX {
+        return value;
+    }
     let result = unary_moded(inout machine, inst_id, code, value, inout failure);
     if value.sym == 0 {
         return result;
@@ -5968,11 +6290,49 @@ fn invoke(inout machine: M, func_index: u64) {
         return;
     }
     let code = atomic_code(in machine, func_index);
+    if machine.worker_mode == WorkerMode::Coordinator
+        && machine.ctx.world.is_worker_function(func(in machine, func_index).name)
+    {
+        machine.work_request = inc(func_index);
+        return;
+    }
     if code != 0 {
+        if machine.worker_mode == WorkerMode::Worker && code <= AT_FETCH_XOR {
+            machine.work_request = code;
+            return;
+        }
         atomic_call(inout machine, code);
         return;
     }
     invoke_with(inout machine, func_index, 0, 0, false);
+}
+
+// A serial outer loop is still a worker context, even for one iteration.
+// A fresh worker also lacks the caller's handlers. Evidence can alias a
+// handler, but find_handler always resolves it to a live FR_HANDLER frame.
+pub fn needs_serial_worker_loop(in machine: M, entry: u64) -> bool {
+    for i in 0..machine.stack.len() {
+        let frame = stack_at(in machine, i);
+        if frame.kind == FR_IR
+            && frame.func_index < machine.fns.len()
+            && machine.ctx.world.is_worker_function(func(in machine, frame.func_index).name)
+        {
+            return true;
+        }
+        if frame.kind == FR_HANDLER {
+            let effect = n32(site_word(in machine, add(frame.func_index, HS_EFFECT)));
+            if in_lexical_scope(in machine, entry, effect) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn serial_worker_loop(inout machine: M) {
+    let scheduled = machine.work_request;
+    machine.work_request = 0;
+    invoke_with(inout machine, scheduled -% 1, 0, 0, false);
 }
 
 // The operations of the atomic prelude (`atomics::AtomicOp`), by the code
@@ -6016,6 +6376,53 @@ pub const AT_SHARED_REFUSED: u64 = 35;
 // element pushed through the second name.
 pub const AT_APPEND_ITEMS: u64 = 36;
 pub const AT_APPEND_FORGET: u64 = 37;
+
+// A raw box address is the tagged Box itself. It can never equal the
+// integer empty sentinel, and the usual aggregate trace keeps its value
+// reachable across compaction. A cell is the prelude's Box[usize].
+pub const AT_BOX_CELL: u64 = 38;
+pub const AT_BOX_VALUE: u64 = 39;
+pub const AT_BOX_EXCHANGE: u64 = 40;
+pub const AT_BOX_READ: u64 = 41;
+
+fn atomic_box_call(inout machine: M, code: u64) {
+    let handle = val_at(in machine.arg_vals, 0);
+    let cell = agg(in machine, handle);
+    let expected = if code == AT_BOX_CELL || code == AT_BOX_VALUE {
+        machine.ctx.world.k.box_
+    } else {
+        machine.ctx.world.k.atomic_box
+    };
+    if handle.tag != T_DATA || cell.ctor != expected || cell.kid_count != 1 {
+        fail(inout machine, "atomic box operation without a box");
+        return;
+    }
+    if code == AT_BOX_CELL {
+        // Give the cell its own constructor. An ordinary Box is a value
+        // but this word has one identity across all borrowing workers.
+        let word = kid(in machine, cell.kid_start);
+        let start = machine.kids.len();
+        let ctor = machine.ctx.world.k.atomic_box;
+        push_kid(inout machine, machine.zero_sym, word);
+        machine.ret_value = make(inout machine, T_DATA, ctor, start);
+    } else if code == AT_BOX_VALUE {
+        machine.ret_value = handle;
+    } else {
+        machine.ret_value = kid(in machine, cell.kid_start);
+        if code == AT_BOX_EXCHANGE {
+            let next = val_at(in machine.arg_vals, 1);
+            if machine.nursery_host {
+                machine.empty_exchange = if machine.ret_value.tag != T_DATA && next.tag != T_DATA {
+                    inc(cell.kid_start)
+                } else {
+                    0
+                };
+            }
+            let _ = machine.kids.try_set(cell.kid_start, next);
+        }
+    }
+    machine.control = C_RET;
+}
 
 fn shared_call(inout machine: M, code: u64) {
     let handle = val_at(in machine.arg_vals, 0);
@@ -6096,7 +6503,11 @@ fn atomic_code(in machine: M, func_index: u64) -> u64 {
 // element of the receiver's `cell` sequence, which every copy of the
 // receiver observes. The old value (or the operation's result) returns
 // into the suspended caller.
-fn atomic_call(inout machine: M, code: u64) {
+pub fn atomic_call(inout machine: M, code: u64) {
+    if code >= AT_BOX_CELL {
+        atomic_box_call(inout machine, code);
+        return;
+    }
     if code >= AT_SHARED_NEW {
         shared_call(inout machine, code);
         return;
@@ -6293,6 +6704,13 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             }
         } else {
             let mut value = val_at(in machine.arg_vals, i);
+            if machine.obs.chrono {
+                obs_bind_place(inout machine.obs, machine.cells.len(), param_row.name);
+                if param_row.pass == PASS_SINK {
+                    let mut visited: u64 = 0;
+                    observe_sink(inout machine, value, 1, inout visited);
+                }
+            }
             // `qualify_value` with the caller's evidence.
             value = bind_evidence(inout machine, value, param_row.ty, true);
             let cell = machine.cells.len();
@@ -6566,6 +6984,15 @@ fn step(inout machine: M) {
     }
     let inst_id = add(block.i0, machine.frame.ip);
     let inst = machine.program.inst(inst_id);
+    if machine.obs.chrono {
+        // Generated writes, such as advancing a lowered range iterator,
+        // have an empty source span. They have no user place to watch.
+        machine.obs.span = if inst.s0 == inst.s1 {
+            Option::None
+        } else {
+            Option::Some(n32(inst.s0))
+        };
+    }
     machine.frame.ip = inc(machine.frame.ip);
     let operand_at = inst.a;
     let op = inst.op;
@@ -6636,6 +7063,14 @@ fn step(inout machine: M) {
                 machine.path.push(machine.program.path_name(path, j));
             }
             result = read_path(inout machine, env_entry.cell);
+            if machine.obs.chrono && result.tag == T_SEQ {
+                obs_sequence_place(
+                    inout machine.obs,
+                    result.payload,
+                    env_entry.cell,
+                    in machine.path.as_slice(),
+                );
+            }
             if machine.program.op(add(operand_at, READ_PASS_AT)) == widen_u64(TyPass::Inout) {
                 pin_place(inout machine, inst.dest, env_entry.cell);
             }
@@ -6663,7 +7098,6 @@ fn step(inout machine: M) {
                 pat_bind(inout machine, inc(operand_at), value);
             }
             if machine.obs.on
-                && !machine.obs.kinds.is_empty()
                 && !borrowed_scrutinee(
                     inout machine,
                     machine.frame.func_index,
@@ -6805,15 +7239,8 @@ fn step(inout machine: M) {
             return;
         }
         let ctor = n32(ctor_code -% 1);
-        result = make(inout machine, T_DATA, ctor, kid_start);
-        if machine.obs.on
-            && n == 0
-            && obs_selects(in machine.obs, ctor)
-            && machine.ctx.types.kind(inst.ty) == TyKind::Named
-            && machine.ctx.types.name(inst.ty) == ctor
-        {
-            obs_mint(inout machine.obs, result.payload, ctor);
-        }
+        let resource = observe_construct(inout machine, inst.ty);
+        result = make_tracked(inout machine, T_DATA, ctor, kid_start, resource);
     } else if op == Op::Project {
         let value = get(inout machine, machine.program.op(operand_at));
         if machine.failed {
@@ -6892,6 +7319,9 @@ fn step(inout machine: M) {
             return;
         }
         let mut oob = false;
+        if machine.obs.chrono {
+            machine.obs.changed_sequence = Option::None;
+        }
         result = seq_op(inout machine, u64_at(in machine.aux, inst_id), inout oob);
         if machine.failed || machine.declined {
             return;
@@ -6900,6 +7330,11 @@ fn step(inout machine: M) {
             suspend(inout machine, inst.dest, inst.ty);
             raise(inout machine, P_INDEX);
             return;
+        }
+        if machine.obs.chrono {
+            if let Option::Some(changed) = machine.obs.changed_sequence {
+                obs_sequence_write(inout machine.obs, changed);
+            }
         }
     } else if op == Op::Tiled {
         let n = collect_args(inout machine, inc(operand_at));
@@ -6972,6 +7407,22 @@ fn step(inout machine: M) {
                     site_word(in machine, add(at, EC_KEY)),
                     site_word(in machine, add(at, EC_LABEL)),
                 );
+                return;
+            }
+            if machine.nursery_host
+                && n == NURSERY_ARGS
+                && nursery_spawn(inout machine, operand_at)
+            {
+                return;
+            }
+            if machine.task_host
+                && n == 1
+                && val_at(in machine.arg_vals, 0).tag == T_FIBER_JOIN
+                && machine.ctx.names.is_instance(n32(machine.program.op(operand_at)), in PULSE_JOIN)
+            {
+                machine.foreign_wait = true;
+                machine.foreign_effect = machine.ctx.names.lookup(in PULSE_SCHEDULER.as_bytes());
+                machine.foreign_op = NONE32;
                 return;
             }
             let dyn_site = site(in machine, inst_id, SITE_DYN_CALL);
@@ -7241,7 +7692,7 @@ const COMPACT_SCRATCH_BYTES: u64 = 268435456;
 // Where there is no Stage 2 heap, only the stores hold garbage: the machine
 // is compacted once its sequence elements and aggregate parts number this
 // many, or `COMPACT_STORE_GROWTH` times what it kept last time.
-const COMPACT_STORE_ROWS: u64 = 4194304;
+pub const COMPACT_STORE_ROWS: u64 = 4194304;
 const COMPACT_STORE_GROWTH: u64 = 2;
 
 // What `drive_with_scratch` does about the heap's garbage.
@@ -7328,6 +7779,19 @@ fn compact(inout machine: M, base: u64) -> u64 {
     used
 }
 
+pub fn reclaim_stores(inout machine: M, inout next: u64) {
+    if store_rows(in machine) >= next && can_compact(in machine) {
+        let rebuilt = compacted(inout machine);
+        machine = rebuilt;
+        let grown = store_rows(in machine) *% COMPACT_STORE_GROWTH;
+        next = if grown > COMPACT_STORE_ROWS {
+            grown
+        } else {
+            COMPACT_STORE_ROWS
+        };
+    }
+}
+
 fn drive_with_scratch(inout machine: M, reclaim: Reclaim) {
     begin_entry(inout machine);
     let mut next: u64 = 0;
@@ -7349,16 +7813,7 @@ fn drive_with_scratch(inout machine: M, reclaim: Reclaim) {
             break;
         }
         if reclaim == Reclaim::Stores {
-            if store_rows(in machine) >= next && can_compact(in machine) {
-                let rebuilt = compacted(inout machine);
-                machine = rebuilt;
-                let grown = store_rows(in machine) *% COMPACT_STORE_GROWTH;
-                next = if grown > COMPACT_STORE_ROWS {
-                    grown
-                } else {
-                    COMPACT_STORE_ROWS
-                };
-            }
+            reclaim_stores(inout machine, inout next);
             continue;
         }
         if next != 0 && stage2_heap_mark() >= next {
@@ -7415,7 +7870,9 @@ pub fn finish_entry(inout machine: M) {
     }
     machine.message.clear();
     let value = machine.ret_value;
-    if machine.obs.on && !machine.obs.kinds.is_empty() {
+    // The Chrono journal records events, not the result, so a result the
+    // observer cannot walk does not make it incomplete.
+    if machine.obs.on && !machine.obs.chrono {
         observe_result(inout machine, value);
     }
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -7716,6 +8173,9 @@ pub fn set_item(inout machine: M, view: Sl, i: u64, value: Val) {
     }
     let at = add(add(seq.at, view.start), i);
     let ok = machine.seq_items.try_set(at, value);
+    if ok && machine.obs.chrono {
+        machine.obs.changed_sequence = Option::Some(view.seq);
+    }
     if let Option::Some(back) = arr_back_of(in machine, view.seq) {
         let mut saved_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
         swap(inout saved_path, inout machine.path);
@@ -7833,11 +8293,17 @@ pub fn push_item(inout machine: M, id: u64, value: Val) {
     }
     let set = machine.seqs
         .try_set(id, Sq { at: sq.at, len: inc(sq.len), cap: sq.cap, buffer: sq.buffer });
+    if set && machine.obs.chrono {
+        machine.obs.changed_sequence = Option::Some(id);
+    }
 }
 
 fn set_len(inout machine: M, id: u64, len: u64) {
     let sq = sq_at(in machine, id);
     let ok = machine.seqs.try_set(id, Sq { at: sq.at, len, cap: sq.cap, buffer: sq.buffer });
+    if ok && sq.len != len && machine.obs.chrono {
+        machine.obs.changed_sequence = Option::Some(id);
+    }
 }
 
 // `index`: an unsigned integer, or a non-negative `i64`.
@@ -8865,7 +9331,7 @@ fn held_here(in machine: M, effect: u32) -> bool {
 
 // `push_evidence`, less the handlers that are only on the call stack: a
 // function value takes those from its call. A labelled one keeps its label.
-fn push_scoped_evidence(inout machine: M) {
+fn push_scoped_evidence(inout machine: M, checkpoint: bool) {
     let start = machine.evs.len();
     push_evidence(inout machine);
     let mut kept = start;
@@ -8876,7 +9342,10 @@ fn push_scoped_evidence(inout machine: M) {
         } else {
             ev.effect
         };
-        if ev.site != EV_AT_CALL && !held_here(in machine, effect) {
+        if ev.site != EV_AT_CALL
+            && (!held_here(in machine, effect)
+                || (checkpoint && machine.ctx.names.spells(effect, in PULSE_CANCEL.as_bytes())))
+        {
             let label = if ev.effect == EV_ALL_KEYS {
                 site_word(in machine, add(ev.site, HS_LABEL))
             } else {
@@ -8960,7 +9429,7 @@ fn find_static(inout machine: M, key: u32) -> Option[u64] {
 // function type `ty`: per effect instance, its `$cap`/`$fncap:` handler,
 // and with `ambient` evidence (a call's parameter) the caller's handler
 // of each other instance, or all of them for an open row.
-fn push_bound(inout machine: M, ty: u32, ambient: bool) {
+fn push_bound(inout machine: M, ty: u32, ambient: bool, cancel_at_call: bool) {
     let node = machine.ctx.types.node(ty);
     if node.kind != TyKind::Fn {
         return;
@@ -8978,6 +9447,11 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
                 alias: 0,
                 label_alias: w(effect_node.label),
             });
+            continue;
+        }
+        if cancel_at_call
+            && machine.ctx.names.spells(effect_node.name, in PULSE_CANCEL.as_bytes())
+        {
             continue;
         }
         let bound = effect_node.label != 0 && bound_label(in machine, effect_node.label -% 1);
@@ -9002,7 +9476,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
         }
     }
     if ambient && row.tail != 0 {
-        push_scoped_evidence(inout machine);
+        push_scoped_evidence(inout machine, cancel_at_call);
     }
 }
 
@@ -9157,8 +9631,10 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
     }
     let start = machine.evs.len();
     let mut callee = n32(value.payload);
+    let mut cancel_at_call = false;
     if value.tag == T_CLOS {
         let closure = cl_at(in machine, value.payload);
+        cancel_at_call = closure.cancel_at_call;
         copy_evidence(inout machine, closure.ev_start, closure.ev_count);
     } else if value.tag == T_BOUND {
         let bound = bd_at(in machine, value.payload);
@@ -9166,7 +9642,7 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
         copy_evidence(inout machine, bound.ev_start, bound.ev_count);
     }
     let fresh = machine.evs.len();
-    push_bound(inout machine, ty, ambient);
+    push_bound(inout machine, ty, ambient, cancel_at_call);
     if machine.evs.len() == fresh {
         machine.evs.truncate(start);
         return value;
@@ -9177,8 +9653,10 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
         let id = machine.closures.len();
         machine.closures.push(Cl {
             site: closure.site,
+            ty: closure.ty,
             cap_start: closure.cap_start,
             cap_count: closure.cap_count,
+            cancel_at_call,
             ev_start: start,
             ev_count: count,
         });
@@ -9201,8 +9679,10 @@ fn without_evidence(inout machine: M, value: Val) -> Val {
         let id = machine.closures.len();
         machine.closures.push(Cl {
             site: closure.site,
+            ty: closure.ty,
             cap_start: closure.cap_start,
             cap_count: closure.cap_count,
+            cancel_at_call: closure.cancel_at_call,
             ev_start: 0,
             ev_count: 0,
         });
@@ -9310,7 +9790,15 @@ fn push_evidence_frame(inout machine.{stack}: M, start: u64, count: u64) {
 fn cl_at(in machine: M, id: u64) -> Cl {
     match machine.closures.try_get(id) {
         Option::Some(found) => found,
-        Option::None => Cl { site: 0, cap_start: 0, cap_count: 0, ev_start: 0, ev_count: 0 },
+        Option::None => Cl {
+            site: 0,
+            ty: NONE32,
+            cap_start: 0,
+            cap_count: 0,
+            cancel_at_call: false,
+            ev_start: 0,
+            ev_count: 0,
+        },
     }
 }
 
@@ -9388,19 +9876,513 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
     // The evidence in its lexical scope (`$effect:` keys of its environment),
     // after the handler each `$cap` instance of its type names.
     let ev_start = machine.evs.len();
-    push_bound(inout machine, inst.ty, false);
-    push_scoped_evidence(inout machine);
+    let cancel_at_call = machine.program
+        .pulse_block(in machine.ctx.names, machine.frame.func_index, inst_id);
+    push_bound(inout machine, inst.ty, false, cancel_at_call);
+    push_scoped_evidence(inout machine, cancel_at_call);
     let id = machine.closures.len();
     machine.closures.push(Cl {
         site: at,
+        ty: inst.ty,
         cap_start,
         cap_count: machine.clos_names.len() -% cap_start,
+        cancel_at_call,
         ev_start,
         ev_count: machine.evs.len() -% ev_start,
     });
     suspend(inout machine, inst.dest, inst.ty);
     machine.ret_value = Val { tag: T_CLOS, payload: id, sym: 0 };
     machine.control = C_RET;
+}
+
+// An in-process SimPulse host can schedule ordinary Pulse::scope children.
+// A wire host has neither the checked child program nor a private join table.
+pub fn simulate_nurseries(inout machine.{nursery_host}: M) {
+    machine.nursery_host = true;
+}
+
+const NURSERY_ARGS: u64 = 2;
+const PORTABLE_OPERATION: Str = "spawn_scoped";
+const LOCAL_OPERATION: Str = "spawn_local";
+
+// The single-threaded host lends a checked task the family's storage
+// for one dispatch. Stack cells, closures, continuations and evidence
+// stay private. No two machines own the arena at the same time.
+pub fn exchange_task_store(
+    inout task.{
+        heap,
+        kid_names,
+        kids,
+        lit_strs,
+        region_buffers,
+        seq_items,
+        seqs,
+        slices,
+        str_bytes,
+        strs,
+        wides
+    }: M,
+    inout owner.{
+        heap,
+        kid_names,
+        kids,
+        lit_strs,
+        region_buffers,
+        seq_items,
+        seqs,
+        slices,
+        str_bytes,
+        strs,
+        wides
+    }: M,
+) {
+    swap(inout task.wides, inout owner.wides);
+    swap(inout task.heap, inout owner.heap);
+    swap(inout task.kids, inout owner.kids);
+    swap(inout task.kid_names, inout owner.kid_names);
+    swap(inout task.seqs, inout owner.seqs);
+    swap(inout task.seq_items, inout owner.seq_items);
+    swap(inout task.region_buffers, inout owner.region_buffers);
+    swap(inout task.slices, inout owner.slices);
+    swap(inout task.strs, inout owner.strs);
+    swap(inout task.str_bytes, inout owner.str_bytes);
+    swap(inout task.lit_strs, inout owner.lit_strs);
+}
+
+pub fn uses_task_store(in task: M) -> bool {
+    task.shared_arena
+}
+
+// Only elide empty polls of the standard library receiver. An ordinary
+// user yield after a failed exchange is still a scheduling point.
+pub fn receiver_wait(in m: M) -> u64 {
+    if m.empty_exchange == 0
+        || !m.foreign_wait
+        || !m.ctx.names.spells(m.foreign_effect, in PULSE_ASYNC.as_bytes())
+    {
+        return 0;
+    }
+    let name = func(in m, m.frame.func_index).name;
+    if m.ctx.names.is_instance(name, in PULSE_RECV)
+        || m.ctx.names.is_instance(name, in PULSE_RECV_CANCEL)
+    {
+        return m.empty_exchange;
+    }
+    0
+}
+
+pub fn receiver_ready(in owner: M, slot: u64) -> bool {
+    slot > 0 && slot <= owner.kids.len() && kid(in owner, slot -% 1).tag == T_DATA
+}
+
+fn atomic_cell(in m: M, v: Val) -> bool {
+    if v.tag != T_DATA {
+        return false;
+    }
+    let a = agg(in m, v);
+    a.kid_count == 1
+        && ((m.ctx.world.atomic_box_active && a.ctor == m.ctx.world.k.atomic_box)
+            || (m.ctx.names.spells(a.ctor, in ATOMIC_NAME.as_bytes())
+                && kid(in m, a.kid_start).tag == T_SEQ))
+}
+
+fn shared_capture(in m: M, v: Val) -> bool {
+    if v.tag != T_DATA || !m.nursery_host {
+        return false;
+    }
+    let a = agg(in m, v);
+    m.ctx.names.spells(a.ctor, in PULSE_SENDER.as_bytes())
+        || m.ctx.names.spells(a.ctor, in PULSE_RECEIVER.as_bytes())
+        || atomic_cell(in m, v)
+        || (a.ctor == m.shared_sym && a.kid_count == 1 && atomic_cell(in m, kid(in m, a.kid_start)))
+}
+
+pub fn worker_scalar(value: Val) -> bool {
+    is_wide_kind(value.tag)
+        || is_integer(value)
+        || is_float(value)
+        || value.tag == T_BOOL
+        || value.tag == T_STR
+}
+
+// Never manufacture a second cell for an identity-bearing capture.
+// Values other than transferred endpoints and atomic cells must be safe to copy.
+fn independent(in m: M, v: Val, depth: u64, inout remaining: u64) -> bool {
+    if depth > MAX_VALUE_DEPTH || remaining == 0 {
+        return false;
+    }
+    remaining = remaining -% 1;
+    if v.tag != T_DATA && v.tag != T_TUPLE {
+        return worker_scalar(v);
+    }
+    if v.tag == T_TUPLE && v.payload == NONE64 {
+        return true;
+    }
+    let record = agg(in m, v);
+    if v.tag == T_DATA
+        && (record.ctor == m.shared_sym || boxed_object(in m, v) || atomic_cell(in m, v))
+    {
+        return false;
+    }
+    for i in 0..record.kid_count {
+        if !independent(in m, kid(in m, add(record.kid_start, i)), inc(depth), inout remaining) {
+            return false;
+        }
+    }
+    true
+}
+
+// A slice may refer directly to the shared sequence store. A temporary
+// view of an array also needs its parent's private write-back descriptor.
+fn nursery_capture(in m: M, v: Val, inout remaining: u64) -> bool {
+    if !m.nursery_host || (v.tag != T_SLICE && v.tag != T_SEQ) {
+        return shared_capture(in m, v) || independent(in m, v, 0, inout remaining);
+    }
+    let view = if v.tag == T_SLICE {
+        sl_at(in m, v.payload)
+    } else {
+        Sl { seq: v.payload, start: 0, len: sq_at(in m, v.payload).len }
+    };
+    if sq_at(in m, view.seq).buffer != NONE64 || view.len > remaining {
+        return false;
+    }
+    for back in m.arr_backs.as_slice() {
+        if back.seq == view.seq {
+            return false;
+        }
+    }
+    for i in 0..view.len {
+        if !independent(in m, item(in m, view, i), 0, inout remaining) {
+            return false;
+        }
+    }
+    true
+}
+
+fn nursery_spawn(inout m: M, at: u64) -> bool {
+    let name = n32(m.program.op(at));
+    let local = m.ctx.names.is_instance(name, in PULSE_SPAWN_LOCAL);
+    if !local && !m.ctx.names.is_instance(name, in PULSE_SPAWN) {
+        return false;
+    }
+    let callback = val_at(in m.arg_vals, 1);
+    guard let Option::Some(closure) = eligible_child(in m, callback, true) else {
+        return false;
+    };
+    let node = m.ctx.types.node(closure.ty);
+    let bounds = bounds_new();
+    if !is_copy_type(in m.ctx.types, in m.ctx.names, in m.ctx.world, node.r, in bounds) {
+        return false;
+    }
+    let row = m.ctx.types.row(node.r2);
+    // Nursery methods quantify over the child's effect row. After
+    // substitution its tail denotes the enclosing installation. A
+    // stack-local handler cannot be moved into a different evaluator.
+    if row.tail != 0 {
+        for i in 0..m.stack.len() {
+            if stack_at(in m, i).kind == FR_HANDLER {
+                return false;
+            }
+        }
+    }
+    for i in 0..w(row.n) {
+        let effect = m.ctx.types.effect_at(add(w(row.a), i));
+        if effect.label != 0 || !is_task_effect(in m, effect.name) {
+            return false;
+        }
+    }
+    let mut remaining = MAX_VALUE_NODES;
+    for i in 0..closure.cap_count {
+        let capture = val_at(in m.clos_vals, add(closure.cap_start, i));
+        if !nursery_capture(in m, capture, inout remaining) {
+            return false;
+        }
+    }
+    m.arg_vals.clear();
+    m.arg_vals.push(callback);
+    m.foreign_wait = true;
+    m.foreign_effect = m.ctx.names.intern(in PULSE_SCHEDULER.as_bytes());
+    m.foreign_op = if local {
+        m.ctx.names.intern(in LOCAL_OPERATION.as_bytes())
+    } else {
+        m.ctx.names.intern(in PORTABLE_OPERATION.as_bytes())
+    };
+    true
+}
+
+// The scheduler only receives the child's effect names. Its executable
+// body, captures and continuation stay inside the evaluator. Only a
+// checked nursery can lend a stack place until the matching linear join.
+fn task_closure(in parent: M) -> Option[Cl] {
+    if !parent.task_host || !parent.foreign_wait || parent.arg_vals.len() != 1 {
+        return Option::None;
+    }
+    let nursery = parent.nursery_host
+        && parent.ctx.names.spells(parent.foreign_effect, in PULSE_SCHEDULER.as_bytes());
+    eligible_child(in parent, val_at(in parent.arg_vals, 0), nursery)
+}
+
+fn eligible_child(in parent: M, value: Val, nursery: bool) -> Option[Cl] {
+    if value.tag != T_CLOS || value.payload >= parent.closures.len() {
+        return Option::None;
+    }
+    let closure = cl_at(in parent, value.payload);
+    if closure.ty == NONE32 {
+        return Option::None;
+    }
+    let node = parent.ctx.types.node(closure.ty);
+    if node.kind != TyKind::Fn
+        || node.n != 0
+        || (!nursery && parent.ctx.types.row(node.r2).tail != 0)
+    {
+        return Option::None;
+    }
+    for i in 0..closure.ev_count {
+        if ev_at(in parent, add(closure.ev_start, i)).site != EV_AT_CALL {
+            return Option::None;
+        }
+    }
+    for i in 0..closure.cap_count {
+        let slot = add(closure.cap_start, i);
+        let cell = u64_at(in parent.clos_cells, slot);
+        if cell != 0
+            && (!nursery
+                || cell > parent.cells.len()
+                || u64_at(in parent.clos_holders, slot) != HOLDER_STACK)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(closure)
+}
+
+// Only the suspended join of this particular task can claim its result.
+// For a shared capture the host has already restored the storage
+// containing that result to the parent. Other tasks have private heaps.
+pub fn take_child_result(inout parent: M, in child: M, index: u64) -> Option[Val] {
+    if !parent.task_host
+        || !parent.foreign_wait
+        || parent.foreign_op != NONE32
+        || !parent.ctx.names.spells(parent.foreign_effect, in PULSE_SCHEDULER.as_bytes())
+        || parent.arg_vals.len() != 1
+        || child.foreign_wait
+    {
+        return Option::None;
+    }
+    let ticket = val_at(in parent.arg_vals, 0);
+    if ticket.tag != T_FIBER_JOIN || ticket.payload != index {
+        return Option::None;
+    }
+    let mut remaining = MAX_VALUE_NODES;
+    if child.shared_arena {
+        if independent(in parent, child.ret_value, 0, inout remaining) {
+            return Option::Some(child.ret_value);
+        }
+        return Option::None;
+    }
+    child_value(inout parent, in child, child.ret_value, 0, inout remaining)
+}
+
+pub fn child_effects(in parent: M) -> Option[ChunkSeq[u32]] {
+    guard let Option::Some(closure) = task_closure(in parent) else {
+        return Option::None;
+    };
+    let row = parent.ctx.types.row(parent.ctx.types.node(closure.ty).r2);
+    if row.tail != 0 {
+        let mut inherited = ChunkSeq::new[u32]();
+        inherited.extend(in parent.task_effects.as_slice());
+        return Option::Some(inherited);
+    }
+    let mut effects = ChunkSeq::with_capacity[u32](w(row.n));
+    for i in 0..w(row.n) {
+        effects.push(parent.ctx.types.effect_at(add(w(row.a), i)).name);
+    }
+    Option::Some(effects)
+}
+
+// Rebuild a by-value capture with the child's own heap indices. No cell,
+// continuation, identity-bearing object, sequence or slice crosses heaps.
+fn child_value(
+    inout child: M,
+    in parent: M,
+    value: Val,
+    depth: u64,
+    inout remaining: u64,
+) -> Option[Val] {
+    if depth > MAX_VALUE_DEPTH || remaining == 0 {
+        return Option::None;
+    }
+    remaining = remaining -% 1;
+    if is_wide_kind(value.tag) {
+        return Option::Some(wide_val(
+            inout child,
+            value.tag == W_I128,
+            wide_pattern(in parent, value),
+        ));
+    }
+    if is_integer(value) || is_float(value) || value.tag == T_BOOL {
+        return Option::Some(value);
+    }
+    if value.tag == T_STR {
+        let text = str_at(in parent, value.payload);
+        let at = child.str_bytes.len();
+        child.str_bytes.extend(in parent.str_bytes[text.at..add(text.at, text.len)]);
+        return Option::Some(new_str(inout child, at));
+    }
+    if value.tag != T_TUPLE && value.tag != T_DATA {
+        return Option::None;
+    }
+    if value.tag == T_TUPLE && value.payload == NONE64 {
+        return Option::Some(unit());
+    }
+    let aggregate = agg(in parent, value);
+    if aggregate.kid_count > remaining
+        || (value.tag == T_DATA
+            && (aggregate.ctor == parent.shared_sym
+                || boxed_object(in parent, value)
+                || atomic_cell(in parent, value)))
+    {
+        return Option::None;
+    }
+    // A nested aggregate writes its own children first. Append this row
+    // only when all of its fields can be laid out contiguously.
+    let mut fields = ChunkSeq::with_capacity[Val](aggregate.kid_count);
+    for i in 0..aggregate.kid_count {
+        let v = kid(in parent, add(aggregate.kid_start, i));
+        guard let Option::Some(field) = child_value(
+            inout child,
+            in parent,
+            v,
+            inc(depth),
+            inout remaining,
+        ) else {
+            return Option::None;
+        };
+        fields.push(field);
+    }
+    let start = child.kids.len();
+    for i in 0..fields.len() {
+        let name = u32_at(in parent.kid_names, add(aggregate.kid_start, i));
+        push_kid(inout child, name, val_at(in fields, i));
+    }
+    Option::Some(make(inout child, value.tag, aggregate.ctor, start))
+}
+
+// Give every writer of this root a handle to the same slot. Interpreting
+// each write against its current value preserves changes on other leaves,
+// including changes by the parent or a nested nursery. The checker keeps
+// the place live and disjoint. The arena moves between dispatches.
+fn lend_cell(
+    inout child.{
+        cells,
+        clos_cells,
+        clos_seg_counts,
+        clos_seg_starts,
+        clos_writers,
+        ctx.names,
+        segs
+    }: M,
+    inout parent: M,
+    at: u64,
+    cell: u64,
+) {
+    let mut slot = val_at(in parent.cells, cell);
+    if slot.tag != T_TASK_CELL {
+        let index = parent.kids.len();
+        push_kid(inout parent, parent.zero_sym, slot);
+        slot = Val { tag: T_TASK_CELL, payload: index, sym: 0 };
+        let _ = parent.cells.try_set(cell, slot);
+    }
+    child.clos_writers.push(child.clos_cells.len());
+    child.clos_cells.push(inc(child.cells.len()));
+    child.cells.push(slot);
+    let start = u64_at(in parent.clos_seg_starts, at);
+    let count = u64_at(in parent.clos_seg_counts, at);
+    child.clos_seg_starts.push(child.segs.len());
+    child.clos_seg_counts.push(count);
+    for i in 0..count {
+        let segment = u32_at(in parent.segs, add(start, i));
+        // Element segments are interned at run time in each activation.
+        if let Option::Some(index) = element_index(in parent, segment) {
+            let name = element_segment(inout child, index);
+            child.segs.push(name);
+        } else {
+            child.segs.push(segment);
+        }
+    }
+}
+
+// The host builds the child from the very same lowered input as the
+// suspended parent. Thus symbols and effect-table sites agree. Install
+// the entry frame here but leave the first instruction to the scheduler.
+pub fn prepare_child(inout child: M, inout parent: M) -> bool {
+    if child.declined || !child.task_host || child.foreign_wait || !child.stack.is_empty() {
+        return false;
+    }
+    guard let Option::Some(closure) = task_closure(in parent) else {
+        return false;
+    };
+    guard let Option::Some(effects) = child_effects(in parent) else {
+        return false;
+    };
+    let tail = closure_tail(in child, closure.site);
+    if site_word(in child, add(tail, CT_PARAM_COUNT)) != 0 {
+        return false;
+    }
+    let body = site_fn(in child, site_word(in child, add(tail, CT_BODY)));
+    if body >= child.fns.len() {
+        return false;
+    }
+    child.task_effects = effects;
+    child.nursery_host = parent.nursery_host;
+    for i in 0..closure.cap_count {
+        let at = add(closure.cap_start, i);
+        let capture = val_at(in parent.clos_vals, at);
+        if u64_at(in parent.clos_cells, at) != 0
+            || shared_capture(in parent, capture)
+            || (parent.nursery_host && (capture.tag == T_SLICE || capture.tag == T_SEQ))
+        {
+            child.shared_arena = true;
+        }
+    }
+    let first = child.clos_names.len();
+    let mut remaining = MAX_VALUE_NODES;
+    for i in 0..closure.cap_count {
+        let at = add(closure.cap_start, i);
+        let value = val_at(in parent.clos_vals, at);
+        let mut v = value;
+        if child.shared_arena {
+            if !nursery_capture(in parent, value, inout remaining) {
+                return false;
+            }
+        } else {
+            guard let Option::Some(copied) = child_value(
+                inout child,
+                in parent,
+                value,
+                0,
+                inout remaining,
+            ) else {
+                return false;
+            };
+            v = copied;
+        }
+        child.clos_names.push(u32_at(in parent.clos_names, at));
+        child.clos_vals.push(v);
+        let cell = u64_at(in parent.clos_cells, at);
+        if cell != 0 {
+            lend_cell(inout child, inout parent, at, cell -% 1);
+        } else {
+            child.clos_cells.push(0);
+            child.clos_seg_starts.push(0);
+            child.clos_seg_counts.push(0);
+        }
+        child.clos_holders.push(HOLDER_STACK);
+    }
+    child.frame = fr_zero();
+    invoke_with(inout child, body, first, closure.cap_count, true);
+    child.control = C_IR;
+    !child.failed && !child.declined
 }
 
 // Calls closure `callee` on the collected arguments (`Value::Closure` in
@@ -9415,4 +10397,33 @@ fn call_closure(inout machine: M, callee: Val) {
     let body = site_fn(in machine, site_word(in machine, add(tail, CT_BODY)));
     push_held_evidence(inout machine, closure.ev_start, closure.ev_count);
     invoke_with(inout machine, body, closure.cap_start, closure.cap_count, true);
+}
+
+test {
+    fn test_worker_preserves_lexical_handler() -> bool {
+        let ctx = @vesper/check-data::input::ctx_new();
+        let program = @vesper/place-ir::program_new();
+        let mut machine = machine_new(sink ctx, sink program, 1);
+        let tick = machine.ctx.names.intern(in "Tick".as_bytes());
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { name: tick, label: 0, a: 0, n: 0 });
+        let args = ChunkSeq::new[u32]();
+        let row = machine.ctx.types.mk_row(in effects, in args, 0);
+        let mut callback = func(in machine, 0);
+        callback.effects = machine.ctx.types.row_type(row);
+        machine.fns.push(callback);
+        if needs_serial_worker_loop(in machine, 0) {
+            return false;
+        }
+        let unrelated = machine.ctx.names.intern(in "Other".as_bytes());
+        machine.sites.resize(inc(HS_EFFECT), w(unrelated));
+        let mut handler = fr_zero();
+        handler.kind = FR_HANDLER;
+        machine.stack.push(handler);
+        if needs_serial_worker_loop(in machine, 0) {
+            return false;
+        }
+        let _ = machine.sites.try_set(HS_EFFECT, w(tick));
+        needs_serial_worker_loop(in machine, 0)
+    }
 }

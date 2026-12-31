@@ -1,13 +1,20 @@
 // CodeLens discovery and executeCommand use the same checked declarations.
 // The compiler still checks the finite call graph before running any code.
 use @vesper-std/sugar::guard;
-use @vesper-std/arena::idx_from_raw;
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use @vesper-std/intern::symbol_from_id;
-use @vesper/ast::{Ast, EffectsNode, TYPE_NAMED, TYPE_TUPLE, list_at, list_len, none, type_at};
+use @vesper/ast::Ast;
+use @vesper/ast::benchmark::{
+    BENCH_MARK,
+    annotated,
+    benchmark_entry_point,
+    benchmark_signature,
+    completion_point,
+    linear_batch,
+};
 use @vesper/span::Range;
 use self::json::{put, put_i64, put_range, put_string};
-use self::nav::{ITEM_FUNCTION, fn_at, item_at, param_at, put_name};
+use self::nav::{ITEM_FUNCTION, fn_at, item_at, put_name};
 use self::proof_lenses::{lines_of, position_at};
 use super::default_index_limits;
 
@@ -19,30 +26,32 @@ const COMMA: u8 = 44;
 const KEY_SEPARATOR: u8 = 0;
 const RUN_TITLE: Str = "Run benchmark";
 
-fn scalar(in ast: Ast, ty: u32) -> bool {
-    let t = type_at(in ast, ty);
-    if t.kind == TYPE_TUPLE {
-        return list_len(in ast, t.a) == 0;
-    }
-    if t.kind != TYPE_NAMED || list_len(in ast, t.b) != 0 {
-        return false;
-    }
-    let sym = symbol_from_id(t.a);
-    ast.names.symbol_eq(sym, in "i64")
-        || ast.names.symbol_eq(sym, in "u8")
-        || ast.names.symbol_eq(sym, in "u32")
-        || ast.names.symbol_eq(sym, in "u64")
-        || ast.names.symbol_eq(sym, in "f64")
-        || ast.names.symbol_eq(sym, in "bool")
-        || ast.names.symbol_eq(sym, in "Unit")
-}
-
-fn entries(in ast: Ast) -> ChunkSeq[u32] {
+fn entries(in ast: Ast, in source: Slice[u8]) -> ChunkSeq[u32] {
     let mut ids = ChunkSeq::new[u32]();
-    if ast.m_items.len() > MAX_KERNEL_FUNCTIONS
-        || !ast.m_model_uses.is_empty()
-        || !ast.m_bounds.is_empty()
-    {
+    if ast.m_items.len() > MAX_KERNEL_FUNCTIONS {
+        return ids;
+    }
+    // In an annotated suite, helpers, ticket definitions and ISA bounds
+    // belong to their own entries. The host supplies byte inputs from
+    // the editor environment, never a path chosen by this buffer.
+    if ast.names.lookup(in BENCH_MARK).is_some() {
+        for id in ast.m_items {
+            let it = item_at(in ast, id);
+            if it.kind != ITEM_FUNCTION {
+                continue;
+            }
+            let f = fn_at(in ast, it.node);
+            if annotated(in ast, f, in source)
+                && ((benchmark_signature(in ast, f) && benchmark_entry_point(in ast, f))
+                    || linear_batch(in ast, f).is_some()
+                    || completion_point(in ast, f).is_some())
+            {
+                ids.push(it.node);
+            }
+        }
+        return ids;
+    }
+    if !ast.m_model_uses.is_empty() || !ast.m_bounds.is_empty() {
         return ids;
     }
     for id in ast.m_items {
@@ -51,36 +60,21 @@ fn entries(in ast: Ast) -> ChunkSeq[u32] {
             return ChunkSeq::new[u32]();
         }
         let f = fn_at(in ast, it.node);
-        let effs = ast.effects.get_or(
-            idx_from_raw[EffectsNode](f.effects),
-            EffectsNode { instances: 0, tail: none() },
-        );
-        if f.body == none()
-            || list_len(in ast, f.generics) != 0
-            || list_len(in ast, effs.instances) != 0
-            || effs.tail != none()
-            || !scalar(in ast, f.result)
-        {
+        if !benchmark_signature(in ast, f) {
             return ChunkSeq::new[u32]();
         }
-        let count = list_len(in ast, f.params);
-        for i in 0..count {
-            if !scalar(in ast, param_at(in ast, list_at(in ast, f.params, i)).ty) {
-                return ChunkSeq::new[u32]();
-            }
-        }
-        if count == 0 {
+        if benchmark_entry_point(in ast, f) {
             ids.push(it.node);
         }
     }
     ids
 }
 
-pub fn benchmark_entry(in ast: Ast, in name: Slice[u8]) -> bool {
+pub fn benchmark_entry(in ast: Ast, in source: Slice[u8], in name: Slice[u8]) -> bool {
     guard let Option::Some(function) = String::from_utf8(in name) else {
         return false;
     };
-    let ids = entries(in ast);
+    let ids = entries(in ast, in source);
     for id in ids {
         if ast.names.symbol_eq(symbol_from_id(fn_at(in ast, id).name), in function.as_str()) {
             return true;
@@ -120,7 +114,7 @@ pub fn append_benchmarks(
     in last: Slice[u8],
     inout result: ChunkSeq[u8],
 ) -> bool {
-    let ids = entries(in ast);
+    let ids = entries(in ast, in text.as_bytes());
     if ids.is_empty() {
         return true;
     }

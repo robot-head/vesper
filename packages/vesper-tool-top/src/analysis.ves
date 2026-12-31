@@ -1,11 +1,11 @@
 // The analysis of `vesper top` (analyze_snapshot of crates/vesper-tools/src/
 // top.rs): the latency statistics, the wait-for edges and the elementary
 // wait-for cycles of a snapshot.
-use @vesper-std/core::saturating::{saturating_add_u64, saturating_mul_u64};
+use @vesper-std/core::saturating::saturating_add_u64;
 use @vesper-std/sort::stable::stable_sort;
 use self::snapshot::{Fiber, Obligation, STATUS_PARKED, Snapshot, at};
 
-// The wake-to-poll buckets: the half-open nanosecond ranges and their labels.
+// Run, idle and wake-to-poll histograms share these nanosecond ranges.
 pub const BUCKET_COUNT: u64 = 5;
 const MICROSECOND_NS: u64 = 1000;
 const TEN_MICROSECONDS_NS: u64 = 10000;
@@ -104,7 +104,7 @@ fn in_bucket(in samples: Slice[u64], b: u64) -> u64 {
     let hi = bucket_high(b);
     let mut count: u64 = 0;
     for v in samples {
-        if v >= lo && v < hi {
+        if v >= lo && (v < hi || hi == MAX_NS) {
             count = count +% 1;
         }
     }
@@ -290,6 +290,35 @@ fn obligation_reason(in snap: Snapshot, ob: Obligation) -> ChunkSeq[u8] {
     m
 }
 
+// Floor of the active fraction in tenths of a percent. Saturating the
+// numerator or the total before division changes the fraction. When a
+// counter is too large, compare (whole - share) * run with share * idle
+// in two words and find the largest share that still fits.
+fn active_tenths(run: u64, idle: u64) -> u64 {
+    if run == 0 {
+        return 0;
+    }
+    if idle == 0 {
+        return TENTHS_PER_WHOLE;
+    }
+    if run <= MAX_NS / TENTHS_PER_WHOLE && idle <= MAX_NS -% run {
+        return div_u64(run *% TENTHS_PER_WHOLE, run +% idle);
+    }
+    let mut lo: u64 = 0;
+    let mut hi = TENTHS_PER_WHOLE;
+    while lo +% 1 < hi {
+        let share = (lo +% hi) / 2;
+        let (a, a_high) = mul_wide(TENTHS_PER_WHOLE -% share, run);
+        let (b, b_high) = mul_wide(share, idle);
+        if a_high > b_high || (a_high == b_high && a >= b) {
+            lo = share;
+        } else {
+            hi = share;
+        }
+    }
+    lo
+}
+
 // `analyze_snapshot`.
 pub fn analyze(in snap: Snapshot) -> Report {
     let mut r = Report {
@@ -335,10 +364,7 @@ pub fn analyze(in snap: Snapshot) -> Report {
             Option::Some(x) => x,
             Option::None => return r,
         };
-        let total = saturating_add_u64(f.run_ns, f.idle_ns);
-        let scaled = saturating_mul_u64(f.run_ns, TENTHS_PER_WHOLE);
-        let tenths = if total == 0 { 0 } else { scaled / total };
-        r.run_percent_tenths.push(tenths);
+        r.run_percent_tenths.push(active_tenths(f.run_ns, f.idle_ns));
         let stats = compute_latency(in snap.wakes[f.wake_start..f.wake_end]);
         r.p95_wake.push(stats.p95_ns);
         if f.has_wait {

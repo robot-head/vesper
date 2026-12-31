@@ -35,6 +35,7 @@ use @vesper/check-core-typing::exprs::{
     frozen_fact,
     is_box_new,
     is_capability_effect,
+    is_join_handle,
     match_guard,
     place_of,
     region_block,
@@ -65,6 +66,7 @@ use @vesper/check-data::drain::{
 };
 use @vesper/check-data::id_slots::id_at;
 use @vesper/check-data::names::{
+    BLACK_BOX_WORD,
     GENERATOR_EXHAUST_METHOD,
     OUT_INITIALIZE,
     REGION_DEREF_WORD,
@@ -1035,6 +1037,48 @@ fn drop_of(inout ck: Ck, ty: u32) -> u8 {
     if droppable { DROP_YES } else { DROP_NO }
 }
 
+// Whether `e` names the one field of a struct binding that owes a destructor,
+// the struct having none of its own: moving it out leaves nothing to drop.
+fn only_droppable_field(inout ck: Ck, in st: Proof, e: u32) -> bool {
+    let place = ck.ex(e);
+    if place.kind != E_FIELD || ck.ex(place.x).kind != E_NAME {
+        return false;
+    }
+    let binding = find(in st, place_root(in ck, e));
+    if binding == NONE64 {
+        return false;
+    }
+    // The base name alone carries no type, its binding does.
+    let base = bound_at(in st, binding).ty;
+    if base == NONE32 || ck.ctx.types.node(base).kind != TyKind::Named {
+        return false;
+    }
+    let name = ck.ctx.types.node(base).name;
+    if has_drop_import(inout ck, name) {
+        return false;
+    }
+    let adt_index = ck.ctx.world.lookup(name);
+    if adt_index == NONE32 {
+        return false;
+    }
+    let adt = ck.ctx.world.adt(adt_index);
+    if adt.vn != 1 {
+        return false;
+    }
+    let variant = ck.ctx.world.variant(widen_u64(adt.va));
+    // A generic struct's fields are judged at the binding's type arguments.
+    let vars = ck.ctx.world.vars_of(in ck.ctx.types, adt, base);
+    let mut droppable: u64 = 0;
+    for fi in 0..widen_u64(variant.fc) {
+        let declared = ck.ctx.world.field(widen_u64(variant.fa) +% fi).ty;
+        let field_ty = substitute(inout ck.ctx.types, declared, in vars);
+        if drop_of(inout ck, field_ty) == DROP_YES {
+            droppable = droppable +% 1;
+        }
+    }
+    droppable == 1 && drop_of(inout ck, ex_type(in ck, e)) == DROP_YES
+}
+
 fn is_never(in ck: Ck, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
@@ -1429,7 +1473,9 @@ fn exhaust_rows(in ck: Ck, inout st: Proof, from: u64, start: u64, end: u64, mar
         let mut b = bound_at(in st, found);
         st.unwinds.push(FailUnwind {
             kind: FINDING_UNCONSUMED,
-            effect: NONE32,
+            // No aborting effect here. Keep the owner's resolved type
+            // name for the protocol-specific consumption diagnostic.
+            effect: ck.ctx.types.name(b.ty),
             start,
             end,
             name: b.name,
@@ -1863,7 +1909,10 @@ fn join(
             },
         };
         let lin = if a.lin != LIN_UNKNOWN { a.lin } else { b.lin };
-        let drop = if a.drop != DROP_UNKNOWN {
+        // A path that drained the binding leaves what the other still owes.
+        let drop = if a.drop == DROP_YES || b.drop == DROP_YES {
+            DROP_YES
+        } else if a.drop != DROP_UNKNOWN {
             a.drop
         } else {
             b.drop
@@ -2269,18 +2318,33 @@ fn borrowed_parameter(in ck: Ck, b: Bound) -> bool {
 // A move out of part of the place `e`: never of a linear binding (E0306,
 // or a linear value left partly consumed).
 fn part_move(in ck: Ck, inout st: Proof, e: u32) {
-    part_place(in ck, inout st, e, true);
+    part_place(in ck, inout st, e, true, false);
 }
 
 // A write into part of the place `e` (`x.f = v`) is a borrow of the place
 // (`Usage::Borrow(Pass::Inout)`), not a move out of it: a linear binding may
 // be written through, and only the part's own mode matters (E0302 at the
 // assignment). The handlers' exact moves stay unknown, as for a move.
-fn part_write(in ck: Ck, inout st: Proof, e: u32) {
-    part_place(in ck, inout st, e, false);
+fn part_write(inout ck: Ck, inout st: Proof, e: u32) {
+    part_place(in ck, inout st, e, false, false);
+    // Filling a drained field again owes its destructor again.
+    let root = place_root(in ck, e);
+    if root == NONE32 || drop_of(inout ck, ex_type(in ck, e)) != DROP_YES {
+        return;
+    }
+    let i = find(in st, root);
+    if i == NONE64 {
+        return;
+    }
+    let mut bound = bound_at(in st, i);
+    if bound.owned && bound.drop == DROP_NO {
+        bound.drop = DROP_YES;
+        set_bound(inout st, i, bound);
+    }
 }
 
-fn part_place(in ck: Ck, inout st: Proof, e: u32, moved: bool) {
+// `drains`: the moved part is all the binding owed (`only_droppable_field`).
+fn part_place(in ck: Ck, inout st: Proof, e: u32, moved: bool, drains: bool) {
     let root = place_root(in ck, e);
     if root == NONE32 {
         note_part_move(inout st, NONE64);
@@ -2293,7 +2357,14 @@ fn part_place(in ck: Ck, inout st: Proof, e: u32, moved: bool) {
         return;
     }
     note_part_move(inout st, i);
-    if bound_at(in st, i).lin != LIN_NO || bound_at(in st, i).drop != DROP_NO {
+    let mut bound = bound_at(in st, i);
+    if drains && bound.lin == LIN_NO && bound.drop == DROP_YES {
+        // What is left owes nothing, on this path and any later one.
+        bound.drop = DROP_NO;
+        set_bound(inout st, i, bound);
+        return;
+    }
+    if bound.lin != LIN_NO || bound.drop != DROP_NO {
         st.ok = false;
     }
 }
@@ -4258,12 +4329,48 @@ fn note_closure_moves(in ck: Ck, inout st: Proof, ex: Ex) {
     }
 }
 
+// Function and closure parameters carry the same sink or borrow
+// obligations. Use their signature, including inferred parameter types.
+fn push_parameter(inout ck: Ck, inout st.{binds, scope}: Proof, index: u64) {
+    let p = ck.param(index);
+    let lin = lin_of(in ck, st.scope, p.ty);
+    let drop = drop_of(inout ck, p.ty);
+    st.binds.push(Bound {
+        name: p.name,
+        ty: p.ty,
+        lin,
+        drop,
+        capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
+            && snapshots(in ck, p.ty, p.start),
+        owned: p.pass == P_SINK,
+        consumed: false,
+        start: p.start,
+        end: p.end,
+        moved_start: 0,
+        moved_end: 0,
+        fill: FILL_UNKNOWN,
+    });
+}
+
+// A sink parameter is an obligation even if its body never reads it.
+// This applies to a closure nested inside an otherwise non-linear one.
+fn linear_parameter(in ck: Ck, in st: Proof, ex: Ex) -> bool {
+    let sig = ck.fsig(ex.a);
+    for j in 0..widen_u64(sig.param_count) {
+        let p = ck.param(widen_u64(sig.param_start) +% j);
+        if lin_of(in ck, st.scope, p.ty) != LIN_NO {
+            return true;
+        }
+    }
+    false
+}
+
 // A closure: followed when it names a linear binding or holds a linear
 // value, else only noted (a closure takes the bindings it names, so the
 // handlers around it cannot name its moves, `closure_moves`).
 fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     note_closure_moves(in ck, inout st, ex);
-    let mut linear = false;
+    let mut linear = linear_parameter(in ck, in st, ex);
     for i in 0..st.binds.len() {
         let b = bound_at(in st, i);
         // A linear binding the body does not name is not captured.
@@ -4294,29 +4401,10 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
             continue;
         }
         let ty = ex_type(in ck, wrapping_u32(i));
-        if ty != NONE32 && lin_of(in ck, st.scope, ty) != LIN_NO {
+        if (ty != NONE32 && lin_of(in ck, st.scope, ty) != LIN_NO)
+            || (inner.kind == E_CLOSURE && linear_parameter(in ck, in st, inner))
+        {
             linear = true;
-        }
-    }
-    // A borrowed parameter owes no consumption (`Checker::closure` binds it
-    // `in`), and a body that names it types an expression at its linear type
-    // (above). Follow this closure and nested closures by signature: injected
-    // prelude parameters can share their byte ranges with source text.
-    // The walk binds no closure parameter, so a followed body cannot be held to
-    // the mode of a linear one (E0305 for moving a borrowed parameter).
-    inside = ck.inside(ex.start, ex.end);
-    while let Option::Some(i) = ck.step_inside(inout inside) {
-        let inner = ck.ex(wrapping_u32(i));
-        if inner.start < ex.start || inner.end > ex.end || inner.kind != E_CLOSURE {
-            continue;
-        }
-        let sig = ck.fsig(inner.a);
-        for j in 0..widen_u64(sig.param_count) {
-            let p = ck.param(widen_u64(sig.param_start) +% j);
-            if (p.pass != P_IN || linear) && lin_of(in ck, st.scope, p.ty) != LIN_NO {
-                st.ok = false;
-                return;
-            }
         }
     }
     if linear {
@@ -4324,9 +4412,20 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     }
 }
 
+// A stateless Fail handler where no outer binding or frame is captured. A
+// captured environment or handler state needs a separate proof.
+fn closed_fail_handler(in ck: Ck, in st: Proof, handle: Ex) -> bool {
+    handle.z == NONE32
+        && name_is(in ck, handle.y, FAIL_EFFECT)
+        && st.binds.is_empty()
+        && st.frame_ids.is_empty()
+}
+
 // Whether the closure at `ex` has a `return`, `?` or user handler of its own,
 // or a parameter that shadows a binding of the function. A lexical region
-// has no continuation or alternate exit. Walk its local obligations.
+// has no continuation or alternate exit, so its local obligations are walked.
+// So is a stateless Fail handler in a closed closure, with the same abort and
+// exhaustion analysis as in a function.
 fn closure_unfollowed(in ck: Ck, in st: Proof, ex: Ex) -> bool {
     let mut inside = ck.inside(ex.start, ex.end);
     while let Option::Some(i) = ck.step_inside(inout inside) {
@@ -4342,6 +4441,7 @@ fn closure_unfollowed(in ck: Ck, in st: Proof, ex: Ex) -> bool {
             && !(inner.y == ck.ctx.world.k.region
                 && region_declared(in ck)
                 && region_block(in ck, inner))
+            && !closed_fail_handler(in ck, in st, inner)
         {
             return true;
         }
@@ -4386,11 +4486,19 @@ fn closure_body(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     for i in 0..st.binds.len() {
         consumed_before.push(bound_at(in st, i).consumed);
     }
+    let floor = st.binds.len();
+    let sig = ck.fsig(ex.a);
+    for j in 0..widen_u64(sig.param_count) {
+        push_parameter(inout ck, inout st, widen_u64(sig.param_start) +% j);
+    }
     let args = st.args;
     st.args = args +% 1;
     walk(inout ck, inout st, ex.x, true);
     st.args = args;
-    if st.unwinds.len() != before {
+    let body = ck.ex(ex.x);
+    exhaust_report(in ck, inout st, floor, body.start, body.end);
+    st.binds.truncate(floor);
+    if captures && st.unwinds.len() != before {
         st.ok = false;
         return;
     }
@@ -4870,7 +4978,8 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             return;
         }
         if own && (ty == NONE32 || mode_at(in ck, ty, st.scope) != TyMode::Copy) {
-            part_move(in ck, inout st, e);
+            let drains = only_droppable_field(inout ck, in st, e);
+            part_place(in ck, inout st, e, true, drains);
         }
         walk(inout ck, inout st, ex.x, false);
     } else if k == E_INDEX {
@@ -4896,6 +5005,9 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         block(inout ck, inout st, ex);
     } else if k == E_CALL {
         call(inout ck, inout st, ex);
+    } else if k == E_UNARY && ex.y == BLACK_BOX_WORD {
+        // Ownership follows the result. A consumed handle never becomes a borrow.
+        walk(inout ck, inout st, ex.x, true);
     } else if k == E_UNARY && ex.y == REGION_DEREF_WORD {
         // The operand is borrowed even when the payload fails the copy check.
         walk(inout ck, inout st, ex.x, false);
@@ -4985,9 +5097,6 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             back_edge(in ck, inout st, ex.start, ex.end);
         }
     } else if k == E_ASSIGN || k == E_ARRAY_WRITE {
-        // Assigning to an owned linear binding is E0302 (core typing); the
-        // binding keeps the state it had (a moved one is not restored). The
-        // place is read (E0303 when moved) before the value is.
         let target = ck.ex(ex.x);
         let held = if k == E_ASSIGN && target.kind == E_NAME && target.y == 0 {
             find(in st, target.x)
@@ -5005,6 +5114,11 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             // Initializing fresh storage transfers ownership of the
             // right-hand side without reading or dropping a prior value.
             walk(inout ck, inout st, ex.z, true);
+        } else if held != NONE64 && ex.y == 0 && is_join_handle(in ck, ex_type(in ck, ex.x)) {
+            // Stage 2 checks the previous join, the new child's nursery
+            // and its outstanding loans together. The moved bit alone
+            // cannot prove that a replacement is safe.
+            st.ok = false;
         } else if held != NONE64
             && !replaces_field
             && k == E_ASSIGN
@@ -5033,7 +5147,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             if lin_of(in ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
                 st.ok = false;
             }
-            part_write(in ck, inout st, ex.x);
+            part_write(inout ck, inout st, ex.x);
             walk(inout ck, inout st, ex.x, false);
         }
         if k == E_ASSIGN && target.kind == E_NAME && target.y == 0 {
@@ -5495,24 +5609,7 @@ fn proof_run(
         if signature != NONE32 && other_function_param(in facts, i, signature) {
             continue;
         }
-        let p = ck.param(widen_u64(i));
-        let lin = lin_of(in ck, lo, p.ty);
-        let drop = drop_of(inout ck, p.ty);
-        st.binds.push(Bound {
-            name: p.name,
-            ty: p.ty,
-            lin,
-            drop,
-            capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
-                && snapshots(in ck, p.ty, p.start),
-            owned: p.pass == P_SINK,
-            consumed: false,
-            start: p.start,
-            end: p.end,
-            moved_start: 0,
-            moved_end: 0,
-            fill: FILL_UNKNOWN,
-        });
+        push_parameter(inout ck, inout st, widen_u64(i));
     }
     // An expression of the function outside its body.
     if expr_before_inside(in ck, lo, hi, root.start) {

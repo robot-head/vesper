@@ -2,10 +2,11 @@
 // separate source inputs with their own private sentinel and total read.
 // Validate each local definition before coalescing them for type checking.
 // No user-supplied declaration can replace a helper with a summary.
-use self::boolean_contract::{Parser, advance, kind, take_word, words};
-use @vesper/front::kinds::{k_eof, k_l_brace, k_r_brace};
+use self::boolean_contract::{Parser, SPACE, advance, kind, take_word, words};
+use @vesper/front::kinds::{k_eof, k_l_brace, k_l_paren, k_r_brace, k_r_paren};
 use self::flat_index::body;
 use self::generic_slice_read::unsigned_literal;
+use self::trusted_axiom::push_decimal;
 
 const KEY_WIDTH: u64 = 16;
 const PIVOT: u64 = 8;
@@ -465,9 +466,17 @@ fn unrelated(inout p: Parser, in src: Slice[u8]) -> bool {
     if !take_word(inout p, in src, in "fn") {
         return false;
     }
-    while kind(in p) != k_l_brace() {
-        if kind(in p) == k_eof() || kind(in p) == k_r_brace() {
+    // A projected parameter such as `inout self.{keys}` has braces of its
+    // own, inside the signature's parentheses.
+    let mut parens = 0u64;
+    while kind(in p) != k_l_brace() || parens != 0 {
+        if kind(in p) == k_eof() || kind(in p) == k_r_brace() && parens == 0 {
             return false;
+        }
+        if kind(in p) == k_l_paren() {
+            parens = parens +% 1;
+        } else if kind(in p) == k_r_paren() && parens != 0 {
+            parens = parens -% 1;
         }
         advance(inout p);
     }
@@ -506,24 +515,48 @@ fn probe(inout p: Parser, in src: Slice[u8], leaf: bool) -> bool {
         && words(inout p, in src, in ") }")
 }
 
+// `words` over `before`, the row width and `after`. A spelled operation is one
+// pattern, so the width cannot be read between two calls.
+fn sized_words(
+    inout p: Parser,
+    in src: Slice[u8],
+    in before: Str,
+    width: u64,
+    in after: Str,
+) -> bool {
+    let mut pattern = ChunkSeq::new[u8]();
+    pattern.extend(in before.as_bytes());
+    pattern.push(SPACE);
+    push_decimal(inout pattern, width);
+    pattern.push(SPACE);
+    pattern.extend(in after.as_bytes());
+    match String::from_utf8(in pattern.as_slice()) {
+        Option::Some(text) => words(inout p, in src, in text.as_str()),
+        Option::None => false,
+    }
+}
+
 fn scan(inout p: Parser, in src: Slice[u8], leaf: bool) -> bool {
     if leaf {
-        if !words(
+        if !sized_words(
             inout p,
             in src,
             in "fn leaf_pos ( in self , leaf : u64 , k : K ) -> u64 { let n = self . leaf_count ( leaf ) ; let base = wrapping_mul ( leaf ,",
+            KEY_WIDTH,
+            in ") ;",
         ) {
             return false;
         }
-    } else if !words(
+    } else if !sized_words(
         inout p,
         in src,
         in "fn child_slot ( in self , node : u64 , k : K ) -> u64 { let n = at ( in self . icount . as_slice ( ) , node , 0 ) ; let base = wrapping_mul ( node ,",
+        KEY_WIDTH,
+        in ") ;",
     ) {
         return false;
     }
-    unsigned_literal(inout p, in src) == Option::Some(KEY_WIDTH)
-        && words(inout p, in src, in ") ; let mut i : u64 = 0 ; loop { match")
+    words(inout p, in src, in "let mut i : u64 = 0 ; loop { match")
         && (
             if leaf {
                 words(inout p, in src, in "leaf_probe ( in self . lkeys ,")
@@ -573,13 +606,13 @@ fn search(inout p: Parser, in src: Slice[u8]) -> bool {
             in "fn leaf_next ( in self , leaf : u64 ) -> u64 { at ( in self . lnext . as_slice ( ) , leaf , none_id ( ) ) }",
         )
         && unrelated(inout p, in src)
-        && words(
+        && sized_words(
             inout p,
             in src,
             in "fn kid ( in self , node : u64 , slot : u64 ) -> u64 { at ( in self . ikids . as_slice ( ) , wrapping_add ( wrapping_mul ( node ,",
+            KEY_WIDTH +% 1,
+            in ") , slot ) , none_id ( ) ) }",
         )
-        && unsigned_literal(inout p, in src) == Option::Some(KEY_WIDTH +% 1)
-        && words(inout p, in src, in ") , slot ) , none_id ( ) ) }")
         && scan(inout p, in src, false)
         && scan(inout p, in src, true)
         && remaining(inout p, in src)
@@ -621,9 +654,13 @@ fn cursor(inout p: Parser, in src: Slice[u8]) -> bool {
             in src,
             in "pub fn entry_position ( in self , c : BTreeCursor ) -> Option [ ( K , u64 ) ] { if c . leaf == none_id ( ) { return Option :: None ; }",
         )
-        && words(inout p, in src, in "let i = wrapping_add ( wrapping_mul ( c . leaf ,")
-        && unsigned_literal(inout p, in src) == Option::Some(KEY_WIDTH)
-        && words(inout p, in src, in ") , c . pos ) ; match self . lkeys . try_get ( i ) {")
+        && sized_words(
+            inout p,
+            in src,
+            in "let i = wrapping_add ( wrapping_mul ( c . leaf ,",
+            KEY_WIDTH,
+            in ") , c . pos ) ; match self . lkeys . try_get ( i ) {",
+        )
         && words(
             inout p,
             in src,

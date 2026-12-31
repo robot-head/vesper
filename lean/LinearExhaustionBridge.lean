@@ -181,8 +181,90 @@ theorem liveDebt_append (debt : List Nat) (xs ys : List FrameAction) :
     | abort => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
     | returnVal => simp only [List.cons_append, liveDebt]; split <;> simp [ih]
 
+private theorem count_elements (ids : List Nat) (r : Nat) :
+    (ids.map Act.mint).count (.mint r) = ids.count r ∧
+    (ids.map Act.mint).count (.consume r) = 0 := by
+  induction ids with
+  | nil => simp
+  | cons i ids ih => simp [List.count_cons, ih.1, ih.2]
+
+private theorem pay_one {debt final : List Nat} {acts : List Act} {i r : Nat}
+    (owed : i ∈ debt)
+    (balance : (debt.erase i).count r + acts.count (.mint r) =
+      final.count r + acts.count (.consume r)) :
+    debt.count r + (Act.consume i :: acts).count (.mint r) =
+      final.count r + (Act.consume i :: acts).count (.consume r) := by
+  by_cases same : i = r
+  · subst i
+    have positive := List.count_pos_iff.mpr owed
+    simp at balance ⊢
+    omega
+  · rw [List.count_erase_of_ne (Ne.symm same)] at balance
+    simpa [List.count_cons, same] using balance
+
+/-- Every accepted prefix accounts for each resource separately. A move
+of a field pays the field's debt, not that of a sibling. A container mint
+contributes one event per element, including when the container is empty. -/
+theorem liveDebt_balance {debt final : List Nat} {trace : List FrameAction}
+    (checked : liveDebt debt trace = some final) (r : Nat) :
+    debt.count r + (frameToActs trace).count (.mint r) =
+      final.count r + (frameToActs trace).count (.consume r) := by
+  induction trace generalizing debt with
+  | nil =>
+    simp [liveDebt] at checked
+    simp [frameToActs, checked]
+  | cons a rest ih =>
+    cases a <;> simp only [liveDebt] at checked <;> split at checked <;> try contradiction
+    case mint.isFalse i _ =>
+      have next := ih checked
+      simp [frameToActs, List.count_cons] at next ⊢
+      omega
+    case consume.isTrue _ owed => exact pay_one owed (ih checked)
+    case fieldMove.isTrue _ _ owed => exact pay_one owed (ih checked)
+    case containerMint.isTrue ids _ =>
+      have next := ih checked
+      simp [frameToActs, (count_elements ids r).1, (count_elements ids r).2] at next ⊢
+      omega
+    case containerConsume.isTrue _ _ separate =>
+      exact pay_one (of_decide_eq_true (Bool.and_eq_true _ _ |>.mp separate).2) (ih checked)
+    all_goals simpa [frameToActs] using ih checked
+
+theorem frame_balance {trace : List FrameAction} (checked : FrameChecked trace) (r : Nat) :
+    (frameToActs trace).count (.mint r) = (frameToActs trace).count (.consume r) := by
+  simpa using liveDebt_balance checked r
+
+/-- The debt immediately before any potential escape must be empty.
+The suffix can be arbitrary, so a later move cannot justify an earlier
+abortable operation. A non-aborting latent effect has no such requirement. -/
+theorem boundary_empty {pre post : List FrameAction} {a : FrameAction}
+    (boundary : a = .latentEffect true ∨ a = .abort ∨ a = .returnVal)
+    (checked : FrameChecked (pre ++ a :: post)) :
+    liveDebt [] pre = some [] ∧ FrameChecked post := by
+  unfold FrameChecked at *
+  rw [liveDebt_append] at checked
+  cases splitAt : liveDebt [] pre with
+  | none => simp [splitAt] at checked
+  | some debt =>
+    cases debt <;> rcases boundary with rfl | rfl | rfl <;>
+      simp [splitAt, liveDebt] at checked ⊢ <;> exact checked
+
+/-- Fresh IDs are a real hypothesis for a statement about one occurrence
+per ID. Frame checking by itself permits reuse after a complete lifetime. -/
+theorem frame_once {trace : List FrameAction} {r : Nat}
+    (checked : FrameChecked trace) (fresh : (frameToActs trace).count (.mint r) = 1) :
+    (frameToActs trace).count (.consume r) = 1 :=
+  (frame_balance checked r).symm.trans fresh
+
+example (r : Nat) : FrameChecked [.mint r, .consume r, .mint r, .consume r] ∧
+    (frameToActs [.mint r, .consume r, .mint r, .consume r]).count (.consume r) = 2 := by
+  simp [FrameChecked, liveDebt, frameToActs]
+
 end Vesper.LinearExhaustionBridge
 
 #print axioms Vesper.LinearExhaustionBridge.container_exhaustion_model
 #print axioms Vesper.LinearExhaustionBridge.latent_effect_exhaustion_model
 #print axioms Vesper.LinearExhaustionBridge.compiled_program_theorem2_bridge
+#print axioms Vesper.LinearExhaustionBridge.liveDebt_balance
+#print axioms Vesper.LinearExhaustionBridge.frame_balance
+#print axioms Vesper.LinearExhaustionBridge.frame_once
+#print axioms Vesper.LinearExhaustionBridge.boundary_empty

@@ -37,7 +37,14 @@
 // with any other raise (a checked compound write) is refused.
 
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::{Names, OUT_STORAGE, SHARED_NAME};
+use @vesper/check-data::names::{
+    BLACK_BOX,
+    INSTANCE_MARK,
+    INSTANCE_OPEN,
+    Names,
+    OUT_STORAGE,
+    SHARED_NAME,
+};
 use @vesper/check-data::types::{
     FAIL_NAME,
     TyKind,
@@ -77,6 +84,7 @@ use @vesper/codegen-calls::instances::{
     Syms,
     contains_function,
     contains_function_cached,
+    handled_row,
     handler_inline_row,
     syms_new,
 };
@@ -84,6 +92,7 @@ use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE,
     SEQ_CHUNK_LAST,
     SEQ_CLEAR_DROP,
+    SEQ_FINISH_DROP,
     SEQ_FINISH_EMPTY,
     SEQ_LAST_MEMORY,
     SEQ_REPLACE_PRODUCT,
@@ -104,6 +113,7 @@ use @vesper/place-ir::{
     is_replace,
     pattern_end_until,
 };
+use @vesper/place-ir::balance::linear_owners_at;
 use @vesper/place-ir::box_slots::{
     BOX_DESTINATION,
     BOX_IN_CALLER,
@@ -132,6 +142,13 @@ use @vesper/place-ir::tiled::{
     tiled_runtime_name,
 };
 use @vesper/place-ir::vector::{HOISTED_SLICE_IO, hoisted_slice_label};
+use @vesper/pulse-telemetry::{
+    MAX_OBS,
+    STACK_LABEL_BYTES,
+    STACK_LABEL_WORDS,
+    STACK_SLOT_BITS,
+    stack_label_word,
+};
 use super::{
     APPEND_BUFFER_FORGET,
     APPEND_BUFFER_ITEMS,
@@ -209,6 +226,7 @@ use super::handlers::{
     FAIL_NAME_MASK,
     HANDLER_BASE,
     HANDLER_HOME,
+    HandlerRow,
     block_params_at,
     call_slots_empty,
     capture_slot,
@@ -285,11 +303,6 @@ pub const LANE_WORDS: u64 = 6;
 
 // The workers prelude's scheduler (src/atomics.rs `PARALLEL_FOR`).
 const PARALLEL_FOR: Str = "parallel_for";
-const PARALLEL_FOR_LEN: u64 = 12;
-// The byte after the name where a generic instance's spelling goes on: `<` in
-// the Rust walk's, `$` in Stage 2's.
-const INSTANCE_OPEN: u8 = 60;
-const INSTANCE_MARK: u8 = 36;
 
 // The first byte of the name of a graph nested in another (a closure's, or a
 // handled body's or clause's).
@@ -1104,6 +1117,7 @@ pub const INST_REGION_STORE: u64 = 172;
 // A call of the `TiledSeq` runtime: `extra` holds the `TILED_RT_*` and the
 // result's lane.
 pub const INST_TILED: u64 = 177;
+pub const INST_BLACK_BOX: u64 = 180;
 const SHARED_VARIANT: Str = "Shared::Shared";
 // An arm's `Bind` of a fused `try_get` that is an element view (§13,
 // `seq_bind_view` of an eight-byte element): `Some(x)` loads the element
@@ -1183,6 +1197,8 @@ const RECORD_FUNCTION: u64 = 1;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
+// An operand offset and the type word that occupied it.
+const INLINE_TYPE_WORDS: u64 = 2;
 // A closure's `aliases` pair: a name and the name it has in the enclosing graph.
 const CLOSURE_HEADER_WORDS: u64 = 2;
 pub const ALIAS_PAIR_WORDS: u64 = 2;
@@ -1230,8 +1246,8 @@ pub const INST_MUL_WIDE: u64 = 149;
 // INST_EXIT still exits the enclosing function across a handler.
 pub const INST_EXIT_JOIN: u64 = 155;
 // A Pulse/Source session park operation (`Pulse::pause`, `Pulse::read`,
-// `Source::read`). Extra words: 16-word `SessionOpSpec` payload; optional
-// operand 0 is the `inout` buffer pointer when `has_buffer` is 1.
+// `Source::read`). The park payload ends with a counted stack map.
+// Operand 0 is the `inout` buffer pointer when `has_buffer` is 1.
 pub const INST_SESSION_PARK: u64 = 156;
 // A mark of the native thread split around an arm of `Pulse::scope`: its
 // operands are the mark, or 0 for none, and the scope it brackets.
@@ -1240,6 +1256,27 @@ const FORK_MARK_NONE: u64 = 0;
 const FORK_MARK_BEGIN: u64 = 1;
 const FORK_MARK_MID: u64 = 2;
 const FORK_MARK_END: u64 = 3;
+
+// The top byte of a stack slot identifies the inlined frame. The
+// remaining bits hold its one-based local number from the balance check.
+const FRAME_SLOT_BITS: u32 = 24;
+
+// The declaration behind one active generic call, including the closure
+// and handler graphs that use its type parameters. Re-entering the same
+// function through a callback can bind those parameters differently.
+pub struct InlineTemplate {
+    fi: u64,
+    graphs: ChunkSeq[u64],
+    words: ChunkSeq[u64],
+    insts: ChunkSeq[InstRow],
+    handler_indices: ChunkSeq[u64],
+    handler_rows: ChunkSeq[HandlerRow],
+}
+
+pub copy struct SessionFrame {
+    fi: u64,
+    site: u64,
+}
 
 pub copy struct SessionOpSpec {
     op_sym: u32,
@@ -3702,6 +3739,13 @@ impl Gen {
         let scalar_inout = pass == PASS_INOUT
             && param_pass == PASS_INOUT
             && self.inline_scalar_loan(in h, at, param_def);
+        // A fallible ISA helper expands in its caller. The region owns
+        // the tiled storage on both exits. Loan the one-word handle just
+        // as a direct call does, without copying or freeing its columns.
+        let tiled_inout = pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.inline_whole_local(in h, at)
+            && self.ctx.world.k.region_tiled(in self.ctx.types, param_def);
         let slice_inout = pass == PASS_INOUT
             && param_pass == PASS_INOUT
             && self.body_is_slice(param_def);
@@ -3724,6 +3768,7 @@ impl Gen {
         let slice_in = pass == PASS_IN && param_pass == PASS_IN && self.body_is_slice(param_def);
         scalar_in
             || scalar_inout
+            || tiled_inout
             || slice_inout
             || sequence_inout
             || product_inout
@@ -4073,7 +4118,8 @@ impl Gen {
             effects,
         );
         if count == 0
-            || (!inline_function_param(in self.program, inout self.ctx, self.ops, f)
+            || (!self.session_active
+                && !inline_function_param(in self.program, inout self.ctx, self.ops, f)
                 && !handler_inline)
         {
             return self.body_inline_call(
@@ -4106,18 +4152,44 @@ impl Gen {
         let mut saved = self.take_words();
         let mut originals = ChunkSeq::new[InstRow]();
         let mark = self.instantiated.len();
+        let mut handler_indices = self.take_words();
+        let mut handler_rows = ChunkSeq::new[HandlerRow]();
         for g in 0..graphs.len() {
-            let graph = self.program.function(
-                (
-                    match (graphs).try_get(g) {
-                        Option::Some(val) => val,
-                        Option::None => 0
+            let id = u64_at(in graphs, g);
+            let graph = self.program.function(id);
+            // Handler arguments are stored as names outside the graph's
+            // type words. Keep the original rows for the next instance.
+            for j in 0..self.handlers.fn_n.try_get(id).unwrap_or(0) {
+                let at = add(u64_at(in self.handlers.fn_a, id), j);
+                if let Option::Some(row) = self.handlers.rows.try_get(at) {
+                    if row.nargs == 1 && row.arg != 0 {
+                        let ty = vars.get(row.arg);
+                        if ty != NONE32 {
+                            let node = self.ctx.types.node(ty);
+                            let mut concrete = row;
+                            concrete.arg = if node.kind == TyKind::Named && node.n == 0 {
+                                node.name
+                            } else {
+                                0
+                            };
+                            handler_indices.push(at);
+                            handler_rows.push(row);
+                            self.handlers.rows.try_set(at, concrete);
+                        }
                     }
-                )
-            );
+                }
+            }
             self.body_substitute_graph(graph, in vars, inout saved, inout originals);
             self.instantiated.push(((graph.ha) +% 1));
         }
+        self.inline_templates.push(InlineTemplate {
+            fi,
+            graphs,
+            words: saved,
+            insts: originals,
+            handler_indices,
+            handler_rows,
+        });
         let ok = self.body_inline_call(
             in h,
             i,
@@ -4128,48 +4200,127 @@ impl Gen {
             inout extra,
         );
         self.instantiated.truncate(mark);
-        for k in 0..saved.len() / 2 {
-            let off = k *% 2;
-            let _ = self.program.ops.try_set(
-                (
-                    match (saved).try_get(off) {
-                        Option::Some(val) => val,
-                        Option::None => 0
+        let Option::Some(saved) = self.inline_templates.pop() else {
+            return false;
+        };
+        let mut template = saved;
+        self.restore_inline(inout template, false);
+        self.recycle_words(sink template.handler_indices);
+        self.recycle_words(sink template.words);
+        ok
+    }
+
+    // While planning a nested call, trade the caller's concrete rows for
+    // the declaration. Trade them back even if that call is declined.
+    // Walk from the top so three nested uses restore in lexical order.
+    fn swap_inline_template(
+        inout self.{handlers.rows, inline_templates, program},
+        fi: u64,
+    ) -> bool {
+        let mut inner = ChunkSeq::new[InlineTemplate]();
+        let mut found = false;
+        while let Option::Some(saved) = self.inline_templates.pop() {
+            let mut frame = saved;
+            if frame.fi == fi {
+                self.restore_inline(inout frame, true);
+                self.inline_templates.push(sink frame);
+                found = true;
+                break;
+            }
+            inner.push(sink frame);
+        }
+        while let Option::Some(frame) = inner.pop() {
+            self.inline_templates.push(sink frame);
+        }
+        found
+    }
+
+    fn restore_inline(
+        inout self.{handlers.rows, program},
+        inout frame.{graphs, handler_indices, handler_rows, insts, words}: InlineTemplate,
+        keep_current: bool,
+    ) {
+        for j in 0..frame.handler_rows.len() {
+            let at = u64_at(in frame.handler_indices, j);
+            if let Option::Some(original) = frame.handler_rows.try_get(j) {
+                if keep_current {
+                    if let Option::Some(row) = self.handlers.rows.try_get(at) {
+                        let _ = frame.handler_rows.try_set(j, row);
                     }
-                ),
-                (
-                    match (saved).try_get(((off) +% 1)) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                ),
-            );
+                }
+                let _ = self.handlers.rows.try_set(at, original);
+            }
+        }
+        for k in 0..frame.words.len() / INLINE_TYPE_WORDS {
+            let off = k *% INLINE_TYPE_WORDS;
+            let at = u64_at(in frame.words, off);
+            let original = u64_at(in frame.words, inc(off));
+            if keep_current {
+                let _ = frame.words.try_set(inc(off), self.program.op(at));
+            }
+            let _ = self.program.ops.try_set(at, original);
         }
         let mut index: u64 = 0;
-        for g in 0..graphs.len() {
-            let graph = self.program.function(
-                (
-                    match (graphs).try_get(g) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            );
+        for g in 0..frame.graphs.len() {
+            let graph = self.program.function(u64_at(in frame.graphs, g));
             for bi in 0..graph.bc {
                 let block = self.program.block(((graph.b0) +% (bi)));
                 for j in 0..block.ic {
-                    match originals.try_get(index) {
-                        Option::Some(original) => {
-                            let _ = self.program.insts.try_set(((block.i0) +% (j)), original);
-                        },
-                        Option::None => {},
+                    let at = add(block.i0, j);
+                    if let Option::Some(original) = frame.insts.try_get(index) {
+                        if keep_current {
+                            let _ = frame.insts.try_set(index, self.program.inst(at));
+                        }
+                        let _ = self.program.insts.try_set(at, original);
                     }
                     index = ((index) +% 1);
                 }
             }
         }
-        self.recycle_words(sink saved);
-        ok
+    }
+
+    // Infer a type occurring only in a named effect of a callback. Two
+    // instances of the same capability need explicit type arguments.
+    fn callback_argument(in self, in h: Header, in ch: Header, i: InstRow, name: u32) -> u32 {
+        let mut inferred = NONE32;
+        for k in 0..ch.pty.len() {
+            let formal = self.ctx.types.node(n32(u64_at(in ch.pty, k)));
+            if formal.kind != TyKind::Fn || formal.r2 == NONE32 {
+                continue;
+            }
+            let arg = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+            let v = h.value_index(self.program.op(inc(arg)));
+            if v == NONE64 {
+                continue;
+            }
+            let actual = self.ctx.types.node(n32(u64_at(in h.vty, v)));
+            if actual.kind != TyKind::Fn || actual.r2 == NONE32 {
+                continue;
+            }
+            let required = self.ctx.types.row(formal.r2);
+            let supplied = self.ctx.types.row(actual.r2);
+            for p in 0..widen_u64(required.n) {
+                let head = self.ctx.types.effect_at(add(widen_u64(required.a), p));
+                if head.n != 1 {
+                    continue;
+                }
+                let var = self.ctx.types.node(self.ctx.types.effect_arg(head, 0));
+                if var.kind != TyKind::Named || var.n != 0 || var.name != name {
+                    continue;
+                }
+                for q in 0..widen_u64(supplied.n) {
+                    let other = self.ctx.types.effect_at(add(widen_u64(supplied.a), q));
+                    if other.name == head.name && other.n == 1 && other.label == head.label {
+                        let ty = self.ctx.types.effect_arg(other, 0);
+                        if inferred != NONE32 && inferred != ty {
+                            return NONE32;
+                        }
+                        inferred = ty;
+                    }
+                }
+            }
+        }
+        inferred
     }
 
     // Both inlining and direct failure dispatch use the concrete types at
@@ -4231,16 +4382,24 @@ impl Gen {
                 return false;
             }
         }
-        for name in names.as_slice() {
+        // Type variables mentioned only in a callback's effects, or only in
+        // `Fail[T]`, have no position in the result or ordinary arguments.
+        // Use the explicit type argument list from this site when inference
+        // leaves a hole.
+        let after = add(add(i.a, CALL_ARGS), n *% CALL_ARG_WORDS);
+        let explicit = self.program.op(after);
+        for k in 0..count {
+            let name = names.try_get(k).unwrap_or(NONE32);
             if vars.get(name) == NONE32 {
-                // A sole parameter can occur only in Fail[T]. No value
-                // mentions it, but its written argument is unambiguous.
-                let types = add(add(i.a, CALL_ARGS), n *% CALL_ARG_WORDS);
-                if count != 1 || self.program.op(types) != 1 {
+                let arg = if k < explicit && explicit <= count {
+                    n32(self.program.op(add(inc(after), k)))
+                } else {
+                    self.callback_argument(in h, in ch, i, name)
+                };
+                if arg == NONE32 {
                     return false;
                 }
-                let ty = n32(self.program.op(inc(types)));
-                vars.set(name, default_type(inout self.ctx.types, ty));
+                vars.set(name, default_type(inout self.ctx.types, arg));
             }
         }
         self.inline_types = names;
@@ -4257,6 +4416,10 @@ impl Gen {
         inout originals: ChunkSeq[InstRow],
     ) {
         self.body_substitute_words(f.ha, f.hn, in vars, inout saved);
+        // A drop in the trailer names the type it releases. It must
+        // agree with the substituted local or field even inside a
+        // handler, and the next use may instantiate a different type.
+        self.body_substitute_words(f.ta, f.tn, in vars, inout saved);
         for bi in 0..f.bc {
             let block = self.program.block(add(f.b0, bi));
             for j in 0..block.ic {
@@ -4362,7 +4525,10 @@ impl Gen {
             syms,
             effects,
         );
-        let fn_inline = inline_function_param(in self.program, inout self.ctx, self.ops, f);
+        // Session helpers use the same caller-owned result storage
+        // and drop slots as an inlined higher-order function.
+        let fn_inline = self.session_active
+            || inline_function_param(in self.program, inout self.ctx, self.ops, f);
         // A callee expanded for its `Fail` beside `Isa[..]` takes the
         // caller's storage as one expanded for its handled effects does.
         let row_inline = handler_inline
@@ -4374,7 +4540,8 @@ impl Gen {
             if (!handler_inline && !fn_inline)
                 || (self.body_lane(result_def) != LANE_PRODUCT
                     && !self.body_is_sequence(result_def)
-                    && !self.body_is_box(result_def))
+                    && !self.body_is_box(result_def)
+                    && !self.is_atomic_box(result_def))
                 || self.body_is_slice(result_def)
                 || (
                     if stage2_heap_mark() == 0 {
@@ -4569,7 +4736,11 @@ impl Gen {
                 extra.push(local | CAPTURE_MOVED | wrapping_shl_u64(size, MOVED_SIZE_SHIFT));
                 continue;
             }
+            let copy_product = !tag
+                && self.body_lane(local_ty) == LANE_PRODUCT
+                && self.body_inline_type(local_ty);
             if !tag
+                && !copy_product
                 && !self.body_scalar_type(local_ty)
                 && !(self.body_borrowed_capture(
                     self.program.function(fi),
@@ -4591,6 +4762,14 @@ impl Gen {
                     return false;
                 }
                 extra.push(local | CAPTURE_LENT);
+            } else if copy_product {
+                // The low word is the local index. A nonzero upper word
+                // is the number of bytes to copy into the enclosing frame.
+                let size = self.body_product_size(local_ty);
+                if size >= (CAPTURE_LENT >> LENT_LOCAL_SHIFT) {
+                    return false;
+                }
+                extra.push(local | (size << LENT_LOCAL_SHIFT));
             } else {
                 extra.push(local);
             }
@@ -4602,9 +4781,10 @@ impl Gen {
     // operands, the call's arguments. False (the walk's) for any other
     // shape: every capture is a scalar word or a borrowed aggregate
     // (`body_borrowed_capture`), every parameter and the result is inline
-    // (`body_inline_type`), the parameters are taken `in`, and the closure's graph
-    // holds no closure, handler or `Try`. Its calls are the request's nested
-    // sites after this one.
+    // (`body_inline_type`). A nested handler has its own graph. The walk
+    // counts its sites in the closure's call order and `body_nested`
+    // plans it under the literal's lexical handlers. A `Try` can still
+    // leave the closure through an exit this call has no slot for.
     fn body_closure_call(
         inout self,
         in h: Header,
@@ -4621,21 +4801,35 @@ impl Gen {
         }
         let f = self.program.function(fi);
         let ch = self.body_header(f);
-        let n = (
-            match self.program.ops.try_get(((i.a) +% 1)) {
-                Option::Some(val) => val,
-                Option::None => 0
-            }
-        );
-        if !ch.plain || n > ch.params.len() || !self.body_inline_type(ch.result) {
-            let result = default_type(inout self.ctx.types, ch.result);
-            if type_needs_drop(inout self.ctx, result) || contains_box(inout self.ctx, result) {
-                self.why = why_at(why_of(WHY_OWNED_RESULT, 0), widen_u64(i.s0));
-            }
+        let n = self.program.op(inc(i.a));
+        if !ch.plain || n > ch.params.len() {
             return false;
+        }
+        // A result that owns memory moves out of the graph into the caller's
+        // storage, as an inline call's does (`body_inline_call`).
+        let owned = !self.body_inline_type(ch.result);
+        if owned {
+            let result = default_type(inout self.ctx.types, ch.result);
+            if (self.body_lane(result) != LANE_PRODUCT
+                && !self.body_is_sequence(result)
+                && !self.body_is_box(result))
+                || self.body_is_slice(result)
+                || contains_function(inout self.ctx.types, in self.ctx.world, result)
+            {
+                if self.body_owns_memory(result) {
+                    self.why = why_at(why_of(WHY_OWNED_RESULT, 0), widen_u64(i.s0));
+                }
+                return false;
+            }
         }
         let captured = ch.params.len() -% n;
         for k in 0..ch.params.len() {
+            // A result that owns memory could be a captured value leaving
+            // while the caller's frame still frees it.
+            if owned && k < captured && self.body_owns_memory(n32(u64_at(in ch.pty, k))) {
+                self.why = why_at(why_of(WHY_OWNED_RESULT, 0), widen_u64(i.s0));
+                return false;
+            }
             // A capture may be a function value, its tag (#6716).
             let param_def = default_type(
                 inout self.ctx.types,
@@ -4673,7 +4867,7 @@ impl Gen {
             if !tag
                 && !(
                     if k < captured {
-                        self.body_scalar_type(ty)
+                        self.body_inline_type(ty)
                             || self.body_borrowed_capture(
                                 f,
                                 (
@@ -4755,6 +4949,16 @@ impl Gen {
             if !self.body_operand(in h, ((at) +% 1), inout ops) {
                 return false;
             }
+        }
+        // The caller may reserve storage for an aggregate result: prefix the
+        // call index with its size, as `body_inline_call` does.
+        if owned && self.body_lane(ch.result) == LANE_PRODUCT {
+            let size = self.body_product_size(ch.result);
+            if size == 0 || size % WORD_BYTES != 0 {
+                return false;
+            }
+            extra.push(NONE64);
+            extra.push(size);
         }
         extra.push(call);
         builtin_calls.push(call | INLINE_CALL_SLOT);
@@ -5815,6 +6019,11 @@ impl Gen {
             in self.fn_env,
             self.site_inst,
         );
+        // The arms join as one register, so a result that needs the caller's
+        // storage stays refused.
+        if !self.body_inline_type(i.ty) {
+            return false;
+        }
         extra.push(targets.len());
         extra.push(self.body_lane(i.ty));
         let base = self.handle_base;
@@ -5962,6 +6171,70 @@ impl Gen {
         NONE64
     }
 
+    // Serialize the type names, never the owned data. A zero slot
+    // explicitly marks an incomplete map. The entry count is bounded
+    // even when the source has more owners than the ring can display.
+    fn body_park_map(
+        inout self.{ctx.names, ctx.types, ctx.world, fi, program, session_callers, site_inst, text},
+        inout extra: ChunkSeq[u64],
+    ) {
+        let start = extra.len();
+        extra.push(0);
+        let mut partial = false;
+        let mut count: u64 = 0;
+        let frames = self.session_callers.len();
+        for depth in 0..inc(frames) {
+            let frame = self.session_callers
+                .try_get(depth)
+                .unwrap_or(SessionFrame { fi: self.fi, site: self.site_inst });
+            let Option::Some(owners) = linear_owners_at(
+                in self.program,
+                in self.ctx.names,
+                in self.ctx.types,
+                in self.ctx.world,
+                self.program.function(frame.fi),
+                frame.site,
+            ) else {
+                partial = true;
+                continue;
+            };
+            for k in 0..owners.len() {
+                if count == MAX_OBS {
+                    partial = true;
+                    break;
+                }
+                let Option::Some(owner) = owners.try_get(k) else {
+                    continue;
+                };
+                let slot = inc(widen_u64(owner.slot));
+                let id = wrapping_shl_u64(depth, FRAME_SLOT_BITS) | slot;
+                if slot >= wrapping_shl_u64(1, FRAME_SLOT_BITS)
+                    || id >= wrapping_shl_u64(1, STACK_SLOT_BITS)
+                {
+                    partial = true;
+                    continue;
+                }
+                let sym = self.ctx.types.node(owner.ty).name;
+                let short = short_name(inout self.ctx.names, sym);
+                self.text.clear();
+                self.ctx.names.write_owner_name(short, inout self.text);
+                if self.text.len() > STACK_LABEL_BYTES || self.text.is_empty() {
+                    partial = true;
+                }
+                extra.push(id);
+                for j in 0..STACK_LABEL_WORDS {
+                    extra.push(stack_label_word(in self.text.as_slice(), j));
+                }
+                count = inc(count);
+            }
+        }
+        if partial {
+            extra.push(0);
+        }
+        let words = extra.len() -% inc(start);
+        let _ = extra.try_set(start, words);
+    }
+
     fn body_session_park(
         inout self,
         in h: Header,
@@ -6026,6 +6299,7 @@ impl Gen {
         extra.push(sop.cancel_code);
         extra.push(buf_local);
         extra.push(buf_is_scalar);
+        self.body_park_map(inout extra);
         true
     }
 
@@ -6521,6 +6795,13 @@ impl Gen {
         let op_lane = self.body_lane(op_ty);
         if op_lane == 0 {
             return false;
+        }
+        if self.ctx.names.spells(n32(self.program.op(i.a)), in BLACK_BOX.as_bytes()) {
+            kind = INST_BLACK_BOX;
+            let ty = default_type(inout self.ctx.types, op_ty);
+            let words = vector_words(in self.ctx.types, in self.ctx.names, self.ctx.world.k, ty);
+            extra.push(widen_u64(words) *% WORD_BYTES);
+            return self.body_lane(i.ty) == op_lane;
         }
         if planned != NONE64 && op_lane == LANE_I64 {
             kind = INST_PLANNED;
@@ -10012,7 +10293,7 @@ impl Gen {
 
     // The mark that the call of `name` is, or `FORK_MARK_NONE`.
     fn fork_mark_of(in self, name: u32) -> u64 {
-        if name == self.ops.fork_begin {
+        if name == self.ops.fork_begin || name == self.ops.fork_local {
             FORK_MARK_BEGIN
         } else if name == self.ops.fork_mid {
             FORK_MARK_MID
@@ -10036,14 +10317,8 @@ impl Gen {
         inout extra: ChunkSeq[u64],
     ) -> bool {
         if i.op == Op::Call {
-            let mark = self.fork_mark_of(wrapping_u32(
-                (
-                    match self.program.ops.try_get(i.a) {
-                        Option::Some(val) => val,
-                        Option::None => 0
-                    }
-                )
-            ));
+            let name = n32(self.program.op(i.a));
+            let mark = self.fork_mark_of(name);
             if mark != FORK_MARK_NONE {
                 // A session schedules its own fibers.
                 ops.push(
@@ -10054,6 +10329,10 @@ impl Gen {
                     }
                 );
                 ops.push(i.s0);
+                // Optional flag on begin. Only the second arm is portable.
+                if name == self.ops.fork_local {
+                    ops.push(1);
+                }
                 append_inst_header(INST_FORK_MARK, 0, 0, source_location(i.s0, i.s1), inout o);
                 append_operands(in ops, inout o);
                 // Emitted with no callee word, as a builtin is.
@@ -11475,7 +11754,11 @@ impl Gen {
             } else {
                 self.inline_callee(wrapping_u32(self.program.ops.try_get(i.a).unwrap_or(0)))
             };
-            if !self.body_inline_instance(
+            let reenter = self.body_instantiated(inc(self.program.function(callee).ha));
+            if reenter && !self.swap_inline_template(callee) {
+                return false;
+            }
+            let planned = self.body_inline_instance(
                 in h,
                 i,
                 call,
@@ -11483,7 +11766,11 @@ impl Gen {
                 inout builtin_calls,
                 inout ops,
                 inout extra,
-            ) {
+            );
+            if reenter && !self.swap_inline_template(callee) {
+                return false;
+            }
+            if !planned {
                 return false;
             }
         } else if i.op == Op::Indirect
@@ -11969,6 +12256,7 @@ impl Gen {
         // just as a sequence operation can read and return a view.
         if kind != INST_DATA
             && kind != INST_PINNED_DATA
+            && kind != INST_BLACK_BOX
             && kind != INST_BOX_NEW
             && kind != INST_REGION_RUNTIME
             && kind != INST_DYN_BOX_NEW
@@ -12778,7 +13066,9 @@ impl Gen {
             return false;
         }
         if chunk && n == 1 && self.ctx.names.spells(label, in FINISH_LABEL.as_bytes()) {
-            extra.push(SEQ_FINISH_EMPTY);
+            if !self.body_finish_plan(receiver, inout extra) {
+                return false;
+            }
             return self.body_raise(
                 in h,
                 ops_s.runtime_error,
@@ -13641,6 +13931,18 @@ impl Gen {
             text.extend(in ")".as_bytes());
         }
         self.ctx.names.spells(label, in text.as_slice())
+    }
+
+    // A finish of an owned element type carries the same destructor tree as clear.
+    fn body_finish_plan(inout self, receiver: u32, inout extra: ChunkSeq[u64]) -> bool {
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        if self.is_box(elem) || self.body_owns_memory(elem) {
+            extra.push(SEQ_FINISH_DROP);
+            self.body_seq_elements(receiver, inout extra)
+        } else {
+            extra.push(SEQ_FINISH_EMPTY);
+            true
+        }
     }
 
     // `byte_seq_op`'s fixed-width read or write (#2653): `SEQ_WIDE` or
@@ -17479,20 +17781,28 @@ impl Gen {
                     || self.ctx.names.spells(pool.label, in TRY_EXTEND_WITHIN_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
-                } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes()) {
-                    uses = uses | RUNTIME_FREES;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
-                } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
+                } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes())
+                    || self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
                     || self.ctx.names.spells(pool.label, in CLEAR_LABEL.as_bytes())
                     || pool.label == self.ops.seq_try_set
                 {
+                    let finish = self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes());
+                    if finish {
+                        uses = uses | RUNTIME_FREES;
+                    }
                     let value = self.body_value(in h, self.program.op(inc(add(i.a, CALL_ARGS))));
                     if value != NONE64 {
                         let seq = default_type(inout self.ctx.types, n32(u64_at(in h.vty, value)));
                         if self.body_seq_type(seq) || self.body_slice_type(seq) {
                             let elem = self.ctx.types.arg(seq, 0);
-                            if type_needs_drop(inout self.ctx, elem) {
+                            if finish {
+                                let elem = default_type(inout self.ctx.types, elem);
+                                if self.is_box(elem) || self.body_owns_memory(elem) {
+                                    uses = uses | RUNTIME_DROP_RANGE;
+                                }
+                            } else if type_needs_drop(inout self.ctx, elem) {
                                 uses = uses | RUNTIME_DROP_RANGE;
                             }
                         }
@@ -20684,12 +20994,7 @@ fn fail_capability_row(in types: Types, ops: Ops, effects: u32) -> bool {
 // compiles its sequential loop, expanded in the caller like a function of a
 // row variable that takes a function value (#7144).
 fn worker_loop_name(in names: Names, sym: u32) -> bool {
-    if !names.has_prefix(sym, in PARALLEL_FOR.as_bytes()) {
-        return false;
-    }
-    let size = names.size(sym);
-    let at = PARALLEL_FOR_LEN;
-    size == at || names.byte(sym, at) == INSTANCE_OPEN || names.byte(sym, at) == INSTANCE_MARK
+    names.is_instance(sym, in PARALLEL_FOR)
 }
 
 // Whether `f` takes function values and calls itself, so that no caller can
@@ -20768,10 +21073,7 @@ fn names_instance_of(in names: Names, sym: u32, base: u32) -> bool {
     names.byte(sym, at) == INSTANCE_OPEN || names.byte(sym, at) == INSTANCE_MARK
 }
 
-// Whether function `f` is `native::inline_function_param`'s: a function with
-// an effect row of foreign effects, `Fail` instances and verified capabilities
-// only (or an empty one)
-// that takes a function value and does not return one
+// Match the call walk for a function that takes a function value
 // (#5717), or that returns a closure (#6716). A generic one is read at an instance (every type substituted, no
 // bounds), as the walk inlines it. One that takes a function value may have a
 // row variable, as the workers prelude's `parallel_for` does (#7144).
@@ -20809,6 +21111,18 @@ fn inline_function_param(
     // expanded body does under the caller's handlers.
     if row.tail != 0 && !takes_function {
         return false;
+    }
+    if row.tail != 0 && row.n != 0 {
+        let syms = syms_new(inout ctx.names, in ctx.world);
+        if handled_row(
+            in ctx.types,
+            in ctx.names,
+            in ctx.world,
+            syms,
+            ctx.types.node(effects).r2,
+        ) {
+            return returns_function || !contains_function(inout ctx.types, in ctx.world, result);
+        }
     }
     for k in 0..widen_u64(row.n) {
         let eff = ctx.types.effect_at(add(widen_u64(row.a), k));

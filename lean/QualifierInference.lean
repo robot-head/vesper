@@ -73,25 +73,238 @@ def evalCandidate {w : Nat} (s : ScalarState w) (c : Candidate) : Prop :=
   | .flagSet => s.flags c.left = true
   | .flagClear => s.flags c.left = false
 
-/-- Circuit instantiation of a variable-relation/flag candidate over AIG wires. -/
+/-- Wires for the low `width` bits of a natural number, least significant
+first. The input `offWire` is a known false literal of the current graph. -/
+def constantBits (offWire : Nat) : Nat → Nat → List Nat
+  | _, 0 => []
+  | k, n + 1 =>
+    (if k % 2 = 0 then offWire else negate offWire) :: constantBits offWire (k / 2) n
+
+theorem constant_bits {g : AIG} {offWire : Nat} (valid : ValidLit g offWire)
+    (env : Nat → Bool) (off : evalLit g env offWire = false) (k width : Nat) :
+    (constantBits offWire k width).length = width ∧
+    ValidWord g (constantBits offWire k width) ∧
+    (evalWord g env (constantBits offWire k width)).toNat = k % 2 ^ width := by
+  induction width generalizing k with
+  | zero => exact ⟨rfl, by simp [ValidWord, constantBits], by simp [constantBits, evalWord, Nat.mod_one]⟩
+  | succ n ih =>
+    obtain ⟨len, ok, value⟩ := ih (k / 2)
+    simp only [constantBits, List.length_cons, len, evalWord, BitVec.toNat_concat,
+      value, Nat.pow_succ', Nat.mod_mul (a := 2) (b := 2 ^ n)]
+    refine ⟨trivial, ?_, ?_⟩
+    · intro l hl
+      rcases List.mem_cons.mp hl with rfl | member
+      · split <;> first | exact valid | exact negate_valid valid
+      · exact ok l member
+    · split
+      · rw [off]
+        simp only [Bool.toNat_false]
+        omega
+      · rw [negate_eval, off]
+        simp only [Bool.not_false, Bool.toNat_true]
+        omega
+
+/-- Comparisons shared by variable and constant qualifiers. -/
+inductive WordTest where
+  | lt | le | ge | eq | ne
+
+def WordTest.holds : WordTest → Nat → Nat → Prop
+  | .lt, x, y => x < y
+  | .le, x, y => x ≤ y
+  | .ge, x, y => y ≤ x
+  | .eq, x, y => x = y
+  | .ne, x, y => x ≠ y
+
+def invert (r : AIG × Nat) : AIG × Nat := (r.1, negate r.2)
+
+def compareWords (op : WordTest) (g : AIG) (xs ys : List Nat) : AIG × Nat :=
+  match op with
+  | .lt => unsignedLessWord g xs ys
+  | .le => invert (unsignedLessWord g ys xs)
+  | .ge => invert (unsignedLessWord g xs ys)
+  | .eq => equalWord g xs ys
+  | .ne => invert (equalWord g xs ys)
+
+def Realizes (g : AIG) (env : Nat → Bool) (out : AIG × Nat) (goal : Prop) : Prop :=
+  Extends g out.1 ∧ WellFormed out.1 ∧ ValidLit out.1 out.2 ∧
+    (evalLit out.1 env out.2 = true ↔ goal)
+
+theorem Realizes.invert {g : AIG} {env : Nat → Bool} {out : AIG × Nat} {goal : Prop}
+    (ok : Realizes g env out goal) : Realizes g env (invert out) (¬ goal) := by
+  refine ⟨ok.1, ok.2.1, negate_valid ok.2.2.1, ?_⟩
+  change evalLit out.1 env (negate out.2) = true ↔ ¬goal
+  rw [negate_eval, ← ok.2.2.2]
+  cases evalLit out.1 env out.2 <;> decide
+
+theorem comparisons {g : AIG} (wf : WellFormed g) (input : 1 ≤ g.inputs)
+    {xs ys : List Nat} (lengths : xs.length = ys.length)
+    (left : ValidWord g xs) (right : ValidWord g ys) (env : Nat → Bool) (op : WordTest) :
+    Realizes g env (compareWords op g xs ys)
+      (op.holds (evalWord g env xs).toNat (evalWord g env ys).toNat) := by
+  have first : WellFormed (falsityGate g).1 :=
+    andGate_wf wf (by simp [ValidLit, mkLit]; omega) (by simp [ValidLit, mkLit]; omega)
+  have ext : Extends g (falsityGate g).1 := andGate_extends _ _ _
+  have valid : ValidLit (falsityGate g).1 (falsityGate g).2 := andGate_valid _ _ _
+  have less {a b : List Nat} (len : a.length = b.length)
+      (ha : ValidWord g a) (hb : ValidWord g b) :
+      Realizes g env (unsignedLessWord g a b) ((evalWord g env a).toNat < (evalWord g env b).toNat) := by
+    have built := unsignedLessAux_spec first valid len (ha.mono ext) (hb.mono ext)
+    refine ⟨ext.trans built.1, built.2.1, built.2.2.1, ?_⟩
+    rw [unsignedLess_eval wf input len ha hb]
+    simp only [decide_eq_true_eq, BitVec.lt_def, BitVec.toNat_cast]
+  have equal : Realizes g env (equalWord g xs ys)
+      ((evalWord g env xs).toNat = (evalWord g env ys).toNat) := by
+    have built := anyDiff_spec first valid lengths (left.mono ext) (right.mono ext)
+    refine ⟨ext.trans built.1, built.2.1, negate_valid built.2.2.1, ?_⟩
+    rw [equal_eval wf input lengths left right, decide_eq_true_eq]
+    exact ⟨fun h => by simpa using congrArg BitVec.toNat h,
+      fun h => BitVec.eq_of_toNat_eq (by simpa using h)⟩
+  cases op with
+  | lt => exact less lengths left right
+  | le => simpa only [compareWords, WordTest.holds, Nat.not_lt] using (less lengths.symm right left).invert
+  | ge => simpa only [compareWords, WordTest.holds, Nat.not_lt] using (less lengths left right).invert
+  | eq => exact equal
+  | ne => exact equal.invert
+
+def compareConstant (op : WordTest) (g : AIG) (xs : List Nat) (k : Nat) : AIG × Nat :=
+  let (next, offWire) := falsityGate g
+  compareWords op next xs (constantBits offWire k xs.length)
+
+theorem constant_comparison {g : AIG} (wf : WellFormed g) (input : 1 ≤ g.inputs)
+    {xs : List Nat} (left : ValidWord g xs) (env : Nat → Bool) (k : Nat) (op : WordTest) :
+    Realizes g env (compareConstant op g xs k)
+      (op.holds (evalWord g env xs).toNat (k % 2 ^ xs.length)) := by
+  have first : WellFormed (falsityGate g).1 :=
+    andGate_wf wf (by simp [ValidLit, mkLit]; omega) (by simp [ValidLit, mkLit]; omega)
+  have ext : Extends g (falsityGate g).1 := andGate_extends _ _ _
+  have valid : ValidLit (falsityGate g).1 (falsityGate g).2 := andGate_valid _ _ _
+  obtain ⟨len, word, value⟩ := constant_bits valid env (falsity_eval wf input env) k xs.length
+  have ok := comparisons first (ext.inputs_eq.symm ▸ input) len.symm (left.mono ext) word env op
+  rw [evalWord_extends ext wf env left, value] at ok
+  exact ⟨ext.trans ok.1, ok.2⟩
+
+/-- Circuit instantiation of all nine qualifier shapes for unsigned words and flags. -/
 def instantiateCircuit (g : AIG) (wordWires : Nat → List Nat) (flagWires : Nat → Nat)
     (c : Candidate) : Option (AIG × Nat) :=
+  let x := wordWires c.left
+  let y := wordWires c.right
+  some (match c.shape with
+    | .leConst => compareConstant .le g x c.right
+    | .geConst => compareConstant .ge g x c.right
+    | .eqConst => compareConstant .eq g x c.right
+    | .leVar => compareWords .le g x y
+    | .ltVar => compareWords .lt g x y
+    | .eqVar => compareWords .eq g x y
+    | .neVar => compareWords .ne g x y
+    | .flagSet => (g, flagWires c.left)
+    | .flagClear => (g, negate (flagWires c.left)))
+
+/-- Only the wires touched by the qualifier need values of the right sort.
+A variable index may denote a word in one context and a flag in another. -/
+def RepresentsWord {w : Nat} (g : AIG) (env : Nat → Bool) (bits : List Nat)
+    (value : BitVec w) : Prop :=
+  bits.length = w ∧ ValidWord g bits ∧ (evalWord g env bits).toNat = value.toNat
+
+def Inputs {w : Nat} (g : AIG) (env : Nat → Bool) (words : Nat → List Nat)
+    (flags : Nat → Nat) (s : ScalarState w) (c : Candidate) : Prop :=
+  let word := fun i => RepresentsWord g env (words i) (s.words i)
   match c.shape with
-  | .leVar =>
-    let (g1, lt) := unsignedLessWord g (wordWires c.right) (wordWires c.left)
-    some (g1, negate lt)
-  | .ltVar =>
-    some (unsignedLessWord g (wordWires c.left) (wordWires c.right))
-  | .eqVar =>
-    some (equalWord g (wordWires c.left) (wordWires c.right))
-  | .neVar =>
-    let (g1, eq) := equalWord g (wordWires c.left) (wordWires c.right)
-    some (g1, negate eq)
-  | .flagSet =>
-    some (g, flagWires c.left)
-  | .flagClear =>
-    some (g, negate (flagWires c.left))
-  | .leConst | .geConst | .eqConst => none
+  | .flagSet | .flagClear => ValidLit g (flags c.left) ∧ evalLit g env (flags c.left) = s.flags c.left
+  | .leConst | .geConst | .eqConst => word c.left
+  | .leVar | .ltVar | .eqVar | .neVar => word c.left ∧ word c.right
+
+theorem instantiate_all {w : Nat} {g : AIG} (wf : WellFormed g) (input : 1 ≤ g.inputs)
+    (words : Nat → List Nat) (flags : Nat → Nat) (env : Nat → Bool) (s : ScalarState w)
+    (c : Candidate) (assigned : Inputs g env words flags s c) :
+    ∃ out, instantiateCircuit g words flags c = some out ∧
+      Realizes g env out (evalCandidate s c) := by
+  have constant (op : WordTest) (i k : Nat)
+      (hx : RepresentsWord g env (words i) (s.words i)) :
+      Realizes g env (compareConstant op g (words i) k)
+        (op.holds (s.words i).toNat (BitVec.ofNat w k).toNat) := by
+    have ok := constant_comparison wf input hx.2.1 env k op
+    rwa [hx.2.2, hx.1, ← BitVec.toNat_ofNat] at ok
+  have pair (op : WordTest) (i j : Nat)
+      (both : RepresentsWord g env (words i) (s.words i) ∧
+              RepresentsWord g env (words j) (s.words j)) :
+      Realizes g env (compareWords op g (words i) (words j))
+        (op.holds (s.words i).toNat (s.words j).toNat) := by
+    have ok := comparisons wf input (both.1.1.trans both.2.1.symm) both.1.2.1 both.2.2.1 env op
+    rwa [both.1.2.2, both.2.2.2] at ok
+  have eqBits (a b : BitVec w) : (a.toNat = b.toNat) = (a = b) :=
+    propext ⟨BitVec.eq_of_toNat_eq, congrArg BitVec.toNat⟩
+  obtain ⟨shape, i, j⟩ := c
+  refine ⟨_, rfl, ?_⟩
+  cases shape with
+  | leConst => exact constant .le i j assigned
+  | geConst => exact constant .ge i j assigned
+  | eqConst => simpa only [evalCandidate, WordTest.holds, eqBits] using constant .eq i j assigned
+  | leVar => exact pair .le i j assigned
+  | ltVar => exact pair .lt i j assigned
+  | eqVar => simpa only [evalCandidate, WordTest.holds, eqBits] using pair .eq i j assigned
+  | neVar => simpa only [evalCandidate, WordTest.holds, ne_eq, eqBits] using pair .ne i j assigned
+  | flagSet => exact ⟨Extends.refl g, wf, assigned.1, by simp only [evalCandidate, assigned.2]⟩
+  | flagClear =>
+    refine ⟨Extends.refl g, wf, negate_valid assigned.1, ?_⟩
+    change evalLit g env (negate (flags i)) = true ↔ s.flags i = false
+    simp only [negate_eval, assigned.2, Bool.not_eq_true']
+
+theorem Inputs.extend {w : Nat} {g g' : AIG} (ext : Extends g g') (wf : WellFormed g)
+    {env : Nat → Bool} {words : Nat → List Nat} {flags : Nat → Nat}
+    {s : ScalarState w} {c : Candidate} (ok : Inputs g env words flags s c) :
+    Inputs g' env words flags s c := by
+  have word (i : Nat) (h : RepresentsWord g env (words i) (s.words i)) :
+      RepresentsWord g' env (words i) (s.words i) :=
+    ⟨h.1, h.2.1.mono ext, by rw [evalWord_extends ext wf env h.2.1]; exact h.2.2⟩
+  obtain ⟨shape, i, j⟩ := c
+  cases shape with
+  | leConst | geConst | eqConst => exact word i ok
+  | leVar | ltVar | eqVar | neVar => exact ⟨word i ok.1, word j ok.2⟩
+  | flagSet | flagClear =>
+    exact ⟨ok.1.mono ext, (evalLit_extends ext wf env ok.1).trans ok.2⟩
+
+def instantiateFamily (words : Nat → List Nat) (flags : Nat → Nat) :
+    List Candidate → AIG → Option (AIG × List Nat)
+  | [], g => some (g, [])
+  | c :: cs, g => do
+    let (next, l) ← instantiateCircuit g words flags c
+    let (out, rest) ← instantiateFamily words flags cs next
+    return (out, l :: rest)
+
+/-- Building later qualifiers preserves the meaning of every earlier
+wire. Repeated candidates keep their positions. -/
+theorem family {w : Nat} {g : AIG} (wf : WellFormed g) (input : 1 ≤ g.inputs)
+    (words : Nat → List Nat) (flags : Nat → Nat) (env : Nat → Bool) (s : ScalarState w)
+    (cs : List Candidate) (assigned : ∀ c ∈ cs, Inputs g env words flags s c) :
+    ∃ out ls, instantiateFamily words flags cs g = some (out, ls) ∧
+      Extends g out ∧ WellFormed out ∧ ValidWord out ls ∧ ls.length = cs.length ∧
+      (∀ (i : Nat) (c : Candidate), cs[i]? = some c →
+        ∃ l, ls[i]? = some l ∧ (evalLit out env l = true ↔ evalCandidate s c)) ∧
+      (ls.all (evalLit out env) = true ↔ ∀ c ∈ cs, evalCandidate s c) := by
+  induction cs generalizing g with
+  | nil => exact ⟨g, [], rfl, Extends.refl _, wf, by simp [ValidWord], rfl, by simp, by simp⟩
+  | cons c cs ih =>
+    obtain ⟨⟨mid, l⟩, head, ext, formed, valid, answer⟩ :=
+      instantiate_all wf input words flags env s c (assigned c (List.mem_cons_self ..))
+    obtain ⟨out, rest, built, more, well, wires, len, exactAt, exactAll⟩ :=
+      ih formed (ext.inputs_eq.symm ▸ input)
+        (fun d hd => (assigned d (List.mem_cons_of_mem _ hd)).extend ext wf)
+    have unchanged : evalLit out env l = true ↔ evalCandidate s c := by
+      rw [evalLit_extends more formed env valid]
+      exact answer
+    refine ⟨out, l :: rest, ?_, ext.trans more, well, ?_, by simp [len], ?_, ?_⟩
+    · simp [instantiateFamily, head, built]
+    · intro m member
+      rcases List.mem_cons.mp member with rfl | tail
+      · exact valid.mono more
+      · exact wires m tail
+    · intro i d hit
+      cases i with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at hit
+        exact ⟨l, rfl, hit ▸ unchanged⟩
+      | succ i => exact exactAt i d hit
+    · simp only [List.all_cons, Bool.and_eq_true, unchanged, exactAll, List.forall_mem_cons]
 
 theorem instantiateCircuit_ltVar_sound {w : Nat} {g : AIG} (hwf : WellFormed g) (hin : 1 ≤ g.inputs)
     (wordWires : Nat → List Nat) (flagWires : Nat → Nat) (i j : Nat)
@@ -102,20 +315,16 @@ theorem instantiateCircuit_ltVar_sound {w : Nat} {g : AIG} (hwf : WellFormed g) 
     (hsj : (evalWord g env (wordWires j)).cast hwj = s.words j) :
     ∀ g' l, instantiateCircuit g wordWires flagWires ⟨.ltVar, i, j⟩ = some (g', l) →
       (evalLit g' env l = true ↔ evalCandidate s ⟨.ltVar, i, j⟩) := by
+  have wi : RepresentsWord g env (wordWires i) (s.words i) :=
+    ⟨hwi, hvi, by simpa using congrArg BitVec.toNat hsi⟩
+  have wj : RepresentsWord g env (wordWires j) (s.words j) :=
+    ⟨hwj, hvj, by simpa using congrArg BitVec.toNat hsj⟩
+  obtain ⟨out, result, ok⟩ :=
+    instantiate_all hwf hin wordWires flagWires env s ⟨.ltVar, i, j⟩ ⟨wi, wj⟩
   intro g' l hinst
-  have hinst' : unsignedLessWord g (wordWires i) (wordWires j) = (g', l) := by
-    simpa only [instantiateCircuit, Option.some.injEq] using hinst
-  have hlen : (wordWires i).length = (wordWires j).length := hwi.trans hwj.symm
-  have hev := unsignedLess_eval hwf hin hlen hvi hvj env
-  rw [hinst'] at hev
-  simp only at hev
-  rw [hev]
-  simp only [decide_eq_true_eq, BitVec.lt_def, BitVec.toNat_cast, evalCandidate]
-  have h1 : (evalWord g env (wordWires i)).toNat = (s.words i).toNat := by
-    have := congrArg BitVec.toNat hsi; simpa [BitVec.toNat_cast] using this
-  have h2 : (evalWord g env (wordWires j)).toNat = (s.words j).toNat := by
-    have := congrArg BitVec.toNat hsj; simpa [BitVec.toNat_cast] using this
-  rw [h1, h2]
+  have eq : out = (g', l) := Option.some.inj (result.symm.trans hinst)
+  subst out
+  exact ok.2.2.2
 
 /-! ### 2. Bounded Houdini Alive-Vector Inference Engine (`refine.ves:541-721`) -/
 
@@ -243,7 +452,7 @@ theorem retirePass_changed_decreases {Q : Type} (oracle : Q → Verdict) (qs : L
         exact ih bs hch
       · simp only [↓reduceIte] at hch ⊢
         cases ha : admits (oracle q)
-        · simp only [ha, Bool.false_eq_true, ↓reduceIte, aliveCount]
+        · simp only [Bool.false_eq_true, ↓reduceIte, aliveCount]
           omega
         · simp only [ha, ↓reduceIte] at hch ⊢
           simp only [aliveCount]
@@ -289,7 +498,7 @@ theorem retirePass_valid {S Q : Type} (L : Loop S Q) (phase : Option (List Q))
     (qs : List Q) (bs : List Bool) :
     ∀ q ∈ aliveCandidates qs (retirePass oracle qs bs).1, Valid L phase q := by
   induction qs generalizing bs with
-  | nil => simp [retirePass, aliveCandidates]
+  | nil => simp [aliveCandidates]
   | cons q qs ih =>
     cases bs with
     | nil => simp [retirePass, aliveCandidates]
@@ -497,22 +706,22 @@ theorem runRounds_sound {S Q : Type} (L : Loop S Q)
     intro st hinv hconv
     unfold runRounds at hconv ⊢
     by_cases hinf : st.status ≠ .inferring
-    · rw [if_pos hinf] at hconv ⊢
+    · rw [ite_eq_left hinf] at hconv ⊢
       intro q hq
       exact ⟨hinv.entry q hq, hinv.stable (hinv.conv hconv) q hq⟩
-    · rw [if_neg hinf] at hconv ⊢
+    · rw [ite_eq_right hinf] at hconv ⊢
       by_cases hch : st.changed = false
       · have hnc : (!st.changed) = true := by simp [hch]
-        rw [if_pos hnc] at hconv ⊢
+        rw [ite_eq_left hnc] at hconv ⊢
         intro q hq
         exact ⟨hinv.entry q hq, hinv.stable hch q hq⟩
       · have hnc : ¬ ((!st.changed) = true) := by
           cases h : st.changed <;> simp_all
-        rw [if_neg hnc] at hconv ⊢
+        rw [ite_eq_right hnc] at hconv ⊢
         by_cases hlim : st.rounds ≥ limits.maxRounds
-        · rw [if_pos hlim] at hconv
+        · rw [ite_eq_left hlim] at hconv
           simp at hconv
-        · rw [if_neg hlim] at hconv ⊢
+        · rw [ite_eq_right hlim] at hconv ⊢
           let current := aliveCandidates qs st.alive
           let pass := retirePass (oracle (some current)) qs st.alive
           apply ih _ _ hconv

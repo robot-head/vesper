@@ -1470,7 +1470,9 @@ const CALLED_PREFIX: Str = "$called";
 // The call `id` of a closure literal, as in `(|x| x)(1)`, is
 // `{ let callee = |x| x; callee(1) }`: the callee is evaluated first either
 // way, and the call of a local is what the native build compiles. Any other
-// call is `id` itself.
+// call is `id` itself. The call `id` is left a unit: a pass that reads the
+// whole pool, such as the `sugar` policy audit, must not see a call that
+// nothing types.
 fn bind_called_closure(inout lc.{ir, names}: LowerCtx, id: u64) -> u64 {
     let call = lc.ir.ex(id);
     let callee = lc.ir.ex(call.a);
@@ -1506,6 +1508,10 @@ fn bind_called_closure(inout lc.{ir, names}: LowerCtx, id: u64) -> u64 {
     statement.push(pattern);
     statement.push(call.a);
     let statements = push_xs(inout lc, in statement.as_slice());
+    let _ = lc.ir.exs.try_set(
+        id,
+        Ex { kind: X_TUPLE, s0: call.s0, s1: call.s1, a: 0, b: 0, c: 0, n: 0, m: 0, x: 0 },
+    );
     let block = lc.ir.exs.len();
     lc.ir.exs.push(Ex {
         kind: X_BLOCK,
@@ -1674,17 +1680,17 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
                 Option::Some(st) => {
                     let is_let: u64 = if st.kind == 1 { 1 } else { 0 };
                     let pat = if st.kind == 1 {
+                        let first = lc.ir.pts.len();
                         let p0 = lower_pat(inout lc, in ast, mod_idx, st.pat);
                         if st.mutable {
-                            match lc.ir.pts.try_get(p0) {
-                                Option::Some(pv) => {
-                                    if pv.kind == Pat::Bind {
-                                        let mut pm = pv;
-                                        pm.b = PT_MUTABLE;
-                                        let _m = lc.ir.pts.try_set(p0, pm);
+                            // A destructuring let binds each name with the
+                            // same mutability. Only binding rows use b as a flag.
+                            for id in first..lc.ir.pts.len() {
+                                if let Option::Some(p) = lc.ir.pts.try_get_mut(id) {
+                                    if p.kind == Pat::Bind {
+                                        p.b = PT_MUTABLE;
                                     }
-                                },
-                                Option::None => {},
+                                }
                             }
                         }
                         if st.ty != ast_none() {
@@ -2154,9 +2160,11 @@ fn lower_expr(inout lc: LowerCtx, in ast: SurfAst, mod_idx: u64, expr_id: u32) -
             } else {
                 inst_ty(inout lc, pty, mod_idx, pm.start)
             };
+            let pass = lowered_pass(in lc.types, pm.pass, pty);
             lc.ir.pms.push(Pm {
                 name: pname,
-                pass: lowered_pass(in lc.types, pm.pass, pty),
+                pass,
+                lent_inout: pass != pm.pass,
                 proj_start: 0,
                 proj_count: 0,
                 ty: pty,
@@ -2689,6 +2697,7 @@ pub fn prepare_ir(
                         lc.ir.pms.push(Pm {
                             name: pm.name,
                             pass: pm.pass,
+                            lent_inout: pm.lent_inout,
                             proj_start: 0,
                             proj_count: 0,
                             ty: pm.ty,
@@ -2828,6 +2837,7 @@ pub fn lower_functions(
                     lc.ir.pms.push(Pm {
                         name: pm.name,
                         pass: pm.pass,
+                        lent_inout: pm.lent_inout,
                         proj_start: start,
                         proj_count: count,
                         ty,

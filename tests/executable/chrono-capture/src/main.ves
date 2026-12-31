@@ -14,11 +14,15 @@ use @vesper/chrono-capture::{
     capture_command,
     default_config,
     probe,
+    probe_exec_stop,
 };
+use @vesper/chrono-capture::evidence::{begin_core_recording, poll_recording, stop_recording};
 use @vesper/chrono-perf::{
     CaptureResult,
     CaptureStart,
+    CoreCaptureError,
     PerfSetup,
+    finish_child_exec,
     perf_attach,
     perf_drain,
     perf_drain_child,
@@ -28,7 +32,11 @@ use @vesper/chrono-perf::{
     perf_release,
     perf_setup,
     perf_snapshot,
+    trace_anchor,
+    watch_child_exec,
 };
+use self::evidence::sealed_trace_check;
+use self::shards::concurrent_shards;
 use self::sys::capture_test::{
     DIRECTORY_MODE,
     FILE_MODE,
@@ -60,6 +68,9 @@ const PERF_RECORD_AUX: u64 = 11;
 const PERF_RECORD_OTHER: u64 = 9;
 const TRUNCATED: u64 = 1;
 const OTHER_AUX_FLAG: u64 = 2;
+const PERF_RECORD_LOST_SAMPLES: u64 = 13;
+const PARTIAL: u64 = 4;
+const COLLISION: u64 = 8;
 const SIZE_SHIFT: u32 = 48;
 const HEADER_BYTES: u64 = 8;
 const AUX_FLAGS_AT: u64 = 24;
@@ -117,31 +128,34 @@ struct Run {
     pub made: ChunkSeq[ChunkSeq[u8]],
 }
 
-fn row(inout run: Run, in name: Str, in value: Slice[u8]) {
+fn start_row(inout run.{report}: Run, in name: Str) {
     write_str(inout run.report, in name);
     write_str(inout run.report, in ": ");
+}
+
+fn row(inout run.{report}: Run, in name: Str, in value: Slice[u8]) {
+    start_row(inout run, in name);
     write_bytes(inout run.report, in value);
     write_str(inout run.report, in "\n");
 }
 
-fn row_text(inout run: Run, in name: Str, in value: Str) {
-    let bytes = text_of(in value);
-    row(inout run, in name, in bytes.as_slice());
+fn row_text(inout run.{report}: Run, in name: Str, in value: Str) {
+    row(inout run, in name, in value.as_bytes());
 }
 
-fn row_bool(inout run: Run, in name: Str, value: bool) {
-    let mut bytes = ChunkSeq::new[u8]();
-    write_bool(inout bytes, value);
-    row(inout run, in name, in bytes.as_slice());
+fn row_bool(inout run.{report}: Run, in name: Str, value: bool) {
+    start_row(inout run, in name);
+    write_bool(inout run.report, value);
+    write_str(inout run.report, in "\n");
 }
 
-fn row_i64(inout run: Run, in name: Str, value: i64) {
-    let mut bytes = ChunkSeq::new[u8]();
-    write_i64(inout bytes, value);
-    row(inout run, in name, in bytes.as_slice());
+fn row_i64(inout run.{report}: Run, in name: Str, value: i64) {
+    start_row(inout run, in name);
+    write_i64(inout run.report, value);
+    write_str(inout run.report, in "\n");
 }
 
-fn make_dir(inout run: Run, in path: Slice[u8]) eff [Ffi[CaptureTest]] {
+fn make_dir(inout run.{made}: Run, in path: Slice[u8]) eff [Ffi[CaptureTest]] {
     match c_str(in path) {
         Option::Some(name) => {
             let _ = mkdir(in name, DIRECTORY_MODE);
@@ -151,11 +165,12 @@ fn make_dir(inout run: Run, in path: Slice[u8]) eff [Ffi[CaptureTest]] {
     run.made.push(copy_of(in path));
 }
 
-fn write_file(inout run: Run, in path: Slice[u8], in data: Slice[u8]) eff [Ffi[CaptureTest]] {
+fn write_file(inout run.{made}: Run, in path: Slice[u8], in data: Slice[u8])
+    eff [Ffi[CaptureTest]] {
     match c_str(in path) {
         Option::Some(name) => {
             let (fd, _) = int_outcome(open(in name, O_WRITE_CREATE_TRUNCATE, FILE_MODE));
-            if data.len() != 0 {
+            if !data.is_empty() {
                 let _ = pwrite(fd, in data, 0);
             }
             let _ = close(fd);
@@ -165,7 +180,7 @@ fn write_file(inout run: Run, in path: Slice[u8], in data: Slice[u8]) eff [Ffi[C
     run.made.push(copy_of(in path));
 }
 
-fn write_text(inout run: Run, in path: Slice[u8], in data: Str) eff [Ffi[CaptureTest]] {
+fn write_text(inout run.{made}: Run, in path: Slice[u8], in data: Str) eff [Ffi[CaptureTest]] {
     let bytes = text_of(in data);
     write_file(inout run, in path, in bytes.as_slice());
 }
@@ -247,41 +262,38 @@ fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
 }
 
 fn byte_at(in s: Slice[u8], at: u64) -> u8 {
-    match s.try_get(at) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
+    s.try_get(at).unwrap_or(0)
 }
 
-fn probe_row(inout run: Run, in name: Str, in root: Slice[u8]) eff [Ffi[chrono_perf_sys]] {
-    let mut v = ChunkSeq::new[u8]();
+fn probe_row(inout run.{report}: Run, in name: Str, in root: Slice[u8]) eff [Ffi[chrono_perf_sys]] {
+    start_row(inout run, in name);
     match probe(in root) {
         Result::Ok(found) => {
-            write_str(inout v, in "found ");
-            write_str(inout v, in pmu_name(found.pmu));
-            write_str(inout v, in " type=");
-            write_u64(inout v, widen_u64(found.event_type));
-            write_str(inout v, in " config=");
-            write_u64(inout v, found.config);
-            write_str(inout v, in " dir=");
-            write_bytes(inout v, in found.dir[root.len()..found.dir.len()]);
+            write_str(inout run.report, in "found ");
+            write_str(inout run.report, in pmu_name(found.pmu));
+            write_str(inout run.report, in " type=");
+            write_u64(inout run.report, widen_u64(found.event_type));
+            write_str(inout run.report, in " config=");
+            write_u64(inout run.report, found.config);
+            write_str(inout run.report, in " dir=");
+            write_bytes(inout run.report, in found.dir[root.len()..found.dir.len()]);
         },
-        Result::Err(e) => write_error(inout v, in e, in root),
+        Result::Err(e) => write_error(inout run.report, in e, in root),
     }
-    row(inout run, in name, in v.as_slice());
+    write_str(inout run.report, in "\n");
 }
 
 // A capture of `/bin/true` under `root`; a capture that succeeds answers only
 // that it did.
-fn capture_row(inout run: Run, in name: Str, in root: Slice[u8], config: CaptureConfig)
+fn capture_row(inout run.{report}: Run, in name: Str, in root: Slice[u8], config: CaptureConfig)
     eff [Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let args = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut v = ChunkSeq::new[u8]();
+    start_row(inout run, in name);
     match capture_command(in root, in TRUE_PROGRAM, in args.as_slice(), config) {
-        Result::Ok(_) => write_str(inout v, in "captured"),
-        Result::Err(e) => write_error(inout v, in e, in root),
+        Result::Ok(_) => write_str(inout run.report, in "captured"),
+        Result::Err(e) => write_error(inout run.report, in e, in root),
     }
-    row(inout run, in name, in v.as_slice());
+    write_str(inout run.report, in "\n");
 }
 
 fn sized(data_pages: u64, aux_pages: u64) -> CaptureConfig {
@@ -329,7 +341,7 @@ fn numbered(in device: Str, in what: Str, i: u64) -> ChunkSeq[u8] {
     r
 }
 
-fn probe_numbered(inout run: Run, in device: Str, in what: Str, i: u64, in root: Slice[u8])
+fn probe_numbered(inout run.{report}: Run, in device: Str, in what: Str, i: u64, in root: Slice[u8])
     eff [Ffi[chrono_perf_sys]] {
     let name = numbered(in device, in what, i);
     write_str(inout run.report, in "# ");
@@ -450,15 +462,15 @@ fn byte_cases(inout run: Run, in base: Slice[u8]) eff [Ffi[CaptureTest], Ffi[chr
     split.resize(ATTRIBUTE_PADDING, 32);
     write_str(inout split, in "8");
     write_file(inout run, in kind.as_slice(), in split.as_slice());
-    let mut v = ChunkSeq::new[u8]();
+    start_row(inout run, in "digits around padding");
     match probe(in root.as_slice()) {
-        Result::Ok(_) => write_str(inout v, in "found"),
+        Result::Ok(_) => write_str(inout run.report, in "found"),
         Result::Err(e) => match e {
-            CaptureError::BadSysfs(_, _) => write_str(inout v, in "bad"),
-            _ => write_str(inout v, in "other"),
+            CaptureError::BadSysfs(_, _) => write_str(inout run.report, in "bad"),
+            _ => write_str(inout run.report, in "other"),
         },
     }
-    row(inout run, in "digits around padding", in v.as_slice());
+    write_str(inout run.report, in "\n");
 }
 
 // Discovery comes before the ring sizes, and the ring sizes before the kernel.
@@ -469,13 +481,13 @@ fn capture_cases(inout run: Run, in root: Slice[u8])
     make_dir(inout run, in dir.as_slice());
     let kind = child_path(in dir.as_slice(), in "type");
     let defaults = default_config();
-    let mut v = ChunkSeq::new[u8]();
-    write_u64(inout v, defaults.data_pages);
-    write_str(inout v, in " ");
-    write_u64(inout v, defaults.aux_pages);
-    write_str(inout v, in " ");
-    write_bool(inout v, defaults.user_only);
-    row(inout run, in "default config", in v.as_slice());
+    start_row(inout run, in "default config");
+    write_u64(inout run.report, defaults.data_pages);
+    write_str(inout run.report, in " ");
+    write_u64(inout run.report, defaults.aux_pages);
+    write_str(inout run.report, in " ");
+    write_bool(inout run.report, defaults.user_only);
+    write_str(inout run.report, in "\n");
     capture_row(inout run, in "no pmu, bad rings", in root, sized(3, 1));
     write_text(inout run, in kind.as_slice(), in "bad");
     capture_row(inout run, in "bad type, bad rings", in root, sized(3, 1));
@@ -640,7 +652,7 @@ fn result_name(in result: CaptureResult) -> ChunkSeq[u8] {
 // Drain the rings of `fd` while a short-lived child runs. The row is the
 // result, the AUX bytes (their count and last four when there are many), and
 // how far each tail lags its head.
-fn drain_row(inout run: Run, in name: Str, fd: i32)
+fn drain_row(inout run.{report}: Run, in name: Str, fd: i32)
     eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let page = perf_page_size();
     let (kept, _) = int_outcome(dup(fd));
@@ -684,7 +696,8 @@ fn close_file(fd: i32) eff [Ffi[CaptureTest]] {
     let _ = close(fd);
 }
 
-fn aux_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+fn aux_cases(inout run.{report}: Run)
+    eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let page = perf_page_size();
     let aux = page *% 2;
 
@@ -718,8 +731,14 @@ fn aux_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[St
 
 // One data ring: a record header at `at`, a flags word 24 bytes on, and the
 // head `published` bytes past the tail `at`.
-fn record_case(inout run: Run, in name: Str, at: u64, header: u64, flags: u64, published: u64)
-    eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+fn record_case(
+    inout run.{report}: Run,
+    in name: Str,
+    at: u64,
+    header: u64,
+    flags: u64,
+    published: u64,
+) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let page = perf_page_size();
     let fd = ring_file(page);
     put_record_word(fd, page, at, header);
@@ -730,7 +749,8 @@ fn record_case(inout run: Run, in name: Str, at: u64, header: u64, flags: u64, p
     close_file(fd);
 }
 
-fn data_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+fn data_cases(inout run.{report}: Run)
+    eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let page = perf_page_size();
     let lost = record(PERF_RECORD_LOST, HEADER_BYTES);
     let long_lost = record(PERF_RECORD_LOST, LOST_RECORD_BYTES);
@@ -782,7 +802,7 @@ fn data_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[S
     close_file(both);
 }
 
-fn attach_row(inout run: Run, in name: Str, fd: i32, data_pages: u64, aux_pages: u64)
+fn attach_row(inout run.{report}: Run, in name: Str, fd: i32, data_pages: u64, aux_pages: u64)
     eff [Ffi[CaptureTest], Ffi[chrono_perf_sys]] {
     let mut v = {
         let started = perf_attach(widen_i64(fd), data_pages, aux_pages);
@@ -822,7 +842,8 @@ fn setup_name(in setup: PerfSetup) -> ChunkSeq[u8] {
     v
 }
 
-fn setup_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+fn setup_cases(inout run.{report}: Run)
+    eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let page = perf_page_size();
     let denied = perf_attach(DENIED_ERRNO, 1, 1);
     let denied_name = start_name(in denied);
@@ -873,7 +894,8 @@ fn setup_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[
 }
 
 // Only the named child is watched, and its status stays for its owner.
-fn child_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+fn child_cases(inout run.{report}: Run)
+    eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
     let page = perf_page_size();
     let mine = wrapping_u32(widen_i64(getpid()));
     wait_error_row(inout run, in "drain pid 0", ring_file(page), 0);
@@ -897,7 +919,7 @@ fn child_cases(inout run: Run) eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[
     }
 }
 
-fn wait_error_row(inout run: Run, in name: Str, fd: i32, pid: u32)
+fn wait_error_row(inout run.{report}: Run, in name: Str, fd: i32, pid: u32)
     eff [Ffi[CaptureTest], Ffi[chrono_perf_sys]] {
     let mut v = match perf_attach(widen_i64(fd), 1, 1) {
         CaptureStart::Ready(session) => {
@@ -916,7 +938,8 @@ fn wait_error_row(inout run: Run, in name: Str, fd: i32, pid: u32)
     row(inout run, in name, in v.as_slice());
 }
 
-fn attribute_row(inout run: Run, in name: Str, in path: Slice[u8]) eff [Ffi[chrono_perf_sys]] {
+fn attribute_row(inout run.{report}: Run, in name: Str, in path: Slice[u8])
+    eff [Ffi[chrono_perf_sys]] {
     let mut bytes = ChunkSeq::new[u8]();
     write_str(inout bytes, in "stale");
     let read = perf_read_attribute(in path, inout bytes);
@@ -926,13 +949,13 @@ fn attribute_row(inout run: Run, in name: Str, in path: Slice[u8]) eff [Ffi[chro
             fives = fives +% 1;
         }
     }
-    let mut v = ChunkSeq::new[u8]();
-    write_bool(inout v, read);
-    write_str(inout v, in " ");
-    write_u64(inout v, bytes.len());
-    write_str(inout v, in " ");
-    write_u64(inout v, fives);
-    row(inout run, in name, in v.as_slice());
+    start_row(inout run, in name);
+    write_bool(inout run.report, read);
+    write_str(inout run.report, in " ");
+    write_u64(inout run.report, bytes.len());
+    write_str(inout run.report, in " ");
+    write_u64(inout run.report, fives);
+    write_str(inout run.report, in "\n");
 }
 
 fn attribute_length(i: u64) -> u64 {
@@ -967,7 +990,88 @@ fn attribute_cases(inout run: Run, in root: Slice[u8])
     row_bool(inout run, in "open unknown pid", perf_open(0, 0, 1, NO_SUCH_PID) < 0);
 }
 
+const GATE_FAILURE: u64 = 2;
+const CONCURRENCY_FAILURE: u64 = 3;
+const NO_SUCH_CORE: u32 = 0xffff_ffff;
+
+// These loss conditions can arrive without a single new AUX byte.
+fn reports_loss(kind: u64, flags: u64, overrun: bool) -> bool
+    eff [Ffi[CaptureTest], Ffi[chrono_perf_sys]] {
+    let page = perf_page_size();
+    let fd = ring_file(page);
+    put_record_word(fd, page, 0, record(kind, AUX_RECORD_BYTES));
+    put_record_word(fd, page, AUX_FLAGS_AT, flags);
+    let published = if overrun {
+        page +% AUX_RECORD_BYTES
+    } else {
+        AUX_RECORD_BYTES
+    };
+    put_word(fd, DATA_HEAD, published);
+    let observed = match perf_setup(wrapping_u64(widen_i64(fd)), 1, 1) {
+        PerfSetup::Ready(rings) => {
+            let mut dest = ChunkSeq::new[u8]();
+            let first = perf_drain(rings, perf_snapshot(rings), inout dest.as_slice_mut());
+            let next = perf_drain(rings, perf_snapshot(rings), inout dest.as_slice_mut());
+            perf_release(rings);
+            first == Option::Some(true)
+                && next == Option::Some(false)
+                && get_word(fd, DATA_TAIL) == published
+        },
+        _ => false,
+    };
+    close_file(fd);
+    observed
+}
+
+fn refuses_core(kind: TracePmu, expected: CoreCaptureError) -> bool eff [Ffi[chrono_perf_sys]] {
+    let found = PmuProbe { pmu: kind, event_type: 0, config: 0, dir: ChunkSeq::new() };
+    match begin_core_recording(in found, NO_SUCH_CORE, 1, 1) {
+        Result::Err(err) => err == expected,
+        Result::Ok(active) => {
+            let mut capture = active;
+            let _ = poll_recording(inout capture);
+            let _ = stop_recording(sink capture);
+            false
+        },
+    }
+}
+
+fn host_checks() -> bool eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+    if !reports_loss(PERF_RECORD_AUX, PARTIAL, false)
+        || !reports_loss(PERF_RECORD_AUX, COLLISION, false)
+        || !reports_loss(PERF_RECORD_LOST_SAMPLES, 0, false)
+        || !reports_loss(PERF_RECORD_OTHER, 0, true)
+    {
+        return false;
+    }
+    let earlier = trace_anchor();
+    // A non-child must be rejected before the exec gate is armed.
+    match watch_child_exec(wrapping_u64(widen_i64(getpid()))) {
+        Result::Err(_) => (),
+        Result::Ok(gate) => {
+            let _ = finish_child_exec(sink gate, false);
+            return false;
+        }
+    }
+    match probe_exec_stop() {
+        Result::Ok(_) => (),
+        Result::Err(CaptureError::Unavailable(_)) => (),
+        Result::Err(_) => return false,
+    }
+    // Exercise the ownership path on machines without a trace PMU.
+    refuses_core(TracePmu::PtTrace, CoreCaptureError::CoreGeometry)
+        && refuses_core(TracePmu::SpeRecords, CoreCaptureError::CoreUnsupportedPmu)
+        && earlier > 0
+        && trace_anchor() > earlier
+}
+
 pub fn main() -> u64 eff [Ffi[CaptureTest], Ffi[chrono_perf_sys], Ffi[StdProcess]] {
+    if !host_checks() || !sealed_trace_check() {
+        return GATE_FAILURE;
+    }
+    if !concurrent_shards() {
+        return CONCURRENCY_FAILURE;
+    }
     let mut run = Run { report: ChunkSeq::new[u8](), made: ChunkSeq::new[ChunkSeq[u8]]() };
     let pid = widen_i64(getpid());
     let mut base = text_of(in "/tmp/vesper-chrono-capture-");

@@ -1,0 +1,178 @@
+// A variant belongs to its enum, so two enums may declare one name. In a single
+// source file every enum is the module's own, and a bare name that two of them
+// declare names neither: `E0113`, as `@vesper/check-names-packages` reports it
+// for the modules of a package.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/collections::flat_table::flat_table_new;
+use @vesper/ast::{
+    Ast,
+    EX_NAME,
+    ExprNode,
+    FnNode,
+    ItemNode,
+    PAT_CONSTRUCTOR,
+    PatNode,
+    list_at,
+    list_len,
+};
+use self::declarations::{adt_at, variant_at};
+use self::type_alias::aliases_struct;
+
+// `ItemNode.kind` of a function.
+const FN_ITEM: u8 = 2;
+// `ExprNode.kind` of a struct literal, `Name { .. }`.
+const EX_STRUCT_LITERAL: u8 = 4;
+
+// A span key holds its start above its end, shifted by this many bits.
+const SPAN_START_SHIFT: u64 = 32;
+
+// A bare use of a name that the enums `first` and `second` both declare, with
+// the file span of the use.
+pub copy struct AmbiguousVariant {
+    name: u32,
+    first: u32,
+    second: u32,
+    start: u32,
+    end: u32,
+}
+
+// A file span, from `start` up to `end`.
+copy struct Span {
+    start: u32,
+    end: u32,
+}
+
+// The spans of the functions `a` holds without listing them as items, as
+// `vesper test` leaves the `expect_error` functions it checks one at a time.
+fn unlisted_functions(in a: Ast) -> ChunkSeq[Span] {
+    let mut listed = flat_table_new[u32, u8]();
+    for i in 0..a.m_items.len() {
+        listed.insert(a.m_items.try_get(i).unwrap_or(0), 1);
+    }
+    let mut found = ChunkSeq::new[Span]();
+    for i in 0..a.items.len() {
+        let id = wrapping_u32(i);
+        if listed.contains_key(id) {
+            continue;
+        }
+        let Option::Some(item) = a.items.get(idx_from_raw[ItemNode](id)) else {
+            continue;
+        };
+        if item.kind == FN_ITEM {
+            if let Option::Some(func) = a.fns.get(idx_from_raw[FnNode](item.node)) {
+                found.push(Span { start: func.start, end: func.end });
+            }
+        }
+    }
+    found
+}
+
+fn inside(in spans: Slice[Span], at: u32) -> bool {
+    for i in 0..spans.len() {
+        if let Option::Some(span) = spans.try_get(i) {
+            if span.start <= at && at < span.end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The bare uses in `a` of a variant name that several of its enums declare,
+/// each span once. A name the module also declares as a function, constant or
+/// struct stays that item's, and so does a struct's alias where it constructs
+/// one, in a struct literal or a constructor pattern. Uses in a function `a`
+/// does not list as an item are left out.
+pub fn ambiguous_variants(in a: Ast) -> ChunkSeq[AmbiguousVariant] {
+    let mut found = ChunkSeq::new[AmbiguousVariant]();
+    // By variant name: the first enum declaring it, then the second.
+    let mut owners = flat_table_new[u32, u32]();
+    let mut others = flat_table_new[u32, u32]();
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, i);
+        if !adt.is_enum {
+            continue;
+        }
+        for v in 0..list_len(in a, adt.variants) {
+            let name = variant_at(in a, list_at(in a, adt.variants, v)).name;
+            match owners.get(name) {
+                Option::Some(owner) => {
+                    if owner != adt.name && !others.contains_key(name) {
+                        others.insert(name, adt.name);
+                    }
+                },
+                Option::None => {
+                    owners.insert(name, adt.name);
+                },
+            }
+        }
+    }
+    if others.is_empty() {
+        return found;
+    }
+    // Items of the same name come before a variant.
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, i);
+        if !adt.is_enum {
+            others.remove(adt.name);
+        }
+    }
+    for i in 0..a.fns.len() {
+        if let Option::Some(func) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(i))) {
+            others.remove(func.name);
+        }
+    }
+    for i in 0..a.constants.len() {
+        if let Option::Some(decl) = a.constants.try_get(i) {
+            others.remove(decl.name);
+        }
+    }
+    let skipped = unlisted_functions(in a);
+    let mut seen = flat_table_new[u64, u8]();
+    for i in 0..a.exprs.len() {
+        if let Option::Some(node) = a.exprs.get(idx_from_raw[ExprNode](wrapping_u32(i))) {
+            if node.kind == EX_NAME || node.kind == EX_STRUCT_LITERAL {
+                let second = others.get(node.a).unwrap_or(0);
+                let span = (widen_u64(node.start) << SPAN_START_SHIFT) | widen_u64(node.end);
+                if others.contains_key(node.a)
+                    && !seen.contains_key(span)
+                    && !inside(in skipped.as_slice(), node.start)
+                    && !(node.kind == EX_STRUCT_LITERAL && aliases_struct(in a, node.a))
+                {
+                    seen.insert(span, 1);
+                    found.push(AmbiguousVariant {
+                        name: node.a,
+                        first: owners.get(node.a).unwrap_or(0),
+                        second,
+                        start: node.start,
+                        end: node.end,
+                    });
+                }
+            }
+        }
+    }
+    for i in 0..a.pats.len() {
+        if let Option::Some(node) = a.pats.get(idx_from_raw[PatNode](wrapping_u32(i))) {
+            if node.kind == PAT_CONSTRUCTOR {
+                let second = others.get(node.a).unwrap_or(0);
+                let span = (widen_u64(node.start) << SPAN_START_SHIFT) | widen_u64(node.end);
+                if others.contains_key(node.a)
+                    && !seen.contains_key(span)
+                    && !inside(in skipped.as_slice(), node.start)
+                    && !aliases_struct(in a, node.a)
+                {
+                    seen.insert(span, 1);
+                    found.push(AmbiguousVariant {
+                        name: node.a,
+                        first: owners.get(node.a).unwrap_or(0),
+                        second,
+                        start: node.start,
+                        end: node.end,
+                    });
+                }
+            }
+        }
+    }
+    found
+}

@@ -1,5 +1,6 @@
 // Request and response traffic shares one pipe for the session. Each
 // expected event is consumed before issuing the next request.
+use @vesper-std/io::{Process};
 use @vesper-test/blackbox::{
     BlackBoxProc,
     Completion,
@@ -16,10 +17,13 @@ use @vesper-test/blackbox::{
 };
 use @vesper-test/json-samples::matches;
 use @vesper/json-doc::json::{failed, parse, root, str_is, unique_field};
-use self::capture::{DAP_BUNDLE, RAW, REPLAY};
+use self::capture::{BUNDLE, DAP_BUNDLE, HARDWARE, RAW, REPLAY};
 
 const DEADLINE_MS: u64 = 30000;
 const CAPTURE_BYTES: u64 = 1048576;
+const STALLED: Str = "stalled.vchrono";
+const ENTRY: Str = "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"entry\"}}";
+const INTERRUPTED: Str = "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"reason\":\"entry\",\"chronoInterrupted\":true}}";
 const KEY_FILE: Str = "--key-file";
 const ADAPTER: Str = "--dap";
 const INIT: Str = "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{\"adapterID\":\"lens\",\"clientName\":\"";
@@ -32,8 +36,7 @@ const REQUEST: Str = "request";
 const REQUEST_COUNT: u64 = 14;
 const REPLY_COUNT: u64 = 20;
 
-fn session(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
-    eff [Ffi[StdProcess]] {
+fn session(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool eff [Process] {
     let mut init = String::new();
     init.push_str(in INIT);
     for _ in 0..CLIENT_BYTES {
@@ -77,14 +80,27 @@ fn session(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
     requests == REQUEST_COUNT && replies == REPLY_COUNT && start == lines.len()
 }
 
-pub fn watchpoints(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdProcess]] {
+copy enum Scenario {
+    Watchpoints,
+    Provenance,
+    Instructions,
+    Interrupted,
+}
+
+fn run_session(in compiler: Str, in dir: Str, scenario: Scenario) -> bool eff [Process] {
+    let name = match scenario {
+        Scenario::Watchpoints => DAP_BUNDLE,
+        Scenario::Provenance => BUNDLE,
+        Scenario::Instructions => HARDWARE,
+        Scenario::Interrupted => STALLED,
+    };
     let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in compiler, in dir, limits) {
         Result::Ok(value) => value,
         Result::Err(_) => return false,
     };
     if add_arg(inout spec, in REPLAY) != Result::Ok(())
-        || add_arg(inout spec, in DAP_BUNDLE) != Result::Ok(())
+        || add_arg(inout spec, in name) != Result::Ok(())
         || add_arg(inout spec, in KEY_FILE) != Result::Ok(())
         || add_arg(inout spec, in RAW) != Result::Ok(())
         || add_arg(inout spec, in ADAPTER) != Result::Ok(())
@@ -96,7 +112,13 @@ pub fn watchpoints(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdProcess]] 
         Result::Ok(value) => value,
         Result::Err(_) => return false,
     };
-    if !session(inout proc) {
+    let ok = match scenario {
+        Scenario::Watchpoints => session(inout proc),
+        Scenario::Provenance => provenance(inout proc),
+        Scenario::Instructions => instructions(inout proc),
+        Scenario::Interrupted => interrupted(inout proc),
+    };
+    if !ok {
         let _ = stop(sink proc);
         return false;
     }
@@ -109,4 +131,180 @@ pub fn watchpoints(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdProcess]] 
         Completion::Exited(status) => status.exited && status.code == 0 && !output.truncated,
         _ => false,
     }
+}
+
+fn expect(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc, in sample: Str) -> bool
+    eff [Process] {
+    let bytes = match read_frame_timeout(inout proc, DEADLINE_MS) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let row = parse(in bytes.as_slice());
+    let wanted = parse(in sample.as_bytes());
+    !failed(in row)
+        && !failed(in wanted)
+        && matches(in row, root(in row), in wanted, root(in wanted), false)
+}
+
+fn exchange(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in request: Str,
+    in response: Str,
+) -> bool eff [Process] {
+    write_frame(inout proc, in request.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && expect(inout proc, in response)
+}
+
+fn begin(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc, in entry: Str) -> bool
+    eff [Process] {
+    exchange(
+        inout proc,
+        in "{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\",\"arguments\":{}}",
+        in "{\"type\":\"response\",\"request_seq\":1,\"success\":true,\"body\":{\"supportsSteppingGranularity\":true,\"supportsChronoLineage\":true,\"supportsChronoLastMutator\":true}}",
+    )
+        && exchange(
+            inout proc,
+            in "{\"seq\":2,\"type\":\"request\",\"command\":\"launch\",\"arguments\":{}}",
+            in "{\"type\":\"response\",\"request_seq\":2,\"success\":true}",
+        )
+        && expect(inout proc, in "{\"type\":\"event\",\"event\":\"initialized\"}")
+        && exchange(
+            inout proc,
+            in "{\"seq\":3,\"type\":\"request\",\"command\":\"configurationDone\",\"arguments\":{}}",
+            in "{\"type\":\"response\",\"request_seq\":3,\"success\":true}",
+        )
+        && expect(inout proc, in entry)
+}
+
+fn interrupted(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool eff [Process] {
+    begin(inout proc, in INTERRUPTED)
+        && exchange(
+            inout proc,
+            in "{\"seq\":4,\"type\":\"request\",\"command\":\"chrono/lineage\",\"arguments\":{\"obligationId\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":4,\"success\":true,\"body\":{\"total\":1,\"lastBefore\":{\"kind\":\"Mint\"}}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":5,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{}}",
+            in "{\"type\":\"response\",\"request_seq\":5,\"success\":true}",
+        )
+}
+
+fn provenance(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool eff [Process] {
+    begin(inout proc, in ENTRY)
+        && exchange(
+            inout proc,
+            in "{\"seq\":4,\"type\":\"request\",\"command\":\"chrono/lineage\",\"arguments\":{\"obligationId\":\"1\",\"start\":0,\"count\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":4,\"success\":true,\"body\":{\"obligationId\":\"1\",\"total\":2,\"lastBefore\":{\"kind\":\"UnpackDischarge\",\"lamportSeq\":\"6\"},\"hops\":[{\"kind\":\"Mint\",\"parentId\":null,\"sourceSpanId\":1}]}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":5,\"type\":\"request\",\"command\":\"chrono/lastMutator\",\"arguments\":{\"placeHash\":\"0xab\"}}",
+            in "{\"type\":\"response\",\"request_seq\":5,\"success\":true,\"body\":{\"lamportSeq\":\"5\",\"sourceSpanId\":10,\"epochId\":1,\"fiberId\":\"2\"}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":6,\"type\":\"request\",\"command\":\"chrono/lineage\",\"arguments\":{\"obligationId\":1,\"start\":1,\"count\":0}}",
+            in "{\"type\":\"response\",\"request_seq\":6,\"success\":false}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":7,\"type\":\"request\",\"command\":\"chrono/lineage\",\"arguments\":{\"obligationId\":\"18446744073709551615\"}}",
+            in "{\"type\":\"response\",\"request_seq\":7,\"success\":false}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":8,\"type\":\"request\",\"command\":\"stepBack\",\"arguments\":{\"threadId\":1,\"granularity\":\"instruction\"}}",
+            in "{\"type\":\"response\",\"request_seq\":8,\"success\":false}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":9,\"type\":\"request\",\"command\":\"stepBack\",\"arguments\":{\"threadId\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":9,\"success\":true}",
+        )
+        && expect(
+            inout proc,
+            in "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"lamportSeq\":\"7\"}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":10,\"type\":\"request\",\"command\":\"stepBack\",\"arguments\":{\"threadId\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":10,\"success\":true}",
+        )
+        && expect(
+            inout proc,
+            in "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"lamportSeq\":\"6\"}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":11,\"type\":\"request\",\"command\":\"chrono/lineage\",\"arguments\":{\"obligationId\":1,\"start\":1,\"count\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":11,\"success\":true,\"body\":{\"total\":2,\"lastBefore\":{\"kind\":\"Mint\",\"lamportSeq\":\"3\"},\"hops\":[{\"kind\":\"UnpackDischarge\",\"sourceSpanId\":2}]}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":12,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{}}",
+            in "{\"type\":\"response\",\"request_seq\":12,\"success\":true}",
+        )
+}
+
+fn instructions(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Process] {
+    begin(inout proc, in ENTRY)
+        && exchange(
+            inout proc,
+            in "{\"seq\":4,\"type\":\"request\",\"command\":\"stepBack\",\"arguments\":{\"threadId\":1,\"granularity\":\"instruction\"}}",
+            in "{\"type\":\"response\",\"request_seq\":4,\"success\":true}",
+        )
+        && expect(
+            inout proc,
+            in "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"instructionPointerReference\":\"0x1006\",\"callDepth\":0,\"tscLo\":\"10\",\"tscHi\":\"20\"}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":5,\"type\":\"request\",\"command\":\"reverseNext\",\"arguments\":{\"threadId\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":5,\"success\":true}",
+        )
+        && expect(
+            inout proc,
+            in "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"instructionPointerReference\":\"0x1001\",\"instructionIndex\":\"1\"}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":6,\"type\":\"request\",\"command\":\"stepBack\",\"arguments\":{\"threadId\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":6,\"success\":false}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":7,\"type\":\"request\",\"command\":\"stackTrace\",\"arguments\":{\"threadId\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":7,\"success\":true,\"body\":{\"stackFrames\":[{\"instructionPointerReference\":\"0x1001\"}]}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":8,\"type\":\"request\",\"command\":\"reverseStep\",\"arguments\":{\"threadId\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":8,\"success\":true}",
+        )
+        && expect(
+            inout proc,
+            in "{\"type\":\"event\",\"event\":\"stopped\",\"body\":{\"instructionPointerReference\":\"0x1000\"}}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":9,\"type\":\"request\",\"command\":\"reverseStep\",\"arguments\":{\"threadId\":1}}",
+            in "{\"type\":\"response\",\"request_seq\":9,\"success\":false}",
+        )
+        && exchange(
+            inout proc,
+            in "{\"seq\":10,\"type\":\"request\",\"command\":\"disconnect\",\"arguments\":{}}",
+            in "{\"type\":\"response\",\"request_seq\":10,\"success\":true}",
+        )
+}
+
+pub fn watchpoints(in compiler: Str, in dir: Str) -> bool eff [Process] {
+    run_session(in compiler, in dir, Scenario::Watchpoints)
+}
+
+pub fn lens_queries(in compiler: Str, in dir: Str) -> bool eff [Process] {
+    run_session(in compiler, in dir, Scenario::Provenance)
+        && run_session(in compiler, in dir, Scenario::Instructions)
+        && run_session(in compiler, in dir, Scenario::Interrupted)
 }

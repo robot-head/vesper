@@ -1,0 +1,241 @@
+"""Expose the scheduler copy to the checked unwinder extraction.
+
+Keep both control flows. A park records the address pair at each nested
+load/store. A reader observes a resolved parked handle through its extent
+and words. ParkedStack.lean interprets those writes in order and proves
+that the observations exposed to scheduler_stack are the resulting words.
+"""
+
+_CAPTURE = "packages/vesper-fiber-abi/src/capture.ves"
+_LIVE = "packages/vesper-fiber-unwind/src/live.ves"
+PARK_INPUTS = [_CAPTURE, _LIVE, ".aspect/lib/parked-stack.axl"]
+
+_EFFECT = " eff [Ffi[FiberSys]]"
+_WORD = "const WORD_BYTES: u64 = 8;"
+_RADIX = "const BYTE_RADIX: u64 = 256;"
+_SLOT = "const AT_SCHEDULER_SP: u64 = 40;"
+_CAPACITY = "pub const CAPTURE_BYTES: u64 = "
+_COPY = "write_word(buffer +% at, read_word(sp +% at));"
+_TRACE = "writes.push(WordCopy { dest: buffer +% at, src: sp +% at });"
+_SETUP = """    let buffer = read_word(ctx +% AT_CAPTURE);
+    if buffer == 0 {
+        return;
+    }
+    let sp = read_word(ctx +% AT_SCHEDULER_SP);
+    let top = read_word(ctx +% AT_CAPTURE_TOP);
+"""
+_PUBLISH = """    write_word(ctx +% AT_CAPTURE_SP, sp);
+    write_word(ctx +% AT_CAPTURE_LENGTH, """
+_LENGTH = "    let length = read_word(ctx +% AT_CAPTURE_LENGTH);\n"
+_BUFFER = "    let buffer = read_word(ctx +% AT_CAPTURE);\n"
+_LOAD = "    read_word(buffer +% offset)"
+
+_HEADER = """copy struct WordCopy { dest: u64, src: u64 }
+
+struct Capture { writes: ChunkSeq[WordCopy], sp: u64, length: u64 }
+
+fn capture_plan(buffer: u64, sp: u64, top: u64) -> Capture {
+    let mut writes = ChunkSeq::new[WordCopy]();
+"""
+_RESOLVED = """struct Fibers { sp: u64, length: u64, words: ChunkSeq[u64] }
+
+fn fiber_scheduler_extent(in fibers: Fibers, handle: u64) -> (u64, u64) { (fibers.sp, fibers.length) }
+
+fn fiber_scheduler_word(in fibers: Fibers, handle: u64, offset: u64) -> u64 { fibers.words.try_get(offset / WORD_BYTES).unwrap_or(0) }"""
+
+# The observation adapter is valid only after the real phase checks. Refuse a
+# change to the routing of the handle, the offset, or the point of capture.
+def _resolves(fibers):
+    return all([fibers.count(fragment) == 1 for fragment in [
+        _SLOT,
+        "    capture_on_park(ctx);\n    let signal = park(ctx);",
+        """pub fn fiber_scheduler_extent(in fibers: Fibers, handle: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return (0, 0);
+    }
+    captured_extent(record.ctx)
+}""",
+        """pub fn fiber_scheduler_word(in fibers: Fibers, handle: u64, offset: u64) -> u64
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return 0;
+    }
+    captured_word(record.ctx, offset)
+}""",
+    ]])
+
+def _body(source, signature):
+    parts = source.split("\n" + signature + " {\n")
+    if len(parts) != 2:
+        return ""
+    body, closed, _ = parts[1].partition("\n}\n")
+    return body if closed else ""
+
+def _capture_plan(capture):
+    body = _body(capture, "pub fn capture_on_park(ctx: u64)" + _EFFECT)
+    if not body.startswith(_SETUP) or body.count(_PUBLISH) != 1 or not body.endswith(");"):
+        return ""
+    loop, _, length = body[len(_SETUP):].partition(_PUBLISH)
+    if loop.count(_COPY) != 1 or "\n" in length:
+        return ""
+    return _HEADER + loop.replace(_COPY, _TRACE) + "    Capture { writes, sp, length: " + length[:-2] + " }\n}"
+
+# Keep the tests and the address calculation. Preserve the distinction between
+# a refused read and a successful load of a word that happens to be zero.
+def _accessors(capture):
+    extent = _body(capture, "pub fn captured_extent(ctx: u64) -> (u64, u64)" + _EFFECT)
+    word = _body(capture, "pub fn captured_word(ctx: u64, offset: u64) -> u64" + _EFFECT)
+    if not extent.startswith(_LENGTH) or not word.startswith(_BUFFER + _LENGTH):
+        return ""
+    if not word.endswith(_LOAD) or word.count("return 0;") != 1:
+        return ""
+    extent = extent[len(_LENGTH):].replace("read_word(ctx +% AT_CAPTURE)", "buffer")
+    extent = extent.replace("read_word(ctx +% AT_CAPTURE_SP)", "sp")
+    word = word[len(_BUFFER + _LENGTH):].replace("return 0;", "return Option::None;")
+    word = word.replace(_LOAD, "    Option::Some(buffer +% offset)")
+    return ("fn captured_extent(buffer: u64, sp: u64, length: u64) -> (u64, u64) {\n" + extent + "\n}\n\n" +
+            "fn captured_address(buffer: u64, length: u64, offset: u64) -> Option[u64] {\n" + word + "\n}")
+
+def _adapter(capture, live, fibers):
+    if not _resolves(fibers) or not all([s.count(_WORD) == 1 for s in [capture, live, fibers]]):
+        return ""
+    if capture.count(_SLOT) != 1 or live.count(_RADIX) != 1 or capture.count(_CAPACITY) != 1:
+        return ""
+    if not all([capture.count(fragment) == 1 for fragment in [
+        """fn read_word(address: u64) -> u64 eff [Ffi[FiberSys]] {
+    let mut word = 0u64;
+    let _ = load(inout word, address, WORD_BYTES);
+    word
+}""",
+        """fn write_word(address: u64, word: u64) eff [Ffi[FiberSys]] {
+    let _ = store(address, in word, WORD_BYTES);
+}""",
+    ]]):
+        return ""
+    capacity = _CAPACITY + capture.partition(_CAPACITY)[2].partition("\n")[0]
+    plan = _capture_plan(capture)
+    accessors = _accessors(capture)
+    empty = "fn no_bytes() -> ChunkSeq[u8]"
+    scheduler = "pub fn scheduler_stack(in fibers: Fibers, handle: u64) -> Option[Stack]"
+    init = _body(live, empty)
+    loop = _body(live, scheduler + _EFFECT)
+    if not plan or not accessors or not init or not loop:
+        return ""
+    return "\n\n".join([
+        capacity, plan, _RESOLVED,
+        empty + " {\n" + init + "\n}",
+        scheduler + " {\n" + loop + "\n}",
+        accessors,
+    ]) + "\n"
+
+_EXTENT = "    let (saved_sp, length) = fiber_stack_extent(in fibers, handle);\n"
+_LOOKUP = "    let record = record_of(in fibers, handle);\n"
+_RANGE = "record.stack_base, record.stack_len, read_word(record.ctx +% AT_SAVED_SP)"
+_ATTEMPT = "try_copy_out(saved_sp, inout buf)"
+_READ = "fiber_stack_read(in fibers, handle, inout bytes.as_slice_mut())"
+_STATUS = "copy_status(length, bytes.len(), complete)"
+_WINDOWS_READ = """    let requested = bytes.len();
+    let mut copied = 0u64;
+    let status = read_memory(get_current_process(), address, inout bytes, inout copied);
+    read_complete(status, copied, requested)"""
+
+# Check the binding and the route from the count pointer into read_complete.
+# The OS contract is still a premise. Unix bcopy returns no status.
+def _platform_copies(windows, unix, bindings):
+    copy = "pub fn try_copy_out(address: u64, inout bytes: Slice[u8]) -> bool" + _EFFECT
+    return (_body(windows, copy) == _WINDOWS_READ and
+            _body(unix, copy) == "    copy_out(address, inout bytes);\n    true" and
+            _body(unix, "pub fn copy_out(address: u64, inout bytes: Slice[u8])" + _EFFECT) ==
+            "    c_copy_out(address, inout bytes);" and
+            bindings.count("""    @link_name("bcopy")
+    fn c_copy_out(address: u64, @len_elems(count) inout bytes: *mut [u8], count: usize);""") == 1 and
+            bindings.count("""    @link_name("ReadProcessMemory")
+    fn read_memory(
+        process: u64,
+        address: u64,
+        @len_elems(count) inout bytes: *mut [u8],
+        count: usize,
+        inout read: *mut u64,
+    ) -> i32;""") == 1)
+
+# Supply the resolved record and the observed FFI outcome. Keep the phase,
+# arithmetic, length and status tests as well as the destination allocation.
+# Only after success does the reader see the bytes supplied by the FFI.
+def _fiber_copy(fibers, live, windows):
+    constants = []
+    for prefix in ["pub const OK: u64 = ", "pub const EINVAL: u64 = ", "const PHASE_PARKED: u64 = "]:
+        if fibers.count(prefix) != 1:
+            return ""
+        constants.append(prefix + fibers.partition(prefix)[2].partition("\n")[0])
+    bounds = "fn saved_extent(base: u64, size: u64, saved_sp: u64) -> (u64, u64)"
+    count = "fn read_complete(status: i32, copied: u64, requested: u64) -> bool"
+    valid = _body(fibers, bounds)
+    reported = _body(windows, count)
+    extent = _body(fibers, "pub fn fiber_stack_extent(in fibers: Fibers, handle: u64) -> (u64, u64)" + _EFFECT)
+    read = _body(fibers, "pub fn fiber_stack_read(in fibers: Fibers, handle: u64, inout buf: Slice[u8]) -> u64\n    " + _EFFECT.strip())
+    reader = _body(live, "pub fn fiber_stack(in fibers: Fibers, handle: u64) -> Option[Stack]" + _EFFECT)
+    if not valid or not reported or not extent.startswith(_LOOKUP) or extent.count(_RANGE) != 1:
+        return ""
+    if not read.startswith(_EXTENT) or read.count(_ATTEMPT) != 1 or read.count("buf.len()") != 1:
+        return ""
+    if not reader.startswith(_EXTENT) or reader.count(_READ) != 1 or reader.count("in bytes.as_slice()") != 1:
+        return ""
+    extent = extent[len(_LOOKUP):].replace("record.phase", "phase").replace(_RANGE, "base, size, saved_sp")
+    read = read[len(_EXTENT):].replace("buf.len()", "capacity").replace(_ATTEMPT, "complete")
+    reader = reader[len(_EXTENT):].replace(_READ, _STATUS).replace("in bytes.as_slice()", "in copied")
+    return "\n\n".join([
+        "\n".join(constants),
+        bounds + " {\n" + valid + "\n}",
+        "fn parked_extent(phase: u64, base: u64, size: u64, saved_sp: u64) -> (u64, u64) {\n" + extent + "\n}",
+        count + " {\n" + reported + "\n}",
+        "fn copy_status(length: u64, capacity: u64, complete: bool) -> u64 {\n" + read + "\n}",
+        "fn fiber_stack(saved_sp: u64, length: u64, complete: bool, in copied: Slice[u8]) -> Option[Stack] {\n" + reader + "\n}",
+    ]) + "\n"
+
+def parked_stack(read, abi, stack, fibers, windows, unix, bindings):
+    if ("pub " + _WORD) not in abi or _RADIX not in stack:
+        fail("The reader and scheduler use different word sizes or byte radices")
+    result = _adapter(read(_CAPTURE), read(_LIVE), fibers)
+    if not result or "read_word(" in result or "write_word(" in result:
+        fail("Unrecognized park copy, scheduler lookup, or captured-word access")
+    direct = _fiber_copy(fibers, read(_LIVE), windows)
+    if not direct or not _platform_copies(windows, unix, bindings):
+        fail("Unrecognized fiber range, copy outcome, or platform binding")
+    return result + "\n" + direct
+
+def test_parked_stack(read, fibers, windows, unix, bindings):
+    capture = read(_CAPTURE)
+    live = read(_LIVE)
+    result = _adapter(capture, live, fibers)
+    if not result or result.count(_TRACE) != 1:
+        fail("Missing park copy operation")
+    for old, new in [
+        (_COPY, _COPY + "\n        " + _COPY),
+        (_COPY, "write_word(sp +% at, read_word(buffer +% at));"),
+        (_PUBLISH, _PUBLISH.replace("SP, sp", "SP, top")),
+        (_LOAD, "    read_word(buffer)"),
+        ("store(address, in word", "store(word, in address"),
+    ]:
+        if _adapter(capture.replace(old, new), live, fibers):
+            fail("Accepted a changed scheduler copy operation " + old)
+    if _adapter(capture, live.replace(_RADIX, ""), fibers):
+        fail("Accepted a missing scheduler byte radix")
+    if _adapter(capture, live, fibers.replace("captured_word(record.ctx, offset)", "captured_word(record.ctx, 0)")):
+        fail("Accepted a changed saved-word offset")
+    # Arithmetic changes go to the prover. Do not replace them by the old formula.
+    changed = _adapter(capture.replace("length / WORD_BYTES *% WORD_BYTES", "length"), live, fibers)
+    if "Capture { writes, sp, length: length }" not in changed:
+        fail("The extraction lost the published byte count")
+    if not _platform_copies(windows, unix, bindings) or not _fiber_copy(fibers, live, windows):
+        fail("Missing the checked fiber copy")
+    if _platform_copies(windows.replace("inout copied);", "0);"), unix, bindings):
+        fail("Accepted a discarded byte count")
+    if _platform_copies(windows, unix, bindings.replace("inout read: *mut u64", "read: u64")):
+        fail("Accepted a changed Windows copy signature")
+    if _fiber_copy(fibers.replace(_ATTEMPT, "true"), live, windows):
+        fail("Accepted a missing stack copy")
+    changed = _fiber_copy(fibers, live, windows.replace("copied == requested", "copied <= requested"))
+    if "copied <= requested" not in changed:
+        fail("The extraction lost a changed copy guard")

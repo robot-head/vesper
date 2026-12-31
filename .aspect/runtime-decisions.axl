@@ -1,0 +1,178 @@
+"""Kernel-check compiler-extracted runtime resume, cancellation and exit decisions.
+
+Run: VESPER_BIN=/path/to/vesper VESPER_LEAN=/path/to/lean
+     aspect manuscript runtime-decisions
+
+The scheduler's event-kind premise and the task-state inputs remain
+caller obligations. This does not prove actual task/scope/driver identity,
+lease transitions, frame contents, or machine instructions.
+"""
+
+load("./lib/lean-audit.axl", "audit_code", "find_lean", "report_lines")
+load("./lib/process.axl", "capture", "command", "root_path", "scratch_dir")
+
+_SOURCE = "packages/vesper-pulse-native/src/runtime.ves"
+_PROOF = "packages/vesper-pulse-native/proofs/RuntimeDecisions.lean"
+
+# Bind the theorem's concrete UInt64 ABI tags to the source, including the
+# known I/O tag which the function's catch-all arm does not compare.
+_CONSTANTS = [
+    "pub const OP_YIELD: u64 = 2;",
+    "pub const OP_READ: u64 = 3;",
+    "pub const EXIT_COMPLETE: u64 = 0;",
+    "pub const EXIT_FAILED: u64 = 1;",
+    "pub const EXIT_CANCELLED: u64 = 2;",
+    "pub const EXIT_ABI_VIOLATION: u64 = 3;",
+    "pub const CANCEL_NONE: u64 = 0;",
+    "pub const CANCEL_BEFORE_START: u64 = 1;",
+    "pub const CANCEL_AFTER_YIELD: u64 = 2;",
+    "pub const CANCEL_DURING_IO: u64 = 3;",
+    "const FAULT_NONE: u64 = 0;",
+    "pub const FAULT_BEFORE_START: u64 = 1;",
+    "pub const FAULT_STARTED_TWICE: u64 = 2;",
+    "pub const FAULT_YIELD_TO_READ: u64 = 3;",
+    "pub const FAULT_IO_TO_YIELD: u64 = 4;",
+    "const EVENT_START: u64 = 0;",
+    "const EVENT_YIELD: u64 = 1;",
+    "const EVENT_IO: u64 = 2;",
+]
+_HEADS = ["fn exit_completes(", "fn takes_cancel(", "fn resume_point("]
+_CALLS = [
+    """let fiber = owner.fiber;
+    let created = fiber_word(in rt.fibers, fiber, WORD_STATE) == STATE_CREATED;
+    let op = fiber_word(in rt.fibers, fiber, WORD_OP);
+    let (reason, point) = resume_point(created, event.kind, op);
+    if reason != FAULT_NONE {
+        fault(inout rt, task, reason);
+        return;
+    }""",
+    """let cancel = takes_cancel(
+        event.cancelled,
+        owner.bound && rt.cancelled,
+        owner.cancel != CANCEL_NONE,
+    );
+    if cancel {
+        owner.cancel = point;
+        set_task(inout rt, task, owner);
+    }
+    let kind = if cancel {
+        fiber_cancel(inout rt.fibers, fiber)""",
+    """let status = fiber_word(in rt.fibers, fiber, WORD_EXIT_STATUS);""",
+    """if exit_completes(status, ended.typed_failures) {
+        keep_completion(inout rt, fiber, status, result);
+    } else if status == EXIT_FAILED {
+        record_failure(inout rt, ended.fiber_id, FAILURE_EXIT, result, false);
+    } else {
+        record_failure(inout rt, ended.fiber_id, FAILURE_ABI, status, false);
+    }""",
+]
+_MODULE = "RuntimeDecisionsExtracted"
+_THEOREMS = [
+    "resume_cases",
+    "known_io_point",
+    "fault_has_no_point",
+    "cancel_exact",
+    "cancel_never_retaken",
+    "completion_exact",
+]
+_NAMESPACE = "Vesper.RuntimeDecisions."
+_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+
+# Each source mutation has a kernel-checked concrete changed result as well
+# as rejection of the universal proof.
+_MUTATIONS = [
+    ("created_start", "if kind != EVENT_START", "if kind == EVENT_START", "resume_point true 0 2 = (1, 0)"),
+    ("duplicate_start", "if kind == EVENT_START", "if kind != EVENT_START", "resume_point false 0 3 = (0, 3)"),
+    ("yield_operation", "if op != OP_YIELD", "if op != OP_READ", "resume_point false 1 2 = (3, 0)"),
+    ("read_operation", "if op != OP_READ", "if op != OP_YIELD", "resume_point false 2 3 = (4, 0)"),
+    ("retaken_cancel", "(requested || scoped) && !taken", "requested || scoped", "takes_cancel true false true = true"),
+    ("cancelled_exit", "status == EXIT_CANCELLED ||", "status == EXIT_ABI_VIOLATION ||", "exit_completes 2 false = false"),
+    ("untyped_failure", "status == EXIT_FAILED && typed_failures", "status == EXIT_FAILED", "exit_completes 1 false = true"),
+]
+
+def _slice(source: str) -> str:
+    lines = source.splitlines()
+    pieces = []
+    for tag in _CONSTANTS:
+        if len([line for line in lines if line == tag]) != 1:
+            fail("Changed runtime ABI declaration: " + tag)
+        pieces.append(tag)
+    for call in _CALLS:
+        if len(source.split(call)) != 2:
+            fail("Changed production dispatch call: " + call)
+    for head in _HEADS:
+        declarations = source.split("\n" + head)
+        if len(declarations) != 2:
+            fail("Changed runtime decision declaration: " + head)
+        body, close, _ = declarations[1].partition("\n}\n")
+        if not close:
+            fail("Unterminated runtime decision: " + head)
+        pieces.append(head + body + "\n}")
+    return "\n\n".join(pieces) + "\n"
+
+def _extract(ctx, vesper, lean, work, source):
+    ctx.std.fs.write(work + "/RuntimeDecisions.ves", source)
+    args = ["emit", "--emit", "lean", "RuntimeDecisions.ves"]
+    emitted = capture(ctx, vesper, args, work)
+    if emitted != capture(ctx, vesper, args + ["--no-opt"], work):
+        fail("Runtime extraction changed after optimization")
+    generated = _MODULE + ".lean"
+    ctx.std.fs.write(work + "/" + generated, emitted)
+    capture(ctx, lean, ["-o", _MODULE + ".olean", generated], work)
+
+def _proof_result(ctx, lean, work):
+    return command(ctx, lean, ["RuntimeDecisions.lean"], work, {"LEAN_PATH": work}).stdout("piped").stderr("piped").spawn().wait_with_output()
+
+def _audit_report(output):
+    names = []
+    for line in report_lines(output):
+        name, found, axioms = line.partition(" depends on axioms: [")
+        if found and axioms.endswith("]") and all([a in _AXIOMS for a in axioms[:-1].split(", ")]):
+            names.append(name)
+        elif line.endswith(" does not depend on any axioms"):
+            names.append(line.removesuffix(" does not depend on any axioms"))
+        else:
+            fail("Unexpected proof output: " + line)
+    if names != ["'" + _NAMESPACE + name + "'" for name in _THEOREMS]:
+        fail("Unexpected runtime decision proof theorem inventory")
+
+def _check(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    vesper = ctx.std.env.var("VESPER_BIN") or ctx.std.process.which("vesper")
+    if not vesper:
+        fail("Set VESPER_BIN to the Vesper compiler")
+    vesper = root_path(ctx.std.env.current_dir(), vesper) if "/" in vesper else vesper
+    lean = find_lean(ctx, root)
+    source = _slice(ctx.std.fs.read_to_string(root + "/" + _SOURCE))
+    proof = ctx.std.fs.read_to_string(root + "/" + _PROOF)
+    errors = []
+    audit_code(_PROOF, proof, errors)
+    if errors:
+        fail("\n".join(errors))
+    work = scratch_dir(ctx, "vesper-runtime-decisions-")
+    ctx.std.fs.write(work + "/RuntimeDecisions.lean", proof)
+    _extract(ctx, vesper, lean, work, source)
+    result = _proof_result(ctx, lean, work)
+    if not result.status.success:
+        fail(result.stdout + result.stderr)
+    _audit_report(result.stdout)
+    ctx.std.io.stdout.write(result.stdout)
+    for name, old, new, expression in _MUTATIONS:
+        if len(source.split(old)) != 2:
+            fail("Changed mutation site: " + name)
+        _extract(ctx, vesper, lean, work, source.replace(old, new))
+        witness = "import " + _MODULE + "\nexample : Vesper." + expression + " := by decide +kernel\n"
+        ctx.std.fs.write(work + "/Witness.lean", witness)
+        capture(ctx, lean, ["Witness.lean"], work, {"LEAN_PATH": work})
+        rejected = _proof_result(ctx, lean, work)
+        if rejected.status.success or "error: unsolved goals" not in rejected.stdout:
+            fail("Mutated runtime decision did not produce the expected proof rejection: " + name)
+        ctx.std.io.stdout.write("Rejected mutation: " + name + "\n")
+    return 0
+
+runtime_decisions = task(
+    kind = "runtime-decisions",
+    group = ["manuscript"],
+    summary = "Kernel-check compiler-extracted runtime resume, cancellation and exit decisions",
+    implementation = _check,
+)

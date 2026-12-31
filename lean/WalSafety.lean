@@ -1,10 +1,12 @@
 -- WalSafety.lean (§§1.4 and 9.3)
--- End-to-end transactional WAL safety proofs for `WriteTxn` and `appendBatch`:
+-- Synchronous cleanup and publication for `WriteTxn` and `appendBatch`:
 -- * Lawful disjoint lens (`Broker.getIndexMetrics` / `Broker.setIndexMetrics`).
 -- * `appendBatch_crc_err_aborts_cleanly`: on CRC validation failure, the WAL slot
 --   is discarded, dirty buffer-pool slices are released, and the error propagates.
 -- * `appendBatch_ok_commits_and_releases`: on valid CRC without counter overflow,
---   the batch commits cleanly with all pinned slices released.
+--   the batch commits and restores the entry pin count.
+-- * `SingleSlot` models the executable, including overflow, definite flush
+--   failures, repeated calls and observations after a retry.
 --
 -- No `sorry`, no `admit`, and no custom axioms are used.
 
@@ -144,8 +146,8 @@ def validateCrc (batch : RecordBatch) : Except IoError Unit :=
     RefStorageModel × Except IoError α :=
   m st
 
-/-- §8.3 Transactional Crash Atomicity: on CRC error, allocated WAL slots are
-discarded and pinned buffer-pool slices are completely released. -/
+/-- On CRC error the outstanding slot and pin counts return to their
+entry values (§9.3). -/
 theorem appendBatch_crc_err_aborts_cleanly
     (st : RefStorageModel) (proj : BrokerIndexMetricsProj)
     (cfg : BrokerConfig) (batch : RecordBatch) (crcErr : IoError)
@@ -159,7 +161,7 @@ theorem appendBatch_crc_err_aborts_cleanly
   refine ⟨trivial, ?_, ?_⟩ <;> omega
 
 /-- On valid CRC without overflow, `appendBatch` commits, increments `flushedCount`,
-and releases all pinned slices. -/
+and restores the entry pin count. -/
 theorem appendBatch_ok_commits_and_releases
     (st : RefStorageModel) (proj : BrokerIndexMetricsProj)
     (cfg : BrokerConfig) (batch : RecordBatch)
@@ -178,7 +180,7 @@ theorem appendBatch_ok_commits_and_releases
     rfl, rfl⟩⟩
   omega
 
--- Chapter 1, examples/wal/src/lib.ves. The older Chapter 9 abstraction
+-- Chapter 1, examples/wal/src/lib.ves. The Chapter 9 abstraction
 -- above counts durable slots and assumes an infallible flush. Here active
 -- denotes an open transaction. A failed flush definitely wrote nothing.
 namespace SingleSlot
@@ -278,12 +280,222 @@ theorem append_contract (s : State) (p tag : UInt8) (fail : Bool) :
       omega
   · simp [release, recycle, h]
 
+-- A client can catch a definite failure and issue another request. The
+-- reservation is idle on entry. The observation flags need not be clear.
+structure Request where
+  payload : UInt8
+  tag : UInt8
+  failFlush : Bool
+
+def history (s : State) : List Request → State × List Outcome
+  | [] => (s, [])
+  | a :: rest =>
+    let (next, reply) := append s a.payload a.tag a.failFlush
+    let (last, replies) := history next rest
+    (last, reply :: replies)
+
+/-- Recover the published payloads from the requests and their replies,
+without consulting the final broker or the implementation of append. -/
+def published : List Request → List Outcome → List UInt64
+  | a :: rest, .ok _ :: replies => a.payload.toUInt64 :: published rest replies
+  | _ :: rest, _ :: replies => published rest replies
+  | _, _ => []
+
+-- Use the contract for each call. Unfolding append here would also unfold
+-- the checksum and the word operations before the induction step.
+attribute [local irreducible] append
+
+/-- Each successful reply accounts for one increment. The last successful
+payload determines the index, even if later requests fail. -/
+theorem history_accounting (s : State) (requests : List Request)
+    (idle : s.active = false ∧ s.pinned = false) :
+    let (t, replies) := history s requests
+    let writes := published requests replies
+    replies.length = requests.length ∧
+    (∀ slot, .ok slot ∈ replies → slot = s.config) ∧
+    t.config = s.config ∧ t.active = false ∧ t.pinned = false ∧
+    t.metrics.toNat = s.metrics.toNat + writes.length ∧
+    t.index = writes.foldl (fun _ payload => payload) s.index := by
+  induction requests generalizing s with
+  | nil => simp [history, published, idle.1, idle.2]
+  | cons a rest ih =>
+    have step := append_contract s a.payload a.tag a.failFlush
+    unfold history
+    generalize append s a.payload a.tag a.failFlush = out at step ⊢
+    obtain ⟨next, reply⟩ := out
+    obtain ⟨closed, released, _, config, _, result⟩ := step
+    have tail := ih next ⟨closed, released⟩
+    dsimp only
+    generalize history next rest = later at tail ⊢
+    obtain ⟨last, replies⟩ := later
+    obtain ⟨len, slots, cfg, active, pinned, count, index⟩ := tail
+    dsimp only
+    refine ⟨congrArg Nat.succ len, ?_, cfg.trans config, active, pinned, ?_⟩
+    · intro slot member
+      rcases List.mem_cons.mp member with first | later
+      · rw [← first] at result
+        exact result.1
+      · exact (slots slot later).trans config
+    · cases reply with
+      | badCrc | overflow | flush =>
+        exact ⟨by simpa [published, result.2.1] using count,
+          by simpa [published, result.1] using index⟩
+      | ok slot =>
+        simp only [published, List.length_cons, List.foldl_cons]
+        rw [count, index, result.2.2.2.2, result.2.2.2.1]
+        exact ⟨by omega, rfl⟩
+
+/-- A request that would publish given room in the counter. Its flush
+flag describes the outcome if the writer reaches the device. -/
+def candidate (a : Request) : Option UInt64 :=
+  if crc a.payload = a.tag ∧ a.failFlush = false then some a.payload.toUInt64 else none
+
+def room (s : State) : Nat := UInt64.size - 1 - s.metrics.toNat
+
+/-- Predict every published payload just from the requests and the initial
+count. Keep repeated payloads. A confirmed append consumes capacity even
+when it publishes the value already in the index. -/
+theorem history_capacity (s : State) (requests : List Request) :
+    published requests (history s requests).2 =
+      (requests.filterMap candidate).take (room s) := by
+  induction requests generalizing s with
+  | nil => simp [published]
+  | cons a rest ih =>
+    have step := append_contract s a.payload a.tag a.failFlush
+    rw [history]
+    generalize append s a.payload a.tag a.failFlush = out at step ⊢
+    obtain ⟨next, reply⟩ := out
+    generalize check : crc a.payload = checksum at step
+    obtain ⟨_, _, _, _, outcome, result⟩ := step
+    dsimp only
+    by_cases valid : checksum = a.tag
+    · rw [ite_eq_right (show ¬(checksum ≠ a.tag) from fun bad => bad valid)] at outcome
+      by_cases full : s.metrics = UInt64.ofNat (UInt64.size - 1)
+      · rw [ite_eq_left full] at outcome
+        subst reply
+        have same : next.metrics = s.metrics := result.2.1
+        simp [published, ih, room, same, full]
+      rw [ite_eq_right full] at outcome
+      cases fail : a.failFlush with
+      | true =>
+        rw [ite_eq_left fail] at outcome
+        subst reply
+        have same : next.metrics = s.metrics := result.2.1
+        simp [published, ih, candidate, fail, room, same]
+      | false =>
+        rw [ite_eq_right (show a.failFlush ≠ true by simp [fail])] at outcome
+        subst reply
+        have inc : next.metrics.toNat = s.metrics.toNat + 1 := result.2.2.2.2
+        have bound : s.metrics.toNat < UInt64.size := s.metrics.toNat_lt
+        have ne := mt UInt64.toNat_inj.mp full
+        rw [UInt64.toNat_ofNat_of_lt' (by decide : UInt64.size - 1 < UInt64.size)] at ne
+        have space : room s = room next + 1 := by unfold room; omega
+        simp [published, ih, candidate, check, fail, valid, space]
+    · rw [ite_eq_left valid] at outcome
+      subst reply
+      have same : next.metrics = s.metrics := result.2.1
+      simp [published, ih, candidate, check, valid, room, same]
+
+def Outcome.succeeded : Outcome → Bool
+  | .ok _ => true
+  | _ => false
+
+/-- Storage records whether a flush or recycling occurred on *any* call.
+An initially set flag stays set. Every nonempty history releases the page
+named by the original configuration, even when the last reply is an error. -/
+theorem history_observations (s : State) (requests : List Request) :
+    let (t, replies) := history s requests
+    t.flushed = (s.flushed || replies.any Outcome.succeeded) ∧
+    t.recycled = (s.recycled || replies.any (fun r => !r.succeeded)) ∧
+    (requests ≠ [] → t.releasedPage = s.config) := by
+  induction requests generalizing s with
+  | nil => simp [history]
+  | cons a rest ih =>
+    have step := append_contract s a.payload a.tag a.failFlush
+    unfold history
+    generalize append s a.payload a.tag a.failFlush = out at step ⊢
+    obtain ⟨next, reply⟩ := out
+    obtain ⟨_, _, released, config, _, result⟩ := step
+    have tail := ih next
+    dsimp only
+    generalize restEq : history next rest = later at tail ⊢
+    obtain ⟨last, replies⟩ := later
+    obtain ⟨flushed, recycled, page⟩ := tail
+    dsimp only
+    refine ⟨?_, ?_, ?_⟩
+    · rw [flushed]
+      cases reply with
+      | ok _ => simp [List.any_cons, Outcome.succeeded, result.2.1]
+      | badCrc | overflow | flush => simp [Outcome.succeeded, result.2.2.1]
+    · rw [recycled]
+      cases reply with
+      | ok _ => simp [Outcome.succeeded, result.2.2.1]
+      | badCrc | overflow | flush => simp [Outcome.succeeded, result.2.2.2.1]
+    · intro _
+      by_cases empty : rest = []
+      · rw [empty, history] at restEq
+        have pair := Prod.mk.inj restEq
+        exact (congrArg State.releasedPage pair.1).symm.trans released
+      · exact (page empty).trans config
+
+/-- The fields a reader of the broker can see, excluding storage observations. -/
+def brokerView (s : State) := (s.index, s.metrics, s.config)
+
+private theorem same_call (s t : State) (a : Request) (same : brokerView s = brokerView t) :
+    let (u, x) := append s a.payload a.tag a.failFlush
+    let (v, y) := append t a.payload a.tag a.failFlush
+    brokerView u = brokerView v ∧ x = y := by
+  simp only [brokerView, Prod.mk.injEq] at same
+  obtain ⟨idx, count, config⟩ := same
+  obtain ⟨p, tag, failure⟩ := a
+  cases failure <;> by_cases good : crc p = tag <;>
+    by_cases full : t.metrics = UInt64.ofNat (UInt64.size - 1) <;>
+    simp at full <;>
+    simp [append, commit, recycle, release, brokerView, idx, count, config, good, full]
+
+/-- Storage observations never select a later outcome. Two clients with the
+same broker and the same future inputs see identical replies and brokers. -/
+theorem same_history (s t : State) (rest : List Request) (same : brokerView s = brokerView t) :
+    let (u, xs) := history s rest
+    let (v, ys) := history t rest
+    brokerView u = brokerView v ∧ xs = ys := by
+  induction rest generalizing s t with
+  | nil => exact ⟨same, rfl⟩
+  | cons a rest ih =>
+    obtain ⟨next, reply⟩ := same_call s t a same
+    obtain ⟨last, replies⟩ := ih _ _ next
+    exact ⟨last, List.cons.injEq .. |>.mpr ⟨reply, replies⟩⟩
+
+/-- Inserting a rejected call before any retry sequence adds only its error
+to the reply stream. The released page and recycling observations can differ. -/
+theorem history_after_failure (s : State) (a : Request) (rest : List Request)
+    (failed : (append s a.payload a.tag a.failFlush).2.succeeded = false) :
+    let (u, xs) := history s (a :: rest)
+    let (v, ys) := history s rest
+    brokerView u = brokerView v ∧ xs = (append s a.payload a.tag a.failFlush).2 :: ys := by
+  have step := append_contract s a.payload a.tag a.failFlush
+  rw [history]
+  generalize append s a.payload a.tag a.failFlush = out at step failed ⊢
+  obtain ⟨next, reply⟩ := out
+  obtain ⟨_, _, _, config, _, result⟩ := step
+  have unchanged : brokerView next = brokerView s := by
+    cases reply with
+    | ok _ => contradiction
+    | badCrc | overflow | flush =>
+      simp only [brokerView, result.1, result.2.1, config]
+  obtain ⟨last, replies⟩ := same_history next s rest unchanged
+  exact ⟨last, congrArg (List.cons reply) replies⟩
+
 example : crc 1 = 7 := by decide
 end SingleSlot
 
 end Vesper.WalSafety
 
 #print axioms Vesper.WalSafety.SingleSlot.append_contract
+#print axioms Vesper.WalSafety.SingleSlot.history_accounting
+#print axioms Vesper.WalSafety.SingleSlot.history_capacity
+#print axioms Vesper.WalSafety.SingleSlot.history_observations
+#print axioms Vesper.WalSafety.SingleSlot.history_after_failure
 #print axioms Vesper.WalSafety.SingleSlot.crc_correspondence
 
 #print axioms Vesper.WalSafety.Broker.config_preserved_by_setIndexMetrics
