@@ -17,6 +17,7 @@ const BYTE_TAB: u8 = 9;
 const BYTE_SPACE: u8 = 32;
 const BYTE_AMP: u8 = 38;
 const BYTE_SLASH: u8 = 47;
+const BYTE_STAR: u8 = 42;
 const BYTE_LPAREN: u8 = 40;
 const BYTE_COMMA: u8 = 44;
 const BYTE_COLON: u8 = 58;
@@ -130,8 +131,9 @@ fn is_scalar_type_name(in word: Slice[u8]) -> bool {
         || ascii_eq(in word, in "bool")
 }
 
-// The end of the line comment or string literal at `from`, or `from` when
-// neither starts there.
+// The end of a comment or string literal at `from`, or `from` when
+// neither starts there. Nested block comments are skipped only within the
+// supplied context; an open comment consumes the rest of that context.
 fn skip_comment_or_string(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
     let first = byte_at(in bytes, from);
     if first == BYTE_SLASH && byte_at(in bytes, from +% 1) == BYTE_SLASH {
@@ -140,6 +142,27 @@ fn skip_comment_or_string(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
             i = i +% 1;
         }
         return i;
+    }
+    if first == BYTE_SLASH && (from +% 1) < limit && byte_at(in bytes, from +% 1) == BYTE_STAR {
+        let mut depth: u64 = 1;
+        let mut i = from +% 2;
+        while (i +% 1) < limit {
+            let b = byte_at(in bytes, i);
+            let next = byte_at(in bytes, i +% 1);
+            if b == BYTE_SLASH && next == BYTE_STAR {
+                depth = depth +% 1;
+                i = i +% 2;
+            } else if b == BYTE_STAR && next == BYTE_SLASH {
+                depth = depth -% 1;
+                i = i +% 2;
+                if depth == 0 {
+                    return i;
+                }
+            } else {
+                i = i +% 1;
+            }
+        }
+        return limit;
     }
     if first != BYTE_DOUBLE_QUOTE {
         return from;
@@ -278,6 +301,31 @@ pub fn foreign_syntax_help(in source: Slice[u8], start: u64, end: u64) -> Str {
         i = i +% 1;
     }
     ""
+}
+
+test {
+    fn syntax_help_near_end(in source: Str) -> Str {
+        // Negative controls include actual diagnostics near a malformed
+        // statement, not merely an empty source with no syntax.
+        let at = source.len() -% 3;
+        foreign_syntax_help(in source.as_bytes(), at, at +% 1)
+    }
+
+    fn test_foreign_syntax_help_skips_nested_block_comments() -> bool {
+        syntax_help_near_end(in "fn f() { /* &mut T */ let x = ; }") == ""
+            && syntax_help_near_end(in "fn f() { /* f::<T> /* nested */ &mut T */ let x = ; }")
+                == ""
+            && syntax_help_near_end(in "fn f() { /* unclosed &mut T") == ""
+            && syntax_help_near_end(in "fn f() { /* ::<T> */ let x = y as u64; }") == HELP_AS_CAST
+            && syntax_help_near_end(in "fn f(/* comment */ x: &mut u64) {}") == HELP_AMP_MUT
+    }
+
+    fn test_foreign_syntax_help_keeps_existing_literal_and_line_comment_guards() -> bool {
+        syntax_help_near_end(in "// &mut T\nfn f() { let x = ; }") == ""
+            && syntax_help_near_end(in "fn f() { let s = \"\\\" &mut T\"; let x = ; }") == ""
+            && syntax_help_near_end(in "fn f(x: &u64) {}") == HELP_AMP_REF
+            && syntax_help_near_end(in "fn f() { let x = id::<u64>(1); }") == HELP_ANGLE_TURBOFISH
+    }
 }
 
 struct FeatureDoc {
