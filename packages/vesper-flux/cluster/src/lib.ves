@@ -371,7 +371,7 @@ pub fn source_of_log(sink log: InputLog) -> EpochSource {
 }
 
 // The input log a source was built from, to close it.
-pub fn source_log(inout source: EpochSource) -> Option[InputLog] {
+pub fn source_log(inout source.{log}: EpochSource) -> Option[InputLog] {
     source.log.pop()
 }
 
@@ -1129,7 +1129,7 @@ fn net_send(inout net: Net, now: u64, from: u64, to: u64, sink msg: Msg) eff [Fa
 }
 
 // Remove the envelope at `index`, filling its place with the last one.
-fn net_remove(inout net: Net, index: u64) -> Option[Envelope] {
+fn net_remove(inout net.{queue}: Net, index: u64) -> Option[Envelope] {
     match net.queue.pop() {
         Option::Some(last) => {
             let mut held = last;
@@ -1146,7 +1146,7 @@ fn net_remove(inout net: Net, index: u64) -> Option[Envelope] {
 }
 
 // Every message due for `to`, in delivery order.
-fn net_receive(inout net: Net, to: u64, now: u64) -> ChunkSeq[Msg] {
+fn net_receive(inout net.{queue}: Net, to: u64, now: u64) -> ChunkSeq[Msg] {
     let mut due = ChunkSeq::new[Msg]();
     loop {
         let mut found = false;
@@ -1202,7 +1202,7 @@ fn net_next_delivery(in net: Net, to: u64) -> Option[u64] {
 }
 
 // Lose every message addressed to `to`.
-fn net_drop_to(inout net: Net, to: u64) {
+fn net_drop_to(inout net.{queue}: Net, to: u64) {
     let mut i: u64 = 0;
     while i < net.queue.len() {
         let mut lost = false;
@@ -1220,7 +1220,7 @@ fn net_drop_to(inout net: Net, to: u64) {
     }
 }
 
-fn net_clear(inout net: Net) {
+fn net_clear(inout net.{clocks, queue}: Net) {
     net.queue.clear();
     net.clocks = link_clocks();
 }
@@ -1602,7 +1602,7 @@ struct State {
 }
 
 // Take worker `w` out of its slot to run it.
-fn take_worker(inout s: State, w: u64) -> Worker eff [Fail[ClusterError]] {
+fn take_worker(inout s.{slots}: State, w: u64) -> Worker eff [Fail[ClusterError]] {
     let mut body = ChunkSeq::new[Worker]();
     match s.slots.try_get_mut(w) {
         Option::Some(slot) => swap(inout slot.body, inout body),
@@ -1614,7 +1614,7 @@ fn take_worker(inout s: State, w: u64) -> Worker eff [Fail[ClusterError]] {
     }
 }
 
-fn put_worker(inout s: State, w: u64, sink worker: Worker) {
+fn put_worker(inout s.{slots}: State, w: u64, sink worker: Worker) {
     match s.slots.try_get_mut(w) {
         Option::Some(slot) => {
             slot.body.clear();
@@ -1803,7 +1803,10 @@ fn retire_all(inout s: State) eff [Fail[ClusterError]] {
 }
 
 // Move a worker's hold to its replacement.
-fn pass_hold(inout from: Worker, inout to: Worker) {
+fn pass_hold(
+    inout from.{held, hold_at, slot, turn}: Worker,
+    inout to.{held, hold_at, slot, turn}: Worker,
+) {
     to.held = from.held;
     to.slot = from.slot;
     to.turn = from.turn;
@@ -1833,7 +1836,7 @@ fn get_object(in env: Env, in id: Slice[u8]) -> ChunkSeq[u8]
     }
 }
 
-fn remember_layout(inout s: State, in id: Slice[u8], in layout: Layout) {
+fn remember_layout(inout s.{layouts}: State, in id: Slice[u8], in layout: Layout) {
     for i in 0..s.layouts.len() {
         match s.layouts.try_get_mut(i) {
             Option::Some(c) => {
@@ -2030,7 +2033,7 @@ struct Cursor {
     rows_left: u64,
 }
 
-fn take(in bytes: Slice[u8], inout c: Cursor, width: u64) -> u64 eff [Fail[ClusterError]] {
+fn take(in bytes: Slice[u8], inout c.{at}: Cursor, width: u64) -> u64 eff [Fail[ClusterError]] {
     if width > bytes.len() || c.at > bytes.len() -% width {
         Fail::raise(ClusterError::ClusterKernel(ClErr::ClTruncated));
     }
@@ -2540,7 +2543,12 @@ fn fresh_worker(
 
 // Set the epoch an idle worker starts at. Its state arrives by migration at
 // the barrier before that epoch.
-fn activate(in s: State, inout worker: Worker, w: u64, from: u64) {
+fn activate(
+    in s: State,
+    inout worker.{generation, next_epoch, next_source}: Worker,
+    w: u64,
+    from: u64,
+) {
     match activation(in s.sched, w, from) {
         Option::Some(at) => {
             worker.next_epoch = at;
@@ -3010,8 +3018,12 @@ fn collect_between(in env: Env, inout s: State, in previous: Slice[u8], in curre
     remove_except(in env, inout s, in old.as_slice(), in keep.as_slice());
 }
 
-fn remove_except(in env: Env, inout s: State, in old: Slice[u8], in keep: Slice[u8])
-    eff [Ffi[StdFs], Fail[ClusterError]] {
+fn remove_except(
+    in env: Env,
+    inout s.{gc_bytes, gc_superseded}: State,
+    in old: Slice[u8],
+    in keep: Slice[u8],
+) eff [Ffi[StdFs], Fail[ClusterError]] {
     let mut at: u64 = 0;
     while at +% ID_BYTES <= old.len() {
         let end = at +% ID_BYTES;
@@ -3186,7 +3198,7 @@ fn any_acked_past(in entries: ChunkSeq[Entry], committed: Option[u64]) -> bool {
     false
 }
 
-fn phase_of(inout s: State) -> u64 eff [Fail[ClusterError]] {
+fn phase_of(inout s.{coord, net, slots}: State) -> u64 eff [Fail[ClusterError]] {
     if s.coord.pending == PENDING_WRITTEN {
         return PHASE_MANIFEST_WRITTEN;
     }
@@ -3267,7 +3279,8 @@ fn fault(in env: Env, inout s: State, f: Fault)
     });
 }
 
-fn clear_frontier(inout s: State, start: u64) eff [Fail[ClusterError]] {
+fn clear_frontier(inout s.{capacity, coord_id, gens, holds, live, watermark}: State, start: u64)
+    eff [Fail[ClusterError]] {
     s.gens = ChunkSeq::new[u64]();
     s.holds = ChunkSeq::new[i64]();
     s.live = ChunkSeq::new[u8]();
@@ -3341,7 +3354,7 @@ fn start_workers(in env: Env, inout s: State, sink moved: ChunkSeq[Restored], re
 // Workers
 
 // Send `msg`, keeping data, shuffles, barriers and migrations for replay.
-fn send(inout s: State, inout worker: Worker, now: u64, w: u64, to: u64, sink msg: Msg)
+fn send(inout s.{net}: State, inout worker.{sent}: Worker, now: u64, w: u64, to: u64, sink msg: Msg)
     eff [Fail[ClusterError]] {
     if msg.kind == MSG_DATA
         || msg.kind == MSG_SHUFFLE
@@ -3407,7 +3420,7 @@ fn add_acked(
 
 // Acknowledge barrier `after` with the outputs of the epochs up to it that
 // the coordinator may not have.
-fn acknowledge(inout s: State, inout worker: Worker, now: u64, w: u64, after: u64)
+fn acknowledge(inout s.{coord_id, net}: State, inout worker: Worker, now: u64, w: u64, after: u64)
     eff [Fail[ClusterError]] {
     let (found, at) = acked_position(in worker.acked, after);
     if !found {
@@ -3554,7 +3567,7 @@ fn trim(inout worker: Worker, committed: u64) {
 
 // Record a received part in every open capture that covers its epoch.
 fn capture(
-    inout worker: Worker,
+    inout worker.{captures}: Worker,
     epoch: u64,
     from: u64,
     shuffle: bool,
@@ -3590,7 +3603,11 @@ fn compare_part(in parts: ChunkSeq[Part], x: u64, from: u64, in sets: ChunkSeq[Z
 }
 
 // Buffer a data part or shuffle for its epoch.
-fn receive_part(inout s: State, inout worker: Worker, in msg: Msg) eff [Fail[ClusterError]] {
+fn receive_part(
+    inout s.{duplicates}: State,
+    inout worker.{captures, inbox, next_epoch}: Worker,
+    in msg: Msg,
+) eff [Fail[ClusterError]] {
     let shuffle = msg.kind == MSG_SHUFFLE;
     if msg.epoch < worker.next_epoch {
         s.duplicates = s.duplicates +% 1;
@@ -3643,7 +3660,12 @@ fn barrier_position(in barriers: ChunkSeq[Barriers], epoch: u64) -> (bool, u64) 
     (false, at)
 }
 
-fn receive_barrier(inout s: State, inout worker: Worker, in msg: Msg, workers: u64) {
+fn receive_barrier(
+    inout s.{duplicates}: State,
+    inout worker.{barriers, last_snapshot}: Worker,
+    in msg: Msg,
+    workers: u64,
+) {
     if at_least(worker.last_snapshot, msg.epoch) {
         s.duplicates = s.duplicates +% 1;
         return;
@@ -3699,7 +3721,8 @@ fn incoming_position(in incoming: ChunkSeq[Incoming], barrier: u64, from: u64) -
     (false, at)
 }
 
-fn receive_migration(inout s: State, inout worker: Worker, in msg: Msg) eff [Fail[ClusterError]] {
+fn receive_migration(inout s.{duplicates}: State, inout worker.{migration_in}: Worker, in msg: Msg)
+    eff [Fail[ClusterError]] {
     let (found, at) = incoming_position(in worker.migration_in, msg.epoch, msg.from);
     if found {
         let mut equal = false;
@@ -3939,8 +3962,13 @@ fn message_of(in parts: ChunkSeq[Msg], index: u64) -> Msg {
 }
 
 // Read and scatter the next source epoch, at most one epoch ahead.
-fn try_read(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
-    eff [Ffi[QuarryOs], Ffi[Blake3], Fail[ClusterError]] {
+fn try_read(
+    in env: Env,
+    inout s: State,
+    inout worker.{known, next_epoch, next_source, sent}: Worker,
+    w: u64,
+    now: u64,
+) -> bool eff [Ffi[QuarryOs], Ffi[Blake3], Fail[ClusterError]] {
     let epoch = worker.next_source;
     let ahead = worker.next_epoch +| 1;
     if epoch >= s.epochs
@@ -4027,7 +4055,7 @@ fn touched(in s: State, g: u64, w: u64) -> bool {
     false
 }
 
-fn set_moving(inout s: State, barrier: u64, worker: u64, moved: u64, total: u64) {
+fn set_moving(inout s.{moving}: State, barrier: u64, worker: u64, moved: u64, total: u64) {
     for i in 0..s.moving.len() {
         match s.moving.try_get_mut(i) {
             Option::Some(m) => {
@@ -4155,8 +4183,8 @@ fn hold_joiners(inout s: State, w: u64, g: u64, joined: u64, at: u64) eff [Fail[
 
 // Send the bins this worker loses, one message per new owner.
 fn send_bins(
-    inout s: State,
-    inout worker: Worker,
+    inout s.{moving, net}: State,
+    inout worker.{sent}: Worker,
     in sets: ZSets,
     in keyed: Slice[u64],
     in old: Layout,
@@ -4703,7 +4731,7 @@ fn add_acks(inout acks: ChunkSeq[Acks], barrier: u64, n: u64) -> u64 {
 }
 
 // Put an acknowledgement in its worker's place, and say what was there.
-fn record_ack(inout acks: Acks, worker: u64, in msg: Msg) -> u64 {
+fn record_ack(inout acks.{entries, present}: Acks, worker: u64, in msg: Msg) -> u64 {
     let present = acks.present.try_get(worker).unwrap_or(0) != 0;
     let mut state: u64 = HELD_NOTHING;
     match acks.entries.try_get_mut(worker) {
@@ -4727,7 +4755,8 @@ fn record_ack(inout acks: Acks, worker: u64, in msg: Msg) -> u64 {
     state
 }
 
-fn receive_acknowledgement(in env: Env, inout s: State, in msg: Msg) eff [Fail[ClusterError]] {
+fn receive_acknowledgement(in env: Env, inout s.{coord, duplicates, sched}: State, in msg: Msg)
+    eff [Fail[ClusterError]] {
     let n = n_at(in s.sched, msg.epoch);
     let worker = msg.from;
     if worker >= n {
@@ -4848,7 +4877,12 @@ fn decide(in env: Env, inout s: State, after: u64) -> Option[u64] {
     Option::None
 }
 
-fn reconfigure(inout s: State, now: u64, b: u64, step: u64) eff [Fail[ClusterError]] {
+fn reconfigure(
+    inout s.{coord.reconfiguring, coord.reconfiguring_step, coord_id, net}: State,
+    now: u64,
+    b: u64,
+    step: u64,
+) eff [Fail[ClusterError]] {
     let me = s.coord_id;
     for dest in 0..me {
         net_send(inout s.net, now, me, dest, message(MSG_RECONFIGURE, b, me));
@@ -5369,8 +5403,9 @@ fn task_kernel(in env: Env, tasks: u64) -> Kernel eff [Fail[ClusterError]] {
 
 // Run until the sink takes a commit, which answers true, or the run is over,
 // which answers false.
-pub fn cluster_advance(inout x: ClusterExec) -> bool
-    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
+pub fn cluster_advance(
+    inout x.{env, faults, kernel, reported, runs, state, steps}: ClusterExec
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[ClusterError]] {
     loop {
         if x.state.outbox.commits != x.reported {
             x.reported = x.state.outbox.commits;
