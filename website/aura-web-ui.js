@@ -151,6 +151,8 @@ export const KEYED_OP_REMOVE = 3;
 
 const EVENT_ARENA_PTR = 0x0400;
 const EVENT_ARENA_CAP = EVENT_HEADER_BYTES + MAX_EVENT_PAYLOAD_BYTES;
+// `DISPATCH_FAULT` as the signed i32 that `i32.const` encodes.
+const DISPATCH_FAULT_I32 = DISPATCH_FAULT | 0;
 const BATCH_ARENA_PTR = 0x2000;
 const BATCH_ARENA_CAP = 48 * 1024;
 
@@ -1231,16 +1233,16 @@ function compileAuraWebKernelWasmBytes() {
     0x0b,
   ]);
 
-  // func 5: aura_web_dispatch_event(ptr, len) -> validates len >= 24, magic == 0x41574531, ver == 1 in Wasm!
+  // func 5: aura_web_dispatch_event(ptr, len) -> validates len >= EVENT_HEADER_BYTES, magic == 0x41574531, ver == 1 in Wasm!
   const f5 = fnBody([0], [
-    // if len < 24 -> set err=3, return DISPATCH_FAULT (-2147483648)
+    // if len < EVENT_HEADER_BYTES -> set err=3, return DISPATCH_FAULT
     0x20, 1,
-    0x41, ...sleb128(24),
+    0x41, ...sleb128(EVENT_HEADER_BYTES),
     0x49, // i32.lt_u
     0x04, 0x40,
       0x41, ...sleb128(ERR_TRUNCATED_WIRE),
       0x24, 0,
-      0x41, ...sleb128(-2147483648),
+      0x41, ...sleb128(DISPATCH_FAULT_I32),
       0x0f, // return
     0x0b,
     // if i32.load(ptr) != EVENT_MAGIC -> set err=1, return DISPATCH_FAULT
@@ -1251,7 +1253,7 @@ function compileAuraWebKernelWasmBytes() {
     0x04, 0x40,
       0x41, ...sleb128(ERR_BAD_MAGIC),
       0x24, 0,
-      0x41, ...sleb128(-2147483648),
+      0x41, ...sleb128(DISPATCH_FAULT_I32),
       0x0f,
     0x0b,
     // if i32.load16_u(ptr + 4) != 1 -> set err=2, return DISPATCH_FAULT
@@ -1262,7 +1264,7 @@ function compileAuraWebKernelWasmBytes() {
     0x04, 0x40,
       0x41, ...sleb128(ERR_BAD_VERSION),
       0x24, 0,
-      0x41, ...sleb128(-2147483648),
+      0x41, ...sleb128(DISPATCH_FAULT_I32),
       0x0f,
     0x0b,
     // if the payload length is over budget -> set ERR_BUDGET_EXCEEDED, return DISPATCH_FAULT
@@ -1273,7 +1275,7 @@ function compileAuraWebKernelWasmBytes() {
     0x04, 0x40,
       0x41, ...sleb128(ERR_BUDGET_EXCEEDED),
       0x24, 0,
-      0x41, ...sleb128(-2147483648),
+      0x41, ...sleb128(DISPATCH_FAULT_I32),
       0x0f,
     0x0b,
     // if header + payload length != len -> set ERR_TRUNCATED_WIRE, return DISPATCH_FAULT
@@ -1286,7 +1288,7 @@ function compileAuraWebKernelWasmBytes() {
     0x04, 0x40,
       0x41, ...sleb128(ERR_TRUNCATED_WIRE),
       0x24, 0,
-      0x41, ...sleb128(-2147483648),
+      0x41, ...sleb128(DISPATCH_FAULT_I32),
       0x0f,
     0x0b,
     // Clear error and call env.on_event(ptr, len)
