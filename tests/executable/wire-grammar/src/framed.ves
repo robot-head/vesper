@@ -1,0 +1,230 @@
+// Layouts with a payload after them: a `u24` length as TLS spells it, a
+// little-endian length, a one-byte length and a DER length.
+
+@wire_grammar(canonical = true, payload_len = length)
+pub wire struct Handshake {
+    pub kind: u8,
+    pub length: ByteArray[3],
+}
+
+@wire_grammar(canonical = true, payload_len = length)
+pub wire struct Record {
+    pub const magic: u16be = 51966,
+    pub length: u16le,
+    pub tag: u8,
+}
+
+@wire_grammar(canonical = true, payload_len = length)
+pub wire struct Short {
+    pub length: u8,
+}
+
+@wire_grammar(canonical = true, der_payload = true)
+pub wire struct Sequence {
+    pub const tag: u8 = 48,
+}
+
+// Check numbers, after those of `main.ves`.
+const CHECK_U24: u64 = 8;
+const CHECK_U24_PARSE: u64 = 9;
+const CHECK_TOO_LONG: u64 = 10;
+const CHECK_TRUNCATED: u64 = 11;
+const CHECK_LITTLE: u64 = 12;
+const CHECK_DER_WRITE: u64 = 13;
+const CHECK_DER_PARSE: u64 = 14;
+const CHECK_DER_REFUSED: u64 = 15;
+const CHECK_NESTED: u64 = 16;
+
+// `count` bytes counting up from zero.
+fn payload(count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..count {
+        bytes.push(wrapping_u8(i));
+    }
+    bytes
+}
+
+fn byte(in bytes: Slice[u8], at: u64) -> u64 {
+    widen_u64(bytes.try_get(at).unwrap_or(0))
+}
+
+fn check_u24() -> u64 {
+    let body = payload(300);
+    let mut sent = ChunkSeq::new[u8]();
+    // The length the value holds is not the one written.
+    let header = Handshake { kind: 11, length: (9, 9, 9) };
+    if !header.serialize_canonical(in body.as_slice(), inout sent) {
+        return CHECK_U24;
+    }
+    let bytes = sent.as_slice();
+    if header.encoded_byte_len(300) != 304
+        || bytes.len() != 304
+        || byte(in bytes, 0) != 11
+        || byte(in bytes, 1) != 0
+        || byte(in bytes, 2) != 1
+        || byte(in bytes, 3) != 44
+    {
+        return CHECK_U24;
+    }
+    match Handshake::parse_canonical(in bytes) {
+        Result::Ok(parsed) => {
+            let (got, start, end) = parsed;
+            let (_, _, low) = got.length;
+            if got.kind != 11 || low != 44 || start != 4 || end != 304 {
+                return CHECK_U24_PARSE;
+            }
+        },
+        Result::Err(_) => return CHECK_U24_PARSE,
+    }
+    match Handshake::parse_canonical(in bytes[0..303]) {
+        Result::Err(WireLayoutError::ShortBuffer { needed, actual }) => {
+            if needed != 304 || actual != 303 {
+                return CHECK_TRUNCATED;
+            }
+        },
+        _ => return CHECK_TRUNCATED,
+    }
+    0
+}
+
+fn check_lengths() -> u64 {
+    let long = payload(256);
+    let mut sent = ChunkSeq::new[u8]();
+    let short = Short { length: 0 };
+    if short.serialize_canonical(in long.as_slice(), inout sent) || !sent.is_empty() {
+        return CHECK_TOO_LONG;
+    }
+    let fits = payload(255);
+    if !short.serialize_canonical(in fits.as_slice(), inout sent) || sent.len() != 256 {
+        return CHECK_TOO_LONG;
+    }
+    let mut record = ChunkSeq::new[u8]();
+    let header = Record { length: 0, tag: 7 };
+    let body = payload(258);
+    if !header.serialize_canonical(in body.as_slice(), inout record) {
+        return CHECK_LITTLE;
+    }
+    let bytes = record.as_slice();
+    if byte(in bytes, 2) != 2 || byte(in bytes, 3) != 1 || byte(in bytes, 4) != 7 {
+        return CHECK_LITTLE;
+    }
+    match Record::parse_canonical(in bytes) {
+        Result::Ok(parsed) => {
+            let (got, start, end) = parsed;
+            if got.length != 258 || start != 5 || end != 263 {
+                return CHECK_LITTLE;
+            }
+        },
+        Result::Err(_) => return CHECK_LITTLE,
+    }
+    0
+}
+
+// A sequence around `count` bytes, written and read back: whether its header
+// takes `header` bytes and the second of them is `second`.
+fn round_trip(count: u64, header: u64, second: u64) -> bool {
+    let body = payload(count);
+    let mut sent = ChunkSeq::new[u8]();
+    let sequence = Sequence {};
+    sequence.serialize_canonical(in body.as_slice(), inout sent);
+    let bytes = sent.as_slice();
+    if bytes.len() != header +% count
+        || sequence.encoded_byte_len(count) != bytes.len()
+        || byte(in bytes, 0) != 48
+        || byte(in bytes, 1) != second
+    {
+        return false;
+    }
+    match Sequence::parse_canonical(in bytes) {
+        Result::Ok(parsed) => {
+            let (_, start, end) = parsed;
+            start == header && end == bytes.len()
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// The offset at which parsing refuses `bytes`, `needed` for a short buffer, or
+// 99 when it accepts them.
+fn refused(in bytes: Slice[u8]) -> u64 {
+    match Sequence::parse_canonical(in bytes) {
+        Result::Err(WireLayoutError::ConstMismatch { offset }) => offset,
+        Result::Err(WireLayoutError::ShortBuffer { needed, actual: _ }) => needed,
+        Result::Ok(_) => 99,
+    }
+}
+
+fn check_der() -> u64 {
+    if !round_trip(3, 2, 3) || !round_trip(127, 2, 127) {
+        return CHECK_DER_WRITE;
+    }
+    if !round_trip(128, 3, 129) || !round_trip(300, 4, 130) {
+        return CHECK_DER_PARSE;
+    }
+    // A long form that a shorter one covers, a leading zero, BER's indefinite
+    // length, a width past a `u64`, and lengths cut short.
+    let overlong: [u8; 8] = [48, 129, 5, 0, 0, 0, 0, 0];
+    let zero: [u8; 4] = [48, 130, 0, 144];
+    let indefinite: [u8; 2] = [48, 128];
+    let wide: [u8; 2] = [48, 137];
+    let no_length: [u8; 1] = [48];
+    let cut: [u8; 2] = [48, 130];
+    let other: [u8; 2] = [49, 0];
+    if refused(in overlong[0..8]) != 1
+        || refused(in zero[0..4]) != 1
+        || refused(in indefinite[0..2]) != 1
+        || refused(in wide[0..2]) != 1
+        || refused(in no_length[0..1]) != 2
+        || refused(in cut[0..2]) != 4
+        || refused(in other[0..2]) != 0
+    {
+        return CHECK_DER_REFUSED;
+    }
+    0
+}
+
+// A value in a sequence: the inner parser reads the outer payload.
+fn check_nested() -> u64 {
+    let body = payload(2);
+    let mut inner = ChunkSeq::new[u8]();
+    if !(Handshake { kind: 1, length: (0, 0, 0) })
+        .serialize_canonical(in body.as_slice(), inout inner)
+    {
+        return CHECK_NESTED;
+    }
+    let mut outer = ChunkSeq::new[u8]();
+    let sequence = Sequence {};
+    sequence.serialize_canonical(in inner.as_slice(), inout outer);
+    let bytes = outer.as_slice();
+    let Result::Ok(parsed) = Sequence::parse_canonical(in bytes) else {
+        return CHECK_NESTED;
+    };
+    let (_, start, end) = parsed;
+    match Handshake::parse_canonical(in bytes[start..end]) {
+        Result::Ok(found) => {
+            let (got, _, used) = found;
+            if got.kind != 1 || used != end -% start {
+                return CHECK_NESTED;
+            }
+        },
+        Result::Err(_) => return CHECK_NESTED,
+    }
+    0
+}
+
+// The number of the first check that does not hold, or 0.
+pub fn check_framed() -> u64 {
+    let u24 = check_u24();
+    if u24 != 0 {
+        return u24;
+    }
+    let lengths = check_lengths();
+    if lengths != 0 {
+        return lengths;
+    }
+    let der = check_der();
+    if der != 0 {
+        return der;
+    }
+    check_nested()
+}

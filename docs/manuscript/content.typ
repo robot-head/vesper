@@ -10674,9 +10674,35 @@ fn main() -> u64 {
 }
 ```
 
-Three parts of the design are proposed and not built (#link("https://github.com/robot-head/vesper/issues/12205")[issue 12205]): dependent lengths (such as TLS 1.3 `u24` headers and ASN.1 TLV envelopes), parsed views bound to a lexical `r: Region` (#link(<ch-12-2>)[Section 13.2]) without explicit slice lifetimes on every node, and running the generator as a macro in *Forge*'s fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]). Parser termination and elimination of redundant bounds checks remain separate proof obligations; macro fuel alone establishes neither.
+A format whose layout is followed by a payload says what gives its length. `payload_len = field` takes it from a field of the layout, an unsigned integer or a `ByteArray` of up to eight bytes read big-endian, so `ByteArray[3]` is the `u24` of a TLS 1.3 handshake header. `der_payload = true` puts an ASN.1 DER length after the layout, which makes the layout the tag of a tag-length-value envelope. For both, `parse_canonical` returns the value with the offsets where the payload starts and ends, `encoded_byte_len` takes the payload's length, and `serialize_canonical` takes the payload as a slice and writes its length, whatever the value's length field holds. With `payload_len`, it answers `false` and writes nothing for a payload longer than the field holds. Parsing returns `ShortBuffer` for a payload cut short, and `ConstMismatch` for a DER length in more bytes than it needs or of indefinite form. Values nest: the inner format's parser reads `bytes[start..end]`, and the payload holds exactly one value when that parser ends where the payload does.
 
-Unverified binary parsers (`prost`, `der`, `serde_cbor`) often accept multiple distinct byte sequences for one logical value, including overlong LEB128 varints (`0x81 0x00` vs. `0x01`), non-minimal ASN.1 DER lengths, or unsorted map keys. When hashed or signed, those ambiguities open signature-verification bypasses and transaction-malleability bugs. The goal for every `@wire_grammar(canonical = true)` format is *Strong Non-Malleability*: `parse(b1) == Ok(v)` and `parse(b2) == Ok(v)` imply `b1 == b2` bit-for-bit over the bytes parsed. The generated parser of a fixed layout refuses every byte that the value does not determine.
+```vesper
+@wire_grammar(canonical = true, payload_len = length)
+wire struct Handshake {
+    kind: u8,
+    length: ByteArray[3],
+}
+
+fn main() -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    let body: [u8; 2] = [7, 9];
+    let header = Handshake { kind: 1, length: (0, 0, 0) };
+    if !header.serialize_canonical(in body[0..2], inout bytes) {
+        return 1;
+    }
+    match Handshake::parse_canonical(in bytes.as_slice()) {
+        Result::Ok(parsed) => {
+            let (_, start, end) = parsed;
+            if start == 4 && end == 6 { 0 } else { 2 }
+        },
+        Result::Err(_) => 3,
+    }
+}
+```
+
+The compiler generates this code beside the view decoders. A payload is a pair of offsets into the input, so no node carries a slice lifetime. Parsed views bound to a lexical `r: Region` (#link(<ch-12-2>)[Section 13.2]) are proposed and not built (#link("https://github.com/robot-head/vesper/issues/12205")[issue 12205]). Parser termination and the elimination of redundant bounds checks are separate proof obligations.
+
+Unverified binary parsers (`prost`, `der`, `serde_cbor`) often accept multiple distinct byte sequences for one logical value, including overlong LEB128 varints (`0x81 0x00` vs. `0x01`), non-minimal ASN.1 DER lengths, or unsorted map keys. When hashed or signed, those ambiguities open signature-verification bypasses and transaction-malleability bugs. The goal for every `@wire_grammar(canonical = true)` format is *Strong Non-Malleability*: `parse(b1) == Ok(v)` and `parse(b2) == Ok(v)` imply `b1 == b2` bit-for-bit over the bytes parsed. The generated parser refuses every byte of a layout and its length that the value and the payload's length do not determine.
 
 Parsing decrypted PKCS\#8 private keys, TLS 1.3 inner plaintexts, or *Vesper Aegis* enclave payloads (#link(<ch-28>)[Chapter 31]) with general-purpose `nom` or `prost` combinators leaks field values and padding lengths through data-dependent branches. The cursors of `@vesper/grammar-secret` read fixed-layout and zero-padded fields as *Vesper Vault* `SecU8`, `SecU32` and `SecU64`: positions and lengths are public, and every step that depends on a value runs in an `eff [ConstTime]` function (#link(<ch-27-2>)[Section 30.2]), where `check` refuses secret-dependent branches and indices.
 

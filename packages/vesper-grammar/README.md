@@ -13,8 +13,8 @@ This is not a source macro compiler, a general LL, PEG or ASN.1 compiler, a
 SIMD implementation, a constant-time parser for secrets, or a formal proof.
 
 The compiler's `@wire_grammar(canonical = true)` generates a parser and
-serializer for a fixed-layout `wire struct` (§33.1); it does not use this
-package.
+serializer for a `wire struct` and a payload after it (§33.1); it does not use
+this package.
 
 ## Modules and entries
 
