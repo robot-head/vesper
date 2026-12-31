@@ -72,12 +72,14 @@ export function inferIntType(a, b) {
 // The failure types and variants the runtime itself raises.
 export const RUNTIME_ERROR = 'RuntimeError';
 const DIVISION_BY_ZERO = 'DivisionByZero';
+export const INDEX_OUT_OF_BOUNDS = 'IndexOutOfBounds';
 const ARITH_OVERFLOW = 'ArithOverflow';
 const OVERFLOW = 'Overflow';
 const SHIFT_OPS = new Set(['<<', '>>', '<<%']);
 
 const failure = (enumName, variant) =>
   new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName, variant, shape: 'unit', fields: {} }]);
+export const indexFailure = () => failure(RUNTIME_ERROR, INDEX_OUT_OF_BOUNDS);
 
 export function evalIntBinOp(op, a, b) {
   // A shift has the type of its left operand, whatever the count's type.

@@ -16,7 +16,7 @@ fn main() -&gt; u64 {
     }
 }
 </code></pre>
-<p>When execution leaves the <code>region</code> block, the entire 1,024-byte arena is released in one constant-time step.</p>
+<p>When execution leaves the <code>region</code> block, the entire 1,024-byte arena is released in one constant-time step. Library code can also open callback-scoped arenas via <code>Region::scoped</code> or unrounded <code>Region::scoped_exact</code> with a static capacity between 1 byte and 1 GiB inclusive—written as an integer literal, a byte-unit helper (<a href="#arenas"><code>64.kib()</code></a>, <a href="#arenas"><code>4.mib()</code></a>, <a href="#arenas"><code>1.gib()</code></a>), or a same-file <code>const</code> initialized with an integer literal (<code>E0797</code> on runtime expressions or imported constants).</p>
 
 <h2 id="backtracking">Speculative backtracking with checkpoints and rewinds</h2>
 <p>Parsers, constraint solvers, and query planners frequently explore candidate branches that allocate scratch structures and then fail. Within a region, <a href="#backtrack-example"><code>r.checkpoint()</code></a> records the current watermark as a <code>linear</code>, <code>lifo</code> mark, and <a href="#backtrack-example"><code>r.rewind(sink mark)</code></a> reclaims every byte allocated after that mark in O(1):</p>
@@ -87,8 +87,8 @@ fn main() -&gt; u64 {
 <p>Notice the two ways to discharge a checkpoint’s linear obligation: <a href="#backtrack-example"><code>solver.rewind(sink attempt1)</code></a> rolls the arena back and invalidates any handles created after the mark, whereas <a href="#backtrack-example"><code>solver.commit(sink attempt2)</code></a> keeps the newer allocations live in the enclosing region.</p>
 
 <h2 id="lifo">Stack-ordered watermarks (LIFO safety)</h2>
-<p>Suppose you take an outer checkpoint, allocate a node, take an inner checkpoint, and then try to rewind the outer checkpoint while the inner checkpoint is still live. Doing so would destroy the memory underneath the inner watermark. Vesper assigns checkpoints the <code>lifo</code> release-order mode (<a href="docs/chapter-03.html#ch-3-3">Chapter 3.3</a>): you must rewind or commit the newest active checkpoint first, or the checker rejects the out-of-order release with <code>E0306</code>.</p>
-<p>Committing an older watermark while keeping a newer watermark active protects the older slice while leaving the tip eligible for extraction:</p>
+<p>Suppose you take an outer checkpoint, allocate a node, take an inner checkpoint, and then try to rewind or commit the outer checkpoint while the inner checkpoint is still live. Releasing the outer mark first would invalidate the inner watermark beneath it. Vesper assigns checkpoints the <code>lifo</code> release-order mode (<a href="docs/chapter-03.html#ch-3-3">Chapter 3.3</a>): you must rewind or commit the newest active checkpoint first, or the checker rejects the out-of-order release with <code>E0315</code>.</p>
+<p>Here <a href="#commit-order-example"><code>outer</code></a> frames the base records, <a href="#commit-order-example"><code>inner</code></a> brackets a speculative allocation that rewinds in O(1), and <a href="#commit-order-example"><code>outer</code></a> commits only after <a href="#commit-order-example"><code>inner</code></a> has been discharged—leaving the arena with just the 32 bytes allocated for <a href="#commit-order-example"><code>a</code></a> and <a href="#commit-order-example"><code>b</code></a>:</p>
 <pre data-file="region_commit_order.ves" id="commit-order-example" data-output="32"><code>copy struct Entry {
     key: i64,
     weight: i64,
@@ -97,11 +97,13 @@ fn main() -&gt; u64 {
 
 fn main() -&gt; u64 {
     region arena(1024) {
+        let outer = arena.checkpoint();
         let a = arena.box(Entry { key: 1, weight: 20, ratio: 0.5 });
         let b = arena.box(22_i64);
-        let mark = arena.checkpoint();
+        let inner = arena.checkpoint();
         let _ = arena.box(Entry { key: 2, weight: 99, ratio: 1.5 });
-        arena.rewind(sink mark);
+        arena.rewind(sink inner);
+        arena.commit(sink outer);
         let sum = arena.get(a).weight +% arena.get(b);
         if sum == 42 { arena.used() } else { 0 }
     }
@@ -137,7 +139,7 @@ fn main() -&gt; u64 {
 }
 </code></pre>
 <p>You can dereference a <code>RegionRef[r, T]</code> directly with prefix <a href="#region-subslice-example"><code>*bias</code></a>, narrow a <code>RegionSlice[r, T]</code> window in O(1) with <a href="#region-subslice-example"><code>r.subslice(slice, start, end)</code></a>, and address individual slice elements via <a href="#region-subslice-example"><code>r.at(window, index)</code></a>:</p>
-<pre data-file="region_subslice_deref.ves" id="region-subslice-example"><code>fn inspect_window() -&gt; u64 {
+<pre data-file="region_subslice_deref.ves" id="region-subslice-example" data-output="42"><code>fn main() -&gt; u64 {
     region packet(512) {
         let bias = packet.ref(12_u64);
         let payload = packet.slice(5_u64, 15_u64, 15_u64, 99_u64);

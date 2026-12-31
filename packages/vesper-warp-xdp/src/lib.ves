@@ -83,7 +83,10 @@ pub fn xdp_defaults() -> UmemConfig {
     }
 }
 
-pub const REPLAY_FD: i32 = -1;
+// What a mapping or a call takes when it has no descriptor to name, as on a
+// replay socket.
+@allow(adhoc_sentinel_protocol, reason = "the kernel's word for no descriptor")
+const NO_DESCRIPTOR: i32 = -1;
 const REPLAY_CHUNKS: u64 = 2;
 const READ_WRITE: i32 = 3;
 const PRIVATE_ANON: i32 = 0x22;
@@ -115,6 +118,7 @@ pub linear struct XdpRing {
     length: u64,
 }
 
+@allow(adhoc_sentinel_protocol, reason = "mmap's word for a failed mapping")
 fn map(fd: i32, offset: i64, length: u64, mode: i32) -> Option[XdpRing] eff [Ffi[XdpSys]] {
     let address = allocate(0, length, READ_WRITE, mode, fd, offset);
     if address == MAP_FAILED {
@@ -228,7 +232,8 @@ pub copy struct Binding {
 
 pub linear struct Socket {
     binding: Option[Binding],
-    fd: i32,
+    // None for a replay socket, whose rings are anonymous memory.
+    fd: Option[i32],
     memory: XdpRing,
     rx: XdpRing,
     tx: XdpRing,
@@ -272,15 +277,20 @@ fn bind_result(
     Result::Ok(Binding { ifindex: index, queue_id: queue, zero_copy_errno: reason })
 }
 
+// The number the kernel calls take: a replay socket has none, so they fail.
+fn descriptor(in socket: Socket) -> i32 {
+    socket.fd.unwrap_or(NO_DESCRIPTOR)
+}
+
 // Bind only after all mappings are ready. A second failure consumes
 // the same owner as the normal close path and retains both errors.
 fn bind_socket(sink socket: Socket, index: u32, queue: u32) -> Result[Socket, OpenError]
     eff [Ffi[XdpSys]] {
-    let first = bind_queue(socket.fd, index, queue, ZERO_COPY);
+    let first = bind_queue(descriptor(in socket), index, queue, ZERO_COPY);
     let fallback = if first == 0 {
         0
     } else {
-        bind_queue(socket.fd, index, queue, COPY)
+        bind_queue(descriptor(in socket), index, queue, COPY)
     };
     match bind_result(index, queue, first, fallback) {
         Result::Err(error) => {
@@ -296,9 +306,9 @@ fn bind_socket(sink socket: Socket, index: u32, queue: u32) -> Result[Socket, Op
     }
 }
 
-fn mapped(fd: i32, offset: i64, layout: Layout, stride: u64) -> Option[XdpRing]
+fn mapped(fd: Option[i32], offset: i64, layout: Layout, stride: u64) -> Option[XdpRing]
     eff [Ffi[XdpSys], Ffi[Atomic]] {
-    if fd == REPLAY_FD {
+    let Option::Some(fd) = fd else {
         let bytes = ring_bytes(
             layout.slots,
             stride,
@@ -307,8 +317,8 @@ fn mapped(fd: i32, offset: i64, layout: Layout, stride: u64) -> Option[XdpRing]
             layout.tail,
             layout.flags,
         );
-        return map(REPLAY_FD, 0, bytes, PRIVATE_ANON);
-    }
+        return map(NO_DESCRIPTOR, 0, bytes, PRIVATE_ANON);
+    };
     ring(fd, offset, layout, stride)
 }
 
@@ -320,8 +330,12 @@ fn free_frames(count: u64) -> ChunkSeq[u64] {
     free
 }
 
-fn activate(fd: i32, sink memory: XdpRing, in off: Offsets, config: UmemConfig) -> Option[Socket]
-    eff [Ffi[XdpSys], Ffi[Atomic]] {
+fn activate(
+    fd: Option[i32],
+    sink memory: XdpRing,
+    in off: Offsets,
+    config: UmemConfig,
+) -> Option[Socket] eff [Ffi[XdpSys], Ffi[Atomic]] {
     let rx_layout = Layout {
         entries: config.rx_size,
         head: off.rx_producer,
@@ -421,7 +435,7 @@ pub fn xdp_replay_configured(config: UmemConfig) -> Option[Socket] eff [Ffi[XdpS
         return Option::None;
     }
     let len = widen_u64(config.frame_count) *% widen_u64(config.frame_size);
-    let memory = match map(REPLAY_FD, 0, len, PRIVATE_ANON) {
+    let memory = match map(NO_DESCRIPTOR, 0, len, PRIVATE_ANON) {
         Option::Some(m) => m,
         Option::None => return Option::None,
     };
@@ -444,7 +458,7 @@ pub fn xdp_replay_configured(config: UmemConfig) -> Option[Socket] eff [Ffi[XdpS
         completion_desc: layout.slots,
         completion_flags: layout.flags,
     };
-    activate(REPLAY_FD, sink memory, in offsets, config)
+    activate(Option::None, sink memory, in offsets, config)
 }
 
 pub fn xdp_open(in interface: Slice[u8], queue: u32) -> Result[Socket, OpenError]
@@ -481,7 +495,7 @@ pub fn xdp_open_configured(
         return Result::Err(OpenError::SetupFailed);
     }
     let len = widen_u64(config.frame_count) *% widen_u64(config.frame_size);
-    let memory = match map(-1, 0, len, PRIVATE_ANON) {
+    let memory = match map(NO_DESCRIPTOR, 0, len, PRIVATE_ANON) {
         Option::Some(m) => m,
         Option::None => {
             let _ = c_close(fd);
@@ -496,7 +510,7 @@ pub fn xdp_open_configured(
             return Result::Err(OpenError::SetupFailed);
         },
     };
-    match activate(fd, sink memory, in off, config) {
+    match activate(Option::Some(fd), sink memory, in off, config) {
         Option::Some(s) => bind_socket(sink s, index, queue),
         Option::None => {
             let _ = c_close(fd);
@@ -525,7 +539,7 @@ pub fn xdp_close(sink socket: Socket) eff [Ffi[XdpSys]] {
         scratch,
         zero_copy,
     } = socket;
-    if fd != REPLAY_FD {
+    if let Option::Some(fd) = fd {
         let _ = c_close(fd);
     }
     unmap(sink completion_ring);
@@ -763,7 +777,7 @@ fn wake_result(rc: i64, errno: u32) -> Wake {
 
 pub fn xdp_wake_tx(in socket: Socket) -> Wake eff [Ffi[XdpSys]] {
     // The bind flags omit XDP_USE_NEED_WAKEUP, so always kick TX.
-    let (n, errno) = word_outcome(c_send(socket.fd, in "".as_bytes(), MSG_DONTWAIT));
+    let (n, errno) = word_outcome(c_send(descriptor(in socket), in "".as_bytes(), MSG_DONTWAIT));
     wake_result(n, errno)
 }
 
@@ -779,7 +793,7 @@ pub fn xdp_wake_rx(in socket: Socket) -> Wake eff [Ffi[XdpSys], Ffi[Atomic]] {
     if (flags & NEED_WAKEUP) == 0 {
         return Wake::IdleRx;
     }
-    let (n, errno) = word_outcome(recv(socket.fd, 0, 0, MSG_DONTWAIT));
+    let (n, errno) = word_outcome(recv(descriptor(in socket), 0, 0, MSG_DONTWAIT));
     wake_result(n, errno)
 }
 
@@ -876,7 +890,7 @@ fn replay_binding() -> bool {
 }
 
 fn replay_wake(in socket: Socket) -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
-    if socket.fd != REPLAY_FD
+    if socket.fd != Option::None
         || socket.binding != Option::None
         || xdp_wake_rx(in socket) != Wake::IdleRx
     {
@@ -917,7 +931,7 @@ fn replay_driver() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
 
 pub fn replay() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     let length = widen_u64(FRAME_SIZE);
-    let mapped = match map(-1, 0, length, PRIVATE_ANON) {
+    let mapped = match map(NO_DESCRIPTOR, 0, length, PRIVATE_ANON) {
         Option::Some(r) => r,
         Option::None => return false,
     };
@@ -937,7 +951,7 @@ pub fn replay() -> bool eff [Ffi[XdpSys], Ffi[Atomic]] {
     let mut received = ChunkSeq::new[u8]();
     received.resize(length, 0);
     bcopy(mapped.address, inout received.as_slice_mut());
-    let queues = match map(-1, 0, length *% REPLAY_CHUNKS, PRIVATE_ANON) {
+    let queues = match map(NO_DESCRIPTOR, 0, length *% REPLAY_CHUNKS, PRIVATE_ANON) {
         Option::None => false,
         Option::Some(memory) => {
             let ok = replay_queue(in mapped, in memory);

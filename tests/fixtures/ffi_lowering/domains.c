@@ -54,13 +54,13 @@ uint64_t library_write(void *ptr, uint64_t len) {
 extern volatile uint64_t private_global;
 pthread_barrier_t readers;
 
-#define ARGS(F,N) F(uint64_t,a0,VALUE(a0)) N(uint64_t,a1,VALUE(a1))
+#define ARGS(F,N,H) F(uint64_t,a0,VALUE(a0)) N(uint64_t,a1,VALUE(a1))
 GATE(visit,library_visit,0,uint64_t,uint64_t,SAVE_VALUE,RETURN_VALUE)
 #undef ARGS
-#define ARGS(F,N) F(void*,a0,LOAN(a0,a1,1,READ_ONLY)) N(uint64_t,a1,VALUE(a1)) N(uint64_t,a2,VALUE(a2))
+#define ARGS(F,N,H) F(void*,a0,LOAN(a0,a1,1,READ_ONLY)) N(uint64_t,a1,VALUE(a1)) N(uint64_t,a2,VALUE(a2))
 GATE(peek,library_read,0,uint64_t,uint64_t,SAVE_VALUE,RETURN_VALUE)
 #undef ARGS
-#define ARGS(F,N) F(void*,a0,LOAN(a0,a1,1,READ_WRITE)) N(uint64_t,a1,VALUE(a1))
+#define ARGS(F,N,H) F(void*,a0,LOAN(a0,a1,1,READ_WRITE)) N(uint64_t,a1,VALUE(a1))
 GATE(change,library_write,0,uint64_t,uint64_t,SAVE_VALUE,RETURN_VALUE)
 #undef ARGS
 

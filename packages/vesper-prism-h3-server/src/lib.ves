@@ -80,6 +80,7 @@ use @vesper/warp-tls::channel::{
 };
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::listener::{Dispatch, Listener, ListenerError};
+use @vesper/warp-tls::mux::{deadline_due, earlier_deadline};
 use @vesper/warp-tls::params::{ParamSpan, TransportParameterError, params_default, params_encode};
 use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
@@ -111,7 +112,6 @@ const DATAGRAMS_PER_TURN: u64 = 64;
 const INITIAL_RTT_NS: u64 = 333000000;
 const RETIRE_NS: u64 = 1000000000;
 const NS_PER_MS: u64 = 1000000;
-const NO_DEADLINE: u64 = 18446744073709551615;
 // Packets the transport remembers for acknowledgment and loss.
 const HISTORY: u64 = 128;
 const KEY_ID: u64 = 1;
@@ -440,16 +440,23 @@ fn wait_time(in server: H3Server, timeout_ms: i32, now: u64) -> i32 {
     if server.busy {
         return 0;
     }
-    let mut due = NO_DEADLINE;
+    let mut next: Option[u64] = Option::None;
     for opening in server.opening {
-        due = earlier(due, earlier(channel_deadline(in opening.channel), opening.until_ns));
+        let until = Option::Some(opening.until_ns);
+        next = earlier_deadline(
+            next,
+            earlier_deadline(channel_deadline(in opening.channel), until),
+        );
     }
     for live in server.live {
-        due = earlier(due, scheduled_deadline(in live.channel, in live.service.endpoint));
+        next = earlier_deadline(
+            next,
+            scheduled_deadline(in live.channel, in live.service.endpoint),
+        );
     }
-    if due == NO_DEADLINE {
+    let Option::Some(due) = next else {
         return timeout_ms;
-    }
+    };
     // Rounded up, so that the timer is due on waking.
     let left = if due <= now {
         0
@@ -461,10 +468,6 @@ fn wait_time(in server: H3Server, timeout_ms: i32, now: u64) -> i32 {
     } else {
         wrapping_i32(left)
     }
-}
-
-fn earlier(a: u64, b: u64) -> u64 {
-    if a < b { a } else { b }
 }
 
 // Read and place the datagrams that have arrived.
@@ -869,7 +872,7 @@ fn opening_send(inout opening: Opening, in socket: BoundSocket, now: u64) -> boo
     channel: Fail[ChannelError],
     route: Fail[RouteError],
     bytes: Fail[DatagramError] in {
-        if channel_deadline(in opening.channel) <= now {
+        if deadline_due(channel_deadline(in opening.channel), now) {
             let _ = channel_timeout(inout opening.channel, now);
         }
         for _ in 0..DATAGRAMS_PER_TURN {

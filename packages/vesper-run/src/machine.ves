@@ -34,7 +34,7 @@ use @vesper/alloc::{
 };
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::names::{Names, OUT_STORAGE};
-use @vesper/check-data::types::{TyKind, TyPass, Types, substitute};
+use @vesper/check-data::types::{EffNode, TyKind, TyPass, Types, substitute};
 use @vesper/check-data::util::{
     add,
     inc,
@@ -4838,10 +4838,10 @@ const PASS_SINK: u64 = 2;
 fn borrowed_scrutinee(inout machine: M, func_index: u64, value_id: u64) -> bool {
     // scan fixes the IR, parameter passes and element view codes before
     // execution. Every binding in the same function has the same fixed point.
-    if machine.obs.borrow_func == func_index {
+    if machine.obs.borrow_func == Option::Some(func_index) {
         return has_word(in machine.obs.borrowed, value_id);
     }
-    machine.obs.borrow_func = func_index;
+    machine.obs.borrow_func = Option::Some(func_index);
     machine.obs.matched.clear();
     machine.obs.borrowed.clear();
     machine.obs.borrowed_names.clear();
@@ -9058,14 +9058,44 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
 // The `$static:` key + 1 of function `name`'s own scoped slot
 // `$fncap:<name>:<index>` (the key a callee's nested calls name it by), or 0
 // when no label spells it.
-fn slot_alias(in machine: M, name: u32, index: u64) -> u64 {
+fn slot_alias(inout names: Names, name: u32, index: u64) -> u64 {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(inout text, "$static:$fncap:");
-    put_sym(inout text, machine.ctx.names, name);
+    put(inout text, "$fncap:");
+    put_sym(inout text, names, name);
     put(inout text, ":");
     push_decimal(inout text, index);
-    let key = machine.ctx.names.lookup(in text[0..text.len()]);
-    if key == NONE32 { 0 } else { inc(w(key)) }
+    let label = names.lookup(in text[0..text.len()]);
+    if label == NONE32 {
+        return 0;
+    }
+    let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout key, "$static:");
+    put_sym(inout key, names, label);
+    inc(w(names.intern(in key[0..key.len()])))
+}
+
+// The evidence of an unlabelled slot: a label names it where the function's
+// own capability is a row argument, and the handler it names is the caller's,
+// whatever the body installs later (manuscript §5.6). It answers to that key
+// alone. `Fail` and an effect with arguments are found where they are used.
+fn push_slot_evidence(inout machine: M, name: u32, index: u64, effect: EffNode) {
+    if effect.n != 0 || effect.name == machine.fail_sym {
+        return;
+    }
+    let alias = slot_alias(inout machine.ctx.names, name, index);
+    if alias == 0 {
+        return;
+    }
+    if let Option::Some(found) = find_handler(inout machine, 0, effect.name) {
+        let handler = stack_at(in machine, found);
+        machine.evs.push(Ev {
+            serial: handler.serial,
+            site: handler.func_index,
+            effect: EV_LABEL_ONLY,
+            alias,
+            label_alias: 0,
+        });
+    }
 }
 
 // The label + 1 that function `func_index`'s slot `slot` is named by in its
@@ -9104,6 +9134,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
     for i in 0..w(row.n) {
         let effect_node = machine.ctx.types.effect_at(add(w(row.a), i));
         if effect_node.label == 0 {
+            push_slot_evidence(inout machine, info.name, i, effect_node);
             continue;
         }
         let label = effect_node.label -% 1;
@@ -9121,7 +9152,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
             continue;
         };
         let handler = stack_at(in machine, found);
-        let alias = slot_alias(in machine, info.name, i);
+        let alias = slot_alias(inout machine.ctx.names, info.name, i);
         let formal = formal_label(in machine, func_index, i);
         machine.evs.push(Ev {
             serial: handler.serial,

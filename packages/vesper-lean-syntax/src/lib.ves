@@ -640,8 +640,60 @@ fn binary_op(inout p.{r#out}: P, op: u64) {
 }
 
 // `Printer::term`. Tags are listed with `Term` above.
+//
+// Printing is recursive in the depth of the term, and a frame holds the
+// locals of every branch of its function. So `term` and `term_rest` only
+// dispatch, and each node that holds terms has a function of its own: a
+// browser worker's stack is too small for one function with every branch.
 fn term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
     let tag = take(in s, inout at);
+    if tag == Term::App {
+        app(inout p, in s, in pool, inout at);
+    } else if tag == Term::Lambda || tag == Term::Forall {
+        quantified(inout p, in s, in pool, inout at, tag);
+    } else if tag == Term::Arrow {
+        arrow_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::ProductType {
+        product_type(inout p, in s, in pool, inout at);
+    } else if tag == Term::Tuple {
+        tuple_term(inout p, in s, in pool, inout at);
+    } else {
+        term_rest(inout p, in s, in pool, inout at, tag);
+    }
+}
+
+// The rest of `term`, split off to keep each tag chain within the
+// formatter's chain limit.
+fn term_rest(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, tag: u64) {
+    if tag == Term::List {
+        list_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Let {
+        let_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::If {
+        if_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Match {
+        match_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Project {
+        project_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Ascribe {
+        ascribe_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Unary {
+        unary_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Binary {
+        binary_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Record {
+        record_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Update {
+        update_term(inout p, in s, in pool, inout at);
+    } else if tag == Term::Do {
+        do_term(inout p, in s, in pool, inout at);
+    } else {
+        leaf_term(inout p, in s, in pool, inout at, tag);
+    }
+}
+
+// The terms that hold no term, and `nomatch`, which is any other tag.
+fn leaf_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, tag: u64) {
     if tag == Term::Infer {
         p.r#out.push_str("_");
     } else if tag == Term::Ref {
@@ -666,193 +718,6 @@ fn term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
         quoted_at(inout p, in s, in pool, inout at, Ch::Quote);
     } else if tag == Term::Char {
         quoted_at(inout p, in s, in pool, inout at, Ch::Apostrophe);
-    } else if tag == Term::App {
-        app(inout p, in s, in pool, inout at);
-    } else if tag == Term::Lambda || tag == Term::Forall {
-        // Lambda / Forall: binders, body.
-        let n = w(in s, at);
-        if n == 0 {
-            fail(inout p, Code::NoBinders);
-            return;
-        }
-        if tag == Term::Lambda {
-            p.r#out.push_str("(fun ");
-        } else {
-            p.r#out.push_str("(∀ ");
-        }
-        binders(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        if tag == Term::Lambda {
-            p.r#out.push_str(" => ");
-        } else {
-            p.r#out.push_str(" , ");
-        }
-        term(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
-    } else if tag == Term::Arrow {
-        p.r#out.push_str("(");
-        term(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str(" → ");
-        term(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
-    } else if tag == Term::ProductType {
-        let n = take(in s, inout at);
-        if n < 2 {
-            fail(inout p, Code::ShortProduct);
-            return;
-        }
-        p.r#out.push_str("(");
-        terms(inout p, in s, in pool, inout at, n, " × ");
-        p.r#out.push_str(")");
-    } else if tag == Term::Tuple {
-        let n = take(in s, inout at);
-        if n == 1 {
-            fail(inout p, Code::OneTuple);
-            return;
-        }
-        p.r#out.push_str("(");
-        terms(inout p, in s, in pool, inout at, n, ", ");
-        p.r#out.push_str(")");
-    } else {
-        term_rest(inout p, in s, in pool, inout at, tag);
-    }
-}
-
-// The rest of `term`, split off to keep each tag chain within the
-// formatter's chain limit.
-fn term_rest(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, tag: u64) {
-    if tag == Term::List {
-        let n = take(in s, inout at);
-        p.r#out.push_str("[");
-        terms(inout p, in s, in pool, inout at, n, ", ");
-        p.r#out.push_str("]");
-    } else if tag == Term::Let {
-        p.r#out.push_str("(let ");
-        binding(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str("; ");
-        term(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
-    } else if tag == Term::If {
-        p.r#out.push_str("(if ");
-        term(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str(" then ");
-        term(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str(" else ");
-        term(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
-    } else if tag == Term::Match {
-        let n = take(in s, inout at);
-        if n == 0 {
-            fail(inout p, Code::EmptyMatch);
-            return;
-        }
-        p.r#out.push_str("(match ");
-        term(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str(" with ");
-        for i in 0..n {
-            if i > 0 {
-                p.r#out.push_str(" ");
-            }
-            p.r#out.push_str("| ");
-            pattern(inout p, in s, in pool, inout at);
-            if p.err != 0 {
-                return;
-            }
-            p.r#out.push_str(" => ");
-            term(inout p, in s, in pool, inout at);
-            if p.err != 0 {
-                return;
-            }
-        }
-        p.r#out.push_str(")");
-    } else if tag == Term::Project {
-        // Project: base, then 0 and a field or 1 and a tuple index.
-        p.r#out.push_str("(");
-        term(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str(").");
-        let kind = take(in s, inout at);
-        if kind == Proj::Field {
-            ident(inout p, in s, in pool, inout at);
-        } else {
-            let index = take(in s, inout at);
-            put_u64(inout p.r#out, index);
-        }
-    } else if tag == Term::Ascribe {
-        p.r#out.push_str("(");
-        term(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str(" : ");
-        term(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
-    } else if tag == Term::Unary {
-        let op = take(in s, inout at);
-        if op == UnOp::Neg {
-            p.r#out.push_str("(-");
-        } else if op == UnOp::Not {
-            p.r#out.push_str("(¬ ");
-        } else {
-            p.r#out.push_str("(!");
-        }
-        term(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
-    } else if tag == Term::Binary {
-        let op = take(in s, inout at);
-        p.r#out.push_str("(");
-        term(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str(" ");
-        binary_op(inout p, op);
-        p.r#out.push_str(" ");
-        term(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
-    } else if tag == Term::Record {
-        let n = take(in s, inout at);
-        p.r#out.push_str("{ ");
-        fields_with(inout p, in s, in pool, inout at, n);
-        p.r#out.push_str(" }");
-    } else if tag == Term::Update {
-        // Update: field count, base, fields.
-        let n = take(in s, inout at);
-        if n == 0 {
-            fail(inout p, Code::EmptyUpdate);
-            return;
-        }
-        p.r#out.push_str("{ ");
-        term(inout p, in s, in pool, inout at);
-        if p.err != 0 {
-            return;
-        }
-        p.r#out.push_str(" with ");
-        fields_with(inout p, in s, in pool, inout at, n);
-        p.r#out.push_str(" }");
-    } else if tag == Term::Do {
-        p.r#out.push_str("(do ");
-        do_body(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
     } else if tag == Term::Rfl {
         p.r#out.push_str("rfl");
     } else if tag == Term::ByDecide {
@@ -862,10 +727,221 @@ fn term_rest(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, tag: u64
         let len = take(in s, inout at);
         text(inout p, in pool, off, len);
     } else {
-        p.r#out.push_str("(nomatch ");
-        term(inout p, in s, in pool, inout at);
-        p.r#out.push_str(")");
+        nomatch_term(inout p, in s, in pool, inout at);
     }
+}
+
+// Lambda / Forall: binders, body.
+fn quantified(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64, tag: u64) {
+    let n = w(in s, at);
+    if n == 0 {
+        fail(inout p, Code::NoBinders);
+        return;
+    }
+    if tag == Term::Lambda {
+        p.r#out.push_str("(fun ");
+    } else {
+        p.r#out.push_str("(∀ ");
+    }
+    binders(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    if tag == Term::Lambda {
+        p.r#out.push_str(" => ");
+    } else {
+        p.r#out.push_str(" , ");
+    }
+    term(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
+}
+
+fn arrow_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    p.r#out.push_str("(");
+    term(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str(" → ");
+    term(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
+}
+
+fn product_type(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    let n = take(in s, inout at);
+    if n < 2 {
+        fail(inout p, Code::ShortProduct);
+        return;
+    }
+    p.r#out.push_str("(");
+    terms(inout p, in s, in pool, inout at, n, " × ");
+    p.r#out.push_str(")");
+}
+
+fn tuple_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    let n = take(in s, inout at);
+    if n == 1 {
+        fail(inout p, Code::OneTuple);
+        return;
+    }
+    p.r#out.push_str("(");
+    terms(inout p, in s, in pool, inout at, n, ", ");
+    p.r#out.push_str(")");
+}
+
+fn list_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    let n = take(in s, inout at);
+    p.r#out.push_str("[");
+    terms(inout p, in s, in pool, inout at, n, ", ");
+    p.r#out.push_str("]");
+}
+
+fn let_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    p.r#out.push_str("(let ");
+    binding(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str("; ");
+    term(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
+}
+
+fn if_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    p.r#out.push_str("(if ");
+    term(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str(" then ");
+    term(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str(" else ");
+    term(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
+}
+
+fn match_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    let n = take(in s, inout at);
+    if n == 0 {
+        fail(inout p, Code::EmptyMatch);
+        return;
+    }
+    p.r#out.push_str("(match ");
+    term(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str(" with ");
+    for i in 0..n {
+        if i > 0 {
+            p.r#out.push_str(" ");
+        }
+        p.r#out.push_str("| ");
+        pattern(inout p, in s, in pool, inout at);
+        if p.err != 0 {
+            return;
+        }
+        p.r#out.push_str(" => ");
+        term(inout p, in s, in pool, inout at);
+        if p.err != 0 {
+            return;
+        }
+    }
+    p.r#out.push_str(")");
+}
+
+// Project: base, then 0 and a field or 1 and a tuple index.
+fn project_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    p.r#out.push_str("(");
+    term(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str(").");
+    let kind = take(in s, inout at);
+    if kind == Proj::Field {
+        ident(inout p, in s, in pool, inout at);
+    } else {
+        let index = take(in s, inout at);
+        put_u64(inout p.r#out, index);
+    }
+}
+
+fn ascribe_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    p.r#out.push_str("(");
+    term(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str(" : ");
+    term(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
+}
+
+fn unary_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    let op = take(in s, inout at);
+    if op == UnOp::Neg {
+        p.r#out.push_str("(-");
+    } else if op == UnOp::Not {
+        p.r#out.push_str("(¬ ");
+    } else {
+        p.r#out.push_str("(!");
+    }
+    term(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
+}
+
+fn binary_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    let op = take(in s, inout at);
+    p.r#out.push_str("(");
+    term(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str(" ");
+    binary_op(inout p, op);
+    p.r#out.push_str(" ");
+    term(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
+}
+
+fn record_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    let n = take(in s, inout at);
+    p.r#out.push_str("{ ");
+    fields_with(inout p, in s, in pool, inout at, n);
+    p.r#out.push_str(" }");
+}
+
+// Update: field count, base, fields.
+fn update_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    let n = take(in s, inout at);
+    if n == 0 {
+        fail(inout p, Code::EmptyUpdate);
+        return;
+    }
+    p.r#out.push_str("{ ");
+    term(inout p, in s, in pool, inout at);
+    if p.err != 0 {
+        return;
+    }
+    p.r#out.push_str(" with ");
+    fields_with(inout p, in s, in pool, inout at, n);
+    p.r#out.push_str(" }");
+}
+
+fn do_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    p.r#out.push_str("(do ");
+    do_body(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
+}
+
+fn nomatch_term(inout p: P, in s: Slice[u64], in pool: Str, inout at: u64) {
+    p.r#out.push_str("(nomatch ");
+    term(inout p, in s, in pool, inout at);
+    p.r#out.push_str(")");
 }
 
 // App: argument count, the function's word count, the function, the

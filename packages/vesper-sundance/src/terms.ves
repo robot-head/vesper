@@ -928,6 +928,166 @@ fn boolean_binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[
     Option::None
 }
 
+// The bits of a term wider than a limb, computed without a circuit: both
+// operands constant, a sum of words with no common set bit, or a product by
+// a constant power of two, which shifts wires. The search does not finish a
+// wide circuit over constant wires within its budget. The second value holds
+// where the result fits the operands' kind.
+fn folded_arithmetic(
+    in ctx: Context,
+    op: Op,
+    in a: Term,
+    in b: Term,
+) -> Option[(ChunkSeq[u64], bool)] {
+    let width = a.bits.len();
+    if width <= LIMB_BITS || width > MAX_TERM_WIDTH {
+        return Option::None;
+    }
+    let left = known_factor(in ctx, in a);
+    let right = known_factor(in ctx, in b);
+    if let (Option::Some(av), Option::Some(bv)) = (left, right) {
+        let (value, fits) = constant_result(op, a.kind == KIND_SIGNED, width, av, bv)?;
+        let low = wrapping_u64(value);
+        let high = wrapping_u64(wrapping_shr_u128(value, wrapping_u32(LIMB_BITS)));
+        let term = wide_constant(in ctx, KIND_UNSIGNED, width, low, high)?;
+        return Option::Some((result_copy(in term.bits), fits));
+    }
+    // Without a carry a sum is the union of its bits, which fits either kind.
+    if op == Op::TermAdd || op == Op::TermWrapAdd {
+        return match disjoint_union(ctx.falsity, in a.bits.as_slice(), in b.bits.as_slice()) {
+            Option::Some(bits) => Option::Some((bits, true)),
+            Option::None => Option::None,
+        };
+    }
+    // A checked product by one always fits. Any other checked product keeps
+    // its overflow circuit.
+    if op == Op::TermMul {
+        if let Option::Some(factor) = right {
+            if factor == 1 {
+                return Option::Some((result_copy(in a.bits), true));
+            }
+        }
+        if let Option::Some(factor) = left {
+            if factor == 1 {
+                return Option::Some((result_copy(in b.bits), true));
+            }
+        }
+    }
+    if op != Op::TermWrapMul {
+        return Option::None;
+    }
+    if let Option::Some(factor) = right {
+        if power_of_two(factor) {
+            return Option::Some((scaled(ctx.falsity, in a.bits.as_slice(), factor), true));
+        }
+    }
+    if let Option::Some(factor) = left {
+        if power_of_two(factor) {
+            return Option::Some((scaled(ctx.falsity, in b.bits.as_slice(), factor), true));
+        }
+    }
+    Option::None
+}
+
+fn power_of_two(value: u128) -> bool {
+    value != 0 && (value & (value -% 1)) == 0
+}
+
+// The word holding the set bits of `a` and of `b`, where at every place one
+// of the two is the constant clear wire.
+fn disjoint_union(falsity: u64, in a: Slice[u64], in b: Slice[u64]) -> Option[ChunkSeq[u64]] {
+    let mut word = ChunkSeq::new[u64]();
+    for i in 0..a.len() {
+        let x = a.try_get(i)?;
+        let y = b.try_get(i)?;
+        if x == falsity {
+            word.push(y);
+        } else if y == falsity {
+            word.push(x);
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(word)
+}
+
+// `bits * factor` for a power of two `factor`, in the width of `bits`.
+fn scaled(falsity: u64, in bits: Slice[u64], factor: u128) -> ChunkSeq[u64] {
+    let mut shift: u64 = 0;
+    let mut remaining = factor;
+    while remaining > 1 {
+        remaining = wrapping_shr_u128(remaining, 1);
+        shift = shift +% 1;
+    }
+    let mut word = ChunkSeq::new[u64]();
+    word.resize(shift, falsity);
+    word.extend(in limb(in bits, 0, bits.len() -% shift).as_slice());
+    word
+}
+
+// `a op b` for two's-complement patterns of `width` bits, and whether the
+// exact result fits the kind. None for an operation this does not compute.
+fn constant_result(op: Op, signed: bool, width: u64, a: u128, b: u128) -> Option[(u128, bool)] {
+    let mask = wrapping_shr_u128(WIDE_ALL_ONES, wrapping_u32(MAX_TERM_WIDTH -% width));
+    let sign = wrapping_shl_u128(1u128, wrapping_u32(width -% 1));
+    let negative_a = signed && (a & sign) != 0;
+    let negative_b = signed && (b & sign) != 0;
+    let size_a = if negative_a { (0u128 -% a) & mask } else { a };
+    let size_b = if negative_b { (0u128 -% b) & mask } else { b };
+    let opposed = negative_a != negative_b;
+    match op {
+        Op::TermAdd | Op::TermWrapAdd => {
+            let sum = (a +% b) & mask;
+            let fits = if signed {
+                opposed || ((sum & sign) != 0) == negative_a
+            } else {
+                b <= mask -% a
+            };
+            Option::Some((sum, fits))
+        },
+        Op::TermSub | Op::TermWrapSub => {
+            let difference = (a -% b) & mask;
+            let fits = if signed {
+                !opposed || ((difference & sign) != 0) == negative_a
+            } else {
+                b <= a
+            };
+            Option::Some((difference, fits))
+        },
+        Op::TermMul | Op::TermWrapMul => {
+            // The largest magnitude the kind holds with the product's sign.
+            let bound = if !signed {
+                mask
+            } else if opposed {
+                sign
+            } else {
+                sign -% 1
+            };
+            Option::Some(((a *% b) & mask, size_a == 0 || size_b <= bound / size_a))
+        },
+        // A zero divisor leaves the term undefined, whatever its bits are.
+        Op::TermDiv | Op::TermRem => {
+            if size_b == 0 {
+                return Option::Some((0u128, false));
+            }
+            let (size, negative) = if op == Op::TermDiv {
+                (size_a / size_b, opposed)
+            } else {
+                (size_a % size_b, negative_a)
+            };
+            let value = if negative {
+                (0u128 -% size) & mask
+            } else {
+                size
+            };
+            // MIN / -1 does not fit.
+            let overflow = signed && op == Op::TermDiv && a == sign && b == mask;
+            Option::Some((value, !overflow))
+        },
+        _ => Option::None,
+    }
+}
+
 pub fn binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term] {
     if a.kind != b.kind || a.bits.len() != b.bits.len() || a.bits.is_empty() {
         return Option::None;
@@ -956,6 +1116,11 @@ pub fn binary(inout ctx: Context, op: Op, in a: Term, in b: Term) -> Option[Term
     };
     if let Option::Some(wire) = compared {
         return Option::Some(from_literal(in ctx, wire, defined));
+    }
+    if let Option::Some((bits, fits)) = folded_arithmetic(in ctx, op, in a, in b) {
+        let wraps = op == Op::TermWrapAdd || op == Op::TermWrapSub || op == Op::TermWrapMul;
+        let holds_in_kind = both(inout ctx, defined, lit(in ctx, wraps || fits))?;
+        return Option::Some(make(a.kind, sink bits, holds_in_kind));
     }
     match op {
         Op::TermBitAnd => return word_op(inout ctx, in a, in b, Operator::WordAnd, defined),
@@ -1718,5 +1883,55 @@ test {
             && gives(inout ctx, Op::TermRem, in min128, in neg1, in zero)
             && gives(inout ctx, Op::TermDiv, in neg10, in three, in neg3)
             && gives(inout ctx, Op::TermRem, in neg10, in three, in neg1)
+    }
+
+    // Whether `op(a, b)` is defined as `want` says.
+    fn defined_as(inout ctx: Context, op: Op, in a: Term, in b: Term, want: u64) -> bool {
+        let Option::Some(got) = binary(inout ctx, op, in a, in b) else {
+            return false;
+        };
+        prove(inout ctx, in from_literal(in ctx, got.defined, truth(in ctx))) == want
+    }
+
+    // Constant operands are computed without circuits, so each kind's bounds
+    // are checked here on both sides.
+    fn test_wide_constant_arithmetic_keeps_its_bounds() -> bool {
+        let mut Option::Some(ctx) = context(DEFAULT_INPUT_BITS) else {
+            return false;
+        };
+        let sign: u64 = 9223372036854775808;
+        let zero = wide(in ctx, KIND_UNSIGNED, 0, 0);
+        let one = wide(in ctx, KIND_UNSIGNED, 1, 0);
+        let most = wide(in ctx, KIND_UNSIGNED, ALL_ONES, ALL_ONES);
+        let limb = wide(in ctx, KIND_UNSIGNED, 0, 1);
+        if !defined_as(inout ctx, Op::TermAdd, in most, in one, REFUTED)
+            || !defined_as(inout ctx, Op::TermAdd, in most, in zero, PROVED)
+            || !defined_as(inout ctx, Op::TermSub, in zero, in one, REFUTED)
+            || !defined_as(inout ctx, Op::TermMul, in limb, in limb, REFUTED)
+            || !gives(inout ctx, Op::TermWrapMul, in limb, in limb, in zero)
+            || !defined_as(inout ctx, Op::TermDiv, in one, in zero, REFUTED)
+        {
+            return false;
+        }
+        let minus_one = wide(in ctx, KIND_SIGNED, ALL_ONES, ALL_ONES);
+        let plus_one = wide(in ctx, KIND_SIGNED, 1, 0);
+        let lowest = wide(in ctx, KIND_SIGNED, 0, sign);
+        let highest = wide(in ctx, KIND_SIGNED, ALL_ONES, sign -% 1);
+        // Two to the 64th, its negation, and two to the 63rd.
+        let up = wide(in ctx, KIND_SIGNED, 0, 1);
+        let down = wide(in ctx, KIND_SIGNED, 0, ALL_ONES);
+        let half = wide(in ctx, KIND_SIGNED, sign, 0);
+        let seven = wide(in ctx, KIND_SIGNED, 7, 0);
+        let minus_two = wide(in ctx, KIND_SIGNED, wrapping_u64(-2i64), ALL_ONES);
+        let minus_three = wide(in ctx, KIND_SIGNED, wrapping_u64(-3i64), ALL_ONES);
+        defined_as(inout ctx, Op::TermAdd, in highest, in plus_one, REFUTED)
+            && defined_as(inout ctx, Op::TermAdd, in lowest, in highest, PROVED)
+            && defined_as(inout ctx, Op::TermSub, in lowest, in plus_one, REFUTED)
+            && defined_as(inout ctx, Op::TermSub, in minus_one, in highest, PROVED)
+            && defined_as(inout ctx, Op::TermMul, in highest, in minus_one, PROVED)
+            && defined_as(inout ctx, Op::TermMul, in down, in half, PROVED)
+            && defined_as(inout ctx, Op::TermMul, in up, in half, REFUTED)
+            && gives(inout ctx, Op::TermDiv, in seven, in minus_two, in minus_three)
+            && gives(inout ctx, Op::TermRem, in seven, in minus_two, in plus_one)
     }
 }
