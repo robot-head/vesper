@@ -1,0 +1,178 @@
+// Select the contract from the very bytes sent to the compiler. A git
+// baseline supplies a comparison, never policy for the current checkout.
+use @vesper/bench::Flag;
+use @vesper/bench::wide::w_mul_u64;
+use @vesper/front::bench::{attribute_message, benchmarks};
+use @vesper/tool-kit::same;
+use self::options::{
+    EVENT_L1D_READ_MISSES,
+    MAX_EPOCHS,
+    Options,
+    has_event,
+    options_new,
+    schedule_ok,
+};
+
+pub fn select_contract(
+    in source: Slice[u8],
+    inout o.{
+        baseline_entry,
+        contract,
+        deterministic,
+        entry,
+        epochs,
+        events,
+        expect_vectorized,
+        expect_zero_alloc,
+        explicit_baseline_entry,
+        explicit_entry,
+        explicit_epochs,
+        has_contract,
+        has_layouts,
+        input_bytes,
+        iterations,
+        pmu,
+        signed_rank,
+        warmup
+    }: Options,
+    inout error: ChunkSeq[u8],
+) -> bool {
+    let functions = match benchmarks(in source) {
+        Result::Ok(v) => v,
+        Result::Err(kind) => {
+            error.extend(in attribute_message(kind).as_bytes());
+            return false;
+        },
+    };
+    if !o.explicit_entry && functions.len() > 1 {
+        error.extend(in "multiple @bench functions, select one with --entry NAME".as_bytes());
+        return false;
+    }
+    for bench in functions {
+        let name = source[bench.name_start..bench.name_end];
+        if o.explicit_entry && !same(in o.entry.as_slice(), in name) {
+            continue;
+        }
+        if !o.explicit_entry {
+            o.entry.clear();
+            o.entry.extend(in name);
+            if !o.explicit_baseline_entry {
+                o.baseline_entry.clear();
+                o.baseline_entry.extend(in name);
+            }
+        }
+        o.has_contract = true;
+        o.contract = bench.contract;
+        break;
+    }
+    let c = o.contract;
+    if c.has_instructions_per_byte && o.input_bytes == 0 {
+        error.extend(
+            in "@bench max_instructions_per_byte requires --input FILE or --input-bytes N per call"
+                .as_bytes()
+        );
+        return false;
+    }
+    if w_mul_u64(o.input_bytes, o.iterations).hi != 0 {
+        error.extend(in "input byte count overflows one measured window".as_bytes());
+        return false;
+    }
+    let counters = c.has_instructions_per_byte || c.has_max_cycles || c.has_l1d_misses_per_op;
+    if o.deterministic && (counters || c.zero_alloc == Flag::True || c.has_stabilizer_pages) {
+        error.extend(
+            in "--deterministic cannot certify @bench hardware, allocation or layout gates"
+                .as_bytes()
+        );
+        return false;
+    }
+    if c.has_stabilizer_pages {
+        if c.stabilizer_pages == 0 || c.stabilizer_pages > MAX_EPOCHS {
+            error.extend(
+                in "@bench stabilizer_pages requires 1..64 distinct cache-line offsets".as_bytes()
+            );
+            return false;
+        }
+        if o.epochs < c.stabilizer_pages {
+            if o.explicit_epochs {
+                error.extend(
+                    in "--samples must cover every @bench stabilizer_pages offset".as_bytes()
+                );
+                return false;
+            }
+            o.epochs = c.stabilizer_pages;
+            // A randomized parent ranks the aggregate layout pairs.
+            // Each child may cover the full 64 physical offsets.
+            if !schedule_ok(
+                o.epochs,
+                o.warmup,
+                o.iterations,
+                o.signed_rank && !o.has_layouts,
+                inout error,
+            ) {
+                return false;
+            }
+        }
+    }
+    if c.has_l1d_misses_per_op && !has_event(in o.events.as_slice(), EVENT_L1D_READ_MISSES) {
+        o.events.push(EVENT_L1D_READ_MISSES);
+    }
+    o.pmu = o.pmu || counters;
+    o.expect_vectorized = o.expect_vectorized || c.expect_vectorized == Flag::True;
+    o.expect_zero_alloc = o.expect_zero_alloc || c.zero_alloc == Flag::True;
+    true
+}
+
+test {
+    fn test_contract_selection() -> bool {
+        let mut o = options_new();
+        let mut e = ChunkSeq::new[u8]();
+        let source = "fn main() {} @bench(max_cycles=7, max_l1d_misses_per_op=0, zero_alloc=true, stabilizer_pages=16) fn read() {}";
+        o.events.push(EVENT_L1D_READ_MISSES);
+        select_contract(in source.as_bytes(), inout o, inout e)
+            && same(in o.entry.as_slice(), in "read".as_bytes())
+            && same(in o.baseline_entry.as_slice(), in "read".as_bytes())
+            && o.expect_zero_alloc
+            && o.pmu
+            && o.contract.max_cycles == 7
+            && o.events.len() == 1
+            && o.epochs == 16
+    }
+
+    fn test_ranked_layouts_count_children() -> bool {
+        let mut o = options_new();
+        o.has_layouts = true;
+        o.signed_rank = true;
+        let mut e = ChunkSeq::new[u8]();
+        let source = "@bench(stabilizer_pages=64) fn cover() {}";
+        select_contract(in source.as_bytes(), inout o, inout e)
+            && o.epochs == MAX_EPOCHS
+            && e.is_empty()
+    }
+
+    fn test_contract_selection_ambiguous() -> bool {
+        let mut o = options_new();
+        let mut e = ChunkSeq::new[u8]();
+        let source = "@bench(max_cycles = 1) fn other() {} @bench(expect_vectorized = true) fn main() {}";
+        if select_contract(in source.as_bytes(), inout o, inout e) {
+            return false;
+        }
+        o.explicit_entry = true;
+        o.deterministic = true;
+        select_contract(in source.as_bytes(), inout o, inout e)
+            && !o.pmu
+            && o.expect_vectorized
+            && !o.contract.has_max_cycles
+    }
+
+    // @case missing_bytes(in "@bench(max_instructions_per_byte = 2.2) fn main() {}", false)
+    // @case layout_bound(in "@bench(stabilizer_pages = 65) fn main() {}", false)
+    // @case zero_pages(in "@bench(stabilizer_pages = 0) fn main() {}", false)
+    // @case impossible_evidence(in "@bench(max_cycles = 4) fn main() {}", true)
+    // @case allocation_evidence(in "@bench(zero_alloc = true) fn main() {}", true)
+    fn test_reject_incomplete_contract(in source: Str, deterministic: bool) -> bool {
+        let mut o = options_new();
+        o.deterministic = deterministic;
+        let mut e = ChunkSeq::new[u8]();
+        !select_contract(in source.as_bytes(), inout o, inout e) && !e.is_empty()
+    }
+}

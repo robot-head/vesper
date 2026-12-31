@@ -128,14 +128,7 @@ pub struct FlatTable[K, V] {
 // @verify ensures result.keys.len() == 0 && result.vals.len() == 0 && result.hashes.len() == 0
 pub fn flat_table_new[K: mod copy + Eq + Hash, V: mod affine]() -> FlatTable[K, V] {
     let mut slots: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut i: u64 = 0;
-    loop {
-        if i >= 8 {
-            break;
-        }
-        slots.push(0);
-        i = i +% 1;
-    }
+    slots.resize(8, 0);
     FlatTable {
         keys: ChunkSeq::new[K](),
         vals: ChunkSeq::new[V](),
@@ -211,20 +204,53 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // The slot holding `k`, or `none_id()`.
     // @verify ensures result == none_id() || result <= self.mask
     fn find_slot(in self, k: K, h: u64) -> u64 {
+        let slots = self.slots.as_slice();
+        let hashes = self.hashes.as_slice();
         let mut i = h & self.mask;
         loop {
-            let s = at(in self.slots.as_slice(), i, 0);
+            let s = at(in slots, i, 0);
             if s == 0 {
                 break none_id();
             }
             if s != none_id() {
                 let e = s -% 1;
-                if at(in self.hashes.as_slice(), e, 0) == h {
+                if at(in hashes, e, 0) == h {
                     match self.keys.try_get(e) {
                         Option::Some(x) => {
                             if x.eq(k) {
                                 break i;
                             }
+                        },
+                        Option::None => {},
+                    }
+                }
+            }
+            i = (i +% 1) & self.mask;
+        }
+    }
+
+    // Search for an existing key and remember the first reusable slot along
+    // the same probe path. Tombstones are reusable but do not end a lookup.
+    fn find_insert_slot(in self, k: K, h: u64) -> (u64, u64) {
+        let slots = self.slots.as_slice();
+        let hashes = self.hashes.as_slice();
+        let mut i = h & self.mask;
+        let mut free = none_id();
+        loop {
+            let s = at(in slots, i, 0);
+            if s == 0 {
+                return (none_id(), if free == none_id() { i } else { free });
+            }
+            if s == none_id() {
+                if free == none_id() {
+                    free = i;
+                }
+            } else {
+                let e = s -% 1;
+                if at(in hashes, e, 0) == h {
+                    match self.keys.try_get(e) {
+                        Option::Some(x) => if x.eq(k) {
+                            return (i, none_id());
                         },
                         Option::None => {},
                     }
@@ -268,14 +294,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // @verify ensures self.mask == capacity -% 1
     fn rebuild(inout self.{mask, slots, tombs, hashes, keys}, capacity: u64) {
         self.slots.clear();
-        let mut i: u64 = 0;
-        loop {
-            if i >= capacity {
-                break;
-            }
-            self.slots.push(0);
-            i = i +% 1;
-        }
+        self.slots.resize(capacity, 0);
         self.mask = capacity -% 1;
         self.tombs = 0;
         let n = self.keys.len();
@@ -302,7 +321,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // @verify ensures result =~= old(self.vals.try_get(self.position(k)))
     pub fn insert(inout self, k: K, sink v: V) -> Option[V] {
         let h = mix(k.hash());
-        let s = self.find_slot(k, h);
+        let (s, reusable) = self.find_insert_slot(k, h);
         if s != none_id() {
             let e = at(in self.slots.as_slice(), s, 1) -% 1;
             return replace_binding(inout self.vals, e, sink v);
@@ -316,7 +335,14 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
         self.keys.push(k);
         self.vals.push(sink v);
         self.hashes.push(h);
-        self.place(h, e);
+        if grown == KEEP_INDEX {
+            if self.slots.try_get(reusable) == Option::Some(none_id()) {
+                self.tombs = self.tombs -% 1;
+            }
+            self.slots.try_set(reusable, e +% 1);
+        } else {
+            self.place(h, e);
+        }
         Option::None
     }
 
@@ -643,12 +669,22 @@ test {
         table.insert(first, 10);
         table.insert(later, 20);
         table.remove(first) == Option::Some(10)
+            && table.tombs == 1
             && table.get(later) == Option::Some(20)
-            && table.insert(later, 21) == Option::Some(20)
+            && table.insert(later, 21)
+                == Option::Some(20)
+                // Replacing a later key is not insertion into the tombstone.
+        && table.tombs == 1
+            && table.slots.try_get(slot) == Option::Some(none_id())
             && table.insert(first, 11) == Option::None
+            && table.tombs == 0
+            && table.slots.try_get(slot) == Option::Some(2)
+            && table.entry_at(0) == Option::Some((later, 21))
+            && table.entry_at(1) == Option::Some((first, 11))
             && table.get(first) == Option::Some(11)
             && table.get(later) == Option::Some(21)
             && table.len() == 2
+            && table.index_valid()
     }
 
     // One edit of a table whose keys are bytes, `KEY_STRIDE` apart. A run

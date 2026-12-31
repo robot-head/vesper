@@ -11,8 +11,11 @@ use @vesper/ast::{
     list_at,
     list_len,
     none,
+    type_at,
+    type_name,
 };
-use self::discover::case_rows;
+use self::attrs::extract_test_attrs;
+use self::discover::{case_rows, declaration_attrs, toks};
 use self::words::{
     Cursor,
     cursor_new,
@@ -119,6 +122,24 @@ fn case_rows_input(in source: Slice[u8], in a: Ast) -> ChunkSeq[u8] {
     w
 }
 
+// The assembled module has qualified function names. Bind an expectation
+// by its declaration span, so two modules may use the same local name.
+pub fn negative_items(in source: Slice[u8], in a: Ast) -> ChunkSeq[u64] {
+    let tokens = toks(in source);
+    let attrs = extract_test_attrs(in source, in tokens.kind, in tokens.start, in tokens.end);
+    let mut indices = ChunkSeq::new[u64]();
+    for i in 0..a.m_items.len() {
+        if let Option::Some(f) = function_of(in a, i) {
+            if let Option::Some(attr) = declaration_attrs(in attrs, widen_u64(f.start)) {
+                if attr.has_test && attr.test.expect_error.has {
+                    indices.push(i);
+                }
+            }
+        }
+    }
+    indices
+}
+
 // The `discover` input of the expanded module `a` and the source's rows.
 pub fn discover_input(
     in source: Slice[u8],
@@ -161,7 +182,14 @@ pub fn discover_input(
             );
             let param_name = name_bytes(in a, param.name);
             put_text(inout w, in param_name.as_slice());
-            put_text(inout w, in "".as_bytes());
+            // Discovery distinguishes simulation controls from values that
+            // need a property generator. Retain the outer type and whether
+            // it has arguments, independently of source spelling.
+            let mut ty = name_bytes(in a, type_name(in a, param.ty));
+            if !ty.is_empty() && list_len(in a, type_at(in a, param.ty).b) != 0 {
+                ty.extend(in "[]".as_bytes());
+            }
+            put_text(inout w, in ty.as_slice());
         }
         let row = a.effects.get_or(
             idx_from_raw[EffectsNode](f.effects),
@@ -210,10 +238,47 @@ fn matches_at(in text: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
     true
 }
 
-// The text between the parameters' closing parenthesis and the body's
-// brace of the function `name` declared at `from`: the result type and the
-// effect row a `@case` wrapper takes from its target.
-pub fn signature_of(in src: Slice[u8], in name: Slice[u8], from: u64) -> Option[ChunkSeq[u8]] {
+fn skip_signature_space(in src: Slice[u8], from: u64) -> u64 {
+    let mut at = from;
+    while at < src.len() && is_space(src.try_get(at).unwrap_or(0)) {
+        at = at +% 1;
+    }
+    at
+}
+
+// Match a plain or public declaration at its AST start, not a substring
+// elsewhere in the source. The name must be a whole token followed by '('.
+fn spaced_signature_open(in src: Slice[u8], in name: Slice[u8], from: u64) -> Option[u64] {
+    let mut at = from;
+    let visibility = "pub".as_bytes();
+    let keyword = "fn".as_bytes();
+    if matches_at(in src, at, in visibility) {
+        let after = at +% visibility.len();
+        at = skip_signature_space(in src, after);
+        if at == after {
+            return Option::None;
+        }
+    }
+    if name.is_empty() || !matches_at(in src, at, in keyword) {
+        return Option::None;
+    }
+    let after = at +% keyword.len();
+    let name_at = skip_signature_space(in src, after);
+    if name_at == after || !matches_at(in src, name_at, in name) {
+        return Option::None;
+    }
+    let paren = skip_signature_space(in src, name_at +% name.len());
+    if src.try_get(paren) == Option::Some(OPEN_PAREN) {
+        Option::Some(paren)
+    } else {
+        Option::None
+    }
+}
+
+// Keep the existing canonical spelling path for declarations whose AST
+// start includes an attribute or other modifier. It is not widened to
+// scan for whitespace-sensitive matches in comments or unrelated text.
+fn canonical_signature_open(in src: Slice[u8], in name: Slice[u8], from: u64) -> Option[u64] {
     let mut at = from;
     loop {
         if at >= src.len() {
@@ -225,11 +290,21 @@ pub fn signature_of(in src: Slice[u8], in name: Slice[u8], from: u64) -> Option[
             && matches_at(in src, name_at, in name)
             && src.try_get(paren).unwrap_or(0) == OPEN_PAREN
         {
-            break;
+            return Option::Some(paren);
         }
         at = at +% 1;
     }
-    let mut pos = at +% FN_KEYWORD.len() +% name.len();
+    Option::None
+}
+
+// The text between the parameters' closing parenthesis and the body's
+// brace of the function `name` declared at `from`: the result type and the
+// effect row a `@case` wrapper takes from its target.
+pub fn signature_of(in src: Slice[u8], in name: Slice[u8], from: u64) -> Option[ChunkSeq[u8]] {
+    let mut pos = match spaced_signature_open(in src, in name, from) {
+        Option::Some(open) => open,
+        Option::None => canonical_signature_open(in src, in name, from)?,
+    };
     let mut depth: u64 = 0;
     loop {
         if pos >= src.len() {
@@ -294,6 +369,25 @@ pub enum Expanded {
     CasesDeclined,
 }
 
+// Add the generated case wrapper, preserving its body while supplying the
+// checked declaration's result/effect signature.
+fn append_case_wrapper(
+    inout text: ChunkSeq[u8],
+    in wrapper: Slice[u8],
+    head_len: u64,
+    in signature: Slice[u8],
+) -> u64 {
+    text.push(NEWLINE);
+    let start = text.len();
+    text.extend(in wrapper[0..head_len]);
+    if !signature.is_empty() {
+        text.extend(in signature);
+        text.push(SPACE);
+    }
+    text.extend(in wrapper[head_len..wrapper.len()]);
+    start
+}
+
 pub fn expand_cases(in source: Slice[u8], in a: Ast) -> Expanded {
     let input = case_rows_input(in source, in a);
     let result = case_rows(in input.as_slice());
@@ -348,14 +442,12 @@ pub fn expand_cases(in source: Slice[u8], in a: Ast) -> Expanded {
         if (old_start +% head_len) > old_end || old_end > generated.len() {
             return Expanded::CasesDeclined;
         }
-        text.push(NEWLINE);
-        let new_start = text.len();
-        text.extend(in generated[old_start..(old_start +% head_len)]);
-        if !signature.is_empty() {
-            text.extend(in signature.as_slice());
-            text.push(SPACE);
-        }
-        text.extend(in generated[(old_start +% head_len)..old_end]);
+        let new_start = append_case_wrapper(
+            inout text,
+            in generated[old_start..old_end],
+            head_len,
+            in signature.as_slice(),
+        );
         let new_end = text.len();
         rows.push(word(in found.as_slice(), at +% NAME_START));
         rows.push(word(in found.as_slice(), at +% NAME_END));
@@ -423,4 +515,93 @@ pub fn case_row_at(in rows: Slice[u64], at: u64) -> Option[(u64, u64, u64)] {
         }
     }
     Option::None
+}
+
+test {
+    fn signature_is(in source: Str, in name: Str, from: u64, in expected: Str) -> bool {
+        match signature_of(in source.as_bytes(), in name.as_bytes(), from) {
+            Option::Some(text) => text.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_case_signature_accepts_ordinary_declaration_whitespace() -> bool {
+        signature_is(in "fn sample(x: u64) -> bool { true }", in "sample", 0, in "-> bool")
+            && signature_is(in "fn sample (x: u64) -> bool { true }", in "sample", 0, in "-> bool")
+            && signature_is(in "fn\t sample(x: u64) -> bool { true }", in "sample", 0, in "-> bool")
+            && signature_is(
+                in "fn\nsample\n(x: u64) -> bool { true }",
+                in "sample",
+                0,
+                in "-> bool",
+            )
+            && signature_is(
+                in "pub\nfn sample (x: u64) -> bool { true }",
+                in "sample",
+                0,
+                in "-> bool",
+            )
+            && signature_is(
+                in "@fip fn sample(x: u64) -> bool { true }",
+                in "sample",
+                0,
+                in "-> bool",
+            )
+            && signature_is(
+                in "ghost fn sample(x: u64) -> bool { true }",
+                in "sample",
+                0,
+                in "-> bool",
+            )
+            && signature_is(
+                in "pub fn sample(x: u64) -> bool { true }",
+                in "sample",
+                0,
+                in "-> bool",
+            )
+            && signature_is(in "fn sample () { }", in "sample", 0, in "")
+    }
+
+    fn no_signature(in source: Str) -> bool {
+        match signature_of(in source.as_bytes(), in "sample".as_bytes(), 0) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_case_signature_whitespace_does_not_match_other_tokens() -> bool {
+        no_signature(in "fn sampler (x: u64) -> bool { true }")
+            && no_signature(in "fnsample (x: u64) -> bool { true }")
+            && no_signature(in "// fn sample (x: u64) -> bool { true }")
+            && no_signature(
+                in "fn sample /* not a whitespace-only gap */ (x: u64) -> bool { true }"
+            )
+    }
+
+    fn test_case_wrapper_keeps_result_and_effect_signature() -> bool {
+        let source = "fn sample (x: u64) -> u64 eff [Fail[RuntimeError]] { 84 / x }";
+        let Option::Some(signature) = signature_of(
+            in source.as_bytes(),
+            in "sample".as_bytes(),
+            0,
+        ) else {
+            return false;
+        };
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in source.as_bytes());
+        let wrapper = "fn __vesper_test_case_0() { sample(2) }";
+        let head_len = "fn __vesper_test_case_0() ".len();
+        let start = append_case_wrapper(
+            inout text,
+            in wrapper.as_bytes(),
+            head_len,
+            in signature.as_slice(),
+        );
+        start == source.len() +% 1
+            && text.as_slice()[start..text.len()]
+                .eq(
+                    in "fn __vesper_test_case_0() -> u64 eff [Fail[RuntimeError]] { sample(2) }"
+                        .as_bytes()
+                )
+    }
 }

@@ -263,6 +263,147 @@ example : attested (fun n : Nat => n) ⟨5,5,5,3⟩ ⟨5,5,5,[1,2,3]⟩
 example : attested (fun n : Nat => n) ⟨5,5,5,3⟩ ⟨5,5,5,[1,2,3]⟩
     ⟨8,8,8,5,true,2⟩ = some 5 := by decide
 
+/-! ## Rebuilding a release from the same recipe
+
+A key identifies a complete build request, including its options and target.
+The two producers can be different compilers. A failed build supplies no
+image. The inventory is part of the check, independently of byte equality. -/
+namespace Release
+
+variable {Key Image Compiler : Type}
+
+theorem perm_erase {α : Type} [DecidableEq α] {a : α} :
+    ∀ {l : List α}, a ∈ l → l.Perm (a :: l.erase a)
+  | [], h => nomatch h
+  | b :: l, h => by
+    by_cases hb : b = a
+    · subst hb
+      rw [List.erase_cons_head]
+    · have mem : a ∈ l := by
+        cases h with
+        | head => exact absurd rfl hb
+        | tail _ h => exact h
+      rw [List.erase_cons_tail (fun same => hb (eq_of_beq same))]
+      exact ((perm_erase mem).cons b).trans (.swap a b _)
+
+/-- The executable permutation test, proved without `Classical.choice`. -/
+theorem isPerm_iff {α : Type} [DecidableEq α] (l₁ l₂ : List α) :
+    l₁.isPerm l₂ = true ↔ l₁.Perm l₂ := by
+  induction l₁ generalizing l₂ with
+  | nil =>
+    cases l₂ with
+    | nil => exact ⟨fun _ => .nil, fun _ => rfl⟩
+    | cons b l₂ => exact ⟨fun h => Bool.noConfusion h, fun h => nomatch h.length_eq⟩
+  | cons a l₁ ih =>
+    simp only [List.isPerm, Bool.and_eq_true, List.contains_iff_mem, ih]
+    constructor
+    · intro ⟨mem, perm⟩
+      exact (perm.cons a).trans (perm_erase mem).symm
+    · intro perm
+      have mem : a ∈ l₂ := perm.mem_iff.mp List.mem_cons_self
+      exact ⟨mem, (perm.trans (perm_erase mem)).cons_inv⟩
+
+/-- One entry per requested product. The order of a report is immaterial. -/
+def compare [DecidableEq Key] [DecidableEq Image]
+    (plan : List Key) (files : List (Key × Image))
+    (early fixed : Key → Option Image) : Bool :=
+  decide (plan ≠ []) && decide plan.Nodup && (files.map Prod.fst).isPerm plan &&
+    files.all fun row =>
+      decide (early row.1 = some row.2 ∧ fixed row.1 = some row.2)
+
+theorem compare_iff [DecidableEq Key] [DecidableEq Image]
+    (plan : List Key) (files : List (Key × Image))
+    (early fixed : Key → Option Image) :
+    compare plan files early fixed = true ↔
+      (plan ≠ [] ∧ plan.Nodup ∧ (files.map Prod.fst).Perm plan) ∧
+      ∀ row ∈ files, early row.1 = some row.2 ∧ fixed row.1 = some row.2 := by
+  simp only [compare, Bool.and_eq_true, decide_eq_true_eq, isPerm_iff, List.all_eq_true,
+    and_assoc]
+
+/-- Every planned key has a unique image, even for a reordered report. -/
+theorem coverage [DecidableEq Key] [DecidableEq Image]
+    {plan : List Key} {files : List (Key × Image)} {early fixed : Key → Option Image}
+    (ok : compare plan files early fixed = true) {key : Key} (hk : key ∈ plan) :
+    ∃ image, (key, image) ∈ files ∧ early key = some image ∧ fixed key = some image ∧
+      ∀ other, (key, other) ∈ files → other = image := by
+  obtain ⟨⟨_, _, perm⟩, outputs⟩ := (compare_iff ..).mp ok
+  obtain ⟨⟨k, image⟩, row, eq⟩ := List.mem_map.mp (perm.mem_iff.mpr hk)
+  change k = key at eq
+  subst k
+  obtain ⟨a, c⟩ := outputs _ row
+  exact ⟨image, row, a, c, fun _ other => Option.some.inj ((outputs _ other).2.symm.trans c)⟩
+
+/-- The same input tree and recipe are used at every self-build. -/
+def generation (step : Compiler → Option Compiler) (seed : Compiler) : Nat → Option Compiler
+  | 0 => some seed
+  | n + 1 => (generation step seed n).bind step
+
+theorem stable {step : Compiler → Option Compiler} {seed a b c : Compiler}
+    (first : step seed = some a) (second : step a = some b) (third : step b = some c)
+    (eq : b = c) (n : Nat) : generation step seed (n + 2) = some c := by
+  subst c
+  induction n with
+  | zero => simp [generation, first, second]
+  | succ n ih =>
+    change (generation step seed (n + 2)).bind step = some b
+    rw [ih]
+    exact third
+
+/-- A successful comparison with A and C covers B and every later build.
+No assumption of an independent compiler occurs in this result. -/
+theorem all_builds [DecidableEq Key] [DecidableEq Image]
+    {plan : List Key} {files : List (Key × Image)} {step : Compiler → Option Compiler}
+    {seed a b c : Compiler} {build : Compiler → Key → Option Image}
+    (first : step seed = some a) (second : step a = some b) (third : step b = some c)
+    (eq : b = c) (ok : compare plan files (build a) (build c) = true)
+    {key : Key} (hk : key ∈ plan) :
+    ∃ image, (key, image) ∈ files ∧
+      ∀ n, (generation step seed (n + 1)).bind (fun stage => build stage key) = some image := by
+  obtain ⟨image, row, early, fixed, _⟩ := coverage ok hk
+  refine ⟨image, row, ?_⟩
+  intro n
+  cases n with
+  | zero => simpa [generation, first] using early
+  | succ n =>
+    rw [stable first second third eq n]
+    exact fixed
+
+/-- Independent compilation identifies the compiler. The checked witness and
+backend simulation then identify the behavior of each supplied executable.
+The correspondence of the release recipe to those passes is a premise. -/
+theorem executable [DecidableEq Key] [DecidableEq Image] {Src Ref Ir Obs : Type}
+    {plan : List Key} {files : List (Key × Image)}
+    {build : Compiler → Key → Option Image} {a : Compiler}
+    (ev : Evidence Compiler) (compileRef : Src → Ref) (execRef : Ref → Src → Compiler)
+    (execSelf : Compiler → Src → Compiler) (spec : Src → Compiler) (src : Src) (ref : Ref)
+    (fixed : ev.stage2 = ev.stage3) (ddc : ev.stage3 = ev.pathB)
+    (stage1B : compileRef src = ref) (stage2B : execRef ref src = ev.pathB)
+    (stage3A : execSelf ev.stage2 src = ev.stage3)
+    (faithful : execRef (compileRef src) src = spec src)
+    (ok : compare plan files (build a) (build ev.stage3) = true)
+    (lower : Key → Ir) (eval : Ir → Obs) (run : Image → Obs)
+    (verify : Ir → Ir → Bool) (emit : Ir → Option Image)
+    (sound : ∀ x y, verify x y = true → eval y = eval x)
+    (backend : ∀ opt image, emit opt = some image → run image = eval opt)
+    (recipe : ∀ key ∈ plan, ∀ image, build (spec src) key = some image →
+      ∃ opt, verify (lower key) opt = true ∧ emit opt = some image) :
+    ∀ key ∈ plan, ∃ image, (key, image) ∈ files ∧ run image = eval (lower key) := by
+  have compiler := (two_build_bytes ev compileRef execRef execSelf spec src ref
+    fixed ddc stage1B stage2B stage3A faithful).1
+  intro key hk
+  obtain ⟨image, row, _, matched, _⟩ := coverage ok hk
+  rw [← fixed, compiler] at matched
+  obtain ⟨opt, checked, generated⟩ := recipe key hk image matched
+  exact ⟨image, row, end_to_end_verified_codegen_simulation eval run verify emit
+    sound backend (lower key) opt image checked generated⟩
+
+example : compare [1, 2] [(2, 17), (1, 8)] (fun k => some (9 * k - 1))
+    (fun k => some (9 * k - 1)) = true := by decide
+example : compare [1, 2] [(1, 8), (1, 8)] (fun _ => some 8) (fun _ => some 8) = false := by decide
+example : compare [1] [(1, 8)] (fun _ => some 8) (fun _ => none) = false := by decide
+
+end Release
+
 end Vesper.BootstrapDdc
 
 #print axioms Vesper.BootstrapDdc.end_to_end_verified_codegen_simulation
@@ -276,3 +417,10 @@ end Vesper.BootstrapDdc
 #print axioms Vesper.BootstrapDdc.attested_obligations
 #print axioms Vesper.BootstrapDdc.two_build_bytes
 #print axioms Vesper.BootstrapDdc.two_build_ddc
+#print axioms Vesper.BootstrapDdc.Release.perm_erase
+#print axioms Vesper.BootstrapDdc.Release.isPerm_iff
+#print axioms Vesper.BootstrapDdc.Release.compare_iff
+#print axioms Vesper.BootstrapDdc.Release.coverage
+#print axioms Vesper.BootstrapDdc.Release.stable
+#print axioms Vesper.BootstrapDdc.Release.all_builds
+#print axioms Vesper.BootstrapDdc.Release.executable

@@ -885,23 +885,28 @@ fn create_child(
     if app == 0 {
         return Result::Err(error_of(widen_u64(ERROR_NOT_ENOUGH_MEMORY)));
     }
-    let sources: [u64; 3] = [input, output, errors];
-    let mut inherited: [u64; 3] = [0, 0, 0];
+    // `ChunkSeq`, not fixed arrays: slicing an array can abort, which a linear
+    // `Process` handler refuses.
+    let mut sources = ChunkSeq::new[u64]();
+    sources.push(input);
+    sources.push(output);
+    sources.push(errors);
+    let mut inherited = ChunkSeq::new[u64]();
     for index in 0..sources.len() {
-        match duplicate_stream(get64(in sources[0..sources.len()], index)) {
+        match duplicate_stream(get64(in sources.as_slice(), index)) {
             Result::Ok(handle) => {
-                inherited[index] = handle;
+                inherited.push(handle);
             },
             Result::Err(error) => {
-                close_streams(in inherited[0..index]);
+                close_streams(in inherited.as_slice());
                 return Result::Err(error);
             },
         }
     }
-    let (attributes, handles) = match startup_attributes(in inherited[0..inherited.len()]) {
+    let (attributes, handles) = match startup_attributes(in inherited.as_slice()) {
         Result::Ok(pair) => pair,
         Result::Err(error) => {
-            close_streams(in inherited[0..inherited.len()]);
+            close_streams(in inherited.as_slice());
             return Result::Err(error);
         },
     };
@@ -923,9 +928,9 @@ fn create_child(
         fill_and_flags: wrapping_shl_u64(widen_u64(STARTF_USESTDHANDLES), STARTUP_FLAGS_SHIFT),
         show_window_and_reserved: 0,
         reserved2: 0,
-        std_input: get64(in inherited[0..inherited.len()], widen_u64(stdin_stream())),
-        std_output: get64(in inherited[0..inherited.len()], widen_u64(stdout_stream())),
-        std_error: get64(in inherited[0..inherited.len()], widen_u64(stderr_stream())),
+        std_input: get64(in inherited.as_slice(), widen_u64(stdin_stream())),
+        std_output: get64(in inherited.as_slice(), widen_u64(stdout_stream())),
+        std_error: get64(in inherited.as_slice(), widen_u64(stderr_stream())),
         attributes,
     };
     let creation_flags = if extended {
@@ -955,7 +960,7 @@ fn create_child(
         free_heap_ptr(attributes);
         free_heap_ptr(handles);
     }
-    close_streams(in inherited[0..inherited.len()]);
+    close_streams(in inherited.as_slice());
     match created {
         Option::Some((ok, error)) => {
             if ok == 0 {
@@ -2373,6 +2378,8 @@ impl ProcChild {
 }
 
 const NANOSECONDS_PER_SECOND: u64 = 1000000000;
+// The largest count whose product with `NANOSECONDS_PER_SECOND` fits `u64`.
+const MAX_NANOS_MULTIPLIER: u64 = 18446744073;
 
 /// Publish the command's exit status and return the same code.
 @allow(
@@ -2429,21 +2436,38 @@ pub fn monotonic_nanos() -> Option[u64] eff [Ffi[StdProcess]] {
     counter_nanos(count.ticks, frequency.ticks)
 }
 
-// Split first to keep the nanosecond conversion representable across long uptimes.
-fn counter_nanos(ticks: u64, frequency: u64) -> Option[u64] {
+// `None` for a zero divisor. One handler per function: a linear `Process`
+// handler cannot prove a helper that nests them.
+fn quotient(dividend: u64, divisor: u64) -> Option[u64] {
     handle Fail[RuntimeError] in {
-        handle Fail[ArithOverflow] in {
-            let seconds = ticks / frequency;
-            let fraction = (ticks % frequency) * NANOSECONDS_PER_SECOND / frequency;
-            Option::Some(seconds * NANOSECONDS_PER_SECOND + fraction)
-        } with {
-            return value => value,
-            raise(_, _) => Option::None,
-        }
+        Option::Some(dividend / divisor)
     } with {
         return value => value,
         raise(_, _) => Option::None,
     }
+}
+
+// Split first to keep the nanosecond conversion representable across long uptimes.
+// `None` for a zero frequency or a result past `u64`.
+fn counter_nanos(ticks: u64, frequency: u64) -> Option[u64] {
+    let seconds = match quotient(ticks, frequency) {
+        Option::Some(seconds) => seconds,
+        Option::None => return Option::None,
+    };
+    let rest = ticks -% seconds *% frequency;
+    if seconds > MAX_NANOS_MULTIPLIER || rest > MAX_NANOS_MULTIPLIER {
+        return Option::None;
+    }
+    let fraction = match quotient(rest *% NANOSECONDS_PER_SECOND, frequency) {
+        Option::Some(fraction) => fraction,
+        Option::None => return Option::None,
+    };
+    let whole = seconds *% NANOSECONDS_PER_SECOND;
+    let nanos = whole +% fraction;
+    if nanos < whole {
+        return Option::None;
+    }
+    Option::Some(nanos)
 }
 
 /// Elapsed milliseconds from the platform monotonic clock.

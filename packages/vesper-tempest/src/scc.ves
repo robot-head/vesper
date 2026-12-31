@@ -1,0 +1,164 @@
+// Iterative Tarjan decomposition over the induced subgraph. Pending
+// vertices stay on the active stack until their root closes. A back edge
+// into a finished component cannot decrease a low link.
+use self::graph::Edge;
+use @vesper-std/sugar::guard;
+
+pub struct Graph {
+    offsets: ChunkSeq[u64],
+    pub edges: ChunkSeq[Edge],
+}
+
+pub fn word(in data: Slice[u64], i: u64) -> u64 {
+    data.try_get(i).unwrap_or(0)
+}
+
+impl Graph {
+    pub fn start(in self, v: u64) -> u64 {
+        word(in self.offsets.as_slice(), v)
+    }
+
+    pub fn end(in self, v: u64) -> u64 {
+        word(in self.offsets.as_slice(), v +% 1)
+    }
+}
+
+// Counting sort retains the model's ordering of a vertex's transitions.
+pub fn adjacency(n: u64, in input: Slice[Edge]) -> Graph {
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.resize(n +% 1, 0);
+    for e in input {
+        let count = word(in offsets.as_slice(), e.from);
+        offsets.try_set(e.from, count +% 1);
+    }
+    let mut cursors = ChunkSeq::new[u64]();
+    cursors.resize(n, 0);
+    let mut total: u64 = 0;
+    for i in 0..n {
+        let count = word(in offsets.as_slice(), i);
+        offsets.try_set(i, total);
+        cursors.try_set(i, total);
+        total = total +% count;
+    }
+    offsets.try_set(n, total);
+    let mut edges = ChunkSeq::new[Edge]();
+    edges.resize(total, Edge { from: 0, to: 0, label: 0 });
+    for e in input {
+        let at = word(in cursors.as_slice(), e.from);
+        edges.try_set(at, e);
+        cursors.try_set(e.from, at +% 1);
+    }
+    Graph { offsets, edges }
+}
+
+copy struct Visit {
+    vertex: u64,
+    cursor: u64,
+}
+
+struct Walk {
+    serial: ChunkSeq[u64],
+    low: ChunkSeq[u64],
+    active: ChunkSeq[u64],
+    frames: ChunkSeq[Visit],
+    next: u64,
+    roots: ChunkSeq[Option[u64]],
+}
+
+impl Walk {
+    fn enter(inout self.{serial, low, next, active, frames}: Walk, v: u64, start: u64) {
+        self.next = self.next +% 1;
+        self.serial.try_set(v, self.next);
+        self.low.try_set(v, self.next);
+        self.active.push(v);
+        self.frames.push(Visit { vertex: v, cursor: start });
+    }
+
+    fn lower(inout self.{low}: Walk, v: u64, value: u64) {
+        if value < word(in self.low.as_slice(), v) {
+            self.low.try_set(v, value);
+        }
+    }
+
+    fn close(inout self.{active, low, roots, frames, serial}: Walk, v: u64) {
+        let low = word(in self.low.as_slice(), v);
+        if low == word(in self.serial.as_slice(), v) {
+            loop {
+                guard let Option::Some(member) = self.active.pop() else {
+                    break;
+                };
+                self.roots.try_set(member, Option::Some(v));
+                if member == v {
+                    break;
+                }
+            }
+        }
+        if let Option::Some(parent) = self.frames.try_get(self.frames.len() -% 1) {
+            self.lower(parent.vertex, low);
+        }
+    }
+}
+
+pub fn components(in g: Graph, in allowed: Slice[bool]) -> ChunkSeq[Option[u64]] {
+    let mut walk = Walk {
+        serial: ChunkSeq::new[u64](),
+        low: ChunkSeq::new[u64](),
+        active: ChunkSeq::new[u64](),
+        frames: ChunkSeq::new[Visit](),
+        roots: ChunkSeq::new[Option[u64]](),
+        next: 0,
+    };
+    walk.serial.resize(allowed.len(), 0);
+    walk.low.resize(allowed.len(), 0);
+    walk.roots.resize(allowed.len(), Option::None);
+    for start in 0..allowed.len() {
+        if !allowed.try_get(start).unwrap_or(false) || word(in walk.serial.as_slice(), start) != 0 {
+            continue;
+        }
+        walk.enter(start, g.start(start));
+        loop {
+            guard let Option::Some(frame) = walk.frames.pop() else {
+                break;
+            };
+            let v = frame.vertex;
+            if frame.cursor == g.end(v) {
+                walk.close(v);
+                continue;
+            }
+            walk.frames.push(Visit { vertex: v, cursor: frame.cursor +% 1 });
+            if let Option::Some(edge) = g.edges.try_get(frame.cursor) {
+                let w = edge.to;
+                if allowed.try_get(w).unwrap_or(false) {
+                    let seen = word(in walk.serial.as_slice(), w);
+                    if seen == 0 {
+                        walk.enter(w, g.start(w));
+                    } else if let Option::Some(Option::None) = walk.roots.try_get(w) {
+                        walk.lower(v, seen);
+                    }
+                }
+            }
+        }
+    }
+    walk.roots
+}
+
+test {
+    fn test_closed_components_and_filtered_back_edge() -> bool {
+        let mut keep = ChunkSeq::new[bool]();
+        keep.resize(5, true);
+        keep.try_set(4, false);
+        let mut edges = ChunkSeq::new[Edge]();
+        edges.push(Edge { from: 2, to: 0, label: 0 });
+        edges.push(Edge { from: 1, to: 0, label: 0 });
+        edges.push(Edge { from: 0, to: 1, label: 0 });
+        edges.push(Edge { from: 2, to: 3, label: 0 });
+        edges.push(Edge { from: 3, to: 2, label: 0 });
+        edges.push(Edge { from: 0, to: 4, label: 0 });
+        edges.push(Edge { from: 4, to: 2, label: 0 });
+        let g = adjacency(5, in edges.as_slice());
+        let roots = components(in g, in keep.as_slice());
+        roots.try_get(1) == Option::Some(Option::Some(0))
+            && roots.try_get(3) == Option::Some(Option::Some(2))
+            && roots.try_get(4) == Option::Some(Option::None)
+    }
+}

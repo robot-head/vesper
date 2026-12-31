@@ -10,6 +10,16 @@ tiled(8) copy struct Entry {
     cold value: u64,
 }
 
+tiled(32) copy struct ReservedRow {
+    hot code: u32,
+    cold id: u64,
+}
+
+tiled(64) copy struct HeapRow {
+    hot code: u8,
+    cold id: u64,
+}
+
 // The final row crosses a 64 KiB boundary in both columns. Only
 // the initialized rows count against the region's logical capacity.
 const LAST_ROW: u64 = 8192;
@@ -109,6 +119,53 @@ fn snapshot() -> bool eff [Isa[Baseline128]] {
         && matches[Baseline128](in rows, 0) == 0
 }
 
+// A paid reservation permits every initial push without further charges.
+// The next row fits in the already mapped tile, but still charges the
+// region. Growth through a later tile preserves all previous columns.
+fn reserved_rows() -> bool eff [] {
+    region r(8192) {
+        let mut rows = TiledSeq::with_region[ReservedRow](in r, 33);
+        let before = r.used();
+        for i in 0..33 {
+            rows.push(ReservedRow { code: wrapping_u32(i), id: i +% 100 });
+        }
+        let steady = r.used() == before;
+        rows.push(ReservedRow { code: 33, id: 133 });
+        let charged = r.used() > before;
+        for i in 34..65 {
+            rows.push(ReservedRow { code: wrapping_u32(i), id: i +% 100 });
+        }
+        let grown = r.used();
+        rows.col_set[@code](32, 99);
+        steady
+            && charged
+            && rows.len() == 65
+            && rows.tile_count() == 3
+            && rows.col_get[@code](31) == 31
+            && rows.col_get[@code](32) == 99
+            && rows.col_get[@id](32) == 132
+            && rows.col_get[@id](33) == 133
+            && rows.col_get[@code](63) == 63
+            && rows.col_get[@code](64) == 64
+            && rows.col_get[@id](64) == 164
+            && r.used() == grown
+    }
+}
+
+fn heap_rows() -> bool {
+    let mut rows = TiledSeq::new[HeapRow]();
+    for i in 0..65 {
+        rows.push(HeapRow { code: wrapping_u8(i), id: i +% 100 });
+    }
+    rows.col_set[@code](64, 255);
+    rows.len() == 65
+        && rows.tile_count() == 2
+        && rows.col_get[@code](0) == 0
+        && rows.col_get[@code](63) == 63
+        && rows.col_get[@code](64) == 255
+        && rows.col_get[@id](64) == 164
+}
+
 fn main() -> u64 {
     let mut rows = one(1);
     for i in 0..6 {
@@ -125,6 +182,12 @@ fn main() -> u64 {
     }
     if !columns() {
         return 3;
+    }
+    if !reserved_rows() {
+        return 4;
+    }
+    if !heap_rows() {
+        return 5;
     }
     0
 }

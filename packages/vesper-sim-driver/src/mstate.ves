@@ -33,12 +33,14 @@ use @vesper/sim-session::{
     net_state_arrive,
     net_state_cancel_wait,
     net_state_crash,
+    net_state_cut_link,
     net_state_has_endpoint,
     net_state_heal,
     net_state_inbox,
     net_state_new,
     net_state_partition,
     net_state_send,
+    net_state_set_delay,
     net_state_take_queued,
     net_state_wait,
     sim_failure_table_new,
@@ -73,6 +75,7 @@ use @vesper/sim-session::{
 use @vesper/sim-session::failure::FailureTable;
 use @vesper/sim-session::process::ProcessTable;
 use self::decode::{DECODED, decode};
+use self::model::{CUT_LINK, HEAL_LINK, SET_DELAY};
 use self::world::{SimWork, sim_work};
 
 // The members of the model section and their positions in the sequence form.
@@ -122,6 +125,7 @@ const POS_FAULT_IN_FLIGHT: u64 = 1;
 const POS_FAULT_NETWORK: u64 = 0;
 const POS_FAULT_A: u64 = 1;
 const POS_FAULT_B: u64 = 2;
+const POS_FAULT_DELAY: u64 = 3;
 const POS_CHOICE_RECORDS: u64 = 0;
 const POS_CHOICE_TORN: u64 = 1;
 const POS_FAILURE_TARGET: u64 = 0;
@@ -134,6 +138,9 @@ pub const FAULT_CRASH: u64 = 0;
 pub const FAULT_RESTART: u64 = 1;
 pub const FAULT_PARTITION: u64 = 2;
 pub const FAULT_HEAL: u64 = 3;
+const FAULT_CUT_LINK: u64 = 4;
+const FAULT_HEAL_LINK: u64 = 5;
+const FAULT_SET_DELAY: u64 = 6;
 
 // The operations failure rules name, and their codes in the port's table.
 const FAIL_APPEND: u64 = 0;
@@ -298,8 +305,8 @@ pub struct Out {
     pub effects: ChunkSeq[u64],
     // The tasks of a restart, by their names.
     pub spawn_names: ChunkSeq[ChunkSeq[u8]],
-    // The process a crash ended, or NONE.
-    pub crashed: u64,
+    // The process a crash ended.
+    pub crashed: Option[u64],
     pub epoch: u64,
 }
 
@@ -318,7 +325,7 @@ pub fn out_new() -> Out {
         delivery_responses: ChunkSeq::new[ChunkSeq[u8]](),
         effects: ChunkSeq::new[u64](),
         spawn_names: ChunkSeq::new[ChunkSeq[u8]](),
-        crashed: NONE,
+        crashed: Option::None,
         epoch: 0,
     }
 }
@@ -361,18 +368,24 @@ fn text_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
     a.cmp(in b) < 0
 }
 
-fn find_name(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> u64 {
+fn find_name(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> Option[u64] {
     for i in 0..names.len() {
         match names.try_get(i) {
             Option::Some(name) => {
                 if same_text(in name.as_slice(), in wanted) {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => {},
         }
     }
-    NONE
+    Option::None
+}
+
+// The index a reference of the scenario names. Validation has checked that
+// every reference resolves.
+pub fn declared(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> u64 {
+    find_name(in names, in wanted).unwrap_or(0)
 }
 
 // ---- Events: the compact JSON serde writes for a `ModelEvent`.
@@ -553,7 +566,7 @@ fn put_decimal(inout t: ChunkSeq[u8], n: u64) {
 // `Debug` of a WAL error for a failed result, and whether it is a bound.
 fn put_wal_error(inout t: ChunkSeq[u8], r: WalResult) -> bool {
     match r {
-        WalResult::Ok(_) => false,
+        WalResult::WalOk(_) => false,
         WalResult::NotRecovered => {
             put_text(inout t, in "NotRecovered");
             false
@@ -591,14 +604,14 @@ fn put_wal_error(inout t: ChunkSeq[u8], r: WalResult) -> bool {
 
 fn wal_ok(r: WalResult) -> bool {
     match r {
-        WalResult::Ok(_) => true,
+        WalResult::WalOk(_) => true,
         _ => false,
     }
 }
 
 fn wal_value(r: WalResult) -> u64 {
     match r {
-        WalResult::Ok(v) => v,
+        WalResult::WalOk(v) => v,
         _ => 0,
     }
 }
@@ -677,14 +690,14 @@ fn put_owner(inout pairs: ChunkSeq[u64], endpoint: u64, process: u64) {
     pairs = next;
 }
 
-// The value of `name` in a map-valued member `endpoints`, or NONE.
-fn endpoint_of(in s: Doc, process: u64, in network: Slice[u8]) -> u64 {
+// The value of `name` in a map-valued member `endpoints`.
+fn endpoint_of(in s: Doc, process: u64, in network: Slice[u8]) -> Option[u64] {
     let map = sfield(in s, process, in MEMBER_ENDPOINTS, POS_PROCESS_ENDPOINTS);
     // A repeated network keeps its last address, as the map Rust reads does.
-    let mut address = NONE;
+    let mut address: Option[u64] = Option::None;
     for i in 0..entries(in s, map) {
         if str_is(in s, entry_key(in s, map, i), in network) {
-            address = number(in s, entry_value(in s, map, i));
+            address = Option::Some(number(in s, entry_value(in s, map, i)));
         }
     }
     address
@@ -718,7 +731,7 @@ pub fn model_new(in s: Doc, node: u64) -> Model {
         let log = item(in s, log_list, l);
         let name = text_of(in s, sfield(in s, log, in MEMBER_NAME, POS_LOG_NAME));
         let owner = text_of(in s, sfield(in s, log, in "process", POS_LOG_PROCESS));
-        log_process.push(find_name(in procs.as_slice(), in owner.as_slice()));
+        log_process.push(declared(in procs.as_slice(), in owner.as_slice()));
         log_delay.push(number(in s, sfield(in s, log, in "flush_delay_ns", POS_LOG_DELAY)));
         let limit = sfield(in s, log, in MEMBER_LIMITS, POS_LOG_LIMITS);
         let made = log_box_new(
@@ -742,7 +755,7 @@ pub fn model_new(in s: Doc, node: u64) -> Model {
         let mut pairs: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for p in 0..items(in s, processes) {
             let address = endpoint_of(in s, item(in s, processes, p), in name.as_slice());
-            if address != NONE {
+            if let Option::Some(address) = address {
                 put_owner(inout pairs, address, p);
             }
         }
@@ -830,12 +843,11 @@ fn failure_rules(
     for r in 0..items(in s, rule_list) {
         let rule = item(in s, rule_list, r);
         let target = text_of(in s, sfield(in s, rule, in "target", POS_FAILURE_TARGET));
-        let mut id = find_name(in net_names.as_slice(), in target.as_slice());
-        if id != NONE {
-            id = id +% log_names.len();
-        } else {
-            id = find_name(in log_names.as_slice(), in target.as_slice());
-        }
+        // Network targets follow the log targets.
+        let id = match find_name(in net_names.as_slice(), in target.as_slice()) {
+            Option::Some(net) => net +% log_names.len(),
+            Option::None => declared(in log_names.as_slice(), in target.as_slice()),
+        };
         let operation = sfield(in s, rule, in "operation", POS_FAILURE_OPERATION);
         let op = if str_is(in s, operation, in NAME_APPEND.as_bytes()) {
             FAIL_APPEND
@@ -899,16 +911,25 @@ fn put_net(inout m.{nets}: Model, i: u64, sink b: NetBox) {
 }
 
 // The process that owns `endpoint` of network `net`.
-fn owner_of(in m: Model, net: u64, endpoint: u64) -> u64 {
+fn owner_of(in m: Model, net: u64, endpoint: u64) -> Option[u64] {
     for i in 0..(m.owners.len() / OWNER_WORDS) {
         let at = i *% OWNER_WORDS;
         if word(in m.owners.as_slice(), at +% OWNER_NET) == net
             && word(in m.owners.as_slice(), at +% OWNER_ENDPOINT) == endpoint
         {
-            return word(in m.owners.as_slice(), at +% OWNER_PROCESS);
+            return Option::Some(word(in m.owners.as_slice(), at +% OWNER_PROCESS));
         }
     }
-    NONE
+    Option::None
+}
+
+// Whether the process that owns an address is up; an address nobody owns is
+// not.
+fn owner_is_up(in m: Model, owner: Option[u64]) -> bool {
+    match owner {
+        Option::Some(process) => sim_process_table_is_up(in m.table, process),
+        Option::None => false,
+    }
 }
 
 // The failure target id of a log or network index.
@@ -1299,13 +1320,13 @@ fn take_message(inout b.{ids, texts}: NetBox, id: u64) -> ChunkSeq[u8] {
     text
 }
 
-fn message_to(in b: NetBox, id: u64) -> u64 {
+fn message_to(in b: NetBox, id: u64) -> Option[u64] {
     for i in 0..b.ids.len() {
         if holds_id(in b.ids, i, id) {
-            return word(in b.tos.as_slice(), i);
+            return Option::Some(word(in b.tos.as_slice(), i));
         }
     }
-    NONE
+    Option::None
 }
 
 // `send`: a message into flight, or a failure, an unreachable address or a
@@ -1313,7 +1334,6 @@ fn message_to(in b: NetBox, id: u64) -> u64 {
 pub fn op_net_send(
     inout m: Model,
     net: u64,
-    process: u64,
     in task: Slice[u8],
     now: u64,
     to: u64,
@@ -1357,8 +1377,7 @@ pub fn op_net_send(
         o.code = STEP_IMMEDIATE;
         return;
     }
-    let owner = owner_of(in m, net, to);
-    let up = sim_process_table_is_up(in m.table, owner);
+    let up = owner_is_up(in m, owner_of(in m, net, to));
     let outcome = net_state_send(inout b.net, from, to, message.len(), now, up);
     let mut id: u64 = 0;
     let mut deliver_at: u64 = 0;
@@ -1565,9 +1584,11 @@ fn fire_deliver_with_buffers(
 ) {
     let name = net_name(in m, net);
     let mut b = take_net(inout m, net);
-    let to = message_to(in b, message);
-    let owner = owner_of(in m, net, to);
-    let up = sim_process_table_is_up(in m.table, owner);
+    let owner = match message_to(in b, message) {
+        Option::Some(to) => owner_of(in m, net, to),
+        Option::None => Option::None,
+    };
+    let up = owner_is_up(in m, owner);
     match net_state_arrive(inout b.net, message, up) {
         ArriveOutcome::UnknownMessage => {},
         ArriveOutcome::Handed(request) => {
@@ -1720,28 +1741,28 @@ fn name_order(in names: Slice[ChunkSeq[u8]]) -> ChunkSeq[u64] {
     let mut used: ChunkSeq[bool] = ChunkSeq::new[bool]();
     used.resize(names.len(), false);
     for _ in 0..names.len() {
-        let mut best = NONE;
+        let mut best: Option[u64] = Option::None;
         for i in 0..names.len() {
             if used.try_get(i).unwrap_or(true) {
                 continue;
             }
-            if best == NONE {
-                best = i;
-            } else {
+            if let Option::Some(b) = best {
                 match names.try_get(i) {
-                    Option::Some(a) => match names.try_get(best) {
+                    Option::Some(a) => match names.try_get(b) {
                         Option::Some(c) => {
                             if text_less(in a.as_slice(), in c.as_slice()) {
-                                best = i;
+                                best = Option::Some(i);
                             }
                         },
                         Option::None => {},
                     },
                     Option::None => {},
                 }
+            } else {
+                best = Option::Some(i);
             }
         }
-        if best != NONE {
+        if let Option::Some(best) = best {
             let _ = used.try_set(best, true);
             order.push(best);
         }
@@ -1773,7 +1794,7 @@ pub fn fire_crash(
         put_text(inout o.message, in " is already down");
         return;
     }
-    o.crashed = process;
+    o.crashed = Option::Some(process);
     o.epoch = epoch;
     let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
     ev_open(inout t, in "crash");
@@ -1878,9 +1899,9 @@ pub fn fire_crash_endpoints(
         }
         let endpoint = number(in s, entry_value(in s, map, at));
         let net = find_name(in m.net_names.as_slice(), in network.as_slice());
-        if net == NONE {
+        let Option::Some(net) = net else {
             continue;
-        }
+        };
         let mut b = take_net(inout m, net);
         let ids = net_state_inbox(in b.net, endpoint);
         for i in 0..ids.len() {
@@ -1945,34 +1966,46 @@ pub fn ev_restart(
     o.events.push(sink t);
 }
 
-// A partition (`heal` false) or heal of the link between `a` and `b`.
-pub fn fire_partition(
-    inout m: Model,
-    net: u64,
-    a: u64,
-    b: u64,
-    heal: bool,
-    now: u64,
-    inout o.{events}: Out,
-) {
+// Change the link at the scheduled instant. A cut affects delivery as
+// well as submission, while a delay changes only future submissions.
+pub fn fire_link(inout m: Model, in info: FaultInfo, now: u64, inout o.{events}: Out) {
+    let net = info.network;
+    let a = info.a;
+    let b = info.b;
     let name = net_name(in m, net);
     let mut nb = take_net(inout m, net);
-    let changed = if heal {
-        net_state_heal(inout nb.net, a, b)
-    } else {
-        net_state_partition(inout nb.net, a, b)
-    };
-    put_net(inout m, net, sink nb);
     let mut t: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if heal {
+    let symmetric = info.kind == FAULT_PARTITION || info.kind == FAULT_HEAL;
+    if info.kind == FAULT_HEAL {
         ev_open(inout t, in "healed");
-    } else {
+    } else if info.kind == FAULT_PARTITION {
         ev_open(inout t, in "partitioned");
+    } else if info.kind == FAULT_SET_DELAY {
+        ev_open(inout t, in SET_DELAY);
+    } else if info.kind == FAULT_CUT_LINK {
+        ev_open(inout t, in CUT_LINK);
+    } else {
+        ev_open(inout t, in HEAL_LINK);
     }
     ev_str(inout t, in "network", in name.as_slice());
-    ev_num(inout t, in "a", a);
-    ev_num(inout t, in "b", b);
-    ev_bool(inout t, in "changed", changed);
+    let from = if symmetric { "a" } else { "from" };
+    let to = if symmetric { "b" } else { "to" };
+    ev_num(inout t, in from, a);
+    ev_num(inout t, in to, b);
+    if info.kind == FAULT_SET_DELAY {
+        net_state_set_delay(inout nb.net, a, b, info.delay_ns);
+        ev_num(inout t, in "delay_ns", info.delay_ns);
+    } else {
+        let changed = if info.kind == FAULT_HEAL {
+            net_state_heal(inout nb.net, a, b)
+        } else if info.kind == FAULT_PARTITION {
+            net_state_partition(inout nb.net, a, b)
+        } else {
+            net_state_cut_link(inout nb.net, a, b, info.kind == FAULT_CUT_LINK)
+        };
+        ev_bool(inout t, in "changed", changed);
+    }
+    put_net(inout m, net, sink nb);
     ev_num(inout t, in "at_ns", now);
     ev_close(inout t);
     o.events.push(sink t);
@@ -2129,14 +2162,15 @@ fn hex_digit(n: u8) -> u8 {
 pub struct FaultInfo {
     pub kind: u64,
     pub at_ns: u64,
-    // The process it names, by index, or NONE.
+    // The process a crash or restart names, by index.
     pub process: u64,
     // The `in_flight` map of a crash.
     pub in_flight: u64,
-    // The network it names, by index, or NONE.
+    // The network any other fault names, by index.
     pub network: u64,
     pub a: u64,
     pub b: u64,
+    pub delay_ns: u64,
 }
 
 pub fn fault_count(in s: Doc, node: u64) -> u64 {
@@ -2157,11 +2191,12 @@ pub fn fault_info(in s: Doc, node: u64, in m: Model, index: u64) -> FaultInfo {
     let mut info = FaultInfo {
         kind: FAULT_CRASH,
         at_ns: number(in s, sfield(in s, fault, in "at_ns", POS_FAULT_AT)),
-        process: NONE,
+        process: 0,
         in_flight: NONE,
-        network: NONE,
+        network: 0,
         a: 0,
         b: 0,
+        delay_ns: 0,
     };
     if str_is(in s, tag, in "crash".as_bytes()) {
         info.kind = FAULT_CRASH;
@@ -2170,17 +2205,27 @@ pub fn fault_info(in s: Doc, node: u64, in m: Model, index: u64) -> FaultInfo {
         info.kind = FAULT_RESTART;
     } else if str_is(in s, tag, in "partition".as_bytes()) {
         info.kind = FAULT_PARTITION;
+    } else if str_is(in s, tag, in CUT_LINK.as_bytes()) {
+        info.kind = FAULT_CUT_LINK;
+    } else if str_is(in s, tag, in HEAL_LINK.as_bytes()) {
+        info.kind = FAULT_HEAL_LINK;
+    } else if str_is(in s, tag, in SET_DELAY.as_bytes()) {
+        info.kind = FAULT_SET_DELAY;
+        info.delay_ns = number(in s, sfield(in s, payload, in "delay_ns", POS_FAULT_DELAY));
     } else {
         info.kind = FAULT_HEAL;
     }
     if info.kind == FAULT_CRASH || info.kind == FAULT_RESTART {
         let name = text_of(in s, sfield(in s, payload, in "process", POS_FAULT_PROCESS));
-        info.process = find_name(in m.procs.as_slice(), in name.as_slice());
+        info.process = declared(in m.procs.as_slice(), in name.as_slice());
     } else {
         let name = text_of(in s, sfield(in s, payload, in "network", POS_FAULT_NETWORK));
-        info.network = find_name(in m.net_names.as_slice(), in name.as_slice());
-        info.a = number(in s, sfield(in s, payload, in "a", POS_FAULT_A));
-        info.b = number(in s, sfield(in s, payload, in "b", POS_FAULT_B));
+        info.network = declared(in m.net_names.as_slice(), in name.as_slice());
+        let symmetric = info.kind == FAULT_PARTITION || info.kind == FAULT_HEAL;
+        let from = if symmetric { "a" } else { "from" };
+        let to = if symmetric { "b" } else { "to" };
+        info.a = number(in s, sfield(in s, payload, in from, POS_FAULT_A));
+        info.b = number(in s, sfield(in s, payload, in to, POS_FAULT_B));
     }
     info
 }
@@ -2195,11 +2240,11 @@ pub fn restart_tasks(in s: Doc, node: u64, p: u64) -> u64 {
 }
 
 // The address of process `p` on the network `network`.
-pub fn model_endpoint(in s: Doc, node: u64, p: u64, in network: Slice[u8]) -> u64 {
+pub fn model_endpoint(in s: Doc, node: u64, p: u64, in network: Slice[u8]) -> Option[u64] {
     endpoint_of(in s, process_node(in s, node, p), in network)
 }
 
-pub fn index_of(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> u64 {
+pub fn index_of(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> Option[u64] {
     find_name(in names, in wanted)
 }
 

@@ -1,6 +1,5 @@
-// The command line of `vesper-bench` (crates/vesper-tools/src/bench.rs
-// `options`): the options, their parser and the texts it fails with, as the
-// Rust tool prints them.
+// The command line shared by the driver and its layout children.
+use @vesper/bench::{ContractOut, LINE_BYTES, MAX_BATCH_SLOTS, empty_contract};
 use @vesper/tool-kit::{
     Arguments,
     argument,
@@ -10,8 +9,17 @@ use @vesper/tool-kit::{
     push_decimal,
     same,
 };
+use @vesper/tool-kit::json_out::{
+    JsonOut,
+    begin_object,
+    end_object,
+    json_out,
+    key,
+    string_bytes,
+    unsigned,
+};
 
-pub const BENCH_HELP: Str = "Usage: vesper bench FILE [options]\n\nCompile checked finite scalar source kernels before paired A/B/B/A measurement\n(B/A/A/B in every second epoch).\nThe default baseline is a separately compiled copy of FILE.\n\n  --baseline FILE          Local baseline source\n  --compare git:REV        Baseline is FILE as committed at REV, resolved with\n                           git and cached as a baseline archive in the Loom CAS\n                           (--store DIR, default $VESPER_STORE or\n                           ~/.vesper/store); a cached archive is reused\n  --store DIR              Loom CAS directory for --compare\n  --entry NAME             Candidate no-argument entry (default: main)\n  --baseline-entry NAME    Baseline entry (default: candidate entry)\n  --samples N              Measured epochs, 1..64 (default: 12)\n  --warmup N               Report-excluded warmup epochs, 0..64 (default: 1)\n  --iterations N           Calls per measured window, 1..65536 (default: 128)\n  --pmu                    Strictly require real hardware counter observations\n  --pmu-provider group|rdpmc|kpc\n                           Counter mechanism (implies --pmu). group: Linux\n                           perf_event_open group-read syscalls (default);\n                           rdpmc: Linux x86_64 user-space RDPMC via the perf\n                           mmap page; kpc: macOS AArch64 kperf fixed counters,\n                           root only\n  --metric time|cycles|instructions\n                           Selected metric (default: time); counters imply --pmu\n  --max-regression-bp N     Gate the SELECTED metric with the paired-median 95% CI;\n                           a time gate over windows under 1000 ns is\n                           inconclusive\n  --signed-rank            Exact fractional paired differences, up to 32 pairs\n                           (measured epochs or layouts, no gate)\n  --randomize-layout N     Stabilizer-style: run N (6..32) child processes, each\n                           with its own heap offset, stack padding and\n                           environment size, and report whether the A/B\n                           difference survives layout randomization\n  --layout-seed N          Seed for --randomize-layout (default: 0)\n  --deterministic          Simulated-clock mode: count Vesper evaluator steps\n                           per call (exact, zero variance) instead of timing\n                           native code; gates compare the exact ratio\n  --asm                    Print the measured functions' CLIF with\n                           vectorization evidence, and their machine-code\n                           listing where the compiler has a disassembler\n  --expect-vectorized      Fail unless the candidate's compiled functions\n                           contain vector (SIMD) instructions\n  --expect-zero-alloc      Count heap allocations of the measuring thread in\n                           every measured window; fail unless all are zero\n  --pmu-events LIST        Extra counters, comma-separated: ref-cycles,\n                           l1d-read-misses, llc-read-misses, branch-mispredicts,\n                           simd-ops, tma-slots, tma-backend-bound (Linux perf;\n                           each reported as counted or unavailable), plus\n                           per-window 64-byte PmuSampleWire records\n  --json                   Machine-readable report, including failures\n  -h, --help               Show help\n\nInputs: bounded regular UTF-8 files containing ordinary nongeneric functions\nwith scalar parameters and results, pure except for eff [Isa[..]]; the entry\ntakes no arguments and is pure. Bodies may\nloop (`for` over an integer range, `while`, `loop`) and hold `Vec` and `Mask`\nlocals. A looping kernel must return within 50000000 evaluator steps, and one\nrun of the command within 10 seconds of measurement.\nRecursive/indirect/aggregate/imported/fallible kernels are unsupported.\nMeasurements: std::time::Instant nanoseconds, including dispatch, loop\nand result-storage overhead. Optional PMU counts include clock/observer dispatch boundary overhead.\nUnavailable PMU is inconclusive with no clock fallback and reports why (for\nexample no hardware PMU device, perf_event_paranoid, or kpc without root).\nPMU availability supplies no evidence about allocation or SIMD.\nDeterministic steps are a cost model of the reference evaluator, not machine\ncycles. Vectorization evidence inspects CLIF value types (exact for Cranelift)\nand lists vector-register machine instructions.\nLayout randomization moves data and stack placement, not machine code. Causal\nprofiling is a library API (@vesper/bench-causal) for instrumented host\nthreads; this command does not run it.\nThe elapsed budget is checked between\nwindows, not a hard timeout. Exact large ratio bounds are decimal JSON strings.\nWithout an explicit threshold this command measures; it does not enforce a gate.\n";
+pub const BENCH_HELP: Str = "Usage: vesper bench FILE [options]\n\nCompile both kernels, warm up and collect paired A/B/B/A epochs\n(B/A/A/B in every second epoch).\nBy default the baseline is a separately compiled copy of FILE.\n\n  --baseline FILE          Local baseline source\n  --compare git:REV        Read FILE at REV and cache the archive in the Loom CAS\n  --store DIR              CAS directory (default $VESPER_STORE or ~/.vesper/store)\n  --entry NAME             Sole @bench function or main by default\n  --baseline-entry NAME    Baseline entry (default is the candidate entry)\n  --input FILE             Supply an AlignedSlice[u8, 64] of 1..131072 bytes\n  --input-bytes N          Bytes processed per call for a fixed-size kernel\n  --samples N              Measured epochs, 1..64 (default 12)\n  --warmup N               Excluded warmup epochs, 0..64 (default 1)\n  --iterations N           Calls per window, 1..65536 (default 128)\n  --pmu                    Require hardware counter observations\n  --pmu-provider group|rdpmc|kpc\n                           Linux perf group reads (default), Linux perf mmap\n                           reads (x86_64 RDPMC or AArch64 PMUv3), or Apple\n                           Silicon kperf fixed counters (root only)\n  --metric time|cycles|instructions\n                           Selected metric (default time, counters imply --pmu)\n  --pmu-events LIST        Comma-separated ref-cycles,l1d-read-misses,\n                           llc-read-misses,branch-mispredicts,simd-ops,\n                           tma-slots,tma-backend-bound. Includes 64-byte\n                           PmuSampleWire records with availability masks.\n  --max-regression-bp N    Gate the selected metric's paired median ratio (95% CI);\n                           a time gate over windows under 1000 ns is\n                           inconclusive\n  --signed-rank            Exact signed-rank probability for up to 32 pairs\n  --randomize-layout N     Measure 6..32 child processes with varied code,\n                           heap, stack and environment layouts\n  --layout-seed N          Seed for layout randomization (default 0)\n  --deterministic          Count evaluator steps and replay the SimPulse clock\n  --causal                 Sweep virtual speedups on a Pulse worker shard and\n                           report throughput and p99 at the progress point\n  --asm                    Export CLIF, vector counts and object BLAKE3 digests\n  --expect-vectorized      Require compiled SIMD instructions in the candidate\n  --expect-zero-alloc      Require zero measured kernel heap allocations\n  --json                   Machine-readable report, including failures\n  -h, --help               Show help\n\nInputs: bounded regular UTF-8 files containing functions with scalar parameters\nand results, pure except for eff [Isa[..]]; the entry is pure and takes no\narguments. Bodies may loop (`for` over an integer range, `while`, `loop`) and\nhold `Vec` and `Mask` locals. A looping kernel must return within 50000000\nevaluator steps, and one run of the command within 10 seconds of measurement.\nAn `@bench` kernel may instead take aligned byte input, with optional\nregion-backed tiled storage, or be a BenchHarness linear batch. Recursive calls,\nforeign calls and unbounded work are refused.\n@bench enforces zero_alloc, expect_vectorized, max_cycles,\nmax_instructions_per_byte, max_l1d_misses_per_op and stabilizer_pages.\nCounter gates require hardware evidence. Unavailable PMU is inconclusive with no\nclock fallback and reports why (for example no hardware PMU device,\nperf_event_paranoid, or kpc without root).\nDeterministic steps model cost and cannot establish hardware timing.\nMeasured windows include dispatch and result storage. Compilation, linear\nsetup and teardown run outside them. The elapsed budget is checked between\nwindows. JSON stores exact large integers as decimal strings.\nWithout an explicit threshold or an `@bench` limit this command measures; it\ndoes not enforce a gate.\n";
 
 const FLAG_HELP_SHORT: Str = "-h";
 const FLAG_HELP_LONG: Str = "--help";
@@ -33,6 +41,9 @@ const FLAG_METRIC: Str = "--metric";
 const FLAG_BASELINE: Str = "--baseline";
 const FLAG_ENTRY: Str = "--entry";
 const FLAG_BASELINE_ENTRY: Str = "--baseline-entry";
+const FLAG_INPUT: Str = "--input";
+const FLAG_INPUT_BYTES: Str = "--input-bytes";
+const FLAG_CAUSAL: Str = "--causal";
 const FLAG_SAMPLES: Str = "--samples";
 const FLAG_WARMUP: Str = "--warmup";
 const FLAG_ITERATIONS: Str = "--iterations";
@@ -54,16 +65,16 @@ const REQUIRES_AN_INTEGER: Str = " requires a nonnegative integer";
 const DEFAULT_EPOCHS: u64 = 12;
 const DEFAULT_WARMUP: u64 = 1;
 const DEFAULT_ITERATIONS: u64 = 128;
-const MAX_EPOCHS: u64 = 64;
+pub const MAX_EPOCHS: u64 = 64;
 const MAX_WARMUP: u64 = 64;
-const MAX_ITERATIONS: u64 = 65536;
-const MAX_CALLS: u64 = 1000000;
+const MAX_ITERATIONS: u64 = MAX_BATCH_SLOTS;
+pub const MAX_CALLS: u64 = 1000000;
 // Every epoch runs the baseline and the candidate twice (A/B/B/A).
-const WINDOWS_PER_EPOCH: u64 = 4;
+pub const WINDOWS_PER_EPOCH: u64 = 4;
 const MIN_LAYOUT_RUNS: u64 = 6;
 const MAX_LAYOUT_RUNS: u64 = 64;
 const MAX_REQUESTED_LAYOUTS: u64 = 32;
-const MAX_SIGNED_RANK_PAIRS: u64 = 32;
+pub use @vesper/bench::MAX_SIGNED_RANK_PAIRS;
 const MIN_REGRESSION_BP: i64 = -9999;
 const U32_MAX: u64 = 4294967295;
 const I64_MAGNITUDE_LIMIT: u64 = 9223372036854775807;
@@ -93,6 +104,7 @@ pub copy enum Provider {
 }
 
 // The hardware events `--pmu-events` can name, in `HardwareEvent::ALL` order.
+pub const EVENT_L1D_READ_MISSES: u64 = 1;
 pub const EVENT_NAMES: Str = "ref-cycles,l1d-read-misses,llc-read-misses,branch-mispredicts,simd-ops,tma-slots,tma-backend-bound";
 
 // What the command line asked for.
@@ -100,6 +112,18 @@ pub struct Options {
     pub path: ChunkSeq[u8],
     pub baseline: ChunkSeq[u8],
     pub has_baseline: bool,
+    pub explicit_entry: bool,
+    pub explicit_baseline_entry: bool,
+    pub explicit_epochs: bool,
+    pub explicit_zero_alloc: bool,
+    pub input_bytes: u64,
+    pub input_path: ChunkSeq[u8],
+    pub input_frame: ChunkSeq[u8],
+    pub input_blake3: ChunkSeq[u8],
+    pub pinned_cpu: Option[u64],
+    pub has_contract: bool,
+    pub contract: ContractOut,
+    pub causal: bool,
     pub entry: ChunkSeq[u8],
     pub baseline_entry: ChunkSeq[u8],
     pub epochs: u64,
@@ -137,11 +161,74 @@ pub struct Options {
     pub events: ChunkSeq[u64],
 }
 
+pub const INPUT_MEMBER: Str = "input";
+
+// A declared work size is not proof of the contents of a file. Only a
+// snapshot compiled into both libraries has a digest and alignment.
+pub fn input_document(in o: Options) -> ChunkSeq[u8] {
+    let mut w = json_out(false);
+    if o.input_bytes != 0 {
+        begin_object(inout w);
+        if !o.input_blake3.is_empty() {
+            key(inout w, in "alignment");
+            unsigned(inout w, LINE_BYTES);
+            key(inout w, in "blake3");
+            string_bytes(inout w, in o.input_blake3.as_slice());
+        }
+        key(inout w, in "bytes_per_call");
+        unsigned(inout w, o.input_bytes);
+        end_object(inout w);
+    }
+    w.bytes
+}
+
+pub fn write_input(inout w: JsonOut, in o: Options) {
+    if o.input_bytes != 0 {
+        key(inout w, in INPUT_MEMBER);
+        w.bytes.extend(in input_document(in o).as_slice());
+    }
+}
+
+pub fn input_text(inout text: ChunkSeq[u8], in o: Options) {
+    if o.input_bytes != 0 {
+        text.extend(in "input bytes per call: ".as_bytes());
+        push_decimal(inout text, o.input_bytes);
+        if !o.input_blake3.is_empty() {
+            text.extend(in "  blake3: ".as_bytes());
+            text.extend(in o.input_blake3.as_slice());
+        }
+        text.push(LINE_FEED);
+    }
+}
+
+// Both arms use the candidate's requested layout pool.
+pub fn layout_count(in o: Options) -> u64 {
+    if o.contract.has_stabilizer_pages {
+        o.contract.stabilizer_pages
+    } else if !o.deterministic && (o.has_compare || o.has_baseline || o.has_layout_run) {
+        o.epochs
+    } else {
+        0
+    }
+}
+
 pub fn options_new() -> Options {
     Options {
         path: ChunkSeq::new[u8](),
         baseline: ChunkSeq::new[u8](),
         has_baseline: false,
+        explicit_entry: false,
+        explicit_baseline_entry: false,
+        explicit_epochs: false,
+        explicit_zero_alloc: false,
+        input_bytes: 0,
+        input_path: ChunkSeq::new[u8](),
+        input_frame: ChunkSeq::new[u8](),
+        input_blake3: ChunkSeq::new[u8](),
+        pinned_cpu: Option::None,
+        has_contract: false,
+        contract: empty_contract(),
+        causal: false,
         entry: text(in DEFAULT_ENTRY),
         baseline_entry: ChunkSeq::new[u8](),
         epochs: DEFAULT_EPOCHS,
@@ -268,7 +355,7 @@ fn event_index(in name: Slice[u8]) -> Option[u64] {
     Option::None
 }
 
-fn has_event(in events: Slice[u64], index: u64) -> bool {
+pub fn has_event(in events: Slice[u64], index: u64) -> bool {
     for i in 0..events.len() {
         match events.try_get(i) {
             Option::Some(e) => {
@@ -402,7 +489,7 @@ fn forward(inout o.{forwarded}: Options, in flag: Slice[u8], in value: Slice[u8]
 // How a parse ended: the options are good, `--help` was asked for, or the
 // error text says what is wrong.
 pub copy enum Parse {
-    Ready,
+    OptionsReady,
     Help,
     Failed,
 }
@@ -457,6 +544,13 @@ pub fn parse(
         baseline,
         baseline_entry,
         compare,
+        causal,
+        explicit_entry,
+        explicit_baseline_entry,
+        explicit_epochs,
+        explicit_zero_alloc,
+        input_bytes,
+        input_path,
         deterministic,
         entry,
         epochs,
@@ -501,6 +595,9 @@ pub fn parse(
             return Parse::Help;
         } else if is_flag(in flag, FLAG_JSON) {
             step = 1;
+        } else if is_flag(in flag, FLAG_CAUSAL) {
+            o.causal = true;
+            step = 1;
         } else if is_flag(in flag, FLAG_COMPARE) {
             let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
             if !take_value(in args, i, in flag, inout value, inout error) {
@@ -535,12 +632,16 @@ pub fn parse(
             step = 1;
         } else if is_flag(in flag, FLAG_ASM) {
             o.asm = true;
+            forward(inout o, in flag, in "".as_bytes(), false);
             step = 1;
         } else if is_flag(in flag, FLAG_EXPECT_VECTORIZED) {
             o.expect_vectorized = true;
+            forward(inout o, in flag, in "".as_bytes(), false);
             step = 1;
         } else if is_flag(in flag, FLAG_EXPECT_ZERO_ALLOC) {
             o.expect_zero_alloc = true;
+            o.explicit_zero_alloc = true;
+            forward(inout o, in flag, in "".as_bytes(), false);
             step = 1;
         } else if is_flag(in flag, FLAG_PMU_EVENTS) {
             let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -550,6 +651,7 @@ pub fn parse(
             if !take_events(in value.as_slice(), inout o, inout error) {
                 return Parse::Failed;
             }
+            forward(inout o, in flag, in value.as_slice(), true);
         } else if is_flag(in flag, FLAG_PMU) {
             o.pmu = true;
             forward(inout o, in flag, in "".as_bytes(), false);
@@ -618,11 +720,23 @@ pub fn parse(
             o.baseline = copy_bytes(in value.as_slice());
             o.has_baseline = true;
             forward(inout o, in flag, in value.as_slice(), true);
+        } else if is_flag(in flag, FLAG_INPUT) {
+            let mut value = ChunkSeq::new[u8]();
+            if !take_value(in args, i, in flag, inout value, inout error) {
+                return Parse::Failed;
+            }
+            if value.is_empty() || !o.input_path.is_empty() {
+                error.extend(in "--input requires one nonempty file path".as_bytes());
+                return Parse::Failed;
+            }
+            o.input_path = copy_bytes(in value.as_slice());
+            forward(inout o, in flag, in value.as_slice(), true);
         } else if is_flag(in flag, FLAG_ENTRY) {
             let mut value: ChunkSeq[u8] = ChunkSeq::new[u8]();
             if !take_value(in args, i, in flag, inout value, inout error) {
                 return Parse::Failed;
             }
+            o.explicit_entry = true;
             o.entry = copy_bytes(in value.as_slice());
             forward(inout o, in flag, in value.as_slice(), true);
         } else if is_flag(in flag, FLAG_BASELINE_ENTRY) {
@@ -630,10 +744,12 @@ pub fn parse(
             if !take_value(in args, i, in flag, inout value, inout error) {
                 return Parse::Failed;
             }
+            o.explicit_baseline_entry = true;
             o.baseline_entry = copy_bytes(in value.as_slice());
             forward(inout o, in flag, in value.as_slice(), true);
         } else if is_flag(in flag, FLAG_SAMPLES)
             || is_flag(in flag, FLAG_WARMUP)
+            || is_flag(in flag, FLAG_INPUT_BYTES)
             || is_flag(in flag, FLAG_ITERATIONS)
         {
             let mut n: u64 = 0;
@@ -641,7 +757,16 @@ pub fn parse(
                 return Parse::Failed;
             }
             if is_flag(in flag, FLAG_SAMPLES) {
+                o.explicit_epochs = true;
                 o.epochs = n;
+            } else if is_flag(in flag, FLAG_INPUT_BYTES) {
+                if n == 0 {
+                    error.extend(
+                        in "--input-bytes requires a positive byte count per call".as_bytes()
+                    );
+                    return Parse::Failed;
+                }
+                o.input_bytes = n;
             } else if is_flag(in flag, FLAG_WARMUP) {
                 o.warmup = n;
             } else {
@@ -689,10 +814,17 @@ pub fn parse(
         error.extend(in "bench requires a source file; see bench --help".as_bytes());
         return Parse::Failed;
     }
+    if o.causal && (o.has_layouts || o.deterministic || o.has_threshold || o.signed_rank) {
+        error.extend(
+            in "--causal requires a timed run without a regression threshold, --signed-rank or --randomize-layout"
+                .as_bytes()
+        );
+        return Parse::Failed;
+    }
     if !validate(inout o, inout error) {
         return Parse::Failed;
     }
-    Parse::Ready
+    Parse::OptionsReady
 }
 
 fn starts_dash(in text: Slice[u8]) -> bool {
@@ -726,12 +858,10 @@ fn validate(
         baseline_entry,
         has_layouts,
         pmu,
-        asm,
         deterministic,
         entry,
         epochs,
         events,
-        expect_vectorized,
         expect_zero_alloc,
         has_baseline,
         has_compare,
@@ -772,36 +902,13 @@ fn validate(
         );
         return false;
     }
-    if o.has_layouts
-        && (o.asm || o.expect_vectorized || o.expect_zero_alloc || !o.events.is_empty())
-    {
-        error.extend(
-            in "--asm, --expect-vectorized, --expect-zero-alloc and --pmu-events are per-run evidence; not supported with --randomize-layout"
-                .as_bytes()
-        );
-        return false;
-    }
-    if o.epochs == 0
-        || o.epochs > MAX_EPOCHS
-        || o.warmup > MAX_WARMUP
-        || o.iterations == 0
-        || o.iterations > MAX_ITERATIONS
-    {
-        error.extend(in "bench samples/warmup/iterations exceed the documented limits".as_bytes());
-        return false;
-    }
-    if o.signed_rank && (!o.has_layouts || o.has_layout_run) && o.epochs > MAX_SIGNED_RANK_PAIRS {
-        error.extend(in "--signed-rank supports at most ".as_bytes());
-        push_decimal(inout error, MAX_SIGNED_RANK_PAIRS);
-        error.extend(in " measured epochs".as_bytes());
-        return false;
-    }
-    // epochs and warmup are at most 64 and iterations at most 65536, so the
-    // product cannot overflow; the Rust tool's checked arithmetic never trips
-    // after the limits above.
-    let windows = (o.epochs +% o.warmup) *% WINDOWS_PER_EPOCH;
-    if (windows *% o.iterations) > MAX_CALLS {
-        error.extend(in "bench exceeds the one-million total-call limit".as_bytes());
+    if !schedule_ok(
+        o.epochs,
+        o.warmup,
+        o.iterations,
+        o.signed_rank && (!o.has_layouts || o.has_layout_run),
+        inout error,
+    ) {
         return false;
     }
     if !o.has_baseline {
@@ -815,6 +922,36 @@ fn validate(
     }
     if o.has_provider || o.metric != Metric::MetricTime {
         o.pmu = true;
+    }
+    true
+}
+
+pub fn schedule_ok(
+    epochs: u64,
+    warmup: u64,
+    iterations: u64,
+    signed_rank: bool,
+    inout error: ChunkSeq[u8],
+) -> bool {
+    if epochs == 0
+        || epochs > MAX_EPOCHS
+        || warmup > MAX_WARMUP
+        || iterations == 0
+        || iterations > MAX_ITERATIONS
+    {
+        error.extend(in "bench samples/warmup/iterations exceed the documented limits".as_bytes());
+        return false;
+    }
+    if signed_rank && epochs > MAX_SIGNED_RANK_PAIRS {
+        error.extend(in "--signed-rank supports at most ".as_bytes());
+        push_decimal(inout error, MAX_SIGNED_RANK_PAIRS);
+        error.extend(in " measured epochs".as_bytes());
+        return false;
+    }
+    let windows = (epochs +% warmup) *% WINDOWS_PER_EPOCH;
+    if (windows *% iterations) > MAX_CALLS {
+        error.extend(in "bench exceeds the one-million total-call limit".as_bytes());
+        return false;
     }
     true
 }

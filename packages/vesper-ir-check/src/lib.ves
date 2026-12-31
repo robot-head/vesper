@@ -285,6 +285,9 @@ const OP_INDIRECT: u8 = 12;
 const OP_TRY: u8 = 13;
 const OP_MOVES: u8 = 14;
 const OP_HANDLE: u8 = 15;
+// After a handle's `n` consumed places come its count, whether it has a state,
+// and the state; then the count of places its body assigns.
+const HANDLE_ASSIGNED_OFFSET: u64 = 3;
 
 // Instruction flags.
 const F_ABORT: u64 = 1;
@@ -657,6 +660,16 @@ fn read_op(
         }
         program.operands.push(reader.word(in bytes));
         program.operands.push(reader.word(in bytes));
+        // A handle also lists the places its body assigns.
+        if op == OP_HANDLE {
+            let assigned = reader.word(in bytes);
+            program.operands.push(assigned);
+            for i in 0..assigned {
+                let root = sym(in name_map, reader.word(in bytes));
+                let path = read_path(inout reader, in bytes, in name_map, inout program.paths, 0);
+                program.operands.push(place(root, path));
+            }
+        }
     }
 }
 
@@ -1510,6 +1523,21 @@ impl State {
             }
         }
         self.moved.truncate(kept);
+    }
+
+    // Whether the place `path` of `rank` was moved out whole: it, or a place
+    // that holds it.
+    pub fn moved_whole(in self, in paths: Paths, rank: u32, path: u32) -> bool {
+        if self.moved.is_empty() {
+            return false;
+        }
+        let (lo, hi) = self.moved_range(rank);
+        for i in lo..hi {
+            if paths.starts_with(path, place_path(u64_at(in self.moved, i))) {
+                return true;
+            }
+        }
+        false
     }
 
     // Some moved q of `rank` with q.starts_with(path) || path.starts_with(q).
@@ -3494,6 +3522,8 @@ impl Flow {
             let assign = write_mode != 0;
             self.consume(inout state, in types, in names, in world, value, s0, s1);
             let rank = program.rank_of(root);
+            // A write into a place that was moved out discards nothing.
+            let emptied = assign && state.moved_whole(in program.paths, rank, path);
             if assign && state.find_slot(rank) < 9223372036854775808 {
                 state.moved_retain_not_under(in program.paths, rank, path);
             }
@@ -3524,6 +3554,7 @@ impl Flow {
                     found_ty
                 };
                 if write_mode != w(OUT_INITIALIZE)
+                    && !emptied
                     && self.mode(in types, in names, in world, field_ty) == TyMode::Linear
                 {
                     self.say("IR assignment overwrites a linear obligation");
@@ -3754,6 +3785,15 @@ impl Flow {
             }
             if (inst.flags & F_EFFECTFUL) != 0 {
                 self.frame(in state, in types, in names, in world, s0, s1, false);
+            }
+            // A place the handled body assigns holds a value again.
+            let at = add(add(operand_start, n), HANDLE_ASSIGNED_OFFSET);
+            for j in 0..program.op(at) {
+                let assigned = program.op(add(inc(at), j));
+                let rank = program.rank_of(place_root(assigned));
+                if state.find_slot(rank) < LOOKUP_MISS {
+                    state.moved_retain_not_under(in program.paths, rank, place_path(assigned));
+                }
             }
         }
         let ty = if inst.op == OP_BIND || inst.op == OP_WRITE {

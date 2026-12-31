@@ -13,6 +13,7 @@ use @vesper/check-data::types::{
     bind_type_parameters,
     default_type,
     literal_hi,
+    substitute,
 };
 use @vesper/check-data::util::{
     PACKED_OPTION_ARGS,
@@ -334,9 +335,23 @@ fn mk_fn(inout types: Types, like: u32, result: u32, row: u32, mode: u8) -> u32 
 // `check::refine_annotation(expected, actual)`. A part that the annotation leaves
 // to inference is the value's.
 pub fn refine_annotation(inout types: Types, expected: u32, actual: u32) -> u32 {
+    refine_parts(inout types, expected, actual, false)
+}
+
+// As `refine_annotation`, for a part that a generic call has still to bind: a
+// literal there stays a literal, so another argument can give it its kind.
+pub fn refine_open_annotation(inout types: Types, expected: u32, actual: u32) -> u32 {
+    refine_parts(inout types, expected, actual, true)
+}
+
+fn refine_parts(inout types: Types, expected: u32, actual: u32, open: bool) -> u32 {
     let expected_node = types.node(expected);
     if expected_node.kind == TyKind::Infer {
-        return default_type(inout types, actual);
+        return if open {
+            actual
+        } else {
+            default_type(inout types, actual)
+        };
     }
     let actual_node = types.node(actual);
     if (expected_node.kind == TyKind::Named
@@ -353,7 +368,7 @@ pub fn refine_annotation(inout types: Types, expected: u32, actual: u32) -> u32 
         for i in 0..zip_len {
             let expected_arg = item(in types, add(w(expected_node.a), i));
             let actual_arg = item(in types, add(w(actual_node.a), i));
-            let refined = refine_annotation(inout types, expected_arg, actual_arg);
+            let refined = refine_parts(inout types, expected_arg, actual_arg, open);
             args.push(refined);
         }
         let ty = if expected_node.kind == TyKind::Named {
@@ -384,7 +399,7 @@ pub fn refine_annotation(inout types: Types, expected: u32, actual: u32) -> u32 
             row.tail = expected_row.tail;
         }
         let row_id = row.finish(inout types);
-        let result = refine_annotation(inout types, expected_node.r, actual_node.r);
+        let result = refine_parts(inout types, expected_node.r, actual_node.r, open);
         return mk_fn(inout types, expected, result, row_id, expected_node.mode);
     }
     // An unknown type, or an open literal's, takes the type of the value found.
@@ -478,6 +493,28 @@ pub fn is_generic(in generics: ChunkSeq[u32], name: u32) -> bool {
     false
 }
 
+// A handler for Scope[A] leaves Scope[B] in the open row. Compare the
+// instantiated arguments after inferring the callback's parameters and
+// result. The arena interns types, so equal arguments share an id.
+fn supplies_instance(
+    inout types: Types,
+    expected: EffNode,
+    actual: EffNode,
+    in vars: Vars,
+) -> bool {
+    if expected.name != actual.name || expected.label != actual.label || expected.n != actual.n {
+        return false;
+    }
+    for i in 0..w(expected.n) {
+        let param = item(in types, add(w(expected.a), i));
+        let arg = item(in types, add(w(actual.a), i));
+        if substitute(inout types, param, in vars) != arg {
+            return false;
+        }
+    }
+    true
+}
+
 // `check::infer(expected, actual, generics, vars)`: `generics` are the
 // generic name symbols, `vars` the inferred bindings (NONE32 = absent).
 pub fn infer(
@@ -564,8 +601,7 @@ pub fn infer(
         }
         let row_var = expected_row.tail -% 1;
         let actual_row = types.row(actual_node.r2);
-        // The instances of `actual_row` that no instance of `expected_row` names
-        // (name and label).
+        // Keep every request the callback's fixed row does not supply.
         let mut leftover = RowBuf {
             effects: ChunkSeq::new[EffNode](),
             args: ChunkSeq::new[u32](),
@@ -576,7 +612,7 @@ pub fn infer(
             let mut named = false;
             for j in 0..w(expected_row.n) {
                 let expected_effect = types.effect_at(add(w(expected_row.a), j));
-                if expected_effect.name == effect.name && expected_effect.label == effect.label {
+                if supplies_instance(inout types, expected_effect, effect, in vars) {
                     named = true;
                     break;
                 }
@@ -586,26 +622,13 @@ pub fn infer(
             }
         }
         let prev = vars.get(row_var);
-        if prev != NONE32 && types.kind(prev) == TyKind::Row {
-            let mut merged = row_buf(in types, types.node(prev).r2);
-            let leftover_row = leftover.finish(inout types);
-            let leftover_node = types.row(leftover_row);
-            for i in 0..w(leftover_node.n) {
-                let effect = types.effect_at(add(w(leftover_node.a), i));
-                if !merged.contains(in types, effect) {
-                    merged.push(in types, effect);
-                }
-            }
-            if merged.tail == 0 {
-                merged.tail = leftover_node.tail;
-            }
-            let merged_row = merged.finish(inout types);
-            let ty = types.row_type(merged_row);
-            vars.set(row_var, ty);
+        let rest = leftover.finish(inout types);
+        let combined = if prev != NONE32 && types.kind(prev) == TyKind::Row {
+            let earlier = types.node(prev).r2;
+            union_rows(inout types, earlier, rest)
         } else {
-            let leftover_row = leftover.finish(inout types);
-            let ty = types.row_type(leftover_row);
-            vars.set(row_var, ty);
-        }
+            rest
+        };
+        vars.set(row_var, types.row_type(combined));
     }
 }

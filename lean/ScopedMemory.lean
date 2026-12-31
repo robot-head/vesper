@@ -527,6 +527,67 @@ theorem reschedule {incoming : List Facts} {xs ys : List ι} {s t : World ι L}
     rw [same] at tail
     exact ⟨swapped.1, swapped.2.1, tail⟩
 
+/-- Accepted operations for a worker may have several different source
+origins. A request is checked at the private state that actually issues it.
+An accepted load can change which request that worker issues next. -/
+def AccessRun (access : ι → Op → Prop) :
+    List ι → World ι L → World ι L → Prop
+  | [], s, t => s = t
+  | i :: rest, s, t =>
+    access i (c.issue i (s.locals i)) ∧ AccessRun access rest (perform c i s) t
+
+def byteGrants (access : ι → Op → Prop) : Grants ι :=
+  fun i loan => ∃ op, access i op ∧ loan = ⟨op.address, op.address + 1, op.writes⟩
+
+omit [DecidableEq ι] in
+theorem byte_grants_apart {access : ι → Op → Prop}
+    (safe : ∀ i j, i ≠ j → ∀ x, access i x → ∀ y, access j y → Independent x y) :
+    apart (byteGrants access) := by
+  rintro i j diff _ ⟨x, hx, rfl⟩ _ ⟨y, hy, rfl⟩
+  rcases safe i j diff x hx y hy with separate | reads
+  · simp only [Separate]
+    omega
+  · exact .inr (.inr reads)
+
+theorem access_execution {access : ι → Op → Prop} {xs : List ι} {s t : World ι L}
+    (run : AccessRun c access xs s t) : Execution c (byteGrants access) xs s t := by
+  induction xs generalizing s with
+  | nil =>
+    rw [AccessRun] at run
+    subst t
+    exact .done
+  | cons i xs ih =>
+    obtain ⟨ok, tail⟩ := run
+    exact .next ⟨_, ⟨_, ok, rfl⟩, Nat.le_refl _, Nat.lt_succ_self _, id⟩ (ih tail)
+
+/-- Pointwise independence of checked operations suffices to transfer
+one successful execution to any permutation. The final world includes
+every byte and each worker's private observations. -/
+theorem reschedule_access {access : ι → Op → Prop} {xs ys : List ι} {s t : World ι L}
+    (safe : ∀ i j, i ≠ j → ∀ x, access i x → ∀ y, access j y → Independent x y)
+    (perm : xs.Perm ys) (run : AccessRun c access xs s t) :
+    AccessRun c access ys s t := by
+  induction perm generalizing s with
+  | nil => exact run
+  | cons i _ ih => exact ⟨run.1, ih run.2⟩
+  | trans _ _ ih₁ ih₂ => exact ih₂ (ih₁ run)
+  | swap i j rest =>
+    by_cases eq : i = j
+    · subst i; exact run
+    obtain ⟨first, second, tail⟩ := run
+    have original : AccessRun c access [j, i] s (perform c i (perform c j s)) :=
+      ⟨first, second, rfl⟩
+    rw [other_local c eq] at second
+    have swapped : AccessRun c access [i, j] s (perform c j (perform c i s)) := by
+      refine ⟨second, ?_, rfl⟩
+      rw [other_local c (Ne.symm eq)]
+      exact first
+    have same := schedule_independent c _ (byte_grants_apart safe)
+      (access_execution c original) (access_execution c swapped)
+      (fun k => (List.Perm.swap i j []).count_eq k)
+    rw [same] at tail
+    exact ⟨swapped.1, swapped.2.1, tail⟩
+
 end Workers
 
 end Vesper.ScopedMemory

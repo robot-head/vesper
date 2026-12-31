@@ -10,6 +10,8 @@ use @vesper/ast::{
     Ast,
     BoundNode,
     ConfNode,
+    EX_CALL,
+    EX_NAME,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
@@ -31,6 +33,7 @@ use @vesper/ast::{
     VariantNode,
     WhereNode,
     assoc_eq_binding,
+    expr_at,
     generic_default_effects,
     generic_default_type,
     is_assoc_eq_type,
@@ -39,6 +42,7 @@ use @vesper/ast::{
     list_len,
     lit_at,
     none as ast_none,
+    symbol_eq,
     type_at,
 };
 use @vesper/ast::lower::lower_source;
@@ -207,6 +211,8 @@ pub copy struct FnInfo {
 pub copy struct ParamInfo {
     name: u32,
     pass: u8,
+    // Lowering passes an inout callback as in. Keep the source mode for diagnostics.
+    lent_inout: bool,
     ty: u32,
     surface_index: u32,
     // The parameter's source span (0 0 for synthesized parameters).
@@ -537,13 +543,22 @@ fn record_text_views(inout program: CollectedProgram, module: u32) {
 
 // The synthetic module is identified by the loader's file record. Resolve
 // monomorphized definitions to the declarations that supplied their bodies.
-pub fn record_native_prelude(inout program: CollectedProgram, prelude: Option[u32]) {
-    self::utf8_validation_prelude::record_utf8(inout program, prelude);
+pub fn record_prelude(inout program: CollectedProgram, prelude: Option[u32], native: bool) {
     let module = match prelude {
         Option::Some(module) => module,
         Option::None => return,
     };
-    record_text_views(inout program, module);
+    for origin in program.tr.adt_origins.as_slice() {
+        if origin.mod_idx == module && program.names.spells(origin.name, in "Atomic".as_bytes()) {
+            program.world.atomic_prelude = true;
+        }
+    }
+    // Both projections identify the worker prelude. Only native
+    // specialization replaces atomic layouts and string operations.
+    if native {
+        self::utf8_validation_prelude::record_utf8(inout program, prelude);
+        record_text_views(inout program, module);
+    }
     for i in 0..program.fns.len() {
         if let Option::Some(f) = program.fns.try_get(i) {
             if f.mod_idx != module {
@@ -556,7 +571,7 @@ pub fn record_native_prelude(inout program: CollectedProgram, prelude: Option[u3
             };
             if program.names.spells(name, in PARALLEL_FOR.as_bytes()) {
                 program.world.worker_functions.push(f.name);
-            } else {
+            } else if native {
                 let atomic = if program.names.spells(name, in "Atomic::new".as_bytes()) {
                     program.world.atomic_type = program.types.name(f.result);
                     AtomicBuiltin::New
@@ -606,27 +621,36 @@ fn mod_asts_mention(in mods: Slice[AssembledModule], in name: Str) -> bool {
     false
 }
 
-// Whether some module names the variant `name` of `Result` and none declares a
-// variant of that name: `Err(e)?` in a function with `Fail` uses the built-in
-// type without naming it.
-fn names_a_result_variant(
-    in mods: Slice[AssembledModule],
-    in names: Names,
-    in world: World,
-    in name: Str,
-) -> bool {
-    if !mod_asts_mention(in mods, in name) {
-        return false;
-    }
-    let symbol = names.lookup(in name.as_bytes());
-    for i in 0..world.variants.len() {
-        if let Option::Some(variant) = world.variants.try_get(i) {
-            if variant.name == symbol {
-                return false;
+// The front end also accepts Ok(x) and Err(e) with an inferred Result
+// type, for example in a local Fail handler whose enclosing benchmark
+// returns a PMU record. A literal or a field called Ok is not a call.
+const RESULT_OK: Str = "Ok";
+const RESULT_ERR: Str = "Err";
+
+fn calls_result_constructor(in mods: Slice[AssembledModule]) -> bool {
+    for mi in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(mi) {
+            if m.ast.names.lookup(in RESULT_OK).is_none()
+                && m.ast.names.lookup(in RESULT_ERR).is_none()
+            {
+                continue;
+            }
+            for i in 0..m.ast.exprs.len() {
+                let call = expr_at(in m.ast, n32(i));
+                if call.kind != EX_CALL || list_len(in m.ast, call.c) != 1 {
+                    continue;
+                }
+                let target = expr_at(in m.ast, call.a);
+                if target.kind == EX_NAME
+                    && (symbol_eq(in m.ast, target.a, in RESULT_OK)
+                        || symbol_eq(in m.ast, target.a, in RESULT_ERR))
+                {
+                    return true;
+                }
             }
         }
     }
-    true
+    false
 }
 
 // Literal spellings also appear in the name table. Use the checked AST
@@ -1196,13 +1220,15 @@ fn collect_fn_into(
                 sub_pty
             }
         };
+        let pass = if p.projections == 0 {
+            lowered_pass(in types, p.pass, pty)
+        } else {
+            p.pass
+        };
         params.push(ParamInfo {
             name: pname,
-            pass: if p.projections == 0 {
-                lowered_pass(in types, p.pass, pty)
-            } else {
-                p.pass
-            },
+            pass,
+            lent_inout: pass != p.pass,
             ty: pty,
             surface_index: if p.projections == 0 { NONE32 } else { pid },
             start: p.start,
@@ -1299,9 +1325,11 @@ fn collect_effect_into(
             };
             let pname = translate_sym(in ast, p.name, inout names, inout cache, inout tmp);
             let pty = lower_ty(in ast, p.ty, inout names, inout types, inout cache, inout tmp);
+            let pass = lowered_pass(in types, p.pass, pty);
             params.push(ParamInfo {
                 name: pname,
-                pass: lowered_pass(in types, p.pass, pty),
+                pass,
+                lent_inout: pass != p.pass,
                 ty: pty,
                 surface_index: NONE32,
                 start: p.start,
@@ -1321,6 +1349,7 @@ fn ffi_param(inout names: Names, pass: u8, ty: u32) -> ParamInfo {
     ParamInfo {
         name: names.intern(in "a".as_bytes()),
         pass,
+        lent_inout: false,
         ty,
         surface_index: NONE32,
         start: 0,
@@ -1847,13 +1876,13 @@ pub fn collect_declarations(
                 if f.gn == 0 {
                     continue;
                 }
-                if stream_object(in names, in types, f.result) != NONE32 {
+                if stream_object(in names, in types, f.result).is_some() {
                     mark_for_instantiation(inout tr, f.name);
                     continue;
                 }
                 for pi in 0..w(f.pn) {
                     if let Option::Some(p) = params.try_get(w(f.pa) +% pi) {
-                        if stream_object(in names, in types, p.ty) != NONE32 {
+                        if stream_object(in names, in types, p.ty).is_some() {
                             mark_for_instantiation(inout tr, f.name);
                             break;
                         }
@@ -2013,8 +2042,7 @@ pub fn complete_declarations(
     }
     let has_res_name = names.lookup(in "Result".as_bytes()) != NONE32
         || mod_asts_mention(in mods.as_slice(), in "Result")
-        || names_a_result_variant(in mods.as_slice(), in names, in world, in "Ok")
-        || names_a_result_variant(in mods.as_slice(), in names, in world, in "Err");
+        || calls_result_constructor(in mods.as_slice());
     if has_res_name {
         let res_sym = names.intern(in "Result".as_bytes());
         let has_res = match world.by_name.try_get(w(res_sym)) {
@@ -2043,13 +2071,13 @@ pub fn complete_declarations(
             });
             let rva = n32(world.variants.len());
             world.variants.push(Variant {
-                name: names.intern(in "Ok".as_bytes()),
+                name: names.intern(in RESULT_OK.as_bytes()),
                 fa: f0,
                 fc: 1,
                 named: false,
             });
             world.variants.push(Variant {
-                name: names.intern(in "Err".as_bytes()),
+                name: names.intern(in RESULT_ERR.as_bytes()),
                 fa: f1,
                 fc: 1,
                 named: false,
@@ -2184,6 +2212,7 @@ pub fn complete_declarations(
         params.push(ParamInfo {
             name: names.intern(in "e".as_bytes()),
             pass: 2,
+            lent_inout: false,
             ty: types.named0(e_gen),
             surface_index: NONE32,
             start: 0,
@@ -3779,6 +3808,7 @@ fn add_instances(
                     params.push(ParamInfo {
                         name: p.name,
                         pass: p.pass,
+                        lent_inout: p.lent_inout,
                         ty,
                         surface_index: p.surface_index,
                         start: p.start,
@@ -3949,6 +3979,7 @@ fn copy_params(
                 params.push(ParamInfo {
                     name: p.name,
                     pass: p.pass,
+                    lent_inout: p.lent_inout,
                     ty,
                     surface_index: p.surface_index,
                     start: p.start,

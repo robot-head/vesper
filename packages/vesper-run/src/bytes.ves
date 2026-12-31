@@ -11,7 +11,6 @@ use self::machine::{
     BYTE_MASK,
     DECIMAL_RADIX,
     M,
-    NONE64,
     Sl,
     Val,
     bool_val,
@@ -321,7 +320,9 @@ fn atomic_op(inout machine: M, code: u64) -> Val {
     let inside = if width == 0 {
         at < view.len
     } else {
-        at % width == 0 && at <= view.len && width <= (view.len -% at)
+        // The native address includes the slice's start. A perf page lock
+        // can be unaligned even when its offset in the header is aligned.
+        at <= view.len && width <= (view.len -% at) && add(view.start, at) % width == 0
     };
     if !inside {
         if loading {
@@ -394,14 +395,14 @@ fn text_has_at(in machine: M, sym: u32, at: u64, in key: Str) -> bool {
 }
 
 // The value after `key` in the symbol's text (a bool is 1 or 0, a number its
-// digits), or `NONE64`.
-fn field_value(in machine: M, sym: u32, in key: Str) -> u64 {
+// digits).
+fn field_value(in machine: M, sym: u32, in key: Str) -> Option[u64] {
     let size = machine.ctx.names.size(sym);
     let key_len = key.as_bytes().len();
     let mut at: u64 = 0;
     loop {
         if at >= size {
-            return NONE64;
+            return Option::None;
         }
         if text_has_at(in machine, sym, at, in key) {
             break;
@@ -411,10 +412,10 @@ fn field_value(in machine: M, sym: u32, in key: Str) -> u64 {
     at = add(at, key_len);
     let first = machine.ctx.names.byte(sym, at);
     if first == ASCII_T {
-        return 1;
+        return Option::Some(1);
     }
     if first == ASCII_F {
-        return 0;
+        return Option::Some(0);
     }
     let mut value: u64 = 0;
     loop {
@@ -428,7 +429,7 @@ fn field_value(in machine: M, sym: u32, in key: Str) -> u64 {
         value = add(value *% DECIMAL_RADIX, widen_u64(digit -% ASCII_ZERO));
         at = inc(at);
     }
-    value
+    Option::Some(value)
 }
 
 // The code of a `BoundsGuard { .. }` Debug text, or 0.
@@ -436,16 +437,24 @@ pub fn guard_code(in machine: M, sym: u32) -> u64 {
     if !machine.ctx.names.has_prefix(sym, in "BoundsGuard { ".as_bytes()) {
         return 0;
     }
-    let mut form = field_value(in machine, sym, "inclusive: ");
-    form = form | wrapping_shl_u64(field_value(in machine, sym, "negated: "), 1);
-    form = form | wrapping_shl_u64(field_value(in machine, sym, "scaled: "), 2);
+    match guard_form(in machine, sym) {
+        Option::Some(form) => add(SQ_GUARD, form),
+        Option::None => 0,
+    }
+}
+
+// The packed fields of a guard's Debug text, when it has them all.
+fn guard_form(in machine: M, sym: u32) -> Option[u64] {
+    let mut form = field_value(in machine, sym, "inclusive: ")?;
+    form = form | wrapping_shl_u64(field_value(in machine, sym, "negated: ")?, 1);
+    form = form | wrapping_shl_u64(field_value(in machine, sym, "scaled: ")?, 2);
     form = form
-        | wrapping_shl_u64(field_value(in machine, sym, ", plus: "), GUARD_PLUS_SHIFT)
-        | wrapping_shl_u64(field_value(in machine, sym, ", minus: "), GUARD_MINUS_SHIFT)
-        | wrapping_shl_u64(field_value(in machine, sym, "outer_plus: "), GUARD_OUTER_PLUS_SHIFT)
-        | wrapping_shl_u64(field_value(in machine, sym, "outer_minus: "), GUARD_OUTER_MINUS_SHIFT)
-        | wrapping_shl_u64(field_value(in machine, sym, "width: "), GUARD_WIDTH_SHIFT);
-    add(SQ_GUARD, form)
+        | wrapping_shl_u64(field_value(in machine, sym, ", plus: ")?, GUARD_PLUS_SHIFT)
+        | wrapping_shl_u64(field_value(in machine, sym, ", minus: ")?, GUARD_MINUS_SHIFT)
+        | wrapping_shl_u64(field_value(in machine, sym, "outer_plus: ")?, GUARD_OUTER_PLUS_SHIFT)
+        | wrapping_shl_u64(field_value(in machine, sym, "outer_minus: ")?, GUARD_OUTER_MINUS_SHIFT)
+        | wrapping_shl_u64(field_value(in machine, sym, "width: ")?, GUARD_WIDTH_SHIFT);
+    Option::Some(form)
 }
 
 fn term_sum(inout machine.{failed, message, arg_vals}: M, from: u64, count: u64) -> u128 {

@@ -19,8 +19,10 @@ use self::machine::{
     AT_HOLE_ROOT,
     AT_SHARED_NEW,
     Agg,
+    ArgElem,
     ArrBack,
     Bd,
+    CachedKind,
     Cl,
     En,
     Ev,
@@ -28,17 +30,20 @@ use self::machine::{
     Fr,
     Kt,
     M,
-    NONE64,
     Pm,
     Sl,
     Sq,
+    SqStore,
     Sr,
     T_DATA,
     T_SEQ,
     T_SLICE,
     T_TUPLE,
     Val,
+    Vtab,
     Wr,
+    WriteHolder,
+    has_no_record,
     undef,
 };
 use self::observe::obs_copy;
@@ -128,7 +133,7 @@ fn reach(in m: M, inout live: Live, v: Val) {
                 reach_seq(inout live, view.seq);
             }
         }
-    } else if (v.tag == T_TUPLE || v.tag == T_DATA) && v.payload != NONE64 {
+    } else if (v.tag == T_TUPLE || v.tag == T_DATA) && !has_no_record(v.payload) {
         reach_agg(inout live, v.payload);
     }
 }
@@ -139,7 +144,7 @@ fn reach_all(in m: M, inout live: Live, in values: Slice[Val]) {
     }
 }
 
-fn traced(in m: M) -> Live {
+fn trace_table(in m: M) -> Live {
     let mut live = Live {
         seqs: ChunkSeq::new[u8](),
         aggs: ChunkSeq::new[u8](),
@@ -149,6 +154,11 @@ fn traced(in m: M) -> Live {
     live.seqs.resize(m.seqs.len(), 0);
     live.aggs.resize(m.heap.len(), 0);
     live.slices.resize(m.slices.len(), 0);
+    live
+}
+
+fn traced(in m: M) -> Live {
+    let mut live = trace_table(in m);
     reach(in m, inout live, m.ret_value);
     reach_all(in m, inout live, in m.vals.as_slice());
     reach_all(in m, inout live, in m.cells.as_slice());
@@ -167,6 +177,11 @@ fn traced(in m: M) -> Live {
             reach(in m, inout live, boxed.value);
         }
     }
+    follow(in m, inout live);
+    live
+}
+
+fn follow(in m: M, inout live: Live) {
     while let Option::Some(row) = live.pending.pop() {
         let id = row / ROW_KINDS;
         if row % ROW_KINDS == AGG_ROW {
@@ -187,7 +202,6 @@ fn traced(in m: M) -> Live {
             }
         }
     }
-    live
 }
 
 // Values are never changed in place, so a run of equal values shares one
@@ -212,7 +226,7 @@ fn values(in source: Slice[Val]) -> ChunkSeq[Val] {
 // reached ones.
 fn sequences(in m: M, in live: Live, inout rows: ChunkSeq[Sq], inout items: ChunkSeq[Val]) {
     let mut last = no_value();
-    let dead = Sq { at: 0, len: 0, cap: 0, buffer: NONE64 };
+    let dead = Sq { at: 0, len: 0, cap: 0, store: SqStore::InItems };
     for i in 0..m.seqs.len() {
         if let Option::Some(seq) = m.seqs.try_get(i) {
             if live.seqs.try_get(i).unwrap_or(0) != LIVE {
@@ -228,7 +242,7 @@ fn sequences(in m: M, in live: Live, inout rows: ChunkSeq[Sq], inout items: Chun
             for j in 0..held {
                 push_copy(inout items, inout last, or_undef(m.seq_items.try_get(add(seq.at, j))));
             }
-            rows.push(Sq { at, len: seq.len, cap: seq.cap, buffer: seq.buffer });
+            rows.push(Sq { at, len: seq.len, cap: seq.cap, store: seq.store });
         }
     }
 }
@@ -251,7 +265,7 @@ fn aggregates(
             names.push(m.kid_names.try_get(i).unwrap_or(0));
         }
     }
-    let dead = Agg { ctor: 0, kid_start: 0, kid_count: 0 };
+    let dead = Agg { ctor: 0, resource: 0, kid_start: 0, kid_count: 0 };
     for i in 0..m.heap.len() {
         if let Option::Some(agg) = m.heap.try_get(i) {
             if live.aggs.try_get(i).unwrap_or(0) != LIVE {
@@ -267,7 +281,12 @@ fn aggregates(
                     names.push(m.kid_names.try_get(at).unwrap_or(0));
                 }
             }
-            rows.push(Agg { ctor: agg.ctor, kid_start, kid_count: agg.kid_count });
+            rows.push(Agg {
+                ctor: agg.ctor,
+                resource: agg.resource,
+                kid_start,
+                kid_count: agg.kid_count,
+            });
         }
     }
 }
@@ -394,8 +413,10 @@ fn closure_rows(in source: Slice[Cl]) -> ChunkSeq[Cl] {
         if let Option::Some(c) = source.try_get(i) {
             copy.push(Cl {
                 site: c.site,
+                ty: c.ty,
                 cap_start: c.cap_start,
                 cap_count: c.cap_count,
+                cancel_at_call: c.cancel_at_call,
                 ev_start: c.ev_start,
                 ev_count: c.ev_count,
             });
@@ -414,6 +435,7 @@ fn evidence(in source: Slice[Ev]) -> ChunkSeq[Ev] {
                 effect: e.effect,
                 alias: e.alias,
                 label_alias: e.label_alias,
+                at_call: e.at_call,
             });
         }
     }
@@ -522,6 +544,44 @@ fn tiled_rows(in source: Slice[Ts]) -> ChunkSeq[Ts] {
     copy
 }
 
+// Worker arguments carry stable aggregate, slice, sequence and string
+// indices. Only value storage follows them into a freshly loaded machine.
+// No stack, handler, continuation or region allocator is inherited.
+pub fn worker_store(
+    in source: M,
+    argument: Val,
+    inout worker.{
+        heap,
+        kid_names,
+        kids,
+        lit_strs,
+        seq_items,
+        seqs,
+        slices,
+        str_bytes,
+        strs,
+        wides
+    }: M,
+) {
+    let mut live = trace_table(in source);
+    reach(in source, inout live, argument);
+    follow(in source, inout live);
+    sequences(in source, in live, inout worker.seqs, inout worker.seq_items);
+    aggregates(
+        in source,
+        in live,
+        inout worker.heap,
+        inout worker.kids,
+        inout worker.kid_names,
+        false,
+    );
+    worker.slices = slice_rows(in source, in live);
+    worker.strs = strings(in source.strs.as_slice());
+    worker.str_bytes = copy_seq[u8](in source.str_bytes);
+    worker.lit_strs = copy_seq[u64](in source.lit_strs);
+    worker.wides = wide_values(in source.wides.as_slice());
+}
+
 // The machine rebuilt in the heap's current top, sharing nothing with `m`.
 // The program and the foreign libraries' state, which a run never changes,
 // move to it and leave `m` empty of them. Compacting the result again
@@ -550,7 +610,7 @@ pub fn compacted(inout m: M) -> M {
         writes: write_places(in m.writes.as_slice()),
         write_segs: copy_seq[u32](in m.write_segs),
         block_params: copy_seq[u64](in m.block_params),
-        type_kinds: copy_seq[u8](in m.type_kinds),
+        type_kinds: copy_seq[CachedKind](in m.type_kinds),
         wides: wide_values(in m.wides.as_slice()),
         short_syms: copy_seq[u32](in m.short_syms),
         vals: values(in m.vals.as_slice()),
@@ -573,7 +633,7 @@ pub fn compacted(inout m: M) -> M {
         arg_vals: values(in m.arg_vals.as_slice()),
         arg_roots: copy_seq[u64](in m.arg_roots),
         arg_paths: copy_seq[u64](in m.arg_paths),
-        arg_elems: copy_seq[u64](in m.arg_elems),
+        arg_elems: copy_seq[ArgElem](in m.arg_elems),
         arg_elem_segs: copy_seq[u32](in m.arg_elem_segs),
         arg_passes: copy_seq[u64](in m.arg_passes),
         failed: m.failed,
@@ -607,7 +667,7 @@ pub fn compacted(inout m: M) -> M {
         clos_cells: copy_seq[u64](in m.clos_cells),
         clos_seg_starts: copy_seq[u64](in m.clos_seg_starts),
         clos_seg_counts: copy_seq[u64](in m.clos_seg_counts),
-        clos_holders: copy_seq[u64](in m.clos_holders),
+        clos_holders: copy_seq[WriteHolder](in m.clos_holders),
         clos_writers: copy_seq[u64](in m.clos_writers),
         evs: evidence(in m.evs.as_slice()),
         bounds: bound_values(in m.bounds.as_slice()),
@@ -651,8 +711,10 @@ pub fn compacted(inout m: M) -> M {
         flushes: copy_seq[bool](in m.flushes),
         float_modes: m.float_modes,
         atomic_fns: copy_seq[u64](in m.atomic_fns),
-        vtab_starts: copy_seq[u64](in m.vtab_starts),
-        vtab_slots: copy_seq[u64](in m.vtab_slots),
+        worker_mode: m.worker_mode,
+        work_request: m.work_request,
+        vtabs: copy_seq[Vtab](in m.vtabs),
+        vtab_slots: copy_seq[Option[u64]](in m.vtab_slots),
         slot_labels: copy_seq[u64](in m.slot_labels),
         dyn_site: m.dyn_site,
         lend_boxed: m.lend_boxed,
@@ -665,6 +727,9 @@ pub fn compacted(inout m: M) -> M {
         foreign_effect: m.foreign_effect,
         foreign_op: m.foreign_op,
         task_host: m.task_host,
+        nursery_host: m.nursery_host,
+        shared_arena: m.shared_arena,
+        empty_exchange: m.empty_exchange,
         task_effects: copy_seq[u32](in m.task_effects),
         probing: m.probing,
         probe_hits: copy_seq[u32](in m.probe_hits),

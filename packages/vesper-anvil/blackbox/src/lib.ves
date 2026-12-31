@@ -48,6 +48,7 @@ pub copy enum BlackBoxError {
     InvalidServerFrame(Perr),
     FrameEnded,
     FrameTimedOut,
+    SessionTimedOut,
 }
 
 pub copy enum Completion {
@@ -69,10 +70,37 @@ pub linear struct CommandSpec {
 }
 
 pub linear struct BlackBoxProc {
-    child: ProcChild,
+    child: InteractiveProcess,
     limits: Limits,
     exit_status: Option[ExitStatus],
     stdout_offset: u64,
+}
+
+linear struct InteractiveProcess {
+    process: ProcChild,
+    session: Option[Deadline],
+}
+
+copy struct Deadline {
+    start: u64,
+    budget: u64,
+}
+
+fn remaining_ms(session: Option[Deadline], requested: u64) -> Result[u64, BlackBoxError]
+    eff [Process] {
+    let deadline = match session {
+        Option::Some(active) => active,
+        Option::None => return Result::Ok(requested),
+    };
+    let elapsed = match monotonic_millis() {
+        Option::Some(now) => now -% deadline.start,
+        Option::None => return Result::Err(BlackBoxError::InteractiveUnavailable),
+    };
+    if elapsed >= deadline.budget {
+        return Result::Err(BlackBoxError::SessionTimedOut);
+    }
+    let left = deadline.budget -% elapsed;
+    Result::Ok(if left < requested { left } else { requested })
 }
 
 enum Ascii: _ {
@@ -200,9 +228,25 @@ pub fn start(sink spec: CommandSpec) -> Result[BlackBoxProc, BlackBoxError] eff 
 // Read the process ID while the handle is live, before waiting for exit.
 pub fn start_identified(sink spec: CommandSpec) -> Result[(BlackBoxProc, u64), BlackBoxError]
     eff [Process] {
-    match start(sink spec) {
+    start_with_id(sink spec, false)
+}
+
+/// Keep the input pipe open while a second process inspects the child.
+pub fn start_piped_identified(sink spec: CommandSpec) -> Result[(BlackBoxProc, u64), BlackBoxError]
+    eff [Process] {
+    start_with_id(sink spec, true)
+}
+
+fn start_with_id(sink spec: CommandSpec, piped: bool) -> Result[(BlackBoxProc, u64), BlackBoxError]
+    eff [Process] {
+    let started = if piped {
+        start_piped(sink spec)
+    } else {
+        start(sink spec)
+    };
+    match started {
         Result::Ok(proc) => {
-            let id = child_id(in proc.child);
+            let id = child_id(in proc.child.process);
             Result::Ok((proc, id))
         },
         Result::Err(error) => Result::Err(error),
@@ -219,7 +263,7 @@ fn start_output(sink spec: CommandSpec, in destination: Str) -> Result[BlackBoxP
     };
     match launched {
         Result::Ok(child) => Result::Ok(BlackBoxProc {
-            child,
+            child: InteractiveProcess { process: child, session: Option::None },
             limits,
             exit_status: Option::None,
             stdout_offset: 0,
@@ -263,7 +307,10 @@ pub fn write_bytes(
     in bytes: Slice[u8],
     millis: u64,
 ) -> Result[Unit, BlackBoxError] eff [Process] {
-    proc.child.write_all(in bytes, millis)
+    match remaining_ms(proc.child.session, millis) {
+        Result::Ok(wait) => proc.child.process.write_all(in bytes, wait),
+        Result::Err(error) => Result::Err(error),
+    }
 }
 
 // Sending can drain captured output on Unix. On Windows only closing
@@ -376,7 +423,7 @@ fn read_response(
                 return Result::Err(error);
             },
         };
-        let captured = stdout(in proc.child);
+        let captured = stdout(in proc.child.process);
         let mut cursor = Cursor { pos: proc.stdout_offset };
         match parsed(in captured.as_slice(), inout cursor, format) {
             Result::Ok(Option::Some(body)) => {
@@ -387,7 +434,7 @@ fn read_response(
             },
             Result::Ok(Option::None) => {},
             Result::Err(Perr::PTruncated) => {
-                if exited && !truncated(in proc.child) {
+                if exited && !truncated(in proc.child.process) {
                     return Result::Err(BlackBoxError::InvalidServerFrame(Perr::PTruncated));
                 }
             },
@@ -395,7 +442,7 @@ fn read_response(
                 return Result::Err(BlackBoxError::InvalidServerFrame(error));
             },
         }
-        if truncated(in proc.child) {
+        if truncated(in proc.child.process) {
             return Result::Err(BlackBoxError::FrameLimitExceeded);
         }
         if exited {
@@ -419,8 +466,8 @@ fn read_response(
     }
 }
 
-pub fn end_input(inout proc.{child}: BlackBoxProc) eff [Process] {
-    proc.child.finish_input();
+pub fn end_input(inout proc.{child.process}: BlackBoxProc) eff [Process] {
+    proc.child.process.finish_input();
 }
 
 // Preserve the normal timeout and stderr capture while letting the program
@@ -454,7 +501,11 @@ pub fn poll(
     if proc.exit_status.is_some() {
         return Result::Ok(proc.exit_status);
     }
-    match proc.child.poll_exit(wait_ms) {
+    let wait = match remaining_ms(proc.child.session, wait_ms) {
+        Result::Ok(wait) => wait,
+        Result::Err(error) => return Result::Err(error),
+    };
+    match proc.child.process.poll_exit(wait) {
         Result::Ok(status) => {
             proc.exit_status = status;
             Result::Ok(status)
@@ -463,9 +514,85 @@ pub fn poll(
     }
 }
 
+// A failed interaction never waits for the server to exit voluntarily.
+fn abort_session(sink proc: BlackBoxProc, cause: BlackBoxError) -> BlackBoxError eff [Process] {
+    match stop(sink proc) {
+        Result::Ok(_) => cause,
+        Result::Err(error) => error,
+    }
+}
+
+fn begin_session(
+    inout proc.{child.session}: BlackBoxProc,
+    timeout_ms: u64,
+) -> Result[Unit, BlackBoxError] eff [Process] {
+    if timeout_ms == 0 {
+        return Result::Err(BlackBoxError::InvalidBlackBoxLimits);
+    }
+    guard let Option::Some(started) = monotonic_millis() else {
+        return Result::Err(BlackBoxError::InteractiveUnavailable);
+    };
+    proc.child.session = Option::Some(Deadline { start: started, budget: timeout_ms });
+    Result::Ok(())
+}
+
+/// Borrow a mutable child for a lexical conversation. A failed frame,
+/// raised error or expired deadline stops the group before returning.
+/// Frame and byte I/O and the final wait share one monotonic budget.
+pub sugar session_scope: expr emits eff [Fail, Process] {
+    rule (session_scope($child:ident) within($ms:expr) returning[$ty:ty] $body:block) => {
+        {
+            let outcome: Result[$ty, BlackBoxError] = handle Fail[BlackBoxError] in {
+                begin_session(inout $child, $ms)?;
+                $body
+            } with {
+                return value => Result::Ok(value),
+                raise(error, _) => Result::Err(error),
+            };
+            end_session(sink $child, sink outcome)
+        }
+    }
+}
+
+/// Callback form of session_scope. Both forms consume the process.
+pub fn with_session[R: mod affine](
+    sink proc: BlackBoxProc,
+    timeout_ms: u64,
+    body: fn(inout BlackBoxProc) -> Result[R, BlackBoxError] eff [Process, Fail[BlackBoxError]],
+) -> Result[(R, Captured), BlackBoxError] eff [Process] {
+    let mut active = proc;
+    session_scope(active) within(timeout_ms) returning[R] {
+        body(inout active)?
+    }
+}
+
+fn end_session[R: mod affine](
+    sink proc: BlackBoxProc,
+    sink result: Result[R, BlackBoxError],
+) -> Result[(R, Captured), BlackBoxError] eff [Process] {
+    let mut active = proc;
+    let value = match result {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(abort_session(sink active, error)),
+    };
+    let wait = match remaining_ms(active.child.session, active.limits.timeout_ms) {
+        Result::Ok(wait) => wait,
+        Result::Err(error) => return Result::Err(abort_session(sink active, error)),
+    };
+    active.limits.timeout_ms = wait;
+    match finish(sink active) {
+        Result::Ok(output) => match output.completion {
+            Completion::TimedOut(_) => Result::Err(BlackBoxError::SessionTimedOut),
+            _ => Result::Ok((value, output)),
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
 // Apply the configured waiting budget from the time finish is invoked.
 pub fn finish(sink proc: BlackBoxProc) -> Result[Captured, BlackBoxError] eff [Process] {
     let BlackBoxProc { child, limits, exit_status, stdout_offset: _ } = proc;
+    let InteractiveProcess { process: child, session: _ } = child;
     match exit_status {
         Option::Some(status) => {
             return collect(sink child, Result::Ok(Completion::Exited(status)));
@@ -480,7 +607,10 @@ pub fn finish(sink proc: BlackBoxProc) -> Result[Captured, BlackBoxError] eff [P
             Result::Ok(status) => Result::Ok(Completion::TimedOut(status)),
             Result::Err(error) => Result::Err(BlackBoxError::CleanupFailed(error)),
         },
-        Result::Err(error) => Result::Err(BlackBoxError::WaitFailed(error)),
+        Result::Err(error) => match child.kill_tree() {
+            Result::Ok(_) => Result::Err(BlackBoxError::WaitFailed(error)),
+            Result::Err(cleanup) => Result::Err(BlackBoxError::CleanupFailed(cleanup)),
+        },
     };
     collect(sink child, completion)
 }
@@ -489,6 +619,7 @@ pub fn finish(sink proc: BlackBoxProc) -> Result[Captured, BlackBoxError] eff [P
 // running process. The process API closes streams without further draining.
 pub fn stop(sink proc: BlackBoxProc) -> Result[Captured, BlackBoxError] eff [Process] {
     let BlackBoxProc { child, limits: _, exit_status, stdout_offset: _ } = proc;
+    let InteractiveProcess { process: child, session: _ } = child;
     match exit_status {
         Option::Some(status) => {
             return collect(sink child, Result::Ok(Completion::Exited(status)));

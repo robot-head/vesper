@@ -23,6 +23,7 @@ use @vesper/run::{
     begin_foreign,
     call_is_indirect,
     call_symbol,
+    check_obligations,
     fail_foreign,
     foreign_message,
     function_name,
@@ -33,6 +34,7 @@ use @vesper/run::{
     library_link_name,
     library_name,
     library_symbols,
+    observe_tests,
     result_declares_cstr,
     result_declares_cwstr,
     run_foreign,
@@ -74,8 +76,6 @@ const BITS_PER_BYTE: u64 = 8;
 const REPLY_BODY: u64 = 4;
 // The native backend defines these operations without a shared library.
 const CPU_LINK_NAME: Str = "vesper_std_cpu";
-// A word that is a plain value, not a buffer's address.
-const NONE_BUFFER: u64 = 18446744073709551615;
 // How `FfiError` shows a failure of the evaluator or of a host call.
 const ERROR_PREFIX: Str = "Codegen: ";
 
@@ -110,6 +110,24 @@ impl Strings {
     }
 }
 
+// Imported programs stay on the platform's normal host. Local worker
+// loops have no library table and cannot issue a foreign request.
+pub const WORKER_CALLS: bool = false;
+
+impl HostState {
+    pub fn worker(in self) -> HostState {
+        jit_host_new()
+    }
+
+    pub fn prepare(in self, inout machine.{declined}: M) {
+        machine.declined = true;
+    }
+
+    pub fn respond(in self, inout machine.{declined}: M) {
+        machine.declined = true;
+    }
+}
+
 // What the guest remembers of the host's tables: the libraries opened (their
 // link names, host indices and files), the symbols bound (library, name and
 // host index), and the `--link-search` directories.
@@ -122,6 +140,7 @@ pub struct HostState {
     symbol_ids: ChunkSeq[u64],
     search: Strings,
     checked_object_providers: bool,
+    observe_resources: bool,
 }
 
 pub fn host_new() -> HostState {
@@ -134,6 +153,7 @@ pub fn host_new() -> HostState {
         symbol_ids: ChunkSeq::new[u64](),
         search: strings_new(),
         checked_object_providers: false,
+        observe_resources: false,
     }
 }
 
@@ -149,6 +169,12 @@ pub fn add_assembly(inout _host: HostState, in _triple: Slice[u8], in _source: S
 pub fn jit_host_new() -> HostState {
     let mut host = host_new();
     host.checked_object_providers = true;
+    host
+}
+
+pub fn checked_test_host() -> HostState {
+    let mut host = jit_host_new();
+    host.observe_resources = true;
     host
 }
 
@@ -414,13 +440,11 @@ fn call_frame(in machine: M, in call: ForeignCall, indirect: bool, target: u64) 
     put32(inout frame, wrapping_u32(call.words.len() -% first));
     for i in first..call.words.len() {
         put64(inout frame, u64_at(in call.words, i));
-        let buffer = u64_at(in call.word_bufs, i);
         put32(
             inout frame,
-            if buffer == NONE_BUFFER {
-                NO_BUFFER
-            } else {
-                wrapping_u32(buffer)
+            match call.word_bufs.try_get(i) {
+                Option::Some(Option::Some(buffer)) => wrapping_u32(buffer),
+                _ => NO_BUFFER,
             },
         );
     }
@@ -555,6 +579,9 @@ impl HostState {
             return RunOutput { status: RUN_DECLINED, message: refusal };
         }
         let mut machine = begin_foreign(in bytes, in libraries);
+        if self.observe_resources {
+            observe_tests(inout machine);
+        }
         if self.checked_object_providers && !machine.declined && !machine.failed {
             let why = bind_libraries(inout self, in machine);
             if !why.is_empty() {
@@ -584,6 +611,9 @@ impl HostState {
             if machine.failed || machine.declined {
                 break;
             }
+        }
+        if self.observe_resources {
+            check_obligations(inout machine);
         }
         let status = if machine.declined {
             RUN_DECLINED

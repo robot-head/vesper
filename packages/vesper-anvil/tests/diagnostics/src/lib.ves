@@ -2,7 +2,20 @@ use @vesper-std/env::with_host_env;
 use @vesper-std/fs::with_host_fs;
 use @vesper-std/io::{Env, Fs, Process, var};
 use @vesper-std/process::with_host_process;
-use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::{
+    BlackBoxError,
+    BlackBoxProc,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    read_frame_timeout,
+    run,
+    session_scope,
+    start_piped,
+    write_frame,
+};
 use @vesper-test/blackbox::golden::{GoldenVerdict, match_output};
 use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
 
@@ -59,7 +72,126 @@ fn check_diagnostic(in scratch: ScratchDir, in compiler: Str) -> bool eff [Fs, P
     false
 }
 
+const INITIALIZE: Str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}";
+const INITIALIZED: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}";
+const OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"untitled:anvil.ves\",\"languageId\":\"vesper\",\"version\":1,\"text\":\"fn probe(x: u64) -> u64 { x }\\n\"}}}";
+const HOVER: Str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"untitled:anvil.ves\"},\"position\":{\"line\":0,\"character\":4}}}";
+const SHUTDOWN: Str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}";
+const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
+
+// A server waiting for its first request cannot produce a frame. The
+// session deadline must stop the wait before the longer frame timeout.
+const SILENT_SESSION_MS: u64 = 25;
+copy enum SessionCheck {
+    Hover,
+    Abort,
+    Deadline,
+}
+
+fn contains(in data: Slice[u8], in text: Str) -> bool {
+    let key = text.as_bytes();
+    if data.len() < key.len() {
+        return false;
+    }
+    for start in 0..((data.len() -% key.len()) +% 1) {
+        if data[start..(start +% key.len())].eq(in key) {
+            return true;
+        }
+    }
+    false
+}
+
+fn conversation(
+    inout child.{child, exit_status, stdout_offset}: BlackBoxProc
+) -> Result[bool, BlackBoxError] eff [Process, Fail[BlackBoxError]] {
+    let wait = LIMITS.timeout_ms;
+    write_frame(inout child, in INITIALIZE.as_bytes(), wait)?;
+    let init = read_frame_timeout(inout child, wait)?;
+    write_frame(inout child, in INITIALIZED.as_bytes(), wait)?;
+    write_frame(inout child, in OPEN.as_bytes(), wait)?;
+    let diagnostics = read_frame_timeout(inout child, wait)?;
+    write_frame(inout child, in HOVER.as_bytes(), wait)?;
+    let hover = read_frame_timeout(inout child, wait)?;
+    write_frame(inout child, in SHUTDOWN.as_bytes(), wait)?;
+    let reply = read_frame_timeout(inout child, wait)?;
+    write_frame(inout child, in EXIT.as_bytes(), wait)?;
+    Result::Ok(
+        contains(in init.as_slice(), in "\"capabilities\"")
+            && contains(in diagnostics.as_slice(), in "textDocument/publishDiagnostics")
+            && contains(in diagnostics.as_slice(), in "\"diagnostics\":[]")
+            && contains(in hover.as_slice(), in "\"id\":2")
+            && contains(in hover.as_slice(), in "fn probe(in x: u64) -> u64")
+            && contains(in reply.as_slice(), in "\"id\":3")
+            && contains(in reply.as_slice(), in "\"result\":null")
+    )
+}
+
+fn abandon(inout child.{child}: BlackBoxProc) -> Result[bool, BlackBoxError]
+    eff [Process, Fail[BlackBoxError]] {
+    write_frame(inout child, in INITIALIZE.as_bytes(), LIMITS.timeout_ms)?;
+    Fail::raise(BlackBoxError::FrameEnded)
+}
+
+fn session(in compiler: Str, in directory: Str, check: SessionCheck) -> bool eff [Process] {
+    let mut spec = match prepare(in compiler, in directory, LIMITS) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut child = match start_piped(sink spec) {
+        Result::Ok(child) => child,
+        Result::Err(_) => return false,
+    };
+    if check == SessionCheck::Deadline {
+        let timed = session_scope(child) within(SILENT_SESSION_MS) returning[bool] {
+            let _ = read_frame_timeout(inout child, LIMITS.timeout_ms)?;
+            false
+        };
+        return match timed {
+            Result::Err(BlackBoxError::SessionTimedOut) => true,
+            _ => false,
+        };
+    }
+    if check == SessionCheck::Abort {
+        let stopped = session_scope(child) within(LIMITS.timeout_ms) returning[bool] {
+            abandon(inout child)?
+        };
+        return match stopped {
+            Result::Err(BlackBoxError::FrameEnded) => true,
+            _ => false,
+        };
+    }
+    let result = session_scope(child) within(LIMITS.timeout_ms) returning[bool] {
+        conversation(inout child)?
+    };
+    match result {
+        Result::Ok((valid, capture)) => match capture.completion {
+            Completion::Exited(status) =>
+                valid && !capture.truncated && status.exited && status.code == 0,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
 test {
+    fn test_lsp_frames_and_scoped_failure() -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+        with_host_env(|| with_host_process(|| lsp_frames_and_scoped_failure_on_host()))
+    }
+
+    fn lsp_frames_and_scoped_failure_on_host() -> bool eff [Env, Process] {
+        match (var(in COMPILER), var(in TEMP_DIRECTORY)) {
+            (Option::Some(compiler), Option::Some(parent)) =>
+                session(in compiler.as_str(), in parent.as_str(), SessionCheck::Hover)
+                    && session(in compiler.as_str(), in parent.as_str(), SessionCheck::Abort)
+                    && session(in compiler.as_str(), in parent.as_str(), SessionCheck::Deadline),
+            _ => false,
+        }
+    }
+
     fn test_compiler_reports_unconsumed_linear_binding() -> bool
         eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         with_host_env(

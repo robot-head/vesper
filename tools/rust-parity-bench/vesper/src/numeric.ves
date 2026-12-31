@@ -1,0 +1,195 @@
+// Domain 2: Floating-Point & Numerical Kernels.
+// Workloads: f64_nbody, f64_matmul_fma, jacobi_stencil_1d.
+use self::common::{mix_checksum, next_positive_f64, next_signed_f64};
+
+const NBODY_COUNT: u64 = 8;
+const NBODY_STEPS: u64 = 256;
+const NBODY_DT: f64 = 0.01;
+const NBODY_SOFTENING: f64 = 0.0625;
+const RSQRT_HALF: f64 = 0.5;
+const RSQRT_THREE_HALVES: f64 = 1.5;
+const RSQRT_MAGIC_U64: u64 = 0x5fe6eb50c7b537a9;
+
+const MAT_DIM: u64 = 32;
+const MAT_CELLS: u64 = 1024;
+const MAT_TILE: u64 = 4;
+
+const STENCIL_LEN: u64 = 512;
+const STENCIL_LAST: u64 = 511;
+const STENCIL_STEPS: u64 = 128;
+const STENCIL_CENTER_W: f64 = 0.5;
+const STENCIL_NEIGHBOR_W: f64 = 0.25;
+
+// Deterministic IEEE-754 inverse square root (magic bit seed + 3 Newton-Raphson steps)
+// using plain IEEE-754 multiplications and subtractions so bit patterns are identical
+// across platforms without libm implementation drift.
+fn det_rsqrt(x: f64) -> f64 {
+    let half_x = RSQRT_HALF * x;
+    let guess_bits = RSQRT_MAGIC_U64 -% (x.to_bits() >> 1);
+    let y0 = f64::from_bits(guess_bits);
+    let y1 = y0 * (RSQRT_THREE_HALVES - (half_x * (y0 * y0)));
+    let y2 = y1 * (RSQRT_THREE_HALVES - (half_x * (y1 * y1)));
+    y2 * (RSQRT_THREE_HALVES - (half_x * (y2 * y2)))
+}
+
+pub fn bench_f64_nbody(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut px = ChunkSeq::with_capacity[f64](NBODY_COUNT);
+    let mut py = ChunkSeq::with_capacity[f64](NBODY_COUNT);
+    let mut pz = ChunkSeq::with_capacity[f64](NBODY_COUNT);
+    let mut vx = ChunkSeq::with_capacity[f64](NBODY_COUNT);
+    let mut vy = ChunkSeq::with_capacity[f64](NBODY_COUNT);
+    let mut vz = ChunkSeq::with_capacity[f64](NBODY_COUNT);
+    let mut mass = ChunkSeq::with_capacity[f64](NBODY_COUNT);
+
+    for _ in 0..NBODY_COUNT {
+        px.push(next_signed_f64(inout rng));
+        py.push(next_signed_f64(inout rng));
+        pz.push(next_signed_f64(inout rng));
+        vx.push(next_signed_f64(inout rng));
+        vy.push(next_signed_f64(inout rng));
+        vz.push(next_signed_f64(inout rng));
+        mass.push(next_positive_f64(inout rng));
+    }
+
+    for _ in 0..NBODY_STEPS {
+        for i in 0..NBODY_COUNT {
+            let xi = px.try_get(i).unwrap_or(0.0);
+            let yi = py.try_get(i).unwrap_or(0.0);
+            let zi = pz.try_get(i).unwrap_or(0.0);
+            let mi = mass.try_get(i).unwrap_or(0.0);
+            let mut vxi = vx.try_get(i).unwrap_or(0.0);
+            let mut vyi = vy.try_get(i).unwrap_or(0.0);
+            let mut vzi = vz.try_get(i).unwrap_or(0.0);
+
+            for j in (i +% 1)..NBODY_COUNT {
+                let dx = xi - px.try_get(j).unwrap_or(0.0);
+                let dy = yi - py.try_get(j).unwrap_or(0.0);
+                let dz = zi - pz.try_get(j).unwrap_or(0.0);
+                let dist_sq = ((dx * dx) + (dy * dy)) + ((dz * dz) + NBODY_SOFTENING);
+                let inv_d = det_rsqrt(dist_sq);
+                let inv_d3 = inv_d * (inv_d * inv_d);
+                let mag = NBODY_DT * inv_d3;
+                let mj = mass.try_get(j).unwrap_or(0.0);
+
+                let scale_i = mj * mag;
+                vxi = vxi - (dx * scale_i);
+                vyi = vyi - (dy * scale_i);
+                vzi = vzi - (dz * scale_i);
+
+                let scale_j = mi * mag;
+                let vxj = vx.try_get(j).unwrap_or(0.0) + (dx * scale_j);
+                let vyj = vy.try_get(j).unwrap_or(0.0) + (dy * scale_j);
+                let vzj = vz.try_get(j).unwrap_or(0.0) + (dz * scale_j);
+                vx.try_set(j, vxj);
+                vy.try_set(j, vyj);
+                vz.try_set(j, vzj);
+            }
+            vx.try_set(i, vxi);
+            vy.try_set(i, vyi);
+            vz.try_set(i, vzi);
+        }
+
+        for i in 0..NBODY_COUNT {
+            let nx = px.try_get(i).unwrap_or(0.0) + (NBODY_DT * vx.try_get(i).unwrap_or(0.0));
+            let ny = py.try_get(i).unwrap_or(0.0) + (NBODY_DT * vy.try_get(i).unwrap_or(0.0));
+            let nz = pz.try_get(i).unwrap_or(0.0) + (NBODY_DT * vz.try_get(i).unwrap_or(0.0));
+            px.try_set(i, nx);
+            py.try_set(i, ny);
+            pz.try_set(i, nz);
+        }
+    }
+
+    let mut acc: u64 = 0;
+    for i in 0..NBODY_COUNT {
+        acc = mix_checksum(acc, px.try_get(i).unwrap_or(0.0).to_bits());
+        acc = mix_checksum(acc, py.try_get(i).unwrap_or(0.0).to_bits());
+        acc = mix_checksum(acc, pz.try_get(i).unwrap_or(0.0).to_bits());
+        acc = mix_checksum(acc, vx.try_get(i).unwrap_or(0.0).to_bits());
+        acc = mix_checksum(acc, vy.try_get(i).unwrap_or(0.0).to_bits());
+        acc = mix_checksum(acc, vz.try_get(i).unwrap_or(0.0).to_bits());
+    }
+    acc
+}
+
+pub fn bench_f64_matmul_fma(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut mat_a = ChunkSeq::with_capacity[f64](MAT_CELLS);
+    let mut mat_b = ChunkSeq::with_capacity[f64](MAT_CELLS);
+    let mut mat_c = ChunkSeq::with_capacity[f64](MAT_CELLS);
+    for _ in 0..MAT_CELLS {
+        mat_a.push(next_signed_f64(inout rng));
+        mat_b.push(next_signed_f64(inout rng));
+        mat_c.push(0.0);
+    }
+
+    let tiles = MAT_DIM / MAT_TILE;
+    for ti in 0..tiles {
+        let row_base = ti *% MAT_TILE;
+        for tj in 0..tiles {
+            let col_base = tj *% MAT_TILE;
+            for r in 0..MAT_TILE {
+                let row = row_base +% r;
+                let row_off = row *% MAT_DIM;
+                let mut c0 = 0.0;
+                let mut c1 = 0.0;
+                let mut c2 = 0.0;
+                let mut c3 = 0.0;
+                for k in 0..MAT_DIM {
+                    let a_ik = mat_a.try_get(row_off +% k).unwrap_or(0.0);
+                    let b_off = (k *% MAT_DIM) +% col_base;
+                    c0 = fma(a_ik, mat_b.try_get(b_off).unwrap_or(0.0), c0);
+                    c1 = fma(a_ik, mat_b.try_get(b_off +% 1).unwrap_or(0.0), c1);
+                    c2 = fma(a_ik, mat_b.try_get(b_off +% 2).unwrap_or(0.0), c2);
+                    c3 = fma(a_ik, mat_b.try_get(b_off +% 3).unwrap_or(0.0), c3);
+                }
+                let out_off = row_off +% col_base;
+                mat_c.try_set(out_off, c0);
+                mat_c.try_set(out_off +% 1, c1);
+                mat_c.try_set(out_off +% 2, c2);
+                mat_c.try_set(out_off +% 3, c3);
+            }
+        }
+    }
+
+    let mut acc: u64 = 0;
+    for idx in 0..MAT_CELLS {
+        acc = mix_checksum(acc, mat_c.try_get(idx).unwrap_or(0.0).to_bits());
+    }
+    acc
+}
+
+fn relax_pass(in src: Slice[f64], inout dst: Slice[f64]) {
+    dst.try_set(0, src.try_get(0).unwrap_or(0.0));
+    for i in 1..STENCIL_LAST {
+        let left = src.try_get(i -% 1).unwrap_or(0.0);
+        let center = src.try_get(i).unwrap_or(0.0);
+        let right = src.try_get(i +% 1).unwrap_or(0.0);
+        let next_val = fma(STENCIL_NEIGHBOR_W, left + right, STENCIL_CENTER_W * center);
+        dst.try_set(i, next_val);
+    }
+    dst.try_set(STENCIL_LAST, src.try_get(STENCIL_LAST).unwrap_or(0.0));
+}
+
+pub fn bench_jacobi_stencil_1d(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut grid_a = ChunkSeq::with_capacity[f64](STENCIL_LEN);
+    let mut grid_b = ChunkSeq::with_capacity[f64](STENCIL_LEN);
+    for _ in 0..STENCIL_LEN {
+        let v = next_signed_f64(inout rng);
+        grid_a.push(v);
+        grid_b.push(v);
+    }
+
+    let pairs = STENCIL_STEPS / 2;
+    for _ in 0..pairs {
+        relax_pass(in grid_a.as_slice(), inout grid_b.as_slice_mut());
+        relax_pass(in grid_b.as_slice(), inout grid_a.as_slice_mut());
+    }
+
+    let mut acc: u64 = 0;
+    for i in 0..STENCIL_LEN {
+        acc = mix_checksum(acc, grid_a.try_get(i).unwrap_or(0.0).to_bits());
+    }
+    acc
+}

@@ -31,6 +31,7 @@
 
 use @vesper-std/env::{current_dir_bytes, os, os_linux, os_macos, os_windows, var_bytes};
 use @vesper/driver::{WindowsLinkerFlavor, windows_link_args_nul};
+use @vesper/driver::pulse_link::{PLAN_PULSE_WORKERS, PULSE_RUNTIME_ENV, worker_setting};
 use @vesper/msvc::{apply_compile_environment, apply_library_environment, find_msvc_if};
 use @vesper/tool-kit::{
     Arguments,
@@ -225,6 +226,9 @@ const LINK_STATIC_END: Str = "-Wl,-Bdynamic";
 const LINK_THREADS: Str = "-lpthread";
 const LINK_DL: Str = "-ldl";
 const LINK_LIBRARY: Str = "-l";
+// `cc` links libSystem into every macOS program, and `ld` warns when
+// `-lSystem` names it again.
+const LIBSYSTEM: Str = "System";
 const LINK_ADHOC_CODESIGN: Str = "-Wl,-adhoc_codesign";
 // The deep main-thread stack `vesper` needs on macOS, 64 MiB as on Windows:
 // checking a package as large as `@vesper/cli` overflows the default 8 MiB.
@@ -1013,7 +1017,7 @@ fn object_path(in job: ExeJob) -> ChunkSeq[u8] {
 }
 
 // One run of the exe builder: `phase` over the tree and the files earlier runs parked.
-fn run_phase(in job: ExeJob, in phase: Str, inout outcome: Outcome) -> bool
+fn run_phase(in job: ExeJob, in phase: Str, workers: bool, inout outcome: Outcome) -> bool
     eff [Ffi[StdFs], Ffi[StdProcess]] {
     let status_path = joined(in job.scratch.as_slice(), STATUS_NAME);
     remove_file_quiet(in status_path.as_slice());
@@ -1040,6 +1044,11 @@ fn run_phase(in job: ExeJob, in phase: Str, inout outcome: Outcome) -> bool
     arg(inout c, in WASMTIME_DIR);
     let scratch = mapping(in job.scratch.as_slice(), GUEST_OUT);
     arg_bytes(inout c, in scratch.as_slice());
+    if workers {
+        arg(inout c, in WASMTIME_ENV);
+        let setting = worker_setting();
+        arg_bytes(inout c, in setting.as_slice());
+    }
     arg(inout c, in WASMTIME_ARGV0);
     arg(inout c, in EXE_ARGV0);
     arg_bytes(inout c, in job.builder.as_slice());
@@ -1122,7 +1131,8 @@ fn consumed_suffix(in phase: Str) -> Str {
 }
 
 // The `generics` phase until the last batch is merged, then the object.
-fn run_generics(in job: ExeJob, inout outcome: Outcome) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+fn run_generics(in job: ExeJob, workers: bool, inout outcome: Outcome) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
     let object = object_path(in job);
     // A cursor left by an earlier build would resume the middle of this one.
     let cursor = suffixed(in object.as_slice(), CURSOR_SUFFIX);
@@ -1130,7 +1140,7 @@ fn run_generics(in job: ExeJob, inout outcome: Outcome) -> bool eff [Ffi[StdFs],
     let instances = suffixed(in object.as_slice(), INSTANCES_SUFFIX);
     remove_file_quiet(in instances.as_slice());
     for batch in 0..MAX_BATCH_RUNS {
-        if !run_phase(in job, PHASE_GENERICS, inout outcome) {
+        if !run_phase(in job, PHASE_GENERICS, false, inout outcome) {
             return false;
         }
         if outcome.reason != OBJECT_PARKED {
@@ -1138,7 +1148,7 @@ fn run_generics(in job: ExeJob, inout outcome: Outcome) -> bool eff [Ffi[StdFs],
         }
         let (start, end) = trim_bounds(in outcome.error.as_slice());
         if same(in outcome.error[start..end], in BATCHES_DONE.as_bytes()) {
-            return run_phase(in job, PHASE_OBJECT_BATCHED, inout outcome);
+            return run_phase(in job, PHASE_OBJECT_BATCHED, workers, inout outcome);
         }
         if !same(in outcome.error[start..end], in BATCHES_MORE.as_bytes()) {
             return fail_with("the generics phase answered ", in outcome.error[start..end]);
@@ -1147,21 +1157,42 @@ fn run_generics(in job: ExeJob, inout outcome: Outcome) -> bool eff [Ffi[StdFs],
     fail_text("the generics phase did not finish")
 }
 
-fn run_phases(in job: ExeJob, inout outcome: Outcome) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
-    if !run_phase(in job, PHASE_REQUEST, inout outcome) {
+fn run_phases(in job: ExeJob, inout plan: Plan, inout outcome: Outcome) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    // Ask for the optional hint during planning. Only enable worker
+    // calls at emission when the plan and a host runtime agree.
+    if !run_phase(in job, PHASE_REQUEST, true, inout outcome) {
         return false;
     }
     if outcome.reason != OBJECT_PARKED {
         return true;
     }
     let object = object_path(in job);
+    // A missing plan is valid: the program has no foreign operations.
+    let plan_path = suffixed(in object.as_slice(), LINK_SUFFIX);
+    let mut plan_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if is_file_path(in plan_path.as_slice())
+        && !read_file(in plan_path.as_slice(), inout plan_text)
+    {
+        return false;
+    }
+    if !parse_plan(
+        in plan_text.as_slice(),
+        in job.root.as_slice(),
+        in job.scratch.as_slice(),
+        inout plan,
+    ) {
+        return false;
+    }
+    let workers = !plan.worker_runtime.is_empty();
     let mut batches = false;
     for i in 0..PHASE_COUNT {
         let phase = phase_name(i);
         if same(in phase.as_bytes(), in PHASE_OBJECT.as_bytes()) && batches {
-            return run_generics(in job, inout outcome);
+            return run_generics(in job, workers, inout outcome);
         }
-        if !run_phase(in job, phase, inout outcome) {
+        let emit = workers && same(in phase.as_bytes(), in PHASE_OBJECT.as_bytes());
+        if !run_phase(in job, phase, emit, inout outcome) {
             return false;
         }
         if outcome.reason != OBJECT_PARKED {
@@ -1213,6 +1244,7 @@ struct Plan {
     statics: ChunkSeq[bool],
     objects: ChunkSeq[u8],
     object_ends: ChunkSeq[u64],
+    worker_runtime: ChunkSeq[u8],
 }
 
 fn parse_plan(
@@ -1220,7 +1252,7 @@ fn parse_plan(
     in root: Slice[u8],
     in scratch: Slice[u8],
     inout plan: Plan,
-) -> bool eff [Ffi[StdFs]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv]] {
     let end = text.len();
     let mut start: u64 = 0;
     while start < end {
@@ -1235,6 +1267,16 @@ fn parse_plan(
         }
         if mentions(in line, FORBIDDEN_BACKEND) {
             return fail_with("SH7 link plan depends on Cranelift: ", in line);
+        }
+        if same(in line, in PLAN_PULSE_WORKERS.as_bytes()) {
+            // The plan never supplies a host path. Only the host's explicit
+            // choice can opt into linking a local archive or object.
+            if let Option::Some(path) = var_bytes(in PULSE_RUNTIME_ENV) {
+                if !path.is_empty() && is_file_path(in path.as_slice()) {
+                    plan.worker_runtime = path;
+                }
+            }
+            continue;
         }
         if starts_with(in line, PLAN_LIBRARY) {
             let rest = line[prefix_len(in PLAN_LIBRARY)..line.len()];
@@ -1340,7 +1382,6 @@ fn search_directories(inout dirs: ChunkSeq[u8], inout ends: ChunkSeq[u64]) eff [
 fn link_executable(
     in object: Slice[u8],
     sink plan: Plan,
-    inout filename: ChunkSeq[u8],
     in scratch: Slice[u8],
     in exe: Slice[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
@@ -1353,6 +1394,11 @@ fn link_executable(
     let macos = os() == os_macos();
     let mut linker = command_path(in LINKER.as_bytes());
     arg_bytes(inout linker, in object);
+    if !plan.worker_runtime.is_empty() {
+        arg_bytes(inout linker, in plan.worker_runtime.as_slice());
+    }
+    // The command owns its copy. Reuse the path buffer for the inputs.
+    let mut filename = plan.worker_runtime;
     for i in 0..plan.object_ends.len() {
         let from = segment_start(in plan.object_ends.as_slice(), i);
         let to = plan.object_ends.try_get(i).unwrap_or(from);
@@ -1420,6 +1466,9 @@ fn link_executable(
         let to = plan.name_ends.try_get(i).unwrap_or(from);
         let name_bytes = plan.names.as_slice();
         let name = name_bytes[from..to];
+        if macos && name.eq(in LIBSYSTEM.as_bytes()) {
+            continue;
+        }
         let statically = plan.statics.try_get(i).unwrap_or(false);
         let mut archive: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if statically {
@@ -1487,6 +1536,10 @@ fn link_windows(
     // The linker's inputs, NUL-separated.
     let mut inputs: ChunkSeq[u8] = ChunkSeq::new[u8]();
     inputs.extend(in object);
+    if !plan.worker_runtime.is_empty() {
+        inputs.push(0);
+        inputs.extend(in plan.worker_runtime.as_slice());
+    }
     for i in 0..plan.object_ends.len() {
         let from = segment_start(in plan.object_ends.as_slice(), i);
         let to = plan.object_ends.try_get(i).unwrap_or(from);
@@ -1583,7 +1636,15 @@ fn run_exe(
         return false;
     }
     let mut outcome = Outcome { reason: OBJECT_PARKED, error: ChunkSeq::new[u8]() };
-    if !run_phases(in job, inout outcome) {
+    let mut plan = Plan {
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        statics: ChunkSeq::new[bool](),
+        objects: ChunkSeq::new[u8](),
+        object_ends: ChunkSeq::new[u64](),
+        worker_runtime: ChunkSeq::new[u8](),
+    };
+    if !run_phases(in job, inout plan, inout outcome) {
         return false;
     }
     if outcome.reason != OBJECT_BUILT {
@@ -1603,29 +1664,6 @@ fn run_exe(
             in object.as_slice(),
         );
     }
-    // A missing plan is valid: the program has no foreign operations.
-    let plan_path = suffixed(in object.as_slice(), LINK_SUFFIX);
-    let mut plan_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if is_file_path(in plan_path.as_slice())
-        && !read_file(in plan_path.as_slice(), inout plan_text)
-    {
-        return false;
-    }
-    let mut plan = Plan {
-        names: ChunkSeq::new[u8](),
-        name_ends: ChunkSeq::new[u64](),
-        statics: ChunkSeq::new[bool](),
-        objects: ChunkSeq::new[u8](),
-        object_ends: ChunkSeq::new[u64](),
-    };
-    if !parse_plan(
-        in plan_text.as_slice(),
-        in job.root.as_slice(),
-        in job.scratch.as_slice(),
-        inout plan,
-    ) {
-        return false;
-    }
     let linked_directory = joined(in stage, LINKED_DIRECTORY);
     if !make_directory(in linked_directory.as_slice()) {
         return false;
@@ -1642,7 +1680,6 @@ fn run_exe(
     if !link_executable(
         in object.as_slice(),
         sink plan,
-        inout plan_text,
         in link_scratch.as_slice(),
         in linked.as_slice(),
     ) {
@@ -1929,9 +1966,10 @@ fn run_port_builder(
     arg(inout c, in WASMTIME_OPTION);
     let option = reservation(BUILD_RESERVATION_BYTES);
     arg_bytes(inout c, in option.as_slice());
+    // The raw SH7 port builder also runs in a sandbox with a read-only home.
+    arg(inout c, in WASMTIME_CONFIG);
+    arg(inout c, in WASMTIME_NO_CACHE);
     if job.precompiled {
-        arg(inout c, in WASMTIME_CONFIG);
-        arg(inout c, in WASMTIME_NO_CACHE);
         arg(inout c, in WASMTIME_ALLOW_PRECOMPILED);
     }
     arg(inout c, in WASMTIME_DIR);

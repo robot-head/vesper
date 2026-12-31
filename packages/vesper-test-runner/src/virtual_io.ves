@@ -1,0 +1,208 @@
+// The scalar SimPulse protocol used by the ledger examples. Each
+// execution gets a new set of port queues and a volatile block device.
+// No time, file, or socket operation escapes into the host.
+
+const LAST_TICK: u64 = 18446744073709551615;
+const LOW_HALF: u64 = 0x00000000ffffffff;
+const HIGH_HALF: u64 = 0xffffffff00000000;
+// Simulated transport takes one to a thousand virtual nanoseconds.
+const LINK_WINDOW_NS: u64 = 1000;
+
+copy struct Packet {
+    port: u64,
+    value: u64,
+    ready: u64,
+    delivered: bool,
+}
+
+copy struct Block {
+    address: u64,
+    value: u64,
+    durable: u64,
+    dirty: bool,
+}
+
+pub struct Devices {
+    queue: ChunkSeq[Packet],
+    head: u64,
+    blocks: ChunkSeq[Block],
+}
+
+pub fn devices() -> Devices {
+    Devices { queue: ChunkSeq::new[Packet](), head: 0, blocks: ChunkSeq::new[Block]() }
+}
+
+// The caller draws from the schedule's deterministic stream. A blocked
+// send reports zero accepted packets. Time arithmetic never wraps.
+pub fn send(
+    inout io.{queue}: Devices,
+    port: u64,
+    value: u64,
+    now_ns: u64,
+    draw: u64,
+    partitioned: bool,
+) -> Option[u64] {
+    if partitioned {
+        return Option::Some(0);
+    }
+    let delay = 1 +% draw % LINK_WINDOW_NS;
+    if delay > LAST_TICK -% now_ns {
+        return Option::None;
+    }
+    io.queue.push(Packet { port, value, ready: now_ns +% delay, delivered: false });
+    Option::Some(1)
+}
+
+// Per-port FIFO. A timeout consumes virtual time and leaves the
+// non-delivered packet in place. Other ports can progress independently.
+pub fn receive(
+    inout io.{queue, head}: Devices,
+    inout now_ns: u64,
+    port: u64,
+    timeout_ns: u64,
+    partitioned: bool,
+) -> Option[u64] {
+    if !partitioned {
+        for index in io.head..io.queue.len() {
+            let Option::Some(packet) = io.queue.try_get(index) else {
+                return Option::None;
+            };
+            if packet.delivered {
+                if index == io.head {
+                    io.head = io.head +% 1;
+                }
+            } else if packet.port == port {
+                if packet.ready > now_ns {
+                    if packet.ready -% now_ns > timeout_ns {
+                        break;
+                    }
+                    now_ns = packet.ready;
+                }
+                let mut consumed = packet;
+                consumed.delivered = true;
+                let _ = io.queue.try_set(index, consumed);
+                if index == io.head {
+                    io.head = io.head +% 1;
+                }
+                return Option::Some(packet.value);
+            }
+        }
+    }
+    if timeout_ns > LAST_TICK -% now_ns {
+        return Option::None;
+    }
+    now_ns = now_ns +% timeout_ns;
+    Option::Some(0)
+}
+
+pub fn write(inout io.{blocks}: Devices, address: u64, value: u64) -> u64 {
+    for index in 0..io.blocks.len() {
+        if let Option::Some(block) = io.blocks.try_get(index) {
+            if block.address == address {
+                let mut updated = block;
+                updated.value = value;
+                updated.dirty = true;
+                let _ = io.blocks.try_set(index, updated);
+                return 1;
+            }
+        }
+    }
+    io.blocks.push(Block { address, value, durable: 0, dirty: true });
+    1
+}
+
+pub fn read(in io: Devices, address: u64) -> u64 {
+    for block in io.blocks.as_slice() {
+        if block.address == address {
+            return block.value;
+        }
+    }
+    0
+}
+
+// A torn flush persists the low half of the next dirty word and stops.
+// The volatile copy stays readable until a crash drops it. Return the
+// number of complete words committed by this flush.
+pub fn flush(inout io.{blocks}: Devices, torn: bool) -> u64 {
+    let mut written: u64 = 0;
+    for index in 0..io.blocks.len() {
+        if let Option::Some(block) = io.blocks.try_get(index) {
+            if block.dirty {
+                let mut saved = block;
+                if torn {
+                    saved.durable = (block.durable & HIGH_HALF) | (block.value & LOW_HALF);
+                    let _ = io.blocks.try_set(index, saved);
+                    break;
+                }
+                saved.durable = block.value;
+                saved.dirty = false;
+                let _ = io.blocks.try_set(index, saved);
+                written = written +% 1;
+            }
+        }
+    }
+    written
+}
+
+pub fn crash(inout io.{blocks}: Devices) {
+    for index in 0..io.blocks.len() {
+        if let Option::Some(block) = io.blocks.try_get(index) {
+            let mut restored = block;
+            restored.value = block.durable;
+            restored.dirty = false;
+            let _ = io.blocks.try_set(index, restored);
+        }
+    }
+}
+
+test {
+    fn test_ports_preserve_delivery_order_across_short_waits() -> bool {
+        let mut io = devices();
+        let mut time: u64 = 0;
+        let first = send(inout io, 1, 11, time, 9, false);
+        let second = send(inout io, 1, 12, time, 0, false);
+        let other = send(inout io, 2, 22, time, 0, false);
+        let late = receive(inout io, inout time, 1, 2, false);
+        let ready = receive(inout io, inout time, 2, 0, false);
+        let next = receive(inout io, inout time, 1, 8, false);
+        let last = receive(inout io, inout time, 1, 0, false);
+        first == Option::Some(1)
+            && second == first
+            && other == first
+            && late == Option::Some(0)
+            && ready == Option::Some(22)
+            && next == Option::Some(11)
+            && last == Option::Some(12)
+            && time == 10
+    }
+
+    fn test_partitions_drop_packets_and_deadlines_cannot_wrap() -> bool {
+        let mut io = devices();
+        let mut time: u64 = LAST_TICK -% 1;
+        let sent = send(inout io, 1, 11, time, 0, true);
+        let timeout = receive(inout io, inout time, 1, 1, false);
+        let overflow = receive(inout io, inout time, 1, 1, false);
+        sent == Option::Some(0)
+            && timeout == sent
+            && overflow.is_none()
+            && time == LAST_TICK
+            && send(inout io, 1, 11, time, 0, false).is_none()
+    }
+
+    fn test_torn_flush_and_restart_recover_only_persistent_bytes() -> bool {
+        let mut io = devices();
+        let _ = write(inout io, 3, HIGH_HALF);
+        let committed = flush(inout io, false);
+        let _ = write(inout io, 3, LOW_HALF);
+        let _ = write(inout io, 9, 77);
+        let incomplete = flush(inout io, true);
+        let before = read(in io, 3);
+        crash(inout io);
+        committed == 1
+            && incomplete == 0
+            && before == LOW_HALF
+            && read(in io, 3) == (HIGH_HALF | LOW_HALF)
+            && read(in io, 9) == 0
+            && flush(inout io, false) == 0
+    }
+}

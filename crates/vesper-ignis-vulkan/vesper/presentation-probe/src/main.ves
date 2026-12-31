@@ -171,6 +171,7 @@ const CHANNEL_ALPHA: u64 = 3;
 const NO_DISPLAY: Str = ":4093";
 const POINT_FIRST: u64 = 1;
 const POINT_SECOND: u64 = 2;
+const POINT_UNSIGNALLED: u64 = 3;
 const TOKEN_FIRST: u64 = 1;
 const TOKEN_SECOND: u64 = 2;
 const WAITER_CAPACITY: u32 = 8;
@@ -939,17 +940,63 @@ fn exports_checks(in d: Device, inout e: Exports, inout w: SyncFdWaiter, points:
         let fd = sync_fd_export(in d, inout e, 0, POINT_FIRST, SyncFdMode::BridgedOnly);
         let watched = waiter_watch(inout w, in fd, TOKEN_FIRST).kind == Kind::Ok;
         let polled = waiter_poll(inout w, true);
-        let closed = close_sync(in d, inout e, sink fd);
-        check(
-            watched && closed && tokens_are(in polled.tokens, TOKEN_FIRST),
+        let first = check(
+            watched && polled.status.kind == Kind::Ok && tokens_are(in polled.tokens, TOKEN_FIRST),
             "sync fd: a signalled point through the bridge",
+        );
+        // A watch observes a timeline point, not a consumable pipe byte.
+        let watched_again = waiter_watch(inout w, in fd, TOKEN_SECOND).kind == Kind::Ok;
+        let again = waiter_poll(inout w, true);
+        let repeated = check(
+            watched_again
+                && again.status.kind == Kind::Ok
+                && tokens_are(in again.tokens, TOKEN_SECOND),
+            "sync fd: watch the same bridged point again",
+        );
+        let a = waiter_watch(inout w, in fd, TOKEN_FIRST).kind == Kind::Ok;
+        let b = waiter_watch(inout w, in fd, TOKEN_SECOND).kind == Kind::Ok;
+        let pending = waiter_pending(in w) == 2;
+        let both = waiter_poll(inout w, true);
+        let x = both.tokens.try_get(0).unwrap_or(0);
+        let y = both.tokens.try_get(1).unwrap_or(0);
+        let simultaneous = check(
+            a
+                && b
+                && pending
+                && both.status.kind == Kind::Ok
+                && both.tokens.len() == 2
+                && ((x == TOKEN_FIRST && y == TOKEN_SECOND)
+                    || (x == TOKEN_SECOND && y == TOKEN_FIRST))
+                && waiter_pending(in w) == 0,
+            "sync fd: independent simultaneous watches of one point",
+        );
+        let closed = close_sync(in d, inout e, sink fd);
+        first && repeated && simultaneous && closed
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    // Closing an export before its point signals stops the bridge thread.
+    // Its watched duplicate sees a hangup, not a successful readiness event.
+    let cancelled = handle Fail[VkError] in {
+        let fd = sync_fd_export(in d, inout e, 0, POINT_UNSIGNALLED, SyncFdMode::BridgedOnly);
+        let watched = waiter_watch(inout w, in fd, TOKEN_FIRST).kind == Kind::Ok;
+        let closed = close_sync(in d, inout e, sink fd);
+        let polled = waiter_poll(inout w, true);
+        check(
+            watched
+                && closed
+                && refused(polled.status, PresentKind::Io, Reason::BridgeClosed)
+                && polled.tokens.is_empty()
+                && waiter_pending(in w) == 0,
+            "sync fd: cancelled bridge closes without a signal",
         )
     } with {
         return ok => ok,
         raise(_, _) => false,
     };
     let none = check(exports_open(in e) == 0, "sync fd: no export left open");
-    value && index && submitted && both && bridged && none
+    value && index && submitted && both && bridged && cancelled && none
 }
 
 fn create_timeline(in d: Device) -> u64 eff [Ffi[ProbeVk], Ffi[LibC]] {

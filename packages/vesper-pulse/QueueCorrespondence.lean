@@ -1,5 +1,6 @@
 import QueueExtracted
 import FiberLease
+import HandlerGrades
 
 namespace Vesper.QueueCorrespondence
 
@@ -1430,6 +1431,147 @@ theorem retired_id (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
     obtain ⟨wf,next,_⟩ := issue_valid tags t w old i
     exact ih _ wf next (issue_retired tags t w id gone i)
 
+/-!
+A submitted read keeps its owner and data in the driver until a
+matching completion moves them to the ready queue. A refused read
+goes straight to the queue. A cancellation changes the wake, and a
+take hands the same resources to the resuming worker. Count actual
+values with multiplicity, without assuming distinct data or owners.
+-/
+
+abbrev Holding (α σ β : Type) := Task σ β × Option α
+
+def Ready.resources : Ready α → Option α
+  | .spawn | .yielded => none
+  | .io data .. => some data
+
+def holding (v : NativeEvent α σ β) : Holding α σ β := (v.1, v.2.1.resources)
+
+def admitted (tags : Operation → UInt32) : Input α σ β → List (Holding α σ β)
+  | .spawn scope owner => [(⟨scope, none, owner⟩, none)]
+  | .yieldNow task =>
+    if task.pending = some (tags .yieldOp) then [(task, none)] else []
+  | .submit task data | .refused task data .. =>
+    if task.pending = some (tags .readOp) then [(task, some data)] else []
+  | .terminal .. | .cancel | .take => []
+
+def enqueued : Action α (Task σ β) → List (Holding α σ β)
+  | .put t r => [(t, r.resources)]
+  | .cancel | .take => []
+
+def pending (t : Table α σ β) : List (Holding α σ β) :=
+  t.requests.map fun r => (r.task, some r.resources)
+
+def delivered (answers : List (Answer α (Task σ β))) : List (Holding α σ β) :=
+  answers.filterMap (Option.map holding)
+
+private theorem remove_found {xs : List γ} {p : γ → Bool} {x : γ}
+    (found : xs.find? p = some x) : xs.Perm (x :: xs.eraseP p) := by
+  induction xs with
+  | nil => cases found
+  | cons y ys ih =>
+    by_cases hit : p y = true
+    · rw [List.find?_cons_of_pos hit] at found
+      rw [List.eraseP_cons_of_pos hit, Option.some.inj found]
+    · rw [List.find?_cons_of_neg hit] at found
+      rw [List.eraseP_cons_of_neg hit]
+      exact ((ih found).cons _).trans (.swap ..)
+
+theorem issue_balance (tags : Operation → UInt32) (t : Table α σ β)
+    (input : Input α σ β) :
+    let step := issue tags t input
+    (pending t ++ admitted tags input).Perm (step.1.flatMap enqueued ++ pending step.2) := by
+  cases input with
+  | spawn | cancel | take => simp [admitted, issue, enqueued, Ready.resources]
+  | yieldNow task =>
+    by_cases valid : task.pending = some (tags .yieldOp) <;>
+      simp [admitted, issue, valid, enqueued, Ready.resources]
+  | submit task data =>
+    by_cases valid : task.pending = some (tags .readOp)
+    · by_cases room : t.next < cancelBit <;>
+        simp [admitted, issue, valid, Table.insert, room, pending, enqueued, Report.ready,
+          Ready.resources]
+    · simp [admitted, issue, valid]
+  | refused task data code tookId =>
+    by_cases valid : task.pending = some (tags .readOp) <;> cases tookId <;>
+      simp [admitted, issue, valid, pending, burn_requests, enqueued, Report.ready, Ready.resources]
+  | terminal id result =>
+    cases taken : takeRequest t id with
+    | none => simp [admitted, issue, production_take, taken]
+    | some item =>
+      obtain ⟨r, next⟩ := item
+      have h := (take_iff t id r next).mp taken
+      have removed := (remove_found h.1).map (fun a => (a.task, some a.resources))
+      cases result <;> simpa [admitted, issue, production_take, taken, enqueued,
+        Report.ready, Ready.resources, pending, h.2] using removed
+
+theorem drive_balance (tags : Operation → UInt32) (t : Table α σ β)
+    (inputs : List (Input α σ β)) :
+    let result := drive tags t inputs
+    (pending t ++ inputs.flatMap (admitted tags)).Perm
+      (result.1.flatMap enqueued ++ pending result.2) := by
+  induction inputs generalizing t with
+  | nil => simp [drive]
+  | cons i inputs ih =>
+    have head := (issue_balance tags t i).append_right (inputs.flatMap (admitted tags))
+    have tail := (ih (issue tags t i).2).append_left ((issue tags t i).1.flatMap enqueued)
+    simp only [List.append_assoc] at head
+    simpa only [drive, List.flatMap_cons, List.flatMap_append, List.append_assoc] using
+      head.trans tail
+
+/-- Cancellation preserves the order and identity of ready holdings. -/
+theorem fifo_balance (xs : List (NativeEvent α σ β)) (actions : Issued α σ β) :
+    let result := fifo xs actions
+    xs.map holding ++ actions.flatMap enqueued =
+      delivered result.1 ++ result.2.map holding := by
+  induction actions generalizing xs with
+  | nil => simp [fifo, delivered]
+  | cons a actions ih =>
+    cases a with
+    | put task r =>
+      simpa [fifo, reference, enqueued, delivered, holding] using ih (xs ++ [(task,r,false)])
+    | cancel =>
+      have keep : (@holding α σ β) ∘ wrap = holding := rfl
+      simpa [fifo, reference, enqueued, delivered, List.map_map, keep] using ih (xs.map wrap)
+    | take =>
+      cases xs with
+      | nil => simpa [fifo, reference, enqueued, delivered] using ih []
+      | cons x xs =>
+        simpa [fifo, reference, enqueued, delivered] using
+          congrArg (List.cons (holding x)) (ih xs)
+
+/-- For every representable prefix, each admitted task with its scope,
+pending operation, owner and any I/O data is accounted for in the
+replies, the live queue or the driver's remaining requests. -/
+theorem scheduled_balance (tags : Operation → UInt32) (inputs : List (Input α σ β))
+    (rest : Residual) (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩
+      (drive tags Table.initial inputs).1) :
+    ∃ answers final waiting,
+      run rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1 =
+        some (answers, final) ∧ Models final waiting ∧
+      (inputs.flatMap (admitted tags)).Perm
+        (delivered answers ++ waiting.map holding ++ pending (drive tags Table.initial inputs).2) := by
+  obtain ⟨final, ran, model⟩ := ready_history rest _ fits
+  refine ⟨_, _, _, ran, model, ?_⟩
+  have eq := fifo_balance [] (drive tags Table.initial inputs).1
+  simp only [List.map_nil, List.nil_append] at eq
+  rw [← eq]
+  exact drive_balance tags Table.initial inputs
+
+/-- An identity distinct at admission cannot be delivered twice or
+simultaneously appear in a reply and the remaining queue or driver. -/
+theorem unique_delivery (tags : Operation → UInt32) (inputs : List (Input α σ β))
+    (rest : Residual) (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩
+      (drive tags Table.initial inputs).1)
+    (key : Holding α σ β → κ) (unique : ((inputs.flatMap (admitted tags)).map key).Nodup) :
+    ∃ answers final waiting,
+      run rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1 =
+        some (answers, final) ∧ Models final waiting ∧
+      ((delivered answers ++ waiting.map holding ++ pending (drive tags Table.initial inputs).2).map
+        key).Nodup := by
+  obtain ⟨answers, final, waiting, ran, model, balance⟩ := scheduled_balance tags inputs rest fits
+  exact ⟨answers, final, waiting, ran, model, (balance.map key).nodup unique⟩
+
 end Vesper.QueueCorrespondence
 
 namespace Vesper.TaskExit
@@ -1647,7 +1789,7 @@ abbrev Reply (α σ β : Type) := Option (NativeEvent α σ β)
 
 -- Observe each scheduler answer with the scope state at that time.
 -- Terminal reports can arrive before, between or after any two answers.
-def observe (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+def observe (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List FiberLease.Worker.Completion)
     (view : (σ → Bool) → NativeEvent α σ β → Notice) (i : Nat) :
     List (Reply α σ β) → List Notice
   | [] => (done i).map Notice.terminal
@@ -1660,7 +1802,7 @@ def resumeView (lookup : σ → Bool) (v : NativeEvent α σ β) : Notice :=
   .resume ⟨v.2.2,v.1.cancelled lookup,v.2.1.point⟩
 
 theorem answers_agree (select : β → Bool) (scope : Nat → σ → Bool)
-    (done : Nat → List Completion) (tags : Operation → UInt32) (i : Nat)
+    (done : Nat → List FiberLease.Worker.Completion) (tags : Operation → UInt32) (i : Nat)
     (rs : List (Reply α σ β))
     (ok : ∀ v, some v ∈ rs → ∀ lookup : σ → Bool,
       ∃ d, parseDispatch dispatchSource = some d ∧
@@ -1680,14 +1822,14 @@ theorem answers_agree (select : β → Bool) (scope : Nat → σ → Bool)
       cases parsed
       simp only [eq]
 
-theorem terminals_keep (b : Bool) (cs : List Completion) (ns : List Notice) :
+theorem terminals_keep (b : Bool) (cs : List FiberLease.Worker.Completion) (ns : List Notice) :
     active b (cs.map Notice.terminal ++ ns) = active b ns := by
   induction cs with
   | nil => rfl
   | cons c cs ih => simp only [List.map_cons, List.cons_append, active, ih]
 
 theorem answers_live (select : β → Bool) (scope : Nat → σ → Bool)
-    (done : Nat → List Completion) (i : Nat) (rs : List (Reply α σ β)) :
+    (done : Nat → List FiberLease.Worker.Completion) (i : Nat) (rs : List (Reply α σ β)) :
     active true (observe select scope done resumeView i rs) := by
   induction rs generalizing i with
   | nil => simpa [observe, active] using terminals_keep true (done i) []
@@ -1703,7 +1845,7 @@ theorem scheduled_exit (tags : Operation → UInt32)
     (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1) :
     ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
         (drive tags Table.initial inputs).1 = some (answers,final) ∧
-      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List FiberLease.Worker.Completion)
         (epoch n : Nat) (status : UInt64) (typed : Bool),
       ∃ d h c p, parseDispatch dispatchSource = some d ∧ parseHandler taskBodies = some h ∧
         parseCleanup taskSource finishSource = some c ∧ parse source = some p ∧
@@ -1802,8 +1944,9 @@ def parseReturn (bodies : List (List String)) : Option ReturnPath := do
     "#16" :: "x0" :: "<-" :: "mov.u64" :: "sp" :: "x1" :: "<-" :: "ldr.u64" :: "[x19" :: "+" ::
     "Context.scheduler_sp]" :: "x2" :: "<-" :: "mov.u64" :: "#0" :: ">>" :: "caller_saved" ::
     "<-" :: "bl" :: "swap_stacks" :: "@returned:" :: "!!" :: "--" :: "brk" :: "#0" :: [] := arm | none
-  let ":" :: "Fibers," :: "record:" :: "Record," :: "kind:" :: "u64," :: "value:" :: "u64," ::
-    "identity:" :: "u64)" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," :: "Ffi[Switch]]" ::
+  let "inout" :: "fibers.{idle," :: "records," :: "cache_sizes}:" :: "Fibers," :: "record:" :: "Record," ::
+    "kind:" :: "u64," :: "value:" :: "u64," ::
+    "identity:" :: "u64," :: ")" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," :: "Ffi[Switch]]" ::
     "{" :: "let" :: "ctx" :: "=" :: "record.ctx;" :: "write_word(ctx" :: "+%" :: "AT_RESUME," ::
     "kind);" :: "write_word(ctx" :: "+%" :: "AT_RESUME_VALUE," :: "value);" :: "write_word(ctx" ::
     "+%" :: "AT_RESUME_DATA_BASE," :: "record.data);" :: "write_word(ctx" :: "+%" ::
@@ -1952,7 +2095,7 @@ theorem scheduled_return (tags : Operation → UInt32)
     (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1) :
     ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
         (drive tags Table.initial inputs).1 = some (answers,final) ∧
-      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List FiberLease.Worker.Completion)
         (epoch n : Nat) (typed : Bool) (req : Request) (entry : Unit → UInt64 × ExitWords),
       req.valid →
       ∃ path w d h c p, parseReturn returnBodies = some path ∧
@@ -1981,3 +2124,264 @@ theorem scheduled_return (tags : Operation → UInt32)
     by rw [returned _ return_decoded,ite_eq_left ok],rfl,dispatch,handler,cleanup,policy,conclusion⟩
 
 end Vesper.TaskExit
+
+namespace Vesper.ScheduledHandlers
+
+open HandlerGrades HandlerGrades.General FiberLease.Worker
+attribute [local instance high] Vesper.instMonadHandlerCPS
+
+/-! A request waits for one reply for this task. The source runs the
+finite tree with each reached cancellation point resolved. The target
+reads the queue as it runs. A short schedule yields no final answer.
+None of the three saved representations has to be the identity. -/
+
+structure Slots (Value Storage : Type) where
+  save : Value → Storage
+  load : Storage → Value
+  recover : ∀ x, load (save x) = x
+
+variable {Env HEnv State Val Arg Res Cap HCap Frame : Type}
+
+def plan (label : CancelPoint → Nat) (waiting : GenProgram Env Val Arg Res)
+    (as : List Attempt) : GenProgram Env Val Arg Res → GenProgram Env Val Arg Res
+  | .ret v => .ret v
+  | .spend n p => .spend n (plan label waiting as p)
+  | .withCapture change p => .withCapture change (plan label waiting as p)
+  | .abort => .abort
+  | .cancel r => .cancel r
+  | .request x k =>
+    match as with
+    | [] => waiting
+    | a :: tail =>
+      if a.active then .cancel (label a.point)
+      else .request x (fun r => plan label waiting tail (k r))
+
+/-- Require only the replies the actual path needs. A stopping or
+cancelling clause never asks for the rest of the schedule. -/
+def answered (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (e : Env)
+    (s : State) (as : List Attempt) : GenProgram Env Val Arg Res → Bool
+  | .ret _ | .abort | .cancel _ => true
+  | .spend _ p => answered h u e s as p
+  | .withCapture change p => answered h u (change e) s as p
+  | .request x k =>
+    match as with
+    | [] => false
+    | a :: tail =>
+      if a.active then true
+      else match h.operation u (x e) s with
+        | .resume r t _ _ _ _ => answered h u e t tail (k r)
+        | _ => true
+
+def saveResult (f : Slots State Frame) (r : GenResult Val State) : GenResult Val Frame :=
+  ⟨(r.value.1, f.save r.value.2), r.work⟩
+
+abbrev Target (Frame Val A : Type) := Vesper.HandlerCPS Frame (GenResult Val Frame) Option A
+
+private def pop : List Attempt → Option (Attempt × List Attempt)
+  | [] => none
+  | a :: tail => some (a, tail)
+
+private def bill (n : Nat) : Target Frame Val Unit :=
+  fun k s => (k () s).map (charge n)
+
+private def interrupt (r : Nat) : Target Frame Val Val :=
+  fun _ s => some ⟨(.cancelled r, s), 0⟩
+
+private def perform (f : Slots State Frame) (h : GenHandler HEnv State Val Arg Res)
+    (u : HEnv) (x : Arg) : Target Frame Val Res :=
+  fun k s =>
+    match h.operation u x (f.load s) with
+    | .stop v t w => some (⟨(.value v, f.save t), w⟩ : GenResult Val Frame)
+    | .cancel r t w => some (⟨(.cancelled r, f.save t), w⟩ : GenResult Val Frame)
+    | .resume r t before after clean release =>
+      (k r (f.save t)).map (genResumed before after clean (f.save ∘ release ∘ f.load))
+
+def emit (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
+    (h : GenHandler HEnv State Val Arg Res) (u : HCap) (label : CancelPoint → Nat)
+    (c : Cleanup) (e : Cap) (as : List Attempt) : GenProgram Env Val Arg Res → Target Frame Val Val
+  | .ret v => pure (v (env.load e))
+  | .spend n p => do
+    bill n
+    emit env handler f h u label c e as p
+  | .withCapture change p =>
+    emit env handler f h u label c (env.save (change (env.load e))) as p
+  | .abort => fun _ s => some ⟨(.aborted, s), 0⟩
+  | .cancel r => interrupt r
+  | .request x k => do
+    let (a, tail) ← Vesper.liftAction (pop as)
+    if c.takeCancel a none then interrupt (label a.point)
+    else
+      let r ← perform f h (handler.load u) (x (env.load e))
+      emit env handler f h u label c e tail (k r)
+
+private def finish (handler : Slots HEnv HCap) (f : Slots State Frame)
+    (h : GenHandler HEnv State Val Arg Res) (u : HCap) (v : Val) (t : Frame) :=
+  some (saveResult f (genFinish h (handler.load u) v (f.load t)))
+
+def execute (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
+    (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (label : CancelPoint → Nat)
+    (c : Cleanup) (e : Env) (s : State) (as : List Attempt) (p : GenProgram Env Val Arg Res) :=
+  emit env handler f h (handler.save u) label c (env.save e) as p
+    (finish handler f h (handler.save u)) (f.save s)
+
+theorem saved_unwind (f : Slots State Frame) (before after clean : Nat)
+    (release : State → State) (r : GenResult Val State) :
+    genResumed before after clean (f.save ∘ release ∘ f.load) (saveResult f r) =
+      saveResult f (genResumed before after clean release r) := by
+  rcases r with ⟨⟨outcome, s⟩, w⟩
+  cases outcome <;> simp only [saveResult, genResumed, Function.comp_apply, f.recover]
+
+theorem run_queue (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
+    (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (label : CancelPoint → Nat)
+    (e : Env) (s : State) (as : List Attempt) (p waiting : GenProgram Env Val Arg Res) :
+    execute env handler f h u label cleanup e s as p =
+      if answered h u e s as p then some (saveResult f (genRun h u e (plan label waiting as p) s))
+      else none := by
+  induction p generalizing e s as with
+  | ret v =>
+    simp only [execute, emit, answered, plan, genRun, env.recover, ite_true]
+    change finish handler f h (handler.save u) (v e) (f.save s) = _
+    rw [finish, f.recover, handler.recover]
+  | abort => rw [execute, emit, answered, plan, genRun]; rfl
+  | cancel r => rw [execute, emit, answered, plan, genRun]; rfl
+  | withCapture change p ih =>
+    unfold execute
+    rw [emit, env.recover, answered, plan, genRun]
+    exact ih _ _ _
+  | spend n p ih =>
+    rw [answered, plan, genRun]
+    rw [execute, emit]
+    change (execute env handler f h u label cleanup e s as p).map (charge n) = _
+    rw [ih]
+    split <;> rfl
+  | request x k ih =>
+    cases as with
+    | nil => rw [execute, emit, answered]; rfl
+    | cons a tail =>
+      rw [answered, plan]
+      have guard : cleanup.takeCancel a none = a.active := by
+        simp [Cleanup.takeCancel, cleanup, Attempt.active]
+      cases active : a.active with
+      | true =>
+        simp only [ite_true, genRun]
+        unfold execute
+        rw [emit]
+        change (if cleanup.takeCancel a none then interrupt (label a.point) else _) _ _ = _
+        rw [guard, active, ite_eq_left rfl]
+        rfl
+      | false =>
+        simp only [Bool.false_eq_true, ite_false, genRun]
+        unfold execute
+        rw [emit]
+        change (if cleanup.takeCancel a none then interrupt (label a.point) else _) _ _ = _
+        rw [guard, active, ite_eq_right (by decide)]
+        simp only [handler.recover, env.recover]
+        change (match h.operation u (x e) (f.load (f.save s)) with
+          | .stop v t w => some (⟨(.value v, f.save t), w⟩ : GenResult Val Frame)
+          | .cancel r t w => some (⟨(.cancelled r, f.save t), w⟩ : GenResult Val Frame)
+          | .resume r t before after clean release =>
+            (execute env handler f h u label cleanup e t tail (k r)).map
+              (genResumed before after clean (f.save ∘ release ∘ f.load))) = _
+        rw [f.recover]
+        cases h.operation u (x e) s with
+        | stop => rfl
+        | cancel => rfl
+        | resume r t before after clean release =>
+          simp only [ih]
+          split <;> simp only [Option.map_some, Option.map_none, saved_unwind]
+
+/-- A suspended request cannot invent its reply or use the arbitrary
+continuation supplied to complete the reference tree. -/
+theorem missing_reply (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
+    (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (label : CancelPoint → Nat)
+    (e : Env) (s : State) (x : Env → Arg) (k : Res → GenProgram Env Val Arg Res) :
+    execute env handler f h u label cleanup e s [] (.request x k) = none := by
+  rw [run_queue _ _ _ _ _ _ _ _ _ _ .abort, answered]
+  rfl
+
+/-- On each reported exit, decoding the saved handler frame recovers
+a state satisfying the same invariant as the direct interpreter. -/
+theorem saved_state (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
+    (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (label : CancelPoint → Nat)
+    (e : Env) (s : State) (as : List Attempt) (p : GenProgram Env Val Arg Res)
+    (inv : State → Prop) (safe : LinearHandlerInvariant h u inv) (initial : inv s)
+    (out : GenResult Val Frame)
+    (done : execute env handler f h u label cleanup e s as p = some out) :
+    inv (f.load out.value.2) := by
+  rw [run_queue _ _ _ _ _ _ _ _ _ _ .abort] at done
+  split at done
+  · cases done
+    simp only [saveResult, f.recover]
+    rw [gen_evaluator_matches_cps]
+    exact gen_cps_preserves_state_invariant h u inv safe _ e s initial
+  · cases done
+
+/-- Cancellation inside a resumed computation runs the frame's cleanup
+on the state at interruption. The ordinary post-resume cost is absent. -/
+theorem unwind (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
+    (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (label : CancelPoint → Nat)
+    (e : Env) (s : State) (a : Attempt) (as : List Attempt)
+    (x : Env → Arg) (k : Res → GenProgram Env Val Arg Res) (r : Res)
+    (t z : State) (before after clean reason : Nat) (release : State → State)
+    (live : a.active = false)
+    (resume : h.operation u (x e) s = .resume r t before after clean release)
+    (ready : answered h u e t as (k r) = true)
+    (stop : (genRun h u e (plan label .abort as (k r)) t).value = (.cancelled reason, z)) :
+    execute env handler f h u label cleanup e s (a :: as) (.request x k) =
+      some ⟨(.cancelled reason, f.save (release z)),
+        before + (clean + (genRun h u e (plan label .abort as (k r)) t).work)⟩ := by
+  rw [run_queue _ _ _ _ _ _ _ _ _ _ .abort, answered, plan]
+  simp only [live, Bool.false_eq_true, ite_false, resume, ready, ite_true]
+  rw [gen_cancellation_skips_post_resumption h u e x
+    (fun v => plan label .abort as (k v)) s r t z before after clean reason release resume stop]
+  rfl
+
+/-- The first clause resumes. Work in its continuation runs, then
+cancellation of the next request skips both that operation and the
+first clause's post-resume work. Either source of cancellation suffices. -/
+theorem second_reply (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
+    (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (label : CancelPoint → Nat)
+    (e : Env) (s : State) (a b : Attempt) (as : List Attempt)
+    (x y : Env → Arg) (change : Env → Env) (k : Res → GenProgram Env Val Arg Res)
+    (r : Res) (t : State) (before after clean work : Nat) (release : State → State)
+    (live : a.active = false) (hit : b.requested = true ∨ b.scope = true)
+    (resume : h.operation u (x e) s = .resume r t before after clean release) :
+    execute env handler f h u label cleanup e s (a :: b :: as)
+        (.request x (fun _ => .withCapture change (.spend work (.request y k)))) =
+      some ⟨(.cancelled (label b.point), f.save (release t)), before + (clean + work)⟩ := by
+  have halt : b.active = true := by simpa only [Attempt.active, Bool.or_eq_true] using hit
+  have same := unwind env handler f h u label e s a (b :: as) x
+    (fun _ => .withCapture change (.spend work (.request y k)))
+    r t t before after clean (label b.point) release live resume
+  simp only [answered, plan, halt, ite_true, genRun, charge, Nat.add_zero] at same
+  apply same <;> trivial
+
+open QueueCorrespondence TaskExit
+
+/-- Compare the decoded dispatch and cleanup code with the scope lookup
+and cancellation bits of the selected task. The reference tree may use
+any filler for a missing answer. A missing reply never produces a final result. -/
+theorem issued_cps (tags : Operation → UInt32) (inputs : List (QueueCorrespondence.Input α σ β))
+    (rest : QueueCorrespondence.Residual) (fits : Representable rest ⟨scheduler_new, ⟨#[], []⟩⟩
+      (drive tags Table.initial inputs).1) :
+    ∃ answers final d c,
+      QueueCorrespondence.run rest ⟨scheduler_new, ⟨#[], []⟩⟩ (drive tags Table.initial inputs).1 =
+        some (answers, final) ∧
+      parseDispatch dispatchSource = some d ∧ parseCleanup taskSource finishSource = some c ∧
+      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List FiberLease.Worker.Completion)
+        (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
+        (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (label : CancelPoint → Nat)
+        (e : Env) (s : State) (p waiting : GenProgram Env Val Arg Res),
+        let actual := observe select scope done (fun l v => (incoming l v).notice d tags) 0 answers
+        let ref := attempts (observe select scope done resumeView 0 answers)
+        execute env handler f h u label c e s (attempts actual) p =
+          if answered h u e s ref p then
+            some (saveResult f (genRun h u e (plan label waiting ref p) s))
+          else none := by
+  obtain ⟨answers, final, replay, valid⟩ := issued_history tags inputs rest fits
+  refine ⟨answers, final, dispatch, cleanup, replay, dispatch_decoded, cleanup_decoded, ?_⟩
+  intro select scope done env handler f h u label e s p waiting
+  dsimp only
+  rw [answers_agree select scope done tags 0 answers valid, run_queue _ _ _ _ _ _ _ _ _ _ waiting]
+
+end Vesper.ScheduledHandlers

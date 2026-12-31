@@ -1,23 +1,28 @@
 // A test the evaluator in this process cannot run runs as a program of its
 // own. The package is copied to a scratch directory (a source file is written
 // as the one module of a package there), the test block holding the test is
-// opened into its module, and a `main` that runs the one test is added. A
+// opened into its module, and a driver for the selected test is added. A
 // test that calls a statically linked library or a `.vasm` routine is built
 // by `vesper build`, which links it. A test of a module with `dyn` objects runs under `vesper
 // run`, whose Stage 2 lowering has the objects' vtables, with its failures
 // handled; one that performs another effect is built. Both run under a time limit.
 
-use @vesper-std/env::{current_exe_bytes, var};
+use @vesper-std/env::{current_exe_bytes, os, os_windows, var};
 use @vesper-std/fs::{
     IoError,
     canonicalize_path,
     create_dir_all_path,
     create_dir_mode,
+    invalid_input,
     is_file_path,
     kind_dir,
+    kind_file,
     process_id,
+    raise_kind,
     read_path,
+    read_path_limit,
     remove_dir_all,
+    symlink_metadata_path,
     write_path,
 };
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
@@ -27,6 +32,8 @@ use @vesper-std/process::{
     arg_bytes,
     capture,
     command_path,
+    discard,
+    env_bytes,
     monotonic_nanos,
     null,
     release,
@@ -38,11 +45,23 @@ use @vesper-std/process::{
     stdout,
     stdout_stream,
     success,
+    truncated,
 };
-use @vesper/cli-commands::SINGLE_PACKAGE_MANIFEST;
+use @vesper/cli-commands::{SINGLE_PACKAGE_MANIFEST, json_string};
+use @vesper/cli-commands::tool::locate;
 use @vesper/driver-front::host::{NOT_YET, RUN_DECLINED_PREFIX};
+use @vesper/driver-front::test_manifest::for_harness;
+use @vesper/test-runner::discover::{harness_source, without_main};
 use self::evaluate::{Outcome, RETURNED_FALSE_MESSAGE};
 use self::negative::{NegativeFile, blanked_text};
+use self::report::Case;
+use self::tests::{
+    BUDGET_CONST_TIME,
+    BUDGET_MAX_CYCLES,
+    BUDGET_MAX_STACK,
+    BUDGET_REALTIME,
+    BUDGET_ZERO_ALLOC,
+};
 
 const SCRATCH_VARIABLE: Str = "TMPDIR";
 const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
@@ -62,6 +81,7 @@ const SKIPPED_BAZEL_PREFIX: Str = "bazel-";
 const BUILD: Str = "build";
 const RUN: Str = "run";
 const FUEL_OPTION: Str = "--fuel";
+const LINK_SEARCH: Str = "--link-search";
 // What a line of the compiler's own report starts with, and a warning.
 const REPORT_PREFIX: Str = "vesper: ";
 const WARNING_PREFIX: Str = "vesper: warning: ";
@@ -69,16 +89,48 @@ const WARNING_PREFIX: Str = "vesper: warning: ";
 const PASSED_ANSWER: Str = "0";
 const FAILED_ANSWER: Str = "1";
 const OUTPUT_OPTION: Str = "-o";
-const PATH_KEY: Str = "path = \"";
-const PARENT: Str = "..";
-const TEST_OPENING: Str = "test {";
-const BLOCK_CLOSING: Str = "}";
-const MAIN_CALL: Str = "main(";
-const RENAMED_CALL: Str = "vesper_program_main(";
+const TEST_OVERLAY: Str = "tests/Anvil.toml";
+const MANIFEST_LIMIT: u64 = 1048576;
+const JIT: Str = "jit";
+const NO_OPT: Str = "--no-opt";
+const EMIT: Str = "emit";
+const EMIT_OPTION: Str = "--emit";
+const OBJECT: Str = "object";
+const TARGET_OPTION: Str = "--target";
+const X86_LINUX: Str = "x86_64-unknown-linux-gnu";
+const ARM_LINUX: Str = "aarch64-unknown-linux-gnu";
+const X86_OBJECT: Str = "x86_64.o";
+const ARM_OBJECT: Str = "aarch64.o";
+const MAIN_OBJECTS: Str = "main-objects";
+// ELF identification through version: 64-bit, little-endian, current.
+const ELF_MAGIC: Str = "\x7fELF\x02\x01\x01";
+const ELF_TYPE: u64 = 16;
+const ELF_RELOCATABLE: u16 = 1;
+const ELF_SECTION_OFFSET: u64 = 40;
+const ELF_HEADER_SIZE: u64 = 52;
+const ELF_SECTION_SIZE: u64 = 58;
+const ELF_SECTION_COUNT: u64 = 60;
+const ELF_SECTION_BYTES: u64 = 64;
+const ELF_MACHINE: u64 = 18;
+const ELF_MACHINE_X86: u16 = 62;
+const ELF_MACHINE_ARM: u16 = 183;
+const ELF_HEADER_BYTES: u64 = 64;
+const CAPTURE_BYTES: u64 = 1048576;
+const CHECK_FAILED: Str = "engine check failed: ";
+const DIAGNOSTIC_LIMIT: u64 = 1024;
+const DISAGREEMENT: Str = "engine verdict disagrees with evaluator: ";
+const BAD_OBJECT: Str = "invalid or missing Linux object: ";
+const PARITY_OK: Str = "ok on every engine";
+const PARITY_FAILURE: Str = " on every engine";
 const ENTRY: Str = "vesper_test_entry";
+const PROGRAM_ENTRY: Str = "vesper_program_main";
+const DRIVER_ENTRY: Str = "vesper_test_driver";
+const UNDERSCORE: u8 = 95;
 const EFFECT_KEYWORD: Str = "eff ";
 const EFFECT_LIST_OPENING: Str = "eff [";
 const FAIL_EFFECT: Str = "Fail[";
+const CONST_TIME: Str = "ConstTime";
+const REALTIME: Str = "Realtime";
 const HANDLER_CLOSING: Str = "    } with {\n        return v => v,\n        raise(_e, _k) => 1,\n    }\n";
 const RETURN_ARROW: Str = "->";
 const BOOL_RESULT: Str = "bool";
@@ -93,7 +145,9 @@ const MAX_TREE_DEPTH: u64 = 64;
 // The test's program exits with this when the test fails.
 const FAILED_EXIT: i64 = 1;
 
+const TAB: u8 = 9;
 const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
 const SPACE: u8 = 32;
 const DOT: u8 = 46;
 const SLASH: u8 = 47;
@@ -105,13 +159,6 @@ const CLOSE_BRACKET: u8 = 93;
 const OPEN_BRACE: u8 = 123;
 const DECIMAL: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
-const DIGIT_ZERO_BYTE: u8 = 48;
-const DIGIT_NINE_BYTE: u8 = 57;
-const LOWER_A: u8 = 97;
-const LOWER_Z: u8 = 122;
-const UPPER_A: u8 = 65;
-const UPPER_Z: u8 = 90;
-const UNDERSCORE: u8 = 95;
 const COLON: u8 = 58;
 const COMMA: u8 = 44;
 
@@ -280,30 +327,20 @@ fn copy_tree(in from: Slice[u8], in to: Slice[u8], depth: u64) eff [Ffi[StdFs], 
     }
 }
 
-// The manifest with each `path = "..."` that leaves the package (`..`)
-// rooted at `root`, so the copy finds the same dependencies.
-fn rooted_manifest(in text: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8] {
-    let key = PATH_KEY.as_bytes();
-    let mut r#out = ChunkSeq::new[u8]();
-    let mut kept: u64 = 0;
-    let mut at: u64 = 0;
-    loop {
-        match find(in text, at, in key) {
-            Option::None => break,
-            Option::Some(found) => {
-                let value = found +% key.len();
-                if matches_at(in text, value, in PARENT.as_bytes()) {
-                    r#out.extend(in text[kept..value]);
-                    r#out.extend(in root);
-                    r#out.push(SLASH);
-                    kept = value;
-                }
-                at = value;
-            },
-        };
+// Resolve dependency paths relative to the original project. A test import
+// can refer to a private development edge while the copied entry is built.
+fn rooted_manifest(in text: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let path = joined(in root, in TEST_OVERLAY);
+    let overlay = if is_file_path(in path.as_slice()) {
+        read_path_limit(in path.as_slice(), MANIFEST_LIMIT +% 1)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    match for_harness(in text, in root, in overlay.as_slice(), os() == os_windows()) {
+        Option::Some(manifest) => manifest,
+        Option::None => raise_kind[ChunkSeq[u8]](invalid_input()),
     }
-    r#out.extend(in text[kept..text.len()]);
-    r#out
 }
 
 // Where the line that starts at `from` ends, before its newline, and where
@@ -316,48 +353,30 @@ fn line_at(in text: Slice[u8], from: u64) -> (u64, u64) {
     (end, end +% 1)
 }
 
-// The formatted `test { ... }` block around `at`, as the offsets of its
-// opening and closing lines: both stand at the start of a line.
-fn block_of_test(in text: Slice[u8], at: u64) -> Option[(u64, u64)] {
-    let mut from: u64 = 0;
-    let mut opening: Option[u64] = Option::None;
-    while from < text.len() {
-        let (end, next) = line_at(in text, from);
-        let line = text[from..end];
-        if same_bytes(in line, in TEST_OPENING.as_bytes()) && from < at {
-            opening = Option::Some(from);
-        }
-        if same_bytes(in line, in BLOCK_CLOSING.as_bytes()) && from > at {
-            return match opening {
-                Option::Some(start) => Option::Some((start, from)),
-                Option::None => Option::None,
-            };
-        }
-        from = next;
-    }
-    Option::None
-}
-
-// The source with the `test { ... }` block around `at` opened into its module.
-// The opening and closing lines become blank, so lines keep their numbers. A
-// test outside a block is in the module already.
-fn block_opened(in text: Slice[u8], at: u64) -> ChunkSeq[u8] {
-    let mut opened = ChunkSeq::new[u8]();
-    match block_of_test(in text, at) {
-        Option::Some((opening, closing)) => {
-            opened.extend(in text[0..opening]);
-            opened.extend(in text[(opening +% TEST_OPENING.as_bytes().len())..closing]);
-            opened.extend(in text[(closing +% BLOCK_CLOSING.as_bytes().len())..text.len()]);
-        },
-        Option::None => opened.extend(in text),
-    }
-    opened
-}
-
 // What a test function's header says about running it.
 struct Signature {
     returned: ChunkSeq[u8],
     effects: ChunkSeq[u8],
+}
+
+// signature_after uses an empty returned buffer for the unit result.
+// Normalize an explicitly written empty tuple to the same representation.
+fn explicit_unit(in returned: Slice[u8]) -> bool {
+    let mut opened = false;
+    let mut closed = false;
+    for c in returned {
+        if c == SPACE || c == NEWLINE || c == TAB || c == CARRIAGE_RETURN {
+            continue;
+        }
+        if !opened && c == OPEN_PAREN {
+            opened = true;
+        } else if opened && !closed && c == CLOSE_PAREN {
+            closed = true;
+        } else {
+            return false;
+        }
+    }
+    closed
 }
 
 // The signature of `fn name()` declared at `at`: none when it takes
@@ -393,7 +412,9 @@ fn signature_after(in text: Slice[u8], at: u64) -> Option[Signature] {
         let arrow = RETURN_ARROW.as_bytes().len();
         let after = leading[arrow..leading.len()];
         let (from, to) = trimmed_bounds(in after);
-        returned.extend(in after[from..to]);
+        if !explicit_unit(in after[from..to]) {
+            returned.extend(in after[from..to]);
+        }
     }
     Option::Some(Signature { returned, effects })
 }
@@ -428,6 +449,13 @@ fn fail_handlers(in effects: Slice[u8], inout opened: ChunkSeq[u8]) -> Option[u6
                 continue;
             }
             let effect = item[start..end];
+            // Marker effects impose code-generation checks and have no
+            // resumable operation to handle at the assertion boundary.
+            if same_bytes(in effect, in CONST_TIME.as_bytes())
+                || same_bytes(in effect, in REALTIME.as_bytes())
+            {
+                continue;
+            }
             if !starts_with(in effect, in FAIL_EFFECT) {
                 return Option::None;
             }
@@ -461,9 +489,25 @@ fn entry_body(inout r#out: ChunkSeq[u8], in name: Slice[u8], in returned: Slice[
     true
 }
 
-fn function_header(inout r#out: ChunkSeq[u8], in name: Str, in effects: Slice[u8]) {
+// A public wrapper must have a free name in both the selected module
+// and the root where it is imported. Leave user-defined helpers intact.
+fn free_name(in base: Str, in source: Slice[u8], in root: Slice[u8]) -> ChunkSeq[u8] {
+    let mut name = text_of(in base);
+    let mut index: u64 = 0;
+    while find(in source, 0, in name.as_slice()).is_some()
+        || find(in root, 0, in name.as_slice()).is_some()
+    {
+        name.truncate(base.len());
+        name.push(UNDERSCORE);
+        push_decimal(inout name, index);
+        index = index +% 1;
+    }
+    name
+}
+
+fn function_header(inout r#out: ChunkSeq[u8], in name: Slice[u8], in effects: Slice[u8]) {
     r#out.extend(in "\npub fn ".as_bytes());
-    r#out.extend(in name.as_bytes());
+    r#out.extend(in name);
     r#out.extend(in "() -> u64 ".as_bytes());
     r#out.extend(in effects);
     r#out.extend(in " {\n".as_bytes());
@@ -486,52 +530,6 @@ fn module_path(in display: Slice[u8]) -> ChunkSeq[u8] {
     path
 }
 
-// Whether `b` can stand before a name that is not the whole path to what it
-// names: part of a longer name, or a `.` or `::` qualifier.
-fn continues_name(b: u8) -> bool {
-    (b >= LOWER_A && b <= LOWER_Z)
-        || (b >= UPPER_A && b <= UPPER_Z)
-        || (b >= DIGIT_ZERO_BYTE && b <= DIGIT_NINE_BYTE)
-        || b == UNDERSCORE
-        || b == DOT
-        || b == COLON
-}
-
-// `text` with every top-level `main` and each call of it renamed, so the
-// added one is the only one and a test that calls `main` still calls the
-// program's.
-fn without_main(in text: Slice[u8]) -> ChunkSeq[u8] {
-    let want = MAIN_CALL.as_bytes();
-    let mut r#out = ChunkSeq::new[u8]();
-    let mut kept: u64 = 0;
-    let mut at: u64 = 0;
-    loop {
-        match find(in text, at, in want) {
-            Option::None => break,
-            Option::Some(found) => {
-                at = found +% want.len();
-                if found > 0 && continues_name(byte(in text, found -% 1)) {
-                    continue;
-                }
-                r#out.extend(in text[kept..found]);
-                r#out.extend(in RENAMED_CALL.as_bytes());
-                kept = at;
-            },
-        };
-    }
-    r#out.extend(in text[kept..text.len()]);
-    r#out
-}
-
-// How the source declares the function `name`, up to its parameters.
-fn declaration_of(in name: Slice[u8]) -> ChunkSeq[u8] {
-    let mut declared = ChunkSeq::new[u8]();
-    declared.extend(in "fn ".as_bytes());
-    declared.extend(in name);
-    declared.push(OPEN_PAREN);
-    declared
-}
-
 // What the test of a harness returns (`entry_body`).
 enum EntryReturn {
     EntryUnit,
@@ -541,13 +539,11 @@ enum EntryReturn {
 
 // What `write_harness` did.
 enum Harness {
-    // The program is written; whether its `main` performs effects, and what
-    // the test returns.
-    HarnessWritten(bool, EntryReturn),
-    // Why the test cannot run as a program: its source does not hold it, or
-    // the program cannot call it.
-    HarnessMissing,
-    HarnessUnsupported,
+    // Whether the driver performs effects, the return type and the name
+    // that the run, JIT and object commands can select with `--entry`.
+    HarnessWritten(bool, EntryReturn, ChunkSeq[u8]),
+    // Why the test cannot run as a program.
+    HarnessRefused(ChunkSeq[u8]),
 }
 
 // Write the program that runs test `name` of the source `display` into the
@@ -558,21 +554,44 @@ fn write_harness(
     in display: Slice[u8],
     in name: Slice[u8],
     handled: bool,
+    executable: bool,
 ) -> Harness eff [Ffi[StdFs], Fail[IoError]] {
     let module_file = join(in copy, in display);
     let source = read_path(in module_file.as_slice());
-    let declared = declaration_of(in name);
-    let Option::Some(at) = find(in source.as_slice(), 0, in declared.as_slice()) else {
-        return Harness::HarnessMissing;
+    let (opened, parameters) = harness_source(in source.as_slice(), in name);
+    let Option::Some(at) = parameters else {
+        return Harness::HarnessRefused(text_of(in NO_TEST));
     };
-    let Option::Some(signature) = signature_after(in source.as_slice(), at +% declared.len()) else {
-        return Harness::HarnessUnsupported;
+    let Option::Some(signature) = signature_after(in opened.as_slice(), at) else {
+        return Harness::HarnessRefused(text_of(in UNSUPPORTED_SIGNATURE));
     };
-    let opened = block_opened(in source.as_slice(), at);
-    let is_library = same_bytes(in display, in ROOT_LIBRARY.as_bytes());
-    let is_binary = same_bytes(in display, in ROOT_MAIN.as_bytes());
-    let in_root = is_library || is_binary;
-    let mut module = without_main(in opened.as_slice());
+    let binary_root = joined(in copy, in ROOT_MAIN);
+    let root_display = if is_file_path(in binary_root.as_slice()) {
+        ROOT_MAIN
+    } else {
+        ROOT_LIBRARY
+    };
+    let root_file = joined(in copy, in root_display);
+    let in_root = same_bytes(in display, in root_display.as_bytes());
+    let other = if in_root {
+        ChunkSeq::new[u8]()
+    } else {
+        read_path(in root_file.as_slice())
+    };
+    let entry_name = free_name(in ENTRY, in opened.as_slice(), in other.as_slice());
+    // Only the executable linker requires a root function called main.
+    // Named entries preserve every original binding, including local names
+    // that shadow the program entry.
+    let original = if executable {
+        free_name(in PROGRAM_ENTRY, in opened.as_slice(), in other.as_slice())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let mut module = if executable && in_root {
+        without_main(in opened.as_slice(), in original.as_slice())
+    } else {
+        opened
+    };
     let mut opening = ChunkSeq::new[u8]();
     let found = if handled {
         fail_handlers(in signature.effects.as_slice(), inout opening)
@@ -588,42 +607,20 @@ fn write_harness(
             effects.extend(in signature.effects.as_slice());
         },
     };
-    function_header(inout module, in ENTRY, in effects.as_slice());
+    function_header(inout module, in entry_name.as_slice(), in effects.as_slice());
     module.extend(in opening.as_slice());
-    if !entry_body(inout module, in name, in signature.returned.as_slice()) {
-        return Harness::HarnessUnsupported;
+    let target = if executable && in_root && same_bytes(in name, in MAIN_ENTRY.as_bytes()) {
+        original.as_slice()
+    } else {
+        name[0..name.len()]
+    };
+    if !entry_body(inout module, in target, in signature.returned.as_slice()) {
+        return Harness::HarnessRefused(text_of(in UNSUPPORTED_SIGNATURE));
     }
     for _ in 0..handles {
         module.extend(in HANDLER_CLOSING.as_bytes());
     }
     module.extend(in "}\n".as_bytes());
-    write_path(in module_file.as_slice(), in module.as_slice());
-    let binary_root = joined(in copy, in ROOT_MAIN);
-    let root_display = if is_file_path(in binary_root.as_slice()) {
-        ROOT_MAIN
-    } else {
-        ROOT_LIBRARY
-    };
-    let root_file = joined(in copy, in root_display);
-    let mut root = if in_root && same_bytes(in display, in root_display.as_bytes()) {
-        read_path(in root_file.as_slice())
-    } else {
-        let text = read_path(in root_file.as_slice());
-        without_main(in text.as_slice())
-    };
-    if !same_bytes(in display, in root_display.as_bytes()) {
-        root.extend(in "\nuse self::".as_bytes());
-        root.extend(in module_path(in display).as_slice());
-        root.extend(in "::{".as_bytes());
-        root.extend(in ENTRY.as_bytes());
-        root.extend(in "};\n".as_bytes());
-    }
-    root.extend(in "\npub fn main() -> u64 ".as_bytes());
-    root.extend(in effects.as_slice());
-    root.extend(in " {\n    ".as_bytes());
-    root.extend(in ENTRY.as_bytes());
-    root.extend(in "()\n}\n".as_bytes());
-    write_path(in root_file.as_slice(), in root.as_slice());
     let returned = signature.returned.as_slice();
     let kind = if returned.is_empty() {
         EntryReturn::EntryUnit
@@ -632,11 +629,42 @@ fn write_harness(
     } else {
         EntryReturn::EntryResult
     };
-    Harness::HarnessWritten(!effects.is_empty(), kind)
+    if in_root && !executable {
+        write_path(in root_file.as_slice(), in module.as_slice());
+        return Harness::HarnessWritten(!effects.is_empty(), kind, entry_name);
+    }
+    let driver = if executable {
+        text_of(in MAIN_ENTRY)
+    } else {
+        free_name(in DRIVER_ENTRY, in module.as_slice(), in other.as_slice())
+    };
+    let mut root = if in_root {
+        module
+    } else {
+        write_path(in module_file.as_slice(), in module.as_slice());
+        if executable {
+            without_main(in other.as_slice(), in original.as_slice())
+        } else {
+            other
+        }
+    };
+    if !in_root {
+        root.extend(in "\nuse self::".as_bytes());
+        root.extend(in module_path(in display).as_slice());
+        root.extend(in "::{".as_bytes());
+        root.extend(in entry_name.as_slice());
+        root.extend(in "};\n".as_bytes());
+    }
+    function_header(inout root, in driver.as_slice(), in effects.as_slice());
+    root.extend(in "    ".as_bytes());
+    root.extend(in entry_name.as_slice());
+    root.extend(in "()\n}\n".as_bytes());
+    write_path(in root_file.as_slice(), in root.as_slice());
+    Harness::HarnessWritten(!effects.is_empty(), kind, driver)
 }
 
 // How a child ended: its exit code when it exited by itself within `limit`
-// milliseconds (none when it did not), and what it printed to stderr.
+// milliseconds (none when it did not), and bounded stderr then stdout.
 struct Ran {
     started: bool,
     finished: bool,
@@ -646,7 +674,19 @@ struct Ran {
 }
 
 fn run_limited(sink cmd: ProcCommand, limit: u64) -> Ran eff [Ffi[StdProcess]] {
+    if limit == 0 {
+        discard(sink cmd);
+        return Ran {
+            started: false,
+            finished: false,
+            exited: false,
+            code: 0,
+            said: ChunkSeq::new[u8](),
+        };
+    }
     let mut c = cmd;
+    c.process_group();
+    c.capture_limit(CAPTURE_BYTES);
     stdio(inout c, stdin_stream(), null());
     stdio(inout c, stdout_stream(), capture());
     stdio(inout c, stderr_stream(), capture());
@@ -671,8 +711,9 @@ fn run_limited(sink cmd: ProcCommand, limit: u64) -> Ran eff [Ffi[StdProcess]] {
     let mut said = stderr(in child);
     let printed = stdout(in child);
     said.extend(in printed.as_slice());
+    let complete = finished && !truncated(in child);
     release(sink child);
-    Ran { started: true, finished, exited, code, said }
+    Ran { started: true, finished: complete, exited, code, said }
 }
 
 // The first diagnostic line of a failed build.
@@ -707,6 +748,7 @@ fn build_and_run(
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let from = canonicalize_path(in root);
     let copy = joined(in scratch, in PACKAGE_DIRECTORY);
@@ -715,15 +757,8 @@ fn build_and_run(
     let text = read_path(in manifest.as_slice());
     let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
     write_path(in manifest.as_slice(), in rooted.as_slice());
-    // The `expect_error` functions would fail the build.
-    for i in 0..negative_sources.len() {
-        if let Option::Some(file) = negative_sources.try_get(i) {
-            let blanked = blanked_text(in file, in "".as_bytes());
-            let module = join(in copy.as_slice(), in file.display.as_slice());
-            write_path(in module.as_slice(), in blanked.as_slice());
-        }
-    }
-    harness_and_run(in scratch, in copy.as_slice(), in display, in name, run_fuel)
+    blank_negatives(in copy.as_slice(), in negative_sources);
+    harness_and_run(in scratch, in copy.as_slice(), in display, in name, run_fuel, in search)
 }
 
 // Adds to the package at `copy` the `main` that runs test `name` of its
@@ -735,22 +770,28 @@ fn harness_and_run(
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let handled = run_fuel.is_some();
-    let (effectful, returned) = match write_harness(in copy, in display, in name, handled) {
-        Harness::HarnessMissing => return not_run(in NO_TEST),
-        Harness::HarnessUnsupported => return not_run(in UNSUPPORTED_SIGNATURE),
-        Harness::HarnessWritten(effectful, returned) => (effectful, returned),
+    let (effectful, returned) = match write_harness(in copy, in display, in name, handled, true) {
+        Harness::HarnessRefused(why) => return Outcome::TestNotRun(why),
+        Harness::HarnessWritten(effectful, returned, _) => (effectful, returned),
     };
     if let Option::Some(fuel) = run_fuel {
         if !effectful {
-            let answer = run_program(in copy, fuel);
+            let answer = run_program(
+                in copy,
+                in MAIN_ENTRY.as_bytes(),
+                fuel,
+                RUN_LIMIT_MS,
+                in search,
+            );
             if let Option::Some(outcome) = answer {
                 return as_evaluated(sink outcome, sink returned);
             }
         }
     }
-    let outcome = build_program(in scratch, in copy);
+    let outcome = build_program(in scratch, in copy, in search);
     // `handled` is a test of a module with `dyn` objects (`run_objects_test`).
     if handled {
         as_evaluated(sink outcome, sink returned)
@@ -765,8 +806,7 @@ fn harness_and_run(
 fn as_evaluated(sink outcome: Outcome, sink returned: EntryReturn) -> Outcome {
     match outcome {
         Outcome::TestEnded(passed, value, message) => {
-            let said = message.as_slice();
-            let false_answer = !passed && starts_with(in said, in RETURNED_FALSE);
+            let false_answer = !passed && starts_with(in message.as_slice(), in RETURNED_FALSE);
             match returned {
                 EntryReturn::EntryUnit if passed =>
                     Outcome::TestEnded(passed, Option::Some(text_of(in UNIT_VALUE)), message),
@@ -776,7 +816,7 @@ fn as_evaluated(sink outcome: Outcome, sink returned: EntryReturn) -> Outcome {
                     // The evaluator's words, keeping the note that follows.
                     let mut reworded = text_of(in RETURNED_FALSE_MESSAGE);
                     let from = RETURNED_FALSE.as_bytes().len();
-                    reworded.extend(in said[from..said.len()]);
+                    reworded.extend(in message.as_slice()[from..message.len()]);
                     Outcome::TestEnded(passed, Option::Some(text_of(in FALSE_VALUE)), reworded)
                 },
                 _ => Outcome::TestEnded(passed, value, message),
@@ -808,7 +848,7 @@ fn report_line(in said: Slice[u8]) -> ChunkSeq[u8] {
     reason
 }
 
-// Where the last line of `said` that is not empty starts and ends.
+// The bounds of the last line of `said` that is not empty.
 fn last_line(in said: Slice[u8]) -> (u64, u64) {
     let (from, to) = trimmed_bounds(in said);
     let mut start = to;
@@ -818,17 +858,36 @@ fn last_line(in said: Slice[u8]) -> (u64, u64) {
     (start, to)
 }
 
+// Pass explicit directories to the compiler. Never change the loader
+// environment of the parent process or unrelated commands.
+fn run_with_search(sink command: ProcCommand, in search: Slice[ChunkSeq[u8]], limit: u64) -> Ran
+    eff [Ffi[StdProcess]] {
+    let mut cmd = command;
+    for dir in search {
+        arg(inout cmd, in LINK_SEARCH);
+        arg_bytes(inout cmd, in dir.as_slice());
+    }
+    run_limited(sink cmd, limit)
+}
+
 // `vesper run` of the package at `copy`; None when it declines the program.
-fn run_program(in copy: Slice[u8], fuel: u64) -> Option[Outcome]
-    eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+fn run_program(
+    in copy: Slice[u8],
+    in driver: Slice[u8],
+    fuel: u64,
+    limit: u64,
+    in search: Slice[ChunkSeq[u8]],
+) -> Option[Outcome] eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let compiler = current_exe_bytes();
     let digits = decimal_text(fuel);
     let mut run = command_path(in compiler.as_slice());
     arg(inout run, in RUN);
     arg_bytes(inout run, in copy);
+    arg(inout run, in ENTRY_OPTION);
+    arg_bytes(inout run, in driver);
     arg(inout run, in FUEL_OPTION);
     arg_bytes(inout run, in digits.as_slice());
-    let ran = run_limited(sink run, RUN_LIMIT_MS);
+    let ran = run_with_search(sink run, in search, limit);
     if !ran.started {
         return Option::Some(ended(false, in NO_START, true));
     }
@@ -848,8 +907,8 @@ fn run_program(in copy: Slice[u8], fuel: u64) -> Option[Outcome]
         let reason = report_line(in said);
         return Option::Some(Outcome::TestEnded(false, Option::None, reason));
     }
-    let (start, end) = last_line(in said);
-    let answer = said[start..end];
+    let (from, to) = last_line(in said);
+    let answer = said[from..to];
     if same_bytes(in answer, in PASSED_ANSWER.as_bytes()) {
         Option::Some(ended(true, in PASSED, true))
     } else if same_bytes(in answer, in FAILED_ANSWER.as_bytes()) {
@@ -859,9 +918,882 @@ fn run_program(in copy: Slice[u8], fuel: u64) -> Option[Outcome]
     }
 }
 
+const NS_PER_MS: u64 = 1000000;
+const VERIFY_STACK: Str = "--verify-stack";
+const VERIFY_REALTIME: Str = "--verify-realtime";
+const VERIFY_CONST_TIME: Str = "--verify-const-time";
+const VERIFY_POLICY: Str = "--verify-policy";
+const ENTRY_OPTION: Str = "--entry";
+const MAIN_ENTRY: Str = "main";
+const POLICY_FILE: Str = "stack-policy.json";
+const CHECKED_OBJECT: Str = "checked.o";
+const VERIFIED_OBJECTS: Str = "verified ";
+const NOTE_PREFIX: Str = "note: ";
+const NO_CONSTANT_ROOT: Str = "const-time: the policy has no const_time entries";
+const NO_REALTIME_ROOT: Str = "realtime: the policy has no realtime roots";
+const NO_STACK_ROOT: Str = "stack: the policy has no stack roots";
+const ANVIL: Str = "anvil";
+const BENCHMARK_CASE: Str = "--benchmark-case";
+const VERIFY_ONLY: Str = "verify";
+const COMPILER_BINDING: Str = "ANVIL_ARTIFACT_vesper";
+const BENCH_BINDING: Str = "ANVIL_ARTIFACT_vesper_bench";
+const VERIFIED_BUDGET: Str = "Anvil budget evidence verified\n";
+const ABOVE_LIMIT: Str = "Anvil observed a peak of ";
+const LIMIT_EXPIRED: Str = "test exceeded timeout_ms";
+const NO_CLOCK: Str = "Unsupported: no monotonic test clock";
+const NO_BENCH: Str = "Unsupported: benchmark evidence requires Anvil and a bound vesper_bench";
+const NO_PMU: Str = "Unsupported: missing complete, unmultiplexed PMU evidence";
+const NO_ALLOCATION_EVIDENCE: Str = "Unsupported: missing zero-allocation evidence";
+const NO_NATIVE_EVIDENCE: Str = "Unsupported: no verified object for the selected test";
+const NO_ASSERTION: Str = "Unsupported: the guarded test could not run";
+
+pub copy struct GatePlan {
+    pub bits: u64,
+    pub max_stack: u64,
+    pub max_cycles: u64,
+    pub timeout_ms: u64,
+    pub fuel: u64,
+    pub all_engines: bool,
+}
+
+copy struct Deadline {
+    started: u64,
+    timeout_ms: u64,
+}
+
+// Charge the native verifiers, every benchmark window and the assertion
+// against one monotonic deadline. Subtract before converting units so
+// large timeout values cannot wrap into short deadlines.
+fn remaining(deadline: Deadline, fallback: u64) -> u64 eff [Ffi[StdProcess]] {
+    if deadline.timeout_ms == 0 {
+        return fallback;
+    }
+    let Option::Some(now) = monotonic_nanos() else {
+        return 0;
+    };
+    if now < deadline.started {
+        return 0;
+    }
+    let elapsed = (now -% deadline.started) / NS_PER_MS;
+    if elapsed >= deadline.timeout_ms {
+        0
+    } else {
+        deadline.timeout_ms -% elapsed
+    }
+}
+
+fn expired() -> Outcome {
+    ended(false, in LIMIT_EXPIRED, true)
+}
+
+// Reproduce the exact checked module, including generated case wrappers, in
+// a private copy. Production sources and the published lock stay untouched.
+// The `expect_error` functions would fail the build of the package at `copy`.
+fn blank_negatives(in copy: Slice[u8], in negative_sources: Slice[NegativeFile])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    for i in 0..negative_sources.len() {
+        if let Option::Some(file) = negative_sources.try_get(i) {
+            let blanked = blanked_text(in file, in "".as_bytes());
+            let module = join(in copy, in file.display.as_slice());
+            write_path(in module.as_slice(), in blanked.as_slice());
+        }
+    }
+}
+
+fn stage_module(
+    in copy: Slice[u8],
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in source: Slice[u8],
+) eff [Ffi[StdFs], Fail[IoError]] {
+    let manifest = joined(in copy, in MANIFEST);
+    if root.is_empty() {
+        let sources = joined(in copy, in SOURCE_DIRECTORY);
+        create_dir_all_path(in sources.as_slice());
+        write_path(in manifest.as_slice(), in SINGLE_PACKAGE_MANIFEST.as_bytes());
+    } else {
+        let from = canonicalize_path(in root);
+        // The whole package: `include_str` reads data from anywhere in it.
+        copy_tree(in from.as_slice(), in copy, 0);
+        let original = joined(in from.as_slice(), in MANIFEST);
+        let text = read_path(in original.as_slice());
+        let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
+        write_path(in manifest.as_slice(), in rooted.as_slice());
+        blank_negatives(in copy, in negative_sources);
+    }
+    let module = join(in copy, in display);
+    write_path(in module.as_slice(), in source);
+}
+
+fn engine_error(
+    in reason: Str,
+    in engine: Str,
+    optimize: bool,
+    in output: Slice[u8],
+) -> Option[ChunkSeq[u8]] {
+    let mut message = text_of(in reason);
+    message.extend(in engine.as_bytes());
+    if !optimize {
+        message.push(SPACE);
+        message.extend(in NO_OPT.as_bytes());
+    }
+    // Keep the first compiler diagnostic. A multi-line build log can
+    // include megabytes of unrelated notes and generated source.
+    if !output.is_empty() {
+        let (end, _) = line_at(in output, 0);
+        let line = output[0..end];
+        if !line.is_empty() && line.len() <= DIAGNOSTIC_LIMIT {
+            if let Option::Some(detail) = String::from_utf8(in line) {
+                message.extend(in ": ".as_bytes());
+                message.extend(in detail.as_bytes());
+            }
+        }
+    }
+    Option::Some(message)
+}
+
+// The harness maps a unit return, bool or Result to a single verdict bit.
+// A compiler error, abnormal exit, or unrecognised output is never a pass.
+fn compare_run(
+    in compiler: Slice[u8],
+    in copy: Slice[u8],
+    in driver: Slice[u8],
+    in engine: Str,
+    optimize: bool,
+    fuel: u64,
+    expected: bool,
+    deadline: Deadline,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdProcess]] {
+    let mut cmd = command_path(in compiler);
+    arg(inout cmd, in engine);
+    arg_bytes(inout cmd, in copy);
+    arg(inout cmd, in ENTRY_OPTION);
+    arg_bytes(inout cmd, in driver);
+    if !optimize {
+        arg(inout cmd, in NO_OPT);
+    }
+    let digits = decimal_text(fuel);
+    arg(inout cmd, in FUEL_OPTION);
+    arg_bytes(inout cmd, in digits.as_slice());
+    let ran = run_limited(sink cmd, remaining(deadline, RUN_LIMIT_MS));
+    if !ran.finished || !ran.exited || ran.code != 0 {
+        return engine_error(in CHECK_FAILED, in engine, optimize, in ran.said.as_slice());
+    }
+    let (from, to) = last_line(in ran.said.as_slice());
+    let answer = ran.said.as_slice()[from..to];
+    let passed = same_bytes(in answer, in PASSED_ANSWER.as_bytes());
+    if !passed && !same_bytes(in answer, in FAILED_ANSWER.as_bytes()) {
+        return engine_error(in CHECK_FAILED, in engine, optimize, in ran.said.as_slice());
+    }
+    if passed != expected {
+        return engine_error(in DISAGREEMENT, in engine, optimize, in "".as_bytes());
+    }
+    Option::None
+}
+
+// A named entry and the default program entry can take different native
+// lowering paths. Retry only an explicit compiler refusal. A lost child,
+// a timeout or malformed output is already a failed engine check.
+struct ObjectCheck {
+    problem: Option[ChunkSeq[u8]],
+    refused: bool,
+}
+
+// Both Linux targets emit an ELF64 relocatable object with a section
+// table. A prefix alone is insufficient evidence of a completed write.
+fn linux_object(in path: Slice[u8], machine: u16) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let info = symlink_metadata_path(in path);
+    if info.kind != kind_file() || info.size < ELF_HEADER_BYTES {
+        return false;
+    }
+    let prefix = read_path_limit(in path, ELF_HEADER_BYTES);
+    let header = prefix.as_slice();
+    let table = header.try_read_u64_le(ELF_SECTION_OFFSET).unwrap_or(0);
+    let count = widen_u64(header.try_read_u16_le(ELF_SECTION_COUNT).unwrap_or(0));
+    header.len() == ELF_HEADER_BYTES
+        && starts_with(in header, in ELF_MAGIC)
+        && header.try_read_u16_le(ELF_TYPE) == Option::Some(ELF_RELOCATABLE)
+        && header.try_read_u16_le(ELF_MACHINE) == Option::Some(machine)
+        && widen_u64(header.try_read_u16_le(ELF_HEADER_SIZE).unwrap_or(0)) == ELF_HEADER_BYTES
+        && widen_u64(header.try_read_u16_le(ELF_SECTION_SIZE).unwrap_or(0)) == ELF_SECTION_BYTES
+        && table >= ELF_HEADER_BYTES
+        && count > 1
+        && count <= (info.size -| table) / ELF_SECTION_BYTES
+}
+
+fn check_object(
+    in compiler: Slice[u8],
+    in copy: Slice[u8],
+    in driver: Slice[u8],
+    in scratch: Slice[u8],
+    in target: Str,
+    in file: Str,
+    machine: u16,
+    deadline: Deadline,
+) -> ObjectCheck eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let path = joined(in scratch, in file);
+    let mut cmd = command_path(in compiler);
+    arg(inout cmd, in EMIT);
+    arg_bytes(inout cmd, in copy);
+    arg(inout cmd, in ENTRY_OPTION);
+    arg_bytes(inout cmd, in driver);
+    arg(inout cmd, in EMIT_OPTION);
+    arg(inout cmd, in OBJECT);
+    arg(inout cmd, in TARGET_OPTION);
+    arg(inout cmd, in target);
+    arg(inout cmd, in OUTPUT_OPTION);
+    arg_bytes(inout cmd, in path.as_slice());
+    let built = run_limited(sink cmd, remaining(deadline, BUILD_LIMIT_MS));
+    if !built.finished || !built.exited || built.code != 0 || !is_file_path(in path.as_slice()) {
+        return ObjectCheck {
+            problem: engine_error(in CHECK_FAILED, in target, true, in built.said.as_slice()),
+            refused: built.finished
+                && built.exited
+                && built.code == FAILED_EXIT
+                && !built.said.is_empty(),
+        };
+    }
+    if !linux_object(in path.as_slice(), machine) {
+        return ObjectCheck {
+            problem: engine_error(in BAD_OBJECT, in target, true, in "".as_bytes()),
+            refused: false,
+        };
+    }
+    ObjectCheck { problem: Option::None, refused: false }
+}
+
+fn compare_staged(
+    in scratch: Slice[u8],
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in source: Slice[u8],
+    in name: Slice[u8],
+    fuel: u64,
+    expected: bool,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let copy = joined(in scratch, in PACKAGE_DIRECTORY);
+    let module = if root.is_empty() {
+        ROOT_MAIN.as_bytes()
+    } else {
+        display[0..display.len()]
+    };
+    stage_module(in copy.as_slice(), in root, in negative_sources, in module, in source);
+    let driver = match write_harness(in copy.as_slice(), in module, in name, true, false) {
+        Harness::HarnessRefused(why) => return Option::Some(why),
+        Harness::HarnessWritten(_, _, entry) => entry,
+    };
+    let unlimited = Deadline { started: 0, timeout_ms: 0 };
+    // File and package commands have different checker and JIT front
+    // ends. A standalone test must retain the same front end on replay.
+    if root.is_empty() {
+        let file = join(in copy.as_slice(), in module);
+        return compare_copy(
+            in scratch,
+            in file.as_slice(),
+            in driver.as_slice(),
+            fuel,
+            expected,
+            unlimited,
+        );
+    }
+    compare_copy(in scratch, in copy.as_slice(), in driver.as_slice(), fuel, expected, unlimited)
+}
+
+fn compare_runs(
+    in compiler: Slice[u8],
+    in package: Slice[u8],
+    in driver: Slice[u8],
+    fuel: u64,
+    expected: bool,
+    deadline: Deadline,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdProcess]] {
+    for use_jit in [false, true] {
+        let engine = if use_jit { JIT } else { RUN };
+        for optimize in [true, false] {
+            let mismatch = compare_run(
+                in compiler,
+                in package,
+                in driver,
+                in engine,
+                optimize,
+                fuel,
+                expected,
+                deadline,
+            );
+            if let Option::Some(detail) = mismatch {
+                return Option::Some(detail);
+            }
+        }
+    }
+    Option::None
+}
+
+// Whether a check found a problem to report.
+fn reported(in problem: Option[ChunkSeq[u8]]) -> bool {
+    match problem {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+fn check_targets(
+    in compiler: Slice[u8],
+    in package: Slice[u8],
+    in driver: Slice[u8],
+    in scratch: Slice[u8],
+    deadline: Deadline,
+) -> ObjectCheck eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let x86 = check_object(
+        in compiler,
+        in package,
+        in driver,
+        in scratch,
+        in X86_LINUX,
+        in X86_OBJECT,
+        ELF_MACHINE_X86,
+        deadline,
+    );
+    if reported(in x86.problem) {
+        return x86;
+    }
+    check_object(
+        in compiler,
+        in package,
+        in driver,
+        in scratch,
+        in ARM_LINUX,
+        in ARM_OBJECT,
+        ELF_MACHINE_ARM,
+        deadline,
+    )
+}
+
+fn compare_copy(
+    in scratch: Slice[u8],
+    in package: Slice[u8],
+    in driver: Slice[u8],
+    fuel: u64,
+    expected: bool,
+    deadline: Deadline,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let compiler = current_exe_bytes();
+    let mismatch = compare_runs(
+        in compiler.as_slice(),
+        in package,
+        in driver,
+        fuel,
+        expected,
+        deadline,
+    );
+    if reported(in mismatch) {
+        return mismatch;
+    }
+    let named = check_targets(in compiler.as_slice(), in package, in driver, in scratch, deadline);
+    if !named.refused || !is_file_path(in package) || remaining(deadline, BUILD_LIMIT_MS) == 0 {
+        return named.problem;
+    }
+
+    // Some source backends lower a region or a continuation only below
+    // main. The scratch file already holds the opened test and the driver.
+    // Keep the program's original entry callable and add a main that calls
+    // the very same assertion. Require BOTH fresh objects and repeat all
+    // four verdict checks before accepting this layout.
+    let source = read_path(in package);
+    let original = free_name(in PROGRAM_ENTRY, in source.as_slice(), in "".as_bytes());
+    let mut alternate = without_main(in source.as_slice(), in original.as_slice());
+    let main = MAIN_ENTRY.as_bytes();
+    function_header(inout alternate, in main, in "".as_bytes());
+    alternate.extend(in "    ".as_bytes());
+    alternate.extend(in driver);
+    alternate.extend(in "()\n}\n".as_bytes());
+    write_path(in package, in alternate.as_slice());
+    let artifacts = joined(in scratch, in MAIN_OBJECTS);
+    create_dir_all_path(in artifacts.as_slice());
+    let built = check_targets(
+        in compiler.as_slice(),
+        in package,
+        in main,
+        in artifacts.as_slice(),
+        deadline,
+    );
+    if reported(in built.problem) {
+        return named.problem;
+    }
+    compare_runs(in compiler.as_slice(), in package, in main, fuel, expected, deadline)
+}
+
+pub copy struct EngineCase {
+    pub index: u64,
+    pub start: u64,
+    pub end: u64,
+    pub expected: bool,
+}
+
+const GROUP_ENTRY: Str = "vesper_anvil_group";
+
+// A single checked module suffices for a group of pure Boolean tests.
+// Each was already run in its own machine with the per-test fuel limit.
+// The combined entry returns true only after *every* selected case passes.
+// Fall back to individual harnesses on any refusal, failure or disagreement
+// so a failed row cannot suppress another row or inherit its verdict.
+fn compare_group(
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in source: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[EngineCase],
+    fuel: u64,
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if entries.len() < 2 || find(in source, 0, in GROUP_ENTRY.as_bytes()).is_some() {
+        return false;
+    }
+    let mut grouped = ChunkSeq::new[u8]();
+    grouped.extend(in source);
+    grouped.extend(in "\nfn ".as_bytes());
+    grouped.extend(in GROUP_ENTRY.as_bytes());
+    grouped.extend(in "() -> bool {\n".as_bytes());
+    for row in entries {
+        if !row.expected {
+            return false;
+        }
+        let name = names[row.start..row.end];
+        let (opened, at) = harness_source(in source, in name);
+        let Option::Some(params) = at else {
+            return false;
+        };
+        let Option::Some(sig) = signature_after(in opened.as_slice(), params) else {
+            return false;
+        };
+        if !sig.effects.is_empty() || !sig.returned.as_slice().eq(in BOOL_RESULT.as_bytes()) {
+            return false;
+        }
+        grouped.extend(in "    if !".as_bytes());
+        grouped.extend(in name);
+        grouped.extend(in "() { return false; }\n".as_bytes());
+    }
+    grouped.extend(in "    true\n}\n".as_bytes());
+    match compare_engines(
+        in root,
+        in negative_sources,
+        in display,
+        in grouped.as_slice(),
+        in GROUP_ENTRY.as_bytes(),
+        fuel *| entries.len(),
+        true,
+    ) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+pub fn compare_cases(
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in source: Slice[u8],
+    in names: Slice[u8],
+    in entries: Slice[EngineCase],
+    fuel: u64,
+    inout cases: ChunkSeq[Case],
+) eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let grouped = compare_group(
+        in root,
+        in negative_sources,
+        in display,
+        in source,
+        in names,
+        in entries,
+        fuel,
+    );
+    for row in entries {
+        let problem = if grouped {
+            Option::None
+        } else {
+            compare_engines(
+                in root,
+                in negative_sources,
+                in display,
+                in source,
+                in names[row.start..row.end],
+                fuel,
+                row.expected,
+            )
+        };
+        if let Option::Some(item) = cases.try_get_mut(row.index) {
+            match problem {
+                Option::Some(reason) => {
+                    if row.expected {
+                        item.message = reason;
+                    } else {
+                        item.message.extend(in ". ".as_bytes());
+                        item.message.extend(in reason.as_slice());
+                    }
+                    item.passed = false;
+                },
+                Option::None => {
+                    if row.expected {
+                        item.message = text_of(in PARITY_OK);
+                    } else {
+                        item.message.extend(in PARITY_FAILURE.as_bytes());
+                    }
+                },
+            };
+        }
+    }
+}
+
+fn compare_engines(
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in source: Slice[u8],
+    in name: Slice[u8],
+    fuel: u64,
+    expected: bool,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let Option::Some(scratch) = scratch_new() else {
+        return Option::Some(text_of(in NO_SCRATCH));
+    };
+    let mismatch = handle Fail[IoError] in {
+        compare_staged(
+            in scratch.as_slice(),
+            in root,
+            in negative_sources,
+            in display,
+            in source,
+            in name,
+            fuel,
+            expected,
+        )
+    } with {
+        return result => result,
+        raise(_, _) => Option::Some(text_of(in NO_COPY)),
+    };
+    scratch_remove(in scratch.as_slice());
+    mismatch
+}
+
+// Verifiers report the staged package as their input. Keep every finding at
+// its original line and column, without leaking an ephemeral scratch path or
+// leading notes about other, unrequested checks.
+fn verification_message(
+    in said: Slice[u8],
+    in package: Slice[u8],
+    in display: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut at: u64 = 0;
+    while at < said.len() {
+        let (end, next) = line_at(in said, at);
+        let line = said[at..end];
+        if !starts_with(in line, in NOTE_PREFIX) || next >= said.len() {
+            break;
+        }
+        at = next;
+    }
+    let mut message = ChunkSeq::new[u8]();
+    while !package.is_empty() && at < said.len() {
+        let Option::Some(start) = find(in said, at, in package) else {
+            break;
+        };
+        message.extend(in said[at..start]);
+        message.extend(in display);
+        at = start +% package.len();
+    }
+    message.extend(in said[at..said.len()]);
+    message
+}
+
+// Stack roots refer to the checked module's qualified entry, never to a
+// similarly named helper in a dependency. ConstTime and Realtime are
+// verified on the reachable call graph of the effect-free driver.
+fn verify_native(
+    in compiler: Slice[u8],
+    in package: Slice[u8],
+    in display: Slice[u8],
+    in scratch: Slice[u8],
+    in driver: Slice[u8],
+    in entry: Str,
+    plan: GatePlan,
+    deadline: Deadline,
+) -> Option[Outcome] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let stack = (plan.bits & BUDGET_MAX_STACK) != 0;
+    let constant = (plan.bits & BUDGET_CONST_TIME) != 0;
+    let realtime = (plan.bits & BUDGET_REALTIME) != 0;
+    if !stack && !constant && !realtime {
+        return Option::None;
+    }
+    let object = joined(in scratch, in CHECKED_OBJECT);
+    let policy = joined(in scratch, in POLICY_FILE);
+    if stack {
+        let mut json = text_of(
+            in "{\"schema\":\"vesper.native-verifiers/1\",\"stack\":{\"roots\":{"
+        );
+        json_string(inout json, in entry.as_bytes());
+        json.push(COLON);
+        push_decimal(inout json, plan.max_stack);
+        json.extend(in "}}}\n".as_bytes());
+        write_path(in policy.as_slice(), in json.as_slice());
+    }
+    let mut cmd = command_path(in compiler);
+    arg(inout cmd, in EMIT);
+    arg_bytes(inout cmd, in package);
+    arg(inout cmd, in EMIT_OPTION);
+    arg(inout cmd, in OBJECT);
+    arg(inout cmd, in ENTRY_OPTION);
+    if constant || realtime {
+        arg_bytes(inout cmd, in driver);
+    } else {
+        arg(inout cmd, in entry);
+    }
+    if stack {
+        arg(inout cmd, in VERIFY_STACK);
+        arg(inout cmd, in VERIFY_POLICY);
+        arg_bytes(inout cmd, in policy.as_slice());
+    }
+    if constant {
+        arg(inout cmd, in VERIFY_CONST_TIME);
+    }
+    if realtime {
+        arg(inout cmd, in VERIFY_REALTIME);
+    }
+    arg(inout cmd, in OUTPUT_OPTION);
+    arg_bytes(inout cmd, in object.as_slice());
+    let evidence = run_limited(sink cmd, remaining(deadline, BUILD_LIMIT_MS));
+    if !evidence.finished || !evidence.exited {
+        return Option::Some(not_run(in NO_NATIVE_EVIDENCE));
+    }
+    let said = evidence.said.as_slice();
+    if evidence.code != 0 {
+        let message = verification_message(in said, in package, in display);
+        return Option::Some(Outcome::TestEnded(false, Option::None, message));
+    }
+    if !is_file_path(in object.as_slice())
+        || find(in said, 0, in VERIFIED_OBJECTS.as_bytes()).is_none()
+        || (constant && find(in said, 0, in NO_CONSTANT_ROOT.as_bytes()).is_some())
+        || (realtime && find(in said, 0, in NO_REALTIME_ROOT.as_bytes()).is_some())
+        || (stack && find(in said, 0, in NO_STACK_ROOT.as_bytes()).is_some())
+    {
+        return Option::Some(not_run(in NO_NATIVE_EVIDENCE));
+    }
+    let header = read_path_limit(in object.as_slice(), ELF_HEADER_BYTES);
+    if header.is_empty() {
+        return Option::Some(not_run(in NO_NATIVE_EVIDENCE));
+    }
+    Option::None
+}
+
+fn verify_measurements(
+    in compiler: Slice[u8],
+    in package: Slice[u8],
+    in scratch: Slice[u8],
+    in entry: Str,
+    plan: GatePlan,
+    deadline: Deadline,
+) -> Option[Outcome] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let allocations = (plan.bits & BUDGET_ZERO_ALLOC) != 0;
+    let cycles = (plan.bits & BUDGET_MAX_CYCLES) != 0;
+    if !allocations && !cycles {
+        return Option::None;
+    }
+    let missing = if cycles {
+        NO_PMU
+    } else {
+        NO_ALLOCATION_EVIDENCE
+    };
+    // A benchmark must be supplied by the suite. Never search the host for
+    // a substitute or invoke a companion without the required artifact.
+    let Option::Some(bench) = var(in BENCH_BINDING) else {
+        return Option::Some(not_run(in missing));
+    };
+    if bench.is_empty() {
+        return Option::Some(not_run(in missing));
+    }
+    let anvil = locate(in ANVIL.as_bytes());
+    if anvil.is_empty() {
+        return Option::Some(not_run(in NO_BENCH));
+    }
+    let mut cmd = command_path(in anvil.as_slice());
+    env_bytes(inout cmd, in COMPILER_BINDING, in compiler);
+    env_bytes(inout cmd, in BENCH_BINDING, in bench.as_bytes());
+    env_bytes(inout cmd, in SCRATCH_VARIABLE, in scratch);
+    arg(inout cmd, in BENCHMARK_CASE);
+    arg(inout cmd, in entry);
+    // The stack policy has already been checked above.
+    arg(inout cmd, in "0");
+    let allocation_flag = if allocations { "1" } else { "0" };
+    arg(inout cmd, in allocation_flag);
+    let digits = decimal_text(plan.max_cycles);
+    arg_bytes(inout cmd, in digits.as_slice());
+    arg(inout cmd, in VERIFY_ONLY);
+    arg_bytes(inout cmd, in package);
+    let evidence = run_limited(sink cmd, remaining(deadline, RUN_LIMIT_MS));
+    if evidence.finished
+        && evidence.exited
+        && evidence.code == 0
+        && find(in evidence.said.as_slice(), 0, in VERIFIED_BUDGET.as_bytes()).is_some()
+    {
+        return Option::None;
+    }
+    if find(in evidence.said.as_slice(), 0, in ABOVE_LIMIT.as_bytes()).is_some() {
+        return Option::Some(Outcome::TestEnded(false, Option::None, evidence.said));
+    }
+    Option::Some(not_run(in missing))
+}
+
+// Only a completed harness return carries a verdict bit. A timeout,
+// verifier failure or crash must remain an independent failure.
+fn guarded_verdict(in outcome: Outcome) -> Option[bool] {
+    match outcome {
+        Outcome::TestEnded(true, _, _) => Option::Some(true),
+        Outcome::TestEnded(false, _, why) if why.as_slice().eq(in RETURNED_FALSE.as_bytes()) =>
+            Option::Some(false),
+        _ => Option::None,
+    }
+}
+
+fn guarded_case(
+    in scratch: Slice[u8],
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in source: Slice[u8],
+    in name: Slice[u8],
+    in entry: Str,
+    plan: GatePlan,
+    deadline: Deadline,
+    in search: Slice[ChunkSeq[u8]],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let copy = joined(in scratch, in PACKAGE_DIRECTORY);
+    let module = if root.is_empty() {
+        ROOT_LIBRARY.as_bytes()
+    } else {
+        display[0..display.len()]
+    };
+    stage_module(in copy.as_slice(), in root, in negative_sources, in module, in source);
+    let (returned, driver) = match write_harness(
+        in copy.as_slice(),
+        in module,
+        in name,
+        true,
+        false,
+    ) {
+        Harness::HarnessRefused(why) => return Outcome::TestNotRun(why),
+        Harness::HarnessWritten(_, returned, driver) => (returned, driver),
+    };
+    let compiler = current_exe_bytes();
+    if let Option::Some(problem) = verify_native(
+        in compiler.as_slice(),
+        in copy.as_slice(),
+        in display,
+        in scratch,
+        in driver.as_slice(),
+        in entry,
+        plan,
+        deadline,
+    ) {
+        return problem;
+    }
+    if let Option::Some(problem) = verify_measurements(
+        in compiler.as_slice(),
+        in copy.as_slice(),
+        in scratch,
+        in entry,
+        plan,
+        deadline,
+    ) {
+        return problem;
+    }
+    let result = run_program(
+        in copy.as_slice(),
+        in driver.as_slice(),
+        plan.fuel,
+        remaining(deadline, RUN_LIMIT_MS),
+        in search,
+    );
+    let Option::Some(answer) = result else {
+        return not_run(in NO_ASSERTION);
+    };
+    let mut answer = answer;
+    if plan.all_engines {
+        if let Option::Some(expected) = guarded_verdict(in answer) {
+            let file = join(in copy.as_slice(), in module);
+            let staged = if root.is_empty() {
+                file.as_slice()
+            } else {
+                copy.as_slice()
+            };
+            if let Option::Some(message) = compare_copy(
+                in scratch,
+                in staged,
+                in driver.as_slice(),
+                plan.fuel,
+                expected,
+                deadline,
+            ) {
+                return Outcome::TestEnded(false, Option::None, message);
+            }
+            if expected {
+                answer = ended(true, in PARITY_OK, true);
+            } else {
+                let mut message = text_of(in RETURNED_FALSE);
+                message.extend(in PARITY_FAILURE.as_bytes());
+                answer = Outcome::TestEnded(false, Option::None, message);
+            }
+        }
+    }
+    as_evaluated(sink answer, sink returned)
+}
+
+pub fn run_guarded(
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in source: Slice[u8],
+    in name: Slice[u8],
+    in entry: Str,
+    plan: GatePlan,
+    in search: Slice[ChunkSeq[u8]],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let Option::Some(started) = monotonic_nanos() else {
+        return not_run(in NO_CLOCK);
+    };
+    let deadline = Deadline { started, timeout_ms: plan.timeout_ms };
+    let Option::Some(scratch) = scratch_new() else {
+        return not_run(in NO_SCRATCH);
+    };
+    let outcome = handle Fail[IoError] in {
+        guarded_case(
+            in scratch.as_slice(),
+            in root,
+            in negative_sources,
+            in display,
+            in source,
+            in name,
+            in entry,
+            plan,
+            deadline,
+            in search,
+        )
+    } with {
+        return result => result,
+        raise(_, _) => not_run(in NO_COPY),
+    };
+    scratch_remove(in scratch.as_slice());
+    if remaining(deadline, RUN_LIMIT_MS) == 0 {
+        return expired();
+    }
+    outcome
+}
+
 // Builds the package at `copy` into `scratch` and runs the program.
-fn build_program(in scratch: Slice[u8], in copy: Slice[u8]) -> Outcome
-    eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+fn build_program(
+    in scratch: Slice[u8],
+    in copy: Slice[u8],
+    in search: Slice[ChunkSeq[u8]],
+) -> Outcome eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let compiler = current_exe_bytes();
     let program = joined(in scratch, in PROGRAM);
     let mut build = command_path(in compiler.as_slice());
@@ -869,7 +1801,7 @@ fn build_program(in scratch: Slice[u8], in copy: Slice[u8]) -> Outcome
     arg_bytes(inout build, in copy);
     arg(inout build, in OUTPUT_OPTION);
     arg_bytes(inout build, in program.as_slice());
-    let built = run_limited(sink build, BUILD_LIMIT_MS);
+    let built = run_with_search(sink build, in search, BUILD_LIMIT_MS);
     if !built.finished || !built.exited || built.code != 0 {
         return Outcome::TestNotRun(build_reason(in built.said.as_slice()));
     }
@@ -900,8 +1832,9 @@ pub fn run_native(
     in negative_sources: Slice[NegativeFile],
     in display: Slice[u8],
     in name: Slice[u8],
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    package_test_named(in root, in negative_sources, in display, in name, Option::None)
+    package_test_named(in root, in negative_sources, in display, in name, Option::None, in search)
 }
 
 // Run test `name` of the source `display` of the package at `root`, whose
@@ -912,8 +1845,16 @@ pub fn run_objects_test(
     in display: Slice[u8],
     in name: Slice[u8],
     fuel: u64,
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    package_test_named(in root, in negative_sources, in display, in name, Option::Some(fuel))
+    package_test_named(
+        in root,
+        in negative_sources,
+        in display,
+        in name,
+        Option::Some(fuel),
+        in search,
+    )
 }
 
 fn package_test_named(
@@ -922,6 +1863,7 @@ fn package_test_named(
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let Option::Some(scratch) = scratch_new() else {
         return not_run(in NO_SCRATCH);
@@ -934,6 +1876,7 @@ fn package_test_named(
             in display,
             in name,
             run_fuel,
+            in search,
         )
     } with {
         return v => v,
@@ -945,8 +1888,12 @@ fn package_test_named(
 
 // Run test `name` of the source file `source`, which writes `dyn` objects,
 // with `fuel`, as the one module of a package.
-pub fn run_objects_source(in source: Slice[u8], in name: Slice[u8], fuel: u64) -> Outcome
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+pub fn run_objects_source(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    fuel: u64,
+    in search: Slice[ChunkSeq[u8]],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let Option::Some(scratch) = scratch_new() else {
         return not_run(in NO_SCRATCH);
     };
@@ -964,6 +1911,7 @@ pub fn run_objects_source(in source: Slice[u8], in name: Slice[u8], fuel: u64) -
             in ROOT_MAIN.as_bytes(),
             in name,
             Option::Some(fuel),
+            in search,
         )
     } with {
         return v => v,

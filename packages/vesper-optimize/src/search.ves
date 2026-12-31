@@ -36,8 +36,6 @@ use self::input::{
 };
 use self::witness::{Bound, Ops, bind_source, bound_new, build_candidate, fits, wrap};
 
-const NONE: u32 = 4294967295;
-
 const E_INVALID_LIMITS: u8 = 1;
 const E_LIMIT: u8 = 2;
 const E_UNSUPPORTED_AST: u8 = 4;
@@ -97,9 +95,12 @@ pub const O_UNCHANGED: u8 = 2;
 
 // ---------------------------------------------------------------- helpers
 
-// Entry `i` of an id table, or NONE past its end.
-fn id_at(in ids: Slice[u32], i: u64) -> u32 {
-    ids.try_get(i).unwrap_or(NONE)
+// What entry `i` of a table of optional ids holds.
+fn held_at(in ids: Slice[Option[u32]], i: u64) -> Option[u32] {
+    match ids.try_get(i) {
+        Option::Some(held) => held,
+        Option::None => Option::None,
+    }
 }
 
 fn u8_at(in values: Slice[u8], i: u64) -> u8 {
@@ -112,8 +113,8 @@ fn no_term() -> TermRow {
 
 fn no_proof() -> ProofRow {
     ProofRow {
-        from: NONE,
-        to: NONE,
+        from: 0,
+        to: 0,
         tag: 255,
         rule: 0,
         b0: 0,
@@ -228,7 +229,7 @@ fn rule_row(
     b1: u32,
     b2: u32,
     len: u32,
-    guard: u32,
+    guard: Option[u32],
 ) -> ProofRow {
     ProofRow {
         from,
@@ -239,8 +240,8 @@ fn rule_row(
         b1,
         b2,
         len,
-        has_guard: guard != NONE,
-        guard: if guard == NONE { 0 } else { guard },
+        has_guard: guard.is_some(),
+        guard: guard.unwrap_or(0),
         p0: 0,
         p1: 0,
     }
@@ -320,7 +321,7 @@ fn initialized(
 // ---------------------------------------------------------------- builder
 
 // certificate.rs's `Builder`: canonical shallow terms and a proof-carrying
-// union forest. `edge` and `leaf` hold NONE for `None`.
+// union forest.
 pub struct Builder {
     kind: u8,
     max_terms: u64,
@@ -331,11 +332,11 @@ pub struct Builder {
     proofs_cap: u64,
     parent: ChunkSeq[u32],
     parent_cap: u64,
-    edge: ChunkSeq[u32],
+    edge: ChunkSeq[Option[u32]],
     edge_cap: u64,
     rank: ChunkSeq[u8],
     rank_cap: u64,
-    leaf: ChunkSeq[u32],
+    leaf: ChunkSeq[Option[u32]],
     leaf_cap: u64,
 }
 
@@ -350,11 +351,11 @@ pub fn builder_new(kind: u8, in limits: Budget) -> Builder {
         proofs_cap: 0,
         parent: ChunkSeq::new[u32](),
         parent_cap: 0,
-        edge: ChunkSeq::new[u32](),
+        edge: ChunkSeq::new[Option[u32]](),
         edge_cap: 0,
         rank: ChunkSeq::new[u8](),
         rank_cap: 0,
-        leaf: ChunkSeq::new[u32](),
+        leaf: ChunkSeq::new[Option[u32]](),
         leaf_cap: 0,
     }
 }
@@ -428,12 +429,12 @@ fn intern(
     id = wrapping_u32(n);
     builder.terms.push(node);
     builder.parent.push(id);
-    builder.edge.push(NONE);
+    builder.edge.push(Option::None);
     builder.rank.push(0);
     if is_leaf(node) {
-        builder.leaf.push(id);
+        builder.leaf.push(Option::Some(id));
     } else {
-        builder.leaf.push(NONE);
+        builder.leaf.push(Option::None);
     }
     0
 }
@@ -523,7 +524,9 @@ fn root(
         if widen_u64(id) >= builder.parent.len() {
             return E_INVALID_TERM_INDEX;
         }
-        let next = id_at(in builder.parent.as_slice(), widen_u64(id));
+        let Option::Some(next) = builder.parent.as_slice().try_get(widen_u64(id)) else {
+            return E_INVALID_TERM_INDEX;
+        };
         if next == id {
             r#out = id;
             return 0;
@@ -533,39 +536,43 @@ fn root(
     E_INVALID_EQUALITY
 }
 
-// `path`: the ordered proof from a term to its root, NONE when the term is
-// its own root.
+// `path`: the ordered proof from a term to its root, nothing when the term
+// is its own root.
 fn path(
     inout builder.{max_proofs, proofs, proofs_cap, edge, parent}: Builder,
     start: u32,
     inout budget.{max_metadata_bytes, max_work, metadata, work}: Budget,
-    inout r#out: u32,
+    inout r#out: Option[u32],
 ) -> u8 {
     let mut id = start;
-    let mut path_proof: u32 = NONE;
+    let mut path_proof: Option[u32] = Option::None;
     for i in 0..(builder.parent.len() +% 1) {
         let e = work(inout budget, 1);
         if e != 0 {
             return e;
         }
-        let next = id_at(in builder.parent.as_slice(), widen_u64(id));
+        let Option::Some(next) = builder.parent.as_slice().try_get(widen_u64(id)) else {
+            return E_INVALID_TERM_INDEX;
+        };
         if next == id {
             r#out = path_proof;
             return 0;
         }
-        let edge = id_at(in builder.edge.as_slice(), widen_u64(id));
-        if edge == NONE {
+        let Option::Some(edge) = held_at(in builder.edge.as_slice(), widen_u64(id)) else {
             return E_INVALID_EQUALITY;
-        }
-        if path_proof == NONE {
-            path_proof = edge;
-        } else {
-            let mut combined: u32 = 0;
-            let e = transitive(inout builder, path_proof, edge, inout budget, inout combined);
-            if e != 0 {
-                return e;
+        };
+        match path_proof {
+            Option::Some(so_far) => {
+                let mut combined: u32 = 0;
+                let e = transitive(inout builder, so_far, edge, inout budget, inout combined);
+                if e != 0 {
+                    return e;
+                }
+                path_proof = Option::Some(combined);
             }
-            path_proof = combined;
+            Option::None => {
+                path_proof = Option::Some(edge);
+            }
         }
         id = next;
     }
@@ -592,32 +599,36 @@ fn equality(
     if root_from != root_to {
         return E_INVALID_EQUALITY;
     }
-    let mut path_from: u32 = NONE;
+    let mut path_from: Option[u32] = Option::None;
     let e = path(inout builder, from, inout budget, inout path_from);
     if e != 0 {
         return e;
     }
-    let mut path_to: u32 = NONE;
+    let mut path_to: Option[u32] = Option::None;
     let e = path(inout builder, to, inout budget, inout path_to);
     if e != 0 {
         return e;
     }
-    if path_from != NONE && path_to != NONE {
-        let mut reversed: u32 = 0;
-        let e = reverse(inout builder, path_to, inout budget, inout reversed);
-        if e != 0 {
-            return e;
-        }
-        return transitive(inout builder, path_from, reversed, inout budget, inout r#out);
+    match path_from {
+        Option::Some(first) => match path_to {
+            Option::Some(second) => {
+                let mut reversed: u32 = 0;
+                let e = reverse(inout builder, second, inout budget, inout reversed);
+                if e != 0 {
+                    return e;
+                }
+                transitive(inout builder, first, reversed, inout budget, inout r#out)
+            }
+            Option::None => {
+                r#out = first;
+                0
+            }
+        },
+        Option::None => match path_to {
+            Option::Some(second) => reverse(inout builder, second, inout budget, inout r#out),
+            Option::None => reflexive(inout builder, from, inout budget, inout r#out),
+        },
     }
-    if path_from != NONE {
-        r#out = path_from;
-        return 0;
-    }
-    if path_to != NONE {
-        return reverse(inout builder, path_to, inout budget, inout r#out);
-    }
-    reflexive(inout builder, from, inout budget, inout r#out)
 }
 
 fn join(
@@ -642,12 +653,12 @@ fn join(
         return 0;
     }
     let mut edge = proof_id;
-    let mut path_from: u32 = NONE;
+    let mut path_from: Option[u32] = Option::None;
     let e = path(inout builder, step.from, inout budget, inout path_from);
     if e != 0 {
         return e;
     }
-    if path_from != NONE {
+    if let Option::Some(path_from) = path_from {
         let mut reversed: u32 = 0;
         let e = reverse(inout builder, path_from, inout budget, inout reversed);
         if e != 0 {
@@ -660,12 +671,12 @@ fn join(
         }
         edge = combined;
     }
-    let mut path_to: u32 = NONE;
+    let mut path_to: Option[u32] = Option::None;
     let e = path(inout builder, step.to, inout budget, inout path_to);
     if e != 0 {
         return e;
     }
-    if path_to != NONE {
+    if let Option::Some(path_to) = path_to {
         let mut combined: u32 = 0;
         let e = transitive(inout builder, edge, path_to, inout budget, inout combined);
         if e != 0 {
@@ -695,9 +706,9 @@ fn join(
         edge = reversed;
     }
     builder.parent.try_set(widen_u64(child), parent);
-    builder.edge.try_set(widen_u64(child), edge);
-    if id_at(in builder.leaf.as_slice(), widen_u64(parent)) == NONE {
-        let leaf = id_at(in builder.leaf.as_slice(), widen_u64(child));
+    builder.edge.try_set(widen_u64(child), Option::Some(edge));
+    if held_at(in builder.leaf.as_slice(), widen_u64(parent)).is_none() {
+        let leaf = held_at(in builder.leaf.as_slice(), widen_u64(child));
         builder.leaf.try_set(widen_u64(parent), leaf);
     }
     changed = true;
@@ -722,11 +733,10 @@ fn guard(
     if e != 0 {
         return e;
     }
-    let leaf = id_at(in builder.leaf.as_slice(), widen_u64(term_root));
-    if leaf == NONE {
+    let Option::Some(leaf) = held_at(in builder.leaf.as_slice(), widen_u64(term_root)) else {
         kind = 0;
         return 0;
-    }
+    };
     kind = 2;
     equality(inout builder, term, leaf, inout budget, inout r#out)
 }
@@ -790,7 +800,7 @@ fn congruence(
                 | widen_u64(right);
             let hash = signature *% CONGRUENCE_HASH_MULTIPLIER;
             let mut slot = (hash >>% CONGRUENCE_HASH_SHIFT) & mask;
-            let mut other = NONE;
+            let mut matched: Option[u32] = Option::None;
             loop {
                 let e = work(inout budget, 1);
                 if e != 0 {
@@ -802,14 +812,14 @@ fn congruence(
                     break;
                 }
                 if entry >>% CONGRUENCE_ID_BITS == signature {
-                    other = wrapping_u32(entry & CONGRUENCE_ID_MASK);
+                    matched = Option::Some(wrapping_u32(entry & CONGRUENCE_ID_MASK));
                     break;
                 }
                 slot = (slot +% 1) & mask;
             }
-            if other == NONE {
+            let Option::Some(other) = matched else {
                 continue;
-            }
+            };
             let mut term_root: u32 = 0;
             let e = root(in builder, wrapping_u32(index), inout budget, inout term_root);
             if e != 0 {
@@ -926,8 +936,12 @@ fn fold_prefix(
             mapped.try_set(index, wrapping_u32(index));
             continue;
         }
-        let mapped_left = id_at(in mapped.as_slice(), widen_u64(original.a));
-        let mapped_right = id_at(in mapped.as_slice(), widen_u64(original.b));
+        let Option::Some(mapped_left) = mapped.as_slice().try_get(widen_u64(original.a)) else {
+            return E_INVALID_TERM_INDEX;
+        };
+        let Option::Some(mapped_right) = mapped.as_slice().try_get(widen_u64(original.b)) else {
+            return E_INVALID_TERM_INDEX;
+        };
         let mut rebuilt: u32 = 0;
         let e = intern(
             inout builder,
@@ -995,7 +1009,7 @@ fn fold_prefix(
             let mut proof_id: u32 = 0;
             let e = proof(
                 inout builder,
-                rule_row(rebuilt, output, rule, mapped_left, mapped_right, 0, 2, NONE),
+                rule_row(rebuilt, output, rule, mapped_left, mapped_right, 0, 2, Option::None),
                 inout budget,
                 inout proof_id,
             );
@@ -1012,7 +1026,10 @@ fn fold_prefix(
             mapped.try_set(index, rebuilt);
         }
     }
-    r#out = id_at(in mapped.as_slice(), widen_u64(top));
+    let Option::Some(rebuilt_top) = mapped.as_slice().try_get(widen_u64(top)) else {
+        return E_INVALID_TERM_INDEX;
+    };
+    r#out = rebuilt_top;
     0
 }
 
@@ -1067,7 +1084,7 @@ fn wrapping_op(
 }
 
 // `instance`: the two sides of rule `rule` at bindings x, y, z, and the
-// term it erases (NONE when it erases none).
+// term it erases, if it erases one.
 fn instance(
     inout builder.{
         edge,
@@ -1090,7 +1107,7 @@ fn instance(
     inout budget.{max_metadata_bytes, max_work, metadata, work}: Budget,
     inout left: u32,
     inout right: u32,
-    inout erased: u32,
+    inout erased: Option[u32],
 ) -> u8 {
     let kind = builder.kind;
     let mut zero: u32 = 0;
@@ -1103,7 +1120,7 @@ fn instance(
     if e != 0 {
         return e;
     }
-    erased = NONE;
+    erased = Option::None;
     if rule >= 1 && rule <= 8 {
         let op = if rule <= 2 {
             OP_ADD
@@ -1131,7 +1148,7 @@ fn instance(
         }
         if rule >= 6 {
             right = zero;
-            erased = x;
+            erased = Option::Some(x);
         } else {
             right = x;
         }
@@ -1182,14 +1199,14 @@ fn instance(
             return e;
         }
         right = x;
-        erased = y;
+        erased = Option::Some(y);
         return wrapping_op(inout builder, OP_SUB, sum, y, inout budget, inout left);
     }
     if rule == 17 || rule == 18 {
         let op = if rule == 17 { OP_MUL } else { OP_SUB };
         let operand = if rule == 17 { zero } else { x };
         right = zero;
-        erased = x;
+        erased = Option::Some(x);
         return wrapping_op(inout builder, op, x, operand, inout budget, inout left);
     }
     E_UNKNOWN_RULE
@@ -1284,7 +1301,12 @@ copy struct Lhs {
 }
 
 fn lhs(len: u64, op0: u32, const0: i64, op1: u32, const1: i64) -> Lhs {
-    Lhs { len, pair_count: if op1 == NONE { 1 } else { 2 }, op0, const0, op1, const1 }
+    Lhs { len, pair_count: 2, op0, const0, op1, const1 }
+}
+
+// A left side with one concrete node.
+fn lhs_single(len: u64, op0: u32, const0: i64) -> Lhs {
+    Lhs { len, pair_count: 1, op0, const0, op1: 0, const1: 0 }
 }
 
 // rules 1-18 (`optimize::rules()`).
@@ -1305,7 +1327,7 @@ fn lhs_of(rule_index: u64) -> Lhs {
     } else if rule_index == 5 || rule_index == 6 {
         lhs(3, mul, -1, num, 0)
     } else if rule_index == 7 {
-        lhs(2, sub, -1, NONE, 0)
+        lhs_single(2, sub, -1)
     } else if rule_index == 8 {
         lhs(3, wadd, -1, num, 0)
     } else if rule_index == 9 {
@@ -1313,9 +1335,9 @@ fn lhs_of(rule_index: u64) -> Lhs {
     } else if rule_index == 10 {
         lhs(3, wmul, -1, num, 1)
     } else if rule_index == 11 {
-        lhs(3, wadd, -1, NONE, 0)
+        lhs_single(3, wadd, -1)
     } else if rule_index == 12 {
-        lhs(3, wmul, -1, NONE, 0)
+        lhs_single(3, wmul, -1)
     } else if rule_index == 13 {
         lhs(5, wadd, -1, wadd, -1)
     } else if rule_index == 14 {
@@ -1325,7 +1347,7 @@ fn lhs_of(rule_index: u64) -> Lhs {
     } else if rule_index == 16 {
         lhs(3, wmul, -1, num, 0)
     } else {
-        lhs(2, wsub, -1, NONE, 0)
+        lhs_single(2, wsub, -1)
     }
 }
 
@@ -1656,8 +1678,8 @@ fn encode_graph(
     if e != 0 {
         return e;
     }
-    let mut map: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-    map.resize(n, NONE);
+    let mut map: ChunkSeq[Option[u32]] = ChunkSeq::with_capacity[Option[u32]](n);
+    map.resize(n, Option::None);
     let mut cap: u64 = 0;
     nodes.clear();
     for i in 0..n {
@@ -1680,11 +1702,12 @@ fn encode_graph(
             node.op = M_INPUT;
             node.data = widen_i64(term.a);
         } else {
-            let left_id = id_at(in map.as_slice(), widen_u64(term.a));
-            let right_id = id_at(in map.as_slice(), widen_u64(term.b));
-            if left_id == NONE || right_id == NONE {
+            let Option::Some(left_id) = held_at(in map.as_slice(), widen_u64(term.a)) else {
                 return E_INVALID_TERM_INDEX;
-            }
+            };
+            let Option::Some(right_id) = held_at(in map.as_slice(), widen_u64(term.b)) else {
+                return E_INVALID_TERM_INDEX;
+            };
             node.op = math_op(term);
             node.child0 = left_id;
             node.child1 = right_id;
@@ -1693,7 +1716,7 @@ fn encode_graph(
         if e != 0 {
             return e;
         }
-        map.try_set(i, wrapping_u32(nodes.len()));
+        map.try_set(i, Option::Some(wrapping_u32(nodes.len())));
         nodes.push(node);
     }
     ok = true;
@@ -1750,8 +1773,12 @@ fn translate(
             }
             input_term(kind, wrapping_u32(node.data))
         } else {
-            let left_id = id_at(in map.as_slice(), widen_u64(node.child0));
-            let right_id = id_at(in map.as_slice(), widen_u64(node.child1));
+            let Option::Some(left_id) = map.as_slice().try_get(widen_u64(node.child0)) else {
+                return E_INVALID_TERM_INDEX;
+            };
+            let Option::Some(right_id) = map.as_slice().try_get(widen_u64(node.child1)) else {
+                return E_INVALID_TERM_INDEX;
+            };
             let tag = if node.op >= 4 { T_WRAPPING } else { T_CHECKED };
             let base: u32 = if node.op >= 4 { 4 } else { 1 };
             op_term(kind, tag, wrapping_u8(node.op -% base), left_id, right_id)
@@ -1821,27 +1848,27 @@ fn explain_records(
             let mut y: u32 = 0;
             let mut z: u32 = 0;
             if record.len >= 1 {
-                if widen_u64(record.b0) >= raw_map.len() {
+                let Option::Some(bound) = raw_map.as_slice().try_get(widen_u64(record.b0)) else {
                     return E_INVALID_SUBSTITUTION;
-                }
-                x = id_at(in raw_map.as_slice(), widen_u64(record.b0));
+                };
+                x = bound;
             }
             if record.len >= 2 {
-                if widen_u64(record.b1) >= raw_map.len() {
+                let Option::Some(bound) = raw_map.as_slice().try_get(widen_u64(record.b1)) else {
                     return E_INVALID_SUBSTITUTION;
-                }
-                y = id_at(in raw_map.as_slice(), widen_u64(record.b1));
+                };
+                y = bound;
             }
             if record.len >= 3 {
-                if widen_u64(record.b2) >= raw_map.len() {
+                let Option::Some(bound) = raw_map.as_slice().try_get(widen_u64(record.b2)) else {
                     return E_INVALID_SUBSTITUTION;
-                }
-                z = id_at(in raw_map.as_slice(), widen_u64(record.b2));
+                };
+                z = bound;
             }
             let before = builder.terms.len();
             let mut left: u32 = 0;
             let mut right: u32 = 0;
-            let mut erased: u32 = NONE;
+            let mut erased: Option[u32] = Option::None;
             let e = instance(
                 inout builder,
                 record.rule,
@@ -1871,8 +1898,8 @@ fn explain_records(
                 processed.try_set(i, true);
                 continue;
             }
-            let mut guard_proof: u32 = NONE;
-            if erased != NONE {
+            let mut guard_proof: Option[u32] = Option::None;
+            if let Option::Some(erased) = erased {
                 let mut guard_kind: u8 = 0;
                 let mut leaf_proof: u32 = 0;
                 let e = guard(
@@ -1889,7 +1916,7 @@ fn explain_records(
                     continue;
                 }
                 if guard_kind == 2 {
-                    guard_proof = leaf_proof;
+                    guard_proof = Option::Some(leaf_proof);
                 }
             }
             let mut proof_id: u32 = 0;
@@ -1964,16 +1991,20 @@ fn search(
             Option::None => return E_INVALID_TERM_INDEX,
         };
         let node_arity = graph.arity_of(node.op);
-        let child0 = if node_arity >= 1 {
-            id_at(in ids.as_slice(), widen_u64(node.child0))
-        } else {
-            0
-        };
-        let child1 = if node_arity >= 2 {
-            id_at(in ids.as_slice(), widen_u64(node.child1))
-        } else {
-            0
-        };
+        let mut child0: u32 = 0;
+        if node_arity >= 1 {
+            let Option::Some(found) = ids.as_slice().try_get(widen_u64(node.child0)) else {
+                return E_INVALID_TERM_INDEX;
+            };
+            child0 = found;
+        }
+        let mut child1: u32 = 0;
+        if node_arity >= 2 {
+            let Option::Some(found) = ids.as_slice().try_get(widen_u64(node.child1)) else {
+                return E_INVALID_TERM_INDEX;
+            };
+            child1 = found;
+        }
         let id = graph.add_uncanonical(node.op, node.data, child0, child1);
         ids.push(id);
         last = id;
@@ -2047,10 +2078,10 @@ fn search(
     if e != 0 {
         return e;
     }
-    if ids.is_empty() {
+    let Option::Some(found) = ids.as_slice().try_get(ids.len() -% 1) else {
         return E_INVALID_TERM_INDEX;
-    }
-    best = id_at(in ids.as_slice(), ids.len() -% 1);
+    };
+    best = found;
     // Only a strictly smaller term replaces the folded one (see
     // `certificate.rs`): an equal-cost choice follows the extractor's class
     // order, which Rust's egg and this port do not share.
@@ -2161,8 +2192,14 @@ pub fn propose(
             if widen_u64(term.a) >= i || widen_u64(term.b) >= i {
                 return E_NON_TOPOLOGICAL_TERM;
             }
-            term.a = id_at(in bound.values.as_slice(), widen_u64(term.a));
-            term.b = id_at(in bound.values.as_slice(), widen_u64(term.b));
+            let Option::Some(left) = bound.values.as_slice().try_get(widen_u64(term.a)) else {
+                return E_INVALID_TERM_INDEX;
+            };
+            let Option::Some(right) = bound.values.as_slice().try_get(widen_u64(term.b)) else {
+                return E_INVALID_TERM_INDEX;
+            };
+            term.a = left;
+            term.b = right;
         }
         let mut id: u32 = 0;
         let e = intern(inout builder, term, inout budget, inout id);
@@ -2174,7 +2211,9 @@ pub fn propose(
     if widen_u64(bound.root) >= bound.values.len() {
         return E_INVALID_TERM_INDEX;
     }
-    let input = id_at(in bound.values.as_slice(), widen_u64(bound.root));
+    let Option::Some(input) = bound.values.as_slice().try_get(widen_u64(bound.root)) else {
+        return E_INVALID_TERM_INDEX;
+    };
     let count = builder.terms.len();
     let mut folded: u32 = 0;
     let e = fold_prefix(inout builder, count, input, inout budget, inout folded);

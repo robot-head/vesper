@@ -12,9 +12,10 @@ vesper test tests/vesper --no-cache --fuel 200000000
 `vesper test DIR` takes at most 1,024 `.ves` sources per directory, and the suite is past that, so
 run one family at a time (`vesper test tests/vesper/arrays ...`).
 `tests/cli/vesper-suite` runs that command for every family.
-`vesper test` does not run every file yet. The suite lists those under `unsupported` in its
-`data/families.golden`, opens each one's `test` block, and compares what `vesper check` answers
-with `data/opened.golden`: `accepted`, `declined` or the diagnostic codes.
+`vesper test` does not run every file yet. The suite's `data/families.golden` lists those the
+command refuses under `unsupported`, and those whose test it reports as one no engine can run
+under `unavailable`. For each, the suite opens the file's `test` block and compares what
+`vesper check` answers with `data/opened.golden`: `accepted`, `declined` or the diagnostic codes.
 
 ## Layout
 

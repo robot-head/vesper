@@ -2,8 +2,9 @@
 
 `@vesper/beacon` is the bounded host tracing library of
 [manuscript §34](../../docs/manuscript/README.md): W3C `traceparent`, a span
-pool, a telemetry ring and two fixed-size histograms. It does not integrate
-compiler effects, Pulse, Prism, fibers, the evidence vector or Forge schemas.
+pool, a telemetry ring, a column ring and two fixed-size histograms. It does
+not handle compiler effects and does not integrate Pulse, Prism, fibers or the
+evidence vector.
 [`@vesper/beacon-arrow`](../vesper-beacon-arrow/README.md) exports its records
 as Arrow IPC and OTLP.
 
@@ -41,6 +42,13 @@ into the caller's array. `ring_prefix_len`, `ring_record` and `ring_pop_front`
 let an exporter read a prefix and remove it only once it is written. Records
 hold fixed enums and numbers, never strings or secret payloads.
 
+`SpanTileRow` is the same record as columns: a `tiled(16)` struct whose
+`schema_and_status` holds a call site's `@span_schema` id above the status
+byte. The caller sizes a `TiledSeq[SpanTileRow]` once, and `tile_ring_push` and
+`tile_ring_row` use it as a ring with the same `RingState`, raising when it is
+full. `tests/executable/span-columns` records spans of the `Trace` effect this
+way.
+
 ## Histograms
 
 `histogram_record` accepts every `u64` value:
@@ -58,6 +66,7 @@ starts at scale 20 and halves the resolution when a value does not fit.
 
 ## Tests
 
-`tests/executable/beacon-core` replays recorded calls on the histograms, the
-`traceparent` codec, the span pool and the ring. `aspect acceptance
-test-goldens` builds and runs it with the other replays.
+`tests/executable/span-ring` fills the column ring past its end and until it is
+full. `tests/executable/beacon-core` replays recorded calls on the histograms,
+the `traceparent` codec, the span pool and the ring. `aspect acceptance
+test-goldens` builds and runs them with the other replays.

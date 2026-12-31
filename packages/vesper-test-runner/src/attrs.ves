@@ -33,6 +33,7 @@ use @vesper/front::lex::{token_end, token_kind, token_start, trivia_kind};
 use self::big::{Big, as_u64, parse_int};
 use self::discover::toks;
 use self::util::{
+    U32_MASK,
     add,
     byte,
     inc,
@@ -131,12 +132,16 @@ pub copy struct TestAttr {
     cases: OptNum,
     sim_schedules: OptNum,
     fault_profile: OptText,
+    timeout_ms: OptNum,
+    seed: OptNum,
     max_stack: OptNum,
     max_cycles: OptNum,
     zero_alloc_has: bool,
     zero_alloc: bool,
     // Written `@fuzz_prop`: a property even with no parameters.
     fuzz: bool,
+    // Carries a `tempest = ...` plan: `vesper test --tempest` selects it.
+    tempest: bool,
     // The first argument name that is not one of `@test`'s.
     unknown: OptText,
     // The first argument that changes nothing as written: it has no value, or
@@ -215,11 +220,14 @@ pub fn new_test_attr(start: u64, end: u64) -> TestAttr {
         cases: no_num(),
         sim_schedules: no_num(),
         fault_profile: no_text(),
+        timeout_ms: no_num(),
+        seed: no_num(),
         max_stack: no_num(),
         max_cycles: no_num(),
         zero_alloc_has: false,
         zero_alloc: false,
         fuzz: false,
+        tempest: false,
         unknown: no_text(),
         unused: no_text(),
     }
@@ -444,8 +452,8 @@ impl Stream {
     }
 
     // `apply_test_kv`: false when the value's type does not fit the argument,
-    // which leaves the field as it was. `mode`, `seed`, `tempest` and
-    // `timeout_ms` are not read here and take any value.
+    // which leaves the field as it was. `mode` is not read here and takes any
+    // value. So does a `tempest` plan, which only marks the test.
     fn apply(
         in self,
         inout attr.{
@@ -458,7 +466,10 @@ impl Stream {
             message,
             primary,
             related,
+            seed,
             sim_schedules,
+            tempest,
+            timeout_ms,
             zero_alloc,
             zero_alloc_has
         }: TestAttr,
@@ -468,75 +479,80 @@ impl Stream {
         value: Val,
     ) -> bool {
         if is_text(in src, key_start, key_end, in KEY_EXPECT_ERROR) {
-            let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.expect_error = opt_text;
-            }
-            opt_text.has
+            self.set_name(inout attr.expect_error, value)
         } else if is_text(in src, key_start, key_end, in KEY_PRIMARY) {
-            let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.primary = opt_text;
-            }
-            opt_text.has
+            self.set_text(inout attr.primary, value)
         } else if is_text(in src, key_start, key_end, in KEY_RELATED) {
-            let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.related = opt_text;
-            }
-            opt_text.has
+            self.set_text(inout attr.related, value)
         } else if is_text(in src, key_start, key_end, in KEY_MESSAGE) {
-            let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.message = opt_text;
-            }
-            opt_text.has
+            self.set_text(inout attr.message, value)
         } else if is_text(in src, key_start, key_end, in KEY_SPAN) {
-            let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.expected_span = opt_text;
-            }
-            opt_text.has
+            self.set_text(inout attr.expected_span, value)
         } else if is_text(in src, key_start, key_end, in KEY_CASES) {
-            let opt_num = self.opt_u64(value);
-            if opt_num.has {
-                attr.cases = opt_num;
-            }
-            opt_num.has
+            self.set_count(inout attr.cases, value)
         } else if is_text(in src, key_start, key_end, in KEY_SIM_SCHEDULES) {
-            let opt_num = self.opt_u64(value);
-            if opt_num.has {
-                attr.sim_schedules = opt_num;
-            }
-            opt_num.has
+            self.set_count(inout attr.sim_schedules, value)
         } else if is_text(in src, key_start, key_end, in KEY_FAULT_PROFILE) {
-            let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.fault_profile = opt_text;
-            }
-            opt_text.has
+            self.set_name(inout attr.fault_profile, value)
+        } else if is_text(in src, key_start, key_end, in KEY_TIMEOUT_MS) {
+            self.set_limit(inout attr.timeout_ms, value)
+        } else if is_text(in src, key_start, key_end, in KEY_SEED) {
+            self.set_number(inout attr.seed, value)
         } else if is_text(in src, key_start, key_end, in KEY_MAX_STACK) {
-            let opt_num = self.opt_u64(value);
-            if opt_num.has {
-                attr.max_stack = opt_num;
-            }
-            opt_num.has
+            self.set_limit(inout attr.max_stack, value)
         } else if is_text(in src, key_start, key_end, in KEY_MAX_CYCLES) {
-            let opt_num = self.opt_u64(value);
-            if opt_num.has {
-                attr.max_cycles = opt_num;
-            }
-            opt_num.has
+            self.set_limit(inout attr.max_cycles, value)
         } else if is_text(in src, key_start, key_end, in KEY_ZERO_ALLOC) {
-            let fits = value.tag == V_BOOL;
+            let fits = value.tag == V_BOOL && !attr.zero_alloc_has;
             if fits {
                 attr.zero_alloc_has = true;
                 attr.zero_alloc = value.bool_value;
             }
             fits
+        } else if is_text(in src, key_start, key_end, in KEY_TEMPEST) {
+            attr.tempest = true;
+            true
         } else {
             true
         }
+    }
+
+    // Each setter is false for a repeated argument or a value that does not
+    // fit, so a malformed option never downgrades a gated test.
+    fn set_text(in self, inout slot: OptText, value: Val) -> bool {
+        let text = self.opt_str(value);
+        let fits = text.has && !slot.has;
+        if fits {
+            slot = text;
+        }
+        fits
+    }
+
+    // A text that names something, so it is not empty.
+    fn set_name(in self, inout slot: OptText, value: Val) -> bool {
+        let text = self.opt_str(value);
+        text.has && text.text_start != text.text_end && self.set_text(inout slot, value)
+    }
+
+    fn set_number(in self, inout slot: OptNum, value: Val) -> bool {
+        let number = self.opt_u64(value);
+        let fits = number.has && !slot.has;
+        if fits {
+            slot = number;
+        }
+        fits
+    }
+
+    // A bound, which zero would turn into a test that cannot pass.
+    fn set_limit(in self, inout slot: OptNum, value: Val) -> bool {
+        let number = self.opt_u64(value);
+        number.has && number.value != 0 && self.set_number(inout slot, value)
+    }
+
+    // How many cases or schedules to run, in the plan's 32-bit word.
+    fn set_count(in self, inout slot: OptNum, value: Val) -> bool {
+        let number = self.opt_u64(value);
+        number.has && number.value <= U32_MASK && self.set_limit(inout slot, value)
     }
 
     // An argument written without `=`. `zero_alloc` alone is `zero_alloc =
@@ -1052,6 +1068,28 @@ test {
             && f.has_test
             && number(f.test.sim_schedules, 256)
             && text_is(in attrs, f.test.fault_profile, in "TornWalSector")
+    }
+
+    fn test_timeout_and_seed_values() -> bool {
+        let src = "@test(timeout_ms=30_000, seed=0xffff_ffff_ffff_ffff) fn timed() {}\n@test(max_cycles=10, max_cycles=20) fn dup() {}\n@test(timeout_ms=0) fn unbounded() {}\n@test(zero_alloc=1) fn bad() {}";
+        let attrs = attrs_of(in src);
+        let first = fn_at(in attrs, 0).test;
+        number(first.timeout_ms, 30000)
+            && number(first.seed, 0xffffffffffffffff)
+            && !first.unused.has
+            && fn_at(in attrs, 1).test.unused.has
+            && fn_at(in attrs, 2).test.unused.has
+            && fn_at(in attrs, 3).test.unused.has
+    }
+
+    fn test_invalid_options_cannot_become_unit_tests() -> bool {
+        let src = "@test(cases=0) fn none() {}\n@test(sim_schedules=4294967296) fn wrap() {}\n@test(fault_profile=0) fn unfaulted() {}\n@test(expect_error=1) fn ambiguous() {}\n@test(cases=1,cases=2) fn dup() {}";
+        let attrs = attrs_of(in src);
+        fn_at(in attrs, 0).test.unused.has
+            && fn_at(in attrs, 1).test.unused.has
+            && fn_at(in attrs, 2).test.unused.has
+            && fn_at(in attrs, 3).test.unused.has
+            && fn_at(in attrs, 4).test.unused.has
     }
 
     fn test_hardware_and_budget_gates_with_fip_and_pub_orderings() -> bool {

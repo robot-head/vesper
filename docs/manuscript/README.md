@@ -14,6 +14,20 @@ reference pages are rendered from the same source. Visual brand geometry and
 OKLCH palette assets are documented separately in
 [`website/brand/BRAND.md`](../../website/brand/BRAND.md).
 
+## Reading and checking Chapter 1
+
+Chapter 1 follows a write-ahead log from the caller's ownership obligations
+to the state returned by a failure handler. Run `vesper run examples/wal`
+from the repository root for the [complete program](../../examples/wal/src/lib.ves).
+A zero result means that seven independent cases and two sequences on reused
+storage pass. Compare the [rejected call](../../examples/rejected/error_unwind.ves),
+where an error can abandon an open transaction.
+
+The [Chapter 1 review table](REVIEW-STATUS.md) links each claim to the
+evidence and its assumptions. The [validation guide](VALIDATION.md) gives
+the commands and expected results. Changes to the manuscript require
+owner review.
+
 ## Editable sources
 
 - `main.typ`: title page, overview note, contents, typography, page layout and
@@ -75,8 +89,9 @@ aspect manuscript verify -- --typst /path/to/typst --lean /path/to/lean --vesper
 ```
 
 `check-layout` checks the published PDF against the source and reports
-page, bookmark, link and listing counts. Only full verification runs the
-Lean kernel audit.
+page, bookmark, link and listing counts. `verify` also runs the Lean kernel
+audit. The [Chapter 1 checks](VALIDATION.md#compiler-and-proof-checks)
+include a separate audit for the chapter’s evidence table.
 
 The published PDF lives in Git LFS. Run `git lfs install` once per clone before you
 commit it, and `git lfs pull` before `check-layout`. CI refuses a PDF that is

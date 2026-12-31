@@ -1,0 +1,44 @@
+use @vesper/bench-kernel::{
+    ReturnKind, Scalar, finish_window, invoke, load_layouts, load_sized, select_offset, stage_window, staged_bytes, unload,
+};
+
+// Exercise one batch size at each cache line in the page.
+const LINE_BYTES: u64 = 64;
+const PAGE_BYTES: u64 = 4096;
+const SLOTS: u64 = PAGE_BYTES / LINE_BYTES;
+const TICKET_BYTES: u64 = 24;
+
+pub fn main() -> u64 eff [Ffi[BenchImage], Ffi[host_memory]] {
+    let entry = "vesper_bench_metronome_body".as_bytes();
+    let mut k = match load_sized(in "@IMAGE@".as_bytes(), in entry, ReturnKind::LinearBatch, false, SLOTS) {
+        Result::Ok(kernel) => kernel,
+        Result::Err(_) => return 1,
+    };
+    let mut ok = load_layouts(inout k, in entry, ReturnKind::LinearBatch, SLOTS)
+        && !select_offset(inout k, 1)
+        && !select_offset(inout k, wrapping_u32(PAGE_BYTES))
+        && !stage_window(inout k, 0)
+        && !stage_window(inout k, SLOTS +% 1);
+    for n in 1..(SLOTS +% 1) {
+        ok = ok && select_offset(inout k, wrapping_u32((n -% 1) *% LINE_BYTES));
+        ok = ok && stage_window(inout k, n);
+        ok = ok && staged_bytes(in k) == Option::Some(n *% TICKET_BYTES);
+        ok = ok && !stage_window(inout k, n) && !select_offset(inout k, 0);
+        let completed = n / 2;
+        for i in 0..completed {
+            match invoke(inout k) {
+                Result::Ok(Scalar::Empty) => {},
+                _ => ok = false,
+            }
+        }
+        ok = ok && staged_bytes(in k) == Option::Some((n -% completed) *% TICKET_BYTES);
+        let residual = finish_window(inout k);
+        ok = ok && staged_bytes(in k).is_none();
+        ok = ok && residual == n -% completed && finish_window(inout k) == 0;
+    }
+    ok = ok && stage_window(inout k, SLOTS);
+    match unload(sink k) {
+        Result::Ok(_) => if ok { 0 } else { 2 },
+        Result::Err(_) => 3,
+    }
+}

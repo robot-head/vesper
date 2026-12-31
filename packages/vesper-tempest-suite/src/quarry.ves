@@ -1,0 +1,299 @@
+// Quarry's write-ahead log over `NightmareFs`. Quarry appends and flushes its
+// records on a simulated device; each flush's pages are then written and synced
+// on the Nightmare file, where the sync can fail or the power can cut. What the
+// Nightmare file keeps is handed back to Quarry's recovery scan, which has to
+// return every record that was acknowledged.
+use @vesper-std/sugar::guard;
+use @vesper-test/tempest::nightmare::{FsyncEioPolicy, NightmareFs, PAGE_BYTES, PowerCut, new};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_len,
+    device_of_sim,
+    device_read_at,
+    device_set_len,
+    device_sync,
+    device_write_at,
+    sim_new,
+};
+use @vesper/quarry-wal::{Wal, append, commit, create, flush, scan};
+
+const WAL_NAME: u64 = 1;
+const MAX_PAGES: u64 = 64;
+const MAX_INODES: u64 = 2;
+const MAX_LOG_BYTES: u64 = 65536;
+const ALL_SECTORS: u8 = 255;
+
+pub const TRANSACTIONS: u64 = 4;
+
+// What the writer does when a sync of its log fails.
+pub copy enum SyncFailure {
+    // Calls sync again and trusts the answer.
+    Retry,
+    // Writes the pages again before it syncs again.
+    Rewrite,
+}
+
+pub copy struct Scenario {
+    pub policy: FsyncEioPolicy,
+    pub on_failure: SyncFailure,
+    // The transaction whose flush meets the fault.
+    pub faulted: u64,
+    // Whether the fault is a failed sync, and how the power cuts its write.
+    pub eio: bool,
+    pub cut: PowerCut,
+}
+
+pub copy struct Recovery {
+    pub acknowledged: u64,
+    pub recovered: u64,
+}
+
+pub copy enum Verdict {
+    // Every acknowledged record came back.
+    Durable(Recovery),
+    LostCommits(Recovery),
+    // The harness could not drive the run.
+    Broken,
+}
+
+fn contents(in dev: Device) -> Option[ChunkSeq[u8]] eff [Ffi[QuarryOs]] {
+    let Result::Ok(length) = device_len(in dev, FileId::Wal) else {
+        return Option::None;
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(length, 0);
+    match device_read_at(in dev, FileId::Wal, 0, inout bytes) {
+        Result::Ok(_) => Option::Some(bytes),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn page_of(in bytes: Slice[u8], page: u64) -> ChunkSeq[u8] {
+    let mut data = ChunkSeq::new[u8]();
+    data.resize(PAGE_BYTES, 0);
+    let start = page *% PAGE_BYTES;
+    for i in 0..PAGE_BYTES {
+        let at = start +% i;
+        if at < bytes.len() {
+            data.try_set(i, bytes.try_get(at).unwrap_or(0));
+        }
+    }
+    data
+}
+
+// Writes the pages from `from` to the log's end, as appending the new bytes
+// does. False when the power cut the write.
+fn mirror(inout fs: NightmareFs, fd: u64, in bytes: Slice[u8], from: u64, cut: PowerCut) -> bool {
+    let mut page = from / PAGE_BYTES;
+    while page *% PAGE_BYTES < bytes.len() {
+        let data = page_of(in bytes, page);
+        match fs.pwrite_page(fd, page, in data.as_slice(), ALL_SECTORS, cut) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+        page = page +% 1;
+    }
+    true
+}
+
+// Syncs the log, meeting the injected failure. True when the writer may
+// acknowledge the records it wrote.
+fn sync_log(
+    inout fs: NightmareFs,
+    fd: u64,
+    in bytes: Slice[u8],
+    from: u64,
+    eio: bool,
+    on_failure: SyncFailure,
+) -> bool {
+    if let Result::Ok(_) = fs.fsync(fd, eio) {
+        return true;
+    }
+    if on_failure == SyncFailure::Rewrite
+        && !mirror(inout fs, fd, in bytes, from, PowerCut::NoCut)
+    {
+        return false;
+    }
+    match fs.fsync(fd, false) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// The records Quarry's scan finds in the bytes the Nightmare file kept.
+fn rescan(in kept: Slice[u8]) -> Option[u64] eff [Ffi[QuarryOs]] {
+    let mut dev = device_of_sim(sim_new());
+    if let Result::Err(_) = device_set_len(inout dev, FileId::Wal, kept.len()) {
+        return Option::None;
+    }
+    if let Result::Err(_) = device_write_at(inout dev, FileId::Wal, 0, in kept) {
+        return Option::None;
+    }
+    if let Result::Err(_) = device_sync(inout dev, FileId::Wal) {
+        return Option::None;
+    }
+    match scan(in dev, MAX_LOG_BYTES) {
+        Result::Ok(Option::Some(found)) => Option::Some(found.records.len()),
+        Result::Ok(Option::None) => Option::Some(0),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// What a restart reads after memory pressure and a power cut.
+fn survivors(inout fs: NightmareFs) -> Option[ChunkSeq[u8]] {
+    fs.evict_clean_pages();
+    fs.power_cut();
+    let Result::Ok(fd) = fs.open(WAL_NAME) else {
+        return Option::None;
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    loop {
+        match fs.read_byte(fd, bytes.len()) {
+            Option::Some(byte) => bytes.push(byte),
+            Option::None => break,
+        }
+    }
+    Option::Some(bytes)
+}
+
+pub fn run_log(scenario: Scenario) -> Verdict eff [Ffi[QuarryOs]] {
+    let mut fs = new(MAX_PAGES, MAX_INODES, scenario.policy);
+    let Result::Ok(fd) = fs.create_or_open(WAL_NAME) else {
+        return Verdict::Broken;
+    };
+    if let Result::Err(_) = fs.fsync_dir(false) {
+        return Verdict::Broken;
+    }
+    let mut dev = device_of_sim(sim_new());
+    let Result::Ok(started) = create(inout dev, MAX_LOG_BYTES) else {
+        return Verdict::Broken;
+    };
+    let mut wal = started;
+    let Option::Some(header) = contents(in dev) else {
+        return Verdict::Broken;
+    };
+    if !mirror(inout fs, fd, in header.as_slice(), 0, PowerCut::NoCut)
+        || !sync_log(inout fs, fd, in header.as_slice(), 0, false, scenario.on_failure)
+    {
+        return Verdict::Broken;
+    }
+    let mut written = header.len();
+    let mut acknowledged: u64 = 0;
+    for txn in 0..TRANSACTIONS {
+        if let Result::Err(_) = append(inout wal, in commit(txn +% 1, 0)) {
+            return Verdict::Broken;
+        }
+        if let Result::Err(_) = flush(inout dev, inout wal) {
+            return Verdict::Broken;
+        }
+        let Option::Some(bytes) = contents(in dev) else {
+            return Verdict::Broken;
+        };
+        let faulted = txn == scenario.faulted;
+        let cut = if faulted {
+            scenario.cut
+        } else {
+            PowerCut::NoCut
+        };
+        if !mirror(inout fs, fd, in bytes.as_slice(), written, cut) {
+            break;
+        }
+        if !sync_log(
+            inout fs,
+            fd,
+            in bytes.as_slice(),
+            written,
+            faulted && scenario.eio,
+            scenario.on_failure,
+        ) {
+            break;
+        }
+        written = bytes.len();
+        acknowledged = txn +% 1;
+    }
+    let Option::Some(kept) = survivors(inout fs) else {
+        return Verdict::Broken;
+    };
+    let Option::Some(recovered) = rescan(in kept.as_slice()) else {
+        return Verdict::Broken;
+    };
+    let found = Recovery { acknowledged, recovered };
+    if recovered < acknowledged {
+        Verdict::LostCommits(found)
+    } else {
+        Verdict::Durable(found)
+    }
+}
+
+test {
+    fn faulted_sync(policy: FsyncEioPolicy, on_failure: SyncFailure) -> Verdict
+        eff [Ffi[QuarryOs]] {
+        run_log(Scenario {
+            policy,
+            on_failure,
+            faulted: TRANSACTIONS -% 1,
+            eio: true,
+            cut: PowerCut::NoCut,
+        })
+    }
+
+    // The sync that failed left the page clean in cache, so the retry answers
+    // without writing and eviction drops the acknowledged commit.
+    @test(tempest = Nightmare)
+    fn test_retrying_a_failed_sync_loses_an_acknowledged_commit() -> bool eff [Ffi[QuarryOs]] {
+        match faulted_sync(FsyncEioPolicy::KeepClean, SyncFailure::Retry) {
+            Verdict::LostCommits(found) =>
+                found.acknowledged == TRANSACTIONS && found.recovered < TRANSACTIONS,
+            _ => false,
+        }
+    }
+
+    @test(tempest = Nightmare)
+    fn test_rewriting_after_a_failed_sync_keeps_every_commit() -> bool eff [Ffi[QuarryOs]] {
+        for policy in 0..2u64 {
+            let cache = if policy == 0 {
+                FsyncEioPolicy::KeepClean
+            } else {
+                FsyncEioPolicy::RevertClean
+            };
+            guard let Verdict::Durable(found) = faulted_sync(cache, SyncFailure::Rewrite) else {
+                return false;
+            };
+            if found.acknowledged != TRANSACTIONS {
+                return false;
+            }
+        }
+        true
+    }
+
+    // A cut before, during or after the write of each commit's page.
+    @test(tempest = Nightmare)
+    fn test_power_cuts_keep_every_acknowledged_commit() -> bool eff [Ffi[QuarryOs]] {
+        for txn in 0..TRANSACTIONS {
+            for choice in 0..3u64 {
+                let cut = if choice == 0 {
+                    PowerCut::PreApply
+                } else if choice == 1 {
+                    PowerCut::MidApply(1, 40)
+                } else {
+                    PowerCut::PostApplyPreReturn
+                };
+                let outcome = run_log(Scenario {
+                    policy: FsyncEioPolicy::KeepClean,
+                    on_failure: SyncFailure::Rewrite,
+                    faulted: txn,
+                    eio: false,
+                    cut,
+                });
+                guard let Verdict::Durable(found) = outcome else {
+                    return false;
+                };
+                if found.acknowledged != txn {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}

@@ -18,7 +18,7 @@ read is reported as unavailable, with a reason.
   format parsing, perf group-read decoding, extended event groups and the
   perf mmap sequence lock.
 - `@vesper/bench-pmu-events` ([`events`](events)): event names, encodings and
-  `perf_event_attr` records, group-read decoding, and counter window and
+  `perf_event_attr` records, perf page and group-read decoding, counter window and
   allocation accounting. [`tests/goldens/bench-pmu`](../../tests/goldens/bench-pmu)
   replays its recorded answers.
 - `@vesper/bench-alloc` ([`alloc`](alloc)): folds counting-allocator evidence
@@ -26,6 +26,19 @@ read is reported as unavailable, with a reason.
 - [`rdpmc`](rdpmc/README.md) and [`kpc`](kpc/README.md): Linux RDPMC and macOS
   kperf counter windows, exercised by `aspect acceptance test-host-packages`.
 - [`probe`](probe): measures one bounded workload with the group provider.
+
+## Reading a perf page
+
+`read_perf_page_once` decodes the first 56 bytes of a perf metadata page
+using a counter value supplied by the caller. It requires a stable, even
+sequence number. An odd or changed sequence reports contention and returns
+no count. A short or unaligned header reports invalid metadata. The decoder
+checks the counter index and width before sign-extending the value and
+adding the kernel offset.
+
+For live sampling, use the RDPMC provider. It reads the hardware counter
+inside the sequence check, with fences on both sides. A separately supplied
+value cannot establish that the counter was sampled during that interval.
 
 ## Group reads
 

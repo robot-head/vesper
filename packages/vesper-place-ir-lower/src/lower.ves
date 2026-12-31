@@ -18,6 +18,7 @@ use @vesper/check-core-typing::regions::type_contains_capability;
 use @vesper/check-core-typing::relations::unresolved;
 use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/check-data::names::{
+    BLACK_BOX,
     LAZY_DRIVE_PREFIX,
     LAZY_FORCE_PREFIX,
     LAZY_TRAP,
@@ -25,13 +26,19 @@ use @vesper/check-data::names::{
     OUT_STORAGE,
     PATTERN_REST,
     PULSE_ARMS,
+    PULSE_SCHEDULER,
     PULSE_SCOPE,
+    PULSE_SPAWN,
+    PULSE_SPAWN_LOCAL,
     REGION_DEFAULT_CAPACITY,
     SCOPED_PAIR,
     SCOPE_FORK_BEGIN,
     SCOPE_FORK_END,
+    SCOPE_FORK_LOCAL,
     SCOPE_FORK_MID,
     SEQUENCE_IS_EMPTY,
+    SPAWN_PINNED,
+    SPAWN_PORTABLE,
     WIRE_ACCESS,
     function_region_name,
     region_identity,
@@ -71,11 +78,13 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{
     Adt,
+    Bounds,
     MAX_SCALAR_ARGUMENTS,
     Variant,
     bounds_new,
     constructor,
     field_step,
+    is_copy_type,
     mode_of,
     set_by_symbol,
 };
@@ -241,7 +250,7 @@ const TRY_GET_MUT_METHOD: Str = "try_get_mut";
 // `$`, which ends a closed foreign operation's open name.
 const DOLLAR: u8 = 36;
 // The callee of a region-backed `TiledSeq` constructor.
-const WITH_REGION_CALL: Str = "TiledSeq::with_region";
+pub const WITH_REGION_CALL: Str = "TiledSeq::with_region";
 const X_FOREIGN: u8 = 0;
 const X_LITERAL: u8 = 1;
 pub const X_NAME: u8 = 2;
@@ -522,6 +531,9 @@ pub struct L {
     // Keep the self calls of a force function as calls, for a consumer that
     // models recursion and not loops.
     keep_self_calls: bool,
+    // For the IR check, the places each handled body assigns: the handle's
+    // operand start, the count, then a root and a path for each.
+    handler_restores: ChunkSeq[u64],
     tail: Tail,
     ctx: Ctx,
     ast: Ast,
@@ -671,6 +683,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
     let empty_path = program.add_path(in empty);
     L {
         keep_self_calls: false,
+        handler_restores: ChunkSeq::new[u64](),
         tail: Tail { name: NONE32, header: 0 },
         verification_matches: false,
         verification_regions: false,
@@ -1123,6 +1136,11 @@ fn scalar_constant(in l: L, func: FnR) -> Option[Ex] {
 // ----- emitting -------------------------------------------------------------------
 
 fn state_action(in l: L, op: u8, ops_start: u64, fallible: bool) -> bool {
+    // Even an unused black_box has to observe its operand. Thread the state
+    // token through it so equality saturation cannot fold or drop that use.
+    if op == Op::Unary {
+        return fallible || l.ctx.names.spells(n32(sop(in l, ops_start)), in BLACK_BOX.as_bytes());
+    }
     if op == Op::Bind
         || op == Op::Write
         || op == Op::Call
@@ -3793,7 +3811,7 @@ fn scalar_word_table(inout l: L, ex: Ex) -> Option[u32] {
         if (i == last && pat.kind != Pat::Wild)
             || (i != last && (pat.kind != Pat::Literal || pat.a != Lit::Int || pat.c != 0))
             || body.kind != X_LITERAL
-            || body.a != Lit::Int
+            || (body.a != Lit::Int && body.a != Lit::Bool)
             || body.c != 0
         {
             return Option::None;
@@ -3826,7 +3844,29 @@ fn scalar_word_table(inout l: L, ex: Ex) -> Option[u32] {
     Option::Some(result)
 }
 
+// Whether alternatives of one arm share a body and no arm has a guard.
+fn shares_bodies(in l: L, ex: Ex) -> bool {
+    let mut previous: u64 = NONE64;
+    let mut shared = false;
+    for i in 0..ex.n {
+        let body = l.ast.match_body(ex, i);
+        if l.ast.guarded_arm(body) {
+            return false;
+        }
+        shared = shared || body == previous;
+        previous = body;
+    }
+    shared
+}
+
 fn lower_match(inout l: L, ex: Ex) -> u32 {
+    // The verifier reads a table of literals as a chain of branches, and a
+    // literal body can be lowered once for each of its alternatives.
+    if l.verification_matches && ex.n > SCALAR_MATCH_ARMS && shares_bodies(in l, ex) {
+        if let Option::Some(result) = scalar_word_table(inout l, ex) {
+            return result;
+        }
+    }
     let mut previous: u64 = NONE64;
     for i in 0..ex.n {
         let body = l.ast.match_body(ex, i);
@@ -3912,14 +3952,146 @@ fn lower_match(inout l: L, ex: Ex) -> u32 {
     result
 }
 
+fn child_position(block: Ex, i: u64) -> u64 {
+    add(block.a, i *% BLOCK_STATEMENT_WORDS)
+}
+
+fn child_initializer(in l: L, block: Ex, i: u64) -> Ex {
+    let statement = child_position(block, i);
+    l.ast.ex(l.ast.x(add(statement, BLOCK_STATEMENT_VALUE_OFFSET)))
+}
+
+fn checked_spawn(value: Ex) -> bool {
+    value.kind == X_STRUCT && (value.c == SPAWN_PORTABLE || value.c == SPAWN_PINNED)
+}
+
+fn pinned_child(in l: L, block: Ex, first: u64, end: u64) -> bool {
+    for i in first..end {
+        if child_initializer(in l, block, i).c == SPAWN_PINNED {
+            return true;
+        }
+    }
+    false
+}
+
+// A balanced tree of fork/join sites makes later siblings runnable
+// before earlier ones have to finish. Every subtree with a local child
+// stays on its caller. Two such subtrees run in source order. The
+// backend still verifies independence at each individual split.
+fn lower_siblings(inout l: L, block: Ex, first: u64, end: u64) {
+    if end -% first == 1 {
+        let at = child_position(block, first);
+        let id = l.ast.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
+        let child = l.ast.ex(id);
+        let handle = expr(inout l, id);
+        bind_statement(inout l, at, child, handle);
+        return;
+    }
+    let middle = add(first, (end -% first) / PULSE_ARMS);
+    let site = child_initializer(in l, block, middle);
+    let local = pinned_child(in l, block, first, middle);
+    let split = !local || !pinned_child(in l, block, middle, end);
+    if split {
+        let begin = if local {
+            SCOPE_FORK_LOCAL
+        } else {
+            SCOPE_FORK_BEGIN
+        };
+        scope_mark(inout l, begin, site);
+    }
+    lower_siblings(inout l, block, first, middle);
+    if split {
+        scope_mark(inout l, SCOPE_FORK_MID, site);
+    }
+    lower_siblings(inout l, block, middle, end);
+    if split {
+        scope_mark(inout l, SCOPE_FORK_END, site);
+    }
+}
+
+// A portable group may make progress while the parent continues to
+// work. Its first handle use, including a move or a capture, must see
+// the joined results. Leave early exits and local children in place.
+// The native split also checks data dependencies and stack-slot overlap.
+fn parent_work(in l: L, block: Ex, first: u64, end: u64) -> u64 {
+    if end == block.n || pinned_child(in l, block, first, end) {
+        return end;
+    }
+    for i in end..block.n {
+        let at = child_position(block, i);
+        let id = l.ast.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
+        let value = l.ast.ex(id);
+        if checked_spawn(value) || is_never(in l, l.ctx.world.expr_type(value.s0, value.s1)) {
+            return i;
+        }
+        let Option::Some(nodes) = expression_nodes(in l.ast, id) else {
+            return i;
+        };
+        for item in nodes {
+            let node = l.ast.ex(item);
+            if node.kind == X_TRY
+                || node.kind == X_RETURN
+                || node.kind == X_BREAK
+                || node.kind == X_CONTINUE
+            {
+                return i;
+            }
+            if node.kind == X_NAME {
+                for j in first..end {
+                    let pos = child_position(block, j);
+                    let pat = l.ast.pt(l.ast.x(add(pos, BLOCK_STATEMENT_PATTERN_OFFSET)));
+                    if pat.kind != Pat::Bind || node.a == pat.a {
+                        return i;
+                    }
+                }
+            }
+        }
+    }
+    block.n
+}
+
+fn lower_group(inout l: L, block: Ex, first: u64, end: u64) -> u64 {
+    let stop = parent_work(in l, block, first, end);
+    if stop == end {
+        lower_siblings(inout l, block, first, end);
+        return end;
+    }
+    // The sibling tree uses the first site of each right subtree.
+    // Its leftmost leaf remains available for the parent split.
+    let site = child_initializer(in l, block, first);
+    scope_mark(inout l, SCOPE_FORK_BEGIN, site);
+    lower_siblings(inout l, block, first, end);
+    scope_mark(inout l, SCOPE_FORK_MID, site);
+    for i in end..stop {
+        let at = child_position(block, i);
+        let id = l.ast.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
+        let source = l.ast.ex(id);
+        let value = expr(inout l, id);
+        bind_statement(inout l, at, source, value);
+    }
+    scope_mark(inout l, SCOPE_FORK_END, site);
+    stop
+}
+
 fn block(inout l: L, ex: Ex) -> u32 {
     let mark = l.alias_trail.len();
     let scope = l.scope_bound.len();
-    for i in 0..ex.n {
-        let stmt_at = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
+    let mut i = 0u64;
+    while i < ex.n {
+        let stmt_at = child_position(ex, i);
         let stmt_id = l.ast.x(add(stmt_at, BLOCK_STATEMENT_VALUE_OFFSET));
-        let stmt_value = expr(inout l, stmt_id);
         let stmt_ex = l.ast.ex(stmt_id);
+        if l.scope_marks && checked_spawn(stmt_ex) {
+            let first = i;
+            i = inc(i);
+            while i < ex.n && checked_spawn(child_initializer(in l, ex, i)) {
+                i = inc(i);
+            }
+            i = lower_group(inout l, ex, first, i);
+            continue;
+        }
+        i = inc(i);
+        let stmt_value = expr(inout l, stmt_id);
         // Only an expression statement of type `Never` ends the block: a
         // `let` of a diverging value still binds it (`Lowering::expr`'s
         // `Statement::Let`), as the `guard` sugar's `let rejected: Never`.
@@ -4144,10 +4316,9 @@ fn native_tiled_row(inout l: L, ex: Ex, receiver: u64, tiled_res: TiledRes) -> u
         TiledNativeOp::NativeNew
         | TiledNativeOp::NativeWithCapacity
         | TiledNativeOp::NativeWithRegion => {
-            let name = tiled_new_adt(in l.ctx, in l.ast, ex);
-            if name == NONE32 {
+            let Option::Some(name) = tiled_new_adt(in l.ctx, in l.ast, ex) else {
                 return NONE32;
-            }
+            };
             l.ctx.world.lookup(name)
         },
         _ => {
@@ -4160,7 +4331,10 @@ fn native_tiled_row(inout l: L, ex: Ex, receiver: u64, tiled_res: TiledRes) -> u
                 l.ast.ex(l.ast.x(inc(ex.b)))
             };
             let base_ty = type_at(inout l, base.s0, base.s1);
-            tiled_seq_adt(in l.ctx, base_ty)
+            let Option::Some(adt) = tiled_seq_adt(in l.ctx, base_ty) else {
+                return NONE32;
+            };
+            adt
         },
     };
     if index == NONE32 {
@@ -5059,13 +5233,25 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
         i = 1;
     }
     for j in 0..ex.n {
-        let arg_id = l.ast.x(add(ex.b, inc(j *% 2)));
+        let id = l.ast.x(add(ex.b, inc(j *% 2)));
+        // A nursery consumes the callback once, but lends the places
+        // it writes until join. Preserve those captures as inout even
+        // though the callback parameter itself is sink. An explicit
+        // Scope::spawn_scoped still takes a by-value snapshot.
+        if i == 1
+            && l.ast.ex(id).kind == X_CLOSURE
+            && (l.ctx.names.is_instance(name, in PULSE_SPAWN)
+                || l.ctx.names.is_instance(name, in PULSE_SPAWN_LOCAL))
+        {
+            l.free_names.lent_literals.push(l.ast.ex(id).s0);
+        }
         let arg = if scalar_lent_later(inout l, ex, param_start, param_count, i, j) {
             // Read into a word here, so that no loan reaches the later argument.
-            let word = argument(inout l, arg_id, TyPass::Sink, 0, 0);
+            let word = argument(inout l, id, TyPass::Sink, 0, 0);
             Arg { pass: TyPass::In, value: word.value, root: 0, path: 0 }
         } else {
-            param_argument(inout l, arg_id, param_start, param_count, if elements { 0 } else { i })
+            let at = if elements { 0 } else { i };
+            param_argument(inout l, id, param_start, param_count, at)
         };
         args.push(arg);
         i = inc(i);
@@ -6154,16 +6340,19 @@ fn call_stream_method(
     let object = if is_stream_poll_stub(in l.ctx.names, method) {
         stream_object(in l.ctx.names, in l.ctx.types, receiver_ty)
     } else {
-        NONE32
+        Option::None
     };
     for i in 0..generic_count {
         // An erased method binds Self before the applied trait arguments.
-        let arg = if object == NONE32 {
-            l.ctx.types.arg(receiver_ty, i)
-        } else if i == 0 {
-            receiver_ty
-        } else {
-            l.ctx.types.arg(l.ctx.types.arg(object, 0), i -% 1)
+        let arg = match object {
+            Option::None => l.ctx.types.arg(receiver_ty, i),
+            Option::Some(object) => {
+                if i == 0 {
+                    receiver_ty
+                } else {
+                    l.ctx.types.arg(l.ctx.types.arg(object, 0), i -% 1)
+                }
+            },
         };
         put(inout l, w(arg), Tag::Type);
     }
@@ -6309,14 +6498,21 @@ fn free_clause(in a: Ast, inout state: FreeNames, clause_id: u64, inout r#out: C
 // bodies, captured closures and handler clauses. Keep the traversal in
 // one place so the two analyses see exactly the same children.
 pub fn expression_nodes(in a: Ast, id: u64) -> Option[ChunkSeq[u64]] {
-    let mut state = collecting_names_new();
-    let mut nodes = ChunkSeq::new[u64]();
-    free_walk(in a, inout state, id, inout nodes);
-    if state.saw_foreign {
+    let (nodes, foreign) = expression_tree(in a, id);
+    if foreign {
         Option::None
     } else {
         Option::Some(nodes)
     }
+}
+
+// A foreign expression is a leaf. A rewrite of known call sites can
+// still visit its siblings, even when capture analysis is incomplete.
+pub fn expression_tree(in a: Ast, id: u64) -> (ChunkSeq[u64], bool) {
+    let mut state = collecting_names_new();
+    let mut nodes = ChunkSeq::new[u64]();
+    free_walk(in a, inout state, id, inout nodes);
+    (nodes, state.saw_foreign)
 }
 
 fn free_walk(in a: Ast, inout state: FreeNames, id: u64, inout r#out: ChunkSeq[u64]) {
@@ -6460,6 +6656,7 @@ fn capture_params(
             let mut param = Pm {
                 name: sym,
                 pass: TyPass::Sink,
+                lent_inout: false,
                 proj_start: 0,
                 proj_count: 0,
                 ty,
@@ -6483,7 +6680,16 @@ fn capture_params(
 fn pm_at(in params: Slice[Pm], i: u64) -> Pm {
     match params.try_get(i) {
         Option::Some(param) => param,
-        Option::None => Pm { name: 0, pass: 0, proj_start: 0, proj_count: 0, ty: 0, s0: 0, s1: 0 },
+        Option::None => Pm {
+            name: 0,
+            pass: 0,
+            lent_inout: false,
+            proj_start: 0,
+            proj_count: 0,
+            ty: 0,
+            s0: 0,
+            s1: 0,
+        },
     }
 }
 
@@ -6508,6 +6714,7 @@ pub fn pattern_params(inout l: L, pattern_id: u64, ty: u32, pass: u8, inout r#ou
         r#out.push(Pm {
             name: n32(pat.a),
             pass,
+            lent_inout: false,
             proj_start: 0,
             proj_count: 0,
             ty,
@@ -6882,6 +7089,12 @@ pub fn closure_written_names(inout l: L, ex: Ex) -> ChunkSeq[u32] {
     written_roots(inout l, ex.c, true)
 }
 
+// The root names an expression under `root` writes, without the writes to
+// names bound under it.
+pub fn outer_written_names(inout l: L, root: u64) -> ChunkSeq[u32] {
+    written_roots(inout l, root, true)
+}
+
 // Every root name an expression under `root` writes, the names `root` binds
 // among them.
 pub fn all_written_names(inout l: L, root: u64) -> ChunkSeq[u32] {
@@ -6994,13 +7207,138 @@ pub fn clause_free_names(
     known
 }
 
-fn clause_params(inout l: L, clause_id: u64, inout params: ChunkSeq[Pm]) -> bool {
+// The capture parameters of handler clause `clause_id`. A capture in
+// `field_reads` passes `in`; a clause borrows every other one whose type is
+// not copy.
+fn clause_params(
+    inout l: L,
+    clause_id: u64,
+    in field_reads: ChunkSeq[u32],
+    inout params: ChunkSeq[Pm],
+) -> bool {
     let clause = l.ast.clause(clause_id);
     let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let known = clause_free_names(inout l, clause_id, inout names);
     let body_ex = l.ast.ex(clause.body);
     capture_params(in l, in names, false, body_ex.s0, body_ex.s1, inout params);
+    for i in 0..params.len() {
+        let mut param = pm_at(in params.as_slice(), i);
+        if holds_name(in field_reads, param.name) {
+            param.pass = TyPass::In;
+            let _ = params.try_set(i, param);
+        }
+    }
     known
+}
+
+fn holds_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if u32_at(in names, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn holds_expression(in ids: ChunkSeq[u64], id: u64) -> bool {
+    for i in 0..ids.len() {
+        if u64_at(in ids, i) == id {
+            return true;
+        }
+    }
+    false
+}
+
+// The bindings, as name expressions among `nodes`, that a copy field is read
+// from. A method's receiver is not one.
+fn copy_field_bases(in l: L, in nodes: ChunkSeq[u64], in bounds: Bounds) -> ChunkSeq[u64] {
+    let mut callees = ChunkSeq::new[u64]();
+    for i in 0..nodes.len() {
+        let ex = l.ast.ex(u64_at(in nodes, i));
+        if ex.kind == X_CALL {
+            callees.push(ex.a);
+        }
+    }
+    let mut bases = ChunkSeq::new[u64]();
+    for i in 0..nodes.len() {
+        let id = u64_at(in nodes, i);
+        let ex = l.ast.ex(id);
+        if ex.kind != X_FIELD || holds_expression(in callees, id) {
+            continue;
+        }
+        let ty = l.ctx.world.expr_type(ex.s0, ex.s1);
+        if ty == NONE32
+            || !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds)
+        {
+            continue;
+        }
+        let mut base = ex.a;
+        while l.ast.ex(base).kind == X_FIELD {
+            base = l.ast.ex(base).a;
+        }
+        bases.push(base);
+    }
+    bases
+}
+
+// The captures of the handler `h` that every clause uses only to read copy
+// fields. Such a clause reads them as the handler is entered with them
+// (§5.1); any other use of a binding that is not copy borrows it.
+fn field_read_captures(inout l: L, h: Hd, in bounds: Bounds) -> ChunkSeq[u32] {
+    let mut captured = ChunkSeq::new[u32]();
+    let mut used = ChunkSeq::new[u32]();
+    for c in 0..inc(h.op_count) {
+        let clause_id = add(h.return_clause, c);
+        let mut free = ChunkSeq::new[u32]();
+        if !clause_free_names(inout l, clause_id, inout free) {
+            return ChunkSeq::new[u32]();
+        }
+        captured.extend(in free.as_slice());
+        let body = l.ast.clause(clause_id).body;
+        let nodes = match expression_nodes(in l.ast, body) {
+            Option::Some(found) => found,
+            Option::None => return ChunkSeq::new[u32](),
+        };
+        let bases = copy_field_bases(in l, in nodes, in bounds);
+        // A local or a pattern of the same name is not the capture.
+        for i in 0..nodes.len() {
+            let id = u64_at(in nodes, i);
+            let ex = l.ast.ex(id);
+            if ex.kind == X_NAME
+                && !holds_expression(in bases, id)
+                && holds_name(in free, n32(ex.a))
+                && !shadowed_at(in l, in nodes, n32(ex.a), ex.s0)
+            {
+                used.push(n32(ex.a));
+            }
+        }
+        let written = written_roots(inout l, body, true);
+        for i in 0..written.len() {
+            if holds_name(in free, u32_at(in written, i)) {
+                used.push(u32_at(in written, i));
+            }
+        }
+    }
+    let mut kept = ChunkSeq::new[u32]();
+    for i in 0..captured.len() {
+        let name = u32_at(in captured, i);
+        if !holds_name(in used, name) {
+            kept.push(name);
+        }
+    }
+    kept
+}
+
+// The mode bounds of the generic parameters of the function being lowered.
+fn lowering_bounds(in l: L) -> Bounds {
+    let mut bounds = bounds_new();
+    for i in 0..l.fn_generic_count {
+        let generic = l.ast.generic(add(l.fn_generic_start, i));
+        if !generic.is_row {
+            bounds.set(generic.name, generic.bound);
+        }
+    }
+    bounds
 }
 
 fn nest_clause(
@@ -7201,7 +7539,14 @@ fn prepare_handler(inout l: L, ex: Ex) {
     }
     let ret_type = handler_return_input(inout l.ctx.types, handler_row, body_type, state_type);
     let mut ret_params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
-    let ret_known = clause_params(inout l, handler_row.return_clause, inout ret_params);
+    let bounds = lowering_bounds(in l);
+    let field_reads = field_read_captures(inout l, handler_row, in bounds);
+    let ret_known = clause_params(
+        inout l,
+        handler_row.return_clause,
+        in field_reads,
+        inout ret_params,
+    );
     let ret_clause = l.ast.clause(handler_row.return_clause);
     if ret_clause.pattern_count > 0 {
         pattern_params(
@@ -7239,7 +7584,7 @@ fn prepare_handler(inout l: L, ex: Ex) {
                 output,
             );
             let mut op_params: ChunkSeq[Pm] = ChunkSeq::new[Pm]();
-            let op_known = clause_params(inout l, clause_id, inout op_params);
+            let op_known = clause_params(inout l, clause_id, in field_reads, inout op_params);
             for i in 0..min_u64(clause.pattern_count, op_sig.param_count) {
                 let pattern_id = l.ast.x(add(clause.pattern_start, i));
                 let sig_param = l.ast.param(add(op_sig.param_start, i));
@@ -10282,6 +10627,7 @@ fn prepare_region_parameters(inout l: L) {
             l.ast.pms.push(Pm {
                 name,
                 pass: TyPass::In,
+                lent_inout: false,
                 proj_start: 0,
                 proj_count: 0,
                 ty,
@@ -10353,6 +10699,7 @@ fn capture_region_records(inout l: L, body: Ex, effects: u32) -> u64 {
         l.ast.pms.push(Pm {
             name,
             pass: TyPass::In,
+            lent_inout: false,
             proj_start: 0,
             proj_count: 0,
             ty: word,
@@ -10475,6 +10822,185 @@ fn handler_tail_move(in l: L, body: u64) -> u32 {
     }
 }
 
+// Records the places that the body of the handle at `ops_start` always
+// assigns, which hold a value again after it. A clause that can end without
+// resuming cuts the body short, so then there are none. `ops_start` counts in
+// the function's own operands, so the entry stays pending until `flush` files
+// it (`file_restores`).
+fn record_restores(inout l: L, ops_start: u64, handler_row: Hd) {
+    let mut places = ChunkSeq::new[u64]();
+    let mut bound = ChunkSeq::new[u64]();
+    assigned_places(inout l, handler_row.body, inout bound, inout places);
+    if !places.is_empty() && !clauses_always_resume(in l, handler_row) {
+        places = ChunkSeq::new[u64]();
+    }
+    l.handler_restores.push(ops_start | PENDING_RESTORE);
+    l.handler_restores.push(places.len() / RESTORE_WORDS);
+    l.handler_restores.extend(in places.as_slice());
+}
+
+// Files the pending entry of the handle whose operands were at `local` under
+// `placed`, where they are in the program. The last such entry is this
+// function's: one a skipped function left stays pending.
+fn file_restores(inout restores: ChunkSeq[u64], local: u64, placed: u64) {
+    let key = local | PENDING_RESTORE;
+    let mut found = NONE64;
+    let mut at: u64 = 0;
+    while at < restores.len() {
+        if restores.try_get(at) == Option::Some(key) {
+            found = at;
+        }
+        let count = restores.try_get(inc(at)).unwrap_or(0);
+        at = add(add(at, RESTORE_WORDS), count *% RESTORE_WORDS);
+    }
+    if found != NONE64 {
+        let _ = restores.try_set(found, placed);
+    }
+}
+
+// Whether every operation clause of `handler_row` calls its continuation on
+// every path and cannot leave by `return`, `?`, `break` or `continue`, so that
+// the handled body always completes.
+fn clauses_always_resume(in l: L, handler_row: Hd) -> bool {
+    let eff_index = l.ast.effect_index(handler_row.eff_name);
+    if eff_index == NONE64 {
+        return handler_row.op_count == 0;
+    }
+    let eff_decl = l.ast.effect_decl(eff_index);
+    for j in 0..handler_row.op_count {
+        let clause = l.ast.clause(add(inc(handler_row.return_clause), j));
+        let mut at = NONE64;
+        for k in 0..eff_decl.op_count {
+            let op = l.ast.eop(add(eff_decl.op_start, k));
+            if op.name == clause.name {
+                at = op.param_count;
+            }
+        }
+        if at == NONE64 {
+            return false;
+        }
+        // The continuation follows the operation's arguments and the state.
+        if handler_row.has_state {
+            at = inc(at);
+        }
+        if clause.pattern_count <= at {
+            return false;
+        }
+        let pat = l.ast.pt(l.ast.x(add(clause.pattern_start, at)));
+        if pat.kind != Pat::Bind
+            || !calls_on_every_path(in l, clause.body, n32(pat.a))
+            || may_leave(in l, clause.body)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether every path through `id` calls the continuation `resume`.
+fn calls_on_every_path(in l: L, id: u64, resume: u32) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    let ex = l.ast.ex(id);
+    if ex.kind == X_CALL {
+        let callee = l.ast.ex(ex.a);
+        if callee.kind == X_NAME && n32(callee.a) == resume {
+            return true;
+        }
+        for i in 0..ex.n {
+            if calls_on_every_path(in l, call_argument(in l, ex, i), resume) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if ex.kind == X_BLOCK {
+        for i in 0..ex.n {
+            let stmt_at = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
+            let value = l.ast.x(add(stmt_at, BLOCK_STATEMENT_VALUE_OFFSET));
+            if calls_on_every_path(in l, value, resume) {
+                return true;
+            }
+        }
+        return calls_on_every_path(in l, ex.b, resume);
+    }
+    if ex.kind == X_BINARY {
+        return calls_on_every_path(in l, ex.b, resume);
+    }
+    if ex.kind == X_IF {
+        return calls_on_every_path(in l, ex.a, resume)
+            || (calls_on_every_path(in l, ex.b, resume) && calls_on_every_path(in l, ex.c, resume));
+    }
+    if ex.kind == X_MATCH {
+        for arm in 0..ex.n {
+            if !calls_on_every_path(in l, l.ast.match_body(ex, arm), resume) {
+                return false;
+            }
+        }
+        return ex.n != 0;
+    }
+    false
+}
+
+// Whether `id` holds an expression that can leave it early.
+fn may_leave(in l: L, id: u64) -> bool {
+    let outer = l.ast.ex(id);
+    for i in 0..l.ast.exs.len() {
+        let ex = l.ast.ex(i);
+        if (ex.kind == X_RETURN || ex.kind == X_TRY || ex.kind == X_BREAK || ex.kind == X_CONTINUE)
+            && ex.s0 >= outer.s0
+            && ex.s1 <= outer.s1
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The places `id` assigns whenever it runs: itself an assignment, or the
+// statements and value of a block. `bound` holds the patterns of the `let`s
+// passed, whose names are not the enclosing function's.
+fn assigned_places(inout l: L, id: u64, inout bound: ChunkSeq[u64], inout places: ChunkSeq[u64]) {
+    let ex = l.ast.ex(id);
+    if ex.kind == X_BLOCK {
+        for i in 0..ex.n {
+            let stmt_at = add(ex.a, i *% BLOCK_STATEMENT_WORDS);
+            let value = l.ast.x(add(stmt_at, BLOCK_STATEMENT_VALUE_OFFSET));
+            assigned_places(inout l, value, inout bound, inout places);
+            if l.ast.x(stmt_at) == BLOCK_LET {
+                bound.push(l.ast.x(add(stmt_at, BLOCK_STATEMENT_PATTERN_OFFSET)));
+            }
+        }
+        if ex.b != NONE64 {
+            assigned_places(inout l, ex.b, inout bound, inout places);
+        }
+        return;
+    }
+    if ex.kind != X_ASSIGN || ex.a != w(l.assign_sym) {
+        return;
+    }
+    let mut at = l.ast.ex(ex.b);
+    while at.kind == X_FIELD {
+        at = l.ast.ex(at.a);
+    }
+    if at.kind != X_NAME {
+        return;
+    }
+    for i in 0..bound.len() {
+        if pattern_binds(in l, bound.try_get(i).unwrap_or(0), n32(at.a)) {
+            return;
+        }
+    }
+    let mut syms: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
+    let root = place(inout l, ex.b, inout syms, false);
+    if root != NONE32 {
+        places.push(w(root));
+        places.push(l.program.add_path(in syms));
+    }
+    return_vector[u32](inout l.ctx.types.work.ids, sink syms);
+}
+
 fn handler(inout l: L, ex: Ex) -> u32 {
     prepare_handler(inout l, ex);
     let handler_row = l.ast.handler(ex.a);
@@ -10524,6 +11050,7 @@ fn handler(inout l: L, ex: Ex) -> u32 {
         // Path zero is the whole binding.
         put(inout l, 0, Tag::Path);
     }
+    record_restores(inout l, ops_start, handler_row);
     // A handler a rewrite synthesizes can have a span the checker gave no
     // type: it takes the type its row names.
     let named = hd_out_ty(handler_row);
@@ -10629,8 +11156,15 @@ pub fn lower_fn(inout l: L, func_index: u64) {
         }
     }
     l.tail = Tail { name: NONE32, header: 0 };
-    if !l.keep_self_calls && loops_on_self(in l, func.name) {
-        open_tail_loop(inout l, func.name, l.ast.ex(func.body));
+    if !l.keep_self_calls {
+        let name = if loops_on_self(in l, func.name) {
+            func.name
+        } else {
+            scope_tail(in l, func_index, func)
+        };
+        if name != NONE32 {
+            open_tail_loop(inout l, name, l.ast.ex(func.body));
+        }
     }
     let value = expr(inout l, func.body);
     if l.ctx.names.has_prefix(func.name, in HANDLER_GRAPHS.as_bytes()) {
@@ -10712,6 +11246,140 @@ fn occurs(in text: Slice[u8], in part: Slice[u8]) -> bool {
     false
 }
 
+// The native handler expands helpers with a Scope request into the
+// installation. A tail call back to the helper can reuse its frame.
+// Only cross expression statements and branches. A pattern, a handler
+// or a closure can introduce bindings or cleanup that a jump would skip.
+fn scope_tail_site(in l: L, id: u64, site: u64, last: bool) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    if id == site {
+        return last;
+    }
+    let node = l.ast.ex(id);
+    if node.kind == X_RETURN {
+        return scope_tail_site(in l, node.a, site, true);
+    }
+    if node.kind == X_IF {
+        return scope_tail_site(in l, node.b, site, last)
+            || scope_tail_site(in l, node.c, site, last);
+    }
+    if node.kind == X_BLOCK {
+        for i in 0..node.n {
+            let item = child_position(node, i);
+            if l.ast.x(item) != BLOCK_EXPRESSION {
+                return false;
+            }
+            let value = l.ast.x(add(item, BLOCK_STATEMENT_VALUE_OFFSET));
+            if scope_tail_site(in l, value, site, false) {
+                return true;
+            }
+        }
+        return scope_tail_site(in l, node.b, site, last);
+    }
+    false
+}
+
+// An intervening helper may only forward its parameters, in order, to
+// the next one. Its body must have no local handlers or other work.
+fn scope_cycle(in l: L, f: FnR, name: u32) -> bool {
+    let mut target = name;
+    for _ in 0..MAX_SCALAR_HELPER_DEPTH {
+        if target == f.name {
+            return true;
+        }
+        let index = l.ast.fn_index(target);
+        if index >= l.native_effect_row_limit {
+            return false;
+        }
+        let g = l.ast.function(index);
+        if !g.has_body
+            || g.constant
+            || g.generic_count != 0
+            || g.ext_count != 0
+            || g.param_count != f.param_count
+            || g.result != f.result
+            || g.body == NONE64
+        {
+            return false;
+        }
+        for i in 0..g.param_count {
+            let param = l.ast.param(add(g.param_start, i));
+            let original = l.ast.param(add(f.param_start, i));
+            if param.pass != original.pass || param.ty != original.ty || param.proj_count != 0 {
+                return false;
+            }
+        }
+        let body = l.ast.ex(g.body);
+        if body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
+            return false;
+        }
+        let Option::Some(next) = unchanged_recursive_target(in l, g, body.b) else {
+            return false;
+        };
+        target = next;
+    }
+    false
+}
+
+// tail_call updates scalar parameters in parallel. Prove that every
+// call to the selected name is a tail call before opening its loop.
+fn scope_tail(in l: L, index: u64, f: FnR) -> u32 {
+    if !l.scope_marks
+        || index >= l.native_effect_row_limit
+        || f.generic_count != 0
+        || f.ext_count != 0
+        || f.constant
+    {
+        return NONE32;
+    }
+    let row = l.ctx.types.row(f.effects);
+    let mut scoped = false;
+    for i in 0..w(row.n) {
+        let effect = l.ctx.types.effect_at(add(w(row.a), i));
+        if effect.label == 0 && l.ctx.names.spells(effect.name, in PULSE_SCHEDULER.as_bytes()) {
+            scoped = true;
+        }
+    }
+    if !scoped || row.tail != 0 {
+        return NONE32;
+    }
+    for i in 0..f.param_count {
+        let param = l.ast.param(add(f.param_start, i));
+        let ty = l.ctx.types.node(param.ty);
+        if (param.pass != TyPass::In && param.pass != TyPass::Sink)
+            || param.proj_count != 0
+            || ty.kind != TyKind::Named
+            || (!l.ctx.world.k.is_integer(ty.name) && ty.name != l.ctx.world.k.bool_)
+        {
+            return NONE32;
+        }
+    }
+    let Option::Some(nodes) = expression_nodes(in l.ast, f.body) else {
+        return NONE32;
+    };
+    let mut entry = NONE32;
+    for site in nodes {
+        let call = l.ast.ex(site);
+        if call.kind != X_CALL || call.n != f.param_count {
+            continue;
+        }
+        let callee = l.ast.ex(call.a);
+        if callee.kind != X_NAME || !scope_cycle(in l, f, n32(callee.a)) {
+            continue;
+        }
+        if (entry != NONE32 && entry != n32(callee.a))
+            || !scalar_call_shape(in l, call, f.param_count)
+            || !scope_tail_site(in l, f.body, site, true)
+        {
+            return NONE32;
+        }
+        entry = n32(callee.a);
+    }
+    entry
+}
+
 // Starts the loop the self calls of `name` jump to, around its body `at`.
 fn open_tail_loop(inout l: L, name: u32, at: Ex) {
     let header = new_block(inout l);
@@ -10723,7 +11391,7 @@ fn open_tail_loop(inout l: L, name: u32, at: Ex) {
     l.tail = Tail { name, header };
 }
 
-// A self call of a force: writes the arguments to the parameters and jumps
+// A tail call writes the arguments to the parameters and jumps
 // back to the start of the body.
 fn tail_call(inout l: L, ex: Ex) -> u32 {
     let mut values: ChunkSeq[u32] = take_vector[u32](inout l.ctx.types.work.ids);
@@ -10751,6 +11419,7 @@ fn dummy_low() -> L {
     let program = program_new();
     L {
         keep_self_calls: false,
+        handler_restores: ChunkSeq::new[u64](),
         tail: Tail { name: NONE32, header: 0 },
         verification_matches: false,
         verification_regions: false,
@@ -10922,6 +11591,7 @@ fn rebuild_low(
         fn_generic_count,
         lowered,
         skipped,
+        handler_restores,
     } = l;
     let Ctx { names, types, world, tmap, nmap } = ctx;
     let saved = stage2_heap_swap(low_perm);
@@ -10934,6 +11604,9 @@ fn rebuild_low(
     };
     let new_ast = ast.clone_tail_in_heap(n_ast_fns, n_ast_params);
     let new_program = program.clone_tail_in_heap(n_fns, n_blocks, n_insts, n_paths, n_pool);
+    // The IR check reads these once every batch is lowered.
+    let mut new_restores = ChunkSeq::new[u64]();
+    new_restores.extend(in handler_restores.as_slice());
     let next_perm = stage2_heap_swap(saved);
     if next_perm < low_perm_end {
         stage2_heap_reset(heap_mark);
@@ -11015,6 +11688,7 @@ fn rebuild_low(
         fn_generic_count,
         lowered,
         skipped,
+        handler_restores: new_restores,
     };
     (r#out, next_perm)
 }
@@ -11027,6 +11701,11 @@ const LOWER_NODES_HEADROOM: u64 = 32768;
 const LOWER_TYPE_ITEMS_HEADROOM: u64 = 32768;
 const LOWER_ROWS_HEADROOM: u64 = 16384;
 const LOWER_EFFS_HEADROOM: u64 = 8192;
+
+// The mark of a `handler_restores` entry `flush` has not filed, and the words
+// of an entry's head and of each of its places.
+const PENDING_RESTORE: u64 = 9223372036854775808;
+const RESTORE_WORDS: u64 = 2;
 
 // The region `lower_all` keeps the lowered tables in: each batch's rebuild
 // (`rebuild_low`) copies the batch's new rows there and frees the rest.
@@ -11729,6 +12408,9 @@ fn flush(inout l: L, func: FnR) {
             let inst = inst_at(in l, i);
             let ops_start = l.program.ops.len();
             let limit = inst.a +% inst.n;
+            if inst.op == Op::Handle {
+                file_restores(inout l.handler_restores, inst.a, ops_start);
+            }
             l.program.ops.extend(in l.operands[inst.a..limit]);
             l.program.tags.extend(in l.operand_tags[inst.a..limit]);
             let has_token = inst.action || inst.read;

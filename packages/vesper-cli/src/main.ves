@@ -52,8 +52,9 @@ use @vesper/lsp-server::{lsp_declined, serve_stdio_native};
 use @vesper/sim-driver::sim_command;
 use self::build::{is_front_build, refused_output, run_build};
 use self::ebpf::run_ebpf;
-use self::front::{CHECK, check_package_with_stage2, front_command};
+use self::front::{CHECK, check_package_with_typer, front_command};
 use self::integration::integration;
+use self::lint_coach::{coach_command, wants_coach};
 use self::lint_target::{LintGate, lint_target_gate};
 use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
 use self::schema_build::{generated_lint_overlays, generated_test_options};
@@ -542,6 +543,10 @@ fn route() -> u64
     }
     if eq(in name, in LINT) {
         @vesper-std/process::block_command_sigpipe();
+        let args = command_args();
+        if wants_coach(in args) {
+            return coach_command(in args);
+        }
         let types_unchecked = match lint_target_gate(in command_args()) {
             LintGate::LintRefused(code) => return code,
             LintGate::LintChecked => false,
@@ -583,21 +588,29 @@ fn route() -> u64
 fn has_schema_steps(in found: BuildCheck) -> bool {
     match found {
         BuildCheck::BuildWithSchema => true,
-        BuildCheck::BuildProceeds | BuildCheck::BuildFails(_) | BuildCheck::BuildNeedsStage2(_) =>
-            false,
+        BuildCheck::BuildProceeds
+        | BuildCheck::BuildFails(_)
+        | BuildCheck::BuildNeedsTyper(_, _, _, _, _) => false,
     }
 }
 
 // The exit status when the check before a command on a package (`found`)
-// refuses it, running the Stage 2 front where the check asks for it; None when
+// refuses it, running the Stage 2 typer where the check asks for it; None when
 // the command goes on.
 fn refused_package(in args: Args, sink found: BuildCheck) -> Option[u64] eff [Ffi[StdFs]] {
     match found {
         // Schema steps run as part of the build, not in this check.
         BuildCheck::BuildProceeds | BuildCheck::BuildWithSchema => Option::None,
         BuildCheck::BuildFails(code) => Option::Some(wrapping_u64(code)),
-        BuildCheck::BuildNeedsStage2(why) =>
-            match check_package_with_stage2(in args, in why.as_slice())
+        BuildCheck::BuildNeedsTyper(why, libraries, may_go_unchecked, accepts, warns) =>
+            match check_package_with_typer(
+                in args,
+                in why.as_slice(),
+                libraries,
+                may_go_unchecked,
+                accepts,
+                warns,
+            )
         {
             Option::Some(code) => Option::Some(wrapping_u64(code)),
             Option::None => Option::None,

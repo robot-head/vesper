@@ -1,0 +1,117 @@
+"""Check the native queue projection used by QueueCorrespondence.
+
+Extract the three mutable fields of NativeRuntime together. Preserve the
+completion and event layouts, copy loop, enqueue and pop unchanged. Project
+only the walk over the pending suffix from runtime_cancel, which also calls
+the foreign driver. Keep the surrounding retry and dispatch checks explicit.
+"""
+
+BATCH_INPUT = ".aspect/lib/ready-batches.axl"
+
+# The structured loops each have entry, test, body, exit and increment
+# blocks. Additional blocks handle matches and early error returns.
+_CANCEL = "cancel_ready"
+_COMPACT = "compact"
+_ENQUEUE = "enqueue"
+_READ = "read_payload"
+_BATCH_LOOPS = [_CANCEL, _COMPACT, _ENQUEUE, _READ]
+BATCH_TOTALITY = [name + ": fuel" for name in _BATCH_LOOPS]
+_ITEM_BLOCKS = range(8)
+# Blocks 4 and 17 are unreachable after the two early returns.
+_PAYLOAD_BLOCKS = [i for i in range(22) if i not in [4, 17]]
+# The two early returns in compact skip blocks 4 and 11.
+_COMPACT_BLOCKS = [i for i in range(32) if i not in [4, 11]]
+BATCH_PARTIALS = _BATCH_LOOPS + [
+    "$block_" + name + "_" + str(i)
+    for name, blocks in [
+        (_CANCEL, _ITEM_BLOCKS), (_COMPACT, _COMPACT_BLOCKS),
+        (_ENQUEUE, _ITEM_BLOCKS), (_READ, _PAYLOAD_BLOCKS),
+    ]
+    for i in blocks
+]
+
+def _function(text, head):
+    pieces = text.split("\n" + head)
+    if len(pieces) != 2:
+        fail("Expected exactly one native function " + head)
+    body, close, _ = pieces[1].partition("\n}\n")
+    if not close:
+        fail("Unterminated native function " + head)
+    return head + body + "\n}"
+
+def _check_path(text, paths):
+    # A guard belongs to the same branch as the effect it protects.
+    words = " ".join(text.split())
+    for path in paths:
+        if words.count(path) != 1:
+            fail("Changed Pulse dispatch at " + path)
+
+def _cancel_projection(runtime):
+    body = _function(runtime, "pub fn runtime_cancel[")
+    start = "    for i in rt.ready_head..rt.ready.len() {"
+    stop = "    let errno = driver.cancel_all();"
+    before, loop, rest = body.partition(start)
+    walk, call, after = rest.partition(stop)
+    if not loop or not call or not before.endswith("if rt.driver_cancelled {\n        return 0;\n    }\n"):
+        fail("Changed Pulse cancellation walk")
+    if not walk.endswith("    }\n") or after.strip() != "if errno == 0 {\n        rt.driver_cancelled = true;\n    }\n    errno\n}":
+        fail("Changed Pulse cancellation acknowledgement")
+    return "fn " + _CANCEL + "(inout rt.{ready, ready_head}: NativeRuntime) {\n" + loop + walk + "}"
+
+def _dispatch(runtime):
+    _check_path(_function(runtime, "pub fn runtime_tick["), [
+        "if !rt.driver_cancelled && rt.cancelled { let errno = runtime_cancel(inout rt, inout driver); " +
+        "if errno != 0 { return Result::Err(errno); } } " +
+        "compact(inout rt.ready, inout rt.ready_head, inout rt.inbox);",
+        "let errno = driver.poll(block, inout done); claim_reads(inout rt, inout done); " +
+        "enqueue(inout rt, in done); let mut ran = false; " +
+        "if errno == 0 { match pop_ready(inout rt) { Option::Some(event) => { " +
+        "if admit(inout rt, event) { resume_task(inout rt, inout driver, event);",
+    ])
+    _check_path(_function(runtime, "fn resume_task["), [
+        "let task = event.task;",
+        "let kind = if cancel { fiber_cancel(inout rt.fibers, fiber) }",
+        "} else { deliver_read(inout rt, task, event) }; step(inout rt, inout driver, task, kind);",
+    ])
+    _check_path(_function(runtime, "fn deliver_read("), [
+        "let bytes = match read_payload(in rt.inbox.as_slice(), event, want, owner.read_offset) { " +
+        "Result::Ok(data) => data, Result::Err(code) => return fiber_resume(inout rt.fibers, fiber, " +
+        "RESUME_ERROR, code, owner.park_depth), }; let count = bytes.len();",
+        "if count > 0 && fiber_data_write(in rt.fibers, fiber, dest, in bytes.as_slice()) != 0 { " +
+        "return fiber_resume(inout rt.fibers, fiber, RESUME_ERROR, EFAULT, owner.park_depth); }",
+    ])
+
+def ready_batches(runtime, piece):
+    _dispatch(runtime)
+    constants = [piece(runtime, head) for head in [
+        "pub const EIO:", "const EVENT_IO:", "const COMPACT_AFTER:", "const INVALID_READ_START:",
+    ]]
+    layouts = [piece(runtime, head) for head in [
+        "pub copy struct Completion {", "pub struct Completions {", "copy struct Event {",
+    ]]
+    state = piece(runtime, "pub struct NativeRuntime {")
+    fields = [piece(state, "    " + field + ":") for field in ["ready", "ready_head", "inbox"]]
+    projection = "struct NativeRuntime {\n" + "\n".join(fields) + "\n}"
+    operations = [_function(runtime, "fn " + name + "(") for name in [
+        "queued_completion", _READ, "ready_is_empty", "pop_ready", _COMPACT, _ENQUEUE,
+    ]]
+    return "\n\n".join(["\n".join(constants)] + layouts + [projection] + operations + [_cancel_projection(runtime)]) + "\n"
+
+def test_ready_batches(runtime, piece):
+    source = ready_batches(runtime, piece)
+    for original, changed in [
+        ("if !rt.driver_cancelled && rt.cancelled", "if rt.cancelled"),
+        ("compact(inout rt.ready, inout rt.ready_head, inout rt.inbox);", ""),
+        ("if errno == 0 {\n            match pop_ready", "if errno != 0 {\n            match pop_ready"),
+        ("for i in rt.ready_head..", "for i in 0.."),
+        ("rt.driver_cancelled = true;", "rt.driver_cancelled = false;"),
+        ("deliver_read(inout rt, task, event)", "fault(inout rt, task, reason)"),
+        ("event, want, owner.read_offset", "event, want, 0"),
+        ("in bytes.as_slice()) != 0", "in bytes.as_slice()) == 0"),
+    ]:
+        error, _ = catch(ready_batches, runtime.replace(original, changed), piece)
+        if error == None:
+            fail("Accepted changed runtime dispatch at " + original)
+    for fragment in ["item.len > size -% item.start", "wrapped.cancelled = true;", "offset +% count < offset"]:
+        if fragment not in source:
+            fail("The projection lost " + fragment)

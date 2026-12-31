@@ -103,41 +103,25 @@ impl [T: mod copy + portable + uncontended] Ring[T] {
 
     // Append the elements from `start` on to `dst`, in order.
     fn copy_into(in self, start: u64, inout dst: ChunkSeq[T]) {
-        let mut i = start;
-        loop {
-            if i >= self.len {
-                break;
-            }
-            match self.data.try_get(ring_slot(self.head, i)) {
-                Option::Some(v) => {
-                    dst.push(v);
-                }
-                Option::None => {}
-            }
-            i = i +% 1;
-        }
+        ring_run(in self, start, self.len, inout dst);
     }
 
     // Keep the first `at` elements and return the rest.
     fn split_off(inout self, at: u64) -> Ring[T] {
-        let mut rest = ring_new[T]();
-        let mut i = at;
-        loop {
-            if i >= self.len {
-                break;
-            }
-            match self.get(i) {
-                Option::Some(v) => {
-                    rest.push_back(v);
-                }
-                Option::None => {}
-            }
-            i = i +% 1;
+        if at >= self.len {
+            return ring_new[T]();
         }
-        if at < self.len {
-            self.len = at;
+        let mut data = ChunkSeq::with_capacity[T](LEAF_CHUNK_CAP);
+        self.copy_into(at, inout data);
+        let len = data.len();
+        match data.try_get(0) {
+            Option::Some(fill) => {
+                data.resize(LEAF_CHUNK_CAP, fill);
+                self.len = at;
+                Ring { data, head: 0, len }
+            },
+            Option::None => ring_new[T](),
         }
-        rest
     }
 
     fn duplicate(in self) -> Ring[T] {
@@ -153,21 +137,24 @@ fn ring_from[T: mod copy + portable + uncontended](
     start: u64,
     end: u64,
 ) -> Ring[T] {
-    let mut ring = ring_new[T]();
-    let mut i = start;
-    loop {
-        if i >= end {
-            break;
-        }
-        match values.try_get(i) {
-            Option::Some(v) => {
-                ring.push_back(v);
-            }
-            Option::None => {}
-        }
-        i = i +% 1;
+    let stop = if end < values.len() {
+        end
+    } else {
+        values.len()
+    };
+    if start >= stop {
+        return ring_new[T]();
     }
-    ring
+    match values.try_get(start) {
+        Option::Some(fill) => {
+            let len = stop -% start;
+            let mut data = ChunkSeq::with_capacity[T](LEAF_CHUNK_CAP);
+            data.extend(in values[start..stop]);
+            data.resize(LEAF_CHUNK_CAP, fill);
+            Ring { data, head: 0, len }
+        },
+        Option::None => ring_new[T](),
+    }
 }
 
 // An item of the middle sequence: elements at the first level, and above it
@@ -395,7 +382,8 @@ fn list_set[T: mod copy + portable + uncontended](
     v: T,
 ) -> ChunkSeq[Shared[Chunk[T]]] {
     let place = list_locate(in list, i);
-    let mut dst = list_range(in list, 0, place.index);
+    let mut dst = ChunkSeq::with_capacity[Shared[Chunk[T]]](list.len());
+    list_copy(in list, 0, place.index, inout dst);
     match list.try_get(place.index) {
         Option::Some(c) => {
             dst.push(chunk_set(in c, i -% place.before, v));
@@ -707,19 +695,23 @@ fn mid_set[T: mod copy + portable + uncontended](
         Shared(level) => match level {
             Mid::SekEmpty => mid_empty[T](),
             Mid::SekDeep(front, inner, back, weight) => {
-                let mut new_front = list_range(in front, 0, front.len());
-                let mut new_back = list_range(in back, 0, back.len());
-                let mut new_inner = inner.clone();
                 let front_weight = list_weight(in front);
                 let inner_weight = mid_weight(in inner);
-                if i < front_weight {
-                    new_front = list_set(in front, i, v);
-                } else if i < (front_weight +% inner_weight) {
-                    new_inner = mid_set(in inner, i -% front_weight, v);
+                let new_front = if i < front_weight {
+                    list_set(in front, i, v)
                 } else {
-                    let past = ((i -% front_weight)) -% inner_weight;
-                    new_back = list_set(in back, past, v);
-                }
+                    list_range(in front, 0, front.len())
+                };
+                let new_inner = if i >= front_weight && i < (front_weight +% inner_weight) {
+                    mid_set(in inner, i -% front_weight, v)
+                } else {
+                    inner.clone()
+                };
+                let new_back = if i >= (front_weight +% inner_weight) {
+                    list_set(in back, (i -% front_weight) -% inner_weight, v)
+                } else {
+                    list_range(in back, 0, back.len())
+                };
                 Shared::new(sink Mid::SekDeep(new_front, new_inner, new_back, weight))
             }
         },
@@ -969,18 +961,17 @@ fn ring_run[T: mod copy + portable + uncontended](
     hi: u64,
     inout dst: ChunkSeq[T],
 ) {
-    let mut i = lo;
-    loop {
-        if i >= hi || i >= ring.len {
-            break;
-        }
-        match ring.get(i) {
-            Option::Some(v) => {
-                dst.push(v);
-            }
-            Option::None => {}
-        }
-        i = i +% 1;
+    let stop = if hi < ring.len { hi } else { ring.len };
+    if lo >= stop {
+        return;
+    }
+    let start = ring_slot(ring.head, lo);
+    let count = stop -% lo;
+    let tail = LEAF_CHUNK_CAP -% start;
+    let first = if count < tail { count } else { tail };
+    dst.extend(in ring.data[start..start +% first]);
+    if first < count {
+        dst.extend(in ring.data[0..count -% first]);
     }
 }
 
@@ -1065,22 +1056,15 @@ fn mid_run[T: mod copy + portable + uncontended](
             match chunk {
                 Shared(v) => match v {
                     Chunk::SekLeaf(values) => {
-                        let mut i = lo;
-                        let mut k = offset;
-                        loop {
-                            if i >= hi {
-                                break;
-                            }
-                            match values.try_get(k) {
-                                Option::Some(x) => {
-                                    dst.push(x);
-                                }
-                                Option::None => {
-                                    break;
-                                }
-                            }
-                            i = i +% 1;
-                            k = k +% 1;
+                        if lo < hi && offset < values.len() {
+                            let available = values.len() -% offset;
+                            let wanted = hi -% lo;
+                            let count = if wanted < available {
+                                wanted
+                            } else {
+                                available
+                            };
+                            dst.extend(in values[offset..offset +% count]);
                         }
                     }
                     Chunk::SekNode(_, _) => {}
@@ -1591,20 +1575,9 @@ impl [T: mod copy + portable + uncontended] SeqSnap[T] {
         match self.parts {
             Shared(parts) => match parts {
                 Frozen::SekShort(values) => {
-                    let mut i = lo;
-                    loop {
-                        if i >= hi {
-                            break;
-                        }
-                        match values.try_get(i) {
-                            Option::Some(v) => {
-                                dst.push(v);
-                            }
-                            Option::None => {
-                                break;
-                            }
-                        }
-                        i = i +% 1;
+                    let stop = if hi < values.len() { hi } else { values.len() };
+                    if lo < stop {
+                        dst.extend(in values[lo..stop]);
                     }
                 }
                 Frozen::SekLong(front, ifront, middle, iback, back) => {

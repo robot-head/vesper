@@ -1,5 +1,6 @@
 pub const DEFAULT_WGL_STEP_BUDGET: u64 = 250000;
 pub const MAX_WGL_INLINE_OPS: u64 = 128;
+const INFINITE_END: u64 = 18446744073709551615;
 
 pub copy enum Completion[R] {
     Ok(u64, R),
@@ -19,6 +20,7 @@ pub copy enum LinearVerdict {
     UnknownBudget,
     TooManyOperations,
     InvalidInterval(u64),
+    InvalidOperation(u64),
 }
 
 // A completed response at t precedes invocations after t. Tied timestamps
@@ -120,7 +122,7 @@ fn bit(index: u64) -> u128 {
 // The least end of an operation that is not in `done`: nothing invoked after
 // it can come next.
 fn earliest_end[O: mod copy, R: mod copy](in ops: Slice[Operation[O, R]], done: u128) -> u64 {
-    let mut earliest: u64 = 18446744073709551615;
+    let mut earliest = INFINITE_END;
     let mut index: u64 = 0;
     for operation in ops {
         if (done & bit(index)) == 0 {
@@ -218,6 +220,30 @@ fn failed_add[S: mod copy + Eq](inout failed: Failed[S], mask: u128, state: S) {
 }
 
 test {
+    fn test_backtrack_to_the_other_concurrent_write() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops.push(Operation { invoke_ns: 0, op: 5, completion: Completion::Ok(2, 0) });
+        ops.push(Operation { invoke_ns: 1, op: 6, completion: Completion::Ok(3, 0) });
+        ops.push(Operation { invoke_ns: 4, op: 0, completion: Completion::Ok(5, 5) });
+        let apply = |state: u64, op: u64| -> (u64, u64) {
+            if op == 0 { (state, state) } else { (op, 0) }
+        };
+        check(in ops.as_slice(), 0, apply, 100) == LinearVerdict::Linearizable
+    }
+
+    fn test_required_bit_in_upper_word_is_checked() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops.resize(
+            MAX_WGL_INLINE_OPS -% 1,
+            Operation { invoke_ns: 0, op: 0, completion: Completion::Rejected(1) },
+        );
+        ops.push(Operation { invoke_ns: 2, op: 0, completion: Completion::Ok(3, 5) });
+        let read = |state: u64, ignored: u64| -> (u64, u64) {
+            (state, state)
+        };
+        check(in ops.as_slice(), 0, read, 10) == LinearVerdict::NotLinearizable(0)
+    }
+
     fn test_open_write_can_explain_a_read() -> bool {
         let mut ops = ChunkSeq::new[Operation[u64, u64]]();
         ops.push(Operation { invoke_ns: 0, op: 5, completion: Completion::Open });

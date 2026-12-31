@@ -1,0 +1,1245 @@
+use @vesper-std/pulse::{
+    Async,
+    Cancel,
+    Clock,
+    IoError,
+    PinnedBuf,
+    Pulse,
+    ReadTicket,
+    Scope,
+    Storage,
+    submit_read,
+};
+use self::children::{nested_queue, queued_children, ready_child, record_children};
+
+const JOIN: u64 = 1;
+const HANDOFF: u64 = 2;
+const ABORT: u64 = 3;
+const DEADLINE: u64 = 4;
+const FIRST_SUCCESS: u64 = 5;
+const PAIR: u64 = 6;
+const READS: u64 = 7;
+const DISJOINT: u64 = 8;
+const CONCURRENT: u64 = 9;
+const SIBLINGS: u64 = 10;
+const PINNED: u64 = 11;
+const NESTED: u64 = 12;
+const INSTALLED_SCOPE: u64 = 13;
+const INTERRUPTED: u64 = 14;
+const STOPPED_LOSER: u64 = 15;
+const ELAPSED: u64 = 16;
+const PAYLOAD: u64 = 17;
+const REUSE: u64 = 18;
+const LOCAL_FIRST: u64 = 19;
+const ELEMENTS: u64 = 20;
+const RENDEZVOUS: u64 = 21;
+const NURSERY: u64 = 22;
+const PARENT_WAKEUP: u64 = 23;
+const DELIVERY: u64 = 24;
+const WORK_CLAIM: u64 = 25;
+const CANCEL_SLOT: u64 = 26;
+const DEEP_ARM: u64 = 27;
+const NESTED_WORKERS: u64 = 28;
+const REPEATED_ARMS: u64 = 29;
+const BYTE_LOANS: u64 = 30;
+const PROJECTED: u64 = 31;
+const MIXED_SCOPE: u64 = 32;
+const QUEUED_CHILDREN: u64 = 33;
+const RECORD_CHILDREN: u64 = 34;
+const NESTED_QUEUE: u64 = 35;
+const TIMED_RACE: u64 = 36;
+const BOUND_TASK: u64 = 37;
+const NESTED_DEADLINES: u64 = 38;
+const SIBLING_COUNT: u64 = 4;
+const NESTED_COUNT: u64 = 8;
+const STACK_DEPTH: u64 = 15_000;
+const STACK_FACTOR: u64 = 31;
+const REPETITIONS: u64 = 24;
+const SPIN_LIMIT: u64 = 2_000_000_000;
+const RING: u32 = 3;
+const FILE: u64 = 9;
+const REFUSED: u64 = 100;
+const READ_VALUE: u8 = 42;
+const FILL: u8 = 7;
+const DAY_NS: u64 = 86_400_000_000_000;
+
+fn joins() -> bool {
+    let (left, right) = Pulse::scope(|inout s| {
+        let a = s.spawn(|| 34u64);
+        let b = s.spawn_local(|| 8u64);
+        (a.join(), b.join())
+    });
+    left +% right == 42
+}
+
+copy struct Broker {
+    index: u64,
+    replica: u64,
+}
+
+fn commit(inout field: u64, value: u64) -> u64 {
+    field = value;
+    value
+}
+
+fn update(inout broker.{index, replica}: Broker) -> u64 {
+    Pulse::scope(|inout s| {
+        let wal = s.spawn(|| commit(inout broker.index, 35u64));
+        let net = s.spawn(|| commit(inout broker.replica, 7u64));
+        wal.join() +% net.join()
+    })
+}
+
+fn disjoint() -> bool {
+    let mut broker = Broker { index: 0, replica: 0 };
+    let total = update(inout broker);
+    total == 42 && broker.index == 35 && broker.replica == 7
+}
+
+fn set_index(inout broker.{index}: Broker, value: u64) -> u64 {
+    commit(inout broker.index, value)
+}
+
+fn set_replica(inout broker.{replica}: Broker, value: u64) -> u64 {
+    commit(inout broker.replica, value)
+}
+
+// The two signatures borrow different leaves even though both calls
+// spell the same root. Moving a handle preserves its loan. Joining it
+// allows reuse of that leaf before the other handle is joined.
+fn reuse() -> bool {
+    let mut broker = Broker { index: 0, replica: 0 };
+    let ok = Pulse::scope(|inout s| {
+        let first = s.spawn_local(|| set_index(inout broker, 7));
+        let moved = first;
+        let other = s.spawn(|| set_replica(inout broker, 2));
+        let initial = moved.join();
+        let last = s.spawn(|| set_index(inout broker, 40));
+        let final_value = last.join();
+        let replica = other.join();
+        initial == 7 && final_value +% replica == 42
+    });
+    ok && broker.index == 40 && broker.replica == 2
+}
+
+// A shared read of the descriptor and access to a different element
+// are both permitted while a child holds a write loan.
+fn fill(inout slots: Slice[u64]) -> bool {
+    Pulse::scope(|inout s| {
+        let left = s.spawn(|| slots.try_set(0, 35));
+        let right = s.spawn_local(|| slots.try_set(1, 7));
+        let count = slots.len();
+        let first = left.join();
+        let result = slots.try_get(0).unwrap_or(0);
+        let second = right.join();
+        first && second && count == 2 && result +% slots.try_get(1).unwrap_or(0) == 42
+    })
+}
+
+fn elements() -> bool {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(0);
+    values.push(0);
+    let ok = fill(inout values.as_slice_mut());
+    ok && values.try_get(0).unwrap_or(0) == 35 && values.try_get(1).unwrap_or(0) == 7
+}
+
+// A vector-sized read of the prefix would reach the byte that the
+// local child owns. Use both a sub-vector prefix and a vector plus tail.
+fn byte_read(in data: Slice[u8], in expected: Slice[u8]) -> bool {
+    data.eq(in expected)
+        && data.cmp(in expected) == 0
+        && data.find_byte(b'!') == Option::None
+        && data.find_either(b'x', b'y') == Option::None
+}
+
+fn adjacent(inout data: Slice[u8]) -> bool {
+    Pulse::scope(|inout s| {
+        let left = s.spawn(|| byte_read(in data[0..3], in "abc".as_bytes()));
+        let right = s.spawn_local(|| data.try_set(3, b'!'));
+        let prefix = left.join();
+        let changed = right.join();
+        prefix && changed && data.try_get(3) == Option::Some(b'!')
+    })
+}
+
+struct Packet {
+    bytes: ChunkSeq[u8],
+}
+
+// A slice of a matched element borrows its field. The packet still owns
+// the buffer when the next iteration reads it and the children borrow it.
+fn byte_loans() -> bool {
+    let expected = "abcdefghijklmnopq".as_bytes();
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in expected);
+    let mut packets = ChunkSeq::new[Packet]();
+    packets.push(Packet { bytes });
+    match packets.try_get_mut(0) {
+        Option::Some(packet) => {
+            let mut at = 0u64;
+            while at < expected.len() {
+                let suffix = packet.bytes[at..packet.bytes.len()];
+                if !byte_read(in suffix, in expected[at..expected.len()]) {
+                    return false;
+                }
+                at = at +% 1;
+            }
+            adjacent(inout packet.bytes.as_slice_mut())
+        },
+        Option::None => false,
+    }
+}
+
+fn wait_for(in flag: Atomic[u64]) -> bool {
+    let mut spins = 0u64;
+    while flag.load(MemoryOrder::Acquire) == 0 && spins < SPIN_LIMIT {
+        spins = spins +% 1;
+    }
+    spins < SPIN_LIMIT
+}
+
+// The parent can satisfy a running child's wait before joining it.
+// Eagerly evaluating the handle initializer here exhausts the bound.
+fn parent_wakeup() -> bool {
+    let flag = Atomic::new(0u64);
+    Pulse::scope(|inout s| {
+        let child = s.spawn(|| wait_for(in flag));
+        flag.store(1, MemoryOrder::Release);
+        child.join()
+    })
+}
+
+// A serial first arm would exhaust the bounded wait. The second stays
+// on the calling worker even while the first is running.
+fn concurrent() -> bool {
+    let flag = Atomic::new(0u64);
+    Pulse::scope(|inout s| {
+        let a = s.spawn(|| wait_for(in flag));
+        let b = s.spawn_local(
+            || {
+                flag.store(1, MemoryOrder::Release);
+                true
+            }
+        );
+        let waited = a.join();
+        let signalled = b.join();
+        waited && signalled
+    })
+}
+
+// Both arms wait for the other to arrive. Either serial order times out.
+// The first arm uses a pinned value, so only the second may leave.
+fn local_first(resource: u64 @pinned) -> bool {
+    let ready = Atomic::new(0u64);
+    let started = Atomic::new(0u64);
+    Pulse::scope(|inout s| {
+        let local = s.spawn_local(
+            || {
+                ready.store(1, MemoryOrder::Release);
+                wait_for(in started) && resource == 42
+            }
+        );
+        let remote = s.spawn(
+            || {
+                started.store(1, MemoryOrder::Release);
+                wait_for(in ready)
+            }
+        );
+        let ok = remote.join();
+        let seen = local.join();
+        ok && seen
+    })
+}
+
+// Completion of either adjacent pair depends on the other pair. Each
+// independent child must be runnable before a sibling waits for it.
+fn arrive(in ready: Atomic[u64], goal: u64) -> bool {
+    let _ = ready.fetch_add(1, MemoryOrder::AcqRel);
+    let mut spins = 0u64;
+    while ready.load(MemoryOrder::Acquire) < goal && spins < SPIN_LIMIT {
+        spins = spins +% 1;
+    }
+    spins < SPIN_LIMIT
+}
+
+fn rendezvous(resource: u64 @pinned) -> bool {
+    let ready = Atomic::new(0u64);
+    Pulse::scope(|inout s| {
+        let a = s.spawn(|| arrive(in ready, SIBLING_COUNT));
+        let b = s.spawn_local(|| arrive(in ready, SIBLING_COUNT) && resource == 42);
+        let c = s.spawn(|| arrive(in ready, SIBLING_COUNT));
+        let d = s.spawn(|| arrive(in ready, SIBLING_COUNT));
+        let last = d.join();
+        let first = a.join();
+        let third = c.join();
+        let local = b.join();
+        first && local && third && last
+    })
+}
+
+// Four parents each run a pair. A fixed set of blocked workers cannot
+// reach the barrier unless nested submissions can still start.
+fn meeting_pair(in ready: Atomic[u64]) -> bool {
+    let (x, y) = Pulse::scope(|inout s| {
+        let x = s.spawn(|| arrive(in ready, NESTED_COUNT));
+        let y = s.spawn_local(|| arrive(in ready, NESTED_COUNT));
+        (x.join(), y.join())
+    });
+    x && y
+}
+
+fn nested_workers() -> bool {
+    let ready = Atomic::new(0u64);
+    Pulse::scope(|inout s| {
+        let a = s.spawn(|| meeting_pair(in ready));
+        let b = s.spawn(|| meeting_pair(in ready));
+        let c = s.spawn(|| meeting_pair(in ready));
+        let d = s.spawn_local(|| meeting_pair(in ready));
+        let first = a.join();
+        let second = b.join();
+        let third = c.join();
+        let last = d.join();
+        first && second && third && last
+    })
+}
+
+// Keep one word alive on each non-tail call. The arm needs room for
+// its callees in addition to the compiler's capture record.
+fn deep_value(n: u64) -> u64 {
+    if n == 0 {
+        1
+    } else {
+        deep_value(n -% 1) *% STACK_FACTOR +% n
+    }
+}
+
+fn deep_arm() -> bool {
+    let (a, b) = Pulse::scope(|inout s| {
+        let left = s.spawn(|| deep_value(STACK_DEPTH));
+        let right = s.spawn_local(|| deep_value(STACK_DEPTH));
+        (left.join(), right.join())
+    });
+    a == b && a == deep_value(STACK_DEPTH)
+}
+
+fn repeated_arms() -> bool {
+    for i in 0..REPETITIONS {
+        let (a, b) = Pulse::scope(|inout s| {
+            let left = s.spawn(|| i +% 1);
+            let right = s.spawn_local(|| i);
+            (left.join(), right.join())
+        });
+        if a != i +% 1 || b != i {
+            return false;
+        }
+    }
+    true
+}
+
+// A move into one child leaves the other endpoint available to its sibling.
+// The receiver yields only while the slot is empty.
+fn siblings() -> bool {
+    let (tx, rx) = Pulse::linear_oneshot[ChunkSeq[u8]]();
+    Pulse::scope(|inout s| {
+        let writer = s.spawn(
+            || {
+                let mut data = ChunkSeq::new[u8]();
+                data.push(READ_VALUE);
+                tx.send(sink data);
+                true
+            }
+        );
+        let reader = s.spawn(
+            || {
+                let message = handle Async in {
+                    rx.recv()
+                } with {
+                    return value => value,
+                    yield_now(k) => k(()),
+                };
+                message.try_get(0).unwrap_or(0) == READ_VALUE
+            }
+        );
+        let sent = writer.join();
+        let received = reader.join();
+        sent && received
+    })
+}
+
+fn pinned(resource: u64 @pinned) -> bool {
+    Pulse::scope(|inout s| {
+        let local = s.spawn_local(|| resource == 42);
+        local.join()
+    })
+}
+
+// Both the allocation and the two endpoint cleanups belong to the
+// handler body. No endpoint or buffer escapes this installation.
+fn nested() -> bool {
+    handle Async in {
+        let (tx, rx) = Pulse::linear_oneshot[ChunkSeq[u8]]();
+        Pulse::scope(|inout s| {
+            let producer = s.spawn(
+                || {
+                    let mut payload = ChunkSeq::new[u8]();
+                    payload.push(READ_VALUE);
+                    tx.send(sink payload);
+                    true
+                }
+            );
+            let consumer = s.spawn(
+                || {
+                    let data = rx.recv();
+                    data.try_get(0).unwrap_or(0) == READ_VALUE
+                }
+            );
+            let sent = producer.join();
+            let read = consumer.join();
+            sent && read
+        })
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+fn handoff() -> bool {
+    let (tx, rx) = Pulse::linear_oneshot[ChunkSeq[u8]]();
+    let mut data = ChunkSeq::new[u8]();
+    data.push(42);
+    tx.send(sink data);
+    let message = handle Async in {
+        rx.recv()
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    };
+    message.try_get(0).unwrap_or(0) == 42
+}
+
+fn abort() -> bool {
+    let (tx, rx) = Pulse::linear_oneshot[Result[u64, u32]]();
+    tx.abort_with(Result::Err(7u32));
+    let message = handle Async in {
+        rx.recv()
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    };
+    match message {
+        Result::Err(code) => code == 7,
+        Result::Ok(_) => false,
+    }
+}
+
+fn deadline() -> bool {
+    handle Cancel in {
+        expiry()
+    } with {
+        return value => value,
+        check(k) => k(()),
+    }
+}
+
+fn expiry() -> bool eff [Cancel] {
+    let mut wrote = false;
+    let mut after = false;
+    let (result, elapsed) = handle Clock state now = 0u64 in {
+        Pulse::timeout(
+            DAY_NS,
+            || {
+                Clock::sleep_ns(DAY_NS);
+                wrote = true;
+                Cancel::check();
+                after = true;
+                42u64
+            },
+        )
+    } with {
+        return (value, now) => (value, now),
+        now_ns(now, k) => k(now, now),
+        sleep_ns(d, now, k) => k((), now +% d),
+    };
+    match result {
+        Result::Err(_) => wrote && !after && elapsed == DAY_NS,
+        Result::Ok(_) => false,
+    }
+}
+
+fn first_success() -> bool {
+    let answer = handle Cancel in {
+        Pulse::race[u64](|| Option::None, || Option::Some(42u64))
+    } with {
+        return value => value,
+        check(k) => k(()),
+    };
+    answer.unwrap_or(0) == 42
+}
+
+// The child literals have distinct code and captures. Join the younger
+// child first so that returning the most recent result twice cannot pass.
+fn scoped_results(value: u64) -> u64 eff [Scope] {
+    let left = Scope::spawn_scoped[u64](
+        || {
+            Async::yield_now();
+            Cancel::check();
+            value
+        }
+    );
+    let right = Scope::spawn_scoped[u64](|| 2u64);
+    let second = right.join();
+    left.join() +% second
+}
+
+// These entries run both under lexical handlers here and unchanged
+// under `vesper test --sim` with a virtual clock and a seeded scheduler.
+pub fn test_children() -> bool eff [Scope] {
+    scoped_results(40) == 42
+}
+
+// Each installation answers only its own result type, including when
+// the operation for the outer one runs first in the inner handler.
+pub fn test_mixed() -> bool eff [Scope] {
+    let count = Scope::spawn_scoped[u64](
+        || {
+            Async::yield_now();
+            42u64
+        }
+    );
+    let flag = ready_child();
+    count.join() == 42 && flag
+}
+
+// This cycle crosses the handler's inline limit. The forwarding call
+// swaps the two words, so an in-place left-to-right update loses one.
+fn forward_children(n: u64, a: u64, b: u64) -> bool eff [Scope] {
+    descend(n, a, b)
+}
+
+fn descend(n: u64, a: u64, b: u64) -> bool eff [Scope] {
+    if n > 0 {
+        return forward_children(n -% 1, b, a);
+    }
+    test_mixed() && a == 41 && b == 42
+}
+
+// Supply the flag here and forward the counter to the enclosing nursery.
+// The same counter nursery can satisfy a helper with no typed request.
+fn local_flag() -> bool eff [Async, Scope] {
+    let ready = Pulse::with_scope[bool](|| test_mixed());
+    ready && local_only()
+}
+
+fn local_only() -> bool eff [Scope] {
+    Pulse::scope(|inout s| eff [Scope] {
+        let child = s.spawn_local(|| 42u64);
+        child.join() == 42
+    })
+}
+
+fn installed_mixed() -> bool {
+    handle Async in {
+        let ok = Pulse::with_scope[u64](
+            || {
+                Pulse::with_scope[bool](|| descend(STACK_DEPTH -% 1, 42, 41))
+            }
+        );
+        let forwarded = Pulse::with_scope[u64](|| local_flag());
+        let local = Pulse::with_scope[bool](|| local_only());
+        // Reuse the installation without performing its operation.
+        // There is no child literal to invoke at this call site.
+        Pulse::with_scope[u64](|| ok && forwarded && local)
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+copy struct Sample {
+    value: u32,
+    color: (u8, u8),
+    scale: f32,
+}
+
+// The closure snapshots the whole copy value. A child that runs only
+// after the parent writes its field must still see the original value.
+pub fn test_payload() -> bool eff [Scope[Sample]] {
+    let mut first = Sample { value: 41, color: (2u8, 3u8), scale: 0.5f32 };
+    let job = Scope::spawn_scoped[Sample](
+        || {
+            Async::yield_now();
+            Sample { value: first.value +% 1, color: first.color, scale: first.scale }
+        }
+    );
+    first.value = 0;
+    let sample = job.join();
+    first.value == 0
+        && sample.value == 42
+        && to_bits_f32(sample.scale) == to_bits_f32(first.scale)
+        && sample.color == (2u8, 3u8)
+}
+
+fn installed_payload() -> bool {
+    handle Async in {
+        Pulse::with_scope(|| test_payload())
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+pub fn test_clock() -> bool eff [Async, Clock] {
+    Async::yield_now();
+    let start = Clock::now_ns();
+    Clock::sleep_ns(DAY_NS);
+    Clock::now_ns() -% start == DAY_NS
+}
+
+pub fn test_nursery() -> bool eff [Async] {
+    let value = 40u64;
+    Pulse::scope(|inout s| {
+        let portable = s.spawn(
+            || {
+                Async::yield_now();
+                value
+            }
+        );
+        let local = s.spawn_local(
+            || {
+                Async::yield_now();
+                2u64
+            }
+        );
+        let b = local.join();
+        portable.join() +% b == 42
+    })
+}
+
+// Keep the search spaces independent. For every possible join order,
+// all three programs must still refer to the original root.
+pub fn test_loans() -> bool { disjoint() }
+
+pub fn test_reborrow() -> bool { reuse() }
+
+pub fn test_elements() -> bool { elements() }
+
+copy struct Entry {
+    totals: Broker,
+    epoch: u64,
+}
+
+// Each child suspends with a loan of a different leaf. The parent
+// changes a third leaf between the spawns and the reverse-order joins.
+fn projected(inout row: Entry) -> bool eff [Async] {
+    Pulse::scope(|inout s| {
+        let a = s.spawn(
+            || {
+                Async::yield_now();
+                commit(inout row.totals.index, 30)
+            }
+        );
+        let b = s.spawn_local(
+            || {
+                Async::yield_now();
+                commit(inout row.totals.replica, 7)
+            }
+        );
+        row.epoch = 5;
+        let replica = b.join();
+        let index = a.join();
+        index +% replica +% row.epoch == 42
+    })
+}
+
+pub fn test_projected() -> bool eff [Async] {
+    let mut row = Entry { totals: Broker { index: 0, replica: 0 }, epoch: 0 };
+    projected(inout row) && row.totals.index == 30 && row.totals.replica == 7 && row.epoch == 5
+}
+
+fn installed_projection() -> bool {
+    handle Async in {
+        test_projected()
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+pub fn test_oneshot() -> bool {
+    handoff() && abort() && nested()
+}
+
+// Receive before the producer even exists. Re-polling the empty cell
+// as runnable work would also keep the virtual clock from advancing.
+pub fn test_delivery() -> bool eff [Async, Clock] {
+    let (tx, rx) = Pulse::linear_oneshot[ChunkSeq[u8]]();
+    Pulse::scope(|inout s| {
+        let reader = s.spawn(
+            || {
+                let payload = rx.recv();
+                payload.try_get(0).unwrap_or(0) == READ_VALUE
+            }
+        );
+        let writer = s.spawn_local(
+            || {
+                Clock::sleep_ns(DAY_NS);
+                let mut payload = ChunkSeq::new[u8]();
+                payload.push(READ_VALUE);
+                tx.send(sink payload);
+                true
+            }
+        );
+        let received = reader.join();
+        let published = writer.join();
+        received && published
+    })
+}
+
+// Both the overlap (0, 0) and the two serial orders are legal here.
+// The last store determines the counter, irrespective of who joins first.
+fn sample(in cell: Atomic[u64]) -> u64 eff [Async] {
+    let before = cell.load(MemoryOrder::Acquire);
+    Async::yield_now();
+    cell.store(before +% 1, MemoryOrder::Release);
+    before
+}
+
+fn sampled() -> (u64, u64, u64) eff [Async] {
+    let cell = Atomic::new(0u64);
+    let (a, b) = Pulse::scope(|inout s| {
+        let first = s.spawn(|| sample(in cell));
+        let second = s.spawn_local(|| sample(in cell));
+        (first.join(), second.join())
+    });
+    (a, b, cell.into_inner())
+}
+
+pub fn test_shared_counter() -> bool eff [Async] {
+    let (a, b, result) = sampled();
+    a +% b +% 1 == result
+}
+
+fn claim(in slot: AtomicBox[u64]) -> u64 {
+    let Option::Some(value) = slot.take(MemoryOrder::AcqRel) else {
+        return 0;
+    };
+    let Box(n) = value;
+    n
+}
+
+pub fn test_work_claim() -> bool eff [Async] {
+    let slot = AtomicBox::new(Box::new(42u64));
+    let (left, right) = Pulse::scope(|inout s| {
+        let a = s.spawn(
+            || {
+                Async::yield_now();
+                claim(in slot)
+            }
+        );
+        let b = s.spawn_local(
+            || {
+                Async::yield_now();
+                claim(in slot)
+            }
+        );
+        (a.join(), b.join())
+    });
+    left +% right == 42 && !slot.is_some(MemoryOrder::Acquire)
+}
+
+fn installed_claim() -> bool {
+    handle Async in {
+        test_work_claim() && test_shared_counter()
+    } with {
+        return answer => answer,
+        yield_now(k) => k(()),
+    }
+}
+
+// An affine cell may survive a checkpoint. An abort releases the box
+// and its payload. A resumed checkpoint leaves the normal exit to do it.
+fn pending_slot() -> bool eff [Cancel] {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(42);
+    let slot = AtomicBox::new(Box::new(sink values));
+    Cancel::check();
+    slot.is_some(MemoryOrder::Acquire)
+}
+
+fn cancel_slot(resume: bool) -> bool {
+    handle Cancel in {
+        pending_slot()
+    } with {
+        return answer => answer == resume,
+        check(k) => if resume { k(()) } else { true },
+    }
+}
+
+// Selected explicitly by the CLI regression. The failing schedule of
+// this deliberately split update must agree with exhaustive enumeration.
+pub fn lost_update() -> bool eff [Async] {
+    let (_, _, result) = sampled();
+    result == 2
+}
+
+fn installed_delivery() -> bool {
+    handle Async in {
+        handle Clock in {
+            test_delivery()
+        } with {
+            return answer => answer,
+            now_ns(k) => k(0u64),
+            sleep_ns(_, k) => k(()),
+        }
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+fn installed_nursery() -> bool {
+    handle Async in {
+        test_nursery()
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+fn installed_clock() -> bool {
+    handle Async in {
+        handle Clock state now = 1u64 in {
+            test_clock()
+        } with {
+            return (answer, _) => answer,
+            now_ns(now, k) => k(now, now),
+            sleep_ns(d, now, k) => k((), now +% d),
+        }
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+fn installed_scope() -> bool {
+    handle Async in {
+        // The inner literal captures the outer installation. Its
+        // operations can reach that clause across the inner handler.
+        let forwarded = Pulse::with_scope[u64](|| Pulse::with_scope[u64](|| test_children()));
+        forwarded && Pulse::with_scope(|| test_children())
+    } with {
+        return value => value,
+        yield_now(k) => k(()),
+    }
+}
+
+// Expiry inside a candidate must stop it at the checkpoint. Checking
+// only after the pair returns would deliver the same timeout too late.
+pub fn test_timed_race() -> bool {
+    let reached = Atomic::new(0u64);
+    let continued = Atomic::new(0u64);
+    let outcome = handle parent: Cancel in {
+        handle Cancel in {
+            handle Clock state now = 0u64 in {
+                Pulse::timeout(
+                    DAY_NS,
+                    || {
+                        Pulse::race[u64](
+                            || {
+                                Clock::sleep_ns(DAY_NS);
+                                // The explicit label bypasses the deadline.
+                                parent.check();
+                                reached.store(1, MemoryOrder::Release);
+                                Cancel::check();
+                                continued.store(1, MemoryOrder::Release);
+                                Option::None
+                            },
+                            || Option::None,
+                        )
+                    },
+                )
+            } with {
+                return (value, _) => value,
+                now_ns(now, k) => k(now, now),
+                sleep_ns(d, now, k) => k((), now +% d),
+            }
+        } with {
+            return value => value,
+            check(k) => k(()),
+        }
+    } with {
+        return value => value,
+        check(k) => k(()),
+    };
+    match outcome {
+        Result::Ok(_) => false,
+        Result::Err(_) =>
+            reached.load(MemoryOrder::Acquire) == 1 && continued.load(MemoryOrder::Acquire) == 0,
+    }
+}
+
+// The two timeouts specialize the same operation to bool and u64.
+// Only the second candidate uses Clock. Both task orders must include
+// its effects, and an earlier outer deadline must reach that candidate.
+fn nested_deadline(delay: u64) -> bool {
+    let completed = Atomic::new(0u64);
+    let (outcome, elapsed) = handle Cancel in {
+        handle Clock state now = 0u64 in {
+            Pulse::timeout(
+                DAY_NS,
+                || {
+                    let inner = Pulse::timeout(
+                        DAY_NS +% 1,
+                        || {
+                            let winner = Pulse::race[u64](
+                                || Option::None,
+                                || {
+                                    Clock::sleep_ns(delay);
+                                    Cancel::check();
+                                    completed.store(1, MemoryOrder::Release);
+                                    Option::Some(42u64)
+                                },
+                            );
+                            winner.unwrap_or(0)
+                        },
+                    );
+                    match inner {
+                        Result::Ok(value) => value == 42,
+                        Result::Err(_) => false,
+                    }
+                },
+            )
+        } with {
+            return (value, now) => (value, now),
+            now_ns(now, k) => k(now, now),
+            sleep_ns(d, now, k) => k((), now +% d),
+        }
+    } with {
+        return value => value,
+        check(k) => k(()),
+    };
+    let done = completed.load(MemoryOrder::Acquire);
+    elapsed == delay && match outcome {
+        Result::Ok(success) => success && delay < DAY_NS && done == 1,
+        Result::Err(_) => delay == DAY_NS && done == 0,
+    }
+}
+
+pub fn test_nested_deadlines() -> bool {
+    nested_deadline(1) && nested_deadline(DAY_NS)
+}
+
+// A local task keeps its handler both on a direct loan and when a race
+// captures it. Only timeout's final check sees each expired deadline.
+pub fn test_bound_task() -> bool {
+    let (results, elapsed) = handle Cancel in {
+        handle Clock state now = 0u64 in {
+            let mut task = || eff [Cancel, Clock] {
+                Clock::sleep_ns(DAY_NS);
+                Cancel::check();
+                Clock::sleep_ns(1);
+                Option::Some(42u64)
+            };
+            let direct = Pulse::timeout(DAY_NS, inout task);
+            let raced = Pulse::timeout(DAY_NS, || Pulse::race[u64](in task, || Option::None));
+            (direct, raced)
+        } with {
+            return (value, now) => (value, now),
+            now_ns(now, k) => k(now, now),
+            sleep_ns(d, now, k) => k((), now +% d),
+        }
+    } with {
+        return value => value,
+        check(k) => k(()),
+    };
+    let duration = DAY_NS +% 1;
+    match results {
+        (Result::Err(_), Result::Err(_)) => elapsed == duration +% duration,
+        _ => false,
+    }
+}
+
+fn interrupted() -> bool {
+    let answer = handle Cancel in {
+        handle Clock state now = 0u64 in {
+            let result = Pulse::timeout(
+                DAY_NS,
+                || {
+                    Clock::sleep_ns(1);
+                    Cancel::check();
+                    42u64
+                },
+            );
+            match result {
+                Result::Ok(v) => v,
+                Result::Err(_) => 1u64,
+            }
+        } with {
+            return (value, _) => value,
+            now_ns(now, k) => k(now, now),
+            sleep_ns(d, now, k) => k((), now +% d),
+        }
+    } with {
+        return value => value,
+        check(_) => 0u64,
+    };
+    answer == 0
+}
+
+// A slow contender is already running when its sibling wins. A stale
+// outer Cancel handler would let it run past every checkpoint.
+fn competition() -> bool eff [Cancel] {
+    let started = Atomic::new(0u64);
+    let finishing = Atomic::new(0u64);
+    let ran_past_check = Atomic::new(0u64);
+    let answer = Pulse::race[u64](
+        || {
+            started.store(1, MemoryOrder::Release);
+            // The other arm may still be waiting for its first time slice.
+            // Start the checkpoint budget only once it can publish a result.
+            let _ = wait_for(in finishing);
+            let mut n = 0u64;
+            while n < SPIN_LIMIT {
+                Cancel::check();
+                n = n +% 1;
+            }
+            ran_past_check.store(1, MemoryOrder::Release);
+            Option::Some(3u64)
+        },
+        || {
+            if wait_for(in started) {
+                finishing.store(1, MemoryOrder::Release);
+                Option::Some(42u64)
+            } else {
+                Option::None
+            }
+        },
+    );
+    answer.unwrap_or(0) == 42 && ran_past_check.load(MemoryOrder::Acquire) == 0
+}
+
+fn stopped_loser() -> bool {
+    handle Cancel in {
+        competition()
+    } with {
+        return value => value,
+        check(k) => k(()),
+    }
+}
+
+fn pair() -> bool {
+    Pulse::scope(|inout s| {
+        let (a, b) = s.spawn_pair(|| 35u64, || 7u64);
+        a.join() +% b.join() == 42
+    })
+}
+
+fn buffer() -> PinnedBuf[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(FILL);
+    PinnedBuf::pin(sink bytes)
+}
+
+// Request two finishes first. Cancellation of request one reaps its own
+// completion. The refused submission returns the untouched destination.
+fn pipeline() -> bool eff [Storage] {
+    let first = submit_read(FILE, 0, buffer());
+    let second = submit_read(FILE, 1, buffer());
+    let mut ok = match second {
+        Result::Ok(read) => {
+            let valid = read.ring_id() == RING && read.sqe_user_data() == 1;
+            let (count, buf) = read.await_cqe();
+            let bytes = buf.into_seq();
+            let one = match count {
+                Result::Ok(n) => n == 1,
+                Result::Err(_) => false,
+            };
+            valid && one && bytes.try_get(0).unwrap_or(0) == READ_VALUE
+        }
+        Result::Err((_, buf)) => {
+            let _ = buf.into_seq();
+            false
+        }
+    };
+    let cancelled = match first {
+        Result::Ok(read) => read.cancel_and_reap(),
+        Result::Err((_, buf)) => {
+            ok = false;
+            buf
+        }
+    };
+    let untouched = cancelled.into_seq();
+    let refused = match submit_read(FILE, REFUSED, buffer()) {
+        Result::Ok(read) => {
+            ok = false;
+            read.cancel_and_reap()
+        }
+        Result::Err((_, buf)) => buf,
+    };
+    let original = refused.into_seq();
+    ok && untouched.try_get(0).unwrap_or(0) == FILL && original.try_get(0).unwrap_or(0) == FILL
+}
+
+fn reads() -> bool {
+    handle Storage state reaped = 0u64 in {
+        pipeline()
+    } with {
+        return (valid, reaped) => valid && reaped == 2,
+        submit_read(file, offset, length, reaped, k) => {
+            let ticket: Result[ReadTicket, IoError] = if file == FILE
+                && offset < REFUSED
+                && length == 1
+            {
+                Result::Ok(ReadTicket { ring_id: RING, sqe_user_data: offset })
+            } else {
+                Result::Err(IoError { code: 1 })
+            };
+            k(sink ticket, reaped)
+        },
+        await_cqe(ticket, reaped, k) => {
+            let ReadTicket { ring_id, sqe_user_data } = ticket;
+            let mut bytes = ChunkSeq::new[u8]();
+            if ring_id == RING && sqe_user_data == 1 {
+                bytes.push(READ_VALUE);
+            }
+            let reply: Result[ChunkSeq[u8], IoError] = Result::Ok(sink bytes);
+            k(sink reply, reaped +% 1)
+        },
+        cancel_and_reap(ticket, reaped, k) => {
+            let ReadTicket { ring_id, sqe_user_data } = ticket;
+            let next = if ring_id == RING && sqe_user_data == 0 {
+                reaped +% 1
+            } else {
+                0
+            };
+            k((), next)
+        },
+        append_wal(_, _, reaped, k) => {
+            let reply: Result[u64, IoError] = Result::Ok(1);
+            k(reply, reaped)
+        },
+        flush_wal(_, reaped, k) => {
+            let reply: Result[Unit, IoError] = Result::Ok(());
+            k(reply, reaped)
+        },
+    }
+}
+
+pub fn main() -> u64 {
+    if !nested_queue() {
+        return NESTED_QUEUE;
+    }
+    if !record_children() {
+        return RECORD_CHILDREN;
+    }
+    if !queued_children() {
+        return QUEUED_CHILDREN;
+    }
+    if !joins() {
+        return JOIN;
+    }
+    if !handoff() {
+        return HANDOFF;
+    }
+    if !abort() {
+        return ABORT;
+    }
+    if !deadline() {
+        return DEADLINE;
+    }
+    if !test_timed_race() {
+        return TIMED_RACE;
+    }
+    if !test_nested_deadlines() {
+        return NESTED_DEADLINES;
+    }
+    if !test_bound_task() {
+        return BOUND_TASK;
+    }
+    if !first_success() {
+        return FIRST_SUCCESS;
+    }
+    if !pair() {
+        return PAIR;
+    }
+    if !reads() {
+        return READS;
+    }
+    if !disjoint() {
+        return DISJOINT;
+    }
+    if !reuse() {
+        return REUSE;
+    }
+    if !parent_wakeup() {
+        return PARENT_WAKEUP;
+    }
+    if !concurrent() {
+        return CONCURRENT;
+    }
+    if !local_first(42) {
+        return LOCAL_FIRST;
+    }
+    if !rendezvous(42) {
+        return RENDEZVOUS;
+    }
+    if !deep_arm() {
+        return DEEP_ARM;
+    }
+    if !nested_workers() {
+        return NESTED_WORKERS;
+    }
+    if !repeated_arms() {
+        return REPEATED_ARMS;
+    }
+    if !byte_loans() {
+        return BYTE_LOANS;
+    }
+    if !elements() {
+        return ELEMENTS;
+    }
+    if !siblings() {
+        return SIBLINGS;
+    }
+    if !pinned(42) {
+        return PINNED;
+    }
+    if !nested() {
+        return NESTED;
+    }
+    if !installed_scope() {
+        return INSTALLED_SCOPE;
+    }
+    if !installed_mixed() {
+        return MIXED_SCOPE;
+    }
+    if !installed_payload() {
+        return PAYLOAD;
+    }
+    if !installed_clock() {
+        return ELAPSED;
+    }
+    if !installed_projection() {
+        return PROJECTED;
+    }
+    if !installed_nursery() {
+        return NURSERY;
+    }
+    if !installed_delivery() {
+        return DELIVERY;
+    }
+    if !installed_claim() {
+        return WORK_CLAIM;
+    }
+    if !cancel_slot(false) || !cancel_slot(true) {
+        return CANCEL_SLOT;
+    }
+    if !interrupted() {
+        return INTERRUPTED;
+    }
+    if !stopped_loser() {
+        return STOPPED_LOSER;
+    }
+    0
+}

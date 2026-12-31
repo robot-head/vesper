@@ -1,0 +1,479 @@
+// A snapshot is a multiset of typed facts. Only fields marked as identities
+// are rewritten. Put absolute counters and externally visible values in
+// Scalar, and the position within an ordered link or WAL in 'position'.
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/sugar::guard;
+use self::index::{Index, index_new};
+use self::scc::word;
+
+pub copy enum Atom {
+    Scalar(u64),
+    NodeId(u64),
+    ClientId(u64),
+    EpochToken(u64),
+    SessionToken(u64),
+}
+
+pub copy struct Fact {
+    pub kind: u64,
+    pub owner: Atom,
+    pub peer: Atom,
+    pub token: Atom,
+    pub position: u64,
+    pub data: Atom,
+}
+
+pub struct TempestWorld {
+    pub nodes: u64,
+    pub clients: u64,
+    pub facts: ChunkSeq[Fact],
+}
+
+pub fn world(nodes: u64, clients: u64) -> TempestWorld {
+    TempestWorld { nodes, clients, facts: ChunkSeq::new[Fact]() }
+}
+
+pub struct RewritePlan {
+    // Each permutation maps a concrete id to the representative's id.
+    pub nodes: ChunkSeq[u64],
+    pub clients: ChunkSeq[u64],
+    epochs: ChunkSeq[u64],
+    sessions: ChunkSeq[u64],
+    dense: bool,
+}
+
+pub struct Canonical {
+    pub representative: TempestWorld,
+    pub plan: RewritePlan,
+    pub fingerprint: u64,
+}
+
+pub copy enum RewriteError {
+    InvalidIdentity(Atom),
+    PermutationLimit,
+}
+
+fn identity(size: u64) -> ChunkSeq[u64] {
+    let mut ids = ChunkSeq::with_capacity[u64](size);
+    for i in 0..size {
+        ids.push(i);
+    }
+    ids
+}
+
+fn rank(in values: Slice[u64], value: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = values.len();
+    loop {
+        if low == high {
+            return low;
+        }
+        let mid = low +% ((high -% low) / 2);
+        if word(in values, mid) < value {
+            low = mid +% 1;
+        } else {
+            high = mid;
+        }
+    }
+}
+
+fn remember(inout values: ChunkSeq[u64], value: u64) {
+    let i = rank(in values.as_slice(), value);
+    if values.try_get(i) == Option::Some(value) {
+        return;
+    }
+    let mut j = values.len();
+    values.push(value);
+    loop {
+        if j == i {
+            break;
+        }
+        let prior = word(in values.as_slice(), j -% 1);
+        values.try_set(j, prior);
+        j = j -% 1;
+    }
+    values.try_set(i, value);
+}
+
+impl RewritePlan {
+    fn observe(inout self.{nodes, clients, epochs, sessions}: RewritePlan, atom: Atom) -> bool {
+        match atom {
+            Atom::NodeId(id) => return id < self.nodes.len(),
+            Atom::ClientId(id) => return id < self.clients.len(),
+            Atom::EpochToken(id) => remember(inout self.epochs, id),
+            Atom::SessionToken(id) => remember(inout self.sessions, id),
+            Atom::Scalar(_) => {},
+        }
+        true
+    }
+
+    // The rank of a minted token preserves equality and monotone order.
+    // Positions in a FIFO or a WAL do not change under renaming.
+    pub fn rewrite(in self, atom: Atom) -> Atom {
+        if !self.dense {
+            return atom;
+        }
+        match atom {
+            Atom::NodeId(id) => Atom::NodeId(word(in self.nodes.as_slice(), id)),
+            Atom::ClientId(id) => Atom::ClientId(word(in self.clients.as_slice(), id)),
+            Atom::EpochToken(t) => Atom::EpochToken(rank(in self.epochs.as_slice(), t)),
+            Atom::SessionToken(t) => Atom::SessionToken(rank(in self.sessions.as_slice(), t)),
+            Atom::Scalar(_) => atom,
+        }
+    }
+
+    fn row(in self, f: Fact) -> Fact {
+        Fact {
+            kind: f.kind,
+            owner: self.rewrite(f.owner),
+            peer: self.rewrite(f.peer),
+            token: self.rewrite(f.token),
+            position: f.position,
+            data: self.rewrite(f.data),
+        }
+    }
+}
+
+fn swap(inout p: ChunkSeq[u64], i: u64, j: u64) {
+    let a = word(in p.as_slice(), i);
+    let b = word(in p.as_slice(), j);
+    p.try_set(i, b);
+    p.try_set(j, a);
+}
+
+// Advance in lexicographic order. After the last permutation restore the
+// identity so the inner (client) permutation can be reused.
+fn advance(inout p: ChunkSeq[u64]) -> bool {
+    if p.len() < 2 {
+        return false;
+    }
+    let mut i = p.len() -% 1;
+    loop {
+        if i == 0 || word(in p.as_slice(), i -% 1) < word(in p.as_slice(), i) {
+            break;
+        }
+        i = i -% 1;
+    }
+    let mut j = p.len() -% 1;
+    if i > 0 {
+        let pivot = word(in p.as_slice(), i -% 1);
+        loop {
+            if pivot < word(in p.as_slice(), j) {
+                break;
+            }
+            j = j -% 1;
+        }
+        swap(inout p, i -% 1, j);
+    }
+    let changed = i > 0;
+    j = p.len() -% 1;
+    loop {
+        if i >= j {
+            break;
+        }
+        swap(inout p, i, j);
+        i = i +% 1;
+        j = j -% 1;
+    }
+    changed
+}
+
+enum Domain: _ {
+    Number,
+    Replica,
+    Process,
+    Epoch,
+    Session,
+}
+
+pub fn parts(atom: Atom) -> (u64, u64) {
+    match atom {
+        Atom::Scalar(v) => (Domain::Number, v),
+        Atom::NodeId(v) => (Domain::Replica, v),
+        Atom::ClientId(v) => (Domain::Process, v),
+        Atom::EpochToken(v) => (Domain::Epoch, v),
+        Atom::SessionToken(v) => (Domain::Session, v),
+    }
+}
+
+fn before(a: Atom, b: Atom) -> bool {
+    let (ak, av) = parts(a);
+    let (bk, bv) = parts(b);
+    ak < bk || (ak == bk && av < bv)
+}
+
+pub fn less(a: Fact, b: Fact) -> bool {
+    if a.kind != b.kind {
+        return a.kind < b.kind;
+    }
+    if a.owner != b.owner {
+        return before(a.owner, b.owner);
+    }
+    if a.peer != b.peer {
+        return before(a.peer, b.peer);
+    }
+    if a.position != b.position {
+        return a.position < b.position;
+    }
+    if a.token != b.token {
+        return before(a.token, b.token);
+    }
+    before(a.data, b.data)
+}
+
+fn sorted(in plan: RewritePlan, in facts: Slice[Fact]) -> ChunkSeq[Fact] {
+    let mut result = ChunkSeq::with_capacity[Fact](facts.len());
+    for raw in facts {
+        let f = plan.row(raw);
+        let mut i = result.len();
+        result.push(f);
+        loop {
+            if i == 0 {
+                break;
+            }
+            let old = result.try_get(i -% 1).unwrap_or(f);
+            if !less(f, old) {
+                break;
+            }
+            result.try_set(i, old);
+            i = i -% 1;
+        }
+        result.try_set(i, f);
+    }
+    result
+}
+
+fn smaller(in a: Slice[Fact], in b: Slice[Fact]) -> bool {
+    let mut index: u64 = 0;
+    for f in a {
+        if let Option::Some(other) = b.try_get(index) {
+            if f != other {
+                return less(f, other);
+            }
+        }
+        index = index +% 1;
+    }
+    false
+}
+
+const WORD_BYTES: u64 = 8;
+
+fn push_word(inout buffer: ChunkSeq[u8], value: u64) {
+    let end = buffer.len();
+    buffer.resize(end +% WORD_BYTES, 0);
+    buffer.try_write_u64_le(end, value);
+}
+
+fn push_atom(inout buffer: ChunkSeq[u8], atom: Atom) {
+    let (tag, value) = parts(atom);
+    push_word(inout buffer, tag);
+    push_word(inout buffer, value);
+}
+
+pub fn fingerprint(in w: TempestWorld) -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_word(inout bytes, w.nodes);
+    push_word(inout bytes, w.clients);
+    for f in w.facts.as_slice() {
+        push_word(inout bytes, f.kind);
+        push_atom(inout bytes, f.owner);
+        push_atom(inout bytes, f.peer);
+        push_word(inout bytes, f.position);
+        push_atom(inout bytes, f.token);
+        push_atom(inout bytes, f.data);
+    }
+    let mut digest = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in bytes.as_slice()), inout digest);
+    digest.try_read_u64_le(0).unwrap_or(0)
+}
+
+// Enumerating the product also handles local-state ties, link automorphisms,
+// and client references in messages. Never use a partial minimum on cutoff.
+pub fn canonical(
+    in w: TempestWorld,
+    symmetry: bool,
+    max_permutations: u64,
+) -> Result[Canonical, RewriteError] {
+    let mut plan = RewritePlan {
+        nodes: identity(w.nodes),
+        clients: identity(w.clients),
+        epochs: ChunkSeq::new[u64](),
+        sessions: ChunkSeq::new[u64](),
+        dense: symmetry,
+    };
+    for f in w.facts.as_slice() {
+        if !plan.observe(f.owner) {
+            return Result::Err(RewriteError::InvalidIdentity(f.owner));
+        }
+        if !plan.observe(f.peer) {
+            return Result::Err(RewriteError::InvalidIdentity(f.peer));
+        }
+        if !plan.observe(f.token) {
+            return Result::Err(RewriteError::InvalidIdentity(f.token));
+        }
+        if !plan.observe(f.data) {
+            return Result::Err(RewriteError::InvalidIdentity(f.data));
+        }
+    }
+
+    let mut best = world(w.nodes, w.clients);
+    let mut nodes = ChunkSeq::new[u64]();
+    let mut clients = ChunkSeq::new[u64]();
+    let mut tried: u64 = 0;
+    loop {
+        if tried == max_permutations {
+            return Result::Err(RewriteError::PermutationLimit);
+        }
+        let facts = sorted(in plan, in w.facts.as_slice());
+        if tried == 0 || smaller(in facts.as_slice(), in best.facts.as_slice()) {
+            best.facts = facts;
+            nodes.clear();
+            nodes.extend(in plan.nodes.as_slice());
+            clients.clear();
+            clients.extend(in plan.clients.as_slice());
+        }
+        tried = tried +% 1;
+        if !symmetry || (!advance(inout plan.clients) && !advance(inout plan.nodes)) {
+            break;
+        }
+    }
+    plan.nodes = nodes;
+    plan.clients = clients;
+    let digest = fingerprint(in best);
+    Result::Ok(Canonical { representative: best, plan, fingerprint: digest })
+}
+
+copy struct Snapshot {
+    nodes: u64,
+    clients: u64,
+    first: u64,
+    count: u64,
+    collision: Option[u64],
+}
+
+// Store canonical facts once in an append-only arena. No digest collision
+// aliases two snapshots. An actor mutates only a copy returned by restore.
+pub struct Arena {
+    rows: ChunkSeq[Fact],
+    snapshots: ChunkSeq[Snapshot],
+    buckets: Index,
+}
+
+pub fn arena() -> Arena {
+    Arena {
+        rows: ChunkSeq::new[Fact](),
+        snapshots: ChunkSeq::new[Snapshot](),
+        buckets: index_new(),
+    }
+}
+
+impl Arena {
+    pub fn intern(inout self, in canonical: Canonical) -> u64 {
+        self.intern_world(in canonical.representative, canonical.fingerprint)
+    }
+
+    fn intern_world(inout self, in w: TempestWorld, digest: u64) -> u64 {
+        let count = w.facts.len();
+        let collision = self.buckets.get(digest, count);
+        let mut other = collision;
+        loop {
+            guard let Option::Some(id) = other else {
+                break;
+            };
+            guard let Option::Some(s) = self.snapshots.try_get(id) else {
+                break;
+            };
+            let mut equal = s.nodes == w.nodes && s.clients == w.clients;
+            for i in 0..count {
+                if self.rows.try_get(s.first +% i) != w.facts.try_get(i) {
+                    equal = false;
+                    break;
+                }
+            }
+            if equal {
+                return id;
+            }
+            other = s.collision;
+        }
+        let first = self.rows.len();
+        let index = self.snapshots.len();
+        self.rows.extend(in w.facts.as_slice());
+        self.snapshots
+            .push(Snapshot { nodes: w.nodes, clients: w.clients, first, count, collision });
+        self.buckets.set(digest, count, index);
+        index
+    }
+
+    pub fn restore(in self, id: u64) -> Option[TempestWorld] {
+        guard let Option::Some(s) = self.snapshots.try_get(id) else {
+            return Option::None;
+        };
+        let mut result = world(s.nodes, s.clients);
+        result.facts.extend(in self.rows.as_slice()[s.first..(s.first +% s.count)]);
+        Option::Some(result)
+    }
+}
+
+test {
+    fn fixture(node: u64, client: u64, token: u64, order: u64) -> TempestWorld {
+        let mut w = world(2, 2);
+        w.facts.push(Fact {
+            kind: 1,
+            owner: Atom::NodeId(node),
+            peer: Atom::NodeId(1 -% node),
+            token: Atom::SessionToken(token),
+            position: order,
+            data: Atom::ClientId(client),
+        });
+        w.facts.push(Fact {
+            kind: 0,
+            owner: Atom::NodeId(1 -% node),
+            peer: Atom::ClientId(client),
+            token: Atom::EpochToken(token),
+            position: 0,
+            data: Atom::SessionToken(token +% 3),
+        });
+        w
+    }
+
+    fn test_permutation_and_token_normalization() -> bool {
+        let a = fixture(1, 0, 6, 0);
+        let b = fixture(0, 1, 42, 0);
+        let c = fixture(1, 0, 6, 1);
+        guard let Result::Ok(x) = canonical(in a, true, 4) else {
+            return false;
+        };
+        guard let Result::Ok(y) = canonical(in b, true, 4) else {
+            return false;
+        };
+        guard let Result::Ok(z) = canonical(in c, true, 4) else {
+            return false;
+        };
+        let mut snapshots = arena();
+        let id = snapshots.intern(in x);
+        let other = snapshots.intern(in y);
+        let ordered = snapshots.intern_world(in z.representative, x.fingerprint);
+        x.fingerprint == y.fingerprint
+            && x.fingerprint != z.fingerprint
+            && id == other
+            && ordered != id
+            && x.plan.rewrite(Atom::SessionToken(9)) == Atom::SessionToken(1)
+            && y.plan.rewrite(Atom::NodeId(1)) == Atom::NodeId(0)
+    }
+
+    fn test_invalid_ids_and_partial_minima_are_rejected() -> bool {
+        let bad = fixture(0, 2, 0, 0);
+        let good = fixture(0, 1, 0, 0);
+        if let Result::Err(RewriteError::InvalidIdentity(Atom::ClientId(2))) = canonical(
+            in bad,
+            false,
+            4,
+        ) {
+            return match canonical(in good, true, 3) {
+                Result::Err(RewriteError::PermutationLimit) => true,
+                _ => false,
+            };
+        }
+        false
+    }
+}

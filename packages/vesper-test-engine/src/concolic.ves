@@ -294,16 +294,10 @@ fn divided(
     let mut quotient = constant(zero, 0, width);
     for step in 0..width {
         let bit = (width -% 1) -% step;
-        let mut shifted = ChunkSeq::new[u64]();
-        shifted.push(a.try_get(bit).unwrap_or(0));
-        shifted.extend(in rest.as_slice()[0..width]);
-        let below = unsigned_less(
-            inout graph,
-            in extended(in shifted.as_slice(), false, zero, wide),
-            in extended(in divisor.as_slice(), false, zero, wide),
-        )?;
-        let reduced = subtract(inout graph, in shifted, in divisor, zero)?;
-        rest = chosen(inout graph, below, in shifted.as_slice(), in reduced.as_slice())?;
+        let partial = shifted(in rest.as_slice(), 1, true, a.try_get(bit).unwrap_or(0));
+        let below = unsigned_less(inout graph, in partial, in divisor)?;
+        let reduced = subtract(inout graph, in partial, in divisor, zero)?;
+        rest = chosen(inout graph, below, in partial.as_slice(), in reduced.as_slice())?;
         let _ = quotient.try_set(bit, negated(below));
     }
     if remainder {
@@ -329,6 +323,130 @@ fn shifted(in value: Slice[u64], count: u64, leftward: bool, fill: u64) -> Chunk
         result.push(bit);
     }
     result
+}
+
+// An arithmetic right shift by a drawn count. The wrapping operations use
+// the count modulo the machine width, so only log2(width) low bits select
+// stages. Every stage retains the original sign bit as its fill.
+fn arithmetic_wrapping_shift(
+    inout graph: Builder,
+    in value: Slice[u64],
+    in count: Slice[u64],
+) -> Option[ChunkSeq[u64]] {
+    let width = value.len();
+    if width == 0 || width > WIDTH_64 || count.len() != width || (width & (width -% 1)) != 0 {
+        return Option::None;
+    }
+    let fill = value.try_get(width -% 1)?;
+    let mut previous = ChunkSeq::new[u64]();
+    previous.extend(in value);
+    let mut step = 1u64;
+    let mut bit = 0u64;
+    while step < width {
+        let control = count.try_get(bit)?;
+        let next = shifted(in previous.as_slice(), step, false, fill);
+        previous = chosen(inout graph, control, in next.as_slice(), in previous.as_slice())?;
+        step = step *% 2;
+        bit = bit +% 1;
+    }
+    Option::Some(previous)
+}
+
+// Construct the exact symbolic node encoding produced by @vesper/run.
+fn shift_test_node(inout nodes: ChunkSeq[u64], op: u64, kind: u8, a: u64, b: u64, k: u64) {
+    nodes.push(op);
+    nodes.push(widen_u64(kind));
+    nodes.push(a);
+    nodes.push(b);
+    nodes.push(k);
+}
+
+// Keep the first branch (count >= width) and flip the second (shift
+// result equals target). Replay the resulting count with the actual
+// Vesper wrapping shift operator, not the circuit helper.
+fn shift_candidate(kind: u8, value: u64, target: u64, count: u64, op: u8) -> bool {
+    let width = width_of_kind(kind);
+    let mut nodes = ChunkSeq::new[u64]();
+    shift_test_node(inout nodes, SYM_DRAW, K_U8, 0, 0, 0);
+    shift_test_node(inout nodes, SYM_CONST, K_U8, 0, 0, width);
+    shift_test_node(inout nodes, widen_u64(B_GE), K_U8, 1, 2, 0);
+    shift_test_node(inout nodes, SYM_CONST, kind, 0, 0, value);
+    shift_test_node(inout nodes, widen_u64(op), kind, 4, 1, 0);
+    shift_test_node(inout nodes, SYM_CONST, kind, 0, 0, target);
+    shift_test_node(inout nodes, widen_u64(B_EQ), kind, 5, 6, 0);
+    let mut path = ChunkSeq::new[u64]();
+    path.push(3);
+    path.push(1);
+    path.push(1);
+    path.push(7);
+    path.push(0);
+    path.push(2);
+    let mut values = ChunkSeq::new[u64]();
+    values.push(width);
+    let mut bounds = ChunkSeq::new[u64]();
+    bounds.push((width *% 2) -% 1);
+    let found = candidates(
+        in nodes.as_slice(),
+        in path.as_slice(),
+        in values.as_slice(),
+        in bounds.as_slice(),
+    );
+    let Option::Some(first) = found.words.try_get(0) else {
+        return false;
+    };
+    if first < width || first >= width *% 2 || (first & (width -% 1)) != count {
+        return false;
+    }
+    let replay = if kind == K_I8 {
+        widen_u64(wrapping_u8(wrapping_i8(value) >>% first))
+    } else if kind == K_I16 {
+        widen_u64(wrapping_u16(wrapping_i16(value) >>% first))
+    } else {
+        wrapping_u64(wrapping_i64(value) >>% first)
+    };
+    replay == target
+}
+
+test {
+    fn test_concolic_wrapping_signed_shift_negative() -> bool {
+        // -128 >>% 3 == -16 (low eight bits).
+        shift_candidate(K_I8, 128, 240, 3, B_WSHR) && shift_candidate(K_I8, 128, 255, 7, B_BSHR)
+    }
+
+    fn test_concolic_wrapping_signed_shift_positive() -> bool {
+        // 16384 >>% 13 == 2, where a sign-extended fill would be wrong.
+        shift_candidate(K_I16, 16384, 2, 13, B_WSHR)
+    }
+
+    fn test_concolic_wrapping_signed_shift_wide() -> bool {
+        // The signed minimum shifts to -1 at the last bit.
+        shift_candidate(K_I64, 9223372036854775808, 18446744073709551615, 63, B_WSHR)
+    }
+
+    fn test_concolic_checked_signed_shift_still_declines() -> bool {
+        let mut nodes = ChunkSeq::new[u64]();
+        shift_test_node(inout nodes, SYM_DRAW, K_U8, 0, 0, 0);
+        shift_test_node(inout nodes, SYM_CONST, K_I8, 0, 0, 128);
+        shift_test_node(inout nodes, widen_u64(B_SHR), K_I8, 2, 1, 0);
+        shift_test_node(inout nodes, SYM_CONST, K_I8, 0, 0, 255);
+        shift_test_node(inout nodes, widen_u64(B_EQ), K_I8, 3, 4, 0);
+        let mut path = ChunkSeq::new[u64]();
+        path.push(5);
+        path.push(0);
+        path.push(1);
+        let mut values = ChunkSeq::new[u64]();
+        values.push(0);
+        let mut bounds = ChunkSeq::new[u64]();
+        bounds.push(15);
+        candidates(
+            in nodes.as_slice(),
+            in path.as_slice(),
+            in values.as_slice(),
+            in bounds.as_slice(),
+        )
+            .ends
+            .is_empty()
+    }
 }
 
 // The bits of a solved draw over its inputs: a true input keeps the run's bit,
@@ -405,7 +523,12 @@ fn binary_bits(inout circuit: Circuit, in nodes: Slice[u64], node: u64) -> Optio
             return Option::Some(shifted(in a.as_slice(), count, leftward, fill));
         }
         if arithmetic {
-            return Option::None;
+            // A checked shift still needs an in-range count. Do not model
+            // that operation with the wrapping shift circuit.
+            if op == B_SHR {
+                return Option::None;
+            }
+            return arithmetic_wrapping_shift(inout circuit.graph, in a.as_slice(), in b.as_slice());
         }
         return wrapping_shift(inout circuit.graph, in a, in b, leftward);
     }
@@ -660,6 +783,10 @@ fn slice_path(
     steps
 }
 
+fn branch_key(in path: Slice[u64], base: u64) -> u64 {
+    (at(in path, base +% STEP_SITE) << 1) | at(in path, base +% STEP_TAKEN)
+}
+
 // New tapes for a run that recorded `nodes` and `path` while drawing `values`,
 // each within its bound of `bounds`. Later branches come first: they are the
 // deepest.
@@ -672,7 +799,6 @@ pub fn candidates(
     let mut found = Candidates { words: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() };
     let sets = dependencies(in nodes);
     let count = path.len() / SYM_STEP_WORDS;
-    let mut tried = ChunkSeq::new[u64]();
     let mut target = count;
     while target != 0 && found.ends.len() < MAX_CANDIDATES {
         target = target -% 1;
@@ -680,19 +806,24 @@ pub fn candidates(
         if at(in sets.as_slice(), at(in path, at_step)) == 0 {
             continue;
         }
-        // One word per site and direction tried.
-        let direction = (at(in path, at_step +% STEP_SITE) << 1)
-            | at(in path, at_step +% STEP_TAKEN);
+        // The suffix has already been visited, deepest first. Count
+        // only steps that refer to a draw, just as the solver does.
+        let direction = branch_key(in path, at_step);
         let mut tries: u64 = 0;
-        for i in 0..tried.len() {
-            if at(in tried.as_slice(), i) == direction {
+        for i in (target +% 1)..count {
+            let later = i *% SYM_STEP_WORDS;
+            if branch_key(in path, later) == direction
+                && at(in sets.as_slice(), at(in path, later)) != 0
+            {
                 tries = tries +% 1;
+                if tries >= TRIES_PER_DIRECTION {
+                    break;
+                }
             }
         }
         if tries >= TRIES_PER_DIRECTION {
             continue;
         }
-        tried.push(direction);
         let mut solved: u64 = 0;
         let steps = slice_path(in path, in sets.as_slice(), target, inout solved);
         if let Option::Some(tape) = solve(
@@ -708,4 +839,102 @@ pub fn candidates(
         }
     }
     found
+}
+
+// A property has a small deterministic case budget. Spend part of it on
+// unexplored outcomes of branches actually reached on a draw. A suggestion
+// is only an input to the next ordinary execution, never a verdict.
+const PROPERTY_SEARCHES: u64 = 8;
+const PROPERTY_BRANCHES: u64 = 64;
+// The returned Boolean is a branch above every block, pattern and guard.
+pub const RETURN_SITE: u64 = 4294967297;
+
+pub struct Suggestion {
+    values: ChunkSeq[u64],
+    schedule: ChunkSeq[u64],
+}
+
+pub struct PropertySearch {
+    seen: ChunkSeq[u64],
+    pending: ChunkSeq[Suggestion],
+    remaining: u64,
+}
+
+pub fn property_search() -> PropertySearch {
+    PropertySearch {
+        seen: ChunkSeq::new[u64](),
+        pending: ChunkSeq::new[Suggestion](),
+        remaining: PROPERTY_SEARCHES,
+    }
+}
+
+pub fn searching(in tracker: PropertySearch) -> bool {
+    tracker.remaining != 0 && tracker.seen.len() < PROPERTY_BRANCHES
+}
+
+pub fn suggested(inout tracker.{pending}: PropertySearch) -> Suggestion {
+    match tracker.pending.pop() {
+        Option::Some(next) => next,
+        Option::None => Suggestion { values: ChunkSeq::new[u64](), schedule: ChunkSeq::new[u64]() },
+    }
+}
+
+fn newly_seen(inout seen: ChunkSeq[u64], in path: Slice[u64]) -> bool {
+    let mut novel = false;
+    for i in 0..(path.len() / SYM_STEP_WORDS) {
+        if seen.len() >= PROPERTY_BRANCHES {
+            break;
+        }
+        let base = i *% SYM_STEP_WORDS;
+        let key = branch_key(in path, base);
+        let mut known = false;
+        for value in seen.as_slice() {
+            if value == key {
+                known = true;
+                break;
+            }
+        }
+        if !known {
+            seen.push(key);
+            novel = true;
+        }
+    }
+    novel
+}
+
+pub fn explore_property(
+    inout tracker: PropertySearch,
+    in nodes: Slice[u64],
+    in path: Slice[u64],
+    in values: Slice[u64],
+    in bounds: Slice[u64],
+    in schedule: Slice[u64],
+) {
+    if !searching(in tracker) || path.is_empty() {
+        return;
+    }
+    let cap = PROPERTY_BRANCHES *% SYM_STEP_WORDS;
+    let length = if path.len() > cap { cap } else { path.len() };
+    if !newly_seen(inout tracker.seen, in path[0..length]) {
+        return;
+    }
+    tracker.remaining = tracker.remaining -% 1;
+    let found = candidates(in nodes, in path[0..length], in values, in bounds);
+    // Pop the deepest alternative first. Keep the schedule separate so
+    // changing the number of values cannot shift a scheduling choice.
+    let mut i = found.ends.len();
+    while i != 0 {
+        let end = at(in found.ends.as_slice(), i -% 1);
+        i = i -% 1;
+        let start = if i == 0 {
+            0
+        } else {
+            at(in found.ends.as_slice(), i -% 1)
+        };
+        let mut words = ChunkSeq::new[u64]();
+        words.extend(in found.words.as_slice()[start..end]);
+        let mut sleeps = ChunkSeq::new[u64]();
+        sleeps.extend(in schedule);
+        tracker.pending.push(Suggestion { values: words, schedule: sleeps });
+    }
 }

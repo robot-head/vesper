@@ -1,0 +1,275 @@
+// A handler clause borrows a binding that is not copy: what the clause, the
+// handled body and the code around them change in it is one value. A copy
+// binding is a snapshot, and so is a binding the clauses only read copy fields
+// of.
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+effect Ask {
+    fn ask() -> u64;
+}
+
+effect Tell {
+    fn tell(n: u64) -> u64;
+}
+
+struct Tally {
+    n: u64,
+    text: String,
+}
+
+copy struct Point {
+    n: u64,
+}
+
+fn tally() -> Tally {
+    Tally { n: 0, text: String::new() }
+}
+
+fn a_field_the_clause_writes() -> u64 {
+    let mut t = tally();
+    let r = handle Ask in {
+        let a = Ask::ask();
+        let b = Ask::ask();
+        a *% 10 +% b
+    } with {
+        return v => v,
+        ask(k) => {
+            t.n +%= 1;
+            k(t.n)
+        },
+    };
+    r *% 10 +% t.n
+}
+
+fn a_string_the_clause_grows() -> u64 {
+    let mut s = String::new();
+    let r = handle Ask in {
+        let a = Ask::ask();
+        let b = Ask::ask();
+        a +% b
+    } with {
+        return v => v,
+        ask(k) => {
+            s.push_str("abc");
+            k(s.len())
+        },
+    };
+    r *% 100 +% s.len()
+}
+
+fn a_field_the_body_writes() -> u64 {
+    let mut t = tally();
+    handle Ask in {
+        t.n = 7;
+        t.text.push_str("ab");
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => k(t.n *% 10 +% t.text.len()),
+    }
+}
+
+fn a_string_the_body_grows() -> u64 {
+    let mut s = String::new();
+    handle Ask in {
+        let mut i: u64 = 0;
+        while i < 40 decreases 40 -% i {
+            s.push_str("x");
+            i +%= 1;
+        }
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => k(s.len()),
+    }
+}
+
+fn changes_around_a_resume() -> u64 {
+    let mut s = String::new();
+    let r = handle Ask in {
+        let a = Ask::ask();
+        s.push_str("bb");
+        a
+    } with {
+        return v => v,
+        ask(k) => {
+            s.push_str("a");
+            let got = k(1);
+            s.push_str("cccc");
+            got
+        },
+    };
+    r *% 100 +% s.len()
+}
+
+fn the_return_clause() -> u64 {
+    let mut t = tally();
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => {
+            t.n = 3;
+            t.text.push_str("abc");
+            v
+        },
+        ask(k) => k(1),
+    };
+    r *% 100 +% t.n *% 10 +% t.text.len()
+}
+
+fn abort() -> u64 eff [Fail[u64]] {
+    Fail::raise(7)
+}
+
+fn a_raise_clause() -> u64 {
+    let mut t = tally();
+    let r = handle Fail[u64] in {
+        abort()
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            t.n = e;
+            1
+        },
+    };
+    r *% 10 +% t.n
+}
+
+// A clause that never resumes moves the binding out, with what the body
+// wrote to it.
+fn moved_out_after_a_write() -> u64 {
+    let mut t = tally();
+    let r = handle Fail[u64] in {
+        t.n = 5;
+        abort();
+        tally()
+    } with {
+        return v => v,
+        raise(_e, _k) => t,
+    };
+    r.n
+}
+
+fn a_copy_field_read_alone() -> u64 {
+    let mut t = tally();
+    handle Ask in {
+        t.n = 7;
+        t.text.push_str("ab");
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => k(t.n),
+    }
+}
+
+fn copies_are_snapshots() -> u64 {
+    let mut n: u64 = 0;
+    let mut p = Point { n: 0 };
+    let r = handle Ask in {
+        n = 4;
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            n +%= 1;
+            p.n = 2;
+            k(n)
+        },
+    };
+    r *% 100 +% n *% 10 +% p.n
+}
+
+// The instance's type says that the capture is copy.
+fn a_generic_copy_capture[T: copy](x: T, other: T, in pick: fn(T) -> u64) -> u64 {
+    let mut kept = x;
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            kept = other;
+            k(pick(kept))
+        },
+    };
+    r *% 10 +% pick(kept)
+}
+
+// A clause's own local or pattern named like a capture is not a use of it.
+fn a_local_of_the_same_name() -> u64 {
+    let mut t = tally();
+    handle Ask in {
+        t.n = 7;
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            let n = t.n;
+            let t = String::new();
+            k(n *% 10 +% t.len())
+        },
+    }
+}
+
+fn a_pattern_of_the_same_name() -> u64 {
+    let mut t = tally();
+    handle Tell in {
+        t.n = 7;
+        Tell::tell(3)
+    } with {
+        return v => v *% 10 +% t.n,
+        tell(t, k) => k(t +% 1),
+    }
+}
+
+fn main() -> u64 {
+    let mut wrong: u64 = 0;
+    if a_field_the_clause_writes() != 122 {
+        wrong +%= 1;
+    }
+    if a_string_the_clause_grows() != 906 {
+        wrong +%= 2;
+    }
+    if a_field_the_body_writes() != 72 {
+        wrong +%= 4;
+    }
+    if a_string_the_body_grows() != 40 {
+        wrong +%= 8;
+    }
+    if changes_around_a_resume() != 107 {
+        wrong +%= 16;
+    }
+    if the_return_clause() != 133 {
+        wrong +%= 32;
+    }
+    if a_raise_clause() != 17 {
+        wrong +%= 64;
+    }
+    if moved_out_after_a_write() != 5 {
+        wrong +%= 128;
+    }
+    if copies_are_snapshots() != 140 {
+        wrong +%= 256;
+    }
+    if a_copy_field_read_alone() != 0 {
+        wrong +%= 512;
+    }
+    if a_generic_copy_capture[u64](1, 2, |n: u64| -> u64 {
+        n
+    })
+        != 21
+    {
+        wrong +%= 1024;
+    }
+    if a_local_of_the_same_name() != 0 {
+        wrong +%= 2048;
+    }
+    if a_pattern_of_the_same_name() != 40 {
+        wrong +%= 4096;
+    }
+    wrong
+}
+
+test {
+    @test
+    fn every_change_is_kept() -> bool { main() == 0 }
+}

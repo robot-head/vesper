@@ -1,0 +1,238 @@
+// Value and scheduling decisions have independent streams, as in the
+// property-test prelude. Replay never silently substitutes fresh entropy.
+use @vesper/crucible::{
+    DrawCode,
+    Outcome,
+    Rng,
+    shrinker_candidate,
+    shrinker_new,
+    shrinker_next,
+    shrinker_record,
+    source_draw,
+};
+
+const SCHEDULE_STREAM: u64 = 0x9e3779b97f4a7c15;
+pub const MAX_DRAWS: u64 = 65536;
+
+pub struct Channel {
+    rng: Rng,
+    input: ChunkSeq[u64],
+    pub words: ChunkSeq[u64],
+}
+
+pub struct ChoiceTape {
+    pub values: Channel,
+    pub schedule: Channel,
+    random: bool,
+    pub valid: bool,
+}
+
+fn channel(seed: u64) -> Channel {
+    Channel { rng: Rng { word: seed }, input: ChunkSeq::new[u64](), words: ChunkSeq::new[u64]() }
+}
+
+pub fn seeded(seed: u64) -> ChoiceTape {
+    ChoiceTape {
+        values: channel(seed),
+        schedule: channel(seed ^ SCHEDULE_STREAM),
+        random: true,
+        valid: true,
+    }
+}
+
+pub fn replay(in values: Slice[u64], in schedule: Slice[u64]) -> ChoiceTape {
+    let mut tape = seeded(0);
+    tape.random = false;
+    tape.values.input.extend(in values);
+    tape.schedule.input.extend(in schedule);
+    tape
+}
+
+fn take(inout channel.{input, rng, words}: Channel, random: bool, max: u64) -> Option[u64] {
+    let pos = channel.words.len();
+    let word = channel.input.try_get(pos);
+    let d = source_draw(
+        inout channel.rng,
+        word.is_some(),
+        word.unwrap_or(0),
+        pos,
+        MAX_DRAWS,
+        max,
+        random,
+        false,
+        0,
+    );
+    if d.code != DrawCode::Ok {
+        return Option::None;
+    }
+    channel.words.push(d.value);
+    Option::Some(d.value)
+}
+
+fn exact(in c: Channel) -> bool {
+    if c.input.len() != c.words.len() {
+        return false;
+    }
+    for i in 0..c.input.len() {
+        if c.input.try_get(i) != c.words.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+impl ChoiceTape {
+    pub fn draw(
+        inout self.{schedule, valid, values, random}: ChoiceTape,
+        max_inclusive: u64,
+        schedule: bool,
+    ) -> u64 {
+        let random = self.random;
+        let next = if schedule {
+            take(inout self.schedule, random, max_inclusive)
+        } else {
+            take(inout self.values, random, max_inclusive)
+        };
+        match next {
+            Option::Some(word) => word,
+            Option::None => {
+                self.valid = false;
+                0
+            },
+        }
+    }
+
+    pub fn exact_replay(in self) -> bool {
+        self.valid && !self.random && exact(in self.values) && exact(in self.schedule)
+    }
+}
+
+pub fn with_source[T](sink tape: ChoiceTape, body: fn() -> T eff [FuzzSource]) -> (T, ChoiceTape) {
+    handle FuzzSource state cursor = tape in {
+        body()
+    } with {
+        return (value, cursor) => (value, cursor),
+        draw_u64_bounded(max, cursor, k) => {
+            let mut next = cursor;
+            let word = next.draw(max, false);
+            k(word, sink next)
+        },
+        draw_schedule(max, cursor, k) => {
+            let mut next = cursor;
+            let word = next.draw(max, true);
+            k(word, sink next)
+        },
+        assume_guard(cond, cursor, k) => {
+            let mut next = cursor;
+            next.valid = next.valid && cond;
+            k((), sink next)
+        },
+    }
+}
+
+pub struct Trial {
+    pub failure: Option[u64],
+    pub tape: ChoiceTape,
+}
+
+fn one_pass(
+    sink trial: Trial,
+    schedule: bool,
+    limit: u64,
+    run: fn(sink ChoiceTape) -> Trial,
+) -> Trial {
+    let kind = trial.failure;
+    let mut initial = ChunkSeq::new[u64]();
+    if schedule {
+        initial.extend(in trial.tape.schedule.words.as_slice());
+    } else {
+        initial.extend(in trial.tape.values.words.as_slice());
+    }
+    let mut shrinker = shrinker_new(sink initial, limit);
+    let mut best = trial;
+    loop {
+        if !shrinker_next(inout shrinker) {
+            break;
+        }
+        let candidate = shrinker_candidate(in shrinker);
+        let input = if schedule {
+            replay(in best.tape.values.words.as_slice(), in candidate.as_slice())
+        } else {
+            replay(in candidate.as_slice(), in best.tape.schedule.words.as_slice())
+        };
+        let actual = run(sink input);
+        let result: u64 = if !actual.tape.valid {
+            Outcome::Invalid
+        } else if actual.failure == kind {
+            Outcome::FailedSameKind
+        } else {
+            Outcome::Other
+        };
+        let accepted = if schedule {
+            shrinker_record(inout shrinker, result, in actual.tape.schedule.words.as_slice())
+        } else {
+            shrinker_record(inout shrinker, result, in actual.tape.values.words.as_slice())
+        };
+        if accepted {
+            best = actual;
+        }
+    }
+    best
+}
+
+pub fn minimize(
+    sink trial: Trial,
+    limit_per_stream: u64,
+    run: fn(sink ChoiceTape) -> Trial,
+) -> Trial {
+    if trial.failure.is_none() || !trial.tape.valid {
+        return trial;
+    }
+    let values = one_pass(sink trial, false, limit_per_stream, run);
+    one_pass(sink values, true, limit_per_stream, run)
+}
+
+test {
+    fn repro(sink tape: ChoiceTape) -> Trial {
+        let (failed, used) = with_source[bool](
+            sink tape,
+            || {
+                let value = FuzzSource::draw_u64_bounded(100);
+                let position = FuzzSource::draw_schedule(100);
+                value >= 3 && position >= 1
+            },
+        );
+        Trial {
+            failure: if failed {
+                Option::Some(7)
+            } else {
+                Option::None
+            },
+            tape: used,
+        }
+    }
+
+    fn test_strict_and_shortlex_replay() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(25);
+        let initial = repro(replay(in words.as_slice(), in words.as_slice()));
+        let minimal = minimize(sink initial, 100, repro);
+        let final_run = repro(replay(
+            in minimal.tape.values.words.as_slice(),
+            in minimal.tape.schedule.words.as_slice(),
+        ));
+        words.clear();
+        let empty = repro(replay(in words.as_slice(), in words.as_slice()));
+        !empty.tape.valid
+            && final_run.tape.exact_replay()
+            && final_run.failure == Option::Some(7)
+            && final_run.tape.values.words.try_get(0) == Option::Some(3)
+            && final_run.tape.schedule.words.try_get(0) == Option::Some(1)
+    }
+}
+
+pub linear effect FuzzSource {
+    fn draw_u64_bounded(max_inclusive: u64) -> u64;
+    fn draw_schedule(max_inclusive: u64) -> u64;
+    fn assume_guard(cond: bool);
+}

@@ -9,29 +9,62 @@ use @vesper/pulse::select::{
     any_driver_cancel_all,
     any_driver_close,
     any_driver_pending,
-    any_driver_poll,
     any_driver_submit,
     host_file,
+    scheduler_poll,
 };
 
-use self::runtime::{Completion, Completions, Driver, Request};
+use self::runtime::{Completion, Completions, Driver, EIO, Request};
+
+copy struct Ticket {
+    id: u64,
+    task: u64,
+    generation: u64,
+}
+
+const LAST_SERIAL: u64 = 18_446_744_073_709_551_615;
 
 pub struct KernelDriver {
+    issued: u64,
     any: AnyDriver,
+    tickets: ChunkSeq[Ticket],
 }
 
 pub fn kernel_driver(sink any: AnyDriver) -> KernelDriver {
-    KernelDriver { any }
+    KernelDriver { any, issued: 0, tickets: ChunkSeq::new[Ticket]() }
 }
 
 /// Close the driver: the number of requests it abandoned.
 pub fn kernel_driver_close(sink driver: KernelDriver) -> u64 eff [Ffi[PulseSys]] {
-    let KernelDriver { any } = driver;
+    let KernelDriver { any, issued: _, tickets: _ } = driver;
     any_driver_close(sink any)
 }
 
+// The kernel names a unique request, even when a single task has already
+// submitted its next read. A late or duplicate packet has no matching ticket.
+fn retire(inout tickets: ChunkSeq[Ticket], id: u64, task: u64) -> Option[u64] {
+    for i in 0..tickets.len() {
+        if let Option::Some(ticket) = tickets.try_get(i) {
+            if ticket.id == id && ticket.task == task {
+                if let Option::Some(last) = tickets.pop() {
+                    let _ = tickets.try_set(i, last);
+                }
+                return Option::Some(ticket.generation);
+            }
+        }
+    }
+    Option::None
+}
+
 impl Driver for KernelDriver {
+    fn issued(in self) -> u64 {
+        self.issued
+    }
+
     fn submit(inout self, request: Request) -> u32 eff [Ffi[PulseSys]] {
+        if self.issued == LAST_SERIAL {
+            return wrapping_u32(EIO);
+        }
         let mut buffer = ChunkSeq::with_capacity[u8](request.len);
         buffer.resize(request.len, 0);
         match any_driver_submit(
@@ -42,28 +75,55 @@ impl Driver for KernelDriver {
             request.offset,
             request.task,
         ) {
-            Result::Ok(_id) => 0,
+            Result::Ok(id) => {
+                self.issued = self.issued +% 1;
+                self.tickets
+                    .push(Ticket { id: id.bits, task: request.task, generation: self.issued });
+                0
+            }
             Result::Err(errno) => errno,
         }
     }
 
     fn poll(inout self, wait: bool, inout done: Completions) -> u32 eff [Ffi[PulseSys]] {
-        let polled = any_driver_poll(inout self.any, wait);
+        let polled = scheduler_poll(inout self.any, wait);
+        done.retry_wait = wait
+            && polled.error == 0
+            && polled.completions.is_empty()
+            && any_driver_pending(in self.any) != 0;
+        let mut error = polled.error;
         for i in 0..polled.completions.len() {
             match polled.completions.try_get(i) {
                 Option::Some(completed) => {
+                    let task = completed.token;
+                    let generation = match retire(inout self.tickets, completed.id.bits, task) {
+                        Option::Some(generation) => generation,
+                        Option::None => {
+                            if error == 0 {
+                                error = wrapping_u32(EIO);
+                            }
+                            continue;
+                        }
+                    };
                     let start = done.data.len();
                     let len = if completed.ok { completed.len } else { 0 };
-                    for k in 0..len {
-                        done.data.push(polled.data.try_get(completed.start +% k).unwrap_or(0));
+                    let mut errno = if completed.ok { 0 } else { completed.errno };
+                    if completed.ok
+                        && (completed.start > polled.data.len()
+                            || len > polled.data.len() -% completed.start
+                            || completed.bytes != len)
+                    {
+                        errno = wrapping_u32(EIO);
+                    } else if len > 0 {
+                        let end = completed.start +% len;
+                        done.data.extend(in polled.data[completed.start..end]);
                     }
-                    let errno = if completed.ok { 0 } else { completed.errno };
-                    done.items.push(Completion { task: completed.token, errno, start, len });
+                    done.items.push(Completion { task, generation, errno, start, len });
                 }
                 Option::None => {}
             }
         }
-        polled.error
+        error
     }
 
     fn pending(in self) -> u64 {

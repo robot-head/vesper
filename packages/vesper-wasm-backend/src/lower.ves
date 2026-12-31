@@ -14,6 +14,7 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::{EffNode, RowNode, TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::world::{bounds_new, is_copy_type};
 use @vesper/library-ir::drops::Table;
 use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
 use @vesper/place-ir::box_slots::{
@@ -433,9 +434,6 @@ copy struct NameSlot {
 }
 
 const SEQ_ARGUMENTS: u64 = 2;
-// The word of a sequence operation's argument that holds its root name,
-// plus one.
-const SEQ_ROOT_AT: u64 = 2;
 // Offsets from the value operand of Bind to the constructor arity and
 // its first subpattern. PATTERN_BIND_SYM is relative to that subpattern.
 const BIND_FIELDS: u64 = 6;
@@ -526,6 +524,7 @@ fn bind_read(
 // The initial word of `note_filled_box`'s first global: above every address.
 const NO_FILLED_BOX: i64 = -1;
 const MISSING_BOX_SLOT: u64 = 246;
+const MISSING_EVIDENCE: u64 = 244;
 const INVALID_TUPLE_BINDING: u64 = 172;
 const UNKNOWN_CONSTRUCTOR_FIELD: u64 = 195;
 
@@ -884,9 +883,9 @@ fn bool_at(in flags: Slice[bool], i: u64) -> bool {
 // (by_label) take the handler `fallbacks[i]` holds, and the rest keep theirs.
 struct LabelBindings {
     labels: ChunkSeq[u32],
-    sources: ChunkSeq[u32],
+    sources: ChunkSeq[Option[u32]],
     optional: ChunkSeq[bool],
-    fallbacks: ChunkSeq[u32],
+    fallbacks: ChunkSeq[Option[u32]],
     t0: ChunkSeq[u64],
     tn: ChunkSeq[u64],
     targets: ChunkSeq[u32],
@@ -994,7 +993,7 @@ pub struct L {
     // Single-instance scratch for match-only try_get results (tag and
     // payload), or 0 before the first use.
     option_scratch: u64,
-    wide_fns: ChunkSeq[u32],
+    wide_fns: ChunkSeq[Option[u32]],
     // type display -> `$copy` function + 1
     copy_fns: ChunkSeq[u32],
     // type display -> `$rewalk` function + 1
@@ -1186,7 +1185,7 @@ const INLINE_HEAP_SHARED: u64 = 8589934592;
 const BOX_VALUE: u64 = 3;
 const VARIANT_TAG_WORDS: u64 = 1;
 
-fn boxed_data(in ctx: Cx, fi: u64, block: u64, at: u64) -> u64 {
+fn boxed_data(in ctx: Cx, fi: u64, block: u64, at: u64) -> Option[u64] {
     let f = ctx.ir.program.function(fi);
     let mut current = block;
     let mut value = widen_u64(ctx.ir.program.inst(at).dest);
@@ -1200,26 +1199,26 @@ fn boxed_data(in ctx: Cx, fi: u64, block: u64, at: u64) -> u64 {
                 if ctx.names.has_prefix(label, in REUSE_PREFIX.as_bytes())
                     || ctx.names.spells(label, in BOX_IN_CALLER.as_bytes())
                 {
-                    return use_.a;
+                    return Option::Some(use_.a);
                 }
             }
-            return NONE64;
+            return Option::None;
         }
         if b.term != Term::Jump
             || ctx.ir.word(inc(b.ta)) != 1
             || ctx.ir.word(add(b.ta, JUMP_VALUES)) != value
         {
-            return NONE64;
+            return Option::None;
         }
         current = ctx.ir.word(b.ta);
         let (params, count) = ctx.ir.block_params(fi, current);
         if count != 1 {
-            return NONE64;
+            return Option::None;
         }
         value = ctx.ir.word(params);
         next = ctx.ir.program.block(add(f.b0, current)).i0;
     }
-    NONE64
+    Option::None
 }
 
 // A box has a pointer-sized value and, when the module reconstructs
@@ -1248,7 +1247,7 @@ fn box_storage(in ctx: Cx) -> u64 {
             let b = ctx.ir.program.block(add(f.b0, bi));
             for at in b.i0..add(b.i0, b.ic) {
                 let instr = ctx.ir.program.inst(at);
-                if instr.op == Op::Data && boxed_data(in ctx, fi, bi, at) != NONE64 {
+                if instr.op == Op::Data && boxed_data(in ctx, fi, bi, at).is_some() {
                     let width = add(ctx.ir.word(inc(instr.a)), VARIANT_TAG_WORDS);
                     if width > widest {
                         widest = width;
@@ -1494,7 +1493,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         strings: ChunkSeq::new[u64](),
         tables: ChunkSeq::new[u64](),
         option_scratch: 0,
-        wide_fns: ChunkSeq::new[u32](),
+        wide_fns: ChunkSeq::new[Option[u32]](),
         copy_fns: ChunkSeq::new[u32](),
         recopy_fns: ChunkSeq::new[u32](),
         hfns: ChunkSeq::new[HFns](),
@@ -1563,7 +1562,7 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         strings: ChunkSeq::new[u64](),
         tables: copy_seq[u64](in src.tables),
         option_scratch: src.option_scratch,
-        wide_fns: copy_seq[u32](in src.wide_fns),
+        wide_fns: copy_seq[Option[u32]](in src.wide_fns),
         copy_fns: copy_seq[u32](in src.copy_fns),
         recopy_fns: copy_seq[u32](in src.recopy_fns),
         hfns: copy_seq[HFns](in src.hfns),
@@ -1726,12 +1725,12 @@ impl L {
         }
     }
 
-    fn role_of(in self, key: u32) -> u8 {
+    fn role_of(in self, key: u32) -> Option[u8] {
         let found = self.plan.find(key);
         if found == 0 {
-            255
+            Option::None
         } else {
-            self.plan.inst(found -% 1).role
+            Option::Some(self.plan.inst(found -% 1).role)
         }
     }
 
@@ -1963,17 +1962,31 @@ impl L {
         0
     }
 
-    // The evidence global of key `key`, or NONE32.
-    pub fn env_global(in self, key: u32) -> u32 {
-        if key == NONE32 {
-            return NONE32;
-        }
+    // The evidence global of key `key`.
+    pub fn env_global(in self, key: u32) -> Option[u32] {
         for n in 0..self.env_keys.len() {
             if u32_at(in self.env_keys, n) == key {
-                return u32_at(in self.env_globals, n);
+                return Option::Some(u32_at(in self.env_globals, n));
             }
         }
-        NONE32
+        Option::None
+    }
+
+    fn env_global_of(in self, key: Option[u32]) -> Option[u32] {
+        match key {
+            Option::Some(found) => self.env_global(found),
+            Option::None => Option::None,
+        }
+    }
+
+    // The evidence global of a key the plan lists, as every key a handler
+    // installs is.
+    pub fn installed_global(in self, key: u32) -> u32 eff [Fail[WErr]] {
+        let Option::Some(global) = self.env_global(key) else {
+            Fail::raise(werr(K_INVALID, 0, MISSING_EVIDENCE));
+            return 0;
+        };
+        global
     }
 
     fn flush_helpers(inout self) eff [Fail[WErr]] {
@@ -2080,15 +2093,14 @@ impl L {
         let label_values = saved +% wrapping_u32(nkeys);
         let installed = label_values +% wrapping_u32(n_labels);
         for n in 0..n_labels {
-            let source = u32_at(in bindings.sources, n);
-            if source == NONE32 {
+            let Option::Some(Option::Some(source)) = bindings.sources.try_get(n) else {
                 Fail::raise(werr(K_INVALID, 0, 112));
-            }
+                return;
+            };
             let found = installed +% wrapping_u32(n);
             code.global_get(source);
             code.tee(found);
-            let fallback = u32_at(in bindings.fallbacks, n);
-            if fallback != NONE32 {
+            if let Option::Some(Option::Some(fallback)) = bindings.fallbacks.try_get(n) {
                 code.global_get(fallback);
                 code.get(found);
                 code.op(OP_I64_EQZ);
@@ -3074,7 +3086,7 @@ impl L {
             let sig = self.ctx.facts.sig(sig_ref -% 1);
             for g in 0..sig.gen_count {
                 let generic = self.ctx.facts.gen(add(sig.gen_start, g));
-                if vars.get(generic.name) == NONE32 {
+                if vars.get(generic.name).is_none() {
                     self.cur_fn.generics.push(generic.name);
                 }
             }
@@ -3103,7 +3115,7 @@ impl L {
             }
             let cell = param.pass == TyPass::Inout
                 || inst.role == R_HANDLER_BODY
-                || i < captures && self.sequence_type(param.ty);
+                || i < captures && self.borrows(param.pass == TyPass::In, param.ty);
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell });
             index = index +% 1;
         }
@@ -3232,21 +3244,17 @@ impl L {
     }
 
     fn vty(inout self, value_id: u64) -> u32 {
-        let declared = self.ctx.ir.value_type(self.cur_fn.info, value_id);
-        let resolved = if declared == NONE32 {
-            self.infer()
-        } else {
-            declared
+        let resolved = match self.ctx.ir.value_type(self.cur_fn.info, value_id) {
+            Option::Some(declared) => declared,
+            Option::None => self.infer(),
         };
         self.subst(resolved)
     }
 
     fn local_type(inout self, name: u32) -> u32 {
-        let declared = self.ctx.ir.local_type(self.cur_fn.info, name);
-        let resolved = if declared == NONE32 {
-            self.infer()
-        } else {
-            declared
+        let resolved = match self.ctx.ir.local_type(self.cur_fn.info, name) {
+            Option::Some(declared) => declared,
+            Option::None => self.infer(),
         };
         self.subst(resolved)
     }
@@ -3452,7 +3460,10 @@ impl L {
             return false;
         }
         let fi = self.ctx.field_index(shape, 0, u32_at(in segs, last));
-        fi != NONE64 && self.ctx.declares_fn_field(shape, 0, fi)
+        match fi {
+            Option::Some(field) => self.ctx.declares_fn_field(shape, 0, field),
+            Option::None => false,
+        }
     }
 
     // A function value written to a variable takes the handlers the
@@ -3656,10 +3667,14 @@ impl L {
             if self.ctx.ir.param(add(nested_info.p0, k)).pass != TyPass::Inout {
                 continue;
             }
-            let alias = alias_of(in self.ctx, aliases_at, n_aliases, u32_at(in caps, k));
-            if alias == NONE32 {
+            let Option::Some(alias) = alias_of(
+                in self.ctx,
+                aliases_at,
+                n_aliases,
+                u32_at(in caps, k),
+            ) else {
                 continue;
-            }
+            };
             let index = self.slot_index(alias);
             if index != NONE64 {
                 self.reserve_cell(alias, index);
@@ -3859,7 +3874,7 @@ impl L {
             let mut roots = ChunkSeq::new[LoopRoot]();
             let mark = self.loop_mark(fn_index, x, in cfg, inout roots);
             self.cur_fn.code.open(OP_LOOP);
-            if mark != NONE32 {
+            if let Option::Some(mark) = mark {
                 self.leave_filled_boxes();
                 self.keep_filled_boxes(mark);
                 self.reclaim_iteration(mark, in roots);
@@ -4017,8 +4032,8 @@ impl L {
         self.flows_to_return(fn_index, succ, self.ctx.ir.word(add(param_at, pos)), inc(depth))
     }
 
-    // The callee key of call `dest`, or NONE32.
-    fn callee_key(in self, dest: u64) -> u32 {
+    // The callee key of call `dest`.
+    fn callee_key(in self, dest: u64) -> Option[u32] {
         self.plan.callee(self.cur_fn.inst, dest)
     }
 
@@ -4043,8 +4058,10 @@ impl L {
         if self.is_memory_intrinsic(n32(self.ctx.ir.word(instr.a))) {
             return false;
         }
-        let key = self.callee_key(widen_u64(instr.dest));
-        if key == NONE32 || !self.has_func(key) || self.role_of(key) != R_ORDINARY {
+        let Option::Some(key) = self.callee_key(widen_u64(instr.dest)) else {
+            return false;
+        };
+        if !self.has_func(key) || self.role_of(key) != Option::Some(R_ORDINARY) {
             return false;
         }
         let n_args = self.ctx.ir.word(inc(instr.a));
@@ -4078,10 +4095,10 @@ impl L {
 
     fn tail_call(inout self, at: u64) eff [Fail[WErr]] {
         let instr = self.ctx.ir.program.inst(at);
-        let key = self.callee_key(widen_u64(instr.dest));
-        if key == NONE32 {
+        let Option::Some(key) = self.callee_key(widen_u64(instr.dest)) else {
             Fail::raise(werr(K_INVALID, 0, 160));
-        }
+            return;
+        };
         let (passes, param_tys) = self.params_of(key);
         let mut cells = checkout(inout self.cur_fn.work.cells);
         self.cur_fn.cells_in_heap = true;
@@ -4117,9 +4134,9 @@ impl L {
         header: u64,
         in cfg: Cfg,
         inout roots: ChunkSeq[LoopRoot],
-    ) -> u32 eff [Fail[WErr]] {
+    ) -> Option[u32] eff [Fail[WErr]] {
         if self.cur_fn.heap_moves || self.ctx.facts.threads != 0 || self.module_pins {
-            return NONE32;
+            return Option::None;
         }
         let mut isolated = true;
         let mut written = checkout(inout self.cur_fn.work.ids);
@@ -4143,7 +4160,7 @@ impl L {
         inout roots: ChunkSeq[LoopRoot],
         inout isolated: bool,
         inout written: ChunkSeq[u32],
-    ) -> u32 eff [Fail[WErr]] {
+    ) -> Option[u32] eff [Fail[WErr]] {
         let fresh = self.iteration_bindings(
             fn_index,
             header,
@@ -4155,19 +4172,22 @@ impl L {
             let inst = self.cur_fn.inst;
             // A clause or handler body may hold a hole it captured.
             if self.module_holes && (inst.role == R_OP_CLAUSE || inst.role == R_HANDLER_BODY) {
-                return NONE32;
+                return Option::None;
             }
             if inst.role == R_OP_CLAUSE {
                 // The parked stack or CPS record predates this mark. Do
                 // not cross a resume or publish a new pointer to the frame.
                 if !isolated {
-                    return NONE32;
+                    return Option::None;
                 }
                 for i in 0..written.len() {
                     let name = u32_at(in written, i);
-                    let declared = self.ctx.ir.local_type(self.cur_fn.info, name);
-                    if declared == NONE32 || !self.scalar_root(declared) {
-                        return NONE32;
+                    let Option::Some(declared) = self.ctx.ir
+                        .local_type(self.cur_fn.info, name) else {
+                        return Option::None;
+                    };
+                    if !self.scalar_root(declared) {
+                        return Option::None;
                     }
                 }
             } else if inst.role == R_HANDLER_BODY {
@@ -4175,22 +4195,21 @@ impl L {
                 // A leaf loop cannot publish to a suspended stack, a CPS
                 // suffix or a region. Their existing roots predate the mark.
                 if (h.stack_switching || h.cps || h.region_identity != NONE32) && !isolated {
-                    return NONE32;
+                    return Option::None;
                 }
                 if !self.reclaiming(h.site, true) {
-                    return NONE32;
+                    return Option::None;
                 }
                 // Only the handler body has this exact frame installed.
                 // A callee with an open effect still needs the scalar-only
                 // proof in reclaimable_effect.
                 if !isolated && h.state != NONE32 && !self.scalar_root(h.state) {
                     if h.en == 0 || !self.evacuable(h.state) {
-                        return NONE32;
+                        return Option::None;
                     }
-                    let source = self.env_global(self.plan.word(h.e0));
-                    if source == NONE32 {
-                        return NONE32;
-                    }
+                    let Option::Some(source) = self.env_global(self.plan.word(h.e0)) else {
+                        return Option::None;
+                    };
                     roots.push(LoopRoot {
                         ty: h.state,
                         source,
@@ -4200,16 +4219,16 @@ impl L {
                     });
                 }
             } else if !self.reclaiming(inst.key, true) {
-                return NONE32;
+                return Option::None;
             }
         }
         if !self.iteration_roots(fn_index, header, in fresh, in written, isolated, inout roots) {
-            return NONE32;
+            return Option::None;
         }
         let mark = self.local();
         self.cur_fn.code.global_get(self.heap);
         self.cur_fn.code.set(mark);
-        mark
+        Option::Some(mark)
     }
 
     // Destructuring introduces fresh names too. A constructor precedes
@@ -5102,10 +5121,10 @@ impl L {
             let mut pat_at = add(at, 6);
             for k in 0..n {
                 let fname = n32(self.ctx.ir.word(pat_at));
-                let field_idx = self.ctx.field_index(shape, index, fname);
-                if field_idx == NONE64 {
+                let Option::Some(field_idx) = self.ctx.field_index(shape, index, fname) else {
                     Fail::raise(werr(K_INVALID, 0, 171));
-                }
+                    return;
+                };
                 let elem = self.local();
                 self.load_pattern_word(
                     val,
@@ -5151,13 +5170,13 @@ impl L {
         self.cur_fn.next_box = inc(self.cur_fn.next_box);
     }
 
-    fn box_slot(in self, bind: u64, index: u64) -> u32 {
+    fn box_slot(in self, bind: u64, index: u64) -> Option[u32] {
         for slot in self.cur_fn.boxes {
             if slot.bind == bind && slot.index == index {
-                return slot.ptr;
+                return Option::Some(slot.ptr);
             }
         }
-        NONE32
+        Option::None
     }
 
     // Materialize the fip_join_slots phis. A join has a distinct
@@ -5177,18 +5196,21 @@ impl L {
                 p = add(p, JOIN_HEAD_WORDS);
                 for k in 0..n {
                     if self.ctx.ir.word(p) == pred {
-                        let src = self.box_slot(
+                        let Option::Some(src) = self.box_slot(
                             self.ctx.ir.word(inc(p)),
                             self.ctx.ir.word(add(p, JOIN_INDEX)),
-                        );
-                        if src == NONE32 {
+                        ) else {
                             Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
-                        }
-                        let mut dst = self.box_slot(bind, index);
-                        if dst == NONE32 {
-                            dst = self.local();
-                            self.cur_fn.boxes.push(BoxSlot { bind, index, ptr: dst });
-                        }
+                            return;
+                        };
+                        let dst = match self.box_slot(bind, index) {
+                            Option::Some(slot) => slot,
+                            Option::None => {
+                                let slot = self.local();
+                                self.cur_fn.boxes.push(BoxSlot { bind, index, ptr: slot });
+                                slot
+                            },
+                        };
                         self.cur_fn.code.get(src);
                         self.cur_fn.code.set(dst);
                     }
@@ -5211,7 +5233,7 @@ impl L {
         }
         let f = self.ctx.ir.program.function(self.cur_fn.inst.fn_index);
         let slot = match call_destination(in self.ctx.ir.program, f, dest) {
-            BoxDestination::ForwardCell => self.caller_pointer(),
+            BoxDestination::ForwardCell => Option::Some(self.caller_pointer()),
             BoxDestination::ReuseCellAt(credit) => self.box_slot(credit.bind, credit.index),
             BoxDestination::FreshCell => {
                 // verify_reuse rejects annotated calls without a slot.
@@ -5219,27 +5241,28 @@ impl L {
                 self.cur_fn.code.call(self.alloc);
                 return;
             },
-            BoxDestination::InvalidCell => NONE32,
+            BoxDestination::InvalidCell => Option::None,
         };
-        if slot == NONE32 {
+        let Option::Some(slot) = slot else {
             Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
-        }
+            return;
+        };
         self.cur_fn.code.get(slot);
     }
 
-    fn reuse_pointer(in self, operands: u64) -> u32 eff [Fail[WErr]] {
+    fn reuse_pointer(in self, operands: u64) -> Option[u32] eff [Fail[WErr]] {
         let label = self.ctx.ir.program.pool_row(self.ctx.ir.word(operands)).label;
         if self.is_op(label, in BOX_IN_CALLER) {
-            return self.caller_pointer();
+            return Option::Some(self.caller_pointer());
         }
         if self.is_op(label, in BOX_NEW) {
-            return NONE32;
+            return Option::None;
         }
         let ptr = match box_credit(in self.ctx.names, label) {
             Option::Some(key) => self.box_slot(key.bind, key.index),
-            Option::None => NONE32,
+            Option::None => Option::None,
         };
-        if ptr == NONE32 {
+        if ptr.is_none() {
             Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
         }
         ptr
@@ -5289,10 +5312,10 @@ impl L {
             let mut pat_at = add(at, 6);
             for k in 0..n {
                 let fname = n32(self.ctx.ir.word(pat_at));
-                let field_idx = self.ctx.field_index(shape, index, fname);
-                if field_idx == NONE64 {
+                let Option::Some(field_idx) = self.ctx.field_index(shape, index, fname) else {
                     Fail::raise(werr(K_INVALID, 0, 173));
-                }
+                    return;
+                };
                 let elem = self.local();
                 self.load_pattern_word(
                     val,
@@ -5405,10 +5428,10 @@ impl L {
             let mut pat_at = add(at, inc(CONSTRUCTOR_FIELD_COUNT));
             for k in 0..n {
                 let fname = n32(self.ctx.ir.word(pat_at));
-                let field_idx = self.ctx.field_index(shape, index, fname);
-                if field_idx == NONE64 {
+                let Option::Some(field_idx) = self.ctx.field_index(shape, index, fname) else {
                     Fail::raise(werr(K_INVALID, 0, 173));
-                }
+                    return;
+                };
                 let slot = add(field_idx, if is_enum { 1 } else { 0 });
                 let (field_name, elem_ty) = self.ctx.variant_field(shape, index, field_idx);
                 self.bind_slot(inc(pat_at), val, ABI_SLOT_BYTES *% slot, elem_ty);
@@ -5621,7 +5644,7 @@ impl L {
                     };
                     let none = ChunkSeq::new[u32]();
                     let nothing = ChunkSeq::new[bool]();
-                    let unlabelled = ChunkSeq::new[u32]();
+                    let unlabelled = ChunkSeq::new[Option[u32]]();
                     let block = self.callable(
                         slot,
                         root,
@@ -5693,8 +5716,7 @@ impl L {
                     self.specialized_write(root, in segs, rhs, rhs_ty)
                 }
             } else {
-                let base = self.strip_eq(op_sym, 0);
-                if base == NONE32 {
+                let Option::Some(base) = self.strip_eq(op_sym, 0) else {
                     Fail::raise(werr_syms(
                         K_UNSUPPORTED,
                         U_OPERATION,
@@ -5702,7 +5724,8 @@ impl L {
                         self.cur_fn.inst.base,
                         op_sym,
                     ));
-                }
+                    return;
+                };
                 let (old, place_ty) = self.read_place(root, in segs);
                 self.updated_value(dest_val, base, old, rhs, place_ty, rhs_ty)
             };
@@ -5899,14 +5922,17 @@ impl L {
             let (index, is_enum, shape) = self.ctx.variant_of(ty, name);
             let n_fields = self.ctx.field_count(shape, index);
             let slots = add(n_fields, if is_enum { 1 } else { 0 });
-            let reuse = if self.box_bytes == ABI_SLOT_BYTES {
-                NONE64
+            let reuse: Option[u64] = if self.box_bytes == ABI_SLOT_BYTES {
+                Option::None
             } else {
                 boxed_data(in self.ctx, self.cur_fn.inst.fn_index, block_index, at)
             };
-            let block = if reuse != NONE64 {
-                let ptr = self.reuse_pointer(reuse);
-                if ptr == NONE32 || (inc(slots) *% ABI_SLOT_BYTES) > self.box_bytes {
+            let block = if let Option::Some(reuse) = reuse {
+                let Option::Some(ptr) = self.reuse_pointer(reuse) else {
+                    Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
+                    return;
+                };
+                if (inc(slots) *% ABI_SLOT_BYTES) > self.box_bytes {
                     Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
                 }
                 let data = self.local();
@@ -5937,8 +5963,7 @@ impl L {
             for k in 0..n {
                 let fname = n32(self.ctx.ir.word(add(add(operands, 2), k *% 2)));
                 let vid = self.ctx.ir.word(add(add(operands, 3), k *% 2));
-                let fi = self.ctx.field_index(shape, index, fname);
-                if fi == NONE64 {
+                let Option::Some(fi) = self.ctx.field_index(shape, index, fname) else {
                     Fail::raise(werr_syms(
                         K_INVALID,
                         0,
@@ -5946,7 +5971,8 @@ impl L {
                         self.cur_fn.inst.base,
                         fname,
                     ));
-                }
+                    return;
+                };
                 let mut field_val = self.value(vid);
                 if !is_enum && self.ctx.declares_fn_field(shape, index, fi) {
                     field_val = self.without_evidence(field_val);
@@ -6059,28 +6085,27 @@ impl L {
             }
             let boxed = self.seq_val(operands, 0);
             let slot = self.reuse_pointer(operands);
-            let block = if slot == NONE32 {
-                self.alloc_block(self.box_bytes)
-            } else {
-                slot
+            let block = match slot {
+                Option::Some(reused) => reused,
+                Option::None => self.alloc_block(self.box_bytes),
             };
             self.store(block, 0, boxed);
             let payload_ty = self.seq_ty(operands, 0);
-            if slot != NONE32 && !self.scalar_root(payload_ty) {
+            if slot.is_some() && !self.scalar_root(payload_ty) {
                 self.note_filled_box(block);
             }
             self.set_value(dest_val, block);
         } else if op == Op::Handle {
-            let id = self.plan.handler_at(self.cur_fn.inst.key, dest_val);
-            if id == NONE64 {
+            let Option::Some(id) = self.plan.handler_at(self.cur_fn.inst.key, dest_val) else {
                 Fail::raise(werr(K_INVALID, 0, 198));
-            }
+                return;
+            };
             let state_val = if self.ctx.ir.word(operands) != 0 {
                 self.ctx.ir.word(inc(operands))
             } else {
                 NONE64
             };
-            let handled = self.handle(id, state_val, at);
+            let handled = self.handle(id, state_val);
             self.set_value(dest_val, handled);
         } else if op == Op::Closure {
             let (pool, aliases_at, n_aliases) = closure_operands(in self.ctx, operands);
@@ -6107,10 +6132,11 @@ impl L {
             let nested_info = self.ctx.ir.info(nested -% 1);
             let mut values = checkout(inout self.cur_fn.work.ids);
             for k in 0..caps.len() {
-                let alias = alias_of(in self.ctx, aliases_at, n_aliases, u32_at(in caps, k));
-                if alias == NONE32 {
+                let name = u32_at(in caps, k);
+                let Option::Some(alias) = alias_of(in self.ctx, aliases_at, n_aliases, name) else {
                     Fail::raise(werr(K_INVALID, 0, 199));
-                }
+                    return;
+                };
                 // A lent closure that writes a capture borrows the caller's
                 // place (§4.2): the word is a cell the call that takes the
                 // closure places, so none is read here.
@@ -6370,17 +6396,17 @@ impl L {
         }
     }
 
-    // `op[from..len-1]` when `op` ends with `'='`, or NONE32.
-    pub fn strip_eq(inout self.{ctx.names}, op_name: u32, from: u64) -> u32 {
+    // `op[from..len-1]` when `op` ends with `'='`.
+    pub fn strip_eq(inout self.{ctx.names}, op_name: u32, from: u64) -> Option[u32] {
         let n = self.ctx.names.size(op_name);
         if n <= from || self.ctx.names.byte(op_name, n -% 1) != 61 {
-            return NONE32;
+            return Option::None;
         }
         let mut stripped = ChunkSeq::new[u8]();
         for i in from..(n -% 1) {
             stripped.push(self.ctx.names.byte(op_name, i));
         }
-        self.ctx.intern(in stripped)
+        Option::Some(self.ctx.intern(in stripped))
     }
 
     // `callable`: a callable block for table `slot`.
@@ -6442,8 +6468,8 @@ impl L {
         slot: u32,
         function: u32,
         in visible: ChunkSeq[bool],
-        // per evidence key, the label global that replaces it, or NONE32
-        in labelled: ChunkSeq[u32],
+        // per evidence key, the label global that replaces it
+        in labelled: ChunkSeq[Option[u32]],
         has_caps: bool,
         in values: ChunkSeq[u32],
     ) -> u32 {
@@ -6471,8 +6497,8 @@ impl L {
                     self.cur_fn.code.i64_const(0);
                 }
                 self.cur_fn.code.set(scratch);
-                if let Option::Some(label) = labelled.try_get(n) {
-                    if label != NONE32 {
+                if let Option::Some(replacement) = labelled.try_get(n) {
+                    if let Option::Some(label) = replacement {
                         // A label with no handler installed leaves the
                         // lexical entry.
                         self.cur_fn.code.global_get(label);
@@ -6512,10 +6538,10 @@ impl L {
 
     // For a closure of function type `ty`: per evidence key, the global of the
     // label its row binds that key's effect to (`eff [l: E]` performs `E` to
-    // `l`'s handler, not to the innermost one), or NONE32. Of two labels for
+    // `l`'s handler, not to the innermost one). Of two labels for
     // one effect the first takes the unqualified operations.
-    fn labelled_evidence(inout self, ty: u32) -> ChunkSeq[u32] {
-        let mut sources = ChunkSeq::new[u32]();
+    fn labelled_evidence(inout self, ty: u32) -> ChunkSeq[Option[u32]] {
+        let mut sources = ChunkSeq::new[Option[u32]]();
         let fn_ty = self.ctx.default_ty(ty);
         let node = self.ctx.types.node(fn_ty);
         if node.kind != TyKind::Fn {
@@ -6533,10 +6559,9 @@ impl L {
                 continue;
             }
             let label_key = prefixed_key(inout self.ctx, true, label);
-            let global = self.env_global(label_key);
-            if global == NONE32 {
+            let Option::Some(global) = self.env_global(label_key) else {
                 continue;
-            }
+            };
             let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
             let mut args = checkout(inout self.cur_fn.work.ids);
             for k in 0..w(eff_row.n) {
@@ -6548,16 +6573,18 @@ impl L {
             let unlabelled = self.unlabelled_instance(row, eff_row);
             for n in 0..nkeys {
                 if sources.len() <= n {
-                    sources.push(NONE32);
+                    sources.push(Option::None);
                 }
                 let key = u32_at(in self.env_keys, n);
+                let taken = match sources.try_get(n) {
+                    Option::Some(source) => source,
+                    Option::None => Option::None,
+                };
                 if ((unlabelled == Unlabelled::NoUnlabelled && key == eff_key)
-                    || (unlabelled != Unlabelled::SameUnlabelled
-                        && exact != NONE32
-                        && key == exact))
-                    && u32_at(in sources, n) == NONE32
+                    || (unlabelled != Unlabelled::SameUnlabelled && exact == Option::Some(key)))
+                    && taken.is_none()
                 {
-                    let ok = sources.try_set(n, global);
+                    let ok = sources.try_set(n, Option::Some(global));
                 }
             }
         }
@@ -6589,6 +6616,34 @@ impl L {
         found
     }
 
+    // Sets `local` to the handler `first` holds, or `fallback`'s when that one
+    // holds none; a missing global is skipped.
+    fn load_evidence(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count},
+        first: Option[u32],
+        fallback: Option[u32],
+        local: u32,
+    ) {
+        let Option::Some(global) = first else {
+            if let Option::Some(other) = fallback {
+                self.cur_fn.code.global_get(other);
+                self.cur_fn.code.set(local);
+            }
+            return;
+        };
+        self.cur_fn.code.global_get(global);
+        if let Option::Some(other) = fallback {
+            self.cur_fn.code.tee(local);
+            self.cur_fn.code.op(OP_I64_EQZ);
+            self.cur_fn.code.open(OP_IF);
+            self.cur_fn.code.global_get(other);
+            self.cur_fn.code.set(local);
+            self.cur_fn.code.op(OP_END);
+        } else {
+            self.cur_fn.code.set(local);
+        }
+    }
+
     // `bind_evidence` with no evidence keys installed: the callable as is.
     // `ambient` also takes the handlers in scope for the row's unlabelled
     // effects, as a value passed to a call does; a value written to a
@@ -6600,16 +6655,16 @@ impl L {
             return callee_val;
         }
         let nkeys = self.env_globals.len();
-        // key index -> (exact global, fallback global), NONE32 when unset;
-        // has[n] says whether a source was recorded
-        let mut first = checkout(inout self.cur_fn.work.ids);
-        let mut fallback = checkout(inout self.cur_fn.work.ids);
+        // key index -> (exact global, fallback global); has[n] says whether
+        // a source was recorded
+        let mut first = ChunkSeq::new[Option[u32]]();
+        let mut fallback = ChunkSeq::new[Option[u32]]();
         let mut has = checkout(inout self.cur_fn.work.flags);
         // claimed[n]: an earlier labelled instance binds the key.
         let mut claimed = checkout(inout self.cur_fn.work.flags);
         for n in 0..nkeys {
-            first.push(NONE32);
-            fallback.push(NONE32);
+            first.push(Option::None);
+            fallback.push(Option::None);
             has.push(false);
             claimed.push(false);
         }
@@ -6622,7 +6677,7 @@ impl L {
                 if let Option::Some(false) = visible.try_get(n) {
                     continue;
                 }
-                let ok1 = first.try_set(n, u32_at(in self.env_globals, n));
+                let ok1 = first.try_set(n, Option::Some(u32_at(in self.env_globals, n)));
                 let ok2 = has.try_set(n, true);
             }
         }
@@ -6662,12 +6717,13 @@ impl L {
             let deferred = self.written_label(eff_row.label);
             let (src_exact, src_fallback) = if label != NONE32 {
                 let label_key = prefixed_key(inout self.ctx, true, label);
-                (self.env_global(label_key), NONE32)
+                let none: Option[u32] = Option::None;
+                (self.env_global(label_key), none)
             } else {
                 let name_key = prefixed_key(inout self.ctx, false, eff_row.name);
-                (self.env_global(exact), self.env_global(name_key))
+                (self.env_global_of(exact), self.env_global(name_key))
             };
-            if !deferred && src_exact == NONE32 && src_fallback == NONE32 {
+            if !deferred && src_exact.is_none() && src_fallback.is_none() {
                 continue;
             }
             let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
@@ -6690,7 +6746,7 @@ impl L {
                 }
                 let key = u32_at(in self.env_keys, n);
                 if (unlabelled == Unlabelled::NoUnlabelled && key == eff_key)
-                    || (unlabelled != Unlabelled::SameUnlabelled && exact != NONE32 && key == exact)
+                    || (unlabelled != Unlabelled::SameUnlabelled && exact == Option::Some(key))
                     || (label_key2 != NONE32 && key == label_key2)
                 {
                     let ok1 = first.try_set(n, src_exact);
@@ -6714,8 +6770,6 @@ impl L {
         if !any {
             recycle(inout self.cur_fn.work.flags, sink claimed);
             recycle(inout self.cur_fn.work.flags, sink has);
-            recycle(inout self.cur_fn.work.ids, sink fallback);
-            recycle(inout self.cur_fn.work.ids, sink first);
             return callee_val;
         }
         let old = self.local();
@@ -6739,36 +6793,24 @@ impl L {
                 Option::None => false,
             };
             if recorded {
-                let first_src = u32_at(in first, n);
-                let fallback_src = u32_at(in fallback, n);
+                let first_src = match first.try_get(n) {
+                    Option::Some(source) => source,
+                    Option::None => Option::None,
+                };
+                let fallback_src = match fallback.try_get(n) {
+                    Option::Some(source) => source,
+                    Option::None => Option::None,
+                };
                 self.cur_fn.code.get(scratch);
                 self.cur_fn.code.op(OP_I64_EQZ);
                 self.cur_fn.code.open(OP_IF);
-                if first_src != NONE32 && fallback_src != NONE32 {
-                    self.cur_fn.code.global_get(first_src);
-                    self.cur_fn.code.tee(scratch);
-                    self.cur_fn.code.op(OP_I64_EQZ);
-                    self.cur_fn.code.open(OP_IF);
-                    self.cur_fn.code.global_get(fallback_src);
-                    self.cur_fn.code.set(scratch);
-                    self.cur_fn.code.op(OP_END);
-                } else if first_src != NONE32 || fallback_src != NONE32 {
-                    let src_global = if first_src != NONE32 {
-                        first_src
-                    } else {
-                        fallback_src
-                    };
-                    self.cur_fn.code.global_get(src_global);
-                    self.cur_fn.code.set(scratch);
-                }
+                self.load_evidence(first_src, fallback_src, scratch);
                 self.cur_fn.code.op(OP_END);
             }
             self.store(evidence, 8 *% n, scratch);
         }
         recycle(inout self.cur_fn.work.flags, sink claimed);
         recycle(inout self.cur_fn.work.flags, sink has);
-        recycle(inout self.cur_fn.work.ids, sink fallback);
-        recycle(inout self.cur_fn.work.ids, sink first);
         let block = self.alloc_block(CALLABLE_BYTES);
         self.load(callee_val, 0);
         self.cur_fn.code.set(scratch);
@@ -7131,10 +7173,10 @@ impl L {
             if self.try_heap_intrinsic(callee, dest_val, operands) {
                 return;
             }
-            let key = self.callee_key(dest_val);
-            if key == NONE32 {
+            let Option::Some(key) = self.callee_key(dest_val) else {
                 Fail::raise(werr_syms(K_INVALID, 0, 220, self.cur_fn.inst.base, callee));
-            }
+                return;
+            };
             let memo = self.const_memo(key);
             if memo < self.const_memos.len() {
                 self.memo_call(memo, instr.ty, dest_val, inc(operands));
@@ -7628,15 +7670,15 @@ impl L {
     }
 
     // `row_label_bindings`: for each label `l` of the callee's row
-    // (`eff [l: E]`), the `$label:l` global (NONE32: none installs it)
+    // (`eff [l: E]`), the `$label:l` global (none when nothing installs it)
     // and the globals `E` binds (`$effect:E`, `$label:l`, its instance
     // key); `emit_vars` also substitutes the emitting instance's arguments.
     fn row_label_bindings(inout self, callee: u32, emit_vars: bool) -> LabelBindings {
         let mut r#out = LabelBindings {
             labels: ChunkSeq::new[u32](),
-            sources: ChunkSeq::new[u32](),
+            sources: ChunkSeq::new[Option[u32]](),
             optional: ChunkSeq::new[bool](),
-            fallbacks: ChunkSeq::new[u32](),
+            fallbacks: ChunkSeq::new[Option[u32]](),
             t0: ChunkSeq::new[u64](),
             tn: ChunkSeq::new[u64](),
             targets: ChunkSeq::new[u32](),
@@ -7653,7 +7695,7 @@ impl L {
             let eff_row = self.ctx.facts.eff(add(sig.eff_start, i));
             let identity = formal_slot(inout self.ctx, in self.plan.slots, base, i, eff_row);
             let labelled = self.plan.slots.binds_label(in self.ctx.names, eff_row.label);
-            if !labelled && (eff_row.label != NONE32 || identity == NONE32) {
+            if !labelled && (eff_row.label != NONE32 || identity.is_none()) {
                 continue;
             }
             let mut args = checkout(inout self.cur_fn.work.ids);
@@ -7676,21 +7718,21 @@ impl L {
                 let key = prefixed_key(inout self.ctx, true, eff_row.label);
                 self.env_global(key)
             } else {
-                NONE32
+                Option::None
             };
-            let inst_global = self.env_global(inst_key);
+            let inst_global = self.env_global_of(inst_key);
             let eff_global = self.env_global(eff_key);
             // An unlabelled host effect such as Ffi[StdFs] can have a
             // formal slot even though its operations lower to WASI imports.
             // There is no dynamic frame to forward for that effect.
-            if !labelled && inst_global == NONE32 && eff_global == NONE32 {
+            if !labelled && inst_global.is_none() && eff_global.is_none() {
                 continue;
             }
             r#out.labels.push(if labelled { eff_row.label } else { NONE32 });
             r#out.sources.push(
                 if labelled {
                     label_global
-                } else if inst_global != NONE32 {
+                } else if inst_global.is_some() {
                     inst_global
                 } else {
                     eff_global
@@ -7703,8 +7745,8 @@ impl L {
             r#out.optional.push(optional);
             r#out.fallbacks.push(
                 if !optional {
-                    NONE32
-                } else if inst_global != NONE32 {
+                    Option::None
+                } else if inst_global.is_some() {
                     inst_global
                 } else {
                     eff_global
@@ -7718,31 +7760,38 @@ impl L {
             } else {
                 Unlabelled::NoUnlabelled
             };
-            if unlabelled == Unlabelled::NoUnlabelled && eff_global != NONE32 {
-                r#out.targets.push(eff_global);
+            let own_global = if unlabelled == Unlabelled::NoUnlabelled {
+                eff_global
+            } else {
+                Option::None
+            };
+            if let Option::Some(global) = own_global {
+                r#out.targets.push(global);
                 r#out.by_label.push(false);
             }
-            if label_global != NONE32 {
-                r#out.targets.push(label_global);
+            if let Option::Some(global) = label_global {
+                r#out.targets.push(global);
                 r#out.by_label.push(true);
             }
-            if unlabelled != Unlabelled::SameUnlabelled && inst_global != NONE32 {
-                r#out.targets.push(inst_global);
+            let instance_target = if unlabelled != Unlabelled::SameUnlabelled {
+                inst_global
+            } else {
+                Option::None
+            };
+            if let Option::Some(global) = instance_target {
+                r#out.targets.push(global);
                 r#out.by_label.push(false);
             }
-            if identity != NONE32 {
+            if let Option::Some(identity) = identity {
                 let key = prefixed_key(inout self.ctx, true, identity);
-                let region_global = self.env_global(key);
-                if region_global != NONE32 {
-                    r#out.targets.push(region_global);
+                if let Option::Some(global) = self.env_global(key) {
+                    r#out.targets.push(global);
                     r#out.by_label.push(true);
                 }
             }
-            let alias = self.plan.slots.alias(in self.ctx, sig, i);
-            if alias != NONE32 {
+            if let Option::Some(alias) = self.plan.slots.alias(in self.ctx, sig, i) {
                 let key = prefixed_key(inout self.ctx, true, alias);
-                let global = self.env_global(key);
-                if global != NONE32 {
+                if let Option::Some(global) = self.env_global(key) {
                     r#out.targets.push(global);
                     r#out.by_label.push(true);
                 }
@@ -7789,17 +7838,16 @@ impl L {
             if label != NONE32 && !optional && !self.plan.has_label(self.cur_fn.inst, label) {
                 Fail::raise(werr(K_UNSUPPORTED, U_LABELLED_EFFECT_ROW, 230));
             }
-            let source = u32_at(in bindings.sources, i);
-            if source == NONE32 {
+            let Option::Some(Option::Some(source)) = bindings.sources.try_get(i) else {
                 Fail::raise(werr_syms(K_INVALID, 0, 231, callee, label));
-            }
+                return;
+            };
             let val_local = self.local();
             let found = if optional { self.local() } else { NONE32 };
             self.cur_fn.code.global_get(source);
             if optional {
                 self.cur_fn.code.tee(found);
-                let fallback = u32_at(in bindings.fallbacks, i);
-                if fallback != NONE32 {
+                if let Option::Some(Option::Some(fallback)) = bindings.fallbacks.try_get(i) {
                     self.cur_fn.code.global_get(fallback);
                     self.cur_fn.code.get(found);
                     self.cur_fn.code.op(OP_I64_EQZ);
@@ -7907,10 +7955,9 @@ impl L {
             }
             let unlabelled = self.unlabelled_instance(row, eff_row);
             let label_key = prefixed_key(inout self.ctx, true, eff_row.label -% 1);
-            let source = self.env_global(label_key);
-            if source == NONE32 {
+            let Option::Some(source) = self.env_global(label_key) else {
                 continue;
-            }
+            };
             let mut args = checkout(inout self.cur_fn.work.ids);
             for k in 0..w(eff_row.n) {
                 args.push(u32_at(in self.ctx.types.items, add(w(eff_row.a), k)));
@@ -7919,15 +7966,24 @@ impl L {
             recycle(inout self.cur_fn.work.ids, sink args);
             let eff_key = prefixed_key(inout self.ctx, false, eff_row.name);
             let by_name = self.env_global(eff_key);
-            let by_instance = self.env_global(exact);
-            if unlabelled == Unlabelled::NoUnlabelled && by_name != NONE32 {
-                self.rebind_global(by_name, source, inout replaced);
+            let by_instance = self.env_global_of(exact);
+            let by_effect = if unlabelled == Unlabelled::NoUnlabelled {
+                by_name
+            } else {
+                Option::None
+            };
+            if let Option::Some(global) = by_effect {
+                self.rebind_global(global, source, inout replaced);
             }
-            if unlabelled != Unlabelled::SameUnlabelled
-                && by_instance != NONE32
+            let instance_only = if unlabelled != Unlabelled::SameUnlabelled
                 && by_instance != by_name
             {
-                self.rebind_global(by_instance, source, inout replaced);
+                by_instance
+            } else {
+                Option::None
+            };
+            if let Option::Some(global) = instance_only {
+                self.rebind_global(global, source, inout replaced);
             }
         }
         replaced
@@ -8025,8 +8081,8 @@ impl L {
     // ----- handlers ----------------------------------------------------------
 
     // `handle`: install handler `id` around its body (state value `state_val`,
-    // NONE64: none) and return the handler's output. `at` is the instruction.
-    fn handle(inout self, id: u64, state_val: u64, at: u64) -> u32 eff [Fail[WErr]] {
+    // NONE64: none) and return the handler's output.
+    fn handle(inout self, id: u64, state_val: u64) -> u32 eff [Fail[WErr]] {
         let handler_row = self.plan.handler(id);
         let hfns = self.hfn(id);
         let frame = self.alloc_block(
@@ -8064,10 +8120,11 @@ impl L {
         let mut cell_slots = checkout(inout self.cur_fn.work.ids);
         for k in 0..info.pn {
             let pname = self.ctx.ir.param(add(info.p0, k)).name;
-            let slot = alias_of(in self.ctx, handler_row.alias_at, handler_row.alias_count, pname);
-            if slot == NONE32 {
+            let found = alias_of(in self.ctx, handler_row.alias_at, handler_row.alias_count, pname);
+            let Option::Some(slot) = found else {
                 Fail::raise(werr(K_INVALID, 0, 254));
-            }
+                return Option::None;
+            };
             let slot_idx = self.slot_index(slot);
             if slot_idx != NONE64 {
                 let cell_slot = self.name_slot(slot);
@@ -8083,7 +8140,7 @@ impl L {
             cells.push(cell);
             cell_slots.push(slot);
         }
-        let borrows = self.store_handler_captures(id, at, frame, inout cells, inout cell_slots);
+        let borrows = self.store_handler_captures(id, frame, inout cells, inout cell_slots);
         let r#out = self.local();
         if handler_row.stack_switching {
             for k in 0..body_args.len() {
@@ -8103,7 +8160,7 @@ impl L {
             return r#out;
         }
         for k in 0..handler_row.en {
-            let env_g = self.env_global(self.plan.word(add(handler_row.e0, k)));
+            let env_g = self.installed_global(self.plan.word(add(handler_row.e0, k)));
             self.cur_fn.code.get(frame);
             self.cur_fn.code.global_set(env_g);
         }
@@ -8153,8 +8210,8 @@ impl L {
                 self.writeback_handler_cells(in cells, in cell_slots);
             }
         }
-        // A `return` or `raise` clause, which runs after the body, pushes
-        // to the cell of a sequence it borrows.
+        // A `return` or `raise` clause, which runs after the body, writes
+        // to the cell of a binding it borrows.
         if borrows {
             self.writeback_handler_cells(in cells, in cell_slots);
         }
@@ -8172,7 +8229,6 @@ impl L {
     fn store_handler_captures(
         inout self,
         id: u64,
-        at: u64,
         frame: u32,
         inout cells: ChunkSeq[u32],
         inout cell_slots: ChunkSeq[u32],
@@ -8183,14 +8239,12 @@ impl L {
         for k in 0..hfns.cn {
             let name = u32_at(in self.hcap_name, add(hfns.c0, k));
             let off = u64_at(in self.hcap_off, add(hfns.c0, k));
-            let slot = alias_of(in self.ctx, handler_row.alias_at, handler_row.alias_count, name);
-            if slot == NONE32 {
+            let found = alias_of(in self.ctx, handler_row.alias_at, handler_row.alias_count, name);
+            let Option::Some(slot) = found else {
                 Fail::raise(werr(K_INVALID, 0, 259));
-            }
+                return Option::None;
+            };
             if !self.borrowed_capture(id, name) {
-                if self.loses_sequence_changes(id, at, name, slot) {
-                    self.refuse_lost_sequence(name);
-                }
                 let val = self.read_name(slot);
                 self.store(frame, off, val);
                 continue;
@@ -8220,21 +8274,21 @@ impl L {
     }
 
     // Whether a clause of handler `id` borrows the capture `name`.
-    fn borrowed_capture(in self, id: u64, name: u32) -> bool {
+    fn borrowed_capture(inout self, id: u64, name: u32) -> bool {
         let handler_row = self.plan.handler(id);
-        if self.sequence_parameter(handler_row.ret, handler_row.ret_cap_count, name) {
+        if self.borrowed_parameter(handler_row.ret, handler_row.ret_cap_count, name) {
             return true;
         }
         for j in 0..handler_row.clause_count {
             let clause = self.plan.clause(add(handler_row.clause_start, j));
-            if self.sequence_parameter(clause.function, clause.cap_count, name) {
+            if self.borrowed_parameter(clause.function, clause.cap_count, name) {
                 return true;
             }
         }
         false
     }
 
-    fn sequence_parameter(in self, function: u32, captures: u64, name: u32) -> bool {
+    fn borrowed_parameter(inout self, function: u32, captures: u64, name: u32) -> bool {
         let info = self.ir_info(function);
         let count = if captures < info.pn {
             captures
@@ -8243,169 +8297,26 @@ impl L {
         };
         for k in 0..count {
             let param = self.ctx.ir.param(add(info.p0, k));
-            if param.name == name && self.sequence_type(param.ty) {
+            if param.name == name && self.borrows(param.pass == TyPass::In, param.ty) {
                 return true;
             }
         }
         false
     }
 
-    // Whether the capture `name` of handler `id`, held by the local `slot`,
-    // is a struct, enum or tuple with a sequence inline that the handler or
-    // its body may change. A clause takes a copy of the value, so it would
-    // miss a growth by the other side, which moves the sequence.
-    fn loses_sequence_changes(inout self, id: u64, at: u64, name: u32, slot: u32) -> bool
-        eff [Fail[WErr]] {
-        let ty = self.capture_type(id, name);
-        if ty == NONE32 {
+    // A clause borrows a capture that is not copy (§5.1): what it or the
+    // handled body changes there is one value, so the clause takes the cell
+    // that holds it, as the handled body does. A capture that passes `in` is
+    // one the clauses only read copy fields of, and they take its value.
+    fn borrows(inout self, takes_in: bool, raw_ty: u32) -> bool {
+        if takes_in {
             return false;
         }
-        let mut seen = ChunkSeq::new[u32]();
-        if !self.holds_inline_sequence(ty, inout seen) {
-            return false;
-        }
-        // The code inside the `handle` expression, and its graphs.
-        let span = self.ctx.ir.program.inst(at);
-        for k in 0..self.ctx.ir.program.insts.len() {
-            let inst = self.ctx.ir.program.inst(k);
-            if inst.s0 >= span.s0 && inst.s1 <= span.s1 && self.lends_inout(k, name, slot) {
-                return true;
-            }
-        }
-        let handler_row = self.plan.handler(id);
-        if self.function_lends_inout(handler_row.body, name, slot)
-            || self.function_lends_inout(handler_row.ret, name, slot)
-        {
-            return true;
-        }
-        for j in 0..handler_row.clause_count {
-            let clause = self.plan.clause(add(handler_row.clause_start, j));
-            if self.function_lends_inout(clause.function, name, slot) {
-                return true;
-            }
-        }
-        false
-    }
-
-    // The type of the capture `name` in the clauses of handler `id`.
-    fn capture_type(in self, id: u64, name: u32) -> u32 {
-        let handler_row = self.plan.handler(id);
-        let mut ty = self.parameter_type(handler_row.ret, handler_row.ret_cap_count, name);
-        for j in 0..handler_row.clause_count {
-            if ty != NONE32 {
-                break;
-            }
-            let clause = self.plan.clause(add(handler_row.clause_start, j));
-            ty = self.parameter_type(clause.function, clause.cap_count, name);
-        }
-        ty
-    }
-
-    // The type of the capture parameter `name` among the first `captures`
-    // parameters of `function`, or NONE32.
-    fn parameter_type(in self, function: u32, captures: u64, name: u32) -> u32 {
-        let info = self.ir_info(function);
-        let count = if captures < info.pn {
-            captures
-        } else {
-            info.pn
-        };
-        for k in 0..count {
-            let param = self.ctx.ir.param(add(info.p0, k));
-            if param.name == name {
-                return param.ty;
-            }
-        }
-        NONE32
-    }
-
-    fn holds_inline_sequence(inout self, raw_ty: u32, inout seen: ChunkSeq[u32]) -> bool
-        eff [Fail[WErr]] {
-        let ty = self.ctx.default_ty(raw_ty);
-        if self.sequence_type(ty) {
-            return true;
-        }
-        if contains32(in seen, ty) {
-            return false;
-        }
-        seen.push(ty);
-        let shape = self.ctx.shape(ty);
-        if shape.kind == SH_TUPLE {
-            for i in 0..self.ctx.arity(shape.ty) {
-                if self.holds_inline_sequence(self.ctx.tuple_elem(shape.ty, i), inout seen) {
-                    return true;
-                }
-            }
-        } else if shape.kind == SH_STRUCT || shape.kind == SH_ENUM {
-            let variants = if shape.kind == SH_ENUM {
-                self.ctx.variant_count(shape)
-            } else if self.ctx.variant_count(shape) > 0 {
-                1
-            } else {
-                0
-            };
-            for v in 0..variants {
-                for f in 0..self.ctx.field_count(shape, v) {
-                    let (_, field_ty) = self.ctx.variant_field(shape, v, f);
-                    if self.holds_inline_sequence(field_ty, inout seen) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn function_lends_inout(in self, function: u32, name: u32, slot: u32) -> bool {
-        let found = self.plan.find(function);
-        let index = if found != 0 {
-            self.plan.inst(found -% 1).fn_index
-        } else {
-            self.ctx.ir.find(function) -% 1
-        };
-        let row = self.ctx.ir.program.function(index);
-        for bi in row.b0..add(row.b0, row.bc) {
-            let block = self.ctx.ir.program.block(bi);
-            for k in block.i0..add(block.i0, block.ic) {
-                if self.lends_inout(k, name, slot) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    // Whether instruction `k` reads `name` or `slot` `inout`, or runs a
-    // sequence operation that changes a sequence rooted at one.
-    fn lends_inout(in self, k: u64, name: u32, slot: u32) -> bool {
-        let inst = self.ctx.ir.program.inst(k);
-        let inout_pass = widen_u64(TyPass::Inout);
-        if inst.op == Op::Read {
-            let root = self.ctx.ir.word(inst.a);
-            return (root == widen_u64(name) || root == widen_u64(slot))
-                && self.ctx.ir.word(add(inst.a, READ_PASS_AT)) == inout_pass;
-        }
-        if inst.op != Op::Seq {
-            return false;
-        }
-        for j in 0..self.ctx.ir.word(inc(inst.a)) {
-            let arg = self.seq_arg(inst.a, j);
-            let root = self.ctx.ir.word(add(arg, SEQ_ROOT_AT));
-            if self.ctx.ir.word(arg) == inout_pass
-                && (root == inc(widen_u64(name)) || root == inc(widen_u64(slot)))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    // A clause borrows a `ChunkSeq` it captures (§5.1): growth moves the
-    // sequence, so the clause takes the cell that holds it, as the handled
-    // body does. A `TiledSeq` has a descriptor that stays where it is.
-    fn sequence_type(in self, ty: u32) -> bool {
-        let node = self.ctx.types.node(ty);
-        node.kind == TyKind::Named && node.n == 1 && node.name == self.ctx.syms.chunkseq
+        // The instance's type arguments decide whether a generic capture is
+        // copy.
+        let ty = self.subst(raw_ty);
+        let bounds = bounds_new();
+        !is_copy_type(in self.ctx.types, in self.ctx.names, in self.ctx.world, ty, in bounds)
     }
 
     fn writeback_handler_cells(inout self, in cells: ChunkSeq[u32], in cell_slots: ChunkSeq[u32])
@@ -8537,10 +8448,7 @@ impl L {
                 ));
             }
             let key = prefixed_key(inout self.ctx, true, label);
-            let env_g = self.env_global(key);
-            if env_g == NONE32 {
-                Fail::raise(werr(K_INVALID, 0, 244));
-            }
+            let env_g = self.installed_global(key);
             self.cur_fn.code.global_get(env_g);
             self.cur_fn.code.set(frame);
         } else {
@@ -8556,24 +8464,14 @@ impl L {
                 }
             }
             let exact_key = instance_key(inout self.ctx, ename, in instance);
-            let exact = self.env_global(exact_key);
+            let exact = self.env_global_of(exact_key);
             let name_key = prefixed_key(inout self.ctx, false, ename);
             let by_name = self.env_global(name_key);
-            if exact != NONE32 && by_name != NONE32 {
-                self.cur_fn.code.global_get(exact);
-                self.cur_fn.code.tee(frame);
-                self.cur_fn.code.op(OP_I64_EQZ);
-                self.cur_fn.code.open(OP_IF);
-                self.cur_fn.code.global_get(by_name);
-                self.cur_fn.code.set(frame);
-                self.cur_fn.code.op(OP_END);
-            } else if exact != NONE32 || by_name != NONE32 {
-                let env_g = if exact != NONE32 { exact } else { by_name };
-                self.cur_fn.code.global_get(env_g);
-                self.cur_fn.code.set(frame);
-            } else {
+            if exact.is_none() && by_name.is_none() {
                 self.cur_fn.code.i64_const(0);
                 self.cur_fn.code.set(frame);
+            } else {
+                self.load_evidence(exact, by_name, frame);
             }
         }
         self.cur_fn.code.get(frame);
@@ -9857,17 +9755,17 @@ impl L {
             cur_fn.structured
         },
         ty: u32,
-    ) -> u32 {
+    ) -> Option[u32] {
         if self.cur_fn.heap_mark == NONE32
             || self.cur_fn.heap_moves
             || self.cur_fn.structured
             || self.ctx.facts.threads != 0
         {
-            return NONE32;
+            return Option::None;
         }
         let seq = self.ctx.default_ty(ty);
         if self.ctx.types.name(seq) != self.ctx.syms.chunkseq {
-            return NONE32;
+            return Option::None;
         }
         let child = self.ctx.types.arg(seq, 0);
         self.owned_payload(child)
@@ -9876,7 +9774,7 @@ impl L {
     fn owned_payload(
         inout self.{ctx.types, ctx.known.box_, ctx.syms.chunkseq, ctx.syms.string},
         ty: u32,
-    ) -> u32 {
+    ) -> Option[u32] {
         let resolved = self.ctx.default_ty(ty);
         let node = self.ctx.types.node(resolved);
         if node.kind == TyKind::Named
@@ -9884,9 +9782,9 @@ impl L {
                 || node.name == self.ctx.syms.string
                 || (node.name == self.ctx.known.box_ && node.n == 1))
         {
-            return resolved;
+            return Option::Some(resolved);
         }
-        NONE32
+        Option::None
     }
 
     fn pop_if_last(
@@ -9913,7 +9811,7 @@ impl L {
             let owned = self.owned_payload(inner);
             let size = self.const_local(self.box_bytes);
             let end = self.add_locals(value, size);
-            if owned != NONE32 {
+            if let Option::Some(owned) = owned {
                 // Box::new allocates after evaluating its argument. Save
                 // the payload before exposing it at the heap tip. Reuse
                 // can reverse that order, so retry the shell afterwards.
@@ -9939,8 +9837,7 @@ impl L {
     }
 
     fn drop_overwritten(inout self, ty: u32, base: u32, index: u32) eff [Fail[WErr]] {
-        let child = self.owned_slot(ty);
-        if child != NONE32 {
+        if let Option::Some(child) = self.owned_slot(ty) {
             let old = self.elem_load(base, index, ARRAY_WORD_STRIDE);
             self.drop_owned_payload(child, old);
         }
@@ -9952,10 +9849,9 @@ impl L {
     // the surrounding heap rewind. Never cross an active loop mark, a
     // caller's heap boundary or a region descriptor.
     fn drop_buffer_suffix(inout self, ty: u32, base: u32, len: u32, keep: u32) eff [Fail[WErr]] {
-        let child = self.owned_slot(ty);
-        if child == NONE32 {
+        let Option::Some(child) = self.owned_slot(ty) else {
             return;
-        }
+        };
         let index = self.local();
         self.cur_fn.code.get(len);
         self.cur_fn.code.set(index);

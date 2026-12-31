@@ -1,0 +1,500 @@
+// Three replicas, one CAS followed by a non-overlapping read. The first
+// quorum consists of a primary and its follower. During failover the
+// primary is isolated, the follower restarts, and the two reachable
+// replicas elect a leader and commit a barrier before serving the read.
+use @vesper-std/sugar::guard;
+use @vesper-test/tempest::actor::value;
+use @vesper-test/tempest::capture::{ActorEvent, EventKind, OutCmd};
+use @vesper-test/tempest::epoch::{append, crash_and_recover, finish_flush, open_log, start_flush};
+use @vesper-test/tempest::explore::{
+    Action,
+    Config,
+    DEFAULT_FAIR_BUDGET,
+    ExploreVerdict,
+    Explorer,
+    Limits,
+    Properties,
+    space,
+};
+use @vesper-test/tempest::linear::{Completion, DEFAULT_WGL_STEP_BUDGET, LinearVerdict};
+use @vesper-test/tempest::nemesis::CrashChoice;
+use @vesper-test/tempest::objects::{Object, Request, Response, wgl};
+use @vesper-test/tempest::register::{AckPolicy, invoke_register};
+use @vesper-test/tempest::symmetry::{Atom, Fact, canonical, world};
+use self::quorum::{BARRIER, CAS_VALUE, CLUSTER_NODES, FIRST_TERM, SECOND_TERM, round};
+
+pub const MAX_BFS_DEPTH: u64 = 24;
+pub const MAX_TORN_BYTES: u64 = 24;
+pub const WITNESS_LENGTH: u64 = 5;
+const MAX_STATES: u64 = 4096;
+const PERMUTATIONS: u64 = 6;
+const CLIENT_COUNT: u64 = 1;
+const INITIAL: u64 = 0;
+const CAS_INVOKED: u64 = 1;
+const CAS_COMPLETED: u64 = 2;
+const READ_INVOKED: u64 = 3;
+const READ_COMPLETED: u64 = 4;
+
+enum Phase: _ {
+    Campaign,
+    Leading,
+    Submitted,
+    Answered,
+    Restarting,
+    Reading,
+    Healing,
+    Finished,
+}
+
+enum Attribute: _ {
+    Roles,
+    History,
+    Election,
+}
+
+enum Fair: _ {
+    ChooseLeader,
+    Replication,
+    Acknowledgement,
+    Recover,
+    CaughtUpCandidate,
+    OtherCandidate,
+    Heal,
+}
+
+pub copy struct RaftState {
+    phase: u64,
+    primary: u64,
+    follower: u64,
+    delayed: bool,
+    pub answered: bool,
+    pub durable: bool,
+    pub unique: bool,
+    pub leader: Option[u64],
+    pub term_two_committed: u64,
+    pub observed: Option[u64],
+}
+
+impl Eq for RaftState {
+    fn eq(in self, in other: RaftState) -> bool {
+        self == other
+    }
+}
+
+fn initial() -> RaftState {
+    RaftState {
+        phase: Phase::Campaign,
+        primary: 0,
+        follower: 0,
+        delayed: false,
+        answered: false,
+        durable: false,
+        unique: true,
+        leader: Option::None,
+        term_two_committed: 0,
+        observed: Option::None,
+    }
+}
+
+fn flag(b: bool) -> Atom {
+    if b { Atom::Scalar(1) } else { Atom::Scalar(0) }
+}
+
+fn node(id: Option[u64]) -> Atom {
+    match id {
+        Option::Some(index) => Atom::NodeId(index),
+        Option::None => Atom::Scalar(0),
+    }
+}
+
+fn normalize(s: RaftState, symmetry: bool) -> Option[(RaftState, u64)] {
+    let mut w = world(CLUSTER_NODES, CLIENT_COUNT);
+    let assigned = s.phase != Phase::Campaign;
+    w.facts.push(Fact {
+        kind: Attribute::Roles,
+        owner: if assigned {
+            Atom::NodeId(s.primary)
+        } else {
+            Atom::Scalar(0)
+        },
+        peer: if assigned {
+            Atom::NodeId(s.follower)
+        } else {
+            Atom::Scalar(0)
+        },
+        position: s.phase,
+        token: flag(s.delayed),
+        data: node(s.leader),
+    });
+    w.facts.push(Fact {
+        kind: Attribute::History,
+        owner: Atom::ClientId(0),
+        peer: flag(s.observed.is_some()),
+        position: s.observed.unwrap_or(0),
+        token: flag(s.durable),
+        data: flag(s.unique),
+    });
+    w.facts.push(Fact {
+        kind: Attribute::Election,
+        owner: node(s.leader),
+        peer: Atom::Scalar(0),
+        position: s.term_two_committed,
+        token: flag(s.answered),
+        data: Atom::Scalar(0),
+    });
+    guard let Result::Ok(c) = canonical(in w, symmetry, PERMUTATIONS) else {
+        return Option::None;
+    };
+    let mut result = s;
+    if assigned {
+        result.primary = value(c.plan.rewrite(Atom::NodeId(s.primary)));
+        result.follower = value(c.plan.rewrite(Atom::NodeId(s.follower)));
+    }
+    if let Option::Some(id) = s.leader {
+        result.leader = Option::Some(value(c.plan.rewrite(Atom::NodeId(id))));
+    }
+    Option::Some((result, c.fingerprint))
+}
+
+copy enum Step {
+    Elect(u64, u64),
+    SendCas,
+    DelayOnce,
+    DeliverAck,
+    FlushFollower,
+    RestartFollower(CrashChoice),
+    RecoverPair,
+    CampaignAgain(bool),
+    HealPrimary,
+    WaitTick,
+}
+
+fn choices(s: RaftState) -> ChunkSeq[Step] {
+    let mut result = ChunkSeq::new[Step]();
+    if s.phase == Phase::Campaign {
+        for primary in 0..CLUSTER_NODES {
+            for follower in 0..CLUSTER_NODES {
+                if follower != primary {
+                    result.push(Step::Elect(primary, follower));
+                }
+            }
+        }
+        result.push(Step::WaitTick);
+    } else if s.phase == Phase::Leading {
+        result.push(Step::SendCas);
+    } else if s.phase == Phase::Submitted {
+        result.push(Step::DeliverAck);
+        if !s.delayed {
+            result.push(Step::DelayOnce);
+        }
+    }
+    if s.phase == Phase::Answered || s.phase == Phase::Submitted {
+        if s.answered && !s.durable {
+            result.push(Step::FlushFollower);
+        }
+        let max = if s.durable { 0 } else { MAX_TORN_BYTES };
+        for torn in 0..(max +% 1) {
+            result.push(Step::RestartFollower(CrashChoice {
+                persisted_records: 0,
+                torn_bytes: wrapping_u32(torn),
+            }));
+        }
+        if !s.durable {
+            result.push(Step::RestartFollower(CrashChoice {
+                persisted_records: 1,
+                torn_bytes: 0,
+            }));
+        }
+    } else if s.phase == Phase::Restarting || s.phase == Phase::Reading {
+        result.push(Step::CampaignAgain(true));
+        result.push(Step::CampaignAgain(false));
+        if s.phase == Phase::Restarting {
+            result.push(Step::RecoverPair);
+        }
+        result.push(Step::WaitTick);
+    } else if s.phase == Phase::Healing {
+        result.push(Step::HealPrimary);
+    }
+
+    result
+}
+
+fn fair(step: Step) -> Option[u64] {
+    match step {
+        Step::Elect(_, _) => Option::Some(Fair::ChooseLeader),
+        Step::SendCas => Option::Some(Fair::Replication),
+        Step::DeliverAck | Step::FlushFollower => Option::Some(Fair::Acknowledgement),
+        Step::RestartFollower(_) | Step::RecoverPair => Option::Some(Fair::Recover),
+        Step::CampaignAgain(true) => Option::Some(Fair::CaughtUpCandidate),
+        Step::CampaignAgain(false) => Option::Some(Fair::OtherCandidate),
+        Step::HealPrimary => Option::Some(Fair::Heal),
+        _ => Option::None,
+    }
+}
+
+fn event(node: u64, sender: u64) -> ActorEvent {
+    ActorEvent {
+        node,
+        epoch: 0,
+        sender,
+        client: Option::Some(0),
+        kind: EventKind::Message,
+        payload: CAS_VALUE,
+    }
+}
+
+// Stop at the actual send. The relative order of the captured commands,
+// not the policy parameter, decides whether a reply is durable.
+fn acknowledged(s: RaftState, policy: AckPolicy) -> Option[bool] {
+    let write = invoke_register(
+        INITIAL,
+        event(s.follower, s.primary),
+        CAS_INVOKED,
+        INITIAL,
+        Request::Cas(INITIAL, CAS_VALUE),
+        policy,
+    );
+    if write.failure.is_some() {
+        return Option::None;
+    }
+    let mut appended = false;
+    let mut flushed = false;
+    for cmd in write.commands.as_slice() {
+        match cmd {
+            OutCmd::AppendWal(v) => appended = v == CAS_VALUE,
+            OutCmd::FlushWal => flushed = appended,
+            OutCmd::ReplyToClient(v) => {
+                if appended && v == CAS_VALUE {
+                    return Option::Some(flushed);
+                }
+                return Option::None;
+            },
+            _ => {},
+        }
+    }
+    Option::None
+}
+
+fn restart(s: RaftState, cut: CrashChoice) -> Option[bool] {
+    let mut log = open_log();
+    if !append(inout log, CAS_VALUE)
+        || !start_flush(inout log, FIRST_TERM)
+        || (s.durable && !finish_flush(inout log))
+    {
+        return Option::None;
+    }
+    guard let Option::Some(recovered) = crash_and_recover(inout log, cut) else {
+        return Option::None;
+    };
+    Option::Some(recovered.records.try_get(0) == Option::Some(CAS_VALUE))
+}
+
+fn advance(s: RaftState, step: Step, policy: AckPolicy) -> Option[RaftState] {
+    let mut next = s;
+    match step {
+        Step::Elect(primary, follower) => {
+            guard let Option::Some(election) = round(
+                primary,
+                follower,
+                FIRST_TERM,
+                false,
+                false,
+                Option::None,
+            ) else {
+                return Option::None;
+            };
+            if !election.elected {
+                return Option::None;
+            }
+            next.primary = primary;
+            next.follower = follower;
+            next.unique = election.single_leader;
+            next.leader = Option::Some(primary);
+            next.phase = Phase::Leading;
+        },
+        Step::SendCas => next.phase = Phase::Submitted,
+        Step::DelayOnce => next.delayed = true,
+        Step::DeliverAck => {
+            guard let Option::Some(flushed) = acknowledged(s, policy) else {
+                return Option::None;
+            };
+            guard let Option::Some(accepted) = round(
+                s.primary,
+                s.follower,
+                FIRST_TERM,
+                false,
+                false,
+                Option::Some(CAS_VALUE),
+            ) else {
+                return Option::None;
+            };
+            if !accepted.elected || accepted.committed != 1 || accepted.value != CAS_VALUE {
+                return Option::None;
+            }
+            next.unique = next.unique && accepted.single_leader;
+            next.phase = Phase::Answered;
+            next.answered = true;
+            next.durable = flushed;
+        },
+        Step::FlushFollower => next.durable = true,
+        Step::RestartFollower(cut) => {
+            guard let Option::Some(saved) = restart(s, cut) else {
+                return Option::None;
+            };
+            next.phase = Phase::Restarting;
+            next.leader = Option::None;
+            next.durable = saved;
+        },
+        Step::RecoverPair => next.phase = Phase::Reading,
+        Step::CampaignAgain(follower) => {
+            let third = CLUSTER_NODES -% s.primary -% s.follower;
+            let (candidate, voter) = if follower {
+                (s.follower, third)
+            } else {
+                (third, s.follower)
+            };
+            guard let Option::Some(failover) = round(
+                candidate,
+                voter,
+                SECOND_TERM,
+                follower && s.durable,
+                !follower && s.durable,
+                Option::Some(BARRIER),
+            ) else {
+                return Option::None;
+            };
+            if !failover.elected {
+                return Option::Some(s);
+            }
+            if failover.term != SECOND_TERM || failover.committed == 0 {
+                return Option::None;
+            }
+            let read = invoke_register(
+                failover.value,
+                event(candidate, candidate),
+                READ_INVOKED,
+                failover.value,
+                Request::Get,
+                policy,
+            );
+            guard let Option::Some(OutCmd::ReplyToClient(observed)) = read.commands
+                .try_get(0) else {
+                return Option::None;
+            };
+            next.unique = next.unique && failover.single_leader;
+            next.phase = if s.phase == Phase::Reading {
+                Phase::Finished
+            } else {
+                Phase::Healing
+            };
+            next.term_two_committed = failover.committed;
+            next.observed = Option::Some(observed);
+            next.leader = Option::Some(candidate);
+        },
+        Step::HealPrimary => next.phase = Phase::Finished,
+        Step::WaitTick => {},
+    }
+    Option::Some(next)
+}
+
+// Refining the CAS response and read at every prefix leaves a lost
+// reply open. A completed CAS must precede the later read.
+pub fn linearizable(s: RaftState) -> LinearVerdict {
+    let mut history = wgl(Object::CasRegister(INITIAL), DEFAULT_WGL_STEP_BUDGET);
+    if s.phase >= Phase::Submitted {
+        history.begin(CAS_INVOKED, Request::Cas(INITIAL, CAS_VALUE));
+        if s.answered {
+            let verdict = history.finish(0, Completion::Ok(CAS_COMPLETED, Response::Changed(true)));
+            if verdict != LinearVerdict::Linearizable {
+                return verdict;
+            }
+        }
+    }
+    if let Option::Some(result) = s.observed {
+        history.begin(READ_INVOKED, Request::Get);
+        return history.finish(1, Completion::Ok(READ_COMPLETED, Response::Value(result)));
+    }
+    history.verdict()
+}
+
+fn properties(s: RaftState) -> Properties {
+    let partitioned = s.phase == Phase::Restarting || s.phase == Phase::Healing;
+    Properties {
+        always: s.unique && linearizable(s) == LinearVerdict::Linearizable,
+        sometimes: s.term_two_committed > 0 && s.answered,
+        eventually_fair: partitioned || s.leader.is_some(),
+    }
+}
+
+pub fn bounds() -> Config {
+    Config {
+        order: Explorer::Bfs,
+        limits: Limits { max_states: MAX_STATES, max_depth: MAX_BFS_DEPTH },
+        recurrent: true,
+        fair_budget: DEFAULT_FAIR_BUDGET,
+    }
+}
+
+pub fn check_raft(policy: AckPolicy, symmetry: bool, config: Config) -> ExploreVerdict {
+    let mut walk = space[RaftState](config);
+    guard let Option::Some((root, digest)) = normalize(initial(), symmetry) else {
+        return ExploreVerdict::UnknownLimit;
+    };
+    walk.initial(0, root, digest, properties(root));
+    loop {
+        guard let Option::Some(from) = walk.next() else {
+            break;
+        };
+        let steps = choices(from.value);
+        let mut id: u64 = 0;
+        for step in steps.as_slice() {
+            guard let Option::Some(raw) = advance(from.value, step, policy) else {
+                return ExploreVerdict::UnknownLimit;
+            };
+            guard let Option::Some((s, hash)) = normalize(raw, symmetry) else {
+                return ExploreVerdict::UnknownLimit;
+            };
+            walk.transition(from, Action { id, fairness: fair(step) }, s, hash, properties(s));
+            id = id +% 1;
+        }
+    }
+    walk.verdict()
+}
+
+pub fn replay_raft(policy: AckPolicy, symmetry: bool, in ids: Slice[u64]) -> Option[RaftState] {
+    let mut current = initial();
+    for id in ids {
+        guard let Option::Some(step) = choices(current).try_get(id) else {
+            return Option::None;
+        };
+        guard let Option::Some(raw) = advance(current, step, policy) else {
+            return Option::None;
+        };
+        guard let Option::Some((s, _)) = normalize(raw, symmetry) else {
+            return Option::None;
+        };
+        current = s;
+    }
+    Option::Some(current)
+}
+
+test {
+    // Every reachable state of the three replicas, with the WAL flushed
+    // before each acknowledgement.
+    @test(tempest = StateSpace)
+    fn test_flushed_acknowledgements_keep_the_register_linearizable() -> bool {
+        match check_raft(AckPolicy::FlushFirst, false, bounds()) {
+            ExploreVerdict::Complete(reached) => reached,
+            _ => false,
+        }
+    }
+
+    // A crash between the acknowledgement and the flush loses the write.
+    @test(tempest = StateSpace)
+    fn test_acknowledging_before_the_flush_is_caught() -> bool {
+        match check_raft(AckPolicy::AckBeforeWalFlush, false, bounds()) {
+            ExploreVerdict::Unsafe(_) => true,
+            _ => false,
+        }
+    }
+}

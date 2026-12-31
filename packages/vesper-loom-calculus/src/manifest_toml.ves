@@ -61,6 +61,7 @@ use self::semver_text::{
 // Structs.
 pub const S_MANIFEST: u64 = 0;
 pub const S_PACKAGE: u64 = 1;
+const PACKAGE_CEILING: u64 = 4;
 // The index of `[package] windows_subsystem`, the one optional string of the
 // package table (#7036).
 const PACKAGE_WINDOWS_SUBSYSTEM: u64 = 8;
@@ -242,7 +243,7 @@ pub fn field_name(k: u64, i: u64) -> Str {
             "edition"
         } else if i == 3 {
             "license"
-        } else if i == 4 {
+        } else if i == PACKAGE_CEILING {
             "capability_ceiling"
         } else if i == 5 {
             "forbid_unsafe_ffi"
@@ -360,7 +361,7 @@ pub fn field_type(k: u64, i: u64) -> u64 {
             T_STRING
         } else if i == 3 {
             T_OPT_STRING
-        } else if i == 4 {
+        } else if i == PACKAGE_CEILING {
             T_STRING_SET
         } else if i == 5 {
             T_BOOL_TRUE
@@ -1294,10 +1295,30 @@ fn struct_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
         };
         let x = ent(in d.doc.ents, entry);
         let mut f = field_of(k, x.hash);
+        let effect_alias = k == S_PACKAGE
+            && x.hash == FieldHash::Effects
+            && same_name(
+                in d.doc.text.as_slice(),
+                x.koff,
+                x.klen,
+                in PACKAGE_EFFECTS_KEY.as_bytes(),
+            );
         if f < count
             && !same_name(in d.doc.text.as_slice(), x.koff, x.klen, in field_name(k, f).as_bytes())
         {
             f = count;
+        }
+        if effect_alias {
+            f = PACKAGE_CEILING;
+        }
+        let repeated = match fields.spans.try_get(f) {
+            Option::Some(Option::Some(_)) => true,
+            _ => false,
+        };
+        if k == S_PACKAGE && f == PACKAGE_CEILING && repeated {
+            put(inout d.msg, "duplicate package capability ceiling");
+            span_if_none(inout d, true, x.ks, x.ke);
+            return fail(inout d);
         }
         if f == count && tool_table(in d.doc, x, k) {
             e = x.next;
@@ -1532,7 +1553,7 @@ fn field_of(k: u64, h: u64) -> u64 {
         } else if h == FieldHash::License {
             3
         } else if h == FieldHash::CapabilityCeiling {
-            4
+            PACKAGE_CEILING
         } else if h == FieldHash::ForbidUnsafeFfi {
             5
         } else if h == FieldHash::Vsys {
@@ -1673,6 +1694,35 @@ fn error_path(in d: D) -> ChunkSeq[u8] {
     keys
 }
 
+const PACKAGE_EFFECTS_KEY: Str = "effects";
+
+// The ceiling of the [package] table. An omitted ceiling differs from
+// an empty list and from a dependency's effects.
+pub fn package_ceiling_field(in doc: Doc, pkg: u32) -> Option[u32] {
+    let key = field_name(S_PACKAGE, PACKAGE_CEILING);
+    match doc.field(pkg, in key) {
+        Option::Some(id) => Option::Some(id),
+        Option::None => doc.field(pkg, in PACKAGE_EFFECTS_KEY),
+    }
+}
+
+pub fn empty_ceiling(in src: Slice[u8]) -> bool {
+    let doc = parse(in src);
+    let Option::Some(root) = doc.root_id() else {
+        return false;
+    };
+    let Option::Some(pkg) = doc.field(root, in "package") else {
+        return false;
+    };
+    let Option::Some(id) = package_ceiling_field(in doc, pkg) else {
+        return false;
+    };
+    match doc.array_values(id) {
+        Option::Some(entries) => entries.is_empty(),
+        Option::None => false,
+    }
+}
+
 pub fn manifest_from_toml(in src: Slice[u8]) -> (bool, ChunkSeq[u8]) {
     let doc = parse(in src);
     if !doc.ok {
@@ -1702,6 +1752,30 @@ pub fn manifest_from_toml(in src: Slice[u8]) -> (bool, ChunkSeq[u8]) {
 test {
     use @vesper/serde::Error;
     use @vesper/serde::json::{expect_json_exact, json_limits, parse_json};
+
+    fn test_package_effects_and_capability_ceiling_are_the_same_field() -> bool {
+        let short = "[package]\nname = '@test/api'\nversion = '0.1.0'\nedition = '2026'\neffects = [\n  # no ambient effects\n]\n";
+        let long = "[package]\nname = '@test/api'\nversion = '0.1.0'\nedition = '2026'\ncapability_ceiling = []\n";
+        let (a, lhs) = manifest_from_toml(in short.as_bytes());
+        let (b, rhs) = manifest_from_toml(in long.as_bytes());
+        a
+            && b
+            && lhs.as_slice().eq(in rhs.as_slice())
+            && empty_ceiling(in short.as_bytes())
+            && empty_ceiling(in long.as_bytes())
+    }
+
+    fn test_package_ceiling_is_explicit_and_unique() -> bool {
+        let conflict = "[package]\nname = '@test/app'\nversion = '0.1.0'\nedition = '2026'\ncapability_ceiling = ['Clock']\neffects = []\n";
+        let omitted = "[package]\nname = '@test/app'\nversion = '0.1.0'\nedition = '2026'\n[dependencies]\n'@test/core' = {version = '^0.1', effects = []}\n";
+        let selected = "[package]\nname = '@test/app'\nversion = '0.1.0'\nedition = '2026'\neffects = ['Clock']\n";
+        let (duplicate, _) = manifest_from_toml(in conflict.as_bytes());
+        let (ok, _) = manifest_from_toml(in selected.as_bytes());
+        ok
+            && !duplicate
+            && !empty_ceiling(in omitted.as_bytes())
+            && !empty_ceiling(in selected.as_bytes())
+    }
 
     fn test_inline_anvil_metadata_is_excluded_from_manifest_json() -> bool {
         let production = "[package]\nname = '@test/library'\nversion = '0.1.0'\nedition = '2026'\n[dependencies]\n'@test/core' = {version = '^0.1', effects = ['Fail']}\n";

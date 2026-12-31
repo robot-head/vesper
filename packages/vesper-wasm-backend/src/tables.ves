@@ -253,10 +253,10 @@ impl L {
                 for i in 0..n {
                     let fname = n32(self.ctx.ir.word(add(add(args_at, 2), (i *% 2))));
                     let vid = self.ctx.ir.word(add(add(args_at, 3), (i *% 2)));
-                    let slot = self.ctx.field_index(shape, index, fname);
-                    if slot == NONE64 {
+                    let Option::Some(slot) = self.ctx.field_index(shape, index, fname) else {
                         Fail::raise(werr(K_INVALID, 0, 195));
-                    }
+                        return;
+                    };
                     let field_word = lookup_word(in dests, in vals, vid);
                     self.builder.set_data_word(start, add(slot, base), field_word);
                 }
@@ -328,15 +328,15 @@ impl L {
         node.kind == TyKind::Named && node.n == 0 && self.ctx.known.is_scalar(node.name)
     }
 
-    pub fn returns_copy_size(inout self) -> u64 eff [Fail[WErr]] {
+    pub fn returns_copy_size(inout self) -> Option[u64] eff [Fail[WErr]] {
         let sig_ref = self.ctx.fn_sig(self.cur_fn.inst.base);
         if sig_ref == 0 {
-            return NONE64;
+            return Option::None;
         }
         let sig = self.ctx.facts.sig((sig_ref -% 1));
         for eff_index in 0..sig.eff_count {
             if self.host_effect(self.ctx.facts.eff(add(sig.eff_start, eff_index)).name) {
-                return NONE64;
+                return Option::None;
             }
         }
         let bounds = Bounds { keys: ChunkSeq::new[u32](), modes: ChunkSeq::new[u8]() };
@@ -347,40 +347,40 @@ impl L {
             if param.pass == 1 {
                 let param_ty = self.ctx.subst(param.ty, in self.cur_fn.vars);
                 if !self.is_inline_scalar(param_ty) {
-                    return NONE64;
+                    return Option::None;
                 }
             }
         }
         let result_ty = self.ctx.subst(self.cur_fn.info.result, in self.cur_fn.vars);
         if self.is_u128(result_ty) {
-            return NONE64;
+            return Option::None;
         }
         let shape = self.ctx.shape(result_ty);
         if shape.kind == SH_SCALAR {
-            return 0;
+            return Option::Some(0);
         }
         if shape.kind == SH_TUPLE && self.ctx.types.node(shape.ty).n == 0 {
-            return 0;
+            return Option::Some(0);
         }
         if shape.kind == SH_TUPLE {
             if mode_of(in self.ctx.types, in self.ctx.names, in self.ctx.world, shape.ty, in bounds)
                 != TyMode::Copy
             {
-                return NONE64;
+                return Option::None;
             }
             let n_elems = self.ctx.arity(shape.ty);
             for elem_index in 0..n_elems {
                 if !self.is_inline_scalar(self.ctx.tuple_elem(shape.ty, elem_index)) {
-                    return NONE64;
+                    return Option::None;
                 }
             }
-            return ((8 *% n_elems));
+            return Option::Some(8 *% n_elems);
         }
         if shape.kind == SH_STRUCT {
             let adt = self.ctx.world.adt(shape.adt);
             if adt.gn == 0 {
                 if adt.mode != TyMode::Copy {
-                    return NONE64;
+                    return Option::None;
                 }
             } else if mode_of(
                 in self.ctx.types,
@@ -391,22 +391,22 @@ impl L {
             )
                 != TyMode::Copy
             {
-                return NONE64;
+                return Option::None;
             }
             let n_fields = self.ctx.field_count(shape, 0);
             for field in 0..n_fields {
                 let (_fname, fty) = self.ctx.variant_field(shape, 0, field);
                 if !self.is_inline_scalar(fty) {
-                    return NONE64;
+                    return Option::None;
                 }
             }
-            return ((8 *% n_fields));
+            return Option::Some(8 *% n_fields);
         }
         if shape.kind == SH_ENUM {
             let adt = self.ctx.world.adt(shape.adt);
             if adt.gn == 0 {
                 if adt.mode != TyMode::Copy {
-                    return NONE64;
+                    return Option::None;
                 }
             } else if mode_of(
                 in self.ctx.types,
@@ -417,7 +417,7 @@ impl L {
             )
                 != TyMode::Copy
             {
-                return NONE64;
+                return Option::None;
             }
             let mut max_fc: u64 = 0;
             for i in 0..self.ctx.variant_count(shape) {
@@ -425,16 +425,16 @@ impl L {
                 for field in 0..n_fields {
                     let (_fname, fty) = self.ctx.variant_field(shape, i, field);
                     if !self.is_inline_scalar(fty) {
-                        return NONE64;
+                        return Option::None;
                     }
                 }
                 if n_fields > max_fc {
                     max_fc = n_fields;
                 }
             }
-            return ((8 *% inc(max_fc)));
+            return Option::Some(8 *% inc(max_fc));
         }
-        NONE64
+        Option::None
     }
 
     // Before returning a scalar (or `()`) from a reclaiming function: reset
@@ -446,7 +446,7 @@ impl L {
         if self.cur_fn.heap_mark == NONE32 || self.cur_fn.heap_moves {
             return;
         }
-        if self.returns_copy_size() != 0 {
+        if self.returns_copy_size() != Option::Some(0) {
             return;
         }
         self.keep_filled_boxes(self.cur_fn.heap_mark);
@@ -574,18 +574,17 @@ impl L {
     }
 
     pub fn emit_return_rewind(inout self, ret_val: u32) eff [Fail[WErr]] {
-        if self.cur_fn.heap_mark == 4294967295 {
+        if self.cur_fn.heap_mark == NONE32 {
             return;
         }
-        let ret_size = self.returns_copy_size();
-        if ret_size == NONE64 && ret_size != 0 {
+        let Option::Some(ret_size) = self.returns_copy_size() else {
             return;
-        }
+        };
         self.prune_before_rewind(self.cur_fn.heap_mark);
         if ret_size == 0 {
             self.cur_fn.code.get(self.cur_fn.heap_mark);
             self.cur_fn.code.global_set(self.heap);
-        } else if ret_size != NONE64 {
+        } else {
             let copy_size = self.local();
             self.cur_fn.code.get(ret_val);
             self.cur_fn.code.get(self.cur_fn.heap_mark);
@@ -1355,8 +1354,7 @@ impl L {
         let new_val = if self.ctx.names.spells(op_sym, in "[]=".as_bytes()) {
             rhs
         } else {
-            let base = self.strip_eq(op_sym, 2);
-            if base == NONE32 {
+            let Option::Some(base) = self.strip_eq(op_sym, 2) else {
                 Fail::raise(werr_syms(
                     K_UNSUPPORTED,
                     U_OPERATION,
@@ -1364,7 +1362,8 @@ impl L {
                     self.cur_fn.inst.base,
                     op_sym,
                 ));
-            }
+                return;
+            };
             let old = self.local();
             self.cur_fn.code.get(arr);
             self.cur_fn.code.get(index);

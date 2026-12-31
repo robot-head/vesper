@@ -33,6 +33,8 @@ const DEFAULT_MAX_TEXT_BYTES: u64 = 67108864;
 const DEFAULT_MAX_SCOPES_PER_TOKEN: u64 = 256;
 const DEFAULT_MAX_TOTAL_SCOPES: u64 = 4194304;
 const DEFAULT_MAX_DIAGNOSTICS: u64 = 4096;
+const TOKEN_METADATA_WORDS: u64 = 3;
+const METADATA_WORD_BYTES: u64 = 8;
 
 pub copy struct Span {
     pub file: u32,
@@ -169,8 +171,19 @@ pub fn check_tokens(
     limits: TransportLimits,
     in tokens: ChunkSeq[Token],
 ) -> Option[TransportViolation] {
+    let count = tokens.len();
+    // The kernel checks the token count before inspecting any row. Do
+    // that before allocating and flattening the rejected stream.
+    if count > limits.max_tokens {
+        return Option::Some(TransportViolation::TvTooManyTokens(count, limits.max_tokens));
+    }
     let mut words = ChunkSeq::new[u64]();
-    for i in 0..tokens.len() {
+    // Reserve only when both the word count and its byte size fit. The
+    // old incremental path remains for an unrepresentable reservation.
+    if count <= 18446744073709551615 / (TOKEN_METADATA_WORDS * METADATA_WORD_BYTES) {
+        words.reserve(count *% TOKEN_METADATA_WORDS);
+    }
+    for i in 0..count {
         match tokens.try_get(i) {
             Option::Some(t) => {
                 words.push(token_kind_code(t.kind));
@@ -261,5 +274,69 @@ pub fn check_outcome(limits: TransportLimits, in outcome: Outcome) -> Option[Tra
     match check_tokens(limits, in outcome.tokens) {
         Option::Some(violation) => Option::Some(violation),
         Option::None => check_diagnostics(limits, in outcome.diagnostics),
+    }
+}
+
+test {
+    fn token_with_sizes(kind: TokenKind, text_len: u64, scope_len: u64) -> Token {
+        let mut text = ChunkSeq::new[u8]();
+        text.resize(text_len, 120);
+        let mut scopes = ChunkSeq::new[u32]();
+        scopes.resize(scope_len, 1);
+        Token {
+            kind,
+            text,
+            span: Span { file: 0, start: 0, end: 0 },
+            scopes,
+            pre_resolved: Option::None,
+        }
+    }
+
+    fn test_token_count_refusal_precedes_scope_delimiter_and_text_checks() -> bool {
+        let mut limits = default_transport_limits();
+        limits.max_tokens = 1;
+        limits.max_scopes_per_token = 0;
+        limits.max_total_scopes = 0;
+        limits.max_text_bytes = 0;
+        let mut tokens = ChunkSeq::new[Token]();
+        tokens.push(token_with_sizes(TokenKind::TokClose(Delimiter::DBrace), 1, 1));
+        tokens.push(token_with_sizes(TokenKind::TokIdent, 1, 1));
+        if check_tokens(limits, in tokens)
+            != Option::Some(TransportViolation::TvTooManyTokens(2, 1))
+        {
+            return false;
+        }
+        limits.max_tokens = 2;
+        if check_tokens(limits, in tokens)
+            != Option::Some(TransportViolation::TvTooManyScopes(0, 1, 0))
+        {
+            return false;
+        }
+        limits.max_scopes_per_token = 1;
+        check_tokens(limits, in tokens)
+            == Option::Some(TransportViolation::TvUnbalancedDelimiters(0))
+    }
+
+    fn test_token_reservation_keeps_deep_balanced_and_aggregate_checks() -> bool {
+        let mut tokens = ChunkSeq::new[Token]();
+        for _ in 0..65 {
+            tokens.push(token_with_sizes(TokenKind::TokOpen(Delimiter::DParen), 1, 1));
+        }
+        for _ in 0..65 {
+            tokens.push(token_with_sizes(TokenKind::TokClose(Delimiter::DParen), 1, 1));
+        }
+        let mut limits = default_transport_limits();
+        if check_tokens(limits, in tokens) != Option::None {
+            return false;
+        }
+        limits.max_total_scopes = 129;
+        limits.max_text_bytes = 129;
+        if check_tokens(limits, in tokens)
+            != Option::Some(TransportViolation::TvTooManyScopesTotal(130, 129))
+        {
+            return false;
+        }
+        limits.max_total_scopes = 130;
+        check_tokens(limits, in tokens) == Option::Some(TransportViolation::TvTooMuchText(130, 129))
     }
 }

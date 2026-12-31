@@ -2,7 +2,16 @@
 // close intervals on branches already reported. A direct transfer may have
 // executed before the latest TSC, so it keeps the last flow packet's bound.
 
-use self::ete_flow::{Branch, BranchKind, CodeImage, FlowLimits, FlowTrace, image_read_byte};
+use self::ete_flow::{
+    Branch,
+    BranchKind,
+    CodeImage,
+    FlowLimits,
+    FlowTrace,
+    InstructionFlow,
+    InstructionSite,
+    image_read_byte,
+};
 use self::ipt::{IpPacketKind, PtPacket, PtPacketAt, is_timing};
 use self::x86::{
     Decoded,
@@ -68,6 +77,8 @@ pub copy enum PtFlowError {
 }
 
 struct PtWalker {
+    collect: bool,
+    sites: ChunkSeq[InstructionSite],
     next: u64,
     tsc: Option[u64],
     flow_tsc: Option[u64],
@@ -453,7 +464,7 @@ fn conditional(
 }
 
 fn fetch(
-    inout w.{instructions, window, bitness, limit, next}: PtWalker,
+    inout w.{instructions, window, bitness, limit, next, collect, sites, branches}: PtWalker,
     in image: CodeImage,
     ip: u64,
 ) -> Result[Decoded, PtFlowError] {
@@ -496,6 +507,13 @@ fn fetch(
         return Result::Err(PtFlowError::BadInstruction { ip });
     }
     w.instructions = w.instructions +% 1;
+    if w.collect {
+        w.sites.push(InstructionSite {
+            ip,
+            fallthrough: ip +% decoded.len,
+            transfer: w.branches.len(),
+        });
+    }
     Result::Ok(decoded)
 }
 
@@ -542,6 +560,8 @@ fn resync(
         flow_tsc,
         head,
         instructions,
+        collect,
+        sites,
         limit,
         next,
         open,
@@ -613,6 +633,8 @@ fn interrupt(
         flow_tsc,
         head,
         instructions,
+        collect,
+        sites,
         limit,
         next,
         open,
@@ -709,7 +731,19 @@ pub fn reconstruct_pt(
     in image: CodeImage,
     in limits: FlowLimits,
 ) -> Result[FlowTrace, PtFlowError] {
+    let flow = walk_pt(in packets, in image, in limits, false)?;
+    Result::Ok(flow.trace)
+}
+
+pub fn walk_pt(
+    in packets: Slice[PtPacketAt],
+    in image: CodeImage,
+    in limits: FlowLimits,
+    collect: bool,
+) -> Result[InstructionFlow, PtFlowError] {
     let mut w = PtWalker {
+        collect,
+        sites: ChunkSeq::new(),
         next: 0,
         tsc: Option::None,
         flow_tsc: Option::None,
@@ -761,12 +795,13 @@ pub fn reconstruct_pt(
     if w.remaining != 0 {
         return Result::Err(PtFlowError::UnusedTnt { bits: w.remaining });
     }
-    Result::Ok(FlowTrace {
+    let trace = FlowTrace {
         instructions: w.instructions,
         overflows: w.overflows,
         stopped_at: w.stopped_at,
         branches: w.branches,
-    })
+    };
+    Result::Ok(InstructionFlow { trace, sites: w.sites })
 }
 
 test {

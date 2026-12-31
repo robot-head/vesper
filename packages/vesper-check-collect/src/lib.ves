@@ -31,6 +31,7 @@ use @vesper/ast::{
     ConstantDecl,
     EQUALITY_EFFECT_GRADE_NAME,
     EXACT_EFFECT_GRADE_NAME,
+    EXPLICIT_PASS_BASE,
     EX_BINARY,
     EX_BLOCK,
     EX_FIELD,
@@ -52,7 +53,10 @@ use @vesper/ast::{
     LIT_STRING,
     MODE_SPEC_TYPE_NAME,
     OPEN_ENUM_WORDS,
+    PROJECTION_TYPE_NAME,
     ParamNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
     TYPE_PART_I_EXPR,
     TraitNode,
     TraitRefNode,
@@ -73,19 +77,22 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
-use @vesper/ast::generators::{GeneratorShell, generator_shell, generator_shells};
+use @vesper/ast::generators::{EX_INDEX, GeneratorShell, generator_shell, generator_shells};
 use @vesper/ast::lower::{lower_source, lower_source_tests};
 use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
 use @vesper/ast::simd::vector_lane_bits;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::names::{
+    BLACK_BOX,
     CORE_TRAIT_PREFIX,
     GENERATOR_STREAM_PACKAGE,
+    HALF_OPEN_RANGE,
     NODE_ID_NAME,
     REGION_SEQ_NAME,
     region_handle_name,
     region_storage_name,
 };
+use @vesper/check-data::types::TyPass;
 use @vesper/check-data::world::{DECL_ENUM, DECL_OPEN_ENUM, DIM_GENERIC_BOUND};
 use @vesper/preludes::{
     append_buffer_source,
@@ -479,6 +486,48 @@ fn is_wrapping_intrinsic(in a: Ast, sym: u32) -> bool {
         || name_is(in a, sym, "wrapping_mul")
 }
 
+// A Loom export can name the intrinsic, including through a renamed
+// import. Accept only its effect-free, generic forwarding declaration.
+// Another body would be skipped by the intrinsic lowering of direct calls.
+fn barrier_forwarder(in a: Ast, f: FnNode) -> bool {
+    if f.body == none() || list_len(in a, f.params) != 1 || list_len(in a, f.generics) != 1 {
+        return false;
+    }
+    let g = generic_node(in a, list_at(in a, f.generics, 0));
+    let p = param_node(in a, list_at(in a, f.params, 0));
+    let effects = effects_node(in a, f.effects);
+    if g.row
+        || g.bound != MODE_LINEAR
+        || p.pass % EXPLICIT_PASS_BASE != TyPass::Sink
+        || p.projections != 0
+        || effects.tail != none()
+        || list_len(in a, effects.instances) != 0
+    {
+        return false;
+    }
+    let input = type_at(in a, p.ty);
+    let output = type_at(in a, f.result);
+    if input.kind != T_NAMED
+        || output.kind != T_NAMED
+        || input.a != g.name
+        || output.a != g.name
+        || list_len(in a, input.b) != 0
+        || list_len(in a, output.b) != 0
+    {
+        return false;
+    }
+    let body = expr_at(in a, f.body);
+    if body.kind != EX_BLOCK || list_len(in a, body.a) != 0 || body.b == none() {
+        return false;
+    }
+    let value = expr_at(in a, body.b);
+    if value.kind != EX_UNARY || !name_is(in a, value.a, in BLACK_BOX) {
+        return false;
+    }
+    let operand = expr_at(in a, value.b);
+    operand.kind == EX_NAME && operand.a == p.name
+}
+
 // E0100 for each parameter of a generic `list` whose name an earlier one has.
 fn duplicate_generics(inout c.{diags}: Collect, in a: Ast, list: u32, start: u32, end: u32) {
     for i in 1..list_len(in a, list) {
@@ -567,6 +616,9 @@ fn collect_item(
             || (src == SRC_MODULE && reserved_width_name(in key.as_str()))
         {
             let m = quoted(in a, n.name, " is a reserved arithmetic intrinsic");
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
+        } else if name_is(in a, n.name, BLACK_BOX) && !barrier_forwarder(in a, n) {
+            let m = quoted(in a, n.name, " is a reserved benchmark intrinsic");
             diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
 
@@ -2726,6 +2778,129 @@ pub fn typing_declined(in source: Str, in a: Ast) -> bool {
     a.m_bounds.len() > 0 || frontend_syntax(in source, in a, true, false) || has_generator(in a)
 }
 
+// Whether `a` declares a named model (`model Name: Trait for Type`).
+pub fn has_named_model(in a: Ast) -> bool {
+    for i in 0..a.confs.len() {
+        if conf_node(in a, wrapping_u32(i)).model != none() {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a type of `a` is an associated type projection.
+pub fn has_trait_projection(in a: Ast) -> bool {
+    for i in 0..a.types.len() {
+        if let Option::Some(node) = a.types.get(idx_from_raw[TypeNode](wrapping_u32(i))) {
+            if node.kind == TYPE_NAMED && name_is(in a, node.a, in PROJECTION_TYPE_NAME) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a trait of `a` takes an effect row (`trait Name[r: eff]`).
+pub fn has_row_generic_trait(in a: Ast) -> bool {
+    for i in 0..a.traits.len() {
+        if let Option::Some(tr) = a.traits.get(idx_from_raw[TraitNode](wrapping_u32(i))) {
+            for k in 0..list_len(in a, tr.generics) {
+                if generic_node(in a, list_at(in a, tr.generics, k)).row {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether a callback type of `a` ends in an effect row (`f: fn() eff [| r]`).
+pub fn has_callback_row(in a: Ast) -> bool {
+    for i in 0..a.types.len() {
+        if let Option::Some(node) = a.types.get(idx_from_raw[TypeNode](wrapping_u32(i))) {
+            if node.kind != TYPE_FUNCTION {
+                continue;
+            }
+            let tail = a.effects
+                .get_or(
+                    idx_from_raw[EffectsNode](node.c),
+                    EffectsNode { instances: 0, tail: none() },
+                )
+                .tail;
+            if tail != none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the function of `a` named `name` takes a type parameter. The
+// ownership walk takes the values of one without a usage bound as linear.
+pub fn takes_type_parameter(in a: Ast, in name: Slice[u8]) -> bool {
+    for i in 0..a.fns.len() {
+        let Option::Some(f) = a.fns.at(i) else {
+            continue;
+        };
+        let written = name_text(in a, f.name);
+        let text = written.as_bytes();
+        if text.len() != name.len() {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..name.len() {
+            if text.try_get(k) != name.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        if !same {
+            continue;
+        }
+        for k in 0..list_len(in a, f.generics) {
+            let g = generic_node(in a, list_at(in a, f.generics, k));
+            if !g.row && g.bound != DIM_GENERIC_BOUND {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `a` slices an array that is itself an element (`m[i][lo..hi]`,
+// `rows[k].regs[lo..hi]`).
+pub fn has_element_slice(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_INDEX && is_interval(in a, e.b) && through_element(in a, e.a) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the expression `id` is the interval `lo..hi` of an index.
+fn is_interval(in a: Ast, id: u32) -> bool {
+    let e = expr_at(in a, id);
+    e.kind == EX_BINARY && name_is(in a, e.a, in HALF_OPEN_RANGE)
+}
+
+// Whether the place `id` is an element, or a field of one.
+fn through_element(in a: Ast, id: u32) -> bool {
+    let mut at = id;
+    for _ in 0..a.exprs.len() {
+        let e = expr_at(in a, at);
+        if e.kind == EX_INDEX {
+            return !is_interval(in a, e.b);
+        }
+        if e.kind != EX_FIELD {
+            break;
+        }
+        at = e.a;
+    }
+    false
+}
+
 // Why `typing_declined` declines `a`, as one of the TYPING_* words below, or
 // TYPING_CLEAN when it does not.
 pub const TYPING_CLEAN: u64 = 0;
@@ -3911,6 +4086,14 @@ fn plain_conformances(
     // `dyn`.
     if confs.is_empty() || a.trait_refs.len() != conformances {
         return Option::None;
+    }
+    // A `dyn` type is looked for by name too: a package's merged module
+    // drops the type node a conformance's parse leaves, so the node of one
+    // `dyn` passes for it in `conformance_names_plain`.
+    for i in 0..heads.len() {
+        if dyn_names_trait(in a, word32(in heads, i)) {
+            return Option::None;
+        }
     }
     for i in 0..confs.len() {
         let x = conf_node(in a, item_node(in a, word32(in confs, i)).node);
@@ -5248,6 +5431,16 @@ fn f_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm, inout ok: bool) {
         return;
     }
     let n = type_at(in a, t);
+    // The modal checker validates all axes before the host reads the
+    // facts. A combined mode such as @linear + portable wraps the arrow
+    // and its mask in a private type. Only the arrow is a value type.
+    if n.kind == T_NAMED && name_is(in a, n.a, MODE_SPEC_TYPE_NAME) && list_len(in a, n.b) == PAIR {
+        let base = list_at(in a, n.b, 0);
+        if type_at(in a, base).kind == T_FN {
+            f_ty(inout o, in a, base, in nm, inout ok);
+            return;
+        }
+    }
     if n.kind == T_NAMED {
         f_text(inout o, "{\"named\":[");
         f_name(inout o, in a, n.a);
@@ -5640,6 +5833,20 @@ fn facts_of_module(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
 }
 
 test {
+    fn test_only_the_transparent_barrier_declaration_can_name_the_intrinsic() -> bool {
+        checked_collects_clean(
+            in "pub fn black_box[T: mod linear](sink x: T) -> T eff [] { Metronome::black_box(sink x) }"
+        )
+            && !checked_collects_clean(in "fn black_box(x: u64) -> u64 { x +% 1 }")
+            && !checked_collects_clean(in "fn black_box[T: mod linear](sink x: T) -> T { x }")
+            && !checked_collects_clean(
+                in "fn black_box[T: mod linear](sink x: T) -> T { let _ = 1; Metronome::black_box(sink x) }"
+            )
+            && !checked_collects_clean(
+                in "fn black_box[T: mod linear](sink x: T) -> T eff [Alloc] { Metronome::black_box(sink x) }"
+            )
+    }
+
     fn const_value_of(in source: Str, in target: Str) -> Option[u64] {
         let a = lower_source(in source).ast;
         for i in 0..a.constants.len() {

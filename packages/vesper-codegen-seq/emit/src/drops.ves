@@ -24,7 +24,6 @@ use @vesper/cranelift-native::api::{
     ins_func_addr,
     ins_iadd,
     ins_iadd_imm,
-    ins_icmp,
     ins_icmp_imm,
     ins_iconst,
     ins_imul_imm,
@@ -32,7 +31,6 @@ use @vesper/cranelift-native::api::{
     ins_jump0,
     ins_load,
     ins_return,
-    ins_store,
     linkage_import,
     linkage_local,
     linkage_preemptible,
@@ -73,12 +71,6 @@ pub const DROP_FREE_GUARD: u64 = 7;
 pub const DROP_GLUE: u64 = 8;
 
 const NODE_SEQ: u64 = 1;
-// A `NODE_SEQ` node's stride, counted from the word after its tag; a field
-// entry's words before its tree; and the words of one `scan_drop_tree`
-// outline.
-const SEQ_STRIDE_WORD: u64 = 1;
-const FIELD_WORDS: u64 = 3;
-const OUTLINE_WORDS: u64 = 2;
 const NODE_STR: u64 = 2;
 const NODE_DYN: u64 = 3;
 const NODE_PRODUCT: u64 = 4;
@@ -255,47 +247,37 @@ fn glue_runtime_call(inout b.{raw}: Builder, inout m: Module, in name: Str, in a
 
 pub fn skip_drop_tree_words(in words: Slice[u64], inout pos: u64) {
     let mut recurs = false;
-    let mut outlines = ChunkSeq::new[u64]();
-    scan_drop_tree(in words, inout pos, inout recurs, inout outlines);
+    scan_drop_tree(in words, inout pos, inout recurs);
 }
 
 // Whether the tree at `pos` releases a type that holds itself.
 fn tree_recurs(in words: Slice[u64], pos: u64) -> bool {
     let mut at = pos;
     let mut recurs = false;
-    let mut outlines = ChunkSeq::new[u64]();
-    scan_drop_tree(in words, inout at, inout recurs, inout outlines);
+    scan_drop_tree(in words, inout at, inout recurs);
     recurs
 }
 
 // Moves `pos` past the tree there, setting `recurs` when it calls a release
-// function and adding to `outlines` each such function's key and where its
-// tree starts.
-fn scan_drop_tree(
-    in words: Slice[u64],
-    inout pos: u64,
-    inout recurs: bool,
-    inout outlines: ChunkSeq[u64],
-) {
+// function.
+fn scan_drop_tree(in words: Slice[u64], inout pos: u64, inout recurs: bool) {
     let tag = word_at(in words, pos);
     pos = (pos +% 1);
     if tag == NODE_SEQ {
         let needs = word_at(in words, pos) != 0;
         pos = (pos +% 5);
         if needs {
-            scan_drop_tree(in words, inout pos, inout recurs, inout outlines);
+            scan_drop_tree(in words, inout pos, inout recurs);
         }
     } else if tag == NODE_BOX_HANDLE || tag == NODE_BOX_INLINE || tag == NODE_ATOMIC_BOX {
-        scan_drop_tree(in words, inout pos, inout recurs, inout outlines);
+        scan_drop_tree(in words, inout pos, inout recurs);
     } else if tag == NODE_SHARED {
         pos = (pos +% 1);
-        scan_drop_tree(in words, inout pos, inout recurs, inout outlines);
+        scan_drop_tree(in words, inout pos, inout recurs);
     } else if tag == NODE_OUTLINE {
         recurs = true;
-        outlines.push(word_at(in words, pos));
         pos = (pos +% 1);
-        outlines.push(pos);
-        scan_drop_tree(in words, inout pos, inout recurs, inout outlines);
+        scan_drop_tree(in words, inout pos, inout recurs);
     } else if tag == NODE_RECUR {
         recurs = true;
         pos = (pos +% 1);
@@ -304,7 +286,7 @@ fn scan_drop_tree(
         pos = (pos +% 1);
         for _ in 0..count {
             pos = (pos +% 3);
-            scan_drop_tree(in words, inout pos, inout recurs, inout outlines);
+            scan_drop_tree(in words, inout pos, inout recurs);
         }
     } else if tag == NODE_ENUM {
         // The tag's bytes come before the count.
@@ -315,108 +297,7 @@ fn scan_drop_tree(
             pos = (pos +% 2);
             for _ in 0..fcount {
                 pos = (pos +% 3);
-                scan_drop_tree(in words, inout pos, inout recurs, inout outlines);
-            }
-        }
-    }
-}
-
-// Gives each sequence that the struct or enum at `address` holds inline its
-// own header: `empty` is the shared empty header, which the first push
-// replaces, so a copy of the value would not see that push. A box is not
-// followed, since a copy of its address reaches the same block. `words` is
-// the value's drop tree.
-pub fn emit_own_empty_sequences(
-    in words: Slice[u64],
-    inout b.{raw}: Builder,
-    inout m: Module,
-    address: Value,
-    empty: Value,
-) {
-    let mut at: u64 = 0;
-    let mut recurs = false;
-    let mut outlines = ChunkSeq::new[u64]();
-    scan_drop_tree(in words, inout at, inout recurs, inout outlines);
-    own_empty_sequences(in words, 0, in outlines, inout b, inout m, address, empty);
-}
-
-fn own_empty_sequences(
-    in words: Slice[u64],
-    at: u64,
-    in outlines: ChunkSeq[u64],
-    inout b.{raw}: Builder,
-    inout m: Module,
-    address: Value,
-    empty: Value,
-) {
-    let tag = word_at(in words, at);
-    let mut pos = at +% 1;
-    if tag == NODE_SEQ {
-        let stride = wrapping_i64(word_at(in words, (pos +% SEQ_STRIDE_WORD)));
-        let handle = ins_load(inout b, ty_i64(), PLAIN, address, 0);
-        let shared = ins_icmp(inout b, cc_eq(), handle, empty);
-        let own = create_block(inout b);
-        let done = create_block(inout b);
-        ins_brif0(inout b, shared, own, done);
-        switch_to_block(inout b, own);
-        let width = ins_iconst(inout b, ty_i64(), stride);
-        let needed = ins_iconst(inout b, ty_i64(), 1);
-        let mut args = vals2(handle, width);
-        args.push(needed.id);
-        let header = runtime_call(inout b, inout m, in "vesper_seq_grow", in args.as_slice());
-        ins_store(inout b, PLAIN, header, address, 0);
-        ins_jump0(inout b, done);
-        switch_to_block(inout b, done);
-    } else if tag == NODE_PRODUCT {
-        let count = word_at(in words, pos);
-        pos = (pos +% 1);
-        for _ in 0..count {
-            let offset = wrapping_i64(word_at(in words, pos));
-            pos = (pos +% FIELD_WORDS);
-            let field = ins_iadd_imm(inout b, address, offset);
-            own_empty_sequences(in words, pos, in outlines, inout b, inout m, field, empty);
-            skip_drop_tree_words(in words, inout pos);
-        }
-    } else if tag == NODE_ENUM {
-        let bytes = wrapping_u32(word_at(in words, pos));
-        let vcount = word_at(in words, (pos +% 1));
-        pos = (pos +% 2);
-        let tag_val = load_tag(inout b, PLAIN, address, bytes);
-        let done = create_block(inout b);
-        for _ in 0..vcount {
-            let tag_index = wrapping_i64(word_at(in words, pos));
-            let fcount = word_at(in words, (pos +% 1));
-            pos = (pos +% 2);
-            let this_blk = create_block(inout b);
-            let next_blk = create_block(inout b);
-            let is_v = ins_icmp_imm(inout b, cc_eq(), tag_val, tag_index);
-            ins_brif0(inout b, is_v, this_blk, next_blk);
-            switch_to_block(inout b, this_blk);
-            for _ in 0..fcount {
-                let offset = wrapping_i64(word_at(in words, pos));
-                pos = (pos +% FIELD_WORDS);
-                let field = ins_iadd_imm(inout b, address, offset);
-                own_empty_sequences(in words, pos, in outlines, inout b, inout m, field, empty);
-                skip_drop_tree_words(in words, inout pos);
-            }
-            ins_jump0(inout b, done);
-            switch_to_block(inout b, next_blk);
-        }
-        ins_jump0(inout b, done);
-        switch_to_block(inout b, done);
-    } else if tag == NODE_OUTLINE {
-        pos = (pos +% 1);
-        own_empty_sequences(in words, pos, in outlines, inout b, inout m, address, empty);
-    } else if tag == NODE_RECUR {
-        // A struct or enum held inline a second time: its tree is written
-        // where the first one is.
-        let key = word_at(in words, pos);
-        for k in 0..outlines.len() / OUTLINE_WORDS {
-            let row = k *% OUTLINE_WORDS;
-            if word_at(in outlines.as_slice(), row) == key {
-                let tree = word_at(in outlines.as_slice(), (row +% 1));
-                own_empty_sequences(in words, tree, in outlines, inout b, inout m, address, empty);
-                break;
+                scan_drop_tree(in words, inout pos, inout recurs);
             }
         }
     }
