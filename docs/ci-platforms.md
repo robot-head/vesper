@@ -71,8 +71,17 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
 | Lean replay 2 | The other half of `aspect ci test-lean-replay` |
-| Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source`; a failed check does not skip the ones after it |
-| Dispatch native checks | Starts Platforms for a same-repository pull request after acceptance passes |
+| Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`) that no job below owns, `aspect ci check-packages`, the certificate line budget and `aspect ci verify-native-source`; a failed check does not skip the ones after it |
+| Lint | `aspect acceptance test-lint` and `aspect ci test-lint-contexts`, on `//:cli_wasm` |
+| Golden replays | `aspect acceptance test-goldens` |
+| Package tests | `aspect acceptance test-packages`, on main only |
+| Dispatch native checks | Starts Platforms for a same-repository pull request after the acceptance, Lint and Golden replays jobs pass |
+
+Lint, the golden replays and the package tests each take hours, so each has a
+job of its own, well inside GitHub's six hours. Golden replays and Package
+tests start after Native and acceptance scripts, whether or not its checks
+pass: that job builds the shipped compiler, and they take it from the build
+cache.
 
 The test jobs run `aspect ci bazel-tests` with `--test_summary=short`, which
 prints each target's time; split a job when it nears the limit.
@@ -143,7 +152,8 @@ inputs, tag it `lean_replay` only if those inputs are in the scope list.
 
 Platforms runs on pushes to main, nightly, on merge queue groups and by
 dispatch. Pull requests do not trigger it directly: once
-`Native and acceptance scripts` passes and no other Linux job has failed,
+`Native and acceptance scripts`, `Lint` and `Golden replays` pass and no other
+Linux job has failed,
 `Dispatch native checks` starts Platforms on the branch with `pull_request` set, and the macOS
 and Windows jobs report on the pull request head. When another Linux job has
 failed, or GitHub refuses the dispatch, `Dispatch native checks` fails too, so
