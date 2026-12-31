@@ -1,0 +1,177 @@
+"""Kernel and native replay of the actual terminal scheduler queues."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_SOURCES = [
+    ("common", "packages/vesper-pulse/src/scheduler.ves"),
+    ("linux", "packages/vesper-pulse/src-linux/lib.ves"),
+    ("macos", "packages/vesper-pulse/src-macos/lib.ves"),
+    ("windows", "packages/vesper-pulse/src-windows/lib.ves"),
+]
+_PROOF = "packages/vesper-pulse/TerminalQueueProof.lean"
+_USAGE = "aspect manuscript terminal-queue-replay -- LEAN VESPER"
+_TOOL_ARGS = ["LEAN", "VESPER"]
+_SUCCESS = 42
+_AXIOM_REPORTS = 40
+_MUTANT_REPORTS = 2
+_ALLOWED_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_START = "pub copy enum FiberEvent"
+_END = "pub fn scheduler_take_failure"
+_DEFS_START = "def c0 :="
+_DEFS_END = "theorem initial_counts"
+_HARNESS = """
+fn main() -> u64 {
+    let mut s = scheduler_new();
+    if !scheduler_is_idle(in s) || scheduler_completed_count(in s) != 0 || scheduler_failure_count(in s) != 0 { return 1; }
+    if scheduler_take_completed(inout s).is_some() || scheduler_take_failure(inout s).is_some() { return 2; }
+    scheduler_apply_step(inout s, StepKind::Complete(0));
+    scheduler_apply_step(inout s, StepKind::Failed(0));
+    scheduler_apply_step(inout s, StepKind::Complete(91));
+    scheduler_apply_step(inout s, StepKind::Failed(7));
+    if scheduler_completed_count(in s) != 2 || scheduler_failure_count(in s) != 2 || !scheduler_is_idle(in s) { return 3; }
+    if scheduler_take_completed(inout s).unwrap_or(99) != 0 || s.completed_head != 1 || s.completed.len() != 2 || scheduler_failure_count(in s) != 2 { return 4; }
+    if scheduler_take_failure(inout s).unwrap_or(99) != 0 || s.failures_head != 1 || s.failures.len() != 2 || scheduler_completed_count(in s) != 1 { return 5; }
+    scheduler_apply_step(inout s, StepKind::Complete(13));
+    scheduler_apply_step(inout s, StepKind::Failed(8));
+    if scheduler_take_completed(inout s).unwrap_or(99) != 91 || scheduler_take_failure(inout s).unwrap_or(99) != 7 { return 6; }
+    if scheduler_take_completed(inout s).unwrap_or(99) != 13 || s.completed_head != 0 || s.completed.len() != 0 { return 7; }
+    if scheduler_take_failure(inout s).unwrap_or(99) != 8 || s.failures_head != 0 || s.failures.len() != 0 { return 8; }
+    if scheduler_take_completed(inout s).is_some() || scheduler_take_failure(inout s).is_some() { return 9; }
+    scheduler_apply_step(inout s, StepKind::Complete(42));
+    scheduler_apply_step(inout s, StepKind::Failed(42));
+    if scheduler_take_completed(inout s).unwrap_or(99) != 42 || scheduler_take_failure(inout s).unwrap_or(99) != 42 { return 10; }
+    scheduler_apply_step(inout s, StepKind::Io(27));
+    scheduler_apply_step(inout s, StepKind::Io(28));
+    if scheduler_is_idle(in s) || s.in_flight != 2 { return 11; }
+    scheduler_enqueue_io(inout s, 27, true, 99, 3);
+    scheduler_enqueue_io(inout s, 28, false, 99, 3);
+    scheduler_enqueue_io(inout s, 29, true, 0, 0);
+    if s.in_flight != 0 || scheduler_ready_count(in s) != 3 || scheduler_is_idle(in s) { return 12; }
+    scheduler_apply_step(inout s, StepKind::Yield(30));
+    if scheduler_ready_count(in s) != 4 || scheduler_completed_count(in s) != 0 || scheduler_failure_count(in s) != 0 { return 13; }
+    if let Some(row) = s.ready.try_get(0) {
+        if row.fiber_id != 27 { return 14; }
+        match row.event { FiberEvent::IoOk(n) => if n != 99 { return 15; }, _ => return 16, };
+    } else { return 17; }
+    if let Some(row) = s.ready.try_get(1) {
+        if row.fiber_id != 28 { return 18; }
+        match row.event { FiberEvent::IoErr(n) => if n != 3 { return 19; }, _ => return 20, };
+    } else { return 21; }
+    42
+}
+"""
+
+# One exact source substitution, one semantic observation and the native fixture's first rejected case.
+_MUTANTS = [
+    ("complete_value", "s.completed.push(val)", "s.completed.push(val +% 1)", "(scheduler_take_completed f1).1", "some 0", "some 1", 4),
+    ("failure_code", "s.failures.push(code)", "s.failures.push(code +% 1)", "(scheduler_take_failure poppedC).1", "some 0", "some 1", 5),
+    ("completion_head", "s.completed_head = s.completed_head +% 1;", "s.completed_head = s.completed_head +% 0;", "poppedC.completed_head", "1", "0", 4),
+    ("failure_reset", "s.failures = ChunkSeq::new[u32]();", "// retain consumed failure rows", "finalF.failures.size", "0", "2", 8),
+    ("idle_terminal", "scheduler_ready_count(in s) == 0 && s.in_flight == 0", "scheduler_ready_count(in s) == 0 && s.in_flight == 0 && scheduler_completed_count(in s) == 0", "scheduler_is_idle f1", "true", "false", 3),
+    ("io_underflow", "if s.in_flight > 0 {", "if true {", "arrival3.in_flight", "0", "18446744073709551615", 12),
+]
+
+def _require(ok, message):
+    if not ok:
+        fail(message)
+
+def _between(text, start, end):
+    _require(text.count(start) == 1 and text.count(end) == 1, "Missing or ambiguous boundaries")
+    _, _, tail = text.partition(start)
+    body, stop, _ = tail.partition(end)
+    _require(stop, "Reversed source boundaries")
+    return start + body
+
+def _scheduler(text):
+    start = _between(text, _START, _END)
+    _, _, tail = text.partition(_END)
+    body, stop, _ = tail.partition("\n}")
+    _require(stop, "Missing final function boundary")
+    return start + _END + body + stop + "\n"
+
+def _omit(source, start, end):
+    span = _between(source, start, end)
+    return source.replace(span, "")
+
+def _terminal(source):
+    # The ready-queue traversal is proved separately by QueueCorrespondence.
+    unit = _omit(source, "pub fn scheduler_cancel_all", "pub fn scheduler_apply_step")
+    # Windows' dispatcher wrapper uses FFI; only the queue functions are extracted.
+    if "pub fn scheduler_cancel_io_wait" in unit:
+        unit = _omit(unit, "pub fn scheduler_cancel_io_wait", "pub fn scheduler_take_completed")
+    return unit
+
+def _check_axioms(audit, expected):
+    count = 0
+    for line in audit.splitlines():
+        if "does not depend on any axioms" in line:
+            count += 1
+        elif "depends on axioms:" in line:
+            count += 1
+            _, _, tail = line.partition("depends on axioms:")
+            ax = tail.strip()
+            _require(ax.startswith("[") and ax.endswith("]"), "Malformed axiom report")
+            _require(all([a.strip() in _ALLOWED_AXIOMS for a in ax[1:-1].split(",")]), "Nonstandard axiom: " + line)
+    _require(count == expected, "Incomplete axiom audit: %s" % count)
+
+def _extract(ctx, vesper, lean, work, source):
+    ctx.std.fs.write(work + "/unit.ves", source)
+    _require(capture(ctx, vesper, ["check", "unit.ves", "--json"], work).strip() == "[]", "Unexpected source diagnostics")
+    check(ctx, vesper, ["emit", "unit.ves", "--emit", "lean", "-o", "TerminalQueueExtract.lean"], work)
+    check(ctx, lean, ["-o", "TerminalQueueExtract.olean", "TerminalQueueExtract.lean"], work)
+
+def _native(ctx, vesper, work, source, expected, baseline):
+    ctx.std.fs.write(work + "/native.ves", source + _HARNESS)
+    _require(capture(ctx, vesper, ["check", "native.ves", "--json"], work).strip() == "[]", "Unexpected native fixture diagnostics")
+    if baseline:
+        for verb in ["run", "jit"]:
+            _require(capture(ctx, vesper, [verb, "native.ves"], work).strip() == str(expected), verb + " failed")
+    check(ctx, vesper, ["build", "native.ves", "-o", "native.bin"], work)
+    _require(command(ctx, work + "/native.bin", [], work).status().code == expected, "Unexpected native fixture exit " + work)
+
+def _run(ctx):
+    raw = ctx.args.tool_args
+    _require(len(raw) == len(_TOOL_ARGS), _USAGE)
+    _require(ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64", "Expected Linux x86-64 for the native replay")
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    lean, vesper = [root_path(cwd, path) if "/" in path or "\\" in path else path for path in raw]
+    proof = ctx.std.fs.read_to_string(root + "/" + _PROOF)
+    common = ""
+    for name, path in _SOURCES:
+        work = scratch_dir(ctx, "terminal-queue-" + name + "-")
+        actual = _scheduler(ctx.std.fs.read_to_string(root + "/" + path))
+        source = _terminal(actual)
+        _extract(ctx, vesper, lean, work, source)
+        ctx.std.fs.write(work + "/TerminalQueueProof.lean", proof)
+        _check_axioms(capture(ctx, lean, ["TerminalQueueProof.lean"], work, {"LEAN_PATH": work}), _AXIOM_REPORTS)
+        # Complete common scheduler for native replay; platform slices exclude
+        # the Windows host dispatcher and the ready-queue traversal.
+        _native(ctx, vesper, work, actual if name == "common" else source, _SUCCESS, True)
+        if name == "common":
+            common = source
+    definitions = _between(proof, _DEFS_START, _DEFS_END)
+    for name, old, new, expr, expected, changed, exit_code in _MUTANTS:
+        _require(common.count(old) == 1, "Mutation is not one exact occurrence: " + name)
+        mutant = common.replace(old, new)
+        work = scratch_dir(ctx, "terminal-queue-mutant-" + name + "-")
+        _extract(ctx, vesper, lean, work, mutant)
+        ctx.std.fs.write(work + "/MutantProof.lean", """import TerminalQueueExtract
+open Vesper
+namespace Mutant
+%s
+theorem rejected : %s ≠ %s := by decide +kernel
+theorem changed : %s = %s := by decide +kernel
+#print axioms rejected
+#print axioms changed
+end Mutant
+""" % (definitions, expr, expected, expr, changed))
+        _check_axioms(capture(ctx, lean, ["MutantProof.lean"], work, {"LEAN_PATH": work}), _MUTANT_REPORTS)
+        _native(ctx, vesper, work, mutant, exit_code, False)
+    return 0
+
+terminal_queue_replay = task(
+    kind = "terminal-queue-replay", group = ["manuscript"],
+    summary = "Kernel-check terminal queue histories and replay source variants and semantic mutations",
+    implementation = _run, args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)
