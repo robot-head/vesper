@@ -14,7 +14,7 @@ use self::word_effects::{ForwardTarget, ScalarOperation};
 // the executable input to Place IR lowering. Byte offsets stay unchanged.
 use @vesper/front::Tokens;
 use @vesper-std/bytes::views::find;
-use @vesper/check-lower-input::lowered_for_verification;
+use @vesper/check-lower-input::{checks_but_for, lowered_for_verification};
 use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, UNSUPPORTED_QUOTIENT, VACUOUS, VERIFIED};
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
@@ -52,12 +52,13 @@ use @vesper/front::lex::{
     max_diagnostics,
     max_source_bytes,
     max_tokens,
+    read_contract_clauses,
     token_end,
     token_sym,
     trivia_kind,
 };
 use @vesper/front::parse::{hard_depth, parse_surface_tokens};
-use @vesper/front::tree::{Event, NodeKind};
+use @vesper/front::tree::{Event, NodeKind, build_events, tree_new};
 use @vesper/front::util::{byte, shl as shift, w32};
 use @vesper/place-ir-lower::lower::L;
 use self::{
@@ -235,6 +236,22 @@ pub fn take_word(inout p: Parser, in src: Slice[u8], in word: Str) -> bool {
 const LENGTH_WORD: Str = "len";
 const IS_EMPTY_WORD: Str = "is_empty";
 const ZERO_LENGTH_PATTERN: Str = "len ( ) == 0";
+const PATH_OPERATOR: Str = "::";
+const USE_WORD: Str = "use";
+// A flattened unit repeats helpers that its modules each declared.
+const DUPLICATE_ITEM_CODE: Str = "E0100";
+// Operators that bind their operand before any binary operator does, beside
+// the `-` and `*` that also spell binary ones.
+const NOT_OPERATOR: Str = "!";
+const COMPLEMENT_OPERATOR: Str = "~";
+// Suffixes that bind tighter than any binary operator, beside calls, fields
+// and indexing.
+const TRY_SUFFIX: Str = "?";
+const DOUBLE_TRY_SUFFIX: Str = "??";
+const WIDENING_CAST: Str = ":>";
+const WRAPPING_CAST: Str = "as%";
+const CHECKED_CAST: Str = "as?";
+const SATURATING_CAST: Str = "as|";
 const FN_WORD: Str = "fn";
 const PUB_WORD: Str = "pub";
 const EFFECT_WORD: Str = "eff";
@@ -323,8 +340,9 @@ fn next_significant(in tokens: Tokens, from: u64) -> u64 {
 // end of a broken list, before `)`, `]` or a struct's `}`. A parenthesized
 // group that follows no callee keeps its only comma, which makes it a tuple.
 // The other is a field projection on a receiver or parameter, which narrows a
-// borrow without changing what the body does.
-fn blank_unread_spellings(in source: Str) -> Option[String] {
+// borrow without changing what the body does. Blanking one sets `narrowed`,
+// and the caller then has `projections_hold` check the restriction it drops.
+fn blank_unread_spellings(in source: Str, inout narrowed: bool) -> Option[String] {
     let src = source.as_bytes();
     let tokens = spec_parser(in src, false)?.tokens;
     let mut bytes = ChunkSeq::new[u8]();
@@ -353,6 +371,7 @@ fn blank_unread_spellings(in source: Str) -> Option[String] {
             for at in w32(in tokens.start, i)..token_end(in tokens, i) {
                 let blanked = bytes.try_set(at, SPACE);
             }
+            narrowed = true;
             projected = k != k_r_brace();
             previous = k;
             continue;
@@ -375,7 +394,13 @@ fn blank_unread_spellings(in source: Str) -> Option[String] {
                 commas.truncate(commas.len() -% 1);
                 called.truncate(called.len() -% 1);
             }
-        } else if k == k_comma() && !commas.is_empty() {
+        } else if k == k_comma()
+            && !commas.is_empty()
+            && previous != k_comma()
+            && previous != k_l_paren()
+            && previous != k_l_bracket()
+            && previous != k_l_brace()
+        {
             let top = commas.len() -% 1;
             let count = commas.try_get(top).unwrap_or(0) +% 1;
             let counted = commas.try_set(top, count);
@@ -393,6 +418,73 @@ fn blank_unread_spellings(in source: Str) -> Option[String] {
         previous = k;
     }
     String::from_utf8(in bytes.as_slice())
+}
+
+// The source as the compiler's checker reads it, every byte offset kept: the
+// contract clauses and the imports of the unit's own modules are blank. None
+// when the source does not parse.
+fn checker_view(in source: Str) -> Option[String] {
+    let src = source.as_bytes();
+    let mut diagnostics = diags_new();
+    let mut tokens = lex_spec_with_limits(
+        in src,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if tokens.rejected || tokens.limited || !diagnostics.code.is_empty() {
+        return Option::None;
+    }
+    // Accept the clauses, joining each logic operator into one token.
+    read_contract_clauses(inout tokens.{contracts, kind, start, sym});
+    let parsed = parse_surface_tokens(
+        in src,
+        sink tokens,
+        sink diagnostics,
+        max_diagnostics(),
+        hard_depth(),
+        true,
+    );
+    if parsed.t.limited || !parsed.d.code.is_empty() {
+        return Option::None;
+    }
+    let mut tree = tree_new();
+    build_events(inout tree, in parsed.t, in parsed.ev);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in src);
+    for node in 0..tree.node_kind.len() {
+        let kind = tree.node_kind.try_get(node);
+        if kind == Option::Some(NodeKind::EnsuresClause)
+            || kind == Option::Some(NodeKind::DecreasesClause)
+        {
+            erase_span(inout bytes, w32(in tree.node_start, node), w32(in tree.node_end, node));
+        }
+    }
+    let mut importing = false;
+    for i in 0..parsed.t.kind.len() {
+        let k = parsed.t.kind.try_get(i).unwrap_or(k_eof());
+        if token_spells(in parsed.t, i, in src, in USE_WORD)
+            && parsed.t.kind.try_get(next_significant(in parsed.t, i +% 1))
+                == Option::Some(k_self_kw())
+        {
+            importing = true;
+        }
+        if importing {
+            erase_span(inout bytes, w32(in parsed.t.start, i), token_end(in parsed.t, i));
+            importing = k != k_semi();
+        }
+    }
+    String::from_utf8(in bytes.as_slice())
+}
+
+// Whether the field projections `source` writes are ones `check` accepts: the
+// fields exist, the paths are disjoint and each use stays inside them.
+fn projections_hold(in source: Str) -> bool {
+    match checker_view(in source) {
+        Option::Some(view) => checks_but_for(in view.as_str(), in DUPLICATE_ITEM_CODE),
+        Option::None => false,
+    }
 }
 
 fn token_word(in tokens: Tokens, pos: u64, in src: Slice[u8]) -> Slice[u8] {
@@ -647,6 +739,15 @@ fn operation(
     Option::Some(next_word(in text, close))
 }
 
+fn binds_suffix(in word: Slice[u8]) -> bool {
+    text_is(in word, in TRY_SUFFIX)
+        || text_is(in word, in DOUBLE_TRY_SUFFIX)
+        || text_is(in word, in WIDENING_CAST)
+        || text_is(in word, in WRAPPING_CAST)
+        || text_is(in word, in CHECKED_CAST)
+        || text_is(in word, in SATURATING_CAST)
+}
+
 // An operator spelling stands for a call only where its neighbors cannot bind
 // its operands away from it.
 fn spelled_operation(
@@ -655,17 +756,27 @@ fn spelled_operation(
     in text: Slice[u8],
     first: u64,
 ) -> Option[u64] {
-    let grouped = text_is(in token_word(in p.tokens, p.pos, in src), in OPEN_PAREN_WORD);
-    let before = operator_level(in previous_word(in p, in src));
     let symbol = wrapping_operator(in word_at_first(in text, first))?;
-    let required = if before == NO_LEVEL || before == POSTFIX_LEVEL {
-        NO_LEVEL
-    } else {
+    // Parentheses around the whole operation, as `operation` reads them. A
+    // parenthesized left operand alone protects nothing.
+    let grouped = text_is(in token_word(in p.tokens, p.pos, in src), in OPEN_PAREN_WORD)
+        && !text_is(in after_group(in p, in src), in symbol);
+    let before = previous_word(in p, in src);
+    let beside = operator_level(in before);
+    let required = if text_is(in before, in NOT_OPERATOR)
+        || text_is(in before, in COMPLEMENT_OPERATOR)
+        || beside != NO_LEVEL && beside != POSTFIX_LEVEL
+    {
         POSTFIX_LEVEL
+    } else {
+        NO_LEVEL
     };
     let after = operation(inout p, in src, in text, first, required)?;
-    let follows = operator_level(in token_word(in p.tokens, p.pos, in src));
-    if !grouped && follows >= operator_level(in symbol.as_bytes()) {
+    let follower = token_word(in p.tokens, p.pos, in src);
+    if !grouped
+        && (operator_level(in follower) >= operator_level(in symbol.as_bytes())
+            || binds_suffix(in follower))
+    {
         return Option::None;
     }
     Option::Some(after)
@@ -691,6 +802,13 @@ fn words_between(
             && !(text_is(in word, in DOT_WORD)
                 && following < limit
                 && text_is(in word_at_first(in text, following), in AS_SLICE_WORD))
+            && intrinsic_method(
+                in p,
+                in src,
+                next_significant(in p.tokens, p.pos +% 1),
+                in AS_SLICE_WORD,
+                in AS_SLICE_WORD,
+            )
         {
             // A slice view reads the sequence it borrows from.
             for expected in [DOT_WORD, AS_SLICE_WORD, OPEN_PAREN_WORD, CLOSE_PAREN_WORD] {
@@ -756,6 +874,7 @@ fn words_between(
         } else if text_is(in word, in LENGTH_WORD)
             && text_is(in current, in IS_EMPTY_WORD)
             && starts_at(in text, first, in ZERO_LENGTH_PATTERN)
+            && intrinsic_method(in p, in src, p.pos, in LENGTH_WORD, in IS_EMPTY_WORD)
         {
             // `len() == 0` and `is_empty()` answer alike on a sequence.
             if !take_word(inout p, in src, in IS_EMPTY_WORD)
@@ -859,10 +978,54 @@ fn let_else_rejection(
     Option::Some(after)
 }
 
-// Whether the pattern reads `expected` at `first`.
+// Whether the pattern reads `expected` at `first`, ending on a word.
 fn starts_at(in text: Slice[u8], first: u64, in expected: Str) -> bool {
     let end = first +% expected.len();
-    end <= text.len() && text[first..end].eq(in expected.as_bytes())
+    end <= text.len()
+        && text[first..end].eq(in expected.as_bytes())
+        && (end == text.len() || text.try_get(end) == Option::Some(SPACE))
+}
+
+// Whether the method named at token `method` means what the built-in
+// sequences give it: the receiver is a name or a field path, and the unit
+// declares neither `name` nor `other`.
+fn intrinsic_method(
+    in p: Parser,
+    in src: Slice[u8],
+    method: u64,
+    in name: Str,
+    in other: Str,
+) -> bool {
+    for i in 0..p.tokens.kind.len() {
+        if p.tokens.kind.try_get(i) == Option::Some(k_fn()) {
+            let declared = next_significant(in p.tokens, i +% 1);
+            if token_spells(in p.tokens, declared, in src, in name)
+                || token_spells(in p.tokens, declared, in src, in other)
+            {
+                return false;
+            }
+        }
+    }
+    let mut seen = 0u64;
+    let mut pos = method;
+    // Backward from the method name: `.`, a name, and the same again.
+    while pos > 0 {
+        pos = pos -% 1;
+        let k = p.tokens.kind.try_get(pos).unwrap_or(k_eof());
+        if trivia_kind(k) {
+            continue;
+        }
+        seen = seen +% 1;
+        if seen % 2 == 1 {
+            if k != k_dot() {
+                return seen > 1
+                    && !text_is(in token_word(in p.tokens, pos, in src), in PATH_OPERATOR);
+            }
+        } else if k != k_lower() && k != k_self_kw() {
+            return false;
+        }
+    }
+    false
 }
 
 // Match the space-separated `pattern` against the next significant tokens.
@@ -2131,9 +2294,13 @@ fn check_file_collect(
         trust_policy.pins
     }: self::component_cache::Batch,
 ) -> Report {
-    let Option::Some(normalized) = blank_unread_spellings(in source) else {
+    let mut narrowed = false;
+    let Option::Some(normalized) = blank_unread_spellings(in source, inout narrowed) else {
         return unlocated(INVALID);
     };
+    if narrowed && !projections_hold(in source) {
+        return unlocated(INVALID);
+    }
     let source = normalized.as_str();
     let bytes = source.as_bytes();
     if find(in bytes, in "ghost".as_bytes()) != Option::None
