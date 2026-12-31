@@ -106,6 +106,7 @@ const DIGIT_NINE: u8 = 57;
 const LOWER_A: u8 = 97;
 const LOWER_Z: u8 = 122;
 const DECIMAL_BASE: u64 = 10;
+const RADIX_PREFIX_BYTES: u64 = 2;
 const MAX_PREFIX_TRIES: u64 = 64;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
@@ -137,6 +138,11 @@ copy struct FieldSource {
 copy struct SpanRange {
     start: u64,
     end: u64,
+}
+
+copy enum RangeError {
+    CliRangeSyntax,
+    CliRangeOverflow(SpanRange),
 }
 
 copy struct IntegerKind {
@@ -428,27 +434,48 @@ fn extract_preceding_docs(
     (start_out, docs.len())
 }
 
-// Read an integer token with the frontend's literal decoder. Declaration
-// bounds admit Vesper prefixes and separators, argv itself stays decimal.
+fn take_range_token(
+    in tokens: Tokens,
+    in significant: Slice[u64],
+    inout at: u64,
+    expected: u8,
+) -> Option[SpanRange] {
+    let tok = significant.try_get(at)?;
+    if tokens.kind.try_get(tok) != Option::Some(expected) {
+        return Option::None;
+    }
+    let start = widen_u64(tokens.start.try_get(tok)?);
+    at = at +% 1;
+    Option::Some(SpanRange { start, end: token_end(in tokens, tok) })
+}
+
 fn parse_bound_int(
     in source: Slice[u8],
     in tokens: Tokens,
     in significant: Slice[u64],
     inout at: u64,
-) -> Option[BoundVal] {
-    let first = significant.try_get(at)?;
-    let neg = tokens.kind.try_get(first) == Option::Some(k_minus());
-    if neg {
-        at = at +% 1;
-    }
-    let tok = significant.try_get(at)?;
-    if tokens.kind.try_get(tok) != Option::Some(k_int()) {
-        return Option::None;
-    }
-    let start = widen_u64(tokens.start.try_get(tok)?);
-    let mag = integer_wide(in source, start, token_end(in tokens, tok))?;
-    at = at +% 1;
-    Option::Some(BoundVal { neg: neg && mag != 0, mag })
+) -> Result[BoundVal, RangeError] {
+    let neg = take_range_token(in tokens, in significant, inout at, k_minus()).is_some();
+    guard let Option::Some(span) = take_range_token(
+        in tokens,
+        in significant,
+        inout at,
+        k_int(),
+    ) else {
+        return Result::Err(RangeError::CliRangeSyntax);
+    };
+    guard let Option::Some(mag) = integer_wide(in source, span.start, span.end) else {
+        // The lexer can include only separators after 0x. The decoder
+        // rejects both that missing magnitude and an overflowing one.
+        let digits = span.start +% RADIX_PREFIX_BYTES;
+        for i in digits..span.end {
+            if byte_at(in source, i) != UNDERSCORE {
+                return Result::Err(RangeError::CliRangeOverflow(span));
+            }
+        }
+        return Result::Err(RangeError::CliRangeSyntax);
+    };
+    Result::Ok(BoundVal { neg: neg && mag != 0, mag })
 }
 
 fn parse_bounds(
@@ -456,15 +483,13 @@ fn parse_bounds(
     in tokens: Tokens,
     in significant: Slice[u64],
     inout at: u64,
-) -> Option[Bounds] {
+) -> Result[Bounds, RangeError] {
     let low = parse_bound_int(in source, in tokens, in significant, inout at)?;
-    let dots = significant.try_get(at)?;
-    if tokens.kind.try_get(dots) != Option::Some(k_dot_dot_eq()) {
-        return Option::None;
+    if take_range_token(in tokens, in significant, inout at, k_dot_dot_eq()).is_none() {
+        return Result::Err(RangeError::CliRangeSyntax);
     }
-    at = at +% 1;
     let high = parse_bound_int(in source, in tokens, in significant, inout at)?;
-    Option::Some(Bounds { low, high })
+    Result::Ok(Bounds { low, high })
 }
 
 fn field_kind_of(in a: Ast, ty: u32) -> Option[(FieldKind, bool)] {
@@ -1144,13 +1169,16 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
                     return invalid_cli(ws, we, in "an @cli refinement must follow a field type");
                 }
                 let mut end_at = at +% 1;
-                guard let Option::Some(bounds) = parse_bounds(
-                    in source,
-                    in tokens,
-                    in sig_slice,
-                    inout end_at,
-                ) else {
-                    return invalid_cli(ws, we, in "expected numeric refinement `is MIN..=MAX`");
+                let bounds = match parse_bounds(in source, in tokens, in sig_slice, inout end_at) {
+                    Result::Ok(range) => range,
+                    Result::Err(RangeError::CliRangeSyntax) =>
+                        return invalid_cli(ws, we, in "expected numeric refinement `is MIN..=MAX`"),
+                    Result::Err(RangeError::CliRangeOverflow(span)) =>
+                        return invalid_cli(
+                            span.start,
+                            span.end,
+                            in "@cli bound magnitude exceeds u128::MAX",
+                        ),
                 };
                 let cf = field_sources.len() -% 1;
                 guard let Option::Some(old) = field_sources.try_get(cf) else {
@@ -1495,26 +1523,31 @@ test {
         }
     }
 
-    // @case before_type(in "is 0..=2 u8")
-    // @case after_comma(in "u8, is 0..=2 other: u8")
-    // @case reversed(in "i16 is -1..=-2")
-    // @case unsigned_negative(in "u32 is -1..=1")
-    // @case too_wide(in "u128 is 0..=340282366920938463463374607431768211456")
-    // @case signed_overflow(in "i128 is 0..=170141183460469231731687303715884105728")
-    // @case too_small(in "i8 is -129..=1")
-    // @case switch_range(in "bool is 0..=1")
-    // @case string_range(in "Option[String] is 0..=1")
-    // @case repeated_range(in "i8 is 1..=2 is 2..=3")
-    // @case exclusive(in "u8 is 0..3")
-    // @case nested(in "Option[Option[String]]")
-    // @case unsupported(in "f32")
-    fn test_cli_rejects_invalid_field_declarations(in ty: Str) -> bool {
+    // @case before_type(in "is 0..=2 u8", in "must follow a field type")
+    // @case after_comma(in "u8, is 0..=2 other: u8", in "must follow a field type")
+    // @case reversed(in "i16 is -1..=-2", in "or is reversed")
+    // @case unsigned_negative(in "u32 is -1..=1", in "outside the field type")
+    // @case too_wide(in "u128 is 0..=340282366920938463463374607431768211456", in "exceeds u128::MAX")
+    // @case too_negative(in "i128 is -0x100000000000000000000000000000000..=0", in "exceeds u128::MAX")
+    // @case signed_overflow(in "i128 is 0..=170141183460469231731687303715884105728", in "outside the field type")
+    // @case too_small(in "i8 is -129..=1", in "outside the field type")
+    // @case switch_range(in "bool is 0..=1", in "require an integer field")
+    // @case string_range(in "Option[String] is 0..=1", in "require an integer field")
+    // @case repeated_range(in "i8 is 1..=2 is 2..=3", in "repeated @cli refinement")
+    // @case exclusive(in "u8 is 0..3", in "expected numeric refinement")
+    // @case missing_dots(in "i16 is 1 2", in "expected numeric refinement")
+    // @case missing_digits(in "u16 is 0..=0x___", in "expected numeric refinement")
+    // @case nested(in "Option[Option[String]]", in "@cli fields require")
+    // @case unsupported(in "f32", in "@cli fields require")
+    fn test_cli_rejects_invalid_field_declarations(in ty: Str, in reason: Str) -> bool {
         let mut text = ChunkSeq::new[u8]();
         push_str(inout text, in "@cli struct Args { size: ");
         push_str(inout text, in ty);
         push_str(inout text, in " } fn main(in args: Args) {}");
         match lower_cli(in text.as_slice(), 0) {
-            CmdLowering::CmdInvalid(fields) => has_bytes(in fields.as_slice(), in INVALID_CLI),
+            CmdLowering::CmdInvalid(fields) =>
+                has_bytes(in fields.as_slice(), in INVALID_CLI)
+                    && has_bytes(in fields.as_slice(), in reason),
             _ => false,
         }
     }
