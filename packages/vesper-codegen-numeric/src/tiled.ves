@@ -16,7 +16,9 @@ use @vesper/cranelift-native::api::{
     create_block,
     import_data,
     ins_band,
+    ins_bor,
     ins_brif0,
+    ins_ctz,
     ins_global_value,
     ins_iadd,
     ins_iadd_imm,
@@ -38,7 +40,9 @@ use @vesper/cranelift-native::api::{
     ins_udiv,
     ins_uload32,
     ins_uload8,
+    ins_umulhi,
     ins_urem,
+    ins_ushr,
     module_get_function,
     switch_to_block,
     trap_user,
@@ -400,14 +404,11 @@ fn tl_checked_mul(
     rhs: Value,
     fault: i64,
 ) -> Value {
-    let rhs_nonzero = ins_icmp_imm(inout builder, cc_ne(), rhs, 0);
-    let check_blk = create_block(inout builder);
+    // The upper half of the unsigned product is zero exactly when the
+    // multiplication fits a word, including either operand being zero.
+    let upper = ins_umulhi(inout builder, lhs, rhs);
+    let overflow = ins_icmp_imm(inout builder, cc_ne(), upper, 0);
     let ok_blk = create_block(inout builder);
-    ins_brif0(inout builder, rhs_nonzero, check_blk, ok_blk);
-    switch_to_block(inout builder, check_blk);
-    let max_u64 = rt_k(inout builder, -1);
-    let limit = ins_udiv(inout builder, max_u64, rhs);
-    let overflow = ins_icmp(inout builder, cc_ugt(), lhs, limit);
     let fail_blk = create_block(inout builder);
     ins_brif0(inout builder, overflow, fail_blk, ok_blk);
     switch_to_block(inout builder, fail_blk);
@@ -841,12 +842,45 @@ fn tl_push_begin(
     tl_trigger_fault(inout builder, in module, in imports, TF_MEMORY);
     switch_to_block(inout builder, ok_len);
     let next_len = ins_iadd_imm(inout builder, row, 1);
+    // A reserved row needs neither a region charge nor a column growth.
+    // Keep the slow paths for exhausted reservations and their faults.
+    let region_id = tl_ld(inout builder, seq, T_REGION_ID);
+    let no_region = ins_icmp_imm(inout builder, cc_eq(), region_id, 0);
+    let check_charge = create_block(inout builder);
+    let charge = create_block(inout builder);
+    let check_room = create_block(inout builder);
+    ins_brif0(inout builder, no_region, check_room, check_charge);
+    switch_to_block(inout builder, check_charge);
+    let row_charge = tl_ld(inout builder, seq, T_ROW_CHARGE);
+    let charged = tl_ld(inout builder, seq, T_CHARGED);
+    let target = ins_imul(inout builder, next_len, row_charge);
+    let upper = ins_umulhi(inout builder, next_len, row_charge);
+    let overflow = ins_icmp_imm(inout builder, cc_ne(), upper, 0);
+    let needs_charge = ins_icmp(inout builder, cc_ugt(), target, charged);
+    let charge_or_fault = ins_bor(inout builder, needs_charge, overflow);
+    ins_brif0(inout builder, charge_or_fault, charge, check_room);
+    switch_to_block(inout builder, charge);
     let charge_args = vals2(seq, next_len);
     rt_call(inout builder, in module, imports.charge_region, in charge_args.as_slice());
+    ins_jump0(inout builder, check_room);
+
+    switch_to_block(inout builder, check_room);
     let width = tl_ld(inout builder, seq, T_W);
+    let cap = tl_ld(inout builder, seq, T_CAP);
+    let reserved_rows = ins_imul(inout builder, cap, width);
+    let reserved_upper = ins_umulhi(inout builder, cap, width);
+    let enough_rows = ins_icmp(inout builder, cc_ult(), row, reserved_rows);
+    let beyond_word = ins_icmp_imm(inout builder, cc_ne(), reserved_upper, 0);
+    let fits = ins_bor(inout builder, enough_rows, beyond_word);
+    let grow = create_block(inout builder);
+    let done = create_block(inout builder);
+    ins_brif0(inout builder, fits, done, grow);
+    switch_to_block(inout builder, grow);
     let tiles = tl_safe_div_ceil(inout builder, next_len, width);
     let ensure_args = vals2(seq, tiles);
     rt_call(inout builder, in module, imports.ensure_tiles, in ensure_args.as_slice());
+    ins_jump0(inout builder, done);
+    switch_to_block(inout builder, done);
     tl_st(inout builder, next_len, seq, T_LEN);
     ins_return1(inout builder, row);
 }
@@ -881,8 +915,34 @@ fn tl_hot_ptr(
 ) -> Value {
     tl_row_check(inout builder, in module, in imports, seq, row);
     let width = tl_ld(inout builder, seq, T_W);
+    // Checked tiled layouts have width 8, 16, 32 or 64; compute the
+    // quotient and remainder with a shift and mask. Keep division for
+    // an arbitrary internal runtime width, including its zero fault.
+    let mask = ins_iadd_imm(inout builder, width, -1);
+    let masked_width = ins_band(inout builder, width, mask);
+    let power_of_two = ins_icmp_imm(inout builder, cc_eq(), masked_width, 0);
+    let nonzero = ins_icmp_imm(inout builder, cc_ne(), width, 0);
+    let fast = ins_band(inout builder, power_of_two, nonzero);
+    let shift_block = create_block(inout builder);
+    let div_block = create_block(inout builder);
+    let indexed = create_block(inout builder);
+    append_block_param(inout builder, indexed, ty_i64());
+    append_block_param(inout builder, indexed, ty_i64());
+    ins_brif0(inout builder, fast, shift_block, div_block);
+    switch_to_block(inout builder, shift_block);
+    let shift = ins_ctz(inout builder, width);
+    let tile = ins_ushr(inout builder, row, shift);
+    let lane = ins_band(inout builder, row, mask);
+    let indexes = vals2(tile, lane);
+    ins_jump(inout builder, indexed, in indexes.as_slice());
+    switch_to_block(inout builder, div_block);
     let tile = ins_udiv(inout builder, row, width);
     let lane = ins_urem(inout builder, row, width);
+    let indexes = vals2(tile, lane);
+    ins_jump(inout builder, indexed, in indexes.as_slice());
+    switch_to_block(inout builder, indexed);
+    let tile = block_param(inout builder, indexed, 0);
+    let lane = block_param(inout builder, indexed, 1);
     let stride = tl_ld(inout builder, seq, T_STRIDE);
     let base_tile = ins_imul(inout builder, tile, stride);
     let lane_off = ins_imul(inout builder, lane, elem_bytes);
