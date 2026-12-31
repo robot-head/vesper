@@ -114,7 +114,7 @@ pub fn graph_new() -> SignalGraph {
     }
 }
 
-pub fn create_state(inout g: SignalGraph, initial: i64) -> Option[SignalId] {
+pub fn create_state(inout g.{last_error, nodes}: SignalGraph, initial: i64) -> Option[SignalId] {
     if g.nodes.len() >= widen_u64(MAX_SIGNAL_NODES) {
         g.last_error = ERR_BUDGET_EXCEEDED;
         return Option::None;
@@ -138,7 +138,7 @@ pub fn create_state(inout g: SignalGraph, initial: i64) -> Option[SignalId] {
 }
 
 pub fn create_memo(
-    inout g: SignalGraph,
+    inout g.{last_error, nodes}: SignalGraph,
     combine_op: u8,
     owner_depth: u16,
 ) -> Option[SignalId] {
@@ -165,7 +165,7 @@ pub fn create_memo(
 }
 
 pub fn create_effect(
-    inout g: SignalGraph,
+    inout g.{last_error, nodes, pending_effects}: SignalGraph,
     combine_op: u8,
     owner_depth: u16,
 ) -> Option[SignalId] {
@@ -194,12 +194,15 @@ pub fn create_effect(
 
 // Reuses an existing Link at the cursor when dep_id matches in-order, or links
 // a new/recycled slot from the free list (zero allocation in steady state).
-pub fn link_dep(inout g: SignalGraph, dep: SignalId, sub: SignalId) -> bool {
+pub fn link_dep(
+    inout g.{free_links, last_error, links, nodes}: SignalGraph,
+    dep: SignalId,
+    sub: SignalId,
+) -> bool {
     let dep_idx = dep.index;
     let sub_idx = sub.index;
-    let sub_node = match g.nodes.try_get(widen_u64(sub_idx)) {
-        Option::Some(n) => n,
-        Option::None => return false,
+    let Option::Some(sub_node) = g.nodes.try_get(widen_u64(sub_idx)) else {
+        return false;
     };
 
     let next_expected = if sub_node.deps_tail == LINK_NONE {
@@ -222,9 +225,8 @@ pub fn link_dep(inout g: SignalGraph, dep: SignalId, sub: SignalId) -> bool {
         }
     }
 
-    let dep_node = match g.nodes.try_get(widen_u64(dep_idx)) {
-        Option::Some(n) => n,
-        Option::None => return false,
+    let Option::Some(dep_node) = g.nodes.try_get(widen_u64(dep_idx)) else {
+        return false;
     };
 
     let link_idx = match pop_u32(inout g.free_links) {
@@ -297,10 +299,9 @@ pub fn link_dep(inout g: SignalGraph, dep: SignalId, sub: SignalId) -> bool {
     true
 }
 
-fn unlink_single_edge(inout g: SignalGraph, link_idx: u32) {
-    let lnk = match g.links.try_get(widen_u64(link_idx)) {
-        Option::Some(l) => l,
-        Option::None => return,
+fn unlink_single_edge(inout g.{free_links, links, nodes}: SignalGraph, link_idx: u32) {
+    let Option::Some(lnk) = g.links.try_get(widen_u64(link_idx)) else {
+        return;
     };
     if !lnk.active {
         return;
@@ -365,10 +366,9 @@ fn unlink_single_edge(inout g: SignalGraph, link_idx: u32) {
 }
 
 // Prunes stale trailing dependencies after conditional branch switches (`purgeDeps`).
-pub fn purge_trailing_deps(inout g: SignalGraph, sub: SignalId) {
-    let sub_node = match g.nodes.try_get(widen_u64(sub.index)) {
-        Option::Some(n) => n,
-        Option::None => return,
+pub fn purge_trailing_deps(inout g.{free_links, links, nodes}: SignalGraph, sub: SignalId) {
+    let Option::Some(sub_node) = g.nodes.try_get(widen_u64(sub.index)) else {
+        return;
     };
     let mut cursor = if sub_node.deps_tail == LINK_NONE {
         sub_node.first_dep
@@ -390,7 +390,7 @@ pub fn purge_trailing_deps(inout g: SignalGraph, sub: SignalId) {
 
 // Disposes a reactive scope/effect node (`Mode::Linear` scope teardown), detaching
 // all incoming dependency edges so unmounted conditional children never leak or run.
-pub fn dispose_node(inout g: SignalGraph, target: SignalId) {
+pub fn dispose_node(inout g.{free_links, links, nodes}: SignalGraph, target: SignalId) {
     if let Option::Some(found) = g.nodes.try_get(widen_u64(target.index)) {
         let mut node = found;
         node.disposed = true;
@@ -402,17 +402,14 @@ pub fn dispose_node(inout g: SignalGraph, target: SignalId) {
 
 // Phase 1 (Push): marks direct dependents Dirty and transitive dependents Check,
 // performing zero user-function evaluations and zero Link allocations.
-fn mark_dependents(inout g: SignalGraph, root_idx: u32) {
+fn mark_dependents(inout g.{links, nodes, pending_effects}: SignalGraph, root_idx: u32) {
     let mut work = ChunkSeq::new[ColorWorkItem]();
     if let Option::Some(root) = g.nodes.try_get(widen_u64(root_idx)) {
         let mut sub_link = root.first_sub;
         while sub_link != LINK_NONE {
             match g.links.try_get(widen_u64(sub_link)) {
                 Option::Some(lnk) => {
-                    work.push(ColorWorkItem {
-                        node_id: lnk.sub_id,
-                        target_color: COLOR_DIRTY,
-                    });
+                    work.push(ColorWorkItem { node_id: lnk.sub_id, target_color: COLOR_DIRTY });
                     sub_link = lnk.next_sub;
                 },
                 Option::None => break,
@@ -452,14 +449,17 @@ fn mark_dependents(inout g: SignalGraph, root_idx: u32) {
     }
 }
 
-pub fn write_state(inout g: SignalGraph, id: SignalId, next_val: i64) -> bool {
+pub fn write_state(
+    inout g.{last_error, links, nodes, pending_effects, phase}: SignalGraph,
+    id: SignalId,
+    next_val: i64,
+) -> bool {
     if g.phase != PHASE_IDLE {
         g.last_error = ERR_REENTRANT_SIGNAL;
         return false;
     }
-    let node = match g.nodes.try_get(widen_u64(id.index)) {
-        Option::Some(n) => n,
-        Option::None => return false,
+    let Option::Some(node) = g.nodes.try_get(widen_u64(id.index)) else {
+        return false;
     };
     if node.kind != KIND_STATE || node.disposed {
         return false;
@@ -513,7 +513,7 @@ fn eval_combine(op: u8, in g: SignalGraph, first_dep: u32) -> i64 {
     acc
 }
 
-fn mark_direct_children_dirty(inout g: SignalGraph, parent_idx: u32) {
+fn mark_direct_children_dirty(inout g.{links, nodes}: SignalGraph, parent_idx: u32) {
     let first_sub = match g.nodes.try_get(widen_u64(parent_idx)) {
         Option::Some(n) => n.first_sub,
         Option::None => LINK_NONE,
@@ -539,9 +539,8 @@ fn mark_direct_children_dirty(inout g: SignalGraph, parent_idx: u32) {
 // Phase 2 (Pull): reconciles upstream Check/Dirty ancestors before recomputing,
 // guaranteeing diamond glitch-freedom and early cutoff when values stay equal.
 pub fn pull_node(inout g: SignalGraph, id: SignalId) -> i64 {
-    let node0 = match g.nodes.try_get(widen_u64(id.index)) {
-        Option::Some(n) => n,
-        Option::None => return 0,
+    let Option::Some(node0) = g.nodes.try_get(widen_u64(id.index)) else {
+        return 0;
     };
     if node0.disposed || node0.kind == KIND_STATE || node0.color == COLOR_CLEAN {
         return node0.value;
@@ -558,9 +557,8 @@ pub fn pull_node(inout g: SignalGraph, id: SignalId) -> i64 {
         }
     }
 
-    let refreshed = match g.nodes.try_get(widen_u64(id.index)) {
-        Option::Some(n) => n,
-        Option::None => return 0,
+    let Option::Some(refreshed) = g.nodes.try_get(widen_u64(id.index)) else {
+        return 0;
     };
     if refreshed.color != COLOR_DIRTY {
         let mut cleaned = refreshed;

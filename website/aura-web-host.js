@@ -14,28 +14,33 @@ export const PATCH_CMD_BYTES = 16;
 export const STR_DESC_BYTES = 8;
 export const EVENT_HEADER_BYTES = 24;
 
-const HDR_OFF_MAGIC = 0;
-const HDR_OFF_VERSION = 4;
-const HDR_OFF_FLAGS = 6;
-const HDR_OFF_CMD_COUNT = 8;
-const HDR_OFF_STR_COUNT = 12;
-const HDR_OFF_UTF8_LEN = 16;
-const HDR_OFF_REVISION = 20;
+export const HDR_OFF_MAGIC = 0;
+export const HDR_OFF_VERSION = 4;
+export const HDR_OFF_FLAGS = 6;
+export const HDR_OFF_CMD_COUNT = 8;
+export const HDR_OFF_STR_COUNT = 12;
+export const HDR_OFF_UTF8_LEN = 16;
+export const HDR_OFF_REVISION = 20;
 
-const CMD_OFF_OPCODE = 0;
-const CMD_OFF_FLAGS = 1;
-const CMD_OFF_CODE = 2;
-const CMD_OFF_TARGET_SLOT = 4;
-const CMD_OFF_TARGET_GEN = 8;
-const CMD_OFF_AUX_WORD = 12;
+export const CMD_OFF_OPCODE = 0;
+export const CMD_OFF_FLAGS = 1;
+export const CMD_OFF_CODE = 2;
+export const CMD_OFF_TARGET_SLOT = 4;
+export const CMD_OFF_TARGET_GEN = 8;
+export const CMD_OFF_AUX_WORD = 12;
 
-const EVT_OFF_MAGIC = 0;
-const EVT_OFF_VERSION = 4;
-const EVT_OFF_KIND = 6;
-const EVT_OFF_TARGET_SLOT = 8;
-const EVT_OFF_TARGET_GEN = 12;
-const EVT_OFF_DETAIL_A = 16;
-const EVT_OFF_PAYLOAD_LEN = 20;
+export const EVT_OFF_MAGIC = 0;
+export const EVT_OFF_VERSION = 4;
+export const EVT_OFF_KIND = 6;
+export const EVT_OFF_TARGET_SLOT = 8;
+export const EVT_OFF_TARGET_GEN = 12;
+export const EVT_OFF_DETAIL_A = 16;
+export const EVT_OFF_PAYLOAD_LEN = 20;
+
+export const STR_OFF_UTF8_OFFSET = 0;
+export const STR_OFF_UTF8_LEN = 4;
+
+export const MAX_EVENT_PAYLOAD_BYTES = 4096;
 
 export const CMD_FLAG_TEXT_INPUT_SYNC = 1;
 export const CMD_FLAG_BOOL_TRUE = 2;
@@ -91,7 +96,6 @@ export const SLOT_NONE = 0xffffffff;
 const ASCII_FAST_PATH_MAX_BYTES = 24;
 const ASCII_MAX_BYTE = 0x7f;
 const MAX_EARLY_EVENT_QUEUE = 256;
-const MAX_EVENT_PAYLOAD_BYTES = 4096;
 
 // Closed tag lookup table matching packages/vesper-aura-web/src/codes.ves (indices 1..18).
 export const ALLOWED_TAGS = Object.freeze([
@@ -116,7 +120,7 @@ export const ALLOWED_TAGS = Object.freeze([
   "a",
 ]);
 
-// Closed attribute lookup table matching src/codes.ves (indices 1..17, zero on* handlers).
+// Closed attribute lookup table matching src/codes.ves (indices 1..18, zero on* handlers).
 export const ALLOWED_ATTRS = Object.freeze([
   null,
   "class",
@@ -136,6 +140,7 @@ export const ALLOWED_ATTRS = Object.freeze([
   "title",
   "data-key",
   "data-width-px",
+  "aria-checked",
 ]);
 
 export const ALLOWED_BOOL_PROPS = Object.freeze([
@@ -162,8 +167,13 @@ const EVENT_TYPE_MAP = Object.freeze([
 const SHARED_UTF8_DECODER = new TextDecoder("utf-8");
 const SHARED_UTF8_ENCODER = new TextEncoder();
 
+// The URL parser drops tabs and line breaks wherever they appear, and leading
+// control characters and spaces.
 export function isSafeUri(value) {
-  const trimmed = String(value).replace(/^[\u0000-\u0020]+/, "").toLowerCase();
+  const trimmed = String(value)
+    .replace(/[\t\n\r]/g, "")
+    .replace(/^[\u0000-\u0020]+/, "")
+    .toLowerCase();
   if (
     trimmed.startsWith("javascript:") ||
     trimmed.startsWith("vbscript:") ||
@@ -344,8 +354,8 @@ export class AuraWebHost {
 
     for (let i = 0; i < strCount; i += 1) {
       const base = descOffset + i * STR_DESC_BYTES;
-      const relOff = this.dv.getUint32(base, true);
-      const byteLen = this.dv.getUint32(base + 4, true);
+      const relOff = this.dv.getUint32(base + STR_OFF_UTF8_OFFSET, true);
+      const byteLen = this.dv.getUint32(base + STR_OFF_UTF8_LEN, true);
       if (relOff + byteLen > utf8Len) {
         throw new Error("AuraWeb WireFault: string span exceeds batch UTF-8 pool");
       }
@@ -363,8 +373,8 @@ export class AuraWebHost {
       for (let i = 0; i < strCount; i += 1) {
         if (strings[i] === null) {
           const base = descOffset + i * STR_DESC_BYTES;
-          const relOff = this.dv.getUint32(base, true);
-          const byteLen = this.dv.getUint32(base + 4, true);
+          const relOff = this.dv.getUint32(base + STR_OFF_UTF8_OFFSET, true);
+          const byteLen = this.dv.getUint32(base + STR_OFF_UTF8_LEN, true);
           const sub = this.u8.subarray(utf8Offset + relOff, utf8Offset + relOff + byteLen);
           fullText = SHARED_UTF8_DECODER.decode(sub);
           strings[i] = fullText;

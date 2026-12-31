@@ -2,7 +2,8 @@
 // (LIS) minimal-move keyed list reconciler (manuscript §40.9).
 // Preserves surviving DOM node identities, active keyboard focus, and scroll state.
 
-use self::codes::{SLOT_NONE};
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
+use self::codes::SLOT_NONE;
 
 pub const KEYED_OP_REMOVE: u8 = 1;
 pub const KEYED_OP_INSERT: u8 = 2;
@@ -22,17 +23,18 @@ pub copy struct KeyedEdit {
     pub anchor_slot: u32,
 }
 
-fn find_key_index(in items: Slice[KeyedItem], lo: u64, hi: u64, target_key: u64) -> Option[u64] {
-    let mut i = lo;
-    while i < hi {
+// Maps each key of `items[lo..hi]` to its first position, so that matching the
+// two lists stays linear in their length.
+fn index_keys(in items: Slice[KeyedItem], lo: u64, hi: u64) -> FlatTable[u64, u64] {
+    let mut positions = flat_table_new[u64, u64]();
+    for i in lo..hi {
         if let Option::Some(it) = items.try_get(i) {
-            if it.key == target_key {
-                return Option::Some(i);
+            if !positions.contains_key(it.key) {
+                let _ = positions.insert(it.key, i);
             }
         }
-        i = i +% 1;
     }
-    Option::None
+    positions
 }
 
 // Patience-sorting binary search over `tails` (indices into `seq`), ignoring
@@ -134,10 +136,11 @@ pub fn plan_keyed_edits(
     }
 
     // 1. Emit removals for keys in old_items[prefix..old_end] absent from new_items[prefix..new_end].
+    let new_positions = index_keys(in new_items, prefix, new_end);
     let mut oi = prefix;
     while oi < old_end {
         if let Option::Some(old_it) = old_items.try_get(oi) {
-            if find_key_index(in new_items, prefix, new_end, old_it.key) == Option::None {
+            if !new_positions.contains_key(old_it.key) {
                 edits.push(KeyedEdit {
                     kind: KEYED_OP_REMOVE,
                     key: old_it.key,
@@ -157,10 +160,11 @@ pub fn plan_keyed_edits(
     // 2. Map new middle slots back to old indices (or SLOT_NONE for newly inserted keys).
     let mut old_indices = ChunkSeq::with_capacity[u32](mid_len);
     let mut resolved_slots = ChunkSeq::with_capacity[u32](mid_len);
+    let old_positions = index_keys(in old_items, prefix, old_end);
     let mut ni = prefix;
     while ni < new_end {
         if let Option::Some(new_it) = new_items.try_get(ni) {
-            match find_key_index(in old_items, prefix, old_end, new_it.key) {
+            match old_positions.get(new_it.key) {
                 Option::Some(found_old) => {
                     old_indices.push(wrapping_u32(found_old));
                     let kept_slot = match old_items.try_get(found_old) {
@@ -181,17 +185,11 @@ pub fn plan_keyed_edits(
     let stationary = compute_lis_mask(in old_indices.as_slice());
 
     // 3. Walk right-to-left using the next DOM item's resolved slot as the insertBefore anchor.
+    // The suffixes match key for key, so the first suffix item keeps the slot it
+    // had in the old list.
     let mut next_anchor = if new_end < new_len {
-        match new_items.try_get(new_end) {
-            Option::Some(suffix_head) => {
-                match find_key_index(in old_items, old_end, old_len, suffix_head.key) {
-                    Option::Some(orig_pos) => match old_items.try_get(orig_pos) {
-                        Option::Some(orig_item) => orig_item.slot,
-                        Option::None => suffix_head.slot,
-                    },
-                    Option::None => suffix_head.slot,
-                }
-            },
+        match old_items.try_get(old_end) {
+            Option::Some(suffix_head) => suffix_head.slot,
             Option::None => SLOT_NONE,
         }
     } else {
@@ -270,10 +268,7 @@ test {
         }
         match edits.try_get(0) {
             Option::Some(ed) =>
-                ed.kind == KEYED_OP_MOVE
-                    && ed.key == 40
-                    && ed.slot == 4
-                    && ed.anchor_slot == 1,
+                ed.kind == KEYED_OP_MOVE && ed.key == 40 && ed.slot == 4 && ed.anchor_slot == 1,
             Option::None => false,
         }
     }

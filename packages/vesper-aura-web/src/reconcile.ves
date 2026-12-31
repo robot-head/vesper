@@ -99,6 +99,12 @@ pub copy struct DomSlotMeta {
     pub live: bool,
     pub edited_by_user: bool,
     pub last_value_hash: u64,
+    // The mounted tree, as sibling links over slot indices. `SLOT_NONE` ends a list.
+    pub parent_slot: u32,
+    pub first_child: u32,
+    pub last_child: u32,
+    pub prev_sibling: u32,
+    pub next_sibling: u32,
 }
 
 pub copy struct QueuedEarlyEvent {
@@ -154,6 +160,90 @@ fn hash_bytes_fnv1a(in bytes: Slice[u8]) -> u64 {
     h
 }
 
+fn set_next_sibling(inout slots: ChunkSeq[DomSlotMeta], parent: u32, slot: u32, next: u32) {
+    // `slot == SLOT_NONE` stands for the head of `parent`'s child list.
+    if let Option::Some(found) = slots.try_get(widen_u64(slot)) {
+        let mut meta = found;
+        meta.next_sibling = next;
+        let _ = slots.try_set(widen_u64(slot), meta);
+    } else if let Option::Some(found) = slots.try_get(widen_u64(parent)) {
+        let mut meta = found;
+        meta.first_child = next;
+        let _ = slots.try_set(widen_u64(parent), meta);
+    }
+}
+
+fn set_prev_sibling(inout slots: ChunkSeq[DomSlotMeta], parent: u32, slot: u32, prev: u32) {
+    // `slot == SLOT_NONE` stands for the tail of `parent`'s child list.
+    if let Option::Some(found) = slots.try_get(widen_u64(slot)) {
+        let mut meta = found;
+        meta.prev_sibling = prev;
+        let _ = slots.try_set(widen_u64(slot), meta);
+    } else if let Option::Some(found) = slots.try_get(widen_u64(parent)) {
+        let mut meta = found;
+        meta.last_child = prev;
+        let _ = slots.try_set(widen_u64(parent), meta);
+    }
+}
+
+// Takes `child` out of its parent's child list.
+fn unlink_slot(inout slots: ChunkSeq[DomSlotMeta], child: u32) {
+    let Option::Some(found) = slots.try_get(widen_u64(child)) else {
+        return;
+    };
+    let mut meta = found;
+    if meta.parent_slot == SLOT_NONE {
+        return;
+    }
+    set_next_sibling(inout slots, meta.parent_slot, meta.prev_sibling, meta.next_sibling);
+    set_prev_sibling(inout slots, meta.parent_slot, meta.next_sibling, meta.prev_sibling);
+    meta.parent_slot = SLOT_NONE;
+    meta.prev_sibling = SLOT_NONE;
+    meta.next_sibling = SLOT_NONE;
+    let _ = slots.try_set(widen_u64(child), meta);
+}
+
+// Moves `child` under `parent`, before `anchor`, or last when `anchor` is
+// `SLOT_NONE`.
+fn link_slot(inout slots: ChunkSeq[DomSlotMeta], parent: u32, child: u32, anchor: u32) {
+    unlink_slot(inout slots, child);
+    let Option::Some(owner) = slots.try_get(widen_u64(parent)) else {
+        return;
+    };
+    let prev = match slots.try_get(widen_u64(anchor)) {
+        Option::Some(meta) => meta.prev_sibling,
+        Option::None => owner.last_child,
+    };
+    let Option::Some(found) = slots.try_get(widen_u64(child)) else {
+        return;
+    };
+    let mut meta = found;
+    meta.parent_slot = parent;
+    meta.prev_sibling = prev;
+    meta.next_sibling = anchor;
+    let _ = slots.try_set(widen_u64(child), meta);
+    set_next_sibling(inout slots, parent, prev, child);
+    set_prev_sibling(inout slots, parent, anchor, child);
+}
+
+// The slot at position `index` among `parent`'s children, or `SLOT_NONE` past
+// the end.
+fn child_slot_at(in slots: Slice[DomSlotMeta], parent: u32, index: u64) -> u32 {
+    let mut at = match slots.try_get(widen_u64(parent)) {
+        Option::Some(meta) => meta.first_child,
+        Option::None => SLOT_NONE,
+    };
+    let mut seen: u64 = 0;
+    while seen < index {
+        let Option::Some(meta) = slots.try_get(widen_u64(at)) else {
+            break;
+        };
+        at = meta.next_sibling;
+        seen = seen +% 1;
+    }
+    at
+}
+
 pub fn session_new() -> WebDomSession {
     let mut slots = ChunkSeq::new[DomSlotMeta]();
     // Slot 0 is reserved as ROOT_SLOT (the host mount container).
@@ -165,6 +255,11 @@ pub fn session_new() -> WebDomSession {
         live: true,
         edited_by_user: false,
         last_value_hash: 0,
+        parent_slot: SLOT_NONE,
+        first_child: SLOT_NONE,
+        last_child: SLOT_NONE,
+        prev_sibling: SLOT_NONE,
+        next_sibling: SLOT_NONE,
     });
     WebDomSession {
         slots,
@@ -178,17 +273,24 @@ pub fn session_new() -> WebDomSession {
     }
 }
 
-pub fn begin_frame(inout sess: WebDomSession, is_resume: bool) {
+pub fn begin_frame(inout sess.{revision, writer}: WebDomSession, is_resume: bool) {
     sess.revision = sess.revision +% 1;
-    let flags = if is_resume { BATCH_FLAG_IS_RESUME } else { BATCH_FLAG_NONE };
+    let flags = if is_resume {
+        BATCH_FLAG_IS_RESUME
+    } else {
+        BATCH_FLAG_NONE
+    };
     batch_reset(inout sess.writer, sess.revision, flags);
 }
 
-pub fn commit_frame(inout sess: WebDomSession) -> u64 {
+pub fn commit_frame(inout sess.{writer}: WebDomSession) -> u64 {
     finalize_batch(inout sess.writer)
 }
 
-pub fn alloc_slot(inout sess: WebDomSession, tag_code: u16) -> Result[DomHandle, WebFault] {
+pub fn alloc_slot(
+    inout sess.{free_slots, slots}: WebDomSession,
+    tag_code: u16,
+) -> Result[DomHandle, WebFault] {
     if !is_allowed_tag(tag_code) {
         return Result::Err(WebFault::ForbiddenTag);
     }
@@ -201,6 +303,11 @@ pub fn alloc_slot(inout sess: WebDomSession, tag_code: u16) -> Result[DomHandle,
             meta.live = true;
             meta.edited_by_user = false;
             meta.last_value_hash = 0;
+            meta.parent_slot = SLOT_NONE;
+            meta.first_child = SLOT_NONE;
+            meta.last_child = SLOT_NONE;
+            meta.prev_sibling = SLOT_NONE;
+            meta.next_sibling = SLOT_NONE;
             let gen_now = meta.generation;
             let _ = sess.slots.try_set(widen_u64(recycled), meta);
             return Result::Ok(DomHandle { slot: recycled, generation: gen_now });
@@ -219,6 +326,11 @@ pub fn alloc_slot(inout sess: WebDomSession, tag_code: u16) -> Result[DomHandle,
         live: true,
         edited_by_user: false,
         last_value_hash: 0,
+        parent_slot: SLOT_NONE,
+        first_child: SLOT_NONE,
+        last_child: SLOT_NONE,
+        prev_sibling: SLOT_NONE,
+        next_sibling: SLOT_NONE,
     });
     Result::Ok(DomHandle { slot: idx, generation: INITIAL_GENERATION })
 }
@@ -256,15 +368,17 @@ pub fn mount_element(
             aux_word: h.slot,
         },
     ) {
-        Result::Ok(_) => Result::Ok(h),
-        Result::Err(err) => Result::Err(err),
+        Result::Ok(_) => (),
+        Result::Err(err) => return Result::Err(err),
     }
+    link_slot(inout sess.slots, parent.slot, h.slot, SLOT_NONE);
+    Result::Ok(h)
 }
 
 // Clones a pre-registered static HTML `<template>` and binds a dynamic hole by
 // cursor navigation (`NAV_FIRST_CHILD` / `NAV_NEXT_SIBLING`) in one batch pass.
 pub fn clone_template_and_bind_hole(
-    inout sess: WebDomSession,
+    inout sess.{free_slots, slots, writer.commands}: WebDomSession,
     parent: DomHandle,
     template_id: u16,
     root_tag_code: u16,
@@ -319,15 +433,20 @@ pub fn clone_template_and_bind_hole(
             aux_word: root_h.slot,
         },
     ) {
-        Result::Ok(_) => Result::Ok((root_h, hole_h)),
-        Result::Err(e) => Result::Err(e),
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
     }
+    link_slot(inout sess.slots, parent.slot, root_h.slot, SLOT_NONE);
+    // A hole may sit deeper in the template; listing it under the root releases
+    // its slot with the clone.
+    link_slot(inout sess.slots, root_h.slot, hole_h.slot, SLOT_NONE);
+    Result::Ok((root_h, hole_h))
 }
 
 // Registers an interactive node emitted during SSR (`data-v="slot:gen"`) in O(1)
 // without re-creating or re-rendering any static DOM nodes.
 pub fn attach_resumed_slot(
-    inout sess: WebDomSession,
+    inout sess.{slots, writer.commands}: WebDomSession,
     slot: u32,
     generation: u32,
     tag_code: u16,
@@ -346,6 +465,11 @@ pub fn attach_resumed_slot(
             live: false,
             edited_by_user: false,
             last_value_hash: 0,
+            parent_slot: SLOT_NONE,
+            first_child: SLOT_NONE,
+            last_child: SLOT_NONE,
+            prev_sibling: SLOT_NONE,
+            next_sibling: SLOT_NONE,
         });
     }
     let _ = sess.slots.try_set(
@@ -358,6 +482,11 @@ pub fn attach_resumed_slot(
             live: true,
             edited_by_user: false,
             last_value_hash: 0,
+            parent_slot: SLOT_NONE,
+            first_child: SLOT_NONE,
+            last_child: SLOT_NONE,
+            prev_sibling: SLOT_NONE,
+            next_sibling: SLOT_NONE,
         },
     );
     if listen_mask != 0 {
@@ -379,8 +508,9 @@ pub fn attach_resumed_slot(
     Result::Ok(DomHandle { slot, generation })
 }
 
-// Unmounts a DOM slot, increments its generation counter to invalidate any
-// in-flight browser events (ABA protection), and returns the slot to free_slots.
+// Unmounts a DOM slot and its descendants: each one's generation counter goes up
+// to invalidate in-flight browser events (ABA protection), and its slot returns
+// to free_slots.
 pub fn unmount_element(inout sess: WebDomSession, h: DomHandle) -> bool {
     let Option::Some(meta) = sess.slots.try_get(widen_u64(h.slot)) else {
         return false;
@@ -388,6 +518,7 @@ pub fn unmount_element(inout sess: WebDomSession, h: DomHandle) -> bool {
     if !meta.live || meta.generation != h.generation || h.slot == ROOT_SLOT {
         return false;
     }
+    release_children(inout sess, h.slot);
     let _ = push_raw_cmd(
         inout sess.writer,
         WebPatchCmd {
@@ -399,7 +530,11 @@ pub fn unmount_element(inout sess: WebDomSession, h: DomHandle) -> bool {
             aux_word: 0,
         },
     );
-    let mut next_meta = meta;
+    unlink_slot(inout sess.slots, h.slot);
+    let Option::Some(detached) = sess.slots.try_get(widen_u64(h.slot)) else {
+        return false;
+    };
+    let mut next_meta = detached;
     next_meta.live = false;
     next_meta.listen_mask = 0;
     next_meta.prevent_default_mask = 0;
@@ -411,6 +546,22 @@ pub fn unmount_element(inout sess: WebDomSession, h: DomHandle) -> bool {
     }
     sess.free_slots.push(h.slot);
     true
+}
+
+fn release_children(inout sess: WebDomSession, parent: u32) {
+    loop {
+        let Option::Some(meta) = sess.slots.try_get(widen_u64(parent)) else {
+            return;
+        };
+        let child = meta.first_child;
+        let Option::Some(found) = sess.slots.try_get(widen_u64(child)) else {
+            return;
+        };
+        let handle = DomHandle { slot: child, generation: found.generation };
+        if !unmount_element(inout sess, handle) {
+            unlink_slot(inout sess.slots, child);
+        }
+    }
 }
 
 pub fn set_text(
@@ -442,7 +593,7 @@ pub fn set_text(
 // `reconciler_edited` contract: writes `OP_SET_VALUE_PROP` when either the view's
 // value hash changed OR the user edited the field in the previous event turn.
 pub fn sync_controlled_value(
-    inout sess: WebDomSession,
+    inout sess.{slots, writer.commands, writer.str_descs, writer.utf8_pool}: WebDomSession,
     h: DomHandle,
     in desired_value: Slice[u8],
 ) -> Result[bool, WebFault] {
@@ -482,7 +633,7 @@ pub fn sync_controlled_value(
 }
 
 pub fn set_event_subscriptions(
-    inout sess: WebDomSession,
+    inout sess.{slots, writer.commands}: WebDomSession,
     h: DomHandle,
     listen_mask: u16,
     prevent_default_mask: u16,
@@ -547,7 +698,10 @@ pub fn reconcile_keyed_children(
                 Option::None => INITIAL_GENERATION,
             };
             if ed.kind == KEYED_OP_REMOVE {
-                let _ = unmount_element(inout sess, DomHandle { slot: ed.slot, generation: slot_gen });
+                let _ = unmount_element(
+                    inout sess,
+                    DomHandle { slot: ed.slot, generation: slot_gen },
+                );
                 emitted = emitted +% 1;
             } else if ed.kind == KEYED_OP_INSERT || ed.kind == KEYED_OP_MOVE {
                 match push_raw_cmd(
@@ -564,6 +718,7 @@ pub fn reconcile_keyed_children(
                     Result::Ok(_) => (),
                     Result::Err(e) => return Result::Err(e),
                 }
+                link_slot(inout sess.slots, parent.slot, ed.slot, ed.anchor_slot);
                 emitted = emitted +% 1;
             }
         }
@@ -596,7 +751,7 @@ fn lookup_aura_widget(in sess: WebDomSession, aura_id: u64) -> Option[DomHandle]
     Option::None
 }
 
-fn upsert_aura_widget(inout sess: WebDomSession, aura_id: u64, handle: DomHandle) {
+fn upsert_aura_widget(inout sess.{aura_widgets}: WebDomSession, aura_id: u64, handle: DomHandle) {
     for i in 0..sess.aura_widgets.len() {
         if let Option::Some(b) = sess.aura_widgets.try_get(i) {
             if b.aura_id == aura_id {
@@ -619,14 +774,17 @@ fn lookup_aura_slot(in sess: WebDomSession, aura_slot: u64) -> Option[AuraSlotBi
     Option::None
 }
 
-fn upsert_aura_slot(inout sess: WebDomSession, aura_slot: u64, dom_slot: u32, property: u64) {
+fn upsert_aura_slot(
+    inout sess.{aura_slots}: WebDomSession,
+    aura_slot: u64,
+    dom_slot: u32,
+    property: u64,
+) {
     for i in 0..sess.aura_slots.len() {
         if let Option::Some(b) = sess.aura_slots.try_get(i) {
             if b.aura_slot == aura_slot {
-                let _ = sess.aura_slots.try_set(
-                    i,
-                    AuraSlotBinding { aura_slot, dom_slot, property },
-                );
+                let _ = sess.aura_slots
+                    .try_set(i, AuraSlotBinding { aura_slot, dom_slot, property });
                 return;
             }
         }
@@ -691,7 +849,11 @@ fn emit_aura_prop_patch(
         return Result::Ok(());
     }
     if prop_code == AURA_PROP_ENABLED {
-        let disabled_flag = if mprop_val.payload == 0 { CMD_FLAG_BOOL_TRUE } else { CMD_FLAG_NONE };
+        let disabled_flag = if mprop_val.payload == 0 {
+            CMD_FLAG_BOOL_TRUE
+        } else {
+            CMD_FLAG_NONE
+        };
         return push_raw_cmd(
             inout sess.writer,
             WebPatchCmd {
@@ -705,7 +867,11 @@ fn emit_aura_prop_patch(
         );
     }
     if prop_code == AURA_PROP_VISIBLE {
-        let hidden_flag = if mprop_val.payload == 0 { CMD_FLAG_BOOL_TRUE } else { CMD_FLAG_NONE };
+        let hidden_flag = if mprop_val.payload == 0 {
+            CMD_FLAG_BOOL_TRUE
+        } else {
+            CMD_FLAG_NONE
+        };
         return push_raw_cmd(
             inout sess.writer,
             WebPatchCmd {
@@ -730,6 +896,47 @@ fn emit_aura_prop_patch(
             in width_txt.as_slice(),
         );
     }
+    Result::Ok(())
+}
+
+// Puts `child` at position `index` of `parent` with `OP_MOVE_BEFORE`.
+fn place_child(
+    inout sess.{slots, writer.commands}: WebDomSession,
+    parent: DomHandle,
+    child: DomHandle,
+    index: u64,
+) -> Result[(), WebFault] {
+    unlink_slot(inout sess.slots, child.slot);
+    let anchor = child_slot_at(in sess.slots.as_slice(), parent.slot, index);
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_SELECT_PARENT,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: parent.slot,
+            target_gen: parent.generation,
+            aux_word: 0,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_MOVE_BEFORE,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: child.slot,
+            target_gen: child.generation,
+            aux_word: anchor,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+    link_slot(inout sess.slots, parent.slot, child.slot, anchor);
     Result::Ok(())
 }
 
@@ -779,7 +986,14 @@ pub fn project_aura_prepared(
                         Option::None => TAG_DIV,
                     };
                     if let Option::Some(mp) = find_mounted_prop(in prepared, op_val.d, op_val.b) {
-                        match emit_aura_prop_patch(inout sess, h, tag_code, op_val.b, mp, in prepared) {
+                        match emit_aura_prop_patch(
+                            inout sess,
+                            h,
+                            tag_code,
+                            op_val.b,
+                            mp,
+                            in prepared,
+                        ) {
                             Result::Ok(_) => (),
                             Result::Err(e) => return Result::Err(e),
                         }
@@ -790,7 +1004,11 @@ pub fn project_aura_prepared(
                 if let Option::Some(sb) = lookup_aura_slot(in sess, op_val.a) {
                     if let Option::Some(meta) = sess.slots.try_get(widen_u64(sb.dom_slot)) {
                         let h = DomHandle { slot: sb.dom_slot, generation: meta.generation };
-                        if let Option::Some(mp) = find_mounted_prop(in prepared, op_val.d, op_val.b) {
+                        if let Option::Some(mp) = find_mounted_prop(
+                            in prepared,
+                            op_val.d,
+                            op_val.b,
+                        ) {
                             match emit_aura_prop_patch(
                                 inout sess,
                                 h,
@@ -829,17 +1047,14 @@ pub fn project_aura_prepared(
             } else if op_val.tag == AURA_OP_INSERT_CHILD || op_val.tag == AURA_OP_MOVE_CHILD {
                 if let Option::Some(parent_h) = lookup_aura_widget(in sess, op_val.a) {
                     if let Option::Some(child_h) = lookup_aura_widget(in sess, op_val.b) {
-                        match push_raw_cmd(
-                            inout sess.writer,
-                            WebPatchCmd {
-                                opcode: OP_APPEND_CHILD,
-                                cmd_flags: CMD_FLAG_NONE,
-                                code: 0,
-                                target_slot: parent_h.slot,
-                                target_gen: parent_h.generation,
-                                aux_word: child_h.slot,
-                            },
-                        ) {
+                        // `InsertChild` carries its index in `c`, and `MoveChild` the
+                        // destination in `d`, both counted without the child itself.
+                        let index = if op_val.tag == AURA_OP_INSERT_CHILD {
+                            op_val.c
+                        } else {
+                            op_val.d
+                        };
+                        match place_child(inout sess, parent_h, child_h, index) {
                             Result::Ok(_) => (),
                             Result::Err(e) => return Result::Err(e),
                         }
@@ -848,6 +1063,7 @@ pub fn project_aura_prepared(
                 }
             } else if op_val.tag == AURA_OP_REMOVE_CHILD {
                 if let Option::Some(child_h) = lookup_aura_widget(in sess, op_val.b) {
+                    unlink_slot(inout sess.slots, child_h.slot);
                     let _ = push_raw_cmd(
                         inout sess.writer,
                         WebPatchCmd {
@@ -861,25 +1077,24 @@ pub fn project_aura_prepared(
                     );
                     emitted = emitted +% 1;
                 }
-            } else if op_val.tag == AURA_OP_SET_ROOT {
-                if op_val.a != 0 {
-                    if let Option::Some(root_child) = lookup_aura_widget(in sess, op_val.b) {
-                        match push_raw_cmd(
-                            inout sess.writer,
-                            WebPatchCmd {
-                                opcode: OP_APPEND_CHILD,
-                                cmd_flags: CMD_FLAG_NONE,
-                                code: 0,
-                                target_slot: ROOT_SLOT,
-                                target_gen: INITIAL_GENERATION,
-                                aux_word: root_child.slot,
-                            },
-                        ) {
-                            Result::Ok(_) => (),
-                            Result::Err(e) => return Result::Err(e),
-                        }
-                        emitted = emitted +% 1;
+            } else if op_val.tag == AURA_OP_SET_ROOT && op_val.a != 0 {
+                if let Option::Some(root_child) = lookup_aura_widget(in sess, op_val.b) {
+                    match push_raw_cmd(
+                        inout sess.writer,
+                        WebPatchCmd {
+                            opcode: OP_APPEND_CHILD,
+                            cmd_flags: CMD_FLAG_NONE,
+                            code: 0,
+                            target_slot: ROOT_SLOT,
+                            target_gen: INITIAL_GENERATION,
+                            aux_word: root_child.slot,
+                        },
+                    ) {
+                        Result::Ok(_) => (),
+                        Result::Err(e) => return Result::Err(e),
                     }
+                    link_slot(inout sess.slots, ROOT_SLOT, root_child.slot, SLOT_NONE);
+                    emitted = emitted +% 1;
                 }
             }
         }
@@ -903,7 +1118,10 @@ fn event_kind_to_bit(kind: u16) -> u16 {
 
 // Validates generational handle identity, records `edited_by_user` on `EVT_INPUT`
 // (`reconciler_edited`), and returns synchronous `preventDefault` / batch bitmasks.
-pub fn handle_incoming_event(inout sess: WebDomSession, ev: DecodedEvent) -> u32 {
+pub fn handle_incoming_event(
+    inout sess.{slots, writer.commands}: WebDomSession,
+    ev: DecodedEvent,
+) -> u32 {
     let Option::Some(meta) = sess.slots.try_get(widen_u64(ev.target_slot)) else {
         return DISPATCH_STALE_HANDLE;
     };
@@ -931,7 +1149,7 @@ pub fn handle_incoming_event(inout sess: WebDomSession, ev: DecodedEvent) -> u32
     flags
 }
 
-pub fn enqueue_early_event(inout sess: WebDomSession, ev: QueuedEarlyEvent) -> bool {
+pub fn enqueue_early_event(inout sess.{early_events}: WebDomSession, ev: QueuedEarlyEvent) -> bool {
     if sess.early_events.len() >= widen_u64(MAX_EARLY_EVENT_QUEUE) {
         return false;
     }
@@ -939,7 +1157,9 @@ pub fn enqueue_early_event(inout sess: WebDomSession, ev: QueuedEarlyEvent) -> b
     true
 }
 
-pub fn replay_early_events(inout sess: WebDomSession) -> u32 {
+pub fn replay_early_events(
+    inout sess.{early_events, slots, writer.commands}: WebDomSession
+) -> u32 {
     let mut accepted: u32 = 0;
     for i in 0..sess.early_events.len() {
         if let Option::Some(q) = sess.early_events.try_get(i) {
@@ -1018,6 +1238,49 @@ test {
     }
 
     @test
+    fn unmounting_a_parent_releases_its_descendants() -> bool {
+        let mut sess = session_new();
+        begin_frame(inout sess, false);
+        let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+        let Result::Ok(row) = mount_element(inout sess, root, TAG_DIV) else {
+            return false;
+        };
+        let Result::Ok(cell) = mount_element(inout sess, row, TAG_SPAN) else {
+            return false;
+        };
+        let Result::Ok(dot) = mount_element(inout sess, cell, TAG_SPAN) else {
+            return false;
+        };
+        let _ = unmount_element(inout sess, row);
+        !is_live_handle(in sess, cell)
+            && !is_live_handle(in sess, dot)
+            && sess.free_slots.len() == 3
+    }
+
+    @test
+    fn children_keep_their_requested_positions() -> bool {
+        let mut sess = session_new();
+        begin_frame(inout sess, false);
+        let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+        let Result::Ok(list) = mount_element(inout sess, root, TAG_DIV) else {
+            return false;
+        };
+        let Result::Ok(first) = mount_element(inout sess, list, TAG_SPAN) else {
+            return false;
+        };
+        let Result::Ok(second) = mount_element(inout sess, list, TAG_SPAN) else {
+            return false;
+        };
+        let _ = place_child(inout sess, list, second, 0);
+        let moved = child_slot_at(in sess.slots.as_slice(), list.slot, 0) == second.slot
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 1) == first.slot;
+        let _ = place_child(inout sess, list, second, 1);
+        moved
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 0) == first.slot
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 1) == second.slot
+    }
+
+    @test
     fn controlled_input_resync_on_user_edit() -> bool {
         let mut sess = session_new();
         begin_frame(inout sess, false);
@@ -1027,16 +1290,10 @@ test {
         };
         let _ = set_event_subscriptions(inout sess, input_h, LISTEN_INPUT_BIT, 0);
 
-        let first_write = sync_controlled_value(
-            inout sess,
-            input_h,
-            in "vesper".as_bytes(),
-        ) == Result::Ok(true);
-        let skipped_unchanged = sync_controlled_value(
-            inout sess,
-            input_h,
-            in "vesper".as_bytes(),
-        ) == Result::Ok(false);
+        let first_write = sync_controlled_value(inout sess, input_h, in "vesper".as_bytes())
+            == Result::Ok(true);
+        let skipped_unchanged = sync_controlled_value(inout sess, input_h, in "vesper".as_bytes())
+            == Result::Ok(false);
 
         let _ = handle_incoming_event(
             inout sess,
@@ -1049,11 +1306,8 @@ test {
                 payload_len: 0,
             },
         );
-        let forced_resync = sync_controlled_value(
-            inout sess,
-            input_h,
-            in "vesper".as_bytes(),
-        ) == Result::Ok(true);
+        let forced_resync = sync_controlled_value(inout sess, input_h, in "vesper".as_bytes())
+            == Result::Ok(true);
         first_write && skipped_unchanged && forced_resync
     }
 

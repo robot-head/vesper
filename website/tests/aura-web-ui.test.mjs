@@ -19,11 +19,19 @@ import {
   DISPATCH_STALE_HANDLE,
   EVT_CLICK,
   EVT_INPUT,
+  EVENT_HEADER_BYTES,
+  EVENT_MAGIC,
   EVT_KEYDOWN,
+  EVT_OFF_MAGIC,
+  EVT_OFF_PAYLOAD_LEN,
+  EVT_OFF_VERSION,
   INITIAL_GENERATION,
   LISTEN_CLICK_BIT,
+  MAX_EVENT_PAYLOAD_BYTES,
+  PROTOCOL_VERSION,
   ROOT_SLOT,
   createEarlyEventBuffer,
+  isSafeUri,
 } from "../aura-web-host.js";
 import {
   ATTR_FORBIDDEN_ONCLICK,
@@ -31,6 +39,7 @@ import {
   AURA_WEB_TOKENS,
   AuraWebUi,
   ERR_BAD_MAGIC,
+  ERR_BUDGET_EXCEEDED,
   ERR_FORBIDDEN_ATTR,
   ERR_FORBIDDEN_TAG,
   ERR_REENTRANT_SIGNAL,
@@ -38,6 +47,7 @@ import {
   ERR_UNSAFE_URI,
   ERR_WCAG_MISSING_LABEL,
   ERR_WCAG_NESTED_INTERACTIVE,
+  escapeSafeJsonString,
   KEYED_OP_MOVE,
   PHASE_FROZEN_NOTIFY,
   PHASE_IDLE,
@@ -435,6 +445,19 @@ test("Patience LIS minimal-move planner and O(K) resumable SSR security/WCAG gat
     }).code,
     ERR_UNSAFE_URI
   );
+  // The URL parser drops tabs and line breaks, so the scheme gate has to as well.
+  assert.equal(isSafeUri("java\tscr\nipt\r:alert(1)"), false);
+  assert.equal(escapeSafeJsonString("a\u0001b\u001f"), '"a\\u0001b\\u001f"');
+  const guarded = renderResumableSsr({
+    slot: 1,
+    tag: TAG_BUTTON,
+    eventMask: LISTEN_CLICK_BIT,
+    preventMask: LISTEN_CLICK_BIT,
+    text: "Send",
+  });
+  assert.deepEqual(JSON.parse(guarded.resumeJson).slots, [
+    [1, INITIAL_GENERATION, LISTEN_CLICK_BIT, LISTEN_CLICK_BIT],
+  ]);
   assert.equal(
     renderResumableSsr({ slot: 1, tag: TAG_BUTTON, eventMask: LISTEN_CLICK_BIT, text: "" }).code,
     ERR_WCAG_MISSING_LABEL
@@ -498,6 +521,31 @@ test("compiled WebAssembly guest kernel validates AWE1 wire headers and survives
   const truncRes = rt.wasmExports.aura_web_dispatch_event(ptr, 12) >>> 0;
   assert.equal(truncRes, DISPATCH_FAULT);
   assert.equal(rt.wasmExports.aura_web_error(), ERR_TRUNCATED_WIRE);
+
+  // A payload length that disagrees with the packet length, or exceeds the budget.
+  dv.setUint32(ptr + EVT_OFF_MAGIC, EVENT_MAGIC, true);
+  dv.setUint16(ptr + EVT_OFF_VERSION, PROTOCOL_VERSION, true);
+  dv.setUint32(ptr + EVT_OFF_PAYLOAD_LEN, 8, true);
+  assert.equal(rt.wasmExports.aura_web_dispatch_event(ptr, EVENT_HEADER_BYTES) >>> 0, DISPATCH_FAULT);
+  assert.equal(rt.wasmExports.aura_web_error(), ERR_TRUNCATED_WIRE);
+  dv.setUint32(ptr + EVT_OFF_PAYLOAD_LEN, MAX_EVENT_PAYLOAD_BYTES + 1, true);
+  assert.equal(rt.wasmExports.aura_web_dispatch_event(ptr, EVENT_HEADER_BYTES) >>> 0, DISPATCH_FAULT);
+  assert.equal(rt.wasmExports.aura_web_error(), ERR_BUDGET_EXCEEDED);
+  assert.notEqual(
+    rt.wasmExports.aura_web_alloc_event(EVENT_HEADER_BYTES + MAX_EVENT_PAYLOAD_BYTES),
+    0
+  );
+
+  // Unmounting a parent releases every slot under it.
+  const session = rt.session;
+  const root = { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+  session.beginFrame(false);
+  const row = session.mountElement(root, TAG_DIV);
+  const cell = session.mountElement(row, TAG_SPAN);
+  const dot = session.mountElement(cell, TAG_SPAN);
+  session.unmountElement(row);
+  assert.equal(session.isLive(cell), false);
+  assert.equal(session.isLive(dot), false);
 });
 
 test("@vesper/aura-web-ui components enforce WCAG gates, keyboard roving tabs, LIS table diffing, and modal focus return", () => {

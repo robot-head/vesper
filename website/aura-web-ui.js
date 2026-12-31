@@ -11,6 +11,12 @@ import {
   BATCH_MAGIC,
   CMD_FLAG_BOOL_TRUE,
   CMD_FLAG_TEXT_INPUT_SYNC,
+  CMD_OFF_AUX_WORD,
+  CMD_OFF_CODE,
+  CMD_OFF_FLAGS,
+  CMD_OFF_OPCODE,
+  CMD_OFF_TARGET_GEN,
+  CMD_OFF_TARGET_SLOT,
   DISPATCH_FAULT,
   DISPATCH_HAS_BATCH,
   DISPATCH_OK,
@@ -21,10 +27,25 @@ import {
   EVT_CLICK,
   EVT_INPUT,
   EVT_KEYDOWN,
+  EVT_OFF_DETAIL_A,
+  EVT_OFF_KIND,
+  EVT_OFF_MAGIC,
+  EVT_OFF_PAYLOAD_LEN,
+  EVT_OFF_TARGET_GEN,
+  EVT_OFF_TARGET_SLOT,
+  EVT_OFF_VERSION,
+  HDR_OFF_CMD_COUNT,
+  HDR_OFF_FLAGS,
+  HDR_OFF_MAGIC,
+  HDR_OFF_REVISION,
+  HDR_OFF_STR_COUNT,
+  HDR_OFF_UTF8_LEN,
+  HDR_OFF_VERSION,
   INITIAL_GENERATION,
   LISTEN_CLICK_BIT,
   LISTEN_INPUT_BIT,
   LISTEN_KEYDOWN_BIT,
+  MAX_EVENT_PAYLOAD_BYTES,
   NAV_FIRST_CHILD,
   NAV_NEXT_SIBLING,
   OP_APPEND_CHILD,
@@ -49,6 +70,8 @@ import {
   ROOT_SLOT,
   SLOT_NONE,
   STR_DESC_BYTES,
+  STR_OFF_UTF8_LEN,
+  STR_OFF_UTF8_OFFSET,
   isSafeUri,
 } from "./aura-web-host.js";
 
@@ -91,6 +114,7 @@ export const ATTR_FOR = 14;
 export const ATTR_TITLE = 15;
 export const ATTR_DATA_KEY = 16;
 export const ATTR_STYLE_WIDTH_PX = 17;
+export const ATTR_ARIA_CHECKED = 18;
 export const ATTR_FORBIDDEN_ONCLICK = 99;
 
 // Boolean property codes matching src/codes.ves.
@@ -126,7 +150,7 @@ export const KEYED_OP_MOVE = 2;
 export const KEYED_OP_REMOVE = 3;
 
 const EVENT_ARENA_PTR = 0x0400;
-const EVENT_ARENA_CAP = 4120;
+const EVENT_ARENA_CAP = EVENT_HEADER_BYTES + MAX_EVENT_PAYLOAD_BYTES;
 const BATCH_ARENA_PTR = 0x2000;
 const BATCH_ARENA_CAP = 48 * 1024;
 
@@ -510,6 +534,7 @@ export function escapeSafeJsonString(str) {
     else if (ch === "\n") out += "\\n";
     else if (ch === "\r") out += "\\r";
     else if (ch === "\t") out += "\\t";
+    else if (ch < " ") out += `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
     else out += ch;
   }
   out += '"';
@@ -596,7 +621,7 @@ export function renderResumableSsr(rootSpec, { epoch = 1, label = "ssr" } = {}) 
   const rootRes = renderNode(rootSpec, false);
   if (!rootRes.ok) return rootRes;
 
-  const slotsJson = bindings.map((b) => `[${b[0]},${b[1]},${b[2]}]`).join(",");
+  const slotsJson = bindings.map((b) => `[${b[0]},${b[1]},${b[2]},${b[3]}]`).join(",");
   const resumeJson = `{"epoch":${Number(epoch) >>> 0},"label":${escapeSafeJsonString(label)},"slots":[${slotsJson}]}`;
 
   return {
@@ -623,6 +648,8 @@ export class WebDomSessionRuntime {
         live: true,
         editedByUser: false,
         lastValue: undefined,
+        parent: null,
+        children: new Set(),
       },
     ];
     this.freeSlots = [];
@@ -668,6 +695,8 @@ export class WebDomSessionRuntime {
       meta.live = true;
       meta.editedByUser = false;
       meta.lastValue = undefined;
+      meta.parent = null;
+      meta.children = new Set();
       return { slot, generation: meta.generation };
     }
     const slot = this.slots.length;
@@ -679,8 +708,17 @@ export class WebDomSessionRuntime {
       live: true,
       editedByUser: false,
       lastValue: undefined,
+      parent: null,
+      children: new Set(),
     });
     return { slot, generation: INITIAL_GENERATION };
+  }
+
+  linkSlot(parentSlot, childSlot) {
+    const parent = this.slots[parentSlot];
+    if (!parent) return;
+    this.slots[childSlot].parent = parentSlot;
+    parent.children.add(childSlot);
   }
 
   isLive(handle) {
@@ -704,6 +742,7 @@ export class WebDomSessionRuntime {
     const h = this.allocSlot(tagCode);
     this.pushCmd(OP_CREATE_ELEM, 0, tagCode, h.slot, h.generation, 0);
     this.pushCmd(OP_APPEND_CHILD, 0, 0, parent.slot, parent.generation, h.slot);
+    this.linkSlot(parent.slot, h.slot);
     return h;
   }
 
@@ -804,12 +843,21 @@ export class WebDomSessionRuntime {
       holeHandles.push(holeH);
     }
     this.pushCmd(OP_APPEND_CHILD, 0, 0, parent.slot, parent.generation, rootH.slot);
+    this.linkSlot(parent.slot, rootH.slot);
+    // A hole may sit deeper in the template; listing it under the root releases
+    // its slot with the clone.
+    for (const hole of holeHandles) this.linkSlot(rootH.slot, hole.slot);
     return { root: rootH, holes: holeHandles };
   }
 
   unmountElement(handle) {
     if (!this.isLive(handle) || handle.slot === ROOT_SLOT) return false;
     const meta = this.slots[handle.slot];
+    for (const child of [...meta.children]) {
+      this.unmountElement({ slot: child, generation: this.slots[child].generation });
+    }
+    this.slots[meta.parent]?.children.delete(handle.slot);
+    meta.parent = null;
     this.pushCmd(OP_REMOVE_NODE, 0, 0, handle.slot, handle.generation, 0);
     this.handlers.delete(`${handle.slot}:${handle.generation}`);
     meta.live = false;
@@ -849,6 +897,8 @@ export class WebDomSessionRuntime {
         live: false,
         editedByUser: false,
         lastValue: undefined,
+        parent: null,
+        children: new Set(),
       });
     }
     this.slots[slot] = {
@@ -859,6 +909,8 @@ export class WebDomSessionRuntime {
       live: true,
       editedByUser: false,
       lastValue: undefined,
+      parent: null,
+      children: new Set(),
     };
     if (callback) {
       this.handlers.set(`${slot}:${generation}`, callback);
@@ -891,22 +943,22 @@ export class WebDomSessionRuntime {
     const u8 = new Uint8Array(wasmMemory.buffer);
     const dv = new DataView(wasmMemory.buffer);
 
-    dv.setUint32(targetPtr + 0, BATCH_MAGIC, true);
-    dv.setUint16(targetPtr + 4, PROTOCOL_VERSION, true);
-    dv.setUint16(targetPtr + 6, this.batchFlags & 0xffff, true);
-    dv.setUint32(targetPtr + 8, cmdCount >>> 0, true);
-    dv.setUint32(targetPtr + 12, strCount >>> 0, true);
-    dv.setUint32(targetPtr + 16, utf8Len >>> 0, true);
-    dv.setUint32(targetPtr + 20, this.revision >>> 0, true);
+    dv.setUint32(targetPtr + HDR_OFF_MAGIC, BATCH_MAGIC, true);
+    dv.setUint16(targetPtr + HDR_OFF_VERSION, PROTOCOL_VERSION, true);
+    dv.setUint16(targetPtr + HDR_OFF_FLAGS, this.batchFlags & 0xffff, true);
+    dv.setUint32(targetPtr + HDR_OFF_CMD_COUNT, cmdCount >>> 0, true);
+    dv.setUint32(targetPtr + HDR_OFF_STR_COUNT, strCount >>> 0, true);
+    dv.setUint32(targetPtr + HDR_OFF_UTF8_LEN, utf8Len >>> 0, true);
+    dv.setUint32(targetPtr + HDR_OFF_REVISION, this.revision >>> 0, true);
 
     let off = targetPtr + BATCH_HEADER_BYTES;
     for (const cmd of this.commands) {
-      u8[off + 0] = cmd.opcode;
-      u8[off + 1] = cmd.cmdFlags;
-      dv.setUint16(off + 2, cmd.code, true);
-      dv.setUint32(off + 4, cmd.targetSlot, true);
-      dv.setUint32(off + 8, cmd.targetGen, true);
-      dv.setUint32(off + 12, cmd.auxWord, true);
+      u8[off + CMD_OFF_OPCODE] = cmd.opcode;
+      u8[off + CMD_OFF_FLAGS] = cmd.cmdFlags;
+      dv.setUint16(off + CMD_OFF_CODE, cmd.code, true);
+      dv.setUint32(off + CMD_OFF_TARGET_SLOT, cmd.targetSlot, true);
+      dv.setUint32(off + CMD_OFF_TARGET_GEN, cmd.targetGen, true);
+      dv.setUint32(off + CMD_OFF_AUX_WORD, cmd.auxWord, true);
       off += PATCH_CMD_BYTES;
     }
 
@@ -915,8 +967,9 @@ export class WebDomSessionRuntime {
     let relUtf8 = 0;
     for (let i = 0; i < strCount; i += 1) {
       const bytes = encodedStrings[i];
-      dv.setUint32(descStart + i * STR_DESC_BYTES, relUtf8 >>> 0, true);
-      dv.setUint32(descStart + i * STR_DESC_BYTES + 4, bytes.byteLength >>> 0, true);
+      const desc = descStart + i * STR_DESC_BYTES;
+      dv.setUint32(desc + STR_OFF_UTF8_OFFSET, relUtf8 >>> 0, true);
+      dv.setUint32(desc + STR_OFF_UTF8_LEN, bytes.byteLength >>> 0, true);
       u8.set(bytes, utf8Start + relUtf8);
       relUtf8 += bytes.byteLength;
     }
@@ -962,13 +1015,13 @@ export function inspectAwb1Frame(memoryBuffer, batchPtr, batchLen) {
   }
   const u8 = new Uint8Array(memoryBuffer);
   const dv = new DataView(memoryBuffer);
-  const magic = dv.getUint32(batchPtr, true);
-  const version = dv.getUint16(batchPtr + 4, true);
-  const flags = dv.getUint16(batchPtr + 6, true);
-  const cmdCount = dv.getUint32(batchPtr + 8, true);
-  const strCount = dv.getUint32(batchPtr + 12, true);
-  const utf8Len = dv.getUint32(batchPtr + 16, true);
-  const revision = dv.getUint32(batchPtr + 20, true);
+  const magic = dv.getUint32(batchPtr + HDR_OFF_MAGIC, true);
+  const version = dv.getUint16(batchPtr + HDR_OFF_VERSION, true);
+  const flags = dv.getUint16(batchPtr + HDR_OFF_FLAGS, true);
+  const cmdCount = dv.getUint32(batchPtr + HDR_OFF_CMD_COUNT, true);
+  const strCount = dv.getUint32(batchPtr + HDR_OFF_STR_COUNT, true);
+  const utf8Len = dv.getUint32(batchPtr + HDR_OFF_UTF8_LEN, true);
+  const revision = dv.getUint32(batchPtr + HDR_OFF_REVISION, true);
 
   const cmdBytes = cmdCount * PATCH_CMD_BYTES;
   const descBytes = strCount * STR_DESC_BYTES;
@@ -979,8 +1032,8 @@ export function inspectAwb1Frame(memoryBuffer, batchPtr, batchLen) {
   const strings = [];
   for (let i = 0; i < strCount; i += 1) {
     const base = descStart + i * STR_DESC_BYTES;
-    const relOff = dv.getUint32(base, true);
-    const len = dv.getUint32(base + 4, true);
+    const relOff = dv.getUint32(base + STR_OFF_UTF8_OFFSET, true);
+    const len = dv.getUint32(base + STR_OFF_UTF8_LEN, true);
     const text = UTF8_DEC.decode(u8.subarray(utf8Start + relOff, utf8Start + relOff + len));
     strings.push({ index: i, relOff, len, text });
   }
@@ -988,12 +1041,12 @@ export function inspectAwb1Frame(memoryBuffer, batchPtr, batchLen) {
   const decodedCommands = [];
   for (let i = 0; i < Math.min(cmdCount, 32); i += 1) {
     const off = cmdStart + i * PATCH_CMD_BYTES;
-    const opcode = u8[off];
-    const cmdFlags = u8[off + 1];
-    const code = dv.getUint16(off + 2, true);
-    const slot = dv.getUint32(off + 4, true);
-    const gen = dv.getUint32(off + 8, true);
-    const aux = dv.getUint32(off + 12, true);
+    const opcode = u8[off + CMD_OFF_OPCODE];
+    const cmdFlags = u8[off + CMD_OFF_FLAGS];
+    const code = dv.getUint16(off + CMD_OFF_CODE, true);
+    const slot = dv.getUint32(off + CMD_OFF_TARGET_SLOT, true);
+    const gen = dv.getUint32(off + CMD_OFF_TARGET_GEN, true);
+    const aux = dv.getUint32(off + CMD_OFF_AUX_WORD, true);
 
     let detail = `aux=${aux}`;
     if (opcode === OP_CREATE_ELEM) {
@@ -1164,11 +1217,11 @@ function compileAuraWebKernelWasmBytes() {
     return [...uleb128(body.length), ...body];
   }
 
-  // func 4: aura_web_alloc_event(len) -> if len > EVENT_ARENA_CAP || len < 24 return 0 else EVENT_ARENA_PTR
+  // func 4: aura_web_alloc_event(len) -> if len > EVENT_ARENA_CAP return 0 else EVENT_ARENA_PTR
   const f4 = fnBody([0], [
     0x20, 0, // local.get 0
     0x41, ...sleb128(EVENT_ARENA_CAP),
-    0x4f, // i32.gt_u
+    0x4b, // i32.gt_u
     0x04, 0x7f, // if -> i32
       0x41, ...sleb128(ERR_BUDGET_EXCEEDED),
       0x24, 0, // global.set 0
@@ -1192,7 +1245,7 @@ function compileAuraWebKernelWasmBytes() {
     0x0b,
     // if i32.load(ptr) != EVENT_MAGIC -> set err=1, return DISPATCH_FAULT
     0x20, 0,
-    0x28, 2, 0, // i32.load align=4 offset=0
+    0x28, 2, ...uleb128(EVT_OFF_MAGIC), // i32.load align=4
     0x41, ...sleb128(EVENT_MAGIC),
     0x47, // i32.ne
     0x04, 0x40,
@@ -1203,11 +1256,35 @@ function compileAuraWebKernelWasmBytes() {
     0x0b,
     // if i32.load16_u(ptr + 4) != 1 -> set err=2, return DISPATCH_FAULT
     0x20, 0,
-    0x2f, 1, 4, // i32.load16_u align=2 offset=4
-    0x41, 1,
+    0x2f, 1, ...uleb128(EVT_OFF_VERSION), // i32.load16_u align=2
+    0x41, ...sleb128(PROTOCOL_VERSION),
     0x47,
     0x04, 0x40,
       0x41, ...sleb128(ERR_BAD_VERSION),
+      0x24, 0,
+      0x41, ...sleb128(-2147483648),
+      0x0f,
+    0x0b,
+    // if the payload length is over budget -> set ERR_BUDGET_EXCEEDED, return DISPATCH_FAULT
+    0x20, 0,
+    0x28, 2, ...uleb128(EVT_OFF_PAYLOAD_LEN),
+    0x41, ...sleb128(MAX_EVENT_PAYLOAD_BYTES),
+    0x4b, // i32.gt_u
+    0x04, 0x40,
+      0x41, ...sleb128(ERR_BUDGET_EXCEEDED),
+      0x24, 0,
+      0x41, ...sleb128(-2147483648),
+      0x0f,
+    0x0b,
+    // if header + payload length != len -> set ERR_TRUNCATED_WIRE, return DISPATCH_FAULT
+    0x20, 0,
+    0x28, 2, ...uleb128(EVT_OFF_PAYLOAD_LEN),
+    0x41, ...sleb128(EVENT_HEADER_BYTES),
+    0x6a, // i32.add
+    0x20, 1,
+    0x47, // i32.ne
+    0x04, 0x40,
+      0x41, ...sleb128(ERR_TRUNCATED_WIRE),
       0x24, 0,
       0x41, ...sleb128(-2147483648),
       0x0f,
@@ -1272,11 +1349,11 @@ export function instantiateAuraWebSession({
         const mem = instance.exports.memory;
         const u8 = new Uint8Array(mem.buffer);
         const dv = new DataView(mem.buffer);
-        const kindCode = dv.getUint16(ptr + 6, true);
-        const targetSlot = dv.getUint32(ptr + 8, true);
-        const targetGen = dv.getUint32(ptr + 12, true);
-        const detailA = dv.getUint32(ptr + 16, true);
-        const payloadLen = dv.getUint32(ptr + 20, true);
+        const kindCode = dv.getUint16(ptr + EVT_OFF_KIND, true);
+        const targetSlot = dv.getUint32(ptr + EVT_OFF_TARGET_SLOT, true);
+        const targetGen = dv.getUint32(ptr + EVT_OFF_TARGET_GEN, true);
+        const detailA = dv.getUint32(ptr + EVT_OFF_DETAIL_A, true);
+        const payloadLen = dv.getUint32(ptr + EVT_OFF_PAYLOAD_LEN, true);
         const payloadText =
           payloadLen > 0
             ? UTF8_DEC.decode(
@@ -1621,7 +1698,7 @@ export const AuraWebUi = Object.freeze({
       className: state ? "aw-switch aw-switch-on" : "aw-switch",
     });
     sess.setAttr(btn, ATTR_TYPE, "button");
-    sess.setAttr(btn, ATTR_ARIA_EXPANDED, state ? "true" : "false");
+    sess.setAttr(btn, ATTR_ARIA_CHECKED, state ? "true" : "false");
     sess.setBoolProp(btn, PROP_CHECKED, state);
 
     const track = AuraWebUi.mountBox(sess, btn, {
@@ -1641,7 +1718,7 @@ export const AuraWebUi = Object.freeze({
     function setChecked(next) {
       state = Boolean(next);
       sess.setAttr(btn, ATTR_CLASS, state ? "aw-switch aw-switch-on" : "aw-switch");
-      sess.setAttr(btn, ATTR_ARIA_EXPANDED, state ? "true" : "false");
+      sess.setAttr(btn, ATTR_ARIA_CHECKED, state ? "true" : "false");
       sess.setBoolProp(btn, PROP_CHECKED, state);
     }
 
@@ -1979,8 +2056,8 @@ export const AuraWebUi = Object.freeze({
       });
 
       sess.onEvent(rowEl, LISTEN_CLICK_BIT, () => {
-        setSelectedKey(rowSpec.key);
-        if (onRowSelect) onRowSelect(rowSpec);
+        setSelectedKey(rec.key);
+        if (onRowSelect) onRowSelect(rec.spec);
       });
 
       const rec = { key: rowSpec.key, handle: rowEl, slot: rowEl.slot, cellHandles, spec: rowSpec };
