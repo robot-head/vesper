@@ -846,6 +846,21 @@ fn restore(inout lc: Lc, in saved: Snapshot) {
     }
 }
 
+// After an arm that raises: that path never rejoins the others, so an affine
+// record it moved is still owned after the `match`. Linear bindings keep the
+// arm's states, which the raise has already checked.
+fn keep_affine_owners(in c: Ctx, inout lc: Lc, in saved: Snapshot) {
+    for i in 0..saved.states.len() {
+        let mut b = binding(in lc, i);
+        if b.owned && tracked_record(in c, in lc, b.ty) && !is_linear(in c, in lc, b.ty) {
+            let word = saved.states.try_get(i).unwrap_or(Own::Unknown);
+            b.state = packed_state(word);
+            b.fill = packed_fill(word);
+            let _ = lc.env.try_set(i, b);
+        }
+    }
+}
+
 // Joins `other` into `into` over the bindings both cover.
 fn join_into(inout lc: Lc, inout into: Snapshot, in other: Snapshot) {
     join_paths(inout lc, inout into, in other, LinearCode::Merged);
@@ -3766,11 +3781,17 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         };
         lc.cut_order.truncate(mark);
         let then_dead = lc.dead;
+        if !then_dead && raises(in c, in a, tail_value(in a, e.b)) {
+            keep_affine_owners(in c, inout lc, in before);
+        }
         let mut joined = snapshot(in lc, n);
         restore(inout lc, in before);
         lc.dead = false;
         refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), false);
         walk_flow(inout c, inout lc, in a, e.c, moving, carry);
+        if !lc.dead && e.c != NONE64 && raises(in c, in a, tail_value(in a, e.c)) {
+            keep_affine_owners(in c, inout lc, in before);
+        }
         if carry {
             join_cuts(inout lc, mark, in yes, direct_return(in a, e.b), direct_return(in a, e.c));
         } else {
@@ -3899,6 +3920,8 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             // though its call may be typed as the other arm's value.
             if restored && raises(in c, in a, tail_value(in a, body)) {
                 lc.dead = true;
+            } else if !lc.dead && raises(in c, in a, tail_value(in a, body)) {
+                keep_affine_owners(in c, inout lc, in before);
             }
             pop_to(inout lc, n);
             if !lc.dead {
