@@ -12,7 +12,17 @@ use @vesper/check-lower-input::lowered_from_source;
 use @vesper/coma::contract::{INVALID, REFUTED, VERIFIED, check_with_receipts};
 use @vesper/coma::receipt_stream::{Receipts, bind_program};
 use @vesper/coma::recipe::{assertion, assume, atom, branch, formula_new};
-use @vesper/front::kinds::{k_eof, k_int, k_lower, k_upper};
+use @vesper/front::kinds::{
+    k_comma,
+    k_eof,
+    k_int,
+    k_l_paren,
+    k_lower,
+    k_r_paren,
+    k_upper,
+    k_wrap_add,
+    k_wrap_sub,
+};
 use @vesper/front::lex::{token_end, token_sym};
 use @vesper/front::parse::integer_word;
 use @vesper/front::util::w32;
@@ -24,6 +34,7 @@ use self::boolean_contract::{
     erase_span,
     kind,
     spells,
+    take,
     take_word,
     unlocated,
     words,
@@ -31,7 +42,7 @@ use self::boolean_contract::{
 use self::pact_contract::symbol;
 use self::replay::Capture;
 use self::slice_word::{CHUNK_SEQ, SLICE};
-use self::word_contract::RESULT_NAME;
+use self::word_contract::{RESULT_NAME, WRAPPING_ADD};
 
 pub const TRY_GET: Str = "try_get";
 const UNWRAP_OR: Str = "unwrap_or";
@@ -50,6 +61,8 @@ copy enum Origin {
     Element,
     // A literal of the element type, by value.
     Constant(u64),
+    // A constant the unit declares after the function, by name.
+    MissConstant(u32),
 }
 
 // The element type of a read: a copy type parameter, or a concrete scalar.
@@ -112,6 +125,39 @@ pub fn unsigned_literal(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
 // Whether the next token is the given lower-case name.
 fn names(in p: Parser, name: u32) -> bool {
     kind(in p) == k_lower() && token_sym(in p.tokens, p.pos) == name
+}
+
+// The midpoint of `lo` and `hi`, rounded down.
+fn midpoint(inout p: Parser, in src: Slice[u8], lo: u32, hi: u32) -> bool {
+    let start = p.pos;
+    let end = p.last_end;
+    if words(inout p, in src, in "wrapping_add (") {
+        return value_name(inout p, in src) == Option::Some(lo)
+            && words(inout p, in src, in ", wrapping_sub (")
+            && value_name(inout p, in src) == Option::Some(hi)
+            && take(inout p, k_comma())
+            && value_name(inout p, in src) == Option::Some(lo)
+            && words(inout p, in src, in ") / 2 )");
+    }
+    p.pos = start;
+    p.last_end = end;
+    value_name(inout p, in src) == Option::Some(lo)
+        && take(inout p, k_wrap_add())
+        && words(inout p, in src, in "( (")
+        && value_name(inout p, in src) == Option::Some(hi)
+        && take(inout p, k_wrap_sub())
+        && value_name(inout p, in src) == Option::Some(lo)
+        && words(inout p, in src, in ") / 2 )")
+}
+
+// The index after `name`, as `wrapping_add(name, 1)` or `name +% 1`.
+fn successor(inout p: Parser, in src: Slice[u8], name: u32) -> bool {
+    let call = take_word(inout p, in src, in WRAPPING_ADD);
+    (!call || take(inout p, k_l_paren()))
+        && value_name(inout p, in src) == Option::Some(name)
+        && take(inout p, if call { k_comma() } else { k_wrap_add() })
+        && take_word(inout p, in src, in "1")
+        && (!call || take(inout p, k_r_paren()))
 }
 
 // `.try_get(index)` after the slice.
@@ -278,7 +324,12 @@ fn arms(
         } else {
             p.pos = saved;
             p.last_end = saved_end;
-            value_origin(inout p, in src, in values, in ty)?
+            // Only a miss may name a constant.
+            if !some && kind(in p) == k_upper() {
+                Origin::MissConstant(symbol(inout p, k_upper())?)
+            } else {
+                value_origin(inout p, in src, in values, in ty)?
+            }
         };
         if some {
             hit = Option::Some(origin);
@@ -418,10 +469,15 @@ fn singleton_read(
     if name == Option::None {
         return Option::Some((hit?, fallback?));
     }
-    // A standalone verification unit may carry the reader's named fallback.
+    let value = declared_literal(inout p, in src, name?, in ty)?;
+    Option::Some((hit?, Origin::Constant(value)))
+}
+
+// A standalone verification unit may carry the reader's named fallback.
+fn declared_literal(inout p: Parser, in src: Slice[u8], name: u32, in ty: Element) -> Option[u64] {
     let public = take_word(inout p, in src, in "pub");
     if !take_word(inout p, in src, in "const")
-        || symbol(inout p, k_upper()) != name
+        || symbol(inout p, k_upper()) != Option::Some(name)
         || !take_word(inout p, in src, in ":")
         || !element_type(inout p, in ty)
         || !take_word(inout p, in src, in "=")
@@ -432,7 +488,7 @@ fn singleton_read(
     if !take_word(inout p, in src, in ";") {
         return Option::None;
     }
-    Option::Some((hit?, Origin::Constant(value)))
+    Option::Some(value)
 }
 
 // Observe each distinct value origin through the same arbitrary Boolean
@@ -780,22 +836,18 @@ fn candidate_scan(inout p: Parser, in src: Slice[u8], xs: u32, target: u32) -> O
         || mid == hi
         || mid == xs
         || mid == target
-        || !words(inout p, in src, in "= wrapping_add (")
-        || value_name(inout p, in src) != Option::Some(lo)
-        || !words(inout p, in src, in ", wrapping_sub (")
-        || value_name(inout p, in src) != Option::Some(hi)
-        || !take_word(inout p, in src, in ",")
-        || value_name(inout p, in src) != Option::Some(lo)
-        || !words(inout p, in src, in ") / 2 ) ; if")
+        || !take_word(inout p, in src, in "=")
+        || !midpoint(inout p, in src, lo, hi)
+        || !words(inout p, in src, in "; if")
         || value_name(inout p, in src) != Option::Some(xs)
         || !read_call(inout p, in src, mid)
         || !words(inout p, in src, in ". unwrap_or ( 0 ) <")
         || value_name(inout p, in src) != Option::Some(target)
         || !take_word(inout p, in src, in "{")
         || value_name(inout p, in src) != Option::Some(lo)
-        || !words(inout p, in src, in "= wrapping_add (")
-        || value_name(inout p, in src) != Option::Some(mid)
-        || !words(inout p, in src, in ", 1 ) ; } else {")
+        || !take_word(inout p, in src, in "=")
+        || !successor(inout p, in src, mid)
+        || !words(inout p, in src, in "; } else {")
         || value_name(inout p, in src) != Option::Some(hi)
         || !take_word(inout p, in src, in "=")
         || value_name(inout p, in src) != Option::Some(mid)
@@ -1017,6 +1069,8 @@ pub fn check(
         && !matched
         && (spells(in p, in src, in "if") || spells(in p, in src, in "let"));
     let mut unwrapped = false;
+    // Whether the function's closing brace has been read.
+    let mut closed = singleton;
     let (hit, miss, reading) = if singleton {
         if src[fn_start..fn_end].eq(in "wrapping_add".as_bytes()) {
             return Option::None;
@@ -1032,10 +1086,19 @@ pub fn check(
         if !take_word(inout p, in src, in "{") {
             return Option::None;
         }
-        let (hit, miss) = arms(inout p, in src, in values, in ty)?;
+        let (hit, found) = arms(inout p, in src, in values, in ty)?;
         if !take_word(inout p, in src, in "}") {
             return Option::None;
         }
+        let miss = if let Origin::MissConstant(name) = found {
+            if !take_word(inout p, in src, in "}") {
+                return Option::None;
+            }
+            closed = true;
+            Origin::Constant(declared_literal(inout p, in src, name, in ty)?)
+        } else {
+            found
+        };
         (hit, miss, true)
     } else if ty.concrete && names(in p, slice) {
         advance(inout p);
@@ -1059,7 +1122,7 @@ pub fn check(
         return Option::None;
     };
     return_vector[u32](inout p.work.ids, sink values);
-    if (!singleton && !take_word(inout p, in src, in "}")) || kind(in p) != k_eof() {
+    if (!closed && !take_word(inout p, in src, in "}")) || kind(in p) != k_eof() {
         return Option::None;
     }
     if !all && !src[fn_start..fn_end].eq(in name.as_bytes()) {

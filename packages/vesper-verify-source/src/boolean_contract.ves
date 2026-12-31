@@ -7,13 +7,14 @@ use @vesper/sundance::big_lia::MAX_COLUMNS;
 use @vesper/sundance::difference::Edge;
 use self::ghost_statements::{Local, Steps, check_statements, lookup_local, read_steps};
 use self::replay::Capture;
+use self::slice_word::{CHUNK_SEQ, SLICE};
 use self::word_effects::{ForwardTarget, ScalarOperation};
 // Parse Boolean function clauses, using the same token stream
 // as the self-hosted frontend. Only parsed contract tokens are erased from
 // the executable input to Place IR lowering. Byte offsets stay unchanged.
 use @vesper/front::Tokens;
 use @vesper-std/bytes::views::find;
-use @vesper/check-lower-input::lowered_for_verification;
+use @vesper/check-lower-input::{checks_but_for, lowered_for_verification};
 use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, UNSUPPORTED_QUOTIENT, VACUOUS, VERIFIED};
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
@@ -22,21 +23,28 @@ use @vesper/front::kinds::{
     k_bang,
     k_colon,
     k_comma,
+    k_dot,
     k_eof,
     k_eq_eq,
     k_false,
     k_fn,
     k_gt,
+    k_int,
     k_l_brace,
+    k_l_bracket,
     k_l_paren,
     k_lower,
     k_ne,
     k_or,
     k_pipe,
     k_r_brace,
+    k_r_bracket,
     k_r_paren,
+    k_self_kw,
     k_semi,
+    k_struct,
     k_true,
+    k_upper,
 };
 use @vesper/front::lex::{
     lex_spec_with_limits,
@@ -44,12 +52,13 @@ use @vesper/front::lex::{
     max_diagnostics,
     max_source_bytes,
     max_tokens,
+    read_contract_clauses,
     token_end,
     token_sym,
     trivia_kind,
 };
 use @vesper/front::parse::{LINT_ALLOW, LINT_DENY, LINT_WARN, hard_depth, parse_surface_tokens};
-use @vesper/front::tree::{Event, NodeKind};
+use @vesper/front::tree::{Event, NodeKind, build_events, tree_new};
 use @vesper/front::util::{byte, shl as shift, w32};
 use @vesper/place-ir-lower::lower::L;
 use self::{
@@ -68,7 +77,7 @@ const OR_PRECEDENCE: u64 = 2;
 const AND_PRECEDENCE: u64 = 3;
 const EQUALITY_PRECEDENCE: u64 = 4;
 const ALL: u64 = 18446744073709551615;
-const SPACE: u8 = 32;
+pub const SPACE: u8 = 32;
 const CR: u8 = 13;
 const LF: u8 = 10;
 
@@ -173,7 +182,20 @@ pub fn advance(inout p: Parser) {
     skip(inout p);
 }
 
+// A trailing comma before a closing brace says nothing.
+fn skip_trailing_comma(inout p: Parser) {
+    if kind(in p) == k_comma()
+        && p.tokens.kind.try_get(next_significant(in p.tokens, p.pos +% 1))
+            == Option::Some(k_r_brace())
+    {
+        advance(inout p);
+    }
+}
+
 pub fn take(inout p: Parser, k: u8) -> bool {
+    if k == k_r_brace() {
+        skip_trailing_comma(inout p);
+    }
     if kind(in p) != k {
         return false;
     }
@@ -201,6 +223,9 @@ pub fn token_spells(in tokens: Tokens, pos: u64, in src: Slice[u8], in word: Str
 }
 
 pub fn take_word(inout p: Parser, in src: Slice[u8], in word: Str) -> bool {
+    if text_is(in word.as_bytes(), in CLOSE_BRACE_WORD) {
+        skip_trailing_comma(inout p);
+    }
     if !spells(in p, in src, in word) {
         return false;
     }
@@ -208,22 +233,810 @@ pub fn take_word(inout p: Parser, in src: Slice[u8], in word: Str) -> bool {
     true
 }
 
-pub fn words(inout p: Parser, in src: Slice[u8], in pattern: Str) -> bool {
-    let text = pattern.as_bytes();
-    let mut first = 0u64;
-    while first < text.len() {
-        let mut end = first;
-        while end < text.len() && text.try_get(end) != Option::Some(SPACE) {
-            end = end +% 1;
+const LENGTH_WORD: Str = "len";
+const IS_EMPTY_WORD: Str = "is_empty";
+const ZERO_LENGTH_PATTERN: Str = "len ( ) == 0";
+const PATH_OPERATOR: Str = "::";
+const USE_WORD: Str = "use";
+// A flattened unit repeats helpers that its modules each declared.
+const DUPLICATE_ITEM_CODE: Str = "E0100";
+// Operators that bind their operand before any binary operator does, beside
+// the `-` and `*` that also spell binary ones.
+const NOT_OPERATOR: Str = "!";
+const COMPLEMENT_OPERATOR: Str = "~";
+// Suffixes that bind tighter than any binary operator, beside calls, fields
+// and indexing.
+const TRY_SUFFIX: Str = "?";
+const DOUBLE_TRY_SUFFIX: Str = "??";
+const WIDENING_CAST: Str = ":>";
+const WRAPPING_CAST: Str = "as%";
+const CHECKED_CAST: Str = "as?";
+const SATURATING_CAST: Str = "as|";
+const FN_WORD: Str = "fn";
+const PUB_WORD: Str = "pub";
+const EFFECT_WORD: Str = "eff";
+const AS_SLICE_WORD: Str = "as_slice";
+const LET_WORD: Str = "let";
+const ELSE_WORD: Str = "else";
+const EQUALS_WORD: Str = "=";
+const MATCH_WORD: Str = "match";
+const OPTION_WORD: Str = "Option";
+// What a source writes before the name a `let`-`else` binds.
+const SOME_PREFIX: Str = ":: Some (";
+const BINDING_SUFFIX: Str = ") =";
+// What a pattern writes around the name a `match` binds and its rejection.
+const SOME_ARM: Str = "{ Option :: Some (";
+const NONE_ARM: Str = "Option :: None => return";
+const ARM_ARROW: Str = "=>";
+const ARMS_END: Str = ", }";
+const REJECTION_START: Str = "{ return";
+const REJECTION_END: Str = "; }";
+const ANY_INTEGER_WORD: Str = "#";
+const COMMA_WORD: Str = ",";
+const COLON_WORD: Str = ":";
+const DOT_WORD: Str = ".";
+const OPEN_PAREN_WORD: Str = "(";
+const CLOSE_PAREN_WORD: Str = ")";
+const OPEN_BRACKET_WORD: Str = "[";
+const CLOSE_BRACKET_WORD: Str = "]";
+const OPEN_BRACE_WORD: Str = "{";
+const CLOSE_BRACE_WORD: Str = "}";
+const WRAPPING_ADD_WORD: Str = "wrapping_add";
+const WRAPPING_SUB_WORD: Str = "wrapping_sub";
+const WRAPPING_MUL_WORD: Str = "wrapping_mul";
+pub const ADD_OPERATOR: Str = "+%";
+const SUB_OPERATOR: Str = "-%";
+const MUL_OPERATOR: Str = "*%";
+const CHECKED_ADD_OPERATOR: Str = "+";
+const CHECKED_SUB_OPERATOR: Str = "-";
+const CHECKED_MUL_OPERATOR: Str = "*";
+const DIVIDE_OPERATOR: Str = "/";
+const REMAINDER_OPERATOR: Str = "%";
+const AND_OPERATOR: Str = "&";
+const XOR_OPERATOR: Str = "^";
+const OR_OPERATOR: Str = "|";
+const SHIFT_LEFT_OPERATOR: Str = "<<";
+const SHIFT_RIGHT_OPERATOR: Str = ">>";
+// Binding strengths of the binary operators an operand can meet.
+const NO_LEVEL: u64 = 0;
+const SUM_LEVEL: u64 = 2;
+const PRODUCT_LEVEL: u64 = 3;
+const POSTFIX_LEVEL: u64 = 4;
+const BITWISE_LEVEL: u64 = 1;
+
+fn text_is(in word: Slice[u8], in text: Str) -> bool {
+    word.eq(in text.as_bytes())
+}
+
+// Where the pattern word that starts at `first` ends.
+fn word_end(in text: Slice[u8], first: u64) -> u64 {
+    let mut end = first;
+    while end < text.len() && text.try_get(end) != Option::Some(SPACE) {
+        end = end +% 1;
+    }
+    end
+}
+
+// The start of the pattern word after the one that starts at `first`.
+fn next_word(in text: Slice[u8], first: u64) -> u64 {
+    let end = word_end(in text, first);
+    if end < text.len() { end +% 1 } else { end }
+}
+
+fn word_at_first(in text: Slice[u8], first: u64) -> Slice[u8] {
+    text[first..word_end(in text, first)]
+}
+
+fn next_significant(in tokens: Tokens, from: u64) -> u64 {
+    let mut pos = from;
+    while trivia_kind(tokens.kind.try_get(pos).unwrap_or(k_eof())) {
+        pos = pos +% 1;
+    }
+    pos
+}
+
+// Blank the spellings that say nothing to a proof, keeping every byte offset,
+// so no rule has to allow for them. One is the comma `vesper fmt` leaves at the
+// end of a broken list, before `)`, `]` or a struct's `}`. A parenthesized
+// group that follows no callee keeps its only comma, which makes it a tuple.
+// The other is a field projection on a receiver or parameter, which narrows a
+// borrow without changing what the body does. Blanking one sets `narrowed`,
+// and the caller then has `projections_hold` check the restriction it drops.
+fn blank_unread_spellings(in source: Str, inout narrowed: bool) -> Option[String] {
+    let src = source.as_bytes();
+    let tokens = spec_parser(in src, false)?.tokens;
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in src);
+    // The commas seen in each open group, innermost last.
+    let mut commas = ChunkSeq::new[u64]();
+    // Whether each open group drops a comma that ends it even when it is the
+    // only one: it follows a callee, is a bracket or declares struct fields.
+    let mut called = ChunkSeq::new[bool]();
+    // Between `struct` and the brace that opens its fields.
+    let mut declaring = false;
+    let mut previous = k_eof();
+    // Inside a projection, which holds field names only.
+    let mut projected = false;
+    for i in 0..tokens.kind.len() {
+        let k = tokens.kind.try_get(i).unwrap_or(k_eof());
+        if trivia_kind(k) {
+            continue;
         }
-        let token = src[w32(in p.tokens.start, p.pos)..token_end(in p.tokens, p.pos)];
-        if !token.eq(in text[first..end]) {
-            return false;
+        if projected
+            || k == k_dot()
+                && (previous == k_self_kw() || previous == k_lower())
+                && tokens.kind.try_get(next_significant(in tokens, i +% 1))
+                    == Option::Some(k_l_brace())
+        {
+            for at in w32(in tokens.start, i)..token_end(in tokens, i) {
+                let blanked = bytes.try_set(at, SPACE);
+            }
+            narrowed = true;
+            projected = k != k_r_brace();
+            previous = k;
+            continue;
         }
-        advance(inout p);
-        first = end +% 1;
+        if k == k_l_paren() || k == k_l_bracket() || k == k_l_brace() {
+            commas.push(0);
+            if k == k_l_brace() {
+                called.push(declaring);
+                declaring = false;
+            } else {
+                called.push(
+                    k == k_l_bracket()
+                        || previous == k_lower()
+                        || previous == k_upper()
+                        || previous == k_r_bracket(),
+                );
+            }
+        } else if k == k_r_paren() || k == k_r_bracket() || k == k_r_brace() {
+            if !commas.is_empty() {
+                commas.truncate(commas.len() -% 1);
+                called.truncate(called.len() -% 1);
+            }
+        } else if k == k_comma()
+            && !commas.is_empty()
+            && previous != k_comma()
+            && previous != k_l_paren()
+            && previous != k_l_bracket()
+            && previous != k_l_brace()
+        {
+            let top = commas.len() -% 1;
+            let count = commas.try_get(top).unwrap_or(0) +% 1;
+            let counted = commas.try_set(top, count);
+            let after = tokens.kind.try_get(next_significant(in tokens, i +% 1)).unwrap_or(k_eof());
+            if after == k_r_bracket()
+                || after == k_r_paren() && (count > 1 || called.try_get(top) == Option::Some(true))
+                || after == k_r_brace() && called.try_get(top) == Option::Some(true)
+            {
+                let blanked = bytes.try_set(w32(in tokens.start, i), SPACE);
+            }
+        }
+        if k == k_struct() {
+            declaring = true;
+        }
+        previous = k;
+    }
+    String::from_utf8(in bytes.as_slice())
+}
+
+// The source as the compiler's checker reads it, every byte offset kept: the
+// contract clauses and the imports of the unit's own modules are blank. None
+// when the source does not parse.
+fn checker_view(in source: Str) -> Option[String] {
+    let src = source.as_bytes();
+    let mut diagnostics = diags_new();
+    let mut tokens = lex_spec_with_limits(
+        in src,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if tokens.rejected || tokens.limited || !diagnostics.code.is_empty() {
+        return Option::None;
+    }
+    // Accept the clauses, joining each logic operator into one token.
+    read_contract_clauses(inout tokens.{contracts, kind, start, sym});
+    let parsed = parse_surface_tokens(
+        in src,
+        sink tokens,
+        sink diagnostics,
+        max_diagnostics(),
+        hard_depth(),
+        true,
+    );
+    if parsed.t.limited || !parsed.d.code.is_empty() {
+        return Option::None;
+    }
+    let mut tree = tree_new();
+    build_events(inout tree, in parsed.t, in parsed.ev);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in src);
+    for node in 0..tree.node_kind.len() {
+        let kind = tree.node_kind.try_get(node);
+        if kind == Option::Some(NodeKind::EnsuresClause)
+            || kind == Option::Some(NodeKind::DecreasesClause)
+        {
+            erase_span(inout bytes, w32(in tree.node_start, node), w32(in tree.node_end, node));
+        }
+    }
+    let mut importing = false;
+    for i in 0..parsed.t.kind.len() {
+        let k = parsed.t.kind.try_get(i).unwrap_or(k_eof());
+        if token_spells(in parsed.t, i, in src, in USE_WORD)
+            && parsed.t.kind.try_get(next_significant(in parsed.t, i +% 1))
+                == Option::Some(k_self_kw())
+        {
+            importing = true;
+        }
+        if importing {
+            erase_span(inout bytes, w32(in parsed.t.start, i), token_end(in parsed.t, i));
+            importing = k != k_semi();
+        }
+    }
+    String::from_utf8(in bytes.as_slice())
+}
+
+// Whether the field projections `source` writes are ones `check` accepts: the
+// fields exist, the paths are disjoint and each use stays inside them.
+fn projections_hold(in source: Str) -> bool {
+    match checker_view(in source) {
+        Option::Some(view) => checks_but_for(in view.as_str(), in DUPLICATE_ITEM_CODE),
+        Option::None => false,
+    }
+}
+
+fn token_word(in tokens: Tokens, pos: u64, in src: Slice[u8]) -> Slice[u8] {
+    src[w32(in tokens.start, pos)..token_end(in tokens, pos)]
+}
+
+fn previous_word(in p: Parser, in src: Slice[u8]) -> Slice[u8] {
+    let mut pos = p.pos;
+    while pos > 0 {
+        pos = pos -% 1;
+        if !trivia_kind(p.tokens.kind.try_get(pos).unwrap_or(k_eof())) {
+            return token_word(in p.tokens, pos, in src);
+        }
+    }
+    src[0..0]
+}
+
+fn opens(in word: Slice[u8]) -> bool {
+    text_is(in word, in OPEN_PAREN_WORD)
+        || text_is(in word, in OPEN_BRACKET_WORD)
+        || text_is(in word, in OPEN_BRACE_WORD)
+}
+
+fn closes(in word: Slice[u8]) -> bool {
+    text_is(in word, in CLOSE_PAREN_WORD)
+        || text_is(in word, in CLOSE_BRACKET_WORD)
+        || text_is(in word, in CLOSE_BRACE_WORD)
+}
+
+fn operator_level(in word: Slice[u8]) -> u64 {
+    if text_is(in word, in ADD_OPERATOR)
+        || text_is(in word, in SUB_OPERATOR)
+        || text_is(in word, in CHECKED_ADD_OPERATOR)
+        || text_is(in word, in CHECKED_SUB_OPERATOR)
+    {
+        SUM_LEVEL
+    } else if text_is(in word, in MUL_OPERATOR)
+        || text_is(in word, in CHECKED_MUL_OPERATOR)
+        || text_is(in word, in DIVIDE_OPERATOR)
+        || text_is(in word, in REMAINDER_OPERATOR)
+    {
+        PRODUCT_LEVEL
+    } else if text_is(in word, in AND_OPERATOR)
+        || text_is(in word, in XOR_OPERATOR)
+        || text_is(in word, in OR_OPERATOR)
+        || text_is(in word, in SHIFT_LEFT_OPERATOR)
+        || text_is(in word, in SHIFT_RIGHT_OPERATOR)
+    {
+        BITWISE_LEVEL
+    } else if text_is(in word, in DOT_WORD)
+        || text_is(in word, in OPEN_BRACKET_WORD)
+        || text_is(in word, in OPEN_PAREN_WORD)
+    {
+        POSTFIX_LEVEL
+    } else {
+        NO_LEVEL
+    }
+}
+
+fn wraps(in word: Slice[u8]) -> bool {
+    if let Option::Some(_) = wrapping_operator(in word) {
+        true
+    } else {
+        false
+    }
+}
+
+// The operator a `wrapping_*` call name stands for.
+fn wrapping_operator(in word: Slice[u8]) -> Option[Str] {
+    if text_is(in word, in WRAPPING_ADD_WORD) {
+        Option::Some(ADD_OPERATOR)
+    } else if text_is(in word, in WRAPPING_SUB_WORD) {
+        Option::Some(SUB_OPERATOR)
+    } else if text_is(in word, in WRAPPING_MUL_WORD) {
+        Option::Some(MUL_OPERATOR)
+    } else {
+        Option::None
+    }
+}
+
+// The start of the `,` or `)` that ends the pattern operand at `first`.
+fn operand_end(in text: Slice[u8], first: u64) -> Option[u64] {
+    let mut at = first;
+    let mut depth: u64 = 0;
+    while at < text.len() {
+        let word = word_at_first(in text, at);
+        if depth == 0 && (text_is(in word, in COMMA_WORD) || closes(in word)) {
+            return Option::Some(at);
+        }
+        if opens(in word) {
+            depth = depth +% 1;
+        } else if closes(in word) {
+            depth = depth -% 1;
+        }
+        at = next_word(in text, at);
+    }
+    Option::None
+}
+
+// Whether the pattern operand in `[first, end)` has no binary operator outside
+// its delimiters, so an operator beside it cannot split it.
+fn atomic(in text: Slice[u8], first: u64, end: u64) -> bool {
+    let mut at = first;
+    let mut depth: u64 = 0;
+    while at < end {
+        let word = word_at_first(in text, at);
+        if opens(in word) {
+            depth = depth +% 1;
+        } else if closes(in word) {
+            depth = depth -% 1;
+        } else if depth == 0 && at != first {
+            let level = operator_level(in word);
+            if level != NO_LEVEL && level != POSTFIX_LEVEL {
+                return false;
+            }
+        }
+        at = next_word(in text, at);
     }
     true
+}
+
+// The source word that follows the delimiter closing the `(` at the cursor.
+fn after_group(in p: Parser, in src: Slice[u8]) -> Slice[u8] {
+    let mut pos = p.pos;
+    let mut depth: u64 = 0;
+    loop {
+        let word = token_word(in p.tokens, pos, in src);
+        if opens(in word) {
+            depth = depth +% 1;
+        } else if closes(in word) {
+            depth = depth -% 1;
+        }
+        pos = next_significant(in p.tokens, pos +% 1);
+        if depth == 0 || p.tokens.kind.try_get(pos).unwrap_or(k_eof()) == k_eof() {
+            return token_word(in p.tokens, pos, in src);
+        }
+    }
+}
+
+// The pattern position after the delimiter that closes the one at `first`.
+fn group_end(in text: Slice[u8], first: u64) -> u64 {
+    let mut at = first;
+    let mut depth: u64 = 0;
+    while at < text.len() {
+        let word = word_at_first(in text, at);
+        at = next_word(in text, at);
+        if opens(in word) {
+            depth = depth +% 1;
+        } else if closes(in word) {
+            depth = depth -% 1;
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    at
+}
+
+// Match one operand of a wrapping operation that binds at `level`.
+fn operand(
+    inout p: Parser,
+    in src: Slice[u8],
+    in text: Slice[u8],
+    first: u64,
+    end: u64,
+    level: u64,
+) -> bool {
+    let next = next_word(in text, first);
+    if wraps(in word_at_first(in text, first))
+        && next < end
+        && text_is(in word_at_first(in text, next), in OPEN_PAREN_WORD)
+        && group_end(in text, next) == end
+    {
+        return nested_operation(inout p, in src, in text, first, end, level);
+    }
+    let grouped = !atomic(in text, first, end);
+    if grouped && !take_word(inout p, in src, in OPEN_PAREN_WORD) {
+        return false;
+    }
+    words_between(inout p, in src, in text, first, end)
+        && (!grouped || take_word(inout p, in src, in CLOSE_PAREN_WORD))
+}
+
+// A nested operation, which the source may parenthesize even where
+// precedence does not ask for it.
+fn nested_operation(
+    inout p: Parser,
+    in src: Slice[u8],
+    in text: Slice[u8],
+    first: u64,
+    end: u64,
+    level: u64,
+) -> bool {
+    let pos = p.pos;
+    let last_end = p.last_end;
+    if take_word(inout p, in src, in OPEN_PAREN_WORD)
+        && operation(inout p, in src, in text, first, NO_LEVEL) == Option::Some(end)
+        && take_word(inout p, in src, in CLOSE_PAREN_WORD)
+    {
+        return true;
+    }
+    p.pos = pos;
+    p.last_end = last_end;
+    operation(inout p, in src, in text, first, level) == Option::Some(end)
+}
+
+// Match the call pattern `wrapping_op ( a , b )` at `first` against the
+// operator spelling `a op b`, parenthesized wherever precedence asks for it.
+// Returns the pattern position after the call.
+fn operation(
+    inout p: Parser,
+    in src: Slice[u8],
+    in text: Slice[u8],
+    first: u64,
+    required: u64,
+) -> Option[u64] {
+    let symbol = wrapping_operator(in word_at_first(in text, first))?;
+    let level = operator_level(in symbol.as_bytes());
+    let left = next_word(in text, next_word(in text, first));
+    let comma = operand_end(in text, left)?;
+    if !text_is(in word_at_first(in text, comma), in COMMA_WORD) {
+        return Option::None;
+    }
+    let right = next_word(in text, comma);
+    let right_end = operand_end(in text, right)?;
+    let mut close = right_end;
+    if text_is(in word_at_first(in text, close), in COMMA_WORD) {
+        close = next_word(in text, close);
+    }
+    if !text_is(in word_at_first(in text, close), in CLOSE_PAREN_WORD) {
+        return Option::None;
+    }
+    // Parentheses around the whole operation rather than its left operand.
+    if text_is(in token_word(in p.tokens, p.pos, in src), in OPEN_PAREN_WORD)
+        && !text_is(in after_group(in p, in src), in symbol)
+    {
+        advance(inout p);
+        if operation(inout p, in src, in text, first, NO_LEVEL) == Option::None
+            || !take_word(inout p, in src, in CLOSE_PAREN_WORD)
+        {
+            return Option::None;
+        }
+        return Option::Some(next_word(in text, close));
+    }
+    if level < required
+        || !operand(inout p, in src, in text, left, comma, level)
+        || !take_word(inout p, in src, in symbol)
+        || !operand(inout p, in src, in text, right, right_end, level +% 1)
+    {
+        return Option::None;
+    }
+    Option::Some(next_word(in text, close))
+}
+
+fn binds_suffix(in word: Slice[u8]) -> bool {
+    text_is(in word, in TRY_SUFFIX)
+        || text_is(in word, in DOUBLE_TRY_SUFFIX)
+        || text_is(in word, in WIDENING_CAST)
+        || text_is(in word, in WRAPPING_CAST)
+        || text_is(in word, in CHECKED_CAST)
+        || text_is(in word, in SATURATING_CAST)
+}
+
+// An operator spelling stands for a call only where its neighbors cannot bind
+// its operands away from it.
+fn spelled_operation(
+    inout p: Parser,
+    in src: Slice[u8],
+    in text: Slice[u8],
+    first: u64,
+) -> Option[u64] {
+    let symbol = wrapping_operator(in word_at_first(in text, first))?;
+    // Parentheses around the whole operation, as `operation` reads them. A
+    // parenthesized left operand alone protects nothing.
+    let grouped = text_is(in token_word(in p.tokens, p.pos, in src), in OPEN_PAREN_WORD)
+        && !text_is(in after_group(in p, in src), in symbol);
+    let before = previous_word(in p, in src);
+    let beside = operator_level(in before);
+    let required = if text_is(in before, in NOT_OPERATOR)
+        || text_is(in before, in COMPLEMENT_OPERATOR)
+        || beside != NO_LEVEL && beside != POSTFIX_LEVEL
+    {
+        POSTFIX_LEVEL
+    } else {
+        NO_LEVEL
+    };
+    let after = operation(inout p, in src, in text, first, required)?;
+    let follower = token_word(in p.tokens, p.pos, in src);
+    if !grouped
+        && (operator_level(in follower) >= operator_level(in symbol.as_bytes())
+            || binds_suffix(in follower))
+    {
+        return Option::None;
+    }
+    Option::Some(after)
+}
+
+fn words_between(
+    inout p: Parser,
+    in src: Slice[u8],
+    in text: Slice[u8],
+    start: u64,
+    limit: u64,
+) -> bool {
+    let mut first = start;
+    let mut previous = start;
+    let mut matched = false;
+    while first < limit {
+        let word = word_at_first(in text, first);
+        let following = next_word(in text, first);
+        let current = token_word(in p.tokens, p.pos, in src);
+        let after = token_word(in p.tokens, next_significant(in p.tokens, p.pos +% 1), in src);
+        if text_is(in current, in DOT_WORD)
+            && text_is(in after, in AS_SLICE_WORD)
+            && !(text_is(in word, in DOT_WORD)
+                && following < limit
+                && text_is(in word_at_first(in text, following), in AS_SLICE_WORD))
+            && intrinsic_method(
+                in p,
+                in src,
+                next_significant(in p.tokens, p.pos +% 1),
+                in AS_SLICE_WORD,
+                in AS_SLICE_WORD,
+            )
+        {
+            // A slice view reads the sequence it borrows from.
+            for expected in [DOT_WORD, AS_SLICE_WORD, OPEN_PAREN_WORD, CLOSE_PAREN_WORD] {
+                if !take_word(inout p, in src, in expected) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if current.eq(in word) || kind(in p) == k_int() && text_is(in word, in ANY_INTEGER_WORD) {
+            advance(inout p);
+            previous = first;
+            matched = true;
+            first = following;
+            continue;
+        }
+        let last = if matched {
+            word_at_first(in text, previous)
+        } else {
+            text[0..0]
+        };
+        if wraps(in word)
+            && following < limit
+            && text_is(in word_at_first(in text, following), in OPEN_PAREN_WORD)
+        {
+            let Option::Some(next) = spelled_operation(inout p, in src, in text, first) else {
+                return false;
+            };
+            first = next;
+            matched = false;
+        } else if text_is(in word, in EFFECT_WORD)
+            && following < limit
+            && text_is(in word_at_first(in text, following), in OPEN_BRACKET_WORD)
+        {
+            // A signature without a row leaves its effects to `check`.
+            first = group_end(in text, following);
+            matched = false;
+        } else if text_is(in last, in LET_WORD) && text_is(in current, in OPTION_WORD) {
+            let Option::Some(next) = let_else_binding(inout p, in src, in text, first) else {
+                return false;
+            };
+            first = next;
+            matched = false;
+        } else if text_is(in current, in ELSE_WORD) && starts_at(in text, first, in SOME_ARM) {
+            let Option::Some(next) = let_else_rejection(
+                inout p,
+                in src,
+                in text,
+                first,
+                limit,
+            ) else {
+                return false;
+            };
+            first = next;
+            matched = false;
+        } else if text_is(in word, in CHUNK_SEQ) && text_is(in current, in SLICE) {
+            // A recognizer reads a borrowed sequence the same way in both.
+            advance(inout p);
+            first = following;
+        } else if text_is(in word, in FN_WORD) && text_is(in current, in PUB_WORD) {
+            // Visibility changes nothing inside one unit.
+            advance(inout p);
+        } else if text_is(in word, in LENGTH_WORD)
+            && text_is(in current, in IS_EMPTY_WORD)
+            && starts_at(in text, first, in ZERO_LENGTH_PATTERN)
+            && intrinsic_method(in p, in src, p.pos, in LENGTH_WORD, in IS_EMPTY_WORD)
+        {
+            // `len() == 0` and `is_empty()` answer alike on a sequence.
+            if !take_word(inout p, in src, in IS_EMPTY_WORD)
+                || !take_word(inout p, in src, in OPEN_PAREN_WORD)
+                || !take_word(inout p, in src, in CLOSE_PAREN_WORD)
+            {
+                return false;
+            }
+            // Step past the pattern, from its last one-byte word.
+            first = next_word(in text, first +% (ZERO_LENGTH_PATTERN.len() -% 1));
+            matched = false;
+        } else if text_is(in current, in COMMA_WORD) && closes(in word) && after.eq(in word) {
+            advance(inout p);
+        } else if text_is(in word, in COMMA_WORD)
+            && (following < limit
+                && closes(in word_at_first(in text, following))
+                && current.eq(in word_at_first(in text, following))
+                || following >= limit && text_is(in current, in CLOSE_BRACE_WORD))
+        {
+            first = following;
+        } else if text_is(in word, in COLON_WORD)
+            && matched
+            && following < limit
+            && word_at_first(in text, following).eq(in last)
+        {
+            first = next_word(in text, following);
+        } else if text_is(in current, in COLON_WORD) && matched && after.eq(in last) {
+            advance(inout p);
+            advance(inout p);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// The pattern position past `expected`, when the pattern reads it at `first`.
+fn past(in text: Slice[u8], first: u64, in expected: Str) -> Option[u64] {
+    if !starts_at(in text, first, in expected) {
+        return Option::None;
+    }
+    Option::Some(next_word(in text, first +% (expected.len() -% 1)))
+}
+
+// `NAME = match` in the pattern, spelled `Option :: Some ( NAME ) =` by the
+// `let` of a `let`-`else`. Returns the pattern position of the value matched.
+fn let_else_binding(
+    inout p: Parser,
+    in src: Slice[u8],
+    in text: Slice[u8],
+    first: u64,
+) -> Option[u64] {
+    let name = word_at_first(in text, first);
+    let assigned = next_word(in text, first);
+    let matching = past(in text, assigned, in EQUALS_WORD)?;
+    let value = past(in text, matching, in MATCH_WORD)?;
+    if !take_word(inout p, in src, in OPTION_WORD) || !words(inout p, in src, in SOME_PREFIX) {
+        return Option::None;
+    }
+    if !token_word(in p.tokens, p.pos, in src).eq(in name) {
+        return Option::None;
+    }
+    advance(inout p);
+    if !words(inout p, in src, in BINDING_SUFFIX) {
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
+// The arms `{ Option :: Some ( v ) => v , Option :: None => return X , }` in
+// the pattern, spelled `else { return X ; }` by a `let`-`else`. Returns the
+// pattern position after the arms.
+fn let_else_rejection(
+    inout p: Parser,
+    in src: Slice[u8],
+    in text: Slice[u8],
+    first: u64,
+    limit: u64,
+) -> Option[u64] {
+    let bound = past(in text, first, in SOME_ARM)?;
+    let closed = next_word(in text, bound);
+    let arrow = past(in text, closed, in CLOSE_PAREN_WORD)?;
+    let used = past(in text, arrow, in ARM_ARROW)?;
+    if !word_at_first(in text, used).eq(in word_at_first(in text, bound)) {
+        return Option::None;
+    }
+    let comma = past(in text, next_word(in text, used), in COMMA_WORD)?;
+    let returned = past(in text, comma, in NONE_ARM)?;
+    let mut end = returned;
+    while end < limit && !starts_at(in text, end, in ARMS_END) {
+        end = next_word(in text, end);
+    }
+    let after = past(in text, end, in ARMS_END)?;
+    if !take_word(inout p, in src, in ELSE_WORD)
+        || !words(inout p, in src, in REJECTION_START)
+        || !words_between(inout p, in src, in text, returned, end)
+        || !words(inout p, in src, in REJECTION_END)
+    {
+        return Option::None;
+    }
+    Option::Some(after)
+}
+
+// Whether the pattern reads `expected` at `first`, ending on a word.
+fn starts_at(in text: Slice[u8], first: u64, in expected: Str) -> bool {
+    let end = first +% expected.len();
+    end <= text.len()
+        && text[first..end].eq(in expected.as_bytes())
+        && (end == text.len() || text.try_get(end) == Option::Some(SPACE))
+}
+
+// Whether the method named at token `method` means what the built-in
+// sequences give it: the receiver is a name or a field path, and the unit
+// declares neither `name` nor `other`.
+fn intrinsic_method(
+    in p: Parser,
+    in src: Slice[u8],
+    method: u64,
+    in name: Str,
+    in other: Str,
+) -> bool {
+    for i in 0..p.tokens.kind.len() {
+        if p.tokens.kind.try_get(i) == Option::Some(k_fn()) {
+            let declared = next_significant(in p.tokens, i +% 1);
+            if token_spells(in p.tokens, declared, in src, in name)
+                || token_spells(in p.tokens, declared, in src, in other)
+            {
+                return false;
+            }
+        }
+    }
+    let mut seen = 0u64;
+    let mut pos = method;
+    // Backward from the method name: `.`, a name, and the same again.
+    while pos > 0 {
+        pos = pos -% 1;
+        let k = p.tokens.kind.try_get(pos).unwrap_or(k_eof());
+        if trivia_kind(k) {
+            continue;
+        }
+        seen = seen +% 1;
+        if seen % 2 == 1 {
+            if k != k_dot() {
+                return seen > 1
+                    && !text_is(in token_word(in p.tokens, pos, in src), in PATH_OPERATOR);
+            }
+        } else if k != k_lower() && k != k_self_kw() {
+            return false;
+        }
+    }
+    false
+}
+
+// Match the space-separated `pattern` against the next significant tokens.
+// `#` stands for any integer literal.
+// Spellings the language reads alike also match: a trailing comma before a
+// closing delimiter on either side, a `field: field` initializer and its
+// shorthand, a `+%`, `-%` or `*%` operator for the
+// `wrapping_*` call the pattern names, and an effect row the source leaves out.
+pub fn words(inout p: Parser, in src: Slice[u8], in pattern: Str) -> bool {
+    let text = pattern.as_bytes();
+    words_between(inout p, in src, in text, 0, text.len())
 }
 
 fn precedence(k: u8) -> u64 {
@@ -1591,6 +2404,14 @@ fn check_file_collect(
             inout batch,
         );
     }
+    let mut narrowed = false;
+    let Option::Some(normalized) = blank_unread_spellings(in source, inout narrowed) else {
+        return unlocated(INVALID);
+    };
+    if narrowed && !projections_hold(in source) {
+        return unlocated(INVALID);
+    }
+    let source = normalized.as_str();
     let bytes = source.as_bytes();
     if find(in bytes, in "ghost".as_bytes()) != Option::None
         && find(in bytes, in "linear".as_bytes()) != Option::None
