@@ -1,0 +1,288 @@
+// Domain 7: Collections, Sorting, Codecs & Hashing.
+// Workloads: slice_introsort, flat_table_map, cache_btree_ordered,
+// persistent_sek, intern_and_codec, crypto_hashing.
+use @vesper-std/bytes::{push_u64_le, read_u64_le};
+use @vesper-std/collections::btree::btree_new;
+use @vesper-std/collections::flat_table::flat_table_new;
+use @vesper-std/collections::sek::sek_new;
+use @vesper-std/fmt::{fnv1a64, parse_u64, write_hex_u64, write_str, write_u64};
+use @vesper-std/hash::blake3::blake3_preallocated;
+use @vesper-std/hash::crc32c::crc32c;
+use @vesper-std/intern::interner_with_capacity;
+use @vesper-std/sort::unstable::{is_sorted, sort};
+use self::common::{mix_checksum, mix_word, next_u64};
+
+const SORT_LEN: u64 = 2048;
+const SORT_DUP_MASK: u64 = 3;
+const SORT_LOW_MASK: u64 = 0xff;
+const SORT_SAMPLE_STEP: u64 = 16;
+
+const FLAT_OPS: u64 = 2048;
+const FLAT_KEY_MASK: u64 = 1023;
+const FLAT_REMOVE_MASK: u64 = 7;
+
+const BTREE_KEYS: u64 = 1024;
+const BTREE_KEY_MASK: u64 = 2047;
+const BTREE_REMOVE_MASK: u64 = 3;
+
+const SEK_INITIAL: u64 = 1024;
+const SEK_MUTATIONS: u64 = 256;
+const SEK_FOLD_WEIGHT: u64 = 31;
+
+const INTERN_POOL: u64 = 256;
+const INTERN_QUERIES: u64 = 1024;
+const CODEC_WORDS: u64 = 256;
+const WORD_BYTES: u64 = 8;
+const HEX_MIN_WIDTH: u64 = 4;
+
+const HASH_BUF_BYTES: u64 = 4096;
+const DIGEST_LEN: u64 = 32;
+const BLAKE3_PASSES: u64 = 8;
+const CRC32C_PASSES: u64 = 32;
+const BYTE_MASK: u64 = 0xff;
+
+pub fn bench_slice_introsort(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut data = ChunkSeq::with_capacity[u64](SORT_LEN);
+    for idx in 0..SORT_LEN {
+        let raw = next_u64(inout rng);
+        let key = if (idx & SORT_DUP_MASK) == 0 {
+            raw & SORT_LOW_MASK
+        } else {
+            raw
+        };
+        data.push(key);
+    }
+
+    sort(inout data.as_slice_mut());
+    let ordered = if is_sorted(in data.as_slice()) {
+        1u64
+    } else {
+        0u64
+    };
+
+    let mut acc = ordered;
+    let mut pos: u64 = 0;
+    loop {
+        if pos >= SORT_LEN {
+            break;
+        }
+        acc = mix_checksum(acc, data.try_get(pos).unwrap_or(0));
+        pos = pos +% SORT_SAMPLE_STEP;
+    }
+    mix_checksum(acc, data.try_get(SORT_LEN -% 1).unwrap_or(0))
+}
+
+pub fn bench_flat_table_map(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut map = flat_table_new[u64, u64]();
+    let mut acc: u64 = 0;
+
+    for step in 0..FLAT_OPS {
+        let draw = next_u64(inout rng);
+        let key = draw & FLAT_KEY_MASK;
+        if (step & FLAT_REMOVE_MASK) == FLAT_REMOVE_MASK {
+            let gone = map.remove(key).unwrap_or(0);
+            acc = mix_checksum(acc, gone);
+        } else {
+            let val = mix_word(draw +% step);
+            let old = map.insert(key, val).unwrap_or(0);
+            let probe = map.get((key +% 1) & FLAT_KEY_MASK).unwrap_or(0);
+            acc = mix_checksum(acc, (old ^ val) +% probe);
+        }
+    }
+
+    // Order-independent reduction over live key-value pairs so deterministic
+    // table iteration and Rust HashMap iteration yield the exact same checksum.
+    let n = map.len();
+    let mut kv_xor: u64 = 0;
+    let mut kv_sum: u64 = 0;
+    for i in 0..n {
+        if let Option::Some((k, v)) = map.entry_at(i) {
+            let pair_hash = mix_word(k ^ (v *% SEK_FOLD_WEIGHT));
+            kv_xor = kv_xor ^ pair_hash;
+            kv_sum = kv_sum +% pair_hash;
+        }
+    }
+    mix_checksum(mix_checksum(acc, n ^ kv_xor), kv_sum)
+}
+
+pub fn bench_cache_btree_ordered(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut tree = btree_new[u64, u64]();
+    let mut acc: u64 = 0;
+
+    for step in 0..BTREE_KEYS {
+        let key = next_u64(inout rng) & BTREE_KEY_MASK;
+        let val = mix_word(seed ^ step);
+        let old = tree.insert(key, val).unwrap_or(0);
+        acc = mix_checksum(acc, old);
+    }
+
+    for step in 0..BTREE_KEYS {
+        let probe_key = next_u64(inout rng) & BTREE_KEY_MASK;
+        if (step & BTREE_REMOVE_MASK) == 0 {
+            let removed = tree.remove(probe_key).unwrap_or(0);
+            acc = mix_checksum(acc, removed);
+        } else {
+            let found = tree.get(probe_key).unwrap_or(0);
+            acc = mix_checksum(acc, found);
+        }
+    }
+
+    // Ascending ordered scan across all remaining keys.
+    let mut cursor = tree.cursor_first();
+    let mut ordered_acc: u64 = 0;
+    loop {
+        match tree.entry(cursor) {
+            Option::Some((k, v)) => {
+                ordered_acc = mix_checksum(ordered_acc, mix_word(k) ^ v);
+                cursor = tree.advance(cursor);
+            },
+            Option::None => break,
+        }
+    }
+    mix_checksum(mix_checksum(acc, tree.len()), ordered_acc)
+}
+
+pub fn bench_persistent_sek(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut seq = sek_new[u64]();
+    for i in 0..SEK_INITIAL {
+        let v = next_u64(inout rng);
+        if (i & 1) == 0 {
+            seq.push_back(v);
+        } else {
+            seq.push_front(v);
+        }
+    }
+
+    // O(1) persistent snapshot before divergent edits.
+    let baseline_snap = seq.freeze();
+    let mut working = baseline_snap.thaw();
+
+    for step in 0..SEK_MUTATIONS {
+        let draw = next_u64(inout rng);
+        let len = working.len();
+        if len > 0 {
+            let idx = draw % len;
+            let _ = working.set(idx, mix_word(draw ^ step));
+        }
+        let _ = working.pop_front();
+        working.push_back(draw);
+    }
+
+    let cut = working.len() / 2;
+    let mut right_half = working.split_off(cut);
+    right_half.concat(sink working);
+
+    let zero_a: u64 = 0;
+    let snap_fold = baseline_snap.fold_range(
+        0,
+        baseline_snap.len(),
+        zero_a,
+        |sink running: u64, v: u64| -> u64 {
+            (running *% SEK_FOLD_WEIGHT) +% v
+        },
+    );
+    let zero_b: u64 = 0;
+    let mutated_fold = right_half.fold_range(
+        0,
+        right_half.len(),
+        zero_b,
+        |sink running: u64, v: u64| -> u64 {
+            (running *% SEK_FOLD_WEIGHT) +% v
+        },
+    );
+    mix_checksum(snap_fold, mutated_fold ^ right_half.len())
+}
+
+fn make_symbol_bytes(inout buf: ChunkSeq[u8], id: u64, salt: u64) {
+    buf.clear();
+    write_str(inout buf, in "sym_");
+    write_u64(inout buf, id);
+    write_str(inout buf, in "_");
+    write_hex_u64(inout buf, salt & 0xffff, HEX_MIN_WIDTH);
+}
+
+pub fn bench_intern_and_codec(seed: u64) -> u64 {
+    let mut interner = interner_with_capacity(INTERN_POOL);
+    let mut scratch = ChunkSeq::with_capacity[u8](32);
+    let mut acc: u64 = 0;
+
+    for idx in 0..INTERN_POOL {
+        make_symbol_bytes(inout scratch, idx, mix_word(seed +% idx));
+        if let Option::Some(text) = String::from_utf8(in scratch.as_slice()) {
+            let sym = interner.intern(in text.as_str());
+            acc = mix_checksum(acc, sym.index() +% interner.symbol_len(sym));
+        }
+    }
+
+    let mut rng = seed;
+    for _ in 0..INTERN_QUERIES {
+        let target = next_u64(inout rng) % INTERN_POOL;
+        make_symbol_bytes(inout scratch, target, mix_word(seed +% target));
+        let hit = match interner.lookup_view(in scratch.as_slice()) {
+            Option::Some(sym) => sym.index() +% 1,
+            Option::None => 0,
+        };
+        let hash = fnv1a64(in scratch.as_slice());
+        acc = mix_checksum(acc, hit ^ hash);
+    }
+
+    // Little-endian binary framing + ASCII decimal round-trip.
+    let mut wire = ChunkSeq::with_capacity[u8](CODEC_WORDS *% WORD_BYTES);
+    let mut num_buf = ChunkSeq::with_capacity[u8](24);
+    for idx in 0..CODEC_WORDS {
+        let val = next_u64(inout rng) ^ idx;
+        push_u64_le(inout wire, val);
+        num_buf.clear();
+        write_u64(inout num_buf, val);
+        let parsed = match parse_u64(in num_buf.as_slice()) {
+            Result::Ok(v) => v,
+            Result::Err(_) => 0,
+        };
+        acc = mix_checksum(acc, parsed);
+    }
+
+    let wire_slice = wire.as_slice();
+    for idx in 0..CODEC_WORDS {
+        let decoded = read_u64_le(in wire_slice, idx *% WORD_BYTES).unwrap_or(0);
+        acc = mix_checksum(acc, decoded);
+    }
+    mix_checksum(acc, interner.len())
+}
+
+pub fn bench_crypto_hashing(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut payload = ChunkSeq::with_capacity[u8](HASH_BUF_BYTES);
+    for _ in 0..HASH_BUF_BYTES {
+        payload.push(wrapping_u8(next_u64(inout rng) & BYTE_MASK));
+    }
+
+    let mut hasher = blake3_preallocated();
+    let mut digest_out = ChunkSeq::with_capacity[u8](DIGEST_LEN);
+    digest_out.resize(DIGEST_LEN, 0);
+
+    let mut acc: u64 = 0;
+    for pass in 0..BLAKE3_PASSES {
+        let tweak_idx = (pass *% 131) % HASH_BUF_BYTES;
+        let prev = payload.try_get(tweak_idx).unwrap_or(0);
+        payload.try_set(tweak_idx, prev ^ wrapping_u8(pass +% 1));
+        hasher.update(in payload.as_slice());
+        let _ = hasher.finalize_reset_into(inout digest_out.as_slice_mut());
+        let w0 = read_u64_le(in digest_out.as_slice(), 0).unwrap_or(0);
+        let w1 = read_u64_le(in digest_out.as_slice(), 8).unwrap_or(0);
+        let w2 = read_u64_le(in digest_out.as_slice(), 16).unwrap_or(0);
+        let w3 = read_u64_le(in digest_out.as_slice(), 24).unwrap_or(0);
+        acc = mix_checksum(acc, (w0 ^ w1) ^ (w2 ^ w3));
+    }
+
+    for pass in 0..CRC32C_PASSES {
+        let offset = (pass *% 64) % (HASH_BUF_BYTES / 2);
+        let slice = payload.as_slice()[offset..(offset +% (HASH_BUF_BYTES / 2))];
+        let crc = crc32c(in slice);
+        acc = mix_checksum(acc, crc);
+    }
+    acc
+}
