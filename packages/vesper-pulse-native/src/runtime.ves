@@ -114,7 +114,6 @@ pub const EXIT_CANCELLED: u64 = 2;
 pub const EXIT_ABI_VIOLATION: u64 = 3;
 
 /// Where a task was when its one cancellation was delivered.
-pub const CANCEL_NONE: u64 = 0;
 pub const CANCEL_BEFORE_START: u64 = 1;
 pub const CANCEL_AFTER_YIELD: u64 = 2;
 pub const CANCEL_DURING_IO: u64 = 3;
@@ -125,7 +124,6 @@ pub const FAILURE_ABI: u64 = 2;
 pub const FAILURE_FAULT: u64 = 3;
 
 /// Why a task faulted.
-const FAULT_NONE: u64 = 0;
 pub const FAULT_BEFORE_START: u64 = 1;
 pub const FAULT_STARTED_TWICE: u64 = 2;
 pub const FAULT_YIELD_TO_READ: u64 = 3;
@@ -156,8 +154,8 @@ const TASK_ENDED: u64 = 2;
 
 const MAX_U64: u64 = 18446744073709551615;
 
-/// The id of a pool that no runtime uses.
-const NO_POOL: u64 = 0;
+/// The id of the pool of a runtime that leases nothing.
+const UNLEASED_POOL: u64 = 0;
 
 /// One read a driver owes: up to `len` bytes of `file` at `offset` for the
 /// task numbered `task`.
@@ -223,8 +221,8 @@ pub copy struct TaskRecord {
     /// One of the `EXIT_*` statuses.
     pub status: u64,
     pub result: u64,
-    /// One of the `CANCEL_*` points.
-    pub cancelled: u64,
+    /// The `CANCEL_*` point the task's cancellation was delivered at.
+    pub cancelled: Option[u64],
     pub parks: u64,
 }
 
@@ -277,7 +275,8 @@ copy struct Task {
     parks: u64,
     stream: bool,
     typed_failures: bool,
-    cancel: u64,
+    /// The `CANCEL_*` point the task's one cancellation was delivered at.
+    cancel: Option[u64],
     /// The depth of the handler the fiber was last seen parked on, which the
     /// answer to that park names.
     park_depth: u64,
@@ -349,7 +348,7 @@ fn runtime_over(sink pool: EscrowPool, has_pool: bool) -> NativeRuntime {
 
 /// A runtime with no escrow pool, or `None` if the host cannot allocate.
 pub fn runtime_new() -> Option[NativeRuntime] {
-    match escrow_admit(NO_POOL, 1, 1, 1, 1) {
+    match escrow_admit(UNLEASED_POOL, 1, 1, 1, 1) {
         Option::Some(pool) => Option::Some(runtime_over(sink pool, false)),
         Option::None => Option::None,
     }
@@ -376,7 +375,7 @@ fn empty_task() -> Task {
         parks: 0,
         stream: false,
         typed_failures: false,
-        cancel: CANCEL_NONE,
+        cancel: Option::None,
         park_depth: NONE,
         bound: false,
         leased: false,
@@ -724,7 +723,7 @@ fn exited(inout rt: NativeRuntime, task: u64) eff [Fail[RuntimeError], Ffi[Fiber
                 inout rt.pool,
                 sink entry.lease,
                 status == EXIT_COMPLETE,
-                ended.cancel != CANCEL_NONE,
+                ended.cancel.is_some(),
             ),
             Option::None => {}
         }
@@ -875,28 +874,28 @@ fn takes_cancel(requested: bool, scoped: bool, taken: bool) -> bool {
     (requested || scoped) && !taken
 }
 
-/// Whether an event may resume a task in its state: `FAULT_NONE` and the point
-/// a cancellation would be delivered at, or why the event is a fault.
-fn resume_point(created: bool, kind: u64, op: u64) -> (u64, u64) {
+/// Whether an event may resume a task in its state: the point a cancellation
+/// would be delivered at, or why the event is a fault.
+fn resume_point(created: bool, kind: u64, op: u64) -> Result[u64, u64] {
     if created {
         if kind != EVENT_START {
-            return (FAULT_BEFORE_START, CANCEL_NONE);
+            return Result::Err(FAULT_BEFORE_START);
         }
-        return (FAULT_NONE, CANCEL_BEFORE_START);
+        return Result::Ok(CANCEL_BEFORE_START);
     }
     if kind == EVENT_START {
-        return (FAULT_STARTED_TWICE, CANCEL_NONE);
+        return Result::Err(FAULT_STARTED_TWICE);
     }
     if kind == EVENT_YIELD {
         if op != OP_YIELD {
-            return (FAULT_YIELD_TO_READ, CANCEL_NONE);
+            return Result::Err(FAULT_YIELD_TO_READ);
         }
-        return (FAULT_NONE, CANCEL_AFTER_YIELD);
+        return Result::Ok(CANCEL_AFTER_YIELD);
     }
     if op != OP_READ {
-        return (FAULT_IO_TO_YIELD, CANCEL_NONE);
+        return Result::Err(FAULT_IO_TO_YIELD);
     }
-    (FAULT_NONE, CANCEL_DURING_IO)
+    Result::Ok(CANCEL_DURING_IO)
 }
 
 /// Resume one queued task with its event.
@@ -911,18 +910,20 @@ fn resume_task[D: Driver](inout rt: NativeRuntime, inout driver: D, event: Event
     let fiber = owner.fiber;
     let created = fiber_word(in rt.fibers, fiber, WORD_STATE) == STATE_CREATED;
     let op = fiber_word(in rt.fibers, fiber, WORD_OP);
-    let (reason, point) = resume_point(created, event.kind, op);
-    if reason != FAULT_NONE {
-        fault(inout rt, task, reason);
-        return;
-    }
+    let point = match resume_point(created, event.kind, op) {
+        Result::Ok(point) => point,
+        Result::Err(reason) => {
+            fault(inout rt, task, reason);
+            return;
+        }
+    };
     let cancel = takes_cancel(
         event.cancelled,
         owner.bound && rt.cancelled,
-        owner.cancel != CANCEL_NONE,
+        owner.cancel.is_some(),
     );
     if cancel {
-        owner.cancel = point;
+        owner.cancel = Option::Some(point);
         set_task(inout rt, task, owner);
     }
     let kind = if cancel {
