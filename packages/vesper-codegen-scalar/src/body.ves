@@ -78,6 +78,7 @@ use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE,
     SEQ_CHUNK_LAST,
     SEQ_CLEAR_DROP,
+    SEQ_FINISH_DROP,
     SEQ_FINISH_EMPTY,
     SEQ_LAST_MEMORY,
     SEQ_REPLACE_PRODUCT,
@@ -10992,7 +10993,9 @@ impl Gen {
             return false;
         }
         if chunk && n == 1 && self.ctx.names.spells(label, in FINISH_LABEL.as_bytes()) {
-            extra.push(SEQ_FINISH_EMPTY);
+            if !self.body_finish_plan(receiver, inout extra) {
+                return false;
+            }
             return self.body_raise(
                 in h,
                 ops_s.runtime_error,
@@ -11794,6 +11797,18 @@ impl Gen {
             text.extend(in ")".as_bytes());
         }
         self.ctx.names.spells(label, in text.as_slice())
+    }
+
+    // A finish of an owned element type carries the same destructor tree as clear.
+    fn body_finish_plan(inout self, receiver: u32, inout extra: ChunkSeq[u64]) -> bool {
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        if self.is_box(elem) || self.body_owns_memory(elem) {
+            extra.push(SEQ_FINISH_DROP);
+            self.body_seq_elements(receiver, inout extra)
+        } else {
+            extra.push(SEQ_FINISH_EMPTY);
+            true
+        }
     }
 
     // `byte_seq_op`'s fixed-width read or write (#2653): `SEQ_WIDE` or
@@ -15052,20 +15067,28 @@ impl Gen {
                     || self.ctx.names.spells(pool.label, in TRY_EXTEND_WITHIN_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
-                } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes()) {
-                    uses = uses | RUNTIME_FREES;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
-                } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
+                } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes())
+                    || self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
                     || self.ctx.names.spells(pool.label, in CLEAR_LABEL.as_bytes())
                     || pool.label == self.ops.seq_try_set
                 {
+                    let finish = self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes());
+                    if finish {
+                        uses = uses | RUNTIME_FREES;
+                    }
                     let value = self.body_value(in h, self.program.op(inc(add(i.a, CALL_ARGS))));
                     if value != NONE64 {
                         let seq = default_type(inout self.ctx.types, n32(u64_at(in h.vty, value)));
                         if self.body_seq_type(seq) || self.body_slice_type(seq) {
                             let elem = self.ctx.types.arg(seq, 0);
-                            if type_needs_drop(inout self.ctx, elem) {
+                            if finish {
+                                let elem = default_type(inout self.ctx.types, elem);
+                                if self.is_box(elem) || self.body_owns_memory(elem) {
+                                    uses = uses | RUNTIME_DROP_RANGE;
+                                }
+                            } else if type_needs_drop(inout self.ctx, elem) {
                                 uses = uses | RUNTIME_DROP_RANGE;
                             }
                         }
