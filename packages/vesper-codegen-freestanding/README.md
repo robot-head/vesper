@@ -21,6 +21,9 @@ The x86_64 image carries the PVH note, so `qemu -kernel` enters it in 32-bit
 protected mode with no firmware support. Its stub enters long mode with the first
 gigabyte identity-mapped.
 
+`vesper build --unikernel` builds the x86_64 PVH image, or the AArch64
+direct-boot image with `--target aarch64-unknown-none`. It takes no other target.
+
 ```sh
 qemu-system-riscv64 -machine virt -cpu rv64,f=false,d=false,zfa=false -bios none \
   -m 128M -nographic -monitor none -serial stdio -kernel a.out
