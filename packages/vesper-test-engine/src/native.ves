@@ -67,6 +67,8 @@ const SCRATCH_VARIABLE: Str = "TMPDIR";
 const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
 const SCRATCH_DEFAULT: Str = "/tmp";
 const SCRATCH_PREFIX: Str = "/vesper-test-";
+// How a runner's scratch directory is named, in this process or another.
+const SCRATCH_NAME: Str = "vesper-test-";
 const PRIVATE_MODE: u32 = 448; // 0700
 const PACKAGE_DIRECTORY: Str = "/package";
 const PROGRAM: Str = "/program";
@@ -149,6 +151,7 @@ const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
 const DOT: u8 = 46;
 const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
 const DASH: u8 = 45;
 const CLOSE_PAREN: u8 = 41;
 const OPEN_BRACKET: u8 = 91;
@@ -301,21 +304,46 @@ fn skipped(in name: Slice[u8]) -> bool {
         || starts_with(in name, in SKIPPED_BAZEL_PREFIX)
 }
 
-// Copy the files below `from` to `to`, but not hidden entries, `target` or
-// `bazel-*`.
-fn copy_tree(in from: Slice[u8], in to: Slice[u8], depth: u64) eff [Ffi[StdFs], Fail[IoError]] {
+// The directory holding `path`.
+fn parent(in path: Slice[u8]) -> Slice[u8] {
+    let mut end = path.len();
+    while end > 0 {
+        end = end -% 1;
+        let c = byte(in path, end);
+        if c == SLASH || c == BACKSLASH {
+            break;
+        }
+    }
+    path[0..end]
+}
+
+// Copy the package at `from` to `to`, a directory in a scratch directory.
+fn copy_package(in from: Slice[u8], in to: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all_path(in to);
+    let made = canonicalize_path(in to);
+    // `TMPDIR` can be inside the package. Its scratch directories are left
+    // out, or the copy would hold itself.
+    copy_tree(in from, in to, in parent(in parent(in made.as_slice())), 0);
+}
+
+// Copy the files below `from` to `to`, but not hidden entries, `target`,
+// `bazel-*` or the scratch directories in `temporary`.
+fn copy_tree(in from: Slice[u8], in to: Slice[u8], in temporary: Slice[u8], depth: u64)
+    eff [Ffi[StdFs], Fail[IoError]] {
     create_dir_all_path(in to);
     let level = list_dir_path(in from);
     for i in 0..entry_count(in level) {
         let name = level.bytes.as_slice()[entry_start(in level, i)..entry_end(in level, i)];
-        if skipped(in name) {
+        if skipped(in name)
+            || same_bytes(in from, in temporary) && starts_with(in name, in SCRATCH_NAME)
+        {
             continue;
         }
         let source = join(in from, in name);
         let target = join(in to, in name);
         if entry_kind(in level, i) == kind_dir() {
             if depth < MAX_TREE_DEPTH {
-                copy_tree(in source.as_slice(), in target.as_slice(), depth +% 1);
+                copy_tree(in source.as_slice(), in target.as_slice(), in temporary, depth +% 1);
             }
         } else if is_file_path(in source.as_slice()) {
             let data = read_path(in source.as_slice());
@@ -727,7 +755,7 @@ fn build_and_run(
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let from = canonicalize_path(in root);
     let copy = joined(in scratch, in PACKAGE_DIRECTORY);
-    copy_tree(in from.as_slice(), in copy.as_slice(), 0);
+    copy_package(in from.as_slice(), in copy.as_slice());
     let manifest = joined(in copy.as_slice(), in MANIFEST);
     let text = read_path(in manifest.as_slice());
     let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
@@ -990,7 +1018,7 @@ fn stage_module(
     } else {
         let from = canonicalize_path(in root);
         // The whole package: `include_str` reads data from anywhere in it.
-        copy_tree(in from.as_slice(), in copy, 0);
+        copy_package(in from.as_slice(), in copy);
         let original = joined(in from.as_slice(), in MANIFEST);
         let text = read_path(in original.as_slice());
         let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
