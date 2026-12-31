@@ -20,6 +20,12 @@ the view's is unchanged.
 | `src/sim.ves` | Simulated focus order, event dispatch and the WCAG audit |
 | `src/slots.ves`, `src/widgets.ves`, `src/codes.ves`, `src/util.ves` | Slot tables, widget kinds, codes shared with the native backends |
 | `src/winui.ves` | The WinUI 3 projection, shown by `examples/kitchen-sink` |
+| `src/sim_ui.ves` | `SimAura`, a simulated desktop behind the `UiThread` effect, for UI tests without a display (manuscript §40.6) |
+
+A test that makes a `SimAura` presses keys, reads accessibility trees and closes
+windows, and `vesper test --sim-ui <FILE|DIR>` runs such tests under every order
+their pending events can arrive in. `examples/sim-notes` is an application
+written over the `UiBackend` trait with its tests.
 
 Native backends built on this core:
 
