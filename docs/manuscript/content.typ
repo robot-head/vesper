@@ -11480,6 +11480,8 @@ A handler asks about its client and its time through the response it holds. `res
 
 `@vesper/prism-region` (`packages/vesper-prism-region`) gives a handler a region for each request. The program implements `RequestHandler` for its state, whose `handle` has the region `req`, and serves it through a function of one line that calls `answer_in_region`. The region holds 64 KiB and is freed when the call returns; taking more from it is a region fault, which ends the program. Natively it builds on x86-64 Linux.
 
+`@vesper/prism-shards` (`packages/vesper-prism-shards`) runs one server loop for each core, on Linux. `shards_fork(core_count())` makes the process into that many, each of which goes on from the call with a number of its own, makes its own state, and listens with `server_listen_shared` on the port all of them serve, where the kernel gives each new connection to one. The shards share no memory and take no locks, so what one changes the others do not see. A shard is a process rather than a thread so that it has regions of its own, which a thread that C started does not (`E0832`). The program calls `shards_fork` before it starts a thread. Shard 0 ends the others with `shards_stop`, and they are killed if it ends without. The shards are not pinned to cores, and each waits with `poll`: the server does not use `io_uring`.
+
 The `Cancel` effect is not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
 
 
