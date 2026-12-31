@@ -1,0 +1,677 @@
+// A seeded Multi-Paxos cluster on the SimPulse kernel: one task per server of
+// `@vesper/chorus::paxos` and one that crashes and restarts them and cuts the
+// links between them, in both directions or one.
+// The network loses, repeats and reorders messages, and each server measures
+// its timeouts on a clock of its own speed. Every value a server learns is
+// held against what the others learned for the same slot.
+use @vesper/chorus::paxos::{
+    PAXOS_MAX_SERVERS,
+    PAXOS_NOOP,
+    PaxosAccepted,
+    PaxosMsg,
+    PaxosRole,
+    PaxosServer,
+    PaxosSlot,
+    paxos_beat,
+    paxos_campaign,
+    paxos_new,
+    paxos_propose,
+    paxos_receive,
+    paxos_restart,
+};
+use @vesper/chorus::simnet::{sm_chance, sm_range};
+use @vesper/simpulse::{
+    Kernel,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_unconsumed,
+};
+use self::error::{KERNEL_OK, RunError, RunFault, kernel_error, no_error, run_error};
+use self::journal::{
+    JOURNAL_VERSION,
+    Journal,
+    copy_journal,
+    new_journal,
+    record,
+    run_journal,
+    run_kernel,
+};
+
+// Parts per million: a clock of this rate keeps true time.
+const TRUE_RATE: u64 = 1000000;
+// Clock readings are scaled in microseconds, so that they do not overflow.
+const NS_PER_US: u64 = 1000;
+// Seeds the cluster's draws apart from the kernel's (ASCII "paxos!").
+const SEED_XOR: u64 = 123616182727457;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+// What the chaos task does, one draw in this many each.
+const CHAOS_CRASH: u64 = 0;
+const CHAOS_RESTART: u64 = 1;
+const CHAOS_PARTITION: u64 = 2;
+const CHAOS_ONE_WAY: u64 = 3;
+const CHAOS_HEAL: u64 = 4;
+const CHAOS_ACTIONS: u64 = 5;
+const SMALLEST_CLUSTER: u64 = 3;
+// The odds that a partition puts a server on the far side.
+const EVEN_PER_MILLE: u64 = 500;
+
+pub copy struct PaxosCfg {
+    pub servers: u64,
+    // How many decide. 0 is a majority.
+    pub quorum: u64,
+    // Faults and proposals last this long, then the cluster has `settle_ns`
+    // whole and healed.
+    pub duration_ns: u64,
+    pub settle_ns: u64,
+    // How often a server looks for messages and timeouts.
+    pub tick_ns: u64,
+    pub heartbeat_ns: u64,
+    pub election_min_ns: u64,
+    pub election_max_ns: u64,
+    pub min_latency_ns: u64,
+    pub max_latency_ns: u64,
+    pub drop_per_mille: u64,
+    pub duplicate_per_mille: u64,
+    // The most a server's clock is fast or slow, in parts per million.
+    pub max_skew_ppm: u64,
+    // How often the chaos task acts.
+    pub chaos_ns: u64,
+    pub crashes: bool,
+    pub partitions: bool,
+    // The chance each tick that a leader is given a value.
+    pub propose_per_mille: u64,
+    pub max_slots: u64,
+    // The most dispatches a run may take.
+    pub max_steps: u64,
+}
+
+pub fn default_paxos_cfg(servers: u64) -> PaxosCfg {
+    PaxosCfg {
+        servers,
+        quorum: 0,
+        duration_ns: 2000000000,
+        settle_ns: 2000000000,
+        tick_ns: 2000000,
+        heartbeat_ns: 50000000,
+        election_min_ns: 150000000,
+        election_max_ns: 300000000,
+        min_latency_ns: 500000,
+        max_latency_ns: 15000000,
+        drop_per_mille: 20,
+        duplicate_per_mille: 50,
+        max_skew_ppm: 150000,
+        chaos_ns: 100000000,
+        crashes: true,
+        partitions: true,
+        propose_per_mille: 100,
+        max_slots: 256,
+        max_steps: 2000000,
+    }
+}
+
+pub copy struct PaxosStats {
+    pub sent: u64,
+    pub dropped: u64,
+    pub partitioned: u64,
+    pub duplicated: u64,
+    pub crashes: u64,
+    pub partitions: u64,
+    // Links cut in one direction.
+    pub one_way_cuts: u64,
+    pub campaigns: u64,
+    pub proposals: u64,
+}
+
+pub affine struct PaxosRunReport {
+    // Not none: the run failed and the other fields are not a result.
+    pub error: RunError,
+    pub seed: u64,
+    pub journal: Journal,
+    // The hash of the chosen values and of every server's final state.
+    pub digest: u64,
+    // Two servers learned different values for `bad_slot`, or one learned a
+    // value nobody proposed. The run stops there.
+    pub violation: bool,
+    pub bad_slot: u64,
+    // The slots chosen, and whether every server learned all of them.
+    pub chosen: u64,
+    pub converged: bool,
+    pub stats: PaxosStats,
+    pub end_ns: u64,
+}
+
+struct Envelope {
+    at: u64,
+    msg: PaxosMsg,
+}
+
+struct Node {
+    server: PaxosServer,
+    up: bool,
+    // The servers whose messages do not reach it, one bit each.
+    deaf: u64,
+    // The speed of its clock, in parts per million.
+    rate: u64,
+    // On its own clock: when it campaigns, and when it next beats.
+    campaign_at: u64,
+    beat_at: u64,
+}
+
+struct World {
+    k: Kernel,
+    journal: Journal,
+    error: RunError,
+    rng: u64,
+    nodes: ChunkSeq[Node],
+    wire: ChunkSeq[Envelope],
+    // The value chosen for each slot, as first learned.
+    chosen: ChunkSeq[Option[u64]],
+    // Proposed values are 1 and up, in order.
+    next_value: u64,
+    violation: bool,
+    bad_slot: u64,
+    stats: PaxosStats,
+}
+
+fn note(inout w.{error}: World, error: RunError) {
+    if w.error.fault == RunFault::None {
+        w.error = error;
+    }
+}
+
+fn sleep(inout w.{error, journal.events, k}: World, task: u64, duration: u64) {
+    let r = kernel_sleep(inout w.k, task, true, duration);
+    record(inout w.journal, in w.k);
+    note(inout w, kernel_error(r));
+}
+
+fn finish(inout w.{error, journal.events, k}: World, task: u64) {
+    let r = kernel_finish(inout w.k, task, true);
+    record(inout w.journal, in w.k);
+    note(inout w, kernel_error(r));
+}
+
+// What a clock of `rate` shows at true time `now`.
+fn local_ns(now: u64, rate: u64) -> u64 {
+    now / NS_PER_US *% rate / TRUE_RATE *% NS_PER_US
+}
+
+fn copy_message(in msg: PaxosMsg) -> PaxosMsg {
+    let mut accepted = ChunkSeq::new[PaxosAccepted]();
+    accepted.extend(in msg.accepted.as_slice());
+    PaxosMsg {
+        kind: msg.kind,
+        from: msg.from,
+        to: msg.to,
+        ballot: msg.ballot,
+        slot: msg.slot,
+        value: msg.value,
+        accepted,
+    }
+}
+
+fn bit(server: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(server))
+}
+
+// Whether the link from `from` to `to` is cut.
+fn cut(in nodes: Slice[Node], from: u64, to: u64) -> bool {
+    match nodes.try_get(to) {
+        Option::Some(node) => (node.deaf & bit(from)) != 0,
+        Option::None => false,
+    }
+}
+
+// Put what a server said on the wire, where it may be lost or repeated.
+fn post(
+    inout w.{rng, stats.dropped, stats.duplicated, stats.partitioned, stats.sent, wire}: World,
+    in nodes: Slice[Node],
+    in cfg: PaxosCfg,
+    now: u64,
+    healed: bool,
+    inout said: ChunkSeq[PaxosMsg],
+) {
+    loop {
+        let msg = match said.pop() {
+            Option::Some(msg) => msg,
+            Option::None => break,
+        };
+        w.stats.sent = w.stats.sent +% 1;
+        if cut(in nodes, msg.from, msg.to) {
+            w.stats.partitioned = w.stats.partitioned +% 1;
+            continue;
+        }
+        if !healed && sm_chance(inout w.rng, cfg.drop_per_mille) {
+            w.stats.dropped = w.stats.dropped +% 1;
+            continue;
+        }
+        if sm_chance(inout w.rng, cfg.duplicate_per_mille) {
+            w.stats.duplicated = w.stats.duplicated +% 1;
+            let at = now +% sm_range(inout w.rng, cfg.min_latency_ns, cfg.max_latency_ns);
+            w.wire.push(Envelope { at, msg: copy_message(in msg) });
+        }
+        let at = now +% sm_range(inout w.rng, cfg.min_latency_ns, cfg.max_latency_ns);
+        w.wire.push(Envelope { at, msg });
+    }
+}
+
+// The messages that have reached server `to`, leaving the rest on the wire.
+fn arrivals(inout w.{wire}: World, to: u64, now: u64) -> ChunkSeq[PaxosMsg] {
+    let mut here = ChunkSeq::new[PaxosMsg]();
+    let mut later = ChunkSeq::new[Envelope]();
+    loop {
+        match w.wire.pop() {
+            Option::Some(envelope) => {
+                if envelope.msg.to == to && envelope.at <= now {
+                    let Envelope { at: _, msg } = envelope;
+                    here.push(sink msg);
+                } else {
+                    later.push(sink envelope);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    w.wire = later;
+    here
+}
+
+// Hold what a server learned against what was learned before.
+fn check(
+    inout w.{bad_slot, chosen, next_value, violation}: World,
+    inout learned: ChunkSeq[u64],
+    in slots: Slice[PaxosSlot],
+    conflict: bool,
+) {
+    if conflict {
+        w.violation = true;
+    }
+    loop {
+        let at = match learned.pop() {
+            Option::Some(at) => at,
+            Option::None => break,
+        };
+        let held = match slots.try_get(at) {
+            Option::Some(slot) => slot.chosen,
+            Option::None => Option::None,
+        };
+        let value = match held {
+            Option::Some(value) => value,
+            Option::None => continue,
+        };
+        while w.chosen.len() <= at {
+            w.chosen.push(Option::None);
+        }
+        let first = w.chosen.try_get(at).unwrap_or(Option::None);
+        let agreed = match first {
+            Option::Some(before) => before == value,
+            Option::None => value == PAXOS_NOOP || value < w.next_value,
+        };
+        if !agreed {
+            w.violation = true;
+            w.bad_slot = at;
+        }
+        if first.is_none() {
+            let _ = w.chosen.try_set(at, Option::Some(value));
+        }
+    }
+}
+
+// One look of server `i` at its messages and clock.
+fn serve(
+    inout w.{
+        bad_slot,
+        chosen,
+        next_value,
+        nodes,
+        rng,
+        stats.campaigns,
+        stats.dropped,
+        stats.duplicated,
+        stats.partitioned,
+        stats.proposals,
+        stats.sent,
+        violation,
+        wire,
+    }: World,
+    in cfg: PaxosCfg,
+    i: u64,
+    now: u64,
+) {
+    let healed = now >= cfg.duration_ns;
+    let mut mail = arrivals(inout w, i, now);
+    let mut said = ChunkSeq::new[PaxosMsg]();
+    match w.nodes.try_get_mut(i) {
+        Option::Some(node) => {
+            if !node.up {
+                return;
+            }
+            let clock = local_ns(now, node.rate);
+            let mut heard = false;
+            loop {
+                match mail.pop() {
+                    Option::Some(msg) => {
+                        let led = paxos_receive(inout node.server, in msg, inout said);
+                        heard = heard || led;
+                    },
+                    Option::None => break,
+                }
+            }
+            if node.server.role == PaxosRole::PxLeader {
+                heard = true;
+                if clock >= node.beat_at {
+                    paxos_beat(in node.server, inout said);
+                    node.beat_at = clock +% cfg.heartbeat_ns;
+                }
+                if !healed && sm_chance(inout w.rng, cfg.propose_per_mille) {
+                    let value = w.next_value;
+                    if paxos_propose(inout node.server, value, cfg.max_slots, inout said) {
+                        w.next_value = value +% 1;
+                        w.stats.proposals = w.stats.proposals +% 1;
+                    }
+                }
+            } else if !heard && clock >= node.campaign_at {
+                paxos_campaign(inout node.server, inout said);
+                w.stats.campaigns = w.stats.campaigns +% 1;
+                heard = true;
+            }
+            if heard {
+                let wait = sm_range(inout w.rng, cfg.election_min_ns, cfg.election_max_ns);
+                node.campaign_at = clock +% wait;
+            }
+        },
+        Option::None => return,
+    }
+    // What it learned is checked before anything it said is acted on.
+    match w.nodes.try_get_mut(i) {
+        Option::Some(node) => check(
+            inout w,
+            inout node.server.learned,
+            in node.server.slots.as_slice(),
+            node.server.conflict,
+        ),
+        Option::None => {},
+    }
+    post(inout w, in w.nodes.as_slice(), in cfg, now, healed, inout said);
+}
+
+fn pick(inout w.{rng}: World, in cfg: PaxosCfg) -> u64 {
+    sm_range(inout w.rng, 0, cfg.servers -% 1)
+}
+
+fn set_up(inout w.{nodes, stats.crashes}: World, i: u64, up: bool) {
+    if let Option::Some(node) = w.nodes.try_get_mut(i) {
+        if node.up && !up {
+            w.stats.crashes = w.stats.crashes +% 1;
+            paxos_restart(inout node.server);
+        }
+        node.up = up;
+    }
+}
+
+// Cuts every link between two groups drawn at random.
+fn split(inout w.{nodes, rng}: World, in cfg: PaxosCfg) {
+    let mut far: u64 = 0;
+    for i in 0..cfg.servers {
+        if sm_chance(inout w.rng, EVEN_PER_MILLE) {
+            far = far | bit(i);
+        }
+    }
+    for i in 0..cfg.servers {
+        if let Option::Some(node) = w.nodes.try_get_mut(i) {
+            node.deaf = if (far & bit(i)) == 0 { far } else { ~far };
+        }
+    }
+}
+
+// One act of the chaos task.
+fn disturb(
+    inout w.{nodes, rng, stats.crashes, stats.one_way_cuts, stats.partitions}: World,
+    in cfg: PaxosCfg,
+) {
+    let act = sm_range(inout w.rng, 0, CHAOS_ACTIONS -% 1);
+    if act == CHAOS_CRASH && cfg.crashes {
+        let victim = pick(inout w, in cfg);
+        set_up(inout w, victim, false);
+    } else if act == CHAOS_RESTART && cfg.crashes {
+        let back = pick(inout w, in cfg);
+        set_up(inout w, back, true);
+    } else if act == CHAOS_PARTITION && cfg.partitions {
+        w.stats.partitions = w.stats.partitions +% 1;
+        split(inout w, in cfg);
+    } else if act == CHAOS_ONE_WAY && cfg.partitions {
+        let from = pick(inout w, in cfg);
+        let to = pick(inout w, in cfg);
+        if from != to {
+            if let Option::Some(node) = w.nodes.try_get_mut(to) {
+                node.deaf = node.deaf | bit(from);
+                w.stats.one_way_cuts = w.stats.one_way_cuts +% 1;
+            }
+        }
+    } else if act == CHAOS_HEAL {
+        heal(inout w, in cfg);
+    }
+}
+
+fn heal(inout w.{nodes, stats.crashes}: World, in cfg: PaxosCfg) {
+    for i in 0..cfg.servers {
+        set_up(inout w, i, true);
+        if let Option::Some(node) = w.nodes.try_get_mut(i) {
+            node.deaf = 0;
+        }
+    }
+}
+
+// Dispatches tasks until none is left, a violation, an error or `max_steps`.
+fn drive(
+    inout w.{
+        bad_slot,
+        chosen,
+        error,
+        journal.events,
+        k,
+        next_value,
+        nodes,
+        rng,
+        stats.campaigns,
+        stats.crashes,
+        stats.dropped,
+        stats.duplicated,
+        stats.one_way_cuts,
+        stats.partitioned,
+        stats.partitions,
+        stats.proposals,
+        stats.sent,
+        violation,
+        wire,
+    }: World,
+    in cfg: PaxosCfg,
+) {
+    let mut steps: u64 = 0;
+    while steps < cfg.max_steps && w.error.fault == RunFault::None && !w.violation {
+        steps = steps +% 1;
+        let next = kernel_next_task(inout w.k);
+        record(inout w.journal, in w.k);
+        if next.code != KERNEL_OK {
+            note(inout w, run_error(RunFault::Kernel, next.code, next.task));
+            break;
+        }
+        if next.task == 0 {
+            break;
+        }
+        let now = kernel_now_ns(in w.k);
+        // Tasks are numbered from 1: the servers, then chaos.
+        if next.task <= cfg.servers {
+            if now >= cfg.duration_ns +% cfg.settle_ns {
+                finish(inout w, next.task);
+            } else {
+                serve(inout w, in cfg, next.task -% 1, now);
+                sleep(inout w, next.task, cfg.tick_ns);
+            }
+        } else if now >= cfg.duration_ns {
+            heal(inout w, in cfg);
+            finish(inout w, next.task);
+        } else {
+            disturb(inout w, in cfg);
+            sleep(inout w, next.task, cfg.chaos_ns);
+        }
+    }
+}
+
+fn mix(hash: u64, word: u64) -> u64 {
+    (hash ^ word) *% FNV_PRIME
+}
+
+fn no_stats() -> PaxosStats {
+    PaxosStats {
+        sent: 0,
+        dropped: 0,
+        partitioned: 0,
+        duplicated: 0,
+        crashes: 0,
+        partitions: 0,
+        one_way_cuts: 0,
+        campaigns: 0,
+        proposals: 0,
+    }
+}
+
+fn failed(seed: u64, error: RunError) -> PaxosRunReport {
+    PaxosRunReport {
+        error,
+        seed,
+        journal: new_journal(seed),
+        digest: 0,
+        violation: false,
+        bad_slot: 0,
+        chosen: 0,
+        converged: false,
+        stats: no_stats(),
+        end_ns: 0,
+    }
+}
+
+fn conclude(sink world: World, seed: u64) -> PaxosRunReport {
+    let w = world;
+    if w.error.fault != RunFault::None {
+        return failed(seed, w.error);
+    }
+    if !w.violation && !kernel_is_complete(in w.k) {
+        return failed(seed, run_error(RunFault::StepBudget, 0, 0));
+    }
+    // A replay must have consumed the whole journal.
+    let unconsumed = kernel_unconsumed(in w.k);
+    if !w.violation && unconsumed != 0 {
+        return failed(seed, run_error(RunFault::Unconsumed, 0, unconsumed));
+    }
+    let mut digest = FNV_OFFSET;
+    let mut chosen: u64 = 0;
+    for at in 0..w.chosen.len() {
+        let value = match w.chosen.try_get(at) {
+            Option::Some(Option::Some(value)) => value,
+            _ => continue,
+        };
+        chosen = chosen +% 1;
+        digest = mix(mix(digest, at), value);
+    }
+    let mut converged = true;
+    for i in 0..w.nodes.len() {
+        match w.nodes.try_get(i) {
+            Option::Some(node) => {
+                digest = mix(mix(digest, node.server.promised), node.server.known);
+                converged = converged && node.server.known == w.chosen.len();
+            },
+            Option::None => {},
+        }
+    }
+    PaxosRunReport {
+        error: no_error(),
+        seed,
+        journal: copy_journal(in w.journal),
+        digest: mix(digest, w.stats.sent),
+        violation: w.violation,
+        bad_slot: w.bad_slot,
+        chosen,
+        converged,
+        stats: w.stats,
+        end_ns: kernel_now_ns(in w.k),
+    }
+}
+
+fn refused(in cfg: PaxosCfg) -> bool {
+    cfg.servers < SMALLEST_CLUSTER
+        || cfg.servers > PAXOS_MAX_SERVERS
+        || cfg.quorum > cfg.servers
+        || cfg.tick_ns == 0
+        || cfg.chaos_ns == 0
+        || cfg.election_min_ns > cfg.election_max_ns
+        || cfg.min_latency_ns > cfg.max_latency_ns
+        || cfg.max_skew_ppm >= TRUE_RATE
+}
+
+fn run(seed: u64, in cfg: PaxosCfg, replaying: bool, in replay: Journal) -> PaxosRunReport {
+    if refused(in cfg) {
+        return failed(seed, run_error(RunFault::Config, 0, 0));
+    }
+    if replaying && replay.version != JOURNAL_VERSION {
+        return failed(seed, run_error(RunFault::Version, 0, replay.version));
+    }
+    let mut w = World {
+        k: run_kernel(seed, replaying, in replay),
+        journal: run_journal(seed, replaying, in replay),
+        error: no_error(),
+        rng: seed ^ SEED_XOR,
+        nodes: ChunkSeq::new[Node](),
+        wire: ChunkSeq::new[Envelope](),
+        chosen: ChunkSeq::new[Option[u64]](),
+        next_value: PAXOS_NOOP +% 1,
+        violation: false,
+        bad_slot: 0,
+        stats: no_stats(),
+    };
+    let quorum = if cfg.quorum == 0 {
+        cfg.servers / 2 +% 1
+    } else {
+        cfg.quorum
+    };
+    for i in 0..cfg.servers {
+        let slowest = TRUE_RATE -% cfg.max_skew_ppm;
+        let rate = sm_range(inout w.rng, slowest, TRUE_RATE +% cfg.max_skew_ppm);
+        let first = sm_range(inout w.rng, cfg.election_min_ns, cfg.election_max_ns);
+        w.nodes.push(
+            Node {
+                server: paxos_new(i, cfg.servers, quorum),
+                up: true,
+                deaf: 0,
+                rate,
+                campaign_at: first,
+                beat_at: 0,
+            },
+        );
+    }
+    // Each server, then chaos: the ids `drive` dispatches on.
+    for _ in 0..cfg.servers +% 1 {
+        let r = kernel_spawn(inout w.k);
+        record(inout w.journal, in w.k);
+        note(inout w, kernel_error(r));
+    }
+    drive(inout w, in cfg);
+    conclude(sink w, seed)
+}
+
+// Runs one seeded cluster. The report's `error` says why a run has no result.
+pub fn run_paxos(seed: u64, in cfg: PaxosCfg) -> PaxosRunReport {
+    let none_recorded = new_journal(seed);
+    run(seed, in cfg, false, in none_recorded)
+}
+
+// Runs a cluster again along a recorded journal, checking every scheduling
+// event against it.
+pub fn replay_paxos(in cfg: PaxosCfg, in replay: Journal) -> PaxosRunReport {
+    run(replay.seed, in cfg, true, in replay)
+}

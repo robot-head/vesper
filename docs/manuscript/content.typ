@@ -11501,7 +11501,7 @@ Chorus types every protocol channel as a `Mode::Linear` `Session[P]` obligation 
 
 In Rust `ibverbs` wrappers, registering a memory region (`ibv_reg_mr`) and posting one-sided `IBV_WR_RDMA_WRITE` work requests requires `unsafe` or heap `Arc` guards because mutating or dropping host buffers before the RNIC posts a Completion Queue Entry (`ibv_wc`) causes DMA corruption or PCIe faults. Chorus allocates registered regions in Hardware Domain 1 (`DmaSlab` 2 MiB hugepages, #link(<ch-12-3>)[Section 13.3]) and returns a `Mode::Linear` `InFlightRdmaOp[B]` token on Queue Pair submission so host memory stays live and unaliased until *Vesper Pulse* harvests the RNIC completion.
 
-Because `ChorusNet` and `RdmaQp` are ordinary lexical effects (`eff [...]`), `vesper test --sim` (#link(<ch-14-6>)[Section 15.6]) runs unmodified 5-node and 7-node Raft/Paxos clusters in a single OS thread, replaying asymmetric network partitions, reordered RPC frames, stale-leader clock drift, and silent RNIC responder timeouts from one 64-bit PRNG seed.
+Because `ChorusNet` and `RdmaQp` are ordinary lexical effects (`eff [...]`), `vesper test --sim` (#link(<ch-14-6>)[Section 15.6]) runs unmodified 5-node and 7-node Raft/Paxos clusters in a single OS thread, replaying asymmetric network partitions, reordered RPC frames, stale-leader clock drift, and silent RNIC responder timeouts from one 64-bit PRNG seed. `@vesper/chorus-sim` runs such clusters on the SimPulse scheduler: `run_cluster` for Raft and `run_paxos` for Multi-Paxos.
 
 Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) translates projected Chorus roles into `EffM` state machines and checks *Election Safety* (at most one leader per term) and *Log-Matching* via quorum-intersection arithmetic (`omega`).
 
@@ -11682,7 +11682,7 @@ theorem election_safety (bs : Ballots) (c₁ c₂ : Nat)
 
 === 37.5 Self-Hosted Endpoint Projection and Mergeability Verifier (`@vesper/chorus`)
 <ch-34-5>
-`@vesper/chorus` (`packages/vesper-chorus`) is a pure Vesper package implementing the `@choreography` front end, Endpoint Projection (EPP) into role-local `Session[P]` state machines, knowledge-of-choice branch mergeability verification (`Offer`-tree structural merging for uninvolved third roles), binary session duality checking (`raft_replicate_slot_session_dual`), Raft log/election engines, and deterministic `SimNet` fault injection.
+`@vesper/chorus` (`packages/vesper-chorus`) is a pure Vesper package implementing the `@choreography` front end, Endpoint Projection (EPP) into role-local `Session[P]` state machines, knowledge-of-choice branch mergeability verification (`Offer`-tree structural merging for uninvolved third roles), binary session duality checking (`raft_replicate_slot_session_dual`), Raft log/election engines, a Multi-Paxos server (module `paxos`), and deterministic `SimNet` fault injection. A Multi-Paxos server turns messages and timeouts into messages; `run_paxos` in `@vesper/chorus-sim` runs a seeded cluster of them under lost, repeated and reordered messages, two-way and one-way partitions, skewed clocks and crashes, reports a slot for which two servers learn different values, and replays a run from its journal.
 
 
 == 38. Vesper Quarry: Hermetic SQL, Buffer Pools, and AoSoA Execution
