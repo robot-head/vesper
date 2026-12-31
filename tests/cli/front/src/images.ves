@@ -30,33 +30,106 @@ const RECURSION: Str = "fn count(n: u64) -> u64 { if n == 0 { 0 } else { count(w
 const DEEP: Str = "fn main() -> u64 {\n    let a = [3u64; 4000];\n    let mut total: u64 = 0;\n    for i in 0..4000 {\n        total = wrapping_add(total, a[i]);\n    }\n    total\n}\n";
 const PARAMETERS: Str = "fn main(count: u64) -> u64 { count }\n";
 
+// A package that reaches a device's registers through a `.vsys` mapping, and
+// one whose module links a library.
+const PACKAGE_MANIFEST: Str = "[package]\nname = \"@vesper-test/image-registers\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Ffi[registers]\"]\n\n[vsys.registers]\npath = \"sys/registers.vsys\"\n";
+const MAPPING_MODULE: Str = "sys module registers;\n\naffine extern mapping Registers (invalid = 0);\n";
+const MAPPING_PROGRAM: Str = "use self::sys::registers::Registers;\n\nfn send(value: u32) -> u64 eff [Ffi[registers], Fail[RuntimeError]] {\n    let mut registers = match Registers::from_raw(268435456, 4096) {\n        Option::Some(found) => found,\n        Option::None => return 1,\n    };\n    registers.write_volatile_u32(0, value);\n    widen_u64(registers.read_volatile_u32(24))\n}\n\nfn main() -> u64 eff [Ffi[registers]] {\n    handle Fail[RuntimeError] in {\n        send(79)\n    } with {\n        return v => v,\n        raise(_error) => 2,\n    }\n}\n";
+const LIBRARY_MODULE: Str = "sys module registers;\n\nlink system \"c\";\n\nfn getpid() -> c_int;\n";
+const LIBRARY_PROGRAM: Str = "use self::sys::registers::getpid;\n\nfn main() -> u64 eff [Ffi[registers]] {\n    let _id = getpid();\n    0\n}\n";
+
 fn under(in directory: Str, in relative: Str) -> String {
     join3(in directory, in "/", in relative)
 }
 
-// Whether `vesper build` of `source_text` with `flags` writes an image is
-// `builds`, and `needle` is in what it prints.
+// Whether the build writes an image is `builds`, and `needle` is in what it
+// prints.
+fn image_case(
+    inout context: Context,
+    in directory: Str,
+    in name: Str,
+    in source_text: Str,
+    in target: Str,
+    builds: bool,
+    in needle: Str,
+) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
+    let stem = join3(in name, in "-", in target);
+    let source = under(in directory, in join(in stem.as_str(), in SOURCE_SUFFIX).as_str());
+    let image = under(in directory, in join(in stem.as_str(), in IMAGE_SUFFIX).as_str());
+    write(in source.as_str(), in source_text.as_bytes());
+    build_case(
+        inout context,
+        in directory,
+        in stem.as_str(),
+        in source.as_str(),
+        in image.as_str(),
+        in target_flags(in target),
+        builds,
+        in needle,
+    );
+}
+
+// The flags that name `target`.
+fn target_flags(in target: Str) -> ChunkSeq[String] {
+    let mut flags = ChunkSeq::new[String]();
+    flags.push(owned(in "--target"));
+    flags.push(owned(in target));
+    flags
+}
+
+// `image_case` for a package of `program` and the module `module_text` as
+// `sys::registers`.
+fn package_case(
+    inout context: Context,
+    in directory: Str,
+    in name: Str,
+    in module_text: Str,
+    in program: Str,
+    in target: Str,
+    builds: bool,
+    in needle: Str,
+) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
+    let stem = join3(in name, in "-", in target);
+    let root = under(in directory, in stem.as_str());
+    create_dir_all(in under(in root.as_str(), in "src").as_str());
+    create_dir_all(in under(in root.as_str(), in "sys").as_str());
+    write(in under(in root.as_str(), in "Loom.toml").as_str(), in PACKAGE_MANIFEST.as_bytes());
+    write(in under(in root.as_str(), in "sys/registers.vsys").as_str(), in module_text.as_bytes());
+    write(in under(in root.as_str(), in "src/main.ves").as_str(), in program.as_bytes());
+    let image = under(in directory, in join(in stem.as_str(), in IMAGE_SUFFIX).as_str());
+    build_case(
+        inout context,
+        in directory,
+        in stem.as_str(),
+        in root.as_str(),
+        in image.as_str(),
+        in target_flags(in target),
+        builds,
+        in needle,
+    );
+}
+
+// Whether `vesper build` of `source` with `flags` writes `image` is `builds`,
+// and `needle` is in what it prints.
 fn build_case(
     inout context: Context,
     in directory: Str,
     in stem: Str,
-    in source_text: Str,
+    in source: Str,
+    in image: Str,
     in flags: ChunkSeq[String],
     builds: bool,
     in needle: Str,
 ) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
-    let source = under(in directory, in join(in stem, in SOURCE_SUFFIX).as_str());
-    let image = under(in directory, in join(in stem, in IMAGE_SUFFIX).as_str());
-    write(in source.as_str(), in source_text.as_bytes());
-    remove_if_there(in image.as_str());
+    remove_if_there(in image);
     let mut args = ChunkSeq::new[String]();
     args.push(owned(in "build"));
-    args.push(owned(in source.as_str()));
+    args.push(owned(in source));
     for flag in flags {
         args.push(owned(in flag.as_str()));
     }
     args.push(owned(in "-o"));
-    args.push(owned(in image.as_str()));
+    args.push(owned(in image));
     match spawn(
         in context.vesper.as_str(),
         in directory,
@@ -67,7 +140,7 @@ fn build_case(
         Option::Some(answer) => {
             let found = contains(in answer.stdout.as_slice(), in needle.as_bytes())
                 || contains(in answer.stderr.as_slice(), in needle.as_bytes());
-            let written = match file_bytes(in image.as_str()) {
+            let written = match file_bytes(in image) {
                 Option::Some(bytes) => contains(in bytes.as_slice(), in ELF_MAGIC.as_bytes()),
                 Option::None => false,
             };
@@ -80,30 +153,29 @@ fn build_case(
         },
         Option::None => problem(
             inout context,
-            in join(in "cannot run `vesper build` on ", in source.as_str()).as_str(),
+            in join(in "cannot run `vesper build` on ", in source).as_str(),
         ),
     }
 }
 
-// `build_case` of an image for `target`.
-fn image_case(
+// `build_case` of the scalar program with `flags`.
+fn unikernel_case(
     inout context: Context,
     in directory: Str,
-    in name: Str,
-    in source_text: Str,
-    in target: Str,
+    in stem: Str,
+    in flags: ChunkSeq[String],
     builds: bool,
     in needle: Str,
 ) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
-    let stem = join3(in name, in "-", in target);
-    let mut flags = ChunkSeq::new[String]();
-    flags.push(owned(in "--target"));
-    flags.push(owned(in target));
+    let source = under(in directory, in join(in stem, in SOURCE_SUFFIX).as_str());
+    let image = under(in directory, in join(in stem, in IMAGE_SUFFIX).as_str());
+    write(in source.as_str(), in SCALARS.as_bytes());
     build_case(
         inout context,
         in directory,
-        in stem.as_str(),
-        in source_text,
+        in stem,
+        in source.as_str(),
+        in image.as_str(),
         in flags,
         builds,
         in needle,
@@ -116,29 +188,16 @@ fn check_unikernel(inout context: Context, in directory: Str)
     eff [Env, Fs, Stdio, Process, Fail[IoError]] {
     let mut plain = ChunkSeq::new[String]();
     plain.push(owned(in "--unikernel"));
-    build_case(inout context, in directory, in "unikernel", in SCALARS, in plain, true, in X86_64);
-    let mut arm = ChunkSeq::new[String]();
+    unikernel_case(inout context, in directory, in "unikernel", in plain, true, in X86_64);
+    let mut arm = target_flags(in AARCH64);
     arm.push(owned(in "--unikernel"));
-    arm.push(owned(in "--target"));
-    arm.push(owned(in AARCH64));
-    build_case(
-        inout context,
-        in directory,
-        in "unikernel-arm",
-        in SCALARS,
-        in arm,
-        true,
-        in AARCH64,
-    );
-    let mut other = ChunkSeq::new[String]();
+    unikernel_case(inout context, in directory, in "unikernel-arm", in arm, true, in AARCH64);
+    let mut other = target_flags(in RISCV);
     other.push(owned(in "--unikernel"));
-    other.push(owned(in "--target"));
-    other.push(owned(in RISCV));
-    build_case(
+    unikernel_case(
         inout context,
         in directory,
         in "unikernel-riscv",
-        in SCALARS,
         in other,
         false,
         in "--unikernel builds",
@@ -150,6 +209,26 @@ fn check_common(inout context: Context, in directory: Str, in target: Str)
     eff [Env, Fs, Stdio, Process, Fail[IoError]] {
     image_case(inout context, in directory, in "scalars", in SCALARS, in target, true, in BUILT);
     image_case(inout context, in directory, in "strings", in STRINGS, in target, true, in BUILT);
+    package_case(
+        inout context,
+        in directory,
+        in "registers",
+        in MAPPING_MODULE,
+        in MAPPING_PROGRAM,
+        in target,
+        true,
+        in BUILT,
+    );
+    package_case(
+        inout context,
+        in directory,
+        in "library",
+        in LIBRARY_MODULE,
+        in LIBRARY_PROGRAM,
+        in target,
+        false,
+        in "links no library",
+    );
     image_case(
         inout context,
         in directory,
