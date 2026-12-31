@@ -42,6 +42,7 @@ use self::exprs::{
     expr_expected,
     handler_label,
     handler_observing,
+    handler_state,
     hint_of,
     holds_wide,
     inc32w,
@@ -84,11 +85,10 @@ const PATH_COLON: u8 = 58;
 const P_WILD: u8 = 0;
 const P_BIND: u8 = 1;
 const P_TUPLE: u8 = 5;
-// A stateful handler's return clause binds the result and the state.
-const RETURN_PARTS: u64 = 2;
-// How far the state's pattern sits from the end of an operation clause's
-// patterns, whose last is the continuation.
-const STATE_FROM_END: u64 = 2;
+// `return (value, state)`.
+const RETURN_STATE_PARTS: u64 = 2;
+// The state and the continuation, which end a clause's patterns.
+const CLAUSE_STATE_PARTS: u64 = 2;
 // Argument passing.
 const P_SINK: u8 = 2;
 const P_IN: u8 = 0;
@@ -446,6 +446,49 @@ fn drop_observed_cap(inout ck.{handler_observed, handler_obs}: Ck, cap_label: u3
     }
 }
 
+// The pattern each clause of the handler `ex` gives its state, the return
+// clause's first. That is the second half of `return (value, state)`, or the
+// whole pattern where the clause names the pair.
+fn clause_state_patterns(in ck: Ck, ex: Ex, inout r#out: ChunkSeq[u32]) {
+    let ret = clause_at(in ck, w(ex.a));
+    if ret.pat_count != 0 {
+        let whole = u32_at(in ck.clause_pats, w(ret.pat_start));
+        let row = ck.pats.pat(whole);
+        if row.kind == P_TUPLE && w(row.kid_count) == RETURN_STATE_PARTS {
+            r#out.push(ck.pats.kid(inc(w(row.kid_start))));
+        }
+    }
+    for c in 1..w(ex.n) {
+        let clause = clause_at(in ck, add(w(ex.a), c));
+        // The state comes before the continuation, the last pattern.
+        if w(clause.pat_count) >= CLAUSE_STATE_PARTS {
+            let at = add(w(clause.pat_start), w(clause.pat_count) -% CLAUSE_STATE_PARTS);
+            r#out.push(u32_at(in ck.clause_pats, at));
+        }
+    }
+}
+
+// The state pattern whose uses a clause's continuation, its pattern `last`,
+// adds to: the clause's own, or another clause's where it names none.
+fn clause_state_pattern(
+    in ck: Ck,
+    pat_start: u32,
+    last: u64,
+    in state_pats: ChunkSeq[u32],
+) -> u32 {
+    let own = u32_at(in ck.clause_pats, add(w(pat_start), last -% 1));
+    if ck.pats.pat(own).kind != P_WILD {
+        return own;
+    }
+    for i in 0..state_pats.len() {
+        let pat = u32_at(in state_pats, i);
+        if ck.pats.pat(pat).kind != P_WILD {
+            return pat;
+        }
+    }
+    own
+}
+
 fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -509,18 +552,16 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     for i in 0..w(ex.m) {
         note(inout ck, u32_at(in ck.targs, add(w(ex.b), i)));
     }
-    // A state that starts as a literal takes the integer kind its uses in the
-    // clauses have.
+    // A state that starts as a literal has the one integer kind its uses in
+    // the clauses give it.
     let literal_state = ex.z != NONE32 && ck.ex(ex.z).kind == E_INT;
-    let used = if literal_state {
-        state_hint(in ck, ex)
-    } else {
-        NONE32
-    };
+    // Each clause's state pattern, the return clause's first.
+    let mut state_pats = ChunkSeq::new[u32]();
     let state_ty = if ex.z == NONE32 {
         ck.ctx.types.unit
-    } else if used != NONE32 {
-        expr_expected(inout ck, ex.z, used)
+    } else if literal_state {
+        clause_state_patterns(in ck, ex, inout state_pats);
+        handler_state(inout ck, ex.z, in state_pats)
     } else {
         expr(inout ck, ex.z)
     };
@@ -622,7 +663,13 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     bind_mode(inout ck, ret_pat, return_ty, P_SINK);
     if literal_state {
-        open_literal_bindings(inout ck, ret_pat, return_ty);
+        // `handler_state` opened the state's binding. The value beside it may
+        // be a literal too.
+        let row = ck.pats.pat(ret_pat);
+        if row.kind == P_TUPLE && w(row.kid_count) == RETURN_STATE_PARTS {
+            let value = ck.pats.kid(w(row.kid_start));
+            open_literal_bindings(inout ck, value, body_ty);
+        }
     } else if passed != NONE32 && ck.ctx.types.kind(body_ty) == TyKind::Lit {
         ck.handler_literal = true;
         open_literal_bindings(inout ck, ret_pat, return_ty);
@@ -806,16 +853,12 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 if pass == P_IN {
                     note_clause_loans(inout ck, first);
                 }
-                // The state comes just before the continuation.
-                if literal_state && i +% STATE_FROM_END == ts.len() {
-                    open_literal_bindings(inout ck, pat, ty);
-                }
-                // What the continuation is handed as the state is a use of
-                // the state's binding.
-                if literal_state && i +% 1 == ts.len() && i != 0 {
-                    let state = u32_at(in ck.clause_pats, add(w(clause.pat_start), i -% 1));
-                    resumes_open_state(inout ck, ck.patx(pat).start, state);
-                }
+            }
+            // What the continuation is handed as the state is a use of
+            // the state's binding.
+            if literal_state && i +% 1 == ts.len() && i != 0 {
+                let state = clause_state_pattern(in ck, clause.pat_start, i, in state_pats);
+                resumes_open_state(inout ck, ck.patx(pat).start, state);
             }
         }
         // A literal result takes the integer kind of the first clause that has
@@ -911,33 +954,6 @@ fn passed_on(in ck: Ck, ex: Ex) -> u32 {
     } else {
         NONE32
     }
-}
-
-// The kind a probe run found for a clause's state binding: the `c` of the
-// return clause's `(v, c)`, or the pattern before an operation clause's
-// continuation.
-fn state_hint(in ck: Ck, ex: Ex) -> u32 {
-    for c in 0..w(ex.n) {
-        let clause = clause_at(in ck, add(w(ex.a), c));
-        let count = w(clause.pat_count);
-        let pat = if c != 0 {
-            if count < STATE_FROM_END {
-                continue;
-            }
-            u32_at(in ck.clause_pats, add(w(clause.pat_start), count -% STATE_FROM_END))
-        } else {
-            let tuple = ck.pats.pat(u32_at(in ck.clause_pats, w(clause.pat_start)));
-            if tuple.kind != P_TUPLE || w(tuple.kid_count) != RETURN_PARTS {
-                continue;
-            }
-            ck.pats.kid(add(w(tuple.kid_start), 1))
-        };
-        let kind = hint_of(in ck, pat);
-        if kind != NONE32 {
-            return kind;
-        }
-    }
-    NONE32
 }
 
 // Whether a clause of type `actual` settles the integer type that `open`, a

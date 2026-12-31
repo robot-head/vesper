@@ -457,6 +457,10 @@ copy struct LitUse {
 // How far the state's pattern sits from the end of an operation clause's
 // patterns, whose last is the continuation.
 const STATE_FROM_END: u64 = 2;
+// A continuation call that resumes with a new state, `resume(value, state)`, has
+// this many arguments, the new state at this position.
+const RESUME_WITH_STATE: u64 = 2;
+const RESUME_STATE_ARGUMENT: u64 = 1;
 // How many probe runs may refine the hints (`PROBE_ROUNDS`).
 const LITERAL_PROBE_ROUNDS: u64 = 4;
 // The literal-typing rows reserved before the functions are checked.
@@ -7791,9 +7795,13 @@ fn returns_body(in tc: Tc, in a: Ast, h: Hd) -> bool {
 
 // Gives the clauses of the handler `h` the integer kind `settled` that one of
 // them has. The others are literals, typed `open` so far, or typed values that
-// must agree. `bound`: the return clause passes on a binding, which takes the
-// kind in the next run.
-fn settle_clauses(inout tc: Tc, in a: Ast, h: Hd, open: u32, settled: u32, bound: bool) {
+// must agree. `returned`: the binding the return clause passes on, or NONE64.
+// It takes the kind in the next run.
+fn settle_clauses(inout tc: Tc, in a: Ast, h: Hd, open: u32, settled: u32, returned: u64) {
+    let bound = returned != NONE64;
+    if tc.lit_probe && bound {
+        note_lit_use(inout tc, returned, settled);
+    }
     for index in 0..(h.op_count +% 1) {
         let Option::Some(clause) = a.cls.try_get(h.return_clause +% index) else {
             continue;
@@ -7803,6 +7811,37 @@ fn settle_clauses(inout tc: Tc, in a: Ast, h: Hd, open: u32, settled: u32, bound
         let actual = span_ty(in tc, body.s0, body.s1);
         if actual != NONE32 && (actual != open || index == 0 && bound) {
             note_int_mismatch(inout tc, settled, actual, body);
+        }
+    }
+}
+
+// In a probe run, a clause that resumes with a new state uses the state at the
+// new state's kind, whether or not the clause names the state: each call
+// `resume(value, state)` inside `body`, where `resume` is the clause's
+// continuation pattern.
+fn note_resumed_state(inout tc: Tc, in a: Ast, resume: u64, body: u64, state: u64) {
+    let continuation = a.pt(resume);
+    if continuation.kind != Pat::Bind {
+        return;
+    }
+    let clause = a.ex(body);
+    for i in 0..a.exs.len() {
+        let e = a.ex(i);
+        if e.kind != X_CALL || e.n != RESUME_WITH_STATE || e.s0 < clause.s0 || e.s1 > clause.s1 {
+            continue;
+        }
+        let callee = a.ex(e.a);
+        if callee.kind != X_NAME || callee.a != continuation.a {
+            continue;
+        }
+        let argument = call_arg_expr(in a, e, RESUME_STATE_ARGUMENT);
+        if is_int_lit_expr(in tc, in a, argument) {
+            continue;
+        }
+        let value = a.ex(argument);
+        let ty = span_ty(in tc, value.s0, value.s1);
+        if ty != NONE32 {
+            note_lit_use(inout tc, state, ty);
         }
     }
 }
@@ -10030,6 +10069,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 rt
                             };
                             let ot = check_owned_expr(inout tc, in a, oc.body, clause_expected);
+                            if literal_state && tc.lit_probe && oc.pattern_count != 0 {
+                                let last = oc.pattern_count -% 1;
+                                note_resumed_state(
+                                    inout tc,
+                                    in a,
+                                    u64_at(in a.xs, oc.pattern_start +% last),
+                                    oc.body,
+                                    h.state_pattern,
+                                );
+                            }
                             pop_scope(inout tc);
                             if open_output && ot != rt && is_int_ty(in tc, ot) {
                                 if settled == NONE32 && !is_int_lit_expr(in tc, in a, oc.body) {
@@ -10053,7 +10102,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     }
                 }
                 if settled != NONE32 {
-                    settle_clauses(inout tc, in a, h, rt, settled, returned != NONE64);
+                    settle_clauses(inout tc, in a, h, rt, settled, returned);
                     rt = settled;
                 }
                 // A handler may construct complementary variants in its
