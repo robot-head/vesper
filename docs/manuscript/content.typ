@@ -4266,6 +4266,8 @@ The expression `cmd"producer" | cmd"consumer"` consumes two commands to form a l
 
 A script can derive a parser from a structure. A field named `out_path` gives `--out-path` and, when its initial is unique, `-o`. The letter `h` is reserved for help. Boolean fields are switches, `Option` permits omission, and integer conversion checks the type's range and any declared inclusive bounds. Positional values fill available non-switch fields. `--` ends option recognition. Use `String` for a UTF-8 argument and `OsStr` for a native byte value.
 
+Like `cmd`, `@cli` works only in a script that `vesper` runs. A package cannot use it, and `vesper check` and `vesper build` report `E0002`.
+
 Save the following as `stamp.ves` and run it inside a Git checkout with a commit. The unfenced script uses the native libraries of #link(<ch-10-7>)[Section 11.7].
 
 #block(breakable: false)[
