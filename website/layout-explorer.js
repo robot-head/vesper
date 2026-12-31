@@ -311,6 +311,47 @@ export function renderStructByteBar(layout) {
   return wrap;
 }
 
+// The bytes each primitive element takes in a `ChunkSeq` buffer.
+const SEQ_ELEMENT_WIDTHS = [
+  { types: 'u8 \u00b7 i8 \u00b7 bool', bytes: 1 },
+  { types: 'u16 \u00b7 i16', bytes: 2 },
+  { types: 'u32 \u00b7 i32 \u00b7 f32', bytes: 4 },
+  { types: 'u64 \u00b7 i64 \u00b7 f64', bytes: WORD_BYTES },
+];
+// Elements at least this wide have room for their index.
+const INDEXED_ELEMENT_BYTES = 4;
+
+// One cache line of a `ChunkSeq` for each element width.
+function renderSeqPacking() {
+  const card = el("div", "dbg-card");
+  const head = el("div", "dbg-card-head");
+  head.append(
+    el("code", "dbg-fn-name", "ChunkSeq element packing"),
+    el("span", "dbg-meta-right", `one ${CACHE_LINE_BYTES} B cache line per row`),
+  );
+  card.append(head);
+
+  for (const { types, bytes } of SEQ_ELEMENT_WIDTHS) {
+    const count = CACHE_LINE_BYTES / bytes;
+    const row = el("div", "le-pack-row");
+    const label = el("div", "le-pack-label");
+    label.append(el("code", "dbg-field-name", types), meta(`${bytes} B each \u00b7 ${count} per line`));
+    const line = el("div", "le-pack-line");
+    line.style.setProperty("--cache-line-bytes", CACHE_LINE_BYTES);
+    line.setAttribute("role", "img");
+    line.setAttribute("aria-label", `${count} elements of ${bytes} B fill a ${CACHE_LINE_BYTES} B cache line`);
+    for (let i = 0; i < count; i++) {
+      const cell = el("span", `le-pack-elem ${i % 2 === 0 ? "tone-even" : "tone-odd"}`, bytes >= INDEXED_ELEMENT_BYTES ? i : "");
+      cell.style.gridColumn = `span ${bytes}`;
+      cell.title = `element ${i} @ +${i * bytes} B (${bytes} B)`;
+      line.append(cell);
+    }
+    row.append(label, line);
+    card.append(row);
+  }
+  return card;
+}
+
 export function renderInlineLayoutsPane({ trace, source = "" }) {
   const d = trace?.declarations || { structs: [], enums: [], quotients: [], functions: [], effects: [], sugars: [], verifyNotes: [] };
   const body = el("div", "dbg-body");
@@ -398,7 +439,7 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
   }
 
   if (!left.querySelector(".dbg-card")) {
-    left.append(el("div", "dbg-card dbg-empty", "Primitive and standard-library layouts (ChunkSeq packs u8/i8/bool at 1 B, u16/i16 at 2 B, u32/i32/f32 at 4 B)"));
+    left.append(renderSeqPacking());
   }
 
   const right = el("div", "dbg-col");
