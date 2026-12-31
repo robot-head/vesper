@@ -1,0 +1,615 @@
+// The heap of a bare-metal image and the C library routines that compiled
+// code calls: `malloc`, `free`, `calloc`, `realloc`, `memcpy`, `memmove`,
+// `memset`, `write` and `exit`.
+//
+// The heap runs from the end of the image to the end of RAM. A block is a
+// header holding the logarithm of its capacity, then a capacity that is a
+// power of two. A freed block goes on the free list of its capacity and is
+// used again for a request of that size. Nothing splits or joins blocks.
+// Interrupts are off and one processor runs, so nothing here locks.
+//
+// The image runs with the MMU off on AArch64, where an unaligned access
+// faults, so the copies move words only between aligned addresses.
+
+use @vesper/cranelift-native::api::{
+    Block,
+    Builder,
+    DataId,
+    FuncId,
+    Module,
+    SigId,
+    Value,
+    append_block_param,
+    block_param,
+    builder_new,
+    cc_eq,
+    cc_uge,
+    cc_ugt,
+    cc_ule,
+    cc_ult,
+    create_block,
+    data_align,
+    data_new,
+    data_zeroinit,
+    declare_data,
+    declare_function,
+    define_data,
+    import_function,
+    ins_band_imm,
+    ins_bor,
+    ins_brif0,
+    ins_call1,
+    ins_iadd,
+    ins_iadd_imm,
+    ins_icmp,
+    ins_icmp_imm,
+    ins_iconst,
+    ins_imul,
+    ins_imul_imm,
+    ins_ishl,
+    ins_ishl_imm,
+    ins_istore8,
+    ins_isub,
+    ins_jump,
+    ins_load,
+    ins_return,
+    ins_return1,
+    ins_store,
+    ins_uload8,
+    linkage_export,
+    linkage_import,
+    linkage_local,
+    mem_trusted,
+    switch_to_block,
+    ty_i64,
+    vals1,
+    vals2,
+    vals3,
+};
+use self::{call, data_address, finish_runtime_function, sig, start};
+
+// The smallest block's capacity, `1 << HEAP_MIN_LOG`, which also aligns
+// every block.
+const HEAP_MIN_LOG: i64 = 4;
+const HEAP_ALIGN: i64 = 16;
+// `calloc` refuses a count or a size from here up.
+const FACTOR_LIMIT: i64 = 4294967296;
+// A request above this fails before the capacity can overflow.
+const HEAP_LARGEST: i64 = 1099511627776;
+// The bytes of a block's header.
+const HEAP_HEADER_BYTES: i64 = 16;
+// The header's capacity logarithm, from the address past the header.
+const BLOCK_LOG_AT: i32 = -16;
+// The heap's state: the next unused address, then one free list head for
+// each capacity logarithm.
+const HEAP_LISTS_AT: i64 = 8;
+const HEAP_STATE_BYTES: u64 = 520;
+const WORD_BYTES: i64 = 8;
+const BYTE_MASK: i64 = 255;
+// A byte times this fills a word with it.
+const EVERY_BYTE: i64 = 72340172838076673;
+// The low 32 bits, which hold a C `int`.
+const INT_MASK: i64 = 4294967295;
+const STDOUT: i64 = 1;
+const STDERR: i64 = 2;
+
+// The functions `build_heap` defines.
+pub const HEAP_FUNCTIONS: u64 = 9;
+
+copy struct HeapIds {
+    memcpy: FuncId,
+    memmove: FuncId,
+    memset: FuncId,
+    malloc: FuncId,
+    free: FuncId,
+    calloc: FuncId,
+    realloc: FuncId,
+    write: FuncId,
+    exit: FuncId,
+    state: DataId,
+    image_end: DataId,
+    one_one: SigId,
+    two_one: SigId,
+    three_one: SigId,
+    one_none: SigId,
+}
+
+fn export(inout module: Module, in name: Str, signature: SigId) -> FuncId {
+    declare_function(inout module, in name.as_bytes(), linkage_export(), signature)
+}
+
+fn declare_heap(inout module: Module) -> HeapIds {
+    let one_one = sig(inout module, 1, 1);
+    let two_one = sig(inout module, 2, 1);
+    let three_one = sig(inout module, 3, 1);
+    let one_none = sig(inout module, 1, 0);
+    HeapIds {
+        memcpy: export(inout module, in "memcpy", three_one),
+        memmove: export(inout module, in "memmove", three_one),
+        memset: export(inout module, in "memset", three_one),
+        malloc: export(inout module, in "malloc", one_one),
+        free: export(inout module, in "free", one_none),
+        calloc: export(inout module, in "calloc", two_one),
+        realloc: export(inout module, in "realloc", two_one),
+        write: export(inout module, in "write", three_one),
+        exit: export(inout module, in "exit", one_none),
+        state: declare_data(inout module, in "vesper_rt_heap".as_bytes(), linkage_local(), true),
+        image_end: declare_data(inout module, in "__image_end".as_bytes(), linkage_import(), false),
+        one_one,
+        two_one,
+        three_one,
+        one_none,
+    }
+}
+
+fn constant(inout builder.{raw}: Builder, value: i64) -> Value {
+    ins_iconst(inout builder, ty_i64(), value)
+}
+
+fn load(inout builder.{raw}: Builder, address: Value, offset: i32) -> Value {
+    ins_load(inout builder, ty_i64(), mem_trusted(), address, offset)
+}
+
+fn store(inout builder.{raw}: Builder, value: Value, address: Value) {
+    ins_store(inout builder, mem_trusted(), value, address, 0);
+}
+
+fn jump(inout builder.{raw}: Builder, to: Block, value: Value) {
+    let args = vals1(value);
+    ins_jump(inout builder, to, in args.as_slice());
+}
+
+fn call1(
+    inout builder.{raw}: Builder,
+    in module: Module,
+    id: FuncId,
+    in args: Slice[u32],
+) -> Value {
+    let func_ref = import_function(inout builder, in module, id);
+    ins_call1(inout builder, func_ref, in args)
+}
+
+// `if condition { return value }`, leaving the builder after it.
+fn return_if(inout builder.{raw}: Builder, condition: Value, value: Value) {
+    let leave = create_block(inout builder);
+    let rest = create_block(inout builder);
+    ins_brif0(inout builder, condition, leave, rest);
+    switch_to_block(inout builder, leave);
+    ins_return1(inout builder, value);
+    switch_to_block(inout builder, rest);
+}
+
+// The blocks of a forward loop over `0..len`, a word at a time while eight
+// bytes remain and the addresses allow it, then a byte at a time.
+copy struct Forward {
+    words: Block,
+    word: Block,
+    bytes: Block,
+    byte: Block,
+    done: Block,
+    word_at: Value,
+    byte_at: Value,
+}
+
+// Enters the loop: `misaligned` is nonzero when no words can be moved.
+// Leaves the builder in the word body.
+fn forward(inout builder.{raw}: Builder, misaligned: Value, len: Value) -> Forward {
+    let words = create_block(inout builder);
+    let word = create_block(inout builder);
+    let bytes = create_block(inout builder);
+    let byte = create_block(inout builder);
+    let done = create_block(inout builder);
+    let aligned = create_block(inout builder);
+    let unaligned = create_block(inout builder);
+    let word_at = append_block_param(inout builder, words, ty_i64());
+    let byte_at = append_block_param(inout builder, bytes, ty_i64());
+    ins_brif0(inout builder, misaligned, unaligned, aligned);
+    switch_to_block(inout builder, unaligned);
+    let zero = constant(inout builder, 0);
+    jump(inout builder, bytes, zero);
+    switch_to_block(inout builder, aligned);
+    let start_at = constant(inout builder, 0);
+    jump(inout builder, words, start_at);
+    switch_to_block(inout builder, words);
+    let left = ins_isub(inout builder, len, word_at);
+    let whole = ins_icmp_imm(inout builder, cc_uge(), left, WORD_BYTES);
+    let tail = create_block(inout builder);
+    ins_brif0(inout builder, whole, word, tail);
+    switch_to_block(inout builder, tail);
+    jump(inout builder, bytes, word_at);
+    switch_to_block(inout builder, bytes);
+    let more = ins_icmp(inout builder, cc_ult(), byte_at, len);
+    ins_brif0(inout builder, more, byte, done);
+    switch_to_block(inout builder, word);
+    Forward { words, word, bytes, byte, done, word_at, byte_at }
+}
+
+fn build_memcpy(inout module: Module, ids: HeapIds, inout traps: ChunkSeq[u8]) -> bool {
+    let mut builder = match builder_new(in module, ids.three_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.memcpy);
+    let to = block_param(inout builder, entry, 0);
+    let from = block_param(inout builder, entry, 1);
+    let len = block_param(inout builder, entry, 2);
+    let both = ins_bor(inout builder, to, from);
+    let low = ins_band_imm(inout builder, both, WORD_BYTES - 1);
+    let walk = forward(inout builder, low, len);
+    let source = ins_iadd(inout builder, from, walk.word_at);
+    let word = load(inout builder, source, 0);
+    let target = ins_iadd(inout builder, to, walk.word_at);
+    store(inout builder, word, target);
+    let next_word = ins_iadd_imm(inout builder, walk.word_at, WORD_BYTES);
+    jump(inout builder, walk.words, next_word);
+    switch_to_block(inout builder, walk.byte);
+    let byte_source = ins_iadd(inout builder, from, walk.byte_at);
+    let byte = ins_uload8(inout builder, ty_i64(), mem_trusted(), byte_source, 0);
+    let byte_target = ins_iadd(inout builder, to, walk.byte_at);
+    ins_istore8(inout builder, mem_trusted(), byte, byte_target, 0);
+    let next_byte = ins_iadd_imm(inout builder, walk.byte_at, 1);
+    jump(inout builder, walk.bytes, next_byte);
+    switch_to_block(inout builder, walk.done);
+    ins_return1(inout builder, to);
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.memcpy,
+        in "memcpy".as_bytes(),
+        inout traps,
+    )
+}
+
+fn build_memset(inout module: Module, ids: HeapIds, inout traps: ChunkSeq[u8]) -> bool {
+    let mut builder = match builder_new(in module, ids.three_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.memset);
+    let to = block_param(inout builder, entry, 0);
+    let fill = block_param(inout builder, entry, 1);
+    let len = block_param(inout builder, entry, 2);
+    let byte = ins_band_imm(inout builder, fill, BYTE_MASK);
+    let word = ins_imul_imm(inout builder, byte, EVERY_BYTE);
+    let low = ins_band_imm(inout builder, to, WORD_BYTES - 1);
+    let walk = forward(inout builder, low, len);
+    let target = ins_iadd(inout builder, to, walk.word_at);
+    store(inout builder, word, target);
+    let next_word = ins_iadd_imm(inout builder, walk.word_at, WORD_BYTES);
+    jump(inout builder, walk.words, next_word);
+    switch_to_block(inout builder, walk.byte);
+    let byte_target = ins_iadd(inout builder, to, walk.byte_at);
+    ins_istore8(inout builder, mem_trusted(), byte, byte_target, 0);
+    let next_byte = ins_iadd_imm(inout builder, walk.byte_at, 1);
+    jump(inout builder, walk.bytes, next_byte);
+    switch_to_block(inout builder, walk.done);
+    ins_return1(inout builder, to);
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.memset,
+        in "memset".as_bytes(),
+        inout traps,
+    )
+}
+
+// A forward copy is safe when the destination is at or below the source; else
+// the bytes go from the last to the first.
+fn build_memmove(inout module: Module, ids: HeapIds, inout traps: ChunkSeq[u8]) -> bool {
+    let mut builder = match builder_new(in module, ids.three_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.memmove);
+    let to = block_param(inout builder, entry, 0);
+    let from = block_param(inout builder, entry, 1);
+    let len = block_param(inout builder, entry, 2);
+    let below = ins_icmp(inout builder, cc_ule(), to, from);
+    let onward = create_block(inout builder);
+    let backward = create_block(inout builder);
+    ins_brif0(inout builder, below, onward, backward);
+    switch_to_block(inout builder, onward);
+    let args = vals3(to, from, len);
+    let copied = call1(inout builder, in module, ids.memcpy, in args.as_slice());
+    ins_return1(inout builder, copied);
+    switch_to_block(inout builder, backward);
+    let head = create_block(inout builder);
+    let body = create_block(inout builder);
+    let done = create_block(inout builder);
+    let left = append_block_param(inout builder, head, ty_i64());
+    jump(inout builder, head, len);
+    switch_to_block(inout builder, head);
+    ins_brif0(inout builder, left, body, done);
+    switch_to_block(inout builder, body);
+    let at = ins_iadd_imm(inout builder, left, -1);
+    let source = ins_iadd(inout builder, from, at);
+    let byte = ins_uload8(inout builder, ty_i64(), mem_trusted(), source, 0);
+    let target = ins_iadd(inout builder, to, at);
+    ins_istore8(inout builder, mem_trusted(), byte, target, 0);
+    jump(inout builder, head, at);
+    switch_to_block(inout builder, done);
+    ins_return1(inout builder, to);
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.memmove,
+        in "memmove".as_bytes(),
+        inout traps,
+    )
+}
+
+// The address of the free list head of capacity logarithm `log`.
+fn list_of(inout builder.{raw}: Builder, state: Value, log: Value) -> Value {
+    let offset = ins_imul_imm(inout builder, log, WORD_BYTES);
+    let lists = ins_iadd_imm(inout builder, state, HEAP_LISTS_AT);
+    ins_iadd(inout builder, lists, offset)
+}
+
+// The head of the free list of the capacity, else fresh space; 0 when RAM is
+// exhausted.
+fn build_malloc(
+    inout module: Module,
+    ids: HeapIds,
+    heap_end: u64,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let mut builder = match builder_new(in module, ids.one_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.malloc);
+    let size = block_param(inout builder, entry, 0);
+    let too_large = ins_icmp_imm(inout builder, cc_ugt(), size, HEAP_LARGEST);
+    let none = constant(inout builder, 0);
+    return_if(inout builder, too_large, none);
+    // The capacity is the least power of two that holds the request.
+    let head = create_block(inout builder);
+    let grow = create_block(inout builder);
+    let sized = create_block(inout builder);
+    let capacity = append_block_param(inout builder, head, ty_i64());
+    let log = append_block_param(inout builder, head, ty_i64());
+    let least = constant(inout builder, HEAP_ALIGN);
+    let least_log = constant(inout builder, HEAP_MIN_LOG);
+    let first = vals2(least, least_log);
+    ins_jump(inout builder, head, in first.as_slice());
+    switch_to_block(inout builder, head);
+    let short = ins_icmp(inout builder, cc_ult(), capacity, size);
+    ins_brif0(inout builder, short, grow, sized);
+    switch_to_block(inout builder, grow);
+    let doubled = ins_ishl_imm(inout builder, capacity, 1);
+    let next_log = ins_iadd_imm(inout builder, log, 1);
+    let again = vals2(doubled, next_log);
+    ins_jump(inout builder, head, in again.as_slice());
+    switch_to_block(inout builder, sized);
+    let state = data_address(inout builder, in module, ids.state);
+    let list = list_of(inout builder, state, log);
+    let free = load(inout builder, list, 0);
+    let reuse = create_block(inout builder);
+    let fresh = create_block(inout builder);
+    ins_brif0(inout builder, free, reuse, fresh);
+    switch_to_block(inout builder, reuse);
+    let after = load(inout builder, free, 0);
+    store(inout builder, after, list);
+    ins_return1(inout builder, free);
+    switch_to_block(inout builder, fresh);
+    let unused = load(inout builder, state, 0);
+    let started = create_block(inout builder);
+    let starting = create_block(inout builder);
+    let carve = create_block(inout builder);
+    let block = append_block_param(inout builder, carve, ty_i64());
+    ins_brif0(inout builder, unused, started, starting);
+    switch_to_block(inout builder, started);
+    jump(inout builder, carve, unused);
+    switch_to_block(inout builder, starting);
+    let image_end = data_address(inout builder, in module, ids.image_end);
+    let raised = ins_iadd_imm(inout builder, image_end, HEAP_ALIGN - 1);
+    let aligned = ins_band_imm(inout builder, raised, 0 - HEAP_ALIGN);
+    jump(inout builder, carve, aligned);
+    switch_to_block(inout builder, carve);
+    let user = ins_iadd_imm(inout builder, block, HEAP_HEADER_BYTES);
+    let end = ins_iadd(inout builder, user, capacity);
+    let limit = constant(inout builder, wrapping_i64(heap_end));
+    let full = ins_icmp(inout builder, cc_ugt(), end, limit);
+    let exhausted = constant(inout builder, 0);
+    return_if(inout builder, full, exhausted);
+    store(inout builder, end, state);
+    store(inout builder, log, block);
+    ins_return1(inout builder, user);
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.malloc,
+        in "malloc".as_bytes(),
+        inout traps,
+    )
+}
+
+fn build_free(inout module: Module, ids: HeapIds, inout traps: ChunkSeq[u8]) -> bool {
+    let mut builder = match builder_new(in module, ids.one_none) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.free);
+    let user = block_param(inout builder, entry, 0);
+    let release = create_block(inout builder);
+    let done = create_block(inout builder);
+    ins_brif0(inout builder, user, release, done);
+    switch_to_block(inout builder, release);
+    let log = load(inout builder, user, BLOCK_LOG_AT);
+    let state = data_address(inout builder, in module, ids.state);
+    let list = list_of(inout builder, state, log);
+    let after = load(inout builder, list, 0);
+    store(inout builder, after, user);
+    store(inout builder, user, list);
+    let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ins_return(inout builder, in none.as_slice());
+    switch_to_block(inout builder, done);
+    ins_return(inout builder, in none.as_slice());
+    finish_runtime_function(inout module, sink builder, ids.free, in "free".as_bytes(), inout traps)
+}
+
+fn build_calloc(inout module: Module, ids: HeapIds, inout traps: ChunkSeq[u8]) -> bool {
+    let mut builder = match builder_new(in module, ids.two_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.calloc);
+    let count = block_param(inout builder, entry, 0);
+    let size = block_param(inout builder, entry, 1);
+    // Factors of 32 bits keep the product in a word.
+    let either = ins_bor(inout builder, count, size);
+    let high = ins_band_imm(inout builder, either, 0 - FACTOR_LIMIT);
+    let none = constant(inout builder, 0);
+    return_if(inout builder, high, none);
+    let total = ins_imul(inout builder, count, size);
+    let wanted = vals1(total);
+    let block = call1(inout builder, in module, ids.malloc, in wanted.as_slice());
+    let clear = create_block(inout builder);
+    let done = create_block(inout builder);
+    ins_brif0(inout builder, block, clear, done);
+    switch_to_block(inout builder, clear);
+    let zero = constant(inout builder, 0);
+    let args = vals3(block, zero, total);
+    let cleared = call1(inout builder, in module, ids.memset, in args.as_slice());
+    ins_return1(inout builder, cleared);
+    switch_to_block(inout builder, done);
+    ins_return1(inout builder, block);
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.calloc,
+        in "calloc".as_bytes(),
+        inout traps,
+    )
+}
+
+// A block is kept while the new size fits its capacity.
+fn build_realloc(inout module: Module, ids: HeapIds, inout traps: ChunkSeq[u8]) -> bool {
+    let mut builder = match builder_new(in module, ids.two_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.realloc);
+    let user = block_param(inout builder, entry, 0);
+    let size = block_param(inout builder, entry, 1);
+    let held = create_block(inout builder);
+    let fresh = create_block(inout builder);
+    ins_brif0(inout builder, user, held, fresh);
+    switch_to_block(inout builder, fresh);
+    let wanted = vals1(size);
+    let first = call1(inout builder, in module, ids.malloc, in wanted.as_slice());
+    ins_return1(inout builder, first);
+    switch_to_block(inout builder, held);
+    let log = load(inout builder, user, BLOCK_LOG_AT);
+    let one = constant(inout builder, 1);
+    let capacity = ins_ishl(inout builder, one, log);
+    let fits = ins_icmp(inout builder, cc_ule(), size, capacity);
+    return_if(inout builder, fits, user);
+    let larger = vals1(size);
+    let moved = call1(inout builder, in module, ids.malloc, in larger.as_slice());
+    let failed = ins_icmp_imm(inout builder, cc_eq(), moved, 0);
+    return_if(inout builder, failed, moved);
+    let copy = vals3(moved, user, capacity);
+    let copied = call1(inout builder, in module, ids.memcpy, in copy.as_slice());
+    let old = vals1(user);
+    call(inout builder, in module, ids.free, in old.as_slice());
+    ins_return1(inout builder, copied);
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.realloc,
+        in "realloc".as_bytes(),
+        inout traps,
+    )
+}
+
+// Standard output and standard error are the console; other descriptors
+// fail.
+fn build_write(
+    inout module: Module,
+    ids: HeapIds,
+    puts: FuncId,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let mut builder = match builder_new(in module, ids.three_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.write);
+    let descriptor = block_param(inout builder, entry, 0);
+    let ptr = block_param(inout builder, entry, 1);
+    let len = block_param(inout builder, entry, 2);
+    let file = ins_band_imm(inout builder, descriptor, INT_MASK);
+    let send = create_block(inout builder);
+    let other = create_block(inout builder);
+    let refuse = create_block(inout builder);
+    let is_out = ins_icmp_imm(inout builder, cc_eq(), file, STDOUT);
+    ins_brif0(inout builder, is_out, send, other);
+    switch_to_block(inout builder, other);
+    let is_err = ins_icmp_imm(inout builder, cc_eq(), file, STDERR);
+    ins_brif0(inout builder, is_err, send, refuse);
+    switch_to_block(inout builder, send);
+    let args = vals2(ptr, len);
+    call(inout builder, in module, puts, in args.as_slice());
+    ins_return1(inout builder, len);
+    switch_to_block(inout builder, refuse);
+    let failed = constant(inout builder, -1);
+    ins_return1(inout builder, failed);
+    finish_runtime_function(
+        inout module,
+        sink builder,
+        ids.write,
+        in "write".as_bytes(),
+        inout traps,
+    )
+}
+
+fn build_exit(
+    inout module: Module,
+    ids: HeapIds,
+    board_exit: FuncId,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let mut builder = match builder_new(in module, ids.one_none) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout builder, ids.exit);
+    let code = block_param(inout builder, entry, 0);
+    let status = ins_band_imm(inout builder, code, INT_MASK);
+    let args = vals1(status);
+    call(inout builder, in module, board_exit, in args.as_slice());
+    let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    ins_return(inout builder, in none.as_slice());
+    finish_runtime_function(inout module, sink builder, ids.exit, in "exit".as_bytes(), inout traps)
+}
+
+// Declares and defines the heap and the C library routines. `heap_end` is the
+// address past the last byte of RAM.
+pub fn build_heap(
+    inout module: Module,
+    puts: FuncId,
+    board_exit: FuncId,
+    heap_end: u64,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let ids = declare_heap(inout module);
+    let mut state = match data_new() {
+        Option::Some(data) => data,
+        Option::None => return false,
+    };
+    data_zeroinit(inout state, HEAP_STATE_BYTES);
+    data_align(inout state, wrapping_u64(HEAP_ALIGN));
+    if !define_data(inout module, ids.state, sink state) {
+        return false;
+    }
+    build_memcpy(inout module, ids, inout traps)
+        && build_memmove(inout module, ids, inout traps)
+        && build_memset(inout module, ids, inout traps)
+        && build_malloc(inout module, ids, heap_end, inout traps)
+        && build_free(inout module, ids, inout traps)
+        && build_calloc(inout module, ids, inout traps)
+        && build_realloc(inout module, ids, inout traps)
+        && build_write(inout module, ids, puts, inout traps)
+        && build_exit(inout module, ids, board_exit, inout traps)
+}
