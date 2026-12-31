@@ -36,6 +36,14 @@ const OPTION_PREFIX: u8 = 45;
 const LINT_SCHEMA_VERSION: u64 = 1;
 const RULE_CODE_BYTES: u64 = 5;
 const MAX_RANK: u64 = 2;
+const STATUS_CHECKED: Str = "checked";
+const STATUS_PASSED: Str = "passed";
+const STATUS_PARTIAL: Str = "partial";
+const STATUS_DENIED: Str = "denied";
+const STATUS_INVALID: Str = "invalid";
+const UNIX_SEPARATOR: u8 = 47;
+const WINDOWS_SEPARATOR: u8 = 92;
+const DRIVE_COLON: u8 = 58;
 const USAGE: Str = "Usage: vesper lint [FILE|DIR] --coach [--config PATH] [--target TRIPLE]\nAdvice only: reads the ordinary lint JSON report without applying edits.\n";
 
 fn arg_text(in args: Args, i: u64) -> ChunkSeq[u8] {
@@ -74,7 +82,7 @@ fn schema_one(in doc: Doc, node: Node) -> bool {
 fn checked(in doc: Doc, report: Node) -> bool {
     let skipped = field(in doc, report, in "skipped");
     schema_one(in doc, report)
-        && status(in doc, report, in "checked")
+        && status(in doc, report, in STATUS_CHECKED)
         && kind(in doc, skipped) == ARRAY
         && items(in doc, skipped) == 0
         && kind(in doc, field(in doc, report, in "diagnostics")) == ARRAY
@@ -92,7 +100,7 @@ fn visit(
         if rank == 0 {
             totals.withheld = totals.withheld +% 1;
             if !schema_one(in doc, report)
-                || (status(in doc, report, in "checked")
+                || (status(in doc, report, in STATUS_CHECKED)
                     && (kind(in doc, field(in doc, report, in "diagnostics")) != ARRAY
                         || kind(in doc, field(in doc, report, in "skipped")) != ARRAY))
             {
@@ -169,6 +177,44 @@ fn visit(
     }
 }
 
+fn is_absolute(in path: Slice[u8]) -> bool {
+    path.try_get(0) == Option::Some(UNIX_SEPARATOR)
+        || path.try_get(0) == Option::Some(WINDOWS_SEPARATOR)
+        || path.try_get(1) == Option::Some(DRIVE_COLON)
+}
+
+// The report for a directory without a manifest names each file relative
+// to its root; a package report names each file in full.
+fn file_name(in doc: Doc, base: Node, path: Node) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    put_str_of(inout name, in doc, path);
+    let (first, last) = string_span(in doc, base);
+    if kind(in doc, base) != STRING
+        || last -% first > MAX_HINT_TEXT
+        || is_absolute(in name.as_slice())
+    {
+        return name;
+    }
+    let mut full = ChunkSeq::new[u8]();
+    put_str_of(inout full, in doc, base);
+    put(inout full, in "/");
+    full.extend(in name.as_slice());
+    full
+}
+
+// A target that lint cannot type-check marks files partial in the batch
+// envelope alone and leaves their own reports marked checked.
+fn unmarked_partial(in doc: Doc, top: Node, files: Node) -> bool {
+    let partial = u64_value(in doc, field(in doc, top, in "partial_files")).unwrap_or(0);
+    let mut incomplete: u64 = 0;
+    for i in 0..items(in doc, files) {
+        if !checked(in doc, field(in doc, item(in doc, files, i), in "report")) {
+            incomplete = incomplete +% 1;
+        }
+    }
+    partial > incomplete
+}
+
 pub struct Coaching {
     pub valid: bool,
     pub text: ChunkSeq[u8],
@@ -194,27 +240,34 @@ pub fn render_coaching(in report: Slice[u8], in requested: Slice[u8]) -> Coachin
         malformed: false,
     };
     let files = field(in doc, top, in "files");
-    if status(in doc, top, in "invalid") {
+    if status(in doc, top, in STATUS_INVALID) {
         put(inout text, in "Coach: lint refused the run; no advice.\n");
         return Coaching { valid: true, text };
     }
-    if !status(in doc, top, in "checked")
-        && !status(in doc, top, in "passed")
-        && !status(in doc, top, in "partial")
-        && !status(in doc, top, in "denied")
+    if !status(in doc, top, in STATUS_CHECKED)
+        && !status(in doc, top, in STATUS_PASSED)
+        && !status(in doc, top, in STATUS_PARTIAL)
+        && !status(in doc, top, in STATUS_DENIED)
     {
         put(inout text, in "Coach: unrecognized lint status; no advice.\n");
         return Coaching { valid: false, text };
     }
-    if (status(in doc, top, in "passed") && kind(in doc, files) != ARRAY)
-        || (status(in doc, top, in "checked")
+    if (status(in doc, top, in STATUS_PASSED) && kind(in doc, files) != ARRAY)
+        || (status(in doc, top, in STATUS_CHECKED)
             && kind(in doc, field(in doc, top, in "diagnostics")) != ARRAY)
     {
         put(inout text, in "Coach: incomplete lint report schema; no advice.\n");
         return Coaching { valid: false, text };
     }
+    if kind(in doc, files) == ARRAY && unmarked_partial(in doc, top, files) {
+        put(
+            inout text,
+            in "Coach: lint could not check every file it reports as checked; no advice.\n",
+        );
+        return Coaching { valid: true, text };
+    }
     put(inout text, in "Coach: advice from checked lint findings, not proof or applied edits.\n");
-    if status(in doc, top, in "partial") || status(in doc, top, in "denied") {
+    if status(in doc, top, in STATUS_PARTIAL) || status(in doc, top, in STATUS_DENIED) {
         put(
             inout text,
             in "Lint overall is partial or denied; only individually checked files can support advice.\n",
@@ -234,8 +287,7 @@ pub fn render_coaching(in report: Slice[u8], in requested: Slice[u8]) -> Coachin
                     }
                     continue;
                 }
-                let mut name = ChunkSeq::new[u8]();
-                put_str_of(inout name, in doc, path);
+                let name = file_name(in doc, field(in doc, top, in "root"), path);
                 visit(in doc, child, in name.as_slice(), rank, inout totals, inout text);
             }
         } else {
@@ -378,6 +430,27 @@ test {
             && !contains(in partial.text.as_slice(), in "L0101")
             && !bad.valid
             && !truncated.valid
+    }
+
+    const ONE_FILE: Str = "\"root\":\"pkg\",\"files\":[{\"path\":\"main.ves\",\"report\":{\"schema_version\":1,\"status\":\"checked\",\"skipped\":[],\"diagnostics\":[{\"code\":\"L0101\",\"span\":{\"start\":1,\"end\":2},\"fixable\":true,\"message\":\"projection\"}]}}]}";
+
+    fn batch(in head: Str) -> Coaching {
+        let mut report = ChunkSeq::new[u8]();
+        put(inout report, in head);
+        put(inout report, in ONE_FILE);
+        render_coaching(in report.as_slice(), in "pkg".as_bytes())
+    }
+
+    fn test_coach_names_files_from_the_report_root() -> bool {
+        let answer = batch(in "{\"schema_version\":1,\"status\":\"passed\",");
+        answer.valid && contains(in answer.text.as_slice(), in "\"pkg/main.ves\":1..2 L0101")
+    }
+
+    fn test_coach_withholds_a_batch_marked_partial_as_a_whole() -> bool {
+        let answer = batch(in "{\"schema_version\":1,\"status\":\"partial\",\"partial_files\":1,");
+        answer.valid
+            && contains(in answer.text.as_slice(), in "no advice")
+            && !contains(in answer.text.as_slice(), in "L0101")
     }
 
     fn test_coach_limits_and_prioritizes_hints() -> bool {
