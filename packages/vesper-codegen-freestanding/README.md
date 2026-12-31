@@ -40,9 +40,15 @@ What an image can hold differs by target:
 | `f32` and `f64` | Supported; the stub enables the floating-point unit | Refused; the core has none | Supported; the stub enables SSE |
 | Trap report | `unexpected exception` with the program counter, status 4: the AArch64 code generator records no trap sites | `<reason>` and the program counter, status 3 | `unexpected exception` with the program counter, QEMU status 9: the x86_64 code generator records no trap sites |
 
-An image has no libc, allocator or Pulse runtime, so a program that allocates or
-calls a foreign function does not build. The build also refuses recursion, an
-indirect call and a `main` that needs more than the stack.
+An image has a heap, from its end to the end of RAM, so strings, boxes and
+sequences work. A request that does not fit fails as it does on a hosted target.
+The runtime object defines the C library routines that compiled code calls:
+`malloc`, `free`, `calloc`, `realloc`, `memcpy`, `memmove`, `memset`, `exit`,
+and `write`, whose standard output and standard error are the serial port
+(`runtime/src/heap.ves`). There is no other C library and no Pulse runtime, so a
+program that starts threads or calls a foreign function does not build. The build
+also refuses recursion, an indirect call and a `main` that needs more than the
+stack.
 
 ## Modules
 
