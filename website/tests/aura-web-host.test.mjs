@@ -10,6 +10,7 @@ import {
   AuraWebHost,
   BATCH_HEADER_BYTES,
   BATCH_MAGIC,
+  CMD_FLAG_KEEP_BINDING,
   CMD_FLAG_TEXT_INPUT_SYNC,
   DISPATCH_HAS_BATCH,
   DISPATCH_PREVENT_DEFAULT,
@@ -28,6 +29,7 @@ import {
   OP_MOVE_BEFORE,
   OP_NAV_CURSOR,
   OP_REGISTER_TEMPLATE,
+  OP_REMOVE_ATTR,
   OP_REMOVE_NODE,
   OP_SELECT_PARENT,
   OP_SET_ATTR,
@@ -669,4 +671,71 @@ test("attaches in O(K) to SSR data-v markers and deterministically replays early
   assert.equal(resumeResult.replayedCount, 2);
   assert.equal(staticSpan.textContent, "Server Count: 12");
   assert.equal(root.children[0], staticMain); // Static <main> was never re-created!
+});
+
+test("replays an early event on an SSR-marked child to the ancestor that subscribes to it", async () => {
+  const { doc, root } = createMockDom();
+  const button = doc.createElement("button");
+  button.setAttribute("data-v", "5:1");
+  const label = doc.createElement("span");
+  label.setAttribute("data-v", "6:1");
+  button.appendChild(label);
+  root.appendChild(button);
+
+  const earlyBuf = createEarlyEventBuffer(root);
+  fireBubblingEvent(root, label, "click");
+
+  const dispatched = [];
+  const wasmExports = await instantiateRealWasmGuest((exp, ptr) => {
+    const dv = new DataView(exp.memory.buffer);
+    dispatched.push([dv.getUint32(ptr + 8, true), dv.getUint32(ptr + 12, true)]);
+    return 0;
+  });
+  const host = new AuraWebHost({ documentRef: doc, rootElement: root, wasmExports });
+  const result = host.attachResumable(
+    {
+      slots: [
+        [5, INITIAL_GENERATION, LISTEN_CLICK_BIT, 0],
+        [6, INITIAL_GENERATION, 0, 0],
+      ],
+    },
+    earlyBuf
+  );
+
+  assert.equal(result.replayedCount, 1);
+  assert.deepEqual(dispatched, [[5, INITIAL_GENERATION]]);
+});
+
+test("moves a detached keyed child under another parent and clears a removed width", async () => {
+  const { doc, root } = createMockDom();
+  const wasmExports = await instantiateRealWasmGuest(() => 0);
+  const host = new AuraWebHost({ documentRef: doc, rootElement: root, wasmExports });
+  const apply = (commands, strings = []) => {
+    stageBatchInGuest(wasmExports, encodeBatch({ commands, strings }));
+    host.applyBatchFromMemory(wasmExports.aura_web_batch_ptr(), wasmExports.aura_web_batch_len());
+  };
+  const at = (opcode, targetSlot, extra = {}) => ({ opcode, targetSlot, targetGen: 1, ...extra });
+
+  apply([
+    at(OP_CREATE_ELEM, 1, { code: 1 }),
+    at(OP_CREATE_ELEM, 2, { code: 1 }),
+    at(OP_CREATE_ELEM, 3, { code: 3 }),
+    { opcode: OP_APPEND_CHILD, targetSlot: ROOT_SLOT, targetGen: 1, auxWord: 1 },
+    { opcode: OP_APPEND_CHILD, targetSlot: ROOT_SLOT, targetGen: 1, auxWord: 2 },
+    at(OP_APPEND_CHILD, 1, { auxWord: 3 }),
+    at(OP_SET_ATTR, 3, { code: 17, auxWord: 0 }),
+  ], ["80"]);
+  const [left, right] = root.children;
+  const button = left.children[0];
+  button.style = { width: "80px" };
+
+  apply([at(OP_REMOVE_NODE, 3, { cmdFlags: CMD_FLAG_KEEP_BINDING })]);
+  assert.equal(left.children.length, 0);
+  apply([
+    at(OP_SELECT_PARENT, 2),
+    at(OP_MOVE_BEFORE, 3, { auxWord: SLOT_NONE }),
+    at(OP_REMOVE_ATTR, 3, { code: 17 }),
+  ]);
+  assert.equal(right.children[0], button);
+  assert.equal(button.style.width, "");
 });

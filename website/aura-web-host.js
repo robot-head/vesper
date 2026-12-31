@@ -44,6 +44,7 @@ export const MAX_EVENT_PAYLOAD_BYTES = 4096;
 
 export const CMD_FLAG_TEXT_INPUT_SYNC = 1;
 export const CMD_FLAG_BOOL_TRUE = 2;
+export const CMD_FLAG_KEEP_BINDING = 4;
 
 export const OP_NOP = 0;
 export const OP_CREATE_ELEM = 1;
@@ -228,33 +229,27 @@ function buildTemplateTree(doc, specNode) {
   return el;
 }
 
-// Installs a lightweight (<1.5 KiB) pre-Wasm root event buffer for SSR pages.
+// Installs a lightweight (<1.5 KiB) pre-Wasm root event buffer for SSR pages. It
+// keeps each event's target, because which ancestor subscribes to the event is
+// known only once the page resumes.
 export function createEarlyEventBuffer(rootEl, maxQueue = MAX_EARLY_EVENT_QUEUE) {
   const queue = [];
   const removers = [];
 
-  for (const [domName, kindCode, , useCapture] of EVENT_TYPE_MAP) {
+  for (const [domName, kindCode, maskBit, useCapture] of EVENT_TYPE_MAP) {
     const handler = (ev) => {
       if (queue.length >= maxQueue) {
         return;
       }
       let cur = ev.target;
       while (cur && cur !== rootEl.parentNode) {
-        const marker = cur.getAttribute && cur.getAttribute("data-v");
-        if (marker) {
-          const parts = marker.split(":");
-          const slot = Number(parts[0]) >>> 0;
-          const generation = Number(parts[1]) >>> 0;
-          const payload =
-            kindCode === EVT_INPUT || kindCode === EVT_CHANGE
-              ? String(cur.value ?? "")
-              : "";
+        if (cur.getAttribute && cur.getAttribute("data-v")) {
           queue.push({
             kindCode,
-            slot,
-            generation,
+            maskBit,
+            target: ev.target,
+            targetValue: String(ev.target.value ?? ""),
             detailA: Number(ev.keyCode ?? 0) >>> 0,
-            payload,
           });
           break;
         }
@@ -498,6 +493,9 @@ export class AuraWebHost {
           const node = this.resolveLiveNode(targetSlot, targetGen);
           if (node) {
             node.removeAttribute(attrName);
+            if (attrName === "data-width-px" && node.style) {
+              node.style.width = "";
+            }
             applied += 1;
           }
           break;
@@ -581,11 +579,13 @@ export class AuraWebHost {
             if (node.parentNode) {
               node.parentNode.removeChild(node);
             }
-            delete node[this.nodeSlotSymbol];
-            this.nodes[targetSlot] = null;
-            this.listenMasks[targetSlot] = 0;
-            this.preventMasks[targetSlot] = 0;
-            this.generations[targetSlot] = (targetGen + 1) >>> 0;
+            if ((cmdFlags & CMD_FLAG_KEEP_BINDING) === 0) {
+              delete node[this.nodeSlotSymbol];
+              this.nodes[targetSlot] = null;
+              this.listenMasks[targetSlot] = 0;
+              this.preventMasks[targetSlot] = 0;
+              this.generations[targetSlot] = (targetGen + 1) >>> 0;
+            }
             applied += 1;
           }
           break;
@@ -665,42 +665,51 @@ export class AuraWebHost {
     return applied;
   }
 
+  // The nearest of `target` and its ancestors that subscribes to `maskBit`.
+  findSubscriber(target, maskBit) {
+    let cur = target;
+    while (cur && cur !== this.root.parentNode) {
+      const slot = cur[this.nodeSlotSymbol];
+      if (typeof slot === "number" && (this.listenMasks[slot] & maskBit) !== 0) {
+        return { node: cur, slot, generation: this.generations[slot] >>> 0 };
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
   installEventDelegation() {
     this.teardownEventDelegation();
     for (const [domName, kindCode, maskBit, useCapture] of EVENT_TYPE_MAP) {
       const listener = (ev) => {
-        let cur = ev.target;
-        while (cur && cur !== this.root.parentNode) {
-          const slot = cur[this.nodeSlotSymbol];
-          if (typeof slot === "number" && (this.listenMasks[slot] & maskBit) !== 0) {
-            const generation = this.generations[slot] >>> 0;
-            if ((this.preventMasks[slot] & maskBit) !== 0 && typeof ev.preventDefault === "function") {
-              ev.preventDefault();
-            }
-            const payload =
-              kindCode === EVT_INPUT || kindCode === EVT_CHANGE
-                ? String(cur.value ?? "")
-                : "";
-            const keyDetail =
-              kindCode === EVT_KEYDOWN
-                ? Number(ev.keyCode || (ev.key === "Escape" ? 27 : ev.key === "ArrowRight" ? 39 : ev.key === "ArrowLeft" ? 37 : 0)) >>> 0
-                : Number(ev.keyCode ?? 0) >>> 0;
-            const flags = this.dispatchEventToWasm(
-              kindCode,
-              slot,
-              generation,
-              keyDetail,
-              payload
-            );
-            if ((flags & DISPATCH_PREVENT_DEFAULT) !== 0 && typeof ev.preventDefault === "function") {
-              ev.preventDefault();
-            }
-            if ((flags & DISPATCH_STOP_PROPAGATION) !== 0 && typeof ev.stopPropagation === "function") {
-              ev.stopPropagation();
-            }
-            break;
-          }
-          cur = cur.parentNode;
+        const found = this.findSubscriber(ev.target, maskBit);
+        if (!found) {
+          return;
+        }
+        const { node, slot, generation } = found;
+        if ((this.preventMasks[slot] & maskBit) !== 0 && typeof ev.preventDefault === "function") {
+          ev.preventDefault();
+        }
+        const payload =
+          kindCode === EVT_INPUT || kindCode === EVT_CHANGE
+            ? String(node.value ?? "")
+            : "";
+        const keyDetail =
+          kindCode === EVT_KEYDOWN
+            ? Number(ev.keyCode || (ev.key === "Escape" ? 27 : ev.key === "ArrowRight" ? 39 : ev.key === "ArrowLeft" ? 37 : 0)) >>> 0
+            : Number(ev.keyCode ?? 0) >>> 0;
+        const flags = this.dispatchEventToWasm(
+          kindCode,
+          slot,
+          generation,
+          keyDetail,
+          payload
+        );
+        if ((flags & DISPATCH_PREVENT_DEFAULT) !== 0 && typeof ev.preventDefault === "function") {
+          ev.preventDefault();
+        }
+        if ((flags & DISPATCH_STOP_PROPAGATION) !== 0 && typeof ev.stopPropagation === "function") {
+          ev.stopPropagation();
         }
       };
       this.root.addEventListener(domName, listener, useCapture);
@@ -780,14 +789,23 @@ export class AuraWebHost {
 
     let replayedCount = 0;
     if (earlyEventBuffer) {
-      const pending = earlyEventBuffer.drain();
-      for (const item of pending) {
+      // Every event is resolved before the first is replayed, so a batch that
+      // one replay applies cannot change where a later event goes.
+      const pending = earlyEventBuffer
+        .drain()
+        .map((item) => ({ item, found: this.findSubscriber(item.target, item.maskBit) }));
+      for (const { item, found } of pending) {
+        if (!found) {
+          continue;
+        }
+        const takesValue = item.kindCode === EVT_INPUT || item.kindCode === EVT_CHANGE;
+        const value = found.node === item.target ? item.targetValue : String(found.node.value ?? "");
         const res = this.dispatchEventToWasm(
           item.kindCode,
-          item.slot,
-          item.generation,
+          found.slot,
+          found.generation,
           item.detailA,
-          item.payload
+          takesValue ? value : ""
         );
         if ((res & DISPATCH_STALE_HANDLE) === 0 && res !== DISPATCH_FAULT) {
           replayedCount += 1;
