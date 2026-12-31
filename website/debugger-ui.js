@@ -2,7 +2,9 @@
 // Scoped Arena / Memory Inspector & Multi-Target Compiler/SIMD UI.
 import { sameResult, traceProgram } from './vesper-trace.js';
 import { renderInlineCompilerPane, hasSimdConstructs } from './compiler-explorer.js';
-import { renderArenaByteSlab, renderInlineLayoutsPane } from './layout-explorer.js';
+import { renderArenaByteSlab, renderSignatures, renderTypeLayouts } from './layout-explorer.js';
+import { hexAddress, planMemory } from './memory-map.js';
+import { renderMemoryMap } from './memory-viewer.js';
 
 const KIND_LABELS = {
   call: 'call',
@@ -103,7 +105,18 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
   let showExpandedView = false;
   let hoveredCompilerLine = null;
   let stage2ExpandedCache = null;
+  let plan = null;
+  let selectedObject = null;
+  let showSignatures = false;
   const breakpoints = new Set();
+
+  // The tabs that show the current step.
+  const stepping = () => activeTab === 'runtime' || (activeTab === 'memory' && trace?.steps?.length > 0);
+
+  function memoryPlan() {
+    plan ??= planMemory(trace, lastTracedSource);
+    return plan;
+  }
 
   function stopPlay() {
     if (playTimer) {
@@ -127,9 +140,9 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     }
     pre.classList.add('debugging');
     const step = trace?.steps?.[stepIdx];
-    const activeLine = hoveredCompilerLine || (activeTab === 'runtime' ? step?.line : null);
+    const activeLine = hoveredCompilerLine || (stepping() ? step?.line : null);
     const callerLines = new Set(
-      !hoveredCompilerLine && activeTab === 'runtime' && step?.frames
+      !hoveredCompilerLine && stepping() && step?.frames
         ? step.frames.slice(0, -1).map(f => f.line).filter(Boolean)
         : [],
     );
@@ -172,6 +185,8 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     compilerDiag = '';
     compilerValue = null;
     stage2ExpandedCache = null;
+    plan = null;
+    selectedObject = null;
     hoveredCompilerLine = null;
     trace = traceProgram(code, entryOverride ? { entry: entryOverride } : {});
     if (!trace?.expansionSites?.length) showExpandedView = false;
@@ -181,7 +196,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       activeTab = 'runtime';
       stepIdx = 0;
     } else if (trace.ok) {
-      activeTab = hasSimdConstructs(code) ? 'compiler' : 'types';
+      activeTab = hasSimdConstructs(code) ? 'compiler' : 'memory';
       stepIdx = 0;
     } else {
       activeTab = 'runtime';
@@ -319,7 +334,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     else if (event.key === 'ArrowRight' && event.shiftKey) { event.preventDefault(); stopPlay(); stepOver(); }
     else if (event.key === 'ArrowRight') { event.preventDefault(); stopPlay(); stepNextSurfaceOrInto(); }
     else if (event.key === 'ArrowUp' && event.shiftKey) { event.preventDefault(); stopPlay(); stepOut(); }
-    else if (event.key === ' ') { event.preventDefault(); togglePlay(); }
+    else if (event.key === ' ' && !event.target.closest('.mem-view')) { event.preventDefault(); togglePlay(); }
     else if (event.key === 'Home') { event.preventDefault(); stopPlay(); goToStep(0); }
     else if (event.key === 'End' && trace?.steps?.length) { event.preventDefault(); stopPlay(); goToStep(trace.steps.length - 1); }
   });
@@ -526,6 +541,44 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     return body;
   }
 
+  function renderStepBanner(step) {
+    const banner = el('div', 'dbg-banner');
+    const locLabel = showExpandedView && step.expLine ? `L${step.line} \u00b7 exp L${step.expLine}` : `L${step.line}`;
+    const kindLabel = KIND_LABELS[step.kind] || step.kind;
+    banner.append(
+      pill(locLabel, 'accent'),
+      meta(step.sugarName ? `${kindLabel} \u00b7 sugar ${step.sugarName}#${step.expansionId}` : kindLabel),
+      el('code', 'dbg-crumb', step.frames.map(f => f.name).join(' \u2192 ')),
+      el('span', 'dbg-summary', step.summary),
+    );
+    return banner;
+  }
+
+  function selectObject(key, keep = false) {
+    selectedObject = selectedObject === key && !keep ? null : key;
+    render();
+    panel.querySelector(`.mem-row[data-object="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  }
+
+  // Where each value sits at the current step, then how each type is laid out.
+  function renderMemoryPane() {
+    const body = el('div', 'dbg-body');
+    const step = trace.steps[stepIdx];
+    if (step) {
+      body.append(
+        renderStepBanner(step),
+        renderMemoryMap({ plan: memoryPlan(), index: stepIdx, selected: selectedObject, onSelect: selectObject }),
+      );
+    }
+    body.append(renderTypeLayouts({ trace, source: lastTracedSource }));
+    const signatures = el('details', 'mem-signatures');
+    signatures.open = showSignatures;
+    signatures.ontoggle = () => { showSignatures = signatures.open; };
+    signatures.append(el('summary', 'dbg-col-title', 'Signatures, projections, and effects'), renderSignatures({ trace }));
+    body.append(signatures);
+    return body;
+  }
+
   function renderRuntimePane() {
     const body = el('div', 'dbg-body');
     if (!trace?.ok) {
@@ -553,15 +606,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     const step = trace.steps[stepIdx];
     if (!step) return body;
 
-    const banner = el('div', 'dbg-banner');
-    const locLabel = showExpandedView && step.expLine ? `L${step.line} \u00b7 exp L${step.expLine}` : `L${step.line}`;
-    const kindLabel = KIND_LABELS[step.kind] || step.kind;
-    banner.append(
-      pill(locLabel, 'accent'),
-      meta(step.sugarName ? `${kindLabel} \u00b7 sugar ${step.sugarName}#${step.expansionId}` : kindLabel),
-      el('code', 'dbg-crumb', step.frames.map(f => f.name).join(' \u2192 ')),
-      el('span', 'dbg-summary', step.summary),
-    );
+    const banner = renderStepBanner(step);
     if (trace.expansionSites?.length && !showExpandedView) {
       const peekBtn = el('button', 'dbg-ctrl dbg-push-right', 'Step into sugar');
       peekBtn.onclick = () => { stopPlay(); stepIntoMacro(); };
@@ -657,7 +702,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     for (const cell of step.heap) {
       const card = el('div', `dbg-card ${cell.alive ? '' : 'is-freed'}`);
       const head = el('div', 'dbg-card-head');
-      head.append(el('code', 'dbg-fn-name', cell.label), el('code', 'dbg-addr', cell.addr));
+      head.append(el('code', 'dbg-fn-name', cell.label), el('code', 'dbg-addr', hexAddress(memoryPlan().heap.get(cell.id).address)));
       if (!cell.alive) head.append(meta('freed'));
       if (cell.reusedCount > 0) head.append(pill(`@fip \u00d7${cell.reusedCount}`, 'copy'));
       if (cell.lazyState) head.append(pill(cell.lazyState, cell.lazyState.startsWith('WHNF') ? 'copy' : 'amber'));
@@ -719,9 +764,9 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       tabs.append(macTab);
     }
     if (trace?.declarations) {
-      const tyTab = makeTab('types', 'Layouts');
-      tyTab.onclick = () => { stopPlay(); hoveredCompilerLine = null; activeTab = 'types'; render(); };
-      tabs.append(tyTab);
+      const memTab = makeTab('memory', 'Memory');
+      memTab.onclick = () => { hoveredCompilerLine = null; activeTab = 'memory'; render(); };
+      tabs.append(memTab);
 
       const ceTab = makeTab('compiler', hasSimdConstructs(lastTracedSource) ? 'SIMD & compiler' : 'Compiler');
       ceTab.onclick = () => { stopPlay(); hoveredCompilerLine = null; activeTab = 'compiler'; render(); };
@@ -753,7 +798,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     if (topRight.childNodes.length) topbar.append(topRight);
 
     let toolbar = null;
-    if (hasSteps && activeTab === 'runtime') {
+    if (hasSteps && stepping()) {
       toolbar = el('div', 'dbg-toolbar');
       const mkBtn = (icoName, label, title, onClick, disabled = false, extraCls = '') => {
         const b = el('button', `dbg-ctrl ${label ? '' : 'is-icon'} ${extraCls}`.trim());
@@ -828,7 +873,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
 
     let paneNode;
     if (activeTab === 'macros') paneNode = renderMacrosPane();
-    else if (activeTab === 'types') paneNode = renderInlineLayoutsPane({ trace, source: lastTracedSource });
+    else if (activeTab === 'memory') paneNode = renderMemoryPane();
     else if (activeTab === 'compiler') {
       paneNode = renderInlineCompilerPane({
         source: lastTracedSource,

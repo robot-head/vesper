@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { access, readFile, readdir } from 'node:fs/promises';
 import { posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { checkTourWasm } from './check-tour-wasm.mjs';
 import { compareTour } from './compare-tour.mjs';
 import { createInterpreter, evaluate } from '../tour-wasm.js';
@@ -12,6 +14,7 @@ import { extractDeclarations, sameResult, traceProgram } from '../vesper-trace.j
 import { parseVesper } from '../vesper-parse.js';
 import { hasSimdConstructs, lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from '../compiler-explorer.js';
 import { computeStructLayout } from '../layout-explorer.js';
+import { arenaAddress, cacheLines, linesTouched, memoryAt, planMemory } from '../memory-map.js';
 import { MACRO_PRESETS, SIMD_PRESET, evaluateProjectionRule } from '../explorers-extra.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -22,6 +25,8 @@ const glossaryFile = 'glossary.html';
 const chapterPageCount = 12;
 const chapterSectionCount = 68;
 const chapterNumberWidth = 2;
+// The call stack of a browser worker, in KiB, with room to spare below it.
+const workerStackKib = 400;
 const chapterFile = number => `docs/chapter-${String(number).padStart(chapterNumberWidth, '0')}.html`;
 const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
 const topicByUrl = new Map(topics.map(topic => [topic.url, topic]));
@@ -669,11 +674,96 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
 });
 
 test('browser compiler diagnostics and formatting', () => checkTourWasm(dist));
+
+test('Lean extraction fits on a browser worker’s stack', async () => {
+  // Liftoff frames are what a first request runs on, before V8 optimizes.
+  const probe = resolve(root, 'tests/lean-stack.mjs');
+  const { stdout } = await promisify(execFile)(process.execPath, [`--stack-size=${workerStackKib}`, '--liftoff-only', probe, wasm]);
+  assert.equal(stdout, 'ok\n');
+});
+
+test('prose holds no raw TeX math', () => {
+  const rawMath = /\$[^$\s<]([^$<]{0,80}[^$\s<])?\$/;
+  for (const [file, { source }] of pages) {
+    // The API pages quote sugar patterns such as `$x:expr`.
+    if (file === referenceFile || source.includes('<article class="api-article">')) continue;
+    const prose = source.replace(/<(pre|code|math|script|style)\b[\s\S]*?<\/\1>/g, ' ').replace(/<[^>]*>/g, ' ');
+    assert.equal(rawMath.exec(prose)?.[0], undefined, file);
+  }
+});
 test('browser compiler agrees with the tour regression corpus', () => compareTour(wasm));
+
+// The first two objects that share a byte at any step, or a part outside its
+// object. Drawing every step also proves that each step has a memory view.
+function firstOverlap(trace, source) {
+  const plan = planMemory(trace, source);
+  for (let index = 0; index < trace.steps.length; index++) {
+    for (const segment of memoryAt(plan, index)) {
+      let end = 0;
+      let previous = '';
+      for (const object of segment.objects.filter(o => o.size).sort((a, b) => a.address - b.address)) {
+        const at = `step ${index} ${segment.id} ${previous} ${object.owner} ${object.name}`;
+        if (object.address < end) return `overlap: ${at}`;
+        if (object.parts.some(part => part.offset + part.size > object.size)) return `part outside: ${at}`;
+        end = object.address + object.size;
+        previous = object.name;
+      }
+    }
+  }
+  return null;
+}
+
+test('the memory viewer places every value byte by byte and never moves it', () => {
+  const source = `struct Point { x: i64, y: i64 }
+enum Shape { Dot, Line(u64, u64) }
+fn bump(inout p: Point) { p.x += 1; }
+fn main() -> u64 {
+    let mut p = Point { x: 1, y: 2 };
+    bump(inout p);
+    let mut s = ChunkSeq::new();
+    s.push(1_u8);
+    s.push(2_u8);
+    let d = Shape::Dot;
+    region r(256) {
+        let h = r.box(9_i64);
+        r.get(h) as u64
+    }
+}
+`;
+  const trace = traceProgram(source);
+  assert.equal(trace.output, '9', trace.error);
+  const plan = planMemory(trace, source);
+  const steps = trace.steps.map((_, index) => memoryAt(plan, index));
+  const all = steps.flatMap(segments => segments.flatMap(segment => segment.objects));
+
+  const places = new Map();
+  for (const object of all) {
+    const at = places.get(object.key) ?? object.address;
+    assert.equal(object.address, at, `${object.key} moved`);
+    places.set(object.key, at);
+  }
+
+  const inCallee = steps.find(segments => segments[0].frames.length === 2)[0];
+  const [caller, borrowed] = inCallee.objects;
+  assert.deepEqual(borrowed.parts.map(part => [part.kind, part.size]), [['pointer', 8]]);
+  assert.deepEqual(caller.parts.map(part => part.borrow), ['write', 'write']);
+  assert(inCallee.frames[1].address < inCallee.frames[0].address, 'the stack grows down');
+
+  const sequence = all.filter(o => o.type === 'ChunkSeq' && o.owner === 'heap').at(-1);
+  assert.deepEqual(sequence.parts.map(part => [part.offset, part.size, part.kind]), [[0, 1, 'value'], [1, 1, 'value'], [2, 2, 'spare']]);
+
+  const dot = all.find(o => o.name === 'd');
+  assert.deepEqual(dot.parts.map(part => [part.kind, part.size]), [['tag', 8], ['unused', 16]]);
+
+  assert(all.some(o => o.address === arenaAddress(1) && o.value === '9'));
+  assert(all.some(o => o.parts.some(part => part.changed)));
+  assert.equal(linesTouched({ address: 60, size: 8 }), 2);
+  assert.deepEqual(cacheLines([{ address: 60, parts: [{ offset: 0, size: 8 }] }]).map(line => [line.address, line.pieces[0].column, line.pieces[0].length]), [[0, 60, 4], [64, 0, 4]]);
+});
 
 test('debugger traces every runnable listing to its documented output and inspects check-only listings', async () => {
   for (const asset of [
-    'debugger-ui.js', 'vesper-trace.js', 'vesper-parse.js',
+    'debugger-ui.js', 'memory-map.js', 'memory-viewer.js', 'vesper-trace.js', 'vesper-parse.js',
     'vesper-sugar.js', 'vesper-runtime.js', 'vesper-heap.js', 'vesper-builtins.js',
   ]) {
     await access(resolve(dist, asset));
@@ -694,6 +784,9 @@ test('debugger traces every runnable listing to its documented output and inspec
         tracedCount++;
         if (!result.ok || result.mode !== 'trace' || !result.steps.length || result.output !== expected) {
           failures.push({ file, name, expected, actual: result.ok ? result.output : result.error });
+        } else {
+          const overlap = firstOverlap(result, program);
+          if (overlap) failures.push({ file, name, expected: 'separate objects', actual: overlap });
         }
       } else {
         inspectedCount++;
@@ -746,6 +839,9 @@ test('debugger scopes, types and fails like the compiler', () => {
     ['type R = Result[i64, i64]; fn f() -> R { let x: Result[i64, i64] = Err(42); let y = x?; Ok(y) } fn main() -> i64 { match f() { Ok(v) => v, Err(e) => e +% 1 } }', '43'],
     ['fn main() -> i64 { let mut a = [10, 12, 14]; for x in inout a { x +%= 2; } a[0] +% a[1] +% a[2] }', '42'],
     ['copy struct Cell { v: u64 } fn bump(inout s: Slice[Cell]) { for c in inout s { c.v +%= 5; } } fn main() -> u64 { let mut q = ChunkSeq::new[Cell](); q.push(Cell { v: 10 }); q.push(Cell { v: 17 }); q.push(Cell { v: 10 }); let end = q.len(); bump(inout q[1..end]); (q.try_get(0) ?? Cell { v: 0 }).v +% (q.try_get(1) ?? Cell { v: 0 }).v +% (q.try_get(2) ?? Cell { v: 0 }).v +% u64::MIN }', '47'],
+    ['fn main() -> u64 { let mut q = ChunkSeq::new[u64](); q.push(10); match q.try_get_mut(0) { Some(n) => { n +%= 2; }, None => (), }; q.try_get(0) ?? 0 }', '12'],
+    ['fn main() -> u64 { let mut a = [10, 20]; match a.try_get_mut(1) { Some(n) => { n = 32; }, None => (), }; match a.try_get_mut(2) { Some(n) => { n = 99; }, None => (), }; a[0] +% a[1] }', '42'],
+    ['fn main() -> u64 { handle Fail[RuntimeError] in { let mut q = ChunkSeq::new[u64](); q.push(1); q.set(1, 42); 0 } with { return v => v, raise(e, _) => match e { RuntimeError::IndexOutOfBounds => 7, _ => 8 } } }', '7'],
   ];
   for (const [program, expected] of cases) {
     assert.equal(traceProgram(program).output, expected, program);

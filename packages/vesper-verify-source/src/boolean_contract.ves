@@ -48,7 +48,7 @@ use @vesper/front::lex::{
     token_sym,
     trivia_kind,
 };
-use @vesper/front::parse::{hard_depth, parse_surface_tokens};
+use @vesper/front::parse::{LINT_ALLOW, LINT_DENY, LINT_WARN, hard_depth, parse_surface_tokens};
 use @vesper/front::tree::{Event, NodeKind};
 use @vesper/front::util::{byte, shl as shift, w32};
 use @vesper/place-ir-lower::lower::L;
@@ -1456,6 +1456,100 @@ pub fn checked_exports(in source: Str, budget: u64) -> Option[ChunkSeq[Export]] 
     }
 }
 
+// Lint levels say how `vesper lint` reports a declaration and have no other
+// meaning, so the checks read the declaration without them. The spaces that
+// replace them keep every later offset.
+fn erase_lint_attributes(in source: Str) -> Option[String] {
+    let bytes = source.as_bytes();
+    if find(in bytes, in "@".as_bytes()) == Option::None {
+        return Option::None;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_with_limits(
+        in bytes,
+        inout diagnostics,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if tokens.rejected || tokens.limited || !diagnostics.code.is_empty() {
+        return Option::None;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in bytes);
+    let mut erased = false;
+    let mut at: u64 = 0;
+    while at < tokens.kind.len() {
+        let Option::Some((next, last)) = lint_attributes(in tokens, in bytes, at) else {
+            at = at +% 1;
+            continue;
+        };
+        if declares(in tokens, in bytes, next) {
+            erase_span(inout text, w32(in tokens.start, at), token_end(in tokens, last));
+            erased = true;
+        }
+        at = next;
+    }
+    if !erased {
+        return Option::None;
+    }
+    String::from_utf8(in text.as_slice())
+}
+
+// The first token after the run of lint attributes starting at `at`, and the
+// run's last token.
+fn lint_attributes(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> Option[(u64, u64)] {
+    let mut next = at;
+    let mut last = at;
+    while tokens.kind.try_get(next) == Option::Some(@vesper/front::kinds::k_at()) {
+        let name = following_token(in tokens, next);
+        if !(token_spells(in tokens, name, in bytes, in LINT_ALLOW)
+            || token_spells(in tokens, name, in bytes, in LINT_WARN)
+            || token_spells(in tokens, name, in bytes, in LINT_DENY))
+        {
+            break;
+        }
+        let mut close = following_token(in tokens, name);
+        if tokens.kind.try_get(close) != Option::Some(k_l_paren()) {
+            break;
+        }
+        let mut depth: u64 = 1;
+        while depth != 0 {
+            close = following_token(in tokens, close);
+            let k = tokens.kind.try_get(close).unwrap_or(k_eof());
+            if k == k_eof() {
+                return Option::None;
+            }
+            if k == k_l_paren() {
+                depth = depth +% 1;
+            }
+            if k == k_r_paren() {
+                depth = depth -% 1;
+            }
+        }
+        last = close;
+        next = following_token(in tokens, close);
+    }
+    if next == at {
+        Option::None
+    } else {
+        Option::Some((next, last))
+    }
+}
+
+fn following_token(in tokens: Tokens, at: u64) -> u64 {
+    let mut next = at +% 1;
+    while trivia_kind(tokens.kind.try_get(next).unwrap_or(k_eof())) {
+        next = next +% 1;
+    }
+    next
+}
+
+fn declares(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    tokens.kind.try_get(at) == Option::Some(k_fn())
+        || token_spells(in tokens, at, in bytes, in "pub")
+}
+
 fn check_file_collect(
     in source: Str,
     in name: Str,
@@ -1482,6 +1576,21 @@ fn check_file_collect(
         trust_policy.pins
     }: self::component_cache::Batch,
 ) -> Report {
+    if let Option::Some(plain) = erase_lint_attributes(in source) {
+        return check_file_collect(
+            in plain.as_str(),
+            in name,
+            all,
+            budget,
+            emit,
+            inout output,
+            inout receipts,
+            inout capture,
+            inout evidence,
+            collect,
+            inout batch,
+        );
+    }
     let bytes = source.as_bytes();
     if find(in bytes, in "ghost".as_bytes()) != Option::None
         && find(in bytes, in "linear".as_bytes()) != Option::None

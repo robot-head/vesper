@@ -64,7 +64,11 @@ theorem lower_short (cmp : WordCompare) (b : Array UInt8) (p n w : UInt64) (fuel
 theorem lower_long (cmp : WordCompare) (b : Array UInt8) (p n w : UInt64) (long : ¬n ≤ 8) :
     ¬is_cast_target_word (openLower cmp b p n w) false := by
   simp only [openLower, Id.run, pure, long, decide_false, Bool.false_eq_true, ite_false]
-  repeat' first | decide | split
+  -- The branches of `lower_word` are walked by structure: `split` does not
+  -- finish on a chain this long.
+  repeat' first
+    | decide
+    | refine iteInduction (motive := fun x => ¬is_cast_target_word x false) (fun _ => ?_) (fun _ => ?_)
 
 theorem span_size {b : Array UInt8} {p stop : UInt64} {t : String} (span : NameSpan b p stop t) :
     (stop-p).toNat = t.toUTF8.data.size := by

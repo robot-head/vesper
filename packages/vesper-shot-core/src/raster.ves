@@ -1,9 +1,20 @@
 // Paints a card scene into an RGBA pixmap at a whole-number scale.
 use self::callouts::at_u64;
+use @vesper-std/core::pulse::Pulse;
 use self::fixed::{at_f32, at_u64 as seq_u64, is_zero, same_value};
-use self::font::Font;
+use self::font::{Font, vertical_bounds};
 use self::glyf::glyph_path;
-use self::png::{begin_png, feed_png, finish_png};
+use self::png::{
+    Block,
+    HALF_BANDS,
+    band_bounds,
+    band_count,
+    begin_png,
+    block,
+    feed_png,
+    finish_blocks,
+    join,
+};
 use self::rpath::{
     RPath,
     path_bounds,
@@ -51,7 +62,7 @@ use self::scene::{
     Scene,
 };
 use self::scripts::{ARABIC, DEVANAGARI, GLYPH_BITS, GLYPH_MASK, HEBREW, THAI};
-use self::stroke::wavy_path;
+use self::stroke::{WAVE_EXTENT, wavy_path};
 
 const OPAQUE: u64 = 255;
 // The straight middle, left and right pieces of a rounded rect, and its corners.
@@ -281,7 +292,14 @@ fn empty_backdrop() -> Backdrop {
 // interior. Rasterize the corners once with a one-pixel strip between
 // them. Translating the device control points by integral pixels preserves
 // subpixel rounding. Fall back to normal painting if there is no such strip.
-fn background(in scene: Scene, width: u64, height: u64, scale: f32) -> Backdrop {
+fn background(
+    in scene: Scene,
+    width: u64,
+    height: u64,
+    scale: f32,
+    row_start: u64,
+    row_end: u64,
+) -> Backdrop {
     if scene.kinds.is_empty()
         || at_u64(in scene.kinds, 0) != PRIM_RECT
         || at_u64(in scene.alphas, 0) != OPAQUE
@@ -323,7 +341,26 @@ fn background(in scene: Scene, width: u64, height: u64, scale: f32) -> Backdrop 
     {
         return empty_backdrop();
     }
-    let mut patch = pixmap_new(width -% saturating_u64(dx), height -% saturating_u64(dy));
+    // Every band touches at most the two curved ends and one repeatable
+    // row. Clip the patch too, keeping the original device coordinates.
+    let cut = saturating_u64(dy);
+    let patch_height = height -% cut;
+    let middle = saturating_u64(v);
+    let start = if row_start < middle {
+        row_start
+    } else {
+        middle
+    };
+    let stop = if row_end <= middle +% cut {
+        middle +% 1
+    } else {
+        row_end -% cut
+    };
+    let mut patch = pixmap_new(width -% saturating_u64(dx), stop -% start);
+    patch.first = start;
+    patch.limit = stop;
+    patch.height = patch_height;
+    patch.win_h = patch_height;
     pixmap_fill(inout patch, in canvas);
     for i in first..end {
         let mut p = shadow_path(in scene, i);
@@ -380,42 +417,68 @@ pub fn paint_scene(in scene: Scene, in font: Font, scale_px: u64) -> Pixmap {
     let height = scene.height_px *% scale_px;
     let mut pm = pixmap_new(width, height);
     let scale = nearest_f32(scale_px);
-    let bg = background(in scene, width, height, scale);
+    let bg = background(in scene, width, height, scale, 0, height);
     let mut cache = outlines_new(false);
     paint_strip(inout pm, in scene, in font, scale, in bg, inout cache);
     pm
 }
 
-// A smaller strip saves little memory below one MiB of RGBA8, and
-// redrawing the primitives for more than six strips costs extra scans.
-const MIN_STRIP_PIXELS: u64 = 262144;
-const MAX_STRIPS: u64 = 6;
+// Each worker holds at most one MiB of RGBA8 rows, or a single
+// oversized row. Outline and compression state live across strips.
+const MAX_STRIP_PIXELS: u64 = 262144;
+// Keep one device pixel on both sides for subpixel coverage.
+const CLIP_FRINGE: f32 = 1.0;
+const HALVES: u64 = 2;
 
-// Paint and encode in device-space strips. Limit the number of visits
-// to each primitive and keep one raster window for the entire card.
-pub fn paint_png(in scene: Scene, in font: Font, scale_px: u64) -> ChunkSeq[u8] {
+fn paint_band(in scene: Scene, in font: Font, scale_px: u64, i: u64) -> Block {
     let width = scene.width_px *% scale_px;
     let height = scene.height_px *% scale_px;
     let scale = nearest_f32(scale_px);
-    let bg = background(in scene, width, height, scale);
-    let mut want = (height +% MAX_STRIPS -% 1) / MAX_STRIPS;
-    while want < height && want *% width < MIN_STRIP_PIXELS {
-        want = want +% want;
+    let (start, limit) = band_bounds(width, height, i);
+    let bg = background(in scene, width, height, scale, start, limit);
+    let len = limit -% start;
+    let mut step = len;
+    while step > 1 && width *% step > MAX_STRIP_PIXELS {
+        step = (step +% 1) / HALVES;
     }
-    let step = if want < height { want } else { height };
     let mut pm = pixmap_new(width, step);
     pm.height = height;
     pm.win_h = height;
+    pm.first = start;
     let mut cache = outlines_new(true);
-    let mut rows = begin_png(width, height);
-    while pm.first < height {
+    let mut rows = begin_png(width, len);
+    while pm.first < limit {
         let next = pm.first +% step;
-        pm.limit = if next < height { next } else { height };
+        pm.limit = if next < limit { next } else { limit };
         paint_strip(inout pm, in scene, in font, scale, in bg, inout cache);
         rows = feed_png(sink rows, in pm.data.as_slice(), pm.limit -% pm.first);
         pm.first = pm.limit;
     }
-    finish_png(sink rows)
+    block(sink rows)
+}
+
+fn paint_pair(in scene: Scene, in font: Font, scale_px: u64, i: u64) -> Block {
+    let (left, right) = Pulse::scope(
+        || paint_band(in scene, in font, scale_px, i),
+        || paint_band(in scene, in font, scale_px, i +% 1),
+    );
+    join(sink left, sink right)
+}
+
+// Borrow immutable geometry, shape and encode independent row ranges,
+// then join in display order regardless of worker completion order.
+pub fn paint_png(in scene: Scene, in font: Font, scale_px: u64) -> ChunkSeq[u8] {
+    let width = scene.width_px *% scale_px;
+    let height = scene.height_px *% scale_px;
+    if band_count(width, height) == 1 {
+        let part = paint_band(in scene, in font, scale_px, 0);
+        return finish_blocks(sink part, width, height);
+    }
+    let (top, bottom) = Pulse::scope(
+        || paint_pair(in scene, in font, scale_px, 0),
+        || paint_pair(in scene, in font, scale_px, HALF_BANDS),
+    );
+    finish_blocks(join(sink top, sink bottom), width, height)
 }
 
 // Store the unscaled outlines once per card. The prime slot count keeps
@@ -536,6 +599,7 @@ fn paint_strip(
     let units = nearest_f32(font.units_per_em);
     let canvas_w = nearest_f32(scene.width_px);
     let canvas_h = nearest_f32(scene.height_px);
+    let (low, high) = vertical_bounds(in font);
     let mut sc = scan_scratch_new();
     let mut glyph = rpath_new();
     let mut i = bg.end;
@@ -548,6 +612,10 @@ fn paint_strip(
             let y = nums_at(in scene, i, SLOT_Y);
             let w = nums_at(in scene, i, SLOT_WIDTH);
             let h = nums_at(in scene, i, SLOT_HEIGHT);
+            if y * scale >= limit + CLIP_FRINGE || (y + h) * scale <= first - CLIP_FRINGE {
+                i = i +% 1;
+                continue;
+            }
             let covers = x <= 0.0 && y <= 0.0 && w >= canvas_w && h >= canvas_h;
             if covers && alpha == OPAQUE {
                 let paint = paint_rgba8(rgb, OPAQUE);
@@ -570,6 +638,14 @@ fn paint_strip(
             let paint = paint_rgba8(rgb, alpha);
             fill_user(inout pm, inout p, scale, true, in paint, true);
         } else if kind == PRIM_CIRCLE {
+            let cy = nums_at(in scene, i, SLOT_Y);
+            let radius = nums_at(in scene, i, SLOT_RADIUS);
+            if (cy - radius) * scale >= limit + CLIP_FRINGE
+                || (cy + radius) * scale <= first - CLIP_FRINGE
+            {
+                i = i +% 1;
+                continue;
+            }
             let mut p = rpath_new();
             path_push_circle(
                 inout p,
@@ -599,6 +675,12 @@ fn paint_strip(
             let x0 = nums_at(in scene, i, SLOT_X);
             let x1 = nums_at(in scene, i, SLOT_Y);
             let y = nums_at(in scene, i, SLOT_WAVE_Y);
+            if (y - WAVE_EXTENT) * scale >= limit + CLIP_FRINGE
+                || (y + WAVE_EXTENT) * scale <= first - CLIP_FRINGE
+            {
+                i = i +% 1;
+                continue;
+            }
             let mut p = rpath_new();
             wavy_path(inout p, x0, x1, y, scale);
             let paint = paint_rgba8(rgb, alpha);
@@ -606,6 +688,8 @@ fn paint_strip(
         } else if kind == PRIM_TEXT {
             let font_px = nums_at(in scene, i, SLOT_FONT_SIZE);
             let k = font_px / units;
+            let top_y = high * k;
+            let bottom_y = low * k;
             let paint = paint_rgba8(rgb, OPAQUE);
             let from = at_u64(in scene.glyph_at, i);
             let to = at_u64(in scene.glyph_end, i);
@@ -614,6 +698,14 @@ fn paint_strip(
                 let id = seq_u64(in scene.glyph_ids, g);
                 let gx = at_f32(in scene.glyph_xs, g);
                 let gy = at_f32(in scene.glyph_ys, g);
+                if id <= GLYPH_MASK
+                    && low < high
+                    && ((gy - top_y) * scale >= limit + CLIP_FRINGE
+                        || (gy - bottom_y) * scale <= first - CLIP_FRINGE)
+                {
+                    g = g +% 1;
+                    continue;
+                }
                 let drawn = outline_for(
                     in scene,
                     in font,
