@@ -3,13 +3,13 @@
 import { parseVesper } from './vesper-parse.js';
 import {
   INT_SPECS, wrapInt, coerceValue, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
-  EffectSignal, RUNTIME_ERROR, evalIntBinOp, evalFloatBinOp, evalCast,
+  EffectSignal, RUNTIME_ERROR, INDEX_OUT_OF_BOUNDS, evalIntBinOp, evalFloatBinOp, evalCast,
   someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput, compilerDisplay,
 } from './vesper-runtime.js';
 import {
   indexProgram, inferOwnershipMode, consumeBox, captureSnapshot, formatMacroVarName,
 } from './vesper-heap.js';
-import { tryCallBuiltinPath, tryCallBuiltinMethod } from './vesper-builtins.js';
+import { tryCallBuiltinPath, tryCallBuiltinMethod, elementLoan } from './vesper-builtins.js';
 
 export function extractDeclarations(ast) {
   const decls = {
@@ -527,6 +527,11 @@ export class Tracer {
     return false;
   }
 
+  elementLoanOf(scrut, frame) {
+    if (scrut.kind !== 'method_call' || scrut.method !== 'try_get_mut') return null;
+    return elementLoan(this, this.resolvePlace(scrut.receiver, frame), scrut.args[0], frame);
+  }
+
   execBlock(block, parentFrame, label = null) {
     const scopeFrame = parentFrame;
     // Assignment writes into a binding; only a new `let` replaces one.
@@ -697,11 +702,12 @@ export class Tracer {
       }
 
       case 'match': {
-        const isScrutBorrow = expr.isInout || (
+        const loan = this.elementLoanOf(expr.scrut, frame);
+        const isScrutBorrow = loan !== null || expr.isInout || (
           expr.scrut.kind === 'path' && expr.scrut.segs.length === 1 &&
           ['in', 'inout'].includes(this.findBinding(frame, expr.scrut.segs[0])?.binding.passMode)
         );
-        const place = isScrutBorrow ? this.resolvePlace(expr.scrut, frame) : null;
+        const place = loan ?? (isScrutBorrow ? this.resolvePlace(expr.scrut, frame) : null);
         const scrut = place ? place.get() : this.evalArgValue(expr.scrut, frame, 'sink');
         for (const arm of expr.arms) {
           const matched = new Map();
@@ -1108,7 +1114,7 @@ export class Tracer {
           return (idx >= 0 && idx < items.length) ? someVal(deepCloneValue(items[idx])) : noneVal();
         }
         if (idx < 0 || idx >= items.length) {
-          return this.performEffect('Fail', 'raise', [{ tag: 'enum', enumName: RUNTIME_ERROR, variant: 'BoundsCheck', shape: 'unit', fields: {} }], null, expr.line);
+          return this.performEffect('Fail', 'raise', [{ tag: 'enum', enumName: RUNTIME_ERROR, variant: INDEX_OUT_OF_BOUNDS, shape: 'unit', fields: {} }], null, expr.line);
         }
         return deepCloneValue(items[idx]);
       }
