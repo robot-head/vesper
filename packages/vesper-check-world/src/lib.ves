@@ -97,7 +97,7 @@ use @vesper/check-collect::{
     word32,
 };
 use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT};
-use @vesper/check-data::input::WORLD_OPEN_ENUMS;
+use @vesper/check-data::input::{WORLD_ATOMIC_PRELUDE, WORLD_OPEN_ENUMS};
 use @vesper/check-data::names::{
     GENERATOR_FRAME_PREFIX,
     GENERATOR_OWNED_METHOD_FRAME_PREFIX,
@@ -811,12 +811,26 @@ fn fip_active(in w: Collected) -> bool {
     }
 }
 
-// `Enc::world`: `fip::active`, the ADTs, the effects, then the empty
+// The declaration must be from the synthetic prelude; its spelling and
+// layout are also available to user-defined types.
+fn atomic_active(in w: Collected) -> bool {
+    match w.c.adts.keys.lookup(in "Atomic") {
+        Option::Some(sym) => entry_at(in w.c.adts, sym.id()).src == SRC_ATOMICS,
+        Option::None => false,
+    }
+}
+
+// `Enc::world`: the prelude flags, the ADTs, the effects, then the empty
 // expression type and operation tables.
 fn world_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
     let open = !w.s.module.open_enums.is_empty();
     let open_flag: u64 = if open { WORLD_OPEN_ENUMS } else { 0 };
-    r#out.push(flag(fip_active(in w)) | open_flag);
+    let atomic_flag: u64 = if atomic_active(in w) {
+        WORLD_ATOMIC_PRELUDE
+    } else {
+        0
+    };
+    r#out.push(flag(fip_active(in w)) | open_flag | atomic_flag);
     let adts = sorted_keys(in w.c.adts);
     r#out.push(adts.len());
     for i in 0..adts.len() {
@@ -1907,6 +1921,32 @@ fn generator_step(in key: Str) -> bool {
 }
 
 test {
+    use @vesper/check-data::input::{Reader, read_ctx};
+    use @vesper/check-data::util::stream_bytes;
+
+    fn encoded_atomic_origin(in source: Str, active: bool) -> bool {
+        let words = typing_input_words(in source);
+        if words.try_get(0) != Option::Some(1) {
+            return false;
+        }
+        let bytes = stream_bytes(in words, 1);
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in bytes.as_slice());
+        ctx.world.atomic_prelude == active
+    }
+
+    fn test_atomic_origin_is_serialized_not_inferred_from_shape() -> bool {
+        encoded_atomic_origin(
+            in "fn main() -> u64 { let c = Atomic::new(5u64); c.load(MemoryOrder::SeqCst) }",
+            true,
+        )
+            && encoded_atomic_origin(
+                in "struct Atomic[T: mod copy] { cell: ChunkSeq[T] } fn main() -> u64 { let mut cell = ChunkSeq::new[u64](); cell.push(9); let a: Atomic[u64] = Atomic { cell }; 42 }",
+                false,
+            )
+            && encoded_atomic_origin(in "fn main() -> u64 { 42 }", false)
+    }
+
     fn test_generator_in_dependency() -> bool {
         generator_step(in "_generator_frame_items::next")
             && generator_step(in "example__limits___1generator_1frame_1items::next")

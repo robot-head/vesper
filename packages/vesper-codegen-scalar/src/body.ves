@@ -8843,9 +8843,8 @@ impl Gen {
         if rnode.kind != TyKind::Named || rnode.n != 1 {
             return false;
         }
-        // Only the prelude's `Atomic[T] { cell: ChunkSeq[T] }` is intercepted
-        // (`atomics::intercepted`): a program's own type of that name keeps
-        // its methods.
+        // The caller checks prelude provenance. The cell must also have
+        // the physical layout required by the atomic emitter.
         if !self.body_atomic_shape(receiver) {
             return false;
         }
@@ -9768,10 +9767,19 @@ impl Gen {
             // Emitted with no callee word, as a builtin is.
             builtin_calls.push(call);
         } else if i.op == Op::Call
-            && get(in self.tables.atomic_ops, n32(self.program.op(i.a))) != 0
+            && atomic_operation(
+                in self.ctx.world,
+                in self.tables.atomic_ops,
+                n32(self.program.op(i.a)),
+            )
+                != 0
         {
             kind = INST_ATOMIC;
-            let code = get(in self.tables.atomic_ops, n32(self.program.op(i.a)));
+            let code = atomic_operation(
+                in self.ctx.world,
+                in self.tables.atomic_ops,
+                n32(self.program.op(i.a)),
+            );
             if !self.body_atomic(in h, i, code, inout ops, inout extra) {
                 return false;
             }
@@ -17793,7 +17801,33 @@ pub fn fn_scan_bound_insert(
     }
 }
 
+// The symbol table describes spelling, not provenance. In a world where
+// the prelude is absent, identically named methods stay ordinary calls.
+fn atomic_operation(in world: World, in operations: ChunkSeq[u32], symbol: u32) -> u32 {
+    if world.atomic_prelude {
+        get(in operations, symbol)
+    } else {
+        0
+    }
+}
+
 test {
+    use @vesper/check-data::input::ctx_new;
+    use @vesper/check-data::world::set_by_symbol;
+
+    fn test_atomic_planner_selects_only_prelude_methods() -> bool {
+        let mut ctx = ctx_new();
+        let load = ctx.names.intern(in "Atomic::load".as_bytes());
+        let unknown = ctx.names.intern(in "Atomic::read".as_bytes());
+        let mut operations = ChunkSeq::new[u32]();
+        set_by_symbol(inout operations, load, ATOMIC_LOAD);
+        let ordinary = atomic_operation(in ctx.world, in operations, load);
+        ctx.world.atomic_prelude = true;
+        ordinary == 0
+            && atomic_operation(in ctx.world, in operations, load) == ATOMIC_LOAD
+            && atomic_operation(in ctx.world, in operations, unknown) == 0
+    }
+
     fn positive_value(in x: u64) -> bool {
         x != 0
     }
