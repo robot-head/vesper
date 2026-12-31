@@ -107,9 +107,11 @@ enum Label: _ {
     LitExit = 10,
     Vectors = 11,
     Putc = 12,
+    Ticks = 13,
+    Frequency = 14,
 }
 
-const LABELS: u64 = 13;
+const LABELS: u64 = 15;
 
 // Symbols the stub imports or defines (`names` order of `symbol_text`).
 enum Symbol: _ {
@@ -121,6 +123,8 @@ enum Symbol: _ {
     BssStart = 5,
     BssEnd = 6,
     Putc = 7,
+    Ticks = 8,
+    Frequency = 9,
 }
 
 pub fn symbol_text(symbol: u64) -> Str {
@@ -138,6 +142,10 @@ pub fn symbol_text(symbol: u64) -> Str {
         "__bss_start"
     } else if symbol == Symbol::Putc {
         "vesper_board_putc"
+    } else if symbol == Symbol::Ticks {
+        "vesper_board_ticks"
+    } else if symbol == Symbol::Frequency {
+        "vesper_board_frequency"
     } else {
         "__bss_end"
     }
@@ -366,6 +374,13 @@ const CSR_MTVAL: u32 = 835;
 const CSR_MHARTID: u32 = 0xf14;
 
 const RV_WFI: u32 = 0x10500073;
+// `rdtime a0` and `ret`.
+const RV_RDTIME_A0: u32 = 0xc0102573;
+const RV_RET: u32 = 0x00008067;
+// The `time` counter of QEMU's `virt` board runs at 10 MHz: `lui a0` and
+// `addi a0, a0` halves of that rate.
+const RV_TIME_HZ_UPPER: u32 = 0x989;
+const RV_TIME_HZ_LOWER: u32 = 0x680;
 
 fn rv_i(op: u32, f3: u32, rd: u32, rs1: u32, imm: u32) -> u32 {
     (imm << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
@@ -477,6 +492,13 @@ fn riscv(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
     } else {
         return false;
     }
+    asm.label(Label::Ticks);
+    let t0 = asm.word(RV_RDTIME_A0);
+    let t1 = asm.word(RV_RET);
+    asm.label(Label::Frequency);
+    let f0 = asm.word(rv_lui(A0, RV_TIME_HZ_UPPER));
+    let f1 = asm.word(rv_i(RvOpcode::OpImm, 0, A0, A0, RV_TIME_HZ_LOWER));
+    let f2 = asm.word(RV_RET);
     asm.literal(Label::LitStackTop, Symbol::StackTop, RelType::Riscv64);
     asm.literal(Label::LitBssStart, Symbol::BssStart, RelType::Riscv64);
     asm.literal(Label::LitBssEnd, Symbol::BssEnd, RelType::Riscv64);
@@ -490,6 +512,10 @@ fn riscv(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
 
 const A64_ISB: u32 = 0xd5033fdf;
 const A64_WFE: u32 = 0xd503205f;
+// `mrs x0, cntvct_el0`, `mrs x0, cntfrq_el0` and `ret`.
+const A64_MRS_X0_CNTVCT: u32 = 0xd53be040;
+const A64_MRS_X0_CNTFRQ: u32 = 0xd53be000;
+const A64_RET: u32 = 0xd65f03c0;
 
 impl Asm {
     fn a64_ldr_lit(inout self.{code, fixups}, rt: u32, label: u64) {
@@ -574,6 +600,14 @@ fn aarch64(inout asm: Asm, exit: u64, exit_base: u64) {
     } else {
         asm.a64_b(Label::Park);
     }
+    // The generic timer's virtual count, after the instructions before it.
+    asm.label(Label::Ticks);
+    let t0 = asm.word(A64_ISB);
+    let t1 = asm.word(A64_MRS_X0_CNTVCT);
+    let t2 = asm.word(A64_RET);
+    asm.label(Label::Frequency);
+    let f0 = asm.word(A64_MRS_X0_CNTFRQ);
+    let f1 = asm.word(A64_RET);
     asm.literal(Label::LitStackTop, Symbol::StackTop, RelType::Aarch64Abs64);
     asm.literal(Label::LitBssStart, Symbol::BssStart, RelType::Aarch64Abs64);
     asm.literal(Label::LitBssEnd, Symbol::BssEnd, RelType::Aarch64Abs64);
@@ -719,6 +753,24 @@ fn x86_enter_long_mode(inout asm.{broken, code}: Asm) {
     asm.hex(in "e8 00 00 00 00 58 05 0a 00 00 00 6a 08 50 cb");
 }
 
+// The time-stamp counter's rate, measured over 10 ms of the PIT's channel 2.
+fn x86_frequency(inout asm.{broken, code}: Asm) {
+    // Gate the channel on with the speaker off: in al, 0x61; and al, 0xfc;
+    // or al, 1; out 0x61, al.
+    asm.hex(in "e4 61 24 fc 0c 01 e6 61");
+    // Channel 2 counts 11932 ticks of 1193182 Hz once: mov al, 0xb0;
+    // out 0x43, al; then the count's low and high bytes to port 0x42.
+    asm.hex(in "b0 b0 e6 43 b0 9c e6 42 b0 2e e6 42");
+    // rdtsc; shl rdx, 32; or rax, rdx; mov rsi, rax
+    asm.hex(in "0f 31 48 c1 e2 20 48 09 d0 48 89 c6");
+    // Until port 0x61 reports the count's end: in al, 0x61; test al, 0x20;
+    // jz back.
+    asm.hex(in "e4 61 a8 20 74 fa");
+    // The cycles in 10 ms, times 100: rdtsc; shl; or; sub rax, rsi;
+    // imul rax, rax, 100; ret.
+    asm.hex(in "0f 31 48 c1 e2 20 48 09 d0 48 29 f0 48 6b c0 64 c3");
+}
+
 // `x86_64(board)`: the entry, the exception vectors and the board routines.
 fn x86_64(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
     if exit != Exit::DebugExit && exit != Exit::Park {
@@ -786,6 +838,11 @@ fn x86_64(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
     asm.hex(in "ec a8 20 74 fb");
     asm.op32(in "ba", X86_COM1);
     asm.hex(in "89 f8 ee c3"); // mov eax, edi; out dx, al; ret
+    asm.label(Label::Ticks);
+    // rdtsc; shl rdx, 32; or rax, rdx; ret
+    asm.hex(in "0f 31 48 c1 e2 20 48 09 d0 c3");
+    asm.label(Label::Frequency);
+    x86_frequency(inout asm.{broken, code});
     true
 }
 
@@ -806,16 +863,21 @@ pub fn stub_object(target: u64, exit: u64, exit_base: u64, e_flags: u32) -> Chun
         aarch64(inout asm, exit, exit_base);
     }
     asm.resolve();
-    // Symbols: `_start`, `vesper_board_exit` and, on x86_64,
-    // `vesper_board_putc`; then each relocation target in first-use order.
+    // Symbols: `_start`, `vesper_board_exit`, the clock's two routines and,
+    // on x86_64, `vesper_board_putc`; then each relocation target in
+    // first-use order.
     let mut offsets = ChunkSeq::new[u64]();
     offsets.push(asm.label_at(Label::Start));
     offsets.push(asm.label_at(Label::Exit));
+    offsets.push(asm.label_at(Label::Ticks));
+    offsets.push(asm.label_at(Label::Frequency));
     let putc_offset = asm.label_at(Label::Putc);
     // All fixups are resolved. Reuse the label slots for the symbol index.
     asm.labels.clear();
     asm.labels.push(Symbol::Start);
     asm.labels.push(Symbol::Exit);
+    asm.labels.push(Symbol::Ticks);
+    asm.labels.push(Symbol::Frequency);
     if target == Target::X86_64 {
         offsets.push(putc_offset);
         asm.labels.push(Symbol::Putc);
