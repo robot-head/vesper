@@ -5,9 +5,14 @@
 // exponent, a magnitude past both) is a float to serde_json, shown in its
 // shortest printing.
 use self::validate::text_of;
-use @vesper/json-doc::json::{ARRAY, BOOL, Doc, NUMBER, OBJECT, STRING, put, put_string, put_u64};
-use @vesper/json-doc::raw::{
-    NONE,
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NUMBER,
+    Node,
+    OBJECT,
+    STRING,
     entries,
     entry_key,
     entry_value,
@@ -17,6 +22,9 @@ use @vesper/json-doc::raw::{
     items,
     kind,
     non_integer_text,
+    put,
+    put_string,
+    put_u64,
     u64_value,
 };
 use @vesper/serde::{number_decode, number_pow5};
@@ -41,8 +49,16 @@ fn byte_at(in b: Slice[u8], i: u64) -> u8 {
     b.try_get(i).unwrap_or(0)
 }
 
+// The node at `i` of a node list.
+pub fn node_at(in nodes: Slice[Node], i: u64) -> Node {
+    match nodes.try_get(i) {
+        Option::Some(node) => node,
+        Option::None => Option::None,
+    }
+}
+
 // Whether the key node `a` orders before `b` (`String`'s order).
-fn key_before(in doc: Doc, a: u64, b: u64) -> bool {
+fn key_before(in doc: Doc, a: Node, b: Node) -> bool {
     let left = text_of(in doc, a);
     let right = text_of(in doc, b);
     let shared = if left.len() < right.len() {
@@ -60,14 +76,14 @@ fn key_before(in doc: Doc, a: u64, b: u64) -> bool {
     left.len() < right.len()
 }
 
-fn same_key(in doc: Doc, a: u64, b: u64) -> bool {
+fn same_key(in doc: Doc, a: Node, b: Node) -> bool {
     !key_before(in doc, a, b) && !key_before(in doc, b, a)
 }
 
 // The members of an object as a `serde_json::Map` holds them: one per key,
 // in key order, as pairs of (key node, value node).
-pub fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
-    let mut sorted: ChunkSeq[u64] = ChunkSeq::new[u64]();
+pub fn members(in doc: Doc, object: Node) -> ChunkSeq[Node] {
+    let mut sorted: ChunkSeq[Node] = ChunkSeq::new[Node]();
     for i in 0..entries(in doc, object) {
         let key = entry_key(in doc, object, i);
         let value = entry_value(in doc, object, i);
@@ -79,7 +95,7 @@ pub fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
             if at >= count {
                 break;
             }
-            let other = sorted.try_get((at *% MEMBER_WORDS) +% MEMBER_KEY_AT).unwrap_or(NONE);
+            let other = node_at(in sorted.as_slice(), (at *% MEMBER_WORDS) +% MEMBER_KEY_AT);
             if same_key(in doc, other, key) {
                 let _ = sorted.try_set((at *% MEMBER_WORDS) +% MEMBER_VALUE_AT, value);
                 placed = true;
@@ -91,14 +107,14 @@ pub fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
             at = at +% 1;
         }
         if !placed {
-            let mut next: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut next: ChunkSeq[Node] = ChunkSeq::new[Node]();
             for j in 0..(at *% MEMBER_WORDS) {
-                next.push(sorted.try_get(j).unwrap_or(NONE));
+                next.push(node_at(in sorted.as_slice(), j));
             }
             next.push(key);
             next.push(value);
             for j in (at *% MEMBER_WORDS)..sorted.len() {
-                next.push(sorted.try_get(j).unwrap_or(NONE));
+                next.push(node_at(in sorted.as_slice(), j));
             }
             sorted = next;
         }
@@ -107,7 +123,7 @@ pub fn members(in doc: Doc, object: u64) -> ChunkSeq[u64] {
 }
 
 // A negative integer: `-0` is a float to serde_json, so not one.
-pub fn negative_value(in doc: Doc, node: u64) -> Option[i64] {
+pub fn negative_value(in doc: Doc, node: Node) -> Option[i64] {
     match i64_value(in doc, node) {
         Option::Some(n) => {
             if n < 0 { Option::Some(n) } else { Option::None }
@@ -117,21 +133,21 @@ pub fn negative_value(in doc: Doc, node: u64) -> Option[i64] {
 }
 
 // The number of members `members` has.
-pub fn member_count(in pairs: Slice[u64]) -> u64 {
+pub fn member_count(in pairs: Slice[Node]) -> u64 {
     pairs.len() / MEMBER_WORDS
 }
 
-pub fn member_key(in pairs: Slice[u64], i: u64) -> u64 {
-    pairs.try_get((i *% MEMBER_WORDS) +% MEMBER_KEY_AT).unwrap_or(NONE)
+pub fn member_key(in pairs: Slice[Node], i: u64) -> Node {
+    node_at(in pairs, (i *% MEMBER_WORDS) +% MEMBER_KEY_AT)
 }
 
-pub fn member_value(in pairs: Slice[u64], i: u64) -> u64 {
-    pairs.try_get((i *% MEMBER_WORDS) +% MEMBER_VALUE_AT).unwrap_or(NONE)
+pub fn member_value(in pairs: Slice[Node], i: u64) -> Node {
+    node_at(in pairs, (i *% MEMBER_WORDS) +% MEMBER_VALUE_AT)
 }
 
 // The binary64 bits of a number that is not an integer of the model: none
 // when its digits do not decide them.
-pub fn float_bits_of(in doc: Doc, node: u64) -> Option[u64] {
+pub fn float_bits_of(in doc: Doc, node: Node) -> Option[u64] {
     let mut written: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !non_integer_text(in doc, node, inout written) {
         return Option::None;
@@ -147,7 +163,7 @@ pub fn float_bits_of(in doc: Doc, node: u64) -> Option[u64] {
 
 // `value.to_string()`: the compact JSON of `node`, false for a number whose
 // bits its digits do not decide.
-pub fn put_display(inout r#out: ChunkSeq[u8], in doc: Doc, node: u64) -> bool {
+pub fn put_display(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node) -> bool {
     let k = kind(in doc, node);
     if k == BOOL {
         if is_true(in doc, node) {
