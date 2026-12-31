@@ -188,3 +188,78 @@ pub use self::view::{
     view_write_u128,
     view_write_u64,
 };
+
+test {
+    fn prepared_slice_data_refuses(in library: Library, f: Function) -> bool {
+        let mut args = ChunkSeq::new[RawArgument]();
+        args.push(RawArgument::RawBits { bits: 0 });
+        args.push(RawArgument::RawSlice { address: 4096, length: 4 });
+        args.push(RawArgument::RawBits { bits: 4 });
+        // The descriptor has no authenticated length-parameter association.
+        let owner: u64 = 42;
+        match prepare_call(in library, f, sink args, owner) {
+            Preparation::Refused(failure) => match failure.argument {
+                Option::Some(1) => match failure.error {
+                    ValidationError::ArgumentKind =>
+                        failure.owner == 42 && failure.arguments.len() == 3,
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn native_abi_has_separate_count(in library: Library, f: Function) -> bool {
+        let abi = abi_signature(in library, f);
+        abi.parameters.len() == 3
+            && (
+                match abi.parameters.try_get(0) {
+                    Option::Some(AbiType::AbiInteger(Scalar::U64)) => true,
+                    _ => false,
+                }
+            )
+            && (
+                match abi.parameters.try_get(1) {
+                    Option::Some(AbiType::AbiPointer) => true,
+                    _ => false,
+                }
+            )
+            && (
+                match abi.parameters.try_get(2) {
+                    Option::Some(AbiType::AbiInteger(Scalar::Usize)) => true,
+                    _ => false,
+                }
+            )
+    }
+
+    fn check_native_slice_data(in library: Library) -> bool {
+        match find_function(in library, in "copy_in".as_bytes()) {
+            Option::Some(f) =>
+                f.parameter_count == 3
+                    && (
+                        match parameter_at(in library, f, 1) {
+                            Option::Some(p) => match p.ty {
+                                ParameterType::BySliceData {
+                                    element: Scalar::U8,
+                                    access: Access::SliceIn,
+                                } => true,
+                                _ => false,
+                            },
+                            Option::None => false,
+                        }
+                    )
+                    && native_abi_has_separate_count(in library, f)
+                    && prepared_slice_data_refuses(in library, f),
+            Option::None => false,
+        }
+    }
+
+    fn test_native_slice_data_descriptor_is_not_a_packed_slice() -> bool {
+        let source = "sys module shared; link system \"c\"; fn copy_in(address: u64, @len_elems(bytes_len) in bytes: *const [u8], bytes_len: usize) -> u64;";
+        match parse(in source.as_bytes(), "x86_64-unknown-linux-gnu") {
+            Result::Ok(library) => check_native_slice_data(in library),
+            Result::Err(_) => false,
+        }
+    }
+}
