@@ -90,10 +90,9 @@ use self::reverse_ensure::{
 use self::reverse_guard::{guard_fold, guard_option_template, guard_template};
 use self::reverse_relay::recover_relay_body;
 use self::reverse_repeat::{
-    FOREST_EXTENT,
+    Extents,
     MAX_REVERSE_ARITY,
     MAX_SEQUENCE_EXTENTS,
-    NESTED_EXTENT,
     NESTED_VARIANTS,
     forest_source_extents,
     nested_source_extents,
@@ -138,7 +137,6 @@ const MAX_FOLD_BYTES: u64 = 16384;
 const MIN_PROBE_WORK: u64 = 4096;
 const MAX_PROBE_WORK: u64 = 33554432;
 const PROBE_PASSES: u64 = 32;
-const NO_NODE: u64 = 18446744073709551615;
 const EXPR_HOLE: u8 = 1;
 const BLOCK_HOLE: u8 = 2;
 const PATTERN_HOLE: u8 = 3;
@@ -184,7 +182,7 @@ copy struct ReverseSite {
     end: u64,
     author_start: u64,
     author_end: u64,
-    raw_node: u64,
+    raw_node: Option[u64],
     operator_only: bool,
     item: bool,
 }
@@ -227,11 +225,11 @@ struct Rule {
     operator: u8,
     rule_start: u64,
     rule_end: u64,
-    import_id: u64,
+    import_id: Option[u64],
     tail: u8,
     checked_candidate: bool,
     variadic: bool,
-    scope_slot: u64,
+    scope_slot: Option[u64],
     scope_tail: bool,
     unwind_scope: bool,
     // A stmt template ending in ';' includes the original terminator in the edit.
@@ -245,7 +243,7 @@ struct Matched {
     implicit_blocks: ChunkSeq[u64],
     scope_init_start: u64,
     scope_init_end: u64,
-    scope_relay_type: u64,
+    scope_relay_type: Option[u64],
     scope_relay_type_end: u64,
     scope_relay_payload_start: u64,
     scope_relay_payload_end: u64,
@@ -305,7 +303,7 @@ fn named_capture(sort: u8, token: u8) -> bool {
     }
 }
 
-fn find_hole(in rule: Rule, pos: u64, in_pattern: bool) -> u64 {
+fn find_hole(in rule: Rule, pos: u64, in_pattern: bool) -> Option[u64] {
     for i in 0..rule.holes.len() {
         let hole = hole_at(in rule.holes.as_slice(), i);
         if pos
@@ -317,7 +315,7 @@ fn find_hole(in rule: Rule, pos: u64, in_pattern: bool) -> u64 {
                 }
             )
         {
-            return i;
+            return Option::Some(i);
         }
         if !in_pattern
             && (named_hole(hole.sort) || rule.checked_candidate)
@@ -332,10 +330,10 @@ fn find_hole(in rule: Rule, pos: u64, in_pattern: bool) -> u64 {
                 hole.pattern,
             )
         {
-            return i;
+            return Option::Some(i);
         }
     }
-    NO_NODE
+    Option::None
 }
 
 // Do not infer effect or name-resolution facts from spelling. The literal
@@ -386,11 +384,19 @@ fn handler_literal(kind: u8) -> bool {
         || kind == k_question()
 }
 
+// How a rule's repetitions are expanded while it is compiled.
+copy enum Expansion {
+    // The two repetition counts.
+    FixedCounts(u64, u64),
+    // Each splice captured whole.
+    OpaqueSplices,
+}
+
 // A single nonempty items capture remains one contiguous syntax range.
-fn one_item_sequence(in pattern: ChunkSeq[u8], arity: Option[(u64, u64)]) -> bool {
+fn one_item_sequence(in pattern: ChunkSeq[u8], arity: Option[Expansion]) -> bool {
     let (first, second) = match arity {
-        Option::Some(values) => values,
-        Option::None => return false,
+        Option::Some(Expansion::FixedCounts(first, second)) => (first, second),
+        _ => return false,
     };
     if first != 1 || second != 0 {
         return false;
@@ -415,10 +421,10 @@ fn compile_rule(
     in cst: Cst,
     decl: u64,
     rule_node: u64,
-    import_id: u64,
+    import_id: Option[u64],
     in alias: ChunkSeq[u8],
     checked_candidate: bool,
-    arity: Option[(u64, u64)],
+    arity: Option[Expansion],
     in tree: ChunkSeq[u64],
     inout work: u64,
 ) -> Option[Rule] {
@@ -470,16 +476,17 @@ fn compile_rule(
         Option::None => false
     };
     let (pattern, template) = match arity {
-        Option::Some((first, second)) => {
-            if first == FOREST_EXTENT {
-                let normalized = opaque_splices(in pattern, true)?;
-                let body = opaque_splices(in template, false)?;
-                if tree.is_empty() {
-                    (normalized, body)
-                } else {
-                    specialize(in normalized, in body, 0, 0, in tree)?
-                }
-            } else if tree.is_empty() {
+        Option::Some(Expansion::OpaqueSplices) => {
+            let normalized = opaque_splices(in pattern, true)?;
+            let body = opaque_splices(in template, false)?;
+            if tree.is_empty() {
+                (normalized, body)
+            } else {
+                specialize(in normalized, in body, 0, 0, in tree)?
+            }
+        },
+        Option::Some(Expansion::FixedCounts(first, second)) => {
+            if tree.is_empty() {
                 specialize_arity(in pattern, in template, first, second)?
             } else {
                 specialize(in pattern, in template, first, second, in tree)?
@@ -540,7 +547,7 @@ fn compile_rule(
     if !checked_candidate && !handler && tail == 0 && header.effect_start.is_some() {
         return Option::None;
     }
-    let mut scope_slot = NO_NODE;
+    let mut scope_slot: Option[u64] = Option::None;
     let mut unwind_scope = false;
     let mut holes = ChunkSeq::new[Hole]();
     let mut at = if tail != 0 {
@@ -605,10 +612,10 @@ fn compile_rule(
             && (text_is(in pattern, in pt, sort_at, in "scope_syntax".as_bytes())
                 || text_is(in pattern, in pt, sort_at, in "scope_unwind_syntax".as_bytes()))
         {
-            if scope_slot != NO_NODE {
+            if scope_slot.is_some() {
                 return Option::None;
             }
-            scope_slot = holes.len();
+            scope_slot = Option::Some(holes.len());
             unwind_scope = text_is(in pattern, in pt, sort_at, in "scope_unwind_syntax".as_bytes());
             if unwind_scope {
                 UNWIND_SCOPE_HOLE
@@ -632,25 +639,25 @@ fn compile_rule(
                 return Option::None;
             }
         }
-        let mut use_at = NO_NODE;
+        let mut use_at: Option[u64] = Option::None;
         for i in 1..len(in tt) {
             if kind(in tt, sub(i, 1)) == k_dollar()
                 && same_text(in pattern, in pt, name, in template, in tt, i)
             {
                 // A repeated expression can be memoized or moved by forward
                 // expansion. A repeated block can duplicate effects and drops.
-                if use_at != NO_NODE {
+                if use_at.is_some() {
                     if !checked_candidate && !named_hole(sort) {
                         return Option::None;
                     }
                 } else {
-                    use_at = i;
+                    use_at = Option::Some(i);
                 }
             }
         }
-        if use_at == NO_NODE {
+        let Option::Some(use_at) = use_at else {
             return Option::None;
-        }
+        };
         if !checked_candidate
             && sort == PATTERN_HOLE
             && (kind(in tt, 0) != k_match() || kind(in tt, inc(use_at)) != k_fat_arrow())
@@ -718,8 +725,7 @@ fn compile_rule(
                 at = add(at, HOLE_TOKENS);
                 continue;
             }
-            let index = find_hole(in rule, inc(at), false);
-            if index == NO_NODE {
+            if find_hole(in rule, inc(at), false).is_none() {
                 return Option::None;
             }
             at = add(at, HOLE_TOKENS);
@@ -1012,13 +1018,12 @@ fn binder_reference(
 // their descendants fail, and every retry consumes the shared work budget.
 struct BoundarySearch {
     chosen: ChunkSeq[u64],
-    alternatives: ChunkSeq[u64],
+    alternatives: ChunkSeq[Option[u64]],
 }
 
 fn retry_boundary(inout search: BoundarySearch) -> bool {
     while (!search.alternatives.is_empty()) {
-        let next = search.alternatives.pop().unwrap_or(NO_NODE);
-        if next != NO_NODE {
+        if let Option::Some(next) = search.alternatives.pop().unwrap_or(Option::None) {
             search.chosen.truncate(search.alternatives.len());
             search.chosen.push(next);
             search.alternatives.clear();
@@ -1038,23 +1043,23 @@ fn sequence_boundary(
     sequence: bool,
     inout search: BoundarySearch,
     inout work: u64,
-) -> u64 {
+) -> Option[u64] {
     let expected = kind(in rule.tt, next);
     let index = search.alternatives.len();
     let mut scan = search.chosen.try_get(index).unwrap_or(first);
-    let mut boundary = NO_NODE;
-    let mut alternative = NO_NODE;
+    let mut boundary: Option[u64] = Option::None;
+    let mut alternative: Option[u64] = Option::None;
     while scan < stop && spend(inout work, 1) {
         let current = kind(in tokens, scan);
         if (sequence || scan != first)
             && current == expected
             && same_text(in rule.template, in rule.tt, next, in source, in tokens, scan)
         {
-            if boundary != NO_NODE {
-                alternative = scan;
+            if boundary.is_some() {
+                alternative = Option::Some(scan);
                 break;
             }
-            boundary = scan;
+            boundary = Option::Some(scan);
         }
         if current == k_r_paren()
             || current == k_r_brace()
@@ -1065,8 +1070,10 @@ fn sequence_boundary(
         }
         scan = tree_end(in tokens, scan);
     }
-    if index >= search.chosen.len() {
-        search.chosen.push(boundary);
+    if let Option::Some(found) = boundary {
+        if index >= search.chosen.len() {
+            search.chosen.push(found);
+        }
     }
     search.alternatives.push(alternative);
     boundary
@@ -1077,8 +1084,8 @@ copy struct UnwindScope {
     body_start: u64,
     body_end: u64,
     has_jumps: bool,
-    relay_label: u64,
-    relay_type: u64,
+    relay_label: Option[u64],
+    relay_type: Option[u64],
 }
 
 const MAX_SCOPE_FAIL_WRAPPERS: u64 = 8;
@@ -1102,8 +1109,8 @@ fn unwind_scope_body(
     );
     let mut wrappers = 0u64;
     let mut root = first;
-    let mut relay_label = NO_NODE;
-    let mut relay_type = NO_NODE;
+    let mut relay_label: Option[u64] = Option::None;
+    let mut relay_type: Option[u64] = Option::None;
     if kind(in tokens, root) == k_handle()
         && kind(in tokens, inc(root)) == k_lower()
         && kind(in tokens, add(root, 2)) == k_colon()
@@ -1116,8 +1123,8 @@ fn unwind_scope_body(
         if kind(in tokens, head) != k_in() || kind(in tokens, inc(head)) != k_l_brace() {
             return Option::None;
         }
-        relay_label = inc(root);
-        relay_type = add(root, 3);
+        relay_label = Option::Some(inc(root));
+        relay_type = Option::Some(add(root, 3));
         if !heads.try_set(wrappers, tree_end(in tokens, inc(head))) {
             return Option::None;
         }
@@ -1306,7 +1313,7 @@ fn tail_block_template(in rule: Rule) -> bool {
         && rule.expression
         && rule.operator == 0
         && !rule.variadic
-        && rule.scope_slot == NO_NODE
+        && rule.scope_slot.is_none()
         && kind(in rule.tt, 0) == k_l_brace()
         && kind(in rule.tt, 1) == k_let()
         && tree_end(in rule.tt, 0) == len(in rule.tt)
@@ -1362,7 +1369,7 @@ fn captures_template(
 ) -> Option[Matched] {
     let mut search = BoundarySearch {
         chosen: ChunkSeq::new[u64](),
-        alternatives: ChunkSeq::new[u64](),
+        alternatives: ChunkSeq::new[Option[u64]](),
     };
     while spend(inout work, inc(rule.holes.len())) {
         if let Option::Some(matched) = capture_split(
@@ -1412,8 +1419,8 @@ fn capture_split(
     let mut scope_init_start: u64 = 0;
     let mut scope_init_end: u64 = 0;
     let mut scope_has_jumps = false;
-    let mut scope_relay_label = NO_NODE;
-    let mut scope_relay_type = NO_NODE;
+    let mut scope_relay_label: Option[u64] = Option::None;
+    let mut scope_relay_type: Option[u64] = Option::None;
     let mut scope_relay_payload_start: u64 = 0;
     let mut scope_relay_payload_end: u64 = 0;
     let mut scope_resume_start: u64 = 0;
@@ -1452,7 +1459,7 @@ fn capture_split(
                 at = add(at, HOLE_TOKENS);
                 continue;
             }
-            let slot = find_hole(in rule, inc(at), false);
+            let slot = find_hole(in rule, inc(at), false)?;
             let hole = hole_at(in rule.holes.as_slice(), slot);
             if named_hole(hole.sort) && hole.template != inc(at) {
                 let lo = w64(in values, slot << 1);
@@ -1483,14 +1490,14 @@ fn capture_split(
                 scope_has_jumps = scope.has_jumps;
                 scope_relay_label = scope.relay_label;
                 scope_relay_type = scope.relay_type;
-                if scope_relay_type != NO_NODE {
-                    if kind(in tokens, inc(scope_relay_type)) != k_in() {
+                if let Option::Some(relay_type) = scope_relay_type {
+                    if kind(in tokens, inc(relay_type)) != k_in() {
                         return Option::None;
                     }
                     let (start, end) = authored_scope_relay(
                         in source,
                         in tokens,
-                        scope_relay_type,
+                        relay_type,
                         inout work,
                     )?;
                     scope_relay_payload_start = start;
@@ -1538,7 +1545,7 @@ fn capture_split(
                 let limit = if next_at == template_end {
                     stop
                 } else if kind(in rule.tt, next_at) == k_dollar() {
-                    let next_slot = find_hole(in rule, inc(next_at), false);
+                    let next_slot = find_hole(in rule, inc(next_at), false)?;
                     if hole_at(in rule.holes.as_slice(), next_slot).sort != BLOCK_HOLE {
                         return Option::None;
                     }
@@ -1558,7 +1565,7 @@ fn capture_split(
                         hole.sort == SEQUENCE_HOLE,
                         inout search,
                         inout work,
-                    )
+                    )?
                 };
                 if limit < token || limit > stop || (limit == token && hole.sort != SEQUENCE_HOLE) {
                     return Option::None;
@@ -1705,9 +1712,14 @@ fn capture_split(
             return Option::None;
         }
     }
-    let scope_body = if scope_relay_label != NO_NODE {
-        let lo = w64(in values, rule.scope_slot << 1);
-        let hi = w64(in values, inc(rule.scope_slot << 1));
+    let (relay_type_start, relay_type_end) = match scope_relay_type {
+        Option::Some(token) => (Option::Some(tok_s(in tokens, token)), tok_e(in tokens, token)),
+        Option::None => (Option::None, 0),
+    };
+    let scope_body = if let Option::Some(relay_label) = scope_relay_label {
+        let scope_slot = rule.scope_slot?;
+        let lo = w64(in values, scope_slot << 1);
+        let hi = w64(in values, inc(scope_slot << 1));
         let body = if scope_has_jumps {
             recover_scope_body(
                 in source,
@@ -1722,13 +1734,12 @@ fn capture_split(
         } else {
             range_of(in source, lo, hi)
         };
-        let label = source[
-            tok_s(in tokens, scope_relay_label)..tok_e(in tokens, scope_relay_label)
-        ];
+        let label = source[tok_s(in tokens, relay_label)..tok_e(in tokens, relay_label)];
         recover_relay_body(in body, in label, inout work)?
     } else if scope_has_jumps {
-        let lo = w64(in values, rule.scope_slot << 1);
-        let hi = w64(in values, inc(rule.scope_slot << 1));
+        let scope_slot = rule.scope_slot?;
+        let lo = w64(in values, scope_slot << 1);
+        let hi = w64(in values, inc(scope_slot << 1));
         recover_scope_body(
             in source,
             in tokens,
@@ -1748,16 +1759,8 @@ fn capture_split(
         implicit_blocks,
         scope_init_start,
         scope_init_end,
-        scope_relay_type: if scope_relay_type == NO_NODE {
-            NO_NODE
-        } else {
-            tok_s(in tokens, scope_relay_type)
-        },
-        scope_relay_type_end: if scope_relay_type == NO_NODE {
-            0
-        } else {
-            tok_e(in tokens, scope_relay_type)
-        },
+        scope_relay_type: relay_type_start,
+        scope_relay_type_end: relay_type_end,
         scope_relay_payload_start,
         scope_relay_payload_end,
         scope_resume_start,
@@ -1857,7 +1860,7 @@ fn captures(
     for binding in 0..binding_count {
         let binder = w64(in binders, binding);
         let binder_text = source[tok_s(in tokens, binder)..tok_e(in tokens, binder)];
-        let mut binding_slot = NO_NODE;
+        let mut binding_slot: Option[u64] = Option::None;
         for slot in 0..rule.holes.len() {
             if !spend(inout work, inc(binder_text.len())) {
                 return Option::None;
@@ -1865,18 +1868,18 @@ fn captures(
             let lo = w64(in tail.values, slot << 1);
             let hi = w64(in tail.values, inc(slot << 1));
             if binder_text.eq(in source[lo..hi]) {
-                if binding_slot != NO_NODE
+                if binding_slot.is_some()
                     || hole_at(in rule.holes.as_slice(), slot).sort != EXPR_HOLE
                     || bound.try_get(slot).unwrap_or(true)
                 {
                     return Option::None;
                 }
-                binding_slot = slot;
+                binding_slot = Option::Some(slot);
             }
         }
-        if binding_slot == NO_NODE {
+        let Option::Some(binding_slot) = binding_slot else {
             return Option::None;
-        }
+        };
         let lo = w64(in initializers, binding << 1);
         let hi = w64(in initializers, inc(binding << 1));
         bound.try_set(binding_slot, true);
@@ -1931,12 +1934,12 @@ fn invocation(
     in rule: Rule,
     in source: Slice[u8],
     in matched: Matched,
-    inout scope_call_len: u64,
+    inout scope_call_len: Option[u64],
 ) -> ChunkSeq[u8] {
     let mut replacement = ChunkSeq::new[u8]();
     let mut at: u64 = 0;
     let mut last: u64 = 0;
-    let mut continuation = NO_NODE;
+    let mut continuation: Option[u64] = Option::None;
     if rule.operator == 0 {
         replacement.extend(in rule.name.as_slice());
         at = 1;
@@ -1947,15 +1950,17 @@ fn invocation(
             at = inc(at);
             continue;
         }
-        let slot = find_hole(in rule, inc(at), true);
+        let Option::Some(slot) = find_hole(in rule, inc(at), true) else {
+            return ChunkSeq::new[u8]();
+        };
         let lo = w64(in matched.values, slot << 1);
         let hi = w64(in matched.values, inc(slot << 1));
         let start = tok_s(in rule.pt, at);
         if !rule.quoted_tag {
             replacement.extend(in rule.pattern[last..start]);
         }
-        if rule.scope_tail && slot == rule.scope_slot {
-            continuation = replacement.len();
+        if rule.scope_tail && rule.scope_slot == Option::Some(slot) {
+            continuation = Option::Some(replacement.len());
             replacement.push(BYTE_NEWLINE);
             if !matched.scope_body.is_empty() {
                 let body = matched.scope_body.as_slice();
@@ -1969,7 +1974,7 @@ fn invocation(
                 }
                 replacement.extend(in source[inc(lo)..sub(hi, 1)]);
             }
-        } else if slot == rule.scope_slot && !matched.scope_body.is_empty() {
+        } else if rule.scope_slot == Option::Some(slot) && !matched.scope_body.is_empty() {
             replacement.extend(in matched.scope_body.as_slice());
         } else if implicit_block(in matched, lo) {
             replacement.extend(in BLOCK_PREFIX.as_bytes());
@@ -1989,12 +1994,12 @@ fn invocation(
         return ChunkSeq::new[u8]();
     }
     let first = tok_s(in tokens, 0);
-    if continuation != NO_NODE {
+    if let Option::Some(continuation) = continuation {
         let prefix_tokens = lower_bound(in tokens, continuation);
         if prefix_tokens == 0 {
             return ChunkSeq::new[u8]();
         }
-        scope_call_len = sub(tok_e(in tokens, sub(prefix_tokens, 1)), first);
+        scope_call_len = Option::Some(sub(tok_e(in tokens, sub(prefix_tokens, 1)), first));
     }
     // The declaration's outer rule-group whitespace is not part of the call.
     range_of(in replacement, first, tok_e(in tokens, sub(len(in tokens), 1)))
@@ -2104,7 +2109,7 @@ fn tail_roundtrip(
     }
     let mut rule_start = rule.rule_start;
     let mut rule_end = rule.rule_end;
-    if rule.import_id == NO_NODE && rule_start >= fold.end {
+    if rule.import_id.is_none() && rule_start >= fold.end {
         let width = sub(fold.end, start);
         rule_start = sub(add(rule_start, fold.replacement.len()), width);
         rule_end = sub(add(rule_end, fold.replacement.len()), width);
@@ -2201,20 +2206,20 @@ fn starts_statement(in tokens: Toks, first: u64) -> bool {
 
 // The surface CST leaves function-body and handler braces on their parent.
 // An authored expression can find a containing block through its token tree.
-fn enclosing_close(in tokens: Toks, first: u64, inout work: u64) -> u64 {
+fn enclosing_close(in tokens: Toks, first: u64, inout work: u64) -> Option[u64] {
     for offset in 1..inc(first) {
         if !spend(inout work, 1) {
-            return NO_NODE;
+            return Option::None;
         }
         let at = sub(first, offset);
         if kind(in tokens, at) == k_l_brace() {
             let end = tree_end(in tokens, at);
             if end > first && end <= len(in tokens) {
-                return sub(end, 1);
+                return Option::Some(sub(end, 1));
             }
         }
     }
-    NO_NODE
+    Option::None
 }
 
 fn has_byte(in bytes: ChunkSeq[u64], target: u64) -> bool {
@@ -2451,12 +2456,12 @@ fn scope_scaffold_eq(
     if len(in lt) != len(in rt) {
         return false;
     }
+    // The first use of each generated name, and the block that holds it.
     let mut names = ChunkSeq::new[u64]();
+    let mut owners = ChunkSeq::new[Option[u64]]();
     let mut blocks = ChunkSeq::new[u64]();
-    names.resize(len(in rt) << 1, 0);
-    blocks.resize(len(in rt), NO_NODE);
+    blocks.resize(len(in rt), 0);
     let mut depth = 0u64;
-    let mut name_count = 0u64;
     for i in 0..len(in rt) {
         let token_kind = kind(in rt, i);
         if kind(in lt, i) != token_kind {
@@ -2492,19 +2497,19 @@ fn scope_scaffold_eq(
             continue;
         }
         let block = if depth == 0 {
-            NO_NODE
+            Option::None
         } else {
-            w64(in blocks, sub(depth, 1))
+            Option::Some(w64(in blocks, sub(depth, 1)))
         };
         let mut known = false;
-        for index in 0..name_count {
+        for index in 0..names.len() {
             if !spend(inout work, 1) {
                 return false;
             }
-            if w64(in names, inc(index << 1)) != block {
+            if owners.try_get(index).unwrap_or(Option::None) != block {
                 continue;
             }
-            let previous = w64(in names, index << 1);
+            let previous = w64(in names, index);
             let same_left = same_text(in left, in lt, previous, in left, in lt, i);
             let same_right = same_text(in right, in rt, previous, in right, in rt, i);
             if same_left != same_right {
@@ -2513,9 +2518,8 @@ fn scope_scaffold_eq(
             known = known || same_right;
         }
         if !known {
-            let _ = names.try_set(name_count << 1, i);
-            let _ = names.try_set(inc(name_count << 1), block);
-            name_count = inc(name_count);
+            names.push(i);
+            owners.push(block);
         }
     }
     true
@@ -2577,9 +2581,9 @@ fn separated_statement(
     let start = tok_s(in tokens, first);
     let left = tok_e(in tokens, sub(first, 1));
     let right = if stop < len(in tokens) {
-        tok_s(in tokens, stop)
+        Option::Some(tok_s(in tokens, stop))
     } else {
-        NO_NODE
+        Option::None
     };
     for i in 0..reverse_region_count(in before) {
         if !spend(inout work, 1) {
@@ -2602,7 +2606,7 @@ fn separated_statement(
             text.extend(in replacement);
             return Option::Some((left, inc(gap), text));
         }
-        if lo == right && replacement.len() < MAX_FOLD_BYTES {
+        if right == Option::Some(lo) && replacement.len() < MAX_FOLD_BYTES {
             let mut text = ChunkSeq::new[u8]();
             text.extend(in replacement);
             text.push(BYTE_SEMICOLON);
@@ -2646,7 +2650,7 @@ fn full_roundtrip(
     in replacement: ChunkSeq[u8],
     start: u64,
     end: u64,
-    scope_call_len: u64,
+    scope_call_len: Option[u64],
     call_prefix: u64,
     in rule: Rule,
     in matched: Matched,
@@ -2686,7 +2690,7 @@ fn replay_roundtrip(
     in replacement: ChunkSeq[u8],
     start: u64,
     end: u64,
-    scope_call_len: u64,
+    scope_call_len: Option[u64],
     call_prefix: u64,
     in rule: Rule,
     in matched: Matched,
@@ -2704,28 +2708,27 @@ fn replay_roundtrip(
     if after.diag.failed || !after.changed || !spend(inout work, after.state.src.len()) {
         return false;
     }
-    let (expected_rule_start, expected_rule_end, expected_origin) = if rule.import_id != NO_NODE {
+    let (expected_rule_start, expected_rule_end, expected_origin) = if rule.import_id.is_some() {
         (rule.rule_start, rule.rule_end, rule.import_id)
     } else if rule.rule_start >= end {
         (
             sub(add(rule.rule_start, replacement.len()), sub(end, start)),
             sub(add(rule.rule_end, replacement.len()), sub(end, start)),
-            NO_NODE,
+            Option::None,
         )
     } else {
-        (rule.rule_start, rule.rule_end, NO_NODE)
+        (rule.rule_start, rule.rule_end, Option::None)
     };
-    let expected_call_end = if scope_call_len != NO_NODE {
-        add(start, scope_call_len)
-    } else {
-        add(start, replacement.len())
+    let expected_call_end = match scope_call_len {
+        Option::Some(length) => add(start, length),
+        Option::None => add(start, replacement.len()),
     };
-    let statement_end = if scope_call_len == NO_NODE && call_prefix == 0 {
+    let statement_end = if scope_call_len.is_none() && call_prefix == 0 {
         statement_extent(in rule, in updated, expected_call_end, inout work)
     } else {
         expected_call_end
     };
-    let mut reg_idx = NO_NODE;
+    let mut found_region: Option[u64] = Option::None;
     for i in 0..reverse_region_count(in after.state) {
         let (call_start, call_end, rule_start, rule_end, origin) = reverse_region(
             in after.state,
@@ -2737,12 +2740,12 @@ fn replay_roundtrip(
             && rule_end == expected_rule_end
             && origin == expected_origin
         {
-            reg_idx = i;
+            found_region = Option::Some(i);
         }
     }
-    if reg_idx == NO_NODE {
+    let Option::Some(reg_idx) = found_region else {
         return false;
-    }
+    };
     if rule.item {
         let Option::Some(tokens) = reverse_tokens(in after.state.src) else {
             return false;
@@ -2759,9 +2762,9 @@ fn replay_roundtrip(
         }
         let mut expected: u64 = 0;
         let mut actual_count = hole_count;
-        let mut scope_lo = NO_NODE;
-        let mut scope_hi = NO_NODE;
-        if rule.scope_slot != NO_NODE {
+        // The expanded bytes of the scope body.
+        let mut scope: Option[(u64, u64)] = Option::None;
+        if let Option::Some(scope_slot) = rule.scope_slot {
             // Normal scope lowering appends a forwarding block and a duplicate
             // body span to the substitution metadata. Check both before comparing
             // the original capture occurrences.
@@ -2774,13 +2777,12 @@ fn replay_roundtrip(
                 add(hole_first, actual_count),
             );
             let (lo, hi) = reverse_hole(in after.state, add(hole_first, inc(actual_count)));
-            let source_start = w64(in matched.values, rule.scope_slot << 1);
-            let source_end = w64(in matched.values, inc(rule.scope_slot << 1));
+            let source_start = w64(in matched.values, scope_slot << 1);
+            let source_end = w64(in matched.values, inc(scope_slot << 1));
             let (lo, hi) = if rule.unwind_scope {
-                let (type_start, type_end) = if matched.scope_relay_type == NO_NODE {
-                    (source_start, source_start)
-                } else {
-                    (matched.scope_relay_type, matched.scope_relay_type_end)
+                let (type_start, type_end) = match matched.scope_relay_type {
+                    Option::Some(type_start) => (type_start, matched.scope_relay_type_end),
+                    Option::None => (source_start, source_start),
                 };
                 let relay_type = source[type_start..type_end];
                 let resumes = scope_scaffold_eq(
@@ -2795,7 +2797,7 @@ fn replay_roundtrip(
                     inout work,
                 );
                 if !resumes {
-                    if !rule.scope_tail || matched.scope_relay_type != NO_NODE {
+                    if !rule.scope_tail || matched.scope_relay_type.is_some() {
                         return false;
                     }
                     let (old_lo, old_hi) = match reverse_enclosed_resume(
@@ -2849,7 +2851,7 @@ fn replay_roundtrip(
                 }
                 let init_start = matched.scope_init_start;
                 let init_end = matched.scope_init_end;
-                let init_matches = if matched.scope_relay_type == NO_NODE {
+                let init_matches = if matched.scope_relay_type.is_none() {
                     scope_scaffold_eq(
                         in source,
                         init_start,
@@ -2895,10 +2897,9 @@ fn replay_roundtrip(
                 match unwind_scope_body(in inner, in inner_tokens, 0, len(in inner_tokens)) {
                     Option::Some(scope) => {
                         if scope.next != len(in inner_tokens)
-                            || (scope.has_jumps || scope.relay_type != NO_NODE)
+                            || (scope.has_jumps || scope.relay_type.is_some())
                                 != (!matched.scope_body.is_empty())
-                            || (scope.relay_type != NO_NODE)
-                                != (matched.scope_relay_type != NO_NODE)
+                            || scope.relay_type.is_some() != matched.scope_relay_type.is_some()
                         {
                             return false;
                         }
@@ -2936,22 +2937,22 @@ fn replay_roundtrip(
                     return false;
                 }
             }
-            scope_lo = lo;
-            scope_hi = hi;
+            scope = Option::Some((lo, hi));
         }
-        let mut saw_scope = rule.scope_slot == NO_NODE;
+        let mut saw_scope = rule.scope_slot.is_none();
         let mut past_scope = false;
         for index in 0..actual_count {
             let (lo, hi) = reverse_hole(in after.state, add(hole_first, index));
-            if (!matched.scope_body.is_empty() || rule.scope_tail)
-                && scope_lo <= lo
-                && hi <= scope_hi
-            {
+            let inside_scope = match scope {
+                Option::Some((scope_lo, scope_hi)) => scope_lo <= lo && hi <= scope_hi,
+                Option::None => false,
+            };
+            if (!matched.scope_body.is_empty() || rule.scope_tail) && inside_scope {
                 // The exact initializer replay checked the rewritten jump
                 // tokens. The original body may now have several fragments.
                 if past_scope {
                     let start = ") { Option::Some(".as_bytes();
-                    if matched.scope_relay_type != NO_NODE
+                    if matched.scope_relay_type.is_some()
                         && add(lo, start.len()) <= hi
                         && after.state.src[lo..add(lo, start.len())].eq(in start)
                     {
@@ -2960,8 +2961,11 @@ fn replay_roundtrip(
                     return false;
                 }
                 if !saw_scope {
-                    let start = w64(in matched.values, rule.scope_slot << 1);
-                    let end = w64(in matched.values, inc(rule.scope_slot << 1));
+                    let Option::Some(scope_slot) = rule.scope_slot else {
+                        return false;
+                    };
+                    let start = w64(in matched.values, scope_slot << 1);
+                    let end = w64(in matched.values, inc(scope_slot << 1));
                     if expected >= matched.occurrences.len()
                         || w64(in matched.occurrences, expected) != start
                         || w64(in matched.occurrences, inc(expected)) != end
@@ -2974,7 +2978,7 @@ fn replay_roundtrip(
                 continue;
             }
             past_scope = saw_scope;
-            if lo == scope_lo && hi == scope_hi {
+            if scope == Option::Some((lo, hi)) {
                 saw_scope = true;
             }
             if !spend(inout work, sub(hi, lo)) {
@@ -3153,7 +3157,7 @@ fn compile_decl_rules(
     in shape_source: ChunkSeq[u8],
     in cst: Cst,
     decl: u64,
-    import_id: u64,
+    import_id: Option[u64],
     in alias: ChunkSeq[u8],
     checked_candidate: bool,
     inout rules: ChunkSeq[Rule],
@@ -3190,19 +3194,21 @@ fn compile_decl_rules(
         let extents = if checked_candidate && pattern.len() == 1 {
             variable_extents(in rule_pattern(in source, in cst, w64(in pattern, 0)))
         } else {
-            0
+            Extents::Independent(0)
         };
-        if extents > MAX_SEQUENCE_EXTENTS && extents != NESTED_EXTENT && extents != FOREST_EXTENT {
-            continue;
+        if let Extents::Independent(count) = extents {
+            if count > MAX_SEQUENCE_EXTENTS {
+                continue;
+            }
         }
         let mut trees = ChunkSeq::new[ChunkSeq[u64]]();
         let remaining = sub(MAX_RULES, rules.len());
-        if extents != 0 && spend(inout work, shape_source.len()) {
+        if extents != Extents::Independent(0) && spend(inout work, shape_source.len()) {
             let template = children_of(in cst, rule_node, NodeKind::SugarTemplate);
             if template.len() == 1 {
                 let pat = rule_pattern(in source, in cst, w64(in pattern, 0));
                 let body = fragment(in source, in cst, w64(in template, 0));
-                if extents == FOREST_EXTENT {
+                if extents == Extents::ForestShaped {
                     if let Option::Some(normalized) = opaque_splices(in pat, true) {
                         if let Option::Some(rhs) = opaque_splices(in body, false) {
                             trees = forest_source_extents(
@@ -3225,7 +3231,7 @@ fn compile_decl_rules(
                 }
             }
         }
-        let adaptive = if extents == NESTED_EXTENT && spend(inout work, shape_source.len()) {
+        let adaptive = if extents == Extents::RowsInRows && spend(inout work, shape_source.len()) {
             let template = children_of(in cst, rule_node, NodeKind::SugarTemplate);
             if template.len() == 1 {
                 let body = fragment(in source, in cst, w64(in template, 0));
@@ -3260,14 +3266,11 @@ fn compile_decl_rules(
                     in alias,
                     checked_candidate,
                     Option::Some(
-                        (
-                            if extents == FOREST_EXTENT {
-                                FOREST_EXTENT
-                            } else {
-                                0
-                            },
-                            0,
-                        )
+                        if extents == Extents::ForestShaped {
+                            Expansion::OpaqueSplices
+                        } else {
+                            Expansion::FixedCounts(0, 0)
+                        }
                     ),
                     in tree,
                     inout work,
@@ -3278,7 +3281,9 @@ fn compile_decl_rules(
         }
         // Opaque captures also handle arbitrarily long nonempty lists next
         // to a comma. Keep the arity probes for omitted separator syntax.
-        if extents == FOREST_EXTENT || extents == 1 || extents == MAX_SEQUENCE_EXTENTS {
+        let single = extents == Extents::Independent(1);
+        let most = extents == Extents::Independent(MAX_SEQUENCE_EXTENTS);
+        if extents == Extents::ForestShaped || single || most {
             if trees.is_empty() && rules.len() < MAX_RULES {
                 if let Option::Some(rule) = compile_rule(
                     in source,
@@ -3288,49 +3293,44 @@ fn compile_decl_rules(
                     import_id,
                     in alias,
                     checked_candidate,
-                    Option::Some((FOREST_EXTENT, 0)),
+                    Option::Some(Expansion::OpaqueSplices),
                     in empty,
                     inout work,
                 ) {
                     rules.push(sink rule);
                 }
             }
-            if extents == FOREST_EXTENT {
+            if extents == Extents::ForestShaped {
                 continue;
             }
         }
-        let first_limit = if extents == NESTED_EXTENT {
+        let first_limit = if extents == Extents::RowsInRows {
             sub(add(adaptive_count, NESTED_VARIANTS), 1)
-        } else if extents == 1 {
+        } else if single {
             MAX_REVERSE_ARITY
-        } else if extents == MAX_SEQUENCE_EXTENTS {
+        } else if most {
             MAX_REVERSE_ARITY / 2
         } else {
             0
         };
-        let second_limit = if extents == MAX_SEQUENCE_EXTENTS {
-            first_limit
-        } else {
-            0
-        };
+        let second_limit = if most { first_limit } else { 0 };
         for first in 0..inc(first_limit) {
             for second in 0..inc(second_limit) {
                 if rules.len() >= MAX_RULES || !spend(inout work, 1) {
                     work = 0;
                     return;
                 }
-                let arity = if extents == 0 {
+                let arity = if extents == Extents::Independent(0) {
                     Option::None
-                } else if extents == NESTED_EXTENT {
-                    if first < adaptive_count {
-                        Option::Some(
-                            (w64(in adaptive, first << 1), w64(in adaptive, inc(first << 1)))
-                        )
+                } else if extents == Extents::RowsInRows {
+                    let (outer, inner) = if first < adaptive_count {
+                        (w64(in adaptive, first << 1), w64(in adaptive, inc(first << 1)))
                     } else {
-                        Option::Some(nested_variant(sub(first, adaptive_count)))
-                    }
+                        nested_variant(sub(first, adaptive_count))
+                    };
+                    Option::Some(Expansion::FixedCounts(outer, inner))
                 } else {
-                    Option::Some((first, second))
+                    Option::Some(Expansion::FixedCounts(first, second))
                 };
                 if let Option::Some(rule) = compile_rule(
                     in source,
@@ -3371,7 +3371,7 @@ fn collect_local_rules(
                 in source,
                 in cst,
                 node_index,
-                NO_NODE,
+                Option::None,
                 in empty,
                 checked_candidate,
                 inout rules,
@@ -3543,7 +3543,7 @@ fn collect_block_tails(
             end: hi,
             author_start,
             author_end,
-            raw_node: NO_NODE,
+            raw_node: Option::None,
             operator_only: false,
             item: false,
         });
@@ -3601,7 +3601,7 @@ fn collect_item_sites(
                 end,
                 author_start: 0,
                 author_end: source_len,
-                raw_node: NO_NODE,
+                raw_node: Option::None,
                 operator_only: false,
                 item: true,
             });
@@ -3702,8 +3702,7 @@ fn possible_head(in rule: Rule, head: u8) -> bool {
         return head == first;
     }
     if first == k_dollar() {
-        let slot = find_hole(in rule, 1, false);
-        if slot < rule.holes.len() {
+        if let Option::Some(slot) = find_hole(in rule, 1, false) {
             let sort = hole_at(in rule.holes.as_slice(), slot).sort;
             if named_hole(sort) {
                 return named_capture(sort, head);
@@ -3754,7 +3753,9 @@ fn literal_head_possible(
             if !spend(inout work, rule.holes.len()) {
                 return false;
             }
-            let slot = find_hole(in rule, inc(at), false);
+            let Option::Some(slot) = find_hole(in rule, inc(at), false) else {
+                return true;
+            };
             let sort = hole_at(in rule.holes.as_slice(), slot).sort;
             if !named_hole(sort) {
                 return true;
@@ -3848,7 +3849,7 @@ fn scan_with_imports(
                         in source,
                         in decl_cst,
                         node_index,
-                        id,
+                        Option::Some(id),
                         in alias,
                         checked_candidate,
                         inout rules,
@@ -3922,7 +3923,7 @@ fn scan_with_imports(
             end: n_end(in cst, node_index),
             author_start: 0,
             author_end: source.len(),
-            raw_node: node_index,
+            raw_node: Option::Some(node_index),
             operator_only: false,
             item: false,
         });
@@ -3979,7 +3980,7 @@ fn scan_with_imports(
                             end,
                             author_start,
                             author_end,
-                            raw_node: NO_NODE,
+                            raw_node: Option::None,
                             operator_only: false,
                             item: false,
                         });
@@ -4017,7 +4018,7 @@ fn scan_with_imports(
                 end: 0,
                 author_start: 0,
                 author_end: 0,
-                raw_node: NO_NODE,
+                raw_node: Option::None,
                 operator_only: false,
                 item: false,
             });
@@ -4041,8 +4042,8 @@ fn scan_with_imports(
         {
             continue;
         }
-        if site.raw_node != NO_NODE {
-            let node = node_at(in cst, site.raw_node);
+        if let Option::Some(raw_node) = site.raw_node {
+            let node = node_at(in cst, raw_node);
             let lo = widen_u64(node.lo);
             let hi = widen_u64(node.hi);
             if any_head && !site.operator_only {
@@ -4114,8 +4115,7 @@ fn scan_with_imports(
                         {
                             continue;
                         }
-                        let close = enclosing_close(in tokens, token, inout left);
-                        if close != NO_NODE {
+                        if let Option::Some(close) = enclosing_close(in tokens, token, inout left) {
                             if let Option::Some(fold) = guard_fold(
                                 in source,
                                 in tokens,
@@ -4159,17 +4159,15 @@ fn scan_with_imports(
                         let folded = match direct {
                             Option::Some(value) => Option::Some(value),
                             Option::None if in_rule.tail == ENSURE_DIRECT_TAIL => {
-                                let close = enclosing_close(in tokens, first, inout left);
-                                if close == NO_NODE {
-                                    Option::None
-                                } else {
-                                    ensure_statement_fold(
+                                match enclosing_close(in tokens, first, inout left) {
+                                    Option::Some(close) => ensure_statement_fold(
                                         in source,
                                         in tokens,
                                         first,
                                         close,
                                         in in_rule.name,
-                                    )
+                                    ),
+                                    Option::None => Option::None,
                                 }
                             },
                             Option::None => Option::None,
@@ -4221,7 +4219,7 @@ fn scan_with_imports(
                     {
                         continue;
                     }
-                    let mut scope_call_len = NO_NODE;
+                    let mut scope_call_len: Option[u64] = Option::None;
                     let mut replacement = invocation(
                         in in_rule,
                         in source.as_slice(),
@@ -4261,7 +4259,9 @@ fn scan_with_imports(
                         in matched,
                         inout left,
                     ) {
-                        let (prefix, call_end, retry) = if in_rule.operator != 0 {
+                        // A grouped call has its own length. A statement does not.
+                        let mut call_length: Option[u64] = Option::None;
+                        let (prefix, retry) = if in_rule.operator != 0 {
                             // Group an operator that would absorb its neighbour.
                             if add(replacement_cost, BRACKET_TOKENS) >= original_cost
                                 || add(replacement.len(), BRACKET_TOKENS) > MAX_FOLD_BYTES
@@ -4273,7 +4273,8 @@ fn scan_with_imports(
                             grouped.extend(in replacement.as_slice());
                             grouped.push(BYTE_CLOSE_PAREN);
                             replacement_cost = add(replacement_cost, BRACKET_TOKENS);
-                            (1, inc(replacement.len()), grouped)
+                            call_length = Option::Some(inc(replacement.len()));
+                            (1, grouped)
                         } else if !in_rule.expression
                             && !in_rule.item
                             && !in_rule.call
@@ -4296,7 +4297,7 @@ fn scan_with_imports(
                             };
                             edit_start = lo;
                             replacement_cost = inc(replacement_cost);
-                            (prefix, NO_NODE, text)
+                            (prefix, text)
                         } else {
                             continue;
                         };
@@ -4310,7 +4311,7 @@ fn scan_with_imports(
                             in retry,
                             edit_start,
                             end,
-                            call_end,
+                            call_length,
                             prefix,
                             in in_rule,
                             in matched,
@@ -4520,7 +4521,7 @@ fn declaration_inverse(
                 in declaration,
                 in cst,
                 i,
-                NO_NODE,
+                Option::None,
                 in alias,
                 checked_candidate,
                 inout rules,
@@ -4534,7 +4535,7 @@ fn declaration_inverse(
                     let pat = children_of(in cst, clause, NodeKind::SugarPattern);
                     if pat.len() == 1
                         && variable_extents(in rule_pattern(in declaration, in cst, w64(in pat, 0)))
-                            == FOREST_EXTENT
+                            == Extents::ForestShaped
                     {
                         return DeclarationInverse::InverseStructural(1);
                     }
@@ -4614,7 +4615,7 @@ fn reverse_for_decl(
                 in source,
                 in decl_cst,
                 node_index,
-                NO_NODE,
+                Option::None,
                 in visible_name,
                 checked_candidate,
                 inout rules,
@@ -4687,7 +4688,7 @@ fn reverse_for_decl(
                     Option::Some(matched) => matched,
                     Option::None => continue,
                 };
-                let mut scope_call_len = NO_NODE;
+                let mut scope_call_len: Option[u64] = Option::None;
                 let replacement = invocation(
                     in in_rule,
                     in source.as_slice(),
@@ -5573,7 +5574,7 @@ test {
                         in "{ let exit = $__vesper_sequence_0_0; after(); { let __vesper_rev_scope_value = exit; __vesper_rev_scope_value } }",
                     )
                     && text_eq(in item_template, in "{ $__vesper_sequence_0_0 }")
-                    && variable_extents(in tail) == 1;
+                    && variable_extents(in tail) == Extents::Independent(1);
             }
         }
         false
