@@ -87,6 +87,7 @@ use self::mstate::{
     TIMER_KIND,
     TIMER_TIMEOUT,
     TIMER_WORDS,
+    declared,
     durable_texts,
     ev_restart,
     ev_task_lost,
@@ -356,12 +357,12 @@ pub struct Sess {
     expected: Recorded,
     replaying: bool,
     trace_cursor: u64,
-    // Per instance beyond the above: its process (NONE for none), the epoch
+    // Per instance beyond the above: its process, if it has one, the epoch
     // it started in, whether it has started, was lost with its process, has
     // an entry in the Rust session's `waits`, and whether that wait is one
     // SimPulse holds unscheduled; the request and the effect and operation
     // it waits on; the delivery a model operation parked for; its task.
-    process: ChunkSeq[u64],
+    process: ChunkSeq[Option[u64]],
     epoch: ChunkSeq[u64],
     started: ChunkSeq[bool],
     lost: ChunkSeq[bool],
@@ -1141,13 +1142,39 @@ fn name_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
     a.cmp(in b) < 0
 }
 
-// The model process a task belongs to, or NONE.
-fn task_process(in z: Sess, node: u64) -> u64 {
+// The model process a task belongs to.
+fn task_process(in z: Sess, node: u64) -> Option[u64] {
     let named = sfield(in z.s, node, in MEMBER_PROCESS, POS_TASK_PROCESS);
     if kind(in z.s, named) != STRING {
-        return NONE;
+        return Option::None;
     }
     index_of(in z.m.procs.as_slice(), in text_of(in z.s, named).as_slice())
+}
+
+// The process of instance `i`.
+fn process_of(in processes: Slice[Option[u64]], i: u64) -> Option[u64] {
+    match processes.try_get(i) {
+        Option::Some(process) => process,
+        Option::None => Option::None,
+    }
+}
+
+// Whether instance `i` runs in process `process`.
+fn runs_in(in processes: Slice[Option[u64]], i: u64, process: u64) -> bool {
+    match process_of(in processes, i) {
+        Option::Some(own) => own == process,
+        Option::None => false,
+    }
+}
+
+// The address instance `i` has on the network `network`. Validation gives a
+// task with a network binding a process with an endpoint there.
+fn own_endpoint(in z: Sess, i: u64, in network: Slice[u8]) -> u64 {
+    match process_of(in z.process.as_slice(), i) {
+        Option::Some(process) =>
+            model_endpoint(in z.s, z.model_node, process, in network).unwrap_or(0),
+        Option::None => 0,
+    }
 }
 
 // Spawn an instance of the task `node`: a SimPulse task and its columns.
@@ -2656,33 +2683,31 @@ fn model_operation_with_buffers(
     let now = kernel_now_ns(in z.kernel);
     let name = sess_text(in z.names, i);
     let epoch = get(in z.epoch.as_slice(), i);
-    let process = get(in z.process.as_slice(), i);
     let request = z.next_request;
     let target = sess_text(in z.bound.targets, binding);
     let mut o = out_new();
     if action == ACT_WAL_RECOVER {
-        let log = index_of(in z.m.log_names.as_slice(), in target.as_slice());
+        let log = declared(in z.m.log_names.as_slice(), in target.as_slice());
         op_wal_recover(inout z.m, log, in name.as_slice(), epoch, now, inout o);
     } else if action == ACT_WAL_APPEND {
-        let log = index_of(in z.m.log_names.as_slice(), in target.as_slice());
+        let log = declared(in z.m.log_names.as_slice(), in target.as_slice());
         let record = argument(in arguments, in starts, in ends, 0);
         op_wal_append(inout z.m, log, in name.as_slice(), now, in record.as_slice(), inout o);
     } else if action == ACT_WAL_FLUSH {
-        let log = index_of(in z.m.log_names.as_slice(), in target.as_slice());
+        let log = declared(in z.m.log_names.as_slice(), in target.as_slice());
         op_wal_flush(inout z.m, log, in name.as_slice(), epoch, now, request, inout o);
     } else if action == ACT_WAL_READ {
-        let log = index_of(in z.m.log_names.as_slice(), in target.as_slice());
+        let log = declared(in z.m.log_names.as_slice(), in target.as_slice());
         let index = parse_u64(in argument(in arguments, in starts, in ends, 0).as_slice());
         op_wal_read(inout z.m, log, in name.as_slice(), now, index, inout o);
     } else if action == ACT_NET_SEND {
-        let net = index_of(in z.m.net_names.as_slice(), in target.as_slice());
+        let net = declared(in z.m.net_names.as_slice(), in target.as_slice());
         let to = parse_u64(in argument(in arguments, in starts, in ends, 0).as_slice());
         let message = argument(in arguments, in starts, in ends, 1);
-        let from = model_endpoint(in z.s, z.model_node, process, in target.as_slice());
+        let from = own_endpoint(in z, i, in target.as_slice());
         op_net_send(
             inout z.m,
             net,
-            process,
             in name.as_slice(),
             now,
             to,
@@ -2707,9 +2732,9 @@ fn model_operation_with_buffers(
             inout o,
         );
     } else {
-        let net = index_of(in z.m.net_names.as_slice(), in target.as_slice());
+        let net = declared(in z.m.net_names.as_slice(), in target.as_slice());
         let timeout = parse_u64(in argument(in arguments, in starts, in ends, 0).as_slice());
-        let endpoint = model_endpoint(in z.s, z.model_node, process, in target.as_slice());
+        let endpoint = own_endpoint(in z, i, in target.as_slice());
         op_net_recv(
             inout z.m,
             net,
@@ -3067,7 +3092,7 @@ fn fire_fault_with_buffers(
         let mut json: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
         let mut lines: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
         for idx in 0..z.names.len() {
-            if get(in z.process.as_slice(), idx) != info.process
+            if !runs_in(in z.process.as_slice(), idx, info.process)
                 || z.lost.try_get(idx).unwrap_or(false)
                 || z.has_output.try_get(idx).unwrap_or(false)
             {
@@ -3217,7 +3242,7 @@ fn fire_fault_with_buffers(
                 item(in z.s, list, n),
                 sink sess_text(in names, n),
                 epoch,
-                info.process,
+                Option::Some(info.process),
             );
             if status != STEP_OK {
                 return status;
