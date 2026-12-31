@@ -33,6 +33,7 @@ use @vesper/driver-front::host::{
     dh_has_vsys,
     dh_lint_compiler_input,
     dh_lint_expansion_matches,
+    dh_lint_graph_bytes,
     dh_lint_graph_check,
     dh_lint_module_base,
     dh_lint_package_clean,
@@ -97,7 +98,6 @@ use @vesper/lint-engine::{
     lint_prepare_package_policy_with_decline,
     lint_prepare_package_report_with_decline,
     lint_prepare_package_report_with_origin,
-    lint_report_limit,
     lint_source_limit_run,
     lint_structure_ok,
     lint_sugar_world,
@@ -258,11 +258,7 @@ pub fn lint_checked_report(
         windows,
         in file.as_slice(),
         in source,
-        if fix {
-            MAX_SOURCE_BYTES
-        } else {
-            lint_report_limit()
-        },
+        MAX_SOURCE_BYTES,
         source_overlays(in mounted),
         inout lint,
     ) {
@@ -351,15 +347,7 @@ pub fn lint_checked_report(
                 if assembled_code != 0 {
                     append_decline_code(inout graph_decline, in DECLINE_ASSEMBLED, assembled_code);
                     Option::None
-                } else if !dh_prepare_lint_graph(
-                    inout session,
-                    if fix {
-                        MAX_SOURCE_BYTES
-                    } else {
-                        lint_report_limit()
-                    },
-                    !fix,
-                ) {
+                } else if !dh_prepare_lint_graph(inout session, MAX_SOURCE_BYTES, !fix) {
                     graph_decline.extend(in DECLINE_PREPARE_LINT_GRAPH.as_bytes());
                     Option::None
                 } else {
@@ -1070,7 +1058,7 @@ pub fn lint_package_paths(
     windows: bool,
     inout paths: ChunkSeq[u8],
     capacity: u64,
-    budget: u64,
+    report: bool,
     in manifest: Slice[u8],
     in mounted: Slice[u8],
     inout buffers.{
@@ -1078,6 +1066,7 @@ pub fn lint_package_paths(
         checked_sessions,
         error,
         ordinary_result,
+        oversize,
         unused
     }: BatchBuffers,
 ) -> PackagePaths eff [Ffi[StdFs]] {
@@ -1092,9 +1081,10 @@ pub fn lint_package_paths(
         in target,
         windows,
         source_overlays(in mounted),
-        budget,
+        MAX_SOURCE_BYTES,
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            buffers.oversize = dh_lint_graph_bytes(in bytes.as_slice()) > FULL_FIX_SURE_BYTES;
             let found = dh_lint_root_paths(in bytes.as_slice());
             if found.len() > capacity {
                 stage2_heap_reset(scratch);
@@ -1105,11 +1095,10 @@ pub fn lint_package_paths(
             if session.assembled(in words.as_slice(), in bytes.as_slice()) != 0 {
                 PackagePaths::LintPathsAssemblyFailed
             } else {
-                let report = budget > MAX_SOURCE_BYTES;
                 let count = found.as_slice().try_read_u64_le(0).unwrap_or(0);
                 // Foreign graphs can only authorize edits through the
                 // compiler replay below. First run the full Bridge check.
-                let checked = dh_lint_graph_check(inout session, budget, true);
+                let checked = dh_lint_graph_check(inout session, MAX_SOURCE_BYTES, true);
                 let override_dir = lint_override_dir(in root);
                 let with_overrides = checked == LintGraphCheck::LintGraphClean
                     && @vesper-std/fs::is_dir_path(in override_dir.as_slice());
@@ -1195,11 +1184,11 @@ pub fn lint_package_paths(
         GraphRead::GraphSourceLimit => PackagePaths::LintPathsSourceLimit,
         _ => PackagePaths::LintPathsInvalidGraph,
     };
-    if budget > MAX_SOURCE_BYTES && result == PackagePaths::LintPathsSourceLimit {
+    if report && result == PackagePaths::LintPathsSourceLimit {
         stage2_heap_reset(scratch);
         return PackagePaths::LintPathsCompiler;
     }
-    if budget > MAX_SOURCE_BYTES {
+    if report {
         // Keep the immutable check alive across per-file scratch resets.
         buffers.checked_sessions.push(sink session);
     } else {
@@ -1217,6 +1206,10 @@ const BATCH_EXPANSION_BYTES: u64 = 1048576;
 // A round can discover just one inner fold or one dependent caller. Reserve
 // the same bounded walk for both and one final pass to confirm convergence.
 const MAX_FIX_ROUNDS: u64 = MAX_CALL_DEPTH +% 1;
+// The full analysis does not cover every graph over this many source bytes. A
+// fix of one that it cannot finish runs again through the compiler path, which
+// makes fewer repairs.
+const FULL_FIX_SURE_BYTES: u64 = 262144;
 
 // Lower the target graph once with Stage 2, retaining module-local spans.
 // Only a fix request retains a span-independent replay witness. A report
@@ -2028,14 +2021,13 @@ fn recheck_ordinary_overlay(
         overlays.push(SourceOverlay { path, text });
     }
     let mut session = host_session_new();
-    let budget = lint_report_limit();
     let clean = match read_lint_package_graph(
         inout session,
         in root,
         in target,
         windows,
         sink overlays,
-        budget,
+        MAX_SOURCE_BYTES,
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
@@ -2043,7 +2035,7 @@ fn recheck_ordinary_overlay(
             if session.assembled(in words.as_slice(), in bytes.as_slice()) != 0 {
                 false
             } else {
-                let after = dh_lint_graph_check(inout session, budget, true);
+                let after = dh_lint_graph_check(inout session, MAX_SOURCE_BYTES, true);
                 let valid = after == LintGraphCheck::LintGraphClean
                     || (before == LintGraphCheck::LintGraphDeclined
                         && after == LintGraphCheck::LintGraphDeclined);
@@ -2152,6 +2144,8 @@ pub struct BatchBuffers {
     pub fold_base: ChunkSeq[u8],
     pub error: ChunkSeq[u8],
     pub denied: bool,
+    // The package graph is over `FULL_FIX_SURE_BYTES`.
+    pub oversize: bool,
 }
 
 pub fn batch_buffers() -> BatchBuffers {
@@ -2174,6 +2168,7 @@ pub fn batch_buffers() -> BatchBuffers {
         fold_base: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
         error: ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES),
         denied: false,
+        oversize: false,
     }
 }
 
