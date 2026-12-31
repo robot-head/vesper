@@ -486,6 +486,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-tempest",
     "packages/vesper-tempest-coordinator",
     "packages/vesper-tempest-replica",
+    "packages/vesper-tempest-replica-maelstrom",
     "packages/vesper-tempest-replica-sim",
     "packages/vesper-tempest-simchaos",
     "packages/vesper-tempest-suite",
