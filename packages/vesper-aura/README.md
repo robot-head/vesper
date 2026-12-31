@@ -24,8 +24,10 @@ the view's is unchanged.
 
 A test that makes a `SimAura` presses keys, reads accessibility trees and closes
 windows, and `vesper test --sim-ui <FILE|DIR>` runs such tests under every order
-their pending events can arrive in. `examples/sim-notes` is an application
-written over the `UiBackend` trait with its tests.
+their pending events can arrive in, up to 4096 orders under one fault position.
+A test with more orders than that passes on the ones tried and says
+`delivery orders bounded`. `examples/sim-notes` is an application written over
+the `UiBackend` trait with its tests.
 
 Native backends built on this core:
 
