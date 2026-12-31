@@ -25,6 +25,11 @@ const MIN_TARGET_HALF_NS: u64 = 1_500_000;
 const MAX_AUTO_SCALE: u64 = 32;
 
 const BINOMIAL_ALPHA_RECIPROCAL: u128 = 40;
+// From this many pairs on, the interval uses the normal approximation: the
+// exact binomial coefficients overflow `u128` not far above it.
+const NORMAL_APPROXIMATION_MIN_PAIRS: usize = 120;
+// Two-sided 95% critical value of the standard normal distribution.
+const NORMAL_95_CRITICAL_Z: f64 = 1.96;
 const PARITY_TIER_AHEAD_UPPER: f64 = 1.05;
 const PARITY_TIER_NEAR_UPPER: f64 = 1.50;
 const PARITY_TIER_MODERATE_UPPER: f64 = 3.00;
@@ -113,9 +118,9 @@ fn parse_args() -> Result<RunnerConfig, String> {
     let mut vesper_compile_ms = None;
     let mut vesper_noopt_compile_ms = None;
     let mut rust_compile_ms = None;
-    let mut host_label = String::from("Apple Silicon macOS (aarch64-apple-darwin)");
-    let mut vesper_version = String::from("vesper 0.1.0 (stage2 native)");
-    let mut rust_version = String::from("rustc 1.101.0 (-O3, fat LTO, cgu=1, target-cpu=native)");
+    let mut host_label = format!("{} {}", env::consts::ARCH, env::consts::OS);
+    let mut vesper_version = String::from("unknown");
+    let mut rust_version = String::from("unknown");
     let mut json_out = None;
     let mut html_template = None;
     let mut html_out = None;
@@ -309,8 +314,8 @@ fn binomial_median_interval(pairs: &[(u64, u64)]) -> (f64, Option<f64>, Option<f
     let median_den = 2.0 * (left.1 as f64) * (right.1 as f64);
     let median = median_num / median_den;
 
-    if n >= 120 {
-        let z = 1.96 * ((n as f64).sqrt()) * 0.5;
+    if n >= NORMAL_APPROXIMATION_MIN_PAIRS {
+        let z = NORMAL_95_CRITICAL_Z * ((n as f64).sqrt()) * 0.5;
         let lo_idx = (((n as f64) * 0.5 - z).floor().max(0.0)) as usize;
         let hi_idx = (((n as f64) * 0.5 + z).ceil() as usize).min(n - 1);
         let lower = (ordered[lo_idx].0 as f64) / (ordered[lo_idx].1 as f64);
@@ -419,6 +424,8 @@ fn measure_workload(
     let mut vesper_samples = Vec::with_capacity(cfg.epochs);
     let mut epoch_rows = Vec::with_capacity(cfg.epochs);
 
+    let mut reference_checksums = Vec::with_capacity(cfg.epochs);
+
     for epoch in 0..cfg.epochs {
         let e_seed_a = cfg
             .seed
@@ -450,6 +457,7 @@ fn measure_workload(
             if epoch == 0 {
                 canonical_checksum = ra_cs;
             }
+            reference_checksums.push((ra_cs, rb_cs));
             ("ABBA", ra_ns + rb_ns, va_ns + vb_ns)
         } else {
             // BAAB: Vesper(a) -> Rust(a) -> Rust(b) -> Vesper(b)
@@ -471,6 +479,7 @@ fn measure_workload(
                     format!("BAAB checksum mismatch on {} epoch {epoch}", spec.id),
                 ));
             }
+            reference_checksums.push((ra_cs, rb_cs));
             ("BAAB", ra_ns + rb_ns, va_ns + vb_ns)
         };
 
@@ -491,7 +500,11 @@ fn measure_workload(
     let mut vesper_noopt_ns_per_iter = None;
     if let Some(ref noopt_bin) = cfg.vesper_noopt_bin {
         let mut noopt_samples = Vec::with_capacity(DEFAULT_NOOPT_EPOCHS);
-        for k in 0..DEFAULT_NOOPT_EPOCHS {
+        for (k, &(reference_a, reference_b)) in reference_checksums
+            .iter()
+            .take(DEFAULT_NOOPT_EPOCHS)
+            .enumerate()
+        {
             let s_a = cfg
                 .seed
                 .wrapping_add(((k * 2) as u64).wrapping_mul(EPOCH_SEED_STEP));
@@ -500,17 +513,14 @@ fn measure_workload(
                 .wrapping_add(((k * 2 + 1) as u64).wrapping_mul(EPOCH_SEED_STEP));
             let (na_ns, na_cs) = invoke_bench(noopt_bin, spec.id, calibrated_iterations, s_a)
                 .map_err(|e| (EXIT_EXEC_FAIL, e))?;
-            if k == 0 && na_cs != canonical_checksum {
+            let (nb_ns, nb_cs) = invoke_bench(noopt_bin, spec.id, calibrated_iterations, s_b)
+                .map_err(|e| (EXIT_EXEC_FAIL, e))?;
+            if na_cs != reference_a || nb_cs != reference_b {
                 return Err((
                     EXIT_CHECKSUM_MISMATCH,
-                    format!(
-                        "--no-opt checksum mismatch on {}: noopt={} canonical={}",
-                        spec.id, na_cs, canonical_checksum
-                    ),
+                    format!("--no-opt checksum mismatch on {} epoch {k}", spec.id),
                 ));
             }
-            let (nb_ns, _) = invoke_bench(noopt_bin, spec.id, calibrated_iterations, s_b)
-                .map_err(|e| (EXIT_EXEC_FAIL, e))?;
             noopt_samples.push(na_ns + nb_ns);
         }
         let med = median_u64(&noopt_samples);
