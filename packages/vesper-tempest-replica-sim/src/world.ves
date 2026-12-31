@@ -84,8 +84,7 @@ pub copy enum Violation {
     Forgot,
     Unbootable,
     Malformed,
-    // A request ended a replica that had no fault armed and was not a late
-    // reply to a leader that had stepped down.
+    // A request ended a replica that had no fault armed.
     Halted,
 }
 
@@ -109,10 +108,8 @@ copy struct Message {
     packet: Packet,
     from: u64,
     to: u64,
-    // The term of the campaign or leader the message belongs to, and in an
-    // AppendEntries reply the term of the replica that answered.
+    // The term of the campaign or leader the message belongs to.
     term: u64,
-    answered: u64,
     last: u64,
     at: u64,
     len: u64,
@@ -378,16 +375,7 @@ fn post(
     last: u64,
     in frame: Slice[u8],
 ) {
-    messages.push(Message {
-        packet,
-        from,
-        to,
-        term,
-        answered: term,
-        last,
-        at: arena.len(),
-        len: frame.len(),
-    });
+    messages.push(Message { packet, from, to, term, last, at: arena.len(), len: frame.len() });
     arena.extend(in frame);
 }
 
@@ -535,16 +523,14 @@ pub fn enabled(in w: World, budget: Budget) -> ChunkSeq[Numbered] {
 }
 
 // A request ended the replica, as it would end its process. That is a
-// violation unless a torn write was armed or `expected` says the replica may
-// refuse this request. It restarts.
+// violation unless a torn write was armed. It restarts.
 fn halt(
     inout s.{asked, held, history, id, leads, member, torn}: Slot,
     disks: Disks,
     inout seen.{halts}: Seen,
-    expected: bool,
 ) -> Option[Violation] eff [Ffi[durable_os], Ffi[QuarryOs]] {
     seen.halts = seen.halts +% 1;
-    if !expected && !s.torn {
+    if !s.torn {
         return Option::Some(Violation::Halted);
     }
     crash(inout s, disks, true)
@@ -568,7 +554,7 @@ fn handle_on(
             s.asked = false;
             s.leads = 0;
             let Option::Some(reply) = call(inout s, in campaign(term).as_slice()) else {
-                return halt(inout s, disks, inout seen, false);
+                return halt(inout s, disks, inout seen);
             };
             let mut c = cursor(sink reply);
             let Result::Ok(frame) = read_bytes(inout c) else {
@@ -596,7 +582,7 @@ fn handle_on(
             let end = m.at +% m.len;
             let request = vote(in arena.as_slice()[m.at..end]);
             let Option::Some(reply) = call(inout s, in request.as_slice()) else {
-                return halt(inout s, disks, inout seen, false);
+                return halt(inout s, disks, inout seen);
             };
             let mut c = cursor(sink reply);
             let Result::Ok(answer) = read_vote(inout c) else {
@@ -621,7 +607,7 @@ fn handle_on(
         },
         Task::Elect(votes) => {
             let Option::Some(reply) = call(inout s, in elect(votes, now).as_slice()) else {
-                return halt(inout s, disks, inout seen, false);
+                return halt(inout s, disks, inout seen);
             };
             let mut c = cursor(sink reply);
             let Result::Ok(won) = read_bool(inout c) else {
@@ -636,7 +622,7 @@ fn handle_on(
                 inout s,
                 in prepare(wrapping_u32(peer)).as_slice(),
             ) else {
-                return halt(inout s, disks, inout seen, false);
+                return halt(inout s, disks, inout seen);
             };
             let mut c = cursor(sink reply);
             let Result::Ok(prepared) = read_prepared(inout c) else {
@@ -660,7 +646,7 @@ fn handle_on(
             let end = m.at +% m.len;
             let request = append(in arena.as_slice()[m.at..end]);
             let Option::Some(reply) = call(inout s, in request.as_slice()) else {
-                return halt(inout s, disks, inout seen, false);
+                return halt(inout s, disks, inout seen);
             };
             let mut c = cursor(sink reply);
             let Result::Ok(frame) = read_bytes(inout c) else {
@@ -676,24 +662,12 @@ fn handle_on(
                 m.last,
                 in frame.as_slice(),
             );
-            // A replica in a later term answers with it.
-            if s.held.term > m.term {
-                let reply_at = w_messages.len() -% 1;
-                if let Option::Some(posted) = w_messages.try_get(reply_at) {
-                    let mut reply = posted;
-                    reply.answered = s.held.term;
-                    let _ = w_messages.try_set(reply_at, reply);
-                }
-            }
             let Option::Some(_) = call(inout s, in apply().as_slice()) else {
-                return halt(inout s, disks, inout seen, false);
+                return halt(inout s, disks, inout seen);
             };
         },
         Task::Appended(m) => {
             let end = m.at +% m.len;
-            // The replica ends on a reply that reaches it after it has stopped
-            // leading that term, and on one that tells it to stop.
-            let may_end = s.leads != m.term || m.answered > m.term;
             let request = acknowledge(
                 wrapping_u32(m.from),
                 m.last,
@@ -701,15 +675,19 @@ fn handle_on(
                 in arena.as_slice()[m.at..end],
             );
             let Option::Some(_) = call(inout s, in request.as_slice()) else {
-                return halt(inout s, disks, inout seen, may_end);
+                return halt(inout s, disks, inout seen);
             };
+            // A reply from a later term makes the leader step down.
+            if s.held.term != s.leads {
+                s.leads = 0;
+            }
             let Option::Some(_) = call(inout s, in apply().as_slice()) else {
-                return halt(inout s, disks, inout seen, false);
+                return halt(inout s, disks, inout seen);
             };
         },
         Task::Propose(value) => {
             let Option::Some(_) = call(inout s, in propose(value).as_slice()) else {
-                return halt(inout s, disks, inout seen, false);
+                return halt(inout s, disks, inout seen);
             };
         },
         Task::Restart => {

@@ -35,8 +35,7 @@ After every request both tiers read the replica's state and check:
 - a new leader holds every committed entry;
 - the Quarry rows are a prefix of the log;
 - a restarted replica keeps its term, its vote and its applied rows;
-- a replica ends only when a write was torn, or on an AppendEntries reply that
-  finds it no longer leading that term.
+- a replica ends only when a write was torn.
 
 Each tier also runs a planted fault, disks that come back empty after a
 restart, and has to report a violation for it.

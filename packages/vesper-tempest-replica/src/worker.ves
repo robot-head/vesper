@@ -12,6 +12,7 @@ use @vesper/chorus::replica::{
     replica_prepare,
     replica_propose,
     replica_term,
+    replica_violated,
     replica_vote_on,
 };
 use @vesper/chorus-durable::Entry;
@@ -95,12 +96,19 @@ fn append(inout n.{applied, core, raft}: Node, in r: Request) -> Result[bool, Wo
     NodeLink::answer(in bytes_reply(in reply.as_slice()).as_slice())
 }
 
-fn acknowledge(inout n.{core}: Node, in r: Request) -> Result[bool, WorkerError] eff [NodeLink] {
+// A reply that reaches a node that has stopped leading is no fault: the node
+// takes a newer term from it, keeps that term and carries on.
+fn acknowledge(inout n.{applied, core, raft}: Node, in r: Request) -> Result[bool, WorkerError]
+    eff [NodeLink, Ffi[durable_os]] {
+    let term = replica_term(in n.core);
     if !replica_acknowledge(inout n.core, r.first, r.last, r.now, in r.frame.as_slice()) {
         return Result::Err(fault(in "AppendAck: wire error"));
     }
-    if !replica_last_flag(in n.core) {
-        return Result::Err(fault(in "leader stepped down or Chorus invariant failed"));
+    if replica_violated(in n.core) {
+        return Result::Err(fault(in "Chorus invariant failed"));
+    }
+    if replica_term(in n.core) != term {
+        persist_node(in n.core, inout n.raft, n.applied)?;
     }
     NodeLink::answer(in number_reply(replica_committed(in n.core)).as_slice())
 }
