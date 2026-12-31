@@ -1,0 +1,163 @@
+// The seeded storage swarm over quarry.ves: one fault plan per seed, drawn from
+// a choice tape. The first failing seed is shrunk toward a healthy run and
+// returned as a capsule that replays it.
+use @vesper-test/tempest::capsule::Capsule;
+use @vesper-test/tempest::history::HistoryEvent;
+use @vesper-test/tempest::nightmare::{FsyncEioPolicy, PAGE_BYTES, PowerCut};
+use @vesper-test/tempest::tape::{ChoiceTape, Trial, minimize, replay, seeded};
+use self::quarry::{Plan, SyncFailure, TRANSACTIONS, TxnFault, Verdict, run_plan};
+use self::swarm::Swarm;
+
+pub const STORAGE_CASES: u64 = 4096;
+const SHRINK_LIMIT: u64 = 128;
+// Capsule scenarios; swarm.ves holds 1 and 2.
+const REWRITE_SCENARIO: u64 = 3;
+const RETRY_SCENARIO: u64 = 4;
+// Why a run failed.
+pub const LOST_COMMITS: u64 = 1;
+pub const BROKEN_RUN: u64 = 2;
+
+// Each draw takes 0 for the harmless choice, so shrinking moves a failing run
+// toward a healthy one. A fault draw below `SYNC_FAILS` leaves the write alone.
+const SYNC_FAILS: u64 = 4;
+const CUT_BEFORE: u64 = 5;
+const CUT_DURING: u64 = 6;
+const CUT_AFTER: u64 = 7;
+// The last of these values fails the sync of the log's name.
+const NAME_SYNC_CHOICES: u64 = 7;
+const CACHE_POLICIES: u64 = 2;
+const MAX_SECTOR_MASK: u64 = 255;
+
+fn draw_fault(inout tape: ChoiceTape) -> TxnFault {
+    let choice = tape.draw(CUT_AFTER, false);
+    if choice < SYNC_FAILS {
+        TxnFault::Healthy
+    } else if choice == SYNC_FAILS {
+        TxnFault::SyncFails
+    } else if choice == CUT_BEFORE {
+        TxnFault::PowerCuts(PowerCut::PreApply)
+    } else if choice == CUT_DURING {
+        let sectors = tape.draw(MAX_SECTOR_MASK, false);
+        let torn_bytes = tape.draw(PAGE_BYTES, false);
+        TxnFault::PowerCuts(PowerCut::MidApply(wrapping_u8(sectors), wrapping_u16(torn_bytes)))
+    } else {
+        TxnFault::PowerCuts(PowerCut::PostApplyPreReturn)
+    }
+}
+
+fn run_tape(sink tape: ChoiceTape, on_failure: SyncFailure) -> Trial eff [Ffi[QuarryOs]] {
+    let mut draws = tape;
+    let policy = if draws.draw(CACHE_POLICIES -% 1, false) == 0 {
+        FsyncEioPolicy::KeepClean
+    } else {
+        FsyncEioPolicy::RevertClean
+    };
+    let name_sync_fails = draws.draw(NAME_SYNC_CHOICES, false) == NAME_SYNC_CHOICES;
+    let mut faults = ChunkSeq::new[TxnFault]();
+    for _ in 0..TRANSACTIONS {
+        faults.push(draw_fault(inout draws));
+    }
+    let failure = match run_plan(in Plan { policy, on_failure, name_sync_fails, faults }) {
+        Verdict::Durable(_) => Option::None,
+        Verdict::LostCommits(_) => Option::Some(LOST_COMMITS),
+        Verdict::Broken => Option::Some(BROKEN_RUN),
+    };
+    Trial { failure, tape: draws }
+}
+
+fn try_rewrite(sink tape: ChoiceTape) -> Trial eff [Ffi[QuarryOs]] {
+    run_tape(sink tape, SyncFailure::Rewrite)
+}
+
+fn try_retry(sink tape: ChoiceTape) -> Trial eff [Ffi[QuarryOs]] {
+    run_tape(sink tape, SyncFailure::Retry)
+}
+
+fn capsule_of(failure: u64, in tape: ChoiceTape, scenario: u64) -> Capsule {
+    let mut values = ChunkSeq::new[u64]();
+    values.extend(in tape.values.words.as_slice());
+    Capsule {
+        scenario,
+        failure,
+        values,
+        schedule: ChunkSeq::new[u64](),
+        events: ChunkSeq::new[HistoryEvent](),
+    }
+}
+
+// Runs one seed per case against the writer that handles a failed sync with
+// `on_failure`, and stops at the first failure.
+pub fn storage_swarm(first_seed: u64, cases: u64, on_failure: SyncFailure) -> Swarm
+    eff [Ffi[QuarryOs]] {
+    let retries = on_failure == SyncFailure::Retry;
+    for case in 0..cases {
+        let tape = seeded(first_seed +% case);
+        let trial = run_tape(sink tape, on_failure);
+        if trial.failure.is_some() {
+            let smallest = if retries {
+                minimize(sink trial, SHRINK_LIMIT, try_retry)
+            } else {
+                minimize(sink trial, SHRINK_LIMIT, try_rewrite)
+            };
+            let Trial { failure: failure, tape: used } = smallest;
+            let scenario = if retries {
+                RETRY_SCENARIO
+            } else {
+                REWRITE_SCENARIO
+            };
+            return Swarm {
+                passed: case,
+                failure: Option::Some(capsule_of(failure.unwrap_or(BROKEN_RUN), in used, scenario)),
+            };
+        }
+    }
+    Swarm { passed: cases, failure: Option::None }
+}
+
+// Runs a capsule's tape again: the failure it reproduces, or `None` when the
+// run passes or does not use the tape exactly.
+pub fn replay_storage(in capsule: Capsule) -> Option[u64] eff [Ffi[QuarryOs]] {
+    let on_failure = if capsule.scenario == RETRY_SCENARIO {
+        SyncFailure::Retry
+    } else if capsule.scenario == REWRITE_SCENARIO {
+        SyncFailure::Rewrite
+    } else {
+        return Option::None;
+    };
+    let tape = replay(in capsule.values.as_slice(), in capsule.schedule.as_slice());
+    let trial = run_tape(sink tape, on_failure);
+    if trial.tape.exact_replay() {
+        trial.failure
+    } else {
+        Option::None
+    }
+}
+
+test {
+    // Enough seeds to catch the retrying writer on the evaluator; the compiled
+    // swarm runs `STORAGE_CASES`.
+    const TEST_CASES: u64 = 64;
+    const FIRST_SEED: u64 = 0;
+
+    // The capsules are matched rather than asked `is_none`: the evaluator does
+    // not lower that method for them.
+    @test(tempest = SimChaos)
+    fn test_rewriting_writer_survives_the_storage_swarm() -> bool eff [Ffi[QuarryOs]] {
+        let run = storage_swarm(FIRST_SEED, TEST_CASES, SyncFailure::Rewrite);
+        match run.failure {
+            Option::None => run.passed == TEST_CASES,
+            Option::Some(_) => false,
+        }
+    }
+
+    @test(tempest = SimChaos)
+    fn test_retrying_writer_is_caught_and_replays() -> bool eff [Ffi[QuarryOs]] {
+        let run = storage_swarm(FIRST_SEED, TEST_CASES, SyncFailure::Retry);
+        match run.failure {
+            Option::None => false,
+            Option::Some(capsule) =>
+                capsule.failure == LOST_COMMITS
+                    && replay_storage(in capsule) == Option::Some(LOST_COMMITS),
+        }
+    }
+}
