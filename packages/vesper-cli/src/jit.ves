@@ -3,13 +3,21 @@ use @vesper/exe-builder::jit_check::{Imports, no_imports, verify_jit_entry};
 // module resolution and independent optimizer flags, then execute the
 // selected entry in-process on the checked IR. Native verification can
 // inspect a separately compiled object before evaluation. Never link it.
+use @vesper/check-data::util::{copy_seq, stage2_heap_mark};
 use @vesper/driver::{Options, cmd_jit, cmd_run, eq, item_count, list_link_search};
 use @vesper/driver-front::host::RUN_DECLINED_PREFIX;
 use @vesper/driver-front::ir::{IrStatus, optimize_for_evaluation};
 use @vesper/export-build::target_os;
 use @vesper/export-build::calls_input::{element_view_spans, stage2_lower_jit_entry};
-use @vesper/run::{RUN_DECLINED, RUN_OK, RunOutput, evaluate};
-use @vesper/run-host::{add_assembly, add_search_dir, bind_externs, jit_host_new};
+use @vesper/run::{RUN_DECLINED, RUN_ERROR, RUN_OK, RunOutput, evaluate};
+use @vesper/run-host::{
+    HostState,
+    WORKER_CALLS,
+    add_assembly,
+    add_search_dir,
+    bind_externs,
+    jit_host_new,
+};
 use @vesper/run-input::{
     ENTRY_MISSING,
     checked_ir_bytes,
@@ -20,12 +28,15 @@ use @vesper/run-input::{
 };
 use @vesper/run-input::bindings::{Bindings, ObjectTable, empty_bindings};
 use @vesper/stage2::{Lowered, tagged_stream_program};
+use super::workers::run_scheduled;
 
 // The native JIT ignores the evaluator's --fuel setting. Use its largest
 // budget so selecting a package entry retains that behavior.
 const JIT_FUEL: u64 = 18446744073709551615;
+const NATIVE_HEAP: u64 = 0;
 const LOWERING_FAILED: Str = "Stage 2 could not lower this package for JIT compilation";
 const HOST_ERROR: Str = "Codegen: run: ";
+const ERROR_PREFIX: Str = "Codegen: ";
 const JIT_ERROR: Str = "jit: ";
 const HOST_COMMAND: Str = "`vesper run` ";
 const JIT_COMMAND: Str = "`vesper jit` ";
@@ -62,14 +73,12 @@ test {
     }
 }
 
-fn run_imports(
-    in program: Slice[u8],
-    in libraries: Slice[u64],
+fn host_for(
+    in options: Options,
     in assembly: Slice[ChunkSeq[u8]],
     sink bindings: Imports,
     in triple: Slice[u8],
-    in options: Options,
-) -> RunOutput eff [Ffi[RunHost]] {
+) -> HostState {
     let mut host = jit_host_new();
     bind_externs(inout host, sink bindings);
     for body in assembly {
@@ -82,7 +91,7 @@ fn run_imports(
             add_search_dir(inout host, in options.text[start..end]);
         }
     }
-    host.evaluate(in program, in libraries)
+    host
 }
 
 pub fn jit_package(
@@ -158,6 +167,7 @@ pub fn jit_package(
         Result::Ok(bytes) => bytes,
         Result::Err(problem) => return (false, problem.message),
     };
+    let workers = copy_seq[u32](in lw.low.ctx.world.worker_functions);
     let (verified, diagnostic) = verify_jit_entry(
         inout lw,
         in os.as_slice(),
@@ -169,22 +179,54 @@ pub fn jit_package(
     if !verified {
         return (false, diagnostic);
     }
-    if !imports.libraries.is_empty() {
-        let answer = run_imports(
-            in program.as_slice(),
-            in imports.libraries.as_slice(),
+    let imported = !imports.libraries.is_empty();
+    let schedule = options.command == cmd_jit()
+        && !workers.is_empty()
+        && stage2_heap_mark() == NATIVE_HEAP
+        && (!imported || WORKER_CALLS);
+    let answer: RunOutput = if schedule {
+        let mut host = host_for(
+            in options,
             in imports.assembly.as_slice(),
             sink externs,
             in triple,
-            in options,
         );
-        if answer.status != RUN_OK {
-            return (false, jit_host_message(in answer.message.as_slice()));
+        run_scheduled(
+            in program.as_slice(),
+            in workers.as_slice(),
+            in imports.libraries.as_slice(),
+            inout host,
+        )
+    } else if imported {
+        let mut host = host_for(
+            in options,
+            in imports.assembly.as_slice(),
+            sink externs,
+            in triple,
+        );
+        host.evaluate(in program.as_slice(), in imports.libraries.as_slice())
+    } else {
+        evaluate(in program.as_slice())
+    };
+    jit_result(sink answer, imported, schedule, options.command == cmd_run())
+}
+
+fn jit_result(
+    sink answer: RunOutput,
+    imported: bool,
+    schedule: bool,
+    run: bool,
+) -> (bool, ChunkSeq[u8]) {
+    if imported && answer.status != RUN_OK {
+        if schedule && answer.status == RUN_ERROR {
+            let mut error = ChunkSeq::new[u8]();
+            error.extend(in ERROR_PREFIX.as_bytes());
+            error.extend(in answer.message.as_slice());
+            return (false, jit_host_message(in error.as_slice()));
         }
-        return (true, answer.message);
+        return (false, jit_host_message(in answer.message.as_slice()));
     }
-    let answer = evaluate(in program.as_slice());
-    if answer.status == RUN_DECLINED && options.command == cmd_run() {
+    if answer.status == RUN_DECLINED && run {
         let mut declined = ChunkSeq::new[u8]();
         declined.extend(in RUN_DECLINED_PREFIX.as_bytes());
         declined.extend(in answer.message.as_slice());

@@ -24,10 +24,12 @@ use @vesper-std/intern::{Interner, symbol_from_id};
 use @vesper/check-data::names::{
     ARRAY_EXPANSION_LIMIT,
     ARRAY_LENGTH_MARKER,
+    BLACK_BOX,
     CHECKED_INDEX,
     CHECKED_INDEX_MUT,
     HANDLER_HEAD,
     HANDLER_SELECTION,
+    METRONOME_BLACK_BOX,
     OR_PATTERN,
     PATTERN_REST,
     RECEIVER_MARKER_PREFIX,
@@ -45,6 +47,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{DIM_GENERIC_BOUND, REGION_GENERIC_BOUND, UNSUPPORTED_BOUND_PREFIX};
 use @vesper/front::{P, Tokens};
+use @vesper/front::bench::BENCH_ATTRIBUTE;
 use @vesper/front::diag::{diag_push_limit, diags_new, oversize_diag};
 use @vesper/front::kinds::{
     k_affine,
@@ -359,6 +362,7 @@ use self::{
     type_at,
     type_name,
 };
+use self::benchmark::{BENCH_MARK, lower_aligned_input, region_loans};
 use self::effect_aliases::expand_effect_aliases;
 use self::generator_graph::{branch_name_has_prefix, name_at_least};
 use self::generators::{
@@ -395,7 +399,6 @@ use self::lazy::{
     LazyRow,
     MODE_AFFINE,
     MODE_COPY,
-    NO_SPINE,
     body_name,
     check_spine,
     copy_bounds,
@@ -2526,14 +2529,18 @@ fn lint_attr(inout l: L) -> bool {
     true
 }
 
-// `Parser::test_attr`.
-fn consume_test_attr(inout l: L) -> bool {
+// Test and benchmark attributes stay in the declaration's source span.
+fn consume_run_attr(inout l: L) -> bool {
     if at(in l, k_at())
         && (at_word(in l, 1, w_test())
+            || at_text(in l, 1, in BENCH_ATTRIBUTE)
             || at_word(in l, 1, w_test_case())
             || at_word(in l, 1, w_case())
             || at_word(in l, 1, w_fuzz_prop()))
     {
+        if at_text(in l, 1, in BENCH_ATTRIBUTE) {
+            let _ = l.ast.names.intern(in BENCH_MARK);
+        }
         bump(inout l);
         bump(inout l);
         if at(in l, k_l_paren()) {
@@ -2619,6 +2626,7 @@ fn pub_item_follows(in l: L) -> bool {
         || at_lint_attr(in l, 1)
         || at_inspect(in l, 1)
         || at_realtime(in l, 1)
+        || (nth(in l, 1) == k_at() && at_text(in l, 2, in BENCH_ATTRIBUTE))
         || at_sentinel_packed(in l, 1)
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
@@ -2849,7 +2857,8 @@ fn declaration(inout l: L) -> u32 {
         bump(inout l);
     }
     let mut fip = false;
-    let mut has_test_attr = false;
+    let mut has_run_attr = false;
+    let mut benchmark = false;
     let mut realtime = false;
     let mut exported = false;
     let mut inspect = false;
@@ -2884,8 +2893,11 @@ fn declaration(inout l: L) -> u32 {
             packed = true;
             continue;
         }
-        if consume_test_attr(inout l) {
-            has_test_attr = true;
+        if at(in l, k_at()) && at_text(in l, 1, in BENCH_ATTRIBUTE) {
+            benchmark = true;
+        }
+        if consume_run_attr(inout l) {
+            has_run_attr = true;
             continue;
         }
         if at(in l, k_at()) && at_word(in l, 1, w_export()) && nth(in l, 2) != k_l_paren() {
@@ -3175,10 +3187,14 @@ fn declaration(inout l: L) -> u32 {
         });
         item_node(inout l, 3, e.raw())
     } else if k == k_fn() {
+        let first = l.ast.exprs.len();
         let f = function(inout l, false, fip);
+        if benchmark {
+            lower_aligned_input(inout l, f, first);
+        }
         if realtime {
             realtime_callback(inout l, f, start);
-        } else if public || fip || has_test_attr || inspect {
+        } else if public || fip || has_run_attr || inspect {
             set_fn_start(inout l, f, start);
         }
         item_node(inout l, 2, f)
@@ -4096,6 +4112,12 @@ fn const_pattern_lit(
     }
     l.buf.clear();
     push_name(inout l, name);
+    if l.buf.as_str() == WIDE_UNSIGNED_KIND {
+        return match fold_unsigned_wide_member(in l.ast, value, in ops, in known, name) {
+            Option::Some(folded) => unsigned_wide_literal(inout l, folded),
+            Option::None => none(),
+        };
+    }
     if is_wide_signed_kind(in l.buf.as_str()) {
         return match fold_wide_member(in l.ast, value, in ops, in known, name) {
             Option::Some(folded) => wide_literal(inout l, folded),
@@ -4115,9 +4137,11 @@ fn const_pattern_lit(
     }
 }
 
-// `i128` is the one two-word kind the parser folds (`fold_typed_integer`
-// skips `u128`). Its values are exact in the `i128` domain.
+// The two-word kinds. Constants of each are folded in its own domain;
+// `fold_typed_integer` folds neither.
 const WIDE_SIGNED_KIND: Str = "i128";
+const WIDE_UNSIGNED_KIND: Str = "u128";
+const WIDE_UNSIGNED_MAX: u128 = 340282366920938463463374607431768211455;
 const WIDE_BITS: i128 = 128;
 const WIDE_SHIFT_MASK: u64 = 127;
 const WIDE_WORD_BITS: u32 = 64;
@@ -4340,6 +4364,155 @@ fn fold_wide_member(
         return wide_shift(op, a, b);
     }
     fold_wide_op(op, a, b)
+}
+
+fn unsigned_wide_literal(inout l.{ast.lits}: L, value: u128) -> u32 {
+    lit_wide(
+        inout l,
+        LIT_INT,
+        false,
+        wrapping_u64(value),
+        wrapping_u64(wrapping_shr_u128(value, WIDE_WORD_BITS)),
+    )
+}
+
+fn unsigned_wide_saturate(op: u64, a: u128, b: u128) -> u128 {
+    let exact = if op == FOLD_SAT_ADD {
+        checked_add_u128(a, b)
+    } else if op == FOLD_SAT_SUB {
+        checked_sub_u128(a, b)
+    } else {
+        checked_mul_u128(a, b)
+    };
+    match exact {
+        Option::Some(value) => value,
+        // Only subtraction leaves the range below.
+        Option::None => if op == FOLD_SAT_SUB {
+            0
+        } else {
+            WIDE_UNSIGNED_MAX
+        },
+    }
+}
+
+// `<<`, `>>`, `<<%` and `>>%`, with the amounts `wide_shift` takes.
+fn unsigned_wide_shift(op: u64, a: u128, amount: u128) -> Option[u128] {
+    let wrapping = op == FOLD_WRAP_SHL || op == FOLD_WRAP_SHR;
+    let low = wrapping_u64(amount);
+    let count = if wrapping {
+        wrapping_u32(low & WIDE_SHIFT_MASK)
+    } else if amount <= widen_u128(WIDE_SHIFT_MASK) {
+        wrapping_u32(low)
+    } else {
+        return Option::None;
+    };
+    Option::Some(
+        if op == FOLD_SHL || op == FOLD_WRAP_SHL {
+            wrapping_shl_u128(a, count)
+        } else {
+            wrapping_shr_u128(a, count)
+        }
+    )
+}
+
+fn fold_unsigned_wide_op(op: u64, a: u128, b: u128) -> Option[u128] {
+    if op == FOLD_ADD {
+        checked_add_u128(a, b)
+    } else if op == FOLD_SUB {
+        checked_sub_u128(a, b)
+    } else if op == FOLD_MUL {
+        checked_mul_u128(a, b)
+    } else if op == FOLD_DIV {
+        if b == 0 {
+            Option::None
+        } else {
+            Option::Some(a / b)
+        }
+    } else if op == FOLD_REM {
+        if b == 0 {
+            Option::None
+        } else {
+            Option::Some(a % b)
+        }
+    } else if op == FOLD_AND {
+        Option::Some(a & b)
+    } else if op == FOLD_OR {
+        Option::Some(a | b)
+    } else if op == FOLD_XOR {
+        Option::Some(a ^ b)
+    } else if op == FOLD_WRAP_ADD {
+        Option::Some(a +% b)
+    } else if op == FOLD_WRAP_SUB {
+        Option::Some(a -% b)
+    } else if op == FOLD_WRAP_MUL {
+        Option::Some(a *% b)
+    } else if op == FOLD_SAT_ADD || op == FOLD_SAT_SUB || op == FOLD_SAT_MUL {
+        Option::Some(unsigned_wide_saturate(op, a, b))
+    } else {
+        Option::None
+    }
+}
+
+// `fold_wide_member` for the kind `u128`.
+fn fold_unsigned_wide_member(
+    in ast: Ast,
+    e: u32,
+    in ops: ChunkSeq[u32],
+    in known: ChunkSeq[ConstantOperand],
+    kind: u32,
+) -> Option[u128] {
+    let x = expr_at(in ast, e);
+    if x.kind == EX_LITERAL {
+        let v = lit_at(in ast, x.a);
+        if v.kind != LIT_INT || v.neg {
+            return Option::None;
+        }
+        return Option::Some(wide_words(v.bits, v.hi));
+    }
+    if x.kind == EX_NAME {
+        if let Option::Some(entry) = known.try_get(w(x.a)) {
+            if entry.integer && !entry.negative && (entry.kind == none() || entry.kind == kind) {
+                return Option::Some(wide_words(entry.value, entry.high));
+            }
+        }
+        return Option::None;
+    }
+    if x.kind == EX_BLOCK && x.a == 0 && x.b != none() {
+        return fold_unsigned_wide_member(in ast, x.b, in ops, in known, kind);
+    }
+    if x.kind == EX_UNARY {
+        let value = fold_unsigned_wide_member(in ast, x.b, in ops, in known, kind)?;
+        if fold_integer_literal_suffix(in ast, x.a, kind, x.b) {
+            return Option::Some(value);
+        }
+        if fold_operator(in ops, x.a) == FOLD_COMPLEMENT {
+            return Option::Some(~value);
+        }
+        return Option::None;
+    }
+    if x.kind != EX_BINARY {
+        return Option::None;
+    }
+    let op = fold_operator(in ops, x.a);
+    let a = fold_unsigned_wide_member(in ast, x.b, in ops, in known, kind)?;
+    let b = if fold_is_shift(op) && expr_at(in ast, x.c).kind != EX_NAME {
+        let (ok, amount) = fold_shift_amount(in ast, x.c, in ops, in known, Option::None);
+        if !ok {
+            return Option::None;
+        }
+        widen_u128(amount)
+    } else {
+        fold_unsigned_wide_member(in ast, x.c, in ops, in known, kind)?
+    };
+    if fold_is_shift(op) {
+        return unsigned_wide_shift(op, a, b);
+    }
+    fold_unsigned_wide_op(op, a, b)
+}
+
+// The value of the low and high words of a literal.
+fn wide_words(low: u64, high: u64) -> u128 {
+    wrapping_shl_u128(widen_u128(high), WIDE_WORD_BITS) | widen_u128(low)
 }
 
 pub fn is_wide_signed_kind(in name: Str) -> bool {
@@ -5001,7 +5174,7 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     let parameters = mark(in l);
     let mut spines: u64 = 0;
     // The `!` child's parameter index and name.
-    let mut spine_index = NO_SPINE;
+    let mut spine_index: Option[u64] = Option::None;
     loop {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
@@ -5014,7 +5187,7 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
         let t = ty(inout l);
         if spine {
             spines = inc(spines);
-            spine_index = (mark(in l) -% parameters) / LAZY_PARAMETER_WORDS;
+            spine_index = Option::Some((mark(in l) -% parameters) / LAZY_PARAMETER_WORDS);
             check_spine(inout l, owner, t, bang, l.last);
         }
         val_declare(inout l, name, t, false, none(), false);
@@ -5200,7 +5373,7 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
                 path: none(),
                 fields,
                 delayed,
-                spine: NO_SPINE,
+                spine: Option::None,
                 condition: Option::None,
                 split: false,
             },
@@ -8613,8 +8786,8 @@ fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u3
 // `region r { body }` / `region r(cap = capacity) { body }` as a handler of the
 // built-in `Region` effect. `Region::scoped` and `Region::scoped_exact` write
 // the same handler as a call.
-const SCOPED_CALLEE: Str = "Region::scoped";
-const SCOPED_EXACT_CALLEE: Str = "Region::scoped_exact";
+pub const SCOPED_CALLEE: Str = "Region::scoped";
+pub const SCOPED_EXACT_CALLEE: Str = "Region::scoped_exact";
 const MAX_REGION_CAPACITY: u64 = 1073741824;
 // Where the parts of `const NAME: TYPE = NUMBER;` sit, in significant tokens
 // from `const`.
@@ -8835,6 +9008,20 @@ fn capacity_expr(in l: L, expr: u32) -> u64 {
     scaled_capacity(literal_capacity(in l, e), 0)
 }
 
+// Preserve an explicit intrinsic type argument as a checked ascription.
+// The generated binding is hygienic and evaluates a linear operand once.
+fn typed_barrier(inout l: L, start: u64, end: u64, op: u32, ty: u32, value: u32) -> u32 {
+    let binder = generated_binder(inout l, in "$metronome_arg_", start);
+    let pat = mkp(inout l, PAT_BIND, start, start, binder, none(), none());
+    let let_arg = l.ast.stmts.alloc(StmtNode { kind: STMT_LET, pat, ty, value, mutable: false });
+    let m = mark(in l);
+    push(inout l, let_arg.raw());
+    let statements = list_from(inout l, m);
+    let local = mk(inout l, EX_NAME, end -% 1, end, binder, none(), none());
+    let barrier = mk(inout l, EX_UNARY, start, end, op, local, none());
+    mk(inout l, EX_BLOCK, start, end, statements, barrier, none())
+}
+
 fn mk_call_or_scoped_region(
     inout l: L,
     start: u64,
@@ -8844,6 +9031,27 @@ fn mk_call_or_scoped_region(
     call_args: u32,
 ) -> u32 {
     let target = ex(in l, callee);
+    // A unary node keeps the barrier out of the function inliner. Only a
+    // by-value argument can cross it. Other call shapes get ordinary errors.
+    if target.kind == EX_NAME
+        && list_len(in l.ast, types) <= 1
+        && list_len(in l.ast, call_args) == 1
+        && (l.ast.names.symbol_eq(symbol_from_id(target.a), in BLACK_BOX)
+            || l.ast.names.symbol_eq(symbol_from_id(target.a), in METRONOME_BLACK_BOX))
+    {
+        if let Option::Some(arg) = l.ast.args
+            .get(idx_from_raw[ArgNode](list_at(in l.ast, call_args, 0)))
+        {
+            if (!arg.explicit || arg.pass == TyPass::Sink) && arg.projections == 0 {
+                let op = l.ast.names.intern(in BLACK_BOX).id();
+                if list_len(in l.ast, types) == 1 {
+                    let ty = list_at(in l.ast, types, 0);
+                    return typed_barrier(inout l, start, end, op, ty, arg.expr);
+                }
+                return mk(inout l, EX_UNARY, start, end, op, arg.expr, none());
+            }
+        }
+    }
     if target.kind == EX_NAME && !l.p.surface {
         let expanded = lower_dispatch(inout l, target.a, start, end, types, call_args);
         if expanded != none() {
@@ -11140,6 +11348,10 @@ fn lower_core_bytes_limited(
         return l;
     }
     run(inout l);
+    // A benchmark suite lends its lexical Region to helpers in one file.
+    if l.desync == 0 && l.p.d.code.is_empty() {
+        region_loans(inout l.ast, in b);
+    }
     // A package's import names must be resolved before an instance can
     // find its declaration. Its caller may live in a different file.
     if constant_lowering == ConstantLowering::Standalone && l.desync == 0 && l.p.d.code.is_empty() {

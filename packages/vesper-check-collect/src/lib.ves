@@ -31,6 +31,7 @@ use @vesper/ast::{
     ConstantDecl,
     EQUALITY_EFFECT_GRADE_NAME,
     EXACT_EFFECT_GRADE_NAME,
+    EXPLICIT_PASS_BASE,
     EX_BINARY,
     EX_BLOCK,
     EX_FIELD,
@@ -42,6 +43,7 @@ use @vesper/ast::{
     EffectsNode,
     FieldNode,
     FnNode,
+    GHOST_TEST_NAME,
     GenericNode,
     ITEM_CONSTANT,
     ImplNode,
@@ -51,7 +53,10 @@ use @vesper/ast::{
     LIT_STRING,
     MODE_SPEC_TYPE_NAME,
     OPEN_ENUM_WORDS,
+    PROJECTION_TYPE_NAME,
     ParamNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
     TYPE_PART_I_EXPR,
     TraitNode,
     TraitRefNode,
@@ -71,19 +76,22 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
-use @vesper/ast::generators::{GeneratorShell, generator_shell, generator_shells};
+use @vesper/ast::generators::{EX_INDEX, GeneratorShell, generator_shell, generator_shells};
 use @vesper/ast::lower::{lower_source, lower_source_tests};
 use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
 use @vesper/ast::simd::vector_lane_bits;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::names::{
+    BLACK_BOX,
     CORE_TRAIT_PREFIX,
     GENERATOR_STREAM_PACKAGE,
+    HALF_OPEN_RANGE,
     NODE_ID_NAME,
     REGION_SEQ_NAME,
     region_handle_name,
     region_storage_name,
 };
+use @vesper/check-data::types::TyPass;
 use @vesper/check-data::world::{DECL_ENUM, DECL_OPEN_ENUM, DIM_GENERIC_BOUND};
 use @vesper/preludes::{
     append_buffer_source,
@@ -477,6 +485,48 @@ fn is_wrapping_intrinsic(in a: Ast, sym: u32) -> bool {
         || name_is(in a, sym, "wrapping_mul")
 }
 
+// A Loom export can name the intrinsic, including through a renamed
+// import. Accept only its effect-free, generic forwarding declaration.
+// Another body would be skipped by the intrinsic lowering of direct calls.
+fn barrier_forwarder(in a: Ast, f: FnNode) -> bool {
+    if f.body == none() || list_len(in a, f.params) != 1 || list_len(in a, f.generics) != 1 {
+        return false;
+    }
+    let g = generic_node(in a, list_at(in a, f.generics, 0));
+    let p = param_node(in a, list_at(in a, f.params, 0));
+    let effects = effects_node(in a, f.effects);
+    if g.row
+        || g.bound != MODE_LINEAR
+        || p.pass % EXPLICIT_PASS_BASE != TyPass::Sink
+        || p.projections != 0
+        || effects.tail != none()
+        || list_len(in a, effects.instances) != 0
+    {
+        return false;
+    }
+    let input = type_at(in a, p.ty);
+    let output = type_at(in a, f.result);
+    if input.kind != T_NAMED
+        || output.kind != T_NAMED
+        || input.a != g.name
+        || output.a != g.name
+        || list_len(in a, input.b) != 0
+        || list_len(in a, output.b) != 0
+    {
+        return false;
+    }
+    let body = expr_at(in a, f.body);
+    if body.kind != EX_BLOCK || list_len(in a, body.a) != 0 || body.b == none() {
+        return false;
+    }
+    let value = expr_at(in a, body.b);
+    if value.kind != EX_UNARY || !name_is(in a, value.a, in BLACK_BOX) {
+        return false;
+    }
+    let operand = expr_at(in a, value.b);
+    operand.kind == EX_NAME && operand.a == p.name
+}
+
 // E0100 for each parameter of a generic `list` whose name an earlier one has.
 fn duplicate_generics(inout c.{diags}: Collect, in a: Ast, list: u32, start: u32, end: u32) {
     for i in 1..list_len(in a, list) {
@@ -565,6 +615,9 @@ fn collect_item(
             || (src == SRC_MODULE && reserved_width_name(in key.as_str()))
         {
             let m = quoted(in a, n.name, " is a reserved arithmetic intrinsic");
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
+        } else if name_is(in a, n.name, BLACK_BOX) && !barrier_forwarder(in a, n) {
+            let m = quoted(in a, n.name, " is a reserved benchmark intrinsic");
             diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
 
@@ -2017,26 +2070,31 @@ fn bound_get(in b: Bounds, in name: Str) -> u8 {
     }
 }
 
-// The ADT expansions in progress (`seen` of `world_mode::reference`).
+// The ADT expansions a query has met (`seen` of `world_mode::reference`).
 struct Seen {
     names: Interner,
-    ids: ChunkSeq[u32],
-    // Each expansion's argument modes: `modes[starts[i]..starts[i + 1]]`.
-    starts: ChunkSeq[u64],
-    modes: ChunkSeq[u8],
-    // The finished ADTs: each is walked once however many paths lead to it.
-    done: ChunkSeq[Finished],
-    // How often the walk has met an expansion it is inside. An answer that
-    // depends on that is only right on this path, so it is not kept.
-    cuts: u64,
+    // Each expansion is walked once a round, however many paths lead to it.
+    nodes: ChunkSeq[Expansion],
+    rounds: Rounds,
 }
 
-// The mode of the ADT `id` (of `Seen::names`) for the argument modes that
-// `modes_key` folds to `key`.
-copy struct Finished {
+// The walk in progress: its number, whether it asked for the mode of a walk
+// still running, so the types contain each other, and whether it raised a mode.
+struct Rounds {
+    number: u64,
+    cyclic: bool,
+    rose: bool,
+}
+
+// The mode known for the ADT `id` (of `Seen::names`) with the argument modes
+// that `modes_key` folds to `key`.
+copy struct Expansion {
     id: u32,
     key: u64,
     mode: u8,
+    // The last round that walked it, and whether that walk is still running.
+    round: u64,
+    open: bool,
 }
 
 // An FNV-1a fold of an expansion's argument modes and their count.
@@ -2054,25 +2112,26 @@ fn modes_key(in args: ChunkSeq[u8]) -> u64 {
 fn seen_new() -> Seen {
     Seen {
         names: interner_new(),
-        ids: ChunkSeq::new[u32](),
-        starts: ChunkSeq::new[u64](),
-        modes: ChunkSeq::new[u8](),
-        done: ChunkSeq::new[Finished](),
-        cuts: 0,
+        nodes: ChunkSeq::new[Expansion](),
+        rounds: Rounds { number: 1, cyclic: false, rose: false },
     }
+}
+
+// Whether the walk just made is the answer. A type met while its own walk runs
+// answers with what is known of it, so a round that did that and raised a mode is
+// walked again. Modes only rise, so this ends.
+fn settled(inout rounds: Rounds) -> bool {
+    let answered = !(rounds.cyclic && rounds.rose);
+    rounds.number = rounds.number +% 1;
+    rounds.cyclic = false;
+    rounds.rose = false;
+    answered
 }
 
 fn mode_at(in ms: Slice[u8], i: u64) -> u8 {
     match ms.try_get(i) {
         Option::Some(m) => m,
         Option::None => MODE_NONE,
-    }
-}
-
-fn start_at(in seen: Seen, i: u64) -> u64 {
-    match seen.starts.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => seen.modes.len(),
     }
 }
 
@@ -2238,8 +2297,17 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
 // argument substitution and field walk as the collected ADT table.
 pub fn closed_type_mode(in w: Collected, in a: Ast, ty: u32) -> u8 {
     let b = bounds_none();
+    bounded_mode(in w, in a, ty, in b)
+}
+
+fn bounded_mode(in w: Collected, in a: Ast, ty: u32, in b: Bounds) -> u8 {
     let mut seen = seen_new();
-    mode_visit(in w, in a, ty, in b, inout seen)
+    loop {
+        let mode = mode_visit(in w, in a, ty, in b, inout seen);
+        if settled(inout seen.rounds) {
+            return mode;
+        }
+    }
 }
 
 fn module_adt_declared(in w: Collected, in name: Str) -> bool {
@@ -2257,7 +2325,7 @@ fn adt_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8], inout seen: Se
     };
     let e = entry_at(in w.c.adts, sym.id());
     if e.src == SRC_BOX {
-        return box_mode(in w, in args, inout seen);
+        return box_mode(in w, in args.as_slice(), inout seen);
     }
     if e.src == SRC_BASE {
         adt_mode_in(in w, in w.s.base, e.node, in name, in args, inout seen)
@@ -2280,45 +2348,6 @@ fn adt_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8], inout seen: Se
     }
 }
 
-// Whether (`name`, `args`) is being expanded; else marks it.
-fn seen_enter(inout seen: Seen, in name: Str, in args: ChunkSeq[u8]) -> bool {
-    let id = seen.names.intern(in name).id;
-    for i in 0..seen.ids.len() {
-        if word32(in seen.ids, i) == id {
-            let from = start_at(in seen, i);
-            let to = start_at(in seen, i +% 1);
-            if (to -% from) == args.len() {
-                let mut same = true;
-                for k in 0..args.len() {
-                    if mode_at(in seen.modes.as_slice(), from +% k)
-                        != mode_at(in args.as_slice(), k)
-                    {
-                        same = false;
-                        break;
-                    }
-                }
-                if same {
-                    return true;
-                }
-            }
-        }
-    }
-    seen.ids.push(id);
-    seen.starts.push(seen.modes.len());
-    for k in 0..args.len() {
-        seen.modes.push(mode_at(in args.as_slice(), k));
-    }
-    false
-}
-
-fn seen_leave(inout seen: Seen) {
-    let last = seen.ids.len() -% 1;
-    let from = start_at(in seen, last);
-    seen.ids.truncate(last);
-    seen.starts.truncate(last);
-    seen.modes.truncate(from);
-}
-
 fn adt_mode_in(
     in w: Collected,
     in a: Ast,
@@ -2330,18 +2359,29 @@ fn adt_mode_in(
     let n = adt_node(in a, x);
     let id = seen.names.intern(in name).id;
     let key = modes_key(in args);
-    for i in 0..seen.done.len() {
-        if let Option::Some(done) = seen.done.try_get(i) {
-            if done.id == id && done.key == key {
-                return done.mode;
+    let mut at = seen.nodes.len();
+    let mut known = n.mode;
+    for i in 0..seen.nodes.len() {
+        if let Option::Some(found) = seen.nodes.try_get(i) {
+            if found.id == id && found.key == key {
+                if found.round == seen.rounds.number {
+                    if found.open {
+                        seen.rounds.cyclic = true;
+                    }
+                    return found.mode;
+                }
+                at = i;
+                known = found.mode;
+                break;
             }
         }
     }
-    if seen_enter(inout seen, in name, in args) {
-        seen.cuts = seen.cuts +% 1;
-        return n.mode;
+    let mut entry = Expansion { id, key, mode: known, round: seen.rounds.number, open: true };
+    if at == seen.nodes.len() {
+        seen.nodes.push(entry);
+    } else {
+        let _ = seen.nodes.try_set(at, entry);
     }
-    let cuts = seen.cuts;
     let mut component = bounds_none();
     let gn = list_len(in a, n.generics);
     for i in 0..gn {
@@ -2355,7 +2395,7 @@ fn adt_mode_in(
         };
         bound_set(inout component, in name_text(in a, g.name).as_str(), m);
     }
-    let mut m = n.mode;
+    let mut m = known;
     for vi in 0..list_len(in a, n.variants) {
         let v = variant_node(in a, list_at(in a, n.variants, vi));
         for fi in 0..list_len(in a, v.fields) {
@@ -2367,19 +2407,17 @@ fn adt_mode_in(
             }
         }
     }
-    seen_leave(inout seen);
-    if seen.cuts == cuts {
-        seen.done.push(Finished { id, key, mode: m });
+    if m > known {
+        seen.rounds.rose = true;
     }
+    entry.mode = m;
+    entry.open = false;
+    let _ = seen.nodes.try_set(at, entry);
     m
 }
 
 // `Box[T]`: affine, its field `T`.
-fn box_mode(in w: Collected, in args: ChunkSeq[u8], inout seen: Seen) -> u8 {
-    if seen_enter(inout seen, "Box", in args) {
-        seen.cuts = seen.cuts +% 1;
-        return MODE_AFFINE;
-    }
+fn box_mode(in w: Collected, in args: Slice[u8], inout seen: Seen) -> u8 {
     let mut component = bounds_none();
     let first = match args.try_get(0) {
         Option::Some(m) => m,
@@ -2393,7 +2431,6 @@ fn box_mode(in w: Collected, in args: ChunkSeq[u8], inout seen: Seen) -> u8 {
         let none_args = ChunkSeq::new[u8]();
         f = adt_mode(in w, "T", in none_args, inout seen);
     }
-    seen_leave(inout seen);
     join_mode(MODE_AFFINE, f)
 }
 
@@ -2426,8 +2463,7 @@ pub fn nominal_mode(in w: Collected, in a: Ast, x: u32, in key: Str) -> u8 {
     }
     let mut args = ChunkSeq::new[u8]();
     args.resize(gn, MODE_COPY);
-    let mut seen = seen_new();
-    adt_mode(in w, in key, in args, inout seen)
+    instantiated_mode(in w, in key, in args)
 }
 
 // Query the same field-sensitive mode calculation as collection. Signatures
@@ -2445,13 +2481,17 @@ pub fn signature_mode(in w: Collected, in a: Ast, parent: u32, gens: u32, ty: u3
     let mut b = bounds_none();
     bind_modes(inout b, in a, parent);
     bind_modes(inout b, in a, gens);
-    let mut seen = seen_new();
-    mode_visit(in w, in a, ty, in b, inout seen)
+    bounded_mode(in w, in a, ty, in b)
 }
 
 pub fn instantiated_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8]) -> u8 {
     let mut seen = seen_new();
-    adt_mode(in w, in name, in args, inout seen)
+    loop {
+        let mode = adt_mode(in w, in name, in args, inout seen);
+        if settled(inout seen.rounds) {
+            return mode;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- declines
@@ -2735,6 +2775,129 @@ fn wants_stream_prelude(in a: Ast) -> bool {
 // and lowerings do not match yet.
 pub fn typing_declined(in source: Str, in a: Ast) -> bool {
     a.m_bounds.len() > 0 || frontend_syntax(in source, in a, true, false) || has_generator(in a)
+}
+
+// Whether `a` declares a named model (`model Name: Trait for Type`).
+pub fn has_named_model(in a: Ast) -> bool {
+    for i in 0..a.confs.len() {
+        if conf_node(in a, wrapping_u32(i)).model != none() {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a type of `a` is an associated type projection.
+pub fn has_trait_projection(in a: Ast) -> bool {
+    for i in 0..a.types.len() {
+        if let Option::Some(node) = a.types.get(idx_from_raw[TypeNode](wrapping_u32(i))) {
+            if node.kind == TYPE_NAMED && name_is(in a, node.a, in PROJECTION_TYPE_NAME) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a trait of `a` takes an effect row (`trait Name[r: eff]`).
+pub fn has_row_generic_trait(in a: Ast) -> bool {
+    for i in 0..a.traits.len() {
+        if let Option::Some(tr) = a.traits.get(idx_from_raw[TraitNode](wrapping_u32(i))) {
+            for k in 0..list_len(in a, tr.generics) {
+                if generic_node(in a, list_at(in a, tr.generics, k)).row {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether a callback type of `a` ends in an effect row (`f: fn() eff [| r]`).
+pub fn has_callback_row(in a: Ast) -> bool {
+    for i in 0..a.types.len() {
+        if let Option::Some(node) = a.types.get(idx_from_raw[TypeNode](wrapping_u32(i))) {
+            if node.kind != TYPE_FUNCTION {
+                continue;
+            }
+            let tail = a.effects
+                .get_or(
+                    idx_from_raw[EffectsNode](node.c),
+                    EffectsNode { instances: 0, tail: none() },
+                )
+                .tail;
+            if tail != none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the function of `a` named `name` takes a type parameter. The
+// ownership walk takes the values of one without a usage bound as linear.
+pub fn takes_type_parameter(in a: Ast, in name: Slice[u8]) -> bool {
+    for i in 0..a.fns.len() {
+        let Option::Some(f) = a.fns.at(i) else {
+            continue;
+        };
+        let written = name_text(in a, f.name);
+        let text = written.as_bytes();
+        if text.len() != name.len() {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..name.len() {
+            if text.try_get(k) != name.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        if !same {
+            continue;
+        }
+        for k in 0..list_len(in a, f.generics) {
+            let g = generic_node(in a, list_at(in a, f.generics, k));
+            if !g.row && g.bound != DIM_GENERIC_BOUND {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `a` slices an array that is itself an element (`m[i][lo..hi]`,
+// `rows[k].regs[lo..hi]`).
+pub fn has_element_slice(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_INDEX && is_interval(in a, e.b) && through_element(in a, e.a) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the expression `id` is the interval `lo..hi` of an index.
+fn is_interval(in a: Ast, id: u32) -> bool {
+    let e = expr_at(in a, id);
+    e.kind == EX_BINARY && name_is(in a, e.a, in HALF_OPEN_RANGE)
+}
+
+// Whether the place `id` is an element, or a field of one.
+fn through_element(in a: Ast, id: u32) -> bool {
+    let mut at = id;
+    for _ in 0..a.exprs.len() {
+        let e = expr_at(in a, at);
+        if e.kind == EX_INDEX {
+            return !is_interval(in a, e.b);
+        }
+        if e.kind != EX_FIELD {
+            break;
+        }
+        at = e.a;
+    }
+    false
 }
 
 // Why `typing_declined` declines `a`, as one of the TYPING_* words below, or
@@ -3922,6 +4085,14 @@ fn plain_conformances(
     // `dyn`.
     if confs.is_empty() || a.trait_refs.len() != conformances {
         return Option::None;
+    }
+    // A `dyn` type is looked for by name too: a package's merged module
+    // drops the type node a conformance's parse leaves, so the node of one
+    // `dyn` passes for it in `conformance_names_plain`.
+    for i in 0..heads.len() {
+        if dyn_names_trait(in a, word32(in heads, i)) {
+            return Option::None;
+        }
     }
     for i in 0..confs.len() {
         let x = conf_node(in a, item_node(in a, word32(in confs, i)).node);
@@ -5256,6 +5427,16 @@ fn f_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm, inout ok: bool) {
         return;
     }
     let n = type_at(in a, t);
+    // The modal checker validates all axes before the host reads the
+    // facts. A combined mode such as @linear + portable wraps the arrow
+    // and its mask in a private type. Only the arrow is a value type.
+    if n.kind == T_NAMED && name_is(in a, n.a, MODE_SPEC_TYPE_NAME) && list_len(in a, n.b) == PAIR {
+        let base = list_at(in a, n.b, 0);
+        if type_at(in a, base).kind == T_FN {
+            f_ty(inout o, in a, base, in nm, inout ok);
+            return;
+        }
+    }
     if n.kind == T_NAMED {
         f_text(inout o, "{\"named\":[");
         f_name(inout o, in a, n.a);
@@ -5604,7 +5785,34 @@ pub fn facts_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
 
 // `facts_bytes` with the functions of the `test { }` blocks.
 pub fn facts_bytes_tests(in source: Str) -> Option[ChunkSeq[u8]] {
-    facts_of_module(in source, lower_source_tests(in source, false).ast)
+    let module = lower_source_tests(in source, false).ast;
+    facts_of_module(in source, without_ghost_test_marks(sink module))
+}
+
+// `module` without the bounds that mark the `test` block functions with ghost
+// code. They name no trait, so they give the checker nothing to elaborate.
+fn without_ghost_test_marks(sink module: Ast) -> Ast {
+    let mut module = module;
+    let Option::Some(found) = module.names.lookup(in GHOST_TEST_NAME) else {
+        return module;
+    };
+    let marker = found.id();
+    let mut kept = ChunkSeq::new[u32]();
+    for i in 0..module.m_bounds.len() {
+        let id = word32(in module.m_bounds, i);
+        let marks = match module.bounds.at(widen_u64(id)) {
+            Option::Some(bound) => match module.trait_refs.at(widen_u64(bound.trait_ref)) {
+                Option::Some(r) => r.name == marker,
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        if !marks {
+            kept.push(id);
+        }
+    }
+    module.m_bounds = kept;
+    module
 }
 
 fn facts_of_module(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
@@ -5621,6 +5829,20 @@ fn facts_of_module(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
 }
 
 test {
+    fn test_only_the_transparent_barrier_declaration_can_name_the_intrinsic() -> bool {
+        checked_collects_clean(
+            in "pub fn black_box[T: mod linear](sink x: T) -> T eff [] { Metronome::black_box(sink x) }"
+        )
+            && !checked_collects_clean(in "fn black_box(x: u64) -> u64 { x +% 1 }")
+            && !checked_collects_clean(in "fn black_box[T: mod linear](sink x: T) -> T { x }")
+            && !checked_collects_clean(
+                in "fn black_box[T: mod linear](sink x: T) -> T { let _ = 1; Metronome::black_box(sink x) }"
+            )
+            && !checked_collects_clean(
+                in "fn black_box[T: mod linear](sink x: T) -> T eff [Alloc] { Metronome::black_box(sink x) }"
+            )
+    }
+
     fn const_value_of(in source: Str, in target: Str) -> Option[u64] {
         let a = lower_source(in source).ast;
         for i in 0..a.constants.len() {

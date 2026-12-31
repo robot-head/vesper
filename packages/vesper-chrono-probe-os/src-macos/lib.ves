@@ -1,5 +1,5 @@
-// The macOS mechanism tracked arenas do not rely on: Mach's copy-on-write page
-// copy, an isolated snapshot that shares physical pages until one side writes.
+// Test the Mach call and the snapshot strategy actually selected for
+// shared checkpoints. A successful byte-copy fallback is not a Mach copy.
 use self::sys::probe_sys::{mach_vm_copy, task_self_trap};
 use @vesper/chrono-region::{
     region_base,
@@ -8,6 +8,10 @@ use @vesper/chrono-region::{
     region_page_size,
     region_read,
     region_write,
+    snapshot_free,
+    snapshot_is_cow,
+    snapshot_new,
+    snapshot_read,
 };
 
 pub const TRACKING_USERFAULTFD: u64 = 0;
@@ -44,15 +48,26 @@ fn vm_copy(source: u64, dest: u64) -> TrackingProbe eff [Ffi[ProbeSys], Ffi[Trac
         region_page_size(),
         region_base(dest),
     );
+    let mut snapshot: u64 = 0;
+    let saved = snapshot_new(source, 0, region_page_size(), inout snapshot) == 0;
     let _ = write_byte(source, 2);
     let mut byte = ChunkSeq::new[u8]();
     byte.push(0);
     let read = region_read(dest, 0, inout byte.as_slice_mut());
+    let permitted = status == 0 && read == 0 && byte.try_get(0).unwrap_or(0) == 1;
+    let used = if saved {
+        let cow = snapshot_is_cow(snapshot);
+        let copied = snapshot_read(snapshot, 0, inout byte.as_slice_mut());
+        let _ = snapshot_free(snapshot);
+        cow && copied == 0 && byte.try_get(0) == Option::Some(1)
+    } else {
+        false
+    };
     TrackingProbe {
         mechanism: TRACKING_MACH_VM_COPY,
-        permitted: status == 0 && read == 0 && byte.try_get(0).unwrap_or(0) == 1,
+        permitted,
         exercised: true,
-        used: false,
+        used,
         error: wrapping_u64(widen_i64(status)),
     }
 }

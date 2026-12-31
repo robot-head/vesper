@@ -1,0 +1,113 @@
+"""Kernel-check the compiler-extracted escrow completion guard.
+
+Run: VESPER_BIN=/path/to/vesper VESPER_LEAN=/path/to/lean
+     aspect manuscript escrow-completion
+
+This checks the six-input decision, not the pool's indexing, ownership,
+generation allocation, driver identity or native machine code.
+"""
+
+load("./lib/lean-audit.axl", "audit_code", "find_lean", "report_lines")
+load("./lib/process.axl", "capture", "command", "root_path", "scratch_dir")
+
+_SOURCE = "packages/vesper-pulse-native/src/escrow.ves"
+_PROOF = "packages/vesper-pulse-native/proofs/EscrowCompletion.lean"
+_HEAD = "pub fn remaining_after("
+_CALL = """match remaining_after(
+        state.generation,
+        token.generation,
+        index,
+        token.operations,
+        word.set,
+        state.remaining,
+    ) {"""
+_MODULE = "EscrowExtracted"
+_THEOREMS = ["accepts_iff", "rejects_iff", "accepted_decreases_exactly"]
+_NAMESPACE = "Vesper.EscrowCompletion."
+_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+# Each counterexample changes exactly one guard or the decrement in the
+# production slice. The original theorem rejects it; Lean also checks the
+# concrete changed result independently of the failed proof.
+_MUTATIONS = [
+    ("generation", "current == issued", "true", "1 2 0 1 false 5", "some 4"),
+    ("ticket", "index < count", "index <= count", "1 1 1 1 false 5", "some 4"),
+    ("duplicate", "!occupied", "true", "1 1 0 1 true 5", "some 4"),
+    ("underflow", "remaining == 0", "false", "1 1 0 1 false 0", "some 18446744073709551615"),
+    ("decrement", "remaining -% 1", "remaining", "1 1 0 1 false 5", "some 5"),
+]
+
+def _slice(source: str) -> str:
+    pieces = source.split("\n" + _HEAD)
+    if len(pieces) != 2 or _CALL not in source:
+        fail("Escrow completion declaration or its production call changed")
+    body, close, _ = pieces[1].partition("\n}\n")
+    if not close:
+        fail("Unterminated escrow decision")
+    return _HEAD + body + close
+
+def _extract(ctx, vesper, lean, work, source):
+    ctx.std.fs.write(work + "/Escrow.ves", source)
+    args = ["emit", "--emit", "lean", "Escrow.ves"]
+    emitted = capture(ctx, vesper, args, work)
+    if emitted != capture(ctx, vesper, args + ["--no-opt"], work):
+        fail("Escrow extraction changed after optimization")
+    generated = _MODULE + ".lean"
+    ctx.std.fs.write(work + "/" + generated, emitted)
+    capture(ctx, lean, ["-o", _MODULE + ".olean", generated], work)
+
+def _proof_result(ctx, lean, work):
+    return command(ctx, lean, ["EscrowCompletion.lean"], work, {"LEAN_PATH": work}).stdout("piped").stderr("piped").spawn().wait_with_output()
+
+def _audit_report(output):
+    names = []
+    for line in report_lines(output):
+        name, found, axioms = line.partition(" depends on axioms: [")
+        if found and axioms.endswith("]") and all([a in _AXIOMS for a in axioms[:-1].split(", ")]):
+            names.append(name)
+        elif line.endswith(" does not depend on any axioms"):
+            names.append(line.removesuffix(" does not depend on any axioms"))
+        else:
+            fail("Unexpected proof output: " + line)
+    if names != ["'" + _NAMESPACE + name + "'" for name in _THEOREMS]:
+        fail("Unexpected escrow proof theorem inventory")
+
+def _check(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    vesper = ctx.std.env.var("VESPER_BIN") or ctx.std.process.which("vesper")
+    if not vesper:
+        fail("Set VESPER_BIN to the Vesper compiler")
+    vesper = root_path(ctx.std.env.current_dir(), vesper) if "/" in vesper else vesper
+    lean = find_lean(ctx, root)
+    source = _slice(ctx.std.fs.read_to_string(root + "/" + _SOURCE))
+    proof = ctx.std.fs.read_to_string(root + "/" + _PROOF)
+    errors = []
+    audit_code(_PROOF, proof, errors)
+    if errors:
+        fail("\n".join(errors))
+    work = scratch_dir(ctx, "vesper-escrow-completion-")
+    ctx.std.fs.write(work + "/EscrowCompletion.lean", proof)
+    _extract(ctx, vesper, lean, work, source)
+    result = _proof_result(ctx, lean, work)
+    if not result.status.success:
+        fail(result.stdout + result.stderr)
+    _audit_report(result.stdout)
+    ctx.std.io.stdout.write(result.stdout)
+    for name, old, new, args, value in _MUTATIONS:
+        if len(source.split(old)) != 2:
+            fail("Changed mutation site: " + name)
+        _extract(ctx, vesper, lean, work, source.replace(old, new))
+        witness = "import " + _MODULE + "\nexample : Vesper.remaining_after " + args + " = " + value + " := by decide +kernel\n"
+        ctx.std.fs.write(work + "/Witness.lean", witness)
+        capture(ctx, lean, ["Witness.lean"], work, {"LEAN_PATH": work})
+        rejected = _proof_result(ctx, lean, work)
+        if rejected.status.success or "error: unsolved goals" not in rejected.stdout:
+            fail("Mutated escrow guard did not produce the expected proof rejection: " + name)
+        ctx.std.io.stdout.write("Rejected mutation: " + name + "\n")
+    return 0
+
+escrow_completion = task(
+    kind = "escrow-completion",
+    group = ["manuscript"],
+    summary = "Kernel-check the compiler-extracted escrow completion guard and five mutation controls",
+    implementation = _check,
+)

@@ -64,10 +64,8 @@ use @vesper/lint-engine::{
     lint_policy_refusal,
     lint_preflight_refusal,
     lint_prepare_manifest,
-    lint_prepare_mapped_policy,
     lint_prepare_target_policy,
     lint_refusal,
-    lint_report_limit,
     lint_verified_contracts_with_origin,
     module_policy,
     module_rules,
@@ -238,7 +236,7 @@ fn failed_print() -> ChunkSeq[u8] {
 // package transaction, which rechecks each edited file in the graph and
 // never enters the standalone replacement path. `types_unchecked` reports a
 // package's files as partial.
-// `generated` holds the records that mount the modules a package's
+// `mounted` holds the records that mount the modules a package's
 // `[[codegen]]` steps generated, for a report over that package.
 pub fn lint_run(
     has_path: bool,
@@ -251,7 +249,7 @@ pub fn lint_run(
     has_config: bool,
     in config: Slice[u8],
     types_unchecked: bool,
-    in generated: Slice[u8],
+    in mounted: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     if semver_safe && !fix {
         return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
@@ -457,11 +455,11 @@ pub fn lint_run(
             fix,
             semver_safe,
             types_unchecked,
-            in generated,
+            in mounted,
         );
     }
     let report_only = !fix;
-    let source = match read_lint_bounded(in path, false, report_only) {
+    let source = match read_lint_file(in path, false) {
         Result::Ok(v) => v,
         Result::Err(message) =>
             return lint_invalid_bytes(
@@ -566,7 +564,7 @@ pub fn lint_run(
             false,
             false,
             types_unchecked,
-            in generated,
+            in mounted,
         );
     }
     let provenance = if fix {
@@ -575,18 +573,7 @@ pub fn lint_run(
         Option::None
     };
     let mut expected_expansion = ChunkSeq::new[u8]();
-    let mut run = if report_only && source.bytes.len() > MAX_SOURCE_BYTES {
-        let generated = read_generated_ranges(in path, in source.bytes.as_slice());
-        lint_prepare_mapped_policy(
-            in source.bytes.as_slice(),
-            json,
-            in config_text.as_str(),
-            in origin,
-            false,
-            false,
-            in generated.as_slice(),
-        )
-    } else if in_package {
+    let mut run = if in_package {
         let mut no_parent = false;
         let directory = parent(in manifest_path.as_slice(), windows, inout no_parent);
         let root = if directory.is_empty() {
@@ -599,6 +586,7 @@ pub fn lint_run(
             in root.as_slice(),
             in target,
             windows,
+            in mounted,
             in path,
             in source.bytes.as_slice(),
             json,
@@ -795,6 +783,7 @@ fn read_batch_report(
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
+    in mounted: Slice[u8],
     in path: Slice[u8],
     json: bool,
     in config: Str,
@@ -809,7 +798,7 @@ fn read_batch_report(
     inout output: ChunkSeq[u8],
 ) -> Result[ReportSize, ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mark = stage2_heap_mark();
-    let original = match read_lint_bounded(in path, false, true) {
+    let original = match read_lint_file(in path, false) {
         Result::Ok(value) => value,
         Result::Err(message) => return Result::Err(message),
     };
@@ -858,6 +847,7 @@ fn read_batch_report(
             in root,
             in target,
             windows,
+            in mounted,
             in path,
             in source,
             json,
@@ -1011,6 +1001,7 @@ fn lint_report_rounds(
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
+    in mounted: Slice[u8],
     in path: Slice[u8],
     json: bool,
     in config_text: Str,
@@ -1032,6 +1023,7 @@ fn lint_report_rounds(
             in root,
             in target,
             windows,
+            in mounted,
             in path,
             json,
             in config_text,
@@ -1090,7 +1082,7 @@ fn lint_compiler_fix_file(
     inout partial_files: u64,
 ) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     let module = paths.try_read_u64_le(at).unwrap_or(0);
-    let original = match read_lint_bounded(in path, false, true) {
+    let original = match read_lint_file(in path, false) {
         Result::Ok(value) => value,
         Result::Err(message) => return message,
     };
@@ -1142,7 +1134,7 @@ fn lint_compiler_fix_file(
     let formatted = if plan.candidate.is_empty() {
         ChunkSeq::new[u8]()
     } else {
-        match lint_candidate_stable(in plan.candidate.as_slice(), lint_report_limit()) {
+        match lint_candidate_stable(in plan.candidate.as_slice(), MAX_SOURCE_BYTES) {
             Option::Some(output) => output,
             Option::None =>
                 return lint_message(in "compiler candidate failed formatter verification"),
@@ -1201,6 +1193,7 @@ fn lint_fix_file(
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
+    in mounted: Slice[u8],
     in path: Slice[u8],
     json: bool,
     in config_text: Str,
@@ -1242,6 +1235,7 @@ fn lint_fix_file(
         in root,
         in target,
         windows,
+        in mounted,
         in path,
         in original.bytes.as_slice(),
         json,
@@ -1395,6 +1389,8 @@ fn lint_batch_output(
     lint_output(in output.as_slice(), denied)
 }
 
+// A fix of a large package that the full analysis cannot finish has
+// published nothing, and runs again through the compiler path.
 fn lint_batch(
     policy_only: bool,
     in selected: Slice[u8],
@@ -1408,7 +1404,64 @@ fn lint_batch(
     fix: bool,
     semver_safe: bool,
     types_unchecked: bool,
-    in generated: Slice[u8],
+    in mounted: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    let mut retry_compiler = false;
+    let output = lint_batch_pass(
+        policy_only,
+        in selected,
+        in manifest,
+        in target,
+        windows,
+        in config_text,
+        in origin,
+        in config_path,
+        json,
+        fix,
+        semver_safe,
+        types_unchecked,
+        in mounted,
+        false,
+        inout retry_compiler,
+    );
+    if !retry_compiler {
+        return output;
+    }
+    lint_batch_pass(
+        policy_only,
+        in selected,
+        in manifest,
+        in target,
+        windows,
+        in config_text,
+        in origin,
+        in config_path,
+        json,
+        fix,
+        semver_safe,
+        types_unchecked,
+        in mounted,
+        true,
+        inout retry_compiler,
+    )
+}
+
+fn lint_batch_pass(
+    policy_only: bool,
+    in selected: Slice[u8],
+    in manifest: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in config_text: Str,
+    in origin: PolicyOrigin,
+    in config_path: Slice[u8],
+    json: bool,
+    fix: bool,
+    semver_safe: bool,
+    types_unchecked: bool,
+    in mounted: Slice[u8],
+    compiler_only: bool,
+    inout retry_compiler: bool,
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     let mut no_parent = false;
     let mut directory = parent(in manifest, windows, inout no_parent);
@@ -1432,18 +1485,14 @@ fn lint_batch(
             windows,
             inout paths,
             MAX_LINT_PATH_BYTES,
-            if fix {
-                MAX_SOURCE_BYTES
-            } else {
-                lint_report_limit()
-            },
+            !fix || compiler_only,
             in manifest_file.bytes.as_slice(),
-            in generated,
+            in mounted,
             inout buffers,
         )
     };
-    // A graph that exceeds the aggregate edit budget still goes
-    // through the ordinary checker wherever it can produce diagnostics.
+    // A graph over the byte limit still goes through the report's loading,
+    // which hands it to the compiler where it can produce diagnostics.
     // Only checked, body-local compiler plans can cross this boundary.
     if fix && kind == PackagePaths::LintPathsSourceLimit {
         paths.clear();
@@ -1453,15 +1502,25 @@ fn lint_batch(
             windows,
             inout paths,
             MAX_LINT_PATH_BYTES,
-            lint_report_limit(),
+            true,
             in manifest_file.bytes.as_slice(),
-            in generated,
+            in mounted,
             inout buffers,
         );
         kind = match retry {
             PackagePaths::LintPathsOrdinary => PackagePaths::LintPathsCompiler,
             _ => retry,
         };
+    }
+    // The compiler path takes a checked graph as it does any it cannot walk.
+    if compiler_only && kind == PackagePaths::LintPathsOrdinary {
+        kind = PackagePaths::LintPathsCompiler;
+    }
+    // Only a full pass over a large package may be run again.
+    let may_retry = fix && !compiler_only && !policy_only && buffers.oversize;
+    if may_retry && kind != PackagePaths::LintPathsOrdinary {
+        retry_compiler = true;
+        return ChunkSeq::new[u8]();
     }
     match kind {
         PackagePaths::LintPathsCompiler | PackagePaths::LintPathsOrdinary => {},
@@ -1494,12 +1553,10 @@ fn lint_batch(
                 true,
                 in config_path,
             ),
-        PackagePaths::LintPathsSourceLimit if fix =>
-            return lint_invalid(json, in SOURCE_LIMIT, true, in config_path),
         PackagePaths::LintPathsSourceLimit =>
             return lint_invalid(
                 json,
-                in "lint source or graph exceeds the report budget (1 MiB)",
+                in "lint source or graph exceeds the 1 MiB limit",
                 true,
                 in config_path,
             ),
@@ -1516,7 +1573,7 @@ fn lint_batch(
             MAX_LINT_PATH_BYTES,
             fix && !rewriting,
             in buffers.checked_sessions.as_slice(),
-            in generated,
+            in mounted,
             inout buffers.error,
         ) {
             Option::Some(compiler) => compiler,
@@ -1555,7 +1612,7 @@ fn lint_batch(
     let mut modules = ChunkSeq::new[u64]();
     let mut repaired = ChunkSeq::new[u8]();
     if compiler_fix {
-        repaired.resize(lint_report_limit(), 0);
+        repaired.resize(MAX_SOURCE_BYTES, 0);
     }
     let mut retained = ChunkSeq::new[u8]();
     if !fix || compiler_fix {
@@ -1673,6 +1730,7 @@ fn lint_batch(
                 in root,
                 in target,
                 windows,
+                in mounted,
                 in path,
                 json,
                 in config_text,
@@ -1722,6 +1780,7 @@ fn lint_batch(
             in root,
             in target,
             windows,
+            in mounted,
             in path,
             json,
             in config_text,
@@ -1740,6 +1799,10 @@ fn lint_batch(
             inout partial_files,
         );
         if !failure.is_empty() {
+            if may_retry {
+                retry_compiler = true;
+                return ChunkSeq::new[u8]();
+            }
             return lint_invalid_bytes(json, in failure.as_slice(), true, in config_path);
         }
     }
@@ -1757,6 +1820,7 @@ fn lint_batch(
                 in root,
                 in target,
                 windows,
+                in mounted,
                 inout pending,
                 inout reports,
                 json,
@@ -1766,6 +1830,10 @@ fn lint_batch(
                 buffers.authority_complete,
             )
         {
+            if may_retry {
+                retry_compiler = true;
+                return ChunkSeq::new[u8]();
+            }
             return lint_invalid(
                 json,
                 in "package projection caller recheck failed",
@@ -1802,6 +1870,10 @@ fn lint_batch(
                 );
                 stage2_heap_reset(scratch);
                 if !formats {
+                    if may_retry {
+                        retry_compiler = true;
+                        return ChunkSeq::new[u8]();
+                    }
                     return lint_invalid(
                         json,
                         in "autofix candidate failed formatter verification",
@@ -1826,6 +1898,12 @@ fn lint_batch(
             append_batch_report(inout details, in manifest, in run.stdout.as_slice(), json, count);
         }
     }
+    // A full pass that repaired nothing and left files partial gains nothing
+    // over the compiler path's rewrites.
+    if may_retry && partial_files != 0 && edits.is_empty() {
+        retry_compiler = true;
+        return ChunkSeq::new[u8]();
+    }
     if !edits.is_empty() {
         // This is the final outcome after all ordinary fix rounds. A
         // resolved deny no longer contributes to it. An unavailable
@@ -1843,17 +1921,22 @@ fn lint_batch(
                 in root,
                 in target,
                 windows,
+                in mounted,
                 in compiler,
                 in modules.as_slice(),
                 in edits,
                 buffers.ordinary_result,
             )
-        } else if lint_recheck_batch(in root, in target, windows, in edits) {
+        } else if lint_recheck_batch(in root, in target, windows, in mounted, in edits) {
             ""
         } else {
             "package autofix candidates failed joint recheck"
         };
         if !failure.as_bytes().is_empty() {
+            if may_retry {
+                retry_compiler = true;
+                return ChunkSeq::new[u8]();
+            }
             return lint_invalid(json, in failure, true, in config_path);
         }
         // A caller edit can reach publication without a planning-time
@@ -1940,7 +2023,7 @@ const CARRIAGE_RETURN: u8 = 13;
 const MANIFEST_NAME: Str = "Loom.toml";
 const LINT_STAGE_PREFIX: Str = ".vesper-lint-";
 // Why a package with `[[codegen]]` steps has no checked graph to lint.
-const CODEGEN_UNLINTED: Str = "package lint requires a checked package graph (assembly failed; lint runs [[codegen]] steps only for the package directory, without --fix or --isolated)";
+const CODEGEN_UNLINTED: Str = "package lint requires a checked package graph (assembly failed; lint runs [[codegen]] steps only for the package directory, without --isolated)";
 const MAX_LINT_PATH_BYTES: u64 = 1048576;
 const MAX_LINT_CONFIG_BYTES: u64 = 65536;
 const MAX_LINT_CONFIG_PATH_BYTES: u64 = 4096;
@@ -2017,14 +2100,6 @@ enum LintOpen {
 // also nofollow/nonblocking, and its own metadata and byte count are bounded.
 fn read_lint_file(in path: Slice[u8], config: bool) -> Result[Opened, ChunkSeq[u8]]
     eff [Ffi[StdFs]] {
-    read_lint_bounded(in path, config, false)
-}
-
-fn read_lint_bounded(
-    in path: Slice[u8],
-    config: bool,
-    report_only: bool,
-) -> Result[Opened, ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if config && path.len() > MAX_LINT_CONFIG_PATH_BYTES {
         return Result::Err(lint_message(in "lint config path exceeds 4096 bytes"));
     }
@@ -2058,8 +2133,6 @@ fn read_lint_bounded(
     }
     let limit = if config {
         MAX_LINT_CONFIG_BYTES
-    } else if report_only {
-        lint_report_limit()
     } else {
         MAX_SOURCE_BYTES
     };
@@ -2078,9 +2151,6 @@ fn read_lint_bounded(
             return Result::Err(lint_message(
                 in "lint config must be a bounded regular file (64 KiB)"
             ));
-        }
-        if report_only {
-            return Result::Err(lint_message(in "lint input exceeds frontend source byte limit"));
         }
         return Result::Err(lint_message(in SOURCE_LIMIT));
     }
@@ -2328,7 +2398,6 @@ pub fn verify_run(in _packed: Slice[u8]) -> ChunkSeq[u8] {
 // refusal.
 const LSP_START_FAILED: u64 = 1;
 const LSP_EXIT_FAILED: u64 = 3;
-const LSP_NO_TIMER: i64 = -1;
 
 pub fn lsp_engine_start() -> u64 { LSP_START_FAILED }
 
@@ -2350,7 +2419,9 @@ pub fn lsp_engine_error_text() -> ChunkSeq[u8] {
     refused(in "lsp")
 }
 
-pub fn lsp_engine_deadline() -> i64 { LSP_NO_TIMER }
+pub fn lsp_engine_deadline() -> Option[u64] {
+    Option::None
+}
 
 // The Vesper session's checked-document seam: the params of the
 // `textDocument/publishDiagnostics` notification for a document, over the
@@ -3026,7 +3097,7 @@ fn answer_member_queries(inout job: MemberSearch, inout next: u64, in docs: Slic
     eff [Ffi[StdFs]] {
     let mut uri = ChunkSeq::new[u8]();
     let mut text = ChunkSeq::new[u8]();
-    let mut id: u64 = NO_TEXT;
+    let mut id: Option[u64] = Option::None;
     while next < member_search_count(in job) {
         let mut position = member_search_query(in job, next, inout uri, inout text, inout id);
         let held = id;
@@ -3083,7 +3154,7 @@ fn answer_member_queries(inout job: MemberSearch, inout next: u64, in docs: Slic
             }
         }
         // The next text is read again under its own id.
-        id = NO_TEXT;
+        id = Option::None;
     }
 }
 
@@ -3395,8 +3466,6 @@ fn package_references(
     true
 }
 
-// No text of a member search has been read yet.
-const NO_TEXT: u64 = 18446744073709551615;
 // The most modules one definition request loads.
 const MAX_PROJECT_MODULES: u64 = 64;
 // Where a package keeps its modules, and the files of its root module.

@@ -14,6 +14,7 @@ const CHECK_RANDOM_OPERATIONS: i32 = 6;
 const CHECK_APPEND_TO_SNAPSHOT: i32 = 7;
 const CHECK_PARALLEL_RESULTS: i32 = 8;
 const CHECK_PARALLEL_OVERLAPS: i32 = 9;
+const CHECK_WRAPPED_RING: i32 = 10;
 
 // Elements enough to cut a parallel operation into all of its parts.
 const PARALLEL_LENGTH: u64 = 20000;
@@ -182,6 +183,50 @@ fn test_fold_range(count: u64, lo: u64, hi: u64) -> bool {
     let snap = seq.freeze();
     let thawed = snap.thaw();
     folds_like_model(in thawed, in model, lo, hi)
+}
+
+// Cycle a full back ring through both physical segments, then split, grow
+// and fold a persistent copy. The unapplied snapshot must keep its old order.
+fn test_wrapped_ring() -> bool {
+    let width: u64 = 128;
+    let shift: u64 = 37;
+    let cut: u64 = 53;
+    let mut seq = filled(0, width);
+    for i in 0..shift {
+        if seq.pop_front() != Option::Some(i) {
+            return false;
+        }
+        seq.push_back(width +% i);
+    }
+    let model = counting(shift, width);
+    if !matches_model(in seq, in model.as_slice())
+        || !folds_like_model(in seq, in model.as_slice(), 11, 300)
+    {
+        return false;
+    }
+    let snap = seq.freeze();
+    let mut edited = snap.thaw();
+    let right = edited.split_off(cut);
+    let head = counting(shift, cut);
+    let tail = counting(shift +% cut, width -% cut);
+    if !matches_model(in edited, in head.as_slice())
+        || !matches_model(in right, in tail.as_slice())
+    {
+        return false;
+    }
+    edited.concat(sink right);
+    for i in 0..(width *% 4) {
+        edited.push_back(shift +% width +% i);
+    }
+    let mut grown = counting(shift, width *% 5);
+    if !edited.set(width +% 17, 9) {
+        return false;
+    }
+    grown.try_set(width +% 17, 9);
+    matches_model(in edited, in grown.as_slice())
+        && folds_like_model(in edited, in grown.as_slice(), 121, 513)
+        && folds_like_model(in edited, in grown.as_slice(), 600, 900)
+        && snapshot_matches(in snap, in model.as_slice())
 }
 
 fn local_matches(in snap: LocalSnap[u64], in model: Slice[u64]) -> bool {
@@ -488,6 +533,9 @@ fn main() -> i32 {
     }
     if !test_fold_range(5000, 4000, 9000) {
         return CHECK_FOLD_RANGE;
+    }
+    if !test_wrapped_ring() {
+        return CHECK_WRAPPED_RING;
     }
     if !test_append_to_snapshot(0, 1000) {
         return CHECK_APPEND_TO_SNAPSHOT;

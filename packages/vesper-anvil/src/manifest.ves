@@ -10,6 +10,9 @@ use self::{
 };
 
 const MAX_MEMORY_MIB: i64 = 4294967295;
+pub const NETWORK_FIELD: Str = "network_policy";
+pub const HERMETIC_FIELD: Str = "hermetic_netns";
+const HOST_POLICY: Str = "host_loopback";
 pub const HARDWARE_PMU_FIELD: Str = "hardware_pmu";
 pub const REQUIRE_KVM_FIELD: Str = "require_kvm";
 pub const REQUIRE_PMU_FIELD: Str = "require_pmu";
@@ -26,6 +29,7 @@ pub copy struct ManifestPlan {
 pub copy enum ManifestError {
     InvalidToml,
     InvalidSandbox,
+    InvalidNetworkPolicy,
     InvalidMissingPolicy,
     InvalidScratchQuota,
     InvalidHardwarePmu,
@@ -45,6 +49,22 @@ pub fn plan_manifest(
     in source: Slice[u8],
     network: NetworkPolicy,
     hardware_pmu: bool,
+) -> Result[ManifestPlan, ManifestError] {
+    read_manifest(in source, network, hardware_pmu, true)
+}
+
+/// The seed compiler's tests/Anvil.toml used hardware_pmu to mark
+/// measurements as non-cacheable. That format requests a host probe
+/// with require_pmu. A cycle budget always requires actual samples.
+pub fn plan_overlay(in source: Slice[u8]) -> Result[ManifestPlan, ManifestError] {
+    read_manifest(in source, NetworkPolicy::HostLoopback, false, false)
+}
+
+fn read_manifest(
+    in source: Slice[u8],
+    network: NetworkPolicy,
+    hardware_pmu: bool,
+    inline: bool,
 ) -> Result[ManifestPlan, ManifestError] {
     let doc = parse(in source);
     let root = match doc.root_id() {
@@ -92,7 +112,11 @@ pub fn plan_manifest(
         Result::Ok(enabled) => enabled,
         Result::Err(error) => return Result::Err(error),
     };
-    let mut resources = plan(network, hardware_pmu || declared_pmu || requires_kvm || requires_pmu);
+    let Option::Some(network) = configured_network(in doc, root, network) else {
+        return Result::Err(ManifestError::InvalidNetworkPolicy);
+    };
+    let requires_pmu = hardware_pmu || (inline && declared_pmu) || requires_pmu;
+    let mut resources = plan(network, declared_pmu || requires_kvm || requires_pmu);
     if resources.reserve_memory(quota) != Result::Ok(()) {
         return Result::Err(ManifestError::ScratchMemoryOverflow);
     }
@@ -100,11 +124,8 @@ pub fn plan_manifest(
     match doc.field(root, in "test-containers") {
         Option::None => {},
         Option::Some(id) => {
-            let rows = match doc.table_values(id) {
-                Option::Some(values) => values,
-                Option::None => {
-                    return Result::Err(ManifestError::InvalidServices);
-                },
+            let Option::Some(rows) = doc.table_values(id) else {
+                return Result::Err(ManifestError::InvalidServices);
             };
             for row in rows.as_slice() {
                 match add_service(in doc, row, inout resources, service_count) {
@@ -125,6 +146,45 @@ pub fn plan_manifest(
         requires_kvm,
         requires_pmu,
     })
+}
+
+// A policy in the manifest overrides the caller's default. Both spellings
+// must describe the same namespace when declared together.
+fn configured_network(in doc: Doc, root: u32, default: NetworkPolicy) -> Option[NetworkPolicy] {
+    let sandbox = match doc.field(root, in "test-sandbox") {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(default),
+    };
+    let named = doc.field(sandbox, in NETWORK_FIELD);
+    let policy = match named {
+        Option::None => default,
+        Option::Some(field) => {
+            let value = match doc.string_bytes(field) {
+                Option::Some(bytes) => bytes,
+                Option::None => return Option::None,
+            };
+            if matches(in value.as_slice(), in HERMETIC_FIELD) {
+                NetworkPolicy::IsolatedNetwork
+            } else if matches(in value.as_slice(), in HOST_POLICY) {
+                NetworkPolicy::HostLoopback
+            } else {
+                return Option::None;
+            }
+        },
+    };
+    let flag = match doc.field(sandbox, in HERMETIC_FIELD) {
+        Option::None => return Option::Some(policy),
+        Option::Some(id) => match doc.boolean(id) {
+            Option::Some(true) => NetworkPolicy::IsolatedNetwork,
+            Option::Some(false) => NetworkPolicy::HostLoopback,
+            Option::None => return Option::None,
+        },
+    };
+    if named.is_some() && policy != flag {
+        Option::None
+    } else {
+        Option::Some(flag)
+    }
 }
 
 fn sandbox_flag(
@@ -287,6 +347,42 @@ fn matches(in bytes: Slice[u8], in text: Str) -> bool {
 }
 
 test {
+    fn test_explicit_counter_request_always_needs_evidence() -> bool {
+        let config = "[test-sandbox]\nnetwork_policy = 'hermetic_netns'\nhardware_pmu = true\nrequire_pmu = false";
+        match plan_manifest(in config.as_bytes(), NetworkPolicy::HostLoopback, false) {
+            Result::Ok(plan) =>
+                plan.requires_pmu
+                    && plan.resources.network_policy() == NetworkPolicy::IsolatedNetwork
+                    && !plan.resources.cache_eligible(),
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_overlay_counter_usage_and_requirement() -> bool {
+        let marked = "[test-sandbox]\nnetwork_policy = 'hermetic_netns'\nhardware_pmu = true";
+        let required = "[test-sandbox]\nnetwork_policy = 'hermetic_netns'\nrequire_pmu = true";
+        match (plan_overlay(in marked.as_bytes()), plan_overlay(in required.as_bytes())) {
+            (Result::Ok(usage), Result::Ok(probe)) =>
+                !usage.requires_pmu
+                    && !usage.resources.cache_eligible()
+                    && probe.requires_pmu
+                    && !probe.resources.cache_eligible(),
+            _ => false,
+        }
+    }
+
+    fn test_network_declarations_must_agree() -> bool {
+        let conflict = "[test-sandbox]\nnetwork_policy = 'host_loopback'\nhermetic_netns = true";
+        let isolated = "[test-sandbox]\nhermetic_netns = true";
+        match plan_manifest(in isolated.as_bytes(), NetworkPolicy::HostLoopback, false) {
+            Result::Ok(plan) =>
+                plan.resources.cache_eligible()
+                    && plan_manifest(in conflict.as_bytes(), NetworkPolicy::HostLoopback, false)
+                        == Result::Err(ManifestError::InvalidNetworkPolicy),
+            Result::Err(_) => false,
+        }
+    }
+
     fn test_manifest_reserves_all_services() -> bool {
         let source = "[package]\nname = 'library'\n[test-sandbox]\nci_missing_service = 'skip_local'\n[test-containers.one]\noci_image = 'org/one@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 32\n[test-containers.two]\noci_image = 'org/two@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 64\n";
         match plan_manifest(in source.as_bytes(), NetworkPolicy::IsolatedNetwork, false) {

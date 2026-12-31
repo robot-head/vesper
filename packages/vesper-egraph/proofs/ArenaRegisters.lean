@@ -604,6 +604,28 @@ def declaring (base : InitLoop) (s : Seeds) : Nat → InitLoop
 
 def declareAt (base : InitLoop) (s : Seeds) (k : Nat) := openRegisters (declaring base s k)
 
+-- Keep the recurrence and the initializer opaque when exposing the loop
+-- guard. Only a nonempty iteration can call either of them.
+private theorem stop_registers (loop : InitLoop)
+    (init : SessionBuilder → UInt64 → UInt32 × SessionBuilder) (i stop lanes : UInt64)
+    (b : SessionBuilder) (body : Body) (w : Words) (done : ¬ i < stop) :
+    openRegisters1 loop init stop i stop lanes b body w =
+      ((stop,lanes),finishRegisters body stop,b,w) := by
+  cases opt : body.optimize <;>
+    simp only [openRegisters1, decide_eq_false done, Bool.false_eq_true, ite_false,
+      opt, Bool.not_true, Bool.not_false, ite_true, finishRegisters, Bool.true_and, Bool.false_and] <;>
+    rfl
+
+private theorem advance_registers (loop : InitLoop)
+    (init : SessionBuilder → UInt64 → UInt32 × SessionBuilder) (i stop lanes : UInt64)
+    (b : SessionBuilder) (body : Body) (w : Words) (more : i < stop) :
+    let head := «Words::next» w
+    let out := init b head.1
+    openRegisters1 loop init stop i stop lanes b body w =
+      loop stop (i+1) stop lanes {b with raw := out.2.raw} (addRegister body out.1) head.2 := by
+  simp only [openRegisters1, decide_eq_true more, ite_true, addRegister]
+  rfl
+
 theorem register_loop (base : InitLoop) (s : Seeds) (n : Nat) (i stop : UInt64)
     (span : i.toNat + n = stop.toNat) (lanes : UInt64) (b : SessionBuilder) (body : Body)
     (w : Words) (room : RegisterRoom b n) :
@@ -619,15 +641,14 @@ theorem register_loop (base : InitLoop) (s : Seeds) (n : Nat) (i stop : UInt64)
     obtain ⟨m,rfl⟩ : ∃ m, k = m+4 := ⟨k-4,by omega⟩
     have done : ¬i < stop := by rw [UInt64.lt_iff_toNat_lt]; omega
     dsimp only
-    rw [declaring]
+    rw [declaring, stop_registers _ _ _ _ _ _ _ _ done]
     cases opt : body.optimize <;>
-      simp only [openRegisters1,«$block_Body::declare_registers_1$fuel»,
+      simp only [«$block_Body::declare_registers_1$fuel»,
         «$block_Body::declare_registers_3$fuel»,«$block_Body::declare_registers_5$fuel»,
         «$block_Body::declare_registers_6$fuel»,«$block_Body::declare_registers_7$fuel»,
         decide_eq_false done,Bool.false_eq_true,ite_false,
         opt,Bool.not_true,Bool.not_false,ite_true,takeLanes,
-        finishRegisters,Bool.true_and,Bool.false_and] <;>
-      exact ⟨rfl,rfl⟩
+        finishRegisters,Bool.true_and,Bool.false_and,true_and] <;> rfl
   | succ n ih =>
     have more : i < stop := by rw [UInt64.lt_iff_toNat_lt]; omega
     have inc : (i+1).toNat = i.toNat + 1 := by
@@ -644,16 +665,15 @@ theorem register_loop (base : InitLoop) (s : Seeds) (n : Nat) (i stop : UInt64)
     obtain ⟨m,rfl⟩ : ∃ m, k = m+3 := ⟨k-3,by omega⟩
     unfold head at run
     dsimp only
-    rw [declaring]
-    simp only [openRegisters1,«$block_Body::declare_registers_1$fuel»,
+    rw [declaring, advance_registers _ _ _ _ _ _ _ _ more]
+    simp only [addRegister,«$block_Body::declare_registers_1$fuel»,
       «$block_Body::declare_registers_2$fuel»,«$block_Body::declare_registers_4$fuel»,
       decide_eq_true more,ite_true,(run (m+3) (by omega)).1,(run (m+1) (by omega)).2,
       Option.bind_eq_bind,Option.bind_some]
     have next := (later (m+2) (by omega)).1
     have fuel := (later m (by omega)).2
     simp only [head,addRegister] at next fuel
-    simp only [next,fuel,takeLanes,commit_helpers b mid step.helpers]
-    exact ⟨rfl,trivial⟩
+    simp only [next,fuel,takeLanes,commit_helpers b mid step.helpers,true_and]
 
 def decodedRegisters (w : Words) :=
   let count := «Words::next» w

@@ -100,18 +100,18 @@ pub fn stream_objects_supported(in objects: DynOut) -> bool {
     true
 }
 
-fn stub_slot_index(in objects: DynOut, callee: u32) -> u64 {
+fn stub_slot_index(in objects: DynOut, callee: u32) -> Option[u64] {
     for i in 0..objects.stubs.len() {
         if u32_at(in objects.stubs, i) == callee {
-            return widen_u64(u32_at(in objects.stub_slots, i));
+            return Option::Some(widen_u64(u32_at(in objects.stub_slots, i)));
         }
     }
-    NONE64
+    Option::None
 }
 
-pub fn stream_storage(in layouts: StreamLayouts, in c: Ctx, ty: u32) -> u32 {
+pub fn stream_storage(in layouts: StreamLayouts, in c: Ctx, ty: u32) -> Option[u32] {
     if ty == NONE32 {
-        return NONE32;
+        return Option::None;
     }
     let object = if c.types.name(ty) == c.world.k.box_ && c.types.arity(ty) == 1 {
         c.types.arg(ty, 0)
@@ -121,22 +121,22 @@ pub fn stream_storage(in layouts: StreamLayouts, in c: Ctx, ty: u32) -> u32 {
     for i in 0..layouts.streams.len() {
         if let Option::Some(s) = layouts.streams.try_get(i) {
             if object == s.object || ty == s.storage {
-                return s.storage;
+                return Option::Some(s.storage);
             }
         }
     }
-    NONE32
+    Option::None
 }
 
-pub fn stream_variant(in layouts: StreamLayouts, storage: u32, actual: u32) -> u32 {
+pub fn stream_variant(in layouts: StreamLayouts, storage: u32, actual: u32) -> Option[u32] {
     for i in 0..layouts.cases.len() {
         if let Option::Some(case_) = layouts.cases.try_get(i) {
             if case_.storage == storage && case_.concrete == actual {
-                return case_.variant;
+                return Option::Some(case_.variant);
             }
         }
     }
-    NONE32
+    Option::None
 }
 
 fn spelling(inout names: Names, in prefix: Str, index: u64, in suffix: Str) -> u32 {
@@ -162,7 +162,7 @@ fn make_layouts(in a: Ast, inout c: Ctx, in objects: DynOut, inout layouts: Stre
         let Option::Some(t) = objects.vtabs.try_get(i) else {
             return false;
         };
-        if stream_storage(in layouts, in c, t.object) != NONE32 {
+        if stream_storage(in layouts, in c, t.object).is_some() {
             continue;
         }
         let name = spelling(inout c.names, in STREAM_STORAGE_PREFIX, i, in "");
@@ -327,6 +327,7 @@ fn add_slot_dispatch(
     a.pms.push(Pm {
         name: recv,
         pass: slot.receiver_pass,
+        lent_inout: false,
         ty: slot.storage,
         proj_start: 0,
         proj_count: 0,
@@ -340,6 +341,7 @@ fn add_slot_dispatch(
         a.pms.push(Pm {
             name: pname,
             pass: orig.pass,
+            lent_inout: orig.lent_inout,
             ty: pty,
             proj_start: 0,
             proj_count: 0,
@@ -459,8 +461,7 @@ fn add_slot_dispatch(
 }
 
 fn replace_ty(in layouts: StreamLayouts, inout c: Ctx, ty: u32) -> u32 {
-    let storage = stream_storage(in layouts, in c, ty);
-    if storage != NONE32 {
+    if let Option::Some(storage) = stream_storage(in layouts, in c, ty) {
         return storage;
     }
     if ty == NONE32 {
@@ -531,13 +532,16 @@ pub fn lower_tagged_streams(
             let arg0_ty = c.world.expr_type(arg0.s0, arg0.s1);
             let storage = stream_storage(in layouts, in c, c.world.expr_type(x.s0, x.s1));
             if x.n == 1
-                && storage != NONE32
+                && storage.is_some()
                 && c.names.spells(n32(callee.a), BOX_CONSTRUCTOR.as_bytes())
             {
-                let variant = stream_variant(in layouts, storage, arg0_ty);
-                if variant == NONE32 {
+                let Option::Some(variant) = stream_variant(
+                    in layouts,
+                    storage.unwrap_or(0),
+                    arg0_ty,
+                ) else {
                     return false;
-                }
+                };
                 let fields = a.xs.len();
                 let pos = c.names.intern(in PAYLOAD_FIELD.as_bytes());
                 a.xs.push(w(pos));
@@ -548,11 +552,14 @@ pub fn lower_tagged_streams(
                 );
             } else {
                 let slot_idx = stub_slot_index(in objects, n32(callee.a));
-                if slot_idx != NONE64 {
+                if slot_idx.is_some() {
                     let receiver = stream_storage(in layouts, in c, arg0_ty);
                     for j in 0..layouts.slots.len() {
                         if let Option::Some(slot) = layouts.slots.try_get(j) {
-                            if slot.storage == receiver && slot.slot_index == slot_idx {
+                            if receiver.is_some()
+                                && slot.storage == receiver.unwrap_or(0)
+                                && slot.slot_index == slot_idx.unwrap_or(0)
+                            {
                                 let place = strip_receiver_marker(
                                     in a,
                                     in c,
@@ -588,7 +595,7 @@ pub fn lower_tagged_streams(
             let storage = stream_storage(in layouts, in c, c.world.expr_type(arg.s0, arg.s1));
             for j in 0..layouts.streams.len() {
                 if let Option::Some(s) = layouts.streams.try_get(j) {
-                    if s.storage == storage && s.poll != NONE32 {
+                    if storage.is_some() && s.storage == storage.unwrap_or(0) && s.poll != NONE32 {
                         let _ = a.exs.try_set(i, Ex { n: 0, m: inc(w(s.poll)), x: 0, ..x });
                     }
                 }

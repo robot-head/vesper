@@ -1,18 +1,21 @@
 // Lens replay is one logical thread. A recorded fiber id is a u64, not a
 // DAP threadId. Preserve it and the place and sequence as decimal strings.
-use self::parse_u64;
+use self::{parse_u64, put_hex_alt};
 use @vesper-std/process::{read_wait, stdin_handle};
-use @vesper/chrono::replay::{ReplaySession, seek, step_back};
+use @vesper/chrono::instructions::Instruction;
+use @vesper/chrono::replay::{ReplaySession, back_instruction, event_bound, previous_seq, seek};
 use @vesper/chrono::timeline::{InOutWriteEvent, last_watched_before, watched_writes};
+use @vesper/chrono::trace::{selected_instruction, source_interrupted};
 use @vesper/lsp::{Cursor, NO_TOKEN, Perr, decoded, default_limits, read_frame};
 use @vesper/lsp::commands::{get, int32, kind_is, token};
 use @vesper/serde::{Doc, Error, Kind, doc_new, doc_parse};
 use @vesper/serde::json::{json_limits, quote_json};
 use @vesper/tool-chrono::put;
 use @vesper/tool-kit::{print, push_decimal, same};
+use self::navigation::trace_error;
+use self::provenance::{last_mutator, lineage};
 
 const READ_CHUNK: u64 = 8192;
-const WAIT_FOREVER: i64 = -1;
 const MAX_BREAKPOINTS: u64 = 64;
 const ROOT: u64 = 0;
 const REPLAY_THREAD: i64 = 1;
@@ -25,6 +28,11 @@ const INFO: Str = "dataBreakpointInfo";
 const SET_DATA: Str = "setDataBreakpoints";
 const REVERSE: Str = "reverseContinue";
 const BACK: Str = "stepBack";
+const STEP: Str = "reverseStep";
+const NEXT: Str = "reverseNext";
+const GRANULARITY: Str = "instruction";
+const LINEAGE: Str = "chrono/lineage";
+const MUTATOR: Str = "chrono/lastMutator";
 const THREADS: Str = "threads";
 const STACK: Str = "stackTrace";
 const SCOPES: Str = "scopes";
@@ -159,16 +167,19 @@ fn stop_body(in session: ReplaySession, inout stop: ChunkSeq[u8], in reason: Str
     push_decimal(inout stop, session.cursor.lamport_seq);
     put(inout stop, in "\",\"epochId\":");
     push_decimal(inout stop, widen_u64(session.cursor.epoch_id));
+    if source_interrupted(in session.hardware) {
+        put(inout stop, in ",\"chronoInterrupted\":true");
+    }
 }
 
 // The cursor moves only on a hit. Equal sequences are excluded, so
 // repeating the command advances to the preceding write.
 fn reverse(inout session: ReplaySession, in adapter: Adapter, inout stop: ChunkSeq[u8]) -> Str {
-    let q = last_watched_before(
-        in session.timeline,
-        in adapter.writes.as_slice(),
-        session.cursor.lamport_seq,
-    );
+    let bound = match event_bound(in session) {
+        Result::Ok(seq) => seq,
+        Result::Err(err) => return trace_error(err),
+    };
+    let q = last_watched_before(in session.timeline, in adapter.writes.as_slice(), bound);
     if !q.found {
         return "no earlier retained write to a watched place";
     }
@@ -211,6 +222,53 @@ fn reverse(inout session: ReplaySession, in adapter: Adapter, inout stop: ChunkS
     ""
 }
 
+fn instruction_fields(inout dest: ChunkSeq[u8], point: Instruction) {
+    put(inout dest, in ",\"instructionPointerReference\":\"");
+    put_hex_alt(inout dest, point.address, 1);
+    put(inout dest, in "\",\"instructionIndex\":\"");
+    push_decimal(inout dest, point.number);
+    put(inout dest, in "\",\"callDepth\":");
+    push_decimal(inout dest, point.depth);
+    if let Option::Some(lo) = point.tsc_lo {
+        put(inout dest, in ",\"tscLo\":\"");
+        push_decimal(inout dest, lo);
+        put(inout dest, in "\"");
+    }
+    if let Option::Some(hi) = point.tsc_hi {
+        put(inout dest, in ",\"tscHi\":\"");
+        push_decimal(inout dest, hi);
+        put(inout dest, in "\"");
+    }
+}
+
+fn instruction_stop(inout session: ReplaySession, over: bool, inout stop: ChunkSeq[u8]) -> Str {
+    let point = match back_instruction(inout session, over) {
+        Result::Ok(found) => found,
+        Result::Err(err) => return trace_error(err),
+    };
+    stop_body(in session, inout stop, in "step");
+    instruction_fields(inout stop, point);
+    put(inout stop, in "}");
+    ""
+}
+
+fn event_stop(inout session: ReplaySession, inout stop: ChunkSeq[u8]) -> Str {
+    let bound = match event_bound(in session) {
+        Result::Ok(seq) => seq,
+        Result::Err(err) => return trace_error(err),
+    };
+    let seq = match previous_seq(session.bundle.first_seq, bound) {
+        Result::Ok(at) => at,
+        Result::Err(_) => return "at the start of retained history",
+    };
+    if let Result::Err(_) = seek(inout session, seq) {
+        return "event outside retained history";
+    }
+    stop_body(in session, inout stop, in "step");
+    put(inout stop, in "}");
+    ""
+}
+
 fn dispatch(
     inout session: ReplaySession,
     inout adapter: Adapter,
@@ -227,7 +285,7 @@ fn dispatch(
         adapter.phase = Phase::Initialized;
         put(
             inout result,
-            in "{\"supportsConfigurationDoneRequest\":true,\"supportsDataBreakpoints\":true,\"supportsStepBack\":true}",
+            in "{\"supportsConfigurationDoneRequest\":true,\"supportsDataBreakpoints\":true,\"supportsStepBack\":true,\"supportsSteppingGranularity\":true,\"supportsChronoLineage\":true,\"supportsChronoLastMutator\":true}",
         );
     } else if (is(in command, in LAUNCH) || is(in command, in ATTACH))
         && adapter.phase == Phase::Initialized
@@ -264,7 +322,16 @@ fn dispatch(
         put(inout result, in "{\"scopes\":[]}");
     } else if adapter.phase != Phase::Stopped {
         return "expected configurationDone";
-    } else if is(in command, in REVERSE) || is(in command, in BACK) || is(in command, in STACK) {
+    } else if is(in command, in LINEAGE) {
+        return lineage(in session, in doc, in body, args, inout result);
+    } else if is(in command, in MUTATOR) {
+        return last_mutator(in session, in doc, in body, args, inout result);
+    } else if is(in command, in REVERSE)
+        || is(in command, in BACK)
+        || is(in command, in STACK)
+        || is(in command, in STEP)
+        || is(in command, in NEXT)
+    {
         let thread = get(in doc, in body, args, in "threadId");
         if int32(in doc, in body, thread) != Option::Some(REPLAY_THREAD) {
             return "unknown replay thread";
@@ -272,19 +339,26 @@ fn dispatch(
         if is(in command, in REVERSE) {
             return reverse(inout session, in adapter, inout stop);
         }
-        if is(in command, in BACK) {
-            match step_back(inout session) {
-                Result::Err(_) => return "at the start of retained history",
-                Result::Ok(_) => {
-                    stop_body(in session, inout stop, in "step");
-                    put(inout stop, in "}");
-                },
-            }
-        } else {
-            put(inout result, in "{\"stackFrames\":[{\"id\":1,\"name\":\"Chrono sequence ");
-            push_decimal(inout result, session.cursor.lamport_seq);
-            put(inout result, in "\",\"line\":0,\"column\":0}],\"totalFrames\":1}");
+        if is(in command, in STEP) || is(in command, in NEXT) {
+            return instruction_stop(inout session, is(in command, in NEXT), inout stop);
         }
+        if is(in command, in BACK) {
+            let granularity = text(in doc, in body, get(in doc, in body, args, in "granularity"));
+            if is(in granularity, in GRANULARITY) {
+                return instruction_stop(inout session, false, inout stop);
+            }
+            return event_stop(inout session, inout stop);
+        }
+        put(inout result, in "{\"stackFrames\":[{\"id\":1,\"name\":\"Chrono sequence ");
+        push_decimal(inout result, session.cursor.lamport_seq);
+        put(inout result, in "\",\"line\":0,\"column\":0");
+        if let Option::Some(point) = selected_instruction(
+            in session.hardware,
+            session.cursor.lamport_seq,
+        ) {
+            instruction_fields(inout result, point);
+        }
+        put(inout result, in "}],\"totalFrames\":1}");
     } else {
         return "unsupported replay command";
     }
@@ -398,16 +472,17 @@ pub fn serve(inout session: ReplaySession, inout error: ChunkSeq[u8]) -> bool
         if start == 0 {
             let at = pending.len();
             pending.resize(at +% READ_CHUNK, 0);
-            match read_wait(input, inout pending[at..pending.len()], WAIT_FOREVER) {
-                Result::Ok(n) => {
+            match read_wait(input, inout pending[at..pending.len()], Option::None) {
+                Result::Ok(got) => {
+                    let n = got.unwrap_or(0);
                     if n == 0 && at == 0 {
                         return true;
                     }
-                    if n <= 0 {
+                    if n == 0 {
                         put(inout error, in "truncated Lens DAP request");
                         return false;
                     }
-                    pending.truncate(at +% wrapping_u64(n));
+                    pending.truncate(at +% n);
                 },
                 Result::Err(_) => {
                     put(inout error, in "failed to read Lens DAP request");

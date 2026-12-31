@@ -55,9 +55,6 @@ const GROUP_SEPARATOR: Str = ",";
 // What names the view type of a mapping.
 const VIEW_SUFFIX: Str = "View";
 
-// A token index or a list position that does not exist.
-const ABSENT: u64 = 18446744073709551615;
-
 const PARENT_SEGMENT: Str = "..";
 const SAME_SEGMENT: Str = ".";
 const URI_SEPARATOR: u8 = 47;
@@ -160,8 +157,8 @@ fn copy_indices(in from: Slice[u64]) -> ChunkSeq[u64] {
 }
 
 // The `{` of the group that holds token `i`, looking no further back than token
-// `from`, or `ABSENT`.
-fn group_open(in source: Slice[u8], in tokens: Slice[SysSpan], from: u64, i: u64) -> u64 {
+// `from`.
+fn group_open(in source: Slice[u8], in tokens: Slice[SysSpan], from: u64, i: u64) -> Option[u64] {
     let mut nested: u64 = 0;
     let mut j = i;
     while j > from {
@@ -170,12 +167,12 @@ fn group_open(in source: Slice[u8], in tokens: Slice[SysSpan], from: u64, i: u64
             nested = nested +% 1;
         } else if token_is(in source, in tokens, j, in GROUP_OPEN) {
             if nested == 0 {
-                return j;
+                return Option::Some(j);
             }
             nested = nested -% 1;
         }
     }
-    ABSENT
+    Option::None
 }
 
 // How many segments of the path that starts at token `from` precede the group
@@ -189,10 +186,9 @@ fn segments_before(in source: Slice[u8], in tokens: Slice[SysSpan], from: u64, o
             count = count +% 1;
         } else if token_is(in source, in tokens, j, in GROUP_SEPARATOR) {
             // Skip the paths beside this one, back to the enclosing group.
-            let enclosing = group_open(in source, in tokens, from, j);
-            if enclosing == ABSENT {
+            let Option::Some(enclosing) = group_open(in source, in tokens, from, j) else {
                 return count;
-            }
+            };
             j = enclosing;
         }
     }
@@ -200,13 +196,13 @@ fn segments_before(in source: Slice[u8], in tokens: Slice[SysSpan], from: u64, o
 }
 
 // The path of the `use` declaration at token `at` that ends at token `cursor`,
-// or that binds the local name `name`. `ABSENT` or an empty `name` asks for
+// or that binds the local name `name`. No `cursor` or an empty `name` asks for
 // the other one only.
 pub fn use_path_of(
     in source: Slice[u8],
     in tokens: Slice[SysSpan],
     at: u64,
-    cursor: u64,
+    cursor: Option[u64],
     in name: Slice[u8],
 ) -> Option[UsePath] {
     let mut i = at +% 1;
@@ -230,40 +226,40 @@ pub fn use_path_of(
     let from = i;
     let mut segments = ChunkSeq::new[u64]();
     // The token that binds the local name of the path being read.
-    let mut local = ABSENT;
+    let mut local: Option[u64] = Option::None;
     while i < tokens.len() {
         let end = token_is(in source, in tokens, i, in STATEMENT_END);
         let close = token_is(in source, in tokens, i, in GROUP_CLOSE);
         let comma = token_is(in source, in tokens, i, in GROUP_SEPARATOR);
         if end || close || comma {
-            if local != ABSENT && !name.is_empty() {
-                let bound = token_bytes(in source, in tokens, local);
-                if same_bytes(in bound.as_slice(), in name) {
-                    return Option::Some(UsePath { dependency, segments });
+            if let Option::Some(token) = local {
+                if !name.is_empty() {
+                    let bound = token_bytes(in source, in tokens, token);
+                    if same_bytes(in bound.as_slice(), in name) {
+                        return Option::Some(UsePath { dependency, segments });
+                    }
                 }
             }
-            local = ABSENT;
+            local = Option::None;
             if end {
                 return Option::None;
             }
             // The next path starts where the paths of this group do.
-            let open = group_open(in source, in tokens, from, i);
-            let kept = if open == ABSENT {
-                0
-            } else {
-                segments_before(in source, in tokens, from, open)
+            let kept = match group_open(in source, in tokens, from, i) {
+                Option::Some(open) => segments_before(in source, in tokens, from, open),
+                Option::None => 0,
             };
             segments.truncate(kept);
         } else if token_is(in source, in tokens, i, in ALIAS_WORD) {
             i = i +% 1;
-            local = i;
-            if i == cursor {
+            local = Option::Some(i);
+            if cursor == Option::Some(i) {
                 return Option::Some(UsePath { dependency, segments });
             }
         } else if token_is_word(in source, in tokens, i) {
             segments.push(i);
-            local = i;
-            if i == cursor {
+            local = Option::Some(i);
+            if cursor == Option::Some(i) {
                 return Option::Some(UsePath { dependency, segments });
             }
         }
@@ -281,8 +277,8 @@ fn use_end(in source: Slice[u8], in tokens: Slice[SysSpan], at: u64) -> u64 {
     i
 }
 
-// The `use` declaration whose text holds byte `at`, or `ABSENT`.
-pub fn use_holding(in source: Slice[u8], in tokens: Slice[SysSpan], at: u64) -> u64 {
+// The `use` declaration whose text holds byte `at`.
+pub fn use_holding(in source: Slice[u8], in tokens: Slice[SysSpan], at: u64) -> Option[u64] {
     for i in 0..tokens.len() {
         if !token_is(in source, in tokens, i, in USE_WORD) {
             continue;
@@ -291,13 +287,13 @@ pub fn use_holding(in source: Slice[u8], in tokens: Slice[SysSpan], at: u64) -> 
         match (tokens.try_get(i), tokens.try_get(last)) {
             (Option::Some(first), Option::Some(end)) => {
                 if at >= first.start && at < end.end {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             _ => {},
         }
     }
-    ABSENT
+    Option::None
 }
 
 // The path any `use` declaration of the document binds `name` to.
@@ -310,7 +306,7 @@ pub fn bound_path(
         if !token_is(in source, in tokens, i, in USE_WORD) {
             continue;
         }
-        if let Option::Some(path) = use_path_of(in source, in tokens, i, ABSENT, in name) {
+        if let Option::Some(path) = use_path_of(in source, in tokens, i, Option::None, in name) {
             return Option::Some(path);
         }
     }
@@ -334,21 +330,18 @@ fn imported(
 ) -> Option[SysImport] {
     let n = path.segments.len();
     let mut s: u64 = 0;
-    while s < n && package_word(in source, in tokens, path.segments.try_get(s).unwrap_or(ABSENT)) {
+    while s < n {
+        let word = path.segments.try_get(s)?;
+        if !package_word(in source, in tokens, word) {
+            break;
+        }
         s = s +% 1;
     }
     let from_dependency = path.dependency.end > path.dependency.start;
     if from_dependency && s != 0 {
         return Option::None;
     }
-    if s >= n
-        || !token_is(
-            in source,
-            in tokens,
-            path.segments.try_get(s).unwrap_or(ABSENT),
-            in SYS_SEGMENT,
-        )
-    {
+    if s >= n || !token_is(in source, in tokens, path.segments.try_get(s)?, in SYS_SEGMENT) {
         return Option::None;
     }
     let module_at = path.segments.try_get(s +% 1)?;
@@ -380,8 +373,14 @@ fn import_at(in source: Slice[u8], in tokens: Slice[SysSpan], cursor: u64) -> Op
     }
     let none = ChunkSeq::new[u8]();
     let declaration = use_holding(in source, in tokens, word.start);
-    if declaration != ABSENT {
-        let path = use_path_of(in source, in tokens, declaration, cursor, in none.as_slice())?;
+    if let Option::Some(declaration) = declaration {
+        let path = use_path_of(
+            in source,
+            in tokens,
+            declaration,
+            Option::Some(cursor),
+            in none.as_slice(),
+        )?;
         return imported(in source, in tokens, in path);
     }
     if cursor > 0 && token_is(in source, in tokens, cursor -% 1, in FIELD_ACCESS) {
@@ -450,23 +449,19 @@ fn import_of(in source: Slice[u8], position: Position) -> Option[SysImport] {
     let lines = lines_of(in text.as_str())?;
     let at = offset_of(in text.as_str(), in lines, position)?;
     let tokens = tokens_of(in source);
-    let mut cursor = ABSENT;
+    let mut holding: Option[u64] = Option::None;
     for i in 0..tokens.len() {
         if let Option::Some(span) = tokens.try_get(i) {
             if at >= span.start && at < span.end {
-                cursor = i;
+                holding = Option::Some(i);
             }
         }
     }
-    if cursor == ABSENT {
-        return Option::None;
-    }
+    let cursor = holding?;
     // A declaration of the document itself, such as a local variable, wins
     // over an import of the same name.
     if let Option::Some(start) = definition_start(in source, position.line, position.character) {
-        if use_holding(in source, in tokens.as_slice(), start) == ABSENT {
-            return Option::None;
-        }
+        use_holding(in source, in tokens.as_slice(), start)?;
     }
     import_at(in source, in tokens.as_slice(), cursor)
 }
@@ -597,7 +592,11 @@ fn names(
     if !same_bytes(in source[decl.name.start..decl.name.end], in import.name.as_slice()) {
         return false;
     }
-    match decls.try_get(decl.owner) {
+    let holder = match decl.owner {
+        Option::Some(at) => decls.try_get(at),
+        Option::None => Option::None,
+    };
+    match holder {
         Option::Some(owner) =>
             !import.owner.is_empty()
                 && same_bytes(

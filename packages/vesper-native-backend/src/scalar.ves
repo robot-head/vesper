@@ -352,6 +352,9 @@ pub const VECTOR_SHUFFLE_DWORDS: u64 = 213;
 // encoder keeps the hottest of them in vector registers.
 pub const VECTOR_STACK_LOAD: u64 = 214;
 pub const VECTOR_STACK_STORE: u64 = 215;
+// One use of an SSA value in any register class. A keep-alive has no
+// result and emits no instruction. It is retained through last-use analysis.
+pub const KEEP_ALIVE: u64 = 216;
 const SHUFFLE_DWORDS_IMMEDIATE_MAX: u64 = 0xff;
 const POWER_SHIFT_MASK: u64 = QWORD_BITS - 1;
 const POWER_SIGNED: u64 = 0x40;
@@ -940,6 +943,7 @@ fn has_no_result(op: u64) -> bool {
         || op == TAIL_CALL
         || op == TRAP
         || is_conditional_trap(op)
+        || op == KEEP_ALIVE
         || op == FENCE
         || op == FLOAT_RETURN
         || op == FLOAT_STORE32
@@ -1662,6 +1666,9 @@ pub fn valid_float_operands(
 ) -> bool {
     for index in 0..count {
         let record = read_record(in words, index);
+        if record.op == KEEP_ALIVE {
+            continue;
+        }
         let left_is_float = float_left(record.op) || (is_branch_return(record.op) && float_return);
         let extra_is_float = record.op == FLOAT_SELECT || is_fused_float(record.op);
         if (reads_left(in record) && float_value(in words, arguments, record.left) != left_is_float)
@@ -1683,6 +1690,9 @@ pub fn valid_float_operands(
 fn valid_vector_operands(in words: Slice[u64], arguments: u64, count: u64, paired: bool) -> bool {
     for index in 0..count {
         let record = read_record(in words, index);
+        if record.op == KEEP_ALIVE {
+            continue;
+        }
         let vector_binary = is_vector_binary(record.op);
         if (reads_left(in record)
             && vector_value(in words, arguments, record.left) != uses_vector_left(record.op))
@@ -2146,6 +2156,7 @@ fn find_last_reads(
                 && record.op != READ_FRAME_POINTER
                 && record.op != FLOAT_TO_INTEGER_TRUNC
                 && !is_float_to_integer(record.op)
+                && record.op != KEEP_ALIVE
                 && !is_conditional_trap(record.op)
                 && !is_float_conversion(record.op)
                 && !(record.op >= FLOAT_CEIL && record.op <= FLOAT_FMA64)
@@ -2381,7 +2392,9 @@ fn find_last_reads(
             if is_vector_shift(record.op) {
                 frame.xmm_aux = frame.xmm_aux || (record.extra & VECTOR_SHIFT_IMMEDIATE) == 0;
             }
-            if is_conditional_trap(record.op) && (record.right != 0 || record.extra != 0) {
+            if (record.op == KEEP_ALIVE || is_conditional_trap(record.op))
+                && (record.right != 0 || record.extra != 0)
+            {
                 return Option::None;
             }
             if record.op == STACK_POINTER || record.op == READ_FRAME_POINTER {
@@ -5000,7 +5013,8 @@ fn encode_block_pass(
             Location::Rematerialized(_) => continue,
             _ => (),
         };
-        if record.op == CALL_HIGH
+        if record.op == KEEP_ALIVE
+            || record.op == CALL_HIGH
             || record.op == FLOAT_ARGUMENT
             || record.op == BRANCH_TABLE_TARGET
             || !emits_instruction(

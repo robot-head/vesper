@@ -14,7 +14,6 @@ use @vesper/span::{Error as SpanError, Limits, Position, line_table, position};
 use self::json::{hex, pack, put_i64, put_u64};
 use self::nav::put_span_error;
 
-const NONE: u64 = 18446744073709551615;
 const MAX_LENSES: u64 = 256;
 
 // `ProofStatus` codes.
@@ -80,6 +79,7 @@ fn same(in bytes: Slice[u8], lhs_at: u64, rhs_at: u64, n: u64) -> bool {
 }
 
 // Byte-wise order of `bytes[x..x+xn]` against `bytes[y..y+yn]`: -1, 0 or 1.
+@allow(adhoc_sentinel_protocol, reason = "an order, not a missing value")
 fn compare(in bytes: Slice[u8], x: u64, xn: u64, y: u64, yn: u64) -> i64 {
     let common_len = if xn < yn { xn } else { yn };
     for i in 0..common_len {
@@ -280,16 +280,16 @@ fn find(
     key: u64,
     fn_name_at: u64,
     fn_name_len: u64,
-) -> u64 {
+) -> Option[u64] {
     for i in 0..outcomes.key.len() {
         if g64(in outcomes.fn_name_len.as_slice(), i) == fn_name_len
             && same(in bytes, g64(in outcomes.key.as_slice(), i), key, 32)
             && same(in bytes, g64(in outcomes.fn_name_at.as_slice(), i), fn_name_at, fn_name_len)
         {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE
+    Option::None
 }
 
 fn status(
@@ -299,10 +299,9 @@ fn status(
     fn_name_at: u64,
     fn_name_len: u64,
 ) -> Status {
-    let i = find(in outcomes, in bytes, key, fn_name_at, fn_name_len);
-    if i == NONE {
+    let Option::Some(i) = find(in outcomes, in bytes, key, fn_name_at, fn_name_len) else {
         return not_attempted();
-    }
+    };
     Status {
         code: g64(in outcomes.code.as_slice(), i),
         detail_at: g64(in outcomes.detail_at.as_slice(), i),
@@ -327,19 +326,18 @@ fn record(
     new_status: Status,
 ) {
     outcomes.clock = outcomes.clock +% 1;
-    let mut i = find(in outcomes, in bytes, key, fn_name_at, fn_name_len);
-    if i == NONE {
+    let Option::Some(i) = find(in outcomes, in bytes, key, fn_name_at, fn_name_len) else {
         if outcomes.key.len() >= outcomes.cap {
-            let mut oldest: u64 = NONE;
-            let mut low: u64 = NONE;
+            let mut oldest: Option[u64] = Option::None;
+            let mut low: u64 = 0;
             for j in 0..outcomes.stamp.len() {
                 let stamp = g64(in outcomes.stamp.as_slice(), j);
-                if oldest == NONE || stamp < low {
-                    oldest = j;
+                if oldest == Option::None || stamp < low {
+                    oldest = Option::Some(j);
                     low = stamp;
                 }
             }
-            if oldest != NONE {
+            if let Option::Some(oldest) = oldest {
                 swap_out(inout outcomes.key, oldest);
                 swap_out(inout outcomes.fn_name_at, oldest);
                 swap_out(inout outcomes.fn_name_len, oldest);
@@ -361,7 +359,7 @@ fn record(
         outcomes.reason_at.push(new_status.reason_at);
         outcomes.reason_len.push(new_status.reason_len);
         return;
-    }
+    };
     let _ = outcomes.stamp.try_set(i, outcomes.clock);
     let _ = outcomes.code.try_set(i, new_status.code);
     let _ = outcomes.detail_at.try_set(i, new_status.detail_at);
@@ -513,7 +511,7 @@ fn put_result(
     semantic: bool,
     fn_name_at: u64,
     fn_name_len: u64,
-    hash: u64,
+    model_hash: Option[u64],
     outcome_status: Status,
     kind: u8,
     in job: Outcome,
@@ -536,7 +534,7 @@ fn put_result(
     }
     put(inout r#out, in "\"function\":");
     put_json(inout r#out, in bytes, fn_name_at, fn_name_len);
-    if semantic && hash != NONE {
+    if let Option::Some(hash) = model_hash {
         put(inout r#out, in ",\"model_blake3\":");
         put_hash(inout r#out, in bytes, hash);
     }
@@ -561,7 +559,7 @@ fn put_result(
         put(inout r#out, in ",\"scope\":\"lean_model_arith_fault_free\"");
     } else {
         put(inout r#out, in ",\"scope\":\"lean_extraction_axiom_free\",\"source_blake3\":");
-        put_hash(inout r#out, in bytes, hash);
+        put_hash(inout r#out, in bytes, job.source);
     }
     if outcome_status.code == FAILED {
         put(inout r#out, in ",\"stage\":");
@@ -597,7 +595,7 @@ fn put_proof_result(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in job: Outc
                     true,
                     job.req_at,
                     job.req_len,
-                    g64(in job.semantic_key.as_slice(), i),
+                    Option::Some(g64(in job.semantic_key.as_slice(), i)),
                     st_at(in job.semantic_status.as_slice(), i),
                     COMMAND,
                     in job,
@@ -611,7 +609,7 @@ fn put_proof_result(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in job: Outc
             true,
             job.req_at,
             job.req_len,
-            NONE,
+            Option::None,
             not_attempted(),
             COMMAND,
             in job,
@@ -633,7 +631,7 @@ fn put_proof_result(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in job: Outc
         false,
         job.req_at,
         job.req_len,
-        job.source,
+        Option::None,
         found_status,
         COMMAND,
         in job,
@@ -683,7 +681,7 @@ fn put_proof_status(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in doc: Doc,
             false,
             g64(in job.extract_fn_at.as_slice(), i),
             g64(in job.extract_fn_len.as_slice(), i),
-            job.source,
+            Option::None,
             st_at(in job.extract_status.as_slice(), i),
             BACKGROUND,
             in job,
@@ -700,7 +698,7 @@ fn put_proof_status(inout r#out: ChunkSeq[u8], in bytes: Slice[u8], in doc: Doc,
             true,
             g64(in job.semantic_fn_at.as_slice(), i),
             g64(in job.semantic_fn_len.as_slice(), i),
-            g64(in job.semantic_key.as_slice(), i),
+            Option::Some(g64(in job.semantic_key.as_slice(), i)),
             st_at(in job.semantic_status.as_slice(), i),
             BACKGROUND,
             in job,
@@ -758,13 +756,13 @@ pub fn lines_of(in text: Str, in limits: Limits) -> Result[ChunkSeq[u64], SpanEr
     }
 }
 
-// The model of function `fn_name_at, fn_name_len` (binary search by name), or NONE.
-fn model_of(in doc: Doc, in bytes: Slice[u8], fn_name_at: u64, fn_name_len: u64) -> u64 {
+// The model of function `fn_name_at, fn_name_len` (binary search by name).
+fn model_of(in doc: Doc, in bytes: Slice[u8], fn_name_at: u64, fn_name_len: u64) -> Option[u64] {
     let mut lo: u64 = 0;
     let mut hi = doc.model_name_at.len();
     loop {
         if lo >= hi {
-            return NONE;
+            return Option::None;
         }
         let mid = lo +% ((hi -% lo) >> 1);
         let order = compare(
@@ -775,7 +773,7 @@ fn model_of(in doc: Doc, in bytes: Slice[u8], fn_name_at: u64, fn_name_len: u64)
             fn_name_len,
         );
         if order == 0 {
-            return mid;
+            return Option::Some(mid);
         }
         if order < 0 {
             lo = mid +% 1;
@@ -894,10 +892,9 @@ fn put_code_lenses(
         put(inout r#out, status_name(extract_status.code));
         put(inout r#out, in "\"}");
         put_lens_tail(inout r#out, pos);
-        let model_row = model_of(in doc, in bytes, fn_name_at, fn_name_len);
-        if model_row == NONE {
+        let Option::Some(model_row) = model_of(in doc, in bytes, fn_name_at, fn_name_len) else {
             continue;
-        }
+        };
         let ok = g64(in doc.model_ok.as_slice(), model_row) == 1;
         let model_value_at = g64(in doc.model_value_at.as_slice(), model_row);
         let model_value_len = g64(in doc.model_value_len.as_slice(), model_row);

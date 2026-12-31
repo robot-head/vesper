@@ -118,7 +118,6 @@ const S_BOOL: u8 = 4;
 const S_U16: u8 = 5;
 // A packet view: the address of its first byte in the packet.
 const S_VIEW: u8 = 6;
-const S_NONE: u8 = 255;
 const REP_UNIT: u8 = 0;
 const REP_SCALAR: u8 = 1;
 const REP_ENUM: u8 = 8;
@@ -126,10 +125,12 @@ const REP_OPT: u8 = 9;
 const REP_BAD: u8 = 255;
 
 // Locations.
-const L_UNDEF: u8 = 0;
-const L_NONE: u8 = 1;
-const L_IMM: u8 = 2;
-const L_SLOT: u8 = 3;
+copy enum LocKind {
+    LocUndefined,
+    LocValueless,
+    LocImmediate,
+    LocSlot,
+}
 
 // Effect operation kinds and their parts.
 const EO_PACKET: u8 = 1;
@@ -184,6 +185,7 @@ const H_KTIME: i32 = 5;
 const H_PRANDOM: i32 = 7;
 const H_SMP: i32 = 8;
 // Every ring buffer helper takes flags, and none are used.
+@allow(adhoc_sentinel_protocol, reason = "the ring buffer helpers' flags argument with no flag set")
 const NO_RINGBUF_FLAGS: i32 = 0;
 // The words of one of `G.stubs`: its label, then the block it goes to.
 const STUB_WORDS: u64 = 2;
@@ -194,7 +196,6 @@ const LOOP_RETURN: i32 = -1;
 const CALL_AGAIN: i32 = 0;
 const CALL_STOP: i32 = 1;
 // No block.
-const NO_BLOCK: u64 = 18446744073709551615;
 
 // `MAX_PACKET_OFF`, `BPF_MAX_STACK_BYTES`, the BPF map flags and the map
 // validation bounds (`MapDef::validate`).
@@ -316,7 +317,7 @@ pub struct G {
     stands: Stands,
     value_count: u64,
     value_types: ChunkSeq[u32],
-    loc_kinds: ChunkSeq[u8],
+    loc_kinds: ChunkSeq[LocKind],
     loc_values: ChunkSeq[u64],
     reprs: ChunkSeq[u8],
     def_block: RowSlots,
@@ -398,7 +399,7 @@ pub fn g_new() -> G {
         },
         value_count: 0,
         value_types: ChunkSeq::new[u32](),
-        loc_kinds: ChunkSeq::new[u8](),
+        loc_kinds: ChunkSeq::new[LocKind](),
         loc_values: ChunkSeq::new[u64](),
         reprs: ChunkSeq::new[u8](),
         def_block: empty_slots(0),
@@ -645,27 +646,27 @@ fn ir_index(in backend: G, name: u32) -> u64 {
 // ----- types ---------------------------------------------------------------------
 
 // `Scalar::of`.
-fn scalar_of(inout ctx.{types, world.k}: Ctx, ty: u32) -> u8 {
+fn scalar_of(inout ctx.{types, world.k}: Ctx, ty: u32) -> Option[u8] {
     let defaulted = default_type(inout ctx.types, ty);
     let node = ctx.types.node(defaulted);
     if node.kind != TyKind::Named || node.n != 0 {
-        return S_NONE;
+        return Option::None;
     }
     let known = ctx.world.k;
     if node.name == known.u8_ {
-        S_U8
+        Option::Some(S_U8)
     } else if node.name == known.u16_ {
-        S_U16
+        Option::Some(S_U16)
     } else if node.name == known.u32_ {
-        S_U32
+        Option::Some(S_U32)
     } else if node.name == known.u64_ {
-        S_U64
+        Option::Some(S_U64)
     } else if node.name == known.i64_ {
-        S_I64
+        Option::Some(S_I64)
     } else if node.name == known.bool_ {
-        S_BOOL
+        Option::Some(S_BOOL)
     } else {
-        S_NONE
+        Option::None
     }
 }
 
@@ -703,13 +704,13 @@ fn is_unit_type(in ctx: Ctx, ty: u32) -> bool {
         || (node.kind == TyKind::Named && node.n == 0 && node.name == ctx.world.k.unit)
 }
 
-// `option_of`: the argument of `Option[T]`, or NONE32.
-fn option_of(in ctx: Ctx, in names: Names, ty: u32) -> u32 {
+// `option_of`: the argument of `Option[T]`.
+fn option_of(in ctx: Ctx, in names: Names, ty: u32) -> Option[u32] {
     let node = ctx.types.node(ty);
     if node.kind == TyKind::Named && node.n == 1 && is(in names, node.name, "Option") {
-        ctx.types.arg(ty, 0)
+        Option::Some(ctx.types.arg(ty, 0))
     } else {
-        NONE32
+        Option::None
     }
 }
 
@@ -744,8 +745,7 @@ fn one_of(in names: Slice[u32], name: u32) -> bool {
 // `repr` without its error: the representation, or REP_BAD.
 fn repr_of(inout ctx.{types, names, world}: Ctx, in stands: Stands, ty: u32) -> u8 {
     let defaulted = default_type(inout ctx.types, ty);
-    let scalar = scalar_of(inout ctx, defaulted);
-    if scalar != S_NONE {
+    if let Option::Some(scalar) = scalar_of(inout ctx, defaulted) {
         return add8(REP_SCALAR, scalar);
     }
     let node = ctx.types.node(defaulted);
@@ -765,8 +765,7 @@ fn repr_of(inout ctx.{types, names, world}: Ctx, in stands: Stands, ty: u32) -> 
     }
     if node.kind == TyKind::Named && node.n == 1 && is(in ctx.names, node.name, "Option") {
         let arg_ty = ctx.types.arg(defaulted, 0);
-        let arg_scalar = scalar_of(inout ctx, arg_ty);
-        if arg_scalar != S_NONE {
+        if let Option::Some(arg_scalar) = scalar_of(inout ctx, arg_ty) {
             return add8(REP_OPT, arg_scalar);
         }
         let inner_ty = default_type(inout ctx.types, arg_ty);
@@ -838,26 +837,26 @@ fn repr(
 }
 
 // `variant_tag`: the tag of variant `name` (its last segment) of the enum
-// `ty`, or -1.
-fn variant_tag(inout ctx: Ctx, ty: u32, name: u32) -> i64 {
+// `ty`.
+fn variant_tag(inout ctx: Ctx, ty: u32, name: u32) -> Option[i64] {
     let defaulted = default_type(inout ctx.types, ty);
     let adt_name = type_name(in ctx, defaulted);
     let adt_id = ctx.world.lookup(adt_name);
     if adt_id == NONE32 {
-        return -1;
+        return Option::None;
     }
     let adt = ctx.world.adt(adt_id);
     let seg = last_segment(in ctx.names, name);
     let variant_sym = ctx.names.lookup(in seg.as_slice());
     if variant_sym == NONE32 {
-        return -1;
+        return Option::None;
     }
     for i in 0..w(adt.vn) {
         if ctx.world.variant(add(w(adt.va), i)).name == variant_sym {
-            return wrapping_i64(i);
+            return Option::Some(wrapping_i64(i));
         }
     }
-    -1
+    Option::None
 }
 
 // ----- the surface (`Surface::analyze`) ------------------------------------------
@@ -1045,8 +1044,17 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
                     traversal.found.push(callee);
                     continue;
                 }
-                let eff = effect_prefix(inout ctx.names, callee);
-                if eff != NONE32 && extra.decl_index(eff) != 0 {
+                let declared = match effect_prefix(inout ctx.names, callee) {
+                    Option::Some(eff) => {
+                        if extra.decl_index(eff) != 0 {
+                            Option::Some(eff)
+                        } else {
+                            Option::None
+                        }
+                    },
+                    Option::None => Option::None,
+                };
+                if let Option::Some(eff) = declared {
                     if !effect_rule(inout backend, inout ctx, in program, in extra, name, eff) {
                         return false;
                     }
@@ -1074,13 +1082,13 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
     true
 }
 
-// The effect name before the first `::` of `callee`, interned, or NONE32.
-fn effect_prefix(inout names: Names, callee: u32) -> u32 {
+// The effect name before the first `::` of `callee`, interned.
+fn effect_prefix(inout names: Names, callee: u32) -> Option[u32] {
     let n = names.size(callee);
     let mut i: u64 = 0;
     loop {
         if (i +% 1) >= n {
-            return NONE32;
+            return Option::None;
         }
         if names.byte(callee, i) == 58 && names.byte(callee, inc(i)) == 58 {
             break;
@@ -1091,7 +1099,7 @@ fn effect_prefix(inout names: Names, callee: u32) -> u32 {
     for k in 0..i {
         prefix.push(names.byte(callee, k));
     }
-    names.intern(in prefix.as_slice())
+    Option::Some(names.intern(in prefix.as_slice()))
 }
 
 fn variant_names_are(in ctx: Ctx, adt: Adt, action: u8) -> bool {
@@ -1251,15 +1259,14 @@ fn packet_effect(
             return false;
         };
         let one_u32 = op.param_count == 1
-            && scalar_of(inout ctx, op_param(in extra, op, 0)) == S_U32;
+            && scalar_of(inout ctx, op_param(in extra, op, 0)) == Option::Some(S_U32);
         let inner = option_of(in ctx, in ctx.names, op.result);
         let want_u8 = view == PK_U8;
-        let inner_name = if inner != NONE32 {
-            type_name(in ctx, inner)
-        } else {
-            0
+        let inner_name = match inner {
+            Option::Some(inner) => type_name(in ctx, inner),
+            Option::None => 0,
         };
-        let result_ok = inner != NONE32
+        let result_ok = inner.is_some()
             && ((want_u8 && is(in ctx.names, inner_name, "u8"))
                 || (!want_u8 && is(in ctx.names, inner_name, "u32")));
         if !one_u32 || !result_ok {
@@ -1369,27 +1376,37 @@ fn unify(
     inout ctx.{types, world.k, names}: Ctx,
     function: u32,
     decl: XEff,
-    inout slot: u8,
+    inout slot: Option[u8],
     ty: u32,
     key: bool,
     op: u32,
 ) -> bool {
-    let scalar = scalar_of(inout ctx, ty);
-    if scalar == S_NONE || map_bytes(scalar) == 0 {
-        fail(inout backend, R_MAP, function, true, decl.s0, decl.s1);
-        backend.message.push(96);
-        sym(inout backend.message, in ctx.names, decl.name);
-        txt(inout backend.message, "::");
-        sym(inout backend.message, in ctx.names, op);
-        if key {
-            txt(inout backend.message, "`: map key type must be u8, u32 or u64, found ");
+    let fits = match scalar_of(inout ctx, ty) {
+        Option::Some(found) => if map_bytes(found) == 0 {
+            Option::None
         } else {
-            txt(inout backend.message, "`: map value type must be u8, u32 or u64, found ");
-        }
-        display(in ctx.types, in ctx.names, ty, inout backend.message);
-        return false;
-    }
-    if slot != S_NONE && slot != scalar {
+            Option::Some(found)
+        },
+        Option::None => Option::None,
+    };
+    let scalar = match fits {
+        Option::Some(found) => found,
+        Option::None => {
+            fail(inout backend, R_MAP, function, true, decl.s0, decl.s1);
+            backend.message.push(96);
+            sym(inout backend.message, in ctx.names, decl.name);
+            txt(inout backend.message, "::");
+            sym(inout backend.message, in ctx.names, op);
+            if key {
+                txt(inout backend.message, "`: map key type must be u8, u32 or u64, found ");
+            } else {
+                txt(inout backend.message, "`: map value type must be u8, u32 or u64, found ");
+            }
+            display(in ctx.types, in ctx.names, ty, inout backend.message);
+            return false;
+        },
+    };
+    if slot != Option::None && slot != Option::Some(scalar) {
         fail(inout backend, R_MAP, function, true, decl.s0, decl.s1);
         backend.message.push(96);
         sym(inout backend.message, in ctx.names, decl.name);
@@ -1402,7 +1419,7 @@ fn unify(
         }
         return false;
     }
-    slot = scalar;
+    slot = Option::Some(scalar);
     true
 }
 
@@ -1428,8 +1445,8 @@ fn map_effect(
     decl: XEff,
 ) -> bool {
     let name = decl.name;
-    let mut key: u8 = S_NONE;
-    let mut value: u8 = S_NONE;
+    let mut key: Option[u8] = Option::None;
+    let mut value: Option[u8] = Option::None;
     let mut analysis = MapAnalysis { map_ops: ChunkSeq::new[u8](), why: ChunkSeq::new[u8]() };
     for k in 0..decl.op_count {
         let op = extra.op(add(decl.op_start, k));
@@ -1446,14 +1463,13 @@ fn map_effect(
             ) {
                 return false;
             }
-            let inner_ty = option_of(in ctx, in ctx.names, op.result);
-            if inner_ty == NONE32 {
+            let Option::Some(inner_ty) = option_of(in ctx, in ctx.names, op.result) else {
                 map_err(inout backend, function, decl);
                 backend.message.push(96);
                 sym(inout backend.message, in ctx.names, name);
                 txt(inout backend.message, "::lookup` must return Option[V]");
                 return false;
-            }
+            };
             if !unify(
                 inout backend,
                 inout ctx,
@@ -1543,13 +1559,16 @@ fn map_effect(
         };
         analysis.map_ops.push(map_op);
     }
-    if key == S_NONE || value == S_NONE {
-        map_err(inout backend, function, decl);
-        txt(inout backend.message, "map effect `");
-        sym(inout backend.message, in ctx.names, name);
-        txt(inout backend.message, "` needs operations that fix both its key and value types");
-        return false;
-    }
+    let (key, value) = match (key, value) {
+        (Option::Some(key_scalar), Option::Some(value_scalar)) => (key_scalar, value_scalar),
+        _ => {
+            map_err(inout backend, function, decl);
+            txt(inout backend.message, "map effect `");
+            sym(inout backend.message, in ctx.names, name);
+            txt(inout backend.message, "` needs operations that fix both its key and value types");
+            return false;
+        },
+    };
     let mut map_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     snake(in ctx.names, name, inout map_name);
     let mut spec_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1685,18 +1704,18 @@ fn ringbuf_shaped(in names: Names, in extra: Extra, decl: XEff) -> bool {
 }
 
 // The name of `ty` when it is a struct a ring buffer record can stand
-// behind, or NONE32.
-fn slot_struct(inout ctx.{types, world}: Ctx, ty: u32) -> u32 {
+// behind.
+fn slot_struct(inout ctx.{types, world}: Ctx, ty: u32) -> Option[u32] {
     let resolved = default_type(inout ctx.types, ty);
     let node = ctx.types.node(resolved);
     if node.kind != TyKind::Named || node.n != 0 {
-        return NONE32;
+        return Option::None;
     }
     let id = ctx.world.lookup(node.name);
     if id == NONE32 || ctx.world.adt(id).is_enum {
-        NONE32
+        Option::None
     } else {
-        node.name
+        Option::Some(node.name)
     }
 }
 
@@ -1729,13 +1748,13 @@ fn ringbuf_effect(
     decl: XEff,
 ) -> bool {
     let name = decl.name;
-    let mut value: u8 = S_NONE;
+    let mut value: Option[u8] = Option::None;
     let mut slot: u32 = NONE32;
     let mut ring_ops: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..decl.op_count {
         let op = extra.op(add(decl.op_start, k));
         let unit = is_unit_type(in ctx, op.result);
-        let mut slot_ty: u32 = NONE32;
+        let mut slot_ty: Option[u32] = Option::None;
         let mut value_param: u64 = NONE64;
         let ring_op = if is(in ctx.names, op.name, RING_OUTPUT) && op.param_count == 1 && unit {
             value_param = 0;
@@ -1744,23 +1763,26 @@ fn ringbuf_effect(
             slot_ty = option_of(in ctx, in ctx.names, op.result);
             MO_RESERVE
         } else if is(in ctx.names, op.name, RING_SUBMIT) && op.param_count == 2 && unit {
-            slot_ty = op_param(in extra, op, 0);
+            slot_ty = Option::Some(op_param(in extra, op, 0));
             value_param = 1;
             MO_SUBMIT
         } else if is(in ctx.names, op.name, RING_DISCARD) && op.param_count == 1 && unit {
-            slot_ty = op_param(in extra, op, 0);
+            slot_ty = Option::Some(op_param(in extra, op, 0));
             MO_DISCARD
         } else {
             ringbuf_signature_error(inout backend, in ctx.names, function, decl, op.name);
             return false;
         };
         if ring_op != MO_OUTPUT {
-            let found = if slot_ty == NONE32 {
-                NONE32
-            } else {
-                slot_struct(inout ctx, slot_ty)
+            let found = match slot_ty {
+                Option::Some(slot_ty) => slot_struct(inout ctx, slot_ty),
+                Option::None => Option::None,
             };
-            if found == NONE32 || (slot != NONE32 && slot != found) {
+            let Option::Some(found) = found else {
+                ringbuf_signature_error(inout backend, in ctx.names, function, decl, op.name);
+                return false;
+            };
+            if slot != NONE32 && slot != found {
                 ringbuf_signature_error(inout backend, in ctx.names, function, decl, op.name);
                 return false;
             }
@@ -1782,13 +1804,16 @@ fn ringbuf_effect(
         }
         ring_ops.push(ring_op);
     }
-    if value == S_NONE {
-        map_err(inout backend, function, decl);
-        txt(inout backend.message, "ring buffer effect `");
-        sym(inout backend.message, in ctx.names, name);
-        txt(inout backend.message, "` needs `output` or `submit` to fix its record type");
-        return false;
-    }
+    let value = match value {
+        Option::Some(scalar) => scalar,
+        Option::None => {
+            map_err(inout backend, function, decl);
+            txt(inout backend.message, "ring buffer effect `");
+            sym(inout backend.message, in ctx.names, name);
+            txt(inout backend.message, "` needs `output` or `submit` to fix its record type");
+            return false;
+        },
+    };
     let mut map_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     snake(in ctx.names, name, inout map_name);
     let mut spec_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2451,7 +2476,7 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
     }
     for k in 0..backend.asm.fn_labels.len() {
         let label = u64_at(in backend.asm.fn_labels, k);
-        if backend.asm.resolve(label) == NONE64 {
+        if backend.asm.resolve(label) == Option::None {
             fail_asm(inout backend);
             txt(inout backend.message, "label ");
             push_decimal(inout backend.message, label);
@@ -2494,7 +2519,7 @@ fn grow_values(
     }
     backend.value_count = n;
     backend.value_types.resize(n, NONE32);
-    backend.loc_kinds.resize(n, L_UNDEF);
+    backend.loc_kinds.resize(n, LocKind::LocUndefined);
     backend.loc_values.resize(n, 0);
     backend.reprs.resize(n, REP_BAD);
     resize_slots(inout backend.def_block, n);
@@ -2520,16 +2545,17 @@ fn set_loc(
         value_types
     }: G,
     v: u32,
-    kind: u8,
+    kind: LocKind,
     value: u64,
 ) {
     grow_values(inout backend, v);
-    set8(inout backend.loc_kinds, w(v), kind);
+    let ok = backend.loc_kinds.try_set(w(v), kind);
     set64(inout backend.loc_values, w(v), value);
 }
 
-fn loc_kind(in backend: G, v: u32) -> u8 {
-    u8_at(in backend.loc_kinds, w(v))
+// A value never given a location is undefined.
+fn loc_kind(in backend: G, v: u32) -> LocKind {
+    backend.loc_kinds.try_get(w(v)).unwrap_or(LocKind::LocUndefined)
 }
 
 fn loc_val(in backend: G, v: u32) -> u64 {
@@ -2961,22 +2987,21 @@ fn allocate(
             }
             set8(inout backend.reprs, w(inst.dest), rep);
             if rep == REP_UNIT {
-                set_loc(inout backend, inst.dest, L_NONE, 0);
+                set_loc(inout backend, inst.dest, LocKind::LocValueless, 0);
             } else if inst.op == Op::Const && rep < REP_ENUM && program.op(inst.a) == Lit::Int {
-                set_loc(inout backend, inst.dest, L_IMM, program.op(inc(inst.a)));
+                set_loc(inout backend, inst.dest, LocKind::LocImmediate, program.op(inc(inst.a)));
             } else if inst.op == Op::Const && rep < REP_ENUM && program.op(inst.a) == Lit::Bool {
-                set_loc(inout backend, inst.dest, L_IMM, program.op(inc(inst.a)));
+                set_loc(inout backend, inst.dest, LocKind::LocImmediate, program.op(inc(inst.a)));
             } else if inst.op == Op::Data && rep == REP_ENUM && program.op(inc(inst.a)) == 0 {
                 let variant_name = pos32(in program, inst.a);
-                let tag = variant_tag(inout ctx, inst.ty, variant_name);
-                if tag < 0 {
+                let Option::Some(tag) = variant_tag(inout ctx, inst.ty, variant_name) else {
                     err_at(inout backend, R_OPERATION, inst.s0, inst.s1);
                     txt(inout backend.message, "unknown variant `");
                     sym(inout backend.message, in ctx.names, variant_name);
                     backend.message.push(96);
                     return false;
-                }
-                set_loc(inout backend, inst.dest, L_IMM, wrapping_u64(tag));
+                };
+                set_loc(inout backend, inst.dest, LocKind::LocImmediate, wrapping_u64(tag));
             }
         }
     }
@@ -2985,7 +3010,7 @@ fn allocate(
     for v in 0..backend.value_count {
         let def_at = slot_row(in backend.def_block, v);
         let defined = def_at.is_some() || is_param_def(in backend, in program, func, n32(v));
-        if !defined || u8_at(in backend.loc_kinds, v) != L_UNDEF {
+        if !defined || loc_kind(in backend, n32(v)) != LocKind::LocUndefined {
             continue;
         }
         let rep = u8_at(in backend.reprs, v);
@@ -3000,10 +3025,10 @@ fn allocate(
             Option::None => true,
         };
         if rep == REP_UNIT {
-            set_loc(inout backend, n32(v), L_NONE, 0);
+            set_loc(inout backend, n32(v), LocKind::LocValueless, 0);
         } else if cross {
             let cross_slot = take_slots(inout next, rep_slots(rep));
-            set_loc(inout backend, n32(v), L_SLOT, w(cross_slot));
+            set_loc(inout backend, n32(v), LocKind::LocSlot, w(cross_slot));
         }
     }
     // the block-local pool
@@ -3035,7 +3060,7 @@ fn allocate(
         for k in 0..block.ic {
             let inst = block_inst(in program, block, k);
             let dest = inst.dest;
-            if loc_kind(in backend, dest) == L_UNDEF {
+            if loc_kind(in backend, dest) == LocKind::LocUndefined {
                 let size = rep_slots(vrep(in backend, dest));
                 let mut slot = pool_top;
                 let mut reused = false;
@@ -3053,7 +3078,7 @@ fn allocate(
                 if pool_top > pool_max {
                     pool_max = pool_top;
                 }
-                set_loc(inout backend, dest, L_SLOT, w(base +% slot));
+                set_loc(inout backend, dest, LocKind::LocSlot, w(base +% slot));
                 if u64_at(in backend.last_use_block, w(dest)) != stamp {
                     backend.free_slot.push(slot);
                     backend.free_size.push(size);
@@ -3066,7 +3091,7 @@ fn allocate(
                 if u64_at(in backend.last_use_block, w(v)) == stamp
                     && u64_at(in backend.last_use_inst, w(v)) == k
                     && slot_row(in backend.def_block, w(v)).unwrap_or(u64::MAX) == block_index
-                    && loc_kind(in backend, v) == L_SLOT
+                    && loc_kind(in backend, v) == LocKind::LocSlot
                     && loc_val(in backend, v) >= w(base)
                 {
                     backend.free_slot.push(n32(loc_val(in backend, v) -% w(base)));
@@ -3173,13 +3198,13 @@ fn undefined(
 // `ld`: part `part` (0 scalar or tag, 1 payload) of `v` into `reg`.
 fn ld(inout backend: G, in ctx: Ctx, reg: u8, v: u32, part: u32, s0: u64, s1: u64) -> bool {
     let kind = loc_kind(in backend, v);
-    if kind == L_UNDEF {
+    if kind == LocKind::LocUndefined {
         undefined(inout backend, in ctx, v, s0, s1);
         return false;
     }
-    if kind == L_NONE {
+    if kind == LocKind::LocValueless {
         backend.asm.mov_i(reg, 0);
-    } else if kind == L_IMM {
+    } else if kind == LocKind::LocImmediate {
         let imm_value = if part == 0 {
             wrapping_i64(loc_val(in backend, v))
         } else {
@@ -3205,13 +3230,13 @@ fn dest_slot(
     inout ok: bool,
 ) -> bool {
     let kind = loc_kind(in backend, v);
-    if kind == L_UNDEF {
+    if kind == LocKind::LocUndefined {
         undefined(inout backend, in ctx, v, s0, s1);
         ok = false;
         return false;
     }
     ok = true;
-    if kind == L_SLOT {
+    if kind == LocKind::LocSlot {
         slot = n32(loc_val(in backend, v));
         return true;
     }
@@ -3364,17 +3389,9 @@ fn emit(
                 return false;
             }
         }
-        while block_index != NO_BLOCK {
-            let next = next_block(in backend, in live, func, region, inc(block_index));
-            if !emit_block(
-                inout backend,
-                inout ctx,
-                in program,
-                in extra,
-                func,
-                block_index,
-                next,
-            ) {
+        while let Option::Some(current) = block_index {
+            let next = next_block(in backend, in live, func, region, inc(current));
+            if !emit_block(inout backend, inout ctx, in program, in extra, func, current, next) {
                 return false;
             }
             block_index = next;
@@ -3392,17 +3409,23 @@ fn emit(
 }
 
 // The first block from `from` on that is emitted in `region`, its header
-// aside, or `NO_BLOCK`.
-fn next_block(in backend: G, in live: ChunkSeq[u8], func: FnRow, region: u64, from: u64) -> u64 {
+// aside.
+fn next_block(
+    in backend: G,
+    in live: ChunkSeq[u8],
+    func: FnRow,
+    region: u64,
+    from: u64,
+) -> Option[u64] {
     for block_index in from..func.bc {
         if u8_at(in live, block_index) != 0
             && backend.regions.around(block_index) == region
             && (region == 0 || block_index != backend.regions.header(region))
         {
-            return block_index;
+            return Option::Some(block_index);
         }
     }
-    NO_BLOCK
+    Option::None
 }
 
 fn emit_block(
@@ -3412,7 +3435,7 @@ fn emit_block(
     in extra: Extra,
     func: FnRow,
     block_index: u64,
-    next: u64,
+    next: Option[u64],
 ) -> bool {
     if !asm_err_bind(inout backend, u64_at(in backend.block_labels, block_index)) {
         return false;
@@ -3570,7 +3593,7 @@ fn loop_entry(
             let label = jump_label(inout backend, u64_at(in targets, k));
             backend.asm.jmp_i(JmpOp::Eq, R1, wrapping_i32(wrapping_i64(inc(k))), label);
         }
-        if !edge(inout backend, u64_at(in targets, last), NO_BLOCK) {
+        if !edge(inout backend, u64_at(in targets, last), Option::None) {
             return false;
         }
     }
@@ -3609,7 +3632,7 @@ fn edge(
         regions
     }: G,
     target: u64,
-    next: u64,
+    next: Option[u64],
 ) -> bool {
     let region = backend.region;
     if region != 0 {
@@ -3633,7 +3656,7 @@ fn edge(
     let inner = backend.regions.headed_by(target);
     if inner != 0 {
         backend.asm.ja(u64_at(in backend.entry_labels, inner -% 1));
-    } else if target != next {
+    } else if next != Option::Some(target) {
         backend.asm.ja(u64_at(in backend.block_labels, target));
     }
     true
@@ -3676,7 +3699,7 @@ fn emit_stubs(
     for i in 0..(backend.stubs.len() / STUB_WORDS) {
         let label = u64_at(in backend.stubs, i *% STUB_WORDS);
         let target = u64_at(in backend.stubs, inc(i *% STUB_WORDS));
-        if !asm_err_bind(inout backend, label) || !edge(inout backend, target, NO_BLOCK) {
+        if !asm_err_bind(inout backend, label) || !edge(inout backend, target, Option::None) {
             return false;
         }
     }
@@ -4377,10 +4400,9 @@ fn view_prefix(inout backend: G, in ctx: Ctx, in extra: Extra, inst: InstRow) ->
         return false;
     }
     let inner = option_of(in ctx, in ctx.names, vty(in backend, inst.dest));
-    let found = if inner == NONE32 {
-        Option::None
-    } else {
-        extra.wire(type_name(in ctx, inner))
+    let found = match inner {
+        Option::Some(inner) => extra.wire(type_name(in ctx, inner)),
+        Option::None => Option::None,
     };
     let Option::Some(wire) = found else {
         err_at(inout backend, R_OPERATION, s0, s1);
@@ -4543,12 +4565,12 @@ fn effect_op(inout backend: G, in ctx: Ctx, in program: Program, eop: EOp, inst:
         backend.asm.ldx(Size::W, R3, R9, data_end);
         let offset_arg = arg_value(in program, inst, 0);
         let kind = loc_kind(in backend, offset_arg);
-        if kind == L_UNDEF {
+        if kind == LocKind::LocUndefined {
             undefined(inout backend, in ctx, offset_arg, s0, s1);
             return false;
         }
         let const_off = wrapping_i64(loc_val(in backend, offset_arg));
-        if kind == L_IMM && const_off >= 0 && const_off <= MAX_PACKET_OFF {
+        if kind == LocKind::LocImmediate && const_off >= 0 && const_off <= MAX_PACKET_OFF {
             backend.asm.add_i(R2, wrapping_i32(const_off));
         } else {
             if !ld(inout backend, in ctx, R1, offset_arg, 0, s0, s1) {
@@ -4806,7 +4828,7 @@ fn terminator(
     in program: Program,
     func: FnRow,
     block_index: u64,
-    next: u64,
+    next: Option[u64],
 ) -> bool {
     let block = fn_block(in program, func, block_index);
     let s0 = if backend.f_has_span { backend.f_s0 } else { 0 };
@@ -4825,7 +4847,7 @@ fn terminator(
                 break;
             }
             let param_value = block_param(in program, target_block, k);
-            if loc_kind(in backend, param_value) == L_SLOT {
+            if loc_kind(in backend, param_value) == LocKind::LocSlot {
                 let parts = rep_slots(vrep(in backend, param_value));
                 if !copy_to(
                     inout backend,
@@ -4852,7 +4874,7 @@ fn terminator(
         let fall = if backend.stubs.is_empty() {
             next
         } else {
-            NO_BLOCK
+            Option::None
         };
         return edge(inout backend, program.op(add(term_at, BRANCH_ELSE_WORD)), fall)
             && emit_stubs(inout backend);
@@ -4879,7 +4901,7 @@ fn terminator(
             at = inc(end);
             let kind = program.op(pat);
             if kind == Pat::Wild || kind == Pat::Bind {
-                if !edge(inout backend, target_index, NO_BLOCK) {
+                if !edge(inout backend, target_index, Option::None) {
                     return false;
                 }
                 break;
@@ -4911,8 +4933,7 @@ fn terminator(
             } else if kind == Pat::Constructor && rep == REP_ENUM {
                 let name = pos32(in program, add(pat, 3));
                 let enum_ty = if ty == NONE32 { ctx.types.infer } else { ty };
-                let tag = variant_tag(inout ctx, enum_ty, name);
-                if tag < 0 {
+                let Option::Some(tag) = variant_tag(inout ctx, enum_ty, name) else {
                     err_at(
                         inout backend,
                         R_OPERATION,
@@ -4923,7 +4944,7 @@ fn terminator(
                     sym(inout backend.message, in ctx.names, name);
                     backend.message.push(96);
                     return false;
-                }
+                };
                 mov_imm(inout backend, R2, tag);
                 backend.asm.jmp_reg(JmpOp::Eq, R1, R2, target);
             } else if kind == Pat::Literal && rep >= REP_SCALAR && rep < REP_ENUM {

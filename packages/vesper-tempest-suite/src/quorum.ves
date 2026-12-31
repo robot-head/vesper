@@ -1,0 +1,221 @@
+// Drive the production Chorus replicas through their transport boundary.
+// Only complete, durable prefixes are supplied on recovery.
+use @vesper-std/sugar::guard;
+use @vesper/chorus::replica::{
+    Replica,
+    replica_acknowledge,
+    replica_append,
+    replica_campaign,
+    replica_committed,
+    replica_elect,
+    replica_last_flag,
+    replica_last_index,
+    replica_log_entry,
+    replica_log_len,
+    replica_prepare,
+    replica_propose,
+    replica_recover,
+    replica_term,
+    replica_vote,
+    replica_vote_on,
+};
+use @vesper/chorus::wire::RaftEntry;
+
+pub fn restore(nodes: u64, node: u64, term: u64, in entries: Slice[RaftEntry]) -> Option[Replica] {
+    match replica_recover(nodes, node, 0, term, Option::None, 0, 0, 0, in entries) {
+        Result::Ok(r) => Option::Some(r),
+        _ => Option::None,
+    }
+}
+
+pub const CLUSTER_NODES: u64 = 3;
+pub const FIRST_TERM: u64 = 1;
+pub const SECOND_TERM: u64 = 2;
+pub const BARRIER: u64 = 0;
+pub const CAS_VALUE: u64 = 1;
+
+// No request or reply crosses this boundary without passing the wire codec.
+// A leader with a longer prefix has to backtrack nextIndex before admission.
+pub fn send_entries(inout leader: Replica, inout follower: Replica, peer: u64, now: u64) -> bool {
+    let mut packet = ChunkSeq::new[u8]();
+    let mut response = ChunkSeq::new[u8]();
+    let len = replica_log_len(in leader);
+    for _ in 0..(len +% 1) {
+        if !replica_prepare(inout leader, peer, inout packet) {
+            return false;
+        }
+        let last = replica_last_index(in leader);
+        if !replica_append(inout follower, in packet.as_slice(), inout response)
+            || !replica_acknowledge(inout leader, peer, last, now, in response.as_slice())
+            || !replica_last_flag(in leader)
+        {
+            return false;
+        }
+        if replica_log_len(in follower) == len && last == len && len > 0 {
+            let a = replica_log_entry(in leader, len -% 1);
+            let b = replica_log_entry(in follower, len -% 1);
+            if a.term == b.term && a.cmd == b.cmd {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub copy struct Round {
+    pub elected: bool,
+    pub single_leader: bool,
+    pub term: u64,
+    pub committed: u64,
+    pub value: u64,
+}
+
+fn entries(saved: bool) -> ChunkSeq[RaftEntry] {
+    let mut log = ChunkSeq::new[RaftEntry]();
+    if saved {
+        log.push(RaftEntry { term: FIRST_TERM, cmd: CAS_VALUE });
+    }
+    log
+}
+
+// The third member is outside this quorum. Also try to elect it in the
+// very same term with the same log, asking both previous voters for a vote.
+// Reusing the actual voters checks the one-leader invariant at its source.
+fn competing(
+    inout candidate: Replica,
+    inout voter: Replica,
+    third: u64,
+    term: u64,
+    saved: bool,
+) -> Option[bool] {
+    guard let Option::Some(other) = restore(
+        CLUSTER_NODES,
+        third,
+        term -% 1,
+        in entries(saved).as_slice(),
+    ) else {
+        return Option::None;
+    };
+    let mut rival = other;
+    let mut request = ChunkSeq::new[u8]();
+    if !replica_campaign(inout rival, term, inout request)
+        || !replica_vote_on(inout candidate, in request.as_slice())
+        || !replica_vote_on(inout voter, in request.as_slice())
+    {
+        return Option::None;
+    }
+    let mut votes: u64 = 1;
+    if replica_last_flag(in candidate) {
+        votes = votes +% 1;
+    }
+    if replica_last_flag(in voter) {
+        votes = votes +% 1;
+    }
+    Option::Some(replica_elect(inout rival, votes, term))
+}
+
+pub fn round(
+    node: u64,
+    peer: u64,
+    term: u64,
+    candidate_saved: bool,
+    voter_saved: bool,
+    cmd: Option[u64],
+) -> Option[Round] {
+    if node == peer || node >= CLUSTER_NODES || peer >= CLUSTER_NODES || term == 0 {
+        return Option::None;
+    }
+    guard let Option::Some(c) = restore(
+        CLUSTER_NODES,
+        node,
+        term -% 1,
+        in entries(candidate_saved).as_slice(),
+    ) else {
+        return Option::None;
+    };
+    guard let Option::Some(v) = restore(
+        CLUSTER_NODES,
+        peer,
+        term -% 1,
+        in entries(voter_saved).as_slice(),
+    ) else {
+        return Option::None;
+    };
+    let mut candidate = c;
+    let mut voter = v;
+    let mut request = ChunkSeq::new[u8]();
+    if !replica_campaign(inout candidate, term, inout request)
+        || !replica_vote_on(inout voter, in request.as_slice())
+    {
+        return Option::None;
+    }
+    let votes: u64 = if replica_last_flag(in voter) { 2 } else { 1 };
+    let elected = replica_elect(inout candidate, votes, term);
+    let mut single_leader = true;
+    if elected {
+        let third = CLUSTER_NODES -% node -% peer;
+        guard let Option::Some(split) = competing(
+            inout candidate,
+            inout voter,
+            third,
+            term,
+            candidate_saved,
+        ) else {
+            return Option::None;
+        };
+        single_leader = !split
+            && replica_vote(in candidate) == Option::Some(node)
+            && replica_vote(in voter) == Option::Some(node);
+        if let Option::Some(proposal) = cmd {
+            replica_propose(inout candidate, proposal);
+            if !send_entries(inout candidate, inout voter, peer, term) {
+                return Option::None;
+            }
+        }
+    }
+    let committed = replica_committed(in candidate);
+    let mut value: u64 = 0;
+    for pos in 0..committed {
+        let entry = replica_log_entry(in candidate, pos);
+        if entry.cmd != BARRIER {
+            value = entry.cmd;
+        }
+    }
+    Option::Some(Round {
+        elected,
+        single_leader,
+        term: replica_term(in candidate),
+        committed,
+        value,
+    })
+}
+
+test {
+    fn test_stale_candidate_cannot_win_new_term() -> bool {
+        guard let Option::Some(stale) = round(
+            0,
+            1,
+            SECOND_TERM,
+            false,
+            true,
+            Option::Some(BARRIER),
+        ) else {
+            return false;
+        };
+        guard let Option::Some(current) = round(
+            1,
+            0,
+            SECOND_TERM,
+            true,
+            false,
+            Option::Some(BARRIER),
+        ) else {
+            return false;
+        };
+        !stale.elected
+            && current.elected
+            && current.single_leader
+            && current.value == CAS_VALUE
+            && current.committed == 2
+    }
+}

@@ -55,7 +55,6 @@ use self::clif_fork::{
 };
 use self::clif_print::function_text;
 use self::clif_words::{
-    NO_POINTER_TYPE,
     WORDS_SHAPES,
     WORDS_SIMD,
     clif_freshness_words,
@@ -84,7 +83,7 @@ use self::codes::{
     TyCode,
     Un,
 };
-use self::func::{AbiParam, Func, NONE, n32, w};
+use self::func::{AbiParam, Cat, Func, InstData, NONE, n32, w};
 use self::isa::{Config, config, missing_binary_format};
 use self::machine::{PACKED_NAMESPACE, PACKED_PARAMETERS};
 pub use self::machine_ops::{F32_CANONICAL_NAN, F64_CANONICAL_NAN};
@@ -110,7 +109,7 @@ use self::module::{
     copy_module,
     module_new_target,
 };
-use self::types::{TY_I64, lane_bits};
+use self::types::{TY_I64, is_vector, lane_bits};
 pub use self::module::{Data};
 
 pub copy struct Value {
@@ -301,7 +300,7 @@ pub fn trap_user(n: u32) -> u32 {
     Trap::UserBase +% n
 }
 
-pub fn ext_none() -> u32 { Ext::Unextended }
+pub fn ext_unextended() -> u32 { Ext::Unextended }
 
 pub fn ext_uext() -> u32 { Ext::Uext }
 
@@ -436,11 +435,22 @@ copy struct Trampoline {
     function: u32,
 }
 
+struct ClifRetention {
+    enabled: bool,
+    count_prefix: ChunkSeq[u8],
+}
+
+fn retention(enabled: bool, in prefix: Slice[u8]) -> ClifRetention {
+    let mut count_prefix = ChunkSeq::new[u8]();
+    count_prefix.extend(in prefix);
+    ClifRetention { enabled, count_prefix }
+}
+
 pub struct Module {
     raw: NativeModule,
     config: Config,
     trampolines: ChunkSeq[Trampoline],
-    keep_clif: bool,
+    keep_clif: ClifRetention,
     clif: ChunkSeq[u8],
 }
 
@@ -482,7 +492,7 @@ fn snapshot(in m: Module) -> Module {
             unwind: c.unwind,
         },
         trampolines: records,
-        keep_clif: m.keep_clif,
+        keep_clif: retention(m.keep_clif.enabled, in m.keep_clif.count_prefix.as_slice()),
         clif: module_clif(in m),
     }
 }
@@ -523,7 +533,7 @@ pub fn module_new(in triple: Slice[u8], in flags: Slice[u8], in name: Slice[u8])
                 raw,
                 config: cfg,
                 trampolines: ChunkSeq::new[Trampoline](),
-                keep_clif: false,
+                keep_clif: retention(false, in "".as_bytes()),
                 clif: ChunkSeq::new[u8](),
             })
         },
@@ -565,7 +575,13 @@ pub fn module_error_text(in m: Module) -> ChunkSeq[u8] {
 // Toggling retention affects future definitions only. Callers record a
 // byte offset before issuing a definition and collect its suffix afterward.
 pub fn module_keep_clif(inout m.{keep_clif}: Module, keep: bool) {
-    m.keep_clif = keep;
+    m.keep_clif = retention(keep, in "".as_bytes());
+}
+
+// Add an instruction census to retained functions for a client that
+// consumes it. Ordinary CLIF output keeps its existing textual format.
+pub fn module_counted_clif(inout m.{keep_clif}: Module, in prefix: Str) {
+    m.keep_clif = retention(true, in prefix.as_bytes());
 }
 
 pub fn module_clif_len(in m: Module) -> u64 {
@@ -1154,6 +1170,10 @@ pub fn ins_binary(inout b.{raw}: Builder, op: u32, x: Value, y: Value) -> Value 
 
 pub fn ins_binary_imm(inout b.{raw}: Builder, op: u32, x: Value, imm: i64) -> Value {
     Value { id: b.raw.binary_imm(op, x.id, wrapping_u64(imm)) }
+}
+
+pub fn ins_black_box(inout b.{raw}: Builder, x: Value) -> Value {
+    Value { id: b.raw.value_barrier(x.id) }
 }
 
 pub fn ins_unary(inout b.{raw}: Builder, op: u32, x: Value) -> Value {
@@ -1895,7 +1915,7 @@ fn ready(inout b: Builder) -> bool {
     builder_error_len(in b) == 0
 }
 
-pub fn function_words(inout b: Builder, flags: u32, ptr_ty: u32) -> ChunkSeq[u8] {
+pub fn function_words(inout b: Builder, flags: u32, ptr_ty: Option[u32]) -> ChunkSeq[u8] {
     if !ready(inout b) {
         return ChunkSeq::new[u8]();
     }
@@ -1905,7 +1925,7 @@ pub fn function_words(inout b: Builder, flags: u32, ptr_ty: u32) -> ChunkSeq[u8]
 // The finalized function as `@vesper/clif` tables, as `read_func` makes them
 // of `function_words(b, flags, ptr_ty)`. An empty function when the builder
 // has an error.
-pub fn function_tables(in b: Builder, flags: u32, ptr_ty: u32) -> ClifFunc {
+pub fn function_tables(in b: Builder, flags: u32, ptr_ty: Option[u32]) -> ClifFunc {
     clif_tables(in b.raw.f, flags, ptr_ty)
 }
 
@@ -1913,7 +1933,7 @@ pub fn empty_tables() -> ClifFunc {
     empty_clif_tables()
 }
 
-pub fn function_tables_into(in b: Builder, flags: u32, ptr_ty: u32, inout t: ClifFunc) {
+pub fn function_tables_into(in b: Builder, flags: u32, ptr_ty: Option[u32], inout t: ClifFunc) {
     clif_tables_into(in b.raw.f, flags, ptr_ty, inout t);
 }
 
@@ -2010,13 +2030,12 @@ pub fn no_tables() -> Option[ClifFunc] {
     Option::None
 }
 
-pub fn reset_tables(inout t.{r#out, ptr_ty, simd}: ClifFunc, simd: bool, ptr_ty: u32) {
+pub fn reset_tables(inout t.{r#out, ptr_ty, simd}: ClifFunc, simd: bool, ptr_ty: Option[u32]) {
     t.r#out.clear();
     t.simd = simd;
-    t.ptr_ty = if ptr_ty == NO_POINTER_TYPE {
-        0
-    } else {
-        clif_type(ptr_ty)
+    t.ptr_ty = match ptr_ty {
+        Option::Some(code) => clif_type(code),
+        Option::None => 0,
     };
 }
 
@@ -2037,7 +2056,7 @@ pub fn builder_freshness_words(inout b: Builder, ctx: Value, park: FuncRef) -> C
 
 // The length in bytes of `function_words` for the same arguments, counted
 // from the tables without encoding the words.
-pub fn function_words_len(inout b: Builder, flags: u32, ptr_ty: u32) -> u64 {
+pub fn function_words_len(inout b: Builder, flags: u32, ptr_ty: Option[u32]) -> u64 {
     if !ready(inout b) {
         return 0;
     }
@@ -2336,7 +2355,60 @@ pub fn builder_free(sink b: Builder) {
 }
 
 const CLIF_NEWLINE: u8 = 10;
+const CLIF_SPACE: u8 = 32;
 const COLD_HEADER: Str = "; outlined::cold#";
+
+// Inspect the optimized, live instructions. Resolve aliases before
+// consulting the types, including for stores and scalar reductions.
+fn vector_instruction(in f: Func, i: u32, row: InstData) -> bool {
+    for k in 0..w(row.rn) {
+        if is_vector(f.value_type(f.resolve(f.result(i, n32(k))))) {
+            return true;
+        }
+    }
+    for k in 0..w(row.an) {
+        if is_vector(f.value_type(f.resolve(f.arg(i, n32(k))))) {
+            return true;
+        }
+    }
+    false
+}
+
+// Masked loads use vhigh_bits for the partial-vector path. The other
+// consumers select between lanes or reduce a mask to a single condition.
+fn mask_instruction(row: InstData) -> bool {
+    (row.cat == Cat::Convert && row.op == Cv::VhighBits)
+        || (row.cat == Cat::Ternary && row.op == Ternary::Bitselect)
+        || (row.cat == Cat::Unary && (row.op == Un::VanyTrue || row.op == Un::VallTrue))
+}
+
+fn instruction_counts(in f: Func, inout text: ChunkSeq[u8]) {
+    let mut instructions: u64 = 0;
+    let mut vectors: u64 = 0;
+    let mut masks: u64 = 0;
+    let mut block = f.first_block();
+    while block != NONE {
+        let mut i = f.first_inst(block);
+        while i != NONE {
+            let row = f.inst(i);
+            instructions = instructions +% 1;
+            if vector_instruction(in f, i, row) {
+                vectors = vectors +% 1;
+                if mask_instruction(row) {
+                    masks = masks +% 1;
+                }
+            }
+            i = f.next_inst(i);
+        }
+        block = f.next_block(block);
+    }
+    push_decimal(inout text, instructions);
+    text.push(CLIF_SPACE);
+    push_decimal(inout text, vectors);
+    text.push(CLIF_SPACE);
+    push_decimal(inout text, masks);
+    text.push(CLIF_NEWLINE);
+}
 
 fn emit_definition(
     inout m.{clif, raw, keep_clif}: Module,
@@ -2345,7 +2417,7 @@ fn emit_definition(
     separated: bool,
     cold: bool,
 ) -> bool {
-    if m.keep_clif {
+    if m.keep_clif.enabled {
         let text = match function_text(in f) {
             Option::Some(bytes) => bytes,
             Option::None => {
@@ -2357,6 +2429,10 @@ fn emit_definition(
             m.clif.extend(in COLD_HEADER.as_bytes());
             push_decimal(inout m.clif, f.cold_index);
             m.clif.push(CLIF_NEWLINE);
+        }
+        if !m.keep_clif.count_prefix.is_empty() {
+            m.clif.extend(in m.keep_clif.count_prefix.as_slice());
+            instruction_counts(in f, inout m.clif);
         }
         m.clif.extend(in text.as_slice());
         if separated {
@@ -2456,13 +2532,10 @@ fn convert_word(inout b.{raw}: Builder, value: Value, ty: Ty, signed: bool) -> V
     }
 }
 
-// The context position of a callback without one.
-const NO_CONTEXT: u64 = 18446744073709551615;
-
 // C callback signatures are module-local. Construct the wrapper once per
 // (callee, callback type), extending arguments according to C's ABI.
 pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) -> Option[FuncId] {
-    define_shim(inout m, target, key, sig, NO_CONTEXT, Option::None)
+    define_shim(inout m, target, key, sig, Option::None, Option::None)
 }
 
 // A trampoline for a callback type whose C parameter `context` is the record
@@ -2477,7 +2550,7 @@ pub fn define_context_trampoline(
     context: u64,
     release: Option[FuncId],
 ) -> Option[FuncId] {
-    define_shim(inout m, target, key, sig, context, release)
+    define_shim(inout m, target, key, sig, Option::Some(context), release)
 }
 
 fn define_shim(
@@ -2485,7 +2558,7 @@ fn define_shim(
     target: FuncId,
     key: u64,
     sig: SigId,
-    context: u64,
+    context: Option[u64],
     release: Option[FuncId],
 ) -> Option[FuncId] {
     let released = match release {
@@ -2519,14 +2592,15 @@ fn define_shim(
     args.reserve(w(c.pn));
     let missing = AbiParam { ty: NONE, ext: NONE };
     for i in 0..w(c.pn) {
-        let from = if context == NO_CONTEXT {
-            i
-        } else if i == 0 {
-            context
-        } else if i <= context {
-            i -% 1
-        } else {
-            i
+        let from = match context {
+            Option::None => i,
+            Option::Some(at) => if i == 0 {
+                at
+            } else if i <= at {
+                i -% 1
+            } else {
+                i
+            },
         };
         let arg = block_param(inout b, block, n32(from));
         let ty = Ty { code: inner.try_get(i).unwrap_or(missing).ty };
@@ -2542,10 +2616,12 @@ fn define_shim(
         inst_result(inout b, 0).id
     };
     if let Option::Some(f) = release {
-        let free = m.import_function(inout b, f);
-        let mut held = ChunkSeq::new[u32]();
-        held.push(block_param(inout b, block, n32(context)).id);
-        let _ = ins_call(inout b, free, in held.as_slice());
+        if let Option::Some(at) = context {
+            let free = m.import_function(inout b, f);
+            let mut held = ChunkSeq::new[u32]();
+            held.push(block_param(inout b, block, n32(at)).id);
+            let _ = ins_call(inout b, free, in held.as_slice());
+        }
     }
     if c.rn == 0 {
         let empty = ChunkSeq::new[u32]();
@@ -2882,7 +2958,7 @@ test {
         ins_return1(inout b, result);
         seal_all_blocks(inout b);
         let finalized = builder_finalize(inout b);
-        let words = function_words(inout b, words_shapes(), TY_I64);
+        let words = function_words(inout b, words_shapes(), Option::Some(TY_I64));
         if !finalized || words.len() == 0 {
             builder_free(sink b);
             return false;
@@ -2961,6 +3037,119 @@ test {
             && module_clif_len(in m) == wrapping_add(mark, suffix.len())
             && empty.len() == 0
             && module_error_len(in m) == 0
+    }
+
+    // Sealing the single-predecessor block aliases its vector parameter.
+    // Only the load and the mask reduction are vector instructions. The
+    // integer add and return consume a scalar, and the jump has no payload.
+    fn test_native_api_counts_aliased_vector_mask_once() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        sig_return(inout m, sig, ty_i64());
+        let func = declare_function(inout m, in "mask".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(builder) => builder,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        let next = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let address = block_param(inout b, entry, 0);
+        let ty = ty_vector(ty_i8(), 4);
+        let v = declare_var(inout b, ty);
+        let mask = ins_load(inout b, ty, mem_notrap(), address, 0);
+        def_var(inout b, v, mask);
+        ins_jump0(inout b, next);
+        switch_to_block(inout b, next);
+        let alias = use_var(inout b, v);
+        let bits = ins_vhigh_bits(inout b, ty_i64(), alias);
+        let result = ins_iadd_imm(inout b, bits, 1);
+        ins_return1(inout b, result);
+        seal_all_blocks(inout b);
+        let resolved = alias.id != mask.id && b.raw.f.resolve(alias.id) == mask.id;
+        module_counted_clif(inout m, in ";; typed ");
+        if !define_function(inout m, func, sink b) {
+            return false;
+        }
+        let text = module_clif(in m);
+        let header = ";; typed 5 2 1\n".as_bytes();
+        resolved && text.len() > header.len() && text[0..header.len()].eq(in header)
+    }
+
+    // Compare actual machine bytes with the identity function on each
+    // target. Vectors stay internal to the function, between the same
+    // application load and store. No extra spill or call is allowed.
+    fn identity_code(in target: Str, ty: Ty, opaque: bool) -> ChunkSeq[u8] {
+        let mut m = match module_new(
+            in target.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "identity".as_bytes(),
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let vector = (ty.code >> Lanes::Shift) != 0;
+        if vector {
+            sig_param(inout m, sig, ty_i64());
+            sig_param(inout m, sig, ty_i64());
+        } else {
+            sig_param(inout m, sig, ty);
+            sig_return(inout m, sig, ty);
+        }
+        let func = declare_function(inout m, in "value".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(builder) => builder,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let first = block_param(inout b, entry, 0);
+        let x = if vector {
+            ins_load(inout b, ty, mem_notrap(), first, 0)
+        } else {
+            first
+        };
+        let result = if opaque { ins_black_box(inout b, x) } else { x };
+        if vector {
+            let dest = block_param(inout b, entry, 1);
+            ins_store(inout b, mem_notrap(), result, dest, 0);
+            let none = ChunkSeq::new[u32]();
+            ins_return(inout b, in none.as_slice());
+        } else {
+            ins_return1(inout b, result);
+        }
+        seal_all_blocks(inout b);
+        if !define_function(inout m, func, sink b) {
+            return ChunkSeq::new[u8]();
+        }
+        module_last_code(in m)
+    }
+
+    fn register_identity(in target: Str, ty: Ty) -> bool {
+        let plain = identity_code(in target, ty, false);
+        let opaque = identity_code(in target, ty, true);
+        !plain.is_empty() && plain.as_slice().eq(in opaque.as_slice())
+    }
+
+    fn register_types(in target: Str) -> bool {
+        register_identity(in target, ty_i64())
+            && register_identity(in target, ty_i128())
+            && register_identity(in target, ty_f64())
+            && register_identity(in target, ty_vector(ty_i8(), 4))
+    }
+
+    fn test_native_api_black_box_keeps_registers() -> bool {
+        register_types(in TEST_TARGET)
+            && register_types(in "x86_64-pc-windows-msvc")
+            && register_types(in "aarch64-unknown-linux-gnu")
+            && register_types(in "aarch64-apple-darwin")
     }
 
     fn test_native_api_lowers_wide_immediates() -> bool {

@@ -2,11 +2,13 @@
 // Pulse fiber telemetry inspector of §14.6 (crates/vesper-tools/src/top.rs).
 // A trace is read by @vesper/serde-typed, a Chrono bundle by @vesper/chrono
 // and a module is run by the shipped compiler's `tool-facts top`
-// (@vesper/tool-facts). Every line and error text is what the Rust tool prints.
-use @vesper/chrono::replay::ReplaySession;
+// (@vesper/tool-facts). Source observation can also produce a signed bundle.
+use @vesper/chrono::bundle::default_limits;
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::{IoError, error_text, read_path_limit};
-use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind};
+use @vesper/chrono::replay::ReplaySession;
+use @vesper/loom-calculus::seed_json::SKind;
+use @vesper/pulse-telemetry::trace_path;
 use @vesper/tool-chrono::{io_message, is_utf8, open_chrono, parse_key, read_file};
 use @vesper/tool-facts::{
     as_text,
@@ -39,21 +41,23 @@ use @vesper/tool-kit::{
     utf8_error,
 };
 use self::analysis::{analyze, stable_order};
+use self::attach::attach;
 use self::chrono::chrono_snapshot;
 use self::gpu_trace::{render_gpu_trace, stream_gpu_trace};
+use self::record::{same_destination, source_recording};
 use self::render::{report_human, report_json};
+use self::ring::read_trace;
 use self::snapshot::{
     Fiber,
     Obligation,
     STATUS_COMPLETED,
     Snapshot,
     at,
-    read_snapshot,
     snapshot_new,
     write_snapshot,
 };
 
-const HELP: Str = "Usage:\n  vesper top --trace <pulse-trace.json> [options]\n  vesper top --chrono <bundle.vchrono> (--key <hex> | --key-file <path>) [options]\n  vesper top <SOURCE.ves> [--entry <fn>] [--fuel <steps>] [options]\n\nInspect live/recorded Pulse fiber run/idle histograms, wake-to-poll latency,\nactive lexical effect stacks, live Mode::Linear obligations, and wait-for cycles.\n\nOptions:\n  --trace <path>       Read TelemetryPulse JSON trace (also VESPER_PULSE_TRACE_PATH)\n  --chrono <path>      Authenticate and summarize a Chrono .vchrono bundle\n  --key <hex>          32-byte bundle key as 64 hex digits (for --chrono)\n  --key-file <path>    File holding bundle key (32 raw bytes or 64 hex digits)\n  --entry <name>       Entry function when running a .ves module (default: main)\n  --fuel <steps>       Evaluation fuel limit for .ves module execution\n  --write-trace <path> Atomically write captured TelemetryPulse snapshot JSON\n  --fail-on-cycle      Exit non-zero when a wait-for deadlock cycle is detected\n  --no-banner          Omit the Appendix B.4 header banner in human output\n  --json               Emit structured machine-readable JSON telemetry\n  -h, --help           Show this help text\n";
+const HELP: Str = "Usage:\n  vesper top --trace <snapshot.json|pulse.ring> [options]\n  vesper top --attach <pid> [options]\n  vesper top --chrono <bundle.vchrono> (--key <hex> | --key-file <path>) [options]\n  vesper top <SOURCE.ves> [--entry <fn>] [--fuel <steps>] [options]\n\nInspect live/recorded Pulse fiber run/idle histograms, wake-to-poll latency,\nactive lexical effect stacks, live Mode::Linear obligations, and wait-for cycles.\n\nOptions:\n  --trace <path>       Read a JSON snapshot or ring (also VESPER_PULSE_TRACE_PATH)\n  --attach <pid>       Request a live snapshot in the process working directory\n  --chrono <path>      Authenticate and summarize a Chrono .vchrono bundle\n  --key <hex>          32-byte bundle key as 64 hex digits (for --chrono)\n  --key-file <path>    File holding bundle key (32 raw bytes or 64 hex digits)\n  --entry <name>       Entry function when running a .ves module (default: main)\n  --fuel <steps>       Evaluation fuel limit for .ves module execution\n  --write-trace <path> Atomically write captured TelemetryPulse snapshot JSON\n  --fail-on-cycle      Exit non-zero when a wait-for deadlock cycle is detected\n  --no-banner          Omit the Appendix B.4 header banner in human output\n  --json               Emit structured machine-readable JSON telemetry\n  -h, --help           Show this help text\n";
 const MAX_TRACE_BYTES: u64 = 16777216;
 const MAX_SOURCE_BYTES: u64 = 4194304;
 const DEFAULT_ENTRY: Str = "main";
@@ -75,9 +79,14 @@ const FLAG_HELP_SHORT: Str = "-h";
 const FLAG_GPU_TRACE: Str = "--gpu-trace";
 const GPU_TRACE_STDIN: Str = "-";
 const FLAG_TRACE: Str = "--trace";
+const FLAG_ATTACH: Str = "--attach";
+const MAX_PID: u64 = 0xffff_ffff;
 const FLAG_CHRONO: Str = "--chrono";
 const FLAG_KEY: Str = "--key";
 const FLAG_KEY_FILE: Str = "--key-file";
+const FLAG_WRITE_CHRONO: Str = "--write-chrono";
+const HELP_ALL: Str = "--help-all";
+const RECORD_HELP: Str = "\nSource recording (Chapter 23)\n  --write-chrono <path>  Save linear lifetimes and write locations from SOURCE.ves\n                         Supply --key or --key-file to authenticate the bundle.\n  --help-all             Show this extended help\n\nInspect the result with vesper replay <path> --key-file <key> --timeline --details.\nSource span IDs are zero-based byte offsets. The evaluator records event order\nwithout wall-clock timestamps, program data or OS I/O. On a runtime error, a nonempty\nrecorded prefix is marked as interrupted and the command still exits with failure.\n";
 const FLAG_WRITE_TRACE: Str = "--write-trace";
 const FLAG_FAIL_ON_CYCLE: Str = "--fail-on-cycle";
 const FLAG_NO_BANNER: Str = "--no-banner";
@@ -108,12 +117,20 @@ fn pool_push(inout snap.{pool}: Snapshot, in text: Slice[u8]) -> (u64, u64) {
     (start, snap.pool.len())
 }
 
+struct SourceCapture {
+    bytes: ChunkSeq[u8],
+    interruption: ChunkSeq[u8],
+}
+
 // `run_module_snapshot`: run the module through the compiler's `tool-facts`.
 fn module_snapshot(
     in path: Slice[u8],
     in entry: Slice[u8],
     fuel: u64,
-    inout snap: Snapshot,
+    capture: bool,
+    in key: Slice[u8],
+    inout recording: SourceCapture,
+    inout snap.{effs, fibers, obs, observer_truncated, pool, source, wakes}: Snapshot,
     inout error: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -145,6 +162,10 @@ fn module_snapshot(
     options.ends.push(options.bytes.len());
     push_decimal(inout options.bytes, fuel);
     options.ends.push(options.bytes.len());
+    if capture {
+        options.bytes.extend(in FLAG_CHRONO.as_bytes());
+        options.ends.push(options.bytes.len());
+    }
     let mut message = source;
     message.clear();
     let answer = facts(in TOP_FACTS, in path, in options, LOCAL_FACTS_NUMBER, inout message);
@@ -155,7 +176,7 @@ fn module_snapshot(
             return false;
         },
     };
-    let syntax = member(in doc, 0, "syntax_errors");
+    let syntax = member(in doc, Option::Some(0), "syntax_errors");
     match as_u64(in doc, syntax) {
         Option::Some(count) => {
             path_error(in path, in "".as_bytes(), inout error);
@@ -165,7 +186,7 @@ fn module_snapshot(
         },
         Option::None => (),
     }
-    let semantic = member(in doc, 0, "semantic_errors");
+    let semantic = member(in doc, Option::Some(0), "semantic_errors");
     match as_u64(in doc, semantic) {
         Option::Some(count) => {
             path_error(in path, in "".as_bytes(), inout error);
@@ -175,34 +196,42 @@ fn module_snapshot(
         },
         Option::None => (),
     }
-    let elapsed_node = member(in doc, 0, "elapsed_ns");
-    if elapsed_node == SEED_NONE {
-        put(inout error, "top facts: missing 'elapsed_ns'");
-        return false;
-    }
-    let elapsed = match as_u64(in doc, elapsed_node) {
+    let elapsed_node = match member(in doc, Option::Some(0), "elapsed_ns") {
+        Option::Some(elapsed_node) => elapsed_node,
+        Option::None => {
+            put(inout error, "top facts: missing 'elapsed_ns'");
+            return false;
+        },
+    };
+    let elapsed = match as_u64(in doc, Option::Some(elapsed_node)) {
         Option::Some(v) => v,
         Option::None => {
             put(inout error, "top facts: elapsed_ns is not a count");
             return false;
         },
     };
-    let stack = member(in doc, 0, "effect_stack");
-    if stack == SEED_NONE {
-        put(inout error, "top facts: missing 'effect_stack'");
-        return false;
-    }
-    let truncated_node = member(in doc, 0, "observer_truncated");
-    if truncated_node == SEED_NONE {
-        put(inout error, "top facts: missing 'observer_truncated'");
-        return false;
-    }
-    let obligations = member(in doc, 0, "obligations");
-    if obligations == SEED_NONE {
-        put(inout error, "top facts: missing 'obligations'");
-        return false;
-    }
-    if !is_array(in doc, obligations) {
+    let stack = match member(in doc, Option::Some(0), "effect_stack") {
+        Option::Some(stack) => stack,
+        Option::None => {
+            put(inout error, "top facts: missing 'effect_stack'");
+            return false;
+        },
+    };
+    let truncated_node = match member(in doc, Option::Some(0), "observer_truncated") {
+        Option::Some(truncated_node) => truncated_node,
+        Option::None => {
+            put(inout error, "top facts: missing 'observer_truncated'");
+            return false;
+        },
+    };
+    let obligations = match member(in doc, Option::Some(0), "obligations") {
+        Option::Some(obligations) => obligations,
+        Option::None => {
+            put(inout error, "top facts: missing 'obligations'");
+            return false;
+        },
+    };
+    if !is_array(in doc, Option::Some(obligations)) {
         put(inout error, "top facts: obligations is not a list");
         return false;
     }
@@ -215,12 +244,46 @@ fn module_snapshot(
         truncated = true;
     }
     snap.observer_truncated = truncated;
+    if capture {
+        if truncated {
+            put(inout error, "Chrono observer capacity exceeded, recording incomplete");
+            return false;
+        }
+        let failure = member(in doc, Option::Some(0), "interrupted");
+        let interrupted = failure.is_some();
+        let Option::Some(bundle) = source_recording(
+            in doc,
+            MODULE_FIBER_ID,
+            in key,
+            interrupted,
+        ) else {
+            put(inout error, "invalid or unavailable Chrono journal from the evaluator");
+            return false;
+        };
+        recording.bytes = bundle;
+        if interrupted {
+            // Publish only the validated prefix. Do not synthesize a
+            // completed fiber or serialize a diagnostic into the bundle.
+            if let Option::Some(message) = as_text(in doc, failure) {
+                if !message.is_empty() {
+                    recording.interruption = message;
+                    return true;
+                }
+            }
+            put(inout error, "invalid Chrono interruption from the evaluator");
+            return false;
+        }
+    }
     let mut fiber = Fiber {
         fiber_id: MODULE_FIBER_ID,
         worker_core: 0,
         status: STATUS_COMPLETED,
         run_ns: if elapsed > 1 { elapsed } else { 1 },
         idle_ns: 0,
+        run_start: 0,
+        run_end: 0,
+        idle_start: 0,
+        idle_end: 0,
         wake_start: 0,
         wake_end: 1,
         eff_start: 0,
@@ -238,12 +301,9 @@ fn module_snapshot(
         }
     );
     // The effect stack, an array of strings.
-    let mut e = first_element(in doc, stack);
-    loop {
-        if e == SEED_NONE {
-            break;
-        }
-        match as_text(in doc, e) {
+    let mut e = first_element(in doc, Option::Some(stack));
+    while let Option::Some(e_node) = e {
+        match as_text(in doc, Option::Some(e_node)) {
             Option::Some(text) => {
                 let (a, b) = pool_push(inout snap, in text.as_slice());
                 snap.effs.push(a);
@@ -254,15 +314,15 @@ fn module_snapshot(
                 return false;
             },
         }
-        e = node(in doc, e).next;
+        e = node(in doc, e_node).next;
     }
     fiber.eff_end = snap.effs.len();
     // The obligations, ordered by id.
     let mut count: u64 = 0;
-    let mut cursor = first_element(in doc, obligations);
-    while cursor != SEED_NONE {
+    let mut cursor = first_element(in doc, Option::Some(obligations));
+    while let Option::Some(cursor_node) = cursor {
         count = count +% 1;
-        cursor = node(in doc, cursor).next;
+        cursor = node(in doc, cursor_node).next;
     }
     let mut ids = ChunkSeq::new[u64]();
     ids.resize(count, 0);
@@ -271,12 +331,9 @@ fn module_snapshot(
     let mut ends = ChunkSeq::new[u64]();
     ends.resize(count, 0);
     let mut index: u64 = 0;
-    let mut o = first_element(in doc, obligations);
-    loop {
-        if o == SEED_NONE {
-            break;
-        }
-        let serial = match as_u64(in doc, member(in doc, o, "serial")) {
+    let mut o = first_element(in doc, Option::Some(obligations));
+    while let Option::Some(o_node) = o {
+        let serial = match as_u64(in doc, member(in doc, Option::Some(o_node), "serial")) {
             Option::Some(v) => v,
             Option::None => {
                 put(inout error, "top facts: an obligation has no serial");
@@ -289,7 +346,7 @@ fn module_snapshot(
             serial +% 1
         };
         let kind_start = snap.pool.len();
-        match as_text(in doc, member(in doc, o, "kind")) {
+        match as_text(in doc, member(in doc, Option::Some(o_node), "kind")) {
             Option::Some(text) => snap.pool.extend(in text.as_slice()),
             Option::None => snap.pool.extend(in DEFAULT_OBLIGATION_KIND.as_bytes()),
         }
@@ -298,7 +355,7 @@ fn module_snapshot(
         let _ = ends.try_set(index, snap.pool.len());
         index = index +% 1;
 
-        o = node(in doc, o).next;
+        o = node(in doc, o_node).next;
     }
     let order = stable_order(in ids);
     fiber.ob_start = 0;
@@ -326,12 +383,16 @@ struct Options {
     has_gpu_trace: bool,
     trace: ChunkSeq[u8],
     has_trace: bool,
+    pid: u64,
     chrono: ChunkSeq[u8],
     has_chrono: bool,
     key: ChunkSeq[u8],
     has_key: bool,
     entry: ChunkSeq[u8],
     fuel: u64,
+    write_chrono: ChunkSeq[u8],
+    has_write_chrono: bool,
+    key_file: ChunkSeq[u8],
     write_trace: ChunkSeq[u8],
     has_write_trace: bool,
     fail_on_cycle: bool,
@@ -343,6 +404,7 @@ struct Options {
 
 enum Parsed {
     Help,
+    HelpAll,
     Failed,
     Go,
 }
@@ -356,6 +418,7 @@ fn requires(inout error: ChunkSeq[u8], in flag: Str, in what: Str) {
 fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]) -> Parsed
     eff [Ffi[StdFs]] {
     let count = argument_count(in args);
+    let mut multiple_keys = false;
     let mut i: u64 = 0;
     while i < count {
         let arg = argument(in args, i);
@@ -364,18 +427,28 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
         if is_flag(in a, FLAG_HELP_SHORT) || is_flag(in a, FLAG_HELP_LONG) {
             return Parsed::Help;
         }
+        if is_flag(in a, HELP_ALL) {
+            return Parsed::HelpAll;
+        }
         let is_gpu_trace = is_flag(in a, FLAG_GPU_TRACE);
+        let is_attach = is_flag(in a, FLAG_ATTACH);
         let takes_value = is_gpu_trace
+            || is_attach
             || is_flag(in a, FLAG_TRACE)
             || is_flag(in a, FLAG_CHRONO)
             || is_flag(in a, FLAG_KEY)
             || is_flag(in a, FLAG_KEY_FILE)
             || is_flag(in a, ENTRY_OPTION)
             || is_flag(in a, FUEL_OPTION)
+            || is_flag(in a, FLAG_WRITE_CHRONO)
             || is_flag(in a, FLAG_WRITE_TRACE);
         if takes_value {
             let is_trace = is_flag(in a, FLAG_TRACE);
             let is_chrono = is_flag(in a, FLAG_CHRONO);
+            if o.has_trace && (is_attach || (is_trace && o.pid != 0)) {
+                put(inout error, "specify only one of --trace and --attach");
+                return Parsed::Failed;
+            }
             if is_trace && o.has_trace {
                 put(inout error, "--trace may only be specified once");
                 return Parsed::Failed;
@@ -393,6 +466,7 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
                     || is_trace
                     || is_chrono
                     || is_flag(in a, FLAG_KEY_FILE)
+                    || is_flag(in a, FLAG_WRITE_CHRONO)
                     || is_flag(in a, FLAG_WRITE_TRACE)
                 {
                     requires(inout error, in str_of(in a), "a path");
@@ -407,9 +481,21 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
             }
             let value = argument(in args, i);
             i = i +% 1;
+            if o.has_key && (is_flag(in a, FLAG_KEY) || is_flag(in a, FLAG_KEY_FILE)) {
+                multiple_keys = true;
+            }
             if is_gpu_trace {
                 o.gpu_trace = value;
                 o.has_gpu_trace = true;
+            } else if is_attach {
+                let mut pid: u64 = 0;
+                if !parse_decimal(in value.as_slice(), inout pid) || pid == 0 || pid > MAX_PID {
+                    put(inout error, "--attach requires a positive process ID");
+                    return Parsed::Failed;
+                }
+                o.pid = pid;
+                o.trace = trace_path(pid, false);
+                o.has_trace = true;
             } else if is_trace {
                 o.trace = value;
                 o.has_trace = true;
@@ -442,6 +528,14 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
                 }
                 o.key = key;
                 o.has_key = true;
+                o.key_file = value;
+            } else if is_flag(in a, FLAG_WRITE_CHRONO) {
+                if o.has_write_chrono {
+                    put(inout error, "--write-chrono may only be specified once");
+                    return Parsed::Failed;
+                }
+                o.write_chrono = value;
+                o.has_write_chrono = true;
             } else if is_flag(in a, ENTRY_OPTION) {
                 o.entry = value;
             } else if is_flag(in a, FUEL_OPTION) {
@@ -476,16 +570,25 @@ fn parse_options(in args: Arguments, inout o: Options, inout error: ChunkSeq[u8]
             o.has_module = true;
         }
     }
+    if multiple_keys && (o.has_write_chrono || (o.has_chrono && o.has_write_trace)) {
+        put(inout error, "specify only one Chrono key with --key or --key-file");
+        return Parsed::Failed;
+    }
     Parsed::Go
 }
 
 const KEY_BYTES: u64 = 32;
+const TRACE_CONFLICT: Str = "--write-trace requires a separate output path";
 const NO_INPUT: Str = "top requires exactly one input source: --trace, --chrono, or <SOURCE.ves>; see top --help";
 
 // The flag spelled by `a`, as a constant (for the messages).
 fn str_of(in a: Slice[u8]) -> Str {
     if is_flag(in a, FLAG_TRACE) {
         FLAG_TRACE
+    } else if is_flag(in a, FLAG_WRITE_CHRONO) {
+        FLAG_WRITE_CHRONO
+    } else if is_flag(in a, FLAG_ATTACH) {
+        FLAG_ATTACH
     } else if is_flag(in a, FLAG_CHRONO) {
         FLAG_CHRONO
     } else if is_flag(in a, FLAG_KEY) {
@@ -508,12 +611,16 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
         has_gpu_trace: false,
         trace: ChunkSeq::new[u8](),
         has_trace: false,
+        pid: 0,
         chrono: ChunkSeq::new[u8](),
         has_chrono: false,
         key: ChunkSeq::new[u8](),
         has_key: false,
         entry: copy_of(in DEFAULT_ENTRY.as_bytes()),
         fuel: DEFAULT_FUEL,
+        write_chrono: ChunkSeq::new(),
+        has_write_chrono: false,
+        key_file: ChunkSeq::new(),
         write_trace: ChunkSeq::new[u8](),
         has_write_trace: false,
         fail_on_cycle: false,
@@ -523,12 +630,47 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
         has_module: false,
     };
     match parse_options(in args, inout o, inout error) {
+        Parsed::HelpAll => {
+            put(inout r#out, HELP);
+            put(inout r#out, RECORD_HELP);
+            return true;
+        },
         Parsed::Help => {
             put(inout r#out, HELP);
             return true;
         },
         Parsed::Failed => return false,
         Parsed::Go => (),
+    }
+    if o.has_write_chrono {
+        if !o.has_module || o.has_chrono || o.has_trace || o.has_gpu_trace {
+            put(inout error, "--write-chrono requires a single SOURCE.ves input");
+            return false;
+        }
+        if !o.has_key {
+            put(inout error, "--write-chrono requires --key <hex> or --key-file <path>");
+            return false;
+        }
+        let path = o.write_chrono.as_slice();
+        if path.is_empty()
+            || same_destination(in path, in o.module.as_slice())
+            || same_destination(in path, in o.key_file.as_slice())
+            || same_destination(in path, in o.write_trace.as_slice())
+        {
+            put(inout error, "--write-chrono requires a separate output path");
+            return false;
+        }
+    }
+    if o.has_write_trace && (o.has_chrono || o.has_write_chrono) {
+        let path = o.write_trace.as_slice();
+        if path.is_empty()
+            || same_destination(in path, in o.module.as_slice())
+            || same_destination(in path, in o.chrono.as_slice())
+            || same_destination(in path, in o.key_file.as_slice())
+        {
+            put(inout error, TRACE_CONFLICT);
+            return false;
+        }
     }
     if o.has_gpu_trace {
         let path = o.gpu_trace;
@@ -593,7 +735,12 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
     let mut snap = snapshot_new();
     if o.has_trace {
         let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !read_bounded(in o.trace.as_slice(), MAX_TRACE_BYTES, inout data, inout error) {
+        let loaded = if o.pid == 0 {
+            read_bounded(in o.trace.as_slice(), MAX_TRACE_BYTES, inout data, inout error)
+        } else {
+            attach(o.pid, in o.trace.as_slice(), inout data, inout error)
+        };
+        if !loaded {
             return false;
         }
         if data.len() > MAX_TRACE_BYTES {
@@ -603,7 +750,7 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
             put(inout error, " byte limit");
             return false;
         }
-        let read = read_snapshot(in data.as_slice());
+        let read = read_trace(in data.as_slice());
         if !read.ok {
             error.extend(in o.trace.as_slice());
             put(inout error, ": invalid telemetry snapshot: ");
@@ -626,13 +773,14 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
             return false;
         }
         let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !read_bounded(in o.chrono.as_slice(), MAX_TRACE_BYTES, inout data, inout error) {
+        let max_bundle = default_limits().max_bytes;
+        if !read_bounded(in o.chrono.as_slice(), max_bundle, inout data, inout error) {
             return false;
         }
-        if data.len() > MAX_TRACE_BYTES {
+        if data.len() > max_bundle {
             error.extend(in o.chrono.as_slice());
             put(inout error, ": file exceeds ");
-            push_decimal(inout error, MAX_TRACE_BYTES);
+            push_decimal(inout error, max_bundle);
             put(inout error, " byte limit");
             return false;
         }
@@ -649,17 +797,44 @@ fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8])
             Option::None => return false,
         }
     } else {
+        let mut recording = SourceCapture { bytes: ChunkSeq::new(), interruption: ChunkSeq::new() };
         if !module_snapshot(
             in o.module.as_slice(),
             in o.entry.as_slice(),
             o.fuel,
+            o.has_write_chrono,
+            in o.key.as_slice(),
+            inout recording,
             inout snap,
             inout error,
         ) {
             return false;
         }
+        if o.has_write_chrono
+            && !atomic_write(
+                in o.write_chrono.as_slice(),
+                in recording.bytes.as_slice(),
+                inout error,
+            )
+        {
+            return false;
+        }
+        if !recording.interruption.is_empty() {
+            error.extend(in recording.interruption.as_slice());
+            put(inout error, ", saved the observed prefix to ");
+            error.extend(in o.write_chrono.as_slice());
+            return false;
+        }
     }
     if o.has_write_trace {
+        // A case-insensitive or normalizing file system can expose a
+        // second spelling only after the first target has been created.
+        if o.has_write_chrono
+            && same_destination(in o.write_trace.as_slice(), in o.write_chrono.as_slice())
+        {
+            put(inout error, TRACE_CONFLICT);
+            return false;
+        }
         let bytes = write_snapshot(in snap);
         if !atomic_write(in o.write_trace.as_slice(), in bytes.as_slice(), inout error) {
             return false;

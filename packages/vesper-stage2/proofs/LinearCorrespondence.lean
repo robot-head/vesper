@@ -1,5 +1,6 @@
 import LinearExtracted
 import MetatheoryUnified
+import LinearExhaustionBridge
 import FunctionalBehavior
 
 /-!
@@ -316,6 +317,286 @@ theorem whole_exhaustion (events : List Bool) :
     · exact moved
   · intro moved
     exact ⟨movedWord, (uses_exact events).mpr (.inr ⟨rfl, moved⟩), movedDebt⟩
+
+/-!
+For one tracked, owned, whole binding, the two modes differ at a join.
+A move on just one arm is legal for an affine owner, but both arms
+must then give up all further access. Only continuing paths are inputs.
+-/
+inductive UseFlow where
+  | skip
+  | access (moving : Bool)
+  | seq (left right : UseFlow)
+  | branch (left right : UseFlow)
+
+/-- Choose one arm at each branch. A suffix after a join is shared. -/
+def follows : UseFlow → List Bool → Prop
+  | .skip, xs => xs = []
+  | .access moving, xs => xs = [moving]
+  | .seq l r, xs => ∃ a b, follows l a ∧ follows r b ∧ xs = a ++ b
+  | .branch l r, xs => follows l xs ∨ follows r xs
+
+private def bitWord (moved : Bool) := if moved then movedWord else liveWord
+
+private def accessStep (s : Option Bool) (moving : Bool) : Option Bool := do
+  let (next, bad) := use_whole (bitWord (← s)) moving
+  if bad then none else some (next == movedWord)
+
+private def mergeStep (linear : Bool) (l r : Option Bool) : Option Bool := do
+  let (next, bad) := join_states (bitWord (← l)) (bitWord (← r)) false linear true
+  if bad then none else some (next == movedWord)
+
+/-- None means rejection. A successful result says whether the binding
+has moved on some continuing path. -/
+def scanUses (linear : Bool) : UseFlow → Option Bool → Option Bool
+  | .skip, s => s
+  | .access moving, s => accessStep s moving
+  | .seq a b, s => scanUses linear b (scanUses linear a s)
+  | .branch a b, s => mergeStep linear (scanUses linear a s) (scanUses linear b s)
+
+/-- At a scope boundary Stage 2 rejects a live debt for required owners.
+Whole states ignore the cached debt used by split records. -/
+def closes (linear : Bool) : Option Bool → Bool
+  | none => false
+  | some moved => !(linear && state_debt (bitWord moved) true)
+
+private def permits (linear : Bool) (s : Option Bool) (suffix : List Bool) : Prop :=
+  match s with
+  | none => False
+  | some moved =>
+    let out := uses (bitWord moved) suffix
+    out = some movedWord ∨ (linear = false ∧ out = some liveWord)
+
+private theorem end_ok (linear : Bool) (s : Option Bool) :
+    permits linear s [] ↔ closes linear s := by
+  rcases s with _ | (_ | _) <;> cases linear <;>
+    simp [closes, permits, bitWord, uses, state_debt, movedWord, liveWord, moved, live]
+
+private theorem permits_cons (linear : Bool) (s : Option Bool) (moving : Bool)
+    (suffix : List Bool) :
+    permits linear s (moving :: suffix) ↔
+      s = some false ∧ permits linear (some moving) suffix := by
+  rcases s with _ | (_ | _)
+  · simp [permits]
+  · simp only [true_and]
+    cases moving <;> rfl
+  · simp [permits, bitWord, uses_moved]
+
+private theorem access_suffix (linear : Bool) (s : Option Bool) (moving : Bool)
+    (suffix : List Bool) :
+    permits linear (accessStep s moving) suffix ↔ permits linear s (moving :: suffix) := by
+  have step : accessStep s moving = if s = some false then some moving else none := by
+    rcases s with _ | (_ | _) <;> cases moving <;> decide
+  rw [step, permits_cons]
+  split <;> simp_all [permits]
+
+private theorem merge_suffix (linear : Bool) (l r : Option Bool) (suffix : List Bool) :
+    permits linear (mergeStep linear l r) suffix ↔
+      permits linear l suffix ∧ permits linear r suffix := by
+  cases suffix with
+  | nil =>
+    simp only [end_ok]
+    rcases l with _ | (_ | _) <;> rcases r with _ | (_ | _) <;> cases linear <;> decide
+  | cons moving rest =>
+    have live : mergeStep linear l r = some false ↔ l = some false ∧ r = some false := by
+      rcases l with _ | (_ | _) <;> rcases r with _ | (_ | _) <;> cases linear <;> decide
+    simp only [permits_cons, live]
+    grind
+
+/-- The same suffix must be safe on every path. Quantifying over suffixes
+makes this property compositional for sequences. -/
+private theorem scan_suffix (linear : Bool) (p : UseFlow) (s : Option Bool)
+    (suffix : List Bool) :
+    permits linear (scanUses linear p s) suffix ↔
+      ∀ xs, follows p xs → permits linear s (xs ++ suffix) := by
+  induction p generalizing s suffix with
+  | skip => simp [follows, scanUses]
+  | access moving => simp [follows, scanUses, access_suffix]
+  | branch l r ihl ihr =>
+    rw [scanUses, merge_suffix, ihl, ihr]
+    simp only [follows]
+    grind
+  | seq l r ihl ihr =>
+    rw [scanUses, ihr]
+    simp only [ihl, follows]
+    constructor
+    · rintro ok _ ⟨a, b, ha, hb, rfl⟩
+      simpa using ok b hb a ha
+    · intro ok b hb a ha
+      simpa using ok (a ++ b) ⟨a, b, ha, hb, rfl⟩
+
+/-- Acceptance is equivalent to any number of loans followed by a single
+final move on every path. Only an affine binding permits a path consisting
+entirely of loans, including the empty path. -/
+theorem branch_uses_exact (linear : Bool) (p : UseFlow) :
+    closes linear (scanUses linear p (some false)) ↔
+      ∀ xs, follows p xs →
+        (∃ n, xs = List.replicate n false ++ [true]) ∨
+        (linear = false ∧ ∀ x ∈ xs, x = false) := by
+  rw [← end_ok, scan_suffix]
+  have distinct : movedWord ≠ liveWord := by decide
+  simp [permits, bitWord, uses_exact, distinct, Ne.symm distinct]
+
+/-! A fixed collection of tracked linear fields or elements. Each element
+has a distinct resource ID. Interleaved accesses may be in any order.
+The access trace, resolved IDs and disjointness test for indexed moves
+are inputs. The reuse and debt decisions use the extracted functions.
+-/
+open Vesper.LinearExhaustionBridge
+open Vesper.Metatheory.Polymorphism (Act)
+
+def registered (ids : List Nat) : FrameAction → Prop
+  | .borrow i | .consume i | .fieldMove _ i | .containerConsume i _ => i ∈ ids
+  | .latentEffect _ | .abort | .returnVal => True
+  | .mint _ | .containerMint _ => False
+
+def elementWord (debt : List Nat) (i : Nat) : UInt64 :=
+  if i ∈ debt then liveWord else movedWord
+
+def useElement (i : Nat) (word : UInt64) (j : Nat) (moving : Bool) : Option UInt64 :=
+  if i = j then
+    let (next, reused) := use_whole word moving
+    if reused then none else some next
+  else some word
+
+def elementStep (i : Nat) (word : UInt64) : FrameAction → Option UInt64
+  | .borrow j => useElement i word j false
+  | .consume j | .fieldMove _ j => useElement i word j true
+  | .containerConsume j disjoint => if disjoint then useElement i word j true else none
+  | .latentEffect false => some word
+  | .latentEffect true | .abort | .returnVal =>
+    if state_debt word true then none else some word
+  | .mint _ | .containerMint _ => none
+
+def elementScan (i : Nat) (word : UInt64) : List FrameAction → Bool
+  | [] => !state_debt word true
+  | a :: tail => (elementStep i word a).any fun next => elementScan i next tail
+
+def scanAll (ids debt : List Nat) (trace : List FrameAction) : Prop :=
+  ∀ i ∈ ids, elementScan i (elementWord debt i) trace = true
+
+private theorem use_element_step (i j : Nat) {debt : List Nat} (unique : debt.Nodup)
+    (moving : Bool) :
+    useElement i (elementWord debt i) j moving =
+      if i = j ∧ j ∉ debt then none
+      else some (elementWord (if moving then debt.erase j else debt) i) := by
+  by_cases same : i = j
+  · subst i
+    by_cases mem : j ∈ debt <;> cases moving <;>
+      simp [useElement, elementWord, unique.not_mem_erase, mem, whole_exact, liveWord,
+        movedWord, moved, live, unknown]
+  · cases moving <;> simp [useElement, elementWord, same]
+
+private theorem scan_use {ids debt : List Nat} {j : Nat} (member : j ∈ ids)
+    (unique : debt.Nodup) (moving : Bool) (tail : List FrameAction) :
+    (∀ i ∈ ids, (useElement i (elementWord debt i) j moving).any
+      (fun next => elementScan i next tail) = true) ↔
+      j ∈ debt ∧ scanAll ids (if moving then debt.erase j else debt) tail := by
+  simp only [use_element_step _ _ unique]
+  by_cases owed : j ∈ debt
+  · simp [owed, scanAll]
+  · exact iff_of_false (fun ok => by simpa [owed] using ok j member)
+      (fun ok => owed ok.1)
+
+private theorem element_debt (debt : List Nat) (i : Nat) :
+    state_debt (elementWord debt i) true = true ↔ i ∈ debt := by
+  by_cases mem : i ∈ debt <;> simp [elementWord, mem, state_debt, liveWord, movedWord,
+    live, moved]
+
+private theorem scan_boundary {ids debt : List Nat} (included : debt ⊆ ids)
+    (tail : List FrameAction) :
+    (∀ i ∈ ids, (if state_debt (elementWord debt i) true then none
+      else some (elementWord debt i)).any (fun next => elementScan i next tail) = true) ↔
+    debt = [] ∧ scanAll ids debt tail := by
+  cases debt with
+  | nil => simp [element_debt, scanAll]
+  | cons j rest =>
+    exact iff_of_false (fun ok => by
+      have hit := ok j (included (by simp))
+      rw [ite_eq_left ((element_debt _ _).mpr (by simp))] at hit
+      contradiction) (by simp)
+
+/-- The extracted ownership decisions, applied to every element at each
+access and possible exit, agree with the frame model in both directions. -/
+theorem element_scan_exact {ids debt : List Nat} (included : debt ⊆ ids)
+    (unique : debt.Nodup) (trace : List FrameAction)
+    (known : ∀ a ∈ trace, registered ids a) :
+    scanAll ids debt trace ↔ liveDebt debt trace = some [] := by
+  induction trace generalizing debt with
+  | nil =>
+    cases debt with
+    | nil => simp [scanAll, elementScan, liveDebt, Bool.eq_false_iff, element_debt]
+    | cons j rest =>
+      exact iff_of_false (fun ok => by
+        have hit := ok j (included (by simp))
+        simp [elementScan, (element_debt _ j).mpr (by simp : j ∈ j :: rest)] at hit)
+        (by simp [liveDebt])
+  | cons a tail ih =>
+    have reg := known a (by simp)
+    have more := fun b (mem : b ∈ tail) => known b (List.mem_cons_of_mem a mem)
+    have next := ih included unique more
+    have paid (j : Nat) := ih (List.Subset.trans (List.erase_subset (a := j)) included)
+      (unique.erase j) more
+    cases a with
+    | mint | containerMint => contradiction
+    | consume j | fieldMove _ j =>
+      simp only [scanAll, elementScan, elementStep, liveDebt]
+      rw [scan_use reg unique true]
+      by_cases owed : j ∈ debt <;> simp [owed, paid]
+    | borrow j =>
+      simp only [scanAll, elementScan, elementStep, liveDebt]
+      rw [scan_use reg unique false]
+      by_cases owed : j ∈ debt <;> simp [owed, next]
+    | containerConsume j disjoint =>
+      cases disjoint with
+      | false =>
+        exact iff_of_false (fun ok => by simpa [elementScan, elementStep] using ok j reg)
+          (by simp [liveDebt])
+      | true =>
+        simp only [scanAll, elementScan, elementStep, liveDebt, ↓reduceIte]
+        rw [scan_use reg unique true]
+        by_cases owed : j ∈ debt <;> simp [owed, paid]
+    | latentEffect mayAbort =>
+      cases mayAbort with
+      | false => simpa [scanAll, elementScan, elementStep, liveDebt] using next
+      | true =>
+        simp only [scanAll, elementScan, elementStep, liveDebt]
+        rw [scan_boundary included tail, next]
+        cases debt <;> simp
+    | abort | returnVal =>
+      simp only [scanAll, elementScan, elementStep, liveDebt]
+      rw [scan_boundary included tail, next]
+      cases debt <;> simp
+
+theorem elements_exhausted {ids : List Nat} (distinct : ids.Nodup)
+    (trace : List FrameAction) (known : ∀ a ∈ trace, registered ids a)
+    (accepted : ∀ i ∈ ids, elementScan i liveWord trace = true) :
+    FrameChecked (.containerMint ids :: trace) ∧
+    (∀ i ∈ ids, (frameToActs trace).count (.consume i) = 1) ∧
+    ∀ pre a post, trace = pre ++ a :: post →
+      (a = .latentEffect true ∨ a = .abort ∨ a = .returnVal) →
+      liveDebt ids pre = some [] := by
+  have ok : liveDebt ids trace = some [] := by
+    apply (element_scan_exact (List.Subset.refl ids) distinct trace known).mp
+    intro i mem
+    simpa [elementWord, mem] using accepted i mem
+  have checked : FrameChecked (.containerMint ids :: trace) := by
+    simp [FrameChecked, liveDebt, distinct, ok]
+  have noMint (i : Nat) : (frameToActs trace).count (.mint i) = 0 := by
+    clear accepted ok checked
+    induction trace with
+    | nil => rfl
+    | cons a tail ih =>
+      have reg := known a (by simp)
+      have rest := ih (fun b mem => known b (List.mem_cons_of_mem a mem))
+      cases a <;> first | contradiction | simp [frameToActs, rest]
+  refine ⟨checked, ?_, ?_⟩
+  · intro i mem
+    have count := liveDebt_balance ok i
+    simpa [noMint, List.nodup_iff_count_of_mem.mp distinct i mem] using count.symm
+  · rintro pre a post rfl exit
+    have empty := (boundary_empty (pre := .containerMint ids :: pre) exit checked).1
+    simpa [liveDebt, distinct] using empty
 
 end Vesper.LinearCorrespondence
 

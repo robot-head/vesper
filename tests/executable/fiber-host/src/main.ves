@@ -43,6 +43,7 @@ use @vesper/fiber-abi::{
     WORD_OP,
     WORD_PARKS,
     WORD_RESULT,
+    WORD_SAVED_SP,
     WORD_STACK_BASE,
     WORD_STACK_TOP,
     WORD_STATE,
@@ -59,8 +60,11 @@ use @vesper/fiber-abi::{
     entry_park,
     entry_resume_value,
     entry_set_result,
+    evidence_depth_of,
     evidence_free,
+    evidence_install_inline,
     evidence_new,
+    evidence_slot,
     fiber_abandoned,
     fiber_begin,
     fiber_cancel,
@@ -68,10 +72,13 @@ use @vesper/fiber-abi::{
     fiber_data_read,
     fiber_data_write,
     fiber_destroy,
+    fiber_evidence_slot,
     fiber_free_fixed_base,
     fiber_last_error,
     fiber_relocate_data,
     fiber_resume,
+    fiber_stack_extent,
+    fiber_stack_read,
     fiber_stack_self_pointers,
     fiber_word,
     fibers_close,
@@ -79,7 +86,7 @@ use @vesper/fiber-abi::{
     fibers_new,
 };
 use @vesper/fiber-stack::{guard_bytes, page_bytes};
-use self::sys::fiber_entry::{address_of, load, store};
+use self::sys::fiber_entry::{address_of, handler_address, load, store};
 
 /// The effect number of the handlers installed.
 const EFFECT: u32 = 7;
@@ -95,6 +102,7 @@ const BYTE_RADIX: u64 = 256;
 const READ_VALUE: u8 = 41;
 const ENTRY_VALUE: u64 = 1;
 /// A depth past every handler installed.
+@allow(adhoc_sentinel_protocol, reason = "a value the system or runtime call takes")
 const NO_HANDLER: u64 = 2;
 /// An argument that makes the entry park again when it is cancelled.
 const PARKS_AGAIN: u64 = 1000;
@@ -110,6 +118,71 @@ const ENDED_AT_ONCE: u64 = 6;
 
 // What the replay exits with.
 const EXIT_MISMATCH: u64 = 1;
+const EXIT_INLINE: u64 = 2;
+const INLINE_STATE: u64 = 34;
+const INLINE_ARG: u64 = 7;
+const INLINE_RESULT: u64 = 42;
+const OUTER: u64 = 0;
+const INNER: u64 = 1;
+
+fn inline_answer(state_ptr: u64, op: u32, arg: u64) -> u64 {
+    state_ptr +% widen_u64(op) +% arg
+}
+
+fn inline_entry(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
+    if entry_park(ctx, INNER, OP_READ, arg, 0) != RESUME_VALUE {
+        return EXIT_ABI_VIOLATION;
+    }
+    let value = entry_resume_value(ctx);
+    if entry_park(ctx, OUTER, OP_YIELD, value, 0) != RESUME_VALUE {
+        return EXIT_ABI_VIOLATION;
+    }
+    entry_set_result(ctx, value);
+    EXIT_COMPLETE
+}
+
+// Both slots have the same effect. Only the outer operation changes stacks.
+fn inline_handler(inout fibers: Fibers) -> bool eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
+    let vector = evidence(inout fibers, 2);
+    let callback = handler_address(inline_answer);
+    if evidence_install_inline(inout fibers, vector, INNER, callback, INLINE_STATE) != OK {
+        return false;
+    }
+    let Option::Some(inner) = evidence_slot(in fibers, vector, INNER) else {
+        return false;
+    };
+    let Option::Some(outer) = evidence_slot(in fibers, vector, OUTER) else {
+        return false;
+    };
+    let fiber = fiber_create(inout fibers, address_of(inline_entry), INLINE_ARG, vector, 0, 0, 0);
+    let mut ok = inner.effect_tag == EFFECT
+        && outer.effect_tag == EFFECT
+        && inner.identity != outer.identity
+        && inner.handler == callback
+        && outer.handler == 0
+        && evidence_depth_of(in fibers, vector, inner.identity) == INNER
+        && evidence_depth_of(in fibers, vector, outer.identity) == OUTER
+        && evidence_depth_of(in fibers, vector, 0) == NONE
+        && evidence_install_inline(inout fibers, vector, OUTER, callback, 0) == EINVAL;
+    ok = ok
+        && evidence_free(inout fibers, vector) == OK
+        && evidence_depth_of(in fibers, vector, outer.identity) == NONE;
+    let Option::Some(held) = fiber_evidence_slot(in fibers, fiber, INNER) else {
+        return false;
+    };
+    ok = ok
+        && held.identity == inner.identity
+        && held.state_ptr == INLINE_STATE
+        && fiber_begin(inout fibers, fiber) == KIND_PARKED
+        && fiber_word(in fibers, fiber, WORD_EVIDENCE_DEPTH) == OUTER
+        && fiber_word(in fibers, fiber, WORD_ARG0) == INLINE_RESULT
+        && fiber_resume(inout fibers, fiber, RESUME_VALUE, 0, INNER) == KIND_FAULT
+        && fiber_resume(inout fibers, fiber, RESUME_VALUE, 0, OUTER) == KIND_EXITED
+        && fiber_word(in fibers, fiber, WORD_RESULT) == INLINE_RESULT
+        && fiber_word(in fibers, fiber, WORD_PARKS) == 1;
+    let _ = fiber_destroy(inout fibers, fiber);
+    ok
+}
 
 /// Park and name the exit a failed park or an errno or cancellation takes, or
 /// `EXIT_COMPLETE` to go on.
@@ -147,7 +220,7 @@ fn entry(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
     if entry_data_read(ctx, READ_AT, inout read.as_slice_mut()) != OK {
         return EXIT_ABI_VIOLATION;
     }
-    let sum = le_value(in read) +% arg;
+    let sum = le_value(in read.as_slice()) +% arg;
     entry_set_result(ctx, sum);
     let mut result = bytes_of(WORD_BYTES);
     let _ = result.try_set(0, wrapping_u8(sum));
@@ -165,7 +238,7 @@ fn bytes_of(len: u64) -> ChunkSeq[u8] {
     bytes
 }
 
-fn le_value(in bytes: ChunkSeq[u8]) -> u64 {
+fn le_value(in bytes: Slice[u8]) -> u64 {
     let mut value = 0u64;
     let mut scale = 1u64;
     for i in 0..bytes.len() {
@@ -187,16 +260,59 @@ fn flag(holds: bool) -> u64 {
 }
 
 fn evidence(inout fibers: Fibers, handlers: u64) -> u64 eff [Ffi[FiberSys]] {
-    let mut effects = ChunkSeq::new[u32]();
-    for _ in 0..handlers {
-        effects.push(EFFECT);
+    let effects: [u32; 2] = [EFFECT, EFFECT];
+    if handlers == 1 {
+        return evidence_new(inout fibers, in effects[0..1]);
     }
-    evidence_new(inout fibers, in effects.as_slice())
+    evidence_new(inout fibers, in effects[0..2])
 }
 
 fn create(inout fibers: Fibers, arg: u64, vector: u64) -> u64
     eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
     fiber_create(inout fibers, address_of(entry), arg, vector, 0, FRAME_BYTES, 0)
+}
+
+fn no_saved_stack(in fibers: Fibers, fiber: u64) -> bool eff [Ffi[FiberSys]] {
+    let (saved, length) = fiber_stack_extent(in fibers, fiber);
+    let mut empty = bytes_of(0);
+    let status = fiber_stack_read(in fibers, fiber, inout empty.as_slice_mut());
+    saved == 0 && length == 0 && status == EINVAL
+}
+
+// The host holds the parked fiber throughout both reads.
+fn saved_stack(in fibers: Fibers, fiber: u64) -> bool eff [Ffi[FiberSys], Ffi[FiberEntry]] {
+    let base = fiber_word(in fibers, fiber, WORD_STACK_BASE);
+    let top = fiber_word(in fibers, fiber, WORD_STACK_TOP);
+    let saved = fiber_word(in fibers, fiber, WORD_SAVED_SP);
+    if saved < base || saved >= top || (top -% saved) % WORD_BYTES != 0 {
+        return false;
+    }
+    let len = top -% saved;
+    let (start, length) = fiber_stack_extent(in fibers, fiber);
+    if start != saved || length != len {
+        return false;
+    }
+    let mut bytes = bytes_of(len -% 1);
+    if fiber_stack_read(in fibers, fiber, inout bytes.as_slice_mut()) != EINVAL {
+        return false;
+    }
+    bytes.push(0);
+    if fiber_stack_read(in fibers, fiber, inout bytes.as_slice_mut()) != OK {
+        return false;
+    }
+    for index in 0..(len / WORD_BYTES) {
+        let at = index *% WORD_BYTES;
+        let mut word = 0u64;
+        let _ = load(inout word, saved +% at, WORD_BYTES);
+        for byte in 0..WORD_BYTES {
+            if widen_u64(bytes.try_get(at +% byte).unwrap_or(0)) != word % BYTE_RADIX {
+                return false;
+            }
+            word = word / BYTE_RADIX;
+        }
+    }
+    bytes.push(0);
+    fiber_stack_read(in fibers, fiber, inout bytes.as_slice_mut()) == EINVAL
 }
 
 fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
@@ -215,7 +331,9 @@ fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
     let base = fiber_word(in fibers, fiber, WORD_STACK_BASE);
     let top = fiber_word(in fibers, fiber, WORD_STACK_TOP);
     line(inout report, in "stack-bytes", top -% base);
+    line(inout report, in "no-stack-before-park", flag(no_saved_stack(in fibers, fiber)));
     line(inout report, in "begin-parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
+    line(inout report, in "saved-stack", flag(saved_stack(in fibers, fiber)));
     line(inout report, in "first-op", fiber_word(in fibers, fiber, WORD_OP));
     line(inout report, in "first-depth", fiber_word(in fibers, fiber, WORD_EVIDENCE_DEPTH));
     let generation = fiber_word(in fibers, fiber, WORD_GENERATION);
@@ -264,6 +382,7 @@ fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
         in "complete",
         flag(fiber_word(in fibers, fiber, WORD_EXIT_STATUS) == EXIT_COMPLETE),
     );
+    line(inout report, in "no-stack-after-exit", flag(no_saved_stack(in fibers, fiber)));
     line(inout report, in "result", fiber_word(in fibers, fiber, WORD_RESULT));
     line(inout report, in "parks", fiber_word(in fibers, fiber, WORD_PARKS));
     line(inout report, in "same-id", flag(fiber_word(in fibers, fiber, WORD_FIBER_ID) == id));
@@ -271,7 +390,7 @@ fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
     let mut read = bytes_of(WORD_BYTES);
     let status = fiber_data_read(in fibers, fiber, 0, inout read.as_slice_mut());
     line(inout report, in "read-status", status);
-    line(inout report, in "read-back", le_value(in read));
+    line(inout report, in "read-back", le_value(in read.as_slice()));
     line(
         inout report,
         in "read-outside",
@@ -427,7 +546,7 @@ fn parked_on_read(inout fibers: Fibers, vector: u64) -> u64
 }
 
 // Whether every pair names a word of the parked stack that points into it.
-fn pointers_stay_inside(in fibers: Fibers, fiber: u64, in found: ChunkSeq[u64]) -> bool
+fn pointers_stay_inside(in fibers: Fibers, fiber: u64, in found: Slice[u64]) -> bool
     eff [Ffi[FiberSys]] {
     let base = fiber_word(in fibers, fiber, WORD_STACK_BASE);
     let top = fiber_word(in fibers, fiber, WORD_STACK_TOP);
@@ -440,20 +559,22 @@ fn pointers_stay_inside(in fibers: Fibers, fiber: u64, in found: ChunkSeq[u64]) 
     inside
 }
 
+fn stack_pointers(in fibers: Fibers, fiber: u64) -> (bool, ChunkSeq[u64]) eff [Ffi[FiberSys]] {
+    let mut found = ChunkSeq::new[u64]();
+    let ok = fiber_stack_self_pointers(in fibers, fiber, inout found) == OK;
+    (ok, found)
+}
+
 fn relocation(inout fibers: Fibers, inout report: ChunkSeq[u8])
     eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
     let vector = evidence(inout fibers, 1);
     let fiber = parked_on_read(inout fibers, vector);
-    let mut found = ChunkSeq::new[u64]();
-    line(
-        inout report,
-        in "self-pointers",
-        flag(fiber_stack_self_pointers(in fibers, fiber, inout found) == OK),
-    );
+    let (ok, found) = stack_pointers(in fibers, fiber);
+    line(inout report, in "self-pointers", flag(ok));
     line(
         inout report,
         in "pointers-inside",
-        flag(pointers_stay_inside(in fibers, fiber, in found)),
+        flag(pointers_stay_inside(in fibers, fiber, in found.as_slice())),
     );
     let before = fiber_word(in fibers, fiber, WORD_DATA_BASE);
     line(inout report, in "relocated", flag(fiber_relocate_data(inout fibers, fiber) == OK));
@@ -464,7 +585,7 @@ fn relocation(inout fibers: Fibers, inout report: ChunkSeq[u8])
     line(inout report, in "old-poisoned", flag(old == POISON_WORD));
     let mut kept = bytes_of(READ_LEN);
     let _ = fiber_data_read(in fibers, fiber, READ_AT, inout kept.as_slice_mut());
-    line(inout report, in "kept", le_value(in kept));
+    line(inout report, in "kept", le_value(in kept.as_slice()));
     line(inout report, in "relocated-again", flag(fiber_relocate_data(inout fibers, fiber) == OK));
     line(
         inout report,
@@ -484,11 +605,8 @@ fn relocation(inout fibers: Fibers, inout report: ChunkSeq[u8])
         flag(fiber_relocate_data(inout fibers, fiber) == EINVAL),
     );
     reason(inout report, in "relocate-reason", in fibers);
-    line(
-        inout report,
-        in "pointers-exited",
-        flag(fiber_stack_self_pointers(in fibers, fiber, inout found) == EINVAL),
-    );
+    let (stale, _) = stack_pointers(in fibers, fiber);
+    line(inout report, in "pointers-exited", flag(!stale));
     let _ = fiber_destroy(inout fibers, fiber);
     // A fiber dropped while its old frame is still held frees both.
     let dropped = parked_on_read(inout fibers, vector);
@@ -500,6 +618,16 @@ fn relocation(inout fibers: Fibers, inout report: ChunkSeq[u8])
 fn answer(inout table: Continuations, inout fibers: Fibers, token: Continuation, depth: u64) -> u64
     eff [Ffi[FiberSys], Ffi[Switch]] {
     continuation_resume(inout table, inout fibers, token, RESUME_VALUE, 0, depth).status
+}
+
+fn cancelled(
+    inout table: Continuations,
+    inout fibers: Fibers,
+) -> (ChunkSeq[u64], ChunkSeq[Continuation]) eff [Ffi[FiberSys], Ffi[Switch]] {
+    let mut exited = ChunkSeq::new[u64]();
+    let mut reparked = ChunkSeq::new[Continuation]();
+    continuation_cancel_all(inout table, inout fibers, inout exited, inout reparked);
+    (exited, reparked)
 }
 
 fn continuations(inout fibers: Fibers, inout report: ChunkSeq[u8])
@@ -548,9 +676,9 @@ fn continuations(inout fibers: Fibers, inout report: ChunkSeq[u8])
     let stubborn = create(inout fibers, PARKS_AGAIN, vector);
     let _ = fiber_begin(inout fibers, stubborn);
     let stubborn_token = continuation_insert(inout table, in fibers, stubborn);
-    let mut exited = ChunkSeq::new[u64]();
-    let mut reparked = ChunkSeq::new[Continuation]();
-    continuation_cancel_all(inout table, inout fibers, inout exited, inout reparked);
+    let (first_exited, first_reparked) = cancelled(inout table, inout fibers);
+    let mut exited = first_exited;
+    let mut reparked = first_reparked;
     line(
         inout report,
         in "cancel-exits",
@@ -621,12 +749,12 @@ fn stack_reuse(inout report: ChunkSeq[u8]) eff [Ffi[FiberSys], Ffi[FiberEntry], 
     line(inout report, in "stacks-kept-after-exit", fibers_idle_stacks(in fibers));
     let _ = fiber_destroy(inout fibers, ran);
 
-    let mut live = ChunkSeq::new[u64]();
-    for _ in 0..ENDED_AT_ONCE {
-        live.push(create(inout fibers, ENTRY_VALUE, vector));
+    let mut live: [u64; ENDED_AT_ONCE] = [0; 6];
+    for i in 0..ENDED_AT_ONCE {
+        live[i] = create(inout fibers, ENTRY_VALUE, vector);
     }
-    for i in 0..live.len() {
-        let _ = fiber_destroy(inout fibers, live.try_get(i).unwrap_or(0));
+    for i in 0..ENDED_AT_ONCE {
+        let _ = fiber_destroy(inout fibers, live[i]);
     }
     line(
         inout report,
@@ -692,6 +820,9 @@ pub fn main() -> u64 eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
     bad_arguments(inout fibers, inout report);
     relocation(inout fibers, inout report);
     continuations(inout fibers, inout report);
+    if !inline_handler(inout fibers) {
+        return EXIT_INLINE;
+    }
     fibers_close(inout fibers);
     stack_reuse(inout report);
     let expected = include_str("data/host.golden");

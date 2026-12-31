@@ -1,15 +1,7 @@
-// A PNG writer: 8-bit RGBA, Sub filtering, and a zlib stream of
-// one fixed-Huffman deflate block over LZ77 matches found in a sliding hash table.
-use self::rgba::{
-    ALPHA_LANE,
-    BLUE_LANE,
-    BYTES_PER_PIXEL,
-    CHANNELS,
-    GREEN_LANE,
-    PIXEL_BITS,
-    join_channels,
-    split_channels,
-};
+// RGBA8 PNG with a zlib stream of independent, byte-aligned DEFLATE blocks.
+// Each worker encodes one band of rows. Joining the bands in order gives
+// the same bytes for serial and parallel callers.
+use self::rgba::{BYTES_PER_PIXEL, PIXEL_BITS};
 
 const PNG_SIGNATURE_0: u8 = 137;
 const PNG_SIGNATURE_1: u8 = 80;
@@ -21,16 +13,11 @@ const PNG_SIGNATURE_6: u8 = 26;
 const PNG_SIGNATURE_7: u8 = 10;
 const BIT_DEPTH: u8 = 8;
 const COLOR_TYPE_RGBA: u8 = 6;
-const FILTER_SUB: u8 = 1;
-// Subtract RGBA in four separate 16-bit lanes. A high bit in each
-// prevents a borrow into its neighbour, then retain the low byte.
-const SUB_BIASES: u64 = 0x0100010001000100;
-const SUB_BLUE_WEIGHT: u64 = 2;
-const SUB_ALPHA_WEIGHT: u64 = 3;
-const MATCH_WORD: u64 = 8;
-const BYTE_INDEX_SHIFT: u32 = 3;
+const BLUE_WEIGHT: u64 = 2;
+const ALPHA_WEIGHT: u64 = 3;
+const HALF_PIXEL: u64 = BYTES_PER_PIXEL / 2;
 const CRC_POLY: u64 = 3988292384;
-const CRC_ALL: u64 = 4294967295;
+const U32_MASK: u64 = 4294967295;
 const U32_BYTES: u64 = 4;
 const CRC_TAIL_ONE: u64 = BYTE_VALUES;
 const CRC_TAIL_TWO: u64 = CRC_TAIL_ONE +% BYTE_VALUES;
@@ -40,28 +27,30 @@ const ADLER_MOD: u64 = 65521;
 // zlib: deflate with a 32 KiB window, no dictionary, fastest level.
 const ZLIB_CMF: u8 = 120;
 const ZLIB_FLG: u8 = 1;
-// Deflate: one final block with the fixed Huffman code.
-const BLOCK_FINAL_FIXED: u64 = 3;
+// Use a single dynamic block with a code tuned to runs of RGBA8 pixels.
+// Repeat distance four, single pixels, short runs, and very long copies
+// get the shortest codes. All bytes remain representable, including
+// alpha on transparent cards. See RFC 1951, sections 3.2.2 and 3.2.7.
+const BLOCK_DYNAMIC: u64 = 4;
+const BLOCK_STORED: u64 = 0;
+const BLOCK_HEADER_BITS: u64 = 3;
 const WINDOW: u64 = 32768;
-// Leave room for a full new row even when a maximum-length match straddles
-// the previous batch. The history and lookahead survive each slide.
-const FILTER_BATCH: u64 = 131072;
-// Accept consecutive equal RGBA pixels in bulk on a flat background.
-const FLAT_BYTES: u64 = 256;
 const MIN_MATCH: u64 = 3;
 const MAX_MATCH: u64 = 258;
-const HASH_SIZE: u64 = 32768;
-const HASH_MASK: u64 = 32767;
-const NO_POSITION: u64 = 18446744073709551615;
+const HASH_SIZE: u64 = 4096;
+// Multiplicative hash. Keep the upper 12 bits for 4096 slots.
+const HASH_FACTOR: u64 = 11400714819323198485;
+const HASH_SHIFT: u32 = 52;
 const END_OF_BLOCK: u64 = 256;
 const FIRST_LENGTH_SYMBOL: u64 = 257;
 const LENGTH_CODES: u64 = 29;
+const DISTANCE_CODES: u64 = 30;
+const SYMBOLS: u64 = FIRST_LENGTH_SYMBOL +% LENGTH_CODES;
 const WORD_BITS: u64 = 64;
 const OUTPUT_BLOCK: u64 = 4096;
 const U32_BITS: u64 = 32;
 const LENGTH_SLOT_BITS: u32 = 2;
 const DISTANCE_SLOT_BITS: u32 = 1;
-const DISTANCE_CODE_BITS: u64 = 5;
 const BITS_IN_BYTE: u64 = 8;
 const BYTE_VALUES: u64 = 256;
 
@@ -69,28 +58,14 @@ const BYTE_VALUES: u64 = 256;
 const SHIFT_BYTE_1: u32 = 8;
 const SHIFT_BYTE_2: u32 = 16;
 const SHIFT_BYTE_3: u32 = 24;
-const BLOCK_HEADER_BITS: u64 = 3;
-// The multipliers of the three-byte hash.
-const THIRD_HASH_BYTE: u64 = 2;
-const HASH_MUL_FIRST: u64 = 1025;
-const HASH_MUL_SECOND: u64 = 33;
 const ADLER_HIGH_SHIFT: u32 = 16;
-const LITERAL_LOW_END: u64 = 143;
-const LITERAL_HIGH_END: u64 = 255;
-const SYMBOL_SEVEN_BIT_END: u64 = 279;
-const FIXED_BASE_LOW: u64 = 48;
-const FIXED_BASE_HIGH: u64 = 400;
-const FIXED_BASE_EIGHT_TOP: u64 = 192;
-const FIXED_HIGH_FIRST: u64 = 144;
-const FIXED_TOP_FIRST: u64 = 280;
-const SEVEN_BITS: u64 = 7;
-const EIGHT_BITS: u64 = 8;
-const NINE_BITS: u64 = 9;
 
-// One allocation holds the nine-bit reversal table, a code for each
-// literal, a prefix for each possible length, then the mutable hash heads.
-const LITERAL_CODES: u64 = 512;
-const MATCH_CODES: u64 = LITERAL_CODES +% BYTE_VALUES;
+// One allocation for length/literal symbols, distance symbols, match
+// prefixes, then the position and length of each recent colour run.
+const LITERAL_CODES: u64 = 0;
+const UNFILTERED: u64 = 0;
+const DISTANCE_BASE: u64 = SYMBOLS;
+const MATCH_CODES: u64 = DISTANCE_BASE +% DISTANCE_CODES;
 const HASH_HEADS: u64 = MATCH_CODES +% (MAX_MATCH -% MIN_MATCH +% 1);
 
 fn byte_of(v: u64) -> u8 {
@@ -139,7 +114,7 @@ fn code_at(in table: Slice[u64], index: u64) -> u64 {
 }
 
 fn crc32(in table: Slice[u64], in a: Slice[u8], in b: Slice[u8]) -> u64 {
-    let mut c = CRC_ALL;
+    let mut c = U32_MASK;
     let mut i: u64 = 0;
     while i < a.len() {
         let v = widen_u64(a.try_get(i).unwrap_or(0));
@@ -167,7 +142,7 @@ fn crc32(in table: Slice[u64], in a: Slice[u8], in b: Slice[u8]) -> u64 {
         c = code_at(in table, (c ^ v) & BYTE_MASK) ^ wrapping_shr_u64(c, SHIFT_BYTE_1);
         i = i +% 1;
     }
-    c ^ CRC_ALL
+    c ^ U32_MASK
 }
 
 // Appends the chunk `kind` with `body` (length, type, data, crc).
@@ -184,14 +159,6 @@ fn push_chunk(
 }
 
 // ------------------------------------------------------------- deflate
-
-// Sub filtering produces a zero byte for each unchanged channel.
-// After the first such byte, a flat span has a known distance-one
-// match. These offsets refer to the current sliding window only.
-copy struct ZeroRun {
-    start: u64,
-    end: u64,
-}
 
 struct Bits {
     table: ChunkSeq[u64],
@@ -218,49 +185,130 @@ fn put_bits(inout w.{buffer, bytes, count, written}: Bits, value: u64, n: u64) {
     }
 }
 
-// All fixed symbols are at most nine bits. Precompute the reversal
-// once so emitting a literal or distance needs just one lookup.
+// The five most useful length symbols take 24/32 of the code space.
+// 23 seven-bit and two eight-bit codes occupy another 6/32. The last
+// 2/32 cover all 256 twelve-bit literal codes.
+const MAX_CODE_BITS: u64 = 12;
+const SINGLE_PIXEL: u64 = 258;
+const TWO_PIXELS: u64 = 262;
+const THREE_PIXELS: u64 = 265;
+const FOUR_PIXELS: u64 = 267;
+const LONG_RUN: u64 = SYMBOLS -% 1;
+const NEAREST_PIXEL: u64 = 3;
+const NEAR_PAIR: u64 = 5;
+const NEAR_TRIPLE: u64 = 6;
+const NEAR_QUAD: u64 = 7;
+const MIDDLE_DISTANCE: u64 = 13;
+const TERMINATOR_BITS: u64 = 8;
+const PIXEL_CODE_BITS: u64 = 1;
+const LONG_RUN_BITS: u64 = 3;
+const PAIR_CODE_BITS: u64 = 4;
+const SHORT_RUN_BITS: u64 = 5;
+const OTHER_RUN_BITS: u64 = 7;
+const NEAREST_BITS: u64 = 2;
+const PAIR_DISTANCE_BITS: u64 = 3;
+const NEAR_DISTANCE_BITS: u64 = 4;
+const MIDDLE_DISTANCE_BITS: u64 = 5;
+const FAR_DISTANCE_BITS: u64 = 6;
+
+fn code_width(symbol: u64) -> u64 {
+    if symbol < END_OF_BLOCK {
+        MAX_CODE_BITS
+    } else if symbol <= FIRST_LENGTH_SYMBOL {
+        TERMINATOR_BITS
+    } else if symbol == SINGLE_PIXEL {
+        PIXEL_CODE_BITS
+    } else if symbol == LONG_RUN {
+        LONG_RUN_BITS
+    } else if symbol == TWO_PIXELS {
+        PAIR_CODE_BITS
+    } else if symbol == THREE_PIXELS || symbol == FOUR_PIXELS {
+        SHORT_RUN_BITS
+    } else if symbol < SYMBOLS {
+        OTHER_RUN_BITS
+    } else {
+        // The distance tree has one two-bit code, one three-bit,
+        // two four-bit, six five-bit and twenty six-bit codes.
+        let d = symbol -% DISTANCE_BASE;
+        if d == NEAREST_PIXEL {
+            NEAREST_BITS
+        } else if d == NEAR_PAIR {
+            PAIR_DISTANCE_BITS
+        } else if d == NEAR_TRIPLE || d == NEAR_QUAD {
+            NEAR_DISTANCE_BITS
+        } else if d > NEAR_QUAD && d <= MIDDLE_DISTANCE {
+            MIDDLE_DISTANCE_BITS
+        } else {
+            FAR_DISTANCE_BITS
+        }
+    }
+}
+
+fn reverse(value: u64, width: u64) -> u64 {
+    let mut v = value;
+    let mut rev: u64 = 0;
+    for i in 0..width {
+        rev = (rev << 1) | (v & 1);
+        v = v >> 1;
+    }
+    rev
+}
+
+// Canonical codes in symbol order. The low byte is the bit count.
+fn assign(inout table: ChunkSeq[u64], start: u64, end: u64) {
+    let mut next: u64 = 0;
+    for width in 1..(MAX_CODE_BITS +% 1) {
+        next = next << 1;
+        for symbol in start..end {
+            if code_width(symbol) == width {
+                let bits = reverse(next, width);
+                table.try_set(symbol, wrapping_shl_u64(bits, SHIFT_BYTE_1) | width);
+                next = next +% 1;
+            }
+        }
+    }
+}
+
 fn code_table() -> ChunkSeq[u64] {
     let mut table = ChunkSeq::new[u64]();
-    table.push(0);
-    let top = wrapping_shl_u64(1, wrapping_u32(NINE_BITS -% 1));
-    for i in 1..LITERAL_CODES {
-        let half = code_at(in table.as_slice(), wrapping_shr_u64(i, 1));
-        table.push(wrapping_shr_u64(half, 1) | ((i & 1) *% top));
-    }
-    // The low byte is the bit count. Store the bits to be written
-    // above it, including the extra bits for a match length.
-    for i in 0..BYTE_VALUES {
-        let (value, bits) = fixed_code(in table.as_slice(), i);
-        table.push(wrapping_shl_u64(value, SHIFT_BYTE_1) | bits);
-    }
+    table.resize(MATCH_CODES, 0);
+    assign(inout table, LITERAL_CODES, DISTANCE_BASE);
+    assign(inout table, DISTANCE_BASE, MATCH_CODES);
     for i in MIN_MATCH..(MAX_MATCH +% 1) {
         let prefix = packed_prefix(in table.as_slice(), i);
         table.push(prefix);
     }
-    table.resize(HASH_HEADS +% HASH_SIZE, NO_POSITION);
+    table.resize(HASH_HEADS +% HASH_SIZE +% HASH_SIZE, 0);
     table
 }
 
-// Reversed fixed Huffman word and its bit length. The four code
-// ranges in RFC 1951 cover literals, the block terminator and lengths.
-fn fixed_code(in table: Slice[u64], symbol: u64) -> (u64, u64) {
-    let (value, bits) = if symbol <= LITERAL_LOW_END {
-        (FIXED_BASE_LOW +% symbol, EIGHT_BITS)
-    } else if symbol <= LITERAL_HIGH_END {
-        (FIXED_BASE_HIGH +% (symbol -% FIXED_HIGH_FIRST), NINE_BITS)
-    } else if symbol <= SYMBOL_SEVEN_BIT_END {
-        (symbol -% END_OF_BLOCK, SEVEN_BITS)
-    } else {
-        (FIXED_BASE_EIGHT_TOP +% (symbol -% FIXED_TOP_FIRST), EIGHT_BITS)
-    };
-    let code = code_at(in table, value);
-    (wrapping_shr_u64(code, wrapping_u32(NINE_BITS -% bits)), bits)
+fn put_symbol(inout w.{buffer, bytes, count, written, table}: Bits, symbol: u64) {
+    let code = code_at(in w.table.as_slice(), symbol);
+    put_bits(inout w, wrapping_shr_u64(code, SHIFT_BYTE_1), code & BYTE_MASK);
 }
 
-fn put_symbol(inout w.{buffer, bytes, count, written, table}: Bits, symbol: u64) {
-    let (value, bits) = fixed_code(in w.table.as_slice(), symbol);
-    put_bits(inout w, value, bits);
+const TREE_COUNT_BITS: u64 = 5;
+const WIDTH_COUNT_BITS: u64 = 4;
+const WIDTH_FIELD_BITS: u64 = 3;
+const WIDTH_BITS: u64 = 4;
+const WIDTH_ALPHABET: u64 = 19;
+const WIDTH_MINIMUM: u64 = 4;
+const WIDTH_REPEATS: u64 = 3;
+
+fn header(inout w.{buffer, bytes, count, written, table}: Bits) {
+    put_bits(inout w, BLOCK_DYNAMIC, BLOCK_HEADER_BITS);
+    put_bits(inout w, SYMBOLS -% FIRST_LENGTH_SYMBOL, TREE_COUNT_BITS);
+    put_bits(inout w, DISTANCE_CODES -% 1, TREE_COUNT_BITS);
+    put_bits(inout w, WIDTH_ALPHABET -% WIDTH_MINIMUM, WIDTH_COUNT_BITS);
+    // Skip repeat codes 16, 17 and 18. Encode every width 0..15 directly.
+    put_bits(inout w, 0, WIDTH_REPEATS *% WIDTH_FIELD_BITS);
+    for i in WIDTH_REPEATS..WIDTH_ALPHABET {
+        put_bits(inout w, WIDTH_BITS, WIDTH_FIELD_BITS);
+    }
+    for i in 0..MATCH_CODES {
+        let width = code_at(in w.table.as_slice(), i) & BYTE_MASK;
+        put_bits(inout w, reverse(width, WIDTH_BITS), WIDTH_BITS);
+    }
 }
 
 // RFC 1951 assigns four lengths or two distances to each extra-bit
@@ -280,9 +328,6 @@ fn extra_value(index: u64, extra: u64) -> u64 {
     index & (wrapping_shl_u64(1, wrapping_u32(extra)) -% 1)
 }
 
-// Write each match with one bit-buffer update. The fixed length
-// code uses seven or eight bits with up to five extra bits. The
-// distance uses five bits with up to thirteen extra bits.
 fn packed_prefix(in table: Slice[u64], length: u64) -> u64 {
     let len = length -% MIN_MATCH;
     // Length 258 has a dedicated symbol with no extra bits.
@@ -296,7 +341,9 @@ fn packed_prefix(in table: Slice[u64], length: u64) -> u64 {
     } else {
         slot(len, lbits, LENGTH_SLOT_BITS)
     };
-    let (symbol, width) = fixed_code(in table, FIRST_LENGTH_SYMBOL +% lcode);
+    let code = code_at(in table, FIRST_LENGTH_SYMBOL +% lcode);
+    let symbol = wrapping_shr_u64(code, SHIFT_BYTE_1);
+    let width = code & BYTE_MASK;
     let prefix = symbol | wrapping_shl_u64(extra_value(len, lbits), wrapping_u32(width));
     wrapping_shl_u64(prefix, SHIFT_BYTE_1) | (width +% lbits)
 }
@@ -308,323 +355,418 @@ fn put_match(inout w.{buffer, bytes, count, written, table}: Bits, length: u64, 
     let dist = distance -% 1;
     let dbits = extra_width(dist, DISTANCE_SLOT_BITS);
     let dcode = slot(dist, dbits, DISTANCE_SLOT_BITS);
-    let reversed = code_at(in w.table.as_slice(), dcode);
-    let suffix = wrapping_shr_u64(reversed, wrapping_u32(NINE_BITS -% DISTANCE_CODE_BITS))
-        | wrapping_shl_u64(extra_value(dist, dbits), wrapping_u32(DISTANCE_CODE_BITS));
+    let reversed = code_at(in w.table.as_slice(), DISTANCE_BASE +% dcode);
+    let bits = reversed & BYTE_MASK;
+    let suffix = wrapping_shr_u64(reversed, SHIFT_BYTE_1)
+        | wrapping_shl_u64(extra_value(dist, dbits), wrapping_u32(bits));
     let word = prefix | wrapping_shl_u64(suffix, wrapping_u32(used));
-    put_bits(inout w, word, used +% DISTANCE_CODE_BITS +% dbits);
-}
-
-fn byte_at(in data: Slice[u8], at: u64) -> u8 {
-    match data.try_get(at) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
-fn hash_at(in data: Slice[u8], at: u64) -> u64 {
-    let a = widen_u64(byte_at(in data, at));
-    let b = widen_u64(byte_at(in data, at +% 1));
-    let c = widen_u64(byte_at(in data, at +% THIRD_HASH_BYTE));
-    (((a *% HASH_MUL_FIRST) +% (b *% HASH_MUL_SECOND)) +% c) & HASH_MASK
+    put_bits(inout w, word, used +% bits +% dbits);
 }
 
 fn begin_stream() -> Bits {
     let mut bytes = ChunkSeq::with_capacity[u8](OUTPUT_BLOCK);
-    bytes.push(ZLIB_CMF);
-    bytes.push(ZLIB_FLG);
-    let written = bytes.len();
     bytes.resize(OUTPUT_BLOCK, 0);
-    let mut w = Bits { table: code_table(), bytes, buffer: 0, count: 0, written };
-    put_bits(inout w, BLOCK_FINAL_FIXED, BLOCK_HEADER_BITS);
+    let mut w = Bits { table: code_table(), bytes, buffer: 0, count: 0, written: 0 };
+    header(inout w);
     w
 }
 
-// Compare a full word at a time. The lowest differing bit in a
-// little-endian word gives the first mismatched byte, even on overlap.
-fn match_length(in data: Slice[u8], cand: u64, at: u64, limit: u64) -> u64 {
-    let mut n: u64 = 0;
-    while n +% MATCH_WORD <= limit {
-        let Option::Some(a) = data.try_read_u64_le(cand +% n) else {
-            break;
-        };
-        let Option::Some(b) = data.try_read_u64_le(at +% n) else {
-            break;
-        };
-        if a != b {
-            return n +% widen_u64(trailing_zeros_u64(a ^ b) >> BYTE_INDEX_SHIFT);
+// Encode a complete RGBA word. Each dictionary entry holds both its
+// last byte position and the four bytes to match, so a hash collision
+// can never turn into a reference to different pixel data.
+fn put_pixel(
+    inout w.{buffer, bytes, count, written, table}: Bits,
+    word: u64,
+    at: u64,
+    length: u64,
+) {
+    let h = HASH_HEADS +% wrapping_shr_u64(word *% HASH_FACTOR, HASH_SHIFT);
+    let prev = code_at(in w.table.as_slice(), h);
+    w.table.try_set(h, word | wrapping_shl_u64(at, PIXEL_BITS));
+    let index = wrapping_shr_u64(prev, PIXEL_BITS);
+    let dist = at -% index;
+    let repeated = code_at(in w.table.as_slice(), h +% HASH_SIZE);
+    w.table.try_set(h +% HASH_SIZE, length);
+    if (prev & U32_MASK) == word && index != 0 && dist <= WINDOW {
+        let limit = MAX_MATCH / BYTES_PER_PIXEL *% BYTES_PER_PIXEL;
+        let n = if repeated < length { repeated } else { length };
+        let taken = if n < limit { n } else { limit };
+        put_match(inout w, taken, dist);
+        if length > taken {
+            repeat_pixel(inout w, length -% taken);
         }
-        n = n +% MATCH_WORD;
+        return;
     }
-    while n < limit && byte_at(in data, cand +% n) == byte_at(in data, at +% n) {
-        n = n +% 1;
+    // Every literal uses the same width, so emit two at once.
+    literal_pair(inout w, word & BYTE_MASK, wrapping_shr_u64(word, SHIFT_BYTE_1) & BYTE_MASK);
+    literal_pair(
+        inout w,
+        wrapping_shr_u64(word, SHIFT_BYTE_2) & BYTE_MASK,
+        wrapping_shr_u64(word, SHIFT_BYTE_3),
+    );
+    if length > BYTES_PER_PIXEL {
+        repeat_pixel(inout w, length -% BYTES_PER_PIXEL);
     }
-    n
 }
 
-// The hash table holds absolute input offsets. Read from the local window
-// only after checking that a match is still in the retained history.
-// Defer the tail until we have full lookahead or reach the last row.
-fn deflate(
-    inout w.{buffer, bytes, count, written, table}: Bits,
-    in data: Slice[u8],
-    base: u64,
-    start: u64,
-    last: bool,
-    in zeroes: Slice[ZeroRun],
-) -> u64 {
-    let n = data.len();
-    let max_symbol = FIRST_LENGTH_SYMBOL +% LENGTH_CODES -% 1;
-    let (repeat, repeat_bits) = fixed_code(in w.table.as_slice(), max_symbol);
-    // A full length-258, distance-one match needs 13 bits. A pair
-    // fits in one bit-buffer update without touching the hash heads.
-    let run_bits = repeat_bits +% DISTANCE_CODE_BITS;
-    let pair = repeat | wrapping_shl_u64(repeat, wrapping_u32(run_bits));
-    let mut index: u64 = 0;
-    let done = ZeroRun { start: n, end: n };
-    let mut next = zeroes.try_get(index).unwrap_or(done);
-    let mut at = start;
-    while at < n && (last || n -% at >= MAX_MATCH) {
-        if at >= next.start {
-            let end = next.end;
-            index = index +% 1;
-            next = zeroes.try_get(index).unwrap_or(done);
-            while at +% MAX_MATCH +% MAX_MATCH <= end {
-                put_bits(inout w, pair, run_bits +% run_bits);
-                at = at +% MAX_MATCH +% MAX_MATCH;
-            }
-            if at +% MAX_MATCH <= end {
-                put_bits(inout w, repeat, run_bits);
-                at = at +% MAX_MATCH;
-            }
-            continue;
-        }
-        let mut best_len: u64 = 0;
-        let mut best_dist: u64 = 0;
-        let room = n -% at;
-        // A full match at distance one is the cheapest possible encoding
-        // of the constant runs that dominate flat-colour cards.
-        if room >= MAX_MATCH
-            && at > 0
-            && byte_at(in data, at) == byte_at(in data, at -% 1)
-            && data[at..(at +% MAX_MATCH)].eq(in data[(at -% 1)..((at +% MAX_MATCH) -% 1)])
-        {
-            // Distance one has five zero bits. Neither code requires
-            // extra bits and this match leaves the hash table untouched.
-            put_bits(inout w, repeat, repeat_bits +% DISTANCE_CODE_BITS);
-            at = at +% MAX_MATCH;
-            continue;
-        } else if room >= MIN_MATCH {
-            let h = hash_at(in data, at);
-            // Keep just the latest match per hash. Never index inside
-            // a match, which can cover up to MAX_MATCH bytes.
-            let prev = match w.table.try_get(HASH_HEADS +% h) {
-                Option::Some(cursor) => cursor,
-                Option::None => NO_POSITION,
-            };
-            let pos = base +% at;
-            w.table.try_set(HASH_HEADS +% h, pos);
-            let dist = pos -% prev;
-            if prev != NO_POSITION && prev >= base && dist <= WINDOW {
-                let cand = prev -% base;
-                let limit = if room < MAX_MATCH { room } else { MAX_MATCH };
-                best_len = match_length(in data, cand, at, limit);
-                best_dist = dist;
-            }
-        }
-        let mut step: u64 = 1;
-        if best_len >= MIN_MATCH {
-            put_match(inout w, best_len, best_dist);
-            step = best_len;
+fn literal_pair(inout w.{buffer, bytes, count, written, table}: Bits, a: u64, b: u64) {
+    let low = code_at(in w.table.as_slice(), LITERAL_CODES +% a);
+    let high = code_at(in w.table.as_slice(), LITERAL_CODES +% b);
+    let pair = wrapping_shr_u64(low, SHIFT_BYTE_1)
+        | wrapping_shl_u64(wrapping_shr_u64(high, SHIFT_BYTE_1), wrapping_u32(MAX_CODE_BITS));
+    put_bits(inout w, pair, MAX_CODE_BITS +% MAX_CODE_BITS);
+}
+
+// Match a run against its first pixel. DEFLATE allows overlap, even
+// when the copy ends in the middle of a pixel. Leave at least three
+// bytes for the last match.
+// The length-258 code is 100 (reversed to 001), distance four is 00.
+const REPEAT_WORD: u64 = 1;
+const REPEAT_BITS: u64 = LONG_RUN_BITS +% NEAREST_BITS;
+const REPEAT_PAIR: u64 = 0x21;
+const REPEAT_BATCH: u64 = 6;
+const REPEAT_SIX: u64 = 0x2108421;
+
+fn repeat_pixel(inout w.{buffer, bytes, count, written, table}: Bits, len: u64) {
+    let mut left = len;
+    while left >= MAX_MATCH *% REPEAT_BATCH +% MIN_MATCH {
+        put_bits(inout w, REPEAT_SIX, REPEAT_BITS *% REPEAT_BATCH);
+        left = left -% MAX_MATCH *% REPEAT_BATCH;
+    }
+    while left >= MAX_MATCH +% MAX_MATCH +% MIN_MATCH {
+        put_bits(inout w, REPEAT_PAIR, REPEAT_BITS +% REPEAT_BITS);
+        left = left -% MAX_MATCH -% MAX_MATCH;
+    }
+    while left > MAX_MATCH {
+        if left < MAX_MATCH +% MIN_MATCH {
+            put_match(inout w, left -% MIN_MATCH, BYTES_PER_PIXEL);
+            left = MIN_MATCH;
         } else {
-            let literal = LITERAL_CODES +% widen_u64(byte_at(in data, at));
-            let code = code_at(in w.table.as_slice(), literal);
-            put_bits(inout w, wrapping_shr_u64(code, SHIFT_BYTE_1), code & BYTE_MASK);
+            put_bits(inout w, REPEAT_WORD, REPEAT_BITS);
+            left = left -% MAX_MATCH;
         }
-        at = at +% step;
+    }
+    put_match(inout w, left, BYTES_PER_PIXEL);
+}
+
+// Four Baseline128 loads compare sixteen RGBA pixels. Use the lane
+// mask to locate the first differing pixel in a partial group.
+const VECTOR_BYTES: u64 = 16;
+const SECOND_VECTOR: u64 = VECTOR_BYTES;
+const THIRD_VECTOR: u64 = SECOND_VECTOR +% VECTOR_BYTES;
+const FOURTH_VECTOR: u64 = THIRD_VECTOR +% VECTOR_BYTES;
+const GROUP_BYTES: u64 = FOURTH_VECTOR +% VECTOR_BYTES;
+const EQUAL_PIXELS: u64 = 15;
+
+fn vector_end(in pixels: Slice[u8], from: u64, end: u64, pixel: u32) -> u64
+    eff [Isa[Baseline128], Fail[RuntimeError]] {
+    let mut at = from;
+    let four = Vec::splat[u32, 4](pixel);
+    while at +% GROUP_BYTES <= end {
+        let a = Vec::load[u32, 4](in pixels, at);
+        let b = Vec::load[u32, 4](in pixels, at +% SECOND_VECTOR);
+        let c = Vec::load[u32, 4](in pixels, at +% THIRD_VECTOR);
+        let d = Vec::load[u32, 4](in pixels, at +% FOURTH_VECTOR);
+        let first = Vec::or(Vec::xor(a, four), Vec::xor(b, four));
+        let second = Vec::or(Vec::xor(c, four), Vec::xor(d, four));
+        if Mask::bitmask(Vec::eq(Vec::or(first, second), Vec::splat[u32, 4](0))) != EQUAL_PIXELS {
+            break;
+        }
+        at = at +% GROUP_BYTES;
+    }
+    while at +% VECTOR_BYTES <= end {
+        let samples = Vec::load[u32, 4](in pixels, at);
+        let mask = Mask::bitmask(Vec::eq(samples, four));
+        if mask != EQUAL_PIXELS {
+            return at +% BYTES_PER_PIXEL *% widen_u64(trailing_zeros_u64(mask ^ EQUAL_PIXELS));
+        }
+        at = at +% VECTOR_BYTES;
     }
     at
 }
 
-// ------------------------------------------------------------- filtering
+// A 16-lane load shares a single bounds check across the entire group.
+// The first clear bit is the first unequal quadruplet of RGBA8 bytes.
+const WIDE_EQUAL_PIXELS: u64 = 0xffff;
 
-// A Sub residual is zero wherever two adjacent RGBA pixels are equal.
-// The Adler-32 high sum counts byte i exactly n-i times. Accumulating
-// that contribution only for changes avoids another pass over the image.
-// Reduce per row so even a maximum-size card fits in a u64.
+fn wide_end(in pixels: Slice[u8], from: u64, end: u64, pixel: u32) -> u64
+    eff [Isa[Avx512], Fail[RuntimeError]] {
+    let mut at = from;
+    let same = Vec::splat[u32, 16](pixel);
+    while at +% GROUP_BYTES <= end {
+        let group = Vec::load[u32, 16](in pixels, at);
+        let mask = Mask::bitmask(Vec::eq(group, same));
+        if mask != WIDE_EQUAL_PIXELS {
+            return at +% BYTES_PER_PIXEL *% widen_u64(trailing_zeros_u64(mask ^ WIDE_EQUAL_PIXELS));
+        }
+        at = at +% GROUP_BYTES;
+    }
+    at
+}
+
+fn run_end(in pixels: Slice[u8], start: u64, end: u64, pixel: u32) -> u64 {
+    let mut at = start;
+    if Isa::supported[Avx512]() {
+        at = handle Fail[RuntimeError] in {
+            wide_end(in pixels, start, end, pixel)
+        } with {
+            return next => next,
+            raise(_, _) => start,
+        };
+    } else if Isa::supported[Baseline128]() {
+        at = handle Fail[RuntimeError] in {
+            vector_end(in pixels, start, end, pixel)
+        } with {
+            return next => next,
+            raise(_, _) => start,
+        };
+    }
+    while at < end && pixels.try_read_u32_le(at) == Option::Some(pixel) {
+        at = at +% BYTES_PER_PIXEL;
+    }
+    at
+}
+
+// Two maximum DEFLATE copies cover 129 RGBA pixels. The shadow and
+// side margins of a card often repeat exactly on the following row.
+const EDGE_BYTES: u64 = MAX_MATCH +% MAX_MATCH;
+const BOTH_EDGES: u64 = EDGE_BYTES +% EDGE_BYTES;
+
 pub struct PngRows {
-    zeroes: ChunkSeq[ZeroRun],
     w: Bits,
-    filtered: ChunkSeq[u8],
     width: u64,
     height: u64,
-    base: u64,
-    start: u64,
     dest: u64,
     a: u64,
     b: u64,
+    edges: ChunkSeq[u8],
+    edge_sum: u64,
+    edge_weight: u64,
 }
 
 pub fn begin_png(width: u64, height: u64) -> PngRows {
     let w = begin_stream();
-    let stride = width *% BYTES_PER_PIXEL;
-    let row = stride +% 1;
-    let n = row *% height;
-    let limit = WINDOW +% MAX_MATCH +% FILTER_BATCH +% row;
-    let capacity = if n < limit { n } else { limit };
-    let mut filtered = ChunkSeq::with_capacity[u8](capacity);
-    filtered.resize(capacity, 0);
+    let n = (width *% BYTES_PER_PIXEL +% 1) *% height;
     PngRows {
-        zeroes: ChunkSeq::new[ZeroRun](),
         w,
-        filtered,
         width,
         height,
-        base: 0,
-        start: 0,
         dest: 0,
         a: 1,
         b: n,
+        edges: ChunkSeq::new[u8](),
+        edge_sum: 0,
+        edge_weight: 0,
     }
 }
 
-// Submit the next complete rows of RGBA8 pixels in top-to-bottom order.
-// Keep one DEFLATE dictionary across all strips so their boundaries
-// change neither match selection nor the Adler-32 weights.
+// The Adler-32 high sum weights byte i by n-i. Within a run of k
+// identical pixels the average weight of red is n-i-2*(k-1).
+fn encode_span(
+    inout w: Bits,
+    in pixels: Slice[u8],
+    from: u64,
+    end: u64,
+    position: u64,
+    n: u64,
+) -> (u64, u64) {
+    let mut dest = position;
+    let mut at = from;
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    while at < end {
+        let start = at;
+        let pixel = pixels.try_read_u32_le(at).unwrap_or(0);
+        let word = widen_u64(pixel);
+        at = at +% BYTES_PER_PIXEL;
+        if at < end && pixels.try_read_u32_le(at) == Option::Some(pixel) {
+            at = at +% BYTES_PER_PIXEL;
+            at = run_end(in pixels, at, end, pixel);
+        }
+        put_pixel(inout w, word, dest, at -% start);
+        let count = (at -% start) / BYTES_PER_PIXEL;
+        let r = word & BYTE_MASK;
+        let g = wrapping_shr_u64(word, SHIFT_BYTE_1) & BYTE_MASK;
+        let blue = wrapping_shr_u64(word, SHIFT_BYTE_2) & BYTE_MASK;
+        let alpha = wrapping_shr_u64(word, SHIFT_BYTE_3);
+        let sum = r +% g +% blue +% alpha;
+        let offset = g +% (blue *% BLUE_WEIGHT) +% (alpha *% ALPHA_WEIGHT);
+        let weight = n -% dest -% (count -% 1) *% HALF_PIXEL;
+        a = a +% count *% sum;
+        b = b +% count *% (sum *% weight -% offset);
+        dest = dest +% (at -% start);
+    }
+    (a, b)
+}
+
+// Submit complete rows in order. The zero filter byte leaves pixels
+// unchanged. Keep the edges across calls so strip height cannot affect
+// a match. Reduce per row to bound both accumulators on large cards.
 pub fn feed_png(sink stream: PngRows, in pixels: Slice[u8], height: u64) -> PngRows {
     let mut rows = stream;
     let stride = rows.width *% BYTES_PER_PIXEL;
-    let row = stride +% 1;
-    let n = row *% rows.height;
-    let capacity = rows.filtered.len();
-    let mut base = rows.base;
-    let mut start = rows.start;
-    let mut a = rows.a;
-    let mut b = rows.b;
-    let mut at: u64 = 0;
-    let mut dest = rows.dest;
+    let distance = stride +% 1;
+    let n = distance *% rows.height;
+    let edge = if stride >= BOTH_EDGES && distance <= WINDOW {
+        EDGE_BYTES
+    } else {
+        0
+    };
+    let zero = code_at(in rows.w.table.as_slice(), LITERAL_CODES +% UNFILTERED);
     for y in 0..height {
-        if dest +% row > capacity {
-            let next = deflate(
-                inout rows.w,
-                in rows.filtered[0..dest],
-                base,
-                start,
-                false,
-                in rows.zeroes.as_slice(),
-            );
-            // The retained tail has less than MAX_MATCH of lookahead.
-            // Cross-window runs use the ordinary comparison below.
-            rows.zeroes.clear();
-            // The buffer can hold the history, lookahead, batch and a full
-            // row, so a slide always advances by at least FILTER_BATCH.
-            let drop = next -% WINDOW;
-            rows.filtered.try_copy_within(drop, dest, 0);
-            dest = dest -% drop;
-            rows.filtered.try_fill(dest, capacity, 0);
-            start = WINDOW;
-            base = base +% drop;
-        }
-        let ok = rows.filtered.try_set(dest, FILTER_SUB);
-        a = a +% widen_u64(FILTER_SUB);
-        b = b +% (widen_u64(FILTER_SUB) *% (n -% (base +% dest)));
-        dest = dest +% 1;
-        let mut left: u32 = 0;
-        let mut previous: u64 = 0;
+        put_bits(inout rows.w, wrapping_shr_u64(zero, SHIFT_BYTE_1), zero & BYTE_MASK);
+        let dest = rows.dest +% 1;
+        let at = y *% stride;
         let end = at +% stride;
-        while at < end {
-            let pixel = match pixels.try_read_u32_le(at) {
-                Option::Some(v) => v,
-                Option::None => 0,
-            };
-            if pixel == left {
-                let start = at;
-                at = at +% BYTES_PER_PIXEL;
-                // Long flat spans have no residual bytes to write and
-                // make no Adler contribution. Enter the run path once.
-                let pair = widen_u64(left) | wrapping_shl_u64(widen_u64(left), PIXEL_BITS);
-                while at +% FLAT_BYTES <= end && pixels.try_read_u64_le(at) == Option::Some(pair) {
-                    let next = at +% FLAT_BYTES;
-                    if !pixels[at..(next -% BYTES_PER_PIXEL)]
-                        .eq(in pixels[(at +% BYTES_PER_PIXEL)..next])
-                    {
-                        break;
-                    }
-                    at = next;
-                }
-                while at +% MATCH_WORD <= end && pixels.try_read_u64_le(at) == Option::Some(pair) {
-                    at = at +% MATCH_WORD;
-                }
-                let length = at -% start;
-                if length > MAX_MATCH {
-                    // Leave a preceding zero for the first match.
-                    rows.zeroes.push(ZeroRun { start: dest +% 1, end: dest +% length });
-                }
-                dest = dest +% length;
-                continue;
-            }
-            let current = split_channels(widen_u64(pixel));
-            let sub = ((current | SUB_BIASES) -% previous) & CHANNELS;
-            let written = rows.filtered.try_write_u32_le(dest, join_channels(sub));
-            let r = sub & BYTE_MASK;
-            let g = wrapping_shr_u64(sub, GREEN_LANE) & BYTE_MASK;
-            let blue = wrapping_shr_u64(sub, BLUE_LANE) & BYTE_MASK;
-            let alpha = wrapping_shr_u64(sub, ALPHA_LANE);
-            let sum = r +% g +% blue +% alpha;
-            // The four weights fall by one apiece from the red byte.
-            let offset = g +% (blue *% SUB_BLUE_WEIGHT) +% (alpha *% SUB_ALPHA_WEIGHT);
-            a = a +% sum;
-            b = b +% (sum *% (n -% (base +% dest))) -% offset;
-            previous = current;
-            left = pixel;
-            at = at +% BYTES_PER_PIXEL;
-            dest = dest +% BYTES_PER_PIXEL;
+        let left = at +% edge;
+        let right = end -% edge;
+        let same = edge != 0
+            && rows.edges.len() == BOTH_EDGES
+            && rows.edges[0..edge].eq(in pixels[at..left])
+            && rows.edges[edge..BOTH_EDGES].eq(in pixels[right..end]);
+        if same {
+            put_match(inout rows.w, MAX_MATCH, distance);
+            put_match(inout rows.w, MAX_MATCH, distance);
+            // Every byte retained its value and moved one row later.
+            rows.edge_weight = rows.edge_weight -% distance *% rows.edge_sum;
+        } else if edge != 0 {
+            let (sum, weight) = encode_span(inout rows.w, in pixels, at, left, dest, n);
+            rows.edge_sum = sum;
+            rows.edge_weight = weight;
         }
-        a = a % ADLER_MOD;
-        b = b % ADLER_MOD;
+        let (a, b) = encode_span(inout rows.w, in pixels, left, right, dest +% edge, n);
+        if same {
+            put_match(inout rows.w, MAX_MATCH, distance);
+            put_match(inout rows.w, MAX_MATCH, distance);
+        } else if edge != 0 {
+            let (sum, weight) = encode_span(
+                inout rows.w,
+                in pixels,
+                right,
+                end,
+                dest +% stride -% edge,
+                n,
+            );
+            rows.edge_sum = rows.edge_sum +% sum;
+            rows.edge_weight = rows.edge_weight +% weight;
+            rows.edges.clear();
+            rows.edges.extend(in pixels[at..left]);
+            rows.edges.extend(in pixels[right..end]);
+        }
+        rows.a = (rows.a +% a +% rows.edge_sum) % ADLER_MOD;
+        rows.b = (rows.b +% b +% rows.edge_weight) % ADLER_MOD;
+        rows.dest = dest +% stride;
     }
-    rows.base = base;
-    rows.start = start;
-    rows.dest = dest;
-    rows.a = a;
-    rows.b = b;
     rows
 }
 
-fn finish_stream(sink rows: PngRows) -> ChunkSeq[u8] {
+// The IDAT chunks of a band, the number of uncompressed bytes and
+// the two Adler-32 accumulators, started at (1, 0).
+pub struct Block {
+    bytes: ChunkSeq[u8],
+    len: u64,
+    a: u64,
+    b: u64,
+}
+
+pub fn block(sink rows: PngRows) -> Block {
     let mut w = rows.w;
-    let filtered = rows.filtered;
-    let base = rows.base;
-    let start = rows.start;
-    let dest = rows.dest;
     let a = rows.a;
     let b = rows.b;
-    let _ = deflate(inout w, in filtered[0..dest], base, start, true, in rows.zeroes.as_slice());
     put_symbol(inout w, END_OF_BLOCK);
+    put_bits(inout w, BLOCK_STORED, BLOCK_HEADER_BITS);
     w.bytes.truncate(w.written);
     let tail = (w.count +% (BITS_IN_BYTE -% 1)) / BITS_IN_BYTE;
     for _byte in 0..tail {
         w.bytes.push(byte_of(w.buffer));
         w.buffer = wrapping_shr_u64(w.buffer, SHIFT_BYTE_1);
     }
-    push_u32_be(inout w.bytes, wrapping_shl_u64(b, ADLER_HIGH_SHIFT) +% a);
-    w.bytes
-}
-
-const IHDR_BYTES: u64 = 13;
-
-// The PNG file of an RGBA8 image.
-pub fn encode_png(in pixels: Slice[u8], width: u64, height: u64) -> ChunkSeq[u8] {
-    let rows = begin_png(width, height);
-    let complete = feed_png(sink rows, in pixels, height);
-    finish_png(sink complete)
-}
-
-pub fn finish_png(sink rows: PngRows) -> ChunkSeq[u8] {
-    let width = rows.width;
-    let height = rows.height;
+    // Empty stored block ends on a byte boundary. LEN=0, NLEN=0xffff.
+    w.bytes.push(0);
+    w.bytes.push(0);
+    w.bytes.push(byte_of(BYTE_MASK));
+    w.bytes.push(byte_of(BYTE_MASK));
     let table = crc_table();
-    let mut r#out = ChunkSeq::new[u8]();
+    let mut bytes = ChunkSeq::with_capacity[u8](w.bytes.len() +% CHUNK_FRAME);
+    push_chunk(inout bytes, in table, in IDAT, in w.bytes.as_slice());
+    Block { bytes, len: rows.dest, a, b }
+}
+
+// Right-hand bytes add the sum of the left-hand bytes to their
+// running A, so B also increases by that sum times the right length.
+pub fn join(sink left: Block, sink right: Block) -> Block {
+    let len = left.len +% right.len;
+    let sum = left.a +% ADLER_MOD -% 1;
+    let a = (sum +% right.a) % ADLER_MOD;
+    let b = (left.b +% right.b +% sum *% right.len) % ADLER_MOD;
+    let mut bytes = left.bytes;
+    bytes.extend(in right.bytes.as_slice());
+    Block { bytes, len, a, b }
+}
+
+const CHUNK_FRAME: u64 = 12;
+const IDAT: Str = "IDAT";
+const IHDR_BYTES: u64 = 13;
+const BLOCK_FINAL_FIXED: u8 = 3;
+const PNG_OVERHEAD: u64 = 128;
+const MIN_PARALLEL_PIXELS: u64 = 262144;
+pub const BANDS: u64 = 4;
+pub const HALF_BANDS: u64 = BANDS / 2;
+
+// Keep small cards on the calling thread. The band partition belongs
+// to the encoding, independent of the resident raster strip height.
+pub fn band_count(width: u64, height: u64) -> u64 {
+    if width *% height >= MIN_PARALLEL_PIXELS && height >= BANDS {
+        BANDS
+    } else {
+        1
+    }
+}
+
+// End bands also rasterize the rounded corners of the window and all
+// of its shadow rings. Leave more of the long straight rows to the
+// middle workers. Four rows always have four non-empty bands.
+const OUTER_SHARE: u64 = 5;
+
+fn boundary(height: u64, at: u64) -> u64 {
+    let outer = (height +% OUTER_SHARE -% 1) / OUTER_SHARE;
+    if at == 1 {
+        outer
+    } else if at == BANDS -% 1 {
+        height -% outer
+    } else {
+        height *% at / BANDS
+    }
+}
+
+pub fn band_bounds(width: u64, height: u64, i: u64) -> (u64, u64) {
+    if band_count(width, height) == 1 {
+        (0, height)
+    } else {
+        (boundary(height, i), boundary(height, i +% 1))
+    }
+}
+
+fn encode_band(in pixels: Slice[u8], width: u64, height: u64, i: u64) -> Block {
+    let (start, stop) = band_bounds(width, height, i);
+    let stride = width *% BYTES_PER_PIXEL;
+    let rows = begin_png(width, stop -% start);
+    let full = feed_png(sink rows, in pixels[(start *% stride)..(stop *% stride)], stop -% start);
+    block(sink full)
+}
+
+pub fn encode_png(in pixels: Slice[u8], width: u64, height: u64) -> ChunkSeq[u8] {
+    let mut part = encode_band(in pixels, width, height, 0);
+    for i in 1..band_count(width, height) {
+        let next = encode_band(in pixels, width, height, i);
+        part = join(sink part, sink next);
+    }
+    finish_blocks(sink part, width, height)
+}
+
+pub fn finish_blocks(sink data: Block, width: u64, height: u64) -> ChunkSeq[u8] {
+    let table = crc_table();
+    let mut r#out = ChunkSeq::with_capacity[u8](data.bytes.len() +% PNG_OVERHEAD);
     r#out.push(PNG_SIGNATURE_0);
     r#out.push(PNG_SIGNATURE_1);
     r#out.push(PNG_SIGNATURE_2);
@@ -645,8 +787,17 @@ pub fn finish_png(sink rows: PngRows) -> ChunkSeq[u8] {
     r#out.push(0);
     let crc = crc32(in table.as_slice(), in "IHDR".as_bytes(), in r#out[start..r#out.len()]);
     push_u32_be(inout r#out, crc);
-    let compressed = finish_stream(sink rows);
-    push_chunk(inout r#out, in table, in "IDAT", in compressed.as_slice());
+    let mut compressed = ChunkSeq::new[u8]();
+    compressed.push(ZLIB_CMF);
+    compressed.push(ZLIB_FLG);
+    push_chunk(inout r#out, in table, in IDAT, in compressed.as_slice());
+    r#out.extend(in data.bytes.as_slice());
+    compressed.clear();
+    // A final empty fixed block and end-of-block symbol.
+    compressed.push(BLOCK_FINAL_FIXED);
+    compressed.push(0);
+    push_u32_be(inout compressed, wrapping_shl_u64(data.b, ADLER_HIGH_SHIFT) +% data.a);
+    push_chunk(inout r#out, in table, in IDAT, in compressed.as_slice());
     let empty = ChunkSeq::new[u8]();
     push_chunk(inout r#out, in table, in "IEND", in empty.as_slice());
     r#out

@@ -23,7 +23,7 @@
 // used, the metadata allocation bytes and the consumed length.
 use self::{ArCol, ArReq, GErr, P2, P4};
 use self::arrow::{checked_buffer_range, validate};
-use self::common::{add_or, fail, fail2, le16, le32, le64, min, mul_or, none, pair, sb, sw};
+use self::common::{add_or, fail, fail2, le16, le32, le64, min, mul_or, pair, sb, sw, u64_max};
 use self::utf8::valid_up_to;
 
 // Ceilings (src/ipc.rs `HARD_*`), in `lim` order.
@@ -90,7 +90,6 @@ const U32_BYTES: u64 = 4;
 const LEGACY_PREFIX_BYTES: u64 = 4;
 const MODERN_PREFIX_BYTES: u64 = 8;
 const MAX_METADATA_LENGTH: u64 = 2147483647;
-const FRAMING_UNSET: u64 = 0;
 const FRAMING_LEGACY: u64 = 1;
 const FRAMING_MODERN: u64 = 2;
 // arrow::AlignmentProfile indices.
@@ -152,7 +151,7 @@ fn nonnegative(n: u64, at: u64) -> u64 eff [Fail[GErr]] {
 }
 
 fn ffail(f: Fb, kind: u64, at: u64) -> Never eff [Fail[GErr]] {
-    if at > (none() -% f.base) {
+    if at > (u64_max() -% f.base) {
         fail(kind, f.base);
     }
     fail(kind, f.base +% at)
@@ -364,11 +363,11 @@ fn table(
     Table { pos, vtable, slots }
 }
 
-// Fb::field: the buffer position of slot `index`, or none().
-fn field(in input: Slice[u8], f: Fb, inout b.{remaining}: Bud, t: Table, index: u64) -> u64
+// Fb::field: the buffer position of slot `index`, when the table has it.
+fn field(in input: Slice[u8], f: Fb, inout b.{remaining}: Bud, t: Table, index: u64) -> Option[u64]
     eff [Fail[GErr]] {
     if index >= t.slots {
-        return none();
+        return Option::None;
     }
     let off = fu16(
         in input,
@@ -376,7 +375,11 @@ fn field(in input: Slice[u8], f: Fb, inout b.{remaining}: Bud, t: Table, index: 
         inout b,
         (t.vtable +% VTABLE_HEADER_BYTES) +% (index *% VOFFSET_BYTES),
     );
-    if off == 0 { none() } else { t.pos +% off }
+    if off == 0 {
+        Option::None
+    } else {
+        Option::Some(t.pos +% off)
+    }
 }
 
 fn scalar8(
@@ -387,11 +390,9 @@ fn scalar8(
     index: u64,
     default: u64,
 ) -> u64 eff [Fail[GErr]] {
-    let at = field(in input, f, inout b, t, index);
-    if at == none() {
-        default
-    } else {
-        fu8(in input, f, inout b, at)
+    match field(in input, f, inout b, t, index) {
+        Option::None => default,
+        Option::Some(at) => fu8(in input, f, inout b, at),
     }
 }
 
@@ -403,11 +404,9 @@ fn scalar16(
     index: u64,
     default: u64,
 ) -> u64 eff [Fail[GErr]] {
-    let at = field(in input, f, inout b, t, index);
-    if at == none() {
-        default
-    } else {
-        fu16(in input, f, inout b, at)
+    match field(in input, f, inout b, t, index) {
+        Option::None => default,
+        Option::Some(at) => fu16(in input, f, inout b, at),
     }
 }
 
@@ -419,11 +418,9 @@ fn scalar64(
     index: u64,
     default: u64,
 ) -> u64 eff [Fail[GErr]] {
-    let at = field(in input, f, inout b, t, index);
-    if at == none() {
-        default
-    } else {
-        fi64(in input, f, inout b, at)
+    match field(in input, f, inout b, t, index) {
+        Option::None => default,
+        Option::Some(at) => fi64(in input, f, inout b, at),
     }
 }
 
@@ -434,14 +431,15 @@ fn vector(
     inout b.{remaining}: Bud,
     inout regs: ChunkSeq[u64],
     in lim: Slice[u64],
-    at: u64,
+    slot: Option[u64],
     width: u64,
     alignment: u64,
     max: u64,
 ) -> P2 eff [Fail[GErr]] {
-    if at == none() {
-        return pair(0, 0);
-    }
+    let at = match slot {
+        Option::None => return pair(0, 0),
+        Option::Some(at) => at,
+    };
     let target = offset(in input, f, inout b, at);
     let count = fu32(in input, f, inout b, target);
     if count > max {
@@ -489,11 +487,12 @@ fn string(
     inout b.{remaining}: Bud,
     inout regs: ChunkSeq[u64],
     in lim: Slice[u64],
-    at: u64,
+    slot: Option[u64],
 ) -> P2 eff [Fail[GErr]] {
-    if at == none() {
-        return pair(0, 0);
-    }
+    let at = match slot {
+        Option::None => return pair(0, 0),
+        Option::Some(at) => at,
+    };
     let target = offset(in input, f, inout b, at);
     let len = fu32(in input, f, inout b, target);
     if len > sw(in lim, 7) {
@@ -531,10 +530,11 @@ fn header(
     kind: u64,
 ) -> Table eff [Fail[GErr]] {
     let at = field(in input, f, inout b, message, 2);
-    if at == none() {
-        ffail(f, 12, message.pos);
-    }
-    let target = offset(in input, f, inout b, at);
+    let slot = match at {
+        Option::Some(slot) => slot,
+        Option::None => ffail(f, 12, message.pos),
+    };
+    let target = offset(in input, f, inout b, slot);
     table(in input, f, inout b, inout regs, in lim, target, kind, 2)
 }
 
@@ -587,7 +587,7 @@ fn schema(
     for i in 0..list.b {
         let at = offset(in input, f, inout b, list.a +% (i *% UOFFSET_BYTES));
         let ft = table(in input, f, inout b, inout regs, in lim, at, T_FIELD, 3);
-        if field(in input, f, inout b, ft, 4) != none() {
+        if field(in input, f, inout b, ft, 4) != Option::None {
             ffail(f, 22, at);
         }
         let children_at = field(in input, f, inout b, ft, 5);
@@ -610,16 +610,16 @@ fn schema(
             ffail(f, 20, at);
         }
         let int_at = field(in input, f, inout b, ft, 3);
-        if int_at == none() {
-            ffail(f, 12, at);
-        }
-        let int_pos = offset(in input, f, inout b, int_at);
+        let int_slot = match int_at {
+            Option::Some(slot) => slot,
+            Option::None => ffail(f, 12, at),
+        };
+        let int_pos = offset(in input, f, inout b, int_slot);
         let it = table(in input, f, inout b, inout regs, in lim, int_pos, T_INT, 4);
         let width_at = field(in input, f, inout b, it, 0);
-        let width = if width_at == none() {
-            0
-        } else {
-            fu32(in input, f, inout b, width_at)
+        let width = match width_at {
+            Option::None => 0,
+            Option::Some(slot) => fu32(in input, f, inout b, slot),
         };
         if width != INT64_BITS {
             ffail(f, 20, it.pos);
@@ -657,7 +657,7 @@ fn column_range(total: u64, offset_bytes: u64, byte_length: u64, body_at: u64) -
 }
 
 fn column_fail(kind: u64, at: u64, body_at: u64) -> Never eff [Fail[GErr]] {
-    let offset = if at > (none() -% body_at) {
+    let offset = if at > (u64_max() -% body_at) {
         body_at
     } else {
         body_at +% at
@@ -665,27 +665,24 @@ fn column_fail(kind: u64, at: u64, body_at: u64) -> Never eff [Fail[GErr]] {
     fail2(31, offset, kind, 0)
 }
 
-// I64Column::validate with the same remapping; a failure is marked by
-// `values_start == none()` with the kind and offset in rows and nulls.
+// A validated column, or the kind and offset of its refusal.
+enum CheckedColumn {
+    ValidColumn(ArCol),
+    RefusedColumn(P2),
+}
+
+// I64Column::validate with the same remapping.
 fn column(in body: Slice[u8], r: ArReq, body_at: u64) -> ArCol eff [Fail[GErr]] {
-    let c = handle Fail[GErr] in {
-        validate(in body, r)
+    let checked = handle Fail[GErr] in {
+        CheckedColumn::ValidColumn(validate(in body, r))
     } with {
         return v => v,
-        raise(e, k) => ArCol {
-            values_start: none(),
-            values_end: 0,
-            has_validity: false,
-            validity_start: 0,
-            validity_end: 0,
-            rows: e.kind,
-            nulls: e.offset,
-        }
+        raise(e, k) => CheckedColumn::RefusedColumn(pair(e.kind, e.offset))
     };
-    if c.values_start == none() {
-        column_fail(c.rows, c.nulls, body_at);
+    match checked {
+        CheckedColumn::ValidColumn(c) => c,
+        CheckedColumn::RefusedColumn(failure) => column_fail(failure.a, failure.b, body_at),
     }
-    c
 }
 
 // batch(): appends the batch words to `out`; returns its rows.
@@ -705,7 +702,7 @@ fn batch(
     inout r#out: ChunkSeq[u64],
 ) -> u64 eff [Fail[GErr]] {
     let t = header(in input, f, inout b, inout regs, in lim, message, T_RECORD_BATCH);
-    if field(in input, f, inout b, t, 3) != none() {
+    if field(in input, f, inout b, t, 3) != Option::None {
         ffail(f, 23, t.pos);
     }
     let variadic_at = field(in input, f, inout b, t, 4);
@@ -872,6 +869,7 @@ struct BatchReader {
     ranges: ChunkSeq[u64],
 }
 
+@allow(adhoc_sentinel_protocol, reason = "the IPC continuation marker is a wire word")
 pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] eff [Fail[GErr]] {
     validate_limits(in lim);
     let n = input.len();
@@ -891,7 +889,7 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
     let mut count_at: u64 = 0;
     let mut count: u64 = 0;
     let mut total_rows: u64 = 0;
-    let mut framing: u64 = FRAMING_UNSET;
+    let mut framing: Option[u64] = Option::None;
     loop {
         let first = read_u32(in input, pos, inout b);
         let modern = first == CONTINUATION;
@@ -910,7 +908,7 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
         } else {
             FRAMING_LEGACY
         };
-        if framing != FRAMING_UNSET && framing != frame {
+        if framing != Option::None && framing != Option::Some(frame) {
             fail(11, pos);
         }
         if length == 0 {
@@ -978,7 +976,7 @@ pub fn parse_prefix(in input: Slice[u8], in lim: Slice[u64]) -> ChunkSeq[u64] ef
             count_at = result.len();
             result.push(0);
             reserve(inout b, in lim, min(sw(in lim, 4), (n / 8) +% 1), sw(in lim, 16));
-            framing = frame;
+            framing = Option::Some(frame);
         } else if h == HEADER_RECORD_BATCH {
             if !have_schema {
                 fail(17, pos);

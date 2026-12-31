@@ -11,7 +11,7 @@
 // each local binding.
 
 use @vesper-std/arena::idx_from_raw;
-use @vesper/ast::{Ast, GenericNode, expr_at, list_at, list_len, pat_at};
+use @vesper/ast::{Ast, GenericNode, expr_at, list_at, list_len, none, pat_at};
 use @vesper/ast::lower::lower_source_tests;
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
@@ -58,9 +58,6 @@ use self::nav::{
     stmt_at,
 };
 
-pub const NO_TOKEN_INDEX: u64 = 4294967295;
-// An absent child in the syntax tree.
-const NO_NODE: u32 = 4294967295;
 // The clause of a handler that lowering puts first: `return`.
 const RETURN_CLAUSE: u64 = 0;
 
@@ -142,11 +139,11 @@ pub struct Scan {
     bound_from: ChunkSeq[u64],
     bound_to: ChunkSeq[u64],
     // Imported names: the token of the name, the token it is used as, the
-    // token of the module it comes from (NO_TOKEN_INDEX for the root), and
-    // whether the path leaves the package.
+    // token of the module it comes from (`None` for the root), and whether
+    // the path leaves the package.
     use_name: ChunkSeq[u64],
     use_local: ChunkSeq[u64],
-    use_module: ChunkSeq[u64],
+    use_module: ChunkSeq[Option[u64]],
     use_external: ChunkSeq[bool],
     use_public: ChunkSeq[bool],
     // Tokens written as `{ name }` in a struct literal or pattern, where the
@@ -170,8 +167,8 @@ pub struct Scan {
 pub struct Symbol {
     // `SYMBOL_LOCAL` or `SYMBOL_ITEM`.
     kind: u64,
-    // A local's declaring token.
-    token: u64,
+    // A local's declaring token; an item has none.
+    token: Option[u64],
     // An item's name and the module that declares it.
     name: ChunkSeq[u8],
     module: ChunkSeq[u8],
@@ -202,7 +199,7 @@ pub fn spans_new() -> Spans {
 }
 
 pub fn at_u64(in column: Slice[u64], i: u64) -> u64 {
-    column.try_get(i).unwrap_or(NO_TOKEN_INDEX)
+    column.try_get(i).unwrap_or(0)
 }
 
 pub fn kind_of(in scan: Scan, i: u64) -> u8 {
@@ -235,7 +232,7 @@ fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
 fn name_bounds(in scan: Scan, in src: Slice[u8], i: u64) -> (u64, u64) {
     let a = at_u64(in scan.start.as_slice(), i);
     let b = at_u64(in scan.end.as_slice(), i);
-    if a == NO_TOKEN_INDEX || b == NO_TOKEN_INDEX {
+    if i >= scan.start.len() {
         return (0, 0);
     }
     (name_start(in src, a, b), b)
@@ -281,18 +278,24 @@ pub fn first_from(in scan: Scan, at: u64) -> u64 {
 }
 
 // The first identifier in `from..to` that spells the name of `like`.
-fn named_within(in scan: Scan, in src: Slice[u8], from: u64, to: u64, in text: Slice[u8]) -> u64 {
+fn named_within(
+    in scan: Scan,
+    in src: Slice[u8],
+    from: u64,
+    to: u64,
+    in text: Slice[u8],
+) -> Option[u64] {
     let mut i = first_from(in scan, from);
     loop {
         if i >= scan.start.len() || at_u64(in scan.start.as_slice(), i) >= to {
-            return NO_TOKEN_INDEX;
+            return Option::None;
         }
         if identifier(in scan, i) && spells(in scan, in src, i, in text) {
-            return i;
+            return Option::Some(i);
         }
         i = i +% 1;
     }
-    NO_TOKEN_INDEX
+    Option::None
 }
 
 // `modes` gets one entry for each token kept: whether it spells a usage mode.
@@ -454,12 +457,12 @@ fn declares_item(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
 fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
     let mut j = i +% 1;
     let root = j;
-    let mut module = NO_TOKEN_INDEX;
-    let mut last = NO_TOKEN_INDEX;
+    let mut module: Option[u64] = Option::None;
+    let mut last: Option[u64] = Option::None;
     let external = kind_of(in scan, j) == TK_AT;
     let mut braced = false;
-    let mut name = NO_TOKEN_INDEX;
-    let mut local = NO_TOKEN_INDEX;
+    let mut name: Option[u64] = Option::None;
+    let mut local: Option[u64] = Option::None;
     let mut aliased = false;
     loop {
         if j >= scan.kind.len() {
@@ -476,21 +479,21 @@ fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
             module = last;
         } else if braced && (kind == TK_COMMA || kind == TK_R_BRACE) {
             add_use(inout scan, name, local, module, aliased, external, public);
-            name = NO_TOKEN_INDEX;
+            name = Option::None;
             aliased = false;
         } else if identifier(in scan, j) || names_root(in scan, in src, j) {
             if spells(in scan, in src, j, in "as".as_bytes()) {
                 aliased = true;
             } else if aliased {
-                local = j;
+                local = Option::Some(j);
             } else if braced {
-                name = j;
-                local = j;
+                name = Option::Some(j);
+                local = Option::Some(j);
             } else {
                 module = last;
-                last = j;
-                name = j;
-                local = j;
+                last = Option::Some(j);
+                name = Option::Some(j);
+                local = Option::Some(j);
             }
         }
         j = j +% 1;
@@ -507,18 +510,19 @@ fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
 // `self` and `super` alone name the root, not a module.
 fn add_use(
     inout scan.{use_name, use_local, use_module, use_aliased, use_external, use_public}: Scan,
-    name: u64,
-    local: u64,
-    module: u64,
+    name: Option[u64],
+    local: Option[u64],
+    module: Option[u64],
     aliased: bool,
     external: bool,
     public: bool,
 ) {
-    if name == NO_TOKEN_INDEX {
+    let Option::Some(name) = name else {
         return;
-    }
+    };
     scan.use_name.push(name);
-    scan.use_local.push(local);
+    // A name is read together with the token it is used as.
+    scan.use_local.push(local.unwrap_or(name));
     scan.use_module.push(module);
     scan.use_aliased.push(aliased);
     scan.use_external.push(external);
@@ -530,8 +534,8 @@ fn add_use(
 fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
     let mut braces: u64 = 0;
     let mut parens: u64 = 0;
-    // The brace depth that ends the open projection, else NO_TOKEN_INDEX.
-    let mut projection = NO_TOKEN_INDEX;
+    // The brace depth that ends the open projection.
+    let mut projection: Option[u64] = Option::None;
     let mut in_enum = false;
     // In a `test` block, whose items may import names.
     let mut in_test = false;
@@ -541,7 +545,7 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
             return;
         }
         let kind = kind_of(in scan, i);
-        if projection != NO_TOKEN_INDEX {
+        if projection.is_some() {
             scan.role.try_set(i, ROLE_PROJECTION);
         }
         let item_level = braces == 0 || (in_test && braces == 1);
@@ -552,8 +556,8 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
             continue;
         }
         if kind == TK_L_BRACE {
-            if before(in scan, i) == TK_DOT && projection == NO_TOKEN_INDEX {
-                projection = braces;
+            if before(in scan, i) == TK_DOT && projection.is_none() {
+                projection = Option::Some(braces);
             }
             if braces == 0 && i != 0 && spells(in scan, in src, i -% 1, in TEST_WORD.as_bytes()) {
                 in_test = true;
@@ -561,8 +565,8 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
             braces = braces +% 1;
         } else if kind == TK_R_BRACE {
             braces = braces -| 1;
-            if braces == projection {
-                projection = NO_TOKEN_INDEX;
+            if projection == Option::Some(braces) {
+                projection = Option::None;
             }
             if braces == 0 {
                 in_enum = false;
@@ -572,7 +576,7 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
             parens = parens +% 1;
         } else if kind == TK_R_PAREN {
             parens = parens -| 1;
-        } else if identifier(in scan, i) && i != 0 && projection == NO_TOKEN_INDEX {
+        } else if identifier(in scan, i) && i != 0 && projection.is_none() {
             let previous = i -% 1;
             if braces == 0 && declares_item(in scan, in src, previous) {
                 scan.role.try_set(i, ROLE_DECLARATION);
@@ -596,9 +600,6 @@ fn assign_roles(inout scan: Scan, in src: Slice[u8]) {
 }
 
 fn bind(inout scan.{bound_from, bound_to, bound_token}: Scan, token: u64, from: u64, to: u64) {
-    if token == NO_TOKEN_INDEX {
-        return;
-    }
     scan.bound_token.push(token);
     scan.bound_from.push(from);
     scan.bound_to.push(to);
@@ -635,7 +636,9 @@ fn bind_pattern(inout scan: Scan, in src: Slice[u8], in ast: Ast, pat: u32, from
             widen_u64(node.end),
             in text.as_slice(),
         );
-        bind(inout scan, token, from, to);
+        if let Option::Some(token) = token {
+            bind(inout scan, token, from, to);
+        }
     } else if node.kind == P_TUPLE {
         for i in 0..list_len(in ast, node.a) {
             bind_pattern(inout scan, in src, in ast, list_at(in ast, node.a, i), from, to);
@@ -706,7 +709,9 @@ fn bind_parameter(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32, to:
         widen_u64(node.end),
         in text.as_slice(),
     );
-    bind(inout scan, token, at_u64(in scan.start.as_slice(), token), to);
+    if let Option::Some(token) = token {
+        bind(inout scan, token, at_u64(in scan.start.as_slice(), token), to);
+    }
 }
 
 // Binds the generic parameters of the list `generics`, visible in the item
@@ -728,15 +733,20 @@ fn bind_generics(
         // The declaration is the first token of that name after the item's
         // own name.
         let mut token = named_within(in scan, in src, from, to, in text.as_slice());
-        if token != NO_TOKEN_INDEX && role_of(in scan, token) == ROLE_DECLARATION {
-            token = named_within(
-                in scan,
-                in src,
-                at_u64(in scan.end.as_slice(), token),
-                to,
-                in text.as_slice(),
-            );
+        if let Option::Some(own) = token {
+            if role_of(in scan, own) == ROLE_DECLARATION {
+                token = named_within(
+                    in scan,
+                    in src,
+                    at_u64(in scan.end.as_slice(), own),
+                    to,
+                    in text.as_slice(),
+                );
+            }
         }
+        let Option::Some(token) = token else {
+            continue;
+        };
         bind(inout scan, token, at_u64(in scan.start.as_slice(), token), to);
         scan.generic_token.push(token);
     }
@@ -881,7 +891,7 @@ fn bind_expression(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32) {
         );
     } else if node.kind == E_HANDLE {
         // An empty scope still records the state's declaring token.
-        if node.b != NO_NODE {
+        if node.b != none() {
             bind_pattern(inout scan, in src, in ast, node.b, end, end);
         }
         for i in 0..list_len(in ast, node.e) {
@@ -889,7 +899,7 @@ fn bind_expression(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32) {
             let body = expr_at(in ast, clause.body);
             // The state is in scope in the operation clauses, behind the
             // names their patterns declare.
-            if node.b != NO_NODE && i != RETURN_CLAUSE {
+            if node.b != none() && i != RETURN_CLAUSE {
                 let mut from = widen_u64(body.start);
                 if list_len(in ast, clause.pats) != 0 {
                     let first = list_at(in ast, clause.pats, 0);
@@ -938,7 +948,7 @@ pub fn refs_scan(in text: Str, in module: Slice[u8]) -> Scan {
         bound_to: ChunkSeq::new[u64](),
         use_name: ChunkSeq::new[u64](),
         use_local: ChunkSeq::new[u64](),
-        use_module: ChunkSeq::new[u64](),
+        use_module: ChunkSeq::new[Option[u64]](),
         use_external: ChunkSeq::new[bool](),
         use_public: ChunkSeq::new[bool](),
         shorthand: ChunkSeq::new[u64](),
@@ -994,21 +1004,21 @@ pub fn refs_scan(in text: Str, in module: Slice[u8]) -> Scan {
 }
 
 // The identifier token that holds byte `at` or ends there.
-pub fn token_at(in scan: Scan, at: u64) -> u64 {
+pub fn token_at(in scan: Scan, at: u64) -> Option[u64] {
     let mut i = first_from(in scan, at +% 1);
     loop {
         if i == 0 {
-            return NO_TOKEN_INDEX;
+            return Option::None;
         }
         i = i -% 1;
         if at_u64(in scan.end.as_slice(), i) < at {
-            return NO_TOKEN_INDEX;
+            return Option::None;
         }
         if identifier(in scan, i) {
-            return i;
+            return Option::Some(i);
         }
     }
-    NO_TOKEN_INDEX
+    Option::None
 }
 
 // Whether token `i` is a handler clause's name: `name(..) =>` in clause
@@ -1062,22 +1072,22 @@ fn may_name(in scan: Scan, i: u64) -> bool {
 }
 
 // The declaring token of the local binding that token `i` refers to.
-pub fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> u64 {
+pub fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> Option[u64] {
     for k in 0..scan.alias_token.len() {
         if at_u64(in scan.alias_token.as_slice(), k) == i {
-            return at_u64(in scan.alias_of.as_slice(), k);
+            return Option::Some(at_u64(in scan.alias_of.as_slice(), k));
         }
     }
     for k in 0..scan.bound_token.len() {
         if at_u64(in scan.bound_token.as_slice(), k) == i {
-            return i;
+            return Option::Some(i);
         }
     }
     if !may_name(in scan, i) || before(in scan, i) == TK_COLON_COLON {
-        return NO_TOKEN_INDEX;
+        return Option::None;
     }
     let at = at_u64(in scan.start.as_slice(), i);
-    let mut found = NO_TOKEN_INDEX;
+    let mut found: Option[u64] = Option::None;
     let mut since: u64 = 0;
     for k in 0..scan.bound_token.len() {
         let from = at_u64(in scan.bound_from.as_slice(), k);
@@ -1085,8 +1095,8 @@ pub fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> u64 {
             continue;
         }
         let token = at_u64(in scan.bound_token.as_slice(), k);
-        if (found == NO_TOKEN_INDEX || from >= since) && spelled_alike(in scan, in src, token, i) {
-            found = token;
+        if (found.is_none() || from >= since) && spelled_alike(in scan, in src, token, i) {
+            found = Option::Some(token);
             since = from;
         }
     }
@@ -1096,7 +1106,7 @@ pub fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> u64 {
 // Whether token `i` declares or names a local binding, a generic parameter
 // among them.
 pub fn refs_is_local(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
-    local_of(in scan, in src, i) != NO_TOKEN_INDEX
+    local_of(in scan, in src, i).is_some()
 }
 
 // Whether token `token` declares a generic parameter.
@@ -1139,28 +1149,28 @@ fn path_head(in scan: Scan, in src: Slice[u8], last: u64) -> u64 {
     head
 }
 
-// The `@` that starts the package name ending at `head`, or NO_TOKEN_INDEX for
-// a path inside the package.
-fn package_sigil(in scan: Scan, in src: Slice[u8], head: u64) -> u64 {
+// The `@` that starts the package name ending at `head`, if the
+// path leaves the package.
+fn package_sigil(in scan: Scan, in src: Slice[u8], head: u64) -> Option[u64] {
     let mut i = head;
     loop {
         if i == 0 {
-            return NO_TOKEN_INDEX;
+            return Option::None;
         }
         let previous = i -% 1;
         if kind_of(in scan, previous) == TK_AT {
-            return previous;
+            return Option::Some(previous);
         }
         // `@scope/name` and hyphenated names.
         if i < 2
             || !(spells(in scan, in src, previous, in "/".as_bytes())
                 || spells(in scan, in src, previous, in "-".as_bytes()))
         {
-            return NO_TOKEN_INDEX;
+            return Option::None;
         }
         i = i -% 2;
     }
-    NO_TOKEN_INDEX
+    Option::None
 }
 
 fn join_segment(inout path: ChunkSeq[u8], in segment: Slice[u8]) {
@@ -1207,8 +1217,7 @@ fn path_base(in scan: Scan, in src: Slice[u8], head: u64, last: u64) -> (ChunkSe
 // need no import; a path to another package starts with `@`.
 fn written_path(in scan: Scan, in src: Slice[u8], last: u64) -> ChunkSeq[u8] {
     let head = path_head(in scan, in src, last);
-    let sigil = package_sigil(in scan, in src, head);
-    if sigil != NO_TOKEN_INDEX {
+    if let Option::Some(sigil) = package_sigil(in scan, in src, head) {
         let mut path = ChunkSeq::new[u8]();
         put(inout path, in PACKAGE_SIGIL);
         for i in (sigil +% 1)..(last +% 1) {
@@ -1237,10 +1246,9 @@ fn written_path(in scan: Scan, in src: Slice[u8], last: u64) -> ChunkSeq[u8] {
 }
 
 fn module_of_use(in scan: Scan, in src: Slice[u8], k: u64) -> ChunkSeq[u8] {
-    let token = at_u64(in scan.use_module.as_slice(), k);
-    if token == NO_TOKEN_INDEX {
+    let Option::Some(token) = scan.use_module.try_get(k).unwrap_or(Option::None) else {
         return ChunkSeq::new[u8]();
-    }
+    };
     written_path(in scan, in src, token)
 }
 
@@ -1255,7 +1263,7 @@ fn qualifier_of(in scan: Scan, in src: Slice[u8], i: u64) -> Option[ChunkSeq[u8]
         return Option::None;
     }
     let head = path_head(in scan, in src, last);
-    if package_sigil(in scan, in src, head) == NO_TOKEN_INDEX {
+    if package_sigil(in scan, in src, head).is_none() {
         for k in 0..scan.use_local.len() {
             if !spelled_alike(in scan, in src, at_u64(in scan.use_local.as_slice(), k), head) {
                 continue;
@@ -1285,7 +1293,7 @@ pub fn refs_external(in module: Slice[u8]) -> bool {
 
 fn item_symbol(sink name: ChunkSeq[u8], sink module: ChunkSeq[u8]) -> Symbol {
     let external = refs_external(in module.as_slice());
-    Symbol { kind: SYMBOL_ITEM, token: NO_TOKEN_INDEX, name, module, external }
+    Symbol { kind: SYMBOL_ITEM, token: Option::None, name, module, external }
 }
 
 // What the cursor at byte `at` of the module `module` stands on.
@@ -1295,10 +1303,7 @@ pub fn refs_symbol(
     at: u64,
     in module: Slice[u8],
 ) -> Option[Symbol] {
-    let i = token_at(in scan, at);
-    if i == NO_TOKEN_INDEX {
-        return Option::None;
-    }
+    let i = token_at(in scan, at)?;
     let mut name = ChunkSeq::new[u8]();
     put_token(inout name, in scan, in src, i);
     let role = role_of(in scan, i);
@@ -1321,7 +1326,7 @@ pub fn refs_symbol(
         return Option::None;
     }
     let local = local_of(in scan, in src, i);
-    if local != NO_TOKEN_INDEX {
+    if local.is_some() {
         return Option::Some(
             Symbol {
                 kind: SYMBOL_LOCAL,
@@ -1375,11 +1380,14 @@ fn declares_again(in scan: Scan, i: u64) -> bool {
 
 // The uses of the local `symbol`, its declaration first.
 pub fn refs_local_uses(in scan: Scan, in src: Slice[u8], in symbol: Symbol, inout spans: Spans) {
+    let Option::Some(token) = symbol.token else {
+        return;
+    };
     for i in 0..scan.kind.len() {
-        if i == symbol.token {
+        if i == token {
             add_span(inout spans, in scan, i, true, false);
         } else if identifier(in scan, i)
-            && spelled_alike(in scan, in src, i, symbol.token)
+            && spelled_alike(in scan, in src, i, token)
             && local_of(in scan, in src, i) == symbol.token
         {
             // A later alternative of an or-pattern declares the name again.
@@ -1616,7 +1624,7 @@ pub fn refs_item_uses(
                 alias = renamed.try_get(k).unwrap_or(false);
             }
         }
-        if names_item && local_of(in scan, in src, i) == NO_TOKEN_INDEX {
+        if names_item && local_of(in scan, in src, i).is_none() {
             add_span(inout spans, in scan, i, false, alias);
         }
     }

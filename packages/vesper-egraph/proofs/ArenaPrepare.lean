@@ -51,7 +51,7 @@ theorem preparation_calls (get : ReadCall) (plus : AddCall) (b : SessionBuilder)
       prepare (readFields get) (addFields plus) b ptr ctx depth buffer off := by
   cases buffer <;> rfl
 
-private theorem load_frame {k : Nat} {b : SessionBuilder} {ptr : Ty}
+theorem load_frame {k : Nat} {b : SessionBuilder} {ptr : Ty}
     {flags : UInt32} {x : Value} {off : Int32} {out : Binding}
     (run : «ins_load$fuel» k b ptr flags x off = some out) :
     { b with raw := out.2.raw } = out.2 := by

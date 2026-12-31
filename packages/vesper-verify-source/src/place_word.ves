@@ -67,7 +67,6 @@ use self::word_region::{
     IterationCharge,
     LoopTrace,
     MARK_IDENTITY_WORDS,
-    NO_CHECKPOINT,
     NestedCharge,
     PrefixCharge,
     REGION_WORD_WIDTH,
@@ -111,7 +110,7 @@ const MAX_NESTED_REGION_RANK: u64 = 64;
 const MAX_CHARGED_LOOP_DEPTH: u64 = 3;
 const EXIT_WORDS: u64 = 2;
 const EMPTY_CALL_WORDS: u64 = 4;
-const CALL_ARGUMENT_COUNT: u64 = 1;
+pub const CALL_ARGUMENT_COUNT: u64 = 1;
 const CALL_ARGUMENT_WORDS: u64 = 4;
 const CALL_ARGUMENT_MODE: u64 = 2;
 const CALL_ARGUMENT_VALUE: u64 = 3;
@@ -119,8 +118,20 @@ const CALL_ARGUMENT_ROOT: u64 = 4;
 const CALL_ARGUMENT_PATH: u64 = 5;
 const HEADER_WORDS: u64 = 4;
 const INCOMING_WORDS: u64 = 2;
+// An Option word is its payload bits followed by one tag bit.
+const OPTION_TAG_WORDS: u64 = 1;
+// A match terminator is its value, the arm count and each arm's pattern and
+// target block.
+const MATCH_ARMS: u64 = 2;
+const OPTION_ARMS: u64 = 2;
+// Offsets in a constructor pattern: its name, its field count, and the kind
+// and bound name of its one field's pattern.
+const PATTERN_NAME: u64 = 3;
+const PATTERN_FIELD_COUNT: u64 = 5;
+const PATTERN_PAYLOAD: u64 = 7;
+const PATTERN_PAYLOAD_NAME: u64 = 10;
 const BRANCH_WORDS: u64 = 3;
-const NO_TARGET: u64 = 2;
+const TARGET_IF_NO: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
 const DIAMOND_PREDECESSORS: u64 = 2;
 pub copy enum SliceJoins {
@@ -555,7 +566,7 @@ pub fn typed_width(in l: L, ty: u64) -> u64 {
     type_width(in l.ctx.names, node.name)
 }
 
-fn matches_word(in l: L, ty: u64, width: u64, signed: bool) -> bool {
+pub fn matches_word(in l: L, ty: u64, width: u64, signed: bool) -> bool {
     if !signed {
         return typed_width(in l, ty) == width;
     }
@@ -566,6 +577,26 @@ fn matches_word(in l: L, ty: u64, width: u64, signed: bool) -> bool {
     node.kind == TyKind::Named
         && node.n == 0
         && signed_type_width(in l.ctx.names, node.name) == width
+}
+
+// Whether `inst` casts the value `operand` to an unsigned word. The compiler
+// types a literal argument of such a cast `i64` in an unsigned function, and the
+// cast keeps the low bits of a value that is not negative.
+fn unsigned_cast_of(in l: L, inst: InstRow, operand: u32) -> bool {
+    if inst.op != Op::Unary
+        || inst.n != UNARY_WORDS
+        || inst.fallible != 0
+        || l.program.tag(inst.a) != Tag::Name
+        || l.program.tag(inst.a +% 1) != Tag::Value
+        || l.program.op(inst.a +% 1) != widen_u64(operand)
+    {
+        return false;
+    }
+    let symbol = wrapping_u32(l.program.op(inst.a));
+    l.ctx.names.spells(symbol, in WIDEN_UNSIGNED.as_bytes())
+        || l.ctx.names.spells(symbol, in TRUNCATE_UNSIGNED.as_bytes())
+        || l.ctx.names.spells(symbol, in TRUNCATE_HALF.as_bytes())
+        || l.ctx.names.spells(symbol, in TRUNCATE_BYTE.as_bytes())
 }
 
 // The width of the signed integer type `ty`, or zero when it is not one.
@@ -1863,7 +1894,7 @@ fn loop_step(
                     && !body.early_exit
                     && !body.nested_loop
                     && scope.growth == Option::None
-                    && scope.checkpoint == NO_CHECKPOINT
+                    && scope.checkpoint.is_none()
                 {
                     // With no inner loop, each allocation site executes at most
                     // once per paid iteration. Charge the live prefix separately.
@@ -2096,7 +2127,7 @@ fn region_call(
         Action::RegionClose(cap) => {
             match state.regions.pop() {
                 Option::Some(scope) => {
-                    if scope.capability != cap || scope.checkpoint != NO_CHECKPOINT {
+                    if scope.capability != cap || scope.checkpoint.is_some() {
                         return Option::None;
                     }
                 },
@@ -2188,9 +2219,10 @@ fn region_call(
                 saved_post_growth_bytes: scope.post_growth_bytes,
                 first_after_checkpoint: scope.next_box,
             });
-            scope.checkpoint = state.checkpoints.len();
+            let minted = state.checkpoints.len();
+            scope.checkpoint = Option::Some(minted);
             bits.push(scope.identity);
-            bits.push(scope.checkpoint);
+            bits.push(minted);
             if !state.regions.try_set(index, scope) {
                 return Option::None;
             }
@@ -2199,14 +2231,16 @@ fn region_call(
             let (index, previous) = region_scope(in state, cap)?;
             let mut scope = previous;
             let mark = ssa(in state.keys.as_slice(), in state.words.as_slice(), key)?;
-            if scope.checkpoint == NO_CHECKPOINT
-                || mark.len() != MARK_IDENTITY_WORDS
+            let Option::Some(checkpoint) = scope.checkpoint else {
+                return Option::None;
+            };
+            if mark.len() != MARK_IDENTITY_WORDS
                 || mark.try_get(0) != Option::Some(scope.identity)
-                || mark.try_get(1) != Option::Some(scope.checkpoint)
+                || mark.try_get(1) != Option::Some(checkpoint)
             {
                 return Option::None;
             }
-            let saved = state.checkpoints.try_get(scope.checkpoint -% 1)?;
+            let saved = state.checkpoints.try_get(checkpoint -% 1)?;
             if rewind {
                 scope.used = saved.saved_bytes;
                 scope.post_growth_bytes = saved.saved_post_growth_bytes;
@@ -2303,11 +2337,132 @@ fn branch_targets(in l: L, block: BlockRow) -> Option[(u64, u64)] {
         return Option::None;
     }
     let yes = block.ta +% 1;
-    let no = block.ta +% NO_TARGET;
+    let no = block.ta +% TARGET_IF_NO;
     if l.program.tag(yes) != Tag::Block || l.program.tag(no) != Tag::Block {
         return Option::None;
     }
     Option::Some((l.program.op(yes), l.program.op(no)))
+}
+
+// The arms taken by a present and by an absent value of a match on Option.
+// Each variant has its own arm, or the last arm catches it.
+fn option_targets(in l: L, block: BlockRow) -> Option[(u64, u64)] {
+    if block.term != Term::Match
+        || block.tn < MATCH_ARMS
+        || l.program.tag(block.ta) != Tag::Value
+        || l.program.op(block.ta +% 1) != OPTION_ARMS
+    {
+        return Option::None;
+    }
+    let mut present: Option[u64] = Option::None;
+    let mut absent: Option[u64] = Option::None;
+    let mut at = block.ta +% MATCH_ARMS;
+    for arm in 0..OPTION_ARMS {
+        let kind = l.program.op(at);
+        let end = @vesper/place-ir::pattern_end(in l.program, at);
+        if end >= (block.ta +% block.tn) || l.program.tag(end) != Tag::Block {
+            return Option::None;
+        }
+        let target = l.program.op(end);
+        if kind == Pat::Constructor {
+            let some = option_pattern(in l, at)?;
+            if some {
+                if let Option::Some(_) = present {
+                    return Option::None;
+                }
+                present = Option::Some(target);
+            } else {
+                if let Option::Some(_) = absent {
+                    return Option::None;
+                }
+                absent = Option::Some(target);
+            }
+        } else if (kind == Pat::Wild || kind == Pat::Bind) && (arm +% 1) == OPTION_ARMS {
+            if present == Option::None {
+                present = Option::Some(target);
+            } else {
+                absent = Option::Some(target);
+            }
+        } else {
+            return Option::None;
+        }
+        at = end +% 1;
+    }
+    Option::Some((present?, absent?))
+}
+
+// Whether the constructor pattern at `at` is `Some` of a name or a wildcard,
+// or `None`. Any other pattern is refused.
+fn option_pattern(in l: L, at: u64) -> Option[bool] {
+    let name = wrapping_u32(l.program.op(at +% PATTERN_NAME));
+    let fields = l.program.op(at +% PATTERN_FIELD_COUNT);
+    if fields == 0 && l.ctx.names.spells(name, in self::word_option::NONE_CTOR.as_bytes()) {
+        return Option::Some(false);
+    }
+    if fields != 1 || !l.ctx.names.spells(name, in self::word_option::SOME_CTOR.as_bytes()) {
+        return Option::None;
+    }
+    let inner = l.program.op(at +% PATTERN_PAYLOAD);
+    if inner == Pat::Bind || inner == Pat::Wild {
+        Option::Some(true)
+    } else {
+        Option::None
+    }
+}
+
+// The pattern binding that opens an arm of a match on Option. It holds only
+// in the block its own match reaches, so the tag is already known there.
+fn bind_option_arm(
+    in l: L,
+    inout state: State,
+    id: u64,
+    block: BlockRow,
+    inst: InstRow,
+) -> Option[bool] {
+    let f = state.function;
+    let value = inst.a;
+    let pattern = value +% 1;
+    if l.program.tag(value) != Tag::Value
+        || l.program.op(block.ha +% 1) != 1
+        || l.program.tag(block.ha +% INCOMING_WORDS) != Tag::Block
+    {
+        return Option::None;
+    }
+    let from = l.program.op(block.ha +% INCOMING_WORDS);
+    if from >= f.bc {
+        return Option::None;
+    }
+    let matched = l.program.block(f.b0 +% from);
+    let (present, absent) = option_targets(in l, matched)?;
+    if l.program.op(matched.ta) != l.program.op(value) {
+        return Option::None;
+    }
+    let some = option_pattern(in l, pattern)?;
+    if id != (if some { present } else { absent }) {
+        return Option::None;
+    }
+    if !some || l.program.op(pattern +% PATTERN_PAYLOAD) == Pat::Wild {
+        return Option::Some(true);
+    }
+    let name = pattern +% PATTERN_PAYLOAD_NAME;
+    if l.program.tag(name) != Tag::Name {
+        return Option::None;
+    }
+    let root = l.program.op(name);
+    for previous in state.roots {
+        if previous == root {
+            return Option::None;
+        }
+    }
+    let mut bits = ssa(in state.keys.as_slice(), in state.words.as_slice(), l.program.op(value))?;
+    if bits.len() != (state.width +% OPTION_TAG_WORDS) {
+        return Option::None;
+    }
+    bits.truncate(state.width);
+    state.roots.push(root);
+    state.writable.push(false);
+    state.slots.push(sink bits);
+    Option::Some(true)
 }
 
 fn diamond_join(in l: L, f: FnRow, entry: u64, yes: u64, no: u64) -> Option[(u64, u64)] {
@@ -2818,8 +2973,16 @@ fn path(
             state.words.push(sink option);
             continue;
         }
-        if inst.op == Op::Data && state.optional_result {
-            let present = match self::word_option::constructor(in l, inst, state.width) {
+        if inst.op == Op::Data
+            && (state.optional_result
+                || self::word_option::typed_option(in l, inst.ty, state.width, state.signed))
+        {
+            let present = match self::word_option::constructor(
+                in l,
+                inst,
+                state.width,
+                state.signed,
+            ) {
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
@@ -2888,6 +3051,18 @@ fn path(
             state.slots.push(sink value);
             state.keys.push(widen_u64(inst.dest));
             state.words.push(sink bits);
+            continue;
+        }
+        // An arm that catches the rest of a match binds nothing with `_`.
+        if inst.op == Op::Bind && inst.n > 1 && l.program.op(first) == Pat::Wild {
+            continue;
+        }
+        if inst.op == Op::Bind && inst.n > 1 && l.program.op(first) == Pat::Constructor {
+            if i != block.i0
+                || bind_option_arm(in l, inout state, id, block, inst) != Option::Some(true)
+            {
+                return Option::None;
+            }
             continue;
         }
         if inst.op == Op::Bind {
@@ -3007,8 +3182,12 @@ fn path(
                 state.words.push(sink bits);
                 continue;
             }
-            if state.optional_result && bits.len() == state.result_width {
-                if !self::word_option::typed_option(in l, inst.ty, state.width) {
+            let option_words = state.width +% OPTION_TAG_WORDS;
+            if (state.optional_result && bits.len() == state.result_width)
+                || (bits.len() == option_words
+                    && self::word_option::typed_option(in l, inst.ty, state.width, state.signed))
+            {
+                if !self::word_option::typed_option(in l, inst.ty, state.width, state.signed) {
                     return Option::None;
                 }
                 state.keys.push(widen_u64(inst.dest));
@@ -3152,7 +3331,15 @@ fn path(
             // function's: a local of another width wraps where it wraps at run time, and
             // the operations below refuse a word of a width they do not model.
             let unsigned = mixed && unsigned_double_word(in l, widen_u64(inst.ty));
-            let literal_width = if state.signed && !unsigned {
+            let cast_only = !state.signed
+                && high == 0
+                && (value >> (DOUBLE_BITS -% 1)) == 0
+                && i +% 1 < block.i0 +% block.ic
+                && signed_word_width(in l, widen_u64(inst.ty)) == DOUBLE_BITS
+                && unsigned_cast_of(in l, l.program.inst(i +% 1), inst.dest);
+            let literal_width = if cast_only {
+                DOUBLE_BITS
+            } else if state.signed && !unsigned {
                 signed_word_width(in l, widen_u64(inst.ty))
             } else {
                 typed_width(in l, widen_u64(inst.ty))
@@ -3614,13 +3801,21 @@ fn path(
             stop,
         );
     }
-    let (yes, no) = branch_targets(in l, block)?;
+    // A match on an Option word branches on its tag.
+    let matching = block.term == Term::Match;
+    let (yes, no) = if matching {
+        option_targets(in l, block)?
+    } else {
+        branch_targets(in l, block)?
+    };
     let condition = match ssa(
         in state.keys.as_slice(),
         in state.words.as_slice(),
         l.program.op(block.ta),
     ) {
-        Option::Some(v) => if v.len() == 1 {
+        Option::Some(v) => if matching && v.len() == (state.width +% OPTION_TAG_WORDS) {
+            v.try_get(state.width).unwrap_or(0)
+        } else if !matching && v.len() == 1 {
             v.try_get(0).unwrap_or(0)
         } else {
             return Option::None;

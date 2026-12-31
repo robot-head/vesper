@@ -49,8 +49,6 @@ use self::world::{
     text,
 };
 
-const NONE: u64 = 18446744073709551615;
-
 const MODE_COPY: u64 = 0;
 const MODE_AFFINE: u64 = 1;
 const MODE_LINEAR: u64 = 2;
@@ -111,13 +109,19 @@ struct X {
     eff_linear: ChunkSeq[u64],
 }
 
-// The index of name `s`/`l` among the sorted keys, or NONE.
-fn find(in b: Slice[u8], in starts: ChunkSeq[u64], in lens: ChunkSeq[u64], s: u64, l: u64) -> u64 {
+// The index of name `s`/`l` among the sorted keys.
+fn find(
+    in b: Slice[u8],
+    in starts: ChunkSeq[u64],
+    in lens: ChunkSeq[u64],
+    s: u64,
+    l: u64,
+) -> Option[u64] {
     let mut lo: u64 = 0;
     let mut hi = starts.len();
     loop {
         if lo >= hi {
-            break NONE;
+            break Option::None;
         }
         let mid = wrapping_shr_u64(lo +% hi, 1);
         let c = cmp_bytes(
@@ -133,37 +137,43 @@ fn find(in b: Slice[u8], in starts: ChunkSeq[u64], in lens: ChunkSeq[u64], s: u6
         } else if c > 0 {
             hi = mid;
         } else {
-            break mid;
+            break Option::Some(mid);
         }
     }
 }
 
-fn adt_find(in b: Slice[u8], in x: X, s: u64, l: u64) -> u64 {
+fn adt_find(in b: Slice[u8], in x: X, s: u64, l: u64) -> Option[u64] {
     find(in b, in x.adt_start, in x.adt_len, s, l)
 }
 
-fn eff_find(in b: Slice[u8], in x: X, s: u64, l: u64) -> u64 {
+fn eff_find(in b: Slice[u8], in x: X, s: u64, l: u64) -> Option[u64] {
     find(in b, in x.eff_start, in x.eff_len, s, l)
 }
 
-// The generic named `s`/`l` in the list at `gp` (NONE: no binders): its
-// index, row flag and bound; the index is NONE when there is none. With
+// A binder of a generic list: its index, row flag and bound.
+copy struct Binder {
+    index: u64,
+    row: bool,
+    bound: u64,
+}
+
+// The generic named `s`/`l` in the list at `gp`, None without binders. With
 // `rows`, only row binders match.
-fn generic(in b: Slice[u8], gp: u64, s: u64, l: u64, rows: bool) -> (u64, bool, u64) {
-    if gp == NONE {
-        return (NONE, false, 0);
-    }
-    let mut p = gp;
+fn generic(in b: Slice[u8], gp: Option[u64], s: u64, l: u64, rows: bool) -> Option[Binder] {
+    let mut p = match gp {
+        Option::Some(at) => at,
+        Option::None => return Option::None,
+    };
     let n = num(in b, inout p);
     for i in 0..n {
         let (ns, nl) = text(in b, inout p);
         let row = num(in b, inout p) == 1;
         let bound = num(in b, inout p);
         if (row || !rows) && same(in b, ns, nl, s, l) {
-            return (i, row, bound);
+            return Option::Some(Binder { index: i, row, bound });
         }
     }
-    (NONE, false, 0)
+    Option::None
 }
 
 // These affine, unary constructors are intrinsic. No ADT declaration
@@ -540,16 +550,30 @@ fn put_id(inout r#out: ChunkSeq[u8], in b: Slice[u8], in x: X, in kind: Str, s: 
     }
     let ty = cmp_bytes(in k, 0, k.len(), in "type".as_bytes(), 0, 4) == 0;
     let effect = cmp_bytes(in k, 0, k.len(), in "effect".as_bytes(), 0, 6) == 0;
-    let builtin = (ty
-        && (is_name(in b, s, l, "Option")
-            || is_name(in b, s, l, "Result")
-            || is_name(in b, s, l, "RuntimeError")
-            || is_name(in b, s, l, "ArithOverflow")
-            || x.origins.type_origin(adt_find(in b, in x, s, l)) == TypeOrigin::TypeFromPrelude))
-        || (effect
-            && (is_name(in b, s, l, "Fail")
-                || x.origins.prelude_effects.try_get(eff_find(in b, in x, s, l)).unwrap_or(false)
-                || (eff_find(in b, in x, s, l) == NONE && builtin_effect(in b, s, l))));
+    let builtin = (
+        ty
+            && (
+                is_name(in b, s, l, "Option")
+                    || is_name(in b, s, l, "Result")
+                    || is_name(in b, s, l, "RuntimeError")
+                    || is_name(in b, s, l, "ArithOverflow")
+                    || match adt_find(in b, in x, s, l)
+                {
+                    Option::Some(adt) => x.origins.type_origin(adt) == TypeOrigin::TypeFromPrelude,
+                    Option::None => false,
+                }
+            )
+    )
+        || (
+            effect
+                && (
+                    is_name(in b, s, l, "Fail") || match eff_find(in b, in x, s, l) {
+                        Option::Some(effect) =>
+                            x.origins.prelude_effects.try_get(effect).unwrap_or(false),
+                        Option::None => builtin_effect(in b, s, l),
+                    }
+                )
+        );
     if builtin {
         r#out.extend(in BUILTIN_PACKAGE.as_bytes());
     } else {
@@ -852,12 +876,11 @@ fn primitive_type(inout j.{depth, open, r#out, pretty}: J, in name: Str) {
 }
 
 // `refers_to`: whether the type at `p` names one of the generics at `gp`.
-fn refers(in b: Slice[u8], inout p: u64, gp: u64) -> bool {
+fn refers(in b: Slice[u8], inout p: u64, gp: Option[u64]) -> bool {
     let tag = num(in b, inout p);
     if tag == T_NAMED {
         let (s, l) = text(in b, inout p);
-        let (index, _, _) = generic(in b, gp, s, l, false);
-        let mut r = index != NONE;
+        let mut r = generic(in b, gp, s, l, false).is_some();
         let n = num(in b, inout p);
         for _ in 0..n {
             if refers(in b, inout p, gp) {
@@ -899,11 +922,8 @@ fn refers(in b: Slice[u8], inout p: u64, gp: u64) -> bool {
         }
         let tail = num(in b, inout p) == 1;
         let (s, l) = text(in b, inout p);
-        if tail {
-            let (index, _, _) = generic(in b, gp, s, l, false);
-            if index != NONE {
-                r = true;
-            }
+        if tail && generic(in b, gp, s, l, false).is_some() {
+            r = true;
         }
         num(in b, inout p);
         r
@@ -913,13 +933,12 @@ fn refers(in b: Slice[u8], inout p: u64, gp: u64) -> bool {
 }
 
 // `Exporter::ty_mode` of the type at `p`.
-fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64, in h: Header) -> u64 {
+fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: Option[u64], in h: Header) -> u64 {
     let tag = num(in b, inout p);
     if tag == T_NAMED {
         let (s, l) = text(in b, inout p);
-        let (index, _, bound) = generic(in b, gp, s, l, false);
-        let mut m = if index != NONE {
-            bound | binder_axes(in h, index)
+        let mut m = if let Option::Some(binder) = generic(in b, gp, s, l, false) {
+            binder.bound | binder_axes(in h, binder.index)
         } else if is_name(in b, s, l, "String")
             || is_name(in b, s, l, "Str")
             || !sequence_name(in b, s, l).is_empty()
@@ -928,11 +947,9 @@ fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64, in h: Header) -> u64
         } else if !primitive(in b, s, l).is_empty() {
             MODE_COPY
         } else {
-            let a = adt_find(in b, in x, s, l);
-            if a != NONE {
-                word(in x.adt_mode.as_slice(), a)
-            } else {
-                MODE_LINEAR
+            match adt_find(in b, in x, s, l) {
+                Option::Some(a) => word(in x.adt_mode.as_slice(), a),
+                Option::None => MODE_LINEAR,
             }
         };
         let n = num(in b, inout p);
@@ -963,27 +980,27 @@ fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64, in h: Header) -> u64
     }
 }
 
-fn ty_mode_at(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> u64 {
+fn ty_mode_at(in b: Slice[u8], in x: X, p: u64, gp: Option[u64], in h: Header) -> u64 {
     let mut q = p;
     ty_mode(in b, in x, inout q, gp, in h)
 }
 
 // `Exporter::ty` of the type at `p`.
-fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
+fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: Option[u64]) {
     let start = p;
     let tag = num(in b, inout p);
     if tag == T_NAMED {
         let (s, l) = text(in b, inout p);
         let n = num(in b, inout p);
-        let (index, row, _) = generic(in b, gp, s, l, false);
+        let binder = generic(in b, gp, s, l, false);
         let prim = primitive(in b, s, l);
         let a = adt_find(in b, in x, s, l);
-        if index != NONE {
-            if n == 0 && !row {
+        if let Option::Some(binder) = binder {
+            if n == 0 && !binder.row {
                 begin_object(inout j);
                 member(inout j, "kind", "parameter");
                 key(inout j, "index");
-                write_u64(inout j.r#out, index);
+                write_u64(inout j.r#out, binder.index);
                 end_object(inout j);
             } else {
                 unsupported_type(inout j, "row or applied generic in value type");
@@ -996,13 +1013,19 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
             }
         } else {
             let sequence = sequence_name(in b, s, l);
-            if (a != NONE && word(in x.adt_generics.as_slice(), a) == n)
-                || (a == NONE && n == 1 && sequence.len() > 0)
-            {
+            let fits = match a {
+                Option::Some(adt) => word(in x.adt_generics.as_slice(), adt) == n,
+                Option::None => n == 1 && sequence.len() > 0,
+            };
+            if fits {
                 begin_object(inout j);
                 member(inout j, "kind", "named");
                 key(inout j, "name");
-                if a == NONE {
+                if let Option::Some(adt) = a {
+                    j.references.push(adt);
+                    let id = type_id(in b, in x, adt);
+                    bytes_value(inout j, in id.as_slice(), 0, id.len());
+                } else {
                     let slot = if sequence.as_bytes().eq(in SEQUENCE.as_bytes()) {
                         REF_CHUNK
                     } else if sequence.as_bytes().eq(in SLICE.as_bytes()) {
@@ -1012,10 +1035,6 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
                     };
                     j.references.push(x.adt_start.len() +% slot);
                     str_value(inout j, in sequence);
-                } else {
-                    j.references.push(a);
-                    let id = type_id(in b, in x, a);
-                    bytes_value(inout j, in id.as_slice(), 0, id.len());
                 }
                 key(inout j, "arguments");
                 begin_array(inout j);
@@ -1095,7 +1114,7 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
                 begin_object(inout j);
                 member(inout j, "pass", pass_name(pass));
                 key(inout j, "ty");
-                ty(inout j, in b, in x, inout p, NONE);
+                ty(inout j, in b, in x, inout p, Option::None);
                 key(inout j, "projection");
                 all_projection(inout j);
                 end_object(inout j);
@@ -1103,11 +1122,11 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
             end_array(inout j);
             let result = p;
             key(inout j, "result");
-            ty(inout j, in b, in x, inout p, NONE);
+            ty(inout j, in b, in x, inout p, Option::None);
             mode_member(
                 inout j,
                 "result_mode",
-                ty_mode_at(in b, in x, result, NONE, in empty_header()),
+                ty_mode_at(in b, in x, result, Option::None, in empty_header()),
             );
             key(inout j, "effects");
             begin_object(inout j);
@@ -1178,7 +1197,7 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> Str
         let (s, l) = text(in b, inout q);
         let e = eff_find(in b, in x, s, l);
         let m = meter(in b, q);
-        if e == NONE && !m.graded && !builtin_effect(in b, s, l) {
+        if e == Option::None && !m.graded && !builtin_effect(in b, s, l) {
             return "unresolved effect declaration";
         }
         if m.graded && !m.has_ceiling {
@@ -1186,7 +1205,7 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> Str
             for fact in h.grades {
                 if fact.position == index
                     && fact.value.exact == m.exact
-                    && fact.name.as_str().as_bytes().eq(in b[s..s +% l])
+                    && fact.name.as_bytes().eq(in b[s..s +% l])
                 {
                     known = true;
                 }
@@ -1195,10 +1214,9 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> Str
                 return "the resource bound is not representable in this interface";
             }
         }
-        let expected = if e == NONE {
-            builtin_arity(in b, s, l)
-        } else {
-            word(in x.eff_generics.as_slice(), e)
+        let expected = match e {
+            Option::Some(effect) => word(in x.eff_generics.as_slice(), effect),
+            Option::None => builtin_arity(in b, s, l),
         };
         if expected != m.args {
             return "effect argument arity mismatch";
@@ -1210,11 +1228,8 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> Str
     }
     let tail = num(in b, inout q) == 1;
     let (s, l) = text(in b, inout q);
-    if tail {
-        let (index, _, _) = generic(in b, gp, s, l, true);
-        if index == NONE {
-            return "unresolved effect row binder";
-        }
+    if tail && generic(in b, Option::Some(gp), s, l, true) == Option::None {
+        return "unresolved effect row binder";
     }
     ""
 }
@@ -1298,7 +1313,7 @@ fn effects(
         num(in b, inout q);
         for _ in 0..m.args {
             elem(inout j);
-            ty(inout j, in b, in x, inout q, gp);
+            ty(inout j, in b, in x, inout q, Option::Some(gp));
         }
         end_array(inout j);
         member(inout j, "resumption", resumption_name(word(in linear.as_slice(), i) == 1));
@@ -1339,9 +1354,10 @@ fn effects(
     key(inout j, "row_variables");
     begin_array(inout j);
     if tail {
-        let (index, _, _) = generic(in b, gp, ts, tl, true);
         elem(inout j);
-        write_u64(inout j.r#out, index);
+        if let Option::Some(binder) = generic(in b, Option::Some(gp), ts, tl, true) {
+            write_u64(inout j.r#out, binder.index);
+        }
     }
     end_array(inout j);
     // Written only for a function that promises not to grow the heap.
@@ -1371,13 +1387,10 @@ fn effect_keys(
         let e = eff_find(in b, in x, s, l);
         let m = meter(in b, p);
         // A builtin never aborts the computation it measures.
-        linear.push(
-            if e == NONE {
-                1
-            } else {
-                word(in x.eff_linear.as_slice(), e)
-            }
-        );
+        linear.push(match e {
+            Option::Some(effect) => word(in x.eff_linear.as_slice(), effect),
+            Option::None => 1,
+        });
         args_at.push(p);
         let args = num(in b, inout p);
         // The identity: the effect and the compact JSON of its own arguments.
@@ -1388,7 +1401,7 @@ fn effect_keys(
         // module path in the capability identity and in the effect.
         let imported = l >= MODULE_PULSE.len()
             && b[s +% l -% MODULE_PULSE.len()..s +% l].eq(in MODULE_PULSE.as_bytes());
-        if e == NONE && !imported {
+        if e == Option::None && !imported {
             pool.extend(in BUILTIN_PACKAGE.as_bytes());
             pool.extend(in EFFECT_PATH.as_bytes());
             pool.extend(in b[s..s +% l]);
@@ -1401,7 +1414,7 @@ fn effect_keys(
         begin_array(inout c);
         for _ in 0..m.args {
             elem(inout c);
-            ty(inout c, in b, in x, inout p, gp);
+            ty(inout c, in b, in x, inout p, Option::Some(gp));
         }
         for _ in m.args..args {
             skip_ty(in b, inout p);
@@ -1513,7 +1526,7 @@ fn function(
         if ranged {
             skip_ty(in b, inout p);
         } else {
-            ty(inout j, in b, in x, inout p, gp);
+            ty(inout j, in b, in x, inout p, Option::Some(gp));
         }
         if place.mutable {
             let mut updated = ranged;
@@ -1526,7 +1539,7 @@ fn function(
                 key(inout j, "output_ty");
                 if !contract_range(inout j, in h, output_column(index)) {
                     let mut q = before;
-                    ty(inout j, in b, in x, inout q, gp);
+                    ty(inout j, in b, in x, inout q, Option::Some(gp));
                 }
             }
         }
@@ -1540,9 +1553,13 @@ fn function(
     if contract_range(inout j, in h, RESULT) {
         skip_ty(in b, inout p);
     } else {
-        ty(inout j, in b, in x, inout p, gp);
+        ty(inout j, in b, in x, inout p, Option::Some(gp));
     }
-    mode_member(inout j, in "result_mode", ty_mode_at(in b, in x, result, gp, in h) | h.axes);
+    mode_member(
+        inout j,
+        in "result_mode",
+        ty_mode_at(in b, in x, result, Option::Some(gp), in h) | h.axes,
+    );
     key(inout j, "effects");
     effects(inout j, in b, in x, inout p, gp, heap_free, in h);
     clauses(inout j, in h, true);
@@ -1728,16 +1745,17 @@ fn variants(inout j: J, in b: Slice[u8], in x: X, q: u64, gp: u64, count: u64) {
     vs.resize(count, 0);
     vl.resize(count, 0);
     vat.resize(count, 0);
+    let mut at = q;
     for i in 0..count {
-        let (s, l) = text(in b, inout q);
+        let (s, l) = text(in b, inout at);
         let _ = vs.try_set(i, s);
         let _ = vl.try_set(i, l);
-        let _ = vat.try_set(i, q);
-        num(in b, inout q);
-        let fields = num(in b, inout q);
+        let _ = vat.try_set(i, at);
+        num(in b, inout at);
+        let fields = num(in b, inout at);
         for _ in 0..fields {
-            text(in b, inout q);
-            skip_ty(in b, inout q);
+            text(in b, inout at);
+            skip_ty(in b, inout at);
         }
     }
     begin_object(inout j);
@@ -1755,7 +1773,7 @@ fn variants(inout j: J, in b: Slice[u8], in x: X, q: u64, gp: u64, count: u64) {
             for _ in 0..fields {
                 text(in b, inout r);
                 elem(inout j);
-                ty(inout j, in b, in x, inout r, gp);
+                ty(inout j, in b, in x, inout r, Option::Some(gp));
             }
             end_array(inout j);
         }
@@ -1770,12 +1788,13 @@ fn named_fields(inout j: J, in b: Slice[u8], in x: X, q: u64, gp: u64, count: u6
     fs.resize(count, 0);
     fl.resize(count, 0);
     fat.resize(count, 0);
+    let mut at = q;
     for i in 0..count {
-        let (s, l) = text(in b, inout q);
+        let (s, l) = text(in b, inout at);
         let _ = fs.try_set(i, s);
         let _ = fl.try_set(i, l);
-        let _ = fat.try_set(i, q);
-        skip_ty(in b, inout q);
+        let _ = fat.try_set(i, at);
+        skip_ty(in b, inout at);
     }
     begin_object(inout j);
     let order = map_order(in b, in fs, in fl);
@@ -1783,7 +1802,7 @@ fn named_fields(inout j: J, in b: Slice[u8], in x: X, q: u64, gp: u64, count: u6
         let f = word(in order.as_slice(), k);
         key_bytes(inout j, in b, word(in fs.as_slice(), f), word(in fl.as_slice(), f));
         let mut r = word(in fat.as_slice(), f);
-        ty(inout j, in b, in x, inout r, gp);
+        ty(inout j, in b, in x, inout r, Option::Some(gp));
     }
     end_object(inout j);
 }
@@ -2732,8 +2751,8 @@ fn export_keys(
                     if num(in b, inout cursor) == T_NAMED {
                         let (s, l) = text(in b, inout cursor);
                         let state = adt_find(in b, in x, s, l);
-                        if state != NONE {
-                            let _ = internal.try_set(state, true);
+                        if let Option::Some(adt) = state {
+                            let _ = internal.try_set(adt, true);
                         }
                     }
                 }

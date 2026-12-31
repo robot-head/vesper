@@ -1,4 +1,5 @@
 use @vesper-std/sugar::guard;
+use @vesper/bench-abi::CLIF_COUNTS_PREFIX;
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/check-data::util::{
@@ -84,6 +85,7 @@ use @vesper/cranelift-native::api::{
     invalid,
     isa_triple_arch,
     keep_packets,
+    module_counted_clif,
     module_encoder,
     module_error_text,
     module_finish,
@@ -310,8 +312,6 @@ const CALLS_REFUSED: u64 = 18446744073709551615;
 // An instance's call words entry: its index and call count, before the
 // words.
 const CALL_HEADER_WORDS: u64 = 2;
-// The function words carry no pointer type (`function_words`'s 0).
-const NO_POINTER_TYPE: u32 = 0;
 // A program function with no body plan.
 const NO_PLAN: u64 = 18446744073709551615;
 // A body plan entry's function and word count, before its words.
@@ -812,7 +812,7 @@ fn define_one(
         // moves the heap is not given the automatic rewind at its return,
         // which would free the builder batched below.
         let words_from = stage2_heap_mark();
-        let words_len = function_words_len(inout b, FIRST_SEGMENT_FLAGS, NO_POINTER_TYPE);
+        let words_len = function_words_len(inout b, FIRST_SEGMENT_FLAGS, Option::None);
         stage2_heap_reset(words_from);
         if plan_words > WORKER_PLAN_WORDS || words_len > WORKER_WORDS_BYTES {
             batch_big = batch_big | wrapping_shl_u64(ONE_BIT, wrapping_u32(batch.len()));
@@ -1088,7 +1088,7 @@ fn remove_pass_through_params(inout b: Builder) -> bool {
         return false;
     }
     let pass_from = stage2_heap_mark();
-    let mut tables = function_tables(in b, FIRST_SEGMENT_FLAGS, NO_POINTER_TYPE);
+    let mut tables = function_tables(in b, FIRST_SEGMENT_FLAGS, Option::None);
     if !function_ready(inout b) {
         return false;
     }
@@ -1166,12 +1166,12 @@ fn optimize_and_outline_with(
                 if flags == words_shapes() {
                     fill_tables_shapes(in b, inout reusable);
                 }
-                reset_tables(inout reusable, false, NO_POINTER_TYPE);
+                reset_tables(inout reusable, false, Option::None);
             } else {
                 if !function_ready(inout b) {
                     return (OPTIMIZE_PASS_FAILED, Option::None);
                 }
-                function_tables_into(in b, flags, NO_POINTER_TYPE, inout reusable);
+                function_tables_into(in b, flags, Option::None, inout reusable);
                 if !function_ready(inout b) {
                     return (OPTIMIZE_PASS_FAILED, Option::None);
                 }
@@ -1190,7 +1190,7 @@ fn optimize_and_outline_with(
             if !function_ready(inout b) {
                 return (OPTIMIZE_PASS_FAILED, Option::None);
             }
-            let mut tables = function_tables(in b, flags, NO_POINTER_TYPE);
+            let mut tables = function_tables(in b, flags, Option::None);
             if !function_ready(inout b) {
                 return (OPTIMIZE_PASS_FAILED, Option::None);
             }
@@ -1207,12 +1207,12 @@ fn optimize_and_outline_with(
         if native {
             if builder_has_one_param_block(in b) {
                 if valid {
-                    reset_tables(inout reusable, true, NO_POINTER_TYPE);
+                    reset_tables(inout reusable, true, Option::None);
                 } else {
                     if !function_ready(inout b) {
                         return (OPTIMIZE_PASS_FAILED, Option::None);
                     }
-                    function_tables_into(in b, words_simd(), NO_POINTER_TYPE, inout reusable);
+                    function_tables_into(in b, words_simd(), Option::None, inout reusable);
                     if !function_ready(inout b) {
                         return (OPTIMIZE_PASS_FAILED, Option::None);
                     }
@@ -1239,7 +1239,7 @@ fn optimize_and_outline_with(
             if !function_ready(inout b) {
                 return (OPTIMIZE_PASS_FAILED, Option::None);
             }
-            let mut tables = function_tables(in b, words_simd(), NO_POINTER_TYPE);
+            let mut tables = function_tables(in b, words_simd(), Option::None);
             if !function_ready(inout b) {
                 return (OPTIMIZE_PASS_FAILED, Option::None);
             }
@@ -1269,12 +1269,12 @@ fn optimize_and_outline_with(
                 cold = Option::Some(done);
             } else {
                 if valid {
-                    reset_tables(inout reusable, false, ty_i64().code);
+                    reset_tables(inout reusable, false, Option::Some(ty_i64().code));
                 } else {
                     if !function_ready(inout b) {
                         return (OPTIMIZE_PASS_FAILED, Option::None);
                     }
-                    function_tables_into(in b, 0, ty_i64().code, inout reusable);
+                    function_tables_into(in b, 0, Option::Some(ty_i64().code), inout reusable);
                 }
                 cold = Option::Some(outline_func(inout reusable));
             }
@@ -1282,7 +1282,7 @@ fn optimize_and_outline_with(
             if !function_ready(inout b) {
                 return (OPTIMIZE_PASS_FAILED, Option::None);
             }
-            let mut tables = function_tables(in b, 0, ty_i64().code);
+            let mut tables = function_tables(in b, 0, Option::Some(ty_i64().code));
             let edits = outline_func(inout tables);
             cold = Option::Some(keep_pass_edits(sink edits, pass_from));
         }
@@ -1403,8 +1403,11 @@ fn kept_stats(in stats: BuildStats) -> BuildStats {
         native_requested: stats.native_requested,
         native_bindings: Option::None,
         instrument: stats.instrument,
+        pulse_workers: stats.pulse_workers,
         probes: ChunkSeq::new[Plan](),
         verdict: kept_bytes(in stats.verdict),
+        inspect_entry: kept_bytes(in stats.inspect_entry),
+        entry_clif: kept_bytes(in stats.entry_clif),
         finding_count: stats.finding_count,
         reporting: stats.reporting,
         emitted_functions: stats.emitted_functions,
@@ -2190,11 +2193,17 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
 // excludes generated adapters and counts their cold helpers separately.
 pub struct BuildStats {
     pub abi_record: ChunkSeq[u8],
+    // An opt-in library listing, produced by the same definitions as the
+    // object. The export symbol selects its reachable function bodies.
+    pub inspect_entry: ChunkSeq[u8],
+    pub entry_clif: ChunkSeq[u8],
     pub coverage_arity: Option[u64],
     // The request is copyable while the resulting code buffer is affine.
     pub native_requested: bool,
     pub native_bindings: Option[NativeText],
     pub instrument: bool,
+    // The linker supplies the native nursery runtime for this executable.
+    pub pulse_workers: bool,
     pub probes: ChunkSeq[Plan],
     pub verdict: ChunkSeq[u8],
     pub finding_count: u64,
@@ -2208,10 +2217,13 @@ pub struct BuildStats {
 pub fn build_stats() -> BuildStats {
     BuildStats {
         abi_record: ChunkSeq::new[u8](),
+        inspect_entry: ChunkSeq::new[u8](),
+        entry_clif: ChunkSeq::new[u8](),
         coverage_arity: Option::None,
         native_requested: false,
         native_bindings: Option::None,
         instrument: false,
+        pulse_workers: false,
         probes: ChunkSeq::new[Plan](),
         verdict: ChunkSeq::new[u8](),
         finding_count: 0,
@@ -2639,17 +2651,7 @@ pub fn executable_object_walked(
     in walk: Slice[u8],
     in main: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
-    let (ok, bytes, clif) = object_of(
-        in req,
-        true,
-        true,
-        false,
-        PHASE_DEFINE,
-        in walk,
-        in main,
-        false,
-    );
-    serialized(ok, in bytes, in clif)
+    executable_object_planned(in req, in walk, in main, in NO_WALK.as_bytes(), false, false)
 }
 
 pub fn executable_object_batched(
@@ -2658,7 +2660,20 @@ pub fn executable_object_batched(
     in main: Slice[u8],
     in batches: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
-    if batches.is_empty() {
+    executable_object_planned(in req, in walk, in main, in batches, true, false)
+}
+
+// A parked request is independent of the host's runtime. The driver opts
+// into the worker ABI at object emission after checking the link plan.
+pub fn executable_object_planned(
+    in req: Slice[u8],
+    in walk: Slice[u8],
+    in main: Slice[u8],
+    in batches: Slice[u8],
+    batched: bool,
+    workers: bool,
+) -> ChunkSeq[u8] eff [Ffi[CodegenProgress]] {
+    if batched && batches.is_empty() {
         return failed(in MALFORMED_BATCHES.as_bytes());
     }
     let (ok, bytes, clif) = object_of_with_batches(
@@ -2671,6 +2686,7 @@ pub fn executable_object_batched(
         in main,
         false,
         in batches,
+        workers,
     );
     serialized(ok, in bytes, in clif)
 }
@@ -2697,6 +2713,7 @@ pub fn executable_plans_probe(
         in main,
         false,
         in batches,
+        false,
     );
     serialized(ok, in bytes, in clif)
 }
@@ -3098,6 +3115,7 @@ fn object_of(
         in main_in,
         publish,
         in NO_WALK.as_bytes(),
+        false,
     )
 }
 
@@ -3111,8 +3129,10 @@ fn object_of_with_batches(
     in main_in: Slice[u8],
     publish: bool,
     in batches: Slice[u8],
+    workers: bool,
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
     let mut stats = build_stats();
+    stats.pulse_workers = workers;
     let mut fs_log = freestanding_log_new(false);
     object_of_measured(
         in req,
@@ -3169,7 +3189,8 @@ fn object_of_measured(
         flags.extend(in SPLIT_FUNCTION_SECTIONS.as_bytes());
     }
     let name = r.bytes(in req);
-    let keep = r.word(in req) == SET && read_clif;
+    let keep = (r.word(in req) == SET && read_clif)
+        || (!executable && !stats.inspect_entry.is_empty());
     let options = r.word(in req);
     let verified = (options & VERIFY_SOURCE) != 0;
     let locations = options & SET;
@@ -3195,7 +3216,11 @@ fn object_of_measured(
             return failure(sink message);
         }
     };
-    module_keep_clif(inout m, keep);
+    if !executable && !stats.inspect_entry.is_empty() {
+        module_counted_clif(inout m, in CLIF_COUNTS_PREFIX);
+    } else {
+        module_keep_clif(inout m, keep);
+    }
     let ne = r.word(in req);
     let mut exports = exports_new();
     for _ in 0..ne {
@@ -3527,6 +3552,10 @@ fn define_walked(
         let mut why = ChunkSeq::new[u8]();
         why.extend(in "cannot define the local ABI record".as_bytes());
         return failure(sink why);
+    }
+    if !executable && !self::exports::add_layouts(inout m, in req) {
+        module_free(sink m);
+        return failure(new_error_text());
     }
     match module_finish(sink m) {
         Option::Some(product) => {
@@ -4043,7 +4072,11 @@ pub fn define_into(
     }
     // After every declaration, so the runtime reuses the program's own of the
     // C functions it calls.
-    if !define_scope_runtime(inout m, contains(in triple, WINDOWS)) {
+    if !define_scope_runtime(
+        inout m,
+        contains(in triple, WINDOWS),
+        executable && stats.pulse_workers,
+    ) {
         return failure(module_error_text(in m));
     }
     if !executable {
@@ -4069,6 +4102,14 @@ pub fn define_into(
         if !problem.is_empty() {
             return failure(sink problem);
         }
+    }
+    if !executable && !stats.inspect_entry.is_empty() {
+        stats.entry_clif = self::clif_log::entry_text(
+            in log,
+            in m,
+            in stats.inspect_entry.as_slice(),
+        );
+        return (true, ChunkSeq::new[u8](), ChunkSeq::new[u8]());
     }
     (true, ChunkSeq::new[u8](), clif_log_text(sink log))
 }

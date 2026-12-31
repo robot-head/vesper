@@ -3,30 +3,57 @@
 //! otherwise.
 
 use @vesper/ffi::OsError;
+use @vesper/pulse-scope::worker;
 use self::sys::session_os::{
     DUPLICATE_SAME_ACCESS,
     ERROR_BROKEN_PIPE,
     ERROR_HANDLE_EOF,
     HandleBox,
+    INFINITE,
     INVALID_HANDLE_VALUE,
     Overlapped,
     STD_INPUT_HANDLE,
     close_handle,
+    create_thread,
     duplicate_handle,
     get_current_process,
+    get_last_error,
     get_std_handle,
     read_file,
     read_file_at,
+    wait_for_single_object,
 };
 
-/// What `input_open` returns when the input cannot be duplicated.
-const NO_INPUT: i64 = -1;
+fn run_worker(context: usize) -> u32 eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[FiberSys], Ffi[Switch]] {
+    wrapping_u32(widen_u64(worker(context)))
+}
 
-/// A duplicate of the standard input handle, or a negative number when there is none to take.
-pub fn input_open() -> i64 eff [Ffi[SessionOs]] {
+pub fn scope_thread(context: usize) -> (u64, u32) eff [Ffi[SessionOs]] {
+    let mut id: u32 = 0;
+    let handle = create_thread(0, 0, run_worker, context, 0, inout id);
+    if handle == 0 {
+        (0, get_last_error())
+    } else {
+        (handle, 0)
+    }
+}
+
+pub fn scope_thread_join(thread: u64) -> bool eff [Ffi[SessionOs]] {
+    wait_for_single_object(thread, INFINITE) == 0 && close_handle(thread) != 0
+}
+
+// IOCP leaves the flags of a duplicated handle unchanged.
+pub fn input_blocking(_source: i64) -> bool {
+    false
+}
+
+pub fn input_restore(_source: i64, _blocking: bool) {}
+
+/// A duplicate of the standard input handle, when there is one to take.
+pub fn input_open() -> Option[i64] eff [Ffi[SessionOs]] {
     let standard = get_std_handle(STD_INPUT_HANDLE);
     if standard == 0 || standard == INVALID_HANDLE_VALUE {
-        return NO_INPUT;
+        return Option::None;
     }
     let process = get_current_process();
     let mut copy = HandleBox { word: 0 };
@@ -40,9 +67,9 @@ pub fn input_open() -> i64 eff [Ffi[SessionOs]] {
         DUPLICATE_SAME_ACCESS,
     ));
     if ok == 0 {
-        return NO_INPUT;
+        return Option::None;
     }
-    wrapping_i64(copy.word)
+    Option::Some(wrapping_i64(copy.word))
 }
 
 /// Read up to the length of `buf` bytes of `source`, at `offset` when `is_file`. Returns the
@@ -66,9 +93,7 @@ pub fn input_read(source: i64, is_file: bool, inout buf: Slice[u8], offset: u64)
 
 /// Close what `input_open` returned.
 pub fn input_close(source: i64) eff [Ffi[SessionOs]] {
-    if source >= 0 {
-        let _ = close_handle(wrapping_u64(source));
-    }
+    let _ = close_handle(wrapping_u64(source));
 }
 
 // A call's answer and error code as C gives them: the value and 0, or the

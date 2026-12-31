@@ -1,24 +1,18 @@
-// The native batch of `vesper tool-facts bench` (src/native_batch.rs
-// `lower_batch`), over the Place IR of the checked source: every function
-// the entry reaches, each held to the batch's limits as Rust holds it, and
-// the work of the entry with every call expanded (`max_entry_work`).
-//
-// Rust lowers each reached function on its own (`ir::lower_functions`) and
-// counts its blocks and instructions; the Place IR lowering of the whole
-// source gives each function the same blocks and instructions. The walk
-// keeps Rust's order: a stack of names from the entry, each callee pushed
-// at its call, so the first refusal is the one Rust reports.
-//
-// Two of Rust's guards cannot trip after the scalar profile (guard.ves):
-// `preflight_ast` allows 20000 nodes 64 deep where the profile allows 4096
-// nodes 32 deep, and the signature limit of 64 parameters is past the
-// profile's 256 tokens between braces. The world limits are not checked.
-use @vesper/place-ir::{Lit, Op, Tag, Term};
+// Verify the reachable Place IR independently of the source annotation.
+// A closed set of heap-free operations makes a successful plan a static
+// allocation proof. Direct callees go through exactly the same walk.
+use self::input::FAIL_EFFECT;
+use @vesper/ast::benchmark::CAP_TYPE;
+use @vesper/bench-abi::MAX_KERNEL_REGION;
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, TyPass, Types, display};
-use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
-use @vesper/place-ir-lower::lower::L;
-use self::guard::{MASK_TYPE, VECTOR_TYPE};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, display};
+use @vesper/check-data::world::vector_words;
+use @vesper/json-doc::json::put_u64;
+use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Program, Tag};
+use @vesper/place-ir-lower::lower::{L, NK_BODY, NK_CLAUSE, is_never, nested_spelling};
+use @vesper/place-ir::tile_ops::{TL_NEW, TL_WITH_CAPACITY, TL_WITH_REGION, operation};
+use @vesper/place-ir::vector::slice_op;
+use @vesper/run-input::sites::{builtin_region, region_capacity};
 
 // ------------------------------------------------------------ the limits
 
@@ -26,16 +20,24 @@ use self::guard::{MASK_TYPE, VECTOR_TYPE};
 const MAX_FUNCTIONS: u64 = 256;
 const MAX_IR_INSTRUCTIONS: u64 = 50000;
 const MAX_IR_BLOCKS: u64 = 4096;
-const MAX_CALL_DEPTH: u64 = 32;
+pub const MAX_CALL_DEPTH: u64 = 32;
 const MAX_EXECUTION_WORK: u64 = 100000;
+@allow(adhoc_sentinel_protocol, reason = "the name interner's answer for a name it does not hold")
 // `Names::lookup` of a name the table does not hold.
 const NO_SYMBOL: u32 = 4294967295;
-// A function's slot in `Walk::slots`: none yet, else its plan index + 1.
-const NO_SLOT: u64 = 0;
-// The type of `break`, `continue` and `return`.
-const NEVER_TYPE: Str = "Never";
 // The width of `usize` and `isize`.
 const WORD_BITS: u64 = 64;
+// State flag and state value precede a Handle's AST pool key.
+const HANDLE_POOL_OPERAND: u64 = 2;
+const FAIL_RAISE: Str = "Fail::raise";
+const RESULT_TYPE: Str = "Result";
+const RESULT_ARGS: u64 = 2;
+// The Seq pool key and argument count precede the receiver's pass.
+const SEQ_RECEIVER_PASS: u64 = 2;
+const INDEXED_READ_ARGS: u64 = 2;
+const TRY_GET: Str = "TryGet";
+const WIDE_ACCESS: Str = "Wide(Wide { bytes: ";
+const TOTAL_READ: Str = ", write: false, total: true })";
 
 // ---------------------------------------------------------- the refusals
 
@@ -55,6 +57,9 @@ pub const PROJECTED_READ: u64 = 12;
 pub const AGGREGATE_TUPLE: u64 = 13;
 pub const WORK_LIMIT: u64 = 14;
 pub const RECURSION: u64 = 15;
+// A loop or a handler where only a call graph without cycles is bounded.
+pub const CYCLIC_CFG: u64 = 16;
+const REGION_LIMIT: u64 = 17;
 
 // ------------------------------------------------------- the result kind
 
@@ -148,22 +153,161 @@ pub fn result_kind(in types: Types, in names: Names, ty: u32) -> ResultKind {
     }
 }
 
-// The type of a value or local a kernel may hold: an integer literal's, a
-// batch result, a SIMD register (§14.3), or `Never`, which `break`,
-// `continue` and `return` have.
-fn scalar_value(in types: Types, in names: Names, ty: u32) -> bool {
-    if types.kind(ty) == TyKind::Lit
-        || result_kind(in types, in names, ty).class != RESULT_UNSUPPORTED
+// A local Fail handler can return a scalar or an inline Result. Validate
+// every variant, including the branch that a successful probe never takes.
+fn error_value(in l: L, ty: u32) -> bool {
+    if result_kind(in l.ctx.types, in l.ctx.names, ty).class != RESULT_UNSUPPORTED {
+        return true;
+    }
+    let t = l.ctx.types.node(ty);
+    if t.kind != TyKind::Named || t.n != 0 {
+        return false;
+    }
+    let tag = l.ctx.world.lookup(t.name);
+    if tag == NO_SYMBOL {
+        return false;
+    }
+    let adt = l.ctx.world.adt(tag);
+    if adt.mode != TyMode::Copy || !adt.is_enum || adt.gn != 0 {
+        return false;
+    }
+    for j in 0..widen_u64(adt.vn) {
+        let v = l.ctx.world.variant(widen_u64(adt.va) +% j);
+        for k in 0..widen_u64(v.fc) {
+            let f = l.ctx.world.field(widen_u64(v.fa) +% k);
+            if result_kind(in l.ctx.types, in l.ctx.names, f.ty).class == RESULT_UNSUPPORTED {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Only products reached by following checked ticket fields can cross a
+// linear helper boundary. A separate record in the same source is not
+// evidence that the reservation owns its contents.
+fn ticket_member(in l: L, item: u32, wanted: u32, depth: u64) -> bool {
+    if item == wanted {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let tag = l.ctx.world.lookup(item);
+    if tag == NO_SYMBOL {
+        return false;
+    }
+    let adt = l.ctx.world.adt(tag);
+    if adt.is_enum || adt.gn != 0 || adt.vn != 1 || adt.tile != 0 {
+        return false;
+    }
+    let variant = l.ctx.world.variant(widen_u64(adt.va));
+    for i in 0..widen_u64(variant.fc) {
+        let field = l.ctx.world.field(widen_u64(variant.fa) +% i);
+        let t = l.ctx.types.node(field.ty);
+        if t.kind == TyKind::Named
+            && t.n == 0
+            && l.ctx.world.lookup(t.name) != NO_SYMBOL
+            && ticket_member(in l, t.name, wanted, depth -% 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// In a specialized linear kernel the transaction and its capability
+// have already passed the layout checks in linear::specialize.
+// The queue itself belongs to the untimed harness.
+fn payload(in l: L, ty: u32, item: u32, sampled: bool) -> bool {
+    if (item == NO_SYMBOL && !sampled) || l.ctx.types.kind(ty) != TyKind::Named {
+        return false;
+    }
+    let name = l.ctx.types.name(ty);
+    if item != NO_SYMBOL
+        && l.ctx.types.arity(ty) == 0
+        && (l.ctx.names.spells(name, in CAP_TYPE.as_bytes())
+            || (l.ctx.world.lookup(name) != NO_SYMBOL
+                && ticket_member(in l, item, name, MAX_CALL_DEPTH)))
     {
         return true;
     }
-    if types.kind(ty) != TyKind::Named {
+    // A sampled parser and a linear consumer may both produce a checked
+    // inline error. Never admit a Result that hides a heap owner.
+    if error_value(in l, ty) {
+        return true;
+    }
+    if !l.ctx.names.spells(name, in RESULT_TYPE.as_bytes())
+        || l.ctx.types.arity(ty) != RESULT_ARGS
+    {
         return false;
     }
-    let name = types.name(ty);
-    names.spells(name, in VECTOR_TYPE.as_bytes())
-        || names.spells(name, in MASK_TYPE.as_bytes())
-        || names.spells(name, in NEVER_TYPE.as_bytes())
+    result_kind(in l.ctx.types, in l.ctx.names, l.ctx.types.arg(ty, 0)).class != RESULT_UNSUPPORTED
+        && error_value(in l, l.ctx.types.arg(ty, 1))
+}
+
+fn borrowed_bytes(in l: L, ty: u32) -> bool {
+    let t = l.ctx.types.node(ty);
+    if t.kind != TyKind::Named || t.n != 1 || t.name != l.ctx.world.k.slice {
+        return false;
+    }
+    let elem = l.ctx.types.node(l.ctx.types.arg(ty, 0));
+    elem.kind == TyKind::Named && elem.n == 0 && l.ctx.names.spells(elem.name, in "u8".as_bytes())
+}
+
+// Only an inline row of plain scalar fields can enter a kernel's region.
+// This excludes owners and references to storage outside it.
+fn tile_row(in l: L, ty: u32) -> bool {
+    let t = l.ctx.types.node(ty);
+    if t.kind != TyKind::Named || t.n != 0 {
+        return false;
+    }
+    let tag = l.ctx.world.lookup(t.name);
+    if tag == NO_SYMBOL {
+        return false;
+    }
+    let a = l.ctx.world.adt(tag);
+    if a.tile == 0 || a.mode != TyMode::Copy || a.vn != 1 || a.is_enum || a.gn != 0 {
+        return false;
+    }
+    let v = l.ctx.world.variant(widen_u64(a.va));
+    for i in 0..widen_u64(v.fc) {
+        let f = l.ctx.world.field(widen_u64(v.fa) +% i);
+        if result_kind(in l.ctx.types, in l.ctx.names, f.ty).class == RESULT_UNSUPPORTED {
+            return false;
+        }
+    }
+    true
+}
+
+fn region_tiles(in l: L, ty: u32) -> bool {
+    l.ctx.world.k.region_tiled(in l.ctx.types, ty) && tile_row(in l, l.ctx.types.arg(ty, 0))
+}
+
+// Bounds-checked reads return an inline Option. Admit its scalar payload
+// locally, without widening the kernel ABI or admitting an arbitrary owner.
+fn scalar_read(in l: L, ty: u32) -> bool {
+    let t = l.ctx.types.node(ty);
+    t.kind == TyKind::Named
+        && t.name == l.ctx.world.k.option
+        && t.n == 1
+        && result_kind(in l.ctx.types, in l.ctx.names, l.ctx.types.arg(ty, 0)).class
+            != RESULT_UNSUPPORTED
+}
+
+fn local_value(in l: L, ty: u32, item: u32, sampled: bool) -> bool {
+    // The unreachable value after break/continue has type Never. It
+    // occupies no payload and is never an acceptable result ABI.
+    l.ctx.types.kind(ty) == TyKind::Lit
+        || is_never(in l, ty)
+        || payload(in l, ty, item, sampled)
+        || (sampled
+            && (borrowed_bytes(in l, ty)
+                || scalar_read(in l, ty)
+                || region_tiles(in l, ty)
+                || tile_row(in l, ty)))
+        || result_kind(in l.ctx.types, in l.ctx.names, ty).class != RESULT_UNSUPPORTED
+        || vector_words(in l.ctx.types, in l.ctx.names, l.ctx.world.k, ty) != 0
 }
 
 // ---------------------------------------------------------------- the plan
@@ -181,7 +325,7 @@ pub struct Plan {
     // Every block counted once with each call expanded. A looping kernel's
     // real work is the evaluator's count, which `bench_kernel` puts here.
     pub max_entry_work: u64,
-    // Whether a reached function has a loop.
+    // Whether a reached function has a loop or a handler.
     pub loops: bool,
     pub result: ResultKind,
 }
@@ -204,7 +348,7 @@ struct Walk {
     pending: ChunkSeq[u32],
     blocks: ChunkSeq[u64],
     degrees: ChunkSeq[u64],
-    slots: ChunkSeq[u64],
+    slots: ChunkSeq[Option[u64]],
     function: ChunkSeq[u64],
     own: ChunkSeq[u64],
     calls_at: ChunkSeq[u64],
@@ -212,26 +356,29 @@ struct Walk {
     calls: ChunkSeq[u32],
 }
 
-fn slot(in table: Slice[u64], sym: u32) -> u64 {
-    table.try_get(widen_u64(sym)).unwrap_or(NO_SLOT)
+fn slot(in table: Slice[Option[u64]], sym: u32) -> Option[u64] {
+    match table.try_get(widen_u64(sym)) {
+        Option::Some(entry) => entry,
+        Option::None => Option::None,
+    }
 }
 
-fn set_slot(inout table: ChunkSeq[u64], sym: u32, value: u64) {
+fn set_slot(inout table: ChunkSeq[Option[u64]], sym: u32, value: u64) {
     let at = widen_u64(sym);
     loop {
         if table.len() > at {
             break;
         }
-        table.push(NO_SLOT);
+        table.push(Option::None);
     }
-    let _ = table.try_set(at, value);
+    let _ = table.try_set(at, Option::Some(value));
 }
 
-// Each Program function by name: its index + 1.
-fn functions_by_name(in p: Program) -> ChunkSeq[u64] {
-    let mut table = ChunkSeq::new[u64]();
+// Each Program function's index, by name.
+fn functions_by_name(in p: Program) -> ChunkSeq[Option[u64]] {
+    let mut table = ChunkSeq::new[Option[u64]]();
     for f in 0..p.fn_count() {
-        set_slot(inout table, p.function(f).name, f +% 1);
+        set_slot(inout table, p.function(f).name, f);
     }
     table
 }
@@ -254,10 +401,10 @@ fn skip(inout c: Cursor, n: u64) {
 // What one function's header refuses before it is lowered: an argument of
 // the entry, an unsupported result or parameter type, or an inout
 // parameter.
-fn header_refusal(in l: L, row: FnRow, entry: bool) -> Plan {
+fn header_refusal(in l: L, row: FnRow, entry: bool, item: u32, sampled: bool) -> Plan {
     let mut c = Cursor { at: row.ha };
     let np = next(in l.program, inout c);
-    if entry && np != 0 {
+    if entry && np != 0 && item == NO_SYMBOL {
         return refused(ENTRY_ARGUMENTS, row.name, 0);
     }
     // Parameters: name, pass, k paths, type, two spans.
@@ -269,7 +416,9 @@ fn header_refusal(in l: L, row: FnRow, entry: bool) -> Plan {
         skip(inout c, 3);
     }
     let result = narrow(next(in l.program, inout c));
-    if result_kind(in l.ctx.types, in l.ctx.names, result).class == RESULT_UNSUPPORTED {
+    if result_kind(in l.ctx.types, in l.ctx.names, result).class == RESULT_UNSUPPORTED
+        && !payload(in l, result, item, sampled)
+    {
         return refused(UNSUPPORTED_SCALAR, row.name, result);
     }
     // Revisit the borrowed header only after checking the result first.
@@ -281,10 +430,13 @@ fn header_refusal(in l: L, row: FnRow, entry: bool) -> Plan {
         skip(inout c, paths);
         let ty = narrow(next(in l.program, inout c));
         skip(inout c, 2);
-        if result_kind(in l.ctx.types, in l.ctx.names, ty).class == RESULT_UNSUPPORTED {
+        if result_kind(in l.ctx.types, in l.ctx.names, ty).class == RESULT_UNSUPPORTED
+            && !payload(in l, ty, item, sampled)
+            && !(sampled && (borrowed_bytes(in l, ty) || region_tiles(in l, ty)))
+        {
             return refused(UNSUPPORTED_SCALAR, row.name, ty);
         }
-        if pass == TyPass::Inout {
+        if pass == TyPass::Inout && !(sampled && region_tiles(in l, ty)) {
             return refused(INOUT_PARAMETER, row.name, 0);
         }
     }
@@ -294,7 +446,7 @@ fn header_refusal(in l: L, row: FnRow, entry: bool) -> Plan {
 // `lower_batch`'s check of a lowered function: every value and local
 // scalar. The header's words after the result: effects, bounds (name,
 // mode), captures, values (value, type), then locals (name, type).
-fn values_refusal(in l: L, row: FnRow) -> Plan {
+fn values_refusal(in l: L, row: FnRow, item: u32, sampled: bool) -> Plan {
     let mut c = Cursor { at: row.ha };
     let np = next(in l.program, inout c);
     for i in 0..np {
@@ -312,14 +464,14 @@ fn values_refusal(in l: L, row: FnRow) -> Plan {
     let nv = next(in l.program, inout c);
     for i in 0..nv {
         skip(inout c, 1);
-        if !scalar_value(in l.ctx.types, in l.ctx.names, narrow(next(in l.program, inout c))) {
+        if !local_value(in l, narrow(next(in l.program, inout c)), item, sampled) {
             return refused(AGGREGATE_VALUES, row.name, 0);
         }
     }
     let nl = next(in l.program, inout c);
     for i in 0..nl {
         skip(inout c, 1);
-        if !scalar_value(in l.ctx.types, in l.ctx.names, narrow(next(in l.program, inout c))) {
+        if !local_value(in l, narrow(next(in l.program, inout c)), item, sampled) {
             return refused(AGGREGATE_VALUES, row.name, 0);
         }
     }
@@ -335,12 +487,69 @@ fn path_nonempty(in p: Program, index: u64) -> bool {
     p.path(index).n != 0
 }
 
+// Handler graphs use the same spelling as Lower::add_nested. Follow
+// the body, normal return and raise clause as ordinary direct edges.
+// Unknown captures, resumes and effects still fail the closed walk.
+fn handler_edges(
+    in l: L,
+    inst: InstRow,
+    sampled: bool,
+    inout region: bool,
+    inout todo: ChunkSeq[u32],
+    inout calls: ChunkSeq[u32],
+) -> u64 {
+    let pool = l.program.op(inst.a +% HANDLE_POOL_OPERAND);
+    for h in l.ast.hds {
+        if h.pool != pool {
+            continue;
+        }
+        if sampled && builtin_region(in l, h.eff_name) {
+            // A single lexical reservation. A nested scope could reset
+            // the storage under a live row in the outer one.
+            if region || h.has_state || h.label == 0 || h.op_count != 0 {
+                return REGION_LIMIT;
+            }
+            let capacity = region_capacity(in l, h);
+            if capacity == 0 || capacity > MAX_KERNEL_REGION {
+                return REGION_LIMIT;
+            }
+            region = true;
+        } else if h.has_state
+            || h.label != 0
+            || h.op_count != 1
+            || h.arg_ty_count != 1
+            || !l.ctx.names.spells(h.eff_name, in FAIL_EFFECT.as_bytes())
+            || !error_value(in l, narrow(l.ast.x(h.arg_ty_start)))
+        {
+            return UNSUPPORTED_OPERATION;
+        }
+        let body = l.ast.ex(h.body);
+        let spelling = nested_spelling(NK_BODY, body.s0, body.s1);
+        let name = l.ctx.names.lookup(in spelling.as_slice());
+        todo.push(name);
+        calls.push(name);
+        for i in 0..(h.op_count +% 1) {
+            let clause = l.ast.clause(h.return_clause +% i);
+            let term = l.ast.ex(clause.body);
+            let lifted = nested_spelling(NK_CLAUSE, term.s0, term.s1);
+            let callee = l.ctx.names.lookup(in lifted.as_slice());
+            todo.push(callee);
+            calls.push(callee);
+        }
+        return PLANNED;
+    }
+    UNSUPPORTED_OPERATION
+}
+
 // What one instruction refuses (the instruction loop of `lower_batch`),
 // with the callee of a call pushed for the walk.
 fn instruction_refusal(
     in p: Program,
-    in by_name: ChunkSeq[u64],
+    in by_name: ChunkSeq[Option[u64]],
     inst: InstRow,
+    linear_item: bool,
+    sampled: bool,
+    in names: Names,
     inout todo: ChunkSeq[u32],
     inout calls: ChunkSeq[u32],
 ) -> Plan {
@@ -362,10 +571,23 @@ fn instruction_refusal(
         let types = next(in p, inout c);
         skip(inout c, types);
         let capability = next(in p, inout c);
-        if capability != 0 || types != 0 || inout_arg {
+        // The checked, effect-free root requires every raise to have
+        // a local handler. Its clause is visited by handler_edges.
+        if (linear_item || sampled)
+            && n == 1
+            && types == 1
+            && capability == 0
+            && !inout_arg
+            && names.spells(callee, in FAIL_RAISE.as_bytes())
+        {
+            return refused(PLANNED, 0, 0);
+        }
+        // Only a checked direct function can take an inout region view.
+        // Its header and complete body are checked when the walk visits it.
+        if capability != 0 || (!sampled && (types != 0 || inout_arg)) {
             return refused(EFFECT_CALL, 0, 0);
         }
-        if slot(in by_name.as_slice(), callee) == NO_SLOT {
+        if slot(in by_name.as_slice(), callee).is_none() {
             return refused(UNRESOLVED_CALL, callee, 0);
         }
         calls.push(callee);
@@ -374,21 +596,53 @@ fn instruction_refusal(
     }
     if op == Op::Const {
         let kind = p.op(inst.a);
-        if kind == Lit::String || kind == Lit::ByteString {
+        if !sampled && (kind == Lit::String || kind == Lit::ByteString) {
             return refused(UNSUPPORTED_OPERATION, 0, 0);
         }
         return refused(PLANNED, 0, 0);
     }
-    if op == Op::Indirect
-        || op == Op::Closure
-        || op == Op::Handle
-        || op == Op::Data
-        || op == Op::Project
-        || op == Op::Index
-        || op == Op::Try
-        || op == Op::Tiled
-        || op == Op::Seq
-        || op == Op::Fip
+    if sampled && op == Op::Seq {
+        let name = p.pool_row(p.op(inst.a)).label;
+        // TryGet also names mutable views. A sample lends only immutable
+        // bytes. Require a read-only receiver and a total operation.
+        if p.op(inst.a +% 1) == INDEXED_READ_ARGS
+            && p.op(inst.a +% SEQ_RECEIVER_PASS) == TyPass::In
+            && (names.spells(name, in TRY_GET.as_bytes())
+                || (names.has_prefix(name, in WIDE_ACCESS.as_bytes())
+                    && names.contains(name, in TOTAL_READ.as_bytes())))
+        {
+            return refused(PLANNED, 0, 0);
+        }
+        if names.spells(name, in "SliceLen".as_bytes())
+            || names.spells(name, in "SubSlice".as_bytes())
+            || names.spells(name, in "SliceGet".as_bytes())
+        {
+            return refused(PLANNED, 0, 0);
+        }
+        let mut text = ChunkSeq::new[u8]();
+        names.write(name, inout text);
+        if let Option::Some(io) = slice_op(in text) {
+            if io.store == 0 {
+                return refused(PLANNED, 0, 0);
+            }
+        }
+    }
+    if (linear_item || sampled) && (op == Op::Data || op == Op::Project || op == Op::Try) {
+        return refused(PLANNED, 0, 0);
+    }
+    // Default-deny new opcodes. A direct call was checked above. No
+    // allocation, slice growth, boxing, effect or foreign call is admitted.
+    if op != Op::Unit
+        && op != Op::Read
+        && op != Op::Bind
+        && op != Op::Write
+        && op != Op::Unary
+        && op != Op::Binary
+        && op != Op::Tuple
+        && op != Op::Vector
+        && op != Op::Loop
+        && op != Op::Exit
+        && op != Op::ScopeEnd
     {
         return refused(UNSUPPORTED_OPERATION, 0, 0);
     }
@@ -397,9 +651,11 @@ fn instruction_refusal(
         let root = narrow(p.op(inst.a));
         let path = p.op(inst.a +% 1);
         let projections = p.op(inst.a +% 3);
-        if path_nonempty(in p, path)
-            || projections != 0
-            || slot(in by_name.as_slice(), root) != NO_SLOT
+        // Sampled kernels can read columns of a region-backed TiledSeq.
+        // values_refusal checks that every projected row is a flat Copy
+        // value. The same restriction applies to staged linear fields.
+        if (!linear_item && !sampled && (path_nonempty(in p, path) || projections != 0))
+            || slot(in by_name.as_slice(), root).is_some()
         {
             return refused(PROJECTED_READ, 0, 0);
         }
@@ -467,13 +723,25 @@ fn acyclic(
 
 // The batch of `entry` (`lower_batch` and `BatchPlan::stats`).
 pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
+    checked_plan(in l, in entry, NO_SYMBOL)
+}
+
+pub fn checked_plan(in l: L, in entry: Slice[u8], item: u32) -> Plan {
+    build_plan(in l, in entry, item, false)
+}
+
+pub fn sampled_plan(in l: L, in entry: Slice[u8]) -> Plan {
+    build_plan(in l, in entry, NO_SYMBOL, true)
+}
+
+fn build_plan(in l: L, in entry: Slice[u8], item: u32, sampled: bool) -> Plan {
     let by_name = functions_by_name(in l.program);
     let entry_sym = l.ctx.names.lookup(in entry);
     let mut walk = Walk {
         pending: ChunkSeq::new[u32](),
         blocks: ChunkSeq::new[u64](),
         degrees: ChunkSeq::new[u64](),
-        slots: ChunkSeq::new[u64](),
+        slots: ChunkSeq::new[Option[u64]](),
         function: ChunkSeq::new[u64](),
         own: ChunkSeq::new[u64](),
         calls_at: ChunkSeq::new[u64](),
@@ -481,6 +749,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         calls: ChunkSeq::new[u32](),
     };
     walk.pending.push(entry_sym);
+    let mut region = false;
     let mut instructions: u64 = 0;
     let mut blocks: u64 = 0;
     let mut loops = false;
@@ -489,22 +758,23 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
             Option::Some(n) => n,
             Option::None => break,
         };
-        if name != NO_SYMBOL && slot(in walk.slots.as_slice(), name) != NO_SLOT {
+        if name != NO_SYMBOL && slot(in walk.slots.as_slice(), name).is_some() {
             continue;
         }
         if walk.function.len() == MAX_FUNCTIONS {
             return refused(FUNCTION_LIMIT, 0, 0);
         }
-        let index = if name == NO_SYMBOL {
-            NO_SLOT
+        let found = if name == NO_SYMBOL {
+            Option::None
         } else {
             slot(in by_name.as_slice(), name)
         };
-        if index == NO_SLOT {
-            return refused(UNKNOWN_FUNCTION, name, 0);
-        }
-        let row = l.program.function(index -% 1);
-        let header = header_refusal(in l, row, name == entry_sym);
+        let index = match found {
+            Option::Some(index) => index,
+            Option::None => return refused(UNKNOWN_FUNCTION, name, 0),
+        };
+        let row = l.program.function(index);
+        let header = header_refusal(in l, row, name == entry_sym, item, sampled);
         if header.refusal != PLANNED {
             return header;
         }
@@ -515,7 +785,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
         if instructions > MAX_IR_INSTRUCTIONS || blocks > MAX_IR_BLOCKS {
             return refused(IR_VOLUME, 0, 0);
         }
-        let values = values_refusal(in l, row);
+        let values = values_refusal(in l, row, item, sampled);
         if values.refusal != PLANNED {
             return values;
         }
@@ -526,10 +796,41 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
             cost = cost +% block.ic;
             for i in 0..block.ic {
                 let inst = l.program.inst(block.i0 +% i);
+                if (item != NO_SYMBOL || sampled) && inst.op == Op::Handle {
+                    let refusal = handler_edges(
+                        in l,
+                        inst,
+                        sampled,
+                        inout region,
+                        inout walk.pending,
+                        inout walk.calls,
+                    );
+                    if refusal != PLANNED {
+                        return refused(refusal, 0, 0);
+                    }
+                    loops = loops || sampled;
+                    continue;
+                }
+                if sampled && inst.op == Op::Tiled {
+                    let name = l.program.pool_row(l.program.op(inst.a)).label;
+                    let mut label = ChunkSeq::new[u8]();
+                    l.ctx.names.write(name, inout label);
+                    let op = operation(in label.as_slice());
+                    if op == 0 || op == TL_NEW || op == TL_WITH_CAPACITY {
+                        return refused(UNSUPPORTED_OPERATION, 0, 0);
+                    }
+                    if op == TL_WITH_REGION && (!region || !region_tiles(in l, inst.ty)) {
+                        return refused(UNSUPPORTED_OPERATION, 0, 0);
+                    }
+                    continue;
+                }
                 let r = instruction_refusal(
                     in l.program,
                     in by_name,
                     inst,
+                    item != NO_SYMBOL,
+                    sampled,
+                    in l.ctx.names,
                     inout walk.pending,
                     inout walk.calls,
                 );
@@ -540,8 +841,8 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
             }
         }
         loops = loops || !acyclic(in l.program, row, inout walk.degrees, inout walk.blocks);
-        walk.function.push(index);
         set_slot(inout walk.slots, name, walk.function.len());
+        walk.function.push(index);
         walk.own.push(cost);
         walk.calls_at.push(calls_at);
         walk.calls_len.push(walk.calls.len() -% calls_at);
@@ -575,7 +876,7 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             let mut ready = true;
             for k in at..(at +% len) {
                 let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
-                    -% 1;
+                    .unwrap_or(n);
                 ready = ready && walk.blocks.try_get(callee).unwrap_or(0) != 0;
             }
             if !ready {
@@ -585,7 +886,7 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             let mut deepest: u64 = 1;
             for k in at..(at +% len) {
                 let callee = slot(in walk.slots.as_slice(), walk.calls.try_get(k).unwrap_or(0))
-                    -% 1;
+                    .unwrap_or(n);
                 total = total +% walk.own.try_get(callee).unwrap_or(0);
                 let d = walk.blocks.try_get(callee).unwrap_or(0) +% 1;
                 if d > deepest {
@@ -603,8 +904,8 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
             return refused(RECURSION, 0, 0);
         }
     }
-    let entry = slot(in walk.slots.as_slice(), entry_sym) -% 1;
-    let row = l.program.function(walk.function.try_get(entry).unwrap_or(1) -% 1);
+    let entry = slot(in walk.slots.as_slice(), entry_sym).unwrap_or(n);
+    let row = l.program.function(walk.function.try_get(entry).unwrap_or(0));
     Plan {
         refusal: PLANNED,
         refusal_name: 0,
@@ -660,8 +961,14 @@ pub fn plan_refusal_text(in l: L, in plan: Plan, in entry: Slice[u8], inout r#ou
         r#out.extend(in "native batch projected/function read unsupported".as_bytes());
     } else if code == AGGREGATE_TUPLE {
         r#out.extend(in "native batch aggregate tuple unsupported".as_bytes());
+    } else if code == CYCLIC_CFG {
+        r#out.extend(in "native batch cyclic CFG unsupported".as_bytes());
     } else if code == WORK_LIMIT {
         r#out.extend(in "native batch expanded-work/call-depth limit".as_bytes());
+    } else if code == REGION_LIMIT {
+        r#out.extend(in "bench input supports one lexical region of 1 to ".as_bytes());
+        put_u64(inout r#out, MAX_KERNEL_REGION);
+        r#out.extend(in " bytes".as_bytes());
     } else if code == RECURSION {
         r#out.extend(in "native batch recursion/cyclic call graph unsupported".as_bytes());
     }

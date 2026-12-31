@@ -1,3 +1,6 @@
+// The last inode and descriptor numbers, which are never handed out.
+const MAX_HANDLE: u64 = 18446744073709551615;
+
 // A deterministic storage model with one directory. Names are caller-assigned
 // identifiers. File handles are invalidated by restart or power loss.
 pub const PAGE_BYTES: u64 = 4096;
@@ -101,7 +104,7 @@ impl NightmareFs {
         if entry.visible != Option::None {
             return self.open_inode(entry.visible);
         }
-        if self.next_inode == u64::MAX || self.next_fd == u64::MAX {
+        if self.next_inode == MAX_HANDLE || self.next_fd == MAX_HANDLE {
             return Result::Err(StorageError::Enospc);
         }
         let mut active: u64 = 0;
@@ -197,18 +200,11 @@ impl NightmareFs {
             return Result::Err(StorageError::Eio);
         }
         let mut index: u64 = 0;
-        loop {
-            match self.directory.try_get(index) {
-                Option::Some(entry) => {
-                    self.directory.try_set(
-                        index,
-                        Dentry { name: entry.name, visible: entry.visible, durable: entry.visible },
-                    );
-                },
-                Option::None => {
-                    break;
-                },
-            }
+        while let Option::Some(entry) = self.directory.try_get(index) {
+            self.directory.try_set(
+                index,
+                Dentry { name: entry.name, visible: entry.visible, durable: entry.visible },
+            );
             index = index +% 1;
         }
         self.collect_unlinked();
@@ -415,18 +411,11 @@ impl NightmareFs {
         self.descriptors = ChunkSeq::new[Option[Descriptor]]();
         self.dir_dirty = false;
         let mut index: u64 = 0;
-        loop {
-            match self.directory.try_get(index) {
-                Option::Some(entry) => {
-                    self.directory.try_set(
-                        index,
-                        Dentry { name: entry.name, visible: entry.durable, durable: entry.durable },
-                    );
-                },
-                Option::None => {
-                    break;
-                },
-            }
+        while let Option::Some(entry) = self.directory.try_get(index) {
+            self.directory.try_set(
+                index,
+                Dentry { name: entry.name, visible: entry.durable, durable: entry.durable },
+            );
             index = index +% 1;
         }
         self.collect_unlinked();
@@ -512,7 +501,7 @@ impl NightmareFs {
             Option::Some(id) => id,
             Option::None => return Result::Err(StorageError::Enoent),
         };
-        if self.next_fd == u64::MAX {
+        if self.next_fd == MAX_HANDLE {
             return Result::Err(StorageError::Enospc);
         }
         let fd = self.next_fd;
@@ -1032,6 +1021,61 @@ test {
         fs.read_byte(restored, 0) == Option::Some(1)
             && fs.open(11) == Result::Err(StorageError::Enoent)
             && fs.open(12) == Result::Err(StorageError::Enoent)
+    }
+
+    fn check_rename_over_existing_after_cut(persist: bool) -> bool {
+        let mut fs = new(2, 2, FsyncEioPolicy::KeepClean);
+        let source = fd_of(fs.create_or_open(10));
+        let old_dest = fd_of(fs.create_or_open(11));
+        let source_page = page_filled(7);
+        let dest_page = page_filled(9);
+        if fs.pwrite_page(source, 0, in source_page.as_slice(), ALL_SECTORS, PowerCut::NoCut)
+            != Result::Ok(())
+            || fs.pwrite_page(old_dest, 0, in dest_page.as_slice(), ALL_SECTORS, PowerCut::NoCut)
+                != Result::Ok(())
+            || fs.fsync(source, false) != Result::Ok(())
+            || fs.fsync(old_dest, false) != Result::Ok(())
+            || fs.fsync_dir(false) != Result::Ok(())
+            || fs.rename(10, 11) != Result::Ok(())
+        {
+            return false;
+        }
+        let new_dest = fd_of(fs.open(11));
+        if fs.open(10) != Result::Err(StorageError::Enoent)
+            || fs.read_byte(new_dest, 0) != Option::Some(7)
+            || fs.read_byte(old_dest, 0) != Option::Some(9)
+        {
+            return false;
+        }
+        if persist
+            && (fs.fsync_dir(false) != Result::Ok(())
+                || fs.read_byte(old_dest, 0) != Option::Some(9))
+        {
+            return false;
+        }
+        fs.power_cut();
+        let recovered_dest = fd_of(fs.open(11));
+        if fs.read_byte(old_dest, 0) != Option::None {
+            return false;
+        }
+        if persist {
+            fs.open(10) == Result::Err(StorageError::Enoent)
+                && fs.read_byte(recovered_dest, 0) == Option::Some(7)
+                && fd_of(fs.create_or_open(12)) != 0
+        } else {
+            let recovered_source = fd_of(fs.open(10));
+            fs.read_byte(recovered_source, 0) == Option::Some(7)
+                && fs.read_byte(recovered_dest, 0) == Option::Some(9)
+                && fs.create_or_open(12) == Result::Err(StorageError::Enospc)
+        }
+    }
+
+    fn test_committed_rename_over_existing_survives_power_cut() -> bool {
+        check_rename_over_existing_after_cut(true)
+    }
+
+    fn test_uncommitted_rename_over_existing_rolls_back_on_power_cut() -> bool {
+        check_rename_over_existing_after_cut(false)
     }
 
     fn test_unlink_keeps_open_inode_and_releases_quotas() -> bool {

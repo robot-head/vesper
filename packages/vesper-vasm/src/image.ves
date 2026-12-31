@@ -7,17 +7,20 @@ use self::symbols::{Assembly, import_named, name_of, symbol_named};
 
 const PAGE_BYTES: u64 = 4096;
 const MAX_ALIGNMENT: u64 = 32768;
-const NO_OFFSET: u64 = 18446744073709551615;
 
 pub struct Image {
     pub bytes: ChunkSeq[u8],
     pub alignment: u64,
-    // The offset of each symbol of the requested target, in source order.
-    pub offsets: ChunkSeq[u64],
+    // Each symbol's offset, in source order; one of another target has none.
+    pub offsets: ChunkSeq[Option[u64]],
 }
 
 pub fn empty_image() -> Image {
-    Image { bytes: ChunkSeq::new[u8](), alignment: PAGE_BYTES, offsets: ChunkSeq::new[u64]() }
+    Image {
+        bytes: ChunkSeq::new[u8](),
+        alignment: PAGE_BYTES,
+        offsets: ChunkSeq::new[Option[u64]](),
+    }
 }
 
 fn place(inout image: Image, alignment: u64, in body: Slice[u8]) -> bool {
@@ -30,7 +33,7 @@ fn place(inout image: Image, alignment: u64, in body: Slice[u8]) -> bool {
     while image.bytes.len() % alignment != 0 {
         image.bytes.push(0);
     }
-    image.offsets.push(image.bytes.len());
+    image.offsets.push(Option::Some(image.bytes.len()));
     image.bytes.extend(in body);
     true
 }
@@ -56,7 +59,7 @@ pub fn link_imports(
             return Option::None;
         };
         if sym.target != target {
-            image.offsets.push(NO_OFFSET);
+            image.offsets.push(Option::None);
             continue;
         }
         if !place(inout image, sym.align, in file.code[sym.code_start..sym.code_end]) {
@@ -76,18 +79,25 @@ pub fn link_imports(
         if owner.target != target {
             continue;
         }
-        let Option::Some(start) = image.offsets.try_get(reference.symbol) else {
+        let Option::Some(Option::Some(start)) = image.offsets.try_get(reference.symbol) else {
             return Option::None;
         };
         let site = start +% reference.offset;
         let name = name_of(in file, reference.name_start, reference.name_end);
         let offset = match symbol_named(in file, target, in name.as_slice()) {
-            Option::Some(destination) => image.offsets.try_get(destination).unwrap_or(NO_OFFSET),
+            Option::Some(destination) => {
+                let Option::Some(Option::Some(at)) = image.offsets.try_get(destination) else {
+                    return Option::None;
+                };
+                at
+            },
             Option::None => {
                 if import_named(in file, in name.as_slice()).is_none() {
                     return Option::None;
                 }
-                let binding = imports.resolve(in library, in name.as_slice()).unwrap_or(NO_OFFSET);
+                let Option::Some(binding) = imports.resolve(in library, in name.as_slice()) else {
+                    return Option::None;
+                };
                 if binding >= native_end {
                     return Option::None;
                 }
@@ -119,7 +129,10 @@ test {
         };
         let at = symbol_named(in file.assembly, TARGET_AAPCS64, in "g_address".as_bytes())
             .unwrap_or(0);
-        let accessor = arm.offsets.try_get(at).unwrap_or(0);
+        let accessor = match arm.offsets.try_get(at) {
+            Option::Some(Option::Some(offset)) => offset,
+            _ => 0,
+        };
         // x86 uses the displacement from the end of the branch. AArch64
         // uses the distance in instructions and the low 12 bits for ADD.
         x86.bytes.as_slice().try_read_u32_le(1) == Option::Some(27)

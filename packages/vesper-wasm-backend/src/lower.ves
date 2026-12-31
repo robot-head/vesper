@@ -14,6 +14,7 @@ use @vesper/check-data::names::{
 };
 use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::world::{bounds_new, is_copy_type};
 use @vesper/library-ir::drops::Table;
 use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
 use @vesper/place-ir::box_slots::{
@@ -436,6 +437,8 @@ const SEQ_ARGUMENTS: u64 = 2;
 // its first subpattern. PATTERN_BIND_SYM is relative to that subpattern.
 const BIND_FIELDS: u64 = 6;
 const BIND_PATTERN: u64 = 8;
+// The bytes of the cell that holds a capture of a handler: one value.
+const HANDLER_CELL_BYTES: u64 = 8;
 
 fn argument_at(args_at: u64, arg_index: u64) -> u64 {
     add(add(args_at, SEQ_ARGUMENTS), arg_index *% CALL_ARG_WORDS)
@@ -2953,13 +2956,23 @@ impl L {
             self.cur_fn.clause_handler = inst.handler;
             mode = clause.mode;
         }
+        // A clause takes its captures first.
+        let captures = if inst.role == R_OP_CLAUSE {
+            self.plan.clause_of(inst.handler, inst.op).cap_count
+        } else if inst.role == R_RETURN_CLAUSE {
+            self.plan.handler(inst.handler).ret_cap_count
+        } else {
+            0
+        };
         let mut index: u32 = 0;
         for i in 0..info.pn {
             let param = self.ctx.ir.param(add(info.p0, i));
             if param.name == self.cur_fn.resume {
                 continue;
             }
-            let cell = param.pass == TyPass::Inout || inst.role == R_HANDLER_BODY;
+            let cell = param.pass == TyPass::Inout
+                || inst.role == R_HANDLER_BODY
+                || i < captures && self.borrows(param.pass == TyPass::In, param.ty);
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell });
             index = index +% 1;
         }
@@ -7825,16 +7838,6 @@ impl L {
             self.cur_fn.code.global_get(u32_at(in self.env_globals, n));
             self.cur_fn.code.store(add(hfns.env_offset, 8 *% n));
         }
-        for k in 0..hfns.cn {
-            let name = u32_at(in self.hcap_name, add(hfns.c0, k));
-            let off = u64_at(in self.hcap_off, add(hfns.c0, k));
-            let slot = alias_of(in self.ctx, handler_row.alias_at, handler_row.alias_count, name);
-            if slot == NONE32 {
-                Fail::raise(werr(K_INVALID, 0, 259));
-            }
-            let val = self.read_name(slot);
-            self.store(frame, off, val);
-        }
         // Body captures are cells.
         let info = self.ir_info(handler_row.body);
         let mut body_args = checkout(inout self.cur_fn.work.ids);
@@ -7855,12 +7858,13 @@ impl L {
                 }
             }
             let val = self.read_name(slot);
-            let cell = self.alloc_block(8);
+            let cell = self.alloc_block(HANDLER_CELL_BYTES);
             self.store(cell, 0, val);
             body_args.push(cell);
             cells.push(cell);
             cell_slots.push(slot);
         }
+        let borrows = self.store_handler_captures(id, frame, inout cells, inout cell_slots);
         let r#out = self.local();
         if handler_row.stack_switching {
             for k in 0..body_args.len() {
@@ -7930,11 +7934,112 @@ impl L {
                 self.writeback_handler_cells(in cells, in cell_slots);
             }
         }
+        // A `return` or `raise` clause, which runs after the body, writes
+        // to the cell of a binding it borrows.
+        if borrows {
+            self.writeback_handler_cells(in cells, in cell_slots);
+        }
         recycle(inout self.cur_fn.work.ids, sink cell_slots);
         recycle(inout self.cur_fn.work.ids, sink cells);
         recycle(inout self.cur_fn.work.ids, sink body_args);
         self.abort_check();
         r#out
+    }
+
+    // Stores the clauses' captures of handler `id` in its `frame`: the value,
+    // or the cell of a capture a clause borrows, the one the handled body
+    // has for that name if it has one. A new cell joins `cells`. Returns
+    // whether any capture is borrowed.
+    fn store_handler_captures(
+        inout self,
+        id: u64,
+        frame: u32,
+        inout cells: ChunkSeq[u32],
+        inout cell_slots: ChunkSeq[u32],
+    ) -> bool eff [Fail[WErr]] {
+        let handler_row = self.plan.handler(id);
+        let hfns = self.hfn(id);
+        let mut borrows = false;
+        for k in 0..hfns.cn {
+            let name = u32_at(in self.hcap_name, add(hfns.c0, k));
+            let off = u64_at(in self.hcap_off, add(hfns.c0, k));
+            let slot = alias_of(in self.ctx, handler_row.alias_at, handler_row.alias_count, name);
+            if slot == NONE32 {
+                Fail::raise(werr(K_INVALID, 0, 259));
+            }
+            if !self.borrowed_capture(id, name) {
+                let val = self.read_name(slot);
+                self.store(frame, off, val);
+                continue;
+            }
+            borrows = true;
+            let own = self.name_slot(slot);
+            if own.cell {
+                self.store(frame, off, own.local);
+                continue;
+            }
+            let mut cell = NONE32;
+            for j in 0..cell_slots.len() {
+                if u32_at(in cell_slots, j) == slot {
+                    cell = u32_at(in cells, j);
+                }
+            }
+            if cell == NONE32 {
+                let val = self.read_name(slot);
+                cell = self.alloc_block(HANDLER_CELL_BYTES);
+                self.store(cell, 0, val);
+                cells.push(cell);
+                cell_slots.push(slot);
+            }
+            self.store(frame, off, cell);
+        }
+        borrows
+    }
+
+    // Whether a clause of handler `id` borrows the capture `name`.
+    fn borrowed_capture(inout self, id: u64, name: u32) -> bool {
+        let handler_row = self.plan.handler(id);
+        if self.borrowed_parameter(handler_row.ret, handler_row.ret_cap_count, name) {
+            return true;
+        }
+        for j in 0..handler_row.clause_count {
+            let clause = self.plan.clause(add(handler_row.clause_start, j));
+            if self.borrowed_parameter(clause.function, clause.cap_count, name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn borrowed_parameter(inout self, function: u32, captures: u64, name: u32) -> bool {
+        let info = self.ir_info(function);
+        let count = if captures < info.pn {
+            captures
+        } else {
+            info.pn
+        };
+        for k in 0..count {
+            let param = self.ctx.ir.param(add(info.p0, k));
+            if param.name == name && self.borrows(param.pass == TyPass::In, param.ty) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // A clause borrows a capture that is not copy (§5.1): what it or the
+    // handled body changes there is one value, so the clause takes the cell
+    // that holds it, as the handled body does. A capture that passes `in` is
+    // one the clauses only read copy fields of, and they take its value.
+    fn borrows(inout self, takes_in: bool, raw_ty: u32) -> bool {
+        if takes_in {
+            return false;
+        }
+        // The instance's type arguments decide whether a generic capture is
+        // copy.
+        let ty = self.subst(raw_ty);
+        let bounds = bounds_new();
+        !is_copy_type(in self.ctx.types, in self.ctx.names, in self.ctx.world, ty, in bounds)
     }
 
     fn writeback_handler_cells(inout self, in cells: ChunkSeq[u32], in cell_slots: ChunkSeq[u32])

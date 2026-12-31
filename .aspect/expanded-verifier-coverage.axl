@@ -12,7 +12,7 @@ load("./parser-driver-flow.axl", "parser_parts")
 load("./lib/process.axl", "capture")
 load("./lib/strict-json.axl", "decode_object")
 load("./lib/verify-comments.axl", "adjacent_clauses", "lift_header")
-load("./lib/verify-coverage.axl", "GOAL_KINDS", "coverage_summary", "run_shipped_contract")
+load("./lib/verify-coverage.axl", "GOAL_KINDS", "coverage_summary", "inventory_output", "run_shipped_contract")
 
 _CERT = "packages/vesper-cert/src"
 _SORT_INDEXED = "packages/vesper-std/sort/src/unstable.ves"
@@ -138,6 +138,17 @@ _CLIF_EDIT_PUSHES = {
     "script": "self.r#out.push(E_END);",
 }
 _CLIF_INDEXED_METHODS = ["op", "nargs", "nresults", "ndests", "nparams", "dest_nargs"]
+# The arm of a CLIF reader that answers for a missing row.
+_CLIF_MISSING_ROW = "Option::None => "
+# Readers of a row's list answer for a missing row, list and element alike, so
+# their mutant changes all three answers together.
+_CLIF_LIST_READERS = ["arg", "result", "dest_block", "dest_nargs"]
+_CLIF_LIST_FALLBACKS = """Option::None => %s,
+                }
+            } else {
+                %s
+            },
+            Option::None => %s,"""
 _CLIF_SENTINELS = {
     "arg": ("NONE", "0"),
     "result": ("NONE", "0"),
@@ -149,6 +160,8 @@ _CLIF_SENTINELS = {
     "shape": ("NONE64", "0"),
     "value_type": ("TY_OTHER", "1"),
 }
+# The answer each list reader gives, and the one its mutant gives instead.
+_CLIF_LIST_ANSWERS = {name: _CLIF_SENTINELS.get(name, ("0", "1")) for name in _CLIF_LIST_READERS}
 _CLIF_RECEIVER = "Func"
 _CLIF_READER = "Reader"
 _CLIF_CONSTRUCTORS = {
@@ -202,6 +215,7 @@ _CONSTANT_CONTEXT = dict({
     (_CLIF, "is_vector_type"): (_CLIF_CODES, ["TY_I8X16", "TY_I16X8", "TY_I32X4", "TY_I64X2", "TY_F32X4", "TY_F64X2"]),
     (_CLIF, "is_sink"): (_CLIF_CODES, ["OP_STORE", "OP_BRIF", "OP_JUMP", "OP_BR_TABLE"]),
     (_AIG, "gate_operands"): (_AIG, ["FIRST_LITERAL"]),
+    (_CLIF, "u64_at"): (_CLIF, ["NO_WORD"]),
 }.items() + [((_CLIF, name), (_CLIF_CODES, [sentinel])) for name, (sentinel, _) in _CLIF_SENTINELS.items()] +
              [((_CLIF, name), (_CLIF_CODES, symbols)) for name, symbols in _CLIF_CONSTRUCTORS.items()] +
              [((_CLIF, name), (_CLIF_CODES, _CLIF_CONSTRUCTORS.get(helper, ["S_OTHER"] if name == "slot" else ["NONE"]))) for name, helper in _CLIF_WHOLE_ROWS.items()])
@@ -494,7 +508,7 @@ _MUTATIONS = dict(ARITHMETIC_MUTATIONS.items() + {
         "simple_escape": "false",
         "escape_digit": "is_hex(c)",
         "hex_digit": "0",
-        "max_u128_digit": ("        0 => 3,", "        0 => 4,"),
+        "max_u128_digit": ("13 | 17 | 20 | 21 | 28 => 3,", "13 | 17 | 20 | 21 | 28 => 4,"),
     },
     _LEXER: dict(_SCANNER_NUMBER_MUTATIONS.items() + _SYNTAX_TAG_MUTATIONS.items() +
                  [(name, "false") for name in _LEXER_HELPERS if name != "radix_digit"] + [
@@ -521,8 +535,8 @@ _MUTATIONS = dict(ARITHMETIC_MUTATIONS.items() + {
         "w": "widen_u64(x ^ 1)",
         "n32": "wrapping_u32(x ^ 1)",
         "inc": "x",
-        "u32_at": ("found = x;", "found = 0;"),
-        "u64_at": ("found = x;", "found = 0;"),
+        "u32_at": ("Option::Some(value) => value,", "Option::Some(value) => 0,"),
+        "u64_at": ("Option::Some(value) => value,", "Option::Some(value) => 0,"),
         "set_u32": "",
         "set_u64": "",
         "no_val": ("a: NONE", "a: 0"),
@@ -545,13 +559,15 @@ _MUTATIONS = dict(ARITHMETIC_MUTATIONS.items() + {
                  [(name, (push, push + " " + push)) for name, push in _CLIF_EDIT_PUSHES.items()] +
                  [(name, (tail, "self.r#out.push(0); " + tail)) for name, tail in _CLIF_EDIT_FRAMES.items()] +
                  [(name, ("{\n        let ", "{\n        self.results.push(0);\n        let ")) for name in _CLIF_RESULT_FRAMES] +
-                 [(name, ("let mut found: u64 = 0;", "let mut found: u64 = 1;")) for name in _CLIF_INDEXED_METHODS] +
-                 [(name, (" = " + sentinel + ";", " = " + replacement + ";"))
-                  for name, (sentinel, replacement) in _CLIF_SENTINELS.items()]),
+                 [(name, (_CLIF_MISSING_ROW + "0,", _CLIF_MISSING_ROW + "1,")) for name in _CLIF_INDEXED_METHODS] +
+                 [(name, (_CLIF_MISSING_ROW + sentinel + ",", _CLIF_MISSING_ROW + replacement + ","))
+                  for name, (sentinel, replacement) in _CLIF_SENTINELS.items()] +
+                 [(name, (_CLIF_LIST_FALLBACKS % (old, old, old), _CLIF_LIST_FALLBACKS % (new, new, new)))
+                  for name, (old, new) in _CLIF_LIST_ANSWERS.items()]),
 }.items())
 
 def _locate(ctx, root, wasmtime, inventory, path, name):
-    located = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", path, name], root)
+    located = inventory_output(ctx, root, wasmtime, inventory, ["--locate", path, name])
     return [int(offset) for offset in located.split()]
 
 def _check_adjacent_goal(ctx, root, work, runtime):
@@ -594,14 +610,17 @@ def _sort_steps(ctx, root, wasmtime, inventory, path, name, lifted):
         if module == path and symbol == name:
             output.append(lifted)
         else:
-            span = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", module, symbol, kind], root)
+            span = inventory_output(ctx, root, wasmtime, inventory, ["--locate", module, symbol, kind])
             lo, _, hi = [int(n) for n in span.split()]
             output.append(utf8(bytes(ctx.std.fs.read_to_string(root + "/" + module))[lo:hi]))
     return "\n".join(output)
 
+# The diagnostic code of a refuted postcondition.
+_REFUTED_POSTCONDITION = "E0711"
+
 def coverage_mutation(ctx, work, wasmtime, runtime, path, name, signature, executable, context, status):
     mutant = _MUTATIONS.get(path, {}).get(name)
-    if mutant == None:
+    if mutant == None or wasmtime == None:
         return {}
     if status != _VERIFIED:
         fail("Mutation control baseline is %s for %s in %s" % (status, name, path))
@@ -615,7 +634,7 @@ def coverage_mutation(ctx, work, wasmtime, runtime, path, name, signature, execu
     else:
         modified = signature + "{ " + mutant + " }" + context
     rejected = run_shipped_contract(ctx, work, wasmtime, runtime, modified, name + "_mutant.ves", measure_goals = False)
-    if rejected["status"] != "refuted" or rejected.get("code") != "E0701":
+    if rejected["status"] != "refuted" or rejected.get("code") != _REFUTED_POSTCONDITION:
         fail("Expected a postcondition counterexample for " + name)
     return {"mutation": rejected["status"]}
 
@@ -724,6 +743,10 @@ def _clif_edit_context(ctx, root, wasmtime, inventory, source, executable, guard
                 context = "\n" + line + context
             else:
                 context += "\n" + line
+    # A helper may name a constant of its own file.
+    for line in utf8(source).split("\n"):
+        if line.startswith("const ") and line.removeprefix("const ").partition(":")[0] in text:
+            context += "\n" + line
     return context
 
 def _word_context(ctx, root, wasmtime, inventory, name, source):
@@ -1007,7 +1030,7 @@ def _outcome(ctx, root, work, wasmtime, inventory, cli, path, name, source, expe
         if name == "lt_at":
             lo, _, hi = _locate(ctx, root, wasmtime, inventory, path, "lt")
             context += "\n" + utf8(source[lo:hi])
-        span = capture(ctx, wasmtime, ["run", "--allow-precompiled", "--dir", root + "::.", inventory, "--locate", _SORT_SUGAR, "guard", "sugar"], root)
+        span = inventory_output(ctx, root, wasmtime, inventory, ["--locate", _SORT_SUGAR, "guard", "sugar"])
         lo, _, hi = [int(n) for n in span.split()]
         context += "\n" + utf8(bytes(ctx.std.fs.read_to_string(root + "/" + _SORT_SUGAR))[lo:hi])
     for helper in _LITERAL_HELPERS.get(path, {}).get(name, []):
@@ -1047,7 +1070,7 @@ def _outcome(ctx, root, work, wasmtime, inventory, cli, path, name, source, expe
                 fail("Expected is_sorted at the start of its helper graph")
             context = unit[len(signature + executable):]
     report = run_shipped_contract(ctx, work, wasmtime, cli, unit, name + ".ves")
-    if path == _SORT_INDEXED and name == "is_sorted" and report["status"] == _VERIFIED:
+    if path == _SORT_INDEXED and name == "is_sorted" and report["status"] == _VERIFIED and wasmtime != None:
         _check_adjacent_goal(ctx, root, work, cli)
     result = dict(status = report["status"], postconditions = postconditions)
     for kind in GOAL_KINDS:

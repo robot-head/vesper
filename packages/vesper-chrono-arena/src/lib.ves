@@ -19,8 +19,21 @@ pub fn dirty_shards(
     in pages: Slice[u64],
 ) -> ChunkSeq[u32] {
     let mut result = ChunkSeq::new[u32]();
+    dirty_shards_into(shard_count, pages_per_shard, in pending, in pages, inout result);
+    result
+}
+
+// A flight recorder reuses a buffer sized for the maximum dirty set.
+pub fn dirty_shards_into(
+    shard_count: u64,
+    pages_per_shard: u64,
+    in pending: Slice[u32],
+    in pages: Slice[u64],
+    inout result: ChunkSeq[u32],
+) {
+    result.resize(0, 0);
     if count_ones_u64(pages_per_shard) != 1 || shard_count > MAX_SHARDS {
-        return result;
+        return;
     }
     let shift = trailing_zeros_u64(pages_per_shard);
     let mut prior: u64 = 0;
@@ -50,7 +63,6 @@ pub fn dirty_shards(
             fresh = fresh +% 1;
         }
     }
-    result
 }
 
 pub copy struct ArenaStats {
@@ -147,26 +159,12 @@ pub fn new_arena(len: u64, shard_len: u64) -> Result[ShardArena, u32] {
         return Result::Err(1);
     }
     let total_bytes = count *% shard_len;
-    let mut data: ChunkSeq[u8] = ChunkSeq::new();
-    let mut i: u64 = 0;
-    loop {
-        if i >= total_bytes {
-            break;
-        }
-        data.push(0);
-        i = i +% 1;
-    }
-    let mut shared: ChunkSeq[bool] = ChunkSeq::new();
-    let mut dirty: ChunkSeq[bool] = ChunkSeq::new();
-    let mut s: u64 = 0;
-    loop {
-        if s >= count {
-            break;
-        }
-        shared.push(true);
-        dirty.push(false);
-        s = s +% 1;
-    }
+    let mut data = ChunkSeq::new[u8]();
+    let mut shared = ChunkSeq::new[bool]();
+    let mut dirty = ChunkSeq::new[bool]();
+    data.resize(total_bytes, 0);
+    shared.resize(count, true);
+    dirty.resize(count, false);
     Result::Ok(ShardArena {
         len,
         shard_len,
@@ -174,7 +172,7 @@ pub fn new_arena(len: u64, shard_len: u64) -> Result[ShardArena, u32] {
         data,
         shared,
         dirty,
-        dirty_list: ChunkSeq::new(),
+        dirty_list: ChunkSeq::with_capacity[u32](count),
         epoch: 0,
         stats: ArenaStats { checkpoints: 0, shard_copies: 0, shards_dirtied: 0 },
     })
@@ -240,14 +238,7 @@ pub fn write_arena(
         let rem = n -% done;
         let chunk = if avail < rem { avail } else { rem };
         mark_shard_dirty(inout arena, idx);
-        let mut k: u64 = 0;
-        loop {
-            if k >= chunk {
-                break;
-            }
-            let _ = arena.data.try_set((at +% k), byte_at(in bytes, (done +% k)));
-            k = k +% 1;
-        }
+        arena.data.try_copy_from(at, in bytes[done..done +% chunk]);
         done = done +% chunk;
     }
     0
@@ -323,7 +314,7 @@ pub fn restore_arena(
         let _ = arena.shared.try_set(s, true);
         s = s +% 1;
     }
-    arena.dirty_list = ChunkSeq::new();
+    arena.dirty_list.clear();
     arena.epoch = cp.epoch;
     0
 }
@@ -409,40 +400,129 @@ pub fn apply_delta(
     if d.len != arena.len || widen_u64(d.shard_len) != arena.shard_len {
         return SHAPE_MISMATCH;
     }
-    if d.keyframe {
-        if d.epoch == 0 {
-            return EPOCH_MISMATCH;
-        }
-        arena.epoch = d.epoch -% 1;
-    }
-    let expected = arena.epoch +% 1;
-    if d.epoch != expected {
+    if d.epoch == 0 || (!d.keyframe && d.epoch != arena.epoch +% 1) {
         return EPOCH_MISMATCH;
     }
     let ids = d.shard_ids.as_slice();
-    let sbytes = d.shard_bytes.as_slice();
     let slen = arena.shard_len;
-    let mut k: u64 = 0;
-    loop {
-        if k >= ids.len() {
-            break;
-        }
+    if ids.len() > arena.shard_count
+        || (d.keyframe && ids.len() != arena.shard_count)
+        || d.shard_bytes.len() != ids.len() *% slen
+        || !valid_ids(in ids, arena.shard_count)
+    {
+        return BAD_SHARD;
+    }
+    // Validate the whole delta before mutating the destination. As with
+    // local writes, checkpoint_arena or commit_epoch seals this epoch.
+    if d.keyframe {
+        arena.epoch = d.epoch -% 1;
+    }
+    let bytes = d.shard_bytes.as_slice();
+    for k in 0..ids.len() {
         let idx = widen_u64(u32_at_seq(in ids, k));
-        if idx >= arena.shard_count {
-            return BAD_SHARD;
-        }
         mark_shard_dirty(inout arena, idx);
-        let dst_base = idx *% slen;
-        let src_base = k *% slen;
-        let mut i: u64 = 0;
-        loop {
-            if i >= slen {
-                break;
-            }
-            let _ = arena.data.try_set((dst_base +% i), byte_at(in sbytes, (src_base +% i)));
-            i = i +% 1;
-        }
-        k = k +% 1;
+        let start = k *% slen;
+        arena.data.try_copy_from(idx *% slen, in bytes[start..start +% slen]);
     }
     0
+}
+
+const BYTE_RADIX: u64 = 256;
+const BYTE_MASK: u32 = 255;
+const BYTE_BITS: u32 = 8;
+const ID_BYTES: u64 = 4;
+
+// The usual increasing list needs no scratch. Dirty lists in write
+// order use a radix sort over a copy of the IDs. A sparse, untrusted
+// last ID must never size an allocation or force a quadratic scan.
+pub fn valid_ids(in ids: Slice[u32], count: u64) -> bool {
+    let mut ordered = true;
+    let mut previous: u32 = 0;
+    for i in 0..ids.len() {
+        let id = u32_at_seq(in ids, i);
+        if widen_u64(id) >= count || (i > 0 && previous == id) {
+            return false;
+        }
+        if id < previous {
+            ordered = false;
+        }
+        previous = id;
+    }
+    if ordered {
+        return true;
+    }
+    let mut starts: [u64; BYTE_RADIX] = [0; 256];
+    unique_ids(in ids, inout starts[0..BYTE_RADIX])
+}
+
+fn unique_ids(in ids: Slice[u32], inout offsets: Slice[u64]) -> bool {
+    let mut keys = ChunkSeq::new[u32]();
+    keys.extend(in ids);
+    let mut scratch = ChunkSeq::new[u32]();
+    scratch.resize(ids.len(), 0);
+    for pass in 0..ID_BYTES {
+        let shift = wrapping_u32(pass) *% BYTE_BITS;
+        for bucket in 0..BYTE_RADIX {
+            offsets.try_set(bucket, 0);
+        }
+        for i in 0..keys.len() {
+            let id = keys.try_get(i).unwrap_or(0);
+            let bucket = widen_u64(wrapping_shr_u32(id, shift) & BYTE_MASK);
+            let n = offsets.try_get(bucket).unwrap_or(0);
+            offsets.try_set(bucket, n +% 1);
+        }
+        let mut offset: u64 = 0;
+        for bucket in 0..BYTE_RADIX {
+            let n = offsets.try_get(bucket).unwrap_or(0);
+            offsets.try_set(bucket, offset);
+            offset = offset +% n;
+        }
+        for i in 0..keys.len() {
+            let id = keys.try_get(i).unwrap_or(0);
+            let bucket = widen_u64(wrapping_shr_u32(id, shift) & BYTE_MASK);
+            let dest = offsets.try_get(bucket).unwrap_or(0);
+            scratch.try_set(dest, id);
+            offsets.try_set(bucket, dest +% 1);
+        }
+        swap(inout keys, inout scratch);
+    }
+    for i in 1..keys.len() {
+        if keys.try_get(i) == keys.try_get(i -% 1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Transfers only a visible range. The caller may exclude inaccessible
+// pages in the middle of a shard and include final zero padding.
+pub fn copy_arena_range(in arena: ShardArena, start: u64, inout dest: Slice[u8]) -> bool {
+    if start > arena.data.len() || dest.len() > arena.data.len() -% start {
+        return false;
+    }
+    dest.try_copy_from(0, in arena.data.as_slice()[start..start +% dest.len()])
+}
+
+// Copy one padded shard into caller-owned checkpoint storage.
+pub fn copy_shard(in arena: ShardArena, id: u64, inout dest: Slice[u8]) -> bool {
+    if id >= arena.shard_count || dest.len() != arena.shard_len {
+        return false;
+    }
+    let start = id *% arena.shard_len;
+    copy_arena_range(in arena, start, inout dest)
+}
+
+// Publish an epoch only once its snapshot was accepted. Dirty tracking
+// keeps its capacity and re-arms just the shards written in this epoch.
+pub fn commit_epoch(
+    inout arena.{dirty, dirty_list, epoch, shared, stats.checkpoints}: ShardArena,
+) {
+    for k in 0..arena.dirty_list.len() {
+        let id = widen_u64(arena.dirty_list.try_get(k).unwrap_or(0));
+        arena.dirty.try_set(id, false);
+        arena.shared.try_set(id, true);
+    }
+    arena.dirty_list.clear();
+    arena.epoch = arena.epoch +% 1;
+    arena.stats.checkpoints = arena.stats.checkpoints +% 1;
 }

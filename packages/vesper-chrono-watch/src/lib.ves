@@ -24,8 +24,6 @@ use self::sys::watch_sys::{
 
 const CLOEXEC_NONBLOCK_USER_ONLY: i64 = 0x80801;
 const PAGEMAP: Str = "/proc/self/pagemap";
-// What `open_pagemap` answers for a name C cannot take.
-const NO_PATH: i32 = -2;
 const READ_CLOEXEC: i32 = 0x80000;
 const API: u64 = 0xaa;
 const WP_ASYNC_UNPOPULATED: u64 = 0xa000;
@@ -66,12 +64,12 @@ fn arm(fd: i32, start: u64, length: u64) -> u32 eff [Ffi[WatchSys]] {
     if rc == 0 { 0 } else { error }
 }
 
-// The descriptor and error number of opening the pagemap, or `NO_PATH` when its
-// name cannot be passed to C.
-fn open_pagemap() -> (i32, u32) eff [Ffi[WatchSys]] {
+// The descriptor and error number of opening the pagemap; none when its name
+// cannot be passed to C.
+fn open_pagemap() -> Option[(i32, u32)] eff [Ffi[WatchSys]] {
     match c_str(in PAGEMAP.as_bytes()) {
-        Option::Some(path) => int_outcome(c_open(in path, READ_CLOEXEC, 0)),
-        Option::None => (NO_PATH, 0),
+        Option::Some(path) => Option::Some(int_outcome(c_open(in path, READ_CLOEXEC, 0))),
+        Option::None => Option::None,
     }
 }
 
@@ -89,10 +87,10 @@ fn register(fd: i32, base: u64, size: u64, page: u64) -> WatchStart eff [Ffi[Wat
     if registered != 0 {
         return WatchStart::SetupFailed(reg_error);
     }
-    let (map, open_error) = open_pagemap();
-    if map == NO_PATH {
-        return WatchStart::SetupFailed(EINVAL);
-    }
+    let (map, open_error) = match open_pagemap() {
+        Option::Some(outcome) => outcome,
+        Option::None => return WatchStart::SetupFailed(EINVAL),
+    };
     if map < 0 {
         return WatchStart::Unavailable(open_error);
     }
@@ -133,9 +131,14 @@ fn valid_region(in region: Region, start: u64, walk: u64, mask: u64) -> bool {
 }
 
 // Return ascending indices relative to the registered mapping.
-fn collect(map: i32, vector: u64, base: u64, end: u64, page: u64) -> Result[ChunkSeq[u64], u32]
-    eff [Ffi[WatchSys]] {
-    let mut pages = ChunkSeq::new[u64]();
+fn collect(
+    map: i32,
+    inout buffer.{region, vector}: ScanBuffer,
+    base: u64,
+    end: u64,
+    page: u64,
+    inout pages: ChunkSeq[u64],
+) -> Result[Unit, u32] eff [Ffi[WatchSys]] {
     let mut cursor = base;
     let mask = page -% 1;
     while cursor < end {
@@ -145,7 +148,7 @@ fn collect(map: i32, vector: u64, base: u64, end: u64, page: u64) -> Result[Chun
             start: cursor,
             end,
             walk_end: 0,
-            vector,
+            vector: buffer.vector,
             capacity: SCAN_BATCH,
             max_pages: 0,
             invert: 0,
@@ -167,44 +170,79 @@ fn collect(map: i32, vector: u64, base: u64, end: u64, page: u64) -> Result[Chun
         }
         let mut lower = cursor;
         for i in 0..count {
-            let mut region = Region { start: 0, end: 0, categories: 0 };
-            let address = vector +% (i *% REGION_BYTES);
-            let _ = c_region(inout region, address, REGION_BYTES);
-            if !valid_region(in region, lower, arg.walk_end, mask) {
+            let address = buffer.vector +% (i *% REGION_BYTES);
+            let _ = c_region(inout buffer.region, address, REGION_BYTES);
+            if !valid_region(in buffer.region, lower, arg.walk_end, mask) {
                 return Result::Err(EIO);
             }
-            lower = region.end;
-            let mut at = region.start;
-            while at < region.end {
+            lower = buffer.region.end;
+            let mut at = buffer.region.start;
+            while at < buffer.region.end {
                 pages.push(wrapping_shr_u64(at -% base, trailing_zeros_u64(page)));
                 at = at +% page;
             }
         }
         cursor = arg.walk_end;
     }
-    Result::Ok(pages)
+    Result::Ok(())
+}
+
+// A live scanner owns its ioctl storage once, independently of the
+// watch descriptors. A successful scan can cover many batches.
+pub linear struct ScanBuffer {
+    vector: u64,
+    region: Region,
+}
+
+pub fn new_scan_buffer() -> Result[ScanBuffer, u32] eff [Ffi[WatchSys]] {
+    let vector = malloc(SCAN_BATCH *% REGION_BYTES);
+    if vector == 0 {
+        return Result::Err(ENOMEM);
+    }
+    Result::Ok(ScanBuffer { vector, region: Region { start: 0, end: 0, categories: 0 } })
+}
+
+pub fn release_scan_buffer(sink buffer: ScanBuffer) eff [Ffi[WatchSys]] {
+    let ScanBuffer { vector, region: _ } = buffer;
+    free(vector);
 }
 
 // A failed scan leaves the epoch intact. Rearm the whole mapping only
 // after validating all output ranges and the final walk position.
-// Return (errno, page indices). The sequence is empty on failure.
+// On failure no partial page list escapes.
+pub fn watch_take_into(
+    in watch: WriteWatch,
+    inout buffer: ScanBuffer,
+    inout pages: ChunkSeq[u64],
+) -> u32 eff [Ffi[WatchSys]] {
+    pages.resize(0, 0);
+    let result = collect(
+        watch.map,
+        inout buffer,
+        watch.base,
+        watch.base +% watch.size,
+        watch.page,
+        inout pages,
+    );
+    let error = match result {
+        Result::Err(code) => code,
+        Result::Ok(_) => arm(watch.fd, watch.base, watch.size),
+    };
+    if error != 0 {
+        pages.resize(0, 0);
+    }
+    error
+}
+
 pub fn watch_take(in watch: WriteWatch) -> (u32, ChunkSeq[u64]) eff [Ffi[WatchSys]] {
-    let vector = malloc(SCAN_BATCH *% REGION_BYTES);
-    if vector == 0 {
-        return (ENOMEM, ChunkSeq::new[u64]());
-    }
-    let result = collect(watch.map, vector, watch.base, watch.base +% watch.size, watch.page);
-    free(vector);
-    match result {
-        Result::Err(error) => (error, ChunkSeq::new[u64]()),
-        Result::Ok(pages) => {
-            let error = arm(watch.fd, watch.base, watch.size);
-            if error != 0 {
-                return (error, ChunkSeq::new[u64]());
-            }
-            (0, pages)
-        },
-    }
+    let mut pages = ChunkSeq::new[u64]();
+    let mut buffer = match new_scan_buffer() {
+        Result::Ok(value) => value,
+        Result::Err(code) => return (code, pages),
+    };
+    let status = watch_take_into(in watch, inout buffer, inout pages);
+    release_scan_buffer(sink buffer);
+    (status, pages)
 }
 
 // Closing the last userfaultfd unregisters its mappings. A fiber that

@@ -14,23 +14,32 @@ use @vesper/check-collect::{
     SIGNATURE_NAME_QUOTE,
     checked_declarations,
     decls_bytes_of,
+    has_callback_row,
+    has_element_slice,
     has_generator,
+    has_named_model,
+    has_row_generic_trait,
+    has_trait_projection,
     interface_input,
     name_text,
     projected_exports,
     source_exports,
+    takes_type_parameter,
     typing_declined,
     typing_declined_with_lowered_generators,
 };
 use @vesper/check-collect::widths::width_source;
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
+use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, PULSE_SCHEDULER};
 use @vesper/check-diagnostics::{
     CheckedFields,
     DeferredFields,
     InjectedModule,
     REASON_FRONTEND,
     REASON_PUSH_GENERATOR,
+    REASON_SKIPPED,
+    REASON_UNSCOPED_GENERIC,
+    REASON_UNSCOPED_ROW,
     checked_fields_of_deferred,
     contract_free_module,
     empty_effect_row,
@@ -94,7 +103,12 @@ use @vesper/check-lower-input::{
     tensor_module_of,
 };
 use @vesper/check-lower-input::wire::before_optimization;
-use @vesper/check-names-packages::load::{NO_ALLOC_MODULE, module_owner_word};
+use @vesper/check-names-packages::load::{
+    NO_ALLOC_MODULE,
+    PACKAGE_PRIVATE_MODULE,
+    module_owner_word,
+    module_package_index,
+};
 use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
@@ -112,7 +126,15 @@ use @vesper/driver::{
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
 use @vesper/ffi-drops::generate::has_drop_functions;
-use @vesper/ffi-rewrite::{BridgeError, BridgeLowered, bridge_declined, bridge_lower, decline_name};
+use @vesper/ffi-rewrite::{
+    BridgeError,
+    BridgeLowered,
+    bridge_declined,
+    bridge_lower,
+    decline_name,
+    error_code,
+    error_kind_name,
+};
 use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
@@ -166,11 +188,12 @@ use @vesper/forge-engine::policy::{checked_regions, package_policy, timer_declar
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
-use @vesper/run::{RUN_DECLINED, RUN_OK};
+use @vesper/run::{RUN_DECLINED, RUN_ERROR, RUN_OK};
 use @vesper/run-input::{
     lowered_entry_error,
     lowered_jit_entry_error,
     run_checked,
+    run_checked_chrono,
     run_checked_observed,
 };
 use self::check::{CH_LF, report_text};
@@ -178,10 +201,10 @@ use self::front::{
     expanded_source,
     expansion_map,
     expansion_regions,
-    needs_stream_checker,
     report_of_colored,
     report_of_mapped,
 };
+use self::lean_client::client_module;
 use super::{
     error_word,
     io_error_text,
@@ -195,7 +218,7 @@ use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::{interface_projections, source_interface};
 use super::interface_contract::{destination_slots, headers, restore_destinations};
 use super::ir::{IrStatus, emit_checked_ir_json, optimize_program};
-use super::orphans::{PackageFiles, first_orphan, package_files};
+use super::orphans::{ORPHAN_CODE, PackageFiles, first_orphan, package_files};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
@@ -314,6 +337,12 @@ pub struct HostSession {
     // The check of a source file or a package declined for the Stage 2 typer
     // to answer.
     typer_check: bool,
+    // The last check of a package with libraries gave up, which does not stop
+    // a build or run (issue 11892).
+    gave_up: bool,
+    // The last check gave up, and the typer's acceptance passes it with a
+    // warning (issues 11892, 11904 and 11954).
+    unchecked: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
@@ -362,6 +391,8 @@ pub struct HostSession {
     // (`dh_run_observed`): the live obligations as a JSON array, and whether
     // it stopped tracking at a limit.
     observed: ChunkSeq[u8],
+    observed_history: ChunkSeq[u8],
+    observed_interrupted: bool,
     observed_truncated: bool,
     // The name a `.vsys` package's check is reported under, when the graph
     // that holds it is gone (`dh_retry_session`).
@@ -381,6 +412,8 @@ pub fn host_session_new() -> HostSession {
         retry_package_check: false,
         refused: false,
         typer_check: false,
+        gave_up: false,
+        unchecked: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
         root_public: ChunkSeq::new[u8](),
@@ -411,6 +444,8 @@ pub fn host_session_new() -> HostSession {
         first: ChunkSeq::new[u8](),
         explain: false,
         observed: ChunkSeq::new[u8](),
+        observed_history: ChunkSeq::new[u8](),
+        observed_interrupted: false,
         observed_truncated: false,
         package_name: ChunkSeq::new[u8](),
         overlays: ChunkSeq::new[u8](),
@@ -587,7 +622,8 @@ fn refused_buffer(inout text: ChunkSeq[u8], in why: Slice[u8]) -> i64 {
 // failure: its kind, then what it says.
 fn refused_mistake(inout text: ChunkSeq[u8], in error: BridgeError) -> i64 {
     text.clear();
-    text.extend(in error.kind.as_bytes());
+    let kind = error_kind_name(error.kind);
+    text.extend(in kind.as_bytes());
     text.extend(in KIND_SEPARATOR.as_bytes());
     text.extend(in error.message.as_slice());
     PASS_FAILED
@@ -704,6 +740,118 @@ fn check_frontend(inout s: HostSession) -> i64 {
 
 fn reason_is(in reason: Slice[u8], in name: Str) -> bool {
     reason.len() == name.len() && same_bytes(in reason, 0, in name.as_bytes())
+}
+
+// What the package checker cannot answer for yet. A package it declines for using
+// one of these takes the Stage 2 typer's answer instead: named models (issue
+// 11441), trait projections (11442), traits with an effect row parameter or
+// callback rows that no parameter declares (11443), and slices of an array inside
+// an element (11874). Every other decline fails.
+fn typer_answers_instead(in a: Ast, in reason: Slice[u8]) -> bool {
+    if reason_is(in reason, in REASON_FRONTEND) {
+        return has_named_model(in a) || has_trait_projection(in a);
+    }
+    if starts_with_prefix(in reason, in REASON_SKIPPED.as_bytes()) {
+        return has_element_slice(in a);
+    }
+    reason_is(in reason, in REASON_UNSCOPED_ROW)
+        || (reason_is(in reason, in REASON_UNSCOPED_GENERIC) && has_row_generic_trait(in a))
+}
+
+// An ownership give-up in a function with a type parameter (issue 11904): the walk
+// takes the parameter's values as linear, so it cannot prove a function that
+// is only used with copy types. The typer's answer passes it with a warning.
+const OWNERSHIP_REASONS: Str = "ownership-";
+const REASON_IN: Str = " in ";
+const SPACE_BYTE: u8 = 32;
+
+fn generic_ownership_gap(in a: Ast, in reason: Slice[u8]) -> bool {
+    if !starts_with_prefix(in reason, in OWNERSHIP_REASONS.as_bytes()) {
+        return false;
+    }
+    // `<kind> in <function> at bytes ..`
+    let mut at: u64 = 0;
+    while at < reason.len() && reason.try_get(at) != Option::Some(SPACE_BYTE) {
+        at = at +% 1;
+    }
+    let word = REASON_IN.as_bytes();
+    if at +% word.len() > reason.len() || !same_bytes(in reason, at, in word) {
+        return false;
+    }
+    let from = at +% word.len();
+    let mut end = from;
+    while end < reason.len() && reason.try_get(end) != Option::Some(SPACE_BYTE) {
+        end = end +% 1;
+    }
+    takes_type_parameter(in a, in reason[from..end])
+}
+
+// The ownership walk has not learned the rules of Pulse's scoped children and
+// of linear values held across a suspension (issue 11954). In a package that
+// depends on Pulse, at any depth, the typer's answer passes any ownership give-up
+// with a warning.
+const PULSE_PACKAGE: Str = "@vesper-std/pulse";
+
+fn pulse_ownership_gap(in graph: Slice[u8], in reason: Slice[u8]) -> bool {
+    starts_with_prefix(in reason, in OWNERSHIP_REASONS.as_bytes())
+        && graph_has_package(in graph, PULSE_PACKAGE)
+}
+
+fn graph_has_package(in graph: Slice[u8], name: Str) -> bool {
+    if graph.is_empty() {
+        return false;
+    }
+    let mut at: u64 = 0;
+    let input_len = read_word(in graph, inout at);
+    let input = graph[at..at +% input_len];
+    let mut next: u64 = 0;
+    let packages = read_word(in input, inout next);
+    let names = graph_package_names(in input, inout next, packages, GraphText::CompilerModules);
+    for i in 0..packages {
+        let key = i *% GRAPH_NAME_RANGE;
+        let start = names.try_get(key).unwrap_or(0);
+        let end = names.try_get(key +% 1).unwrap_or(0);
+        if reason_is(in input[start..end], name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The one other give-up of a package with libraries the typer always answers:
+// the ownership walk cannot prove some functions of the Ignis Windows
+// module (issue 11512). The reason names the function, by its mangled name
+// where the module is a dependency.
+const UNWALKED_DEPENDENCY: Str = "ownership-linear in vesper__ignis_2windows__";
+const UNWALKED_REASON: Str = "ownership-linear";
+const UNWALKED_PACKAGE: Str = "@vesper/ignis-windows";
+
+fn ownership_unwalked(in reason: Slice[u8], in graph: Slice[u8]) -> bool {
+    if starts_with_prefix(in reason, in UNWALKED_DEPENDENCY.as_bytes()) {
+        return true;
+    }
+    if !starts_with_prefix(in reason, in UNWALKED_REASON.as_bytes()) {
+        return false;
+    }
+    match graph_root_name(in graph) {
+        Option::Some(name) => reason_is(in name.as_slice(), in UNWALKED_PACKAGE),
+        Option::None => false,
+    }
+}
+
+// Whether the session's source file uses the trait language of
+// `typer_answers_instead` or a callback type with an effect row, for which a
+// decline does not stop a Wasm build.
+pub fn dh_uses_declined_traits(in s: HostSession) -> bool {
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let ast = lower_source(in text.as_str()).ast;
+    has_named_model(in ast)
+        || has_trait_projection(in ast)
+        || has_row_generic_trait(in ast)
+        || has_callback_row(in ast)
 }
 
 // `CheckReport`: the diagnostics' report as the session's text, and their
@@ -1462,18 +1610,6 @@ pub fn needs_stream_front(in module: Ast) -> bool {
     }
 }
 
-// Only the full Stage 2 package checker resolves implicit stream traits
-// alongside a generated frame and an erased receiver.
-pub fn dh_package_needs_stream_checker(in s: HostSession) -> bool {
-    if !s.packaged || s.vsys || s.include_tests {
-        return false;
-    }
-    match s.merged.try_get(0) {
-        Option::Some(module) => needs_stream_checker(in module),
-        Option::None => false,
-    }
-}
-
 // Stream and generator packages use the resolved graph for specialization,
 // generator lowering and optimization. Other packages use the interpreter's
 // rechecked module. Both index the joined source for diagnostics.
@@ -1829,7 +1965,7 @@ fn pact_ir_of(in m: InjectedModule, optimize: bool, source_len: u64) -> Option[C
     let (status, json) = emit_checked_ir_json(
         in input.as_slice(),
         optimize,
-        source_len,
+        Option::Some(source_len),
         needs_reuse(in m.module),
     );
     if status != IrStatus::Ok {
@@ -1885,6 +2021,21 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if generators && s.vsys {
         return declined(inout s, WHY_LEAN_LOWERING_DECLINED);
     }
+    let parsed = if s.packaged && !s.vsys && !generators {
+        if let Option::Some(scheduler) = parsed.names.lookup(in PULSE_SCHEDULER) {
+            let ranges = client_ranges(in s.graph.as_slice());
+            client_module(
+                sink parsed,
+                scheduler.id(),
+                in ranges.as_slice(),
+                in s.root_public.as_slice(),
+            )
+        } else {
+            parsed
+        }
+    } else {
+        parsed
+    };
     // A linear generator's frame holds its owned values in `Option` captures
     // that its `next` takes with a one-armed `match`; the extraction writes the
     // `none` case itself (an exhausted poll, `slot_take_gap` of lean-extract).
@@ -2050,7 +2201,7 @@ fn public_names(in parsed: Ast) -> ChunkSeq[u8] {
 pub const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, true, false, false)
+    run_program_with(inout s, true, false, ObservationMode::Off)
 }
 
 // Whether `step_run` failed by declining a program with `dyn` objects. The CLI
@@ -2102,20 +2253,25 @@ pub fn dh_writes_objects(in s: HostSession) -> bool {
 // with the answer's text in the session's text, or the pass's failure. The
 // script launcher (`vesper script.ves`) exits with the entry's value.
 pub fn dh_run_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false, false, false)
+    run_program_with(inout s, false, false, ObservationMode::Off)
 }
 
 // `dh_run_value` with the resource observer on: what it saw is `dh_observed`
 // and `dh_observed_truncated` after a run that is `Done`.
 pub fn dh_run_observed(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false, false, true)
+    run_program_with(inout s, false, false, ObservationMode::Top)
+}
+
+pub fn dh_run_chrono(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    s.observed_interrupted = false;
+    run_program_with(inout s, false, false, ObservationMode::Chrono)
 }
 
 // `dh_run_value` of a program whose world the collector gives and leaves no
 // effect unhandled in a signature; any other program is `NOT_YET`. A script
 // with dependencies runs here: its capability ceiling excludes effects.
 pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false, true, false)
+    run_program_with(inout s, false, true, ObservationMode::Off)
 }
 
 // A package can need Pact through an imported conformance or bounded
@@ -2278,9 +2434,15 @@ fn hole_module(in s: HostSession) -> Option[(String, Ast)] {
     }
 }
 
+copy enum ObservationMode {
+    Off,
+    Top,
+    Chrono,
+}
+
 // Optimization never makes a program unsupported: a run which declines the
 // rewritten module before evaluating it is repeated with the module as written.
-fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
+fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: ObservationMode) -> i64
     eff [Ffi[StdFs]] {
     let answer = run_program_once(inout s, print, pure, observe);
     // An evaluation which declines has `RUN_DECLINED_PREFIX` instead, and is
@@ -2299,7 +2461,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
     written
 }
 
-fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: bool) -> i64
+fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: ObservationMode) -> i64
     eff [Ffi[StdFs]] {
     let elaborated = if pure {
         Option::None
@@ -2408,10 +2570,18 @@ fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: bool
             return PASS_FAILED;
         }
     }
-    if observe {
-        let answer = run_checked_observed(in text.as_str(), inout l, in entry.as_str(), s.fuel);
+    if observe != ObservationMode::Off {
+        let answer = if observe == ObservationMode::Chrono {
+            run_checked_chrono(inout l, in entry.as_str(), s.fuel)
+        } else {
+            run_checked_observed(in text.as_str(), inout l, in entry.as_str(), s.fuel)
+        };
         s.observed.clear();
         s.observed.extend(in answer.obligations.as_slice());
+        s.observed_history = answer.history;
+        s.observed_interrupted = observe == ObservationMode::Chrono
+            && answer.status == RUN_ERROR
+            && s.observed_history.len() > "[]".as_bytes().len();
         s.observed_truncated = answer.truncated;
         return finish_run(inout s, print, answer.status, in answer.message.as_slice());
     }
@@ -2453,6 +2623,8 @@ impl HostSession {
     pub fn step(inout self, which: u32, in arg: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
         self.retry_package_check = false;
         self.typer_check = false;
+        self.gave_up = false;
+        self.unchecked = false;
         if which == STEP_CHECK_UNTYPED
             || which == STEP_CHECK_TENSOR
             || which == STEP_CHECK_USES
@@ -2515,6 +2687,16 @@ pub fn dh_observed(in s: HostSession) -> ChunkSeq[u8] {
 // Whether the observer of the last observed run stopped tracking at a limit.
 pub fn dh_observed_truncated(in s: HostSession) -> bool {
     s.observed_truncated
+}
+
+// A failed evaluation can leave a nonempty prefix for post-mortem replay.
+// Failures before execution and evaluator declines have no such prefix.
+pub fn dh_observed_interrupted(in s: HostSession) -> bool {
+    s.observed_interrupted
+}
+
+pub fn dh_append_history(in s: HostSession, inout document: ChunkSeq[u8]) {
+    document.extend(in s.observed_history.as_slice());
 }
 
 // The session's text.
@@ -2946,9 +3128,15 @@ pub fn dh_root_files(in s: HostSession) -> ChunkSeq[u8] {
         }
         let module_file = read_word(in input, inout at);
         let _ = read_range(in input, inout at);
+        // The test runner opens every listed file as Vesper source.
+        // An empty ceiling keeps the root's sources visible, while the
+        // generated private [embed] module has no source file on disk.
         if package == ROOT_PACKAGE_INDEX {
             let start = starts.try_get(module_file).unwrap_or(0);
             let end = ends.try_get(module_file).unwrap_or(0);
+            if is_mounted_module(in input[start..end]) {
+                continue;
+            }
             put_len_bytes(inout names, in input[start..end]);
             count = count +% 1;
         }
@@ -3232,6 +3420,23 @@ fn seal_open_enums(inout open: ChunkSeq[u32], in adts: Arena[AdtNode], in graph:
         k = k +% OPEN_ENUM_WORDS;
     }
     open = sealed;
+}
+
+// The ranges use the same joined-source offsets as each declaration.
+fn client_ranges(in graph: Slice[u8]) -> ChunkSeq[(u64, u64)] {
+    let bytes = graph_text(in graph, GraphText::PackageRanges);
+    let words = bytes.len() / WORD_BYTES;
+    let mut ranges = ChunkSeq::new[(u64, u64)]();
+    let mut file = 0u64;
+    while file +% PACKAGE_RANGE_WORDS <= words {
+        if word_at(in bytes.as_slice(), file) == ROOT_PACKAGE_INDEX {
+            let lo = word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD);
+            let hi = word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD);
+            ranges.push((lo, hi));
+        }
+        file = file +% PACKAGE_RANGE_WORDS;
+    }
+    ranges
 }
 
 // Word `index` of the little-endian words `bytes`.
@@ -3671,7 +3876,8 @@ fn check_package(
         include_tests,
         retry_package_check,
         sugar,
-        typer_check
+        typer_check,
+        unchecked
     }: HostSession
 ) -> i64 {
     if s.include_tests {
@@ -3717,7 +3923,7 @@ fn package_rule_errors(
     let files = graph_package_files(in graph);
     if let Option::Some(orphan) = first_orphan(in merged, in files) {
         let fields = diagnostic_fields(
-            in orphan.code.as_bytes(),
+            in ORPHAN_CODE.as_bytes(),
             in orphan.message.as_slice(),
             orphan.start,
             orphan.end,
@@ -3856,7 +4062,17 @@ fn graph_package_files(in graph: Slice[u8]) -> PackageFiles {
 }
 
 fn check_joined_package(
-    inout s.{count, explain, fields, text, merged, retry_package_check, typer_check}: HostSession,
+    inout s.{
+        count,
+        explain,
+        fields,
+        text,
+        merged,
+        graph,
+        retry_package_check,
+        typer_check,
+        unchecked
+    }: HostSession,
     in joined: Slice[u8],
     in capped: ChunkSeq[u64],
 ) -> i64 {
@@ -3878,7 +4094,19 @@ fn check_joined_package(
         },
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
-            s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            let excepted = retry && match s.merged.try_get(0) {
+                Option::Some(merged) => typer_answers_instead(in merged, in reason.as_slice()),
+                Option::None => false,
+            };
+            let generic = match s.merged.try_get(0) {
+                Option::Some(merged) => generic_ownership_gap(in merged, in reason.as_slice()),
+                Option::None => false,
+            };
+            s.unchecked = retry
+                && (generic || pulse_ownership_gap(in s.graph.as_slice(), in reason.as_slice()));
+            s.typer_check = excepted
+                || s.unchecked
+                || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
     }
@@ -3971,6 +4199,8 @@ pub fn dh_retry_session(in s: HostSession) -> HostSession {
     kept.json = s.json;
     kept.silent_success = s.silent_success;
     kept.vsys = s.vsys;
+    kept.typer_check = s.typer_check;
+    kept.unchecked = s.unchecked;
     if !s.package_name.is_empty() {
         kept.package_name.extend(in s.package_name.as_slice());
     } else if s.vsys {
@@ -3988,22 +4218,39 @@ pub fn dh_typer_check(in s: HostSession) -> bool {
     s.typer_check && !s.packaged && !s.include_tests
 }
 
-// The same before an interface is exported, of a source file or a package:
-// the export reads the declarations once the typer has accepted them.
+// Effect-polymorphic package bodies can need the same Stage 2 check as
+// a build. Export only after the typer accepts the whole graph. A real
+// diagnostic or an unresolved import makes the first check final.
 pub fn dh_typer_interface(in s: HostSession) -> bool {
-    s.typer_check && !s.include_tests
+    (s.typer_check && !s.include_tests) || can_retry_package(in s)
 }
 
-pub fn dh_retry_package_check(in s: HostSession) -> bool {
+fn can_retry_package(in s: HostSession) -> bool {
     s.retry_package_check
     // The retry loads the package by its `path` dependencies.
-    && !s.as_published
-        && s.packaged
+    && !s.as_published && s.packaged && !s.include_tests && !s.exclusive
+}
+
+// Whether the typer's acceptance passes what the checker declined. For any other
+// decline the typer only says what it finds wrong, and the command still fails.
+pub fn dh_typer_accepts(in s: HostSession) -> bool {
+    s.typer_check
+}
+
+// Whether a command that goes on warns that part of the package was not
+// checked.
+pub fn dh_unchecked(in s: HostSession) -> bool {
+    s.unchecked
+}
+
+// Whether the Stage 2 front is asked about a package the checker declined: only
+// for the commands whose retry does what they asked. The retry of any other
+// would report a checked package in place of its output.
+pub fn dh_retry_package_check(in s: HostSession) -> bool {
+    can_retry_package(in s)
         && (s.command == cmd_check()
             || s.command == cmd_jit()
             || (s.command == cmd_run() && dh_writes_objects(in s)))
-        && !s.include_tests
-        && !s.exclusive
 }
 
 // Whether the last check of a package with libraries failed with a report that
@@ -4012,14 +4259,25 @@ pub fn dh_refused(in s: HostSession) -> bool {
     s.refused
 }
 
-// The same for the check before `vesper build`, whose CLI runs the full front
-// itself.
-pub fn dh_build_needs_package_check(in s: HostSession) -> bool {
-    s.retry_package_check
+// The same for the check before `vesper build`, or before `run` or `jit` of a
+// package with `.vsys` libraries, whose CLI runs the typer itself.
+pub fn dh_build_needs_typer(in s: HostSession) -> bool {
+    (s.typer_check || s.retry_package_check)
         && s.packaged
-        && s.command == cmd_build()
+        && (s.command == cmd_build() || s.command == cmd_run() || s.command == cmd_jit())
         && !s.include_tests
         && !s.exclusive
+}
+
+// Whether a build or run goes on past the last check's give-up, with a warning,
+// when the typer does not answer it.
+pub fn dh_may_go_unchecked(in s: HostSession) -> bool {
+    s.gave_up
+}
+
+// The same where no typer is asked.
+pub fn dh_build_goes_unchecked(in s: HostSession) -> bool {
+    s.gave_up && !s.retry_package_check
 }
 
 // A standalone file above the seed's aggregate budget still passes the
@@ -4052,10 +4310,7 @@ pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
 fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     if joined.len() > budget {
-        if budget > MAX_LINT_GRAPH_BYTES {
-            return LintGraphCheck::LintGraphDeclined;
-        }
-        return LintGraphCheck::LintGraphInvalid;
+        return LintGraphCheck::LintGraphDeclined;
     }
     let text = match String::from_utf8(in joined.as_slice()) {
         Option::Some(text) => text,
@@ -4081,6 +4336,11 @@ fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
         },
         Option::None => LintGraphCheck::LintGraphInvalid,
     }
+}
+
+// The source bytes a package graph holds, over every module.
+pub fn dh_lint_graph_bytes(in graph: Slice[u8]) -> u64 {
+    graph_text(in graph, GraphText::JoinedSource).len()
 }
 
 pub fn dh_lint_root_paths(in graph: Slice[u8]) -> ChunkSeq[u8] {
@@ -4519,6 +4779,8 @@ fn vsys_run(
         refused,
         retry_package_check,
         typer_check,
+        gave_up,
+        unchecked,
         explain,
         text,
         command,
@@ -4565,6 +4827,8 @@ fn check_libraries(
         refused,
         retry_package_check,
         typer_check,
+        gave_up,
+        unchecked,
         explain,
         text,
         count,
@@ -4627,13 +4891,14 @@ fn check_libraries(
             return refused_buffer(inout s.text, in why.as_slice());
         },
         BridgeLowered::BridgeRejected(error) => {
-            if error.code.as_bytes().is_empty() {
+            let code = error_code(error.kind);
+            if code.as_bytes().is_empty() {
                 s.refused = true;
                 return refused_mistake(inout s.text, in error);
             }
             let help = ChunkSeq::new[u8]();
             let fields = diagnostic_fields(
-                in error.code.as_bytes(),
+                in code.as_bytes(),
                 in error.message.as_slice(),
                 error.start,
                 error.end,
@@ -4660,7 +4925,16 @@ fn check_libraries(
         },
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
-            s.typer_check = reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            let excepted = retry && typer_answers_instead(in lowered, in reason.as_slice());
+            // The checker's view of a foreign library has gaps of its own, so a
+            // give-up here does not stop a build or run, and any it does not
+            // know passes a check the typer accepts, saying so.
+            s.gave_up = true;
+            let known = excepted
+                || ownership_unwalked(in reason.as_slice(), in s.graph.as_slice())
+                || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            s.unchecked = retry && !known;
+            s.typer_check = known || s.unchecked;
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
@@ -4719,7 +4993,26 @@ fn push_domains(in body: Slice[u8], inout domains: ChunkSeq[ChunkSeq[u8]]) {
 }
 
 // `check_libraries` for `vesper build`.
-pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+pub fn dh_check_libraries(
+    inout s.{
+        refused,
+        retry_package_check,
+        typer_check,
+        gave_up,
+        unchecked,
+        explain,
+        text,
+        count,
+        diagnostic_dawn,
+        fields,
+        graph,
+        json,
+        merged,
+        quiet,
+        vsys_target,
+        pairs
+    }: HostSession
+) -> i64 eff [Ffi[StdFs]] {
     check_libraries(inout s, false)
 }
 
@@ -5199,11 +5492,14 @@ test {
         put_u64(inout graph, 3);
         put_u64(inout graph, 4);
         for i in 0..4 {
-            let flags = if i == 0 {
-                NO_ALLOC_MODULE
-            } else {
-                NO_ALLOC_MODULE | 1
-            };
+            // A pure root and a private override still belong to their
+            // packages when the lint driver selects files to inspect.
+            let flags = NO_ALLOC_MODULE
+                | @vesper/check-names-packages::load::module_owner(
+                    if i == 0 { 0 } else { 1 },
+                    i == 3,
+                    i == 0,
+                );
             put_u64(inout graph, flags);
             put_u64(inout graph, 0);
             put_u64(inout graph, i);

@@ -1,18 +1,27 @@
-// `vesper tool-facts bench --steps <n>` (src/tool_facts_bench.rs
-// `deterministic_steps`): the run evaluator's step count and result of the
-// kernel entry, the same in every one of `n` runs. `vesper bench
-// --deterministic` compares the counts of a candidate and a baseline.
+// `vesper tool-facts bench --steps <n>`: the run evaluator's step count and
+// result of the kernel entry, the same in every one of `n` runs. `vesper
+// bench --deterministic` compares the counts of a candidate and a baseline.
 //
 // The benchmark compiles unoptimized IR, so the evaluator counts the same
-// program: the source is lowered without the IR optimizer, as Rust's
-// `Runtime` with `optimize = false`. A step is one unit of the machine's
-// fuel, as in Rust.
+// program: the source is lowered without the IR optimizer. A step is one
+// unit of the machine's fuel, priced on a deterministic clock (clock.ves).
 use @vesper-std/sugar::guard;
 use @vesper/check-lower-input::lowered_run_source;
 use @vesper/json-doc::json::{put, put_string, put_u64};
-use @vesper/run::{OUT_OF_FUEL, STOP_DONE, STOP_ERROR, foreign_message, task_begin, task_start};
+use @vesper/run::{
+    OUT_OF_FUEL,
+    STOP_DECLINED,
+    STOP_DONE,
+    STOP_ERROR,
+    foreign_message,
+    task_begin,
+    task_start,
+};
+use self::linear::{PROBE, TARGET};
 use @vesper/run-input::lowered_source_bytes;
-use @vesper/run::machine::display;
+use @vesper/run::machine::{M, begin_entry, display, entry_step, func, lookup};
+use @vesper/simpulse::Ev;
+use self::clock::{finish, start};
 
 // The evaluator step budget of one run.
 pub const STEP_FUEL: u64 = 50000000;
@@ -20,7 +29,7 @@ pub const STEP_FUEL: u64 = 50000000;
 pub const MIN_STEP_REPETITIONS: u64 = 1;
 pub const MAX_STEP_REPETITIONS: u64 = 64;
 
-// Rust's refusals.
+// Diagnostics shared with the bench driver.
 pub const REPETITIONS_OUT_OF_RANGE: Str = "bench step repetitions out of range";
 const ZERO_STEPS: Str = "evaluator reported zero steps";
 const NOT_DETERMINISTIC: Str = "evaluator step count is not deterministic";
@@ -40,16 +49,61 @@ pub fn repetitions_in_range(repetitions: u64) -> bool {
     repetitions >= MIN_STEP_REPETITIONS && repetitions <= MAX_STEP_REPETITIONS
 }
 
-fn run_once(in input: Slice[u8]) -> Run {
+// The linear probe constructs an obligation before the single call. Only
+// the dynamic extent of the consumer (including its callees) is charged.
+// Use the evaluator's own step and fuel logic, never an instruction guess.
+fn run_consumer(inout machine: M, inout cost: u64) -> u64 {
+    if machine.declined {
+        return STOP_DECLINED;
+    }
+    let target = lookup(in machine, in TARGET);
+    let mut inside = false;
+    let mut depth: u64 = 0;
+    let mut opening: u64 = 0;
+    begin_entry(inout machine);
+    loop {
+        let level = machine.stack.len();
+        if inside && level < depth {
+            inside = false;
+            cost = opening -% machine.fuel;
+        }
+        if !inside && func(in machine, machine.frame.func_index).name == target {
+            if cost != 0 || level == 0 {
+                return STOP_DECLINED;
+            }
+            depth = level;
+            opening = machine.fuel;
+            inside = true;
+        }
+        if entry_step(inout machine) {
+            break;
+        }
+    }
+    if machine.failed {
+        return STOP_ERROR;
+    }
+    if machine.declined || machine.foreign_wait || inside || cost == 0 {
+        return STOP_DECLINED;
+    }
+    STOP_DONE
+}
+
+fn run_once(in input: Slice[u8], consumer: bool) -> Run {
     let mut machine = task_begin(in input, in "".as_bytes());
-    let status = task_start(inout machine);
+    let mut steps: u64 = 0;
+    let status = if consumer {
+        run_consumer(inout machine, inout steps)
+    } else {
+        let code = task_start(inout machine);
+        steps = STEP_FUEL -% machine.fuel;
+        code
+    };
     if status == STOP_ERROR {
         return Run::RunError(foreign_message(in machine));
     }
     if status != STOP_DONE {
         return Run::RunDeclined;
     }
-    let steps = STEP_FUEL -% machine.fuel;
     if steps == 0 {
         let mut message = ChunkSeq::new[u8]();
         put(inout message, in ZERO_STEPS);
@@ -102,7 +156,7 @@ pub fn loop_work(in source: Slice[u8], in entry: Slice[u8]) -> LoopWork {
     guard let Option::Some(input) = evaluator_input(in source, in entry) else {
         return LoopWork::LoopDeclined;
     };
-    match run_once(in input.as_slice()) {
+    match run_once(in input.as_slice(), false) {
         Run::Ran(steps, _) => LoopWork::LoopSteps(steps),
         Run::RunDeclined => LoopWork::LoopDeclined,
         Run::RunError(message) => {
@@ -127,16 +181,41 @@ pub fn bench_steps(
     in entry: Slice[u8],
     repetitions: u64,
 ) -> Option[ChunkSeq[u8]] {
+    measured_steps(in source, in entry, repetitions, false)
+}
+
+pub fn linear_steps(in source: Slice[u8], repetitions: u64) -> Option[ChunkSeq[u8]] {
+    measured_steps(in source, in PROBE.as_bytes(), repetitions, true)
+}
+
+fn measured_steps(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    repetitions: u64,
+    consumer: bool,
+) -> Option[ChunkSeq[u8]] {
+    if !repetitions_in_range(repetitions) {
+        return Option::Some(steps_error(in REPETITIONS_OUT_OF_RANGE.as_bytes()));
+    }
     let input = evaluator_input(in source, in entry)?;
-    let (steps, value) = match run_once(in input.as_slice()) {
+    let empty = ChunkSeq::new[Ev]();
+    let first = start(in empty.as_slice())?;
+    let (cost, value) = match run_once(in input.as_slice(), consumer) {
         Run::Ran(steps, value) => (steps, value),
         Run::RunError(message) => return Option::Some(steps_error(in message.as_slice())),
         Run::RunDeclined => return Option::None,
     };
+    let (steps, events) = finish(sink first, cost)?;
     for _ in 1..repetitions {
-        match run_once(in input.as_slice()) {
+        let replay = start(in events.as_slice())?;
+        match run_once(in input.as_slice(), consumer) {
             Run::Ran(again, again_value) => {
-                let differs = again != steps
+                let elapsed = match finish(sink replay, again) {
+                    Option::Some((price, _)) => price,
+                    Option::None =>
+                        return Option::Some(steps_error(in NOT_DETERMINISTIC.as_bytes())),
+                };
+                let differs = elapsed != steps
                     || !same(in again_value.as_slice(), in value.as_slice());
                 if differs {
                     return Option::Some(steps_error(in NOT_DETERMINISTIC.as_bytes()));

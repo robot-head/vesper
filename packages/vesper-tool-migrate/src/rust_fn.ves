@@ -1,7 +1,7 @@
 // Lifting one Rust function (`Reader::rust_function` in crates/vesper-migrate/
 // src/c/readers.rs): the Vesper parameter modes, the `.vsys` signature when
 // the function is a C-ABI symbol, or the refusal that says why not.
-use @vesper/migrate::{DeclarationNode, Declarations};
+use @vesper/migrate::{BodyReview, DeclarationNode, Declarations, migrate_body_review};
 use self::decl::{
     BORROWING,
     CALLBACK,
@@ -51,7 +51,6 @@ use self::model::{
     SP_POINTER,
     SP_SLICE,
     SP_VALUE,
-    S_NONE,
     St,
     SysParam,
     SysVal,
@@ -122,6 +121,7 @@ copy struct Unsup {
 
 fn blank_fn() -> LFn {
     LFn {
+        body: sp(0, 0),
         name: sp(0, 0),
         p0: 0,
         pn: 0,
@@ -190,14 +190,14 @@ fn pointee_param(
     name: Sp,
     kind: u8,
     pointee: Sp,
-    scalar: u8,
+    scalar: Option[u8],
     access: u8,
     nullable: bool,
 ) -> SysParam {
     let mut p = blank_sysparam();
     p.name = name;
     p.kind = kind;
-    p.pointee_struct = scalar == S_NONE;
+    p.pointee_struct = scalar == Option::None;
     p.pointee_scalar = scalar;
     p.pointee_name = pointee;
     p.access = access;
@@ -232,10 +232,39 @@ pub fn rust_function(
 ) -> FnOut eff [Fail[u8]] {
     let item = item_of(inout st, in "fn", key);
     let mut any_unsupported_shape = false;
+    let mut raw_pointer = false;
     for k in 0..count {
-        if node_at(in tree, (first +% k)).shape == UNSUPPORTED_SHAPE {
+        let param = node_at(in tree, first +% k);
+        raw_pointer = raw_pointer || (param.pointer && !param.nonnull);
+        if param.shape == UNSUPPORTED_SHAPE {
             any_unsupported_shape = true;
         }
+    }
+    let body = span(inout st, d.body, d.end_body);
+    let review = migrate_body_review(in st.arena[body.a..body.b], raw_pointer);
+    if review == BodyReview::OpaqueMacro {
+        return refused_str(
+            inout st,
+            item,
+            R_UNSUPPORTED_ITEM,
+            in "opaque macro body requires review before lifting field accesses",
+        );
+    }
+    if review == BodyReview::PointerArithmetic {
+        return refused_str(
+            inout st,
+            item,
+            R_RAW_POINTER,
+            in "possible raw pointer arithmetic requires a bounds and aliasing review",
+        );
+    }
+    if review == BodyReview::Incomplete {
+        return refused_str(
+            inout st,
+            item,
+            R_UNSUPPORTED_ITEM,
+            in "cannot inspect the complete function body",
+        );
     }
     if d.shape == GENERIC {
         return refused_str(inout st, item, R_GENERIC, in "type and const generics are not lifted");
@@ -470,7 +499,7 @@ pub fn rust_function(
                 return refused(inout st, item, R_RAW_POINTER, in o.as_slice());
             }
             let scalar = scalar_of(in st.arena[t.a..t.b]);
-            if scalar == S_NONE && !is_struct {
+            if scalar == Option::None && !is_struct {
                 let m = quoted(in st, in "unknown Rust pointee '", t, in "'");
                 return refused(inout st, item, R_UNSUPPORTED_TYPE, in m.as_slice());
             }
@@ -720,6 +749,7 @@ pub fn rust_function(
     FnOut {
         ok: true,
         f: LFn {
+            body,
             name: key,
             p0,
             pn: lps.len(),

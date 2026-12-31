@@ -24,6 +24,7 @@ use @vesper/check-data::util::{
     u64_at,
     w,
 };
+use @vesper/check-data::world::is_copy_type;
 use @vesper/check-layout::{layout_of, layouts_new};
 use @vesper/ir-opt::view::{FnView, fn_view};
 use @vesper/place-ir::{FnRow, InstRow, Program};
@@ -45,6 +46,7 @@ use @vesper/run::machine::{
     PAT_OTHER,
     PAT_PAIR,
     PAT_WILD,
+    SITE_BORROWED,
     SITE_BOX,
     SITE_EFFECT_CALL,
     SITE_ELEMENT_BIND,
@@ -53,6 +55,7 @@ use @vesper/run::machine::{
     SITE_STUB_CALL,
     SITE_TRY,
 };
+use super::{mode_bounds, param_type};
 use super::bindings::{Bindings, empty_bindings};
 use super::replay_sites::closure_body_row;
 use super::tiled_sites::tiled_site_words;
@@ -302,8 +305,8 @@ fn part_of(
 }
 
 // The decimal number that ends `sym` after `skip` underscore-separated
-// numbers (`$handler_body_173_233`: 233 for 0, 173 for 1), or `MISSING_DECL`.
-fn trailing_number(in names: Names, sym: u32, skip: u64) -> u64 {
+// numbers (`$handler_body_173_233`: 233 for 0, 173 for 1), if it ends so.
+fn trailing_number(in names: Names, sym: u32, skip: u64) -> Option[u64] {
     let mut end = names.size(sym);
     let mut seen: u64 = 0;
     loop {
@@ -315,7 +318,7 @@ fn trailing_number(in names: Names, sym: u32, skip: u64) -> u64 {
             at = at -% 1;
         }
         if at == end {
-            return MISSING_DECL;
+            return Option::None;
         }
         if seen == skip {
             let mut value: u64 = 0;
@@ -323,10 +326,10 @@ fn trailing_number(in names: Names, sym: u32, skip: u64) -> u64 {
                 let digit = widen_u64(names.byte(sym, i) -% DIGIT_ZERO);
                 value = add(value *% DECIMAL_BASE, digit);
             }
-            return value;
+            return Option::Some(value);
         }
         if at == 0 || names.byte(sym, at -% 1) != BYTE_UNDERSCORE {
-            return MISSING_DECL;
+            return Option::None;
         }
         end = at -% 1;
         seen = inc(seen);
@@ -357,11 +360,13 @@ fn lifted_write(
                 if fj == fi || names.byte(lifted, 0) != BYTE_DOLLAR {
                     continue;
                 }
-                let end = trailing_number(in names, lifted, 0);
-                let start = trailing_number(in names, lifted, 1);
-                if start != MISSING_DECL
-                    && end != MISSING_DECL
-                    && start >= inst.s0
+                let Option::Some(end) = trailing_number(in names, lifted, 0) else {
+                    continue;
+                };
+                let Option::Some(start) = trailing_number(in names, lifted, 1) else {
+                    continue;
+                };
+                if start >= inst.s0
                     && end <= inst.s1
                     && writes_name(in program, in names, fj, name, source)
                 {
@@ -432,15 +437,15 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
                     continue;
                 }
                 let value = program.op(inst.a);
-                let mut def = MISSING_DECL;
+                let mut found: Option[u64] = Option::None;
                 for binding in definitions {
                     if binding.value == value {
-                        def = binding.instruction;
+                        found = Option::Some(binding.instruction);
                     }
                 }
-                if def == MISSING_DECL {
+                let Option::Some(def) = found else {
                     continue;
-                }
+                };
                 let seq = program.inst(def);
                 let base = program.op(add(add(seq.a, FIRST_ARG_AT), ARG_VALUE_AT));
                 let index = program.op(add(
@@ -560,7 +565,7 @@ fn region_operation_word(in names: Names, op: u32) -> u64 {
 
 // `regions::block_capacity` of a `Region` handler: the capacity in bytes of
 // its block, or 0 for a handler whose return clause binds no region marker.
-fn region_capacity(in l: L, h: Hd) -> u64 {
+pub fn region_capacity(in l: L, h: Hd) -> u64 {
     let ret = l.ast.clause(h.return_clause);
     if ret.pattern_count != 1 {
         return 0;
@@ -653,6 +658,29 @@ fn nested(
     inc(w(name))
 }
 
+// Whether the clauses of `h` borrow the capture `name`: a binding whose type
+// is not copy, unless they only read copy fields of it. A clause's parameters
+// give the type and the pass.
+fn capture_borrowed(inout l: L, in rows: ChunkSeq[u32], h: Hd, name: u32) -> bool {
+    for i in 0..inc(h.op_count) {
+        let body = l.ast.ex(l.ast.clause(add(h.return_clause, i)).body);
+        let graph = nested_name(inout l, NK_CLAUSE, body.s0, body.s1);
+        let row = u32_at(in rows, w(graph));
+        if row == 0 {
+            continue;
+        }
+        let f = l.program.function(w(row -% 1));
+        if let Option::Some((ty, pass)) = param_type(in l.program, f, name) {
+            if pass == widen_u64(TyPass::In) {
+                return false;
+            }
+            let bounds = mode_bounds(in l.program, f);
+            return !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds);
+        }
+    }
+    false
+}
+
 fn handle_site(
     inout l: L,
     inst: InstRow,
@@ -704,7 +732,13 @@ fn handle_site(
     s.words.push(if region { region_capacity(in l, h) } else { 0 });
     s.words.push(names.len());
     for i in 0..names.len() {
-        s.words.push(w(u32_at(in names, i)));
+        let name = u32_at(in names, i);
+        let borrowed = if capture_borrowed(inout l, in rows, h, name) {
+            SITE_BORROWED
+        } else {
+            0
+        };
+        s.words.push(add(w(name), borrowed));
     }
     let ret = l.ast.clause(h.return_clause);
     let body = nested(inout l, in rows, NK_BODY, h.body, inout s);
@@ -849,12 +883,12 @@ fn call_site(
 
 // For each TryGet the checker identified as an element view, record the
 // operand offset by value id. A match can bind it in a different block.
-fn view_sources(in l: L, f: FnRow, count: u64, in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
-    let mut sources = ChunkSeq::new[u64]();
+fn view_sources(in l: L, f: FnRow, count: u64, in spans: ChunkSeq[u64]) -> ChunkSeq[Option[u64]] {
+    let mut sources = ChunkSeq::new[Option[u64]]();
     if spans.is_empty() {
         return sources;
     }
-    sources.resize(count, MISSING_DECL);
+    sources.resize(count, Option::None);
     for bi in f.b0..add(f.b0, f.bc) {
         let b = l.program.block(bi);
         for ii in b.i0..add(b.i0, b.ic) {
@@ -871,7 +905,7 @@ fn view_sources(in l: L, f: FnRow, count: u64, in spans: ChunkSeq[u64]) -> Chunk
             for pair in 0..(spans.len() / VIEW_SPAN_WORDS) {
                 let at = pair *% VIEW_SPAN_WORDS;
                 if u64_at(in spans, at) == inst.s0 && u64_at(in spans, inc(at)) == inst.s1 {
-                    let _ = sources.try_set(w(inst.dest), inst.a);
+                    let _ = sources.try_set(w(inst.dest), Option::Some(inst.a));
                     break;
                 }
             }
@@ -885,17 +919,17 @@ fn view_sources(in l: L, f: FnRow, count: u64, in spans: ChunkSeq[u64]) -> Chunk
 fn element_bind(
     in p: Program,
     inst: InstRow,
-    in sources: Slice[u64],
+    in sources: Slice[Option[u64]],
     global: u64,
     inout words: ChunkSeq[u64],
 ) -> bool {
-    let source = sources.try_get(p.op(inst.a)).unwrap_or(MISSING_DECL);
+    let found = sources.try_get(p.op(inst.a)).unwrap_or(Option::None);
+    let Option::Some(source) = found else {
+        return false;
+    };
     let pattern = inc(inst.a);
     let body = add(pattern, PATTERN_HEADER);
-    if source == MISSING_DECL
-        || p.op(pattern) != widen_u64(Pat::Constructor)
-        || p.op(add(body, FIELD_COUNT)) != 1
-    {
+    if p.op(pattern) != widen_u64(Pat::Constructor) || p.op(add(body, FIELD_COUNT)) != 1 {
         return false;
     }
     let inner = add(body, FIRST_FIELD_PATTERN);
@@ -931,7 +965,8 @@ fn box_site(
         return false;
     }
     let object = l.ctx.types.arg(inst.ty, 0);
-    let actual = view.vtype(l.program.op(add(inst.a, FIRST_ARGUMENT_VALUE)));
+    let actual = view.vtype(l.program.op(add(inst.a, FIRST_ARGUMENT_VALUE)))
+        .unwrap_or(MISSING_NAME);
     if l.ctx.types.name(object) != l.ctx.world.k.dyn_
         || l.ctx.types.name(actual) == l.ctx.world.k.dyn_
     {
@@ -963,7 +998,8 @@ fn stub_site(
     global: u64,
     inout words: ChunkSeq[u64],
 ) {
-    let receiver = view.vtype(l.program.op(add(inst.a, FIRST_ARGUMENT_VALUE)));
+    let receiver = view.vtype(l.program.op(add(inst.a, FIRST_ARGUMENT_VALUE)))
+        .unwrap_or(MISSING_NAME);
     let mut key: u64 = 0;
     if receiver != MISSING_NAME && l.ctx.types.kind(receiver) == TyKind::Named {
         let mut text = ChunkSeq::new[u8]();
@@ -1115,7 +1151,7 @@ pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
                     s.words.extend(in row.as_slice());
                     ready = !row.is_empty();
                 } else if inst.op == Op::Try {
-                    let ty = view.vtype(l.program.op(inst.a));
+                    let ty = view.vtype(l.program.op(inst.a)).unwrap_or(MISSING_NAME);
                     let mut args = take_vector[u32](inout l.ctx.types.work.ids);
                     if ty != MISSING_NAME {
                         let node = l.ctx.types.node(ty);

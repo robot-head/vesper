@@ -8,6 +8,25 @@ input artifact and each measured source file. The task writes the report
 before it checks that certified coverage exceeds 90% for both functions and
 written postconditions.
 
+## Counting verified functions
+
+To see whether a change loses verified functions, count them with a native
+`vesper` built from the tree:
+
+```
+aspect ci count-verifier-coverage -- VESPER [INVENTORY]
+```
+
+The task runs `vesper verify` on the same sample and prints each function that
+does not verify, then one summary line. It skips goal counts, receipt replay and
+mutation controls, so it needs no Lean or Bazel, and it does not stand in for
+`measure-verifier-coverage`. Compare its output with the output for `main`.
+
+Without `INVENTORY`, the task first builds `packages/vesper-verify-inventory`
+with `VESPER`, which takes several minutes. Counting then takes about two
+minutes. Pass an inventory built earlier with
+`VESPER build packages/vesper-verify-inventory -o INVENTORY` to skip that build.
+
 ## Sample
 
 The sample is every function, public or private, in the source modules of the
@@ -25,6 +44,11 @@ replayed independently in Lean. Mutation controls change one function each
 a constant) and must produce a postcondition counterexample.
 
 ## Recorded results
+
+The task fails on the current source: `vesper verify` answers `invalid` for
+many sampled functions
+([#11911](https://github.com/robot-head/vesper/issues/11911)). The figures
+below belong to the source blobs in the recorded run.
 
 [native-verifier-coverage-v1.json](native-verifier-coverage-v1.json) holds the
 recorded run. Ordinary verification certified all 760 sampled functions and

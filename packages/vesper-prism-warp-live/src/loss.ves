@@ -51,7 +51,7 @@ use @vesper/prism-h3-endpoint::{
     scheduled_timeout,
 };
 use @vesper/prism-h3-warp::streams::WarpError;
-use @vesper/prism-h3::int::{max64, max_u64, min64};
+use @vesper/prism-h3::int::max64;
 use @vesper/warp::{AckErr, FrameErr, FrameW, HdrErr, Parsed, PktType, RecvErr, header_parse};
 use @vesper/warp-bbr::splitmix_next;
 use @vesper/warp-crypto::{Cipher, WcErr};
@@ -92,7 +92,7 @@ use @vesper/warp-tls::channel::{
 };
 use @vesper/warp-tls::closing::PROTOCOL_VIOLATION;
 use @vesper/warp-tls::ids::RouteError;
-use @vesper/warp-tls::mux::mux_unreliable;
+use @vesper/warp-tls::mux::{deadline_due, earlier_deadline, mux_unreliable};
 use @vesper/warp-tls::params::TransportParameterError;
 use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
@@ -155,7 +155,7 @@ struct Link {
     seed: u64,
     loss_ppm: u64,
     reorder_ppm: u64,
-    victim: u64,
+    victim: Option[u64],
     combine: bool,
     report: LossReport,
 }
@@ -222,7 +222,9 @@ fn queue(
     n: u64,
 ) {
     link.report.sent = link.report.sent +% 1;
-    if link.report.sent == link.victim || splitmix_next(inout link.seed) % MILLION < link.loss_ppm {
+    if link.victim == Option::Some(link.report.sent)
+        || splitmix_next(inout link.seed) % MILLION < link.loss_ppm
+    {
         link.report.dropped = link.report.dropped +% 1;
     } else if splitmix_next(inout link.seed) % MILLION < link.reorder_ppm {
         link.report.delayed = link.report.delayed +% 1;
@@ -240,15 +242,16 @@ fn advance(inout a.{late, ready}: Node) {
     swap(inout a.ready, inout a.late);
 }
 
-fn tick(inout link.{now}: Link, in a: Node, in b: Node, deadline: u64) {
+fn tick(inout link.{now}: Link, in a: Node, in b: Node, deadline: Option[u64]) {
     link.now = link.now +% TURN_NS;
     if a.ready.wire.try_get(0) == Option::None
         && b.ready.wire.try_get(0) == Option::None
         && a.late.wire.try_get(0) == Option::None
         && b.late.wire.try_get(0) == Option::None
-        && deadline != max_u64()
     {
-        link.now = max64(link.now, deadline);
+        if let Option::Some(at) = deadline {
+            link.now = max64(link.now, at);
+        }
     }
 }
 
@@ -277,7 +280,7 @@ fn send_crypto(
         Fail[RecoveryError],
         Fail[ChannelError]
     ] {
-    if channel_deadline(in a.path) <= link.now {
+    if deadline_due(channel_deadline(in a.path), link.now) {
         let _ = channel_timeout(inout a.path, link.now);
     }
     // Combine adjacent long-header packets only when both fit the MTU.
@@ -513,7 +516,7 @@ fn send(
         Fail[ChannelError],
         Fail[RouteError]
     ] {
-    if scheduled_deadline(in a.path, in e) <= link.now {
+    if deadline_due(scheduled_deadline(in a.path, in e), link.now) {
         let _ = scheduled_timeout(inout a.path, inout e, link.now);
     }
     for _ in 0..HISTORY {
@@ -640,7 +643,7 @@ pub fn channel_rules(
         client: Option::None,
         server: Option::None,
     };
-    let observed = run(0, 0, 0, 0, 0, in certificate, in key, in root, inout cycle);
+    let observed = run(0, 0, 0, Option::None, 0, in certificate, in key, in root, inout cycle);
     observed.complete
 }
 
@@ -897,7 +900,7 @@ pub fn lossy(
     seed: u64,
     loss_ppm: u64,
     reorder_ppm: u64,
-    victim: u64,
+    victim: Option[u64],
     size: u64,
     in certificate: Slice[u8],
     in key: Slice[u8],
@@ -980,7 +983,17 @@ pub fn lossy_lifecycle(
         client: Option::None,
         server: Option::None,
     };
-    let a = run(seed, loss_ppm, reorder_ppm, 0, size, in certificate, in key, in root, inout cycle);
+    let a = run(
+        seed,
+        loss_ppm,
+        reorder_ppm,
+        Option::None,
+        size,
+        in certificate,
+        in key,
+        in root,
+        inout cycle,
+    );
     if !a.complete {
         return a;
     }
@@ -989,7 +1002,7 @@ pub fn lossy_lifecycle(
         seed +% RESUME_SEED,
         loss_ppm,
         reorder_ppm,
-        0,
+        Option::None,
         size,
         in certificate,
         in key,
@@ -1081,7 +1094,7 @@ fn run_handshake(
             inout link,
             in a,
             in b,
-            min64(channel_deadline(in a.path), channel_deadline(in b.path)),
+            earlier_deadline(channel_deadline(in a.path), channel_deadline(in b.path)),
         );
         receive_crypto(inout a, inout b, inout link, inout sp, inout cycle);
         receive_crypto(inout b, inout a, inout link, inout sp, inout cycle);
@@ -1228,7 +1241,10 @@ fn run_streams(
             inout link,
             in a,
             in b,
-            min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s)),
+            earlier_deadline(
+                scheduled_deadline(in a.path, in c),
+                scheduled_deadline(in b.path, in s),
+            ),
         );
         receive(inout a, inout b, inout s, link.now);
         receive(inout b, inout a, inout c, link.now);
@@ -1244,7 +1260,10 @@ fn run_streams(
                 inout link,
                 in a,
                 in b,
-                min64(scheduled_deadline(in a.path, in c), scheduled_deadline(in b.path, in s)),
+                earlier_deadline(
+                    scheduled_deadline(in a.path, in c),
+                    scheduled_deadline(in b.path, in s),
+                ),
             );
             receive(inout a, inout b, inout s, link.now);
             receive(inout b, inout a, inout c, link.now);
@@ -1258,7 +1277,7 @@ fn run(
     seed: u64,
     loss_ppm: u64,
     reorder_ppm: u64,
-    victim: u64,
+    victim: Option[u64],
     size: u64,
     in certificate: Slice[u8],
     in key: Slice[u8],

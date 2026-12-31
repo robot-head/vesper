@@ -885,23 +885,28 @@ fn create_child(
     if app == 0 {
         return Result::Err(error_of(widen_u64(ERROR_NOT_ENOUGH_MEMORY)));
     }
-    let sources: [u64; 3] = [input, output, errors];
-    let mut inherited: [u64; 3] = [0, 0, 0];
+    // `ChunkSeq`, not fixed arrays: slicing an array can abort, which a linear
+    // `Process` handler refuses.
+    let mut sources = ChunkSeq::new[u64]();
+    sources.push(input);
+    sources.push(output);
+    sources.push(errors);
+    let mut inherited = ChunkSeq::new[u64]();
     for index in 0..sources.len() {
-        match duplicate_stream(get64(in sources[0..sources.len()], index)) {
+        match duplicate_stream(get64(in sources.as_slice(), index)) {
             Result::Ok(handle) => {
-                inherited[index] = handle;
+                inherited.push(handle);
             },
             Result::Err(error) => {
-                close_streams(in inherited[0..index]);
+                close_streams(in inherited.as_slice());
                 return Result::Err(error);
             },
         }
     }
-    let (attributes, handles) = match startup_attributes(in inherited[0..inherited.len()]) {
+    let (attributes, handles) = match startup_attributes(in inherited.as_slice()) {
         Result::Ok(pair) => pair,
         Result::Err(error) => {
-            close_streams(in inherited[0..inherited.len()]);
+            close_streams(in inherited.as_slice());
             return Result::Err(error);
         },
     };
@@ -923,9 +928,9 @@ fn create_child(
         fill_and_flags: wrapping_shl_u64(widen_u64(STARTF_USESTDHANDLES), STARTUP_FLAGS_SHIFT),
         show_window_and_reserved: 0,
         reserved2: 0,
-        std_input: get64(in inherited[0..inherited.len()], widen_u64(stdin_stream())),
-        std_output: get64(in inherited[0..inherited.len()], widen_u64(stdout_stream())),
-        std_error: get64(in inherited[0..inherited.len()], widen_u64(stderr_stream())),
+        std_input: get64(in inherited.as_slice(), widen_u64(stdin_stream())),
+        std_output: get64(in inherited.as_slice(), widen_u64(stdout_stream())),
+        std_error: get64(in inherited.as_slice(), widen_u64(stderr_stream())),
         attributes,
     };
     let creation_flags = if extended {
@@ -955,7 +960,7 @@ fn create_child(
         free_heap_ptr(attributes);
         free_heap_ptr(handles);
     }
-    close_streams(in inherited[0..inherited.len()]);
+    close_streams(in inherited.as_slice());
     match created {
         Option::Some((ok, error)) => {
             if ok == 0 {
@@ -1870,9 +1875,19 @@ pub fn stderr(in ch: ProcChild) -> ChunkSeq[u8] {
 }
 
 // The read end of a captured standard output while the child runs, for
-// `read_wait`: a `HANDLE` (0 once drained or when stdout was not captured).
-pub fn output_stream(in ch: ProcChild) -> u64 {
-    ch.stdout_h
+// `read_wait`: a `HANDLE`, or `None` once drained or when stdout was not
+// captured.
+pub fn output_stream(in ch: ProcChild) -> Option[u64] {
+    stream_of(ch.stdout_h)
+}
+
+// A closed handle is 0.
+fn stream_of(handle: u64) -> Option[u64] {
+    if handle == 0 {
+        Option::None
+    } else {
+        Option::Some(handle)
+    }
 }
 
 pub fn child_id(in ch: ProcChild) -> u64 eff [Ffi[StdProcess]] {
@@ -2167,10 +2182,8 @@ pub fn id() -> u64 eff [Ffi[StdProcess]] {
 
 // How long `read_wait` sleeps between looks at a pipe, in milliseconds.
 const PEEK_SLICE_MS: u64 = 5;
-// `read_wait`'s answers for the end of the stream and for a wait that
-// passed with nothing to read.
-const READ_END: i64 = 0;
-const READ_WAITED: i64 = -1;
+// `read_wait`'s answer for the end of the stream.
+const READ_END: u64 = 0;
 
 // This process's standard input, for `read_wait`: a `HANDLE`.
 pub fn stdin_handle() -> u64 eff [Ffi[StdProcess]] {
@@ -2178,21 +2191,23 @@ pub fn stdin_handle() -> u64 eff [Ffi[StdProcess]] {
 }
 
 // Read what the open stream `stream` holds into `buf` (which is not
-// empty), waiting at most `wait_ms` milliseconds for bytes (negative: no
-// limit): the bytes read, 0 at the end of the stream, or -1 when the wait
-// passed with nothing to read. A pipe is watched with `PeekNamedPipe`;
+// empty), waiting at most `wait_ms` milliseconds for bytes (no limit when
+// there is none): the bytes read, 0 at the end of the stream, or `None` when
+// the wait passed with nothing to read. A pipe is watched with `PeekNamedPipe`;
 // any other stream (a console, a file) is read without a time limit.
-pub fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64, IoError]
-    eff [Ffi[StdProcess]] {
-    if wait_ms >= 0 {
-        let millis = wrapping_u64(wait_ms);
+pub fn read_wait(
+    stream: u64,
+    inout buf: Slice[u8],
+    wait_ms: Option[u64],
+) -> Result[Option[u64], IoError] eff [Ffi[StdProcess]] {
+    if let Option::Some(millis) = wait_ms {
         let start = get_tick_count();
         loop {
             let mut avail: u32 = 0;
             let (ok, e) = flag(peek_named_pipe(stream, 0, 0, 0, inout avail, 0));
             if ok == 0 {
                 if e == ERROR_BROKEN_PIPE {
-                    return Result::Ok(READ_END);
+                    return Result::Ok(Option::Some(READ_END));
                 }
                 break;
             }
@@ -2201,7 +2216,7 @@ pub fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64,
             }
             let spent = get_tick_count() -% start;
             if spent >= millis {
-                return Result::Ok(READ_WAITED);
+                return Result::Ok(Option::None);
             }
             let left = millis -% spent;
             sleep_millis(wrapping_u32(
@@ -2217,11 +2232,11 @@ pub fn read_wait(stream: u64, inout buf: Slice[u8], wait_ms: i64) -> Result[i64,
     let (ok, e) = flag(read_file(stream, inout buf, inout n, 0));
     if ok == 0 {
         if e == ERROR_BROKEN_PIPE {
-            return Result::Ok(READ_END);
+            return Result::Ok(Option::Some(READ_END));
         }
         return Result::Err(error_of(widen_u64(e)));
     }
-    Result::Ok(widen_i64(n))
+    Result::Ok(Option::Some(widen_u64(n)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2363,6 +2378,8 @@ impl ProcChild {
 }
 
 const NANOSECONDS_PER_SECOND: u64 = 1000000000;
+// The largest count whose product with `NANOSECONDS_PER_SECOND` fits `u64`.
+const MAX_NANOS_MULTIPLIER: u64 = 18446744073;
 
 /// Publish the command's exit status and return the same code.
 @allow(
@@ -2419,21 +2436,38 @@ pub fn monotonic_nanos() -> Option[u64] eff [Ffi[StdProcess]] {
     counter_nanos(count.ticks, frequency.ticks)
 }
 
-// Split first to keep the nanosecond conversion representable across long uptimes.
-fn counter_nanos(ticks: u64, frequency: u64) -> Option[u64] {
+// `None` for a zero divisor. One handler per function: a linear `Process`
+// handler cannot prove a helper that nests them.
+fn quotient(dividend: u64, divisor: u64) -> Option[u64] {
     handle Fail[RuntimeError] in {
-        handle Fail[ArithOverflow] in {
-            let seconds = ticks / frequency;
-            let fraction = (ticks % frequency) * NANOSECONDS_PER_SECOND / frequency;
-            Option::Some(seconds * NANOSECONDS_PER_SECOND + fraction)
-        } with {
-            return value => value,
-            raise(_, _) => Option::None,
-        }
+        Option::Some(dividend / divisor)
     } with {
         return value => value,
         raise(_, _) => Option::None,
     }
+}
+
+// Split first to keep the nanosecond conversion representable across long uptimes.
+// `None` for a zero frequency or a result past `u64`.
+fn counter_nanos(ticks: u64, frequency: u64) -> Option[u64] {
+    let seconds = match quotient(ticks, frequency) {
+        Option::Some(seconds) => seconds,
+        Option::None => return Option::None,
+    };
+    let rest = ticks -% seconds *% frequency;
+    if seconds > MAX_NANOS_MULTIPLIER || rest > MAX_NANOS_MULTIPLIER {
+        return Option::None;
+    }
+    let fraction = match quotient(rest *% NANOSECONDS_PER_SECOND, frequency) {
+        Option::Some(fraction) => fraction,
+        Option::None => return Option::None,
+    };
+    let whole = seconds *% NANOSECONDS_PER_SECOND;
+    let nanos = whole +% fraction;
+    if nanos < whole {
+        return Option::None;
+    }
+    Option::Some(nanos)
 }
 
 /// Elapsed milliseconds from the platform monotonic clock.
@@ -2806,10 +2840,14 @@ fn host_proc_truncated(in table: HostProcessTable, slot_id: u64) -> bool {
     }
 }
 
-fn host_proc_output_stream(in table: HostProcessTable, slot_id: u64) -> u64 {
+fn host_proc_output_stream(in table: HostProcessTable, slot_id: u64) -> Option[u64] {
     match table.children.try_get(slot_id) {
-        Option::Some(slot) => if slot.active { slot.stdout_h } else { 0 },
-        Option::None => 0,
+        Option::Some(slot) => if slot.active {
+            stream_of(slot.stdout_h)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
     }
 }
 
@@ -2862,18 +2900,19 @@ fn host_proc_run_pipeline(
     }
 }
 
-fn host_read_wait(stream: u64, max: u64, wait_ms: i64) -> Result[Option[ChunkSeq[u8]], EffIoError]
-    eff [HostProcess] {
+fn host_read_wait(
+    stream: u64,
+    max: u64,
+    wait_ms: Option[u64],
+) -> Result[Option[ChunkSeq[u8]], EffIoError] eff [HostProcess] {
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(max, 0);
     match read_wait(stream, inout buf.as_slice_mut(), wait_ms) {
-        Result::Ok(got) => {
-            if got < 0 {
-                return Result::Ok(Option::None);
-            }
-            buf.truncate(wrapping_u64(got));
+        Result::Ok(Option::Some(got)) => {
+            buf.truncate(got);
             Result::Ok(Option::Some(buf))
         },
+        Result::Ok(Option::None) => Result::Ok(Option::None),
         Result::Err(e) => Result::Err(map_proc_err(e)),
     }
 }

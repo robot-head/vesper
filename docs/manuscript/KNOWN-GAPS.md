@@ -35,12 +35,16 @@ still compare stated claims and assumptions with the proofs by hand.
 
 **Modes and crossings.** The modal restriction and crossing proofs cover
 decoded declarations, masks and signatures through the extracted transfer
-functions. Parser correspondence, placement of the scope operations throughout
-traversal, method resolution and the remaining crossings are not proved.
+functions. `ModalCorrespondence.Access.registered_block` connects successful
+name registration to local lookup, alias selection and the generated read
+for supplied rows. `Access.nested_names` restores enclosing name tables
+at saved lengths. Derive these rows, registrations and scope operations
+throughout traversal. General method resolution and the remaining crossings
+are open.
 `ModalCoverage` models restriction propagation and crossing containment over a
 declaration graph apart from the checker. `DecisionCorrespondence` proves that
-the checker's extracted join keeps the facts of both inputs; the walk that
-chooses the inputs is not covered there.
+the checker's extracted join keeps the facts of both inputs. The walk that
+chooses the inputs lies outside this result.
 
 **Projections, modal closures, and destinations.** Separation is proved for
 registered arguments through the emitted conflict scan. Still open: aligning
@@ -50,13 +54,19 @@ correspondence for mutating (`inout`) and consuming (`sink`) lent closure
 capture sets (`[T-LentAbs]`), boxed generic adapter captures (`E0324`), sparse
 0-CFA caller-provided closure environments, and defunctionalized `lazy` enum
 forcing with Schorr-Waite pointer reversal; proof that every receiver and
-operand form enters the scan; deriving expression rows from the parser with
-stable slot resolution, layout and access coverage; and relating every source loan and control-flow join to
-actual byte offsets and machine bounds. One explicit mutable view can still
-update two sibling fields. `LoanCoverage` models
-element-range loans, subranges and a two-way join apart from the compiler.
-`DecisionCorrespondence` covers the checker's extracted range tests; how it
-finds the endpoints is open. `FunctionalBehavior`
+operand form enters the scan and deriving expression rows from the parser
+with stable slot resolution, layout and access coverage. One explicit
+mutable view can still update two sibling fields.
+
+`LoanCoverage` models element-range loans, subranges and a two-way join.
+`ModalCorrespondence` connects the extracted prefix and branch tests to
+byte accesses for recorded origins with a common backing path. Under those
+checks, `reschedule_origins` preserves the final memory and private worker
+states when a finite trace is reordered. The proof takes the origin table,
+consistent syntax and endpoint reads, and the backend's byte witnesses as
+inputs. Deriving them for every source loan, join and target remains open.
+
+`FunctionalBehavior`
 proves facts about small models of capture scaling and destination holes,
 written apart from the checker. Functions in
 `@vesper/check-diagnostics` (lent capture sets, `E0324`, skew usage grades),
@@ -184,20 +194,55 @@ of calls and operands, local lifetime, allocation stability, and preservation
 of access coverage and independence through each backend's layout, lowering
 and scheduling are open.
 
-**Handlers.** `HandlerGrades.General` relates direct and CPS evaluation with
-captures, handler state and scheduler cancellation in its model; elaboration
-of source handlers into that model is open. Source grade inference, full
-dependent-heap calls and integration with linear handler state are open. The
-handler-evidence slot model is proved; the actual allocation, aliasing and
-unwind sequences on each target are not checked. The native prototype needs a
-parking clock at each required depth.
+**Handlers.** The extracted WAL writer synchronizes its frame before
+returning or raising in any lawful monad. For a client that saves this
+frame and discards the failure continuation, `emitted_client` covers
+arbitrary captured state, state updates and exit actions.
+`ScheduledHandlers.issued_cps` connects the extracted queue and cleanup
+decisions to finite one-shot trees in `HandlerGrades.General`. The caller
+supplies the task selector, the scope lookup and representations that
+round-trip each capture and state. Each request waits for a selected
+reply. Elaborating arbitrary source handlers into these trees and deriving
+those inputs are open. So are source grade inference, full dependent-heap
+calls and integration with linear handler state.
+
+For a supplied allocation table and decoded unwind rows, the AArch64,
+System V x86-64 and Win64 switch proofs check the listed general-register
+identities, spill bounds and aliases together. On a complete, aligned
+copy of the stack, the extracted byte reader recovers the words used for
+register and spill lookups. The nested example recovers both handler
+identities. For the scheduler stack, `captured_view` derives the copy
+premise from the park loop's ordered word transfers and the reader's
+byte loop. The result covers only the whole words in the first 256 KiB
+of the saved range. It assumes separate live mappings, successful word
+accesses and a stable parked handle. For the fiber itself, `fiber_view`
+derives the word view from a byte-for-byte transfer and `windows_failure`
+rules out using a partial read.
+
+For supplied DWARF rows based on the stack pointer, the [row
+proofs](../../packages/vesper-fiber-unwind/CfiRows.lean) derive the
+general-register and spill lookup from the packed rules. An expression
+or a computed value supplies no physical location for this check.
+The Win64 result uses the switch layout and leaves floating-point, vector
+and thread state abstract. Deriving the table at every generated call,
+selecting and executing the unwind program for each return address,
+decoding PE and compact unwind data, and verifying the foreign copies
+and handle lifetime on both stacks remain open. The native prototype
+needs a parking clock at each required depth.
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
-expressions and scalar loop invariants. General qualifier inference, the
-translation to circuits and a proof of source encoding are open.
-`CircuitTranslation`, `QualifierInference` and `SourceEncoding` model
-bit-blasting, bounded qualifier inference and loop verification conditions,
-apart from the shipped checker.
+expressions and scalar loop invariants. The proof uses its extracted
+candidate storage, retirement, round and acceptance operations. The circuit
+model covers all nine qualifier shapes on unsigned words and flags.
+The scan supplies the tag numbering and the result of each query. Proving
+that the checker generates the right queries from source and that its
+solver justifies each positive verdict remains open.
+
+A scalar `while` invariant can admit a state the program never visits.
+If a counterexample depends on that approximation, the source prover
+[checks short executions](VALIDATION.md#bounded-inference) from the entry
+state. It can miss failures that require several trips through the loop.
+The search can report a failed proof but cannot establish a contract.
 
 The refinement solver covers less than the logic of Section 4.5
 ([#9907](https://github.com/robot-head/vesper/issues/9907)). A `u128` or
@@ -214,15 +259,26 @@ reader accepts Boolean and integer columns, literals with one word of
 magnitude and a fixed set of operators. Arbitrary calls, missing types
 and exhausted search budgets give `unknown`.
 
-**Strong updates.** `UpdateCorrespondence` assumes path accuracy,
-authorization and value representation. Deriving those obligations from
-dependent source calls and connecting permissions to the heap model are open.
+**Strong updates.** For calls that borrow static product projections of
+fully initialized locals, `UpdateCorrespondence` derives the packed rows,
+authorized walks, addresses and snapshots from typing and an owned heap
+representation. For two mutable arguments of the same type within one
+local, `exchange_call` derives permission from the typed call. The exchange
+preserves the ownership tree and both slot addresses. Every leaf reads
+the value specified by the swap, even across products at different depths.
+The proof assumes stable versions, a path pool that fits in a word and
+a representation of the original locals. Deriving those facts from the
+checker, covering reborrows and mixed calls with moves, and proving a
+callee satisfies its dependent obligations remain open.
 
 **Ghost code.** Erasure is proved for checked annotations and closed,
-terminating ghost computations. Proof that source checking establishes
-relevance and termination, and that every backend preserves traces, is open.
-Captured ghost tokens and dependent heap typing are outside the bridge, and
-the instrumentation is not a source elaboration.
+terminating ghost computations. In the call model, `GhostCorrespondence`
+preserves finite traces and infinite streams across changes to the erased
+inputs and proof schedules. It assumes the same ordered runtime keys,
+values and step relation. Derive the resolved call graph and the argument
+checks from source traversal, and prove trace preservation through each
+backend. Captured ghost tokens, dependent heap typing and source
+elaboration remain outside the instrumentation model.
 
 **Ordered contexts and capsules.** Source event emission, solver integration
 and combined operational soundness for ordered (LIFO) contexts are open.
@@ -230,15 +286,25 @@ Capsule admission checks explicit evidence; deriving that evidence from a real
 heap graph is open. Clock quotients: source elaboration and binding
 certificates to implementation bodies are open.
 
-**Linear exhaustion.** Stage 2 tracks declared linear types through records,
-projections, closures and branches, and `LinearExhaustionBridge` models
-indexed container extraction, latent closure/effect discharge, and a
-PlaceIR-to-unified-trace bridge under explicit correspondence hypotheses.
-Proving general container index analyses and discharging those execution
-hypotheses for compiled binaries remain open.
+**Linear exhaustion.** For one tracked whole binding, `branch_uses_exact`
+characterizes the continuing paths that the use, join and debt checks
+accept. It takes the finite tree of accesses and branches as input.
+For a fixed collection of distinct element IDs,
+`LinearCorrespondence` relates the extracted use and debt tests to the
+frame model. It takes the interleaving, ID resolution and indexed
+disjointness decisions as inputs. `LinearExhaustionBridge` accounts for
+every mint and consumption, including reused IDs. Its translation of frame
+actions has no continuation capture or resume events. Relating arbitrary
+index expressions, latent effects and continuations to the translated
+actions, and proving the required simulation for compiled binaries, remain
+open.
 
 **Grammar (Chapter 2).** The LL(2) checker and Lean parser proofs cover the
-encoded productions. The full parser, general diagnostic formatting and
+encoded productions. Given a digit position and a plain integer return,
+`DecisionCorrespondence.Literal.number_span` derives the body bounds and
+alphabet. The word proof covers separators and both overflow branches.
+Dispatch to the number routine, suffixed tokens and the 128-bit fallback
+remain open. The full parser, general diagnostic formatting and
 dispatch, and item recovery are not proved. Preservation of the exported
 grammar tables through export and execution, and equivalence over the full
 grammar including error recovery and contextual tokens, are open. Not every
@@ -374,7 +440,10 @@ accounting apart from the native backend. `DecisionCorrespondence` compares the
 backend's block-parameter collapse rule with it, and the frame rounding and value
 homes of the RISC-V and bare-metal AArch64 encoder. The x86-64 and AArch64 native
 backend's frame layout has its own proofs and is not compared with the model, and
-neither is the model's request accounting.
+neither is the model's request accounting. For the extracted builder,
+`builder_nested` covers finite trees of incoming reads, including recursive
+misses. It assumes a valid block, enough space and a tree for each pending
+variable. Deriving these trees from all source graphs remains open.
 
 **Guarded code-generation certificates.** Each RV64 scratch input still needs
 a source trace satisfying the postcondition. Execution of the external stub
@@ -393,9 +462,12 @@ translation to C11 and a trusted translator executable, runtime and host.
 A native Vesper compiler built from the same seed may introduce a common
 fault. The test uses public keys and simulated report data. The separate
 release verifier needs a trusted operator registry, platform pins, current
-collateral and an authenticated TDX quote or SEV-SNP report. Comparing the
-Stage 2 components leaves executable refinement and the other release
-artifacts to check separately.
+collateral and an authenticated TDX quote or SEV-SNP report. The bootstrap
+check compares the CLI core, the generated Lean sources and reports, and
+the WAL executable byte for byte. The release model needs a complete plan,
+a fixed recipe and an independent faithful build. It leaves the actual
+optimizer witnesses, backend simulation, linker and remaining products
+to check separately.
 
 **Package resolution (Chapter 11).** `LoomCorrespondence` covers feature
 visits, scheduling, retained edges, capability closure, diagnostics and the
@@ -404,9 +476,18 @@ the input spans, lookup tables, ordering and storage bounds they use.
 They leave open the construction of those inputs from arbitrary manifests,
 the full root traversal, system lookup and name validation, conformance to
 external SemVer, completeness of version search, the wording and order of
-the full report, and native execution. `CapabilityEffects` models a per-function
-effect graph. The checker tests declared effect rows at each call, and the
-unused-capability lint takes a union over the package.
+the full report, and native execution. For a finite graph that contains all
+the callees and callbacks of its members, `CapabilityEffects` derives the
+least fixed point of the modeled per-function effect masks. A rejected
+entry point has a simple path to a direct effect outside its ceiling.
+The checker tests declared effect rows at each call, and the unused-capability
+lint takes a union over the package. The [host import check](VALIDATION.md#host-effects)
+constructs a graph for a restricted core WebAssembly module. It trusts the
+decoder, considers every table initializer a possible indirect target and
+allows the host to call back through any function export. The mask describes
+which bindings a caller can reach in this graph. It leaves open what those
+imports do, how the loader enforces their permissions and how to derive
+the graph from native code.
 
 `@vesper/loom-registry` requests a declared `default` feature when admitting
 one edge. A catalog solve does not request that feature by name
@@ -527,6 +608,10 @@ differences and fixed-width word predicates. Nonlinear costs and general
 program predicates lie outside these decision procedures. A checked caller
 witnesses one use. The client theorem covers every finite prefix under
 the stated ABI, model, precondition and postcondition assumptions.
+For decoded manifests, `ExportCorrespondence.Catalogue` checks name matches
+using the extracted comparison. Its separate slot model requires the old
+order, target, widths and layout metadata. The CLI compares names. Neither
+proof establishes JSON decoding or the provenance of the supplied metadata.
 An embedded interface binds a compiler record to object bytes.
 Establishing the provenance of those bytes and proving that their
 instructions implement every recorded contract remain separate obligations.
@@ -539,22 +624,40 @@ emission and byte-buffer copyback. Scalar writeback and execution, deriving
 the live binding across lowering, response execution and native effects,
 deriving the input invariants from earlier lowering, and connecting every
 return, failure and cancellation edge to the scheduler's actual pending
-operation, scope and owners are open.
+operation, scope and owners are open. Given the admitted inputs and
+representable queue operations, `QueueCorrespondence.scheduled_balance`
+accounts for every task and its data in the outstanding requests, ready
+queue and replies. It assumes the request table model and proves no
+eventual delivery.
 
-**Cancellation and escrow.** The lookup and overlap proofs assume complete
-alias rows. Complete capture and owner resolution through lowering, and the
-invariant at every accepted suspension site (including aliases into mutable
-state), are open. `ContinuationFissionWorkers` models suspension admission and escrow custody.
-`DecisionCorrespondence` ties the checker's reaper capture conflict test to the
-model's compatibility rule for known byte ranges.
+For the native ready queue, [the batch proofs](../../packages/vesper-pulse/ReadyBatches.lean)
+cover enqueue, marking the pending suffix for cancellation, taking its
+oldest event, relocating the remaining reads and clearing an exhausted
+inbox. For read completions, a
+later poll cannot supply missing bytes to an earlier one. The proof ends
+at the proposed byte copy or error. It assumes representable lengths and
+enough fuel for the extracted loops. To connect a read to the request
+table, it also assumes a live request, its task handle and selection of
+the delivery branch. Derive these facts through mixed start, yield and
+I/O histories, including failed cancellations, and verify the foreign
+copy and the actual storage used by each driver.
 
-**Fiber stacks.** The reservation and first-frame proofs hold under ABI,
-symbol and caller-placement assumptions. Proof that the scheduler and drivers
-supply those frames, leases and completions on every target is open.
-`RuntimeFrames` models frame admission and completion leases.
-`DecisionCorrespondence` covers the fiber runtime's stack plan, without the
-larger Windows guard, and the timer wheel's handle generations; no I/O driver's
-completion matching is covered.
+**Cancellation and escrow.** `ContinuationFissionWorkers` models suspension
+admission and escrow custody. `DecisionCorrespondence.Suspension.all_choices`
+uses the extracted reaper conflict test in a model of the scan. It assumes
+safe frozen loans, registered owners and a place comparison that detects
+overlap between known places. It covers every selection of one recorded
+origin per parameter. Derive those inputs and the completeness of the
+origin lists, including aliases into mutable state, at every suspension
+through lowering.
+
+**Fiber stacks.** `DecisionCorrespondence.MappedStack` covers the Linux,
+macOS and Windows stack plans and the usable address calculation under
+alignment, placement and address bounds. Windows includes five pages for
+overflow reporting in addition to the guard. Mapping, protection and
+first-frame placement depend on operating system and ABI assumptions.
+`RuntimeFrames` models completion leases. The timer wheel's generation
+check is separate from matching I/O completions in the actual drivers.
 
 **Systems requirements.** DMA cancellation and stack lifetime handling, region
 escape and rewind safety, native-code isolation, snapshot transport teardown,

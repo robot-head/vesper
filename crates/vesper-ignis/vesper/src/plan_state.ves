@@ -12,7 +12,7 @@ use self::d3d12::{
     sync_covers,
     sync_union,
 };
-use self::graph::{Graph, Resource, none32};
+use self::graph::{Graph, Resource};
 use self::plan_order::{
     BufEntry,
     CovNode,
@@ -36,8 +36,10 @@ use self::plan_order::{
     state_at,
 };
 
-fn touch_at(in pl: Planner, resource: u32, queue: u32) -> u32 {
-    get32(in pl.last_touch.as_slice(), (widen_u64(resource) *% pl.nq) +% widen_u64(queue))
+// The last pass of `queue` that used `resource`.
+fn touch_at(in pl: Planner, resource: u32, queue: u32) -> Option[u32] {
+    let at = (widen_u64(resource) *% pl.nq) +% widen_u64(queue);
+    pl.last_touch.as_slice().try_get(at).unwrap_or(Option::None)
 }
 
 // The recorded accesses of a state: the last write, then the reads.
@@ -46,15 +48,18 @@ pub fn state_recs(in pl: Planner, st: SubState) -> ChunkSeq[Rec] {
     if st.has_write {
         r#out.push(st.write);
     }
-    let mut at = st.reads_head;
+    let mut link = st.reads_head;
     loop {
-        if at == none32() {
-            break;
-        }
+        let at = match link {
+            Option::Some(at) => at,
+            Option::None => {
+                break;
+            },
+        };
         match pl.reads.try_get(widen_u64(at)) {
             Option::Some(n) => {
                 r#out.push(n.access_rec);
-                at = n.next;
+                link = n.next;
             },
             Option::None => {
                 break;
@@ -72,21 +77,24 @@ fn reads_of(in pl: Planner, st: SubState) -> ChunkSeq[Rec] {
 
 fn push_read(inout pl.{reads}: Planner, st: SubState, r: Rec) -> SubState {
     let at = wrapping_u32(pl.reads.len());
-    pl.reads.push(RecNode { access_rec: r, next: none32() });
+    pl.reads.push(RecNode { access_rec: r, next: Option::None });
     let mut r#out = st;
-    if st.reads_tail == none32() {
-        r#out.reads_head = at;
-    } else {
-        match pl.reads.try_get(widen_u64(st.reads_tail)) {
-            Option::Some(n) => {
-                let mut m = n;
-                m.next = at;
-                pl.reads.try_set(widen_u64(st.reads_tail), m);
-            },
-            Option::None => (),
-        }
+    match st.reads_tail {
+        Option::Some(tail) => {
+            match pl.reads.try_get(widen_u64(tail)) {
+                Option::Some(n) => {
+                    let mut m = n;
+                    m.next = Option::Some(at);
+                    pl.reads.try_set(widen_u64(tail), m);
+                },
+                Option::None => (),
+            }
+        },
+        Option::None => {
+            r#out.reads_head = Option::Some(at);
+        },
     }
-    r#out.reads_tail = at;
+    r#out.reads_tail = Option::Some(at);
     r#out
 }
 
@@ -96,17 +104,20 @@ copy enum CovLookup {
 }
 
 fn covered_on(in pl: Planner, st: SubState, queue: u32) -> CovLookup {
-    let mut at = st.cov_head;
+    let mut link = st.cov_head;
     loop {
-        if at == none32() {
-            break;
-        }
+        let at = match link {
+            Option::Some(at) => at,
+            Option::None => {
+                break;
+            },
+        };
         match pl.covs.try_get(widen_u64(at)) {
             Option::Some(n) => {
                 if n.queue == queue {
                     return CovLookup::Found(n.cov);
                 }
-                at = n.next;
+                link = n.next;
             },
             Option::None => {
                 break;
@@ -117,11 +128,14 @@ fn covered_on(in pl: Planner, st: SubState, queue: u32) -> CovLookup {
 }
 
 fn set_covered(inout pl.{covs}: Planner, st: SubState, queue: u32, c: Covered) -> SubState {
-    let mut at = st.cov_head;
+    let mut link = st.cov_head;
     loop {
-        if at == none32() {
-            break;
-        }
+        let at = match link {
+            Option::Some(at) => at,
+            Option::None => {
+                break;
+            },
+        };
         match pl.covs.try_get(widen_u64(at)) {
             Option::Some(n) => {
                 if n.queue == queue {
@@ -130,7 +144,7 @@ fn set_covered(inout pl.{covs}: Planner, st: SubState, queue: u32, c: Covered) -
                     pl.covs.try_set(widen_u64(at), m);
                     return st;
                 }
-                at = n.next;
+                link = n.next;
             },
             Option::None => {
                 break;
@@ -140,7 +154,7 @@ fn set_covered(inout pl.{covs}: Planner, st: SubState, queue: u32, c: Covered) -
     let fresh = wrapping_u32(pl.covs.len());
     pl.covs.push(CovNode { queue, cov: c, next: st.cov_head });
     let mut r#out = st;
-    r#out.cov_head = fresh;
+    r#out.cov_head = Option::Some(fresh);
     r#out
 }
 
@@ -148,9 +162,9 @@ fn set_covered(inout pl.{covs}: Planner, st: SubState, queue: u32, c: Covered) -
 // clones the state).
 fn clone_state(inout pl: Planner, st: SubState) -> SubState {
     let mut r#out = st;
-    r#out.reads_head = none32();
-    r#out.reads_tail = none32();
-    r#out.cov_head = none32();
+    r#out.reads_head = Option::None;
+    r#out.reads_tail = Option::None;
+    r#out.cov_head = Option::None;
     let recs = reads_of(in pl, st);
     for i in 0..recs.len() {
         match recs.try_get(i) {
@@ -161,15 +175,18 @@ fn clone_state(inout pl: Planner, st: SubState) -> SubState {
         }
     }
     let mut covs: ChunkSeq[CovNode] = ChunkSeq::new[CovNode]();
-    let mut at = st.cov_head;
+    let mut link = st.cov_head;
     loop {
-        if at == none32() {
-            break;
-        }
+        let at = match link {
+            Option::Some(at) => at,
+            Option::None => {
+                break;
+            },
+        };
         match pl.covs.try_get(widen_u64(at)) {
             Option::Some(n) => {
                 covs.push(n);
-                at = n.next;
+                link = n.next;
             },
             Option::None => {
                 break;
@@ -186,7 +203,7 @@ fn clone_state(inout pl: Planner, st: SubState) -> SubState {
             Option::Some(n) => {
                 let fresh = wrapping_u32(pl.covs.len());
                 pl.covs.push(CovNode { queue: n.queue, cov: n.cov, next: r#out.cov_head });
-                r#out.cov_head = fresh;
+                r#out.cov_head = Option::Some(fresh);
             },
             Option::None => (),
         }
@@ -354,6 +371,7 @@ fn ensures_order_writer(
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "the barrier action that does nothing")
 const BARRIER_NONE: u32 = 0;
 const BARRIER_FULL: u32 = 1;
 const BARRIER_SPLIT: u32 = 2;
@@ -456,23 +474,32 @@ fn placement(
     remote: bool,
     transition: bool,
 ) -> Option[Placement] {
-    let mut t = none32();
-    let mut gap = false;
+    // The pass a split barrier begins after: an earlier one of this queue
+    // with other work between it and `p`.
+    let mut begin: Option[u32] = Option::None;
     if pl.split && local && !remote {
-        t = touch_at(in pl, resource, queue);
-        if t != none32() && t != p {
-            let pp = widen_u64(get32(in pl.qpos.as_slice(), widen_u64(p)));
-            let tp = widen_u64(get32(in pl.qpos.as_slice(), widen_u64(t)));
-            gap = pp > (tp +% 1);
+        if let Option::Some(t) = touch_at(in pl, resource, queue) {
+            if t != p {
+                let pp = widen_u64(get32(in pl.qpos.as_slice(), widen_u64(p)));
+                let tp = widen_u64(get32(in pl.qpos.as_slice(), widen_u64(t)));
+                if pp > (tp +% 1) {
+                    begin = Option::Some(t);
+                }
+            }
         }
     }
+    let gap = begin.is_some();
     let action = compile_barrier(local, remote, transition, pl.split, gap);
     if action == BARRIER_NONE {
         Option::None
-    } else if action == BARRIER_SPLIT {
-        Option::Some(Placement { pk0: 4, pk1: t, pk2: p })
     } else {
-        Option::Some(single(0, p))
+        match begin {
+            Option::Some(t) if action == BARRIER_SPLIT =>
+                Option::Some(
+                    Placement { pk0: 4, pk1: t, pk2: p },
+                ),
+            _ => Option::Some(single(0, p)),
+        }
     }
 }
 
@@ -537,7 +564,13 @@ fn handoff(
     } else {
         return StepOutcome::PlanningFailed(unsupported);
     };
-    let t = touch_at(in pl, resource, producer);
+    // A queue with records on the state has used the resource.
+    let t = match touch_at(in pl, resource, producer) {
+        Option::Some(t) => t,
+        Option::None => {
+            return StepOutcome::PlanningFailed(unsupported);
+        },
+    };
     let sync_before = fold_sync(in recs.as_slice());
     let access_before = fold_access(in recs.as_slice());
     push_pending(
@@ -559,9 +592,9 @@ fn handoff(
     r#out.layout = mid;
     r#out.has_write = true;
     r#out.write = Rec { pass: t, queue: producer, sync: 0, access: no_access() };
-    r#out.reads_head = none32();
-    r#out.reads_tail = none32();
-    r#out.cov_head = none32();
+    r#out.reads_head = Option::None;
+    r#out.reads_tail = Option::None;
+    r#out.cov_head = Option::None;
     StepOutcome::Stepped(r#out)
 }
 
@@ -759,9 +792,9 @@ pub fn process(
     if is_write {
         st.has_write = true;
         st.write = rec;
-        st.reads_head = none32();
-        st.reads_tail = none32();
-        st.cov_head = none32();
+        st.reads_head = Option::None;
+        st.reads_tail = Option::None;
+        st.cov_head = Option::None;
         if !req_write {
             st = set_covered(inout pl, st, queue, Covered::Scope(req.sync, req.access));
         }
@@ -808,11 +841,14 @@ pub fn flat_index(r: Resource, mip: u32, slice: u32, plane: u32) -> u32 {
 }
 
 pub fn split_segments(inout pl: Planner, resource: u32, at: u64) {
-    let mut s = get32(in pl.base.as_slice(), widen_u64(resource));
+    let mut link = pl.base.as_slice().try_get(widen_u64(resource));
     loop {
-        if s == none32() {
-            break;
-        }
+        let s = match link {
+            Option::Some(s) => s,
+            Option::None => {
+                break;
+            },
+        };
         let seg = seg_at(in pl, s);
         if seg.start < at && at < seg.end {
             let original = state_at(in pl, seg.sid);
@@ -823,10 +859,10 @@ pub fn split_segments(inout pl: Planner, resource: u32, at: u64) {
             pl.segs.push(Seg { start: at, end: seg.end, sid: state_index, next: seg.next });
             let mut m = seg;
             m.end = at;
-            m.next = fresh;
+            m.next = Option::Some(fresh);
             pl.segs.try_set(widen_u64(s), m);
             return;
         }
-        s = seg.next;
+        link = seg.next;
     }
 }

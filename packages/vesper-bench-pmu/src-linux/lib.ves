@@ -1,6 +1,7 @@
 // @vesper/bench-pmu: hardware-counter math, event encoding, sysfs format
 // parsing, Linux perf group-read decoding, and perf mmap seqlock reads.
-use @vesper/ffi::{OsError};
+pub use @vesper/bench-pmu-events::{PageReading, read_perf_page_once};
+use @vesper/ffi::OsError;
 pub use self::sys::perf_sys::{
     PerfEventAttr,
     MAP_SHARED,
@@ -18,9 +19,23 @@ pub use self::sys::perf_sys::{
 };
 use @vesper/bench-pmu-events::{
     NOT_SCHEDULED,
+    PAGE_ARM_CYCLE_INDEX,
+    PAGE_CAPABILITIES,
+    PAGE_CONTENDED,
+    PAGE_HEAD_BYTES,
+    PAGE_INDEX,
+    PAGE_LOCK,
+    PAGE_LOCK_WRITING,
+    PAGE_NOT_PERMITTED,
+    PAGE_NOT_SCHEDULED,
+    PAGE_OFFSET,
+    PAGE_TIME_ENABLED,
+    PAGE_TIME_RUNNING,
+    PAGE_WIDTH,
     PerfAttributes,
     REGRESSION,
     WindowDelta,
+    page_failed,
     pmu_encode_event,
     pmu_event_attr,
     pmu_group_attr,
@@ -57,14 +72,6 @@ pub copy struct GroupRead {
     pub ok: bool,
     pub count0: u64,
     pub count1: u64,
-    pub time_enabled: u64,
-    pub time_running: u64,
-}
-
-pub copy struct PageReading {
-    // 0 = ok, 1 = RdpmcNotPermitted, 2 = NotScheduled, 3 = InvalidMetadata, 4 = Contended
-    pub status: u32,
-    pub count: u64,
     pub time_enabled: u64,
     pub time_running: u64,
 }
@@ -527,39 +534,6 @@ pub fn decode_group_read2(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
     }
 }
 
-// Read `struct perf_event_mmap_page` fields from a 64+ byte slice under the kernel seqlock.
-// `raw_pmc` is the counter value read from hardware for `index - 1`.
-pub fn read_perf_page_once(in page: Slice[u8], raw_pmc: u64, is_aarch64: bool) -> PageReading {
-    if page.len() < 56 {
-        return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    let seq = match page.try_atomic_load_u32(8, MemoryOrder::Acquire) {
-        Option::Some(v) => v,
-        Option::None =>
-            return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 },
-    };
-    let caps = read_u64_le(in page, 40);
-    let index = read_u32_le(in page, 12);
-    let width = read_u16_le(in page, 48);
-    let offset = wrapping_i64(read_u64_le(in page, 16));
-    let enabled = read_u64_le(in page, 24);
-    let running = read_u64_le(in page, 32);
-    let seq2 = match page.try_atomic_load_u32(8, MemoryOrder::Acquire) {
-        Option::Some(v) => v,
-        Option::None =>
-            return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 },
-    };
-    if seq != seq2 {
-        return PageReading { status: 4, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    let status = pmu_page_status(caps, index, width, is_aarch64);
-    if status != 0 {
-        return page_failed(status);
-    }
-    let count = pmu_page_count(wrapping_u64(offset), raw_pmc, width);
-    PageReading { status: 0, count, time_enabled: enabled, time_running: running }
-}
-
 pub copy struct PerfGroup {
     pub leader_fd: i32,
     pub member_fd: i32,
@@ -587,11 +561,11 @@ pub fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
     }
 }
 
-// The same for a mapping's address, whose failure value is `MAP_FAILED`.
-pub fn address_outcome(outcome: Result[u64, OsError]) -> (u64, u32) {
+// The same for a mapping's address, which a failure does not have.
+pub fn address_outcome(outcome: Result[u64, OsError]) -> (Option[u64], u32) {
     match outcome {
-        Result::Ok(value) => (value, 0),
-        Result::Err(failure) => (MAP_FAILED, wrapping_u32(widen_i64(failure.code))),
+        Result::Ok(value) => (Option::Some(value), 0),
+        Result::Err(failure) => (Option::None, wrapping_u32(widen_i64(failure.code))),
     }
 }
 
@@ -612,7 +586,7 @@ fn wire_attr(a: PerfAttributes) -> PerfEventAttr {
 
 // Where `perf_group_open_detail` stopped: the operation that `Unavailable`
 // names, with the kernel's errno for the system calls.
-pub const PERF_OP_NONE: u32 = 0;
+pub const PERF_OP_SUCCEEDED: u32 = 0;
 pub const PERF_OP_OPEN: u32 = 1;
 pub const PERF_OP_EVENT_ID: u32 = 2;
 pub const PERF_OP_ZERO_ID: u32 = 3;
@@ -695,7 +669,7 @@ pub fn perf_group_open_detail(sys_perf_event_open: i64) -> PerfOpen eff [Ffi[per
     PerfOpen {
         ok: true,
         group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0, id1, last_errno: 0 },
-        operation: PERF_OP_NONE,
+        operation: PERF_OP_SUCCEEDED,
         errno: 0,
     }
 }
@@ -765,7 +739,7 @@ pub fn perf_rdpmc_open_detail(sys_perf_event_open: i64, config1: u64) -> PerfOpe
     PerfOpen {
         ok: true,
         group: PerfGroup { leader_fd: lfd, member_fd: mfd, id0, id1, last_errno: 0 },
-        operation: PERF_OP_NONE,
+        operation: PERF_OP_SUCCEEDED,
         errno: 0,
     }
 }
@@ -1224,36 +1198,15 @@ const NANOS_PER_SECOND: u64 = 1000000000;
 // index, the offset and the times, and the counter itself is one instruction
 // read between two reads of the lock.
 
-// `struct perf_event_mmap_page` offsets and bits (include/uapi/linux/perf_event.h).
-const PAGE_LOCK: u64 = 8;
-const PAGE_INDEX: u64 = 12;
-const PAGE_OFFSET: u64 = 16;
-const PAGE_TIME_ENABLED: u64 = 24;
-const PAGE_TIME_RUNNING: u64 = 32;
-const PAGE_CAPABILITIES: u64 = 40;
-const PAGE_WIDTH: u64 = 48;
-const PAGE_HEAD_BYTES: u64 = 56;
-// The lock's low bit: set while the kernel is updating the page.
-const PAGE_LOCK_WRITING: u32 = 1;
 // The read loop's attempts at a stable lock (`MAX_RETRIES`).
 const PAGE_RETRIES: u32 = 1024;
-// arm_pmuv3: the page's index of `PMCCNTR_EL0` (the counter number plus one).
-const ARMV8_CYCLE_INDEX: u32 = 32;
 // The smallest Linux page size: the fields above all lie inside it.
 const MIN_PAGE_BYTES: i32 = 4096;
-// `PageReading::status` of an unusable page.
-const PAGE_NOT_PERMITTED: u32 = 1;
-const PAGE_NOT_SCHEDULED: u32 = 2;
-const PAGE_CONTENDED: u32 = 4;
-
-fn page_failed(status: u32) -> PageReading {
-    PageReading { status, count: 0, time_enabled: 0, time_running: 0 }
-}
 
 // The counter instruction for the page's `index` (the hardware number plus
 // one): the cycle counter's index 32 on AArch64 is its own register.
 fn rdpmc_raw(index: u32, is_aarch64: bool) -> u64 eff [Ffi[pmc_sys]] {
-    if is_aarch64 && index == ARMV8_CYCLE_INDEX {
+    if is_aarch64 && index == PAGE_ARM_CYCLE_INDEX {
         pmc_cycle()
     } else {
         pmc_event(index -% 1)
@@ -1262,7 +1215,6 @@ fn rdpmc_raw(index: u32, is_aarch64: bool) -> u64 eff [Ffi[pmc_sys]] {
 
 // The page's unmapped address, and `mmap`'s failure value.
 const PAGE_UNMAPPED: u64 = 0;
-const MAP_FAILED: u64 = 0xffffffffffffffff;
 
 // Why the pages did not map: `PAGES_OK`, the page size (an OS error without
 // an errno) or the mmap (with the kernel's).
@@ -1311,7 +1263,7 @@ pub fn rdpmc_pages_map(in g: PerfGroup) -> RdpmcPages eff [Ffi[perf_sys]] {
         return pages_new(PAGES_SIZE, 0);
     }
     let length = wrapping_u64(wrapping_i64(size));
-    let (first, e0) = address_outcome(perf_mmap_address(
+    let (mapped_first, e0) = address_outcome(perf_mmap_address(
         0,
         length,
         PROT_READ,
@@ -1319,10 +1271,11 @@ pub fn rdpmc_pages_map(in g: PerfGroup) -> RdpmcPages eff [Ffi[perf_sys]] {
         g.leader_fd,
         0,
     ));
-    if first == MAP_FAILED {
-        return pages_new(PAGES_MMAP, e0);
-    }
-    let (second, e1) = address_outcome(perf_mmap_address(
+    let first = match mapped_first {
+        Option::Some(first) => first,
+        Option::None => return pages_new(PAGES_MMAP, e0),
+    };
+    let (mapped_second, e1) = address_outcome(perf_mmap_address(
         0,
         length,
         PROT_READ,
@@ -1330,10 +1283,13 @@ pub fn rdpmc_pages_map(in g: PerfGroup) -> RdpmcPages eff [Ffi[perf_sys]] {
         g.member_fd,
         0,
     ));
-    if second == MAP_FAILED {
-        let _ = perf_munmap_address(first, length);
-        return pages_new(PAGES_MMAP, e1);
-    }
+    let second = match mapped_second {
+        Option::Some(second) => second,
+        Option::None => {
+            let _ = perf_munmap_address(first, length);
+            return pages_new(PAGES_MMAP, e1);
+        },
+    };
     let mut pages = pages_new(PAGES_OK, 0);
     pages.leader = first;
     pages.member = second;

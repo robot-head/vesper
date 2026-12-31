@@ -1,11 +1,12 @@
 // @vesper/bench-pmu: hardware-counter math, event encoding, sysfs format
 // parsing, Linux perf group-read decoding, and perf mmap seqlock reads.
+pub use @vesper/bench-pmu-events::{PageReading, read_perf_page_once};
 use @vesper/bench-pmu-events::{
+    NOT_SCHEDULED,
+    REGRESSION,
+    WindowDelta,
     pmu_encode_event,
     pmu_pair_delta,
-    WindowDelta,
-    REGRESSION,
-    NOT_SCHEDULED,
 };
 
 pub copy struct FormatRange {
@@ -26,14 +27,6 @@ pub copy struct GroupRead {
     pub time_running: u64,
 }
 
-pub copy struct PageReading {
-    // 0 = ok, 1 = RdpmcNotPermitted, 2 = NotScheduled, 3 = InvalidMetadata, 4 = Contended
-    pub status: u32,
-    pub count: u64,
-    pub time_enabled: u64,
-    pub time_running: u64,
-}
-
 pub copy struct DeltaResult {
     pub ok: bool,
     pub delta: u64,
@@ -45,16 +38,6 @@ fn byte(in s: Slice[u8], i: u64) -> u8 {
 
 fn read_u64_le(in b: Slice[u8], off: u64) -> u64 {
     b.try_read_u64_le(off).unwrap_or(0)
-}
-
-fn read_u32_le(in b: Slice[u8], off: u64) -> u32 {
-    b.try_read_u32_le(off).unwrap_or(0)
-}
-
-fn read_u16_le(in b: Slice[u8], off: u64) -> u16 {
-    let lo = widen_u32(byte(in b, off));
-    let hi = widen_u32(byte(in b, off +% 1));
-    wrapping_u16(widen_u64(lo | wrapping_shl_u32(hi, 8)))
 }
 
 // Generic Linux perf encodings `(ok, event_type, config)` for HardwareEvent:
@@ -494,50 +477,8 @@ pub fn decode_group_read2(in buf: Slice[u8], id0: u64, id1: u64) -> GroupRead {
     }
 }
 
-// Read `struct perf_event_mmap_page` fields from a 64+ byte slice under the kernel seqlock.
-// `raw_pmc` is the counter value read from hardware for `index - 1`.
-pub fn read_perf_page_once(in page: Slice[u8], raw_pmc: u64, is_aarch64: bool) -> PageReading {
-    if page.len() < 56 {
-        return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    let seq = match page.try_atomic_load_u32(8, MemoryOrder::Acquire) {
-        Option::Some(v) => v,
-        Option::None =>
-            return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 },
-    };
-    let caps = read_u64_le(in page, 40);
-    let index = read_u32_le(in page, 12);
-    let width = read_u16_le(in page, 48);
-    let offset = wrapping_i64(read_u64_le(in page, 16));
-    let enabled = read_u64_le(in page, 24);
-    let running = read_u64_le(in page, 32);
-    let seq2 = match page.try_atomic_load_u32(8, MemoryOrder::Acquire) {
-        Option::Some(v) => v,
-        Option::None =>
-            return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 },
-    };
-    if seq != seq2 {
-        return PageReading { status: 4, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    if (caps & 4) == 0 {
-        return PageReading { status: 1, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    if index == 0 {
-        return PageReading { status: 2, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    if is_aarch64 && index > 32 {
-        return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    if width == 0 || width > 64 {
-        return PageReading { status: 3, count: 0, time_enabled: 0, time_running: 0 };
-    }
-    let pmc = sign_extend_pmc(raw_pmc, width);
-    let count = wrapping_u64(offset) +% wrapping_u64(pmc);
-    PageReading { status: 0, count, time_enabled: enabled, time_running: running }
-}
-
 // No perf_event_open here: the group never opens.
-pub const PERF_OP_NONE: u32 = 0;
+pub const PERF_OP_SUCCEEDED: u32 = 0;
 pub const PERF_OP_OPEN: u32 = 1;
 pub const PERF_OP_EVENT_ID: u32 = 2;
 pub const PERF_OP_ZERO_ID: u32 = 3;

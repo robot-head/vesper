@@ -36,10 +36,7 @@ use self::iocp_policy::{
     CANCEL_IO_NOT_FOUND,
     CANCEL_IO_OK,
     CANCEL_OFFLOAD_SYNC_IO,
-    CANCEL_STATE_KERNEL,
-    CANCEL_STATE_NONE,
-    CANCEL_STATE_OFFLOAD,
-    CANCEL_STATE_SOCKET,
+    CancelRoute,
     FINISH_ERR_INVALID_LEN,
     FINISH_TRUNCATE,
     POLL_CONTINUE,
@@ -238,6 +235,7 @@ const NEVER_TIMEOUT: u64 = 9223372036854775807;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_IO_PENDING: u32 = 997;
+@allow(adhoc_sentinel_protocol, reason = "Win32 error code")
 const ERROR_NOT_FOUND: u32 = 1168;
 const WAIT_TIMEOUT: u32 = 258;
 const STATUS_CANCELLED: i32 = -1073741536;
@@ -703,6 +701,7 @@ fn start_overlapped(r: IocpRequest) -> Option[Outcome] eff [Ffi[PulseSys]] {
 
 // A socket behind `file`: its socket and base provider handle. `Option::None`
 // for any other handle, and when Winsock is not started.
+@allow(adhoc_sentinel_protocol, reason = "Winsock failure return")
 fn socket_of(in d: IocpDriver, file: u64) -> Option[Socket] eff [Ffi[PulseSys]] {
     // Sockets report `FILE_TYPE_PIPE` but are not named pipes. Checking this
     // first keeps Winsock calls off files and pipes.
@@ -752,6 +751,7 @@ fn winsock_error(winsock: Winsock) -> u32 eff [Ffi[PulseSys]] {
 }
 
 // Switch `socket`'s blocking mode: 0 or the error.
+@allow(adhoc_sentinel_protocol, reason = "Winsock failure return")
 fn set_mode(winsock: Winsock, socket: u64, nonblocking: bool) -> u32 eff [Ffi[PulseSys]] {
     let block = block_alloc(MODE_BYTES);
     if block == 0 {
@@ -768,6 +768,7 @@ fn set_mode(winsock: Winsock, socket: u64, nonblocking: bool) -> u32 eff [Ffi[Pu
     error
 }
 
+@allow(adhoc_sentinel_protocol, reason = "Winsock failure return")
 fn transfer_once(winsock: Winsock, socket: u64, read: bool, data: u64, len: u64) -> Outcome
     eff [Ffi[PulseSys]] {
     let size = wrapping_i32(wrapping_i64(if len > INT_MAX { INT_MAX } else { len }));
@@ -860,6 +861,7 @@ fn synchronous(in d: IocpDriver, file: u64) -> Result[bool, u32] eff [Ffi[PulseS
 }
 
 // Move `file`'s completions to `port`: the status.
+@allow(adhoc_sentinel_protocol, reason = "an NTSTATUS for a call that was never made")
 fn replace_completion(nt: NtApi, file: u64, port: u64) -> i32 eff [Ffi[PulseSys]] {
     let block = block_alloc(REPLACE_BLOCK_BYTES);
     if block == 0 {
@@ -1658,16 +1660,15 @@ pub fn iocp_driver_cancel(inout d: IocpDriver, id: RequestId) -> Result[bool, u3
     if r.cancelling {
         return Result::Ok(false);
     }
-    let action = iocp_cancel_state_action(r.state);
-    if action == CANCEL_STATE_NONE {
+    let Option::Some(action) = iocp_cancel_state_action(r.state) else {
         return Result::Ok(false);
-    }
-    if action == CANCEL_STATE_OFFLOAD {
+    };
+    if action == CancelRoute::CancelOffload {
         cancel_offloaded(in d, r);
         mark_cancelling(inout d, i, true);
         return Result::Ok(true);
     }
-    let target = if action == CANCEL_STATE_SOCKET {
+    let target = if action == CancelRoute::CancelSocket {
         match afd_handle(inout d) {
             Result::Ok(afd) => afd,
             Result::Err(e) => return Result::Err(e),
@@ -1675,7 +1676,7 @@ pub fn iocp_driver_cancel(inout d: IocpDriver, id: RequestId) -> Result[bool, u3
     } else {
         r.file
     };
-    if action == CANCEL_STATE_SOCKET {
+    if action == CancelRoute::CancelSocket {
         // Marked first: a poll that already fired and finds the socket not
         // ready completes cancelled instead of re-arming.
         mark_cancelling(inout d, i, true);
@@ -1683,7 +1684,7 @@ pub fn iocp_driver_cancel(inout d: IocpDriver, id: RequestId) -> Result[bool, u3
     let (rc, error) = bool_outcome(cancel_io_ex(target, r.block));
     let outcome = iocp_cancel_io_ex_result(rc != 0, rc == 0 && error == ERROR_NOT_FOUND);
     if outcome == CANCEL_IO_OK {
-        if action == CANCEL_STATE_KERNEL {
+        if action == CancelRoute::CancelKernel {
             mark_cancelling(inout d, i, true);
         }
         return Result::Ok(true);
@@ -1692,7 +1693,7 @@ pub fn iocp_driver_cancel(inout d: IocpDriver, id: RequestId) -> Result[bool, u3
         // Already finished; its packet is on the way.
         return Result::Ok(false);
     }
-    if action == CANCEL_STATE_SOCKET {
+    if action == CancelRoute::CancelSocket {
         mark_cancelling(inout d, i, false);
     }
     Result::Err(error)
@@ -1736,6 +1737,15 @@ fn retry_sync_cancels(in d: IocpDriver) -> bool eff [Ffi[PulseSys]] {
 // Collect what finished. `wait` blocks until at least one request completes,
 // unless the driver owns nothing.
 pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[PulseSys]] {
+    iocp_driver_collect(inout d, wait, false)
+}
+
+// A scheduler may request one bounded wait. An intermediate socket
+// packet or a timeout then returns control with the request still live.
+const PARK_MS: u32 = 50;
+
+pub fn iocp_driver_collect(inout d: IocpDriver, wait: bool, bounded: bool) -> IocpPoll
+    eff [Ffi[PulseSys]] {
     let mut completions: ChunkSeq[IoCompletion] = ChunkSeq::new[IoCompletion]();
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: u32 = 0;
@@ -1744,7 +1754,12 @@ pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[Pu
             break;
         }
         let retrying = retry_sync_cancels(in d);
-        let timeout = wrapping_u32(iocp_poll_timeout_ms(wait, retrying));
+        let policy = wrapping_u32(iocp_poll_timeout_ms(wait, retrying));
+        let timeout = if bounded && policy > PARK_MS {
+            PARK_MS
+        } else {
+            policy
+        };
         let mut count: u32 = 0;
         let (rc, port_error) = bool_outcome(get_queued_completion_status_ex(
             d.port,
@@ -1756,7 +1771,7 @@ pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[Pu
         ));
         if rc == 0 {
             if port_error == WAIT_TIMEOUT {
-                if wait {
+                if wait && !bounded {
                     continue;
                 }
                 break;
@@ -1764,27 +1779,20 @@ pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[Pu
             error = port_error;
             break;
         }
-        // Each packet's completion key, then its block.
-        let mut packets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // The port owns this batch until the next dequeue. Completing a
+        // request can post a new packet but cannot overwrite this batch.
         for i in 0..widen_u64(count) {
-            packets.push(read_word(d.events +% i *% ENTRY_BYTES +% ENTRY_KEY));
-            packets.push(read_word(d.events +% i *% ENTRY_BYTES +% ENTRY_OVERLAPPED));
-        }
-        for i in 0..widen_u64(count) {
-            let failure = complete(
-                inout d,
-                packets.try_get(i *% 2).unwrap_or(0),
-                packets.try_get(i *% 2 +% 1).unwrap_or(0),
-                inout completions,
-                inout data,
-            );
+            let entry = d.events +% i *% ENTRY_BYTES;
+            let key = read_word(entry +% ENTRY_KEY);
+            let block = read_word(entry +% ENTRY_OVERLAPPED);
+            let failure = complete(inout d, key, block, inout completions, inout data);
             if error == 0 {
                 error = failure;
             }
         }
         let after = iocp_poll_after_batch(error != 0, completions.is_empty(), wait);
         // Only re-armed socket polls were dequeued: keep waiting.
-        if after != POLL_CONTINUE {
+        if bounded || after != POLL_CONTINUE {
             break;
         }
     }

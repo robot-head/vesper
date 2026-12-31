@@ -95,7 +95,6 @@ pub const CD: u8 = 8;
 pub const ALL_CAPS: u8 = CT | RT | DF | CD;
 
 // `coerce`: the capabilities of a value with no function type.
-const CAPS_NONE: u8 = 16;
 
 // `secret_type` answers by type id.
 const MEMO_UNKNOWN: u8 = 0;
@@ -418,6 +417,19 @@ fn is_secret_name(in ctx: Ctx, syms: Syms, name: u32) -> bool {
         || declared_as(in ctx, name, syms.sec_u32)
         || declared_as(in ctx, name, syms.sec_u64)
         || declared_as(in ctx, name, syms.sec_mask)
+}
+
+// The message of a read of the payload of `ty`, the secret type `name`. A
+// type without parameters may hold no secret and have the name by chance, so
+// it is told what the name does.
+fn put_secret_payload(in ctx: Ctx, inout walk.{text}: Walk, ty: u32, name: u32) {
+    put(inout walk, "the payload of secret '");
+    put_ty(in ctx, inout walk, ty);
+    put(inout walk, "' can only be read inside eff [ConstTime]");
+    let adt = ctx.world.lookup(name);
+    if adt != NONE32 && ctx.world.adt(adt).gn == 0 {
+        put(inout walk, "; the name of a type marks it as secret, so rename it if it holds none");
+    }
 }
 
 // `REALTIME_FORBIDDEN`.
@@ -1329,9 +1341,7 @@ fn secret_access_pattern(inout ctx: Ctx, in prog: Prog, inout walk: Walk, pat: u
             let adt = ctx.world.adt(n32(ctor_key / HIGH_UNIT));
             if is_secret_name(in ctx, walk.syms, adt.name) && walk.emit {
                 let code_start = begin(inout walk, E_SECRET_PAYLOAD);
-                put(inout walk, "the payload of secret '");
-                put_ty(in ctx, inout walk, ty);
-                put(inout walk, "' can only be read inside eff [ConstTime]");
+                put_secret_payload(in ctx, inout walk, ty, adt.name);
                 put_in_fn(in ctx, in prog, inout walk);
                 finish(
                     inout walk,
@@ -1504,9 +1514,7 @@ pub fn expr(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> bo
                     && ctx.world.lookup(ty_name) != NONE32
                 {
                     let code_start = begin(inout walk, E_SECRET_PAYLOAD);
-                    put(inout walk, "the payload of secret '");
-                    put_ty(in ctx, inout walk, base_ty);
-                    put(inout walk, "' can only be read inside eff [ConstTime]");
+                    put_secret_payload(in ctx, inout walk, base_ty, ty_name);
                     put_in_fn(in ctx, in prog, inout walk);
                     finish(
                         inout walk,
@@ -2942,8 +2950,8 @@ pub fn coerce(inout ctx: Ctx, in prog: Prog, inout walk: Walk, value: u32, targe
         }
         return;
     }
-    // `actual`: 16 marks none.
-    let mut actual: u8 = CAPS_NONE;
+    // The capabilities of the value's function type, where it has one.
+    let mut actual: Option[u8] = Option::None;
     let mut lexical = false;
     let local_index = if value_node.kind == EXPR_NAME {
         local(in walk, value_node.a)
@@ -2953,16 +2961,16 @@ pub fn coerce(inout ctx: Ctx, in prog: Prog, inout walk: Walk, value: u32, targe
     if value_node.kind == EXPR_NAME && local_index == NONE32 {
         let fun_index = prog.lookup(value_node.a);
         if fun_index != NONE32 {
-            actual = caps_of(in ctx, walk.syms, prog.fun(fun_index).row);
+            actual = Option::Some(caps_of(in ctx, walk.syms, prog.fun(fun_index).row));
         }
     } else {
         let value_ty = ty_of(inout ctx, in prog, in walk, value);
         if value_ty != NONE32 && ctx.types.kind(value_ty) == TyKind::Fn {
-            actual = row_caps(in ctx, walk.syms, ctx.types.node(value_ty).r2);
+            actual = Option::Some(row_caps(in ctx, walk.syms, ctx.types.node(value_ty).r2));
         }
         lexical = local_index != NONE32 && local_at(in walk, local_index).lexical;
     }
-    let have = if actual == CAPS_NONE { 0 } else { actual };
+    let have = actual.unwrap_or(0);
     let mut missing = required & (have ^ ALL_CAPS);
     if lexical {
         missing = missing & (walk.caps ^ ALL_CAPS);

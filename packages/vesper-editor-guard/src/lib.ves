@@ -10,23 +10,24 @@
 // it. Each answers 0 when the source passes, a reason code (`trip_message`)
 // when Rust refuses it, or `GUARD_UNKNOWN` where this port does not tell:
 // for example, a term with no known printed size.
+use @vesper-std/sugar::guard;
+use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
     Ast,
-    Lit,
-    expr_at,
-    list_at,
-    list_len,
-    none,
-    pat_at,
-    type_at,
-    lit_at,
-    TYPE_PART_I_EXPR,
     EX_LITERAL,
     ITEM_CONSTANT,
     LIT_INT,
     LIT_WIDE_INT,
+    Lit,
+    TYPE_PART_I_EXPR,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    type_at,
 };
-use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::lower::lower_source;
 use @vesper/front::{Diags, Tokens};
 use @vesper/front::diag::diags_new;
@@ -414,10 +415,9 @@ pub fn lexical_trip(in text: Str, in limits: GuardLimits) -> u64 {
 // ------------------------------------------------------- printed types
 
 // The printed byte length of a type (`Display of Type`), cut off at one past
-// `cap`; `PRINT_UNKNOWN` for an unsupported type or term. A row type is
+// `cap`; nothing for an unsupported type or term. A row type is
 // printed as `eff ` and the `Debug` of its effects, whose derived layout the
 // `DEBUG_*` lengths below add up.
-const PRINT_UNKNOWN: u64 = 18446744073709551615;
 const PRINT_DYN: Str = "dyn";
 const PRINT_DYN_PREFIX_BYTES: u64 = 4;
 const PRINT_BRACKETS_BYTES: u64 = 2;
@@ -490,18 +490,18 @@ fn integer_len(v: Lit) -> u64 {
 
 // Wire constants lower to a literal type or a tuple of one literal per byte.
 // Charge each value at its decimal width, including the sign.
-fn literal_type_len(in ast: Ast, id: u32, in shape: Str) -> u64 {
+fn literal_type_len(in ast: Ast, id: u32, in shape: Str) -> Option[u64] {
     let v = lit_at(in ast, id);
     if v.kind != LIT_INT && v.kind != LIT_WIDE_INT {
-        return PRINT_UNKNOWN;
+        return Option::None;
     }
-    shape.as_bytes().len() +% integer_len(v)
+    Option::Some(shape.as_bytes().len() +% integer_len(v))
 }
 
-fn operand_len(in ast: Ast, id: u32) -> u64 {
+fn operand_len(in ast: Ast, id: u32) -> Option[u64] {
     let e = expr_at(in ast, id);
     if e.kind != EX_LITERAL {
-        return PRINT_UNKNOWN;
+        return Option::None;
     }
     let v = lit_at(in ast, e.a);
     let shape = if v.kind == LIT_INT {
@@ -509,11 +509,11 @@ fn operand_len(in ast: Ast, id: u32) -> u64 {
     } else if v.kind == LIT_WIDE_INT {
         WIDE_GRADE_SHAPE
     } else {
-        return PRINT_UNKNOWN;
+        return Option::None;
     };
     let number = integer_len(v);
     let span = digits(widen_u128(e.start)) +% digits(widen_u128(e.end));
-    shape.as_bytes().len() +% number +% span
+    Option::Some(shape.as_bytes().len() +% number +% span)
 }
 
 fn symbol_bytes(in ast: Ast, sym: u32, inout scratch: String) -> u64 {
@@ -547,7 +547,7 @@ fn print_list(
     step: u64,
     cap: u64,
     inout scratch: String,
-) -> u64 {
+) -> Option[u64] {
     let n = list_len(in ast, list);
     let mut total: u64 = 0;
     let mut count: u64 = 0;
@@ -556,25 +556,29 @@ fn print_list(
         if i >= n {
             break;
         }
-        let len = print_len(in ast, list_at(in ast, list, i), cap, inout scratch);
-        if len == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
+        guard let Option::Some(len) = print_len(
+            in ast,
+            list_at(in ast, list, i),
+            cap,
+            inout scratch,
+        ) else {
+            return Option::None;
+        };
         total = total +% len;
         if count != 0 {
             total = total +% PRINT_SEPARATOR_BYTES;
         }
         if total > cap {
-            return cap +% 1;
+            return Option::Some(cap +% 1);
         }
         count = count +% 1;
         i = i +% step;
     }
-    total
+    Option::Some(total)
 }
 
-// The length of the derived `Debug` of the effects `effects`, or PRINT_UNKNOWN.
-fn debug_effects_len(in ast: Ast, effects: u32, inout scratch: String) -> u64 {
+// The length of the derived `Debug` of the effects `effects`.
+fn debug_effects_len(in ast: Ast, effects: u32, inout scratch: String) -> Option[u64] {
     let node = effects_at(in ast, effects);
     let mut total = DEBUG_EFFECTS_OPEN_BYTES +% DEBUG_EFFECTS_MID_BYTES;
     total = total +% DEBUG_EFFECTS_CLOSE_BYTES;
@@ -592,10 +596,13 @@ fn debug_effects_len(in ast: Ast, effects: u32, inout scratch: String) -> u64 {
         total = (total +% DEBUG_EFFECT_NAME_BYTES) +% symbol_bytes(in ast, eff.name, inout scratch);
         total = total +% DEBUG_EFFECT_ARGS_BYTES;
         for j in 0..list_len(in ast, eff.args) {
-            let arg = debug_type_len(in ast, list_at(in ast, eff.args, j), inout scratch);
-            if arg == PRINT_UNKNOWN {
-                return PRINT_UNKNOWN;
-            }
+            guard let Option::Some(arg) = debug_type_len(
+                in ast,
+                list_at(in ast, eff.args, j),
+                inout scratch,
+            ) else {
+                return Option::None;
+            };
             if j != 0 {
                 total = total +% PRINT_SEPARATOR_BYTES;
             }
@@ -608,21 +615,20 @@ fn debug_effects_len(in ast: Ast, effects: u32, inout scratch: String) -> u64 {
     } else {
         total = (total +% DEBUG_SOME_BYTES) +% symbol_bytes(in ast, node.tail, inout scratch);
     }
-    total
+    Option::Some(total)
 }
 
-// The length of the derived `Debug` of the type `type_id`, or PRINT_UNKNOWN.
-fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> u64 {
+// The length of the derived `Debug` of the type `type_id`.
+fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> Option[u64] {
     let node = type_at(in ast, type_id);
     if node.kind == TYPE_INT_LITERAL {
         return literal_type_len(in ast, node.a, in DEBUG_INTEGER_SHAPE);
     }
     if node.kind == TYPE_PART_I_EXPR {
-        let inner = operand_len(in ast, node.a);
-        if inner == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
-        return TERM_WRAPPER.as_bytes().len() +% inner;
+        guard let Option::Some(inner) = operand_len(in ast, node.a) else {
+            return Option::None;
+        };
+        return Option::Some(TERM_WRAPPER.as_bytes().len() +% inner);
     }
     if node.kind == TYPE_NAMED || node.kind == TYPE_TUPLE {
         let list = if node.kind == TYPE_NAMED {
@@ -638,26 +644,28 @@ fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> u64 {
             total = total +% DEBUG_TUPLE_OPEN_BYTES;
         }
         for i in 0..list_len(in ast, list) {
-            let item = debug_type_len(in ast, list_at(in ast, list, i), inout scratch);
-            if item == PRINT_UNKNOWN {
-                return PRINT_UNKNOWN;
-            }
+            guard let Option::Some(item) = debug_type_len(
+                in ast,
+                list_at(in ast, list, i),
+                inout scratch,
+            ) else {
+                return Option::None;
+            };
             if i != 0 {
                 total = total +% PRINT_SEPARATOR_BYTES;
             }
             total = total +% item;
         }
-        return total;
+        return Option::Some(total);
     }
     if node.kind == TYPE_INFER {
-        return DEBUG_INFER_BYTES;
+        return Option::Some(DEBUG_INFER_BYTES);
     }
     if node.kind == TYPE_ROW {
-        let effects = debug_effects_len(in ast, node.a, inout scratch);
-        if effects == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
-        return (DEBUG_ROW_OPEN_BYTES +% effects) +% DEBUG_ROW_CLOSE_BYTES;
+        guard let Option::Some(effects) = debug_effects_len(in ast, node.a, inout scratch) else {
+            return Option::None;
+        };
+        return Option::Some((DEBUG_ROW_OPEN_BYTES +% effects) +% DEBUG_ROW_CLOSE_BYTES);
     }
     if node.kind == TYPE_FUNCTION {
         let mut total = DEBUG_FUNCTION_OPEN_BYTES +% DEBUG_FUNCTION_RESULT_BYTES;
@@ -667,10 +675,13 @@ fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> u64 {
         for i in 0..pairs {
             let at = i *% PAIR_WORDS;
             let pass = list_at(in ast, node.a, at);
-            let param = debug_type_len(in ast, list_at(in ast, node.a, at +% 1), inout scratch);
-            if param == PRINT_UNKNOWN {
-                return PRINT_UNKNOWN;
-            }
+            guard let Option::Some(param) = debug_type_len(
+                in ast,
+                list_at(in ast, node.a, at +% 1),
+                inout scratch,
+            ) else {
+                return Option::None;
+            };
             if i != 0 {
                 total = total +% PRINT_SEPARATOR_BYTES;
             }
@@ -683,11 +694,12 @@ fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> u64 {
             };
             total = total +% (DEBUG_PARAM_WRAP_BYTES +% (pass_bytes +% param));
         }
-        let result = debug_type_len(in ast, node.b, inout scratch);
-        let effects = debug_effects_len(in ast, node.c, inout scratch);
-        if result == PRINT_UNKNOWN || effects == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
+        guard let Option::Some(result) = debug_type_len(in ast, node.b, inout scratch) else {
+            return Option::None;
+        };
+        guard let Option::Some(effects) = debug_effects_len(in ast, node.c, inout scratch) else {
+            return Option::None;
+        };
         total = total +% (result +% effects);
         let mode_bytes = if node.d == MODE_COPY_WORD {
             DEBUG_MODE_COPY_BYTES
@@ -696,74 +708,90 @@ fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> u64 {
         } else if node.d == MODE_LINEAR_WORD {
             DEBUG_MODE_LINEAR_BYTES
         } else {
-            return PRINT_UNKNOWN;
+            return Option::None;
         };
-        return total +% mode_bytes;
+        return Option::Some(total +% mode_bytes);
     }
-    PRINT_UNKNOWN
+    Option::None
 }
 
-fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> u64 {
+fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> Option[u64] {
     let node = type_at(in ast, type_id);
     let over = cap +% 1;
     let mut total: u64 = 0;
     if node.kind == TYPE_NAMED {
         let args = list_len(in ast, node.b);
         if args == 1 && is_dyn(in ast, node.a, inout scratch) {
-            let inner = print_len(in ast, list_at(in ast, node.b, 0), cap, inout scratch);
-            if inner == PRINT_UNKNOWN {
-                return PRINT_UNKNOWN;
-            }
+            guard let Option::Some(inner) = print_len(
+                in ast,
+                list_at(in ast, node.b, 0),
+                cap,
+                inout scratch,
+            ) else {
+                return Option::None;
+            };
             total = PRINT_DYN_PREFIX_BYTES +% inner;
         } else {
             total = symbol_bytes(in ast, node.a, inout scratch);
             if args != 0 {
-                let inner = print_list(in ast, node.b, 0, 1, cap, inout scratch);
-                if inner == PRINT_UNKNOWN {
-                    return PRINT_UNKNOWN;
-                }
+                guard let Option::Some(inner) = print_list(
+                    in ast,
+                    node.b,
+                    0,
+                    1,
+                    cap,
+                    inout scratch,
+                ) else {
+                    return Option::None;
+                };
                 total = (total +% PRINT_BRACKETS_BYTES) +% inner;
             }
         }
     } else if node.kind == TYPE_TUPLE {
-        let inner = print_list(in ast, node.a, 0, 1, cap, inout scratch);
-        if inner == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
+        guard let Option::Some(inner) = print_list(in ast, node.a, 0, 1, cap, inout scratch) else {
+            return Option::None;
+        };
         total = PRINT_BRACKETS_BYTES +% inner;
     } else if node.kind == TYPE_FUNCTION {
         // The pass of each parameter precedes its type.
-        let params = print_list(in ast, node.a, 1, PAIR_WORDS, cap, inout scratch);
-        let result = print_len(in ast, node.b, cap, inout scratch);
-        if params == PRINT_UNKNOWN || result == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
+        guard let Option::Some(params) = print_list(
+            in ast,
+            node.a,
+            1,
+            PAIR_WORDS,
+            cap,
+            inout scratch,
+        ) else {
+            return Option::None;
+        };
+        guard let Option::Some(result) = print_len(in ast, node.b, cap, inout scratch) else {
+            return Option::None;
+        };
         total = (PRINT_FN_OPEN_BYTES +% params) +% (PRINT_FN_CLOSE_BYTES +% result);
     } else if node.kind == TYPE_INFER {
         total = PRINT_INFER_BYTES;
     } else if node.kind == TYPE_ROW {
-        let effects = debug_effects_len(in ast, node.a, inout scratch);
-        if effects == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
+        guard let Option::Some(effects) = debug_effects_len(in ast, node.a, inout scratch) else {
+            return Option::None;
+        };
         total = PRINT_ROW_PREFIX_BYTES +% effects;
     } else if node.kind == TYPE_PART_I_EXPR {
-        total = operand_len(in ast, node.a);
-        if total == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
+        guard let Option::Some(operand) = operand_len(in ast, node.a) else {
+            return Option::None;
+        };
+        total = operand;
     } else if node.kind == TYPE_INT_LITERAL {
-        total = literal_type_len(in ast, node.a, in INTEGER_SHAPE);
-        if total == PRINT_UNKNOWN {
-            return PRINT_UNKNOWN;
-        }
+        guard let Option::Some(literal) = literal_type_len(in ast, node.a, in INTEGER_SHAPE) else {
+            return Option::None;
+        };
+        total = literal;
     } else {
-        return PRINT_UNKNOWN;
+        return Option::None;
     }
     if total > cap {
-        return over;
+        return Option::Some(over);
     }
-    total
+    Option::Some(total)
 }
 
 // ------------------------------------------------------------ the AST gate
@@ -1451,10 +1479,14 @@ fn gate(in ast: Ast, inout g: Guard, limits: GuardLimits) -> u64 {
         }
         let next = depth +% 1;
         if tag == TAG_TYPE && !g.doubling_only {
-            let printed = print_len(in ast, node, limits.printed_type_bytes, inout g.scratch);
-            if printed == PRINT_UNKNOWN {
+            guard let Option::Some(printed) = print_len(
+                in ast,
+                node,
+                limits.printed_type_bytes,
+                inout g.scratch,
+            ) else {
                 return GUARD_UNKNOWN;
-            }
+            };
             if printed > limits.printed_type_bytes {
                 return R_PRINTED;
             }

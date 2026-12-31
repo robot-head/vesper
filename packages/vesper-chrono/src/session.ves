@@ -1,0 +1,325 @@
+// Chapter 23.2. The capability owns an authenticated replay index. Its
+// cursor cannot outlive the bundle or be shared by independent debuggers.
+use self::bundle::{Bundle, BundleLimits, default_limits, open_bundle_detail};
+use self::instructions::{Instruction, TraceError};
+use self::lineage::{ObligationHop, copy_hops};
+use self::redact::TAG_METADATA;
+use self::replay::{
+    NO_EARLIER_WRITE,
+    ReplayBundle,
+    ReplayDetail,
+    ReplaySession as ReplayIndex,
+    back_instruction,
+    build_session,
+    event_bound,
+    last_writer,
+    previous_seq,
+    seek as seek_index,
+};
+use self::timeline::InOutWriteEvent;
+use self::trace::{new_playback, redacted_playback};
+use self::wire::TraceCursor;
+
+pub linear struct ReplaySession {
+    pub index: ReplayIndex,
+}
+
+pub copy enum ReplayError {
+    ReadBundle {
+        kind: u32,
+        os: u32,
+    },
+    Bundle {
+        code: u32,
+        detail: u64,
+    },
+    Index {
+        code: u32,
+        lineage: u32,
+        first: u64,
+        second: u64,
+    },
+    Navigate(u32),
+    Hardware(TraceError),
+    Lineage(u32),
+    LineageScratchTooSmall {
+        needed: u64,
+        available: u64,
+    },
+}
+
+fn trace_redacted(in bundle: Bundle) -> bool {
+    for i in 0..bundle.redactions.len() {
+        if let Option::Some(entry) = bundle.redactions.try_get(i) {
+            if entry.target_tag == TAG_METADATA {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The caller authenticates the bytes before transferring the bundle.
+// Share the exact same redaction and metadata handling with vesper top.
+pub fn index_verified(
+    sink bundle: Bundle,
+    inout detail: ReplayDetail,
+) -> Result[ReplayIndex, u32] {
+    let hidden_trace = trace_redacted(in bundle);
+    let records = ReplayBundle {
+        first_seq: bundle.first_seq,
+        next_seq: bundle.next_seq,
+        evicted_records: bundle.evicted_records,
+        records: bundle.records,
+        snapshots: bundle.snapshots,
+        redactions: bundle.redactions,
+    };
+    // Keep both exits explicit when called inside a linear replay handler.
+    match build_session(sink records, inout detail) {
+        Result::Ok(verified) => {
+            let mut index = verified;
+            index.hardware = if hidden_trace {
+                redacted_playback()
+            } else {
+                new_playback(sink bundle.metadata)
+            };
+            Result::Ok(index)
+        },
+        Result::Err(code) => Result::Err(code),
+    }
+}
+
+pub fn open_verified(sink bundle: Bundle) -> Result[ReplaySession, ReplayError] {
+    let mut detail = ReplayDetail { err: 0, first: 0, second: 0 };
+    match index_verified(sink bundle, inout detail) {
+        Result::Ok(index) => Result::Ok(ReplaySession { index }),
+        Result::Err(code) => Result::Err(ReplayError::Index {
+            code,
+            lineage: detail.err,
+            first: detail.first,
+            second: detail.second,
+        }),
+    }
+}
+
+pub fn open_limited(
+    in bytes: Slice[u8],
+    in key: Slice[u8],
+    limits: BundleLimits,
+) -> Result[ReplaySession, ReplayError] {
+    let mut detail: u64 = 0;
+    match open_bundle_detail(in bytes, in key, limits, inout detail) {
+        Result::Err(code) => Result::Err(ReplayError::Bundle { code, detail }),
+        Result::Ok(bundle) => open_verified(sink bundle),
+    }
+}
+
+pub fn open_bundle(in bytes: Slice[u8], in key: Slice[u8]) -> Result[ReplaySession, ReplayError] {
+    open_limited(in bytes, in key, default_limits())
+}
+
+pub fn close_session(sink session: ReplaySession) {
+    let ReplaySession { index } = session;
+}
+
+pub fn active_cursor(in session: ReplaySession) -> TraceCursor {
+    session.index.cursor
+}
+
+pub fn seek(
+    inout session.{
+        index.bundle.first_seq,
+        index.bundle.next_seq,
+        index.cursor,
+        index.hardware.anchor,
+        index.hardware.selected,
+        index.timeline
+    }: ReplaySession,
+    seq: u64,
+) -> Result[TraceCursor, ReplayError] {
+    match seek_index(inout session.index, seq) {
+        Result::Ok(cursor) => Result::Ok(cursor),
+        Result::Err(code) => Result::Err(ReplayError::Navigate(code)),
+    }
+}
+
+fn before(in session: ReplaySession) -> Result[u64, ReplayError] {
+    match event_bound(in session.index) {
+        Result::Ok(seq) => Result::Ok(seq),
+        Result::Err(err) => Result::Err(ReplayError::Hardware(err)),
+    }
+}
+
+pub fn step_back(inout session: ReplaySession) -> Result[TraceCursor, ReplayError] {
+    let bound = match before(in session) {
+        Result::Ok(seq) => seq,
+        Result::Err(e) => return Result::Err(e),
+    };
+    match previous_seq(session.index.bundle.first_seq, bound) {
+        Result::Ok(seq) => seek(inout session, seq),
+        Result::Err(code) => Result::Err(ReplayError::Navigate(code)),
+    }
+}
+
+pub fn last_mutator(
+    in session: ReplaySession,
+    local_place_hash: u64,
+) -> Result[InOutWriteEvent, ReplayError] {
+    let query = match last_writer(in session.index, local_place_hash) {
+        Result::Ok(q) => q,
+        Result::Err(err) => return Result::Err(ReplayError::Hardware(err)),
+    };
+    if !query.found {
+        return Result::Err(ReplayError::Navigate(NO_EARLIER_WRITE));
+    }
+    Result::Ok(query.write)
+}
+
+pub fn reverse_watch_inout(
+    inout session: ReplaySession,
+    local_place_hash: u64,
+) -> Result[TraceCursor, ReplayError] {
+    match last_mutator(in session, local_place_hash) {
+        Result::Ok(write) => seek(inout session, write.lamport_seq),
+        Result::Err(err) => Result::Err(err),
+    }
+}
+
+fn instruction(
+    inout session.{
+        index.bundle.first_seq,
+        index.bundle.next_seq,
+        index.bundle.records,
+        index.cursor.lamport_seq,
+        index.hardware
+    }: ReplaySession,
+    over: bool,
+) -> Result[Instruction, ReplayError] {
+    match back_instruction(inout session.index, over) {
+        Result::Ok(point) => Result::Ok(point),
+        Result::Err(err) => Result::Err(ReplayError::Hardware(err)),
+    }
+}
+
+pub fn reverse_step(
+    inout session.{
+        index.bundle.first_seq,
+        index.bundle.next_seq,
+        index.bundle.records,
+        index.cursor.lamport_seq,
+        index.hardware
+    }: ReplaySession
+) -> Result[Instruction, ReplayError] {
+    instruction(inout session, false)
+}
+
+pub fn reverse_next(
+    inout session.{
+        index.bundle.first_seq,
+        index.bundle.next_seq,
+        index.bundle.records,
+        index.cursor.lamport_seq,
+        index.hardware
+    }: ReplaySession
+) -> Result[Instruction, ReplayError] {
+    instruction(inout session, true)
+}
+
+// The destination belongs to the caller's region. Check the full chain
+// before touching it, including when even the last hop would not fit.
+pub fn query_linear_lineage(
+    in session: ReplaySession,
+    inout scratch: Slice[ObligationHop],
+    obligation_id: u64,
+) -> Result[u64, ReplayError] {
+    let count = match copy_hops(in session.index.lineage, obligation_id, inout scratch) {
+        Result::Err(code) => return Result::Err(ReplayError::Lineage(code)),
+        Result::Ok(n) => n,
+    };
+    if count > scratch.len() {
+        return Result::Err(ReplayError::LineageScratchTooSmall {
+            needed: count,
+            available: scratch.len(),
+        });
+    }
+    Result::Ok(count)
+}
+
+pub copy struct Diagnosis {
+    pub cursor: TraceCursor,
+    pub write: InOutWriteEvent,
+    pub hop_count: u64,
+}
+
+pub fn diagnose(
+    inout session: ReplaySession,
+    place: u64,
+    obligation_id: u64,
+    inout scratch: Slice[ObligationHop],
+) -> Result[Diagnosis, ReplayError] {
+    let write = last_mutator(in session, place)?;
+    let count = query_linear_lineage(in session, inout scratch, obligation_id)?;
+    let cursor = seek(inout session, write.lamport_seq)?;
+    Result::Ok(Diagnosis { cursor, write, hop_count: count })
+}
+
+// The handler owns each request until resumption. Returning the capability
+// alongside either outcome lets a script retry or close on every path.
+// Borrowed clients can use the direct functions above with region slices.
+pub linear struct WatchResult {
+    pub session: ReplaySession,
+    pub cursor: Result[TraceCursor, ReplayError],
+}
+
+pub linear struct LineageResult {
+    pub session: ReplaySession,
+    pub scratch: ChunkSeq[ObligationHop],
+    pub count: Result[u64, ReplayError],
+}
+
+pub linear effect ChronoReplay {
+    fn open_bundle(
+        sink bytes: ChunkSeq[u8],
+        sink key: ChunkSeq[u8],
+    ) -> Result[ReplaySession, ReplayError];
+    fn reverse_watch_inout(sink session: ReplaySession, place: u64) -> WatchResult;
+    fn query_linear_lineage(
+        sink session: ReplaySession,
+        sink scratch: ChunkSeq[ObligationHop],
+        id: u64,
+    ) -> LineageResult;
+    fn close_session(sink session: ReplaySession);
+}
+
+fn watch(sink session: ReplaySession, place: u64) -> WatchResult {
+    let mut current = session;
+    let cursor = reverse_watch_inout(inout current, place);
+    WatchResult { session: current, cursor }
+}
+
+fn query(
+    sink session: ReplaySession,
+    sink storage: ChunkSeq[ObligationHop],
+    id: u64,
+) -> LineageResult {
+    let mut scratch = storage;
+    let count = query_linear_lineage(in session, inout scratch.as_slice_mut(), id);
+    LineageResult { session, scratch, count }
+}
+
+pub fn with_chrono_replay[R: mod affine](sink body: fn() -> R eff [ChronoReplay]) -> R {
+    handle ChronoReplay in {
+        body()
+    } with {
+        return value => value,
+        open_bundle(bytes, key, resume) =>
+            resume(open_bundle(in bytes.as_slice(), in key.as_slice())),
+        reverse_watch_inout(session, place, resume) => resume(watch(sink session, place)),
+        query_linear_lineage(session, scratch, id, resume) =>
+            resume(query(sink session, sink scratch, id)),
+        close_session(session, resume) => {
+            close_session(sink session);
+            resume(())
+        },
+    }
+}

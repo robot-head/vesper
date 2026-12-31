@@ -1,17 +1,37 @@
 // The static listings of `--asm` and `--expect-vectorized`: crates/vesper-tools
 // /src/bench.rs `asm_listing`, `vectorization_status` and `attach_extras`,
 // rendered into the `Extras` every report shape carries.
+use @vesper/bench::{Flag, MASK_COUNT_FIELD};
 use @vesper/bench-compile::{Compiled, asm_listing};
+use @vesper/tool-answer::{as_string, as_u64, member};
 use @vesper/tool-bench-kit::options::Options;
-use @vesper/tool-kit::json_out::{begin_object, end_object, json_out, key, string, unsigned};
+use @vesper/tool-kit::json_out::{
+    begin_object,
+    end_object,
+    json_out,
+    key,
+    string,
+    string_bytes,
+    unsigned,
+};
 use self::canon::{CLOSE_BRACE, canonical_json};
 use self::timed::Extras;
 
-const VECTORIZED: Str = "vectorized";
+pub const VECTORIZED: Str = "vectorized";
+pub const CANDIDATE_VECTORS: Str = "candidate_vector_clif_instructions";
+pub const CANDIDATE_MASKS: Str = "candidate_mask_clif_instructions";
+pub const ASSEMBLY: Str = "asm";
+pub const CHILD_LISTING: Str = "layout_listing";
+const OBJECT_DIGEST: Str = "object_blake3";
+const BASELINE_OBJECT: Str = "baseline_object_blake3";
+const CANDIDATE_OBJECT: Str = "candidate_object_blake3";
+const NO_DIGEST: Str = "no object identity for a randomized benchmark";
 const SCALAR: Str = "scalar";
 const GATE_PASS: Str = "Pass";
 const GATE_FAIL: Str = "Fail";
-const METHOD: Str = "vector-typed CLIF values in every compiled function of the measured closure (Cranelift emits SIMD machine instructions only for those)";
+const METHOD: Str = "vector-typed CLIF instructions reachable from the measured export in the optimized library build";
+const PREDICATE_METHOD: Str = "vector lane selection or mask reduction in optimized CLIF reachable from the measured export";
+const MASK_FAILURE: Str = "@bench(expect_vectorized = true) requires a vector mask operation in the measured candidate";
 const CANDIDATE_HEADER: Str = ";; candidate\n";
 const BASELINE_HEADER: Str = ";; baseline\n";
 const VECTOR_FAILURE: Str = "--expect-vectorized: the candidate's compiled functions contain no vector instructions";
@@ -24,13 +44,42 @@ fn status_name(vector_instructions: u64) -> Str {
     }
 }
 
+fn object_digest(in data: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let span = member(in data, in OBJECT_DIGEST)?;
+    as_string(in data, span)
+}
+
+fn mask_count(in data: Slice[u8]) -> Option[u64] {
+    let span = member(in data, in MASK_COUNT_FIELD)?;
+    as_u64(in data, span)
+}
+
+// The annotation certifies predication. The standalone CLI flag asks
+// only for SIMD and also accepts an unmasked fixed-width vector.
+pub fn mask_evidence(vectors: Option[u64], masks: Option[u64]) -> Option[bool] {
+    let v = vectors?;
+    let n = masks?;
+    if n > v {
+        Option::None
+    } else {
+        Option::Some(n != 0)
+    }
+}
+
 // The listings of both arms in `extras`, candidate first as the Rust tool asks
 // the compiler's answers. A malformed listing is the tool's error.
 pub fn asm_extras(
     in o: Options,
     in base: Compiled,
     in cand: Compiled,
-    inout extras.{asm, listing, vector_failure, vectorization, vectorization_status}: Extras,
+    inout extras.{
+        asm,
+        listing,
+        vector_failure,
+        vectorization,
+        vectorization_status,
+        vectorized
+    }: Extras,
     inout error: ChunkSeq[u8],
 ) -> bool {
     let mut cand_data: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -46,6 +95,14 @@ pub fn asm_extras(
         return false;
     }
     let status = status_name(cand_vector);
+    let predicated = o.has_contract && o.contract.expect_vectorized == Flag::True;
+    let cand_masks = mask_count(in cand_data.as_slice());
+    let evidence = if predicated {
+        mask_evidence(Option::Some(cand_vector), cand_masks)
+    } else {
+        Option::Some(cand_vector > 0)
+    };
+    extras.vectorized = evidence;
     extras.vectorization_status.extend(in status.as_bytes());
     let mut w = json_out(false);
     begin_object(inout w);
@@ -55,21 +112,52 @@ pub fn asm_extras(
     unsigned(inout w, base_vector);
     key(inout w, in "candidate");
     string(inout w, in status);
-    key(inout w, in "candidate_vector_clif_instructions");
+    key(inout w, in CANDIDATE_VECTORS);
     unsigned(inout w, cand_vector);
+    if let Option::Some(n) = mask_count(in base_data.as_slice()) {
+        key(inout w, in "baseline_mask_clif_instructions");
+        unsigned(inout w, n);
+    }
+    if let Option::Some(n) = cand_masks {
+        key(inout w, in CANDIDATE_MASKS);
+        unsigned(inout w, n);
+    }
     if o.expect_vectorized {
         key(inout w, in "gate");
-        if cand_vector > 0 {
+        if evidence == Option::Some(true) {
             string(inout w, in GATE_PASS);
+        } else if evidence.is_none() {
+            string(inout w, in "Inconclusive");
         } else {
             string(inout w, in GATE_FAIL);
         }
     }
+    // All children check the evidence from their own builds. They send
+    // compact object identities so the parent can verify a single listing
+    // covers every measurement without copying it per layout.
+    if o.has_layout_run {
+        let Option::Some(left) = object_digest(in base_data.as_slice()) else {
+            error.extend(in NO_DIGEST.as_bytes());
+            return false;
+        };
+        let Option::Some(right) = object_digest(in cand_data.as_slice()) else {
+            error.extend(in NO_DIGEST.as_bytes());
+            return false;
+        };
+        key(inout w, in BASELINE_OBJECT);
+        string_bytes(inout w, in left.as_slice());
+        key(inout w, in CANDIDATE_OBJECT);
+        string_bytes(inout w, in right.as_slice());
+    }
     key(inout w, in "method");
-    string(inout w, in METHOD);
+    if predicated {
+        string(inout w, in PREDICATE_METHOD);
+    } else {
+        string(inout w, in METHOD);
+    }
     end_object(inout w);
     extras.vectorization.extend(in w.bytes.as_slice());
-    if o.asm {
+    if o.asm && (!o.has_layout_run || o.layout_run == 0) {
         extras.asm.extend(in "{\"baseline\":".as_bytes());
         if !canonical_json(in base_data.as_slice(), inout extras.asm) {
             extras.asm.extend(in base_data.as_slice());
@@ -84,8 +172,12 @@ pub fn asm_extras(
         extras.listing.extend(in BASELINE_HEADER.as_bytes());
         extras.listing.extend(in base_text.as_slice());
     }
-    if o.expect_vectorized && cand_vector == 0 {
-        extras.vector_failure.extend(in VECTOR_FAILURE.as_bytes());
+    if o.expect_vectorized && evidence == Option::Some(false) {
+        if predicated {
+            extras.vector_failure.extend(in MASK_FAILURE.as_bytes());
+        } else {
+            extras.vector_failure.extend(in VECTOR_FAILURE.as_bytes());
+        }
     }
     true
 }

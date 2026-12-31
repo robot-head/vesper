@@ -45,6 +45,7 @@ const RESOURCE_EXHAUSTED: u64 = 8;
 const UNIMPLEMENTED: u64 = 12;
 const INTERNAL: u64 = 13;
 // What a check answers when the sockets it needs cannot be had.
+@allow(adhoc_sentinel_protocol, reason = "the outcome code of a check that got no socket")
 const NO_SOCKET: u64 = 1000;
 const MAX_MESSAGE: u64 = 16777216;
 const SMALL_MESSAGE: u64 = 16;
@@ -377,8 +378,6 @@ const STATUS_FIELD: Str = "grpc-status";
 const DIGIT_ZERO: u8 = 48;
 const TEN: u64 = 10;
 const BYTE: u64 = 256;
-// No status seen.
-const NO_STATUS: u64 = 1000;
 const QUIET_WAIT_MS: i32 = 200;
 
 fn frame(kind: u8, flags: u8, stream: u8, in payload: Slice[u8], inout wire: ChunkSeq[u8]) {
@@ -418,8 +417,8 @@ fn request(stream: u8, in path: Str, in mime: Str, in coding: Str, inout wire: C
     frame(HEADERS_KIND, END_HEADERS_FLAG, stream, in block.as_slice(), inout wire);
 }
 
-// The status in the header block `block`, or `NO_STATUS`.
-fn status_in(in block: Slice[u8]) -> u64 {
+// The status in the header block `block`.
+fn status_in(in block: Slice[u8]) -> Option[u64] {
     let name = STATUS_FIELD.as_bytes();
     for at in 0..block.len() {
         let mut same = at +% name.len() < block.len();
@@ -435,18 +434,18 @@ fn status_in(in block: Slice[u8]) -> u64 {
                 let digit = block.try_get(at +% name.len() +% 1 +% i).unwrap_or(DIGIT_ZERO);
                 code = code *% TEN +% widen_u64(digit -% DIGIT_ZERO);
             }
-            return code;
+            return Option::Some(code);
         }
     }
-    NO_STATUS
+    Option::None
 }
 
 // The statuses of the first and second stream in `got`, and whether it holds a
 // GOAWAY.
-fn answers(in got: Slice[u8]) -> (u64, u64, bool) {
+fn answers(in got: Slice[u8]) -> (Option[u64], Option[u64], bool) {
     let mut at: u64 = 0;
-    let mut first = NO_STATUS;
-    let mut second = NO_STATUS;
+    let mut first: Option[u64] = Option::None;
+    let mut second: Option[u64] = Option::None;
     let mut going = false;
     while got.len() -% at >= FRAME_HEADER {
         let length = widen_u64(got.try_get(at +% 1).unwrap_or(0)) *% BYTE
@@ -464,10 +463,10 @@ fn answers(in got: Slice[u8]) -> (u64, u64, bool) {
         }
         if kind == HEADERS_KIND {
             let code = status_in(in got[start..start +% length]);
-            if code != NO_STATUS && stream == FIRST {
+            if code.is_some() && stream == FIRST {
                 first = code;
             }
-            if code != NO_STATUS && stream == SECOND {
+            if code.is_some() && stream == SECOND {
                 second = code;
             }
         }
@@ -478,8 +477,8 @@ fn answers(in got: Slice[u8]) -> (u64, u64, bool) {
 
 // Send `wire` to a receiver and read until both streams are answered or the
 // connection is told to go.
-fn told(in wire: Slice[u8]) -> (u64, u64, bool) eff [Ffi[TcpNet], Ffi[Crypto]] {
-    let none = (NO_STATUS, NO_STATUS, false);
+fn told(in wire: Slice[u8]) -> (Option[u64], Option[u64], bool) eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let none: (Option[u64], Option[u64], bool) = (Option::None, Option::None, false);
     let mut r = match listen(0) {
         Option::Some(v) => v,
         Option::None => return none,
@@ -497,7 +496,7 @@ fn told(in wire: Slice[u8]) -> (u64, u64, bool) eff [Ffi[TcpNet], Ffi[Crypto]] {
         let _ = socket_receive(fd, inout got, READ_BYTES);
         result = answers(in got.as_slice());
         let (first, second, going) = result;
-        if going || (first != NO_STATUS && second != NO_STATUS) {
+        if going || (first.is_some() && second.is_some()) {
             break;
         }
     }
@@ -514,8 +513,13 @@ fn opening() -> ChunkSeq[u8] {
 }
 
 // One refused request, then a sound one on the same connection.
-fn beside(in path: Str, in mime: Str, in coding: Str, in message: Str, end: u8) -> (u64, u64, bool)
-    eff [Ffi[TcpNet], Ffi[Crypto]] {
+fn beside(
+    in path: Str,
+    in mime: Str,
+    in coding: Str,
+    in message: Str,
+    end: u8,
+) -> (Option[u64], Option[u64], bool) eff [Ffi[TcpNet], Ffi[Crypto]] {
     let mut wire = opening();
     request(FIRST, in path, in mime, in coding, inout wire);
     frame(DATA_KIND, end, FIRST, in message.as_bytes(), inout wire);
@@ -527,7 +531,7 @@ fn beside(in path: Str, in mime: Str, in coding: Str, in message: Str, end: u8) 
 fn refused(in path: Str, in mime: Str, in coding: Str, in message: Str, end: u8, code: u64) -> bool
     eff [Ffi[TcpNet], Ffi[Crypto]] {
     let (first, second, going) = beside(in path, in mime, in coding, in message, end);
-    first == code && second == OK && !going
+    first == Option::Some(code) && second == Option::Some(OK) && !going
 }
 
 // A DATA frame on stream zero is an error of the connection.

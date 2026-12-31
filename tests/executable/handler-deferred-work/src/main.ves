@@ -1,0 +1,230 @@
+// Recursive functions under a handler whose clause works on the value its
+// resumption answers. The exit status is the number of the first check that
+// does not hold, or 0.
+
+linear effect Tick {
+    fn tick(n: i64) -> i64;
+}
+
+linear effect Tock {
+    fn tock(n: i64) -> i64;
+}
+
+effect Search {
+    fn step(n: i64) -> i64;
+    fn stop(n: i64) -> i64;
+}
+
+linear effect Flip {
+    fn flip() -> bool;
+}
+
+linear effect Ask {
+    fn ask() -> i64;
+}
+
+const BONUS: i64 = 7;
+const DEPTH: i64 = 6;
+const LAST: i64 = 9223372036854775807;
+const PAST_OVERFLOW: i64 = 30;
+const OVERFLOWED: i64 = 99;
+const ANSWER: i64 = 7;
+const OUTER_MARK: i64 = 100000;
+
+fn sum(n: i64) -> i64 eff [Tick] {
+    if n == 0 {
+        0
+    } else {
+        Tick::tick(n) +% sum(n -% 1)
+    }
+}
+
+fn both(n: i64) -> i64 eff [Tick, Tock] {
+    if n == 0 {
+        0
+    } else {
+        let a = Tick::tick(n);
+        let b = Tock::tock(n);
+        a +% b +% both(n -% 1)
+    }
+}
+
+fn search(n: i64) -> i64 eff [Search] {
+    if n == 0 {
+        Search::stop(40)
+    } else {
+        Search::step(n) +% search(n -% 1)
+    }
+}
+
+fn all(n: u8) -> bool eff [Flip] {
+    if n == 0 {
+        true
+    } else {
+        Flip::flip() && all(n -% 1)
+    }
+}
+
+fn grow(n: i64) -> i64 eff [Fail[ArithOverflow], Ask] {
+    if n == 0 { Ask::ask() } else { grow(n - 1) * 10 }
+}
+
+// The work runs once for each perform, after the `return` clause.
+fn repeated() -> i64 {
+    let scale: i64 = 3;
+    handle Tick in {
+        sum(DEPTH)
+    } with {
+        return value => value +% 1,
+        tick(n, resume) => resume(n % 3) *% scale +% BONUS,
+    }
+}
+
+// The clause works before it resumes, and the body performs both directly and
+// through a function.
+fn bound() -> i64 {
+    handle Tick in {
+        let first = Tick::tick(9);
+        first +% sum(5) +% sum(2)
+    } with {
+        return value => value,
+        tick(n, resume) => {
+            let doubled = n *% 2;
+            let rest = resume(doubled);
+            rest *% 2 -% 1
+        },
+    }
+}
+
+fn nested() -> i64 {
+    handle Tick in {
+        let inner = handle Tock in {
+            both(4)
+        } with {
+            return value => value,
+            tock(n, resume) => resume(n) *% 3,
+        };
+        inner +% 1
+    } with {
+        return value => value,
+        tick(n, resume) => resume(n) *% 2 +% 1,
+    }
+}
+
+// The work applies to the value of a clause that does not resume.
+fn stopped() -> i64 {
+    handle Search in {
+        search(4)
+    } with {
+        return value => value +% 1000,
+        step(n, resume) => resume(n) +% 3,
+        stop(n, resume) => n,
+    }
+}
+
+// The handled body writes a local the work reads: the clause holds the value
+// it was installed with.
+fn installed() -> i64 {
+    let mut offset: i64 = 1;
+    handle Tick in {
+        let a = sum(3);
+        offset = 100;
+        a
+    } with {
+        return value => value,
+        tick(n, resume) => resume(n) +% offset,
+    }
+}
+
+fn flipped(n: u8) -> bool {
+    handle Flip in {
+        all(n)
+    } with {
+        return value => value,
+        flip(resume) => !resume(true),
+    }
+}
+
+// A failure in the body leaves the work undone, and a failure in the work
+// reaches the handler around this one.
+fn overflow(depth: i64, bump: i64) -> i64 {
+    handle Fail[ArithOverflow] in {
+        handle Ask in {
+            grow(depth)
+        } with {
+            return value => value,
+            ask(resume) => resume(ANSWER) + bump,
+        }
+    } with {
+        return value => value,
+        raise(cause, resume) => OVERFLOWED,
+    }
+}
+
+// Each activation counts its own performs.
+fn activations() -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..4 {
+        let one = handle Tick in {
+            sum(i)
+        } with {
+            return value => value,
+            tick(v, resume) => resume(v) *% 2,
+        };
+        total = total +% one;
+    }
+    total
+}
+
+fn one(n: i64) -> i64 eff [Tick] {
+    Tick::tick(n)
+}
+
+fn apply(f: fn(i64) -> i64 eff [Tick], n: i64) -> i64 eff [Tick] {
+    f(n)
+}
+
+// A function named where it is passed or bound takes the handler with work,
+// not the one around it.
+fn named() -> i64 {
+    handle Tick in {
+        handle Tick in {
+            let f = one;
+            f(3) +% apply(one, 2) +% sum(4)
+        } with {
+            return value => value,
+            tick(n, resume) => resume(n) *% 2,
+        }
+    } with {
+        return value => value,
+        tick(n, resume) => resume(n +% OUTER_MARK),
+    }
+}
+
+fn main() -> u64 {
+    if repeated() != 7651 {
+        1
+    } else if bound() != 13569 {
+        2
+    } else if nested() != 25951 {
+        3
+    } else if stopped() != 52 {
+        4
+    } else if installed() != 9 {
+        5
+    } else if !flipped(2) || flipped(3) {
+        6
+    } else if overflow(1, 5) != 75 {
+        7
+    } else if overflow(PAST_OVERFLOW, 5) != OVERFLOWED {
+        8
+    } else if overflow(1, LAST) != OVERFLOWED {
+        9
+    } else if activations() != 62 {
+        10
+    } else if named() != 960 {
+        11
+    } else {
+        0
+    }
+}

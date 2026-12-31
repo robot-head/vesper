@@ -1,5 +1,5 @@
 use @vesper-std/fmt::text::u64_to_string;
-use @vesper-std/fs::IoError;
+use @vesper-std/io::{Fs, IoError, canonicalize_path, is_file_path, read_nofollow_limit};
 use @vesper-std/toml::parse;
 use @vesper-test/anvil::artifact::BINDING_PREFIX;
 use @vesper-test/blackbox::{CommandSpec, add_arg};
@@ -83,17 +83,107 @@ fn valid_input(in path: Str) -> bool {
         && !starts_with(in path, in "/dev/")
 }
 
+const STANDARD_LIBRARY: Str = "/vesper-std";
+const FS_MANIFEST: Str = "/fs/Loom.toml";
+const FFI_DEPENDENCY: Str = "@vesper/ffi";
+const FFI_RELATIVE: Str = "../../vesper-ffi";
+const FFI_MANIFEST: Str = "/vesper-ffi/Loom.toml";
+const FFI_SOURCE: Str = "/vesper-ffi/src/lib.ves";
+const MANIFEST_LIMIT_BYTES: u64 = 1048576;
+
+fn companion(in parent: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in parent);
+    path.extend(in suffix.as_bytes());
+    path
+}
+
+fn manifest_name(in manifest: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let doc = parse(in manifest);
+    let package = doc.field(doc.root_id()?, in "package")?;
+    doc.string_bytes(doc.field(package, in "name")?)
+}
+
+fn ffi_path(in manifest: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let doc = parse(in manifest);
+    let dependencies = doc.field(doc.root_id()?, in "dependencies")?;
+    let ffi = doc.field(dependencies, in FFI_DEPENDENCY)?;
+    doc.string_bytes(doc.field(ffi, in "path")?)
+}
+
+fn uses_ffi(in manifest: Slice[u8]) -> bool {
+    match (manifest_name(in manifest), ffi_path(in manifest)) {
+        (Option::Some(owner), Option::Some(relative)) =>
+            owner.as_slice().eq(in "@vesper-std/fs".as_bytes())
+                && relative.as_slice().eq(in FFI_RELATIVE.as_bytes()),
+        _ => false,
+    }
+}
+
+fn regular_input(in path: Slice[u8]) -> bool eff [Fs, Fail[IoError]] {
+    is_file_path(in path) && canonicalize_path(in path).as_slice().eq(in path)
+}
+
+// The Vesper standard library's system modules share the @vesper/ffi
+// types. When an explicit standard library input declares this runtime,
+// include just its two compiler inputs, read-only. Never bind the parent
+// directory, follow links or mount arbitrary paths from a dependency.
+fn standard_library_inputs(in path: Slice[u8], inout inputs: ChunkSeq[String]) -> bool
+    eff [Fs, Fail[IoError]] {
+    let suffix = STANDARD_LIBRARY.as_bytes();
+    if path.len() <= suffix.len() {
+        return true;
+    }
+    let parent = path.len() -% suffix.len();
+    if !path[parent..path.len()].eq(in suffix) {
+        return true;
+    }
+    let fs = companion(in path, in FS_MANIFEST);
+    if !is_file_path(in fs.as_slice()) {
+        return true;
+    }
+    if !canonicalize_path(in fs.as_slice()).as_slice().eq(in fs.as_slice()) {
+        return false;
+    }
+    let manifest = read_nofollow_limit(in fs.as_slice(), MANIFEST_LIMIT_BYTES +% 1);
+    if !uses_ffi(in manifest.bytes.as_slice()) {
+        return true;
+    }
+    let config = companion(in path[0..parent], in FFI_MANIFEST);
+    let source = companion(in path[0..parent], in FFI_SOURCE);
+    if !regular_input(in config.as_slice()) || !regular_input(in source.as_slice()) {
+        return false;
+    }
+    let runtime = read_nofollow_limit(in config.as_slice(), MANIFEST_LIMIT_BYTES +% 1);
+    let Option::Some(name) = manifest_name(in runtime.bytes.as_slice()) else {
+        return false;
+    };
+    if !name.as_slice().eq(in FFI_DEPENDENCY.as_bytes()) {
+        return false;
+    }
+    match (String::from_utf8(in config.as_slice()), String::from_utf8(in source.as_slice())) {
+        (Option::Some(config), Option::Some(source)) => {
+            inputs.push(sink config);
+            inputs.push(sink source);
+            true
+        },
+        _ => false,
+    }
+}
+
 pub fn resolve_inputs(
     in project: Slice[u8],
     in paths: ChunkSeq[String],
-) -> Option[ChunkSeq[String]] eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[String]] eff [Fs] {
     handle Fail[IoError] in {
         let mut inputs = ChunkSeq::new[String]();
         for path in paths {
             let resolved = resolve_project_path(in project, in path.as_bytes());
             match String::from_utf8(in resolved.as_slice()) {
                 Option::Some(path) => {
-                    if !valid_input(in path.as_str()) {
+                    if !valid_input(in path.as_str())
+                        || !standard_library_inputs(in path.as_bytes(), inout inputs)
+                    {
                         return Option::None;
                     }
                     inputs.push(sink path);

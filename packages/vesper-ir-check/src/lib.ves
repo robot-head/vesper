@@ -54,10 +54,8 @@ const NONE32: u32 = 4294967295;
 // Dataflow block visits allowed per block (at least `MIN_DATAFLOW_VISITS`).
 const DATAFLOW_VISITS_PER_BLOCK: u64 = 128;
 const MIN_DATAFLOW_VISITS: u64 = 32;
-const NO_ADT: u32 = 4294967295;
 // A `Flow::modes` entry not yet asked (modes are 0 to 2).
 const MODE_UNKNOWN: u8 = 255;
-const NO_LOAN_PASS: u8 = 255;
 // The source rules an IR finding can break: a move out of a borrowed binding
 // and a write through a shared one.
 const BORROWED_MOVE_CODE: Str = "E0305";
@@ -240,7 +238,6 @@ fn place_path(place: u64) -> u32 {
 
 // ----- the decoded program ----------------------------------------------------
 
-const OP_NONE: u8 = 0;
 const OP_READ: u8 = 1;
 // A `Read`'s operands: the root, then its pass.
 const READ_PASS_OFFSET: u64 = 1;
@@ -288,6 +285,9 @@ const OP_INDIRECT: u8 = 12;
 const OP_TRY: u8 = 13;
 const OP_MOVES: u8 = 14;
 const OP_HANDLE: u8 = 15;
+// After a handle's `n` consumed places come its count, whether it has a state,
+// and the state; then the count of places its body assigns.
+const HANDLE_ASSIGNED_OFFSET: u64 = 3;
 
 // Instruction flags.
 const F_ABORT: u64 = 1;
@@ -660,6 +660,16 @@ fn read_op(
         }
         program.operands.push(reader.word(in bytes));
         program.operands.push(reader.word(in bytes));
+        // A handle also lists the places its body assigns.
+        if op == OP_HANDLE {
+            let assigned = reader.word(in bytes);
+            program.operands.push(assigned);
+            for i in 0..assigned {
+                let root = sym(in name_map, reader.word(in bytes));
+                let path = read_path(inout reader, in bytes, in name_map, inout program.paths, 0);
+                program.operands.push(place(root, path));
+            }
+        }
     }
 }
 
@@ -1214,9 +1224,9 @@ pub copy struct ValS {
     ty: u32,
     owned: bool,
     consumed: bool,
-    // Strongest permission, or 255 for no loan. Each path carries its
-    // actual permission through merges and two-phase activation.
-    loan_pass: u8,
+    // Strongest permission, if it lends. Each path carries its actual
+    // permission through merges and two-phase activation.
+    loan_pass: Option[u8],
     loan_start: u32,
     loan_count: u32,
 }
@@ -1244,15 +1254,19 @@ pub fn state_new() -> State {
 }
 
 const NOSLOT: SlotS = SlotS { permissions: NONE32, rank: 0, name: 0, ty: 0, pass: 0 };
-const NOVAL: ValS = ValS {
-    id: 0,
-    ty: 0,
-    owned: false,
-    consumed: false,
-    loan_pass: NO_LOAN_PASS,
-    loan_start: 0,
-    loan_count: 0,
-};
+// What a missing value reads as. A function, since the native build refuses a
+// constant struct that holds an empty Option.
+fn no_val() -> ValS {
+    ValS {
+        id: 0,
+        ty: 0,
+        owned: false,
+        consumed: false,
+        loan_pass: Option::None,
+        loan_start: 0,
+        loan_count: 0,
+    }
+}
 
 fn key(rank: u32, path: u32) -> u64 {
     (w(rank) *% 4294967296) +% w(path)
@@ -1277,13 +1291,13 @@ impl State {
     pub fn val_at(in self, i: u64) -> ValS {
         match self.values.try_get(i) {
             Option::Some(v) => v,
-            Option::None => NOVAL,
+            Option::None => no_val(),
         }
     }
 
     fn has_loan(in self, i: u64) -> bool {
         let val = self.val_at(i);
-        val.loan_pass != NO_LOAN_PASS && !val.consumed
+        val.loan_pass.is_some() && !val.consumed
     }
 
     // Appending higher ids and consuming or releasing values can only
@@ -1306,7 +1320,7 @@ impl State {
             return JoinStep::Insert;
         }
         if val.consumed == incoming.consumed
-            && (!val.consumed || val.loan_pass == NO_LOAN_PASS)
+            && (!val.consumed || val.loan_pass.is_none())
             && (val.consumed || !other.lends_more(j, in self, i))
         {
             return JoinStep::Keep;
@@ -1426,7 +1440,7 @@ impl State {
     }
 
     pub fn set_val_at(inout self.{loan_floor, values}, i: u64, val: ValS) {
-        if i < self.loan_floor && !val.consumed && val.loan_pass != NO_LOAN_PASS {
+        if i < self.loan_floor && !val.consumed && val.loan_pass.is_some() {
             self.loan_floor = i;
         }
         let ok = self.values.try_set(i, val);
@@ -1509,6 +1523,21 @@ impl State {
             }
         }
         self.moved.truncate(kept);
+    }
+
+    // Whether the place `path` of `rank` was moved out whole: it, or a place
+    // that holds it.
+    pub fn moved_whole(in self, in paths: Paths, rank: u32, path: u32) -> bool {
+        if self.moved.is_empty() {
+            return false;
+        }
+        let (lo, hi) = self.moved_range(rank);
+        for i in lo..hi {
+            if paths.starts_with(path, place_path(u64_at(in self.moved, i))) {
+                return true;
+            }
+        }
+        false
     }
 
     // Some moved q of `rank` with q.starts_with(path) || path.starts_with(q).
@@ -1821,11 +1850,11 @@ impl Pool {
 test {
     fn test_first_loan_tracks_replacements_insertions_and_releases() -> bool {
         let mut state = state_new();
-        let mut val = NOVAL;
+        let mut val = no_val();
         val.id = 2;
         state.put_val(val);
         val.id = 4;
-        val.loan_pass = TyPass::In;
+        val.loan_pass = Option::Some(TyPass::In);
         state.put_val(val);
         if state.first_loan() != 1 {
             return false;
@@ -1841,13 +1870,13 @@ test {
         if state.first_loan() != 0 {
             return false;
         }
-        val.loan_pass = NO_LOAN_PASS;
+        val.loan_pass = Option::None;
         state.put_val(val);
         if state.first_loan() != 2 {
             return false;
         }
         val.id = 3;
-        val.loan_pass = TyPass::Inout;
+        val.loan_pass = Option::Some(TyPass::Inout);
         state.put_val(val);
         if state.first_loan() != 1 {
             return false;
@@ -2377,8 +2406,6 @@ const RESULT_ARMS: u64 = 2;
 // The kind of a pattern that binds a name, and the word of one that holds it.
 const BINDING_PATTERN: u64 = 1;
 const BINDING_NAME: u64 = 3;
-// Where no instruction is.
-const NO_INSTRUCTION: u64 = 18446744073709551615;
 
 // One cause of `caused`: kind 0 none, 1 value origin, 2 slot origin,
 // 3 a span; `label` picks the label text.
@@ -2694,7 +2721,7 @@ impl Flow {
                 ty: val.ty,
                 owned: val.owned,
                 consumed: true,
-                loan_pass: NO_LOAN_PASS,
+                loan_pass: Option::None,
                 loan_start: 0,
                 loan_count: 0,
             },
@@ -2714,7 +2741,7 @@ impl Flow {
                 ty: val.ty,
                 owned: val.owned,
                 consumed: true,
-                loan_pass: NO_LOAN_PASS,
+                loan_pass: Option::None,
                 loan_start: 0,
                 loan_count: 0,
             },
@@ -2828,7 +2855,9 @@ impl Flow {
                     continue;
                 }
                 let val = state.val_at(vi);
-                if exclusive || (val.loan_pass == TyPass::Inout && !self.reserved(val.id)) {
+                if exclusive
+                    || (val.loan_pass == Option::Some(TyPass::Inout) && !self.reserved(val.id))
+                {
                     let mut hit = false;
                     for j in 0..w(val.loan_count) {
                         let loan = state.loan(add(w(val.loan_start), j));
@@ -2866,18 +2895,19 @@ impl Flow {
                 }
             }
         }
-        let mut declared = slot.pass;
+        // The permission the slot declares for the place, if it declares one.
+        let mut declared = Option::Some(slot.pass);
         if slot.permissions != NONE32 {
             let offset = w(slot.permissions);
-            declared = NO_LOAN_PASS;
+            declared = Option::None;
             for j in 0..program.op(offset) {
                 let operand = program.op(add(inc(offset), j));
                 if program.paths.starts_with(path, n32(operand)) {
-                    declared = read_mode(operand, slot.pass);
+                    declared = Option::Some(read_mode(operand, slot.pass));
                     break;
                 }
             }
-            if declared == NO_LOAN_PASS {
+            if declared.is_none() {
                 self.say_place(
                     in names,
                     in program.paths,
@@ -2889,7 +2919,7 @@ impl Flow {
                 return;
             }
         }
-        if pass == TyPass::Inout && declared == TyPass::In {
+        if pass == TyPass::Inout && declared == Option::Some(TyPass::In) {
             self.say("IR mutates a shared parameter");
             self.caused_as(
                 SHARED_WRITE_CODE,
@@ -2901,7 +2931,7 @@ impl Flow {
             );
         }
         if pass == TyPass::Sink && place_mode != TyMode::Copy {
-            if declared != TyPass::Sink {
+            if declared != Option::Some(TyPass::Sink) {
                 self.say("IR moves from a borrowed parameter");
                 self.caused_as(
                     BORROWED_MOVE_CODE,
@@ -2946,7 +2976,7 @@ impl Flow {
                 continue;
             }
             let inout_val = state.val_at(inout_index);
-            if inout_val.loan_pass != TyPass::Inout || inout_val.consumed {
+            if inout_val.loan_pass != Option::Some(TyPass::Inout) || inout_val.consumed {
                 continue;
             }
             for j in 0..n {
@@ -3062,7 +3092,7 @@ fn with_loans(inout state: State, old: ValS, in incoming: State, val: ValS) -> V
     }
     joined.loan_start = n32(first);
     joined.loan_count = n32(state.loans.len() -% first);
-    if joined.loan_pass != TyPass::Inout && val.loan_pass != NO_LOAN_PASS {
+    if joined.loan_pass != Option::Some(TyPass::Inout) && val.loan_pass.is_some() {
         joined.loan_pass = val.loan_pass;
     }
     joined
@@ -3074,9 +3104,9 @@ fn same_loan(one: Loan, two: Loan) -> bool {
 
 // Appends to `state.loans` the loans of the borrowed arguments at `args_start`,
 // for the view that the operation answers, and returns their strongest
-// permission, or NO_LOAN_PASS for none.
-fn lent_by(inout state: State, in program: Program, args_start: u64, interval: bool) -> u8 {
-    let mut strongest = NO_LOAN_PASS;
+// permission, if any of them lends.
+fn lent_by(inout state: State, in program: Program, args_start: u64, interval: bool) -> Option[u8] {
+    let mut strongest: Option[u8] = Option::None;
     for i in 0..program.op(args_start) {
         if wrapping_u8(program.op(add(args_start, inc(i *% 2)))) == TyPass::Sink {
             continue;
@@ -3086,7 +3116,7 @@ fn lent_by(inout state: State, in program: Program, args_start: u64, interval: b
             continue;
         }
         let val = state.val_at(at);
-        if val.consumed || val.loan_pass == NO_LOAN_PASS {
+        if val.consumed || val.loan_pass.is_none() {
             continue;
         }
         for j in 0..w(val.loan_count) {
@@ -3094,7 +3124,7 @@ fn lent_by(inout state: State, in program: Program, args_start: u64, interval: b
             loan.interval = loan.interval || interval;
             state.loans.push(loan);
         }
-        if val.loan_count != 0 && strongest != TyPass::Inout {
+        if val.loan_count != 0 && strongest != Option::Some(TyPass::Inout) {
             strongest = val.loan_pass;
         }
     }
@@ -3378,7 +3408,7 @@ impl Flow {
         let s0 = inst.s0;
         let s1 = inst.s1;
         let mut owned = true;
-        let mut loan_pass: u8 = NO_LOAN_PASS;
+        let mut loan_pass: Option[u8] = Option::None;
         let mut loan_from: u64 = 0;
         let mut loan_count: u64 = 0;
         // The first of the loans that a view takes over from its arguments.
@@ -3443,7 +3473,7 @@ impl Flow {
                 // keeps from conflicting with any write (§4.3); it takes no
                 // value loan, so the place is free again once the match ends.
                 if read_pass != TyPass::Sink && !self.scrutinee(inst.dest) {
-                    loan_pass = pass;
+                    loan_pass = Option::Some(pass);
                     loan_from = add(operand_start, 4);
                     loan_count = path_count;
                 }
@@ -3492,6 +3522,8 @@ impl Flow {
             let assign = write_mode != 0;
             self.consume(inout state, in types, in names, in world, value, s0, s1);
             let rank = program.rank_of(root);
+            // A write into a place that was moved out discards nothing.
+            let emptied = assign && state.moved_whole(in program.paths, rank, path);
             if assign && state.find_slot(rank) < 9223372036854775808 {
                 state.moved_retain_not_under(in program.paths, rank, path);
             }
@@ -3522,6 +3554,7 @@ impl Flow {
                     found_ty
                 };
                 if write_mode != w(OUT_INITIALIZE)
+                    && !emptied
                     && self.mode(in types, in names, in world, field_ty) == TyMode::Linear
                 {
                     self.say("IR assignment overwrites a linear obligation");
@@ -3565,7 +3598,7 @@ impl Flow {
                                 ty: val.ty,
                                 owned: val.owned,
                                 consumed: true,
-                                loan_pass: NO_LOAN_PASS,
+                                loan_pass: Option::None,
                                 loan_start: 0,
                                 loan_count: 0,
                             },
@@ -3679,7 +3712,7 @@ impl Flow {
                         ty: val.ty,
                         owned: val.owned,
                         consumed: true,
-                        loan_pass: NO_LOAN_PASS,
+                        loan_pass: Option::None,
                         loan_start: 0,
                         loan_count: 0,
                     },
@@ -3757,6 +3790,15 @@ impl Flow {
             if (inst.flags & F_EFFECTFUL) != 0 {
                 self.frame(in state, in types, in names, in world, s0, s1, false);
             }
+            // A place the handled body assigns holds a value again.
+            let at = add(add(operand_start, n), HANDLE_ASSIGNED_OFFSET);
+            for j in 0..program.op(at) {
+                let assigned = program.op(add(inc(at), j));
+                let rank = program.rank_of(place_root(assigned));
+                if state.find_slot(rank) < LOOKUP_MISS {
+                    state.moved_retain_not_under(in program.paths, rank, place_path(assigned));
+                }
+            }
         }
         let ty = if inst.op == OP_BIND || inst.op == OP_WRITE {
             types.unit
@@ -3764,15 +3806,18 @@ impl Flow {
             inst.ty
         };
         let loan_start = n32(viewed);
-        if inst.op == OP_READ && loan_pass != NO_LOAN_PASS {
-            for j in 0..loan_count {
-                let operand = program.op(add(loan_from, j));
-                state.loans.push(Loan {
-                    location: place(n32(program.op(operand_start)), n32(operand)),
-                    pass: read_mode(operand, loan_pass),
-                    interval: false,
-                });
-            }
+        match loan_pass {
+            Option::Some(lent) => if inst.op == OP_READ {
+                for j in 0..loan_count {
+                    let operand = program.op(add(loan_from, j));
+                    state.loans.push(Loan {
+                        location: place(n32(program.op(operand_start)), n32(operand)),
+                        pass: read_mode(operand, lent),
+                        interval: false,
+                    });
+                }
+            },
+            Option::None => {},
         }
         state.put_val(ValS {
             id: inst.dest,
@@ -3898,7 +3943,7 @@ impl Flow {
             let val = incoming.val_at(i);
             if step == JoinStep::Update {
                 let old_val = r#out.val_at(cursor);
-                if !old_val.consumed || old_val.loan_pass != NO_LOAN_PASS {
+                if !old_val.consumed || old_val.loan_pass.is_some() {
                     changed = true;
                 }
                 cursor = inc(cursor);
@@ -3927,7 +3972,7 @@ impl Flow {
                         ty: old_val.ty,
                         owned: old_val.owned,
                         consumed: true,
-                        loan_pass: NO_LOAN_PASS,
+                        loan_pass: Option::None,
                         loan_start: 0,
                         loan_count: 0,
                     });
@@ -3938,7 +3983,7 @@ impl Flow {
             } else {
                 changed = true;
                 let loan_start = n32(r#out.loans.len());
-                if val.loan_pass != NO_LOAN_PASS {
+                if val.loan_pass.is_some() {
                     for j in 0..w(val.loan_count) {
                         r#out.loans.push(incoming.loan(add(w(val.loan_start), j)));
                     }
@@ -4245,10 +4290,10 @@ impl Flow {
             if block.term != TERM_MATCH || program.op(term_start) != RESULT_ARMS {
                 continue;
             }
-            let handle = matched_handle(in program, block);
-            if handle == NO_INSTRUCTION {
-                continue;
-            }
+            let handle = match matched_handle(in program, block) {
+                Option::Some(found) => found,
+                Option::None => continue,
+            };
             let moves = w(program.inst(handle).operand_start);
             let first = n32(program.op(inc(term_start)));
             let second = n32(program.op(add(term_start, SECOND_ARM_OFFSET)));
@@ -4526,7 +4571,7 @@ impl Flow {
                         let lent = if given < LOOKUP_MISS && self.takes(param) {
                             state.val_at(given)
                         } else {
-                            NOVAL
+                            no_val()
                         };
                         self.consume(inout state, in types, in names, in world, arg, s0, s1);
                         let pty = if w(param) < self.value_tys.len() {
@@ -4578,11 +4623,11 @@ impl Flow {
 }
 
 // The `handle` instruction of `block` whose result the `match` ending it reads,
-// directly or through the name it is bound to, or `NO_INSTRUCTION`.
-fn matched_handle(in program: Program, block: Blk) -> u64 {
+// directly or through the name it is bound to, if it reads one.
+fn matched_handle(in program: Program, block: Blk) -> Option[u64] {
     let term_start = w(block.term_start);
     let scrutinee = n32(program.op(add(inc(term_start), program.op(term_start))));
-    let mut handle = NO_INSTRUCTION;
+    let mut handle: Option[u64] = Option::None;
     let mut result: u32 = 0;
     let mut name: u32 = NONE32;
     for i in 0..w(block.inst_count) {
@@ -4590,10 +4635,10 @@ fn matched_handle(in program: Program, block: Blk) -> u64 {
         let inst = program.inst(at);
         let operand_start = w(inst.operand_start);
         if inst.op == OP_HANDLE {
-            handle = at;
+            handle = Option::Some(at);
             result = inst.dest;
             name = NONE32;
-        } else if handle != NO_INSTRUCTION
+        } else if handle.is_some()
             && inst.op == OP_BIND
             && n32(program.op(operand_start)) == result
         {
@@ -4601,7 +4646,7 @@ fn matched_handle(in program: Program, block: Blk) -> u64 {
             if program.pat(pattern) == BINDING_PATTERN {
                 name = n32(program.pat(add(pattern, BINDING_NAME)));
             }
-        } else if handle != NO_INSTRUCTION
+        } else if handle.is_some()
             && inst.op == OP_READ
             && inst.dest == scrutinee
             && n32(program.op(operand_start)) == name
@@ -4609,10 +4654,10 @@ fn matched_handle(in program: Program, block: Blk) -> u64 {
             return handle;
         }
     }
-    if handle != NO_INSTRUCTION && result == scrutinee {
+    if handle.is_some() && result == scrutinee {
         handle
     } else {
-        NO_INSTRUCTION
+        Option::None
     }
 }
 

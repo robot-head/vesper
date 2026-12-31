@@ -34,7 +34,6 @@ const OP_SWAP: u32 = 2;
 const OP_CAS: u32 = 3;
 const OP_FETCH_ADD: u32 = 4;
 const OP_FETCH_SUB: u32 = 5;
-const OP_NONE: u32 = 4294967295;
 
 // The memory orders, in declaration order (`ORDERS`).
 const ORDER_RELAXED: u32 = 0;
@@ -124,19 +123,19 @@ fn contains(in seq: Slice[u32], symbol: u32) -> bool {
     false
 }
 
-// The position of `name` in `seq`, NONE32 when absent.
-fn of_symbol(in seq: Slice[u32], name: u32) -> u32 {
+// The position of `name` in `seq`.
+fn of_symbol(in seq: Slice[u32], name: u32) -> Option[u32] {
     for i in 0..seq.len() {
         let entry = seq.try_get(i).unwrap_or(NONE32);
         if entry == name {
-            return wrapping_u32(i);
+            return Option::Some(wrapping_u32(i));
         }
     }
-    NONE32
+    Option::None
 }
 
 // The operation of method `name` (`AtomicOp::of_method`).
-fn of_method(in syms: Syms, name: u32) -> u32 {
+fn of_method(in syms: Syms, name: u32) -> Option[u32] {
     of_symbol(in syms.ops.as_slice(), name)
 }
 
@@ -156,29 +155,34 @@ fn on_bool(op: u32) -> bool {
 }
 
 // The symbol of the text after `prefix` in `symbol` (`str::strip_prefix`),
-// NONE32 when `symbol` does not start with it or the rest was never interned.
-fn strip(in names: Names, symbol: u32, in prefix: Str) -> u32 {
+// nothing when `symbol` does not start with it or the rest was never interned.
+fn strip(in names: Names, symbol: u32, in prefix: Str) -> Option[u32] {
     let prefix_bytes = prefix.as_bytes();
     if symbol == NONE32 || !names.has_prefix(symbol, in prefix_bytes) {
-        return NONE32;
+        return Option::None;
     }
     let mut rest = ChunkSeq::new[u8]();
     for i in prefix_bytes.len()..names.size(symbol) {
         rest.push(names.byte(symbol, i));
     }
-    names.lookup(in rest.as_slice())
+    let found = names.lookup(in rest.as_slice());
+    if found == NONE32 {
+        Option::None
+    } else {
+        Option::Some(found)
+    }
 }
 
-// `Type::Named("Atomic", [T])`: `T`, else NONE32 (`cell_type`).
-pub fn cell_type(in types: Types, in syms: Syms, ty: u32) -> u32 {
+// `Type::Named("Atomic", [T])`: `T` (`cell_type`).
+pub fn cell_type(in types: Types, in syms: Syms, ty: u32) -> Option[u32] {
     if ty == NONE32 {
-        return NONE32;
+        return Option::None;
     }
     let node = types.node(ty);
     if node.kind == TyKind::Named && node.name == syms.atomic && node.n == 1 {
-        types.arg(ty, 0)
+        Option::Some(types.arg(ty, 0))
     } else {
-        NONE32
+        Option::None
     }
 }
 
@@ -213,19 +217,18 @@ pub fn is_prelude_function(
     if !atomic {
         return false;
     }
-    let method = strip(in names, name, "Atomic::");
-    if method == NONE32 {
+    let Option::Some(method) = strip(in names, name, "Atomic::") else {
         return false;
-    }
-    method == syms.new_ || method == syms.into_inner || of_method(in syms, method) != OP_NONE
+    };
+    method == syms.new_ || method == syms.into_inner || of_method(in syms, method).is_some()
 }
 
-// The memory order a literal `MemoryOrder::X` argument names, NONE32 for
+// The memory order a literal `MemoryOrder::X` argument names, nothing for
 // any other expression (`order_name`).
-fn order_name(in syms: Syms, in exprs: Exprs, expr: u32) -> u32 {
+fn order_name(in syms: Syms, in exprs: Exprs, expr: u32) -> Option[u32] {
     let row = exprs.row(expr);
     if row.kind != E_NAME {
-        return NONE32;
+        return Option::None;
     }
     of_symbol(in syms.orders.as_slice(), row.name)
 }
@@ -253,13 +256,13 @@ fn ty_of(in world: World, in exprs: Exprs, expr: u32) -> u32 {
 }
 
 // The function of `world.functions` named `name`, as its index in `exprs.fns`.
-fn function_named(in exprs: Exprs, name: u32) -> u64 {
+fn function_named(in exprs: Exprs, name: u32) -> Option[u64] {
     for i in 0..exprs.fn_count() {
         if exprs.function(i).name == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    18446744073709551615
+    Option::None
 }
 
 pub struct Atomics {
@@ -286,20 +289,23 @@ fn check_atomic_box(
     }
     let callee = exprs.kid(expr, 0);
     let callee_row = exprs.row(callee);
-    let mut method = NONE32;
+    let mut found: Option[u32] = Option::None;
     if callee_row.kind == E_FIELD {
         let receiver = ty_of(in world, in exprs, exprs.kid(callee, 0));
         if receiver != NONE32 {
             let node = types.node(receiver);
             if node.kind == TyKind::Named && node.name == syms.atomic_box && node.n == 1 {
-                method = callee_row.name;
+                found = Option::Some(callee_row.name);
             }
         }
     } else if callee_row.kind == E_NAME
         && names.has_prefix(callee_row.name, in "AtomicBox::".as_bytes())
     {
-        method = strip(in names, callee_row.name, "AtomicBox::");
+        found = strip(in names, callee_row.name, "AtomicBox::");
     }
+    let Option::Some(method) = found else {
+        return;
+    };
     if method != syms.take && method != syms.swap && method != syms.is_some {
         return;
     }
@@ -309,8 +315,7 @@ fn check_atomic_box(
     }
     let arg = exprs.kid(expr, last);
     let arg_row = exprs.row(arg);
-    let order = order_name(in syms, in exprs, arg);
-    if order == NONE32 {
+    let Option::Some(order) = order_name(in syms, in exprs, arg) else {
         open(inout output, "E0820", arg_row.start, arg_row.end);
         put(inout output, "the memory order of '");
         names.write(method, inout output);
@@ -320,7 +325,7 @@ fn check_atomic_box(
             "write one of `MemoryOrder::Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`",
         );
         return;
-    }
+    };
     let refused = (method == syms.take && order == ORDER_RELEASE)
         || (method == syms.is_some && (order == ORDER_RELEASE || order == ORDER_ACQREL));
     if refused {
@@ -358,21 +363,25 @@ fn check_expr(
     let callee = exprs.kid(expr, 0);
     let callee_row = exprs.row(callee);
     let arg_count = exprs.kid_count(expr) -% 1;
-    let mut method = NONE32;
+    let mut found: Option[u32] = Option::None;
     let mut receiver = NONE32;
     // The first argument of `rest`, as a child index of `expr`.
     let mut rest: u64 = 1;
     if callee_row.kind == E_FIELD
         && cell_type(in types, in atomics.syms, ty_of(in world, in exprs, exprs.kid(callee, 0)))
-            != NONE32
+            .is_some()
     {
-        method = callee_row.name;
+        found = Option::Some(callee_row.name);
         receiver = ty_of(in world, in exprs, exprs.kid(callee, 0));
     } else if callee_row.kind == E_NAME
         && names.has_prefix(callee_row.name, in "Atomic::".as_bytes())
     {
-        method = strip(in names, callee_row.name, "Atomic::");
-        if method == atomics.syms.new_ {
+        found = strip(in names, callee_row.name, "Atomic::");
+        let builds = match found {
+            Option::Some(method) => method == atomics.syms.new_,
+            Option::None => false,
+        };
+        if builds {
             receiver = ty_of(in world, in exprs, expr);
         } else {
             if arg_count > 0 {
@@ -383,10 +392,9 @@ fn check_expr(
     } else {
         return;
     }
-    let cell = cell_type(in types, in atomics.syms, receiver);
-    if cell == NONE32 {
+    let Option::Some(cell) = cell_type(in types, in atomics.syms, receiver) else {
         return;
-    }
+    };
     let kind = cell_kind(inout types, in atomics.syms, cell);
     if kind == 0 {
         open(inout output, "E0821", row.start, row.end);
@@ -396,10 +404,12 @@ fn check_expr(
         help(inout output, "an atomic cell holds a `bool` or an integer kind");
         return;
     }
-    let op = of_method(in atomics.syms, method);
-    if op == OP_NONE {
+    let Option::Some(method) = found else {
         return;
-    }
+    };
+    let Option::Some(op) = of_method(in atomics.syms, method) else {
+        return;
+    };
     if kind == 1 && !on_bool(op) {
         open(inout output, "E0821", row.start, row.end);
         put(inout output, "'");
@@ -414,16 +424,7 @@ fn check_expr(
             let arg = exprs.kid(expr, kid_index);
             let arg_row = exprs.row(arg);
             let order = order_name(in atomics.syms, in exprs, arg);
-            if order == NONE32 {
-                open(inout output, "E0820", arg_row.start, arg_row.end);
-                put(inout output, "the memory order of '");
-                names.write(method, inout output);
-                put(inout output, "' must be a literal 'MemoryOrder'");
-                help(
-                    inout output,
-                    "write one of `MemoryOrder::Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`",
-                );
-            } else {
+            if let Option::Some(order) = order {
                 let loads = op == OP_LOAD || (op == OP_CAS && arg_index == (value_count +% 1));
                 let refused = (loads && (order == ORDER_RELEASE || order == ORDER_ACQREL))
                     || (op == OP_STORE && (order == ORDER_ACQUIRE || order == ORDER_ACQREL));
@@ -441,6 +442,15 @@ fn check_expr(
                     put(inout output, "'");
                     output.push(10);
                 }
+            } else {
+                open(inout output, "E0820", arg_row.start, arg_row.end);
+                put(inout output, "the memory order of '");
+                names.write(method, inout output);
+                put(inout output, "' must be a literal 'MemoryOrder'");
+                help(
+                    inout output,
+                    "write one of `MemoryOrder::Relaxed`, `Acquire`, `Release`, `AcqRel`, `SeqCst`",
+                );
             }
         }
         arg_index = arg_index +% 1;
@@ -454,10 +464,9 @@ fn worker_body(in names: Names, in exprs: Exprs, in atomics: Atomics, body: u32)
     if row.kind != E_NAME {
         return false;
     }
-    let fn_index = function_named(in exprs, row.name);
-    if fn_index == 18446744073709551615 {
+    let Option::Some(fn_index) = function_named(in exprs, row.name) else {
         return false;
-    }
+    };
     let func = exprs.function(fn_index);
     func.generics == 0
         && func.worker_row
@@ -495,8 +504,7 @@ fn check_workers(
     let shared_inout = data.pass == TyPass::Inout;
     let mut body_inout = false;
     if body.kind == E_NAME {
-        let fn_index = function_named(in exprs, body.name);
-        if fn_index != 18446744073709551615 {
+        if let Option::Some(fn_index) = function_named(in exprs, body.name) {
             let func = exprs.function(fn_index);
             body_inout = func.param_count > 0 && exprs.param_pass(func, 0) != TyPass::In;
         }
@@ -1042,37 +1050,45 @@ fn typed_at(in ir: Ir, i: u64) -> Typed {
 }
 
 // `f.locals.get(root).or_else(|| params.find(root))`.
-fn root_type(in ir: Ir, func: IrFn, root: u32) -> u32 {
+fn root_type(in ir: Ir, func: IrFn, root: u32) -> Option[u32] {
     if root == NONE32 {
-        return NONE32;
+        return Option::None;
     }
     for i in 0..widen_u64(func.local_count) {
         let entry = typed_at(in ir, widen_u64(func.local_start) +% i);
         if entry.key == root {
-            return entry.ty;
+            return Option::Some(entry.ty);
         }
     }
     for i in 0..widen_u64(func.param_count) {
         let entry = typed_at(in ir, widen_u64(func.param_start) +% i);
         if entry.key == root {
-            return entry.ty;
+            return Option::Some(entry.ty);
         }
     }
-    NONE32
+    Option::None
+}
+
+// Whether `ty`, when it is known, is an atomic cell.
+fn known_cell(in types: Types, in syms: Syms, ty: Option[u32]) -> bool {
+    match ty {
+        Option::Some(ty) => cell_type(in types, in syms, ty).is_some(),
+        Option::None => false,
+    }
 }
 
 // `f.values.get(v)`: values are sorted by id.
-fn value_type(in ir: Ir, func: IrFn, value: u32) -> u32 {
+fn value_type(in ir: Ir, func: IrFn, value: u32) -> Option[u32] {
     let mut lo: u64 = 0;
     let mut hi = widen_u64(func.value_count);
     loop {
         if lo >= hi {
-            return NONE32;
+            return Option::None;
         }
         let mid = lo +% ((hi -% lo) / 2);
         let entry = typed_at(in ir, widen_u64(func.value_start) +% mid);
         if entry.key == value {
-            return entry.ty;
+            return Option::Some(entry.ty);
         }
         if entry.key < value {
             lo = mid +% 1;
@@ -1125,7 +1141,7 @@ fn writes_cell(
         root_text.push(names.byte(place, i));
     }
     let root_sym = names.lookup(in root_text.as_slice());
-    cell_type(in types, in syms, root_type(in ir, func, root_sym)) != NONE32
+    known_cell(in types, in syms, root_type(in ir, func, root_sym))
 }
 
 // `check_program`: no function outside the prelude reads, writes or
@@ -1172,14 +1188,12 @@ pub fn check_program(
             };
             let private = if inst.tag == 0 {
                 inst.segment == atomics.syms.cell
-                    && cell_type(in types, in atomics.syms, root_type(in ir, func, inst.name))
-                        != NONE32
+                    && known_cell(in types, in atomics.syms, root_type(in ir, func, inst.name))
             } else if inst.tag == 1 {
                 writes_cell(in names, in types, in ir, in atomics.syms, func, inst.name)
             } else if inst.tag == 2 {
                 inst.segment == atomics.syms.cell
-                    && cell_type(in types, in atomics.syms, value_type(in ir, func, inst.value))
-                        != NONE32
+                    && known_cell(in types, in atomics.syms, value_type(in ir, func, inst.value))
             } else {
                 false
             };

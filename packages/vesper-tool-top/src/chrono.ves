@@ -7,7 +7,8 @@ use @vesper/chrono::lineage::{chain, open_obligations};
 use @vesper-std/core::saturating::saturating_add_u64;
 use @vesper-std/sort::stable::stable_sort;
 use @vesper/chrono::replay::ReplaySession;
-use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc, SeedLimits, seed_parse};
+use @vesper/chrono::trace::source_interrupted;
+use @vesper/loom-calculus::seed_json::{SKind, SNode, SeedDoc, SeedLimits, seed_node, seed_parse};
 use self::analysis::stable_order;
 use self::snapshot::{
     Fiber,
@@ -45,6 +46,7 @@ const HEX_RADIX: u64 = 16;
 const HEX_THOUSANDS: u64 = 4096;
 const HEX_HUNDREDS: u64 = 256;
 const CHRONO_SOURCE_PREFIX: Str = "chrono:";
+const INTERRUPTED_PREFIX: Str = "interrupted:";
 const CHRONO_OBLIGATION_KIND: Str = "ChronoObligation";
 // `HopKind::ChannelHandoff` of a recorded hop.
 const HOP_CHANNEL_HANDOFF: u8 = 2;
@@ -91,7 +93,8 @@ copy struct Event {
 fn nd(in doc: SeedDoc, i: u64) -> SNode {
     match doc.nodes.try_get(i) {
         Option::Some(n) => n,
-        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+        Option::None =>
+            SNode { kind: SKind::Null, a: 0, b: 0, first: Option::None, next: Option::None },
     }
 }
 
@@ -120,12 +123,9 @@ fn text_is(in doc: SeedDoc, n: SNode, in name: Str) -> bool {
 fn child_count(in doc: SeedDoc, n: SNode) -> u64 {
     let mut count: u64 = 0;
     let mut c = n.first;
-    loop {
-        if c == SEED_NONE {
-            break;
-        }
+    while let Option::Some(c_node) = c {
         count = count +% 1;
-        c = nd(in doc, c).next;
+        c = nd(in doc, c_node).next;
     }
     if n.kind == SKind::Object {
         count / 2
@@ -134,31 +134,31 @@ fn child_count(in doc: SeedDoc, n: SNode) -> u64 {
     }
 }
 
-fn is_unsigned(in doc: SeedDoc, i: u64) -> bool {
-    nd(in doc, i).kind == SKind::Unsigned
+fn is_unsigned(in doc: SeedDoc, i: Option[u64]) -> bool {
+    seed_node(in doc, i).kind == SKind::Unsigned
 }
 
 const I32_MAX: u64 = 2147483647;
 const I32_MIN_MAGNITUDE: u64 = 2147483648;
 
 // The `Error { code: i32 }` body: a number in range, as a map or a sequence.
-fn code_fields_ok(in doc: SeedDoc, i: u64) -> bool {
-    let n = nd(in doc, i);
+fn code_fields_ok(in doc: SeedDoc, i: Option[u64]) -> bool {
+    let n = seed_node(in doc, i);
     if child_count(in doc, n) != 1 {
         return false;
     }
-    let mut value = SEED_NONE;
-    if n.kind == SKind::Array {
-        value = n.first;
+    let value = if n.kind == SKind::Array {
+        n.first
     } else if n.kind == SKind::Object {
-        if !text_is(in doc, nd(in doc, n.first), "code") {
+        let key = seed_node(in doc, n.first);
+        if !text_is(in doc, key, "code") {
             return false;
         }
-        value = nd(in doc, n.first).next;
+        key.next
     } else {
         return false;
-    }
-    let v = nd(in doc, value);
+    };
+    let v = seed_node(in doc, value);
     if v.kind == SKind::Unsigned {
         return v.a <= I32_MAX;
     }
@@ -169,8 +169,8 @@ fn code_fields_ok(in doc: SeedDoc, i: u64) -> bool {
 }
 
 // The `Success { bytes: u64 }` body.
-fn bytes_fields_ok(in doc: SeedDoc, i: u64) -> bool {
-    let n = nd(in doc, i);
+fn bytes_fields_ok(in doc: SeedDoc, i: Option[u64]) -> bool {
+    let n = seed_node(in doc, i);
     if child_count(in doc, n) != 1 {
         return false;
     }
@@ -180,23 +180,24 @@ fn bytes_fields_ok(in doc: SeedDoc, i: u64) -> bool {
     if n.kind != SKind::Object {
         return false;
     }
-    text_is(in doc, nd(in doc, n.first), "bytes") && is_unsigned(in doc, nd(in doc, n.first).next)
+    let key = seed_node(in doc, n.first);
+    text_is(in doc, key, "bytes") && is_unsigned(in doc, key.next)
 }
 
 // `IoResult`: `"Cancelled"`, `{"Cancelled": null}`, `{"Success": {"bytes": n}}`
 // or `{"Error": {"code": i32}}` (each body also as a sequence).
-fn io_result_ok(in doc: SeedDoc, i: u64) -> bool {
-    let n = nd(in doc, i);
+fn io_result_ok(in doc: SeedDoc, i: Option[u64]) -> bool {
+    let n = seed_node(in doc, i);
     if n.kind == SKind::Text {
         return text_is(in doc, n, "Cancelled");
     }
     if n.kind != SKind::Object || child_count(in doc, n) != 1 {
         return false;
     }
-    let key = nd(in doc, n.first);
+    let key = seed_node(in doc, n.first);
     let value = key.next;
     if text_is(in doc, key, "Cancelled") {
-        return nd(in doc, value).kind == SKind::Null;
+        return seed_node(in doc, value).kind == SKind::Null;
     }
     if text_is(in doc, key, "Success") {
         return bytes_fields_ok(in doc, value);
@@ -208,7 +209,7 @@ fn io_result_ok(in doc: SeedDoc, i: u64) -> bool {
 }
 
 // Whether node `i` is a value of field type `ty`.
-fn field_ok(in doc: SeedDoc, i: u64, ty: u64) -> bool {
+fn field_ok(in doc: SeedDoc, i: Option[u64], ty: u64) -> bool {
     if ty == F_NUMBER {
         return is_unsigned(in doc, i);
     }
@@ -216,14 +217,14 @@ fn field_ok(in doc: SeedDoc, i: u64, ty: u64) -> bool {
         return io_result_ok(in doc, i);
     }
     // F_SCHEDULED: null or `[u64, IoResult]`.
-    let n = nd(in doc, i);
+    let n = seed_node(in doc, i);
     if n.kind == SKind::Null {
         return true;
     }
     if n.kind != SKind::Array || child_count(in doc, n) != 2 {
         return false;
     }
-    let second = nd(in doc, n.first).next;
+    let second = seed_node(in doc, n.first).next;
     is_unsigned(in doc, n.first) && io_result_ok(in doc, second)
 }
 
@@ -314,9 +315,9 @@ fn field_type(variant: u64, k: u64) -> u64 {
 
 // Whether `i` is the body of `variant`: a map with exactly its field names
 // or a sequence of its length, every value of the right type.
-fn body_ok(in doc: SeedDoc, i: u64, variant: u64) -> bool {
+fn body_ok(in doc: SeedDoc, i: Option[u64], variant: u64) -> bool {
     let count = field_count(variant);
-    let n = nd(in doc, i);
+    let n = seed_node(in doc, i);
     if n.kind == SKind::Array {
         if child_count(in doc, n) != count {
             return false;
@@ -326,7 +327,7 @@ fn body_ok(in doc: SeedDoc, i: u64, variant: u64) -> bool {
             if !field_ok(in doc, c, field_type(variant, k)) {
                 return false;
             }
-            c = nd(in doc, c).next;
+            c = seed_node(in doc, c).next;
         }
         return true;
     }
@@ -336,11 +337,8 @@ fn body_ok(in doc: SeedDoc, i: u64, variant: u64) -> bool {
     let mut seen: ChunkSeq[bool] = ChunkSeq::new[bool]();
     seen.resize(count, false);
     let mut c = n.first;
-    loop {
-        if c == SEED_NONE {
-            break;
-        }
-        let key = nd(in doc, c);
+    while let Option::Some(c_node) = c {
+        let key = nd(in doc, c_node);
         let mut found = MAX_FIELDS;
         for k in 0..count {
             if text_is(in doc, key, field_name(variant, k)) {
@@ -362,32 +360,30 @@ fn body_ok(in doc: SeedDoc, i: u64, variant: u64) -> bool {
         if !field_ok(in doc, key.next, field_type(variant, found)) {
             return false;
         }
-        c = nd(in doc, key.next).next;
+        c = seed_node(in doc, key.next).next;
     }
     true
 }
 
 // The value of the unsigned field `name` (the `k`th of the sequence form) of
 // a validated body.
-fn number_of(in doc: SeedDoc, body: u64, name: Str, k: u64) -> u64 {
-    let n = nd(in doc, body);
+fn number_of(in doc: SeedDoc, body: Option[u64], name: Str, k: u64) -> u64 {
+    let n = seed_node(in doc, body);
     let mut c = n.first;
     if n.kind == SKind::Array {
         for _j in 0..k {
-            c = nd(in doc, c).next;
+            c = seed_node(in doc, c).next;
         }
-        return nd(in doc, c).a;
+        return seed_node(in doc, c).a;
     }
-    loop {
-        if c == SEED_NONE {
-            return 0;
-        }
-        let key = nd(in doc, c);
+    while let Option::Some(at) = c {
+        let key = nd(in doc, at);
         if text_is(in doc, key, name) {
-            return nd(in doc, key.next).a;
+            return seed_node(in doc, key.next).a;
         }
-        c = nd(in doc, key.next).next;
+        c = seed_node(in doc, key.next).next;
     }
+    0
 }
 
 fn no_event() -> Event {
@@ -407,7 +403,7 @@ fn decode_event(in payload: Slice[u8]) -> Event {
     if root.kind != SKind::Object || child_count(in doc, root) != 1 {
         return no_event();
     }
-    let key = nd(in doc, root.first);
+    let key = seed_node(in doc, root.first);
     let body = key.next;
     let variant = variant_of(in doc, key);
     if variant == EV_NONE || !body_ok(in doc, body, variant) {
@@ -748,6 +744,10 @@ pub fn chrono_snapshot(in session: ReplaySession, in path: Slice[u8]) -> Snapsho
 
     let mut snap = snapshot_new();
     snap.source.extend(in CHRONO_SOURCE_PREFIX.as_bytes());
+    let interrupted = source_interrupted(in session.hardware);
+    if interrupted {
+        snap.source.extend(in INTERRUPTED_PREFIX.as_bytes());
+    }
     snap.source.extend(in path);
     snap.observer_truncated = false;
     let order = stable_order(in f.ids);
@@ -798,7 +798,7 @@ pub fn chrono_snapshot(in session: ReplaySession, in path: Slice[u8]) -> Snapsho
         let mut status = STATUS_COMPLETED;
         if ob_end != ob_start || state == STATE_PARKED {
             status = STATUS_PARKED;
-        } else if state == STATE_RUNNING {
+        } else if state == STATE_RUNNING || interrupted {
             status = STATUS_RUNNING;
         } else if state == STATE_RUNNABLE {
             status = STATUS_RUNNABLE;
@@ -809,6 +809,10 @@ pub fn chrono_snapshot(in session: ReplaySession, in path: Slice[u8]) -> Snapsho
             status,
             run_ns: at(in f.run_ns, p),
             idle_ns: at(in f.idle_ns, p),
+            run_start: 0,
+            run_end: 0,
+            idle_start: 0,
+            idle_end: 0,
             wake_start,
             wake_end,
             eff_start,

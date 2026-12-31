@@ -17,7 +17,7 @@ use @vesper/ast::{
 use @vesper/ast::lower::lower_source_tests;
 use @vesper/check-collect::has_generator;
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-diagnostics::{CheckedFields, is_clean_decline};
+use @vesper/check-diagnostics::{CheckedFields, ambiguity_fields, is_clean_decline};
 use @vesper/check-diagnostics::dyn_lower::executable_fn_module;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::lent_adapters::lent_adapter_module;
@@ -46,9 +46,9 @@ use @vesper/forge-engine::policy::checked_regions;
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, has_pattern_rest, read_ast};
 use @vesper/place-ir-lower::lower::{L, expand_pattern_rests, l_new, lower_all};
-use @vesper/run::{OUT_OF_FUEL, RUN_DECLINED, RUN_OK, RunOutput};
+use @vesper/run::{OUT_OF_FUEL, RUN_DECLINED, RUN_OK, RunOutput, evaluate_test};
 use @vesper/run-host::{HostState, loads_assembly};
-use @vesper/run-input::{FOREIGN_PREFIX, calls_prefixed, checked_ir_bytes, run_checked};
+use @vesper/run-input::{FOREIGN_PREFIX, calls_prefixed, checked_ir_bytes};
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/sugar::driver::ForgeRegion;
 use @vesper/test-runner::expect_error::verify_expect_error;
@@ -190,12 +190,9 @@ pub fn parse_tests(in text: Str) -> Ast {
     lower_source_tests(in text, false).ast
 }
 
-// No module item: `parse_without` drops nothing for it.
-pub const ITEM_NONE: u64 = 18446744073709551615;
-
 fn is_listed(in list: Slice[u64], value: u64) -> bool {
     for i in 0..list.len() {
-        if list.try_get(i).unwrap_or(ITEM_NONE) == value {
+        if list.try_get(i) == Option::Some(value) {
             return true;
         }
     }
@@ -206,20 +203,19 @@ fn is_listed(in list: Slice[u64], value: u64) -> bool {
 // (the `expect_error` functions, `without_negative_tests`), except the item
 // `keep`, whose name replaces any function of the same name
 // (`check_isolated_item` registers or replaces its function).
-pub fn parse_without(in text: Str, in drop: Slice[u64], keep: u64) -> Ast {
+pub fn parse_without(in text: Str, in drop: Slice[u64], keep: Option[u64]) -> Ast {
     let mut a = parse_tests(in text);
     if drop.is_empty() {
         return a;
     }
-    let kept_name = if keep == ITEM_NONE {
-        ChunkSeq::new[u8]()
-    } else {
-        function_name(in a, keep)
+    let kept_name = match keep {
+        Option::Some(item) => function_name(in a, item),
+        Option::None => ChunkSeq::new[u8](),
     };
     let mut items: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..a.m_items.len() {
         let id = a.m_items.try_get(i).unwrap_or(0);
-        if i == keep {
+        if keep == Option::Some(i) {
             items.push(id);
             continue;
         }
@@ -261,7 +257,7 @@ fn optimized(in text: Str, sink ast: Ast, generators: bool) -> Option[(Ast, bool
 // with its generators written as frames and `next` bodies when `generators`,
 // as `vesper run` writes a single file's.
 fn run_parse(in text: Str, in drop: Slice[u64], generators: bool) -> Option[Ast] {
-    let parsed = plain_module(sink parse_without(in text, in drop, ITEM_NONE))?;
+    let parsed = plain_module(sink parse_without(in text, in drop, Option::None))?;
     if !generators {
         return Option::Some(parsed);
     }
@@ -350,7 +346,7 @@ fn alias_free(sink ast: Ast) -> Option[Ast] {
 // lower it.
 pub fn lowered_program(in text: Str, in drop: Slice[u64]) -> Option[L] {
     // Function objects are lowered from their executable form.
-    let written = parse_without(in text, in drop, ITEM_NONE);
+    let written = parse_without(in text, in drop, Option::None);
     if let Option::Some(objects) = executable_fn_module(in written, text.len()) {
         return lowered_program_of(in text, in objects.module);
     }
@@ -456,10 +452,10 @@ pub fn lowered_fallback(
     in negatives: Slice[u64],
     drawing: bool,
 ) -> Option[(L, String)] {
-    let mut parsed = parse_without(in text, in negatives, ITEM_NONE);
+    let mut parsed = parse_without(in text, in negatives, Option::None);
     // These passes read no module through the tensor lowering.
     lower_wire_fields(inout parsed);
-    if drawing {
+    if drawing || parsed.confs.len() != 0 {
         lowered_package_pass(in text, in parsed)
     } else {
         lowered_pass_two(in text, in parsed)
@@ -499,8 +495,12 @@ fn text_of(in s: Str) -> ChunkSeq[u8] {
 }
 
 // `evaluate_outcome` of the run of `entry`.
-pub fn run_test(in text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
-    let answer = run_checked(in text, inout l, in entry, fuel);
+pub fn run_test(in _text: Str, inout l: L, in entry: Str, fuel: u64) -> Outcome {
+    let bindings = empty_bindings();
+    let answer = match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
+        Result::Ok(bytes) => evaluate_test(in bytes.as_slice()),
+        Result::Err(problem) => RunOutput { status: problem.status, message: problem.message },
+    };
     outcome_of(sink answer)
 }
 
@@ -599,7 +599,7 @@ const FUEL_HINT: Str = "; `--fuel N` gives each test more";
 // How a `bool` test that returned false says so.
 pub const RETURNED_FALSE_MESSAGE: Str = "assertion failed: test returned false";
 
-fn outcome_of(sink answer: RunOutput) -> Outcome {
+pub fn outcome_of(sink answer: RunOutput) -> Outcome {
     if answer.status == RUN_DECLINED {
         return Outcome::TestDeclined(answer.message);
     }
@@ -658,8 +658,6 @@ const RESULT_DETAIL: u64 = 2;
 const RESULT_STATUS: u64 = 0;
 const RESULT_OUTCOME: u64 = 1;
 const STATUS_OK: u64 = 0;
-// What a missing result word reads as: neither a success status nor a match.
-const RESULT_MISSING: u64 = 1;
 
 fn push_text(inout bytes: ChunkSeq[u8], in s: Str) {
     bytes.extend(in s.as_bytes());
@@ -772,7 +770,7 @@ fn push_texts(
 // What a failed expectation of `code` says, from `verify_expect_error`'s
 // answer `words`.
 fn mismatch_message(in code: Slice[u8], in words: Slice[u64]) -> ChunkSeq[u8] {
-    let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(RESULT_MISSING);
+    let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(OUTCOME_NO_DIAGNOSTICS);
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_text(inout message, in "expected ");
     message.extend(in code);
@@ -839,10 +837,10 @@ pub fn expectation_verdict(
 ) -> Negative {
     let input = verify_input(in text, in spec, count, in fields);
     let words = verify_expect_error(in input.as_slice());
-    let status = words.try_get(RESULT_STATUS).unwrap_or(RESULT_MISSING);
-    let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(RESULT_MISSING);
+    let status = words.try_get(RESULT_STATUS);
+    let outcome = words.try_get(RESULT_OUTCOME);
     let spec_code = read_text(in spec, 0);
-    if status != STATUS_OK || outcome != OUTCOME_MATCHED {
+    if status != Option::Some(STATUS_OK) || outcome != Option::Some(OUTCOME_MATCHED) {
         return Negative::NegativeFailed(
             mismatch_message(in spec_code.as_slice(), in words.as_slice()),
         );
@@ -863,11 +861,16 @@ pub fn run_negative(
     in spec: Slice[u8],
     in regions: ChunkSeq[ForgeRegion],
 ) -> Negative {
-    let isolated = parse_without(in text, in drop, item);
+    let isolated = parse_without(in text, in drop, Option::Some(item));
     let (count, fields) = if regions.is_empty() {
-        match check_fields(in text, in isolated, true) {
-            ModuleChecks::ModuleAnswered(count, fields) => (count, fields),
-            ModuleChecks::ModuleUnanswered => return Negative::NegativeUnanswered,
+        // An ambiguous bare variant can be the expected diagnostic, and the
+        // check of a tree as it stands does not report it.
+        match ambiguity_fields(in isolated) {
+            Option::Some(CheckedFields::Fields(count, fields)) => (count, fields),
+            _ => match check_fields(in text, in isolated, true) {
+                ModuleChecks::ModuleAnswered(count, fields) => (count, fields),
+                ModuleChecks::ModuleUnanswered => return Negative::NegativeUnanswered,
+            },
         }
     } else {
         // A sugar authority violation can itself be the expected diagnostic.

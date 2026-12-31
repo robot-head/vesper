@@ -1,20 +1,18 @@
 import DecisionExtracted
+import EffectPlaces
 import ContinuationFissionWorkers
 import LoanCoverage
-import GrammarNonMalleability
 import ArenaLoweringModel
 import RuntimeFrames
 
 /-!
 # Chapter 1 models against the compiler and runtime
 
-`DecisionExtracted` is generated from the source that the compiler and the
-runtime run: `fission_views.ves`, `modal_transfer.ves`, `ints.ves::fits_width`,
-`walker.ves::missing_caps`, `ssa.ves::phi_join`, `fibers.ves::stack_plan`,
-the handle check and release of `wheel.ves`, the parser's suffixed literal
-range rule in `util.ves` and the frame offsets of `bare.ves`. Each theorem here states a
-property of those definitions, and where a model in `lean/` covers the same
-rule, relates the two.
+`DecisionExtracted` contains the decision procedures used by the compiler
+and runtime. This file covers capture and loan tests, modal joins, capability
+checks, SSA joins, stack planning on Unix and Windows, wheel handles and
+frame offsets. `LiteralTokens`, `MonadicCalls` and `InferenceCorrespondence`
+check integer tokens, calls and Sundance inference against the same extraction.
 
 The theorems speak about these functions. They do not cover the code that
 builds their arguments, such as how the checker finds a capture's place or how
@@ -283,41 +281,6 @@ theorem admitted_join_admits_parts (previous child annotation required : UInt64)
       ac_rfl
     rw [order, h] at grown
     cases grown
-
-/-! ## Integer literal ranges (`ints.ves`) -/
-
-open Vesper.GrammarNonMalleability.Classification (IntWidth inRange)
-
-def litValue (v : «Vesper».«Lit») : Int :=
-  let magnitude : Int := (v.«hi».toNat * 2 ^ 64 + v.«mag».toNat : Nat)
-  if v.«neg» then -magnitude else magnitude
-
-private theorem shifted_one :
-    «Vesper».«wrapping_shl_u64» 1 7 = 128 ∧ «Vesper».«wrapping_shl_u64» 1 8 = 256 ∧
-    «Vesper».«wrapping_shl_u64» 1 15 = 32768 ∧ «Vesper».«wrapping_shl_u64» 1 16 = 65536 ∧
-    «Vesper».«wrapping_shl_u64» 1 31 = 2147483648 ∧ «Vesper».«wrapping_shl_u64» 1 32 = 4294967296 ∧
-    «Vesper».«wrapping_shl_u64» 1 63 = 9223372036854775808 := by decide
-
-/-- The type checker accepts a literal for a width exactly when the value is
-in that width's range. A negative literal is never zero. -/
-theorem fits_width_iff_in_range (w : IntWidth) (v : «Vesper».«Lit»)
-    (nonzero : v.«neg» = true → v.«hi» ≠ 0 ∨ v.«mag» ≠ 0) :
-    «Vesper».«fits_width» (UInt32.ofNat w.bits) (!w.isSigned) v = true ↔
-      inRange w (litValue v) := by
-  obtain ⟨s7, s8, s15, s16, s31, s32, s63⟩ := shifted_one
-  obtain ⟨neg, mag, hi⟩ := v
-  have magBound := mag.toNat_lt
-  have hiBound := hi.toNat_lt
-  have hiZero : hi = 0 ↔ hi.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
-  have magZero : mag = 0 ↔ mag.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
-  cases w <;> cases neg <;>
-    simp [«Vesper».«fits_width», IntWidth.bits, IntWidth.isSigned, inRange, litValue, Id.run, pure,
-      s7, s8, s15, s16, s31, s32, s63] at nonzero ⊢ <;>
-    by_cases zero : hi = 0 <;> (try have := mt hiZero.mpr zero) <;>
-    (try simp [zero, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, ← UInt64.toNat_inj] at nonzero ⊢)
-  all_goals (repeat' split)
-  all_goals (try simp [← UInt64.toNat_inj])
-  all_goals (intros; omega)
 
 /-! ## Capabilities down the call chain (`walker.ves`) -/
 
@@ -609,6 +572,156 @@ theorem stack_plan_admits_frame (bytes page map : UInt64) (k : Nat) (hk : 12 ≤
       | exact decide_eq_true (by omega)
       | exact decide_eq_true (Nat.mod_eq_zero_of_dvd top)
 
+/-! ## The context, overflow reserve and guard
+
+The Windows variant uses the same stack planner with the guard from
+`src-windows/lib.ves`. The driver frame below starts at the guard page.
+The context and the Windows overflow reserve lie below that frame. -/
+
+namespace MappedStack
+
+open Vesper.RuntimeFrames
+
+/-- The Windows ABI has one 4 KiB guard above a five-page overflow reserve. -/
+theorem windows_parameters :
+    page_bytes.toNat = 4096 ∧ stack_guarantee_bytes.toNat = 5 * page_bytes.toNat ∧
+    (windows_guard_bytes page_bytes).toNat = stack_guarantee_bytes.toNat + page_bytes.toNat := by
+  decide +kernel
+
+def addReserve : Except UInt64 Stack → Except UInt64 Stack
+  | .error err => .error err
+  | .ok s => .ok { s with map_len := s.map_len + stack_guarantee_bytes }
+
+/-- The two planners make the same accept/reject decision and select the
+same usable length. Only the reservation includes the extra bytes. -/
+theorem windows_plan (bytes page : UInt64) :
+    windows_stack_plan bytes page = addReserve (stack_plan bytes page) := by
+  have guard : windows_guard_bytes page = stack_guarantee_bytes + page := rfl
+  have shift (len : UInt64) :
+      page + (stack_guarantee_bytes + page) + len = page + page + len + stack_guarantee_bytes := by
+    ac_rfl
+  simp [stack_plan, windows_stack_plan, guard_bytes, guard, Id.run, pure, shift,
+    apply_ite addReserve]
+  rfl
+
+theorem windows_layout (bytes : UInt64) (w : Stack)
+    (ok : windows_stack_plan bytes page_bytes = .ok w) :
+    w.len.toNat % page_bytes.toNat = 0 ∧
+    4 * page_bytes.toNat ≤ w.len.toNat ∧ bytes.toNat ≤ w.len.toNat ∧
+    w.map_len.toNat =
+      w.len.toNat + page_bytes.toNat + stack_guarantee_bytes.toNat + page_bytes.toNat := by
+  rw [windows_plan] at ok
+  cases accepted : stack_plan bytes page_bytes with
+  | error err => simp [accepted, addReserve] at ok
+  | ok s =>
+    rw [accepted, addReserve] at ok
+    injection ok with eq
+    subst w
+    obtain ⟨page, reserve, _⟩ := windows_parameters
+    obtain ⟨aligned, four, covers, len⟩ :=
+      stack_plan_layout bytes page_bytes 12 (by decide) (by decide) page s accepted
+    refine ⟨aligned, four, covers, ?_⟩
+    obtain ⟨request, _, cap, _, rounded, _⟩ := stack_plan_ok bytes page_bytes s accepted
+    have cap' : request.toNat ≤ 281474976710656 := UInt64.le_iff_toNat_le.mp cap
+    have one : (1 : UInt64).toNat = 1 := rfl
+    have plus : (request + page_bytes).toNat = request.toNat + page_bytes.toNat := by
+      rw [UInt64.toNat_add]
+      omega
+    have limit : s.len ≤ request + page_bytes - 1 := rounded ▸ UInt64.and_le_left
+    have limit' := UInt64.le_iff_toNat_le.mp limit
+    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))] at limit'
+    change (s.map_len + stack_guarantee_bytes).toNat = s.len.toNat + _ + _ + _
+    rw [UInt64.toNat_add]
+    omega
+
+def frame (map page : UInt64) (reserve : Nat) (s : Stack) (low high : Nat) :
+    DriverFrameReservation :=
+  ⟨page.toNat, page.toNat, s.len.toNat, map.toNat + page.toNat + reserve, low, high⟩
+
+/-- The arithmetic in reserve_stack points to the first byte above
+the guard. The last usable byte precedes the end of the mapping. -/
+def Placed (map page : UInt64) (reserve : Nat) (s : Stack) (low high : Nat) : Prop :=
+  let f := frame map page reserve s low high
+  (stack_usable_base map s).toNat = f.usableBase ∧
+    f.stackTop = map.toNat + s.map_len.toNat ∧
+    admitTargetFrame f = true
+
+theorem place (map page : UInt64) (reserve : Nat) (s : Stack) (low high : Nat)
+    (minimum : minPageBytes ≤ page.toNat) (alignment : stackAlignBytes ∣ page.toNat)
+    (multiple : page.toNat ∣ reserve) (whole : s.len.toNat % page.toNat = 0)
+    (enough : 4 * page.toNat ≤ s.len.toNat)
+    (total : s.map_len.toNat = s.len.toNat + page.toNat + reserve + page.toNat)
+    (aligned : map.toNat % page.toNat = 0) (room : map.toNat + s.map_len.toNat < 2 ^ 64)
+    (apart : map.toNat + s.map_len.toNat ≤ low ∨ high ≤ map.toNat) :
+    Placed map page reserve s low high := by
+  have sum : (map + s.map_len).toNat = map.toNat + s.map_len.toNat := by
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt room]
+  have index : (stack_usable_base map s).toNat = map.toNat + page.toNat + reserve + page.toNat := by
+    change (map + s.map_len - s.len).toNat = _
+    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))]
+    omega
+  have top : stackAlignBytes ∣ map.toNat + page.toNat + reserve + page.toNat + s.len.toNat := by
+    apply Nat.dvd_trans alignment
+    exact Nat.dvd_add (Nat.dvd_add (Nat.dvd_add (Nat.dvd_add (Nat.dvd_of_mod_eq_zero aligned)
+      (Nat.dvd_refl _)) multiple) (Nat.dvd_refl _)) (Nat.dvd_of_mod_eq_zero whole)
+  unfold Placed
+  simp only [admitTargetFrame, frame, DriverFrameReservation.usableBase,
+    DriverFrameReservation.stackTop, Bool.and_eq_true]
+  have alignedTop := Nat.mod_eq_zero_of_dvd top
+  exact ⟨index, by omega, ⟨⟨⟨⟨decide_eq_true minimum, decide_eq_true (Nat.le_refl _)⟩,
+    decide_eq_true (by omega)⟩, decide_eq_true alignedTop⟩, decide_eq_true (by omega)⟩⟩
+
+theorem unix_frame (bytes page map : UInt64) (k : Nat) (hk : 12 ≤ k) (hk' : k ≤ 32)
+    (power : page.toNat = 2 ^ k) (s : Stack) (ok : stack_plan bytes page = .ok s)
+    (low high : Nat) (aligned : map.toNat % page.toNat = 0)
+    (room : map.toNat + s.map_len.toNat < 2 ^ 64)
+    (apart : map.toNat + s.map_len.toNat ≤ low ∨ high ≤ map.toNat) :
+    Placed map page 0 s low high := by
+  obtain ⟨whole, enough, _, total⟩ := stack_plan_layout bytes page k hk hk' power s ok
+  have minimum : 2 ^ 12 ≤ page.toNat := power ▸ Nat.pow_le_pow_right (by decide) hk
+  have alignment : 16 ∣ page.toNat := power ▸ Nat.pow_dvd_pow 2 (show 4 ≤ k by omega)
+  exact place map page 0 s low high minimum alignment (Nat.dvd_zero _) whole enough
+    (by omega) aligned room apart
+
+theorem windows_frame (bytes map : UInt64) (s : Stack)
+    (ok : windows_stack_plan bytes page_bytes = .ok s)
+    (low high : Nat) (aligned : map.toNat % page_bytes.toNat = 0)
+    (room : map.toNat + s.map_len.toNat < 2 ^ 64)
+    (apart : map.toNat + s.map_len.toNat ≤ low ∨ high ≤ map.toNat) :
+    Placed map page_bytes stack_guarantee_bytes.toNat s low high := by
+  obtain ⟨whole, enough, _, total⟩ := windows_layout bytes s ok
+  obtain ⟨page, reserve, _⟩ := windows_parameters
+  exact place map page_bytes stack_guarantee_bytes.toNat s low high
+    (by rw [page]; decide) (by rw [page]; decide)
+    (by rw [reserve]; exact Nat.dvd_mul_left _ _) whole enough total aligned room apart
+
+/-- The subtractions used to commit the overflow reserve and guard on
+Windows and the addition that forms the top do not wrap. -/
+theorem offsets {map page : UInt64} {reserve : Nat} {s : Stack} {low high : Nat}
+    (placed : Placed map page reserve s low high) (room : map.toNat + s.map_len.toNat < 2 ^ 64) :
+    let usable := stack_usable_base map s
+    (map + page).toNat = map.toNat + page.toNat ∧
+    (usable - page).toNat = map.toNat + page.toNat + reserve ∧
+    (usable - page - map - page).toNat = reserve ∧
+    (usable + s.len).toNat = map.toNat + s.map_len.toNat := by
+  obtain ⟨base, top, _⟩ := placed
+  simp only [frame, DriverFrameReservation.usableBase, DriverFrameReservation.stackTop] at base top
+  have guard : (stack_usable_base map s - page).toNat = map.toNat + page.toNat + reserve := by
+    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))]
+    omega
+  have prefixSize : (stack_usable_base map s - page - map).toNat = page.toNat + reserve := by
+    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))]
+    omega
+  dsimp only
+  refine ⟨?_, guard, ?_, ?_⟩
+  · rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+  · rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega))]
+    omega
+  · rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    omega
+
+end MappedStack
+
 /-! ## Stale handles (`wheel.ves`) -/
 
 /-- The check reads only the capacity and two words of the entry. -/
@@ -639,8 +752,8 @@ private theorem release_words (w : «Vesper».«WheelCore») (index : UInt64) :
     («Vesper».«WheelCore::release» w index).2.«e» =
       (((w.«e».setIfInBounds («Vesper».«ix» index 3).toNat
           («Vesper».«at» w.«e» («Vesper».«ix» index 3) + 1)).setIfInBounds
-        («Vesper».«ix» index 6).toNat «Vesper».«nil»).setIfInBounds
-        («Vesper».«ix» index 4).toNat «Vesper».«nil»).setIfInBounds
+        («Vesper».«ix» index 6).toNat «Vesper».«no_link»).setIfInBounds
+        («Vesper».«ix» index 4).toNat «Vesper».«no_link»).setIfInBounds
         («Vesper».«ix» index 5).toNat w.«free_head» := by
   simp [«Vesper».«WheelCore::release», Id.run, pure]
 
@@ -658,11 +771,12 @@ theorem released_handle_is_stale (w : «Vesper».«WheelCore») (index : UInt64)
   have four : («Vesper».«ix» index 4).toNat = index.toNat * 8 + 4 := ix_toNat index 4 small (by decide)
   obtain ⟨capacity, words⟩ := release_words w index
   have freed : «Vesper».«at» («Vesper».«WheelCore::release» w index).2.«e»
-      («Vesper».«ix» index 6) = «Vesper».«nil» := by
+      («Vesper».«ix» index 6) = «Vesper».«no_link» := by
     have inBounds : index.toNat * 8 + 6 < w.«e».size := by omega
     rw [words, at_setIfInBounds_ne _ _ _ _ (by omega), at_setIfInBounds_ne _ _ _ _ (by omega)]
     simp [«Vesper».«at», Id.run, pure, six, «Vesper».«Option::unwrap_or», inBounds]
-  simp [«Vesper».«WheelCore::check», Id.run, pure, capacity, live, freed]
+  simp [«Vesper».«WheelCore::check», «Vesper».«link_of», «Vesper».«Option::is_some», Id.run, pure,
+    capacity, live, freed]
 
 /-- A handle whose generation is not the entry's is rejected, so a released
 handle stays stale while the entry is reused. -/
@@ -714,68 +828,148 @@ theorem release_keeps_other_handles (w : «Vesper».«WheelCore») (index other 
     rw [words, at_setIfInBounds_ne _ _ _ _ (by omega), at_setIfInBounds_ne _ _ _ _ (by omega),
       at_setIfInBounds_ne _ _ _ _ (by omega), at_setIfInBounds_ne _ _ _ _ (by omega)]
 
-/-! ## Suffixed literals in the parser (`util.ves`) -/
+/-! ## Alternatives at a suspension
 
-/-- The value of the two words of a literal's magnitude. -/
-def magnitude (hi lo : UInt64) : Nat := hi.toNat * 2 ^ 64 + lo.toNat
+`capture_parameter` saves the number of earlier captures before scanning
+the possible origins of the parameter. The resulting rows must all pass
+against the earlier parameters and frozen loans. Only one of a parameter's
+origins is present on a given execution. -/
 
-private theorem all_set_words :
-    «Vesper».«all_set» 7 = (127, 0) ∧ «Vesper».«all_set» 8 = (255, 0) ∧
-    «Vesper».«all_set» 15 = (32767, 0) ∧ «Vesper».«all_set» 16 = (65535, 0) ∧
-    «Vesper».«all_set» 31 = (2147483647, 0) ∧ «Vesper».«all_set» 32 = (4294967295, 0) ∧
-    «Vesper».«all_set» 63 = (9223372036854775807, 0) ∧
-    «Vesper».«all_set» 64 = (18446744073709551615, 0) ∧
-    «Vesper».«all_set» 127 = (18446744073709551615, 9223372036854775807) ∧
-    «Vesper».«all_set» 128 = (18446744073709551615, 18446744073709551615) := by decide
+namespace Suspension
 
-/-- The parser accepts a suffixed literal exactly when its value is in the
-range of the suffix, with or without a `-` before it. -/
-theorem suffixed_literal_fits_iff_in_range (w : IntWidth) (negated : Bool) (hi lo : UInt64) :
-    «Vesper».«suffixed_magnitude_fits» (UInt64.ofNat w.bits) w.isSigned negated hi lo = true ↔
-      inRange w (if negated then -(magnitude hi lo : Int) else (magnitude hi lo : Int)) := by
-  obtain ⟨a7, a8, a15, a16, a31, a32, a63, a64, a127, a128⟩ := all_set_words
-  have loBound := lo.toNat_lt
-  have hiBound := hi.toNat_lt
-  have hiZero : hi = 0 ↔ hi.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
-  have loZero : lo = 0 ↔ lo.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
-  have less : ∀ x : UInt64, x ≠ 0 → (x - 1).toNat = x.toNat - 1 := by
-    intro x nonzero
-    have : x.toNat ≠ 0 := fun h => nonzero (UInt64.toNat_inj.mp h)
-    have one : (1 : UInt64).toNat = 1 := rfl
-    rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega)), one]
-  cases w <;> cases negated <;>
-    simp [«Vesper».«suffixed_magnitude_fits», IntWidth.bits, IntWidth.isSigned, inRange,
-      magnitude, Id.run, pure, a7, a8, a15, a16, a31, a32, a63, a64, a127, a128] <;>
-    by_cases hz : hi = 0 <;> (try have := mt hiZero.mpr hz) <;> (try have := less hi hz) <;>
-    by_cases lz : lo = 0 <;> (try have := mt loZero.mpr lz) <;> (try have := less lo lz) <;>
-    (try simp [hz, lz, UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, ← UInt64.toNat_inj])
-  all_goals (repeat' split)
-  all_goals (try simp [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, ← UInt64.toNat_inj])
-  all_goals (intros; omega)
+open Vesper.ContinuationFissionWorkers
 
-/-- The parser's range rule for a suffixed literal agrees with the type
-checker's. A `-` before zero leaves it zero. -/
-theorem suffixed_literal_matches_checker (w : IntWidth) (negated : Bool) (hi lo : UInt64) :
-    «Vesper».«suffixed_magnitude_fits» (UInt64.ofNat w.bits) w.isSigned negated hi lo =
-      «Vesper».«fits_width» (UInt32.ofNat w.bits) (!w.isSigned)
-        ⟨negated && !(hi == 0 && lo == 0), lo, hi⟩ := by
-  have hiZero : hi = 0 ↔ hi.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
-  have loZero : lo = 0 ↔ lo.toNat = 0 := by rw [← UInt64.toNat_inj]; rfl
-  have value : litValue ⟨negated && !(hi == 0 && lo == 0), lo, hi⟩ =
-      if negated then -(magnitude hi lo : Int) else (magnitude hi lo : Int) := by
-    by_cases zero : hi = 0 ∧ lo = 0
-    · obtain ⟨rfl, rfl⟩ := zero
-      cases negated <;> simp [litValue, magnitude]
-    · have both : (hi == 0 && lo == 0) = false := by simpa using zero
-      cases negated <;> simp [litValue, magnitude, both]
-  have nonzero : (negated && !(hi == 0 && lo == 0)) = true → hi ≠ 0 ∨ lo ≠ 0 := by
-    intro h
-    by_cases zero : hi = 0 ∧ lo = 0
-    · obtain ⟨rfl, rfl⟩ := zero
-      simp at h
-    · exact Decidable.not_and_iff_or_not.mp zero
-  rw [Bool.eq_iff_iff, suffixed_literal_fits_iff_in_range,
-    fits_width_iff_in_range w _ nonzero, value]
+structure Row where
+  capture : ReapCapture
+  lo : UInt64
+  hi : UInt64
+  ordered : lo ≤ hi
+
+def site (x : Row) : CaptureSite := captureSite x.capture x.lo x.hi
+
+abbrev PlaceTest := UInt32 → UInt32 → Bool
+
+/-- If the owner is shared and both places are available, a real overlap
+must be visible to the syntactic test. Missing places take the conservative
+branch of `reap_conflict`. -/
+def Covers (missing : UInt32) (test : PlaceTest) (x y : Row) : Prop :=
+  x.capture.owner = y.capture.owner →
+  x.capture.place ≠ missing → y.capture.place ≠ missing →
+  ranges_overlap x.lo x.hi y.lo y.hi = true → test x.capture.place y.capture.place = true
+
+def conflict (missing : UInt32) (test : PlaceTest) (x y : Row) :=
+  reap_conflict x.capture y.capture missing (test x.capture.place y.capture.place)
+
+theorem safe_pair {missing : UInt32} {test : PlaceTest} {x y : Row}
+    (covers : Covers missing test x y) (ok : conflict missing test x y = false) :
+    capturesCompatible (site x) (site y) = true := by
+  apply unreported_captures_compatible _ _ missing _ _ _ _ x.ordered y.ordered
+  unfold Covers at covers
+  simp [conflict, reap_conflict, Id.run, pure] at ok ⊢
+  grind
+
+/-- The list starts with the last parameter, so the rest of the list
+and the frozen loans are exactly the prefix seen by that parameter. -/
+def check (missing : UInt32) (test : PlaceTest) (frozen : List Row) :
+    List (List Row) → Bool
+  | [] => true
+  | g :: gs =>
+    !g.isEmpty &&
+    (g.all fun x => x.capture.owner != missing &&
+      (gs.flatten ++ frozen).all fun y => !conflict missing test x y) &&
+    check missing test frozen gs
+
+inductive Select : List (List Row) → List Row → Prop where
+  | nil : Select [] []
+  | cons {x g gs rows} : x ∈ g → Select gs rows → Select (g :: gs) (x :: rows)
+
+private theorem selected {gs rows} (p : Select gs rows) : rows ⊆ gs.flatten := by
+  induction p with
+  | nil => exact List.Subset.refl _
+  | cons member _ ih =>
+    intro a ha
+    simp only [List.mem_cons] at ha
+    rw [List.flatten_cons]
+    rcases ha with rfl | tail
+    · exact List.mem_append_left _ member
+    · exact List.mem_append_right _ (ih tail)
+
+theorem selection_exists {missing : UInt32} {test : PlaceTest} {frozen : List Row}
+    {gs : List (List Row)} (ok : check missing test frozen gs = true) :
+    ∃ rows, Select gs rows := by
+  induction gs with
+  | nil => exact ⟨[], .nil⟩
+  | cons g gs ih =>
+    simp only [check, Bool.and_eq_true] at ok
+    obtain ⟨rows, p⟩ := ih ok.2
+    cases g with
+    | nil => simp at ok
+    | cons x xs => exact ⟨x :: rows, .cons (by simp) p⟩
+
+theorem alternative {missing : UInt32} (test : PlaceTest) (x : Row)
+    (known : x.capture.owner ≠ missing) (exclusive : x.capture.exclusive = true) :
+    check missing test [] [[x, x]] = true ∧ check missing test [] [[x], [x]] = false := by
+  simp [check, conflict, reap_conflict, Id.run, pure, exclusive, known]
+
+/-- These are the obligations on the inputs to the scan. Resolved
+owners must refer to registered storage, and the place test must see
+each relevant overlap between different groups. -/
+def Matches (owners : List Nat) (missing : UInt32) (test : PlaceTest)
+    (frozen : List Row) : List (List Row) → Prop
+  | [] => True
+  | g :: gs =>
+    (∀ x ∈ g, (x.capture.owner ≠ missing → x.capture.owner.toNat ∈ owners) ∧
+      ∀ y ∈ gs.flatten ++ frozen, Covers missing test x y) ∧
+    Matches owners missing test frozen gs
+
+theorem admitted {owners : List Nat} {missing : UInt32} {test : PlaceTest}
+    {frozen rows : List Row} {groups : List (List Row)}
+    (initial : admitSuspension owners (frozen.map site) = true)
+    (valid : Matches owners missing test frozen groups)
+    (ok : check missing test frozen groups = true) (chosen : Select groups rows) :
+    admitSuspension owners ((rows ++ frozen).map site) = true := by
+  induction chosen with
+  | nil => exact initial
+  | @cons x g gs rows member choice ih =>
+    simp only [check, Bool.and_eq_true] at ok
+    rw [Matches] at valid
+    have tail := ih valid.2 ok.2
+    have tested := List.all_eq_true.mp ok.1.2 x member
+    simp only [Bool.and_eq_true, bne_iff_ne] at tested
+    have known := (valid.1 x member).1 tested.1
+    simp only [admitSuspension, Bool.and_eq_true] at tail
+    simp only [admitSuspension, List.cons_append, List.map_cons, List.all_cons,
+      pairwiseCompatible, Bool.and_eq_true]
+    refine ⟨⟨?_, tail.1⟩, ?_, tail.2⟩
+    · simpa [ownerResolved, site, captureSite] using known
+    · apply List.all_eq_true.mpr
+      intro y hy
+      obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hy
+      have before : r ∈ gs.flatten ++ frozen := by
+        rcases List.mem_append.mp hr with a | b
+        · exact List.mem_append_left _ (selected choice a)
+        · exact List.mem_append_right _ b
+      exact safe_pair ((valid.1 x member).2 r before)
+        (by simpa using List.all_eq_true.mp tested.2 r before)
+
+/-- The scan accepts only nonempty groups. Every choice of one origin
+per parameter is safe together with all loans still frozen by outer cuts. -/
+theorem all_choices {owners : List Nat} {missing : UInt32} {test : PlaceTest}
+    {frozen : List Row} {groups : List (List Row)}
+    (initial : admitSuspension owners (frozen.map site) = true)
+    (valid : Matches owners missing test frozen groups)
+    (ok : check missing test frozen groups = true) :
+    (∃ rows, Select groups rows) ∧
+    ∀ rows, Select groups rows →
+      let sites := (rows ++ frozen).map site
+      (∀ c ∈ sites, c.ownerId ∈ owners) ∧
+      sites.Pairwise (fun x y => capturesCompatible x y = true) := by
+  refine ⟨selection_exists ok, ?_⟩
+  intro rows chosen
+  exact accepted_suspension_alias_free _ _ (admitted initial valid ok chosen)
+
+end Suspension
+
 
 /-! ## Stack frames in the RISC-V and AArch64 encoder (`bare.ves`) -/
 

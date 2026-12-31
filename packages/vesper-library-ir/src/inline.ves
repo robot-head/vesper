@@ -14,6 +14,15 @@
 // from it when an inlined instruction is read back.
 
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    copy_slots,
+    empty_slots,
+    push_slot,
+    set_slot,
+    slot_count,
+    slot_row,
+};
 use @vesper/check-data::types::{TyKind, Types, Vars, substitute, substitute_row, vars_new};
 use @vesper/check-data::util::{
     WorkVectors,
@@ -41,7 +50,6 @@ use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
 use self::facts::{FactNames, borrowed_match, fact_names, type_facts};
 
 const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
@@ -196,9 +204,9 @@ struct Enc {
     opq_at: ChunkSeq[u64],
     opq_len: ChunkSeq[u64],
     opq_keys: ChunkSeq[u64],
-    // the first instruction with the key (NONE64 before one), and the
+    // the first instruction with the key, once there is one, and the
     // key's literal (3 words) for a `lit` key
-    opq_inst: ChunkSeq[u64],
+    opq_inst: RowSlots,
     opq_lit: ChunkSeq[u64],
     key: ChunkSeq[u64],
     // Calls expression rows for handlers, in their original order.
@@ -227,7 +235,7 @@ fn enc_new(emit_wire: bool) -> Enc {
         opq_at: ChunkSeq::new[u64](),
         opq_len: ChunkSeq::new[u64](),
         opq_keys: ChunkSeq::new[u64](),
-        opq_inst: ChunkSeq::new[u64](),
+        opq_inst: empty_slots(0),
         opq_lit: ChunkSeq::new[u64](),
         key: ChunkSeq::new[u64](),
         handler_rows: ChunkSeq::new[u64](),
@@ -425,7 +433,7 @@ impl Enc {
         }
         self.opq_next.push(head);
         self.opq_map.set(hash, n32(i));
-        self.opq_inst.push(NONE64);
+        push_slot(inout self.opq_inst);
         for k in 0..LIT_WORDS {
             self.opq_lit.push(0);
         }
@@ -683,18 +691,19 @@ pub fn nested_graphs(
     has_state: bool,
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    let mut at = NONE64;
+    let mut found: Option[u64] = Option::None;
     for i in 0..rows.len() {
         let row = u64_at(in rows, i);
         let e = calls.expr(row);
         if e.s0 == s0 && e.s1 == s1 {
-            at = row;
+            found = Option::Some(row);
             break;
         }
     }
-    if at == NONE64 {
-        return r#out;
-    }
+    let at = match found {
+        Option::Some(at) => at,
+        Option::None => return r#out,
+    };
     let node = calls.expr(at);
     let mut child = inc(at);
     if node.kind == ExprKind::Closure {
@@ -738,8 +747,8 @@ fn instruction(
     e.put(flags);
     opaque_key(inout e.key, in p, inst);
     let o = e.opaque();
-    if u64_at(in e.opq_inst, o) == NONE64 {
-        set64(inout e.opq_inst, o, i);
+    if slot_row(in e.opq_inst, o).is_none() {
+        set_slot(inout e.opq_inst, o, i);
     }
     let op = inst.op;
     let a = inst.a;
@@ -1592,7 +1601,7 @@ fn read_instruction(
     let flags = rd.next(in words);
     let o = rd.next(in words);
     let tag = rd.next(in words);
-    let template = p.inst(u64_at(in e.opq_inst, o));
+    let template = p.inst(slot_row(in e.opq_inst, o).unwrap_or(0));
     let ta = template.a;
     let a = p.ops.len();
     let mut op = Op::Closure;
@@ -2081,7 +2090,7 @@ pub fn apply_tables(
 pub fn apply_tables_kept(in a: ApplyTables) -> ApplyTables {
     let mut e = enc_new(false);
     e.type_ids = dup_u32(in a.e.type_ids);
-    e.opq_inst = dup_u64(in a.e.opq_inst);
+    e.opq_inst = copy_slots(in a.e.opq_inst);
     e.opq_lit = dup_u64(in a.e.opq_lit);
     ApplyTables { e }
 }
@@ -2098,18 +2107,16 @@ pub struct Templates {
 }
 
 pub fn templates_of(in p: Program, in t: ApplyTables) -> Templates {
-    let n = t.e.opq_inst.len();
+    let n = slot_count(in t.e.opq_inst);
     let mut r#out = Templates {
         insts: ChunkSeq::with_capacity[InstRow](n),
         ops: ChunkSeq::new[u64](),
         tags: ChunkSeq::new[u8](),
     };
     for o in 0..n {
-        let i = u64_at(in t.e.opq_inst, o);
-        let x = if i == NONE64 {
-            no_template()
-        } else {
-            p.inst(i)
+        let x = match slot_row(in t.e.opq_inst, o) {
+            Option::Some(i) => p.inst(i),
+            Option::None => no_template(),
         };
         let a = r#out.ops.len();
         for k in x.a..add(x.a, x.n) {
@@ -2141,7 +2148,7 @@ pub fn templates_into(
     in tpl: Templates,
 ) {
     for o in 0..tpl.insts.len() {
-        if u64_at(in t.e.opq_inst, o) == NONE64 {
+        if slot_row(in t.e.opq_inst, o).is_none() {
             continue;
         }
         let x = match tpl.insts.try_get(o) {
@@ -2152,7 +2159,7 @@ pub fn templates_into(
         for k in x.a..add(x.a, x.n) {
             p.put(u64_at(in tpl.ops, k), u8_at(in tpl.tags, k));
         }
-        set64(inout t.e.opq_inst, o, p.insts.len());
+        set_slot(inout t.e.opq_inst, o, p.insts.len());
         p.insts.push(InstRow {
             dest: x.dest,
             ty: x.ty,

@@ -70,7 +70,6 @@ const BITS_PER_WORD: u64 = 64;
 const WORD_SHIFT: u64 = 6;
 const BIT_MASK: u64 = 63;
 const LINK_PAIR: u64 = 2;
-const NO_LEVEL: u64 = 0;
 
 fn tree_corrupt(why: Why) -> TreeError {
     corrupt(why)
@@ -94,12 +93,6 @@ fn count_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
     let off = p.map.find(id)?;
     let b = p.frames[off..off +% PAGE_SIZE];
     Result::Ok(count(in b))
-}
-
-fn kind_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
-    let off = p.map.find(id)?;
-    let b = p.frames[off..off +% PAGE_SIZE];
-    Result::Ok(kind(in b))
 }
 
 fn level_of[M: PageMap](in p: Pages[M], id: u64) -> Result[u64, TreeError] {
@@ -860,19 +853,21 @@ affine struct Node {
 }
 
 // Reads page `id` for a walk over `lo..=hi`; `expect` is the level the
-// parent promised plus one (`NO_LEVEL`: none).
+// parent promised, if a parent led here.
 fn load_node[M: PageMap](
     in p: Pages[M],
     id: u64,
     lo: Key,
     hi: Key,
-    expect: u64,
+    expect: Option[u64],
     ncols: u64,
 ) -> Result[Node, TreeError] {
     let off = p.map.find(id)?;
     let b = p.frames[off..off +% PAGE_SIZE];
-    if expect != NO_LEVEL && (expect -% 1) != level(in b) {
-        return Result::Err(tree_corrupt(Why::ChildLevel));
+    if let Option::Some(promised) = expect {
+        if promised != level(in b) {
+            return Result::Err(tree_corrupt(Why::ChildLevel));
+        }
     }
     let k = kind(in b);
     if k == KIND_INTERNAL {
@@ -911,7 +906,7 @@ pub fn visit[M: PageMap, V: Visitor](
     lo: Key,
     hi: Key,
 ) -> Result[bool, TreeError] {
-    let _ = visit_at(in p, inout v, ncols, root, lo, hi, NO_LEVEL, 0)?;
+    let _ = visit_at(in p, inout v, ncols, root, lo, hi, Option::None, 0)?;
     Result::Ok(true)
 }
 
@@ -922,7 +917,7 @@ fn visit_at[M: PageMap, V: Visitor](
     id: u64,
     lo: Key,
     hi: Key,
-    expect: u64,
+    expect: Option[u64],
     depth: u64,
 ) -> Result[bool, TreeError] {
     if tree_depth_exceeded(depth) {
@@ -930,7 +925,7 @@ fn visit_at[M: PageMap, V: Visitor](
     }
     let node = load_node(in p, id, lo, hi, expect, ncols)?;
     if !node.leaf {
-        let child_expect = ((node.level -% 1) & BYTE_MASK) +% 1;
+        let child_expect = Option::Some((node.level -% 1) & BYTE_MASK);
         for i in 0..node.children.len() {
             let c = node.children.try_get(i).unwrap_or(0);
             if !visit_at(in p, inout v, ncols, c, lo, hi, child_expect, depth +% 1)? {
@@ -968,6 +963,7 @@ pub fn tree_pages[M: PageMap](
     inout ids: ChunkSeq[u64],
 ) -> Result[bool, TreeError] {
     let mut stack = page_stack(root);
+    let mut seen = ChunkSeq::new[u64]();
     loop {
         let PageVisit { id, depth } = match stack.pop() {
             Option::Some(d) => d,
@@ -976,10 +972,17 @@ pub fn tree_pages[M: PageMap](
         if tree_depth_exceeded(depth) || pages_limit_exceeded(ids.len()) {
             return Result::Err(tree_corrupt(Why::TooDeep));
         }
-        ids.push(id);
         let off = p.map.find(id)?;
         let b = p.frames[off..off +% PAGE_SIZE];
-        if kind(in b) == KIND_INTERNAL {
+        let k = kind(in b);
+        if k != KIND_INTERNAL && k != KIND_LEAF {
+            return Result::Err(tree_corrupt(Why::UnexpectedKind));
+        }
+        if !mark_seen(inout seen, id) {
+            return Result::Err(tree_corrupt(Why::CycleOrDeep));
+        }
+        ids.push(id);
+        if k == KIND_INTERNAL {
             for i in 0..(count(in b) +% 1) {
                 stack.push(PageVisit { id: internal_child(in b, i), depth: depth +% 1 });
             }
@@ -1034,7 +1037,7 @@ pub fn tree_check[M: PageMap](
         links: ChunkSeq::new[u64](),
     };
     let min = Key { rowid: 0, inv_ts: 0 };
-    let _ = check_at(in p, inout st, in tags, root, min, false, min, 0)?;
+    let _ = check_at(in p, inout st, in tags, root, min, false, min, Option::None, 0)?;
     let nlinks = st.links.len() / LINK_PAIR;
     for i in 1..nlinks {
         let prev_next = word(st.links.as_slice(), ((i -% 1) *% LINK_PAIR) +% 1);
@@ -1063,6 +1066,7 @@ fn check_at[M: PageMap](
     lo: Key,
     has_hi: bool,
     hi: Key,
+    expect: Option[u64],
     depth: u64,
 ) -> Result[bool, TreeError] {
     if tree_depth_exceeded(depth) {
@@ -1070,11 +1074,23 @@ fn check_at[M: PageMap](
     }
     // The pager vouches for the page before it is marked, so the bitmap only
     // grows to ids that exist and a corrupt child pointer cannot size it.
-    let k = kind_of(in p, id)?;
+    let off = p.map.find(id)?;
+    let b = p.frames[off..off +% PAGE_SIZE];
+    let k = kind(in b);
+    let lvl = level(in b);
     if !mark_seen(inout st.seen, id) {
         return Result::Err(tree_corrupt(Why::CycleOrDeep));
     }
+    if let Option::Some(promised) = expect {
+        if promised != lvl {
+            return Result::Err(tree_corrupt(Why::ChildLevel));
+        }
+    }
     if k == KIND_INTERNAL {
+        if lvl == 0 {
+            return Result::Err(tree_corrupt(Why::ChildLevel));
+        }
+        let child_expect = Option::Some(lvl -% 1);
         st.internal = st.internal +% 1;
         let parts = parts_of(in p, id)?;
         for i in 0..parts.children.len() {
@@ -1096,7 +1112,17 @@ fn check_at[M: PageMap](
                     return Result::Err(tree_corrupt(Why::SeparatorRange));
                 }
             }
-            let _ = check_at(in p, inout st, in tags, c, clo, has_chi, chi, depth +% 1)?;
+            let _ = check_at(
+                in p,
+                inout st,
+                in tags,
+                c,
+                clo,
+                has_chi,
+                chi,
+                child_expect,
+                depth +% 1,
+            )?;
         }
         return Result::Ok(true);
     }
@@ -1134,4 +1160,96 @@ fn check_at[M: PageMap](
         return Result::Ok(true);
     }
     Result::Err(tree_corrupt(Why::UnexpectedKind))
+}
+
+test {
+    use self::leaf::COL_FIXED;
+    use self::mem::{MemMap, mem_pager};
+    use self::page_format::{CHILD_OFF, HDR_KIND};
+    use self::steps::TAG_U64;
+
+    fn set_left_child(inout b: Slice[u8], id: u64) {
+        let _ = b.try_write_u32_le(CHILD_OFF, wrapping_u32(id));
+    }
+
+    fn pages_refuse(in p: Pages[MemMap], root: u64, why: Why) -> bool {
+        let mut ids = ChunkSeq::new[u64]();
+        match tree_pages(in p, root, inout ids) {
+            Result::Err(e) =>
+                e.fault == Fault::TreeCorrupt
+                    && e.why == why
+                    && ids.len() == 2
+                    && ids.try_get(0) != ids.try_get(1),
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn test_tree_pages_refuses_corrupt_graph() -> bool {
+        let mut p = mem_pager(2);
+        let cfg = TreeCfg { fanout: 3, leaf_max: 2 };
+        let mut tags = ChunkSeq::new[u8]();
+        tags.push(wrapping_u8(TAG_U64));
+        let mut root = match new_leaf(inout p, in tags.as_slice(), cfg) {
+            Result::Ok(id) => id,
+            Result::Err(_) => return false,
+        };
+        for rowid in 1..4 {
+            let mut e = entries_new(1);
+            e.n = 1;
+            e.flat.push(rowid);
+            e.flat.push(0);
+            e.flat.push(0);
+            e.flat.push(COL_FIXED);
+            e.flat.push(rowid);
+            e.flat.push(0);
+            root = match insert(inout p, cfg, in tags.as_slice(), root, in e, 0) {
+                Result::Ok(next) => next,
+                Result::Err(_) => return false,
+            };
+        }
+        let start = root *% PAGE_SIZE;
+        let left = internal_child(in p.frames[start..start +% PAGE_SIZE], 0);
+        let right = internal_child(in p.frames[start..start +% PAGE_SIZE], 1);
+        let mut ids = ChunkSeq::new[u64]();
+        ids.push(0);
+        match tree_pages(in p, root, inout ids) {
+            Result::Ok(_) =>
+                if ids.len() != 4
+                    || ids.try_get(0) != Option::Some(0)
+                    || ids.try_get(1) != Option::Some(root)
+                    || ids.try_get(2) != Option::Some(right)
+                    || ids.try_get(3) != Option::Some(left)
+            {
+                return false;
+            },
+            Result::Err(_) => return false,
+        }
+        // A parent references its right leaf twice.
+        set_left_child(inout p.frames[start..start +% PAGE_SIZE], right);
+        if !pages_refuse(in p, root, Why::CycleOrDeep) {
+            return false;
+        }
+        // A parent references itself.
+        set_left_child(inout p.frames[start..start +% PAGE_SIZE], root);
+        if !pages_refuse(in p, root, Why::CycleOrDeep) {
+            return false;
+        }
+        set_left_child(inout p.frames[start..start +% PAGE_SIZE], left);
+        let kind_offset = left *% PAGE_SIZE +% HDR_KIND;
+        let old_kind = p.frames.try_get(kind_offset).unwrap_or(0);
+        p.frames.try_set(kind_offset, 0);
+        if !pages_refuse(in p, root, Why::UnexpectedKind) {
+            return false;
+        }
+        p.frames.try_set(kind_offset, old_kind);
+        let mut restored = ChunkSeq::new[u64]();
+        match tree_pages(in p, root, inout restored) {
+            Result::Ok(_) =>
+                restored.len() == 3
+                    && restored.try_get(0) == Option::Some(root)
+                    && restored.try_get(1) == Option::Some(right)
+                    && restored.try_get(2) == Option::Some(left),
+            Result::Err(_) => false,
+        }
+    }
 }

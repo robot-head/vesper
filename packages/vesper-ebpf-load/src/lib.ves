@@ -40,7 +40,6 @@ pub use self::runtime::{
     MapInfo,
     MappedRing,
     RUNTIME_FAULT_INVALID,
-    RUNTIME_FAULT_NONE,
     RUNTIME_FAULT_UNAVAILABLE,
     RingSnapshot,
     RuntimeFault,
@@ -148,8 +147,7 @@ const MOV64_IMM: u8 = 183;
 const EXIT: u8 = 149;
 const XDP_PASS: i32 = 2;
 
-// `LoadError`'s variants, and none.
-pub const FAULT_NONE: u64 = 0;
+// `LoadError`'s variants.
 pub const FAULT_UNAVAILABLE: u64 = 1;
 pub const FAULT_MAP_CREATE: u64 = 2;
 pub const FAULT_REJECTED: u64 = 3;
@@ -162,7 +160,7 @@ pub struct Outcome {
     pub error: ChunkSeq[u8],
 }
 
-// A `LoadError` (`kind` FAULT_NONE: none). `text` is the map's name for
+// A `LoadError`. `text` is the map's name for
 // FAULT_MAP_CREATE, the log for FAULT_REJECTED and the message for
 // FAULT_INVALID.
 pub struct Fault {
@@ -176,10 +174,6 @@ pub struct Fault {
 pub struct Loaded {
     pub prog_fd: i64,
     pub map_fds: ChunkSeq[i64],
-}
-
-fn no_fault() -> Fault {
-    Fault { kind: FAULT_NONE, errno: 0, text: ChunkSeq::new[u8]() }
 }
 
 fn invalid(in message: Slice[u8]) -> Fault {
@@ -228,7 +222,7 @@ fn name_byte(c: u8, dot: bool) -> bool {
 
 // `put_name`: an object name of at most 15 bytes of [A-Za-z0-9_.] at
 // `at`, else FAULT_INVALID `object name "..."`.
-fn put_name(inout a: ChunkSeq[u8], at: u64, in name: Slice[u8]) -> Fault {
+fn put_name(inout a: ChunkSeq[u8], at: u64, in name: Slice[u8]) -> Option[Fault] {
     let mut ok = name.len() <= OBJ_NAME_MAX;
     for i in 0..name.len() {
         if !name_byte(name.try_get(i).unwrap_or(0), true) {
@@ -238,12 +232,12 @@ fn put_name(inout a: ChunkSeq[u8], at: u64, in name: Slice[u8]) -> Fault {
     if !ok {
         let mut failure = invalid(in "object name ".as_bytes());
         put_debug_str(inout failure.text, in name);
-        return failure;
+        return Option::Some(failure);
     }
     for i in 0..name.len() {
         let _ok = a.try_set(at +% i, name.try_get(i).unwrap_or(0));
     }
-    no_fault()
+    Option::None
 }
 
 // ----------------------------------------------------------- the calls
@@ -317,8 +311,7 @@ pub fn create_map(in def: MapDef) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
     put_u32(inout a, MAP_VALUE_SIZE_AT, def.value_size);
     put_u32(inout a, MAP_MAX_ENTRIES_AT, def.max_entries);
     put_u32(inout a, MAP_FLAGS_AT, def.flags);
-    let named = put_name(inout a, MAP_NAME_AT, in def.name.as_slice());
-    if named.kind != FAULT_NONE {
+    if let Option::Some(named) = put_name(inout a, MAP_NAME_AT, in def.name.as_slice()) {
         return Result::Err(named);
     }
     let r = bpf(BPF_MAP_CREATE, sink a);
@@ -491,13 +484,13 @@ fn load_image_fd(in img: Image) -> Result[i64, Fault] eff [Ffi[EbpfSys]] {
 // The rest of `load_inner` once the instructions are relocated: load
 // without a log, then retry with the log on rejection, closing the
 // descriptor again if accepted.
-pub fn load_image(in img: Image) -> Fault eff [Ffi[EbpfSys]] {
+pub fn load_image(in img: Image) -> Option[Fault] eff [Ffi[EbpfSys]] {
     match load_image_fd(in img) {
         Result::Ok(fd) => {
             close_fd(fd);
-            no_fault()
+            Option::None
         },
-        Result::Err(fault) => fault,
+        Result::Err(fault) => Option::Some(fault),
     }
 }
 
@@ -508,7 +501,7 @@ fn image(
     in name: Slice[u8],
     in license: Slice[u8],
     ptype: ProgramType,
-    inout fault: Fault,
+    inout fault: Option[Fault],
 ) -> Image {
     let mut lic: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](license.len() +% 1);
     lic.extend(in license);
@@ -522,7 +515,7 @@ fn image(
         }
     }
     if insns.len() > U32_MAX {
-        fault = invalid(in "too long".as_bytes());
+        fault = Option::Some(invalid(in "too long".as_bytes()));
     }
     Image {
         insns: slots_to_bytes(in insns),
@@ -540,9 +533,9 @@ fn image(
 
 // `load_btf`: `BPF_BTF_LOAD` of the blob, with a log buffer for a
 // rejection; the descriptor goes in `fd`.
-pub fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
+pub fn load_btf(in blob: Slice[u8], inout fd: i64) -> Option[Fault] eff [Ffi[EbpfSys]] {
     if IS_LINUX == 0 {
-        return unavailable_linux_fault();
+        return Option::Some(unavailable_linux_fault());
     }
     let mut copy: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](blob.len());
     copy.extend(in blob);
@@ -561,11 +554,11 @@ pub fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
     let log = pinned_log.into_seq();
     if r >= 0 {
         fd = r;
-        return no_fault();
+        return Option::None;
     }
     let errno = 0 -% r;
     if unavailable(errno) {
-        return Fault { kind: FAULT_UNAVAILABLE, errno, text: ChunkSeq::new[u8]() };
+        return Option::Some(Fault { kind: FAULT_UNAVAILABLE, errno, text: ChunkSeq::new[u8]() });
     }
     let mut end = log.len();
     for i in 0..log.len() {
@@ -576,14 +569,14 @@ pub fn load_btf(in blob: Slice[u8], inout fd: i64) -> Fault eff [Ffi[EbpfSys]] {
     }
     let mut text: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](end);
     text.extend(in log[0..end]);
-    Fault { kind: FAULT_REJECTED, errno, text }
+    Option::Some(Fault { kind: FAULT_REJECTED, errno, text })
 }
 
 // `kernel::probe`: whether the host lets this process use `bpf()` for XDP
 // programs.
-pub fn probe() -> Fault eff [Ffi[EbpfSys]] {
+pub fn probe() -> Option[Fault] eff [Ffi[EbpfSys]] {
     if IS_LINUX == 0 {
-        return unavailable_linux_fault();
+        return Option::Some(unavailable_linux_fault());
     }
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout name, PROBE_NAME);
@@ -597,12 +590,12 @@ pub fn probe() -> Fault eff [Ffi[EbpfSys]] {
     };
     match create_map(in def) {
         Result::Ok(fd) => close_fd(fd),
-        Result::Err(fault) => return fault,
+        Result::Err(fault) => return Option::Some(fault),
     }
     let mut insns: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
     insns.push(RawInsn { code: MOV64_IMM, dst: 0, src: 0, off: 0, imm: XDP_PASS });
     insns.push(RawInsn { code: EXIT, dst: 0, src: 0, off: 0, imm: 0 });
-    let mut fault = no_fault();
+    let mut fault: Option[Fault] = Option::None;
     let img = image(
         in insns.as_slice(),
         in PROBE_NAME.as_bytes(),
@@ -618,7 +611,7 @@ pub fn relocate(
     in prog: Prog,
     in prepared: ChunkSeq[RawInsn],
     in fds: Slice[i64],
-    inout fault: Fault,
+    inout fault: Option[Fault],
 ) -> ChunkSeq[RawInsn] {
     let mut insns: ChunkSeq[RawInsn] = ChunkSeq::with_capacity[RawInsn](prepared.len());
     insns.extend(in prepared.as_slice());
@@ -628,7 +621,7 @@ pub fn relocate(
         if map >= fds.len() {
             let mut failure = invalid(in "relocation to missing map ".as_bytes());
             put_u64(inout failure.text, map);
-            fault = failure;
+            fault = Option::Some(failure);
             return insns;
         }
         let fd = fds.try_get(map).unwrap_or(0);
@@ -637,7 +630,7 @@ pub fn relocate(
             Option::None => {
                 let mut failure = invalid(in "relocation at missing slot ".as_bytes());
                 put_u64(inout failure.text, at);
-                fault = failure;
+                fault = Option::Some(failure);
                 return insns;
             },
         };
@@ -645,7 +638,7 @@ pub fn relocate(
             let mut failure = invalid(in "slot ".as_bytes());
             put_u64(inout failure.text, at);
             put(inout failure.text, " is not a map load");
-            fault = failure;
+            fault = Option::Some(failure);
             return insns;
         }
         let fixed = RawInsn {
@@ -678,16 +671,16 @@ fn create_maps(in prog: Prog) -> Result[ChunkSeq[i64], Fault] eff [Ffi[EbpfSys]]
 }
 
 // Validate that the caller supplied one existing descriptor per program map.
-fn check_map_fd_count(supplied: u64, expected: u64) -> Fault {
+fn check_map_fd_count(supplied: u64, expected: u64) -> Option[Fault] {
     if supplied != expected {
         let mut failure = invalid(in "".as_bytes());
         put_u64(inout failure.text, supplied);
         put(inout failure.text, " map descriptors for ");
         put_u64(inout failure.text, expected);
         put(inout failure.text, " maps");
-        return failure;
+        return Option::Some(failure);
     }
-    no_fault()
+    Option::None
 }
 
 // Validate external metadata record alignment and require a matching BTF
@@ -697,23 +690,23 @@ fn check_ext_record_sizes(
     in func_info: Slice[u8],
     in line_info: Slice[u8],
     in core_relos: Slice[u8],
-) -> Fault {
+) -> Option[Fault] {
     if func_info.len() % FUNC_INFO_REC_SIZE != 0 {
-        return invalid(in "func_info length is not a multiple of 8".as_bytes());
+        return Option::Some(invalid(in "func_info length is not a multiple of 8".as_bytes()));
     }
     if line_info.len() % LINE_INFO_REC_SIZE != 0 {
-        return invalid(in "line_info length is not a multiple of 16".as_bytes());
+        return Option::Some(invalid(in "line_info length is not a multiple of 16".as_bytes()));
     }
     if core_relos.len() % CORE_RELO_REC_SIZE != 0 {
-        return invalid(in "core_relos length is not a multiple of 16".as_bytes());
+        return Option::Some(invalid(in "core_relos length is not a multiple of 16".as_bytes()));
     }
     if !func_info.is_empty() && btf_blob.is_empty() {
-        return invalid(in "func_info requires a matching btf_blob".as_bytes());
+        return Option::Some(invalid(in "func_info requires a matching btf_blob".as_bytes()));
     }
     if !core_relos.is_empty() && btf_blob.is_empty() {
-        return invalid(in "core_relos requires a matching btf_blob".as_bytes());
+        return Option::Some(invalid(in "core_relos requires a matching btf_blob".as_bytes()));
     }
-    no_fault()
+    Option::None
 }
 
 fn unavailable_linux_fault() -> Fault {
@@ -746,28 +739,28 @@ fn load_prog_raw(
         owned_maps = created;
         copied
     };
-    let mut fault = no_fault();
+    let mut fault: Option[Fault] = Option::None;
     let insns = relocate(in prog, in prepared, in reloc_fds.as_slice(), inout fault);
-    if fault.kind != FAULT_NONE {
+    if let Option::Some(found) = fault {
         close_all(in owned_maps.as_slice());
-        return Result::Err(fault);
+        return Result::Err(found);
     }
+    let mut unbuilt: Option[Fault] = Option::None;
     let mut img = image(
         in insns.as_slice(),
         in prog.name.as_slice(),
         in prog.license.as_slice(),
         prog.ptype,
-        inout fault,
+        inout unbuilt,
     );
-    if fault.kind != FAULT_NONE {
+    if let Option::Some(found) = unbuilt {
         close_all(in owned_maps.as_slice());
-        return Result::Err(fault);
+        return Result::Err(found);
     }
     if has_callbacks(in prog) || kernel_ext {
         if kernel_ext && !ext_btf.is_empty() {
             let mut btf_fd: i64 = 0;
-            let sent = load_btf(in ext_btf, inout btf_fd);
-            if sent.kind != FAULT_NONE {
+            if let Option::Some(sent) = load_btf(in ext_btf, inout btf_fd) {
                 close_all(in owned_maps.as_slice());
                 return Result::Err(sent);
             }
@@ -795,8 +788,7 @@ fn load_prog_raw(
                 return Result::Err(invalid(in built.error.as_slice()));
             }
             let mut btf_fd: i64 = 0;
-            let sent = load_btf(in built.btf.as_slice(), inout btf_fd);
-            if sent.kind != FAULT_NONE {
+            if let Option::Some(sent) = load_btf(in built.btf.as_slice(), inout btf_fd) {
                 close_all(in owned_maps.as_slice());
                 return Result::Err(sent);
             }
@@ -825,7 +817,7 @@ fn load_prog_raw(
     }
 }
 
-fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[EbpfSys]] {
+fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Option[Fault] eff [Ffi[EbpfSys]] {
     let empty_fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
     let empty_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match load_prog_raw(
@@ -841,9 +833,9 @@ fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[Eb
     ) {
         Result::Ok(loaded) => {
             close(sink loaded);
-            no_fault()
+            Option::None
         },
-        Result::Err(fault) => fault,
+        Result::Err(fault) => Option::Some(fault),
     }
 }
 
@@ -873,8 +865,7 @@ pub fn load_raw(in prog: Prog) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[S
     if IS_LINUX == 0 {
         return Result::Err(unavailable_linux_fault());
     }
-    let probed = probe();
-    if probed.kind != FAULT_NONE {
+    if let Option::Some(probed) = probe() {
         return Result::Err(probed);
     }
     let prepared = prepare(in prog);
@@ -905,12 +896,13 @@ pub fn load_using(in prog: Prog, in existing_map_fds: Slice[i64]) -> Result[Load
     if IS_LINUX == 0 {
         return Result::Err(unavailable_linux_fault());
     }
-    let probed = probe();
-    if probed.kind != FAULT_NONE {
+    if let Option::Some(probed) = probe() {
         return Result::Err(probed);
     }
-    let count_fault = check_map_fd_count(existing_map_fds.len(), prog.map_count());
-    if count_fault.kind != FAULT_NONE {
+    if let Option::Some(count_fault) = check_map_fd_count(
+        existing_map_fds.len(),
+        prog.map_count(),
+    ) {
         return Result::Err(count_fault);
     }
     let prepared = prepare(in prog);
@@ -949,12 +941,11 @@ pub fn load_with_ext(
     if IS_LINUX == 0 {
         return Result::Err(unavailable_linux_fault());
     }
-    let ext_fault = check_ext_record_sizes(in btf_blob, in func_info, in line_info, in core_relos);
-    if ext_fault.kind != FAULT_NONE {
+    let checked = check_ext_record_sizes(in btf_blob, in func_info, in line_info, in core_relos);
+    if let Option::Some(ext_fault) = checked {
         return Result::Err(ext_fault);
     }
-    let probed = probe();
-    if probed.kind != FAULT_NONE {
+    if let Option::Some(probed) = probe() {
         return Result::Err(probed);
     }
     let prepared = prepare_kfuncs(in prog);
@@ -999,20 +990,40 @@ pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys], Ffi[StdFs]] {
         );
         return r#out;
     }
-    let mut fault = probe();
-    if fault.kind == FAULT_NONE {
-        let prepared = prepare(in prog);
-        fault = if prepared.status == PREPARE_INVALID {
-            invalid(in prepared.message.as_slice())
-        } else {
-            let mut refused = load_prog(in prog, in prepared.insns);
-            explain(inout refused, in prepared.notes.as_slice());
-            refused
-        };
+    let fault = match probe() {
+        Option::Some(found) => Option::Some(found),
+        Option::None => {
+            let prepared = prepare(in prog);
+            if prepared.status == PREPARE_INVALID {
+                Option::Some(invalid(in prepared.message.as_slice()))
+            } else {
+                match load_prog(in prog, in prepared.insns) {
+                    Option::Some(found) => {
+                        let mut refused = found;
+                        explain(inout refused, in prepared.notes.as_slice());
+                        Option::Some(refused)
+                    },
+                    Option::None => Option::None,
+                }
+            }
+        },
+    };
+    match fault {
+        Option::None => {
+            put(
+                inout r#out.print,
+                "kernel: loaded and accepted by the running kernel's verifier\n",
+            );
+        },
+        Option::Some(found) => {
+            report(inout r#out, in found);
+        },
     }
-    if fault.kind == FAULT_NONE {
-        put(inout r#out.print, "kernel: loaded and accepted by the running kernel's verifier\n");
-    } else if fault.kind == FAULT_UNAVAILABLE {
+    r#out
+}
+
+fn report(inout r#out: Outcome, in fault: Fault) {
+    if fault.kind == FAULT_UNAVAILABLE {
         put(inout r#out.print, "kernel: unavailable (bpf() refused with errno ");
         put_i64(inout r#out.print, fault.errno);
         put(inout r#out.print, "); only the pre-flight verifier ran\n");
@@ -1030,7 +1041,6 @@ pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys], Ffi[StdFs]] {
         put(inout r#out.error, "kernel: invalid program: ");
         put_bytes(inout r#out.error, in fault.text.as_slice());
     }
-    r#out
 }
 
 fn read_u32_le(in buf: Slice[u8], at: u64) -> u64 {
@@ -1136,10 +1146,28 @@ fn test_fill_prog_load_attr_without_ext_leaves_zero() -> bool {
         && read_u32_le(in s, PROG_CORE_RELO_REC_SIZE_AT) == 0
 }
 
+fn faultless(in fault: Option[Fault]) -> bool {
+    match fault {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+fn invalid_fault(in fault: Option[Fault]) -> bool {
+    match fault {
+        Option::Some(found) => found.kind == FAULT_INVALID,
+        Option::None => false,
+    }
+}
+
 fn test_check_map_fd_count_validation() -> bool {
     let ok = check_map_fd_count(2, 2);
     let bad = check_map_fd_count(1, 3);
-    ok.kind == FAULT_NONE && bad.kind == FAULT_INVALID && !bad.text.is_empty()
+    let refused = match bad {
+        Option::Some(fault) => fault.kind == FAULT_INVALID && !fault.text.is_empty(),
+        Option::None => false,
+    };
+    faultless(in ok) && refused
 }
 
 fn test_check_ext_record_sizes_validation() -> bool {
@@ -1155,20 +1183,20 @@ fn test_check_ext_record_sizes_validation() -> bool {
     let bad_core = check_ext_record_sizes(in btf, in empty, in empty, in bad);
     let missing_btf_core = check_ext_record_sizes(in empty, in empty, in empty, in aligned);
     let missing_btf_func = check_ext_record_sizes(in empty, in aligned_func, in empty, in empty);
-    ok_empty.kind == FAULT_NONE
-        && ok_aligned.kind == FAULT_NONE
-        && bad_func.kind == FAULT_INVALID
-        && bad_line.kind == FAULT_INVALID
-        && bad_core.kind == FAULT_INVALID
-        && missing_btf_core.kind == FAULT_INVALID
-        && missing_btf_func.kind == FAULT_INVALID
+    faultless(in ok_empty)
+        && faultless(in ok_aligned)
+        && invalid_fault(in bad_func)
+        && invalid_fault(in bad_line)
+        && invalid_fault(in bad_core)
+        && invalid_fault(in missing_btf_core)
+        && invalid_fault(in missing_btf_func)
 }
 
 fn test_image_name_filter_and_license_nul() -> bool {
     let mut insns: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
     insns.push(RawInsn { code: MOV64_IMM, dst: 0, src: 0, off: 0, imm: XDP_PASS });
     insns.push(RawInsn { code: EXIT, dst: 0, src: 0, off: 0, imm: 0 });
-    let mut fault = no_fault();
+    let mut fault: Option[Fault] = Option::None;
     let img = image(
         in insns.as_slice(),
         in "my-prog_0123456789abcdef".as_bytes(),
@@ -1176,7 +1204,7 @@ fn test_image_name_filter_and_license_nul() -> bool {
         ProgramType::Xdp,
         inout fault,
     );
-    fault.kind == FAULT_NONE
+    faultless(in fault)
         && img.count == 2
         && img.name.len() == OBJ_NAME_MAX
         && img.license.len() == PROBE_LICENSE.as_bytes().len() +% 1

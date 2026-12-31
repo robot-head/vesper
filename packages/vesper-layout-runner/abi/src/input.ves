@@ -1,0 +1,91 @@
+// The two arms must see the very same file, including non-UTF-8 bytes.
+// The private compiler request carries a canonical byte literal on its
+// own line, outside the user's source. Validate the frame again before
+// inserting anything into generated Vesper.
+pub const INPUT_FRAME: Str = "--bench-input";
+pub const MAX_INPUT_BYTES: u64 = 131072;
+const BYTE_PREFIX: Str = "b\"";
+const ESCAPE: Str = "\\x";
+const QUOTE: u8 = 34;
+const NEWLINE: u8 = 10;
+const HEX: Str = "0123456789abcdef";
+const HEX_BASE: u8 = 16;
+const ESCAPED_WIDTH: u64 = 4;
+const MIN_FRAME: u64 = 8;
+
+pub fn frame_input(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    if bytes.is_empty() || bytes.len() > MAX_INPUT_BYTES {
+        return frame;
+    }
+    frame.extend(in BYTE_PREFIX.as_bytes());
+    let digits = HEX.as_bytes();
+    for b in bytes {
+        frame.extend(in ESCAPE.as_bytes());
+        frame.push(digits.try_get(widen_u64(b / HEX_BASE)).unwrap_or(0));
+        frame.push(digits.try_get(widen_u64(b % HEX_BASE)).unwrap_or(0));
+    }
+    frame.push(QUOTE);
+    frame.push(NEWLINE);
+    frame
+}
+
+fn is_hex(c: u8) -> bool {
+    for b in HEX.as_bytes() {
+        if b == c {
+            return true;
+        }
+    }
+    false
+}
+
+// Offset of the first source byte. Everything before the newline is
+// exactly one literal. No source token can escape its quotes.
+pub fn input_start(in payload: Slice[u8]) -> Option[u64] {
+    if payload.len() < MIN_FRAME
+        || payload.try_get(0) != BYTE_PREFIX.as_bytes().try_get(0)
+        || payload.try_get(1) != Option::Some(QUOTE)
+    {
+        return Option::None;
+    }
+    let mut pos = BYTE_PREFIX.len();
+    for i in 0..MAX_INPUT_BYTES {
+        if payload.try_get(pos) != ESCAPE.as_bytes().try_get(0)
+            || payload.try_get(pos +% 1) != ESCAPE.as_bytes().try_get(1)
+        {
+            return Option::None;
+        }
+        if !is_hex(payload.try_get(pos +% 2)?) || !is_hex(payload.try_get(pos +% 3)?) {
+            return Option::None;
+        }
+        pos = pos +% ESCAPED_WIDTH;
+        if payload.try_get(pos) == Option::Some(QUOTE) {
+            if payload.try_get(pos +% 1) != Option::Some(NEWLINE) {
+                return Option::None;
+            }
+            return Option::Some(pos +% 2);
+        }
+    }
+    Option::None
+}
+
+test {
+    @test
+    fn binary_input_is_exactly_one_literal() -> bool {
+        let mut data = ChunkSeq::new[u8]();
+        for i in 0..256 {
+            data.push(wrapping_u8(i));
+        }
+        let mut frame = frame_input(in data.as_slice());
+        let n = frame.len();
+        frame.extend(in "fn main() {}".as_bytes());
+        if n != 1028 || input_start(in frame.as_slice()) != Option::Some(n) {
+            return false;
+        }
+        let _ = frame.try_set(5, QUOTE);
+        input_start(in frame.as_slice()).is_none()
+            && input_start(in "b\"\\x01\"; evil()\n".as_bytes()).is_none()
+            && input_start(in "b\"\\xg0\"\n".as_bytes()).is_none()
+            && input_start(in "b\"\"\n".as_bytes()).is_none()
+    }
+}

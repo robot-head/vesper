@@ -40,7 +40,6 @@ use @vesper/front::lex::{
 
 const DECIMAL_RADIX: u64 = 10;
 const DIGIT_ZERO: u8 = 48;
-const NONE: u64 = 18446744073709551615;
 
 // Part kinds and the row width (kind, then up to seven words).
 const P_TEXT: u64 = 0;
@@ -205,14 +204,14 @@ pub fn text_is(in caps: Caps, at: u64, in expected: Slice[u8]) -> bool {
     true
 }
 
-// `captures.get(name)` for the template's `b[s..e]`: the capture, or NONE.
-fn find_cap(in caps: Caps, in bytes: ChunkSeq[u8], start: u64, end: u64) -> u64 {
+// `captures.get(name)` for the template's `b[s..e]`: the capture.
+fn find_cap(in caps: Caps, in bytes: ChunkSeq[u8], start: u64, end: u64) -> Option[u64] {
     for cap in 0..cap_count(in caps) {
         if text_eq(in caps, cap_at(in caps, cap, 0), in bytes, start, end) {
-            return cap;
+            return Option::Some(cap);
         }
     }
-    NONE
+    Option::None
 }
 
 // `v.indices.as_slice().cmp(&ix[..n])` for the value at word offset `at`:
@@ -240,11 +239,11 @@ fn indices_cmp(in caps: Caps, at: u64, in indices: ChunkSeq[u64], n: u64) -> u64
 }
 
 // `cap.values.binary_search_by(|v| v.indices.cmp(&ix[..n]))` in std's
-// order of probes: the value's index, or NONE.
-fn value_search(in caps: Caps, cap: u64, in indices: ChunkSeq[u64], n: u64) -> u64 {
+// order of probes: the value's index.
+fn value_search(in caps: Caps, cap: u64, in indices: ChunkSeq[u64], n: u64) -> Option[u64] {
     let mut size = cap_at(in caps, cap, 4);
     if size == 0 {
-        return NONE;
+        return Option::None;
     }
     let mut base: u64 = 0;
     loop {
@@ -259,21 +258,21 @@ fn value_search(in caps: Caps, cap: u64, in indices: ChunkSeq[u64], n: u64) -> u
         size = sub(size, half);
     }
     if indices_cmp(in caps, add(value_at(in caps, cap, base), 3), in indices, n) == 1 {
-        base
+        Option::Some(base)
     } else {
-        NONE
+        Option::None
     }
 }
 
-// `cap.extents.get(&ix[..n])`: the extent's word offset, or NONE.
-fn extent_find(in caps: Caps, cap: u64, in indices: ChunkSeq[u64], n: u64) -> u64 {
+// `cap.extents.get(&ix[..n])`: the extent's word offset.
+fn extent_find(in caps: Caps, cap: u64, in indices: ChunkSeq[u64], n: u64) -> Option[u64] {
     for extent in 0..cap_at(in caps, cap, 6) {
         let at = extent_at(in caps, cap, extent);
         if indices_cmp(in caps, at, in indices, n) == 1 {
-            return at;
+            return Option::Some(at);
         }
     }
-    NONE
+    Option::None
 }
 
 // The template's tokens, trivia and Eof included: rows of kind, start,
@@ -619,6 +618,8 @@ pub struct Sk {
 }
 
 const HOLE_WORDS: u64 = 4;
+// The step budget of one expansion, for each byte of its byte limit.
+const STEPS_PER_LIMIT_BYTE: u64 = 4;
 const HOLE_VALUE_INDEX: u64 = 1;
 pub const HOLE_OPERAND_START: u64 = 2;
 pub const HOLE_OPERAND_END: u64 = 3;
@@ -700,8 +701,8 @@ fn operand_span(in text: ChunkSeq[u8], inout work.{bytes, words}: WorkVectors) -
     let n = kinds.len();
     // Open parentheses (index, tuple) and each one's closing index.
     let mut open = take_vector[u64](inout work.words);
-    let mut last = ChunkSeq::new[u64]();
-    last.resize(n, NONE);
+    let mut last = ChunkSeq::new[Option[u64]]();
+    last.resize(n, Option::None);
     for i in 0..n {
         let kind = b8(in kinds, i);
         if kind == k_l_paren() {
@@ -716,14 +717,14 @@ fn operand_span(in text: ChunkSeq[u8], inout work.{bytes, words}: WorkVectors) -
             let tuple = w64(in open, sub(open.len(), 1));
             open.truncate(sub(open.len(), 2));
             if tuple == 0 {
-                last.try_set(open_index, i);
+                last.try_set(open_index, Option::Some(i));
             }
         }
     }
     let mut lo: u64 = 0;
     let mut hi = n;
     loop {
-        if !(hi > add(lo, 2) && w64(in last, lo) == sub(hi, 1)) {
+        if !(hi > add(lo, 2) && last.try_get(lo) == Option::Some(Option::Some(sub(hi, 1)))) {
             break;
         }
         lo = inc(lo);
@@ -793,20 +794,22 @@ fn emit(
             let name_start = part_at(in parsed, part, 1);
             let name_end = part_at(in parsed, part, 2);
             let sequence = part_at(in parsed, part, 3) == 1;
-            let cap = find_cap(in caps, in template, name_start, name_end);
-            if cap == NONE {
-                let mut message = take_vector[u8](inout skeleton.scratch.bytes);
-                hole_message(
-                    inout message,
-                    in "undefined template hole ".as_bytes(),
-                    in template,
-                    name_start,
-                    name_end,
-                );
-                sk_fail(inout skeleton, in message.as_slice());
-                return_vector[u8](inout skeleton.scratch.bytes, sink message);
-                return;
-            }
+            let cap = match find_cap(in caps, in template, name_start, name_end) {
+                Option::Some(cap) => cap,
+                Option::None => {
+                    let mut message = take_vector[u8](inout skeleton.scratch.bytes);
+                    hole_message(
+                        inout message,
+                        in "undefined template hole ".as_bytes(),
+                        in template,
+                        name_start,
+                        name_end,
+                    );
+                    sk_fail(inout skeleton, in message.as_slice());
+                    return_vector[u8](inout skeleton.scratch.bytes, sink message);
+                    return;
+                },
+            };
             let seq_sort = sort_in(in caps, cap, in "stmts".as_bytes())
                 || sort_in(in caps, cap, in "args".as_bytes())
                 || sort_in(in caps, cap, in "pats".as_bytes())
@@ -832,13 +835,13 @@ fn emit(
                 return;
             }
             let mut depth = indices.len();
-            let mut value_index = NONE;
+            let mut found: Option[u64] = Option::None;
             loop {
-                value_index = value_search(in caps, cap, in indices, depth);
-                if value_index != NONE {
+                found = value_search(in caps, cap, in indices, depth);
+                if found != Option::None {
                     break;
                 }
-                if extent_find(in caps, cap, in indices, depth) != NONE || depth == 0 {
+                if extent_find(in caps, cap, in indices, depth) != Option::None || depth == 0 {
                     let mut message = take_vector[u8](inout skeleton.scratch.bytes);
                     hole_message(
                         inout message,
@@ -853,17 +856,19 @@ fn emit(
                 }
                 depth = sub(depth, 1);
             }
-            let mut id = NONE;
+            // The loop above ends only once a value is found.
+            let value_index = found.unwrap_or(0);
+            let mut matched: Option[u64] = Option::None;
             for hole in 0..hole_count(in skeleton) {
                 if hole_cap(in skeleton, hole) == cap
                     && hole_value(in skeleton, hole) == value_index
                 {
-                    id = hole;
+                    matched = Option::Some(hole);
                     break;
                 }
             }
-            if id == NONE {
-                id = hole_count(in skeleton);
+            let id = matched.unwrap_or(hole_count(in skeleton));
+            if matched == Option::None {
                 let text = value_text(
                     in caps,
                     value_at(in caps, cap, value_index),
@@ -889,31 +894,37 @@ fn emit(
             skeleton.slots.push(start);
             skeleton.slots.push(skeleton.src.len());
         } else {
-            let mut count = NONE;
+            let mut count: Option[u64] = Option::None;
             let first = part_at(in parsed, part, 6);
             for name in 0..part_at(in parsed, part, 7) {
                 let name_start = w64(in parsed.name_sets, add(first, name << 1));
                 let name_end = w64(in parsed.name_sets, inc(add(first, name << 1)));
-                let cap = find_cap(in caps, in template, name_start, name_end);
-                if cap == NONE {
-                    let mut message = take_vector[u8](inout skeleton.scratch.bytes);
-                    hole_message(
-                        inout message,
-                        in "undefined template hole ".as_bytes(),
-                        in template,
-                        name_start,
-                        name_end,
-                    );
-                    sk_fail(inout skeleton, in message.as_slice());
-                    return_vector[u8](inout skeleton.scratch.bytes, sink message);
-                    return;
-                }
-                let extent = extent_find(in caps, cap, in indices, indices.len());
-                if extent != NONE {
+                let cap = match find_cap(in caps, in template, name_start, name_end) {
+                    Option::Some(cap) => cap,
+                    Option::None => {
+                        let mut message = take_vector[u8](inout skeleton.scratch.bytes);
+                        hole_message(
+                            inout message,
+                            in "undefined template hole ".as_bytes(),
+                            in template,
+                            name_start,
+                            name_end,
+                        );
+                        sk_fail(inout skeleton, in message.as_slice());
+                        return_vector[u8](inout skeleton.scratch.bytes, sink message);
+                        return;
+                    },
+                };
+                if let Option::Some(extent) = extent_find(
+                    in caps,
+                    cap,
+                    in indices,
+                    indices.len(),
+                ) {
                     let got = w64(in caps.words, add(inc(extent), w64(in caps.words, extent)));
                     let prev = count;
-                    count = got;
-                    if prev != NONE && prev != got {
+                    count = Option::Some(got);
+                    if prev != Option::None && prev != count {
                         sk_fail(
                             inout skeleton,
                             in "incompatible sugar repetition lengths".as_bytes(),
@@ -922,13 +933,16 @@ fn emit(
                     }
                 }
             }
-            if count == NONE {
-                sk_fail(
-                    inout skeleton,
-                    in "template repetition has no captured sequence at this depth".as_bytes(),
-                );
-                return;
-            }
+            let count = match count {
+                Option::Some(count) => count,
+                Option::None => {
+                    sk_fail(
+                        inout skeleton,
+                        in "template repetition has no captured sequence at this depth".as_bytes(),
+                    );
+                    return;
+                },
+            };
             if part_at(in parsed, part, 5) == 1 && count == 0 {
                 sk_fail(
                     inout skeleton,
@@ -993,11 +1007,7 @@ pub fn skeleton_run(
     in mark: ChunkSeq[u8],
     max_bytes: u64,
 ) -> Sk {
-    let steps = if max_bytes > 4611686018427387903 {
-        NONE
-    } else {
-        max_bytes << 2
-    };
+    let steps = max_bytes *| STEPS_PER_LIMIT_BYTE;
     let mut skeleton = Sk {
         scratch: work_vectors(),
         src: ChunkSeq::new[u8](),

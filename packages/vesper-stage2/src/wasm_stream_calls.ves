@@ -67,15 +67,27 @@ fn temp(
     typed_expr(inout a, inout c, node(X_NAME, w(symbol), 0, 0, 0), ty)
 }
 
+// The stream type a formal is stored as, and the case that holds an argument.
+copy struct Packing {
+    storage: u32,
+    variant: u32,
+}
+
+fn packing(in layouts: StreamLayouts, in c: Ctx, formal: u32, actual: u32) -> Option[Packing] {
+    let storage = stream_storage(in layouts, in c, formal)?;
+    let variant = stream_variant(in layouts, storage, actual)?;
+    Option::Some(Packing { storage, variant })
+}
+
 // Lowering permits an inout index only for a constant element of a tuple.
 // Use its numbered field for both reads and writes, as mutable arguments do.
-fn stream_place(inout a: Ast, inout c: Ctx, id: u64) -> u64 {
+fn stream_place(inout a: Ast, inout c: Ctx, id: u64) -> Option[u64] {
     let expr = a.ex(id);
     if expr.kind == X_NAME {
-        return id;
+        return Option::Some(id);
     }
     if expr.kind != X_FIELD && expr.kind != X_INDEX {
-        return NONE64;
+        return Option::None;
     }
     let mut field = expr.b;
     if expr.kind == X_INDEX {
@@ -89,21 +101,18 @@ fn stream_place(inout a: Ast, inout c: Ctx, id: u64) -> u64 {
             || index.c != 0
             || index.b >= c.types.arity(ty)
         {
-            return NONE64;
+            return Option::None;
         }
         let mut digits = ChunkSeq::new[u8]();
         push_decimal(inout digits, index.b);
         field = w(c.names.intern(in digits.as_slice()));
     }
-    let base = stream_place(inout a, inout c, expr.a);
-    if base == NONE64 {
-        return NONE64;
-    }
+    let base = stream_place(inout a, inout c, expr.a)?;
     if expr.kind == X_FIELD && base == expr.a {
-        return id;
+        return Option::Some(id);
     }
     let ty = c.world.expr_type(expr.s0, expr.s1);
-    typed_expr(inout a, inout c, node(X_FIELD, base, field, 0, 0), ty)
+    Option::Some(typed_expr(inout a, inout c, node(X_FIELD, base, field, 0, 0), ty))
 }
 
 fn write_back(
@@ -155,9 +164,8 @@ fn lower_arguments(
         let at = add(call.b, i *% CALL_ARG_WORDS);
         let value = a.ex(a.x(add(at, CALL_ARG_VALUE_OFFSET)));
         let formal = a.param(add(f.param_start, i));
-        let storage = stream_storage(in layouts, in c, formal.ty);
         let actual = c.world.expr_type(value.s0, value.s1);
-        if storage != NONE32 && stream_variant(in layouts, storage, actual) != NONE32 {
+        if packing(in layouts, in c, formal.ty, actual).is_some() {
             changed = true;
             break;
         }
@@ -175,25 +183,20 @@ fn lower_arguments(
         let row = a.ex(value);
         let actual = c.world.expr_type(row.s0, row.s1);
         let formal = a.param(add(f.param_start, i));
-        let storage = stream_storage(in layouts, in c, formal.ty);
-        let variant = if storage == NONE32 {
-            NONE32
-        } else {
-            stream_variant(in layouts, storage, actual)
-        };
         let mut arg = value;
-        if variant != NONE32 {
+        if let Option::Some(packed_as) = packing(in layouts, in c, formal.ty, actual) {
+            let Packing { storage, variant } = packed_as;
             let place = if formal.pass == TyPass::Inout {
                 stream_place(inout a, inout c, value)
             } else {
-                value
+                Option::Some(value)
             };
-            if place == NONE64 {
+            let Option::Some(place) = place else {
                 return_vector[u64](inout c.types.work.words, sink args);
                 return_vector[u64](inout c.types.work.words, sink after);
                 return_vector[u64](inout c.types.work.words, sink before);
                 return false;
-            }
+            };
             let fields = a.xs.len();
             a.xs.push(w(field));
             a.xs.push(place);

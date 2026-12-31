@@ -267,7 +267,7 @@ copy struct ExternDef {
 
 // Parameter kinds:
 // 1=Value, 2=Slice, 3=Pointer, 4=Handle, 5=CStr, 6=CWStr, 7=CStrList, 8=Function, 9=Pinned,
-// 10=SliceData
+// 10=SliceData, 11=KeptSliceData
 // ValueType tags:
 // 1=Unit, 2=Scalar, 3=Float, 4=Bool, 5=Enum, 6=Address, 7=NullableAddress,
 // 8=Handle, 9=NullableHandle, 10=NonNullHandle, 11=OptionCStr, 12=OptionCWStr
@@ -1535,6 +1535,9 @@ pub const DESC_NOCAPTURE_POINTER: Str = "nocapture-pointer";
 pub const DESC_NOCAPTURE_CSTR: Str = "nocapture-cstr";
 pub const DESC_NOCAPTURE_CWSTR: Str = "nocapture-cwstr";
 pub const DESC_NOCAPTURE_CSTR_LIST: Str = "nocapture-cstr-list";
+// A slice's address: C reads or writes it during the call, or keeps it.
+pub const DESC_NOCAPTURE_SLICE_DATA: Str = "nocapture-slice-data";
+pub const DESC_RETAINED_SLICE_DATA: Str = "retained-slice-data";
 pub const DESC_MAPPING_LENGTH_FROM: Str = "mapping/length-from";
 pub const DESC_ERRNO_AFTER_CALL: Str = "errno/after-call";
 pub const DESC_VARIADIC_FROM: Str = "variadic/from";
@@ -1543,6 +1546,7 @@ pub const DESC_SOME: Str = "some";
 pub const DESC_NONE: Str = "none";
 pub const DESC_CALLBACKS: Str = "callbacks";
 pub const DESC_WIRE_STRUCTS: Str = "wire-structs";
+pub const DESC_SOURCE_STRUCTS: Str = "source-structs";
 pub const DESC_INTEGER: Str = "integer";
 pub const DESC_EXTERN_TYPES: Str = "extern-types";
 pub const DESC_LINEAR: Str = "linear";
@@ -1550,6 +1554,35 @@ pub const DESC_AFFINE: Str = "affine";
 pub const DESC_DROP_IMPORTS: Str = "drop-imports";
 pub const DESC_MAPPINGS: Str = "mappings";
 pub const DESC_CONSTS: Str = "consts";
+
+// The names of the wire structs the importing module may declare, after the
+// structs themselves.
+fn encode_source_structs(
+    inout encoder: Encoder,
+    in wires: Slice[WireStructDef],
+    in arena: Slice[u8],
+) eff [Fail[VsysError]] {
+    let mut count: u64 = 0;
+    for i in 0..wires.len() {
+        if let Option::Some(wire) = wires.try_get(i) {
+            if wire.source {
+                count = count +% 1;
+            }
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    put_str(inout encoder, in DESC_SOURCE_STRUCTS);
+    put_count(inout encoder, count);
+    for i in 0..wires.len() {
+        if let Option::Some(wire) = wires.try_get(i) {
+            if wire.source {
+                put_bytes(inout encoder, in arena[wire.name_start..wire.name_end]);
+            }
+        }
+    }
+}
 
 fn encode_val_ty(inout encoder: Encoder, in val_ty: ValTy, in arena: Slice[u8])
     eff [Fail[VsysError]] {
@@ -1632,8 +1665,15 @@ fn encode_fun(
                     put_bytes(inout encoder, in arena[param.pointee_start..param.pointee_end]);
                 }
             }
-        } else if param.kind == KIND_SLICE_DATA {
-            put_str(inout encoder, in "nocapture-slice-data");
+        } else if param.kind == KIND_SLICE_DATA || param.kind == KIND_KEPT_SLICE_DATA {
+            put_str(
+                inout encoder,
+                in if param.kind == KIND_KEPT_SLICE_DATA {
+                    DESC_RETAINED_SLICE_DATA
+                } else {
+                    DESC_NOCAPTURE_SLICE_DATA
+                },
+            );
             put_str(
                 inout encoder,
                 in if param.access == ACCESS_IN {
@@ -1746,6 +1786,7 @@ const LINEARITY_CALLBACK: u8 = 3;
 const KIND_VALUE: u8 = 1;
 const KIND_FUNCTION: u8 = 8;
 const KIND_SLICE_DATA: u8 = 10;
+const KIND_KEPT_SLICE_DATA: u8 = 11;
 const TAG_FLOAT: u8 = 3;
 const TAG_HANDLE: u8 = 8;
 // The float registers `fa0`-`fa7` of RISC-V LP64D.
@@ -2069,6 +2110,7 @@ fn parse_wire_struct(
         cost: 0,
         span_start: wire_tok.span_start,
         span_end: closing_end,
+        source: false,
     });
 }
 
@@ -2447,7 +2489,11 @@ fn finish_library(sink library: Library, inout statically: bool) -> ChunkSeq[u8]
                 }
             }
             // A callback's arguments are each one machine word.
-            if func.indirect && (param.kind == KIND_SLICE || param.kind == KIND_SLICE_DATA) {
+            if func.indirect
+                && (param.kind == KIND_SLICE
+                    || param.kind == KIND_SLICE_DATA
+                    || param.kind == KIND_KEPT_SLICE_DATA)
+            {
                 return fail_vsys_with(
                     err_unsupported(),
                     0,
@@ -2803,6 +2849,7 @@ fn finish_library(sink library: Library, inout statically: bool) -> ChunkSeq[u8]
             }
         }
     }
+    encode_source_structs(inout encoder, in wires.as_slice(), in parser.arena.as_slice());
     let mut extern_count: u64 = 0;
     let mut any_drop = false;
     let mut any_mapping = false;
@@ -3095,6 +3142,7 @@ fn new_wire(name_start: u64, name_end: u64, field_start: u64) -> WireStructDef {
         cost: 0,
         span_start: 0,
         span_end: 0,
+        source: false,
     }
 }
 
@@ -3103,6 +3151,16 @@ pub fn add_wire_struct(inout library: Library, in name: Slice[u8]) {
     let (name_start, name_end) = keep(inout library, in name);
     let field_start = library.wire_fields.len();
     library.wires.push(new_wire(name_start, name_end, field_start));
+}
+
+// The last wire struct added is one the importing module may declare itself:
+// where it does, its own struct is used and none is generated.
+pub fn mark_source_struct(inout library: Library) {
+    let last = library.wires.len() -% 1;
+    if let Option::Some(mut current) = library.wires.try_get(last) {
+        current.source = true;
+        let _ = library.wires.try_set(last, current);
+    }
 }
 
 fn push_wire_field(inout library: Library, field: WireField) {
@@ -3294,6 +3352,18 @@ pub fn add_slice_parameter(
         KIND_SLICE
     };
     let mut param = parameter(inout library, in name, kind, lent(write));
+    param.pointee_scalar = parse_scalar(in element.as_bytes());
+    push_parameter(inout library, sink param);
+}
+
+// The address of a slice of the scalar `element` that C keeps after the call.
+pub fn add_retained_parameter(
+    inout library: Library,
+    in name: Slice[u8],
+    write: bool,
+    in element: Str,
+) {
+    let mut param = parameter(inout library, in name, KIND_KEPT_SLICE_DATA, lent(write));
     param.pointee_scalar = parse_scalar(in element.as_bytes());
     push_parameter(inout library, sink param);
 }

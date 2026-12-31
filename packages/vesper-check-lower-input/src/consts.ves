@@ -142,13 +142,6 @@ pub fn word_or(in s: ChunkSeq[u64], i: u64) -> u64 {
     }
 }
 
-fn id_or(in s: Slice[u32], i: u64) -> u32 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => NONE_ID,
-    }
-}
-
 fn set_flag(inout s: ChunkSeq[bool], i: u64, v: bool) {
     loop {
         if s.len() > i {
@@ -284,7 +277,7 @@ fn sub(in b: ChunkSeq[u8], from: u64, to: u64) -> ChunkSeq[u8] {
 
 fn bound_has(in bound: ChunkSeq[u32], sym: u32) -> bool {
     for i in 0..bound.len() {
-        if id_or(in bound.as_slice(), i) == sym {
+        if bound.as_slice().try_get(i) == Option::Some(sym) {
             return true;
         }
     }
@@ -622,37 +615,40 @@ fn const_entry(
 }
 
 // The first cycle through `node` (`constant_cycle`'s walk): the node whose
-// dependency leads back, and that dependency's range index; or NONE_ID.
+// dependency leads back, and that dependency's range index.
 copy struct Cycle {
     node: u32,
     dep: u64,
 }
 
-fn visit(inout cs: Cs, node: u32) -> Cycle {
+fn visit(inout cs: Cs, node: u32) -> Option[Cycle] {
     set_flag(inout cs.active, widen_u64(node), true);
     let first = word_or(in cs.dep_first, widen_u64(node));
     let count = word_or(in cs.dep_count, widen_u64(node));
     for i in 0..count {
         let at = first +% i;
-        let dep = id_or(in cs.dep_ids.as_slice(), at);
+        let Option::Some(dep) = cs.dep_ids.as_slice().try_get(at) else {
+            continue;
+        };
+        // An unresolved dependency holds `NONE_ID`.
         if dep == NONE_ID {
             continue;
         }
         if flag_at(in cs.active.as_slice(), widen_u64(dep)) {
-            return Cycle { node, dep: at };
+            return Option::Some(Cycle { node, dep: at });
         }
         if flag_at(in cs.in_graph.as_slice(), widen_u64(dep))
             && !flag_at(in cs.visited.as_slice(), widen_u64(dep))
         {
             set_flag(inout cs.visited, widen_u64(dep), true);
             let found = visit(inout cs, dep);
-            if found.node != NONE_ID {
+            if found.is_some() {
                 return found;
             }
         }
     }
     set_flag(inout cs.active, widen_u64(node), false);
-    Cycle { node: NONE_ID, dep: 0 }
+    Option::None
 }
 
 fn const_decl(
@@ -802,14 +798,17 @@ pub fn const_diagnostics(inout ctx: Ctx, in w: Collected, inout post: Post) {
         }
     }
     for i in 0..cs.nodes.len() {
-        let root = id_or(in cs.nodes.as_slice(), i);
+        let Option::Some(root) = cs.nodes.as_slice().try_get(i) else {
+            continue;
+        };
         if flag_at(in cs.visited.as_slice(), widen_u64(root)) {
             continue;
         }
         set_flag(inout cs.visited, widen_u64(root), true);
-        let found = visit(inout cs, root);
-        if found.node != NONE_ID {
-            let dep = id_or(in cs.dep_ids.as_slice(), found.dep);
+        if let Option::Some(found) = visit(inout cs, root) {
+            let Option::Some(dep) = cs.dep_ids.as_slice().try_get(found.dep) else {
+                return;
+            };
             let node_key = node_key_text(in w, in cs, found.node);
             let dep_key = node_key_text(in w, in cs, dep);
             let node_bytes = bytes_of(in node_key.as_str());

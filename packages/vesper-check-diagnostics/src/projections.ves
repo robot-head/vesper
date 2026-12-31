@@ -40,6 +40,7 @@ use @vesper/check-data::types::{TyMode, TyPass};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at};
 use self::linear::{ex_type, method_fn};
 use @vesper-std/arena::idx_from_raw;
+use self::projection_transfer::projection_paths_overlap;
 
 // Between a type and its function in a path.
 const PATH_SEPARATOR: Str = "::";
@@ -229,13 +230,7 @@ pub fn declared_path(in proj: Projections, i: u64, k: u64) -> ChunkSeq[u32] {
 
 // Whether one of the paths is a prefix of the other (equal paths overlap).
 pub fn overlaps(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
-    let shared = if a.len() < b.len() { a.len() } else { b.len() };
-    for i in 0..shared {
-        if u32_at(in a, i) != u32_at(in b, i) {
-            return false;
-        }
-    }
-    true
+    projection_paths_overlap(in a.as_slice(), in b.as_slice())
 }
 
 // Validate the entire path before appending any components.
@@ -334,7 +329,7 @@ pub fn argument_projection(in ck: Ck, in proj: Projections, call: u32, i: u64) -
 // projections of the parameter after the receiver that the argument binds, when
 // the receiver's type resolves the method. Used to follow a projected
 // parameter forwarded to a method (`module.import_function(inout builder, f)`).
-fn method_argument_projection(in ck: Ck, in proj: Projections, call: u32, i: u64) -> u64 {
+pub fn method_argument_projection(in ck: Ck, in proj: Projections, call: u32, i: u64) -> u64 {
     let ex = ck.ex(call);
     let callee = ck.ex(ex.x);
     if callee.kind != E_FIELD {
@@ -657,7 +652,10 @@ fn column_path(in ck: Ck, ty: u32, in path: ChunkSeq[u32]) -> bool {
         return false;
     }
     let record = tiled_record(in ck, ck.ctx.types.arg(ty, 0));
-    record != NONE32 && column_type(in ck, record, u32_at(in path, 0)) != NONE32
+    let Option::Some(record) = record else {
+        return false;
+    };
+    column_type(in ck, record, u32_at(in path, 0)).is_some()
 }
 
 // Whether the method call on the name `id` (the method as `selector`) stays
@@ -669,10 +667,9 @@ fn column_use_within(inout ck: Ck, in proj: Projections, pi: u64, id: u32, selec
     if tiled_metadata(in ck, method) {
         return true;
     }
-    let column = method_column(in ck, id, method);
-    if column == NONE32 {
+    let Option::Some(column) = method_column(in ck, id, method) else {
         return false;
-    }
+    };
     let mut chain: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     chain.push(column);
     let covered = covers_use(in proj, pi, in chain);
@@ -680,8 +677,8 @@ fn column_use_within(inout ck: Ck, in proj: Projections, pi: u64, id: u32, selec
     covered
 }
 
-// The column that the call of `method` on the name `id` names, or NONE32.
-fn method_column(in ck: Ck, id: u32, method: u32) -> u32 {
+// The column that the call of `method` on the name `id` names.
+fn method_column(in ck: Ck, id: u32, method: u32) -> Option[u32] {
     for i in 0..ck.exs.len() {
         if ck.ex_kind(wrapping_u32(i)) != E_CALL {
             continue;
@@ -692,7 +689,7 @@ fn method_column(in ck: Ck, id: u32, method: u32) -> u32 {
             return call_column(in ck, call, method);
         }
     }
-    NONE32
+    Option::None
 }
 
 // Whether the method call on the name `id` writes a column that the parameter
@@ -702,7 +699,9 @@ fn writes_shared_column(in ck: Ck, in proj: Projections, pi: u64, id: u32, selec
     if !tiled_writes(in ck, method) {
         return false;
     }
-    let column = method_column(in ck, id, method);
+    let Option::Some(column) = method_column(in ck, id, method) else {
+        return false;
+    };
     for k in 0..path_count(in proj, pi) {
         let path = declared_path(in proj, pi, k);
         if path_pass(in proj, pi, k) == TyPass::In

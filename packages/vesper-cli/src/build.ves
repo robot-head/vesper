@@ -99,6 +99,7 @@ use @vesper/build-viz::{
     resolve_ui_mode,
     resume_hud,
 };
+use @vesper/check-data::names::{SCOPE_RELEASE, SCOPE_SHUTDOWN, SCOPE_SUBMIT, SCOPE_WAIT};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-lower-input::{
     TensorModule,
@@ -137,6 +138,7 @@ use @vesper/driver::{
     parse,
     parsed_help,
     parsed_ok,
+    slot_bench_clif,
     slot_codegen,
     slot_entry,
     slot_input,
@@ -159,6 +161,7 @@ use @vesper/driver-front::check::report_text;
 use @vesper/driver-front::front::{report_function_failure, source_has_pub_fn};
 use @vesper/driver-front::host::{HostSession, host_session_new, package_interface};
 use @vesper/driver::cli::cli_help;
+use @vesper/driver::pulse_link::{PLAN_PULSE_WORKERS, PULSE_RUNTIME_ENV};
 use @vesper/driver::triple::{is_freestanding, is_wasi_target, is_windows};
 use @vesper/exe-builder::object::{
     BuildStats,
@@ -183,7 +186,7 @@ use @vesper/export-build::{
     export_reuse,
     mounted_discovery,
 };
-use @vesper/export-build::native_request::park_alloc_stats;
+use @vesper/export-build::native_request::{park_alloc_stats, park_layouts};
 use @vesper/export-build::request_isa::{feature_flags, host_triple_of, request_with_flags};
 use @vesper/loom-calculus::lock_json::solution_from_json;
 use @vesper/manifest-core::vsys_admission::{check_vsys_artifact, static_archive_name};
@@ -211,9 +214,9 @@ use @vesper/port-builder::steps::{
 use @vesper/stage2::lint_override_dir;
 use @vesper/stage2-native::{entry_linkable, hosted_target};
 use @vesper/stage2::loader::discovered_vsys_paths;
-use self::bridge_inspect::inspect_archive;
+use self::bridge_inspect::{inspect_archive, record_pin, recorded_pin};
 use self::embedded::{bridge_linux_script, bridge_linux_source};
-use self::freestanding::{freestanding_image, push_address};
+use self::freestanding::{board_name, freestanding_image, push_address};
 use self::hosted::{DIAGNOSTIC_SUFFIX, ENTRY_FAILED};
 use self::root_directives::root_directives;
 use self::schema_build::park_schema_request;
@@ -546,6 +549,9 @@ const STATIC_LIB_PREFIX: Str = "lib";
 const STATIC_LIB_SUFFIX: Str = ".a";
 const SLASH_BYTE: u8 = 47;
 const BACKSLASH_BYTE: u8 = 92;
+const LINK_ICONV: Str = "-liconv";
+const LINK_UTIL: Str = "-lutil";
+const LINK_REALTIME: Str = "-lrt";
 const LINK_PTHREAD: Str = "-lpthread";
 const LINK_DL: Str = "-ldl";
 // A compiled package object beside the executable's object: `<object>.pkg<n>.o`.
@@ -605,6 +611,9 @@ const MASM_FO: Str = "/Fo";
 const STD_HOST: Str = "vesper_std_io_host";
 const LIB_C: Str = "c";
 const LIB_M: Str = "m";
+// `cc` links libSystem into every macOS program, and `ld` warns when
+// `-lSystem` names it again.
+const LIBSYSTEM: Str = "System";
 const WIN_SYS_ADVAPI32: Str = "advapi32.lib";
 const WIN_SYS_BCRYPT: Str = "bcrypt.lib";
 const WIN_SYS_NTDLL: Str = "ntdll.lib";
@@ -841,11 +850,13 @@ fn archive_words(in line: Slice[u8]) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u8
 
 // Every archive that `plan` names must be in a `--link-search` directory, where
 // the linker takes it from, with the digest that Loom.lock records for it.
+// Each verified one is added to `pins` for the isolated tier's own check.
 fn archive_error(
     in plan: Slice[u8],
     in o: Options,
     in input: Slice[u8],
     in triple: Slice[u8],
+    inout pins: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut message = ChunkSeq::new[u8]();
     let mut rows: ChunkSeq[VsysArtifact] = ChunkSeq::new[VsysArtifact]();
@@ -892,8 +903,18 @@ fn archive_error(
         ) {
             return Option::Some(message);
         }
+        let key = pin_key(in name.as_slice());
+        record_pin(in key.as_slice(), in bytes.as_slice(), inout pins);
     }
     Option::None
+}
+
+// `pin <name> `, the start of the pin line of the library `name`.
+fn pin_key(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut key = str_bytes(in PLAN_PIN);
+    key.extend(in name);
+    key.push(SPACE_BYTE);
+    key
 }
 
 // Whether `input` is a package: a directory with a `Loom.toml`.
@@ -1016,7 +1037,6 @@ fn read_plan(in object: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 }
 
 const PLAN_PULSE_SESSION: Str = "pulse_session";
-const PULSE_RUNTIME_ENV: Str = "VESPER_PULSE_RT";
 const PULSE_RUNTIME_UNIX: Str = "libvesper_pulse_rt.a";
 const PULSE_RUNTIME_WINDOWS: Str = "vesper_pulse_rt.lib";
 const PULSE_SESSION_RUN_SYM: Str = "vesper_pulse_run_v2";
@@ -1034,7 +1054,7 @@ const WIN_SYS_MSVCRT: Str = "msvcrt.lib";
 const WIN_SYS_UCRT: Str = "ucrt.lib";
 const WIN_SYS_VCRUNTIME: Str = "vcruntime.lib";
 
-fn is_pulse_session(in plan: Slice[u8]) -> bool {
+fn has_plan_line(in plan: Slice[u8], in name: Str) -> bool {
     let mut at: u64 = 0;
     loop {
         if at >= plan.len() {
@@ -1043,7 +1063,7 @@ fn is_pulse_session(in plan: Slice[u8]) -> bool {
         let end = line_end(in plan, at);
         let line = plan[at..end];
         at = end +% 1;
-        if eq(in line, in PLAN_PULSE_SESSION) {
+        if eq(in line, in name) {
             return true;
         }
     }
@@ -1059,7 +1079,10 @@ fn has_vsys_plan(in plan: Slice[u8]) -> bool {
         let end = line_end(in plan, at);
         let line = plan[at..end];
         at = end +% 1;
-        if !line.is_empty() && !eq(in line, in PLAN_PULSE_SESSION) {
+        if !line.is_empty()
+            && !eq(in line, in PLAN_PULSE_SESSION)
+            && !eq(in line, in PLAN_PULSE_WORKERS)
+        {
             return true;
         }
     }
@@ -1096,6 +1119,35 @@ fn pulse_runtime_path(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     }
     r#out.extend(in name.as_bytes());
     r#out
+}
+
+// A native nursery can also be built with just the platform thread
+// library. Only request worker imports when the matching runtime supplies
+// that ABI. In particular, never pass a host archive to a cross linker.
+fn worker_runtime(in plan: Slice[u8], in triple: Slice[u8], windows_host: bool) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if !has_plan_line(in plan, in PLAN_PULSE_WORKERS) || !triple.eq(in host_triple().as_slice()) {
+        return ChunkSeq::new[u8]();
+    }
+    let path = pulse_runtime_path(windows_host);
+    if !is_file_path(in path.as_slice()) {
+        return ChunkSeq::new[u8]();
+    }
+    let archive = handle Fail[IoError] in {
+        read_path(in path.as_slice())
+    } with {
+        return bytes => bytes,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if contains_bytes(in archive.as_slice(), in SCOPE_SUBMIT.as_bytes())
+        && contains_bytes(in archive.as_slice(), in SCOPE_WAIT.as_bytes())
+        && contains_bytes(in archive.as_slice(), in SCOPE_RELEASE.as_bytes())
+        && contains_bytes(in archive.as_slice(), in SCOPE_SHUTDOWN.as_bytes())
+    {
+        path
+    } else {
+        ChunkSeq::new[u8]()
+    }
 }
 
 fn missing_pulse_runtime_error(in runtime: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
@@ -1155,6 +1207,20 @@ fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     error(in m.as_slice())
 }
 
+fn pulse_unix_inputs(inout command: ProcCommand, in runtime: Slice[u8], mode: u64) {
+    arg_bytes(inout command, in runtime);
+    if mode != LINK_MODE_UNIX {
+        arg_bytes(inout command, in LINK_ICONV.as_bytes());
+        arg_bytes(inout command, in LINK_LIBM.as_bytes());
+    } else {
+        arg_bytes(inout command, in LINK_UTIL.as_bytes());
+        arg_bytes(inout command, in LINK_REALTIME.as_bytes());
+        arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
+        arg_bytes(inout command, in LINK_LIBM.as_bytes());
+        arg_bytes(inout command, in LINK_DL.as_bytes());
+    }
+}
+
 fn link_pulse_session(
     in linker: Slice[u8],
     in object: Slice[u8],
@@ -1176,17 +1242,7 @@ fn link_pulse_session(
         }
         at = end +% 1;
     }
-    arg_bytes(inout command, in runtime);
-    if mode != LINK_MODE_UNIX {
-        arg_bytes(inout command, in "-liconv".as_bytes());
-        arg_bytes(inout command, in "-lm".as_bytes());
-    } else {
-        arg_bytes(inout command, in "-lutil".as_bytes());
-        arg_bytes(inout command, in "-lrt".as_bytes());
-        arg_bytes(inout command, in "-lpthread".as_bytes());
-        arg_bytes(inout command, in "-lm".as_bytes());
-        arg_bytes(inout command, in "-ldl".as_bytes());
-    }
+    pulse_unix_inputs(inout command, in runtime, mode);
     arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
     arg_bytes(inout command, in path);
     stdio(inout command, stdout_stream(), capture());
@@ -1214,6 +1270,22 @@ fn link_pulse_session(
             pulse_link_error(in text.as_slice())
         },
     }
+}
+
+fn pulse_windows_inputs(inout command: ProcCommand, in runtime: Slice[u8]) {
+    arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_CFGMGR32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_KERNEL32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_USER32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_MSVCRT.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_UCRT.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_VCRUNTIME.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_NTDLL.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_USERENV.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_WS2_32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_DBGHELP.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_SYNCHRONIZATION.as_bytes());
+    arg_bytes(inout command, in runtime);
 }
 
 fn link_pulse_session_windows(
@@ -1251,19 +1323,7 @@ fn link_pulse_session_windows(
     } else {
         command
     };
-    arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_CFGMGR32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_KERNEL32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_USER32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_MSVCRT.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_UCRT.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_VCRUNTIME.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_NTDLL.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_USERENV.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_WS2_32.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_DBGHELP.as_bytes());
-    arg_bytes(inout command, in WIN_SYS_SYNCHRONIZATION.as_bytes());
-    arg_bytes(inout command, in runtime);
+    pulse_windows_inputs(inout command, in runtime);
     stdio(inout command, stdout_stream(), capture());
     stdio(inout command, stderr_stream(), capture());
     let mut child = match spawn(sink command) {
@@ -1582,6 +1642,8 @@ fn static_input(in plan: Slice[u8], in name: Slice[u8]) -> bool {
 fn bridge_inputs(
     in object: Slice[u8],
     in plan: Slice[u8],
+    // The pins of the archives that match Loom.lock (`archive_error`).
+    in locked: Slice[u8],
     in o: Options,
     inout compiled: ChunkSeq[ChunkSeq[u8]],
     inout pins: ChunkSeq[ChunkSeq[u8]],
@@ -1627,7 +1689,9 @@ fn bridge_inputs(
                 Option::Some(path) => path,
                 Option::None => return false,
             };
-            let pin = line[(space +% 1)..line.len()];
+            // The descriptor's own digest, which ends the line, is unset.
+            let key = pin_key(in name.as_slice());
+            let pin = recorded_pin(in locked, in key.as_slice());
             let bytes = handle Fail[IoError] in {
                 read_path(in path.as_slice())
             } with {
@@ -1640,7 +1704,7 @@ fn bridge_inputs(
                 return b => b,
                 raise(_, _) => ChunkSeq::new[u8](),
             };
-            if !inspect_archive(in caller.as_slice(), in bytes.as_slice(), in pin) {
+            if !inspect_archive(in caller.as_slice(), in bytes.as_slice(), in pin.as_slice()) {
                 return false;
             }
             let mut frozen = beside(in object, in PIN_SUFFIX);
@@ -1675,6 +1739,8 @@ fn link(
     in object: Slice[u8],
     in path: Slice[u8],
     in plan: Slice[u8],
+    in locked: Slice[u8],
+    in workers: Slice[u8],
     in o: Options,
     mode: u64,
 ) -> u64 eff [Ffi[StdFs], NativeProcess, Fail[IoError]] {
@@ -1719,7 +1785,7 @@ fn link(
     }
     let mut pins = ChunkSeq::new[ChunkSeq[u8]]();
     let pin_start = compiled.len();
-    if !bridge_inputs(in object, in plan, in o, inout compiled, inout pins) {
+    if !bridge_inputs(in object, in plan, in locked, in o, inout compiled, inout pins) {
         remove_all(in compiled.as_slice());
         return error(in PIN_FAILED.as_bytes());
     }
@@ -1775,6 +1841,9 @@ fn link(
         if eq(in name, in WASMTIME_SYS) {
             wasmtime = true;
         }
+        if macos && eq(in name, in LIBSYSTEM) {
+            continue;
+        }
         let statically = byte_of(in line, line.len() -% 1) == PLAN_STATIC;
         let mut pinned = false;
         for i in 0..pins.len() {
@@ -1818,11 +1887,15 @@ fn link(
         arg_bytes(inout command, in FRAMEWORK_FLAG.as_bytes());
         arg_bytes(inout command, in CORE_FOUNDATION.as_bytes());
     }
-    if libraries && !macos {
-        arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
-        arg_bytes(inout command, in LINK_DL.as_bytes());
+    if !workers.is_empty() {
+        pulse_unix_inputs(inout command, in workers, mode);
+    } else {
+        if libraries && !macos {
+            arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
+            arg_bytes(inout command, in LINK_DL.as_bytes());
+        }
+        arg_bytes(inout command, in LINK_LIBM.as_bytes());
     }
-    arg_bytes(inout command, in LINK_LIBM.as_bytes());
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => {
@@ -1966,6 +2039,7 @@ pub fn link_verified_windows(
             in object.as_slice(),
             in path,
             in "".as_bytes(),
+            in "".as_bytes(),
             in o,
             eq(in host.as_bytes(), in OS_WINDOWS),
             subsystem,
@@ -1989,6 +2063,7 @@ fn link_windows(
     in object: Slice[u8],
     in path: Slice[u8],
     in plan: Slice[u8],
+    in workers: Slice[u8],
     in o: Options,
     windows_host: bool,
     subsystem: u8,
@@ -2145,6 +2220,9 @@ fn link_windows(
             Option::Some(o) => arg_bytes(inout command, in o.as_slice()),
             Option::None => {},
         }
+    }
+    if !workers.is_empty() {
+        pulse_windows_inputs(inout command, in workers);
     }
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
@@ -2703,17 +2781,19 @@ fn build_executable(
     let mut plan = read_plan(in object.as_slice());
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
     let input = value(in o, slot_input());
+    let mut locked = ChunkSeq::new[u8]();
     if let Option::Some(refused) = archive_error(
         in plan.as_slice(),
         in o,
         in input.as_slice(),
         in triple.as_slice(),
+        inout locked,
     ) {
         remove_quietly(in object.as_slice());
         remove_quietly(in plan_path.as_slice());
         return error(in refused.as_slice());
     }
-    let pulse_session = is_pulse_session(in plan.as_slice());
+    let pulse_session = has_plan_line(in plan.as_slice(), in PLAN_PULSE_SESSION);
     if o.tee && has_vsys_plan(in plan.as_slice()) {
         // Package `.vsys` imports, or `.vsys` imports of a source file,
         // which the branches below answer differently.
@@ -2730,7 +2810,13 @@ fn build_executable(
         return not_yet_str(in NOT_YET_FEATURES);
     }
     build_progress(inout ui, Event::BuildVizCodegen);
+    let workers = if o.tee || pulse_session {
+        ChunkSeq::new[u8]()
+    } else {
+        worker_runtime(in plan.as_slice(), in triple.as_slice(), windows_host)
+    };
     let mut stats = build_stats();
+    stats.pulse_workers = !workers.is_empty();
     let progress = begin_codegen_progress(inout ui);
     stats.reporting = progress;
     let hosted = if region_entry && !has(in o, slot_target_features()) {
@@ -2852,6 +2938,7 @@ fn build_executable(
             in object.as_slice(),
             in path.as_slice(),
             in plan.as_slice(),
+            in workers.as_slice(),
             in o,
             windows_host,
             subsystem,
@@ -2862,6 +2949,8 @@ fn build_executable(
             in object.as_slice(),
             in path.as_slice(),
             in plan.as_slice(),
+            in locked.as_slice(),
+            in workers.as_slice(),
             in o,
             mode,
         )
@@ -2950,7 +3039,7 @@ fn build_freestanding(
     line.extend(in IMAGE_OPEN.as_bytes());
     line.extend(in triple);
     line.extend(in IMAGE_FOR.as_bytes());
-    line.extend(in image.board.as_bytes());
+    line.extend(in board_name(image.target).as_bytes());
     line.extend(in IMAGE_ENTRY.as_bytes());
     push_address(inout line, image.entry);
     line.extend(in IMAGE_CLOSE.as_bytes());
@@ -2962,7 +3051,7 @@ fn build_freestanding(
 
 fn has_link_search(in o: Options) -> bool {
     for i in 0..item_count(in o) {
-        if link_search_item(in o, i).is_some() {
+        if let Option::Some(_) = link_search_item(in o, i) {
             return true;
         }
     }
@@ -3483,17 +3572,8 @@ fn build_lib_at(
     if !directives.refusal.is_empty() {
         return error(in directives.refusal.as_slice());
     }
-    // Step 1: the interface and the binding, and the interface parked at
-    // the object's path.
-    let graph_mark = stage2_heap_mark();
-    let discovery = mounted_discovery(discover_package_graph(in input), in triple.as_slice());
-    // `--no-opt` turns both optimizers off (`optimize` and `ast_optimize`).
-    let optimized = o.optimize && o.ast_optimize;
-    let mut reuse = export_reuse(true);
-    reuse.instances = lib_instance_directives(in o);
-    reuse.instances.extend(in directives.extra.as_slice());
-    reuse.tensor_source.extend(in tensor_source);
-    reuse.scratch = stage2_heap_mark();
+    // Keep the staged paths live through both heap resets. The object
+    // step, publication and failure cleanup all use them after discovery.
     let mut outputs = LibOutputs {
         object: ChunkSeq::new[u8](),
         interface: ChunkSeq::new[u8](),
@@ -3511,6 +3591,17 @@ fn build_lib_at(
             return error(in m.as_slice());
         },
     };
+    // Step 1: the interface and the binding, and the interface parked at
+    // the object's path.
+    let graph_mark = stage2_heap_mark();
+    let discovery = mounted_discovery(discover_package_graph(in input), in triple.as_slice());
+    // `--no-opt` turns both optimizers off (`optimize` and `ast_optimize`).
+    let optimized = o.optimize && o.ast_optimize;
+    let mut reuse = export_reuse(true);
+    reuse.instances = lib_instance_directives(in o);
+    reuse.instances.extend(in directives.extra.as_slice());
+    reuse.tensor_source.extend(in tensor_source);
+    reuse.scratch = stage2_heap_mark();
     let exported = export_step(
         in input,
         in name.as_slice(),
@@ -3628,7 +3719,13 @@ fn build_lib_at(
         remove_lib_outputs(in partials);
         return not_yet_str(in NOT_YET_FEATURES);
     }
-    // The request's last word: after every rewrite of its flags.
+    // Optional trailers follow every rewrite of the request flags.
+    if o.bench_layouts
+        && !park_layouts(in partials.object.as_slice(), in value(in o, slot_entry()).as_slice())
+    {
+        remove_lib_outputs(in partials);
+        return not_yet_str(in "could not record the layout entry");
+    }
     if o.alloc_stats && !park_alloc_stats(in partials.object.as_slice()) {
         remove_lib_outputs(in partials);
         return not_yet_str(in NOT_YET_ALLOC_STATS);
@@ -3639,6 +3736,9 @@ fn build_lib_at(
     stats.abi_record = record;
     let progress = begin_codegen_progress(inout ui);
     stats.reporting = progress;
+    if has(in o, slot_bench_clif()) {
+        stats.inspect_entry = value(in o, slot_entry());
+    }
     let (built, origin) = object_step_with_origin(in partials.object.as_slice(), inout stats);
     end_codegen_progress(inout ui, progress);
     if built != OBJECT_BUILT {
@@ -3662,6 +3762,17 @@ fn build_lib_at(
     }
     if !stats.verdict.is_empty() {
         write_stderr(in stats.verdict.as_slice());
+    }
+    if has(in o, slot_bench_clif()) {
+        let listing = value(in o, slot_bench_clif());
+        if stats.entry_clif.is_empty()
+            || listing.is_empty()
+            || listing.as_slice().eq(in output.as_slice())
+        {
+            remove_lib_outputs(in partials);
+            return error(in "the benchmark entry has no separate CLIF listing".as_bytes());
+        }
+        write_path(in listing.as_slice(), in stats.entry_clif.as_slice());
     }
     build_codegen_metrics(inout ui, in stats);
     build_file_size(

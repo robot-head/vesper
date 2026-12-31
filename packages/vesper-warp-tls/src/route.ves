@@ -41,7 +41,7 @@ use self::ids::{
     retire_local,
     spare,
 };
-use self::mux::{Mux, mux_capacity, mux_offer, mux_open, mux_unreliable};
+use self::mux::{Mux, mux_capacity, mux_offer, mux_open, mux_unreliable, saturating_sum};
 use self::params::{
     CID_LEN_OFFSET,
     MIN_UDP_PAYLOAD,
@@ -64,7 +64,8 @@ const MAX_HELD_RESPONSES: u64 = CONTROL_BYTES / PATH_FRAME_BYTES;
 const MIGRATE: u8 = 2;
 const FAILED: u8 = 3;
 const RETRY: u8 = 4;
-const NO_DEADLINE: u64 = 18446744073709551615;
+@allow(adhoc_sentinel_protocol, reason = "the warp timer function's word of no idle deadline")
+const NO_IDLE_DEADLINE: u64 = 18446744073709551615;
 const TIMER_TICK: u64 = 1;
 const ALLOWED: u8 = 0;
 
@@ -182,7 +183,7 @@ pub fn initial_route(in tls: QuicTls, in local_params: Slice[u8], current: u64) 
         short_probes: 0,
         address_validated: false,
         sent_ns: 0,
-        deadline_ns: NO_DEADLINE,
+        deadline_ns: 0,
         reply: 0,
         responses: ChunkSeq::new[u64](),
         allowance: 0,
@@ -278,28 +279,23 @@ fn pto(in path: Mux) -> u64 {
     let fresh = recovery_rtt_pto_base_ns(in initial);
     let delay = path.recovery.state.max_ack_delay_ns;
     let slow = if base > fresh { base } else { fresh };
-    if slow >= NO_DEADLINE -% delay {
-        NO_DEADLINE
-    } else {
-        slow +% delay
-    }
+    saturating_sum(slow, delay)
 }
 
-pub fn route_deadline(in route: Route, in path: Mux) -> u64 {
+pub fn route_deadline(in route: Route, in path: Mux) -> Option[u64] {
     if !route.probing || path.life.phase != self::mux::ConnectionPhase::Connected {
-        return NO_DEADLINE;
+        return Option::None;
     }
     let sent = route.challenges.len();
     if sent > 0 && sent < PROBE_ATTEMPTS {
         let delay = pto(in path);
-        if delay <= NO_DEADLINE -% route.sent_ns {
-            let retry = route.sent_ns +% delay;
-            if retry < route.deadline_ns {
-                return retry;
-            }
+        let retry = route.sent_ns +% delay;
+        // A sum that wrapped is past the clock's range.
+        if retry >= route.sent_ns && retry < route.deadline_ns {
+            return Option::Some(retry);
         }
     }
-    route.deadline_ns
+    Option::Some(route.deadline_ns)
 }
 
 fn begin(
@@ -400,7 +396,7 @@ fn timer(
         false,
         0,
         false,
-        NO_DEADLINE,
+        NO_IDLE_DEADLINE,
         true,
         route.deadline_ns,
         route.sent_ns,
@@ -640,11 +636,7 @@ pub fn route_feedback(
         }
     }
     if route.probing && route.candidate == from {
-        route.received = if wire_bytes > NO_DEADLINE -% route.received {
-            NO_DEADLINE
-        } else {
-            route.received +% wire_bytes
-        };
+        route.received = saturating_sum(route.received, wire_bytes);
     }
 }
 

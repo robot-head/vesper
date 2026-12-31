@@ -26,7 +26,14 @@ use @vesper/check-collect::floats::{
 };
 use @vesper/check-collect::prelude::{PARALLEL_FOR, needs_workers, uses_of};
 use @vesper/check-collect::widths::public_byte_order_source;
-use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
+use @vesper/check-data::names::{
+    APPEND_BUFFER_NAME,
+    ATOMIC_BOX_NAME,
+    ATOMIC_NAME,
+    GENERATED_PRELUDE_FILE,
+    GENERATOR_TRAIT_SOURCE_PREFIX,
+    SHARED_NAME,
+};
 use @vesper/check-data::util::{
     WorkVectors,
     find_byte,
@@ -48,10 +55,12 @@ use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_
 use @vesper/check-names-packages::load::{
     NO_ALLOC_MODULE,
     PACKAGE_PRIVATE_MODULE,
+    module_owner,
     simd_catalog_directory,
     simd_catalog_name,
 };
 use @vesper/front::lex::literal_end;
+use @vesper/loom-calculus::manifest_toml::empty_ceiling;
 use @vesper/loom-sources::{
     Pinned,
     activates,
@@ -250,11 +259,7 @@ const WIRE_DECODERS_HEADER_BYTES: u64 = 64;
 const WIRE_DECODERS_LIMIT: u64 = WIRE_DECODERS_RESERVE - WIRE_DECODERS_HEADER_BYTES;
 // The extension of a Vesper source file, which `include_str` does not read.
 const SOURCE_EXTENSION: Str = ".ves";
-const ATOMIC_NAME: Str = "Atomic";
 const MEMORY_ORDER_NAME: Str = "MemoryOrder";
-const SHARED_TYPE_NAME: Str = "Shared";
-const ATOMIC_BOX_TYPE_NAME: Str = "AtomicBox";
-const APPEND_BUFFER_TYPE_NAME: Str = "AppendBuffer";
 const TRACE_NAME: Str = "Trace";
 const ACTIVE_SPAN_NAME: Str = "ActiveSpan";
 const SPAN_CONTEXT_NAME: Str = "SpanContext";
@@ -574,6 +579,8 @@ struct SysModuleSpec {
     // Whether the workspace builds the module's `link static` archive, so
     // Loom.lock records no digest for it.
     workspace_archive: bool,
+    // Whether every build calls the module's library in the isolated tier.
+    isolation_required: bool,
 }
 
 // A module `mount_sys_modules` read for a target: its package, name, `.vsys`
@@ -583,6 +590,7 @@ struct MountedModule {
     pkg: u64,
     public: bool,
     workspace_archive: bool,
+    isolation_required: bool,
     name: ChunkSeq[u8],
     path: ChunkSeq[u8],
     source: ChunkSeq[u8],
@@ -664,6 +672,9 @@ const MANIFEST_SOURCES_KEY: Str = "c_sources";
 const MANIFEST_VISIBILITY_KEY: Str = "visibility";
 const MANIFEST_PUBLIC: Str = "pub";
 const MANIFEST_WORKSPACE_ARCHIVE_KEY: Str = "workspace_archive";
+const MANIFEST_ISOLATION_KEY: Str = "isolation";
+// The `isolation` that requires the isolated tier.
+const MANIFEST_ISOLATION_REQUIRED: Str = "mpk_required";
 
 // The string `key` of the table `table`; empty when it has none.
 fn manifest_text(in doc: Doc, table: u32, in key: Str) -> ChunkSeq[u8] {
@@ -744,6 +755,8 @@ fn manifest_modules(in doc: Doc, table: u32) -> ChunkSeq[SysModuleSpec] {
         let mut sources = ChunkSeq::new[ChunkSeq[u8]]();
         manifest_list(in doc, value, in MANIFEST_SOURCES_KEY, inout sources);
         let visibility = manifest_text(in doc, value, in MANIFEST_VISIBILITY_KEY);
+        let isolation = manifest_text(in doc, value, in MANIFEST_ISOLATION_KEY);
+        let required = MANIFEST_ISOLATION_REQUIRED.as_bytes();
         modules.push(
             sink SysModuleSpec {
                 name,
@@ -751,6 +764,7 @@ fn manifest_modules(in doc: Doc, table: u32) -> ChunkSeq[SysModuleSpec] {
                 sources,
                 public: eq_bytes(in visibility.as_slice(), in MANIFEST_PUBLIC.as_bytes()),
                 workspace_archive: manifest_flag(in doc, value, in MANIFEST_WORKSPACE_ARCHIVE_KEY),
+                isolation_required: eq_bytes(in isolation.as_slice(), in required),
             },
         );
     }
@@ -953,6 +967,7 @@ fn scan_mods(
 
 struct PkgNode {
     capped: bool,
+    pure: bool,
     name: ChunkSeq[u8],
     dir: ChunkSeq[u8],
     dep_names: ChunkSeq[ChunkSeq[u8]],
@@ -1035,6 +1050,7 @@ fn copy_modules(in src: Slice[SysModuleSpec]) -> ChunkSeq[SysModuleSpec] {
                     sources: joined_paths(in "".as_bytes(), in m.sources.as_slice()),
                     public: m.public,
                     workspace_archive: m.workspace_archive,
+                    isolation_required: m.isolation_required,
                 },
             );
         }
@@ -1094,6 +1110,7 @@ fn mount_module(in spec: SysModuleSpec, pkg: u64, triple: Str) -> Option[Mounted
             pkg,
             public: spec.public,
             workspace_archive: spec.workspace_archive,
+            isolation_required: spec.isolation_required,
             name: copy_bytes_seq(in spec.name),
             path: copy_bytes_seq(in spec.path),
             source: mount.declarations,
@@ -1202,6 +1219,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 indices.extend(in p.dep_indices.as_slice());
                 packages.push(sink PkgNode {
                     capped: p.capped,
+                    pure: p.pure,
                     name: copy_bytes_seq(in p.name),
                     dir: copy_bytes_seq(in p.dir),
                     dep_names: copy_byte_seqs(in p.dep_names.as_slice()),
@@ -1224,6 +1242,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 pkg: module.pkg,
                 public: module.public,
                 workspace_archive: module.workspace_archive,
+                isolation_required: module.isolation_required,
                 name: copy_bytes_seq(in module.name),
                 path: copy_bytes_seq(in module.path),
                 source: copy_bytes_seq(in module.source),
@@ -1667,6 +1686,7 @@ fn load_pkg_graph(
     {
         return Option::None;
     }
+    let pure = empty_ceiling(in mbytes.as_slice());
     if pkgs.is_empty() {
         keys.root.clear();
         keys.root.extend(in norm.as_slice());
@@ -1710,6 +1730,7 @@ fn load_pkg_graph(
                     sources: joined_paths(in norm.as_slice(), in m.sources.as_slice()),
                     public: m.public,
                     workspace_archive: m.workspace_archive,
+                    isolation_required: m.isolation_required,
                 },
             );
         }
@@ -1722,6 +1743,7 @@ fn load_pkg_graph(
     record_package(inout keys, idx, in norm.as_slice(), in manifest.name.as_slice());
     pkgs.push(sink PkgNode {
         capped: manifest.capped,
+        pure,
         name: manifest.name,
         dir: norm,
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -1786,6 +1808,7 @@ fn load_pkg_graph(
         idx,
         sink PkgNode {
             capped: manifest.capped,
+            pure,
             name: name_copy,
             dir: dir_copy,
             dep_names,
@@ -3640,21 +3663,21 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
             {
                 atomic = atomic | ATOMICS_USED;
             }
-            if b == b'A' && eq_bytes(in tok, in ATOMIC_BOX_TYPE_NAME.as_bytes()) {
+            if b == b'A' && eq_bytes(in tok, in ATOMIC_BOX_NAME.as_bytes()) {
                 if after_decl {
                     own_types = own_types | ATOMIC_BOX_USED;
                 } else {
                     atomic = atomic | ATOMIC_BOX_USED;
                 }
             }
-            if b == b'A' && eq_bytes(in tok, in APPEND_BUFFER_TYPE_NAME.as_bytes()) {
+            if b == b'A' && eq_bytes(in tok, in APPEND_BUFFER_NAME.as_bytes()) {
                 if after_decl {
                     own_types = own_types | APPEND_BUFFER_USED;
                 } else {
                     atomic = atomic | APPEND_BUFFER_USED;
                 }
             }
-            if b == b'S' && eq_bytes(in tok, in SHARED_TYPE_NAME.as_bytes()) {
+            if b == b'S' && eq_bytes(in tok, in SHARED_NAME.as_bytes()) {
                 // A bare `Shared` is often a user's own variant: the built-in
                 // type is named in a type (`Shared[..]`) or a path.
                 if after_decl {
@@ -4363,6 +4386,18 @@ pub fn mounted_libraries(in graph: PackageGraph) -> ChunkSeq[ChunkSeq[u8]] {
     libraries
 }
 
+// The library of each mounted module that every build calls in the isolated
+// tier (`isolation = "mpk_required"`), in mount order.
+pub fn isolation_required_libraries(in graph: PackageGraph) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut libraries = ChunkSeq::new[ChunkSeq[u8]]();
+    for module in graph.mounted.as_slice() {
+        if module.isolation_required && !module.library.is_empty() {
+            libraries.push(copy_bytes_seq(in module.library));
+        }
+    }
+    libraries
+}
+
 // The library of a mounted module for a build's link: the index of its
 // package, the package and module names, how it links, and the `c_sources` a
 // bundled one is built from.
@@ -4755,8 +4790,8 @@ pub fn load_lint_overlay(
     in discovered: Option[PackageGraph],
     in os: Slice[u8],
     in edits: Slice[ModuleOverlay],
+    in generated: ChunkSeq[GeneratedModule],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let generated = ChunkSeq::new[GeneratedModule]();
     let mut first_generated: u64 = 0;
     let mut share = false;
     let mut detail = ChunkSeq::new[u8]();
@@ -5259,6 +5294,7 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
     let mut pkgs = ChunkSeq::new[PkgNode]();
     pkgs.push(PkgNode {
         capped: false,
+        pure: false,
         name,
         dir: ChunkSeq::new[u8](),
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -7127,10 +7163,18 @@ fn encode_package_graph(
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
-                let mut word = m.pkg;
-                if m.package_private {
-                    word = word | PACKAGE_PRIVATE_MODULE;
-                }
+                // The synthetic prelude shares the root package index.
+                // Its declarations are available to every package.
+                let generated = match files.try_get(m.file) {
+                    Option::Some(source) =>
+                        source.display.as_slice().eq(in GENERATED_PRELUDE_FILE.as_bytes()),
+                    Option::None => false,
+                };
+                let pure = !generated && match pkgs.try_get(m.pkg) {
+                    Option::Some(owner) => owner.pure,
+                    Option::None => false,
+                };
+                let mut word = module_owner(m.pkg, m.package_private, pure);
                 if let Option::Some(package) = pkgs.try_get(m.pkg) {
                     if package.capped {
                         word = word | NO_ALLOC_MODULE;
@@ -7515,6 +7559,7 @@ test {
     fn fixture_package(in name: Str) -> PkgNode {
         PkgNode {
             capped: false,
+            pure: false,
             name: fixture_bytes(in name),
             dir: ChunkSeq::new[u8](),
             dep_names: ChunkSeq::new[ChunkSeq[u8]](),

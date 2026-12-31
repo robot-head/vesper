@@ -2,7 +2,7 @@
 // put and removed, the tree holds what the table holds, in key order, and
 // stays valid.
 test {
-    use self::{Key, Pages, TreeCfg, TreeError};
+    use self::{Key, PAGE_SIZE, Pages, TreeCfg, TreeError, Why};
     use self::entries::{Entries, entries_new, is_tomb, key_at, stride, word};
     use self::leaf::{
         COL_FIRST,
@@ -15,6 +15,8 @@ test {
         HEAD_WORDS,
     };
     use self::mem::{MemMap, mem_pager};
+    use self::page_format::HDR_LEVEL;
+    use self::pages::internal_child;
     use self::steps::{TAG_TEXT, TAG_U64};
     use self::tree::{Visitor, insert, new_leaf, remove, tree_check, visit};
 
@@ -34,7 +36,7 @@ test {
     const LEAVES: u64 = 8;
     const FIRST_PAGE: u64 = 1;
     const NCOLS: u64 = 2;
-    const NO_LIMIT: u64 = 18446744073709551615;
+    const LAST_INV_TS: u64 = 18446744073709551615;
 
     @derive(Arbitrary)
     copy enum TreeOp {
@@ -199,7 +201,7 @@ test {
         }
         let mut seen = Compare { table: copy, next: first, wrong: false };
         let from = Key { rowid: lo, inv_ts: 0 };
-        let to = Key { rowid: hi, inv_ts: NO_LIMIT };
+        let to = Key { rowid: hi, inv_ts: LAST_INV_TS };
         match visit(in pager, inout seen, NCOLS, root, from, to) {
             Result::Ok(_) => !seen.wrong && seen.next == end,
             Result::Err(_) => false,
@@ -306,5 +308,71 @@ test {
             }
         }
         scan_matches(in pager, root, in table, 0, ROWS)
+    }
+
+    fn test_tree_check_rejects_wrong_child_level() -> bool {
+        let cfg = TreeCfg { fanout: MIN_FANOUT, leaf_max: MIN_LEAF };
+        let mut tags = ChunkSeq::new[u8]();
+        tags.push(wrapping_u8(TAG_U64));
+        tags.push(wrapping_u8(TAG_TEXT));
+        let mut pager = mem_pager(FIRST_PAGE);
+        let mut root = match new_leaf(inout pager, in tags.as_slice(), cfg) {
+            Result::Ok(id) => id,
+            Result::Err(_) => return false,
+        };
+        for rowid in 1..(MIN_LEAF +% 2) {
+            let e = one_version(Version {
+                rowid,
+                inv_ts: 0,
+                tomb: false,
+                number: rowid,
+                text_len: 0,
+            });
+            root = match insert(inout pager, cfg, in tags.as_slice(), root, in e, 0) {
+                Result::Ok(next) => next,
+                Result::Err(_) => return false,
+            };
+        }
+        match tree_check(in pager, root, in tags.as_slice()) {
+            Result::Ok(shape) => if shape.height != 2 || shape.versions != MIN_LEAF +% 1 {
+                return false;
+            },
+            Result::Err(_) => return false,
+        }
+        // A height-two tree must have root level 1. A root which advertises
+        // level 2 has the same separators and leaf links but wrong child levels.
+        let offset = root *% PAGE_SIZE +% HDR_LEVEL;
+        pager.frames.try_set(offset, 2);
+        if !wrong_child_level(in pager, root, in tags.as_slice()) {
+            return false;
+        }
+        // An internal node cannot have the leaf level.
+        pager.frames.try_set(offset, 0);
+        if !wrong_child_level(in pager, root, in tags.as_slice()) {
+            return false;
+        }
+        pager.frames.try_set(offset, 1);
+        let root_start = root *% PAGE_SIZE;
+        let child = internal_child(in pager.frames[root_start..root_start +% PAGE_SIZE], 0);
+        let child_offset = child *% PAGE_SIZE +% HDR_LEVEL;
+        pager.frames.try_set(child_offset, 1);
+        if !wrong_child_level(in pager, root, in tags.as_slice()) {
+            return false;
+        }
+        pager.frames.try_set(child_offset, 0);
+        match tree_check(in pager, root, in tags.as_slice()) {
+            Result::Ok(shape) => shape.height == 2 && shape.versions == MIN_LEAF +% 1,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn wrong_child_level(in pager: Pages[MemMap], root: u64, in tags: Slice[u8]) -> bool {
+        match tree_check(in pager, root, in tags) {
+            Result::Err(e) => match e.why {
+                Why::ChildLevel => true,
+                _ => false,
+            },
+            Result::Ok(_) => false,
+        }
     }
 }

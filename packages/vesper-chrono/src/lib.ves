@@ -1,6 +1,43 @@
-// @vesper/chrono: flight recording, time-travel queries and obligation
-// lineage. The functions below are exports over plain words and slices, which
-// tests/goldens/chrono replays.
+// Chapter 23's portable entry points. Use the named modules for
+// recorder configuration, page tracking and hardware trace decoding.
+pub use self::flight::{
+    Chrono,
+    ChronoTape,
+    CircularDmaRing,
+    ClockSample,
+    ClockSource,
+    with_clock,
+    EvidenceVector,
+    FlightError,
+    FlightLog,
+    prepare_tape,
+    production_shard,
+    replay_lexical,
+    replay_worker,
+    seal_shard,
+};
+pub use self::lineage::ObligationHop;
+pub use self::session::{
+    ChronoReplay,
+    ReplayError,
+    ReplaySession,
+    active_cursor,
+    close_session,
+    diagnose,
+    last_mutator,
+    open_bundle,
+    query_linear_lineage,
+    reverse_next,
+    reverse_step,
+    reverse_watch_inout,
+    seek,
+    step_back,
+    with_chrono_replay,
+};
+pub use self::wire::{ChronoEventWireHeader, TraceCursor};
+
+// The scalar exports below retain their low-level index representation
+// for native clients and tests/goldens/chrono.
 use @vesper/chrono-arena::{dirty_shards, is_power_of_two};
 use @vesper/chrono-bundle::ring::{record_effect_digest, record_obligation_internal};
 use self::bundle::{BundleLimits, default_limits, export_bundle, open_bundle_detail};
@@ -26,7 +63,7 @@ use self::redact::{
 };
 use self::replay::{
     ReplayBundle,
-    ReplaySession,
+    ReplaySession as ReplayIndex,
     ReplayWindow,
     ReverseCursor,
     cursor_at,
@@ -37,8 +74,8 @@ use self::replay::{
     query_linear_lineage_into,
     record_is_redacted,
     reverse_cursor,
-    reverse_watch_inout,
-    seek,
+    reverse_watch_inout as index_watch,
+    seek as index_seek,
     seek_cursor,
 };
 use self::ring::{
@@ -64,7 +101,7 @@ use self::timeline::{
     record_inout_write as index_write,
     record_snapshot,
 };
-use self::wire::{ObligationHopWire, TraceCursor, encode_obligation_hop, obligation_hop_bytes};
+use self::wire::{ObligationHopWire, append_obligation_hop, obligation_hop_bytes};
 use self::x86::x86_decode as x86_decode_into;
 
 use self::mutable_lineage::{
@@ -443,30 +480,30 @@ fn cap_is_ws(b: u8) -> bool {
     b == CAP_ASCII_SPACE || b == CAP_ASCII_TAB || b == CAP_ASCII_LF || b == CAP_ASCII_CR
 }
 
-fn cap_parse_u32_dec(in s: Slice[u8], start: u64, end: u64) -> u64 {
+fn cap_parse_u32_dec(in s: Slice[u8], start: u64, end: u64) -> Option[u64] {
     let mut s0: u64 = start;
     if s0 < end && cap_byte_at(in s, s0) == CAP_ASCII_PLUS {
         s0 = s0 +% 1;
     }
     if s0 >= end {
-        return CHRONO_U64_MAX;
+        return Option::None;
     }
     let mut acc: u64 = 0;
     for i in s0..end {
         let b: u8 = cap_byte_at(in s, i);
         if b < CAP_ASCII_ZERO || b > CAP_ASCII_NINE {
-            return CHRONO_U64_MAX;
+            return Option::None;
         }
         let d: u64 = widen_u64(b -% CAP_ASCII_ZERO);
         if acc > (CHRONO_U32_MAX -% d) / CAP_DECIMAL_BASE {
-            return CHRONO_U64_MAX;
+            return Option::None;
         }
         acc = acc *% CAP_DECIMAL_BASE +% d;
         if acc > CHRONO_U32_MAX {
-            return CHRONO_U64_MAX;
+            return Option::None;
         }
     }
-    acc
+    Option::Some(acc)
 }
 
 // `capture::parse_format`: parses `config:10` or `config:0-3` into a `u64` bitmask, or 0 if invalid.
@@ -508,18 +545,16 @@ pub fn chrono_capture_parse_format(in text: Slice[u8]) -> u64 {
             break;
         }
     }
-    let mut lo: u64 = 0;
-    let mut hi: u64 = 0;
-    if found_dash {
-        lo = cap_parse_u32_dec(in text, p, dash);
-        hi = cap_parse_u32_dec(in text, (dash +% 1), end);
-    } else {
-        lo = cap_parse_u32_dec(in text, p, end);
-        hi = lo;
-    }
-    if lo == CHRONO_U64_MAX || hi == CHRONO_U64_MAX {
-        return 0;
-    }
+    let low_end = if found_dash { dash } else { end };
+    let high_start = if found_dash { dash +% 1 } else { p };
+    let parsed = (
+        cap_parse_u32_dec(in text, p, low_end),
+        cap_parse_u32_dec(in text, high_start, end),
+    );
+    let (lo, hi) = match parsed {
+        (Option::Some(lo), Option::Some(hi)) => (lo, hi),
+        _ => return 0,
+    };
     if lo > hi || hi >= CAP_U64_BITS {
         return 0;
     }
@@ -678,7 +713,7 @@ pub fn chrono_replay_open(
     in key: Slice[u8],
     limits: BundleLimits,
     inout index_detail: ChunkSeq[u64],
-) -> ReplaySession eff [Fail[ReplayOpenFault]] {
+) -> ReplayIndex eff [Fail[ReplayOpenFault]] {
     let mut detail: u64 = 0;
     let bundle = match open_bundle_detail(in bytes, in key, limits, inout detail) {
         Result::Err(code) => return Fail::raise(ReplayOpenFault::BundleRejected(code, detail)),
@@ -726,19 +761,26 @@ pub fn chrono_replay_window(
     plan_indexed_replay(in timeline, in redactions, first, next, seq, snapshots)
 }
 
-pub fn chrono_replay_cursor(in session: ReplaySession) -> TraceCursor {
+pub fn chrono_replay_cursor(in session: ReplayIndex) -> TraceCursor {
     session.cursor
 }
 
-pub fn chrono_replay_first(in session: ReplaySession) -> u64 {
+pub fn chrono_replay_first(in session: ReplayIndex) -> u64 {
     session.bundle.first_seq
 }
 
 pub fn chrono_replay_seek(
-    inout session.{bundle.first_seq, bundle.next_seq, cursor, timeline}: ReplaySession,
+    inout session.{
+        bundle.first_seq,
+        bundle.next_seq,
+        cursor,
+        hardware.anchor,
+        hardware.selected,
+        timeline
+    }: ReplayIndex,
     seq: u64,
 ) -> Result[TraceCursor, u32] {
-    seek(inout session, seq)
+    index_seek(inout session, seq)
 }
 
 pub fn chrono_replay_reverse_cursor(
@@ -749,11 +791,8 @@ pub fn chrono_replay_reverse_cursor(
     reverse_cursor(in timeline, in writes, before)
 }
 
-pub fn chrono_replay_reverse(
-    inout session.{cursor, timeline}: ReplaySession,
-    place: u64,
-) -> Result[TraceCursor, u32] {
-    reverse_watch_inout(inout session, place)
+pub fn chrono_replay_reverse(inout session: ReplayIndex, place: u64) -> Result[TraceCursor, u32] {
+    index_watch(inout session, place)
 }
 
 pub fn chrono_replay_chain(
@@ -786,10 +825,12 @@ pub fn chrono_replay_encode_hops(
     if remaining < hops.len() || remaining > scratch.len() / width {
         return false;
     }
+    let mut bytes = ChunkSeq::with_capacity[u8](width);
     for i in 0..hops.len() {
         match hops.try_get(i) {
             Option::Some(hop) => {
-                let bytes = encode_obligation_hop(hop);
+                bytes.truncate(0);
+                append_obligation_hop(inout bytes, hop);
                 scratch.try_copy_from(i *% width, in bytes.as_slice());
             },
             Option::None => return false,
@@ -798,7 +839,7 @@ pub fn chrono_replay_encode_hops(
     true
 }
 
-pub fn chrono_replay_lineage(in session: ReplaySession, id: u64, capacity: u64) -> ChunkSeq[u8]
+pub fn chrono_replay_lineage(in session: ReplayIndex, id: u64, capacity: u64) -> ChunkSeq[u8]
     eff [Fail[u32]] {
     match query_linear_lineage_into(in session, id, capacity) {
         Result::Ok(bytes) => bytes,
@@ -812,7 +853,7 @@ pub fn chrono_replay_lineage(in session: ReplaySession, id: u64, capacity: u64) 
 }
 
 pub fn chrono_replay_plan(
-    in session: ReplaySession,
+    in session: ReplayIndex,
     seq: u64,
     snapshots: bool,
     inout image: ChunkSeq[u8],
@@ -850,7 +891,7 @@ fn replay_copy(inout dst: Slice[u8], at: u64, in src: Slice[u8]) {
 }
 
 pub fn chrono_replay_batch(
-    in session: ReplaySession,
+    in session: ReplayIndex,
     start: u64,
     last: u64,
     inout payload: ChunkSeq[u8],
@@ -1002,9 +1043,8 @@ pub fn chrono_checkpoint_encode(
     let mut journal = ChunkSeq::new[JournalEntry]();
     let mut at: u64 = 0;
     for i in 0..entries.len() {
-        let entry = match entries.try_get(i) {
-            Option::Some(value) => value,
-            Option::None => return false,
+        let Option::Some(entry) = entries.try_get(i) else {
+            return false;
         };
         if entry.tag > CANCELLED || entry.len > CHRONO_U32_MAX || entry.len > frames.len() -% at {
             return false;
@@ -1127,13 +1167,11 @@ fn same_words(in a: Slice[StackWord], in b: Slice[StackWord]) -> bool {
         return false;
     }
     for i in 0..a.len() {
-        let left = match a.try_get(i) {
-            Option::Some(word) => word,
-            Option::None => return false,
+        let Option::Some(left) = a.try_get(i) else {
+            return false;
         };
-        let right = match b.try_get(i) {
-            Option::Some(word) => word,
-            Option::None => return false,
+        let Option::Some(right) = b.try_get(i) else {
+            return false;
         };
         if left.slot != right.slot || left.target != right.target {
             return false;
