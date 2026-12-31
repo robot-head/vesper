@@ -3,10 +3,10 @@
 // below can observe the view. In particular it cannot become a mutable
 // place, an owned argument, a return value, or a closure capture.
 
-use @vesper/check-data::names::{CHECKED_INDEX, Names};
+use @vesper/check-data::names::{BLACK_BOX, CHECKED_INDEX, Names};
 use @vesper/check-data::types::{TyKind, TyPass, Types};
 use @vesper/check-data::util::n32;
-use @vesper/place-ir-lower::ast::{Ast, Ex, FnR, PT_MUTABLE, Pt};
+use @vesper/place-ir-lower::ast::{Ast, Ex, FnR, PT_MUTABLE, Pt, X_BINARY, X_INDEX, X_UNARY};
 use @vesper/place-ir::codes::{Lit, Pat};
 use self::facts::children;
 
@@ -94,8 +94,16 @@ fn read_intrinsic(in names: Names, callee: Ex, argc: u64) -> bool {
     if argc == 0 {
         names.spells(method, in "len".as_bytes())
     } else if argc == 1 {
+        // A checked endian read copies a scalar into Option. Neither the
+        // base address nor a writable view escapes, including on a short tail.
         names.spells(method, in "try_get".as_bytes())
             || names.spells(method, in CHECKED_INDEX.as_bytes())
+            || names.spells(method, in "try_read_u16_le".as_bytes())
+            || names.spells(method, in "try_read_u16_be".as_bytes())
+            || names.spells(method, in "try_read_u32_le".as_bytes())
+            || names.spells(method, in "try_read_u32_be".as_bytes())
+            || names.spells(method, in "try_read_u64_le".as_bytes())
+            || names.spells(method, in "try_read_u64_be".as_bytes())
     } else {
         false
     }
@@ -176,6 +184,58 @@ fn check_expr(
     valid
 }
 
+// A barrier preserves a read-only view. A range can only narrow it.
+// Validate the bounds in the original environment, before the new
+// binding shadows anything. No store or escaping borrow is permitted.
+fn readonly_value(
+    inout check: ViewCheck,
+    in a: Ast,
+    in names: Names,
+    in types: Types,
+    value: u64,
+) -> bool {
+    let mut e = a.ex(value);
+    if e.kind == X_UNARY && names.spells(n32(e.a), in BLACK_BOX.as_bytes()) {
+        e = a.ex(e.b);
+    }
+    if byte_literal(e) {
+        return true;
+    }
+    if e.kind != X_INDEX {
+        return false;
+    }
+    let base = a.ex(e.a);
+    let binding = readonly_index(in check, base);
+    if !byte_literal(base) && (binding == NONE64 || binding < check.closure_env) {
+        return false;
+    }
+    let range = a.ex(e.b);
+    range.kind == X_BINARY
+        && names.spells(n32(range.a), in "..".as_bytes())
+        && check_expr(inout check, in a, in names, in types, range.b)
+        && check_expr(inout check, in a, in names, in types, range.c)
+}
+
+// The first operand of a vector load is borrowed, never written.
+// Never recognize a user function, a store, or an inout argument here.
+fn vector_read(inout check: ViewCheck, in a: Ast, in names: Names, in types: Types, e: Ex) -> bool {
+    if e.n == 0 || wrapping_u8(a.x(e.b)) != TyPass::In {
+        return false;
+    }
+    let first = a.ex(a.x(e.b +% 1));
+    let binding = readonly_index(in check, first);
+    if !byte_literal(first) && (binding == NONE64 || binding < check.closure_env) {
+        return false;
+    }
+    for i in 1..e.n {
+        let arg = a.x(e.b +% i *% PAIR_WORDS +% 1);
+        if !check_expr(inout check, in a, in names, in types, arg) {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_node(inout check: ViewCheck, in a: Ast, in names: Names, in types: Types, e: Ex) -> bool {
     if byte_literal(e) || readonly_index(in check, e).is_some() {
         return false;
@@ -184,6 +244,14 @@ fn check_node(inout check: ViewCheck, in a: Ast, in names: Names, in types: Type
         let callee = a.ex(e.a);
         if callee.kind == X_NAME && binding_index(in check, n32(callee.a)).is_none() {
             let index = a.fn_index(n32(callee.a));
+            if index == NONE64
+                && (names.spells(n32(callee.a), in "VVec::load_masked".as_bytes())
+                    || names.spells(n32(callee.a), in "Vec::load_masked".as_bytes())
+                    || names.spells(n32(callee.a), in "Vec::load".as_bytes()))
+                && vector_read(inout check, in a, in names, in types, e)
+            {
+                return true;
+            }
             if index != NONE64 {
                 let f = a.function(index);
                 if f.has_body {
@@ -248,10 +316,10 @@ fn check_node(inout check: ViewCheck, in a: Ast, in names: Names, in types: Type
             let value = a.x(at +% PAIR_WORDS);
             let p = a.pt(pat);
             let readonly = is_let
-                && byte_literal(a.ex(value))
                 && p.kind == Pat::Bind
                 && p.b != PT_MUTABLE
-                && readonly_annotation(in names, in types, p);
+                && readonly_annotation(in names, in types, p)
+                && readonly_value(inout check, in a, in names, in types, value);
             if !readonly && !check_expr(inout check, in a, in names, in types, value) {
                 return false;
             }

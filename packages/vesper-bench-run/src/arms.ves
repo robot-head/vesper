@@ -2,8 +2,8 @@
 // compiler answered: each kernel library loaded (native_kernel.rs
 // `load_image`) and each arm named as the report names it.
 use @vesper-std/fs::{arch, arch_aarch64};
-use @vesper/bench-compile::{Compiled, image_of};
-use @vesper/bench-kernel::{Kernel, KernelError, load_linked, unload};
+use @vesper/bench-compile::{Compiled, image_of, static_heap_free};
+use @vesper/bench-kernel::{Kernel, KernelError, load_layouts, load_sized, unload};
 use @vesper/bench-kpc::{KPC_OPENED, kpc_close, kpc_none, open_detail};
 use @vesper/bench-pmu::{
     PerfGroup,
@@ -15,9 +15,10 @@ use @vesper/bench-pmu::{
 };
 use @vesper/bench-time::allocation_counters;
 use @vesper/tool-answer::{Span, as_u64, member};
-use @vesper/tool-bench-kit::options::{Options, Provider};
+use @vesper/tool-bench-kit::options::{Options, Provider, layout_count};
 use self::Outcome;
 use self::asm::asm_extras;
+use self::causal::run_causal;
 use self::errors::kernel_error_text;
 use self::events::{close_events, open_events, plan_new};
 use self::observed::open_rdpmc_pages;
@@ -46,14 +47,34 @@ const IMAGE_NOT_LOADED_SEPARATOR: Str = ": ";
 
 // Load the kernel of `c`: its error as the Rust tool words it, without the
 // arm's label.
-pub fn load_arm(in c: Compiled, counters: bool, inout message: ChunkSeq[u8]) -> Option[Kernel]
-    eff [Ffi[BenchImage]] {
-    let image = match image_of(in c, inout message) {
-        Option::Some(i) => i,
-        Option::None => return Option::None,
-    };
-    match load_linked(in image.path.as_slice(), in image.symbol.as_slice(), image.kind, counters) {
-        Result::Ok(kernel) => Option::Some(kernel),
+pub fn load_arm(
+    in c: Compiled,
+    counters: bool,
+    layouts: u64,
+    slots: u64,
+    inout message: ChunkSeq[u8],
+) -> Option[Kernel] eff [Ffi[BenchImage], Ffi[host_memory]] {
+    let image = image_of(in c, inout message)?;
+    match load_sized(
+        in image.path.as_slice(),
+        in image.symbol.as_slice(),
+        image.kind,
+        counters,
+        slots,
+    ) {
+        Result::Ok(loaded) => {
+            let mut kernel = loaded;
+            if layouts > 0
+                && !load_layouts(inout kernel, in image.symbol.as_slice(), image.kind, layouts)
+            {
+                let _ = unload(sink kernel);
+                message.extend(
+                    in "could not verify cache-line-aligned benchmark entry offsets".as_bytes()
+                );
+                return Option::None;
+            }
+            Option::Some(kernel)
+        },
         Result::Err(e) => {
             message.clear();
             if e == KernelError::ImageUnavailable {
@@ -136,12 +157,32 @@ pub fn measure_arms(
     inout outcome: Outcome,
     inout error: ChunkSeq[u8],
 ) -> Timed
-    eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
-    let baseline = match load_arm(in base, o.expect_zero_alloc, inout error) {
+    eff [
+        Ffi[BenchImage],
+        Ffi[host_memory],
+        Ffi[StdProcess],
+        Ffi[StdFs],
+        Ffi[perf_sys],
+        Ffi[pmc_sys],
+        Ffi[KpcSys]
+    ] {
+    let mut baseline = match load_arm(
+        in base,
+        o.expect_zero_alloc,
+        layout_count(in o),
+        o.iterations,
+        inout error,
+    ) {
         Option::Some(k) => k,
         Option::None => return Timed::BaselineNotLoaded,
     };
-    let candidate = match load_arm(in cand, o.expect_zero_alloc, inout error) {
+    let mut candidate = match load_arm(
+        in cand,
+        o.expect_zero_alloc,
+        layout_count(in o),
+        o.iterations,
+        inout error,
+    ) {
         Option::Some(k) => k,
         Option::None => {
             let _ = unload(sink baseline);
@@ -149,6 +190,7 @@ pub fn measure_arms(
         },
     };
     let mut extras = extras_new();
+    extras.heap_free = static_heap_free(in cand);
     extras.cas.extend(in o.cas.as_slice());
     if (o.asm || o.expect_vectorized)
         && !asm_extras(in o, in base, in cand, inout extras, inout error)
@@ -157,13 +199,29 @@ pub fn measure_arms(
         let _ = unload(sink candidate);
         return Timed::TimedFailed;
     }
+    if o.causal
+        && !run_causal(in o, in cand, inout baseline, inout candidate, inout extras, inout error)
+    {
+        let _ = unload(sink baseline);
+        let _ = unload(sink candidate);
+        return Timed::TimedFailed;
+    }
+    let base_info = arm_info(in base, in baseline_label);
+    let cand_info = arm_info(in cand, in o.path.as_slice());
     let mut group = no_group();
     let mut why = unavailable(Reason::UnsupportedPlatform, in "perf_event_open");
     let kpc = o.pmu && o.provider == Provider::ProviderKpc;
     if o.pmu && !kpc && !open_core(o.provider, inout group, inout why) {
         let _ = unload(sink baseline);
         let _ = unload(sink candidate);
-        write_unavailable_outcome(o.metric, o.provider, in why, in extras, inout outcome);
+        write_unavailable_outcome(
+            in o,
+            in why,
+            in extras,
+            in base_info,
+            in cand_info,
+            inout outcome,
+        );
         return Timed::TimedDone;
     }
     // The RDPMC provider also maps and verifies its pages before measuring.
@@ -180,7 +238,14 @@ pub fn measure_arms(
         perf_group_close(group);
         let _ = unload(sink baseline);
         let _ = unload(sink candidate);
-        write_unavailable_outcome(o.metric, o.provider, in why, in extras, inout outcome);
+        write_unavailable_outcome(
+            in o,
+            in why,
+            in extras,
+            in base_info,
+            in cand_info,
+            inout outcome,
+        );
         return Timed::TimedDone;
     }
     // The kpc provider opens its counting session (restored when it closes).
@@ -199,7 +264,14 @@ pub fn measure_arms(
         let _ = unload(sink baseline);
         let _ = unload(sink candidate);
         let why = kpc_unavailable(kpc_status);
-        write_unavailable_outcome(o.metric, o.provider, in why, in extras, inout outcome);
+        write_unavailable_outcome(
+            in o,
+            in why,
+            in extras,
+            in base_info,
+            in cand_info,
+            inout outcome,
+        );
         return Timed::TimedDone;
     }
     let mut plan = plan_new();
@@ -209,8 +281,6 @@ pub fn measure_arms(
     // Allocation evidence needs the counters of both kernels; without them the
     // run still goes ahead and the report says the evidence is unavailable.
     let counting = o.expect_zero_alloc && allocation_counters(in baseline, in candidate);
-    let base_info = arm_info(in base, in baseline_label);
-    let cand_info = arm_info(in cand, in o.path.as_slice());
     let ran = run_time(
         in o,
         sink baseline,

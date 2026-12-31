@@ -3,7 +3,6 @@
 // (`source_guard`), then the scalar profile of the parsed module
 // (`scalar_source`). Each answers None when the source passes, else the
 // refusal Rust words.
-use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
     Ast,
     expr_at,
@@ -12,10 +11,13 @@ use @vesper/ast::{
     lit_at,
     none,
     pat_at,
+    push_symbol,
     symbol_eq,
     symbol_eq_bytes,
     type_at,
 };
+use @vesper/ast::benchmark::{ISA_SUPPORTED, benchmark_signature, scalar_type, vector_type};
+use @vesper/check-core-typing::vectors::is_vector_operation;
 use @vesper/editor-guard::nodes::{
     EXPR_ASSIGN,
     EXPR_BINARY,
@@ -36,14 +38,10 @@ use @vesper/editor-guard::nodes::{
     PAT_BIND,
     STMT_LET,
     TYPE_INFER,
-    TYPE_NAMED,
-    TYPE_TUPLE,
     arg_at,
-    effect_at,
     effects_at,
     fn_at,
     item_at,
-    param_at,
     stmt_at,
 };
 use @vesper/front::Diags;
@@ -270,17 +268,6 @@ pub fn dispatches_unlike_evaluator(in ast: Ast) -> bool {
     false
 }
 
-// The primitive scalar names a bench signature may use.
-fn primitive_name(in ast: Ast, sym: u32) -> bool {
-    symbol_eq(in ast, sym, in "i64")
-        || symbol_eq(in ast, sym, in "u8")
-        || symbol_eq(in ast, sym, in "u32")
-        || symbol_eq(in ast, sym, in "u64")
-        || symbol_eq(in ast, sym, in "f64")
-        || symbol_eq(in ast, sym, in "bool")
-        || symbol_eq(in ast, sym, in "Unit")
-}
-
 // The wrapping intrinsics a bench kernel may call (`WRAPPING_INTRINSICS`).
 fn wrapping_intrinsic(in ast: Ast, sym: u32) -> bool {
     symbol_eq(in ast, sym, in "wrapping_add")
@@ -288,12 +275,8 @@ fn wrapping_intrinsic(in ast: Ast, sym: u32) -> bool {
         || symbol_eq(in ast, sym, in "wrapping_mul")
 }
 
-// The portable fixed-width SIMD surface (§14.3) a kernel may call, and the
-// effect its operations need.
-const VECTOR_PREFIX: Str = "Vec::";
-const MASK_PREFIX: Str = "Mask::";
-const ISA_SUPPORTED: Str = "Isa::supported";
-const ISA_EFFECT: Str = "Isa";
+// The type names of the fixed-width SIMD surface (§14.3), which only a
+// local may have.
 pub const VECTOR_TYPE: Str = "Vec";
 pub const MASK_TYPE: Str = "Mask";
 // The profiles a host may answer differently from the evaluator. Baseline128
@@ -303,54 +286,6 @@ const AVX512_PROFILE: Str = "Avx512";
 const SVE2_PROFILE: Str = "Sve2";
 const RVV1_PROFILE: Str = "Rvv1";
 
-// Whether the symbol's text starts with `prefix`.
-fn symbol_starts(in ast: Ast, sym: u32, in prefix: Str) -> bool {
-    let (start, end) = ast.names.span(symbol_from_id(sym));
-    let want = prefix.as_bytes();
-    if (end -% start) < want.len() {
-        return false;
-    }
-    for i in 0..want.len() {
-        if ast.names.text_byte(start +% i) != want.try_get(i) {
-            return false;
-        }
-    }
-    true
-}
-
-// A SIMD operation or the profile probe.
-fn vector_intrinsic(in ast: Ast, sym: u32) -> bool {
-    symbol_eq(in ast, sym, in ISA_SUPPORTED)
-        || symbol_starts(in ast, sym, in VECTOR_PREFIX)
-        || symbol_starts(in ast, sym, in MASK_PREFIX)
-}
-
-// A vector or mask type, which only a local may have.
-fn vector_type(in ast: Ast, ty: u32) -> bool {
-    let node = type_at(in ast, ty);
-    node.kind == TYPE_NAMED
-        && (symbol_eq(in ast, node.a, in VECTOR_TYPE) || symbol_eq(in ast, node.a, in MASK_TYPE))
-}
-
-// Whether a function's effect row names nothing but `Isa` profiles, which
-// pick instructions and do nothing observable.
-fn only_isa(in ast: Ast, row: u32) -> bool {
-    if row == none() {
-        return true;
-    }
-    let effects = effects_at(in ast, row);
-    if effects.tail != none() {
-        return false;
-    }
-    for i in 0..list_len(in ast, effects.instances) {
-        let effect = effect_at(in ast, list_at(in ast, effects.instances, i));
-        if !symbol_eq(in ast, effect.name, in ISA_EFFECT) {
-            return false;
-        }
-    }
-    true
-}
-
 // The scalar walk's stack: each pending expression and its depth.
 struct Walk {
     functions: ChunkSeq[u8],
@@ -358,20 +293,11 @@ struct Walk {
     depths: ChunkSeq[u64],
 }
 
-// `primitive`: Unit (the empty tuple) or a primitive scalar name.
-fn primitive(in ast: Ast, ty: u32) -> bool {
-    let node = type_at(in ast, ty);
-    if node.kind == TYPE_TUPLE {
-        return list_len(in ast, node.a) == 0;
-    }
-    node.kind == TYPE_NAMED && list_len(in ast, node.b) == 0 && primitive_name(in ast, node.a)
-}
-
-// Whether a `let` annotation is absent, inferred, primitive or a vector.
+// Whether a `let` annotation is absent, inferred, a primitive or a vector.
 fn annotation_ok(in ast: Ast, ty: u32) -> bool {
     ty == none()
         || type_at(in ast, ty).kind == TYPE_INFER
-        || primitive(in ast, ty)
+        || scalar_type(in ast, ty)
         || vector_type(in ast, ty)
 }
 
@@ -390,8 +316,8 @@ fn mark(inout table: ChunkSeq[u8], sym: u32) {
     let _ = table.try_set(slot, 1);
 }
 
-// Every item a function with a nongeneric, primitive signature that is pure
-// but for `Isa`.
+// Every item a function with a closed signature (`benchmark_signature`).
+// An `Isa` helper is reached by a checked dispatch.
 fn signature_refusal(in ast: Ast, inout todo: Walk) -> Option[u64] {
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(none()));
@@ -399,16 +325,7 @@ fn signature_refusal(in ast: Ast, inout todo: Walk) -> Option[u64] {
             return Option::Some(FUNCTIONS_ONLY);
         }
         let f = fn_at(in ast, item.node);
-        let mut pure = only_isa(in ast, f.effects);
-        for p in 0..list_len(in ast, f.params) {
-            let param = param_at(in ast, list_at(in ast, f.params, p));
-            pure = pure && primitive(in ast, param.ty);
-        }
-        if list_len(in ast, f.generics) != 0
-            || f.body == none()
-            || !pure
-            || !primitive(in ast, f.result)
-        {
+        if !benchmark_signature(in ast, f) {
             return Option::Some(SIGNATURE_UNSUPPORTED);
         }
         mark(inout todo.functions, f.name);
@@ -517,8 +434,11 @@ fn call_refusal(
     if c.kind != EXPR_NAME {
         return Option::Some(INDIRECT_CALL);
     }
-    let simd = !known && vector_intrinsic(in ast, c.a);
-    if !simd && (list_len(in ast, types) != 0 || (!known && !wrapping_intrinsic(in ast, c.a))) {
+    let mut spelling = ChunkSeq::new[u8]();
+    push_symbol(in ast, c.a, inout spelling);
+    let vector = !known
+        && (symbol_eq(in ast, c.a, in ISA_SUPPORTED) || is_vector_operation(in spelling));
+    if !vector && (list_len(in ast, types) != 0 || (!known && !wrapping_intrinsic(in ast, c.a))) {
         return Option::Some(UNKNOWN_CALL);
     }
     match add(inout todo, visited, callee, child) {

@@ -304,6 +304,20 @@ copy struct SigItem {
     arg: AbiParam,
 }
 
+// Function indices in breadth-first order, and the inverse mapping.
+// Inspect and replicate the same graph of emitted direct calls. A helper
+// removed by optimization has no relocation from the entry.
+pub struct EntryFunctions {
+    members: ChunkSeq[u32],
+    indices: ChunkSeq[u32],
+}
+
+impl EntryFunctions {
+    pub fn includes(in self, id: u64) -> bool {
+        self.indices.try_get(id).unwrap_or(NONE) != NONE
+    }
+}
+
 copy struct FuncDecl {
     name: u64,
     name_len: u64,
@@ -314,6 +328,10 @@ copy struct FuncDecl {
     code: u64,
     code_len: u64,
     alignment: u64,
+    // A nonzero modulus places this function at a specified offset
+    // within an aligned text page. Ordinary functions keep zero.
+    modulus: u64,
+    residue: u64,
     reloc: u64,
     relocs: u64,
     // DWARF FDE instructions or Windows UNWIND_INFO in `Module::unwinds`.
@@ -505,6 +523,8 @@ pub fn copy_module(in m: Module) -> Module {
                 code: d.code,
                 code_len: d.code_len,
                 alignment: d.alignment,
+                modulus: d.modulus,
+                residue: d.residue,
                 reloc: d.reloc,
                 relocs: d.relocs,
                 dwarf: d.dwarf,
@@ -1506,6 +1526,8 @@ impl Module {
             } else {
                 X86_FUNCTION_ALIGNMENT
             },
+            modulus: 0,
+            residue: 0,
             reloc: 0,
             relocs: 0,
             dwarf: false,
@@ -2162,6 +2184,137 @@ impl Module {
         true
     }
 
+    // All references use the data id until placement. Raising the
+    // alignment here also covers literal data pooled across functions.
+    pub fn align_readonly(inout self.{datas}: Module, minimum: u64) -> bool {
+        if !is_power_of_two(minimum) {
+            return false;
+        }
+        for i in 0..self.datas.len() {
+            let mut d = match self.datas.try_get(i) {
+                Option::Some(v) => v,
+                Option::None => return false,
+            };
+            if d.defined && !d.writable && d.align < minimum {
+                d.align = minimum;
+                self.datas[? i] = d;
+            }
+        }
+        true
+    }
+
+    // Follow only defined functions. Imports, libcalls and data retain
+    // their identity including the allocation counters shared by all copies.
+    pub fn entry_functions(in self, in symbol: Slice[u8]) -> Option[EntryFunctions] {
+        let root = self.find(in symbol, true);
+        let entry = self.funcs.try_get(w(root))?;
+        if !entry.defined {
+            return Option::None;
+        }
+        let mut indices = ChunkSeq::new[u32]();
+        indices.resize(self.funcs.len(), NONE);
+        let mut members = ChunkSeq::new[u32]();
+        members.push(root);
+        indices[? w(root)] = 0;
+        let mut pos: u64 = 0;
+        while pos < members.len() {
+            let body = self.funcs.try_get(w(members.try_get(pos)?))?;
+            for r in 0..body.relocs {
+                let rel = self.relocation((body.reloc +% r) *% RECORD_WORDS);
+                if rel.space == T::Function && indices.try_get(rel.target)? == NONE {
+                    let target = self.funcs.try_get(rel.target)?;
+                    if target.defined {
+                        indices[? rel.target] = n32(members.len());
+                        members.push(n32(rel.target));
+                    }
+                }
+            }
+            pos = pos +% 1;
+        }
+        Option::Some(EntryFunctions { members, indices })
+    }
+
+    // Replicate the closed graph after encoding, before placement. Each
+    // copy shares immutable packets and unwind programs with the original.
+    // All its internal references, including back edges, follow that copy.
+    pub fn replicate_entry(
+        inout self,
+        in group: EntryFunctions,
+        in variant: Slice[u8],
+        modulus: u64,
+        residue: u64,
+    ) -> bool {
+        let root = group.members.try_get(0).unwrap_or(NONE);
+        let entry = match self.funcs.try_get(w(root)) {
+            Option::Some(f) => f,
+            Option::None => return false,
+        };
+        if !entry.defined
+            || !is_power_of_two(modulus)
+            || residue >= modulus
+            || (residue & (entry.alignment -% 1)) != 0
+            || self.find(in variant, true) != NONE
+        {
+            return false;
+        }
+        // All replicas live in a single aligned text section. Independent
+        // sections let the system linker reorder the padding and the code.
+        self.split = false;
+        let mut copies = ChunkSeq::with_capacity[u32](group.members.len());
+        for old in group.members.as_slice() {
+            let f = match self.funcs.try_get(w(old)) {
+                Option::Some(f) => f,
+                Option::None => return false,
+            };
+            let id = if old == root {
+                self.declare_function(in variant, LINKAGE_EXPORT, f.sig)
+            } else {
+                self.declare_anonymous_function(f.sig)
+            };
+            if id == NONE {
+                return false;
+            }
+            copies.push(id);
+        }
+        for pos in 0..group.members.len() {
+            let old = group.members.try_get(pos).unwrap_or(NONE);
+            let id = copies.try_get(pos).unwrap_or(NONE);
+            let mut body = match self.funcs.try_get(w(old)) {
+                Option::Some(f) => f,
+                Option::None => return false,
+            };
+            let declared = match self.funcs.try_get(w(id)) {
+                Option::Some(f) => f,
+                Option::None => return false,
+            };
+            body.name = declared.name;
+            body.name_len = declared.name_len;
+            body.linkage = declared.linkage;
+            if old == root {
+                body.modulus = modulus;
+                body.residue = residue;
+            }
+            let source = body.reloc;
+            body.reloc = self.func_relocs.len() / RECORD_WORDS;
+            for r in 0..body.relocs {
+                let mut rel = self.relocation((source +% r) *% RECORD_WORDS);
+                if rel.space == T::Function && group.includes(rel.target) {
+                    let idx = group.indices.try_get(rel.target).unwrap_or(NONE);
+                    rel.target = match copies.try_get(w(idx)) {
+                        Option::Some(mapped) => w(mapped),
+                        Option::None => return false,
+                    };
+                }
+                self.func_relocs.push(rel.offset);
+                self.func_relocs.push(PACKET_EXPLICIT);
+                self.func_relocs.push(self.supplied_relocs.len());
+                rel.append(inout self.supplied_relocs);
+            }
+            self.funcs[? w(id)] = body;
+        }
+        true
+    }
+
     // Whether function `index` is laid out in declaration order.
     fn in_order(in self, f: FuncDecl, index: u64, in from_bytes: Slice[bool]) -> bool {
         !self.split && f.linkage != LINKAGE_IMPORT && !from_bytes.try_get(index).unwrap_or(false)
@@ -2268,6 +2421,9 @@ impl Module {
 
     fn place_function(in self, inout layout: Layout, f: FuncDecl) -> u64 {
         let code = self.code.as_slice();
+        if f.modulus != 0 {
+            let _ = layout.place(SECTION_TEXT, f.modulus, f.residue, in code, 0, 0);
+        }
         layout.place(SECTION_TEXT, f.alignment, f.code_len, in code, f.code, f.code_len)
     }
 
@@ -3665,6 +3821,58 @@ test {
         Option::Some(m)
     }
 
+    const TEST_PAGE_BYTES: u64 = 4096;
+    const TEST_ENTRY_OFFSET: u64 = 128;
+
+    fn test_replica_keeps_call_and_moves_callee() -> bool {
+        let mut m = match module_with_sections(
+            TARGET_X86 | TARGET_HARDWARE_FAULTS,
+            FORMAT_ELF,
+            true,
+            true,
+        ) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let root = "caller".as_bytes();
+        let name = "copy".as_bytes();
+        let leaf = "answer".as_bytes();
+        guard let Option::Some(group) = m.entry_functions(in root) else {
+            return false;
+        };
+        guard let Option::Some(alone) = m.entry_functions(in leaf) else {
+            return false;
+        };
+        if !group.includes(w(m.find(in leaf, true)))
+            || alone.includes(w(m.find(in root, true)))
+            || !m.replicate_entry(in group, in name, TEST_PAGE_BYTES, TEST_ENTRY_OFFSET)
+            || m.replicate_entry(in group, in name, TEST_PAGE_BYTES, 0)
+            || m.replicate_entry(
+                in group,
+                in "invalid".as_bytes(),
+                TEST_PAGE_BYTES,
+                TEST_PAGE_BYTES,
+            )
+        {
+            return false;
+        }
+        let id = w(m.find(in name, true));
+        guard let Option::Some(replica) = m.funcs.try_get(id) else {
+            return false;
+        };
+        let call = m.relocation(replica.reloc *% RECORD_WORDS);
+        if replica.relocs != 1 || call.space != T::Function || call.target != (id +% 1) {
+            return false;
+        }
+        let mut layout = new_layout();
+        let mut locations = ChunkSeq::new[u64]();
+        let _ = m.place_all(inout layout, inout locations);
+        let base = locations.try_get(EXTERNAL_COUNT +% id).unwrap_or(0);
+        let callee = locations.try_get(EXTERNAL_COUNT +% call.target).unwrap_or(0);
+        let object = m.finish();
+        base % TEST_PAGE_BYTES == TEST_ENTRY_OFFSET && callee > base && is_elf(in object)
+    }
+
     fn machine_of(in object: ChunkSeq[u8]) -> u64 {
         let head = object.as_slice().try_read_u64_le(E_MACHINE_OFFSET).unwrap_or(0);
         wrapping_shr_u64(head, E_MACHINE_SHIFT) & LOW_16
@@ -4013,8 +4221,10 @@ test {
         let object = coff_with_many_relocations();
         let slice = object.as_slice();
         // The header count saturates and the section carries IMAGE_SCN_LNK_NRELOC_OVFL.
-        slice.try_read_u16_le(COFF_SECTION_RELOC_COUNT) == Option::Some(LOW_16)
-            && slice.try_read_u32_le(COFF_SECTION_FLAGS).unwrap_or(0) & COFF_SCN_RELOC_OVERFLOW != 0
+        widen_u64(slice.try_read_u16_le(COFF_SECTION_RELOC_COUNT).unwrap_or(0)) == LOW_16
+            && widen_u64(slice.try_read_u32_le(COFF_SECTION_FLAGS).unwrap_or(0))
+                & COFF_SCN_RELOC_OVERFLOW
+                != 0
     }
 
     fn test_a_coff_module_needs_x86_64() -> bool {

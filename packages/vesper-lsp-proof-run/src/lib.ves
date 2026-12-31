@@ -14,10 +14,18 @@
 // - text.ves: lossy UTF-8, trimming, `first_error`, error displays.
 // - numbers.ves: serde_json's "number out of range" check (as in @vesper/lsp).
 
+use @vesper-std/sugar::guard;
+use @vesper/ast::{fn_node_at, symbol_eq_bytes};
+use @vesper/ast::benchmark::byte_input;
+use @vesper/ast::lower::lower_source;
+use @vesper/bench-abi::{LAYOUT_COUNT, MAX_SIGNED_RANK_PAIRS};
+use @vesper/bench-abi::input::MAX_INPUT_BYTES;
+use @vesper/front::bench::benchmarks;
 use @vesper-std/fs::{
     IoError,
     already_exists,
     read,
+    read_nofollow_limit,
     write,
     rename,
     create_dir,
@@ -1664,6 +1672,31 @@ const BENCH_COMPILER: Str = "VESPER_LENS_COMPILER";
 const BENCH_SCHEMA: Str = "vesper.bench/1";
 const BENCH_STATUS: Str = "measured";
 const BENCH_UNIT: Str = "nanoseconds";
+const CONTRACT_PASS: Str = "pass";
+const CONTRACT_FAIL: Str = "fail";
+const CONTRACT_INCONCLUSIVE: Str = "inconclusive";
+const CONTRACT_NONE: Str = "not_requested";
+
+// A requested number of distinct offsets is a floor on sample count.
+// Honor it without allowing a buffer to request an unbounded child.
+fn bench_epochs(in source: Slice[u8], in name: Slice[u8]) -> u64 {
+    if let Result::Ok(found) = benchmarks(in source) {
+        for i in 0..found.len() {
+            if let Option::Some(b) = found.try_get(i) {
+                let pages = b.contract.stabilizer_pages;
+                if b.contract.has_stabilizer_pages
+                    && pages > BENCH_EPOCHS
+                    && pages <= LAYOUT_COUNT
+                    && same_bytes(in source[b.name_start..b.name_end], in name)
+                {
+                    return pages;
+                }
+            }
+        }
+    }
+    BENCH_EPOCHS
+}
+
 const DRIVE_SEPARATOR: u64 = 1;
 const DRIVE_ROOT: u64 = 2;
 
@@ -1679,16 +1712,74 @@ fn bench_compiler() -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
     }
 }
 
-fn bench_child(in source: Slice[u8], in name: Slice[u8], in stage: ChunkSeq[u8]) -> Ran
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
-    let compiler = bench_compiler();
-    let absolute = if os() == os_windows() {
-        compiler.try_get(DRIVE_SEPARATOR) == Option::Some(COLON)
-            && compiler.try_get(DRIVE_ROOT) == Option::Some(BACKSLASH)
+const BENCH_INPUT: Str = "VESPER_LENS_BENCH_INPUT";
+const INPUT_UNSET: Str = "set VESPER_LENS_BENCH_INPUT to an absolute path to a benchmark sample";
+const INPUT_SIZE: Str = "the Lens benchmark sample must be a regular file of 1 to 131072 bytes";
+
+fn absolute_path(in path: Slice[u8]) -> bool {
+    if os() == os_windows() {
+        path.try_get(DRIVE_SEPARATOR) == Option::Some(COLON)
+            && path.try_get(DRIVE_ROOT) == Option::Some(BACKSLASH)
     } else {
-        compiler.try_get(0) == Option::Some(SLASH)
+        path.try_get(0) == Option::Some(SLASH)
+    }
+}
+
+// An untrusted buffer can select its own checked entry only. Its URI
+// and command arguments are never interpreted as sample paths. Take
+// one bounded snapshot from the editor's environment and lend the child
+// only a private copy. The result must identify those exact bytes.
+fn bench_input(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    inout sample: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let text = String::from_utf8(in source)?;
+    let lowered = lower_source(in text.as_str());
+    let mut needed = false;
+    for i in 0..lowered.ast.fns.len() {
+        let f = fn_node_at(in lowered.ast, wrapping_u32(i));
+        if symbol_eq_bytes(in lowered.ast, f.name, in name) && byte_input(in lowered.ast, f) {
+            needed = true;
+            break;
+        }
+    }
+    if !needed {
+        return Option::None;
+    }
+    guard let Option::Some(path) = var_bytes(in BENCH_INPUT) else {
+        return Option::Some(text_bytes(in INPUT_UNSET));
     };
-    if !absolute {
+    if !absolute_path(in path.as_slice()) {
+        return Option::Some(text_bytes(in INPUT_UNSET));
+    }
+    handle Fail[IoError] in {
+        let input = read_nofollow_limit(in path.as_slice(), MAX_INPUT_BYTES +% 1);
+        if !input.id.regular
+            || input.id.size > MAX_INPUT_BYTES
+            || input.bytes.len() != input.id.size
+            || input.bytes.is_empty()
+        {
+            Option::Some(text_bytes(in INPUT_SIZE))
+        } else {
+            sample.extend(in input.bytes.as_slice());
+            let ok: Option[ChunkSeq[u8]] = Option::None;
+            ok
+        }
+    } with {
+        return result => result,
+        raise(e, _) => Option::Some(io_message(in "benchmark input: ", e)),
+    }
+}
+
+fn bench_child(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    in stage: ChunkSeq[u8],
+    inout sample: ChunkSeq[u8],
+) -> Ran eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let compiler = bench_compiler();
+    if !absolute_path(in compiler.as_slice()) {
         let mut reason = ChunkSeq::new[u8]();
         put(inout reason, in "benchmark compiler path must be absolute");
         return ran(END_ERROR, sink reason);
@@ -1702,7 +1793,17 @@ fn bench_child(in source: Slice[u8], in name: Slice[u8], in stage: ChunkSeq[u8])
             return ran(END_ERROR, sink reason);
         },
     }
-    let epochs = decimal_bytes(BENCH_EPOCHS);
+    if let Option::Some(error) = bench_input(in source, in name, inout sample) {
+        return ran(END_ERROR, sink error);
+    }
+    let count = bench_epochs(in source, in name);
+    let epochs = decimal_bytes(count);
+    let input = join(in stage, in "sample.bin");
+    if !sample.is_empty() {
+        if let Result::Err(e) = f_write(in input, in sample.as_slice()) {
+            return ran(END_ERROR, io_message(in "benchmark input: ", e));
+        }
+    }
     let mut cmd = command_path(in compiler.as_slice());
     let dir = str_of(in stage.as_slice());
     cwd(inout cmd, in dir);
@@ -1712,9 +1813,31 @@ fn bench_child(in source: Slice[u8], in name: Slice[u8], in stage: ChunkSeq[u8])
     arg_bytes(inout cmd, in name);
     arg(inout cmd, in "--samples");
     arg_bytes(inout cmd, in epochs.as_slice());
-    arg(inout cmd, in "--signed-rank");
+    if !sample.is_empty() {
+        arg(inout cmd, in "--input");
+        arg_bytes(inout cmd, in input.as_slice());
+    }
+    if count <= MAX_SIGNED_RANK_PAIRS {
+        arg(inout cmd, in "--signed-rank");
+    }
     arg(inout cmd, in "--json");
-    child(sink cmd, BENCH_TIMEOUT_SECONDS)
+    let output = child_output(sink cmd, BENCH_TIMEOUT_SECONDS);
+    if output.outcome == END_FAILURE {
+        // A failing gate still emits the one-line machine report on
+        // stdout. The diagnostic on stderr is outside that document.
+        let mut line = ChunkSeq::new[u8]();
+        for b in output.text.as_slice() {
+            if b == NEWLINE || b == CARRIAGE_RETURN {
+                break;
+            }
+            line.push(b);
+        }
+        if !line.is_empty() {
+            return ran(END_FAILURE, sink line);
+        }
+        return ran(END_FAILURE, first_error(in output.text.as_slice()));
+    }
+    output
 }
 
 fn bench_arm(in doc: Doc, arm: Node, in name: Slice[u8], in hash: Slice[u8]) -> bool {
@@ -1726,6 +1849,8 @@ fn bench_title(
     in source: Slice[u8],
     in name: Slice[u8],
     in report: Slice[u8],
+    in sample: Slice[u8],
+    successful: bool,
     inout title: ChunkSeq[u8],
 ) -> bool {
     let doc = parse(in report);
@@ -1736,18 +1861,52 @@ fn bench_title(
     let hash = hash_key(in source);
     let pairs = field(in doc, top, in "pairs");
     if !str_is(in doc, field(in doc, top, in "schema"), in BENCH_SCHEMA.as_bytes())
-        || !str_is(in doc, field(in doc, top, in "status"), in BENCH_STATUS.as_bytes())
         || !str_is(in doc, field(in doc, top, in "unit"), in BENCH_UNIT.as_bytes())
         || !bench_arm(in doc, field(in doc, top, in "candidate"), in name, in hash.as_slice())
         || !bench_arm(in doc, field(in doc, top, in "baseline"), in name, in hash.as_slice())
-        || field(in doc, top, in "signed_rank") == Option::None
-        || items(in doc, pairs) != BENCH_EPOCHS
+    {
+        return false;
+    }
+    if !sample.is_empty() {
+        let input = field(in doc, top, in "input");
+        let digest = hash_key(in sample);
+        if !str_is(in doc, field(in doc, input, in "blake3"), in digest.as_slice())
+            || u64_or_zero(in doc, field(in doc, input, in "bytes_per_call")) != sample.len()
+        {
+            return false;
+        }
+    }
+    let contract = field(in doc, top, in "contract");
+    let gate = field(in doc, contract, in "status");
+    let pass = str_is(in doc, gate, in CONTRACT_PASS.as_bytes());
+    let fail = str_is(in doc, gate, in CONTRACT_FAIL.as_bytes());
+    let inconclusive = str_is(in doc, gate, in CONTRACT_INCONCLUSIVE.as_bytes());
+    let inactive = contract == Option::None || str_is(in doc, gate, in CONTRACT_NONE.as_bytes());
+    if (successful && !pass && !inactive) || (!successful && !fail && !inconclusive) {
+        return false;
+    }
+    let status = field(in doc, top, in "status");
+    if !successful && str_is(in doc, status, in CONTRACT_INCONCLUSIVE.as_bytes()) {
+        put(
+            inout title,
+            in if fail {
+                "Benchmark gate failed (rerun)"
+            } else {
+                "Benchmark inconclusive (retry)"
+            },
+        );
+        return true;
+    }
+    let count = bench_epochs(in source, in name);
+    if !str_is(in doc, status, in BENCH_STATUS.as_bytes())
+        || (count <= MAX_SIGNED_RANK_PAIRS && field(in doc, top, in "signed_rank") == Option::None)
+        || items(in doc, pairs) != count
     {
         return false;
     }
     let mut ns: u64 = 0;
     let mut calls: u64 = 0;
-    for i in 0..BENCH_EPOCHS {
+    for i in 0..count {
         let pair = item(in doc, pairs, i);
         let mut digits = ChunkSeq::new[u8]();
         put_str_of(inout digits, in doc, field(in doc, pair, in "candidate_total_ns"));
@@ -1776,7 +1935,20 @@ fn bench_title(
     }
     put(inout title, in "Benchmark: ");
     put_u64(inout title, per_op);
-    put(inout title, in " ns/op (rerun)");
+    put(inout title, in " ns/op");
+    if !sample.is_empty() {
+        put(inout title, in " · ");
+        put_u64(inout title, sample.len());
+        put(inout title, in " B");
+    }
+    if pass {
+        put(inout title, in " · gates passed");
+    } else if fail {
+        put(inout title, in " · gate failed");
+    } else if inconclusive {
+        put(inout title, in " · inconclusive");
+    }
+    put(inout title, in " (rerun)");
     true
 }
 
@@ -1788,13 +1960,24 @@ pub fn run_benchmark(
 ) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut runner = new_st(id());
     let reason = if make_stage(inout runner) {
-        let output = bench_child(in source, in name, in runner.stage);
+        let mut sample = ChunkSeq::new[u8]();
+        let output = bench_child(in source, in name, in runner.stage, inout sample);
         f_remove_all(in runner.stage);
-        if output.outcome == END_SUCCESS {
-            if bench_title(in source, in name, in output.text.as_slice(), inout title) {
-                result.extend(in output.text.as_slice());
-                return;
-            }
+        let success = output.outcome == END_SUCCESS;
+        if (success || output.outcome == END_FAILURE)
+            && bench_title(
+                in source,
+                in name,
+                in output.text.as_slice(),
+                in sample.as_slice(),
+                success,
+                inout title,
+            )
+        {
+            result.extend(in output.text.as_slice());
+            return;
+        }
+        if success {
             text_bytes(in "benchmark report does not match the request")
         } else {
             bounded(in output.text.as_slice())

@@ -1,0 +1,894 @@
+// Exercise the real compiler, loader, timed windows and contract evidence.
+// These assertions do not depend on the speed of the machine or PMU access.
+use @vesper-std/sugar::guard;
+use @vesper-test/live::{
+    check_output,
+    contains,
+    failed,
+    is_bool,
+    is_number,
+    is_str,
+    is_string,
+    is_u64,
+    length,
+    printed,
+    put,
+    replaced,
+    run_words,
+    same_value,
+    succeeded,
+    u64_at,
+};
+use self::bench;
+
+const KERNEL: Str = "metronome.ves";
+const LINT: Str = "lint metronome.ves --json";
+const BUILD_VIEW: Str = "build --lib --lib-name sample metronome.ves -o sample.o";
+const CAPTURE_VIEW: Str = r#"
+pub fn probe() -> u64 {
+    let bytes = black_box(b"0123456789");
+    let view = bytes[1..bytes.len()];
+    let read = || view.len();
+    read()
+}
+"#;
+const WRITE_VIEW: Str = r#"
+fn read_words(in sample: Slice[u8]) -> u64 {
+    let _ = sample.try_write_u64_be(1, 0);
+    sample.len()
+}
+
+pub fn probe() -> u64 {
+    let bytes = black_box(b"0123456789");
+    let view = bytes[1..bytes.len()];
+    read_words(in view)
+}
+"#;
+const RETURN_VIEW: Str = r#"
+fn escape() -> Slice[u8] {
+    let bytes = black_box(b"0123456789");
+    let view = bytes[1..bytes.len()];
+    view
+}
+pub fn probe() -> u64 { escape().len() }
+"#;
+const READ_ONLY_VIEW: Str = "E1531";
+const MUTATE_SHARED_PARAMETER: Str = "E0307";
+const SLICE_RESULT: Str = "E1520";
+const DATA: Str = "sample.bin";
+const WAL: Str = r#"
+linear struct WriteTxn { id: u64, bytes: u64 }
+
+fn stage(in arena: RegionCap, index: usize, size: u64) -> WriteTxn {
+    WriteTxn { id: wrapping_u64(index) +% arena.capacity, bytes: size }
+}
+
+fn commit(sink txn: WriteTxn) -> u64 {
+    let WriteTxn { id, bytes } = txn;
+    id *% 131 +% bytes
+}
+
+@bench(zero_alloc = true)
+fn bench_linear_wal_commit_fastpath() -> PmuSampleWire eff [BenchHarness] {
+    BenchHarness::iter_linear_batched(
+        |in arena, idx| stage(in arena, idx, 512),
+        |sink tx: WriteTxn| { black_box[u64](commit(sink Metronome::black_box[WriteTxn](sink tx))) },
+    )
+}
+"#;
+const FALLIBLE: Str = r#"
+linear struct BufferPoolSlice { page: u64, bytes: u64 }
+linear struct WriteTxn { id: u64, dirty_pages: BufferPoolSlice }
+
+linear effect Storage { fn flush() -> Unit; }
+copy struct Storage { slots: u64 }
+impl Storage {
+    fn mock_staged_txn_in_region(in arena: RegionCap, index: u64, size: u64) -> WriteTxn {
+        let pages = BufferPoolSlice { page: arena.used, bytes: size };
+        WriteTxn { id: index, dirty_pages: pages }
+    }
+}
+
+copy enum IoError { FailWrite }
+impl WriteTxn {
+    fn commit(sink self) -> u64 eff [Fail[IoError]] {
+        let WriteTxn { id, dirty_pages } = self;
+        let BufferPoolSlice { page, bytes } = dirty_pages;
+        if id == 0 { Fail::raise(IoError::FailWrite); }
+        id *% 131 +% bytes +% page
+    }
+}
+
+@bench(zero_alloc = true)
+fn bench_linear_wal_commit_fastpath() -> PmuSampleWire eff [BenchHarness, Storage] {
+    BenchHarness::iter_linear_batched(
+        |in arena, idx| Storage::mock_staged_txn_in_region(in arena, idx :> u64, 512),
+        |sink tx: WriteTxn| {
+            handle Fail[IoError] in {
+                Ok(black_box(tx.commit()))
+            } with {
+                return res => res,
+                raise(e) => Err(e),
+            }
+        },
+    )
+}
+"#;
+// Both discarded expressions have to survive optimization. The splat,
+// two vector barriers and shift are SIMD but do not consume a lane mask.
+const BARRIER_VECTOR_OPS: u64 = 4;
+const BARRIERS: Str = r#"
+fn keep() -> u64 eff [Isa[Baseline128]] {
+    let factor = black_box[u64](11);
+    let _ = Metronome::black_box(factor *% 5);
+    let pairs = black_box(Vec::splat[u64, 2](16));
+    let _ = black_box(Vec::shr(pairs, 2));
+    17
+}
+
+@bench(zero_alloc = true, expect_vectorized = true)
+fn retained() -> u64 {
+    if Isa::supported[Baseline128]() { keep() } else { 0 }
+}
+"#;
+const CLIF_BARRIER: Str = " = black_box ";
+const CLIF_MULTIPLY: Str = " = imul";
+const CLIF_SHIFT: Str = " = ushr";
+const VECTOR: Str = r#"
+@bench(zero_alloc = true, expect_vectorized = true, stabilizer_pages = 4)
+fn load[P: IsaProfile](in sample: AlignedSlice[u8, 64]) -> u64 eff [BenchHarness, Isa[P]] {
+    let input = black_box(sample.as_bytes());
+    let mask: VMask[P, u8] = P::active_mask[u8](0, input.len());
+    let chunk = VVec::load_masked(in input, 0, mask, 0);
+    let hits = chunk.simd_eq(VVec::splat[P, u8](65)).and(mask);
+    hits.count_ones()
+}
+"#;
+const PROGRESS: Str = r#"
+fn work() -> u64 { black_box(29) }
+@bench(zero_alloc = true)
+fn kernel() -> u64 eff [BenchHarness] {
+    let value = work();
+    BenchHarness::causal_progress_point(in "request");
+    value
+}
+"#;
+// Optimized code in an unrelated function cannot certify this entry.
+const VECTOR_HELPER: Str = r#"
+fn unrelated() -> u64 eff [Isa[Baseline128]] {
+    let pairs = black_box(Vec::splat[u64, 2](16));
+    Vec::extract(Vec::shr(pairs, 2), 1)
+}
+"#;
+const SCALAR: Str = r#"
+@bench(expect_vectorized = true)
+fn fail_gate() -> u64 { black_box(2) }
+"#;
+const HARDWARE: Str = "@bench(max_cycles = 0, max_l1d_misses_per_op = 4, max_instructions_per_byte = 2.2) fn work() -> u64 { black_box(3) }";
+const PASS: Str = "pass";
+const FAIL: Str = "fail";
+const RUN_BATCH: Str = "metronome.ves --json --asm --iterations 11 --samples 3";
+const RUN_VECTOR: Str = "metronome.ves --input sample.bin --json --asm --iterations 5 --samples 4";
+// The machine listing of a region kernel holds the whole region runtime,
+// which is more than a run's capture takes.
+const RUN_REGION: Str = "metronome.ves --input sample.bin --json --iterations 5 --samples 4";
+const RUN_SWEEP: Str = "metronome.ves --causal --iterations 32 --samples 4 --json";
+const RUN_INPUT_SWEEP: Str = "metronome.ves --input sample.bin --causal --iterations 32 --samples 4 --json";
+const POINT_CALL: Str = "BenchHarness::causal_progress_point(in \"request\");";
+const POINT_ERROR: Str = "unconditional, nonempty causal progress point";
+const RUN_SCALAR: Str = "metronome.ves --json --iterations 2 --samples 2";
+const SAMPLE: Str = "ABACADAEZ";
+const MEASURED_WINDOWS: u64 = 6;
+// Three epochs plus one warmup. Each window stages eleven two-word tickets.
+const BATCH_WINDOWS: u64 = 16;
+const ARENA_ONLY: u64 = 64;
+const ENTRY_ONLY: u64 = 256;
+// Eleven slots, each a transaction id and a two-word page handle.
+const NESTED_BATCH_BYTES: u64 = 264;
+const BATCH_HEX: Str = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000b0000000000000000000000000000000";
+const INPUT_ALIGNMENT: u64 = 64;
+const INPUT_PAGES: u64 = 4;
+const LAYOUTS: u64 = 6;
+const CANDIDATES_PER_EPOCH: u64 = 2;
+const LAYOUT_WINDOWS: u64 = LAYOUTS *% INPUT_PAGES *% CANDIDATES_PER_EPOCH;
+const INPUT_ITERATIONS: u64 = 5;
+const REGION: Str = r#"
+tiled(8) copy struct TelemetryPoint {
+    hot hits: u64,
+}
+
+@bench(zero_alloc = true, expect_vectorized = true, stabilizer_pages = 4)
+fn load[P: IsaProfile](in sample: AlignedSlice[u8, 64]) -> u64 eff [BenchHarness, Isa[P]] {
+    Region::scoped(256.kib(), |cap scratch| {
+        let mut tiles: TiledSeq[TelemetryPoint, scratch] = TiledSeq::with_region[TelemetryPoint](in scratch, 1024);
+        let input = black_box(sample.as_bytes());
+        let mask: VMask[P, u8] = P::active_mask[u8](0, input.len());
+        let chunk = VVec::load_masked(in input, 0, mask, 0);
+        let hits = chunk.simd_eq(VVec::splat[P, u8](65)).and(mask);
+        tiles.push(TelemetryPoint { hits: hits.count_ones() });
+        black_box(tiles.col_get[@hits](0))
+    })
+}
+"#;
+const UNUSED_REGION: Str = r#"
+@bench(zero_alloc = true)
+fn load(in sample: AlignedSlice[u8, 64]) -> u64 eff [BenchHarness] {
+    Region::scoped(256.kib(), |cap scratch| {
+        let input = black_box(sample.as_bytes());
+        black_box(input.len())
+    })
+}
+"#;
+const ROWS: Str = r#"{"value":12}
+{"value":23}
+"#;
+const PARSER: Str = r#"
+// The first eight bytes of {"value" in little-endian order.
+const FIELD: u64 = 0x2265756c6176227b;
+const LF: u8 = 10;
+tiled(8) copy struct TelemetryPoint { hot hits: u64 }
+copy enum JsonError { NoRecords }
+
+fn ingest_ndjson_to_tiles[P: IsaProfile](
+    in input: Slice[u8],
+    inout tiles: TiledSeq[TelemetryPoint, r],
+) -> Result[u32, JsonError] eff [Isa[P], r: Region] {
+    let key = match input.try_read_u64_le(0) {
+        Option::Some(word) => word,
+        Option::None => 0,
+    };
+    let last = match input.try_get(input.len() -% 1) {
+        Option::Some(byte) => byte,
+        Option::None => 0,
+    };
+    let mut total: u64 = 0;
+    let mut at: u64 = 0;
+    while at < input.len() {
+        let mask: VMask[P, u8] = P::active_mask[u8](at, input.len());
+        let chunk = VVec::load_masked(in input, at, mask, 0);
+        let ends = chunk.simd_eq(VVec::splat[P, u8](LF)).and(mask);
+        let hits = ends.count_ones();
+        if hits != 0 {
+            tiles.push(TelemetryPoint { hits });
+        }
+        total = total +% hits;
+        at = at +% P::lanes[u8](mask);
+    }
+    if total == 0 || key != FIELD || last != LF {
+        Result::Err(JsonError::NoRecords)
+    } else {
+        Result::Ok(wrapping_u32(total))
+    }
+}
+
+@bench(zero_alloc = true, expect_vectorized = true)
+fn bench_simd_json_ndjson_ingest[P: IsaProfile](
+    in bytes: AlignedSlice[u8, 64],
+) -> u32 eff [BenchHarness, Isa[P], Fail[JsonError]] {
+    Region::scoped(256.kib(), |cap scratch| {
+        let mut tiles = TiledSeq::with_region[TelemetryPoint](in scratch, 1024);
+        let input = black_box(bytes.as_bytes());
+        let parsed = ingest_ndjson_to_tiles[P, scratch](in scratch, in input, inout tiles)?;
+        black_box(parsed)
+    })
+}
+"#;
+const SPEEDUP_POINTS: u64 = 5;
+const PROGRESS_COUNT: u64 = 128;
+const MAX_SPEEDUP: u64 = 80;
+
+fn refuses(in compiler: Str, in dir: Str, in words: Str, in reason: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    guard let Option::Some(result) = bench(in compiler, in dir, in words) else {
+        return false;
+    };
+    check_output(
+        failed(in result) && contains(in result.stderr_bytes.as_slice(), in reason.as_bytes()),
+        in reason,
+        in result,
+    )
+}
+
+// Use the same native library path as the runner. Opaque barriers and
+// range operations preserve the sample's original read-only lifetime.
+fn rejects_view(in compiler: Str, in dir: Str, in source: Str, in diagnostic: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in KERNEL, in source) {
+        return false;
+    }
+    guard let Option::Some(result) = run_words(
+        in compiler,
+        in dir,
+        in BUILD_VIEW,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    check_output(
+        failed(in result) && contains(in result.stderr_bytes.as_slice(), in diagnostic.as_bytes()),
+        in diagnostic,
+        in result,
+    )
+}
+
+fn barriers(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in KERNEL, in BARRIERS) {
+        return false;
+    }
+    guard let Option::Some(run) = bench(in compiler, in dir, in RUN_BATCH) else {
+        return false;
+    };
+    let report = printed(in run);
+    if !check_output(
+        failed(in run)
+            && is_str(in report, in "contract.gates.expect_vectorized", in FAIL)
+            && u64_at(in report, in "vectorization.candidate_vector_clif_instructions")
+                >= BARRIER_VECTOR_OPS
+            && is_u64(in report, in "vectorization.candidate_mask_clif_instructions", 0)
+            && contains(in run.stdout_bytes.as_slice(), in CLIF_BARRIER.as_bytes())
+            && contains(in run.stdout_bytes.as_slice(), in CLIF_MULTIPLY.as_bytes())
+            && contains(in run.stdout_bytes.as_slice(), in CLIF_SHIFT.as_bytes()),
+        in "unmasked scalar and SIMD computations survive but cannot certify predication",
+        in run,
+    ) {
+        return false;
+    }
+    let fixed = replaced(in BARRIERS, in ", expect_vectorized = true", in "");
+    if !put(in dir, in KERNEL, in fixed.as_str()) {
+        return false;
+    }
+    guard let Option::Some(flag) = bench(
+        in compiler,
+        in dir,
+        in "metronome.ves --json --samples 2 --iterations 3 --expect-vectorized",
+    ) else {
+        return false;
+    };
+    let data = printed(in flag);
+    check_output(
+        succeeded(in flag)
+            && is_str(in data, in "vectorization.gate", in "Pass")
+            && is_u64(in data, in "vectorization.candidate_mask_clif_instructions", 0),
+        in "the standalone SIMD flag accepts fixed-width code",
+        in flag,
+    )
+}
+
+// The linter must see the same injected effect and ISA specialization
+// as the checker. A syntax-only report could otherwise look clean.
+fn typed_lint(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    guard let Option::Some(run) = run_words(
+        in compiler,
+        in dir,
+        in LINT,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    let report = printed(in run);
+    check_output(
+        succeeded(in run)
+            && is_str(in report, in "status", in "checked")
+            && length(in report, in "skipped") == 0,
+        in "typed benchmark lint with no skipped bodies",
+        in run,
+    )
+}
+
+fn batch(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in KERNEL, in WAL) || !typed_lint(in compiler, in dir) {
+        return false;
+    }
+    guard let Option::Some(result) = bench(in compiler, in dir, in RUN_BATCH) else {
+        return false;
+    };
+    let data = printed(in result);
+    let ok = succeeded(in result)
+        && is_str(in data, in "candidate.entry", in "bench_linear_wal_commit_fastpath")
+        && is_u64(in data, in "contract.candidate_windows", MEASURED_WINDOWS)
+        && length(in data, in "pmu_events.pmu_sample_wire.samples") == BATCH_WINDOWS
+        && is_u64(in data, in "pmu_events.pmu_sample_wire.samples.5.available_mask", ARENA_ONLY)
+        && is_str(in data, in "pmu_events.pmu_sample_wire.samples.5.wire_hex", in BATCH_HEX)
+        && is_u64(in data, in "hodges_lehmann.pairs", 3)
+        && is_u64(in data, in "hodges_lehmann.walsh_averages", 6)
+        && is_str(in data, in "hodges_lehmann.denominator", in "88")
+        && is_string(in data, in "hodges_lehmann.numerator")
+        && is_bool(in data, in "contract.static_heap_free", true)
+        && is_str(in data, in "contract.gates.zero_alloc", in PASS)
+        && is_str(in data, in "allocation.bytes", in "0")
+        && is_u64(in data, in "contract.window_maxima.allocated_bytes", 0)
+        && is_string(in data, in "asm.candidate.object_blake3")
+        && same_value(
+            in data,
+            in "asm.baseline.object_blake3",
+            in data,
+            in "asm.candidate.object_blake3",
+        );
+    if !check_output(ok, in "untimed setup and linear consumption", in result) {
+        return false;
+    }
+    let used = "black_box[u64](commit(sink Metronome::black_box[WriteTxn](sink tx)))";
+    let ignored = replaced(in WAL, in used, in "0");
+    let discarded = replaced(
+        in WAL,
+        in used,
+        in "{ let _ = Metronome::black_box[WriteTxn](sink tx); 0 }",
+    );
+    let mistyped = replaced(in WAL, in used, in "black_box[bool](commit(sink tx))");
+    let twice = replaced(in WAL, in used, in "commit(sink tx) +% commit(sink tx)");
+    put(in dir, in KERNEL, in ignored.as_str())
+        && refuses(in compiler, in dir, in RUN_BATCH, in "E0302")
+        && put(in dir, in KERNEL, in discarded.as_str())
+        && refuses(in compiler, in dir, in RUN_BATCH, in "E0302")
+        && put(in dir, in KERNEL, in mistyped.as_str())
+        && refuses(in compiler, in dir, in RUN_BATCH, in "E0200")
+        && put(in dir, in KERNEL, in twice.as_str())
+        && refuses(in compiler, in dir, in RUN_BATCH, in "E0303")
+}
+
+// The final masked load has fewer active lanes than the baseline vector width.
+fn predicated(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in KERNEL, in VECTOR)
+        || !typed_lint(in compiler, in dir)
+        || !put(in dir, in DATA, in SAMPLE)
+    {
+        return false;
+    }
+    guard let Option::Some(result) = bench(in compiler, in dir, in RUN_VECTOR) else {
+        return false;
+    };
+    let data = printed(in result);
+    let ok = succeeded(in result)
+        && is_str(in data, in "contract.status", in PASS)
+        && is_str(in data, in "contract.gates.expect_vectorized", in PASS)
+        && is_str(in data, in "contract.gates.zero_alloc", in PASS)
+        && is_str(in data, in "contract.gates.stabilizer_pages", in PASS)
+        && is_u64(in data, in "contract.entry_offsets", INPUT_PAGES)
+        && is_u64(in data, in "pmu_events.pmu_sample_wire.samples.5.available_mask", ENTRY_ONLY)
+        && same_value(
+            in data,
+            in "pmu_events.pmu_sample_wire.samples.5.icache_rand_offset_bytes",
+            in data,
+            in "code_layout.verified_entry_offsets_bytes.0",
+        )
+        && is_u64(
+            in data,
+            in "contract.input_bytes_per_window",
+            SAMPLE.as_bytes().len() *% INPUT_ITERATIONS,
+        )
+        && is_str(in data, in "vectorization.candidate", in "vectorized")
+        && u64_at(in data, in "vectorization.candidate_mask_clif_instructions") > 0
+        && same_value(
+            in data,
+            in "asm.candidate.mask_clif_instructions",
+            in data,
+            in "vectorization.candidate_mask_clif_instructions",
+        )
+        && is_u64(in data, in "input.alignment", INPUT_ALIGNMENT)
+        && is_string(in data, in "input.blake3")
+        && is_u64(in data, in "input.bytes_per_call", SAMPLE.as_bytes().len());
+    check_output(ok, in "masked byte load and verified entry offsets", in result)
+        && refuses(
+            in compiler,
+            in dir,
+            in "metronome.ves --input sample.bin --samples 2",
+            in "stabilizer_pages",
+        )
+        && refuses(
+            in compiler,
+            in dir,
+            in "metronome.ves --input sample.bin --input-bytes 10",
+            in "differs",
+        )
+}
+
+// Each call opens and closes the region inside the timed window. Its pages
+// add no heap traffic, and the arena field stays unavailable.
+fn region_sample(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in KERNEL, in REGION) || !put(in dir, in DATA, in SAMPLE) {
+        return false;
+    }
+    guard let Option::Some(outcome) = bench(in compiler, in dir, in RUN_REGION) else {
+        return false;
+    };
+    let data = printed(in outcome);
+    let ok = succeeded(in outcome)
+        && is_str(in data, in "contract.status", in PASS)
+        && is_str(in data, in "contract.gates.zero_alloc", in PASS)
+        && is_bool(in data, in "contract.static_heap_free", true)
+        && is_str(in data, in "contract.gates.expect_vectorized", in PASS)
+        && is_u64(in data, in "pmu_events.pmu_sample_wire.samples.5.available_mask", ENTRY_ONLY)
+        && is_str(in data, in "allocation.bytes", in "0");
+    if !check_output(ok, in "region-backed tiled SIMD", in outcome) {
+        return false;
+    }
+    let oversized = replaced(in REGION, in "256.kib()", in "257.kib()");
+    let nested = replaced(
+        in REGION,
+        in "black_box(tiles.col_get[@hits](0))",
+        in "Region::scoped(1.kib(), |cap nested| { black_box(tiles.col_get[@hits](0)) })",
+    );
+    if !put(in dir, in KERNEL, in oversized.as_str())
+        || !refuses(in compiler, in dir, in RUN_REGION, in "one lexical region")
+        || !put(in dir, in KERNEL, in nested.as_str())
+        || !refuses(in compiler, in dir, in RUN_REGION, in "one lexical region")
+        || !put(in dir, in KERNEL, in UNUSED_REGION)
+    {
+        return false;
+    }
+    guard let Option::Some(empty) = bench(in compiler, in dir, in RUN_REGION) else {
+        return false;
+    };
+    let report = printed(in empty);
+    check_output(
+        succeeded(in empty)
+            && is_str(in report, in "contract.gates.zero_alloc", in PASS)
+            && is_str(in report, in "allocation.bytes", in "0"),
+        in "unused lexical capacity needs no backing",
+        in empty,
+    )
+}
+
+// The helper brings both an ISA capability and a lexical region. A
+// propagated parse failure must invalidate the sample before timing.
+fn fallible_input(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in KERNEL, in PARSER) || !put(in dir, in DATA, in ROWS) {
+        return false;
+    }
+    guard let Option::Some(result) = bench(in compiler, in dir, in RUN_REGION) else {
+        return false;
+    };
+    let data = printed(in result);
+    if !check_output(
+        succeeded(in result)
+            && is_str(in data, in "contract.gates.zero_alloc", in PASS)
+            && is_str(in data, in "contract.gates.expect_vectorized", in PASS)
+            && is_str(in data, in "allocation.bytes", in "0"),
+        in "fallible input with a borrowed region",
+        in result,
+    ) {
+        return false;
+    }
+    // A helper that raises directly is expanded into the caller. Its
+    // inout loan still refers to the same region-owned columns.
+    let signature = replaced(
+        in PARSER,
+        in "Result[u32, JsonError] eff [Isa[P], r: Region]",
+        in "u32 eff [Isa[P], r: Region, Fail[JsonError]]",
+    );
+    let on_error = replaced(
+        in signature.as_str(),
+        in "Result::Err(JsonError::NoRecords)",
+        in "Fail::raise(JsonError::NoRecords)",
+    );
+    let on_success = replaced(
+        in on_error.as_str(),
+        in "Result::Ok(wrapping_u32(total))",
+        in "wrapping_u32(total)",
+    );
+    let direct = replaced(in on_success.as_str(), in "inout tiles)?;", in "inout tiles);");
+    if !put(in dir, in KERNEL, in direct.as_str()) {
+        return false;
+    }
+    guard let Option::Some(inline) = bench(in compiler, in dir, in RUN_REGION) else {
+        return false;
+    };
+    let inlined = printed(in inline);
+    if !check_output(
+        succeeded(in inline) && is_str(in inlined, in "contract.status", in PASS),
+        in "inlined fallible region loan",
+        in inline,
+    ) {
+        return false;
+    }
+    let plain = replaced(in PARSER, in "(zero_alloc = true, expect_vectorized = true)", in "");
+    if !put(in dir, in KERNEL, in plain.as_str()) {
+        return false;
+    }
+    guard let Option::Some(probe) = bench(
+        in compiler,
+        in dir,
+        in "metronome.ves --input sample.bin --deterministic --samples 3 --json",
+    ) else {
+        return false;
+    };
+    let values = printed(in probe);
+    check_output(
+        succeeded(in probe)
+            && is_str(in values, in "candidate.result", in "2")
+            && is_str(in values, in "virtual_clock", in "SimPulse"),
+        in "two complete records on replay",
+        in probe,
+    )
+        && put(in dir, in DATA, in "{}\n")
+        && refuses(in compiler, in dir, in RUN_REGION, in "failed the fallible kernel probe")
+        && put(in dir, in DATA, in "{\"other\":12}\n")
+        && refuses(in compiler, in dir, in RUN_REGION, in "failed the fallible kernel probe")
+        && put(in dir, in DATA, in "{\"value\":12}\nincomplete")
+        && refuses(in compiler, in dir, in RUN_REGION, in "failed the fallible kernel probe")
+        && put(in dir, in KERNEL, in direct.as_str())
+        && refuses(in compiler, in dir, in RUN_REGION, in "failed the fallible kernel probe")
+}
+
+fn curve(in compiler: Str, in dir: Str, in args: Str, in point: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    guard let Option::Some(result) = bench(in compiler, in dir, in args) else {
+        return false;
+    };
+    let data = printed(in result);
+    let ok = succeeded(in result)
+        && is_str(in data, in "causal.progress_point", in point)
+        && length(in data, in "causal.curve") == SPEEDUP_POINTS
+        && is_u64(in data, in "causal.curve.0.progress", PROGRESS_COUNT)
+        && is_u64(in data, in "causal.curve.0.sibling_calls", PROGRESS_COUNT)
+        && is_u64(in data, in "causal.curve.0.virtual_delay_ns", 0)
+        && is_u64(in data, in "causal.curve.4.progress", PROGRESS_COUNT)
+        && is_u64(in data, in "causal.curve.4.speedup_pct", MAX_SPEEDUP)
+        && is_number(in data, in "causal.curve.4.p99_ns")
+        && is_number(in data, in "causal.curve.4.throughput_per_second")
+        && is_str(in data, in "contract.status", in PASS);
+    check_output(ok, in "Pulse progress curve", in result)
+}
+
+fn causal(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let implicit = replaced(in PROGRESS, in POINT_CALL, in "");
+    let empty = replaced(
+        in PROGRESS,
+        in POINT_CALL,
+        in "BenchHarness::causal_progress_point(in \"\");",
+    );
+    let twice = replaced(
+        in PROGRESS,
+        in "let value = work();",
+        in "let value = work(); BenchHarness::causal_progress_point(in \"other\");",
+    );
+    let vector = replaced(
+        in VECTOR,
+        in "hits.count_ones()",
+        in "let n = hits.count_ones(); BenchHarness::causal_progress_point(in \"chunk\"); n",
+    );
+    let conditional = replaced(
+        in vector.as_str(),
+        in "BenchHarness::causal_progress_point(in \"chunk\");",
+        in "if n == 0 { BenchHarness::causal_progress_point(in \"chunk\"); }",
+    );
+    put(in dir, in KERNEL, in PROGRESS)
+        && curve(in compiler, in dir, in RUN_SWEEP, in "request")
+        && put(in dir, in KERNEL, in implicit.as_str())
+        && curve(in compiler, in dir, in RUN_SWEEP, in "return")
+        && put(in dir, in KERNEL, in empty.as_str())
+        && refuses(in compiler, in dir, in RUN_SWEEP, in POINT_ERROR)
+        && put(in dir, in KERNEL, in twice.as_str())
+        && refuses(in compiler, in dir, in RUN_SWEEP, in POINT_ERROR)
+        && put(in dir, in DATA, in SAMPLE)
+        && put(in dir, in KERNEL, in vector.as_str())
+        && curve(in compiler, in dir, in RUN_INPUT_SWEEP, in "chunk")
+        && put(in dir, in KERNEL, in conditional.as_str())
+        && refuses(in compiler, in dir, in RUN_INPUT_SWEEP, in POINT_ERROR)
+}
+
+// The first commit raises. Later tickets take the return clause. The
+// compiler has to account for both, even in an unselected helper's unit.
+fn mixed(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let allocating_error = replaced(
+        in FALLIBLE,
+        in "=> Err(e)",
+        in "=> { let mut junk = ChunkSeq::new[u64](); junk.push(1); Err(e) }",
+    );
+    if !put(in dir, in KERNEL, in allocating_error.as_str())
+        || !refuses(in compiler, in dir, in RUN_BATCH, in "E0401")
+    {
+        return false;
+    }
+    let mut suite = String::new();
+    suite.push_str(in FALLIBLE);
+    suite.push_str(in VECTOR);
+    suite.push_str(in "\n");
+    suite.push_str(in PROGRESS);
+    if !put(in dir, in KERNEL, in suite.as_str())
+        || !put(in dir, in DATA, in SAMPLE)
+        || !refuses(in compiler, in dir, in RUN_BATCH, in "multiple @bench functions")
+    {
+        return false;
+    }
+    guard let Option::Some(transaction) = bench(
+        in compiler,
+        in dir,
+        in "metronome.ves --entry bench_linear_wal_commit_fastpath --json --iterations 11 --samples 3 --asm",
+    ) else {
+        return false;
+    };
+    let measured = printed(in transaction);
+    if !check_output(
+        succeeded(in transaction)
+            && is_str(in measured, in "contract.status", in PASS)
+            && is_str(in measured, in "allocation.bytes", in "0")
+            && is_u64(in measured, in "contract.candidate_windows", MEASURED_WINDOWS)
+            && is_u64(
+                in measured,
+                in "pmu_events.pmu_sample_wire.samples.5.arena_bump_bytes",
+                NESTED_BATCH_BYTES,
+            )
+            && is_string(in measured, in "asm.candidate.object_blake3"),
+        in "fallible sink method and error handler",
+        in transaction,
+    ) {
+        return false;
+    }
+    guard let Option::Some(vector) = bench(
+        in compiler,
+        in dir,
+        in "metronome.ves --entry load --input sample.bin --json --samples 4 --iterations 5 --randomize-layout 6 --asm --expect-vectorized --expect-zero-alloc --pmu-events l1d-read-misses",
+    ) else {
+        return false;
+    };
+    let data = printed(in vector);
+    if !check_output(
+        succeeded(in vector)
+            && is_str(in data, in "contract.status", in PASS)
+            && is_str(in data, in "contract.gates.expect_vectorized", in PASS)
+            && is_u64(in data, in "contract.candidate_windows", LAYOUT_WINDOWS)
+            && is_u64(in data, in "contract.entry_offsets", INPUT_PAGES)
+            && length(in data, in "layout.runs") == LAYOUTS
+            && u64_at(in data, in "vectorization.candidate_mask_clif_instructions") > 0
+            && is_string(in data, in "asm.candidate.object_blake3")
+            && same_value(
+                in data,
+                in "asm.candidate.object_blake3",
+                in data,
+                in "vectorization.candidate_object_blake3",
+            )
+            && is_string(in data, in "layout.runs.5.pmu_events.events.l1d-read-misses.status")
+            && is_str(in data, in "layout.runs.0.allocation.bytes", in "0")
+            && length(in data, in "layout.runs.0.code_layout.verified_entry_offsets_bytes")
+                == INPUT_PAGES
+            && is_str(in data, in "layout.runs.5.contract.gates.zero_alloc", in PASS),
+        in "mixed benchmark suite and child gate coverage",
+        in vector,
+    ) {
+        return false;
+    }
+    guard let Option::Some(point) = bench(
+        in compiler,
+        in dir,
+        in "metronome.ves --entry kernel --causal --iterations 10 --samples 3 --json",
+    ) else {
+        return false;
+    };
+    let curve = printed(in point);
+    check_output(
+        succeeded(in point) && is_str(in curve, in "causal.progress_point", in "request"),
+        in "progress point in a mixed suite",
+        in point,
+    )
+}
+
+// Here the excluded code belongs to the same library as the timed
+// export. Staging a SIMD result must not certify a scalar consumer.
+fn vector_setup_only(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let header = replaced(in WAL, in "zero_alloc = true", in "expect_vectorized = true");
+    let source = replaced(
+        in header.as_str(),
+        in "bytes: size }",
+        in "bytes: if Isa::supported[Baseline128]() { unrelated() } else { size } }",
+    );
+    let mut suite = String::new();
+    suite.push_str(in VECTOR_HELPER);
+    suite.push_str(in source.as_str());
+    if !put(in dir, in KERNEL, in suite.as_str()) {
+        return false;
+    }
+    guard let Option::Some(run) = bench(in compiler, in dir, in RUN_BATCH) else {
+        return false;
+    };
+    let report = printed(in run);
+    check_output(
+        failed(in run)
+            && is_str(in report, in "contract.gates.expect_vectorized", in FAIL)
+            && is_u64(in report, in "vectorization.candidate_vector_clif_instructions", 0)
+            && is_string(in report, in "asm.candidate.object_blake3"),
+        in "vectorized setup is outside the measured entry",
+        in run,
+    )
+}
+
+fn failures(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut suite = String::new();
+    suite.push_str(in VECTOR_HELPER);
+    suite.push_str(in SCALAR);
+    if !put(in dir, in KERNEL, in suite.as_str()) {
+        return false;
+    }
+    guard let Option::Some(scalar) = bench(in compiler, in dir, in RUN_SCALAR) else {
+        return false;
+    };
+    let data = printed(in scalar);
+    if !check_output(
+        failed(in scalar) && is_str(in data, in "contract.gates.expect_vectorized", in FAIL),
+        in "scalar gate",
+        in scalar,
+    ) {
+        return false;
+    }
+    guard let Option::Some(layout) = bench(
+        in compiler,
+        in dir,
+        in "metronome.ves --json --samples 2 --iterations 8 --randomize-layout 6",
+    ) else {
+        return false;
+    };
+    let child = printed(in layout);
+    if !check_output(
+        failed(in layout)
+            && is_str(in child, in "status", in "error")
+            && is_u64(in child, in "layout_run.run", 0)
+            && is_str(in child, in "child.contract.gates.expect_vectorized", in FAIL),
+        in "failed gate stops layout aggregation",
+        in layout,
+    ) {
+        return false;
+    }
+    // The CLI assertion is independent of a source contract. A child
+    // with a real measurement and a failing gate must stop the parent.
+    if !put(in dir, in KERNEL, in "fn main() -> u64 { black_box(3) }") {
+        return false;
+    }
+    guard let Option::Some(explicit) = bench(
+        in compiler,
+        in dir,
+        in "metronome.ves --json --samples 2 --iterations 8 --randomize-layout 6 --expect-vectorized",
+    ) else {
+        return false;
+    };
+    let rejected = printed(in explicit);
+    if !check_output(
+        failed(in explicit)
+            && is_str(in rejected, in "child.vectorization.gate", in "Fail")
+            && is_u64(in rejected, in "layout_run.run", 0),
+        in "layout child receives the explicit vector gate",
+        in explicit,
+    ) {
+        return false;
+    }
+    if !put(in dir, in KERNEL, in HARDWARE)
+        || !refuses(in compiler, in dir, in RUN_SCALAR, in "--input")
+    {
+        return false;
+    }
+    guard let Option::Some(result) = bench(
+        in compiler,
+        in dir,
+        in "metronome.ves --input-bytes 8 --samples 2 --iterations 32 --json",
+    ) else {
+        return false;
+    };
+    let report = printed(in result);
+    let ok = failed(in result)
+        && (is_str(in report, in "contract.gates.max_cycles", in FAIL)
+            || (is_str(in report, in "contract.status", in "inconclusive")
+                && is_str(in report, in "contract.gates.max_cycles", in "missing_cycles")));
+    check_output(ok, in "hardware evidence required", in result)
+}
+
+pub fn metronome(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    rejects_view(in compiler, in dir, in CAPTURE_VIEW, in READ_ONLY_VIEW)
+        && rejects_view(in compiler, in dir, in WRITE_VIEW, in MUTATE_SHARED_PARAMETER)
+        && rejects_view(in compiler, in dir, in RETURN_VIEW, in SLICE_RESULT)
+        && barriers(in compiler, in dir)
+        && batch(in compiler, in dir)
+        && predicated(in compiler, in dir)
+        && region_sample(in compiler, in dir)
+        && fallible_input(in compiler, in dir)
+        && causal(in compiler, in dir)
+        && mixed(in compiler, in dir)
+        && vector_setup_only(in compiler, in dir)
+        && failures(in compiler, in dir)
+}
