@@ -1,0 +1,408 @@
+// Opt-in advice over the same lint report the normal CLI produces. The
+// child command uses direct argv, never a shell, and never requests a fix.
+use @vesper/driver::{Args, arg_start, arg_end, args_count, eq};
+use @vesper-std/env::current_exe_bytes;
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper-std/process::{arg_bytes, capture_limit, command_path, output};
+use @vesper/driver::guidance::{coach_hint, coach_rank};
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    Node,
+    OBJECT,
+    STRING,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    string_span,
+    u64_value,
+};
+
+const REPORT_BYTES: u64 = 4194304;
+const MAX_HINTS: u64 = 6;
+const MAX_HINT_TEXT: u64 = 4096;
+const OPTION_PREFIX: u8 = 45;
+const LINT_SCHEMA_VERSION: u64 = 1;
+const RULE_CODE_BYTES: u64 = 5;
+const MAX_RANK: u64 = 2;
+const USAGE: Str = "Usage: vesper lint [FILE|DIR] --coach [--config PATH] [--target TRIPLE]\nAdvice only: reads the ordinary lint JSON report without applying edits.\n";
+
+fn arg_text(in args: Args, i: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in args.bytes.as_slice()[arg_start(in args, i)..arg_end(in args, i)]);
+    text
+}
+
+pub fn wants_coach(in args: Args) -> bool {
+    for i in 1..args_count(in args) {
+        if eq(in arg_text(in args, i).as_slice(), in "--coach") {
+            return true;
+        }
+    }
+    false
+}
+
+copy struct Totals {
+    shown: u64,
+    unsupported: u64,
+    withheld: u64,
+    eligible: u64,
+    malformed: bool,
+}
+
+fn status(in doc: Doc, node: Node, in value: Str) -> bool {
+    str_is(in doc, field(in doc, node, in "status"), in value.as_bytes())
+}
+
+fn schema_one(in doc: Doc, node: Node) -> bool {
+    u64_value(in doc, field(in doc, node, in "schema_version")) == Option::Some(LINT_SCHEMA_VERSION)
+}
+
+// Only a checked file with no skipped analysis is eligible. A denied report
+// can also have incomplete checking; do not treat it as typed evidence.
+fn checked(in doc: Doc, report: Node) -> bool {
+    let skipped = field(in doc, report, in "skipped");
+    schema_one(in doc, report)
+        && status(in doc, report, in "checked")
+        && kind(in doc, skipped) == ARRAY
+        && items(in doc, skipped) == 0
+        && kind(in doc, field(in doc, report, in "diagnostics")) == ARRAY
+}
+
+fn visit(
+    in doc: Doc,
+    report: Node,
+    in path: Slice[u8],
+    rank: u64,
+    inout totals: Totals,
+    inout advice: ChunkSeq[u8],
+) {
+    if !checked(in doc, report) {
+        if rank == 0 {
+            totals.withheld = totals.withheld +% 1;
+            if !schema_one(in doc, report)
+                || (status(in doc, report, in "checked")
+                    && (kind(in doc, field(in doc, report, in "diagnostics")) != ARRAY
+                        || kind(in doc, field(in doc, report, in "skipped")) != ARRAY))
+            {
+                totals.malformed = true;
+            }
+        }
+        return;
+    }
+    let findings = field(in doc, report, in "diagnostics");
+    for i in 0..items(in doc, findings) {
+        let finding = item(in doc, findings, i);
+        let code_node = field(in doc, finding, in "code");
+        let (code_start, code_end) = string_span(in doc, code_node);
+        if kind(in doc, code_node) != STRING || code_end -% code_start != RULE_CODE_BYTES {
+            if rank == 0 {
+                totals.withheld = totals.withheld +% 1;
+            }
+            continue;
+        }
+        let mut code = ChunkSeq::new[u8]();
+        put_str_of(inout code, in doc, code_node);
+        let span = field(in doc, finding, in "span");
+        let from = u64_value(in doc, field(in doc, span, in "start"));
+        let to = u64_value(in doc, field(in doc, span, in "end"));
+        let fix = field(in doc, finding, in "fixable");
+        let msg = field(in doc, finding, in "message");
+        if from.is_none()
+            || to.is_none()
+            || from.unwrap_or(0) > to.unwrap_or(0)
+            || kind(in doc, fix) != BOOL
+            || kind(in doc, msg) != STRING
+        {
+            if rank == 0 {
+                totals.withheld = totals.withheld +% 1;
+            }
+            continue;
+        }
+        let Option::Some(priority) = coach_rank(in code.as_slice()) else {
+            if rank == 0 {
+                totals.unsupported = totals.unsupported +% 1;
+            }
+            continue;
+        };
+        if priority != rank {
+            continue;
+        }
+        totals.eligible = totals.eligible +% 1;
+        if totals.shown >= MAX_HINTS {
+            continue;
+        }
+        let Option::Some(hint) = coach_hint(in code.as_slice(), is_true(in doc, fix)) else {
+            totals.withheld = totals.withheld +% 1;
+            continue;
+        };
+        put_string(inout advice, in path);
+        put(inout advice, in ":");
+        put_u64(inout advice, from.unwrap_or(0));
+        put(inout advice, in "..");
+        put_u64(inout advice, to.unwrap_or(0));
+        put(inout advice, in " ");
+        advice.extend(in code.as_slice());
+        put(inout advice, in " ");
+        let (first, last) = string_span(in doc, msg);
+        if last -% first <= MAX_HINT_TEXT {
+            let mut message = ChunkSeq::new[u8]();
+            put_str_of(inout message, in doc, msg);
+            put_string(inout advice, in message.as_slice());
+        } else {
+            put(inout advice, in "(long lint message omitted; see lint --json)");
+        }
+        put(inout advice, in "\n");
+        advice.extend(in hint.as_slice());
+        totals.shown = totals.shown +% 1;
+    }
+}
+
+pub struct Coaching {
+    pub valid: bool,
+    pub text: ChunkSeq[u8],
+}
+
+pub fn render_coaching(in report: Slice[u8], in requested: Slice[u8]) -> Coaching {
+    let mut text = ChunkSeq::new[u8]();
+    if report.len() >= REPORT_BYTES {
+        put(inout text, in "Coach: lint report exceeds capture budget; no advice.\n");
+        return Coaching { valid: false, text };
+    }
+    let doc = parse(in report);
+    let top = root(in doc);
+    if failed(in doc) || kind(in doc, top) != OBJECT || !schema_one(in doc, top) {
+        put(inout text, in "Coach: missing or malformed lint report; no advice.\n");
+        return Coaching { valid: false, text };
+    }
+    let mut totals = Totals {
+        shown: 0,
+        unsupported: 0,
+        withheld: 0,
+        eligible: 0,
+        malformed: false,
+    };
+    let files = field(in doc, top, in "files");
+    if status(in doc, top, in "invalid") {
+        put(inout text, in "Coach: lint refused the run; no advice.\n");
+        return Coaching { valid: true, text };
+    }
+    if !status(in doc, top, in "checked")
+        && !status(in doc, top, in "passed")
+        && !status(in doc, top, in "partial")
+        && !status(in doc, top, in "denied")
+    {
+        put(inout text, in "Coach: unrecognized lint status; no advice.\n");
+        return Coaching { valid: false, text };
+    }
+    if (status(in doc, top, in "passed") && kind(in doc, files) != ARRAY)
+        || (status(in doc, top, in "checked")
+            && kind(in doc, field(in doc, top, in "diagnostics")) != ARRAY)
+    {
+        put(inout text, in "Coach: incomplete lint report schema; no advice.\n");
+        return Coaching { valid: false, text };
+    }
+    put(inout text, in "Coach: advice from checked lint findings, not proof or applied edits.\n");
+    if status(in doc, top, in "partial") || status(in doc, top, in "denied") {
+        put(
+            inout text,
+            in "Lint overall is partial or denied; only individually checked files can support advice.\n",
+        );
+    }
+    for rank in 0..MAX_RANK {
+        if kind(in doc, files) == ARRAY {
+            for i in 0..items(in doc, files) {
+                let f = item(in doc, files, i);
+                let path = field(in doc, f, in "path");
+                let child = field(in doc, f, in "report");
+                let (first, last) = string_span(in doc, path);
+                if kind(in doc, path) != STRING || last -% first > MAX_HINT_TEXT {
+                    if rank == 0 {
+                        totals.withheld = totals.withheld +% 1;
+                        totals.malformed = true;
+                    }
+                    continue;
+                }
+                let mut name = ChunkSeq::new[u8]();
+                put_str_of(inout name, in doc, path);
+                visit(in doc, child, in name.as_slice(), rank, inout totals, inout text);
+            }
+        } else {
+            visit(in doc, top, in requested, rank, inout totals, inout text);
+        }
+    }
+    put(inout text, in "Coach: ");
+    put_u64(inout text, totals.shown);
+    put(inout text, in " shown, ");
+    put_u64(inout text, totals.eligible -% totals.shown);
+    put(inout text, in " additional eligible, ");
+    put_u64(inout text, totals.unsupported);
+    put(inout text, in " without coaching guidance, ");
+    put_u64(inout text, totals.withheld);
+    put(
+        inout text,
+        in " incomplete reports/findings withheld. See lint --json for the full report.\n",
+    );
+    if totals.malformed {
+        put(inout text, in "Some lint report records were malformed.\n");
+    }
+    Coaching { valid: !totals.malformed, text }
+}
+
+pub fn coach_command(in args: Args) -> u64
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let mut requested = ChunkSeq::new[u8]();
+    let mut value = false;
+    let mut coach_count: u64 = 0;
+    for i in 1..args_count(in args) {
+        let arg = arg_text(in args, i);
+        let a = arg.as_slice();
+        if eq(in a, in "--coach") {
+            coach_count = coach_count +% 1;
+            if value || coach_count > 1 {
+                write_stderr(in "Coach: invalid --coach placement or repetition.\n".as_bytes());
+                return 1;
+            }
+            continue;
+        }
+        if eq(in a, in "--help") || eq(in a, in "-h") {
+            write_stdout(in USAGE.as_bytes());
+            return 0;
+        }
+        if eq(in a, in "--fix")
+            || eq(in a, in "--semver-safe")
+            || eq(in a, in "--json")
+            || eq(in a, in "--features")
+            || eq(in a, in "--list-rules")
+            || eq(in a, in "--explain")
+        {
+            write_stderr(
+                in "Coach: use the read-only advice mode separately from fix, JSON, or catalog commands.\n"
+                    .as_bytes()
+            );
+            return 1;
+        }
+        if value {
+            value = false;
+        } else if eq(in a, in "--config") || eq(in a, in "--target") {
+            value = true;
+        } else if a.try_get(0).unwrap_or(0) != OPTION_PREFIX && a.len() <= MAX_HINT_TEXT {
+            requested.extend(in a);
+        }
+    }
+    let me = current_exe_bytes();
+    let mut command = command_path(in me.as_slice());
+    arg_bytes(inout command, in "lint".as_bytes());
+    arg_bytes(inout command, in "--json".as_bytes());
+    for i in 1..args_count(in args) {
+        let arg = arg_text(in args, i);
+        if !eq(in arg.as_slice(), in "--coach") {
+            arg_bytes(inout command, in arg.as_slice());
+        }
+    }
+    capture_limit(inout command, REPORT_BYTES);
+    let result = output(sink command);
+    write_stderr(in result.stderr.as_slice());
+    if !result.status.exited {
+        write_stderr(in "Coach: lint did not exit normally; no advice.\n".as_bytes());
+        return 1;
+    }
+    let advice = render_coaching(in result.stdout.as_slice(), in requested.as_slice());
+    write_stdout(in advice.text.as_slice());
+    if result.status.code > 0 {
+        return wrapping_u64(result.status.code);
+    }
+    if result.status.code != 0 || !advice.valid {
+        return 1;
+    }
+    0
+}
+
+test {
+    fn contains(in bytes: Slice[u8], in needle: Str) -> bool {
+        let wanted = needle.as_bytes();
+        if bytes.len() < wanted.len() {
+            return false;
+        }
+        for at in 0..(bytes.len() -% wanted.len() +% 1) {
+            if bytes[at..(at +% wanted.len())].eq(in wanted) {
+                return true;
+            }
+        }
+        false
+    }
+
+    const REPORT: Str = "{\"schema_version\":1,\"status\":\"checked\",\"skipped\":[],\"diagnostics\":[{\"code\":\"L0301\",\"span\":{\"start\":10,\"end\":20},\"fixable\":false,\"message\":\"checked arithmetic can raise Fail\"},{\"code\":\"L0103\",\"span\":{\"start\":21,\"end\":30},\"fixable\":true,\"message\":\"pass mode\"},{\"code\":\"L0101\",\"span\":{\"start\":48,\"end\":62},\"fixable\":true,\"message\":\"inout s mutates {count}\"}]}";
+
+    fn test_coach_only_uses_supported_real_findings() -> bool {
+        let answer = render_coaching(in REPORT.as_bytes(), in "src/main.ves".as_bytes());
+        let text = answer.text.as_slice();
+        answer.valid
+            && contains(in text, in "\"src/main.ves\":48..62 L0101")
+            && contains(in text, in "Feature: field-projections")
+            && contains(in text, in "rewrite candidate")
+            && contains(in text, in "1 shown, 0 additional eligible, 2 without coaching guidance")
+            && contains(in text, in "Lint is not a proof")
+            && !contains(in text, in "L0301")
+            && !contains(in text, in "L0103")
+    }
+
+    fn test_coach_withholds_partial_and_malformed_reports() -> bool {
+        let partial = render_coaching(
+            in "{\"schema_version\":1,\"status\":\"partial\",\"skipped\":[{\"reason\":\"syntax only\"}],\"diagnostics\":[{\"code\":\"L0101\",\"span\":{\"start\":1,\"end\":2},\"fixable\":true,\"message\":\"unverified\"}]}"
+                .as_bytes(),
+            in "src/main.ves".as_bytes(),
+        );
+        let bad = render_coaching(
+            in "{\"schema_version\":1,\"status\":\"passed\"}".as_bytes(),
+            in "src/main.ves".as_bytes(),
+        );
+        let truncated = render_coaching(
+            in "{\"schema_version\":1".as_bytes(),
+            in "src/main.ves".as_bytes(),
+        );
+        partial.valid
+            && contains(in partial.text.as_slice(), in "partial or denied")
+            && contains(in partial.text.as_slice(), in "1 incomplete reports/findings withheld")
+            && !contains(in partial.text.as_slice(), in "L0101")
+            && !bad.valid
+            && !truncated.valid
+    }
+
+    fn test_coach_limits_and_prioritizes_hints() -> bool {
+        let mut report = ChunkSeq::new[u8]();
+        put(
+            inout report,
+            in "{\"schema_version\":1,\"status\":\"checked\",\"skipped\":[],\"diagnostics\":[",
+        );
+        for i in 0..7 {
+            if i != 0 {
+                put(inout report, in ",");
+            }
+            put(
+                inout report,
+                in "{\"code\":\"L0302\",\"span\":{\"start\":1,\"end\":2},\"fixable\":true,\"message\":\"identity\"}",
+            );
+        }
+        put(
+            inout report,
+            in ",{\"code\":\"L0101\",\"span\":{\"start\":48,\"end\":62},\"fixable\":false,\"message\":\"projection\"}]}",
+        );
+        let answer = render_coaching(in report.as_slice(), in "input.ves".as_bytes());
+        answer.valid
+            && contains(in answer.text.as_slice(), in "6 shown, 2 additional eligible")
+            && contains(in answer.text.as_slice(), in "L0101")
+            && contains(in answer.text.as_slice(), in "No checked rewrite candidate reported")
+    }
+}
