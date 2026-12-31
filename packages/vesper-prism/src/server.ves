@@ -8,6 +8,11 @@
 // server's own refusals end the stream, not the connection. A response that
 // closes the connection sends GOAWAY, and the streams already open finish.
 //
+// A turn is `server_receive`, which waits and reads, then `server_answer`,
+// which calls the handler and writes. A program that carries connections in a
+// layer of its own, such as TLS (`@vesper/prism-tls`), calls `server_pump`
+// between the two and after them, then `server_flush`.
+//
 // A connection that upgrades to a WebSocket leaves HTTP: its bytes go to a
 // frame reader, and `serve_websocket` calls the program for its messages.
 //
@@ -105,6 +110,7 @@ use @vesper/tcp::{
     wait_set,
 };
 use self::http2::{h2_limits, h2_refuse, h2_reply, h2_request, h2_start};
+use self::pipe::{Pipe, pipe_flush, pipe_new, pipe_reads, pipe_transmit, pipe_waiting};
 use self::responder::{
     HeadersPending,
     Responder,
@@ -214,6 +220,7 @@ struct Client {
     // Names the connection's session.
     id: u64,
     fd: i32,
+    pipe: Pipe,
     http: Connection,
     socket: Socket,
     // Bytes read from the socket, of which the connection has taken `taken`.
@@ -292,6 +299,8 @@ pub struct Server {
     // Streamed responses whose connections are gone and whose program has not
     // been told.
     lost: ChunkSeq[RequestId],
+    // Whether a layer carries the connections accepted from now on.
+    carried: bool,
 }
 
 fn new_socket(max_message_bytes: u64) -> Socket {
@@ -345,10 +354,17 @@ pub fn server_listen(in address: Address, config: ServerConfig) -> Result[Server
                 accept_after_ms: 0,
                 ended: ChunkSeq::new[Ended](),
                 lost: ChunkSeq::new[RequestId](),
+                carried: false,
             },
         ),
         Result::Err(error) => Result::Err(ServerError::ServerNet(error)),
     }
+}
+
+// Carry the connections accepted from now on in a layer of the program's: see
+// `server_pump`. Call it before the first turn.
+pub fn server_carry(inout server.{carried}: Server) {
+    server.carried = true;
 }
 
 pub fn server_port(in server: Server) -> u16 {
@@ -460,8 +476,25 @@ pub fn server_step[S, e: eff](
     ],
     timeout_ms: i32,
 ) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+    match server_receive(inout server, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    server_answer(inout server, inout state, handler);
+    Result::Ok(())
+}
+
+// Call the handler for the requests that have arrived, and write what the
+// sockets will take.
+pub fn server_answer[S, e: eff](
+    inout server.{clients, config, ended, lost, served}: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+) eff [Ffi[TcpNet], e] {
     let takes = Takes { websockets: false, bodies: false };
-    server_turn(inout server, inout state, handler, takes, timeout_ms)
+    server_serve_clients(inout server, inout state, handler, takes);
 }
 
 // `server_step`, then the calls the sessions are owed.
@@ -474,13 +507,25 @@ pub fn server_step_websocket[S, e: eff](
     in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
     timeout_ms: i32,
 ) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
-    let takes = Takes { websockets: true, bodies: false };
-    match server_turn(inout server, inout state, handler, takes, timeout_ms) {
+    match server_receive(inout server, timeout_ms) {
         Result::Ok(_) => {},
         Result::Err(error) => return Result::Err(error),
     }
-    server_sessions(inout server, inout state, on_event);
+    server_answer_websocket(inout server, inout state, handler, on_event);
     Result::Ok(())
+}
+
+pub fn server_answer_websocket[S, e: eff](
+    inout server.{clients, config, ended, lost, served}: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+) eff [Ffi[TcpNet], e] {
+    let takes = Takes { websockets: true, bodies: false };
+    server_serve_clients(inout server, inout state, handler, takes);
+    server_sessions(inout server, inout state, on_event);
 }
 
 // `server_step`, then the calls the streamed responses are owed.
@@ -493,13 +538,25 @@ pub fn server_step_streaming[S, e: eff](
     in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
     timeout_ms: i32,
 ) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
-    let takes = Takes { websockets: false, bodies: true };
-    match server_turn(inout server, inout state, handler, takes, timeout_ms) {
+    match server_receive(inout server, timeout_ms) {
         Result::Ok(_) => {},
         Result::Err(error) => return Result::Err(error),
     }
-    server_bodies(inout server, inout state, on_body);
+    server_answer_streaming(inout server, inout state, handler, on_body);
     Result::Ok(())
+}
+
+pub fn server_answer_streaming[S, e: eff](
+    inout server.{clients, config, ended, lost, served}: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+) eff [Ffi[TcpNet], e] {
+    let takes = Takes { websockets: false, bodies: true };
+    server_serve_clients(inout server, inout state, handler, takes);
+    server_bodies(inout server, inout state, on_body);
 }
 
 // `server_step`, then the calls the sessions and the streamed responses are
@@ -514,14 +571,27 @@ pub fn server_step_all[S, e: eff](
     in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
     timeout_ms: i32,
 ) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
-    let takes = Takes { websockets: true, bodies: true };
-    match server_turn(inout server, inout state, handler, takes, timeout_ms) {
+    match server_receive(inout server, timeout_ms) {
         Result::Ok(_) => {},
         Result::Err(error) => return Result::Err(error),
     }
+    server_answer_all(inout server, inout state, handler, on_event, on_body);
+    Result::Ok(())
+}
+
+pub fn server_answer_all[S, e: eff](
+    inout server.{clients, config, ended, lost, served}: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+) eff [Ffi[TcpNet], e] {
+    let takes = Takes { websockets: true, bodies: true };
+    server_serve_clients(inout server, inout state, handler, takes);
     server_sessions(inout server, inout state, on_event);
     server_bodies(inout server, inout state, on_body);
-    Result::Ok(())
 }
 
 // Send a message to an open session from outside its own calls. False when
@@ -582,25 +652,21 @@ fn server_restore(inout server.{clients, served}: Server) {
     }
 }
 
-fn server_turn[S, e: eff](
+// Wait up to `timeout_ms` for something to do, then read what has arrived and
+// accept who is waiting.
+pub fn server_receive(
     inout server.{
         accept_after_ms,
+        carried,
         clients,
         config,
-        ended,
         listener,
-        lost,
         next_id,
         served,
         set
     }: Server,
-    inout state: S,
-    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
-        e
-    ],
-    takes: Takes,
     timeout_ms: i32,
-) -> Result[(), ServerError] eff [Ffi[TcpNet], e] {
+) -> Result[(), ServerError] eff [Ffi[TcpNet]] {
     let listener = server.listener;
     wait_clear(inout server.set);
     let before = socket_now_ms();
@@ -615,6 +681,7 @@ fn server_turn[S, e: eff](
                 let writing = connection_pending_len(in client.http) > 0
                     || unsent(in client.socket) > 0
                     || h2_unsent(in client) > 0
+                    || pipe_waiting(in client.pipe)
                     || client_stirs(in client);
                 let _ = wait_add(inout server.set, client.fd, reading, writing);
             },
@@ -632,16 +699,124 @@ fn server_turn[S, e: eff](
             Option::Some(popped) => {
                 let mut client = popped;
                 left = left -% 1;
-                let readable = wait_readable(in server.set, listening +% 1 +% left);
-                client_serve(
-                    inout client,
-                    inout state,
-                    handler,
-                    server.config,
-                    takes,
-                    readable,
-                    now,
-                );
+                if wait_readable(in server.set, listening +% 1 +% left) {
+                    client_read(inout client, now);
+                }
+                server.served.push(sink client);
+            },
+            Option::None => break,
+        }
+    }
+    server_restore(inout server);
+    if accepting && wait_readable(in server.set, listening) {
+        server_accept(inout server, now);
+    }
+    Result::Ok(())
+}
+
+// Call `carry` with the number and the pipe of each carried connection, oldest
+// first, and give the server what was decoded. A number is not used twice, so
+// one that does not come again names a connection that is gone.
+pub fn server_pump[T, e: eff](
+    inout server.{clients, served}: Server,
+    inout layer: T,
+    in carry: fn(inout T, u64, inout Pipe) eff [e],
+) eff [Ffi[TcpNet], e] {
+    loop {
+        match server.clients.pop() {
+            Option::Some(client) => server.served.push(sink client),
+            Option::None => break,
+        }
+    }
+    let now = socket_now_ms();
+    loop {
+        match server.served.pop() {
+            Option::Some(popped) => {
+                let mut client = popped;
+                if client.pipe.carried && !client.dead {
+                    carry(inout layer, client.id, inout client.pipe);
+                    client_carried(inout client, now);
+                }
+                server.clients.push(sink client);
+            },
+            Option::None => break,
+        }
+    }
+}
+
+// Take what a connection's layer made of what the socket brought.
+fn client_carried(
+    inout client.{
+        active_ms,
+        fd,
+        http.core.input_ended,
+        http.decoder.core.ended,
+        input,
+        lingering,
+        peer_ended,
+        pipe.carried,
+        pipe.decoded,
+        pipe.ending,
+        pipe.failed,
+        pipe.heard_end,
+        taken
+    }: Client,
+    now: u64,
+) eff [Ffi[TcpNet]] {
+    if !client.pipe.decoded.is_empty() && !client.lingering {
+        client.input.extend(in client.pipe.decoded.as_slice());
+        client.active_ms = now;
+    }
+    client.pipe.decoded.clear();
+    // The end is told once what came before it has been taken.
+    if client.pipe.heard_end && !client.peer_ended && client.input.is_empty() {
+        client.peer_ended = true;
+        connection_end_input(inout client.http);
+    }
+    if client.pipe.failed && !client.lingering {
+        client_linger(inout client, now);
+    }
+}
+
+// Send what the layer of each carried connection has encoded.
+pub fn server_flush(inout server.{clients, served}: Server) eff [Ffi[TcpNet]] {
+    let now = socket_now_ms();
+    loop {
+        match server.clients.pop() {
+            Option::Some(popped) => {
+                let mut client = popped;
+                if client.pipe.carried && !client.dead {
+                    match pipe_flush(inout client.pipe, client.fd) {
+                        Result::Ok(moved) => if moved {
+                            client.active_ms = now;
+                        },
+                        Result::Err(_) => {
+                            client.dead = true;
+                        },
+                    }
+                }
+                server.served.push(sink client);
+            },
+            Option::None => break,
+        }
+    }
+    server_restore(inout server);
+}
+
+fn server_serve_clients[S, e: eff](
+    inout server.{clients, config, ended, lost, served}: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    takes: Takes,
+) eff [Ffi[TcpNet], e] {
+    let now = socket_now_ms();
+    loop {
+        match server.clients.pop() {
+            Option::Some(popped) => {
+                let mut client = popped;
+                client_serve(inout client, inout state, handler, server.config, takes, now);
                 if client.dead {
                     socket_close_fd(client.fd);
                     if client.socket.opened && !client.socket.over {
@@ -660,10 +835,6 @@ fn server_turn[S, e: eff](
         }
     }
     server_restore(inout server);
-    if accepting && wait_readable(in server.set, listening) {
-        server_accept(inout server, now);
-    }
-    Result::Ok(())
 }
 
 // Whether a connection has work that no byte from its peer will bring up.
@@ -761,7 +932,19 @@ fn push_chunk(inout r#out: ChunkSeq[u8], in chunk: Slice[u8]) {
 }
 
 fn h1_body[S, e: eff](
-    inout client.{active_ms, bodies, dead, fd, http, socket.outbound, socket.sent}: Client,
+    inout client.{
+        active_ms,
+        bodies,
+        dead,
+        fd,
+        http,
+        pipe.carried,
+        pipe.queued,
+        pipe.sent,
+        pipe.wire,
+        socket.outbound,
+        socket.sent
+    }: Client,
     inout state: S,
     in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
     now: u64,
@@ -817,7 +1000,16 @@ fn body_remove(inout bodies: ChunkSeq[Body], i: u64) {
 }
 
 fn h2_bodies[S, e: eff](
-    inout client.{active_ms, bodies, dead, fd}: Client,
+    inout client.{
+        active_ms,
+        bodies,
+        dead,
+        fd,
+        pipe.carried,
+        pipe.queued,
+        pipe.sent,
+        pipe.wire
+    }: Client,
     inout h2.{buffered, credit, failed, output, peer_frame, sent, streams}: Http2Connection,
     inout state: S,
     in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
@@ -877,7 +1069,10 @@ fn h2_unsent(in client: Client) -> u64 {
 }
 
 fn client_wants_input(in client: Client, config: ServerConfig) -> bool {
-    if client.peer_ended || (client.sniffed && !client.input.is_empty()) {
+    if client.peer_ended
+        || (client.sniffed && !client.input.is_empty())
+        || !pipe_reads(in client.pipe)
+    {
         return false;
     }
     if !client.h2.is_empty() {
@@ -1034,6 +1229,7 @@ fn server_accept(
         clients,
         config.connection,
         config.max_message_bytes,
+        carried,
         listener.fd,
         next_id
     }: Server,
@@ -1048,6 +1244,7 @@ fn server_accept(
                     Client {
                         id,
                         fd,
+                        pipe: pipe_new(server.carried),
                         http,
                         socket: new_socket(server.config.max_message_bytes),
                         input: ChunkSeq::new[u8](),
@@ -1079,12 +1276,8 @@ fn client_serve[S, e: eff](
     ],
     config: ServerConfig,
     takes: Takes,
-    readable: bool,
     now: u64,
 ) eff [Ffi[TcpNet], e] {
-    if readable {
-        client_read(inout client, now);
-    }
     client_sniff(inout client, config);
     if !client.sniffed {
         client_settle(inout client, config, now);
@@ -1154,6 +1347,7 @@ fn client_sniff(inout client.{h2, input, peer_ended, sniffed}: Client, config: S
 // `client_serve` for a client that speaks HTTP/2.
 fn h2_serve[S, e: eff](
     inout client.{
+        pipe,
         active_ms,
         bodies,
         dead,
@@ -1325,7 +1519,7 @@ fn h2_stream[S, e: eff](
 
 // Send what the socket will take, framing more of the bodies as it does.
 fn h2_write(
-    inout client.{active_ms, dead, fd}: Client,
+    inout client.{active_ms, dead, fd, pipe.carried, pipe.queued, pipe.sent, pipe.wire}: Client,
     inout h2.{buffered, credit, failed, output, peer_frame, sent, streams}: Http2Connection,
     now: u64,
 ) eff [Ffi[TcpNet]] {
@@ -1335,7 +1529,7 @@ fn h2_write(
         if before == h2.output.len() {
             break;
         }
-        match socket_transmit(client.fd, in h2.output.as_slice(), inout h2.sent) {
+        match pipe_transmit(inout client.pipe, client.fd, in h2.output.as_slice(), inout h2.sent) {
             Result::Ok(_) => {},
             Result::Err(_) => {
                 client.dead = true;
@@ -1355,7 +1549,17 @@ fn h2_write(
 
 // Close what is finished or too slow.
 fn h2_settle(
-    inout client.{active_ms, dead, fd, input, lingering, partial_ms, peer_ended, taken}: Client,
+    inout client.{
+        active_ms,
+        dead,
+        fd,
+        input,
+        lingering,
+        partial_ms,
+        peer_ended,
+        pipe,
+        taken
+    }: Client,
     inout h2: Http2Connection,
     config: ServerConfig,
     now: u64,
@@ -1365,13 +1569,18 @@ fn h2_settle(
     }
     let idle = now -% client.active_ms;
     if client.lingering {
-        client.dead = client.peer_ended || idle >= LINGER_MS;
+        client.dead = linger_over(client.peer_ended, pipe_waiting(in client.pipe), idle, config);
         return;
     }
     let drained = h2.sent == h2.output.len();
     if drained && client.peer_ended {
-        // No window can open for what is still to be sent.
-        client.dead = true;
+        // No window can open for what is still to be sent. A layer says its own
+        // goodbye first.
+        if client.pipe.carried {
+            client_linger(inout client, now);
+        } else {
+            client.dead = true;
+        }
         return;
     }
     if drained && http2_finished(in h2) {
@@ -1391,7 +1600,8 @@ fn h2_settle(
         return;
     }
     // A frame or header block that is part way holds up everything behind it.
-    let arriving = http2_mid_frame(in h2) && h2_has_room(in h2, config);
+    let held = client.pipe.carried && client.pipe.partial && client.input.is_empty();
+    let arriving = (http2_mid_frame(in h2) || held) && h2_has_room(in h2, config);
     client_time_request(inout client, arriving, config, now);
     // Each stream's request has its own time, since others finish beside it.
     let oldest = http2_oldest_arrival(in h2);
@@ -1443,6 +1653,8 @@ fn client_read(
         input,
         lingering,
         peer_ended,
+        pipe.carried,
+        pipe.received,
         sniffed
     }: Client,
     now: u64,
@@ -1450,11 +1662,17 @@ fn client_read(
     if client.peer_ended || (client.sniffed && !client.input.is_empty()) {
         return;
     }
-    match socket_receive(client.fd, inout client.input, READ_BYTES) {
+    let received = if client.pipe.carried {
+        socket_receive(client.fd, inout client.pipe.received, READ_BYTES)
+    } else {
+        socket_receive(client.fd, inout client.input, READ_BYTES)
+    };
+    match received {
         Result::Ok(_) => {
             if client.lingering {
                 client.input.clear();
-            } else if !client.input.is_empty() {
+                client.pipe.received.clear();
+            } else if !client.input.is_empty() || !client.pipe.received.is_empty() {
                 client.active_ms = now;
             }
         },
@@ -1714,7 +1932,18 @@ fn client_fail(
 
 // Send what the socket will take: first the responses, then the frames.
 fn client_write(
-    inout client.{active_ms, dead, fd, http, socket.outbound, socket.sent}: Client,
+    inout client.{
+        active_ms,
+        dead,
+        fd,
+        http,
+        pipe.carried,
+        pipe.queued,
+        pipe.sent,
+        pipe.wire,
+        socket.outbound,
+        socket.sent
+    }: Client,
     now: u64,
 ) eff [Ffi[TcpNet]] {
     loop {
@@ -1726,7 +1955,7 @@ fn client_write(
             break;
         }
         let mut sent: u64 = 0;
-        match socket_transmit(client.fd, in pending.as_slice(), inout sent) {
+        match pipe_transmit(inout client.pipe, client.fd, in pending.as_slice(), inout sent) {
             Result::Ok(_) => {},
             Result::Err(_) => {
                 client.dead = true;
@@ -1748,7 +1977,8 @@ fn client_write(
     }
     if !client.dead {
         let before = client.socket.sent;
-        match socket_transmit(
+        match pipe_transmit(
+            inout client.pipe,
             client.fd,
             in client.socket.outbound.as_slice(),
             inout client.socket.sent,
@@ -1776,13 +2006,41 @@ fn client_write(
 }
 
 // Shut sending and wait for the peer to close.
-fn client_linger(inout client.{active_ms, fd, input, lingering, taken}: Client, now: u64)
-    eff [Ffi[TcpNet]] {
-    socket_shutdown_send(client.fd);
+fn client_linger(
+    inout client.{active_ms, fd, input, lingering, pipe.carried, pipe.ending, taken}: Client,
+    now: u64,
+) eff [Ffi[TcpNet]] {
+    // A carried connection is shut once its layer has said goodbye and that has
+    // left: see `pipe_flush`.
+    if client.pipe.carried {
+        client.pipe.ending = true;
+    } else {
+        socket_shutdown_send(client.fd);
+    }
     client.lingering = true;
     client.active_ms = now;
     client.input.clear();
     client.taken = 0;
+}
+
+// Whether a connection that has shut its side has waited long enough. What a
+// layer still holds has not left: it is under the limit of any send, and the
+// wait for the peer starts once it has gone.
+fn linger_over(peer_ended: bool, holding: bool, idle: u64, config: ServerConfig) -> bool {
+    if holding {
+        config.idle_ms != 0 && idle >= config.idle_ms
+    } else {
+        peer_ended || idle >= LINGER_MS
+    }
+}
+
+// Whether the layer holds part of what the server is waiting for. What the
+// server is not reading is not the peer's delay.
+fn part_held(in client: Client) -> bool {
+    client.pipe.carried
+        && client.pipe.partial
+        && client.input.is_empty()
+        && pipe_reads(in client.pipe)
 }
 
 // Close what is finished or too slow.
@@ -1792,7 +2050,7 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
     }
     let idle = now -% client.active_ms;
     if client.lingering {
-        client.dead = client.peer_ended || idle >= LINGER_MS;
+        client.dead = linger_over(client.peer_ended, pipe_waiting(in client.pipe), idle, config);
         return;
     }
     if client.socket.upgraded {
@@ -1812,7 +2070,9 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
     if connection_state(in client.http) == ConnectionState::StateClosed
         && connection_pending_len(in client.http) == 0
     {
-        if client.peer_ended {
+        // A layer says its own goodbye, which lingering asks it for, before
+        // even a peer that has ended is left.
+        if client.peer_ended && !client.pipe.carried {
             client.dead = true;
         } else {
             client_linger(inout client, now);
@@ -1824,16 +2084,29 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
         return;
     }
     // Input the server is not ready for is not the peer's delay. Bytes held to
-    // tell the protocols apart are a request arriving too.
-    let held = !client.sniffed && !client.input.is_empty();
+    // tell the protocols apart are a request arriving too, and so is a layer
+    // that has yet to set itself up.
+    let held = (!client.sniffed && !client.input.is_empty())
+        || (client.pipe.carried && !client.pipe.ready);
     let arriving = held
-        || (connection_buffered_input(in client.http) > 0
+        || ((connection_buffered_input(in client.http) > 0 || part_held(in client))
             && client_has_room(in client, config.connection));
     client_time_request(inout client, arriving, config, now);
 }
 
 fn socket_settle(
-    inout client.{active_ms, dead, fd, input, lingering, peer_ended, socket, taken}: Client,
+    inout client.{
+        active_ms,
+        dead,
+        fd,
+        input,
+        lingering,
+        peer_ended,
+        pipe.carried,
+        pipe.ending,
+        socket,
+        taken
+    }: Client,
     config: ServerConfig,
     now: u64,
 ) eff [Ffi[TcpNet]] {
