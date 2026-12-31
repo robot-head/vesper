@@ -217,6 +217,31 @@ theorem direct_path (a : ParkInputs) (b : SessionBuilder) (p : Preparation)
     prep,frame,emit,withSource,Option.bind_eq_bind,Option.bind_some,Option.pure_def,Bool.false_eq_true,ite_false]
   rw [raw_chain frame last]
 
+-- Prove the raw-builder updates once with the two operations abstract.
+-- Unfolding the wrappers after substituting the full preparation and
+-- emission functions makes the kernel reduce both large instruction trees.
+private theorem wrapped_request_steps (prep) (get : LocalOp) (save : WriteOp) (copy : CopyOp)
+    (issue) (a : ParkInputs) (b : SessionBuilder) :
+    let p := openPrepV prep b a.ptr a.body.session.ctx a.depth true (asSigned a.offset)
+    let x := rawResult p.2 (get p.2 (var_at a.body.locals a.index))
+    let t := if a.scalar then save x.2 plainFlags x.1 p.1.staged 0
+             else copy a.body x.2 x.1 p.1.staged a.len
+    openParkRequest (openPrepV prep) get save copy (openParkV issue) a.body b a.ptr a.depth a.op true
+      a.len a.offset a.index a.scalar =
+      withSource (openParkV issue (rawResult p.2 t).2 a.ptr a.body.session.park_fn a.body.session.ctx p.1.identity
+        (asSigned a.op) (asSigned a.len) (asSigned a.offset) a.body.session.violation
+        true (asSigned a.offset)) (sourceAt a x.1) := by
+  simp only [request_steps,rawResult,openPrepV,openParkV,Id.run,pure]
+
+private theorem wrapped_no_buffer_steps (prep) (get : LocalOp) (save : WriteOp) (copy : CopyOp)
+    (issue) (a : ParkInputs) (b : SessionBuilder) :
+    let p := openPrepV prep b a.ptr a.body.session.ctx a.depth false (asSigned a.offset)
+    openParkRequest (openPrepV prep) get save copy (openParkV issue) a.body b a.ptr a.depth a.op false
+      a.len a.offset a.index a.scalar =
+      withSource (openParkV issue p.2 a.ptr a.body.session.park_fn a.body.session.ctx p.1.identity
+        (asSigned a.op) 0 0 a.body.session.violation false (asSigned a.offset)) ⟨invalid⟩ := by
+  simp only [no_buffer_steps,rawResult,openPrepV,openParkV,Id.run,pure]
+
 theorem request_calls (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k : Nat) :
     let r := a.request true
     let p := parkAt l.ops.arithmetic k b r.ptr r.ctx a.depth true r.staging
@@ -224,15 +249,14 @@ theorem request_calls (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k :
     let t := stageBuffer l.ops l.bytes l.words a.body a.scalar a.len p.1.staged k x
     requestAt l a true b k =
       withSource (emitPark (parkOps l.ops k) (fromPreparation r p) (rawResult p.2 t).2) (sourceAt a x.1) := by
-  simp only [requestAt,request_steps,emitPark,fromPreparation,ParkInputs.request,stageBuffer,ite_true]
-  simp only [rawResult,parkAt,openPrepV,openParkV,Id.run,pure]
+  simp only [requestAt,parkAt,wrapped_request_steps,emitPark,fromPreparation,
+    ParkInputs.request,stageBuffer,ite_true]
 
 theorem direct_calls (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (k : Nat) :
     requestAt l a false b k =
       withSource (directPark l.ops k (a.request false) b a.depth) ⟨invalid⟩ := by
-  simp only [requestAt,no_buffer_steps,directPark,emitPark,fromPreparation,ParkInputs.request,
-    Bool.false_eq_true,ite_false]
-  simp only [rawResult,parkAt,openPrepV,openParkV,Id.run,pure]
+  simp only [requestAt,parkAt,wrapped_no_buffer_steps,directPark,emitPark,fromPreparation,
+    ParkInputs.request,Bool.false_eq_true,ite_false]
 
 theorem direct_emission (l : ParkLoops) (a : ParkInputs) (b : SessionBuilder) (ty : UInt32)
     (ok : Headroom b.raw a.body.session.ctx.id (parkSpace + preparationSlots))

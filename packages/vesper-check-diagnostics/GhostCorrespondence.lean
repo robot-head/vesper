@@ -356,4 +356,124 @@ theorem trace_equivalence (c : Checked p m) (s t : S) (actions : List A) :
   | done => exact lift _ .done
   | call step _ ih => exact lift _ (.call (by rwa [← arguments c]) ih)
 
+/-! ## Changing proof inputs
+
+A runtime call retains an ordered list of keys. It can read the same key
+more than once. We compare two checked programs even when their proof
+arguments, call graphs and schedules have different sizes. -/
+
+/-- The actual keys, with repetitions, that survive the extracted filter. -/
+def retained (m : Machine S K V A) (s : S) : List K :=
+  (project (m.slots s)).map Slot.key
+
+theorem retained_arguments (c : Checked p m) (s : S) :
+    runtimeArgs m s = (retained m s).map (fun k => some (m.read s k)) := by
+  rw [arguments c]
+  simp [retained, sourceArgs, aligned _ (c.slots s)]
+
+/-- Only the selected inputs must agree. Both executions use the same
+observable step relation. Its internal choice may be nondeterministic. -/
+structure SameRuntime (m r : Machine S K V A) : Prop where
+  keys : ∀ s, retained m s = retained r s
+  inputs : ∀ s, ∀ key ∈ retained m s, m.read s key = r.read s key
+  step : ∀ s args a t, m.step s args a t ↔ r.step s args a t
+
+variable {r : Machine S K V A} {q : Program}
+
+theorem same_arguments (left : Checked p m) (right : Checked q r)
+    (same : SameRuntime m r) (s : S) : runtimeArgs m s = runtimeArgs r s := by
+  rw [retained_arguments left, retained_arguments right, ← same.keys s]
+  exact List.map_congr_left fun key h => congrArg some (same.inputs s key h)
+
+/-- Changing erased inputs and scheduled proofs preserves every finite
+trace and its final state in both directions, including the empty trace. -/
+theorem same_traces (left : Checked p m) (right : Checked q r)
+    (same : SameRuntime m r) (s t : S) (actions : List A) :
+    Source p m s (m.schedule s) actions t ↔ Source q r s (r.schedule s) actions t := by
+  rw [trace_equivalence left, trace_equivalence right]
+  constructor
+  · intro run
+    induction run with
+    | done => exact .done
+    | call step _ ih =>
+      rw [same_arguments left right same] at step
+      exact .call ((same.step _ _ _ _).mp step) ih
+  · intro run
+    induction run with
+    | done => exact .done
+    | call step _ ih =>
+      rw [← same_arguments left right same] at step
+      exact .call ((same.step _ _ _ _).mpr step) ih
+
+/-- A finite prefix of the proof work at one call boundary. -/
+inductive Expansions (p : Program) : List Site → Nat → List Site → Prop where
+  | done : Expansions p pending 0 pending
+  | next : Expand p mid pending → Expansions p mid k rest →
+      Expansions p pending (k + 1) rest
+
+theorem prefix_budget (steps : Expansions p pending used rest) (b : Budget p pending n) :
+    ∃ remaining, Budget p rest remaining ∧ used + remaining ≤ n := by
+  induction steps generalizing n with
+  | done => exact ⟨n, b, by omega⟩
+  | next step _ ih =>
+    obtain ⟨_, _, budget⟩ := expand_decreases step b
+    obtain ⟨_, valid, _⟩ := ih budget
+    exact ⟨_, valid, by omega⟩
+
+theorem finish_expansions (b : Budget p pending n) :
+    ∃ used, Expansions p pending used [] ∧ used ≤ n := by
+  induction n using Nat.strongRecOn generalizing pending with
+  | ind _ ih =>
+    cases pending with
+    | nil => exact ⟨0, .done, Nat.zero_le _⟩
+    | cons head rest =>
+      obtain ⟨_, step⟩ := expand_progress b
+      obtain ⟨k, lt, budget⟩ := expand_decreases step b
+      obtain ⟨used, run, _⟩ := ih k lt budget
+      exact ⟨used + 1, .next step run, by omega⟩
+
+/-- The bound at a given state works for every choice of expansion order,
+even after following an arbitrary prefix of the proof work. -/
+theorem bounded_schedule (c : Checked p m) (s : S) :
+    ∃ bound, ∀ {used rest}, Expansions p (m.schedule s) used rest →
+      ∃ more, Expansions p rest more [] ∧ used + more ≤ bound := by
+  obtain ⟨_, walk⟩ := c.walk
+  obtain ⟨n, b⟩ := scheduled_budget walk (c.scheduled s)
+  refine ⟨n, ?_⟩
+  intro used rest steps
+  obtain ⟨_, remaining, _⟩ := prefix_budget steps b
+  obtain ⟨more, run, _⟩ := finish_expansions remaining
+  exact ⟨more, run, by omega⟩
+
+/-- A single infinite execution with the given states and observations.
+Each gap between observations can take a different amount of proof work.
+No common bound on the entire stream is assumed. -/
+def SourceStream (p : Program) (m : Machine S K V A) (states : Nat → S) (events : Nat → A) : Prop :=
+  ∃ cost : Nat → Nat, ∀ i,
+    Expansions p (m.schedule (states i)) (cost i) [] ∧
+    m.step (states i) (sourceArgs m (states i)) (events i) (states (i + 1))
+
+theorem stream_equivalence (c : Checked p m) (states : Nat → S) (events : Nat → A) :
+    SourceStream p m states events ↔
+      ∀ i, m.step (states i) (runtimeArgs m (states i)) (events i) (states (i + 1)) := by
+  constructor
+  · rintro ⟨cost, run⟩ i
+    rw [arguments c]
+    exact (run i).2
+  · intro run
+    have finish (i : Nat) : ∃ k, Expansions p (m.schedule (states i)) k [] := by
+      obtain ⟨_, bound⟩ := bounded_schedule c (states i)
+      obtain ⟨k, steps, _⟩ := bound .done
+      exact ⟨k, steps⟩
+    exact ⟨fun i => Classical.choose (finish i), fun i =>
+      ⟨Classical.choose_spec (finish i), by rw [← arguments c]; exact run i⟩⟩
+
+theorem same_streams (left : Checked p m) (right : Checked q r)
+    (same : SameRuntime m r) (states : Nat → S) (events : Nat → A) :
+    SourceStream p m states events ↔ SourceStream q r states events := by
+  rw [stream_equivalence left, stream_equivalence right]
+  exact forall_congr' fun i => by
+    rw [same_arguments left right same]
+    exact same.step _ _ _ _
+
 end Vesper.GhostCorrespondence

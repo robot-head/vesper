@@ -277,4 +277,110 @@ theorem branch_bytes (arms : Array ViewOrigin) (direct : UInt32 → Bool)
   rw [forward, hit, no] at out
   exact Option.some.inj out
 
+/-- A name, field or fixed slice under the run of dynamic parent slices.
+The same key can be read from different occurrences in the expression
+arena. No equality of their node numbers or source spans is required. -/
+inductive SliceStem where
+  | name (id : UInt32)
+  | field (parent : SliceStem) (id : UInt32)
+  | slice (parent : SliceStem) (bounds : Interval)
+
+inductive ReadsStem (read : SliceExpr) (interval : SliceInterval) :
+    UInt32 → SliceStem → Prop where
+  | name {i id} : interval (read i) = none → (read i).kind = exprNameTag →
+      (read i).a = id → ReadsStem read interval i (.name id)
+  | field {i parent id} : interval (read i) = none → (read i).kind = exprFieldTag →
+      (read i).b = id → ReadsStem read interval (read i).a parent →
+      ReadsStem read interval i (.field parent id)
+  | slice {i parent bounds} : interval (read i) = some bounds →
+      ReadsStem read interval (read i).a parent → ReadsStem read interval i (.slice parent bounds)
+
+theorem common_stem {stem : SliceStem}
+    (left : ReadsStem read interval i stem) (right : ReadsStem read interval j stem) :
+    SharedBase read interval i j := by
+  induction left generalizing j with
+  | name noneLeft kind key =>
+    cases right with
+    | name _ kind' key' => exact .name noneLeft kind kind' (key.trans key'.symm)
+  | field noneLeft kind key _ ih =>
+    cases right with
+    | field _ kind' key' parent => exact .field noneLeft kind kind' (key.trans key'.symm) (ih parent)
+  | slice bounds _ ih =>
+    cases right with
+    | slice bounds' parent => exact .slice bounds bounds' (ih parent)
+
+variable {arms : Array ViewOrigin} {stem : SliceStem}
+
+/-- The request can use any recorded origin of a worker's binding. Its
+bounds and parent offsets are those supplied by the backend's SliceByte
+witness. Only statically known endpoints must match a number in the AST. -/
+def OriginAccess (base stride : BitVec w) (read : SliceExpr) (num : SliceNumber)
+    (rangeOf : SliceRange) (interval : SliceInterval) (arms : Array ViewOrigin)
+    (stem : SliceStem) (source : UInt32) (mutable : Bool) (op : Op) : Prop :=
+  (op.writes = true → mutable = true) ∧
+  ∃ (arm : Fin arms.size), arms[arm].result = source ∧
+    ∃ bounds parents root offsets first last,
+      rangeOf (read arms[arm].place) = some bounds ∧
+      ParentPath read num rangeOf (read arms[arm].place).a parents root ∧
+      ReadsStem read interval root stem ∧ BasesAllow parents offsets ∧
+      BoundAllows (num bounds.b) first ∧ BoundAllows (num bounds.c) last ∧
+      SliceByte base stride offsets first last op
+
+theorem origin_location {source : UInt32} {mutable : Bool}
+    (access : OriginAccess base stride read num rangeOf interval arms stem source mutable x) :
+    x.address < 2 ^ w ∧ ∃ arm : Fin arms.size, arms[arm].result = source ∧
+      ∃ loc, LocatedByte base stride read num rangeOf arms[arm].place loc x ∧
+        ReadsStem read interval loc.base stem := by
+  obtain ⟨_, arm, result, bounds, parents, root, offsets, first, last,
+    atNode, path, named, starts, lo, hi, byte⟩ := access
+  have fits : x.address < 2 ^ w := by
+    obtain ⟨_, _, _, _, _, index, offset, _, _, _, address⟩ := byte
+    rw [address]
+    exact BitVec.isLt _
+  let loc : SliceLocation := ⟨root, parentChain (num bounds.b) parents,
+    parentChain (num bounds.c) parents⟩
+  have hit := (path_location _ _ _ path bounds (fun _ _ _ _ _ _ => loc) 0).2
+  exact ⟨fits, arm, result, loc,
+    ⟨bounds, parents, root, 0, offsets, first, last, atNode, path, hit, starts, lo, hi, byte⟩,
+    named⟩
+
+/-- For each possible left origin the checker must test the entire right
+join. The supplied direct decisions are results of the extracted two-way
+prefix comparison. Two readers need no such test. -/
+def CheckedOrigins (read : SliceExpr) (num : SliceNumber) (rangeOf : SliceRange)
+    (interval : SliceInterval) (arms : Array ViewOrigin) (left right : UInt32) : Prop :=
+  ∀ a : Fin arms.size, arms[a].result = left →
+    ∃ direct, branchOverlap arms direct right = false ∧
+      ∀ b : Fin arms.size, arms[b].result = right →
+        DirectResult read num rangeOf interval arms[a].place arms[b].place (direct arms[b].place)
+
+theorem joined_independent {left right : UInt32} {writeL writeR : Bool}
+    (fits : arms.size < UInt64.size)
+    (checked : writeL = true ∨ writeR = true →
+      CheckedOrigins read num rangeOf interval arms left right)
+    (l : OriginAccess base stride read num rangeOf interval arms stem left writeL x)
+    (r : OriginAccess base stride read num rangeOf interval arms stem right writeR y) :
+    ScopedMemory.Independent x y := by
+  by_cases writes : x.writes = true ∨ y.writes = true
+  · obtain ⟨_, a, first, loc, lx, named⟩ := origin_location l
+    obtain ⟨_, b, second, loc', ry, named'⟩ := origin_location r
+    obtain ⟨direct, clear, evaluated⟩ := checked (writes.imp l.1 r.1) a first
+    exact .inl (branch_bytes arms direct right fits clear b second lx ry
+      (common_stem named named') (evaluated b second))
+  · exact .inr (by simpa using writes)
+
+open ScopedMemory.Workers in
+theorem reschedule_origins {ι L : Type} [DecidableEq ι] {code : Code ι L}
+    {xs ys : List ι} {s t : World ι L} {source : ι → UInt32} {mutable : ι → Bool}
+    (fits : arms.size < UInt64.size)
+    (checked : ∀ i j, i ≠ j → mutable i = true ∨ mutable j = true →
+      CheckedOrigins read num rangeOf interval arms (source i) (source j))
+    (perm : xs.Perm ys)
+    (run : AccessRun code (fun i => OriginAccess base stride read num rangeOf interval
+      arms stem (source i) (mutable i)) xs s t) :
+    AccessRun code (fun i => OriginAccess base stride read num rangeOf interval
+      arms stem (source i) (mutable i)) ys s t := by
+  apply reschedule_access code _ perm run
+  exact fun i j diff _ l _ r => joined_independent fits (checked i j diff) l r
+
 end Vesper.ModalCorrespondence

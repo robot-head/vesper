@@ -433,6 +433,22 @@ copy struct WideLit {
     hi: u64,
 }
 
+// A model of a failed implication from a loop invariant may be an
+// unreachable state. Only a fresh pass over actual exits can refute it.
+enum WhileProof: _ {
+    Infer = 0,
+    Summarized = 1,
+    RefutedSummary = 2,
+    CheckExits = 3,
+}
+
+copy struct ProofPass {
+    mode: u8,
+    fuel: u64,
+    proofs: u64,
+    unrolled: u64,
+}
+
 struct Prover {
     loan_path: ChunkSeq[u64],
     arithmetic: ChunkSeq[ArithmeticProof],
@@ -454,6 +470,7 @@ struct Prover {
     // Set once a loop has been summarised by its invariant: that state holds
     // more than the real executions, so a counterexample may be spurious.
     approximate: bool,
+    while_proof: u8,
     // Loop iterations executed one by one so far.
     unrolled: u64,
     // A parameter with a postcondition has been written, so an abort now
@@ -4083,6 +4100,50 @@ fn retain_proved(
     Option::Some(sink kept)
 }
 
+// Replay the exits that take zero or one back edge, with the actual entry
+// values. Both guards can write locals. A second true guard has no exit in
+// this search, so later obligations must exclude that path from their model.
+fn first_while_exits(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    guard: ExprNode,
+    depth: u64,
+) -> Option[Val] {
+    let flag = shape(KIND_BOOL, 1);
+    let test = evaluate(in a, inout p, inout fr, in entry, guard.a, flag, depth);
+    let condition = term_of(in p, test)?;
+    let first = holds(inout p.ctx, in condition)?;
+    let skipped = lit_and(inout p.ctx, fr.reach, opposite(first))?;
+    if skipped == fr.reach {
+        return Option::Some(unit());
+    }
+    if p.unrolled >= LOOP_UNROLL_TOTAL {
+        return Option::None;
+    }
+    let after_guard = copy_locals(in fr.locals.as_slice());
+    p.unrolled = p.unrolled +% 1;
+    fr.reach = lit_and(inout p.ctx, fr.reach, first)?;
+    let body = evaluate(in a, inout p, inout fr, in entry, guard.b, unknown_shape(), depth);
+    if p.declined || body.kind != V_UNIT || fr.locals.len() != after_guard.len() {
+        return Option::None;
+    }
+    let again = evaluate(in a, inout p, inout fr, in entry, guard.a, flag, depth);
+    let next = term_of(in p, again)?;
+    let repeat = holds(inout p.ctx, in next)?;
+    fr.reach = lit_and(inout p.ctx, fr.reach, opposite(repeat))?;
+    Option::Some(join_paths(
+        inout p,
+        inout fr,
+        in after_guard,
+        skipped,
+        opposite(first),
+        unit(),
+        unit(),
+    ))
+}
+
 // Lowering represents a while as loop { if condition { body } else { break } }.
 // Establish candidates on entry (including zero iterations), then eliminate
 // candidates until the conjunction is inductive over a fresh scalar header.
@@ -4102,6 +4163,9 @@ fn while_value(
     let exit = expr_at(in a, guard.c);
     if exit.kind != EX_BREAK || exit.a != none() {
         return Option::None;
+    }
+    if p.while_proof == WhileProof::CheckExits {
+        return first_while_exits(in a, inout p, inout fr, in entry, guard, depth);
     }
     let qs = candidates(in a, inout p, in fr, expr_at(in a, guard.a))?;
     let mut current = retain_proved(inout p, in fr, in qs.as_slice(), in fr.locals.as_slice())?;
@@ -4124,6 +4188,9 @@ fn while_value(
     };
     // The body and what follows the loop see only an invariant of the written
     // locals, so a later counterexample need not be a run of the program.
+    if !p.approximate {
+        p.while_proof = WhileProof::Summarized;
+    }
     p.approximate = true;
     while spend(inout p) {
         // Discard all facts from the stronger hypothesis, including calls
@@ -4924,6 +4991,9 @@ fn check(
         p.failure = Option::Some(
             Decision::UnprovedRefinement(start, end, pred.expr, summarised),
         );
+        if summarised && p.while_proof == WhileProof::Summarized {
+            p.while_proof = WhileProof::RefutedSummary;
+        }
     }
     false
 }
@@ -8997,6 +9067,46 @@ fn verify_function(
     user_end: u64,
     inout proofs: ChunkSeq[ArithmeticProof],
 ) -> Decision {
+    let mut pass = ProofPass { mode: WhileProof::Infer, fuel: WORK_LIMIT, proofs: 0, unrolled: 0 };
+    let result = verify_pass(in a, f, builtin_from, user_end, inout proofs, inout pass);
+    if pass.mode == WhileProof::CheckExits {
+        // The restricted pass can find a witness. It can never prove a
+        // contract, project arithmetic facts or replenish the proof budget.
+        let mut discarded = ChunkSeq::new[ArithmeticProof]();
+        match verify_pass(in a, f, builtin_from, user_end, inout discarded, inout pass) {
+            Decision::FailedProof(start, end, expr) =>
+                return Decision::FailedProof(start, end, expr),
+            _ => {},
+        }
+    }
+    result
+}
+
+fn decline_pass(
+    in p.{while_proof, fuel, proofs, unrolled, failure}: Prover,
+    inout pass: ProofPass,
+) -> Decision {
+    if p.while_proof == WhileProof::RefutedSummary {
+        pass = ProofPass {
+            mode: WhileProof::CheckExits,
+            fuel: p.fuel,
+            proofs: p.proofs,
+            unrolled: p.unrolled,
+        };
+    }
+    // When no concrete exit refutes the contract, keep the original
+    // diagnostic and allow enumeration to try a small domain.
+    p.failure.unwrap_or(Decision::ContractUnsupported)
+}
+
+fn verify_pass(
+    in a: Ast,
+    f: FnNode,
+    builtin_from: u64,
+    user_end: u64,
+    inout proofs: ChunkSeq[ArithmeticProof],
+    inout pass: ProofPass,
+) -> Decision {
     let unsupported = Decision::ContractUnsupported;
     if f.body == none() || list_len(in a, f.generics) != 0 || !followed_row(in a, f, true) {
         return unsupported;
@@ -9032,12 +9142,13 @@ fn verify_function(
         labels: ChunkSeq::new[u32](),
         pending_kids: ChunkSeq::new[Val](),
         pending_labels: ChunkSeq::new[u32](),
-        fuel: WORK_LIMIT,
-        proofs: 0,
+        fuel: pass.fuel,
+        proofs: pass.proofs,
         declined: false,
         quiet: false,
         approximate: false,
-        unrolled: 0,
+        while_proof: pass.mode,
+        unrolled: pass.unrolled,
         dirty: false,
         failure: Option::None,
         result: result_shape,
@@ -9145,11 +9256,8 @@ fn verify_function(
         p.result_pred = result_pred;
     }
     let value = evaluate(in a, inout p, inout fr, in entry, f.body, result_shape, 0);
-    if let Option::Some(failure) = p.failure {
-        return failure;
-    }
-    if p.declined || value.kind == V_UNKNOWN {
-        return unsupported;
+    if p.failure.is_some() || p.declined || value.kind == V_UNKNOWN {
+        return decline_pass(in p, inout pass);
     }
     // A body that ends in `return` has already checked its exit.
     if value.kind != V_NEVER && fr.reach != p.ctx.falsity {
@@ -9159,10 +9267,7 @@ fn verify_function(
             fit(inout p, value, result_shape)
         };
         if !exit_check(in a, inout p, in fr, in entry, fitted, f.start, f.end) {
-            if let Option::Some(failure) = p.failure {
-                return failure;
-            }
-            return unsupported;
+            return decline_pass(in p, inout pass);
         }
     }
     proofs.extend(in p.arithmetic.as_slice());
@@ -9770,7 +9875,7 @@ test {
 
     fn source_proved(in src: Str) -> bool {
         let a = lower_source(in src).ast;
-        match prove_module(in a) {
+        match prove_module(in a, NO_BUILTINS, src.as_bytes().len()) {
             Decision::ContractVerified => true,
             _ => false,
         }
@@ -9788,7 +9893,7 @@ test {
         let mut bits = 0u64;
         for i in 0..stepped.len() {
             if stepped.try_get(i).unwrap_or(false) {
-                bits = bits | wrapping_shl_u64(1, i);
+                bits = bits | wrapping_shl_u64(1, wrapping_u32(i));
             }
         }
         bits

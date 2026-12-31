@@ -196,8 +196,30 @@ structure Space (b : Builder) : Prop extends Room b exitSlots where
   values : b.f.vals.size + 1 < invalid.toNat
   resultSpace : b.f.results.size + 1 < 2^32
 
+-- Body.copy_buf_bytes and the scalar path use plain, potentially unaligned accesses.
+abbrev plainFlags : UInt32 := 0
+abbrev storeOperands : Nat := 2
+
 def stored (b : Builder) (x ctx : UInt32) (off : Int32) (flags : UInt32 := mem_trusted) :=
   commit b (storeRow off flags) #[x,ctx]
+
+theorem store_state (b : Builder) (v ctx : UInt32) (off : Int32) (room : Room b storeOperands) (flags : UInt32 := mem_trusted) :
+    let t := (stored b v ctx off flags).2
+    t.ssa = b.ssa ∧ t.f.dests = b.f.dests := by
+  have w : Writable (withArgs b #[v,ctx]) :=
+    ⟨room.writable.position,room.writable.openBlock,room.writable.fits⟩
+  let next := ensure (withArgs b #[v,ctx])
+  have saved := (ensure_ready _ w room.ready).2.2.1
+  obtain ⟨kept,rows,pos⟩ := ensured (withArgs b #[v,ctx])
+  have size : next.f.insts.size < invalid.toNat := by rw [show next.f.insts = _ from rows]; exact room.insts
+  have inside : next.position.toNat < next.f.blocks.size := by
+    unfold next
+    rw [pos,kept.blocks]
+    exact room.inside
+  have h := (read_back next (operandRow b (storeRow off flags) #[v,ctx]) size inside).1
+  have term : is_terminator (operandRow b (storeRow off flags) #[v,ctx]).cat = false := rfl
+  simp only [stored,commit,installed,term,Bool.false_eq_true,ite_false]
+  exact ⟨saved,h.dests.trans kept.dests⟩
 
 def coded (b : Builder) (code : Int64) :=
   oneAnswer (builtArgs b (statusRow code) #[] ty_i64.code)

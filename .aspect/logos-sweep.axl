@@ -680,6 +680,89 @@ def _fiber_image(ctx, repository, cli, directory, target):
         for label in [_SWITCH_LABEL, _FRAME_LABEL, _MAIN_LABEL]
     }
 
+_WIN_TARGET = "x86_64-pc-windows-msvc"
+_COFF_MACHINE = "COFF-x86-64"
+_COFF_TEXT = ".text"
+_MAP_COLUMNS = 3
+_HEX_RADIX = 16
+
+def _coff_field(text, key):
+    prefix = key + ": "
+    values = [line.strip()[len(prefix):] for line in text.splitlines() if line.strip().startswith(prefix)]
+    _require(len(values) == 1, "expected one COFF field " + key)
+    return values[0]
+
+def _coff_sections(text, kind):
+    return [part.partition("\n  }")[0] for part in text.split("\n  " + kind + " {")[1:]]
+
+def _coff_text(text, linked):
+    _require(_coff_field(text, "Format") == _COFF_MACHINE, "expected a Win64 image")
+    sections = [s for s in _coff_sections(text, "Section") if _coff_field(s, "Name").split()[0] == _COFF_TEXT]
+    _require(len(sections) == 1, "expected one COFF text section")
+    section = sections[0]
+    _require("IMAGE_SCN_MEM_EXECUTE" in section and "IMAGE_SCN_MEM_READ" in section and "IMAGE_SCN_MEM_WRITE" not in section,
+             "expected read-only executable Win64 code")
+    offset = int(_coff_field(section, "PointerToRawData"), 0)
+    size = int(_coff_field(section, "RawDataSize"), 0)
+    base = 0
+    if linked:
+        _require("IMAGE_FILE_RELOCS_STRIPPED" in text, "Win64 probe needs fixed addresses")
+        base = int(_coff_field(text, "ImageBase"), 0) + int(_coff_field(section, "VirtualAddress"), 0)
+        size = min(size, int(_coff_field(section, "VirtualSize"), 0))
+    return struct(number = int(_coff_field(section, "Number")), offset = offset, size = size, base = base)
+
+def _coff_symbol(text, section, label):
+    symbols = [s for s in _coff_sections(text, "Symbol") if _coff_field(s, "Name") == label]
+    _require(len(symbols) == 1, "expected one Win64 symbol " + label)
+    symbol = symbols[0]
+    _require(_coff_field(symbol, "Section") == "%s (%d)" % (_COFF_TEXT, section.number) and
+             _coff_field(symbol, "ComplexType").startswith("Function "), "expected a Win64 function " + label)
+    return int(_coff_field(symbol, "Value"), 0)
+
+def _map_symbol(link_map, section, label):
+    hits = []
+    for line in link_map.splitlines():
+        fields = line.split()
+        if len(fields) >= _MAP_COLUMNS and fields[1] == label:
+            number, _, offset = fields[0].partition(":")
+            start = int(offset, _HEX_RADIX)
+            _require(int(number, _HEX_RADIX) == section.number and section.base + start == int(fields[2], _HEX_RADIX),
+                     "Win64 map disagrees with section for " + label)
+            hits.append(start)
+    _require(len(hits) == 1, "expected one Win64 map entry for " + label)
+    return hits[0]
+
+def _coff_slice(data, section, start, end):
+    _require(0 <= start and start < end and end <= section.size and section.offset + end <= len(data),
+             "Win64 switch outside file-backed code")
+    return [data[section.offset + i] for i in range(start, end)]
+
+# A COFF function symbol has no size. Include the alignment bytes before
+# first_frame and check them along with the return instruction in Lean.
+def _win_switch(ctx, repository, cli, directory):
+    obj = directory + "/fiber-win.obj"
+    image = directory + "/fiber-win.dll"
+    link_map = directory + "/fiber-win.map"
+    _run(ctx, repository, cli + ["build", "--lib", "--target", _WIN_TARGET, "--lib-name", _FIBER_PROBE_LIBRARY,
+                                 _FIBER_PROBE, "-o", obj, "--interface", obj + ".json"])
+    # The leaf switch has no imports. As in the ELF probe, leave the
+    # unrelated C references unresolved and compare the final bytes.
+    _run(ctx, repository, [_linker(ctx, repository), "-flavor", "link", "/dll", "/noentry", "/nodefaultlib",
+                           "/force:unresolved", "/fixed", "/opt:noref,noicf", "/timestamp:0",
+                           "/out:" + image, "/map:" + link_map, obj])
+    headers = ["llvm-readobj", "--file-header", "--sections"]
+    raw = _run(ctx, repository, headers + ["--symbols", obj])
+    code = _coff_text(raw, False)
+    labels = [_SWITCH_LABEL, _FRAME_LABEL]
+    begin, end = [_coff_symbol(raw, code, name) for name in labels]
+    before = _coff_slice(ctx.std.fs.open(obj).read(), code, begin, end)
+    mapped = _coff_text(_run(ctx, repository, headers + [image]), True)
+    addresses = ctx.std.fs.read_to_string(link_map)
+    begin, end = [_map_symbol(addresses, mapped, name) for name in labels]
+    after = _coff_slice(ctx.std.fs.open(image).read(), mapped, begin, end)
+    _require(before == after, "linked Win64 switch differs from the COFF object")
+    return after
+
 def _unique_body(source, start, end):
     parts = source.split(start)
     _require(len(parts) == 2, "missing or ambiguous fiber source: " + start)
@@ -1297,7 +1380,7 @@ def layout_fields(assembly, name):
 def _startup_words(fibers, stack):
     return _source_words(fibers, [
         ("pub fn fiber_create(", "\n}"),
-        ("fn run(inout fibers", "\n}"),
+        ("fn run(", "\n}"),
         ("pub fn fiber_begin(", "\n}"),
     ]) + _source_words(stack, [("pub fn stack_guarantee_bytes(", "}")])
 
@@ -1362,6 +1445,7 @@ def state_exports(ctx, repository, compiler, destination, wasmtime = None):
     code = ["def " + name + "_code : List UInt32 := " + str(words[name]) for name in _STATE_ARGUMENTS]
     arm = _fiber_image(ctx, repository, cli, root, _AARCH64_TARGET)
     sysv = _fiber_image(ctx, repository, cli, root, _X86_TARGET)
+    code.append("def switch_win_code : List UInt8 := " + str(_win_switch(ctx, repository, cli, root)))
     for name, label, arm_name, x86_name in [
         ("switch", _SWITCH_LABEL, "switch_code", "switch_x86_code"),
         ("first_frame", _FRAME_LABEL, "first_frame_code", "first_frame_x86_code"),
@@ -2148,7 +2232,49 @@ def _test_state_abi():
     interface["functions"] = functions + [replace]
     _test_error(_check_state_abi, "incorrect export inventory", interface)
 
+def _test_coff_switch():
+    header = """Format: COFF-x86-64
+ImageBase: 0x1000
+IMAGE_FILE_RELOCS_STRIPPED
+Sections [
+  Section {
+    Number: 1
+    Name: .text (2E 74 65 78 74)
+    RawDataSize: 6
+    VirtualSize: 0x4
+    VirtualAddress: 0x200
+    PointerToRawData: 0x2
+    IMAGE_SCN_MEM_EXECUTE
+    IMAGE_SCN_MEM_READ
+  }
+]
+Symbols [
+  Symbol {
+    Name: swap_stacks
+    Section: .text (1)
+    Value: 1
+    ComplexType: Function (0x2)
+  }
+]
+"""
+    section = _coff_text(header, True)
+    row = " 0001:00000001 swap_stacks 0000000000001201 test.obj\n"
+    begin = _coff_symbol(header, section, _SWITCH_LABEL)
+    _require(begin == 1 and begin == _map_symbol(row, section, _SWITCH_LABEL), "Win64 symbol offset")
+    data = bytes([0, 0, 0, 1, 2, 3, 0, 0])
+    _require(_coff_slice(data, section, begin, 4) == [1, 2, 3], "Win64 linked code range")
+    _test_error(_coff_slice, "outside file-backed code", data, section, begin, 5)
+    _test_error(_coff_slice, "outside file-backed code", data[:5], section, begin, 4)
+    _test_error(_coff_slice, "outside file-backed code", data, section, begin, begin)
+    _test_error(_map_symbol, "one Win64 map entry", row + row, section, _SWITCH_LABEL)
+    _test_error(_map_symbol, "disagrees", row.replace("1201", "1200"), section, _SWITCH_LABEL)
+    _test_error(_map_symbol, "disagrees", row.replace("0001:", "0002:"), section, _SWITCH_LABEL)
+    _test_error(_coff_text, "read-only", header.replace("MEM_READ", "MEM_WRITE"), True)
+    _test_error(_coff_text, "fixed addresses", header.replace("RELOCS_STRIPPED", "DLL"), True)
+    _test_error(_coff_symbol, "Win64 function", header.replace("Function ", "Null "), section, _SWITCH_LABEL)
+
 def _test_switch_mapping():
+    _test_coff_switch()
     for kind in [_NM_CODE, _NM_LOCAL_CODE]:
         marker = _SWITCH_LABEL + " " + kind + " 100 10"
         _require(_code_entry(marker, _SWITCH_LABEL)[1] == kind, "code symbol kind")

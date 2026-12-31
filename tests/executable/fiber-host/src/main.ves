@@ -43,6 +43,7 @@ use @vesper/fiber-abi::{
     WORD_OP,
     WORD_PARKS,
     WORD_RESULT,
+    WORD_SAVED_SP,
     WORD_STACK_BASE,
     WORD_STACK_TOP,
     WORD_STATE,
@@ -72,6 +73,8 @@ use @vesper/fiber-abi::{
     fiber_last_error,
     fiber_relocate_data,
     fiber_resume,
+    fiber_stack_extent,
+    fiber_stack_read,
     fiber_stack_self_pointers,
     fiber_word,
     fibers_close,
@@ -148,7 +151,7 @@ fn entry(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
     if entry_data_read(ctx, READ_AT, inout read.as_slice_mut()) != OK {
         return EXIT_ABI_VIOLATION;
     }
-    let sum = le_value(in read) +% arg;
+    let sum = le_value(in read.as_slice()) +% arg;
     entry_set_result(ctx, sum);
     let mut result = bytes_of(WORD_BYTES);
     let _ = result.try_set(0, wrapping_u8(sum));
@@ -166,7 +169,7 @@ fn bytes_of(len: u64) -> ChunkSeq[u8] {
     bytes
 }
 
-fn le_value(in bytes: ChunkSeq[u8]) -> u64 {
+fn le_value(in bytes: Slice[u8]) -> u64 {
     let mut value = 0u64;
     let mut scale = 1u64;
     for i in 0..bytes.len() {
@@ -200,6 +203,49 @@ fn create(inout fibers: Fibers, arg: u64, vector: u64) -> u64
     fiber_create(inout fibers, address_of(entry), arg, vector, 0, FRAME_BYTES, 0)
 }
 
+fn no_saved_stack(in fibers: Fibers, fiber: u64) -> bool eff [Ffi[FiberSys]] {
+    let (saved, length) = fiber_stack_extent(in fibers, fiber);
+    let mut empty = bytes_of(0);
+    let status = fiber_stack_read(in fibers, fiber, inout empty.as_slice_mut());
+    saved == 0 && length == 0 && status == EINVAL
+}
+
+// The host holds the parked fiber throughout both reads.
+fn saved_stack(in fibers: Fibers, fiber: u64) -> bool eff [Ffi[FiberSys], Ffi[FiberEntry]] {
+    let base = fiber_word(in fibers, fiber, WORD_STACK_BASE);
+    let top = fiber_word(in fibers, fiber, WORD_STACK_TOP);
+    let saved = fiber_word(in fibers, fiber, WORD_SAVED_SP);
+    if saved < base || saved >= top || (top -% saved) % WORD_BYTES != 0 {
+        return false;
+    }
+    let len = top -% saved;
+    let (start, length) = fiber_stack_extent(in fibers, fiber);
+    if start != saved || length != len {
+        return false;
+    }
+    let mut bytes = bytes_of(len -% 1);
+    if fiber_stack_read(in fibers, fiber, inout bytes.as_slice_mut()) != EINVAL {
+        return false;
+    }
+    bytes.push(0);
+    if fiber_stack_read(in fibers, fiber, inout bytes.as_slice_mut()) != OK {
+        return false;
+    }
+    for index in 0..(len / WORD_BYTES) {
+        let at = index *% WORD_BYTES;
+        let mut word = 0u64;
+        let _ = load(inout word, saved +% at, WORD_BYTES);
+        for byte in 0..WORD_BYTES {
+            if widen_u64(bytes.try_get(at +% byte).unwrap_or(0)) != word % BYTE_RADIX {
+                return false;
+            }
+            word = word / BYTE_RADIX;
+        }
+    }
+    bytes.push(0);
+    fiber_stack_read(in fibers, fiber, inout bytes.as_slice_mut()) == EINVAL
+}
+
 fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
     eff [Ffi[FiberSys], Ffi[FiberEntry], Ffi[Switch]] {
     let vector = evidence(inout fibers, 1);
@@ -216,7 +262,9 @@ fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
     let base = fiber_word(in fibers, fiber, WORD_STACK_BASE);
     let top = fiber_word(in fibers, fiber, WORD_STACK_TOP);
     line(inout report, in "stack-bytes", top -% base);
+    line(inout report, in "no-stack-before-park", flag(no_saved_stack(in fibers, fiber)));
     line(inout report, in "begin-parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
+    line(inout report, in "saved-stack", flag(saved_stack(in fibers, fiber)));
     line(inout report, in "first-op", fiber_word(in fibers, fiber, WORD_OP));
     line(inout report, in "first-depth", fiber_word(in fibers, fiber, WORD_EVIDENCE_DEPTH));
     let generation = fiber_word(in fibers, fiber, WORD_GENERATION);
@@ -265,6 +313,7 @@ fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
         in "complete",
         flag(fiber_word(in fibers, fiber, WORD_EXIT_STATUS) == EXIT_COMPLETE),
     );
+    line(inout report, in "no-stack-after-exit", flag(no_saved_stack(in fibers, fiber)));
     line(inout report, in "result", fiber_word(in fibers, fiber, WORD_RESULT));
     line(inout report, in "parks", fiber_word(in fibers, fiber, WORD_PARKS));
     line(inout report, in "same-id", flag(fiber_word(in fibers, fiber, WORD_FIBER_ID) == id));
@@ -272,7 +321,7 @@ fn parks(inout fibers: Fibers, inout report: ChunkSeq[u8])
     let mut read = bytes_of(WORD_BYTES);
     let status = fiber_data_read(in fibers, fiber, 0, inout read.as_slice_mut());
     line(inout report, in "read-status", status);
-    line(inout report, in "read-back", le_value(in read));
+    line(inout report, in "read-back", le_value(in read.as_slice()));
     line(
         inout report,
         in "read-outside",
@@ -428,7 +477,7 @@ fn parked_on_read(inout fibers: Fibers, vector: u64) -> u64
 }
 
 // Whether every pair names a word of the parked stack that points into it.
-fn pointers_stay_inside(in fibers: Fibers, fiber: u64, in found: ChunkSeq[u64]) -> bool
+fn pointers_stay_inside(in fibers: Fibers, fiber: u64, in found: Slice[u64]) -> bool
     eff [Ffi[FiberSys]] {
     let base = fiber_word(in fibers, fiber, WORD_STACK_BASE);
     let top = fiber_word(in fibers, fiber, WORD_STACK_TOP);
@@ -454,7 +503,7 @@ fn relocation(inout fibers: Fibers, inout report: ChunkSeq[u8])
     line(
         inout report,
         in "pointers-inside",
-        flag(pointers_stay_inside(in fibers, fiber, in found)),
+        flag(pointers_stay_inside(in fibers, fiber, in found.as_slice())),
     );
     let before = fiber_word(in fibers, fiber, WORD_DATA_BASE);
     line(inout report, in "relocated", flag(fiber_relocate_data(inout fibers, fiber) == OK));
@@ -465,7 +514,7 @@ fn relocation(inout fibers: Fibers, inout report: ChunkSeq[u8])
     line(inout report, in "old-poisoned", flag(old == POISON_WORD));
     let mut kept = bytes_of(READ_LEN);
     let _ = fiber_data_read(in fibers, fiber, READ_AT, inout kept.as_slice_mut());
-    line(inout report, in "kept", le_value(in kept));
+    line(inout report, in "kept", le_value(in kept.as_slice()));
     line(inout report, in "relocated-again", flag(fiber_relocate_data(inout fibers, fiber) == OK));
     line(
         inout report,

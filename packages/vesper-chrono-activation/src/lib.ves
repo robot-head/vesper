@@ -43,6 +43,7 @@ use @vesper/chrono::checkpoint::{
     slice_copy,
 };
 use @vesper/fiber-abi::{
+    EINVAL,
     Fibers,
     KIND_EXITED,
     KIND_PARKED,
@@ -76,6 +77,7 @@ use @vesper/fiber-abi::{
     fiber_data_write,
     fiber_destroy,
     fiber_resume,
+    fiber_stack_extent,
     fiber_stack_read,
     fiber_word,
 };
@@ -125,7 +127,7 @@ pub enum ActivationError {
         status: u64,
     },
     ActivationRejected,
-    // A data frame copy failed with this error number.
+    // A data frame or parked stack copy failed with this error number.
     ActivationData(u64),
     // The system gave no random bytes for the image key.
     ActivationNoEntropy,
@@ -182,12 +184,19 @@ fn read_data(in fibers: Fibers, fiber: u64) -> ChunkSeq[u8] eff [Ffi[FiberSys]] 
     bytes
 }
 
-// The saved stack of a parked fiber.
-fn read_stack(in fibers: Fibers, fiber: u64) -> ChunkSeq[u8] eff [Ffi[FiberSys]] {
-    let top = word(in fibers, fiber, WORD_STACK_TOP);
-    let mut bytes = zeros(top -% word(in fibers, fiber, WORD_SAVED_SP));
-    let _ = fiber_stack_read(in fibers, fiber, inout bytes.as_slice_mut());
-    bytes
+// Both the stack shape and the image must use the same complete copy.
+fn read_stack(in fibers: Fibers, fiber: u64) -> Result[ChunkSeq[u8], ActivationError]
+    eff [Ffi[FiberSys]] {
+    let (_, length) = fiber_stack_extent(in fibers, fiber);
+    if length == 0 {
+        return Result::Err(ActivationError::ActivationData(EINVAL));
+    }
+    let mut bytes = zeros(length);
+    let status = fiber_stack_read(in fibers, fiber, inout bytes.as_slice_mut());
+    if status != OK {
+        return Result::Err(ActivationError::ActivationData(status));
+    }
+    Result::Ok(bytes)
 }
 
 // The key that seals the images of this process.
@@ -372,16 +381,16 @@ fn image_refusal(code: u64, captured: u64, template: u64) -> ActivationError {
 
 // The words of the parked stack that point into it, relative to the lowest
 // address holding such a word.
-fn stack_shape(in fibers: Fibers, fiber: u64) -> StackShape eff [Ffi[FiberSys]] {
+fn stack_shape(in fibers: Fibers, fiber: u64, in bytes: Slice[u8]) -> StackShape
+    eff [Ffi[FiberSys]] {
     let base = word(in fibers, fiber, WORD_STACK_BASE);
     let top = word(in fibers, fiber, WORD_STACK_TOP);
     let saved_sp = word(in fibers, fiber, WORD_SAVED_SP);
-    let bytes = read_stack(in fibers, fiber);
     let mut anchor: u64 = 0;
     let mut words = ChunkSeq::new[StackWord]();
     let mut at: u64 = 0;
     while at < bytes.len() {
-        let value = read_u64_le(in bytes.as_slice(), at);
+        let value = read_u64_le(in bytes, at);
         if value >= base && value < top {
             let address = saved_sp +% at;
             if words.is_empty() {
@@ -396,7 +405,12 @@ fn stack_shape(in fibers: Fibers, fiber: u64) -> StackShape eff [Ffi[FiberSys]] 
 
 // The sealed image of a fiber with a fixed stack, or nothing for a fiber
 // whose stack the system placed.
-fn image_of(in fibers: Fibers, in seal: ImageSeal, fiber: u64) -> ChunkSeq[u8] eff [Ffi[FiberSys]] {
+fn image_of(
+    in fibers: Fibers,
+    in seal: ImageSeal,
+    fiber: u64,
+    sink stack: ChunkSeq[u8],
+) -> ChunkSeq[u8] eff [Ffi[FiberSys]] {
     if word(in fibers, fiber, WORD_FIXED) == 0 {
         return zeros(0);
     }
@@ -419,7 +433,7 @@ fn image_of(in fibers: Fibers, in seal: ImageSeal, fiber: u64) -> ChunkSeq[u8] e
             stack_bytes: word(in fibers, fiber, WORD_STACK_TOP) -% base,
         },
         data: read_data(in fibers, fiber),
-        stack: read_stack(in fibers, fiber),
+        stack,
     };
     encode_image(in seal, in image)
 }
@@ -432,8 +446,9 @@ pub fn activation_checkpoint(
 ) -> Result[ActivationCheckpoint, ActivationError] eff [Ffi[FiberSys]] {
     let fiber = activation.fiber;
     let park = park_of(in fibers, fiber)?;
-    let image = image_of(in fibers, in seal, fiber);
-    let stack = stack_shape(in fibers, fiber);
+    let bytes = read_stack(in fibers, fiber)?;
+    let stack = stack_shape(in fibers, fiber, in bytes.as_slice());
+    let image = image_of(in fibers, in seal, fiber, sink bytes);
     Result::Ok(ActivationCheckpoint {
         fiber_id: word(in fibers, fiber, WORD_FIBER_ID),
         generation: word(in fibers, fiber, WORD_GENERATION),
