@@ -331,6 +331,130 @@ fn shifted(in value: Slice[u64], count: u64, leftward: bool, fill: u64) -> Chunk
     result
 }
 
+// An arithmetic right shift by a drawn count. The wrapping operations use
+// the count modulo the machine width, so only log2(width) low bits select
+// stages. Every stage retains the original sign bit as its fill.
+fn arithmetic_wrapping_shift(
+    inout graph: Builder,
+    in value: Slice[u64],
+    in count: Slice[u64],
+) -> Option[ChunkSeq[u64]] {
+    let width = value.len();
+    if width == 0 || width > WIDTH_64 || count.len() != width || (width & (width -% 1)) != 0 {
+        return Option::None;
+    }
+    let fill = value.try_get(width -% 1)?;
+    let mut previous = ChunkSeq::new[u64]();
+    previous.extend(in value);
+    let mut step = 1u64;
+    let mut bit = 0u64;
+    while step < width {
+        let control = count.try_get(bit)?;
+        let next = shifted(in previous.as_slice(), step, false, fill);
+        previous = chosen(inout graph, control, in next.as_slice(), in previous.as_slice())?;
+        step = step *% 2;
+        bit = bit +% 1;
+    }
+    Option::Some(previous)
+}
+
+// Construct the exact symbolic node encoding produced by @vesper/run.
+fn shift_test_node(inout nodes: ChunkSeq[u64], op: u64, kind: u8, a: u64, b: u64, k: u64) {
+    nodes.push(op);
+    nodes.push(widen_u64(kind));
+    nodes.push(a);
+    nodes.push(b);
+    nodes.push(k);
+}
+
+// Keep the first branch (count >= width) and flip the second (shift
+// result equals target). Replay the resulting count with the actual
+// Vesper wrapping shift operator, not the circuit helper.
+fn shift_candidate(kind: u8, value: u64, target: u64, count: u64, op: u8) -> bool {
+    let width = width_of_kind(kind);
+    let mut nodes = ChunkSeq::new[u64]();
+    shift_test_node(inout nodes, SYM_DRAW, K_U8, 0, 0, 0);
+    shift_test_node(inout nodes, SYM_CONST, K_U8, 0, 0, width);
+    shift_test_node(inout nodes, widen_u64(B_GE), K_U8, 1, 2, 0);
+    shift_test_node(inout nodes, SYM_CONST, kind, 0, 0, value);
+    shift_test_node(inout nodes, widen_u64(op), kind, 4, 1, 0);
+    shift_test_node(inout nodes, SYM_CONST, kind, 0, 0, target);
+    shift_test_node(inout nodes, widen_u64(B_EQ), kind, 5, 6, 0);
+    let mut path = ChunkSeq::new[u64]();
+    path.push(3);
+    path.push(1);
+    path.push(1);
+    path.push(7);
+    path.push(0);
+    path.push(2);
+    let mut values = ChunkSeq::new[u64]();
+    values.push(width);
+    let mut bounds = ChunkSeq::new[u64]();
+    bounds.push((width *% 2) -% 1);
+    let found = candidates(
+        in nodes.as_slice(),
+        in path.as_slice(),
+        in values.as_slice(),
+        in bounds.as_slice(),
+    );
+    let Option::Some(first) = found.words.try_get(0) else {
+        return false;
+    };
+    if first < width || first >= width *% 2 || (first & (width -% 1)) != count {
+        return false;
+    }
+    let replay = if kind == K_I8 {
+        widen_u64(wrapping_u8(wrapping_i8(value) >>% first))
+    } else if kind == K_I16 {
+        widen_u64(wrapping_u16(wrapping_i16(value) >>% first))
+    } else {
+        wrapping_u64(wrapping_i64(value) >>% first)
+    };
+    replay == target
+}
+
+test {
+    fn test_concolic_wrapping_signed_shift_negative() -> bool {
+        // -128 >>% 3 == -16 (low eight bits).
+        shift_candidate(K_I8, 128, 240, 3, B_WSHR) && shift_candidate(K_I8, 128, 255, 7, B_BSHR)
+    }
+
+    fn test_concolic_wrapping_signed_shift_positive() -> bool {
+        // 16384 >>% 13 == 2, where a sign-extended fill would be wrong.
+        shift_candidate(K_I16, 16384, 2, 13, B_WSHR)
+    }
+
+    fn test_concolic_wrapping_signed_shift_wide() -> bool {
+        // The signed minimum shifts to -1 at the last bit.
+        shift_candidate(K_I64, 9223372036854775808, 18446744073709551615, 63, B_WSHR)
+    }
+
+    fn test_concolic_checked_signed_shift_still_declines() -> bool {
+        let mut nodes = ChunkSeq::new[u64]();
+        shift_test_node(inout nodes, SYM_DRAW, K_U8, 0, 0, 0);
+        shift_test_node(inout nodes, SYM_CONST, K_I8, 0, 0, 128);
+        shift_test_node(inout nodes, widen_u64(B_SHR), K_I8, 2, 1, 0);
+        shift_test_node(inout nodes, SYM_CONST, K_I8, 0, 0, 255);
+        shift_test_node(inout nodes, widen_u64(B_EQ), K_I8, 3, 4, 0);
+        let mut path = ChunkSeq::new[u64]();
+        path.push(5);
+        path.push(0);
+        path.push(1);
+        let mut values = ChunkSeq::new[u64]();
+        values.push(0);
+        let mut bounds = ChunkSeq::new[u64]();
+        bounds.push(15);
+        candidates(
+            in nodes.as_slice(),
+            in path.as_slice(),
+            in values.as_slice(),
+            in bounds.as_slice(),
+        )
+            .ends
+            .is_empty()
+    }
+}
+
 // The bits of a solved draw over its inputs: a true input keeps the run's bit,
 // so a choice the constraints leave free stays as it was (the search sets an
 // unconstrained input true).
@@ -405,7 +529,12 @@ fn binary_bits(inout circuit: Circuit, in nodes: Slice[u64], node: u64) -> Optio
             return Option::Some(shifted(in a.as_slice(), count, leftward, fill));
         }
         if arithmetic {
-            return Option::None;
+            // A checked shift still needs an in-range count. Do not model
+            // that operation with the wrapping shift circuit.
+            if op == B_SHR {
+                return Option::None;
+            }
+            return arithmetic_wrapping_shift(inout circuit.graph, in a.as_slice(), in b.as_slice());
         }
         return wrapping_shift(inout circuit.graph, in a, in b, leftward);
     }
