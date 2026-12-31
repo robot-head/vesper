@@ -1,5 +1,6 @@
 // Decode a bundled fallback once per scene, only for scripts it contains.
 use self::base64::decode;
+use @vesper-std/core::pulse::Pulse;
 use self::font::{Font, font_empty, open_face};
 use self::scripts::{ARABIC, DEVANAGARI, HEBREW, PRIMARY, THAI, face_for};
 use self::text::decode_char;
@@ -71,23 +72,67 @@ pub fn used_faces(in text: Slice[u8]) -> u64 {
     mask
 }
 
-fn load(id: u64, units: u64, inout font: Font) -> bool {
+fn load(id: u64, units: u64) -> Option[Font] {
+    let mut font = font_empty();
     let mut bytes = ChunkSeq::new[u8]();
-    if !decode(in font_text(id).as_bytes(), inout bytes) {
-        return false;
+    if !decode(in font_text(id).as_bytes(), inout bytes)
+        || !open_face(sink bytes, id, inout font).is_empty()
+        || font.units_per_em != units
+    {
+        return Option::None;
     }
-    open_face(sink bytes, id, inout font).is_empty() && font.units_per_em == units
+    Option::Some(font)
+}
+
+fn pair(used: u64, units: u64, a: u64, b: u64) -> (Option[Font], Option[Font]) {
+    let first = uses_face(used, a);
+    let second = uses_face(used, b);
+    if first && second {
+        return Pulse::scope(|| load(a, units), || load(b, units));
+    }
+    let left = if first {
+        load(a, units)
+    } else {
+        Option::Some(font_empty())
+    };
+    let right = if second {
+        load(b, units)
+    } else {
+        Option::Some(font_empty())
+    };
+    (left, right)
 }
 
 pub fn load_faces(used: u64, units: u64, inout faces: Faces) -> bool {
     if used == 0 {
         return true;
     }
+    // Only start workers for independent faces the card actually uses.
+    let rtl = uses_face(used, ARABIC) || uses_face(used, HEBREW);
+    let ltr = uses_face(used, DEVANAGARI) || uses_face(used, THAI);
+    let ((a, h), (d, t)) = if rtl && ltr {
+        Pulse::scope(|| pair(used, units, ARABIC, HEBREW), || pair(used, units, DEVANAGARI, THAI))
+    } else {
+        (pair(used, units, ARABIC, HEBREW), pair(used, units, DEVANAGARI, THAI))
+    };
+    let Option::Some(arabic) = a else {
+        return false;
+    };
+    let Option::Some(hebrew) = h else {
+        return false;
+    };
+    let Option::Some(deva) = d else {
+        return false;
+    };
+    let Option::Some(thai) = t else {
+        return false;
+    };
     faces.used = used;
     faces.bidi = numbers(include_str("data/ucd-bidi.txt"));
     faces.mirror = numbers(include_str("data/ucd-mirror.txt"));
-    (!uses_face(used, ARABIC) || load(ARABIC, units, inout faces.arabic))
-        && (!uses_face(used, HEBREW) || load(HEBREW, units, inout faces.hebrew))
-        && (!uses_face(used, DEVANAGARI) || load(DEVANAGARI, units, inout faces.deva))
-        && (!uses_face(used, THAI) || load(THAI, units, inout faces.thai))
+    faces.arabic = arabic;
+    faces.hebrew = hebrew;
+    faces.deva = deva;
+    faces.thai = thai;
+    true
 }

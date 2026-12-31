@@ -59,8 +59,6 @@ const ACK_DCID_AT: u64 = 1;
 const ACK_LARGEST_AT: u64 = 2;
 const ACK_RANGES_AT: u64 = 4;
 const PAIR_WORDS: u64 = 2;
-// "No flow" and "no value".
-pub const NO_VALUE: u64 = 18446744073709551615;
 // The fill, TX and completion rings hold every frame; the batch sizes of the
 // software NIC's `step`. The adapter keeps the fill batch at 0 so that the
 // device takes a fill buffer only when a datagram arrives.
@@ -70,7 +68,7 @@ const STEPS_PER_LAUNCH: u64 = 2;
 const U32_MAX: u32 = 4294967295;
 
 // What a call answers: the call went through, or why it did not.
-pub const ERR_NONE: u64 = 0;
+pub const CALL_OK: u64 = 0;
 pub const ERR_MISUSE: u64 = 1;
 pub const ERR_BUDGET: u64 = 2;
 pub const ERR_CONSERVATION: u64 = 3;
@@ -81,7 +79,7 @@ pub const ARRIVE_NO_FILL_FRAME: u64 = 1;
 pub const ARRIVE_RX_RING_FULL: u64 = 2;
 
 // Where a source-held chunk is, by the source typestate.
-const HELD_NONE: u64 = 0;
+const HELD_FREE: u64 = 0;
 const HELD_HARVESTED: u64 = 1;
 const HELD_STAGED: u64 = 2;
 const HELD_LEASE: u64 = 3;
@@ -480,7 +478,7 @@ pub fn umem_new(
     };
     for _ in 0..frames {
         u.generations.push(0);
-        u.held.push(HELD_NONE);
+        u.held.push(HELD_FREE);
         u.held_task.push(0);
         u.fr_off.push(0);
         u.fr_len.push(0);
@@ -488,10 +486,10 @@ pub fn umem_new(
         u.dg_addr.push(0);
         u.dg_port.push(0);
         u.dg_len.push(0);
-        u.dg_flow.push(NO_VALUE);
+        u.dg_flow.push(0);
         u.dg_head.push(ChunkSeq::new[u8]());
         u.st_len.push(0);
-        u.st_flow.push(NO_VALUE);
+        u.st_flow.push(0);
         u.st_dcid.push(0);
         u.st_has_dcid.push(false);
         u.held_lease.push(0);
@@ -623,7 +621,7 @@ fn harvested(in u: Umem, task: u64, frame: Frame, inout err: ChunkSeq[u8]) -> u6
     {
         return err_forged(inout err, frame.chunk);
     }
-    ERR_NONE
+    CALL_OK
 }
 
 pub fn umem_harvest(
@@ -665,7 +663,7 @@ fn umem_harvest_with_buffers(
         },
         Result::Ok(Option::None) => {
             if umem_rx_len(in u) == 0 {
-                return ERR_NONE;
+                return CALL_OK;
             }
             return err_driver_text(
                 inout err,
@@ -698,7 +696,7 @@ fn umem_harvest_with_buffers(
             set(inout u.fr_len, chunk, frame.len);
             datagram = at(in u.dg_id.as_slice(), chunk);
             found = true;
-            ERR_NONE
+            CALL_OK
         },
     }
 }
@@ -711,7 +709,7 @@ pub fn umem_view(
     inout view: View,
 ) -> u64 {
     let checked = harvested(in u, task, frame, inout err);
-    if checked != ERR_NONE {
+    if checked != CALL_OK {
         return checked;
     }
     view = View {
@@ -720,7 +718,7 @@ pub fn umem_view(
         offset: at(in u.fr_off.as_slice(), frame.chunk),
         len: at(in u.fr_len.as_slice(), frame.chunk),
     };
-    ERR_NONE
+    CALL_OK
 }
 
 // The UMEM bytes under a view that is still current, copied: a stale view
@@ -759,7 +757,7 @@ fn viewed(
             for i in 0..view.len {
                 bytes.push(whole.try_get(addr +% i).unwrap_or(0));
             }
-            ERR_NONE
+            CALL_OK
         },
     }
 }
@@ -776,7 +774,7 @@ pub fn umem_split_short_header(
 ) -> u64 {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let checked = viewed(in u, task, view, inout err, inout bytes);
-    if checked != ERR_NONE {
+    if checked != CALL_OK {
         return checked;
     }
     let (status, first, dcid, pn) = parse_short_header(in bytes.as_slice());
@@ -791,20 +789,20 @@ pub fn umem_split_short_header(
             port: at(in u.dg_port.as_slice(), view.chunk),
         };
     }
-    ERR_NONE
+    CALL_OK
 }
 
 pub fn umem_recycle(inout u: Umem, task: u64, frame: Frame, inout err: ChunkSeq[u8]) -> u64 {
     let checked = harvested(in u, task, frame, inout err);
-    if checked != ERR_NONE {
+    if checked != CALL_OK {
         return checked;
     }
-    set(inout u.held, frame.chunk, HELD_NONE);
+    set(inout u.held, frame.chunk, HELD_FREE);
     bump(inout u, frame.chunk);
     reconcile(inout u);
     match xsk_recycle(inout u.dev, narrow(frame.chunk)) {
         Option::Some(_) => err_driver_text(inout err, in "recycle refused"),
-        Option::None => ERR_NONE,
+        Option::None => CALL_OK,
     }
 }
 
@@ -833,7 +831,7 @@ pub fn umem_turn_around(
     inout staged: Frame,
 ) -> u64 {
     let checked = harvested(in u, task, frame, inout err);
-    if checked != ERR_NONE {
+    if checked != CALL_OK {
         return checked;
     }
     let max = max_datagram(in u);
@@ -871,7 +869,7 @@ pub fn umem_turn_around(
     set(inout u.st_flow, frame.chunk, flow);
     set(inout u.st_dcid, frame.chunk, dcid.unwrap_or(0));
     set_flag(inout u.st_has_dcid, frame.chunk, dcid.is_some());
-    ERR_NONE
+    CALL_OK
 }
 
 // Check a `submit_paced_tx` without changing anything: the staged length.
@@ -903,7 +901,7 @@ pub fn umem_check_submit(
         return ERR_BUDGET;
     }
     tx_len = staged;
-    ERR_NONE
+    CALL_OK
 }
 
 // Move a staged frame into a new lease waiting in the launch queue; its id.
@@ -919,7 +917,7 @@ pub fn umem_submit(
 ) -> u64 {
     let mut tx_len: u64 = 0;
     let checked = umem_check_submit(in u, task, frame, pkt, inout err, inout tx_len);
-    if checked != ERR_NONE {
+    if checked != CALL_OK {
         return checked;
     }
     let id = u.ls_id.len() +% 1;
@@ -944,7 +942,7 @@ pub fn umem_submit(
     u.ls_owner.push(OWNER_PACED);
     u.live_leases = u.live_leases +% 1;
     lease = id;
-    ERR_NONE
+    CALL_OK
 }
 
 // The lease `id` as a column index, when it has not retired.
@@ -1036,12 +1034,12 @@ pub fn umem_park(
     if flag(in u.ls_acked.as_slice(), k) {
         let mut done = false;
         let status = umem_retire(inout u, id, inout err, inout done);
-        if status != ERR_NONE {
+        if status != CALL_OK {
             return status;
         }
         retired = Option::Some(chunk);
     }
-    ERR_NONE
+    CALL_OK
 }
 
 // The lease's launch time: post its frame to the TX ring, let the device
@@ -1123,7 +1121,7 @@ fn umem_launch_with_buffers(
         put_text(inout message, in " }");
         return err_driver(inout err, in message.as_slice());
     }
-    ERR_NONE
+    CALL_OK
 }
 
 // Retire a parked lease (ACK, source-observed ACK or PTO): the driver frees
@@ -1145,14 +1143,14 @@ fn umem_retire_with_buffers(
 ) -> u64 {
     done = false;
     if !lease_live(in u, id) || at(in u.ls_state.as_slice(), id -% 1) != LEASE_PARKED {
-        return ERR_NONE;
+        return CALL_OK;
     }
     let k = id -% 1;
     let chunk = at(in u.ls_chunk.as_slice(), k);
     let owner = at(in u.ls_owner.as_slice(), k);
     set_flag(inout u.ls_alive, k, false);
     u.live_leases = u.live_leases -% 1;
-    set(inout u.held, chunk, HELD_NONE);
+    set(inout u.held, chunk, HELD_FREE);
     bump(inout u, chunk);
     reconcile(inout u);
     if owner == OWNER_LAUNCHED {
@@ -1176,7 +1174,7 @@ fn umem_retire_with_buffers(
     }
     refill(inout u);
     done = true;
-    ERR_NONE
+    CALL_OK
 }
 
 // Source observed a datagram under `view`: if it carries an ACK frame, retire
@@ -1220,14 +1218,14 @@ fn umem_on_ack_with_buffers(
 ) -> u64 {
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let checked = viewed(in u, task, view, inout err, inout bytes);
-    if checked != ERR_NONE {
+    if checked != CALL_OK {
         return checked;
     }
     let words = parse_ack(in bytes.as_slice());
     let status = narrow(at(in words.as_slice(), ACK_CODE_AT));
     code = status;
     if status != QUIC_OK {
-        return ERR_NONE;
+        return CALL_OK;
     }
     let dcid = at(in words.as_slice(), ACK_DCID_AT);
     largest = at(in words.as_slice(), ACK_LARGEST_AT);
@@ -1262,7 +1260,7 @@ fn umem_on_ack_with_buffers(
             let chunk = at(in u.ls_chunk.as_slice(), k);
             let mut done = false;
             let status = umem_retire(inout u, id, inout err, inout done);
-            if status != ERR_NONE {
+            if status != CALL_OK {
                 return status;
             }
             if done {
@@ -1271,7 +1269,7 @@ fn umem_on_ack_with_buffers(
             }
         }
     }
-    ERR_NONE
+    CALL_OK
 }
 
 // Chunks a task still holds (frames or unparked leases), in chunk order.
@@ -1313,7 +1311,7 @@ fn umem_leak_task_with_buffers(inout u: Umem, task: u64, inout chunks: ChunkSeq[
             set_flag(inout u.ls_alive, id -% 1, false);
             u.live_leases = u.live_leases -% 1;
         }
-        set(inout u.held, chunk, HELD_NONE);
+        set(inout u.held, chunk, HELD_FREE);
         u.leaked.push(narrow(chunk));
     }
 }
@@ -1448,7 +1446,7 @@ pub fn umem_check_conservation(inout u: Umem, inout err: ChunkSeq[u8]) -> u64 {
     let mut held_count: u64 = 0;
     for chunk in 0..u.frames {
         let kind = at(in u.held.as_slice(), chunk);
-        if kind == HELD_NONE {
+        if kind == HELD_FREE {
             continue;
         }
         held_count = held_count +% 1;
@@ -1497,7 +1495,7 @@ pub fn umem_check_conservation(inout u: Umem, inout err: ChunkSeq[u8]) -> u64 {
         );
         return ERR_CONSERVATION;
     }
-    ERR_NONE
+    CALL_OK
 }
 
 fn lease_mismatch(inout err: ChunkSeq[u8], id: u64) -> u64 {

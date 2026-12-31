@@ -47,6 +47,8 @@ const OUTPUT_FLAG: Str = "-o";
 const LINK_SEARCH_FLAG: Str = "--link-search";
 // Where a fixture keeps the prebuilt archives its modules link.
 const ARCHIVE_DIRECTORY: Str = "/lib";
+// What an `isolated(mpk)` program says on a machine without protection keys.
+const NO_HARDWARE: Str = "cannot establish hardware domains";
 // A library build and the Rust binding it writes.
 const LIBRARY_FLAG: Str = "--lib";
 const LIBRARY_NAME_FLAG: Str = "--lib-name";
@@ -198,14 +200,35 @@ fn built_runs(in compiler: Str, in repo: Str, in fixture: Str) -> bool
         Result::Err(_) => return false,
     };
     let dir = path(in scratch);
-    let passed = built_runs_in(in compiler, in repo, in fixture, in dir.as_str());
+    let passed = built_runs_in(in compiler, in repo, in fixture, false, in dir.as_str());
     close(sink scratch);
     passed
 }
 
-// The part of `built_runs` that works in the scratch directory `dir`.
-fn built_runs_in(in compiler: Str, in repo: Str, in fixture: Str, in dir: Str) -> bool
+// `built_runs` of an `isolated(mpk)` fixture, linked with its own archive. A
+// machine without protection keys stops the program at its first call.
+fn isolated_runs(in compiler: Str, in repo: Str, in fixture: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let scratch = match open(in SCRATCH_PARENT) {
+        Result::Ok(scratch) => scratch,
+        Result::Err(_) => return false,
+    };
+    let dir = path(in scratch);
+    let passed = built_runs_in(in compiler, in repo, in fixture, true, in dir.as_str());
+    close(sink scratch);
+    passed
+}
+
+// The part of `built_runs` that works in the scratch directory `dir`. With
+// `isolated`, the link searches the fixture's archives and the program may
+// stop for want of protection keys.
+fn built_runs_in(
+    in compiler: Str,
+    in repo: Str,
+    in fixture: Str,
+    isolated: bool,
+    in dir: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut package = String::new();
     package.push_str(in repo);
@@ -226,6 +249,13 @@ fn built_runs_in(in compiler: Str, in repo: Str, in fixture: Str, in dir: Str) -
     good = good && add_arg(inout build, in package.as_str()) == Result::Ok(());
     good = good && add_arg(inout build, in OUTPUT_FLAG) == Result::Ok(());
     good = good && add_arg(inout build, in executable.as_str()) == Result::Ok(());
+    if isolated {
+        let mut archives = String::new();
+        archives.push_str(in package.as_str());
+        archives.push_str(in ARCHIVE_DIRECTORY);
+        good = good && add_arg(inout build, in LINK_SEARCH_FLAG) == Result::Ok(());
+        good = good && add_arg(inout build, in archives.as_str()) == Result::Ok(());
+    }
     if !good {
         discard(sink build);
         return false;
@@ -233,10 +263,19 @@ fn built_runs_in(in compiler: Str, in repo: Str, in fixture: Str, in dir: Str) -
     if !exits_cleanly(sink build) {
         return false;
     }
-    match prepare(in executable.as_str(), in dir, limits) {
-        Result::Ok(program) => exits_cleanly(sink program),
-        Result::Err(_) => false,
-    }
+    let program = match prepare(in executable.as_str(), in dir, limits) {
+        Result::Ok(program) => program,
+        Result::Err(_) => return false,
+    };
+    let output = match run(sink program) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    let clean = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    clean || (isolated && holds(in output.stderr_bytes.as_slice(), in NO_HARDWARE.as_bytes()))
 }
 
 fn exits_cleanly(sink spec: CommandSpec) -> bool eff [Ffi[StdProcess]] {
@@ -385,6 +424,39 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     // The recorded archive is empty, so the verified build stops at the linker.
     let linked = "native linker failed";
     expect(inout failures, in c, in r, in BUILD_COMMAND, in "archive_locked", false, in linked);
+    // An `isolated(mpk)` module links the recorded archive behind the gate, and
+    // its calls lend C numbers, slices and strings. The archive holds an x86-64
+    // object.
+    if !isolated_runs(in c, in r, in "archive_isolated") {
+        failures = failures +% 1;
+        say(in "differs: built archive_isolated\n");
+    }
+    // A buffer C keeps cannot be lent for one call.
+    let kept = "isolated(mpk) ABI or link input: `native::keep` parameter `bytes`";
+    expect(
+        inout failures,
+        in c,
+        in r,
+        in BUILD_COMMAND,
+        in "archive_isolated_kept",
+        false,
+        in kept,
+    );
+    // A dependency's `isolation = "mpk_required"` isolates its module in every
+    // build, whatever the root module says.
+    expect(inout failures, in c, in r, in BUILD_COMMAND, in "required_isolation", false, in kept);
+    let native = "isolated(mpk) requires a native build";
+    expect(inout failures, in c, in r, in JIT_COMMAND, in "required_isolation", false, in native);
+    let unsupported = "\"mpk_opportunistic\" is not supported";
+    expect(
+        inout failures,
+        in c,
+        in r,
+        in CHECK_COMMAND,
+        in "opportunistic_isolation",
+        false,
+        in unsupported,
+    );
     // An archive the workspace builds needs no recorded digest, so the build
     // of the package and of the empty archive it depends on stops at the linker.
     expect(inout failures, in c, in r, in BUILD_COMMAND, in "archive_workspace", false, in linked);

@@ -4,12 +4,12 @@
 //! against the buffer before any byte is touched. Every arithmetic step on
 //! them is checked.
 
-use aes::cipher::{BlockEncrypt, KeyIvInit, StreamCipherCore, StreamCipherSeekCore};
+use aes::cipher::{BlockCipherEncrypt, KeyIvInit, StreamCipherCore};
 use aes::{Aes128, Aes256};
-use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::aead::{AeadInOut, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
-use chacha20::ChaChaCore;
-use chacha20::cipher::consts::U10;
+use chacha20::variants::Ietf;
+use chacha20::{ChaChaCore, R20};
 use chacha20poly1305::ChaCha20Poly1305;
 use zeroize::Zeroize;
 
@@ -115,9 +115,9 @@ impl PacketKey {
         let (payload, tag_out) = rest.split_at_mut(payload_len);
         let nonce = self.nonce(pn);
         let tag = match &self.aead {
-            Aead::Aes128(k) => k.encrypt_in_place_detached((&nonce).into(), header, payload),
-            Aead::Aes256(k) => k.encrypt_in_place_detached((&nonce).into(), header, payload),
-            Aead::ChaCha(k) => k.encrypt_in_place_detached((&nonce).into(), header, payload),
+            Aead::Aes128(k) => k.encrypt_inout_detached((&nonce).into(), header, payload.into()),
+            Aead::Aes256(k) => k.encrypt_inout_detached((&nonce).into(), header, payload.into()),
+            Aead::ChaCha(k) => k.encrypt_inout_detached((&nonce).into(), header, payload.into()),
         }
         // Only fails for payloads beyond the AEADs' multi-GiB maxima.
         .map_err(|_| CryptoError::PayloadTooLarge)?;
@@ -144,13 +144,13 @@ impl PacketKey {
         let tag: &[u8; TAG_LEN] = (&*tag).try_into().expect("tag slice is TAG_LEN");
         match &self.aead {
             Aead::Aes128(k) => {
-                k.decrypt_in_place_detached((&nonce).into(), header, payload, tag.into())
+                k.decrypt_inout_detached((&nonce).into(), header, payload.into(), tag.into())
             }
             Aead::Aes256(k) => {
-                k.decrypt_in_place_detached((&nonce).into(), header, payload, tag.into())
+                k.decrypt_inout_detached((&nonce).into(), header, payload.into(), tag.into())
             }
             Aead::ChaCha(k) => {
-                k.decrypt_in_place_detached((&nonce).into(), header, payload, tag.into())
+                k.decrypt_inout_detached((&nonce).into(), header, payload.into(), tag.into())
             }
         }
         .map_err(|_| CryptoError::AuthenticationFailed)?;
@@ -300,9 +300,9 @@ impl HeaderKey {
                 // `ChaCha20` wrapper refuses any output at counter 2^32 - 1
                 // (it panics), and that sample is attacker-chosen. One block
                 // at any 32-bit counter is well defined (RFC 8439 §2.3).
-                let mut core = ChaChaCore::<U10>::new(k.into(), (&nonce).into());
+                let mut core = ChaChaCore::<R20, Ietf>::new(k.into(), (&nonce).into());
                 core.set_block_pos(counter);
-                let mut block = Default::default();
+                let mut block = chacha20::cipher::Block::<ChaChaCore<R20, Ietf>>::default();
                 core.write_keystream_block(&mut block);
                 out.copy_from_slice(&block[..HP_MASK_LEN]);
                 block.as_mut_slice().zeroize();

@@ -184,7 +184,7 @@ fn graph_new() -> Graph {
 }
 
 // The node of the atom `kind` of `sym` bound at `site` (or of the opaque
-// expression `shape`), added on first use (`NONE64` past `MAX_VARS`).
+// expression `shape`), added on first use. None past `MAX_VARS`.
 fn atom_node(
     inout g.{kinds, shapes, sites, syms}: Graph,
     in ck: Ck,
@@ -192,27 +192,27 @@ fn atom_node(
     sym: u32,
     site: u64,
     shape: u32,
-) -> u64 {
+) -> Option[u64] {
     for i in 0..g.syms.len() {
         if u8_at(in g.kinds, i) != kind {
             continue;
         }
         if kind == ATOM_OPAQUE {
             if same_shape(in ck, u32_at(in g.shapes, i), shape, 0) {
-                return i +% 1;
+                return Option::Some(i +% 1);
             }
         } else if u32_at(in g.syms, i) == sym && u64_at(in g.sites, i) == site {
-            return i +% 1;
+            return Option::Some(i +% 1);
         }
     }
     if g.syms.len() >= MAX_VARS {
-        return NONE64;
+        return Option::None;
     }
     g.syms.push(sym);
     g.sites.push(site);
     g.kinds.push(kind);
     g.shapes.push(shape);
-    g.syms.len()
+    Option::Some(g.syms.len())
 }
 
 // Whether the pure expressions `a` and `b` are spelled alike over the same
@@ -249,18 +249,24 @@ fn same_shape(in ck: Ck, a: u32, b: u32, depth: u64) -> bool {
 
 // How a name's binding reads: not provably immutable, an opaque immutable
 // value, or an immutable `let` whose value may be substituted.
-const BIND_NONE: u8 = 0;
-const BIND_ATOM: u8 = 1;
-const BIND_LET: u8 = 2;
+// How a name is bound, as far as the proof can use it.
+enum SliceBinding {
+    // An `in` parameter: one value for the whole body.
+    SliceBindingFixed,
+    // An immutable `let` of this expression.
+    SliceBindingLet(u32),
+    // Anything else, which the proof does not read.
+    SliceBindingUnknown,
+}
 
-fn binding_of(in ck: Ck, sym: u32, site: u64) -> (u8, u32) {
+fn binding_of(in ck: Ck, sym: u32, site: u64) -> SliceBinding {
     for i in 0..ck.params.len() {
         let p = ck.param(i);
         if p.start == site && p.name == sym {
             if p.pass == P_IN {
-                return (BIND_ATOM, NONE32);
+                return SliceBinding::SliceBindingFixed;
             }
-            return (BIND_NONE, NONE32);
+            return SliceBinding::SliceBindingUnknown;
         }
     }
     for i in 0..ck.stmts.len() {
@@ -279,11 +285,11 @@ fn binding_of(in ck: Ck, sym: u32, site: u64) -> (u8, u32) {
             continue;
         }
         if s.mutable || s.value == NONE32 {
-            return (BIND_NONE, NONE32);
+            return SliceBinding::SliceBindingUnknown;
         }
-        return (BIND_LET, s.value);
+        return SliceBinding::SliceBindingLet(s.value);
     }
-    (BIND_NONE, NONE32)
+    SliceBinding::SliceBindingUnknown
 }
 
 // Whether `callee_id` names the intrinsic `want`: neither a function of that
@@ -314,8 +320,10 @@ pub fn pure(in ck: Ck, e: u32, live: bool, depth: u64) -> bool {
         if ex.y != 0 || site == NONE64 {
             return false;
         }
-        let (kind, _) = binding_of(in ck, ex.x, site);
-        return kind != BIND_NONE;
+        return match binding_of(in ck, ex.x, site) {
+            SliceBinding::SliceBindingUnknown => false,
+            _ => true,
+        };
     }
     if ex.kind == E_BINARY {
         return pure(in ck, ex.x, live, next) && pure(in ck, ex.z, live, next);
@@ -323,25 +331,25 @@ pub fn pure(in ck: Ck, e: u32, live: bool, depth: u64) -> bool {
     if ex.kind == E_FIELD {
         return pure(in ck, ex.x, live, next);
     }
-    ex.kind == E_CALL && live && ex.n == 0 && length_receiver(in ck, ex) != NONE32
+    ex.kind == E_CALL && live && ex.n == 0 && length_receiver(in ck, ex).is_some()
 }
 
 // The receiver of the call `ex` when it is `s.len()` of a sequence or slice
-// binding (`NONE32` otherwise).
-fn length_receiver(in ck: Ck, ex: Ex) -> u32 {
+// binding.
+fn length_receiver(in ck: Ck, ex: Ex) -> Option[u32] {
     let callee = ck.ex(ex.x);
     if callee.kind != E_FIELD || !is_method(in ck, callee.y, LEN_METHOD) {
-        return NONE32;
+        return Option::None;
     }
     let base = ck.ex(callee.x);
     if base.kind != E_NAME || base.y != 0 || ex_site(in ck, callee.x) == NONE64 {
-        return NONE32;
+        return Option::None;
     }
     let ty = ex_type(in ck, callee.x);
     if ty == NONE32 || !is_seq_or_slice(in ck, ty) {
-        return NONE32;
+        return Option::None;
     }
-    callee.x
+    Option::Some(callee.x)
 }
 
 // The node of the pure expression `e` that no linear term covers.
@@ -350,10 +358,9 @@ fn opaque(inout g: Graph, in ck: Ck, e: u32, live: bool) -> Lin {
         return bad();
     }
     // A length inside it is read at the call.
-    let node = atom_node(inout g, in ck, ATOM_OPAQUE, NONE32, NONE64, e);
-    if node == NONE64 {
+    let Option::Some(node) = atom_node(inout g, in ck, ATOM_OPAQUE, NONE32, NONE64, e) else {
         return bad();
-    }
+    };
     mark_lengths(inout g, in ck, e, 0);
     Lin { ok: true, node: node, off: BIAS }
 }
@@ -377,11 +384,10 @@ fn mark_lengths(inout g: Graph, in ck: Ck, e: u32, depth: u64) {
 
 // The term for `s.len()`, read at the call.
 fn length(inout g.{calls, kinds, shapes, sites, syms}: Graph, in ck: Ck, e: u32) -> Lin {
-    let receiver = length_receiver(in ck, ck.ex(e));
-    if receiver == NONE32 {
+    let Option::Some(receiver) = length_receiver(in ck, ck.ex(e)) else {
         return bad();
-    }
-    let node = atom_node(
+    };
+    let found = atom_node(
         inout g,
         in ck,
         ATOM_LEN,
@@ -389,9 +395,9 @@ fn length(inout g.{calls, kinds, shapes, sites, syms}: Graph, in ck: Ck, e: u32)
         ex_site(in ck, receiver),
         NONE32,
     );
-    if node == NONE64 {
+    let Option::Some(node) = found else {
         return bad();
-    }
+    };
     g.calls.push(e);
     Lin { ok: true, node: node, off: BIAS }
 }
@@ -420,21 +426,20 @@ fn parse(inout g: Graph, in ck: Ck, e: u32, depth: u64, top: bool, live: bool) -
         if site == NONE64 {
             return bad();
         }
-        let (kind, value) = binding_of(in ck, ex.x, site);
-        if kind == BIND_NONE {
+        match binding_of(in ck, ex.x, site) {
+            SliceBinding::SliceBindingUnknown => return bad(),
+            SliceBinding::SliceBindingLet(value) => {
+                // The value was read where the `let` is, not at the call.
+                let inner = parse(inout g, in ck, value, depth +% 1, top, false);
+                if inner.ok {
+                    return inner;
+                }
+            },
+            SliceBinding::SliceBindingFixed => (),
+        }
+        let Option::Some(node) = atom_node(inout g, in ck, ATOM_NAME, ex.x, site, e) else {
             return bad();
-        }
-        if kind == BIND_LET {
-            // The value was read where the `let` is, not at the call.
-            let inner = parse(inout g, in ck, value, depth +% 1, top, false);
-            if inner.ok {
-                return inner;
-            }
-        }
-        let node = atom_node(inout g, in ck, ATOM_NAME, ex.x, site, e);
-        if node == NONE64 {
-            return bad();
-        }
+        };
         return Lin { ok: true, node: node, off: BIAS };
     }
     if ex.kind == E_BINARY && (ex.y == B_ADD || ex.y == B_SUB) {

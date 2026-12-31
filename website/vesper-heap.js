@@ -3,6 +3,34 @@
 import {
   mkInt, mkUnit, someVal, noneVal, deepCloneValue, valueByteSize, formatOutput,
 } from './vesper-runtime.js';
+import { PACKED_ELEMENT_BYTES } from './layout-explorer.js';
+
+// How deep a snapshot records a value's shape, and how many elements of a
+// sequence: the memory viewer draws no more than this.
+const SHAPE_DEPTH = 8;
+export const SHAPE_ELEMENTS = 128;
+
+// The structure of a value at one step, from which the memory viewer lays out
+// its bytes.
+export function captureShape(v, heap, depth = 0) {
+  if (!v || typeof v !== 'object') return { tag: 'unit' };
+  const { tag } = v;
+  if (depth > SHAPE_DEPTH) return { tag: 'deep', text: '\u2026' };
+  const child = value => captureShape(value, heap, depth + 1);
+  const entries = fields => Object.entries(fields || {}).map(([name, value]) => [name, child(value)]);
+  if (tag === 'struct') return { tag, name: v.name || v.typeName, fields: entries(v.fields) };
+  if (tag === 'enum') return { tag, name: v.enumName, variant: v.variant, fields: entries(v.fields) };
+  if (tag === 'tuple' || tag === 'array') {
+    const items = v.items || [];
+    return { tag, length: items.length, items: items.slice(0, SHAPE_ELEMENTS).map(child) };
+  }
+  if (tag === 'slice') return { tag, heapId: v.heapId ?? null, start: v.start, end: v.end };
+  if (tag === 'region_handle') return { tag, regionId: v.regionId, offset: v.offset, kind: v.kind };
+  if (tag === 'region_token') return { tag, regionId: v.regionId };
+  if (v.heapId !== undefined && v.heapId !== null && tag !== 'str') return { tag, heapId: v.heapId };
+  if (tag === 'ghost' || tag === 'unit' || tag === 'uninit') return { tag };
+  return { tag, ty: v.ty || null, text: formatOutput(v, heap) };
+}
 
 export function formatMacroVarName(name) {
   const hm = /^__hyg_(.+)_(\d+)$/.exec(name);
@@ -13,10 +41,15 @@ export function formatMacroVarName(name) {
 }
 
 export function indexProgram(tracer, ast) {
+  tracer.consts.set('u128::MIN', mkInt(0n, 'u128'));
   tracer.consts.set('u128::MAX', mkInt((1n << 128n) - 1n, 'u128'));
+  tracer.consts.set('u64::MIN', mkInt(0n, 'u64'));
   tracer.consts.set('u64::MAX', mkInt(0xffff_ffff_ffff_ffffn, 'u64'));
+  tracer.consts.set('u32::MIN', mkInt(0n, 'u32'));
   tracer.consts.set('u32::MAX', mkInt(0xffff_ffffn, 'u32'));
+  tracer.consts.set('u16::MIN', mkInt(0n, 'u16'));
   tracer.consts.set('u16::MAX', mkInt(0xffffn, 'u16'));
+  tracer.consts.set('u8::MIN', mkInt(0n, 'u8'));
   tracer.consts.set('u8::MAX', mkInt(0xffn, 'u8'));
   tracer.consts.set('i128::MAX', mkInt((1n << 127n) - 1n, 'i128'));
   tracer.consts.set('i128::MIN', mkInt(-(1n << 127n), 'i128'));
@@ -314,6 +347,8 @@ export function captureSnapshot(tracer, line, kind, summary) {
         status: b.status,
         ty: b.ty || '',
         locks: b.locks ? { ...b.locks } : null,
+        borrowed: Boolean(b.placeRef),
+        shape: captureShape(b.placeRef ? b.placeRef.get() : b.value, tracer.heap),
         tree: serializeValueTree(b.placeRef ? b.placeRef.get() : b.value, tracer.heap, b.locks || null),
       })),
     hygienicBindings: [...fr.bindings.entries()]
@@ -335,14 +370,13 @@ export function captureSnapshot(tracer, line, kind, summary) {
     if (cell.kind === 'ChunkSeq') {
       const sample = cell.items[0];
       const elemTy = sample?.ty || (sample?.tag === 'bool' ? 'bool' : '');
-      const stride = ['u8', 'i8', 'bool'].includes(elemTy) ? 1
-        : ['u16', 'i16'].includes(elemTy) ? 2
-          : ['u32', 'i32', 'f32'].includes(elemTy) ? 4 : null;
+      const stride = PACKED_ELEMENT_BYTES[elemTy] ?? null;
       const strideNote = stride ? `${stride} B/elem packed stride` : '';
       return {
         id: cell.id, label: `Seq#${cell.id}`, kind: 'ChunkSeq', addr: cell.addr, alive: cell.alive,
         len: cell.items.length, cap: cell.cap,
         items: cell.items.slice(0, 16).map(x => formatOutput(x, tracer.heap)),
+        shapes: cell.items.slice(0, SHAPE_ELEMENTS).map(x => captureShape(x, tracer.heap)),
         truncated: cell.items.length > 16,
         slices: activeSlicesByHeap.get(cell.id) || [],
         note: cell.note || strideNote,
@@ -356,6 +390,7 @@ export function captureSnapshot(tracer, line, kind, summary) {
         reusedCount: cell.reusedCount || 0,
         lazyState: isLazy ? 'thunk (unforced)' : wasForced ? 'WHNF (forced in-place)' : null,
         value: formatOutput(cell.value, tracer.heap),
+        shape: captureShape(cell.value, tracer.heap),
         note: cell.note || '',
       };
     }
@@ -365,12 +400,14 @@ export function captureSnapshot(tracer, line, kind, summary) {
         len: cell.items.length, cap: cell.capacity,
         items: cell.items.slice(0, 16).map(x => formatOutput(x, tracer.heap)),
         value: `[${cell.items.map(x => formatOutput(x, tracer.heap)).join(', ')}]`,
+        shapes: cell.items.slice(0, SHAPE_ELEMENTS).map(x => captureShape(x, tracer.heap)),
         note: cell.note || '',
       };
     }
     return {
       id: cell.id, label: `${cell.kind}#${cell.id}`, kind: cell.kind, addr: cell.addr, alive: cell.alive,
       value: formatOutput(cell.value, tracer.heap),
+      shape: captureShape(cell.value, tracer.heap),
       note: cell.note || '',
     };
   });
@@ -381,6 +418,9 @@ export function captureSnapshot(tracer, line, kind, summary) {
     slots: r.slots.map(s => ({
       slotId: s.slotId, offset: s.offset, size: s.size, kind: s.kind, status: s.status,
       value: s.kind === 'slice' ? `[${s.items.map(x => formatOutput(x, tracer.heap)).join(', ')}]` : formatOutput(s.value, tracer.heap),
+      shape: s.kind === 'slice'
+        ? captureShape({ tag: 'array', items: s.items }, tracer.heap)
+        : captureShape(s.value, tracer.heap),
     })),
   }));
 

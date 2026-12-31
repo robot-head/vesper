@@ -153,7 +153,7 @@ pub(crate) mod keys {
     use std::cell::RefCell;
     use std::sync::Arc;
 
-    use aes_gcm::aead::AeadInPlace;
+    use aes_gcm::aead::AeadInOut;
     use aes_gcm::{Aes256Gcm, Nonce, Tag};
     use hkdf::hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -233,7 +233,10 @@ pub(crate) mod keys {
             let Some(aead) = k.as_ref() else {
                 return KEYS_FAILED;
             };
-            match aead.encrypt_in_place_detached(Nonce::from_slice(nonce), aad, body) {
+            let Ok(nonce) = <&Nonce<_>>::try_from(nonce) else {
+                return KEYS_FAILED;
+            };
+            match aead.encrypt_inout_detached(nonce, aad, body.into()) {
                 Ok(t) => {
                     tag.copy_from_slice(&t);
                     KEYS_OK
@@ -256,8 +259,11 @@ pub(crate) mod keys {
             let Some(aead) = k.as_ref() else {
                 return KEYS_FAILED;
             };
-            let tag = Tag::clone_from_slice(tag);
-            match aead.decrypt_in_place_detached(Nonce::from_slice(nonce), aad, body, &tag) {
+            let (Ok(nonce), Ok(tag)) = (<&Nonce<_>>::try_from(nonce), <&Tag>::try_from(&*tag))
+            else {
+                return KEYS_FAILED;
+            };
+            match aead.decrypt_inout_detached(nonce, aad, body.into(), tag) {
                 Ok(()) => KEYS_OK,
                 Err(_) => KEYS_FAILED,
             }
