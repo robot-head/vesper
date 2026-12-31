@@ -4,6 +4,7 @@
 use self::codes::{
     Absent,
     Ehdr,
+    Em,
     Et,
     Ident,
     Out,
@@ -113,6 +114,36 @@ const ELF_TABLE_ALIGN: u64 = 8;
 const LOAD_SEGMENT_COUNT: u64 = 2;
 const EXECUTABLE_LOAD_SEGMENT: u64 = 0;
 
+// An x86_64 image also has the note that tells a PVH loader, such as
+// `qemu -kernel`, where to enter it: `XEN_ELFNOTE_PHYS32_ENTRY`, named
+// "Xen", whose 8-byte descriptor is the entry address.
+const PVH_NOTE_NAME_BYTES: u32 = 4;
+const PVH_NOTE_DESCRIPTOR_BYTES: u32 = 8;
+const PVH_NOTE_TYPE: u32 = 18;
+const PVH_NOTE_ALIGN: u64 = 4;
+const PVH_NOTE_NAME: Str = "Xen";
+// The note's three header words, its padded name and its descriptor.
+const PVH_NOTE_NAME_AT: u64 = 12;
+const PVH_NOTE_DESCRIPTOR_AT: u64 = 16;
+const PVH_NOTE_BYTES: u64 = 24;
+
+// The program headers of an image for `machine`, and the bytes of its note.
+fn program_headers(machine: u16) -> u64 {
+    if machine == Em::X86_64 {
+        LOAD_SEGMENT_COUNT +% 1
+    } else {
+        LOAD_SEGMENT_COUNT
+    }
+}
+
+fn note_bytes(machine: u16) -> u64 {
+    if machine == Em::X86_64 {
+        PVH_NOTE_BYTES
+    } else {
+        0
+    }
+}
+
 fn load_segment(index: u64, section_count: u64) -> OutSeg {
     if index == EXECUTABLE_LOAD_SEGMENT {
         OutSeg { first: Out::Text, end: Out::Data, flags: pf_rx() }
@@ -123,11 +154,15 @@ fn load_segment(index: u64, section_count: u64) -> OutSeg {
 
 // Compute ELF-relative offsets before serializing the link result.
 pub fn executable_layout(
+    machine: u16,
     in secs: ChunkSeq[OutSec],
     inout file_offsets: ChunkSeq[u64],
     inout placements: ChunkSeq[Placement],
 ) -> u64 {
-    let mut end = add(Ehdr::Bytes, LOAD_SEGMENT_COUNT *% Phdr::Bytes);
+    let mut end = add(
+        add(Ehdr::Bytes, program_headers(machine) *% Phdr::Bytes),
+        note_bytes(machine),
+    );
     file_offsets.resize(secs.len(), 0);
     for k in 0..LOAD_SEGMENT_COUNT {
         let seg = load_segment(k, secs.len());
@@ -175,7 +210,7 @@ pub fn write_executable(
     payload_end: u64,
     inout r#out: ChunkSeq[u8],
 ) {
-    let phnum = LOAD_SEGMENT_COUNT;
+    let phnum = program_headers(machine);
     let base = r#out.len();
     let symtab_off = align_up(payload_end, ELF_TABLE_ALIGN);
     let symtab_len = add(syms.len(), 1) *% SymEnt::Bytes;
@@ -395,7 +430,7 @@ pub fn write_executable(
     let _ = r#out.try_write_u16_le(add(base, Ehdr::Shentsize), Shdr::Bytes);
     let _ = r#out.try_write_u16_le(add(base, Ehdr::Shnum), wrapping_u16(shnum));
     let _ = r#out.try_write_u16_le(add(base, Ehdr::Shstrndx), wrapping_u16(sub(shnum, 1)));
-    for k in 0..phnum {
+    for k in 0..LOAD_SEGMENT_COUNT {
         let seg = load_segment(k, secs.len());
         let placement = match placements.try_get(k) {
             Option::Some(v) => v,
@@ -411,6 +446,34 @@ pub fn write_executable(
         let _ = r#out.try_write_u64_le(add(at, Phdr::Memsz), placement.mem_bytes);
         let _ = r#out.try_write_u64_le(add(at, PHDR_ALIGN_OFF), Page::Bytes);
     }
+    if note_bytes(machine) > 0 {
+        write_pvh_note(
+            inout r#out,
+            base,
+            add(Ehdr::Bytes, LOAD_SEGMENT_COUNT *% Phdr::Bytes),
+            add(Ehdr::Bytes, phnum *% Phdr::Bytes),
+            entry,
+        );
+    }
+}
+
+// The `PT_NOTE` header at `header` and the PVH note at `note`, both offsets in
+// the file that starts at `base`.
+fn write_pvh_note(inout r#out: ChunkSeq[u8], base: u64, header: u64, note: u64, entry: u64) {
+    let at = add(base, header);
+    let _ = r#out.try_write_u32_le(at, Pt::Note);
+    let _ = r#out.try_write_u32_le(add(at, Phdr::Flags), Pf::R);
+    let _ = r#out.try_write_u64_le(add(at, Phdr::Offset), note);
+    let _ = r#out.try_write_u64_le(add(at, Phdr::Filesz), PVH_NOTE_BYTES);
+    let _ = r#out.try_write_u64_le(add(at, Phdr::Memsz), PVH_NOTE_BYTES);
+    let _ = r#out.try_write_u64_le(add(at, PHDR_ALIGN_OFF), PVH_NOTE_ALIGN);
+    let body = add(base, note);
+    let _ = r#out.try_write_u32_le(body, PVH_NOTE_NAME_BYTES);
+    let _ = r#out.try_write_u32_le(add(body, 4), PVH_NOTE_DESCRIPTOR_BYTES);
+    let _ = r#out.try_write_u32_le(add(body, 8), PVH_NOTE_TYPE);
+    // The name's terminating zero is already there.
+    let _ = r#out.try_copy_from(add(body, PVH_NOTE_NAME_AT), in PVH_NOTE_NAME.as_bytes());
+    let _ = r#out.try_write_u64_le(add(body, PVH_NOTE_DESCRIPTOR_AT), entry);
 }
 
 const EHDR_VERSION_OFF: u64 = 20;
