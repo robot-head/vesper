@@ -16,6 +16,9 @@ const DELIM_COMMA: u8 = 44;
 const DELIM_PIPE: u8 = 124;
 const DELIM_INJECT_MASK: usize = 15;
 const BYTE_MASK: u64 = 0xff;
+/// Chunks a NEON byte lane can count before it must be summed.
+#[cfg(target_arch = "aarch64")]
+const LANE_COUNT_BATCH: usize = u8::MAX as usize;
 
 const PAR_ITEMS: usize = 16_384;
 const PAR_INNER_ROUNDS: u64 = 32;
@@ -54,7 +57,7 @@ fn scan_record_delimiters_fast(bytes: &[u8], delim: u8) -> (u64, u8) {
             // so subtracting `cmp_mask` increments each matching byte lane by 1.
             sub_counts = vsubq_u8(sub_counts, cmp_mask);
             batch_len += 1;
-            if batch_len == 255 {
+            if batch_len == LANE_COUNT_BATCH {
                 total_matches += u64::from(vaddlvq_u8(sub_counts));
                 sub_counts = vdupq_n_u8(0);
                 batch_len = 0;
@@ -69,7 +72,7 @@ fn scan_record_delimiters_fast(bytes: &[u8], delim: u8) -> (u64, u8) {
         folded ^= folded >> 32;
         folded ^= folded >> 16;
         folded ^= folded >> 8;
-        let mut xor_byte = (folded & 0xff) as u8;
+        let mut xor_byte = (folded & BYTE_MASK) as u8;
 
         for &b in vec_rem {
             if b == delim {
