@@ -204,7 +204,7 @@ jobs:
       - run: aspect ci test-lean-replay
 
   # The acceptance scripts on optimized executables built with Bazel. Starting
-  # macOS and Windows waits only for this job.
+  # macOS and Windows waits for this job, Lint and Golden replays.
   native-and-acceptance-scripts:
     name: Native and acceptance scripts
     needs: [approval, merge-gate]
@@ -258,10 +258,6 @@ jobs:
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
       - run: aspect acceptance test-resonance-realtime
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
-      - run: aspect acceptance test-lint
-        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
-      - run: aspect ci test-lint-contexts
-        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
       - run: aspect ci check-packages
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
       - run: aspect acceptance test-nexus-ring-alloc
@@ -272,19 +268,8 @@ jobs:
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
       - run: aspect acceptance test-generic-drops
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
-      # The component cases of tests/cli/front run under this Wasmtime.
       - run: aspect ci install-wasmtime
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
-      # A mutant of tests/executable/aether-mapped is caught only where the
-      # kernel has huge pages reserved.
-      - name: Reserve huge pages for the mapped snapshot replay
-        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
-        run: sudo sysctl -w vm.nr_hugepages=8
-      - run: aspect acceptance test-goldens
-        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
       - run: aspect acceptance test-wasmtime-bindings
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
       - run: aspect acceptance test-flux-check
@@ -329,15 +314,93 @@ jobs:
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
       - run: aspect maintenance certificate-inventory -- --check-reached-limit
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
-      # Too slow for a pull request: every package's own tests, on main only.
-      - run: aspect acceptance test-packages
-        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' && github.event_name == 'schedule' }}
       - run: aspect ci verify-native-source
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
+
+  # Lint every tracked Vesper file with the Stage 2 CLI. It builds only
+  # //:cli_wasm, so it does not wait for the shipped compiler.
+  lint:
+    name: Lint
+    needs: [approval, merge-gate]
+    if: ${{ !cancelled() && needs.approval.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BAZEL_FLAGS: "--config=ci --config=gha --config=ci_opt"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: lint
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect acceptance test-lint
+      - run: aspect ci test-lint-contexts
+        if: ${{ !cancelled() }}
+
+  # The golden replays of tests/cli and their mutants. It starts after the
+  # acceptance job, so that the shipped compiler comes from the build cache.
+  golden-replays:
+    name: Golden replays
+    needs: [approval, merge-gate, native-and-acceptance-scripts]
+    if: ${{ !cancelled() && needs.approval.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BAZEL_FLAGS: "--config=ci --config=gha --config=ci_opt"
+      VESPER_BAZEL_EXECUTABLES: ".ci-bazel-executables"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: native-and-acceptance-scripts
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+          packages: "qemu-user binutils-aarch64-linux-gnu"
+      - run: aspect ci prebuild-acceptance -- .ci-bazel-executables
+        id: prebuild
+      # The component cases of tests/cli/front run under this Wasmtime.
+      - run: aspect ci install-wasmtime
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
+      # A mutant of tests/executable/aether-mapped is caught only where the
+      # kernel has huge pages reserved.
+      - name: Reserve huge pages for the mapped snapshot replay
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
+        run: sudo sysctl -w vm.nr_hugepages=8
+      - run: aspect acceptance test-goldens
+        if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          WASMTIME_BIN: ${{ runner.temp }}/wasmtime/wasmtime
+
+  # Every package's own tests. Too slow for a pull request: on main only.
+  package-tests:
+    name: Package tests
+    needs: [approval, merge-gate, native-and-acceptance-scripts]
+    if: ${{ !cancelled() && needs.approval.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') && github.event_name == 'schedule' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      BAZEL_FLAGS: "--config=ci --config=gha --config=ci_opt"
+      VESPER_BAZEL_EXECUTABLES: ".ci-bazel-executables"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/linux-check
+        with:
+          cache-name: native-and-acceptance-scripts
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+      - run: aspect ci prebuild-acceptance -- .ci-bazel-executables
+        id: prebuild
+      - run: aspect acceptance test-packages
         if: ${{ !cancelled() && steps.prebuild.outcome == 'success' }}
 
   dispatch-platforms:
     name: Dispatch native checks
-    needs: native-and-acceptance-scripts
+    needs: [native-and-acceptance-scripts, lint, golden-replays]
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: write
