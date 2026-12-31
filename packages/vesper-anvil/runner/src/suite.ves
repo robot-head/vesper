@@ -49,15 +49,14 @@ use @vesper-test/anvil-containers::{
     Podman,
     acquire_scoped,
     append_native_logs,
-    capture_lease_logs,
+    endpoint as lease_endpoint,
     graph_root,
     logs_requested,
     needs_tcp_probe,
     prewarm_image,
-    published_named_port,
     published_port,
     reap_stale,
-    release,
+    release_logged,
     rootless,
 };
 use @vesper-test/anvil-containers::config::{
@@ -72,7 +71,7 @@ use @vesper-test/anvil-containers::config::{
 use @vesper-test/anvil-containers::recovery::{Scope, local_scope};
 use @vesper-test/anvil::artifact::COMPILER_BINDING;
 use @vesper-test/anvil::lease_policy::{LeaseOutcome, finish_lease};
-use @vesper-test/anvil::manifest::{ManifestPlan, plan_manifest};
+use @vesper-test/anvil::manifest::{ManifestPlan, plan_manifest, plan_overlay};
 use @vesper-test/anvil::oci::{OCI_MANIFEST_LIMIT_BYTES, VERIFY_IMAGES_FLAG, verify_manifest};
 use @vesper-test/blackbox::{
     CommandSpec,
@@ -123,7 +122,6 @@ use self::overlay::{
     configured_test_ceiling,
     consumer_manifest,
     inline_configuration,
-    network_policy,
 };
 use self::pod::{
     POD_READY,
@@ -361,13 +359,11 @@ fn execute_suite(
     let sandboxed = execution.sandbox_helper.as_bytes().len() > 0 || native;
     let filesystem_sandbox = !execution.bubblewrap.as_bytes().is_empty();
     let prepared = match execution.pod {
-        Option::Some(pod) => {
-            let pod_limits = Limits {
-                timeout_ms: pod.deadline_ms,
-                capture_bytes_per_stream: SUITE_CAPTURE_BYTES,
-            };
-            prepare(in pod.launcher.as_str(), in path, pod_limits)
-        },
+        Option::Some(pod) => prepare(
+            in pod.launcher.as_str(),
+            in path,
+            Limits { timeout_ms: pod.deadline_ms, capture_bytes_per_stream: SUITE_CAPTURE_BYTES },
+        ),
         Option::None => if filesystem_sandbox {
             prepare(in execution.bubblewrap.as_str(), in path, limits)
         } else if sandboxed {
@@ -523,14 +519,11 @@ fn execute_with_scratch(
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     match execution.pod {
         Option::Some(pod) => {
-            let workspace = match reserve_directory(
+            let Option::Some(workspace) = reserve_directory(
                 in POD_WORKSPACE_ROOT.as_bytes(),
                 in POD_WORKSPACE_PREFIX,
-            ) {
-                Option::Some(path) => path,
-                Option::None => {
-                    return false;
-                },
+            ) else {
+                return false;
             };
             let passed = handle Fail[IoError] in {
                 stage_pod(in pod, in workspace.as_str());
@@ -735,6 +728,8 @@ fn run_uncached_suite(
     in command: SuiteCommand,
     inout logs: ContainerLogs,
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    // Announce execution only after service startup and cache lookup.
+    report_suite(in display);
     if trace_dir.as_bytes().is_empty() {
         return execute_with_scratch(
             in compiler,
@@ -911,16 +906,12 @@ fn stage_sources(in stage: Str, in manifest: Slice[u8], in source: Slice[u8])
 }
 
 fn run_loose(
-    in compiler: Str,
-    in project: Slice[u8],
+    in project: ProjectSuites,
     in path: Slice[u8],
-    in manifest: Slice[u8],
-    in execution: Execution,
-    in suite_env: ChunkSeq[SuiteVariable],
-    in trace_dir: Str,
+    in podman: Option[PodmanServices],
+    inout suite_env: ChunkSeq[SuiteVariable],
     inout logs: ContainerLogs,
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    report_suite(in path);
     let opened = read_nofollow_limit(in path, SOURCE_LIMIT_BYTES +% 1);
     if !opened.id.regular
         || opened.id.size > SOURCE_LIMIT_BYTES
@@ -929,27 +920,19 @@ fn run_loose(
         fail_line(in "Anvil suite must be a bounded regular file");
         return SuiteResult::StageFailed;
     }
-    let stage = match reserve_directory(in project, in STAGE_PREFIX) {
+    let stage = match reserve_directory(in project.inputs.project.as_slice(), in STAGE_PREFIX) {
         Option::Some(path) => path,
         Option::None => {
             return SuiteResult::StageFailed;
         },
     };
     let result = handle Fail[IoError] in {
-        stage_sources(in stage.as_str(), in manifest, in opened.bytes.as_slice());
-        if run_suite(
-            in compiler,
-            in stage,
-            in path,
-            in execution,
-            in suite_env,
-            in trace_dir,
-            inout logs,
-        ) {
-            SuiteResult::AllPassed
-        } else {
-            SuiteResult::SuiteFailed
-        }
+        stage_sources(
+            in stage.as_str(),
+            in project.inputs.loose_manifest.as_slice(),
+            in opened.bytes.as_slice(),
+        );
+        run_staged(in project, in podman, in stage, in path, inout suite_env, inout logs)
     } with {
         return result => result,
         raise(_, _) => SuiteResult::StageFailed,
@@ -961,34 +944,53 @@ fn run_loose(
 fn run_path(
     in project: ProjectSuites,
     in path: Slice[u8],
-    in suite_env: ChunkSeq[SuiteVariable],
+    in podman: Option[PodmanServices],
+    inout suite_env: ChunkSeq[SuiteVariable],
     inout logs: ContainerLogs,
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    report_suite(in path);
     let readiness = preflight(in path, project.environment, in project.inputs.test_ceiling);
     if readiness != SuiteResult::AllPassed {
         return readiness;
     }
     match String::from_utf8(in path) {
-        Option::Some(text) => {
-            if run_suite(
-                in project.compiler.as_str(),
-                in text,
-                in path,
-                in project.execution,
-                in suite_env,
-                in project.trace_dir.as_str(),
-                inout logs,
-            ) {
-                SuiteResult::AllPassed
-            } else {
-                SuiteResult::SuiteFailed
-            }
-        },
+        Option::Some(text) =>
+            run_staged(in project, in podman, in text, in path, inout suite_env, inout logs),
         Option::None => {
             fail_line(in "Anvil suite path must be UTF-8");
             SuiteResult::SuiteFailed
         },
+    }
+}
+
+// A Podman service set belongs to exactly one suite, like a native pod.
+fn run_staged(
+    in project: ProjectSuites,
+    in podman: Option[PodmanServices],
+    in path: String,
+    in display: Slice[u8],
+    inout suite_env: ChunkSeq[SuiteVariable],
+    inout logs: ContainerLogs,
+) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if let Option::Some(services) = podman {
+        let mut root = String::new();
+        root.push_str(in path.as_str());
+        let mut label = ChunkSeq::new[u8]();
+        label.extend(in display);
+        let target = StagedCase { path: root, label, command: SuiteCommand::Test };
+        return with_services(in project, in services, 0, in target, inout suite_env, inout logs);
+    }
+    if run_suite(
+        in project.compiler.as_str(),
+        in path,
+        in display,
+        in project.execution,
+        in suite_env,
+        in project.trace_dir.as_str(),
+        inout logs,
+    ) {
+        SuiteResult::AllPassed
+    } else {
+        SuiteResult::SuiteFailed
     }
 }
 
@@ -1106,20 +1108,19 @@ fn read_project(in project: Str, environment: RunEnvironment) -> Result[ProjectI
     })
 }
 
-fn read_plan(in source: Slice[u8]) -> Result[ManifestPlan, SuiteResult] {
-    let config = match String::from_utf8(in source) {
+fn read_plan(in inputs: ProjectInputs) -> Result[ManifestPlan, SuiteResult] {
+    let config = match String::from_utf8(in inputs.config.as_slice()) {
         Option::Some(config) => config,
         Option::None => {
             return Result::Err(SuiteResult::InvalidManifest);
         },
     };
-    let network = match network_policy(in config.as_bytes()) {
-        Option::Some(network) => network,
-        Option::None => {
-            return Result::Err(SuiteResult::InvalidManifest);
-        },
+    let result = if inputs.inline_config {
+        plan_manifest(in config.as_bytes(), NetworkPolicy::HostLoopback, false)
+    } else {
+        plan_overlay(in config.as_bytes())
     };
-    match plan_manifest(in config.as_bytes(), network, false) {
+    match result {
         Result::Ok(plan) => Result::Ok(plan),
         Result::Err(_) => Result::Err(SuiteResult::InvalidManifest),
     }
@@ -1134,7 +1135,7 @@ pub fn project_plan(in project: Str) -> Result[ManifestPlan, SuiteResult]
         },
     };
     let source = inputs.config.as_slice();
-    let plan = match read_plan(in source) {
+    let plan = match read_plan(in inputs) {
         Result::Ok(plan) => plan,
         Result::Err(error) => {
             return Result::Err(error);
@@ -1161,7 +1162,7 @@ pub fn prewarm_project(in project: Str) -> SuiteResult
             return error;
         },
     };
-    let plan = match read_plan(in inputs.config.as_slice()) {
+    let plan = match read_plan(in inputs) {
         Result::Ok(plan) => plan,
         Result::Err(error) => {
             return error;
@@ -1196,7 +1197,7 @@ pub fn reclaim_project(in project: Str, minimum_kib: u64) -> SuiteResult
             return error;
         },
     };
-    let plan = match read_plan(in inputs.config.as_slice()) {
+    let plan = match read_plan(in inputs) {
         Result::Ok(plan) => plan,
         Result::Err(error) => {
             return error;
@@ -1521,7 +1522,7 @@ pub fn run_project(
             return error;
         },
     };
-    let plan = match read_plan(in inputs.config.as_slice()) {
+    let plan = match read_plan(in inputs) {
         Result::Ok(plan) => plan,
         Result::Err(error) => {
             return error;
@@ -1686,12 +1687,15 @@ pub fn run_project(
             },
         };
     }
+    let suite_env = match export_bindings(in inputs.project.as_slice(), in inputs.artifacts) {
+        Result::Ok(bindings) => bindings,
+        Result::Err(error) => return error,
+    };
     if !execution.fresh_test
         && (plan.service_count == 0 || pod_without_cgroups(in execution))
         && execution.isolated_network
         && !isolate_filesystem
         && execution.scratch_quota_mib == 0
-        && inputs.artifacts.is_empty()
         && ordinary_test(in execution)
     {
         let cache = configured_verdicts(
@@ -1701,6 +1705,7 @@ pub fn run_project(
             plan.resources,
             in execution.pod,
             in services,
+            in suite_env,
         );
         replace(inout execution.verdict, sink cache);
     }
@@ -1714,7 +1719,7 @@ pub fn run_project(
         trace_dir,
         execution,
     };
-    run_configured(sink project, inout report, inout logs)
+    run_configured(sink project, sink suite_env, inout report, inout logs)
 }
 
 fn read_runtime(in root: Slice[u8]) -> Option[Podman] eff [Ffi[StdEnv]] {
@@ -1829,6 +1834,7 @@ fn check_inline_probe(in compiler: Str, in probe: Str) -> bool
 
 fn run_configured(
     sink project: ProjectSuites,
+    sink suite_env: ChunkSeq[SuiteVariable],
     inout report: Report,
     inout logs: ContainerLogs,
 ) -> SuiteResult eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
@@ -1845,20 +1851,12 @@ fn run_configured(
     {
         return SuiteResult::InlineCompilerRejected;
     }
-    let mut suite_env = match export_bindings(
-        in project.inputs.project.as_slice(),
-        in project.inputs.artifacts,
-    ) {
-        Result::Ok(bindings) => bindings,
-        Result::Err(error) => {
-            return error;
-        },
-    };
+    let mut suite_env = suite_env;
     if has_pod(in project.execution) && project.execution.fresh_test {
         return run_native_cases(sink project, inout suite_env, inout report, inout logs);
     }
     if plan.service_count == 0 || has_pod(in project.execution) {
-        return run_suites(in project, in suite_env, inout report, inout logs);
+        return run_suites(in project, in Option::None, inout suite_env, inout report, inout logs);
     }
     let services = match read_services(in project.inputs.config.as_slice()) {
         Result::Ok(services) => services,
@@ -1960,32 +1958,20 @@ fn run_podman(
             inout logs,
         );
     }
-    with_services(
-        in project,
-        in podman,
-        0,
-        in Option::None,
-        inout suite_env,
-        inout report,
-        inout logs,
-    )
+    let provider = Option::Some(podman);
+    run_suites(in project, in provider, inout suite_env, inout report, inout logs)
 }
 
 fn with_services(
     in project: ProjectSuites,
     in podman: PodmanServices,
     index: u64,
-    in selected: Option[StagedCase],
+    in selected: StagedCase,
     inout suite_env: ChunkSeq[SuiteVariable],
-    inout report: Report,
     inout logs: ContainerLogs,
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     if index == podman.services.len() {
-        return match selected {
-            Option::Some(staged_case) =>
-                execute_fresh_case(in project, in staged_case, in suite_env, inout logs),
-            Option::None => run_suites(in project, in suite_env, inout report, inout logs),
-        };
+        return execute_staged(in project, in selected, in suite_env, inout logs);
     }
     let mut current: u64 = 0;
     for service in podman.services {
@@ -1997,7 +1983,6 @@ fn with_services(
                 in service,
                 in selected,
                 inout suite_env,
-                inout report,
                 inout logs,
             );
         }
@@ -2032,9 +2017,8 @@ fn with_service(
     in podman: PodmanServices,
     index: u64,
     in service: Service,
-    in selected: Option[StagedCase],
+    in selected: StagedCase,
     inout suite_env: ChunkSeq[SuiteVariable],
-    inout report: Report,
     inout logs: ContainerLogs,
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let manifest = match read_service_manifest(
@@ -2067,36 +2051,29 @@ fn with_service(
             suite_env.push(endpoint(sink endpoint_name(in service.name.as_str(), in ""), port)),
         Option::None => {},
     };
-    let mut port_index: u64 = 0;
     for requested in service.options.ports {
-        match published_named_port(in lease, port_index) {
+        match lease_endpoint(in lease, in requested.name.as_str()) {
             Option::Some(port) => suite_env.push(endpoint(
                 sink endpoint_name(in service.name.as_str(), in requested.name.as_str()),
                 port,
             )),
             Option::None => {},
         }
-        port_index = port_index +% 1;
     }
     let result = handle Fail[IoError] in {
-        with_services(
-            in project,
-            in podman,
-            index +% 1,
-            in selected,
-            inout suite_env,
-            inout report,
-            inout logs,
-        )
+        with_services(in project, in podman, index +% 1, in selected, inout suite_env, inout logs)
     } with {
         return result => result,
         raise(_, _) => SuiteResult::StageFailed,
     };
     suite_env.truncate(count);
-    if result != SuiteResult::AllPassed {
-        capture_lease_logs(in lease, in service.name.as_str(), inout logs);
-    }
-    let released = release(sink lease) == Result::Ok(());
+    let released = release_logged(
+        sink lease,
+        in service.name.as_str(),
+        result == SuiteResult::AllPassed,
+        inout logs,
+    )
+        == Result::Ok(());
     match finish_lease(result == SuiteResult::AllPassed, released) {
         LeaseOutcome::PassedAndReaped => SuiteResult::AllPassed,
         LeaseOutcome::FailedAndReaped => result,
@@ -2242,7 +2219,6 @@ fn run_fresh_case(
     in entry: FreshEntry,
     in display: Slice[u8],
     inout suite_env: ChunkSeq[SuiteVariable],
-    inout report: Report,
     inout logs: ContainerLogs,
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let stage = match reserve_directory(in suite.parent.as_slice(), in STAGE_PREFIX) {
@@ -2286,20 +2262,15 @@ fn run_fresh_case(
             command: SuiteCommand::FilteredCase(filter, entry.timeout_ms, stack),
         };
         match podman {
-            Option::Some(services) => {
-                let target = Option::Some(staged_case);
-                with_services(
-                    in project,
-                    in services,
-                    0,
-                    in target,
-                    inout suite_env,
-                    inout report,
-                    inout logs,
-                )
-            },
-            Option::None =>
-                execute_fresh_case(in project, in staged_case, in suite_env, inout logs),
+            Option::Some(services) => with_services(
+                in project,
+                in services,
+                0,
+                in staged_case,
+                inout suite_env,
+                inout logs,
+            ),
+            Option::None => execute_staged(in project, in staged_case, in suite_env, inout logs),
         }
     } with {
         return outcome => outcome,
@@ -2309,7 +2280,7 @@ fn run_fresh_case(
     result
 }
 
-fn execute_fresh_case(
+fn execute_staged(
     in project: ProjectSuites,
     in target: StagedCase,
     in suite_env: ChunkSeq[SuiteVariable],
@@ -2471,7 +2442,6 @@ fn run_fresh_suite(
             }
             label.extend(in "::".as_bytes());
             label.extend(in entry.name.as_bytes());
-            report_suite(in label.as_slice());
             let outcome = run_fresh_case(
                 in project,
                 in podman,
@@ -2481,7 +2451,6 @@ fn run_fresh_suite(
                 in entry,
                 in label.as_slice(),
                 inout suite_env,
-                inout report,
                 inout logs,
             );
             record(inout report, in label.as_slice(), outcome);
@@ -2495,9 +2464,19 @@ fn run_fresh_suite(
     result
 }
 
+// A lease failure belongs to the project, even when raised while staging
+// one of its suites. The report writer records the final project failure
+// alongside any suites that actually completed.
+fn record_suite(inout report: Report, in name: Slice[u8], outcome: SuiteResult) {
+    if outcome != SuiteResult::ServiceFailed {
+        record(inout report, in name, outcome);
+    }
+}
+
 fn run_suites(
     in project: ProjectSuites,
-    in suite_env: ChunkSeq[SuiteVariable],
+    in podman: Option[PodmanServices],
+    inout suite_env: ChunkSeq[SuiteVariable],
     inout report: Report,
     inout logs: ContainerLogs,
 ) -> SuiteResult eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
@@ -2507,15 +2486,19 @@ fn run_suites(
         let outcome = run_path(
             in project,
             in project.inputs.tests.as_slice(),
-            in suite_env,
+            in podman,
+            inout suite_env,
             inout logs,
         );
-        record(inout report, in TEST_DIRECTORY.as_bytes(), outcome);
+        record_suite(inout report, in TEST_DIRECTORY.as_bytes(), outcome);
         outcome
     } else {
         SuiteResult::AllPassed
     };
     for index in 0..entry_count(in project.inputs.entries) {
+        if result == SuiteResult::ServiceFailed {
+            return result;
+        }
         if loose_file(in project.inputs.entries, index) {
             discovered = true;
             let child = entry_join(
@@ -2524,16 +2507,13 @@ fn run_suites(
                 index,
             );
             let outcome = run_loose(
-                in project.compiler.as_str(),
-                in project.inputs.project.as_slice(),
+                in project,
                 in child.as_slice(),
-                in project.inputs.loose_manifest.as_slice(),
-                in project.execution,
-                in suite_env,
-                in project.trace_dir.as_str(),
+                in podman,
+                inout suite_env,
                 inout logs,
             );
-            record(inout report, in child[prefix..child.len()], outcome);
+            record_suite(inout report, in child[prefix..child.len()], outcome);
             result = combine(result, outcome);
             continue;
         }
@@ -2552,8 +2532,14 @@ fn run_suites(
         let child_entries = list_dir_path(in child.as_slice());
         if has_manifest(in child_entries) {
             discovered = true;
-            let outcome = run_path(in project, in child.as_slice(), in suite_env, inout logs);
-            record(inout report, in child[prefix..child.len()], outcome);
+            let outcome = run_path(
+                in project,
+                in child.as_slice(),
+                in podman,
+                inout suite_env,
+                inout logs,
+            );
+            record_suite(inout report, in child[prefix..child.len()], outcome);
             result = combine(result, outcome);
         }
     }

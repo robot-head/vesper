@@ -51,8 +51,11 @@ use @vesper/run::{
     ObservedOutput,
     RUN_DECLINED,
     RunOutput,
+    TestModule,
     evaluate,
     evaluate_observed,
+    evaluate_test_entry,
+    prepare_test_module,
     run_word_args,
     run_words,
     unsigned_division_fault,
@@ -727,6 +730,10 @@ fn checked_words_with_bindings(
             return Option::None;
         }
     }
+    Option::Some(program_with_sites(inout l, entry_name, fuel, in sites))
+}
+
+fn program_with_sites(inout l: L, entry_name: u32, fuel: u64, in sites: Sites) -> ChunkSeq[u64] {
     let overflow = l.ctx.names.intern(in OVERFLOW_KEY.as_bytes());
     let runtime_error = l.ctx.names.intern(in RUNTIME_ERROR_KEY.as_bytes());
     let mut o = program_words(in l.ctx, in l.program, entry_name, fuel);
@@ -735,7 +742,7 @@ fn checked_words_with_bindings(
     o.push(sites.edges_at.len());
     o.extend(in sites.words.as_slice());
     float_mode_words(in l, inout o);
-    Option::Some(o)
+    o
 }
 
 const MISSING_RUNTIME_ROWS: Str = "run input: dynamic object metadata";
@@ -852,16 +859,69 @@ pub fn checked_ir_bytes(
     }
     let mut why = WHY_LOWERING;
     match checked_words_with_bindings(inout l, in entry, fuel, in bindings, inout why) {
-        Option::Some(checked) => {
-            let mut words = checked;
-            let atomic = prelude_atomic_present(in l.ctx);
-            put_atomic_entries(inout words, in l.ctx.names, in l.program, atomic);
-            bindings.put_vtables(inout words);
-            put_formal_slot_labels(in l, inout words);
-            Result::Ok(le_bytes(in words.as_slice()))
-        },
+        Option::Some(checked) => Result::Ok(finish_ir(in l, sink checked, in bindings)),
         Option::None => Result::Err(declined_observed(in reason(why))),
     }
+}
+
+fn finish_ir(in l: L, sink checked: ChunkSeq[u64], in bindings: Bindings) -> ChunkSeq[u8] {
+    let mut words = checked;
+    let atomic = prelude_atomic_present(in l.ctx);
+    put_atomic_entries(inout words, in l.ctx.names, in l.program, atomic);
+    bindings.put_vtables(inout words);
+    put_formal_slot_labels(in l, inout words);
+    le_bytes(in words.as_slice())
+}
+
+// One session belongs to one checked program. The first test that reaches
+// an effect site upgrades the shared module to include the site's metadata.
+// Reachability must still be checked separately for each entry.
+pub struct UnitTests {
+    module: Option[TestModule],
+    sites: Sites,
+    collected: bool,
+}
+
+pub fn unit_tests() -> UnitTests {
+    UnitTests { module: Option::None, sites: empty_sites(), collected: false }
+}
+
+fn refused_test(in why: Str) -> RunOutput {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in why.as_bytes());
+    RunOutput { status: RUN_DECLINED, message }
+}
+
+pub fn run_unit_test(inout tests: UnitTests, inout l: L, in entry: Str, fuel: u64) -> RunOutput {
+    if let Option::None = tests.module {
+        if holds_dyn_value(in l.program, in l.ctx.types, l.ctx.world.k.dyn_) {
+            return refused_test(in MISSING_RUNTIME_ROWS);
+        }
+    }
+    let entry_name = l.ctx.names.intern(in entry.as_bytes());
+    let bindings = empty_bindings();
+    if has_sites(in l.program, in l.ctx.names, entry_name, in tests.sites) {
+        if tests.collected {
+            return refused_test(in REASON_SITES);
+        }
+        tests.collected = true;
+        tests.sites = effect_sites_with_bindings(inout l, in bindings);
+        tests.module = Option::None;
+        if has_sites(in l.program, in l.ctx.names, entry_name, in tests.sites) {
+            return refused_test(in REASON_SITES);
+        }
+    }
+    let mut module = match replace(inout tests.module, Option::None) {
+        Option::Some(loaded) => loaded,
+        Option::None => {
+            let words = program_with_sites(inout l, entry_name, fuel, in tests.sites);
+            let bytes = finish_ir(in l, sink words, in bindings);
+            prepare_test_module(in bytes.as_slice())
+        },
+    };
+    let answer = evaluate_test_entry(inout module, w(entry_name), fuel);
+    tests.module = Option::Some(module);
+    answer
 }
 
 // Whether `op` is one the code walk of `entry_code_bytes` follows by direct

@@ -3,6 +3,7 @@
 // each test is checked by loading it once more with only its own function
 // left in.
 
+use @vesper-std/fs::{IoError, canonicalize_path};
 use @vesper-std/sugar::guard;
 use @vesper/ast::Ast;
 use @vesper/cli-commands::join;
@@ -32,6 +33,7 @@ const SPACE_BYTE: u8 = 32;
 const OPEN_PAREN_BYTE: u8 = 40;
 const CLOSE_PAREN_BYTE: u8 = 41;
 const SEMICOLON_BYTE: u8 = 59;
+const SLASH_BYTE: u8 = 47;
 const OPEN_BRACKET_BYTE: u8 = 91;
 const CLOSE_BRACKET_BYTE: u8 = 93;
 const OPEN_BRACE_BYTE: u8 = 123;
@@ -71,6 +73,76 @@ pub fn negative_files(in root: Slice[u8]) -> ChunkSeq[NegativeFile] eff [Ffi[Std
         files.push(NegativeFile { display, text, items });
     }
     files
+}
+
+// `files` with the text a mutant gives a source of the package at `root`, so
+// that the blanked modules and the copies that built tests run from hold it.
+// A source without `expect_error` tests joins the list with no items. A
+// change outside the package leaves the list as it is.
+pub fn with_mutant(
+    sink files: ChunkSeq[NegativeFile],
+    in root: Slice[u8],
+    in change: Option[SourceOverlay],
+) -> ChunkSeq[NegativeFile] eff [Ffi[StdFs]] {
+    if let Option::Some(edit) = change {
+        return with_source(sink files, in root, in edit);
+    }
+    files
+}
+
+fn with_source(
+    sink files: ChunkSeq[NegativeFile],
+    in root: Slice[u8],
+    in edit: SourceOverlay,
+) -> ChunkSeq[NegativeFile] eff [Ffi[StdFs]] {
+    let Option::Some(text) = String::from_utf8(in edit.text.as_slice()) else {
+        return files;
+    };
+    let base = handle Fail[IoError] in {
+        canonicalize_path(in root)
+    } with {
+        return path => path,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let path = edit.path.as_slice();
+    let length = base.len();
+    if length == 0
+        || path.len() <= length +% 1
+        || !path[0..length].eq(in base.as_slice())
+        || path.try_get(length) != Option::Some(SLASH_BYTE)
+    {
+        return files;
+    }
+    let display = path[(length +% 1)..path.len()];
+    let mut staged = ChunkSeq::new[NegativeFile]();
+    let mut replaced = false;
+    for i in 0..files.len() {
+        if let Option::Some(file) = files.try_get(i) {
+            let mine = same_bytes(in file.display.as_slice(), in display);
+            let held = if mine {
+                text.as_str()
+            } else {
+                file.text.as_str()
+            };
+            staged.push(staged_file(in file.display.as_slice(), in held, in file.items.as_slice()));
+            replaced = replaced || mine;
+        }
+    }
+    if !replaced {
+        let items = ChunkSeq::new[u64]();
+        staged.push(staged_file(in display, in text.as_str(), in items.as_slice()));
+    }
+    staged
+}
+
+fn staged_file(in display: Slice[u8], in text: Str, in items: Slice[u64]) -> NegativeFile {
+    let mut shown = ChunkSeq::new[u8]();
+    shown.extend(in display);
+    let mut held = String::new();
+    held.push_str(in text);
+    let mut kept = ChunkSeq::new[u64]();
+    kept.extend(in items);
+    NegativeFile { display: shown, text: held, items: kept }
 }
 
 // The module items of the `expect_error` functions of `text`. A source whose
@@ -177,11 +249,11 @@ pub fn kept_alone(
     ChunkSeq::new[u8]()
 }
 
-// The file of `files` shown as `display`.
+// The file of `files` with `expect_error` tests shown as `display`.
 pub fn negative_file_at(in files: Slice[NegativeFile], in display: Slice[u8]) -> Option[u64] {
     for i in 0..files.len() {
         if let Option::Some(file) = files.try_get(i) {
-            if same_bytes(in file.display.as_slice(), in display) {
+            if !file.items.is_empty() && same_bytes(in file.display.as_slice(), in display) {
                 return Option::Some(i);
             }
         }

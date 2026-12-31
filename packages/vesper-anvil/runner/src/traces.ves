@@ -15,6 +15,7 @@ use @vesper-std/fs::{
     write_stderr,
 };
 use @vesper-std/fs::walk::{
+    Entries,
     entry_count,
     entry_end,
     entry_join,
@@ -26,6 +27,7 @@ use @vesper-std/toml::put_u64;
 
 const TRACE_SUFFIX: Str = ".vchrono";
 const TRACE_MAGIC: Str = "VCHRONO1";
+const LIBRARY_PREFIX: Str = "src_lib_ves__";
 const KEY_SUFFIX: Str = ".key";
 const KEY_HEX_BYTES: u64 = 64;
 const KEY_FILE_BYTES: u64 = 65;
@@ -76,6 +78,28 @@ fn trace_name(in name: Slice[u8]) -> bool {
         && prefix(in name[(name.len() -% suffix.len())..name.len()], in suffix)
 }
 
+// Package-mode test output qualifies a property by its module. A suite
+// archive already names the consumer. Publish its root library's capsule
+// by test name, keeping other modules qualified and never shadowing a file.
+fn archive_start(in entries: Entries, in name: Slice[u8]) -> u64 {
+    let library = LIBRARY_PREFIX.as_bytes();
+    if !prefix(in name, in library) {
+        return 0;
+    }
+    let short = name[library.len()..name.len()];
+    if !trace_name(in short) {
+        return 0;
+    }
+    for index in 0..entry_count(in entries) {
+        let from = entry_start(in entries, index);
+        let to = entry_end(in entries, index);
+        if entries.bytes[from..to].eq(in short) {
+            return 0;
+        }
+    }
+    library.len()
+}
+
 fn directory(in path: Slice[u8]) -> Option[bool] eff [Ffi[StdFs], Fail[IoError]] {
     handle Fail[IoError] in {
         let entry = symlink_metadata_path(in path);
@@ -87,11 +111,10 @@ fn directory(in path: Slice[u8]) -> Option[bool] eff [Ffi[StdFs], Fail[IoError]]
     } with {
         return status => status,
         raise(error, _) => {
-            if error.kind == not_found() {
-                Option::Some(false)
-            } else {
-                Fail::raise(error)
+            if error.kind != not_found() {
+                Fail::raise(error);
             }
+            Option::Some(false)
         },
     }
 }
@@ -164,12 +187,7 @@ fn read_key(in file: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
         return value => value,
         raise(_, _) => Option::None,
     };
-    let key = match opened {
-        Option::Some(key) => key,
-        Option::None => {
-            return Option::None;
-        },
-    };
+    let key = opened?;
     if !key.id.regular
         || key.bytes.len() != KEY_FILE_BYTES
         || key.bytes.try_get(KEY_HEX_BYTES) != Option::Some(LINE_FEED)
@@ -191,23 +209,17 @@ fn allocate(in destination: Str) -> Option[String] eff [Ffi[StdFs], Fail[IoError
         put_u64(inout path, widen_u64(process_id()));
         path.extend(in "-".as_bytes());
         put_u64(inout path, attempt);
-        let folder = match String::from_utf8(in path.as_slice()) {
-            Option::Some(folder) => folder,
-            Option::None => {
-                return Option::None;
-            },
-        };
+        let folder = String::from_utf8(in path.as_slice())?;
         let created = handle Fail[IoError] in {
             create_dir_mode(in folder.as_str(), PRIVATE_DIRECTORY);
             true
         } with {
             return created => created,
             raise(error, _) => {
-                if error.kind == already_exists() {
-                    false
-                } else {
-                    Fail::raise(error)
+                if error.kind != already_exists() {
+                    Fail::raise(error);
                 }
+                false
             },
         };
         if created {
@@ -239,12 +251,17 @@ pub fn preserve(
     in destination: Str,
     in previous: Snapshot,
 ) eff [Ffi[StdFs], Fail[IoError]] {
-    let source = match source_directory(in suite) {
-        Option::Some(path) => path,
-        Option::None => {
-            return;
-        },
-    };
+    if let Option::Some(source) = source_directory(in suite) {
+        preserve_directory(in source, in suite_name, in destination, in previous);
+    }
+}
+
+fn preserve_directory(
+    in source: ChunkSeq[u8],
+    in suite_name: Slice[u8],
+    in destination: Str,
+    in previous: Snapshot,
+) eff [Ffi[StdFs], Fail[IoError]] {
     let entries = list_dir_path(in source.as_slice());
     let mut folder = String::new();
     let mut count: u64 = 0;
@@ -278,10 +295,32 @@ pub fn preserve(
         if !archive_dir(inout folder, in destination, in suite_name) {
             return;
         }
-        let output = child(in folder.as_bytes(), in entries.bytes[from..to]);
+        let start = from +% archive_start(in entries, in entries.bytes[from..to]);
+        let output = child(in folder.as_bytes(), in entries.bytes[start..to]);
         let output_key = key_file(in output.as_slice());
         create_staged(in output_key.as_slice(), in key.as_slice(), PRIVATE_FILE);
         create_staged(in output.as_slice(), in bundle.bytes.as_slice(), PRIVATE_FILE);
         count = count +% 1;
+    }
+}
+
+test {
+    fn test_archive_qualifies_other_modules_and_avoids_collisions() -> bool {
+        let mut entries = Entries {
+            bytes: ChunkSeq::new[u8](),
+            ends: ChunkSeq::new[u64](),
+            kinds: ChunkSeq::new[u32](),
+        };
+        let root = "src_lib_ves__bounded.vchrono".as_bytes();
+        if archive_start(in entries, in root) != LIBRARY_PREFIX.len()
+            || archive_start(in entries, in "src_other_ves__bounded.vchrono".as_bytes()) != 0
+            || archive_start(in entries, in "src_lib_ves__.vchrono".as_bytes()) != 0
+        {
+            return false;
+        }
+        entries.bytes.extend(in "bounded.vchrono".as_bytes());
+        entries.ends.push(entries.bytes.len());
+        entries.kinds.push(kind_file());
+        archive_start(in entries, in root) == 0
     }
 }

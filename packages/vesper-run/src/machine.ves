@@ -156,6 +156,7 @@ use self::observe::{
     obs_entry_kind,
     obs_entry_live,
     obs_mint,
+    obs_move,
     obs_new,
     obs_selects,
 };
@@ -3243,7 +3244,9 @@ pub fn load(
         let ok = machine.fn_of.try_set(w(fn_row.name), n32(inc(func_index)));
     }
     let entry_slot = u32_at(in machine.fn_of, w(entry_sym));
-    if entry_index == NONE64 || entry_slot == 0 {
+    // A later test can name an entry absent from the shared module.
+    // The out-of-range default of u32_at must not select symbol zero.
+    if entry_index >= machine.ctx.nmap.len() || entry_slot == 0 {
         decline(inout machine, "the entry has no lowered body", NONE32);
         return;
     }
@@ -4281,7 +4284,11 @@ fn put_path(inout machine: M, value: Val, seg_index: u64, new: Val) -> Val {
             push_kid(inout machine, name, kid(in machine, add(aggregate.kid_start, j)));
         }
     }
-    make(inout machine, value.tag, aggregate.ctor, kid_start)
+    let rebuilt = make(inout machine, value.tag, aggregate.ctor, kid_start);
+    if value.tag == T_DATA && obs_selects(in machine.obs, aggregate.ctor) {
+        obs_move(inout machine.obs, value.payload, rebuilt.payload);
+    }
+    rebuilt
 }
 
 fn write_path(inout machine: M, cell: u64, new: Val) {
@@ -4719,6 +4726,40 @@ const TUPLE_FIELDS_AT: u64 = 1;
 const READ_PASS_AT: u64 = 2;
 const PASS_IN: u64 = 0;
 
+const SECRET_SLOT_KIND: Str = "SecretSlot";
+const SESSION_KIND: Str = "Session";
+const IO_URING_KIND: Str = "IoUring";
+const BLACK_BOX_KIND: Str = "BlackBoxProc";
+const SCRATCH_KIND: Str = "ScratchDir";
+const CONTAINER_KIND: Str = "ContainerLease";
+const PACKAGE_SEPARATOR: Str = "__";
+const LIVE_RESOURCES: Str = "unconsumed linear resources: ";
+const LEDGER_OVERFLOW: Str = "resource observation exceeded its limit";
+const EMPTY_LEDGER: Str = "[]";
+
+// Anvil also follows the resource-bearing linear structs. The loader
+// qualifies their constructor names with a package and module prefix.
+fn resource_kind(in names: Names, sym: u32) -> bool {
+    let text = names.text.as_slice()[names.start(sym)..names.end(sym)];
+    resource_name(in text, in SECRET_SLOT_KIND)
+        || resource_name(in text, in SESSION_KIND)
+        || resource_name(in text, in IO_URING_KIND)
+        || resource_name(in text, in BLACK_BOX_KIND)
+        || resource_name(in text, in SCRATCH_KIND)
+        || resource_name(in text, in CONTAINER_KIND)
+}
+
+fn resource_name(in text: Slice[u8], in kind: Str) -> bool {
+    if text.len() < kind.len() {
+        return false;
+    }
+    let at = text.len() -% kind.len();
+    text[at..text.len()].eq(in kind.as_bytes())
+        && (at == 0
+            || (at >= PACKAGE_SEPARATOR.len()
+                && text[(at -% PACKAGE_SEPARATOR.len())..at].eq(in PACKAGE_SEPARATOR.as_bytes())))
+}
+
 // Starts observing the selected structs: the world's linear structs with one
 // variant of their own name and no fields or generics (`top` in
 // src/tool_facts.rs). More than `MAX_KINDS` of them is declined: Rust keeps
@@ -4726,14 +4767,49 @@ const PASS_IN: u64 = 0;
 pub fn observe_begin(
     inout machine.{ctx.names, declined, message, obs.kinds, obs.on, ctx.world}: M
 ) {
+    observe_linear(inout machine, false)
+}
+
+pub fn observe_tests(
+    inout machine.{ctx.names, ctx.world, declined, failed, message, obs.kinds, obs.on}: M
+) {
+    if !machine.failed && !machine.declined {
+        observe_linear(inout machine, true);
+    }
+}
+
+// Every test starts in a fresh machine. A normal return must bring the
+// ledger back to its initial empty state. Keep an earlier failure intact.
+pub fn check_obligations(inout machine: M) {
+    if machine.failed || machine.declined || !machine.obs.on {
+        return;
+    }
+    if observed_truncated(in machine) {
+        fail(inout machine, LEDGER_OVERFLOW);
+        return;
+    }
+    let live = observed_obligations(in machine);
+    if !live.as_slice().eq(in EMPTY_LEDGER.as_bytes()) {
+        fail(inout machine, LIVE_RESOURCES);
+        machine.message.extend(in live.as_slice());
+    }
+}
+
+fn observe_linear(
+    inout machine.{ctx.names, declined, message, obs.kinds, obs.on, ctx.world}: M,
+    testing: bool,
+) {
     machine.obs.on = true;
     for i in 0..machine.ctx.world.adts.len() {
         let adt = machine.ctx.world.adt(n32(i));
-        if adt.mode != MODE_LINEAR || adt.is_enum || adt.gn != 0 || adt.vn != 1 {
+        if adt.mode != MODE_LINEAR || adt.is_enum || adt.vn != 1 {
             continue;
         }
         let variant = machine.ctx.world.variant(w(adt.va));
-        if variant.name != adt.name || variant.fc != 0 {
+        if variant.name != adt.name
+            || ((adt.gn != 0 || variant.fc != 0)
+                && !(testing && resource_kind(in machine.ctx.names, adt.name)))
+        {
             continue;
         }
         if machine.obs.kinds.len() >= MAX_KINDS {
@@ -4760,7 +4836,6 @@ fn observe_bind(inout machine: M, at: u64, value: Val) {
         let aggregate = agg(in machine, value);
         if obs_selects(in machine.obs, aggregate.ctor) {
             obs_consume(inout machine.obs, value.payload);
-            return;
         }
         let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
         let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
@@ -6814,7 +6889,6 @@ fn step(inout machine: M) {
         let ctor = n32(ctor_code -% 1);
         result = make(inout machine, T_DATA, ctor, kid_start);
         if machine.obs.on
-            && n == 0
             && obs_selects(in machine.obs, ctor)
             && machine.ctx.types.kind(inst.ty) == TyKind::Named
             && machine.ctx.types.name(inst.ty) == ctor
