@@ -346,7 +346,7 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             summary: "Ordinary `+`, `-`, `*`, `<<`, `>>` are checked and require `Fail`. Use `+%`, `-%`, `*%`, `<<%`, `>>%` and `&`, `|`, `^` for total modular/bitwise operations.",
             before: "let h = wrapping_add(a <<% 5, b);",
             after: "let h = (a <<% 5) +% b;",
-            agent_hint: "Prefer infix `+%`, `-%`, `*%`, `&`, `|`, `^` over `wrapping_add`/`sub`/`mul` and `bit_*` calls, or handle overflow with `Fail` / `saturating_*`.",
+            agent_hint: "Prefer infix `+%`, `-%`, `*%`, `&`, `|`, `^` over equivalent wrapping and bitwise calls. Preserve checked arithmetic and its Fail unless the contract explicitly calls for modular or saturating results.",
         }),
         4 => Option::Some(FeatureDoc {
             slug: "explicit-casts",
@@ -364,7 +364,7 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             summary: "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges.",
             before: "if s.len() == 0 { return 0; } let v = s[0];",
             after: "if s.is_empty() { return 0; } let v = s[?0] ?? 0;",
-            agent_hint: "Eliminate panic/Fail bounds checks in indexing with `s[?i] ?? default` or loop directly over `for x in s`.",
+            agent_hint: "Use `s[?i]` to inspect a potentially missing element. A fallback is equivalent only if absence is impossible or the intended contract defines that fallback; otherwise preserve Fail or handle absence explicitly. Use `for x in s` when the index itself is not needed.",
         }),
         6 => Option::Some(FeatureDoc {
             slug: "coalesce-and-try",
@@ -520,9 +520,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "total-arithmetic",
             fixable: false,
             summary: "Checked arithmetic inside a loan/resource scope can raise Fail before cleanup or restoration.",
-            before: "s.n = s.n + 1;",
-            after: "s.n = s.n +% 1;",
-            agent_hint: "Use wrapping/saturating arithmetic or move checked ops outside the critical loan.",
+            before: "write(inout s, s.n + 1);",
+            after: "let n = s.n + 1; write(inout s, n);",
+            agent_hint: "Compute fallible values before taking the loan when this preserves evaluation order and effects, or handle Fail with cleanup on every path. Keep checked overflow unless the contract explicitly allows wrapping or saturation.",
         }),
         8 => Option::Some(RuleDoc {
             code: "L0302",
@@ -532,7 +532,7 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             summary: "Identity arithmetic or redundant nested bitmask can be simplified without changing semantics.",
             before: "x +% 0",
             after: "x",
-            agent_hint: "Simplify algebraic identities (`x + 0`, `x & 0`, nested identical masks).",
+            agent_hint: "Simplify a proven algebraic identity, e.g. `x +% 0` or nested identical masks. `x & 0` is zero, not x; preserve evaluation effects when eliminating a value.",
         }),
         9 => Option::Some(RuleDoc {
             code: "L0401",
@@ -812,7 +812,7 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
             summary: "Overlapping argument or borrow projections.",
             before: "fn step(inout s: S, inout c: u64)\n  step(inout s, inout s.counter);",
             after: "fn step(inout s.{state}: S, inout c: u64)\n  step(inout s, inout s.counter);",
-            agent_hint: "Project each `inout` parameter down to the fields it uses, so that the arguments are disjoint.",
+            agent_hint: "Project `inout` parameters only to their actual accessed fields. If the fields overlap, sequence the calls or redesign ownership; a projection cannot make overlapping access disjoint.",
         }),
         3 => Option::Some(DiagDoc {
             code: "E0303",
@@ -820,15 +820,15 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
             summary: "Use of a moved value.",
             before: "send(sink msg); log(in msg);",
             after: "log(in msg); send(sink msg);",
-            agent_hint: "Borrow with `in` before transferring ownership with `sink`, or declare small plain data `copy`.",
+            agent_hint: "Borrow with `in` before transferring ownership with `sink` only if reordering is valid; otherwise redesign the API to return ownership or stop using the moved value. Do not change affine or linear resources to `copy` just to silence the error.",
         }),
         4 => Option::Some(DiagDoc {
             code: "E0401",
             feature: "effects-and-handlers",
             summary: "Unhandled effect, commonly `Fail` from checked arithmetic or indexing.",
             before: "fn add(a: u64, b: u64) -> u64 { a + b }",
-            after: "fn add(a: u64, b: u64) -> u64 { a +% b }",
-            agent_hint: "Declare the effect (for checked arithmetic, `eff [Fail[ArithOverflow]]`), handle it with `handle`, or use total `+%` / `s[?i]`.",
+            after: "fn add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] { a + b }",
+            agent_hint: "Declare the required effect if the caller may handle it, or handle Fail locally. Use a checked proof of the relevant bound if applicable. Wrapping arithmetic or optional indexing changes the result/error contract; use it only when that behavior is intended.",
         }),
         5 => Option::Some(DiagDoc {
             code: "E0402",
@@ -836,7 +836,7 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
             summary: "A live linear value, or a non-stationary `inout`, crosses an operation that can abort.",
             before: "let t = T { id: x }; let n = x + 1; close(sink t);",
             after: "let n = x + 1; let t = T { id: x }; close(sink t);",
-            agent_hint: "Do the fallible work before creating the linear value, or handle the failure and consume the value on both paths.",
+            agent_hint: "Do the fallible work before acquiring the linear value only when this preserves observable effects and evaluation order. Otherwise handle failure and consume or return the value on every applicable path.",
         }),
         6 => Option::Some(DiagDoc {
             code: "E0410",
@@ -1351,6 +1351,26 @@ test {
             }
         }
         explained && i != 0
+    }
+
+    fn test_semantics_preserving_guidance() -> bool {
+        let checked_add = match diag_entry(4) {
+            Option::Some(doc) =>
+                doc.after
+                    .as_bytes()
+                    .eq(
+                        in "fn add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] { a + b }"
+                            .as_bytes()
+                    ),
+            Option::None => false,
+        };
+        let checked_loan = match rule_entry(7) {
+            Option::Some(doc) =>
+                !doc.fixable
+                    && doc.after.as_bytes().eq(in "let n = s.n + 1; write(inout s, n);".as_bytes()),
+            Option::None => false,
+        };
+        checked_add && checked_loan
     }
 
     fn test_check_guidance_response() -> bool {
