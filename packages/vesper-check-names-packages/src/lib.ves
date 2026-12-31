@@ -32,7 +32,6 @@ use @vesper/ast::{
     ModelUseNode,
     PRIVATE_METHOD_MARK,
     UseNode,
-    VariantNode,
     drop_private_foreign_methods,
     drop_private_methods,
     expr_at,
@@ -92,7 +91,6 @@ use self::load::{
     item_at,
     item_name,
     tr,
-    variant_name,
 };
 use self::rename::{
     assoc_decl_at,
@@ -237,7 +235,7 @@ test {
         fixture_string(inout graph, in "h.ves");
         fixture_word(inout graph, 896);
         fixture_word(inout graph, 8);
-        fixture_module(inout graph, 0, in "", in "pub enum First { Shared }");
+        fixture_module(inout graph, 0, in "", in "pub effect First { fn shared() -> u64; }");
         let method = "pub fn method() -> u64 { 42 }";
         fixture_module(inout graph, 1, in "b", in method);
         fixture_module(inout graph, 2, in "c", in method);
@@ -246,9 +244,9 @@ test {
         fixture_module(inout graph, 5, in "f", in method);
         fixture_module(inout graph, 6, in "g", in method);
         if conflict {
-            fixture_module(inout graph, 7, in "h", in "pub enum Last { Shared }");
+            fixture_module(inout graph, 7, in "h", in "pub effect Last { fn shared() -> u64; }");
         } else {
-            fixture_module(inout graph, 7, in "h", in "pub enum Last { Unique }");
+            fixture_module(inout graph, 7, in "h", in "pub effect Last { fn unique() -> u64; }");
         }
         fixture_word(inout graph, 0);
         fixture_word(inout graph, 0);
@@ -448,10 +446,9 @@ fn text_range(in loader: St, module: u64) -> (u64, u64) {
     (start, end)
 }
 
-// Root-module names other modules must not reach unimported, and the
-// owning enum of every variant (first declaration wins). A root item that
-// gives its plain name up to a built-in is not one: there the name means the
-// built-in.
+// Root-module names other modules must not reach unimported, and the enums
+// that declare each variant name. A root item that gives its plain name up
+// to a built-in is not one: there the name means the built-in.
 fn hidden_and_variants(inout loader: St) {
     let root = loader.root_mod;
     if root != none() {
@@ -493,7 +490,11 @@ fn hidden_and_variants(inout loader: St) {
             }
         }
     }
-    for enum_index in 0..loader.enum_mod.len() {
+    // Each row goes to the head of its name's list, so taking the enums last
+    // to first leaves every list in load order.
+    let enums = loader.enum_mod.len();
+    for step in 0..enums {
+        let enum_index = enums -% 1 -% step;
         // The generated preludes (the builtin `Ordering`) are appended after
         // package name checks, so their variants need no import.
         if is_generated(in loader, at32(in loader.enum_mod, enum_index)) {
@@ -505,10 +506,15 @@ fn hidden_and_variants(inout loader: St) {
         let count = w(at32(in loader.enum_variant_len, enum_index));
         for i in 0..count {
             let variant = at32(in loader.enum_variants, first +% i);
-            if !loader.variant_owner.contains_key(variant) {
-                loader.variant_owner.insert(variant, key);
-                loader.variant_shown.insert(variant, owner_shown);
+            let head = loader.variant_head.get(variant).unwrap_or(none());
+            // A variant an enum declares twice is one declaration here.
+            if head != none() && at64(in loader.variant_enum, w(head)) == key {
+                continue;
             }
+            loader.variant_head.insert(variant, n32(loader.variant_enum.len()));
+            loader.variant_enum.push(key);
+            loader.variant_shown.push(owner_shown);
+            loader.variant_next.push(head);
         }
     }
 }
@@ -884,8 +890,9 @@ fn generic_scopes(inout loader: St, in ast: Ast) {
     }
 }
 
-// `global_names`: enum variants, effect operations, traits and models,
-// with their file-local spans, appended as (name, start, end) triples.
+// `global_names`: the effect operations of an item, with their file-local
+// spans, appended as (name, start, end) triples. A variant belongs to its
+// enum, so it is in no program-wide namespace.
 fn global_names(
     inout loader.{ast_to_global, interner}: St,
     in ast: Ast,
@@ -893,21 +900,7 @@ fn global_names(
     inout r#out: ChunkSeq[u32],
 ) {
     r#out.clear();
-    if item_row.kind == 1 {
-        let adt = adt_at(in ast, item_row.node);
-        if adt.is_enum {
-            for i in 0..list_len(in ast, adt.variants) {
-                let name = tr(
-                    inout loader,
-                    in ast,
-                    variant_name(in ast, list_at(in ast, adt.variants, i)),
-                );
-                r#out.push(name);
-                r#out.push(adt.start);
-                r#out.push(adt.end);
-            }
-        }
-    } else if item_row.kind == 3 {
+    if item_row.kind == 3 {
         let decl = effect_decl_at(in ast, item_row.node);
         for i in 0..list_len(in ast, decl.ops) {
             let op = fn_at(in ast, list_at(in ast, decl.ops, i));
@@ -920,8 +913,7 @@ fn global_names(
 }
 
 // A generated prelude module's names stay out of the shared namespace: the
-// loader appends its preludes (the builtin traits `Eq`, `Ord`, `Hash`)
-// after this check, so a package's enum variant `Eq` never meets them.
+// loader appends its preludes after this check.
 fn check_globals(inout loader: St, in found: ChunkSeq[u32]) {
     if is_generated(in loader, loader.cur_module) {
         return;
@@ -944,7 +936,7 @@ fn check_globals(inout loader: St, in found: ChunkSeq[u32]) {
                     push_sym(in loader, name, inout msg);
                     msg.push_str(in "' is also declared in ");
                     push_sym(in loader, at32(in loader.file_display, w(first_file)), inout msg);
-                    msg.push_str(in "; enum variants and effect operations share one namespace");
+                    msg.push_str(in "; effect operation names are shared by the whole program");
                     loader.err_msg.push_str(in msg);
                     emit(inout loader, file);
                 }
