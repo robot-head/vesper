@@ -27,12 +27,63 @@ pub struct FreestandingLog {
     //   symbol: length-prefixed bytes,
     //   code: length-prefixed bytes,
     //   traps: length-prefixed bytes (module_last_traps layout),
-    //   frame_size: u64
+    //   frame_size: u64,
+    //   stack_limit: u64, the bytes of its `@stack_limit`, or 0
     pub entries: ChunkSeq[u8],
+    // The program's `@stack_limit` functions, set before the definitions.
+    pub limits: ChunkSeq[StackLimit],
+    // Their source names, one after the other.
+    pub limit_names: ChunkSeq[u8],
+}
+
+// A `@stack_limit` function: its source name in `limit_names`, the bytes it
+// allows, whether it may have no code of its own (it is expanded into its
+// callers), and whether a definition of it was logged.
+pub copy struct StackLimit {
+    pub name_start: u64,
+    pub name_end: u64,
+    pub bytes: u64,
+    pub expanded: bool,
+    pub logged: bool,
 }
 
 pub fn freestanding_log_new(keep: bool) -> FreestandingLog {
-    FreestandingLog { keep, count: 0, entries: ChunkSeq::new[u8]() }
+    FreestandingLog {
+        keep,
+        count: 0,
+        entries: ChunkSeq::new[u8](),
+        limits: ChunkSeq::new[StackLimit](),
+        limit_names: ChunkSeq::new[u8](),
+    }
+}
+
+// The bytes of the `@stack_limit` on the function named `name`, or 0, noting
+// that the function has code.
+fn limit_of(inout log.{limits, limit_names}: FreestandingLog, in name: Slice[u8]) -> u64 {
+    for i in 0..log.limits.len() {
+        if let Option::Some(limit) = log.limits.try_get(i) {
+            if log.limit_names[limit.name_start..limit.name_end].eq(in name) {
+                let mut logged = limit;
+                logged.logged = true;
+                let _ = log.limits.try_set(i, logged);
+                return limit.bytes;
+            }
+        }
+    }
+    0
+}
+
+// The first `@stack_limit` function that has no code to measure although the
+// program may run it, by its name's range in `limit_names`.
+pub fn unmeasured_limit(in log: FreestandingLog) -> Option[StackLimit] {
+    for i in 0..log.limits.len() {
+        if let Option::Some(limit) = log.limits.try_get(i) {
+            if limit.expanded && !limit.logged {
+                return Option::Some(limit);
+            }
+        }
+    }
+    Option::None
 }
 
 // Where instance `index`'s ELF symbol is in `d.symbols`: its start and end
@@ -51,9 +102,24 @@ fn symbol_range(in d: Declared, index: u64) -> (u64, u64) {
     (start, end)
 }
 
+// Where instance `index`'s source name is in `d.names`.
+fn name_range(in d: Declared, index: u64) -> (u64, u64) {
+    let start = at64(in d.name_at, index);
+    let next = (index +% 1);
+    let end = if next < d.name_at.len() {
+        at64(in d.name_at, next)
+    } else {
+        d.names.len()
+    };
+    if start > end || end > d.names.len() {
+        return (0, 0);
+    }
+    (start, end)
+}
+
 // Record the just-defined function `index` from `m`.
 pub fn freestanding_log_definition(
-    inout log.{count, entries, keep}: FreestandingLog,
+    inout log: FreestandingLog,
     in m: Module,
     in d: Declared,
     index: u64,
@@ -61,6 +127,8 @@ pub fn freestanding_log_definition(
     if !log.keep {
         return;
     }
+    let (name_start, name_end) = name_range(in d, index);
+    let limit = limit_of(inout log, in d.names[name_start..name_end]);
     let id = at64(in d.ids, index);
     let (sym_start, sym_end) = symbol_range(in d, index);
     let code = module_last_code(in m);
@@ -74,6 +142,7 @@ pub fn freestanding_log_definition(
         push64(inout log.entries, at64(in traps, i));
     }
     push64(inout log.entries, frame_size);
+    push64(inout log.entries, limit);
     log.count = (log.count +% 1);
 }
 

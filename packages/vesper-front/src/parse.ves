@@ -1386,6 +1386,10 @@ pub const REALTIME_ATTRIBUTE: Str = "realtime";
 // The arguments of `@realtime(..)`, each a positive integer.
 pub const REALTIME_STACK_BUDGET: Str = "stack_budget_bytes";
 pub const REALTIME_PERIOD: Str = "period_us";
+// `@stack_limit(bytes = N)` (§27.5) caps a function's worst-case stack depth.
+pub const STACK_LIMIT_ATTRIBUTE: Str = "stack_limit";
+// Its one argument, a positive integer.
+pub const STACK_LIMIT_BYTES: Str = "bytes";
 // The attribute of a trusted axiom (§4.5), which builds erase before parsing.
 pub const TRUSTED_ATTRIBUTE: Str = "trusted";
 // The attribute of a type alias whose `Option` packs into its value (§2.2).
@@ -1463,6 +1467,44 @@ fn realtime_attr(inout p: P, seen: bool) -> bool {
     true
 }
 
+fn at_stack_limit(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, name) == k_lower()
+        && tok_is(in p, idx(in p, name), in STACK_LIMIT_ATTRIBUTE)
+}
+
+// `@stack_limit(bytes = N)`.
+fn stack_limit_attr(inout p: P, seen: bool) -> bool {
+    if !at_stack_limit(in p, 0) {
+        return false;
+    }
+    if seen {
+        err(inout p, in "duplicate @stack_limit attribute");
+    }
+    bump(inout p);
+    bump(inout p);
+    expect(inout p, k_l_paren());
+    if !realtime_argument(in p, in STACK_LIMIT_BYTES) {
+        err(inout p, in "@stack_limit takes bytes = N");
+    }
+    bump(inout p);
+    expect(inout p, k_eq());
+    let (parsed, value) = if at(in p, k_int()) {
+        int_value(in p, idx(in p, 0))
+    } else {
+        (false, 0)
+    };
+    if !parsed || value == 0 {
+        err(inout p, in "@stack_limit takes a positive integer");
+    }
+    if !at(in p, k_r_paren()) {
+        bump(inout p);
+    }
+    expect(inout p, k_r_paren());
+    true
+}
+
 fn realtime_argument(in p: P, in name: Str) -> bool {
     kind(in p) == k_lower() && tok_is(in p, idx(in p, 0), in name)
 }
@@ -1519,10 +1561,10 @@ pub fn significant(in tokens: Tokens, i: u64) -> u64 {
     at
 }
 
-// The `stack_budget_bytes` that the `@realtime` attribute of a function
-// names. `declaration` is its source text from the first attribute on; the
-// parser has already accepted it.
-pub fn realtime_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
+// The integer argument `name = N` of the function attribute `@attribute(..)`.
+// `declaration` is the function's source text from the first attribute on;
+// the parser has already accepted it.
+fn attribute_integer(in declaration: Slice[u8], in attribute: Str, in name: Str) -> Option[u64] {
     let mut diags = diags_new();
     let tokens = lex(in declaration, inout diags);
     let count = token_count(in tokens);
@@ -1532,9 +1574,8 @@ pub fn realtime_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
         let next = significant(in tokens, inc(i));
         if inside {
             if token_kind(in tokens, i) == k_r_paren() {
-                break;
-            }
-            if token_is(in declaration, in tokens, i, in REALTIME_STACK_BUDGET) {
+                inside = false;
+            } else if token_is(in declaration, in tokens, i, in name) {
                 // The name, `=`, then the value.
                 let at = significant(in tokens, inc(next));
                 if at >= count {
@@ -1554,12 +1595,22 @@ pub fn realtime_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
         } else if token_kind(in tokens, i) == k_at() && next < count {
             let open = significant(in tokens, inc(next));
             inside = open < count
-                && token_is(in declaration, in tokens, next, in REALTIME_ATTRIBUTE)
+                && token_is(in declaration, in tokens, next, in attribute)
                 && token_kind(in tokens, open) == k_l_paren();
         }
         i = next;
     }
     Option::None
+}
+
+// The `stack_budget_bytes` that the `@realtime` attribute of a function names.
+pub fn realtime_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
+    attribute_integer(in declaration, in REALTIME_ATTRIBUTE, in REALTIME_STACK_BUDGET)
+}
+
+// The bytes that the `@stack_limit` attribute of a function names.
+pub fn stack_limit_bytes(in declaration: Slice[u8]) -> Option[u64] {
+    attribute_integer(in declaration, in STACK_LIMIT_ATTRIBUTE, in STACK_LIMIT_BYTES)
 }
 
 pub fn token_is(in source: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
@@ -1706,6 +1757,7 @@ fn pub_item_follows(in p: P) -> bool {
         || at_lint_attr(in p, 1)
         || at_inspect(in p, 1)
         || at_realtime(in p, 1)
+        || at_stack_limit(in p, 1)
         || at_bench(in p, 1)
         || at_sentinel_packed(in p, 1)
         || (nth(in p, 1) == k_at()
@@ -1866,6 +1918,7 @@ fn declaration(inout p: P) -> bool {
     let mut fip = false;
     let mut trusted = false;
     let mut realtime = false;
+    let mut stack_limit = false;
     let mut bench = false;
     let mut has_test_attr = false;
     let mut exported = false;
@@ -1884,6 +1937,10 @@ fn declaration(inout p: P) -> bool {
         }
         if realtime_attr(inout p, realtime) {
             realtime = true;
+            continue;
+        }
+        if stack_limit_attr(inout p, stack_limit) {
+            stack_limit = true;
             continue;
         }
         if at_bench(in p, 0) {
@@ -1944,6 +2001,9 @@ fn declaration(inout p: P) -> bool {
     }
     if realtime && !at(in p, k_fn()) {
         err(inout p, in "@realtime may only annotate a fn declaration");
+    }
+    if stack_limit && !at(in p, k_fn()) {
+        err(inout p, in "@stack_limit may only annotate a fn declaration");
     }
     if bench && !at(in p, k_fn()) {
         err(inout p, in "@bench may only annotate a fn declaration");
@@ -2701,10 +2761,12 @@ fn at_method(in p: P) -> bool {
     at(in p, k_fn())
         || at_inspect(in p, 0)
         || at_realtime(in p, 0)
+        || at_stack_limit(in p, 0)
         || (at_word(in p, 0, w_pub())
             && (nth(in p, 1) == k_fn()
                 || at_inspect(in p, 1)
                 || at_realtime(in p, 1)
+                || at_stack_limit(in p, 1)
                 || (nth(in p, 1) == k_at() && at_word(in p, 2, w_fip()))))
         || (at(in p, k_at()) && at_word(in p, 1, w_fip()))
 }
@@ -2712,6 +2774,7 @@ fn at_method(in p: P) -> bool {
 fn method(inout p: P) {
     let mut fip = false;
     let mut realtime = false;
+    let mut stack_limit = false;
     let mut public = false;
     let mut inspect = false;
     loop {
@@ -2723,6 +2786,8 @@ fn method(inout p: P) {
             fip = true;
         } else if realtime_attr(inout p, realtime) {
             realtime = true;
+        } else if stack_limit_attr(inout p, stack_limit) {
+            stack_limit = true;
         } else if !public && at_word(in p, 0, w_pub()) {
             public = true;
             bump(inout p);
