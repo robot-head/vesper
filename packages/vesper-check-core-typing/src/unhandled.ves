@@ -4,6 +4,7 @@
 // (an open row), core typing writes a `U effect` row after the function's
 // `F` row, so a consumer of its diagnostics knows they may be incomplete.
 
+use @vesper/check-data::names::PULSE_SCHEDULER;
 use @vesper/check-data::types::{TyKind, Vars, substitute};
 use @vesper/check-data::util::{
     add,
@@ -20,6 +21,7 @@ use self::exprs::{
     Ex,
     FnSig,
     Inst,
+    SCOPE_RESULT_ARGS,
     cap_at,
     effect_decl,
     function_capability,
@@ -97,6 +99,17 @@ fn put_row(inout ck.{r#out, ctx.names}: Ck, name: u32) {
     ck.r#out.push(NEWLINE);
 }
 
+// A bare Scope requests the presence of a nursery without requesting
+// any concrete spawn operation. A typed nursery can serve this request.
+// A marker cannot serve Scope[T] and a label still selects its own slot.
+fn supplies_marker(in ck: Ck, cap: Inst, request: Inst) -> bool {
+    request.arg_count == 0
+        && request.label == 0
+        && cap.arg_count == SCOPE_RESULT_ARGS
+        && cap.name == request.name
+        && ck.ctx.names.spells(request.name, in PULSE_SCHEDULER.as_bytes())
+}
+
 // Whether the checked function's own row declares `request`: its name
 // and arguments, and its label unless it has none (`resolve_effect`
 // resolves an unlabeled request by any capability of the effect).
@@ -104,6 +117,9 @@ fn declared(inout ck: Ck, request: Inst) -> bool {
     let sig = ck.fsig(ck.current);
     for i in 0..w(sig.inst_count) {
         let d = ck.inst(add(w(sig.inst_start), i));
+        if supplies_marker(in ck, d, request) {
+            return true;
+        }
         if d.name != request.name || !same_inst_args(in ck, d, request) {
             continue;
         }
@@ -250,7 +266,8 @@ pub fn unported_argument(inout ck.{r#out}: Ck) {
 // A request the capability `cap_at(found)` resolves: Rust's E0400 when
 // their arguments may differ.
 pub fn resolved(inout ck: Ck, request: Inst, found: u64) {
-    if same_inst_args(in ck, cap_at(in ck, found), request) {
+    let cap = cap_at(in ck, found);
+    if same_inst_args(in ck, cap, request) || supplies_marker(in ck, cap, request) {
         return;
     }
     if ck.dead == 0 && request.label == 0 && no_capability_fits(in ck, request) {
@@ -541,6 +558,11 @@ pub fn declared_effect_rows(inout ck: Ck, sig: FnSig, start: u64, end: u64) {
         if decl.name == NO_NAME {
             fail(inout ck, UNKNOWN_EFFECT, w(inst.name), 0, 0, start, end);
         } else if decl.generic_count != 0 && inst.arg_count == 0 {
+            // A nursery can name Scope without requesting a typed
+            // child. Such a row grants no concrete Scope[T] instance.
+            if ck.ctx.names.spells(inst.name, in PULSE_SCHEDULER.as_bytes()) {
+                continue;
+            }
             fail(inout ck, EFFECT_ARITY, w(inst.name), w(decl.generic_count), 0, start, end);
         }
     }
@@ -647,7 +669,9 @@ fn row_outcome(in ck: Ck, request: Inst) -> u8 {
         }
         innermost = d;
         found = true;
-        if closed && request.arg_count != 0 && same_inst_args(in ck, d, request) {
+        if supplies_marker(in ck, d, request)
+            || (closed && request.arg_count != 0 && same_inst_args(in ck, d, request))
+        {
             return ROW_PROVIDED;
         }
     }

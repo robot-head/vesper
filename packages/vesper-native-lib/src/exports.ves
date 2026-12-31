@@ -1,3 +1,5 @@
+use @vesper-std/sugar::guard;
+use @vesper/bench-abi::{LAYOUT_COUNT, LAYOUT_TRAILER, LINE_BYTES, PAGE_BYTES, variant_symbol};
 use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/codegen-export-glue::{F_BOX_COUNTER, F_BOX_FREE, F_SEQ_COUNTER, define_export_glue};
 use @vesper/codegen-numeric::alloc_stats::{
@@ -130,6 +132,8 @@ fn expects_live_counters(in req: Slice[u8], in reader: Reader) -> bool {
 // are verified, each as a length and its bytes.
 pub struct Trailers {
     pub alloc_stats: bool,
+    pub layout_start: u64,
+    pub layout_end: u64,
     // Where the `.vasm` files are in the request; empty when it has none.
     pub assembly_start: u64,
     pub assembly_end: u64,
@@ -143,6 +147,8 @@ pub struct Trailers {
 fn trailers(in req: Slice[u8], in reader: Reader) -> Trailers {
     let mut found = Trailers {
         alloc_stats: false,
+        layout_start: 0,
+        layout_end: 0,
         assembly_start: 0,
         assembly_end: 0,
         verifier_start: 0,
@@ -166,6 +172,10 @@ fn trailers(in req: Slice[u8], in reader: Reader) -> Trailers {
         let tag = r.word(in req);
         if tag == SET {
             found.alloc_stats = true;
+        } else if tag == LAYOUT_TRAILER {
+            let (start, end) = r.span(in req);
+            found.layout_start = start;
+            found.layout_end = end;
         } else if tag == ASSEMBLY_TRAILER {
             let (start, end) = r.span(in req);
             found.assembly_start = start;
@@ -216,6 +226,34 @@ pub fn define_record(inout m: Module, in record: Slice[u8]) -> bool {
     data_define(inout data, in record);
     let id = declare_data(inout m, in name.as_bytes(), linkage_local(), false);
     define_data(inout m, id, sink data)
+}
+
+// Materialize the layout pool after code generation. The common object
+// writer retains the platform's normal symbols, fixups and unwind tables.
+pub fn add_layouts(inout m.{raw}: Module, in req: Slice[u8]) -> bool {
+    let args = library_trailers(in req);
+    if args.layout_start == args.layout_end {
+        return true;
+    }
+    if args.layout_end > req.len() || args.layout_start > args.layout_end {
+        return false;
+    }
+    // The input frame is a read-only byte literal. It and all its
+    // references retain the cache-line guarantee in every variant.
+    if !m.raw.align_readonly(LINE_BYTES) {
+        return false;
+    }
+    let entry = req[args.layout_start..args.layout_end];
+    guard let Option::Some(group) = m.raw.entry_functions(in entry) else {
+        return false;
+    };
+    for line in 0..LAYOUT_COUNT {
+        let name = variant_symbol(in entry, line);
+        if !m.raw.replicate_entry(in group, in name.as_slice(), PAGE_BYTES, line *% LINE_BYTES) {
+            return false;
+        }
+    }
+    true
 }
 
 fn define_zeroed_data(

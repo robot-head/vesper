@@ -5,7 +5,7 @@ use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, default_type, display};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::world::set_by_symbol;
+use @vesper/check-data::world::{Bounds, bounds_new, is_copy_type, set_by_symbol};
 use @vesper/place-ir-lower::ast::{
     Ast as LowerAst,
     BLOCK_STATEMENT_PATTERN_OFFSET,
@@ -31,6 +31,7 @@ use @vesper/place-ir-lower::lower::{
     closure_written_names,
     free_names_new,
     lent_closure,
+    outer_written_names,
 };
 use @vesper/place-ir-lower::ops::{is_seq_type, is_slice_type, resolve_seq_call, resolve_tiled};
 use @vesper/place-ir::codes::{Lit, Pat};
@@ -165,6 +166,8 @@ const FLOAT_REFUSAL_PREFIX: Str = "Lean extraction does not model the float intr
 const FLOAT_REFUSAL_SUFFIX: Str = "' yet (vesper.float.ieee754/1: only + - * /, negation and comparisons of f32 and f64 are modeled)";
 const CAPTURE_WRITE_PREFIX: Str = "Lean extraction does not model a closure that changes the captured value '";
 const CAPTURE_WRITE_SUFFIX: Str = "' yet";
+const BORROW_WRITE_PREFIX: Str = "Lean extraction does not model a handler that changes '";
+const BORROW_WRITE_SUFFIX: Str = "', which a clause borrows, yet";
 
 fn intern_str(inout ctx.{names}: Ctx, in s: Str) -> u32 {
     ctx.names.intern(in s.as_bytes())
@@ -1038,6 +1041,103 @@ fn push_unique_sym(inout seq: ChunkSeq[u32], sym: u32) {
         }
     }
     seq.push(sym);
+}
+
+// The generic bounds of the function whose body holds `ex`, the innermost
+// one where several do.
+fn bounds_around(in a: LowerAst, ex: Ex) -> Bounds {
+    let mut bounds = bounds_new();
+    let mut narrowest = NONE;
+    for i in 0..a.fns.len() {
+        let f = a.function(i);
+        if !f.has_body || f.body == NONE {
+            continue;
+        }
+        let body = a.ex(f.body);
+        if body.s0 > ex.s0 || body.s1 < ex.s1 || body.s1 -% body.s0 >= narrowest {
+            continue;
+        }
+        narrowest = body.s1 -% body.s0;
+        bounds = bounds_new();
+        for k in 0..f.generic_count {
+            let generic = a.generic(add(f.generic_start, k));
+            if !generic.is_row {
+                bounds.set(generic.name, generic.bound);
+            }
+        }
+    }
+    bounds
+}
+
+// Whether the clause whose body is `body` borrows the capture `name`, as the
+// graph lowering made for the clause takes it: not `in`, which marks a capture
+// the clauses only read copy fields of, and not a copy type.
+fn clause_borrows(in low: L, handle: Ex, body: u64, name: u32) -> bool {
+    let bounds = bounds_around(in low.ast, handle);
+    for i in 0..low.ast.fns.len() {
+        let f = low.ast.function(i);
+        if f.body != body {
+            continue;
+        }
+        for k in 0..f.param_count {
+            let param = low.ast.param(add(f.param_start, k));
+            if param.name == name {
+                return param.pass != TyPass::In
+                    && !is_copy_type(
+                        in low.ctx.types,
+                        in low.ctx.names,
+                        in low.ctx.world,
+                        param.ty,
+                        in bounds,
+                    );
+            }
+        }
+    }
+    false
+}
+
+// The refusal for a handler that changes a binding its clauses borrow, or
+// nothing. A binding that is not copy is one value for the handled body, the
+// clauses and the code after the `handle`, while the model gives each clause
+// the value the handler is entered with and drops what the clause writes.
+pub fn borrowed_write_refusal(inout low: L) -> Option[ChunkSeq[u8]] {
+    for i in 0..low.ast.exs.len() {
+        let ex = low.ast.ex(i);
+        if widen_u64(ex.kind) != X_HANDLE {
+            continue;
+        }
+        let h = low.ast.handler(ex.a);
+        let mut written = outer_written_names(inout low, h.body);
+        for c in 0..inc(h.op_count) {
+            let body = low.ast.clause(add(h.return_clause, c)).body;
+            let more = outer_written_names(inout low, body);
+            written.extend(in more.as_slice());
+        }
+        if written.is_empty() {
+            continue;
+        }
+        for c in 0..inc(h.op_count) {
+            let clause_body = low.ast.clause(add(h.return_clause, c)).body;
+            let mut free = ChunkSeq::new[u32]();
+            let _ = clause_free_names(inout low, add(h.return_clause, c), inout free);
+            for k in 0..free.len() {
+                let name = u32_at(in free, k);
+                if !clause_borrows(in low, ex, clause_body, name) {
+                    continue;
+                }
+                for j in 0..written.len() {
+                    if u32_at(in written, j) == name {
+                        let mut msg = ChunkSeq::new[u8]();
+                        push_bytes(in BORROW_WRITE_PREFIX, inout msg);
+                        low.ctx.names.write(name, inout msg);
+                        push_bytes(in BORROW_WRITE_SUFFIX, inout msg);
+                        return Option::Some(msg);
+                    }
+                }
+            }
+        }
+    }
+    Option::None
 }
 
 // The refusal for a lent closure that writes a captured name, or nothing. A

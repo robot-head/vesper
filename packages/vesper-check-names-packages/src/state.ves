@@ -12,6 +12,7 @@ use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
 use @vesper/ast::Ast;
 use @vesper/check-data::util::{WorkVectors, work_vectors};
 use self::constants::{ConstantPlan, ConstantStep};
+use self::forward::{ScopeGraph, scope_graph};
 
 pub copy struct Binding {
     definition: u64,
@@ -138,6 +139,7 @@ pub struct St {
     // Per module, 1 when only its own package may import it.
     mod_private: ChunkSeq[u8],
     mod_capped: ChunkSeq[bool],
+    mod_pure: ChunkSeq[u8],
     mod_file: ChunkSeq[u32],
     mod_seg_first: ChunkSeq[u32],
     mod_seg_len: ChunkSeq[u32],
@@ -275,11 +277,16 @@ pub struct St {
     err_start: u32,
     err_end: u32,
     // `assemble`'s maps: root names other modules must not reach, the
-    // owning enum of every variant, and the first module declaring each
-    // global name.
+    // enums declaring each variant name, and the first module declaring each
+    // effect operation name.
     hidden: FlatTable[u32, u8],
-    variant_owner: FlatTable[u32, u64],
-    variant_shown: FlatTable[u32, u32],
+    // The enums that declare a variant name, in load order. `variant_head`
+    // holds a name's first row; a row has its enum's key, that key as
+    // diagnostics show it, and the name's next row (`none()` ends the list).
+    variant_head: FlatTable[u32, u32],
+    variant_enum: ChunkSeq[u64],
+    variant_shown: ChunkSeq[u32],
+    variant_next: ChunkSeq[u32],
     globals: FlatTable[u32, u32],
     // The outputs: diagnostics, `SourceMap::qualified` (mangled -> shown),
     // and `Module::public_items`.
@@ -317,6 +324,10 @@ pub struct St {
     seen_tref: ChunkSeq[u8],
     // The type nodes of the module renamed so far: one is not renamed twice.
     seen_type: ChunkSeq[u8],
+    // Type argument lists of direct child operations in an open Scope.
+    collect_children: bool,
+    child_args: ChunkSeq[u32],
+    scopes_to_expand: ScopeGraph,
     // `const_flags` of each global symbol asked about, by symbol id (with
     // bit 2 set; 0 when not computed yet).
     const_flag: ChunkSeq[u8],
@@ -398,6 +409,7 @@ pub fn st_new() -> St {
         mod_pkg: ChunkSeq::new[u32](),
         mod_private: ChunkSeq::new[u8](),
         mod_capped: ChunkSeq::new[bool](),
+        mod_pure: ChunkSeq::new[u8](),
         mod_file: ChunkSeq::new[u32](),
         mod_seg_first: ChunkSeq::new[u32](),
         mod_seg_len: ChunkSeq::new[u32](),
@@ -493,8 +505,10 @@ pub fn st_new() -> St {
         err_start: 0,
         err_end: 0,
         hidden: flat_table_new[u32, u8](),
-        variant_owner: flat_table_new[u32, u64](),
-        variant_shown: flat_table_new[u32, u32](),
+        variant_head: flat_table_new[u32, u32](),
+        variant_enum: ChunkSeq::new[u64](),
+        variant_shown: ChunkSeq::new[u32](),
+        variant_next: ChunkSeq::new[u32](),
         globals: flat_table_new[u32, u32](),
         diags: ChunkSeq::new[u8](),
         diag_rows: ChunkSeq::new[u64](),
@@ -517,6 +531,9 @@ pub fn st_new() -> St {
         seen_param: ChunkSeq::new[u8](),
         seen_tref: ChunkSeq::new[u8](),
         seen_type: ChunkSeq::new[u8](),
+        collect_children: false,
+        child_args: ChunkSeq::new[u32](),
+        scopes_to_expand: scope_graph(),
         const_flag: ChunkSeq::new[u8](),
         cached_asts: ChunkSeq::new[Option[Ast]](),
         lowered_module: none(),

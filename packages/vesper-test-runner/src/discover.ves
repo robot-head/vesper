@@ -29,8 +29,18 @@ use @vesper-std/bytes::ascii::{
 };
 use @vesper-std/bytes::bits::bits;
 use @vesper/front::diag::diags_new;
-use @vesper/front::kinds::{k_comment, k_whitespace};
-use @vesper/front::lex::{lex, token_end};
+use @vesper/front::kinds::{
+    k_colon,
+    k_colon_colon,
+    k_comment,
+    k_dot,
+    k_fn,
+    k_l_brace,
+    k_l_paren,
+    k_r_brace,
+    k_whitespace,
+};
+use @vesper/front::lex::{lex, token_end, trivia_kind};
 use self::attrs::{
     Arg,
     Attrs,
@@ -56,7 +66,6 @@ use self::util::{
     Reader,
     STATUS_ERROR,
     STATUS_OK,
-    U32_MASK,
     add,
     bit,
     byte,
@@ -116,6 +125,189 @@ pub fn toks(in src: Slice[u8]) -> Toks {
         end.push(token_end(in lexed, i));
     }
     Toks { kind: lexed.kind, start, end }
+}
+
+const TEST_BLOCK_KEYWORD: Str = "test";
+const MAIN_NAME: Str = "main";
+
+fn has_main(in source: Slice[u8], in tokens: Toks) -> bool {
+    let mut depth: u64 = 0;
+    let mut after_fn = false;
+    for i in 0..tokens.kind.len() {
+        let kind = u8_at(in tokens.kind, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        if after_fn
+            && is_text(
+                in source,
+                u64_at(in tokens.start, i),
+                u64_at(in tokens.end, i),
+                in MAIN_NAME,
+            )
+        {
+            return true;
+        }
+        after_fn = depth == 0 && kind == k_fn();
+        if kind == k_l_brace() {
+            depth = depth +% 1;
+        } else if kind == k_r_brace() && depth != 0 {
+            depth = depth -% 1;
+        }
+    }
+    false
+}
+
+fn field_name(in tokens: Toks, after: u64) -> bool {
+    for i in after..tokens.kind.len() {
+        let kind = u8_at(in tokens.kind, i);
+        if !trivia_kind(kind) {
+            return kind == k_colon();
+        }
+    }
+    false
+}
+
+// Free the entry point for the harness. Preserve fields, methods,
+// qualified calls, comments and literals, even when they mention main.
+pub fn without_main(in source: Slice[u8], in replacement: Slice[u8]) -> ChunkSeq[u8] {
+    let tokens = toks(in source);
+    let mut r#out = ChunkSeq::new[u8]();
+    if !has_main(in source, in tokens) {
+        r#out.extend(in source);
+        return r#out;
+    }
+    let mut kept: u64 = 0;
+    let mut qualified = false;
+    let mut depth: u64 = 0;
+    for i in 0..tokens.kind.len() {
+        let kind = u8_at(in tokens.kind, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        let start = u64_at(in tokens.start, i);
+        let end = u64_at(in tokens.end, i);
+        if !qualified
+            && is_text(in source, start, end, in MAIN_NAME)
+            && !field_name(in tokens, i +% 1)
+        {
+            r#out.extend(in source[kept..start]);
+            r#out.extend(in replacement);
+            kept = end;
+        }
+        qualified = kind == k_dot() || kind == k_colon_colon() || (kind == k_fn() && depth != 0);
+        if kind == k_l_brace() {
+            depth = depth +% 1;
+        } else if kind == k_r_brace() && depth != 0 {
+            depth = depth -% 1;
+        }
+    }
+    r#out.extend(in source[kept..source.len()]);
+    r#out
+}
+
+// Expose the test-only declarations to a separately compiled harness. Keep
+// offsets stable for diagnostics and ignore braces in literals and comments.
+// A generated named-row wrapper can call a function inside any test block.
+pub fn harness_source(in source: Slice[u8], in name: Slice[u8]) -> (ChunkSeq[u8], Option[u64]) {
+    let (opened, signature, _) = harness_layout(in source, in name, true);
+    (opened, signature)
+}
+
+// Start/end pairs of block bodies in the original source, for application
+// of test-only package capabilities before any harness is generated.
+pub fn block_ranges(in source: Slice[u8]) -> ChunkSeq[u64] {
+    let (_, _, ranges) = harness_layout(in source, in "".as_bytes(), false);
+    ranges
+}
+
+fn harness_layout(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    expose: bool,
+) -> (ChunkSeq[u8], Option[u64], ChunkSeq[u64]) {
+    let tokens = toks(in source);
+    let mut ranges = ChunkSeq::new[u64]();
+    let mut opened = ChunkSeq::new[u8]();
+    if expose {
+        opened.extend(in source);
+    }
+    let mut depth: u64 = 0;
+    let mut block = false;
+    let mut previous = source.len();
+    let mut end = previous;
+    let mut after_fn = false;
+    let mut named = false;
+    let mut parameters = false;
+    let mut signature: Option[u64] = Option::None;
+    for i in 0..tokens.kind.len() {
+        let kind = u8_at(in tokens.kind, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        let at = u64_at(in tokens.start, i);
+        let to = u64_at(in tokens.end, i);
+        if parameters {
+            signature = Option::Some(at);
+        }
+        parameters = named && kind == k_l_paren();
+        named = after_fn && source[at..to].eq(in name);
+        after_fn = kind == k_fn() && (depth == 0 || (block && depth == 1));
+        if kind == k_l_brace() {
+            if depth == 0 && is_text(in source, previous, end, in TEST_BLOCK_KEYWORD) {
+                ranges.push(to);
+                if expose {
+                    for pos in previous..end {
+                        let _ = opened.try_set(pos, SPACE);
+                    }
+                    let _ = opened.try_set(at, SPACE);
+                }
+                block = true;
+            }
+            depth = depth +% 1;
+        } else if kind == k_r_brace() && depth > 0 {
+            depth = depth -% 1;
+            if block && depth == 0 {
+                ranges.push(at);
+                if expose {
+                    let _ = opened.try_set(at, SPACE);
+                }
+                block = false;
+            }
+        }
+        previous = at;
+        end = to;
+    }
+    (opened, signature, ranges)
+}
+
+test {
+    fn test_harness_preserves_literals_and_qualified_calls() -> bool {
+        let source = "fn main () { obj.main(); m::main(); let f = main; f(); } // main(\nconst S: Str = \"main(\";";
+        let expected = "fn vesper_program_main () { obj.main(); m::main(); let f = vesper_program_main; f(); } // main(\nconst S: Str = \"main(\";";
+        without_main(in source.as_bytes(), in "vesper_program_main".as_bytes())
+            .as_slice()
+            .eq(in expected.as_bytes())
+    }
+
+    fn test_harness_retains_a_field_and_method_named_main() -> bool {
+        let source = "struct X { main: u64 } impl X { fn main(in self) -> u64 { self.main } } fn main() -> u64 { X { main: 1 }.main() }";
+        let expected = "struct X { main: u64 } impl X { fn main(in self) -> u64 { self.main } } fn original() -> u64 { X { main: 1 }.main() }";
+        without_main(in source.as_bytes(), in "original".as_bytes())
+            .as_slice()
+            .eq(in expected.as_bytes())
+    }
+
+    fn test_harness_handles_single_line_blocks_and_trivia() -> bool {
+        let input = "// fn selected() {}\ntest /*{*/ { fn selected ( ) -> bool { \"}\" == \"}\" } }";
+        let (opened, signature) = harness_source(in input.as_bytes(), in "selected".as_bytes());
+        opened.as_slice()
+            .eq(
+                in "// fn selected() {}\n     /*{*/   fn selected ( ) -> bool { \"}\" == \"}\" }  "
+                    .as_bytes()
+            )
+            && signature == Option::Some("// fn selected() {}\ntest /*{*/ { fn selected ( ".len())
+    }
 }
 
 // `preceding_comments(tokens, fn_start)`: the line comments directly before
@@ -496,6 +688,7 @@ const MODE_EXPECT_ERROR: u64 = 4;
 const DEFAULT_PROPERTY_CASES: u64 = 64;
 const DEFAULT_SIM_SCHEDULES: u64 = 16;
 const DEFAULT_SEED: u64 = 0;
+pub const DEFAULT_PROPERTY_SEED: u64 = 0x00c0ffee;
 
 // The plan's fault profile word: none, the three named profiles, or a
 // custom one and its text.
@@ -817,14 +1010,14 @@ fn put_test(
     let property_cases = if !effective_property {
         0
     } else if attr_cases {
-        test_attr.cases.value & U32_MASK
+        test_attr.cases.value
     } else {
         DEFAULT_PROPERTY_CASES
     };
     let sim_schedules = if !uses_simpulse {
         0
     } else if attr_sims {
-        test_attr.sim_schedules.value & U32_MASK
+        test_attr.sim_schedules.value
     } else {
         DEFAULT_SIM_SCHEDULES
     };
@@ -846,7 +1039,14 @@ fn put_test(
     } else {
         r#out.push(FAULT_OFF);
     }
-    r#out.push(DEFAULT_SEED);
+    let seed = if has_test && test_attr.seed.has {
+        test_attr.seed.value
+    } else if mode == MODE_PROPERTY {
+        DEFAULT_PROPERTY_SEED
+    } else {
+        DEFAULT_SEED
+    };
+    r#out.push(seed);
     // The pinned cases as source spellings.
     let mut spelling: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.push(pins);
@@ -871,9 +1071,13 @@ fn put_test(
             }
         }
     }
-    // fuel_limit, timeout_ms, ignore: never set by attributes.
+    // Optional fuel limit, optional timeout and ignore flag.
     r#out.push(0);
-    r#out.push(0);
+    let timed = has_test && test_attr.timeout_ms.has;
+    r#out.push(bit(timed));
+    if timed {
+        r#out.push(test_attr.timeout_ms.value);
+    }
     r#out.push(0);
     r#out.push(bit(nondet));
     r#out.push(bit(ambient));
@@ -1141,9 +1345,6 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
         if !item.has_body {
             return put_name_error(in input, item, in "' must have a body");
         }
-        if item.param_count > 0 && !has_real_attr {
-            return put_name_error(in input, item, in "' must take zero arguments");
-        }
         let unknown = fn_attrs.test.unknown;
         if has_real_attr && unknown.has {
             let text = attrs.text.as_slice();
@@ -1154,6 +1355,8 @@ pub fn discover(in input: Slice[u8]) -> ChunkSeq[u64] {
             let text = attrs.text.as_slice();
             return put_value_error(in input, item, in text[unused.text_start..unused.text_end]);
         }
+        // A legacy test name and an attribute select the same signature
+        // tiers. Value parameters request property generation.
         let offset = words.len();
         put_test(
             inout words,

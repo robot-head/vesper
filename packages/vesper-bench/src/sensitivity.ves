@@ -1,0 +1,208 @@
+// The cooperative Pulse experiment samples one request until its
+// progress point and records one period per completed window. Keep the
+// latency distribution separate from the median window throughput.
+use self::{ExperimentRun, PortError, median_run, predicted_bp};
+use self::util::{div, rem, sort_u64};
+
+pub const SPEEDUP_POINTS: u64 = 5;
+const STEP_PERCENT: u64 = 20;
+const ONE_SECOND_NS: u64 = 1000000000;
+const MAX_PER_SECOND: u64 = 18446744073709551615 / ONE_SECOND_NS;
+const PERCENT: u64 = 100;
+
+// Rotate the first treatment by epoch and reverse consecutive sweeps.
+// Baseline and treatments visit every position equally over a full cycle.
+pub fn treatment(epoch: u64, slot: u64) -> u32 {
+    let start = (epoch / 2) % SPEEDUP_POINTS;
+    let offset = if epoch % 2 == 0 {
+        slot
+    } else {
+        SPEEDUP_POINTS -% 1 -% slot
+    };
+    wrapping_u32(((start +% offset) % SPEEDUP_POINTS) *% STEP_PERCENT)
+}
+
+pub copy struct CausalWindow {
+    pub speedup_pct: u32,
+    pub run: ExperimentRun,
+    pub siblings: u64,
+    pub sibling_delay_ns: u64,
+}
+
+pub copy struct Latency {
+    pub speedup_pct: u32,
+    pub ns: u64,
+}
+
+pub copy struct Sensitivity {
+    pub speedup_pct: u32,
+    pub progress: u64,
+    pub siblings: u64,
+    pub elapsed_ns: u64,
+    pub virtual_delay_ns: u64,
+    pub sibling_delay_ns: u64,
+    pub p99_ns: u64,
+    pub throughput_per_second: u64,
+    pub period_reduction_bp: i64,
+}
+
+fn period_reduction(baseline: ExperimentRun, current: ExperimentRun) -> Option[i64] {
+    handle Fail[PortError] in {
+        Option::Some(predicted_bp(baseline, current))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Every window carries the same progress count. Reject partial runs,
+// inconsistent clocks and missing observations instead of counting
+// missing completions as zero-latency requests.
+pub fn sensitivity(
+    in windows: Slice[CausalWindow],
+    in observations: Slice[Latency],
+    epochs: u64,
+    operations: u64,
+) -> Option[ChunkSeq[Sensitivity]] {
+    if epochs == 0
+        || operations == 0
+        || operations > MAX_PER_SECOND
+        || windows.len() / SPEEDUP_POINTS != epochs
+        || windows.len() % SPEEDUP_POINTS != 0
+        || div(observations.len(), operations) != windows.len()
+        || rem(observations.len(), operations) != 0
+    {
+        return Option::None;
+    }
+    let mut curve = ChunkSeq::new[Sensitivity]();
+    let mut baseline: Option[ExperimentRun] = Option::None;
+    for slot in 0..SPEEDUP_POINTS {
+        let pct = treatment(0, slot);
+        let mut periods = ChunkSeq::new[ExperimentRun]();
+        let mut latency = ChunkSeq::new[u64]();
+        let mut siblings: u64 = 0;
+        let mut elapsed: u64 = 0;
+        let mut delay: u64 = 0;
+        let mut charged: u64 = 0;
+        for w in windows {
+            if w.speedup_pct != pct {
+                continue;
+            }
+            let run = w.run;
+            if run.progress != operations
+                || run.global_delay_ns >= run.elapsed_ns
+                || run.effective_ns != run.elapsed_ns -% run.global_delay_ns
+                || (pct == 0 && run.global_delay_ns != 0)
+                || w.siblings > operations
+                || w.sibling_delay_ns != run.global_delay_ns
+                || elapsed +% run.elapsed_ns < elapsed
+            {
+                return Option::None;
+            }
+            periods.push(run);
+            siblings = siblings +% w.siblings;
+            elapsed = elapsed +% run.elapsed_ns;
+            delay = delay +% run.global_delay_ns;
+            charged = charged +% w.sibling_delay_ns;
+        }
+        for sample in observations {
+            if sample.speedup_pct == pct {
+                if sample.ns == 0 {
+                    return Option::None;
+                }
+                latency.push(sample.ns);
+            }
+        }
+        let progress = latency.len();
+        if periods.len() != epochs || progress != epochs *% operations {
+            return Option::None;
+        }
+        let typical = median_run(in periods.as_slice());
+        if slot == 0 {
+            baseline = Option::Some(typical);
+        }
+        let reduction = period_reduction(baseline?, typical)?;
+        sort_u64(inout latency, progress);
+        // ceil(99*n/100) - 1, without forming the product.
+        let tail = latency.try_get(progress -% progress / PERCENT -% 1)?;
+        curve.push(Sensitivity {
+            speedup_pct: pct,
+            progress,
+            siblings,
+            elapsed_ns: elapsed,
+            virtual_delay_ns: delay,
+            sibling_delay_ns: charged,
+            p99_ns: tail,
+            throughput_per_second: div(operations *% ONE_SECOND_NS, typical.effective_ns),
+            period_reduction_bp: reduction,
+        });
+    }
+    Option::Some(curve)
+}
+
+test {
+    @test
+    fn every_epoch_samples_every_treatment_once() -> bool {
+        for epoch in 0..10 {
+            let mut seen = ChunkSeq::new[u32]();
+            for slot in 0..SPEEDUP_POINTS {
+                let t = treatment(epoch, slot);
+                if t >= 100 || t % 20 != 0 {
+                    return false;
+                }
+                for prior in seen.as_slice() {
+                    if prior == t {
+                        return false;
+                    }
+                }
+                seen.push(t);
+            }
+        }
+        true
+    }
+
+    @test
+    fn nearest_rank_latency_and_median_window_period_have_different_denominators() -> bool {
+        let mut windows = ChunkSeq::new[CausalWindow]();
+        let mut samples = ChunkSeq::new[Latency]();
+        for epoch in 0..3 {
+            for slot in 0..SPEEDUP_POINTS {
+                let pct = treatment(epoch, slot);
+                let delay = widen_u64(pct) *% 100;
+                let elapsed = if epoch == 0 { 30000 } else { 10000 };
+                let run = ExperimentRun {
+                    elapsed_ns: elapsed,
+                    global_delay_ns: delay,
+                    effective_ns: elapsed -% delay,
+                    progress: 100,
+                };
+                windows.push(CausalWindow {
+                    speedup_pct: pct,
+                    run,
+                    siblings: 75,
+                    sibling_delay_ns: delay,
+                });
+                for i in 0..100 {
+                    samples.push(Latency { speedup_pct: pct, ns: 100 -% i });
+                }
+            }
+        }
+        let curve = sensitivity(in windows.as_slice(), in samples.as_slice(), 3, 100);
+        let _ = samples.pop();
+        if let Option::Some(_) = sensitivity(in windows.as_slice(), in samples.as_slice(), 3, 100) {
+            return false;
+        }
+        if let Option::Some(points) = curve {
+            if let Option::Some(point) = points.try_get(2) {
+                return point.speedup_pct == 40
+                    && point.period_reduction_bp == 4000
+                    && point.throughput_per_second == 16666666
+                    && point.p99_ns == 99
+                    && point.progress == 300
+                    && point.siblings == 225
+                    && point.virtual_delay_ns == 12000;
+            }
+        }
+        false
+    }
+}

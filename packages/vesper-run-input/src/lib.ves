@@ -19,13 +19,18 @@ use @vesper/check-data::input::{Ctx, put_world};
 use @vesper/check-data::names::{ALLOC_EFFECT, Names, TRACE_EFFECT};
 use @vesper/check-data::types::{EffNode, TyKind, Types, debug_type};
 use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
+use @vesper/check-data::world::{Bounds, bounds_new};
 use @vesper/check-lower-input::lowered_run_source;
-use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
+use @vesper/place-ir::{FnRow, InstRow, Program, put_names, put_program_section, put_types};
 use @vesper/place-ir-lower::lower::L;
 use @vesper/place-ir::codes::{Op, Tag};
 use @vesper/run::{
     AT_APPEND_FORGET,
     AT_APPEND_ITEMS,
+    AT_BOX_CELL,
+    AT_BOX_EXCHANGE,
+    AT_BOX_READ,
+    AT_BOX_VALUE,
     AT_COMPARE_EXCHANGE,
     AT_FETCH_ADD,
     AT_FETCH_AND,
@@ -51,8 +56,12 @@ use @vesper/run::{
     ObservedOutput,
     RUN_DECLINED,
     RunOutput,
+    TestModule,
     evaluate,
+    evaluate_chrono,
     evaluate_observed,
+    evaluate_test_entry,
+    prepare_test_module,
     run_word_args,
     run_words,
     unsigned_division_fault,
@@ -378,6 +387,26 @@ fn hole_code(in names: Names, name: u32) -> u64 {
     }
 }
 
+const RAW_CELL: Str = "AtomicBox::raw_cell_of";
+const RAW_ADDRESS: Str = "AtomicBox::raw_address";
+const RAW_BOXED: Str = "AtomicBox::raw_boxed";
+const RAW_EXCHANGE: Str = "AtomicBox::raw_exchange";
+const RAW_READ: Str = "AtomicBox::raw_read";
+
+fn atomic_box_code(in names: Names, name: u32) -> u64 {
+    if names.is_instance(name, in RAW_CELL) {
+        AT_BOX_CELL
+    } else if names.is_instance(name, in RAW_ADDRESS) || names.is_instance(name, in RAW_BOXED) {
+        AT_BOX_VALUE
+    } else if names.is_instance(name, in RAW_EXCHANGE) {
+        AT_BOX_EXCHANGE
+    } else if names.is_instance(name, in RAW_READ) {
+        AT_BOX_READ
+    } else {
+        0
+    }
+}
+
 fn shared_code(in names: Names, name: u32) -> u64 {
     if names.spells(name, in "Shared::new".as_bytes()) {
         AT_SHARED_NEW
@@ -425,11 +454,11 @@ fn only_calls_itself(in program: Program, f: u64) -> bool {
 // before its names are interpreted.
 fn put_atomic_table(
     inout words: ChunkSeq[u64],
-    in names: Names,
+    in ctx.{names, world.atomic_box_active}: Ctx,
     in program: Program,
     atomic: bool,
 ) {
-    put_atomic_entries(inout words, in names, in program, atomic);
+    put_atomic_entries(inout words, in ctx, in program, atomic);
     // Dynamic object vtables follow the atomic table.
     words.push(0);
 }
@@ -454,7 +483,7 @@ fn prelude_atomic_present(in ctx: Ctx) -> bool {
 // the program holds. A program without the prelude gets a zero count.
 fn put_atomic_entries(
     inout words: ChunkSeq[u64],
-    in names: Names,
+    in ctx.{names, world.atomic_box_active}: Ctx,
     in program: Program,
     atomic: bool,
 ) {
@@ -463,12 +492,17 @@ fn put_atomic_entries(
     let mut count: u64 = 0;
     for f in 0..program.fn_count() {
         let name = program.function(f).name;
-        let code = if atomic && atomic_code(in names, name) != 0 {
-            atomic_code(in names, name)
-        } else if shared_code(in names, name) != 0 && only_calls_itself(in program, f) {
-            shared_code(in names, name)
+        let code = if atomic && atomic_code(in ctx.names, name) != 0 {
+            atomic_code(in ctx.names, name)
+        } else if shared_code(in ctx.names, name) != 0 && only_calls_itself(in program, f) {
+            shared_code(in ctx.names, name)
+        } else if ctx.world.atomic_box_active
+            && atomic_box_code(in ctx.names, name) != 0
+            && only_calls_itself(in program, f)
+        {
+            atomic_box_code(in ctx.names, name)
         } else {
-            hole_code(in names, name)
+            hole_code(in ctx.names, name)
         };
         if code != 0 {
             words.push(widen_u64(name));
@@ -701,7 +735,7 @@ fn lowered_source_words(
     inout why: u64,
 ) -> Option[ChunkSeq[u64]] {
     let mut words = checked_words(inout l, in entry, fuel, inout why)?;
-    put_atomic_table(inout words, in l.ctx.names, in l.program, atomic_prelude);
+    put_atomic_table(inout words, in l.ctx, in l.program, atomic_prelude);
     put_formal_slot_labels(in l, inout words);
     Option::Some(words)
 }
@@ -727,6 +761,10 @@ fn checked_words_with_bindings(
             return Option::None;
         }
     }
+    Option::Some(program_with_sites(inout l, entry_name, fuel, in sites))
+}
+
+fn program_with_sites(inout l: L, entry_name: u32, fuel: u64, in sites: Sites) -> ChunkSeq[u64] {
     let overflow = l.ctx.names.intern(in OVERFLOW_KEY.as_bytes());
     let runtime_error = l.ctx.names.intern(in RUNTIME_ERROR_KEY.as_bytes());
     let mut o = program_words(in l.ctx, in l.program, entry_name, fuel);
@@ -735,7 +773,7 @@ fn checked_words_with_bindings(
     o.push(sites.edges_at.len());
     o.extend(in sites.words.as_slice());
     float_mode_words(in l, inout o);
-    Option::Some(o)
+    o
 }
 
 const MISSING_RUNTIME_ROWS: Str = "run input: dynamic object metadata";
@@ -743,7 +781,12 @@ const MISSING_RUNTIME_ROWS: Str = "run input: dynamic object metadata";
 // A function's parameter count is its first header word. Each parameter is its
 // name, pass, projection count, that many projections, type and span.
 const PARAM_FIXED_WORDS: u64 = 6;
+const PARAM_PASS_OFFSET: u64 = 1;
 const PARAM_PROJECTIONS_OFFSET: u64 = 2;
+// Between a header's parameters and its bounds: the result and effect words.
+const RESULT_AND_EFFECT_WORDS: u64 = 2;
+// A generic bound's words: the parameter's name and its mode.
+const BOUND_WORDS: u64 = 2;
 const PARAM_TYPE_OFFSET: u64 = 3;
 
 // Whether `ty` or one of its type arguments is a `dyn` object.
@@ -758,6 +801,36 @@ fn names_dyn(in types: Types, ty: u32, dyn_name: u32) -> bool {
         }
     }
     false
+}
+
+// The type and the pass of the parameter `name` of the function `f`.
+pub fn param_type(in p: Program, f: FnRow, name: u32) -> Option[(u32, u64)] {
+    let mut at = inc(f.ha);
+    for _ in 0..p.op(f.ha) {
+        let projections = p.op(add(at, PARAM_PROJECTIONS_OFFSET));
+        if n32(p.op(at)) == name {
+            let ty = n32(p.op(add(add(at, PARAM_TYPE_OFFSET), projections)));
+            return Option::Some((ty, p.op(add(at, PARAM_PASS_OFFSET))));
+        }
+        at = add(add(at, PARAM_FIXED_WORDS), projections);
+    }
+    Option::None
+}
+
+// The mode bounds of `f`'s generic parameters. A nested graph carries its
+// enclosing function's.
+pub fn mode_bounds(in p: Program, f: FnRow) -> Bounds {
+    let mut at = inc(f.ha);
+    for _ in 0..p.op(f.ha) {
+        at = add(at, add(PARAM_FIXED_WORDS, p.op(add(at, PARAM_PROJECTIONS_OFFSET))));
+    }
+    at = add(at, RESULT_AND_EFFECT_WORDS);
+    let mut bounds = bounds_new();
+    for i in 0..p.op(at) {
+        let pair = add(inc(at), i *% BOUND_WORDS);
+        bounds.set(n32(p.op(pair)), wrapping_u8(p.op(inc(pair))));
+    }
+    bounds
 }
 
 // Whether a parameter or an instruction of `p` can hold a dynamic object. A
@@ -814,6 +887,14 @@ pub fn run_checked_observed(
     run_checked_with(inout l, in entry, fuel, in bindings, true)
 }
 
+pub fn run_checked_chrono(inout l: L, in entry: Str, fuel: u64) -> ObservedOutput {
+    let bindings = empty_bindings();
+    match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
+        Result::Ok(bytes) => evaluate_chrono(in bytes.as_slice()),
+        Result::Err(problem) => problem,
+    }
+}
+
 fn run_checked_with(
     inout l: L,
     in entry: Str,
@@ -834,6 +915,7 @@ fn run_checked_with(
         message: answer.message,
         truncated: false,
         obligations: ChunkSeq::new[u8](),
+        history: ChunkSeq::new[u8](),
     }
 }
 
@@ -852,16 +934,69 @@ pub fn checked_ir_bytes(
     }
     let mut why = WHY_LOWERING;
     match checked_words_with_bindings(inout l, in entry, fuel, in bindings, inout why) {
-        Option::Some(checked) => {
-            let mut words = checked;
-            let atomic = prelude_atomic_present(in l.ctx);
-            put_atomic_entries(inout words, in l.ctx.names, in l.program, atomic);
-            bindings.put_vtables(inout words);
-            put_formal_slot_labels(in l, inout words);
-            Result::Ok(le_bytes(in words.as_slice()))
-        },
+        Option::Some(checked) => Result::Ok(finish_ir(in l, sink checked, in bindings)),
         Option::None => Result::Err(declined_observed(in reason(why))),
     }
+}
+
+fn finish_ir(in l: L, sink checked: ChunkSeq[u64], in bindings: Bindings) -> ChunkSeq[u8] {
+    let mut words = checked;
+    let atomic = prelude_atomic_present(in l.ctx);
+    put_atomic_entries(inout words, in l.ctx, in l.program, atomic);
+    bindings.put_vtables(inout words);
+    put_formal_slot_labels(in l, inout words);
+    le_bytes(in words.as_slice())
+}
+
+// One session belongs to one checked program. The first test that reaches
+// an effect site upgrades the shared module to include the site's metadata.
+// Reachability must still be checked separately for each entry.
+pub struct UnitTests {
+    module: Option[TestModule],
+    sites: Sites,
+    collected: bool,
+}
+
+pub fn unit_tests() -> UnitTests {
+    UnitTests { module: Option::None, sites: empty_sites(), collected: false }
+}
+
+fn refused_test(in why: Str) -> RunOutput {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in why.as_bytes());
+    RunOutput { status: RUN_DECLINED, message }
+}
+
+pub fn run_unit_test(inout tests: UnitTests, inout l: L, in entry: Str, fuel: u64) -> RunOutput {
+    if let Option::None = tests.module {
+        if holds_dyn_value(in l.program, in l.ctx.types, l.ctx.world.k.dyn_) {
+            return refused_test(in MISSING_RUNTIME_ROWS);
+        }
+    }
+    let entry_name = l.ctx.names.intern(in entry.as_bytes());
+    let bindings = empty_bindings();
+    if has_sites(in l.program, in l.ctx.names, entry_name, in tests.sites) {
+        if tests.collected {
+            return refused_test(in REASON_SITES);
+        }
+        tests.collected = true;
+        tests.sites = effect_sites_with_bindings(inout l, in bindings);
+        tests.module = Option::None;
+        if has_sites(in l.program, in l.ctx.names, entry_name, in tests.sites) {
+            return refused_test(in REASON_SITES);
+        }
+    }
+    let mut module = match replace(inout tests.module, Option::None) {
+        Option::Some(loaded) => loaded,
+        Option::None => {
+            let words = program_with_sites(inout l, entry_name, fuel, in tests.sites);
+            let bytes = finish_ir(in l, sink words, in bindings);
+            prepare_test_module(in bytes.as_slice())
+        },
+    };
+    let answer = evaluate_test_entry(inout module, w(entry_name), fuel);
+    tests.module = Option::Some(module);
+    answer
 }
 
 // Whether `op` is one the code walk of `entry_code_bytes` follows by direct
@@ -1079,6 +1214,7 @@ fn declined_observed(in why: Str) -> ObservedOutput {
         message,
         truncated: false,
         obligations: ChunkSeq::new[u8](),
+        history: ChunkSeq::new[u8](),
     }
 }
 
@@ -1167,7 +1303,7 @@ fn word_replay_input(in source: Str, in entry: Str, fuel: u64) -> Option[ChunkSe
     let mut why = WHY_LOWERING;
     let mut words = checked_words(inout l, in entry, fuel, inout why)?;
     if atomic {
-        put_atomic_table(inout words, in l.ctx.names, in l.program, atomic);
+        put_atomic_table(inout words, in l.ctx, in l.program, atomic);
     }
     Option::Some(le_bytes(in words.as_slice()))
 }

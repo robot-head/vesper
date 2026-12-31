@@ -1,0 +1,626 @@
+// A Maelstrom node over its JSON line protocol, serving the `echo`, `lin-kv`
+// and `txn-list-append` workloads. The first node of `init` holds the data and
+// every other node forwards its requests there, so a partition costs replies,
+// which are indefinite, and never consistency. A transaction applies all of
+// its operations in one step. `step` takes one input line and answers with the
+// lines to send.
+//
+// Protocol: https://github.com/jepsen-io/maelstrom/blob/main/doc/protocol.md
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NULL,
+    NUMBER,
+    Node,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    i64_value,
+    is_true,
+    item,
+    items,
+    kind,
+    non_integer_text,
+    parse,
+    put,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    string_span,
+    u64_value,
+};
+use self::history::{ERR_KEY_DOES_NOT_EXIST, ERR_NOT_SUPPORTED, ERR_PRECONDITION_FAILED};
+
+const LINE_FEED: u8 = 10;
+const COMMA: u8 = 44;
+const COLON: u8 = 58;
+const QUOTE: u8 = 34;
+const LEFT_BRACKET: u8 = 91;
+const RIGHT_BRACKET: u8 = 93;
+const LEFT_BRACE: u8 = 123;
+const RIGHT_BRACE: u8 = 125;
+const MINUS: u8 = 45;
+// A transaction operation is `[function, key, value]`.
+const OP_PARTS: u64 = 3;
+// The two functions of a `txn-list-append` operation.
+pub const OP_READ: Str = "r";
+pub const OP_APPEND: Str = "append";
+// The request types served, and the two that nodes send each other.
+const TYPE_INIT: Str = "init";
+const TYPE_ECHO: Str = "echo";
+const TYPE_READ: Str = "read";
+const TYPE_WRITE: Str = "write";
+const TYPE_CAS: Str = "cas";
+const TYPE_TXN: Str = "txn";
+const TYPE_FORWARD: Str = "forward";
+const TYPE_FORWARDED: Str = "forwarded";
+const CAS_FROM: Str = "from";
+const CAS_TO: Str = "to";
+
+// One write of a register or one append to a list, as spans of `bytes`.
+copy struct Entry {
+    list: bool,
+    key_start: u64,
+    key_end: u64,
+    value_start: u64,
+    value_end: u64,
+}
+
+pub struct Server {
+    id: ChunkSeq[u8],
+    primary: ChunkSeq[u8],
+    bytes: ChunkSeq[u8],
+    entries: ChunkSeq[Entry],
+}
+
+pub fn server() -> Server {
+    Server {
+        id: ChunkSeq::new[u8](),
+        primary: ChunkSeq::new[u8](),
+        bytes: ChunkSeq::new[u8](),
+        entries: ChunkSeq::new[Entry](),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON text.
+
+fn put_signed(inout r#out: ChunkSeq[u8], value: i64) {
+    if value < 0 {
+        r#out.push(MINUS);
+        put_u64(inout r#out, wrapping_u64(wrapping_neg_i64(value)));
+    } else {
+        put_u64(inout r#out, wrapping_u64(value));
+    }
+}
+
+fn put_string_node(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node) {
+    let mut text = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, node);
+    put_string(inout r#out, in text.as_slice());
+}
+
+fn precedes(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    for byte in left {
+        let Option::Some(other) = right.try_get(i) else {
+            return false;
+        };
+        if byte != other {
+            return byte < other;
+        }
+        i = i +% 1;
+    }
+    i < right.len()
+}
+
+// An object's member indices in the order of their written keys, so that equal
+// objects give equal text.
+fn member_order(in doc: Doc, node: Node) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    for i in 0..entries(in doc, node) {
+        let mut key = ChunkSeq::new[u8]();
+        put_string_node(inout key, in doc, entry_key(in doc, node, i));
+        let mut at = order.len();
+        order.push(i);
+        loop {
+            if at == 0 {
+                break;
+            }
+            let earlier = order.try_get(at -% 1).unwrap_or(i);
+            let mut other = ChunkSeq::new[u8]();
+            put_string_node(inout other, in doc, entry_key(in doc, node, earlier));
+            if !precedes(in key.as_slice(), in other.as_slice()) {
+                break;
+            }
+            order.try_set(at, earlier);
+            at = at -% 1;
+        }
+        order.try_set(at, i);
+    }
+    order
+}
+
+// `node` written again without spaces. With `sorted`, objects have their members
+// in key order, so equal strings, arrays and objects give equal text.
+fn put_value(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node, sorted: bool) {
+    let tag = kind(in doc, node);
+    if tag == BOOL {
+        if is_true(in doc, node) {
+            put(inout r#out, in "true");
+        } else {
+            put(inout r#out, in "false");
+        }
+    } else if tag == NUMBER {
+        if let Option::Some(value) = u64_value(in doc, node) {
+            put_u64(inout r#out, value);
+        } else if let Option::Some(value) = i64_value(in doc, node) {
+            put_signed(inout r#out, value);
+        } else {
+            let _ = non_integer_text(in doc, node, inout r#out);
+        }
+    } else if tag == STRING {
+        put_string_node(inout r#out, in doc, node);
+    } else if tag == ARRAY {
+        r#out.push(LEFT_BRACKET);
+        for i in 0..items(in doc, node) {
+            if i > 0 {
+                r#out.push(COMMA);
+            }
+            put_value(inout r#out, in doc, item(in doc, node, i), sorted);
+        }
+        r#out.push(RIGHT_BRACKET);
+    } else if tag == OBJECT {
+        r#out.push(LEFT_BRACE);
+        let order = member_order(in doc, node);
+        for at in 0..order.len() {
+            if at > 0 {
+                r#out.push(COMMA);
+            }
+            let i = if sorted {
+                order.try_get(at).unwrap_or(at)
+            } else {
+                at
+            };
+            put_string_node(inout r#out, in doc, entry_key(in doc, node, i));
+            r#out.push(COLON);
+            put_value(inout r#out, in doc, entry_value(in doc, node, i), sorted);
+        }
+        r#out.push(RIGHT_BRACE);
+    } else {
+        put(inout r#out, in "null");
+    }
+}
+
+fn text_of(in doc: Doc, node: Node) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put_value(inout r#out, in doc, node, true);
+    r#out
+}
+
+fn string_of(in doc: Doc, node: Node) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put_str_of(inout r#out, in doc, node);
+    r#out
+}
+
+fn member(inout r#out: ChunkSeq[u8], in name: Str) {
+    r#out.push(QUOTE);
+    put(inout r#out, in name);
+    r#out.push(QUOTE);
+    r#out.push(COLON);
+}
+
+// `{"src":…,"dest":…,"body":<body>}` and a line feed.
+fn envelope(inout r#out: ChunkSeq[u8], in src: Slice[u8], in dest: Slice[u8], in body: Slice[u8]) {
+    r#out.push(LEFT_BRACE);
+    member(inout r#out, in "src");
+    put_string(inout r#out, in src);
+    r#out.push(COMMA);
+    member(inout r#out, in "dest");
+    put_string(inout r#out, in dest);
+    r#out.push(COMMA);
+    member(inout r#out, in "body");
+    r#out.extend(in body);
+    r#out.push(RIGHT_BRACE);
+    r#out.push(LINE_FEED);
+}
+
+// The start of a reply body, open for further members.
+fn reply(in doc: Doc, request: Node, in name: Str) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    body.push(LEFT_BRACE);
+    member(inout body, in "type");
+    body.push(QUOTE);
+    put(inout body, in name);
+    body.push(QUOTE);
+    let id = field(in doc, request, in "msg_id");
+    if id.is_some() {
+        body.push(COMMA);
+        member(inout body, in "in_reply_to");
+        put_value(inout body, in doc, id, false);
+    }
+    body
+}
+
+fn closed(sink body: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut done = body;
+    done.push(RIGHT_BRACE);
+    done
+}
+
+fn error(in doc: Doc, request: Node, code: u16, in text: Str) -> ChunkSeq[u8] {
+    let mut body = reply(in doc, request, in "error");
+    body.push(COMMA);
+    member(inout body, in "code");
+    put_u64(inout body, widen_u64(widen_u32(code)));
+    body.push(COMMA);
+    member(inout body, in "text");
+    put_string(inout body, in text.as_bytes());
+    closed(sink body)
+}
+
+// ---------------------------------------------------------------------------
+// The data.
+
+impl Server {
+    fn matches(in self, entry: Entry, list: bool, in key: Slice[u8]) -> bool {
+        entry.list == list && self.bytes.as_slice()[entry.key_start..entry.key_end].eq(in key)
+    }
+
+    // The last value written to `key`.
+    fn latest(in self, in key: Slice[u8]) -> Option[Entry] {
+        let mut at = self.entries.len();
+        while at > 0 {
+            at = at -% 1;
+            if let Option::Some(entry) = self.entries.try_get(at) {
+                if self.matches(entry, false, in key) {
+                    return Option::Some(entry);
+                }
+            }
+        }
+        Option::None
+    }
+
+    fn add(
+        inout self.{bytes, entries}: Server,
+        list: bool,
+        in key: Slice[u8],
+        in value: Slice[u8],
+    ) {
+        let key_start = self.bytes.len();
+        self.bytes.extend(in key);
+        let value_start = self.bytes.len();
+        self.bytes.extend(in value);
+        self.entries.push(Entry {
+            list,
+            key_start,
+            key_end: value_start,
+            value_start,
+            value_end: self.bytes.len(),
+        });
+    }
+
+    fn put_list(in self, inout r#out: ChunkSeq[u8], in key: Slice[u8]) {
+        r#out.push(LEFT_BRACKET);
+        let mut first = true;
+        for entry in self.entries.as_slice() {
+            if self.matches(entry, true, in key) {
+                if !first {
+                    r#out.push(COMMA);
+                }
+                first = false;
+                r#out.extend(in self.bytes.as_slice()[entry.value_start..entry.value_end]);
+            }
+        }
+        r#out.push(RIGHT_BRACKET);
+    }
+
+    // Whether every operation of a transaction is a read or an append.
+    fn well_formed(in self, in doc: Doc, txn: Node) -> bool {
+        if kind(in doc, txn) != ARRAY {
+            return false;
+        }
+        for i in 0..items(in doc, txn) {
+            let op = item(in doc, txn, i);
+            if items(in doc, op) != OP_PARTS {
+                return false;
+            }
+            let function = item(in doc, op, 0);
+            if !str_is(in doc, function, in OP_READ.as_bytes())
+                && !str_is(in doc, function, in OP_APPEND.as_bytes())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn transaction(inout self, in doc: Doc, request: Node) -> ChunkSeq[u8] {
+        let txn = field(in doc, request, in "txn");
+        if !self.well_formed(in doc, txn) {
+            return error(in doc, request, ERR_NOT_SUPPORTED, in "unsupported transaction");
+        }
+        let mut body = reply(in doc, request, in "txn_ok");
+        body.push(COMMA);
+        member(inout body, in "txn");
+        body.push(LEFT_BRACKET);
+        for i in 0..items(in doc, txn) {
+            let op = item(in doc, txn, i);
+            let key = text_of(in doc, item(in doc, op, 1));
+            if i > 0 {
+                body.push(COMMA);
+            }
+            body.push(LEFT_BRACKET);
+            put_value(inout body, in doc, item(in doc, op, 0), false);
+            body.push(COMMA);
+            body.extend(in key.as_slice());
+            body.push(COMMA);
+            if str_is(in doc, item(in doc, op, 0), in OP_READ.as_bytes()) {
+                self.put_list(inout body, in key.as_slice());
+            } else {
+                let value = text_of(in doc, item(in doc, op, 2));
+                self.add(true, in key.as_slice(), in value.as_slice());
+                body.extend(in value.as_slice());
+            }
+            body.push(RIGHT_BRACKET);
+        }
+        body.push(RIGHT_BRACKET);
+        closed(sink body)
+    }
+
+    // The reply body to one client request, applied to this node's data.
+    fn apply(inout self, in doc: Doc, request: Node) -> ChunkSeq[u8] {
+        let name = field(in doc, request, in "type");
+        if str_is(in doc, name, in TYPE_TXN.as_bytes()) {
+            return self.transaction(in doc, request);
+        }
+        let key = text_of(in doc, field(in doc, request, in "key"));
+        if str_is(in doc, name, in TYPE_READ.as_bytes()) {
+            let Option::Some(entry) = self.latest(in key.as_slice()) else {
+                return error(in doc, request, ERR_KEY_DOES_NOT_EXIST, in "key does not exist");
+            };
+            let mut body = reply(in doc, request, in "read_ok");
+            body.push(COMMA);
+            member(inout body, in "value");
+            body.extend(in self.bytes.as_slice()[entry.value_start..entry.value_end]);
+            return closed(sink body);
+        }
+        if str_is(in doc, name, in TYPE_WRITE.as_bytes()) {
+            let value = text_of(in doc, field(in doc, request, in "value"));
+            self.add(false, in key.as_slice(), in value.as_slice());
+            return closed(reply(in doc, request, in "write_ok"));
+        }
+        if str_is(in doc, name, in TYPE_CAS.as_bytes()) {
+            let from = text_of(in doc, field(in doc, request, in CAS_FROM));
+            let to = text_of(in doc, field(in doc, request, in CAS_TO));
+            match self.latest(in key.as_slice()) {
+                Option::Some(entry) => {
+                    if !self.bytes
+                        .as_slice()[entry.value_start..entry.value_end]
+                        .eq(in from.as_slice())
+                    {
+                        return error(
+                            in doc,
+                            request,
+                            ERR_PRECONDITION_FAILED,
+                            in "value does not match",
+                        );
+                    }
+                },
+                Option::None => {
+                    if !is_true(in doc, field(in doc, request, in "create_if_not_exists")) {
+                        return error(
+                            in doc,
+                            request,
+                            ERR_KEY_DOES_NOT_EXIST,
+                            in "key does not exist",
+                        );
+                    }
+                },
+            }
+            self.add(false, in key.as_slice(), in to.as_slice());
+            return closed(reply(in doc, request, in "cas_ok"));
+        }
+        error(in doc, request, ERR_NOT_SUPPORTED, in "unsupported request")
+    }
+
+    fn init(inout self.{id, primary}: Server, in doc: Doc, request: Node) -> ChunkSeq[u8] {
+        let own = field(in doc, request, in "node_id");
+        let first = item(in doc, field(in doc, request, in "node_ids"), 0);
+        if kind(in doc, own) != STRING || kind(in doc, first) != STRING {
+            return error(in doc, request, ERR_NOT_SUPPORTED, in "init names no nodes");
+        }
+        self.id = string_of(in doc, own);
+        self.primary = string_of(in doc, first);
+        closed(reply(in doc, request, in "init_ok"))
+    }
+
+    // The lines to send for one line received. A line that is no message for
+    // this node is dropped.
+    pub fn step(inout self, in line: Slice[u8]) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        let doc = parse(in line);
+        if failed(in doc) {
+            return r#out;
+        }
+        let message = root(in doc);
+        let source = field(in doc, message, in "src");
+        let request = field(in doc, message, in "body");
+        if kind(in doc, source) != STRING || kind(in doc, request) != OBJECT {
+            return r#out;
+        }
+        let from = string_of(in doc, source);
+        let name = field(in doc, request, in "type");
+        if str_is(in doc, name, in TYPE_INIT.as_bytes()) {
+            let body = self.init(in doc, request);
+            envelope(inout r#out, in self.id.as_slice(), in from.as_slice(), in body.as_slice());
+            return r#out;
+        }
+        if self.id.is_empty() {
+            return r#out;
+        }
+        if str_is(in doc, name, in TYPE_FORWARD.as_bytes()) {
+            let client = string_of(in doc, field(in doc, request, in "client"));
+            let answer = self.apply(in doc, field(in doc, request, in "request"));
+            let mut body = ChunkSeq::new[u8]();
+            put(inout body, in "{\"type\":\"forwarded\",\"client\":");
+            put_string(inout body, in client.as_slice());
+            body.push(COMMA);
+            member(inout body, in "reply");
+            body.extend(in answer.as_slice());
+            body.push(RIGHT_BRACE);
+            envelope(inout r#out, in self.id.as_slice(), in from.as_slice(), in body.as_slice());
+        } else if str_is(in doc, name, in TYPE_FORWARDED.as_bytes()) {
+            let client = string_of(in doc, field(in doc, request, in "client"));
+            let mut answer = ChunkSeq::new[u8]();
+            put_value(inout answer, in doc, field(in doc, request, in "reply"), false);
+            envelope(
+                inout r#out,
+                in self.id.as_slice(),
+                in client.as_slice(),
+                in answer.as_slice(),
+            );
+        } else if str_is(in doc, name, in TYPE_ECHO.as_bytes()) {
+            let mut body = reply(in doc, request, in "echo_ok");
+            body.push(COMMA);
+            member(inout body, in "echo");
+            put_value(inout body, in doc, field(in doc, request, in "echo"), false);
+            let done = closed(sink body);
+            envelope(inout r#out, in self.id.as_slice(), in from.as_slice(), in done.as_slice());
+        } else if self.id.as_slice().eq(in self.primary.as_slice()) {
+            let body = self.apply(in doc, request);
+            envelope(inout r#out, in self.id.as_slice(), in from.as_slice(), in body.as_slice());
+        } else {
+            let mut body = ChunkSeq::new[u8]();
+            put(inout body, in "{\"type\":\"forward\",\"client\":");
+            put_string(inout body, in from.as_slice());
+            body.push(COMMA);
+            member(inout body, in "request");
+            put_value(inout body, in doc, request, false);
+            body.push(RIGHT_BRACE);
+            envelope(
+                inout r#out,
+                in self.id.as_slice(),
+                in self.primary.as_slice(),
+                in body.as_slice(),
+            );
+        }
+        r#out
+    }
+}
+
+test {
+    fn says(inout node: Server, in line: Str, in expected: Str) -> bool {
+        let mut answer = node.step(in line.as_bytes());
+        let _ = answer.pop();
+        answer.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn started(in own: Str) -> Server {
+        let mut node = server();
+        let mut line = ChunkSeq::new[u8]();
+        put(
+            inout line,
+            in "{\"src\":\"c0\",\"dest\":\"x\",\"body\":{\"type\":\"init\",\"node_id\":\"",
+        );
+        put(inout line, in own);
+        put(inout line, in "\",\"node_ids\":[\"n1\",\"n2\"]}}");
+        let _ = node.step(in line.as_slice());
+        node
+    }
+
+    fn test_init_names_the_node() -> bool {
+        let mut node = server();
+        says(
+            inout node,
+            in "{\"src\":\"c0\",\"dest\":\"n1\",\"body\":{\"type\":\"init\",\"msg_id\":1,\"node_id\":\"n1\",\"node_ids\":[\"n1\"]}}",
+            in "{\"src\":\"n1\",\"dest\":\"c0\",\"body\":{\"type\":\"init_ok\",\"in_reply_to\":1}}",
+        )
+    }
+
+    fn test_register_read_write_cas() -> bool {
+        let mut node = started(in "n1");
+        says(
+            inout node,
+            in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"read\",\"msg_id\":2,\"key\":0}}",
+            in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"error\",\"in_reply_to\":2,\"code\":20,\"text\":\"key does not exist\"}}",
+        )
+            && says(
+                inout node,
+                in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"write\",\"msg_id\":3,\"key\":0,\"value\":4}}",
+                in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"write_ok\",\"in_reply_to\":3}}",
+            )
+            && says(
+                inout node,
+                in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"cas\",\"msg_id\":4,\"key\":0,\"from\":3,\"to\":5}}",
+                in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"error\",\"in_reply_to\":4,\"code\":22,\"text\":\"value does not match\"}}",
+            )
+            && says(
+                inout node,
+                in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"cas\",\"msg_id\":5,\"key\":0,\"from\":4,\"to\":-5}}",
+                in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"cas_ok\",\"in_reply_to\":5}}",
+            )
+            && says(
+                inout node,
+                in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"read\",\"msg_id\":6,\"key\":0}}",
+                in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"read_ok\",\"in_reply_to\":6,\"value\":-5}}",
+            )
+    }
+
+    fn test_cas_compares_objects_without_member_order() -> bool {
+        let mut node = started(in "n1");
+        says(
+            inout node,
+            in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"write\",\"msg_id\":2,\"key\":0,\"value\":{\"b\":2,\"a\":1}}}",
+            in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"write_ok\",\"in_reply_to\":2}}",
+        )
+            && says(
+                inout node,
+                in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"cas\",\"msg_id\":3,\"key\":0,\"from\":{\"a\":1,\"b\":2},\"to\":3}}",
+                in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"cas_ok\",\"in_reply_to\":3}}",
+            )
+    }
+
+    fn test_a_transaction_reads_its_own_appends() -> bool {
+        let mut node = started(in "n1");
+        says(
+            inout node,
+            in "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"txn\",\"msg_id\":2,\"txn\":[[\"r\",9,null],[\"append\",9,1],[\"append\",9,2],[\"r\",9,null]]}}",
+            in "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"txn_ok\",\"in_reply_to\":2,\"txn\":[[\"r\",9,[]],[\"append\",9,1],[\"append\",9,2],[\"r\",9,[1,2]]]}}",
+        )
+    }
+
+    fn test_another_node_forwards_to_the_first() -> bool {
+        let mut first = started(in "n1");
+        let mut second = started(in "n2");
+        says(
+            inout second,
+            in "{\"src\":\"c1\",\"dest\":\"n2\",\"body\":{\"type\":\"write\",\"msg_id\":7,\"key\":\"a\",\"value\":1}}",
+            in "{\"src\":\"n2\",\"dest\":\"n1\",\"body\":{\"type\":\"forward\",\"client\":\"c1\",\"request\":{\"type\":\"write\",\"msg_id\":7,\"key\":\"a\",\"value\":1}}}",
+        )
+            && says(
+                inout first,
+                in "{\"src\":\"n2\",\"dest\":\"n1\",\"body\":{\"type\":\"forward\",\"client\":\"c1\",\"request\":{\"type\":\"write\",\"msg_id\":7,\"key\":\"a\",\"value\":1}}}",
+                in "{\"src\":\"n1\",\"dest\":\"n2\",\"body\":{\"type\":\"forwarded\",\"client\":\"c1\",\"reply\":{\"type\":\"write_ok\",\"in_reply_to\":7}}}",
+            )
+            && says(
+                inout second,
+                in "{\"src\":\"n1\",\"dest\":\"n2\",\"body\":{\"type\":\"forwarded\",\"client\":\"c1\",\"reply\":{\"type\":\"write_ok\",\"in_reply_to\":7}}}",
+                in "{\"src\":\"n2\",\"dest\":\"c1\",\"body\":{\"type\":\"write_ok\",\"in_reply_to\":7}}",
+            )
+    }
+
+    fn test_noise_is_dropped() -> bool {
+        let mut node = started(in "n1");
+        node.step(in "not json".as_bytes()).is_empty()
+            && node.step(in "{\"src\":\"c1\"}".as_bytes()).is_empty()
+    }
+}

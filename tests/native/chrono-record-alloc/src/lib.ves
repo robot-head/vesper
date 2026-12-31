@@ -14,13 +14,52 @@ use @vesper/chrono-bundle::ring::{
     record_inout_write,
     record_obligation_internal,
 };
+use @vesper/chrono-bundle::redact::{
+    FieldRule,
+    ImageRegion,
+    add_pii_field,
+    add_secret_region,
+    new_policy,
+};
+use @vesper/chrono::arena::{capture_incremental, new_arena, new_epoch_buffer, write_arena};
+use @vesper/chrono::flight::{
+    Capability,
+    Chrono,
+    Clock,
+    ClockSample,
+    ClockSource,
+    EvidenceVector,
+    FlightError,
+    FlightLog,
+    Site,
+    checkpoint_yield,
+    effect_bytes,
+    effect_id,
+    effect_io,
+    effect_word,
+    new_shard,
+    perform,
+    scheduler_event,
+    with_clock,
+};
 use @vesper/chrono::lineage::{hop_sink_move, hop_to_record, hop_unpack_discharge};
+
+use @vesper/chrono::resource::{
+    handoff_tracked,
+    move_tracked,
+    mutate_tracked,
+    track,
+    unpack_tracked,
+};
 
 const RING_BYTES: u64 = 65536;
 const MAX_RECORDS: u64 = 1024;
 const MAX_PAYLOAD: u64 = 256;
 const SNAPSHOT_SLOTS: u64 = 4;
 const IMAGE_BYTES: u64 = 512;
+const SHARD_BYTES: u64 = 64;
+const ARENA_BYTES: u64 = 256;
+const KEYFRAME_PERIOD: u64 = 4;
 const WARMUP: u64 = 2000;
 const PAYLOAD_BYTES: u64 = 200;
 const PAYLOAD_FILL: u8 = 0x5a;
@@ -39,7 +78,27 @@ const REFUSED: u64 = 1;
 
 // One round at time `time`; the number of records the recorder refused.
 fn round(
-    inout recorder: FlightRecorder,
+    inout recorder.{
+        buf,
+        config.max_payload,
+        config.max_records,
+        config.ring_bytes,
+        config.snapshot_image_bytes,
+        evicted_records,
+        hasher,
+        head,
+        last_time_ns,
+        next_epoch,
+        next_obligation,
+        next_seq,
+        next_snapshot_slot,
+        slot_head,
+        slot_len,
+        slots,
+        snapshot_buf,
+        snapshots,
+        tail
+    }: FlightRecorder,
     i: u64,
     time: u64,
     in payload: ChunkSeq[u8],
@@ -111,6 +170,113 @@ fn filled(len: u64, byte: u8) -> ChunkSeq[u8] {
     bytes
 }
 
+const CAPABILITIES: u64 = 5;
+const REPLY_SIZE: u64 = 8;
+
+fn provide(inout bytes: ChunkSeq[u8]) -> u64 {
+    bytes.try_set(0, PAYLOAD_FILL);
+    REPLY_SIZE
+}
+
+struct Worker {
+    response: ChunkSeq[u8],
+    delivered: u64,
+}
+
+// Include the direct worker path, both pre-copy masks and the full snapshot
+// overwrite case. Neither the outcome nor the image needs a heap scratch copy.
+fn protected_round(inout vector: EvidenceVector, inout worker: Worker) -> Result[u64, FlightError] {
+    let n = protected_reply(inout vector, inout worker.response)?;
+    worker.delivered = worker.delivered +% 1;
+    Result::Ok(n)
+}
+
+fn protected_reply(
+    inout vector: EvidenceVector,
+    inout response: ChunkSeq[u8],
+) -> Result[u64, FlightError] {
+    let site = Site { fiber_id: 1, anchor: 1 };
+    let n = perform(inout vector, site, Capability::Clock, 1, inout response, provide)?;
+    scheduler_event(
+        inout vector,
+        site,
+        in "{\"Dispatch\":{\"task\":1,\"at_ns\":1,\"round\":1}}".as_bytes(),
+    )?;
+    checkpoint_yield(inout vector, site.anchor, in response.as_slice())?;
+    Result::Ok(n)
+}
+
+linear struct Pin {
+    page: u64,
+}
+
+fn advance(inout pin: Pin) -> bool {
+    pin.page = pin.page +% 1;
+    true
+}
+
+// Cross a sink boundary and a channel with a real linear resource. No
+// history table is allocated by the worker. Replay builds it off-line.
+fn deliver(sender: Site, id: u64) -> bool eff [FlightLog] {
+    let receiver = Site { fiber_id: (sender.fiber_id +% 1) % FIBERS, anchor: sender.anchor };
+    let pin = track(Pin { page: id }, sender, 1, 0);
+    let moved = move_tracked(sink pin, sender, 2);
+    let mut received = handoff_tracked(sink moved, sender, 3, receiver.fiber_id);
+    let changed = mutate_tracked(inout received, receiver, id, 4, advance);
+    let Pin { page } = unpack_tracked(sink received, receiver, 5);
+    changed && page == id +% 1
+}
+
+// One buffer covers the whole lexical scope. The allocation counter
+// observes setup in both runs and every additional boundary in just one.
+fn lexical_rounds(total: u64) -> Result[u64, FlightError] eff [FlightLog] {
+    let mut buffer = filled(REPLY_SIZE, 0);
+    let mut fixed: [u8; REPLY_SIZE] = [0; 8];
+    let mut completed: u64 = 0;
+    for i in 0..total {
+        let site = Site { fiber_id: i % FIBERS, anchor: i +% 1 };
+        let family = match i % CAPABILITIES {
+            0 => Capability::Net,
+            1 => Capability::Storage,
+            2 => Capability::Clock,
+            3 => Capability::RdmaQp,
+            _ => Capability::Ffi,
+        };
+        let bytes = effect_io(site, family, 1, inout buffer, provide)?;
+        let outcome = effect_word(site, family, 1) {
+            i
+        };
+        let word = outcome?;
+        let payload = effect_bytes(site, family, 1, inout fixed[0..REPLY_SIZE]) {
+            fixed[0] = PAYLOAD_FILL;
+            REPLY_SIZE
+        };
+        if word == i && bytes == REPLY_SIZE && payload? == REPLY_SIZE && deliver(site, i) {
+            completed = completed +% 1;
+        }
+    }
+    Result::Ok(completed)
+}
+
+fn pulse_rounds(total: u64) -> u64 eff [Clock] {
+    let mut read: u64 = 0;
+    for i in 0..total {
+        if Clock::now() == total +% i {
+            read = read +% 1;
+        }
+    }
+    read
+}
+
+fn record_clock(total: u64) -> Result[u64, FlightError] eff [FlightLog] {
+    handle ClockSource state ticks = total in {
+        with_clock(1, || pulse_rounds(total))
+    } with {
+        return (answer, _) => answer,
+        sample(now, k) => k(ClockSample { ticks: now, anchor: now }, now +% 1),
+    }
+}
+
 // Warms a recorder, then records `rounds` more. Zero when every record was
 // taken and the ring overwrote as many as the run recorded beyond its size.
 pub fn record_steady(rounds: u64) -> u64 {
@@ -125,12 +291,53 @@ pub fn record_steady(rounds: u64) -> u64 {
         Result::Ok(r) => r,
         Result::Err(_) => return REFUSED,
     };
+    let mut incremental = match new_recorder(config) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return REFUSED,
+    };
+    let mut arena = match new_arena(ARENA_BYTES, SHARD_BYTES) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return REFUSED,
+    };
+    let mut scratch = new_epoch_buffer(IMAGE_BYTES);
+    let mut policy = new_policy();
+    add_pii_field(
+        inout policy,
+        FieldRule { effect_id: effect_id(Capability::Clock), op_tag: 1, offset: 1, len: 1 },
+    );
+    add_secret_region(inout policy, ImageRegion { offset: 0, len: 1 });
+    let mut shard = match new_shard(config, sink policy) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return REFUSED,
+    };
     let payload = filled(PAYLOAD_BYTES, PAYLOAD_FILL);
     let image = filled(IMAGE_BYTES, IMAGE_FILL);
+    let mut worker = Worker { response: filled(REPLY_SIZE, 0), delivered: 0 };
     let total = WARMUP +% rounds;
     let mut refused: u64 = 0;
     for i in 0..total {
         refused = refused +% round(inout recorder, i, i +% 1, in payload, in image);
+        if write_arena(inout arena, i % ARENA_BYTES, in payload.as_slice()[0..1]) != 0 {
+            return REFUSED;
+        }
+        if let Result::Err(_) = capture_incremental(
+            inout incremental,
+            inout arena,
+            i,
+            KEYFRAME_PERIOD,
+            inout scratch,
+        ) {
+            return REFUSED;
+        }
+        let recorded = Chrono::with_worker(inout shard, inout worker, protected_round);
+        if recorded != Result::Ok(REPLY_SIZE) {
+            return REFUSED;
+        }
+    }
+    let lexical = Chrono::with_flight_recorder[u64](inout shard, || lexical_rounds(total));
+    let samples = Chrono::with_flight_recorder[u64](inout shard, || record_clock(total));
+    if worker.delivered != total || lexical != Result::Ok(total) || samples != Result::Ok(total) {
+        return REFUSED;
     }
     let floor = total *% RECORDS_PER_ROUND -% MAX_RECORDS;
     if refused != 0 || recorder.evicted_records < floor {

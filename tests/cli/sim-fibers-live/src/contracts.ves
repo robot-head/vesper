@@ -1,0 +1,255 @@
+//! Check the public row at both boundaries used by a Pulse client. All
+//! comparisons start from the interface emitted from the same source.
+use @vesper-std/io::{Env, Fs, Process, Stdio};
+use @vesper-test/live::{
+    build_tool,
+    check_output,
+    contains,
+    failed,
+    put,
+    replaced,
+    run_words,
+    succeeded,
+};
+
+use self::ownership::write_client;
+
+const SEMVER: Str = "semver";
+const SOURCE: Str = "api.ves";
+const EMIT: Str = "emit api.ves --emit interface --package @pulse-test/check -o ";
+const OLD: Str = "before.vhir";
+const NEW: Str = "after.vhir";
+const COMPARE: Str = "semver before.vhir after.vhir --json";
+const EXTRACT: Str = "emit api.ves --emit lean";
+const EXTRACT_CLIENT: Str = "emit ownership --emit lean";
+const BASE: Str = "eff [Async] {\n    Async::yield_now();";
+const NETWORK: Str = "eff [Async, Net] {\n    Async::yield_now();\n    Net::write_all(value);";
+const CHECKPOINT: Str = "eff [Async, Cancel] {\n    Async::yield_now();\n    Cancel::check();";
+const MAJOR: Str = "\"classification\": \"major\"";
+const ROW: Str = "\"rule\": \"SV-EffRow\"";
+const API: Str = "@pulse-test/check::fn::publish";
+const WEAKENED: Str = "resumption guarantee weakened";
+const PORTABLE: Str = "linear + portable";
+const REORDERED: Str = "portable + linear";
+const PINNED: Str = "linear + pinned";
+const UNCHANGED: Str = "\"classification\": \"patch\"";
+const SIGNATURE: Str = "\"rule\": \"SV-Signature\"";
+const CONSTRAINT: Str = "\"rule\": \"SV-Fn\"";
+const SCOPE: Str = "@pulse-test/check::effect::Scope";
+const FORWARD: Str = "@pulse-test/check::fn::forward";
+const BOUND: Str = "pub fn forward[T: mod linear + portable](sink ticket: T) -> T { ticket }\n";
+// `BOUND` with the looser bound: requiring `portable` of a type that may be
+// `pinned` breaks callers.
+const LOOSE_BOUND: Str = "pub fn forward[T: mod linear + pinned](sink ticket: T) -> T { ticket }\n";
+const PULSE: Str = "/packages/vesper-std/pulse --emit interface --package @vesper-std/pulse -o pulse.vhir";
+const CERTIFY: Str = "semver pulse.vhir pulse.vhir --json";
+
+fn emit(in compiler: Str, in dir: Str, in source: Str, in path: Str) -> bool
+    eff [Env, Fs, Stdio, Process] {
+    if !put(in dir, in SOURCE, in source) {
+        return false;
+    }
+    let mut command = String::new();
+    command.push_str(in EMIT);
+    command.push_str(in path);
+    let Option::Some(output) = run_words(
+        in compiler,
+        in dir,
+        in command.as_str(),
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    check_output(succeeded(in output), in path, in output)
+}
+
+fn breaking(in compiler: Str, in dir: Str, in source: Str, in change: Str) -> bool
+    eff [Env, Fs, Stdio, Process] {
+    let changed = replaced(in source, in BASE, in change);
+    if !emit(in compiler, in dir, in changed.as_str(), in NEW) {
+        return false;
+    }
+    let Option::Some(result) = run_words(
+        in compiler,
+        in dir,
+        in COMPARE,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    let text = result.stdout_bytes.as_slice();
+    let ok = failed(in result)
+        && contains(in text, in MAJOR.as_bytes())
+        && contains(in text, in ROW.as_bytes())
+        && contains(in text, in API.as_bytes())
+        && contains(in text, in WEAKENED.as_bytes()) == (change == CHECKPOINT);
+    check_output(ok, in COMPARE, in result)
+}
+
+// A handler and its caller must agree on the qualified operation arrow.
+// Generic bounds have the same requirement. Permuting the axes is harmless.
+fn check_modes(
+    in compiler: Str,
+    in dir: Str,
+    in source: Str,
+    in item: Str,
+    in modes: Str,
+    in rule: Str,
+) -> bool eff [Env, Fs, Stdio, Process] {
+    let candidate = replaced(in source, in PORTABLE, in modes);
+    if !emit(in compiler, in dir, in candidate.as_str(), in NEW) {
+        return false;
+    }
+    let Option::Some(result) = run_words(
+        in compiler,
+        in dir,
+        in COMPARE,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    let text = result.stdout_bytes.as_slice();
+    let ok = if modes == REORDERED {
+        succeeded(in result) && contains(in text, in UNCHANGED.as_bytes())
+    } else {
+        failed(in result)
+            && contains(in text, in MAJOR.as_bytes())
+            && contains(in text, in rule.as_bytes())
+            && contains(in text, in item.as_bytes())
+    };
+    check_output(ok, in modes, in result)
+}
+
+fn extracts(in compiler: Str, in dir: Str) -> bool eff [Env, Stdio, Process] {
+    let Option::Some(output) = run_words(
+        in compiler,
+        in dir,
+        in EXTRACT,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    let text = output.stdout_bytes.as_slice();
+    let ok = succeeded(in output)
+        && contains(in text, in "HandlerCPS".as_bytes())
+        && contains(in text, in "def «commit»".as_bytes())
+        && contains(in text, in "«Effect_Scope».«spawn_scoped»".as_bytes())
+        && contains(in text, in "«Effect_Async».«yield_now»".as_bytes())
+        && contains(in text, in "«Effect_Clock».«now_ns»".as_bytes())
+        && contains(in text, in "«Effect_Storage».«flush_wal»".as_bytes())
+        && contains(in text, in "«Effect_Net».«write_all»".as_bytes())
+        && contains(in text, in "«Effect_Cancel».«check»".as_bytes());
+    check_output(ok, in EXTRACT, in output)
+}
+
+// Resolve all six effects through the package graph. Private client
+// code and the dependency method that consumes the handle must survive.
+fn imported(in compiler: Str, in repo: Str, in dir: Str, install: bool) -> bool
+    eff [Env, Fs, Stdio, Process] {
+    let fixture = if install {
+        include_str("data/pulse_handler.ves.in")
+    } else {
+        include_str("data/pulse_client.ves.in")
+    };
+    if !write_client(in repo, in dir, in fixture) {
+        return false;
+    }
+    let Option::Some(output) = run_words(
+        in compiler,
+        in dir,
+        in EXTRACT_CLIENT,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    let text = output.stdout_bytes.as_slice();
+    let matches = if install {
+        // The inferred u64 child takes the forwarded dictionary,
+        // while the explicit bool child takes the local one.
+        contains(in text, in "def «installed»".as_bytes())
+            && contains(in text, in "def «children»".as_bytes())
+            && contains(in text, in "def «local_value»".as_bytes())
+            && contains(in text, in "def «vesper_2std__pulse__Nursery::spawn_local»".as_bytes())
+            && contains(in text, in "def «vesper_2std__pulse__Pulse::with_scope»".as_bytes())
+            && contains(in text, in "«spawn_scoped» :=".as_bytes())
+            && contains(in text, in "«spawn_scoped» («self» := «$cap0»)".as_bytes())
+            && contains(in text, in "«spawn_scoped» («self» := «$child0»)".as_bytes())
+            && contains(in text, in "«check» :=".as_bytes())
+    } else {
+        contains(in text, in "def «commit»".as_bytes())
+            && contains(in text, in "def «launch»".as_bytes())
+            && contains(in text, in "def «vesper_2std__pulse__JoinHandle::join»".as_bytes())
+            && contains(in text, in "«Effect_vesper_2std__pulse__Scope».«spawn_scoped»".as_bytes())
+            && contains(
+                in text,
+                in "«Effect_vesper_2std__core__pulse__Async».«yield_now»".as_bytes(),
+            )
+            && contains(in text, in "«Effect_vesper_2std__pulse__Clock».«now_ns»".as_bytes())
+            && contains(
+                in text,
+                in "«Effect_vesper_2std__pulse__storage__Storage».«flush_wal»".as_bytes(),
+            )
+            && contains(in text, in "«Effect_vesper_2std__pulse__Net».«write_all»".as_bytes())
+            && contains(in text, in "«Effect_vesper_2std__core__pulse__Cancel».«check»".as_bytes())
+            && !contains(in text, in "AtomicBox::raw_cell_of".as_bytes())
+    };
+    check_output(succeeded(in output) && matches, in EXTRACT_CLIENT, in output)
+}
+
+// Keep the real package and the minimal client under the same checker.
+// A missing mode bound or an unresolved nominal type makes even an
+// unchanged interface impossible to certify.
+fn standard_library(in compiler: Str, in repo: Str, in dir: Str) -> bool eff [Env, Stdio, Process] {
+    let mut source = String::new();
+    source.push_str(in "emit ");
+    source.push_str(in repo);
+    source.push_str(in PULSE);
+    let Option::Some(output) = run_words(
+        in compiler,
+        in dir,
+        in source.as_str(),
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    if !check_output(succeeded(in output), in PULSE, in output) {
+        return false;
+    }
+    let Option::Some(result) = run_words(
+        in compiler,
+        in dir,
+        in CERTIFY,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    let ok = succeeded(in result)
+        && contains(in result.stdout_bytes.as_slice(), in UNCHANGED.as_bytes());
+    check_output(ok, in CERTIFY, in result)
+}
+
+pub fn contract_checks(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Env, Fs, Stdio, Process] {
+    let api = include_str("data/pulse_interface.ves.in");
+    emit(in compiler, in dir, in api, in OLD)
+        && extracts(in compiler, in dir)
+        && build_tool(in compiler, in repo, in dir, in SEMVER)
+        && standard_library(in compiler, in repo, in dir)
+        && imported(in compiler, in repo, in dir, false)
+        && imported(in compiler, in repo, in dir, true)
+        && breaking(in compiler, in dir, in api, in NETWORK)
+        && breaking(in compiler, in dir, in api, in CHECKPOINT)
+        && check_modes(in compiler, in dir, in api, in SCOPE, in REORDERED, in SIGNATURE)
+        && check_modes(in compiler, in dir, in api, in SCOPE, in PINNED, in SIGNATURE)
+        && emit(in compiler, in dir, in BOUND, in OLD)
+        && check_modes(in compiler, in dir, in BOUND, in FORWARD, in REORDERED, in CONSTRAINT)
+        && emit(in compiler, in dir, in LOOSE_BOUND, in OLD)
+        && check_modes(in compiler, in dir, in BOUND, in FORWARD, in PORTABLE, in CONSTRAINT)
+}

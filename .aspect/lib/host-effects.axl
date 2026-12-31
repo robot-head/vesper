@@ -1,0 +1,218 @@
+"""Build and certify the import set of a compiled core WebAssembly entry."""
+
+load("./process.axl", "capture", "check", "wasmtime_memory_args")
+load("./wasm-probe.axl", "DEPS", "manifest", "parse_probe")
+
+# Pin the unfolded printer, including its numbering and indentation. Keep the
+# tables private. Without reference types a valid module can populate them
+# only with functions in element segments. A host can reenter through exports.
+_PRINTER = ["wasm-tools", "1.264.0"]
+_FEATURES = "wasm2,-reference-types,tail-call"
+_MASK_BITS = 64
+_DIRECT = ["call", "return_call"]
+_INDIRECT = ["call_indirect", "return_call_indirect"]
+_NO_CALLS = ["(type", "(table", "(global", "(memory", "(data"]
+_NAME = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_@./:#%+"
+_PROBE = "tests/wasm-probes/chapter_one_host_effects/arguments.probe"
+_ARGUMENTS = ["wasi:cli/environment@0.2.0", "get-arguments"]
+
+def _require(ok, message):
+    if not ok:
+        fail(message)
+
+def _natural(text):
+    _require(text and all([c in "0123456789" for c in text.elems()]), "Expected a function index: " + text)
+    return int(text)
+
+def _number(label, next_index):
+    _require(label == "(;%d;)" % next_index, "Unexpected function numbering: " + label)
+
+def _quoted(word):
+    _require(len(word) >= 2 and word.startswith('"') and word.endswith('"') and
+             all([c in _NAME for c in word[1:-1].elems()]), "Unsupported binding name: " + word)
+    return word[1:-1]
+
+def _bindings(text):
+    """Read only the pinned, stripped printer output, never hand-written WAT."""
+    lines = text.splitlines()
+    _require(lines and lines[0] == "(module" and lines[-1] == ")", "Expected a single core module")
+    imports, exports, elements, bodies = [], {}, [], []
+    body = None
+    for line in lines[1:-1]:
+        if line == "  )":
+            body = None
+            continue
+        if line.startswith("  ("):
+            body = None
+            tag = line[2:].partition(" ")[0]
+            if tag in _NO_CALLS:
+                continue
+            fields = line.split()
+            if tag == "(import":
+                _require(not bodies and fields[3] == "(func", "Only function imports are supported")
+                _number(fields[4], len(imports))
+                imports.append([_quoted(fields[1]), _quoted(fields[2])])
+            elif tag == "(export":
+                kind = fields[2]
+                _require(kind in ["(func", "(memory", "(global"], "Unsupported export: " + line)
+                if kind == "(func":
+                    exports[_quoted(fields[1])] = _natural(fields[3].rstrip(")"))
+            elif tag == "(elem":
+                _, marker, indices = line.rstrip(")").partition(" func")
+                _require(marker, "Expected an element segment of function indices")
+                elements.extend([_natural(x) for x in indices.split()])
+            elif tag == "(func":
+                _number(fields[1], len(imports) + len(bodies))
+                body = {"calls": [], "indirect": False}
+                bodies.append(body)
+            else:
+                fail("Unsupported core section: " + tag)
+            continue
+        _require(line.startswith("    ") and body != None, "Unexpected core syntax: " + line)
+        fields = line.split()
+        opcode = fields[0]
+        if opcode in _DIRECT:
+            _require(len(fields) == 2, "Malformed call: " + line)
+            body["calls"].append(_natural(fields[1]))
+        elif opcode in _INDIRECT:
+            body["indirect"] = True
+        elif "call" in opcode or opcode in ["ref.func", "table.set", "table.grow", "table.fill"]:
+            fail("Unrecognized transfer: " + line)
+    _require(len(imports) <= _MASK_BITS, "More function imports than permission bits")
+    return struct(imports = imports, exports = exports, elements = elements, bodies = bodies)
+
+def _reachable(p, entry):
+    # A route to each vertex also lets the kernel reject extra vertices.
+    todo = [entry]
+    routes = {entry: []}
+    count = len(p.imports) + len(p.bodies)
+    for index in range(count):
+        if index >= len(todo):
+            break
+        v = todo[index]
+        if v < len(p.imports):
+            targets = p.exports.values()
+        else:
+            body = p.bodies[v - len(p.imports)]
+            targets = body["calls"] + (p.elements if body["indirect"] else [])
+        for w in targets:
+            _require(w < count, "Unresolved function index %d" % w)
+            if w not in routes:
+                routes[w] = routes[v] + [w]
+                todo.append(w)
+    return routes
+
+def _certificate(p, export):
+    _require(export in p.exports, "Missing function export: " + export)
+    entry = p.exports[export]
+    routes = _reachable(p, entry)
+    bindings, needed = [], []
+    grant = 0
+    for index, name in enumerate(p.imports):
+        bit = 1 << index
+        bindings.append(".host " + str(bit))
+        if index in routes:
+            needed.append({"index": index, "import": name, "path": [entry] + routes[index]})
+            grant += bit
+    for body in p.bodies:
+        bindings.append(".body %s %s" % (body["calls"], "true" if body["indirect"] else "false"))
+
+    # Only numbers, lists of numbers and Boolean literals cross from the
+    # decoded module into Lean. Names stay in the report.
+    witnesses = ["(%d, %s)" % (v, path) for v, path in routes.items()]
+    source = """import CompiledHostEffects
+open CapabilityEffects CompiledHostEffects
+namespace HostEvidence
+
+def program : Program := ⟨[%s], %s, %s⟩
+def entry : Nat := %d
+def grant : UInt64 := %d
+def certificate : Certificate := [%s]
+
+theorem complete : valid program entry certificate = true := by decide
+
+theorem charged : required program certificate = grant := by decide
+
+theorem minimum (cap : UInt64) :
+    withinHostCeiling (propagate (program.graph cap) program.ids.length entry) cap ↔
+      grant &&& cap = grant := by
+  rw [least complete, charged]
+
+theorem every_call {v : Nat} (calls : Visits program entry v) :
+    withinHostCeiling (program.graph grant v).directMask grant :=
+  covers_transfers complete (by decide) calls
+
+end HostEvidence
+""" % (", ".join(bindings), p.elements, p.exports.values(), entry, grant, ", ".join(witnesses))
+    return struct(source = source, report = {
+        "entry": entry, "export": export, "import_order": p.imports, "required_mask": grant,
+        "required": needed, "reachable": sorted(routes.keys()), "bindings": len(bindings),
+    })
+
+def build_host_probe(ctx, root, work, runtime, compiler, artifact):
+    # Use the same source and dependency manifest as the execution probe.
+    text = ctx.std.fs.read_to_string(root + "/" + _PROBE)
+    ctx.std.fs.create_dir_all(work + "/wrap/src")
+    ctx.std.fs.write(work + "/wrap/Loom.toml", manifest("chapter-one-host", parse_probe(text)[DEPS]))
+    ctx.std.fs.write(work + "/wrap/src/lib.ves", text)
+    check(ctx, runtime, ["run"] + wasmtime_memory_args(ctx) + [
+        "--dir", root + "::/repo", "--dir", work + "::/out", "--env", "VESPER_STAGE2_CORE=1",
+        "--argv0", "stage2", compiler, "/out/wrap", "/out/" + artifact, "main",
+    ], work)
+    if not ctx.std.fs.exists(work + "/" + artifact):
+        fail(ctx.std.fs.try_read_to_string(work + "/" + artifact + ".err.txt") or "Missing callback module")
+
+def host_certificate(ctx, work, tools, artifact, export, probe):
+    version = capture(ctx, tools, ["--version"], work).split()
+    _require(version[:2] == _PRINTER, "Expected " + " ".join(_PRINTER))
+    check(ctx, tools, ["validate", "--features=" + _FEATURES, artifact], work)
+    path = "stripped.wasm"
+    check(ctx, tools, ["strip", "--all", artifact, "-o", path], work)
+    p = _bindings(capture(ctx, tools, ["print", path], work))
+    result = _certificate(p, export)
+    if probe:
+        needed = result.report["required"]
+        _require(len(needed) == 1 and needed[0]["import"] == _ARGUMENTS and len(p.imports) > len(needed),
+                 "Expected only get-arguments to be reachable")
+        path = needed[0]["path"]
+        dispatch = False
+        for v, w in zip(path, path[1:]):
+            if v >= len(p.imports):
+                body = p.bodies[v - len(p.imports)]
+                if body["indirect"] and w in p.elements and w not in body["calls"]:
+                    dispatch = True
+        _require(dispatch, "Expected a call through the function table")
+    return result
+
+def test_host_bindings():
+    sample = """(module
+  (import "test" "first" (func (;0;) (type 0)))
+  (import "test" "other" (func (;1;) (type 0)))
+  (export "main" (func 2))
+  (export "again" (func 4))
+  (elem (;0;) (table 0) (i32.const 0) func 3)
+  (func (;2;) (type 0)
+    return_call_indirect (type 0)
+  )
+  (func (;3;) (type 0)
+    return_call 0
+  )
+  (func (;4;) (type 0)
+    call 2
+  )
+)"""
+    expected = {2: [], 3: [3], 0: [3, 0], 4: [3, 0, 4]}
+    for indirect in _INDIRECT:
+        graph = _bindings(sample.replace("return_call_indirect", indirect))
+        _require(_reachable(graph, 2) == expected, "Lost call, tail call or reentry")
+        _require(_certificate(graph, "main").report["required_mask"] == 1, "Charged an unreachable import")
+    for before, after in [
+        ("(func 4)", "(table 0)"),
+        ("(elem", "(start"),
+        ("(;2;)", "(;8;)"),
+        ("return_call 0", "call_ref 0"),
+        ("call 2", "table.set 0"),
+        ("(func (;0;)", "(memory (;0;)"),
+    ]:
+        error, _ = catch(_bindings, sample.replace(before, after))
+        _require(error != None, "Accepted unsupported binding: " + after)

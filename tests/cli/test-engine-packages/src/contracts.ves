@@ -1,0 +1,988 @@
+// Drive the installed compiler through the same public commands used by
+// Anvil. Each fixture lives in one private scratch tree.
+use @vesper-std/io::{
+    Fs,
+    IoError,
+    Process,
+    Stdio,
+    create_dir_all,
+    exists,
+    read,
+    write,
+    write_stderr,
+};
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+use super::contains;
+
+const LIMITS: Limits = Limits { timeout_ms: 60000, capture_bytes_per_stream: 65536 };
+const MANIFEST: Str = "[package]\nname = '@fixture/scope'\nversion = '0.1.0'\nedition = '2026'\ncapability_ceiling = []\n[dev-dependencies]\n'@fixture/tools' = {version='^0.1',path='../tools'}\n[test-sandbox]\ntest_capability_ceiling = ['Fail', 'Alloc', 'Clock', 'Ffi[StdFs]']\n";
+const DEV_MANIFEST: Str = "[package]\nname = '@fixture/tools'\nversion = '0.1.0'\nedition = '2026'\n";
+// No `capability_ceiling`: test settings leave production effects unrestricted.
+const UNCAPPED: Str = "[package]\nname='@fixture/scope'\nversion='0.1.0'\nedition='2026'\n[dev-dependencies]\n'@fixture/tools' = {version='^0.1',path='../tools'}\n";
+const UNCAPPED_TEST: Str = "use self::other::word_length;\npub fn checked(x: u64) -> u64 eff [Fail[u64]] {\n    if x == 0 {\n        Fail::raise(1u64)\n    }\n    x\n}\ntest { fn test_word() -> bool { word_length() == 4 } }\n";
+// Data outside `src/`, which a staged copy of the package still needs.
+const INCLUDING_MODULE: Str = "const WORD: Str = include_str(\"data/word.txt\");\npub fn word_length() -> u64 { WORD.len() }\n";
+const PURE: Str = "[package]\nname='@fixture/scope'\nversion='0.1.0'\nedition='2026'\ncapability_ceiling=[]\n";
+const ISOLATED_SOURCE: Str = "linear struct Ticket { x: u64 }\ntest { @test(expect_error = E0302) fn unconsumed() { let t = Ticket { x: 3 }; }\n    @test(expect_error = E0101)\n    fn unresolved() { let f = |x: Missing| (); }\n    fn test_helper() -> bool { true }\n}\n";
+const SHARED_MODULE: Str = "fn test_before() -> bool { true }\nfn increment(n: u64) -> bool {\n    handle Fail[ArithOverflow] in { n + 1 == 0 } with {\n        return v => v,\n        raise(_, _) => true,\n    }\n}\nfn test_handled() -> bool { increment(18446744073709551615) }\nfn test_after() -> bool { !increment(3) }\nfn test_last() -> bool { true }\n";
+const STANDALONE_FILE: Str = "standalone.ves";
+const SELECTED_FILE: Str = "src/lib.ves";
+const DEPENDENCY_PATH: Str = "../tools/src/lib.ves";
+const PRODUCTION_FILE: Str = "/src/lib.ves";
+
+copy enum Mode {
+    Unit,
+    Strict,
+    Ledger,
+    Engines,
+    Selected,
+    Standalone,
+    StandaloneEngines,
+    BrokenScratch,
+    StandaloneMutation,
+    Mutation,
+    Dependency,
+    Cache,
+    LowFuel,
+    Json,
+}
+
+fn join(in parent: Str, in suffix: Str) -> String {
+    let mut value = String::new();
+    value.push_str(in parent);
+    value.push_str(in suffix);
+    value
+}
+
+fn ledger_answer(in output: Slice[u8]) -> bool {
+    for expected in [
+        "test_secret (unconsumed linear resources: [{\"kind\":\"SecretSlot\"",
+        "test_ring (unconsumed linear resources: [{\"kind\":\"IoUring\"",
+        "test_session (unconsumed linear resources: [{\"kind\":\"Session\"",
+        "test_dir (unconsumed linear resources: [{\"kind\":\"ScratchDir\"",
+        "test_child (unconsumed linear resources: [{\"kind\":\"BlackBoxProc\"",
+        "test_lease (unconsumed linear resources: [{\"kind\":\"ContainerLease\"",
+    ] {
+        if !contains(in output, in expected.as_bytes()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn observe(
+    in compiler: Str,
+    in root: Str,
+    mode: Mode,
+    pass: bool,
+    in first: Str,
+    in second: Str,
+) -> bool eff [Process, Stdio, Fail[IoError]] {
+    let mut command = match prepare(in compiler, in root, LIMITS) {
+        Result::Ok(command) => command,
+        Result::Err(_) => return false,
+    };
+    let named = add_arg(inout command, in "test") == Result::Ok(());
+    let target = match mode {
+        Mode::Selected => add_arg(inout command, in SELECTED_FILE),
+        Mode::Standalone
+        | Mode::StandaloneEngines
+        | Mode::StandaloneMutation
+        | Mode::BrokenScratch => add_arg(inout command, in STANDALONE_FILE),
+        _ => add_arg(inout command, in root),
+    };
+    let mut valid = named
+        && target == Result::Ok(())
+        && set_env(inout command, in "HOME", in root) == Result::Ok(())
+        && set_env(inout command, in "USERPROFILE", in root) == Result::Ok(())
+        && (mode == Mode::Cache
+            || mode == Mode::LowFuel
+            || mode == Mode::Strict
+            || add_arg(inout command, in "--no-cache") == Result::Ok(()));
+    match mode {
+        Mode::Unit | Mode::Ledger | Mode::Standalone => {},
+        Mode::BrokenScratch => {
+            let file = join(in join(in root, in "/").as_str(), in STANDALONE_FILE);
+            valid = valid
+                && set_env(inout command, in "TMPDIR", in file.as_str()) == Result::Ok(())
+                && add_arg(inout command, in "--fail-not-run") == Result::Ok(());
+        },
+        Mode::Strict => {
+            valid = valid
+                && add_arg(inout command, in "--require-all-capabilities") == Result::Ok(());
+        },
+        Mode::Engines | Mode::StandaloneEngines => {
+            valid = valid
+                && add_arg(inout command, in "--engines") == Result::Ok(())
+                && add_arg(inout command, in "all") == Result::Ok(());
+        },
+        Mode::Mutation | Mode::Dependency | Mode::StandaloneMutation => {
+            for flag in ["--mutate", "--max-mutants", "1"] {
+                valid = valid && add_arg(inout command, in flag) == Result::Ok(());
+            }
+            if mode == Mode::Dependency {
+                valid = valid
+                    && add_arg(inout command, in "--mutate-dependency") == Result::Ok(())
+                    && add_arg(inout command, in DEPENDENCY_PATH) == Result::Ok(());
+            }
+        },
+        Mode::Cache | Mode::Json | Mode::LowFuel | Mode::Selected => {
+            valid = valid && add_arg(inout command, in "--json") == Result::Ok(());
+            if mode == Mode::LowFuel {
+                valid = valid
+                    && add_arg(inout command, in "--fuel") == Result::Ok(())
+                    && add_arg(inout command, in "1") == Result::Ok(());
+            }
+        },
+    }
+    if !valid {
+        discard(sink command);
+        return false;
+    }
+    let captured = match run(sink command) {
+        Result::Ok(captured) => captured,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = captured.completion {
+        if status.exited
+            && (status.code == 0) == pass
+            && !captured.truncated
+            && (mode != Mode::Ledger || ledger_answer(in captured.stdout_bytes.as_slice()))
+            && contains(in captured.stdout_bytes.as_slice(), in first.as_bytes())
+            && contains(in captured.stdout_bytes.as_slice(), in second.as_bytes())
+        {
+            return true;
+        }
+    }
+    write_stderr(in "Missing test result: ".as_bytes());
+    write_stderr(in first.as_bytes());
+    write_stderr(in "\n".as_bytes());
+    write_stderr(in captured.stdout_bytes.as_slice());
+    write_stderr(in captured.stderr_bytes.as_slice());
+    false
+}
+
+const CATALOG: Str = "{\"schema_version\":1,\"packages\":[]}\n";
+const PUBLIC_SOURCE: Str = "fn value() -> u64 { 1 }\npub fn exported() -> u64 { value() }\n";
+const PRIVATE_TEST: Str = "test { use @fixture/tools::one; fn test_expected() -> bool { value() == one() } }\n";
+const INTERFACE: Str = "/library.mif";
+const LOCK: Str = "/Loom.lock";
+
+fn publish(in compiler: Str, in root: Str, interface: bool) -> bool eff [Process] {
+    let mut command = match prepare(in compiler, in root, LIMITS) {
+        Result::Ok(command) => command,
+        Result::Err(_) => return false,
+    };
+    let mut valid = true;
+    if interface {
+        for arg in ["emit", ".", "--emit", "interface"] {
+            valid = valid && add_arg(inout command, in arg) == Result::Ok(());
+        }
+    } else {
+        for arg in ["resolve", "Loom.toml", "--catalog", "catalog.json"] {
+            valid = valid && add_arg(inout command, in arg) == Result::Ok(());
+        }
+    }
+    let file = if interface { INTERFACE } else { LOCK };
+    let destination = join(in root, in file);
+    if !valid
+        || add_arg(inout command, in "-o") != Result::Ok(())
+        || add_arg(inout command, in destination.as_str()) != Result::Ok(())
+    {
+        discard(sink command);
+        return false;
+    }
+    match run(sink command) {
+        Result::Ok(output) => match output.completion {
+            Completion::Exited(status) => status.exited && status.code == 0 && !output.truncated,
+            _ => false,
+        },
+        Result::Err(_) => false,
+    }
+}
+
+// A test-only dependency must leave both publication products unchanged,
+// even after a fresh resolution with the development tables present.
+fn publication_unchanged(in compiler: Str, in parent: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let root = join(in parent, in "/published");
+    let app = root.as_str();
+    let manifest = join(in app, in "/Loom.toml");
+    let source = join(in app, in PRODUCTION_FILE);
+    let mif = join(in app, in INTERFACE);
+    let lock = join(in app, in LOCK);
+    create_dir_all(in join(in app, in "/src").as_str());
+    write(in join(in app, in "/catalog.json").as_str(), in CATALOG.as_bytes());
+    write(in manifest.as_str(), in PURE.as_bytes());
+    write(in source.as_str(), in PUBLIC_SOURCE.as_bytes());
+    if !publish(in compiler, in app, true) || !publish(in compiler, in app, false) {
+        return false;
+    }
+    let original_mif = read(in mif.as_str());
+    let original_lock = read(in lock.as_str());
+    write(in manifest.as_str(), in MANIFEST.as_bytes());
+    write(in source.as_str(), in join(in PUBLIC_SOURCE, in PRIVATE_TEST).as_bytes());
+    observe(in compiler, in app, Mode::Unit, true, in "PASS test_expected", in "1 passed")
+        && read(in lock.as_str()).as_slice().eq(in original_lock.as_slice())
+        && publish(in compiler, in app, true)
+        && publish(in compiler, in app, false)
+        && !original_mif.is_empty()
+        && !original_lock.is_empty()
+        && read(in mif.as_str()).as_slice().eq(in original_mif.as_slice())
+        && read(in lock.as_str()).as_slice().eq(in original_lock.as_slice())
+}
+
+const CONSUMER_MANIFEST: Str = "[package]\nname = '@fixture/consumer'\nversion = '0.1.0'\nedition = '2026'\ncapability_ceiling = []\n[dependencies]\n'@fixture/scope' = {version='^0.1',path='../published'}\n";
+const PUBLIC_USE: Str = "use @fixture/scope::exported;\ntest { fn test_public() -> bool { exported() == 1 } }\n";
+const PRIVATE_USE: Str = "use @fixture/scope::value;\ntest { fn test_private() -> bool { value() == 1 } }\n";
+const TRANSITIVE_USE: Str = "use @fixture/tools::one;\ntest { fn test_private() -> bool { one() == 1 } }\n";
+
+// The consuming package gets the published function, but neither its
+// private helper nor its own test-only dependency.
+fn consumer_boundary(in compiler: Str, in parent: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let root = join(in parent, in "/consumer");
+    let app = root.as_str();
+    let source = join(in app, in PRODUCTION_FILE);
+    create_dir_all(in join(in app, in "/src").as_str());
+    write(in join(in app, in "/Loom.toml").as_str(), in CONSUMER_MANIFEST.as_bytes());
+    write(in source.as_str(), in PUBLIC_USE.as_bytes());
+    if !observe(in compiler, in app, Mode::Unit, true, in "PASS test_public", in "1 passed") {
+        return false;
+    }
+    write(in source.as_str(), in PRIVATE_USE.as_bytes());
+    if !observe(in compiler, in app, Mode::Json, false, in "E0112", in "'value' is private") {
+        return false;
+    }
+    write(in source.as_str(), in TRANSITIVE_USE.as_bytes());
+    observe(in compiler, in app, Mode::Json, false, in "E0111", in "@fixture/tools")
+}
+
+const FAILING_UNIT: Str = "pub fn exported() -> u64 { 1 }\ntest { fn test_unit_gate() -> bool { false } }\n";
+const PASSING_CONSUMER: Str = "use @fixture/scope::exported;\n@test\nfn consumer() -> bool { exported() == 1 }\n";
+
+// --require-all-capabilities tightens the integration policy. It must
+// never turn a failed unit into a passing run of just the consumer.
+fn strict_units(in compiler: Str, in parent: Str) -> bool eff [Process, Fs, Stdio, Fail[IoError]] {
+    let root = join(in parent, in "/strict");
+    let app = root.as_str();
+    create_dir_all(in join(in app, in "/src").as_str());
+    create_dir_all(in join(in app, in "/tests").as_str());
+    write(in join(in app, in "/Loom.toml").as_str(), in PURE.as_bytes());
+    write(in join(in app, in PRODUCTION_FILE).as_str(), in FAILING_UNIT.as_bytes());
+    write(in join(in app, in "/tests/api.ves").as_str(), in PASSING_CONSUMER.as_bytes());
+    observe(in compiler, in app, Mode::Strict, false, in "FAIL test_unit_gate", in "1 failed")
+}
+
+const MISSING_DEPENDENCY: Str = "[package]\nname = '@fixture/scope'\nversion = '0.1.0'\nedition = '2026'\nlicense = 'MIT OR Apache-2.0'\ncapability_ceiling = []\n[dependencies]\n\"@fixture/absent\" = {version=\"^0.1\", path=\"../nonexistent\"}\n";
+const DEVELOPER_TEST: Str = "fn secret(x: u64) -> bool { x == 1 }\ntest {\n    use @fixture/tools::one as __vesper_test_case_0;\n    @case(private_value(__vesper_test_case_0()))\n    fn test_private(value: u64) -> bool { secret(value) }\n}\n";
+const DENIED_IMPLEMENTATION: Str = "struct StdEnv { id: u64 }\nstruct StdFs { id: u64 }\neffect Ffi[T] { fn read() -> u64; }\nstruct File { id: u64 }\ntrait Load { fn load(in self) -> bool eff [Ffi[StdFs]]; }\nimpl Load for File { fn load(in self) -> bool eff [Ffi[StdFs]] { self.id > 0 } }\ntest { fn test_smoke() -> bool { true } }\n";
+const DENIED_TEST_METHOD: Str = "struct StdEnv { id: u64 }\nstruct StdFs { id: u64 }\neffect Ffi[T] { fn read() -> u64; }\ntest {\nstruct File { id: u64 }\nimpl File { fn read_file(in self) -> bool eff [Ffi[StdEnv]] { self.id > 0 } }\nfn test_smoke() -> bool { true }\n}\n";
+const ALLOWED_TEST_METHOD: Str = "struct StdEnv { id: u64 }\nstruct StdFs { id: u64 }\neffect Ffi[T] { fn read() -> u64; }\ntest {\nstruct File { id: u64 }\nimpl File { fn read_file(in self) -> bool eff [Ffi[StdFs]] { self.id > 0 } }\nfn test_smoke() -> bool { true }\n}\n";
+const DENIED_TEST: Str = "struct StdEnv { id: u64 }\neffect Ffi[T] { fn read() -> u64; }\ntest { fn test_env() -> bool eff [Ffi[StdEnv]] { true } }\n";
+const DENIED_PRODUCTION: Str = "struct StdFs { id: u64 }\neffect Ffi[T] { fn read() -> u64; }\npub fn read_file() -> bool eff [Ffi[StdFs]] { true }\ntest { fn test_ok() -> bool { true } }\n";
+const HYGIENIC_ENTRIES: Str = "copy struct Invocation { main: u64 }\nfn vesper_program_main() -> u64 { 21 }\nfn vesper_test_entry() -> bool {\n    let record = Invocation { main: 21 };\n    record.main +% vesper_program_main() == 42\n}\ntest {\n    @test\n    fn main() -> bool { vesper_test_entry() }\n    fn test_sibling() -> bool {\n        let main: u64 = 21;\n        vesper_program_main() == main\n    }\n}\n";
+const SELECTED: Str = "test { use self::other::ready; fn test_public() -> bool { ready() } }\n";
+const FORBIDDEN_HELPER: Str = "struct StdFs { id: u64 }\neffect Ffi[T] { fn read() -> u64; }\npub fn read_file() -> bool eff [Ffi[StdFs]] { true }\npub fn ready() -> bool { true }\n";
+
+fn library_and_test_effects(in compiler: Str, in app: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = true;
+    let file = join(in app, in PRODUCTION_FILE);
+    let manifest = join(in app, in "/Loom.toml");
+    let other = join(in app, in "/src/other.ves");
+    // A broken staging path must report the loader's diagnostic to CI.
+    write(in manifest.as_str(), in MISSING_DEPENDENCY.as_bytes());
+    write(in file.as_str(), in SHARED_MODULE.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "E0115",
+        in "dependency @fixture/absent",
+    ) {
+        passed = false;
+    }
+    write(in manifest.as_str(), in MANIFEST.as_bytes());
+    write(in file.as_str(), in DEVELOPER_TEST.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Engines,
+        true,
+        in "PASS test_private",
+        in "on every engine",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in HYGIENIC_ENTRIES.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Engines,
+        true,
+        in "PASS main (ok on every engine)",
+        in "PASS test_sibling (ok on every engine)",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in ISOLATED_SOURCE.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Engines,
+        true,
+        in "PASS test_helper (ok on every engine)",
+        in "tests: 3 passed, 0 failed",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in DENIED_TEST.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "E0115: test_env requests Ffi[StdEnv]",
+        in "test_capability_ceiling",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in DENIED_PRODUCTION.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "E0700",
+        in "`Ffi[StdFs]`, which the package's `capability_ceiling` does not list",
+    ) {
+        passed = false;
+    }
+    // Methods have their own function bodies in the AST. Test access to
+    // StdFs applies to the block alone, even for a trait implementation.
+    write(in file.as_str(), in DENIED_IMPLEMENTATION.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "E0700",
+        in "`Ffi[StdFs]`, which the package's `capability_ceiling` does not list",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in DENIED_TEST_METHOD.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "E0115: read_file requests Ffi[StdEnv]",
+        in "test_capability_ceiling",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in ALLOWED_TEST_METHOD.as_bytes());
+    if !observe(in compiler, in app, Mode::Unit, true, in "PASS test_smoke", in "1 passed") {
+        passed = false;
+    }
+    write(in file.as_str(), in SELECTED.as_bytes());
+    write(in other.as_str(), in FORBIDDEN_HELPER.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Selected,
+        false,
+        in "E0700",
+        in "`Ffi[StdFs]`, which the package's `capability_ceiling` does not list",
+    ) {
+        passed = false;
+    }
+    write(in manifest.as_str(), in UNCAPPED.as_bytes());
+    write(in file.as_str(), in UNCAPPED_TEST.as_bytes());
+    create_dir_all(in join(in app, in "/data").as_str());
+    write(in join(in app, in "/data/word.txt").as_str(), in "word".as_bytes());
+    write(in other.as_str(), in INCLUDING_MODULE.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Engines,
+        true,
+        in "PASS test_word (ok on every engine)",
+        in "1 passed",
+    ) {
+        passed = false;
+    }
+    write(in manifest.as_str(), in MANIFEST.as_bytes());
+    write(in other.as_str(), in "".as_bytes());
+    passed
+}
+
+const PRODUCTION_GROWTH: Str = "pub fn data() -> ChunkSeq[u8] { let mut b = ChunkSeq::new[u8](); b.push(3); b }\ntest { fn test_heap() -> bool { data().len() == 1 } }\n";
+const TEST_GROWTH: Str = "test { fn test_heap() -> bool { let mut b = ChunkSeq::new[u8](); b.push(3); b.len() == 1 } }\n";
+const CAPPED: Str = "[package]\nname='@fixture/scope'\nversion='0.1.0'\nedition='2026'\ncapability_ceiling=['Alloc']\n[test-sandbox]\ntest_capability_ceiling=[]\n";
+const DETERMINISTIC: Str = "test {\n    fn test_unit() -> bool { true }\n    @test(sim_schedules = 2, seed = 98)\n    fn simulated() -> bool { true }\n}\n";
+const CHANGED_SEED: Str = "test {\n    fn test_unit() -> bool { true }\n    @test(sim_schedules = 2, seed = 99)\n    fn simulated() -> bool { true }\n}\n";
+const UNIT_HIT: Str = "\"anvil_mode\":\"Unit\",\"cached\":true";
+const SIM_HIT: Str = "\"anvil_mode\":\"SimPulse\",\"cached\":true";
+const EVALUATOR: Str = "\"engine\":\"evaluator\"";
+const SIMULATOR: Str = "\"engine\":\"sim_pulse\"";
+
+fn heap_and_verdict_cache(in compiler: Str, in app: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = true;
+    let file = join(in app, in PRODUCTION_FILE);
+    let manifest = join(in app, in "/Loom.toml");
+    write(in manifest.as_str(), in MANIFEST.as_bytes());
+    write(in file.as_str(), in PRODUCTION_GROWTH.as_bytes());
+    if !observe(in compiler, in app, Mode::Json, false, in "E0700", in "Alloc") {
+        passed = false;
+    }
+    write(in file.as_str(), in TEST_GROWTH.as_bytes());
+    if !observe(in compiler, in app, Mode::Unit, true, in "PASS", in "test_heap") {
+        passed = false;
+    }
+    write(in manifest.as_str(), in PURE.as_bytes());
+    if !observe(in compiler, in app, Mode::Json, false, in "E0700", in "Alloc") {
+        passed = false;
+    }
+    // Both entries are cold, then warm. Bypassing the cache still runs
+    // both, and changing one seed invalidates only the simulation.
+    write(in file.as_str(), in DETERMINISTIC.as_bytes());
+    if !observe(in compiler, in app, Mode::Cache, true, in EVALUATOR, in SIMULATOR)
+        || !observe(in compiler, in app, Mode::Cache, true, in UNIT_HIT, in SIM_HIT)
+        || !observe(in compiler, in app, Mode::Json, true, in EVALUATOR, in SIMULATOR)
+    {
+        passed = false;
+    }
+    write(in file.as_str(), in CHANGED_SEED.as_bytes());
+    if !observe(in compiler, in app, Mode::Cache, true, in UNIT_HIT, in SIMULATOR)
+        || !observe(in compiler, in app, Mode::LowFuel, false, in "fuel exhausted", in "seed=99")
+    {
+        passed = false;
+    }
+    write(in file.as_str(), in TEST_GROWTH.as_bytes());
+    write(in manifest.as_str(), in CAPPED.as_bytes());
+    if !observe(in compiler, in app, Mode::Json, false, in "E0700", in "Alloc") {
+        passed = false;
+    }
+    passed
+}
+
+const NEGATIVE: Str = "linear struct Tx { id: u64 }\ntest {\n    @test(expect_error = E0302, primary = \"t\", message = \"linear value\")\n    fn reject() { let t = Tx { id: 1 }; }\n    fn test_ok() -> bool { true }\n}\n";
+const ROOT_NEGATIVE: Str = "use self::other::value;\nfn outer() -> u64 { 9 }\ntest {\n    @test(expect_error = E0101)\n    fn reject() { let f = |x: Missing| (); }\n    fn test_visible() -> bool { outer() +% value() == 13 }\n}\n";
+const CHILD_NEGATIVE: Str = "linear struct Ticket { x: u64 }\nfn inner() -> u64 { 4 }\npub fn value() -> u64 { inner() }\ntest {\n    @test(expect_error = E0302)\n    fn reject() { let t = Ticket { x: 3 }; }\n    fn test_visible() -> bool { inner() == 4 }\n}\n";
+const WRONG_CODE: Str = "linear struct Tx { id: u64 }\ntest {\n    @test(expect_error = E0301)\n    fn reject() { let t = Tx { id: 1 }; }\n    fn test_ok() -> bool { true }\n}\n";
+
+fn isolated_diagnostics(in compiler: Str, in app: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = true;
+    let file = join(in app, in PRODUCTION_FILE);
+    let manifest = join(in app, in "/Loom.toml");
+    let other = join(in app, in "/src/other.ves");
+    write(in manifest.as_str(), in MANIFEST.as_bytes());
+    write(in file.as_str(), in NEGATIVE.as_bytes());
+    write(in other.as_str(), in NEGATIVE.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Unit,
+        true,
+        in "matched E0302",
+        in "4 passed, 0 failed",
+    ) {
+        passed = false;
+    }
+    write(in other.as_str(), in WRONG_CODE.as_bytes());
+    if !observe(in compiler, in app, Mode::Json, false, in "expected E0301", in "\"failed\":1") {
+        passed = false;
+    }
+    // The two modules have identical entry names and different private
+    // helpers. A fork selected by a bare name would mix up their errors.
+    write(in file.as_str(), in ROOT_NEGATIVE.as_bytes());
+    write(in other.as_str(), in CHILD_NEGATIVE.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Engines,
+        true,
+        in "matched E0101",
+        in "4 passed, 0 failed",
+    ) {
+        passed = false;
+    }
+    write(in other.as_str(), in "".as_bytes());
+    passed
+}
+
+const LIVE_LEASE: Str = "linear struct SecretSlot { id: u64 }\nlinear struct IoUring { id: u64 }\nlinear struct Session[T: mod copy] { id: T }\nfn test_secret() -> SecretSlot { SecretSlot { id: 1 } }\nfn test_ring() -> IoUring { IoUring { id: 2 } }\nfn test_session() -> Session[u64] { Session { id: 3u64 } }\nlinear struct ScratchDir { id: u64 }\nlinear struct BlackBoxProc { id: u64 }\nlinear struct ContainerLease { id: u64 }\nfn test_dir() -> ScratchDir { ScratchDir { id: 4 } }\nfn test_child() -> BlackBoxProc { BlackBoxProc { id: 5 } }\nfn test_lease() -> ContainerLease { ContainerLease { id: 6 } }\nfn test_released() -> bool {\n    let SecretSlot { id } = SecretSlot { id: 1 };\n    let first = id;\n    let IoUring { id } = IoUring { id: 2 };\n    let second = id;\n    let Session { id } = Session { id: 3u64 };\n    first +% second == id\n}\n";
+const SIGNATURE_PROPERTY: Str = "test { fn test_symmetric(a: i64, b: i64) -> bool { a +% b == b +% a } }\n";
+const GUARDED_PROPERTY: Str = "@test(cases = 5, max_cycles = 1)\nfn affordable(a: u64) -> bool { a == a }\nfn test_sibling() -> bool { true }\n";
+const REALTIME_CALL: Str = "fn wrap_phase(phase: f64, period: f64) -> f64 eff [Realtime] {\n    phase % period\n}\n\ntest {\n    fn test_phase() -> bool eff [Realtime] { wrap_phase(7.5, 2.0) > 1.0 }\n    fn test_constant() -> bool eff [ConstTime] { true }\n}\n";
+const MISSING_COUNTERS: Str = "@test(max_cycles = 1000000)\nfn counted() -> bool { true }\nfn test_sibling() -> bool { true }\n";
+const STACK: Str = "@test(max_stack = 4096, timeout_ms = 30000)\nfn bounded() -> bool { true }\n@test(max_stack = 1)\nfn exceeds() -> bool { true }\n";
+const SIMULATION: Str = "linear effect Clock { fn now_ns() -> u64; fn sleep_ns(duration_ns: u64); }\ntest {\n    @test(sim_schedules = 2, seed = 85)\n    fn elapsed() -> bool eff [Clock] { let t = Clock::now_ns(); Clock::sleep_ns(9); Clock::now_ns() -% t == 9 }\n    @test(sim_schedules = 2, seed = 85, fault_profile = ClockSkew)\n    fn skew() -> bool eff [Clock] { let t = Clock::now_ns(); Clock::sleep_ns(9); Clock::now_ns() -% t == 9 }\n}\n";
+
+fn package_cases(in compiler: Str, in app: Str) -> bool eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = true;
+    let file = join(in app, in PRODUCTION_FILE);
+    // One checked program, with a handler first reached on the second
+    // entry. Each later test must start with clean frames and fuel.
+    write(in file.as_str(), in SHARED_MODULE.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Unit,
+        true,
+        in "PASS test_handled",
+        in "tests: 4 passed, 0 failed",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in LIVE_LEASE.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Ledger,
+        false,
+        in "PASS test_released",
+        in "1 passed, 6 failed",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in STACK.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "\"status\":\"Passed\"",
+        in "\"status\":\"Failed\"",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in SIGNATURE_PROPERTY.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        true,
+        in "\"anvil_mode\":\"Property\"",
+        in "\"name\":\"test_symmetric\"",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in GUARDED_PROPERTY.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "\"status\":\"Unsupported\"",
+        in "\"name\":\"test_sibling\",\"passed\":true",
+    ) {
+        passed = false;
+    }
+    // This remainder lowers to an unannotated platform call. It is
+    // source-valid but rejected by the native Realtime verifier.
+    write(in file.as_str(), in REALTIME_CALL.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "error[realtime/rt-unknown-callee]",
+        in "\"status\":\"Passed\"",
+    ) {
+        passed = false;
+    }
+    // A scrubbed command has no vesper_bench artifact. A passing sibling
+    // cannot turn missing evidence for a required budget into a pass.
+    write(in file.as_str(), in MISSING_COUNTERS.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Json,
+        false,
+        in "\"status\":\"Unsupported\"",
+        in "\"failed\":1",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in SIMULATION.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Unit,
+        false,
+        in "2 schedule(s), 2 DPOR exec(s)",
+        in "seed=85, injected=true, observation=1",
+    ) {
+        passed = false;
+    }
+    passed
+}
+
+const OBJECT_TEST: Str = "trait Value { fn value(in self) -> u64; }\nimpl Value for u64 { fn value(in self) -> u64 { self } }\nfn read(in v: dyn Value) -> u64 { v.value() }\nlinear struct Ticket { id: u64 }\ntest {\n    @test(expect_error = E0302)\n    fn dropped() { let t = Ticket { id: 4 }; }\n    fn test_dyn() -> bool { let n: u64 = 42; read(in n) == n }\n}\n";
+
+fn engine_results(in compiler: Str, in parent: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = true;
+    let standalone = join(in join(in parent, in "/").as_str(), in STANDALONE_FILE);
+    // Agreement on a failing assertion remains a test failure. A passing
+    // sibling must still complete its own comparison.
+    let failing = "fn test_false() -> bool { false }\nfn test_true() -> bool { true }\n@test(timeout_ms = 30000)\nfn test_guarded() -> bool { false }\n";
+    write(in standalone.as_str(), in failing.as_bytes());
+    if !observe(
+        in compiler,
+        in parent,
+        Mode::StandaloneEngines,
+        false,
+        in "FAIL test_false (assertion failed: test returned false on every engine)",
+        in "PASS test_true (ok on every engine)",
+    ) {
+        passed = false;
+    }
+    // A checker success cannot make a second, unexecuted test pass.
+    // Point TMPDIR at the source file so even a privileged runner can't
+    // create a scratch directory there. The same case must run normally.
+    write(in standalone.as_str(), in OBJECT_TEST.as_bytes());
+    if !observe(
+        in compiler,
+        in parent,
+        Mode::BrokenScratch,
+        false,
+        in "PASS dropped",
+        in "NOT RUN test_dyn (the native run cannot write its scratch directory)",
+    )
+        || !observe(
+            in compiler,
+            in parent,
+            Mode::StandaloneEngines,
+            true,
+            in "PASS test_dyn (ok on every engine)",
+            in "tests: 2 passed",
+        )
+    {
+        passed = false;
+    }
+    // A standalone source is checked as one module, so an unresolved name in
+    // one `expect_error` test leaves every test unsupported, never passed.
+    write(in standalone.as_str(), in ISOLATED_SOURCE.as_bytes());
+    if !observe(
+        in compiler,
+        in parent,
+        Mode::StandaloneEngines,
+        false,
+        in "FAIL unresolved (Unsupported: the checker could not verify the module)",
+        in "tests: 0 passed, 3 failed",
+    ) {
+        passed = false;
+    }
+    passed
+}
+
+fn fails_with(
+    in compiler: Str,
+    in parent: Str,
+    in sample: Str,
+    in first: Str,
+    in second: Str,
+) -> bool eff [Process, Fs, Stdio, Fail[IoError]] {
+    let standalone = join(in join(in parent, in "/").as_str(), in STANDALONE_FILE);
+    write(in standalone.as_str(), in sample.as_bytes());
+    observe(in compiler, in parent, Mode::Standalone, false, in first, in second)
+}
+
+const GUIDED_SCALARS: Str = "@test(cases = 3)\nfn prop_missed(x: u64) -> bool { x != 123456789012345 }\n@test(cases = 4)\nfn prop_narrow(x: i16) -> bool { x != -2299 }\n";
+const GUARDED_TAPE: Str = "@fuzz_prop\nfn prop_guard(a: u64) -> bool eff [FuzzSource] {\n    FuzzSource::assume_guard(a == 11947009);\n    a != 11947009\n}\n@test(cases = 4)\n@test_case(42986)\nfn prop_pin(x: u64) -> bool { x != 42986 }\n";
+const SEEDED_DRAWS: Str = "@test(cases = 1, seed = 0)\nfn prop_zero(x: u16) -> bool { x != 20318 }\n@test(cases = 1, seed = 1)\nfn prop_one(x: u16) -> bool { x != 20318 }\n";
+const INVALID_PIN: Str = "@test(cases = 1)\n@test_case(256)\nfn prop_byte(value: u8) -> bool { value == value }\nfn test_sibling() -> bool { true }\n";
+const INVALID_BINDINGS: Str = "@test(cases = 2)\n@test_case(a = 0, a = 1)\n@test_case(1, 2)\nfn duplicate(a: u8, b: u8) -> bool { a == a && b == b }\n@test_case(b = 1)\nfn unknown(a: u8) -> bool { a == a }\nfn test_sibling() -> bool { true }\n";
+const EXTRA_DRAW: Str = "@test(cases = 4)\n@test_case(-101, true)\nfn prop_combined(k: i16, active: bool) -> bool eff [FuzzSource] {\n    let n = FuzzSource::draw_u64_bounded(91);\n    !active || k <= 32767 && n <= 91\n}\n";
+const MARKED_PIN: Str = "@test(cases = 4)\n@test_case(-101, true)\nfn prop_marked(inout k: i16, sink active: bool) -> bool {\n    if active { return k != -101; }\n    true\n}\n";
+const EXTRA_SCHEDULE: Str = "@test(cases = 8)\n@test_case(false)\nfn prop_late(active: bool) -> bool eff [FuzzSource] {\n    if active { return FuzzSource::draw_schedule(10) <= 10; }\n    true\n}\n";
+const TAPE_PIN: Str = "@test(cases = 4)\n@test_case(-101, true)\nfn prop_combined(k: i16, active: bool) -> bool eff [FuzzSource] {\n    if active { return k != -101; }\n    true\n}\n";
+const PINNED_BUNDLE: Str = "/target/anvil/prop_pin.vchrono";
+
+fn property_cases(in compiler: Str, in parent: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = true;
+    // A few seeded draws cannot reach these rare failing values. Exercise
+    // unsigned and signed argument tapes, then an explicit assume guard.
+    if !fails_with(
+        in compiler,
+        in parent,
+        in GUIDED_SCALARS,
+        in "counterexample=(123456789012345)",
+        in "counterexample=(-2299)",
+    ) {
+        passed = false;
+    }
+    if !fails_with(
+        in compiler,
+        in parent,
+        in GUARDED_TAPE,
+        in "counterexample=(11947009)",
+        in "pinned case=(42986)",
+    )
+        || !exists(in join(in parent, in PINNED_BUNDLE).as_str())
+    {
+        passed = false;
+    }
+    if !fails_with(
+        in compiler,
+        in parent,
+        in TAPE_PIN,
+        in "pinned case=(-101, true)",
+        in "prop_combined.vchrono",
+    ) {
+        passed = false;
+    }
+    if !fails_with(
+        in compiler,
+        in parent,
+        in MARKED_PIN,
+        in "pinned case=(-101, true)",
+        in "prop_marked.vchrono",
+    ) {
+        passed = false;
+    }
+    // An unrepresentable pin must not hide the next unit's verdict.
+    if !fails_with(
+        in compiler,
+        in parent,
+        in INVALID_BINDINGS,
+        in "@test_case requires one integer or Boolean literal per parameter",
+        in "tests: 1 passed, 2 failed (0 file error(s))",
+    ) {
+        passed = false;
+    }
+    if !fails_with(
+        in compiler,
+        in parent,
+        in INVALID_PIN,
+        in "pinned case that does not fit",
+        in "PASS test_sibling",
+    ) {
+        passed = false;
+    }
+    if !fails_with(
+        in compiler,
+        in parent,
+        in EXTRA_DRAW,
+        in "FAIL prop_combined",
+        in "without additional draws",
+    ) {
+        passed = false;
+    }
+    if !fails_with(
+        in compiler,
+        in parent,
+        in EXTRA_SCHEDULE,
+        in "FAIL prop_late",
+        in "without additional draws",
+    ) {
+        passed = false;
+    }
+    // The first 16-bit choices for seeds zero and one are 20318 and
+    // 61934. A single draw has no later cases for the solver to guide.
+    if !fails_with(
+        in compiler,
+        in parent,
+        in SEEDED_DRAWS,
+        in "FAIL prop_zero",
+        in "PASS prop_one",
+    ) {
+        passed = false;
+    }
+    passed
+}
+
+const DEVICE_IO: Str = "linear effect Clock { fn now_ns() -> u64; }\nlinear effect Net {\n    fn send(port: u64, value: u64) -> u64;\n    fn recv(port: u64, timeout_ns: u64) -> u64;\n    fn partitioned() -> bool;\n}\nlinear effect Storage {\n    fn write(block: u64, value: u64) -> u64;\n    fn read(block: u64) -> u64;\n    fn flush() -> u64;\n    fn crash();\n}\ntest {\n    @test(sim_schedules = 2, seed = 42, fault_profile = NetPartition)\n    fn deliver() -> bool eff [Clock, Net] {\n        let sent = Net::send(1, 42);\n        let got = Net::recv(1, 1000);\n        let now = Clock::now_ns();\n        let blocked = Net::partitioned();\n        now > 0 && now <= 1000 && ((sent == 1 && got == 42) || (blocked && got == 0))\n    }\n    @test(sim_schedules = 2, seed = 42, fault_profile = TornWalSector)\n    fn persist() -> bool eff [Storage] {\n        let _ = Storage::write(3, 4294967297);\n        let _ = Storage::flush();\n        Storage::crash();\n        Storage::read(3) == 4294967297\n    }\n}\n";
+const VIRTUAL_IO: Str = "linear effect Net { fn partitioned() -> bool; }\nlinear effect Scope { fn yield_now(); }\nlinear effect Storage { fn torn_sector() -> bool; }\ntest {\n    @test(sim_schedules = 2, seed = 42, fault_profile = NetPartition)\n    fn link_state() -> bool eff [Net, Scope] {\n        let before = Net::partitioned();\n        Scope::yield_now();\n        let after = Net::partitioned();\n        !before || after\n    }\n    @test(sim_schedules = 2, seed = 42, fault_profile = TornWalSector)\n    fn journal() -> bool eff [Storage] {\n        let first = Storage::torn_sector();\n        let second = Storage::torn_sector();\n        first == second\n    }\n}\n";
+const SIMULATION_RESULT: Str = "test {\n    @test(sim_schedules = 3, fault_profile = ClockSkew, seed = 987654321)\n    fn test_reject() -> Result[u64, u64] { Result::Err(626) }\n    @test(sim_schedules = 5, seed = 987654321)\n    fn test_accept() -> Result[u64, u64] { Result::Ok(3) }\n}\n";
+
+fn simulation_cases(in compiler: Str, in parent: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = true;
+    if !fails_with(
+        in compiler,
+        in parent,
+        in VIRTUAL_IO,
+        in "PASS link_state (ok (2 schedule(s), 6 DPOR exec(s)))",
+        in "TornWalSector (seed=42, injected=true, observation=1)",
+    ) {
+        passed = false;
+    }
+    if !fails_with(
+        in compiler,
+        in parent,
+        in DEVICE_IO,
+        in "PASS deliver (ok (2 schedule(s), 8 DPOR exec(s)))",
+        in "TornWalSector (seed=42, injected=true, observation=0)",
+    ) {
+        passed = false;
+    }
+    if !fails_with(
+        in compiler,
+        in parent,
+        in SIMULATION_RESULT,
+        in "test returned Err(626) under ClockSkew",
+        in "5 schedule(s), 5 DPOR exec(s)",
+    ) {
+        passed = false;
+    }
+    passed
+}
+
+const MUTATION: Str = "pub fn is_zero(x: u64) -> bool { x == 0 }\ntest {\n    @case(zero(0))\n    fn check(x: u64) -> bool { is_zero(x) }\n}\n";
+const DEPENDENCY_TEST: Str = "test {\n    use @fixture/tools::{is_one};\n    fn test_one() -> bool { is_one(1) }\n}\n";
+const MUTABLE_DEPENDENCY: Str = "pub fn is_one(value: u64) -> bool { value == 1 }\n";
+const UNREACHED: Str = "fn is_zero(x: u64) -> bool { x == 0 }\ntest {\n    @test(cases = 4)\n    fn prop_same(x: u8) -> bool { x == x }\n    @test(sim_schedules = 3)\n    fn sim_same() -> bool { true }\n}\n";
+const PROPERTY_KILL: Str = "fn is_zero(x: u64) -> bool { x == 0 }\ntest {\n    @test(cases = 4)\n    @test_case(0)\n    fn prop_same(x: u64) -> bool { is_zero(x) == (x == 0) }\n    @test(sim_schedules = 3)\n    fn sim_same() -> bool { true }\n}\n";
+const SIMULATION_KILL: Str = "fn is_zero(x: u64) -> bool { x == 0 }\ntest {\n    @test(cases = 4)\n    fn prop_same(x: u8) -> bool { x == x }\n    @test(sim_schedules = 3)\n    fn sim_same() -> bool { is_zero(0) }\n}\n";
+
+fn mutation_cases(in compiler: Str, in parent: Str, in app: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = true;
+    let file = join(in app, in PRODUCTION_FILE);
+    let manifest = join(in app, in "/Loom.toml");
+    let tools = join(in parent, in "/tools/src/lib.ves");
+    write(in tools.as_str(), in MUTABLE_DEPENDENCY.as_bytes());
+    write(in file.as_str(), in DEPENDENCY_TEST.as_bytes());
+    if !observe(
+        in compiler,
+        in app,
+        Mode::Dependency,
+        true,
+        in "KILLED is_one",
+        in "1 killed, 0 survived",
+    ) {
+        passed = false;
+    }
+    let standalone = join(in join(in parent, in "/").as_str(), in STANDALONE_FILE);
+    // Generated inputs must be identical on baseline and replay. A call
+    // with no arguments would falsely kill even the unreached mutation.
+    write(in standalone.as_str(), in UNREACHED.as_bytes());
+    if !observe(
+        in compiler,
+        in parent,
+        Mode::StandaloneMutation,
+        false,
+        in "SURVIVED is_zero",
+        in "0 killed, 1 survived",
+    ) {
+        passed = false;
+    }
+    write(in standalone.as_str(), in PROPERTY_KILL.as_bytes());
+    if !observe(
+        in compiler,
+        in parent,
+        Mode::StandaloneMutation,
+        true,
+        in "KILLED is_zero",
+        in "by prop_same",
+    ) {
+        passed = false;
+    }
+    write(in standalone.as_str(), in SIMULATION_KILL.as_bytes());
+    if !observe(
+        in compiler,
+        in parent,
+        Mode::StandaloneMutation,
+        true,
+        in "KILLED is_zero",
+        in "by sim_same",
+    ) {
+        passed = false;
+    }
+    write(in standalone.as_str(), in MUTATION.as_bytes());
+    if !observe(
+        in compiler,
+        in parent,
+        Mode::StandaloneMutation,
+        true,
+        in "KILLED is_zero",
+        in "1 killed, 0 survived",
+    ) {
+        passed = false;
+    }
+    write(in file.as_str(), in MUTATION.as_bytes());
+    observe(
+        in compiler,
+        in app,
+        Mode::Mutation,
+        true,
+        in "KILLED is_zero",
+        in "1 killed, 0 survived",
+    )
+        && read(in manifest.as_str()).as_slice().eq(in MANIFEST.as_bytes())
+        && read(in file.as_str()).as_slice().eq(in MUTATION.as_bytes())
+        && read(in tools.as_str()).as_slice().eq(in MUTABLE_DEPENDENCY.as_bytes())
+        && !exists(in join(in app, in "/Loom.lock").as_str())
+        && passed
+}
+
+fn exercise(in compiler: Str, in parent: Str) -> bool eff [Process, Fs, Stdio, Fail[IoError]] {
+    let mut passed = strict_units(in compiler, in parent);
+    let app = join(in parent, in "/library");
+    create_dir_all(in join(in app.as_str(), in "/src").as_str());
+    create_dir_all(in join(in parent, in "/tools/src").as_str());
+    write(in join(in parent, in "/tools/Loom.toml").as_str(), in DEV_MANIFEST.as_bytes());
+    write(
+        in join(in parent, in "/tools/src/lib.ves").as_str(),
+        in "pub fn one() -> u64 { 1 }\n".as_bytes(),
+    );
+    if !publication_unchanged(in compiler, in parent) {
+        write_stderr(in "The test dependency changed the published interface or lock\n".as_bytes());
+        passed = false;
+    }
+    if !consumer_boundary(in compiler, in parent) {
+        passed = false;
+    }
+    if !library_and_test_effects(in compiler, in app.as_str()) {
+        passed = false;
+    }
+    if !heap_and_verdict_cache(in compiler, in app.as_str()) {
+        passed = false;
+    }
+    if !isolated_diagnostics(in compiler, in app.as_str()) {
+        passed = false;
+    }
+    if !package_cases(in compiler, in app.as_str()) {
+        passed = false;
+    }
+    if !engine_results(in compiler, in parent) {
+        passed = false;
+    }
+    if !property_cases(in compiler, in parent) {
+        passed = false;
+    }
+    if !simulation_cases(in compiler, in parent) {
+        passed = false;
+    }
+    if !mutation_cases(in compiler, in parent, in app.as_str()) {
+        passed = false;
+    }
+    passed
+}
+
+pub fn check_contracts(in compiler: Str, in parent: Str) -> bool eff [Process, Fs, Stdio] {
+    let scratch = match open(in parent) {
+        Result::Ok(directory) => directory,
+        Result::Err(_) => return false,
+    };
+    let root = path(in scratch);
+    let passed = handle Fail[IoError] in {
+        exercise(in compiler, in root.as_str())
+    } with {
+        return valid => valid,
+        raise(_, _) => false,
+    };
+    let cleanup = close(sink scratch);
+    passed && cleanup == Result::Ok(())
+}

@@ -109,6 +109,24 @@ fn recycle_batch(inout store.{recycled, recycled_payload}: Storage, sink batch: 
     store.recycled = true;
 }
 
+fn empty_store(fail_flush: bool) -> Storage {
+    Storage {
+        binding: Reservation { active: false, slot: 0, released_page: 0, pinned: false },
+        recycled_payload: 0,
+        flushed: false,
+        recycled: false,
+        fail_flush,
+    }
+}
+
+fn closed(in broker: Broker, in store: Storage) -> bool {
+    !store.binding.active
+        && !store.binding.pinned
+        && broker.config == 42
+        && store.binding.slot == broker.config
+        && store.binding.released_page == broker.config
+}
+
 fn append_batch(
     inout broker.{index, metrics}: Broker,
     in config: u64,
@@ -147,26 +165,25 @@ fn append_or_fail(
     append_batch(inout broker, in broker.config, inout store, sink batch)?
 }
 
-fn exercise(count: u64, crc: u8, fail_flush: bool, expected: u64) -> bool {
-    let mut broker = Broker { index: 9, metrics: count, config: 42 };
-    let mut store = Storage {
-        binding: Reservation { active: false, slot: 0, released_page: 0, pinned: false },
-        recycled_payload: 0,
-        flushed: false,
-        recycled: false,
-        fail_flush,
-    };
-    let batch = RecordBatch { payload: 1, crc };
-    let result: Result[u64, IoError] = handle Fail[IoError] in {
+fn append_caught(
+    inout broker: Broker,
+    inout store: Storage,
+    sink batch: RecordBatch,
+) -> Result[u64, IoError] {
+    handle Fail[IoError] in {
         append_or_fail(inout broker, inout store, sink batch)
     } with {
         return value => Ok(value),
         raise(err, _) => Err(err),
-    };
-    let clean = !store.binding.active
-        && !store.binding.pinned
-        && broker.config == 42
-        && store.binding.released_page == 42;
+    }
+}
+
+fn exercise(count: u64, crc: u8, fail_flush: bool, expected: u64) -> bool {
+    let mut broker = Broker { index: 9, metrics: count, config: 42 };
+    let mut store = empty_store(fail_flush);
+    let batch = RecordBatch { payload: 1, crc };
+    let result = append_caught(inout broker, inout store, sink batch);
+    let clean = closed(in broker, in store);
     match result {
         Ok(slot) =>
             clean
@@ -193,6 +210,74 @@ fn exercise(count: u64, crc: u8, fail_flush: bool, expected: u64) -> bool {
     }
 }
 
+// A successful append followed by a rejected payload on the same frame.
+// The flags record both events. Only the first call changes the broker.
+fn exercise_history(count: u64) -> bool {
+    let mut broker = Broker { index: 9, metrics: count, config: 42 };
+    let mut store = empty_store(false);
+    let first = RecordBatch { payload: 1, crc: 7 };
+    let written = match append_caught(inout broker, inout store, sink first) {
+        Ok(slot) => slot == 42 && store.flushed && !store.recycled,
+        Err(_) => false,
+    };
+    let published = closed(in broker, in store)
+        && broker.index == 1
+        && broker.metrics == count +% 1;
+    let second = RecordBatch { payload: 2, crc: 0 };
+    let rejected = match append_caught(inout broker, inout store, sink second) {
+        Ok(_) => false,
+        Err(err) => match err {
+            IoError::BadCrc => true,
+            _ => false,
+        },
+    };
+    written
+        && published
+        && rejected
+        && closed(in broker, in store)
+        && store.flushed
+        && store.recycled
+        && store.recycled_payload == 2
+        && broker.index == 1
+        && broker.metrics == count +% 1
+}
+
+// One increment remains. A definite flush failure must leave it available.
+// The first batch was moved, so the retry needs a fresh owner.
+fn exercise_retry(count: u64) -> bool {
+    let mut broker = Broker { index: 9, metrics: count, config: 42 };
+    let mut store = empty_store(true);
+    let first = RecordBatch { payload: 1, crc: 7 };
+    let failed = match append_caught(inout broker, inout store, sink first) {
+        Ok(_) => false,
+        Err(err) => match err {
+            IoError::Flush => true,
+            _ => false,
+        },
+    };
+    let unchanged = closed(in broker, in store)
+        && !store.flushed
+        && store.recycled
+        && store.recycled_payload == 1
+        && broker.index == 9
+        && broker.metrics == count;
+    store.fail_flush = false;
+    let retry = RecordBatch { payload: 1, crc: 7 };
+    let committed = match append_caught(inout broker, inout store, sink retry) {
+        Ok(slot) => slot == 42,
+        Err(_) => false,
+    };
+    failed
+        && unchanged
+        && committed
+        && closed(in broker, in store)
+        && store.flushed
+        && store.recycled
+        && store.recycled_payload == 1
+        && broker.index == 1
+        && broker.metrics == max_count()
+}
+
 pub fn main() -> u64 {
     if exercise(0, 7, false, 0)
         && exercise(0, 0, false, 1)
@@ -201,6 +286,8 @@ pub fn main() -> u64 {
         && exercise(max_count(), 0, true, 1)
         && exercise(max_count(), 7, true, 2)
         && exercise(max_count() -% 1, 7, false, 0)
+        && exercise_history(4)
+        && exercise_retry(max_count() -% 1)
     {
         0
     } else {

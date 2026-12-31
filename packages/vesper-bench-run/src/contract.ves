@@ -1,0 +1,396 @@
+// Contracts apply to each completed candidate window. Both B windows
+// share a denominator and a layout with their A partners. Never pool a
+// failing B with a fast B, a baseline or a warmup.
+use @vesper/bench::{
+    LINE_BYTES,
+    PAGE_BYTES,
+    ContractOut,
+    ContractSample,
+    GateError,
+    GateOut,
+    GateOverall,
+    GateStatus,
+    audit_contract,
+    combine_gates,
+    no_evidence,
+};
+use @vesper/bench-time::{ALLOC_BYTES, ALLOC_WORDS, Observed};
+use @vesper/bench-time::window::{CANDIDATE_WINDOWS, candidate_window};
+use @vesper/tool-answer::{as_bool, as_u64, member as field};
+use @vesper/tool-bench-kit::options::{Options, WINDOWS_PER_EPOCH};
+use @vesper/tool-kit::json_out::{
+    JsonOut,
+    begin_object,
+    boolean,
+    end_object,
+    key,
+    null,
+    string,
+    unsigned,
+};
+use self::{Outcome, add_failure};
+use self::asm::{CANDIDATE_MASKS, CANDIDATE_VECTORS, mask_evidence};
+use self::events::{EVENT_L1D_READ_MISSES, EventPlan};
+use self::events_report::event_value;
+use self::timed::Extras;
+
+pub const CONTRACT: Str = "contract";
+const WINDOW_COUNT: Str = "candidate_windows";
+const OPERATIONS: Str = "operations_per_window";
+const INPUT_BYTES: Str = "input_bytes_per_window";
+const ENTRY_OFFSETS: Str = "entry_offsets";
+const STATIC_HEAP_FREE: Str = "static_heap_free";
+pub const VECTORIZATION: Str = "vectorization";
+const MAXIMA: Str = "window_maxima";
+const CYCLE_COUNT: Str = "cycles";
+const INSTRUCTION_COUNT: Str = "instructions";
+const MISS_COUNT: Str = "l1d_read_misses";
+const ALLOCATED_BYTES: Str = "allocated_bytes";
+const PASS: Str = "pass";
+const FAIL: Str = "fail";
+const INCONCLUSIVE: Str = "inconclusive";
+const NOT_REQUESTED: Str = "not_requested";
+const INSTRUCTIONS: Str = "max_instructions_per_byte";
+const CYCLES: Str = "max_cycles";
+const MISSES: Str = "max_l1d_misses_per_op";
+const ALLOCATION: Str = "zero_alloc";
+const LAYOUT: Str = "stabilizer_pages";
+const VECTOR: Str = "expect_vectorized";
+
+pub copy struct Audit {
+    pub gates: GateOut,
+    pub windows: u64,
+    pub maximum: ContractSample,
+}
+
+fn evaluate(c: ContractOut, s: ContractSample) -> GateOut {
+    // The parser checks the decimal scale. Still fail closed if a caller
+    // supplies an invalid ContractOut directly.
+    handle Fail[GateError] in {
+        audit_contract(c, s)
+    } with {
+        return v => v,
+        raise(_, _) => GateOut {
+            instructions_per_byte: GateStatus::Fail,
+            l1d_misses_per_op: GateStatus::NotRequested,
+            cycles_per_op: GateStatus::NotRequested,
+            zero_alloc: GateStatus::NotRequested,
+            expect_vectorized: GateStatus::NotRequested,
+            stabilizer_pages: GateStatus::NotRequested,
+            overall: GateOverall::Fail,
+        },
+    }
+}
+
+pub fn incomplete(in o: Options, in extras: Extras) -> Audit {
+    let mut s = no_evidence();
+    s.heap_free = extras.heap_free;
+    s.vectorized = extras.vectorized;
+    Audit { gates: evaluate(o.contract, s), windows: 0, maximum: s }
+}
+
+fn larger(previous: Option[u64], next: Option[u64]) -> Option[u64] {
+    match next {
+        Option::None => previous,
+        Option::Some(n) => if n >= previous.unwrap_or(0) {
+            next
+        } else {
+            previous
+        },
+    }
+}
+
+// Count what completed, after warmup. Check all four positions because
+// a baseline at a different residue would invalidate the pairing.
+pub fn verified_pages(in o: Options, in observed: Observed) -> Option[u64] {
+    if observed.entry_offsets.len() != (o.warmup +% o.epochs) *% WINDOWS_PER_EPOCH {
+        return Option::None;
+    }
+    let mut seen: u64 = 0;
+    let mut count: u64 = 0;
+    for epoch in o.warmup..(o.warmup +% o.epochs) {
+        let at = epoch *% WINDOWS_PER_EPOCH;
+        let offset = observed.entry_offsets.try_get(at)?;
+        if widen_u64(offset) >= PAGE_BYTES || widen_u64(offset) % LINE_BYTES != 0 {
+            return Option::None;
+        }
+        for slot in 1..WINDOWS_PER_EPOCH {
+            if observed.entry_offsets.try_get(at +% slot) != Option::Some(offset) {
+                return Option::None;
+            }
+        }
+        let bit = wrapping_shl_u64(1, wrapping_u32(widen_u64(offset) / LINE_BYTES));
+        if (seen & bit) == 0 {
+            seen = seen | bit;
+            count = count +% 1;
+        }
+    }
+    Option::Some(count)
+}
+
+// A single B window or a whole child with the same denominator and
+// static evidence. Count coverage conservatively across address spaces.
+fn record(inout a: Audit, c: ContractOut, s: ContractSample, windows: u64) {
+    let g = evaluate(c, s);
+    if a.windows == 0 {
+        a.gates = g;
+        a.maximum = s;
+    } else {
+        a.gates = combine_gates(a.gates, g);
+        if s.layout_pages.unwrap_or(0) < a.maximum.layout_pages.unwrap_or(0) {
+            a.maximum.layout_pages = s.layout_pages;
+        }
+        if s.heap_free != Option::Some(true) {
+            a.maximum.heap_free = s.heap_free;
+        }
+        if s.vectorized != Option::Some(true) {
+            a.maximum.vectorized = s.vectorized;
+        }
+        a.maximum.cycles = larger(a.maximum.cycles, s.cycles);
+        a.maximum.instructions = larger(a.maximum.instructions, s.instructions);
+        a.maximum.l1d_misses = larger(a.maximum.l1d_misses, s.l1d_misses);
+        a.maximum.allocated_bytes = larger(a.maximum.allocated_bytes, s.allocated_bytes);
+    }
+    a.windows = a.windows +% windows;
+}
+
+pub fn empty_audit(c: ContractOut) -> Audit {
+    let s = no_evidence();
+    Audit { gates: evaluate(c, s), windows: 0, maximum: s }
+}
+
+fn count(in doc: Slice[u8], in name: Str) -> Option[u64] {
+    let span = field(in doc, in name)?;
+    as_u64(in doc, span)
+}
+
+// Only the verified child measurement may contribute. Each bound is
+// monotone, so rechecking the worst B of each child with its original
+// denominator is equivalent to checking every B in the parent.
+pub fn record_child(inout a: Audit, in o: Options, in report: Slice[u8]) -> bool {
+    if !o.has_contract {
+        return true;
+    }
+    let Option::Some(span) = field(in report, in CONTRACT) else {
+        return false;
+    };
+    let data = report[span.start..span.end];
+    let windows = o.epochs *% CANDIDATE_WINDOWS;
+    if count(in data, in WINDOW_COUNT) != Option::Some(windows)
+        || count(in data, in OPERATIONS) != Option::Some(o.iterations)
+    {
+        return false;
+    }
+    let mut s = no_evidence();
+    s.operations = Option::Some(o.iterations);
+    s.input_bytes = count(in data, in INPUT_BYTES);
+    if o.input_bytes > 0 && s.input_bytes != Option::Some(o.input_bytes *% o.iterations) {
+        return false;
+    }
+    s.layout_pages = count(in data, in ENTRY_OFFSETS);
+    if let Option::Some(heap) = field(in data, in STATIC_HEAP_FREE) {
+        s.heap_free = as_bool(in data, heap);
+    }
+    if let Option::Some(v) = field(in report, in VECTORIZATION) {
+        let summary = report[v.start..v.end];
+        s.vectorized = mask_evidence(
+            count(in summary, in CANDIDATE_VECTORS),
+            count(in summary, in CANDIDATE_MASKS),
+        );
+    }
+    let Option::Some(peak) = field(in data, in MAXIMA) else {
+        return false;
+    };
+    let values = data[peak.start..peak.end];
+    s.cycles = count(in values, in CYCLE_COUNT);
+    s.instructions = count(in values, in INSTRUCTION_COUNT);
+    s.l1d_misses = count(in values, in MISS_COUNT);
+    s.allocated_bytes = count(in values, in ALLOCATED_BYTES);
+    record(inout a, o.contract, s, windows);
+    true
+}
+
+pub fn audit(in o: Options, in plan: EventPlan, in observed: Observed, in extras: Extras) -> Audit {
+    let mut result = incomplete(in o, in extras);
+    if !o.has_contract {
+        return result;
+    }
+    let mut s = result.maximum;
+    s.layout_pages = verified_pages(in o, in observed);
+    s.operations = Option::Some(o.iterations);
+    if o.input_bytes != 0 {
+        s.input_bytes = Option::Some(o.input_bytes *% o.iterations);
+    }
+    result.maximum = s;
+    for epoch in o.warmup..(o.warmup +% o.epochs) {
+        for slot in 0..WINDOWS_PER_EPOCH {
+            if !candidate_window(epoch, slot) {
+                continue;
+            }
+            let at = (epoch *% WINDOWS_PER_EPOCH) +% slot;
+            s.cycles = observed.cycles.try_get(at);
+            s.instructions = observed.instructions.try_get(at);
+            s.allocated_bytes = observed.alloc_values.try_get((at *% ALLOC_WORDS) +% ALLOC_BYTES);
+            let mut misses: u64 = 0;
+            s.l1d_misses = if event_value(
+                in plan,
+                in observed,
+                at,
+                EVENT_L1D_READ_MISSES,
+                inout misses,
+            ) {
+                Option::Some(misses)
+            } else {
+                Option::None
+            };
+            record(inout result, o.contract, s, 1);
+        }
+    }
+    result
+}
+
+fn verdict(code: u64) -> Str {
+    if code == GateOverall::Pass {
+        PASS
+    } else if code == GateOverall::Fail {
+        FAIL
+    } else if code == GateOverall::Inconclusive {
+        INCONCLUSIVE
+    } else {
+        NOT_REQUESTED
+    }
+}
+
+fn status(code: u64) -> Str {
+    if code == GateStatus::Pass {
+        PASS
+    } else if code == GateStatus::Fail {
+        FAIL
+    } else if code == GateStatus::NotRequested {
+        NOT_REQUESTED
+    } else if code == GateStatus::MissingCycles {
+        "missing_cycles"
+    } else if code == GateStatus::MissingInstructions {
+        "missing_instructions"
+    } else if code == GateStatus::MissingL1dMisses {
+        "missing_l1d_read_misses"
+    } else if code == GateStatus::MissingInputBytes || code == GateStatus::ZeroInputBytes {
+        "missing_input_bytes"
+    } else if code == GateStatus::AllocationEvidence {
+        "missing_allocation_evidence"
+    } else if code == GateStatus::VectorizationEvidence {
+        "missing_vectorization_evidence"
+    } else if code == GateStatus::LayoutEvidence {
+        "missing_layout_evidence"
+    } else {
+        "missing_operations"
+    }
+}
+
+fn optional(inout w: JsonOut, in name: Str, value: Option[u64]) {
+    key(inout w, in name);
+    match value {
+        Option::Some(n) => unsigned(inout w, n),
+        Option::None => null(inout w),
+    }
+}
+
+fn member(inout w: JsonOut, in name: Str, outcome: u64) {
+    if outcome != GateStatus::NotRequested {
+        key(inout w, in name);
+        string(inout w, in status(outcome));
+    }
+}
+
+pub fn write_contract(inout w: JsonOut, in o: Options, a: Audit) {
+    if !o.has_contract {
+        return;
+    }
+    let c = o.contract;
+    let g = a.gates;
+    let m = a.maximum;
+    key(inout w, in CONTRACT);
+    begin_object(inout w);
+    key(inout w, in "status");
+    string(inout w, in verdict(g.overall));
+    key(inout w, in "gates");
+    begin_object(inout w);
+    member(inout w, in INSTRUCTIONS, g.instructions_per_byte);
+    member(inout w, in MISSES, g.l1d_misses_per_op);
+    member(inout w, in CYCLES, g.cycles_per_op);
+    member(inout w, in ALLOCATION, g.zero_alloc);
+    member(inout w, in VECTOR, g.expect_vectorized);
+    member(inout w, in LAYOUT, g.stabilizer_pages);
+    end_object(inout w);
+    key(inout w, in "limits");
+    begin_object(inout w);
+    if c.has_instructions_per_byte {
+        key(inout w, in INSTRUCTIONS);
+        begin_object(inout w);
+        key(inout w, in "coefficient");
+        unsigned(inout w, c.instructions_coefficient);
+        key(inout w, in "scale");
+        unsigned(inout w, widen_u64(c.instructions_scale));
+        end_object(inout w);
+    }
+    if c.has_l1d_misses_per_op {
+        key(inout w, in MISSES);
+        unsigned(inout w, c.l1d_misses_per_op);
+    }
+    if c.has_max_cycles {
+        key(inout w, in CYCLES);
+        unsigned(inout w, c.max_cycles);
+    }
+    if c.has_stabilizer_pages {
+        key(inout w, in LAYOUT);
+        unsigned(inout w, c.stabilizer_pages);
+    }
+    end_object(inout w);
+    key(inout w, in WINDOW_COUNT);
+    unsigned(inout w, a.windows);
+    key(inout w, in STATIC_HEAP_FREE);
+    match m.heap_free {
+        Option::Some(v) => boolean(inout w, v),
+        Option::None => null(inout w),
+    }
+    optional(inout w, in ENTRY_OFFSETS, m.layout_pages);
+    optional(inout w, in OPERATIONS, m.operations);
+    optional(inout w, in INPUT_BYTES, m.input_bytes);
+    key(inout w, in MAXIMA);
+    begin_object(inout w);
+    optional(inout w, in CYCLE_COUNT, m.cycles);
+    optional(inout w, in INSTRUCTION_COUNT, m.instructions);
+    optional(inout w, in MISS_COUNT, m.l1d_misses);
+    optional(inout w, in ALLOCATED_BYTES, m.allocated_bytes);
+    end_object(inout w);
+    end_object(inout w);
+}
+
+fn line(inout text: ChunkSeq[u8], in name: Str, code: u64) {
+    if code != GateStatus::NotRequested {
+        text.extend(in "  ".as_bytes());
+        text.extend(in name.as_bytes());
+        text.extend(in " ".as_bytes());
+        text.extend(in status(code).as_bytes());
+        text.extend(in "\n".as_bytes());
+    }
+}
+
+pub fn attach_contract(inout outcome.{failure, has_failure, text}: Outcome, a: Audit) {
+    let g = a.gates;
+    if g.overall == GateOverall::NotRequested {
+        return;
+    }
+    outcome.text.extend(in "@bench candidate gates\n".as_bytes());
+    line(inout outcome.text, in INSTRUCTIONS, g.instructions_per_byte);
+    line(inout outcome.text, in MISSES, g.l1d_misses_per_op);
+    line(inout outcome.text, in CYCLES, g.cycles_per_op);
+    line(inout outcome.text, in ALLOCATION, g.zero_alloc);
+    line(inout outcome.text, in VECTOR, g.expect_vectorized);
+    line(inout outcome.text, in LAYOUT, g.stabilizer_pages);
+    if g.overall == GateOverall::Fail {
+        add_failure(inout outcome, in "@bench contract failed".as_bytes());
+    } else if g.overall == GateOverall::Inconclusive {
+        add_failure(inout outcome, in "@bench contract inconclusive".as_bytes());
+    }
+}

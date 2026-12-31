@@ -1,0 +1,46 @@
+// The old mask belongs to the measuring thread. Keep its storage alive
+// until the last ABBA window, including all observer failure exits.
+use self::sys::affinity::{sched_getaffinity, sched_getcpu, sched_setaffinity};
+
+const THIS_THREAD: i32 = 0;
+const CPU_SET_BYTES: u64 = 128;
+const BITS_PER_BYTE: u64 = 8;
+
+pub linear struct Binding {
+    pub cpu: Option[u64],
+    previous: ChunkSeq[u8],
+}
+
+pub fn bind_thread() -> Option[Binding] eff [Ffi[BenchAffinity]] {
+    let mut previous = ChunkSeq::new[u8]();
+    previous.resize(CPU_SET_BYTES, 0);
+    if sched_getaffinity(THIS_THREAD, inout previous[0..CPU_SET_BYTES]) != 0 {
+        return Option::None;
+    }
+    let mut selected = ChunkSeq::new[u8]();
+    selected.resize(CPU_SET_BYTES, 0);
+    for byte in 0..CPU_SET_BYTES {
+        let allowed = previous.try_get(byte).unwrap_or(0);
+        for bit in 0..BITS_PER_BYTE {
+            let mask = wrapping_u8(wrapping_shl_u64(1, wrapping_u32(bit)));
+            if (allowed & mask) == 0 {
+                continue;
+            }
+            let _ = selected.try_set(byte, mask);
+            if sched_setaffinity(THIS_THREAD, in selected.as_slice()) != 0 {
+                return Option::None;
+            }
+            let index = (byte *% BITS_PER_BYTE) +% bit;
+            return Option::Some(Binding { cpu: Option::Some(index), previous });
+        }
+    }
+    Option::None
+}
+
+pub fn restore(sink binding: Binding) -> bool eff [Ffi[BenchAffinity]] {
+    let Binding { cpu, previous } = binding;
+    let current = sched_getcpu();
+    let stayed = current >= 0 && cpu == Option::Some(wrapping_u64(widen_i64(current)));
+    let restored = sched_setaffinity(THIS_THREAD, in previous.as_slice());
+    stayed && restored == 0
+}

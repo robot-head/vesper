@@ -1,0 +1,230 @@
+// Adya direct serialization graph. Keep dependency types distinct: a
+// cycle with a single antidependency can violate snapshot isolation where
+// two adjacent antidependencies (write skew) are permitted.
+use self::graph::{Edge, reverse_path};
+use @vesper-std/sugar::guard;
+use self::scc::{Graph, adjacency, components, word};
+
+pub const WRITE_WRITE: u64 = 0;
+pub const WRITE_READ: u64 = 1;
+pub const READ_WRITE: u64 = 2;
+pub const PROCESS_ORDER: u64 = 3;
+pub const REAL_TIME: u64 = 4;
+
+pub copy enum ConsistencyModel {
+    ReadUncommitted,
+    ReadCommitted,
+    SnapshotIsolation,
+    RepeatableRead,
+    Serializable,
+    StrictSerializable,
+}
+
+pub copy enum Anomaly {
+    G0,
+    G1a,
+    G1b,
+    G1c,
+    GSingle,
+    G2Item,
+    OrderCycle,
+}
+
+pub struct Cycle {
+    pub anomaly: Anomaly,
+    pub vertices: ChunkSeq[u64],
+}
+
+pub fn dependency(inout edges: ChunkSeq[Edge], from: u64, to: u64, label: u64) {
+    if from != to {
+        edges.push(Edge { from, to, label });
+    }
+}
+
+const WORD_BITS: u64 = 64;
+const STATES_PER_VERTEX: u64 = 2;
+
+// The low bit remembers whether the preceding edge was a read-write
+// dependency. Only the snapshot isolation search needs the extra state.
+fn encode(vertex: u64, anti: bool) -> u64 {
+    vertex *% STATES_PER_VERTEX +% (if anti { 1 } else { 0 })
+}
+
+fn mark(inout bits: ChunkSeq[u64], state: u64) -> bool {
+    let i = state / WORD_BITS;
+    let mask = wrapping_shl_u64(1, wrapping_u32(state % WORD_BITS));
+    let old = word(in bits.as_slice(), i);
+    bits.try_set(i, old | mask);
+    (old & mask) == 0
+}
+
+fn first_edge(kind: Anomaly, label: u64) -> bool {
+    match kind {
+        Anomaly::G0 => label == WRITE_WRITE,
+        Anomaly::G1c => label == WRITE_READ,
+        Anomaly::GSingle | Anomaly::G2Item => label == READ_WRITE,
+        Anomaly::OrderCycle => label == PROCESS_ORDER || label == REAL_TIME,
+        _ => false,
+    }
+}
+
+fn allowed(kind: Anomaly, label: u64) -> bool {
+    match kind {
+        Anomaly::G0 => label == WRITE_WRITE,
+        Anomaly::G1c | Anomaly::GSingle => label == WRITE_WRITE || label == WRITE_READ,
+        Anomaly::G2Item => label <= READ_WRITE,
+        _ => true,
+    }
+}
+
+struct Bfs {
+    seen: ChunkSeq[u64],
+    queue: ChunkSeq[u64],
+    parent: ChunkSeq[u64],
+}
+
+fn witness(in search: Bfs, start: u64, end: u64, from: u64) -> ChunkSeq[u64] {
+    let mut path = ChunkSeq::new[u64]();
+    let mut v = end;
+    loop {
+        path.push(v / STATES_PER_VERTEX);
+        if v == start {
+            break;
+        }
+        v = word(in search.parent.as_slice(), v);
+    }
+    path.push(from);
+    reverse_path(inout path);
+    path
+}
+
+// Find a shortest return path to the source of 'first'. Parent entries are
+// initialized on the very first visit to each state of this BFS.
+fn return_path(
+    in graph: Graph,
+    in roots: Slice[Option[u64]],
+    first: Edge,
+    kind: Anomaly,
+    nonadjacent: bool,
+    inout search: Bfs,
+) -> Option[ChunkSeq[u64]] {
+    let start = encode(first.to, nonadjacent);
+    search.queue.clear();
+    search.seen.clear();
+    search.seen.resize((search.parent.len() +% (WORD_BITS -% 1)) / WORD_BITS, 0);
+    mark(inout search.seen, start);
+    search.queue.push(start);
+    let mut head: u64 = 0;
+    loop {
+        guard let Option::Some(state) = search.queue.try_get(head) else {
+            break;
+        };
+        head = head +% 1;
+        let v = state / STATES_PER_VERTEX;
+        for i in graph.start(v)..graph.end(v) {
+            if let Option::Some(edge) = graph.edges.try_get(i) {
+                if !allowed(kind, edge.label)
+                    || roots.try_get(edge.to) != roots.try_get(first.from)
+                {
+                    continue;
+                }
+                let anti = nonadjacent && edge.label == READ_WRITE;
+                if anti && ((state % STATES_PER_VERTEX) != 0 || edge.to == first.from) {
+                    continue;
+                }
+                let next = encode(edge.to, anti);
+                if mark(inout search.seen, next) {
+                    search.parent.try_set(next, state);
+                    if edge.to == first.from {
+                        return Option::Some(witness(in search, start, next, first.from));
+                    }
+                    search.queue.push(next);
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn cycle(model: ConsistencyModel, n: u64, in edges: Slice[Edge]) -> Option[Cycle] {
+    let graph = adjacency(n, in edges);
+    let mut all = ChunkSeq::new[bool]();
+    all.resize(n, true);
+    let roots = components(in graph, in all.as_slice());
+    let mut kinds = ChunkSeq::new[Anomaly]();
+    kinds.push(Anomaly::G0);
+    if model != ConsistencyModel::ReadUncommitted {
+        kinds.push(Anomaly::G1c);
+        if model != ConsistencyModel::ReadCommitted {
+            kinds.push(Anomaly::GSingle);
+            kinds.push(Anomaly::G2Item);
+            if model == ConsistencyModel::StrictSerializable {
+                kinds.push(Anomaly::OrderCycle);
+            }
+        }
+    }
+    let mut search = Bfs {
+        seen: ChunkSeq::new[u64](),
+        queue: ChunkSeq::new[u64](),
+        parent: ChunkSeq::new[u64](),
+    };
+    search.parent.resize(n *% STATES_PER_VERTEX, 0);
+    for kind in kinds.as_slice() {
+        let mut best = ChunkSeq::new[u64]();
+        let nonadjacent = model == ConsistencyModel::SnapshotIsolation && kind == Anomaly::G2Item;
+        for e in graph.edges.as_slice() {
+            if first_edge(kind, e.label) && roots.try_get(e.from) == roots.try_get(e.to) {
+                if let Option::Some(found) = return_path(
+                    in graph,
+                    in roots.as_slice(),
+                    e,
+                    kind,
+                    nonadjacent,
+                    inout search,
+                ) {
+                    if best.is_empty() || found.len() < best.len() {
+                        best = found;
+                    }
+                }
+            }
+        }
+        if !best.is_empty() {
+            return Option::Some(Cycle { anomaly: kind, vertices: best });
+        }
+    }
+    Option::None
+}
+
+test {
+    fn test_snapshot_write_skew_and_nonadjacent_cycle() -> bool {
+        let mut edges = ChunkSeq::new[Edge]();
+        dependency(inout edges, 0, 1, READ_WRITE);
+        dependency(inout edges, 1, 0, READ_WRITE);
+        let si = ConsistencyModel::SnapshotIsolation;
+        if let Option::Some(_) = cycle(si, 2, in edges.as_slice()) {
+            return false;
+        }
+        if let Option::None = cycle(ConsistencyModel::Serializable, 2, in edges.as_slice()) {
+            return false;
+        }
+        dependency(inout edges, 1, 2, WRITE_READ);
+        dependency(inout edges, 2, 3, READ_WRITE);
+        dependency(inout edges, 3, 0, WRITE_READ);
+        match cycle(si, 4, in edges.as_slice()) {
+            Option::Some(c) => c.anomaly == Anomaly::G2Item && c.vertices.len() == 5,
+            _ => false,
+        }
+    }
+
+    fn test_packed_bfs_crosses_a_word() -> bool {
+        let mut edges = ChunkSeq::new[Edge]();
+        for i in 0..70 {
+            dependency(inout edges, i, i +% 1, WRITE_WRITE);
+        }
+        dependency(inout edges, 70, 0, WRITE_READ);
+        match cycle(ConsistencyModel::ReadCommitted, 71, in edges.as_slice()) {
+            Option::Some(c) => c.anomaly == Anomaly::G1c && c.vertices.len() == 72,
+            _ => false,
+        }
+    }
+}

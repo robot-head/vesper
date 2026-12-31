@@ -112,6 +112,7 @@ use @vesper/vsys::module_parse::declares_sys_module;
 use @vesper/vsys::module_source::{SysMount, mount_of};
 use @vesper/vsys::module_target::{SysOs, SysTarget, target_of as sys_target};
 use self::VERIFICATION_FAILED;
+use self::test_manifest::{allows_effect, declared_ceiling};
 // `include_str` calls, expanded as the loader reads a module.
 use self::host::{HostSession};
 use self::includes::{
@@ -150,6 +151,7 @@ use @vesper/check-names-packages::{
 };
 use @vesper/check-names-packages::load::{
     PACKAGE_PRIVATE_MODULE,
+    module_owner,
     simd_catalog_directory,
     simd_catalog_name,
 };
@@ -173,7 +175,7 @@ use @vesper/loom-calculus::loader::{
     parse_manifest,
     version_matches,
 };
-use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
+use @vesper/loom-calculus::manifest_toml::{empty_ceiling, manifest_from_toml};
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/loom-sources::{Activated, Pinned, activates, root_activations, root_releases};
@@ -214,6 +216,7 @@ use self::ceiling::{
     foreign_names,
     import_items,
     lists_foreign,
+    test_entries,
 };
 use self::lint_sugar::{
     LintSugarGraph,
@@ -259,6 +262,7 @@ struct Ld {
     // `--include-tests`: the root package's modules parse with their test
     // blocks.
     tests: bool,
+    dev_catalog: bool,
     host: u64,
     max_src: u64,
     os: ChunkSeq[u8],
@@ -291,6 +295,7 @@ struct Ld {
     private_mods: ChunkSeq[u64],
     // The packages whose `capability_ceiling` omits `Alloc`.
     capped_pkgs: ChunkSeq[u64],
+    pure_pkgs: ChunkSeq[u64],
     // The packages' manifests.
     manifests: ChunkSeq[PackageManifest],
     // Module path segments (start, end).
@@ -352,7 +357,6 @@ struct Ld {
     lint_authored: ChunkSeq[u8],
     lint_includes: ChunkSeq[u64],
     lint_source_budget: u64,
-    lint_graph_budget: u64,
     lint_source_too_large: bool,
 }
 
@@ -997,7 +1001,7 @@ fn read_text(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 
 fn read_text_with_budget(inout l: Ld, in path: Slice[u8], budget: u64) -> ChunkSeq[u8]
     eff [Ffi[StdFs]] {
-    if budget != 0 && l.t.len() > l.lint_graph_budget {
+    if budget != 0 && l.t.len() > MAX_LINT_GRAPH_BYTES {
         l.failed = true;
         l.lint_source_too_large = true;
         return ChunkSeq::new[u8]();
@@ -2202,7 +2206,9 @@ pub fn has_standard_catalog(in root: Slice[u8], windows: bool) -> bool eff [Ffi[
 pub fn has_dev_catalog(in root: Slice[u8], windows: bool, in manifest: Slice[u8]) -> bool
     eff [Ffi[StdFs]] {
     let overlay = package_test_overlay_path(in root, windows);
-    contains(in manifest, in "dev-dependencies".as_bytes()) || is_file_path(in overlay.as_slice())
+    contains(in manifest, in "dev-dependencies".as_bytes())
+        || contains(in manifest, in "test-sandbox".as_bytes())
+        || is_file_path(in overlay.as_slice())
 }
 
 fn package_test_overlay_path(in root: Slice[u8], windows: bool) -> ChunkSeq[u8] {
@@ -2729,7 +2735,7 @@ fn package_with_buffers(
     inout rel_ends: ChunkSeq[u64],
     inout why: ChunkSeq[u8],
 ) -> u64 eff [Ffi[StdFs]] {
-    if l.lint_source_budget != 0 && l.t.len() > l.lint_graph_budget {
+    if l.lint_source_budget != 0 && l.t.len() > MAX_LINT_GRAPH_BYTES {
         l.failed = true;
         l.lint_source_too_large = true;
         return NO_PACKAGE;
@@ -2880,8 +2886,14 @@ fn package_with_buffers(
     };
     let index = np;
     let handoff = shared_handoff_admitted(in name, in manifest_text.as_slice());
+    if l.tests && index == ROOT_PACKAGE {
+        l.dev_catalog = has_dev_catalog(in dir, l.windows, in manifest_text.as_slice());
+    }
     if heap_capped(in manifest_text.as_slice()) {
         l.capped_pkgs.push(index);
+        if empty_ceiling(in manifest_text.as_slice()) {
+            l.pure_pkgs.push(index);
+        }
     }
     l.manifests.push(
         sink PackageManifest {
@@ -3036,8 +3048,7 @@ fn package_with_buffers(
         // The loader expands a module's `include_str` calls as it reads it
         // (`packages::expand_includes`); a call it rejects ends the load
         // with the module's path and the call's error.
-        let capture = l.lint_source_budget > MAX_LINT_GRAPH_BYTES
-            && l.lint_module == l.mods.len() / MODULE;
+        let capture = l.lint_source_budget != 0 && l.lint_module == l.mods.len() / MODULE;
         let mut text = match expand_includes_mapped(
             in dir,
             in read.as_slice(),
@@ -3759,11 +3770,9 @@ fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
     for m in 0..nm {
         let a = m *% MODULE;
         let package = w(in l.mods.as_slice(), a);
-        if listed(in l.private_mods.as_slice(), m) {
-            put(inout o, package +% PACKAGE_PRIVATE_MODULE);
-        } else {
-            put(inout o, package);
-        }
+        let private = listed(in l.private_mods.as_slice(), m);
+        let pure = listed(in l.pure_pkgs.as_slice(), package);
+        put(inout o, module_owner(package, private, pure));
         let first = w(in l.mods.as_slice(), a +% MOD_FIRST_SEG);
         let n = w(in l.mods.as_slice(), a +% MOD_SEGS);
         put(inout o, n);
@@ -5549,6 +5558,32 @@ fn discover_standard_catalog(
     }
 }
 
+const DEV_DEPENDENCY_ERROR: Str = "E0115: invalid dev-dependencies or effect outside test_capability_ceiling";
+
+fn same_dependency(in l: Ld, in name: Slice[u8], in path: Slice[u8], in version: Slice[u8]) -> bool
+    eff [Ffi[StdFs]] {
+    let Option::Some(id) = l.package_names.find_row(in name) else {
+        return false;
+    };
+    if id == ROOT_PACKAGE {
+        return false;
+    }
+    let canon = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let row = id *% PKG;
+    let start = w(in l.pkgs.as_slice(), row +% PKG_CANON);
+    let end = w(in l.pkgs.as_slice(), row +% PKG_CANON_END);
+    let vs = w(in l.pkgs.as_slice(), row +% PKG_VERSION);
+    let ve = w(in l.pkgs.as_slice(), row +% PKG_VERSION_END);
+    !canon.is_empty()
+        && same_text(in l, start, end, in canon.as_slice())
+        && version_matches(in version, in l.t[vs..ve])
+}
+
 struct DevDependency {
     name: ChunkSeq[u8],
     dir: ChunkSeq[u8],
@@ -5581,7 +5616,7 @@ fn read_development_config(
         return bytes => bytes,
         raise(_e, _) => ChunkSeq::new[u8](),
     };
-    if data.is_empty() || data.len() > MAX_LINT_GRAPH_BYTES {
+    if data.len() > MAX_LINT_GRAPH_BYTES || (inline_config && data.is_empty()) {
         return Option::None;
     }
     let doc = parse(in data.as_slice());
@@ -5614,6 +5649,7 @@ fn read_development_config(
             return read_development_config(in l, in root_dir, in overlay.as_slice(), false);
         }
     }
+    let ceiling = declared_ceiling(in doc, root);
     let table = match doc.field(root, in "dev-dependencies") {
         Option::Some(id) => id,
         Option::None => return Option::Some(deps),
@@ -5624,16 +5660,18 @@ fn read_development_config(
         if name.eq(in "@vesper-test/anvil-consumer".as_bytes()) {
             return Option::None;
         }
-        if catalog_package_present(in l, in name) {
-            continue;
-        }
         let attrs = doc.table_fields(entry.value)?;
         for attr in attrs {
             let key = attr.name.as_slice();
             if key.eq(in "effects".as_bytes()) {
                 let effects = doc.array_values(attr.value)?;
                 for id in effects {
-                    let _ = doc.string_bytes(id)?;
+                    let effect = doc.string_bytes(id)?;
+                    if let Option::Some(limit) = ceiling {
+                        if !allows_effect(in doc, limit, in effect.as_slice()) {
+                            return Option::None;
+                        }
+                    }
                 }
             } else if !key.eq(in "path".as_bytes()) && !key.eq(in "version".as_bytes()) {
                 return Option::None;
@@ -5650,6 +5688,15 @@ fn read_development_config(
             || rooted_or_prefixed(in relative.as_slice(), l.windows)
         {
             return Option::None;
+        }
+        if catalog_package_present(in l, in name) {
+            // A direct production edge, including a standard import, has
+            // priority. A test cannot redirect its name to a different root.
+            let dependency = dependency_dir(in root_dir, in relative.as_slice(), l.windows);
+            if !same_dependency(in l, in name, in dependency.as_slice(), in version.as_slice()) {
+                return Option::None;
+            }
+            continue;
         }
         let dir = dependency_dir(in root_dir, in relative.as_slice(), l.windows);
         deps.push(DevDependency { name: copy(in name, 0, name.len()), dir, version });
@@ -5819,6 +5866,18 @@ fn load_suite(
     let start = w(in l.pkgs.as_slice(), at);
     let end = w(in l.pkgs.as_slice(), at +% PKG_NAME_END);
     add_dependency(inout l, ROOT_PACKAGE, start, end, host);
+    // Mirror the staged consumer's direct edges. Dependencies of dependencies
+    // remain private unless the host explicitly re-exports their items.
+    let count = l.deps.len() / DEP;
+    for i in 0..count {
+        let row = i *% DEP;
+        if w(in l.deps.as_slice(), row) == host {
+            let ns = w(in l.deps.as_slice(), row +% DEP_NAME);
+            let ne = w(in l.deps.as_slice(), row +% DEP_ROW_NAME_END);
+            let target = w(in l.deps.as_slice(), row +% DEP_INDEX);
+            add_dependency(inout l, ROOT_PACKAGE, ns, ne, target);
+        }
+    }
     load_dev_edges(inout s, inout l, in root)
 }
 
@@ -6218,6 +6277,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         standard_root: ChunkSeq::new[u8](),
         standard_anchor: ChunkSeq::new[u8](),
         tests: include_tests,
+        dev_catalog: false,
         host: host_vsys_target(),
         max_src: max_source_bytes(),
         os: os_bytes,
@@ -6237,6 +6297,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         mods: ChunkSeq::new[u64](),
         private_mods: ChunkSeq::new[u64](),
         capped_pkgs: ChunkSeq::new[u64](),
+        pure_pkgs: ChunkSeq::new[u64](),
         manifests: ChunkSeq::new[PackageManifest](),
         segs: ChunkSeq::new[u64](),
         stack: ChunkSeq::new[u64](),
@@ -6268,7 +6329,6 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         lint_authored: ChunkSeq::new[u8](),
         lint_includes: ChunkSeq::new[u64](),
         lint_source_budget: 0,
-        lint_graph_budget: MAX_LINT_GRAPH_BYTES,
         lint_source_too_large: false,
     }
 }
@@ -6897,12 +6957,14 @@ fn dependency_index(in l: Ld, package: u64, in name: Slice[u8]) -> Option[u64] {
 
 // What is wrong with the effect rows of package index `package` when
 // the entries of `limit`, which name capabilities of `packages`, bound them;
-// empty when nothing is.
+// empty when nothing is. `tested` is what the test sandbox adds for the test
+// blocks.
 fn row_past(
     in l: Ld,
     in g: Sg,
     package: u64,
     in limit: Bound,
+    in tested: Slice[ChunkSeq[u8]],
     in packages: Slice[u64],
     in names: Slice[ForeignName],
 ) -> ChunkSeq[u8] {
@@ -6912,15 +6974,36 @@ fn row_past(
             continue;
         }
         let (start, end) = source_range(in l, m);
-        let found = beyond(
+        let sandboxed = has_tests(in l, m) && !tested.is_empty();
+        let mut found = beyond(
             in l.t.as_slice()[start..end],
-            has_tests(in l, m),
+            has_tests(in l, m) && !sandboxed,
             m,
             in written_parts(in g, m).as_slice(),
             in limit.entries.as_slice(),
             in packages,
             in names,
         );
+        let mut in_tests = false;
+        if found.is_empty() && sandboxed {
+            let mut either = ChunkSeq::new[ChunkSeq[u8]]();
+            for entry in limit.entries.as_slice() {
+                either.push(copy(in entry.as_slice(), 0, entry.len()));
+            }
+            for entry in tested {
+                either.push(copy(in entry.as_slice(), 0, entry.len()));
+            }
+            found = beyond(
+                in l.t.as_slice()[start..end],
+                true,
+                m,
+                in written_parts(in g, m).as_slice(),
+                in either.as_slice(),
+                in packages,
+                in names,
+            );
+            in_tests = true;
+        }
         if found.is_empty() {
             continue;
         }
@@ -6936,6 +7019,11 @@ fn row_past(
         message.extend(in found.as_slice());
         if limit.forbids {
             message.extend(in "`, which the package's `forbid_unsafe_ffi` refuses".as_bytes());
+        } else if in_tests {
+            message.extend(
+                in "`, which neither `capability_ceiling` nor `test_capability_ceiling` lists"
+                    .as_bytes()
+            );
         } else if limit.dependency.is_empty() {
             message.extend(
                 in "`, which the package's `capability_ceiling` does not list".as_bytes(),
@@ -6991,7 +7079,20 @@ fn limit_past(
 ) -> ChunkSeq[u8] {
     let packages = package_and_dependencies(in l, manifest.package);
     if limit.dependency.is_empty() {
-        return row_past(in l, in g, manifest.package, in limit, in packages.as_slice(), in names);
+        let tested = if limit.forbids {
+            ChunkSeq::new[ChunkSeq[u8]]()
+        } else {
+            test_entries(in manifest.text.as_slice())
+        };
+        return row_past(
+            in l,
+            in g,
+            manifest.package,
+            in limit,
+            in tested.as_slice(),
+            in packages.as_slice(),
+            in names,
+        );
     }
     let Option::Some(first) = dependency_index(
         in l,
@@ -7006,7 +7107,16 @@ fn limit_past(
         if !native.is_empty() {
             return native;
         }
-        let row = row_past(in l, in g, package, in limit, in packages.as_slice(), in names);
+        let none = ChunkSeq::new[ChunkSeq[u8]]();
+        let row = row_past(
+            in l,
+            in g,
+            package,
+            in limit,
+            in none.as_slice(),
+            in packages.as_slice(),
+            in names,
+        );
         if !row.is_empty() {
             return row;
         }
@@ -7102,11 +7212,6 @@ fn read_graph_internal(
     l.script_path = copy(in script_path, 0, script_path.len());
     l.lint_path = copy(in lint_path, 0, lint_path.len());
     l.lint_source_budget = source_budget;
-    // Read-only lint can use the frontend report budget for the assembled
-    // graph. Edit replay and catalog discovery retain their smaller ceilings.
-    if source_budget > MAX_LINT_GRAPH_BYTES {
-        l.lint_graph_budget = source_budget;
-    }
     // The root's shown path is the input as `Path::components` reads it.
     let shown = if l.windows {
         win_to_zero(in input)
@@ -7124,10 +7229,17 @@ fn read_graph_internal(
     // Unit execution and lint replay must resolve the same test imports.
     // The lint source budget does not determine dependency visibility.
     if include_tests
+        && !suite
+        && l.dev_catalog
         && !l.failed
         && l.manifest_errors == 0
         && !load_dev_edges(inout s, inout l, in input)
     {
+        if source_budget == 0 {
+            return GraphRead::GraphLoadFailed(
+                copy(in DEV_DEPENDENCY_ERROR.as_bytes(), 0, DEV_DEPENDENCY_ERROR.len())
+            );
+        }
         return GraphRead::GraphHandedBack;
     }
     if l.lint_source_too_large {
@@ -7136,7 +7248,7 @@ fn read_graph_internal(
     if l.failed {
         return GraphRead::GraphLoadFailed(l.error);
     }
-    if source_budget != 0 && l.t.len() > l.lint_graph_budget {
+    if source_budget != 0 && l.t.len() > MAX_LINT_GRAPH_BYTES {
         return GraphRead::GraphSourceLimit;
     }
     let tests_package = if l.tests {

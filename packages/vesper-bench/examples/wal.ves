@@ -1,0 +1,65 @@
+// The six-byte WAL header stores the slot, page number and payload length
+// as little-endian u16 values. Model the commit path without disk I/O.
+const PAGE_BYTES: u64 = 512;
+const HEADER_LIMIT: u64 = 65535;
+const CRC32C_INITIAL: u64 = 4294967295;
+const CRC32C_REVERSED: u64 = 0x82f63b78;
+
+linear struct BufferPoolSlice {
+    page: u64,
+    bytes: u64,
+}
+
+linear struct WriteTxn {
+    id: u64,
+    dirty_pages: BufferPoolSlice,
+}
+
+fn crc_bit(state: u64) -> u64 {
+    (state >> 1) ^ ((0 -% (state & 1)) & CRC32C_REVERSED)
+}
+
+fn crc_nibble(state: u64) -> u64 {
+    crc_bit(crc_bit(crc_bit(crc_bit(state))))
+}
+
+fn crc_u16(state: u64, word: u64) -> u64 {
+    crc_nibble(crc_nibble(crc_nibble(crc_nibble(state ^ word))))
+}
+
+copy enum IoError {
+    InvalidHeader,
+}
+
+impl WriteTxn {
+    fn stage(in arena: RegionCap, index: u64, size: u64) -> WriteTxn {
+        let pages = BufferPoolSlice { page: arena.used, bytes: size };
+        WriteTxn { id: index, dirty_pages: pages }
+    }
+
+    fn commit(sink self) -> u64 eff [Fail[IoError]] {
+        let WriteTxn { id, dirty_pages } = self;
+        let BufferPoolSlice { page, bytes } = dirty_pages;
+        if id > HEADER_LIMIT || page > HEADER_LIMIT || bytes > HEADER_LIMIT {
+            Fail::raise(IoError::InvalidHeader)
+        } else {
+            let state = crc_u16(CRC32C_INITIAL, id);
+            crc_u16(crc_u16(state, page), bytes) ^ CRC32C_INITIAL
+        }
+    }
+}
+
+@bench(zero_alloc = true)
+fn bench_linear_wal_commit_fastpath() -> PmuSampleWire eff [BenchHarness] {
+    BenchHarness::iter_linear_batched(
+        |in arena, idx| WriteTxn::stage(in arena, idx :> u64, PAGE_BYTES),
+        |sink tx: WriteTxn| {
+            handle Fail[IoError] in {
+                Ok(black_box(tx.commit()))
+            } with {
+                return res => res,
+                raise(e) => Err(e),
+            }
+        },
+    )
+}

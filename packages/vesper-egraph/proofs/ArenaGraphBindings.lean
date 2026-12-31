@@ -523,17 +523,22 @@ theorem spill_path (spill : SpillAction) (tail : DropTail) (r : NestedLocalRow)
     (slot : UInt64) (fresh : Bool) (body : Body) (b : SessionBuilder) :
     throughSlot (openGraphLocals9 spill tail) r slot fresh body b =
       toDrop tail r slot fresh (spillLocal spill r slot body b) := by
-  cases lane : r.lane != productLane <;>
-    cases register : at64 body.sreg slot == 0 <;>
-    cases addr : at32 body.saddr slot == invalid <;>
-    cases flag : r.kind &&& (262144 : UInt64) != 0 <;>
-    cases owned : r.kind &&& (1048576 : UInt64) != 0 <;>
-    cases fresh <;>
-    simp only [productLane] at lane <;>
+  -- Split only where the extracted code evaluates the next test. On the
+  -- owned-parameter path the final comparison passes straight to the tail.
+  cases lane : r.lane != productLane
+  case' true =>
+    cases register : at64 body.sreg slot == 0
+    case' true => cases addr : at32 body.saddr slot == invalid
+  all_goals
+    cases flag : r.kind &&& dropSlotFlag != 0
+    case' true => cases fresh
+  all_goals
+    simp only [productLane] at lane
+    simp only [dropSlotFlag] at flag
     simp only [throughSlot,openGraphLocals9,toDrop,spillLocal,appendLocal,needsSpill,
-      productLane,localKindMask,dropNeeded,dropSlotFlag,ownedParamFlag,flag,owned,lane,register,addr,
-      Bool.and_true,Bool.and_false,Bool.true_and,Bool.false_and,Bool.or_true,Bool.or_false,
-      Bool.true_or,Bool.false_or,Bool.false_eq_true,ite_true,ite_false] <;> rfl
+      productLane,localKindMask,dropNeeded,dropSlotFlag, *,
+      Bool.true_and,Bool.false_and,Bool.true_or,Bool.false_or,Bool.false_eq_true,
+      ite_true,ite_false] <;> rfl
 
 noncomputable def dropFuel (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
     (out : SpillResult) : Option LocalAnswer :=

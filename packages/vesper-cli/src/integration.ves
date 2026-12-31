@@ -11,7 +11,7 @@ use @vesper/cli-commands::{
     stdout_stream,
 };
 use @vesper-std/env::{os, os_windows};
-use @vesper-std/fs::{IoError, is_dir_path, is_file_path, kind_file, read_path_limit};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, kind_dir, kind_file, read_path_limit};
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 use @vesper-std/toml::parse;
 use @vesper/cli-commands::tool::{locate, missing, run_tool};
@@ -22,7 +22,10 @@ const ANVIL: Str = "anvil";
 const INTEGRATION: Str = "--integration";
 const STRICT: Str = "--require-all-capabilities";
 const ENGINES: Str = "--engines";
+const ALL: Str = "all";
+const UNIT: Str = "unit";
 const DASH: u8 = 45;
+const MANIFEST: Str = "Loom.toml";
 const MANIFEST_LIMIT: u64 = 1048576;
 const SUITE_LIMIT: u64 = 1048576;
 const SUITE_SUFFIX: Str = ".ves";
@@ -93,7 +96,7 @@ fn note_skipped_suites(in args: Args) eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFa
     let windows = os() == os_windows();
     for index in 1..args_count(in args) {
         let word = arg(in args, index);
-        let manifest = join(in word.as_slice(), in "Loom.toml".as_bytes(), windows);
+        let manifest = join(in word.as_slice(), in MANIFEST.as_bytes(), windows);
         let tests = join(in word.as_slice(), in "tests".as_bytes(), windows);
         if is_file_path(in manifest.as_slice())
             && is_dir_path(in tests.as_slice())
@@ -105,13 +108,38 @@ fn note_skipped_suites(in args: Args) eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFa
     }
 }
 
+// Whether `tests` holds a consumer package: one level down, with its own
+// manifest. Hidden staging directories are not suites.
+fn has_consumer_packages(in tests: Slice[u8], windows: bool) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let level = list_dir_path(in tests);
+        let mut found = false;
+        for i in 0..entry_count(in level) {
+            let name = level.bytes.as_slice()[entry_start(in level, i)..entry_end(in level, i)];
+            if entry_kind(in level, i) != kind_dir() || name.try_get(0) == Option::Some(DOT) {
+                continue;
+            }
+            let child = join(in tests, in name, windows);
+            let manifest = join(in child.as_slice(), in MANIFEST.as_bytes(), windows);
+            if is_file_path(in manifest.as_slice()) {
+                found = true;
+                break;
+            }
+        }
+        found
+    } with {
+        return found => found,
+        raise(_, _) => false,
+    }
+}
+
 fn configured(in project: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let windows = os() == os_windows();
     let tests = join(in project, in "tests".as_bytes(), windows);
     if !is_dir_path(in tests.as_slice()) {
         return false;
     }
-    let manifest = join(in project, in "Loom.toml".as_bytes(), windows);
+    let manifest = join(in project, in MANIFEST.as_bytes(), windows);
     if !is_file_path(in manifest.as_slice()) {
         return false;
     }
@@ -129,7 +157,9 @@ fn configured(in project: Slice[u8]) -> bool eff [Ffi[StdFs]] {
                     || doc.field(root, in "dev-dependencies").is_some()
                     || doc.field(root, in "test-sandbox").is_some()
                     || doc.field(root, in "test-containers").is_some()
-                    || doc.field(root, in "test-artifacts").is_some(),
+                    || doc.field(root, in "test-artifacts").is_some()
+                    || has_suites(in tests.as_slice(), windows)
+                    || has_consumer_packages(in tests.as_slice(), windows),
             Option::None => true,
         }
     } with {
@@ -152,6 +182,7 @@ fn dispatch(in args: Args) -> Option[i64]
     let mut explicit = false;
     let mut strict = false;
     let mut engines = false;
+    let mut all_engines = false;
     let mut invalid = false;
     let mut help = false;
     let mut project = ChunkSeq::new[u8]();
@@ -170,9 +201,8 @@ fn dispatch(in args: Args) -> Option[i64]
             args_push(inout tool, in text);
         } else if eq(in text, in ENGINES) && index < count {
             let mode = arg(in args, index);
-            invalid = invalid
-                || engines
-                || (!eq(in mode.as_slice(), in "unit") && !eq(in mode.as_slice(), in "all"));
+            all_engines = eq(in mode.as_slice(), in ALL);
+            invalid = invalid || engines || (!eq(in mode.as_slice(), in UNIT) && !all_engines);
             engines = true;
             args_push(inout tool, in text);
             args_push(inout tool, in mode.as_slice());
@@ -208,9 +238,11 @@ fn dispatch(in args: Args) -> Option[i64]
         return Option::None;
     }
     // The unit tests and the suites both run, whichever of them fails.
+    // Requiring hardware and services never exempts a package's units:
+    // only --integration selects the consumer suites alone.
     let mut failed: Option[ChunkSeq[u8]] = Option::None;
-    if !explicit && !strict {
-        let units = before_integration(in project.as_slice());
+    if !explicit {
+        let units = before_integration(in project.as_slice(), all_engines);
         print(stdout_stream(), in units.stdout.as_slice());
         if units.declined {
             let mut why = ChunkSeq::new[u8]();

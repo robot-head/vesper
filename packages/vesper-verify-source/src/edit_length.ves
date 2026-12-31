@@ -51,29 +51,33 @@ const ROOT: u64 = 2;
 const PATH: u64 = 3;
 const PUSH_ARITY: u64 = 2;
 const READ_PASS: u64 = 2;
-const READ_PROJECTIONS: u64 = 3;
 const RETURN_OWNER: u64 = 1;
 
+// A projection on the receiver only narrows what the function may reach, and
+// every read, write and call of its body is still examined.
 fn header_ok(in l: L, f: FnRow, entry: bool) -> bool {
     let count = l.program.op(f.ha);
     if f.bc == 0 || (entry && count == 0) || !l.program.trailer_plain(f) {
         return false;
     }
+    // Each projected path makes its parameter's row one word longer.
+    let mut at = f.ha +% 1;
     for i in 0..count {
-        let at = (f.ha +% 1) +% (i *% PARAMETER_WORDS);
         let pass = l.program.op(at +% PARAM_PASS_OFFSET);
-        if l.program.op(at +% PARAM_PROJECTIONS_OFFSET) != 0 {
+        let projected = l.program.op(at +% PARAM_PROJECTIONS_OFFSET);
+        let receiver = i == 0
+            && l.ctx.names.spells(wrapping_u32(l.program.op(at)), in RECEIVER.as_bytes());
+        if projected != 0 && !receiver {
             return false;
         }
         if pass == TyPass::Inout {
-            if i != 0
-                || !l.ctx.names.spells(wrapping_u32(l.program.op(at)), in RECEIVER.as_bytes())
-            {
+            if !receiver {
                 return false;
             }
         } else if (entry && i == 0) || (pass != TyPass::In && pass != TyPass::Sink) {
             return false;
         }
+        at = at +% (PARAMETER_WORDS +% projected);
     }
     true
 }
@@ -114,10 +118,9 @@ fn changes(in l: L, inst: InstRow, entry: u32, in field: Slice[u8]) -> Option[u6
         if !l.ctx.names.spells(base, in RECEIVER.as_bytes()) {
             return Option::None;
         }
+        // A helper is held to these rules too, so it changes no length
+        // whichever part of the receiver it is handed.
         if inst.op == Op::Call {
-            if l.program.path(path).n != 0 {
-                return Option::None;
-            }
             continue;
         }
         if l.program.path(path).n != 1 || l.program.tag(inst.a) != Tag::Pool {
@@ -147,7 +150,8 @@ fn changes(in l: L, inst: InstRow, entry: u32, in field: Slice[u8]) -> Option[u6
 // its subject against the checked record layout even for a zero delta.
 fn sequence_field(in l: L, f: FnRow, in field: Slice[u8]) -> bool {
     let first = f.ha +% 1;
-    let ty = wrapping_u32(l.program.op(first +% PARAM_TYPE_OFFSET));
+    let projected = l.program.op(first +% PARAM_PROJECTIONS_OFFSET);
+    let ty = wrapping_u32(l.program.op((first +% PARAM_TYPE_OFFSET) +% projected));
     let node = l.ctx.types.node(ty);
     let index = l.ctx.world.lookup(node.name);
     if node.kind != TyKind::Named || node.n != 0 || widen_u64(index) >= l.ctx.world.adts.len() {
@@ -256,11 +260,10 @@ fn growth(in l: L, in selected: Slice[u8], in field: Slice[u8], floor: Option[u6
                     if l.ctx.names.spells(root, in RECEIVER.as_bytes()) {
                         let pass = l.program.op(inst.a +% READ_PASS);
                         let path = l.program.op(inst.a +% 1);
-                        if l.program.op(inst.a +% READ_PROJECTIONS) != 0
-                            || (pass != TyPass::In
-                                && pass != TyPass::Inout
-                                && (l.program.path(path).n == 0
-                                    || l.ctx.names.spells(l.program.path_name(path, 0), in field)))
+                        if pass != TyPass::In
+                            && pass != TyPass::Inout
+                            && (l.program.path(path).n == 0
+                                || l.ctx.names.spells(l.program.path_name(path, 0), in field))
                         {
                             return Option::None;
                         }
