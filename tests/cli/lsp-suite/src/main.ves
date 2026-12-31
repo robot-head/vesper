@@ -185,6 +185,7 @@ const STOPPED: Str = "{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}";
 const LAYOUT_TAIL: Str = "\",\"text\":\"fn main() -> i64 {\\n    missing_name()\\n}\\n\"}}}";
 const CHANGE_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":2,\"uri\":\"file://";
 const CHANGE_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"// about\\nfn main() -> i64 {\\n    missing_name() // why\\n}\\n\"}]}}";
+const RESOLVE_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"fn main() -> i64 {\\n    missing_name()\\n}\\n\\nfn missing_name() -> i64 { 42 }\\n\"}]}}";
 const CHANGED_VERSION: Str = "\"version\":2";
 const MOVED_START: Str = "\"start\":{\"character\":4,\"line\":2}";
 // A second move conflicts with the one on the line the edit removes.
@@ -440,6 +441,7 @@ copy enum EditCase {
     Comments,
     RemoveMove,
     RemoveMoveWithLabels,
+    ResolveByDeclaration,
 }
 
 // Check the first publication at version two, before any answer to
@@ -449,10 +451,11 @@ fn edit_requests(
     in file: Str,
     edit: EditCase,
 ) -> bool eff [Process] {
-    let (remove, labels) = match edit {
-        EditCase::Comments => (false, false),
-        EditCase::RemoveMove => (true, false),
-        EditCase::RemoveMoveWithLabels => (true, true),
+    let (remove, labels, resolve) = match edit {
+        EditCase::Comments => (false, false, false),
+        EditCase::RemoveMove => (true, false, false),
+        EditCase::RemoveMoveWithLabels => (true, true, false),
+        EditCase::ResolveByDeclaration => (false, false, true),
     };
     let init = if labels { INIT_RELATED } else { INIT };
     let original = if remove { MOVED_PLACE } else { UNKNOWN_NAME };
@@ -463,7 +466,15 @@ fn edit_requests(
     let mut changed = String::new();
     changed.push_str(in CHANGE_HEAD);
     changed.push_str(in file);
-    changed.push_str(in if remove { ONCE_TAIL } else { CHANGE_TAIL });
+    changed.push_str(
+        in if remove {
+            ONCE_TAIL
+        } else if resolve {
+            RESOLVE_TAIL
+        } else {
+            CHANGE_TAIL
+        }
+    );
     if write_frame(inout proc, in init.as_bytes(), DEADLINE_MS) != Result::Ok(())
         || write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) != Result::Ok(())
     {
@@ -488,7 +499,7 @@ fn edit_requests(
             return false;
         };
         if contains(in frame.as_slice(), in CHANGED_VERSION) {
-            if remove {
+            if remove || resolve {
                 if !contains(in frame.as_slice(), in NO_DIAGNOSTICS)
                     || !contains(in frame.as_slice(), in PENDING_STATUS)
                 {
@@ -520,6 +531,94 @@ fn edit_session(in cli: Str, in dir: Str, edit: EditCase) -> bool
         inout proc,
         in under(in package.as_str(), in "src/main.ves").as_str(),
         edit,
+    );
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
+// Changing a helper's signature can mend an error in another open file.
+const CROSS_USER: Str = "use self::helper::number;\npub fn answer() -> i64 { number() }\n";
+const CROSS_USER_TAIL: Str = "\",\"text\":\"use self::helper::number;\\npub fn answer() -> i64 { number() }\\n\"}}}";
+const CROSS_HELPER: Str = "pub fn number() -> u64 { 42 }\n";
+const CROSS_HELPER_TAIL: Str = "\",\"text\":\"pub fn number() -> u64 { 42 }\\n\"}}}";
+const CROSS_FIXED_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"pub fn number() -> i64 { 42 }\\n\"}]}}";
+const CROSS_ERROR: Str = "\"code\":\"E0200\"";
+
+fn cross_requests(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in file: Str,
+    in helper: Str,
+) -> bool eff [Process] {
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in file);
+    opened.push_str(in CROSS_USER_TAIL);
+    let mut second = String::new();
+    second.push_str(in OPEN_HEAD);
+    second.push_str(in helper);
+    second.push_str(in CROSS_HELPER_TAIL);
+    let mut changed = String::new();
+    changed.push_str(in CHANGE_HEAD);
+    changed.push_str(in helper);
+    changed.push_str(in CROSS_FIXED_TAIL);
+    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in second.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in "/src/lib.ves")
+            && contains(in frame.as_slice(), in CROSS_ERROR)
+        {
+            break;
+        }
+    }
+    if write_frame(inout proc, in changed.as_bytes(), DEADLINE_MS) != Result::Ok(()) {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in "/src/lib.ves") {
+            if !contains(in frame.as_slice(), in NO_DIAGNOSTICS)
+                || !contains(in frame.as_slice(), in PENDING_STATUS)
+            {
+                return false;
+            }
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn cross_session(in cli: Str, in dir: Str) -> bool eff [Fs, Stdio, Process, Fail[IoError]] {
+    let package = under(in dir, in "cross");
+    create_dir_all(in under(in package.as_str(), in "src").as_str());
+    put(in package.as_str(), in "Loom.toml", in MANIFEST);
+    put(in package.as_str(), in "src/lib.ves", in CROSS_USER);
+    put(in package.as_str(), in "src/helper.ves", in CROSS_HELPER);
+    let mut proc = match server(in cli, in package.as_str()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = cross_requests(
+        inout proc,
+        in under(in package.as_str(), in "src/lib.ves").as_str(),
+        in under(in package.as_str(), in "src/helper.ves").as_str(),
     );
     end_input(inout proc);
     let output = match finish(sink proc) {
@@ -1033,6 +1132,59 @@ const SHARED_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen
 const SHARED_COMPLETION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/completion\",\"id\":22,\"params\":{\"textDocument\":{\"uri\":\"untitled:shared\"},\"position\":{\"line\":2,\"character\":25}}}";
 const REFUSED_METHOD: Str = "blocked: the receiver is an `in` parameter";
 
+// LSP document versions are signed i32 values. Repeated recovery snapshots
+// must retain the exact version both when opened and after accepted changes.
+const RECOVERY_SIGNED_OPEN: Str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:recovery-version","languageId":"vesper","version":-2147483648,"text":"fn main() -> i64 { 0 }\n"}}}"#;
+const RECOVERY_SIGNED_CHANGE_HEAD: Str = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:recovery-version","version":"#;
+const RECOVERY_SIGNED_CHANGE_TAIL: Str = r#"},"contentChanges":[{"text":"fn main() -> i64 { 0 }\n"}]}}"#;
+const RECOVERY_SIGNED_STATUS: Str = r#"{"jsonrpc":"2.0","id":30,"method":"vesper/recoveryStatus","params":{"textDocument":{"uri":"untitled:recovery-version"}}}"#;
+const RECOVERY_SIGNED_ID: Str = r#""id":30,"#;
+const RECOVERY_VERSION_TAIL: Str = r#","uri":"untitled:recovery-version","version":"#;
+
+fn recovery_version(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in version: Str,
+) -> bool eff [Process] {
+    let mut expected = String::new();
+    expected.push_str(in RECOVERY_VERSION_TAIL);
+    expected.push_str(in version);
+    expected.push_str(in "}}");
+    if write_frame(inout proc, in RECOVERY_SIGNED_STATUS.as_bytes(), DEADLINE_MS)
+        != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in RECOVERY_SIGNED_ID) {
+            return contains(in frame.as_slice(), in expected.as_str());
+        }
+    }
+}
+
+fn recovery_change(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in version: Str,
+) -> bool eff [Process] {
+    let mut change = String::new();
+    change.push_str(in RECOVERY_SIGNED_CHANGE_HEAD);
+    change.push_str(in version);
+    change.push_str(in RECOVERY_SIGNED_CHANGE_TAIL);
+    write_frame(inout proc, in change.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && recovery_version(inout proc, in version)
+}
+
+fn signed_recovery_versions(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Process] {
+    write_frame(inout proc, in RECOVERY_SIGNED_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && recovery_version(inout proc, in "-2147483648")
+        && recovery_change(inout proc, in "-1")
+        && recovery_change(inout proc, in "0")
+        && recovery_change(inout proc, in "2147483647")
+}
+
 const DIGITS: Str = "0123456789";
 const DECIMAL: u64 = 10;
 
@@ -1077,6 +1229,7 @@ fn protocol_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxPro
     answers(inout proc, in NAMED_INIT, in NAMED_ID)
         && write_frame(inout proc, in IDS_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && answers(inout proc, in NAMED_SYMBOLS, in SYMBOLS_ID)
+        && signed_recovery_versions(inout proc)
         && answers(inout proc, in NEGATIVE_DEFINITION, in NEGATIVE_ID)
         && write_frame(inout proc, in SQUEEZED_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && answers(inout proc, in RANGE_FORMAT, in SPLIT_STRUCT)
@@ -1129,6 +1282,8 @@ fn run_on_host() -> u64 eff [Env, Fs, Stdio, Process] {
             && edit_session(in cli.as_str(), in dir.as_str(), EditCase::Comments)
             && edit_session(in cli.as_str(), in dir.as_str(), EditCase::RemoveMove)
             && edit_session(in cli.as_str(), in dir.as_str(), EditCase::RemoveMoveWithLabels)
+            && edit_session(in cli.as_str(), in dir.as_str(), EditCase::ResolveByDeclaration)
+            && cross_session(in cli.as_str(), in dir.as_str())
             && navigation_session(in cli.as_str(), in dir.as_str())
             && fix_session(in cli.as_str(), in dir.as_str())
             && ceiling_session(in cli.as_str(), in dir.as_str())
