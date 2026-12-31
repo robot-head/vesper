@@ -238,10 +238,10 @@ function mountMacroExplorer(host, request) {
 }
 
 function mountSimdCompilerExplorer(host, request) {
-  let profile = 'Baseline128';
+  let profile = 'Avx2';
   let opMode = 'eq_count';
   let needle = 36;
-  let maskHi = 10;
+  let maskHi = 22;
   let arch = 'avx2';
   let hoverLine = null;
   let code = SIMD_PRESET;
@@ -258,7 +258,16 @@ function mountSimdCompilerExplorer(host, request) {
 
     for (const [p, lbl] of [['Baseline128', 'Baseline128 (128-bit \u00b7 16 \u00d7 u8)'], ['Avx2', 'Avx2 (256-bit \u00b7 32 \u00d7 u8)']]) {
       const b = el('button', `dbg-ctrl ${profile === p ? 'is-selected' : ''}`, lbl);
-      b.onclick = () => { profile = p; if (p === 'Avx2' && maskHi === 10) maskHi = 22; render(); };
+      b.onclick = () => {
+        profile = p;
+        if (p === 'Avx2') {
+          if (maskHi === 10) maskHi = 22;
+          if (arch === 'neon' || arch === 'wasm') arch = 'avx2';
+        } else if (arch === 'avx2') {
+          arch = 'neon';
+        }
+        render();
+      };
       controls.append(b);
     }
 
@@ -347,6 +356,12 @@ function mountSimdCompilerExplorer(host, request) {
       const b = el('button', `dbg-tab ${arch === id ? 'active' : ''}`, lbl);
       b.onclick = async () => {
         arch = id;
+        if (id === 'avx2') {
+          profile = 'Avx2';
+          if (maskHi === 10) maskHi = 22;
+        } else if (id === 'neon' || id === 'wasm') {
+          profile = 'Baseline128';
+        }
         if (id === 'lean' && !wasmOut.lean && request) {
           wasmOut.lean = 'Extracting Lean 4 proof model from Stage-2 WASM\u2026';
           render();
@@ -406,7 +421,7 @@ function mountSimdCompilerExplorer(host, request) {
 }
 
 function mountMemoryArenaExplorer(host) {
-  let state = { capacity: 256, used: 0, peak: 0, nextSlot: 1, nextCp: 1, slots: [], checkpoints: [], diag: null, log: ['region r: 256 {'] };
+  let state = { capacity: 256, used: 0, peak: 0, nextSlot: 1, nextCp: 1, slots: [], checkpoints: [], diag: null, log: ['region r(256) {'] };
   let layoutIdx = 0;
 
   const LAYOUT_PRESETS = [
@@ -437,9 +452,9 @@ function mountMemoryArenaExplorer(host) {
     },
     {
       label: '4. @sentinel_packed niche Option (8 B vs 16 B)',
-      source: 'struct NicheOption { raw_nonzero_or_zero_none: u64, proof: ghost Unit }',
-      st: { name: 'NicheOption', mode: 'copy', tiled: null, fields: [
-        { name: 'nonzero_or_sentinel_0', ty: 'u64' }, { name: 'erased_invariant', ty: 'ghost Unit', isGhost: true },
+      source: '@sentinel_packed type NonZeroU64 = { v: u64 | v != 0 }; // Option[NonZeroU64]',
+      st: { name: 'Option[NonZeroU64]', mode: 'copy', tiled: null, fields: [
+        { name: 'nonzero_or_0_none', ty: 'u64' }, { name: 'erased_proof', ty: 'ghost Unit', isGhost: true },
       ] },
       note: '`@sentinel_packed` stores `None` inside the uninhabited `0` bit-pattern of `NonZeroU64` (8 B total instead of 16 B tagged `Option`; `ghost` fields occupy 0 B).',
     },
@@ -519,7 +534,7 @@ function mountMemoryArenaExplorer(host) {
   }
 
   function resetArena() {
-    state = { capacity: 256, used: 0, peak: 0, nextSlot: 1, nextCp: 1, slots: [], checkpoints: [], diag: null, log: ['region r: 256 {'] };
+    state = { capacity: 256, used: 0, peak: 0, nextSlot: 1, nextCp: 1, slots: [], checkpoints: [], diag: null, log: ['region r(256) {'] };
     render();
   }
 
@@ -551,7 +566,7 @@ function mountMemoryArenaExplorer(host) {
     const arenaCard = el('div', 'dbg-card');
     const head = el('div', 'dbg-card-head');
     head.append(
-      rich('span', 'dbg-card-title', 'Scoped bump arena `region r: 256` (64 B L1 cache-line ticks)'),
+      rich('span', 'dbg-card-title', 'Scoped bump arena `region r(256)` (64 B L1 cache-line ticks)'),
       meta(`live slots: ${state.slots.filter(s => s.status === 'live').length}`),
       meta(`watermarks: ${state.checkpoints.filter(c => c.status === 'active').length}`),
     );

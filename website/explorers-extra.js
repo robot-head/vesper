@@ -255,10 +255,9 @@ export function mountProjectionExplorer(host) {
     const aSyntax = slotA.pass === 'in' ? slotA.path : `${slotA.pass} ${slotA.path}`;
     const bSyntax = slotB.pass === 'in' ? slotB.path : `${slotB.pass} ${slotB.path}`;
     callCode.textContent =
-`fn step_broker(inout b: Broker) -> Result[Unit, Err] eff [Fail] {
+`fn step_broker(inout b: Broker) eff [Fail] {
     // Simultaneous projection check under [T-CallProj]:
     dispatch_pair(${aSyntax}, ${bSyntax});${crossAbort ? '\n    // Abortable checkpoint while remaining linear fields of b are live:\n    validate_frame()?;' : ''}
-    Ok(())
 }`;
     codeCard.append(callCode);
     grid.append(treeCard, codeCard);
@@ -281,17 +280,22 @@ export function mountEffectRouterExplorer(host) {
       ok: true,
       badge: '0 heap allocs',
       evReg: 'r15 / x28 -> EvidenceFrame(Audit -> prod_handler @ [rsp-0x28])',
-      summary: 'A struct field `hook: fn(i64) -> i64 eff [Audit]` constructed outside any handler dynamically resolves `Audit::record` to the active call-site `handle` frame via the pinned evidence register (`r15` on x86_64, `x28` on AArch64). Because `resume(x + 100)` is in tail position, it compiles to a direct C-ABI function pointer call with zero continuation heap allocation.',
+      summary: 'A struct field `hook: fn(i64) -> i64 eff [Audit]` constructed outside any handler dynamically resolves `Audit::record` to the active call-site `handle` frame via the pinned evidence register (`r15` on x86_64, `x28` on AArch64). Because `resume(code +% 100)` is in tail position, it compiles to a direct C-ABI function pointer call with zero continuation heap allocation.',
       output: 'invoke_plugin(p, 7) under prod Audit handler => 107',
-      code: `effect Audit { fn record(code: i64) -> i64; }
+      code: `effect Audit {
+    fn record(code: i64) -> i64;
+}
 struct Plugin { hook: fn(i64) -> i64 eff [Audit] }
 
 // Constructed with NO handler in scope:
-let p = Plugin { hook: fn(x: i64) -> i64 eff [Audit] { perform Audit::record(x) } };
+let p = Plugin { hook: |x: i64| Audit::record(x) };
 
 // Dynamically routed at call site via pinned EvidenceVector register:
-let out = handle (p.hook)(7) with Audit {
-    record(code) => resume(code + 100) // tail-resumptive -> direct call
+let out = handle Audit in {
+    (p.hook)(7)
+} with {
+    return v => v,
+    record(code, resume) => resume(code +% 100), // tail-resumptive -> direct call
 };`,
     },
     {
@@ -303,8 +307,11 @@ let out = handle (p.hook)(7) with Audit {
       summary: 'Re-invoking the exact same `Plugin` instance inside a test `handle` swaps only the thread-local `EvidenceVector` entry for `Audit`. No closure reallocation, vtable indirection, or struct mutation occurs.',
       output: 'invoke_plugin(p, 7) under mock Audit handler => 70',
       code: `// Exact same p.hook binary closure pointer, new lexical handler frame:
-let mocked = handle (p.hook)(7) with Audit {
-    record(code) => resume(code * 10)
+let mocked = handle Audit in {
+    (p.hook)(7)
+} with {
+    return v => v,
+    record(code, resume) => resume(code *% 10),
 };`,
     },
     {
@@ -315,11 +322,12 @@ let mocked = handle (p.hook)(7) with Audit {
       evReg: 'Static refusal: stack prompt frame cannot outlive handle scope',
       summary: 'If a closure captures a scoped handler capability bound by an enclosing `handle` and attempts to escape inside a returned struct or heap `Box`, Vesper rejects it statically with `E0403` rather than risking a dangling stack prompt pointer. Declare `eff [Audit]` on the stored function type instead so callers supply the handler at invocation time.',
       output: 'error[E0403]: closure capturing scoped handler frame for Audit cannot escape handle block',
-      code: `let leaked = handle {
+      code: `let leaked = handle Audit in {
     // Attempt to freeze inner stack handler frame & return it outward:
-    Plugin { hook: fn(x: i64) -> i64 eff [Audit] { perform Audit::record(x) } }
-} with Audit {
-    record(c) => resume(c)
+    Plugin { hook: |x: i64| Audit::record(x) }
+} with {
+    return v => v,
+    record(c, resume) => resume(c),
 }; // <-- E0403 if closure captures a local scoped prompt token`,
     },
   ];
